@@ -78,8 +78,8 @@ func (c *boundedPurgeChecker) HasChannelPermissionsUncached(ctx context.Context,
 func TestServerChannelPurgeBoundsConcurrentPermissionWalks(t *testing.T) {
 	serverID := uuid.New()
 	hub := NewHub(openScriptedRowsDB(t,
-		[]string{"allow_embedded_content", "server_id", "type"},
-		[][]driver.Value{{false, serverID.String(), "text"}}, nil,
+		[]string{"allow_embedded_content", "server_id", "type", "is_nsfw"},
+		[][]driver.Value{{false, serverID.String(), "text", false}}, nil,
 	), nil)
 	viewer := newTestClient(hub, uuid.New())
 	hub.clients[viewer.ID] = viewer
@@ -135,8 +135,8 @@ func (c *retryingPurgeChecker) HasChannelPermissionsUncached(context.Context, st
 func TestServerChannelPurgeRecoversAfterAuthorizationDependencyFailure(t *testing.T) {
 	serverID, channelID := uuid.New(), uuid.New()
 	hub := NewHub(openScriptedRowsDB(t,
-		[]string{"allow_embedded_content", "server_id", "type"},
-		[][]driver.Value{{false, serverID.String(), "text"}}, nil,
+		[]string{"allow_embedded_content", "server_id", "type", "is_nsfw"},
+		[][]driver.Value{{false, serverID.String(), "text", false}}, nil,
 	), nil)
 	viewer := newTestClient(hub, uuid.New())
 	hub.clients[viewer.ID] = viewer
@@ -172,8 +172,8 @@ func (c scopedPurgeChecker) HasChannelPermissionsUncached(ctx context.Context, s
 func TestServerChannelViewAuthorizedDeliversTextPurgeOnlyToViewers(t *testing.T) {
 	serverID, channelID := uuid.New(), uuid.New()
 	hub := NewHub(openScriptedRowsDB(t,
-		[]string{"allow_embedded_content", "server_id", "type"},
-		[][]driver.Value{{false, serverID.String(), "text"}}, nil,
+		[]string{"allow_embedded_content", "server_id", "type", "is_nsfw"},
+		[][]driver.Value{{false, serverID.String(), "text", false}}, nil,
 	), nil)
 	viewer := newTestClient(hub, uuid.New())
 	channelOnly := newTestClient(hub, viewer.UserID)
@@ -278,8 +278,8 @@ func (c *ordinaryServerVoiceErasureConn) QueryContext(
 		}, nil
 	}
 	return &scriptedRows{
-		columns: []string{"allow_embedded_content", "server_id", "type"},
-		values:  [][]driver.Value{{false, c.driver.serverID.String(), "voice"}},
+		columns: []string{"allow_embedded_content", "server_id", "type", "is_nsfw"},
+		values:  [][]driver.Value{{false, c.driver.serverID.String(), "voice", false}},
 	}, nil
 }
 
@@ -370,8 +370,8 @@ func TestServerVoiceDeliveryRechecksAuthorizationAfterPermissionRevocation(t *te
 	serverID := uuid.New()
 	channelID := uuid.New()
 	hub := NewHub(openScriptedRowsDB(t,
-		[]string{"allow_embedded_content", "server_id", "type"},
-		[][]driver.Value{{false, serverID.String(), "voice"}},
+		[]string{"allow_embedded_content", "server_id", "type", "is_nsfw"},
+		[][]driver.Value{{false, serverID.String(), "voice", false}},
 		nil,
 	), nil)
 	client := newTestClient(hub, uuid.New())
@@ -424,8 +424,8 @@ func TestServerVoiceDeliveryRetriesAnAuthorizedOrdinaryFrameAfterAudienceRevocat
 	serverID := uuid.New()
 	channelID := uuid.New()
 	hub := NewHub(openScriptedRowsDB(t,
-		[]string{"allow_embedded_content", "server_id", "type"},
-		[][]driver.Value{{false, serverID.String(), "voice"}},
+		[]string{"allow_embedded_content", "server_id", "type", "is_nsfw"},
+		[][]driver.Value{{false, serverID.String(), "voice", false}},
 		nil,
 	), nil)
 	client := newTestClient(hub, uuid.New())

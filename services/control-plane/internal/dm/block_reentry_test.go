@@ -106,7 +106,7 @@ func (g reentryGroup) claim(t *testing.T, by testhelpers.TestUser, version int, 
 		wrapped[u.ID] = fmt.Sprintf("wrapped-%s-v%d", u.ID, version)
 	}
 	w := g.ts.DoRequest(http.MethodPost, pathE2EEKeysPrefix+g.convID,
-		map[string]interface{}{"wrapped_keys": wrapped, "key_version": version}, testhelpers.AuthHeaders(by.AccessToken))
+		g.ts.WithWrappedKeyVersions(t, map[string]interface{}{"wrapped_keys": wrapped, "key_version": version}), testhelpers.AuthHeaders(by.AccessToken))
 	return w.Code, w.Body.String()
 }
 

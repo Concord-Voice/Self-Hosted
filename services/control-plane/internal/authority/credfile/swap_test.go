@@ -1,4 +1,4 @@
-package server
+package credfile
 
 import (
 	"errors"
@@ -16,7 +16,7 @@ import (
 // swapReaders are the two readers, each reading dir/f.
 var swapReaders = map[string]func(dir string) ([]byte, error){
 	"credential": func(dir string) ([]byte, error) { return readCredential(dir, "f") },
-	"trust file": func(dir string) ([]byte, error) { return readTrustFile("V", filepath.Join(dir, "f"), 64) },
+	"trust file": func(dir string) ([]byte, error) { return ReadTrustFile("V", filepath.Join(dir, "f"), 64) },
 }
 
 // onSwap runs swap once, at stage, and restores swapHook at cleanup.

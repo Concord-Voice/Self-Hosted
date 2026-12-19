@@ -30,7 +30,33 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-You can now offer optional phone MFA through Twilio Verify while keeping email delivery independent. Servers on Mach 2+ and self-hosted deployments can also configure a short Unicode server tag with a curated badge icon and accent color.
+Servers can now mark individual channels as NSFW, enforcing an age-verified account opt-in gate across channel messages, reactions, pins, media attachments, and voice joins.
+
+### Added
+
+- **Bundle Billing & Boost Slots:** Added Hypersonic (`hypersonic_mach1`–`mach3`) and Wing+Mach (`wing_mach1`–`mach3`) bundled subscriptions (`migrations 000245`–`000249`), 10-key Stripe `lookup_keys` batching, generalized in-app plan switching, included server boost slot management (`PUT/DELETE /api/v1/billing/boost-slot/server`) with a 72-hour reassignment cooldown, `boost_slot` reporting on `GET /api/v1/subscriptions/me`, and boost-slot cleanup on server deletion and account erasure.
+- **Airspace Directory:** Added profanity, hate-speech/slur, leet-speak/homoglyph proximity, and brand/authority anti-squatting filtering for public directory listings and listed server renames and tag updates ([#719](https://github.com/Concord-Voice/Self-Hosted/issues/719)).
+- **Airspace Directory:** Added the non-curated Airspace public server directory API (`GET /api/v1/directory/servers`, `GET/PUT/DELETE /api/v1/servers/:id/directory`, `POST /api/v1/servers/:id/directory/rotate-invite`, and admin delist/reinstate endpoints), permanent system-owned directory invites, PostgreSQL 16 `simple` full-text search with allowlisted topic tags and keywords, transactional 1/3 NSFW `auto_nsfw` enforcement, fail-closed `age.CanAccessNSFW` search/join gates, and downgrade-safe server tag filtering (`migrations 000240`–`000241`) ([#719](https://github.com/Concord-Voice/Self-Hosted/issues/719)).
+- **Channels & Safety:** Added per-channel `is_nsfw` flagging (synced to linked voice text channels), the account-level `nsfw_access_enabled` privacy opt-in gated fail-closed on 18+ age verification (`valid_age AND nsfw_auth`), server-enforced `403 nsfw_access_required` guards across NSFW channel messages, reactions, pins, attachments, and voice joins, and the 1/3 server NSFW channel ratio helper (`migrations 000238`–`000239`) ([#718](https://github.com/Concord-Voice/Self-Hosted/issues/718)).
+- **Billing & Entitlements:** Added monotonic `users.entitlement_version` tracking (migration `000237`), HMAC-authenticated cross-replica `entitlements.tier_changed` NATS fan-out (`OnTierChangeVersioned` and control-plane subscriber with local fallback), post-commit expiry sweep notifications, and `POST /api/v1/internal/voice/entitlements/resolve` for fresh media-plane entitlement resolution.
+- **Voice:** Added active media-plane voice session entitlement enforcement over NATS (`entitlements.tier_changed` + `ControlPlaneEntitlementResolver`) with fail-closed `access_revoked` eviction on downgrades, in-place cap upgrades, `InFlightJoinFence` join-race protection, and NATS recovery reconciliation.
+- **Invites:** Added Mach 2+ and self-hosted custom vanity invite links (`GET / PUT / DELETE /api/v1/servers/{id}/vanity-invite`, `migrations 000243`–`000244`) with 3–32 character slug validation, profanity/anti-squatting proximity filtering, 30-day downgrade grace, 24-hour change cooldown, 7-day holdbacks, inline MFA dangerous-action gating, and `features.vanityInvitesSupported` capability discovery.
+
+### Changed
+
+- **Encryption:** **BREAKING** `POST /channels`, `POST /channels/{id}/keys`, `POST /e2ee/keys/{context_id}` and `POST /dm/conversations/{id}/rotate-key` now require `wrapped_key_versions` to name exactly the `wrapped_keys` recipients, each at version 1 or higher, and answer `400` (`wrapped_key_versions_invalid`) before writing anything or spending the rotation budget. Desktop older than 0.4.4 gets `403` `CLIENT_VERSION_TOO_OLD` on these routes and is prompted to update.
+
+### Fixed
+
+- **Self-host:** When `concord-selfhost authority upgrade-contract` cannot convert the revision-1 files, it now says the conversion failed instead of calling every failure a refusal, and advises re-initialising only when the conversion reports that the realm cannot be converted. Any other error, such as an unreadable key file, is fixed and the command run again.
+
+### Security
+
+- **Phone MFA:** Installations with an account policy can now block the use of a code or saved approval after the original permission expires or is withdrawn ([#700](https://github.com/Concord-Voice/Self-Hosted/issues/700)).
+
+## [0.5.0] - 2026-12-17
+
+You can now offer optional phone MFA through Twilio Verify while keeping email delivery independent. Servers on Mach 2+ and self-hosted deployments can also configure a short Unicode server tag with a curated badge icon and accent color. Before you upgrade, read the breaking changes below: an account-key authority set up on 0.4.0 or 0.4.1 must run `concord-selfhost authority upgrade-contract`, then `concord-selfhost authority renew`, before it starts.
 
 ### Added
 
@@ -58,6 +84,7 @@ You can now offer optional phone MFA through Twilio Verify while keeping email d
 
 ### Fixed
 
+- **Privacy:** The account-erasure worker moves on to the next queued erasure when one fails, so erasures that keep failing no longer hold back newer ones. Once an owner's erasure is queued, their servers refuse new members through invites (`404`) and member adds (`403`), so the final step never deletes a server that someone joined after the owner confirmed the erasure.
 - **Billing & Entitlements:** Migration 000236 adds the server-subscription check and the role-permission cleanup to databases that ran an early build of migration 000231, which did not have them. Account deletion now locks the subscription rows it reads, and a server tier change is retried before it is reported as failed.
 - **Phone MFA:** `phone-mfa close` now says whether the pause was saved and how many sends are still in flight. A new `phone-mfa resolve --revision N` command clears a send that never finished. Configuration errors name the setting without showing its value.
 - **Billing & Entitlements:** A user's tier change can no longer be undone by a cache refill that read the old tier just before it, and an unrecognized cached tier is now re-read from the database. Tier-change cache invalidation now survives a cancelled request, entitlement cache failures no longer log the user ID, and creating a server no longer crashes when no server-tier resolver is configured.

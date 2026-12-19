@@ -20,6 +20,7 @@ const errBodyRotationGroupAdminOnly = "Only the group's creator or an admin can 
 // fenceGroup is a group DM with owner O (creator), member M and member R,
 // all holding epoch 1.
 type fenceGroup struct {
+	t       *testing.T
 	ts      *testhelpers.TestServer
 	convID  string
 	owner   testhelpers.TestUser
@@ -37,7 +38,7 @@ func newFenceGroup(t *testing.T, prefix string) fenceGroup {
 	for _, u := range []testhelpers.TestUser{o, m, r} {
 		ts.SeedDMKey(t, convID, u.ID, 1)
 	}
-	g := fenceGroup{ts: ts, convID: convID, owner: o, member: m, removed: r}
+	g := fenceGroup{t: t, ts: ts, convID: convID, owner: o, member: m, removed: r}
 	g.clearUserLimits()
 	return g
 }
@@ -82,13 +83,13 @@ func (g fenceGroup) fenceByDeparture(t *testing.T) {
 }
 
 func (g fenceGroup) claim(by testhelpers.TestUser, version int, users ...string) (int, string) {
-	w := g.ts.DoRequest(http.MethodPost, pathE2EEKeys+g.convID, dmRotationBody(version, users...),
+	w := g.ts.DoRequest(http.MethodPost, pathE2EEKeys+g.convID, dmRotationBody(g.t, g.ts, version, users...),
 		testhelpers.AuthHeaders(by.AccessToken))
 	return w.Code, w.Body.String()
 }
 
 func (g fenceGroup) rotate(by testhelpers.TestUser, version int, users ...string) *httpResult {
-	w := g.ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+g.convID+pathRotateKey, dmRotationBody(version, users...),
+	w := g.ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+g.convID+pathRotateKey, dmRotationBody(g.t, g.ts, version, users...),
 		testhelpers.AuthHeaders(by.AccessToken))
 	return &httpResult{code: w.Code, body: w.Body.String(), retryAfter: w.Header().Get("Retry-After")}
 }
@@ -151,7 +152,7 @@ func TestUnifiedDM_UnfencedClaimByAdminAndOneToOneAllowed(t *testing.T) {
 	conv := g.ts.CreateDMConversation(t, peer.ID, g.owner.ID)
 	g.ts.SeedDMKey(t, conv, peer.ID, 1)
 	g.ts.SeedDMKey(t, conv, g.owner.ID, 1)
-	w := g.ts.DoRequest(http.MethodPost, pathE2EEKeys+conv, dmRotationBody(2, peer.ID, g.owner.ID), testhelpers.AuthHeaders(peer.AccessToken))
+	w := g.ts.DoRequest(http.MethodPost, pathE2EEKeys+conv, dmRotationBody(t, g.ts, 2, peer.ID, g.owner.ID), testhelpers.AuthHeaders(peer.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 }
 
@@ -163,7 +164,7 @@ func TestDMRotationBudget_SharedAcrossRoutes(t *testing.T) {
 	require.Equal(t, http.StatusOK, res.code, res.body)
 	assert.Equal(t, 10, g.budget(t))
 
-	w := g.ts.DoRequest(http.MethodPost, pathE2EEKeys+g.convID, dmRotationBody(3, all...), testhelpers.AuthHeaders(g.owner.AccessToken))
+	w := g.ts.DoRequest(http.MethodPost, pathE2EEKeys+g.convID, dmRotationBody(t, g.ts, 3, all...), testhelpers.AuthHeaders(g.owner.AccessToken))
 	require.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
 	assert.NotEmpty(t, w.Header().Get("Retry-After"))
 	assert.Equal(t, []int{1, 2}, dmKeyVersions(t, g.ts, g.convID, g.owner.ID))

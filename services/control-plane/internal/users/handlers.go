@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
@@ -85,6 +86,12 @@ type ActivitySettingsSuppressor interface {
 	SuppressAllActivityAlreadyGated(context.Context, uuid.UUID) error
 }
 
+// VoiceNSFWEnforcer re-evaluates a user's live voice presence in NSFW channels
+// after their NSFW access preference changes (#718).
+type VoiceNSFWEnforcer interface {
+	RecheckUserNSFW(userID string)
+}
+
 type activityCleanupPhaseContextFactory func(
 	context.Context,
 ) (context.Context, context.CancelFunc)
@@ -116,7 +123,8 @@ type Handler struct {
 	// graphPresence reconciles already-delivered Rich Presence with the
 	// audience a settings write destroys (#2446). Nil leaves every handler at
 	// its pre-#2446 behaviour.
-	graphPresence presencecapture.GraphPresenceCapture
+	graphPresence     presencecapture.GraphPresenceCapture
+	voiceNSFWEnforcer VoiceNSFWEnforcer
 }
 
 // NewHandler creates a new user handler.
@@ -196,6 +204,33 @@ func (h *Handler) SetPresenceHistory(service *presencehistory.Service) {
 // SetActivitySettingsSuppressor injects the Rich Presence settings cleanup service.
 func (h *Handler) SetActivitySettingsSuppressor(suppressor ActivitySettingsSuppressor) {
 	h.activitySuppressor = suppressor
+}
+
+// SetVoiceNSFWEnforcer injects the enforcer used to evict ineligible live voice
+// sessions when a user disables NSFW access (#718).
+func (h *Handler) SetVoiceNSFWEnforcer(e VoiceNSFWEnforcer) {
+	h.voiceNSFWEnforcer = e
+}
+
+func (h *Handler) enforceNSFWOptOut(ctx context.Context, userID string, requested *bool) {
+	if requested == nil || *requested {
+		return
+	}
+	if h.voiceNSFWEnforcer != nil {
+		h.voiceNSFWEnforcer.RecheckUserNSFW(userID)
+	}
+	if h.hub == nil {
+		return
+	}
+	uid, err := uuid.Parse(userID)
+	if err != nil {
+		return
+	}
+	disconnectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := h.hub.DisconnectRichPresenceClients(disconnectCtx, map[uuid.UUID]bool{uid: true}); err != nil {
+		h.log.Warn("Failed to clear rich-presence projections on NSFW opt-out", "error", err, "user_id", userID)
+	}
 }
 
 // SetTier1ErasureWake requests prompt processing of durable tier-1 cleanup work.
@@ -2920,6 +2955,7 @@ type privacySettingsResponse struct {
 	EnableKlipyProxy                    bool   `json:"enable_klipy_proxy"`
 	SharePersonalizationWithGifProvider bool   `json:"share_personalization_with_gif_provider"`
 	RequireAuthBeforePurge              bool   `json:"require_auth_before_purge"`
+	NSFWAccessEnabled                   bool   `json:"nsfw_access_enabled"`
 	AllowFriendRequestsFrom             string `json:"allow_friend_requests_from"`
 	UpdatedAt                           string `json:"updated_at,omitempty"`
 }
@@ -2935,7 +2971,7 @@ func (h *Handler) GetPrivacySettings(c *gin.Context) {
 		SELECT messages_friends_only, messages_server_members, dm_privacy_level, dm_friends_of_friends,
 		       auto_accept_friend_codes, searchable_by_username, searchable_by_email, searchable_by_phone,
 		       allow_embedded_content, load_gifs_automatically, enable_klipy_proxy,
-		       share_personalization_with_gif_provider, require_auth_before_purge,
+		       share_personalization_with_gif_provider, require_auth_before_purge, nsfw_access_enabled,
 		       allow_friend_requests_from, updated_at
 		FROM privacy_settings
 		WHERE user_id = $1
@@ -2943,7 +2979,7 @@ func (h *Handler) GetPrivacySettings(c *gin.Context) {
 		&ps.MessagesFriendsOnly, &ps.MessagesServerMembers, &ps.DMPrivacyLevel, &ps.DMFriendsOfFriends,
 		&ps.AutoAcceptFriendCodes, &ps.SearchableByUsername, &ps.SearchableByEmail, &ps.SearchableByPhone,
 		&ps.AllowEmbeddedContent, &ps.LoadGifsAutomatically, &ps.EnableKlipyProxy,
-		&ps.SharePersonalizationWithGifProvider, &ps.RequireAuthBeforePurge,
+		&ps.SharePersonalizationWithGifProvider, &ps.RequireAuthBeforePurge, &ps.NSFWAccessEnabled,
 		&ps.AllowFriendRequestsFrom, &ps.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -2968,6 +3004,7 @@ func (h *Handler) GetPrivacySettings(c *gin.Context) {
 				// the toggle OFF for every user who has never PATCHed their settings while
 				// their purges kept 403-ing.
 				RequireAuthBeforePurge:  true,
+				NSFWAccessEnabled:       false,
 				AllowFriendRequestsFrom: "mutual_servers",
 			},
 		})
@@ -3002,6 +3039,7 @@ type updatePrivacyRequest struct {
 	EnableKlipyProxy                    *bool `json:"enable_klipy_proxy"`
 	SharePersonalizationWithGifProvider *bool `json:"share_personalization_with_gif_provider"`
 	RequireAuthBeforePurge              *bool `json:"require_auth_before_purge"`
+	NSFWAccessEnabled                   *bool `json:"nsfw_access_enabled"`
 	// #1240. Deliberately *friendRequestMode and NOT *string. The #2765
 	// structural guard bans a bare *string on this struct because that shape is
 	// how a credential would reach buildPrivacyClauses; a named domain type
@@ -3079,6 +3117,7 @@ func buildPrivacyClauses(req *updatePrivacyRequest) ([]string, []interface{}, in
 	addBoolClause("enable_klipy_proxy", req.EnableKlipyProxy)
 	addBoolClause("share_personalization_with_gif_provider", req.SharePersonalizationWithGifProvider)
 	addBoolClause("require_auth_before_purge", req.RequireAuthBeforePurge)
+	addBoolClause("nsfw_access_enabled", req.NSFWAccessEnabled)
 
 	// Validate-then-append, copying dm_privacy_level's SHAPE only. There is no
 	// analogue of its dmPrivacyLegacySync tail here — that is a legacy
@@ -3402,6 +3441,8 @@ func (h *Handler) logPurgeFenceStepUpFailure(e *stepup.Error) {
 // shape and must not change with the classification.
 const msgFailedUpdatePrivacySettings = "Failed to update privacy settings"
 
+var errNSFWAgeVerificationRequired = errors.New("nsfw age verification required")
+
 // respondPresenceTerminal writes the HTTP shape #2446 §3.6 assigns to a hooked
 // transaction's error. It mirrors internal/friends' copy: same classification,
 // same Retry-After header, the same body message as before, the classification
@@ -3445,6 +3486,20 @@ func (h *Handler) beginPurgeFenceStepUp(
 	}
 	attempt, ok := h.reservePurgeFencePassword(ctx, c, userID, req.CurrentPassword)
 	return true, &purgeFenceAdmission{attempt: attempt, mfaCharged: mfaCharge.Made(), fenceCharge: fenceCharge, mfaCharge: mfaCharge}, ok
+}
+
+func gateNSFWAccessEnableTx(ctx context.Context, tx *sql.Tx, userID string, enabled *bool) error {
+	if enabled == nil || !*enabled {
+		return nil
+	}
+	eligible, err := age.HasNSFWEligibility(ctx, tx, userID)
+	if err != nil {
+		return fmt.Errorf("check nsfw eligibility: %w", err)
+	}
+	if !eligible {
+		return errNSFWAgeVerificationRequired
+	}
+	return nil
 }
 
 // UpdatePrivacySettings updates the current user's privacy settings.
@@ -3557,6 +3612,12 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 			}
 		}
 
+		// Fail closed before ensuring privacy_settings so an ineligible user
+		// requesting nsfw_access_enabled=true receives 403 without writing a row.
+		if err := gateNSFWAccessEnableTx(ctx, tx, userID, req.NSFWAccessEnabled); err != nil {
+			return err
+		}
+
 		// The row-ensuring INSERT runs BEFORE the prior-value read, and that
 		// order is load-bearing rather than incidental. readPriorFoF locks with
 		// FOR UPDATE, which locks nothing when no row exists — so with the read
@@ -3618,7 +3679,7 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 			RETURNING messages_friends_only, messages_server_members, dm_privacy_level, dm_friends_of_friends,
 			          auto_accept_friend_codes, searchable_by_username, searchable_by_email, searchable_by_phone,
 			          allow_embedded_content, load_gifs_automatically, enable_klipy_proxy,
-			          share_personalization_with_gif_provider, require_auth_before_purge,
+			          share_personalization_with_gif_provider, require_auth_before_purge, nsfw_access_enabled,
 			          allow_friend_requests_from, updated_at
 		`, strings.Join(setClauses, ", "))
 
@@ -3626,7 +3687,7 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 			&ps.MessagesFriendsOnly, &ps.MessagesServerMembers, &ps.DMPrivacyLevel, &ps.DMFriendsOfFriends,
 			&ps.AutoAcceptFriendCodes, &ps.SearchableByUsername, &ps.SearchableByEmail, &ps.SearchableByPhone,
 			&ps.AllowEmbeddedContent, &ps.LoadGifsAutomatically, &ps.EnableKlipyProxy,
-			&ps.SharePersonalizationWithGifProvider, &ps.RequireAuthBeforePurge,
+			&ps.SharePersonalizationWithGifProvider, &ps.RequireAuthBeforePurge, &ps.NSFWAccessEnabled,
 			&ps.AllowFriendRequestsFrom, &ps.UpdatedAt,
 		); err != nil {
 			presencehook.Abandon(gatedCapture, plan, presencecapture.CauseWriteFailed)
@@ -3656,6 +3717,7 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 	if disablingPurgeFence {
 		h.clearPurgeFenceStepUpAttempts(ctx, userID, fenceAdmission)
 	}
+	h.enforceNSFWOptOut(ctx, userID, req.NSFWAccessEnabled)
 
 	h.log.Info("Privacy settings updated", "user_id", userID)
 	c.JSON(http.StatusOK, gin.H{"privacy": ps})
@@ -3667,6 +3729,13 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 // and never reaches respondPresenceTerminal, which replaces the blanket 500
 // only (#2765).
 func (h *Handler) respondPrivacyUpdateError(ctx context.Context, c *gin.Context, txErr error, fenceAdmission *purgeFenceAdmission) {
+	if errors.Is(txErr, errNSFWAgeVerificationRequired) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "Age verification (18+) is required to enable NSFW content access",
+			"code":  "nsfw_age_verification_required",
+		})
+		return
+	}
 	var suErr *stepup.Error
 	if !errors.As(txErr, &suErr) {
 		h.respondPresenceTerminal(c, msgFailedUpdatePrivacySettings, txErr)

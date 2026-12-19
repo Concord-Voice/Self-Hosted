@@ -70,9 +70,16 @@ type Handler struct {
 	// The MFA enforcement toggle's dependencies (#3453, mfa_enforcement.go).
 	// The verifier and the Redis client are boot-guarded by the router, and a
 	// nil one fails closed. securityEvents defaults to Discard.
-	mfaVerifier    MFAVerifier
-	redis          *redis.Client
-	securityEvents securityevent.Emitter
+	mfaVerifier             MFAVerifier
+	redis                   *redis.Client
+	securityEvents          securityevent.Emitter
+	directorySearchSyncHook func(ctx context.Context, tx *sql.Tx, serverID, serverName string, allowServerTag bool) error
+}
+
+// SetDirectorySearchSyncHook registers an optional transactional hook invoked
+// after a server's name is updated so Airspace directory search stays in sync.
+func (h *Handler) SetDirectorySearchSyncHook(fn func(ctx context.Context, tx *sql.Tx, serverID, serverName string, allowServerTag bool) error) {
+	h.directorySearchSyncHook = fn
 }
 
 // ActivePlanRail is the narrow durable active-category seam used by server

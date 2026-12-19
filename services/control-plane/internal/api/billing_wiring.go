@@ -93,3 +93,13 @@ func erasedSeatNotifier(svc *billing.Service) users.ErasedSeatNotifier {
 		svc.OnSeatsErased(ctx, out)
 	}
 }
+
+func erasedBoostSlotNotifier(svc *billing.Service) users.ErasedBoostSlotNotifier {
+	return func(ctx context.Context, slots []users.ErasedBoostSlot) {
+		out := make([]billing.ErasedBoostSlot, 0, len(slots))
+		for _, sl := range slots {
+			out = append(out, billing.ErasedBoostSlot{ServerID: sl.ServerID, OldTier: sl.OldTier})
+		}
+		svc.OnBoostSlotsErased(ctx, out)
+	}
+}

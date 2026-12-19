@@ -817,8 +817,10 @@ _authority_upgrade_steps() {
       rm -f -- "$next"
       if (( made )); then
         # The first run: no archive before it, so nothing has been swapped in.
+        # The archive is a copy of files still in place, so removing it loses nothing.
+        # Exit 1 is both a refusal and an error such as an unreadable key file.
         rm -rf -- "$archive"
-        _authority_fail "convert-rev1 refused (above); this run did not change the authority or its files. A realm it cannot convert must be re-initialised (docs/self-hosting/authority-contract-upgrade.md). If an earlier upgrade-contract run got as far as swapping files in and $archive was removed since, do not re-initialise: restore $archive from a backup and run concord-selfhost authority upgrade-contract again"
+        _authority_fail "convert-rev1 failed (above); this run did not change the authority or its files. If it says the realm cannot be converted, re-initialise it (docs/self-hosting/authority-contract-upgrade.md); otherwise fix the cause it shows and run concord-selfhost authority upgrade-contract again. If an earlier upgrade-contract run got as far as swapping files in and $archive was removed since, do not re-initialise: restore $archive from a backup and run concord-selfhost authority upgrade-contract again"
       else
         _authority_fail "convert-rev1 failed (above): fix the cause shown above and run concord-selfhost authority upgrade-contract again"
       fi

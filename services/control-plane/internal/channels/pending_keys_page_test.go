@@ -143,20 +143,20 @@ func seedPendingDMRequestAt(t *testing.T, ts *testhelpers.TestServer, conversati
 // its key to each of holders.
 func createKeyedChannel(t *testing.T, ts *testhelpers.TestServer, owner testhelpers.TestUser, serverID, channelType string, holders ...string) string {
 	t.Helper()
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID:    serverID,
 		"name":         "pk-" + uuid.NewString()[:8],
 		"type":         channelType,
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
 	channelID := testhelpers.JSONField[string](t, testhelpers.JSONField[map[string]interface{}](t, body, keyChannel), "id")
 	for _, holder := range holders {
-		dist := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, map[string]interface{}{
+		dist := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{holder: testhelpers.ValidCiphertext()},
-		}, testhelpers.AuthHeaders(owner.AccessToken))
+		}), testhelpers.AuthHeaders(owner.AccessToken))
 		require.Equal(t, http.StatusOK, dist.Code, dist.Body.String())
 	}
 	return channelID
@@ -245,9 +245,9 @@ func setupHiddenChannelCaller(t *testing.T) (ts *testhelpers.TestServer, owner, 
 	ts, owner, serverID, ch1 = setupEncryptedChannel(t)
 	caller = ts.CreateTestUser(t, "pkhiddencaller")
 	ts.AddMemberToServer(t, serverID, caller.ID, roleMember)
-	dist := ts.DoRequest("POST", pathChannelsPrefix+ch1+pathKeys, map[string]interface{}{
+	dist := ts.DoRequest("POST", pathChannelsPrefix+ch1+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{caller.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, dist.Code, dist.Body.String())
 	ch2 = createKeyedChannel(t, ts, owner, serverID, "text", caller.ID)
 	ts.CreateChannelOverride(t, ch2, "user", caller.ID, 0, int64(rbac.PermViewTextChannels))
@@ -357,9 +357,9 @@ func TestPendingKeys_VisibilityMatchesLegacy(t *testing.T) {
 	ts, owner, s1, ch1 := setupEncryptedChannel(t)
 	caller := ts.CreateTestUser(t, "pklegacycaller")
 	ts.AddMemberToServer(t, s1, caller.ID, roleMember)
-	dist := ts.DoRequest("POST", pathChannelsPrefix+ch1+pathKeys, map[string]interface{}{
+	dist := ts.DoRequest("POST", pathChannelsPrefix+ch1+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{caller.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, dist.Code, dist.Body.String())
 	ch2 := createKeyedChannel(t, ts, owner, s1, "text", caller.ID)  // caller denied view
 	ch3 := createKeyedChannel(t, ts, owner, s1, "voice", caller.ID) // caller: text allow, voice deny

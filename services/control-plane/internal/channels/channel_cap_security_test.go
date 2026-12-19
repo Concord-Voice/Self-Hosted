@@ -29,14 +29,14 @@ func seedTextChannels(t *testing.T, ts *testhelpers.TestServer, serverID string,
 
 func createTextChannelRequest(t *testing.T, ts *testhelpers.TestServer, owner testhelpers.TestUser, serverID, name string) *httptest.ResponseRecorder {
 	t.Helper()
-	return ts.DoRequest(http.MethodPost, pathChannels, map[string]interface{}{
+	return ts.DoRequest(http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		"server_id": serverID,
 		"name":      name,
 		"type":      "text",
 		"wrapped_keys": map[string]string{
 			owner.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 }
 
 func TestCreateChannel_499ExistingText_AllowsOneMoreText(t *testing.T) {
@@ -56,14 +56,14 @@ func TestCreateChannel_499ExistingVoicePair_RejectsAtomically(t *testing.T) {
 	serverID := ts.CreateTestServer(t, owner.ID, "cap-voice-server")
 	seedTextChannels(t, ts, serverID, 499)
 
-	w := ts.DoRequest(http.MethodPost, pathChannels, map[string]interface{}{
+	w := ts.DoRequest(http.MethodPost, pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		"server_id": serverID,
 		"name":      "cap-voice",
 		"type":      "voice",
 		"wrapped_keys": map[string]string{
 			owner.ID: testhelpers.ValidCiphertext(),
 		},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 	assert.Equal(t, 499, rowCount(t, ts, `SELECT COUNT(*) FROM channels WHERE server_id = $1`, serverID))
 	assert.Equal(t, 0, rowCount(t, ts, `SELECT COUNT(*) FROM channels WHERE server_id = $1 AND name = 'cap-voice'`, serverID))

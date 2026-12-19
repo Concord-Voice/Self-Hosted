@@ -26,6 +26,11 @@ func TestChangeTiming(t *testing.T) {
 		{"year to month", PlanWing, "year", PlanWing, "month", "scheduled", false},
 		{"upgrade and year to month", PlanSupersonic, "year", PlanWing, "month", "immediate_then_scheduled", false},
 		{"downgrade and month to year", PlanWing, "month", PlanSupersonic, "year", "scheduled", false},
+		{"bundle upgrade supersonic to hypersonic mach2", PlanSupersonic, "month", PlanHypersonicMach2, "month", "immediate", false},
+		{"bundle upgrade hypersonic mach1 to wing mach1", PlanHypersonicMach1, "month", PlanWingMach1, "month", "immediate", false},
+		{"bundle upgrade wing to wing mach2", PlanWing, "month", PlanWingMach2, "month", "immediate", false},
+		{"bundle downgrade wing mach2 to supersonic", PlanWingMach2, "month", PlanSupersonic, "month", "scheduled", false},
+		{"bundle mixed upgrade year to month", PlanHypersonicMach1, "year", PlanWingMach2, "month", "immediate_then_scheduled", false},
 		{"same price", PlanWing, "year", PlanWing, "year", "", true},
 	}
 	for _, tt := range tests {
