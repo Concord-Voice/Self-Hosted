@@ -725,10 +725,13 @@ func TestSquadron_SeatErrorAndEdgeCoverage(t *testing.T) {
 
 	// 11. Canceled-context read/write error paths and <1d conversion grace clamp.
 	shortGraceUser := dbtest.CreateUser(t, env.DB)
+	graceUntil := time.Now().UTC().Add(10 * time.Minute)
 	_, err = env.DB.Exec(`INSERT INTO user_conversion_graces (user_id, source_plan, grace_until) VALUES ($1, $2, $3)`,
-		shortGraceUser, PlanSquadron4Mach1, time.Now().UTC().Add(200*time.Millisecond))
+		shortGraceUser, PlanSquadron4Mach1, graceUntil)
 	require.NoError(t, err)
+	env.Svc.now = func() time.Time { return graceUntil.Add(time.Minute) }
 	clampedDays, err := env.Svc.checkoutTrialDays(context.Background(), shortGraceUser, PlanSupersonic, false)
+	env.Svc.now = func() time.Time { return now }
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), clampedDays)
 
