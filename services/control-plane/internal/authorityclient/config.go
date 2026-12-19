@@ -292,7 +292,11 @@ func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey, 
 	if !slices.ContainsFunc(d.CPTLSPins, func(p []byte) bool { return bytes.Equal(p, pin) }) {
 		return nil, fmt.Errorf("%s: credential %s is not pinned by the current delegation", EnvCredentialsDir, credTLS)
 	}
-	return &Config{URLs: slices.Clone(urls), RealmID: a.RealmID, Trust: tr, Delegation: cloneDelegation(d),
+	dc, err := cloneDelegation(d)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", EnvTrustPath, err)
+	}
+	return &Config{URLs: slices.Clone(urls), RealmID: a.RealmID, Trust: tr, Delegation: dc,
 		tlsKey: tlsKey, cakPoint: cakPoint}, nil
 }
 
@@ -320,20 +324,14 @@ func point(k *ecdsa.PrivateKey) ([]byte, error) {
 	return e.Bytes(), nil
 }
 
-// cloneDelegation is a deep copy: Trust.Current shares its slices with the
-// retained record, which no holder of a Config may change.
-func cloneDelegation(d ac.Delegation) ac.Delegation {
-	clone2 := func(s [][]byte) [][]byte {
-		out := make([][]byte, len(s))
-		for i, b := range s {
-			out[i] = slices.Clone(b)
-		}
-		return out
+// cloneDelegation is a deep copy made by decoding the delegation's own
+// encoding: Trust.Current shares its slices with the retained record, which
+// no holder of a Config may change, and a round trip copies every field the
+// contract defines without a field list here to keep in step.
+func cloneDelegation(d ac.Delegation) (ac.Delegation, error) {
+	b := d.Encode()
+	if b == nil {
+		return ac.Delegation{}, errors.New("the current delegation does not encode")
 	}
-	d.RSKPublicKeys, d.CAKPublicKeys = clone2(d.RSKPublicKeys), clone2(d.CAKPublicKeys)
-	d.OperatorPublicKeys, d.AuthorityTLSKeys = clone2(d.OperatorPublicKeys), clone2(d.AuthorityTLSKeys)
-	d.CPTLSPins = clone2(d.CPTLSPins)
-	d.Scope, d.AcceptedVersions = slices.Clone(d.Scope), slices.Clone(d.AcceptedVersions)
-	d.RequiredCaps = slices.Clone(d.RequiredCaps)
-	return d
+	return ac.DecodeDelegation(b)
 }
