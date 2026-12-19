@@ -109,13 +109,10 @@ orientation aid, not the inventory.** For the authoritative list, run the extrac
 scripts/api/extract-routes.py --list
 ```
 
-It prints the union of supported operations from both surfaces and the
-`verify-openapi-coverage` CI job checks it against the router in both drift
-directions, so it cannot fall behind the way this table can.
-
-As of 2026-12-19, `openapi.yaml` defines 335 operations across 28 tags
-(24 tags are declared in its top-level list). The 4 `Admin Metrics` operations
-in `admin-metrics.openapi.yaml` bring the total to 339 supported operations.
+The extractor lists each supported operation once across the public and admin
+metrics APIs and prints the total. The `verify-openapi-coverage` CI job checks
+both APIs against the router. An operation can have multiple tags, so adding
+the counts below can count the same operation twice.
 
 | Tag | Ops | Representative paths | Auth |
 | --- | ---: | --- | --- |

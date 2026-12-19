@@ -377,7 +377,7 @@ type RouterDependencies struct {
 	DisableAdministratorOverrideCleanup bool
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
-	Store            media.ObjectStore
+	Store                media.ObjectStore
 	OpsMetricsReader     opsmetrics.Reader
 	PresenceHistory      *presencehistory.Service
 	SecurityEvents       securityevent.Emitter
@@ -1993,6 +1993,7 @@ func NewRouter(
 				seatLimit := middleware.RateLimitByUser(redis, 10, 1*time.Hour)
 				protected.POST("/billing/seat/invite", seatLimit, billingSvc.SeatInvite)
 				protected.DELETE("/billing/seat", seatLimit, billingSvc.SeatRevoke)
+				protected.DELETE("/billing/seats/:seat_id", seatLimit, billingSvc.SeatRevokeByID)
 				protected.POST("/billing/seat/leave", seatLimit, billingSvc.SeatLeave)
 				protected.POST("/billing/seat-invites/:id/accept", seatLimit, billingSvc.SeatAccept)
 				protected.POST("/billing/seat-invites/:id/decline", seatLimit, billingSvc.SeatDecline)

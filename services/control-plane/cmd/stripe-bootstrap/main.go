@@ -1,5 +1,5 @@
 // Command stripe-bootstrap provisions Concord's Stripe catalog: products
-// Supersonic, Hypersonic, Wing, and Mach 1–3, the 22 catalog prices, the
+// Supersonic, Hypersonic, Wing, Squadron-4/-8/-12, and Mach 1–3, the 40 catalog prices, the
 // founders-50 coupon and the Customer Portal configuration marked concord_portal=v1. It
 // is idempotent. A second run creates nothing and only re-asserts the Portal
 // configuration, and an existing object whose immutable field differs from

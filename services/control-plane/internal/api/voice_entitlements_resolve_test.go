@@ -73,7 +73,6 @@ func signResolveReq(t *testing.T, secret, bootID string, body []byte, now time.T
 
 func TestVoiceEntitlementsResolve_EndToEnd(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
-	secret := ts.Config.JWTSecret
 	bootID := uuid.New().String()
 
 	uid := uuid.New()
@@ -101,17 +100,17 @@ func TestVoiceEntitlementsResolve_EndToEnd(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 
 	w = httptest.NewRecorder()
-	ts.Router.ServeHTTP(w, signResolveReq(t, secret, "not-a-uuid", validBody, time.Now()))
+	ts.Router.ServeHTTP(w, signResolveReq(t, ts.Config.JWTSecret, "not-a-uuid", validBody, time.Now()))
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 
 	// 413 on oversized
 	w = httptest.NewRecorder()
-	ts.Router.ServeHTTP(w, signResolveReq(t, secret, bootID, bytes.Repeat([]byte("a"), 4097), time.Now()))
+	ts.Router.ServeHTTP(w, signResolveReq(t, ts.Config.JWTSecret, bootID, bytes.Repeat([]byte("a"), 4097), time.Now()))
 	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
 
 	// 400 on unknown field or > 16 channel_ids
 	w = httptest.NewRecorder()
-	ts.Router.ServeHTTP(w, signResolveReq(t, secret, bootID, []byte(fmt.Sprintf(`{"user_id":"%s","tier":"premium"}`, uid.String())), time.Now()))
+	ts.Router.ServeHTTP(w, signResolveReq(t, ts.Config.JWTSecret, bootID, []byte(fmt.Sprintf(`{"user_id":"%s","tier":"premium"}`, uid.String())), time.Now()))
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 
 	tooMany := make([]string, 17)
@@ -121,12 +120,12 @@ func TestVoiceEntitlementsResolve_EndToEnd(t *testing.T) {
 	tooManyBody, err := json.Marshal(map[string]any{"user_id": uid.String(), "channel_ids": tooMany})
 	require.NoError(t, err)
 	w = httptest.NewRecorder()
-	ts.Router.ServeHTTP(w, signResolveReq(t, secret, bootID, tooManyBody, time.Now()))
+	ts.Router.ServeHTTP(w, signResolveReq(t, ts.Config.JWTSecret, bootID, tooManyBody, time.Now()))
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 
 	// 404 on unknown user
 	w = httptest.NewRecorder()
-	ts.Router.ServeHTTP(w, signResolveReq(t, secret, bootID, []byte(fmt.Sprintf(`{"user_id":"%s"}`, uuid.New().String())), time.Now()))
+	ts.Router.ServeHTTP(w, signResolveReq(t, ts.Config.JWTSecret, bootID, []byte(fmt.Sprintf(`{"user_id":"%s"}`, uuid.New().String())), time.Now()))
 	assert.Equal(t, http.StatusNotFound, w.Code)
 
 	// 200 with fresh DB + channel uplifts
@@ -136,13 +135,13 @@ func TestVoiceEntitlementsResolve_EndToEnd(t *testing.T) {
 	})
 	require.NoError(t, err)
 	w = httptest.NewRecorder()
-	ts.Router.ServeHTTP(w, signResolveReq(t, secret, bootID, reqBody, time.Now()))
+	ts.Router.ServeHTTP(w, signResolveReq(t, ts.Config.JWTSecret, bootID, reqBody, time.Now()))
 	require.Equal(t, http.StatusOK, w.Code)
 
 	var resp struct {
-		UserTier            string                                   `json:"user_tier"`
-		EntitlementVersion  string                                   `json:"entitlement_version"`
-		BaseEntitlements    entitlements.MediaEntitlements           `json:"base_entitlements"`
+		UserTier            string                                    `json:"user_tier"`
+		EntitlementVersion  string                                    `json:"entitlement_version"`
+		BaseEntitlements    entitlements.MediaEntitlements            `json:"base_entitlements"`
 		ChannelEntitlements map[string]entitlements.MediaEntitlements `json:"channel_entitlements"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
@@ -151,6 +150,47 @@ func TestVoiceEntitlementsResolve_EndToEnd(t *testing.T) {
 	assert.Equal(t, entitlements.MediaFor(entitlements.TierFree), resp.BaseEntitlements)
 	assert.True(t, resp.ChannelEntitlements[chStudio.String()].ChannelAudioUplift)
 	assert.Equal(t, entitlements.MediaForChannel(entitlements.TierFree, entitlements.TierMach1, ""), resp.ChannelEntitlements[chDefault.String()])
+}
+
+func TestVoiceEntitlementsResolve_OmitsMissingChannelAndKeepsUnboostedServerBase(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	bootID := uuid.New().String()
+
+	uid := uuid.New()
+	_, err := ts.DB.Exec(`INSERT INTO users (id, username, email, password_hash) VALUES ($1, $2, $3, 'hash')`,
+		uid, "resolve_base_"+uid.String()[:8], "resolve_base_"+uid.String()[:8]+"@example.com")
+	require.NoError(t, err)
+
+	serverID := uuid.New()
+	_, err = ts.DB.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'GroundspeedSrv', $2)`, serverID, uid)
+	require.NoError(t, err)
+
+	channelID := uuid.New()
+	_, err = ts.DB.Exec(`INSERT INTO channels (id, server_id, name, type, audio_quality_tier) VALUES ($1, $2, 'General', 'voice', NULL)`, channelID, serverID)
+	require.NoError(t, err)
+
+	missingChannelID := uuid.New()
+	body, err := json.Marshal(map[string]any{
+		"user_id":     uid.String(),
+		"channel_ids": []string{channelID.String(), missingChannelID.String()},
+	})
+	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	ts.Router.ServeHTTP(w, signResolveReq(t, ts.Config.JWTSecret, bootID, body, time.Now()))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp struct {
+		BaseEntitlements    entitlements.MediaEntitlements            `json:"base_entitlements"`
+		ChannelEntitlements map[string]entitlements.MediaEntitlements `json:"channel_entitlements"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, entitlements.MediaFor(entitlements.TierFree), resp.BaseEntitlements)
+	assert.Equal(t,
+		entitlements.MediaForChannel(entitlements.TierFree, entitlements.TierGroundspeed, ""),
+		resp.ChannelEntitlements[channelID.String()],
+		"an existing unboosted channel resolves to the base entitlement")
+	assert.NotContains(t, resp.ChannelEntitlements, missingChannelID.String(),
+		"a stale channel ID is intentionally omitted so media can use its base fallback")
 }
 
 func TestEntitlementFanout_TwoReplicasOverNATS(t *testing.T) {
@@ -166,23 +206,22 @@ func TestEntitlementFanout_TwoReplicasOverNATS(t *testing.T) {
 		uid, "fanout_"+uid.String()[:8], "fanout_"+uid.String()[:8]+"@example.com")
 	require.NoError(t, err)
 
-	secret := ts.Config.JWTSecret
 	originHub := &testHubRecorder{}
 	peerHub := &testHubRecorder{}
 
 	originWM := api.NewEntitlementWatermark()
 	peerWM := api.NewEntitlementWatermark()
 
-	originSub := api.NewEntitlementNATSSubscriber(ts.DB, originHub, nc, secret, "", originWM, logger.New("test"))
+	originSub := api.NewEntitlementNATSSubscriber(ts.DB, originHub, nc, ts.Config.JWTSecret, "", originWM, logger.New("test"))
 	require.NoError(t, originSub.Subscribe())
 	defer originSub.Close()
 
-	peerSub := api.NewEntitlementNATSSubscriber(ts.DB, peerHub, nc, secret, "", peerWM, logger.New("test"))
+	peerSub := api.NewEntitlementNATSSubscriber(ts.DB, peerHub, nc, ts.Config.JWTSecret, "", peerWM, logger.New("test"))
 	require.NoError(t, peerSub.Subscribe())
 	defer peerSub.Close()
 	require.NoError(t, nc.Flush())
 
-	notifier := api.NewEntitlementNotifierWithNATS(originHub, nc, secret, originWM, logger.New("test"))
+	notifier := api.NewEntitlementNotifierWithNATS(originHub, nc, ts.Config.JWTSecret, originWM, logger.New("test"))
 	cache := entitlements.NewCache(ts.Redis, ts.DB)
 	require.NoError(t, cache.SetTier(context.Background(), uid.String(), entitlements.TierPremium))
 
