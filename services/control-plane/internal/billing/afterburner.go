@@ -24,8 +24,6 @@ const (
 	afterburnerStatePledging   = "pledging"
 	afterburnerStateActivating = "activating"
 	afterburnerStateActive     = "active"
-	afterburnerStateDissolving = "dissolving"
-	afterburnerStateDissolved  = "dissolved"
 	afterburnerStateCanceled   = "canceled"
 
 	afterburnerPledgeSetupPending    = "setup_pending"
@@ -43,11 +41,9 @@ const (
 	afterburnerErrPoolExists      = "afterburner_pool_exists"
 	afterburnerErrPoolNotFound    = "afterburner_pool_not_found"
 	afterburnerErrNotPledgeable   = "pool_not_pledgeable"
-	afterburnerErrInvalidTier     = "invalid_tier"
 	afterburnerErrInvalidPledge   = "invalid_pledge_amount"
 	afterburnerErrAlreadyPledged  = "already_pledged"
 	afterburnerErrPledgeNotFound  = "pledge_not_found"
-	afterburnerErrPoolClosed      = "pool_not_open"
 	afterburnerErrInvalidServerID = "invalid_server_id"
 	afterburnerErrInvalidPoolID   = "invalid_pool_id"
 )

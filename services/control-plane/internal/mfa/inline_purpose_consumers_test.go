@@ -255,6 +255,8 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 		{stepup.PurposeServerDirectoryUpdate, "mfaenforce.ConfirmTx (directory.UpsertServerDirectory, via mfaenforce.Require)", confirm},
 		{stepup.PurposeServerDirectoryDelete, "mfaenforce.ConfirmTx (directory.DeleteServerDirectory, via mfaenforce.Require)", confirm},
 		{stepup.PurposeServerDirectoryRotateInvite, "mfaenforce.ConfirmTx (directory.RotateDirectoryInvite, via mfaenforce.Require)", confirm},
+		{stepup.PurposeServerAfterburnerPoolCreate, "mfaenforce.ConfirmTx (billing.CreateAfterburnerPool, via mfaenforce.Require)", confirm},
+		{stepup.PurposeServerAfterburnerPoolCancel, "mfaenforce.ConfirmTx (billing.CancelAfterburnerPool, via mfaenforce.Require)", confirm},
 	} {
 		t.Run(string(c.purpose), func(t *testing.T) {
 			userID := iuCreateUser(t, db, iuPassword)
@@ -277,7 +279,7 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 // route passing another route's purpose: that is pinned at the handler, as in
 // internal/users/key_reset_inline_purpose_test.go.
 func TestInlinePurpose_TablesCoverTheClosedSet(t *testing.T) {
-	require.Len(t, stepup.Purposes(), 17+39)
+	require.Len(t, stepup.Purposes(), 17+41)
 }
 
 // TestInlinePurpose_ProductionVerifierCallerCensus makes a new verifier caller
