@@ -26796,7 +26796,7 @@ components:
         is_nsfw:
           type: boolean
           nullable: true
-          description: Optional update to the channel's 18+ NSFW flag (#718). Updating a voice channel syncs its linked text channel.
+          description: Omit this field or send null to keep the current NSFW setting. Send true to enable it or false to clear it. Updating a voice channel also updates its linked text channel.
         emoji:
           type: string
           nullable: true

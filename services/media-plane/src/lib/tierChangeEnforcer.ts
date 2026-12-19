@@ -355,7 +355,7 @@ export class TierChangeEnforcer {
 
   /** Awaits all currently queued per-user enforcement tasks (useful in tests/shutdown). */
   async flush(): Promise<void> {
-    await Promise.allSettled([...this.userQueues.values()]);
+    await Promise.allSettled(this.userQueues.values());
   }
 
   async reconcileActiveUsers(): Promise<void> {

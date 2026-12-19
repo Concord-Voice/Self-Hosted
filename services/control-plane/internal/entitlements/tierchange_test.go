@@ -161,9 +161,9 @@ func TestOnTierChange_CacheTimeoutLeavesDowngradeQueueBudget(t *testing.T) {
 
 type fakePublishingNotifier struct {
 	fakeNotifier
-	publishErr     error
-	published      []publishedTierEvent
-	recordedLocal  []int64
+	publishErr    error
+	published     []publishedTierEvent
+	recordedLocal []int64
 }
 
 type publishedTierEvent struct {
