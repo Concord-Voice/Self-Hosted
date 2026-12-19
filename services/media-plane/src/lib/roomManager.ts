@@ -694,6 +694,10 @@ const PARTICIPANT_PRODUCER_LIMITS: Partial<Record<MediaSource, number>> = {
  */
 export const MAX_RECV_TRANSPORTS_PER_PARTICIPANT = 4;
 
+// A cap can change while a native write awaits. Bound reapplication so an
+// entitlement-update churn cannot hold a transport creation open forever.
+const MAX_INCOMING_BITRATE_CAP_WRITES = 3;
+
 /**
  * Per-producer copy allowance. The Desktop main window holds one copy of each
  * producer (audio and video on separate receive transports) and a live PiP
@@ -3276,9 +3280,6 @@ export class RoomManager {
         throw err;
       }
 
-      // Capture and close a late orphan before starting another worker request.
-      this.assertTransportParticipantCurrent(room, participant, userId, transport, direction);
-
       // The send transport may carry camera, screen, mic, and screen audio at
       // once. `maxManualBitrateBps` is a single-source ceiling, so using it as a
       // transport-wide REMB advisory would throttle a legitimate Free user's
@@ -3292,29 +3293,12 @@ export class RoomManager {
       // patched client can ignore REMB; the observed-ingress policer (#2153)
       // enforces the producer limits separately. If the advisory cannot be
       // installed, refuse the send transport before admission.
-      const incomingBitrateCap = this.incomingBitrateCapForParticipant(participant, direction);
       try {
-        await this.applyIncomingBitrateCap(transport, incomingBitrateCap, {
-          roomId,
-          userId,
-          direction,
-        });
+        await this.configureIncomingBitrateCapAndCommit(room, participant, userId, transport, direction);
       } catch (error) {
-        this.retainNativeTermination(room, participant, [transport.id]);
-        transport.close();
-        if (direction === 'recv') this.releaseRecvTransportReservation(participant);
+        this.discardUncommittedTransport(room, participant, transport, direction);
         throw error;
       }
-
-      // The participant may have left — or reconnected onto a FRESH Participant
-      // object — while bitrate configuration was in flight. Storing here would attach
-      // the transport to a detached object that nothing ever closes and that the
-      // recv cap cannot see. Close the orphan and fail closed (#2032).
-      this.assertTransportParticipantCurrent(room, participant, userId, transport, direction);
-
-      this.assertTransportReadyForCommit(room, participant, transport, direction);
-
-      this.commitTransportToParticipant(room, participant, transport, direction);
 
       this.attachTransportDiagnostics(transport, roomId, userId, direction);
 
@@ -3347,38 +3331,70 @@ export class RoomManager {
     return Math.ceil(deriveLimits(RoomManager.participantCaps(participant)).aggregateBps);
   }
 
-  private assertTransportParticipantCurrent(
+  /**
+   * Writes a stable incoming-bitrate advisory and commits without an await
+   * between its last liveness check and the authoritative participant update.
+   */
+  private async configureIncomingBitrateCapAndCommit(
     room: Room,
     participant: Participant,
     userId: string,
     transport: WebRtcTransport,
     direction: 'send' | 'recv'
+  ): Promise<void> {
+    let incomingBitrateCap = this.incomingBitrateCapForParticipant(participant, direction);
+    this.assertTransportParticipantCurrent(room, participant, userId);
+    this.assertTransportReadyForCommit(room, transport);
+    for (let write = 0; write < MAX_INCOMING_BITRATE_CAP_WRITES; write += 1) {
+      await this.applyIncomingBitrateCap(transport, incomingBitrateCap, {
+        roomId: room.id,
+        userId,
+        direction,
+      });
+      this.assertTransportParticipantCurrent(room, participant, userId);
+      this.assertTransportReadyForCommit(room, transport);
+
+      const currentCap = this.incomingBitrateCapForParticipant(participant, direction);
+      if (currentCap === incomingBitrateCap) {
+        this.commitTransportToParticipant(participant, transport, direction);
+        return;
+      }
+      incomingBitrateCap = currentCap;
+    }
+    throw new Error('Transport bitrate cap changed repeatedly during creation');
+  }
+
+  private assertTransportParticipantCurrent(
+    room: Room,
+    participant: Participant,
+    userId: string
   ): void {
-    if (room.participants.get(userId) === participant && this.voiceParticipantProductive(participant)) return;
+    if (
+      this.rooms.get(room.id) === room &&
+      room.participants.get(userId) === participant &&
+      this.voiceParticipantProductive(participant)
+    )
+      return;
     this.counterHooks.onIceTerminalWithoutConnect?.();
-    this.retainNativeTermination(room, participant, [transport.id]);
-    if (!transport.closed) transport.close();
-    if (direction === 'recv') this.releaseRecvTransportReservation(participant);
     throw new Error('Participant left during transport creation');
   }
 
-  private assertTransportReadyForCommit(
+  private assertTransportReadyForCommit(room: Room, transport: WebRtcTransport): void {
+    // Either native await can complete after the shared listener closes.
+    this.mediasoup.getWebRtcServer(room.router);
+    if (transport.closed) throw new Error('Transport closed during creation');
+  }
+
+  /** Close one uncommitted native transport and release its reservation once. */
+  private discardUncommittedTransport(
     room: Room,
     participant: Participant,
     transport: WebRtcTransport,
     direction: 'send' | 'recv'
   ): void {
-    try {
-      // Either native await can complete after the shared listener closes.
-      // Revalidate before the synchronous participant commit and reply.
-      this.mediasoup.getWebRtcServer(room.router);
-      if (transport.closed) throw new Error('Transport closed during creation');
-    } catch (error) {
-      this.retainNativeTermination(room, participant, [transport.id]);
-      if (!transport.closed) transport.close();
-      if (direction === 'recv') this.releaseRecvTransportReservation(participant);
-      throw error;
-    }
+    this.retainNativeTermination(room, participant, [transport.id]);
+    if (!transport.closed) transport.close();
+    if (direction === 'recv') this.releaseRecvTransportReservation(participant);
   }
 
   private attachTransportDiagnostics(
@@ -6375,21 +6391,18 @@ export class RoomManager {
    * transport. `createTransport`'s pre-check can be passed by two concurrent
    * creates before either reaches `await createWebRtcTransport`, so this is
    * the real, synchronous TOCTOU-safe boundary — re-check here and refuse the
-   * SECOND writer to arrive: close the transport THIS call just created and
-   * throw, never the transport already committed. This replaces the old
+   * SECOND writer to arrive. `createTransportOwned` owns its single discard
+   * path, which closes the transport this call just created. This replaces the old
    * #2032 replace-in-place contract, which let a race silently evict a live
    * send transport (and its producers) out from under its own owner.
    */
   private commitTransportToParticipant(
-    room: Room,
     participant: Participant,
     transport: WebRtcTransport,
     direction: 'send' | 'recv'
   ): void {
     if (direction === 'send') {
       if (participant.sendTransport && !participant.sendTransport.closed) {
-        this.retainNativeTermination(room, participant, [transport.id]);
-        if (!transport.closed) transport.close();
         throw new Error('Participant already has an active send transport');
       }
       participant.sendTransport = transport;

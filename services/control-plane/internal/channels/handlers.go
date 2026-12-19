@@ -1700,6 +1700,11 @@ func newSyncedChannelMoveTarget(preflight channelAuthorityState, channelID strin
 	if req.GroupID != nil {
 		target.groupID = req.GroupID
 	}
+	// Capture before a possible NSFW transition even if no permissions move.
+	// The old NSFW flag can change between preflight and the locked update.
+	if preflight.isVoice() && req.IsNSFW != nil && *req.IsNSFW {
+		target.voiceIDs = []string{channelID}
+	}
 	if !preflight.SyncPermissions || sameOptionalGroupID(preflight.GroupID, target.groupID) {
 		return target
 	}

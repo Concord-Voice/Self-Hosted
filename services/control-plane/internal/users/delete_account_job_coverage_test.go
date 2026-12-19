@@ -359,14 +359,52 @@ func TestErasureWorkerPassMovesPastAFailingJob(t *testing.T) {
 	failErasureStatement(t, "worker_starve", "account_erasure_fence_progress", "UPDATE",
 		fmt.Sprintf("NEW.done AND NEW.user_id = '%s'", failing), false)
 
-	for service.resumeOneErasureJob(context.Background()) {
-	}
+	service.runErasureWorkerPass(context.Background())
 
 	assert.Equal(t, 0, countUsers(t, db, runnable), "the newer job finishes in the same pass")
 	assert.Equal(t, 1, countUsers(t, db, failing), "the failing job leaves its account")
 	var leased bool
 	require.NoError(t, db.QueryRow(`SELECT lease_until > NOW() FROM account_erasure_jobs WHERE user_id = $1`, failing).Scan(&leased))
 	assert.True(t, leased, "the failing job keeps its lease")
+}
+
+// A worker pass uses one fixed database cutoff. Jobs whose leases lapse after
+// that cutoff wait for the next pass even if a slow earlier job lets real time
+// advance beyond their lease.
+func TestErasureWorkerPassDefersJobsThatLapseAfterItsCutoff(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	first, later := testdb.CreateUser(t, db), testdb.CreateUser(t, db)
+	service := newFencedAccountService(t, db)
+	for _, userID := range []uuid.UUID{first, later} {
+		ctx := testdb.ActorContext(context.Background(), t, db, userID.String())
+		require.NoError(t, enqueueForTest(ctx, service, userID))
+	}
+
+	var now time.Time
+	require.NoError(t, db.QueryRow(`SELECT NOW()`).Scan(&now))
+	cutoff := now.Add(-10 * time.Minute)
+	_, err := db.Exec(`
+		UPDATE account_erasure_jobs
+		SET lease_until = CASE
+			WHEN user_id = $1 THEN $3::timestamptz
+			ELSE $4
+		END,
+		requested_at = CASE
+			WHEN user_id = $1 THEN $3::timestamptz
+			ELSE $4
+		END
+		WHERE user_id IN ($1, $2)`,
+		first, later, cutoff.Add(-time.Minute), cutoff.Add(time.Minute))
+	require.NoError(t, err)
+
+	assert.True(t, service.resumeOneErasureJob(context.Background(), cutoff))
+	assert.False(t, service.resumeOneErasureJob(context.Background(), cutoff),
+		"the later job was not eligible at the pass cutoff")
+	assert.Equal(t, 1, countUsers(t, db, later), "the later job has not been run")
+	var attempts int
+	require.NoError(t, db.QueryRow(`SELECT attempts FROM account_erasure_jobs WHERE user_id = $1`, later).Scan(&attempts))
+	assert.Zero(t, attempts)
 }
 
 // A job the worker cannot finish keeps its lease and is reported with its
@@ -389,7 +427,7 @@ func TestErasureWorkerReportsFailuresByClass(t *testing.T) {
 		require.NoError(t, err)
 		failErasureStatement(t, "worker_fail", "account_erasure_fence_progress", "UPDATE", "NEW.done", false)
 
-		assert.True(t, service.resumeOneErasureJob(context.Background()), "a leased job counts though it failed")
+		assert.True(t, service.resumeOneErasureJob(context.Background(), time.Now()), "a leased job counts though it failed")
 
 		assert.Contains(t, out.String(), "level=WARN")
 		assert.Contains(t, out.String(), "Account erasure job did not finish")
@@ -418,7 +456,7 @@ func TestErasureWorkerReportsFailuresByClass(t *testing.T) {
 		require.NoError(t, err)
 		failErasureStatement(t, "worker_stuck", "account_erasure_fence_progress", "UPDATE", "NEW.done", false)
 
-		assert.True(t, service.resumeOneErasureJob(context.Background()), "a leased job counts though it failed")
+		assert.True(t, service.resumeOneErasureJob(context.Background(), time.Now()), "a leased job counts though it failed")
 
 		assert.Contains(t, out.String(), "level=ERROR")
 		assert.Contains(t, out.String(), "Account erasure job keeps failing")
@@ -441,7 +479,7 @@ func TestErasureWorkerReportsFailuresByClass(t *testing.T) {
 		require.NoError(t, err)
 		failErasureStatement(t, "worker_nolog_fail", "account_erasure_fence_progress", "UPDATE", "NEW.done", false)
 
-		assert.NotPanics(t, func() { assert.True(t, service.resumeOneErasureJob(context.Background())) })
+		assert.NotPanics(t, func() { assert.True(t, service.resumeOneErasureJob(context.Background(), time.Now())) })
 	})
 
 	t.Run("lease unavailable", func(t *testing.T) {
@@ -452,12 +490,12 @@ func TestErasureWorkerReportsFailuresByClass(t *testing.T) {
 		var out bytes.Buffer
 		withLog.log = logger.NewWithWriter(&out)
 
-		assert.False(t, withLog.resumeOneErasureJob(context.Background()))
+		assert.False(t, withLog.resumeOneErasureJob(context.Background(), time.Now()))
 		assert.Contains(t, out.String(), "erasure_job_lease")
 		assert.Contains(t, out.String(), "database is closed", "the log carries the lease error")
 
 		withoutLog := NewAccountService(closed, nil)
-		assert.NotPanics(t, func() { assert.False(t, withoutLog.resumeOneErasureJob(context.Background())) })
+		assert.NotPanics(t, func() { assert.False(t, withoutLog.resumeOneErasureJob(context.Background(), time.Now())) })
 	})
 }
 
