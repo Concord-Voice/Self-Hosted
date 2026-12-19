@@ -91,3 +91,63 @@ func TestServerCache_CanonicalizesUUIDForInvalidation(t *testing.T) {
 	require.NoError(t, entitlements.OnServerTierChange(ctx, cache, nil, sid, entitlements.TierMach2, entitlements.TierGroundspeed))
 	assert.Equal(t, entitlements.TierGroundspeed, cache.GetServerTier(ctx, upper))
 }
+
+func TestResolveServerTierCheckedTx_SixHourRenewalBuffer(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	ctx := context.Background()
+	owner := insertUser(t, ts)
+
+	// Create a parent subscription + bundle_boost_slot for bundle_slot tests.
+	var subID, slotID string
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end, stripe_customer_id, stripe_subscription_id)
+		VALUES ($1, 'premium', 'hypersonic_mach2', 'active', 'stripe', NOW() + INTERVAL '30 days', 'cus_buf', 'sub_buf')
+		RETURNING id::text
+	`, owner).Scan(&subID))
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier)
+		VALUES ($1, $2, 'mach2')
+		RETURNING id::text
+	`, subID, owner).Scan(&slotID))
+
+	// bundle_slot 2 hours past period_end -> still live within 6h renewal buffer.
+	sWithin := insertServer(t, ts)
+	_, err := ts.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_end)
+		VALUES ($1, $2, 'mach2', 'active', 'bundle_slot', $3, NOW() - INTERVAL '2 hours')
+	`, sWithin, owner, slotID)
+	require.NoError(t, err)
+	tier, err := entitlements.ResolveServerTierCheckedTx(ctx, ts.DB, sWithin)
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierMach2, tier)
+
+	// bundle_slot 7 hours past period_end -> expired (Groundspeed).
+	sPast := insertServer(t, ts)
+	var slotID2 string
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end, stripe_customer_id, stripe_subscription_id)
+		VALUES ($1, 'premium', 'hypersonic_mach1', 'active', 'stripe', NOW() + INTERVAL '30 days', 'cus_buf2', 'sub_buf2')
+		RETURNING id::text
+	`, owner).Scan(&subID))
+	require.NoError(t, ts.DB.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier)
+		VALUES ($1, $2, 'mach1')
+		RETURNING id::text
+	`, subID, owner).Scan(&slotID2))
+	_, err = ts.DB.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_end)
+		VALUES ($1, $2, 'mach1', 'active', 'bundle_slot', $3, NOW() - INTERVAL '7 hours')
+	`, sPast, owner, slotID2)
+	require.NoError(t, err)
+	tier, err = entitlements.ResolveServerTierCheckedTx(ctx, ts.DB, sPast)
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierGroundspeed, tier)
+
+	// code source has NO 6h renewal buffer: 10 seconds past period_end -> Groundspeed.
+	sCode := insertServer(t, ts)
+	past := time.Now().Add(-10 * time.Second)
+	insertServerSub(t, ts, &sCode, entitlements.TierMach2, "active", &past)
+	tier, err = entitlements.ResolveServerTierCheckedTx(ctx, ts.DB, sCode)
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierGroundspeed, tier)
+}
