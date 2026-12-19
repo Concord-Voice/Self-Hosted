@@ -254,7 +254,10 @@ func (c *Client) Signer(ctx context.Context) (ac.Signer, error) {
 // walk holds one of l's slots and tries each node at most once, starting at
 // the cached leader. It moves on after a node that could not be reached or
 // that answered 503 not_leader, and returns the first other answer with its
-// node's index. A cancelled ctx or an oversize answer ends the walk.
+// node's index. A cancelled ctx or an oversize answer ends the walk. A node
+// that timed out or dropped the connection may still have committed the
+// request; the next node is sent the same stored bytes under the same request
+// id, so it answers not_leader or with the committed outcome.
 func (c *Client) walk(ctx context.Context, l *lane, limit int, newReq func(base string) (*http.Request, error)) (idx, status int, body []byte, err error) {
 	release, err := l.acquire(ctx)
 	if err != nil {

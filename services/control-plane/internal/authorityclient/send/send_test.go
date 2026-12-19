@@ -512,7 +512,9 @@ func TestTheWalkMovesPastANodeThatNeverAnswers(t *testing.T) {
 	t.Cleanup(func() { close(stuck) })
 	leader := newNode(t, answer(http.StatusOK, okBody))
 	c := newClient(t, []string{hung.srv.URL, leader.srv.URL}, hung, leader)
-	c.main.attempt = 200 * time.Millisecond
+	// Long enough for a fresh hybrid TLS 1.3 handshake under -race on a loaded
+	// runner, still well inside ctx(t)'s 10-second deadline.
+	c.main.attempt = 2 * time.Second
 
 	status, body, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
 	require.NoError(t, err, "the hung node must cost one attempt, not the caller's deadline")
