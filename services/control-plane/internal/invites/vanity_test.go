@@ -514,3 +514,37 @@ func TestVanityInvite_ValidationErrorsAndEdgeCases(t *testing.T) {
 	w = doVanityRequest(t, h, http.MethodDelete, "/api/v1/servers/"+serverID.String()+"/vanity-invite", owner.String(), nil)
 	require.Equal(t, http.StatusOK, w.Code)
 }
+
+func TestVanityInvite_PutBodyValidation(t *testing.T) {
+	ts, h, tiers := newVanityTestEnv(t)
+	owner := testhelpers.CreateUser(t, ts.DB)
+	serverID := testhelpers.CreateServer(t, ts.DB, owner)
+	testhelpers.AddServerMember(t, ts.DB, serverID, owner)
+	tiers.setTier(serverID.String(), entitlements.TierMach2)
+
+	r := gin.New()
+	r.PUT("/api/v1/servers/:id/vanity-invite", func(c *gin.Context) {
+		c.Set("user_id", owner.String())
+		c.Next()
+	}, h.PutVanityInvite)
+
+	cases := []struct {
+		name   string
+		body   string
+		status int
+	}{
+		{name: "malformed json", body: `{`, status: http.StatusBadRequest},
+		{name: "unknown field", body: `{"slug":"alpha","extra":1}`, status: http.StatusBadRequest},
+		{name: "trailing json", body: `{"slug":"alpha"}{}`, status: http.StatusBadRequest},
+		{name: "oversized body", body: `{"slug":"` + strings.Repeat("a", 5000) + `"}`, status: http.StatusRequestEntityTooLarge},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/api/v1/servers/"+serverID.String()+"/vanity-invite", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			assert.Equal(t, tc.status, w.Code)
+		})
+	}
+}

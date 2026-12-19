@@ -135,7 +135,7 @@ func TestPlans_FullCatalogInFixedOrder(t *testing.T) {
 	assert.True(t, b.Founders.Active)
 	require.NotNil(t, b.Founders.EndsAt)
 	assert.Equal(t, "2027-05-01T00:00:00Z", *b.Founders.EndsAt)
-	require.Len(t, b.Plans, 16)
+	require.Len(t, b.Plans, 34)
 	want := []struct {
 		plan, interval string
 		unit, founders int64
@@ -159,6 +159,24 @@ func TestPlans_FullCatalogInFixedOrder(t *testing.T) {
 		{PlanWingMach2, "year", 32978, 16489, 1, "mach2", 0},
 		{PlanWingMach3, "month", 4998, 2499, 1, "mach3", 0},
 		{PlanWingMach3, "year", 54978, 27489, 1, "mach3", 0},
+		{PlanSquadron4Mach1, "month", 3299, 1649, 3, "mach1", 0},
+		{PlanSquadron4Mach1, "year", 36289, 18144, 3, "mach1", 0},
+		{PlanSquadron4Mach2, "month", 4299, 2149, 3, "mach2", 0},
+		{PlanSquadron4Mach2, "year", 47289, 23644, 3, "mach2", 0},
+		{PlanSquadron4Mach3, "month", 6299, 3149, 3, "mach3", 0},
+		{PlanSquadron4Mach3, "year", 69289, 34644, 3, "mach3", 0},
+		{PlanSquadron8Mach1, "month", 6299, 3149, 7, "mach1", 0},
+		{PlanSquadron8Mach1, "year", 69289, 34644, 7, "mach1", 0},
+		{PlanSquadron8Mach2, "month", 7299, 3649, 7, "mach2", 0},
+		{PlanSquadron8Mach2, "year", 80289, 40144, 7, "mach2", 0},
+		{PlanSquadron8Mach3, "month", 9299, 4649, 7, "mach3", 0},
+		{PlanSquadron8Mach3, "year", 102289, 51144, 7, "mach3", 0},
+		{PlanSquadron12Mach1, "month", 9499, 4749, 11, "mach1", 0},
+		{PlanSquadron12Mach1, "year", 104489, 52244, 11, "mach1", 0},
+		{PlanSquadron12Mach2, "month", 10499, 5249, 11, "mach2", 0},
+		{PlanSquadron12Mach2, "year", 115489, 57744, 11, "mach2", 0},
+		{PlanSquadron12Mach3, "month", 12499, 6249, 11, "mach3", 0},
+		{PlanSquadron12Mach3, "year", 137489, 68744, 11, "mach3", 0},
 	}
 	for i, w := range want {
 		p := b.Plans[i]
@@ -179,8 +197,8 @@ func TestPlans_FullCatalogInFixedOrder(t *testing.T) {
 		require.NotNil(t, p.TrialDays)
 		assert.Equal(t, w.trial, *p.TrialDays)
 	}
-	// Verify lookup_keys batching (16 personal prices -> 2 GET /v1/prices requests of <= 10 keys).
-	assert.Len(t, env.Fake.requestsTo(http.MethodGet, pricesPath), 2)
+	// Verify lookup_keys batching (34 personal prices -> 4 GET /v1/prices requests of <= 10 keys).
+	assert.Len(t, env.Fake.requestsTo(http.MethodGet, pricesPath), 4)
 }
 
 func TestPlans_FoundersBoundary(t *testing.T) {
@@ -221,7 +239,7 @@ func TestPlans_PurchaseAvailableFollowsGate(t *testing.T) {
 			env := newPlanEnv(t, tt.cfg)
 			b := decodePlans(t, getPlans(env.Svc, user))
 			assert.Equal(t, tt.want, b.PurchaseAvailable)
-			assert.Len(t, b.Plans, 16, "the catalog is shown whatever the mode")
+			assert.Len(t, b.Plans, 34, "the catalog is shown whatever the mode")
 		})
 	}
 }

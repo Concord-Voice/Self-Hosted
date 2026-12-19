@@ -105,6 +105,9 @@ func (c *notificationOrderConn) ExecContext(ctx context.Context, q string, a []d
 		c.s.mu.Unlock()
 		return driver.RowsAffected(1), nil
 	}
+	if q == consumeConversionGraceSQL {
+		return driver.RowsAffected(0), nil
+	}
 	return nil, fmt.Errorf("unexpected Exec %s", q)
 }
 func (c *notificationOrderConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {

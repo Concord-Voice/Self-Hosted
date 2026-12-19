@@ -95,7 +95,7 @@ func TestEntitlementWatermark_MonotonicBoundsAndTTL(t *testing.T) {
 
 func TestEntitlementNATSSubscriber_RejectsForgedOversizedAndDuplicate(t *testing.T) {
 	hub := &natsSubBroadcaster{}
-	secret := "super-secret-jwt-key"
+	secret := t.Name()
 	wm := NewEntitlementWatermark()
 	sub := NewEntitlementNATSSubscriber(nil, hub, nil, secret, config.InstanceTypeSelfHosted, wm, logger.New("test"))
 	defer sub.Close()
@@ -129,7 +129,7 @@ func TestEntitlementNATSSubscriber_RejectsForgedOversizedAndDuplicate(t *testing
 
 func TestEntitlementNATSSubscriber_DowngradeDisconnectsEvenOnDBResolveError(t *testing.T) {
 	hub := &natsSubBroadcaster{}
-	secret := "super-secret-jwt-key"
+	secret := t.Name()
 	sub := NewEntitlementNATSSubscriber(nil, hub, nil, secret, "hosted", NewEntitlementWatermark(), logger.New("test"))
 	defer sub.Close()
 
@@ -150,7 +150,7 @@ func TestEntitlementNATSSubscriber_DowngradeDisconnectsEvenOnDBResolveError(t *t
 
 func TestEntitlementNATSSubscriber_OutOfOrderDowngradeAndSaturation(t *testing.T) {
 	hub := &natsSubBroadcaster{}
-	secret := "super-secret-jwt-key"
+	secret := t.Name()
 	sub := NewEntitlementNATSSubscriber(nil, hub, nil, secret, config.InstanceTypeSelfHosted, nil, nil)
 	defer sub.Close()
 
@@ -221,8 +221,10 @@ func TestEntitlementNATSSubscriber_OutOfOrderDowngradeAndSaturation(t *testing.T
 
 type failingHub struct{}
 
-func (failingHub) DisconnectUserContext(context.Context, uuid.UUID) bool                        { return false }
-func (failingHub) BroadcastToUserContext(context.Context, uuid.UUID, websocket.OutgoingMessage) bool { return false }
+func (failingHub) DisconnectUserContext(context.Context, uuid.UUID) bool { return false }
+func (failingHub) BroadcastToUserContext(context.Context, uuid.UUID, websocket.OutgoingMessage) bool {
+	return false
+}
 func (failingHub) BroadcastToServerContext(context.Context, uuid.UUID, websocket.OutgoingMessage) bool {
 	return false
 }

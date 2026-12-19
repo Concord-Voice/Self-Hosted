@@ -398,19 +398,32 @@ func (s *AccountService) RunErasureWorker(ctx context.Context, interval time.Dur
 			return
 		case <-ticker.C:
 		}
-		for ctx.Err() == nil {
-			if !s.resumeOneErasureJob(ctx) {
-				break
-			}
+		s.runErasureWorkerPass(ctx)
+	}
+}
+
+// runErasureWorkerPass resumes each job whose lease had lapsed when this pass
+// started. A job that lapses while a slow earlier job runs waits for the next
+// pass, so it cannot be selected twice in one pass.
+func (s *AccountService) runErasureWorkerPass(ctx context.Context) {
+	var eligibleBefore time.Time
+	if err := s.db.QueryRowContext(ctx, `SELECT NOW()`).Scan(&eligibleBefore); err != nil {
+		if s.log != nil {
+			s.log.Warn("Account erasure worker could not start pass",
+				"failure_class", "erasure_job_lease", "error", erasureLogError(err))
+		}
+		return
+	}
+	for ctx.Err() == nil {
+		if !s.resumeOneErasureJob(ctx, eligibleBefore) {
+			return
 		}
 	}
 }
 
-// resumeOneErasureJob leases and runs one queued job. It reports whether it
-// leased a job, finished or not, so the worker takes the next one at once: a
-// failed job keeps its lease, and older jobs that keep failing cannot hold
-// back a newer one.
-func (s *AccountService) resumeOneErasureJob(ctx context.Context) bool {
+// resumeOneErasureJob reports whether the worker leased a job. A failed
+// attempt retains its lease so the same pass can move on to newer work.
+func (s *AccountService) resumeOneErasureJob(ctx context.Context, eligibleBefore time.Time) bool {
 	var userID uuid.UUID
 	var attempts int
 	err := s.db.QueryRowContext(ctx, `
@@ -418,12 +431,12 @@ func (s *AccountService) resumeOneErasureJob(ctx context.Context) bool {
 		SET lease_until = NOW() + $1 * INTERVAL '1 second', attempts = attempts + 1
 		WHERE user_id = (
 			SELECT user_id FROM account_erasure_jobs
-			WHERE lease_until IS NULL OR lease_until < NOW()
+			WHERE lease_until IS NULL OR lease_until < $2
 			ORDER BY requested_at LIMIT 1)
 		  -- Re-checked on the newest row version, so two workers that pick
 		  -- the same job lease it once: the second updates no row.
-		  AND (lease_until IS NULL OR lease_until < NOW())
-		RETURNING user_id, attempts`, int(erasureJobLease/time.Second)).Scan(&userID, &attempts)
+		  AND (lease_until IS NULL OR lease_until < $2)
+		RETURNING user_id, attempts`, int(erasureJobLease/time.Second), eligibleBefore).Scan(&userID, &attempts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false
 	}
