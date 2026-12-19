@@ -47,7 +47,7 @@ func TestNothingInTheServerDependsOnTheClient(t *testing.T) {
 	}
 }
 
-// outboxTable is the outbox's table, which migration 000245 creates.
+// outboxTable is the outbox's table, which migration 000250 creates.
 const outboxTable = "authority_outbox"
 
 // TestOnlyTheClientNamesTheOutboxTable pins that no Go source outside
