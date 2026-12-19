@@ -95,31 +95,25 @@ func parseServerSubFields(sub *stripe.Subscription, env string) (tier string, pe
 }
 
 func resolveServerTierTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID) (string, error) {
-	var tier string
-	err := tx.QueryRowContext(ctx, `
-		SELECT tier
-		FROM server_subscriptions
-		WHERE server_id = $1
-		  AND status IN ('active', 'trialing', 'past_due')
-		  AND (
-			(source = 'stripe' AND current_period_end > NOW() - INTERVAL '6 hours')
-			OR (source <> 'stripe' AND (current_period_end IS NULL OR current_period_end > NOW()))
-		  )
-		ORDER BY CASE tier
-			WHEN 'mach3' THEN 3
-			WHEN 'mach2' THEN 2
-			WHEN 'mach1' THEN 1
-			ELSE 0
-		END DESC
-		LIMIT 1
-	`, serverID).Scan(&tier)
-	if errors.Is(err, sql.ErrNoRows) {
-		return entitlements.TierGroundspeed, nil
+	return entitlements.ResolveServerTierCheckedTx(ctx, tx, serverID.String())
+}
+
+func syncVanityInviteGraceTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID, _, after string) error {
+	if entitlements.ForServer(after).AllowVanityInvite {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE server_vanity_invites
+			SET grace_expires_at = NULL, updated_at = NOW()
+			WHERE server_id = $1 AND grace_expires_at IS NOT NULL
+		`, serverID)
+		return err
 	}
-	if err != nil {
-		return entitlements.TierGroundspeed, err
-	}
-	return tier, nil
+	_, err := tx.ExecContext(ctx, `
+		UPDATE server_vanity_invites
+		SET grace_expires_at = NOW() + INTERVAL '30 days',
+		    updated_at = NOW()
+		WHERE server_id = $1 AND slug IS NOT NULL AND grace_expires_at IS NULL
+	`, serverID)
+	return err
 }
 
 type storedServerSub struct {
@@ -339,6 +333,9 @@ func (s *Service) writeServerSubscription(ctx context.Context, conn *sql.Conn, s
 		out.serverAfter, err = resolveServerTierTx(ctx, tx, targetServerID.UUID)
 		if err != nil {
 			return reconcileOutcome{}, withStage(stageTierAfter, fmt.Errorf("billing: server reconcile: tier after: %w", err))
+		}
+		if err := syncVanityInviteGraceTx(ctx, tx, targetServerID.UUID, out.serverBefore, out.serverAfter); err != nil {
+			return reconcileOutcome{}, withStage(stageTierAfter, fmt.Errorf("billing: server reconcile: vanity grace: %w", err))
 		}
 	} else {
 		out.serverBefore = entitlements.TierGroundspeed

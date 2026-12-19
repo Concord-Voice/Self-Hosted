@@ -7,9 +7,20 @@ import (
 )
 
 func clearDeletedServerSubscriptionsTx(ctx context.Context, tx *sql.Tx, serverID string) (retErr error) {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE bundle_boost_slots
+		SET assigned_server_id = NULL,
+		    requested_by_user_id = NULL,
+		    updated_at = NOW()
+		WHERE assigned_server_id = $1
+	`, serverID); err != nil {
+		return fmt.Errorf("clear deleted server boost slots: %w", err)
+	}
+
 	rows, err := tx.QueryContext(ctx, `
 		UPDATE server_subscriptions
 		SET server_id = NULL,
+		    status = CASE WHEN source = 'bundle_slot' THEN 'canceled' ELSE status END,
 		    updated_at = NOW()
 		WHERE server_id = $1
 		RETURNING source, status, stripe_subscription_id

@@ -631,6 +631,28 @@ func TestValidateRedemptionAdminToken(t *testing.T) {
 	})
 }
 
+func TestValidateDirectoryAdminToken(t *testing.T) {
+	t.Run("unset is allowed (HTTP admin directory endpoints disabled)", func(t *testing.T) {
+		cfg := validProductionConfig()
+		cfg.DirectoryAdminToken = ""
+		assert.NoError(t, cfg.validate())
+	})
+
+	t.Run("valid 32+ char token allowed", func(t *testing.T) {
+		cfg := validProductionConfig()
+		cfg.DirectoryAdminToken = "0123456789abcdef0123456789abcdef" //nolint:gosec // 32-char test fixture // pragma: allowlist secret
+		assert.NoError(t, cfg.validate())
+	})
+
+	t.Run("short token is fatal", func(t *testing.T) {
+		cfg := validProductionConfig()
+		cfg.DirectoryAdminToken = "too-short"
+		err := cfg.validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "DIRECTORY_ADMIN_TOKEN")
+	})
+}
+
 func TestParseTrustedProxyCIDRs(t *testing.T) {
 	t.Run("empty input returns empty slice", func(t *testing.T) {
 		cidrs, err := parseTrustedProxyCIDRs("")

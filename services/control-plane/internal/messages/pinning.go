@@ -168,12 +168,13 @@ func (h *Handler) lockChannelMessageMutationWithOptionsTx(c *gin.Context, tx *sq
 		required: required, genericMsg: genericMsg,
 		manageAllCoversOwn: manageAllCoversOwn,
 	}
-	channelType, locked := h.lockMessageChannelTx(c.Request.Context(), c, tx, authorization)
+	channelType, isNSFW, locked := h.lockMessageChannelTx(c.Request.Context(), c, tx, authorization)
 	if !locked {
 		return "", "", "", false
 	}
 	if !h.lockCurrentMessageMembership(c.Request.Context(), c, tx, serverID, userID, genericMsg) ||
-		!h.authorizeMessageChannelTx(c.Request.Context(), c, tx, authorization, channelType) {
+		!h.authorizeMessageChannelTx(c.Request.Context(), c, tx, authorization, channelType) ||
+		!h.enforceChannelNSFWAccess(c, tx, userID, isNSFW, genericMsg) {
 		return "", "", "", false
 	}
 	var lockedMessageID string
@@ -265,6 +266,9 @@ func (h *Handler) PinMessage(c *gin.Context) {
 
 	channelID, serverID := mctx.channelID, mctx.serverID
 	if !h.requirePinPermission(c, serverID, userID, channelID, errMsgPinFailed) {
+		return
+	}
+	if !h.enforceChannelNSFWAccess(c, h.db, userID, mctx.isNSFW, errMsgPinFailed) {
 		return
 	}
 
@@ -436,6 +440,9 @@ func (h *Handler) UnpinMessage(c *gin.Context) {
 
 	channelID, serverID := mctx.channelID, mctx.serverID
 	if !h.requirePinPermission(c, serverID, userID, channelID, errMsgUnpinFailed) {
+		return
+	}
+	if !h.enforceChannelNSFWAccess(c, h.db, userID, mctx.isNSFW, errMsgUnpinFailed) {
 		return
 	}
 

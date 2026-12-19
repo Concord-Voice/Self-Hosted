@@ -11,6 +11,7 @@ import (
 type serverVoiceState struct {
 	channelName string
 	serverName  string
+	isNSFW      bool
 }
 
 func loadServerVoiceState(
@@ -21,7 +22,7 @@ func loadServerVoiceState(
 ) (serverVoiceState, error) {
 	var state serverVoiceState
 	err := db.QueryRowContext(ctx, `
-		SELECT c.name, s.name
+		SELECT c.name, s.name, c.is_nsfw
 		FROM channels c
 		JOIN servers s ON s.id = c.server_id
 		JOIN server_members sm ON sm.server_id = c.server_id AND sm.user_id = $3
@@ -31,6 +32,7 @@ func loadServerVoiceState(
 	`, input.Context.ServerID, input.Context.ChannelID, senderID).Scan(
 		&state.channelName,
 		&state.serverName,
+		&state.isNSFW,
 	)
 	if err != nil {
 		return serverVoiceState{}, fmt.Errorf("read server voice state: %w", err)

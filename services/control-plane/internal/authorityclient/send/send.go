@@ -1,0 +1,297 @@
+// Package send is the control plane's transport to the account authority:
+// HTTP/1.1 over tlspin's pinned mutual TLS, which offers only the hybrid
+// post-quantum group, a walk over the configured nodes that follows the
+// leader, and the contract's size caps on every body.
+//
+// It sends the bytes it is given and signs nothing. It imports nothing that
+// can sign, so a retry can only resend bytes that were already stored. It
+// starts no goroutine of its own and polls nothing: every connection is made
+// by a caller's request.
+package send
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"sync/atomic"
+	"time"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/tlspin"
+	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
+)
+
+// Lane is a share of the client's connections. Each lane has its own pool
+// and its own slots, so a burst on one cannot take the other's.
+type Lane int
+
+// The lanes. Registration has a small reservation of its own, so a backlog
+// on the main lane never holds up a new account.
+const (
+	LaneMain Lane = iota + 1
+	LaneRegistration
+)
+
+// Endpoint is an authority route Post may send to.
+type Endpoint string
+
+// The POST routes whose request is a signed submission and whose answer is a
+// `committed`, `device-committed`, `refused` or `error` message.
+const (
+	EndpointTransactions       Endpoint = "/v1/transactions"
+	EndpointDeviceTransactions Endpoint = "/v1/device-transactions"
+)
+
+// signerPath is the authority's state read. Every node answers it, leader or
+// standby.
+const signerPath = "/v1/signer"
+
+const (
+	dialTimeout      = 2 * time.Second
+	handshakeTimeout = 5 * time.Second // the authority's own handshake bound
+	idleTimeout      = 30 * time.Second
+	mainSlots        = 8
+	registrationSlot = 2
+)
+
+// The body caps, all the contract's. RequestCap is a `submit`'s cap, the
+// largest body either Endpoint takes. ResponseCap is a `bundle`'s cap, which
+// holds the largest answer either Endpoint gives. signerCap holds the largest
+// `signer`: its trust field at CapTrust bytes, base64-encoded, plus CapAnchors
+// for the other fields, which together encode in well under 1 KiB.
+const (
+	RequestCap  = ac.CapSubmit
+	ResponseCap = ac.CapBundle
+)
+
+var signerCap = base64.StdEncoding.EncodedLen(ac.CapTrust) + ac.CapAnchors
+
+var (
+	// ErrRequestTooLarge is a body over RequestCap, refused before any I/O.
+	ErrRequestTooLarge = errors.New("send: the request is larger than the contract's cap")
+	// ErrResponseTooLarge is an answer over its cap; reading stops one byte
+	// past it.
+	ErrResponseTooLarge = errors.New("send: the response is larger than the contract's cap")
+	// ErrNotLeader is a node's 503 not_leader.
+	ErrNotLeader = errors.New("send: the node is not the leader")
+	// ErrNoAuthority is a call that tried every node once and none answered.
+	ErrNoAuthority = errors.New("send: no authority node answered")
+
+	errEndpoint = errors.New("send: unknown endpoint")
+	errLane     = errors.New("send: unknown lane")
+)
+
+// lane is one pool and the slots that bound the calls in flight on it.
+type lane struct {
+	client *http.Client
+	slots  chan struct{}
+}
+
+// Client is the transport. It is safe for concurrent use.
+type Client struct {
+	urls   []string
+	leader atomic.Int64 // index into urls of the node that last answered as leader
+	main   *lane
+	reg    *lane
+}
+
+// New builds a Client for urls, each "https://host[:port]" as
+// authorityclient's loader checked it. The client certificate is minted from
+// cpTLSKey with the ClientAuth EKU, and the authority must present a leaf
+// whose key is one of authorityPoints. New opens no connection.
+func New(urls []string, cpTLSKey *ecdsa.PrivateKey, authorityPoints [][]byte) (*Client, error) {
+	if len(urls) == 0 {
+		return nil, errors.New("send: no authority URL")
+	}
+	cert, err := tlspin.Mint(cpTLSKey, x509.ExtKeyUsageClientAuth)
+	if err != nil {
+		return nil, err
+	}
+	tc, err := tlspin.ClientConfig(cert, authorityPoints)
+	if err != nil {
+		return nil, fmt.Errorf("send: the authority TLS points: %w", err)
+	}
+	return &Client{urls: slices.Clone(urls), main: newLane(tc, mainSlots), reg: newLane(tc, registrationSlot)}, nil
+}
+
+// newLane is a pool of at most slots connections per node and slots calls in
+// flight across all nodes. HTTP/1.1 only: TLSNextProto is empty and not nil,
+// and ForceAttemptHTTP2 is false. Proxy is nil, so no proxy is used whatever
+// the environment says; compression is off, so a body is read as sent; and
+// redirects are returned, never followed.
+func newLane(tc *tls.Config, slots int) *lane {
+	tr := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
+		TLSClientConfig:     tc.Clone(),
+		TLSHandshakeTimeout: handshakeTimeout,
+		TLSNextProto:        map[string]func(string, *tls.Conn) http.RoundTripper{},
+		ForceAttemptHTTP2:   false,
+		DisableCompression:  true,
+		MaxConnsPerHost:     slots,
+		MaxIdleConnsPerHost: slots,
+		IdleConnTimeout:     idleTimeout,
+	}
+	return &lane{
+		client: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
+		slots: make(chan struct{}, slots),
+	}
+}
+
+// acquire takes one of the lane's slots, or gives up with ctx.
+func (l *lane) acquire(ctx context.Context) (release func(), err error) {
+	select {
+	case l.slots <- struct{}{}:
+		return func() { <-l.slots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// Post sends body to ep on ln's lane and returns the status and body of the
+// first node that answers other than 503 not_leader. A body over RequestCap
+// is refused before any I/O; an answer over ResponseCap is an error. The
+// caller's ctx bounds the whole call, the walk included.
+func (c *Client) Post(ctx context.Context, ln Lane, ep Endpoint, body []byte) (status int, respBody []byte, err error) {
+	if ep != EndpointTransactions && ep != EndpointDeviceTransactions {
+		return 0, nil, errEndpoint
+	}
+	if len(body) > RequestCap {
+		return 0, nil, ErrRequestTooLarge
+	}
+	var l *lane
+	switch ln {
+	case LaneMain:
+		l = c.main
+	case LaneRegistration:
+		l = c.reg
+	default:
+		return 0, nil, errLane
+	}
+	idx, status, respBody, err := c.walk(ctx, l, ResponseCap, func(base string) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+string(ep), bytes.NewReader(body))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		return req, err
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	c.leader.Store(int64(idx))
+	return status, respBody, nil
+}
+
+// Signer is one read of GET /v1/signer on the main lane, decoded. Every node
+// answers it, so the walk moves only past a node that cannot be reached, and
+// the leader cache moves only to a node that reports itself leader.
+func (c *Client) Signer(ctx context.Context) (ac.Signer, error) {
+	idx, status, body, err := c.walk(ctx, c.main, signerCap, func(base string) (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, base+signerPath, nil)
+	})
+	if err != nil {
+		return ac.Signer{}, err
+	}
+	if status != http.StatusOK {
+		code := "unreadable"
+		if e, derr := ac.DecodeErrorEnvelope(body); derr == nil {
+			code = e.Code // an enum value, never free text
+		}
+		return ac.Signer{}, fmt.Errorf("send: authority URL %d: the signer read answered %d %s", idx+1, status, code)
+	}
+	s, err := ac.DecodeSigner(body)
+	if err != nil {
+		return ac.Signer{}, fmt.Errorf("send: authority URL %d: the signer: %w", idx+1, err)
+	}
+	if s.Role == "leader" {
+		c.leader.Store(int64(idx))
+	}
+	return s, nil
+}
+
+// walk holds one of l's slots and tries each node at most once, starting at
+// the cached leader. It moves on after a node that could not be reached or
+// that answered 503 not_leader, and returns the first other answer with its
+// node's index. A cancelled ctx or an oversize answer ends the walk.
+func (c *Client) walk(ctx context.Context, l *lane, limit int, newReq func(base string) (*http.Request, error)) (idx, status int, body []byte, err error) {
+	release, err := l.acquire(ctx)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	defer release()
+	start := int(c.leader.Load())
+	var last error
+	for i := range c.urls {
+		idx = (start + i) % len(c.urls)
+		status, body, err = l.once(newReq, c.urls[idx], limit)
+		switch {
+		case ctx.Err() != nil:
+			return 0, 0, nil, ctx.Err()
+		case errors.Is(err, ErrResponseTooLarge):
+			return 0, 0, nil, fmt.Errorf("authority URL %d: %w", idx+1, err)
+		case err != nil:
+			last = fmt.Errorf("authority URL %d: %w", idx+1, err)
+		case notLeader(status, body):
+			last = fmt.Errorf("authority URL %d: %w", idx+1, ErrNotLeader)
+		default:
+			return idx, status, body, nil
+		}
+	}
+	return 0, 0, nil, fmt.Errorf("%w: %w", ErrNoAuthority, last)
+}
+
+// once is one request to one node, its answer read up to limit.
+func (l *lane) once(newReq func(base string) (*http.Request, error), base string, limit int) (int, []byte, error) {
+	req, err := newReq(base)
+	if err != nil {
+		return 0, nil, errors.New("send: the request could not be built")
+	}
+	resp, err := l.client.Do(req)
+	if err != nil {
+		return 0, nil, quiet(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
+	if err != nil {
+		return 0, nil, quiet(err)
+	}
+	if len(b) > limit {
+		return 0, nil, ErrResponseTooLarge
+	}
+	return resp.StatusCode, b, nil
+}
+
+// notLeader is the authority's standby answer exactly: 503 with the `error`
+// envelope whose code is not_leader.
+func notLeader(status int, body []byte) bool {
+	if status != http.StatusServiceUnavailable {
+		return false
+	}
+	e, err := ac.DecodeErrorEnvelope(body)
+	return err == nil && e.Code == string(ac.ErrorNotLeader)
+}
+
+// quiet drops the URL and the addresses net/http and net put in an error's
+// text, keeping its cause for errors.Is: an error names the node by its
+// position in the list, never by its address.
+func quiet(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	var oe *net.OpError
+	if errors.As(err, &oe) && oe.Err != nil {
+		return fmt.Errorf("%s: %w", oe.Op, oe.Err)
+	}
+	return err
+}

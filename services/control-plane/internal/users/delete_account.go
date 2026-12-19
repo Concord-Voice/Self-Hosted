@@ -192,6 +192,16 @@ type ErasedSeat struct {
 // erasure commits. Best effort: it returns nothing.
 type ErasedSeatNotifier func(ctx context.Context, seats []ErasedSeat)
 
+// ErasedBoostSlot names a server whose bundle boost slot was detached by account
+// erasure, together with the tier it held before detachment.
+type ErasedBoostSlot struct {
+	ServerID uuid.UUID
+	OldTier  string
+}
+
+// ErasedBoostSlotNotifier pushes server tier updates after account erasure.
+type ErasedBoostSlotNotifier func(ctx context.Context, slots []ErasedBoostSlot)
+
 // erasedSeatsQuery reads, before the cascade, the active seats the user pays
 // for (their holders) and the open seats the user holds or was invited to
 // (their payers). Read-only: the cascade deletes the rows (spec §10 step 2).
@@ -203,6 +213,7 @@ const erasedSeatsQuery = `SELECT id, holder_user_id, TRUE FROM subscription_seat
 
 type committedAccountDeletion struct {
 	seats            []ErasedSeat
+	boostSlots       []ErasedBoostSlot
 	channelIDs       pq.StringArray
 	serverIDs        pq.StringArray
 	drained          drainedObligation
@@ -301,7 +312,8 @@ type AccountService struct {
 
 	// seatsErased pushes the survivors of erased Wing seats. nil (billing not
 	// configured) skips the push; the cascade still frees every seat.
-	seatsErased ErasedSeatNotifier
+	seatsErased      ErasedSeatNotifier
+	boostSlotsErased ErasedBoostSlotNotifier
 }
 
 // NewAccountService constructs an AccountService. The logger is optional;
@@ -451,6 +463,11 @@ func (s *AccountService) SetActivitySettingsCleanupHandler(handler *Handler) {
 // SetErasedSeatNotifier binds the post-commit Wing seat pushes (#2033 PR-5).
 func (s *AccountService) SetErasedSeatNotifier(notify ErasedSeatNotifier) {
 	s.seatsErased = notify
+}
+
+// SetErasedBoostSlotNotifier binds post-commit bundle boost slot server tier pushes.
+func (s *AccountService) SetErasedBoostSlotNotifier(notify ErasedBoostSlotNotifier) {
+	s.boostSlotsErased = notify
 }
 
 // SetChannelKeyFencer binds the server channel key fence the erasure runs for
@@ -615,6 +632,9 @@ func (s *AccountService) finishCommittedErasure(
 	s.deliverErasureDMFences(ctx, committed.dmFences)
 	if s.seatsErased != nil && len(committed.seats) > 0 {
 		s.seatsErased(ctx, committed.seats)
+	}
+	if s.boostSlotsErased != nil && len(committed.boostSlots) > 0 {
+		s.boostSlotsErased(ctx, committed.boostSlots)
 	}
 	if mfaCode == "" {
 		return
@@ -1118,6 +1138,10 @@ func (s *AccountService) deleteAccountTx(
 	// explicit membership delete removes, and before deleteIncompleteChannelsTx,
 	// so each server's full channel set is locked in the D16 order before that
 	// call locks a subset of it. Owned servers are deleted by the cascade.
+	ownedServerIDs, err := lockBoostSlotServersForErasureTx(ctx, tx, lockedUserID)
+	if err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
+	}
 	if out.dmFences, err = fenceErasedDMConversationsTx(ctx, tx, lockedUserID, participatedConversations); err != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
@@ -1204,6 +1228,9 @@ func (s *AccountService) deleteAccountTx(
 	}
 
 	if out.seats, err = captureErasedSeats(ctx, tx, lockedUserID); err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
+	}
+	if out.boostSlots, err = detachErasedBoostSlotsTx(ctx, tx, lockedUserID, ownedServerIDs); err != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
 
@@ -1585,6 +1612,26 @@ func deleteIncompleteChannelsTx(
 	); err != nil {
 		return nil, nil, fmt.Errorf("delete account: delete incomplete channels: %w", err)
 	}
+	if len(serverIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			SELECT pg_advisory_xact_lock(hashtext('directory_nsfw_ratio:' || s::text))
+			FROM (SELECT DISTINCT unnest($1::uuid[]) AS s ORDER BY s) locked
+		`, pq.Array(serverIDs)); err != nil {
+			return nil, nil, fmt.Errorf("delete account: lock directory nsfw ratio: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE server_directory_listings sdl
+			SET auto_nsfw = COALESCE((
+				SELECT COUNT(*) > 0 AND (COUNT(*) FILTER (WHERE c.is_nsfw)) * 3 >= COUNT(*)
+				FROM channels c
+				WHERE c.server_id = sdl.server_id AND c.linked_voice_channel_id IS NULL
+			), FALSE),
+			updated_at = NOW()
+			WHERE sdl.server_id = ANY($1::uuid[])
+		`, pq.Array(serverIDs)); err != nil {
+			return nil, nil, fmt.Errorf("delete account: sync directory auto_nsfw: %w", err)
+		}
+	}
 	return channelIDs, serverIDs, nil
 }
 
@@ -1853,4 +1900,176 @@ func captureErasedSeats(ctx context.Context, tx *sql.Tx, userID string) (seats [
 		return nil, fmt.Errorf("delete account: capture wing seats: %w", err)
 	}
 	return seats, nil
+}
+
+// lockBoostSlotServersForErasureTx locks all servers owned by userID and any
+// non-owned servers assigned to userID's bundle boost slots in a single ascending
+// ID order before any channel or bundle_boost_slots locks are taken.
+func lockBoostSlotServersForErasureTx(ctx context.Context, tx *sql.Tx, userID string) ([]uuid.UUID, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, (owner_id = $1) AS is_owned
+		FROM servers
+		WHERE owner_id = $1
+		   OR id IN (
+		       SELECT assigned_server_id
+		       FROM bundle_boost_slots
+		       WHERE owner_user_id = $1 AND assigned_server_id IS NOT NULL
+		   )
+		ORDER BY id FOR UPDATE
+	`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("delete account: lock boost slot servers: %w", err)
+	}
+	var ownedServerIDs []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		var isOwned bool
+		if scanErr := rows.Scan(&id, &isOwned); scanErr != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("delete account: scan boost slot server: %w", scanErr)
+		}
+		if isOwned {
+			ownedServerIDs = append(ownedServerIDs, id)
+		}
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("delete account: iterate boost slot servers: %w", iterErr)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return nil, fmt.Errorf("delete account: close boost slot servers: %w", closeErr)
+	}
+	return ownedServerIDs, nil
+}
+
+// detachErasedBoostSlotsTx detaches any bundle boost slots owned by userID
+// before DELETE FROM users cascades bundle_boost_slots away, removing their
+// linked bundle_slot server_subscriptions rows and arming vanity invite grace on
+// affected servers. ownedServerIDs must already be locked via lockBoostSlotServersForErasureTx.
+func detachErasedBoostSlotsTx(ctx context.Context, tx *sql.Tx, userID string, ownedServerIDs []uuid.UUID) (slots []ErasedBoostSlot, returnErr error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, assigned_server_id, tier
+		FROM bundle_boost_slots
+		WHERE owner_user_id = $1
+		ORDER BY id FOR UPDATE
+	`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("delete account: read bundle boost slots: %w", err)
+	}
+	var slotIDs []uuid.UUID
+	var vanityServerIDs []uuid.UUID
+	for rows.Next() {
+		var slotID uuid.UUID
+		var serverID uuid.NullUUID
+		var tier string
+		if scanErr := rows.Scan(&slotID, &serverID, &tier); scanErr != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("delete account: scan bundle boost slot: %w", scanErr)
+		}
+		slotIDs = append(slotIDs, slotID)
+		if serverID.Valid {
+			if tier == "mach2" || tier == "mach3" {
+				vanityServerIDs = append(vanityServerIDs, serverID.UUID)
+			}
+			slots = append(slots, ErasedBoostSlot{ServerID: serverID.UUID, OldTier: tier})
+		}
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("delete account: iterate bundle boost slots: %w", iterErr)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return nil, fmt.Errorf("delete account: close bundle boost slots: %w", closeErr)
+	}
+	if len(slotIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM server_subscriptions
+			WHERE bundle_slot_id = ANY($1::uuid[]) AND source = 'bundle_slot'
+		`, pq.Array(slotIDs)); err != nil {
+			return nil, fmt.Errorf("delete account: delete bundle slot server subscriptions: %w", err)
+		}
+	}
+	if len(vanityServerIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE server_vanity_invites
+			SET grace_expires_at = NOW() + INTERVAL '30 days',
+			    updated_at = NOW()
+			WHERE server_id = ANY($1::uuid[])
+			  AND slug IS NOT NULL
+			  AND grace_expires_at IS NULL
+			  AND NOT EXISTS (
+				SELECT 1 FROM server_subscriptions ss
+				WHERE ss.server_id = server_vanity_invites.server_id
+				  AND ss.tier IN ('mach2', 'mach3')
+				  AND ss.status IN ('active', 'trialing', 'past_due')
+				  AND (
+					(ss.source IN ('stripe', 'bundle_slot', 'afterburner') AND ss.current_period_end > NOW() - INTERVAL '6 hours')
+					OR (ss.source = 'code' AND (ss.current_period_end IS NULL OR ss.current_period_end > NOW()))
+				  )
+			  )
+		`, pq.Array(vanityServerIDs)); err != nil {
+			return nil, fmt.Errorf("delete account: arm vanity grace on detached servers: %w", err)
+		}
+	}
+	if err := releaseOwnedServerBoostSlotsTx(ctx, tx, userID, ownedServerIDs); err != nil {
+		return nil, err
+	}
+	return slots, nil
+}
+
+// releaseOwnedServerBoostSlotsTx detaches other subscribers' bundle boost slots
+// assigned to servers owned by ownerUserID before DELETE FROM users cascades those
+// servers away, canceling their linked server_subscriptions rows without cooldown.
+// ownedServerIDs must already be locked FOR UPDATE in ascending ID order.
+func releaseOwnedServerBoostSlotsTx(ctx context.Context, tx *sql.Tx, ownerUserID string, ownedServerIDs []uuid.UUID) error {
+	if len(ownedServerIDs) == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id
+		FROM bundle_boost_slots
+		WHERE assigned_server_id = ANY($1::uuid[]) AND owner_user_id <> $2
+		ORDER BY id FOR UPDATE
+	`, pq.Array(ownedServerIDs), ownerUserID)
+	if err != nil {
+		return fmt.Errorf("delete account: read member bundle boost slots: %w", err)
+	}
+	var memberSlotIDs []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("delete account: scan member bundle boost slot: %w", scanErr)
+		}
+		memberSlotIDs = append(memberSlotIDs, id)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		_ = rows.Close()
+		return fmt.Errorf("delete account: iterate member bundle boost slots: %w", iterErr)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return fmt.Errorf("delete account: close member bundle boost slots: %w", closeErr)
+	}
+	if len(memberSlotIDs) == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE bundle_boost_slots
+		SET assigned_server_id = NULL,
+		    requested_by_user_id = NULL,
+		    updated_at = NOW()
+		WHERE id = ANY($1::uuid[])
+	`, pq.Array(memberSlotIDs)); err != nil {
+		return fmt.Errorf("delete account: detach member bundle boost slots: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE server_subscriptions
+		SET server_id = NULL,
+		    status = 'canceled',
+		    updated_at = NOW()
+		WHERE bundle_slot_id = ANY($1::uuid[]) AND source = 'bundle_slot' AND status <> 'canceled'
+	`, pq.Array(memberSlotIDs)); err != nil {
+		return fmt.Errorf("delete account: cancel member bundle slot server subscriptions: %w", err)
+	}
+	return nil
 }

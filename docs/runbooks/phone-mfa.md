@@ -430,16 +430,36 @@ not enforce permits.
 Integrators may supply `api.RouterDependencies.PhonePolicy`. The default
 leaves account eligibility unrestricted. Set `Required` independently of adapter
 initialization so an unavailable adapter cannot disable enforcement. The
-adapter evaluates offers, reservations, dispatch and enrollment activation
-within the caller's transaction. Lock mutable policy rows through commit at
-dispatch and activation. An approval cannot replace a factor after eligibility
-is revoked. Reserve any deployment-specific usage only at dispatch, keyed by
-the dispatch ID. An authorized attempt can consume a rate-limit slot if a
-concurrent stop prevents the send. Keep provider calls outside the transaction. When a
-policy is required but cannot be read, the server denies new phone offers and
-sends. It does not expose account eligibility or policy revisions through the
-public capability. Keep membership, budget, and operator authorization in the
-deployment-owned policy implementation.
+adapter uses the caller's transaction and holds mutable grant rows through
+commit. Keep provider calls outside the transaction. The public capability
+does not expose account eligibility or policy revisions.
+
+Bind the original grant to the server-generated `OperationID` on the first
+committed dispatch. Offers have no operation yet. A reservation can roll
+back. Charge usage only at dispatch, keyed by the per-attempt `DispatchID`.
+Retries must match the original grant. An authorized attempt can consume a
+rate-limit slot if a concurrent stop prevents the send.
+
+Recheck the grant before contacting the provider (`PhonePolicyCheck`),
+before committing an approval (`PhonePolicyApprove`) and when using a fresh
+or saved proof (`PhonePolicyUse`). Enrollment and replacement also require
+`PhonePolicyActivate`. Check every recorded route that can satisfy that
+verification. A provider response can cover more than one route. Keep these
+decisions free of charges and never renew a grant during proof use.
+
+Closing new sends leaves an authorized pending verification usable. A revoked
+or expired grant must stay invalid even if the same account receives a new
+grant for the same destination. Recheck the original expiry on every use,
+including recovery token use. A policy refusal after provider verification
+does not release the destination fence. Withdrawal stays available.
+
+Before enforcing this contract, update every adapter to handle these phases
+and deny unknown phases. Upgrade all verifying replicas and let unbound
+operations expire or reject them. A missing required policy or an adapter
+error blocks verification. Keep grants, budgets and operator permissions in
+the deployment's policy implementation. During rollback, keep verification
+on compatible replicas or suspend it until enforcement is restored. A pause
+on new sends alone cannot protect proof use.
 
 ## Operator checks
 

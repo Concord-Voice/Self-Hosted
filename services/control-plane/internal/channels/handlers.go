@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
@@ -153,6 +154,15 @@ type Handler struct {
 	// afterDMSuccessorAdmitHook runs inside the DM distribution transaction
 	// right after a successor claim is admitted. Nil in production.
 	afterDMSuccessorAdmitHook func(*sql.Tx)
+	// afterWrappedKeyMapsAdmitted runs on a wrap route right after its request
+	// maps pass validateWrappedKeyVersions, before any transaction opens. Nil
+	// in production.
+	afterWrappedKeyMapsAdmitted func()
+	// nsfwRatioHook runs inside channel create/update/delete transactions when
+	// a server's top-level NSFW channel ratio may have changed (#718).
+	nsfwRatioHook NSFWRatioChangeHook
+	// voiceEnforcer rechecks live voice sessions when a voice channel becomes NSFW.
+	voiceEnforcer rbac.VoiceEnforcer
 }
 
 // SetAuthorityHandler wires the RBAC authority coordinator used only for
@@ -198,13 +208,15 @@ type CreateChannelRequest struct {
 	ServerID    string            `json:"server_id" binding:"required,uuid"`
 	Name        string            `json:"name" binding:"required,min=3,max=100"`
 	Type        string            `json:"type" binding:"required,oneof=text voice bulletin"`
+	IsNSFW      bool              `json:"is_nsfw"`
 	Emoji       *string           `json:"emoji,omitempty"`        // Optional custom emoji
 	GroupID     *string           `json:"group_id,omitempty"`     // Channel group (category); nil = uncategorized
 	WrappedKeys map[string]string `json:"wrapped_keys,omitempty"` // user_id → wrapped CSK (required for all channels)
 	// WrappedKeyVersions carries the public_keys.key_version each initial-member
-	// CSK was wrapped against (#2420; optional, fail-open when absent). Guards the
-	// creator's initial wrap against a concurrent recipient key reset, same as the
-	// distribution path.
+	// CSK was wrapped against (#2420). Required: it must name exactly the
+	// WrappedKeys recipients, each at version 1 or higher
+	// (validateWrappedKeyVersions). Guards the creator's initial wrap against a
+	// concurrent recipient key reset, same as the distribution path.
 	WrappedKeyVersions map[string]int `json:"wrapped_key_versions,omitempty"`
 }
 
@@ -214,6 +226,7 @@ const maxChannelsPerServer = 500
 type UpdateChannelRequest struct {
 	Name             string  `json:"name" binding:"required,min=3,max=100"`
 	Type             string  `json:"type" binding:"required,oneof=text voice bulletin"`
+	IsNSFW           *bool   `json:"is_nsfw,omitempty"`
 	Emoji            *string `json:"emoji,omitempty"`
 	AudioQualityTier *string `json:"audio_quality_tier,omitempty"`
 	GroupID          *string `json:"group_id"` // pointer: nil=unchanged, ""=uncategorized, "uuid"=set group
@@ -278,7 +291,7 @@ func (h *Handler) ListChannels(c *gin.Context) {
 
 func (h *Handler) queryVisibleChannels(serverID string, visibleSet map[string]bool) ([]models.Channel, error) {
 	rows, err := h.db.Query(
-		`SELECT id, server_id, name, type, description, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
+		`SELECT id, server_id, name, type, is_nsfw, description, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
 		        expiration_window_seconds, expiration_updated_at, expiration_revision, expiration_backfill_mode IS NOT NULL,
 		          expiration_window_seconds IS NOT NULL AND expiration_include_pinned, created_at, updated_at
 		FROM channels
@@ -316,7 +329,7 @@ func (h *Handler) queryVisibleChannels(serverID string, visibleSet map[string]bo
 func scanChannel(rows *sql.Rows) (models.Channel, error) {
 	var ch models.Channel
 	err := rows.Scan(
-		&ch.ID, &ch.ServerID, &ch.Name, &ch.Type, &ch.Description,
+		&ch.ID, &ch.ServerID, &ch.Name, &ch.Type, &ch.IsNSFW, &ch.Description,
 		&ch.Emoji, &ch.AudioQualityTier, &ch.GroupID,
 		&ch.LinkedVoiceChannelID, &ch.SyncPermissions, &ch.Position,
 		&ch.ExpirationWindowSeconds, &ch.ExpirationUpdatedAt, &ch.ExpirationRevision, &ch.ExpirationBackfillPending, &ch.ExpirationIncludePinned,
@@ -479,9 +492,12 @@ func (h *Handler) storeInitialChannelKeys(c *gin.Context, tx *sql.Tx, req Create
 	}
 	recipients[userID] = struct{}{}
 	if err := h.storeWrappedKeys(c.Request.Context(), tx, channelID, req.WrappedKeys, req.WrappedKeyVersions, recipients); err != nil {
-		if linked {
-			h.log.Error("Failed to store linked text channel encryption keys", "error", err)
+		if status, body, known := wrappedKeyVersionsResponse(err); known {
+			c.JSON(status, body)
+			return false
 		}
+		h.log.Error("Failed to store initial channel encryption keys",
+			"failure_class", "initial_channel_key_store", "linked", linked, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStoreEncryptionKeys})
 		return false
 	}
@@ -590,6 +606,11 @@ func (h *Handler) createChannelTx(c *gin.Context, tx *sql.Tx, req CreateChannelR
 
 	initialPending, linkedPending, ok := h.startCreatedChannelKeyDistributions(c, tx, req, channelID, userID, linkedTextChannel)
 	if !ok {
+		return result, false
+	}
+	if err := h.notifyNSFWRatioTx(c.Request.Context(), tx, req.ServerID); err != nil {
+		h.log.Error("Failed to notify NSFW ratio on channel create", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateChannel})
 		return result, false
 	}
 	result.channel = channel
@@ -708,6 +729,13 @@ func (h *Handler) CreateChannel(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTooManyWrappedKeys})
 		return
 	}
+	// The map check reads only the body, so answering it ahead of the
+	// authorization checks discloses nothing about the server.
+	wrappedKeys, wrappedKeyVersions, ok := h.admitWrappedKeyMaps(c, req.WrappedKeys, req.WrappedKeyVersions)
+	if !ok {
+		return
+	}
+	req.WrappedKeys, req.WrappedKeyVersions = wrappedKeys, wrappedKeyVersions
 
 	if !h.admitCreateChannelRequest(c, req, userID) {
 		return
@@ -813,8 +841,8 @@ func (h *Handler) computeNextPosition(tx *sql.Tx, serverID string, groupID *stri
 // insertChannel creates the primary channel row within a transaction.
 func (h *Handler) insertChannel(tx *sql.Tx, channelID string, req CreateChannelRequest, position int) (models.Channel, error) {
 	insertQuery := `
-		INSERT INTO channels (id, server_id, name, type, emoji, group_id, position, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
+		INSERT INTO channels (id, server_id, name, type, is_nsfw, emoji, group_id, position, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
 		RETURNING created_at, updated_at
 	`
 
@@ -823,11 +851,12 @@ func (h *Handler) insertChannel(tx *sql.Tx, channelID string, req CreateChannelR
 	channel.ServerID = req.ServerID
 	channel.Name = req.Name
 	channel.Type = req.Type
+	channel.IsNSFW = req.IsNSFW
 	channel.Emoji = req.Emoji
 	channel.GroupID = req.GroupID
 	channel.Position = position
 
-	err := tx.QueryRow(insertQuery, channelID, req.ServerID, req.Name, req.Type, req.Emoji, req.GroupID, position).Scan(
+	err := tx.QueryRow(insertQuery, channelID, req.ServerID, req.Name, req.Type, req.IsNSFW, req.Emoji, req.GroupID, position).Scan(
 		&channel.CreatedAt,
 		&channel.UpdatedAt,
 	)
@@ -838,52 +867,34 @@ func (h *Handler) insertChannel(tx *sql.Tx, channelID string, req CreateChannelR
 	return channel, nil
 }
 
-// storeWrappedKeys inserts wrapped E2EE keys for a channel within a transaction.
-// wrappedKeyRecipientStale runs the #2420 recipient-freshness guard for one
-// initial-member wrap (channel creation). When the creator supplied the
-// wrapped-against public-key version, it verifies (FOR SHARE, serializing
-// against a concurrent ReplaceMyKeys/RecoveryResetAccount) that the recipient
-// has not rotated it; a stale recipient is skipped (stale=true) after an
-// idempotent self-heal enqueue so the servicer re-wraps to the new key. Absent
-// version → fail-open (stale=false), preserving old-client behavior.
-func wrappedKeyRecipientStale(ctx context.Context, tx *sql.Tx, channelID, memberUserID string, wrappedKeyVersions map[string]int) (bool, error) {
-	wrappedVersion, ok := wrappedKeyVersions[memberUserID]
-	if !ok {
-		return false, nil
-	}
-	fresh, err := recipientKeyFresh(ctx, tx, memberUserID, wrappedVersion)
-	if err != nil {
-		return false, err
-	}
-	if fresh {
-		return false, nil
-	}
-	if eErr := enqueueChannelKeyRequest(ctx, tx, channelID, memberUserID); eErr != nil {
-		return false, fmt.Errorf("enqueue self-heal: %w", eErr)
-	}
-	return true, nil
-}
-
+// storeWrappedKeys inserts a new channel's initial (version 1) wrapped keys for
+// the supplied recipients that are current viewers, inside the creation
+// transaction. It runs the #2420 recipient-freshness guard on the whole set in
+// one statement (splitStaleChannelKeyTargetsTx, FOR SHARE in user_id order,
+// serializing against a concurrent ReplaceMyKeys/RecoveryResetAccount): a
+// recipient wrapped against a public-key version that is no longer current,
+// or with no public key, is skipped and gets an idempotent self-heal request
+// so the servicer re-wraps to the new key. Every wrap carries a version; the
+// route has already refused a map without one.
 func (h *Handler) storeWrappedKeys(ctx context.Context, tx *sql.Tx, channelID string, wrappedKeys map[string]string, wrappedKeyVersions map[string]int, recipients map[string]struct{}) error {
-	keyInsert := `
-		INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version)
-		VALUES ($1, $2, $3, 1)
-	`
-	for memberUserID, wrappedKey := range wrappedKeys {
-		if _, eligible := recipients[memberUserID]; !eligible {
-			continue
+	eligible := make([]string, 0, len(wrappedKeys))
+	for memberUserID := range wrappedKeys {
+		if _, ok := recipients[memberUserID]; ok {
+			eligible = append(eligible, memberUserID)
 		}
-		stale, sErr := wrappedKeyRecipientStale(ctx, tx, channelID, memberUserID, wrappedKeyVersions)
-		if sErr != nil {
-			return sErr
-		}
-		if stale {
-			continue // skip the stale wrap; the enqueued self-heal re-wraps it
-		}
-		if _, err := tx.ExecContext(ctx, keyInsert, channelID, memberUserID, wrappedKey); err != nil {
-			h.log.Error("Failed to store channel key", "error", err, "user_id", memberUserID)
-			return err
-		}
+	}
+	slices.Sort(eligible)
+	insert, stale, err := splitStaleChannelKeyTargetsTx(ctx, tx, eligible, wrappedKeyVersions)
+	if err != nil {
+		return err
+	}
+	if err := enqueueChannelKeyRequestsTx(ctx, tx, channelID, stale); err != nil {
+		return fmt.Errorf("enqueue self-heal: %w", err)
+	}
+	// The channel is new, so no row can conflict.
+	if _, err := insertWrappedChannelKeysTx(ctx, tx, channelID, 1, insert, wrappedKeys); err != nil {
+		h.log.Error("Failed to store channel keys", "error", err)
+		return err
 	}
 	return nil
 }
@@ -917,6 +928,10 @@ func (h *Handler) initialKeyRecipients(ctx context.Context, tx *sql.Tx, serverID
 			return nil, fmt.Errorf("filter initial key recipients: %w", err)
 		}
 		candidates = viewers
+	}
+	candidates, err = filterNSFWKeyRecipientsTx(ctx, tx, channelID, candidates)
+	if err != nil {
+		return nil, fmt.Errorf("filter initial nsfw key recipients: %w", err)
 	}
 	recipients := make(map[string]struct{}, len(candidates))
 	for _, userID := range candidates {
@@ -1036,8 +1051,8 @@ func (h *Handler) maybeCreateLinkedTextChannel(ctx context.Context, tx *sql.Tx, 
 func (h *Handler) createLinkedTextChannel(_ context.Context, tx *sql.Tx, req CreateChannelRequest, voiceChannelID string, position int) (*models.Channel, error) {
 	linkedTextID := uuid.New().String()
 	linkedInsert := `
-		INSERT INTO channels (id, server_id, name, type, group_id, linked_voice_channel_id, position, created_at, updated_at)
-		VALUES ($1, $2, $3, 'text', $4, $5, $6, NOW(), NOW())
+		INSERT INTO channels (id, server_id, name, type, is_nsfw, group_id, linked_voice_channel_id, position, created_at, updated_at)
+		VALUES ($1, $2, $3, 'text', $4, $5, $6, $7, NOW(), NOW())
 		RETURNING created_at, updated_at
 	`
 	var ltc models.Channel
@@ -1045,11 +1060,12 @@ func (h *Handler) createLinkedTextChannel(_ context.Context, tx *sql.Tx, req Cre
 	ltc.ServerID = req.ServerID
 	ltc.Name = req.Name
 	ltc.Type = "text"
+	ltc.IsNSFW = req.IsNSFW
 	ltc.GroupID = req.GroupID
 	ltc.LinkedVoiceChannelID = &voiceChannelID
 	ltc.Position = position
 
-	err := tx.QueryRow(linkedInsert, linkedTextID, req.ServerID, req.Name, req.GroupID, voiceChannelID, position).Scan(
+	err := tx.QueryRow(linkedInsert, linkedTextID, req.ServerID, req.Name, req.IsNSFW, req.GroupID, voiceChannelID, position).Scan(
 		&ltc.CreatedAt,
 		&ltc.UpdatedAt,
 	)
@@ -1095,6 +1111,7 @@ func channelToMap(ch models.Channel) map[string]interface{} {
 		"server_id":                   ch.ServerID,
 		"name":                        ch.Name,
 		"type":                        ch.Type,
+		"is_nsfw":                     ch.IsNSFW,
 		"emoji":                       ch.Emoji,
 		"group_id":                    ch.GroupID,
 		"position":                    ch.Position,
@@ -1137,7 +1154,7 @@ func (h *Handler) GetChannel(c *gin.Context) {
 
 	// Get channel and check if user is a member of the server
 	query := `
-		SELECT c.id, c.server_id, c.name, c.type, c.description, c.emoji, c.audio_quality_tier, c.group_id, c.linked_voice_channel_id, c.sync_permissions, c.position,
+		SELECT c.id, c.server_id, c.name, c.type, c.is_nsfw, c.description, c.emoji, c.audio_quality_tier, c.group_id, c.linked_voice_channel_id, c.sync_permissions, c.position,
 		       c.expiration_window_seconds, c.expiration_updated_at, c.expiration_revision, c.expiration_backfill_mode IS NOT NULL,
 		       c.expiration_window_seconds IS NOT NULL AND c.expiration_include_pinned, c.created_at, c.updated_at
 		FROM channels c
@@ -1151,6 +1168,7 @@ func (h *Handler) GetChannel(c *gin.Context) {
 		&channel.ServerID,
 		&channel.Name,
 		&channel.Type,
+		&channel.IsNSFW,
 		&channel.Description,
 		&channel.Emoji,
 		&channel.AudioQualityTier,
@@ -1241,42 +1259,8 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 	}
 
 	channel, prior, err := h.executeChannelUpdate(c.Request.Context(), serverID, userID, middleware.TokenCredentialEpoch(c), channelID, req, state)
-	if errors.Is(err, errChannelTypeChangeRefused) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Channel type cannot be changed"})
-		return
-	}
-	if errors.Is(err, errChannelDeletedDuringAuthorityRotation) {
-		c.JSON(http.StatusGone, gin.H{"error": "Channel was deleted during authority reconciliation"})
-		return
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
-		return
-	}
-	if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthRequired})
-		return
-	}
-	if errors.Is(err, errManageChannelsDenied) || errors.Is(err, rbac.ErrNotMember) {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
-		return
-	}
-	if mfaenforce.IsGateError(err) {
-		// RS5 at channel scope, decided on the transaction.
-		mfaenforce.WriteError(c, h.log, err, writeChannelNotFound)
-		return
-	}
-	if errors.Is(err, rbac.ErrTemporaryChannelOverrideManaged) {
-		c.JSON(http.StatusConflict, gin.H{"error": "Temporary move access is system-managed"})
-		return
-	}
-	if errors.Is(err, errChannelAuthoritySetChanged) {
-		c.JSON(http.StatusConflict, gin.H{"error": "Channel authority changed; retry"})
-		return
-	}
 	if err != nil {
-		h.log.Error(errMsgFailedUpdateChannel, "failure_class", "channel_update_failed", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
+		h.writeUpdateChannelError(c, err)
 		return
 	}
 
@@ -1284,7 +1268,41 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 	h.auditChannelChange(c.Request.Context(), serverID, userID, channelID, "channel_updated",
 		map[string]interface{}{"changed_fields": channelChangedFields(prior, channel)})
 	h.broadcastChannelUpdated(channel)
+	if channel.IsNSFW && !prior.IsNSFW {
+		h.revalidateNSFWChannelSubscriptions(serverID, channelID)
+		h.recheckNSFWVoiceChannel(serverID, channelID, prior.isVoice())
+	}
+	if prior.isVoice() && prior.IsNSFW != channel.IsNSFW {
+		h.broadcastLinkedChannelNSFWUpdates(serverID, channelID)
+	}
 	c.JSON(http.StatusOK, gin.H{"channel": channel})
+}
+
+func (h *Handler) writeUpdateChannelError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, errChannelTypeChangeRefused):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Channel type cannot be changed"})
+	case errors.Is(err, errLinkedChannelNSFWManaged):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Linked voice text channel NSFW setting is managed by its voice channel"})
+	case errors.Is(err, errChannelDeletedDuringAuthorityRotation):
+		c.JSON(http.StatusGone, gin.H{"error": "Channel was deleted during authority reconciliation"})
+	case errors.Is(err, sql.ErrNoRows):
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
+	case errors.Is(err, credepoch.ErrEpochMismatch), errors.Is(err, credepoch.ErrBlocked):
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthRequired})
+	case errors.Is(err, errManageChannelsDenied), errors.Is(err, rbac.ErrNotMember):
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+	case mfaenforce.IsGateError(err):
+		// RS5 at channel scope, decided on the transaction.
+		mfaenforce.WriteError(c, h.log, err, writeChannelNotFound)
+	case errors.Is(err, rbac.ErrTemporaryChannelOverrideManaged):
+		c.JSON(http.StatusConflict, gin.H{"error": "Temporary move access is system-managed"})
+	case errors.Is(err, errChannelAuthoritySetChanged):
+		c.JSON(http.StatusConflict, gin.H{"error": "Channel authority changed; retry"})
+	default:
+		h.log.Error(errMsgFailedUpdateChannel, "failure_class", "channel_update_failed", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
+	}
 }
 
 // channelChangedFields is the channel_updated audit's changed_fields: the
@@ -1297,6 +1315,7 @@ func channelChangedFields(prior channelAuthorityState, channel models.Channel) [
 	changed := []string{}
 	for field, same := range map[string]bool{
 		"name":               prior.Name == channel.Name,
+		"is_nsfw":            prior.IsNSFW == channel.IsNSFW,
 		"emoji":              sameOptionalString(prior.Emoji, channel.Emoji),
 		"audio_quality_tier": sameOptionalString(prior.AudioQualityTier, channel.AudioQualityTier),
 		"group_id":           sameOptionalString(prior.GroupID, channel.GroupID),
@@ -1475,9 +1494,11 @@ type channelAuthorityState struct {
 	Type            string
 	// Name, Emoji and AudioQualityTier are read only by
 	// lockChannelAuthorityStateTx, for the channel_updated audit.
-	Name             string
-	Emoji            *string
-	AudioQualityTier *string
+	Name                 string
+	IsNSFW               bool
+	LinkedVoiceChannelID *string
+	Emoji                *string
+	AudioQualityTier     *string
 }
 
 // isVoice reports whether the stored channel type is voice.
@@ -1518,15 +1539,29 @@ func (h *Handler) executeChannelUpdate(ctx context.Context, serverID, userID, to
 }
 
 func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, channelAuthorityState, error) {
-	var channel models.Channel
-	channel.ID = channelID
-	channel.Name = req.Name
-	channel.Type = req.Type
-	var none channelAuthorityState
+	if h.authority != nil && req.Type == "voice" && req.IsNSFW != nil && *req.IsNSFW {
+		var (
+			channel models.Channel
+			locked  channelAuthorityState
+		)
+		plan, err := h.authority.RunChannelAuthorityMutation(ctx, serverID, []string{channelID},
+			func(txCtx context.Context, tx *sql.Tx) error {
+				var txErr error
+				channel, locked, txErr = h.executeOrdinaryChannelUpdateTx(txCtx, tx, serverID, userID, tokenEpoch, channelID, req)
+				return txErr
+			}, userID,
+		)
+		if err != nil {
+			return models.Channel{}, channelAuthorityState{}, err
+		}
+		h.authority.CompleteChannelAuthorityMutation(ctx, serverID, []string{channelID}, plan)
+		return channel, locked, nil
+	}
 
+	var none channelAuthorityState
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
-		return channel, none, fmt.Errorf("begin channel update transaction: %w", err)
+		return models.Channel{}, none, fmt.Errorf("begin channel update transaction: %w", err)
 	}
 	defer func() {
 		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
@@ -1534,8 +1569,25 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 		}
 	}()
 	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
+		return models.Channel{}, none, err
+	}
+	channel, locked, err := h.executeOrdinaryChannelUpdateTx(ctx, tx, serverID, userID, tokenEpoch, channelID, req)
+	if err != nil {
 		return channel, none, err
 	}
+	if err := tx.Commit(); err != nil {
+		return channel, none, fmt.Errorf("commit channel update transaction: %w", err)
+	}
+	return channel, locked, nil
+}
+
+func (h *Handler) executeOrdinaryChannelUpdateTx(ctx context.Context, tx *sql.Tx, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, channelAuthorityState, error) {
+	var channel models.Channel
+	channel.ID = channelID
+	channel.Name = req.Name
+	channel.Type = req.Type
+	var none channelAuthorityState
+
 	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
 		return channel, none, err
 	}
@@ -1553,16 +1605,21 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 		return channel, none, errChannelTypeChangeRefused
 	}
 
+	nextNSFW, err := validateChannelNSFWUpdate(locked, req.IsNSFW)
+	if err != nil {
+		return channel, none, err
+	}
+
 	err = tx.QueryRowContext(ctx,
 		`UPDATE channels
-		SET name = $1, type = $2, emoji = $3, audio_quality_tier = $4, updated_at = NOW()
-		WHERE id = $5 AND server_id = $6
-		RETURNING server_id, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
+		SET name = $1, type = $2, is_nsfw = $3, emoji = $4, audio_quality_tier = $5, updated_at = NOW()
+		WHERE id = $6 AND server_id = $7
+		RETURNING server_id, is_nsfw, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
 		          expiration_window_seconds, expiration_updated_at, expiration_revision, expiration_backfill_mode IS NOT NULL,
 		          expiration_window_seconds IS NOT NULL AND expiration_include_pinned, created_at, updated_at`,
-		req.Name, req.Type, req.Emoji, req.AudioQualityTier, channelID, serverID,
+		req.Name, req.Type, nextNSFW, req.Emoji, req.AudioQualityTier, channelID, serverID,
 	).Scan(
-		&channel.ServerID, &channel.Emoji, &channel.AudioQualityTier,
+		&channel.ServerID, &channel.IsNSFW, &channel.Emoji, &channel.AudioQualityTier,
 		&channel.GroupID, &channel.LinkedVoiceChannelID, &channel.SyncPermissions,
 		&channel.Position, &channel.ExpirationWindowSeconds, &channel.ExpirationUpdatedAt,
 		&channel.ExpirationRevision, &channel.ExpirationBackfillPending, &channel.ExpirationIncludePinned, &channel.CreatedAt, &channel.UpdatedAt,
@@ -1573,8 +1630,8 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 		}
 		return channel, none, err
 	}
-	if err := tx.Commit(); err != nil {
-		return channel, none, fmt.Errorf("commit channel update transaction: %w", err)
+	if err := h.syncChannelNSFWUpdateTx(ctx, tx, serverID, channelID, locked, channel.IsNSFW); err != nil {
+		return channel, none, err
 	}
 	return channel, locked, nil
 }
@@ -1715,7 +1772,13 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 		return err
 	}
 	out.prior = state.locked
-	if err := updateSyncedChannelTx(ctx, tx, request, state.syncMove, &out.channel); err != nil {
+	if state.locked.LinkedVoiceChannelID != nil && request.update.IsNSFW != nil && *request.update.IsNSFW != state.locked.IsNSFW {
+		return errLinkedChannelNSFWManaged
+	}
+	if err := updateSyncedChannelTx(ctx, tx, request, state.syncMove, state.locked.IsNSFW, &out.channel); err != nil {
+		return err
+	}
+	if err := h.syncChannelNSFWUpdateTx(ctx, tx, request.serverID, request.channelID, state.locked, out.channel.IsNSFW); err != nil {
 		return err
 	}
 	if !state.syncMove {
@@ -1812,9 +1875,9 @@ func moveChannelGroupIDs(current, target *string) []string {
 func lockChannelAuthorityStateTx(ctx context.Context, tx *sql.Tx, serverID, channelID string) (channelAuthorityState, error) {
 	var state channelAuthorityState
 	err := tx.QueryRowContext(ctx, `
-		SELECT group_id, sync_permissions, type, name, emoji, audio_quality_tier
+		SELECT group_id, sync_permissions, type, is_nsfw, linked_voice_channel_id, name, emoji, audio_quality_tier
 		FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE`, channelID, serverID,
-	).Scan(&state.GroupID, &state.SyncPermissions, &state.Type, &state.Name, &state.Emoji, &state.AudioQualityTier)
+	).Scan(&state.GroupID, &state.SyncPermissions, &state.Type, &state.IsNSFW, &state.LinkedVoiceChannelID, &state.Name, &state.Emoji, &state.AudioQualityTier)
 	if err != nil {
 		return state, fmt.Errorf("lock channel authority state: %w", err)
 	}
@@ -2014,28 +2077,29 @@ func (h *Handler) enrollmentCouldGrantManageChannels(ctx context.Context, q perm
 	return base&rbac.PermAdministrator != 0, nil
 }
 
-func updateSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, syncMove bool, channel *models.Channel) error {
+func updateSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, syncMove, priorIsNSFW bool, channel *models.Channel) error {
+	nextNSFW := resolveNextNSFW(priorIsNSFW, request.update.IsNSFW)
 	if request.update.GroupID != nil && resolveGroupIDParam(request.target.groupID) == nil && syncMove {
 		return tx.QueryRowContext(ctx, `
-			UPDATE channels SET name = $1, type = $2, emoji = $3, audio_quality_tier = $4, group_id = NULL,
+			UPDATE channels SET name = $1, type = $2, is_nsfw = $3, emoji = $4, audio_quality_tier = $5, group_id = NULL,
 				sync_permissions = FALSE, updated_at = NOW()
-			WHERE id = $5 AND server_id = $6
-			RETURNING server_id, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
+			WHERE id = $6 AND server_id = $7
+			RETURNING server_id, is_nsfw, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
 			          expiration_window_seconds, expiration_updated_at, expiration_revision, expiration_backfill_mode IS NOT NULL,
 		          expiration_window_seconds IS NOT NULL AND expiration_include_pinned, created_at, updated_at`,
-			request.update.Name, request.update.Type, request.update.Emoji, request.update.AudioQualityTier, request.channelID, request.serverID,
-		).Scan(&channel.ServerID, &channel.Emoji, &channel.AudioQualityTier, &channel.GroupID,
+			request.update.Name, request.update.Type, nextNSFW, request.update.Emoji, request.update.AudioQualityTier, request.channelID, request.serverID,
+		).Scan(&channel.ServerID, &channel.IsNSFW, &channel.Emoji, &channel.AudioQualityTier, &channel.GroupID,
 			&channel.LinkedVoiceChannelID, &channel.SyncPermissions, &channel.Position, &channel.ExpirationWindowSeconds,
 			&channel.ExpirationUpdatedAt, &channel.ExpirationRevision, &channel.ExpirationBackfillPending, &channel.ExpirationIncludePinned, &channel.CreatedAt, &channel.UpdatedAt)
 	}
 	return tx.QueryRowContext(ctx, `
-		UPDATE channels SET name = $1, type = $2, emoji = $3, audio_quality_tier = $4, group_id = $5, updated_at = NOW()
-		WHERE id = $6 AND server_id = $7
-		RETURNING server_id, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
+		UPDATE channels SET name = $1, type = $2, is_nsfw = $3, emoji = $4, audio_quality_tier = $5, group_id = $6, updated_at = NOW()
+		WHERE id = $7 AND server_id = $8
+		RETURNING server_id, is_nsfw, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
 		          expiration_window_seconds, expiration_updated_at, expiration_revision, expiration_backfill_mode IS NOT NULL,
 		          expiration_window_seconds IS NOT NULL AND expiration_include_pinned, created_at, updated_at`,
-		request.update.Name, request.update.Type, request.update.Emoji, request.update.AudioQualityTier, resolveGroupIDParam(request.target.groupID), request.channelID, request.serverID,
-	).Scan(&channel.ServerID, &channel.Emoji, &channel.AudioQualityTier, &channel.GroupID,
+		request.update.Name, request.update.Type, nextNSFW, request.update.Emoji, request.update.AudioQualityTier, resolveGroupIDParam(request.target.groupID), request.channelID, request.serverID,
+	).Scan(&channel.ServerID, &channel.IsNSFW, &channel.Emoji, &channel.AudioQualityTier, &channel.GroupID,
 		&channel.LinkedVoiceChannelID, &channel.SyncPermissions, &channel.Position, &channel.ExpirationWindowSeconds,
 		&channel.ExpirationUpdatedAt, &channel.ExpirationRevision, &channel.ExpirationBackfillPending, &channel.ExpirationIncludePinned, &channel.CreatedAt, &channel.UpdatedAt)
 }
@@ -2055,6 +2119,7 @@ func (h *Handler) broadcastChannelUpdated(channel models.Channel) {
 			"server_id":          channel.ServerID,
 			"name":               channel.Name,
 			"type":               channel.Type,
+			"is_nsfw":            channel.IsNSFW,
 			"emoji":              channel.Emoji,
 			"audio_quality_tier": channel.AudioQualityTier,
 			"group_id":           channel.GroupID,
@@ -2258,6 +2323,9 @@ func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChan
 	if _, err := tx.ExecContext(ctx, `DELETE FROM channels WHERE id = $1 AND server_id = $2`, in.channelID, in.serverID); err != nil {
 		return mfaenforce.Unconfirmed, fmt.Errorf("delete channel: %w", err)
 	}
+	if err := h.notifyNSFWRatioTx(ctx, tx, in.serverID); err != nil {
+		return mfaenforce.Unconfirmed, err
+	}
 	*deleted = deletedChannel{cascadedChannelIDs: append([]string{}, linked...)}
 	return outcome, nil
 }
@@ -2365,6 +2433,12 @@ func (h *Handler) GetUnreadCounts(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"unreads": unreads})
 		return
 	}
+	canNSFW, nsfwErr := age.CanAccessNSFW(c.Request.Context(), h.db, userID)
+	if nsfwErr != nil {
+		h.log.Error("Failed to verify NSFW access for unread counts", "error", nsfwErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchUnreadCounts})
+		return
+	}
 
 	// For each readable channel in the server, count messages newer than
 	// last_read_at. If no read state exists, fall back to the user's join date so
@@ -2388,10 +2462,11 @@ func (h *Handler) GetUnreadCounts(c *gin.Context) {
 			AND m.created_at > COALESCE(crs.last_read_at, sm.joined_at)
 		WHERE ch.server_id = $1
 		  AND ch.id = ANY($3::uuid[])
+		  AND ($4::boolean OR NOT ch.is_nsfw)
 		GROUP BY ch.id
 	`
 
-	rows, err := h.db.Query(query, serverID, userID, pq.Array(readableIDs))
+	rows, err := h.db.Query(query, serverID, userID, pq.Array(readableIDs), canNSFW)
 	if err != nil {
 		h.log.Error("Failed to query unread counts", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchUnreadCounts})
@@ -2443,6 +2518,12 @@ func (h *Handler) GetServerUnreadStatus(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"server_ids": []string{}, "channels": []channelUnread{}})
 		return
 	}
+	canNSFW, nsfwErr := age.CanAccessNSFW(c.Request.Context(), h.db, userID)
+	if nsfwErr != nil {
+		h.log.Error("Failed to verify NSFW access for server unread status", "error", nsfwErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchServerUnread})
+		return
+	}
 
 	// Group per channel so clients can apply their own mute resolution while the
 	// server_ids projection stays derived from exactly the same rows.
@@ -2458,10 +2539,11 @@ func (h *Handler) GetServerUnreadStatus(c *gin.Context) {
 			AND m.user_id != $1
 			AND m.created_at > COALESCE(crs.last_read_at, sm.joined_at)
 		WHERE ch.id = ANY($2::uuid[])
+		  AND ($3::boolean OR NOT ch.is_nsfw)
 		GROUP BY ch.id, ch.server_id
 	`
 
-	rows, err := h.db.Query(query, userID, pq.Array(readableIDs))
+	rows, err := h.db.Query(query, userID, pq.Array(readableIDs), canNSFW)
 	if err != nil {
 		h.log.Error("Failed to query server unread status", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchServerUnread})
@@ -2648,14 +2730,23 @@ func (h *Handler) channelKeyAccess(ctx context.Context, channelID, userID string
 	if err != nil || !isMember {
 		return false, false, err
 	}
-	if h.resolver == nil {
-		return true, true, nil
+	if h.resolver != nil {
+		perms, permErr := h.resolver.ResolveEffectivePermissionsUncached(ctx, target.serverID, target.userID, target.channelID)
+		if permErr != nil {
+			return true, false, permErr
+		}
+		canView = perms.Has(target.viewPerm)
+	} else {
+		canView = true
 	}
-	perms, permErr := h.resolver.ResolveEffectivePermissionsUncached(ctx, target.serverID, target.userID, target.channelID)
-	if permErr != nil {
-		return true, false, permErr
+	if !canView || !target.isNSFW {
+		return true, canView, nil
 	}
-	return true, perms.Has(target.viewPerm), nil
+	nsfwOK, nsfwErr := age.CanAccessNSFW(ctx, h.db, target.userID)
+	if nsfwErr != nil {
+		return true, false, nsfwErr
+	}
+	return true, nsfwOK, nil
 }
 
 // channelKeyTarget is one (channel, user) pair after canonicalization, with the
@@ -2663,6 +2754,7 @@ func (h *Handler) channelKeyAccess(ctx context.Context, channelID, userID string
 type channelKeyTarget struct {
 	channelID, userID, serverID string
 	viewPerm                    rbac.Permission
+	isNSFW                      bool
 }
 
 // readChannelKeyTarget canonicalizes the pair and reads the channel's server and
@@ -2678,10 +2770,10 @@ func readChannelKeyTarget(ctx context.Context, q dmKeyVersionQueryRower, channel
 	}
 	var channelType string
 	qErr := q.QueryRowContext(ctx, `
-		SELECT c.server_id, c.type FROM channels c
+		SELECT c.server_id, c.type, c.is_nsfw FROM channels c
 		INNER JOIN server_members sm ON c.server_id = sm.server_id AND sm.user_id = $2
 		WHERE c.id = $1
-	`, target.channelID, target.userID).Scan(&target.serverID, &channelType)
+	`, target.channelID, target.userID).Scan(&target.serverID, &channelType, &target.isNSFW)
 	if qErr == sql.ErrNoRows {
 		return target, false, nil
 	}
@@ -2760,9 +2852,10 @@ type DistributeChannelKeysRequest struct {
 	KeyVersion     *int              `json:"key_version,omitempty"`           // Explicit epoch for rotation (must be > current max)
 	KeyFingerprint string            `json:"key_fingerprint,omitempty"`       // SHA-256(CSK), required when claiming a rotation epoch
 	// WrappedKeyVersions carries the public_keys.key_version each CSK was wrapped
-	// against (#2420). Optional and fail-open: a recipient with no entry keeps the
-	// legacy bare insert. Shared by the channel and DM distribution paths (the DM
-	// handler binds this same struct). Serves the recipient-freshness guard.
+	// against (#2420). Required: it must name exactly the WrappedKeys
+	// recipients, each at version 1 or higher (validateWrappedKeyVersions).
+	// Shared by the channel and DM distribution paths (the DM handlers bind this
+	// same struct). Serves the recipient-freshness guard.
 	WrappedKeyVersions map[string]int `json:"wrapped_key_versions,omitempty"`
 }
 
@@ -2801,6 +2894,10 @@ func (h *Handler) distributeChannelKeysWithin(ctx context.Context, c *gin.Contex
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTooManyWrappedKeys})
 		return
 	}
+	wrappedKeys, wrappedKeyVersions, ok := h.admitWrappedKeyMaps(c, req.WrappedKeys, req.WrappedKeyVersions)
+	if !ok {
+		return
+	}
 	if err := h.verifyChannelKeyDistributor(ctx, channelID, userID); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// A pre-check that ran out of time is not a denial.
@@ -2820,8 +2917,8 @@ func (h *Handler) distributeChannelKeysWithin(ctx context.Context, c *gin.Contex
 		actorID:                userID,
 		tokenEpoch:             middleware.TokenCredentialEpoch(c),
 		channelID:              channelID,
-		wrappedKeys:            req.WrappedKeys,
-		wrappedKeyVersions:     req.WrappedKeyVersions,
+		wrappedKeys:            wrappedKeys,
+		wrappedKeyVersions:     wrappedKeyVersions,
 		requestedKeyVersion:    req.KeyVersion,
 		rotationKeyFingerprint: rotationKeyFingerprint,
 	})
@@ -2955,6 +3052,13 @@ func (h *Handler) verifyChannelKeyDistributorTx(ctx context.Context, tx *sql.Tx,
 		if !canDistribute {
 			return errChannelKeyDistributorAccess
 		}
+	}
+	nsfwOK, nsfwErr := canAccessChannelKeyNSFW(ctx, tx, channelID, actorID)
+	if nsfwErr != nil {
+		return fmt.Errorf("recheck channel distributor nsfw access: %w", nsfwErr)
+	}
+	if !nsfwOK {
+		return errChannelKeyDistributorAccess
 	}
 
 	var keyHolderID string
@@ -3095,14 +3199,17 @@ func (h *Handler) admitChannelKeyTargetsTx(ctx context.Context, tx *sql.Tx, serv
 	if len(candidates) == 0 {
 		return []string{}, nil
 	}
+	var viewers []string
+	var err error
 	if h.resolver == nil {
-		return channelKeyMembersTx(ctx, tx, serverID, candidates)
+		viewers, err = channelKeyMembersTx(ctx, tx, serverID, candidates)
+	} else {
+		viewers, err = h.resolver.FilterVisibleUserIDsForChannelTx(ctx, tx, serverID, channelID, candidates)
 	}
-	viewers, err := h.resolver.FilterVisibleUserIDsForChannelTx(ctx, tx, serverID, channelID, candidates)
 	if err != nil {
 		return nil, fmt.Errorf("filter key distribution targets: %w", err)
 	}
-	return viewers, nil
+	return filterNSFWKeyRecipientsTx(ctx, tx, channelID, viewers)
 }
 
 // channelKeyMembersTx returns the candidates that are members of serverID.
@@ -3247,8 +3354,10 @@ func userIDSet(ids []string) map[string]struct{} {
 	return set
 }
 
-// enqueueChannelKeyRequestsTx is enqueueChannelKeyRequest for a set: one
-// self-heal re-request per user (#2420), idempotent against the retry loop.
+// enqueueChannelKeyRequestsTx re-requests distribution for the recipients
+// skipped as stale: one self-heal request per user (#2420), in one statement.
+// Idempotent against the existing retry loop; ON CONFLICT DO NOTHING never
+// raises a statement error, so it cannot poison the batch transaction.
 func enqueueChannelKeyRequestsTx(ctx context.Context, tx *sql.Tx, channelID string, userIDs []string) error {
 	if len(userIDs) == 0 {
 		return nil
@@ -3258,18 +3367,6 @@ func enqueueChannelKeyRequestsTx(ctx context.Context, tx *sql.Tx, channelID stri
 		 SELECT $1, target.user_id FROM unnest($2::uuid[]) AS target(user_id)
 		 ON CONFLICT (channel_id, user_id) DO NOTHING`,
 		channelID, pq.Array(userIDs))
-	return err
-}
-
-// enqueueChannelKeyRequest re-requests distribution for a recipient skipped as
-// stale (#2420 self-heal). Idempotent against the existing retry loop; ON
-// CONFLICT DO NOTHING never raises a statement error, so it cannot poison the
-// batch transaction.
-func enqueueChannelKeyRequest(ctx context.Context, tx *sql.Tx, channelID, userID string) error {
-	_, err := tx.ExecContext(ctx,
-		`INSERT INTO pending_key_requests (channel_id, user_id)
-		 VALUES ($1, $2) ON CONFLICT (channel_id, user_id) DO NOTHING`,
-		channelID, userID)
 	return err
 }
 
@@ -3289,25 +3386,25 @@ func wellFormedChannelKeyTargets(wrappedKeys map[string]string) []string {
 
 // splitStaleChannelKeyTargetsTx separates the admitted targets the #2420
 // freshness guard refuses, because the distributor wrapped against a public-key
-// version that is no longer current, from the targets to insert. The guard
-// applies only to a target with a wrapped_key_versions entry; one without keeps
-// the legacy bare insert (fail-open for old clients).
+// version that is no longer current or the target has no public key, from the
+// targets to insert. Every target is guarded. A target with no
+// wrapped_key_versions entry fails the batch: the wrap routes refuse such a map
+// before they get here, so only a direct caller can reach this, and skipping
+// the guard for it would be the fail-open this check replaced.
 func splitStaleChannelKeyTargetsTx(ctx context.Context, tx *sql.Tx, admitted []string, wrappedKeyVersions map[string]int) (insert, stale []string, err error) {
-	versioned := make([]string, 0, len(admitted))
 	for _, memberUserID := range admitted {
-		if _, ok := wrappedKeyVersions[memberUserID]; ok {
-			versioned = append(versioned, memberUserID)
+		if _, ok := wrappedKeyVersions[memberUserID]; !ok {
+			return nil, nil, &wrappedKeyVersionsError{reason: wrappedKeyVersionsMissing}
 		}
 	}
-	current, err := currentPublicKeyVersionsTx(ctx, tx, versioned)
+	current, err := currentPublicKeyVersionsTx(ctx, tx, admitted)
 	if err != nil {
 		return nil, nil, err
 	}
 	insert = make([]string, 0, len(admitted))
 	for _, memberUserID := range admitted {
-		wrappedVersion, guarded := wrappedKeyVersions[memberUserID]
 		currentVersion, hasKey := current[memberUserID]
-		if guarded && (!hasKey || currentVersion != wrappedVersion) {
+		if !hasKey || currentVersion != wrappedKeyVersions[memberUserID] {
 			stale = append(stale, memberUserID)
 			continue
 		}
@@ -3537,8 +3634,8 @@ func keyDistributionErrorResponse(distErr error) (int, interface{}, bool) {
 	if errors.Is(distErr, errDMRotationBudgetUnavailable) {
 		return http.StatusServiceUnavailable, gin.H{"error": errMsgRotationTemporarilyUnavailable}, true
 	}
-	if errors.Is(distErr, errDuplicateWrappedRecipient) {
-		return http.StatusBadRequest, gin.H{"error": "Duplicate wrapped-key recipient"}, true
+	if status, body, known := wrappedKeyVersionsResponse(distErr); known {
+		return status, body, true
 	}
 	var incomplete *dmEpochClaimIncompleteError
 	if errors.As(distErr, &incomplete) {
@@ -3629,8 +3726,9 @@ func (h *Handler) resolveChannelKeyDistributionVersion(ctx context.Context, tx *
 }
 
 // distributeChannelKeyBatch classifies and writes a whole batch in a fixed
-// number of statements on tx: admission, the #2420 freshness read for targets
-// with a wrapped-against version, the held check for stale ones, the self-heal
+// number of statements on tx: admission, the #2420 freshness read for every
+// admitted target (each carries a wrapped-against version), the held check for
+// stale ones, the self-heal
 // enqueue, the key insert, and the pending cleanup. Each target's outcome is the
 // one the per-target loop gave for the same state: not admitted is skipped;
 // stale and already holding the key is a duplicate; stale otherwise is
@@ -4165,6 +4263,13 @@ func (h *Handler) enrollPendingChannel(ctx context.Context, channelID, userID st
 		return false, fmt.Errorf("enroll pending channel: check viewer: %w", err)
 	}
 	if len(viewers) != 1 {
+		return false, nil
+	}
+	eligible, err := filterNSFWKeyRecipientsTx(txCtx, tx, channelID, viewers)
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: check nsfw: %w", err)
+	}
+	if len(eligible) != 1 {
 		return false, nil
 	}
 	result, err := tx.ExecContext(txCtx, `INSERT INTO pending_key_requests (channel_id, user_id)
@@ -4933,6 +5038,12 @@ func (h *Handler) distributeDMKeysFromRequest(c *gin.Context, userID, contextID 
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTooManyWrappedKeys})
 		return
 	}
+	// Refused before the budget reservation below, so a malformed map spends
+	// no rotation budget.
+	wrappedKeys, wrappedKeyVersions, ok := h.admitWrappedKeyMaps(c, req.WrappedKeys, req.WrappedKeyVersions)
+	if !ok {
+		return
+	}
 
 	// Only an explicit key_version can claim a successor, so only such a
 	// request reserves a rotation budget slot. The reservation is made before
@@ -4944,7 +5055,7 @@ func (h *Handler) distributeDMKeysFromRequest(c *gin.Context, userID, contextID 
 	if req.KeyVersion != nil {
 		budget = h.reserveDMRotateBudget(c.Request.Context(), dmRotateBudgetKey(contextID))
 	}
-	outcome, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, req.WrappedKeys, req.WrappedKeyVersions, dmRotationRequest{explicitVersion: req.KeyVersion, budget: budget})
+	outcome, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, wrappedKeys, wrappedKeyVersions, dmRotationRequest{explicitVersion: req.KeyVersion, budget: budget})
 	if distErr != nil || !outcome.unfencedRotation {
 		h.releaseDMRotateBudget(budget)
 	}
@@ -5046,10 +5157,12 @@ func enqueueDMKeyRequest(ctx context.Context, tx *sql.Tx, conversationID, userID
 
 // distributeOneDMKey processes one DM distribution target inside the caller's
 // epoch-guarded transaction: the current-participant and #2420 recipient-
-// freshness guards (fail-open when the distributor supplied no version), then
-// the idempotent insert. A stale or removed recipient is skipped (inserted=false);
-// a stale recipient additionally gets a self-heal enqueue. Any statement error
-// fails the batch (25P02). Its sole caller holds the participant-set lock.
+// freshness guards, then the idempotent insert. A stale or removed recipient is
+// skipped (inserted=false); a stale recipient additionally gets a self-heal
+// enqueue. A target with no wrapped_key_versions entry fails the batch: the
+// wrap routes refuse such a map before they get here, so only a direct caller
+// can reach this. Any statement error fails the batch (25P02). Its sole caller
+// holds the participant-set lock.
 func distributeOneDMKey(ctx context.Context, tx *sql.Tx, conversationID, memberUserID, wrappedKey string, wrappedKeyVersions map[string]int, keyVersion int) (dmRecipientOutcome, error) {
 	var current bool
 	if err := tx.QueryRowContext(ctx, `
@@ -5063,26 +5176,28 @@ func distributeOneDMKey(ctx context.Context, tx *sql.Tx, conversationID, memberU
 	if !current {
 		return dmRecipientSkippedNotParticipant, nil
 	}
-	if wrappedVersion, ok := wrappedKeyVersions[memberUserID]; ok {
-		fresh, fErr := recipientKeyFresh(ctx, tx, memberUserID, wrappedVersion)
-		if fErr != nil {
-			return dmRecipientSkippedStaleKey, fErr
+	wrappedVersion, ok := wrappedKeyVersions[memberUserID]
+	if !ok {
+		return dmRecipientSkippedStaleKey, &wrappedKeyVersionsError{reason: wrappedKeyVersionsMissing}
+	}
+	fresh, fErr := recipientKeyFresh(ctx, tx, memberUserID, wrappedVersion)
+	if fErr != nil {
+		return dmRecipientSkippedStaleKey, fErr
+	}
+	if !fresh {
+		// keyVersion is the batch's epoch-validated version, never a
+		// caller-supplied one (VULN-207).
+		held, hErr := dmActorHoldsEpochTx(ctx, tx, conversationID, memberUserID, keyVersion)
+		if hErr != nil {
+			return dmRecipientSkippedStaleKey, hErr
 		}
-		if !fresh {
-			// keyVersion is the batch's epoch-validated version, never a
-			// caller-supplied one (VULN-207).
-			held, hErr := dmActorHoldsEpochTx(ctx, tx, conversationID, memberUserID, keyVersion)
-			if hErr != nil {
-				return dmRecipientSkippedStaleKey, hErr
-			}
-			if held {
-				return dmRecipientAlreadyHeld, nil
-			}
-			if eErr := enqueueDMKeyRequest(ctx, tx, conversationID, memberUserID); eErr != nil {
-				return dmRecipientSkippedStaleKey, fmt.Errorf("enqueue dm self-heal: %w", eErr)
-			}
-			return dmRecipientSkippedStaleKey, nil
+		if held {
+			return dmRecipientAlreadyHeld, nil
 		}
+		if eErr := enqueueDMKeyRequest(ctx, tx, conversationID, memberUserID); eErr != nil {
+			return dmRecipientSkippedStaleKey, fmt.Errorf("enqueue dm self-heal: %w", eErr)
+		}
+		return dmRecipientSkippedStaleKey, nil
 	}
 	inserted, err := insertWrappedDMKeyTx(ctx, tx, conversationID, memberUserID, wrappedKey, keyVersion)
 	if err != nil {
@@ -5612,9 +5727,13 @@ func wrappedKeysContainUser(wrappedKeys map[string]string, userID string) bool {
 }
 
 // canonicalizeWrappedKeyMaps gives every parseable recipient one UUID key
-// before completeness and public-key freshness checks. Invalid entries retain
-// the legacy skip behavior; aliases with conflicting values are refused rather
-// than choosing arbitrary key material for one recipient.
+// before completeness and public-key freshness checks. Two spellings of one
+// recipient inside one map are refused, equal values or not: choosing either
+// entry would make the request nondeterministic, and a well-formed client
+// names each recipient once. A recipient spelled differently in the two maps
+// is one recipient. Unparseable entries are kept as they are for direct
+// callers, which skip them; the wrap routes refuse them first
+// (validateWrappedKeyVersions).
 func canonicalizeWrappedKeyMaps(wrappedKeys map[string]string, wrappedKeyVersions map[string]int) (map[string]string, map[string]int, error) {
 	keys := make(map[string]string, len(wrappedKeys))
 	for recipientID, wrappedKey := range wrappedKeys {
@@ -5624,7 +5743,7 @@ func canonicalizeWrappedKeyMaps(wrappedKeys map[string]string, wrappedKeyVersion
 			continue
 		}
 		canonicalID := parsedID.String()
-		if existing, ok := keys[canonicalID]; ok && existing != wrappedKey {
+		if _, ok := keys[canonicalID]; ok {
 			return nil, nil, errDuplicateWrappedRecipient
 		}
 		keys[canonicalID] = wrappedKey
@@ -5637,7 +5756,7 @@ func canonicalizeWrappedKeyMaps(wrappedKeys map[string]string, wrappedKeyVersion
 			continue
 		}
 		canonicalID := parsedID.String()
-		if existing, ok := versions[canonicalID]; ok && existing != version {
+		if _, ok := versions[canonicalID]; ok {
 			return nil, nil, errDuplicateWrappedRecipient
 		}
 		versions[canonicalID] = version

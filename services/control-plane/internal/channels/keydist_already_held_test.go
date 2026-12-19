@@ -84,7 +84,7 @@ func TestStaleSkip_TargetHoldsCurrentKey_NoPendingRow(t *testing.T) {
 	ts, owner, channelID, member := channelWithMember(t, "heldstale", 6)
 	seedChannelKey(t, ts, channelID, member, 1)
 
-	w := distributePost(ts, owner.AccessToken, channelID,
+	w := distributePost(t, ts, owner.AccessToken, channelID,
 		map[string]string{member: testhelpers.ValidCiphertext()}, map[string]int{member: 5})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
@@ -97,7 +97,7 @@ func TestStaleSkip_TargetHoldsCurrentKey_NoPendingRow(t *testing.T) {
 func TestStaleSkip_TargetHoldsCurrentKey_NoPendingRow_DM(t *testing.T) {
 	ts, user1, convID, user2 := dmWithKeys(t, "heldstaledm")
 
-	w := distributePost(ts, user1.AccessToken, convID,
+	w := distributePost(t, ts, user1.AccessToken, convID,
 		map[string]string{user2: testhelpers.ValidCiphertext()}, map[string]int{user2: 5})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
@@ -110,7 +110,7 @@ func TestStaleSkip_TargetHoldsCurrentKey_NoPendingRow_DM(t *testing.T) {
 func TestStaleSkip_TargetLacksKey_EnqueuesPendingRow(t *testing.T) {
 	ts, owner, channelID, member := channelWithMember(t, "lackstale", 6)
 
-	w := distributePost(ts, owner.AccessToken, channelID,
+	w := distributePost(t, ts, owner.AccessToken, channelID,
 		map[string]string{member: testhelpers.ValidCiphertext()}, map[string]int{member: 5})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
@@ -126,7 +126,7 @@ func TestDuplicate_PendingRowDeletedAfterCommit(t *testing.T) {
 		seedChannelKey(t, ts, channelID, member, 1)
 		seedPendingChannelRequest(t, ts, channelID, member)
 
-		w := distributePost(ts, owner.AccessToken, channelID,
+		w := distributePost(t, ts, owner.AccessToken, channelID,
 			map[string]string{member: testhelpers.ValidCiphertext()}, nil)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
@@ -139,7 +139,7 @@ func TestDuplicate_PendingRowDeletedAfterCommit(t *testing.T) {
 		seedChannelKey(t, ts, channelID, member, 1)
 		seedPendingChannelRequest(t, ts, channelID, member)
 
-		w := distributePost(ts, owner.AccessToken, channelID,
+		w := distributePost(t, ts, owner.AccessToken, channelID,
 			map[string]string{member: testhelpers.ValidCiphertext()}, map[string]int{member: 5})
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		assert.Equal(t, 0, pendingChannelRows(t, ts, channelID, member), "the redundant request is deleted")
@@ -148,7 +148,7 @@ func TestDuplicate_PendingRowDeletedAfterCommit(t *testing.T) {
 		ts, user1, convID, user2 := dmWithKeys(t, "dupcleandm")
 		seedPendingDMRequest(t, ts, convID, user2)
 
-		w := distributePost(ts, user1.AccessToken, convID,
+		w := distributePost(t, ts, user1.AccessToken, convID,
 			map[string]string{user2: testhelpers.ValidCiphertext()}, map[string]int{user2: 5})
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		assert.Equal(t, 0, pendingDMRows(t, ts, convID, user2), "the redundant request is deleted")
@@ -166,7 +166,7 @@ func TestStaleSkip_AfterReset_KeepsPendingRow(t *testing.T) {
 	require.NoError(t, err)
 	setRecipientPublicKeyVersion(t, ts, member, 6)
 
-	w := distributePost(ts, owner.AccessToken, channelID,
+	w := distributePost(t, ts, owner.AccessToken, channelID,
 		map[string]string{member: testhelpers.ValidCiphertext()}, map[string]int{member: 5})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	duplicates, skippedStale := distributionOutcomeCounts(t, w)
@@ -174,7 +174,7 @@ func TestStaleSkip_AfterReset_KeepsPendingRow(t *testing.T) {
 	assert.Equal(t, float64(1), skippedStale)
 	assert.Equal(t, 1, pendingChannelRows(t, ts, channelID, member), "the pending request survives the stale distribution")
 
-	w = distributePost(ts, owner.AccessToken, channelID,
+	w = distributePost(t, ts, owner.AccessToken, channelID,
 		map[string]string{member: testhelpers.ValidCiphertext()}, map[string]int{member: 6})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, 0, pendingChannelRows(t, ts, channelID, member), "a fresh wrap fulfils and removes it")
