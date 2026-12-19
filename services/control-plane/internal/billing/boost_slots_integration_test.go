@@ -323,3 +323,87 @@ func TestBoostSlot_ConcurrentAssignAndDeleteServer_NoDeadlock(t *testing.T) {
 	`, srv).Scan(&count))
 	assert.Equal(t, 0, count, "never leave an active server_subscription pointing at a deleted server")
 }
+
+type recordingBoostNotifier struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (n *recordingBoostNotifier) NotifySeat(_ context.Context, _ uuid.UUID, event string, _ map[string]any) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.events = append(n.events, event)
+	return true
+}
+
+func TestBoostSlot_ErrorPathsNotificationsAndErasureHook(t *testing.T) {
+	fake := newFakeStripe(t)
+	fake.seedCatalog()
+	env := newTestService(t, fake)
+	notifier := &recordingBoostNotifier{}
+	env.Svc.Seats = notifier
+
+	// Unauthenticated requests return 401.
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPut, "/billing/boost-slot/server", bytes.NewBufferString(`{}`))
+	env.Svc.AssignBoostSlotServer(c)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodDelete, "/billing/boost-slot/server", nil)
+	env.Svc.RevokeBoostSlotServer(c)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+
+	// User without a bundle slot gets 404 boost_slot_not_found on PUT and DELETE.
+	noSlotUser := newPayer(t, env, "cus_noslot")
+	w = putBoostSlot(env.Svc, noSlotUser, uuid.New())
+	assert.Equal(t, http.StatusNotFound, w.Code)
+	assert.Contains(t, w.Body.String(), boostSlotErrNoSlot)
+
+	w = deleteBoostSlot(env.Svc, noSlotUser)
+	assert.Equal(t, http.StatusNotFound, w.Code)
+	assert.Contains(t, w.Body.String(), boostSlotErrNoSlot)
+
+	// Invalid server_id JSON returns 400.
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPut, "/billing/boost-slot/server", bytes.NewBufferString(`{"server_id":"not-a-uuid"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("user_id", noSlotUser.String())
+	env.Svc.AssignBoostSlotServer(c)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	// Bundle user assign + revoke triggers EventBoostSlotUpdated notifications.
+	user, sub := seedBundleUser(t, fake, env, "sub_notify", "cus_notify", PlanHypersonicMach2)
+	srv := createServerAndMember(t, env, user, false)
+	require.Equal(t, http.StatusOK, putBoostSlot(env.Svc, user, srv).Code)
+	require.Equal(t, http.StatusNoContent, deleteBoostSlot(env.Svc, user).Code)
+
+	// Reconcile tier upgrade while unassigned, then assign and cancel subscription via Reconcile.
+	sub.Items.Data[0].Price.Metadata[PlanMetadataKey] = PlanHypersonicMach3
+	sub.Items.Data[0].Price.LookupKey = LookupKeyHypersonicMach3Monthly
+	_, err := env.Svc.Reconcile(t.Context(), "sub_notify", "", "")
+	require.NoError(t, err)
+
+	env.Svc.now = func() time.Time { return time.Now().Add(73 * time.Hour) }
+	require.Equal(t, http.StatusOK, putBoostSlot(env.Svc, user, srv).Code)
+
+	sub.Status = "canceled"
+	_, err = env.Svc.Reconcile(t.Context(), "sub_notify", "", "")
+	require.NoError(t, err)
+
+	tier, err := entitlements.ResolveServerTierCheckedTx(t.Context(), env.DB, srv.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierGroundspeed, tier)
+
+	// OnBoostSlotsErased pushes server tier change for detached servers.
+	env.Svc.OnBoostSlotsErased(t.Context(), []ErasedBoostSlot{{ServerID: srv, OldTier: entitlements.TierMach2}})
+
+	notifier.mu.Lock()
+	assert.GreaterOrEqual(t, len(notifier.events), 3)
+	assert.Equal(t, EventBoostSlotUpdated, notifier.events[0])
+	notifier.mu.Unlock()
+}

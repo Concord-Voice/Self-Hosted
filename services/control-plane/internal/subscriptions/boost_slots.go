@@ -4,8 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 )
 
 // BoostSlotDTO describes the caller's included Mach boost slot on a bundled
@@ -21,7 +19,10 @@ type BoostSlotDTO struct {
 const boostSlotQuery = `SELECT b.id::text, b.tier, b.assigned_server_id::text, b.assigned_at, b.cooldown_until
 	FROM bundle_boost_slots b
 	JOIN subscriptions s ON s.id = b.subscription_id
-	WHERE b.owner_user_id = $1 AND s.source = 'stripe' AND ` + entitlements.LiveRowPredicate + `
+	WHERE b.owner_user_id = $1
+	  AND s.source = 'stripe'
+	  AND s.status IN ('active', 'trialing', 'past_due')
+	  AND s.current_period_end > NOW() - INTERVAL '6 hours'
 	ORDER BY s.current_period_end DESC, s.created_at DESC, s.id
 	LIMIT 1`
 

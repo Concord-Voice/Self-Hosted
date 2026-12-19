@@ -249,6 +249,31 @@ func (s *Service) detachBoostSlotTx(ctx context.Context, tx *sql.Tx, slotID uuid
 	return nil
 }
 
+const (
+	loadCallerBoostSlotSQL = `
+		SELECT b.id, b.subscription_id, s.stripe_subscription_id, b.owner_user_id, b.tier,
+		       b.assigned_server_id, b.assigned_at, b.cooldown_until, s.current_period_end, s.status
+		FROM bundle_boost_slots b
+		JOIN subscriptions s ON s.id = b.subscription_id
+		WHERE b.owner_user_id = $1
+		  AND s.source = 'stripe'
+		  AND s.status IN ('active', 'trialing', 'past_due')
+		  AND s.current_period_end > NOW() - INTERVAL '6 hours'
+		ORDER BY s.current_period_end DESC, s.created_at DESC, s.id
+		LIMIT 1`
+
+	lockCallerBoostSlotSQL = `
+		SELECT b.id, b.subscription_id, s.stripe_subscription_id, b.owner_user_id, b.tier,
+		       b.assigned_server_id, b.assigned_at, b.cooldown_until, s.current_period_end, s.status
+		FROM bundle_boost_slots b
+		JOIN subscriptions s ON s.id = b.subscription_id
+		WHERE b.id = $1 AND b.owner_user_id = $2
+		  AND s.source = 'stripe'
+		  AND s.status IN ('active', 'trialing', 'past_due')
+		  AND s.current_period_end > NOW() - INTERVAL '6 hours'
+		FOR UPDATE OF b`
+)
+
 // AssignBoostSlotServer handles PUT /api/v1/billing/boost-slot/server.
 func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 	userID, err := uuid.Parse(c.GetString("user_id"))
@@ -257,7 +282,7 @@ func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 		return
 	}
 	var targetServerID uuid.UUID
-	req, ok := bindStrictJSON(c, boostSlotMaxBody, func(r boostSlotAssignRequest) bool {
+	_, ok := bindStrictJSON(c, boostSlotMaxBody, func(r boostSlotAssignRequest) bool {
 		parsed, parseErr := uuid.Parse(r.ServerID)
 		if parseErr != nil {
 			return false
@@ -268,29 +293,10 @@ func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 	if !ok {
 		return
 	}
-	_ = req
 
 	ctx := c.Request.Context()
-	slot, err := s.loadCallerBoostSlotUnlocked(ctx, userID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			abortWebhook(c, http.StatusNotFound, boostSlotErrNoSlot)
-			return
-		}
-		s.Log.Error("billing: boost slot lookup failed", logKeyUserID, userID.String(), logKeyErrorClass, errorClass(err))
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
-	}
-
-	var isMember bool
-	if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
-		targetServerID, userID).Scan(&isMember); err != nil {
-		s.Log.Error("billing: boost slot membership check failed", logKeyUserID, userID.String(), logKeyErrorClass, errorClass(err))
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
-	}
-	if !isMember {
-		abortWebhook(c, http.StatusForbidden, boostSlotErrNotMember)
+	slot, ok := s.preflightBoostSlotAssign(c, ctx, userID, targetServerID)
+	if !ok {
 		return
 	}
 
@@ -302,72 +308,16 @@ func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, seatAdvisoryLockSQL, slot.stripeSubID); err != nil {
-		s.Log.Error("billing: boost slot advisory lock failed", logKeyUserID, userID.String(), logKeyErrorClass, errorClass(err))
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+	updated, ok := s.lockAndVerifyBoostSlotAssignTx(c, ctx, tx, slot, userID, targetServerID)
+	if !ok {
 		return
 	}
-	if _, err := lockUsersAsc(ctx, tx, []uuid.UUID{userID}); err != nil {
-		s.Log.Error("billing: boost slot lock user failed", logKeyUserID, userID.String(), logKeyErrorClass, errorClass(err))
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
-	}
-
-	var lockedAssigned uuid.NullUUID
-	if err := tx.QueryRowContext(ctx, `SELECT assigned_server_id FROM bundle_boost_slots WHERE id = $1`, slot.slotID).
-		Scan(&lockedAssigned); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			abortWebhook(c, http.StatusNotFound, boostSlotErrNoSlot)
-			return
-		}
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
-	}
-	present, err := lockBoostSlotServers(ctx, tx, lockedAssigned.UUID, targetServerID)
-	if err != nil {
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
-	}
-	if !present[targetServerID] {
-		abortWebhook(c, http.StatusNotFound, boostSlotErrServerNotFound)
-		return
-	}
-
-	// Re-verify live parent subscription + membership + slot FOR UPDATE under locks.
-	var updated boostSlotRow
-	err = tx.QueryRowContext(ctx, `
-		SELECT b.id, b.subscription_id, s.stripe_subscription_id, b.owner_user_id, b.tier,
-		       b.assigned_server_id, b.assigned_at, b.cooldown_until, s.current_period_end, s.status
-		FROM bundle_boost_slots b
-		JOIN subscriptions s ON s.id = b.subscription_id
-		WHERE b.id = $1 AND b.owner_user_id = $2 AND s.source = 'stripe' AND `+entitlements.LiveRowPredicate+`
-		FOR UPDATE OF b
-	`, slot.slotID, userID).Scan(
-		&updated.slotID, &updated.subscriptionID, &updated.stripeSubID, &updated.ownerUserID, &updated.tier,
-		&updated.assignedServerID, &updated.assignedAt, &updated.cooldownUntil, &updated.periodEnd, &updated.subStatus,
-	)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			abortWebhook(c, http.StatusNotFound, boostSlotErrNoSlot)
-			return
-		}
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
-		targetServerID, userID).Scan(&isMember); err != nil || !isMember {
-		abortWebhook(c, http.StatusForbidden, boostSlotErrNotMember)
-		return
-	}
-
-	// Re-confirming the currently boosted server is an idempotent no-op.
 	if updated.assignedServerID.Valid && updated.assignedServerID.UUID == targetServerID {
 		_ = tx.Commit()
 		c.JSON(http.StatusOK, gin.H{"slot": updated.dto()})
 		return
 	}
 
-	// Enforce 72-hour cooldown before any reassignment (initial placement has NULL cooldown_until).
 	now := s.now()
 	if updated.cooldownUntil.Valid && updated.cooldownUntil.Time.After(now) {
 		c.JSON(http.StatusConflict, gin.H{
@@ -376,41 +326,128 @@ func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 		})
 		return
 	}
-	armCooldown := updated.assignedServerID.Valid
 
-	var oldServerID uuid.UUID
-	var oldBefore, oldAfter string
+	moveOut, ok := s.applyBoostSlotAssignTx(c, ctx, tx, userID, targetServerID, &updated, now)
+	if !ok {
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return
+	}
+
+	if moveOut.oldServerID != uuid.Nil && moveOut.oldBefore != moveOut.oldAfter {
+		s.pushServerTier(ctx, updated.stripeSubID, moveOut.oldServerID, moveOut.oldBefore, moveOut.oldAfter)
+	}
+	if moveOut.newBefore != moveOut.newAfter {
+		s.pushServerTier(ctx, updated.stripeSubID, targetServerID, moveOut.newBefore, moveOut.newAfter)
+	}
+	s.notifyBoostSlot(ctx, userID, updated.dto())
+	c.JSON(http.StatusOK, gin.H{"slot": updated.dto()})
+}
+
+type boostSlotAssignOutcome struct {
+	oldServerID         uuid.UUID
+	oldBefore, oldAfter string
+	newBefore, newAfter string
+}
+
+func (s *Service) preflightBoostSlotAssign(c *gin.Context, ctx context.Context, userID, targetServerID uuid.UUID) (boostSlotRow, bool) {
+	slot, err := s.loadCallerBoostSlotUnlocked(ctx, userID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			abortWebhook(c, http.StatusNotFound, boostSlotErrNoSlot)
+			return boostSlotRow{}, false
+		}
+		s.Log.Error("billing: boost slot lookup failed", logKeyUserID, userID.String(), logKeyErrorClass, errorClass(err))
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return boostSlotRow{}, false
+	}
+	var isMember bool
+	if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
+		targetServerID, userID).Scan(&isMember); err != nil {
+		s.Log.Error("billing: boost slot membership check failed", logKeyUserID, userID.String(), logKeyErrorClass, errorClass(err))
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return boostSlotRow{}, false
+	}
+	if !isMember {
+		abortWebhook(c, http.StatusForbidden, boostSlotErrNotMember)
+		return boostSlotRow{}, false
+	}
+	return slot, true
+}
+
+func (s *Service) lockAndVerifyBoostSlotAssignTx(
+	c *gin.Context, ctx context.Context, tx *sql.Tx, slot boostSlotRow, userID, targetServerID uuid.UUID,
+) (boostSlotRow, bool) {
+	if _, err := tx.ExecContext(ctx, seatAdvisoryLockSQL, slot.stripeSubID); err != nil {
+		s.Log.Error("billing: boost slot advisory lock failed", logKeyUserID, userID.String(), logKeyErrorClass, errorClass(err))
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return boostSlotRow{}, false
+	}
+	if _, err := lockUsersAsc(ctx, tx, []uuid.UUID{userID}); err != nil {
+		s.Log.Error("billing: boost slot lock user failed", logKeyUserID, userID.String(), logKeyErrorClass, errorClass(err))
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return boostSlotRow{}, false
+	}
+	var lockedAssigned uuid.NullUUID
+	if err := tx.QueryRowContext(ctx, `SELECT assigned_server_id FROM bundle_boost_slots WHERE id = $1`, slot.slotID).
+		Scan(&lockedAssigned); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			abortWebhook(c, http.StatusNotFound, boostSlotErrNoSlot)
+			return boostSlotRow{}, false
+		}
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return boostSlotRow{}, false
+	}
+	present, err := lockBoostSlotServers(ctx, tx, lockedAssigned.UUID, targetServerID)
+	if err != nil {
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return boostSlotRow{}, false
+	}
+	if !present[targetServerID] {
+		abortWebhook(c, http.StatusNotFound, boostSlotErrServerNotFound)
+		return boostSlotRow{}, false
+	}
+	updated, err := loadLockedBoostSlotTx(ctx, tx, slot.slotID, userID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			abortWebhook(c, http.StatusNotFound, boostSlotErrNoSlot)
+			return boostSlotRow{}, false
+		}
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return boostSlotRow{}, false
+	}
+	var isMember bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
+		targetServerID, userID).Scan(&isMember); err != nil || !isMember {
+		abortWebhook(c, http.StatusForbidden, boostSlotErrNotMember)
+		return boostSlotRow{}, false
+	}
+	return updated, true
+}
+
+func (s *Service) applyBoostSlotAssignTx(
+	c *gin.Context, ctx context.Context, tx *sql.Tx, userID, targetServerID uuid.UUID, updated *boostSlotRow, now time.Time,
+) (boostSlotAssignOutcome, bool) {
+	var out boostSlotAssignOutcome
+	armCooldown := updated.assignedServerID.Valid
 	if updated.assignedServerID.Valid {
-		oldServerID = updated.assignedServerID.UUID
-		if oldBefore, err = resolveServerTierTx(ctx, tx, oldServerID); err != nil {
+		out.oldServerID = updated.assignedServerID.UUID
+		before, after, err := detachSlotServerBeforeMoveTx(ctx, tx, updated.slotID, out.oldServerID)
+		if err != nil {
 			abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-			return
+			return boostSlotAssignOutcome{}, false
 		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE server_subscriptions
-			SET server_id = NULL, status = 'canceled', updated_at = NOW()
-			WHERE bundle_slot_id = $1 AND source = 'bundle_slot' AND status <> 'canceled'
-		`, updated.slotID); err != nil {
-			abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-			return
-		}
-		if oldAfter, err = resolveServerTierTx(ctx, tx, oldServerID); err != nil {
-			abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-			return
-		}
-		if oldBefore != oldAfter {
-			if err := syncVanityInviteGraceTx(ctx, tx, oldServerID, oldBefore, oldAfter); err != nil {
-				abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-				return
-			}
-		}
+		out.oldBefore, out.oldAfter = before, after
 	}
 
 	newBefore, err := resolveServerTierTx(ctx, tx, targetServerID)
 	if err != nil {
 		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
+		return boostSlotAssignOutcome{}, false
 	}
+	out.newBefore = newBefore
 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO server_subscriptions
@@ -420,10 +457,10 @@ func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 		var pqErr *pq.Error
 		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
 			abortWebhook(c, http.StatusConflict, boostSlotErrAlreadyBoosted)
-			return
+			return boostSlotAssignOutcome{}, false
 		}
 		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
+		return boostSlotAssignOutcome{}, false
 	}
 
 	nextCooldown := updated.cooldownUntil
@@ -440,38 +477,47 @@ func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 		WHERE id = $1
 	`, updated.slotID, targetServerID, now, nextCooldown); err != nil {
 		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
+		return boostSlotAssignOutcome{}, false
 	}
 
 	newAfter, err := resolveServerTierTx(ctx, tx, targetServerID)
 	if err != nil {
 		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
+		return boostSlotAssignOutcome{}, false
 	}
-	if newBefore != newAfter {
-		if err := syncVanityInviteGraceTx(ctx, tx, targetServerID, newBefore, newAfter); err != nil {
+	if out.newBefore != newAfter {
+		if err := syncVanityInviteGraceTx(ctx, tx, targetServerID, out.newBefore, newAfter); err != nil {
 			abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-			return
+			return boostSlotAssignOutcome{}, false
 		}
 	}
-
-	if err := tx.Commit(); err != nil {
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
-	}
-
+	out.newAfter = newAfter
 	updated.assignedServerID = uuid.NullUUID{UUID: targetServerID, Valid: true}
 	updated.assignedAt = sql.NullTime{Time: now, Valid: true}
 	updated.cooldownUntil = nextCooldown
+	return out, true
+}
 
-	if oldServerID != uuid.Nil && oldBefore != oldAfter {
-		s.pushServerTier(ctx, updated.stripeSubID, oldServerID, oldBefore, oldAfter)
+func detachSlotServerBeforeMoveTx(ctx context.Context, tx *sql.Tx, slotID, oldServerID uuid.UUID) (before, after string, err error) {
+	if before, err = resolveServerTierTx(ctx, tx, oldServerID); err != nil {
+		return "", "", err
 	}
-	if newBefore != newAfter {
-		s.pushServerTier(ctx, updated.stripeSubID, targetServerID, newBefore, newAfter)
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE server_subscriptions
+		SET server_id = NULL, status = 'canceled', updated_at = NOW()
+		WHERE bundle_slot_id = $1 AND source = 'bundle_slot' AND status <> 'canceled'
+	`, slotID); err != nil {
+		return "", "", err
 	}
-	s.notifyBoostSlot(ctx, userID, updated.dto())
-	c.JSON(http.StatusOK, gin.H{"slot": updated.dto()})
+	if after, err = resolveServerTierTx(ctx, tx, oldServerID); err != nil {
+		return "", "", err
+	}
+	if before != after {
+		if err := syncVanityInviteGraceTx(ctx, tx, oldServerID, before, after); err != nil {
+			return "", "", err
+		}
+	}
+	return before, after, nil
 }
 
 // RevokeBoostSlotServer handles DELETE /api/v1/billing/boost-slot/server.
@@ -499,96 +545,14 @@ func (s *Service) RevokeBoostSlotServer(c *gin.Context) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, seatAdvisoryLockSQL, slot.stripeSubID); err != nil {
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+	current, ok := s.lockBoostSlotForRevokeTx(c, ctx, tx, slot, userID)
+	if !ok {
 		return
 	}
-	if _, err := lockUsersAsc(ctx, tx, []uuid.UUID{userID}); err != nil {
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
-	}
-
-	var lockedAssigned uuid.NullUUID
-	if err := tx.QueryRowContext(ctx, `SELECT assigned_server_id FROM bundle_boost_slots WHERE id = $1`, slot.slotID).
-		Scan(&lockedAssigned); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			abortWebhook(c, http.StatusNotFound, boostSlotErrNoSlot)
-			return
-		}
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
-	}
-	if lockedAssigned.Valid {
-		if _, err := lockBoostSlotServers(ctx, tx, lockedAssigned.UUID); err != nil {
-			abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-			return
-		}
-	}
-
-	var current boostSlotRow
-	err = tx.QueryRowContext(ctx, `
-		SELECT b.id, b.subscription_id, s.stripe_subscription_id, b.owner_user_id, b.tier,
-		       b.assigned_server_id, b.assigned_at, b.cooldown_until, s.current_period_end, s.status
-		FROM bundle_boost_slots b
-		JOIN subscriptions s ON s.id = b.subscription_id
-		WHERE b.id = $1 AND b.owner_user_id = $2 AND s.source = 'stripe' AND `+entitlements.LiveRowPredicate+`
-		FOR UPDATE OF b
-	`, slot.slotID, userID).Scan(
-		&current.slotID, &current.subscriptionID, &current.stripeSubID, &current.ownerUserID, &current.tier,
-		&current.assignedServerID, &current.assignedAt, &current.cooldownUntil, &current.periodEnd, &current.subStatus,
-	)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			abortWebhook(c, http.StatusNotFound, boostSlotErrNoSlot)
-			return
-		}
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
-	}
-	if !current.assignedServerID.Valid {
-		abortWebhook(c, http.StatusConflict, boostSlotErrUnassigned)
-		return
-	}
-
 	serverID := current.assignedServerID.UUID
-	before, err := resolveServerTierTx(ctx, tx, serverID)
-	if err != nil {
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+	before, after, cooldownUntil, ok := s.applyBoostSlotRevokeTx(c, ctx, tx, current.slotID, serverID, current.cooldownUntil)
+	if !ok {
 		return
-	}
-	cooldownUntil := s.now().Add(boostSlotCooldownDuration)
-	if current.cooldownUntil.Valid && current.cooldownUntil.Time.After(cooldownUntil) {
-		cooldownUntil = current.cooldownUntil.Time
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE bundle_boost_slots
-		SET assigned_server_id = NULL,
-		    requested_by_user_id = NULL,
-		    cooldown_until = $2,
-		    updated_at = NOW()
-		WHERE id = $1
-	`, current.slotID, cooldownUntil); err != nil {
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE server_subscriptions
-		SET server_id = NULL, status = 'canceled', updated_at = NOW()
-		WHERE bundle_slot_id = $1 AND source = 'bundle_slot' AND status <> 'canceled'
-	`, current.slotID); err != nil {
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
-	}
-	after, err := resolveServerTierTx(ctx, tx, serverID)
-	if err != nil {
-		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-		return
-	}
-	if before != after {
-		if err := syncVanityInviteGraceTx(ctx, tx, serverID, before, after); err != nil {
-			abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
-			return
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
@@ -604,17 +568,105 @@ func (s *Service) RevokeBoostSlotServer(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+func (s *Service) lockBoostSlotForRevokeTx(
+	c *gin.Context, ctx context.Context, tx *sql.Tx, slot boostSlotRow, userID uuid.UUID,
+) (boostSlotRow, bool) {
+	if _, err := tx.ExecContext(ctx, seatAdvisoryLockSQL, slot.stripeSubID); err != nil {
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return boostSlotRow{}, false
+	}
+	if _, err := lockUsersAsc(ctx, tx, []uuid.UUID{userID}); err != nil {
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return boostSlotRow{}, false
+	}
+	var lockedAssigned uuid.NullUUID
+	if err := tx.QueryRowContext(ctx, `SELECT assigned_server_id FROM bundle_boost_slots WHERE id = $1`, slot.slotID).
+		Scan(&lockedAssigned); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			abortWebhook(c, http.StatusNotFound, boostSlotErrNoSlot)
+			return boostSlotRow{}, false
+		}
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return boostSlotRow{}, false
+	}
+	if lockedAssigned.Valid {
+		if _, err := lockBoostSlotServers(ctx, tx, lockedAssigned.UUID); err != nil {
+			abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+			return boostSlotRow{}, false
+		}
+	}
+	current, err := loadLockedBoostSlotTx(ctx, tx, slot.slotID, userID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			abortWebhook(c, http.StatusNotFound, boostSlotErrNoSlot)
+			return boostSlotRow{}, false
+		}
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return boostSlotRow{}, false
+	}
+	if !current.assignedServerID.Valid {
+		abortWebhook(c, http.StatusConflict, boostSlotErrUnassigned)
+		return boostSlotRow{}, false
+	}
+	return current, true
+}
+
+func (s *Service) applyBoostSlotRevokeTx(
+	c *gin.Context, ctx context.Context, tx *sql.Tx, slotID, serverID uuid.UUID, existingCooldown sql.NullTime,
+) (before, after string, cooldownUntil time.Time, ok bool) {
+	var err error
+	if before, err = resolveServerTierTx(ctx, tx, serverID); err != nil {
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return "", "", time.Time{}, false
+	}
+	cooldownUntil = s.now().Add(boostSlotCooldownDuration)
+	if existingCooldown.Valid && existingCooldown.Time.After(cooldownUntil) {
+		cooldownUntil = existingCooldown.Time
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE bundle_boost_slots
+		SET assigned_server_id = NULL,
+		    requested_by_user_id = NULL,
+		    cooldown_until = $2,
+		    updated_at = NOW()
+		WHERE id = $1
+	`, slotID, cooldownUntil); err != nil {
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return "", "", time.Time{}, false
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE server_subscriptions
+		SET server_id = NULL, status = 'canceled', updated_at = NOW()
+		WHERE bundle_slot_id = $1 AND source = 'bundle_slot' AND status <> 'canceled'
+	`, slotID); err != nil {
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return "", "", time.Time{}, false
+	}
+	if after, err = resolveServerTierTx(ctx, tx, serverID); err != nil {
+		abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+		return "", "", time.Time{}, false
+	}
+	if before != after {
+		if err := syncVanityInviteGraceTx(ctx, tx, serverID, before, after); err != nil {
+			abortWebhook(c, http.StatusServiceUnavailable, "boost_slot_unavailable")
+			return "", "", time.Time{}, false
+		}
+	}
+	return before, after, cooldownUntil, true
+}
+
+func loadLockedBoostSlotTx(ctx context.Context, tx *sql.Tx, slotID, userID uuid.UUID) (boostSlotRow, error) {
+	var r boostSlotRow
+	err := tx.QueryRowContext(ctx, lockCallerBoostSlotSQL, slotID, userID).Scan(
+		&r.slotID, &r.subscriptionID, &r.stripeSubID, &r.ownerUserID, &r.tier,
+		&r.assignedServerID, &r.assignedAt, &r.cooldownUntil, &r.periodEnd, &r.subStatus,
+	)
+	return r, err
+}
+
 func (s *Service) loadCallerBoostSlotUnlocked(ctx context.Context, userID uuid.UUID) (boostSlotRow, error) {
 	var r boostSlotRow
-	err := s.DB.QueryRowContext(ctx, `
-		SELECT b.id, b.subscription_id, s.stripe_subscription_id, b.owner_user_id, b.tier,
-		       b.assigned_server_id, b.assigned_at, b.cooldown_until, s.current_period_end, s.status
-		FROM bundle_boost_slots b
-		JOIN subscriptions s ON s.id = b.subscription_id
-		WHERE b.owner_user_id = $1 AND s.source = 'stripe' AND `+entitlements.LiveRowPredicate+`
-		ORDER BY s.current_period_end DESC, s.created_at DESC, s.id
-		LIMIT 1
-	`, userID).Scan(
+	err := s.DB.QueryRowContext(ctx, loadCallerBoostSlotSQL, userID).Scan(
 		&r.slotID, &r.subscriptionID, &r.stripeSubID, &r.ownerUserID, &r.tier,
 		&r.assignedServerID, &r.assignedAt, &r.cooldownUntil, &r.periodEnd, &r.subStatus,
 	)
