@@ -50,24 +50,28 @@ func TestCredfileImportsOnlyTheStandardLibrary(t *testing.T) {
 // ReadKey, which applies the whole rule.
 func TestOnlyTheAuthorityComposesThePartialRules(t *testing.T) {
 	partial := regexp.MustCompile(`\bcredfile\.(OpenJudged|FileRule|ACLOnlyOwner)\b`)
-	root := moduleRoot(t)
-	allowed := filepath.Join(root, "internal", "authority", "server") + string(filepath.Separator)
-	self := filepath.Join(root, "internal", "authority", "credfile") + string(filepath.Separator)
+	root, err := os.OpenRoot(moduleRoot(t))
+	if err != nil {
+		t.Fatalf("open module root: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+	src := root.FS()
+	const allowed, self = "internal/authority/server/", "internal/authority/credfile/"
 	sawAllowed := false
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	err = fs.WalkDir(src, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			if name := d.Name(); name == "vendor" || name == "node_modules" || strings.HasPrefix(name, ".") && p != root {
-				return filepath.SkipDir
+			if name := d.Name(); p != "." && (name == "vendor" || name == "node_modules" || strings.HasPrefix(name, ".")) {
+				return fs.SkipDir
 			}
 			return nil
 		}
 		if !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") || strings.HasPrefix(p, self) {
 			return nil
 		}
-		b, err := os.ReadFile(p)
+		b, err := fs.ReadFile(src, p)
 		if err != nil {
 			return err
 		}
@@ -75,7 +79,7 @@ func TestOnlyTheAuthorityComposesThePartialRules(t *testing.T) {
 			return nil
 		}
 		if !strings.HasPrefix(p, allowed) {
-			t.Errorf("%s composes credfile's partial rules; read secrets with credfile.ReadKey", strings.TrimPrefix(p, root))
+			t.Errorf("%s composes credfile's partial rules; read secrets with credfile.ReadKey", p)
 			return nil
 		}
 		sawAllowed = true
