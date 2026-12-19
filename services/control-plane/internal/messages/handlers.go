@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
@@ -193,6 +194,28 @@ func isFKViolation(err error) bool {
 	return errors.As(err, &pqErr) && pqErr.Code == "23503"
 }
 
+// enforceChannelNSFWAccess fails closed when isNSFW is true and the user lacks
+// both verified 18+ age status and account-level nsfw_access_enabled.
+func (h *Handler) enforceChannelNSFWAccess(c *gin.Context, q age.QueryRower, userID string, isNSFW bool, genericErrMsg string) bool {
+	if !isNSFW {
+		return true
+	}
+	allowed, err := age.CanAccessNSFW(c.Request.Context(), q, userID)
+	if err != nil {
+		h.log.Error("Failed to verify NSFW access", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": genericErrMsg})
+		return false
+	}
+	if !allowed {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "NSFW access is required for this channel",
+			"code":  "nsfw_access_required",
+		})
+		return false
+	}
+	return true
+}
+
 // checkChannelAccess validates channel ID, checks membership, and verifies PermReadMessageHistory.
 // Returns (serverID, ok). On failure, writes the JSON error to c.
 func (h *Handler) checkChannelAccess(c *gin.Context, channelID, userID string) (string, bool) {
@@ -202,11 +225,12 @@ func (h *Handler) checkChannelAccess(c *gin.Context, channelID, userID string) (
 	}
 
 	var serverID string
+	var isNSFW bool
 	err := h.db.QueryRow(`
-		SELECT c.server_id FROM channels c
+		SELECT c.server_id, c.is_nsfw FROM channels c
 		INNER JOIN server_members sm ON c.server_id = sm.server_id
 		WHERE c.id = $1 AND sm.user_id = $2
-	`, channelID, userID).Scan(&serverID)
+	`, channelID, userID).Scan(&serverID, &isNSFW)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotMember})
 		return "", false
@@ -225,6 +249,9 @@ func (h *Handler) checkChannelAccess(c *gin.Context, channelID, userID string) (
 	}
 	if !hasPerm {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		return "", false
+	}
+	if !h.enforceChannelNSFWAccess(c, h.db, userID, isNSFW, errMsgFailedFetchMessages) {
 		return "", false
 	}
 
@@ -589,15 +616,15 @@ func channelViewPermission(channelType string) (rbac.Permission, bool) {
 func (h *Handler) checkSendAccess(c *gin.Context, channelID, userID string) (string, time.Time, bool, bool) {
 	var serverID, channelType string
 	var membershipIncarnation time.Time
-	var serverAllowEmbeds bool
+	var serverAllowEmbeds, isNSFW bool
 	var timedOutUntil sql.NullTime
 	err := h.db.QueryRow(`
-		SELECT c.server_id, c.type, sm.joined_at, s.allow_embedded_content, sm.timed_out_until
+		SELECT c.server_id, c.type, c.is_nsfw, sm.joined_at, s.allow_embedded_content, sm.timed_out_until
 		FROM channels c
 		INNER JOIN server_members sm ON c.server_id = sm.server_id
 		INNER JOIN servers s ON c.server_id = s.id
 		WHERE c.id = $1 AND sm.user_id = $2
-	`, channelID, userID).Scan(&serverID, &channelType, &membershipIncarnation, &serverAllowEmbeds, &timedOutUntil)
+	`, channelID, userID).Scan(&serverID, &channelType, &isNSFW, &membershipIncarnation, &serverAllowEmbeds, &timedOutUntil)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotMember})
 		return "", time.Time{}, false, false
@@ -631,6 +658,9 @@ func (h *Handler) checkSendAccess(c *gin.Context, channelID, userID string) (str
 			"code":            "member_timed_out",
 			"timed_out_until": timedOutUntil.Time,
 		})
+		return "", time.Time{}, false, false
+	}
+	if !h.enforceChannelNSFWAccess(c, h.db, userID, isNSFW, errMsgFailedSendMessage) {
 		return "", time.Time{}, false, false
 	}
 
@@ -767,20 +797,21 @@ func (h *Handler) lockMessageMembership(ctx context.Context, c *gin.Context, tx 
 // same transaction.
 func (h *Handler) lockMessageChannelTx(
 	ctx context.Context, c *gin.Context, tx *sql.Tx, authorization messageChannelAuthorization,
-) (string, bool) {
+) (string, bool, bool) {
 	var lockedChannelID, channelType string
+	var isNSFW bool
 	if err := tx.QueryRowContext(ctx,
-		`SELECT id, type FROM channels WHERE id = $1 AND server_id = $2 FOR SHARE`, authorization.channelID, authorization.serverID,
-	).Scan(&lockedChannelID, &channelType); err != nil {
+		`SELECT id, type, is_nsfw FROM channels WHERE id = $1 AND server_id = $2 FOR SHARE`, authorization.channelID, authorization.serverID,
+	).Scan(&lockedChannelID, &channelType, &isNSFW); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotMember})
-			return "", false
+			return "", false, false
 		}
 		h.log.Error("Failed to lock message channel", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": authorization.genericMsg})
-		return "", false
+		return "", false, false
 	}
-	return channelType, true
+	return channelType, isNSFW, true
 }
 
 func (h *Handler) authorizeMessageChannelTx(
@@ -929,7 +960,7 @@ func (h *Handler) persistMessage(c *gin.Context, serverID string, membershipInca
 		serverID: serverID, channelID: message.ChannelID, userID: message.UserID,
 		required: rbac.PermSendMessages, genericMsg: errMsgFailedSendMessage,
 	}
-	channelType, locked := h.lockMessageChannelTx(ctx, c, tx, authorization)
+	channelType, isNSFW, locked := h.lockMessageChannelTx(ctx, c, tx, authorization)
 	if !locked {
 		return
 	}
@@ -945,6 +976,9 @@ func (h *Handler) persistMessage(c *gin.Context, serverID string, membershipInca
 		return
 	}
 	if !h.authorizeMessageChannelTx(ctx, c, tx, authorization, channelType) {
+		return
+	}
+	if !h.enforceChannelNSFWAccess(c, tx, message.UserID, isNSFW, errMsgFailedSendMessage) {
 		return
 	}
 	// The initial epoch preflight can race a committed rotation while this
@@ -1025,13 +1059,14 @@ func (h *Handler) loadSenderServerTag(ctx context.Context, userID string) *model
 // caller may edit their own message. On failure it writes the HTTP response.
 func (h *Handler) authorizeMessageUpdate(c *gin.Context, messageID, userID string) (string, bool) {
 	var authorID, channelID, serverID string
+	var isNSFW bool
 	authorQuery := `
-		SELECT m.user_id, m.channel_id, c.server_id
+		SELECT m.user_id, m.channel_id, c.server_id, c.is_nsfw
 		FROM messages m
 		INNER JOIN channels c ON c.id = m.channel_id
 		WHERE m.id = $1`
 
-	err := h.db.QueryRow(authorQuery, messageID).Scan(&authorID, &channelID, &serverID)
+	err := h.db.QueryRow(authorQuery, messageID).Scan(&authorID, &channelID, &serverID, &isNSFW)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgMessageNotFound})
 		return "", false
@@ -1056,6 +1091,9 @@ func (h *Handler) authorizeMessageUpdate(c *gin.Context, messageID, userID strin
 	}
 	if !hasManageOwn {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermsLower})
+		return "", false
+	}
+	if !h.enforceChannelNSFWAccess(c, h.db, userID, isNSFW, errMsgFailedUpdateMessage) {
 		return "", false
 	}
 
@@ -1412,7 +1450,7 @@ func (p messageDeletePreflight) softLockGate(userID string, input stepup.Input, 
 // actor's own-rule setting. Neither input is consulted before the permission
 // check (I7), and neither is ever logged (C7).
 const deleteTargetQuery = `
-	SELECT m.user_id, m.channel_id, c.server_id, s.enforce_mfa_dangerous_actions,
+	SELECT m.user_id, m.channel_id, c.server_id, c.is_nsfw, s.enforce_mfa_dangerous_actions,
 	       COALESCE((SELECT ps.require_auth_before_purge FROM privacy_settings ps WHERE ps.user_id = $2), TRUE)
 	FROM messages m
 	INNER JOIN channels c ON m.channel_id = c.id
@@ -1423,8 +1461,9 @@ const deleteTargetQuery = `
 // the cached permission. On failure it has written the 404, 403 or 500.
 func (h *Handler) preflightMessageDelete(c *gin.Context, messageID, userID string) (messageDeletePreflight, bool) {
 	var preflight messageDeletePreflight
+	var isNSFW bool
 	err := h.db.QueryRow(deleteTargetQuery, messageID, userID).Scan(
-		&preflight.authorID, &preflight.channelID, &preflight.serverID, &preflight.enforcing, &preflight.actorOwnRule)
+		&preflight.authorID, &preflight.channelID, &preflight.serverID, &isNSFW, &preflight.enforcing, &preflight.actorOwnRule)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgMessageNotFound})
 		return messageDeletePreflight{}, false
@@ -1460,6 +1499,9 @@ func (h *Handler) preflightMessageDelete(c *gin.Context, messageID, userID strin
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermsLower})
 		return messageDeletePreflight{}, false
 	}
+	if !h.enforceChannelNSFWAccess(c, h.db, userID, isNSFW, errMsgFailedDeleteMessage) {
+		return messageDeletePreflight{}, false
+	}
 	return preflight, true
 }
 
@@ -1482,12 +1524,13 @@ func (h *Handler) SuppressEmbeds(c *gin.Context) {
 	// read here: branching on it before the permission check told any caller
 	// holding a message ID whether that message was suppressed.
 	var channelID, serverID string
+	var isNSFW bool
 	err := h.db.QueryRowContext(ctx, `
-		SELECT m.channel_id, c.server_id
+		SELECT m.channel_id, c.server_id, c.is_nsfw
 		FROM messages m
 		INNER JOIN channels c ON m.channel_id = c.id
 		WHERE m.id = $1
-	`, messageID).Scan(&channelID, &serverID)
+	`, messageID).Scan(&channelID, &serverID, &isNSFW)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgMessageNotFound})
 		return
@@ -1507,6 +1550,9 @@ func (h *Handler) SuppressEmbeds(c *gin.Context) {
 	}
 	if !hasPerm {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		return
+	}
+	if !h.enforceChannelNSFWAccess(c, h.db, userID, isNSFW, errMsgFailedSuppressEmbeds) {
 		return
 	}
 

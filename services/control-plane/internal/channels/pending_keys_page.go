@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/lib/pq"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 )
 
@@ -397,12 +398,32 @@ func (h *Handler) pendingChannelViews(ctx context.Context, userID string, channe
 	return views
 }
 
+func (h *Handler) canViewNSFWTargets(ctx context.Context, user string, serverTargets []channelKeyTarget) bool {
+	hasNSFW := false
+	for _, target := range serverTargets {
+		if target.isNSFW {
+			hasNSFW = true
+			break
+		}
+	}
+	if !hasNSFW {
+		return true
+	}
+	allowed, err := age.CanAccessNSFW(ctx, h.db, user)
+	if err != nil {
+		h.log.Warn("Failed to check pending key request NSFW access", "error", err)
+		return false
+	}
+	return allowed
+}
+
 // setPendingServerViews records canView for one server's channels in views.
 // A resolve error leaves them hidden (fail closed).
 func (h *Handler) setPendingServerViews(ctx context.Context, views map[string]bool, serverID, user string, serverTargets []channelKeyTarget) {
+	nsfwAllowed := h.canViewNSFWTargets(ctx, user, serverTargets)
 	if h.resolver == nil {
 		for _, target := range serverTargets {
-			views[target.channelID] = true
+			views[target.channelID] = !target.isNSFW || nsfwAllowed
 		}
 		return
 	}
@@ -416,7 +437,7 @@ func (h *Handler) setPendingServerViews(ctx context.Context, views map[string]bo
 		return
 	}
 	for _, target := range serverTargets {
-		views[target.channelID] = perms[target.channelID].Has(target.viewPerm)
+		views[target.channelID] = perms[target.channelID].Has(target.viewPerm) && (!target.isNSFW || nsfwAllowed)
 	}
 }
 
@@ -426,7 +447,7 @@ func (h *Handler) setPendingServerViews(ctx context.Context, views map[string]bo
 // user is not a member of is absent.
 func (h *Handler) readPendingChannelTargets(ctx context.Context, userID string, channelIDs []string) (map[string][]channelKeyTarget, error) {
 	rows, err := h.db.QueryContext(ctx, `
-		SELECT c.id, c.server_id, c.type FROM channels c
+		SELECT c.id, c.server_id, c.type, c.is_nsfw FROM channels c
 		INNER JOIN server_members sm ON c.server_id = sm.server_id AND sm.user_id = $2
 		WHERE c.id = ANY($1::uuid[])
 	`, pq.Array(channelIDs), userID)
@@ -438,7 +459,7 @@ func (h *Handler) readPendingChannelTargets(ctx context.Context, userID string, 
 	for rows.Next() {
 		target := channelKeyTarget{userID: userID}
 		var channelType string
-		if err := rows.Scan(&target.channelID, &target.serverID, &channelType); err != nil {
+		if err := rows.Scan(&target.channelID, &target.serverID, &channelType, &target.isNSFW); err != nil {
 			return nil, fmt.Errorf("scan pending key request channel: %w", err)
 		}
 		target.viewPerm = viewPermForType(channelType)

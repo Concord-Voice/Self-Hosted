@@ -135,6 +135,9 @@ type FeaturesInfo struct {
 	// LinkPreviewPolicySync means this server supports the independent policy
 	// record and password-rotation guard as one complete contract.
 	LinkPreviewPolicySync bool `json:"linkPreviewPolicySync"`
+	// Whether custom vanity invite links (Mach 2+) are supported on this build.
+	// Always true; NOT omitempty, matching sibling feature capability booleans.
+	VanityInvitesSupported bool `json:"vanityInvitesSupported"`
 }
 
 // Response is the payload for GET /api/v1/server/capabilities. The schema is
@@ -209,6 +212,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			MFAEnforcedDangerousActions:     h.mfaEnforcedDangerousActions,
 			ServerTagsSupported:             true,
 			LinkPreviewPolicySync:           true,
+			VanityInvitesSupported:          true,
 		},
 		PolicyVersion: policyVersion,
 	}

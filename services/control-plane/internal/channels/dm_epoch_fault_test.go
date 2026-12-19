@@ -68,7 +68,7 @@ func TestDistributeDMKeys_DatabaseFaultsLeaveNoSuccessor(t *testing.T) {
 			h := f.faultyHandler(t, failOn(tc.marker))
 
 			_, err := h.distributeDMKeys(context.Background(), f.owner, "", f.conv,
-				f.wraps(f.owner, f.member), nil, dmRotationRequest{explicitVersion: &two, budget: reserved})
+				f.wraps(f.owner, f.member), versionsAt(1, f.owner, f.member), dmRotationRequest{explicitVersion: &two, budget: reserved})
 
 			require.ErrorIs(t, err, errInjected)
 			if tc.want != "" {
@@ -88,7 +88,7 @@ func TestDistributeDMKeys_BeginFailure(t *testing.T) {
 	h := &Handler{db: closed, log: logger.New("test")}
 	two := 2
 
-	_, err := h.distributeDMKeys(context.Background(), f.owner, "", f.conv, f.wraps(f.owner, f.member), nil,
+	_, err := h.distributeDMKeys(context.Background(), f.owner, "", f.conv, f.wraps(f.owner, f.member), versionsAt(1, f.owner, f.member),
 		dmRotationRequest{explicitVersion: &two, budget: dmRotationBudgetReservation{status: dmRotationBudgetReserved}})
 
 	require.ErrorContains(t, err, "begin dm distribution tx")
@@ -106,7 +106,7 @@ func TestDistributeDMKeys_SuccessorAdmitHookRunsInsideTheTransactionBeforeTheWra
 	}
 	two := 2
 
-	outcome, err := f.h.distributeDMKeys(context.Background(), f.owner, "", f.conv, f.wraps(f.owner, f.member), nil,
+	outcome, err := f.h.distributeDMKeys(context.Background(), f.owner, "", f.conv, f.wraps(f.owner, f.member), versionsAt(1, f.owner, f.member),
 		dmRotationRequest{explicitVersion: &two, budget: dmRotationBudgetReservation{status: dmRotationBudgetReserved}})
 
 	require.NoError(t, err)

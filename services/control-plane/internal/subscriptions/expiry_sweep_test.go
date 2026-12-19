@@ -277,53 +277,107 @@ func TestExpirySweepWorker_StartupSweepAndStop(t *testing.T) {
 	cache := entitlements.NewCache(ts.Redis, ts.DB)
 	notifier := &fakeSessionNotifier{}
 
-	// Short interval so the ticker loop is reachable; the startup sweep runs first.
-	subscriptions.StartExpirySweepWorker(ctx, ts.DB, logger.New("test"), cache, notifier, 50*time.Millisecond)
+	// The first ticker cannot fire within this assertion window, so expiry proves
+	// the worker's startup sweep rather than a later periodic sweep.
+	subscriptions.StartExpirySweepWorker(ctx, ts.DB, logger.New("test"), cache, notifier, 10*time.Second)
 
+	// The commit can be visible before notification completes.
 	require.Eventually(t, func() bool {
-		return statusOf(t, ts.DB, subID) == "expired"
-	}, 3*time.Second, 25*time.Millisecond, "startup sweep should expire the lapsed sub")
-
-	notifier.mu.Lock()
-	assert.GreaterOrEqual(t, notifier.broadcasts, 1)
-	notifier.mu.Unlock()
+		notifier.mu.Lock()
+		defer notifier.mu.Unlock()
+		return notifier.broadcasts >= 1
+	}, 3*time.Second, 25*time.Millisecond, "startup sweep should broadcast the downgrade")
+	require.Equal(t, "expired", statusOf(t, ts.DB, subID))
 
 	cancel() // worker returns on ctx.Done
 }
 
-// erroringTierChange always fails the notification, exercising expireOne's
-// notify-error branch + SweepExpired's log-and-continue path.
-type erroringTierChange struct{}
-
-func (erroringTierChange) OnTierChange(_ context.Context, _ uuid.UUID, _, _ string) error {
-	return errors.New("notify boom")
+type failFirstTierChange struct {
+	mu    sync.Mutex
+	calls []uuid.UUID
 }
 
-// TestSweep_NotifyErrorRollsBackForRetry: when the tier-change notification
-// fails, the flip is ROLLED BACK (at-least-once) so the row stays live and a
-// later sweep retries — the notification can never be permanently lost. The
-// per-row error is logged + skipped and the row is not counted as swept.
-func TestSweep_NotifyErrorRollsBackForRetry(t *testing.T) {
+func (f *failFirstTierChange) OnTierChange(_ context.Context, userID uuid.UUID, _, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, userID)
+	if len(f.calls) == 1 {
+		return errors.New("notify first row")
+	}
+	return nil
+}
+
+type postCommitObserver struct {
+	db         *sql.DB
+	subID      uuid.UUID
+	userID     uuid.UUID
+	sawStatus  string
+	sawVersion int64
+	sawChangeV int64
+	scanErr    error
+}
+
+func (o *postCommitObserver) OnTierChange(_ context.Context, userID uuid.UUID, _, _ string) error {
+	if err := o.db.QueryRow(`SELECT status FROM subscriptions WHERE id = $1`, o.subID).Scan(&o.sawStatus); err != nil {
+		o.scanErr = err
+		return err
+	}
+	if err := o.db.QueryRow(`SELECT entitlement_version FROM users WHERE id = $1`, userID).Scan(&o.sawVersion); err != nil {
+		o.scanErr = err
+		return err
+	}
+	return nil
+}
+
+func (o *postCommitObserver) OnTierChangeVersioned(ctx context.Context, userID uuid.UUID, oldTier, newTier string, changeVersion int64) error {
+	o.sawChangeV = changeVersion
+	return o.OnTierChange(ctx, userID, oldTier, newTier)
+}
+
+// TestSweep_NotifiesOnlyAfterCommit: ensures the DB flip and version bump
+// are already committed and visible to independent readers before OnTierChangeVersioned
+// (and NATS fan-out) fires.
+func TestSweep_NotifiesOnlyAfterCommit(t *testing.T) {
 	db, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 
 	user := testhelpers.CreateUser(t, db)
 	subID := insertSub(t, db, user, "active", time.Now().Add(-time.Hour))
 
-	sweeper := subscriptions.NewExpirySweeperWith(db, logger.New("test"), erroringTierChange{})
+	obs := &postCommitObserver{db: db, subID: subID, userID: user}
+	sweeper := subscriptions.NewExpirySweeperWith(db, logger.New("test"), obs)
 	n, err := sweeper.SweepExpired(context.Background())
-	require.NoError(t, err, "a per-row notify error is logged + skipped, not fatal to the sweep")
-	assert.Equal(t, 0, n, "a row whose notify failed is not counted as swept")
-	assert.Equal(t, "active", statusOf(t, db, subID),
-		"a failed notify rolls back the flip so the row is retried (at-least-once)")
-
-	// A subsequent sweep with a working notifier converges the row to expired.
-	rec := &recordingTierChange{}
-	n2, err := subscriptions.NewExpirySweeperWith(db, logger.New("test"), rec).SweepExpired(context.Background())
 	require.NoError(t, err)
-	assert.Equal(t, 1, n2, "the retry expires the still-live row")
-	assert.Equal(t, "expired", statusOf(t, db, subID))
-	require.Len(t, rec.calls, 1, "the downgrade is delivered on retry")
+	require.NoError(t, obs.scanErr)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, "expired", obs.sawStatus)
+	assert.GreaterOrEqual(t, obs.sawVersion, int64(1))
+	assert.Equal(t, obs.sawVersion, obs.sawChangeV)
+}
+
+// TestSweep_PostCommitNotifyErrorLogsAndContinues: when post-commit notify
+// errors, the committed expiry stands and the sweep continues without aborting.
+func TestSweep_PostCommitNotifyErrorLogsAndContinues(t *testing.T) {
+	db, cleanup := testhelpers.SetupTestDB(t)
+	defer cleanup()
+
+	firstUser := testhelpers.CreateUser(t, db)
+	secondUser := testhelpers.CreateUser(t, db)
+	firstSubID := insertSub(t, db, firstUser, "active", time.Now().Add(-time.Hour))
+	secondSubID := insertSub(t, db, secondUser, "active", time.Now().Add(-time.Hour))
+
+	notifier := &failFirstTierChange{}
+	sweeper := subscriptions.NewExpirySweeperWith(db, logger.New("test"), notifier)
+	n, err := sweeper.SweepExpired(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 2, n)
+	assert.Equal(t, "expired", statusOf(t, db, firstSubID))
+	assert.Equal(t, "expired", statusOf(t, db, secondSubID))
+
+	notifier.mu.Lock()
+	defer notifier.mu.Unlock()
+	assert.ElementsMatch(t, []uuid.UUID{firstUser, secondUser}, notifier.calls,
+		"a notification failure for one committed expiry must not stop the next row")
 }
 
 // TestSweep_QueryErrorPropagates: a DB-level failure in the select surfaces as a

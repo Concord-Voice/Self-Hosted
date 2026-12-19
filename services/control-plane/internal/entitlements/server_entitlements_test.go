@@ -51,6 +51,8 @@ func TestForServer_LadderValues(t *testing.T) {
 				"animated GIF server banner is a Mach 1+ / selfhost perk (#1302)")
 			assert.Equal(t, tc.allowServerTag, e.AllowServerTag,
 				"server tag badge is a Mach 2+ / selfhost perk (#2477)")
+			assert.Equal(t, tc.allowServerTag, e.AllowVanityInvite,
+				"custom vanity invite links are a Mach 2+ / selfhost perk")
 			// Storage pool stays the #1523 sentinel on every SaaS row; selfhost is unlimited.
 			if tc.tier == entitlements.TierSelfHost {
 				assert.Equal(t, int64(entitlements.ServerLimitUnlimited), e.MaxServerStoragePoolBytes)
@@ -136,6 +138,12 @@ func TestForServer_JSONSerializationIncludesAllowServerTag(t *testing.T) {
 			got, ok := val.(bool)
 			require.True(t, ok, "AllowServerTag must serialize as a JSON boolean")
 			assert.Equal(t, tc.want, got)
+
+			vanityVal, vanityExists := decoded["AllowVanityInvite"]
+			require.True(t, vanityExists, "expected PascalCase key AllowVanityInvite in serialized JSON")
+			vanityGot, vanityOK := vanityVal.(bool)
+			require.True(t, vanityOK, "AllowVanityInvite must serialize as a JSON boolean")
+			assert.Equal(t, tc.want, vanityGot)
 		})
 	}
 }

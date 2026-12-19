@@ -478,6 +478,16 @@ class DiffLinesTests(unittest.TestCase):
                 self.fail(f"a well-formed deleted-then-edited diff must parse: {exc}")
         self.assertEqual({"next.go": [1]}, added)
 
+    def test_diff_has_its_own_size_bound_apart_from_http(self):
+        diff = "diff --git a/big.go b/big.go\n--- a/big.go\n+++ b/big.go\n@@ -0,0 +1 @@\n+" + "x" * 4096 + "\n"
+        with patch.object(MODULE.subprocess, "Popen", fake_git_diff(diff)), \
+                patch.object(MODULE, "MAX_BYTES", 1024):
+            self.assertEqual({"big.go": [1]}, MODULE._diff_lines(BASE, MERGE))
+        with patch.object(MODULE.subprocess, "Popen", fake_git_diff(diff)), \
+                patch.object(MODULE, "MAX_DIFF_BYTES", 1024), \
+                self.assertRaisesRegex(MODULE.Unknown, "diff size bound exceeded"):
+            MODULE._diff_lines(BASE, MERGE)
+
 
 class BaseParentTests(unittest.TestCase):
     """_base_parent reads the diff base off the merge commit and refuses any other shape."""

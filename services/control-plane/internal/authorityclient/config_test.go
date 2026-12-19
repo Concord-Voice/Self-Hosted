@@ -1,0 +1,373 @@
+package authorityclient
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
+	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
+)
+
+const (
+	testURL    = "https://authority.test:8443"
+	testTrust  = "/etc/concord/authority/trust"
+	testAnchor = "/etc/concord/authority/anchors"
+	testCreds  = "/run/credentials/concord"
+)
+
+func lookupOf(m map[string]string) func(string) (string, bool) {
+	return func(k string) (string, bool) {
+		v, ok := m[k]
+		return v, ok
+	}
+}
+
+// fullEnv is every variable set to a well-formed value.
+func fullEnv() map[string]string {
+	return map[string]string{EnvURLs: testURL, EnvTrustPath: testTrust, EnvAnchorsPath: testAnchor, EnvCredentialsDir: testCreds}
+}
+
+// requireNoValue checks that err names name and quotes none of env's values.
+func requireNoValue(t *testing.T, err error, name string, env map[string]string) {
+	t.Helper()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), name)
+	for _, v := range env {
+		if v != "" {
+			assert.NotContains(t, err.Error(), v, "the refusal quotes a value")
+		}
+	}
+}
+
+func newKey(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	return k
+}
+
+// trustFile is the realm's trust file: the `trust` envelope of ds.
+func trustFile(t *testing.T, ds ...authoritytest.SignedDelegation) []byte {
+	t.Helper()
+	items := make([][]byte, 0, len(ds))
+	for _, d := range ds {
+		items = append(items, d.Signed)
+	}
+	b := ac.TrustEnvelope{Items: items}.Encode()
+	require.NotNil(t, b, "the trust file does not encode")
+	return b
+}
+
+func TestLoadConfigDisabledWhenURLsUnset(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"nothing set":             {},
+		"only the others are set": {EnvTrustPath: testTrust, EnvAnchorsPath: testAnchor, EnvCredentialsDir: testCreds},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadConfig(lookupOf(env))
+			require.NoError(t, err)
+			assert.Nil(t, cfg)
+		})
+	}
+}
+
+func TestLoadConfigRequiresEveryVariable(t *testing.T) {
+	for _, name := range []string{EnvTrustPath, EnvAnchorsPath, EnvCredentialsDir} {
+		t.Run(name+" unset", func(t *testing.T) {
+			env := fullEnv()
+			delete(env, name)
+			cfg, err := LoadConfig(lookupOf(env))
+			assert.Nil(t, cfg)
+			requireNoValue(t, err, name, env)
+			assert.Contains(t, err.Error(), "is required")
+		})
+		t.Run(name+" empty", func(t *testing.T) {
+			env := fullEnv()
+			env[name] = ""
+			cfg, err := LoadConfig(lookupOf(env))
+			assert.Nil(t, cfg)
+			requireNoValue(t, err, name, env)
+			assert.Contains(t, err.Error(), "is required")
+		})
+	}
+}
+
+func TestLoadConfigRefusesAPathThatIsNotCleanAndAbsolute(t *testing.T) {
+	for _, name := range []string{EnvTrustPath, EnvAnchorsPath, EnvCredentialsDir} {
+		for _, v := range []string{"relative/path", "/etc/concord/../concord/x", "/etc/concord/"} {
+			t.Run(name+" "+v, func(t *testing.T) {
+				env := fullEnv()
+				env[name] = v
+				_, err := LoadConfig(lookupOf(env))
+				requireNoValue(t, err, name, env)
+				assert.Contains(t, err.Error(), "clean absolute path")
+			})
+		}
+	}
+}
+
+func TestParseURLsAcceptsOneToThreeHTTPSURLs(t *testing.T) {
+	for raw, want := range map[string][]string{
+		"https://a.test":                                   {"https://a.test"},
+		"https://a.test/":                                  {"https://a.test"},
+		"https://a.test:8443,https://b.test":               {"https://a.test:8443", "https://b.test"},
+		"https://a.test,https://b.test,https://10.0.0.3:1": {"https://a.test", "https://b.test", "https://10.0.0.3:1"},
+		"https://[2001:db8::1]:8443":                       {"https://[2001:db8::1]:8443"},
+	} {
+		got, err := parseURLs(raw)
+		require.NoError(t, err, raw)
+		assert.Equal(t, want, got, raw)
+	}
+}
+
+func TestLoadConfigRefusesBadURLs(t *testing.T) {
+	for name, c := range map[string]struct{ raw, why string }{
+		"empty (zero URLs)":   {"", "1 to 3 URLs"},
+		"four URLs":           {"https://a.test,https://b.test,https://c.test,https://d.test", "1 to 3 URLs"},
+		"empty first element": {",https://a.test", "URL 1 must start with https://"},
+		"empty last element":  {"https://a.test,", "URL 2 must start with https://"},
+		"http":                {"http://a.test", "URL 1 must start with https://"},
+		"upper-case scheme":   {"HTTPS://a.test", "URL 1 must start with https://"},
+		"leading space":       {"https://a.test, https://b.test", "URL 2 must start with https://"},
+		"userinfo":            {"https://user:secret@a.test", "URL 1 must carry no user information"},
+		"user without secret": {"https://user@a.test", "URL 1 must carry no user information"},
+		"query":               {"https://a.test/?x=1", "URL 1 must carry no query"},
+		"empty query":         {"https://a.test?", "URL 1 must carry no query"},
+		"fragment":            {"https://a.test#frag", "URL 1 must carry no fragment"},
+		"empty fragment":      {"https://a.test#", "URL 1 must carry no fragment"},
+		"path":                {"https://a.test/authority", "URL 1 must carry no path"},
+		"no host":             {"https://", "URL 1 must name a host"},
+		"port only":           {"https://:8443", "URL 1 must name a host"},
+		"port zero":           {"https://a.test:0", "URL 1 must name a port from 1 to 65535"},
+		"port too large":      {"https://a.test:65536", "URL 1 must name a port from 1 to 65535"},
+		"repeated":            {"https://a.test,https://a.test/", "URL 2 repeats an earlier one"},
+		"does not parse":      {"https://a.test:x", "URL 1 does not parse"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := fullEnv()
+			env[EnvURLs] = c.raw
+			cfg, err := LoadConfig(lookupOf(env))
+			assert.Nil(t, cfg)
+			requireNoValue(t, err, EnvURLs, env)
+			assert.Contains(t, err.Error(), c.why)
+		})
+	}
+}
+
+func TestBuildAcceptsTheRealmsKeysAndPassesTheDelegationThroughUnchanged(t *testing.T) {
+	// Capabilities this build has never heard of must reach the caller as
+	// signed, never filtered.
+	caps := []string{"future.cap-1", "zz_unknown"}
+	r := authoritytest.NewRealm(t, func(d *ac.Delegation) { d.RequiredCaps = caps })
+	urls := []string{"https://a.test", "https://b.test"}
+	cfg, err := build(urls, r.AnchorBytes, trustFile(t, r.Current), r.CAK, r.CPTLS)
+	require.NoError(t, err)
+
+	assert.Equal(t, urls, cfg.URLs)
+	assert.Equal(t, r.ID, cfg.RealmID)
+	assert.Nil(t, cfg.Trust.Halted())
+	assert.Equal(t, caps, cfg.Delegation.RequiredCaps)
+	assert.Equal(t, r.Current.Msg, cfg.Delegation.Encode(), "the delegation is the signed one, field for field")
+	assert.Equal(t, [][]byte{authoritytest.Point(r.TLSKey)}, cfg.Delegation.AuthorityTLSKeys)
+
+	// The Config's delegation is a copy: changing it leaves the trust alone.
+	cfg.Delegation.AuthorityTLSKeys[0][1] ^= 0xff
+	cfg.Delegation.RequiredCaps[0] = "changed"
+	cur, ok := cfg.Trust.Current()
+	require.True(t, ok)
+	assert.Equal(t, r.Current.Msg, cur.Encode())
+
+	// The caller's URL slice is copied too.
+	urls[0] = "https://changed.test"
+	assert.Equal(t, "https://a.test", cfg.URLs[0])
+}
+
+func TestBuildRefusesKeysTheTrustDoesNotList(t *testing.T) {
+	r := authoritytest.NewRealm(t)
+	trust := trustFile(t, r.Current)
+	t.Run("CAK not in the trust", func(t *testing.T) {
+		_, err := build([]string{testURL}, r.AnchorBytes, trust, newKey(t), r.CPTLS)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), EnvCredentialsDir+": credential cak is not a CAK the current delegation lists")
+	})
+	t.Run("TLS key not pinned", func(t *testing.T) {
+		_, err := build([]string{testURL}, r.AnchorBytes, trust, r.CAK, newKey(t))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), EnvCredentialsDir+": credential tls-key is not pinned by the current delegation")
+	})
+	t.Run("keys swapped", func(t *testing.T) {
+		// The CP's TLS key is no CAK: the trust keeps the two sets apart.
+		_, err := build([]string{testURL}, r.AnchorBytes, trust, r.CPTLS, r.CAK)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "credential cak is not a CAK")
+	})
+	t.Run("the authority's own TLS key is not the CP's", func(t *testing.T) {
+		_, err := build([]string{testURL}, r.AnchorBytes, trust, r.CAK, r.TLSKey)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "credential tls-key is not pinned")
+	})
+}
+
+func TestBuildRefusesTrustInputsThatDoNotHold(t *testing.T) {
+	r := authoritytest.NewRealm(t)
+	other := authoritytest.NewRealm(t)
+	for name, c := range map[string]struct {
+		anchors, trust []byte
+		want           string
+	}{
+		"anchors do not decode":    {[]byte("not anchors"), trustFile(t, r.Current), EnvAnchorsPath + ":"},
+		"trust does not decode":    {r.AnchorBytes, []byte("not a trust"), EnvTrustPath + ":"},
+		"trust of another realm":   {r.AnchorBytes, trustFile(t, other.Current), EnvTrustPath + ": the trust holds no current delegation"},
+		"anchors of another realm": {other.AnchorBytes, trustFile(t, r.Current), EnvTrustPath + ": the trust holds no current delegation"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := build([]string{testURL}, c.anchors, c.trust, r.CAK, r.CPTLS)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), c.want)
+		})
+	}
+}
+
+func TestBuildRefusesAHaltedTrust(t *testing.T) {
+	// A higher serial that lowers an earlier non-zero cutover halts the
+	// trust (T4); each delegation alone is valid.
+	r := authoritytest.NewRealm(t, func(d *ac.Delegation) { d.CutoverAtMs = 2_000 })
+	first := r.Current
+	lower := r.NextDelegation(t, func(d *ac.Delegation) { d.CutoverAtMs = 1_000 })
+	_, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, first, lower), r.CAK, r.CPTLS)
+	require.Error(t, err)
+	assert.True(t, strings.HasPrefix(err.Error(), EnvTrustPath+": "), err.Error())
+	var halt *ac.HaltError
+	require.ErrorAs(t, err, &halt)
+	assert.Equal(t, "T4: a higher serial lowers the cutover", halt.Rule)
+}
+
+// No format verb prints a key: the String and GoString methods cover a
+// Config and a *Config alike.
+func TestConfigFormatsWithoutKeys(t *testing.T) {
+	r := authoritytest.NewRealm(t)
+	cfg, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, r.Current), r.CAK, r.CPTLS)
+	require.NoError(t, err)
+	out := fmt.Sprintf("%v|%+v|%#v|%s|%v|%+v|%#v", cfg, cfg, cfg, cfg, *cfg, *cfg, *cfg)
+	for _, k := range []*ecdsa.PrivateKey{r.CAK, r.CPTLS} {
+		b, err := k.Bytes()
+		require.NoError(t, err)
+		for _, secret := range []string{k.D.String(), k.D.Text(16), fmt.Sprintf("%x", b), fmt.Sprint(b)} { //nolint:staticcheck // D is read only to prove it is not printed
+			assert.NotContains(t, out, secret)
+		}
+	}
+	assert.Contains(t, out, r.ID)
+}
+
+func TestNewClientUsesTheConfigsKeysAndPoints(t *testing.T) {
+	r := authoritytest.NewRealm(t)
+	cfg, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, r.Current), r.CAK, r.CPTLS)
+	require.NoError(t, err)
+	c, err := cfg.NewClient()
+	require.NoError(t, err)
+	require.NotNil(t, c)
+}
+
+// writeFile writes b at dir/name with mode.
+func writeFile(t *testing.T, dir, name string, b []byte, mode os.FileMode) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	require.NoError(t, os.WriteFile(p, b, 0o600))
+	require.NoError(t, os.Chmod(p, mode))
+	return p
+}
+
+// realmFiles writes r's anchors and trust file and a 0700 credentials
+// directory holding cak and tls-key, and returns the environment naming them.
+func realmFiles(t *testing.T, r *authoritytest.Realm, cak, tlsKey *ecdsa.PrivateKey) map[string]string {
+	t.Helper()
+	pub := t.TempDir()
+	creds := t.TempDir()
+	require.NoError(t, os.Chmod(creds, 0o700)) // #nosec G302 -- a credentials directory is 0700
+	for name, k := range map[string]*ecdsa.PrivateKey{credCAK: cak, credTLS: tlsKey} {
+		der, err := x509.MarshalPKCS8PrivateKey(k)
+		require.NoError(t, err)
+		writeFile(t, creds, name, der, 0o400)
+	}
+	return map[string]string{
+		EnvURLs:           testURL,
+		EnvAnchorsPath:    writeFile(t, pub, "anchors", r.AnchorBytes, 0o644),
+		EnvTrustPath:      writeFile(t, pub, "trust", trustFile(t, r.Current), 0o644),
+		EnvCredentialsDir: creds,
+	}
+}
+
+func TestLoadConfigNamesAnUnreadableTrustInputByItsVariable(t *testing.T) {
+	r := authoritytest.NewRealm(t)
+	for _, name := range []string{EnvAnchorsPath, EnvTrustPath} {
+		t.Run(name, func(t *testing.T) {
+			env := realmFiles(t, r, r.CAK, r.CPTLS)
+			env[name] = filepath.Join(t.TempDir(), "missing")
+			_, err := LoadConfig(lookupOf(env))
+			requireNoValue(t, err, name, env)
+		})
+	}
+	t.Run("a group-writable trust file", func(t *testing.T) {
+		env := realmFiles(t, r, r.CAK, r.CPTLS)
+		require.NoError(t, os.Chmod(env[EnvTrustPath], 0o664)) // #nosec G302 -- the refused mode under test
+		_, err := LoadConfig(lookupOf(env))
+		requireNoValue(t, err, EnvTrustPath, env)
+		assert.Contains(t, err.Error(), "writable by group or other")
+	})
+}
+
+// Off Linux the credential read refuses, after the trust inputs were read and
+// before any check of the keys.
+func TestLoadConfigRefusesCredentialsOffLinux(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("credentials are readable on Linux; TestLoadConfigFromFilesOnLinux covers it")
+	}
+	r := authoritytest.NewRealm(t)
+	env := realmFiles(t, r, r.CAK, r.CPTLS)
+	cfg, err := LoadConfig(lookupOf(env))
+	assert.Nil(t, cfg)
+	requireNoValue(t, err, EnvCredentialsDir+": credential cak", env)
+}
+
+func TestLoadConfigFromFilesOnLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("credentials are read only on Linux (credfile)")
+	}
+	r := authoritytest.NewRealm(t)
+	t.Run("happy path", func(t *testing.T) {
+		cfg, err := LoadConfig(lookupOf(realmFiles(t, r, r.CAK, r.CPTLS)))
+		require.NoError(t, err)
+		require.NotNil(t, cfg)
+		assert.Equal(t, r.ID, cfg.RealmID)
+		assert.Equal(t, []string{testURL}, cfg.URLs)
+		assert.Equal(t, r.Current.Msg, cfg.Delegation.Encode())
+		assert.True(t, cfg.cak.Equal(r.CAK) && cfg.tlsKey.Equal(r.CPTLS), "the keys read are the ones written")
+	})
+	t.Run("CAK not in the trust", func(t *testing.T) {
+		env := realmFiles(t, r, newKey(t), r.CPTLS)
+		_, err := LoadConfig(lookupOf(env))
+		requireNoValue(t, err, EnvCredentialsDir+": credential cak is not a CAK", env)
+	})
+	t.Run("TLS key not pinned", func(t *testing.T) {
+		env := realmFiles(t, r, r.CAK, newKey(t))
+		_, err := LoadConfig(lookupOf(env))
+		requireNoValue(t, err, EnvCredentialsDir+": credential tls-key is not pinned", env)
+	})
+	t.Run("a credential open to group", func(t *testing.T) {
+		env := realmFiles(t, r, r.CAK, r.CPTLS)
+		require.NoError(t, os.Chmod(filepath.Join(env[EnvCredentialsDir], credTLS), 0o440)) // #nosec G302 -- the refused mode under test
+		_, err := LoadConfig(lookupOf(env))
+		requireNoValue(t, err, EnvCredentialsDir+": credential tls-key", env)
+	})
+}

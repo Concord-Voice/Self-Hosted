@@ -529,7 +529,7 @@ func TestDeliveryAuthForChannelLoadsViewPermission(t *testing.T) {
 	channelUUID, err := uuid.Parse(setup.convID)
 	require.NoError(t, err)
 
-	serverID, viewPerm, ok := setup.hub.deliveryAuthForChannel(channelUUID)
+	serverID, viewPerm, _, ok := setup.hub.deliveryAuthForChannel(channelUUID)
 
 	assert.True(t, ok)
 	assert.Equal(t, setup.user2, serverID)

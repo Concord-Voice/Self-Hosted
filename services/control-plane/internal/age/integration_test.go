@@ -566,3 +566,33 @@ func TestAgeIT_RebuildDenylist_AfterFlush(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), n, "rebuild must restore the denylist key from users.disabled")
 }
+
+type recordingAgeVoiceEnforcer struct {
+	userIDs []string
+}
+
+func (r *recordingAgeVoiceEnforcer) RecheckUserNSFW(userID string) {
+	r.userIDs = append(r.userIDs, userID)
+}
+
+func TestAgeIT_NSFWRevocationTriggersVoiceEnforcer(t *testing.T) {
+	env, cleanup := setupAgeIT(t, true)
+	defer cleanup()
+
+	rec := &recordingAgeVoiceEnforcer{}
+	env.h.SetVoiceNSFWEnforcer(rec)
+
+	cAllowed := env.freshClaim()
+	cAllowed.ValidAge = true
+	cAllowed.NSFWAuth = true
+	require.Equal(t, http.StatusOK, env.submit(t, env.signBody(t, cAllowed, nil)).Code)
+	assert.Empty(t, rec.userIDs)
+	assert.Empty(t, env.hub.disconnected)
+
+	cRevoked := env.freshClaim()
+	cRevoked.ValidAge = true
+	cRevoked.NSFWAuth = false
+	require.Equal(t, http.StatusOK, env.submit(t, env.signBody(t, cRevoked, nil)).Code)
+	assert.Equal(t, []string{env.userID}, rec.userIDs)
+	assert.Equal(t, []uuid.UUID{uuid.MustParse(env.userID)}, env.hub.disconnected)
+}

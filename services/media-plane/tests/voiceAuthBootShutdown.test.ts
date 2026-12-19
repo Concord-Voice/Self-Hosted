@@ -168,6 +168,7 @@ async function fixture(options: { retained?: boolean; receipt?: Receipt; recover
     voiceAuthConnections: connections, voiceEnforcementReleaseQueue: queue,
     snapshotVoiceEnforcementSessions, releaseVoiceEnforcementSessionsAfterClose,
     io: { sockets: { sockets: new Map(), adapter: { rooms: new Map() } } }, natsService: nats,
+    tierChangeEnforcer: { close: () => { events.push('enforcer-closed'); } },
     mediasoupService: { isReady: () => true, close: async () => { events.push('native-await'); await native.promise; events.push('native-exited'); } },
     roomManager: { closeAll: async () => { events.push('rooms-closed'); } },
     voiceCommandOwner: { release: async () => { events.push('owner-await'); await owner.promise; events.push('owner-released'); } },
@@ -238,6 +239,8 @@ describe('actual shutdown private whole-boot retirement witness', () => {
     expect(f.events).not.toContain('http-closed');
     f.allowRetirement(); await running;
     expect(f.exit).toHaveBeenCalledWith(0);
+    expect(f.events).toContain('enforcer-closed');
+    expect(f.events.indexOf('enforcer-closed')).toBeLessThan(f.events.indexOf('redis-closed'));
     expect(f.events.indexOf('boot_retire')).toBeGreaterThan(f.events.indexOf('owner-released'));
     expect(f.events.indexOf('boot_retire')).toBeGreaterThan(f.events.indexOf('native-exited'));
     expect(f.nats.recoverVoiceCommandConsumerAfterTeardown).toHaveBeenCalledTimes(recoveryCalls);

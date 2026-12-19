@@ -384,7 +384,7 @@ func TestJoinServerWrongCodeLength(t *testing.T) {
 	user := ts.CreateTestUser(t, "joinshort")
 
 	w := ts.DoRequest("POST", pathInvitesJoin, map[string]interface{}{
-		"code": "ABCD",
+		"code": "AB",
 	}, testhelpers.AuthHeaders(user.AccessToken))
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
@@ -565,8 +565,8 @@ func TestGetInviteInfoWrongLength(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "infoshort")
 
-	// Codes must be exactly 8 characters
-	w := ts.DoRequest("GET", "/api/v1/invites/ABC", nil, testhelpers.AuthHeaders(user.AccessToken))
+	// Codes/slugs shorter than 3 characters are rejected
+	w := ts.DoRequest("GET", "/api/v1/invites/AB", nil, testhelpers.AuthHeaders(user.AccessToken))
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }

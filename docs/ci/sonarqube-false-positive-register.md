@@ -478,6 +478,20 @@ alignment guard passes, and it now also checks that build-time version
 assertion. This records the new pin's evidence; no SonarCloud finding status or
 historical decision was changed.
 
+### Container-image findings (no Sonar status available)
+
+The container scan in `.github/workflows/sonar-container-scan.yml` uploads image
+findings that SonarQube Cloud does not show in this organization's UI or API, so
+they cannot be marked `FALSE_POSITIVE` there and have no issue key. This table
+records the decision instead. Numbering is separate from the rows above.
+
+| # | Date | Finding | Image (exact digest) | Location | Marker | Justification |
+|---|---|---|---|---|---|---|
+| C1 | 2026-12-18 | CVE-2026-123158, `openssh-client 1:9.2p1-2+deb12u10` (Blocker) | `golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34` | `infrastructure/docker/buildkit/Dockerfile:3` (`buildkit-compile` stage) | Claude (owner-approved) | The flaw is in `sshd` built against musl without PAM. Debian's security tracker rates it "unimportant" and says Debian-built binaries are not affected. The package is the latest bookworm build, and the stage only compiles with `--network=none` and never runs `sshd`. The shipped stages are `alpine:3.24`, which do not carry this package. Marked with Mark's explicit approval. |
+| C2 | 2026-12-18 | CVE-2026-123158, `openssh-client 1:9.2p1-2+deb12u10` (Blocker) | `golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52` | `infrastructure/docker/minio/Dockerfile:1` (`builder` stage) | Claude (owner-approved) | Same Debian "not affected" reason as C1. The stage only runs `go build`; the shipped image is `ubi9/ubi-micro`, which does not carry this package. Marked with Mark's explicit approval. |
+
+Revisit a row when its digest changes or when Debian changes its rating.
+
 ## Recreation-recovery / drift-guard (retired 2026-11-15)
 
 The narrowed-profile drift guard (`scripts/sonar/check-narrowed-profile.sh` and
