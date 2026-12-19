@@ -33,7 +33,7 @@ func moduleRoot(t *testing.T) string {
 func TestNothingInTheServerDependsOnTheClient(t *testing.T) {
 	root := moduleRoot(t)
 
-	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "./cmd/server", "./internal/api/...")
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "./cmd/...", "./internal/api/...")
 	cmd.Dir = root
 	out, err := cmd.Output()
 	require.NoError(t, err, "go list must run for the dormancy guard to mean anything")
@@ -41,6 +41,7 @@ func TestNothingInTheServerDependsOnTheClient(t *testing.T) {
 	// Positive controls: the list holds both roots, so an empty or
 	// misdirected run cannot pass.
 	require.True(t, slices.Contains(deps, "github.com/Concord-Voice/Self-Hosted/services/control-plane/cmd/server"))
+	require.True(t, slices.Contains(deps, "github.com/Concord-Voice/Self-Hosted/services/control-plane/cmd/account-authority"))
 	require.True(t, slices.Contains(deps, moduleInternal+"api"))
 	for _, dep := range deps {
 		require.False(t, strings.HasPrefix(dep, moduleInternal+"authorityclient"), "the server depends on %s", dep)
