@@ -119,7 +119,7 @@ func TestOpenOwnerRefusesWhenTheProcessStaysDumpable(t *testing.T) {
 func TestOpenOwnerReadsTheRSKOnlyWhenItSigns(t *testing.T) {
 	dumpableOK(t)
 	env := ownerEnv(t)
-	env["CREDENTIALS_DIRECTORY"] = credDir(t, 0o444, credRSK) // open to group and other: fileRule refuses it
+	env["CREDENTIALS_DIRECTORY"] = credDir(t, 0o444, credRSK) // open to group and other: credfile.FileRule refuses it
 	bad := ownerLoad(t, env)
 	o, closeFn, err := OpenOwner(bad, false, quiet)
 	if err != nil || o == nil {
