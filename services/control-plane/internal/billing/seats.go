@@ -125,7 +125,8 @@ const (
 	parentLiveSQL = `SELECT (user_id = $2 AND source = 'stripe'
 		  AND plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3', 'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3', 'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3', 'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3')
 		  AND tier = 'premium'
-		  AND ` + entitlements.LiveRowPredicate + `), COALESCE(plan, '')
+		  AND status IN ('active', 'trialing', 'past_due')
+		  AND current_period_end > NOW() - INTERVAL '6 hours'), COALESCE(plan, '')
 		FROM subscriptions WHERE id = $1 FOR SHARE`
 
 	expireStaleInvitesSQL = `UPDATE subscription_seats

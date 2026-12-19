@@ -433,3 +433,79 @@ func TestSquadron_AdditionalLifecycleAndReconcileBranches(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(7), dLong)
 }
+
+func TestSquadron_AcceptGuardsAndShortTenureTrimAndDecline(t *testing.T) {
+	env := newSeatEnv(t)
+	env.Fake.seedCatalog()
+	now := time.Now().UTC().Truncate(time.Second)
+	env.Svc.now = func() time.Time { return now }
+
+	// Squadron-8 (7 seats) downgraded to Squadron-4 (3 seats) with <14d tenure -> no grace.
+	payer, subID, sub := env.squadronPayer(t, PlanSquadron8Mach1, LookupKeySquadron8Mach1Monthly)
+	friends := make([]uuid.UUID, 5)
+	for i := range friends {
+		friends[i] = env.friend(t, payer)
+	}
+	for i := range 4 {
+		sid := invitedSeat(t, env.Svc, payer, friends[i])
+		require.Equal(t, http.StatusOK, accept(env.Svc, friends[i], sid).Code)
+	}
+	// Invite friends[4], decline it (204), then verify declining again returns 404.
+	sDecline := invitedSeat(t, env.Svc, payer, friends[4])
+	require.Equal(t, http.StatusNoContent, decline(env.Svc, friends[4], sDecline).Code)
+	assert.Equal(t, http.StatusNotFound, decline(env.Svc, friends[4], sDecline).Code)
+
+	// Reconcile downgrade to Squadron-4: newest active seat (<14d tenure) is trimmed with no grace.
+	env.Fake.mu.Lock()
+	sub.Items.Data[0].Price.Metadata[PlanMetadataKey] = PlanSquadron4Mach1
+	sub.Items.Data[0].Price.LookupKey = LookupKeySquadron4Mach1Monthly
+	env.Fake.mu.Unlock()
+	_, err := env.Svc.Reconcile(context.Background(), subID, "", "")
+	require.NoError(t, err)
+	var graces int
+	require.NoError(t, env.DB.QueryRow(`SELECT COUNT(*) FROM user_conversion_graces`).Scan(&graces))
+	assert.Equal(t, 0, graces, "trimmed <14d seat must not receive grace")
+
+	// checkSquadronAcceptRules returns 409 seat_capacity_full when active+leaving == capacity.
+	var sq4SubRow uuid.UUID
+	require.NoError(t, env.DB.QueryRow(`SELECT id FROM subscriptions WHERE stripe_subscription_id = $1`, subID).Scan(&sq4SubRow))
+	tx, err := env.DB.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	err = env.Svc.checkSquadronAcceptRules(context.Background(), tx, sq4SubRow, friends[4], PlanSquadron4Mach1)
+	var refused *errSeatRefused
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, seatErrCapacityFull, refused.class)
+	_ = tx.Rollback()
+
+	// Accept when invitee has own live Stripe sub returns 409 own_subscription_active.
+	subOwner, _, _ := env.squadronPayer(t, PlanSquadron4Mach1, LookupKeySquadron4Mach1Monthly)
+	befriend(t, env.DB, subOwner, friends[4])
+	sOwn := invitedSeat(t, env.Svc, subOwner, friends[4])
+	cusOwn := "cus_own_" + uuid.NewString()[:8]
+	_, err = env.DB.Exec(`INSERT INTO subscriptions (user_id, tier, status, source, current_period_end, stripe_customer_id, stripe_subscription_id, plan)
+		VALUES ($1, 'premium', 'active', 'stripe', $2, $3, $4, 'supersonic')`,
+		friends[4], now.Add(30*24*time.Hour), cusOwn, "sub_own_"+uuid.NewString()[:8])
+	require.NoError(t, err)
+	wOwn := accept(env.Svc, friends[4], sOwn)
+	assert.Equal(t, http.StatusConflict, wOwn.Code)
+	assert.Contains(t, wOwn.Body.String(), seatErrOwnSub)
+
+	// Reconcile on an active member who is also a Squadron payer without own sub? No, Reconcile when a user holds an active seat elsewhere and their own sub is NOT live (canceled) leaves the held seat untouched.
+	payerNonSub, _, _ := env.squadronPayer(t, PlanSquadron4Mach1, LookupKeySquadron4Mach1Monthly)
+	var heldCheckOut seatOutcome
+	tx2, err := env.DB.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	defer func() { _ = tx2.Rollback() }()
+	require.NoError(t, env.Svc.endHeldSeatIfSubscribed(context.Background(), tx2, &heldCheckOut, friends[0]))
+	assert.Empty(t, heldCheckOut.changes)
+	_ = payerNonSub
+	_ = tx2.Rollback()
+
+	// Error paths for SeatRevoke, SeatLeave, SeatInvite (non-payer / ineligible / bad body).
+	noSeatUser := dbtest.CreateUser(t, env.DB)
+	assert.Equal(t, http.StatusNotFound, revoke(env.Svc, noSeatUser).Code)
+	assert.Equal(t, http.StatusNotFound, leave(env.Svc, noSeatUser).Code)
+	assert.Equal(t, http.StatusConflict, invite(env.Svc, noSeatUser, friends[4], false).Code)
+	assert.Equal(t, http.StatusNotFound, invite(env.Svc, payer, noSeatUser, false).Code)
+}

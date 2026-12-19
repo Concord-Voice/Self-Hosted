@@ -61,7 +61,8 @@ const (
 	 WHERE user_id = $1 AND source = 'stripe'
 	   AND plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3', 'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3', 'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3', 'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3')
 	   AND tier = 'premium'
-	   AND ` + entitlements.LiveRowPredicate + `
+	   AND status IN ('active', 'trialing', 'past_due')
+	   AND current_period_end > NOW() - INTERVAL '6 hours'
 	 ORDER BY current_period_end DESC, created_at DESC, id
 	 LIMIT 1`
 
@@ -93,7 +94,9 @@ const (
 	 WHERE s.holder_user_id = $1 AND s.state = 'pending' AND s.invite_expires_at > NOW()
 	   AND subscriptions.source = 'stripe'
 	   AND subscriptions.plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3', 'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3', 'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3', 'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3')
-	   AND subscriptions.tier = 'premium' AND ` + entitlements.LiveRowPredicate + `
+	   AND subscriptions.tier = 'premium'
+	   AND subscriptions.status IN ('active', 'trialing', 'past_due')
+	   AND subscriptions.current_period_end > NOW() - INTERVAL '6 hours'
 	 ORDER BY s.invited_at DESC, s.id`
 )
 
