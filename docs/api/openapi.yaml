@@ -8895,7 +8895,7 @@ paths:
                   directory:
                     $ref: '#/components/schemas/ServerDirectoryConfig'
         '400':
-          description: Validation error
+          description: Validation error (including `directory_listing_disallowed` and `directory_listing_reserved` content-filter rejections)
           content:
             application/json:
               schema:
@@ -15972,7 +15972,9 @@ paths:
             or banner that is over the size limit, is not a base64 URL declaring PNG, JPEG, GIF or
             WebP, or whose bytes are not one of those formats (#3856), or an invalid `server_tag`
             (`code`: `invalid_server_tag`, `invalid_server_tag_text`, `server_tag_reserved`,
-            `invalid_server_tag_icon`, or `invalid_server_tag_color`). Animation is detected from
+            `invalid_server_tag_icon`, or `invalid_server_tag_color`), or a listed server rename / tag
+            that violates Airspace directory content filtering (`directory_listing_disallowed` or
+            `directory_listing_reserved`). Animation is detected from
             the decoded bytes, not the declared MIME type, and an image the server cannot classify
             is refused.
           content:

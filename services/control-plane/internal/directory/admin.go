@@ -213,7 +213,7 @@ func (h *Handler) AdminReinstateServer(c *gin.Context) {
 
 	h.log.Info("Server reinstated in directory", "server_id", serverID, "actor", actor)
 	c.JSON(http.StatusOK, gin.H{
-		"server_id": serverID,
+		"server_id":  serverID,
 		"reinstated": true,
 	})
 }

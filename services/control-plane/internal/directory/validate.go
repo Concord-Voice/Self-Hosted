@@ -3,13 +3,14 @@
 package directory
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/contentfilter"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -120,6 +121,9 @@ func ValidateDescription(raw string) (string, error) {
 			return "", newValidationError("invalid_description", "Description contains disallowed control or invisible characters")
 		}
 	}
+	if err := contentfilter.CheckDirectoryDescription(cleaned); err != nil {
+		return "", wrapContentFilterError(err)
+	}
 	return cleaned, nil
 }
 
@@ -187,14 +191,38 @@ func validateSingleKeyword(raw string) (string, string, error) {
 			return "", "", newValidationError("invalid_keyword_characters", "Keyword contains disallowed characters or delimiters")
 		}
 	}
-	if servertag.IsReservedText(cleaned) {
-		return "", "", newValidationError("reserved_keyword", "Keyword uses a reserved term")
+	if err := contentfilter.CheckDirectoryKeyword(cleaned); err != nil {
+		return "", "", wrapContentFilterError(err)
 	}
 	folded := foldSearchTokens(cleaned)
 	if folded == "" {
 		return "", "", newValidationError("invalid_keyword_characters", "Keyword must contain searchable letters or digits")
 	}
 	return cleaned, folded, nil
+}
+
+// ValidateListingServerName validates a server name for public Airspace listing.
+func ValidateListingServerName(name string) error {
+	if err := contentfilter.CheckDirectoryName(name); err != nil {
+		return wrapContentFilterError(err)
+	}
+	return nil
+}
+
+// ValidateListingServerTag validates a server tag text for public Airspace listing.
+func ValidateListingServerTag(tagText string) error {
+	if err := contentfilter.CheckDirectoryServerTag(tagText); err != nil {
+		return wrapContentFilterError(err)
+	}
+	return nil
+}
+
+func wrapContentFilterError(err error) error {
+	var cfErr *contentfilter.ViolationError
+	if errors.As(err, &cfErr) {
+		return newValidationError(cfErr.Code, cfErr.Message)
+	}
+	return err
 }
 
 // ValidateLanguage validates an ISO 639-1 language code or "multi".

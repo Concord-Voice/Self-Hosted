@@ -193,3 +193,32 @@ func TestCursorRoundTripAndValidation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, longEmojiName, *decLong.NameFold)
 }
+
+func TestValidate_ContentFilterIntegration(t *testing.T) {
+	// Disallowed profanity/slurs/leet/proximity in description & keywords.
+	_, err := directory.ValidateDescription("Join our n1gg3r hangout")
+	require.Error(t, err)
+	_, err = directory.ValidateDescription("Official Concord Support")
+	require.Error(t, err)
+
+	_, err = directory.ValidateKeywords([]string{"n1gg3r"})
+	require.Error(t, err)
+	_, err = directory.ValidateKeywords([]string{"conc0rd"})
+	require.Error(t, err)
+
+	// Listed server name and tag validation.
+	require.Error(t, directory.ValidateListingServerName("Concord-HQ"))
+	require.Error(t, directory.ValidateListingServerName("Offical")) //nolint:misspell
+	require.Error(t, directory.ValidateListingServerName("f4gg0t club"))
+	require.Error(t, directory.ValidateListingServerTag("n4z1"))
+
+	// Dropped Tier-3 words & benign Scunthorpe names/descriptions pass.
+	require.NoError(t, directory.ValidateListingServerName("Airspace Pilots"))
+	require.NoError(t, directory.ValidateListingServerName("Mach 3 Squadron"))
+	require.NoError(t, directory.ValidateListingServerTag("APEX"))
+
+	_, err = directory.ValidateDescription("No NSFW, welcome to our Helldivers 2 community!")
+	require.NoError(t, err)
+	_, err = directory.ValidateKeywords([]string{"Nightwatch", "Helldivers 2"})
+	require.NoError(t, err)
+}
