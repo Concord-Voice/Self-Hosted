@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000244)
+## Existing Migrations (000001–000249)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
@@ -354,6 +354,11 @@ Migrations 000243–000244 add custom vanity invite links (`server_vanity_invite
 | 000242 | server_invites_directory_constraint_validate | Validates `chk_server_invites_creator_or_directory` on `server_invites` in a separate transaction after `000240` (`NOT VALID`). Down is a no-op (`000240` down drops the constraint). |
 | 000243 | create_server_vanity_invites | Adds `server_vanity_invites`, `server_vanity_invite_holdbacks`, and the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`. Guarded down refuses while any active/in-grace slug or unexpired holdback remains. |
 | 000244 | index_server_invites_lower_code | One-statement `CREATE INDEX CONCURRENTLY` on `server_invites (LOWER(code))` (`idx_server_invites_lower_code`). Down drops the index concurrently. |
+| 000245 | group_bundle_subscriptions | Widens `subscriptions.plan` and `subscriptions.pending_plan` to `VARCHAR(32)` and adds `NOT VALID` `subscriptions_plan_check` / `subscriptions_pending_plan_check` constraints admitting Hypersonic, Wing+Mach, and Squadron plans. Guarded down refuses while any new plan exists. |
+| 000246 | validate_subscriptions_plan_check | Validates `subscriptions_plan_check` and `subscriptions_pending_plan_check` in a separate transaction (`SHARE UPDATE EXCLUSIVE`). Down restores the `NOT VALID` constraints. |
+| 000247 | bundle_boost_slots_and_server_subs | Creates `bundle_boost_slots` and `bundle_boost_slot_requests`, widens `server_subscriptions.source` (`stripe`, `code`, `bundle_slot`, `afterburner`), and adds `server_subscriptions.bundle_slot_id` (`ON DELETE CASCADE`) with `NOT VALID` `server_subscriptions_bundle_slot_check`. Guarded down refuses while boost-slot rows exist. |
+| 000248 | validate_server_subs_bundle_slot | Validates `server_subscriptions_source_check` and `server_subscriptions_bundle_slot_check` in a separate transaction. Down restores the `NOT VALID` constraints. |
+| 000249 | idx_server_subs_live_bundle_slot | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` partial unique index `idx_server_subscriptions_live_bundle_slot` on `server_subscriptions (bundle_slot_id)` where `bundle_slot_id IS NOT NULL` and status is live. Down drops the index concurrently. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 

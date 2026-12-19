@@ -1,0 +1,47 @@
+package subscriptions
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+)
+
+// BoostSlotDTO describes the caller's included Mach boost slot on a bundled
+// subscription (Hypersonic or Wing + Mach).
+type BoostSlotDTO struct {
+	SlotID           string  `json:"slot_id"`
+	Tier             string  `json:"tier"`
+	AssignedServerID *string `json:"assigned_server_id,omitempty"`
+	AssignedAt       *string `json:"assigned_at,omitempty"`
+	CooldownUntil    *string `json:"cooldown_until,omitempty"`
+}
+
+const boostSlotQuery = `SELECT b.id::text, b.tier, b.assigned_server_id::text, b.assigned_at, b.cooldown_until
+	FROM bundle_boost_slots b
+	JOIN subscriptions s ON s.id = b.subscription_id
+	WHERE b.owner_user_id = $1 AND s.source = 'stripe' AND ` + entitlements.LiveRowPredicate + `
+	ORDER BY s.current_period_end DESC, s.created_at DESC, s.id
+	LIMIT 1`
+
+func (h *Handler) readBoostSlot(ctx context.Context, userID string) (*BoostSlotDTO, error) {
+	var slotID, tier string
+	var serverID sql.NullString
+	var assignedAt, cooldownUntil sql.NullTime
+	err := h.db.QueryRowContext(ctx, boostSlotQuery, userID).
+		Scan(&slotID, &tier, &serverID, &assignedAt, &cooldownUntil)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &BoostSlotDTO{
+		SlotID:           slotID,
+		Tier:             tier,
+		AssignedServerID: nullStringPtr(serverID),
+		AssignedAt:       nullTimeString(assignedAt),
+		CooldownUntil:    nullTimeString(cooldownUntil),
+	}, nil
+}

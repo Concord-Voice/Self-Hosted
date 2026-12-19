@@ -246,3 +246,59 @@ func TestDeleteAccountBillingErasure_ServerSubscriptionEnqueueFaultFailsErasure(
 	assert.Contains(t, err.Error(), "enqueue billing erasure of server subscription customers")
 	assert.Equal(t, 1, countUsers(t, db, erased), "a failed enqueue rolls the whole erasure back")
 }
+
+func TestDeleteAccountBillingErasure_DetachesBundleBoostSlotsAndNotifies(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+
+	erased := testdb.CreateUser(t, db)
+	otherOwner := testdb.CreateUser(t, db)
+
+	// Pick deterministic UUIDs where boostedServerA < ownedServerB to exercise Bug 2 lock-ordering fix.
+	id1 := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	id2 := uuid.MustParse("00000000-0000-4000-8000-000000000002")
+	_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'Boosted A', $2), ($3, 'Owned B', $4)`,
+		id1, otherOwner, id2, erased)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'owner'), ($1, $3, 'member'), ($4, $3, 'owner')`,
+		id1, otherOwner, erased, id2)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO server_vanity_invites (server_id, slug, created_by) VALUES ($1, 'erased-boost-a', $2)`, id1, otherOwner)
+	require.NoError(t, err)
+
+	var subID, slotID uuid.UUID
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end, stripe_customer_id, stripe_subscription_id)
+		VALUES ($1, 'premium', 'hypersonic_mach2', 'active', 'stripe', NOW() + INTERVAL '30 days', 'cus_erase_slot', 'sub_erase_slot')
+		RETURNING id
+	`, erased).Scan(&subID))
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier, assigned_server_id, assigned_at)
+		VALUES ($1, $2, 'mach2', $3, NOW())
+		RETURNING id
+	`, subID, erased, id1).Scan(&slotID))
+	_, err = db.Exec(`
+		INSERT INTO server_subscriptions (server_id, payer_user_id, tier, status, source, bundle_slot_id, current_period_start, current_period_end)
+		VALUES ($1, $2, 'mach2', 'active', 'bundle_slot', $3, NOW(), NOW() + INTERVAL '30 days')
+	`, id1, erased, slotID)
+	require.NoError(t, err)
+
+	var notified []ErasedBoostSlot
+	svc := newFencedAccountService(t, db)
+	svc.SetErasedBoostSlotNotifier(func(_ context.Context, slots []ErasedBoostSlot) {
+		notified = append(notified, slots...)
+	})
+	require.NoError(t, svc.DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, erased.String()), erased.String()))
+
+	require.Len(t, notified, 1)
+	assert.Equal(t, id1, notified[0].ServerID)
+	assert.Equal(t, "mach2", notified[0].OldTier)
+
+	var srvSubCount int
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM server_subscriptions WHERE bundle_slot_id = $1`, slotID).Scan(&srvSubCount))
+	assert.Zero(t, srvSubCount)
+
+	var graceExpires sql.NullTime
+	require.NoError(t, db.QueryRow(`SELECT grace_expires_at FROM server_vanity_invites WHERE server_id = $1`, id1).Scan(&graceExpires))
+	assert.True(t, graceExpires.Valid, "detaching mach2 slot on erasure must arm vanity invite grace")
+}

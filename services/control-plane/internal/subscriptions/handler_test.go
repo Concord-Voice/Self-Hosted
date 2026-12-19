@@ -359,3 +359,31 @@ func TestGetMe_BillingState(t *testing.T) {
 		})
 	}
 }
+
+func TestGetMe_ReturnsBoostSlotAndWingMachSeat(t *testing.T) {
+	h, _, db := newTestHandlerWithBilling(t, "available")
+	payer := testhelpers.CreateUser(t, db)
+	holder := testhelpers.CreateUser(t, db)
+
+	var subID, slotID string
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO subscriptions (user_id, tier, plan, status, source, current_period_end, stripe_customer_id, stripe_subscription_id)
+		VALUES ($1, 'premium', 'wing_mach2', 'active', 'stripe', NOW() + INTERVAL '30 days', 'cus_sub_wm2', 'sub_sub_wm2')
+		RETURNING id::text
+	`, payer).Scan(&subID))
+	_, err := db.Exec(`
+		INSERT INTO subscription_seats (subscription_id, payer_user_id, holder_user_id, state, invite_expires_at, activated_at)
+		VALUES ($1, $2, $3, 'active', NOW() + INTERVAL '7 days', NOW())
+	`, subID, payer, holder)
+	require.NoError(t, err)
+	require.NoError(t, db.QueryRow(`
+		INSERT INTO bundle_boost_slots (subscription_id, owner_user_id, tier)
+		VALUES ($1, $2, 'mach2')
+		RETURNING id::text
+	`, subID, payer).Scan(&slotID))
+
+	body := getMeBody(t, h, payer)
+	assert.Contains(t, body, `"boost_slot":{"slot_id":"`+slotID+`","tier":"mach2"}`)
+	assert.Contains(t, body, `"seat":{"role":"payer"`)
+	assert.Contains(t, body, `"counterpart_user_id":"`+holder.String()+`"`)
+}

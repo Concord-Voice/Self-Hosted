@@ -224,6 +224,9 @@ func (s *Service) Reconcile(ctx context.Context, subID, eventID, eventType strin
 	if out.owner != uuid.Nil && (out.changed || out.ownerBefore != out.ownerAfter) {
 		s.pushTierVersioned(ctx, subID, out.owner, out.ownerBefore, out.ownerAfter, out.ownerVersion)
 	}
+	if out.serverID != uuid.Nil && (out.changed || out.serverBefore != out.serverAfter) {
+		s.pushServerTier(ctx, subID, out.serverID, out.serverBefore, out.serverAfter)
+	}
 	s.afterSeatCommit(ctx, out.seats)
 	return out.changed, nil
 }
@@ -407,6 +410,22 @@ func (s *Service) writeSubscription(ctx context.Context, conn *sql.Conn, in reco
 	if err != nil {
 		return reconcileOutcome{}, err
 	}
+	// Canonical lock order: users (locked above) -> servers (FOR SHARE if a
+	// bundle boost slot is currently assigned to a server).
+	var assignedServer uuid.NullUUID
+	if err := tx.QueryRowContext(ctx, `
+		SELECT b.assigned_server_id
+		FROM bundle_boost_slots b
+		JOIN subscriptions s ON s.id = b.subscription_id
+		WHERE s.stripe_subscription_id = $1 AND b.assigned_server_id IS NOT NULL
+	`, in.subID).Scan(&assignedServer); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return reconcileOutcome{}, withStage(stageReadStoredRow, fmt.Errorf("billing: reconcile: read boost slot server: %w", err))
+	}
+	if assignedServer.Valid {
+		if _, err := lockBoostSlotServers(ctx, tx, assignedServer.UUID); err != nil {
+			return reconcileOutcome{}, withStage(stageReadStoredRow, err)
+		}
+	}
 	out := reconcileOutcome{payer: payer, statusAfter: in.fields.Status}
 	if out.before, err = resolveTier(ctx, tx, payer, stageTierBefore); err != nil {
 		return reconcileOutcome{}, err
@@ -429,6 +448,9 @@ func (s *Service) writeSubscription(ctx context.Context, conn *sql.Conn, in reco
 		return reconcileOutcome{}, err
 	}
 	if out.seats, err = s.reconcileSeats(ctx, tx, in, payer, locked, holder, out.changed); err != nil {
+		return reconcileOutcome{}, err
+	}
+	if err := s.reconcileBoostSlot(ctx, tx, in, payer, &out); err != nil {
 		return reconcileOutcome{}, err
 	}
 	if in.fields.SettlementDue {

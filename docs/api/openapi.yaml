@@ -16747,11 +16747,12 @@ paths:
       tags:
       - Platform
       summary: List the sellable subscription plans
-      description: 'Returns the four sellable plans (Supersonic and Wing, monthly
-        and yearly) with their Stripe prices, and whether the caller may buy one now
-        (#2033). Registered only when Stripe keys are configured on a non-self-hosted
-        instance; otherwise the route does not exist (404). Pending users (email not
-        yet verified) may call it.
+      description: 'Returns the sixteen sellable personal and bundled plans
+        (Supersonic, Wing, Hypersonic, and Wing+Mach, monthly and yearly) with
+        their Stripe prices, and whether the caller may buy one now. Registered
+        only when Stripe keys are configured on a non-self-hosted instance;
+        otherwise the route does not exist (404). Pending users (email not yet
+        verified) may call it.
 
 
         `purchase_available` follows `BILLING_PURCHASE_MODE`: false when the mode is
@@ -16763,7 +16764,7 @@ paths:
 
 
         The catalog is read from Stripe and cached for 60 seconds. It is never
-        partial: if any of the four prices is missing, archived or does not match,
+        partial: if any of the sixteen prices is missing, archived or does not match,
         the answer is 503 `catalog_unavailable`. The response is `Cache-Control: no-store`.
 
 
@@ -16797,16 +16798,22 @@ paths:
                         description: When founders pricing ends. Present only while active.
                   plans:
                     type: array
-                    minItems: 4
-                    maxItems: 4
-                    description: Supersonic monthly, Supersonic yearly, Wing monthly, Wing yearly, in that order
+                    description: Sellable subscription plans (Supersonic, Wing, Hypersonic, and Wing+Mach)
                     items:
                       type: object
                       required: [plan, interval, currency, unit_amount]
                       properties:
                         plan:
                           type: string
-                          enum: [supersonic, wing]
+                          enum:
+                            - supersonic
+                            - wing
+                            - hypersonic_mach1
+                            - hypersonic_mach2
+                            - hypersonic_mach3
+                            - wing_mach1
+                            - wing_mach2
+                            - wing_mach3
                         interval:
                           type: string
                           enum: [month, year]
@@ -16821,6 +16828,16 @@ paths:
                           type: integer
                           format: int64
                           description: Founders price per interval in cents, rounded down. Present only while founders pricing is active.
+                        seat_capacity:
+                          type: integer
+                          description: Total included account seats for seat-bearing plans (1 for Wing/Wing+Mach)
+                        included_mach_tier:
+                          type: string
+                          enum: [mach1, mach2, mach3]
+                          description: Included server boost tier for bundled plans
+                        trial_days:
+                          type: integer
+                          description: Free trial length in days (0 for bundle and group plans)
         '401':
           description: Missing or invalid bearer token
           content:
@@ -17513,6 +17530,118 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '503':
           description: '`billing_unavailable`: the database failed; nothing changed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /billing/boost-slot/server:
+    put:
+      tags:
+      - Platform
+      summary: Assign or move the caller's included bundle boost slot to a server
+      description: 'Assigns or moves the authenticated user''s live Hypersonic or
+        Wing+Mach included boost slot to a server they belong to. Initial assignment
+        is exempt from cooldown; moving from one server to another enforces a 72-hour
+        reassignment cooldown. Registered only when Stripe keys are configured on a
+        non-self-hosted instance.'
+      operationId: assignBoostSlotServer
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [server_id]
+              properties:
+                server_id:
+                  type: string
+                  format: uuid
+      responses:
+        '200':
+          description: Updated boost slot state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [slot]
+                properties:
+                  slot:
+                    $ref: '#/components/schemas/BoostSlot'
+        '400':
+          description: Invalid request body or server_id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: '`not_server_member`: caller is not a member of the target server'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: '`boost_slot_not_found` or `server_not_found`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: '`boost_cooldown` (includes `available_at`) or `server_already_boosted`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: '`boost_slot_unavailable`: the database failed; nothing changed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags:
+      - Platform
+      summary: Revoke the caller's included bundle boost slot from its server
+      description: 'Detaches the caller''s included bundle boost slot from its
+        currently boosted server, cancels the linked server boost grant, and arms
+        the 72-hour reassignment cooldown.'
+      operationId: revokeBoostSlotServer
+      security:
+      - BearerAuth: []
+      responses:
+        '204':
+          description: Boost slot detached
+        '401':
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: '`boost_slot_not_found`: caller has no live bundle boost slot'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: '`boost_slot_unassigned`: slot is not currently assigned to a server'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: '`boost_slot_unavailable`: the database failed; nothing changed'
           content:
             application/json:
               schema:
@@ -25611,6 +25740,31 @@ components:
             when there are none.
           items:
             $ref: '#/components/schemas/SubscriptionSeatInvite'
+        boost_slot:
+          $ref: '#/components/schemas/BoostSlot'
+    BoostSlot:
+      type: object
+      description: The caller's included server boost slot on a Hypersonic or
+        Wing+Mach bundled subscription.
+      required:
+      - slot_id
+      - tier
+      properties:
+        slot_id:
+          type: string
+          format: uuid
+        tier:
+          type: string
+          enum: [mach1, mach2, mach3]
+        assigned_server_id:
+          type: string
+          format: uuid
+        assigned_at:
+          type: string
+          format: date-time
+        cooldown_until:
+          type: string
+          format: date-time
     SubscriptionSeat:
       type: object
       description: The caller's side of a Wing seat (#2470). For a payer it is

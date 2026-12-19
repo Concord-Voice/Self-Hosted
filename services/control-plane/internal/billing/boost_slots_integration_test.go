@@ -1,0 +1,325 @@
+package billing
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+)
+
+func putBoostSlot(svc *Service, userID, serverID uuid.UUID) *httptest.ResponseRecorder {
+	gin.SetMode(gin.TestMode)
+	body, _ := json.Marshal(map[string]string{"server_id": serverID.String()})
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPut, "/billing/boost-slot/server", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("user_id", userID.String())
+	svc.AssignBoostSlotServer(c)
+	return w
+}
+
+func deleteBoostSlot(svc *Service, userID uuid.UUID) *httptest.ResponseRecorder {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.DELETE("/billing/boost-slot/server", func(c *gin.Context) {
+		c.Set("user_id", userID.String())
+		svc.RevokeBoostSlotServer(c)
+	})
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodDelete, "/billing/boost-slot/server", nil)
+	r.ServeHTTP(w, req)
+	return w
+}
+
+type boostSlotResp struct {
+	Slot boostSlotDTO `json:"slot"`
+}
+
+func seedBundleUser(t *testing.T, fake *fakeStripe, env *testEnv, subID, cusID, plan string) (uuid.UUID, *fakeSubscription) {
+	t.Helper()
+	sub := fake.seedSubscription(subID, cusID, plan, "month", planChangePeriodEnd)
+	user := newPayer(t, env, cusID)
+	sub.Metadata[metadataKeyEnv] = env.Svc.Environment
+	sub.Metadata[metadataKeyUserID] = user.String()
+	_, err := env.Svc.Reconcile(t.Context(), subID, "", "")
+	require.NoError(t, err)
+	return user, sub
+}
+
+func TestBoostSlot_AssignIdempotentMoveCooldownAndRevoke(t *testing.T) {
+	fake := newFakeStripe(t)
+	fake.seedCatalog()
+	env := newTestService(t, fake)
+	now := time.Unix(1800000000, 0).UTC()
+	env.Svc.now = func() time.Time { return now }
+
+	user, _ := seedBundleUser(t, fake, env, "sub_hm2", "cus_hm2", PlanHypersonicMach2)
+	srvA := createServerAndMember(t, env, user, false)
+	srvB := createServerAndMember(t, env, user, false)
+	srvC := createServerAndMember(t, env, user, false)
+
+	// Add a vanity slug on srvA to verify downgrade grace when moving away from mach2.
+	_, err := env.DB.Exec(`
+		INSERT INTO server_vanity_invites (server_id, slug, created_by)
+		VALUES ($1, 'boost-slot-a', $2)
+	`, srvA, user)
+	require.NoError(t, err)
+
+	// Unassigned DELETE returns 409 boost_slot_unassigned.
+	w := deleteBoostSlot(env.Svc, user)
+	require.Equal(t, http.StatusConflict, w.Code)
+	assert.Contains(t, w.Body.String(), boostSlotErrUnassigned)
+
+	// Initial placement is exempt from 72h cooldown.
+	w = putBoostSlot(env.Svc, user, srvA)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp boostSlotResp
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, entitlements.TierMach2, resp.Slot.Tier)
+	require.NotNil(t, resp.Slot.AssignedServerID)
+	assert.Equal(t, srvA.String(), *resp.Slot.AssignedServerID)
+	assert.Nil(t, resp.Slot.CooldownUntil)
+
+	tier, err := entitlements.ResolveServerTierCheckedTx(t.Context(), env.DB, srvA.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierMach2, tier)
+
+	// Re-confirming the same server is idempotent and does not arm cooldown.
+	w = putBoostSlot(env.Svc, user, srvA)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Nil(t, resp.Slot.CooldownUntil)
+
+	// Move A -> B: arms 72h cooldown, detaches A, arms vanity grace on A, boosts B.
+	w = putBoostSlot(env.Svc, user, srvB)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.NotNil(t, resp.Slot.AssignedServerID)
+	assert.Equal(t, srvB.String(), *resp.Slot.AssignedServerID)
+	require.NotNil(t, resp.Slot.CooldownUntil)
+
+	tierA, err := entitlements.ResolveServerTierCheckedTx(t.Context(), env.DB, srvA.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierGroundspeed, tierA)
+
+	tierB, err := entitlements.ResolveServerTierCheckedTx(t.Context(), env.DB, srvB.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierMach2, tierB)
+
+	var grace sql.NullTime
+	require.NoError(t, env.DB.QueryRow(`SELECT grace_expires_at FROM server_vanity_invites WHERE server_id = $1`, srvA).Scan(&grace))
+	assert.True(t, grace.Valid, "moving mach2 off srvA must arm vanity invite grace")
+
+	// Immediate second move is blocked with 409 boost_cooldown.
+	w = putBoostSlot(env.Svc, user, srvC)
+	require.Equal(t, http.StatusConflict, w.Code)
+	assert.Contains(t, w.Body.String(), boostSlotErrCooldown)
+	assert.Contains(t, w.Body.String(), "available_at")
+
+	// Advance past 72h cooldown -> revoke via DELETE -> immediate PUT must STILL be blocked by cooldown (Bug 1 regression).
+	now = now.Add(73 * time.Hour)
+	w = deleteBoostSlot(env.Svc, user)
+	require.Equal(t, http.StatusNoContent, w.Code)
+
+	tierB, err = entitlements.ResolveServerTierCheckedTx(t.Context(), env.DB, srvB.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierGroundspeed, tierB)
+
+	w = putBoostSlot(env.Svc, user, srvC)
+	require.Equal(t, http.StatusConflict, w.Code, "revoke then immediate assign must not bypass 72h cooldown")
+	assert.Contains(t, w.Body.String(), boostSlotErrCooldown)
+
+	// Advance past revoke cooldown -> assign C succeeds.
+	now = now.Add(73 * time.Hour)
+	w = putBoostSlot(env.Svc, user, srvC)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	tierC, err := entitlements.ResolveServerTierCheckedTx(t.Context(), env.DB, srvC.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierMach2, tierC)
+}
+
+func TestBoostSlot_MembershipAndAlreadyBoostedGuards(t *testing.T) {
+	fake := newFakeStripe(t)
+	fake.seedCatalog()
+	env := newTestService(t, fake)
+
+	user1, _ := seedBundleUser(t, fake, env, "sub_u1", "cus_u1", PlanHypersonicMach1)
+	user2, _ := seedBundleUser(t, fake, env, "sub_u2", "cus_u2", PlanHypersonicMach2)
+
+	srv1 := createServerAndMember(t, env, user1, false)
+	srv2 := createServerAndMember(t, env, user2, false)
+	// Make user1 a member of srv2 so membership passes, then test already boosted.
+	_, err := env.DB.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member')`, srv2, user1)
+	require.NoError(t, err)
+
+	// Non-member cannot assign to srv1.
+	w := putBoostSlot(env.Svc, user2, srv1)
+	require.Equal(t, http.StatusForbidden, w.Code)
+	assert.Contains(t, w.Body.String(), boostSlotErrNotMember)
+
+	// user2 boosts srv2 via bundle slot -> user1 trying to boost srv2 gets 409 server_already_boosted.
+	require.Equal(t, http.StatusOK, putBoostSlot(env.Svc, user2, srv2).Code)
+	w = putBoostSlot(env.Svc, user1, srv2)
+	require.Equal(t, http.StatusConflict, w.Code)
+	assert.Contains(t, w.Body.String(), boostSlotErrAlreadyBoosted)
+
+	// Solo Mach boost on srv1 also blocks user1's bundle slot with 409 server_already_boosted.
+	_, err = env.DB.Exec(`
+		INSERT INTO server_subscriptions
+			(server_id, payer_user_id, stripe_customer_id, stripe_subscription_id, tier, status, source, current_period_start, current_period_end)
+		VALUES ($1, $2, 'cus_u1', 'sub_solo_m1', 'mach1', 'active', 'stripe', NOW(), NOW() + INTERVAL '30 days')
+	`, srv1, user1)
+	require.NoError(t, err)
+	w = putBoostSlot(env.Svc, user1, srv1)
+	require.Equal(t, http.StatusConflict, w.Code)
+	assert.Contains(t, w.Body.String(), boostSlotErrAlreadyBoosted)
+}
+
+func TestBoostSlot_ReconcileUpgradeDowngradeAndWingSeatPreservation(t *testing.T) {
+	fake := newFakeStripe(t)
+	fake.seedCatalog()
+	env := newTestService(t, fake)
+
+	// Start on Wing with an active +1 seat holder.
+	user, sub := seedBundleUser(t, fake, env, "sub_wing_up", "cus_wing_up", PlanWing)
+	holder := newPayer(t, env, "cus_holder")
+	_, err := env.DB.Exec(`
+		INSERT INTO subscription_seats (subscription_id, payer_user_id, holder_user_id, state, invite_expires_at, activated_at)
+		SELECT id, user_id, $1, 'active', NOW() + INTERVAL '7 days', NOW() FROM subscriptions WHERE stripe_subscription_id = 'sub_wing_up'
+	`, holder)
+	require.NoError(t, err)
+
+	// Upgrade Wing -> Wing+Mach 1 via Reconcile: seat stays active and slot provisions.
+	sub.Items.Data[0].Price.Metadata[PlanMetadataKey] = PlanWingMach1
+	sub.Items.Data[0].Price.LookupKey = LookupKeyWingMach1Monthly
+	_, err = env.Svc.Reconcile(t.Context(), "sub_wing_up", "", "")
+	require.NoError(t, err)
+
+	var seatState string
+	require.NoError(t, env.DB.QueryRow(`SELECT state FROM subscription_seats WHERE holder_user_id = $1`, holder).Scan(&seatState))
+	assert.Equal(t, "active", seatState, "upgrading wing -> wing_mach1 must preserve active +1 seat")
+
+	srv := createServerAndMember(t, env, user, false)
+	_, err = env.DB.Exec(`INSERT INTO server_vanity_invites (server_id, slug, created_by) VALUES ($1, 'wing-up', $2)`, srv, user)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, putBoostSlot(env.Svc, user, srv).Code)
+
+	// Upgrade Wing+Mach 1 -> Wing+Mach 2: linked server_subscriptions.tier updates in place.
+	sub.Items.Data[0].Price.Metadata[PlanMetadataKey] = PlanWingMach2
+	sub.Items.Data[0].Price.LookupKey = LookupKeyWingMach2Monthly
+	_, err = env.Svc.Reconcile(t.Context(), "sub_wing_up", "", "")
+	require.NoError(t, err)
+
+	tier, err := entitlements.ResolveServerTierCheckedTx(t.Context(), env.DB, srv.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierMach2, tier)
+
+	// Downgrade to Supersonic: detaches slot, cancels server_subscriptions, arms vanity grace.
+	sub.Items.Data[0].Price.Metadata[PlanMetadataKey] = PlanSupersonic
+	sub.Items.Data[0].Price.LookupKey = LookupKeySupersonicMonthly
+	_, err = env.Svc.Reconcile(t.Context(), "sub_wing_up", "", "")
+	require.NoError(t, err)
+
+	tier, err = entitlements.ResolveServerTierCheckedTx(t.Context(), env.DB, srv.String())
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierGroundspeed, tier)
+
+	var grace sql.NullTime
+	require.NoError(t, env.DB.QueryRow(`SELECT grace_expires_at FROM server_vanity_invites WHERE server_id = $1`, srv).Scan(&grace))
+	assert.True(t, grace.Valid)
+}
+
+func TestBoostSlot_ConcurrentAB_BA_Moves_NoDeadlock(t *testing.T) {
+	fake := newFakeStripe(t)
+	fake.seedCatalog()
+	env := newTestService(t, fake)
+
+	user1, _ := seedBundleUser(t, fake, env, "sub_c1", "cus_c1", PlanHypersonicMach1)
+	user2, _ := seedBundleUser(t, fake, env, "sub_c2", "cus_c2", PlanHypersonicMach1)
+
+	srv1 := createServerAndMember(t, env, user1, false)
+	srv2 := createServerAndMember(t, env, user2, false)
+	srv3 := createServerAndMember(t, env, user1, false)
+	srv4 := createServerAndMember(t, env, user2, false)
+
+	// Swap membership so both users can target each other's free servers.
+	_, err := env.DB.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member'), ($3, $4, 'member')`,
+		srv4, user1, srv3, user2)
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusOK, putBoostSlot(env.Svc, user1, srv1).Code)
+	require.Equal(t, http.StatusOK, putBoostSlot(env.Svc, user2, srv2).Code)
+
+	// Concurrently move user1: srv1 -> srv4 and user2: srv2 -> srv3 (cross-order if not sorted).
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var c1, c2 int
+	go func() {
+		defer wg.Done()
+		c1 = putBoostSlot(env.Svc, user1, srv4).Code
+	}()
+	go func() {
+		defer wg.Done()
+		c2 = putBoostSlot(env.Svc, user2, srv3).Code
+	}()
+	wg.Wait()
+
+	assert.Equal(t, http.StatusOK, c1)
+	assert.Equal(t, http.StatusOK, c2)
+}
+
+func TestBoostSlot_ConcurrentAssignAndDeleteServer_NoDeadlock(t *testing.T) {
+	fake := newFakeStripe(t)
+	fake.seedCatalog()
+	env := newTestService(t, fake)
+
+	user, _ := seedBundleUser(t, fake, env, "sub_del_race", "cus_del_race", PlanHypersonicMach1)
+	srv := createServerAndMember(t, env, user, false)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = putBoostSlot(env.Svc, user, srv)
+	}()
+	go func() {
+		defer wg.Done()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		tx, err := env.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, `SELECT id FROM servers WHERE id = $1 FOR UPDATE`, srv); err != nil {
+			return
+		}
+		_, _ = tx.ExecContext(ctx, `UPDATE bundle_boost_slots SET assigned_server_id = NULL WHERE assigned_server_id = $1`, srv)
+		_, _ = tx.ExecContext(ctx, `UPDATE server_subscriptions SET server_id = NULL, status = 'canceled' WHERE server_id = $1`, srv)
+		_, _ = tx.ExecContext(ctx, `DELETE FROM servers WHERE id = $1`, srv)
+		_ = tx.Commit()
+	}()
+	wg.Wait()
+
+	// Either srv was deleted cleanly (slot detached) or srv remains with valid slot; never half-linked.
+	var count int
+	require.NoError(t, env.DB.QueryRow(`
+		SELECT COUNT(*) FROM server_subscriptions ss
+		WHERE ss.server_id = $1 AND ss.status IN ('active','trialing','past_due')
+		  AND NOT EXISTS (SELECT 1 FROM servers s WHERE s.id = ss.server_id)
+	`, srv).Scan(&count))
+	assert.Equal(t, 0, count, "never leave an active server_subscription pointing at a deleted server")
+}
