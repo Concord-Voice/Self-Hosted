@@ -320,15 +320,7 @@ func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 		abortWebhook(c, http.StatusUnauthorized, portalErrUnauth)
 		return
 	}
-	var targetServerID uuid.UUID
-	_, ok := bindStrictJSON(c, boostSlotMaxBody, func(r boostSlotAssignRequest) bool {
-		parsed, parseErr := uuid.Parse(r.ServerID)
-		if parseErr != nil || parsed == uuid.Nil {
-			return false
-		}
-		targetServerID = parsed
-		return true
-	})
+	targetServerID, ok := parseBoostSlotAssignServerID(c)
 	if !ok {
 		return
 	}
@@ -374,14 +366,31 @@ func (s *Service) AssignBoostSlotServer(c *gin.Context) {
 		return
 	}
 
+	s.publishBoostSlotAssignEvents(ctx, updated.stripeSubID, userID, targetServerID, updated, moveOut)
+	c.JSON(http.StatusOK, gin.H{"slot": updated.dto()})
+}
+
+func parseBoostSlotAssignServerID(c *gin.Context) (uuid.UUID, bool) {
+	var targetServerID uuid.UUID
+	_, ok := bindStrictJSON(c, boostSlotMaxBody, func(r boostSlotAssignRequest) bool {
+		parsed, parseErr := uuid.Parse(r.ServerID)
+		if parseErr != nil || parsed == uuid.Nil {
+			return false
+		}
+		targetServerID = parsed
+		return true
+	})
+	return targetServerID, ok
+}
+
+func (s *Service) publishBoostSlotAssignEvents(ctx context.Context, stripeSubID string, userID, targetServerID uuid.UUID, updated boostSlotRow, moveOut boostSlotAssignOutcome) {
 	if moveOut.oldServerID != uuid.Nil && moveOut.oldBefore != moveOut.oldAfter {
-		s.pushServerTier(ctx, updated.stripeSubID, moveOut.oldServerID, moveOut.oldBefore, moveOut.oldAfter)
+		s.pushServerTier(ctx, stripeSubID, moveOut.oldServerID, moveOut.oldBefore, moveOut.oldAfter)
 	}
 	if moveOut.newBefore != moveOut.newAfter {
-		s.pushServerTier(ctx, updated.stripeSubID, targetServerID, moveOut.newBefore, moveOut.newAfter)
+		s.pushServerTier(ctx, stripeSubID, targetServerID, moveOut.newBefore, moveOut.newAfter)
 	}
 	s.notifyBoostSlot(ctx, userID, updated.dto())
-	c.JSON(http.StatusOK, gin.H{"slot": updated.dto()})
 }
 
 type boostSlotAssignOutcome struct {
