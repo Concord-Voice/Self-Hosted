@@ -44,6 +44,13 @@ func (r *recordingAfterburnerNotifier) Events() []afterburnerEventCall {
 	return append([]afterburnerEventCall(nil), r.events...)
 }
 
+func requireStringField(t *testing.T, m map[string]any, key string) string {
+	t.Helper()
+	v, ok := m[key].(string)
+	require.True(t, ok, "expected string field %q", key)
+	return v
+}
+
 func (e *testEnv) callAfterburner(t *testing.T, method, path string, userID uuid.UUID, serverID, poolID string, body any, h gin.HandlerFunc) *httptest.ResponseRecorder {
 	t.Helper()
 	w := e.call(t, method, path, userID, serverID, body, func(c *gin.Context) {
@@ -227,7 +234,7 @@ func TestAfterburner_PoolCRUDRBACAndSetupLifecycle(t *testing.T) {
 	require.Equal(t, http.StatusCreated, wP1.Code)
 	var p1Resp map[string]any
 	require.NoError(t, json.Unmarshal(wP1.Body.Bytes(), &p1Resp))
-	p1ID := p1Resp["pledge_id"].(string)
+	p1ID := requireStringField(t, p1Resp, "pledge_id")
 
 	// Duplicate open pledge for same user returns 409 already_pledged.
 	wP1Dup := env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools/"+poolIDStr+"/pledges", memberID, srvID.String(), poolIDStr, map[string]any{
@@ -242,7 +249,7 @@ func TestAfterburner_PoolCRUDRBACAndSetupLifecycle(t *testing.T) {
 	require.Equal(t, http.StatusCreated, wP2.Code)
 	var p2Resp map[string]any
 	require.NoError(t, json.Unmarshal(wP2.Body.Bytes(), &p2Resp))
-	p2ID := p2Resp["pledge_id"].(string)
+	p2ID := requireStringField(t, p2Resp, "pledge_id")
 
 	// GET /afterburner is visible server-wide to owner with my_pledge == nil and zero contributor PII.
 	wStatus := env.callAfterburner(t, http.MethodGet, "/servers/"+srvID.String()+"/afterburner", ownerID, srvID.String(), "", nil, env.Svc.AfterburnerStatus)
@@ -298,7 +305,7 @@ func TestAfterburner_PoolCRUDRBACAndSetupLifecycle(t *testing.T) {
 	require.Equal(t, http.StatusCreated, wP3.Code)
 	var p3Resp map[string]any
 	require.NoError(t, json.Unmarshal(wP3.Body.Bytes(), &p3Resp))
-	p3ID := p3Resp["pledge_id"].(string)
+	p3ID := requireStringField(t, p3Resp, "pledge_id")
 	var cs3 string
 	require.NoError(t, env.DB.QueryRow(`SELECT stripe_checkout_session_id FROM afterburner_pledges WHERE id = $1`, p3ID).Scan(&cs3))
 
@@ -347,7 +354,7 @@ func TestAfterburner_PoolCRUDRBACAndSetupLifecycle(t *testing.T) {
 	require.Equal(t, http.StatusCreated, wP4.Code)
 	var p4Resp map[string]any
 	require.NoError(t, json.Unmarshal(wP4.Body.Bytes(), &p4Resp))
-	p4ID := p4Resp["pledge_id"].(string)
+	p4ID := requireStringField(t, p4Resp, "pledge_id")
 	var cs4 string
 	require.NoError(t, env.DB.QueryRow(`SELECT stripe_checkout_session_id FROM afterburner_pledges WHERE id = $1`, p4ID).Scan(&cs4))
 
@@ -436,7 +443,7 @@ func TestAfterburner_EdgeCoverageAndErrorPaths(t *testing.T) {
 	require.Equal(t, http.StatusCreated, wCreate.Code)
 	var createResp map[string]any
 	require.NoError(t, json.Unmarshal(wCreate.Body.Bytes(), &createResp))
-	poolIDStr := createResp["pool_id"].(string)
+	poolIDStr := requireStringField(t, createResp, "pool_id")
 
 	// Member pledges -> setup_pending -> withdraws -> session expired.
 	wP1 := env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools/"+poolIDStr+"/pledges", memberID, srvID.String(), poolIDStr, map[string]any{
@@ -563,7 +570,7 @@ func TestAfterburner_PoolActivationCancelAndActivePledgeFlow(t *testing.T) {
 	require.Equal(t, http.StatusCreated, wCreate.Code)
 	var createResp map[string]any
 	require.NoError(t, json.Unmarshal(wCreate.Body.Bytes(), &createResp))
-	poolIDStr := createResp["pool_id"].(string)
+	poolIDStr := requireStringField(t, createResp, "pool_id")
 
 	// Two members pledge 500 net each -> completing both transitions pool to activating + queues outbox.
 	for i, uid := range []uuid.UUID{m1, m2} {
@@ -641,7 +648,7 @@ func TestAfterburner_PoolActivationCancelAndActivePledgeFlow(t *testing.T) {
 	require.Equal(t, http.StatusCreated, wCreate2.Code)
 	var createResp2 map[string]any
 	require.NoError(t, json.Unmarshal(wCreate2.Body.Bytes(), &createResp2))
-	pool2Str := createResp2["pool_id"].(string)
+	pool2Str := requireStringField(t, createResp2, "pool_id")
 	assert.Equal(t, http.StatusBadRequest, env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools/"+pool2Str+"/pledges", m2, srvID.String(), pool2Str, map[string]any{"pledge_net_cents": 50}, env.Svc.CreateAfterburnerPledge).Code)
 	require.Equal(t, http.StatusCreated, env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools/"+pool2Str+"/pledges", m2, srvID.String(), pool2Str, map[string]any{"pledge_net_cents": 300}, env.Svc.CreateAfterburnerPledge).Code)
 	assert.Equal(t, http.StatusConflict, env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools/"+pool2Str+"/pledges", m2, srvID.String(), pool2Str, map[string]any{"pledge_net_cents": 300}, env.Svc.CreateAfterburnerPledge).Code)
@@ -664,7 +671,7 @@ func TestAfterburner_WebhookIdempotencyAndStatusTransitions(t *testing.T) {
 	require.Equal(t, http.StatusCreated, wCreate.Code)
 	var createResp map[string]any
 	require.NoError(t, json.Unmarshal(wCreate.Body.Bytes(), &createResp))
-	poolIDStr := createResp["pool_id"].(string)
+	poolIDStr := requireStringField(t, createResp, "pool_id")
 
 	// m1 completes setup; second checkout.session.completed is idempotent.
 	wP1 := env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools/"+poolIDStr+"/pledges", m1, srvID.String(), poolIDStr, map[string]any{"pledge_net_cents": 300}, env.Svc.CreateAfterburnerPledge)
@@ -703,7 +710,7 @@ func TestAfterburner_WebhookIdempotencyAndStatusTransitions(t *testing.T) {
 			metadataKeyKind:                kindAfterburner,
 			metadataKeyEnv:                 env.Svc.Environment,
 			metadataKeyAfterburnerPoolID:   poolIDStr,
-			metadataKeyAfterburnerPledgeID: p1Resp["pledge_id"].(string),
+			metadataKeyAfterburnerPledgeID: requireStringField(t, p1Resp, "pledge_id"),
 		},
 	}
 	_, err = env.Svc.writeAfterburnerSubscription(t.Context(), nil, subObj, "evt_ab_past_due", "customer.subscription.updated")

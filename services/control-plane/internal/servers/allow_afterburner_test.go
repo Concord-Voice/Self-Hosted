@@ -20,23 +20,36 @@ func TestAllowAfterburner_OwnerOnlyToggleAndPoolDisable(t *testing.T) {
 		"name": "Afterburner Server",
 	}, testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusCreated, createW.Code)
-	var createBody map[string]interface{}
+	var createBody struct {
+		Server struct {
+			ID               string `json:"id"`
+			AllowAfterburner bool   `json:"allow_afterburner"`
+		} `json:"server"`
+	}
 	testhelpers.ParseJSON(t, createW, &createBody)
-	createdServer := createBody["server"].(map[string]interface{})
-	serverID := createdServer["id"].(string)
-	assert.Equal(t, false, createdServer["allow_afterburner"])
+	serverID := createBody.Server.ID
+	assert.False(t, createBody.Server.AllowAfterburner)
 
 	getW := ts.DoRequest("GET", pathServersSlash+serverID, nil, testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, getW.Code)
-	var getBody map[string]interface{}
+	var getBody struct {
+		Server struct {
+			AllowAfterburner bool `json:"allow_afterburner"`
+		} `json:"server"`
+	}
 	testhelpers.ParseJSON(t, getW, &getBody)
-	assert.Equal(t, false, getBody["server"].(map[string]interface{})["allow_afterburner"])
+	assert.False(t, getBody.Server.AllowAfterburner)
 
 	listW := ts.DoRequest("GET", "/api/v1/servers", nil, testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, listW.Code)
-	var listBody map[string]interface{}
+	var listBody struct {
+		Servers []struct {
+			AllowAfterburner bool `json:"allow_afterburner"`
+		} `json:"servers"`
+	}
 	testhelpers.ParseJSON(t, listW, &listBody)
-	assert.Equal(t, false, listBody["servers"].([]interface{})[0].(map[string]interface{})["allow_afterburner"])
+	require.Len(t, listBody.Servers, 1)
+	assert.False(t, listBody.Servers[0].AllowAfterburner)
 
 	ts.AddMemberToServer(t, serverID, manager.ID, "member")
 	mgrRole := ts.CreateTestRole(t, serverID, "ServerManager", 5, int64(rbac.PermManageServer))
@@ -57,9 +70,13 @@ func TestAllowAfterburner_OwnerOnlyToggleAndPoolDisable(t *testing.T) {
 		"allow_afterburner": true,
 	}, testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, ownerEnableW.Code)
-	var enableBody map[string]interface{}
+	var enableBody struct {
+		Server struct {
+			AllowAfterburner bool `json:"allow_afterburner"`
+		} `json:"server"`
+	}
 	testhelpers.ParseJSON(t, ownerEnableW, &enableBody)
-	assert.Equal(t, true, enableBody["server"].(map[string]interface{})["allow_afterburner"])
+	assert.True(t, enableBody.Server.AllowAfterburner)
 
 	// Seed a pledging pool + pledge; toggling allow_afterburner to false cancels them.
 	poolID := uuid.New()
@@ -80,9 +97,13 @@ func TestAllowAfterburner_OwnerOnlyToggleAndPoolDisable(t *testing.T) {
 		"allow_afterburner": false,
 	}, testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, ownerDisableW.Code)
-	var disableBody map[string]interface{}
+	var disableBody struct {
+		Server struct {
+			AllowAfterburner bool `json:"allow_afterburner"`
+		} `json:"server"`
+	}
 	testhelpers.ParseJSON(t, ownerDisableW, &disableBody)
-	assert.Equal(t, false, disableBody["server"].(map[string]interface{})["allow_afterburner"])
+	assert.False(t, disableBody.Server.AllowAfterburner)
 
 	var poolState, dissolveReason, pledgeState string
 	require.NoError(t, ts.DB.QueryRow(`SELECT state, dissolve_reason FROM afterburner_pools WHERE id = $1`, poolID).Scan(&poolState, &dissolveReason))
