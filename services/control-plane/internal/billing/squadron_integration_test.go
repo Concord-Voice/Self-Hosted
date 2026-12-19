@@ -270,7 +270,7 @@ func TestSquadron_SupersonicGraceCheckoutAndConsume(t *testing.T) {
 	env.Svc.Billing.PurchaseMode = config.BillingPurchaseModeOn
 
 	user := dbtest.CreateUser(t, env.DB)
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Second)
 	env.Svc.now = func() time.Time { return now }
 
 	// Prior canceled Stripe row -> not trial-eligible, but has 5 days of grace left.

@@ -302,9 +302,12 @@ func (s *Service) checkoutTrialDays(ctx context.Context, userID uuid.UUID, plan 
 	if err != nil {
 		return 0, withStage("checkout_grace_check", fmt.Errorf("billing: checkout: read conversion grace: %w", err))
 	}
-	rem := int64(math.Ceil(graceUntil.Sub(s.now()).Hours() / 24))
+	rem := int64(math.Ceil(graceUntil.Truncate(time.Second).Sub(s.now().Truncate(time.Second)).Hours() / 24))
+	maxGraceDays := int64(squadronGraceDuration / (24 * time.Hour))
 	if rem < 1 {
 		rem = 1
+	} else if rem > maxGraceDays {
+		rem = maxGraceDays
 	}
 	if rem > trialDays {
 		trialDays = rem
