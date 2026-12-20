@@ -67,6 +67,7 @@ func wireBilling(d billingWiringDeps) *billing.Service {
 		MFAVerifier:   d.mfaVerifier,
 		Counters:      d.counters,
 		Seats:         d.notifier,
+		Afterburner:   d.notifier,
 		Log:           d.log,
 	})
 }

@@ -49,8 +49,12 @@ func subPlanFromStripe(sub *stripe.Subscription) string {
 	return sub.Items.Data[0].Price.Metadata[PlanMetadataKey]
 }
 
+func isAfterburnerSubscription(sub *stripe.Subscription) bool {
+	return sub != nil && sub.Metadata[metadataKeyKind] == kindAfterburner
+}
+
 func isServerSubscription(sub *stripe.Subscription) bool {
-	if sub == nil {
+	if sub == nil || isAfterburnerSubscription(sub) {
 		return false
 	}
 	return sub.Metadata[metadataKeyServerID] != "" || isServerPlan(subPlanFromStripe(sub))

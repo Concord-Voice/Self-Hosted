@@ -86,6 +86,8 @@ func TestBootstrap_FreshAccountCreatesEverything(t *testing.T) {
 		{Kind: KindProduct, Key: PlanMach1, ID: "prod_7", Action: ActionCreate},
 		{Kind: KindProduct, Key: PlanMach2, ID: "prod_8", Action: ActionCreate},
 		{Kind: KindProduct, Key: PlanMach3, ID: "prod_9", Action: ActionCreate},
+		{Kind: KindProduct, Key: ProductAfterburnerMach2, ID: "prod_10", Action: ActionCreate},
+		{Kind: KindProduct, Key: ProductAfterburnerMach3, ID: "prod_11", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeySupersonicMonthly, ID: "price_1", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeySupersonicYearly, ID: "price_2", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeyWingMonthly, ID: "price_3", Action: ActionCreate},
@@ -129,7 +131,7 @@ func TestBootstrap_FreshAccountCreatesEverything(t *testing.T) {
 		{Kind: KindCoupon, Key: CouponFoundersID, ID: CouponFoundersID, Action: ActionCreate},
 		{Kind: KindPortalConfiguration, Key: PortalMetadataVersion, ID: "bpc_1", Action: ActionCreate},
 	}, report.Steps)
-	assert.Equal(t, 51, report.Count(ActionCreate))
+	assert.Equal(t, 53, report.Count(ActionCreate))
 
 	assert.Equal(t, []fakeRequest{
 		{Method: http.MethodPost, Path: "/v1/products", IdempotencyKey: "concord-stripe-bootstrap-v1:product:supersonic",
@@ -150,6 +152,10 @@ func TestBootstrap_FreshAccountCreatesEverything(t *testing.T) {
 			Form: wantProductForm("Mach 2", "mach2")},
 		{Method: http.MethodPost, Path: "/v1/products", IdempotencyKey: "concord-stripe-bootstrap-v1:product:mach3",
 			Form: wantProductForm("Mach 3", "mach3")},
+		{Method: http.MethodPost, Path: "/v1/products", IdempotencyKey: "concord-stripe-bootstrap-v1:product:afterburner_mach2",
+			Form: wantProductForm("Afterburner Mach 2", "afterburner_mach2")},
+		{Method: http.MethodPost, Path: "/v1/products", IdempotencyKey: "concord-stripe-bootstrap-v1:product:afterburner_mach3",
+			Form: wantProductForm("Afterburner Mach 3", "afterburner_mach3")},
 		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:supersonic_monthly",
 			Form: wantPriceForm("supersonic_monthly", "supersonic", "prod_1", "899", "month")},
 		{Method: http.MethodPost, Path: "/v1/prices", IdempotencyKey: "concord-stripe-bootstrap-v1:price:supersonic_yearly",
@@ -270,7 +276,7 @@ func TestBootstrap_SecondRunCreatesNothing(t *testing.T) {
 	assertNoForbiddenPortalKeys(t, second[0].Form)
 
 	assert.Equal(t, 0, report.Count(ActionCreate))
-	assert.Equal(t, 50, report.Count(ActionUnchanged))
+	assert.Equal(t, 52, report.Count(ActionUnchanged))
 	assert.Equal(t, 1, report.Count(ActionUpdate))
 }
 
@@ -302,6 +308,8 @@ func TestBootstrap_PartiallyProvisionedAccount(t *testing.T) {
 		{Kind: KindProduct, Key: PlanMach1, ID: "prod_5", Action: ActionCreate},
 		{Kind: KindProduct, Key: PlanMach2, ID: "prod_6", Action: ActionCreate},
 		{Kind: KindProduct, Key: PlanMach3, ID: "prod_7", Action: ActionCreate},
+		{Kind: KindProduct, Key: ProductAfterburnerMach2, ID: "prod_8", Action: ActionCreate},
+		{Kind: KindProduct, Key: ProductAfterburnerMach3, ID: "prod_9", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeySupersonicMonthly, ID: "price_SM", Action: ActionUnchanged},
 		{Kind: KindPrice, Key: LookupKeySupersonicYearly, ID: "price_1", Action: ActionCreate},
 		{Kind: KindPrice, Key: LookupKeyWingMonthly, ID: "price_2", Action: ActionCreate},
@@ -347,7 +355,7 @@ func TestBootstrap_PartiallyProvisionedAccount(t *testing.T) {
 	}, report.Steps)
 
 	writes := f.writes()
-	require.Len(t, writes, 46)
+	require.Len(t, writes, 48)
 	assert.Equal(t, "/v1/products", writes[0].Path)
 	assert.Equal(t, "/v1/products", writes[1].Path)
 	assert.Equal(t, "/v1/products", writes[2].Path)
@@ -355,12 +363,14 @@ func TestBootstrap_PartiallyProvisionedAccount(t *testing.T) {
 	assert.Equal(t, "/v1/products", writes[4].Path)
 	assert.Equal(t, "/v1/products", writes[5].Path)
 	assert.Equal(t, "/v1/products", writes[6].Path)
-	assert.Equal(t, "/v1/prices", writes[7].Path)
-	assert.Equal(t, wantPriceForm("supersonic_yearly", "supersonic", "prod_S", "9889", "year"), writes[7].Form)
-	assert.Equal(t, "/v1/prices", writes[8].Path)
-	assert.Equal(t, wantPriceForm("wing_monthly", "wing", "prod_W", "1499", "month"), writes[8].Form)
-	assert.Equal(t, "/v1/billing_portal/configurations", writes[45].Path)
-	assert.Equal(t, wantPortalCreateForm(), writes[45].Form)
+	assert.Equal(t, "/v1/products", writes[7].Path)
+	assert.Equal(t, "/v1/products", writes[8].Path)
+	assert.Equal(t, "/v1/prices", writes[9].Path)
+	assert.Equal(t, wantPriceForm("supersonic_yearly", "supersonic", "prod_S", "9889", "year"), writes[9].Form)
+	assert.Equal(t, "/v1/prices", writes[10].Path)
+	assert.Equal(t, wantPriceForm("wing_monthly", "wing", "prod_W", "1499", "month"), writes[10].Form)
+	assert.Equal(t, "/v1/billing_portal/configurations", writes[47].Path)
+	assert.Equal(t, wantPortalCreateForm(), writes[47].Form)
 	for _, w := range writes {
 		assert.NotEqual(t, "/v1/billing_portal/configurations/bpc_dashboard_default", w.Path,
 			"a configuration without concord_portal=v1 is never changed")
@@ -472,7 +482,7 @@ func TestBootstrap_UnrestrictedCouponAppliesToIsNotAConflict(t *testing.T) {
 	report, err := Bootstrap(t.Context(), f.client(), BootstrapOptions{DryRun: true})
 
 	require.NoError(t, err)
-	assert.Equal(t, 50, report.Count(ActionUnchanged))
+	assert.Equal(t, 52, report.Count(ActionUnchanged))
 }
 
 // TestBootstrap_RetrievesCouponWithAppliesToExpanded pins the request: Stripe
@@ -560,6 +570,8 @@ func TestBootstrap_DryRunWritesNothing(t *testing.T) {
 			{Kind: KindProduct, Key: PlanMach1, Action: ActionCreate},
 			{Kind: KindProduct, Key: PlanMach2, Action: ActionCreate},
 			{Kind: KindProduct, Key: PlanMach3, Action: ActionCreate},
+			{Kind: KindProduct, Key: ProductAfterburnerMach2, Action: ActionCreate},
+			{Kind: KindProduct, Key: ProductAfterburnerMach3, Action: ActionCreate},
 			{Kind: KindPrice, Key: LookupKeySupersonicMonthly, Action: ActionCreate},
 			{Kind: KindPrice, Key: LookupKeySupersonicYearly, Action: ActionCreate},
 			{Kind: KindPrice, Key: LookupKeyWingMonthly, Action: ActionCreate},
@@ -613,10 +625,10 @@ func TestBootstrap_DryRunWritesNothing(t *testing.T) {
 		report, err := Bootstrap(t.Context(), f.client(), BootstrapOptions{DryRun: true})
 		require.NoError(t, err)
 
-		assert.Equal(t, 50, report.Count(ActionUnchanged))
+		assert.Equal(t, 52, report.Count(ActionUnchanged))
 		assert.Equal(t, []BootstrapStep{
 			{Kind: KindPortalConfiguration, Key: PortalMetadataVersion, ID: "bpc_concord", Action: ActionUpdate},
-		}, report.Steps[50:])
+		}, report.Steps[52:])
 		assert.Empty(t, f.writes())
 	})
 }
