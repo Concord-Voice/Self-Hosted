@@ -141,54 +141,9 @@ func (h *Handler) updateServerGated(
 		UserLock: stepup.LockForShare, ServerLock: mfaenforce.ServerForNoKeyUpdate,
 		TokenEpoch: middleware.TokenCredentialEpoch(c),
 	}, func(tx *sql.Tx, g mfaenforce.Gate) error {
-		if err := h.authorizeManageServerTx(ctx, tx, in.serverID, in.userID); err != nil {
-			return err
-		}
-		if err := checkOwnerOnlySettingsTx(ctx, tx, in.serverID, in.userID, g.OwnerID, in.req); err != nil {
-			return err
-		}
-		var e *stepup.Error
-		outcome, e = mfaenforce.Require(ctx, tx, g, mfaenforce.Confirm{
-			Verifier: h.mfaVerifier, ActorID: in.userID, Purpose: stepup.PurposeServerUpdate, Code: in.req.MFACode, Grace: grace,
-		}, true)
-		if e != nil {
-			return e
-		}
-		effectiveTag, prevTag, err := resolveEffectiveServerTagTx(ctx, tx, in.serverID, in.parsedTag, in.serverTier, in.allowServerTag)
-		if err != nil {
-			return err
-		}
-		args, mediaKeys := buildUpdateArgs(
-			in.serverID, in.req, in.iconURLProvided, in.iconURL, in.bannerURLProvided, in.bannerURL, effectiveTag,
-		)
-
-		var tagText, tagIcon, tagColor sql.NullString
-		err = tx.QueryRowContext(ctx, updateServerSQL, args...).Scan(
-			&result.server.Name, &result.server.IconURL, &result.server.BannerURL, &result.server.OwnerID,
-			&result.server.AllowEmbeddedContent, &result.server.CreatedAt, &result.server.UpdatedAt,
-			&tagText, &tagIcon, &tagColor, &result.server.AllowRoleSubscriptionManagement, &result.server.AllowAfterburner,
-		)
-		if errors.Is(err, sql.ErrNoRows) {
-			return mfaenforce.ErrServerNotFound // unreachable under the gate's lock; answered as a vanished server
-		}
-		if err != nil {
-			return fmt.Errorf("update server: %w", err)
-		}
-		if err := maybeDisableAfterburnerPoolsTx(ctx, tx, in.serverID, in.req.AllowAfterburner); err != nil {
-			return err
-		}
-		if err := h.syncDirectorySearch(ctx, tx, in.serverID, result.server.Name, in.allowServerTag); err != nil {
-			return err
-		}
-		result.prevTag = prevTag
-		result.mediaKeysToDelete = mediaKeys
-		result.returnedTag = servertag.RawTag{
-			ServerID: in.serverID,
-			Text:     tagText,
-			Icon:     tagIcon,
-			Color:    tagColor,
-		}
-		return nil
+		var txErr error
+		outcome, txErr = h.applyServerUpdateTx(ctx, tx, g, grace, in, &result)
+		return txErr
 	})
 	if err != nil {
 		h.refundBusyCharge(ctx, err, charged) // the transaction has rolled back
@@ -196,6 +151,63 @@ func (h *Handler) updateServerGated(
 	}
 	mfaenforce.Settle(ctx, h.log, outcome, budget, store, grace, in.userID)
 	return result, nil
+}
+
+func (h *Handler) applyServerUpdateTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	g mfaenforce.Gate,
+	grace stepup.GraceRead,
+	in serverUpdateInput,
+	result *serverUpdateResult,
+) (outcome mfaenforce.Outcome, err error) {
+	if err = h.authorizeManageServerTx(ctx, tx, in.serverID, in.userID); err != nil {
+		return outcome, err
+	}
+	if err = checkOwnerOnlySettingsTx(ctx, tx, in.serverID, in.userID, g.OwnerID, in.req); err != nil {
+		return outcome, err
+	}
+	outcome, e := mfaenforce.Require(ctx, tx, g, mfaenforce.Confirm{
+		Verifier: h.mfaVerifier, ActorID: in.userID, Purpose: stepup.PurposeServerUpdate, Code: in.req.MFACode, Grace: grace,
+	}, true)
+	if e != nil {
+		return outcome, e
+	}
+	effectiveTag, prevTag, err := resolveEffectiveServerTagTx(ctx, tx, in.serverID, in.parsedTag, in.serverTier, in.allowServerTag)
+	if err != nil {
+		return outcome, err
+	}
+	args, mediaKeys := buildUpdateArgs(
+		in.serverID, in.req, in.iconURLProvided, in.iconURL, in.bannerURLProvided, in.bannerURL, effectiveTag,
+	)
+
+	var tagText, tagIcon, tagColor sql.NullString
+	err = tx.QueryRowContext(ctx, updateServerSQL, args...).Scan(
+		&result.server.Name, &result.server.IconURL, &result.server.BannerURL, &result.server.OwnerID,
+		&result.server.AllowEmbeddedContent, &result.server.CreatedAt, &result.server.UpdatedAt,
+		&tagText, &tagIcon, &tagColor, &result.server.AllowRoleSubscriptionManagement, &result.server.AllowAfterburner,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return outcome, mfaenforce.ErrServerNotFound // unreachable under the gate's lock; answered as a vanished server
+	}
+	if err != nil {
+		return outcome, fmt.Errorf("update server: %w", err)
+	}
+	if err = maybeDisableAfterburnerPoolsTx(ctx, tx, in.serverID, in.req.AllowAfterburner); err != nil {
+		return outcome, err
+	}
+	if err = h.syncDirectorySearch(ctx, tx, in.serverID, result.server.Name, in.allowServerTag); err != nil {
+		return outcome, err
+	}
+	result.prevTag = prevTag
+	result.mediaKeysToDelete = mediaKeys
+	result.returnedTag = servertag.RawTag{
+		ServerID: in.serverID,
+		Text:     tagText,
+		Icon:     tagIcon,
+		Color:    tagColor,
+	}
+	return outcome, nil
 }
 
 func checkOwnerOnlySettingsTx(
