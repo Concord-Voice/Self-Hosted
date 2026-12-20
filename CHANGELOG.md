@@ -52,6 +52,7 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 ### Fixed
 
+- **Credential files:** A key file written by systemd's `LoadCredential=` (root-owned, mode 0400 or 0440, with a read ACL entry for the service user) now loads, where it was refused as not owned by the service user. A credential with a long ACL is now read and judged, where it was refused once the ACL passed 1024 bytes.
 - **Invites:** Vanity invite downgrade grace windows now update only on actual Mach 2 entitlement transitions instead of resetting on replayed billing reconciles, and vanity invite updates bind through Gin's bounded JSON validator.
 - **Directory:** Operators now see a warning if the audit log cannot record a denied moderation request. The request still returns 403.
 - **Voice:** If bandwidth limits keep changing during connection setup, the server stops retrying and closes the pending transport. It also stops applying limits when the caller leaves.

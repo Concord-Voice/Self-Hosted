@@ -51,4 +51,20 @@ func TestCredentialACLIsEnforced(t *testing.T) {
 	if _, err := readCredential(dir, "groupobj"); err == nil {
 		t.Fatal("an ACL granting the owning group under an empty mask passed")
 	}
+	// A long ACL is read whole and judged, not refused for its length: 200
+	// named entries make an xattr far past a small fixed buffer. Each names a
+	// user with no permission, so the rule passes it, and the last entry that
+	// grants another user must still be found.
+	long := make([][3]uint32, 0, 201)
+	for i := range uint32(200) {
+		long = append(long, [3]uint32{aclTagUser, 0, euid + 100 + i})
+	}
+	set("long", long...)
+	if _, err := readCredential(dir, "long"); err != nil {
+		t.Fatalf("a long ACL granting nobody else: %v", err)
+	}
+	set("longother", append(long, [3]uint32{aclTagUser, 4, euid + 1000})...)
+	if _, err := readCredential(dir, "longother"); err == nil {
+		t.Fatal("a long ACL granting another user passed")
+	}
 }
