@@ -114,9 +114,10 @@ func TestMigration000236_StripMaskIsDefinedPermissions(t *testing.T) {
 	defer migrationRollback(t, tx)
 
 	all := mig236InsertRole(t, tx, "all", int64(^uint64(0)>>1))
+	// Historical migration 000236 predates bit 37 (PermInitiateAfterburnerBoost).
 	_, err = tx.Exec(migrationReadFile(t, mig236Up))
 	require.NoError(t, err)
-	assert.Equal(t, int64(rbac.DefinedPermissions), mig236Permissions(t, tx, all))
+	assert.Equal(t, int64(rbac.DefinedPermissions&^rbac.PermInitiateAfterburnerBoost), mig236Permissions(t, tx, all))
 }
 
 // A code row that already carries a Stripe id fails the migration closed.

@@ -123,8 +123,8 @@ func TestWebhook_CustomerDeletedReconcilesAndDropsMapping(t *testing.T) {
 func TestWebhook_UnknownType200Deduped(t *testing.T) {
 	fake := newFakeStripe(t)
 	env := newTestService(t, fake)
-	body := eventBody(t, "evt_unk", "invoice.paid", false, stripe.APIVersion,
-		map[string]any{"id": "in_1", "object": "invoice", "subscription": "sub_unk"})
+	body := eventBody(t, "evt_unk", "charge.succeeded", false, stripe.APIVersion,
+		map[string]any{"id": "ch_1", "object": "charge", "subscription": "sub_unk"})
 
 	requireReceived(t, deliverSigned(env, body))
 

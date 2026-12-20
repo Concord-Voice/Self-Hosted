@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000254)
+## Existing Migrations (000001–000257)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
@@ -364,6 +364,9 @@ Migrations 000243–000244 add custom vanity invite links (`server_vanity_invite
 | 000252 | idx_subscription_seats_open_holder | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` on `subscription_seats (subscription_id, holder_user_id)` where `state IN ('pending', 'active', 'leaving')`. Down drops the index concurrently. |
 | 000253 | idx_subscription_seats_active_leaving | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` on `subscription_seats (holder_user_id)` where `state IN ('active', 'leaving')`. Down drops the index concurrently. |
 | 000254 | idx_subscription_seats_holder_activated | One-statement `CREATE INDEX CONCURRENTLY` on `subscription_seats (holder_user_id, activated_at DESC)` where `activated_at IS NOT NULL`. Down drops the index concurrently. |
+| 000255 | afterburner_pools_and_pledges | Adds `servers.allow_afterburner BOOLEAN NOT NULL DEFAULT FALSE`, creates `afterburner_pools`, `afterburner_pledges`, and `afterburner_stripe_outbox`, and adds `server_subscriptions.afterburner_pool_id` with `NOT VALID` foreign-key and source-integrity CHECK constraints. Guarded down refuses while any server enables Afterburner or any Afterburner row remains. |
+| 000256 | validate_server_subs_afterburner | Validates `server_subscriptions_afterburner_pool_id_fkey` and `server_subscriptions_afterburner_pool_check` (`SHARE UPDATE EXCLUSIVE`). Down is a no-op (`000255` down drops the column and constraints). |
+| 000257 | idx_server_subs_live_afterburner | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` partial unique index `idx_server_subscriptions_live_afterburner_pool` on `server_subscriptions (afterburner_pool_id)` where `afterburner_pool_id IS NOT NULL` and status is live. Down drops the index concurrently. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 
