@@ -144,29 +144,8 @@ func (h *Handler) updateServerGated(
 		if err := h.authorizeManageServerTx(ctx, tx, in.serverID, in.userID); err != nil {
 			return err
 		}
-		if in.req.AllowRoleSubscriptionManagement != nil && g.OwnerID != in.userID {
-			var current bool
-			if err := tx.QueryRowContext(ctx,
-				`SELECT allow_role_subscription_management FROM servers WHERE id = $1`,
-				in.serverID,
-			).Scan(&current); err != nil {
-				return fmt.Errorf("read allow_role_subscription_management: %w", err)
-			}
-			if *in.req.AllowRoleSubscriptionManagement != current {
-				return errOwnerOnlySetting
-			}
-		}
-		if in.req.AllowAfterburner != nil && g.OwnerID != in.userID {
-			var current bool
-			if err := tx.QueryRowContext(ctx,
-				`SELECT allow_afterburner FROM servers WHERE id = $1`,
-				in.serverID,
-			).Scan(&current); err != nil {
-				return fmt.Errorf("read allow_afterburner: %w", err)
-			}
-			if *in.req.AllowAfterburner != current {
-				return errOwnerOnlySetting
-			}
+		if err := checkOwnerOnlySettingsTx(ctx, tx, in.serverID, in.userID, g.OwnerID, in.req); err != nil {
+			return err
 		}
 		var e *stepup.Error
 		outcome, e = mfaenforce.Require(ctx, tx, g, mfaenforce.Confirm{
@@ -195,10 +174,8 @@ func (h *Handler) updateServerGated(
 		if err != nil {
 			return fmt.Errorf("update server: %w", err)
 		}
-		if in.req.AllowAfterburner != nil && !*in.req.AllowAfterburner {
-			if err := disableAfterburnerPoolsTx(ctx, tx, in.serverID); err != nil {
-				return err
-			}
+		if err := maybeDisableAfterburnerPoolsTx(ctx, tx, in.serverID, in.req.AllowAfterburner); err != nil {
+			return err
 		}
 		if err := h.syncDirectorySearch(ctx, tx, in.serverID, result.server.Name, in.allowServerTag); err != nil {
 			return err
@@ -219,6 +196,33 @@ func (h *Handler) updateServerGated(
 	}
 	mfaenforce.Settle(ctx, h.log, outcome, budget, store, grace, in.userID)
 	return result, nil
+}
+
+func checkOwnerOnlySettingsTx(
+	ctx context.Context, tx *sql.Tx, serverID, userID, ownerID string, req UpdateServerRequest,
+) error {
+	if ownerID == userID || (req.AllowRoleSubscriptionManagement == nil && req.AllowAfterburner == nil) {
+		return nil
+	}
+	var curRoleSub, curAllowAB bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT allow_role_subscription_management, allow_afterburner FROM servers WHERE id = $1`,
+		serverID,
+	).Scan(&curRoleSub, &curAllowAB); err != nil {
+		return fmt.Errorf("read owner-only server settings: %w", err)
+	}
+	if (req.AllowRoleSubscriptionManagement != nil && *req.AllowRoleSubscriptionManagement != curRoleSub) ||
+		(req.AllowAfterburner != nil && *req.AllowAfterburner != curAllowAB) {
+		return errOwnerOnlySetting
+	}
+	return nil
+}
+
+func maybeDisableAfterburnerPoolsTx(ctx context.Context, tx *sql.Tx, serverID string, allowAfterburner *bool) error {
+	if allowAfterburner == nil || *allowAfterburner {
+		return nil
+	}
+	return disableAfterburnerPoolsTx(ctx, tx, serverID)
 }
 
 func disableAfterburnerPoolsTx(ctx context.Context, tx *sql.Tx, serverID string) error {

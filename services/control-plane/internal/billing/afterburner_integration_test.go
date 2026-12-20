@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stripe/stripe-go/v87"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
@@ -731,4 +733,228 @@ func TestAfterburner_WebhookIdempotencyAndStatusTransitions(t *testing.T) {
 	require.Equal(t, http.StatusOK, deliverAfterburnerWebhook(t, env, "evt_ab_no_si", "checkout.session.completed", map[string]any{
 		"id": "cs_no_si", "mode": "setup", "metadata": map[string]any{metadataKeyKind: kindAfterburner, metadataKeyEnv: env.Svc.Environment},
 	}).Code)
+}
+
+type failingAfterburnerNotifier struct{}
+
+func (failingAfterburnerNotifier) NotifyAfterburnerPoolUpdated(context.Context, uuid.UUID, uuid.UUID, string) bool {
+	return false
+}
+
+func TestAfterburner_UnitHelpersAndStateTransitions(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	poolID := uuid.New()
+	pledgeID := uuid.New()
+
+	// unlockAfterburnerPool(nil) and notifyAfterburnerPoolUpdated nil / false branches.
+	unlockAfterburnerPool(nil, uuid.Nil)
+	env.Svc.Afterburner = nil
+	env.Svc.notifyAfterburnerPoolUpdated(t.Context(), uuid.New(), poolID, afterburnerStatePledging)
+	env.Svc.Afterburner = failingAfterburnerNotifier{}
+	env.Svc.notifyAfterburnerPoolUpdated(t.Context(), uuid.New(), poolID, afterburnerStatePledging)
+
+	// validateAfterburnerSetupSession table test.
+	validMD := map[string]string{
+		metadataKeyKind:                kindAfterburner,
+		metadataKeyEnv:                 env.Svc.Environment,
+		metadataKeyAfterburnerPoolID:   poolID.String(),
+		metadataKeyAfterburnerPledgeID: pledgeID.String(),
+	}
+	cases := []struct {
+		name string
+		sess *stripe.CheckoutSession
+		want bool
+	}{
+		{"nil", nil, false},
+		{"wrong_kind", &stripe.CheckoutSession{Metadata: map[string]string{metadataKeyKind: "personal"}}, false},
+		{"nil_si", &stripe.CheckoutSession{Metadata: validMD}, false},
+		{"si_not_succeeded", &stripe.CheckoutSession{Metadata: validMD, SetupIntent: &stripe.SetupIntent{Status: stripe.SetupIntentStatusRequiresPaymentMethod}}, false},
+		{"bad_pool", &stripe.CheckoutSession{
+			Metadata:    map[string]string{metadataKeyKind: kindAfterburner, metadataKeyEnv: env.Svc.Environment, metadataKeyAfterburnerPoolID: "bad"},
+			SetupIntent: &stripe.SetupIntent{ID: "seti_1", Status: stripe.SetupIntentStatusSucceeded, PaymentMethod: &stripe.PaymentMethod{ID: "pm_1"}},
+		}, false},
+		{"bad_pledge", &stripe.CheckoutSession{
+			Metadata:    map[string]string{metadataKeyKind: kindAfterburner, metadataKeyEnv: env.Svc.Environment, metadataKeyAfterburnerPoolID: poolID.String(), metadataKeyAfterburnerPledgeID: "bad"},
+			SetupIntent: &stripe.SetupIntent{ID: "seti_1", Status: stripe.SetupIntentStatusSucceeded, PaymentMethod: &stripe.PaymentMethod{ID: "pm_1"}},
+		}, false},
+		{"valid", &stripe.CheckoutSession{
+			Metadata:    validMD,
+			SetupIntent: &stripe.SetupIntent{ID: "seti_1", Status: stripe.SetupIntentStatusSucceeded, PaymentMethod: &stripe.PaymentMethod{ID: "pm_1"}},
+		}, true},
+	}
+	for _, tc := range cases {
+		_, _, _, _, ok := env.Svc.validateAfterburnerSetupSession(tc.sess)
+		assert.Equal(t, tc.want, ok, tc.name)
+	}
+
+	// afterburnerPledgeStateFromStripe table test.
+	stateCases := []struct {
+		status stripe.SubscriptionStatus
+		capEnd bool
+		want   string
+	}{
+		{stripe.SubscriptionStatusActive, false, afterburnerPledgeActive},
+		{stripe.SubscriptionStatusTrialing, true, afterburnerPledgeCanceling},
+		{stripe.SubscriptionStatusPastDue, false, afterburnerPledgePaymentFailed},
+		{stripe.SubscriptionStatusUnpaid, false, afterburnerPledgePaymentFailed},
+		{stripe.SubscriptionStatusIncomplete, false, afterburnerPledgePaymentFailed},
+		{stripe.SubscriptionStatusCanceled, false, afterburnerPledgeCanceled},
+		{stripe.SubscriptionStatusIncompleteExpired, false, afterburnerPledgeCanceled},
+		{stripe.SubscriptionStatusPaused, false, afterburnerPledgeActive},
+	}
+	for _, sc := range stateCases {
+		assert.Equal(t, sc.want, afterburnerPledgeStateFromStripe(&stripe.Subscription{Status: sc.status, CancelAtPeriodEnd: sc.capEnd}))
+	}
+
+	// applyAfterburnerSetupTx error/unactionable paths + canceled pool transition.
+	ownerID := dbtest.CreateUser(t, env.DB)
+	m1 := dbtest.CreateUser(t, env.DB)
+	srvID := createServerAndMember(t, env, ownerID, false)
+	_, err := env.DB.Exec(`UPDATE servers SET allow_afterburner = TRUE WHERE id = $1`, srvID)
+	require.NoError(t, err)
+	_, err = env.DB.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member')`, srvID, m1)
+	require.NoError(t, err)
+
+	tx, err := env.DB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	_, _, _, err = env.Svc.applyAfterburnerSetupTx(t.Context(), tx, uuid.New(), uuid.New(), "cs_1", "seti_1", "pm_1")
+	require.ErrorIs(t, err, ErrUnactionable)
+	_ = tx.Rollback()
+
+	_, err = env.DB.Exec(`INSERT INTO afterburner_pools (id, server_id, target_tier, target_net_cents, min_pledge_net_cents, state) VALUES ($1, $2, 'mach2', 1499, 500, 'canceled')`, poolID, srvID)
+	require.NoError(t, err)
+	tx, err = env.DB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	_, _, _, err = env.Svc.applyAfterburnerSetupTx(t.Context(), tx, poolID, uuid.New(), "cs_1", "seti_1", "pm_1")
+	require.ErrorIs(t, err, ErrUnactionable)
+	_ = tx.Rollback()
+
+	_, err = env.DB.Exec(`INSERT INTO afterburner_pledges (id, pool_id, user_id, pledge_net_cents, charge_gross_cents, state, stripe_checkout_session_id) VALUES ($1, $2, $3, 500, 546, 'setup_pending', 'cs_real')`, pledgeID, poolID, m1)
+	require.NoError(t, err)
+	tx, err = env.DB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	_, _, _, err = env.Svc.applyAfterburnerSetupTx(t.Context(), tx, poolID, pledgeID, "cs_other", "seti_1", "pm_1")
+	require.ErrorIs(t, err, ErrUnactionable)
+	_ = tx.Rollback()
+
+	tx, err = env.DB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	_, _, _, err = env.Svc.applyAfterburnerSetupTx(t.Context(), tx, poolID, pledgeID, "cs_real", "seti_1", "pm_1")
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	var st string
+	require.NoError(t, env.DB.QueryRow(`SELECT state FROM afterburner_pledges WHERE id = $1`, pledgeID).Scan(&st))
+	assert.Equal(t, afterburnerPledgeCanceled, st)
+
+	// writeAfterburnerSubscription preserves local canceling state, then invoice.paid / invoice.payment_failed webhooks route cleanly.
+	cus := env.Fake.nextID("cus")
+	env.Fake.seedCustomer(cus)
+	sub := env.Fake.seedSubscription("sub_ab_wh_1", cus, "mach2", "month", time.Now().Add(30*24*time.Hour).Unix())
+	sub.Metadata = map[string]string{
+		metadataKeyKind:                kindAfterburner,
+		metadataKeyEnv:                 env.Svc.Environment,
+		metadataKeyAfterburnerPoolID:   poolID.String(),
+		metadataKeyAfterburnerPledgeID: pledgeID.String(),
+	}
+	_, err = env.DB.Exec(`UPDATE afterburner_pledges SET state = 'canceling', cancel_at_period_end = TRUE, stripe_subscription_id = $2 WHERE id = $1`, pledgeID, sub.ID)
+	require.NoError(t, err)
+	_, err = env.Svc.writeAfterburnerSubscription(t.Context(), nil, &stripe.Subscription{
+		ID: sub.ID, Status: stripe.SubscriptionStatusActive, CancelAtPeriodEnd: false, Metadata: sub.Metadata,
+	}, "evt_ab_keep_canceling", "customer.subscription.updated")
+	require.NoError(t, err)
+	var capEnd bool
+	require.NoError(t, env.DB.QueryRow(`SELECT state, cancel_at_period_end FROM afterburner_pledges WHERE id = $1`, pledgeID).Scan(&st, &capEnd))
+	assert.Equal(t, afterburnerPledgeCanceling, st)
+	assert.True(t, capEnd)
+
+	// Deliver invoice.paid and invoice.payment_failed through the real webhook endpoint.
+	_, err = env.DB.Exec(`UPDATE afterburner_pledges SET state = 'active', cancel_at_period_end = FALSE WHERE id = $1`, pledgeID)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, deliverAfterburnerWebhook(t, env, "evt_ab_inv_paid", "invoice.paid", map[string]any{
+		"id": "in_ab_1",
+		"parent": map[string]any{
+			"type": "subscription_details",
+			"subscription_details": map[string]any{
+				"subscription": sub.ID,
+				"metadata":     sub.Metadata,
+			},
+		},
+	}).Code)
+	sub.Status = string(stripe.SubscriptionStatusPastDue)
+	require.Equal(t, http.StatusOK, deliverAfterburnerWebhook(t, env, "evt_ab_inv_fail", "invoice.payment_failed", map[string]any{
+		"id": "in_ab_2",
+		"parent": map[string]any{
+			"type": "subscription_details",
+			"subscription_details": map[string]any{
+				"subscription": sub.ID,
+				"metadata":     sub.Metadata,
+			},
+		},
+	}).Code)
+	require.NoError(t, env.DB.QueryRow(`SELECT state FROM afterburner_pledges WHERE id = $1`, pledgeID).Scan(&st))
+	assert.Equal(t, afterburnerPledgePaymentFailed, st)
+}
+
+func TestAfterburner_HandlerErrorAndPurchaseOffPaths(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	ownerID := dbtest.CreateUser(t, env.DB)
+	memberID := dbtest.CreateUser(t, env.DB)
+	srvID := createServerAndMember(t, env, ownerID, false)
+	_, err := env.DB.Exec(`UPDATE servers SET allow_afterburner = TRUE WHERE id = $1`, srvID)
+	require.NoError(t, err)
+	_, err = env.DB.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member')`, srvID, memberID)
+	require.NoError(t, err)
+
+	// Invalid server UUID on all 5 handlers.
+	assert.Equal(t, http.StatusBadRequest, env.callAfterburner(t, http.MethodGet, "/servers/not-a-uuid/afterburner", ownerID, "not-a-uuid", "", nil, env.Svc.AfterburnerStatus).Code)
+	assert.Equal(t, http.StatusBadRequest, env.callAfterburner(t, http.MethodPost, "/servers/not-a-uuid/afterburner/pools", ownerID, "not-a-uuid", "", map[string]any{"target_tier": "mach2"}, env.Svc.CreateAfterburnerPool).Code)
+	assert.Equal(t, http.StatusBadRequest, env.callAfterburner(t, http.MethodDelete, "/servers/not-a-uuid/afterburner/pools/"+uuid.NewString(), ownerID, "not-a-uuid", uuid.NewString(), nil, env.Svc.CancelAfterburnerPool).Code)
+	assert.Equal(t, http.StatusBadRequest, env.callAfterburner(t, http.MethodPost, "/servers/not-a-uuid/afterburner/pools/"+uuid.NewString()+"/pledges", memberID, "not-a-uuid", uuid.NewString(), map[string]any{"pledge_net_cents": 500}, env.Svc.CreateAfterburnerPledge).Code)
+	assert.Equal(t, http.StatusBadRequest, env.callAfterburner(t, http.MethodDelete, "/servers/not-a-uuid/afterburner/pools/"+uuid.NewString()+"/pledges/me", memberID, "not-a-uuid", uuid.NewString(), nil, env.Svc.WithdrawAfterburnerPledge).Code)
+
+	// MFACode > 256 -> 400.
+	longMFA := strings.Repeat("a", 257)
+	assert.Equal(t, http.StatusBadRequest, env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools", ownerID, srvID.String(), "", map[string]any{"target_tier": "mach2", "mfa_code": longMFA}, env.Svc.CreateAfterburnerPool).Code)
+	assert.Equal(t, http.StatusBadRequest, env.callAfterburner(t, http.MethodDelete, "/servers/"+srvID.String()+"/afterburner/pools/"+uuid.NewString(), ownerID, srvID.String(), uuid.NewString(), map[string]any{"mfa_code": longMFA}, env.Svc.CancelAfterburnerPool).Code)
+
+	// PurchaseModeOff -> 503 purchase_unavailable.
+	env.Svc.Billing.PurchaseMode = config.BillingPurchaseModeOff
+	wOffPool := env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools", ownerID, srvID.String(), "", map[string]any{"target_tier": "mach2"}, env.Svc.CreateAfterburnerPool)
+	assert.Equal(t, http.StatusServiceUnavailable, wOffPool.Code)
+	assert.Contains(t, wOffPool.Body.String(), checkoutErrPurchase)
+	wOffPledge := env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools/"+uuid.NewString()+"/pledges", memberID, srvID.String(), uuid.NewString(), map[string]any{"pledge_net_cents": 500}, env.Svc.CreateAfterburnerPledge)
+	assert.Equal(t, http.StatusServiceUnavailable, wOffPledge.Code)
+	assert.Contains(t, wOffPledge.Body.String(), checkoutErrPurchase)
+	env.Svc.Billing.PurchaseMode = config.BillingPurchaseModeOn
+
+	// Create pool, then test ensureCustomer failure (503 + expirePendingPledge) and live-customer refuseSessionFor (503).
+	wPool := env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools", ownerID, srvID.String(), "", map[string]any{"target_tier": "mach2"}, env.Svc.CreateAfterburnerPool)
+	require.Equal(t, http.StatusCreated, wPool.Code)
+	var poolResp map[string]any
+	require.NoError(t, json.Unmarshal(wPool.Body.Bytes(), &poolResp))
+	poolIDStr := requireStringField(t, poolResp, "pool_id")
+
+	env.Fake.failOn("POST", "/v1/customers", http.StatusInternalServerError, `{"error":{"type":"api_error","message":"cus_boom"}}`)
+	assert.Equal(t, http.StatusServiceUnavailable, env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools/"+poolIDStr+"/pledges", memberID, srvID.String(), poolIDStr, map[string]any{"pledge_net_cents": 500}, env.Svc.CreateAfterburnerPledge).Code)
+	env.Fake.mu.Lock()
+	delete(env.Fake.failures, "POST /v1/customers")
+	env.Fake.mu.Unlock()
+
+	cus := env.Fake.nextID("cus")
+	env.Fake.seedCustomer(cus)
+	_, err = env.DB.Exec(`INSERT INTO stripe_customers (user_id, stripe_customer_id) VALUES ($1, $2)`, memberID, cus)
+	require.NoError(t, err)
+	env.Fake.refuseSessionFor(cus)
+	assert.Equal(t, http.StatusServiceUnavailable, env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools/"+poolIDStr+"/pledges", memberID, srvID.String(), poolIDStr, map[string]any{"pledge_net_cents": 500}, env.Svc.CreateAfterburnerPledge).Code)
+
+	// Active pool with dissolve_at_cycle_end = TRUE refuses new pledges (409 pool_not_pledgeable).
+	_, err = env.DB.Exec(`UPDATE afterburner_pools SET state = 'active', dissolve_at_cycle_end = TRUE WHERE id = $1`, poolIDStr)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusConflict, env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools/"+poolIDStr+"/pledges", memberID, srvID.String(), poolIDStr, map[string]any{"pledge_net_cents": 500}, env.Svc.CreateAfterburnerPledge).Code)
+
+	// Canceled pool -> CancelAfterburnerPool returns 404; canceled pledge -> WithdrawAfterburnerPledge returns 404.
+	_, err = env.DB.Exec(`UPDATE afterburner_pools SET state = 'canceled' WHERE id = $1`, poolIDStr)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNotFound, env.callAfterburner(t, http.MethodDelete, "/servers/"+srvID.String()+"/afterburner/pools/"+poolIDStr, ownerID, srvID.String(), poolIDStr, nil, env.Svc.CancelAfterburnerPool).Code)
+	assert.Equal(t, http.StatusNotFound, env.callAfterburner(t, http.MethodDelete, "/servers/"+srvID.String()+"/afterburner/pools/"+poolIDStr+"/pledges/me", memberID, srvID.String(), poolIDStr, nil, env.Svc.WithdrawAfterburnerPledge).Code)
 }
