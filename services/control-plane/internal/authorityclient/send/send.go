@@ -3,8 +3,10 @@
 // post-quantum group, a walk over the configured nodes that follows the
 // leader, and the contract's size caps on every body.
 //
-// It sends the bytes it is given and signs nothing. It imports nothing that
-// can sign, so a retry can only resend bytes that were already stored. It
+// It sends the bytes it is given and signs no authorization. It imports
+// nothing under authorityclient/sign, so a retry can only resend bytes that
+// were already stored; the only signature it makes is its own TLS client
+// certificate, minted by New. It
 // starts no goroutine of its own and polls nothing: every connection is made
 // by a caller's request.
 package send
@@ -59,8 +61,21 @@ const (
 	dialTimeout      = 2 * time.Second
 	handshakeTimeout = 5 * time.Second // the authority's own handshake bound
 	idleTimeout      = 30 * time.Second
+	// attemptTimeout bounds one request to one node, above the authority's
+	// 8-second transaction deadline. A node that accepts a connection and
+	// then never answers costs one attempt, not the caller's whole deadline.
+	attemptTimeout   = 10 * time.Second
 	mainSlots        = 8
 	registrationSlot = 2
+)
+
+const (
+	// MaxNodes is how many authority URLs a Client takes.
+	MaxNodes = 3
+	// WalkTimeout is the longest one call's walk takes when every node uses
+	// its whole attempt. A caller deadline shorter than this can end the walk
+	// at a node that never answers, before it reaches a healthy one.
+	WalkTimeout = MaxNodes * attemptTimeout
 )
 
 // The body caps, all the contract's. RequestCap is a `submit`'s cap, the
@@ -68,10 +83,27 @@ const (
 // holds the largest answer either Endpoint gives. signerCap holds the largest
 // `signer`: its trust field at CapTrust bytes, base64-encoded, plus CapAnchors
 // for the other fields, which together encode in well under 1 KiB.
+//
+// DeviceRequestCap is the device endpoint's smaller body cap: the authority
+// answers a larger `device-submit` with 413, which no retry can change, so
+// the client refuses one before it is stored or sent. The contract exports
+// no constant for it; a test pins it to the authority's own value.
 const (
-	RequestCap  = ac.CapSubmit
-	ResponseCap = ac.CapBundle
+	RequestCap       = ac.CapSubmit
+	DeviceRequestCap = 16 << 10
+	ResponseCap      = ac.CapBundle
 )
+
+// RequestCapFor is the largest body ep accepts, or 0 for an unknown endpoint.
+func RequestCapFor(ep Endpoint) int {
+	switch ep {
+	case EndpointTransactions:
+		return RequestCap
+	case EndpointDeviceTransactions:
+		return DeviceRequestCap
+	}
+	return 0
+}
 
 var signerCap = base64.StdEncoding.EncodedLen(ac.CapTrust) + ac.CapAnchors
 
@@ -85,6 +117,10 @@ var (
 	ErrNotLeader = errors.New("send: the node is not the leader")
 	// ErrNoAuthority is a call that tried every node once and none answered.
 	ErrNoAuthority = errors.New("send: no authority node answered")
+	// ErrCertificate is a peer certificate that did not verify. The x509
+	// error's own text, which carries names from the presented certificate,
+	// is dropped.
+	ErrCertificate = errors.New("send: the authority certificate did not verify")
 
 	errEndpoint = errors.New("send: unknown endpoint")
 	errLane     = errors.New("send: unknown lane")
@@ -94,6 +130,8 @@ var (
 type lane struct {
 	client *http.Client
 	slots  chan struct{}
+	// attempt bounds one request to one node; attemptTimeout outside tests.
+	attempt time.Duration
 }
 
 // Client is the transport. It is safe for concurrent use.
@@ -109,8 +147,8 @@ type Client struct {
 // cpTLSKey with the ClientAuth EKU, and the authority must present a leaf
 // whose key is one of authorityPoints. New opens no connection.
 func New(urls []string, cpTLSKey *ecdsa.PrivateKey, authorityPoints [][]byte) (*Client, error) {
-	if len(urls) == 0 {
-		return nil, errors.New("send: no authority URL")
+	if len(urls) == 0 || len(urls) > MaxNodes {
+		return nil, fmt.Errorf("send: need 1 to %d authority URLs", MaxNodes)
 	}
 	cert, err := tlspin.Mint(cpTLSKey, x509.ExtKeyUsageClientAuth)
 	if err != nil {
@@ -133,18 +171,21 @@ func newLane(tc *tls.Config, slots int) *lane {
 		DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
 		TLSClientConfig:     tc.Clone(),
 		TLSHandshakeTimeout: handshakeTimeout,
-		TLSNextProto:        map[string]func(string, *tls.Conn) http.RoundTripper{},
-		ForceAttemptHTTP2:   false,
-		DisableCompression:  true,
-		MaxConnsPerHost:     slots,
-		MaxIdleConnsPerHost: slots,
-		IdleConnTimeout:     idleTimeout,
+		// ResponseHeaderTimeout backs up once's per-attempt deadline.
+		ResponseHeaderTimeout: attemptTimeout,
+		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
+		ForceAttemptHTTP2:     false,
+		DisableCompression:    true,
+		MaxConnsPerHost:       slots,
+		MaxIdleConnsPerHost:   slots,
+		IdleConnTimeout:       idleTimeout,
 	}
 	return &lane{
 		client: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
-		slots: make(chan struct{}, slots),
+		slots:   make(chan struct{}, slots),
+		attempt: attemptTimeout,
 	}
 }
 
@@ -166,7 +207,7 @@ func (c *Client) Post(ctx context.Context, ln Lane, ep Endpoint, body []byte) (s
 	if ep != EndpointTransactions && ep != EndpointDeviceTransactions {
 		return 0, nil, errEndpoint
 	}
-	if len(body) > RequestCap {
+	if len(body) > RequestCapFor(ep) {
 		return 0, nil, ErrRequestTooLarge
 	}
 	var l *lane
@@ -222,7 +263,10 @@ func (c *Client) Signer(ctx context.Context) (ac.Signer, error) {
 // walk holds one of l's slots and tries each node at most once, starting at
 // the cached leader. It moves on after a node that could not be reached or
 // that answered 503 not_leader, and returns the first other answer with its
-// node's index. A cancelled ctx or an oversize answer ends the walk.
+// node's index. A cancelled ctx or an oversize answer ends the walk. A node
+// that timed out or dropped the connection may still have committed the
+// request; the next node is sent the same stored bytes under the same request
+// id, so it answers not_leader or with the committed outcome.
 func (c *Client) walk(ctx context.Context, l *lane, limit int, newReq func(base string) (*http.Request, error)) (idx, status int, body []byte, err error) {
 	release, err := l.acquire(ctx)
 	if err != nil {
@@ -233,9 +277,11 @@ func (c *Client) walk(ctx context.Context, l *lane, limit int, newReq func(base 
 	var last error
 	for i := range c.urls {
 		idx = (start + i) % len(c.urls)
-		status, body, err = l.once(newReq, c.urls[idx], limit)
+		status, body, err = l.once(ctx, newReq, c.urls[idx], limit)
 		switch {
-		case ctx.Err() != nil:
+		case err != nil && ctx.Err() != nil:
+			// The caller gave up. An answer already read in full is still
+			// returned: only a failed attempt is blamed on the cancel.
 			return 0, 0, nil, ctx.Err()
 		case errors.Is(err, ErrResponseTooLarge):
 			return 0, 0, nil, fmt.Errorf("authority URL %d: %w", idx+1, err)
@@ -250,13 +296,17 @@ func (c *Client) walk(ctx context.Context, l *lane, limit int, newReq func(base 
 	return 0, 0, nil, fmt.Errorf("%w: %w", ErrNoAuthority, last)
 }
 
-// once is one request to one node, its answer read up to limit.
-func (l *lane) once(newReq func(base string) (*http.Request, error), base string, limit int) (int, []byte, error) {
+// once is one request to one node, its answer read up to limit, within
+// attemptTimeout. An attempt that runs out of time while ctx is still live is
+// an error like an unreachable node, so walk moves on to the next one.
+func (l *lane) once(ctx context.Context, newReq func(base string) (*http.Request, error), base string, limit int) (int, []byte, error) {
 	req, err := newReq(base)
 	if err != nil {
 		return 0, nil, errors.New("send: the request could not be built")
 	}
-	resp, err := l.client.Do(req)
+	actx, cancel := context.WithTimeout(ctx, l.attempt)
+	defer cancel()
+	resp, err := l.client.Do(req.WithContext(actx))
 	if err != nil {
 		return 0, nil, quiet(err)
 	}
@@ -289,9 +339,44 @@ func quiet(err error) error {
 	if errors.As(err, &ue) {
 		err = ue.Err
 	}
+	if certificateError(err) {
+		return certError{cause: err}
+	}
+	// A DNS error's text names the looked-up host and the resolver.
+	var de *net.DNSError
+	if errors.As(err, &de) {
+		return dnsError{cause: err}
+	}
 	var oe *net.OpError
 	if errors.As(err, &oe) && oe.Err != nil {
 		return fmt.Errorf("%s: %w", oe.Op, oe.Err)
 	}
 	return err
+}
+
+// certError reads as ErrCertificate and keeps its cause for errors.Is and
+// errors.As, so a caller can still tell why without the peer's text being
+// printed by default.
+type certError struct{ cause error }
+
+func (e certError) Error() string   { return ErrCertificate.Error() }
+func (e certError) Unwrap() []error { return []error{ErrCertificate, e.cause} }
+
+// dnsError reads as a fixed string and keeps its cause for errors.As.
+type dnsError struct{ cause error }
+
+func (e dnsError) Error() string { return "send: the authority name did not resolve" }
+func (e dnsError) Unwrap() error { return e.cause }
+
+// certificateError reports a verification failure whose text the peer chose:
+// x509's errors name the presented certificate's subjects and SANs. tlspin's
+// Reason values are fixed strings and pass through.
+func certificateError(err error) bool {
+	var (
+		ve *tls.CertificateVerificationError
+		he x509.HostnameError
+		ue x509.UnknownAuthorityError
+		ie x509.CertificateInvalidError
+	)
+	return errors.As(err, &ve) || errors.As(err, &he) || errors.As(err, &ue) || errors.As(err, &ie)
 }
