@@ -958,3 +958,158 @@ func TestAfterburner_HandlerErrorAndPurchaseOffPaths(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, env.callAfterburner(t, http.MethodDelete, "/servers/"+srvID.String()+"/afterburner/pools/"+poolIDStr, ownerID, srvID.String(), poolIDStr, nil, env.Svc.CancelAfterburnerPool).Code)
 	assert.Equal(t, http.StatusNotFound, env.callAfterburner(t, http.MethodDelete, "/servers/"+srvID.String()+"/afterburner/pools/"+poolIDStr+"/pledges/me", memberID, srvID.String(), poolIDStr, nil, env.Svc.WithdrawAfterburnerPledge).Code)
 }
+
+func TestAfterburner_SonarCoverageBranches(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	ownerID := dbtest.CreateUser(t, env.DB)
+	memberID := dbtest.CreateUser(t, env.DB)
+	outsiderID := dbtest.CreateUser(t, env.DB)
+	srvID := createServerAndMember(t, env, ownerID, false)
+	_, err := env.DB.Exec(`UPDATE servers SET allow_afterburner = TRUE WHERE id = $1`, srvID)
+	require.NoError(t, err)
+	_, err = env.DB.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member')`, srvID, memberID)
+	require.NoError(t, err)
+
+	// 1. webhook.go ignored branches.
+	assert.Equal(t, http.StatusOK, deliverAfterburnerWebhook(t, env, "evt_ab_sub_mode", "checkout.session.completed", map[string]any{
+		"id": "cs_sub_mode", "mode": "subscription", "metadata": map[string]any{metadataKeyKind: kindAfterburner},
+	}).Code)
+	assert.Equal(t, http.StatusOK, deliverAfterburnerWebhook(t, env, "evt_ab_personal_setup", "checkout.session.completed", map[string]any{
+		"id": "cs_pers", "mode": "setup", "metadata": map[string]any{metadataKeyKind: "personal"},
+	}).Code)
+	assert.Equal(t, http.StatusOK, deliverAfterburnerWebhook(t, env, "evt_ab_inv_noparent", "invoice.paid", map[string]any{"id": "in_np"}).Code)
+	assert.Equal(t, http.StatusOK, deliverAfterburnerWebhook(t, env, "evt_ab_inv_quote", "invoice.paid", map[string]any{
+		"id": "in_qt", "parent": map[string]any{"type": "quote_details"},
+	}).Code)
+
+	// 2. reconcileAfterburnerSetupCompleted retrieve 500 + invalid metadata.
+	env.Fake.failOn("GET", "/v1/checkout/sessions/cs_500", http.StatusInternalServerError, `{"error":{"type":"api_error","message":"boom"}}`)
+	assert.Equal(t, http.StatusInternalServerError, deliverAfterburnerWebhook(t, env, "evt_ab_cs500", "checkout.session.completed", map[string]any{
+		"id": "cs_500", "mode": "setup", "metadata": map[string]any{metadataKeyKind: kindAfterburner},
+	}).Code)
+	env.Fake.mu.Lock()
+	delete(env.Fake.failures, "GET /v1/checkout/sessions/cs_500")
+	env.Fake.mu.Unlock()
+
+	env.Fake.mu.Lock()
+	env.Fake.sessions = append(env.Fake.sessions, &fakeSession{
+		ID: "cs_wrong_env", Object: "checkout.session", Mode: "setup", Status: "open",
+		Metadata: map[string]string{metadataKeyKind: kindAfterburner, metadataKeyEnv: "wrong_env"},
+	})
+	env.Fake.mu.Unlock()
+	assert.Equal(t, http.StatusOK, deliverAfterburnerWebhook(t, env, "evt_ab_wrong_env", "checkout.session.completed", map[string]any{
+		"id": "cs_wrong_env", "mode": "setup", "metadata": map[string]any{metadataKeyKind: kindAfterburner},
+	}).Code)
+
+	// 3. writeAfterburnerSubscription invalid metadata, missing row, and LatestInvoice.
+	_, err = env.Svc.writeAfterburnerSubscription(t.Context(), nil, &stripe.Subscription{
+		ID: "sub_bad_pool", Metadata: map[string]string{metadataKeyEnv: env.Svc.Environment, metadataKeyAfterburnerPoolID: "bad"},
+	}, "evt_bad_p", "customer.subscription.updated")
+	require.ErrorIs(t, err, ErrUnactionable)
+	_, err = env.Svc.writeAfterburnerSubscription(t.Context(), nil, &stripe.Subscription{
+		ID: "sub_bad_pledge", Metadata: map[string]string{metadataKeyEnv: env.Svc.Environment, metadataKeyAfterburnerPoolID: uuid.NewString(), metadataKeyAfterburnerPledgeID: "bad"},
+	}, "evt_bad_pl", "customer.subscription.updated")
+	require.ErrorIs(t, err, ErrUnactionable)
+	_, err = env.Svc.writeAfterburnerSubscription(t.Context(), nil, &stripe.Subscription{
+		ID: "sub_not_found", Metadata: map[string]string{metadataKeyEnv: env.Svc.Environment, metadataKeyAfterburnerPoolID: uuid.NewString(), metadataKeyAfterburnerPledgeID: uuid.NewString()},
+	}, "evt_nf", "customer.subscription.updated")
+	require.ErrorIs(t, err, ErrUnactionable)
+
+	poolID := uuid.New()
+	pledgeID := uuid.New()
+	now := time.Now().UTC()
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_pools (id, server_id, target_tier, target_net_cents, min_pledge_net_cents, state, current_cycle_start, current_cycle_end, dissolve_reason)
+		VALUES ($1, $2, 'mach2', 1499, 500, 'active', $3, $4, 'admin_canceled')
+	`, poolID, srvID, now, now.Add(30*24*time.Hour))
+	require.NoError(t, err)
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_pledges (id, pool_id, user_id, pledge_net_cents, charge_gross_cents, state, stripe_subscription_id)
+		VALUES ($1, $2, $3, 500, 546, 'active', 'sub_inv_cov')
+	`, pledgeID, poolID, memberID)
+	require.NoError(t, err)
+
+	_, err = env.Svc.writeAfterburnerSubscription(t.Context(), nil, &stripe.Subscription{
+		ID: "sub_inv_cov", Status: stripe.SubscriptionStatusActive,
+		LatestInvoice: &stripe.Invoice{ID: "in_latest_cov"},
+		Metadata: map[string]string{
+			metadataKeyEnv:                 env.Svc.Environment,
+			metadataKeyAfterburnerPoolID:   poolID.String(),
+			metadataKeyAfterburnerPledgeID: pledgeID.String(),
+		},
+	}, "evt_inv_cov", "customer.subscription.updated")
+	require.NoError(t, err)
+	var latestInv string
+	require.NoError(t, env.DB.QueryRow(`SELECT stripe_latest_invoice_id FROM afterburner_pledges WHERE id = $1`, pledgeID).Scan(&latestInv))
+	assert.Equal(t, "in_latest_cov", latestInv)
+
+	// 4. AfterburnerStatus includes current_cycle_start, current_cycle_end, and dissolve_reason.
+	wStat := env.callAfterburner(t, http.MethodGet, "/servers/"+srvID.String()+"/afterburner", ownerID, srvID.String(), "", nil, env.Svc.AfterburnerStatus)
+	require.Equal(t, http.StatusOK, wStat.Code)
+	assert.Contains(t, wStat.Body.String(), `"current_cycle_start"`)
+	assert.Contains(t, wStat.Body.String(), `"current_cycle_end"`)
+	assert.Contains(t, wStat.Body.String(), `"dissolve_reason":"admin_canceled"`)
+
+	// 5. Direct tx auth/insert guards: canInitiateAfterburnerTx, canCancelAfterburnerTx, insertAfterburnerPoolTx.
+	tx, err := env.DB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	require.ErrorIs(t, env.Svc.canInitiateAfterburnerTx(t.Context(), tx, srvID, outsiderID, ownerID.String()), errServerBillingForbidden)
+	require.ErrorIs(t, env.Svc.canInitiateAfterburnerTx(t.Context(), tx, srvID, memberID, ownerID.String()), errServerBillingForbidden)
+	require.ErrorIs(t, env.Svc.canCancelAfterburnerTx(t.Context(), tx, srvID, outsiderID, ownerID.String()), errServerBillingForbidden)
+	require.ErrorIs(t, env.Svc.canCancelAfterburnerTx(t.Context(), tx, srvID, memberID, ownerID.String()), errServerBillingForbidden)
+	origRBAC := env.Svc.RBAC
+	env.Svc.RBAC = nil
+	require.ErrorIs(t, env.Svc.canInitiateAfterburnerTx(t.Context(), tx, srvID, memberID, ownerID.String()), errServerBillingForbidden)
+	require.ErrorIs(t, env.Svc.canCancelAfterburnerTx(t.Context(), tx, srvID, memberID, ownerID.String()), errServerBillingForbidden)
+	env.Svc.RBAC = origRBAC
+
+	_, err = tx.Exec(`UPDATE servers SET allow_afterburner = FALSE WHERE id = $1`, srvID)
+	require.NoError(t, err)
+	require.ErrorIs(t, env.Svc.canInitiateAfterburnerTx(t.Context(), tx, srvID, ownerID, ownerID.String()), errAfterburnerDisabled)
+	require.ErrorIs(t, env.Svc.canCancelAfterburnerTx(t.Context(), tx, srvID, memberID, ownerID.String()), errServerBillingForbidden)
+
+	_ = tx.Rollback()
+
+	_, stCode, _, err := env.Svc.insertAfterburnerPoolTx(t.Context(), createPoolParams{serverUUID: uuid.New(), userUUID: ownerID, tier: "mach2"})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusForbidden, stCode)
+	_, err = env.DB.Exec(`UPDATE servers SET allow_afterburner = FALSE WHERE id = $1`, srvID)
+	require.NoError(t, err)
+	_, stCode, errCode, err := env.Svc.insertAfterburnerPoolTx(t.Context(), createPoolParams{serverUUID: srvID, userUUID: ownerID, tier: "mach2"})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusForbidden, stCode)
+	assert.Equal(t, afterburnerErrDisabled, errCode)
+	_, err = env.DB.Exec(`UPDATE servers SET allow_afterburner = TRUE WHERE id = $1`, srvID)
+	require.NoError(t, err)
+
+	// 6. CancelAfterburnerPool malformed JSON body -> 400.
+	wBad := httptest.NewRecorder()
+	cBad, _ := gin.CreateTestContext(wBad)
+	reqBad := httptest.NewRequest(http.MethodDelete, "/servers/"+srvID.String()+"/afterburner/pools/"+poolID.String(), strings.NewReader("{bad"))
+	reqBad.Header.Set("Content-Type", "application/json")
+	cBad.Request = reqBad
+	cBad.Set("user_id", ownerID.String())
+	cBad.Params = gin.Params{{Key: "id", Value: srvID.String()}, {Key: "pool_id", Value: poolID.String()}}
+	env.Svc.CancelAfterburnerPool(cBad)
+	assert.Equal(t, http.StatusBadRequest, wBad.Code)
+
+	// 7. Mid-request user erasure in createAfterburnerSetupSession -> expireUnheldSession + 503.
+	_, err = env.DB.Exec(`UPDATE afterburner_pools SET state = 'canceled' WHERE id = $1`, poolID)
+	require.NoError(t, err)
+	wP := env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools", ownerID, srvID.String(), "", map[string]any{"target_tier": "mach2"}, env.Svc.CreateAfterburnerPool)
+	require.Equal(t, http.StatusCreated, wP.Code)
+	var pResp map[string]any
+	require.NoError(t, json.Unmarshal(wP.Body.Bytes(), &pResp))
+	pledgingPoolID := requireStringField(t, pResp, "pool_id")
+
+	erasedMember := dbtest.CreateUser(t, env.DB)
+	_, err = env.DB.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member')`, srvID, erasedMember)
+	require.NoError(t, err)
+	env.Fake.setOnSessionCreate(func() {
+		_, _ = env.DB.Exec(`DELETE FROM users WHERE id = $1`, erasedMember)
+	})
+	wErased := env.callAfterburner(t, http.MethodPost, "/servers/"+srvID.String()+"/afterburner/pools/"+pledgingPoolID+"/pledges", erasedMember, srvID.String(), pledgingPoolID, map[string]any{"pledge_net_cents": 500}, env.Svc.CreateAfterburnerPledge)
+	env.Fake.setOnSessionCreate(nil)
+	assert.Equal(t, http.StatusServiceUnavailable, wErased.Code)
+}
