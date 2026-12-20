@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -145,7 +146,7 @@ func (s *Service) processAfterburnerOutboxRow(ctx context.Context, row afterburn
 		if s.Log != nil {
 			s.Log.Warn("billing: unknown afterburner outbox action", "action", row.action)
 		}
-		return s.completeAfterburnerOutboxRow(ctx, row.id)
+		return s.completeAfterburnerOutboxRow(ctx, row.id) == nil
 	}
 	if err == nil {
 		return true
@@ -157,14 +158,14 @@ func (s *Service) processAfterburnerOutboxRow(ctx context.Context, row afterburn
 	return false
 }
 
-func (s *Service) completeAfterburnerOutboxRow(ctx context.Context, rowID uuid.UUID) bool {
+func (s *Service) completeAfterburnerOutboxRow(ctx context.Context, rowID uuid.UUID) error {
 	if _, err := s.DB.ExecContext(ctx, completeAfterburnerOutboxSQL, rowID); err != nil {
 		if s.Log != nil {
 			s.Log.Warn("billing: complete afterburner outbox row failed", logKeyErrorClass, errorClass(err))
 		}
-		return false
+		return err
 	}
-	return true
+	return nil
 }
 
 func (s *Service) recordAfterburnerOutboxFailure(ctx context.Context, row afterburnerOutboxRow, err error) {
@@ -282,6 +283,13 @@ func (s *Service) buildAfterburnerSubParams(row afterburnerOutboxRow, info after
 	params.SetIdempotencyKey(row.idempotencyKey)
 
 	if info.poolState == afterburnerStateActive && info.pledgeState == afterburnerPledgeQueuedNextCycle {
+		if strings.HasPrefix(row.idempotencyKey, "ab:rollover_sub:") {
+			params.PaymentBehavior = stripe.String("error_if_incomplete")
+			if info.cycleEnd.Valid && info.cycleEnd.Time.After(s.now()) {
+				params.BillingCycleAnchor = stripe.Int64(info.cycleEnd.Time.Unix())
+			}
+			return params
+		}
 		params.PaymentBehavior = stripe.String("default_incomplete")
 		if info.cycleEnd.Valid && info.cycleEnd.Time.After(s.now()) {
 			params.TrialEnd = stripe.Int64(info.cycleEnd.Time.Unix())
@@ -301,7 +309,12 @@ func (s *Service) processAfterburnerCreateSub(ctx context.Context, row afterburn
 		return err
 	}
 	if !found || shouldSkipAfterburnerCreateSub(info) || !info.customerID.Valid || !info.pmID.Valid {
-		_ = s.completeAfterburnerOutboxRow(ctx, row.id)
+		if err := s.completeAfterburnerOutboxRow(ctx, row.id); err != nil {
+			return err
+		}
+		if found && info.poolState == afterburnerStateActivating {
+			return s.reconcileActivatingCohortAfterSkip(ctx, row.poolID, info.serverID)
+		}
 		return nil
 	}
 	prodID, err := s.resolveAfterburnerProductID(ctx, info.targetTier)
@@ -318,12 +331,86 @@ func (s *Service) processAfterburnerCreateSub(ctx context.Context, row afterburn
 	return s.completeAfterburnerCreateSub(ctx, row, info, sub)
 }
 
+func (s *Service) reconcileActivatingCohortAfterSkip(ctx context.Context, poolID, serverID uuid.UUID) error {
+	conn, err := s.lockAfterburnerPool(ctx, poolID)
+	if err != nil {
+		return err
+	}
+	defer unlockAfterburnerPool(conn, poolID)
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var poolState string
+	var targetNet int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT state, target_net_cents FROM afterburner_pools WHERE id = $1 FOR UPDATE
+	`, poolID).Scan(&poolState, &targetNet); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if poolState != afterburnerStateActivating {
+		return nil
+	}
+
+	var remainingNet int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(pledge_net_cents), 0)
+		FROM afterburner_pledges
+		WHERE pool_id = $1 AND state IN ('pledged', 'active')
+	`, poolID).Scan(&remainingNet); err != nil {
+		return err
+	}
+	if remainingNet < targetNet {
+		if err := revertActivatingCohortTx(ctx, tx, poolID); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		s.notifyAfterburnerPoolUpdated(ctx, serverID, poolID, afterburnerStatePledging)
+		return nil
+	}
+
+	promoted, beforeTier, afterTier, err := s.maybePromoteAfterburnerPoolTx(ctx, tx, poolID, afterburnerOutboxCtx{serverID: serverID}, nil)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if promoted {
+		s.notifyAfterburnerTierAndPool(ctx, serverID, poolID, beforeTier, afterTier, afterburnerStateActive)
+	}
+	return nil
+}
+
 func isAfterburnerPaymentFailure(err error) bool {
 	var se *stripe.Error
 	if !errors.As(err, &se) {
 		return false
 	}
-	return se.Type == stripe.ErrorTypeCard || se.Type == stripe.ErrorTypeInvalidRequest || se.HTTPStatusCode == http.StatusPaymentRequired
+	if se.HTTPStatusCode == http.StatusTooManyRequests || se.Code == stripe.ErrorCodeRateLimit {
+		return false
+	}
+	return se.Type == stripe.ErrorTypeCard || se.HTTPStatusCode == http.StatusPaymentRequired
+}
+
+func isAfterburnerSubPaidOrTrialing(sub *stripe.Subscription) bool {
+	if sub == nil {
+		return false
+	}
+	return sub.Status == stripe.SubscriptionStatusActive || sub.Status == stripe.SubscriptionStatusTrialing
+}
+
+func isActivatablePledgeState(poolState, pledgeState string, dissolveAtEnd bool) bool {
+	return (poolState == afterburnerStateActivating && pledgeState == afterburnerPledgePledged) ||
+		(poolState == afterburnerStateActive && !dissolveAtEnd && pledgeState == afterburnerPledgeQueuedNextCycle)
 }
 
 func (s *Service) completeAfterburnerCreateSub(ctx context.Context, row afterburnerOutboxRow, info afterburnerOutboxCtx, sub *stripe.Subscription) error {
@@ -339,10 +426,26 @@ func (s *Service) completeAfterburnerCreateSub(ctx context.Context, row afterbur
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var poolState, pledgeState string
+	var dissolveAtEnd bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT p.state, p.dissolve_at_cycle_end, pl.state
+		FROM afterburner_pools p
+		JOIN afterburner_pledges pl ON pl.pool_id = p.id
+		WHERE p.id = $1 AND pl.id = $2
+		FOR UPDATE OF p, pl
+	`, row.poolID, row.pledgeID).Scan(&poolState, &dissolveAtEnd, &pledgeState); err != nil {
+		return err
+	}
+
 	var latestInv sql.NullString
 	if sub.LatestInvoice != nil && sub.LatestInvoice.ID != "" {
 		latestInv = sql.NullString{String: sub.LatestInvoice.ID, Valid: true}
 	}
+	if !isActivatablePledgeState(poolState, pledgeState, dissolveAtEnd) || !isAfterburnerSubPaidOrTrialing(sub) {
+		return s.handleStaleOrIncompleteCreateSubTx(ctx, tx, row, info, poolState, sub, latestInv)
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE afterburner_pledges
 		SET state = 'active',
@@ -366,6 +469,78 @@ func (s *Service) completeAfterburnerCreateSub(ctx context.Context, row afterbur
 	}
 	if promoted {
 		s.notifyAfterburnerTierAndPool(ctx, info.serverID, row.poolID, beforeTier, afterTier, afterburnerStateActive)
+	}
+	return nil
+}
+
+func (s *Service) handleStaleOrIncompleteCreateSubTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	row afterburnerOutboxRow,
+	info afterburnerOutboxCtx,
+	poolState string,
+	sub *stripe.Subscription,
+	latestInv sql.NullString,
+) error {
+	paidOrTrialing := isAfterburnerSubPaidOrTrialing(sub)
+	if !paidOrTrialing {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE afterburner_pledges
+			SET state = 'payment_failed',
+			    stripe_subscription_id = COALESCE(stripe_subscription_id, $2),
+			    stripe_latest_invoice_id = COALESCE(stripe_latest_invoice_id, $3),
+			    updated_at = NOW()
+			WHERE id = $1
+		`, row.pledgeID, sub.ID, latestInv); err != nil {
+			return err
+		}
+	} else if _, err := tx.ExecContext(ctx, `
+		UPDATE afterburner_pledges
+		SET stripe_subscription_id = COALESCE(stripe_subscription_id, $2),
+		    stripe_latest_invoice_id = COALESCE(stripe_latest_invoice_id, $3),
+		    updated_at = NOW()
+		WHERE id = $1
+	`, row.pledgeID, sub.ID, latestInv); err != nil {
+		return err
+	}
+
+	action := afterburnerOutboxCancelSubNow
+	if paidOrTrialing && (latestInv.Valid || sub.Status == stripe.SubscriptionStatusActive) {
+		action = afterburnerOutboxRefundAndCancel
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO afterburner_stripe_outbox (pool_id, pledge_id, action, idempotency_key)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (idempotency_key) DO NOTHING
+	`, row.poolID, row.pledgeID, action, "ab:inflight_rev:"+row.poolID.String()+":"+row.pledgeID.String()+":"+sub.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, completeAfterburnerOutboxSQL, row.id); err != nil {
+		return err
+	}
+
+	reverted := false
+	if !paidOrTrialing && poolState == afterburnerStateActivating {
+		var remainingNet int64
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(SUM(pledge_net_cents), 0)
+			FROM afterburner_pledges
+			WHERE pool_id = $1 AND state IN ('pledged', 'active')
+		`, row.poolID).Scan(&remainingNet); err != nil {
+			return err
+		}
+		if remainingNet < info.targetNetCents {
+			if err := revertActivatingCohortTx(ctx, tx, row.poolID); err != nil {
+				return err
+			}
+			reverted = true
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if reverted {
+		s.notifyAfterburnerPoolUpdated(ctx, info.serverID, row.poolID, afterburnerStatePledging)
 	}
 	return nil
 }
@@ -527,7 +702,10 @@ func revertActivatingCohortTx(ctx context.Context, tx *sql.Tx, poolID uuid.UUID)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE afterburner_stripe_outbox
-		SET completed_at = NOW(), leased_until = NULL, updated_at = NOW()
+		SET completed_at = NOW(),
+		    leased_until = NULL,
+		    idempotency_key = LEFT(idempotency_key || ':rev:' || id::text, 128),
+		    updated_at = NOW()
 		WHERE pool_id = $1 AND action = 'create_sub' AND completed_at IS NULL
 	`, poolID); err != nil {
 		return err
@@ -546,8 +724,7 @@ func (s *Service) processAfterburnerCancelSubNow(ctx context.Context, row afterb
 		return err
 	}
 	if !found || !info.subID.Valid || info.subID.String == "" {
-		_ = s.completeAfterburnerOutboxRow(ctx, row.id)
-		return nil
+		return s.completeAfterburnerOutboxRow(ctx, row.id)
 	}
 	if err := s.cancelStripeSubNow(ctx, info.subID.String, "ab:cancel_now:"+row.idempotencyKey); err != nil {
 		return err
@@ -557,8 +734,7 @@ func (s *Service) processAfterburnerCancelSubNow(ctx context.Context, row afterb
 	`, row.pledgeID); err != nil {
 		return err
 	}
-	_ = s.completeAfterburnerOutboxRow(ctx, row.id)
-	return nil
+	return s.completeAfterburnerOutboxRow(ctx, row.id)
 }
 
 func (s *Service) processAfterburnerCancelSubAtEnd(ctx context.Context, row afterburnerOutboxRow) error {
@@ -567,8 +743,7 @@ func (s *Service) processAfterburnerCancelSubAtEnd(ctx context.Context, row afte
 		return err
 	}
 	if !found || !info.subID.Valid || info.subID.String == "" {
-		_ = s.completeAfterburnerOutboxRow(ctx, row.id)
-		return nil
+		return s.completeAfterburnerOutboxRow(ctx, row.id)
 	}
 	params := &stripe.SubscriptionUpdateParams{CancelAtPeriodEnd: stripe.Bool(true)}
 	params.SetIdempotencyKey("ab:cancel_end:" + row.idempotencyKey)
@@ -576,8 +751,7 @@ func (s *Service) processAfterburnerCancelSubAtEnd(ctx context.Context, row afte
 	if err != nil && !isSubscriptionAlreadyEndedOrMissing(ctx, s.Stripe, info.subID.String, err) {
 		return withStage("cancel_afterburner_sub_at_end", err)
 	}
-	_ = s.completeAfterburnerOutboxRow(ctx, row.id)
-	return nil
+	return s.completeAfterburnerOutboxRow(ctx, row.id)
 }
 
 func (s *Service) processAfterburnerRefundAndCancel(ctx context.Context, row afterburnerOutboxRow) error {
@@ -586,8 +760,7 @@ func (s *Service) processAfterburnerRefundAndCancel(ctx context.Context, row aft
 		return err
 	}
 	if !found {
-		_ = s.completeAfterburnerOutboxRow(ctx, row.id)
-		return nil
+		return s.completeAfterburnerOutboxRow(ctx, row.id)
 	}
 	if info.latestInvID.Valid && info.latestInvID.String != "" {
 		if err := s.refundInvoicePayment(ctx, info.latestInvID.String, "ab:refund:"+row.idempotencyKey); err != nil {
@@ -604,8 +777,7 @@ func (s *Service) processAfterburnerRefundAndCancel(ctx context.Context, row aft
 	`, row.pledgeID); err != nil {
 		return err
 	}
-	_ = s.completeAfterburnerOutboxRow(ctx, row.id)
-	return nil
+	return s.completeAfterburnerOutboxRow(ctx, row.id)
 }
 
 func (s *Service) refundInvoicePayment(ctx context.Context, invoiceID, idempotencyKey string) error {
@@ -757,6 +929,12 @@ func (s *Service) evaluateSingleAfterburnerCycle(ctx context.Context, poolID uui
 		return false, err
 	}
 
+	now := s.now().UTC()
+	due := (dissolveAtEnd && !cycleEnd.Time.After(now)) || !cycleEnd.Time.After(now.Add(-6*time.Hour))
+	if !due {
+		return false, nil
+	}
+
 	var renewingNet int64
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COALESCE(SUM(pledge_net_cents), 0)
@@ -848,15 +1026,31 @@ func (s *Service) advancePoolCycleTx(ctx context.Context, tx *sql.Tx, serverID, 
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO afterburner_stripe_outbox (pool_id, pledge_id, action, idempotency_key)
+		SELECT pool_id, id, 'cancel_sub_now', 'ab:rollover_fail_cancel:' || pool_id::text || ':' || id::text
+		FROM afterburner_pledges
+		WHERE pool_id = $1 AND state = 'payment_failed' AND stripe_subscription_id IS NOT NULL
+		ON CONFLICT (idempotency_key) DO NOTHING
+	`, poolID); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE afterburner_pledges
 		SET state = 'canceled', updated_at = NOW()
-		WHERE pool_id = $1 AND (state = 'canceling' OR (state = 'active' AND cancel_at_period_end = TRUE))
+		WHERE pool_id = $1 AND (state = 'canceling' OR state = 'payment_failed' OR (state = 'active' AND cancel_at_period_end = TRUE))
+	`, poolID); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE afterburner_stripe_outbox
+		SET completed_at = NOW(), leased_until = NULL, updated_at = NOW()
+		WHERE pool_id = $1 AND action = 'create_sub' AND completed_at IS NULL
 	`, poolID); err != nil {
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO afterburner_stripe_outbox (pool_id, pledge_id, action, idempotency_key)
-		SELECT pool_id, id, 'create_sub', 'ab:create_sub:' || pool_id::text || ':' || id::text
+		SELECT pool_id, id, 'create_sub', 'ab:rollover_sub:' || pool_id::text || ':' || id::text
 		FROM afterburner_pledges
 		WHERE pool_id = $1 AND state = 'queued_next_cycle' AND stripe_subscription_id IS NULL
 		ON CONFLICT (idempotency_key) DO NOTHING
