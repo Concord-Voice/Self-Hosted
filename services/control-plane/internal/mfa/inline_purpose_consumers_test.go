@@ -333,7 +333,7 @@ func TestInlinePurpose_ProductionVerifierCallerCensus(t *testing.T) {
 		"ownership/handlers.go:verifyMFA:VerifyCode":                                  {owners: []string{"verifyMFA"}},
 		"rbac/role_gates.go:requireRoleGate:Require":                                  {owners: []string{"CreateRole", "UpdateRole", "DeleteRole", "UpsertChannelOverride", "UpsertCategoryOverride"}},
 		"members/moderation_gate.go:requireModerationGate:Require":                    {owners: []string{"RemoveMember", "BanMember"}},
-		"servers/dangerous_gates.go:updateServerGated:Require":                        {owners: []string{"updateServerGated"}},
+		"servers/dangerous_gates.go:applyServerUpdateTx:Require":                      {owners: []string{"updateServerGated"}},
 		"servers/dangerous_gates.go:gateServerDeleteTx:Require":                       {owners: []string{"DeleteServer"}},
 		"servers/mfa_enforcement.go:confirmMFAEnforcementRequest:ConfirmTx":           {owners: []string{"PutMFAEnforcement"}},
 		"channels/dangerous_gates.go:requireChannelGate:Require":                      {owners: []string{"DeleteChannel", "UpdateExpiration"}},
