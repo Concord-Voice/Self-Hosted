@@ -202,13 +202,15 @@ type fakeDiscountSource struct {
 }
 
 type fakeSession struct {
-	ID        string            `json:"id"`
-	Object    string            `json:"object"`
-	Customer  string            `json:"customer"`
-	Status    string            `json:"status"`
-	URL       string            `json:"url"`
-	ExpiresAt int64             `json:"expires_at,omitempty"`
-	Metadata  map[string]string `json:"metadata,omitempty"`
+	ID          string            `json:"id"`
+	Object      string            `json:"object"`
+	Customer    string            `json:"customer"`
+	Mode        string            `json:"mode,omitempty"`
+	Status      string            `json:"status"`
+	URL         string            `json:"url"`
+	ExpiresAt   int64             `json:"expires_at,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+	SetupIntent any               `json:"setup_intent,omitempty"`
 }
 
 type fakePortalSession struct {
@@ -319,6 +321,7 @@ func (f *fakeStripe) handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/customers/{id}", f.deleteCustomer)
 	mux.HandleFunc("GET /v1/customers/{id}", f.retrieveCustomer)
 	mux.HandleFunc("GET /v1/checkout/sessions", f.listSessions)
+	mux.HandleFunc("GET /v1/checkout/sessions/{id}", f.retrieveSession)
 	mux.HandleFunc("POST /v1/checkout/sessions/{id}/expire", f.expireSession)
 	mux.HandleFunc("POST /v1/billing_portal/sessions", f.createPortalSession)
 	mux.HandleFunc("POST /v1/customers", f.createCustomer)
@@ -517,14 +520,37 @@ func (f *fakeStripe) seedCatalog() seededCatalog {
 			LookupKeyWingMach2Yearly:        f.seedPrice("price_WM2Y", LookupKeyWingMach2Yearly, PlanWingMach2, "prod_W", 32978, "year"),
 			LookupKeyWingMach3Monthly:       f.seedPrice("price_WM3M", LookupKeyWingMach3Monthly, PlanWingMach3, "prod_W", 4998, "month"),
 			LookupKeyWingMach3Yearly:        f.seedPrice("price_WM3Y", LookupKeyWingMach3Yearly, PlanWingMach3, "prod_W", 54978, "year"),
+			LookupKeySquadron4Mach1Monthly:  f.seedPrice("price_Q4M1M", LookupKeySquadron4Mach1Monthly, PlanSquadron4Mach1, "prod_Q4", 3299, "month"),
+			LookupKeySquadron4Mach1Yearly:   f.seedPrice("price_Q4M1Y", LookupKeySquadron4Mach1Yearly, PlanSquadron4Mach1, "prod_Q4", 36289, "year"),
+			LookupKeySquadron4Mach2Monthly:  f.seedPrice("price_Q4M2M", LookupKeySquadron4Mach2Monthly, PlanSquadron4Mach2, "prod_Q4", 4299, "month"),
+			LookupKeySquadron4Mach2Yearly:   f.seedPrice("price_Q4M2Y", LookupKeySquadron4Mach2Yearly, PlanSquadron4Mach2, "prod_Q4", 47289, "year"),
+			LookupKeySquadron4Mach3Monthly:  f.seedPrice("price_Q4M3M", LookupKeySquadron4Mach3Monthly, PlanSquadron4Mach3, "prod_Q4", 6299, "month"),
+			LookupKeySquadron4Mach3Yearly:   f.seedPrice("price_Q4M3Y", LookupKeySquadron4Mach3Yearly, PlanSquadron4Mach3, "prod_Q4", 69289, "year"),
+			LookupKeySquadron8Mach1Monthly:  f.seedPrice("price_Q8M1M", LookupKeySquadron8Mach1Monthly, PlanSquadron8Mach1, "prod_Q8", 6299, "month"),
+			LookupKeySquadron8Mach1Yearly:   f.seedPrice("price_Q8M1Y", LookupKeySquadron8Mach1Yearly, PlanSquadron8Mach1, "prod_Q8", 69289, "year"),
+			LookupKeySquadron8Mach2Monthly:  f.seedPrice("price_Q8M2M", LookupKeySquadron8Mach2Monthly, PlanSquadron8Mach2, "prod_Q8", 7299, "month"),
+			LookupKeySquadron8Mach2Yearly:   f.seedPrice("price_Q8M2Y", LookupKeySquadron8Mach2Yearly, PlanSquadron8Mach2, "prod_Q8", 80289, "year"),
+			LookupKeySquadron8Mach3Monthly:  f.seedPrice("price_Q8M3M", LookupKeySquadron8Mach3Monthly, PlanSquadron8Mach3, "prod_Q8", 9299, "month"),
+			LookupKeySquadron8Mach3Yearly:   f.seedPrice("price_Q8M3Y", LookupKeySquadron8Mach3Yearly, PlanSquadron8Mach3, "prod_Q8", 102289, "year"),
+			LookupKeySquadron12Mach1Monthly: f.seedPrice("price_Q12M1M", LookupKeySquadron12Mach1Monthly, PlanSquadron12Mach1, "prod_Q12", 9499, "month"),
+			LookupKeySquadron12Mach1Yearly:  f.seedPrice("price_Q12M1Y", LookupKeySquadron12Mach1Yearly, PlanSquadron12Mach1, "prod_Q12", 104489, "year"),
+			LookupKeySquadron12Mach2Monthly: f.seedPrice("price_Q12M2M", LookupKeySquadron12Mach2Monthly, PlanSquadron12Mach2, "prod_Q12", 10499, "month"),
+			LookupKeySquadron12Mach2Yearly:  f.seedPrice("price_Q12M2Y", LookupKeySquadron12Mach2Yearly, PlanSquadron12Mach2, "prod_Q12", 115489, "year"),
+			LookupKeySquadron12Mach3Monthly: f.seedPrice("price_Q12M3M", LookupKeySquadron12Mach3Monthly, PlanSquadron12Mach3, "prod_Q12", 12499, "month"),
+			LookupKeySquadron12Mach3Yearly:  f.seedPrice("price_Q12M3Y", LookupKeySquadron12Mach3Yearly, PlanSquadron12Mach3, "prod_Q12", 137489, "year"),
 		},
 		coupon: f.seedCoupon(),
 		portal: f.seedPortal("bpc_concord", map[string]string{PortalMetadataKey: PortalMetadataVersion}),
 	}
 	f.seedProduct("prod_H", ProductHypersonic)
+	f.seedProduct("prod_Q4", ProductSquadron4)
+	f.seedProduct("prod_Q8", ProductSquadron8)
+	f.seedProduct("prod_Q12", ProductSquadron12)
 	f.seedProduct("prod_M1", PlanMach1)
 	f.seedProduct("prod_M2", PlanMach2)
 	f.seedProduct("prod_M3", PlanMach3)
+	f.seedProduct("prod_AB2", ProductAfterburnerMach2)
+	f.seedProduct("prod_AB3", ProductAfterburnerMach3)
 	return s
 }
 

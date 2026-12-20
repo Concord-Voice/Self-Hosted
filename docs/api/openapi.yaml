@@ -5521,6 +5521,7 @@ paths:
                     - mfaEnforcedDangerousActions
                     - serverTagsSupported
                     - vanityInvitesSupported
+                    - airspaceSupported
                     properties:
                       voiceTiersSupported:
                         type: boolean
@@ -5586,6 +5587,12 @@ paths:
                         description: >-
                           Whether this server supports Mach 2+ custom vanity invite links. Always true
                           on this build and never omitted.
+                      airspaceSupported:
+                        type: boolean
+                        description: >-
+                          Whether the Airspace public server directory (GET /api/v1/directory/servers)
+                          is reachable on this build. Always true and never omitted; clients treat a
+                          missing key as an older server and hide Airspace.
                       activityHistorySupported:
                         type: boolean
                         description: >-
@@ -8710,6 +8717,15 @@ paths:
                         - wing_mach1
                         - wing_mach2
                         - wing_mach3
+                        - squadron4_mach1
+                        - squadron4_mach2
+                        - squadron4_mach3
+                        - squadron8_mach1
+                        - squadron8_mach2
+                        - squadron8_mach3
+                        - squadron12_mach1
+                        - squadron12_mach2
+                        - squadron12_mach3
         '429':
           $ref: '#/components/responses/RateLimited'
         '503':
@@ -15119,6 +15135,8 @@ paths:
                   - servers.directory_update
                   - servers.directory_delete
                   - servers.directory_rotate_invite
+                  - servers.afterburner_pool_create
+                  - servers.afterburner_pool_cancel
       responses:
         '200':
           description: WebAuthn assertion options (CredentialAssertion)
@@ -15900,8 +15918,10 @@ paths:
       - Servers
       summary: Update a server
       description: >-
-        Update server settings (`name`, `icon_url`, `banner_url`, `allow_embedded_content`, and
-        `server_tag`). Requires the Manage Server permission (`PermManageServer`).
+        Update server settings (`name`, `icon_url`, `banner_url`, `allow_embedded_content`,
+        `server_tag`, `allow_role_subscription_management`, and `allow_afterburner`). Requires
+        the Manage Server permission (`PermManageServer`); changing
+        `allow_role_subscription_management` or `allow_afterburner` is owner-only.
 
         Rate limit: 10 requests per minute.
 
@@ -15960,9 +15980,9 @@ paths:
             still allowed on a downgraded server.
 
 
-            The same status also refuses changing `allow_role_subscription_management` when the
-            caller is not the server owner (`code: "owner_only_setting"`). Re-sending the already-stored
-            boolean value is allowed.
+            The same status also refuses changing `allow_role_subscription_management` or
+            `allow_afterburner` when the caller is not the server owner
+            (`code: "owner_only_setting"`). Re-sending the already-stored boolean value is allowed.
           content:
             application/json:
               schema:
@@ -16164,10 +16184,11 @@ paths:
       description: 'Returns the authenticated user''s live subscription status
         (tier / status / source / expiry) for the Settings subscription page (#1304).
         The entitlement set (`GET /entitlements`) carries only the resolved tier;
-        this read adds the grant''s status, source (`code` | `stripe` | `seat`), and optional
-        period end. Server-authoritative from the JWT user_id
-        — never client-supplied. `seat`, `invites`, and `boost_slot` describe the
-        caller''s Wing seat and bundled server-boost slot; they carry user and server ids only.
+        this read adds the grant''s status, source (`code` | `stripe` | `seat` | `grace`),
+        and optional period end. Server-authoritative from the JWT user_id
+        — never client-supplied. `seat`, `seats`, `invites`, `grace`, and `boost_slot`
+        describe the caller''s Wing/Squadron seat roster, invites, post-Squadron conversion
+        grace, and bundled server-boost slot; they carry user and server ids only.
 
 
         When the user has no live subscription row the free-default shape is returned
@@ -16453,6 +16474,7 @@ paths:
                 - server_id
                 - tier
                 - allow_role_subscription_management
+                - allow_afterburner
                 - can_setup_subscription
                 properties:
                   server_id:
@@ -16462,6 +16484,8 @@ paths:
                     type: string
                     enum: [groundspeed, mach1, mach2, mach3, selfhost]
                   allow_role_subscription_management:
+                    type: boolean
+                  allow_afterburner:
                     type: boolean
                   can_setup_subscription:
                     type: boolean
@@ -16748,16 +16772,265 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /servers/{id}/afterburner:
+    get:
+      tags:
+      - Servers
+      summary: Get server Afterburner pool status
+      description: >-
+        Returns whether Afterburner is enabled on the server, whether the caller may initiate a
+        pool, current tier targets, the open pool summary (zero contributor PII), and the
+        caller's own open pledge if any. Available to any server member. Rate limited to 30
+        requests per minute per user.
+      operationId: getAfterburnerStatus
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Afterburner status and optional open pool
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - server_id
+                - allow_afterburner
+                - can_initiate
+                - founders_pricing
+                - min_pledge_net_cents
+                - tiers
+                properties:
+                  server_id:
+                    type: string
+                    format: uuid
+                  allow_afterburner:
+                    type: boolean
+                  can_initiate:
+                    type: boolean
+                  founders_pricing:
+                    type: boolean
+                  min_pledge_net_cents:
+                    type: integer
+                    format: int64
+                  tiers:
+                    type: object
+                  pool:
+                    type: object
+                    nullable: true
+                  my_pledge:
+                    type: object
+                    nullable: true
+        '400':
+          description: Invalid server ID (`invalid_server_id`)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not a server member (`insufficient_permissions`)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Internal error (`internal`)
+  /servers/{id}/afterburner/pools:
+    post:
+      tags:
+      - Servers
+      summary: Create an Afterburner crowd-funded boost pool
+      description: >-
+        Creates a new Afterburner pool targeting `mach2` or `mach3`. Requires `allow_afterburner`
+        enabled on the server and owner or `initiate_afterburner_boost` permission with inline MFA
+        when enforced. Refuses if the server already has a live boost (`409 active_subscription_exists`)
+        or an open pool (`409 afterburner_pool_exists`). Rate limited to 5 requests per 10 minutes.
+      operationId: createAfterburnerPool
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - target_tier
+              properties:
+                target_tier:
+                  type: string
+                  enum: [mach2, mach3]
+                mfa_code:
+                  type: string
+                  maxLength: 256
+      responses:
+        '201':
+          description: Pool created in `pledging` state
+        '400':
+          description: Invalid request (`invalid_request`, `invalid_server_id`)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Afterburner disabled (`afterburner_disabled`), forbidden (`insufficient_permissions`), or MFA required/enrollment required (`mfa_required`, `mfa_enrollment_required`)
+        '409':
+          description: Live boost (`active_subscription_exists`) or open pool (`afterburner_pool_exists`) already exists
+        '413':
+          description: Request body too large (`payload_too_large`)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Internal error (`internal`)
+        '503':
+          description: Billing unavailable (`billing_unavailable`, `purchase_unavailable`, `step_up_budget_unavailable`, `lock_conflict`)
+  /servers/{id}/afterburner/pools/{pool_id}:
+    delete:
+      tags:
+      - Servers
+      summary: Cancel or schedule dissolution of an Afterburner pool
+      description: >-
+        Cancels a `pledging` pool immediately or schedules an `activating`/`active` pool to
+        dissolve at cycle end. Requires server owner or `initiate_afterburner_boost` (while
+        `allow_afterburner` is enabled) with inline MFA when enforced. Rate limited to 5 requests
+        per 10 minutes.
+      operationId: cancelAfterburnerPool
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      - name: pool_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mfa_code:
+                  type: string
+                  maxLength: 256
+      responses:
+        '204':
+          description: Pool canceled or marked for cycle-end dissolution
+        '400':
+          description: Invalid request or IDs (`invalid_request`, `invalid_server_id`, `invalid_pool_id`)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden (`insufficient_permissions`, `mfa_required`, `mfa_enrollment_required`)
+        '404':
+          description: Pool not found (`afterburner_pool_not_found`)
+        '413':
+          description: Request body too large (`payload_too_large`)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Internal error (`internal`)
+        '503':
+          description: Billing unavailable (`billing_unavailable`, `step_up_budget_unavailable`, `lock_conflict`)
+  /servers/{id}/afterburner/pools/{pool_id}/pledges:
+    post:
+      tags:
+      - Servers
+      summary: Pledge toward an Afterburner pool (Stripe Setup Checkout)
+      description: >-
+        Reserves a contributor pledge and returns a Stripe Checkout `mode=setup` URL. Nobody is
+        charged until cumulative pledged net cents reach the pool target. Mid-cycle pledges on an
+        `active` pool queue for the next billing cycle. Rate limited to 10 requests per 10 minutes.
+      operationId: createAfterburnerPledge
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      - name: pool_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - pledge_net_cents
+              properties:
+                pledge_net_cents:
+                  type: integer
+                  format: int64
+      responses:
+        '201':
+          description: Pledge reserved and Checkout setup URL created
+        '400':
+          description: Invalid pledge amount or request (`invalid_request`, `invalid_pledge_amount`, `invalid_server_id`, `invalid_pool_id`)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not a server member (`insufficient_permissions`)
+        '404':
+          description: Pool not found (`afterburner_pool_not_found`)
+        '409':
+          description: Pool not pledgeable (`pool_not_pledgeable`) or caller already pledged (`already_pledged`)
+        '413':
+          description: Request body too large (`payload_too_large`)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Internal error (`internal`)
+        '503':
+          description: Billing unavailable (`billing_unavailable`, `purchase_unavailable`)
+  /servers/{id}/afterburner/pools/{pool_id}/pledges/me:
+    delete:
+      tags:
+      - Servers
+      summary: Withdraw caller's pledge from an Afterburner pool
+      description: >-
+        Cancels a `setup_pending`, `pledged`, or `queued_next_cycle` pledge immediately, or marks
+        an `active` pledge `canceling` (queued for `cancel_at_period_end` via the Stripe outbox).
+        Rate limited to 10 requests per 10 minutes.
+      operationId: withdrawAfterburnerPledge
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      - name: pool_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Pledge withdrawn or scheduled for period-end cancellation
+        '400':
+          description: Invalid IDs (`invalid_server_id`, `invalid_pool_id`)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not a server member (`insufficient_permissions`)
+        '404':
+          description: Pledge not found (`pledge_not_found`)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Internal error (`internal`)
+        '503':
+          description: Billing unavailable (`billing_unavailable`)
   /billing/plans:
     get:
       tags:
       - Platform
       summary: List the sellable subscription plans
-      description: 'Returns the sixteen sellable personal and bundled plans
-        (Supersonic, Wing, Hypersonic, and Wing+Mach, monthly and yearly) with
-        their Stripe prices, and whether the caller may buy one now. Registered
-        only when Stripe keys are configured on a non-self-hosted instance;
-        otherwise the route does not exist (404). Pending users (email not yet
+      description: 'Returns the thirty-four sellable personal, bundled, and group
+        plan prices (Supersonic, Wing, Hypersonic, Wing+Mach, and Squadron-4/-8/-12,
+        monthly and yearly) with their Stripe prices, and whether the caller may buy
+        one now. Registered only when Stripe keys are configured on a non-self-hosted
+        instance; otherwise the route does not exist (404). Pending users (email not yet
         verified) may call it.
 
 
@@ -16770,7 +17043,7 @@ paths:
 
 
         The catalog is read from Stripe and cached for 60 seconds. It is never
-        partial: if any of the sixteen prices is missing, archived or does not match,
+        partial: if any of the thirty-four prices is missing, archived or does not match,
         the answer is 503 `catalog_unavailable`. The response is `Cache-Control: no-store`.
 
 
@@ -16820,6 +17093,15 @@ paths:
                             - wing_mach1
                             - wing_mach2
                             - wing_mach3
+                            - squadron4_mach1
+                            - squadron4_mach2
+                            - squadron4_mach3
+                            - squadron8_mach1
+                            - squadron8_mach2
+                            - squadron8_mach3
+                            - squadron12_mach1
+                            - squadron12_mach2
+                            - squadron12_mach3
                         interval:
                           type: string
                           enum: [month, year]
@@ -16836,7 +17118,7 @@ paths:
                           description: Founders price per interval in cents, rounded down. Present only while founders pricing is active.
                         seat_capacity:
                           type: integer
-                          description: Total included account seats for seat-bearing plans (1 for Wing/Wing+Mach)
+                          description: Total included account seats for seat-bearing plans (1 for Wing/Wing+Mach, 3 for Squadron-4, 7 for Squadron-8, 11 for Squadron-12)
                         included_mach_tier:
                           type: string
                           enum: [mach1, mach2, mach3]
@@ -16876,10 +17158,12 @@ paths:
         method, a 35-minute expiry, and fixed return URLs. A card is collected
         up front. For the `supersonic` plan, an account with no historical Stripe
         subscription gets a 30-day trial; at its end the chosen plan is charged
-        unless canceled. Wing and bundled plans (`wing`, `hypersonic_mach*`,
-        `wing_mach*`) have 0 trial days and bill immediately. Accounts with an
-        earlier canceled or expired Stripe subscription are charged without another
-        trial. Any open Checkout of the caller is expired first.
+        unless canceled. Wing, bundled, and Squadron plans (`wing`, `hypersonic_mach*`,
+        `wing_mach*`, `squadron*_mach*`) have 0 trial days and bill immediately. Accounts
+        with an earlier canceled or expired Stripe subscription are charged without
+        another trial, except during an active post-Squadron `user_conversion_graces`
+        window on `supersonic`, which grants the remaining whole grace days (1–7).
+        Any open Checkout of the caller is expired first.
 
 
         Rate limit: 5 requests per 10 minutes.
@@ -16898,7 +17182,7 @@ paths:
               properties:
                 plan:
                   type: string
-                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
+                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3, squadron4_mach1, squadron4_mach2, squadron4_mach3, squadron8_mach1, squadron8_mach2, squadron8_mach3, squadron12_mach1, squadron12_mach2, squadron12_mach3]
                 interval:
                   type: string
                   enum: [month, year]
@@ -16938,7 +17222,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: '`manage_existing`: the caller already has a live Stripe subscription; manage it in the Portal. `seat_member`: the caller holds an active Wing seat; they leave the Wing before buying their own plan. `invoice_due`: an ended subscription left an invoice open; the caller pays it before a new subscription starts. The body names the oldest open invoice. `invoice_url` is present only when the hosted invoice URL is https on invoice.stripe.com. Uncollectible invoices do not block.'
+          description: '`manage_existing`: the caller already has a live Stripe subscription; manage it in the Portal. `seat_member`: the caller holds an active Wing or Squadron seat; they leave the seat (or enter `leaving` on Squadron) before buying their own plan. `invoice_due`: an ended subscription left an invoice open; the caller pays it before a new subscription starts. The body names the oldest open invoice. `invoice_url` is present only when the hosted invoice URL is https on invoice.stripe.com. Uncollectible invoices do not block.'
           content:
             application/json:
               schema:
@@ -16990,7 +17274,7 @@ paths:
               properties:
                 plan:
                   type: string
-                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
+                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3, squadron4_mach1, squadron4_mach2, squadron4_mach3, squadron8_mach1, squadron8_mach2, squadron8_mach3, squadron12_mach1, squadron12_mach2, squadron12_mach3]
                 interval:
                   type: string
                   enum: [month, year]
@@ -17057,7 +17341,7 @@ paths:
         '404':
           description: No mapped live subscription
         '409':
-          description: Same price, stale quote, pending cancellation, unmanaged schedule, `pending_plan_change` (withdraw the booked change first), or `payment_pending` (complete the previous invoice first)
+          description: Same price, stale quote, pending cancellation, unmanaged schedule, `seats_exceed_target_capacity` (`active_seats`, `target_capacity`), `pending_plan_change` (withdraw the booked change first), or `payment_pending` (complete the previous invoice first)
         '413':
           description: Request body too large
         '429':
@@ -17082,7 +17366,7 @@ paths:
               properties:
                 plan:
                   type: string
-                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
+                  enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3, squadron4_mach1, squadron4_mach2, squadron4_mach3, squadron8_mach1, squadron8_mach2, squadron8_mach3, squadron12_mach1, squadron12_mach2, squadron12_mach3]
                 interval:
                   type: string
                   enum: [month, year]
@@ -17268,7 +17552,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: '`not_wing_payer`: no live Wing. `seat_occupied`: a seat is open and `replace` is not set. `seat_cooldown` with `available_at`: the 30-day cooldown is running.'
+          description: '`not_wing_payer`: no live Wing or Squadron. `seat_occupied`: seat is open for this invitee or Wing seat is occupied without `replace`. `seat_capacity_full`: Squadron seat capacity reached. `seat_cooldown` with `available_at`: the 30-day Wing cooldown is running.'
           content:
             application/json:
               schema:
@@ -17351,6 +17635,62 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /billing/seats/{seat_id}:
+    delete:
+      tags:
+      - Platform
+      summary: Revoke a seat or withdraw a pending invite by seat ID
+      description: 'Revokes an active or leaving seat, or withdraws a pending
+        invite, owned by the caller''s live Wing or Squadron subscription. For
+        Squadron seats with at least 14 days of tenure, grants the former holder
+        a 7-day Supersonic conversion grace window and emits
+        `subscription_grace_started`. Both sides get `subscription_seat_updated`.
+
+        Registered only when Stripe keys are configured on a non-self-hosted
+        instance; otherwise the route does not exist (404). Requires a verified email.
+        Not gated by `BILLING_PURCHASE_MODE`.
+
+        Rate limit: 10 requests per hour per route.
+        '
+      operationId: revokeBillingSeatById
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: seat_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Seat ended
+        '404':
+          description: '`no_seat`: no matching open seat owned by the caller'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Email not verified
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: '`billing_unavailable`: the database failed; nothing changed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /billing/seat/leave:
     post:
       tags:
@@ -17372,8 +17712,18 @@ paths:
       security:
       - BearerAuth: []
       responses:
+        '200':
+          description: Squadron seat entered the `leaving` state until `current_period_end`
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [seat]
+                properties:
+                  seat:
+                    $ref: '#/components/schemas/SeatDTO'
         '204':
-          description: Left the Wing
+          description: Left the Wing immediately
         '404':
           description: '`no_seat`: the caller holds no active seat'
           content:
@@ -17453,7 +17803,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: '`own_subscription_active` with `current_period_end`: the caller pays for their own plan. `already_seat_member`: the caller already holds a seat. `seat_cooldown` with `available_at`: the payer''s cooldown is running.'
+          description: '`own_subscription_active` with `current_period_end`: the caller pays for their own Stripe plan. `already_seat_member`: the caller already holds a seat. `seat_cooldown` with `available_at`: the Wing payer''s cooldown is running. `squadron_rejoin_cooldown`: 30-day rejoin cooldown on this Squadron. `squadron_join_limit`: max 3 Squadron joins per 30 days. `seat_capacity_full`: Squadron capacity reached.'
           content:
             application/json:
               schema:
@@ -17549,8 +17899,8 @@ paths:
       tags:
       - Platform
       summary: Assign or move the caller's included bundle boost slot to a server
-      description: 'Assigns or moves the authenticated user''s live Hypersonic or
-        Wing+Mach included boost slot to a server they belong to. Requires a verified
+      description: 'Assigns or moves the authenticated user''s live Hypersonic,
+        Wing+Mach, or Squadron included boost slot to a server they belong to. Requires a verified
         email address. Initial assignment is exempt from cooldown; moving from one
         server to another enforces a 72-hour reassignment cooldown. Registered only
         when Stripe keys are configured on a non-self-hosted instance.
@@ -18882,8 +19232,9 @@ paths:
                     description: >-
                       When true, a member with no inline MFA factor (TOTP enabled
                       AND confirmed, or WebAuthn) loses the dangerous permissions
-                      (manage server/roles/channels/crypto-rotation, kick, ban,
-                      manage all messages, manage dev resources) at every
+                      (manage server/roles/channels/channel permissions/crypto-rotation/
+                      subscriptions/afterburner boost initiation, kick, ban, manage all
+                      messages, manage dev resources) at every
                       resolver exit, in `ListServers`, and at the role-assignment
                       pre-check, until they enroll.
         '403':
@@ -23000,7 +23351,10 @@ paths:
         projection on this connection. |
 
         | `server_updated` | `server_id`, `name`, `icon_url`, `banner_url`, `allow_embedded_content`,
-        `allow_role_subscription_management`, `server_tag` | Server modified |
+        `allow_role_subscription_management`, `allow_afterburner`, `server_tag` | Server modified |
+
+        | `afterburner_pool_updated` | `server_id`, `pool_id`, `state` | Sent to clients subscribed to
+        the server when an Afterburner pool is created, activated, updated, or canceled (IDs and state only) |
 
         | `server_tier_changed` | `server_id`, `tier`, `previous_tier` | Sent to clients subscribed to the
         server when its Mach subscription tier changes |
@@ -23052,6 +23406,12 @@ paths:
         | `server_purged` | Legacy manual: `server_id`, `purged_by`, `range`. Expiry: `server_id`, `reason: expiry`, `purged_by: null`, `expires_before` | Server messages were purged. The expiry variant carries no count, range, or channel IDs. |
 
         | `channel_purged` | `channel_id`, `purged_by`, `deleted_count`, `range` | Channel purge event, including scoped invalidations from a server purge. Never uses the expiry variant. |
+
+        | `subscription_seat_invite` | `invite_id`, `expires_at` | New Wing or Squadron seat invite received. |
+
+        | `subscription_seat_updated` | `seat_id`, `state` | Seat state transitioned (`active`, `leaving`, `declined`, `expired`, `revoked`, `left`). |
+
+        | `subscription_grace_started` | `source_plan`, `grace_until` | Post-Squadron 7-day Supersonic conversion grace started. |
 
         | `error` | `message`; optional `code` | Error. A channel or DM send refused by the permanent message-ID quota has `data.code: message_storage_capacity`. |
 
@@ -25734,9 +26094,11 @@ components:
         status:
           type: string
           description: The subscription status. `none` when there is no live row
-            (the free-default shape); otherwise the live DB status.
+            (the free-default shape); `grace` during a post-Squadron conversion
+            grace window; otherwise the live DB status.
           enum:
           - none
+          - grace
           - active
           - trialing
           - past_due
@@ -25748,6 +26110,7 @@ components:
           - code
           - stripe
           - seat
+          - grace
           example: code
         current_period_end:
           type: string
@@ -25778,6 +26141,19 @@ components:
           $ref: '#/components/schemas/SubscriptionCode'
         seat:
           $ref: '#/components/schemas/SubscriptionSeat'
+        seats:
+          type: array
+          description: Multi-seat roster for Squadron/Wing payers and active/leaving members.
+          items:
+            $ref: '#/components/schemas/SubscriptionSeat'
+        grace:
+          type: object
+          properties:
+            source_plan:
+              type: string
+            grace_until:
+              type: string
+              format: date-time
         invites:
           type: array
           description: Open Wing invites the caller may answer. Absent
@@ -25788,8 +26164,8 @@ components:
           $ref: '#/components/schemas/BoostSlot'
     BoostSlot:
       type: object
-      description: The caller's included server boost slot on a Hypersonic or
-        Wing+Mach bundled subscription.
+      description: The caller's included server boost slot on a Hypersonic,
+        Wing+Mach, or Squadron bundled subscription.
       required:
       - slot_id
       - tier
@@ -25834,6 +26210,7 @@ components:
           enum:
           - pending
           - active
+          - leaving
           - expired
         counterpart_user_id:
           type: string
@@ -25843,6 +26220,10 @@ components:
           type: string
           format: date-time
           description: Present while the payer's invite is pending.
+        leaving_at:
+          type: string
+          format: date-time
+          description: Present when a Squadron member entered the `leaving` state.
         next_swap_at:
           type: string
           format: date-time
@@ -25893,6 +26274,7 @@ components:
           enum:
           - pending
           - active
+          - leaving
         payer_user_id:
           type: string
           format: uuid
@@ -25900,6 +26282,9 @@ components:
           type: string
           format: uuid
         invite_expires_at:
+          type: string
+          format: date-time
+        leaving_at:
           type: string
           format: date-time
     SubscriptionStripe:
@@ -25963,7 +26348,7 @@ components:
           description: True while Stripe still links a schedule to the subscription, including after a booked change takes effect. The desktop uses in-app cancellation while true.
         pending_plan:
           type: string
-          enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3]
+          enum: [supersonic, wing, hypersonic_mach1, hypersonic_mach2, hypersonic_mach3, wing_mach1, wing_mach2, wing_mach3, squadron4_mach1, squadron4_mach2, squadron4_mach3, squadron8_mach1, squadron8_mach2, squadron8_mach3, squadron12_mach1, squadron12_mach2, squadron12_mach3]
           description: Booked next-period plan, when present.
         pending_interval:
           type: string
@@ -26446,6 +26831,13 @@ components:
             Optional owner-only toggle controlling whether members with `manage_subscription`
             may set up a server subscription. Non-owners receive `403 owner_only_setting` when
             changing the stored value.
+        allow_afterburner:
+          type: boolean
+          description: >-
+            Optional owner-only toggle controlling whether Afterburner crowd-funded boost pools
+            may be initiated on the server. Non-owners receive `403 owner_only_setting` when
+            changing the stored value. Disabling cancels any `pledging` pool and schedules any
+            `activating` or `active` pool to dissolve at cycle end.
         mfa_code:
           $ref: '#/components/schemas/DangerousActionMFACode'
     ExpirationRequest:
@@ -27140,6 +27532,11 @@ components:
           description: >-
             Whether members with `manage_subscription` may set up a server
             subscription (owner-only toggle, defaults to false).
+        allow_afterburner:
+          type: boolean
+          description: >-
+            Whether Afterburner crowd-funded boost pools may be initiated on this
+            server (owner-only toggle, defaults to false).
         server_tier:
           $ref: '#/components/schemas/ServerTier'
         server_tag:
@@ -29814,7 +30211,7 @@ components:
             negative value is refused with 400. `null`, `"null"`, `"-0"` or an omitted field is
             read as 0, and leading zeros are accepted, so this request field carries no
             digits-only pattern. A value with any bit outside the defined set (bits 0-30,
-            33-36 and 62; that is, any of bits 31, 32 or 37-61) is refused with 400
+            33-37 and 62; that is, any of bits 31, 32 or 38-61) is refused with 400
             `{"error":"Invalid request body"}`.
           example: '2048'
         mentionable:
@@ -29845,8 +30242,8 @@ components:
             no digits-only pattern. The merged value: an "any rank" bit (33-35)
             is a flag on its base permission, a lone flag means "flag set, base permission
             off", and only the owner or an Administrator may change one. A value with any
-            bit outside the defined set (bits 0-30, 33-36 and 62; that is, any of bits 31,
-            32 or 37-61) is refused with 400 `{"error":"Invalid request body"}`.
+            bit outside the defined set (bits 0-30, 33-37 and 62; that is, any of bits 31,
+            32 or 38-61) is refused with 400 `{"error":"Invalid request body"}`.
         mentionable:
           type: boolean
         display_separately:

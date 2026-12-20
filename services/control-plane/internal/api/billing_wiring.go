@@ -67,6 +67,7 @@ func wireBilling(d billingWiringDeps) *billing.Service {
 		MFAVerifier:   d.mfaVerifier,
 		Counters:      d.counters,
 		Seats:         d.notifier,
+		Afterburner:   d.notifier,
 		Log:           d.log,
 	})
 }
@@ -88,7 +89,13 @@ func erasedSeatNotifier(svc *billing.Service) users.ErasedSeatNotifier {
 	return func(ctx context.Context, seats []users.ErasedSeat) {
 		out := make([]billing.ErasedSeat, 0, len(seats))
 		for _, seat := range seats {
-			out = append(out, billing.ErasedSeat{SeatID: seat.SeatID, Survivor: seat.Survivor, Holder: seat.Holder})
+			out = append(out, billing.ErasedSeat{
+				SeatID:     seat.SeatID,
+				Survivor:   seat.Survivor,
+				Holder:     seat.Holder,
+				SourcePlan: seat.SourcePlan,
+				GraceUntil: seat.GraceUntil,
+			})
 		}
 		svc.OnSeatsErased(ctx, out)
 	}

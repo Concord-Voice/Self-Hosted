@@ -49,8 +49,12 @@ func subPlanFromStripe(sub *stripe.Subscription) string {
 	return sub.Items.Data[0].Price.Metadata[PlanMetadataKey]
 }
 
+func isAfterburnerSubscription(sub *stripe.Subscription) bool {
+	return sub != nil && sub.Metadata[metadataKeyKind] == kindAfterburner
+}
+
 func isServerSubscription(sub *stripe.Subscription) bool {
-	if sub == nil {
+	if sub == nil || isAfterburnerSubscription(sub) {
 		return false
 	}
 	return sub.Metadata[metadataKeyServerID] != "" || isServerPlan(subPlanFromStripe(sub))
@@ -98,8 +102,13 @@ func resolveServerTierTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID) (s
 	return entitlements.ResolveServerTierCheckedTx(ctx, tx, serverID.String())
 }
 
-func syncVanityInviteGraceTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID, _, after string) error {
-	if entitlements.ForServer(after).AllowVanityInvite {
+func syncVanityInviteGraceTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID, before, after string) error {
+	beforeAllowed := entitlements.ForServer(before).AllowVanityInvite
+	afterAllowed := entitlements.ForServer(after).AllowVanityInvite
+	if beforeAllowed == afterAllowed {
+		return nil
+	}
+	if afterAllowed {
 		_, err := tx.ExecContext(ctx, `
 			UPDATE server_vanity_invites
 			SET grace_expires_at = NULL, updated_at = NOW()

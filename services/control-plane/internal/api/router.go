@@ -1993,6 +1993,7 @@ func NewRouter(
 				seatLimit := middleware.RateLimitByUser(redis, 10, 1*time.Hour)
 				protected.POST("/billing/seat/invite", seatLimit, billingSvc.SeatInvite)
 				protected.DELETE("/billing/seat", seatLimit, billingSvc.SeatRevoke)
+				protected.DELETE("/billing/seats/:seat_id", seatLimit, billingSvc.SeatRevokeByID)
 				protected.POST("/billing/seat/leave", seatLimit, billingSvc.SeatLeave)
 				protected.POST("/billing/seat-invites/:id/accept", seatLimit, billingSvc.SeatAccept)
 				protected.POST("/billing/seat-invites/:id/decline", seatLimit, billingSvc.SeatDecline)
@@ -2029,6 +2030,26 @@ func NewRouter(
 				protected.POST("/servers/:id/billing/cancel",
 					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
 					billingSvc.ServerCancelSubscription,
+				)
+				protected.GET("/servers/:id/afterburner",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					billingSvc.AfterburnerStatus,
+				)
+				protected.POST("/servers/:id/afterburner/pools",
+					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
+					billingSvc.CreateAfterburnerPool,
+				)
+				protected.DELETE("/servers/:id/afterburner/pools/:pool_id",
+					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
+					billingSvc.CancelAfterburnerPool,
+				)
+				protected.POST("/servers/:id/afterburner/pools/:pool_id/pledges",
+					middleware.RateLimitByUser(redis, 10, 10*time.Minute),
+					billingSvc.CreateAfterburnerPledge,
+				)
+				protected.DELETE("/servers/:id/afterburner/pools/:pool_id/pledges/me",
+					middleware.RateLimitByUser(redis, 10, 10*time.Minute),
+					billingSvc.WithdrawAfterburnerPledge,
 				)
 			}
 			// WebSocket ticket (short-lived, single-use)
