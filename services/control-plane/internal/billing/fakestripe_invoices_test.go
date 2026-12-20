@@ -33,6 +33,7 @@ type fakeInvoice struct {
 	PrePaymentCredit int64 // sum of pre-payment credit notes
 	CreditApplied    int64 // customer balance applied at finalization
 	Currency         string
+	PaymentIntentID  string
 	LinesPaged       bool // the list embeds only a one-off item; the subscription line is on the lines endpoint
 }
 
@@ -56,7 +57,7 @@ func (inv *fakeInvoice) lines() []any {
 }
 
 func (inv *fakeInvoice) render() map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"id": inv.ID, "object": "invoice", "status": inv.Status, "customer": inv.Customer,
 		"parent": map[string]any{
 			"type":                 "subscription_details",
@@ -72,6 +73,21 @@ func (inv *fakeInvoice) render() map[string]any {
 		"starting_balance": -inv.CreditApplied, "ending_balance": 0,
 		"amount_remaining": inv.AmountDue - inv.AmountPaid,
 	}
+	if inv.PaymentIntentID != "" {
+		out["payments"] = map[string]any{
+			"object": "list", "has_more": false,
+			"data": []any{map[string]any{
+				"id":     "inpay_" + inv.ID,
+				"object": "invoice_payment",
+				"status": "paid",
+				"payment": map[string]any{
+					"type":           "payment_intent",
+					"payment_intent": map[string]any{"id": inv.PaymentIntentID, "object": "payment_intent"},
+				},
+			}},
+		}
+	}
+	return out
 }
 
 func (inv *fakeInvoice) embeddedLines() map[string]any {
