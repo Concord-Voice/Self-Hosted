@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS idx_server_subscriptions_live_afterburner_pool;

@@ -160,6 +160,19 @@ func (n *EntitlementNotifier) BroadcastServerTierChangedContext(ctx context.Cont
 	})
 }
 
+// NotifyAfterburnerPoolUpdated pushes an afterburner_pool_updated event
+// (IDs and state only) to all clients subscribed to serverID.
+func (n *EntitlementNotifier) NotifyAfterburnerPoolUpdated(ctx context.Context, serverID, poolID uuid.UUID, state string) bool {
+	return n.hub.BroadcastToServerContext(ctx, serverID, websocket.OutgoingMessage{
+		Type: "afterburner_pool_updated",
+		Data: map[string]any{
+			"server_id": serverID.String(),
+			"pool_id":   poolID.String(),
+			"state":     state,
+		},
+	})
+}
+
 // newViolationRecorder builds #1308's misbehaviour recorder. Its threshold
 // resync rides the same entitlements_changed push as a tier change, through
 // this file's adapter, and reads the tier through the SAME cache the upload

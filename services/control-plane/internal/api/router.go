@@ -2031,6 +2031,26 @@ func NewRouter(
 					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
 					billingSvc.ServerCancelSubscription,
 				)
+				protected.GET("/servers/:id/afterburner",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					billingSvc.AfterburnerStatus,
+				)
+				protected.POST("/servers/:id/afterburner/pools",
+					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
+					billingSvc.CreateAfterburnerPool,
+				)
+				protected.DELETE("/servers/:id/afterburner/pools/:pool_id",
+					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
+					billingSvc.CancelAfterburnerPool,
+				)
+				protected.POST("/servers/:id/afterburner/pools/:pool_id/pledges",
+					middleware.RateLimitByUser(redis, 10, 10*time.Minute),
+					billingSvc.CreateAfterburnerPledge,
+				)
+				protected.DELETE("/servers/:id/afterburner/pools/:pool_id/pledges/me",
+					middleware.RateLimitByUser(redis, 10, 10*time.Minute),
+					billingSvc.WithdrawAfterburnerPledge,
+				)
 			}
 			// WebSocket ticket (short-lived, single-use)
 			protected.POST("/auth/ws-ticket",

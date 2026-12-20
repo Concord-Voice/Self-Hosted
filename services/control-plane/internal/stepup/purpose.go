@@ -104,6 +104,8 @@ const (
 	PurposeServerDirectoryUpdate       Purpose = "servers.directory_update"
 	PurposeServerDirectoryDelete       Purpose = "servers.directory_delete"
 	PurposeServerDirectoryRotateInvite Purpose = "servers.directory_rotate_invite"
+	PurposeServerAfterburnerPoolCreate Purpose = "servers.afterburner_pool_create"
+	PurposeServerAfterburnerPoolCancel Purpose = "servers.afterburner_pool_cancel"
 )
 
 // allPurposes is the closed set Valid checks. A constant missing from it can
@@ -166,6 +168,8 @@ var allPurposes = [...]Purpose{
 	PurposeServerDirectoryUpdate,
 	PurposeServerDirectoryDelete,
 	PurposeServerDirectoryRotateInvite,
+	PurposeServerAfterburnerPoolCreate,
+	PurposeServerAfterburnerPoolCancel,
 }
 
 // ownRulePurposes are the routes stepup.VerifyOwnRuleTx guards: the only
