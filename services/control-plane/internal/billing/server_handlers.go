@@ -113,6 +113,7 @@ func (s *Service) canCancelServerBillingTx(ctx context.Context, tx *sql.Tx, serv
 type serverBillingMeta struct {
 	ownerID                   string
 	allowRoleSubscriptionMgmt bool
+	allowAfterburner          bool
 	isMember                  bool
 	effectivePerms            rbac.Permission
 	hasLiveSubscription       bool
@@ -134,10 +135,11 @@ func (s *Service) loadServerBillingMeta(ctx context.Context, serverID, userID st
 	err := s.DB.QueryRowContext(ctx, `
 		SELECT s.owner_id,
 		       s.allow_role_subscription_management,
+		       s.allow_afterburner,
 		       EXISTS (SELECT 1 FROM server_members sm WHERE sm.server_id = s.id AND sm.user_id = $2)
 		FROM servers s
 		WHERE s.id = $1
-	`, serverID, userID).Scan(&meta.ownerID, &meta.allowRoleSubscriptionMgmt, &meta.isMember)
+	`, serverID, userID).Scan(&meta.ownerID, &meta.allowRoleSubscriptionMgmt, &meta.allowAfterburner, &meta.isMember)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta, sql.ErrNoRows
 	}
@@ -249,6 +251,8 @@ func (s *Service) enforceServerBillingMFA(
 // refusal or missing server is 403, a gate error keeps its own status, anything else is 500.
 func (s *Service) writeServerBillingMFAError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, errAfterburnerDisabled):
+		abortWebhook(c, http.StatusForbidden, afterburnerErrDisabled)
 	case errors.Is(err, errServerBillingForbidden) || errors.Is(err, mfaenforce.ErrServerNotFound):
 		abortWebhook(c, http.StatusForbidden, serverBillingErrForbidden)
 	case mfaenforce.IsGateError(err):
@@ -336,6 +340,7 @@ func (s *Service) ServerBillingStatus(c *gin.Context) {
 		"server_id":                          serverUUID.String(),
 		"tier":                               tier,
 		"allow_role_subscription_management": meta.allowRoleSubscriptionMgmt,
+		"allow_afterburner":                  meta.allowAfterburner,
 		"can_setup_subscription":             canSetup && !meta.hasLiveSubscription,
 		"subscription":                       buildServerSubscriptionDTO(meta, userUUID.String()),
 	})
@@ -524,7 +529,7 @@ func (s *Service) customerHasLiveServerSubscription(ctx context.Context, cus, se
 		if err != nil {
 			return false, withStage("list_subscriptions", fmt.Errorf("billing: server checkout: list subscriptions: %w", err))
 		}
-		if sub.Metadata[metadataKeyServerID] != serverID {
+		if isAfterburnerSubscription(sub) || sub.Metadata[metadataKeyServerID] != serverID {
 			continue
 		}
 		if sub.Status != stripe.SubscriptionStatusIncompleteExpired && sub.Status != stripe.SubscriptionStatusCanceled {
@@ -543,7 +548,7 @@ func (s *Service) expireOpenServerSessions(ctx context.Context, cus, serverID st
 		if err != nil {
 			return withStage("list_checkout_sessions", fmt.Errorf("billing: server checkout: list open sessions: %w", err))
 		}
-		if sess.Metadata[metadataKeyServerID] != serverID {
+		if sess.Metadata[metadataKeyKind] == kindAfterburner || sess.Metadata[metadataKeyServerID] != serverID {
 			continue
 		}
 		if _, err := s.Stripe.V1CheckoutSessions.Expire(ctx, sess.ID, nil); err != nil {

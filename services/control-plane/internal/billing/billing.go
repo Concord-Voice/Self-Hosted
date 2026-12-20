@@ -49,12 +49,18 @@ const (
 	PlanSquadron12Mach2 = "squadron12_mach2"
 	PlanSquadron12Mach3 = "squadron12_mach3"
 	// PlanMach1, PlanMach2, and PlanMach3 are the three server-boost plans.
-	PlanMach1 = "mach1"
-	PlanMach2 = "mach2"
-	PlanMach3 = "mach3"
+	PlanMach1               = "mach1"
+	PlanMach2               = "mach2"
+	PlanMach3               = "mach3"
+	ProductAfterburnerMach2 = "afterburner_mach2"
+	ProductAfterburnerMach3 = "afterburner_mach3"
 	// metadataKeyServerID stamps server-boost subscription metadata with the
 	// target server UUID.
-	metadataKeyServerID = "concord_server_id"
+	metadataKeyServerID            = "concord_server_id"
+	metadataKeyKind                = "concord_kind"
+	kindAfterburner                = "afterburner"
+	metadataKeyAfterburnerPoolID   = "concord_afterburner_pool_id"
+	metadataKeyAfterburnerPledgeID = "concord_afterburner_pledge_id"
 )
 
 // Price lookup keys (spec §6). Checkout resolves the price to sell by these.

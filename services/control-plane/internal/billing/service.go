@@ -92,6 +92,7 @@ type Deps struct {
 	MFAVerifier   stepup.MFATxCodeVerifier
 	Counters      *opsmetrics.Counters // nil-safe
 	Seats         SeatNotifier         // nil: seat events are not pushed (PR-5)
+	Afterburner   AfterburnerNotifier  // nil: afterburner pool events are not pushed
 	Log           *logger.Logger
 }
 
