@@ -97,9 +97,9 @@ func outboxBackoff(attempts int) time.Duration {
 	return min(d, outboxMaxBackoff)
 }
 
-// RunOutboxWorker processes the erasure, code-credit and grace settlement
-// outboxes at startup and then every outboxInterval until ctx is canceled. It
-// blocks; start it with go.
+// RunOutboxWorker processes the erasure, code-credit, grace settlement, server
+// cancel, and Afterburner outboxes at startup and then every outboxInterval
+// until ctx is canceled. It blocks; start it with go.
 func (s *Service) RunOutboxWorker(ctx context.Context) {
 	runTicker(ctx, outboxInterval, func(ctx context.Context) {
 		deleted, err := s.ProcessOutbox(ctx)
@@ -133,6 +133,14 @@ func (s *Service) RunOutboxWorker(ctx context.Context) {
 				logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
 		case srvCanceled > 0:
 			s.Log.Info("billing: canceled deleted-server Stripe subscriptions", "canceled", srvCanceled)
+		}
+		abProcessed, err := s.ProcessAfterburnerOutbox(ctx)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			s.Log.Warn("billing: afterburner outbox pass failed",
+				logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
+		case abProcessed > 0:
+			s.Log.Info("billing: processed afterburner outbox rows", "processed", abProcessed)
 		}
 	})
 }

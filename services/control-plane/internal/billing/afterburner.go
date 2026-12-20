@@ -24,6 +24,7 @@ const (
 	afterburnerStatePledging   = "pledging"
 	afterburnerStateActivating = "activating"
 	afterburnerStateActive     = "active"
+	afterburnerStateDissolved  = "dissolved"
 	afterburnerStateCanceled   = "canceled"
 
 	afterburnerPledgeSetupPending    = "setup_pending"
@@ -34,6 +35,11 @@ const (
 	afterburnerPledgeCanceled        = "canceled"
 	afterburnerPledgeExpired         = "expired"
 	afterburnerPledgePaymentFailed   = "payment_failed"
+
+	afterburnerOutboxCreateSub           = "create_sub"
+	afterburnerOutboxCancelSubNow        = "cancel_sub_now"
+	afterburnerOutboxCancelSubAtCycleEnd = "cancel_sub_at_period_end"
+	afterburnerOutboxRefundAndCancel     = "refund_and_cancel"
 
 	afterburnerErrDisabled        = "afterburner_disabled"
 	afterburnerErrForbidden       = "insufficient_permissions"
