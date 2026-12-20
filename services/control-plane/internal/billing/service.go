@@ -108,6 +108,9 @@ type Service struct {
 	// portalConfig caches the resolved Customer Portal configuration id (Task 6).
 	portalConfig portalConfigCache
 
+	afterburnerProductsMu sync.Mutex
+	afterburnerProducts   map[string]string
+
 	// catalogCache holds the last successful /plans catalog (PR-3).
 	catalogCache catalogCache
 
