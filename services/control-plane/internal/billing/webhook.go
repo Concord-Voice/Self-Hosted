@@ -52,6 +52,9 @@ const (
 	webhookSignatureHeader  = "Stripe-Signature"
 	webhookTypeSubscription = "customer.subscription."
 	webhookTypeCheckout     = "checkout.session.completed"
+	webhookTypeCheckoutExp  = "checkout.session.expired"
+	webhookTypeInvoicePaid  = "invoice.paid"
+	webhookTypeInvoiceFail  = "invoice.payment_failed"
 	webhookTypeCustomerDel  = "customer.deleted"
 
 	logKeyEventID   = "event_id"
@@ -73,6 +76,10 @@ const (
 	// webhookCustomerDeleted: reconcile every row of the customer id, then
 	// drop its mapping.
 	webhookCustomerDeleted
+	// webhookAfterburnerSetupCompleted: reconcile a completed Afterburner setup session.
+	webhookAfterburnerSetupCompleted
+	// webhookAfterburnerSetupExpired: expire an abandoned Afterburner setup session.
+	webhookAfterburnerSetupExpired
 )
 
 // Webhook is the Gin handler for POST /api/v1/billing/stripe/webhook.
@@ -217,11 +224,17 @@ func (s *Service) handleEvent(c *gin.Context, ev *stripe.Event) {
 // dispatch runs the reconcile the event's kind calls for. Both write the dedupe
 // row themselves when they succeed.
 func (s *Service) dispatch(ctx context.Context, kind webhookKind, id string, ev *stripe.Event) error {
-	if kind == webhookCustomerDeleted {
+	switch kind {
+	case webhookCustomerDeleted:
 		return s.reconcileCustomerDeleted(ctx, id, ev.ID, string(ev.Type))
+	case webhookAfterburnerSetupCompleted:
+		return s.reconcileAfterburnerSetupCompleted(ctx, id, ev.ID, string(ev.Type))
+	case webhookAfterburnerSetupExpired:
+		return s.reconcileAfterburnerSetupExpired(ctx, id, ev.ID, string(ev.Type))
+	default:
+		_, err := s.Reconcile(ctx, id, ev.ID, string(ev.Type))
+		return err
 	}
-	_, err := s.Reconcile(ctx, id, ev.ID, string(ev.Type))
-	return err
 }
 
 // finishEvent answers a reconcile's outcome: success is 200; an unactionable
@@ -281,9 +294,23 @@ func webhookTarget(ev *stripe.Event) (kind webhookKind, id string) {
 	case strings.HasPrefix(eventType, webhookTypeSubscription):
 		return webhookSubscription, stringField(obj, "id")
 	case eventType == webhookTypeCheckout:
+		if stringField(obj, "mode") == "setup" && nestedStringField(obj, "metadata", metadataKeyKind) == kindAfterburner {
+			return webhookAfterburnerSetupCompleted, stringField(obj, "id")
+		}
 		// A session in payment or setup mode, or one whose subscription is
 		// null, created no subscription: nothing to reconcile.
 		subID := stringField(obj, "subscription")
+		if subID == "" {
+			return webhookIgnored, ""
+		}
+		return webhookSubscription, subID
+	case eventType == webhookTypeCheckoutExp:
+		if stringField(obj, "mode") == "setup" && nestedStringField(obj, "metadata", metadataKeyKind) == kindAfterburner {
+			return webhookAfterburnerSetupExpired, stringField(obj, "id")
+		}
+		return webhookIgnored, ""
+	case eventType == webhookTypeInvoicePaid || eventType == webhookTypeInvoiceFail:
+		subID := invoiceSubscriptionID(obj)
 		if subID == "" {
 			return webhookIgnored, ""
 		}
@@ -293,6 +320,28 @@ func webhookTarget(ev *stripe.Event) (kind webhookKind, id string) {
 	default:
 		return webhookIgnored, ""
 	}
+}
+
+func nestedStringField(obj map[string]any, outer, inner string) string {
+	if obj == nil {
+		return ""
+	}
+	m, _ := obj[outer].(map[string]any)
+	return stringField(m, inner)
+}
+
+func invoiceSubscriptionID(obj map[string]any) string {
+	if obj == nil {
+		return ""
+	}
+	if parent, ok := obj["parent"].(map[string]any); ok {
+		if details, ok := parent["subscription_details"].(map[string]any); ok {
+			if subID := stringField(details, "subscription"); subID != "" {
+				return subID
+			}
+		}
+	}
+	return stringField(obj, "subscription")
 }
 
 // stringField returns obj[key] when it is a string, else "".
