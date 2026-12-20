@@ -230,7 +230,7 @@ func (s *Service) customerHasLiveSubscription(ctx context.Context, cus string) (
 		if err != nil {
 			return false, withStage("list_subscriptions", fmt.Errorf("billing: checkout: list subscriptions: %w", err))
 		}
-		if isServerSubscription(sub) {
+		if isAfterburnerSubscription(sub) || isServerSubscription(sub) {
 			continue
 		}
 		if sub.Status != stripe.SubscriptionStatusIncompleteExpired && sub.Status != stripe.SubscriptionStatusCanceled {
@@ -261,7 +261,7 @@ func (s *Service) openSession(ctx context.Context, userID uuid.UUID, cus string,
 func (s *Service) createSession(ctx context.Context, userID uuid.UUID, cus string, price *stripe.Price, plan string, trialDays int64) (*stripe.CheckoutSession, error) {
 	// Kept: S9 (2026-10-24) showed Stripe's one-subscription limit does not
 	// block concurrent completions (spec §8 step 5, R43).
-	if err := s.expireOpenSessions(ctx, cus); err != nil {
+	if err := s.expireOpenPersonalSessions(ctx, cus); err != nil {
 		return nil, err
 	}
 	session, err := s.Stripe.V1CheckoutSessions.Create(ctx, s.sessionParams(userID, cus, price, plan, trialDays))

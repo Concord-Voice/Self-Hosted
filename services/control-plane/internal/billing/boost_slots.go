@@ -24,12 +24,12 @@ const (
 	boostSlotCooldownDuration = 72 * time.Hour
 	boostSlotMaxBody          = 1 << 10
 
-	boostSlotErrNoSlot          = "no_boost_slot"
-	boostSlotErrNotMember       = "not_server_member"
-	boostSlotErrAlreadyBoosted  = "server_already_boosted"
-	boostSlotErrCooldown        = "boost_cooldown"
-	boostSlotErrUnassigned      = "slot_unassigned"
-	boostSlotErrServerNotFound  = "server_not_found"
+	boostSlotErrNoSlot         = "no_boost_slot"
+	boostSlotErrNotMember      = "not_server_member"
+	boostSlotErrAlreadyBoosted = "server_already_boosted"
+	boostSlotErrCooldown       = "boost_cooldown"
+	boostSlotErrUnassigned     = "slot_unassigned"
+	boostSlotErrServerNotFound = "server_not_found"
 )
 
 type boostSlotAssignRequest struct {

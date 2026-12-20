@@ -111,6 +111,8 @@ var catalogProducts = []catalogProduct{
 	{plan: PlanMach1, name: "Mach 1"},
 	{plan: PlanMach2, name: "Mach 2"},
 	{plan: PlanMach3, name: "Mach 3"},
+	{plan: ProductAfterburnerMach2, name: "Afterburner Mach 2"},
+	{plan: ProductAfterburnerMach3, name: "Afterburner Mach 3"},
 }
 
 // personalCatalogPrices are the personal and bundled SKUs sold on
