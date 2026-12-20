@@ -124,6 +124,7 @@ type UpdateServerRequest struct {
 	ServerTag                       json.RawMessage `json:"server_tag"`
 	AllowEmbeddedContent            *bool           `json:"allow_embedded_content,omitempty"`             // Server-level embed policy
 	AllowRoleSubscriptionManagement *bool           `json:"allow_role_subscription_management,omitempty"` // Owner-only delegation for Mach boost setup
+	AllowAfterburner                *bool           `json:"allow_afterburner,omitempty"`                  // Owner-only opt-in for Afterburner crowd-funded boosts
 	// MFACode confirms the edit on a server that enforces MFA on dangerous
 	// actions (#3454 A-6). A client sends it only on a retry after a 403
 	// carrying mfa_required. A plain field, not stepup.Fields: this is not an
@@ -243,7 +244,8 @@ func (h *Handler) ListServers(c *gin.Context) {
 			END AS permissions,
 			s.enforce_mfa_dangerous_actions,
 			s.tag_text, s.tag_icon, s.tag_color,
-			s.allow_role_subscription_management
+			s.allow_role_subscription_management,
+			s.allow_afterburner
 		FROM servers s
 		INNER JOIN server_members sm ON s.id = sm.server_id
 		WHERE sm.user_id = $1
@@ -297,6 +299,7 @@ func (h *Handler) ListServers(c *gin.Context) {
 			&tagIcon,
 			&tagColor,
 			&server.AllowRoleSubscriptionManagement,
+			&server.AllowAfterburner,
 		)
 		if err != nil {
 			// Refuse the whole list rather than drop this one server. fetchServers
@@ -609,6 +612,7 @@ func (h *Handler) CreateServer(c *gin.Context) {
 		OwnerID:                         userID,
 		AllowEmbeddedContent:            false,
 		AllowRoleSubscriptionManagement: false,
+		AllowAfterburner:                false,
 	}
 
 	if err := insertServerRow(tx, &server); err != nil {
@@ -679,7 +683,7 @@ func (h *Handler) GetServer(c *gin.Context) {
 	var tagText, tagIcon, tagColor sql.NullString
 	serverQuery := `
 		SELECT id, name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at,
-		       tag_text, tag_icon, tag_color, allow_role_subscription_management
+		       tag_text, tag_icon, tag_color, allow_role_subscription_management, allow_afterburner
 		FROM servers
 		WHERE id = $1
 	`
@@ -697,6 +701,7 @@ func (h *Handler) GetServer(c *gin.Context) {
 		&tagIcon,
 		&tagColor,
 		&server.AllowRoleSubscriptionManagement,
+		&server.AllowAfterburner,
 	)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgServerNotFound})
@@ -867,6 +872,7 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 			"banner_url":                         server.BannerURL,
 			"allow_embedded_content":             server.AllowEmbeddedContent,
 			"allow_role_subscription_management": server.AllowRoleSubscriptionManagement,
+			"allow_afterburner":                  server.AllowAfterburner,
 			"server_tag":                         server.ServerTag,
 		},
 	})
@@ -1028,9 +1034,10 @@ const updateServerSQL = `
 		tag_text = CASE WHEN $8 THEN $9::text ELSE tag_text END,
 		tag_icon = CASE WHEN $8 THEN $10::text ELSE tag_icon END,
 		tag_color = CASE WHEN $8 THEN $11::text ELSE tag_color END,
-		allow_role_subscription_management = CASE WHEN $12 THEN $13::boolean ELSE allow_role_subscription_management END
-	WHERE id = $14
-	RETURNING name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at, tag_text, tag_icon, tag_color, allow_role_subscription_management
+		allow_role_subscription_management = CASE WHEN $12 THEN $13::boolean ELSE allow_role_subscription_management END,
+		allow_afterburner = CASE WHEN $14 THEN $15::boolean ELSE allow_afterburner END
+	WHERE id = $16
+	RETURNING name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at, tag_text, tag_icon, tag_color, allow_role_subscription_management, allow_afterburner
 `
 
 // buildUpdateArgs constructs the parameterized arguments and media cleanup keys for updateServerSQL.
@@ -1068,6 +1075,12 @@ func buildUpdateArgs(
 		allowRoleSubMgmtVal = *req.AllowRoleSubscriptionManagement
 	}
 
+	allowAfterburnerProvided := req.AllowAfterburner != nil
+	allowAfterburnerVal := false
+	if allowAfterburnerProvided {
+		allowAfterburnerVal = *req.AllowAfterburner
+	}
+
 	args = []interface{}{
 		req.Name,
 		iconURLProvided, iconURL,
@@ -1075,6 +1088,7 @@ func buildUpdateArgs(
 		allowEmbeddedProvided, allowEmbeddedVal,
 		tagProvided, tagText, tagIcon, tagColor,
 		allowRoleSubMgmtProvided, allowRoleSubMgmtVal,
+		allowAfterburnerProvided, allowAfterburnerVal,
 		serverID,
 	}
 	return args, mediaKeysToDelete

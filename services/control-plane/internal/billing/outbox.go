@@ -97,9 +97,9 @@ func outboxBackoff(attempts int) time.Duration {
 	return min(d, outboxMaxBackoff)
 }
 
-// RunOutboxWorker processes the erasure, code-credit and grace settlement
-// outboxes at startup and then every outboxInterval until ctx is canceled. It
-// blocks; start it with go.
+// RunOutboxWorker processes the erasure, code-credit, grace settlement, server
+// cancel, and Afterburner outboxes at startup and then every outboxInterval
+// until ctx is canceled. It blocks; start it with go.
 func (s *Service) RunOutboxWorker(ctx context.Context) {
 	runTicker(ctx, outboxInterval, func(ctx context.Context) {
 		deleted, err := s.ProcessOutbox(ctx)
@@ -133,6 +133,14 @@ func (s *Service) RunOutboxWorker(ctx context.Context) {
 				logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
 		case srvCanceled > 0:
 			s.Log.Info("billing: canceled deleted-server Stripe subscriptions", "canceled", srvCanceled)
+		}
+		abProcessed, err := s.ProcessAfterburnerOutbox(ctx)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			s.Log.Warn("billing: afterburner outbox pass failed",
+				logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
+		case abProcessed > 0:
+			s.Log.Info("billing: processed afterburner outbox rows", "processed", abProcessed)
 		}
 	})
 }
@@ -259,13 +267,21 @@ func (s *Service) confirmCustomerDeleted(ctx context.Context, cusID string) erro
 }
 
 // expireOpenSessions expires every open Checkout session of cusID so none can
-// complete against a Customer about to be deleted. resource_missing on the
-// list or an expire means there is nothing left to expire. An expire Stripe
-// refuses as an invalid request means the session is no longer open (it
-// completed or expired first), which is also done (R-d); any other failure
-// retries the row.
+// complete against a Customer about to be deleted.
 func (s *Service) expireOpenSessions(ctx context.Context, cusID string) error {
-	ids, err := s.openSessionIDs(ctx, cusID)
+	return s.expireMatchingOpenSessions(ctx, cusID, func(*stripe.CheckoutSession) bool { return true })
+}
+
+// expireOpenPersonalSessions expires open personal/group Checkout sessions of
+// cusID, leaving server-boost and Afterburner setup sessions untouched.
+func (s *Service) expireOpenPersonalSessions(ctx context.Context, cusID string) error {
+	return s.expireMatchingOpenSessions(ctx, cusID, func(sess *stripe.CheckoutSession) bool {
+		return sess.Metadata[metadataKeyServerID] == "" && sess.Metadata[metadataKeyKind] != kindAfterburner
+	})
+}
+
+func (s *Service) expireMatchingOpenSessions(ctx context.Context, cusID string, match func(*stripe.CheckoutSession) bool) error {
+	ids, err := s.openSessionIDs(ctx, cusID, match)
 	if err != nil {
 		return err
 	}
@@ -295,8 +311,8 @@ func (s *Service) logSessionNoLongerOpen(sessionID string, err error) {
 		logKeySessionID, sessionID, logKeyStripeErrCode, code)
 }
 
-// openSessionIDs lists the ids of cusID's open Checkout sessions.
-func (s *Service) openSessionIDs(ctx context.Context, cusID string) ([]string, error) {
+// openSessionIDs lists the ids of cusID's open Checkout sessions matching match.
+func (s *Service) openSessionIDs(ctx context.Context, cusID string, match func(*stripe.CheckoutSession) bool) ([]string, error) {
 	params := &stripe.CheckoutSessionListParams{
 		Customer: stripe.String(cusID),
 		Status:   stripe.String(string(stripe.CheckoutSessionStatusOpen)),
@@ -309,7 +325,9 @@ func (s *Service) openSessionIDs(ctx context.Context, cusID string) ([]string, e
 			}
 			return nil, withStage("list_sessions", fmt.Errorf("billing: outbox: list checkout sessions: %w", err))
 		}
-		ids = append(ids, sess.ID)
+		if match(sess) {
+			ids = append(ids, sess.ID)
+		}
 	}
 	return ids, nil
 }

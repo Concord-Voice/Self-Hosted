@@ -78,7 +78,7 @@ func TestOnlyTheSignerImportsTheOutbox(t *testing.T) {
 	require.Contains(t, importers, outboxImporters[0])
 }
 
-// outboxTable is the outbox's table, which migration 000255 creates.
+// outboxTable is the outbox's table, which migration 000258 creates.
 const outboxTable = "authority_outbox"
 
 // TestOnlyTheClientNamesTheOutboxTable pins that no Go source outside

@@ -620,7 +620,7 @@ func TestRoleWrites_RefuseUndefinedPermissionBits(t *testing.T) {
 	ts, owner, _, serverID := setupOwnerAndMember(t)
 	roleID := createRoleViaAPI(t, ts, serverID, owner.AccessToken, "UndefinedBits", 0)
 
-	for _, bit := range []uint{31, 32, 37, 61} {
+	for _, bit := range []uint{31, 32, 38, 61} {
 		perms := fmt.Sprintf("%d", int64(rbac.PermKick)|int64(1)<<bit)
 
 		w := ts.DoRequest("POST", rolesPath(serverID), map[string]interface{}{

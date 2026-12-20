@@ -67,19 +67,21 @@ func wireBilling(d billingWiringDeps) *billing.Service {
 		MFAVerifier:   d.mfaVerifier,
 		Counters:      d.counters,
 		Seats:         d.notifier,
+		Afterburner:   d.notifier,
 		Log:           d.log,
 	})
 }
 
-// startBillingWorkers runs the erasure-outbox and drift workers until ctx is
-// cancelled, whatever the purchase mode. Both block, so each gets a goroutine.
-// A nil svc starts nothing.
+// startBillingWorkers runs the outbox, drift, and Afterburner cycle workers
+// until ctx is cancelled, whatever the purchase mode. Each blocks, so each gets
+// its own goroutine. A nil svc starts nothing.
 func startBillingWorkers(ctx context.Context, svc *billing.Service) {
 	if svc == nil {
 		return
 	}
 	go svc.RunOutboxWorker(ctx)
 	go svc.RunDriftWorker(ctx)
+	go svc.RunAfterburnerWorker(ctx)
 }
 
 // erasedSeatNotifier adapts billing's post-erasure seat pushes to the users

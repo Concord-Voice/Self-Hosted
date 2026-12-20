@@ -17,7 +17,13 @@ func TestMigration000231_UpDownUpRoundTripAndGuards(t *testing.T) {
 	require.NoError(t, err)
 	defer migrationRollback(t, tx)
 
-	// Step back migrations 000249 -> 000247 in tx so applied snapshots 000231's schema.
+	// Step back migrations 000257 -> 000255 and 000249 -> 000247 in tx so applied snapshots 000231's schema.
+	_, err = tx.Exec(`DROP INDEX IF EXISTS idx_server_subscriptions_live_afterburner_pool`)
+	require.NoError(t, err)
+	_, err = tx.Exec(migrationReadFile(t, "../../migrations/000256_validate_server_subs_afterburner.down.sql"))
+	require.NoError(t, err)
+	_, err = tx.Exec(migrationReadFile(t, "../../migrations/000255_afterburner_pools_and_pledges.down.sql"))
+	require.NoError(t, err)
 	_, err = tx.Exec(`DROP INDEX IF EXISTS idx_server_subscriptions_live_bundle_slot`)
 	require.NoError(t, err)
 	_, err = tx.Exec(migrationReadFile(t, "../../migrations/000248_validate_server_subs_bundle_slot.down.sql"))

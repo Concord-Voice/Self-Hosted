@@ -32,6 +32,7 @@ type Server struct {
 	ServerTag                       *ServerTag `json:"server_tag" db:"-"`
 	AllowEmbeddedContent            bool       `json:"allow_embedded_content" db:"allow_embedded_content"`
 	AllowRoleSubscriptionManagement bool       `json:"allow_role_subscription_management" db:"allow_role_subscription_management"`
+	AllowAfterburner                bool       `json:"allow_afterburner" db:"allow_afterburner"`
 	CreatedAt                       time.Time  `json:"created_at" db:"created_at"`
 	UpdatedAt                       time.Time  `json:"updated_at" db:"updated_at"`
 }

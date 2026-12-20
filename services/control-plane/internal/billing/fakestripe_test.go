@@ -60,6 +60,11 @@ type fakeStripe struct {
 	customerKeys     map[string]string
 	missingOnSession map[string]string
 	missingOnSubList map[string]string
+	failOnSubCreate  map[string]fakeFailure
+	subKeys          map[string]string
+	refundKeys       map[string]string
+	refundedPIs      map[string]bool
+	refunds          []map[string]any
 	onCustomerCreate func()
 	// onSessionCreate, when set, runs after a session create is stored.
 	onSessionCreate func()
@@ -202,13 +207,15 @@ type fakeDiscountSource struct {
 }
 
 type fakeSession struct {
-	ID        string            `json:"id"`
-	Object    string            `json:"object"`
-	Customer  string            `json:"customer"`
-	Status    string            `json:"status"`
-	URL       string            `json:"url"`
-	ExpiresAt int64             `json:"expires_at,omitempty"`
-	Metadata  map[string]string `json:"metadata,omitempty"`
+	ID          string            `json:"id"`
+	Object      string            `json:"object"`
+	Customer    string            `json:"customer"`
+	Mode        string            `json:"mode,omitempty"`
+	Status      string            `json:"status"`
+	URL         string            `json:"url"`
+	ExpiresAt   int64             `json:"expires_at,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+	SetupIntent any               `json:"setup_intent,omitempty"`
 }
 
 type fakePortalSession struct {
@@ -262,6 +269,10 @@ func newFakeStripe(t *testing.T) *fakeStripe {
 		customerKeys:     map[string]string{},
 		missingOnSession: map[string]string{},
 		missingOnSubList: map[string]string{},
+		failOnSubCreate:  map[string]fakeFailure{},
+		subKeys:          map[string]string{},
+		refundKeys:       map[string]string{},
+		refundedPIs:      map[string]bool{},
 	}
 }
 
@@ -316,9 +327,12 @@ func (f *fakeStripe) handler() http.Handler {
 	mux.HandleFunc("POST /v1/subscription_schedules/{id}", f.updateSchedule)
 	mux.HandleFunc("POST /v1/subscription_schedules/{id}/release", f.releaseSchedule)
 	mux.HandleFunc("GET /v1/subscriptions", f.listSubscriptions)
+	mux.HandleFunc("POST /v1/subscriptions", f.createSubscription)
+	mux.HandleFunc("POST /v1/refunds", f.createRefund)
 	mux.HandleFunc("DELETE /v1/customers/{id}", f.deleteCustomer)
 	mux.HandleFunc("GET /v1/customers/{id}", f.retrieveCustomer)
 	mux.HandleFunc("GET /v1/checkout/sessions", f.listSessions)
+	mux.HandleFunc("GET /v1/checkout/sessions/{id}", f.retrieveSession)
 	mux.HandleFunc("POST /v1/checkout/sessions/{id}/expire", f.expireSession)
 	mux.HandleFunc("POST /v1/billing_portal/sessions", f.createPortalSession)
 	mux.HandleFunc("POST /v1/customers", f.createCustomer)
@@ -546,6 +560,8 @@ func (f *fakeStripe) seedCatalog() seededCatalog {
 	f.seedProduct("prod_M1", PlanMach1)
 	f.seedProduct("prod_M2", PlanMach2)
 	f.seedProduct("prod_M3", PlanMach3)
+	f.seedProduct("prod_AB2", ProductAfterburnerMach2)
+	f.seedProduct("prod_AB3", ProductAfterburnerMach3)
 	return s
 }
 
