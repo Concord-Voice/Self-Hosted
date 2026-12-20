@@ -2,7 +2,9 @@ package billing
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -687,6 +689,238 @@ func TestAfterburnerWorker_EdgeBranchesAndIdempotency(t *testing.T) {
 	require.NoError(t, env.DB.QueryRow(`SELECT COUNT(*) FROM afterburner_stripe_outbox WHERE pool_id = $1 AND action = 'refund_and_cancel'`, pool9).Scan(&rev9Cnt))
 	assert.Equal(t, afterburnerStatePledging, pool9State)
 	assert.Equal(t, 2, rev9Cnt)
+}
+
+func TestAfterburnerWorker_RemainingBranches(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	seedAfterburnerProducts(env.Fake)
+	notifier := &recordingAfterburnerNotifier{}
+	env.Svc.Afterburner = notifier
+	ownerID := dbtest.CreateUser(t, env.DB)
+	m1 := dbtest.CreateUser(t, env.DB)
+
+	// 1. Trialing subscription passes isAfterburnerSubPaidOrTrialing.
+	assert.True(t, isAfterburnerSubPaidOrTrialing(&stripe.Subscription{Status: stripe.SubscriptionStatusTrialing}))
+	assert.False(t, isAfterburnerSubPaidOrTrialing(nil))
+
+	// 2. reconcileActivatingCohortAfterSkip promotes when remainingNet >= targetNet and no pending pledged remain;
+	// and is a no-op commit when pool is no longer activating.
+	srv1 := createServerAndMember(t, env, ownerID, false)
+	pool1 := uuid.New()
+	p1a := uuid.New()
+	p1b := uuid.New()
+	_, err := env.DB.Exec(`
+		INSERT INTO afterburner_pools (id, server_id, target_tier, target_net_cents, min_pledge_net_cents, state)
+		VALUES ($1, $2, 'mach2', 749, 250, 'activating')
+	`, pool1, srv1)
+	require.NoError(t, err)
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_pledges (id, pool_id, user_id, pledge_net_cents, charge_gross_cents, state)
+		VALUES
+			($1, $3, $4, 800, 855, 'active'),
+			($2, $3, $5, 250, 288, 'canceled')
+	`, p1a, p1b, pool1, ownerID, m1)
+	require.NoError(t, err)
+	out1 := uuid.New()
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_stripe_outbox (id, pool_id, pledge_id, action, idempotency_key)
+		VALUES ($1, $2, $3, 'create_sub', 'ab:rem:promote')
+	`, out1, pool1, p1b)
+	require.NoError(t, err)
+	require.NoError(t, env.Svc.reconcileActivatingCohortAfterSkip(t.Context(), out1, pool1, srv1))
+	var pool1State string
+	require.NoError(t, env.DB.QueryRow(`SELECT state FROM afterburner_pools WHERE id = $1`, pool1).Scan(&pool1State))
+	assert.Equal(t, afterburnerStateActive, pool1State)
+
+	// Calling reconcileActivatingCohortAfterSkip when pool is already active commits cleanly.
+	out1b := uuid.New()
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_stripe_outbox (id, pool_id, pledge_id, action, idempotency_key)
+		VALUES ($1, $2, $3, 'create_sub', 'ab:rem:noop')
+	`, out1b, pool1, p1b)
+	require.NoError(t, err)
+	require.NoError(t, env.Svc.reconcileActivatingCohortAfterSkip(t.Context(), out1b, pool1, srv1))
+
+	// 3. handleAfterburnerCohortFailure on active pool marks pledge payment_failed without reverting;
+	// on dissolved pool it does not overwrite canceled pledge.
+	require.NoError(t, env.Svc.handleAfterburnerCohortFailure(t.Context(), afterburnerOutboxRow{id: out1b, poolID: pool1, pledgeID: p1a}, afterburnerOutboxCtx{serverID: srv1}))
+	var p1aState string
+	require.NoError(t, env.DB.QueryRow(`SELECT state FROM afterburner_pledges WHERE id = $1`, p1a).Scan(&p1aState))
+	assert.Equal(t, afterburnerPledgePaymentFailed, p1aState)
+
+	poolDiss := uuid.New()
+	pDiss := uuid.New()
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_pools (id, server_id, target_tier, target_net_cents, min_pledge_net_cents, state, dissolve_reason)
+		VALUES ($1, $2, 'mach2', 749, 250, 'dissolved', 'admin_canceled')
+	`, poolDiss, srv1)
+	require.NoError(t, err)
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_pledges (id, pool_id, user_id, pledge_net_cents, charge_gross_cents, state)
+		VALUES ($1, $2, $3, 500, 546, 'canceled')
+	`, pDiss, poolDiss, m1)
+	require.NoError(t, err)
+	require.NoError(t, env.Svc.handleAfterburnerCohortFailure(t.Context(), afterburnerOutboxRow{id: out1b, poolID: poolDiss, pledgeID: pDiss}, afterburnerOutboxCtx{serverID: srv1}))
+	var pDissState string
+	require.NoError(t, env.DB.QueryRow(`SELECT state FROM afterburner_pledges WHERE id = $1`, pDiss).Scan(&pDissState))
+	assert.Equal(t, afterburnerPledgeCanceled, pDissState)
+
+	// 4. processAfterburnerCancelSubAtEnd returns staged error on transient 500.
+	subActive := "sub_rem_cancel_end"
+	env.Fake.mu.Lock()
+	env.Fake.subscriptions = append(env.Fake.subscriptions, &fakeSubscription{
+		ID:       subActive,
+		Customer: "cus_rem_1",
+		Status:   "active",
+	})
+	env.Fake.mu.Unlock()
+	pCancelEnd := uuid.New()
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_pledges (id, pool_id, user_id, pledge_net_cents, charge_gross_cents, state, stripe_customer_id, stripe_subscription_id)
+		VALUES ($1, $2, $3, 500, 546, 'canceling', 'cus_rem_1', $4)
+	`, pCancelEnd, pool1, m1, subActive)
+	require.NoError(t, err)
+	env.Fake.failOn("POST", "/v1/subscriptions/"+subActive, http.StatusInternalServerError, `{"error":{"type":"api_error","message":"boom"}}`)
+	assert.Error(t, env.Svc.processAfterburnerCancelSubAtEnd(t.Context(), afterburnerOutboxRow{id: uuid.New(), poolID: pool1, pledgeID: pCancelEnd, idempotencyKey: "ab:rem:ce_err"}))
+
+	// isSubscriptionAlreadyEndedOrMissing returns false when subscription is still active.
+	assert.False(t, isSubscriptionAlreadyEndedOrMissing(t.Context(), env.Svc.Stripe, subActive, &stripe.Error{Type: stripe.ErrorTypeInvalidRequest}))
+
+	// 5. RunAfterburnerWorker executes an immediate cycle evaluation tick (updating a due pool) before cancel.
+	_, err = env.DB.Exec(`
+		UPDATE afterburner_pools
+		SET dissolve_at_cycle_end = TRUE, dissolve_reason = 'admin_canceled', current_cycle_end = NOW() - INTERVAL '1 minute'
+		WHERE id = $1
+	`, pool1)
+	require.NoError(t, err)
+	wCtx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		env.Svc.RunAfterburnerWorker(wCtx)
+		close(done)
+	}()
+	require.Eventually(t, func() bool {
+		var st string
+		_ = env.DB.QueryRow(`SELECT state FROM afterburner_pools WHERE id = $1`, pool1).Scan(&st)
+		return st == afterburnerStateDissolved
+	}, 3*time.Second, 25*time.Millisecond)
+	cancel()
+	<-done
+
+	// 6. RunOutboxWorker Afterburner pass (outbox.go:137-144).
+	out6 := uuid.New()
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_stripe_outbox (id, pool_id, pledge_id, action, idempotency_key)
+		VALUES ($1, $2, $3, 'cancel_sub_now', 'ab:rem:outbox_worker')
+	`, out6, pool1, p1b)
+	require.NoError(t, err)
+	obCtx, obCancel := context.WithCancel(t.Context())
+	obDone := make(chan struct{})
+	go func() {
+		env.Svc.RunOutboxWorker(obCtx)
+		close(obDone)
+	}()
+	require.Eventually(t, func() bool {
+		var completed bool
+		_ = env.DB.QueryRow(`SELECT completed_at IS NOT NULL FROM afterburner_stripe_outbox WHERE id = $1`, out6).Scan(&completed)
+		return completed
+	}, 3*time.Second, 25*time.Millisecond)
+	obCancel()
+	<-obDone
+
+	// 7. Non-DB edge branches in afterburner_worker.go.
+	_, found, err := env.Svc.loadAfterburnerOutboxContext(t.Context(), uuid.New(), uuid.New())
+	require.NoError(t, err)
+	assert.False(t, found)
+	require.NoError(t, env.Svc.processAfterburnerRefundAndCancel(t.Context(), afterburnerOutboxRow{id: out6, poolID: uuid.New(), pledgeID: uuid.New()}))
+	assert.True(t, shouldSkipAfterburnerCreateSub(afterburnerOutboxCtx{subID: sql.NullString{String: "sub_x", Valid: true}}))
+	assert.False(t, isAfterburnerPaymentFailure(errors.New("plain")))
+
+	freshSvc := &Service{Stripe: env.Svc.Stripe}
+	env.Fake.failOn("GET", "/v1/products", http.StatusInternalServerError, `{"error":{"type":"api_error","message":"products boom"}}`)
+	_, err = freshSvc.resolveAfterburnerProductID(t.Context(), afterburnerTierMach2)
+	require.Error(t, err)
+
+	// Stale paid in-flight create_sub on activating pool where remainingNet >= targetNet promotes pool.
+	srv2 := createServerAndMember(t, env, ownerID, false)
+	pool2 := uuid.New()
+	p2a := uuid.New()
+	p2b := uuid.New()
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_pools (id, server_id, target_tier, target_net_cents, min_pledge_net_cents, state)
+		VALUES ($1, $2, 'mach2', 749, 250, 'activating')
+	`, pool2, srv2)
+	require.NoError(t, err)
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_pledges (id, pool_id, user_id, pledge_net_cents, charge_gross_cents, state, stripe_subscription_id)
+		VALUES
+			($1, $3, $4, 800, 855, 'active', 'sub_rem_p2a'),
+			($2, $3, $5, 300, 340, 'canceled', NULL)
+	`, p2a, p2b, pool2, ownerID, m1)
+	require.NoError(t, err)
+	out2 := uuid.New()
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_stripe_outbox (id, pool_id, pledge_id, action, idempotency_key)
+		VALUES ($1, $2, $3, 'create_sub', 'ab:rem:stale_promote')
+	`, out2, pool2, p2b)
+	require.NoError(t, err)
+	require.NoError(t, env.Svc.completeAfterburnerCreateSub(
+		t.Context(),
+		afterburnerOutboxRow{id: out2, poolID: pool2, pledgeID: p2b},
+		afterburnerOutboxCtx{serverID: srv2, targetNetCents: 749},
+		&stripe.Subscription{ID: "sub_rem_p2b", Status: stripe.SubscriptionStatusActive},
+	))
+	var pool2State string
+	require.NoError(t, env.DB.QueryRow(`SELECT state FROM afterburner_pools WHERE id = $1`, pool2).Scan(&pool2State))
+	assert.Equal(t, afterburnerStateActive, pool2State)
+
+	// extractInvoicePaymentTarget empty payments slice & charge-only refundInvoicePayment.
+	pi, ch := extractInvoicePaymentTarget(&stripe.Invoice{Payments: &stripe.InvoicePaymentList{}})
+	assert.Empty(t, pi)
+	assert.Empty(t, ch)
+
+	// 8. Closed *sql.DB exercises DB error-handling branches cleanly in <1ms.
+	closedDB, err := sql.Open("postgres", "")
+	require.NoError(t, err)
+	require.NoError(t, closedDB.Close())
+	closedSvc := &Service{
+		DB:     closedDB,
+		Log:    env.Svc.Log,
+		Stripe: env.Svc.Stripe,
+		now:    time.Now,
+	}
+	assert.Error(t, closedSvc.completeAfterburnerOutboxRow(t.Context(), uuid.New()))
+	closedSvc.recordAfterburnerOutboxFailure(t.Context(), afterburnerOutboxRow{id: uuid.New()}, errors.New("err"))
+	_, _, err = closedSvc.loadAfterburnerOutboxContext(t.Context(), uuid.New(), uuid.New())
+	assert.Error(t, err)
+	assert.Error(t, closedSvc.processAfterburnerCreateSub(t.Context(), afterburnerOutboxRow{id: uuid.New()}))
+	assert.Error(t, closedSvc.processAfterburnerCancelSubNow(t.Context(), afterburnerOutboxRow{id: uuid.New()}))
+	assert.Error(t, closedSvc.processAfterburnerCancelSubAtEnd(t.Context(), afterburnerOutboxRow{id: uuid.New()}))
+	assert.Error(t, closedSvc.processAfterburnerRefundAndCancel(t.Context(), afterburnerOutboxRow{id: uuid.New()}))
+	assert.Error(t, closedSvc.reconcileActivatingCohortAfterSkip(t.Context(), uuid.New(), uuid.New(), uuid.New()))
+	assert.Error(t, closedSvc.completeAfterburnerCreateSub(t.Context(), afterburnerOutboxRow{id: uuid.New()}, afterburnerOutboxCtx{}, &stripe.Subscription{ID: "sub_closed"}))
+	assert.Error(t, closedSvc.handleAfterburnerCohortFailure(t.Context(), afterburnerOutboxRow{id: uuid.New()}, afterburnerOutboxCtx{}))
+	_, err = closedSvc.evaluateSingleAfterburnerCycle(t.Context(), uuid.New())
+	assert.Error(t, err)
+	_, err = closedSvc.EvaluateAfterburnerCycles(t.Context())
+	assert.Error(t, err)
+	_, err = closedSvc.ProcessAfterburnerOutbox(t.Context())
+	assert.Error(t, err)
+
+	errCtx, errCancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer errCancel()
+	errDone1 := make(chan struct{})
+	errDone2 := make(chan struct{})
+	go func() {
+		closedSvc.RunAfterburnerWorker(errCtx)
+		close(errDone1)
+	}()
+	go func() {
+		closedSvc.RunOutboxWorker(errCtx)
+		close(errDone2)
+	}()
+	<-errDone1
+	<-errDone2
 }
 
 type failingServerChanger struct{}
