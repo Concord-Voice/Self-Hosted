@@ -579,3 +579,67 @@ func TestDeleteAccountBillingErasure_ConcurrentServerDeleteLockOrder_NoDeadlock(
 		require.NoError(t, serverDelErr, "iteration %d: DeleteServer lock order failed", iter)
 	}
 }
+
+func TestDeleteAccountBillingErasure_AfterburnerContributorAndOwnerDissolution(t *testing.T) {
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+
+	owner := testdb.CreateUser(t, db)
+	contrib := testdb.CreateUser(t, db)
+	survivor := testdb.CreateUser(t, db)
+	otherOwner := testdb.CreateUser(t, db)
+
+	ownedSrv := uuid.New()
+	otherSrv := uuid.New()
+	_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'Owned AB', $2), ($3, 'Other AB', $4)`,
+		ownedSrv, owner, otherSrv, otherOwner)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'owner'), ($1, $3, 'member'), ($4, $5, 'owner'), ($4, $3, 'member')`,
+		ownedSrv, owner, contrib, otherSrv, otherOwner)
+	require.NoError(t, err)
+
+	ownedPool := uuid.New()
+	otherPool := uuid.New()
+	_, err = db.Exec(`
+		INSERT INTO afterburner_pools (id, server_id, target_tier, target_net_cents, min_pledge_net_cents, state)
+		VALUES
+			($1, $2, 'mach2', 1499, 500, 'active'),
+			($3, $4, 'mach2', 1499, 500, 'active')
+	`, ownedPool, ownedSrv, otherPool, otherSrv)
+	require.NoError(t, err)
+
+	ownedContribPledge := uuid.New()
+	contribOtherPledge := uuid.New()
+	_, err = db.Exec(`
+		INSERT INTO afterburner_pledges (id, pool_id, user_id, pledge_net_cents, charge_gross_cents, state, stripe_customer_id, stripe_subscription_id)
+		VALUES
+			($1, $2, $3, 1500, 1575, 'active', 'cus_ab_surv', 'sub_ab_surv'),
+			($4, $5, $6, 1500, 1575, 'active', 'cus_ab_erased_contrib', 'sub_ab_erased_contrib')
+	`, ownedContribPledge, ownedPool, survivor, contribOtherPledge, otherPool, contrib)
+	require.NoError(t, err)
+	_, err = db.Exec(`
+		INSERT INTO server_subscriptions (server_id, tier, status, source, afterburner_pool_id, current_period_start, current_period_end)
+		VALUES ($1, 'mach2', 'active', 'afterburner', $2, NOW(), NOW() + INTERVAL '30 days')
+	`, ownedSrv, ownedPool)
+	require.NoError(t, err)
+
+	// 1. Erase contributor first -> billing_erasure_outbox queued for cus_ab_erased_contrib, pledge canceled.
+	svc := newFencedAccountService(t, db)
+	require.NoError(t, svc.DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, contrib.String()), contrib.String()))
+	assert.Equal(t, 1, outboxRows(t, db, "cus_ab_erased_contrib"))
+	var otherPledgeState string
+	require.NoError(t, db.QueryRow(`SELECT state FROM afterburner_pledges WHERE id = $1`, contribOtherPledge).Scan(&otherPledgeState))
+	assert.Equal(t, "canceled", otherPledgeState)
+
+	// 2. Erase owner -> owned server's pool dissolved, survivor pledge canceled, cancel_sub_now queued, server_subscription canceled.
+	require.NoError(t, svc.DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, owner.String()), owner.String()))
+	var ownedPoolState, ownedPoolReason, ownedSubStatus string
+	var cancelOutboxCnt int
+	require.NoError(t, db.QueryRow(`SELECT state, dissolve_reason FROM afterburner_pools WHERE id = $1`, ownedPool).Scan(&ownedPoolState, &ownedPoolReason))
+	require.NoError(t, db.QueryRow(`SELECT status FROM server_subscriptions WHERE afterburner_pool_id = $1`, ownedPool).Scan(&ownedSubStatus))
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM afterburner_stripe_outbox WHERE pledge_id = $1 AND action = 'cancel_sub_now'`, ownedContribPledge).Scan(&cancelOutboxCnt))
+	assert.Equal(t, "dissolved", ownedPoolState)
+	assert.Equal(t, "server_deleted", ownedPoolReason)
+	assert.Equal(t, "canceled", ownedSubStatus)
+	assert.Equal(t, 1, cancelOutboxCnt)
+}

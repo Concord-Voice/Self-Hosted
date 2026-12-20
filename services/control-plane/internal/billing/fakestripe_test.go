@@ -60,6 +60,11 @@ type fakeStripe struct {
 	customerKeys     map[string]string
 	missingOnSession map[string]string
 	missingOnSubList map[string]string
+	failOnSubCreate  map[string]fakeFailure
+	subKeys          map[string]string
+	refundKeys       map[string]string
+	refundedPIs      map[string]bool
+	refunds          []map[string]any
 	onCustomerCreate func()
 	// onSessionCreate, when set, runs after a session create is stored.
 	onSessionCreate func()
@@ -264,6 +269,10 @@ func newFakeStripe(t *testing.T) *fakeStripe {
 		customerKeys:     map[string]string{},
 		missingOnSession: map[string]string{},
 		missingOnSubList: map[string]string{},
+		failOnSubCreate:  map[string]fakeFailure{},
+		subKeys:          map[string]string{},
+		refundKeys:       map[string]string{},
+		refundedPIs:      map[string]bool{},
 	}
 }
 
@@ -318,6 +327,8 @@ func (f *fakeStripe) handler() http.Handler {
 	mux.HandleFunc("POST /v1/subscription_schedules/{id}", f.updateSchedule)
 	mux.HandleFunc("POST /v1/subscription_schedules/{id}/release", f.releaseSchedule)
 	mux.HandleFunc("GET /v1/subscriptions", f.listSubscriptions)
+	mux.HandleFunc("POST /v1/subscriptions", f.createSubscription)
+	mux.HandleFunc("POST /v1/refunds", f.createRefund)
 	mux.HandleFunc("DELETE /v1/customers/{id}", f.deleteCustomer)
 	mux.HandleFunc("GET /v1/customers/{id}", f.retrieveCustomer)
 	mux.HandleFunc("GET /v1/checkout/sessions", f.listSessions)

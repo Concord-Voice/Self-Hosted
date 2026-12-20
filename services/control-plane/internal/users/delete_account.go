@@ -1241,6 +1241,9 @@ func (s *AccountService) deleteAccountTx(
 	if out.boostSlots, err = detachErasedBoostSlotsTx(ctx, tx, lockedUserID, ownedServerIDs); err != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
+	if err = cleanupErasedUserAfterburnerTx(ctx, tx, lockedUserID, ownedServerIDs); err != nil {
+		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
+	}
 
 	result, err := tx.ExecContext(ctx,
 		`DELETE FROM users WHERE id = $1`,
@@ -2127,6 +2130,70 @@ func releaseOwnedServerBoostSlotsTx(ctx context.Context, tx *sql.Tx, ownerUserID
 		WHERE bundle_slot_id = ANY($1::uuid[]) AND source = 'bundle_slot' AND status <> 'canceled'
 	`, pq.Array(memberSlotIDs)); err != nil {
 		return fmt.Errorf("delete account: cancel member bundle slot server subscriptions: %w", err)
+	}
+	return nil
+}
+
+func cleanupErasedUserAfterburnerTx(ctx context.Context, tx *sql.Tx, userID string, ownedServerIDs []uuid.UUID) error {
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO billing_erasure_outbox (stripe_customer_id)
+		SELECT stripe_customer_id FROM afterburner_pledges
+		WHERE user_id = $1 AND stripe_customer_id IS NOT NULL
+		FOR UPDATE
+		ON CONFLICT (stripe_customer_id) DO NOTHING
+	`, userID); err != nil {
+		return fmt.Errorf("delete account: enqueue afterburner customer erasure: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE afterburner_pledges
+		SET state = 'canceled', cancel_at_period_end = TRUE, updated_at = NOW()
+		WHERE user_id = $1 AND state IN ('setup_pending', 'pledged', 'queued_next_cycle', 'active', 'canceling', 'payment_failed')
+	`, userID); err != nil {
+		return fmt.Errorf("delete account: cancel erased user afterburner pledges: %w", err)
+	}
+	if len(ownedServerIDs) == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO afterburner_stripe_outbox (pool_id, pledge_id, action, idempotency_key)
+		SELECT pl.pool_id, pl.id, 'cancel_sub_now', 'ab:srv_del:' || pl.pool_id::text || ':' || pl.id::text
+		FROM afterburner_pledges pl
+		JOIN afterburner_pools p ON p.id = pl.pool_id
+		WHERE p.server_id = ANY($1::uuid[])
+		  AND p.state IN ('pledging', 'activating', 'active')
+		  AND pl.state IN ('active', 'canceling', 'payment_failed')
+		  AND pl.stripe_subscription_id IS NOT NULL
+		ON CONFLICT (idempotency_key) DO NOTHING
+	`, pq.Array(ownedServerIDs)); err != nil {
+		return fmt.Errorf("delete account: enqueue owned server afterburner cancel: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE afterburner_pledges
+		SET state = 'canceled', updated_at = NOW()
+		WHERE pool_id IN (
+			SELECT id FROM afterburner_pools
+			WHERE server_id = ANY($1::uuid[]) AND state IN ('pledging', 'activating', 'active')
+		)
+		  AND state IN ('setup_pending', 'pledged', 'queued_next_cycle', 'active', 'canceling', 'payment_failed')
+	`, pq.Array(ownedServerIDs)); err != nil {
+		return fmt.Errorf("delete account: cancel owned server afterburner pledges: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE afterburner_pools
+		SET state = CASE WHEN state = 'pledging' THEN 'canceled' ELSE 'dissolved' END,
+		    dissolve_at_cycle_end = CASE WHEN state IN ('activating', 'active') THEN TRUE ELSE dissolve_at_cycle_end END,
+		    dissolve_reason = 'server_deleted',
+		    updated_at = NOW()
+		WHERE server_id = ANY($1::uuid[]) AND state IN ('pledging', 'activating', 'active')
+	`, pq.Array(ownedServerIDs)); err != nil {
+		return fmt.Errorf("delete account: dissolve owned server afterburner pools: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE server_subscriptions
+		SET server_id = NULL, status = 'canceled', updated_at = NOW()
+		WHERE server_id = ANY($1::uuid[]) AND source = 'afterburner' AND status <> 'canceled'
+	`, pq.Array(ownedServerIDs)); err != nil {
+		return fmt.Errorf("delete account: cancel owned server afterburner subscriptions: %w", err)
 	}
 	return nil
 }

@@ -81,6 +81,7 @@ func startBillingWorkers(ctx context.Context, svc *billing.Service) {
 	}
 	go svc.RunOutboxWorker(ctx)
 	go svc.RunDriftWorker(ctx)
+	go svc.RunAfterburnerWorker(ctx)
 }
 
 // erasedSeatNotifier adapts billing's post-erasure seat pushes to the users

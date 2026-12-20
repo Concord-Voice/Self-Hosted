@@ -134,6 +134,14 @@ func (s *Service) RunOutboxWorker(ctx context.Context) {
 		case srvCanceled > 0:
 			s.Log.Info("billing: canceled deleted-server Stripe subscriptions", "canceled", srvCanceled)
 		}
+		abProcessed, err := s.ProcessAfterburnerOutbox(ctx)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			s.Log.Warn("billing: afterburner outbox pass failed",
+				logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
+		case abProcessed > 0:
+			s.Log.Info("billing: processed afterburner outbox rows", "processed", abProcessed)
+		}
 	})
 }
 

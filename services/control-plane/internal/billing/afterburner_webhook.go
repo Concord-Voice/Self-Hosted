@@ -120,6 +120,17 @@ func (s *Service) applyAfterburnerSetupTx(
 		return uuid.Nil, "", false, err
 	}
 
+	if nextPledgeState == afterburnerPledgeQueuedNextCycle {
+		idemKey := "ab:create_sub:" + poolUUID.String() + ":" + pledgeUUID.String()
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO afterburner_stripe_outbox (pool_id, pledge_id, action, idempotency_key)
+			VALUES ($1, $2, 'create_sub', $3)
+			ON CONFLICT (idempotency_key) DO NOTHING
+		`, poolUUID, pledgeUUID, idemKey); err != nil {
+			return uuid.Nil, "", false, err
+		}
+		return serverID, poolState, true, nil
+	}
 	if nextPledgeState != afterburnerPledgePledged {
 		return serverID, poolState, true, nil
 	}
