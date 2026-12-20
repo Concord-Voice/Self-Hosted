@@ -453,18 +453,30 @@ func TestAfterburnerWorker_EdgeBranchesAndIdempotency(t *testing.T) {
 	`, pool4, srv4)
 	require.NoError(t, err)
 	_, err = env.DB.Exec(`
-		INSERT INTO afterburner_pledges (id, pool_id, user_id, pledge_net_cents, charge_gross_cents, state)
+		INSERT INTO afterburner_pledges (id, pool_id, user_id, pledge_net_cents, charge_gross_cents, state, stripe_customer_id, stripe_payment_method_id)
 		VALUES
-			($1, $3, $4, 800, 855, 'active'),
-			($2, $3, $5, 300, 340, 'queued_next_cycle')
+			($1, $3, $4, 800, 855, 'active', NULL, NULL),
+			($2, $3, $5, 300, 340, 'queued_next_cycle', 'cus_p4q', 'pm_p4q')
 	`, p4a, p4q, pool4, ownerID, m1)
 	require.NoError(t, err)
 	updated, err = env.Svc.EvaluateAfterburnerCycles(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, 1, updated)
 	var queuedOutbox int
-	require.NoError(t, env.DB.QueryRow(`SELECT COUNT(*) FROM afterburner_stripe_outbox WHERE pool_id = $1 AND pledge_id = $2 AND action = 'create_sub'`, pool4, p4q).Scan(&queuedOutbox))
+	require.NoError(t, env.DB.QueryRow(`SELECT COUNT(*) FROM afterburner_stripe_outbox WHERE pool_id = $1 AND pledge_id = $2 AND action = 'create_sub' AND idempotency_key LIKE 'ab:rollover_sub:%'`, pool4, p4q).Scan(&queuedOutbox))
 	assert.Equal(t, 1, queuedOutbox)
+
+	// ProcessAfterburnerOutbox sends error_if_incomplete + billing_cycle_anchor (no trial_end) for ab:rollover_sub:.
+	beforeRolloverSubs := len(env.Fake.requestsTo(http.MethodPost, "/v1/subscriptions"))
+	processed, err = env.Svc.ProcessAfterburnerOutbox(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 1, processed)
+	allSubsAfterRollover := env.Fake.requestsTo(http.MethodPost, "/v1/subscriptions")
+	require.Len(t, allSubsAfterRollover, beforeRolloverSubs+1)
+	rolloverReq := allSubsAfterRollover[len(allSubsAfterRollover)-1]
+	assert.Equal(t, "error_if_incomplete", rolloverReq.Form.Get("payment_behavior"))
+	assert.NotEmpty(t, rolloverReq.Form.Get("billing_cycle_anchor"))
+	assert.Empty(t, rolloverReq.Form.Get("trial_end"))
 
 	// Transient 500 on refundInvoicePayment and cancelStripeSubNow returns staged errors.
 	env.Fake.failOn("POST", "/v1/refunds", http.StatusInternalServerError, `{"error":{"type":"api_error","message":"refund boom"}}`)
@@ -505,7 +517,7 @@ func TestAfterburnerWorker_EdgeBranchesAndIdempotency(t *testing.T) {
 	env.Fake.failSubCreateFor("cus_p5b_fail", http.StatusPaymentRequired, `{"error":{"type":"card_error","code":"card_declined","message":"declined"}}`)
 	processed, err = env.Svc.ProcessAfterburnerOutbox(t.Context())
 	require.NoError(t, err)
-	assert.Equal(t, 2, processed)
+	assert.Equal(t, 1, processed)
 	var pool5State string
 	require.NoError(t, env.DB.QueryRow(`SELECT state FROM afterburner_pools WHERE id = $1`, pool5).Scan(&pool5State))
 	assert.Equal(t, afterburnerStateActivating, pool5State)
@@ -639,6 +651,42 @@ func TestAfterburnerWorker_EdgeBranchesAndIdempotency(t *testing.T) {
 	var pool8State string
 	require.NoError(t, env.DB.QueryRow(`SELECT state FROM afterburner_pools WHERE id = $1`, pool8).Scan(&pool8State))
 	assert.Equal(t, afterburnerStatePledging, pool8State)
+
+	// In-flight paid create_sub after pledge withdrawal while pool is 'activating' reverts underfunded cohort.
+	srv9 := createServerAndMember(t, env, ownerID, false)
+	pool9 := uuid.New()
+	p9a := uuid.New()
+	p9b := uuid.New()
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_pools (id, server_id, target_tier, target_net_cents, min_pledge_net_cents, state)
+		VALUES ($1, $2, 'mach2', 749, 250, 'activating')
+	`, pool9, srv9)
+	require.NoError(t, err)
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_pledges (id, pool_id, user_id, pledge_net_cents, charge_gross_cents, state, stripe_subscription_id)
+		VALUES
+			($1, $3, $4, 500, 546, 'active', 'sub_p9a'),
+			($2, $3, $5, 500, 546, 'canceled', NULL)
+	`, p9a, p9b, pool9, ownerID, m1)
+	require.NoError(t, err)
+	out9 := uuid.New()
+	_, err = env.DB.Exec(`
+		INSERT INTO afterburner_stripe_outbox (id, pool_id, pledge_id, action, idempotency_key)
+		VALUES ($1, $2, $3, 'create_sub', 'ab:edge:inflight_paid9')
+	`, out9, pool9, p9b)
+	require.NoError(t, err)
+	require.NoError(t, env.Svc.completeAfterburnerCreateSub(
+		t.Context(),
+		afterburnerOutboxRow{id: out9, poolID: pool9, pledgeID: p9b},
+		afterburnerOutboxCtx{serverID: srv9, targetNetCents: 749},
+		&stripe.Subscription{ID: "sub_p9b_inflight", Status: stripe.SubscriptionStatusActive},
+	))
+	var pool9State string
+	var rev9Cnt int
+	require.NoError(t, env.DB.QueryRow(`SELECT state FROM afterburner_pools WHERE id = $1`, pool9).Scan(&pool9State))
+	require.NoError(t, env.DB.QueryRow(`SELECT COUNT(*) FROM afterburner_stripe_outbox WHERE pool_id = $1 AND action = 'refund_and_cancel'`, pool9).Scan(&rev9Cnt))
+	assert.Equal(t, afterburnerStatePledging, pool9State)
+	assert.Equal(t, 2, rev9Cnt)
 }
 
 type failingServerChanger struct{}

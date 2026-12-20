@@ -309,13 +309,10 @@ func (s *Service) processAfterburnerCreateSub(ctx context.Context, row afterburn
 		return err
 	}
 	if !found || shouldSkipAfterburnerCreateSub(info) || !info.customerID.Valid || !info.pmID.Valid {
-		if err := s.completeAfterburnerOutboxRow(ctx, row.id); err != nil {
-			return err
-		}
 		if found && info.poolState == afterburnerStateActivating {
-			return s.reconcileActivatingCohortAfterSkip(ctx, row.poolID, info.serverID)
+			return s.reconcileActivatingCohortAfterSkip(ctx, row.id, row.poolID, info.serverID)
 		}
-		return nil
+		return s.completeAfterburnerOutboxRow(ctx, row.id)
 	}
 	prodID, err := s.resolveAfterburnerProductID(ctx, info.targetTier)
 	if err != nil {
@@ -331,7 +328,7 @@ func (s *Service) processAfterburnerCreateSub(ctx context.Context, row afterburn
 	return s.completeAfterburnerCreateSub(ctx, row, info, sub)
 }
 
-func (s *Service) reconcileActivatingCohortAfterSkip(ctx context.Context, poolID, serverID uuid.UUID) error {
+func (s *Service) reconcileActivatingCohortAfterSkip(ctx context.Context, rowID, poolID, serverID uuid.UUID) error {
 	conn, err := s.lockAfterburnerPool(ctx, poolID)
 	if err != nil {
 		return err
@@ -344,50 +341,60 @@ func (s *Service) reconcileActivatingCohortAfterSkip(ctx context.Context, poolID
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if _, err := tx.ExecContext(ctx, completeAfterburnerOutboxSQL, rowID); err != nil {
+		return err
+	}
+
 	var poolState string
 	var targetNet int64
-	if err := tx.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT state, target_net_cents FROM afterburner_pools WHERE id = $1 FOR UPDATE
-	`, poolID).Scan(&poolState, &targetNet); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
+	`, poolID).Scan(&poolState, &targetNet)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && poolState != afterburnerStateActivating) {
+		return tx.Commit()
+	}
+	if err != nil {
 		return err
 	}
-	if poolState != afterburnerStateActivating {
-		return nil
-	}
 
-	var remainingNet int64
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(pledge_net_cents), 0)
-		FROM afterburner_pledges
-		WHERE pool_id = $1 AND state IN ('pledged', 'active')
-	`, poolID).Scan(&remainingNet); err != nil {
-		return err
-	}
-	if remainingNet < targetNet {
-		if err := revertActivatingCohortTx(ctx, tx, poolID); err != nil {
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		s.notifyAfterburnerPoolUpdated(ctx, serverID, poolID, afterburnerStatePledging)
-		return nil
-	}
-
-	promoted, beforeTier, afterTier, err := s.maybePromoteAfterburnerPoolTx(ctx, tx, poolID, afterburnerOutboxCtx{serverID: serverID}, nil)
+	reverted, promoted, beforeTier, afterTier, err := s.reconcileActivatingCohortTx(ctx, tx, poolID, serverID, targetNet, nil)
 	if err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if promoted {
+	if reverted {
+		s.notifyAfterburnerPoolUpdated(ctx, serverID, poolID, afterburnerStatePledging)
+	} else if promoted {
 		s.notifyAfterburnerTierAndPool(ctx, serverID, poolID, beforeTier, afterTier, afterburnerStateActive)
 	}
 	return nil
+}
+
+func (s *Service) reconcileActivatingCohortTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	poolID, serverID uuid.UUID,
+	targetNet int64,
+	sub *stripe.Subscription,
+) (reverted, promoted bool, beforeTier, afterTier string, err error) {
+	var remainingNet int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(pledge_net_cents), 0)
+		FROM afterburner_pledges
+		WHERE pool_id = $1 AND state IN ('pledged', 'active')
+	`, poolID).Scan(&remainingNet); err != nil {
+		return false, false, "", "", err
+	}
+	if remainingNet < targetNet {
+		if err := revertActivatingCohortTx(ctx, tx, poolID); err != nil {
+			return false, false, "", "", err
+		}
+		return true, false, "", "", nil
+	}
+	promoted, beforeTier, afterTier, err = s.maybePromoteAfterburnerPoolTx(ctx, tx, poolID, afterburnerOutboxCtx{serverID: serverID}, sub)
+	return false, promoted, beforeTier, afterTier, err
 }
 
 func isAfterburnerPaymentFailure(err error) bool {
@@ -426,15 +433,18 @@ func (s *Service) completeAfterburnerCreateSub(ctx context.Context, row afterbur
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var poolState, pledgeState string
+	// Lock afterburner_pools before afterburner_pledges to preserve canonical lock order.
+	var poolState string
 	var dissolveAtEnd bool
 	if err := tx.QueryRowContext(ctx, `
-		SELECT p.state, p.dissolve_at_cycle_end, pl.state
-		FROM afterburner_pools p
-		JOIN afterburner_pledges pl ON pl.pool_id = p.id
-		WHERE p.id = $1 AND pl.id = $2
-		FOR UPDATE OF p, pl
-	`, row.poolID, row.pledgeID).Scan(&poolState, &dissolveAtEnd, &pledgeState); err != nil {
+		SELECT state, dissolve_at_cycle_end FROM afterburner_pools WHERE id = $1 FOR UPDATE
+	`, row.poolID).Scan(&poolState, &dissolveAtEnd); err != nil {
+		return err
+	}
+	var pledgeState string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT state FROM afterburner_pledges WHERE id = $1 AND pool_id = $2 FOR UPDATE
+	`, row.pledgeID, row.poolID).Scan(&pledgeState); err != nil {
 		return err
 	}
 
@@ -483,10 +493,10 @@ func (s *Service) handleStaleOrIncompleteCreateSubTx(
 	latestInv sql.NullString,
 ) error {
 	paidOrTrialing := isAfterburnerSubPaidOrTrialing(sub)
-	if !paidOrTrialing {
+	if !paidOrTrialing && (poolState == afterburnerStateActivating || poolState == afterburnerStateActive) {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE afterburner_pledges
-			SET state = 'payment_failed',
+			SET state = CASE WHEN state = 'canceled' THEN 'canceled' ELSE 'payment_failed' END,
 			    stripe_subscription_id = COALESCE(stripe_subscription_id, $2),
 			    stripe_latest_invoice_id = COALESCE(stripe_latest_invoice_id, $3),
 			    updated_at = NOW()
@@ -519,21 +529,13 @@ func (s *Service) handleStaleOrIncompleteCreateSubTx(
 		return err
 	}
 
-	reverted := false
-	if !paidOrTrialing && poolState == afterburnerStateActivating {
-		var remainingNet int64
-		if err := tx.QueryRowContext(ctx, `
-			SELECT COALESCE(SUM(pledge_net_cents), 0)
-			FROM afterburner_pledges
-			WHERE pool_id = $1 AND state IN ('pledged', 'active')
-		`, row.poolID).Scan(&remainingNet); err != nil {
-			return err
-		}
-		if remainingNet < info.targetNetCents {
-			if err := revertActivatingCohortTx(ctx, tx, row.poolID); err != nil {
-				return err
-			}
-			reverted = true
+	var reverted, promoted bool
+	var beforeTier, afterTier string
+	if poolState == afterburnerStateActivating {
+		var recErr error
+		reverted, promoted, beforeTier, afterTier, recErr = s.reconcileActivatingCohortTx(ctx, tx, row.poolID, info.serverID, info.targetNetCents, sub)
+		if recErr != nil {
+			return recErr
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -541,6 +543,8 @@ func (s *Service) handleStaleOrIncompleteCreateSubTx(
 	}
 	if reverted {
 		s.notifyAfterburnerPoolUpdated(ctx, info.serverID, row.poolID, afterburnerStatePledging)
+	} else if promoted {
+		s.notifyAfterburnerTierAndPool(ctx, info.serverID, row.poolID, beforeTier, afterTier, afterburnerStateActive)
 	}
 	return nil
 }
@@ -641,20 +645,25 @@ func (s *Service) handleAfterburnerCohortFailure(ctx context.Context, row afterb
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE afterburner_pledges SET state = 'payment_failed', updated_at = NOW() WHERE id = $1
-	`, row.pledgeID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, completeAfterburnerOutboxSQL, row.id); err != nil {
-		return err
-	}
-
+	// Lock afterburner_pools before afterburner_pledges to preserve canonical lock order.
 	var poolState string
 	var targetNet int64
 	if err := tx.QueryRowContext(ctx, `
 		SELECT state, target_net_cents FROM afterburner_pools WHERE id = $1 FOR UPDATE
 	`, row.poolID).Scan(&poolState, &targetNet); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, completeAfterburnerOutboxSQL, row.id); err != nil {
+		return err
+	}
+	if poolState != afterburnerStateActivating && poolState != afterburnerStateActive {
+		return tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE afterburner_pledges
+		SET state = 'payment_failed', updated_at = NOW()
+		WHERE id = $1 AND state <> 'canceled'
+	`, row.pledgeID); err != nil {
 		return err
 	}
 	if poolState != afterburnerStateActivating {
