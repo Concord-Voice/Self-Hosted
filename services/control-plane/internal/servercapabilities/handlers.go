@@ -138,6 +138,10 @@ type FeaturesInfo struct {
 	// Whether custom vanity invite links (Mach 2+) are supported on this build.
 	// Always true; NOT omitempty, matching sibling feature capability booleans.
 	VanityInvitesSupported bool `json:"vanityInvitesSupported"`
+	// Whether the Airspace public server directory (/api/v1/directory/servers)
+	// is reachable on this build. Always true; NOT omitempty, so a client reads
+	// its absence as an older server without the directory and hides Airspace.
+	AirspaceSupported bool `json:"airspaceSupported"`
 }
 
 // Response is the payload for GET /api/v1/server/capabilities. The schema is
@@ -213,6 +217,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			ServerTagsSupported:             true,
 			LinkPreviewPolicySync:           true,
 			VanityInvitesSupported:          true,
+			AirspaceSupported:               true,
 		},
 		PolicyVersion: policyVersion,
 	}
