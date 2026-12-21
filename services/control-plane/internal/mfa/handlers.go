@@ -546,31 +546,42 @@ func (h *Handler) loginMethods(ctx context.Context, userID string, primary bool)
 	if paired {
 		methods = withoutMethod(methods, "email")
 	}
-	if primary && h.phone != nil && !phoneRestricted {
-		factor, err := h.phone.ReadFactor(ctx, userID)
+	if !primary || h.phone == nil || phoneRestricted {
+		return requireLoginMethods(methods, paired)
+	}
+	factor, err := h.phone.ReadFactor(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("read phone MFA factor: %w", err)
+	}
+	if factor.Enabled && h.phone.factorEligible(factor) && h.phone.PhoneAvailable() {
+		method, err := h.deliveryLoginMethod(ctx, userID, paired, hasEmail)
 		if err != nil {
-			return nil, fmt.Errorf("read phone MFA factor: %w", err)
+			return nil, err
 		}
-		if factor.Enabled && h.phone.factorEligible(factor) && h.phone.PhoneAvailable() {
-			if !paired {
-				return append(methods, "sms"), nil
-			}
-			if hasEmail && h.emailCodesAllowed() {
-				enabled, err := h.redis.Exists(ctx, fmt.Sprintf(redisKeyEmailSmsEnabledEmail, userID)).Result()
-				if err != nil {
-					return nil, err
-				}
-				if enabled != 0 {
-					return append(methods, "email_phone"), nil
-				}
-			}
-		}
-		if factor.Enabled && len(methods) == 0 {
-			return nil, auth.ErrMFAProofUnavailable
+		if method != "" {
+			methods = append(methods, method)
 		}
 	}
+	return requireLoginMethods(methods, paired || factor.Enabled)
+}
+
+func (h *Handler) deliveryLoginMethod(ctx context.Context, userID string, paired, hasEmail bool) (string, error) {
+	if !paired {
+		return "sms", nil
+	}
+	if !hasEmail || !h.emailCodesAllowed() {
+		return "", nil
+	}
+	enabled, err := h.redis.Exists(ctx, fmt.Sprintf(redisKeyEmailSmsEnabledEmail, userID)).Result()
+	if err != nil || enabled == 0 {
+		return "", err
+	}
+	return "email_phone", nil
+}
+
+func requireLoginMethods(methods []string, required bool) ([]string, error) {
 	// An empty successful projection means password-only sign-in.
-	if paired && len(methods) == 0 {
+	if required && len(methods) == 0 {
 		return nil, auth.ErrMFAProofUnavailable
 	}
 	return methods, nil
@@ -2809,39 +2820,7 @@ func (h *Handler) completeVerifyPurpose(ctx context.Context, c *gin.Context, cla
 		return h.recoveryCompleter.CompleteRecovery(c, claims.UserID, recoveryFactor(verifiedMethod))
 
 	case PurposeLogin:
-		switch claims.CompletionKind {
-		case "", CompletionKindLogin, CompletionKindSSOLink:
-		default:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidMFAChallenge})
-			return false
-		}
-		if h.loginCompleter == nil {
-			h.log.Error("MFA login verified with no login completer wired", "user_id", claims.UserID)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Login completion not configured"})
-			return false
-		}
-		// The key expires with the challenge, which is already claimed.
-		h.delBestEffort(ctx, "Failed to clear MFA challenge remember-me state", claims.UserID, auth.MFAChallengeRememberMeKey(claims.ID))
-		if verifiedMethod == "email" {
-			if completer, ok := h.loginCompleter.(ProofLoginCompleter); ok {
-				validator := func(ctx context.Context, tx *sql.Tx) error {
-					return h.validateStandaloneEmailTx(ctx, tx, claims)
-				}
-				if claims.CompletionKind == CompletionKindSSOLink {
-					return completer.CompleteSSOLinkWithProof(c, claims.UserID, claims.ID, claims.CredentialEpoch, "email", validator)
-				}
-				return completer.CompleteLoginWithProof(c, claims.UserID, rememberMe, claims.CredentialEpoch, claims.PrimaryAuthMethod, validator)
-			}
-		}
-		if claims.CompletionKind == CompletionKindSSOLink {
-			return h.loginCompleter.CompleteSSOLink(c, claims.UserID, claims.ID, claims.CredentialEpoch, verifiedMethod)
-		}
-		primaryAuthMethod, err := normalizePrimaryAuthMethod(claims.PrimaryAuthMethod)
-		if err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidMFAChallenge})
-			return false
-		}
-		return h.loginCompleter.CompleteLogin(c, claims.UserID, rememberMe, claims.CredentialEpoch, primaryAuthMethod)
+		return h.completeLoginChallenge(ctx, c, claims, rememberMe, verifiedMethod)
 
 	case PurposeMFAUpgrade:
 		bypassKey := auth.MFAUpgradeBypassKey(claims.UserID, claims.RefreshSessionID)
@@ -2856,6 +2835,40 @@ func (h *Handler) completeVerifyPurpose(ctx context.Context, c *gin.Context, cla
 		c.JSON(http.StatusOK, gin.H{"verified": true, "purpose": string(purpose), "user_id": claims.UserID})
 		return true
 	}
+}
+
+func (h *Handler) completeLoginChallenge(ctx context.Context, c *gin.Context, claims *ChallengeClaims, rememberMe bool, verifiedMethod string) bool {
+	if !validLoginCompletionKind(claims.CompletionKind) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidMFAChallenge})
+		return false
+	}
+	if h.loginCompleter == nil {
+		h.log.Error("MFA login verified with no login completer wired", "user_id", claims.UserID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Login completion not configured"})
+		return false
+	}
+	// The key expires with the challenge, which is already claimed.
+	h.delBestEffort(ctx, "Failed to clear MFA challenge remember-me state", claims.UserID, auth.MFAChallengeRememberMeKey(claims.ID))
+	if verifiedMethod == "email" {
+		if completer, ok := h.loginCompleter.(ProofLoginCompleter); ok {
+			validator := func(ctx context.Context, tx *sql.Tx) error {
+				return h.validateStandaloneEmailTx(ctx, tx, claims)
+			}
+			if claims.CompletionKind == CompletionKindSSOLink {
+				return completer.CompleteSSOLinkWithProof(c, claims.UserID, claims.ID, claims.CredentialEpoch, "email", validator)
+			}
+			return completer.CompleteLoginWithProof(c, claims.UserID, rememberMe, claims.CredentialEpoch, claims.PrimaryAuthMethod, validator)
+		}
+	}
+	if claims.CompletionKind == CompletionKindSSOLink {
+		return h.loginCompleter.CompleteSSOLink(c, claims.UserID, claims.ID, claims.CredentialEpoch, verifiedMethod)
+	}
+	primaryAuthMethod, err := normalizePrimaryAuthMethod(claims.PrimaryAuthMethod)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidMFAChallenge})
+		return false
+	}
+	return h.loginCompleter.CompleteLogin(c, claims.UserID, rememberMe, claims.CredentialEpoch, primaryAuthMethod)
 }
 
 // normalizePrimaryAuthMethod accepts only methods issued by server-authenticated
@@ -3394,6 +3407,13 @@ func hasEmailOrSms(methods []string) bool {
 	return false
 }
 
+func (h *Handler) allowRecoveryOnlyChange(c *gin.Context, tx *sql.Tx, userID string, requested []string, delivery emailSmsState) bool {
+	if hasEmailOrSms(requested) && h.refuseEmailPhonePairedMutationTx(c, tx, userID) {
+		return false
+	}
+	return !slices.Contains(requested, "sms") || h.syncRecoveryOnlyPhoneTx(c, tx, userID, delivery)
+}
+
 // syncRecoveryOnlyPhoneTx runs under the account lock before reserving the
 // phone for recovery. It writes the failure response if the update must stop.
 func (h *Handler) syncRecoveryOnlyPhoneTx(c *gin.Context, tx *sql.Tx, userID string, delivery emailSmsState) bool {
@@ -3464,10 +3484,7 @@ func (h *Handler) SetRecoveryOnly(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch MFA status"})
 		return
 	}
-	if hasEmailOrSms(requested) && h.refuseEmailPhonePairedMutationTx(c, tx, userID) {
-		return
-	}
-	if restrictPhone && !h.syncRecoveryOnlyPhoneTx(c, tx, userID, delivery) {
+	if !h.allowRecoveryOnlyChange(c, tx, userID, requested, delivery) {
 		return
 	}
 	var enabledMethods []string
@@ -4029,14 +4046,9 @@ func (h *Handler) EmailSmsDisable(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequest})
 		return
 	}
-	var smsEnabled bool
-	if req.Method == "email" {
-		_, enabled, err := h.readEmailSmsEnabled(c.Request.Context(), userID)
-		if err != nil {
-			h.failMFAFactorWrite(c, "Failed to read SMS MFA state before email withdrawal", errMsgFailedDisableEmailSms, err)
-			return
-		}
-		smsEnabled = enabled
+	delivery, ok := h.remainingDeliveryMethods(c, userID, req.Method)
+	if !ok {
+		return
 	}
 	tx, subj, attempt, charged, ok := h.openMFASettingsTx(c, userID, req.mfaStepUpCredentials, lockForNoKeyUpdate)
 	if !ok {
@@ -4051,27 +4063,8 @@ func (h *Handler) EmailSmsDisable(c *gin.Context) {
 	if h.refuseEmailPhonePairedMutationTx(c, tx, userID) {
 		return
 	}
-	if req.Method == "" && h.phone != nil {
-		if err := h.phone.WithdrawTx(ctx, tx, userID); err != nil {
-			h.failMFAFactorWrite(c, "Failed to withdraw phone MFA factor during email/SMS disable", errMsgFailedDisableEmailSms, err)
-			return
-		}
-	}
-	recoveryOnlyQuery := `UPDATE users SET recovery_only_methods = array_remove(array_remove(recovery_only_methods, 'email'), 'sms') WHERE id = $1`
-	if req.Method == "email" {
-		recoveryOnlyQuery = `UPDATE users SET recovery_only_methods = array_remove(recovery_only_methods, 'email') WHERE id = $1`
-	}
-	if _, err := tx.ExecContext(ctx, recoveryOnlyQuery, userID); err != nil {
-		h.log.Error("Failed to clear email/SMS from recovery-only methods", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableEmailSms})
+	if !h.removeDeliveryPolicyTx(c, tx, userID, req.Method) {
 		return
-	}
-	// The new state is known exactly — both off — and subj.MFAMethods is the
-	// inline set LockSubjectTx read under this transaction's lock, so the
-	// flags are written here, in the same transaction, with no Redis read.
-	delivery := emailSmsState{known: true}
-	if req.Method == "email" {
-		delivery.sms = smsEnabled
 	}
 	if err := h.writeMFAFlagsTx(ctx, tx, userID, subj.MFAMethods, delivery); err != nil {
 		h.log.Error("Failed to write MFA flags for email/SMS disable", "error", err)
@@ -4119,6 +4112,39 @@ func (h *Handler) EmailSmsDisable(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "Email/SMS MFA methods disabled"})
+}
+
+func (h *Handler) remainingDeliveryMethods(c *gin.Context, userID, method string) (emailSmsState, bool) {
+	delivery := emailSmsState{known: true}
+	if method == "email" {
+		_, enabled, err := h.readEmailSmsEnabled(c.Request.Context(), userID)
+		if err != nil {
+			h.failMFAFactorWrite(c, "Failed to read SMS MFA state before email withdrawal", errMsgFailedDisableEmailSms, err)
+			return emailSmsState{}, false
+		}
+		delivery.sms = enabled
+	}
+	return delivery, true
+}
+
+func (h *Handler) removeDeliveryPolicyTx(c *gin.Context, tx *sql.Tx, userID, method string) bool {
+	ctx := c.Request.Context()
+	if method == "" && h.phone != nil {
+		if err := h.phone.WithdrawTx(ctx, tx, userID); err != nil {
+			h.failMFAFactorWrite(c, "Failed to withdraw phone MFA factor during email/SMS disable", errMsgFailedDisableEmailSms, err)
+			return false
+		}
+	}
+	recoveryOnlyQuery := `UPDATE users SET recovery_only_methods = array_remove(array_remove(recovery_only_methods, 'email'), 'sms') WHERE id = $1`
+	if method == "email" {
+		recoveryOnlyQuery = `UPDATE users SET recovery_only_methods = array_remove(recovery_only_methods, 'email') WHERE id = $1`
+	}
+	if _, err := tx.ExecContext(ctx, recoveryOnlyQuery, userID); err != nil {
+		h.log.Error("Failed to clear email/SMS from recovery-only methods", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableEmailSms})
+		return false
+	}
+	return true
 }
 
 // readEmailSmsEnabled reports the email and SMS MFA flags from Redis. A

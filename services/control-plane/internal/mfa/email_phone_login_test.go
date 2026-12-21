@@ -128,47 +128,57 @@ func TestEmailPhoneHardenedLogin(t *testing.T) {
 }
 
 func TestEmailPhoneSettings(t *testing.T) {
-	for _, mode := range []string{"enable", "disable", "remove", "paired_remove", "legacy_lower"} {
+	for _, mode := range []string{"enable", "disable", "remove", "paired_remove", "legacy_lower", "restrict_email", "restrict_sms", "withdraw_phone"} {
 		t.Run(mode, func(t *testing.T) {
-			ts, user, seed := pairedAccount(t)
-			active := mode == "disable" || mode == "paired_remove" || mode == "legacy_lower"
-			if active {
-				_, err := ts.DB.Exec(`UPDATE users SET email_phone_hardened=TRUE,email_phone_revision=1,recovery_hardened=TRUE WHERE id=$1`, user.ID)
-				require.NoError(t, err)
-			}
-			code, err := totp.GenerateCode(seed, time.Now().Add(30*time.Second))
-			require.NoError(t, err)
-			path, verb, want := urlRecoveryHardened, http.MethodPut, http.StatusOK
-			body := map[string]any{"password": testPassword, "mfa_code": code}
-			switch mode {
-			case "remove", "paired_remove":
-				path, verb = urlEmailSmsDisable, http.MethodPost
-				body["method"] = "email"
-				if active {
-					want = http.StatusConflict
-				}
-			case "legacy_lower":
-				body["enabled"] = false
-				want = http.StatusConflict
-			default:
-				body["scope"] = "email_phone"
-				body["enabled"] = !active
-			}
-			resp := ts.DoRequest(verb, path, body, testhelpers.AuthHeaders(user.AccessToken))
-			require.Equal(t, want, resp.Code, resp.Body.String())
-			status := ts.DoRequest(http.MethodGet, "/api/v1/mfa/status", nil, testhelpers.AuthHeaders(user.AccessToken))
-			require.Equal(t, http.StatusOK, status.Code, status.Body.String())
-			var state map[string]any
-			testhelpers.ParseJSON(t, status, &state)
-			paired := mode == "enable" || mode == "legacy_lower" || mode == "paired_remove"
-			assert.Equal(t, paired, state["email_phone_hardened"])
-			assert.Equal(t, paired, state["recovery_hardened"])
-			assert.Equal(t, mode != "remove", state["email_mfa_enabled"])
-			assert.Contains(t, state["methods"], "sms")
-			if mode == "remove" {
-				assert.NotContains(t, state["methods"], "email")
-			}
+			checkEmailPhoneSettings(t, mode)
 		})
+	}
+}
+
+func checkEmailPhoneSettings(t *testing.T, mode string) {
+	t.Helper()
+	ts, user, seed := pairedAccount(t)
+	active := mode != "enable" && mode != "remove"
+	if active {
+		_, err := ts.DB.Exec(`UPDATE users SET email_phone_hardened=TRUE,email_phone_revision=1,recovery_hardened=TRUE WHERE id=$1`, user.ID)
+		require.NoError(t, err)
+	}
+	code, err := totp.GenerateCode(seed, time.Now().Add(30*time.Second))
+	require.NoError(t, err)
+	path, verb, want := urlRecoveryHardened, http.MethodPut, http.StatusOK
+	body := map[string]any{"password": testPassword, "mfa_code": code}
+	switch mode {
+	case "remove", "paired_remove":
+		path, verb = urlEmailSmsDisable, http.MethodPost
+		body["method"] = "email"
+		if active {
+			want = http.StatusConflict
+		}
+	case "restrict_email", "restrict_sms":
+		path, want = urlRecoveryOnly, http.StatusConflict
+		body["methods"] = []string{strings.TrimPrefix(mode, "restrict_")}
+	case "withdraw_phone":
+		path, verb, want = "/api/v1/mfa/phone/disable", http.MethodPost, http.StatusConflict
+	case "legacy_lower":
+		body["enabled"] = false
+		want = http.StatusConflict
+	default:
+		body["scope"] = "email_phone"
+		body["enabled"] = !active
+	}
+	resp := ts.DoRequest(verb, path, body, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, want, resp.Code, resp.Body.String())
+	status := ts.DoRequest(http.MethodGet, "/api/v1/mfa/status", nil, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, status.Code, status.Body.String())
+	var state map[string]any
+	testhelpers.ParseJSON(t, status, &state)
+	paired := mode == "enable" || (active && want == http.StatusConflict)
+	assert.Equal(t, paired, state["email_phone_hardened"])
+	assert.Equal(t, paired, state["recovery_hardened"])
+	assert.Equal(t, mode != "remove", state["email_mfa_enabled"])
+	assert.Contains(t, state["methods"], "sms")
+	if mode == "remove" {
+		assert.NotContains(t, state["methods"], "email")
 	}
 }
 
@@ -231,4 +241,21 @@ func TestEmailPhoneChallengeRetainsAttemptsAndDoesNotReuseEmail(t *testing.T) {
 	_, err = ts.DB.Exec(`UPDATE users SET email_phone_hardened=FALSE,email_phone_revision=2 WHERE id=$1`, user.ID)
 	require.NoError(t, err)
 	submit("234567", http.StatusUnauthorized)
+}
+
+func TestEmailPhoneUnavailablePairRetainsOtherSignInOptions(t *testing.T) {
+	ts, user, _ := pairedAccount(t)
+	_, err := ts.DB.Exec(`UPDATE users SET email_phone_hardened=TRUE, recovery_hardened=TRUE, last_login_mfa_method='email_phone' WHERE id=$1`, user.ID)
+	require.NoError(t, err)
+	require.NoError(t, ts.Redis.Del(t.Context(), fmt.Sprintf(redisEmailSMSEnabled, user.ID)).Err())
+	resp := ts.DoRequest(http.MethodPost, urlAuthLogin, map[string]any{"email": user.Email, "password": testPassword}, nil)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	var ch deliveryChallenge
+	testhelpers.ParseJSON(t, resp, &ch)
+	require.NotEmpty(t, ch.Token)
+	assert.Contains(t, ch.Methods, "totp")
+	assert.NotContains(t, ch.Methods, "email_phone")
+	assert.NotContains(t, ch.Methods, "email")
+	assert.NotContains(t, ch.Methods, "sms")
+	assert.NotEqual(t, "email_phone", ch.Default)
 }
