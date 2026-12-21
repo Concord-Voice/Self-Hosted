@@ -56,7 +56,9 @@ const (
 // started.
 func Start(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events securityevent.Emitter, log *slog.Logger) (wait func(), err error) {
 	if cfg == nil {
-		return func() {}, nil
+		return func() {
+			// Nothing was started, so there is nothing to wait for.
+		}, nil
 	}
 	if db == nil || events == nil || log == nil {
 		return nil, errors.New("startup: Start needs a database, an emitter and a logger")
