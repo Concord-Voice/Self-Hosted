@@ -381,12 +381,13 @@ type animatedPolicy struct {
 	message string
 }
 
-// iconAnimatedPolicy refuses an animated icon at every tier — no upload route
-// allows one — with the upload route's "not supported" body.
-func iconAnimatedPolicy() animatedPolicy {
+// iconAnimatedPolicy allows an animated icon only where the server tier
+// grants it, and otherwise answers with the upload route's Mach upsell body.
+func iconAnimatedPolicy(ent entitlements.ServerEntitlement) animatedPolicy {
 	return animatedPolicy{
-		code:    media.CodeAnimatedNotSupported,
-		message: media.MsgAnimatedNotSupported,
+		allowed: ent.AllowAnimatedServerIcon,
+		code:    media.CodeAnimatedServerIconMach,
+		message: media.MsgAnimatedServerIconMach,
 	}
 }
 
@@ -556,14 +557,18 @@ func (h *Handler) CreateServer(c *gin.Context) {
 
 	serverID := uuid.New().String()
 	groundspeed := entitlements.ForServer(entitlements.TierGroundspeed)
-	if refusal := validateCreateDataURL(req.IconURL, maxDataURLLen(groundspeed.MaxServerIconBytes), "Icon", "5MB", iconAnimatedPolicy); refusal != nil {
+	// The animated-icon and animated-banner allowances follow the new server's
+	// starting tier: Groundspeed on a managed instance, self-host on a self-hosted one.
+	serverStartEnt := entitlements.ForServer(h.getServerTier(c.Request.Context(), serverID))
+	iconPolicy := func() animatedPolicy {
+		return iconAnimatedPolicy(serverStartEnt)
+	}
+	if refusal := validateCreateDataURL(req.IconURL, maxDataURLLen(groundspeed.MaxServerIconBytes), "Icon", "5MB", iconPolicy); refusal != nil {
 		refusal.respond(c)
 		return
 	}
-	// The animated-banner allowance is the new server's own starting tier:
-	// Groundspeed on a managed instance, the self-host tier on a self-hosted one.
 	bannerPolicy := func() animatedPolicy {
-		return bannerAnimatedPolicy(entitlements.ForServer(h.getServerTier(c.Request.Context(), serverID)))
+		return bannerAnimatedPolicy(serverStartEnt)
 	}
 	if refusal := validateCreateDataURL(req.BannerURL, maxDataURLLen(groundspeed.MaxServerBannerBytes), "Banner", "5MB", bannerPolicy); refusal != nil {
 		refusal.respond(c)
@@ -810,7 +815,8 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid icon_url format"})
 		return
 	}
-	if refusal := validateMediaURL(iconURL, fmt.Sprintf("/api/v1/media/server-icons/%s", serverID), maxDataURLLen(inlineEnt.MaxServerIconBytes), "Icon", iconAnimatedPolicy); refusal != nil {
+	iconPolicy := func() animatedPolicy { return iconAnimatedPolicy(serverEnt) }
+	if refusal := validateMediaURL(iconURL, fmt.Sprintf("/api/v1/media/server-icons/%s", serverID), maxDataURLLen(inlineEnt.MaxServerIconBytes), "Icon", iconPolicy); refusal != nil {
 		refusal.respond(c)
 		return
 	}
