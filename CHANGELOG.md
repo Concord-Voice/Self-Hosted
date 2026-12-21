@@ -53,6 +53,7 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 ### Fixed
 
+- **Billing & Entitlements:** Applied the Founders-50 discount to Mach 2 and Mach 3 server boosts in addition to Mach 1 while founders pricing is active.
 - **Invites:** Vanity invite downgrade grace windows now update only on actual Mach 2 entitlement transitions instead of resetting on replayed billing reconciles, and vanity invite updates bind through Gin's bounded JSON validator.
 - **Directory:** Operators now see a warning if the audit log cannot record a denied moderation request. The request still returns 403.
 - **Voice:** If bandwidth limits keep changing during connection setup, the server stops retrying and closes the pending transport. It also stops applying limits when the caller leaves.
