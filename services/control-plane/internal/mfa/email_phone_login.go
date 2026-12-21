@@ -34,7 +34,7 @@ func emailProofKey(claims *ChallengeClaims) string {
 	return "mfa_email_proof:" + claims.ID
 }
 
-func (h *Handler) deliveryRevision(ctx context.Context, q stepup.RowQuerier, claims *ChallengeClaims, paired, phone bool) (string, error) {
+func (h *Handler) deliveryRevision(ctx context.Context, q stepup.RowQuerier, claims *ChallengeClaims, paired bool) (string, error) {
 	if paired != claims.EmailPhoneHardened || (paired && (claims.Purpose != PurposeLogin || claims.PrimaryAuthMethod == securityevent.AuthSession || !validLoginCompletionKind(claims.CompletionKind))) {
 		return "", auth.ErrMFAProofInvalid
 	}
@@ -70,7 +70,7 @@ func (h *Handler) deliveryRevision(ctx context.Context, q stepup.RowQuerier, cla
 }
 
 func (h *Handler) validateDelivery(ctx context.Context, q stepup.RowQuerier, claims *ChallengeClaims, paired, phone bool) error {
-	factor, err := h.deliveryRevision(ctx, q, claims, paired, phone)
+	factor, err := h.deliveryRevision(ctx, q, claims, paired)
 	if err != nil || !paired || !phone {
 		return err
 	}
@@ -102,7 +102,7 @@ func (h *Handler) refuseDelivery(c *gin.Context, claims *ChallengeClaims, err er
 
 func (h *Handler) verifyPairedEmail(ctx context.Context, c *gin.Context, req verifyRequest, state verifyChallengeState) {
 	claims := state.claims
-	factor, err := h.deliveryRevision(ctx, h.db, claims, true, false)
+	factor, err := h.deliveryRevision(ctx, h.db, claims, true)
 	if err != nil {
 		h.refuseDelivery(c, claims, err)
 		return

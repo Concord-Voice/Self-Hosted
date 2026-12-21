@@ -112,5 +112,4 @@ func (h *Handler) setEmailPhonePolicy(c *gin.Context, userID string, enabled boo
 	}
 	h.clearTxStepUpAfterCommit(c, userID)
 	c.JSON(http.StatusOK, gin.H{"email_phone_hardened": emailPhoneHardened, "recovery_hardened": recoveryHardened})
-	return
 }

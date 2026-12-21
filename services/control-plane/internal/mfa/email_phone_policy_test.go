@@ -83,7 +83,7 @@ func TestEmailPhonePolicyUnavailableAndRestricted(t *testing.T) {
 	_, err = emailPhoneHardenedTx(ctx, tx, id)
 	require.Error(t, err)
 	claims := &ChallengeClaims{Purpose: PurposeLogin, UserID: id, EmailPhoneHardened: true}
-	_, err = h.deliveryRevision(ctx, tx, claims, true, false)
+	_, err = h.deliveryRevision(ctx, tx, claims, true)
 	require.ErrorIs(t, err, auth.ErrMFAProofUnavailable)
 	require.ErrorIs(t, h.validateStandaloneEmailTx(ctx, tx, claims), auth.ErrMFAProofUnavailable)
 	_, err = db.Exec(`UPDATE users SET email_phone_hardened=true,mfa_methods='{totp,email}',recovery_only_methods='{sms}' WHERE id=$1`, id)
