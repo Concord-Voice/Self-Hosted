@@ -23,6 +23,8 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/api"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/attestation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/startup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
@@ -143,6 +145,14 @@ func runControlPlane() (runErr error) {
 	migrationsVerify, err := parseMigrationsMode(os.Getenv("MIGRATIONS_MODE"))
 	if err != nil {
 		return fmt.Errorf("configure migrations: %w", err)
+	}
+	// Loaded before the database opens too: an operator who set
+	// ACCOUNT_AUTHORITY_URLS gets a refusal naming the variable, never a
+	// server running without the client. Unset, this is nil and nothing
+	// below starts.
+	authorityConfig, err := authorityclient.LoadConfig(os.LookupEnv)
+	if err != nil {
+		return fmt.Errorf("configure account authority client: %w", err)
 	}
 
 	// Initialize logger
@@ -409,8 +419,16 @@ func runControlPlane() (runErr error) {
 	natsClient := runtime.natsClient
 	waitVoiceCommandTransport := startVoiceCommandTransportWorker(cleanupCtx, db, cfg.NATSUrl, log)
 	waitVoiceCommandOutbox := startVoiceCommandOutboxWorker(cleanupCtx, db, cfg.NATSUrl, log)
+	waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger)
+	if err != nil {
+		cleanupCancel()
+		waitVoiceCommandOutbox()
+		waitVoiceCommandTransport()
+		return fmt.Errorf("start account authority client: %w", err)
+	}
 	defer func() {
 		cleanupCancel()
+		waitAuthorityClient()
 		waitVoiceCommandOutbox()
 		waitVoiceCommandTransport()
 	}()
@@ -426,6 +444,7 @@ func runControlPlane() (runErr error) {
 		waitActivityHistoryWorkers()
 		waitTier1ErasureReclaimer()
 		waitFeedbackScreenshots()
+		waitAuthorityClient()
 		waitVoiceCommandOutbox()
 		waitVoiceCommandTransport()
 		if voicePermissionEnforcer != nil {

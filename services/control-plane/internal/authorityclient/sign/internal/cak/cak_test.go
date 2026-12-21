@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -134,7 +135,7 @@ func loadedConfig(t *testing.T, r *authoritytest.Realm) (*authorityclient.Config
 	}
 	pub, creds := t.TempDir(), credentialsDir(t)
 	writeKey(t, creds, credName, r.CAK)
-	writeKey(t, creds, "tls-key", r.CPTLS)
+	writeKey(t, creds, "cp-tls-key", r.CPTLS)
 	trust := ac.TrustEnvelope{Items: [][]byte{r.Current.Signed}}.Encode()
 	require.NotNil(t, trust)
 	public := func(name string, b []byte) string {
@@ -155,7 +156,10 @@ func loadedConfig(t *testing.T, r *authoritytest.Realm) (*authorityclient.Config
 }
 
 func TestForConfigOnALoadedConfig(t *testing.T) {
-	r := authoritytest.NewRealm(t)
+	// The client refuses a delegation that still grants enroll_existing.
+	r := authoritytest.NewRealm(t, func(d *ac.Delegation) {
+		d.Scope = slices.DeleteFunc(d.Scope, func(s string) bool { return s == ac.OpEnrollExisting })
+	})
 	t.Run("the verified key signs", func(t *testing.T) {
 		cfg, _ := loadedConfig(t, r)
 		k, err := ForConfig(cfg)
