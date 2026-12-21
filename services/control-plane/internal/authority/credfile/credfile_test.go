@@ -141,9 +141,12 @@ func TestReadCredentialRefusesAFIFOPromptly(t *testing.T) {
 	if err := syscall.Mkfifo(p, 0o400); err != nil {
 		t.Fatal(err)
 	}
-	// A reader stuck in open(2) is released when a writer opens the FIFO.
+	// A reader stuck in open(2) is released when a writer opens the FIFO. An
+	// O_WRONLY|O_NONBLOCK open fails (ENXIO) while that reader is still
+	// blocked, because it is not yet registered as a reader; an O_RDWR open
+	// never blocks on Linux and counts as the writer, so it releases it.
 	t.Cleanup(func() {
-		if w, err := os.OpenFile(p, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil { // #nosec G304 -- the test's own FIFO
+		if w, err := os.OpenFile(p, os.O_RDWR, 0); err == nil { // #nosec G304 -- the test's own FIFO
 			_ = w.Close()
 		}
 	})
