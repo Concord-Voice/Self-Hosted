@@ -26,35 +26,58 @@ func moduleRoot(t *testing.T) string {
 	return root
 }
 
-// TestNothingInTheServerDependsOnTheClient pins that the client ships
-// dormant: neither the server binary nor the API layer reaches any
-// authorityclient package, directly or through another import. go list runs
-// from the module root.
-func TestNothingInTheServerDependsOnTheClient(t *testing.T) {
-	root := moduleRoot(t)
+// TestOnlyTheServerDependsOnTheClient pins where the client runs: of the
+// commands and the API layer, only cmd/server reaches an authorityclient
+// package, directly or through another import, and it reaches none under
+// sign/. The worker it starts sends bytes already stored, so the server binary
+// carries no signing code. go list runs from the module root.
+func TestOnlyTheServerDependsOnTheClient(t *testing.T) {
+	const module = "github.com/Concord-Voice/Self-Hosted/services/control-plane/"
+	server := module + "cmd/server"
+	client := moduleInternal + "authorityclient"
+	signer := client + "/sign"
 
-	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "./cmd/...", "./internal/api/...")
-	cmd.Dir = root
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-f", `{{.ImportPath}}|{{join .Deps " "}}`, "./cmd/...", "./internal/api/...")
+	cmd.Dir = moduleRoot(t)
 	out, err := cmd.Output()
-	require.NoError(t, err, "go list must run for the dormancy guard to mean anything")
-	deps := strings.Fields(string(out))
-	// Positive controls: the list holds both roots, so an empty or
-	// misdirected run cannot pass.
-	require.True(t, slices.Contains(deps, "github.com/Concord-Voice/Self-Hosted/services/control-plane/cmd/server"))
-	require.True(t, slices.Contains(deps, "github.com/Concord-Voice/Self-Hosted/services/control-plane/cmd/account-authority"))
-	require.True(t, slices.Contains(deps, moduleInternal+"api"))
-	for _, dep := range deps {
-		require.False(t, strings.HasPrefix(dep, moduleInternal+"authorityclient"), "the server depends on %s", dep)
+	require.NoError(t, err, "go list must run for the dependency guard to mean anything")
+	roots := map[string][]string{}
+	for line := range strings.Lines(string(out)) {
+		path, deps, ok := strings.Cut(strings.TrimSpace(line), "|")
+		require.True(t, ok, "unexpected go list line %q", line)
+		roots[path] = strings.Fields(deps)
 	}
+	// Positive controls: the listing holds every root the guard names, so an
+	// empty or misdirected run cannot pass.
+	require.Contains(t, roots, server)
+	require.Contains(t, roots, module+"cmd/account-authority")
+	require.Contains(t, roots, moduleInternal+"api")
+	for path, deps := range roots {
+		for _, dep := range deps {
+			if dep != client && !strings.HasPrefix(dep, client+"/") {
+				continue
+			}
+			if path != server {
+				assert.Failf(t, "only cmd/server may depend on the client", "%s depends on %s", path, dep)
+				continue
+			}
+			assert.False(t, dep == signer || strings.HasPrefix(dep, signer+"/"), "the server depends on %s", dep)
+		}
+	}
+	// Positive control: the server does reach the client, through startup.
+	require.Contains(t, roots[server], client+"/startup")
 }
 
 // TestOnlyTheSignerImportsTheOutbox pins the outbox's Go API, which the
 // table-name walk below cannot see: only sign/txsign, which stores signed
-// requests, and the outbox's own tests import it, tests included. The future
-// worker wiring joins outboxImporters deliberately.
+// requests, startup, which runs the worker, and the outbox's own tests import
+// it, tests included.
 func TestOnlyTheSignerImportsTheOutbox(t *testing.T) {
 	outboxPkg := moduleInternal + "authorityclient/outbox"
-	outboxImporters := []string{moduleInternal + "authorityclient/sign/txsign"}
+	outboxImporters := []string{
+		moduleInternal + "authorityclient/sign/txsign",
+		moduleInternal + "authorityclient/startup",
+	}
 	cmd := exec.CommandContext(t.Context(), "go", "list", "-test", "-f", `{{.ImportPath}}|{{join .Imports " "}}`, "./...")
 	cmd.Dir = moduleRoot(t)
 	out, err := cmd.Output()
@@ -74,8 +97,10 @@ func TestOnlyTheSignerImportsTheOutbox(t *testing.T) {
 		}
 		assert.Contains(t, outboxImporters, pkg, "%s imports the outbox", pkg)
 	}
-	// Positive control: the listing saw the one importer.
-	require.Contains(t, importers, outboxImporters[0])
+	// Positive control: the listing saw every allowed importer.
+	for _, pkg := range outboxImporters {
+		require.Contains(t, importers, pkg)
+	}
 }
 
 // outboxTable is the outbox's table, which migration 000258 creates.

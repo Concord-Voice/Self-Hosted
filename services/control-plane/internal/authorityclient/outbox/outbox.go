@@ -20,7 +20,8 @@
 // request bytes or its intent digest, nor insert a row in any state but
 // pending, and the schema refuses every update of a resolved row; this
 // package needs no such change.
-// Nothing in the server starts a Worker or writes a row yet; it ships dormant.
+// cmd/server runs one Worker through package startup; nothing writes a row
+// until an operation is enabled in sign/txsign.
 package outbox
 
 import (

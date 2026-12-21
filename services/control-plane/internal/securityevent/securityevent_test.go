@@ -43,6 +43,39 @@ func TestWriterEmitsClosedEvent(t *testing.T) {
 	}, readOneJSONLine(t, filepath.Join(dir, "events.jsonl")))
 }
 
+// TestWriterAcceptsAuthorityRefusalReasons pins the two account-authority
+// refusal codes into the closed schema, with the request id as evidence. The
+// control case proves the fixture would count a refusal.
+func TestWriterAcceptsAuthorityRefusalReasons(t *testing.T) {
+	const requestID = "22222222-2222-4222-8222-222222222222"
+	for _, tc := range []struct {
+		reason ReasonCode
+		wire   string
+	}{
+		{ReasonAuthorityRequestRejected, "authority_request_rejected"},
+		{ReasonAuthorityRequestConflict, "authority_request_conflict"},
+	} {
+		t.Run(tc.wire, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			clock := newFakeClock(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
+			w := newWriter(path, ServiceControlPlane, nil, clock.Now, newUUIDv4)
+			// Mutation: leave the code out of the reasons set.
+			w.Emit(context.Background(), Event{EventType: EventSecurityControl, Outcome: OutcomeDenied, Severity: SeverityHigh, ReasonCode: tc.reason, EvidenceRef: requestID})
+			clock.Advance(time.Second)
+			require.NoError(t, w.Close())
+			require.Zero(t, w.Health().ValidationFailures)
+			line := readOneJSONLine(t, path)
+			require.Equal(t, tc.wire, line["reason_code"])
+			require.Equal(t, requestID, line["evidence_ref"])
+		})
+	}
+	t.Run("control: an unknown code is refused", func(t *testing.T) {
+		w := newWriter(filepath.Join(t.TempDir(), "events.jsonl"), ServiceControlPlane, nil, time.Now, newUUIDv4)
+		w.Emit(context.Background(), Event{EventType: EventSecurityControl, Outcome: OutcomeDenied, Severity: SeverityHigh, ReasonCode: "authority_request_unknown", EvidenceRef: requestID})
+		require.Equal(t, uint64(1), w.Health().ValidationFailures)
+	})
+}
+
 func TestWriterRejectsUnknownEnumAndEvidence(t *testing.T) {
 	w := newWriter(filepath.Join(t.TempDir(), "events.jsonl"), ServiceControlPlane, nil, time.Now, newUUIDv4)
 	w.Emit(context.Background(), Event{EventType: EventType("unknown")})

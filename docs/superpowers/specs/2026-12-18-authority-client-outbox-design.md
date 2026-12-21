@@ -32,7 +32,7 @@ Each later step enables its own `TxSign` operations together with their precondi
 1. **Signing is a package tree, not one package.** `sign/internal/cak` holds the key; `sign/txsign` may use the database (it runs inside the handler's transaction and writes the outbox row); `sign/relaysign` must not, and a `go list -deps` test refuses `database/sql` and `lib/pq` in its closure. Each entry package has its own importer allowlist. `send` imports nothing under `sign/`, so a retry can never re-sign.
 2. **Registration uses the same outbox** (`lane = registration`) instead of a separate column on `pending_registrations`, so there is one byte-identical retry path.
 3. **No server-name setting.** `tlspin.ClientConfig` already fixes the server name to `tlspin.ServerName`; a setting that must always equal a constant is removed.
-4. **No wiring in this slice.** A test asserts that neither `cmd/server` nor `internal/api` depends on any `internal/authorityclient` package.
+4. **No wiring in this slice.** A test asserts that neither `cmd/server` nor `internal/api` depends on any `internal/authorityclient` package. *Superseded by the [wiring design](2026-12-20-authority-client-wiring-design.md): `cmd/server` now starts the client when it is configured, and the test allows that but no `sign/...` package.*
 5. **The runtime database role cannot delete outbox rows** or change their stored bytes or keys. This narrows a runtime-role SQL compromise; against a database writer with DDL, the CAK signature over the stored bytes is the control.
 6. **TLS is hybrid post-quantum only** (`SecP384r1MLKEM1024`, TLS 1.3, no classical fallback), through `tlspin`. Message size caps come from `authoritycontract`'s constants, which already reserve room for post-quantum keys and signatures; this slice adds no new limits and passes algorithm identifiers and required capabilities through unchanged.
 
@@ -76,4 +76,4 @@ PRs 2 and 3 may proceed in parallel after PR 1. Each merges dormant.
 
 ## 8. Cost
 
-None while dormant: no connections, goroutines or database load. The migration adds one empty table and one partial index.
+None while dormant: no connections, goroutines or database load. The migration adds one empty table and one partial index. *For a configured server this is superseded by the [wiring design](2026-12-20-authority-client-wiring-design.md) § Cost.*

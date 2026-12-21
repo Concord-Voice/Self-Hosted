@@ -9,7 +9,7 @@
 // plane's authorization key (CAK) and pins its TLS key. A refusal names the
 // variable, never its value.
 //
-// Nothing in the server imports this package yet; it ships dormant.
+// cmd/server loads it at start-up and runs it through package startup.
 package authorityclient
 
 import (

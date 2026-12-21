@@ -82,8 +82,10 @@ type Worker struct {
 	timeout time.Duration
 }
 
-// NewWorker builds a Worker. onSecurityEvent is called once for each row this
-// Worker resolves as rejected or conflict, after the record; onError is
+// NewWorker builds a Worker. onSecurityEvent is called at least once for each
+// row this Worker resolves as rejected or conflict, after the record: when
+// the record's commit result is unknown the event is raised anyway, and a
+// commit that did not land sends and reports the row again; onError is
 // called with OpClaim or OpRecord for each database failure. Neither may be
 // nil, so neither kind of event can be dropped.
 func NewWorker(db *sql.DB, p Poster, onSecurityEvent func(Key, State), onError func(op string, err error)) (*Worker, error) {
@@ -99,7 +101,7 @@ func NewWorker(db *sql.DB, p Poster, onSecurityEvent func(Key, State), onError f
 }
 
 // Run sends due rows one at a time until ctx is done. It waits idlePoll when
-// no row is due or the database fails. Nothing starts it yet.
+// no row is due or the database fails. Package startup runs it.
 func (w *Worker) Run(ctx context.Context) {
 	for ctx.Err() == nil {
 		worked, err := w.step(ctx)
