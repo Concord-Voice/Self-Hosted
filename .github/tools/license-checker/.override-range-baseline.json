@@ -26,6 +26,12 @@
       "resolved": "14.0.6"
     },
     {
+      "consumer": "node_modules/@npmcli/run-script",
+      "dep": "node-gyp",
+      "range": "^12.1.0",
+      "resolved": "13.2.0"
+    },
+    {
       "consumer": "node_modules/@tufjs/models",
       "dep": "minimatch",
       "range": "^10.1.1",
@@ -42,12 +48,6 @@
       "dep": "minimatch",
       "range": "^10.0.3",
       "resolved": "11.0.12"
-    },
-    {
-      "consumer": "node_modules/node-gyp",
-      "dep": "tar",
-      "range": "^7.5.4",
-      "resolved": "8.0.5"
     },
     {
       "consumer": "node_modules/pacote",
