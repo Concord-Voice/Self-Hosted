@@ -2,6 +2,7 @@ package credfile
 
 import (
 	"encoding/binary"
+	"errors"
 	"io/fs"
 	"math"
 	"testing"
@@ -87,6 +88,12 @@ func TestCredentialRule(t *testing.T) {
 	} {
 		if err := credentialRule(c.mode, c.uid, euid, func() ([]byte, error) { return c.acl, nil }); (err == nil) != c.ok {
 			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+	// A root-owned file whose ACL cannot be read is refused, never passed.
+	if euid != 0 {
+		if err := credentialRule(0o400, 0, euid, func() ([]byte, error) { return nil, errors.New("unreadable") }); err == nil {
+			t.Error("a root-owned file with an unreadable ACL passed")
 		}
 	}
 }
