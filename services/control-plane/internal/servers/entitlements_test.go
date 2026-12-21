@@ -24,12 +24,13 @@ func TestGetServerEntitlements_MemberGetsGroundspeed(t *testing.T) {
 	testhelpers.ParseJSON(t, w, &body)
 	ent := body["entitlement"].(map[string]interface{})
 	assert.Equal(t, "groundspeed", ent["Tier"])
-	assert.Equal(t, float64(75), ent["MaxServerCustomEmoji"])
+	assert.Equal(t, float64(100), ent["MaxServerCustomEmoji"])
 	assert.Equal(t, float64(10), ent["MaxServerStickers"])
 	assert.Equal(t, float64(15), ent["MaxServerSoundboards"], "founder entitlement matrix baseline")
 	assert.Equal(t, float64(33_554_432), ent["MaxServerUploadBytes"], "Groundspeed public 32 MB per-file baseline")
 	assert.Equal(t, float64(-1), ent["MaxServerStoragePoolBytes"], "storage sentinel (A11-pending)")
 	assert.Equal(t, false, ent["UnlockServerAudioQualityCaps"])
+	assert.Equal(t, false, ent["AllowAnimatedServerIcon"])
 	assert.Equal(t, float64(0), ent["ServerVideoFloorHeight"], "no server video floor on Groundspeed")
 }
 
@@ -50,6 +51,7 @@ func TestGetServerEntitlements_SelfHostedMemberGetsSelfHost(t *testing.T) {
 	ent := body["entitlement"].(map[string]interface{})
 	assert.Equal(t, "selfhost", ent["Tier"])
 	assert.Equal(t, true, ent["UnlockServerAudioQualityCaps"])
+	assert.Equal(t, true, ent["AllowAnimatedServerIcon"])
 	assert.Equal(t, float64(-1), ent["MaxServerCustomEmoji"], "selfhost is uncapped")
 	assert.Equal(t, float64(-1), ent["MaxServerUploadBytes"], "selfhost is uncapped")
 }

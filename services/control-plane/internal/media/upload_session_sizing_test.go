@@ -17,8 +17,9 @@ func TestChunkedPlaintextBytes_RoundTripsAtEveryBoundary(t *testing.T) {
 		AttachmentChunkPlaintextBytes - 1,
 		AttachmentChunkPlaintextBytes,
 		AttachmentChunkPlaintextBytes + 1,
-		33_554_432,  // free tier
-		268_435_456, // premium tier
+		33_554_432,    // free tier
+		268_435_456,   // Mach 1 tier (256 MiB)
+		1_073_741_824, // Supersonic / Mach 3 tier (1 GiB)
 	} {
 		ct := ChunkedCiphertextBytes(pt)
 		got, err := ChunkedPlaintextBytes(ct, TotalChunksFor(pt))
@@ -84,13 +85,13 @@ func TestChunkedPlaintextBytes_NeverReturnsANonPositivePlaintext(t *testing.T) {
 	}
 }
 
-func TestPremiumCeilingOverheadIs924Bytes(t *testing.T) {
-	const premium int64 = 268_435_456
-	require.Equal(t, int64(32), TotalChunksFor(premium))
-	// 28 header + 28*32 per-chunk = 924. The client's
+func TestPremiumCeilingOverheadIs3612Bytes(t *testing.T) {
+	const premium int64 = 1_073_741_824
+	require.Equal(t, int64(128), TotalChunksFor(premium))
+	// 28 header + 28*128 per-chunk = 3612. The client's
 	// MAX_DECRYPTABLE_ATTACHMENT_BYTES derives the same number; if these two
 	// ever disagree, a maximum-size premium file becomes undownloadable.
-	require.Equal(t, premium+924, ChunkedCiphertextBytes(premium))
+	require.Equal(t, premium+3612, ChunkedCiphertextBytes(premium))
 }
 
 func TestLegacyEnvelopeOverheadMatchesTheClientFormat(t *testing.T) {
