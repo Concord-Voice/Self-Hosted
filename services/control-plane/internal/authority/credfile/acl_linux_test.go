@@ -80,7 +80,7 @@ func TestACLOnlyOwner(t *testing.T) {
 	}
 	const undef = 0xffffffff
 	open := func(name string) *os.File {
-		f, err := os.Open(filepath.Join(dir, name))
+		f, err := os.OpenInRoot(dir, name)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -10,8 +10,8 @@ import (
 	"github.com/stripe/stripe-go/v87"
 )
 
-// Server-boost catalog (Mach 1–3). Founders-50 and the 30-day free trial apply
-// exclusively to Mach 1; Mach 2 and Mach 3 always carry standard pricing only.
+// Server-boost catalog (Mach 1–3). Founders-50 applies to all Mach tiers while
+// founders pricing is active; the 30-day free trial applies exclusively to Mach 1.
 var serverCatalogPrices = []catalogPrice{
 	{lookupKey: LookupKeyMach1Monthly, plan: PlanMach1, unitAmount: 499, interval: stripe.PriceRecurringIntervalMonth},
 	{lookupKey: LookupKeyMach1Yearly, plan: PlanMach1, unitAmount: 5489, interval: stripe.PriceRecurringIntervalYear},
@@ -131,10 +131,10 @@ func (s *Service) ServerPlans(c *gin.Context) {
 		}
 		if p.plan == PlanMach1 {
 			entry.TrialDays = checkoutTrialDays
-			if founders {
-				amount := foundersUnitAmount(p.unitAmount)
-				entry.FoundersUnitAmount = &amount
-			}
+		}
+		if founders {
+			amount := foundersUnitAmount(p.unitAmount)
+			entry.FoundersUnitAmount = &amount
 		}
 		resp.Plans = append(resp.Plans, entry)
 	}
