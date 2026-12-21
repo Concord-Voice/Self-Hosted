@@ -66,6 +66,14 @@ func TestOnlyTheServerDependsOnTheClient(t *testing.T) {
 	}
 	// Positive control: the server does reach the client, through startup.
 	require.Contains(t, roots[server], client+"/startup")
+
+	// Nor does the server carry the authority's own signing key or store: it
+	// reads credentials (credfile) and pins TLS (tlspin), nothing more.
+	for _, pkg := range []string{"authority/signer", "authority/store"} {
+		assert.NotContains(t, roots[server], moduleInternal+pkg, "the server depends on the authority's %s", pkg)
+		// Positive control: the authority's command does, so the name is right.
+		require.Contains(t, roots[module+"cmd/account-authority"], moduleInternal+pkg)
+	}
 }
 
 // TestOnlyTheSignerImportsTheOutbox pins the outbox's Go API, which the

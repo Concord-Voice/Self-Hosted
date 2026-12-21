@@ -45,7 +45,7 @@ All-or-nothing, read by `authorityclient.LoadConfig`:
 | `ACCOUNT_AUTHORITY_URLS` | 1 to 3 `https` URLs. Unset: the client is disabled. |
 | `ACCOUNT_AUTHORITY_TRUST_PATH` | The realm's trust file |
 | `ACCOUNT_AUTHORITY_ANCHORS_PATH` | The realm's anchors |
-| `ACCOUNT_AUTHORITY_CREDENTIALS_DIR` | Holds `cak` and `tls-key`, each a P-384 PKCS#8 key, read by `credfile` |
+| `ACCOUNT_AUTHORITY_CREDENTIALS_DIR` | Holds `cak` and `cp-tls-key` (`tls-key` until the wiring slice renamed it to match the installer), each a P-384 PKCS#8 key, read by `credfile` |
 
 If `ACCOUNT_AUTHORITY_URLS` is set and any other variable is missing, loading fails. At load, the CAK's public key must be one the trust file lists for the CP, and the CP's TLS key must be pinned there.
 

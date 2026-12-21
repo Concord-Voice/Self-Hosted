@@ -58,7 +58,15 @@ const (
 const (
 	OpClaim  = "claim"
 	OpRecord = "record"
+	OpSend   = "send"
 )
+
+// RetryError is what onError receives with OpSend: a send whose answer left
+// the row pending. Class is one of the worker's fixed error classes, the value
+// stored in last_error_class, and never text from the answer or the error.
+type RetryError struct{ Class string }
+
+func (e *RetryError) Error() string { return "outbox: send left the row pending: " + e.Class }
 
 // Poster sends stored bytes to the authority. *send.Client is the one
 // implementation; tests use a fake.
@@ -85,9 +93,12 @@ type Worker struct {
 // NewWorker builds a Worker. onSecurityEvent is called at least once for each
 // row this Worker resolves as rejected or conflict, after the record: when
 // the record's commit result is unknown the event is raised anyway, and a
-// commit that did not land sends and reports the row again; onError is
-// called with OpClaim or OpRecord for each database failure. Neither may be
-// nil, so neither kind of event can be dropped.
+// commit that did not land sends and reports the row again. A process that
+// stops after the commit and before the hook runs raises no event; the row
+// keeps the refusal. onError is called with OpClaim or OpRecord for each
+// database failure, and with OpSend and a *RetryError for each send that
+// leaves the row pending. Neither may be nil, so neither kind of event can be
+// dropped.
 func NewWorker(db *sql.DB, p Poster, onSecurityEvent func(Key, State), onError func(op string, err error)) (*Worker, error) {
 	if db == nil || p == nil || onSecurityEvent == nil || onError == nil {
 		return nil, errors.New("outbox: NewWorker needs a database, a poster and both hooks")
@@ -168,14 +179,16 @@ type claim struct {
 // claimDue leases the earliest due pending row that no other sender holds,
 // or returns nil. It is one statement, so its transaction is as short as it
 // can be; SKIP LOCKED passes over a row another claim is taking, and
-// claimTimeout bounds the waits it does not cover. presencehook's pooled-lock
+// claimTimeout bounds the waits it does not cover. The count saturates at the
+// column's maximum: an overflow would fail the statement on the same row at
+// every poll and stop the worker for every row. presencehook's pooled-lock
 // guard pins this function's exact source: change it only with that guard.
 func (w *Worker) claimDue(ctx context.Context) (*claim, error) {
 	cctx, cancel := context.WithTimeout(ctx, claimTimeout)
 	defer cancel()
 	now := w.now()
 	return scanClaim(w.db.QueryRowContext(cctx, `UPDATE authority_outbox o
-		SET claimed_until = $2, attempts = o.attempts + 1
+		SET claimed_until = $2, attempts = LEAST(o.attempts, 2147483646) + 1
 		FROM (SELECT account_id, request_id FROM authority_outbox
 			WHERE state = 'pending' AND next_attempt_at <= $1
 			AND (claimed_until IS NULL OR claimed_until <= $1)
@@ -191,7 +204,7 @@ func (w *Worker) claimKey(ctx context.Context, key Key) (*claim, error) {
 	cctx, cancel := context.WithTimeout(ctx, claimTimeout)
 	defer cancel()
 	c, err := scanClaim(w.db.QueryRowContext(cctx, `UPDATE authority_outbox
-		SET claimed_until = $3, attempts = attempts + 1
+		SET claimed_until = $3, attempts = LEAST(attempts, 2147483646) + 1
 		WHERE account_id = $1 AND request_id = $2 AND state = 'pending'
 		RETURNING account_id, request_id, endpoint, lane, body, attempts`,
 		key.AccountID, key.RequestID, w.now().Add(leaseDuration)))
@@ -231,6 +244,12 @@ func (w *Worker) attemptAndSettle(ctx context.Context, c claim) error {
 	status, body, err := w.poster.Post(sctx, c.lane, c.endpoint, c.body)
 	cancel()
 	v := classify(c.key, c.endpoint, status, body, err)
+	// A retry is reported, so a client that can deliver nothing (a wrong URL,
+	// a pin that does not match) is visible. A send cut off by shutdown is not
+	// a failure, as on the claim and the record.
+	if v.state == StatePending && ctx.Err() == nil {
+		w.onError(OpSend, &RetryError{Class: v.class})
+	}
 	rctx, rcancel := context.WithTimeout(ctx, recordTimeout)
 	defer rcancel()
 	if err := w.settle(rctx, c, v); err != nil {

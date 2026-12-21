@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"errors"
+	"math"
 	"net/http"
 	"os"
 	"sync"
@@ -141,6 +143,7 @@ type events struct {
 	mu       sync.Mutex
 	security []State
 	errs     []string
+	retries  []string // the class of each OpSend report
 }
 
 func (e *events) onSecurity(_ Key, s State) {
@@ -149,10 +152,14 @@ func (e *events) onSecurity(_ Key, s State) {
 	e.security = append(e.security, s)
 }
 
-func (e *events) onError(op string, _ error) {
+func (e *events) onError(op string, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.errs = append(e.errs, op)
+	var r *RetryError
+	if errors.As(err, &r) {
+		e.retries = append(e.retries, r.Class)
+	}
 }
 
 func (e *events) securityEvents() []State {
@@ -345,6 +352,45 @@ func TestAnExpiredLeaseMakesTheRowClaimableAgain(t *testing.T) {
 	assert.Equal(t, 2, cl.attempts)
 }
 
+// The runtime role may write attempts, so a row at the column's maximum must
+// not overflow the claim: the failed statement would leave that row first in
+// line at every poll and stop the worker for every row behind it.
+func TestAClaimAtTheMaximumAttemptsCountDoesNotOverflow(t *testing.T) {
+	db := outboxDB(t)
+	stuck := pendingRow(t, send.EndpointTransactions, send.LaneMain)
+	insert(t, db, stuck)
+	_, err := db.ExecContext(t.Context(), `UPDATE authority_outbox
+		SET attempts = 2147483647, next_attempt_at = '-infinity'
+		WHERE account_id = $1 AND request_id = $2`, stuck.AccountID, stuck.RequestID)
+	require.NoError(t, err)
+	w, _, ev := testWorker(t, db, fakePoster(nil))
+
+	// Mutation: drop the LEAST in claimDue, and this fails with 22003.
+	cl, err := w.claimDue(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, cl)
+	assert.Equal(t, stuck.Key, cl.key)
+	assert.Equal(t, math.MaxInt32, cl.attempts, "the count saturates")
+
+	// Mutation: drop the LEAST in claimKey.
+	_, err = db.ExecContext(t.Context(), `UPDATE authority_outbox SET claimed_until = NULL
+		WHERE account_id = $1 AND request_id = $2`, stuck.AccountID, stuck.RequestID)
+	require.NoError(t, err)
+	cl, err = w.claimKey(t.Context(), stuck.Key)
+	require.NoError(t, err)
+	require.NotNil(t, cl)
+	assert.Equal(t, math.MaxInt32, cl.attempts)
+	assert.Empty(t, ev.errs)
+
+	// The row behind it is still claimed while the first one holds its lease.
+	next := pendingRow(t, send.EndpointTransactions, send.LaneMain)
+	insert(t, db, next)
+	cl, err = w.claimDue(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, cl)
+	assert.Equal(t, next.Key, cl.key)
+}
+
 func TestEachOutcomeIsRecordedOnce(t *testing.T) {
 	db := outboxDB(t)
 	for _, s := range []State{StateCommitted, StateRefused, StateRejected, StateConflict} {
@@ -445,7 +491,10 @@ func TestA503KeepsTheRowPendingWithBackoff(t *testing.T) {
 	assert.Equal(t, 2, got.Attempts)
 	assert.WithinDuration(t, c.now().Add(2*time.Second), got.NextAttemptAt, time.Millisecond, "the ceiling doubles")
 	assert.Empty(t, ev.securityEvents())
-	assert.Empty(t, ev.errs)
+	// Each retry reaches the error hook with its class, so a client that
+	// delivers nothing is visible. Mutation: drop the report, and this is empty.
+	assert.Equal(t, []string{OpSend, OpSend}, ev.errs)
+	assert.Equal(t, []string{classUnavailable, classUnavailable}, ev.retries)
 }
 
 // The per-request deadline reaches the send, and its expiry keeps the row
@@ -651,10 +700,14 @@ func TestADatabaseFailureReachesTheErrorHook(t *testing.T) {
 	})
 	// The database goes away while the answer is in flight: the record
 	// fails, reaches the hook as a record failure, and Deliver returns it.
-	for name, answer := range map[string]func(Key) (int, []byte){
-		"a retry record": func(Key) (int, []byte) { return http.StatusServiceUnavailable, nil },
-		"a final record": func(k Key) (int, []byte) { return http.StatusOK, committedBody(t, k) },
+	for name, tc := range map[string]struct {
+		answer func(Key) (int, []byte)
+		errs   []string
+	}{
+		"a retry record": {func(Key) (int, []byte) { return http.StatusServiceUnavailable, nil }, []string{OpSend, OpRecord}},
+		"a final record": {func(k Key) (int, []byte) { return http.StatusOK, committedBody(t, k) }, []string{OpRecord}},
 	} {
+		answer := tc.answer
 		t.Run(name, func(t *testing.T) {
 			r := pendingRow(t, send.EndpointTransactions, send.LaneMain)
 			insert(t, db, r)
@@ -667,7 +720,7 @@ func TestADatabaseFailureReachesTheErrorHook(t *testing.T) {
 			}))
 			_, err := w.Deliver(t.Context(), r.Key)
 			require.Error(t, err)
-			assert.Equal(t, []string{OpRecord}, ev.errs)
+			assert.Equal(t, tc.errs, ev.errs)
 			got := read(t, db, r.Key)
 			assert.Equal(t, StatePending, got.State, "nothing was recorded")
 		})
@@ -678,21 +731,31 @@ func TestADatabaseFailureReachesTheErrorHook(t *testing.T) {
 // failure: the lease runs out and the row is sent again.
 func TestAShutdownDuringTheSendRecordsNothing(t *testing.T) {
 	db := outboxDB(t)
-	r := pendingRow(t, send.EndpointTransactions, send.LaneMain)
-	insert(t, db, r)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	w, _, ev := testWorker(t, db, fakePoster(func(context.Context, send.Lane, send.Endpoint, []byte) (int, []byte, error) {
-		cancel()
-		return http.StatusOK, committedBody(t, r.Key), nil
-	}))
-	_, err := w.Deliver(ctx, r.Key)
-	require.ErrorIs(t, err, context.Canceled)
-	assert.Empty(t, ev.errs)
-	got := read(t, db, r.Key)
-	assert.Equal(t, StatePending, got.State)
-	assert.Equal(t, 1, got.Attempts)
-	assert.False(t, got.ClaimedUntil.IsZero(), "the lease stands until it runs out")
+	// A send the shutdown cut short is not a retry to report, whether the
+	// answer arrived or the send failed with the cancelled context.
+	// Mutation: drop the ctx.Err() check, and the failed send reports OpSend.
+	for name, answer := range map[string]func(Key) (int, []byte, error){
+		"the answer arrived": func(k Key) (int, []byte, error) { return http.StatusOK, committedBody(t, k), nil },
+		"the send failed":    func(Key) (int, []byte, error) { return 0, nil, context.Canceled },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := pendingRow(t, send.EndpointTransactions, send.LaneMain)
+			insert(t, db, r)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			w, _, ev := testWorker(t, db, fakePoster(func(context.Context, send.Lane, send.Endpoint, []byte) (int, []byte, error) {
+				cancel()
+				return answer(r.Key)
+			}))
+			_, err := w.Deliver(ctx, r.Key)
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Empty(t, ev.errs)
+			got := read(t, db, r.Key)
+			assert.Equal(t, StatePending, got.State)
+			assert.Equal(t, 1, got.Attempts)
+			assert.False(t, got.ClaimedUntil.IsZero(), "the lease stands until it runs out")
+		})
+	}
 }
 
 // closedDB is a pool on the test database that is already closed, so every

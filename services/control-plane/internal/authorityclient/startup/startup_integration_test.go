@@ -3,9 +3,12 @@ package startup
 import (
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"database/sql"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"runtime"
 	"testing"
 	"time"
 
@@ -13,6 +16,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/tlspin"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/outbox"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
@@ -66,14 +71,19 @@ func TestARefusedRowEmitsItsEventThroughTheHooks(t *testing.T) {
 			key := storeRow(t, db)
 			events := &recorder{}
 			log, sink := newLog()
-			h := newHooks(events, log, time.Now)
-			w, err := outbox.NewWorker(db, tc.answer, h.securityEvent, h.databaseError)
+			w, err := newWorker(db, tc.answer, events, log, time.Now)
 			require.NoError(t, err)
 
 			got, err := w.Deliver(t.Context(), key)
 			if tc.state == outbox.StatePending {
 				require.ErrorIs(t, err, outbox.ErrPending)
 				assert.Empty(t, events.all())
+				// The retry is logged by its class, so a client that delivers
+				// nothing is visible.
+				lines := sink.lines(t)
+				require.Len(t, lines, 1)
+				assert.Equal(t, classSend, lines[0]["failure_class"])
+				assert.Equal(t, "unavailable", lines[0]["retry_class"])
 				return
 			}
 			require.NoError(t, err)
@@ -88,6 +98,58 @@ func TestARefusedRowEmitsItsEventThroughTheHooks(t *testing.T) {
 			assert.Empty(t, sink.text(), "a recorded refusal logs nothing")
 		})
 	}
+}
+
+// TestStartReportsARefusalThroughTheCallersEmitter runs the client Start
+// builds, against an authority node pinned by the realm, and checks that the
+// worker's own loop sends a stored row and that its refusal reaches the
+// emitter the caller passed.
+func TestStartReportsARefusalThroughTheCallersEmitter(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("credentials are read only on Linux (credfile)")
+	}
+	if os.Getenv("DATABASE_URL") == "" {
+		t.Skip("DATABASE_URL must explicitly select an isolated database")
+	}
+	db, _ := testdb.SetupTestDB(t)
+	admin := testdb.AdminDB(t)
+	truncate := func() {
+		_, err := admin.Exec(`TRUNCATE authority_outbox`)
+		require.NoError(t, err)
+	}
+	truncate()
+	t.Cleanup(truncate)
+
+	r := newRealm(t)
+	cert, err := tlspin.Mint(r.TLSKey, x509.ExtKeyUsageServerAuth)
+	require.NoError(t, err)
+	refusal := ac.ErrorEnvelope{Code: string(ac.ErrorMalformed)}.Encode()
+	require.NotNil(t, refusal)
+	node := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(refusal)
+	}))
+	node.TLS = tlspin.ServerConfig(cert)
+	node.StartTLS()
+	t.Cleanup(node.Close)
+
+	env := realmEnv(t, r, node.URL)
+	cfg, err := authorityclient.LoadConfig(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	key := storeRow(t, db)
+
+	events := &recorder{}
+	log, _ := newLog()
+	ctx, cancel := context.WithCancel(t.Context())
+	wait, err := Start(ctx, cfg, db, events, log)
+	require.NoError(t, err)
+	t.Cleanup(func() { cancel(); wait() })
+
+	// Mutation: have Start hand the worker another emitter, and nothing arrives.
+	require.Eventually(t, func() bool { return len(events.all()) == 1 }, 20*time.Second, 20*time.Millisecond)
+	assert.Equal(t, securityevent.ReasonAuthorityRequestRejected, events.all()[0].ReasonCode)
+	assert.Equal(t, key.RequestID.String(), events.all()[0].EvidenceRef)
 }
 
 // storeRow inserts one pending row and returns its key.

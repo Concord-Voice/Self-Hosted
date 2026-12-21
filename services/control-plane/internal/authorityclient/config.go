@@ -37,10 +37,12 @@ const (
 	EnvCredentialsDir = "ACCOUNT_AUTHORITY_CREDENTIALS_DIR"
 )
 
-// The credentials read from EnvCredentialsDir, each a P-384 PKCS#8 key.
+// The credentials read from EnvCredentialsDir, each a P-384 PKCS#8 key. The
+// names are the ones selfhost-authority.sh writes into the realm's cp/
+// directory; its tls-key is the authority's own key and lives elsewhere.
 const (
 	credCAK = "cak"
-	credTLS = "tls-key"
+	credTLS = "cp-tls-key" // #nosec G101 -- a file name, not a credential.
 )
 
 // Config is the loaded configuration. It holds the TLS key unexported and
@@ -175,10 +177,17 @@ func dropKey(k *ecdsa.PrivateKey) {
 
 // readEnv is LoadConfig's pure half: enabled is false when the URL list is
 // unset. Set, even to the empty string, the list must parse and every other
-// variable must be a clean absolute path.
+// variable must be a clean absolute path. Unset while another of the
+// variables is set is refused, so a misspelt switch is never a client that is
+// silently off.
 func readEnv(lookup func(string) (string, bool)) (e env, enabled bool, err error) {
 	raw, set := lookup(EnvURLs)
 	if !set {
+		for _, name := range []string{EnvTrustPath, EnvAnchorsPath, EnvCredentialsDir} {
+			if _, ok := lookup(name); ok {
+				return env{}, false, fmt.Errorf("%s is set but %s is not", name, EnvURLs)
+			}
+		}
 		return env{}, false, nil
 	}
 	if e.urls, err = parseURLs(raw); err != nil {
@@ -274,6 +283,12 @@ func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey, 
 	}
 	if !validAt(d, now) {
 		return nil, fmt.Errorf("%s: the current delegation is not valid at load time", EnvTrustPath)
+	}
+	// A realm created before the authority stopped granting enroll_existing
+	// keeps it until its operator runs renew. The client does not start under
+	// such a delegation, so no release depends on that renew having happened.
+	if slices.Contains(d.Scope, ac.OpEnrollExisting) {
+		return nil, fmt.Errorf("%s: the current delegation grants %s: run the authority's renew first", EnvTrustPath, ac.OpEnrollExisting)
 	}
 	cakPoint, err := point(cak)
 	if err != nil {
