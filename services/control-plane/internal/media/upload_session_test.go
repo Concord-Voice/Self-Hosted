@@ -1227,6 +1227,7 @@ func TestAttachmentPartSizesTileTheBlobExactly(t *testing.T) {
 		AttachmentChunkPlaintextBytes + 1,
 		AttachmentChunkPlaintextBytes * 3,
 		268_435_456,
+		1_073_741_824,
 	} {
 		total := TotalChunksFor(plaintext)
 		var sum int64

@@ -8,7 +8,8 @@
 //
 // A credential must then be a regular file owned by the effective uid, closed
 // to group and other, with no write bit and no ACL entry that grants another
-// user or any group, and it is read up to a fixed cap. A trust file is public:
+// user or any group, or the root-owned file systemd's LoadCredential= writes
+// (see credentialRule), and it is read up to a fixed cap. A trust file is public:
 // it must be a regular file owned by root or the effective uid that neither
 // group nor other can write, and it is read up to the caller's limit.
 //
@@ -22,6 +23,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -47,6 +49,50 @@ func FileRule(mode fs.FileMode, uid, euid uint32, noWrite bool) error {
 	return nil
 }
 
+// credentialRule is F2 for a credential, on the open file's mode and owner,
+// then its ACL, which acl reads (nil when it has none) only once the mode and
+// owner pass. Owned by the euid, it is FileRule and the ACL rule. Owned by root, it is the layout systemd's LoadCredential= writes where
+// the credential filesystem has ACLs (v255 write_credential: mode 0400, then a
+// read entry for the service user): an ACL that passes the ACL rule and names
+// the euid with read, and a mode with no write and no other bit. The group
+// bits are then the mask, which only that euid entry uses, since the owning
+// group grants nothing; and the euid, not owning the file, cannot chmod it.
+func credentialRule(mode fs.FileMode, uid, euid uint32, readACL func() ([]byte, error)) error {
+	if uid != 0 || euid == 0 {
+		if err := FileRule(mode, uid, euid, true); err != nil {
+			return err
+		}
+		acl, err := readACL()
+		if err != nil || acl == nil {
+			return err
+		}
+		return checkACL(acl, euid)
+	}
+	switch {
+	case !mode.IsRegular():
+		return errors.New("not a regular file")
+	case mode.Perm()&^0o440 != 0:
+		return errors.New("owned by root and writable or open to other")
+	}
+	acl, err := readACL()
+	if err != nil {
+		return err
+	}
+	if acl == nil {
+		return errors.New("owned by root with no ACL naming the euid")
+	}
+	if err := checkACL(acl, euid); err != nil {
+		return err
+	}
+	for e := acl[4:]; len(e) > 0; e = e[8:] {
+		if binary.LittleEndian.Uint16(e) == aclTagUser && binary.LittleEndian.Uint32(e[4:]) == euid &&
+			binary.LittleEndian.Uint16(e[2:])&4 != 0 {
+			return nil
+		}
+	}
+	return errors.New("owned by root with no ACL naming the euid")
+}
+
 // dirRule is F2's parent half: only the immediate parent, owned by root or
 // euid, with no group or other write bit. systemd's credential directory,
 // compose's /run/secrets (0755, root) and a t.TempDir() all pass.
@@ -64,9 +110,11 @@ func dirRule(mode fs.FileMode, uid, euid uint32) error {
 
 // Geteuid is the effective uid as the kernel's uid_t. A value outside it,
 // which no Unix kernel reports, is an error, never an owner a rule compares.
+// So is MaxUint32 ((uid_t)-1, never a real uid), which OwnerOf returns for a
+// file whose owner is unknown, so that owner can never equal the euid.
 func Geteuid() (uint32, error) {
 	id := os.Geteuid()
-	if id < 0 || id > math.MaxUint32 {
+	if id < 0 || id >= math.MaxUint32 { // MaxUint32 is OwnerOf's no-owner value
 		return 0, errors.New("the euid is outside uid_t")
 	}
 	return uint32(id), nil
@@ -186,10 +234,7 @@ func readCredential(dir, name string) ([]byte, error) {
 		return nil, fmt.Errorf("credential %s: %w", name, err)
 	}
 	defer func() { _ = f.Close() }()
-	if err := FileRule(fi.Mode(), OwnerOf(fi), euid, true); err != nil {
-		return nil, fmt.Errorf("credential %s: %w", name, err)
-	}
-	if err := ACLOnlyOwner(f, euid); err != nil {
+	if err := credentialRule(fi.Mode(), OwnerOf(fi), euid, func() ([]byte, error) { return readACL(f) }); err != nil {
 		return nil, fmt.Errorf("credential %s: %w", name, err)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, credMax+1))
