@@ -446,7 +446,7 @@ func (s *Service) resolveCheckoutPriceAndCoupon(c *gin.Context, plan, interval s
 		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
 		return nil, false
 	}
-	if plan == PlanMach1 && s.foundersActive() {
+	if s.foundersActive() {
 		if err := s.verifyFoundersCoupon(ctx); err != nil {
 			s.logCatalogFailure(err)
 			abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
@@ -613,7 +613,7 @@ func (s *Service) serverSessionParams(serverID, userID uuid.UUID, cus string, pr
 	if trialEligible && plan == PlanMach1 {
 		params.SubscriptionData.TrialPeriodDays = stripe.Int64(checkoutTrialDays)
 	}
-	if plan == PlanMach1 && s.foundersActive() {
+	if s.foundersActive() {
 		params.Discounts = []*stripe.CheckoutSessionCreateDiscountParams{{Coupon: stripe.String(CouponFoundersID)}}
 	}
 	if s.Billing.AutomaticTax {
