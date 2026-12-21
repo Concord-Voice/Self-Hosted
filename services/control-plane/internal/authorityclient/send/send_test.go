@@ -10,9 +10,11 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/store"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/tlspin"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 )
@@ -239,6 +242,22 @@ func TestAnOversizeRequestIsRefusedBeforeAnyIO(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, int64(1), n.hits.Load())
+}
+
+func TestAnOversizeDeviceRequestIsRefusedBeforeAnyIO(t *testing.T) {
+	require.Equal(t, store.BodyCapDevice, DeviceRequestCap, "the device cap must equal the authority's")
+	require.Less(t, DeviceRequestCap, RequestCap)
+	n := newNode(t, answer(http.StatusOK, okBody))
+	c := newClient(t, []string{n.srv.URL}, n)
+	_, _, err := c.Post(ctx(t), LaneMain, EndpointDeviceTransactions, make([]byte, DeviceRequestCap+1))
+	require.ErrorIs(t, err, ErrRequestTooLarge)
+	assert.Zero(t, n.conns.Load(), "no connection was opened")
+
+	// Control: a device body exactly at its cap is sent.
+	status, _, err := c.Post(ctx(t), LaneMain, EndpointDeviceTransactions, make([]byte, DeviceRequestCap))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Zero(t, RequestCapFor("/v1/signer"))
 }
 
 func TestAnOversizeResponseIsRefused(t *testing.T) {
@@ -460,6 +479,12 @@ func TestPostRefusesAnUnknownEndpointOrLane(t *testing.T) {
 func TestNewRefusesWhatItCannotPin(t *testing.T) {
 	_, err := New(nil, p384(t), [][]byte{point(t, p384(t))})
 	require.Error(t, err)
+	// WalkTimeout assumes at most MaxNodes nodes.
+	four := []string{"https://a.test", "https://b.test", "https://c.test", "https://d.test"}
+	_, err = New(four, p384(t), [][]byte{point(t, p384(t))})
+	require.ErrorContains(t, err, "need 1 to 3 authority URLs")
+	_, err = New(four[:MaxNodes], p384(t), [][]byte{point(t, p384(t))})
+	require.NoError(t, err)
 	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	_, err = New([]string{"https://a.test"}, p256, [][]byte{point(t, p384(t))})
@@ -475,4 +500,91 @@ func TestQuietDropsTheAddress(t *testing.T) {
 		Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}, Err: errors.New("connection refused")}))
 	assert.Equal(t, "dial: connection refused", err.Error())
 	assert.NotContains(t, err.Error(), addr)
+}
+
+// TestTheWalkMovesPastANodeThatNeverAnswers pins the per-attempt bound: a node
+// that accepts the connection and then never answers costs one attempt, and
+// the walk reaches the next node well inside the caller's deadline.
+func TestTheWalkMovesPastANodeThatNeverAnswers(t *testing.T) {
+	stuck := make(chan struct{})
+	hung := newNode(t, func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-stuck:
+		case <-r.Context().Done():
+		}
+	})
+	// Registered after newNode, so it runs before the server's Close, which
+	// waits for the handler.
+	t.Cleanup(func() { close(stuck) })
+	leader := newNode(t, answer(http.StatusOK, okBody))
+	c := newClient(t, []string{hung.srv.URL, leader.srv.URL}, hung, leader)
+	// Long enough for a fresh hybrid TLS 1.3 handshake under -race on a loaded
+	// runner, still well inside ctx(t)'s 10-second deadline.
+	c.main.attempt = 2 * time.Second
+
+	status, body, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
+	require.NoError(t, err, "the hung node must cost one attempt, not the caller's deadline")
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, okBody, body)
+	assert.Equal(t, [2]int64{1, 1}, [2]int64{hung.hits.Load(), leader.hits.Load()})
+
+	// The answering node is now the cached leader, so the next call skips the hung one.
+	_, _, err = c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("y"))
+	require.NoError(t, err)
+	assert.Equal(t, [2]int64{1, 2}, [2]int64{hung.hits.Load(), leader.hits.Load()})
+}
+
+// roundTripFunc is an http.RoundTripper made from a function.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestACancelAfterAFullAnswerKeepsTheAnswer pins that only a failed attempt is
+// blamed on a cancelled ctx: an answer read in full is returned even when the
+// caller cancelled just after it arrived.
+func TestACancelAfterAFullAnswerKeepsTheAnswer(t *testing.T) {
+	c := newClient(t, []string{"https://authority.invalid"})
+	callCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.main.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		cancel() // the caller gives up after the node has answered
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(okBody)), Request: r}, nil
+	})
+
+	status, body, err := c.Post(callCtx, LaneMain, EndpointTransactions, []byte("x"))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, okBody, body)
+}
+
+// TestQuietDropsCertificateText pins that a verification error's text, which
+// carries names from the presented certificate, never reaches the caller,
+// while tlspin's fixed reasons pass through.
+func TestQuietDropsCertificateText(t *testing.T) {
+	peer := &x509.Certificate{DNSNames: []string{"attacker-chosen.example"}}
+	for name, in := range map[string]error{
+		"hostname":     x509.HostnameError{Certificate: peer, Host: "authority"},
+		"verification": &tls.CertificateVerificationError{UnverifiedCertificates: []*x509.Certificate{peer}, Err: x509.UnknownAuthorityError{Cert: peer}},
+		"invalid":      x509.CertificateInvalidError{Cert: peer, Reason: x509.Expired, Detail: "attacker-chosen detail"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := quiet(&url.Error{Op: "Post", URL: "https://10.0.0.1/transactions", Err: in})
+			require.ErrorIs(t, err, ErrCertificate)
+			assert.NotContains(t, err.Error(), "attacker-chosen")
+			assert.NotContains(t, err.Error(), "10.0.0.1")
+		})
+	}
+	err := quiet(&url.Error{Op: "Post", URL: "https://10.0.0.1/transactions", Err: tlspin.ReasonUnpinned})
+	require.ErrorIs(t, err, tlspin.ReasonUnpinned)
+}
+
+func TestQuietDropsTheResolvedName(t *testing.T) {
+	dns := &net.DNSError{Err: "no such host", Name: "node-b.internal.example", Server: "10.9.9.9:53", IsNotFound: true}
+	err := quiet(&url.Error{Op: "Post", URL: "https://node-b.internal.example/v1/transactions",
+		Err: &net.OpError{Op: "dial", Net: "tcp", Err: dns}})
+	assert.NotContains(t, err.Error(), "node-b")
+	assert.NotContains(t, err.Error(), "10.9.9.9")
+	var got *net.DNSError
+	require.ErrorAs(t, err, &got, "the cause stays reachable")
+	assert.True(t, got.IsNotFound)
 }
