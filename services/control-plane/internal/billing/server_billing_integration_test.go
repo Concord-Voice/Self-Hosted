@@ -134,7 +134,7 @@ func decodeJSONMap(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 	return m
 }
 
-func TestServerPlans_FoundersAndTrialOnlyOnMach1(t *testing.T) {
+func TestServerPlans_FoundersAllMachAndTrialOnlyOnMach1(t *testing.T) {
 	env, _ := newServerBillingEnv(t)
 	userID := dbtest.CreateUser(t, env.DB)
 
@@ -145,16 +145,26 @@ func TestServerPlans_FoundersAndTrialOnlyOnMach1(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, plansRaw, 6)
 
+	expectedFounders := map[string]int64{
+		"mach1:month": 249,
+		"mach1:year":  2744,
+		"mach2:month": 749,
+		"mach2:year":  8244,
+		"mach3:month": 1749,
+		"mach3:year":  19244,
+	}
+
 	for _, item := range plansRaw {
 		p, ok := item.(map[string]any)
 		require.True(t, ok)
 		planName, ok := p["plan"].(string)
 		require.True(t, ok)
+		intervalName, ok := p["interval"].(string)
+		require.True(t, ok)
+		assert.Equal(t, float64(expectedFounders[planName+":"+intervalName]), p["founders_unit_amount"])
 		if planName == PlanMach1 {
-			assert.Contains(t, p, "founders_unit_amount")
 			assert.Equal(t, float64(30), p["trial_days"])
 		} else {
-			assert.NotContains(t, p, "founders_unit_amount")
 			assert.Equal(t, float64(0), p["trial_days"])
 		}
 	}
@@ -197,7 +207,7 @@ func TestServerCheckoutSession_RBACFoundersTrialAndConflict(t *testing.T) {
 	assert.Equal(t, CouponFoundersID, reqs[0].Form.Get("discounts[0][coupon]"))
 	assert.Equal(t, "30", reqs[0].Form.Get("subscription_data[trial_period_days]"))
 
-	// Mach 2 Checkout session on another server gets NO Founders-50 and NO trial.
+	// Mach 2 Checkout session on another server gets Founders-50 and NO trial.
 	srv2ID := createServerAndMember(t, env, ownerID, false)
 	w2 := env.call(t, http.MethodPost, "/api/v1/servers/"+srv2ID.String()+"/billing/checkout-session",
 		ownerID, srv2ID.String(), map[string]any{"plan": PlanMach2, "interval": "month"}, env.Svc.ServerCheckoutSession)
@@ -205,7 +215,7 @@ func TestServerCheckoutSession_RBACFoundersTrialAndConflict(t *testing.T) {
 	reqs = env.Fake.requestsTo(http.MethodPost, "/v1/checkout/sessions")
 	require.Len(t, reqs, 2)
 	assert.Equal(t, srv2ID.String(), reqs[1].Form.Get("subscription_data[metadata][concord_server_id]"))
-	assert.Empty(t, reqs[1].Form.Get("discounts[0][coupon]"))
+	assert.Equal(t, CouponFoundersID, reqs[1].Form.Get("discounts[0][coupon]"))
 	assert.Empty(t, reqs[1].Form.Get("subscription_data[trial_period_days]"))
 
 	// Active subscription -> 409 active_subscription_exists.
