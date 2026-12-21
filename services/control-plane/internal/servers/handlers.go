@@ -559,16 +559,24 @@ func (h *Handler) CreateServer(c *gin.Context) {
 	groundspeed := entitlements.ForServer(entitlements.TierGroundspeed)
 	// The animated-icon and animated-banner allowances follow the new server's
 	// starting tier: Groundspeed on a managed instance, self-host on a self-hosted one.
-	serverStartEnt := entitlements.ForServer(h.getServerTier(c.Request.Context(), serverID))
+	// Resolve lazily once so requests without inline images skip the lookup.
+	var cachedStartEnt *entitlements.ServerEntitlement
+	startEnt := func() entitlements.ServerEntitlement {
+		if cachedStartEnt == nil {
+			ent := entitlements.ForServer(h.getServerTier(c.Request.Context(), serverID))
+			cachedStartEnt = &ent
+		}
+		return *cachedStartEnt
+	}
 	iconPolicy := func() animatedPolicy {
-		return iconAnimatedPolicy(serverStartEnt)
+		return iconAnimatedPolicy(startEnt())
 	}
 	if refusal := validateCreateDataURL(req.IconURL, maxDataURLLen(groundspeed.MaxServerIconBytes), "Icon", "5MB", iconPolicy); refusal != nil {
 		refusal.respond(c)
 		return
 	}
 	bannerPolicy := func() animatedPolicy {
-		return bannerAnimatedPolicy(serverStartEnt)
+		return bannerAnimatedPolicy(startEnt())
 	}
 	if refusal := validateCreateDataURL(req.BannerURL, maxDataURLLen(groundspeed.MaxServerBannerBytes), "Banner", "5MB", bannerPolicy); refusal != nil {
 		refusal.respond(c)

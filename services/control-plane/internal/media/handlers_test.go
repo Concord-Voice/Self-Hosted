@@ -3367,6 +3367,9 @@ func TestUploadBanner_PremiumAllowsNineMiBAndCapsAtTenMiB(t *testing.T) {
 	allowed := doImageUpload(t, premium.UploadBanner, 9*1024*1024)
 	assert.NotEqual(t, http.StatusRequestEntityTooLarge, allowed.Code, "premium accepts 9 MiB banner")
 
+	atCap := doImageUpload(t, premium.UploadBanner, 10*1024*1024)
+	assert.NotEqual(t, http.StatusRequestEntityTooLarge, atCap.Code, "premium accepts exact 10 MiB banner")
+
 	rejected := doImageUpload(t, premium.UploadBanner, 10*1024*1024+1)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, rejected.Code, "premium rejects >10 MiB banner")
 }
