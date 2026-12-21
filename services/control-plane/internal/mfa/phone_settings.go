@@ -527,6 +527,9 @@ func (h *Handler) PhoneDisable(c *gin.Context) {
 		h.refuseMFASettingsStepUp(c, e, stage)
 		return
 	}
+	if h.refuseEmailPhonePairedMutationTx(c, tx, userID) {
+		return
+	}
 	if err := phone.WithdrawTx(ctx, tx, userID); err != nil {
 		h.failMFAFactorWrite(c, "Failed to withdraw phone MFA factor", errMsgFailedDisableEmailSms, err)
 		return

@@ -44,6 +44,14 @@ npx @redocly/cli lint docs/api/admin-metrics.openapi.yaml
 1. **Register** or **Login** creates a logical login family and refresh session and returns `access_token` plus its `session_id`. A login response that mints a session sets `X-Concord-Session-Issued: true`. It exposes that exact row as `X-Concord-Session-ID`, so a client can clean up even when a successful response body is malformed.
 2. Pass `Authorization: Bearer <access_token>` on protected endpoints.
 3. **Refresh** with the HttpOnly `refresh_token` cookie, or `X-Refresh-Token` for non-browser clients. Rotation returns the successor `session_id` and the replaced `previous_session_id`, retaining the same family through normal and grace recovery. Clients must accept the result only for that exact lineage.
+
+### Email and phone verification
+
+A boolean `email_phone_hardened` in `GET /mfa/status` signals support for independent settings. Use `POST /mfa/email-sms/disable` with `method` set to `email` to keep the verified phone. Older servers can remove both. Use `PUT /mfa/recovery-hardened` with `scope` set to `email_phone` and the desired `enabled` value to pair or separate the factors. Both changes require the usual settings verification. The older `recovery_hardened` flag alone does not pair sign-in methods.
+
+When the server offers `email_phone`, present one choice alongside the other offered methods. Request an email code at `POST /auth/mfa/email/send` and verify it at `POST /auth/mfa/verify` with method `email_phone`. The response `{"mfa_required":true,"next_method":"sms"}` means the challenge is still open. Keep its token, choose an offered route from `phone_mfa` and call `POST /auth/mfa/phone/send`. Verify the phone code with method `sms` and the same token. A different eligible method can still complete the challenge. Use `default_method` only when offered.
+
+Self-Hosted administrators can leave phone verification disabled. Text may arrive as RCS or SMS from the first attempt.
 4. **Logout** selects explicit `X-Refresh-Token`, then `X-Session-ID` authorized by its owning bearer or exact refresh cookie, then the cookie alone. With no selected target, a valid bearer may select its live family. Invalid explicit targets refuse without fallback. Logout terminalizes the whole selected family, including rotating predecessor/successor SIDs. Explicit credentials never clear an ambient cookie; cookie cleanup still requires the exact matched row. An unrelated bearer family survives selection of another family.
 
 Selected-session revocation uses the selected SID's server-owned family. Revoke

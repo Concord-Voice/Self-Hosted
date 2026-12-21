@@ -176,7 +176,7 @@ type phoneChallengeOfferReader interface {
 }
 
 func (h *Handler) phoneChallengeOffer(ctx context.Context, userID, jti string, offered []string, recovery bool) (*PhoneMFAOffer, []string, error) {
-	if !containsMethod(offered, "sms") {
+	if !containsMethod(offered, "sms") && !containsMethod(offered, "email_phone") {
 		return nil, offered, nil
 	}
 	reader, ok := h.mfaChecker.(phoneChallengeOfferReader)
@@ -193,7 +193,7 @@ func (h *Handler) phoneChallengeOffer(ctx context.Context, userID, jti string, o
 
 	withoutPhone := make([]string, 0, len(offered)-1)
 	for _, method := range offered {
-		if method != "sms" {
+		if method != "sms" && method != "email_phone" {
 			withoutPhone = append(withoutPhone, method)
 		}
 	}
@@ -2921,6 +2921,9 @@ func computeRecoveryOnlyMethods(allMethods, loginMethods []string) []string {
 	loginSet := make(map[string]bool, len(loginMethods))
 	for _, m := range loginMethods {
 		loginSet[m] = true
+	}
+	if loginSet["email_phone"] {
+		loginSet["email"], loginSet["sms"] = true, true
 	}
 	var recoveryOnly []string
 	for _, m := range allMethods {

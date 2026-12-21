@@ -1391,6 +1391,8 @@ func TestVerifyWithEmailCode(t *testing.T) {
 	user := ts.CreateTestUser(t, "verifyemail")
 	enrollTOTP(t, ts, user)
 
+	_, syncErr := ts.DB.Exec(`UPDATE users SET mfa_methods='{totp,email}' WHERE id=$1`, user.ID)
+	require.NoError(t, syncErr)
 	// Enable email MFA via Redis
 	ctx := context.Background()
 	ts.Redis.Set(ctx, fmt.Sprintf(redisEmailSMSEnabled, user.ID), "1", 0)
@@ -2355,29 +2357,30 @@ func TestEmailSmsVerifyNoPendingCode(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
 
-// --- Email/SMS Verify: Hardened mode missing SMS code ---
+// A historical recovery default must not prevent independent email enrollment.
 
-func TestEmailSmsVerifyHardenedMissingSms(t *testing.T) {
+func TestEmailSmsVerifyLegacyRecoveryAllowsEmailEnrollment(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "hardsms")
 	enrollTOTP(t, ts, user)
 
-	// Enable hardened mode
+	// Retain the historical recovery setting without opting into sign-in pairing.
 	_, err := ts.DB.Exec(`UPDATE users SET recovery_hardened = TRUE WHERE id = $1`, user.ID)
 	require.NoError(t, err)
 
 	ctx := context.Background()
 	ts.Redis.Set(ctx, fmt.Sprintf(redisEmailSmsSetup, user.ID), "123456", 10*time.Minute)
 
-	// Provide only email, missing sms
+	// Verify the email factor alone.
 	w := ts.DoRequest("POST", urlEmailSmsVerify, map[string]interface{}{
 		"codes": map[string]string{"email": "123456"},
 	}, testhelpers.AuthHeaders(user.AccessToken))
 
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var body map[string]interface{}
-	testhelpers.ParseJSON(t, w, &body)
-	assert.Contains(t, body["error"], "Hardened mode")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var paired, legacy bool
+	require.NoError(t, ts.DB.QueryRow(`SELECT email_phone_hardened,recovery_hardened FROM users WHERE id=$1`, user.ID).Scan(&paired, &legacy))
+	assert.False(t, paired)
+	assert.True(t, legacy)
 }
 
 // --- Email/SMS Verify: Hardened mode missing email code ---
@@ -3984,9 +3987,9 @@ func TestEmailSmsVerifySuccess(t *testing.T) {
 	assert.Contains(t, verified, "email")
 }
 
-// --- EmailSmsVerify: Hardened mode requires both ---
+// Legacy recovery does not substitute for a valid enrollment code.
 
-func TestEmailSmsVerifyHardenedRequiresBoth(t *testing.T) {
+func TestEmailSmsVerifyLegacyRecoveryRequiresPendingEmail(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "emsmshardreq")
 
@@ -3999,11 +4002,11 @@ func TestEmailSmsVerifyHardenedRequiresBoth(t *testing.T) {
 	}, testhelpers.AuthHeaders(user.AccessToken))
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	// Pin the hardened-mode branch: the invalid-method 400 would also pass the
+	// Pin the missing-code branch: the invalid-method 400 would also pass the
 	// status check alone.
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
-	assert.Contains(t, body["error"], "Hardened mode requires both")
+	assert.Contains(t, body["error"], "No pending email code")
 }
 
 // --- WebAuthn Register Finish: No body ---
