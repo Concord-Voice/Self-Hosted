@@ -546,6 +546,39 @@ func TestPollSignalsMapToClassesAndCodes(t *testing.T) {
 	}
 }
 
+// panicEmitter is an Emitter whose every Emit panics.
+type panicEmitter struct{}
+
+func (panicEmitter) Emit(context.Context, securityevent.Event) { panic("an emitter panicked") }
+
+// TestOncePollSignalsLogBeforeTheyEmit calls each signal the poll reports
+// once per cause on hooks whose emitter panics. The poll does not report it
+// again, so its ERROR line must be written before the event or a panicking
+// emitter loses it.
+func TestOncePollSignalsLogBeforeTheyEmit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(authorityclient.PollHooks)
+		msg  string
+	}{
+		{"refused", func(h authorityclient.PollHooks) { h.Refused(authorityclient.RefusalEnrollExisting, 1, 7) },
+			"account authority delegation refused"},
+		{"halted", func(h authorityclient.PollHooks) { h.Halted() }, "account authority trust halted"},
+		{"unreadable", func(h authorityclient.PollHooks) { h.Unreadable() }, "account authority trust unreadable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log, sink := newLog()
+			h := newHooks(panicEmitter{}, log, time.Now).pollHooks()
+			// Mutation: emit the event before the line is written.
+			assert.Panics(t, func() { tc.call(h) }, "control: the emitter's panic reaches the poll")
+			lines := sink.lines(t)
+			require.Len(t, lines, 1, "the line was written before the emitter panicked")
+			assert.Equal(t, "ERROR", lines[0]["level"])
+			assert.Equal(t, tc.msg, lines[0]["msg"])
+		})
+	}
+}
+
 // TestPollFailuresShareTheWorkersWindow checks that a poll failure class logs
 // once a window, as the worker's classes do, and that the window drops no
 // event, no refusal, halt or outage line, and no transition line. The poll

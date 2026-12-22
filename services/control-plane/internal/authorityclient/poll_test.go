@@ -432,6 +432,36 @@ func TestRefusedReportedOncePerCause(t *testing.T) {
 		"refused enroll_existing " + gs(again)}, rig.hooks.lines())
 }
 
+// A Refused hook that panics has not reported the refusal, so the next tick
+// that reads it calls the hook again. Once a call returns, the refusal is
+// reported and is not called again.
+func TestRefusedIsRetriedAfterItsHookPanics(t *testing.T) {
+	r := newRealm(t)
+	rig := newPollRig(t, r)
+	n := r.Current
+	refused := r.NextDelegation(t, authoritytest.WithScope(ac.OpEnrollExisting))
+	rewrite(t, rig.path, n, refused)
+	var calls, done []string
+	h := rig.hooks.hooks()
+	h.Refused = func(why RefusalReason, gen, serial uint64) {
+		call := fmt.Sprintf("%s %d/%d", why, gen, serial)
+		calls = append(calls, call)
+		if len(calls) == 1 {
+			panic("a refusal hook panicked")
+		}
+		done = append(done, call)
+	}
+	p := rig.l.newPoller(rig.src, h)
+	assert.NotPanics(t, func() { p.tick(t.Context()) })
+	// Mutation: mark the refusal reported before its hook returns.
+	p.tick(t.Context())
+	want := "enroll_existing " + gs(refused)
+	assert.Equal(t, []string{want, want}, calls, "the tick after the panic calls Refused again")
+	assert.Equal(t, []string{want}, done, "the second call completed")
+	p.tick(t.Context())
+	assert.Len(t, calls, 2, "a refusal whose hook returned is not reported again")
+}
+
 func TestPollSeesAnInstallWellInsideTheDrain(t *testing.T) {
 	assert.Equal(t, uint64(660_000), store.DrainGraceMs, "the authority's drain")
 	// A poll waits at most pollMax, reads the signer twice when a re-pin
@@ -510,10 +540,10 @@ func TestPollStopsWithTheContext(t *testing.T) {
 		n := r.Current
 		next := r.NextDelegation(t, func(d *ac.Delegation) { d.CAKPublicKeys = [][]byte{authoritytest.Point(newKey(t))} })
 		rewrite(t, rig.path, n, next)
-		rig.cfg.sleep = nil // the real wait
+		rig.l.cfg.sleep = nil // the real wait
 		ctx, cancel := context.WithCancel(t.Context())
-		read := rig.cfg.readCAK
-		rig.cfg.readCAK = func() ([]byte, error) { cancel(); return read() }
+		read := rig.l.cfg.readCAK
+		rig.l.cfg.readCAK = func() ([]byte, error) { cancel(); return read() }
 		started := time.Now()
 		rig.p.tick(ctx)
 		assert.Less(t, time.Since(started), confirmDelay, "the wait ends with the context")
@@ -641,6 +671,29 @@ func TestPollReadsNoTrustAfterAHalt(t *testing.T) {
 	rig.fencedBy(FenceHalted)
 }
 
+// A halted trust is not an outage. After a halt the poll reads no trust, so
+// its failed count never resets, and trustFailLimit ticks that panic close
+// the fence as an outage would; that closing reports no Unreadable, and the
+// fence stays halted.
+func TestPollReportsNoOutageOfAHaltedTrust(t *testing.T) {
+	r := newRealm(t, func(d *ac.Delegation) { d.CutoverAtMs = 2_000 })
+	rig := newPollRig(t, r)
+	n := r.Current
+	lower := r.NextDelegation(t, func(d *ac.Delegation) { d.CutoverAtMs = 1_000 })
+	rewrite(t, rig.path, n, lower)
+	rig.tick()
+	rig.fencedBy(FenceHalted)
+	p := rig.l.newPoller(panicSource{rig.src}, rig.hooks.hooks())
+	// Mutation: report an outage while the trust is halted.
+	for range trustFailLimit {
+		p.tick(t.Context())
+	}
+	panicked := "failure " + classPollPanic
+	assert.Equal(t, []string{"halted", "fenced halted", panicked, panicked, panicked}, rig.hooks.lines(),
+		"no outage is reported for a halted trust")
+	rig.fencedBy(FenceHalted)
+}
+
 // Two reads that each hold a valid delegation at one (gen, serial), with
 // different contents, are a T4 fork: the trust halts.
 func TestPollHaltsOnAForkAcrossReads(t *testing.T) {
@@ -754,6 +807,30 @@ func TestNudgeRereadsTheCAK(t *testing.T) {
 	refused := "refused cak_unlisted " + gs(n)
 	assert.Equal(t, []string{"adopted " + gs(n), refused, "fenced refused", "adopted " + gs(n), refused, "fenced refused"},
 		rig.hooks.lines())
+}
+
+// A nudge whose trust read fails is not used up: the next good read reads
+// the CAK again, and the one after it does not.
+func TestNudgeOutlivesAFailedRead(t *testing.T) {
+	r := newRealm(t)
+	rig := newPollRig(t, r)
+	n := r.Current
+	rig.tick()
+	rig.takeCalls()
+	rig.tick()
+	assert.Equal(t, []string{"signer", "close"}, rig.takeCalls(), "control: an unchanged file reads no CAK")
+
+	rig.l.Nudge()
+	rig.spoil()
+	rig.tick()
+	assert.Equal(t, []string{"signer", "close"}, rig.takeCalls(), "a read that fails reads no CAK")
+	rewrite(t, rig.path, n)
+	// Mutation: let a failed read use up the nudge.
+	rig.tick()
+	assert.Equal(t, []string{"signer", "cak", "close"}, rig.takeCalls(), "the next good read reads the CAK")
+	rig.signsUnder(n)
+	rig.tick()
+	assert.Equal(t, []string{"signer", "close"}, rig.takeCalls(), "the read that used the nudge spent it")
 }
 
 // panicSource is a signer source whose signer read panics.

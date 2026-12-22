@@ -115,16 +115,39 @@ type transition struct {
 // NewLive starts the view from cfg, which LoadConfig must have returned: a
 // Config that Live.Signing issued, or one a trust read built, is not loaded
 // and is refused. Its delegation is the first accepted one, but signing stays
-// closed (boot) until the poll applies the first observation.
+// closed (boot) until the poll applies the first observation. The Live keeps
+// its own copy of cfg, so a later change to cfg, such as to its exported
+// Delegation, does not reach the poll; a delegation that cannot be copied is
+// refused.
 func NewLive(cfg *Config) (*Live, error) {
 	if cfg == nil || !cfg.loaded {
 		return nil, errors.New("authorityclient: NewLive takes only a Config that LoadConfig returned")
 	}
-	l := &Live{cfg: cfg, nudge: make(chan struct{}, 1), now: time.Now}
-	s := &snapshot{points: pointSet(cfg.authorityPoints), accepted: []*Config{cfg}}
-	s.view(cfg.RealmID, l.now())
+	own, err := cfg.private()
+	if err != nil {
+		return nil, err
+	}
+	l := &Live{cfg: own, nudge: make(chan struct{}, 1), now: time.Now}
+	s := &snapshot{points: pointSet(own.authorityPoints), accepted: []*Config{own}}
+	s.view(own.RealmID, l.now())
 	l.snap.Store(s)
 	return l, nil
+}
+
+// private is a deep copy of the loaded c for a Live to keep: its delegation
+// and every slice are its own. It keeps c's TLS key, Trust and seams, and is
+// loaded as c is.
+func (c *Config) private() (*Config, error) {
+	dc, err := cloneDelegation(c.Delegation)
+	if err != nil {
+		return nil, fmt.Errorf("authorityclient: NewLive could not copy the Config's delegation: %w", err)
+	}
+	own := *c
+	own.URLs, own.Delegation, own.cakPoint = slices.Clone(c.URLs), dc, slices.Clone(c.cakPoint)
+	own.authorityPoints, own.tlsPin = clonePoints(c.authorityPoints), slices.Clone(c.tlsPin)
+	own.anchors.PrimaryA, own.anchors.PrimaryB = slices.Clone(c.anchors.PrimaryA), slices.Clone(c.anchors.PrimaryB)
+	own.anchors.RecoveryA, own.anchors.RecoveryB = slices.Clone(c.anchors.RecoveryA), slices.Clone(c.anchors.RecoveryB)
+	return &own, nil
 }
 
 // errIssue is a Signing whose delegation could not be copied for the Config
@@ -384,5 +407,7 @@ func diff(old, s *snapshot, tr *transition) {
 	if !slices.EqualFunc(s.points, old.points, bytes.Equal) {
 		tr.repinned, tr.points = true, len(s.points)
 	}
-	tr.unreadable = s.unreadable && !old.unreadable
+	// A halted trust is not read, so an outage counted after the halt is not
+	// one to report.
+	tr.unreadable = s.unreadable && !old.unreadable && !s.halted
 }

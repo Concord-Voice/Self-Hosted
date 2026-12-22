@@ -371,12 +371,61 @@ func TestSigningCAKFollowsTheLive(t *testing.T) {
 	})
 }
 
-// A delegation that does not copy is an internal error, not a fence.
+// NewLive keeps its own copy of the loaded Config. A caller that still holds
+// the Config and changes it, its exported Delegation above all, changes
+// neither the delegation the Live signs under nor the points and CAK it
+// issues, so it cannot race the poll. A delegation that cannot be copied is
+// refused.
+func TestNewLiveKeepsItsOwnCopyOfTheConfig(t *testing.T) {
+	f := newFixture(t)
+	t.Run("the delegation", func(t *testing.T) {
+		cfg := loadedFrom(t, f.r, f.r.CAK, f.n)
+		want, err := cloneDelegation(cfg.Delegation)
+		require.NoError(t, err)
+		h := f.harness(t, cfg)
+		// Mutation: keep the caller's Config.
+		cfg.Delegation.Serial++
+		cfg.Delegation.Scope[0] = ac.OpEnrollExisting
+		h.apply(nil, f.seen(f.n))
+		issued, err := h.l.Signing(h.now)
+		require.NoError(t, err, "the Live signs under the delegation it was given")
+		assert.Equal(t, want, issued.Delegation)
+	})
+	t.Run("the points", func(t *testing.T) {
+		cfg := loadedFrom(t, f.r, f.r.CAK, f.n)
+		points, urls := clonePoints(cfg.authorityPoints), slices.Clone(cfg.URLs)
+		h := f.harness(t, cfg)
+		other := authoritytest.Point(newKey(t))
+		cfg.Delegation.AuthorityTLSKeys[0] = other
+		cfg.authorityPoints[0] = other
+		cfg.cakPoint[1] ^= 0xff
+		cfg.URLs[0] = "https://elsewhere.invalid"
+		h.apply(nil, f.seen(f.n))
+		issued, err := h.l.Signing(h.now)
+		require.NoError(t, err)
+		got, err := issued.SigningCAK()
+		require.NoError(t, err)
+		assert.Equal(t, authoritytest.Point(f.r.CAK), got, "the CAK signed with is the one loaded")
+		assert.Equal(t, points, issued.authorityPoints, "the issued Config pins the loaded points")
+		assert.Equal(t, urls, issued.URLs)
+		assert.Equal(t, pointSet(points), pinned(h.l), "the Live pins the loaded points")
+	})
+	t.Run("a delegation that does not copy", func(t *testing.T) {
+		cfg := loadedFrom(t, f.r, f.r.CAK, f.n)
+		cfg.Delegation.CAKPublicKeys = nil // a delegation lists at least one CAK, so it does not encode
+		// Mutation: keep a delegation that does not copy.
+		l, err := NewLive(cfg)
+		assert.Nil(t, l)
+		require.Error(t, err)
+	})
+}
+
+// A delegation that does not copy is an internal error, not a fence. NewLive
+// refuses one, so the Live's own copy is changed here.
 func TestSigningRefusesADelegationThatDoesNotCopy(t *testing.T) {
 	f := newFixture(t)
-	cfg := *f.cfgN
-	cfg.Delegation.CAKPublicKeys = nil // a delegation lists at least one CAK, so it does not encode
-	h := f.harness(t, &cfg)
+	h := f.harness(t, f.cfgN)
+	h.l.cfg.Delegation.CAKPublicKeys = nil // a delegation lists at least one CAK, so it does not encode
 	h.apply(nil, f.seen(f.n))
 	// Mutation: return FenceMismatch.
 	got, err := h.l.Signing(h.now)

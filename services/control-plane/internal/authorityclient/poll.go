@@ -263,13 +263,15 @@ func dropPanic(f func()) {
 // read is this tick's trust read: nil when the trust is halted or the read
 // failed. failed is a failed read, a rollback included, which counts toward
 // an outage and leaves prev in place. ok is false when ctx ended during the
-// read. After a Nudge the read ignores prev, so it reads the CAK again.
+// read. After a Nudge the read ignores prev, so it reads the CAK again; a
+// failed read keeps the nudge for the next one.
 func (p *poller) read(ctx context.Context, cur *snapshot) (r *trustRead, failed, ok bool) {
 	if cur.halted {
 		return nil, false, true
 	}
 	prev := p.prev
-	if p.l.suspect.Swap(false) {
+	nudged := p.l.suspect.Swap(false)
+	if nudged {
 		prev = nil
 	}
 	r, err := p.l.cfg.readTrust(ctx, prev, p.hist, p.l.now())
@@ -277,6 +279,9 @@ func (p *poller) read(ctx context.Context, cur *snapshot) (r *trustRead, failed,
 		return nil, false, false
 	}
 	if err != nil {
+		if nudged {
+			p.l.suspect.Store(true)
+		}
 		p.h.Failure(classPollTrust, err)
 		return nil, true, true
 	}
@@ -309,7 +314,9 @@ func (p *poller) observe(ctx context.Context) (*Observation, error) {
 }
 
 // report passes tr to the hooks. A refusal is reported once per cause until
-// its delegation is accepted again.
+// its delegation is accepted again. It counts as reported only once Refused
+// returns: a tick reads the refusal again while it holds, so a Refused that
+// panicked is called again on the next tick.
 func (p *poller) report(tr transition) {
 	if tr.halted {
 		p.h.Halted()
@@ -318,8 +325,8 @@ func (p *poller) report(tr transition) {
 		p.h.Unreadable()
 	}
 	if k := (refusalKey{tr.refusedAt, tr.refused}); tr.refused != "" && !p.reported[k] {
-		p.reported[k] = true
 		p.h.Refused(k.why, k.at.gen, k.at.serial)
+		p.reported[k] = true
 	}
 	if tr.repinned {
 		p.h.Repinned(tr.points)

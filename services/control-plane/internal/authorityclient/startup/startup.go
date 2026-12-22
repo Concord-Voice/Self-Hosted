@@ -304,21 +304,21 @@ func (h *hooks) pollHooks() authorityclient.PollHooks {
 // calls it once per (gen, serial, reason), and again after that delegation
 // was accepted in between.
 func (h *hooks) refused(why authorityclient.RefusalReason, gen, serial uint64) {
-	h.emit(securityevent.SeverityHigh, securityevent.ReasonAuthorityDelegationRefused)
 	h.log.Error("account authority delegation refused",
 		"failure_class", classDelegationRefused, "reason", string(why), "gen", gen, "serial", serial)
+	h.emit(securityevent.SeverityHigh, securityevent.ReasonAuthorityDelegationRefused)
 }
 
 // halted reports the trust halting. The poll calls it once.
 func (h *hooks) halted() {
-	h.emit(securityevent.SeverityCritical, securityevent.ReasonAuthorityTrustHalted)
 	h.log.Error("account authority trust halted", "failure_class", classTrustHalted)
+	h.emit(securityevent.SeverityCritical, securityevent.ReasonAuthorityTrustHalted)
 }
 
 // unreadable reports a trust file outage. The poll calls it once per outage.
 func (h *hooks) unreadable() {
-	h.emit(securityevent.SeverityHigh, securityevent.ReasonAuthorityTrustUnreadable)
 	h.log.Error("account authority trust unreadable", "failure_class", classTrustUnreadable)
+	h.emit(securityevent.SeverityHigh, securityevent.ReasonAuthorityTrustUnreadable)
 }
 
 // expired logs the delegation signed under leaving its window.
@@ -349,7 +349,9 @@ func (h *hooks) pollFailure(class string, err error) {
 	h.log.Error("account authority poll failure", args...)
 }
 
-// emit reports one of the poll's three events. It carries no account id.
+// emit reports one of the poll's three events. It carries no account id. Each
+// hook logs its line first, so an emitter that panics still leaves the line
+// of a signal the poll does not report again.
 func (h *hooks) emit(sev securityevent.Severity, reason securityevent.ReasonCode) {
 	h.events.Emit(context.Background(), securityevent.Event{
 		EventType:  securityevent.EventSecurityControl,
