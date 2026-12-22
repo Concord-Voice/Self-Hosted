@@ -248,6 +248,9 @@ func (p *poller) tick(ctx context.Context) {
 // may never reach apply. A hook that panics here as well is dropped.
 func (p *poller) recovered() {
 	p.failed++
+	// The tick may have spent a Nudge before it panicked, so the next read
+	// re-reads the CAK.
+	p.l.suspect.Store(true)
 	dropPanic(func() { p.h.Failure(classPollPanic, errPollPanic) })
 	if p.failed >= trustFailLimit {
 		dropPanic(func() { p.report(p.l.apply(nil, nil, true)) })
@@ -319,28 +322,43 @@ func (p *poller) observe(ctx context.Context) (*Observation, error) {
 // panicked is called again on the next tick.
 func (p *poller) report(tr transition) {
 	if tr.halted {
-		p.h.Halted()
+		p.hook(p.h.Halted)
 	}
 	if tr.unreadable {
-		p.h.Unreadable()
+		p.hook(p.h.Unreadable)
 	}
 	if k := (refusalKey{tr.refusedAt, tr.refused}); tr.refused != "" && !p.reported[k] {
-		p.h.Refused(k.why, k.at.gen, k.at.serial)
-		p.reported[k] = true
+		if p.hook(func() { p.h.Refused(k.why, k.at.gen, k.at.serial) }) {
+			p.reported[k] = true
+		}
 	}
 	if tr.repinned {
-		p.h.Repinned(tr.points)
+		p.hook(func() { p.h.Repinned(tr.points) })
 	}
 	if tr.mismatch != "" {
-		p.h.Failure(classSignerMismatch, &MismatchError{Field: tr.mismatch})
+		p.hook(func() { p.h.Failure(classSignerMismatch, &MismatchError{Field: tr.mismatch}) })
 	}
 	if tr.expired != nil {
-		p.h.Expired(tr.expired.gen, tr.expired.serial)
+		p.hook(func() { p.h.Expired(tr.expired.gen, tr.expired.serial) })
 	}
 	if tr.fenced != "" {
-		p.h.Fenced(tr.fenced)
+		p.hook(func() { p.h.Fenced(tr.fenced) })
 	}
 	if tr.adopted != nil {
-		p.h.Adopted(tr.adopted.gen, tr.adopted.serial)
+		p.hook(func() { p.h.Adopted(tr.adopted.gen, tr.adopted.serial) })
 	}
+}
+
+// hook runs one hook of a transition and reports whether it returned. A hook
+// that panics is reported as authority_poll_panic and does not stop the hooks
+// after it: the snapshot is already stored, so a transition skipped now is
+// never reported again.
+func (p *poller) hook(f func()) (done bool) {
+	defer func() {
+		if !done && recover() != nil {
+			dropPanic(func() { p.h.Failure(classPollPanic, errPollPanic) })
+		}
+	}()
+	f()
+	return true
 }

@@ -833,6 +833,25 @@ func TestNudgeOutlivesAFailedRead(t *testing.T) {
 	assert.Equal(t, []string{"signer", "close"}, rig.takeCalls(), "the read that used the nudge spent it")
 }
 
+// A Nudge whose read panics before it finishes still has the next read
+// re-read the CAK.
+func TestNudgeOutlivesAPanickingRead(t *testing.T) {
+	rig := newPollRig(t, newRealm(t))
+	n := rig.r.Current
+	rig.tick()
+	rig.takeCalls()
+	read := rig.l.cfg.readCAK
+	rig.l.cfg.readCAK = func() ([]byte, error) { panic("a CAK read panicked") }
+	rig.l.Nudge()
+	rig.tick()
+	rig.takeCalls()
+	rig.l.cfg.readCAK = read
+	// Mutation: drop the suspect store in recovered.
+	rig.tick()
+	assert.Equal(t, []string{"signer", "cak", "close"}, rig.takeCalls(), "the next read reads the CAK")
+	rig.signsUnder(n)
+}
+
 // panicSource is a signer source whose signer read panics.
 type panicSource struct{ signerSource }
 
@@ -851,6 +870,22 @@ func TestPollRecoversAPanickingTick(t *testing.T) {
 		r := newRealm(t, func(d *ac.Delegation) { d.CutoverAtMs = 2_000 })
 		rig := newPollRig(t, r)
 		n := r.Current
+		rig.tick()
+		rig.signsUnder(n)
+		p := rig.l.newPoller(closePanicSource{rig.src}, rig.hooks.hooks())
+		lower := r.NextDelegation(t, func(d *ac.Delegation) { d.CutoverAtMs = 1_000 })
+		rewrite(t, rig.path, n, lower)
+		// Mutation: put back the snapshot the tick started from.
+		assert.NotPanics(t, func() { p.tick(t.Context()) })
+		rig.fencedBy(FenceHalted)
+		assert.True(t, rig.l.snap.Load().halted, "the halt the tick published stands")
+		assert.Equal(t, []string{"adopted " + gs(n), "halted", "fenced halted", "failure " + classPollPanic},
+			rig.hooks.lines())
+	})
+	t.Run("a hook that panics stops no later hook", func(t *testing.T) {
+		r := newRealm(t, func(d *ac.Delegation) { d.CutoverAtMs = 2_000 })
+		rig := newPollRig(t, r)
+		n := r.Current
 		h := rig.hooks.hooks()
 		h.Halted = func() { panic("a halt hook panicked") }
 		p := rig.l.newPoller(rig.src, h)
@@ -858,15 +893,14 @@ func TestPollRecoversAPanickingTick(t *testing.T) {
 		rig.signsUnder(n)
 		lower := r.NextDelegation(t, func(d *ac.Delegation) { d.CutoverAtMs = 1_000 })
 		rewrite(t, rig.path, n, lower)
-		// Mutation: put back the snapshot the tick started from.
+		// Mutation: let a hook's panic end report.
 		assert.NotPanics(t, func() { p.tick(t.Context()) })
 		rig.fencedBy(FenceHalted)
-		assert.True(t, rig.l.snap.Load().halted, "the halt the tick published stands")
-		p.tick(t.Context())
-		rig.fencedBy(FenceHalted)
-		assert.Equal(t, []string{"adopted " + gs(n), "failure " + classPollPanic}, rig.hooks.lines())
+		assert.Equal(t, []string{"adopted " + gs(n), "failure " + classPollPanic, "fenced halted"}, rig.hooks.lines(),
+			"the fence is still reported after the halt hook panicked")
 		require.Len(t, rig.hooks.errs, 1)
 		assert.NotContains(t, rig.hooks.errs[0].Error(), "hook", "the panic's value is not passed on")
+		assert.Zero(t, p.failed, "a hook's panic is not a failed trust read")
 	})
 	t.Run("three in a row fence the trust", func(t *testing.T) {
 		rig := newPollRig(t, newRealm(t))
