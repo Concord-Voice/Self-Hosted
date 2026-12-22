@@ -47,15 +47,22 @@ var keyFor = func(cfg *authorityclient.Config) (authz.Signer, error) {
 	return k, nil
 }
 
-// RelayCancelSign decodes the relayed `relay` bytes, refuses any op but
-// cancel_pending, any relay without exactly one canceller form and any realm
-// but cfg's, and returns the `submit` bytes for
-// /v1/transactions: the relayed intent and signatures with a `cp-authz`
-// (actor user, asserted at receivedAt) over the constant evidence, signed
-// with the CAK.
-func RelayCancelSign(cfg *authorityclient.Config, relayed []byte, receivedAt time.Time) ([]byte, error) {
-	if cfg == nil {
+// RelayCancelSign asks live for the Config to sign under at receivedAt, and
+// refuses while signing is fenced (the error wraps
+// authorityclient.ErrSigningFenced). It then decodes the relayed `relay`
+// bytes, refuses any op but cancel_pending, any relay without exactly one
+// canceller form and any realm but the Config's, and returns the `submit`
+// bytes for /v1/transactions: the relayed intent and signatures with a
+// `cp-authz` (actor user, asserted at receivedAt) over the constant evidence,
+// signed with the CAK. A CAK on disk other than the Config's asks the poll to
+// run at once.
+func RelayCancelSign(live *authorityclient.Live, relayed []byte, receivedAt time.Time) ([]byte, error) {
+	if live == nil {
 		return nil, cak.ErrNoConfig
+	}
+	cfg, err := live.Signing(receivedAt)
+	if err != nil {
+		return nil, fmt.Errorf("relaysign: %w", err)
 	}
 	// CheckRelay is the contract's whole relay rule: a cancel_pending intent
 	// and exactly one canceller form, sig_current_root or the legacy PoP pair.
@@ -77,6 +84,9 @@ func RelayCancelSign(cfg *authorityclient.Config, relayed []byte, receivedAt tim
 	}
 	k, err := keyFor(cfg)
 	if err != nil {
+		if errors.Is(err, cak.ErrKeyChanged) {
+			live.Nudge()
+		}
 		return nil, fmt.Errorf("relaysign: %w", err)
 	}
 	s, err := authz.Sign(k, authz.Input{
