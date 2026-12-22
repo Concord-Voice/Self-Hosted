@@ -7,6 +7,9 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/lib/pq"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 )
 
 // emailPhoneHardenedTx reads the explicit paired sign-in policy while the
@@ -38,6 +41,38 @@ func (h *Handler) refuseEmailPhonePairedMutationTx(c *gin.Context, tx *sql.Tx, u
 	return true
 }
 
+// pairStrandsSignInTx reports whether a paired account would depend on the
+// phone for every sign-in. Paired email also needs the phone, so when phone
+// delivery stops, only an authenticator app or a security key that is not in
+// restricted can still sign the user in.
+func pairStrandsSignInTx(ctx context.Context, tx *sql.Tx, userID string, restricted []string) (bool, error) {
+	inline, err := stepup.InlineMFAMethods(ctx, tx, userID)
+	if err != nil {
+		return false, err
+	}
+	for _, m := range inline {
+		if !containsStr(restricted, m) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// pairedFactorRemovalStrandsTx is pairStrandsSignInTx after a factor removal:
+// it applies only to a paired account and uses the stored restrictions.
+func pairedFactorRemovalStrandsTx(ctx context.Context, tx *sql.Tx, userID string) (bool, error) {
+	var paired bool
+	var restricted []string
+	if err := tx.QueryRowContext(ctx, `SELECT email_phone_hardened, COALESCE(recovery_only_methods, '{}') FROM users WHERE id = $1`, userID).
+		Scan(&paired, pq.Array(&restricted)); err != nil {
+		return false, fmt.Errorf("read paired sign-in policy after factor removal: %w", err)
+	}
+	if !paired {
+		return false, nil
+	}
+	return pairStrandsSignInTx(ctx, tx, userID, restricted)
+}
+
 // emailPhonePairReadyTx checks the durable side of the policy after the users
 // row is locked. Email's enabled flag is read before opening the transaction,
 // matching the existing email/phone settings flows; the phone eligibility and
@@ -53,15 +88,19 @@ func (h *Handler) emailPhonePairReadyTx(ctx context.Context, tx *sql.Tx, userID 
 	if !phoneEligible {
 		return false, nil
 	}
-	var emailMethod, emailRestricted, phoneRestricted bool
+	var emailMethod bool
+	var restricted []string
 	if err := tx.QueryRowContext(ctx, `SELECT
 		'email' = ANY(COALESCE(mfa_methods, '{}')),
-		'email' = ANY(COALESCE(recovery_only_methods, '{}')),
-		'sms' = ANY(COALESCE(recovery_only_methods, '{}'))
-		FROM users WHERE id = $1`, userID).Scan(&emailMethod, &emailRestricted, &phoneRestricted); err != nil {
+		COALESCE(recovery_only_methods, '{}')
+		FROM users WHERE id = $1`, userID).Scan(&emailMethod, pq.Array(&restricted)); err != nil {
 		return false, fmt.Errorf("read durable email and recovery-only state for email/phone policy: %w", err)
 	}
-	return emailMethod && !emailRestricted && !phoneRestricted, nil
+	if !emailMethod || hasEmailOrSms(restricted) {
+		return false, nil
+	}
+	strands, err := pairStrandsSignInTx(ctx, tx, userID, restricted)
+	return !strands, err
 }
 
 // Pairing adds a recovery requirement without overwriting the user's
@@ -93,7 +132,7 @@ func (h *Handler) setEmailPhonePolicy(c *gin.Context, userID string, enabled boo
 			return
 		}
 		if !ready {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Email and a usable phone MFA method must both be enabled and available for sign-in"})
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Email, a usable phone and an authenticator app or security key must all be enabled and available for sign-in"})
 			return
 		}
 	}
