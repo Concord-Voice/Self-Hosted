@@ -4,12 +4,15 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 bash "$root/scripts/ci/require-docker-engine.sh"
 
+# fsync=off: this cluster is thrown away with the job. The Go suites reset
+# 86 tables after every test, and syncing each new table file made that reset
+# cost more than the tests. Never copy the flag to a cluster that keeps data.
 docker run -d --name concord-ci-postgres \
   -e POSTGRES_USER=concord -e POSTGRES_PASSWORD=test_password -e POSTGRES_DB=concord_test \
   -p 127.0.0.1:5432:5432 \
   --health-cmd 'pg_isready -U concord -d concord_test' \
   --health-interval 5s --health-timeout 5s --health-retries 5 postgres:16-alpine \
-  -c max_connections=250
+  -c max_connections=250 -c fsync=off
 docker run -d --name concord-ci-redis -p 127.0.0.1:6379:6379 \
   --health-cmd 'redis-cli ping' \
   --health-interval 5s --health-timeout 5s --health-retries 5 redis:8-alpine
