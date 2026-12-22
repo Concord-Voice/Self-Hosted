@@ -51,25 +51,6 @@ func TestStaleServerVoiceDiscoveryUsesAnIndexRangeBound(t *testing.T) {
 	const limit = 50
 	leaseSeconds := int64(presence.ActivityStateTTL / time.Second)
 
-	// Seed and ANALYZE before explaining, so the plan is chosen for a
-	// STATISTICAL reason rather than an accidental one.
-	//
-	// Without this the test passes only in the never-analyzed pg_class state
-	// (reltuples = -1), which TruncateAllTables happens to leave behind because
-	// PostgreSQL 14+ resets a TRUNCATEd table that way. Measured: after an
-	// ANALYZE on the empty table the planner picks a Seq Scan and BOTH queries
-	// report Filter, which fails this test for a reason unrelated to the code
-	// under review -- and, worse, makes the falsification control below
-	// undetectably inert. An autoanalyze landing between a sibling test's
-	// truncation and this EXPLAIN is enough to trigger it.
-	//
-	// seedLeaseRows is what puts the table in the regime the fix is FOR. Below
-	// roughly a thousand rows PostgreSQL correctly prefers a sequential scan --
-	// scanning a tiny table is genuinely cheaper than descending an index, and
-	// the predicate's form cannot change that. Measured on PostgreSQL 16: 64
-	// and 256 rows plan as Seq Scan, 1024 as an Index Only Scan.
-	seedLeaseRows(ctx, t, db, 2048)
-
 	production := explain(ctx, t, db, voice.StaleServerVoiceDiscoverySQLForTest(), leaseSeconds, limit)
 	leaseScan := scanNodeFor(t, production, leaseIndex)
 	require.Contains(t, leaseScan, "Index Cond:",
@@ -88,13 +69,26 @@ func TestStaleServerVoiceDiscoveryUsesAnIndexRangeBound(t *testing.T) {
 		"control lost its teeth: the inline volatile cutoff now binds as a range\nplan:\n%s", inline)
 }
 
-// explain returns the EXPLAIN text for query. Costs are omitted so the
-// assertion depends on plan shape alone, not on row estimates that move with
-// whatever the surrounding suite happened to leave in the table.
+// explain returns the EXPLAIN text for query with the competing plans disabled.
+//
+// Which scan is cheapest depends on row counts, statistics and autoanalyze
+// timing, and a sequential scan plus a sort can win even on a seeded table.
+// This test is about something else: once the ordered lease index is used, is
+// the cutoff a range bound or a filter? That follows from the predicate's form
+// alone. Without sequential scans, bitmap scans and full sorts, the lease index
+// is the only way to produce the sweep's ORDER BY, at any table size.
 func explain(ctx context.Context, t *testing.T, db *sql.DB, query string, args ...any) string {
 	t.Helper()
 
-	rows, err := db.QueryContext(ctx, "EXPLAIN (COSTS OFF) "+query, args...)
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err, "begin explain")
+	defer func() { require.NoError(t, tx.Rollback(), "roll back explain") }()
+	_, err = tx.ExecContext(ctx, `SET LOCAL enable_seqscan = off;
+		SET LOCAL enable_bitmapscan = off;
+		SET LOCAL enable_sort = off`)
+	require.NoError(t, err, "disable competing plans")
+
+	rows, err := tx.QueryContext(ctx, "EXPLAIN (COSTS OFF) "+query, args...)
 	require.NoError(t, err, "explain lease discovery")
 	defer func() { require.NoError(t, rows.Close(), "close explain rows") }()
 
@@ -138,40 +132,4 @@ func scanNodeFor(t *testing.T, plan, index string) string {
 		node = append(node, line)
 	}
 	return strings.Join(node, "\n")
-}
-
-// seedLeaseRows bulk-inserts n voice participants on one voice channel, then
-// ANALYZEs, so the planner has real statistics for the lease index. Rows are
-// stamped at descending ages so the lease column is genuinely ordered rather
-// than constant, which is what the index is asked to exploit.
-func seedLeaseRows(ctx context.Context, t *testing.T, db *sql.DB, n int) {
-	t.Helper()
-
-	const (
-		ownerID   = "9d1f0f7a-0000-4000-8000-00000000f001"
-		serverID  = "9d1f0f7a-0000-4000-8000-00000000f002"
-		channelID = "9d1f0f7a-0000-4000-8000-00000000f003"
-	)
-	exec := func(query string, args ...any) {
-		t.Helper()
-		_, err := db.ExecContext(ctx, query, args...)
-		require.NoError(t, err, "seed lease rows: %s", query)
-	}
-
-	exec(`INSERT INTO users (id, username, email, password_hash)
-	      VALUES ($1, 'planowner', 'planowner@example.test', 'x')
-	      ON CONFLICT DO NOTHING`, ownerID)
-	exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'plan-server', $2)
-	      ON CONFLICT DO NOTHING`, serverID, ownerID)
-	exec(`INSERT INTO channels (id, server_id, name, type)
-	      VALUES ($1, $2, 'plan-channel', 'voice') ON CONFLICT DO NOTHING`, channelID, serverID)
-	exec(`INSERT INTO users (id, username, email, password_hash)
-	      SELECT gen_random_uuid(), 'planmember' || g, 'planmember' || g || '@example.test', 'x'
-	      FROM generate_series(1, $1) AS g`, n)
-	exec(`INSERT INTO voice_participants (channel_id, user_id, lifecycle_event_at)
-	      SELECT $1, member.id,
-	             CURRENT_TIMESTAMP - (row_number() OVER () || ' seconds')::interval
-	      FROM users AS member
-	      WHERE member.username LIKE 'planmember%'`, channelID)
-	exec(`ANALYZE voice_participants`)
 }

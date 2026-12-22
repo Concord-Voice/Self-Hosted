@@ -26,6 +26,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// runtimeWait bounds waits for something that must happen, so its size changes
+// only how long a real failure takes to report. Tests that need a slice to end
+// cancel it after the event they observe, never by letting a short timer expire:
+// on a loaded runner the timer can expire before the claim's first query.
+const runtimeWait = 30 * time.Second
+
 // Only the transport-close boundary is replaced. Family ownership and all
 // registration/release/completion evidence go through the production SQL rail.
 type runtimeFamilyCloser struct {
@@ -144,11 +150,11 @@ func TestVoiceAuthRuntimeSignedWireRequiresFreshEmptyEvidence(t *testing.T) {
 			require.NoError(t, observer.Flush())
 			hub := &runtimeFamilyCloser{}
 			runtime := newVoiceAuthRuntime(r.db, client, r.secret, hub, dmblock.New(r.db, nil))
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), runtimeWait)
 			defer cancel()
 			result := make(chan error, 1)
 			go func() { result <- runtime.deliverAuth(ctx, owner) }()
-			message, err := sub.NextMsg(2 * time.Second)
+			message, err := sub.NextMsg(runtimeWait)
 			require.NoError(t, err)
 			command, err := protocol.DecodeCommand(message.Data)
 			require.NoError(t, err, "actual NATS JSON must be an object rather than base64 bytes")
@@ -179,7 +185,7 @@ func TestVoiceAuthRuntimeNoSubscriptionRetainsOriginalOwner(t *testing.T) {
 	owner := runtimeRevoke(t, r)
 	client, _ := runtimeNATS(t)
 	runtime := newVoiceAuthRuntime(r.db, client, r.secret, &runtimeFamilyCloser{}, dmblock.New(r.db, nil))
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), runtimeWait)
 	defer cancel()
 	require.Error(t, runtime.deliverAuth(ctx, owner))
 	var created time.Time
@@ -251,11 +257,11 @@ func TestVoiceAuthRuntimeStrictACKRejectsDuplicateKey(t *testing.T) {
 	require.NoError(t, observer.Flush())
 	commandToSend, err := protocol.NewAuthCommand(binding, uuid.NewString(), "user", "explicit_revoke", protocol.AttemptMeta{Timestamp: strconv.FormatInt(time.Now().Unix(), 10), Nonce: strings.Repeat("b", 64)})
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), runtimeWait)
 	defer cancel()
 	result := make(chan error, 1)
 	go func() { result <- publishVoiceAuthConnectionEjection(ctx, client, r.secret, commandToSend) }()
-	message, err := sub.NextMsg(2 * time.Second)
+	message, err := sub.NextMsg(runtimeWait)
 	require.NoError(t, err)
 	command, err := protocol.DecodeCommand(message.Data)
 	require.NoError(t, err)
@@ -291,7 +297,7 @@ func (r *runtimeSaturatedRequester) RequestWithContext(ctx context.Context, _ st
 // exceeds the limit. All three production publisher variants compete together.
 func TestVoiceAuthRuntimeProcessSharedLimitCoversAuthEpochAndDM(t *testing.T) {
 	requester := &runtimeSaturatedRequester{entered: make(chan struct{}, 96)}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), runtimeWait)
 	defer cancel()
 	binding := protocol.Binding{UserID: uuid.NewString(), FamilyID: uuid.NewString(), Target: protocol.Target{ConnectionGeneration: uuid.NewString(), NodeBootID: uuid.NewString(), SocketID: "shared-limit", CredentialEpoch: strings.Repeat("a", 32)}}
 	meta := protocol.AttemptMeta{Timestamp: strconv.FormatInt(time.Now().Unix(), 10), Nonce: strings.Repeat("a", 64)}
@@ -362,11 +368,11 @@ func TestVoiceAuthRuntimeLostACKAfterSignedReleaseCompletesFreshScan(t *testing.
 	t.Cleanup(func() { require.NoError(t, sub.Unsubscribe()) })
 	require.NoError(t, observer.Flush())
 	runtime := newVoiceAuthRuntime(r.db, client, r.secret, &runtimeFamilyCloser{}, dmblock.New(r.db, nil))
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), runtimeWait)
 	defer cancel()
 	result := make(chan error, 1)
 	go func() { result <- runtime.deliverAuth(ctx, owner) }()
-	message, err := sub.NextMsg(2 * time.Second)
+	message, err := sub.NextMsg(runtimeWait)
 	require.NoError(t, err)
 	command, err := protocol.DecodeCommand(message.Data)
 	require.NoError(t, err)
@@ -396,7 +402,9 @@ func TestVoiceAuthRuntimeOriginalAgeQuarantinesDespiteFreshRetryRound(t *testing
 	require.True(t, owner.CreatedAt.Equal(before.OldestUnsettledAt))
 	// Use real elapsed time: no immutable creation metadata or private authority
 	// is overwritten to fabricate age. The final round below is newly completed.
-	wait := time.Until(owner.CreatedAt.Add(30*time.Second + 100*time.Millisecond))
+	// The round completed after the owner was created, so a stale round also means
+	// an aged owner. Waiting on the owner's age alone can leave the round fresh.
+	wait := time.Until(before.SecurityRoundCompletedAt.Add(30*time.Second + 100*time.Millisecond))
 	if wait > 0 {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
@@ -460,11 +468,11 @@ func TestVoiceAuthRuntimeBoundedPagesVisitLaterBootAndRotate(t *testing.T) {
 			_, err = r.db.Exec(`UPDATE login_family_revocations SET reconcile_after=clock_timestamp() WHERE operation_id=$1`, owner.OperationID)
 			require.NoError(t, err)
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), runtimeWait)
 		result := make(chan error, 1)
 		go func() { _, err := reconciler.ReconcileDue(ctx, 100); result <- err }()
 		for range 100 {
-			message, err := sub.NextMsg(3 * time.Second)
+			message, err := sub.NextMsg(runtimeWait)
 			require.NoError(t, err)
 			command, err := protocol.DecodeCommand(message.Data)
 			require.NoError(t, err)
@@ -549,13 +557,13 @@ func TestVoiceAuthRuntimeEpochActualWireRetainsParentAndOldFrontier(t *testing.T
 	reconciler := dmblock.New(r.db, nil)
 	runtime := newVoiceAuthRuntime(r.db, client, r.secret, &runtimeFamilyCloser{}, reconciler)
 	reconciler.SetCredentialEpochEjectV2(runtime.deliverEpoch)
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), runtimeWait)
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
 		result <- reconciler.DeliverCredentialEpochVoiceEjection(ctx, r.userID.String(), owner.CredentialEpoch, owner.SupersededCredentialEpoch)
 	}()
-	message, err := sub.NextMsg(2 * time.Second)
+	message, err := sub.NextMsg(runtimeWait)
 	require.NoError(t, err)
 	command, err := protocol.DecodeCommand(message.Data)
 	require.NoError(t, err)
@@ -653,7 +661,7 @@ func TestVoiceAuthRuntimeHeldHubDoesNotPreventExactMediaDelivery(t *testing.T) {
 	reconciler := dmblock.New(r.db, nil)
 	runtime := newVoiceAuthRuntime(r.db, client, r.secret, hub, reconciler)
 	reconciler.SetAuthRevocationEject(runtime.deliverAuth)
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), runtimeWait)
 	defer cancel()
 	result := make(chan error, 1)
 	go func() { _, err := reconciler.ReconcileDue(ctx, 100); result <- err }()
@@ -668,7 +676,7 @@ func TestVoiceAuthRuntimeHeldHubDoesNotPreventExactMediaDelivery(t *testing.T) {
 	}
 	seen := make(map[string]bool)
 	for range 2 {
-		message, err := sub.NextMsg(500 * time.Millisecond)
+		message, err := sub.NextMsg(runtimeWait)
 		if err != nil {
 			t.Errorf("healthy exact media target was not attempted while the first hub receipt remained held: %v", err)
 			break
@@ -716,10 +724,21 @@ func TestVoiceAuthRuntimeHeldFirstFamilyDoesNotStarveLaterFamiliesAcrossRetries(
 	for range 4 {
 		_, err := r.db.Exec(`UPDATE login_family_revocations SET reconcile_after=clock_timestamp() WHERE operation_id=$1`, owner.OperationID)
 		require.NoError(t, err)
-		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-		_, err = reconciler.ReconcileDue(ctx, 100)
+		ctx, cancel := context.WithTimeout(t.Context(), runtimeWait)
+		result := make(chan error, 1)
+		go func() { _, err := reconciler.ReconcileDue(ctx, 100); result <- err }()
+		// Every attempt walks the whole frontier until the held family blocks it.
+		for held := false; !held; {
+			select {
+			case family := <-hub.entered:
+				held = family == hub.heldFamily
+			case err := <-result:
+				cancel()
+				t.Fatalf("attempt ended before the held close was reached: %v", err)
+			}
+		}
 		cancel()
-		require.Error(t, err, "held close must keep its owner pending")
+		require.Error(t, <-result, "held close must keep its owner pending")
 	}
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
@@ -806,23 +825,21 @@ func TestVoiceAuthRuntimeExactHundredTargetsAdvanceAfterShortSlices(t *testing.T
 		requester.mu.Lock()
 		requester.live = make(map[string]bool)
 		requester.mu.Unlock()
-		ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+		ctx, cancel := context.WithTimeout(t.Context(), runtimeWait)
 		result := make(chan error, 1)
 		go func() { _, err := reconciler.ReconcileDue(ctx, 100); result <- err }()
-		if attempt == 0 {
-			// Observe the real64occupied request boundary before deriving the
-			// unvisited target; no worker-arrival ordering is assumed.
-			for range 64 {
-				select {
-				case <-requester.entered:
-				case err := <-result:
-					cancel()
-					t.Fatalf("first slice did not occupy64 live requests: %v", err)
-				}
+		// Observe the real 64 occupied requests before ending the slice; no
+		// worker-arrival ordering is assumed.
+		for range 64 {
+			select {
+			case <-requester.entered:
+			case err := <-result:
+				cancel()
+				t.Fatalf("slice %d did not occupy 64 live requests: %v", attempt, err)
 			}
 		}
-		err = <-result
 		cancel()
+		err = <-result
 		if err != nil {
 			require.True(t, errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled), "unexpected bounded-round error: %v", err)
 		}
