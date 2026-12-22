@@ -71,7 +71,7 @@ func TestARefusedRowEmitsItsEventThroughTheHooks(t *testing.T) {
 			key := storeRow(t, db)
 			events := &recorder{}
 			log, sink := newLog()
-			w, err := newWorker(db, tc.answer, events, log, time.Now)
+			w, err := newWorker(db, tc.answer, newHooks(events, log, time.Now))
 			require.NoError(t, err)
 
 			got, err := w.Deliver(t.Context(), key)

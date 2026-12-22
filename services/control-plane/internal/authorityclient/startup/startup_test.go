@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -30,6 +31,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/outbox"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -311,6 +313,9 @@ func TestFailureSortsAnErrorWithoutSQLSTATEByKind(t *testing.T) {
 		{fmt.Errorf("outbox: claim row: %w", &net.OpError{Op: "dial", Err: errors.New("refused")}), kindNetwork},
 		{fmt.Errorf("outbox: begin record: %w", driver.ErrBadConn), kindConnection},
 		{fmt.Errorf("outbox: commit record: %w", sql.ErrConnDone), kindConnection},
+		{fmt.Errorf("%w: authority URL 1: %w", send.ErrNoAuthority, send.ErrCertificate), kindCertificate},
+		// A certificate failure keeps its cause, which can be a network error.
+		{fmt.Errorf("%w: %w", send.ErrCertificate, &net.OpError{Op: "remote error", Err: errors.New("bad certificate")}), kindCertificate},
 		{errors.New("sql: database is closed"), kindOther},
 	} {
 		t.Run(tc.kind+" "+tc.err.Error(), func(t *testing.T) {
@@ -419,6 +424,10 @@ func TestStartRunsTheWorkerUntilTheContextEnds(t *testing.T) {
 
 	// Mutation: never start Run, and no claim failure is logged.
 	require.Eventually(t, func() bool { return strings.Contains(sink.text(), classClaim) }, 10*time.Second, 10*time.Millisecond)
+	// The poll runs too: its first signer read cannot reach the authority.
+	// Mutation: never start Poll.
+	require.Eventually(t, func() bool { return strings.Contains(sink.text(), `"authority_poll_signer"`) },
+		20*time.Second, 10*time.Millisecond)
 	// Found by message: the worker's first line may be written before it.
 	var enabled map[string]any
 	for _, l := range sink.lines(t) {
@@ -440,4 +449,204 @@ func TestStartRunsTheWorkerUntilTheContextEnds(t *testing.T) {
 	}
 	wait() // a second wait returns too
 	assert.NotContains(t, sink.text(), env[authorityclient.EnvCredentialsDir], "no path is logged")
+}
+
+// lineFields is a log line less its time, for comparing whole lines.
+func lineFields(l map[string]any) map[string]any {
+	out := maps.Clone(l)
+	delete(out, "time")
+	return out
+}
+
+// TestPollSignalsMapToClassesAndCodes calls each poll hook once on its own
+// hooks and checks the whole line it logs and the event it emits, so a field
+// added or dropped shows here. Only a refusal and a halt are events.
+func TestPollSignalsMapToClassesAndCodes(t *testing.T) {
+	certErr := fmt.Errorf("%w: authority URL 1: %w", send.ErrNoAuthority, send.ErrCertificate)
+	event := func(sev securityevent.Severity, reason securityevent.ReasonCode) []securityevent.Event {
+		return []securityevent.Event{{
+			EventType: securityevent.EventSecurityControl, Outcome: securityevent.OutcomeDenied,
+			Severity: sev, ReasonCode: reason,
+		}}
+	}
+	poll := func(class, key, value string) map[string]any {
+		return map[string]any{"level": "ERROR", "msg": "account authority poll failure",
+			"failure_class": class, "suppressed": float64(0), key: value}
+	}
+	for _, tc := range []struct {
+		name   string
+		call   func(authorityclient.PollHooks)
+		line   map[string]any
+		events []securityevent.Event
+	}{
+		{"refused", func(h authorityclient.PollHooks) { h.Refused(authorityclient.RefusalEnrollExisting, 1, 7) },
+			map[string]any{"level": "ERROR", "msg": "account authority delegation refused",
+				"failure_class": "authority_delegation_refused", "suppressed": float64(0),
+				"reason": "enroll_existing", "gen": float64(1), "serial": float64(7)},
+			event(securityevent.SeverityHigh, securityevent.ReasonAuthorityDelegationRefused)},
+		{"halted", func(h authorityclient.PollHooks) { h.Halted() },
+			map[string]any{"level": "ERROR", "msg": "account authority trust halted",
+				"failure_class": "authority_trust_halted", "suppressed": float64(0)},
+			event(securityevent.SeverityCritical, securityevent.ReasonAuthorityTrustHalted)},
+		{"signer read", func(h authorityclient.PollHooks) { h.Failure("authority_poll_signer", certErr) },
+			poll("authority_poll_signer", "kind", kindCertificate), nil},
+		{"trust read", func(h authorityclient.PollHooks) { h.Failure("authority_poll_trust", errors.New("x")) },
+			poll("authority_poll_trust", "kind", kindOther), nil},
+		{"CAK read", func(h authorityclient.PollHooks) {
+			h.Failure("authority_poll_cak", fmt.Errorf("read: %w", context.DeadlineExceeded))
+		}, poll("authority_poll_cak", "kind", kindTimeout), nil},
+		{"signer mismatch", func(h authorityclient.PollHooks) {
+			h.Failure("authority_signer_mismatch", &authorityclient.MismatchError{Field: "rsk"})
+		}, poll("authority_signer_mismatch", "field", "rsk"), nil},
+		{"expired", func(h authorityclient.PollHooks) { h.Expired(1, 6) },
+			map[string]any{"level": "ERROR", "msg": "account authority delegation expired",
+				"failure_class": "authority_delegation_expired", "suppressed": float64(0),
+				"gen": float64(1), "serial": float64(6)},
+			nil},
+		{"adopted", func(h authorityclient.PollHooks) { h.Adopted(1, 7) },
+			map[string]any{"level": "INFO", "msg": "account authority delegation adopted",
+				"gen": float64(1), "serial": float64(7)},
+			nil},
+		{"fenced", func(h authorityclient.PollHooks) { h.Fenced(authorityclient.FenceAhead) },
+			map[string]any{"level": "INFO", "msg": "account authority signing fenced", "fence": "ahead"},
+			nil},
+		{"repinned", func(h authorityclient.PollHooks) { h.Repinned(2) },
+			map[string]any{"level": "INFO", "msg": "account authority TLS points changed", "points": float64(2)},
+			nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := &recorder{}
+			log, sink := newLog()
+			// Mutation: emit the halt at SeverityHigh, or a refusal with an
+			// evidence reference.
+			tc.call(newHooks(events, log, time.Now).pollHooks())
+			lines := sink.lines(t)
+			require.Len(t, lines, 1)
+			assert.Equal(t, tc.line, lineFields(lines[0]))
+			assert.Equal(t, tc.events, events.all())
+		})
+	}
+}
+
+// TestPollFailuresShareTheWorkersWindow checks that a poll class logs once a
+// window, as the worker's classes do, and that the window drops no event and
+// no transition line.
+func TestPollFailuresShareTheWorkersWindow(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)}
+	events := &recorder{}
+	log, sink := newLog()
+	h := newHooks(events, log, clock.now)
+	p := h.pollHooks()
+	p.Failure("authority_poll_signer", errors.New("x"))
+	p.Refused(authorityclient.RefusalWindow, 1, 7)
+	p.Adopted(1, 6)
+	clock.advance(10 * time.Second)
+	// Mutation: log a poll failure outside the window, and these log too.
+	p.Failure("authority_poll_signer", errors.New("x"))
+	p.Refused(authorityclient.RefusalCAKUnlisted, 1, 8)
+	p.Adopted(1, 7)
+	h.failure(outbox.OpClaim, errors.New("x")) // the worker's class has its own window
+	clock.advance(errorLogWindow)
+	p.Failure("authority_poll_signer", errors.New("x"))
+
+	lines := sink.lines(t)
+	classes := make([]string, 0, len(lines))
+	for _, l := range lines {
+		c, _ := l["failure_class"].(string)
+		classes = append(classes, c)
+	}
+	assert.Equal(t, []string{"authority_poll_signer", "authority_delegation_refused", "", "", classClaim,
+		"authority_poll_signer"}, classes, "an adoption line is never suppressed")
+	assert.Equal(t, float64(1), lines[5]["suppressed"], "the next line counts the suppressed failure")
+	assert.Len(t, events.all(), 2, "a suppressed refusal line still emits its event")
+}
+
+// TestNoPollLineCarriesErrorText passes every failure class an error whose
+// text must not be logged: a peer's text, a path or a key could be in it.
+func TestNoPollLineCarriesErrorText(t *testing.T) {
+	const sentinel = "do-not-log /run/credentials/cak"
+	inner := errors.New(sentinel)
+	log, sink := newLog()
+	h := newHooks(securityevent.Discard, log, time.Now)
+	p := h.pollHooks()
+	classes := []string{"authority_poll_signer", "authority_poll_trust", "authority_poll_cak", "authority_signer_mismatch"}
+	for _, err := range []error{
+		inner,
+		fmt.Errorf("%w: %w", send.ErrCertificate, inner),
+		&net.OpError{Op: "dial", Err: inner},
+		fmt.Errorf("%w: %w", context.DeadlineExceeded, inner),
+		fmt.Errorf("%s: %w", sentinel, &authorityclient.MismatchError{Field: "realm"}),
+	} {
+		for _, class := range classes {
+			p.Failure(class, err)
+		}
+		h.windows = map[string]*logWindow{} // every error gets its own line
+	}
+	require.Len(t, sink.lines(t), 5*len(classes), "a positive control: every failure was logged")
+	// Mutation: log err.Error().
+	assert.NotContains(t, sink.text(), "do-not-log")
+	assert.NotContains(t, sink.text(), "/run/credentials")
+}
+
+// poster is an outbox.Poster that returns one fixed result.
+type poster struct {
+	status int
+	err    error
+}
+
+func (p poster) Post(context.Context, send.Lane, send.Endpoint, []byte) (int, []byte, error) {
+	return p.status, []byte("body"), p.err
+}
+
+// TestCertificateFailureNudges checks the worker's poster: a send that fails
+// its certificate check asks the poll to run, so a renew that rotated the
+// authority's TLS key is followed at once. Any other result does not.
+func TestCertificateFailureNudges(t *testing.T) {
+	certErr := fmt.Errorf("%w: authority URL 1: %w", send.ErrNoAuthority, send.ErrCertificate)
+	for _, tc := range []struct {
+		name   string
+		inner  poster
+		nudges int
+	}{
+		{"a certificate failure", poster{err: certErr}, 1},
+		{"control: another failure", poster{err: fmt.Errorf("%w: x", send.ErrNoAuthority)}, 0},
+		{"control: an answer", poster{status: 503}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nudges := 0
+			p := nudgingPoster{p: tc.inner, nudge: func() { nudges++ }}
+			status, body, err := p.Post(t.Context(), send.LaneMain, send.EndpointTransactions, nil)
+			// Mutation: drop the nudge, or nudge on every error.
+			assert.Equal(t, tc.nudges, nudges)
+			assert.Equal(t, tc.inner.status, status, "the result passes through unchanged")
+			assert.Equal(t, []byte("body"), body)
+			assert.Equal(t, tc.inner.err, err)
+		})
+	}
+}
+
+// TestStartWaitJoinsThePoll checks the wait Start builds from the worker and
+// the poll: after the context ends, it returns only once both have returned.
+// Under -race a wait that does not join one of them is also a race on its
+// flag.
+func TestStartWaitJoinsThePoll(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	release := make(chan struct{})
+	var workerDone, pollDone bool
+	wait := run(ctx,
+		func(ctx context.Context) { <-ctx.Done(); workerDone = true },
+		func(ctx context.Context) { <-ctx.Done(); <-release; pollDone = true },
+	)
+	cancel()
+	close(release)
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("wait did not return after the context ended")
+	}
+	// Mutation: join only the first function.
+	assert.True(t, workerDone)
+	assert.True(t, pollDone)
 }
