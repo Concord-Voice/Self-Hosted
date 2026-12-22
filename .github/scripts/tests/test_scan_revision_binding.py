@@ -1,6 +1,7 @@
 """Regression for Self-Hosted#147 run41367890055: event/API merge identity split."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -76,7 +77,8 @@ class ScanRevisionBindingTests(unittest.TestCase):
 
     def test_each_actual_scanner_checkout_consumes_admitted_merge_not_event_twin(self):
         consumer = self.observed()
-        self.assertEqual(3, len(consumer.checkouts))
+        # ESLint checks out twice: the read-only scan job and the upload job.
+        self.assertEqual(4, len(consumer.checkouts))
         for scanner, actual in consumer.checkouts:
             with self.subTest(scanner=scanner):
                 self.assertEqual(self.admitted_merge, actual,
@@ -175,12 +177,71 @@ class ScanRevisionBindingTests(unittest.TestCase):
 
     def test_ordinary_nonexternal_main_callees_keep_event_checkout_and_upload_defaults(self):
         consumer = self.observed(ordinary_main=True)
-        self.assertEqual([('eslint', self.event_merge), ('govulncheck', self.event_merge)], consumer.checkouts)
+        self.assertEqual([('eslint', self.event_merge)] * 2 + [('govulncheck', self.event_merge)], consumer.checkouts)
         self.assertEqual({'eslint', 'govulncheck'}, {upload['category'] for upload in consumer.uploads})
         for upload in consumer.uploads:
             self.assertEqual(self.event_merge, upload['commit_sha'])
             self.assertEqual(self.event_merge, upload['checked_out'])
             self.assertEqual('refs/heads/main', upload['ref'])
+
+
+class EslintJobSplitTests(unittest.TestCase):
+    def setUp(self):
+        self.jobs = workflow('eslint-sarif.yml')['jobs']
+
+    def test_only_the_job_that_runs_no_scanned_code_can_write(self):
+        self.assertEqual({'contents': 'read'}, self.jobs['scan']['permissions'])
+        self.assertEqual('write', self.jobs['eslint']['permissions']['security-events'])
+        for step in self.jobs['eslint']['steps']:
+            self.assertNotRegex(step.get('run', ''), r'\b(?:npm|npx|node|yarn|pnpm)\b')
+            self.assertNotIn('setup-node', step.get('uses', ''))
+
+    def test_upload_job_uses_the_scan_artifact_and_reports_a_failed_scan(self):
+        def named(job, name):
+            return next(step for step in self.jobs[job]['steps'] if step.get('name') == name)
+        # A re-run of the upload job alone must still find the first attempt's artifact.
+        self.assertEqual(self.jobs['scan']['outputs']['sarif-artifact'],
+                         named('scan', 'Hand the SARIF to the upload job')['with']['name'])
+        self.assertEqual('${{ needs.scan.outputs.sarif-artifact }}', named('eslint', 'Download the SARIF')['with']['name'])
+        self.assertEqual('${{ runner.temp }}/eslint-upload.sarif',
+                         named('eslint', 'Upload SARIF to Code Scanning')['with']['sarif_file'])
+        failed = named('eslint', 'Report a failed scan')
+        self.assertEqual(("needs.scan.result != 'success'", 'exit 1'), (failed['if'], failed['run'].strip()))
+
+    def test_upload_accepts_one_eslint_run_and_drops_its_category(self):
+        script = next(step['run'] for step in self.jobs['eslint']['steps']
+                      if step.get('name') == 'Accept only ESLint results')
+        run = {'tool': {'driver': {'name': 'ESLint'}}, 'automationDetails': {'id': '/language:go/'}, 'results': []}
+        other = {'tool': {'driver': {'name': 'CodeQL'}}, 'results': []}
+        for runs, accepted in (([run], True), ([other], False), ([run, other], False), ([], False), (None, False)):
+            with self.subTest(runs=runs), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory, 'eslint-sarif')
+                source.mkdir()
+                (source / 'eslint-results.sarif').write_text(json.dumps({'version': '2.1.0', 'runs': runs}))
+                done = subprocess.run(['bash', '-c', script], env=dict(os.environ, RUNNER_TEMP=directory),
+                                      capture_output=True, text=True)
+                self.assertEqual(accepted, done.returncode == 0, done.stdout + done.stderr)
+                if accepted:
+                    result = json.loads(Path(directory, 'eslint-upload.sarif').read_text())
+                    self.assertEqual({'version': '2.1.0', 'runs': [
+                        {'tool': {'driver': {'name': 'ESLint'}}, 'results': []}]}, result)
+
+    def test_upload_refuses_a_second_json_document_and_drops_unknown_keys(self):
+        script = next(step['run'] for step in self.jobs['eslint']['steps']
+                      if step.get('name') == 'Accept only ESLint results')
+        good = json.dumps({'version': '2.1.0', 'runs': [{'tool': {'driver': {'name': 'ESLint'}}, 'results': []}]})
+        other = json.dumps({'runs': [{'tool': {'driver': {'name': 'CodeQL'}}}]})
+        for text, accepted in ((other + good, False), (good + other, False),
+                               (good[:-1] + ', "Runs": ' + json.dumps(json.loads(other)['runs']) + '}', True)):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory, 'eslint-sarif')
+                source.mkdir()
+                (source / 'eslint-results.sarif').write_text(text)
+                done = subprocess.run(['bash', '-c', script], env=dict(os.environ, RUNNER_TEMP=directory),
+                                      capture_output=True, text=True)
+                self.assertEqual(accepted, done.returncode == 0, done.stdout + done.stderr)
+                if accepted:
+                    self.assertEqual(json.loads(good), json.loads(Path(directory, 'eslint-upload.sarif').read_text()))
 
 
 class GovulncheckSarifTests(unittest.TestCase):
