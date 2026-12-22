@@ -76,7 +76,8 @@ The publish job runs only when dispatched from `main`; a dispatch from any
 other branch skips both jobs. Both jobs install Docker CE the same way as the
 MinIO publisher: the downloaded Docker signing key must have primary
 fingerprint `9DC858229FC7DD38854AE2D88D81803C0EBFCD88`, apt pins that key in
-`Signed-By:`, and the Engine packages are installed at exact versions.
+`Signed-By:`, and the Engine packages are installed at exact versions. The install
+allows downgrades, because the runner image can ship newer packages than the pins.
 `scripts/tests/test-publish-minio-engine-pins.py` enforces both publishers.
 
 The hosted amd64 publish job installs Docker CE from Docker's signed Ubuntu
