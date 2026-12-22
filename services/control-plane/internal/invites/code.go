@@ -4,6 +4,8 @@ package invites
 import (
 	"crypto/rand"
 	"math/big"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/vanityinvite"
 )
 
 // charset excludes ambiguous characters (I, l, O, 0, 1) for readability
@@ -40,4 +42,10 @@ func IsValidCode(code string) bool {
 		}
 	}
 	return true
+}
+
+// IsValidServerInviteIdentifier reports whether code is either a random 8-char
+// invite code or a syntactically valid vanity invite slug.
+func IsValidServerInviteIdentifier(code string) bool {
+	return IsValidCode(code) || vanityinvite.IsValidLookupSlug(code)
 }

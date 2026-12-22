@@ -67,19 +67,21 @@ func wireBilling(d billingWiringDeps) *billing.Service {
 		MFAVerifier:   d.mfaVerifier,
 		Counters:      d.counters,
 		Seats:         d.notifier,
+		Afterburner:   d.notifier,
 		Log:           d.log,
 	})
 }
 
-// startBillingWorkers runs the erasure-outbox and drift workers until ctx is
-// cancelled, whatever the purchase mode. Both block, so each gets a goroutine.
-// A nil svc starts nothing.
+// startBillingWorkers runs the outbox, drift, and Afterburner cycle workers
+// until ctx is cancelled, whatever the purchase mode. Each blocks, so each gets
+// its own goroutine. A nil svc starts nothing.
 func startBillingWorkers(ctx context.Context, svc *billing.Service) {
 	if svc == nil {
 		return
 	}
 	go svc.RunOutboxWorker(ctx)
 	go svc.RunDriftWorker(ctx)
+	go svc.RunAfterburnerWorker(ctx)
 }
 
 // erasedSeatNotifier adapts billing's post-erasure seat pushes to the users
@@ -88,8 +90,24 @@ func erasedSeatNotifier(svc *billing.Service) users.ErasedSeatNotifier {
 	return func(ctx context.Context, seats []users.ErasedSeat) {
 		out := make([]billing.ErasedSeat, 0, len(seats))
 		for _, seat := range seats {
-			out = append(out, billing.ErasedSeat{SeatID: seat.SeatID, Survivor: seat.Survivor, Holder: seat.Holder})
+			out = append(out, billing.ErasedSeat{
+				SeatID:     seat.SeatID,
+				Survivor:   seat.Survivor,
+				Holder:     seat.Holder,
+				SourcePlan: seat.SourcePlan,
+				GraceUntil: seat.GraceUntil,
+			})
 		}
 		svc.OnSeatsErased(ctx, out)
+	}
+}
+
+func erasedBoostSlotNotifier(svc *billing.Service) users.ErasedBoostSlotNotifier {
+	return func(ctx context.Context, slots []users.ErasedBoostSlot) {
+		out := make([]billing.ErasedBoostSlot, 0, len(slots))
+		for _, sl := range slots {
+			out = append(out, billing.ErasedBoostSlot{ServerID: sl.ServerID, OldTier: sl.OldTier})
+		}
+		svc.OnBoostSlotsErased(ctx, out)
 	}
 }

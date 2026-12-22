@@ -184,3 +184,24 @@ func TestOnTierChange_BlockedHubHonorsCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestEntitlementNotifier_NotifyAfterburnerPoolUpdated(t *testing.T) {
+	rec := &recordingBroadcaster{}
+	notifier := &EntitlementNotifier{hub: rec}
+	srvID := uuid.New()
+	poolID := uuid.New()
+
+	assert.True(t, notifier.NotifyAfterburnerPoolUpdated(context.Background(), srvID, poolID, "activating"))
+	require.Len(t, rec.serverBroadcasts, 1)
+	assert.Equal(t, srvID, rec.serverBroadcasts[0].serverID)
+	assert.Equal(t, "afterburner_pool_updated", rec.serverBroadcasts[0].msg.Type)
+	assert.Equal(t, map[string]any{
+		"server_id": srvID.String(),
+		"pool_id":   poolID.String(),
+		"state":     "activating",
+	}, rec.serverBroadcasts[0].msg.Data)
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.False(t, notifier.NotifyAfterburnerPoolUpdated(canceled, srvID, poolID, "active"))
+}

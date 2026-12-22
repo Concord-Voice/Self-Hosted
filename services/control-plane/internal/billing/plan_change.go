@@ -39,19 +39,28 @@ type planChangeRequest struct {
 	ProrationDate     *int64 `json:"proration_date,omitempty"`
 }
 
-// A mixed upgrade/year-to-month first upgrades at the existing interval, then
-// books the interval change. A mixed downgrade/month-to-year waits entirely.
+// changeTiming decides whether a user-axis plan change takes effect
+// immediately (prorated), at the next period end (scheduled), or both
+// (immediate_then_scheduled when upgrading plan price while switching year -> month).
 func changeTiming(oldPlan, oldInterval, newPlan, newInterval string) (string, error) {
 	if oldPlan == newPlan && oldInterval == newInterval {
 		return "", errUnchangeable
 	}
-	if oldPlan == PlanSupersonic && oldInterval == "year" && newPlan == PlanWing && newInterval == "month" {
+	oldOffer, oldOK := findOffer(oldPlan, string(stripe.PriceRecurringIntervalMonth))
+	newOffer, newOK := findOffer(newPlan, string(stripe.PriceRecurringIntervalMonth))
+	if !oldOK || !newOK {
+		return "", errUnchangeable
+	}
+	higherPlan := newOffer.unitAmount > oldOffer.unitAmount
+	lowerOrEqualPlan := newOffer.unitAmount <= oldOffer.unitAmount
+
+	if higherPlan && oldInterval == "year" && newInterval == "month" {
 		return "immediate_then_scheduled", nil
 	}
-	if (oldPlan == PlanWing && newPlan == PlanSupersonic) || (oldInterval == "year" && newInterval == "month") {
+	if (oldPlan != newPlan && lowerOrEqualPlan) || (oldInterval == "year" && newInterval == "month") {
 		return "scheduled", nil
 	}
-	if (oldPlan == PlanSupersonic && newPlan == PlanWing) || (oldInterval == "month" && newInterval == "year") {
+	if higherPlan || (oldInterval == "month" && newInterval == "year") {
 		return "immediate", nil
 	}
 	return "scheduled", nil
@@ -69,7 +78,7 @@ func (s *Service) PlanChange(c *gin.Context) {
 	if !ok {
 		return
 	}
-	conn, subID, customer, ok := s.planChangeAccount(c)
+	conn, subID, customer, ok := s.planChangeAccountForPlan(c, req.Plan)
 	if !ok {
 		return
 	}
@@ -141,6 +150,40 @@ func (s *Service) PlanChange(c *gin.Context) {
 
 // planChangeAccount locks the authenticated user's mapped live subscription.
 // The caller owns the returned connection until its Stripe mutation finishes.
+func (s *Service) planChangeAccountForPlan(c *gin.Context, targetPlan string) (*sql.Conn, string, string, bool) {
+	conn, subID, customer, ok := s.planChangeAccount(c)
+	if !ok {
+		return nil, "", "", false
+	}
+	ctx := c.Request.Context()
+	if !s.checkPlanChangeSeatCapacity(c, conn, subID, targetPlan) {
+		s.unlockSubscription(ctx, conn, subID)
+		return nil, "", "", false
+	}
+	return conn, subID, customer, true
+}
+
+func (s *Service) checkPlanChangeSeatCapacity(c *gin.Context, conn *sql.Conn, subID, targetPlan string) bool {
+	var activeSeats int
+	err := conn.QueryRowContext(c.Request.Context(), `SELECT COUNT(*) FROM subscription_seats s
+		JOIN subscriptions p ON p.id = s.subscription_id
+		WHERE p.stripe_subscription_id = $1 AND s.state IN ('active', 'leaving')`, subID).Scan(&activeSeats)
+	if err != nil {
+		s.planChangeFailure(c, withStage("plan_change_seats", err))
+		return false
+	}
+	targetCap := planSeatCapacity(targetPlan)
+	if activeSeats > targetCap {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+			"error":           "seats_exceed_target_capacity",
+			"active_seats":    activeSeats,
+			"target_capacity": targetCap,
+		})
+		return false
+	}
+	return true
+}
+
 func (s *Service) planChangeAccount(c *gin.Context) (*sql.Conn, string, string, bool) {
 	userID, err := uuid.Parse(c.GetString("user_id"))
 	if err != nil {
@@ -439,20 +482,21 @@ func (s *Service) completeAuthenticatedMixedChange(ctx context.Context, sub *str
 	if err != nil {
 		return false, err
 	}
-	if fields.Plan.String != PlanWing || fields.Interval.String != "year" ||
+	if !fields.Plan.Valid || fields.Interval.String != "year" ||
 		quotedEnd != fields.PeriodEnd.UTC().Format(time.RFC3339) || !fields.PeriodEnd.After(s.now()) {
 		// A quote must not silently move to a later renewal after authentication.
 		s.Log.Error("billing: authenticated mixed booking no longer matches quoted period", logKeySubID, sub.ID, logKeyStage, "mixed_quote_expired")
 		return false, s.clearMixedPlanMarker(ctx, sub.ID)
 	}
-	target, err := s.resolvePrice(ctx, PlanWing, "month")
+	targetPlan := fields.Plan.String
+	target, err := s.resolvePrice(ctx, targetPlan, "month")
 	if err != nil {
 		return false, err
 	}
 	if err := s.clearMixedPlanMarker(ctx, sub.ID); err != nil {
 		return false, err
 	}
-	if err := s.bookPlanChange(ctx, sub, target.ID, planChangeRequest{Plan: PlanWing, Interval: "month"}, fields.PeriodEnd); err != nil {
+	if err := s.bookPlanChange(ctx, sub, target.ID, planChangeRequest{Plan: targetPlan, Interval: "month"}, fields.PeriodEnd); err != nil {
 		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		_, restoreErr := s.Stripe.V1Subscriptions.Update(restoreCtx, sub.ID, &stripe.SubscriptionUpdateParams{
 			Metadata: map[string]string{planChangeMixedAt: quotedEnd},
@@ -609,7 +653,7 @@ func (s *Service) bookMixedRemainder(ctx context.Context, subID string, req plan
 		return time.Time{}, err
 	}
 	fields, err := classify(fresh)
-	if err != nil || fields.Malformed != "" || fields.Plan.String != PlanWing || fields.Interval.String != "year" {
+	if err != nil || fields.Malformed != "" || fields.Plan.String != req.Plan || fields.Interval.String != "year" {
 		return time.Time{}, errUnchangeable
 	}
 	target, err := s.resolvePrice(ctx, req.Plan, req.Interval)

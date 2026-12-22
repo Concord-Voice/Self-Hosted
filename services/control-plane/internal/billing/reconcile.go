@@ -224,6 +224,9 @@ func (s *Service) Reconcile(ctx context.Context, subID, eventID, eventType strin
 	if out.owner != uuid.Nil && (out.changed || out.ownerBefore != out.ownerAfter) {
 		s.pushTierVersioned(ctx, subID, out.owner, out.ownerBefore, out.ownerAfter, out.ownerVersion)
 	}
+	if out.serverID != uuid.Nil && (out.changed || out.serverBefore != out.serverAfter) {
+		s.pushServerTier(ctx, subID, out.serverID, out.serverBefore, out.serverAfter)
+	}
 	s.afterSeatCommit(ctx, out.seats)
 	return out.changed, nil
 }
@@ -262,6 +265,9 @@ func (s *Service) reconcileLocked(ctx context.Context, conn *sql.Conn, subID, ev
 			return reconcileOutcome{}, fmt.Errorf("%w: subscription missing in Stripe", ErrUnactionable)
 		}
 		return reconcileOutcome{}, withStage(stageFetchSub, fmt.Errorf("billing: reconcile: retrieve subscription: %w", err))
+	}
+	if isAfterburnerSubscription(sub) {
+		return s.writeAfterburnerSubscription(ctx, conn, sub, eventID, eventType)
 	}
 	if isServerSubscription(sub) {
 		return s.writeServerSubscription(ctx, conn, sub, eventID, eventType)
@@ -407,11 +413,27 @@ func (s *Service) writeSubscription(ctx context.Context, conn *sql.Conn, in reco
 	if err != nil {
 		return reconcileOutcome{}, err
 	}
+	// Canonical lock order: users (locked above) -> servers (FOR SHARE if a
+	// bundle boost slot is currently assigned to a server).
+	var assignedServer uuid.NullUUID
+	if err := tx.QueryRowContext(ctx, `
+		SELECT b.assigned_server_id
+		FROM bundle_boost_slots b
+		JOIN subscriptions s ON s.id = b.subscription_id
+		WHERE s.stripe_subscription_id = $1 AND b.assigned_server_id IS NOT NULL
+	`, in.subID).Scan(&assignedServer); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return reconcileOutcome{}, withStage(stageReadStoredRow, fmt.Errorf("billing: reconcile: read boost slot server: %w", err))
+	}
+	if assignedServer.Valid {
+		if _, err := lockBoostSlotServers(ctx, tx, assignedServer.UUID); err != nil {
+			return reconcileOutcome{}, withStage(stageReadStoredRow, err)
+		}
+	}
 	out := reconcileOutcome{payer: payer, statusAfter: in.fields.Status}
 	if out.before, err = resolveTier(ctx, tx, payer, stageTierBefore); err != nil {
 		return reconcileOutcome{}, err
 	}
-	holder, err := seatHolderBefore(ctx, tx, in.subID)
+	holders, err := seatHoldersBefore(ctx, tx, in.subID)
 	if err != nil {
 		return reconcileOutcome{}, err
 	}
@@ -428,7 +450,17 @@ func (s *Service) writeSubscription(ctx context.Context, conn *sql.Conn, in reco
 	if out.changed, out.statusBefore, err = s.upsertRow(ctx, tx, payer, in, old, found); err != nil {
 		return reconcileOutcome{}, err
 	}
-	if out.seats, err = s.reconcileSeats(ctx, tx, in, payer, locked, holder, out.changed); err != nil {
+	if in.fields.Status == string(stripe.SubscriptionStatusActive) || in.fields.Status == string(stripe.SubscriptionStatusTrialing) {
+		if _, err := tx.ExecContext(ctx, consumeConversionGraceSQL, payer); err != nil {
+			return reconcileOutcome{}, withStage(stageUpsert, fmt.Errorf("billing: reconcile: consume conversion grace: %w", err))
+		}
+	}
+	if out.seats, err = s.reconcileSeats(ctx, tx, reconcileSeatsParams{
+		in: in, payer: payer, locked: locked, old: old, found: found, holders: holders, rowChanged: out.changed,
+	}); err != nil {
+		return reconcileOutcome{}, err
+	}
+	if err := s.reconcileBoostSlot(ctx, tx, in, &out); err != nil {
 		return reconcileOutcome{}, err
 	}
 	if in.fields.SettlementDue {

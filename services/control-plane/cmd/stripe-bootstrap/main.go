@@ -1,6 +1,6 @@
-// Command stripe-bootstrap provisions Concord's Stripe catalog (epic #2033,
-// spec §6): products Supersonic, Wing, and Mach 1–3, the ten prices, the founders-50
-// coupon and the Customer Portal configuration marked concord_portal=v1. It
+// Command stripe-bootstrap provisions Concord's Stripe catalog: products
+// Supersonic, Hypersonic, Wing, Squadron-4/-8/-12, and Mach 1–3, the 40 catalog prices, the
+// founders-50 coupon and the Customer Portal configuration marked concord_portal=v1. It
 // is idempotent. A second run creates nothing and only re-asserts the Portal
 // configuration, and an existing object whose immutable field differs from
 // the catalog stops the run before its first write.

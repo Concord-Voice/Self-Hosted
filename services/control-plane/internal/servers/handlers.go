@@ -70,9 +70,16 @@ type Handler struct {
 	// The MFA enforcement toggle's dependencies (#3453, mfa_enforcement.go).
 	// The verifier and the Redis client are boot-guarded by the router, and a
 	// nil one fails closed. securityEvents defaults to Discard.
-	mfaVerifier    MFAVerifier
-	redis          *redis.Client
-	securityEvents securityevent.Emitter
+	mfaVerifier             MFAVerifier
+	redis                   *redis.Client
+	securityEvents          securityevent.Emitter
+	directorySearchSyncHook func(ctx context.Context, tx *sql.Tx, serverID, serverName string, allowServerTag bool) error
+}
+
+// SetDirectorySearchSyncHook registers an optional transactional hook invoked
+// after a server's name is updated so Airspace directory search stays in sync.
+func (h *Handler) SetDirectorySearchSyncHook(fn func(ctx context.Context, tx *sql.Tx, serverID, serverName string, allowServerTag bool) error) {
+	h.directorySearchSyncHook = fn
 }
 
 // ActivePlanRail is the narrow durable active-category seam used by server
@@ -117,6 +124,7 @@ type UpdateServerRequest struct {
 	ServerTag                       json.RawMessage `json:"server_tag"`
 	AllowEmbeddedContent            *bool           `json:"allow_embedded_content,omitempty"`             // Server-level embed policy
 	AllowRoleSubscriptionManagement *bool           `json:"allow_role_subscription_management,omitempty"` // Owner-only delegation for Mach boost setup
+	AllowAfterburner                *bool           `json:"allow_afterburner,omitempty"`                  // Owner-only opt-in for Afterburner crowd-funded boosts
 	// MFACode confirms the edit on a server that enforces MFA on dangerous
 	// actions (#3454 A-6). A client sends it only on a retry after a 403
 	// carrying mfa_required. A plain field, not stepup.Fields: this is not an
@@ -236,7 +244,8 @@ func (h *Handler) ListServers(c *gin.Context) {
 			END AS permissions,
 			s.enforce_mfa_dangerous_actions,
 			s.tag_text, s.tag_icon, s.tag_color,
-			s.allow_role_subscription_management
+			s.allow_role_subscription_management,
+			s.allow_afterburner
 		FROM servers s
 		INNER JOIN server_members sm ON s.id = sm.server_id
 		WHERE sm.user_id = $1
@@ -290,6 +299,7 @@ func (h *Handler) ListServers(c *gin.Context) {
 			&tagIcon,
 			&tagColor,
 			&server.AllowRoleSubscriptionManagement,
+			&server.AllowAfterburner,
 		)
 		if err != nil {
 			// Refuse the whole list rather than drop this one server. fetchServers
@@ -371,12 +381,13 @@ type animatedPolicy struct {
 	message string
 }
 
-// iconAnimatedPolicy refuses an animated icon at every tier — no upload route
-// allows one — with the upload route's "not supported" body.
-func iconAnimatedPolicy() animatedPolicy {
+// iconAnimatedPolicy allows an animated icon only where the server tier
+// grants it, and otherwise answers with the upload route's Mach upsell body.
+func iconAnimatedPolicy(ent entitlements.ServerEntitlement) animatedPolicy {
 	return animatedPolicy{
-		code:    media.CodeAnimatedNotSupported,
-		message: media.MsgAnimatedNotSupported,
+		allowed: ent.AllowAnimatedServerIcon,
+		code:    media.CodeAnimatedServerIconMach,
+		message: media.MsgAnimatedServerIconMach,
 	}
 }
 
@@ -546,14 +557,26 @@ func (h *Handler) CreateServer(c *gin.Context) {
 
 	serverID := uuid.New().String()
 	groundspeed := entitlements.ForServer(entitlements.TierGroundspeed)
-	if refusal := validateCreateDataURL(req.IconURL, maxDataURLLen(groundspeed.MaxServerIconBytes), "Icon", "5MB", iconAnimatedPolicy); refusal != nil {
+	// The animated-icon and animated-banner allowances follow the new server's
+	// starting tier: Groundspeed on a managed instance, self-host on a self-hosted one.
+	// Resolve lazily once so requests without inline images skip the lookup.
+	var cachedStartEnt *entitlements.ServerEntitlement
+	startEnt := func() entitlements.ServerEntitlement {
+		if cachedStartEnt == nil {
+			ent := entitlements.ForServer(h.getServerTier(c.Request.Context(), serverID))
+			cachedStartEnt = &ent
+		}
+		return *cachedStartEnt
+	}
+	iconPolicy := func() animatedPolicy {
+		return iconAnimatedPolicy(startEnt())
+	}
+	if refusal := validateCreateDataURL(req.IconURL, maxDataURLLen(groundspeed.MaxServerIconBytes), "Icon", "5MB", iconPolicy); refusal != nil {
 		refusal.respond(c)
 		return
 	}
-	// The animated-banner allowance is the new server's own starting tier:
-	// Groundspeed on a managed instance, the self-host tier on a self-hosted one.
 	bannerPolicy := func() animatedPolicy {
-		return bannerAnimatedPolicy(entitlements.ForServer(h.getServerTier(c.Request.Context(), serverID)))
+		return bannerAnimatedPolicy(startEnt())
 	}
 	if refusal := validateCreateDataURL(req.BannerURL, maxDataURLLen(groundspeed.MaxServerBannerBytes), "Banner", "5MB", bannerPolicy); refusal != nil {
 		refusal.respond(c)
@@ -602,6 +625,7 @@ func (h *Handler) CreateServer(c *gin.Context) {
 		OwnerID:                         userID,
 		AllowEmbeddedContent:            false,
 		AllowRoleSubscriptionManagement: false,
+		AllowAfterburner:                false,
 	}
 
 	if err := insertServerRow(tx, &server); err != nil {
@@ -672,7 +696,7 @@ func (h *Handler) GetServer(c *gin.Context) {
 	var tagText, tagIcon, tagColor sql.NullString
 	serverQuery := `
 		SELECT id, name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at,
-		       tag_text, tag_icon, tag_color, allow_role_subscription_management
+		       tag_text, tag_icon, tag_color, allow_role_subscription_management, allow_afterburner
 		FROM servers
 		WHERE id = $1
 	`
@@ -690,6 +714,7 @@ func (h *Handler) GetServer(c *gin.Context) {
 		&tagIcon,
 		&tagColor,
 		&server.AllowRoleSubscriptionManagement,
+		&server.AllowAfterburner,
 	)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgServerNotFound})
@@ -798,7 +823,8 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid icon_url format"})
 		return
 	}
-	if refusal := validateMediaURL(iconURL, fmt.Sprintf("/api/v1/media/server-icons/%s", serverID), maxDataURLLen(inlineEnt.MaxServerIconBytes), "Icon", iconAnimatedPolicy); refusal != nil {
+	iconPolicy := func() animatedPolicy { return iconAnimatedPolicy(serverEnt) }
+	if refusal := validateMediaURL(iconURL, fmt.Sprintf("/api/v1/media/server-icons/%s", serverID), maxDataURLLen(inlineEnt.MaxServerIconBytes), "Icon", iconPolicy); refusal != nil {
 		refusal.respond(c)
 		return
 	}
@@ -860,6 +886,7 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 			"banner_url":                         server.BannerURL,
 			"allow_embedded_content":             server.AllowEmbeddedContent,
 			"allow_role_subscription_management": server.AllowRoleSubscriptionManagement,
+			"allow_afterburner":                  server.AllowAfterburner,
 			"server_tag":                         server.ServerTag,
 		},
 	})
@@ -1021,9 +1048,10 @@ const updateServerSQL = `
 		tag_text = CASE WHEN $8 THEN $9::text ELSE tag_text END,
 		tag_icon = CASE WHEN $8 THEN $10::text ELSE tag_icon END,
 		tag_color = CASE WHEN $8 THEN $11::text ELSE tag_color END,
-		allow_role_subscription_management = CASE WHEN $12 THEN $13::boolean ELSE allow_role_subscription_management END
-	WHERE id = $14
-	RETURNING name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at, tag_text, tag_icon, tag_color, allow_role_subscription_management
+		allow_role_subscription_management = CASE WHEN $12 THEN $13::boolean ELSE allow_role_subscription_management END,
+		allow_afterburner = CASE WHEN $14 THEN $15::boolean ELSE allow_afterburner END
+	WHERE id = $16
+	RETURNING name, icon_url, banner_url, owner_id, allow_embedded_content, created_at, updated_at, tag_text, tag_icon, tag_color, allow_role_subscription_management, allow_afterburner
 `
 
 // buildUpdateArgs constructs the parameterized arguments and media cleanup keys for updateServerSQL.
@@ -1061,6 +1089,12 @@ func buildUpdateArgs(
 		allowRoleSubMgmtVal = *req.AllowRoleSubscriptionManagement
 	}
 
+	allowAfterburnerProvided := req.AllowAfterburner != nil
+	allowAfterburnerVal := false
+	if allowAfterburnerProvided {
+		allowAfterburnerVal = *req.AllowAfterburner
+	}
+
 	args = []interface{}{
 		req.Name,
 		iconURLProvided, iconURL,
@@ -1068,6 +1102,7 @@ func buildUpdateArgs(
 		allowEmbeddedProvided, allowEmbeddedVal,
 		tagProvided, tagText, tagIcon, tagColor,
 		allowRoleSubMgmtProvided, allowRoleSubMgmtVal,
+		allowAfterburnerProvided, allowAfterburnerVal,
 		serverID,
 	}
 	return args, mediaKeysToDelete

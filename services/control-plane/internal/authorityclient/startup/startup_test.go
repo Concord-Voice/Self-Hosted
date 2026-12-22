@@ -1,0 +1,443 @@
+package startup
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/x509"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/lib/pq"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/outbox"
+	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+)
+
+// recorder is an Emitter that keeps every event.
+type recorder struct {
+	mu     sync.Mutex
+	events []securityevent.Event
+}
+
+func (r *recorder) Emit(_ context.Context, e securityevent.Event) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, e)
+}
+
+func (r *recorder) all() []securityevent.Event {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]securityevent.Event(nil), r.events...)
+}
+
+// logSink is a JSON log the tests read back, safe for the worker goroutine.
+type logSink struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *logSink) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *logSink) lines(t *testing.T) []map[string]any {
+	t.Helper()
+	s.mu.Lock()
+	raw := s.buf.String()
+	s.mu.Unlock()
+	var out []map[string]any
+	for line := range strings.Lines(raw) {
+		var m map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &m))
+		out = append(out, m)
+	}
+	return out
+}
+
+func (s *logSink) text() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func newLog() (*slog.Logger, *logSink) {
+	s := &logSink{}
+	return slog.New(slog.NewJSONHandler(s, nil)), s
+}
+
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time          { return c.t }
+func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
+func TestStartWithoutConfigStartsNothing(t *testing.T) {
+	// A nil configuration needs none of the other inputs: nothing is built.
+	wait, err := Start(t.Context(), nil, nil, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, wait)
+	wait()
+	wait()
+}
+
+func TestStartRefusesMissingDependencies(t *testing.T) {
+	cfg := &authorityclient.Config{}
+	db, err := sql.Open("postgres", "host=/nonexistent-concord-test-socket dbname=x sslmode=disable")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	log, _ := newLog()
+	for name, call := range map[string]func() (func(), error){
+		"database": func() (func(), error) { return Start(t.Context(), cfg, nil, securityevent.Discard, log) },
+		"emitter":  func() (func(), error) { return Start(t.Context(), cfg, db, nil, log) },
+		"logger":   func() (func(), error) { return Start(t.Context(), cfg, db, securityevent.Discard, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Mutation: drop the dependency check.
+			wait, err := call()
+			require.EqualError(t, err, "startup: Start needs a database, an emitter and a logger")
+			assert.Nil(t, wait)
+		})
+	}
+	t.Run("a configuration that was not loaded builds no client", func(t *testing.T) {
+		// The zero Config holds no URLs or TLS key, so NewClient refuses it.
+		wait, err := Start(t.Context(), cfg, db, securityevent.Discard, log)
+		require.ErrorContains(t, err, "build client: ")
+		assert.Nil(t, wait)
+	})
+}
+
+func TestSecurityEventDropsTheRequestIDPastTheBudgetOfASecond(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	now := t0
+	events := &recorder{}
+	log, _ := newLog()
+	h := newHooks(events, log, func() time.Time { return now })
+	keys := make([]outbox.Key, refusalRefsPerSecond+2)
+	for i := range keys {
+		keys[i] = outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}
+		now = t0.Add(time.Duration(i) * time.Millisecond)
+		h.securityEvent(keys[i], outbox.StateRejected)
+	}
+	now = t0.Add(time.Second) // a new second restores the request id
+	next := outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}
+	h.securityEvent(next, outbox.StateConflict)
+
+	got := events.all()
+	require.Len(t, got, len(keys)+1, "every refusal is still reported")
+	for i, e := range got[:len(keys)] {
+		want := ""
+		if i < refusalRefsPerSecond {
+			want = keys[i].RequestID.String()
+		}
+		// Mutation: never clear the id, or never reset the count.
+		assert.Equal(t, want, e.EvidenceRef, "refusal %d of its second", i+1)
+		assert.Equal(t, securityevent.ReasonAuthorityRequestRejected, e.ReasonCode)
+	}
+	assert.Equal(t, next.RequestID.String(), got[len(keys)].EvidenceRef)
+	assert.Equal(t, securityevent.ReasonAuthorityRequestConflict, got[len(keys)].ReasonCode)
+}
+
+// TestARefusalBurstLeavesTheWritersBudgetToOtherEvents drives the hook into
+// the real writer, whose budget of distinct events is per wall-clock second,
+// so it retries until the burst fits in one second.
+func TestARefusalBurstLeavesTheWritersBudgetToOtherEvents(t *testing.T) {
+	login := securityevent.Event{
+		EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied,
+		Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials,
+		AuthMethod: securityevent.AuthPassword, RouteTemplate: securityevent.RouteAuthLogin,
+	}
+	const burst = 100 // the writer's distinct events a second
+	for range 20 {
+		time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second + 5*time.Millisecond)))
+		path := filepath.Join(t.TempDir(), "events.jsonl")
+		w, err := securityevent.Open(path, securityevent.ServiceControlPlane, logger.NewWithWriter(io.Discard))
+		require.NoError(t, err)
+		log, _ := newLog()
+		h := newHooks(w, log, time.Now)
+		second := time.Now().Truncate(time.Second)
+		for range burst {
+			h.securityEvent(outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}, outbox.StateRejected)
+		}
+		w.Emit(context.Background(), login)
+		fits := time.Now().Truncate(time.Second).Equal(second)
+		require.NoError(t, w.Close())
+		if !fits {
+			continue
+		}
+		raw, err := os.ReadFile(path) // #nosec G304 -- this test's temporary directory.
+		require.NoError(t, err)
+		// Mutation: keep the request id on every refusal, and the login is dropped.
+		assert.Equal(t, 1, strings.Count(string(raw), `"reason_code":"invalid_credentials"`),
+			"an event in the same second still reaches the stream")
+		assert.Equal(t, refusalRefsPerSecond+1, strings.Count(string(raw), `"reason_code":"authority_request_rejected"`),
+			"the first refusals by id, then one counted line for the rest")
+		return
+	}
+	t.Fatal("the burst never fit in one second")
+}
+
+func TestSecurityEventReportsEachRefusalByRequestID(t *testing.T) {
+	key := outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}
+	for _, tc := range []struct {
+		state  outbox.State
+		reason securityevent.ReasonCode
+	}{
+		{outbox.StateRejected, securityevent.ReasonAuthorityRequestRejected},
+		{outbox.StateConflict, securityevent.ReasonAuthorityRequestConflict},
+	} {
+		t.Run(string(tc.state), func(t *testing.T) {
+			events := &recorder{}
+			log, sink := newLog()
+			newHooks(events, log, time.Now).securityEvent(key, tc.state)
+			// Mutation: swap the two codes, or put the account id in the event.
+			require.Equal(t, []securityevent.Event{{
+				EventType:   securityevent.EventSecurityControl,
+				Outcome:     securityevent.OutcomeDenied,
+				Severity:    securityevent.SeverityHigh,
+				ReasonCode:  tc.reason,
+				EvidenceRef: key.RequestID.String(),
+			}}, events.all())
+			assert.Empty(t, sink.text(), "a refusal is an event, not a log line")
+		})
+	}
+	t.Run("a state that is not a refusal emits nothing and logs its class", func(t *testing.T) {
+		events := &recorder{}
+		log, sink := newLog()
+		newHooks(events, log, time.Now).securityEvent(key, outbox.StateCommitted)
+		assert.Empty(t, events.all())
+		lines := sink.lines(t)
+		require.Len(t, lines, 1)
+		assert.Equal(t, classUnexpectedState, lines[0]["failure_class"])
+		assert.Equal(t, "committed", lines[0]["state"])
+		assert.NotContains(t, sink.text(), key.AccountID.String())
+		assert.NotContains(t, sink.text(), key.RequestID.String())
+	})
+}
+
+func TestFailureLogsEachClassOncePerWindow(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{t: t0}
+	log, sink := newLog()
+	h := newHooks(securityevent.Discard, log, clock.now)
+	secret := errors.New("pq: duplicate key value (account_id)=(do-not-log)")
+	// The worker wraps every database error, so the SQLSTATE must be found
+	// through the wrapping.
+	wrapped := fmt.Errorf("outbox: claim row: %w", &pq.Error{Code: "57P01", Message: "terminating connection (do-not-log)"})
+
+	h.failure(outbox.OpClaim, secret)
+	h.failure(outbox.OpRecord, secret) // another class has its own window
+	for range 3 {
+		clock.advance(10 * time.Second)
+		h.failure(outbox.OpClaim, secret)
+	}
+	require.Len(t, sink.lines(t), 2)
+
+	// Exactly one window after it opened, the window has passed.
+	// Mutation: compare with <=, and this is suppressed.
+	clock.t = t0.Add(errorLogWindow)
+	h.failure(outbox.OpClaim, wrapped)
+	require.Len(t, sink.lines(t), 3)
+
+	// That line opened a new window. Mutation: keep the first window, and
+	// this logs too.
+	clock.advance(10 * time.Second)
+	h.failure(outbox.OpClaim, secret)
+	require.Len(t, sink.lines(t), 3)
+
+	// Mutation: carry the count into the new window, and this reports 4.
+	clock.t = t0.Add(2*errorLogWindow + time.Second)
+	h.failure(outbox.OpClaim, secret)
+	h.failure("something else", secret)
+	h.failure(outbox.OpSend, &outbox.RetryError{Class: "unreachable"})
+
+	lines := sink.lines(t)
+	require.Len(t, lines, 6)
+	assert.Equal(t, classClaim, lines[0]["failure_class"])
+	assert.Equal(t, float64(0), lines[0]["suppressed"])
+	assert.NotContains(t, lines[0], "suppressed_since", "a first line has suppressed nothing")
+	assert.NotContains(t, lines[0], "sqlstate", "an error that is not a pq error has no SQLSTATE")
+	assert.Equal(t, kindOther, lines[0]["kind"])
+	assert.Equal(t, classRecord, lines[1]["failure_class"])
+
+	assert.Equal(t, classClaim, lines[2]["failure_class"])
+	assert.Equal(t, float64(3), lines[2]["suppressed"], "the next line counts the suppressed failures")
+	assert.Equal(t, t0.Format(time.RFC3339), lines[2]["suppressed_since"], "and says when they began")
+	assert.Equal(t, "57P01", lines[2]["sqlstate"])
+	assert.NotContains(t, lines[2], "kind", "a SQLSTATE needs no kind")
+
+	assert.Equal(t, float64(1), lines[3]["suppressed"])
+	assert.Equal(t, t0.Add(errorLogWindow).Format(time.RFC3339), lines[3]["suppressed_since"])
+	assert.NotContains(t, lines[3], "op", "only an unknown op is named")
+
+	assert.Equal(t, classUnknownOp, lines[4]["failure_class"])
+	assert.Equal(t, "something else", lines[4]["op"])
+
+	assert.Equal(t, classSend, lines[5]["failure_class"])
+	assert.Equal(t, "unreachable", lines[5]["retry_class"])
+	assert.NotContains(t, lines[5], "kind")
+	assert.NotContains(t, sink.text(), "do-not-log", "the error text is never logged")
+}
+
+func TestFailureSortsAnErrorWithoutSQLSTATEByKind(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		kind string
+	}{
+		{fmt.Errorf("outbox: claim row: %w", context.DeadlineExceeded), kindTimeout},
+		{fmt.Errorf("outbox: claim row: %w", &net.OpError{Op: "dial", Err: errors.New("refused")}), kindNetwork},
+		{fmt.Errorf("outbox: begin record: %w", driver.ErrBadConn), kindConnection},
+		{fmt.Errorf("outbox: commit record: %w", sql.ErrConnDone), kindConnection},
+		{errors.New("sql: database is closed"), kindOther},
+	} {
+		t.Run(tc.kind+" "+tc.err.Error(), func(t *testing.T) {
+			log, sink := newLog()
+			newHooks(securityevent.Discard, log, time.Now).failure(outbox.OpRecord, tc.err)
+			lines := sink.lines(t)
+			require.Len(t, lines, 1)
+			assert.Equal(t, tc.kind, lines[0]["kind"])
+		})
+	}
+}
+
+func TestFailureIsSafeForConcurrentCalls(t *testing.T) {
+	log, sink := newLog()
+	h := newHooks(securityevent.Discard, log, time.Now)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() { h.failure(outbox.OpClaim, errors.New("x")) })
+	}
+	wg.Wait()
+	assert.Len(t, sink.lines(t), 1)
+}
+
+// TestRunWaitsForItsFunctionToReturn checks the wait Start returns: run hands
+// the function the caller's context, and wait returns only once the function
+// has. Under -race a wait that does not wait is also a race on returned.
+func TestRunWaitsForItsFunctionToReturn(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	release := make(chan struct{})
+	returned := false
+	wait := run(ctx, func(ctx context.Context) {
+		<-ctx.Done()
+		<-release
+		returned = true
+	})
+	cancel()
+	close(release)
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("wait did not return: the function did not get the caller's context")
+	}
+	require.True(t, returned)
+	wait() // a second wait returns too
+}
+
+// newRealm is a test realm that no longer grants enroll_existing, as a
+// realm's delegation must before its client starts.
+func newRealm(t *testing.T) *authoritytest.Realm {
+	t.Helper()
+	return authoritytest.NewRealm(t, func(d *ac.Delegation) {
+		d.Scope = slices.DeleteFunc(d.Scope, func(s string) bool { return s == ac.OpEnrollExisting })
+	})
+}
+
+// realmEnv writes r's anchors, trust file and credentials and returns the
+// environment that names them, with url as the one authority.
+func realmEnv(t *testing.T, r *authoritytest.Realm, url string) map[string]string {
+	t.Helper()
+	pub, creds := t.TempDir(), t.TempDir()
+	require.NoError(t, os.Chmod(creds, 0o700)) // #nosec G302 -- a credentials directory is 0700
+	write := func(dir, name string, b []byte, mode os.FileMode) string {
+		p := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(p, b, 0o600))
+		require.NoError(t, os.Chmod(p, mode))
+		return p
+	}
+	for name, k := range map[string]*ecdsa.PrivateKey{"cak": r.CAK, "cp-tls-key": r.CPTLS} {
+		der, err := x509.MarshalPKCS8PrivateKey(k)
+		require.NoError(t, err)
+		write(creds, name, der, 0o400)
+	}
+	trust := ac.TrustEnvelope{Items: [][]byte{r.Current.Signed}}.Encode()
+	require.NotNil(t, trust)
+	return map[string]string{
+		authorityclient.EnvURLs:           url,
+		authorityclient.EnvAnchorsPath:    write(pub, "anchors", r.AnchorBytes, 0o644),
+		authorityclient.EnvTrustPath:      write(pub, "trust", trust, 0o644),
+		authorityclient.EnvCredentialsDir: creds,
+	}
+}
+
+// TestStartRunsTheWorkerUntilTheContextEnds starts the real client and worker
+// on a database that cannot be reached: the worker's first claim fails and
+// is logged by class, which proves it runs, and cancelling the context stops
+// it.
+func TestStartRunsTheWorkerUntilTheContextEnds(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("credentials are read only on Linux (credfile)")
+	}
+	env := realmEnv(t, newRealm(t), "https://authority.invalid")
+	cfg, err := authorityclient.LoadConfig(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	db, err := sql.Open("postgres", "host=/nonexistent-concord-test-socket dbname=x sslmode=disable")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+
+	log, sink := newLog()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	wait, err := Start(ctx, cfg, db, securityevent.Discard, log)
+	require.NoError(t, err)
+
+	// Mutation: never start Run, and no claim failure is logged.
+	require.Eventually(t, func() bool { return strings.Contains(sink.text(), classClaim) }, 10*time.Second, 10*time.Millisecond)
+	// Found by message: the worker's first line may be written before it.
+	var enabled map[string]any
+	for _, l := range sink.lines(t) {
+		if l["msg"] == "account authority client enabled" {
+			enabled = l
+		}
+	}
+	require.NotNil(t, enabled)
+	assert.Equal(t, cfg.RealmID, enabled["realm_id"])
+	assert.Equal(t, float64(1), enabled["authority_urls"])
+
+	cancel()
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("wait did not return after the context ended")
+	}
+	wait() // a second wait returns too
+	assert.NotContains(t, sink.text(), env[authorityclient.EnvCredentialsDir], "no path is logged")
+}

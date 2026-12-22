@@ -28,7 +28,7 @@ const (
 	// pairOpenSeatsSQL lists the open seats between $1 and $2, either way round.
 	pairOpenSeatsSQL = `SELECT s.id, s.payer_user_id, s.holder_user_id, p.stripe_subscription_id
 		FROM subscription_seats s JOIN subscriptions p ON p.id = s.subscription_id
-		WHERE s.state IN ('pending', 'active')
+		WHERE s.state IN ('pending', 'active', 'leaving')
 		  AND ((s.payer_user_id = $1 AND s.holder_user_id = $2) OR (s.payer_user_id = $2 AND s.holder_user_id = $1))`
 
 	// pairBlockedSQL: a blocked friendship row in either direction.
@@ -45,7 +45,7 @@ const (
 	// seat locks. $1 is the batch size.
 	unsupportedSeatsSQL = `SELECT s.id, s.payer_user_id, s.holder_user_id, p.stripe_subscription_id
 		FROM subscription_seats s JOIN subscriptions p ON p.id = s.subscription_id
-		WHERE (s.state IN ('pending', 'active') AND EXISTS (SELECT 1 FROM friendships f WHERE f.status = 'blocked'
+		WHERE (s.state IN ('pending', 'active', 'leaving') AND EXISTS (SELECT 1 FROM friendships f WHERE f.status = 'blocked'
 				AND ((f.requester_id = s.payer_user_id AND f.addressee_id = s.holder_user_id)
 				  OR (f.requester_id = s.holder_user_id AND f.addressee_id = s.payer_user_id))))
 		   OR (s.state = 'pending' AND (
@@ -130,9 +130,9 @@ func (s *Service) endUnsupportedSeat(ctx context.Context, seat pairSeat, blocker
 				switch {
 				case state == SeatStatePending && !eligible:
 					return SeatStateRevoked, seatEndPairIneligible, true
-				case state == SeatStateActive && blocked && blocker == seat.holder:
+				case isEntitlingSeatState(state) && blocked && blocker == seat.holder:
 					return SeatStateLeft, seatEndPairIneligible, true
-				case state == SeatStateActive && blocked:
+				case isEntitlingSeatState(state) && blocked:
 					return SeatStateRevoked, seatEndPairIneligible, true
 				}
 				return "", "", false

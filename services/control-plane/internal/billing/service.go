@@ -92,6 +92,7 @@ type Deps struct {
 	MFAVerifier   stepup.MFATxCodeVerifier
 	Counters      *opsmetrics.Counters // nil-safe
 	Seats         SeatNotifier         // nil: seat events are not pushed (PR-5)
+	Afterburner   AfterburnerNotifier  // nil: afterburner pool events are not pushed
 	Log           *logger.Logger
 }
 
@@ -106,6 +107,9 @@ type Service struct {
 
 	// portalConfig caches the resolved Customer Portal configuration id (Task 6).
 	portalConfig portalConfigCache
+
+	afterburnerProductsMu sync.Mutex
+	afterburnerProducts   map[string]string
 
 	// catalogCache holds the last successful /plans catalog (PR-3).
 	catalogCache catalogCache

@@ -10,6 +10,7 @@ import argparse
 from collections import Counter
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
+import errno
 import hashlib
 import io
 import ipaddress
@@ -326,8 +327,11 @@ class SubprocessExecutor:
         # universal newline translation would admit a malformed real response.
         docker_server_query = argv == ["docker", "version", "--format", "{{.Server.Version}}"]
         child_input = input_text.encode("utf-8") if docker_server_query and input_text is not None else input_text
+        # The archive switch and the rollback rename the workspace itself, so a
+        # rename that starts inside it has no working directory left.
+        cwd = self.workspace.parent if argv[:3] == ["mv", "-T", "--"] else self.workspace
         try:
-            child = subprocess.Popen(argv, cwd=self.workspace, env=env,
+            child = subprocess.Popen(argv, cwd=cwd, env=env,
                                      stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=not docker_server_query, start_new_session=True)
@@ -822,11 +826,30 @@ _WRAPPER_REFUSAL_PREFIXES = (
     "media-legacy", "media-shared-listeners", "privacy-defaults", "redis-managed", "selfhost-db-roles",
     "selfhost-posture", "selfhost-proxy", "selfhost-storage", "selfhost-tls", "stop", "turn-managed",
     "voice-enforcement-rollout", "wait-healthy")
+# A command whose exit status the harness could not use: it could not start, its
+# output could not be decoded, or the run deadline passed while it ran. The cause
+# names which, from the exception class, errno and status alone, never from a path
+# or message.
+_UNSTARTED_CAUSES = {"launch_missing", "launch_denied", "launch_notdir", "launch_oserror",
+                     "output_undecodable", "run_deadline", "unstarted_other"}
 _WRAPPER_REFUSAL_CAUSES = ({prefix.replace("-", "_") for prefix in _WRAPPER_REFUSAL_PREFIXES}
-                           | {"docker_daemon", "compose", "other", "timeout"})
+                           | {"docker_daemon", "compose", "other", "timeout"} | _UNSTARTED_CAUSES)
 _WRAPPER_DIAGNOSTICS = {f"wrapper_{verb}_{cause}"
                         for verb in _WRAPPER_DIAGNOSTIC_VERBS for cause in _WRAPPER_REFUSAL_CAUSES}
 _ASSERTIONS |= _WRAPPER_DIAGNOSTICS
+
+# A failed file step of the upgrade archive switch gets one diagnostic row ahead
+# of archive_switch: switch_<step>_<cause>. The cause is a fixed class of the
+# coreutils error, so the receipt names the step and why without any path.
+_SWITCH_STEPS = ("env_copy", "move_prior", "move_candidate")
+_SWITCH_FAILURE_CLASSES = (
+    ("Permission denied", "permission_denied"), ("Operation not permitted", "not_permitted"),
+    ("No such file or directory", "missing"), ("File exists", "exists"),
+    ("Directory not empty", "exists"), ("Invalid cross-device link", "cross_device"),
+    ("Read-only file system", "read_only"), ("Device or resource busy", "busy"))
+_SWITCH_FAILURE_CAUSES = {cause for _, cause in _SWITCH_FAILURE_CLASSES} | {"other", "timeout"} | _UNSTARTED_CAUSES
+_SWITCH_DIAGNOSTICS = {f"switch_{step}_{cause}" for step in _SWITCH_STEPS for cause in _SWITCH_FAILURE_CAUSES}
+_ASSERTIONS |= _SWITCH_DIAGNOSTICS
 
 
 def _wrapper_refusal_class(stderr: str) -> str:
@@ -842,6 +865,33 @@ def _wrapper_refusal_class(stderr: str) -> str:
         return "docker_daemon"
     if last.startswith(("service ", "no such service", "Error: ")) or "compose" in last.lower():
         return "compose"
+    return "other"
+
+
+def _unstarted_failure_class(exc: BaseException) -> str:
+    """Name why a command produced no usable exit status, from the exception only."""
+    returncode = getattr(exc, "returncode", None)
+    if returncode == 124:
+        return "timeout"
+    cause = exc.__cause__
+    if isinstance(cause, UnicodeDecodeError):
+        return "output_undecodable"
+    if isinstance(cause, OSError):
+        return {errno.ENOENT: "launch_missing", errno.EACCES: "launch_denied", errno.EPERM: "launch_denied",
+                errno.ENOTDIR: "launch_notdir"}.get(cause.errno, "launch_oserror")
+    if cause is None and type(returncode) is int and returncode != 127:
+        # _execute's only causeless raise that keeps the command's own status.
+        return "run_deadline"
+    return "unstarted_other"
+
+
+def _switch_failure_class(stderr: str) -> str:
+    """Map a failed install or mv to a fixed cause name from its last stderr line."""
+    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    last = lines[-1] if lines else ""
+    for text, cause in _SWITCH_FAILURE_CLASSES:
+        if last.endswith(text):
+            return cause
     return "other"
 _UPGRADE_SUCCESS_CHECKS = Counter({
     ("host", "host_floors"): 2,
@@ -1171,9 +1221,14 @@ def _validate_evidence(record: dict) -> dict:
                 and (check["stage"] not in ("lifecycle", "upgrade")
                      or check["status"] != "FAIL" or check["code"] != "COMMAND_FAILED")):
             _fail("EVIDENCE_INVALID")
+        if (check["assertion"] in _SWITCH_DIAGNOSTICS
+                and (check["stage"] != "upgrade" or check["status"] != "FAIL"
+                     or check["code"] != "COMMAND_FAILED")):
+            _fail("EVIDENCE_INVALID")
         if ((check["stage"] == "upgrade"
              and (schema != _UPGRADE_EVIDENCE_SCHEMA
-                  or check["assertion"] not in set(_UPGRADE_ASSERTIONS) | _WRAPPER_DIAGNOSTICS))
+                  or check["assertion"] not in set(_UPGRADE_ASSERTIONS) | _WRAPPER_DIAGNOSTICS
+                  | _SWITCH_DIAGNOSTICS))
                 or (check["assertion"] in upgrade_only and check["stage"] != "upgrade")):
             _fail("EVIDENCE_INVALID")
         if (check["assertion"] in _ATTESTED_RENDER_DIAGNOSTICS
@@ -2030,15 +2085,16 @@ class AcceptanceRunner:
         try:
             result = self._execute(command, timeout=timeout)
         except AcceptanceError as exc:
-            if exc.code == "COMMAND_FAILED" and exc.returncode == 124:
-                self._record_wrapper_failure(verb, 124, "")
+            if exc.code == "COMMAND_FAILED":
+                self._record_wrapper_failure(verb, exc.returncode or 0, "", cause=_unstarted_failure_class(exc))
             raise
         if result.returncode != 0:
             self._record_wrapper_failure(verb, result.returncode, result.stderr)
             raise AcceptanceError("COMMAND_FAILED", result.returncode)
         return result
 
-    def _record_wrapper_failure(self, verb: str, returncode: int, stderr: str) -> None:
+    def _record_wrapper_failure(self, verb: str, returncode: int, stderr: str, *,
+                                cause: str | None = None) -> None:
         """Record why a lifecycle or upgrade stop, down or status call failed.
 
         The row names a timeout, or the allow-listed prefix of the last stderr
@@ -2046,7 +2102,8 @@ class AcceptanceRunner:
         """
         if self.stage not in ("lifecycle", "upgrade") or verb not in _WRAPPER_DIAGNOSTIC_VERBS:
             return
-        cause = "timeout" if returncode == 124 else _wrapper_refusal_class(stderr)
+        if cause is None:
+            cause = "timeout" if returncode == 124 else _wrapper_refusal_class(stderr)
         self._record(self.stage, f"wrapper_{verb}_{cause}", "FAIL", "COMMAND_FAILED")
 
     def _record_startup_timeout(self, phase: str | None, *, observe_media: bool,
@@ -2788,7 +2845,8 @@ class UpgradeRunner(AcceptanceRunner):
         prior_root = target_root.parent / ("prior-" + install_root.name)
         if prior_root.exists() or prior_root.is_symlink():
             _fail("UPGRADE_INVALID")
-        self._run(["install", "-m", "0600", "--", str(install_root / ".env"), str(target_root / ".env")])
+        self._switch_file_step("env_copy", ["install", "-m", "0600", "--", str(install_root / ".env"),
+                                            str(target_root / ".env")])
         self._wrapper("stop", timeout=_STOP_TIMEOUT)
         self._wrapper("down", timeout=_STOP_TIMEOUT)
         self._wrapper("status", "--json")
@@ -2798,10 +2856,24 @@ class UpgradeRunner(AcceptanceRunner):
             same_device = False
         if not same_device:
             _fail("UPGRADE_INVALID")
-        self._run(["mv", "-T", "--", str(install_root), str(prior_root)])
-        self._run(["mv", "-T", "--", str(target_root), str(install_root)])
+        self._switch_file_step("move_prior", ["mv", "-T", "--", str(install_root), str(prior_root)])
+        self._switch_file_step("move_candidate", ["mv", "-T", "--", str(target_root), str(install_root)])
         self.bundle_paths = self.candidate_paths
         self._record("upgrade", "archive_switch", "PASS")
+
+    def _switch_file_step(self, step: str, argv: list[str]) -> None:
+        """Run one file step of the switch; on failure name the step and cause, never the output."""
+        try:
+            result = self._execute(argv, timeout=_HOST_TIMEOUT)
+        except AcceptanceError as exc:
+            if exc.code == "COMMAND_FAILED":
+                self._record("upgrade", f"switch_{step}_{_unstarted_failure_class(exc)}", "FAIL",
+                             "COMMAND_FAILED")
+            raise
+        if result.returncode != 0:
+            cause = "timeout" if result.returncode == 124 else _switch_failure_class(result.stderr)
+            self._record("upgrade", f"switch_{step}_{cause}", "FAIL", "COMMAND_FAILED")
+            raise AcceptanceError("COMMAND_FAILED", result.returncode)
 
     def _start_candidate(self, previous_prepared: bool) -> None:
         self._step("db_role_secrets")

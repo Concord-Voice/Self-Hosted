@@ -27,6 +27,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmvisibility"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
@@ -37,6 +38,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/vanityinvite"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
@@ -660,6 +662,10 @@ func (h *Handler) userCanDownloadAttachment(c *gin.Context, userID, uploaderID, 
 	switch {
 	case channelID != nil:
 		allowed, err := h.channelAccessAllowed(c.Request.Context(), userID, *channelID, rbac.PermReadMessageHistory)
+		if errors.Is(err, errMediaNSFWAccessRequired) {
+			writeMediaNSFWRequired(c)
+			return false
+		}
 		if err != nil {
 			h.log.Error("Failed to verify channel attachment access", "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyAccess})
@@ -689,6 +695,15 @@ func (h *Handler) userCanDownloadAttachment(c *gin.Context, userID, uploaderID, 
 	}
 }
 
+var errMediaNSFWAccessRequired = errors.New("nsfw access required")
+
+func writeMediaNSFWRequired(c *gin.Context) {
+	c.JSON(http.StatusForbidden, gin.H{
+		"error": "NSFW access is required for this channel",
+		"code":  "nsfw_access_required",
+	})
+}
+
 // channelAccessAllowed is the one channel-attachment access decision, shared by
 // download (required = PermReadMessageHistory) and upload (required = 0). It
 // allows userID iff they are a member of channelID's server and their effective
@@ -701,11 +716,12 @@ func (h *Handler) userCanDownloadAttachment(c *gin.Context, userID, uploaderID, 
 // nothing; callers own both. A later shared view predicate replaces it.
 func (h *Handler) channelAccessAllowed(ctx context.Context, userID, channelID string, required rbac.Permission) (bool, error) {
 	var serverID, channelType string
+	var isNSFW bool
 	err := h.db.QueryRowContext(ctx, `
-		SELECT ch.server_id, ch.type FROM channels ch
+		SELECT ch.server_id, ch.type, ch.is_nsfw FROM channels ch
 		JOIN server_members sm ON sm.server_id = ch.server_id AND sm.user_id = $2
 		WHERE ch.id = $1
-	`, channelID, userID).Scan(&serverID, &channelType)
+	`, channelID, userID).Scan(&serverID, &channelType, &isNSFW)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -713,6 +729,24 @@ func (h *Handler) channelAccessAllowed(ctx context.Context, userID, channelID st
 		return false, fmt.Errorf("look up attachment channel membership: %w", err)
 	}
 
+	if allowed, err := h.channelPermsAllow(ctx, serverID, userID, channelID, channelType, required); !allowed || err != nil {
+		return false, err
+	}
+	if isNSFW {
+		nsfwAllowed, nsfwErr := age.CanAccessNSFW(ctx, h.db, userID)
+		if nsfwErr != nil {
+			return false, fmt.Errorf("verify channel nsfw access: %w", nsfwErr)
+		}
+		if !nsfwAllowed {
+			return false, errMediaNSFWAccessRequired
+		}
+	}
+	return true, nil
+}
+
+// channelPermsAllow applies the view-bit and required-bit half of
+// channelAccessAllowed. With no resolver configured (tests) it allows.
+func (h *Handler) channelPermsAllow(ctx context.Context, serverID, userID, channelID, channelType string, required rbac.Permission) (bool, error) {
 	if h.resolver == nil {
 		return true, nil
 	}
@@ -782,48 +816,93 @@ func (h *Handler) ProxyServerIcon(c *gin.Context) {
 }
 
 // ProxyInviteServerIcon serves a server icon through an invite-code-scoped URL.
-// Invalid, expired, revoked, maxed-out, missing, and iconless invites all return
-// the same fallback image so the route does not disclose server UUIDs.
+// Invalid, expired, revoked, maxed-out, downgraded-vanity, missing, and iconless
+// invites all return the same fallback image so the route does not disclose
+// server UUIDs or subscription tiers.
 func (h *Handler) ProxyInviteServerIcon(c *gin.Context) {
+	if c.Request.URL.RawPath != "" {
+		serveInviteIconFallback(c)
+		return
+	}
 	code := c.Param("code")
-	if !invitecodes.IsValidCode(code) {
+	if !invitecodes.IsValidServerInviteIdentifier(code) {
 		serveInviteIconFallback(c)
 		return
 	}
 
-	var (
-		serverID  string
-		expiresAt *time.Time
-		isRevoked bool
-		maxUses   *int
-		useCount  int
-		iconURL   *string
-	)
-	err := h.db.QueryRow(`
-		SELECT si.server_id, si.expires_at, si.is_revoked, si.max_uses, si.use_count,
-		       s.icon_url
-		FROM server_invites si
-		INNER JOIN servers s ON si.server_id = s.id
-		WHERE si.code = $1
-	`, code).Scan(&serverID, &expiresAt, &isRevoked, &maxUses, &useCount, &iconURL)
-	if err == sql.ErrNoRows {
-		serveInviteIconFallback(c)
-		return
-	}
+	serverID, iconURL, found, err := h.resolveInviteIconTarget(c, code)
 	if err != nil {
 		h.log.Error("Failed to fetch public invite icon", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalServer})
 		return
 	}
-	valid := !isRevoked &&
-		(expiresAt == nil || expiresAt.After(time.Now().UTC())) &&
-		(maxUses == nil || *maxUses == 0 || useCount < *maxUses)
-	if !valid || iconURL == nil {
+	if !found || iconURL == nil {
 		serveInviteIconFallback(c)
 		return
 	}
 
 	h.proxyInviteIcon(c, fmt.Sprintf("server-icons/%s", serverID))
+}
+
+func (h *Handler) resolveInviteIconTarget(c *gin.Context, code string) (string, *string, bool, error) {
+	if len(code) == 8 {
+		var (
+			serverID          string
+			expiresAt         *time.Time
+			isRevoked         bool
+			maxUses           *int
+			useCount          int
+			isDirectoryInvite bool
+			effectiveNSFW     bool
+			iconURL           *string
+		)
+		err := h.db.QueryRowContext(c.Request.Context(), `
+			SELECT si.server_id, si.expires_at, si.is_revoked, si.max_uses, si.use_count,
+			       si.is_directory_invite, COALESCE(sdl.effective_nsfw, FALSE),
+			       s.icon_url
+			FROM server_invites si
+			INNER JOIN servers s ON si.server_id = s.id
+			LEFT JOIN server_directory_listings sdl ON sdl.server_id = s.id
+			WHERE si.code = $1
+			  AND NOT EXISTS (SELECT 1 FROM account_erasure_jobs j WHERE j.user_id = s.owner_id)
+		`, code).Scan(&serverID, &expiresAt, &isRevoked, &maxUses, &useCount, &isDirectoryInvite, &effectiveNSFW, &iconURL)
+		if err == nil {
+			valid := !isRevoked &&
+				(expiresAt == nil || expiresAt.After(time.Now().UTC())) &&
+				(maxUses == nil || *maxUses == 0 || useCount < *maxUses)
+			if !valid || (isDirectoryInvite && effectiveNSFW) {
+				return "", nil, false, nil
+			}
+			return serverID, iconURL, true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return "", nil, false, err
+		}
+	}
+	if !vanityinvite.IsValidLookupSlug(code) {
+		return "", nil, false, nil
+	}
+	var (
+		serverID string
+		iconURL  *string
+	)
+	err := h.db.QueryRowContext(c.Request.Context(), `
+		SELECT svi.server_id, s.icon_url
+		FROM server_vanity_invites svi
+		INNER JOIN servers s ON svi.server_id = s.id
+		WHERE svi.slug = $1
+		  AND NOT EXISTS (SELECT 1 FROM account_erasure_jobs j WHERE j.user_id = s.owner_id)
+	`, vanityinvite.NormalizeLookup(code)).Scan(&serverID, &iconURL)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, false, nil
+	}
+	if err != nil {
+		return "", nil, false, err
+	}
+	if !entitlements.ForServer(h.serverTier(c.Request.Context(), serverID)).AllowVanityInvite {
+		return "", nil, false, nil
+	}
+	return serverID, iconURL, true, nil
 }
 
 // ProxyFriendCodeAvatar serves a friend-code owner's avatar keyed by CODE.
@@ -1789,18 +1868,21 @@ func (h *Handler) processGIFTier1Image(c *gin.Context, file multipart.File, job 
 const (
 	CodeAnimatedProfilePremium   = "animated_profile_premium"
 	CodeAnimatedServerBannerMach = "animated_server_banner_mach"
+	CodeAnimatedServerIconMach   = "animated_server_icon_mach"
 	CodeAnimatedNotSupported     = "animated_not_supported"
 
 	MsgAnimatedProfilePremium   = "Animated avatars and banners require a premium subscription"
 	MsgAnimatedServerBannerMach = "Animated server banners require a Mach server boost"
+	MsgAnimatedServerIconMach   = "Animated server icons require a Mach server boost"
 	MsgAnimatedNotSupported     = "Animated images are not supported for this upload type"
 )
 
 // authorizeAnimatedUpload enforces the animated-media entitlements (#1302):
 // user axis (AllowAnimatedProfile) for avatar/banner, server axis
-// (AllowAnimatedServerBanner) for server banners, rejected for every other
-// purpose. Typed codes let the client render the upsell affordance (#1522
-// pattern). On rejection the 403 response is written and false returned.
+// (AllowAnimatedServerBanner / AllowAnimatedServerIcon) for server banners and
+// icons, rejected for every other purpose. Typed codes let the client render
+// the upsell affordance (#1522 pattern). On rejection the 403 response is
+// written and false returned.
 func (h *Handler) authorizeAnimatedUpload(c *gin.Context, userID, purpose, serverID string) bool {
 	switch purpose {
 	case purposeAvatar, purposeBanner:
@@ -1809,6 +1891,15 @@ func (h *Handler) authorizeAnimatedUpload(c *gin.Context, userID, purpose, serve
 			c.JSON(http.StatusForbidden, gin.H{
 				"error": MsgAnimatedProfilePremium,
 				"code":  CodeAnimatedProfilePremium,
+			})
+			return false
+		}
+	case purposeServerIcon:
+		serverEnt := entitlements.ForServer(h.serverTier(c.Request.Context(), serverID))
+		if !serverEnt.AllowAnimatedServerIcon {
+			c.JSON(http.StatusForbidden, gin.H{
+				"error": MsgAnimatedServerIconMach,
+				"code":  CodeAnimatedServerIconMach,
 			})
 			return false
 		}
@@ -2466,6 +2557,10 @@ func serveInviteIconFallback(c *gin.Context) {
 // lookup or resolver error logs a fixed message and answers 500.
 func (h *Handler) userHasChannelAccess(c *gin.Context, userID, channelID string) bool {
 	allowed, err := h.channelAccessAllowed(c.Request.Context(), userID, channelID, 0)
+	if errors.Is(err, errMediaNSFWAccessRequired) {
+		writeMediaNSFWRequired(c)
+		return false
+	}
 	if err != nil {
 		h.log.Error("Failed to check channel access", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyAccess})

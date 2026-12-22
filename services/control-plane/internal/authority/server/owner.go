@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/credfile"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/signer"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/store"
 )
@@ -70,7 +71,7 @@ func ownerSigner(cfg Config, needSigner bool) (signer.Signer, error) {
 // 4). A refusal names the variable, never the path, at StepInputs with
 // ReasonTrust, as OpenOwner's own read refuses.
 func ReadTrust(cfg Config) ([]byte, error) {
-	b, err := readTrustFile("AUTHORITY_TRUST_PATH", cfg.TrustPath, trustMax)
+	b, err := credfile.ReadTrustFile("AUTHORITY_TRUST_PATH", cfg.TrustPath, trustMax)
 	if err != nil {
 		return nil, RefuseAt(StepInputs, ReasonTrust, err)
 	}

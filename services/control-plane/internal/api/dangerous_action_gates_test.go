@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/invites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/members"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
@@ -22,12 +23,12 @@ import (
 // gateWiring says which of the four handlers have their verifier and Redis.
 // A nil Redis client stands for "not wired"; a non-nil one is never dialled.
 type gateWiring struct {
-	chV, chR, memV, memR, rbV, rbR, medV, medR, medRes bool
-	noMedia                                            bool
+	chV, chR, memV, memR, rbV, rbR, medV, medR, medRes, invV, invR bool
+	noMedia                                                        bool
 }
 
 func allGatesWired() gateWiring {
-	return gateWiring{true, true, true, true, true, true, true, true, true, false}
+	return gateWiring{true, true, true, true, true, true, true, true, true, true, true, false}
 }
 
 func client(wired bool) *redis.Client {
@@ -37,11 +38,13 @@ func client(wired bool) *redis.Client {
 	return nil
 }
 
-func gateHandlers(w gateWiring) (*channels.Handler, *members.Handler, *rbac.Handler, *media.Handler) {
+func gateHandlers(w gateWiring) (*channels.Handler, *members.Handler, *rbac.Handler, *media.Handler, *invites.Handler) {
 	log := logger.New("test")
 	ch := channels.NewHandler(nil, log, nil, nil, client(w.chR))
 	mem := members.NewHandler(nil, log, client(w.memR), nil, nil, nil)
 	rb := rbac.NewHandler(nil, log, client(w.rbR), nil, nil, nil, nil)
+	inv := invites.NewHandler(nil, log, nil, nil)
+	inv.SetRedis(client(w.invR))
 	if w.chV {
 		ch.SetMFAVerifier(stubServersMFAVerifier{})
 	}
@@ -51,8 +54,11 @@ func gateHandlers(w gateWiring) (*channels.Handler, *members.Handler, *rbac.Hand
 	if w.rbV {
 		rb.SetMFAVerifier(stubServersMFAVerifier{})
 	}
+	if w.invV {
+		inv.SetMFAVerifier(stubServersMFAVerifier{})
+	}
 	if w.noMedia {
-		return ch, mem, rb, nil
+		return ch, mem, rb, nil, inv
 	}
 	var resolver *rbac.Resolver
 	if w.medRes {
@@ -63,7 +69,7 @@ func gateHandlers(w gateWiring) (*channels.Handler, *members.Handler, *rbac.Hand
 	if w.medV {
 		med.SetMFAVerifier(stubServersMFAVerifier{})
 	}
-	return ch, mem, rb, med
+	return ch, mem, rb, med, inv
 }
 
 // Each missing dependency is named, and a deployment without object storage
@@ -88,6 +94,8 @@ func TestDangerousActionGateGap_NamesEachGap(t *testing.T) {
 		"media verifier":    {func(w *gateWiring) { w.medV = false }, "media handler has no MFA verifier"},
 		"media redis":       {func(w *gateWiring) { w.medR = false }, "media handler has no Redis client"},
 		"media resolver":    {func(w *gateWiring) { w.medRes = false }, "media handler has no permission resolver"},
+		"invites verifier":  {func(w *gateWiring) { w.invV = false }, "invites handler has no MFA verifier"},
+		"invites redis":     {func(w *gateWiring) { w.invR = false }, "invites handler has no Redis client"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := allGatesWired()
@@ -95,7 +103,7 @@ func TestDangerousActionGateGap_NamesEachGap(t *testing.T) {
 			assert.Contains(t, dangerousActionGateGap(gateHandlers(w)), tc.want)
 		})
 	}
-	assert.Contains(t, dangerousActionGateGap(nil, nil, nil, nil), "channels handler has no MFA verifier",
+	assert.Contains(t, dangerousActionGateGap(nil, nil, nil, nil, nil), "channels handler has no MFA verifier",
 		"a nil handler is a gap, not a panic")
 }
 
@@ -107,19 +115,20 @@ func TestDangerousActionGates_RouterWiring(t *testing.T) {
 	source, err := os.ReadFile("router.go") // #nosec G304 -- fixed test-only source path
 	require.NoError(t, err)
 	contents := string(source)
-	guard := "requireDangerousActionGatesWired(log, channelsHandler, membersHandler, rbacHandler, mediaHandler)"
+	guard := "requireDangerousActionGatesWired(log, channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler)"
 	require.Equal(t, 1, strings.Count(contents, guard), "the router must call the guard exactly once")
 	for _, setter := range []string{
 		"channelsHandler.SetMFAVerifier(mfaHandler)",
 		"membersHandler.SetMFAVerifier(mfaHandler)",
 		"rbacHandler.SetMFAVerifier(mfaHandler)",
+		"invitesHandler.SetMFAVerifier(mfaHandler)",
 		"wireMediaHandler(mediaHandler, redis, mfaHandler,",
 	} {
 		require.Equal(t, 1, strings.Count(contents, setter), setter)
 		assert.Less(t, strings.Index(contents, setter), strings.Index(contents, guard),
 			"%s must precede the startup guard", setter)
 	}
-	capability := "SetMFAEnforcedDangerousActions(\n\t\tdangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler) == \"\")"
+	capability := "SetMFAEnforcedDangerousActions(\n\t\tdangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler) == \"\")"
 	require.Equal(t, 1, strings.Count(contents, capability), "the capability must read the guard's predicate")
 	assert.Less(t, strings.Index(contents, guard), strings.Index(contents, capability))
 }
@@ -130,14 +139,14 @@ func TestRequireDangerousActionGatesWired_ExitsOnlyWhenUnwired(t *testing.T) {
 	const childEnv = "CONCORD_DANGEROUS_ACTION_GATES_GUARD_CHILD"
 	switch os.Getenv(childEnv) {
 	case "wired":
-		ch, mem, rb, med := gateHandlers(allGatesWired())
-		requireDangerousActionGatesWired(logger.New("test"), ch, mem, rb, med)
+		ch, mem, rb, med, inv := gateHandlers(allGatesWired())
+		requireDangerousActionGatesWired(logger.New("test"), ch, mem, rb, med, inv)
 		return
 	case "unwired":
 		w := allGatesWired()
 		w.rbV = false
-		ch, mem, rb, med := gateHandlers(w)
-		requireDangerousActionGatesWired(logger.New("test"), ch, mem, rb, med)
+		ch, mem, rb, med, inv := gateHandlers(w)
+		requireDangerousActionGatesWired(logger.New("test"), ch, mem, rb, med, inv)
 		return
 	}
 

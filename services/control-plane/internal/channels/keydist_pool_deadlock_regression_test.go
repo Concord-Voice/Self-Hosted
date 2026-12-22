@@ -55,12 +55,12 @@ func newDistributor(t *testing.T, ts *testhelpers.TestServer, name string) distr
 	t.Helper()
 	owner := ts.CreateTestUser(t, name)
 	serverID := ts.CreateTestServer(t, owner.ID, name+" server")
-	w := ts.DoRequest("POST", pathChannels, map[string]interface{}{
+	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID:    serverID,
 		"name":         name + "-channel",
 		"type":         "text",
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
@@ -82,12 +82,12 @@ func wrapAll(ids []string) map[string]string {
 // distribute sends targets to the distributor's channel in several requests and
 // returns every response. The route accepts at most 500 wrapped keys per
 // request, so a 1,000-target distribution is always several requests.
-func (d distributor) distribute(ts *testhelpers.TestServer, targets []string) []*httptest.ResponseRecorder {
+func (d distributor) distribute(t *testing.T, ts *testhelpers.TestServer, targets []string) []*httptest.ResponseRecorder {
 	const batch = 250
 	var out []*httptest.ResponseRecorder
 	for start := 0; start < len(targets); start += batch {
 		end := min(start+batch, len(targets))
-		out = append(out, distributePost(ts, d.owner.AccessToken, d.channelID, wrapAll(targets[start:end]), nil))
+		out = append(out, distributePost(t, ts, d.owner.AccessToken, d.channelID, wrapAll(targets[start:end]), versionsAt(1, targets[start:end]...)))
 	}
 	return out
 }
@@ -112,7 +112,7 @@ func TestDistribution_SmallPoolStaysLiveUnderConcurrentDistributions(t *testing.
 
 	t.Run("one distribution is timed", func(t *testing.T) {
 		start := time.Now()
-		for _, w := range timed.distribute(ts, targets) {
+		for _, w := range timed.distribute(t, ts, targets) {
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		}
 		elapsed := time.Since(start)
@@ -129,7 +129,7 @@ func TestDistribution_SmallPoolStaysLiveUnderConcurrentDistributions(t *testing.
 			go func() {
 				defer wg.Done()
 				start := time.Now()
-				results[i] = distributors[i].distribute(ts, targets)
+				results[i] = distributors[i].distribute(t, ts, targets)
 				elapsed[i] = time.Since(start)
 			}()
 		}

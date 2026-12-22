@@ -1100,6 +1100,10 @@
       "sha256": "sha256:73cfb8571aec0c01177687db87163d46aa20e9779672772891aa17654d9a6099",
       "url": "https://go.dev/dl/go1.27.4.src.tar.gz"
     },
+    "upstream/go1.27.5.src.tar.gz": {
+      "sha256": "sha256:72b8bac669666b1a72706f0703babf8936f316183afd4cdc479adb2a59b34779",
+      "url": "https://go.dev/dl/go1.27.5.src.tar.gz"
+    },
     "upstream/rootlesskit-f0cc012b20fd6039fc0b73e83051a521a4690a2e.tar.gz": {
       "sha256": "sha256:cfa77c1c97b066de00b4f08715b4ff17777d982f38f7855df594f78a21e47679",
       "url": "https://codeload.github.com/rootless-containers/rootlesskit/tar.gz/f0cc012b20fd6039fc0b73e83051a521a4690a2e"
@@ -1436,7 +1440,7 @@
   },
   "schema": 1,
   "toolchain_images": {
-    "buildkit_toolchain": "docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34",
+    "buildkit_toolchain": "docker.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f",
     "helper_toolchain": "docker.io/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280"
   }
 }

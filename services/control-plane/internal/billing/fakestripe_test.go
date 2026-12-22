@@ -60,6 +60,11 @@ type fakeStripe struct {
 	customerKeys     map[string]string
 	missingOnSession map[string]string
 	missingOnSubList map[string]string
+	failOnSubCreate  map[string]fakeFailure
+	subKeys          map[string]string
+	refundKeys       map[string]string
+	refundedPIs      map[string]bool
+	refunds          []map[string]any
 	onCustomerCreate func()
 	// onSessionCreate, when set, runs after a session create is stored.
 	onSessionCreate func()
@@ -202,13 +207,15 @@ type fakeDiscountSource struct {
 }
 
 type fakeSession struct {
-	ID        string            `json:"id"`
-	Object    string            `json:"object"`
-	Customer  string            `json:"customer"`
-	Status    string            `json:"status"`
-	URL       string            `json:"url"`
-	ExpiresAt int64             `json:"expires_at,omitempty"`
-	Metadata  map[string]string `json:"metadata,omitempty"`
+	ID          string            `json:"id"`
+	Object      string            `json:"object"`
+	Customer    string            `json:"customer"`
+	Mode        string            `json:"mode,omitempty"`
+	Status      string            `json:"status"`
+	URL         string            `json:"url"`
+	ExpiresAt   int64             `json:"expires_at,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+	SetupIntent any               `json:"setup_intent,omitempty"`
 }
 
 type fakePortalSession struct {
@@ -262,6 +269,10 @@ func newFakeStripe(t *testing.T) *fakeStripe {
 		customerKeys:     map[string]string{},
 		missingOnSession: map[string]string{},
 		missingOnSubList: map[string]string{},
+		failOnSubCreate:  map[string]fakeFailure{},
+		subKeys:          map[string]string{},
+		refundKeys:       map[string]string{},
+		refundedPIs:      map[string]bool{},
 	}
 }
 
@@ -316,9 +327,12 @@ func (f *fakeStripe) handler() http.Handler {
 	mux.HandleFunc("POST /v1/subscription_schedules/{id}", f.updateSchedule)
 	mux.HandleFunc("POST /v1/subscription_schedules/{id}/release", f.releaseSchedule)
 	mux.HandleFunc("GET /v1/subscriptions", f.listSubscriptions)
+	mux.HandleFunc("POST /v1/subscriptions", f.createSubscription)
+	mux.HandleFunc("POST /v1/refunds", f.createRefund)
 	mux.HandleFunc("DELETE /v1/customers/{id}", f.deleteCustomer)
 	mux.HandleFunc("GET /v1/customers/{id}", f.retrieveCustomer)
 	mux.HandleFunc("GET /v1/checkout/sessions", f.listSessions)
+	mux.HandleFunc("GET /v1/checkout/sessions/{id}", f.retrieveSession)
 	mux.HandleFunc("POST /v1/checkout/sessions/{id}/expire", f.expireSession)
 	mux.HandleFunc("POST /v1/billing_portal/sessions", f.createPortalSession)
 	mux.HandleFunc("POST /v1/customers", f.createCustomer)
@@ -495,14 +509,59 @@ func (f *fakeStripe) seedCatalog() seededCatalog {
 		supersonic: f.seedProduct("prod_S", PlanSupersonic),
 		wing:       f.seedProduct("prod_W", PlanWing),
 		prices: map[string]*fakePrice{
-			LookupKeySupersonicMonthly: f.seedPrice("price_SM", LookupKeySupersonicMonthly, PlanSupersonic, "prod_S", 899, "month"),
-			LookupKeySupersonicYearly:  f.seedPrice("price_SY", LookupKeySupersonicYearly, PlanSupersonic, "prod_S", 9889, "year"),
-			LookupKeyWingMonthly:       f.seedPrice("price_WM", LookupKeyWingMonthly, PlanWing, "prod_W", 1499, "month"),
-			LookupKeyWingYearly:        f.seedPrice("price_WY", LookupKeyWingYearly, PlanWing, "prod_W", 16489, "year"),
+			LookupKeySupersonicMonthly:      f.seedPrice("price_SM", LookupKeySupersonicMonthly, PlanSupersonic, "prod_S", 899, "month"),
+			LookupKeySupersonicYearly:       f.seedPrice("price_SY", LookupKeySupersonicYearly, PlanSupersonic, "prod_S", 9889, "year"),
+			LookupKeyWingMonthly:            f.seedPrice("price_WM", LookupKeyWingMonthly, PlanWing, "prod_W", 1499, "month"),
+			LookupKeyWingYearly:             f.seedPrice("price_WY", LookupKeyWingYearly, PlanWing, "prod_W", 16489, "year"),
+			LookupKeyMach1Monthly:           f.seedPrice("price_M1M", LookupKeyMach1Monthly, PlanMach1, "prod_M1", 499, "month"),
+			LookupKeyMach1Yearly:            f.seedPrice("price_M1Y", LookupKeyMach1Yearly, PlanMach1, "prod_M1", 5489, "year"),
+			LookupKeyMach2Monthly:           f.seedPrice("price_M2M", LookupKeyMach2Monthly, PlanMach2, "prod_M2", 1499, "month"),
+			LookupKeyMach2Yearly:            f.seedPrice("price_M2Y", LookupKeyMach2Yearly, PlanMach2, "prod_M2", 16489, "year"),
+			LookupKeyMach3Monthly:           f.seedPrice("price_M3M", LookupKeyMach3Monthly, PlanMach3, "prod_M3", 3499, "month"),
+			LookupKeyMach3Yearly:            f.seedPrice("price_M3Y", LookupKeyMach3Yearly, PlanMach3, "prod_M3", 38489, "year"),
+			LookupKeyHypersonicMach1Monthly: f.seedPrice("price_HM1M", LookupKeyHypersonicMach1Monthly, PlanHypersonicMach1, "prod_H", 1199, "month"),
+			LookupKeyHypersonicMach1Yearly:  f.seedPrice("price_HM1Y", LookupKeyHypersonicMach1Yearly, PlanHypersonicMach1, "prod_H", 13189, "year"),
+			LookupKeyHypersonicMach2Monthly: f.seedPrice("price_HM2M", LookupKeyHypersonicMach2Monthly, PlanHypersonicMach2, "prod_H", 2199, "month"),
+			LookupKeyHypersonicMach2Yearly:  f.seedPrice("price_HM2Y", LookupKeyHypersonicMach2Yearly, PlanHypersonicMach2, "prod_H", 24189, "year"),
+			LookupKeyHypersonicMach3Monthly: f.seedPrice("price_HM3M", LookupKeyHypersonicMach3Monthly, PlanHypersonicMach3, "prod_H", 4199, "month"),
+			LookupKeyHypersonicMach3Yearly:  f.seedPrice("price_HM3Y", LookupKeyHypersonicMach3Yearly, PlanHypersonicMach3, "prod_H", 46189, "year"),
+			LookupKeyWingMach1Monthly:       f.seedPrice("price_WM1M", LookupKeyWingMach1Monthly, PlanWingMach1, "prod_W", 1998, "month"),
+			LookupKeyWingMach1Yearly:        f.seedPrice("price_WM1Y", LookupKeyWingMach1Yearly, PlanWingMach1, "prod_W", 21978, "year"),
+			LookupKeyWingMach2Monthly:       f.seedPrice("price_WM2M", LookupKeyWingMach2Monthly, PlanWingMach2, "prod_W", 2998, "month"),
+			LookupKeyWingMach2Yearly:        f.seedPrice("price_WM2Y", LookupKeyWingMach2Yearly, PlanWingMach2, "prod_W", 32978, "year"),
+			LookupKeyWingMach3Monthly:       f.seedPrice("price_WM3M", LookupKeyWingMach3Monthly, PlanWingMach3, "prod_W", 4998, "month"),
+			LookupKeyWingMach3Yearly:        f.seedPrice("price_WM3Y", LookupKeyWingMach3Yearly, PlanWingMach3, "prod_W", 54978, "year"),
+			LookupKeySquadron4Mach1Monthly:  f.seedPrice("price_Q4M1M", LookupKeySquadron4Mach1Monthly, PlanSquadron4Mach1, "prod_Q4", 3299, "month"),
+			LookupKeySquadron4Mach1Yearly:   f.seedPrice("price_Q4M1Y", LookupKeySquadron4Mach1Yearly, PlanSquadron4Mach1, "prod_Q4", 36289, "year"),
+			LookupKeySquadron4Mach2Monthly:  f.seedPrice("price_Q4M2M", LookupKeySquadron4Mach2Monthly, PlanSquadron4Mach2, "prod_Q4", 4299, "month"),
+			LookupKeySquadron4Mach2Yearly:   f.seedPrice("price_Q4M2Y", LookupKeySquadron4Mach2Yearly, PlanSquadron4Mach2, "prod_Q4", 47289, "year"),
+			LookupKeySquadron4Mach3Monthly:  f.seedPrice("price_Q4M3M", LookupKeySquadron4Mach3Monthly, PlanSquadron4Mach3, "prod_Q4", 6299, "month"),
+			LookupKeySquadron4Mach3Yearly:   f.seedPrice("price_Q4M3Y", LookupKeySquadron4Mach3Yearly, PlanSquadron4Mach3, "prod_Q4", 69289, "year"),
+			LookupKeySquadron8Mach1Monthly:  f.seedPrice("price_Q8M1M", LookupKeySquadron8Mach1Monthly, PlanSquadron8Mach1, "prod_Q8", 6299, "month"),
+			LookupKeySquadron8Mach1Yearly:   f.seedPrice("price_Q8M1Y", LookupKeySquadron8Mach1Yearly, PlanSquadron8Mach1, "prod_Q8", 69289, "year"),
+			LookupKeySquadron8Mach2Monthly:  f.seedPrice("price_Q8M2M", LookupKeySquadron8Mach2Monthly, PlanSquadron8Mach2, "prod_Q8", 7299, "month"),
+			LookupKeySquadron8Mach2Yearly:   f.seedPrice("price_Q8M2Y", LookupKeySquadron8Mach2Yearly, PlanSquadron8Mach2, "prod_Q8", 80289, "year"),
+			LookupKeySquadron8Mach3Monthly:  f.seedPrice("price_Q8M3M", LookupKeySquadron8Mach3Monthly, PlanSquadron8Mach3, "prod_Q8", 9299, "month"),
+			LookupKeySquadron8Mach3Yearly:   f.seedPrice("price_Q8M3Y", LookupKeySquadron8Mach3Yearly, PlanSquadron8Mach3, "prod_Q8", 102289, "year"),
+			LookupKeySquadron12Mach1Monthly: f.seedPrice("price_Q12M1M", LookupKeySquadron12Mach1Monthly, PlanSquadron12Mach1, "prod_Q12", 9499, "month"),
+			LookupKeySquadron12Mach1Yearly:  f.seedPrice("price_Q12M1Y", LookupKeySquadron12Mach1Yearly, PlanSquadron12Mach1, "prod_Q12", 104489, "year"),
+			LookupKeySquadron12Mach2Monthly: f.seedPrice("price_Q12M2M", LookupKeySquadron12Mach2Monthly, PlanSquadron12Mach2, "prod_Q12", 10499, "month"),
+			LookupKeySquadron12Mach2Yearly:  f.seedPrice("price_Q12M2Y", LookupKeySquadron12Mach2Yearly, PlanSquadron12Mach2, "prod_Q12", 115489, "year"),
+			LookupKeySquadron12Mach3Monthly: f.seedPrice("price_Q12M3M", LookupKeySquadron12Mach3Monthly, PlanSquadron12Mach3, "prod_Q12", 12499, "month"),
+			LookupKeySquadron12Mach3Yearly:  f.seedPrice("price_Q12M3Y", LookupKeySquadron12Mach3Yearly, PlanSquadron12Mach3, "prod_Q12", 137489, "year"),
 		},
 		coupon: f.seedCoupon(),
 		portal: f.seedPortal("bpc_concord", map[string]string{PortalMetadataKey: PortalMetadataVersion}),
 	}
+	f.seedProduct("prod_H", ProductHypersonic)
+	f.seedProduct("prod_Q4", ProductSquadron4)
+	f.seedProduct("prod_Q8", ProductSquadron8)
+	f.seedProduct("prod_Q12", ProductSquadron12)
+	f.seedProduct("prod_M1", PlanMach1)
+	f.seedProduct("prod_M2", PlanMach2)
+	f.seedProduct("prod_M3", PlanMach3)
+	f.seedProduct("prod_AB2", ProductAfterburnerMach2)
+	f.seedProduct("prod_AB3", ProductAfterburnerMach3)
 	return s
 }
 
@@ -540,6 +599,10 @@ func (f *fakeStripe) listPrices(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(k, "lookup_keys[") && len(v) > 0 {
 			keys[v[0]] = true
 		}
+	}
+	if len(keys) > 10 {
+		f.writeRaw(w, http.StatusBadRequest, `{"error":{"type":"invalid_request_error","param":"lookup_keys","message":"You can specify up to 10 lookup_keys"}}`)
+		return
 	}
 	wantActive := r.Form.Get("active") != "false"
 	out := make([]*fakePrice, 0, len(f.prices))

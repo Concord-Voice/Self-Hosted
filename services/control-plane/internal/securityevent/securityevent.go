@@ -157,22 +157,26 @@ const (
 	ReasonRoomClaimConflict                  ReasonCode = "room_claim_conflict"
 	ReasonAuthorizationDenied                ReasonCode = "authorization_denied"
 	ReasonAuthorizationRevoked               ReasonCode = "authorization_revoked"
-	ReasonIdentityAuthorityMismatch          ReasonCode = "identity_authority_mismatch"
-	ReasonIdentityAuthorityMissing           ReasonCode = "identity_authority_missing"
-	ReasonCryptoVersionInvalid               ReasonCode = "crypto_version_invalid"
-	ReasonPermissionDenied                   ReasonCode = "permission_denied"
-	ReasonRevocationEnforced                 ReasonCode = "revocation_enforced"
-	ReasonStructuralLimitExceeded            ReasonCode = "structural_limit_exceeded"
-	ReasonMediaSchemaRejected                ReasonCode = "media_schema_rejected"
-	ReasonDependencyUnavailable              ReasonCode = "dependency_unavailable"
-	ReasonDependencyRecovered                ReasonCode = "dependency_recovered"
-	ReasonSignedTelemetryRejected            ReasonCode = "signed_telemetry_rejected"
-	ReasonDiskWatermark                      ReasonCode = "disk_watermark"
-	ReasonWriterValidationDrop               ReasonCode = "writer_validation_drop"
-	ReasonWriterBudgetDrop                   ReasonCode = "writer_budget_drop"
-	ReasonWriterWriteFailed                  ReasonCode = "writer_write_failed"
-	ReasonWriterRecovered                    ReasonCode = "writer_recovered"
-	ReasonWriterSizeRefused                  ReasonCode = "writer_size_refused"
+	// The account authority answered a stored request with 400 or with 409
+	// request_conflict. Neither is retried; EvidenceRef is the request id.
+	ReasonAuthorityRequestRejected  ReasonCode = "authority_request_rejected"
+	ReasonAuthorityRequestConflict  ReasonCode = "authority_request_conflict"
+	ReasonIdentityAuthorityMismatch ReasonCode = "identity_authority_mismatch"
+	ReasonIdentityAuthorityMissing  ReasonCode = "identity_authority_missing"
+	ReasonCryptoVersionInvalid      ReasonCode = "crypto_version_invalid"
+	ReasonPermissionDenied          ReasonCode = "permission_denied"
+	ReasonRevocationEnforced        ReasonCode = "revocation_enforced"
+	ReasonStructuralLimitExceeded   ReasonCode = "structural_limit_exceeded"
+	ReasonMediaSchemaRejected       ReasonCode = "media_schema_rejected"
+	ReasonDependencyUnavailable     ReasonCode = "dependency_unavailable"
+	ReasonDependencyRecovered       ReasonCode = "dependency_recovered"
+	ReasonSignedTelemetryRejected   ReasonCode = "signed_telemetry_rejected"
+	ReasonDiskWatermark             ReasonCode = "disk_watermark"
+	ReasonWriterValidationDrop      ReasonCode = "writer_validation_drop"
+	ReasonWriterBudgetDrop          ReasonCode = "writer_budget_drop"
+	ReasonWriterWriteFailed         ReasonCode = "writer_write_failed"
+	ReasonWriterRecovered           ReasonCode = "writer_recovered"
+	ReasonWriterSizeRefused         ReasonCode = "writer_size_refused"
 )
 
 // AuthMethod identifies the closed authentication mechanism.
@@ -777,7 +781,7 @@ var outcomes = set(OutcomeSuccess, OutcomeFailure, OutcomeDenied, OutcomeDegrade
 var severities = set(SeverityInformational, SeverityLow, SeverityMedium, SeverityHigh, SeverityCritical)
 var authMethods = set(AuthPassword, AuthWebAuthn, AuthTOTP, AuthBackupCode, AuthSSO, AuthRecovery, AuthSession)
 var routes = set(RouteAuthLogin, RouteAuthRefresh, RouteAuthLogout, RouteAuthMFAVerify, RouteRecoveryVerifyCode, RouteRecoveryResetPassword, RouteRecoveryResetAccount, RouteSessionDelete, RouteSessionsRevokeAll, RouteSessionsRevocationMode, RouteServerMemberPatch, RouteServerMemberDelete, RouteServerBanCreate, RouteServerBanDelete, RouteServerRoleCreate, RouteServerRolePatch, RouteServerRoleDelete, RouteServerMemberRoleCreate, RouteServerMemberRoleDelete, RouteServerTransferOwnership, RouteServerTransferOwnershipOK, RouteServerMFAEnforcement, RouteStepUpPassword, RouteSocketJoin, RouteSocketProduce, RouteSocketConsume, RouteSocketPermissionsUpdate, RouteSocketForceDisconnect)
-var reasons = set(ReasonAuthenticationSucceeded, ReasonInvalidCredentials, ReasonAccountLocked, ReasonAccountDisabled, ReasonIdentityClaimMalformed, ReasonIdentityClaimNonCanonical, ReasonChallengeRequired, ReasonChallengeVerified, ReasonChallengeInvalid, ReasonChallengeExpired, ReasonChallengeLocked, ReasonFactorEnabled, ReasonFactorDisabled, ReasonRecoveryVerified, ReasonRecoveryReset, ReasonRefreshRotated, ReasonRefreshReplay, ReasonTokenTheftSuspected, ReasonSessionRevoked, ReasonSessionsRevoked, ReasonRevocationModeChanged, ReasonCredentialEpochMismatch, ReasonCredentialEpochOperationInProgress, ReasonCredentialEpochBackendUnavailable, ReasonRateLimitExceeded, ReasonRateLimitBackendUnavailable, ReasonSourceBanned, ReasonSourceBanCreated, ReasonCloudflareAccessDenied, ReasonAttestationRejected, ReasonAttestationIssued, ReasonAttestationCacheDegraded, ReasonAuditCommitted, ReasonAuditWriteFailed, ReasonPrivilegedRouteDenied, ReasonServerMFAEnforcementEnabled, ReasonServerMFAEnforcementDisabled, ReasonOriginRejected, ReasonAdmissionRejected, ReasonAdmissionGateInactive, ReasonSocketRateLimited, ReasonSocketHandlerFailed, ReasonRoomClaimConflict, ReasonAuthorizationDenied, ReasonAuthorizationRevoked, ReasonIdentityAuthorityMismatch, ReasonIdentityAuthorityMissing, ReasonCryptoVersionInvalid, ReasonPermissionDenied, ReasonRevocationEnforced, ReasonStructuralLimitExceeded, ReasonMediaSchemaRejected, ReasonDependencyUnavailable, ReasonDependencyRecovered, ReasonSignedTelemetryRejected, ReasonDiskWatermark, ReasonWriterValidationDrop, ReasonWriterBudgetDrop, ReasonWriterWriteFailed, ReasonWriterRecovered, ReasonWriterSizeRefused)
+var reasons = set(ReasonAuthenticationSucceeded, ReasonInvalidCredentials, ReasonAccountLocked, ReasonAccountDisabled, ReasonIdentityClaimMalformed, ReasonIdentityClaimNonCanonical, ReasonChallengeRequired, ReasonChallengeVerified, ReasonChallengeInvalid, ReasonChallengeExpired, ReasonChallengeLocked, ReasonFactorEnabled, ReasonFactorDisabled, ReasonRecoveryVerified, ReasonRecoveryReset, ReasonRefreshRotated, ReasonRefreshReplay, ReasonTokenTheftSuspected, ReasonSessionRevoked, ReasonSessionsRevoked, ReasonRevocationModeChanged, ReasonCredentialEpochMismatch, ReasonCredentialEpochOperationInProgress, ReasonCredentialEpochBackendUnavailable, ReasonRateLimitExceeded, ReasonRateLimitBackendUnavailable, ReasonSourceBanned, ReasonSourceBanCreated, ReasonCloudflareAccessDenied, ReasonAttestationRejected, ReasonAttestationIssued, ReasonAttestationCacheDegraded, ReasonAuditCommitted, ReasonAuditWriteFailed, ReasonPrivilegedRouteDenied, ReasonServerMFAEnforcementEnabled, ReasonServerMFAEnforcementDisabled, ReasonOriginRejected, ReasonAdmissionRejected, ReasonAdmissionGateInactive, ReasonSocketRateLimited, ReasonSocketHandlerFailed, ReasonRoomClaimConflict, ReasonAuthorizationDenied, ReasonAuthorizationRevoked, ReasonAuthorityRequestRejected, ReasonAuthorityRequestConflict, ReasonIdentityAuthorityMismatch, ReasonIdentityAuthorityMissing, ReasonCryptoVersionInvalid, ReasonPermissionDenied, ReasonRevocationEnforced, ReasonStructuralLimitExceeded, ReasonMediaSchemaRejected, ReasonDependencyUnavailable, ReasonDependencyRecovered, ReasonSignedTelemetryRejected, ReasonDiskWatermark, ReasonWriterValidationDrop, ReasonWriterBudgetDrop, ReasonWriterWriteFailed, ReasonWriterRecovered, ReasonWriterSizeRefused)
 var writerOwnedReasonSet = set(ReasonWriterValidationDrop, ReasonWriterBudgetDrop, ReasonWriterWriteFailed, ReasonWriterRecovered, ReasonWriterSizeRefused)
 
 func set[T comparable](values ...T) map[T]struct{} {

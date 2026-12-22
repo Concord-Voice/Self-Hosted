@@ -24,13 +24,14 @@ func TestForServer_LadderValues(t *testing.T) {
 		floorFps       int
 		audioUnlock    bool
 		animatedBanner bool
+		animatedIcon   bool
 		allowServerTag bool
 	}{
-		{entitlements.TierGroundspeed, 75, 10, 15, 33_554_432, 5_242_880, 0, 0, false, false, false},
-		{entitlements.TierMach1, 250, 75, 30, 268_435_456, 8_388_608, 1080, 60, true, true, false},
-		{entitlements.TierMach2, 350, 100, 40, 536_870_912, 8_388_608, 1440, 60, true, true, true},
-		{entitlements.TierMach3, 500, 150, 55, 1_073_741_824, 8_388_608, 2160, 60, true, true, true},
-		{entitlements.TierSelfHost, -1, -1, -1, -1, 8_388_608, 2160, 60, true, true, true},
+		{entitlements.TierGroundspeed, 100, 10, 15, 33_554_432, 5_242_880, 0, 0, false, false, false, false},
+		{entitlements.TierMach1, 250, 75, 30, 268_435_456, 8_388_608, 1080, 60, true, true, true, false},
+		{entitlements.TierMach2, 350, 100, 40, 536_870_912, 8_388_608, 1440, 60, true, true, true, true},
+		{entitlements.TierMach3, 500, 150, 55, 1_073_741_824, 8_388_608, 2160, 60, true, true, true, true},
+		{entitlements.TierSelfHost, -1, -1, -1, -1, 8_388_608, 2160, 60, true, true, true, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.tier, func(t *testing.T) {
@@ -49,8 +50,12 @@ func TestForServer_LadderValues(t *testing.T) {
 			assert.Equal(t, tc.audioUnlock, e.UnlockServerAudioQualityCaps)
 			assert.Equal(t, tc.animatedBanner, e.AllowAnimatedServerBanner,
 				"animated GIF server banner is a Mach 1+ / selfhost perk (#1302)")
+			assert.Equal(t, tc.animatedIcon, e.AllowAnimatedServerIcon,
+				"animated GIF server icon is a Mach 1+ / selfhost perk")
 			assert.Equal(t, tc.allowServerTag, e.AllowServerTag,
 				"server tag badge is a Mach 2+ / selfhost perk (#2477)")
+			assert.Equal(t, tc.allowServerTag, e.AllowVanityInvite,
+				"custom vanity invite links are a Mach 2+ / selfhost perk")
 			// Storage pool stays the #1523 sentinel on every SaaS row; selfhost is unlimited.
 			if tc.tier == entitlements.TierSelfHost {
 				assert.Equal(t, int64(entitlements.ServerLimitUnlimited), e.MaxServerStoragePoolBytes)
@@ -128,6 +133,15 @@ func TestForServer_JSONSerializationIncludesAllowServerTag(t *testing.T) {
 			assert.True(t, hasTier, "expected PascalCase sibling key Tier")
 			_, hasAnimatedBanner := decoded["AllowAnimatedServerBanner"]
 			assert.True(t, hasAnimatedBanner, "expected PascalCase sibling key AllowAnimatedServerBanner")
+			iconVal, hasAnimatedIcon := decoded["AllowAnimatedServerIcon"]
+			assert.True(t, hasAnimatedIcon, "expected PascalCase sibling key AllowAnimatedServerIcon")
+			iconGot, iconOK := iconVal.(bool)
+			require.True(t, iconOK, "AllowAnimatedServerIcon must serialize as a JSON boolean")
+			wantAnimatedIcon := tc.tier == entitlements.TierMach1 ||
+				tc.tier == entitlements.TierMach2 ||
+				tc.tier == entitlements.TierMach3 ||
+				tc.tier == entitlements.TierSelfHost
+			assert.Equal(t, wantAnimatedIcon, iconGot)
 			_, hasCamel := decoded["allowServerTag"]
 			assert.False(t, hasCamel, "expected PascalCase AllowServerTag, not camelCase")
 
@@ -136,6 +150,12 @@ func TestForServer_JSONSerializationIncludesAllowServerTag(t *testing.T) {
 			got, ok := val.(bool)
 			require.True(t, ok, "AllowServerTag must serialize as a JSON boolean")
 			assert.Equal(t, tc.want, got)
+
+			vanityVal, vanityExists := decoded["AllowVanityInvite"]
+			require.True(t, vanityExists, "expected PascalCase key AllowVanityInvite in serialized JSON")
+			vanityGot, vanityOK := vanityVal.(bool)
+			require.True(t, vanityOK, "AllowVanityInvite must serialize as a JSON boolean")
+			assert.Equal(t, tc.want, vanityGot)
 		})
 	}
 }

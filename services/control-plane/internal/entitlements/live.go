@@ -52,18 +52,27 @@ type Querier interface {
 // active and its parent a live, premium, Stripe-billed Wing: a parent that is
 // paused, unpaid, past its period, malformed (tier free) or no longer a Wing
 // suspends the seat through this join, with no write.
-const LiveSeatParentPredicate = `s.state = 'active'
-	AND subscriptions.source = 'stripe' AND subscriptions.plan = 'wing'
+const LiveSeatParentPredicate = `s.state IN ('active', 'leaving')
+	AND subscriptions.source = 'stripe' AND subscriptions.plan IN (
+		'wing', 'wing_mach1', 'wing_mach2', 'wing_mach3',
+		'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3',
+		'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3',
+		'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3'
+	)
 	AND subscriptions.tier = 'premium' AND ` + LiveRowPredicate
 
-// resolveTierQuery reads the tier of every live row the user holds, and the
-// tier of the parent of an active Wing seat the user holds. Every operand is a
-// constant, so no SQL text is built at run time.
+// resolveTierQuery reads the tier of every live row the user holds, the
+// tier of the parent of an active/leaving seat the user holds, and any active
+// Phantom Squadron conversion grace. Every operand is a constant, so no SQL
+// text is built at run time.
 const resolveTierQuery = `SELECT tier FROM subscriptions WHERE user_id = $1 AND ` + LiveRowPredicate + `
 	UNION ALL
 	SELECT subscriptions.tier FROM subscription_seats s
 	  JOIN subscriptions ON subscriptions.id = s.subscription_id
-	 WHERE s.holder_user_id = $1 AND ` + LiveSeatParentPredicate
+	 WHERE s.holder_user_id = $1 AND ` + LiveSeatParentPredicate + `
+	UNION ALL
+	SELECT 'premium' FROM user_conversion_graces
+	 WHERE user_id = $1 AND grace_until > NOW() AND grace_consumed_at IS NULL`
 
 // ResolveTierQ returns the highest-ranked tier (by Rank) across the user's live
 // subscription rows and the parent of an active Wing seat they hold (see

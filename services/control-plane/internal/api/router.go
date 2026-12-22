@@ -13,10 +13,12 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/clientconfig"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/directory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
@@ -375,7 +377,7 @@ type RouterDependencies struct {
 	DisableAdministratorOverrideCleanup bool
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
-	Store            media.ObjectStore
+	Store                media.ObjectStore
 	OpsMetricsReader     opsmetrics.Reader
 	PresenceHistory      *presencehistory.Service
 	SecurityEvents       securityevent.Emitter
@@ -1205,6 +1207,7 @@ func NewRouter(
 	requireStepUpBudgetWired(log, usersHandler)
 	usersHandler.SetPresenceHistory(presenceHistoryService)
 	usersHandler.SetActivitySettingsSuppressor(activityService)
+	usersHandler.SetVoiceNSFWEnforcer(voicePermEnforcer)
 	presenceHistoryHandler := presencehistory.NewHandler(presenceHistoryService)
 	serversHandler := servers.NewHandler(db, log, hub, rbacResolver, serverEntCache)
 	serversHandler.SetMFAVerifier(mfaHandler)
@@ -1214,6 +1217,12 @@ func NewRouter(
 	channelsHandler := channels.NewHandler(db, log, hub, rbacResolver, redis, serverEntCache)
 	channelsHandler.SetAuthorityHandler(rbacHandler)
 	channelsHandler.SetMFAVerifier(mfaHandler)
+	channelsHandler.SetVoiceEnforcer(voicePermEnforcer)
+	// The four routes that bind wrapped keys require a complete
+	// wrapped_key_versions map. A Desktop older than the first release that
+	// sends one gets the client-version 403 (and its update prompt) there
+	// instead of a 400. It runs first on each route, so a 429 never hides it.
+	wrappedKeyVersionsFloor := channels.RequireDesktopWrappedKeyVersionsFloor()
 	voiceEnforcementSessionHandler := newVoiceEnforcementSessionHandler(db, cfg.JWTSecret, natsClient)
 	membersHandler := members.NewHandler(db, log, redis, hub, rbacResolver, auditWriter)
 	membersHandler.SetAuthorityHandler(rbacHandler)
@@ -1244,6 +1253,18 @@ func NewRouter(
 	// sharing the standalone purge endpoint's fail-closed rate-limit config (Codex P2 review).
 	membersHandler.SetServerMessagePurger(messagesHandler, purgeRateLimit, purgeRateWindow)
 	invitesHandler := invites.NewHandler(db, log, hub, rbacResolver)
+	directoryHandler := directory.NewHandler(directory.HandlerDeps{
+		DB:          db,
+		Log:         log,
+		Redis:       redis,
+		Resolver:    rbacResolver,
+		ServerTiers: serverEntCache,
+		MFAVerifier: mfaHandler,
+		AdminAudit:  admin.NewAuditLog(db),
+		AdminToken:  cfg.DirectoryAdminToken,
+	})
+	channelsHandler.SetNSFWRatioHook(directory.SyncAutoNSFWTx)
+	serversHandler.SetDirectorySearchSyncHook(directory.SyncServerNameTx)
 	voiceHandler := voice.NewHandler(voice.HandlerDeps{
 		DB:                   db,
 		Log:                  log,
@@ -1303,6 +1324,7 @@ func NewRouter(
 		dmHandler,
 		friendsHandler,
 		invitesHandler,
+		directoryHandler,
 		hub,
 	)
 
@@ -1386,7 +1408,10 @@ func NewRouter(
 		mediaHandler.SetViolationRecorder(violationRecorder)
 		serversHandler.SetMediaStore(store)
 	}
-	requireDangerousActionGatesWired(log, channelsHandler, membersHandler, rbacHandler, mediaHandler)
+	invitesHandler.SetMFAVerifier(mfaHandler)
+	invitesHandler.SetRedis(redis)
+	invitesHandler.SetInstanceType(cfg.InstanceType)
+	requireDangerousActionGatesWired(log, channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler)
 	wsHandler := websocket.NewHandler(hub, db, redis, cfg.JWTSecret, cfg.AllowedOrigins,
 		credFence, middleware.SecurityHeaderSet(cfg.Environment, cfg.HSTSHeaderValue))
 	wsHandler.SetAttestation(cfg.RequireClientAttestation, log)
@@ -1408,7 +1433,7 @@ func NewRouter(
 	// #3454: the same predicate the boot guard above enforced, so the
 	// capability can never advertise a gate the guard would not have admitted.
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
-		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler) == "")
+		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler) == "")
 	updatesHandler := updates.NewHandler(cfg, log)
 	privacyHandler, accountService := buildPrivacyHandler(
 		db, redis, log, usersHandler, hub,
@@ -1454,6 +1479,7 @@ func NewRouter(
 	// Age-verification claim handler (#1623). hub satisfies age.SessionDisconnector
 	// for the terminal-disable live-session kick on valid_age=false.
 	ageHandler := buildAgeHandler(db, redis, hub, log)
+	ageHandler.SetVoiceNSFWEnforcer(voicePermEnforcer)
 
 	// Entitlement capability set handler (#1297). Owns its own read-through Cache
 	// (NOT borrowed from auth.Handler — internal/auth is a protected path).
@@ -1496,6 +1522,7 @@ func NewRouter(
 	startBillingWorkers(lifecycleCtx, billingSvc)
 	if billingSvc != nil {
 		accountService.SetErasedSeatNotifier(erasedSeatNotifier(billingSvc))
+		accountService.SetErasedBoostSlotNotifier(erasedBoostSlotNotifier(billingSvc))
 		friendsHandler.SetSeatPairNotifier(billingSvc.OnPairChanged)
 	}
 	// Account erasure jobs the request could not finish (migration 000235).
@@ -1966,9 +1993,12 @@ func NewRouter(
 				seatLimit := middleware.RateLimitByUser(redis, 10, 1*time.Hour)
 				protected.POST("/billing/seat/invite", seatLimit, billingSvc.SeatInvite)
 				protected.DELETE("/billing/seat", seatLimit, billingSvc.SeatRevoke)
+				protected.DELETE("/billing/seats/:seat_id", seatLimit, billingSvc.SeatRevokeByID)
 				protected.POST("/billing/seat/leave", seatLimit, billingSvc.SeatLeave)
 				protected.POST("/billing/seat-invites/:id/accept", seatLimit, billingSvc.SeatAccept)
 				protected.POST("/billing/seat-invites/:id/decline", seatLimit, billingSvc.SeatDecline)
+				protected.PUT("/billing/boost-slot/server", seatLimit, billingSvc.AssignBoostSlotServer)
+				protected.DELETE("/billing/boost-slot/server", seatLimit, billingSvc.RevokeBoostSlotServer)
 				protected.POST("/billing/plan-change",
 					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
 					billingSvc.PlanChange,
@@ -2000,6 +2030,26 @@ func NewRouter(
 				protected.POST("/servers/:id/billing/cancel",
 					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
 					billingSvc.ServerCancelSubscription,
+				)
+				protected.GET("/servers/:id/afterburner",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					billingSvc.AfterburnerStatus,
+				)
+				protected.POST("/servers/:id/afterburner/pools",
+					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
+					billingSvc.CreateAfterburnerPool,
+				)
+				protected.DELETE("/servers/:id/afterburner/pools/:pool_id",
+					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
+					billingSvc.CancelAfterburnerPool,
+				)
+				protected.POST("/servers/:id/afterburner/pools/:pool_id/pledges",
+					middleware.RateLimitByUser(redis, 10, 10*time.Minute),
+					billingSvc.CreateAfterburnerPledge,
+				)
+				protected.DELETE("/servers/:id/afterburner/pools/:pool_id/pledges/me",
+					middleware.RateLimitByUser(redis, 10, 10*time.Minute),
+					billingSvc.WithdrawAfterburnerPledge,
 				)
 			}
 			// WebSocket ticket (short-lived, single-use)
@@ -2098,6 +2148,21 @@ func NewRouter(
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
 					redemptionHandler.Generate,
 				)
+			}
+
+			// Airspace non-curated public directory (#719)
+			protected.GET("/directory/servers",
+				middleware.RateLimitByUser(redis, 60, 1*time.Minute),
+				directoryHandler.SearchServers,
+			)
+			adminDirectory := protected.Group("/admin/directory")
+			adminDirectory.Use(
+				middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
+				directoryHandler.AdminGate(),
+			)
+			{
+				adminDirectory.POST("/servers/:id/delist", directoryHandler.AdminDelistServer)
+				adminDirectory.POST("/servers/:id/reinstate", directoryHandler.AdminReinstateServer)
 			}
 
 			// MFA management routes (authenticated)
@@ -2634,6 +2699,38 @@ func NewRouter(
 					invitesHandler.RevokeInvite,
 				)
 
+				// Custom vanity invite link management (Mach 2+)
+				serverRoutes.GET("/:id/vanity-invite",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					invitesHandler.GetVanityInvite,
+				)
+				serverRoutes.PUT("/:id/vanity-invite",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					invitesHandler.PutVanityInvite,
+				)
+				serverRoutes.DELETE("/:id/vanity-invite",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					invitesHandler.DeleteVanityInvite,
+				)
+
+				// Airspace server directory listing management (#719)
+				serverRoutes.GET("/:id/directory",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					directoryHandler.GetServerDirectory,
+				)
+				serverRoutes.PUT("/:id/directory",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					directoryHandler.UpsertServerDirectory,
+				)
+				serverRoutes.DELETE("/:id/directory",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					directoryHandler.DeleteServerDirectory,
+				)
+				serverRoutes.POST("/:id/directory/rotate-invite",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					directoryHandler.RotateDirectoryInvite,
+				)
+
 				// Channel group routes
 				serverRoutes.GET("/:id/channel-groups",
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
@@ -2813,6 +2910,7 @@ func NewRouter(
 			{
 				// Create channel (10 requests per minute)
 				channelRoutes.POST("",
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					channelsHandler.CreateChannel,
 				)
@@ -2878,6 +2976,7 @@ func NewRouter(
 
 				// Distribute channel keys to new members (E2EE key distribution)
 				channelRoutes.POST(pathIDKeys,
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					channelsHandler.DistributeChannelKeys,
 				)
@@ -2970,6 +3069,7 @@ func NewRouter(
 					channelsHandler.GetUnifiedKeys,
 				)
 				e2eeRoutes.POST("/keys/:context_id",
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					channelsHandler.DistributeUnifiedKeys,
 				)
@@ -3280,6 +3380,7 @@ func NewRouter(
 				// transaction). 10 per 24h per conversation, enforced in the
 				// handler; 5 requests/min per user, enforced here.
 				dmRoutes.POST("/:id/rotate-key",
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
 					channelsHandler.RotateDMKey,
 				)

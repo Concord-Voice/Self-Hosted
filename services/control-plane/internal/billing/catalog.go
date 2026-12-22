@@ -13,8 +13,8 @@ import (
 	"github.com/stripe/stripe-go/v87"
 )
 
-// Plan catalog (#2033 spec §8, plan Task 2). GET /billing/plans shows the four
-// sellable prices; Checkout resolves the one price it sells. Both read Stripe
+// Plan catalog. GET /billing/plans shows the 34 sellable personal, bundled, and
+// group prices; Checkout resolves the one price it sells. Both read Stripe
 // by lookup_key with active=true, so archiving the prices (the emergency stop,
 // runbook) stops Checkout at once and /plans within catalogCacheTTL.
 
@@ -93,15 +93,23 @@ func (s *Service) foundersActive() bool {
 	return !ends.IsZero() && s.now().Before(ends)
 }
 
-// listActivePrices lists the active prices carrying the given lookup keys.
+// listActivePrices lists the active prices carrying the given lookup keys,
+// chunking into batches of at most stripeLookupKeyBatchLimit (10) per Stripe API limit.
 func (s *Service) listActivePrices(ctx context.Context, keys []string) (map[string]*stripe.Price, error) {
-	params := &stripe.PriceListParams{Active: stripe.Bool(true), LookupKeys: stripe.StringSlice(keys)}
 	found := make(map[string]*stripe.Price, len(keys))
-	for p, err := range s.Stripe.V1Prices.List(ctx, params).All(ctx) {
-		if err != nil {
-			return nil, withStage("list_prices", fmt.Errorf("billing: list catalog prices: %w", err))
+	for start := 0; start < len(keys); start += stripeLookupKeyBatchLimit {
+		end := min(start+stripeLookupKeyBatchLimit, len(keys))
+		params := &stripe.PriceListParams{
+			Active:     stripe.Bool(true),
+			LookupKeys: stripe.StringSlice(keys[start:end]),
 		}
-		found[p.LookupKey] = p
+		params.Limit = stripe.Int64(100)
+		for p, err := range s.Stripe.V1Prices.List(ctx, params).All(ctx) {
+			if err != nil {
+				return nil, withStage("list_prices", fmt.Errorf("billing: list catalog prices: %w", err))
+			}
+			found[p.LookupKey] = p
+		}
 	}
 	return found, nil
 }
@@ -140,7 +148,7 @@ func (s *Service) resolvePrice(ctx context.Context, plan, interval string) (*str
 	return p, nil
 }
 
-// catalog returns all four verified personal prices, from the cache when fresh. Any
+// catalog returns all sixteen verified personal and bundled prices, from the cache when fresh. Any
 // price missing or mismatched fails the whole catalog: /plans never shows a
 // partial one. Entries keep personalCatalogPrices' order.
 func (s *Service) catalog(ctx context.Context) ([]sellablePrice, error) {
@@ -200,6 +208,9 @@ type planEntry struct {
 	Currency           string `json:"currency"`
 	UnitAmount         int64  `json:"unit_amount"`
 	FoundersUnitAmount *int64 `json:"founders_unit_amount,omitempty"`
+	SeatCapacity       int    `json:"seat_capacity"`
+	IncludedMachTier   string `json:"included_mach_tier,omitempty"`
+	TrialDays          int    `json:"trial_days"`
 }
 
 type foundersState struct {
@@ -234,7 +245,17 @@ func (s *Service) Plans(c *gin.Context) {
 		resp.Founders = foundersState{Active: true, EndsAt: &ends}
 	}
 	for _, p := range prices {
-		entry := planEntry{Plan: p.plan, Interval: p.interval, Currency: p.currency, UnitAmount: p.unitAmount}
+		entry := planEntry{
+			Plan:             p.plan,
+			Interval:         p.interval,
+			Currency:         p.currency,
+			UnitAmount:       p.unitAmount,
+			SeatCapacity:     planSeatCapacity(p.plan),
+			IncludedMachTier: includedMachTier(p.plan),
+		}
+		if p.plan == PlanSupersonic {
+			entry.TrialDays = checkoutTrialDays
+		}
 		if founders {
 			amount := foundersUnitAmount(p.unitAmount)
 			entry.FoundersUnitAmount = &amount

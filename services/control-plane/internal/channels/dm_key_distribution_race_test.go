@@ -91,6 +91,7 @@ func TestDMKeyDistributionRetriesAfterLegacyRecipientRemovalDuringSnapshot(t *te
 	require.NoError(t, err)
 	_, err = db.Exec(`INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2), ($1, $3)`, conversationID, actor, recipient)
 	require.NoError(t, err)
+	seedPublicKeys(t, db, actor.String(), recipient.String())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -117,7 +118,7 @@ func TestDMKeyDistributionRetriesAfterLegacyRecipientRemovalDuringSnapshot(t *te
 			map[string]string{
 				actor.String():     "current-actor-wrap",
 				recipient.String(): "removed-recipient-wrap",
-			}, nil, dmRotationRequest{})
+			}, versionsAt(1, actor.String(), recipient.String()), dmRotationRequest{})
 		done <- struct {
 			count int
 			err   error
@@ -168,7 +169,7 @@ func TestDMKeyDistributionAbsentActorFailsClosed(t *testing.T) {
 
 	h := &Handler{db: db, log: logger.New("test")}
 	distributed, distErr := h.distributeDMKeys(context.Background(), uuid.NewString(), "", conversationID.String(),
-		map[string]string{recipient.String(): "wrapped"}, nil, dmRotationRequest{})
+		map[string]string{recipient.String(): "wrapped"}, versionsAt(1, recipient.String()), dmRotationRequest{})
 	require.ErrorIs(t, distErr, errDMKeyDistributorNotParticipant)
 	assert.Zero(t, len(distributed.delivered))
 
@@ -188,6 +189,7 @@ func TestDMKeyDistributionWaitsForRecipientBeforeParticipantSet(t *testing.T) {
 	require.NoError(t, err)
 	_, err = db.Exec(`INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2), ($1, $3)`, conversationID, actor, recipient)
 	require.NoError(t, err)
+	seedPublicKeys(t, db, actor.String(), recipient.String())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -213,7 +215,7 @@ func TestDMKeyDistributionWaitsForRecipientBeforeParticipantSet(t *testing.T) {
 	}, 1)
 	go func() {
 		count, distErr := h.distributeDMKeys(ctx, actor.String(), "", conversationID.String(),
-			map[string]string{recipient.String(): "wrapped"}, nil, dmRotationRequest{})
+			map[string]string{recipient.String(): "wrapped"}, versionsAt(1, recipient.String()), dmRotationRequest{})
 		done <- struct {
 			count int
 			err   error
@@ -277,7 +279,7 @@ func TestDMKeyDistributionDoesNotDeadlockWithConversationCascade(t *testing.T) {
 	distDone := make(chan error, 1)
 	go func() {
 		_, distErr := h.distributeDMKeys(ctx, actor.String(), "", conversationID.String(),
-			map[string]string{recipient.String(): "successor"}, nil, dmRotationRequest{explicitVersion: intPtr(2)})
+			map[string]string{recipient.String(): "successor"}, versionsAt(1, recipient.String()), dmRotationRequest{explicitVersion: intPtr(2)})
 		distDone <- distErr
 	}()
 	dbtest.WaitForRowLockWaiter(t, db, parentTxID)

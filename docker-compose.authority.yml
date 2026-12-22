@@ -1,7 +1,8 @@
 # Self-host account-key authority (DoR D-109, D-173). Layered last, after
 # docker-compose.yml, docker-compose.production.yml and docker-compose.selfhost.yml.
-# Dormant: nothing in the control plane calls the authority until the client
-# integration ships, so this overlay adds services the CP does not yet reach.
+# Dormant: this overlay does not set the control plane's ACCOUNT_AUTHORITY_*
+# variables, so the CP starts no client for the authority and does not reach
+# these services.
 #
 # Shape, each part asserted by infrastructure/deploy/tests/test-selfhost-authority-overlay.sh:
 #   - authority-postgres is the authority's own cluster. It listens on sockets only

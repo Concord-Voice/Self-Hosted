@@ -80,7 +80,8 @@ const (
 	PermMoveMembersAnyRank   Permission = 1 << 35 // Move a member of any rank
 
 	// Server subscription management
-	PermManageSubscription Permission = 1 << 36 // Manage server Mach-tier subscription setup
+	PermManageSubscription       Permission = 1 << 36 // Manage server Mach-tier subscription setup
+	PermInitiateAfterburnerBoost Permission = 1 << 37 // Initiate and cancel Afterburner crowd-funded boost pools
 
 	// Administrator (superuser) - grants all permissions
 	// Use bit 62 instead of 63 to avoid int64 overflow (bit 63 is sign bit)
@@ -112,15 +113,15 @@ var AdminPermissions = ModeratorPermissions | PermManageChannels | PermManageRol
 // Owner does NOT get PermAdministrator by default (explicit security decision).
 // It holds the voice any-rank sub-permissions, which no preset does.
 var OwnerPermissions = AdminPermissions | PermManageServer | PermManageCryptoRotation | PermMentionEveryone |
-	AnyRankPermissions | PermManageSubscription
+	AnyRankPermissions | PermManageSubscription | PermInitiateAfterburnerBoost
 
 // DangerousPermissions is the set an enforcing server withholds from a member
-// with no inline MFA factor (#3453). Bits 0, 1, 3, 4, 7, 8, 14, 25, 30 and 36.
+// with no inline MFA factor (#3453). Bits 0, 1, 3, 4, 7, 8, 14, 25, 30, 36 and 37.
 // ManageRolesAssign is deliberately absent (D6), as are the reversible voice
 // moderation bits, Invite, ViewAuditLog and MentionEveryone (spec §4, Q6).
 const DangerousPermissions = PermManageServer | PermManageRoles | PermManageChannels |
 	PermManageCryptoRotation | PermKick | PermBan | PermManageAllMessages | PermManageDevResources |
-	PermManageChannelPermissions | PermManageSubscription
+	PermManageChannelPermissions | PermManageSubscription | PermInitiateAfterburnerBoost
 
 // DefinedPermissions is every bit a role may store. A role write carrying any
 // other bit is refused, so no role can hold a bit before it gains a meaning.
@@ -147,7 +148,7 @@ const ConcretePermissions = PermManageServer | PermManageRoles | PermManageRoles
 	PermScreenShare | PermAttachFiles | PermUseExternalEmoji | PermMentionEveryone |
 	PermManageDevResources | PermMentionRoles | PermMentionUsers | PermVideo | PermTimeoutMembers |
 	PermManageChannelPermissions | PermMuteMembersAnyRank | PermDeafenMembersAnyRank | PermMoveMembersAnyRank |
-	PermManageSubscription
+	PermManageSubscription | PermInitiateAfterburnerBoost
 
 // TextChannelOverridablePermissions (C_text) is the set a permission override
 // on a text or bulletin channel may carry (#452, D-M11): bits 3, 10-15, 22,
@@ -185,11 +186,12 @@ const VoiceOnlyChannelPermissions = VoiceChannelOverridablePermissions &^ TextCh
 
 // ServerOnlyPermissions is every concrete permission that only means something
 // at server scope, so no override may carry it (#452): bits 0, 1, 2, 4-8, 23,
-// 25, 29 and 36. With ChannelOverridablePermissions it partitions
+// 25, 29, 36 and 37. With ChannelOverridablePermissions it partitions
 // ConcretePermissions.
 const ServerOnlyPermissions = PermManageServer | PermManageRoles | PermManageRolesAssign |
 	PermManageCryptoRotation | PermViewAuditLog | PermInvite | PermKick | PermBan |
-	PermUseExternalEmoji | PermManageDevResources | PermTimeoutMembers | PermManageSubscription
+	PermUseExternalEmoji | PermManageDevResources | PermTimeoutMembers | PermManageSubscription |
+	PermInitiateAfterburnerBoost
 
 // OverridablePermissionsForChannelType returns the catalog set for a channel of
 // the given type (#452, D-M11): C_voice for "voice" and C_text for every other
@@ -224,7 +226,7 @@ type MFAMask struct {
 // unchanged. Otherwise bit 62 is EXPANDED into ConcretePermissions — an
 // Administrator keeps every non-dangerous concrete bit, because Permission.Has
 // stops short-circuiting once bit 62 is cleared — and the dangerous bits are
-// removed. Undefined bits 31–32 and 37–61 pass through untouched, though no
+// removed. Undefined bits 31–32 and 38–61 pass through untouched, though no
 // stored role holds them: role writes refuse them and 000231/000236 cleared
 // them. Bit 63 is never set. Apply is idempotent.
 func (m MFAMask) Apply(p Permission) Permission {
@@ -322,6 +324,7 @@ var PermissionNames = map[Permission]string{
 	PermDeafenMembersAnyRank:     "deafen_members_any_rank",
 	PermMoveMembersAnyRank:       "move_members_any_rank",
 	PermManageSubscription:       "manage_subscription",
+	PermInitiateAfterburnerBoost: "initiate_afterburner_boost",
 	PermAdministrator:            "administrator",
 }
 
@@ -347,4 +350,18 @@ func CanManageServerSubscriptionSetup(isOwner, allowRoleManagement bool, effecti
 		return false
 	}
 	return effectivePerms.Has(PermManageSubscription)
+}
+
+// CanInitiateAfterburner reports whether a principal has ownership or role
+// authority to initiate or cancel an Afterburner crowd-funded boost pool on a
+// server. The server's allow_afterburner setting must be enabled for everyone,
+// including the server owner.
+func CanInitiateAfterburner(isOwner, allowAfterburner bool, effectivePerms Permission) bool {
+	if !allowAfterburner {
+		return false
+	}
+	if isOwner {
+		return true
+	}
+	return effectivePerms.Has(PermInitiateAfterburnerBoost)
 }

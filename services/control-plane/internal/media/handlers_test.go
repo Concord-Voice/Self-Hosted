@@ -3293,7 +3293,7 @@ func doAttachmentUpload(t *testing.T, h *Handler, body *bytes.Buffer, ct string)
 }
 
 // TestUploadAttachment_PremiumAllowsLargerThanFree confirms a premium user can
-// upload 40 MiB (> free 32 MiB, < premium 256 MiB) — should NOT get 413.
+// upload 40 MiB (> free 32 MiB, < Supersonic 1 GiB) — should NOT get 413.
 func TestUploadAttachment_PremiumAllowsLargerThanFree(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
@@ -3354,6 +3354,24 @@ func TestUploadBanner_FreeCapsAtFiveMiB(t *testing.T) {
 	free := NewHandler(db, nil, logger.New("test"), cfg, nil, tierStub{entitlements.TierFree})
 	w := doImageUpload(t, free.UploadBanner, 6*1024*1024)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+}
+
+// TestUploadBanner_PremiumAllowsNineMiBAndCapsAtTenMiB verifies the Supersonic
+// 10 MiB banner upload ceiling (lifted from the old 8 MiB cap).
+func TestUploadBanner_PremiumAllowsNineMiBAndCapsAtTenMiB(t *testing.T) {
+	db, cleanup := setupTestDB(t)
+	defer cleanup()
+	cfg := &config.Config{}
+	premium := NewHandler(db, nil, logger.New("test"), cfg, nil, tierStub{entitlements.TierPremium})
+
+	allowed := doImageUpload(t, premium.UploadBanner, 9*1024*1024)
+	assert.NotEqual(t, http.StatusRequestEntityTooLarge, allowed.Code, "premium accepts 9 MiB banner")
+
+	atCap := doImageUpload(t, premium.UploadBanner, 10*1024*1024)
+	assert.NotEqual(t, http.StatusRequestEntityTooLarge, atCap.Code, "premium accepts exact 10 MiB banner")
+
+	rejected := doImageUpload(t, premium.UploadBanner, 10*1024*1024+1)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rejected.Code, "premium rejects >10 MiB banner")
 }
 
 // tierStub satisfies entitlements.TierResolver with a configurable tier.
@@ -3675,8 +3693,8 @@ func TestUploadServerBannerAnimatedGIF_SelfhostPreserved(t *testing.T) {
 	assert.Len(t, out.Image, 3, "animation preserved")
 }
 
-func TestUploadServerIconAnimatedGIF_RejectedUnsupported(t *testing.T) {
-	ts := setupMediaTest(t)
+func TestUploadServerIconAnimatedGIF_GroundspeedRejected(t *testing.T) {
+	ts := setupMediaTest(t) // serverTiers nil → ResolveServerTier → groundspeed
 	owner := ts.createTestUser(t, "animiconowner")
 	serverID := ts.createTestServer(t, owner, "Anim Icon Server")
 
@@ -3686,7 +3704,37 @@ func TestUploadServerIconAnimatedGIF_RejectedUnsupported(t *testing.T) {
 
 	require.Equal(t, http.StatusForbidden, w.Code)
 	resp := parseBody(t, w)
-	assert.Equal(t, "animated_not_supported", resp["code"], "server icons stay static at every tier")
+	assert.Equal(t, "animated_server_icon_mach", resp["code"])
+	assert.False(t, ts.store.hasObject(fmt.Sprintf("server-icons/%s", serverID)))
+}
+
+func TestUploadServerIconAnimatedGIF_MachAndSelfhostPreserved(t *testing.T) {
+	for _, tier := range []string{
+		entitlements.TierMach1,
+		entitlements.TierMach2,
+		entitlements.TierMach3,
+		entitlements.TierSelfHost,
+	} {
+		t.Run(tier, func(t *testing.T) {
+			ts := setupMediaTest(t)
+			ts.handler.serverTiers = serverTierStub{tier}
+			owner := ts.createTestUser(t, "iconanim_"+tier)
+			serverID := ts.createTestServer(t, owner, "Animated Icon "+tier)
+
+			body, ct := multipartBody(t, "file", "icon.gif", makeAnimatedGIFUpload(t),
+				map[string]string{keyServerID: serverID})
+			w := ts.doMultipart(ts.handler.UploadServerIcon, "POST", pathUploadServerIcon, owner, body, ct)
+
+			require.Equal(t, http.StatusCreated, w.Code, "body: %s", w.Body.String())
+			data, contentType := ts.storedObject(t, fmt.Sprintf("server-icons/%s", serverID))
+			assert.Equal(t, "image/gif", contentType)
+
+			out, err := gif.DecodeAll(bytes.NewReader(data))
+			require.NoError(t, err)
+			assert.Len(t, out.Image, 3, "animation preserved")
+			assert.Equal(t, []int{10, 20, 30}, out.Delay, "delays preserved")
+		})
+	}
 }
 
 func TestUploadDMIconAnimatedGIF_RejectedUnsupported(t *testing.T) {

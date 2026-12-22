@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
@@ -44,6 +45,7 @@ var (
 	// A-3.6): the server enforces MFA now, and the spec was admitted while it
 	// did not.
 	errPurgeEnforcementTurnedOn = errors.New("purge admitted before the server enforced MFA")
+	errPurgeNSFWAccessRequired  = errors.New("nsfw access required for purge")
 )
 
 // purgeDangerousBit is the dangerous permission a D1 purge exercises: purging
@@ -55,6 +57,35 @@ const purgeDangerousBit = rbac.PermManageAllMessages
 type channelScope struct {
 	id          string
 	channelType string
+	isNSFW      bool
+}
+
+func requirePurgeNSFWAccessTx(ctx context.Context, tx *sql.Tx, isNSFW bool, actorID string) error {
+	if !isNSFW {
+		return nil
+	}
+	allowed, err := age.CanAccessNSFW(ctx, tx, actorID)
+	if err != nil {
+		return fmt.Errorf("verify purge nsfw access: %w", err)
+	}
+	if !allowed {
+		return errPurgeNSFWAccessRequired
+	}
+	return nil
+}
+
+func (h *Handler) canPurgeNSFWChannels(ctx context.Context, actorID string, channels []channelScope) (bool, error) {
+	hasNSFW := false
+	for _, ch := range channels {
+		if ch.isNSFW {
+			hasNSFW = true
+			break
+		}
+	}
+	if !hasNSFW {
+		return true, nil
+	}
+	return age.CanAccessNSFW(ctx, h.db, actorID)
 }
 
 // serverPurgeRequest keeps the shared HTTP and moderation purge inputs paired.
@@ -136,8 +167,9 @@ func (h *Handler) PurgeChannel(c *gin.Context) {
 	defer cancel()
 
 	var serverID, channelType string
+	var isNSFW bool
 	if err := h.db.QueryRowContext(purgeCtx,
-		`SELECT server_id, type FROM channels WHERE id = $1`, channelID).Scan(&serverID, &channelType); err != nil {
+		`SELECT server_id, type, is_nsfw FROM channels WHERE id = $1`, channelID).Scan(&serverID, &channelType, &isNSFW); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Channel not found"})
 			return
@@ -154,6 +186,9 @@ func (h *Handler) PurgeChannel(c *gin.Context) {
 	}
 	if !ok {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgChannelPurgeForbidden})
+		return
+	}
+	if !h.enforceChannelNSFWAccess(c, h.db, userID, isNSFW, errMsgPurgeFailed) {
 		return
 	}
 
@@ -256,7 +291,8 @@ func (h *Handler) guardChannelPurgeBatch(ctx context.Context, tx *sql.Tx, g chan
 // A-3.2), where the gate's users and servers locks already precede it.
 func (h *Handler) authorizeChannelPurgeBatchTx(ctx context.Context, tx *sql.Tx, g channelPurgeGuard, ds purge.DeleteSpec) error {
 	var lockedServerID, lockedType string
-	if err := tx.QueryRowContext(ctx, `SELECT server_id, type FROM channels WHERE id = $1 FOR SHARE`, g.channelID).Scan(&lockedServerID, &lockedType); err != nil {
+	var lockedIsNSFW bool
+	if err := tx.QueryRowContext(ctx, `SELECT server_id, type, is_nsfw FROM channels WHERE id = $1 FOR SHARE`, g.channelID).Scan(&lockedServerID, &lockedType, &lockedIsNSFW); err != nil {
 		return err
 	}
 	if err := lockPurgeActorTx(ctx, tx, lockedServerID, g.actorID); err != nil {
@@ -266,10 +302,13 @@ func (h *Handler) authorizeChannelPurgeBatchTx(ctx context.Context, tx *sql.Tx, 
 	if err != nil {
 		return err
 	}
-	return recheckPurgeAuthorTx(ctx, tx, purgeAuthority{
+	if err := recheckPurgeAuthorTx(ctx, tx, purgeAuthority{
 		serverID: lockedServerID, channelID: g.channelID, channelType: lockedType, actorID: g.actorID,
 		target: g.target, planned: ds.Author,
-	}, perms)
+	}, perms); err != nil {
+		return err
+	}
+	return requirePurgeNSFWAccessTx(ctx, tx, lockedIsNSFW, g.actorID)
 }
 
 // lockPurgeActorTx locks the actor's membership FOR SHARE and refuses a
@@ -377,6 +416,11 @@ func (h *Handler) writePurgeGuardRefusal(c *gin.Context, err error) bool {
 	switch {
 	case errors.Is(err, errPurgeMemberTimedOut):
 		writeMemberTimedOut(c)
+	case errors.Is(err, errPurgeNSFWAccessRequired):
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "NSFW access is required for this channel",
+			"code":  "nsfw_access_required",
+		})
 	case errors.Is(err, credepoch.ErrEpochMismatch), errors.Is(err, credepoch.ErrBlocked):
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Authentication required"})
 	case errors.As(err, &stepErr):
@@ -604,7 +648,7 @@ func (h *Handler) purgeServerCore(ctx context.Context, req serverPurgeRequest) (
 func (h *Handler) authorizeServerPurge(
 	ctx context.Context, serverID, actorID string, target *string,
 ) ([]purge.DeleteSpec, PurgeStatus, error) {
-	rows, err := h.db.QueryContext(ctx, `SELECT id, type FROM channels WHERE server_id = $1`, serverID)
+	rows, err := h.db.QueryContext(ctx, `SELECT id, type, is_nsfw FROM channels WHERE server_id = $1`, serverID)
 	if err != nil {
 		h.log.Error("Server purge: enumerate channels failed", "error", err, "server_id", serverID)
 		return nil, PurgeFailed, fmt.Errorf("enumerate server channels: %w", err)
@@ -614,7 +658,7 @@ func (h *Handler) authorizeServerPurge(
 	var channels []channelScope
 	for rows.Next() {
 		var channel channelScope
-		if err := rows.Scan(&channel.id, &channel.channelType); err != nil {
+		if err := rows.Scan(&channel.id, &channel.channelType, &channel.isNSFW); err != nil {
 			return nil, PurgeFailed, fmt.Errorf("scan server channel: %w", err)
 		}
 		channels = append(channels, channel)
@@ -693,9 +737,10 @@ func (h *Handler) guardServerPurgeBatch(guardCtx context.Context, tx *sql.Tx, re
 // D1 spec (I7, A-3.2).
 func (h *Handler) authorizeServerPurgeBatchTx(ctx context.Context, tx *sql.Tx, req serverPurgeRequest, ds purge.DeleteSpec) error {
 	var lockedType string
+	var lockedIsNSFW bool
 	if err := tx.QueryRowContext(ctx,
-		`SELECT type FROM channels WHERE id = $1 AND server_id = $2 FOR SHARE`, ds.ScopeID, req.serverID,
-	).Scan(&lockedType); err != nil {
+		`SELECT type, is_nsfw FROM channels WHERE id = $1 AND server_id = $2 FOR SHARE`, ds.ScopeID, req.serverID,
+	).Scan(&lockedType, &lockedIsNSFW); err != nil {
 		return err
 	}
 	if err := lockPurgeActorTx(ctx, tx, req.serverID, req.actorID); err != nil {
@@ -705,10 +750,13 @@ func (h *Handler) authorizeServerPurgeBatchTx(ctx context.Context, tx *sql.Tx, r
 	if err != nil {
 		return err
 	}
-	return recheckPurgeAuthorTx(ctx, tx, purgeAuthority{
+	if err := recheckPurgeAuthorTx(ctx, tx, purgeAuthority{
 		serverID: req.serverID, channelID: ds.ScopeID, channelType: lockedType, actorID: req.actorID,
 		target: req.target, planned: ds.Author,
-	}, perms)
+	}, perms); err != nil {
+		return err
+	}
+	return requirePurgeNSFWAccessTx(ctx, tx, lockedIsNSFW, req.actorID)
 }
 
 // emitServerPurgeEvents fans out the invalidation events for a server purge that
@@ -795,7 +843,13 @@ func (h *Handler) serverPurgeDeletes(ctx context.Context, serverID, actorID stri
 		return nil, PurgeFailed, fmt.Errorf("resolve channel permissions: %w", err)
 	}
 
-	deletes, maskable := serverPurgeSpecs(permsByChannel, actorID, target, channels)
+	canNSFW, nsfwErr := h.canPurgeNSFWChannels(ctx, actorID, channels)
+	if nsfwErr != nil {
+		h.log.Error("Server purge NSFW check failed", "error", nsfwErr, "server_id", serverID)
+		return nil, PurgeFailed, fmt.Errorf("verify server purge nsfw access: %w", nsfwErr)
+	}
+
+	deletes, maskable := serverPurgeSpecs(permsByChannel, actorID, target, channels, canNSFW)
 	if len(channels) > 0 && len(deletes) == 0 {
 		// Deliberately unwrapped: it is RS5's *stepup.Error or nil.
 		return nil, PurgeSkippedUnauthorized, purgeEnrollmentDenial(ctx, h.db, serverID, "", actorID, maskable)
@@ -807,9 +861,12 @@ func (h *Handler) serverPurgeDeletes(ctx context.Context, serverID, actorID stri
 // skipping every channel they are denied in. maskable reports whether any
 // denial got past the view check, so the MFA mask could have caused it.
 func serverPurgeSpecs(
-	permsByChannel map[string]rbac.Permission, actorID string, target *string, channels []channelScope,
+	permsByChannel map[string]rbac.Permission, actorID string, target *string, channels []channelScope, canNSFW bool,
 ) (deletes []purge.DeleteSpec, maskable bool) {
 	for _, channel := range channels {
+		if channel.isNSFW && !canNSFW {
+			continue
+		}
 		perms := permsByChannel[channel.id]
 		author, ok := purgeAuthorForPermissions(perms, actorID, channel.channelType, target)
 		if !ok {
