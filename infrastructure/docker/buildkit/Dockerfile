@@ -23,7 +23,7 @@ ARG TARGETARCH
 ENV GOTOOLCHAIN=local GOPROXY=off
 RUN --network=none --mount=type=bind,source=apk,target=/lock \
     test "$BUILDPLATFORM" = "$TARGETPLATFORM" \
-    && test "$(go env GOVERSION)" = go1.27.4 \
+    && test "$(go env GOVERSION)" = go1.27.5 \
     && sh /lock/install-apks.sh build "$TARGETARCH" \
     && test "$(pkg-config --modversion libseccomp)" = 2.6.2
 
@@ -48,7 +48,7 @@ ARG TARGETARCH
 ENV GOTOOLCHAIN=local GOPROXY=off
 RUN --network=none --mount=type=bind,source=apk,target=/lock \
     test "$BUILDPLATFORM" = "$TARGETPLATFORM" \
-    && test "$(go env GOVERSION)" = go1.27.4 \
+    && test "$(go env GOVERSION)" = go1.27.5 \
     && sh /lock/install-apks.sh build "$TARGETARCH" \
     && test "$(pkg-config --modversion libseccomp)" = 2.6.2
 WORKDIR /src
