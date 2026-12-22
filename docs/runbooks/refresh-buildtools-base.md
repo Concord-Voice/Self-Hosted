@@ -347,6 +347,7 @@ Append one row per published image. The most recent entry is the canonical curre
 | 2026-09-04 | internal development reference omitted | `24-alpine-2026-09-04` | `sha256:f94d703b688d942e89e6225977c0110560a9f2b5095377d209aca10e4cf5df2a` | `sha256:e67514e5d0f6c46656005e1b693b2ec9d52e80b641307de684d4a015ba7a4eaf` | internal development reference omitted (consumer-bump) |
 | 2026-10-07 | internal development reference omitted | `26-alpine-2026-10-07` | `sha256:163883defd34c5afeaad2eca717d6198793ab74f4de2e1e40785dadebade1e26` | `sha256:0b36e8c136b94cd4fcf02188228e76c31ad5872eef3fec8cbd2eee500cfd9e80` | internal development reference omitted (consumer-bump) |
 | 2026-10-29 | internal development reference omitted | `26-alpine-2026-10-29` | `sha256:5ef22fe3c3cc81b7df6163ac6bd5a149424b230e7225c59186702a1ce9867b4a` | `sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94` | internal development reference omitted (consumer-bump) |
+| 2026-11-05 | [Publish run 41968823688](https://github.com/Concord-Voice/Self-Hosted/actions/runs/41968823688) | `26-alpine-2026-11-05` | `sha256:54746c0f50d9d2590e6f1511bfd948731c1838bbb2db08bdf74ef3abfff4253b` | `sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94` at publish; runtime later moved to `sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5` | internal development reference omitted (consumer-bump) |
 
 (Append one row per future refresh.)
 
