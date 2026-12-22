@@ -247,27 +247,7 @@ func (l *Live) apply(r *trustRead, o *Observation, unreadable bool) transition {
 	}
 	s.unreadable = unreadable
 	if r != nil && !s.halted {
-		switch {
-		case r.halted:
-			s.halted, tr.halted = true, true
-		default:
-			s.points = pointSet(r.points)
-			if r.candidate != nil {
-				s.view(l.cfg.RealmID, l.now())
-				s.accepted = admit(s.accepted, s.match, r.candidate)
-			}
-			if r.refusal != "" {
-				k := refOf(r.current)
-				s.refused = &k
-				tr.refused, tr.refusedAt = r.refusal, k
-				// A delegation refused now is refused even when it was
-				// accepted before, such as one whose CAK changed on disk.
-				// A window refusal is an expiry, which view fences itself.
-				if r.refusal != RefusalWindow {
-					s.accepted = drop(s.accepted, k)
-				}
-			}
-		}
+		s.take(r, l.cfg.RealmID, l.now(), &tr)
 	}
 	s.view(l.cfg.RealmID, l.now())
 	if s.same(old) {
@@ -276,6 +256,32 @@ func (l *Live) apply(r *trustRead, o *Observation, unreadable bool) transition {
 	l.snap.Store(&s)
 	diff(old, &s, &tr)
 	return tr
+}
+
+// take applies a trust read to s, which is not halted: a halt, or the read's
+// points, candidate and refusal.
+func (s *snapshot) take(r *trustRead, realm string, now time.Time, tr *transition) {
+	if r.halted {
+		s.halted, tr.halted = true, true
+		return
+	}
+	s.points = pointSet(r.points)
+	if r.candidate != nil {
+		s.view(realm, now)
+		s.accepted = admit(s.accepted, s.match, r.candidate)
+	}
+	if r.refusal == "" {
+		return
+	}
+	k := refOf(r.current)
+	s.refused = &k
+	tr.refused, tr.refusedAt = r.refusal, k
+	// A delegation refused now is refused even when it was accepted before,
+	// such as one whose CAK changed on disk. A window refusal is an expiry,
+	// which view fences itself.
+	if r.refusal != RefusalWindow {
+		s.accepted = drop(s.accepted, k)
+	}
 }
 
 // admit adds cand to accepted, which keeps at most two delegations: the one
