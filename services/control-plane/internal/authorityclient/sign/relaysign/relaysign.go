@@ -84,9 +84,9 @@ func RelayCancelSign(live *authorityclient.Live, relayed []byte, receivedAt time
 	}
 	k, err := keyFor(cfg)
 	if err != nil {
-		if errors.Is(err, cak.ErrKeyChanged) {
-			live.Nudge()
-		}
+		// A CAK that cannot be read, or another CAK on disk, asks the poll
+		// to run at once and read the CAK again.
+		live.Nudge()
 		return nil, fmt.Errorf("relaysign: %w", err)
 	}
 	s, err := authz.Sign(k, authz.Input{

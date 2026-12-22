@@ -327,6 +327,27 @@ func TestTxSignRefusesWhileFenced(t *testing.T) {
 	assert.Zero(t, key.n)
 }
 
+// A signing call that cannot read the CAK asks the poll to run at once too,
+// so the poll reads the CAK again.
+func TestTxSignNudgesOnACAKThatCannotBeRead(t *testing.T) {
+	c := newClient(t).open(t)
+	req := submitReq(t, c, ac.OpSuspend)
+	cfg, err := c.live.Signing(req.AssertedAt)
+	require.NoError(t, err)
+	p, err := parse(&req)
+	require.NoError(t, err)
+	// #nosec G302 -- widened on purpose, so the credential rule refuses the key
+	require.NoError(t, os.Chmod(filepath.Join(c.creds, "cak"), 0o644))
+	before := c.auth.reads.Load()
+
+	// Mutation: nudge only on ErrKeyChanged.
+	_, err = signBody(&req, cfg, p)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, cak.ErrKeyChanged, "the key was not read")
+	require.Eventually(t, func() bool { return c.auth.reads.Load() > before }, 15*time.Second, 50*time.Millisecond,
+		"the nudge ran a poll before the interval")
+}
+
 // A signing call that finds the CAK on disk changed asks the poll to run at
 // once: the authority sees a read well before the 25 s interval.
 func TestTxSignNudgesOnKeyChange(t *testing.T) {

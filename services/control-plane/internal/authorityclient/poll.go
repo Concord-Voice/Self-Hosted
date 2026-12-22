@@ -185,24 +185,29 @@ func (l *Live) newPoller(src signerSource, h PollHooks) *poller {
 // tick is one poll, in the order spec § 4 gives. The signer is read before
 // the file: renew swaps the files before it restarts the authority, so a
 // newer observation implies the file is already new. A tick whose ctx ends
-// stops where it is and reports nothing. A tick that panics puts back the
-// snapshot it started from and reports authority_poll_panic, without the
-// panic's value; the loop goes on.
+// stops where it is and reports nothing. A tick that panics goes to
+// recovered, and the loop goes on.
 func (p *poller) tick(ctx context.Context) {
-	cur := p.l.snap.Load()
 	defer func() {
 		if recover() != nil {
-			p.l.snap.Store(cur)
-			p.h.Failure(classPollPanic, errPollPanic)
+			p.recovered()
 		}
 	}()
 	o, serr := p.observe(ctx)
 	if ctx.Err() != nil {
 		return
 	}
-	r, ok := p.read(ctx, cur)
+	cur := p.l.snap.Load()
+	r, failed, ok := p.read(ctx, cur)
 	if !ok {
 		return
+	}
+	count := p.failed
+	switch {
+	case failed:
+		count++
+	case r != nil:
+		count = 0
 	}
 	if r != nil && !r.halted && !slices.EqualFunc(r.points, cur.points, bytes.Equal) {
 		if err := p.src.Repin(r.points); err != nil {
@@ -219,21 +224,43 @@ func (p *poller) tick(ctx context.Context) {
 	if serr != nil {
 		p.h.Failure(classPollSigner, serr)
 	}
-	p.report(p.l.apply(r, o, p.failed >= trustFailLimit))
+	p.report(p.l.apply(r, o, count >= trustFailLimit))
 	if r != nil && r.candidate != nil {
 		p.forget(refOf(r.current))
 	}
 	p.src.CloseRetired()
+	// The count changes only at the end of a tick that did not panic, so a
+	// tick that read the trust and then panicked still counts as failed.
+	p.failed = count
+}
+
+// recovered ends a tick that panicked. It keeps whatever the tick already
+// published: apply stores a whole snapshot, so a fence the tick closed stays
+// closed and a halt stays sticky. It reports authority_poll_panic without
+// the panic's value. The panic counts as a failed trust read, and at
+// trustFailLimit recovered closes the fence itself, since a tick that panics
+// may never reach apply. A hook that panics here as well is dropped.
+func (p *poller) recovered() {
+	p.failed++
+	dropPanic(func() { p.h.Failure(classPollPanic, errPollPanic) })
+	if p.failed >= trustFailLimit {
+		dropPanic(func() { p.report(p.l.apply(nil, nil, true)) })
+	}
+}
+
+// dropPanic runs f and drops a panic in it.
+func dropPanic(f func()) {
+	defer func() { _ = recover() }()
+	f()
 }
 
 // read is this tick's trust read: nil when the trust is halted or the read
-// failed, and false when ctx ended during it. A failed read, a rollback
-// included, counts toward an outage and leaves prev in place; a good read
-// ends the outage. After a Nudge the read ignores prev, so it reads the CAK
-// again.
-func (p *poller) read(ctx context.Context, cur *snapshot) (*trustRead, bool) {
+// failed. failed is a failed read, a rollback included, which counts toward
+// an outage and leaves prev in place. ok is false when ctx ended during the
+// read. After a Nudge the read ignores prev, so it reads the CAK again.
+func (p *poller) read(ctx context.Context, cur *snapshot) (r *trustRead, failed, ok bool) {
 	if cur.halted {
-		return nil, true
+		return nil, false, true
 	}
 	prev := p.prev
 	if p.l.suspect.Swap(false) {
@@ -241,19 +268,17 @@ func (p *poller) read(ctx context.Context, cur *snapshot) (*trustRead, bool) {
 	}
 	r, err := p.l.cfg.readTrust(ctx, prev, p.hist, p.l.now())
 	if ctx.Err() != nil {
-		return nil, false
+		return nil, false, false
 	}
 	if err != nil {
-		p.failed++
 		p.h.Failure(classPollTrust, err)
-		return nil, true
+		return nil, true, true
 	}
-	p.failed = 0
 	p.prev = r
 	if r.cakErr != nil {
 		p.h.Failure(classPollCAK, r.cakErr)
 	}
-	return r, true
+	return r, false, true
 }
 
 // forget drops the refusals reported for k, a delegation the client accepts

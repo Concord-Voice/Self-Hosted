@@ -730,28 +730,60 @@ type panicSource struct{ signerSource }
 
 func (panicSource) Signer(context.Context) (ac.Signer, error) { panic("a signer read panicked") }
 
-// A tick that panics logs one fixed class and leaves the snapshot as it was.
+// closePanicSource is a signer source that panics at the end of each tick,
+// after the tick applied its reads.
+type closePanicSource struct{ signerSource }
+
+func (closePanicSource) CloseRetired() { panic("a close panicked") }
+
+// A tick that panics logs one fixed class, keeps whatever the tick already
+// published, and counts as a failed trust read.
 func TestPollRecoversAPanickingTick(t *testing.T) {
-	t.Run("after the tick published", func(t *testing.T) {
-		rig := newPollRig(t, newRealm(t))
+	t.Run("after the tick published a halt", func(t *testing.T) {
+		r := newRealm(t, func(d *ac.Delegation) { d.CutoverAtMs = 2_000 })
+		rig := newPollRig(t, r)
+		n := r.Current
 		h := rig.hooks.hooks()
-		h.Adopted = func(uint64, uint64) { panic("an adoption hook panicked") }
+		h.Halted = func() { panic("a halt hook panicked") }
 		p := rig.l.newPoller(rig.src, h)
-		before := rig.l.snap.Load()
-		// Mutation: drop the recover, or keep what the tick stored.
+		p.tick(t.Context())
+		rig.signsUnder(n)
+		lower := r.NextDelegation(t, func(d *ac.Delegation) { d.CutoverAtMs = 1_000 })
+		rewrite(t, rig.path, n, lower)
+		// Mutation: put back the snapshot the tick started from.
 		assert.NotPanics(t, func() { p.tick(t.Context()) })
-		assert.Same(t, before, rig.l.snap.Load(), "the snapshot is unchanged")
-		assert.Equal(t, []string{"failure " + classPollPanic}, rig.hooks.lines())
+		rig.fencedBy(FenceHalted)
+		assert.True(t, rig.l.snap.Load().halted, "the halt the tick published stands")
+		p.tick(t.Context())
+		rig.fencedBy(FenceHalted)
+		assert.Equal(t, []string{"adopted " + gs(n), "failure " + classPollPanic}, rig.hooks.lines())
 		require.Len(t, rig.hooks.errs, 1)
 		assert.NotContains(t, rig.hooks.errs[0].Error(), "hook", "the panic's value is not passed on")
-		rig.fencedBy(FenceBoot)
 	})
-	t.Run("in the signer read", func(t *testing.T) {
+	t.Run("three in a row fence the trust", func(t *testing.T) {
 		rig := newPollRig(t, newRealm(t))
-		p := rig.l.newPoller(panicSource{rig.src}, rig.hooks.hooks())
-		assert.NotPanics(t, func() { p.tick(t.Context()) })
-		assert.Equal(t, []string{"failure " + classPollPanic}, rig.hooks.lines())
+		n := rig.r.Current
 		rig.tick()
-		rig.signsUnder(rig.r.Current)
+		p := rig.l.newPoller(panicSource{rig.src}, rig.hooks.hooks())
+		// Mutation: do not count a panic as a failed read.
+		p.tick(t.Context())
+		p.tick(t.Context())
+		rig.signsUnder(n)
+		p.tick(t.Context())
+		rig.fencedBy(FenceTrustUnreadable)
+		panicked := "failure " + classPollPanic
+		assert.Equal(t, []string{"adopted " + gs(n), panicked, panicked, panicked, "unreadable", "fenced trust_unreadable"},
+			rig.hooks.lines())
+		rig.tick()
+		rig.signsUnder(n)
+	})
+	t.Run("a panic after a good read still counts", func(t *testing.T) {
+		rig := newPollRig(t, newRealm(t))
+		p := rig.l.newPoller(closePanicSource{rig.src}, rig.hooks.hooks())
+		// Mutation: reset the count as soon as the read is good.
+		for range trustFailLimit {
+			assert.NotPanics(t, func() { p.tick(t.Context()) })
+		}
+		rig.fencedBy(FenceTrustUnreadable)
 	})
 }

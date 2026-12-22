@@ -261,6 +261,22 @@ func TestRelayCancelSignRefusesWhileFenced(t *testing.T) {
 	assert.Equal(t, 1, key.n)
 }
 
+// A relay that cannot read the CAK asks the poll to run at once too, so the
+// poll reads the CAK again.
+func TestRelayCancelSignNudgesOnACAKThatCannotBeRead(t *testing.T) {
+	c := newClient(t).open(t)
+	// #nosec G302 -- widened on purpose, so the credential rule refuses the key
+	require.NoError(t, os.Chmod(filepath.Join(c.creds, "cak"), 0o644))
+	before := c.reads.Load()
+
+	// Mutation: nudge only on ErrKeyChanged.
+	_, err := RelayCancelSign(c.live, relayFor(t, intentFor(t, c.r.ID, ac.OpCancelPending)), time.Now())
+	require.Error(t, err)
+	require.NotErrorIs(t, err, cak.ErrKeyChanged, "the key was not read")
+	require.Eventually(t, func() bool { return c.reads.Load() > before }, 15*time.Second, 50*time.Millisecond,
+		"the nudge ran a poll before the interval")
+}
+
 // A relay that finds the CAK on disk changed asks the poll to run at once:
 // the authority sees a read well before the 25 s interval.
 func TestRelayCancelSignNudgesOnKeyChange(t *testing.T) {
