@@ -48,7 +48,8 @@ COPY --from=builder /app/package*.json ./
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
     /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
 
-# zlib: CVE-2026-4738 is fixed in 1.4-r0, which the pinned base predates.
+# zlib: CVE-2026-4738 is fixed in 1.4-r0. The pinned base already has it; the
+# upgrade keeps the floor if a later pin does not.
 # busybox, ssl_client: CVE-2026-140044 is fixed in 1.37.0-r32. OpenSSL
 # (libcrypto3, libssl3): CVE-2026-107494 and CVE-2026-124709 are fixed in 3.5.10-r0.
 # Same upgrade as the control-plane runtime stage.
