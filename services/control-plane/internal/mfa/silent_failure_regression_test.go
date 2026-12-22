@@ -470,6 +470,67 @@ func TestSilentFailureSetRecoveryOnly_ClearingTheListSucceeds(t *testing.T) {
 	assert.Empty(t, stored, "clearing must store an empty list, never NULL")
 }
 
+// An account paired before the authenticator rule may have none left. Clearing
+// its list can only add a way in, so the paired check must not refuse it.
+func TestSetRecoveryOnly_StrandedPairedAccountCanClearTheList(t *testing.T) {
+	db := iuNewTestDB(t)
+	userID := iuCreateUser(t, db, iuPassword)
+	iuSetFlags(t, db, userID, []string{"email", "sms"})
+	_, err := db.Exec(`UPDATE users SET email_phone_hardened = TRUE, recovery_only_methods = '{totp}' WHERE id = $1`, userID)
+	require.NoError(t, err)
+
+	c, w := iuGinContext(http.MethodPut, "/api/v1/mfa/recovery-only", fmt.Sprintf(`{"methods":[],"password":%q}`, iuPassword), userID, "")
+	iuHandler(db, iuNewTestRedis(t), iuKeyring(t)).SetRecoveryOnly(c)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var stored []string
+	require.NoError(t, db.QueryRow(`SELECT recovery_only_methods FROM users WHERE id = $1`, userID).Scan(pq.Array(&stored)))
+	assert.Empty(t, stored)
+}
+
+// A paired account whose sign-in policy or remaining factors cannot be read
+// must keep its list: a swallowed error would reserve its only authenticator.
+func TestSilentFailurePairedSignIn_ReadFaultsFailClosed(t *testing.T) {
+	const factorRead = "user_id = $1 AND enabled AND confirmed"
+	for name, match := range map[string]string{
+		"pairing policy": "SELECT email_phone_hardened FROM users WHERE id = $1",
+		"inline factors": factorRead,
+	} {
+		t.Run("recovery-only update/"+name, func(t *testing.T) {
+			db, hits := sfFaultDB(t, match)
+			kr := iuKeyring(t)
+			userID := iuCreateUser(t, db, iuPassword)
+			secret := iuEnrollTOTP(t, db, kr, userID)
+			iuSetFlags(t, db, userID, []string{"totp", "email"})
+			_, err := db.Exec(`UPDATE users SET email_phone_hardened = TRUE WHERE id = $1`, userID)
+			require.NoError(t, err)
+			h := iuHandler(db, iuNewTestRedis(t), kr)
+
+			body := fmt.Sprintf(`{"methods":["totp"],"password":%q,"mfa_code":%q}`, iuPassword, iuTOTPCode(t, secret))
+			c, w := iuGinContext(http.MethodPut, "/api/v1/mfa/recovery-only", body, userID, "")
+			h.SetRecoveryOnly(c)
+
+			sfRequireFired(t, hits)
+			require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+			var stored []string
+			require.NoError(t, db.QueryRow(`SELECT recovery_only_methods FROM users WHERE id = $1`, userID).Scan(pq.Array(&stored)))
+			assert.Empty(t, stored)
+		})
+	}
+	t.Run("factor removal/inline factors", func(t *testing.T) {
+		db, hits := sfFaultDB(t, factorRead)
+		userID := iuCreateUser(t, db, iuPassword)
+		_, err := db.Exec(`UPDATE users SET email_phone_hardened = TRUE WHERE id = $1`, userID)
+		require.NoError(t, err)
+		tx, err := db.BeginTx(t.Context(), nil)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+		_, err = pairedFactorRemovalStrandsTx(t.Context(), tx, userID)
+		sfRequireFired(t, hits)
+		require.Error(t, err)
+	})
+}
+
 // ── Class E — challenges and sessions written at issue time ─────────────────
 //
 // Each of these stores the state a later step needs, ignores the write error,

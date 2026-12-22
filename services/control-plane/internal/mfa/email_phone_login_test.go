@@ -353,4 +353,15 @@ func TestEmailPhonePairKeepsAnIndependentSignInFactor(t *testing.T) {
 	require.Equal(t, 1, keys, "the refused removal must roll back")
 
 	require.Equal(t, http.StatusOK, pair(false), "turning pairing off stays available")
+	removeKey := func() int {
+		return ts.DoRequest(http.MethodDelete, "/api/v1/mfa/webauthn/credentials/"+keyID, pairedStepUp(t, ts, user.ID, seed, nil), headers).Code
+	}
+	require.Equal(t, http.StatusOK, removeKey(), "unpaired, a reserved authenticator may be the last one")
+
+	// Paired again, a removal passes while an unreserved authenticator remains.
+	require.Equal(t, http.StatusOK, reserve())
+	require.NoError(t, ts.DB.QueryRow(`INSERT INTO user_mfa_webauthn (user_id, credential_id, public_key, credential_name)
+		VALUES ($1, $2, $3, 'key') RETURNING id`, user.ID, []byte("pair-key"), []byte("public-key")).Scan(&keyID))
+	require.Equal(t, http.StatusOK, pair(true))
+	require.Equal(t, http.StatusOK, removeKey(), "an unreserved authenticator remains")
 }

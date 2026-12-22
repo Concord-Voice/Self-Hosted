@@ -995,7 +995,9 @@ func (h *Handler) emailOrSmsOrPhoneOnTx(ctx context.Context, tx *sql.Tx, userID 
 // the 409 and returns true (the caller returns; the deferred rollback undoes
 // the delete). An account reaching that state would be asked for an email/SMS
 // code at login while its step-up (policy P1) had no MFA leg at all. A read
-// failure is a 500 with failBody, and also returns true.
+// failure is a 500 with failBody, and also returns true. While email and phone
+// are paired, it also writes a 409 if every remaining inline factor is reserved
+// for recovery.
 func (h *Handler) refuseLastInlineFactorTx(c *gin.Context, tx *sql.Tx, userID string, es emailSmsState, failBody string) bool {
 	ctx := c.Request.Context()
 	remaining, err := stepup.InlineMFAMethods(ctx, tx, userID)
