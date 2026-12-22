@@ -303,6 +303,8 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: "tomli" # ~=2.4.0
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # semgrep pins the 1.x packages ~=1.45.2. sdk 1.45.2 and the 0.x packages pin
+      # 0.66b2 siblings exactly, so 0.67 cannot install beside them and is held too.
       - dependency-name: "opentelemetry-*" # ~=1.45.2 / ~=0.66b2
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
