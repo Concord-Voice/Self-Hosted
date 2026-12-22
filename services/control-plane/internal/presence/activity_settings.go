@@ -420,8 +420,8 @@ func changedPrivateSettingsRecipients(
 //
 // The lifecycle must name the stored badge's own channel or call, both before
 // and after the audience is read, so a concurrent move to another scope cannot
-// supply the wrong audience. Every other failure returns cause unchanged and
-// the caller still fails closed.
+// supply the wrong audience. Every other failure returns cause and the
+// caller still fails closed.
 func supersededGenerationRecipients(
 	ctx context.Context,
 	store *ActivityStore,
@@ -1257,6 +1257,7 @@ func (s *ActivityService) suppressHiddenSenderActivityAlreadyGated(
 		return nil
 	}
 
+	defer s.clearBadgeHolders(userID, CategoryServerVoice, CategoryPrivateCall)
 	// Resolve the audience BEFORE deleting: the resolver reconstructs each
 	// category's scope from the stored generation, so deleting first would erase
 	// the evidence it needs.
@@ -1312,7 +1313,9 @@ func (s *ActivityService) suppressHiddenSenderActivityAlreadyGated(
 	}
 
 	if !deletedAny {
-		// Nothing was stored, so there is no badge to retract. The sibling
+		// Nothing was stored, so there is no audience to name. A reconnect may
+		// have deleted the row first, so the deferred holder clear above still
+		// retracts any badge a local connection holds. The sibling
 		// suppressHiddenSenderGeneration in activity_service.go already draws
 		// exactly this distinction via CompareAndDelete's `deleted`; the #2444
 		// fix was applied to one twin and not the other.

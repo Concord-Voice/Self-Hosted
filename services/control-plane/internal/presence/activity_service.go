@@ -34,6 +34,25 @@ type clearThenDisconnectDeliverer interface {
 	DeliverRichPresenceClearsThenDisconnect(context.Context, []DeliveryPlan, map[uuid.UUID]bool) error
 }
 
+// badgeHolderClearer is the hub's record of which connections were given a
+// badge. It reaches viewers the database no longer names, and badges whose
+// stored row is already gone.
+type badgeHolderClearer interface {
+	ClearSenderActiveCategory(uuid.UUID, Category)
+}
+
+// clearBadgeHolders clears a hidden sender's badge from every local connection
+// that still holds it. Call it under the sender gate, after the named clears.
+func (s *ActivityService) clearBadgeHolders(senderID uuid.UUID, categories ...Category) {
+	holders, ok := s.delivery.(badgeHolderClearer)
+	if !ok {
+		return
+	}
+	for _, category := range categories {
+		holders.ClearSenderActiveCategory(senderID, category)
+	}
+}
+
 type activityBuilder interface {
 	Build(context.Context, uuid.UUID, Scope) (BuiltActivity, error)
 }
@@ -161,7 +180,8 @@ func NewActivityService(
 	}
 	// Hidden-sender cleanup can encounter an absent sibling category while the
 	// other category has a stored, published generation. Absence is authoritative
-	// for that sibling only; unreadable or stale stored evidence still fails closed.
+	// for that sibling only. A badge overtaken in its own channel or call is still
+	// named; unreadable or otherwise stale stored evidence fails closed.
 	service.hiddenSettingsRecipients = func(
 		ctx context.Context,
 		userID uuid.UUID,
@@ -985,6 +1005,7 @@ func (s *ActivityService) suppressHiddenSenderGenerationWithRecipients(
 	resolveErr error,
 	writerOrdered bool,
 ) error {
+	defer s.clearBadgeHolders(senderID, category)
 	// Resolve the audience BEFORE deleting, mirroring the edge arm's ordering.
 	//
 	// The resolver reconstructs each category's scope from the STORED generation

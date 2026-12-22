@@ -39,10 +39,17 @@ func (p *hideablePresence) RichPresenceEmissionState(ctx context.Context, userID
 	return p.RichPresenceEmissionPermitted(ctx, userID), nil
 }
 
-// recordingDelivery records who is told what, and never closes a socket.
+type heldBadge struct {
+	viewerID, senderID uuid.UUID
+	category           presence.Category
+}
+
+// recordingDelivery records who is told what and which badges each viewer still
+// shows, and never closes a socket.
 type recordingDelivery struct {
 	mu            sync.Mutex
 	plans         []presence.DeliveryPlan
+	held          map[heldBadge]bool
 	disconnectAll int
 }
 
@@ -50,7 +57,30 @@ func (d *recordingDelivery) DeliverRichPresence(_ context.Context, plan presence
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.plans = append(d.plans, plan)
+	for viewerID := range plan.ClearRecipients {
+		delete(d.held, heldBadge{viewerID, plan.SenderID, plan.Category})
+	}
+	for viewerID := range plan.UpdateRecipients {
+		d.held[heldBadge{viewerID, plan.SenderID, plan.Category}] = true
+	}
 	return nil
+}
+
+// ClearSenderActiveCategory mirrors the hub, which clears whoever holds the badge.
+func (d *recordingDelivery) ClearSenderActiveCategory(senderID uuid.UUID, category presence.Category) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for badge := range d.held {
+		if badge.senderID == senderID && badge.category == category {
+			delete(d.held, badge)
+		}
+	}
+}
+
+func (d *recordingDelivery) shows(viewer, sender testhelpers.TestUser, category presence.Category) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.held[heldBadge{uuid.MustParse(viewer.ID), uuid.MustParse(sender.ID), category}]
 }
 
 func (d *recordingDelivery) DisconnectRichPresenceClients(context.Context, map[uuid.UUID]bool) error {
@@ -95,9 +125,16 @@ type suppressionRaceFixture struct {
 }
 
 func newSuppressionRaceFixture(ts *testhelpers.TestServer) *suppressionRaceFixture {
+	delivery := &recordingDelivery{held: map[heldBadge]bool{}}
+	f := newSuppressionRaceFixtureOn(ts, delivery)
+	f.delivery = delivery
+	f.sub.SetDisconnectAllRichPresenceClientsHookForTest(func() { f.replicaDisconnects++ })
+	return f
+}
+
+func newSuppressionRaceFixtureOn(ts *testhelpers.TestServer, delivery presence.Delivery) *suppressionRaceFixture {
 	f := &suppressionRaceFixture{
-		delivery: &recordingDelivery{},
-		gate:     &hideablePresence{hidden: map[uuid.UUID]bool{}},
+		gate: &hideablePresence{hidden: map[uuid.UUID]bool{}},
 	}
 	log := logger.New("test")
 	resolver := rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), log)
@@ -105,11 +142,51 @@ func newSuppressionRaceFixture(ts *testhelpers.TestServer) *suppressionRaceFixtu
 	f.activity = presence.NewActivityService(
 		ts.PresenceHistory,
 		presence.NewActivityBuilder(ts.DB, testCallLeaseVerifier{redis: ts.Redis}, store),
-		store, ts.DB, resolver, f.delivery, f.gate,
+		store, ts.DB, resolver, delivery, f.gate,
 	)
 	f.sub = voice.NewNATSSubscriber(ts.DB, log, ts.Hub, nil, ts.Redis, resolver, f.activity)
-	f.sub.SetDisconnectAllRichPresenceClientsHookForTest(func() { f.replicaDisconnects++ })
 	return f
+}
+
+func (f *suppressionRaceFixture) suppress(t *testing.T, user testhelpers.TestUser) {
+	t.Helper()
+	require.NoError(t, f.activity.SuppressHiddenSenderActivityAlreadyGated(
+		context.Background(), uuid.MustParse(user.ID)))
+}
+
+// startRaceCall starts a group call for members, who share their calls with
+// friends, and returns a function that joins one of them.
+func startRaceCall(
+	t *testing.T, ts *testhelpers.TestServer, sub *voice.NATSSubscriber, members ...testhelpers.TestUser,
+) func(user testhelpers.TestUser, second int) {
+	t.Helper()
+	ids := make([]string, 0, len(members))
+	for _, member := range members {
+		ids = append(ids, member.ID)
+		_, err := ts.DB.Exec(`
+			INSERT INTO user_presence_settings
+				(user_id, master_enabled, private_call_tier, private_call_show_details)
+			VALUES ($1, TRUE, $2, TRUE)
+		`, member.ID, presence.TierFriends)
+		require.NoError(t, err)
+	}
+	conversation, callID := ts.CreateGroupDMConversation(t, ids...), uuid.New()
+	require.NoError(t, dm.RefreshDMVoiceCallLease(
+		context.Background(), ts.Redis,
+		dm.VoiceCallLease{
+			ConversationID: uuid.MustParse(conversation), CallID: callID,
+			CallerUserID: uuid.MustParse(members[0].ID),
+		},
+		dm.DMVoiceCallLeaseTTL, true,
+	))
+	start := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
+	return func(user testhelpers.TestUser, second int) {
+		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			"channelId": conversation, "callId": callID.String(),
+			"userId": user.ID, "username": user.Username,
+			"timestamp": start.Add(time.Duration(second) * time.Second).Format(time.RFC3339Nano),
+		}))
+	}
 }
 
 // One participant's reconnect advances the lifecycle of everyone in the call
@@ -249,4 +326,135 @@ func TestHiddenServerVoiceRejoinClearsOnlyItsViewers(t *testing.T) {
 	assert.Zero(t, f.replicaDisconnects)
 	assert.Equal(t, map[uuid.UUID]bool{uuid.MustParse(viewer.ID): true},
 		f.delivery.clearedFor(senderID, presence.CategoryServerVoice))
+}
+
+// A reconnect deletes a hidden peer's captured badge before that peer's queued
+// suppression runs, which then finds nothing stored. Everyone who holds the
+// badge must still lose it, including a friend outside the call.
+func TestQueuedSuppressionAfterReconnectClearsEveryBadgeHolder(t *testing.T) {
+	for _, bothHide := range []bool{false, true} {
+		name := "one peer hides"
+		if bothHide {
+			name = "two peers hide and one is suppressed inside the reconnect"
+		}
+		t.Run(name, func(t *testing.T) {
+			ts := testhelpers.SetupTestServer(t)
+			f := newSuppressionRaceFixture(ts)
+			reconnecting := ts.CreateTestUser(t, "rp_queued_reconnecting")
+			other := ts.CreateTestUser(t, "rp_queued_other")
+			hidden := ts.CreateTestUser(t, "rp_queued_hidden")
+			friend := ts.CreateTestUser(t, "rp_queued_friend")
+			testhelpers.AddFriendship(t, ts.DB, uuid.MustParse(hidden.ID), uuid.MustParse(friend.ID))
+			join := startRaceCall(t, ts, f.sub, reconnecting, other, hidden)
+			join(reconnecting, 0)
+			join(other, 1)
+			join(hidden, 2)
+			require.True(t, f.delivery.shows(friend, hidden, presence.CategoryPrivateCall))
+			require.True(t, f.delivery.shows(reconnecting, hidden, presence.CategoryPrivateCall))
+			f.sub.SetPrivateJoinHooksForTest(func(uuid.UUID, uuid.UUID) {
+				f.gate.set(uuid.MustParse(hidden.ID), true)
+				if bothHide {
+					f.gate.set(uuid.MustParse(other.ID), true)
+					f.suppress(t, other)
+				}
+			}, nil)
+
+			join(reconnecting, 3)
+			f.suppress(t, hidden)
+
+			assert.Zero(t, f.delivery.disconnectAll)
+			assert.Zero(t, f.replicaDisconnects)
+			assert.False(t, f.delivery.shows(friend, hidden, presence.CategoryPrivateCall))
+			assert.False(t, f.delivery.shows(reconnecting, hidden, presence.CategoryPrivateCall))
+		})
+	}
+}
+
+// The same case through the real hub: the friend's socket gets a clear and stays open.
+func TestQueuedSuppressionAfterReconnectClearsTheFriendsSocket(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newSuppressionRaceFixtureOn(ts, ts.Hub)
+	reconnecting := ts.CreateTestUser(t, "rp_wire_reconnecting")
+	hidden := ts.CreateTestUser(t, "rp_wire_hidden")
+	friend := ts.CreateTestUser(t, "rp_wire_friend")
+	testhelpers.AddFriendship(t, ts.DB, uuid.MustParse(hidden.ID), uuid.MustParse(friend.ID))
+	conn := connectVoiceWireClient(t, ts, friend)
+	synchronizeVoiceWireClient(t, conn)
+	join := startRaceCall(t, ts, f.sub, reconnecting, hidden)
+	join(reconnecting, 0)
+	join(hidden, 1)
+	waitForPrivateVoiceWireSender(t, conn, "rich_presence_update", hidden.ID)
+	f.sub.SetPrivateJoinHooksForTest(func(uuid.UUID, uuid.UUID) {
+		f.gate.set(uuid.MustParse(hidden.ID), true)
+	}, nil)
+
+	join(reconnecting, 2)
+	f.suppress(t, hidden)
+
+	waitForPrivateVoiceWireSender(t, conn, "rich_presence_clear", hidden.ID)
+	synchronizeVoiceWireClient(t, conn)
+}
+
+// A viewer who lost access after receiving the badge is no longer in the
+// audience the database names, but still shows the badge.
+func TestHiddenSenderSuppressionClearsViewersWhoLostAccess(t *testing.T) {
+	t.Run("friend of a friend, overtaken private call", func(t *testing.T) {
+		ts := testhelpers.SetupTestServer(t)
+		f := newSuppressionRaceFixture(ts)
+		reconnecting := ts.CreateTestUser(t, "rp_lost_reconnecting")
+		sender := ts.CreateTestUser(t, "rp_lost_sender")
+		link := ts.CreateTestUser(t, "rp_lost_link")
+		viewer := ts.CreateTestUser(t, "rp_lost_viewer")
+		senderID := uuid.MustParse(sender.ID)
+		testhelpers.AddFriendship(t, ts.DB, senderID, uuid.MustParse(link.ID))
+		testhelpers.AddFriendship(t, ts.DB, uuid.MustParse(link.ID), uuid.MustParse(viewer.ID))
+		join := startRaceCall(t, ts, f.sub, reconnecting, sender)
+		join(reconnecting, 0)
+		join(sender, 1)
+		require.True(t, f.delivery.shows(viewer, sender, presence.CategoryPrivateCall))
+		testhelpers.SetFriendsOfFriends(t, ts.DB, senderID, false)
+		var once sync.Once
+		f.sub.SetVoiceLifecycleClaimedHookForTest(func(presence.Category, uuid.UUID, time.Time) {
+			once.Do(func() {
+				f.gate.set(senderID, true)
+				f.suppress(t, sender)
+			})
+		})
+
+		join(reconnecting, 2)
+
+		assert.Zero(t, f.delivery.disconnectAll)
+		assert.False(t, f.delivery.shows(viewer, sender, presence.CategoryPrivateCall))
+	})
+	t.Run("member of a channel that became NSFW, server voice", func(t *testing.T) {
+		ts := testhelpers.SetupTestServer(t)
+		f := newSuppressionRaceFixture(ts)
+		sender := ts.CreateTestUser(t, "rp_nsfw_sender")
+		viewer := ts.CreateTestUser(t, "rp_nsfw_viewer")
+		serverID := ts.CreateTestServer(t, sender.ID, "Race")
+		ts.AddMemberToServer(t, serverID, viewer.ID, "member")
+		channelID := ts.CreateVoiceChannel(t, serverID, "voice")
+		_, err := ts.DB.Exec(`
+			INSERT INTO user_presence_settings (user_id, master_enabled, server_voice_tier)
+			VALUES ($1, TRUE, $2)
+		`, sender.ID, presence.TierServers)
+		require.NoError(t, err)
+		start := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
+		join := func(second int) {
+			f.sub.HandleJoined(mustJSON(t, map[string]interface{}{
+				"channelId": channelID, "userId": sender.ID, "username": sender.Username,
+				"timestamp": start.Add(time.Duration(second) * time.Second).Format(time.RFC3339Nano),
+			}))
+		}
+		join(0)
+		require.True(t, f.delivery.shows(viewer, sender, presence.CategoryServerVoice))
+		_, err = ts.DB.Exec(`UPDATE channels SET is_nsfw = TRUE WHERE id = $1`, channelID)
+		require.NoError(t, err)
+		f.gate.set(uuid.MustParse(sender.ID), true)
+
+		join(1)
+
+		assert.Zero(t, f.delivery.disconnectAll)
+		assert.False(t, f.delivery.shows(viewer, sender, presence.CategoryServerVoice))
+	})
 }

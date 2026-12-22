@@ -3671,9 +3671,9 @@ func (s *NATSSubscriber) deleteCapturedPrivateActivityGenerations(
 			)
 		case !currentFound:
 			// Something else retired it after the capture, most often the
-			// suppression of a peer who just went offline or invisible. Whoever
-			// deletes a generation clears its viewers, and every caller here
-			// republishes the visible participants next, so nothing is owed.
+			// suppression of a peer who just went offline or invisible, which
+			// clears that peer's viewers itself. Every caller here republishes
+			// the visible participants next, so this is not a failure.
 		case current.SourceVersion <= generation.SourceVersion:
 			deleteErr = errors.Join(
 				deleteErr,
