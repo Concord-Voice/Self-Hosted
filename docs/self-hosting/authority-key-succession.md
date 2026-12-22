@@ -139,6 +139,8 @@ The anchors file does not change. It always holds generation 0 (its `root_gen` s
    concord-selfhost authority renew
    ```
 
+   A control plane that runs the authority client switches to the new CAK by itself, within about two minutes of the authority's restart, and logs `account authority delegation adopted` with the new delegation's serial. A line for the old serial is also logged at startup, so check the serial. Do not run `end-drain` before that line appears: until then the control plane still signs under the old CAK, and the authority accepts it only while the drain lasts. If the control plane reads a copy of the trust file rather than the realm's `public/trust`, it signs nothing until that copy is updated, so do step 7 for that copy first.
+
 7. Ship the updated trust file (`public/trust`) to every place that holds a copy.
 
 ## Renew after a succession
