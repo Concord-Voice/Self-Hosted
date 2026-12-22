@@ -46,12 +46,14 @@ func point(t *testing.T, k *ecdsa.PrivateKey) []byte {
 }
 
 // node is one authority node under test: a TLS server on tlspin's server
-// config, counting the requests and the connections it saw.
+// config, counting the requests, the connections it saw and the ones that
+// closed.
 type node struct {
-	srv   *httptest.Server
-	key   *ecdsa.PrivateKey
-	hits  atomic.Int64
-	conns atomic.Int64
+	srv    *httptest.Server
+	key    *ecdsa.PrivateKey
+	hits   atomic.Int64
+	conns  atomic.Int64
+	closed atomic.Int64
 }
 
 func newNode(t *testing.T, h http.HandlerFunc) *node {
@@ -64,8 +66,11 @@ func newNode(t *testing.T, h http.HandlerFunc) *node {
 		h(w, r)
 	}))
 	n.srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
-		if s == http.StateNew {
+		switch s {
+		case http.StateNew:
 			n.conns.Add(1)
+		case http.StateClosed:
+			n.closed.Add(1)
 		}
 	}
 	n.srv.TLS = tlspin.ServerConfig(cert)
@@ -166,6 +171,19 @@ func TestAnUnpinnedNodeIsRefused(t *testing.T) {
 	assert.ErrorAs(t, err, &verify)
 	assert.Zero(t, n.hits.Load())
 	assert.NotContains(t, err.Error(), strings.TrimPrefix(n.srv.URL, "https://"), "the error names the node's position, not its address")
+}
+
+// A walk that ends at a node it cannot reach still says that an earlier node
+// failed its certificate check, so the poll re-pins and reads again.
+func TestTheWalkKeepsACertificateFailure(t *testing.T) {
+	n := newNode(t, answer(http.StatusOK, okBody))
+	c, err := New([]string{n.srv.URL, deadURL(t)}, p384(t), [][]byte{point(t, p384(t))})
+	require.NoError(t, err)
+	// Mutation: keep only the last node's error.
+	_, err = c.Signer(ctx(t))
+	require.ErrorIs(t, err, ErrNoAuthority)
+	assert.ErrorIs(t, err, ErrCertificate, "the first node failed its certificate check")
+	assert.Zero(t, n.hits.Load())
 }
 
 func TestTheWalkMovesPastNotLeaderAndCachesTheLeader(t *testing.T) {
@@ -546,7 +564,7 @@ func TestACancelAfterAFullAnswerKeepsTheAnswer(t *testing.T) {
 	c := newClient(t, []string{"https://authority.invalid"})
 	callCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	c.main.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	c.gen.Load().main.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		cancel() // the caller gives up after the node has answered
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(okBody)), Request: r}, nil
 	})
