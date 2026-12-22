@@ -241,7 +241,7 @@ func TestPollRepinsAndRetriesOnCertificateFailure(t *testing.T) {
 		assert.ElementsMatch(t, next.D.AuthorityTLSKeys, rig.src.repins[0])
 		assert.Equal(t, []string{"repinned 2", "adopted " + gs(next)}, rig.hooks.lines(),
 			"the retry answered, so no signer failure is reported")
-		assert.ElementsMatch(t, next.D.AuthorityTLSKeys, rig.l.AuthorityPoints())
+		assert.ElementsMatch(t, next.D.AuthorityTLSKeys, pinned(rig.l))
 		rig.signsUnder(next)
 	})
 	t.Run("control: another failure re-pins but does not read again", func(t *testing.T) {
@@ -250,7 +250,7 @@ func TestPollRepinsAndRetriesOnCertificateFailure(t *testing.T) {
 		rig.tick()
 		assert.Equal(t, []string{"signer", "cak", "repin", "close"}, rig.takeCalls())
 		assert.Equal(t, []string{"failure " + classPollSigner, "repinned 2"}, rig.hooks.lines())
-		assert.ElementsMatch(t, next.D.AuthorityTLSKeys, rig.l.AuthorityPoints(), "the points follow the file")
+		assert.ElementsMatch(t, next.D.AuthorityTLSKeys, pinned(rig.l), "the points follow the file")
 	})
 	t.Run("control: unchanged points are not re-pinned", func(t *testing.T) {
 		r := newRealm(t)
@@ -266,11 +266,11 @@ func TestPollRepinsAndRetriesOnCertificateFailure(t *testing.T) {
 		rig, next := rotated(t)
 		rig.src.repinErr = errors.New("bad points")
 		rig.answer(signerAnswer{err: certFailure()})
-		before := rig.l.AuthorityPoints()
+		before := pinned(rig.l)
 		rig.tick()
 		assert.Equal(t, []string{"signer", "cak", "repin", "close"}, rig.takeCalls())
 		assert.Equal(t, []string{"failure " + classPollRepin, "failure " + classPollSigner}, rig.hooks.lines())
-		assert.Equal(t, before, rig.l.AuthorityPoints(), "the view keeps the points the client still pins")
+		assert.Equal(t, before, pinned(rig.l), "the view keeps the points the client still pins")
 
 		// The authority now answers on the old points and runs N+1. Mutation:
 		// drop the trust read when Repin fails.
@@ -280,7 +280,7 @@ func TestPollRepinsAndRetriesOnCertificateFailure(t *testing.T) {
 		assert.Equal(t, []string{"failure " + classPollRepin, "failure " + classPollSigner,
 			"failure " + classPollRepin, "adopted " + gs(next)}, rig.hooks.lines(), "N+1 was accepted although Repin failed")
 		rig.signsUnder(next)
-		assert.Equal(t, before, rig.l.AuthorityPoints())
+		assert.Equal(t, before, pinned(rig.l))
 	})
 	t.Run("a refused repin still reports a refusal", func(t *testing.T) {
 		r := newRealm(t)
@@ -434,7 +434,11 @@ func TestRefusedReportedOncePerCause(t *testing.T) {
 
 func TestPollSeesAnInstallWellInsideTheDrain(t *testing.T) {
 	assert.Equal(t, uint64(660_000), store.DrainGraceMs, "the authority's drain")
-	const worst = pollMax + signerTimeout
+	// A poll waits at most pollMax, reads the signer twice when a re-pin
+	// follows a certificate failure, and waits confirmDelay once before it
+	// refuses an unlisted CAK. Mutation: count one signer read.
+	const worst = pollMax + 2*signerTimeout + confirmDelay
+	assert.Equal(t, 101*time.Second, worst, "the poll's worst case")
 	assert.LessOrEqual(t, worst, time.Duration(store.DrainGraceMs/5)*time.Millisecond,
 		"a renew's install is seen within a fifth of the drain")
 }
@@ -473,7 +477,6 @@ func TestPollReportsEachSignal(t *testing.T) {
 		require.ErrorAs(t, rig.hooks.errs[0], &me)
 		assert.Equal(t, "realm", me.Field)
 		assert.Contains(t, me.Error(), "realm")
-		require.ErrorIs(t, me, ErrSignerMismatch)
 	})
 	t.Run("a halted trust", func(t *testing.T) {
 		r := newRealm(t, func(d *ac.Delegation) { d.CutoverAtMs = 2_000 })
@@ -669,7 +672,7 @@ func TestPollRefusesARollback(t *testing.T) {
 		var te *TrustError
 		require.ErrorAs(t, rig.hooks.errs[0], &te)
 		assert.Equal(t, TrustRollback, te.Kind)
-		assert.Equal(t, [][]byte{k2}, rig.l.AuthorityPoints())
+		assert.Equal(t, [][]byte{k2}, pinned(rig.l))
 		rig.signsUnder(n2)
 
 		rig.tick()
@@ -685,7 +688,7 @@ func TestPollRefusesARollback(t *testing.T) {
 		rig.takeCalls()
 		rig.tick()
 		assert.Equal(t, []string{"signer", "close"}, rig.takeCalls(), "the read after the rollback compares with N+2's")
-		assert.Equal(t, [][]byte{k2}, rig.l.AuthorityPoints())
+		assert.Equal(t, [][]byte{k2}, pinned(rig.l))
 		rig.signsUnder(n2)
 	})
 }

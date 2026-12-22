@@ -173,6 +173,19 @@ func TestAnUnpinnedNodeIsRefused(t *testing.T) {
 	assert.NotContains(t, err.Error(), strings.TrimPrefix(n.srv.URL, "https://"), "the error names the node's position, not its address")
 }
 
+// A walk that ends at a node it cannot reach still says that an earlier node
+// failed its certificate check, so the poll re-pins and reads again.
+func TestTheWalkKeepsACertificateFailure(t *testing.T) {
+	n := newNode(t, answer(http.StatusOK, okBody))
+	c, err := New([]string{n.srv.URL, deadURL(t)}, p384(t), [][]byte{point(t, p384(t))})
+	require.NoError(t, err)
+	// Mutation: keep only the last node's error.
+	_, err = c.Signer(ctx(t))
+	require.ErrorIs(t, err, ErrNoAuthority)
+	assert.ErrorIs(t, err, ErrCertificate, "the first node failed its certificate check")
+	assert.Zero(t, n.hits.Load())
+}
+
 func TestTheWalkMovesPastNotLeaderAndCachesTheLeader(t *testing.T) {
 	standby := newNode(t, answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorNotLeader)))
 	leader := newNode(t, answer(http.StatusOK, okBody))

@@ -385,6 +385,10 @@ func (c *Client) walk(ctx context.Context, l *lane, limit int, newReq func(base 
 	hc := c.gen.Load().client(l.id)
 	start := int(c.leader.Load())
 	var last error
+	// certFailed is a node that failed its certificate check. The final
+	// error says so even when a later node failed another way, so a caller
+	// can tell that its points may be out of date.
+	certFailed := false
 	for i := range c.urls {
 		idx = (start + i) % len(c.urls)
 		status, body, err = l.once(ctx, hc, newReq, c.urls[idx], limit)
@@ -397,11 +401,15 @@ func (c *Client) walk(ctx context.Context, l *lane, limit int, newReq func(base 
 			return 0, 0, nil, fmt.Errorf("authority URL %d: %w", idx+1, err)
 		case err != nil:
 			last = fmt.Errorf("authority URL %d: %w", idx+1, err)
+			certFailed = certFailed || errors.Is(err, ErrCertificate)
 		case notLeader(status, body):
 			last = fmt.Errorf("authority URL %d: %w", idx+1, ErrNotLeader)
 		default:
 			return idx, status, body, nil
 		}
+	}
+	if certFailed && !errors.Is(last, ErrCertificate) {
+		return 0, 0, nil, fmt.Errorf("%w: %w: %w", ErrNoAuthority, ErrCertificate, last)
 	}
 	return 0, 0, nil, fmt.Errorf("%w: %w", ErrNoAuthority, last)
 }

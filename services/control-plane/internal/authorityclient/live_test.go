@@ -1,8 +1,11 @@
 package authorityclient
 
 import (
+	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -270,15 +273,88 @@ func TestSigningIssuesOnlyFromLive(t *testing.T) {
 	assert.False(t, ok, "an issued Config past not_after does not sign")
 }
 
+// An issued Config and a trust read's candidate are not loaded, so NewLive
+// refuses both, and an issued Config carries no Trust.
 func TestNewLiveRefusesAnUnloadedConfig(t *testing.T) {
 	f := newFixture(t)
 	built := *f.cfgN
 	built.loaded = false
-	for name, cfg := range map[string]*Config{"nil": nil, "not loaded": &built} {
+	h := f.harness(t, f.cfgN)
+	h.apply(nil, f.seen(f.n))
+	issued, err := h.l.Signing(h.now)
+	require.NoError(t, err)
+	assert.Nil(t, issued.Trust, "an issued Config carries no Trust")
+	cand := f.acceptedRead(t, f.n1, authoritytest.Point(f.cak1)).candidate
+	// Mutation: let issue and forDelegation keep loaded.
+	for name, cfg := range map[string]*Config{"nil": nil, "not loaded": &built, "issued": issued, "a candidate": cand} {
 		l, err := NewLive(cfg)
 		assert.Nil(t, l, name)
 		require.Error(t, err, name)
 	}
+}
+
+// An issued Config signs only while the Live still signs under its
+// delegation. A fence that closes after Signing, such as while TxSign runs
+// its database steps, or a switch to another delegation, stops it at the key
+// step.
+func TestSigningCAKFollowsTheLive(t *testing.T) {
+	f := newFixture(t)
+	capN, capN1 := authoritytest.Point(f.r.CAK), authoritytest.Point(f.cak1)
+	t.Run("the fence closes", func(t *testing.T) {
+		h := f.harness(t, f.cfgN)
+		h.apply(nil, f.seen(f.n))
+		cfg, err := h.l.Signing(h.now)
+		require.NoError(t, err)
+		got, ok := cfg.SigningCAK()
+		require.True(t, ok, "control: the key step signs while the fence is open")
+		assert.Equal(t, capN, got)
+		// Mutation: skip the reload.
+		h.apply(nil, f.seen(f.n1))
+		h.fenced(FenceAhead)
+		got, ok = cfg.SigningCAK()
+		assert.False(t, ok, "the fence closed between Signing and the key step")
+		assert.Nil(t, got)
+	})
+	t.Run("signing moves to another delegation", func(t *testing.T) {
+		h := f.harness(t, f.cfgN)
+		h.apply(f.acceptedRead(t, f.n1, capN1), f.seen(f.n))
+		cfg, err := h.l.Signing(h.now)
+		require.NoError(t, err)
+		h.apply(nil, f.seen(f.n1))
+		h.open(capN1)
+		_, ok := cfg.SigningCAK()
+		assert.False(t, ok, "the Config was issued under N, and signing is open under N+1")
+	})
+}
+
+// A delegation that does not copy is an internal error, not a fence.
+func TestSigningRefusesADelegationThatDoesNotCopy(t *testing.T) {
+	f := newFixture(t)
+	cfg := *f.cfgN
+	cfg.Delegation.CAKPublicKeys = nil // a delegation lists at least one CAK, so it does not encode
+	h := f.harness(t, &cfg)
+	h.apply(nil, f.seen(f.n))
+	// Mutation: return FenceMismatch.
+	got, err := h.l.Signing(h.now)
+	assert.Nil(t, got)
+	require.ErrorIs(t, err, errIssue)
+	assert.NotErrorIs(t, err, ErrSigningFenced)
+}
+
+// A second Poll on the same Live panics: two polls would each keep their own
+// trust history and refusals.
+func TestPollRunsOnce(t *testing.T) {
+	f := newFixture(t)
+	l, err := NewLive(f.cfgN)
+	require.NoError(t, err)
+	c, err := f.cfgN.NewClient()
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	hooks := (&recorder{}).hooks()
+	assert.NotPanics(t, func() { l.Poll(ctx, c, hooks) }, "control: the first Poll runs and ends with ctx")
+	// Mutation: drop the once guard.
+	assert.Panics(t, func() { l.Poll(ctx, c, hooks) })
 }
 
 func TestApplyReportsEachTransitionOnce(t *testing.T) {
@@ -301,7 +377,7 @@ func TestApplyReportsEachTransitionOnce(t *testing.T) {
 	tr = h2.apply(f2.acceptedRead(t, next, authoritytest.Point(f2.cak1)), nil)
 	assert.True(t, tr.repinned)
 	assert.Equal(t, 2, tr.points)
-	assert.Equal(t, next.D.AuthorityTLSKeys, h2.l.AuthorityPoints())
+	assert.ElementsMatch(t, next.D.AuthorityTLSKeys, pinned(h2.l))
 
 	tr = h.apply(f.refusedRead(f.n1, RefusalCPTLSUnpinned), f.seen(f.n))
 	assert.Equal(t, RefusalCPTLSUnpinned, tr.refused)
@@ -333,13 +409,32 @@ func TestApplyReportsEachTransitionOnce(t *testing.T) {
 	assert.False(t, h.apply(&trustRead{halted: true}, nil).halted, "the halt is reported once")
 }
 
-func TestAuthorityPointsIsACopy(t *testing.T) {
+// pinned is a copy of the TLS points the Live's snapshot pins.
+func pinned(l *Live) [][]byte { return clonePoints(l.snap.Load().points) }
+
+// The snapshot keeps the TLS points as a sorted set: the same points in
+// another order, or listed twice, are no change and no re-pin.
+func TestTheSnapshotKeepsAPointSet(t *testing.T) {
 	f := newFixture(t)
+	succ := authoritytest.Point(newKey(t))
+	next := f.r.NextDelegation(t, func(d *ac.Delegation) { d.AuthorityTLSKeys = append(d.AuthorityTLSKeys, succ) })
 	h := f.harness(t, f.cfgN)
-	pts := h.l.AuthorityPoints()
-	require.Equal(t, [][]byte{authoritytest.Point(f.r.TLSKey)}, pts)
-	pts[0][1] ^= 0xff
-	assert.Equal(t, [][]byte{authoritytest.Point(f.r.TLSKey)}, h.l.AuthorityPoints())
+	r := f.acceptedRead(t, next, authoritytest.Point(f.cak1))
+	tr := h.apply(r, f.seen(f.n))
+	require.True(t, tr.repinned)
+	assert.Equal(t, 2, tr.points)
+	want := pinned(h.l)
+	assert.ElementsMatch(t, next.D.AuthorityTLSKeys, want)
+	assert.True(t, slices.IsSortedFunc(want, bytes.Compare), "the points are sorted")
+
+	reordered := *r
+	reordered.points = [][]byte{r.points[1], r.points[0], r.points[1]}
+	before := h.l.snap.Load()
+	// Mutation: store the read's points as listed.
+	tr = h.apply(&reordered, f.seen(f.n))
+	assert.False(t, tr.repinned, "a reorder is no change")
+	assert.Same(t, before, h.l.snap.Load(), "an unchanged view is not published")
+	assert.Equal(t, want, pinned(h.l))
 }
 
 func TestNudgeNeverBlocks(t *testing.T) {

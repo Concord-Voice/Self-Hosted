@@ -67,6 +67,8 @@ type Live struct {
 	// suspect is set by Nudge: the next trust read reads the CAK again even
 	// when the trust file is unchanged.
 	suspect atomic.Bool
+	// polled is set by the first Poll; a second one panics.
+	polled atomic.Bool
 }
 
 // ref names a delegation by (product_root_gen, serial).
@@ -78,7 +80,7 @@ func (a ref) less(b ref) bool { return a.gen < b.gen || (a.gen == b.gen && a.ser
 
 // snapshot is one published view. It is never changed once stored.
 type snapshot struct {
-	points   [][]byte
+	points   [][]byte  // a pointSet, so a reorder is no change
 	accepted []*Config // at most two: the one signed under, and the newest read
 	refused  *ref      // the newest delegation the trust file held and the client refused
 	obs      *Observation
@@ -109,23 +111,30 @@ type transition struct {
 	unreadable bool
 }
 
-// NewLive starts the view from cfg, which LoadConfig must have returned. Its
-// delegation is the first accepted one, but signing stays closed (boot) until
-// the poll applies the first observation.
+// NewLive starts the view from cfg, which LoadConfig must have returned: a
+// Config that Live.Signing issued, or one a trust read built, is not loaded
+// and is refused. Its delegation is the first accepted one, but signing stays
+// closed (boot) until the poll applies the first observation.
 func NewLive(cfg *Config) (*Live, error) {
 	if cfg == nil || !cfg.loaded {
 		return nil, errors.New("authorityclient: NewLive takes only a Config that LoadConfig returned")
 	}
 	l := &Live{cfg: cfg, nudge: make(chan struct{}, 1), now: time.Now}
-	s := &snapshot{points: clonePoints(cfg.authorityPoints), accepted: []*Config{cfg}}
+	s := &snapshot{points: pointSet(cfg.authorityPoints), accepted: []*Config{cfg}}
 	s.view(cfg.RealmID, l.now())
 	l.snap.Store(s)
 	return l, nil
 }
 
+// errIssue is a Signing whose delegation could not be copied for the Config
+// it issues. It is not a fence: nothing the authority or the trust file did
+// causes it.
+var errIssue = errors.New("authorityclient: the delegation signed under could not be copied")
+
 // Signing returns the Config to sign one request under, or a *FencedError.
 // It checks the delegation's window at now and at assertedAt, the time the
-// request asserts. Ask it for each request and never keep the answer.
+// request asserts. Ask it for each request and never keep the answer. A
+// delegation that cannot be copied is an internal error, not a fence.
 func (l *Live) Signing(assertedAt time.Time) (*Config, error) {
 	s := l.snap.Load()
 	if s.fence != "" {
@@ -135,11 +144,8 @@ func (l *Live) Signing(assertedAt time.Time) (*Config, error) {
 	if !validAt(d, l.now()) || !validAt(d, assertedAt) {
 		return nil, &FencedError{Reason: FenceExpired}
 	}
-	return s.match.issue(l.now)
+	return s.match.issue(l)
 }
-
-// AuthorityPoints is a copy of the TLS points the client pins now.
-func (l *Live) AuthorityPoints() [][]byte { return clonePoints(l.snap.Load().points) }
 
 // Nudge asks the poll to run as soon as its gap allows, and to read the CAK
 // again on that poll even when the trust file is unchanged. It never blocks,
@@ -153,29 +159,35 @@ func (l *Live) Nudge() {
 }
 
 // SigningCAK returns a copy of the public point of the CAK to sign with, and
-// true, only for a Config that Live.Signing returned and whose delegation's
-// not_after_ms is still ahead. Any other Config returns nil and false.
+// true, only for a Config that Live.Signing returned, whose delegation's
+// not_after_ms is still ahead, and while that Live still signs under the
+// same (gen, serial): it loads the Live's snapshot again, so a fence that
+// closed after Signing, such as while TxSign ran its database steps, stops
+// the signature here. Any other Config returns nil and false.
 func (c *Config) SigningCAK() ([]byte, bool) {
-	if c == nil || !c.issued || len(c.cakPoint) == 0 || c.clock == nil {
+	if c == nil || !c.issued || len(c.cakPoint) == 0 || c.live == nil {
 		return nil, false
 	}
-	if ms := c.clock().UnixMilli(); ms < 0 || uint64(ms) >= c.notAfterMs {
+	if ms := c.live.now().UnixMilli(); ms < 0 || uint64(ms) >= c.notAfterMs {
+		return nil, false
+	}
+	// An open fence always has a match.
+	if s := c.live.snap.Load(); s.fence != "" || refOf(s.match.Delegation) != c.under {
 		return nil, false
 	}
 	return slices.Clone(c.cakPoint), true
 }
 
-// issue is a copy of c that signs: its own delegation and points, no TLS
-// key, and the Live's clock.
-func (c *Config) issue(now func() time.Time) (*Config, error) {
+// issue is a copy of c that signs under l: its own delegation and points, no
+// TLS key and no Trust, not loaded, and the (gen, serial) and not_after_ms
+// it was issued under.
+func (c *Config) issue(l *Live) (*Config, error) {
 	dc, err := cloneDelegation(c.Delegation)
 	if err != nil {
-		return nil, &FencedError{Reason: FenceMismatch}
+		return nil, errIssue
 	}
-	out := &Config{URLs: slices.Clone(c.URLs), RealmID: c.RealmID, Trust: c.Trust, Delegation: dc,
-		CredentialsDir: c.CredentialsDir, cakPoint: slices.Clone(c.cakPoint),
-		authorityPoints: clonePoints(c.authorityPoints), loaded: c.loaded,
-		issued: true, notAfterMs: dc.NotAfterMs, clock: now}
+	out := c.derive(dc, c.cakPoint)
+	out.issued, out.under, out.notAfterMs, out.live = true, refOf(dc), dc.NotAfterMs, l
 	return out, nil
 }
 
@@ -198,7 +210,7 @@ func (l *Live) apply(r *trustRead, o *Observation, unreadable bool) transition {
 		case r.halted:
 			s.halted, tr.halted = true, true
 		default:
-			s.points = clonePoints(r.points)
+			s.points = pointSet(r.points)
 			if r.candidate != nil {
 				s.view(l.cfg.RealmID, l.now())
 				s.accepted = admit(s.accepted, s.match, r.candidate)
@@ -250,6 +262,15 @@ func admit(accepted []*Config, match, cand *Config) []*Config {
 		return []*Config{cand}
 	}
 	return []*Config{keep, cand}
+}
+
+// pointSet is a sorted deep copy of points without duplicates, the form the
+// snapshot and a trust read keep the TLS points in, so the same points in
+// another order are no change.
+func pointSet(points [][]byte) [][]byte {
+	out := clonePoints(points)
+	slices.SortFunc(out, bytes.Compare)
+	return slices.CompactFunc(out, bytes.Equal)
 }
 
 // drop is accepted less the delegation k.

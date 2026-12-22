@@ -15,8 +15,11 @@ import (
 
 // The poll's cadence. One poll at start, then one every pollMin to pollMax,
 // drawn uniformly. A nudged poll starts no sooner than nudgeGap after the
-// previous one began. One signer read takes at most signerTimeout, so a
-// renew's install is seen within pollMax + signerTimeout.
+// previous one began. One signer read takes at most signerTimeout. A poll
+// reads the signer twice when a re-pin follows a certificate failure, and
+// waits confirmDelay once before it refuses an unlisted CAK, so a renew's
+// install is seen within pollMax + 2*signerTimeout + confirmDelay, about
+// 101 s.
 const (
 	pollMin       = 25 * time.Second //nolint:revive // the least interval, not minutes; the plan's name
 	pollMax       = 35 * time.Second
@@ -42,16 +45,14 @@ const trustFailLimit = 3
 // carries nothing of the panic.
 var errPollPanic = errors.New("authorityclient: a poll panicked")
 
-// ErrSignerMismatch is a signer answer that names another realm, or an RSK
-// the delegation it names does not list.
-var ErrSignerMismatch = errors.New("authorityclient: the authority's signer does not match its delegation")
-
-// MismatchError is the error Poll passes with authority_signer_mismatch.
-// Field is "realm" or "rsk". It wraps ErrSignerMismatch.
+// MismatchError is the error Poll passes with authority_signer_mismatch: a
+// signer answer that names another realm, or an RSK the delegation it names
+// does not list. Field is "realm" or "rsk".
 type MismatchError struct{ Field string }
 
-func (e *MismatchError) Error() string { return ErrSignerMismatch.Error() + ": " + e.Field }
-func (e *MismatchError) Unwrap() error { return ErrSignerMismatch }
+func (e *MismatchError) Error() string {
+	return "authorityclient: the authority's signer does not match its delegation: " + e.Field
+}
 
 // PollHooks are the signals Poll reports, each once per transition. Every
 // field is required. Poll calls them from its own goroutine, one at a time.
@@ -103,10 +104,15 @@ func newTimer(d time.Duration) (<-chan time.Time, func()) {
 // the CAK's point. When the points changed it re-pins c, and when the signer
 // read failed its certificate check it reads the signer once more. Then it
 // applies both reads and reports what changed through h. c must be the
-// client the Live's Config built. Poll panics if c or any hook is nil.
+// client the Live's Config built. Poll panics if c or any hook is nil, and
+// on a second call on the same Live: two polls would each keep their own
+// trust history and refusals.
 func (l *Live) Poll(ctx context.Context, c *send.Client, h PollHooks) {
 	if c == nil || !h.complete() {
 		panic("authorityclient: Poll needs a client and every hook")
+	}
+	if !l.polled.CompareAndSwap(false, true) {
+		panic("authorityclient: Poll runs once per Live")
 	}
 	l.poll(ctx, c, h, newTimer)
 }

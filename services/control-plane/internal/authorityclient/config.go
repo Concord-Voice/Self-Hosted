@@ -96,12 +96,15 @@ type Config struct {
 	readCAK func() ([]byte, error)
 	sleep   func(time.Duration)
 
-	// issued is set only on a Config that Live.Signing returned. notAfterMs
-	// is its delegation's not_after_ms and clock the Live's clock, so a
-	// caller that keeps it cannot sign after its window.
+	// issued is set only on a Config that Live.Signing returned. under and
+	// notAfterMs are its delegation's (gen, serial) and not_after_ms, and
+	// live the Live that issued it, so a caller that keeps it cannot sign
+	// after its window or once that Live stops signing under it. They are
+	// unexported because any holder can change Delegation.
 	issued     bool
+	under      ref
 	notAfterMs uint64
-	clock      func() time.Time
+	live       *Live
 }
 
 // RefusalReason is why the client refuses a delegation for signing.
@@ -129,18 +132,6 @@ func (c Config) String() string {
 
 // GoString is String for %#v, which would otherwise print every field.
 func (c Config) GoString() string { return c.String() }
-
-// CAKPublicKey returns a copy of the 97-byte public point of the CAK that the
-// startup check verified against the then-current delegation, and true, for
-// a Config that LoadConfig returned. Any other Config returns nil and false.
-// The point is recorded at load, so a later change to Delegation does not
-// change which key the signing tree accepts.
-func (c *Config) CAKPublicKey() ([]byte, bool) {
-	if c == nil || !c.loaded || len(c.cakPoint) == 0 {
-		return nil, false
-	}
-	return slices.Clone(c.cakPoint), true
-}
 
 // NewClient builds the transport to the authority over the control plane's
 // TLS key and the authority TLS points the current delegation listed at
@@ -394,7 +385,8 @@ func loadRefusal(why RefusalReason) error {
 
 // trustRead is one read of the trust file. A halted read carries nothing
 // else. Otherwise it names the current delegation and the authority TLS
-// points it lists, whether or not the client accepts it for signing. When
+// points it lists, as a pointSet, whether or not the client accepts it for
+// signing. When
 // the client accepts it, candidate is a Config for it. digest names the
 // current delegation, so the next read can tell whether it changed. cakErr is
 // a CAK that could not be read for its point: such a read has neither a
@@ -507,7 +499,7 @@ func (c *Config) readTrust(ctx context.Context, prev *trustRead, hist *trustHist
 	if err != nil {
 		return nil, &TrustError{Kind: TrustDecode, Err: fmt.Errorf("%s: %w", EnvTrustPath, err)}
 	}
-	r := &trustRead{digest: ac.Digest(dc.Encode()), current: dc, points: clonePoints(dc.AuthorityTLSKeys)}
+	r := &trustRead{digest: ac.Digest(dc.Encode()), current: dc, points: pointSet(dc.AuthorityTLSKeys)}
 	if hist != nil {
 		forked, err := hist.judge(dc, r.digest)
 		if err != nil {
@@ -592,17 +584,27 @@ func (c *Config) pause(ctx context.Context, d time.Duration) error {
 }
 
 // forDelegation is a Config like c for the accepted delegation d, signed
-// with the CAK whose point is cakPoint. It holds its own copy of d and no TLS
-// key: only the loaded Config builds a client.
+// with the CAK whose point is cakPoint, and the trust tr it was read from. It
+// holds its own copy of d and no TLS key: only the loaded Config builds a
+// client.
 func (c *Config) forDelegation(tr *ac.Trust, d ac.Delegation, cakPoint []byte) (*Config, error) {
 	dc, err := cloneDelegation(d)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", EnvTrustPath, err)
 	}
-	return &Config{URLs: slices.Clone(c.URLs), RealmID: c.RealmID, Trust: tr, Delegation: dc,
+	out := c.derive(dc, cakPoint)
+	out.Trust, out.anchors, out.trustPath, out.tlsPin = tr, c.anchors, c.trustPath, c.tlsPin
+	return out, nil
+}
+
+// derive is the base that forDelegation and Live's issue share: a Config like
+// c for d, which the caller has already copied, signed with the CAK whose
+// point is cakPoint. It holds no TLS key and no Trust and is not loaded, so
+// NewLive refuses it and only the loaded Config builds a client.
+func (c *Config) derive(d ac.Delegation, cakPoint []byte) *Config {
+	return &Config{URLs: slices.Clone(c.URLs), RealmID: c.RealmID, Delegation: d,
 		CredentialsDir: c.CredentialsDir, cakPoint: slices.Clone(cakPoint),
-		authorityPoints: clonePoints(dc.AuthorityTLSKeys), loaded: c.loaded,
-		anchors: c.anchors, trustPath: c.trustPath, tlsPin: c.tlsPin}, nil
+		authorityPoints: clonePoints(d.AuthorityTLSKeys)}
 }
 
 // clonePoints is a deep copy of points.

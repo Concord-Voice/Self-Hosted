@@ -33,11 +33,12 @@ var (
 	ErrNoConfig = errors.New("cak: the authority client is not configured")
 	// ErrNotIssued is a configuration that authorityclient.Live.Signing did
 	// not return, such as a LoadConfig result or one built field by field,
-	// or one whose delegation's not_after_ms has passed.
-	ErrNotIssued = errors.New("cak: the configuration was not issued by Live.Signing, or its window has passed")
-	// ErrKeyChanged is a CAK on disk other than the one the issued
-	// configuration names.
-	ErrKeyChanged = errors.New("cak: the key is not the CAK the startup check verified")
+	// one whose delegation's not_after_ms has passed, or one whose Live no
+	// longer signs under its delegation.
+	ErrNotIssued = errors.New("cak: the configuration was not issued by Live.Signing, or no longer signs")
+	// ErrKeyChanged is a CAK on disk other than the one whose point
+	// Live.Signing issued the configuration with.
+	ErrKeyChanged = errors.New("cak: the key on disk is not the CAK Live.Signing issued")
 	// ErrNoKey is a Sign on a Key that holds none.
 	ErrNoKey = errors.New("cak: no key")
 )
@@ -70,7 +71,8 @@ var cache = struct {
 
 // ForConfig returns the CAK of cfg, reading it from cfg.CredentialsDir on
 // first use. cfg must be one Live.Signing issued, inside its delegation's
-// window, and the key read must be the one it names: the comparison is with
+// window, while that Live still signs under its delegation, and the key read
+// must be the one it names: the comparison is with
 // the public point Signing issued, never with cfg.Delegation, which any
 // holder of the Config can change. A key swapped on disk before it was
 // first read is refused.

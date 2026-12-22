@@ -193,7 +193,7 @@ func quietHooks(t *testing.T) authorityclient.PollHooks {
 	}
 }
 
-// Mutation: use CAKPublicKey in place of SigningCAK.
+// Mutation: let SigningCAK accept a Config that was not issued.
 func TestForConfigRefusesALoadedConfig(t *testing.T) {
 	r := clientRealm(t)
 	cfg, _ := loadedConfig(t, r, "https://authority.test:8443")
@@ -305,6 +305,8 @@ func TestForConfigOnAnIssuedConfig(t *testing.T) {
 		writeKey(t, creds, credName, other)
 		_, err := ForConfig(cfg)
 		require.ErrorIs(t, err, ErrKeyChanged)
+		// Mutation: name the startup check again.
+		assert.Contains(t, err.Error(), "the CAK Live.Signing issued", "the key is compared with the issued point")
 	})
 	t.Run("a missing directory is named by its credential, never its path", func(t *testing.T) {
 		cfg, _ := issued(t, clientRealm(t))
