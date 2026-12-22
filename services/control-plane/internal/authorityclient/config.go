@@ -82,7 +82,37 @@ type Config struct {
 	// does not change which authority the client accepts.
 	authorityPoints [][]byte
 	loaded          bool
+
+	// anchors are the realm's anchors read at load. Every later read of the
+	// trust file starts a fresh Trust from them; they are not read again.
+	anchors ac.Anchors
+	// trustPath is the trust file the poll reads again.
+	trustPath string
+	// tlsPin is the cp_tls_pins form of the control plane's TLS key, computed
+	// at load. The key is not read again.
+	tlsPin []byte
+	// readCAK and sleep are readTrust's seams; nil outside tests.
+	readCAK func() ([]byte, error)
+	sleep   func(time.Duration)
 }
+
+// RefusalReason is why the client refuses a delegation for signing.
+type RefusalReason string
+
+// The refusal reasons. LoadConfig refuses to start on each one. The poll
+// reports each one, and signs on under the delegation the authority still
+// runs.
+const (
+	RefusalEnrollExisting RefusalReason = "enroll_existing"
+	RefusalCAKUnlisted    RefusalReason = "cak_unlisted"
+	RefusalCPTLSUnpinned  RefusalReason = "cp_tls_unpinned"
+	RefusalWindow         RefusalReason = "window"
+)
+
+// confirmDelay is how long readTrust waits before it reads an unlisted CAK
+// again. Renew swaps the trust file before the CAK, so a read can land
+// between the two moves.
+const confirmDelay = 2 * time.Second
 
 // String keeps the keys out of a formatted Config or *Config.
 func (c Config) String() string {
@@ -158,6 +188,7 @@ func loadConfig(lookup func(string) (string, bool), now func() time.Time) (*Conf
 		return nil, err
 	}
 	cfg.CredentialsDir = e.creds
+	cfg.trustPath = e.trustPath
 	cfg.loaded = true
 	return cfg, nil
 }
@@ -262,9 +293,9 @@ func parseURL(s string) (string, error) {
 
 // build is the startup checks over what LoadConfig read: the anchors start
 // the trust, the trust file must leave it unhalted with a current
-// delegation, that delegation's window must hold now, and it must list the
-// CAK's public key and pin the TLS key's SPKI (SHA-384, the form tlspin.Pin
-// computes from a minted certificate).
+// delegation, and that delegation must pass accept for the CAK's public key
+// and the TLS key's SPKI pin (SHA-384, the form tlspin.Pin computes from a
+// minted certificate). Each refusal keeps its own text.
 func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey, now time.Time) (*Config, error) {
 	a, err := ac.DecodeAnchors(anchors)
 	if err != nil {
@@ -281,21 +312,9 @@ func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey, 
 	if !ok {
 		return nil, fmt.Errorf("%s: the trust holds no current delegation for the realm", EnvTrustPath)
 	}
-	if !validAt(d, now) {
-		return nil, fmt.Errorf("%s: the current delegation is not valid at load time", EnvTrustPath)
-	}
-	// A realm created before the authority stopped granting enroll_existing
-	// keeps it until its operator runs renew. The client does not start under
-	// such a delegation, so no release depends on that renew having happened.
-	if slices.Contains(d.Scope, ac.OpEnrollExisting) {
-		return nil, fmt.Errorf("%s: the current delegation grants %s: run the authority's renew first", EnvTrustPath, ac.OpEnrollExisting)
-	}
 	cakPoint, err := point(cak)
 	if err != nil {
 		return nil, fmt.Errorf("%s: credential %s: %w", EnvCredentialsDir, credCAK, err)
-	}
-	if !slices.ContainsFunc(d.CAKPublicKeys, func(k []byte) bool { return bytes.Equal(k, cakPoint) }) {
-		return nil, fmt.Errorf("%s: credential %s is not a CAK the current delegation lists", EnvCredentialsDir, credCAK)
 	}
 	tlsPoint, err := point(tlsKey)
 	if err != nil {
@@ -305,19 +324,180 @@ func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey, 
 	if err != nil {
 		return nil, fmt.Errorf("%s: credential %s: %w", EnvCredentialsDir, credTLS, err)
 	}
-	if !slices.ContainsFunc(d.CPTLSPins, func(p []byte) bool { return bytes.Equal(p, pin) }) {
-		return nil, fmt.Errorf("%s: credential %s is not pinned by the current delegation", EnvCredentialsDir, credTLS)
+	if why := accept(d, cakPoint, pin, now); why != "" {
+		return nil, loadRefusal(why)
 	}
 	dc, err := cloneDelegation(d)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", EnvTrustPath, err)
 	}
-	points := make([][]byte, len(d.AuthorityTLSKeys))
-	for i, p := range d.AuthorityTLSKeys {
-		points[i] = slices.Clone(p)
-	}
 	return &Config{URLs: slices.Clone(urls), RealmID: a.RealmID, Trust: tr, Delegation: dc,
-		tlsKey: tlsKey, cakPoint: cakPoint, authorityPoints: points}, nil
+		tlsKey: tlsKey, cakPoint: cakPoint, authorityPoints: clonePoints(d.AuthorityTLSKeys),
+		anchors: a, tlsPin: pin}, nil
+}
+
+// accept is the rule a delegation must pass before the client signs under
+// it: its window holds now, it grants no enroll_existing, it lists the CAK
+// whose point is cakPoint, and it pins the TLS key whose pin is tlsPin. It
+// returns "" when it accepts. The startup check and the poll share it.
+func accept(d ac.Delegation, cakPoint, tlsPin []byte, now time.Time) RefusalReason {
+	switch {
+	case !validAt(d, now):
+		return RefusalWindow
+	case slices.Contains(d.Scope, ac.OpEnrollExisting):
+		return RefusalEnrollExisting
+	case !slices.ContainsFunc(d.CAKPublicKeys, func(k []byte) bool { return bytes.Equal(k, cakPoint) }):
+		return RefusalCAKUnlisted
+	case !slices.ContainsFunc(d.CPTLSPins, func(p []byte) bool { return bytes.Equal(p, tlsPin) }):
+		return RefusalCPTLSUnpinned
+	}
+	return ""
+}
+
+// loadRefusal is the startup check's text for each refusal.
+func loadRefusal(why RefusalReason) error {
+	switch why {
+	case RefusalWindow:
+		return fmt.Errorf("%s: the current delegation is not valid at load time", EnvTrustPath)
+	case RefusalEnrollExisting:
+		// A realm created before the authority stopped granting
+		// enroll_existing keeps it until its operator runs renew. The client
+		// does not start under such a delegation, so no release depends on
+		// that renew having happened.
+		return fmt.Errorf("%s: the current delegation grants %s: run the authority's renew first", EnvTrustPath, ac.OpEnrollExisting)
+	case RefusalCAKUnlisted:
+		return fmt.Errorf("%s: credential %s is not a CAK the current delegation lists", EnvCredentialsDir, credCAK)
+	case RefusalCPTLSUnpinned:
+		return fmt.Errorf("%s: credential %s is not pinned by the current delegation", EnvCredentialsDir, credTLS)
+	}
+	return fmt.Errorf("%s: the current delegation is refused", EnvTrustPath)
+}
+
+// trustRead is one read of the trust file. A halted read carries nothing
+// else. Otherwise it names the current delegation and the authority TLS
+// points it lists, whether or not the client accepts it for signing. When
+// the client accepts it, candidate is a Config for it. digest names the
+// current delegation, so the next read can tell whether it changed. cakErr is
+// a CAK that could not be read for its point: such a read has neither a
+// candidate nor a refusal.
+type trustRead struct {
+	digest    []byte
+	halted    bool
+	current   ac.Delegation
+	points    [][]byte
+	candidate *Config
+	refusal   RefusalReason
+	cakErr    error
+}
+
+// readTrust reads the trust file again under credfile's trust-file rule.
+// Each read starts a fresh Trust from the anchors loaded at start, because a
+// Trust is not safe for concurrent mutation. It reads the CAK for its point
+// only when the current delegation changed since prev or prev did not accept
+// it, and drops the scalar as load does. A CAK the delegation does not list
+// is read once more after confirmDelay before it is refused. A file that
+// cannot be read or decoded is an error.
+func (c *Config) readTrust(prev *trustRead, now time.Time) (*trustRead, error) {
+	b, err := credfile.ReadTrustFile(EnvTrustPath, c.trustPath, ac.CapTrust)
+	if err != nil {
+		return nil, err
+	}
+	tr, err := ac.NewTrust(c.anchors)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", EnvAnchorsPath, err)
+	}
+	var halt *ac.HaltError
+	if err := tr.AddTrust(b); err != nil && !errors.As(err, &halt) {
+		return nil, fmt.Errorf("%s: %w", EnvTrustPath, err)
+	}
+	// Current reports false for a halted trust, which includes one with no
+	// delegation for the current generation.
+	d, ok := tr.Current()
+	if !ok {
+		return &trustRead{halted: true}, nil
+	}
+	dc, err := cloneDelegation(d)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", EnvTrustPath, err)
+	}
+	r := &trustRead{digest: ac.Digest(dc.Encode()), current: dc, points: clonePoints(dc.AuthorityTLSKeys)}
+	if prev != nil && prev.candidate != nil && bytes.Equal(prev.digest, r.digest) {
+		if r.refusal = accept(dc, prev.candidate.cakPoint, c.tlsPin, now); r.refusal == "" {
+			r.candidate = prev.candidate
+		}
+		return r, nil
+	}
+	var cakPoint []byte
+	cakPoint, r.refusal, r.cakErr = c.checkCAK(dc, now)
+	if r.refusal == "" && r.cakErr == nil {
+		if r.candidate, err = c.forDelegation(tr, dc, cakPoint); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+// checkCAK reads the CAK for its point and runs accept. An unlisted CAK is
+// read once more after confirmDelay before it is refused. A CAK that cannot
+// be read is returned as the error, and is not a refusal.
+func (c *Config) checkCAK(d ac.Delegation, now time.Time) ([]byte, RefusalReason, error) {
+	cakPoint, err := c.readCAKPoint()
+	if err != nil {
+		return nil, "", err
+	}
+	why := accept(d, cakPoint, c.tlsPin, now)
+	if why != RefusalCAKUnlisted {
+		return cakPoint, why, nil
+	}
+	c.pause(confirmDelay)
+	if cakPoint, err = c.readCAKPoint(); err != nil {
+		return nil, "", err
+	}
+	return cakPoint, accept(d, cakPoint, c.tlsPin, now), nil
+}
+
+// readCAKPoint reads the CAK for its public point and clears its scalar.
+func (c *Config) readCAKPoint() ([]byte, error) {
+	if c.readCAK != nil {
+		return c.readCAK()
+	}
+	k, err := credfile.ReadKey(c.CredentialsDir, credCAK)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", EnvCredentialsDir, err)
+	}
+	defer dropKey(k)
+	return point(k)
+}
+
+func (c *Config) pause(d time.Duration) {
+	if c.sleep != nil {
+		c.sleep(d)
+		return
+	}
+	time.Sleep(d)
+}
+
+// forDelegation is a Config like c for the accepted delegation d, signed
+// with the CAK whose point is cakPoint. It holds its own copy of d and no TLS
+// key: only the loaded Config builds a client.
+func (c *Config) forDelegation(tr *ac.Trust, d ac.Delegation, cakPoint []byte) (*Config, error) {
+	dc, err := cloneDelegation(d)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", EnvTrustPath, err)
+	}
+	return &Config{URLs: slices.Clone(c.URLs), RealmID: c.RealmID, Trust: tr, Delegation: dc,
+		CredentialsDir: c.CredentialsDir, cakPoint: slices.Clone(cakPoint),
+		authorityPoints: clonePoints(dc.AuthorityTLSKeys), loaded: c.loaded,
+		anchors: c.anchors, trustPath: c.trustPath, tlsPin: c.tlsPin}, nil
+}
+
+// clonePoints is a deep copy of points.
+func clonePoints(points [][]byte) [][]byte {
+	out := make([][]byte, len(points))
+	for i, p := range points {
+		out[i] = slices.Clone(p)
+	}
+	return out
 }
 
 // validAt is the authority's own window rule: not_before_ms <= now <
