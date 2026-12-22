@@ -1,5 +1,5 @@
 # Build stage
-FROM ghcr.io/concord-voice/node-buildtools:26-alpine-2026-11-05@sha256:54746c0f50d9d2590e6f1511bfd948731c1838bbb2db08bdf74ef3abfff4253b AS builder
+FROM ghcr.io/concord-voice/node-buildtools:26-alpine-2026-12-22@sha256:e86013e7ee2dfa9f99f0fb7165138de5a4cbf6f9a71f2c9f1e5c16aebc84a809 AS builder
 
 WORKDIR /app
 
