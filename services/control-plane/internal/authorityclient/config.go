@@ -14,6 +14,7 @@ package authorityclient
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
@@ -403,8 +404,9 @@ type trustRead struct {
 // only when the current delegation changed since prev or prev did not accept
 // it, and drops the scalar as load does. A CAK the delegation does not list
 // is read once more after confirmDelay before it is refused. A file that
-// cannot be read or decoded is an error.
-func (c *Config) readTrust(prev *trustRead, now time.Time) (*trustRead, error) {
+// cannot be read or decoded is an error, and so is a ctx that ends during
+// the wait.
+func (c *Config) readTrust(ctx context.Context, prev *trustRead, now time.Time) (*trustRead, error) {
 	b, err := credfile.ReadTrustFile(EnvTrustPath, c.trustPath, ac.CapTrust)
 	if err != nil {
 		return nil, err
@@ -435,7 +437,10 @@ func (c *Config) readTrust(prev *trustRead, now time.Time) (*trustRead, error) {
 		return r, nil
 	}
 	var cakPoint []byte
-	cakPoint, r.refusal, r.cakErr = c.checkCAK(dc, now)
+	cakPoint, r.refusal, r.cakErr = c.checkCAK(ctx, dc, now)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if r.refusal == "" && r.cakErr == nil {
 		if r.candidate, err = c.forDelegation(tr, dc, cakPoint); err != nil {
 			return nil, err
@@ -446,8 +451,9 @@ func (c *Config) readTrust(prev *trustRead, now time.Time) (*trustRead, error) {
 
 // checkCAK reads the CAK for its point and runs accept. An unlisted CAK is
 // read once more after confirmDelay before it is refused. A CAK that cannot
-// be read is returned as the error, and is not a refusal.
-func (c *Config) checkCAK(d ac.Delegation, now time.Time) ([]byte, RefusalReason, error) {
+// be read is returned as the error, and is not a refusal. A ctx that ends
+// during the wait ends it, and is returned as the error.
+func (c *Config) checkCAK(ctx context.Context, d ac.Delegation, now time.Time) ([]byte, RefusalReason, error) {
 	cakPoint, err := c.readCAKPoint()
 	if err != nil {
 		return nil, "", err
@@ -456,7 +462,9 @@ func (c *Config) checkCAK(d ac.Delegation, now time.Time) ([]byte, RefusalReason
 	if why != RefusalCAKUnlisted {
 		return cakPoint, why, nil
 	}
-	c.pause(confirmDelay)
+	if err := c.pause(ctx, confirmDelay); err != nil {
+		return nil, "", err
+	}
 	if cakPoint, err = c.readCAKPoint(); err != nil {
 		return nil, "", err
 	}
@@ -476,12 +484,20 @@ func (c *Config) readCAKPoint() ([]byte, error) {
 	return point(k)
 }
 
-func (c *Config) pause(d time.Duration) {
+// pause waits d, or until ctx ends, which it returns as ctx.Err().
+func (c *Config) pause(ctx context.Context, d time.Duration) error {
 	if c.sleep != nil {
 		c.sleep(d)
-		return
+		return ctx.Err()
 	}
-	time.Sleep(d)
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // forDelegation is a Config like c for the accepted delegation d, signed
