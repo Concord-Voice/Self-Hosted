@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -301,4 +302,66 @@ func TestEmailPhoneOnlySignInRefresh(t *testing.T) {
 	require.NotEmpty(t, refresh)
 	result := ts.DoRequest(http.MethodPost, "/api/v1/auth/refresh", nil, http.Header{"X-Refresh-Token": {refresh}})
 	require.Equal(t, http.StatusOK, result.Code, result.Body.String())
+}
+
+// pairedStepUp returns fresh step-up credentials plus extra body fields.
+// Clearing last_used_step stands in for the wait between two codes.
+func pairedStepUp(t *testing.T, ts *testhelpers.TestServer, userID, seed string, extra map[string]any) map[string]any {
+	t.Helper()
+	_, err := ts.DB.Exec(`UPDATE user_mfa_totp SET last_used_step=NULL WHERE user_id=$1`, userID)
+	require.NoError(t, err)
+	code, err := totp.GenerateCode(seed, time.Now())
+	require.NoError(t, err)
+	body := map[string]any{"password": testPassword, "mfa_code": code}
+	maps.Copy(body, extra)
+	return body
+}
+
+// Paired email also needs the phone, so a paired account must keep an
+// authenticator app or security key for sign-in in case phone delivery stops.
+func TestEmailPhonePairKeepsAnIndependentSignInFactor(t *testing.T) {
+	ts, user, seed := pairedAccount(t)
+	headers := testhelpers.AuthHeaders(user.AccessToken)
+	pair := func(enabled bool) int {
+		return ts.DoRequest(http.MethodPut, "/api/v1/mfa/recovery-hardened", pairedStepUp(t, ts, user.ID, seed,
+			map[string]any{"scope": "email_phone", "enabled": enabled}), headers).Code
+	}
+	reserve := func(methods ...string) int {
+		return ts.DoRequest(http.MethodPut, "/api/v1/mfa/recovery-only", pairedStepUp(t, ts, user.ID, seed,
+			map[string]any{"methods": methods}), headers).Code
+	}
+
+	require.Equal(t, http.StatusOK, reserve("totp"), "unpaired email signs in without the phone")
+	require.Equal(t, http.StatusBadRequest, pair(true), "pairing with the only authenticator reserved")
+	require.Equal(t, http.StatusOK, reserve())
+	require.Equal(t, http.StatusOK, pair(true))
+	require.Equal(t, http.StatusConflict, reserve("totp"), "reserving the only authenticator while paired")
+
+	// A second factor makes the reservation safe, until that factor is removed.
+	_, err := ts.DB.Exec(`INSERT INTO user_mfa_webauthn (user_id, credential_id, public_key, credential_name)
+		VALUES ($1, $2, $3, 'key')`, user.ID, []byte("pair-key"), []byte("public-key"))
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`UPDATE users SET mfa_methods='{totp,webauthn,email,sms}' WHERE id=$1`, user.ID)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, reserve("totp"))
+	var keyID string
+	require.NoError(t, ts.DB.QueryRow(`SELECT id FROM user_mfa_webauthn WHERE user_id=$1`, user.ID).Scan(&keyID))
+	remove := ts.DoRequest(http.MethodDelete, "/api/v1/mfa/webauthn/credentials/"+keyID, pairedStepUp(t, ts, user.ID, seed, nil), headers)
+	require.Equal(t, http.StatusConflict, remove.Code, remove.Body.String())
+	var keys int
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM user_mfa_webauthn WHERE user_id=$1`, user.ID).Scan(&keys))
+	require.Equal(t, 1, keys, "the refused removal must roll back")
+
+	require.Equal(t, http.StatusOK, pair(false), "turning pairing off stays available")
+	removeKey := func() int {
+		return ts.DoRequest(http.MethodDelete, "/api/v1/mfa/webauthn/credentials/"+keyID, pairedStepUp(t, ts, user.ID, seed, nil), headers).Code
+	}
+	require.Equal(t, http.StatusOK, removeKey(), "unpaired, a reserved authenticator may be the last one")
+
+	// Paired again, a removal passes while an unreserved authenticator remains.
+	require.Equal(t, http.StatusOK, reserve())
+	require.NoError(t, ts.DB.QueryRow(`INSERT INTO user_mfa_webauthn (user_id, credential_id, public_key, credential_name)
+		VALUES ($1, $2, $3, 'key') RETURNING id`, user.ID, []byte("pair-key"), []byte("public-key")).Scan(&keyID))
+	require.Equal(t, http.StatusOK, pair(true))
+	require.Equal(t, http.StatusOK, removeKey(), "an unreserved authenticator remains")
 }

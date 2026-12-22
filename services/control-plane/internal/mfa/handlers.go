@@ -117,6 +117,10 @@ const (
 	// factor while email or SMS is on would leave an account whose login
 	// demands an email/SMS code but whose step-up (policy P1) has no MFA leg.
 	errMsgInlineFactorRequired = "Turn off email and text-message codes before removing your last authenticator app or security key."
+
+	// errMsgPairedFactorRequired refuses a change that would leave a paired
+	// account unable to sign in whenever phone delivery is unavailable.
+	errMsgPairedFactorRequired = "While email and phone are paired, keep an authenticator app or security key available for sign-in"
 )
 
 // LoginCompleter completes the login flow after MFA verification.
@@ -991,7 +995,9 @@ func (h *Handler) emailOrSmsOrPhoneOnTx(ctx context.Context, tx *sql.Tx, userID 
 // the 409 and returns true (the caller returns; the deferred rollback undoes
 // the delete). An account reaching that state would be asked for an email/SMS
 // code at login while its step-up (policy P1) had no MFA leg at all. A read
-// failure is a 500 with failBody, and also returns true.
+// failure is a 500 with failBody, and also returns true. While email and phone
+// are paired, it also writes a 409 if every remaining inline factor is reserved
+// for recovery.
 func (h *Handler) refuseLastInlineFactorTx(c *gin.Context, tx *sql.Tx, userID string, es emailSmsState, failBody string) bool {
 	ctx := c.Request.Context()
 	remaining, err := stepup.InlineMFAMethods(ctx, tx, userID)
@@ -1001,7 +1007,16 @@ func (h *Handler) refuseLastInlineFactorTx(c *gin.Context, tx *sql.Tx, userID st
 		return true
 	}
 	if len(remaining) > 0 {
-		return false
+		strands, err := pairedFactorRemovalStrandsTx(ctx, tx, userID)
+		if err != nil {
+			h.log.Error("Failed to check paired sign-in after factor removal", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": failBody})
+			return true
+		}
+		if strands {
+			c.JSON(http.StatusConflict, gin.H{"error": errMsgPairedFactorRequired})
+		}
+		return strands
 	}
 	on, err := h.emailOrSmsOrPhoneOnTx(ctx, tx, userID, es)
 	if err != nil {
@@ -1258,9 +1273,13 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 	// Upsert (replace pending setup or insert new) and sync the flags in one
 	// transaction: re-enrolling resets enabled/confirmed to FALSE, so the old
 	// "totp" entry must leave the flags in the same commit, never after it.
+	//
+	// The WHERE is the guard above, repeated on the locked row: a confirm that
+	// committed since that read made this a live factor, and resetting it here
+	// would skip every last-factor check a TOTP removal has to pass.
 	es := h.readEmailSmsForSync(ctx, userID)
-	if err := h.withMFAFactorWriteTx(ctx, userID, es, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
+	err = h.withMFAFactorWriteTx(ctx, userID, es, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO user_mfa_totp (user_id, totp_secret_enc, totp_secret_nonce, key_version, enabled, confirmed)
 			VALUES ($1, $2, $3, $4, FALSE, FALSE)
 			ON CONFLICT (user_id) DO UPDATE SET
@@ -1275,11 +1294,25 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 				backup_codes_used = '{}',
 				last_used_step = NULL,
 				updated_at = NOW()
-		`, userID, ciphertext, nonce, keyVer); err != nil {
+			WHERE NOT user_mfa_totp.confirmed
+		`, userID, ciphertext, nonce, keyVer)
+		if err != nil {
 			return fmt.Errorf("store TOTP secret: %w", err)
 		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("read TOTP secret store result: %w", err)
+		}
+		if n != 1 {
+			return errTOTPAlreadyConfirmed
+		}
 		return nil
-	}); err != nil {
+	})
+	if errors.Is(err, errTOTPAlreadyConfirmed) {
+		c.JSON(http.StatusConflict, gin.H{"error": "TOTP is already enabled. Disable it first to re-enroll."})
+		return
+	}
+	if err != nil {
 		h.failMFAFactorWrite(c, "Failed to store TOTP secret", errMsgFailedStoreTOTPSeed, err)
 		return
 	}
@@ -1468,6 +1501,7 @@ func (h *Handler) refuseUnappliedVerifySetup(ctx context.Context, c *gin.Context
 var (
 	errTOTPSetupNotStarted  = errors.New("no TOTP setup in progress")
 	errTOTPSetupNotVerified = errors.New("TOTP code not yet verified")
+	errTOTPAlreadyConfirmed = errors.New("TOTP was confirmed while setup ran")
 )
 
 // TOTPConfirmSetup activates MFA after the user confirms they saved their backup codes.
@@ -3409,6 +3443,20 @@ func hasEmailOrSms(methods []string) bool {
 
 func (h *Handler) allowRecoveryOnlyChange(c *gin.Context, tx *sql.Tx, userID string, requested []string, delivery emailSmsState) bool {
 	if hasEmailOrSms(requested) && h.refuseEmailPhonePairedMutationTx(c, tx, userID) {
+		return false
+	}
+	paired, err := emailPhoneHardenedTx(c.Request.Context(), tx, userID)
+	strands := false
+	// Clearing the list is always allowed: it can only add a way in.
+	if err == nil && paired && len(requested) > 0 {
+		strands, err = pairStrandsSignInTx(c.Request.Context(), tx, userID, requested)
+	}
+	if err != nil {
+		h.failMFAFactorWrite(c, "Failed to check paired sign-in for recovery-only update", errMsgFailedUpdateSettings, err)
+		return false
+	}
+	if strands {
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgPairedFactorRequired})
 		return false
 	}
 	return !slices.Contains(requested, "sms") || h.syncRecoveryOnlyPhoneTx(c, tx, userID, delivery)

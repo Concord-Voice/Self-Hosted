@@ -13717,7 +13717,8 @@ paths:
       - MFA
       summary: Toggle hardened recovery mode
       description: 'Scope `email_phone` requires an explicit `enabled` value.
-        Enabling pairing requires email and phone to be enrolled and eligible for sign-in.
+        Enabling pairing requires email and phone to be enrolled and eligible for sign-in,
+        plus an authenticator app or security key that is not reserved for recovery.
         The pair also requires both codes for recovery. Disabling pairing restores the
         previous recovery setting without requiring either delivery method to be available.
         The default scope controls recovery only. It cannot lower the requirement while paired.
@@ -14091,7 +14092,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/StepUpError'
         '409':
-          description: Turn off paired sign-in before reserving email or phone for recovery only.
+          description: Turn off paired sign-in before reserving email or phone for recovery only. Also returned when a paired account would keep no authenticator app or security key for sign-in.
           content:
             application/json:
               schema:
@@ -14515,7 +14516,10 @@ paths:
             SMS have no inline verifier, so disabling this factor first would
             leave the account's step-up unable to check anything. Turn off
             email/SMS first, or leave this factor in place. Also returned when
-            TOTP enrollment appears during the request; retry before verifying.
+            TOTP enrollment appears during the request; retry before verifying. Also
+            returned, without `inline_factor_required`, when paired email and
+            phone sign-in is on and every remaining authenticator app and
+            security key is reserved for recovery.
           content:
             application/json:
               schema:
@@ -14947,7 +14951,10 @@ paths:
             Refused — deleting this credential would leave zero WebAuthn
             credentials while email or SMS MFA is enabled, and email/SMS have
             no inline verifier for step-up. Turn off email/SMS first, or keep
-            this credential.
+            this credential. Also
+            returned, without `inline_factor_required`, when paired email and
+            phone sign-in is on and every remaining authenticator app and
+            security key is reserved for recovery.
           content:
             application/json:
               schema:
