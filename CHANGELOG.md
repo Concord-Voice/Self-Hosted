@@ -72,6 +72,8 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 ### Security
 
+- **MFA:** A sign-in or session refresh that happens while you turn on MFA now asks for the new factor.
+- **MFA:** An authenticator app or security key whose setup began before you turned on MFA now needs your existing factor before it is added, and a session that was signed out can no longer finish an MFA setup.
 - **Container images:** The media plane and the admin portal build now use Node.js 26.15.1, which fixes a critical memory corruption flaw in `JSON.parse` that a remote client can trigger ([CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability)). Update every server that runs the media plane.
 - **Phone MFA:** Installations with an account policy can now block the use of a code or saved approval after the original permission expires or is withdrawn ([#700](https://github.com/Concord-Voice/Self-Hosted/issues/700)).
 

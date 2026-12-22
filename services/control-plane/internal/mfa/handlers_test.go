@@ -3968,6 +3968,7 @@ func TestEmailSmsVerifyEmptyCodes(t *testing.T) {
 func TestEmailSmsVerifySuccess(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "emsmsok")
+	enrollTOTP(t, ts, user) // email joins an inline factor (D1)
 
 	ctx := context.Background()
 	// Ensure recovery_hardened is false for this test
@@ -4248,6 +4249,7 @@ func TestTOTPSetup_StampsNonDefaultActiveVersion(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, urlTOTPSetup, bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Set("user_id", user.ID)
+	testhelpers.AttachUserIdentity(t, c, user.ID)
 
 	handler.TOTPSetup(c)
 	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
@@ -4404,6 +4406,7 @@ func invokeEmailSmsVerify(t *testing.T, h *mfa.Handler, userID, jsonBody string)
 	c.Request = httptest.NewRequest(http.MethodPost, urlEmailSmsVerify, bytes.NewBufferString(jsonBody))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Set("user_id", userID)
+	testhelpers.AttachUserIdentity(t, c, userID)
 
 	h.EmailSmsVerify(c)
 	return w
@@ -4668,6 +4671,7 @@ func TestEmailSmsVerifyUndoLeavesAMethodARetryTurnedOn(t *testing.T) {
 func TestEmailSmsVerifyLeavesANewerSetupCode(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "emsmsnewer")
+	enrollTOTP(t, ts, user) // email joins an inline factor (D1)
 	_, err := ts.DB.Exec(`UPDATE users SET recovery_hardened = FALSE WHERE id = $1`, user.ID)
 	require.NoError(t, err)
 	ctx := context.Background()

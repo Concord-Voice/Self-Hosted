@@ -1772,12 +1772,16 @@ func (h *Handler) clearLoginAttempts(ctx context.Context, email string) {
 // password is about to be verified under. The epoch is returned SEPARATELY rather
 // than on models.User: that struct has a PublicUser() client-facing serializer, and
 // a revocation tag must not sit one careless edit away from the wire (#2418).
-func (h *Handler) lookupUserForLogin(email string) (models.User, string, error) {
+// mfa_enabled_at is returned beside it, read before the login decides whether
+// MFA is owed, so the mint can tell that MFA was turned on in between.
+func (h *Handler) lookupUserForLogin(email string) (models.User, string, sql.NullTime, error) {
 	var user models.User
 	var credEpoch sql.NullString
+	var mfaEnabledAt sql.NullTime
 	err := h.db.QueryRow(
 		`SELECT id, email, username, password_hash, display_name, bio, avatar_url, COALESCE(links, '[]'::jsonb),
-		        email_verified, age_verified, created_at, updated_at, password_login_disabled, disabled, credential_epoch
+		        email_verified, age_verified, created_at, updated_at, password_login_disabled, disabled, credential_epoch,
+		        mfa_enabled_at
 		 FROM users WHERE email = $1`,
 		email,
 	).Scan(
@@ -1785,8 +1789,33 @@ func (h *Handler) lookupUserForLogin(email string) (models.User, string, error) 
 		&user.DisplayName, &user.Bio, &user.AvatarURL, &user.Links,
 		&user.EmailVerified, &user.AgeVerified,
 		&user.CreatedAt, &user.UpdatedAt, &user.PasswordLoginDisabled, &user.Disabled, &credEpoch,
+		&mfaEnabledAt,
 	)
-	return user, credEpoch.String, err
+	return user, credEpoch.String, mfaEnabledAt, err
+}
+
+// mfaEnabledSince reports whether MFA was turned on after the caller read seen.
+// A mint reads mfa_enabled_at again under the users row lock, because the
+// decision that no MFA was owed was made without it.
+func mfaEnabledSince(seen, current sql.NullTime) bool {
+	return current.Valid && (!seen.Valid || !current.Time.Equal(seen.Time))
+}
+
+// noMFAEnabledSince is the mint proof for a sign-in that owed no MFA when the
+// caller read seen: it refuses if MFA was turned on after that.
+func (h *Handler) noMFAEnabledSince(userID string, seen sql.NullTime) LoginProofValidator {
+	return func(ctx context.Context, tx *sql.Tx) error {
+		var current sql.NullTime
+		if err := tx.QueryRowContext(ctx, `SELECT mfa_enabled_at FROM users WHERE id = $1`, userID).Scan(&current); err != nil {
+			h.log.Error("Failed to read MFA enablement time for a sign-in mint", "error", err, "user_id", userID)
+			return ErrMFAProofUnavailable
+		}
+		if mfaEnabledSince(seen, current) {
+			h.log.Warn("Sign-in mint refused: MFA was turned on during the sign-in", "user_id", userID)
+			return ErrMFARequired
+		}
+		return nil
+	}
 }
 
 // readCredentialEpoch reads the user's durable credential epoch for stamping into an
@@ -1980,7 +2009,7 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
-	user, loginEpoch, err := h.lookupUserForLogin(req.Email)
+	user, loginEpoch, mfaSeen, err := h.lookupUserForLogin(req.Email)
 	if err == sql.ErrNoRows {
 		if h.recordFailedLogin(ctx, req.Email) != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
@@ -2056,17 +2085,20 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
-	h.CompleteLogin(c, user.ID, rememberMe, loginEpoch, securityevent.AuthPassword)
+	// No MFA was owed when that was read. Refuse the mint if MFA was turned on
+	// since; the next attempt is challenged.
+	h.CompleteLoginWithProof(c, user.ID, rememberMe, loginEpoch, securityevent.AuthPassword, h.noMFAEnabledSince(user.ID, mfaSeen))
 }
 
 // CompleteLogin issues tokens and creates a session for the given user.
-// Called directly from Login (no MFA) or from the MFA verify handler after successful verification.
+// Called from the MFA verify handler after successful verification.
 func (h *Handler) CompleteLogin(c *gin.Context, userID string, rememberMe bool, expectedEpoch string, primaryAuthMethod securityevent.AuthMethod) bool {
 	return h.completeLogin(c, userID, rememberMe, expectedEpoch, primaryAuthMethod, nil)
 }
 
-// CompleteLoginWithProof completes a password or SSO MFA challenge only after
-// the caller's terminal-factor proof revalidates under the users lock.
+// CompleteLoginWithProof completes a sign-in only after the caller's proof
+// passes under the users lock: a terminal factor for an MFA challenge, or
+// "MFA is still off" for a password sign-in that owed none.
 func (h *Handler) CompleteLoginWithProof(c *gin.Context, userID string, rememberMe bool, expectedEpoch string, primaryAuthMethod securityevent.AuthMethod, proof LoginProofValidator) bool {
 	if proof == nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
@@ -2319,11 +2351,12 @@ func (h *Handler) Refresh(c *gin.Context) {
 		return
 	}
 
-	if h.checkPreMFASessionLock(c, token) {
+	mfaSeen, blocked := h.checkPreMFASessionLock(c, token)
+	if blocked {
 		return
 	}
 
-	h.rotateAndRespond(c, token, requestMachineID)
+	h.rotateAndRespond(c, token, requestMachineID, mfaSeen)
 }
 
 // extractRefreshToken gets the refresh token from cookie or X-Refresh-Token header.
@@ -2391,6 +2424,13 @@ func (h *Handler) handleRefreshTokenNotFound(c *gin.Context, err error, tokenHas
 	c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidRefreshToken})
 }
 
+// graceReplayProof names the successor that already passed the pre-MFA check, on
+// mfaSeen. Recovery sets both before it starts again.
+type graceReplayProof struct {
+	judgedID string
+	mfaSeen  sql.NullTime
+}
+
 // attemptGracePeriodRecovery checks if a revoked token is within the grace period for crash recovery.
 // Returns true if recovery was attempted (response already written), false to continue with rejection.
 func (h *Handler) attemptGracePeriodRecovery(c *gin.Context, tokenHash string) bool {
@@ -2450,7 +2490,7 @@ func (h *Handler) attemptGracePeriodRecovery(c *gin.Context, tokenHash string) b
 		// and a disable committing before the tx's locked read yields a 403 there.
 		h.log.Info("Refresh token replay within grace period, recovering session",
 			"user_id", revokedUserID, "revoked_ago_ms", time.Since(revokedAt).Milliseconds())
-		h.handleGracePeriodRefresh(c, revokedUserID, revokedTokenID, revokedAt)
+		h.handleGracePeriodRefresh(c, revokedUserID, revokedTokenID, graceReplayProof{})
 		return true
 	}
 
@@ -2778,10 +2818,17 @@ func (h *Handler) handleSuspiciousMachineID(c *gin.Context, token models.Refresh
 }
 
 // checkPreMFASessionLock checks if a pre-MFA session needs an upgrade challenge.
-// Returns true if the response was written (MFA upgrade required).
-func (h *Handler) checkPreMFASessionLock(c *gin.Context, token models.RefreshToken) bool {
+// It returns the mfa_enabled_at it judged, and true if the response was written
+// (MFA upgrade required).
+func (h *Handler) checkPreMFASessionLock(c *gin.Context, token models.RefreshToken) (sql.NullTime, bool) {
+	return h.preMFASessionLock(c, token, true)
+}
+
+// preMFASessionLock is checkPreMFASessionLock; with challenge false a session
+// that owes the upgrade is refused with a plain 401 and no challenge.
+func (h *Handler) preMFASessionLock(c *gin.Context, token models.RefreshToken, challenge bool) (sql.NullTime, bool) {
 	if h.mfaChecker == nil {
-		return false
+		return sql.NullTime{}, false
 	}
 
 	ctx := c.Request.Context()
@@ -2789,32 +2836,41 @@ func (h *Handler) checkPreMFASessionLock(c *gin.Context, token models.RefreshTok
 	// Only older sessions need a method supported by the upgrade challenge.
 	var mfaEnabledAt sql.NullTime
 	if err := h.db.QueryRowContext(ctx, `SELECT mfa_enabled_at FROM users WHERE id = $1`, token.UserID).Scan(&mfaEnabledAt); err != nil {
-		return h.failPreMFASessionLock(c, "Failed to read MFA enablement time for pre-MFA session", err, token.UserID)
+		return mfaEnabledAt, h.failPreMFASessionLock(c, "Failed to read MFA enablement time for pre-MFA session", err, token.UserID)
 	}
 	if !mfaEnabledAt.Valid || !token.CreatedAt.Before(mfaEnabledAt.Time) {
-		return false
+		return mfaEnabledAt, false
 	}
 
 	loginMethods, err := h.nonPrimaryLoginMethods(ctx, token.UserID)
 	if err != nil {
-		return h.failPreMFASessionLock(c, "Failed to read MFA login methods for pre-MFA session", err, token.UserID)
+		return mfaEnabledAt, h.failPreMFASessionLock(c, "Failed to read MFA login methods for pre-MFA session", err, token.UserID)
 	}
 	if len(loginMethods) == 0 {
-		return false
+		return mfaEnabledAt, false
 	}
 	bypassKey := MFAUpgradeBypassKey(token.UserID, token.ID)
-	bypassConsumed, err := h.redis.Del(ctx, bypassKey).Result()
-	if err != nil {
-		return h.failPreMFASessionLock(c, "Failed to consume pre-MFA session bypass", err, token.UserID)
+	bypass, err := h.redis.GetDel(ctx, bypassKey).Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return mfaEnabledAt, h.failPreMFASessionLock(c, "Failed to consume pre-MFA session bypass", err, token.UserID)
 	}
-	if bypassConsumed == 1 {
+	if bypass == MFAUpgradeBypassValue(mfaEnabledAt.Time) {
 		h.log.Info("Pre-MFA session bypass consumed", "user_id", token.UserID)
-		return false
+		return mfaEnabledAt, false
+	}
+
+	if !challenge {
+		h.log.Info("Grace recovery refused: session predates MFA",
+			"request_id", c.GetString(middleware.RequestIDContextKey),
+			"user_id", token.UserID,
+			"failure_class", "pre_mfa_session")
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidRefreshToken})
+		return mfaEnabledAt, true
 	}
 
 	challengeToken, jti, mfaErr := h.mfaChecker.GenerateUpgradeChallenge(ctx, token.UserID, token.ID)
 	if mfaErr != nil {
-		return h.failPreMFASessionLock(c, "Failed to generate pre-MFA session challenge", mfaErr, token.UserID)
+		return mfaEnabledAt, h.failPreMFASessionLock(c, "Failed to generate pre-MFA session challenge", mfaErr, token.UserID)
 	}
 
 	h.log.Info("Pre-MFA session requires MFA verification",
@@ -2824,17 +2880,23 @@ func (h *Handler) checkPreMFASessionLock(c *gin.Context, token models.RefreshTok
 		"This session was created before MFA was enabled. Please verify your identity.",
 		challengeToken, token.UserID, jti)
 	if respErr != nil {
-		return h.failPreMFASessionLock(c, "Failed to build pre-MFA session challenge", respErr, token.UserID)
+		return mfaEnabledAt, h.failPreMFASessionLock(c, "Failed to build pre-MFA session challenge", respErr, token.UserID)
 	}
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonChallengeRequired, AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh})
 	c.JSON(http.StatusForbidden, resp)
-	return true
+	return mfaEnabledAt, true
 }
 
 // MFAUpgradeBypassKey binds a completed upgrade challenge to the exact refresh
 // session that requested it. The MFA package writes this key; Refresh consumes it.
 func MFAUpgradeBypassKey(userID, refreshSessionID string) string {
 	return fmt.Sprintf("mfa_upgrade_bypass:%s:%s", userID, refreshSessionID)
+}
+
+// MFAUpgradeBypassValue ties a bypass to the enable it was earned against, so
+// turning MFA off and on again voids it.
+func MFAUpgradeBypassValue(mfaEnabledAt time.Time) string {
+	return strconv.FormatInt(mfaEnabledAt.UnixMicro(), 10)
 }
 
 // MFAChallengeRememberMeKey holds a login challenge's remember-me choice, keyed
@@ -2936,8 +2998,24 @@ func computeRecoveryOnlyMethods(allMethods, loginMethods []string) []string {
 	return recoveryOnly
 }
 
+// rejudgeAfterMFAEnabled repeats the pre-MFA check when MFA was turned on after
+// it ran, and reports whether it answered the refresh. The successor row gets a
+// fresh created_at, so a session rotated just after the enable would count as a
+// post-MFA session for good. It releases tx, with its lock and connection, first.
+func (h *Handler) rejudgeAfterMFAEnabled(c *gin.Context, tx *sql.Tx, token models.RefreshToken, requestMachineID string, seen, current sql.NullTime) bool {
+	if h.mfaChecker == nil || !mfaEnabledSince(seen, current) || !token.CreatedAt.Before(current.Time) {
+		return false
+	}
+	h.rollbackLoginMint(tx)
+	if judged, blocked := h.checkPreMFASessionLock(c, token); !blocked {
+		h.rotateAndRespond(c, token, requestMachineID, judged)
+	}
+	return true
+}
+
 // rotateAndRespond completes the refresh: revokes the old token, issues a new one, and responds.
-func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, requestMachineID string) {
+// mfaSeen is the mfa_enabled_at checkPreMFASessionLock judged this session on.
+func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, requestMachineID string, mfaSeen sql.NullTime) {
 	newRefreshToken, err := GenerateRefreshToken()
 	if err != nil {
 		h.log.Error(errMsgFailedRefreshToken, "error", err)
@@ -2987,9 +3065,10 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 
 	var refreshEmailVerified, disabled bool
 	var refreshCredEpoch sql.NullString
+	var mfaEnabledAt sql.NullTime
 	if err := tx.QueryRowContext(ctx,
-		`SELECT email_verified, credential_epoch, disabled FROM users WHERE id = $1`, token.UserID,
-	).Scan(&refreshEmailVerified, &refreshCredEpoch, &disabled); err != nil {
+		`SELECT email_verified, credential_epoch, disabled, mfa_enabled_at FROM users WHERE id = $1`, token.UserID,
+	).Scan(&refreshEmailVerified, &refreshCredEpoch, &disabled, &mfaEnabledAt); err != nil {
 		h.log.Error("Failed to lock user for refresh rotation", "error", err, "user_id", token.UserID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
@@ -2998,6 +3077,9 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 	// (a concurrent disable serializes against it) rather than an EXISTS guard.
 	if disabled {
 		c.JSON(http.StatusForbidden, gin.H{"error_code": "account_disabled"})
+		return
+	}
+	if h.rejudgeAfterMFAEnabled(c, tx, token, requestMachineID, mfaSeen, mfaEnabledAt) {
 		return
 	}
 	if h.rejectPendingTheftInRefreshTx(c, tx, token.UserID) {
@@ -3086,7 +3168,7 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 // pair, all inside one users FOR NO KEY UPDATE transaction so it composes with the
 // #2201 credential-epoch fence. The 30s window check already happened in the caller
 // (attemptGracePeriodRecovery); recovery keys on revokedTokenID, not the timestamp.
-func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenID string, _ time.Time) {
+func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenID string, proof graceReplayProof) {
 	ctx := c.Request.Context()
 	tier := h.entCache.GetTier(ctx, userID)
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -3106,9 +3188,10 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 	// disabled under it, so grace recovery composes with the #2201 epoch fence.
 	var graceEmailVerified, disabled bool
 	var graceCredEpoch sql.NullString
+	var mfaEnabledAt sql.NullTime
 	if err := tx.QueryRowContext(ctx,
-		`SELECT email_verified, credential_epoch, disabled FROM users WHERE id = $1`, userID,
-	).Scan(&graceEmailVerified, &graceCredEpoch, &disabled); err != nil {
+		`SELECT email_verified, credential_epoch, disabled, mfa_enabled_at FROM users WHERE id = $1`, userID,
+	).Scan(&graceEmailVerified, &graceCredEpoch, &disabled, &mfaEnabledAt); err != nil {
 		h.log.Error("Failed to lock user for grace recovery", "error", err, "user_id", userID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
@@ -3141,14 +3224,14 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 		// the column is "" rather than NULL — but it is the same latent shape one
 		// arming away, and the carry-forward at :2118 propagates whatever it
 		// reads (#3290).
-		`SELECT id, user_id, COALESCE(device_name, ''), expires_at, remember_me, COALESCE(machine_id, '')
+		`SELECT id, user_id, COALESCE(device_name, ''), expires_at, created_at, remember_me, COALESCE(machine_id, '')
 		 FROM refresh_tokens
 		 WHERE predecessor_id = $1 AND revoked_at IS NULL AND expires_at > clock_timestamp()
 		 ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
 		revokedTokenID,
 	).Scan(
 		&successor.ID, &successor.UserID, &successor.DeviceName,
-		&successor.ExpiresAt, &successor.RememberMe, &successorMachineID,
+		&successor.ExpiresAt, &successor.CreatedAt, &successor.RememberMe, &successorMachineID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		// No live successor in this lineage — nothing to recover; stale replay.
@@ -3180,6 +3263,14 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 	}
 	if err := verifyRefreshFamilySIDTx(ctx, tx, family, successor.ID); err != nil {
 		writeLoginFamilyError(c, err, errMsgInvalidRefreshToken, errMsgRefreshFailed)
+		return
+	}
+	// The replacement row gets a fresh created_at, so without this check a
+	// session rotated before MFA was enabled would leave recovery as a
+	// post-MFA session. Recovery is judged on the successor it replaces and
+	// offers no challenge: an MFA ceremony outlasts the 30 s window, so its retry
+	// would land on the loud replay refusal. That session simply ends instead.
+	if h.restartGraceForMFA(c, tx, revokedTokenID, successor, mfaEnabledAt, proof) {
 		return
 	}
 
@@ -3256,6 +3347,30 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 		"previous_session_id": revokedTokenID,
 		"expires_in":          900,
 	})
+}
+
+// restartGraceForMFA runs the pre-MFA check a successor still owes and answers the
+// request: with a refusal, or by starting recovery again. It returns false,
+// having done nothing, when no check is owed.
+//
+// The check reads through the connection pool, so it runs with tx rolled back:
+// held, its connection and users row let concurrent replays fill the pool behind
+// it, and the check then never gets a connection. The next pass accepts only this
+// judgement of this successor.
+func (h *Handler) restartGraceForMFA(c *gin.Context, tx *sql.Tx, revokedTokenID string, successor models.RefreshToken, mfaEnabledAt sql.NullTime, proof graceReplayProof) bool {
+	if h.mfaChecker == nil || !mfaEnabledAt.Valid || !successor.CreatedAt.Before(mfaEnabledAt.Time) {
+		return false
+	}
+	if successor.ID == proof.judgedID && !mfaEnabledSince(proof.mfaSeen, mfaEnabledAt) {
+		return false
+	}
+	h.rollbackLoginMint(tx)
+	seen, blocked := h.preMFASessionLock(c, successor, false)
+	if !blocked {
+		proof.judgedID, proof.mfaSeen = successor.ID, seen
+		h.handleGracePeriodRefresh(c, successor.UserID, revokedTokenID, proof)
+	}
+	return true
 }
 
 // triggerTheftKeyRevocations inserts key_revocations records for all E2EE channels
