@@ -306,7 +306,11 @@ func TestSigningIssuesOnlyFromLive(t *testing.T) {
 	// A kept Config stops signing once its window passes.
 	h.now = time.UnixMilli(int64(f.n.D.NotAfterMs)) // #nosec G115 -- a fixture's millisecond time
 	_, err = cfg.SigningCAK()
-	assert.ErrorIs(t, err, errNotIssued, "an issued Config past not_after does not sign")
+	assert.ErrorIs(t, err, ErrSigningFenced, "an issued Config past not_after does not sign")
+	var fe *FencedError
+	require.ErrorAs(t, err, &fe)
+	assert.Equal(t, FenceExpired, fe.Reason, "the same refusal Signing gives past not_after")
+	assert.NotErrorIs(t, err, errNotIssued)
 }
 
 // An issued Config and a trust read's candidate are not loaded, so NewLive

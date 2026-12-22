@@ -180,8 +180,10 @@ func (c *Config) SigningCAK() ([]byte, error) {
 	if c == nil || !c.issued || len(c.cakPoint) == 0 || c.live == nil {
 		return nil, errNotIssued
 	}
+	// Past not_after the delegation no longer signs, the same refusal
+	// Signing gives for it.
 	if ms := c.live.now().UnixMilli(); ms < 0 || uint64(ms) >= c.notAfterMs {
-		return nil, errNotIssued
+		return nil, &FencedError{Reason: FenceExpired}
 	}
 	// An open fence always has a match.
 	s := c.live.snap.Load()
