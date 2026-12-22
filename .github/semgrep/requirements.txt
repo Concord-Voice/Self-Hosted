@@ -7,13 +7,10 @@
 #
 # OVERRIDES. semgrep pins vulnerable versions of some dependencies exactly, so this lock overrides
 # them and the workflow installs with --no-deps, which skips pip's constraint check:
-#   opentelemetry-{api,sdk,exporter-otlp-proto-http}==1.45.2 and
-#   opentelemetry-instrumentation-{requests,threading}==0.66b2 (semgrep pins ~=1.37 / ~=0.58b0;
-#     1.45.1+ fixes GHSA-mf5v-w3w3-f6cg and GHSA-xcq7-p3pf-p88h)
 #   mcp==1.30.0 (semgrep pins ==1.29.0; 1.30.0 fixes GHSA-5h93-6whr-6q8j, GHSA-84m7-p3x7-pcfv,
 #     GHSA-rwrf-2pqf-9j8j and GHSA-w4fh-qvv9-3v23)
-#   wcmatch==13.0 (semgrep requires ~=8.3; 11.2 fixed GHSA-53pm-wgxf-c6qf, 13.0 fixes GHSA-5fhc-4v76-7q52
-#     (ReDoS on patterns with several `**`, affects <=12.0.4) and needs Python >=3.11)
+#   wcmatch==13.0.1 (semgrep requires ~=8.3; 11.2 fixed GHSA-53pm-wgxf-c6qf, 13.0 fixes GHSA-5fhc-4v76-7q52
+#     (ReDoS on patterns with several `**`, affects <=12.0.4) and needs Python >=3.11.5, through bracex)
 # The read-only PR compatibility job installs the proposed lock and tests rule paths, CLI
 # exclusions and a bounded multi-star match. This is not exhaustive compatibility proof.
 # The protected run installs main's copy, so a change reaches it only after it merges and the
@@ -22,9 +19,7 @@
 # refuses any other line in both runs.
 #
 # Regenerate (uv, from the repo root), then re-add this header:
-#   printf '%s\n' opentelemetry-api==1.45.2 opentelemetry-sdk==1.45.2 \
-#     opentelemetry-exporter-otlp-proto-http==1.45.2 opentelemetry-instrumentation-requests==0.66b2 \
-#     opentelemetry-instrumentation-threading==0.66b2 mcp==1.30.0 wcmatch==13.0 > /tmp/semgrep-overrides.txt
+#   printf '%s\n' mcp==1.30.0 wcmatch==13.0.1 > /tmp/semgrep-overrides.txt
 #   printf 'semgrep==<SEMGREP_VERSION>\n' | uv pip compile - --override /tmp/semgrep-overrides.txt \
 #     --generate-hashes --universal --python-version 3.12 --no-header --no-annotate \
 #     -o .github/semgrep/requirements.txt
@@ -40,9 +35,9 @@ attrs==26.1.0 \
 boltons==21.0.0 \
     --hash=sha256:65e70a79a731a7fe6e98592ecfb5ccf2115873d01dbc576079874629e5c90f13 \
     --hash=sha256:b9bb7b58b2b420bbe11a6025fdef6d3e5edc9f76a42fb467afe7ca212ef9948b
-bracex==3.2.4 \
-    --hash=sha256:82e9e738b63fca213c33211d30b0b1ca330896a1091736e78da2c1bcda93ab30 \
-    --hash=sha256:c1e67eb59f81445dee15b2c588b7c81352b697cfbd6c4931a2943ea6b71eb5ea
+bracex==3.3 \
+    --hash=sha256:a8d16ccfe690758fda1d82da2301e7f368a9925a76fe83986d218eacb13af0e9 \
+    --hash=sha256:dbe5c3755b873c847a34ab1dd895069ec9b9556d918846a690b78d102afa9ed9
 certifi==2026.11.20 \
     --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f \
     --hash=sha256:af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e
@@ -886,9 +881,9 @@ semgrep==1.189.0 \
     --hash=sha256:bc5fb129ae1b58aa8451eac40f2ddcf79a6b15af436c701186414f615a1b743c \
     --hash=sha256:d501d457e7b25f03a30f470a82d41409824d2d4ebf60934631cfe7252ababfa6 \
     --hash=sha256:fb9b657f2602e6a3929851d53cf6d51c91ea2a0d45d1c65004da0e2c094dfcd1
-sse-starlette==3.7.2 \
-    --hash=sha256:31885cef90bbc1aec78dbad5d2661491a469b97999bd08ca7f2c4e27d55887c6 \
-    --hash=sha256:f5a4e7cce37f2ed317662dfd67c839b1f8091650ae95b69ca9fcb024e2df5557
+sse-starlette==4.0.0 \
+    --hash=sha256:1be746685b4b7d124fbcc0f6f6702c9925643aee3d6d2b6ef424c4fb42e89564 \
+    --hash=sha256:4bddbf7f188d263a608ad0d210728bd58149dee50a8f857a0ca608bcf8c199a6
 starlette==1.11.2 \
     --hash=sha256:1b1fea89bb142be4c71d5f5570ad4f113a418c5909c5bb351a69a041a4cd89dc \
     --hash=sha256:90b90d0111f9dee1411d613b4a57efb31e6cd8c3f506efddd5f7b15dd32e1aa1
@@ -949,15 +944,15 @@ typing-extensions==4.16.0 \
 typing-inspection==0.4.5 \
     --hash=sha256:7f16c411e7930dc79596d42ab44672a3fe5f60eb34b781a1647e7872363120c7 \
     --hash=sha256:bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39
-urllib3==2.8.0 \
-    --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3 \
-    --hash=sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63
-uvicorn==0.56.0 ; sys_platform != 'emscripten' \
-    --hash=sha256:060a22a20146effda0dc29a84b500504a5645f357b796f2e53c075b39c3ca440 \
-    --hash=sha256:978b4f27e7959078085df9213cc290aa1e3eb03de47dbee9dc3522dbd861827d
-wcmatch==13.0 \
-    --hash=sha256:361b2da2edc9bc70dc0ca2ac4b7c5b7d2739f922b6e340e711a53dfdd3f89822 \
-    --hash=sha256:ca57423a80aed39b7fb7f8b5def379df1eeab7b7a9c413e34f5a45c8a119e70c
+urllib3==2.8.1 \
+    --hash=sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435 \
+    --hash=sha256:e7d3300530d62cdca7358781619e2d9ec169098e948ec0a2c5bef45b652f6b95
+uvicorn==0.57.0 ; sys_platform != 'emscripten' \
+    --hash=sha256:b43db6f4fd31710c256e4f026f06c04a3a299e41941894a5ceba3b96c137e374 \
+    --hash=sha256:f5e31b22f98a13f276241bfc971f639e6fc97b7e34019d9056f99e9eeac3f276
+wcmatch==13.0.1 \
+    --hash=sha256:66f772f5cc9d493c0444bd347cfae85dc4254742a45823d65e29f9c1ee201cf7 \
+    --hash=sha256:6a4c49845c29b83113e618da5e4d88e094971b2acc737d96d435512bcbbd8a2f
 wrapt==2.5.2 \
     --hash=sha256:01ace38a377198e0b981b027a46cbdb5502d0123bd39c1a0f60a83a5eab7698e \
     --hash=sha256:035cd71e2aadfc0ad366ab4785b49e62093370885ea4b527b61b308b7a92ff14 \
