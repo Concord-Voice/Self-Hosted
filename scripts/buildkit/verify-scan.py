@@ -123,12 +123,12 @@ def require_components(actual, variant):
         "usr/bin/buildctl": {"stdlib": "v1.27.5", "golang.org/x/net": "v0.62.0"},
         "usr/bin/buildkitd": {"stdlib": "v1.27.5", "golang.org/x/net": "v0.62.0",
                               "github.com/moby/go-archive": "v0.3.3"},
-        "usr/bin/buildkit-runc": {"stdlib": "v1.27.4", "golang.org/x/net": "v0.62.0"},
-        **{f"usr/bin/buildkit-cni-{name}": {"stdlib": "v1.27.4"} for name in CNI},
+        "usr/bin/buildkit-runc": {"stdlib": "v1.27.5", "golang.org/x/net": "v0.62.0"},
+        **{f"usr/bin/buildkit-cni-{name}": {"stdlib": "v1.27.5"} for name in CNI},
     }
     if variant == "rootless":
         expected["alpine"]["fuse-overlayfs"] = "1.18-r0"
-        expected["usr/bin/rootlesskit"] = {"stdlib": "v1.27.4", "golang.org/x/net": "v0.62.0"}
+        expected["usr/bin/rootlesskit"] = {"stdlib": "v1.27.5", "golang.org/x/net": "v0.62.0"}
     for target, packages in expected.items():
         for package, version in packages.items():
             if actual.get(target, {}).get(package) != {version}:
