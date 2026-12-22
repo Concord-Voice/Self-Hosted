@@ -18,13 +18,13 @@ CVSL application artifact families:
 
 - **61** Go modules linked into the control-plane runtime binaries. The image
   ships **three** Go binaries — `main` (`./cmd/server`), `migrate-media` and
-  `mfa-rekey` (`services/control-plane/Dockerfile:39-41,57-59`) — and the table
+  `mfa-rekey` (`services/control-plane/Dockerfile`) — and the table
   is the union of what all three link. The image also carries the admin portal
   bundle below, so it is not Go-only.
 - **142** npm packages in the media-plane production bundle
 - **6** npm packages in the admin portal production bundle (`client/admin`),
   compiled by the `admin-ui-builder` stage and copied into the control-plane
-  runtime image at `/admin-ui` (`services/control-plane/Dockerfile:8,66`)
+  runtime image at `/admin-ui` (`services/control-plane/Dockerfile`)
 
 (Counts exclude Concord Voice's own private packages — `@concordvoice/media-plane`
 and `@concordvoice/admin` — and the local stub override
@@ -366,7 +366,7 @@ bundle (services/media-plane):
 The following npm packages are included in the admin portal production bundle
 (client/admin). The `admin-ui-builder` stage compiles them and the resulting
 `dist` is copied into the control-plane runtime image at `/admin-ui`
-(`services/control-plane/Dockerfile:8,66`), so they are distributed with that
+(`services/control-plane/Dockerfile`), so they are distributed with that
 image even though the image's Go table above lists only linked Go modules.
 
 Versions here are resolved from `client/admin/package-lock.json` and are

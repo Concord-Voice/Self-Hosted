@@ -17,6 +17,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
+	concordws "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/google/uuid"
 	gorillaWS "github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -64,7 +65,7 @@ func waitForVoiceStateAction(
 	wantType, wantAction, wantUserID string,
 ) voiceWireEnvelope {
 	t.Helper()
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	for {
 		var envelope voiceWireEnvelope
 		require.NoError(t, conn.ReadJSON(&envelope))
@@ -91,7 +92,7 @@ func waitForVoiceStateActionInChannel(
 	wantType, wantAction, wantUserID, wantChannelID string,
 ) voiceWireEnvelope {
 	t.Helper()
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	for {
 		var envelope voiceWireEnvelope
 		require.NoError(t, conn.ReadJSON(&envelope))
@@ -705,9 +706,27 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 	assert.Equal(t, http.StatusOK, ringResp.Code, "re-ringing DM after room_empty must not hit 409 Conflict")
 }
 
+// clearRecordingHub records the clear plans it passes on to the real hub. The hub
+// may close a viewer's socket without the clear frame when another write is in
+// flight, so the plan is where a test can assert who is told, without a race.
+type clearRecordingHub struct {
+	*concordws.Hub
+	clears []presence.DeliveryPlan
+}
+
+func (h *clearRecordingHub) DeliverRichPresenceClearsThenDisconnect(
+	ctx context.Context,
+	plans []presence.DeliveryPlan,
+	recipients map[uuid.UUID]bool,
+) error {
+	h.clears = append(h.clears, plans...)
+	return h.Hub.DeliverRichPresenceClearsThenDisconnect(ctx, plans, recipients)
+}
+
 func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
-	sub := newTestSubscriber(ts)
+	delivery := &clearRecordingHub{Hub: ts.Hub}
+	sub := newTestSubscriberWithDelivery(ts, ts.Hub, nil, delivery)
 
 	var disconnects atomic.Int32
 	sub.SetDisconnectAllRichPresenceClientsHookForTest(func() {
@@ -739,9 +758,11 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 		true,
 	))
 
-	peerBV2Conn := connectSoftPresenceWSClient(t, ts, peerB, true)
-	synchronizeVoiceWireClient(t, peerBV2Conn)
-
+	// No participant is connected before Peer A drops. Clearing Peer A closes every
+	// viewer's socket, and a participant whose last socket closes goes offline,
+	// which hides that participant's own Rich Presence in the background. That
+	// would race the assertions on Peer B below. The clear is asserted on its
+	// delivery plan instead.
 	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
 	for idx, u := range []testhelpers.TestUser{peerA, peerB, peerC} {
 		sub.HandleJoined(mustJSON(t, map[string]interface{}{
@@ -752,7 +773,6 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 			"timestamp": base.Add(time.Duration(idx) * time.Second).Format(time.RFC3339Nano),
 		}))
 	}
-	waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "joined", peerC.ID)
 
 	store := presence.NewActivityStore(ts.Redis)
 	for _, u := range []testhelpers.TestUser{peerA, peerB, peerC} {
@@ -775,13 +795,13 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 		"timestamp":      uncleanA.Format(time.RFC3339Nano),
 	}))
 	assert.Equal(t, int32(0), disconnects.Load(), "Group DM soft-disconnect must not disconnect Rich Presence clients")
-
-	// ClearPrivateCall delivers rich_presence_clear on Peer B's active WS before
-	// closing the socket for privacy refresh; reconnect afterwards to observe
-	// peerA's soft_disconnected state in voice_roster_snapshot and subsequent reclaim.
-	clearFrame := waitForVoiceWireType(t, peerBV2Conn, "rich_presence_clear")
-	assert.Equal(t, peerA.ID, clearFrame.Data["user_id"])
-	assert.Equal(t, string(presence.CategoryPrivateCall), clearFrame.Data["category"])
+	require.Len(t, delivery.clears, 1, "only the soft-disconnected peer must be cleared")
+	assert.Equal(t, uuid.MustParse(peerA.ID), delivery.clears[0].SenderID)
+	assert.Equal(t, presence.CategoryPrivateCall, delivery.clears[0].Category)
+	assert.Equal(t, map[uuid.UUID]bool{
+		uuid.MustParse(peerB.ID): true,
+		uuid.MustParse(peerC.ID): true,
+	}, delivery.clears[0].ClearRecipients)
 
 	_, peerAFound, err := store.Get(context.Background(), uuid.MustParse(peerA.ID), presence.CategoryPrivateCall)
 	require.NoError(t, err)
@@ -796,12 +816,13 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 		assert.Equal(t, 2, payload.ParticipantCount, "remaining active Group DM peer %s must immediately reflect participant_count=2", u.Username)
 	}
 
-	peerBV2Reconnected := connectSoftPresenceWSClient(t, ts, peerB, true)
-	snapFrame := waitForVoiceWireType(t, peerBV2Reconnected, "voice_roster_snapshot")
+	// Peer B connects now to observe Peer A's soft_disconnected state and the reclaim.
+	peerBV2Conn := connectSoftPresenceWSClient(t, ts, peerB, true)
+	snapFrame := waitForVoiceWireType(t, peerBV2Conn, "voice_roster_snapshot")
 	dmCalls, ok := snapFrame.Data["dm_calls"].(map[string]interface{})
-	require.True(t, ok, "reconnected v2 client must receive dm_calls in voice_roster_snapshot")
+	require.True(t, ok, "v2 client must receive dm_calls in voice_roster_snapshot")
 	dmEntry, ok := dmCalls[convID].(map[string]interface{})
-	require.True(t, ok, "reconnected v2 snapshot must include active Group DM call")
+	require.True(t, ok, "v2 snapshot must include active Group DM call")
 	assert.Equal(t, callID.String(), dmEntry["call_id"])
 	participants, ok := dmEntry["participants"].([]interface{})
 	require.True(t, ok)
@@ -812,8 +833,8 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 			foundPeerASoft = true
 		}
 	}
-	assert.True(t, foundPeerASoft, "reconnected v2 snapshot must reflect Peer A as soft_disconnected")
-	synchronizeVoiceWireClient(t, peerBV2Reconnected)
+	assert.True(t, foundPeerASoft, "v2 snapshot must reflect Peer A as soft_disconnected")
+	synchronizeVoiceWireClient(t, peerBV2Conn)
 
 	// Peer A reclaims -> dm_voice_state_update(joined) carries reclaimed=true AND active call_id,
 	// and Peer B/C participant_count returns to 3 with 0 Rich Presence disconnects.
@@ -825,7 +846,7 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 		"username":  peerA.Username,
 		"timestamp": reclaimA.Format(time.RFC3339Nano),
 	}))
-	reclaimFrame := waitForVoiceStateAction(t, peerBV2Reconnected, "dm_voice_state_update", "joined", peerA.ID)
+	reclaimFrame := waitForVoiceStateAction(t, peerBV2Conn, "dm_voice_state_update", "joined", peerA.ID)
 	assert.Equal(t, true, reclaimFrame.Data["reclaimed"])
 	assert.Equal(t, callID.String(), reclaimFrame.Data["call_id"], "reclaimed dm_voice_state_update(joined) must include active call_id")
 	assert.Equal(t, int32(0), disconnects.Load())

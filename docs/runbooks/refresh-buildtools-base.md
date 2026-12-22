@@ -76,7 +76,8 @@ The publish job runs only when dispatched from `main`; a dispatch from any
 other branch skips both jobs. Both jobs install Docker CE the same way as the
 MinIO publisher: the downloaded Docker signing key must have primary
 fingerprint `9DC858229FC7DD38854AE2D88D81803C0EBFCD88`, apt pins that key in
-`Signed-By:`, and the Engine packages are installed at exact versions.
+`Signed-By:`, and the Engine packages are installed at exact versions. The install
+allows downgrades, because the runner image can ship newer packages than the pins.
 `scripts/tests/test-publish-minio-engine-pins.py` enforces both publishers.
 
 The hosted amd64 publish job installs Docker CE from Docker's signed Ubuntu
@@ -167,7 +168,7 @@ If any step fails, the workflow exits non-zero. Common failure modes:
 | Failure | Likely cause | Fix |
 | --- | --- | --- |
 | Docker CE installation fails (step 2) | Apt repository, package or daemon startup failure | Stop publication and inspect the failed step; do not bypass the install or guard. |
-| Docker CE installation fails in `smoke-arm64`, after the push | The arm64 runner ships newer Docker packages than the pinned versions | The image is published but has no native arm64 smoke. Before you pin it, run the arm64 platform image under QEMU emulation and record the result in the PR and in §11. Do not dispatch again to get a green run: that publishes a second image under the same date tag. |
+| Docker CE installation fails in `smoke-arm64`, after the push | Apt repository, package or daemon startup failure | The image is published but has no native arm64 smoke. Before you pin it, run the arm64 platform image under QEMU emulation and record the result in the PR and in §11. Do not dispatch again to get a green run: that publishes a second image under the same date tag. |
 | Docker server guard refuses (step 3 or native arm64 guard) | Old, unavailable or invalid daemon response | Stop publication; restore a compliant runner through its approved maintenance path. Do not bypass the guard or substitute the client/remote BuildKit version. |
 | GHCR auth fails (step 5) | `GITHUB_TOKEN` scope issue | Verify `permissions: packages: write` is set on the publish job |
 | Build push hangs >25 min | GHA runner network slow | Re-dispatch; the timeout-minutes is 30 |

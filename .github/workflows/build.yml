@@ -1266,7 +1266,7 @@ jobs:
           '
 
       # #2178: the media-plane compose healthcheck probes /health with BusyBox
-      # wget, which node:24-alpine ships but no apk line in the Dockerfile
+      # wget, which node:26-alpine ships but no apk line in the Dockerfile
       # installs. If a future base-image bump drops it, the healthcheck starts
       # failing silently and every SCOPED media deploy then fails `--wait` —
       # a deploy-time failure with no PR-time signal. Assert it here instead.

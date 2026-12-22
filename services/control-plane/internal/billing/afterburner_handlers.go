@@ -13,9 +13,9 @@ import (
 	"github.com/lib/pq"
 	"github.com/stripe/stripe-go/v87"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
 )
 
 const (

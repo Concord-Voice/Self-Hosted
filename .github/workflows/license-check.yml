@@ -24,7 +24,7 @@ name: License Check
 # client/admin was previously absent from this workflow entirely — neither in
 # the path filters nor in any job — even though its bundle is compiled by the
 # admin-ui-builder stage and shipped inside the control-plane runtime image
-# (services/control-plane/Dockerfile:8,66). Its licences were therefore never
+# (services/control-plane/Dockerfile). Its licences were therefore never
 # gated. Added with the drift guard (#2886).
 
 on:
