@@ -272,11 +272,11 @@ func computeConnectedActivitySettingsRecipients(
 	delivery Delivery,
 	userID uuid.UUID,
 	before, after ActivityPolicySettings,
-	allowAbsentCategory bool,
+	hiddenSender bool,
 ) (activitySettingsRecipients, error) {
 	clients, supported := delivery.(connectedActivityClientProvider)
 	if !supported {
-		return computeActivitySettingsRecipients(ctx, dependencies, userID, before, after, allowAbsentCategory)
+		return computeActivitySettingsRecipients(ctx, dependencies, userID, before, after, hiddenSender)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -287,7 +287,7 @@ func computeConnectedActivitySettingsRecipients(
 		// stored scope and generation before cleanup may delete its evidence.
 		dependencies.connected = []uuid.UUID{}
 	}
-	return computeActivitySettingsRecipients(ctx, dependencies, userID, before, after, allowAbsentCategory)
+	return computeActivitySettingsRecipients(ctx, dependencies, userID, before, after, hiddenSender)
 }
 
 // resolveConnectedSettingsAudience batches only audience queries/authorization.
@@ -321,14 +321,14 @@ func computeActivitySettingsRecipients(
 	dependencies activitySettingsRecipientDependencies,
 	userID uuid.UUID,
 	before, after ActivityPolicySettings,
-	allowAbsentCategory bool,
+	hiddenSender bool,
 ) (activitySettingsRecipients, error) {
 	if dependencies.db == nil || dependencies.builder == nil || dependencies.store == nil {
 		return nil, errors.New("rich-presence settings recipient resolver unavailable")
 	}
 	recipients := make(activitySettingsRecipients)
 	serverRecipients, serverActive, err := changedServerSettingsRecipients(
-		ctx, dependencies, userID, before, after, allowAbsentCategory,
+		ctx, dependencies, userID, before, after, hiddenSender,
 	)
 	if err != nil {
 		return nil, err
@@ -337,7 +337,7 @@ func computeActivitySettingsRecipients(
 		recipients[CategoryServerVoice] = serverRecipients
 	}
 	privateRecipients, privateActive, err := changedPrivateSettingsRecipients(
-		ctx, dependencies, userID, before, after, allowAbsentCategory,
+		ctx, dependencies, userID, before, after, hiddenSender,
 	)
 	if err != nil {
 		return nil, err
@@ -356,18 +356,28 @@ func changedServerSettingsRecipients(
 	dependencies activitySettingsRecipientDependencies,
 	userID uuid.UUID,
 	before, after ActivityPolicySettings,
-	allowAbsentCategory bool,
+	hiddenSender bool,
 ) (map[uuid.UUID]bool, bool, error) {
 	if !serverActivityPolicyChanged(before, after) {
 		return nil, false, nil
 	}
-	return currentServerSettingsRecipients(
+	tier := maxEnabledServerTier(before, after)
+	recipients, active, err := currentServerSettingsRecipients(
 		ctx,
 		dependencies,
 		userID,
-		maxEnabledServerTier(before, after),
+		tier,
 		before.MasterEnabled && before.ServerVoiceTier != TierOff,
-		allowAbsentCategory,
+		hiddenSender,
+	)
+	if err == nil || !hiddenSender {
+		return recipients, active, err
+	}
+	return supersededGenerationRecipients(
+		ctx, dependencies.store, userID, CategoryServerVoice, err,
+		func(channelID uuid.UUID) (map[uuid.UUID]bool, error) {
+			return serverSettingsRecipientsFromChannel(ctx, dependencies, userID, channelID, tier)
+		},
 	)
 }
 
@@ -376,19 +386,121 @@ func changedPrivateSettingsRecipients(
 	dependencies activitySettingsRecipientDependencies,
 	userID uuid.UUID,
 	before, after ActivityPolicySettings,
-	allowAbsentCategory bool,
+	hiddenSender bool,
 ) (map[uuid.UUID]bool, bool, error) {
 	if !privateActivityPolicyChanged(before, after) {
 		return nil, false, nil
 	}
-	return currentPrivateSettingsRecipients(
+	tier := maxEnabledPrivateTier(before, after)
+	recipients, active, err := currentPrivateSettingsRecipients(
 		ctx,
 		dependencies,
 		userID,
-		maxEnabledPrivateTier(before, after),
+		tier,
 		before.MasterEnabled,
-		allowAbsentCategory,
+		hiddenSender,
 	)
+	if err == nil || !hiddenSender {
+		return recipients, active, err
+	}
+	return supersededGenerationRecipients(
+		ctx, dependencies.store, userID, CategoryPrivateCall, err,
+		func(uuid.UUID) (map[uuid.UUID]bool, error) {
+			return privateSettingsRecipientsFromConversation(ctx, dependencies, userID, tier)
+		},
+	)
+}
+
+// supersededGenerationRecipients names the audience of a stored badge that a
+// newer event in the same voice channel or call has overtaken. That is an
+// ordinary race, not lost evidence: one participant's reconnect advances every
+// peer's lifecycle before each peer is republished, so a peer who hides in that
+// window has a stored generation that is no longer current. Failing closed there
+// disconnected every Rich Presence client on the replica.
+//
+// The lifecycle must name the stored badge's own channel or call, both before
+// and after the audience is read, so a concurrent move to another scope cannot
+// supply the wrong audience. Every other failure returns cause unchanged and
+// the caller still fails closed.
+func supersededGenerationRecipients(
+	ctx context.Context,
+	store *ActivityStore,
+	userID uuid.UUID,
+	category Category,
+	cause error,
+	audience func(sourceToken uuid.UUID) (map[uuid.UUID]bool, error),
+) (map[uuid.UUID]bool, bool, error) {
+	state, found, err := store.Get(ctx, userID, category)
+	if err != nil || !found {
+		return nil, false, errors.Join(cause, err)
+	}
+	superseded, err := store.isSupersededGeneration(ctx, userID, category, state)
+	if err != nil || !superseded {
+		return nil, false, errors.Join(cause, err)
+	}
+	recipients, err := audience(state.SourceToken)
+	if err != nil {
+		return nil, false, errors.Join(cause, err)
+	}
+	superseded, err = store.isSupersededGeneration(ctx, userID, category, state)
+	if err != nil || !superseded {
+		return nil, false, errors.Join(cause, err)
+	}
+	return recipients, true, nil
+}
+
+// serverSettingsRecipientsFromChannel names the audience of a stored Server
+// Voice badge from its own channel, which is its source token.
+func serverSettingsRecipientsFromChannel(
+	ctx context.Context,
+	dependencies activitySettingsRecipientDependencies,
+	userID, channelID uuid.UUID,
+	tier Tier,
+) (map[uuid.UUID]bool, error) {
+	var serverID uuid.UUID
+	if err := dependencies.db.QueryRowContext(ctx,
+		`SELECT server_id FROM channels WHERE id = $1`, channelID,
+	).Scan(&serverID); err != nil {
+		return nil, fmt.Errorf("read superseded server voice scope: %w", err)
+	}
+	return visibleServerSettingsRecipients(ctx, dependencies, userID, serverID, channelID, tier)
+}
+
+// privateSettingsRecipientsFromConversation names the audience of a superseded
+// Private Call badge. The event that superseded it may be a participant leaving,
+// so every conversation member is included with the current participants.
+func privateSettingsRecipientsFromConversation(
+	ctx context.Context,
+	dependencies activitySettingsRecipientDependencies,
+	userID uuid.UUID,
+	tier Tier,
+) (map[uuid.UUID]bool, error) {
+	conversationID, err := privateCallRowConversation(ctx, dependencies.db, userID)
+	if err != nil {
+		return nil, err
+	}
+	recipients, err := privateSettingsRecipients(
+		ctx, dependencies.db, userID, conversationID, tier, dependencies.connected,
+	)
+	if err != nil {
+		return nil, err
+	}
+	members, err := resolveConnectedSettingsAudience(ctx, dependencies.connected,
+		func(batch []uuid.UUID) (map[uuid.UUID]bool, error) {
+			return queryBoundedSettingsRecipients(ctx, dependencies.db, `
+				SELECT user_id FROM dm_participants
+				WHERE conversation_id = $1 AND user_id <> $2
+				  AND ($4::uuid[] IS NULL OR user_id = ANY($4::uuid[]))
+				ORDER BY user_id
+				LIMIT $3
+			`, conversationID, userID, activitySettingsRecipientLimit+1,
+				settingsConnectedCandidateArray(batch))
+		})
+	if err != nil {
+		return nil, err
+	}
+	mergeAudience(recipients, members)
+	return recipients, nil
 }
 
 func serverActivityPolicyChanged(before, after ActivityPolicySettings) bool {
@@ -954,6 +1066,14 @@ func privateSettingsRecipientsFromRow(
 	tier Tier,
 	connected []uuid.UUID,
 ) (map[uuid.UUID]bool, error) {
+	conversationID, err := privateCallRowConversation(ctx, db, userID)
+	if err != nil {
+		return nil, err
+	}
+	return privateSettingsRecipients(ctx, db, userID, conversationID, tier, connected)
+}
+
+func privateCallRowConversation(ctx context.Context, db DBTX, userID uuid.UUID) (uuid.UUID, error) {
 	var conversationID uuid.UUID
 	var calls int
 	if err := db.QueryRowContext(ctx, `
@@ -961,12 +1081,12 @@ func privateSettingsRecipientsFromRow(
 		FROM dm_voice_participants WHERE user_id = $1 AND disconnected_at IS NULL
 		ORDER BY conversation_id LIMIT 1
 	`, userID).Scan(&conversationID, &calls); err != nil {
-		return nil, fmt.Errorf("read private call settings scope: %w", err)
+		return uuid.Nil, fmt.Errorf("read private call settings scope: %w", err)
 	}
 	if calls != 1 {
-		return nil, errors.New("rich-presence private settings scope is not unique")
+		return uuid.Nil, errors.New("rich-presence private settings scope is not unique")
 	}
-	return privateSettingsRecipients(ctx, db, userID, conversationID, tier, connected)
+	return conversationID, nil
 }
 
 // nil preserves the legacy resolver; a present empty batch selects nobody.
