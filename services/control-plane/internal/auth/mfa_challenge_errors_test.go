@@ -476,9 +476,34 @@ func TestSuspiciousMachineChallengeEmitsSuccessEvent(t *testing.T) {
 	require.True(t, middleware.NightwatchHandled(c))
 }
 
+func TestPreMFASessionPairedOnlyRefresh(t *testing.T) {
+	enabledAt := time.Now().UTC()
+	db := sql.OpenDB(mfaEnabledAtConnector{enabledAt: enabledAt})
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	// A paired method is usable at primary sign-in but cannot answer an upgrade.
+	stub := &mfaMethodsStub{loginErr: ErrMFAProofUnavailable}
+	h := &Handler{db: db, mfaChecker: stub, log: logger.NewWithWriter(io.Discard)}
+	fresh := models.RefreshToken{UserID: "user-fixture", CreatedAt: enabledAt.Add(time.Second)}
+	c, resp := newMFAChallengeRecorder()
+	require.False(t, h.checkPreMFASessionLock(c, fresh))
+	require.Empty(t, resp.Body.String())
+	require.Zero(t, stub.loginCalls)
+	older := fresh
+	older.CreatedAt = enabledAt.Add(-time.Second)
+	c, resp = newMFAChallengeRecorder()
+	require.True(t, h.checkPreMFASessionLock(c, older))
+	require.Equal(t, http.StatusInternalServerError, resp.Code)
+	c, resp = newMFAChallengeRecorder()
+	require.True(t, h.handleSuspiciousMachineID(c, fresh))
+	require.Equal(t, http.StatusInternalServerError, resp.Code)
+	require.Equal(t, 2, stub.loginCalls)
+}
+
 func TestPreMFASessionRecoveryOnlyMethodsNeedNoUpgrade(t *testing.T) {
 	stub := &mfaMethodsStub{enabledMethods: []string{"backup_code"}}
-	h := &Handler{mfaChecker: stub, log: logger.NewWithWriter(io.Discard)}
+	db := sql.OpenDB(mfaEnabledAtConnector{enabledAt: time.Now().UTC()})
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	h := &Handler{db: db, mfaChecker: stub, log: logger.NewWithWriter(io.Discard)}
 	c, rec := newMFAChallengeRecorder()
 
 	blocked := h.checkPreMFASessionLock(c, models.RefreshToken{UserID: "user-fixture"})
@@ -506,7 +531,7 @@ func TestPreMFASessionDependencyFailuresBlockRefresh(t *testing.T) {
 		db      *sql.DB
 		checker *mfaMethodsStub
 	}{
-		{name: "login method lookup", checker: &mfaMethodsStub{loginErr: errors.New("method store unavailable")}},
+		{name: "login method lookup", db: enabledDB, checker: &mfaMethodsStub{loginErr: errors.New("method store unavailable")}},
 		{name: "enablement timestamp lookup", db: missingDB, checker: &mfaMethodsStub{loginMethods: []string{"totp"}}},
 		{name: "challenge issuance", db: enabledDB, checker: &mfaMethodsStub{loginMethods: []string{"totp"}, upgradeErr: errors.New("challenge store unavailable")}},
 		{name: "challenge response", db: enabledDB, checker: &mfaMethodsStub{loginMethods: []string{"totp"}, loginErr: errors.New("method store unavailable"), loginErrAfter: 1, challengeTok: "challenge-token"}},

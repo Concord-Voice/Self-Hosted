@@ -87,6 +87,9 @@ var agInventory = map[string]map[string]agColumn{
 		"mfa_enabled":                {Class: agNonMaterial, Change: `TRUE`},
 		"mfa_methods":                {Class: agNonMaterial, Change: `ARRAY['totp']`}, // spec §6.5: mirror, not material
 		"recovery_only_methods":      {Class: agNonMaterial, Change: `ARRAY['totp']`},
+		"email_phone_hardened":       {Class: agNonMaterial, Change: `TRUE`},
+		"email_phone_revision":       {Class: agNonMaterial, Change: `1`}, // Fences challenges independently of credential versions.
+		"last_login_mfa_method":      {Class: agNonMaterial, Change: `'email_phone'`},
 		"recovery_hardened":          {Class: agNonMaterial, Change: `FALSE`},
 		"backup_email":               {Class: agNonMaterial, Change: `'b@example.test'`}, // C5's user_backup_addresses owns backup-address maturity
 		"mfa_enabled_at":             {Class: agNonMaterial, Change: `now()`},
