@@ -66,9 +66,18 @@ except ImportError:
     print("[ERROR] PyYAML not available for workflow parsing", file=sys.stderr)
     sys.exit(10)
 
+
+class NoMerge(yaml.SafeLoader):
+    """Merge keys read differently between YAML readers, so refuse them."""
+    def flatten_mapping(self, node):
+        if any(k.tag == "tag:yaml.org,2002:merge" for k, _ in node.value):
+            raise yaml.constructor.ConstructorError(None, None, f"merge keys are refused (line {node.start_mark.line + 1})")
+        super().flatten_mapping(node)
+
+
 path = sys.argv[1]
 with open(path) as f:
-    doc = yaml.safe_load(f)
+    doc = yaml.load(f, Loader=NoMerge)
 if not isinstance(doc, dict):
     sys.exit(0)
 jobs = doc.get("jobs") or {}
@@ -186,7 +195,7 @@ def local_callee_hosted(uses):
         return False
     try:
         with open(uses[2:]) as f:
-            callee = yaml.safe_load(f)
+            callee = yaml.load(f, Loader=NoMerge)
     except (OSError, yaml.YAMLError):
         return False
     callee_jobs = callee.get("jobs") if isinstance(callee, dict) else None
@@ -211,7 +220,7 @@ for job_name, job in jobs.items():
         routes[job_name] = {}
         continue
     try:
-        spec = yaml.safe_load(spec_text) or {}
+        spec = yaml.load(spec_text, Loader=NoMerge) or {}
     except yaml.YAMLError:
         spec = None
     if not isinstance(spec, dict):
