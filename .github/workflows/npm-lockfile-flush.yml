@@ -330,6 +330,7 @@ jobs:
       - name: Apply the refreshed lockfiles
         run: |
           set -euo pipefail
+          test -z "$(find "$RUNNER_TEMP/flush" ! -type f ! -type d -print -quit)" || { echo "::error::flush artifact holds a non-regular file"; exit 1; }
           cp "$RUNNER_TEMP/flush/package-lock.json" package-lock.json
           cp "$RUNNER_TEMP/flush/client/admin/package-lock.json" client/admin/package-lock.json
           cp "$RUNNER_TEMP/flush/services/media-plane/package-lock.json" services/media-plane/package-lock.json

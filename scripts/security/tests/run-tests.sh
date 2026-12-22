@@ -725,6 +725,11 @@ test_ioc_refresh_workflow_uses_valid_comment_queries() {
   local workflow="$REPO_ROOT/.github/workflows/refresh-ioc-list.yml"
   ! grep -q -- '--jq --arg' "$workflow" \
     || { echo "gh api --jq does not accept jq's --arg option" >&2; return 1; }
+  # gh refuses --slurp together with --jq, so the filter must be a separate jq.
+  ! grep -qE -- '(^|[[:space:]])--jq([[:space:]]|$)' "$workflow" \
+    || { echo "a paginated --slurp lookup must pipe to jq, not use --jq" >&2; return 1; }
+  [[ "$(grep -Fc -- '--field "body=@$body_file"' "$workflow")" -eq 4 ]] \
+    || { echo "comment bodies must be read from the file, not expanded into an argument" >&2; return 1; }
 
   local paginated_count
   paginated_count=$(grep -Fc 'gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments"' "$workflow" || true)
@@ -786,6 +791,36 @@ test_ioc_refresh_guard_removal_requires_review() {
   [[ $exit_code -eq 1 ]] || { echo "expected removal to require review with exit 1, got $exit_code: $output" >&2; return 1; }
   echo "$output" | grep -q 'removals require security review' \
     || { echo "expected removal review reason, got: $output" >&2; return 1; }
+}
+
+test_ioc_refresh_guard_report_escapes_feed_text() {
+  local tmpdir; tmpdir=$(setup_ioc_refresh_guard_repo)
+  trap "rm -rf $tmpdir" RETURN
+  cd "$tmpdir"
+  write_ioc_refresh_head scripts/security/iocs/shai-hulud-2.0.txt \
+    alpha-package bravo-package $'charlie\x1b[0m' 'delta```@example' "echo$(printf 'e%.0s' {1..3000})"
+
+  local output exit_code=0
+  output=$("$REFRESH_GUARD" --base-ref HEAD --skip-provenance 2>&1) || exit_code=$?
+  [[ $exit_code -eq 1 ]] || { echo "expected invalid names to fail with exit 1, got $exit_code: $output" >&2; return 1; }
+  [[ "$output" != *'`'* && "$output" != *$'\x1b'* ]] \
+    || { echo "feed text must not carry backticks or control characters: $output" >&2; return 1; }
+  grep -qxF -- '- delta???@example' <<<"$output" \
+    || { echo "expected the escaped name, got: $output" >&2; return 1; }
+  [[ $(awk '{ if (length > m) m = length } END { print m }' <<<"$output") -le 400 ]] \
+    || { echo "a long feed name must be cut" >&2; return 1; }
+}
+
+test_ioc_refresh_workflow_fences_the_guard_report() {
+  local workflow="$REPO_ROOT/.github/workflows/refresh-ioc-list.yml" fences reports
+  # shellcheck disable=SC2016
+  fences=$(grep -Fc '```text' "$workflow")
+  # Each place that publishes the report: two step summaries, the PR body, two comments.
+  # shellcheck disable=SC2016
+  reports=$(grep -cE '"\$\(cat /tmp/ioc-refresh-guard\.md\)"|^            cat /tmp/ioc-refresh-guard\.md$|steps\.guard\.outputs\.report' "$workflow")
+  # One more `cat` writes the raw report to GITHUB_OUTPUT, which is not rendered.
+  [[ $fences -eq 5 && $reports -eq 6 ]] \
+    || { echo "expected 5 fenced reports, got $fences fences and $reports uses" >&2; return 1; }
 }
 
 test_ioc_refresh_guard_lockfile_collision_fails() {
@@ -880,6 +915,30 @@ test_runner_linter_superci_route_not_allowlisted_fails() {
   output=$("$RUNNER_LINTER" 2>&1) || exit_code=$?
   [[ $exit_code -eq 1 ]] || { echo "expected exit 1 for an unlisted route label, got $exit_code: $output" >&2; return 1; }
   echo "$output" | grep -qF "$superci_label" || { echo "expected the route label in the FAIL line, got: $output" >&2; return 1; }
+}
+
+test_runner_linter_merge_keys_fail() {
+  local tmpdir fixture place exit_code output
+  tmpdir=$(setup_workflow_test_repo "superci-routed.yml")
+  trap "rm -rf $tmpdir" RETURN
+  cd "$tmpdir"
+  printf '%s\n' "$superci_label" > scripts/security/self-hosted-runner-allowlist.txt
+  fixture=.github/workflows/fixture.yml
+  "$RUNNER_LINTER" >/dev/null 2>&1 || { echo "expected the allowlisted fixture to pass before the edit" >&2; return 1; }
+  # YAML readers resolve `<<` differently, in the workflow itself and in the text passed to the route.
+  cp "$fixture" original.yml
+  for place in workflow route; do
+    if [[ $place == workflow ]]; then
+      sed 's/^  shard:$/&\n    <<: { timeout-minutes: 5 }/' original.yml > "$fixture"
+    else
+      sed 's/control-plane: {/& <<: { count: 1 },/' original.yml > "$fixture"
+    fi
+    grep -qF '<<' "$fixture" || { echo "the $place fixture was not edited" >&2; return 1; }
+    exit_code=0
+    output=$("$RUNNER_LINTER" 2>&1) || exit_code=$?
+    # The workflow itself fails to parse (10); a route that cannot be read is a finding (1).
+    [[ $exit_code -eq 1 || $exit_code -eq 10 ]] || { echo "expected a failure for a merge key in the $place, got $exit_code: $output" >&2; return 1; }
+  done
 }
 
 test_runner_linter_superci_unpinned_route_warns() {
