@@ -60,6 +60,7 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 - **Afterburner:** A pledge that joins a server boost at a cycle rollover is now charged for the cycle it funds. Before, its first cycle was free while the pledge counted as active. A database error while loading a boost for its cycle check is now logged, where the boost was skipped without a trace.
 - **Billing & Entitlements:** Applied the Founders-50 discount to Mach 2 and Mach 3 server boosts in addition to Mach 1 while founders pricing is active.
 - **Invites:** Vanity invite downgrade grace windows now update only on actual Mach 2 entitlement transitions instead of resetting on replayed billing reconciles, and vanity invite updates bind through Gin's bounded JSON validator.
+- **Directory:** If the database fails while a directory invite is being rotated, the server now logs the error and returns a server error. It used to say that the server was not listed.
 - **Directory:** Operators now see a warning if the audit log cannot record a denied moderation request. The request still returns 403.
 - **Voice:** If bandwidth limits keep changing during connection setup, the server stops retrying and closes the pending transport. It also stops applying limits when the caller leaves.
 - **Voice:** Enabling NSFW on a channel during a category update now refreshes who can see existing voice activity. A plan upgrade during connection setup applies the new bandwidth limit to the pending transport.
@@ -69,6 +70,7 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 ### Security
 
+- **Container images:** The media plane and the admin portal build now use Node.js 26.15.1, which fixes a critical memory corruption flaw in `JSON.parse` that a remote client can trigger ([CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability)). Update every server that runs the media plane.
 - **Phone MFA:** Installations with an account policy can now block the use of a code or saved approval after the original permission expires or is withdrawn ([#700](https://github.com/Concord-Voice/Self-Hosted/issues/700)).
 
 ## [0.5.0] - 2026-12-17
