@@ -454,7 +454,7 @@ services:
         condition: service_started
       redis:
         condition: service_healthy
-    # BusyBox wget ships in node:26-alpine (same basis as the nats healthcheck
+    # BusyBox wget ships in node:24-alpine (same basis as the nats healthcheck
     # above); --spider writes nothing, so this also satisfies the production
     # overlay's read_only + cap_drop: ALL + tmpfs-only hardening. Paired with
     # `docker compose up --wait` in concord-ctl.sh rebuild — without a
