@@ -76,6 +76,39 @@ func TestWriterAcceptsAuthorityRefusalReasons(t *testing.T) {
 	})
 }
 
+// TestWriterAcceptsAuthorityTrustReasons pins the two codes the authority
+// client's poll reports into the closed schema. Neither carries evidence. The
+// control case proves the fixture would count a refusal.
+func TestWriterAcceptsAuthorityTrustReasons(t *testing.T) {
+	for _, tc := range []struct {
+		reason   ReasonCode
+		wire     string
+		severity Severity
+	}{
+		{ReasonAuthorityDelegationRefused, "authority_delegation_refused", SeverityHigh},
+		{ReasonAuthorityTrustHalted, "authority_trust_halted", SeverityCritical},
+	} {
+		t.Run(tc.wire, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			clock := newFakeClock(time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC))
+			w := newWriter(path, ServiceControlPlane, nil, clock.Now, newUUIDv4)
+			// Mutation: leave the code out of the reasons set.
+			w.Emit(context.Background(), Event{EventType: EventSecurityControl, Outcome: OutcomeDenied, Severity: tc.severity, ReasonCode: tc.reason, EvidenceRef: ""})
+			clock.Advance(time.Second)
+			require.NoError(t, w.Close())
+			require.Zero(t, w.Health().ValidationFailures)
+			line := readOneJSONLine(t, path)
+			require.Equal(t, tc.wire, line["reason_code"])
+			require.Equal(t, string(tc.severity), line["severity"])
+		})
+	}
+	t.Run("control: an unknown code is refused", func(t *testing.T) {
+		w := newWriter(filepath.Join(t.TempDir(), "events.jsonl"), ServiceControlPlane, nil, time.Now, newUUIDv4)
+		w.Emit(context.Background(), Event{EventType: EventSecurityControl, Outcome: OutcomeDenied, Severity: SeverityCritical, ReasonCode: "authority_trust_unknown", EvidenceRef: ""})
+		require.Equal(t, uint64(1), w.Health().ValidationFailures)
+	})
+}
+
 func TestWriterRejectsUnknownEnumAndEvidence(t *testing.T) {
 	w := newWriter(filepath.Join(t.TempDir(), "events.jsonl"), ServiceControlPlane, nil, time.Now, newUUIDv4)
 	w.Emit(context.Background(), Event{EventType: EventType("unknown")})
