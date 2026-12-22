@@ -1,10 +1,12 @@
 // Package startup starts the control plane's account-authority client. From a
-// loaded configuration it builds the client and one outbox worker, connects
-// the worker's two hooks to the security-event emitter and the log, and runs
-// the worker until the server's cleanup context ends.
+// loaded configuration it builds the client, its live view of the authority
+// and one outbox worker, connects the worker's hooks and the poll's to the
+// security-event emitter and the log, and runs the worker and the poll until
+// the server's cleanup context ends.
 //
 // It imports nothing under authorityclient/sign: the worker only sends bytes
-// already stored, so the server needs no signing code to run it.
+// already stored and the poll only reads, so the server needs no signing code
+// to run them.
 package startup
 
 import (
@@ -22,6 +24,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/outbox"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 )
 
@@ -40,20 +43,32 @@ const (
 	classUnexpectedState = "authority_outbox_unexpected_state"
 )
 
-// The kinds a failure that carries no SQLSTATE is sorted into, so an operator
-// can tell a deadline from a dead database without the error text.
+// The poll's classes that startup names itself. Poll names the classes of its
+// failures (authority_poll_signer, authority_poll_trust, authority_poll_cak,
+// authority_poll_repin, authority_poll_panic, authority_signer_mismatch).
 const (
-	kindTimeout    = "timeout"
-	kindNetwork    = "network"
-	kindConnection = "connection"
-	kindOther      = "other"
+	classDelegationRefused = "authority_delegation_refused"
+	classDelegationExpired = "authority_delegation_expired"
+	classTrustHalted       = "authority_trust_halted"
+	classTrustUnreadable   = "authority_trust_unreadable"
+)
+
+// The kinds a failure that carries no SQLSTATE is sorted into, so an operator
+// can tell a deadline from a dead database, or a peer certificate that did
+// not verify, without the error text.
+const (
+	kindTimeout     = "timeout"
+	kindCertificate = "certificate"
+	kindNetwork     = "network"
+	kindConnection  = "connection"
+	kindOther       = "other"
 )
 
 // Start runs the client described by cfg. A nil cfg (ACCOUNT_AUTHORITY_URLS
 // unset) starts nothing and returns a wait that returns at once. Otherwise it
-// starts one worker on ctx and returns a wait that returns once the worker
-// has stopped; wait may be called more than once. An error means nothing was
-// started.
+// starts one worker and the poll on ctx and returns a wait that returns once
+// both have stopped; wait may be called more than once. An error means
+// nothing was started.
 func Start(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events securityevent.Emitter, log *slog.Logger) (wait func(), err error) {
 	if cfg == nil {
 		return func() {
@@ -63,35 +78,63 @@ func Start(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events 
 	if db == nil || events == nil || log == nil {
 		return nil, errors.New("startup: Start needs a database, an emitter and a logger")
 	}
-	client, err := cfg.NewClient()
-	if err != nil {
-		return nil, fmt.Errorf("build client: %w", err)
-	}
-	w, err := newWorker(db, client, events, log, time.Now)
-	if err != nil {
-		return nil, fmt.Errorf("build outbox worker: %w", err)
-	}
-	log.Info("account authority client enabled", "realm_id", cfg.RealmID, "authority_urls", len(cfg.URLs))
-	return run(ctx, w.Run), nil
+	_, wait, err = launch(ctx, cfg, db, events, log)
+	return wait, err
 }
 
-// newWorker is the worker with its hooks connected to events and log. Start
-// and the integration test both build it here, so the test exercises the
-// wiring Start uses.
-func newWorker(db *sql.DB, p outbox.Poster, events securityevent.Emitter, log *slog.Logger, now func() time.Time) (*outbox.Worker, error) {
-	h := newHooks(events, log, now)
+// launch is Start once its inputs are checked. It also returns the Live the
+// poll writes, which the integration test reads, so the test runs the wiring
+// Start uses.
+func launch(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events securityevent.Emitter, log *slog.Logger) (*authorityclient.Live, func(), error) {
+	client, err := cfg.NewClient()
+	if err != nil {
+		return nil, nil, fmt.Errorf("build client: %w", err)
+	}
+	live, err := authorityclient.NewLive(cfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("build live view: %w", err)
+	}
+	h := newHooks(events, log, time.Now)
+	w, err := newWorker(db, nudgingPoster{p: client, nudge: live.Nudge}, h)
+	if err != nil {
+		return nil, nil, fmt.Errorf("build outbox worker: %w", err)
+	}
+	ph := h.pollHooks()
+	log.Info("account authority client enabled", "realm_id", cfg.RealmID, "authority_urls", len(cfg.URLs))
+	return live, run(ctx, w.Run, func(ctx context.Context) { live.Poll(ctx, client, ph) }), nil
+}
+
+// newWorker is the worker with its hooks connected to h. Start and the
+// integration test both build it here, so the test exercises the wiring
+// Start uses.
+func newWorker(db *sql.DB, p outbox.Poster, h *hooks) (*outbox.Worker, error) {
 	return outbox.NewWorker(db, p, h.securityEvent, h.failure)
 }
 
-// run starts f on ctx in its own goroutine and returns a wait that returns
-// once f has returned.
-func run(ctx context.Context, f func(context.Context)) (wait func()) {
+// nudgingPoster is the worker's poster: the client, and a nudge to the poll
+// when a send fails its certificate check. After a renew --rotate-tls that is
+// how the client first meets the authority's new key, and the poll then
+// re-pins from the trust file.
+type nudgingPoster struct {
+	p     outbox.Poster
+	nudge func()
+}
+
+func (n nudgingPoster) Post(ctx context.Context, ln send.Lane, ep send.Endpoint, body []byte) (int, []byte, error) {
+	status, resp, err := n.p.Post(ctx, ln, ep, body)
+	if errors.Is(err, send.ErrCertificate) {
+		n.nudge()
+	}
+	return status, resp, err
+}
+
+// run starts each f on ctx in its own goroutine and returns a wait that
+// returns once every f has returned.
+func run(ctx context.Context, fs ...func(context.Context)) (wait func()) {
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		f(ctx)
-	}()
+	for _, f := range fs {
+		wg.Go(func() { f(ctx) })
+	}
 	return wg.Wait
 }
 
@@ -189,26 +232,13 @@ func (h *hooks) failure(op string, err error) {
 	case outbox.OpSend:
 		class = classSend
 	}
-	now := h.now()
-	h.mu.Lock()
-	w := h.windows[class]
-	if w != nil && now.Sub(w.opened) < errorLogWindow {
-		w.suppressed++
-		h.mu.Unlock()
+	args, ok := h.window(class)
+	if !ok {
 		return
 	}
-	args := []any{"failure_class", class}
 	if class == classUnknownOp {
 		args = append(args, "op", op) // a programming error; the worker's ops are fixed constants
 	}
-	if w != nil {
-		args = append(args, "suppressed", w.suppressed, "suppressed_since", w.opened.UTC().Format(time.RFC3339))
-	} else {
-		args = append(args, "suppressed", 0)
-	}
-	h.windows[class] = &logWindow{opened: now}
-	h.mu.Unlock()
-
 	var retry *outbox.RetryError
 	var pqErr *pq.Error
 	switch {
@@ -222,12 +252,125 @@ func (h *hooks) failure(op string, err error) {
 	h.log.Error("account authority outbox failure", args...)
 }
 
-// failureKind sorts an error that carries no SQLSTATE into a fixed kind.
+// window reports whether class may log now. When it may, it opens the
+// class's next window and returns the line's first fields: the class, and the
+// failures suppressed since the last line and when that count began.
+func (h *hooks) window(class string) ([]any, bool) {
+	now := h.now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	w := h.windows[class]
+	if w != nil && now.Sub(w.opened) < errorLogWindow {
+		w.suppressed++
+		return nil, false
+	}
+	args := []any{"failure_class", class}
+	if w != nil {
+		args = append(args, "suppressed", w.suppressed, "suppressed_since", w.opened.UTC().Format(time.RFC3339))
+	} else {
+		args = append(args, "suppressed", 0)
+	}
+	h.windows[class] = &logWindow{opened: now}
+	return args, true
+}
+
+// pollHooks are the poll's signals. Its failures and an expiry log through
+// the same windows as the worker's failures. A refusal, a halt and a trust
+// outage log one ERROR line each, outside the windows: the poll reports each
+// once per cause already. An adoption, a fence and a repin are one INFO line
+// per transition. A refusal, a halt and an outage are also events, with no
+// evidence reference: EvidenceRef takes only a request id, and they have
+// none.
+func (h *hooks) pollHooks() authorityclient.PollHooks {
+	return authorityclient.PollHooks{
+		Refused:    h.refused,
+		Halted:     h.halted,
+		Unreadable: h.unreadable,
+		Failure:    h.pollFailure,
+		Expired:    h.expired,
+		Adopted: func(gen, serial uint64) {
+			h.log.Info("account authority delegation adopted", "gen", gen, "serial", serial)
+		},
+		Fenced: func(f authorityclient.FenceReason) {
+			h.log.Info("account authority signing fenced", "fence", string(f))
+		},
+		Repinned: func(points int) {
+			h.log.Info("account authority TLS points changed", "points", points)
+		},
+	}
+}
+
+// refused reports a delegation the client refuses for signing. The poll
+// calls it once per (gen, serial, reason), and again after that delegation
+// was accepted in between.
+func (h *hooks) refused(why authorityclient.RefusalReason, gen, serial uint64) {
+	h.log.Error("account authority delegation refused",
+		"failure_class", classDelegationRefused, "reason", string(why), "gen", gen, "serial", serial)
+	h.emit(securityevent.SeverityHigh, securityevent.ReasonAuthorityDelegationRefused)
+}
+
+// halted reports the trust halting. The poll calls it once.
+func (h *hooks) halted() {
+	h.log.Error("account authority trust halted", "failure_class", classTrustHalted)
+	h.emit(securityevent.SeverityCritical, securityevent.ReasonAuthorityTrustHalted)
+}
+
+// unreadable reports a trust file outage. The poll calls it once per outage.
+func (h *hooks) unreadable() {
+	h.log.Error("account authority trust unreadable", "failure_class", classTrustUnreadable)
+	h.emit(securityevent.SeverityHigh, securityevent.ReasonAuthorityTrustUnreadable)
+}
+
+// expired logs the delegation signed under leaving its window.
+func (h *hooks) expired(gen, serial uint64) {
+	if args, ok := h.window(classDelegationExpired); ok {
+		h.log.Error("account authority delegation expired", append(args, "gen", gen, "serial", serial)...)
+	}
+}
+
+// pollFailure logs a failed poll read by its class and kind, a failed trust
+// read by its own kind (read, decode or rollback), or a signer mismatch by
+// the field that did not match; never the error text.
+func (h *hooks) pollFailure(class string, err error) {
+	args, ok := h.window(class)
+	if !ok {
+		return
+	}
+	var mismatch *authorityclient.MismatchError
+	var trust *authorityclient.TrustError
+	switch {
+	case errors.As(err, &mismatch):
+		args = append(args, "field", mismatch.Field)
+	case errors.As(err, &trust):
+		args = append(args, "kind", trust.Kind)
+	default:
+		args = append(args, "kind", failureKind(err))
+	}
+	h.log.Error("account authority poll failure", args...)
+}
+
+// emit reports one of the poll's three events. It carries no account id. Each
+// hook logs its line first, so an emitter that panics still leaves the line
+// of a signal the poll does not report again.
+func (h *hooks) emit(sev securityevent.Severity, reason securityevent.ReasonCode) {
+	h.events.Emit(context.Background(), securityevent.Event{
+		EventType:  securityevent.EventSecurityControl,
+		Outcome:    securityevent.OutcomeDenied,
+		Severity:   sev,
+		ReasonCode: reason,
+	})
+}
+
+// failureKind sorts an error that carries no SQLSTATE into a fixed kind. A
+// certificate failure is sorted before a network one, because it keeps its
+// cause, which can be a network error.
 func failureKind(err error) string {
 	var netErr *net.OpError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return kindTimeout
+	case errors.Is(err, send.ErrCertificate):
+		return kindCertificate
 	case errors.As(err, &netErr):
 		return kindNetwork
 	case errors.Is(err, driver.ErrBadConn), errors.Is(err, sql.ErrConnDone):

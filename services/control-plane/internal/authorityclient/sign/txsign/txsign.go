@@ -3,7 +3,8 @@
 // the same transaction, so the authority never receives bytes that are not
 // already stored.
 //
-// TxSign checks, in order: the request's shape and realm; the refusals that
+// TxSign checks, in order: the signing fence, asked of Live.Signing for each
+// request and never kept; the request's shape and realm; the refusals that
 // hold for every operation (only actor user; never evidence that claims an
 // operator's assistance; never `recover`; never a cancel that carries a
 // recovery-key signature, which only the recovery relay may forward); that
@@ -65,8 +66,9 @@ var (
 
 // Request is one authenticated request, before signing.
 type Request struct {
-	// Config names the realm and the CAK's credentials.
-	Config *authorityclient.Config
+	// Live is the client's view of the authority. TxSign asks it for the
+	// Config to sign under, which names the realm and the CAK.
+	Live *authorityclient.Live
 	// UserID and TokenEpoch are the session's user and its credential-epoch
 	// claim ("" when absent), for the credential-epoch guard.
 	UserID, TokenEpoch string
@@ -161,16 +163,21 @@ func refuseAlways(req *Request, p parsed) error {
 // stored row without signing again; one stored with another digest is
 // outbox.ErrDigestMismatch. tx must be READ COMMITTED, or the outbox claim
 // refuses it with outbox.ErrIsolation before anything is signed. Any error
-// leaves nothing written by TxSign, and the caller must roll tx back.
+// leaves nothing written by TxSign, and the caller must roll tx back. While
+// signing is fenced the error wraps authorityclient.ErrSigningFenced.
 func TxSign(ctx context.Context, tx *sql.Tx, req Request) (outbox.Row, error) {
-	if req.Config == nil {
+	if req.Live == nil {
 		return outbox.Row{}, cak.ErrNoConfig
+	}
+	cfg, err := req.Live.Signing(req.AssertedAt)
+	if err != nil {
+		return outbox.Row{}, fmt.Errorf("txsign: %w", err)
 	}
 	p, err := parse(&req)
 	if err != nil {
 		return outbox.Row{}, err
 	}
-	if p.realm != req.Config.RealmID {
+	if p.realm != cfg.RealmID {
 		return outbox.Row{}, ErrRealm
 	}
 	if !sameAccount(p.account, req.UserID) {
@@ -203,7 +210,7 @@ func TxSign(ctx context.Context, tx *sql.Tx, req Request) (outbox.Row, error) {
 	if err := pre(ctx, tx, &req); err != nil {
 		return outbox.Row{}, fmt.Errorf("txsign: %s: %w", p.op, err)
 	}
-	body, err := signBody(&req, p)
+	body, err := signBody(&req, cfg, p)
 	if err != nil {
 		return outbox.Row{}, err
 	}
@@ -233,15 +240,22 @@ func outboxKey(p parsed) (outbox.Key, error) {
 	return outbox.Key{AccountID: account, RequestID: request}, nil
 }
 
-// signBody signs the authorization and returns the body with it filled in.
-func signBody(req *Request, p parsed) ([]byte, error) {
+// signBody signs the authorization with the CAK cfg names and returns the
+// body with it filled in. A CAK that cannot be read, or a CAK on disk other
+// than that one, asks the poll to run at once and read the CAK again. A fence
+// that closed since Signing wraps authorityclient.ErrSigningFenced and asks
+// nothing: the poll already knows.
+func signBody(req *Request, cfg *authorityclient.Config, p parsed) ([]byte, error) {
 	// Checked again here, after the op's precondition: a precondition may
 	// narrow the evidence but must never make it operator-assisted.
 	if req.Evidence.OperatorAssisted != 0 {
 		return nil, ErrOperatorAssisted
 	}
-	k, err := keyFor(req.Config)
+	k, err := keyFor(cfg)
 	if err != nil {
+		if !errors.Is(err, authorityclient.ErrSigningFenced) && !errors.Is(err, cak.ErrNotIssued) {
+			req.Live.Nudge()
+		}
 		return nil, fmt.Errorf("txsign: %w", err)
 	}
 	s, err := authz.Sign(k, authz.Input{

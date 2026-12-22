@@ -2,17 +2,24 @@ package txsign
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/outbox"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/sign/internal/cak"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
@@ -68,15 +75,78 @@ func storedBody(t *testing.T, db *sql.DB, key outbox.Key) []byte {
 }
 
 // userReq is a request for op by a fresh user whose account id is its user
-// id, under the user's current credential epoch.
+// id, under the user's current credential epoch, on a client whose signing
+// is open.
 func userReq(t *testing.T, db *sql.DB, op string) Request {
 	t.Helper()
+	return userReqOn(t, db, newClient(t).open(t), op)
+}
+
+// userReqOn is userReq on c.
+func userReqOn(t *testing.T, db *sql.DB, c *client, op string) Request {
+	t.Helper()
 	user := testdb.CreateUser(t, db).String()
-	cfg := testConfig()
-	req := submitReq(t, cfg, op)
+	req := submitReq(t, c, op)
 	req.UserID = user
-	req.Submit.Intent = intentOf(t, cfg.RealmID, user, uuid.NewString(), op, 1)
+	req.Submit.Intent = intentOf(t, c.r.ID, user, uuid.NewString(), op, 1)
 	return req
+}
+
+// TestTxSignSignsOnceOpen signs with the real CAK: the Config that the open
+// Live issues names it, and the stored body verifies under it.
+func TestTxSignSignsOnceOpen(t *testing.T) {
+	db, _ := signDB(t)
+	runs := enableForTest(t, ac.OpSuspend, nil)
+	c := newClient(t).open(t)
+	req := userReqOn(t, db, c, ac.OpSuspend)
+
+	row, err := inTx(t, db, req)
+	require.NoError(t, err)
+	assert.Equal(t, 1, *runs)
+	sub, err := ac.DecodeSubmit(row.Body)
+	require.NoError(t, err)
+	assert.True(t, ac.VerifyP384(authoritytest.Point(c.r.CAK), sub.CPAuthz, sub.CPAuthzSig),
+		"the signature verifies under the delegation's CAK")
+	a, err := ac.DecodeCPAuthz(sub.CPAuthz)
+	require.NoError(t, err)
+	assert.Equal(t, c.r.ID, a.RealmID)
+}
+
+// While the fence is closed nothing runs: no precondition, no signature and
+// no outbox row.
+func TestTxSignWritesNothingWhileFenced(t *testing.T) {
+	db, _ := signDB(t)
+	key := useKey(t)
+	runs := enableForTest(t, ac.OpSuspend, nil)
+	c := newClient(t)
+	req := userReqOn(t, db, c, ac.OpSuspend)
+
+	_, err := inTx(t, db, req)
+	require.ErrorIs(t, err, authorityclient.ErrSigningFenced)
+	assert.Zero(t, key.n)
+	assert.Zero(t, *runs)
+	assert.Zero(t, countRows(t, db))
+}
+
+// TestTxSignNudgesOnKeyChangeInTheTransaction drives the whole call: a CAK
+// swapped on disk is refused after the outbox claim, nothing is stored, and
+// the poll runs well before its interval.
+func TestTxSignNudgesOnKeyChangeInTheTransaction(t *testing.T) {
+	db, _ := signDB(t)
+	runs := enableForTest(t, ac.OpSuspend, nil)
+	c := newClient(t).open(t)
+	req := userReqOn(t, db, c, ac.OpSuspend)
+	other, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	authoritytest.WriteKey(t, c.creds, "cak", other)
+	before := c.auth.Reads()
+
+	_, err = inTx(t, db, req)
+	require.ErrorIs(t, err, cak.ErrKeyChanged)
+	assert.Equal(t, 1, *runs)
+	assert.Zero(t, countRows(t, db))
+	require.Eventually(t, func() bool { return c.auth.Reads() > before }, 15*time.Second, 50*time.Millisecond,
+		"the nudge ran a poll before the interval")
 }
 
 func TestTxSignStoresOnePendingRowAndReturnsIt(t *testing.T) {
@@ -115,7 +185,7 @@ func TestTxSignStoresADeviceRequest(t *testing.T) {
 	key := useKey(t)
 	enableForTest(t, ac.OpAddDevice, nil)
 	user := testdb.CreateUser(t, db).String()
-	req := deviceReq(t, testConfig(), user, ac.OpAddDevice)
+	req := deviceReq(t, newClient(t).open(t), user, ac.OpAddDevice)
 	req.UserID = user
 
 	row, err := inTx(t, db, req)
