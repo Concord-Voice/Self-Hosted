@@ -1,9 +1,10 @@
 // Package cak holds the control plane's authorization key (CAK) and signs
 // with it. Only the signing tree can import it, so the private key is held
 // nowhere else in the control plane: the configuration checks the key at
-// startup, records its public point and clears it, and this package reads it
-// again from the same credentials directory under the same rules, accepting
-// only the key the startup check verified.
+// startup and on each poll, records its public point and clears it, and
+// this package reads it again from the same credentials directory under the
+// same rules, accepting only the key a Config that Live.Signing issued
+// names.
 //
 // A Key never formats: String, GoString and Format print a fixed redaction,
 // so a key that reaches a log or an error message shows no key material.
@@ -30,12 +31,12 @@ const redacted = "cak.Key{redacted}"
 var (
 	// ErrNoConfig is a signing call with no loaded configuration.
 	ErrNoConfig = errors.New("cak: the authority client is not configured")
-	// ErrNotLoaded is a configuration that authorityclient.LoadConfig did
-	// not return, such as one built field by field: it carries no CAK the
-	// startup check verified.
-	ErrNotLoaded = errors.New("cak: the configuration was not loaded by authorityclient.LoadConfig")
-	// ErrKeyChanged is a CAK on disk other than the one the startup check
-	// verified against the delegation.
+	// ErrNotIssued is a configuration that authorityclient.Live.Signing did
+	// not return, such as a LoadConfig result or one built field by field,
+	// or one whose delegation's not_after_ms has passed.
+	ErrNotIssued = errors.New("cak: the configuration was not issued by Live.Signing, or its window has passed")
+	// ErrKeyChanged is a CAK on disk other than the one the issued
+	// configuration names.
 	ErrKeyChanged = errors.New("cak: the key is not the CAK the startup check verified")
 	// ErrNoKey is a Sign on a Key that holds none.
 	ErrNoKey = errors.New("cak: no key")
@@ -55,24 +56,34 @@ func New(priv *ecdsa.PrivateKey) (*Key, error) {
 	return &Key{s: s}, nil
 }
 
-// loaded holds one Key per configuration, so the credential is read once.
-var loaded sync.Map // *authorityclient.Config → *Key
+// cacheSize is how many keys the cache holds: the one signed under and the
+// next one, across a renewal.
+const cacheSize = 2
+
+// cache holds the keys read, by public point, so each credential is read
+// once. order is the points, oldest first.
+var cache = struct {
+	mu    sync.Mutex
+	keys  map[string]*Key
+	order []string
+}{keys: map[string]*Key{}}
 
 // ForConfig returns the CAK of cfg, reading it from cfg.CredentialsDir on
-// first use. cfg must be one LoadConfig returned, and the key read must be
-// the one its startup check verified: the comparison is with the public
-// point LoadConfig recorded, never with cfg.Delegation, which any holder of
-// the Config can change. A key swapped on disk since loading is refused.
+// first use. cfg must be one Live.Signing issued, inside its delegation's
+// window, and the key read must be the one it names: the comparison is with
+// the public point Signing issued, never with cfg.Delegation, which any
+// holder of the Config can change. A key swapped on disk before it was
+// first read is refused.
 func ForConfig(cfg *authorityclient.Config) (*Key, error) {
 	if cfg == nil {
 		return nil, ErrNoConfig
 	}
-	want, ok := cfg.CAKPublicKey()
+	want, ok := cfg.SigningCAK()
 	if !ok {
-		return nil, ErrNotLoaded
+		return nil, ErrNotIssued
 	}
-	if k, ok := loaded.Load(cfg); ok {
-		return k.(*Key), nil
+	if k := cached(want); k != nil {
+		return k, nil
 	}
 	priv, err := credfile.ReadKey(cfg.CredentialsDir, credName)
 	if err != nil {
@@ -85,8 +96,31 @@ func ForConfig(cfg *authorityclient.Config) (*Key, error) {
 	if !bytes.Equal(k.PublicKey(), want) {
 		return nil, ErrKeyChanged
 	}
-	got, _ := loaded.LoadOrStore(cfg, k)
-	return got.(*Key), nil
+	return keep(want, k), nil
+}
+
+// cached is the key whose point is p, or nil.
+func cached(p []byte) *Key {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return cache.keys[string(p)]
+}
+
+// keep stores k under its point p, dropping the oldest key past cacheSize.
+// A key another call stored first is returned in place of k.
+func keep(p []byte, k *Key) *Key {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if got, ok := cache.keys[string(p)]; ok {
+		return got
+	}
+	cache.keys[string(p)] = k
+	cache.order = append(cache.order, string(p))
+	for len(cache.order) > cacheSize {
+		delete(cache.keys, cache.order[0])
+		cache.order = cache.order[1:]
+	}
+	return k
 }
 
 // PublicKey is the 97-byte uncompressed point.
