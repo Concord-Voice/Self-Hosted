@@ -29,8 +29,18 @@ const (
 	classPollSigner     = "authority_poll_signer"
 	classPollTrust      = "authority_poll_trust"
 	classPollCAK        = "authority_poll_cak"
+	classPollRepin      = "authority_poll_repin"
+	classPollPanic      = "authority_poll_panic"
 	classSignerMismatch = "authority_signer_mismatch"
 )
+
+// trustFailLimit is how many trust reads in a row must fail before signing
+// closes (FenceTrustUnreadable).
+const trustFailLimit = 3
+
+// errPollPanic is the error Poll passes with authority_poll_panic. It
+// carries nothing of the panic.
+var errPollPanic = errors.New("authorityclient: a poll panicked")
 
 // ErrSignerMismatch is a signer answer that names another realm, or an RSK
 // the delegation it names does not list.
@@ -52,7 +62,8 @@ type PollHooks struct {
 	// Halted is the trust halting, once.
 	Halted func()
 	// Failure is a read that failed, by class, or a signer mismatch (a
-	// *MismatchError). The error's text is not for a log line.
+	// *MismatchError). A failed trust read is a *TrustError. The error's
+	// text is not for a log line.
 	Failure func(class string, err error)
 	// Adopted is signing opening on a delegation.
 	Adopted func(gen, serial uint64)
@@ -62,11 +73,14 @@ type PollHooks struct {
 	Repinned func(points int)
 	// Expired is the delegation signed under leaving its window.
 	Expired func(gen, serial uint64)
+	// Unreadable is the trust file failing trustFailLimit reads in a row,
+	// once per outage.
+	Unreadable func()
 }
 
 func (h PollHooks) complete() bool {
 	return h.Refused != nil && h.Halted != nil && h.Failure != nil && h.Adopted != nil && h.Fenced != nil &&
-		h.Repinned != nil && h.Expired != nil
+		h.Repinned != nil && h.Expired != nil && h.Unreadable != nil
 }
 
 // signerSource is what the poll needs of send.Client.
@@ -151,52 +165,51 @@ type refusalKey struct {
 	why RefusalReason
 }
 
-// poller is one Poll's state: the last trust read and the refusals already
+// poller is one Poll's state: the last trust read, what every read showed
+// (hist), how many trust reads in a row failed, and the refusals already
 // reported.
 type poller struct {
 	l        *Live
 	src      signerSource
 	h        PollHooks
 	prev     *trustRead
+	hist     *trustHistory
+	failed   int
 	reported map[refusalKey]bool
 }
 
 func (l *Live) newPoller(src signerSource, h PollHooks) *poller {
-	return &poller{l: l, src: src, h: h, reported: map[refusalKey]bool{}}
+	return &poller{l: l, src: src, h: h, hist: newTrustHistory(l.cfg.Delegation), reported: map[refusalKey]bool{}}
 }
 
 // tick is one poll, in the order spec § 4 gives. The signer is read before
 // the file: renew swaps the files before it restarts the authority, so a
 // newer observation implies the file is already new. A tick whose ctx ends
-// stops where it is and reports nothing.
+// stops where it is and reports nothing. A tick that panics puts back the
+// snapshot it started from and reports authority_poll_panic, without the
+// panic's value; the loop goes on.
 func (p *poller) tick(ctx context.Context) {
+	cur := p.l.snap.Load()
+	defer func() {
+		if recover() != nil {
+			p.l.snap.Store(cur)
+			p.h.Failure(classPollPanic, errPollPanic)
+		}
+	}()
 	o, serr := p.observe(ctx)
 	if ctx.Err() != nil {
 		return
 	}
-	cur := p.l.snap.Load()
-	var r *trustRead
-	if !cur.halted {
-		var err error
-		r, err = p.l.cfg.readTrust(ctx, p.prev, p.l.now())
-		if ctx.Err() != nil {
-			return
-		}
-		switch {
-		case err != nil:
-			p.h.Failure(classPollTrust, err)
-		case r.cakErr != nil:
-			p.h.Failure(classPollCAK, r.cakErr)
-		}
-		if err == nil {
-			p.prev = r
-		}
+	r, ok := p.read(ctx, cur)
+	if !ok {
+		return
 	}
 	if r != nil && !r.halted && !slices.EqualFunc(r.points, cur.points, bytes.Equal) {
 		if err := p.src.Repin(r.points); err != nil {
-			// The view keeps the points the client still pins.
-			p.h.Failure(classPollTrust, err)
-			r = nil
+			// The view keeps the points the client still pins, and the rest
+			// of the read still applies.
+			p.h.Failure(classPollRepin, err)
+			r = r.pinning(cur.points)
 		} else if errors.Is(serr, send.ErrCertificate) {
 			if o, serr = p.observe(ctx); ctx.Err() != nil {
 				return
@@ -206,8 +219,51 @@ func (p *poller) tick(ctx context.Context) {
 	if serr != nil {
 		p.h.Failure(classPollSigner, serr)
 	}
-	p.report(p.l.apply(r, o))
+	p.report(p.l.apply(r, o, p.failed >= trustFailLimit))
+	if r != nil && r.candidate != nil {
+		p.forget(refOf(r.current))
+	}
 	p.src.CloseRetired()
+}
+
+// read is this tick's trust read: nil when the trust is halted or the read
+// failed, and false when ctx ended during it. A failed read, a rollback
+// included, counts toward an outage and leaves prev in place; a good read
+// ends the outage. After a Nudge the read ignores prev, so it reads the CAK
+// again.
+func (p *poller) read(ctx context.Context, cur *snapshot) (*trustRead, bool) {
+	if cur.halted {
+		return nil, true
+	}
+	prev := p.prev
+	if p.l.suspect.Swap(false) {
+		prev = nil
+	}
+	r, err := p.l.cfg.readTrust(ctx, prev, p.hist, p.l.now())
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	if err != nil {
+		p.failed++
+		p.h.Failure(classPollTrust, err)
+		return nil, true
+	}
+	p.failed = 0
+	p.prev = r
+	if r.cakErr != nil {
+		p.h.Failure(classPollCAK, r.cakErr)
+	}
+	return r, true
+}
+
+// forget drops the refusals reported for k, a delegation the client accepts
+// again, so a later refusal of it is reported again.
+func (p *poller) forget(k ref) {
+	for rk := range p.reported {
+		if rk.at == k {
+			delete(p.reported, rk)
+		}
+	}
 }
 
 // observe is one signer read, bounded by signerTimeout.
@@ -221,10 +277,14 @@ func (p *poller) observe(ctx context.Context) (*Observation, error) {
 	return &Observation{RealmID: s.RealmID, Gen: s.ProductRootGen, Serial: s.DelegationSerial, RSKDigest: s.RSKDigest}, nil
 }
 
-// report passes tr to the hooks. A refusal is reported once per cause.
+// report passes tr to the hooks. A refusal is reported once per cause until
+// its delegation is accepted again.
 func (p *poller) report(tr transition) {
 	if tr.halted {
 		p.h.Halted()
+	}
+	if tr.unreadable {
+		p.h.Unreadable()
 	}
 	if k := (refusalKey{tr.refusedAt, tr.refused}); tr.refused != "" && !p.reported[k] {
 		p.reported[k] = true

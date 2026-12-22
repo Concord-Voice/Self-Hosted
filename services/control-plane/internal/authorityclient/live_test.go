@@ -78,7 +78,7 @@ func (f *fixture) harness(t *testing.T, cfg *Config) *harness {
 	return h
 }
 
-func (h *harness) apply(r *trustRead, o *Observation) transition { return h.l.apply(r, o) }
+func (h *harness) apply(r *trustRead, o *Observation) transition { return h.l.apply(r, o, false) }
 
 func (h *harness) asserted() time.Time {
 	if h.assertedAt.IsZero() {
@@ -141,6 +141,33 @@ func TestSigningRule(t *testing.T) {
 			h.open(capN)
 			h.apply(nil, f.seen(f.n1))
 			h.fenced(FenceRefused)
+		},
+		"refused in use": func(_ *testing.T, h *harness) {
+			// The CAK on disk changed under the delegation signed under.
+			// Mutation: keep a refused delegation accepted.
+			h.apply(nil, f.seen(f.n))
+			h.open(capN)
+			h.apply(f.refusedRead(f.n, RefusalCAKUnlisted), f.seen(f.n))
+			h.fenced(FenceRefused)
+			h.apply(f.acceptedRead(h.t, f.n, capN), f.seen(f.n))
+			h.open(capN)
+		},
+		"refused in use, then ahead": func(_ *testing.T, h *harness) {
+			// Nothing is accepted any more: a newer observation is ahead, and
+			// the next accepted read is the only one held.
+			h.apply(f.refusedRead(f.n, RefusalCAKUnlisted), f.seen(f.n))
+			h.fenced(FenceRefused)
+			h.apply(nil, f.seen(f.n1))
+			h.fenced(FenceAhead)
+			h.apply(f.acceptedRead(h.t, f.n1, capN1), f.seen(f.n1))
+			h.open(capN1)
+		},
+		"expiry keeps the delegation accepted": func(_ *testing.T, h *harness) {
+			// D7: a window refusal of the delegation in use is an expiry.
+			h.apply(nil, f.seen(f.n))
+			h.now = time.UnixMilli(int64(f.n.D.NotAfterMs)) // #nosec G115 -- a fixture's millisecond time
+			h.apply(f.refusedRead(f.n, RefusalWindow), f.seen(f.n))
+			h.fenced(FenceExpired)
 		},
 		"ahead": func(_ *testing.T, h *harness) {
 			h.apply(nil, f.seen(f.n))

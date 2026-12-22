@@ -89,12 +89,13 @@ func (r *recorder) hooks() PollHooks {
 		Refused: func(why RefusalReason, gen, serial uint64) {
 			r.add(fmt.Sprintf("refused %s %d/%d", why, gen, serial), nil)
 		},
-		Halted:   func() { r.add("halted", nil) },
-		Failure:  func(class string, err error) { r.add("failure "+class, err) },
-		Adopted:  func(gen, serial uint64) { r.add(fmt.Sprintf("adopted %d/%d", gen, serial), nil) },
-		Fenced:   func(f FenceReason) { r.add("fenced "+string(f), nil) },
-		Repinned: func(points int) { r.add(fmt.Sprintf("repinned %d", points), nil) },
-		Expired:  func(gen, serial uint64) { r.add(fmt.Sprintf("expired %d/%d", gen, serial), nil) },
+		Halted:     func() { r.add("halted", nil) },
+		Failure:    func(class string, err error) { r.add("failure "+class, err) },
+		Adopted:    func(gen, serial uint64) { r.add(fmt.Sprintf("adopted %d/%d", gen, serial), nil) },
+		Fenced:     func(f FenceReason) { r.add("fenced "+string(f), nil) },
+		Repinned:   func(points int) { r.add(fmt.Sprintf("repinned %d", points), nil) },
+		Expired:    func(gen, serial uint64) { r.add(fmt.Sprintf("expired %d/%d", gen, serial), nil) },
+		Unreadable: func() { r.add("unreadable", nil) },
 	}
 }
 
@@ -117,9 +118,11 @@ type pollRig struct {
 	calls []string
 }
 
-func newPollRig(t *testing.T, r *authoritytest.Realm) *pollRig {
+// newPollRig loads the rig from the trust file ds, r's current delegation
+// alone when ds is empty. The authority runs r's current delegation.
+func newPollRig(t *testing.T, r *authoritytest.Realm, ds ...authoritytest.SignedDelegation) *pollRig {
 	t.Helper()
-	cfg, d, path := reloadable(t, r)
+	cfg, d, path := reloadable(t, r, ds...)
 	cfg.CredentialsDir, cfg.loaded = testCreds, true
 	rig := &pollRig{t: t, r: r, cfg: cfg, disk: d, path: path, hooks: &recorder{}, now: time.Now()}
 	read := cfg.readCAK
@@ -175,6 +178,20 @@ func (rig *pollRig) signsUnder(sd authoritytest.SignedDelegation) {
 	cfg, err := rig.l.Signing(rig.clock())
 	require.NoError(rig.t, err)
 	assert.Equal(rig.t, refOf(sd.D), refOf(cfg.Delegation))
+}
+
+// fencedBy asserts that signing is closed for want.
+func (rig *pollRig) fencedBy(want FenceReason) {
+	rig.t.Helper()
+	_, err := rig.l.Signing(rig.clock())
+	var fe *FencedError
+	require.ErrorAs(rig.t, err, &fe)
+	assert.Equal(rig.t, want, fe.Reason)
+}
+
+// spoil makes the rig's trust file one that does not decode.
+func (rig *pollRig) spoil() {
+	writeFile(rig.t, filepath.Dir(rig.path), filepath.Base(rig.path), []byte("not a trust"), 0o644)
 }
 
 func gs(sd authoritytest.SignedDelegation) string {
@@ -245,15 +262,40 @@ func TestPollRepinsAndRetriesOnCertificateFailure(t *testing.T) {
 		require.Len(t, rig.hooks.errs, 1)
 		require.ErrorIs(t, rig.hooks.errs[0], send.ErrCertificate)
 	})
-	t.Run("a refused repin drops the trust read", func(t *testing.T) {
-		rig, _ := rotated(t)
+	t.Run("a refused repin keeps the rest of the trust read", func(t *testing.T) {
+		rig, next := rotated(t)
 		rig.src.repinErr = errors.New("bad points")
 		rig.answer(signerAnswer{err: certFailure()})
 		before := rig.l.AuthorityPoints()
 		rig.tick()
 		assert.Equal(t, []string{"signer", "cak", "repin", "close"}, rig.takeCalls())
-		assert.Equal(t, []string{"failure " + classPollTrust, "failure " + classPollSigner}, rig.hooks.lines())
+		assert.Equal(t, []string{"failure " + classPollRepin, "failure " + classPollSigner}, rig.hooks.lines())
 		assert.Equal(t, before, rig.l.AuthorityPoints(), "the view keeps the points the client still pins")
+
+		// The authority now answers on the old points and runs N+1. Mutation:
+		// drop the trust read when Repin fails.
+		rig.answer(signerAnswer{s: rig.signer(next)})
+		rig.tick()
+		assert.Equal(t, []string{"signer", "repin", "close"}, rig.takeCalls(), "the read is unchanged and re-pins again")
+		assert.Equal(t, []string{"failure " + classPollRepin, "failure " + classPollSigner,
+			"failure " + classPollRepin, "adopted " + gs(next)}, rig.hooks.lines(), "N+1 was accepted although Repin failed")
+		rig.signsUnder(next)
+		assert.Equal(t, before, rig.l.AuthorityPoints())
+	})
+	t.Run("a refused repin still reports a refusal", func(t *testing.T) {
+		r := newRealm(t)
+		rig := newPollRig(t, r)
+		n := r.Current
+		succ := authoritytest.Point(newKey(t))
+		bad := r.NextDelegation(t, func(d *ac.Delegation) {
+			d.AuthorityTLSKeys = append(d.AuthorityTLSKeys, succ)
+			d.Scope = append(d.Scope, ac.OpEnrollExisting)
+		})
+		rewrite(t, rig.path, n, bad)
+		rig.src.repinErr = errors.New("bad points")
+		rig.tick()
+		assert.Equal(t, []string{"failure " + classPollRepin, "refused enroll_existing " + gs(bad), "adopted " + gs(n)},
+			rig.hooks.lines())
 	})
 }
 
@@ -489,13 +531,14 @@ func TestPollNeedsEveryHookAndAClient(t *testing.T) {
 	require.NoError(t, err)
 	full := rig.hooks.hooks()
 	for name, h := range map[string]PollHooks{
-		"no Refused":  func() PollHooks { h := full; h.Refused = nil; return h }(),
-		"no Halted":   func() PollHooks { h := full; h.Halted = nil; return h }(),
-		"no Failure":  func() PollHooks { h := full; h.Failure = nil; return h }(),
-		"no Adopted":  func() PollHooks { h := full; h.Adopted = nil; return h }(),
-		"no Fenced":   func() PollHooks { h := full; h.Fenced = nil; return h }(),
-		"no Repinned": func() PollHooks { h := full; h.Repinned = nil; return h }(),
-		"no Expired":  func() PollHooks { h := full; h.Expired = nil; return h }(),
+		"no Refused":    func() PollHooks { h := full; h.Refused = nil; return h }(),
+		"no Halted":     func() PollHooks { h := full; h.Halted = nil; return h }(),
+		"no Failure":    func() PollHooks { h := full; h.Failure = nil; return h }(),
+		"no Adopted":    func() PollHooks { h := full; h.Adopted = nil; return h }(),
+		"no Fenced":     func() PollHooks { h := full; h.Fenced = nil; return h }(),
+		"no Repinned":   func() PollHooks { h := full; h.Repinned = nil; return h }(),
+		"no Expired":    func() PollHooks { h := full; h.Expired = nil; return h }(),
+		"no Unreadable": func() PollHooks { h := full; h.Unreadable = nil; return h }(),
 	} {
 		assert.Panics(t, func() { rig.l.Poll(t.Context(), c, h) }, name)
 	}
@@ -511,4 +554,204 @@ func TestPollNeedsEveryHookAndAClient(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Poll did not return after its context ended")
 	}
+}
+
+// A trust file that cannot be read trustFailLimit times in a row closes
+// signing, reported once per outage. The first good read reopens it.
+func TestPollFencesATrustThatCannotBeRead(t *testing.T) {
+	r := newRealm(t)
+	rig := newPollRig(t, r)
+	n := r.Current
+	fail := "failure " + classPollTrust
+	rig.tick()
+	rig.spoil()
+	rig.tick()
+	rig.tick()
+	rig.signsUnder(n)
+	// Mutation: never fence a trust that cannot be read.
+	rig.tick()
+	rig.fencedBy(FenceTrustUnreadable)
+	rig.tick()
+	assert.Equal(t, []string{"adopted " + gs(n), fail, fail, fail, "unreadable", "fenced trust_unreadable", fail},
+		rig.hooks.lines(), "one report per outage")
+	require.Len(t, rig.hooks.errs, 4)
+	for _, err := range rig.hooks.errs {
+		var te *TrustError
+		require.ErrorAs(t, err, &te)
+		assert.Equal(t, TrustDecode, te.Kind)
+	}
+
+	rewrite(t, rig.path, n)
+	rig.tick()
+	rig.signsUnder(n)
+	// Mutation: keep counting across a good read.
+	rig.spoil()
+	rig.tick()
+	rig.tick()
+	rig.signsUnder(n)
+	rig.tick()
+	rig.fencedBy(FenceTrustUnreadable)
+	assert.Equal(t, []string{"adopted " + gs(n), fail, fail, fail, "unreadable", "fenced trust_unreadable"},
+		rig.hooks.lines()[7:], "a good read ends the outage, and the next one is reported again")
+}
+
+// forkedRealm is a realm with two dual-signed delegations, a and b, at one
+// (gen, serial) after n. r.Current is left at n.
+func forkedRealm(t *testing.T) (r *authoritytest.Realm, n, a, b authoritytest.SignedDelegation) {
+	t.Helper()
+	r = newRealm(t)
+	n = r.Current
+	a = r.NextDelegation(t)
+	r.Current = n
+	b = r.NextDelegation(t, func(d *ac.Delegation) { d.NotAfterMs-- })
+	require.Equal(t, refOf(a.D), refOf(b.D))
+	require.NotEqual(t, a.Msg, b.Msg)
+	r.Current = n
+	return r, n, a, b
+}
+
+// Two reads that each hold a valid delegation at one (gen, serial), with
+// different contents, are a T4 fork: the trust halts.
+func TestPollHaltsOnAForkAcrossReads(t *testing.T) {
+	t.Run("of a delegation read earlier", func(t *testing.T) {
+		r, n, a, b := forkedRealm(t)
+		rig := newPollRig(t, r)
+		rewrite(t, rig.path, n, a)
+		rig.tick()
+		rewrite(t, rig.path, n, b)
+		// Mutation: drop the fork check.
+		rig.tick()
+		assert.Equal(t, []string{"adopted " + gs(n), "halted", "fenced halted"}, rig.hooks.lines())
+		rig.fencedBy(FenceHalted)
+	})
+	t.Run("of the loaded delegation", func(t *testing.T) {
+		r, n, a, b := forkedRealm(t)
+		r.Current = a
+		rig := newPollRig(t, r, n, a)
+		rewrite(t, rig.path, n, b)
+		// Mutation: start the history empty.
+		rig.tick()
+		assert.Equal(t, []string{"signer", "close"}, rig.takeCalls(), "a fork reads no CAK")
+		assert.Equal(t, []string{"halted", "fenced halted"}, rig.hooks.lines())
+	})
+	t.Run("control: the same delegation read again", func(t *testing.T) {
+		r, n, a, _ := forkedRealm(t)
+		rig := newPollRig(t, r)
+		rewrite(t, rig.path, n, a)
+		rig.tick()
+		rig.l.Nudge() // the full read path, not the same-digest one
+		rig.tick()
+		assert.Equal(t, []string{"adopted " + gs(n)}, rig.hooks.lines())
+	})
+}
+
+// A trust file older than one the poll already read is a failed read: it is
+// not followed, and it counts toward the outage.
+func TestPollRefusesARollback(t *testing.T) {
+	rolled := func(t *testing.T) (rig *pollRig, n, n2 authoritytest.SignedDelegation, k2 []byte, all []authoritytest.SignedDelegation) {
+		t.Helper()
+		r := newRealm(t)
+		n = r.Current
+		k2 = authoritytest.Point(newKey(t))
+		n1 := r.NextDelegation(t)
+		n2 = r.NextDelegation(t, func(d *ac.Delegation) { d.AuthorityTLSKeys = [][]byte{k2} })
+		all = []authoritytest.SignedDelegation{n, n1, n2}
+		return newPollRig(t, r, all...), n, n2, k2, all
+	}
+	t.Run("below the loaded delegation", func(t *testing.T) {
+		rig, n, n2, k2, _ := rolled(t)
+		rewrite(t, rig.path, n)
+		// Mutation: follow a rollback.
+		rig.tick()
+		assert.Equal(t, []string{"signer", "close"}, rig.takeCalls(), "a rollback reads no CAK and re-pins nothing")
+		assert.Equal(t, []string{"failure " + classPollTrust, "adopted " + gs(n2)}, rig.hooks.lines())
+		require.Len(t, rig.hooks.errs, 1)
+		var te *TrustError
+		require.ErrorAs(t, rig.hooks.errs[0], &te)
+		assert.Equal(t, TrustRollback, te.Kind)
+		assert.Equal(t, [][]byte{k2}, rig.l.AuthorityPoints())
+		rig.signsUnder(n2)
+
+		rig.tick()
+		rig.tick()
+		rig.fencedBy(FenceTrustUnreadable)
+	})
+	t.Run("leaves the last good read in place", func(t *testing.T) {
+		rig, n, n2, k2, all := rolled(t)
+		rig.tick()
+		rewrite(t, rig.path, n)
+		rig.tick()
+		rewrite(t, rig.path, all...)
+		rig.takeCalls()
+		rig.tick()
+		assert.Equal(t, []string{"signer", "close"}, rig.takeCalls(), "the read after the rollback compares with N+2's")
+		assert.Equal(t, [][]byte{k2}, rig.l.AuthorityPoints())
+		rig.signsUnder(n2)
+	})
+}
+
+// A nudge marks the CAK suspect: the next read reads it again even when the
+// trust file is unchanged. A CAK the delegation in use does not list then
+// refuses that delegation, which closes signing. A refusal is reported again
+// once the delegation was accepted in between.
+func TestNudgeRereadsTheCAK(t *testing.T) {
+	r := newRealm(t)
+	rig := newPollRig(t, r)
+	n := r.Current
+	good := rig.disk.point
+	rig.tick()
+	rig.disk.point = authoritytest.Point(newKey(t))
+	rig.takeCalls()
+	rig.tick()
+	assert.Equal(t, []string{"signer", "close"}, rig.takeCalls(), "control: an unchanged file reads no CAK")
+	rig.signsUnder(n)
+
+	// Mutation: let Nudge leave the CAK trusted.
+	rig.l.Nudge()
+	rig.tick()
+	assert.Equal(t, []string{"signer", "cak", "cak", "close"}, rig.takeCalls(), "the CAK is read and confirmed")
+	rig.fencedBy(FenceRefused)
+
+	rig.disk.point = good
+	rig.tick()
+	rig.signsUnder(n)
+
+	// Mutation: keep the reported cause after the delegation is accepted again.
+	rig.disk.point = authoritytest.Point(newKey(t))
+	rig.l.Nudge()
+	rig.tick()
+	refused := "refused cak_unlisted " + gs(n)
+	assert.Equal(t, []string{"adopted " + gs(n), refused, "fenced refused", "adopted " + gs(n), refused, "fenced refused"},
+		rig.hooks.lines())
+}
+
+// panicSource is a signer source whose signer read panics.
+type panicSource struct{ signerSource }
+
+func (panicSource) Signer(context.Context) (ac.Signer, error) { panic("a signer read panicked") }
+
+// A tick that panics logs one fixed class and leaves the snapshot as it was.
+func TestPollRecoversAPanickingTick(t *testing.T) {
+	t.Run("after the tick published", func(t *testing.T) {
+		rig := newPollRig(t, newRealm(t))
+		h := rig.hooks.hooks()
+		h.Adopted = func(uint64, uint64) { panic("an adoption hook panicked") }
+		p := rig.l.newPoller(rig.src, h)
+		before := rig.l.snap.Load()
+		// Mutation: drop the recover, or keep what the tick stored.
+		assert.NotPanics(t, func() { p.tick(t.Context()) })
+		assert.Same(t, before, rig.l.snap.Load(), "the snapshot is unchanged")
+		assert.Equal(t, []string{"failure " + classPollPanic}, rig.hooks.lines())
+		require.Len(t, rig.hooks.errs, 1)
+		assert.NotContains(t, rig.hooks.errs[0].Error(), "hook", "the panic's value is not passed on")
+		rig.fencedBy(FenceBoot)
+	})
+	t.Run("in the signer read", func(t *testing.T) {
+		rig := newPollRig(t, newRealm(t))
+		p := rig.l.newPoller(panicSource{rig.src}, rig.hooks.hooks())
+		assert.NotPanics(t, func() { p.tick(t.Context()) })
+		assert.Equal(t, []string{"failure " + classPollPanic}, rig.hooks.lines())
+		rig.tick()
+		rig.signsUnder(rig.r.Current)
+	})
 }

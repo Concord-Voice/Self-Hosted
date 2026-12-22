@@ -44,12 +44,13 @@ const (
 )
 
 // The poll's classes that startup names itself. Poll names the classes of its
-// failed reads (authority_poll_signer, authority_poll_trust,
-// authority_poll_cak, authority_signer_mismatch).
+// failures (authority_poll_signer, authority_poll_trust, authority_poll_cak,
+// authority_poll_repin, authority_poll_panic, authority_signer_mismatch).
 const (
 	classDelegationRefused = "authority_delegation_refused"
 	classDelegationExpired = "authority_delegation_expired"
 	classTrustHalted       = "authority_trust_halted"
+	classTrustUnreadable   = "authority_trust_unreadable"
 )
 
 // The kinds a failure that carries no SQLSTATE is sorted into, so an operator
@@ -273,17 +274,20 @@ func (h *hooks) window(class string) ([]any, bool) {
 	return args, true
 }
 
-// pollHooks are the poll's signals. Its failures, a refusal, a halt and an
-// expiry log through the same windows as the worker's failures; an adoption,
-// a fence and a repin are one INFO line per transition. A refusal and a halt
-// are also events, with no evidence reference: EvidenceRef takes only a
-// request id, and they have none.
+// pollHooks are the poll's signals. Its failures and an expiry log through
+// the same windows as the worker's failures. A refusal, a halt and a trust
+// outage log one ERROR line each, outside the windows: the poll reports each
+// once per cause already. An adoption, a fence and a repin are one INFO line
+// per transition. A refusal, a halt and an outage are also events, with no
+// evidence reference: EvidenceRef takes only a request id, and they have
+// none.
 func (h *hooks) pollHooks() authorityclient.PollHooks {
 	return authorityclient.PollHooks{
-		Refused: h.refused,
-		Halted:  h.halted,
-		Failure: h.pollFailure,
-		Expired: h.expired,
+		Refused:    h.refused,
+		Halted:     h.halted,
+		Unreadable: h.unreadable,
+		Failure:    h.pollFailure,
+		Expired:    h.expired,
 		Adopted: func(gen, serial uint64) {
 			h.log.Info("account authority delegation adopted", "gen", gen, "serial", serial)
 		},
@@ -297,20 +301,24 @@ func (h *hooks) pollHooks() authorityclient.PollHooks {
 }
 
 // refused reports a delegation the client refuses for signing. The poll
-// calls it once per (gen, serial, reason).
+// calls it once per (gen, serial, reason), and again after that delegation
+// was accepted in between.
 func (h *hooks) refused(why authorityclient.RefusalReason, gen, serial uint64) {
 	h.emit(securityevent.SeverityHigh, securityevent.ReasonAuthorityDelegationRefused)
-	if args, ok := h.window(classDelegationRefused); ok {
-		h.log.Error("account authority delegation refused", append(args, "reason", string(why), "gen", gen, "serial", serial)...)
-	}
+	h.log.Error("account authority delegation refused",
+		"failure_class", classDelegationRefused, "reason", string(why), "gen", gen, "serial", serial)
 }
 
 // halted reports the trust halting. The poll calls it once.
 func (h *hooks) halted() {
 	h.emit(securityevent.SeverityCritical, securityevent.ReasonAuthorityTrustHalted)
-	if args, ok := h.window(classTrustHalted); ok {
-		h.log.Error("account authority trust halted", args...)
-	}
+	h.log.Error("account authority trust halted", "failure_class", classTrustHalted)
+}
+
+// unreadable reports a trust file outage. The poll calls it once per outage.
+func (h *hooks) unreadable() {
+	h.emit(securityevent.SeverityHigh, securityevent.ReasonAuthorityTrustUnreadable)
+	h.log.Error("account authority trust unreadable", "failure_class", classTrustUnreadable)
 }
 
 // expired logs the delegation signed under leaving its window.
@@ -320,23 +328,28 @@ func (h *hooks) expired(gen, serial uint64) {
 	}
 }
 
-// pollFailure logs a failed poll read by its class and kind, or a signer
-// mismatch by the field that did not match; never the error text.
+// pollFailure logs a failed poll read by its class and kind, a failed trust
+// read by its own kind (read, decode or rollback), or a signer mismatch by
+// the field that did not match; never the error text.
 func (h *hooks) pollFailure(class string, err error) {
 	args, ok := h.window(class)
 	if !ok {
 		return
 	}
 	var mismatch *authorityclient.MismatchError
-	if errors.As(err, &mismatch) {
+	var trust *authorityclient.TrustError
+	switch {
+	case errors.As(err, &mismatch):
 		args = append(args, "field", mismatch.Field)
-	} else {
+	case errors.As(err, &trust):
+		args = append(args, "kind", trust.Kind)
+	default:
 		args = append(args, "kind", failureKind(err))
 	}
 	h.log.Error("account authority poll failure", args...)
 }
 
-// emit reports one of the poll's two events. It carries no account id.
+// emit reports one of the poll's three events. It carries no account id.
 func (h *hooks) emit(sev securityevent.Severity, reason securityevent.ReasonCode) {
 	h.events.Emit(context.Background(), securityevent.Event{
 		EventType:  securityevent.EventSecurityControl,

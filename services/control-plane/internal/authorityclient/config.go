@@ -345,17 +345,28 @@ func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey, 
 }
 
 // accept is the rule a delegation must pass before the client signs under
-// it: its window holds now, it grants no enroll_existing, it lists the CAK
-// whose point is cakPoint, and it pins the TLS key whose pin is tlsPin. It
+// it: its window holds now, it grants no enroll_existing, it pins the TLS key
+// whose pin is tlsPin, and it lists the CAK whose point is cakPoint. It
 // returns "" when it accepts. The startup check and the poll share it.
 func accept(d ac.Delegation, cakPoint, tlsPin []byte, now time.Time) RefusalReason {
+	if why := refuseWithoutCAK(d, tlsPin, now); why != "" {
+		return why
+	}
+	if !slices.ContainsFunc(d.CAKPublicKeys, func(k []byte) bool { return bytes.Equal(k, cakPoint) }) {
+		return RefusalCAKUnlisted
+	}
+	return ""
+}
+
+// refuseWithoutCAK is the part of accept that needs no CAK. The poll runs it
+// before it reads the CAK, so a CAK that cannot be read hides none of these
+// refusals.
+func refuseWithoutCAK(d ac.Delegation, tlsPin []byte, now time.Time) RefusalReason {
 	switch {
 	case !validAt(d, now):
 		return RefusalWindow
 	case slices.Contains(d.Scope, ac.OpEnrollExisting):
 		return RefusalEnrollExisting
-	case !slices.ContainsFunc(d.CAKPublicKeys, func(k []byte) bool { return bytes.Equal(k, cakPoint) }):
-		return RefusalCAKUnlisted
 	case !slices.ContainsFunc(d.CPTLSPins, func(p []byte) bool { return bytes.Equal(p, tlsPin) }):
 		return RefusalCPTLSUnpinned
 	}
@@ -398,26 +409,93 @@ type trustRead struct {
 	cakErr    error
 }
 
+// pinning is r with points in place of the file's, after a re-pin failed:
+// the rest of the read still applies.
+func (r *trustRead) pinning(points [][]byte) *trustRead {
+	out := *r
+	out.points = clonePoints(points)
+	return &out
+}
+
+// The kinds of TrustError.
+const (
+	// TrustRead: the trust file could not be read under the trust-file rule
+	// (missing, unreadable, wrong mode, too large).
+	TrustRead = "read"
+	// TrustDecode: the file was read but does not decode, or does not hold
+	// against the anchors.
+	TrustDecode = "decode"
+	// TrustRollback: the file's current delegation is older than one the
+	// poll already read.
+	TrustRollback = "rollback"
+)
+
+// TrustError is a trust read that failed, and how. Kind is TrustRead,
+// TrustDecode or TrustRollback. It wraps the cause, whose text is not for a
+// log line.
+type TrustError struct {
+	Kind string
+	Err  error
+}
+
+func (e *TrustError) Error() string {
+	return "authorityclient: trust file " + e.Kind + ": " + e.Err.Error()
+}
+func (e *TrustError) Unwrap() error { return e.Err }
+
+var errTrustRollback = errors.New("the current delegation is older than one already read")
+
+// trustHistory is what the poll keeps of the trust file for the life of the
+// process: the digest of each current delegation it read, by (gen, serial),
+// and the highest (gen, serial) read. It starts from the loaded delegation.
+type trustHistory struct {
+	high    ref
+	digests map[ref][]byte
+}
+
+func newTrustHistory(d ac.Delegation) *trustHistory {
+	k := refOf(d)
+	return &trustHistory{high: k, digests: map[ref][]byte{k: ac.Digest(d.Encode())}}
+}
+
+// judge checks the current delegation d of a read, whose digest is digest.
+// Another delegation already read at its (gen, serial) is a fork (T4), and
+// forked is true. A delegation below the highest one read is a rollback, a
+// *TrustError. Otherwise judge records d.
+func (h *trustHistory) judge(d ac.Delegation, digest []byte) (forked bool, err error) {
+	k := refOf(d)
+	if known, ok := h.digests[k]; ok && !bytes.Equal(known, digest) {
+		return true, nil
+	}
+	if k.less(h.high) {
+		return false, &TrustError{Kind: TrustRollback, Err: errTrustRollback}
+	}
+	h.digests[k] = slices.Clone(digest)
+	h.high = k
+	return false, nil
+}
+
 // readTrust reads the trust file again under credfile's trust-file rule.
 // Each read starts a fresh Trust from the anchors loaded at start, because a
-// Trust is not safe for concurrent mutation. It reads the CAK for its point
+// Trust is not safe for concurrent mutation. With hist, a fork across reads
+// is a halted read and a rollback is an error. It reads the CAK for its point
 // only when the current delegation changed since prev or prev did not accept
-// it, and drops the scalar as load does. A CAK the delegation does not list
-// is read once more after confirmDelay before it is refused. A file that
-// cannot be read or decoded is an error, and so is a ctx that ends during
-// the wait.
-func (c *Config) readTrust(ctx context.Context, prev *trustRead, now time.Time) (*trustRead, error) {
+// it, and only once the refusals that need no CAK have passed, and drops the
+// scalar as load does. A CAK the delegation does not list is read once more
+// after confirmDelay before it is refused. A file that cannot be read or
+// decoded is a *TrustError, and a ctx that ends during the wait is its error.
+func (c *Config) readTrust(ctx context.Context, prev *trustRead, hist *trustHistory, now time.Time) (*trustRead, error) {
 	b, err := credfile.ReadTrustFile(EnvTrustPath, c.trustPath, ac.CapTrust)
 	if err != nil {
-		return nil, err
+		return nil, &TrustError{Kind: TrustRead, Err: err}
 	}
 	tr, err := ac.NewTrust(c.anchors)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", EnvAnchorsPath, err)
+		return nil, &TrustError{Kind: TrustDecode, Err: fmt.Errorf("%s: %w", EnvAnchorsPath, err)}
 	}
 	var halt *ac.HaltError
 	if err := tr.AddTrust(b); err != nil && !errors.As(err, &halt) {
-		return nil, fmt.Errorf("%s: %w", EnvTrustPath, err)
+		return nil, &TrustError{Kind: TrustDecode, Err: fmt.Errorf("%s: %w", EnvTrustPath, err)}
 	}
 	// Current reports false for a halted trust, which includes one with no
 	// delegation for the current generation.
@@ -427,9 +505,18 @@ func (c *Config) readTrust(ctx context.Context, prev *trustRead, now time.Time) 
 	}
 	dc, err := cloneDelegation(d)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", EnvTrustPath, err)
+		return nil, &TrustError{Kind: TrustDecode, Err: fmt.Errorf("%s: %w", EnvTrustPath, err)}
 	}
 	r := &trustRead{digest: ac.Digest(dc.Encode()), current: dc, points: clonePoints(dc.AuthorityTLSKeys)}
+	if hist != nil {
+		forked, err := hist.judge(dc, r.digest)
+		if err != nil {
+			return nil, err
+		}
+		if forked {
+			return &trustRead{halted: true}, nil
+		}
+	}
 	if prev != nil && prev.candidate != nil && bytes.Equal(prev.digest, r.digest) {
 		if r.refusal = accept(dc, prev.candidate.cakPoint, c.tlsPin, now); r.refusal == "" {
 			r.candidate = prev.candidate
@@ -443,17 +530,21 @@ func (c *Config) readTrust(ctx context.Context, prev *trustRead, now time.Time) 
 	}
 	if r.refusal == "" && r.cakErr == nil {
 		if r.candidate, err = c.forDelegation(tr, dc, cakPoint); err != nil {
-			return nil, err
+			return nil, &TrustError{Kind: TrustDecode, Err: err}
 		}
 	}
 	return r, nil
 }
 
-// checkCAK reads the CAK for its point and runs accept. An unlisted CAK is
-// read once more after confirmDelay before it is refused. A CAK that cannot
-// be read is returned as the error, and is not a refusal. A ctx that ends
-// during the wait ends it, and is returned as the error.
+// checkCAK runs accept on d. The refusals that need no CAK come first, and
+// then it reads the CAK for its point. An unlisted CAK is read once more
+// after confirmDelay before it is refused. A CAK that cannot be read is
+// returned as the error, and is not a refusal. A ctx that ends during the
+// wait ends it, and is returned as the error.
 func (c *Config) checkCAK(ctx context.Context, d ac.Delegation, now time.Time) ([]byte, RefusalReason, error) {
+	if why := refuseWithoutCAK(d, c.tlsPin, now); why != "" {
+		return nil, why, nil
+	}
 	cakPoint, err := c.readCAKPoint()
 	if err != nil {
 		return nil, "", err

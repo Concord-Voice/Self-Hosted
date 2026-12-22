@@ -227,10 +227,11 @@ func TestBuildRefusesKeysTheTrustDoesNotList(t *testing.T) {
 		assert.Contains(t, err.Error(), EnvCredentialsDir+": credential cp-tls-key is not pinned by the current delegation")
 	})
 	t.Run("keys swapped", func(t *testing.T) {
-		// The CP's TLS key is no CAK: the trust keeps the two sets apart.
+		// The CP's TLS key is no CAK: the trust keeps the two sets apart. The
+		// TLS pin is judged before the CAK, so that is the refusal named.
 		_, err := build([]string{testURL}, r.AnchorBytes, trust, r.CPTLS, r.CAK, time.Now())
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "credential cak is not a CAK")
+		assert.Contains(t, err.Error(), "credential cp-tls-key is not pinned")
 	})
 	t.Run("the authority's own TLS key is not the CP's", func(t *testing.T) {
 		_, err := build([]string{testURL}, r.AnchorBytes, trust, r.CAK, r.TLSKey, time.Now())

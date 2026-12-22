@@ -481,17 +481,35 @@ func TestPollSignalsMapToClassesAndCodes(t *testing.T) {
 	}{
 		{"refused", func(h authorityclient.PollHooks) { h.Refused(authorityclient.RefusalEnrollExisting, 1, 7) },
 			map[string]any{"level": "ERROR", "msg": "account authority delegation refused",
-				"failure_class": "authority_delegation_refused", "suppressed": float64(0),
-				"reason": "enroll_existing", "gen": float64(1), "serial": float64(7)},
+				"failure_class": "authority_delegation_refused",
+				"reason":        "enroll_existing", "gen": float64(1), "serial": float64(7)},
 			event(securityevent.SeverityHigh, securityevent.ReasonAuthorityDelegationRefused)},
 		{"halted", func(h authorityclient.PollHooks) { h.Halted() },
 			map[string]any{"level": "ERROR", "msg": "account authority trust halted",
-				"failure_class": "authority_trust_halted", "suppressed": float64(0)},
+				"failure_class": "authority_trust_halted"},
 			event(securityevent.SeverityCritical, securityevent.ReasonAuthorityTrustHalted)},
+		{"unreadable", func(h authorityclient.PollHooks) { h.Unreadable() },
+			map[string]any{"level": "ERROR", "msg": "account authority trust unreadable",
+				"failure_class": "authority_trust_unreadable"},
+			event(securityevent.SeverityHigh, securityevent.ReasonAuthorityTrustUnreadable)},
+		{"fenced unreadable", func(h authorityclient.PollHooks) { h.Fenced(authorityclient.FenceTrustUnreadable) },
+			map[string]any{"level": "INFO", "msg": "account authority signing fenced", "fence": "trust_unreadable"},
+			nil},
 		{"signer read", func(h authorityclient.PollHooks) { h.Failure("authority_poll_signer", certErr) },
 			poll("authority_poll_signer", "kind", kindCertificate), nil},
-		{"trust read", func(h authorityclient.PollHooks) { h.Failure("authority_poll_trust", errors.New("x")) },
-			poll("authority_poll_trust", "kind", kindOther), nil},
+		{"trust read", func(h authorityclient.PollHooks) {
+			h.Failure("authority_poll_trust", &authorityclient.TrustError{Kind: authorityclient.TrustRead, Err: errors.New("x")})
+		}, poll("authority_poll_trust", "kind", "read"), nil},
+		{"trust decode", func(h authorityclient.PollHooks) {
+			h.Failure("authority_poll_trust", &authorityclient.TrustError{Kind: authorityclient.TrustDecode, Err: errors.New("x")})
+		}, poll("authority_poll_trust", "kind", "decode"), nil},
+		{"trust rollback", func(h authorityclient.PollHooks) {
+			h.Failure("authority_poll_trust", &authorityclient.TrustError{Kind: authorityclient.TrustRollback, Err: errors.New("x")})
+		}, poll("authority_poll_trust", "kind", "rollback"), nil},
+		{"repin", func(h authorityclient.PollHooks) { h.Failure("authority_poll_repin", errors.New("x")) },
+			poll("authority_poll_repin", "kind", kindOther), nil},
+		{"panic", func(h authorityclient.PollHooks) { h.Failure("authority_poll_panic", errors.New("x")) },
+			poll("authority_poll_panic", "kind", kindOther), nil},
 		{"CAK read", func(h authorityclient.PollHooks) {
 			h.Failure("authority_poll_cak", fmt.Errorf("read: %w", context.DeadlineExceeded))
 		}, poll("authority_poll_cak", "kind", kindTimeout), nil},
@@ -528,9 +546,10 @@ func TestPollSignalsMapToClassesAndCodes(t *testing.T) {
 	}
 }
 
-// TestPollFailuresShareTheWorkersWindow checks that a poll class logs once a
-// window, as the worker's classes do, and that the window drops no event and
-// no transition line.
+// TestPollFailuresShareTheWorkersWindow checks that a poll failure class logs
+// once a window, as the worker's classes do, and that the window drops no
+// event, no refusal, halt or outage line, and no transition line. The poll
+// already reports each refusal, halt and outage once per cause.
 func TestPollFailuresShareTheWorkersWindow(t *testing.T) {
 	clock := &fakeClock{t: time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)}
 	events := &recorder{}
@@ -539,11 +558,15 @@ func TestPollFailuresShareTheWorkersWindow(t *testing.T) {
 	p := h.pollHooks()
 	p.Failure("authority_poll_signer", errors.New("x"))
 	p.Refused(authorityclient.RefusalWindow, 1, 7)
+	p.Unreadable()
 	p.Adopted(1, 6)
 	clock.advance(10 * time.Second)
-	// Mutation: log a poll failure outside the window, and these log too.
+	// Mutation: log a poll failure outside the window, or a refusal or an
+	// outage through it.
 	p.Failure("authority_poll_signer", errors.New("x"))
 	p.Refused(authorityclient.RefusalCAKUnlisted, 1, 8)
+	p.Unreadable()
+	p.Halted()
 	p.Adopted(1, 7)
 	h.failure(outbox.OpClaim, errors.New("x")) // the worker's class has its own window
 	clock.advance(errorLogWindow)
@@ -555,10 +578,11 @@ func TestPollFailuresShareTheWorkersWindow(t *testing.T) {
 		c, _ := l["failure_class"].(string)
 		classes = append(classes, c)
 	}
-	assert.Equal(t, []string{"authority_poll_signer", "authority_delegation_refused", "", "", classClaim,
-		"authority_poll_signer"}, classes, "an adoption line is never suppressed")
-	assert.Equal(t, float64(1), lines[5]["suppressed"], "the next line counts the suppressed failure")
-	assert.Len(t, events.all(), 2, "a suppressed refusal line still emits its event")
+	assert.Equal(t, []string{"authority_poll_signer", "authority_delegation_refused", "authority_trust_unreadable", "",
+		"authority_delegation_refused", "authority_trust_unreadable", "authority_trust_halted", "", classClaim,
+		"authority_poll_signer"}, classes, "only the failure class is suppressed")
+	assert.Equal(t, float64(1), lines[9]["suppressed"], "the next line counts the suppressed failure")
+	assert.Len(t, events.all(), 5, "every refusal, outage and halt emits its event")
 }
 
 // TestNoPollLineCarriesErrorText passes every failure class an error whose
@@ -569,20 +593,23 @@ func TestNoPollLineCarriesErrorText(t *testing.T) {
 	log, sink := newLog()
 	h := newHooks(securityevent.Discard, log, time.Now)
 	p := h.pollHooks()
-	classes := []string{"authority_poll_signer", "authority_poll_trust", "authority_poll_cak", "authority_signer_mismatch"}
-	for _, err := range []error{
+	classes := []string{"authority_poll_signer", "authority_poll_trust", "authority_poll_cak", "authority_poll_repin",
+		"authority_poll_panic", "authority_signer_mismatch"}
+	errs := []error{
 		inner,
 		fmt.Errorf("%w: %w", send.ErrCertificate, inner),
 		&net.OpError{Op: "dial", Err: inner},
 		fmt.Errorf("%w: %w", context.DeadlineExceeded, inner),
 		fmt.Errorf("%s: %w", sentinel, &authorityclient.MismatchError{Field: "realm"}),
-	} {
+		&authorityclient.TrustError{Kind: authorityclient.TrustDecode, Err: inner},
+	}
+	for _, err := range errs {
 		for _, class := range classes {
 			p.Failure(class, err)
 		}
 		h.windows = map[string]*logWindow{} // every error gets its own line
 	}
-	require.Len(t, sink.lines(t), 5*len(classes), "a positive control: every failure was logged")
+	require.Len(t, sink.lines(t), len(errs)*len(classes), "a positive control: every failure was logged")
 	// Mutation: log err.Error().
 	assert.NotContains(t, sink.text(), "do-not-log")
 	assert.NotContains(t, sink.text(), "/run/credentials")

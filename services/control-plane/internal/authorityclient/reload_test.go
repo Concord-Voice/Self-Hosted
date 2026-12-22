@@ -62,6 +62,12 @@ func TestAcceptRefusals(t *testing.T) {
 			assert.Equal(t, c.want, got)
 		})
 	}
+	t.Run("an unpinned TLS key is named before an unlisted CAK", func(t *testing.T) {
+		// Mutation: check cak_unlisted before cp_tls_unpinned.
+		r := newRealm(t)
+		got := accept(r.Current.D, authoritytest.Point(newKey(t)), pinOf(t, newKey(t)), time.Now())
+		assert.Equal(t, RefusalCPTLSUnpinned, got)
+	})
 }
 
 // TestBuildUsesAccept pins that the startup check is accept: each reason
@@ -92,14 +98,18 @@ type disk struct {
 	sleeps    []time.Duration
 }
 
-// reloadable is a Config built from r's current delegation whose trust file
-// is a real file and whose CAK and sleep are the fake disk's.
-func reloadable(t *testing.T, r *authoritytest.Realm) (*Config, *disk, string) {
+// reloadable is a Config loaded from the trust file ds (r's current
+// delegation alone when ds is empty), whose trust file is a real file and
+// whose CAK and sleep are the fake disk's.
+func reloadable(t *testing.T, r *authoritytest.Realm, ds ...authoritytest.SignedDelegation) (*Config, *disk, string) {
 	t.Helper()
-	cfg, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, r.Current), r.CAK, r.CPTLS, time.Now())
+	if len(ds) == 0 {
+		ds = []authoritytest.SignedDelegation{r.Current}
+	}
+	cfg, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, ds...), r.CAK, r.CPTLS, time.Now())
 	require.NoError(t, err)
 	dir := t.TempDir()
-	path := writeFile(t, dir, "trust", trustFile(t, r.Current), 0o644)
+	path := writeFile(t, dir, "trust", trustFile(t, ds...), 0o644)
 	cfg.trustPath = path
 	d := &disk{point: authoritytest.Point(r.CAK)}
 	cfg.readCAK = func() ([]byte, error) {
@@ -131,7 +141,7 @@ func TestReadTrustHalted(t *testing.T) {
 		lower := r.NextDelegation(t, func(d *ac.Delegation) { d.CutoverAtMs = 1_000 })
 		rewrite(t, path, n, lower)
 
-		got, err := cfg.readTrust(t.Context(), nil, time.Now())
+		got, err := cfg.readTrust(t.Context(), nil, nil, time.Now())
 		require.NoError(t, err)
 		assert.True(t, got.halted)
 		assert.Nil(t, got.candidate)
@@ -148,7 +158,7 @@ func TestReadTrustHalted(t *testing.T) {
 		require.Equal(t, a.D.Serial, b.D.Serial)
 		rewrite(t, path, n, a, b)
 
-		got, err := cfg.readTrust(t.Context(), nil, time.Now())
+		got, err := cfg.readTrust(t.Context(), nil, nil, time.Now())
 		require.ErrorIs(t, err, ac.ErrMalformed)
 		assert.Nil(t, got)
 	})
@@ -156,14 +166,14 @@ func TestReadTrustHalted(t *testing.T) {
 		r := newRealm(t)
 		cfg, _, path := reloadable(t, r)
 		rewrite(t, path, newRealm(t).Current)
-		got, err := cfg.readTrust(t.Context(), nil, time.Now())
+		got, err := cfg.readTrust(t.Context(), nil, nil, time.Now())
 		require.NoError(t, err)
 		assert.True(t, got.halted)
 	})
 	t.Run("control: one delegation", func(t *testing.T) {
 		r := newRealm(t)
 		cfg, _, _ := reloadable(t, r)
-		got, err := cfg.readTrust(t.Context(), nil, time.Now())
+		got, err := cfg.readTrust(t.Context(), nil, nil, time.Now())
 		require.NoError(t, err)
 		assert.False(t, got.halted)
 		require.NotNil(t, got.candidate)
@@ -176,14 +186,14 @@ func TestReadTrustReadsCAKOnlyOnChange(t *testing.T) {
 	cfg, d, path := reloadable(t, r)
 	now := time.Now()
 
-	first, err := cfg.readTrust(t.Context(), nil, now)
+	first, err := cfg.readTrust(t.Context(), nil, nil, now)
 	require.NoError(t, err)
 	require.NotNil(t, first.candidate)
 	assert.Equal(t, 1, d.reads)
 	assert.NotSame(t, cfg.Trust, first.candidate.Trust, "every read builds a fresh Trust")
 
 	// Mutation: read the CAK on every poll.
-	same, err := cfg.readTrust(t.Context(), first, now)
+	same, err := cfg.readTrust(t.Context(), first, nil, now)
 	require.NoError(t, err)
 	assert.Equal(t, 1, d.reads, "unchanged bytes read no CAK")
 	assert.Same(t, first.candidate, same.candidate)
@@ -191,7 +201,7 @@ func TestReadTrustReadsCAKOnlyOnChange(t *testing.T) {
 	n := r.Current
 	next := r.NextDelegation(t)
 	rewrite(t, path, n, next)
-	changed, err := cfg.readTrust(t.Context(), same, now)
+	changed, err := cfg.readTrust(t.Context(), same, nil, now)
 	require.NoError(t, err)
 	assert.Equal(t, 2, d.reads, "a new current delegation reads the CAK again")
 	require.NotNil(t, changed.candidate)
@@ -199,7 +209,7 @@ func TestReadTrustReadsCAKOnlyOnChange(t *testing.T) {
 
 	refused := *changed
 	refused.candidate, refused.refusal = nil, RefusalWindow
-	_, err = cfg.readTrust(t.Context(), &refused, now)
+	_, err = cfg.readTrust(t.Context(), &refused, nil, now)
 	require.NoError(t, err)
 	assert.Equal(t, 3, d.reads, "a refused delegation reads the CAK again")
 }
@@ -221,7 +231,7 @@ func TestReadTrustConfirmsCAKUnlisted(t *testing.T) {
 		cfg, d, next, newCAK := setup(t)
 		d.afterRead = authoritytest.Point(newCAK)
 		// Mutation: remove the confirm re-read.
-		got, err := cfg.readTrust(t.Context(), nil, time.Now())
+		got, err := cfg.readTrust(t.Context(), nil, nil, time.Now())
 		require.NoError(t, err)
 		assert.Empty(t, got.refusal)
 		require.NotNil(t, got.candidate)
@@ -232,7 +242,7 @@ func TestReadTrustConfirmsCAKUnlisted(t *testing.T) {
 	})
 	t.Run("control: the disk keeps N's CAK", func(t *testing.T) {
 		cfg, d, next, _ := setup(t)
-		got, err := cfg.readTrust(t.Context(), nil, time.Now())
+		got, err := cfg.readTrust(t.Context(), nil, nil, time.Now())
 		require.NoError(t, err)
 		assert.Equal(t, RefusalCAKUnlisted, got.refusal)
 		assert.Nil(t, got.candidate)
@@ -246,12 +256,42 @@ func TestReadTrustConfirmsCAKUnlisted(t *testing.T) {
 		n := r.Current
 		next := r.NextDelegation(t, authoritytest.WithScope(ac.OpEnrollExisting))
 		rewrite(t, path, n, next)
-		got, err := cfg.readTrust(t.Context(), nil, time.Now())
+		got, err := cfg.readTrust(t.Context(), nil, nil, time.Now())
 		require.NoError(t, err)
 		assert.Equal(t, RefusalEnrollExisting, got.refusal)
-		assert.Equal(t, 1, d.reads)
+		assert.Zero(t, d.reads, "a refusal that needs no CAK reads none")
 		assert.Empty(t, d.sleeps)
 	})
+}
+
+// A refusal that does not depend on the CAK is judged before the CAK is
+// read, so a CAK that cannot be read hides none of them.
+func TestReadTrustJudgesOtherRefusalsBeforeTheCAK(t *testing.T) {
+	for name, c := range map[string]struct {
+		opt  func(*ac.Delegation)
+		want RefusalReason
+	}{
+		"enroll_existing": {func(d *ac.Delegation) { d.Scope = append(d.Scope, ac.OpEnrollExisting) }, RefusalEnrollExisting},
+		"cp_tls_unpinned": {func(d *ac.Delegation) { d.CPTLSPins = [][]byte{pinOf(t, newKey(t))} }, RefusalCPTLSUnpinned},
+		"window": {func(d *ac.Delegation) {
+			d.NotBeforeMs, d.NotAfterMs = 1_900_000_000_000, 1_900_086_400_000
+		}, RefusalWindow},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRealm(t)
+			cfg, d, path := reloadable(t, r)
+			n := r.Current
+			next := r.NextDelegation(t, c.opt)
+			rewrite(t, path, n, next)
+			d.err = errors.New("unreadable")
+			// Mutation: read the CAK before the other refusals.
+			got, err := cfg.readTrust(t.Context(), nil, nil, time.Now())
+			require.NoError(t, err)
+			assert.Equal(t, c.want, got.refusal)
+			assert.NoError(t, got.cakErr, "the CAK was not read")
+			assert.Zero(t, d.reads)
+		})
+	}
 }
 
 // The confirm wait ends with the poll's context, so a shutdown does not wait
@@ -269,7 +309,7 @@ func TestReadTrustConfirmWaitEndsWithTheContext(t *testing.T) {
 
 	// Mutation: wait with time.Sleep.
 	started := time.Now()
-	got, err := cfg.readTrust(ctx, nil, time.Now())
+	got, err := cfg.readTrust(ctx, nil, nil, time.Now())
 	assert.Less(t, time.Since(started), confirmDelay, "the wait ends with the context")
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, got)
@@ -291,22 +331,28 @@ func TestReadTrustReportsReadFailures(t *testing.T) {
 	t.Run("the trust file is missing", func(t *testing.T) {
 		cfg, _, _ := reloadable(t, newRealm(t))
 		cfg.trustPath = filepath.Join(t.TempDir(), "missing")
-		got, err := cfg.readTrust(t.Context(), nil, time.Now())
-		require.Error(t, err)
+		got, err := cfg.readTrust(t.Context(), nil, nil, time.Now())
+		var te *TrustError
+		require.ErrorAs(t, err, &te)
+		assert.Equal(t, TrustRead, te.Kind)
 		assert.Nil(t, got)
 	})
 	t.Run("the trust file does not decode", func(t *testing.T) {
 		cfg, _, path := reloadable(t, newRealm(t))
 		writeFile(t, filepath.Dir(path), filepath.Base(path), []byte("not a trust"), 0o644)
-		got, err := cfg.readTrust(t.Context(), nil, time.Now())
+		got, err := cfg.readTrust(t.Context(), nil, nil, time.Now())
 		require.ErrorIs(t, err, ac.ErrMalformed)
+		var te *TrustError
+		require.ErrorAs(t, err, &te)
+		assert.Equal(t, TrustDecode, te.Kind)
+		assert.Contains(t, te.Error(), "decode")
 		assert.Nil(t, got)
 	})
 	t.Run("the CAK cannot be read", func(t *testing.T) {
 		r := newRealm(t)
 		cfg, d, _ := reloadable(t, r)
 		d.err = errors.New("unreadable")
-		got, err := cfg.readTrust(t.Context(), nil, time.Now())
+		got, err := cfg.readTrust(t.Context(), nil, nil, time.Now())
 		require.NoError(t, err, "the trust was read")
 		require.ErrorContains(t, got.cakErr, "unreadable")
 		assert.Nil(t, got.candidate)
@@ -317,7 +363,7 @@ func TestReadTrustReportsReadFailures(t *testing.T) {
 		r := newRealm(t)
 		cfg, _, _ := reloadable(t, r)
 		// The realm's window ends 180 days less an hour from now.
-		got, err := cfg.readTrust(t.Context(), nil, time.Now().Add(180*24*time.Hour))
+		got, err := cfg.readTrust(t.Context(), nil, nil, time.Now().Add(180*24*time.Hour))
 		require.NoError(t, err)
 		assert.Equal(t, RefusalWindow, got.refusal)
 		assert.Nil(t, got.candidate)
@@ -329,7 +375,7 @@ func TestReadTrustReportsReadFailures(t *testing.T) {
 func TestReadTrustCandidateIsACopy(t *testing.T) {
 	r := newRealm(t)
 	cfg, _, _ := reloadable(t, r)
-	got, err := cfg.readTrust(t.Context(), nil, time.Now())
+	got, err := cfg.readTrust(t.Context(), nil, nil, time.Now())
 	require.NoError(t, err)
 	require.NotNil(t, got.candidate)
 	got.candidate.Delegation.CAKPublicKeys[0][1] ^= 0xff

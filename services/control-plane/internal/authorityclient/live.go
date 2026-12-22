@@ -41,6 +41,9 @@ const (
 	// FenceMismatch: the authority named another realm, or an RSK its
 	// delegation does not list.
 	FenceMismatch FenceReason = "mismatch"
+	// FenceTrustUnreadable: the last trustFailLimit reads of the trust file
+	// failed. The first good read ends it.
+	FenceTrustUnreadable FenceReason = "trust_unreadable"
 )
 
 // ErrSigningFenced is every refusal of Live.Signing.
@@ -61,6 +64,9 @@ type Live struct {
 	snap  atomic.Pointer[snapshot]
 	nudge chan struct{}
 	now   func() time.Time
+	// suspect is set by Nudge: the next trust read reads the CAK again even
+	// when the trust file is unchanged.
+	suspect atomic.Bool
 }
 
 // ref names a delegation by (product_root_gen, serial).
@@ -77,6 +83,9 @@ type snapshot struct {
 	refused  *ref      // the newest delegation the trust file held and the client refused
 	obs      *Observation
 	halted   bool
+	// unreadable is an outage of the trust file: its last trustFailLimit
+	// reads failed.
+	unreadable bool
 
 	// The signing view, derived from the fields above by view.
 	match    *Config // the accepted delegation the observation names
@@ -95,6 +104,9 @@ type transition struct {
 	refusedAt ref
 	halted    bool // the trust halted, reported once
 	mismatch  string
+	// unreadable is the start of a trust file outage, reported once per
+	// outage.
+	unreadable bool
 }
 
 // NewLive starts the view from cfg, which LoadConfig must have returned. Its
@@ -129,9 +141,11 @@ func (l *Live) Signing(assertedAt time.Time) (*Config, error) {
 // AuthorityPoints is a copy of the TLS points the client pins now.
 func (l *Live) AuthorityPoints() [][]byte { return clonePoints(l.snap.Load().points) }
 
-// Nudge asks the poll to run as soon as its gap allows. It never blocks, and
-// nudges before a poll count as one.
+// Nudge asks the poll to run as soon as its gap allows, and to read the CAK
+// again on that poll even when the trust file is unchanged. It never blocks,
+// and nudges before a poll count as one.
 func (l *Live) Nudge() {
+	l.suspect.Store(true)
 	select {
 	case l.nudge <- struct{}{}:
 	default:
@@ -167,8 +181,9 @@ func (c *Config) issue(now func() time.Time) (*Config, error) {
 
 // apply is the only writer of the snapshot. r is this tick's trust read and
 // o its observation; either is nil when it could not be read, and then the
-// last one stands. A halt is sticky: after it, the trust is not followed.
-func (l *Live) apply(r *trustRead, o *Observation) transition {
+// last one stands. unreadable is a trust file outage, which the poll counts.
+// A halt is sticky: after it, the trust is not followed.
+func (l *Live) apply(r *trustRead, o *Observation, unreadable bool) transition {
 	old := l.snap.Load()
 	s := *old
 	var tr transition
@@ -177,6 +192,7 @@ func (l *Live) apply(r *trustRead, o *Observation) transition {
 		oc.RSKDigest = slices.Clone(o.RSKDigest)
 		s.obs = &oc
 	}
+	s.unreadable = unreadable
 	if r != nil && !s.halted {
 		switch {
 		case r.halted:
@@ -191,6 +207,12 @@ func (l *Live) apply(r *trustRead, o *Observation) transition {
 				k := refOf(r.current)
 				s.refused = &k
 				tr.refused, tr.refusedAt = r.refusal, k
+				// A delegation refused now is refused even when it was
+				// accepted before, such as one whose CAK changed on disk.
+				// A window refusal is an expiry, which view fences itself.
+				if r.refusal != RefusalWindow {
+					s.accepted = drop(s.accepted, k)
+				}
 			}
 		}
 	}
@@ -221,10 +243,18 @@ func admit(accepted []*Config, match, cand *Config) []*Config {
 		return out
 	}
 	keep := match
-	if keep == nil {
+	if keep == nil && len(accepted) > 0 {
 		keep = accepted[len(accepted)-1]
 	}
+	if keep == nil {
+		return []*Config{cand}
+	}
 	return []*Config{keep, cand}
+}
+
+// drop is accepted less the delegation k.
+func drop(accepted []*Config, k ref) []*Config {
+	return slices.DeleteFunc(slices.Clone(accepted), func(c *Config) bool { return refOf(c.Delegation) == k })
 }
 
 // view derives the signing view: rule 2 less the per-request window check,
@@ -236,6 +266,9 @@ func (s *snapshot) view(realm string, now time.Time) {
 	case s.halted:
 		s.fence = FenceHalted
 		return
+	case s.unreadable:
+		s.fence = FenceTrustUnreadable
+		return
 	case s.obs == nil:
 		s.fence = FenceBoot
 		return
@@ -244,7 +277,9 @@ func (s *snapshot) view(realm string, now time.Time) {
 		return
 	}
 	o := ref{s.obs.Gen, s.obs.Serial}
-	behind := true
+	// With nothing accepted (the only one was refused) no observation is
+	// behind.
+	behind := len(s.accepted) > 0
 	for _, c := range s.accepted {
 		k := refOf(c.Delegation)
 		if k == o {
@@ -280,7 +315,7 @@ func listsRSK(d ac.Delegation, digest []byte) bool {
 func (s *snapshot) same(o *snapshot) bool {
 	return slices.EqualFunc(s.points, o.points, bytes.Equal) && slices.Equal(s.accepted, o.accepted) &&
 		sameRef(s.refused, o.refused) && sameObs(s.obs, o.obs) && s.halted == o.halted &&
-		s.match == o.match && s.fence == o.fence && s.mismatch == o.mismatch
+		s.unreadable == o.unreadable && s.match == o.match && s.fence == o.fence && s.mismatch == o.mismatch
 }
 
 func sameRef(a, b *ref) bool { return a == b || (a != nil && b != nil && *a == *b) }
@@ -310,4 +345,5 @@ func diff(old, s *snapshot, tr *transition) {
 	if !slices.EqualFunc(s.points, old.points, bytes.Equal) {
 		tr.repinned, tr.points = true, len(s.points)
 	}
+	tr.unreadable = s.unreadable && !old.unreadable
 }

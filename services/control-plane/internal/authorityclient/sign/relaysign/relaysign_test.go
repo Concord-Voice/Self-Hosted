@@ -142,13 +142,14 @@ func fakeAuthority(t *testing.T, r *authoritytest.Realm, reads *atomic.Int64) st
 // quietHooks logs each poll signal and asserts nothing.
 func quietHooks(t *testing.T) authorityclient.PollHooks {
 	return authorityclient.PollHooks{
-		Refused:  func(why authorityclient.RefusalReason, _, _ uint64) { t.Log("refused", why) },
-		Halted:   func() { t.Log("halted") },
-		Failure:  func(class string, err error) { t.Log("poll failure", class, err) },
-		Adopted:  func(gen, serial uint64) { t.Log("adopted", gen, serial) },
-		Fenced:   func(f authorityclient.FenceReason) { t.Log("fenced", f) },
-		Repinned: func(n int) { t.Log("repinned", n) },
-		Expired:  func(gen, serial uint64) { t.Log("expired", gen, serial) },
+		Refused:    func(why authorityclient.RefusalReason, _, _ uint64) { t.Log("refused", why) },
+		Halted:     func() { t.Log("halted") },
+		Failure:    func(class string, err error) { t.Log("poll failure", class, err) },
+		Adopted:    func(gen, serial uint64) { t.Log("adopted", gen, serial) },
+		Fenced:     func(f authorityclient.FenceReason) { t.Log("fenced", f) },
+		Repinned:   func(n int) { t.Log("repinned", n) },
+		Expired:    func(gen, serial uint64) { t.Log("expired", gen, serial) },
+		Unreadable: func() { t.Log("trust unreadable") },
 	}
 }
 

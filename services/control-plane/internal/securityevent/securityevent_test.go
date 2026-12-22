@@ -76,8 +76,8 @@ func TestWriterAcceptsAuthorityRefusalReasons(t *testing.T) {
 	})
 }
 
-// TestWriterAcceptsAuthorityTrustReasons pins the two codes the authority
-// client's poll reports into the closed schema. Neither carries evidence. The
+// TestWriterAcceptsAuthorityTrustReasons pins the three codes the authority
+// client's poll reports into the closed schema. None carries evidence. The
 // control case proves the fixture would count a refusal.
 func TestWriterAcceptsAuthorityTrustReasons(t *testing.T) {
 	for _, tc := range []struct {
@@ -87,6 +87,7 @@ func TestWriterAcceptsAuthorityTrustReasons(t *testing.T) {
 	}{
 		{ReasonAuthorityDelegationRefused, "authority_delegation_refused", SeverityHigh},
 		{ReasonAuthorityTrustHalted, "authority_trust_halted", SeverityCritical},
+		{ReasonAuthorityTrustUnreadable, "authority_trust_unreadable", SeverityHigh},
 	} {
 		t.Run(tc.wire, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "events.jsonl")
