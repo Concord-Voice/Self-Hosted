@@ -47,7 +47,7 @@ func (h *Handler) readRecoveryPolicy(ctx context.Context, userID string) ([]stri
 	var hardened, totpEnabled, webauthnEnabled bool
 	var credEpoch string
 	if err := h.db.QueryRowContext(ctx, `
-		SELECT recovery_only_methods, recovery_hardened, mfa_methods,
+		SELECT recovery_only_methods, (recovery_hardened OR email_phone_hardened), mfa_methods,
 		 EXISTS (SELECT 1 FROM user_mfa_totp WHERE user_id = users.id AND enabled AND confirmed),
 		 EXISTS (SELECT 1 FROM user_mfa_webauthn WHERE user_id = users.id),
 		 COALESCE(credential_epoch, '')
@@ -120,7 +120,7 @@ func (h *Handler) lockRecoveryPolicyTx(ctx context.Context, tx *sql.Tx, userID s
 	var hardened, totpEnabled, webauthnEnabled bool
 	var credEpoch string
 	if err := tx.QueryRowContext(ctx, `
-  SELECT recovery_only_methods, recovery_hardened, mfa_methods,
+  SELECT recovery_only_methods, (recovery_hardened OR email_phone_hardened), mfa_methods,
    EXISTS (SELECT 1 FROM user_mfa_totp WHERE user_id = users.id AND enabled AND confirmed),
    EXISTS (SELECT 1 FROM user_mfa_webauthn WHERE user_id = users.id),
    COALESCE(credential_epoch, '')

@@ -763,6 +763,9 @@ paths:
         token issued at login or after recovery email verification.
 
         Identity and completion kind come from the signed challenge. It can complete only once.
+        For `email_phone`, request the email code, then verify it with method `email_phone`.
+        Keep the challenge token when the server returns `mfa_required` and `next_method`.
+        Use POST /auth/mfa/phone/send and verify method `sms` on that same token to finish.
         For compound recovery, keep the same unexpired token across proof steps. If a local failure
         interrupts phone recovery after approval, repeat the original sms verification request.
         A saved approval is usable only for that challenge. The server rechecks proof, expiry and
@@ -800,6 +803,17 @@ paths:
             application/json:
               schema:
                 anyOf:
+                - type: object
+                  description: Email accepted for paired sign-in. Phone proof is still required.
+                  additionalProperties: false
+                  required: [mfa_required, next_method]
+                  properties:
+                    mfa_required:
+                      type: boolean
+                      enum: [true]
+                    next_method:
+                      type: string
+                      enum: [sms]
                 - type: object
                   description: Login completion (purpose = login)
                   required:
@@ -2419,8 +2433,10 @@ paths:
                       enum:
                       - totp
                       - webauthn
-                      description: Advisory. The factor to preselect among methods (most recently used, then the
-                        strongest). Omitted when none applies or when the read fails.
+                      - email
+                      - sms
+                      - email_phone
+                      description: Advisory. The last completed sign-in method when offered, with inline factor recency as fallback.
                     phone_mfa:
                       $ref: '#/components/schemas/PhoneMFAChallengeOffer'
                 - type: object
@@ -12806,7 +12822,9 @@ paths:
       tags:
       - MFA
       summary: Disable email/SMS MFA methods
-      description: 'Removes both email and SMS MFA methods and clears them from
+      description: 'Use method `email` to remove only email verification and leave the phone enrolled.
+        While paired sign-in is active, turn off Hardened Mode before removing either factor.
+        Omitting method removes both email and SMS MFA methods and clears them from
 
         recovery-only settings. Idempotent. Step-up auth: requires `password` (plus
         `mfa_code` for an account with an inline-verifiable factor — TOTP or WebAuthn),
@@ -12828,6 +12846,10 @@ paths:
             schema:
               type: object
               properties:
+                method:
+                  type: string
+                  enum: [email]
+                  description: Omit for legacy combined removal.
                 password:
                   type: string
                   description: Required to authorize the change (see the 403 responses below)
@@ -12859,6 +12881,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: Turn off paired sign-in before removing email or both delivery methods.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
           content:
@@ -13220,6 +13248,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: Turn off paired sign-in before removing the phone.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
         '429':
@@ -13682,7 +13716,13 @@ paths:
       tags:
       - MFA
       summary: Toggle hardened recovery mode
-      description: 'With a verified phone enrolled, hardened recovery requires the recovery email
+      description: 'Scope `email_phone` requires an explicit `enabled` value.
+        Enabling pairing requires email and phone to be enrolled and eligible for sign-in.
+        The pair also requires both codes for recovery. Disabling pairing restores the
+        previous recovery setting without requiring either delivery method to be available.
+        The default scope controls recovery only. It cannot lower the requirement while paired.
+
+        With a verified phone enrolled, hardened recovery requires the recovery email
         proof and a phone code for the same recovery challenge. Email-only accounts continue
         to use the recovery email and any reserved inline factor.
 
@@ -13701,8 +13741,13 @@ paths:
               required:
               - password
               properties:
+                scope:
+                  type: string
+                  enum: [recovery, email_phone]
+                  default: recovery
                 enabled:
                   type: boolean
+                  description: Required for the email_phone scope.
                 password:
                   type: string
                 mfa_code:
@@ -13718,6 +13763,9 @@ paths:
                 properties:
                   recovery_hardened:
                     type: boolean
+                  email_phone_hardened:
+                    type: boolean
+                    description: Returned for the email_phone scope.
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -13729,6 +13777,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: Turn off paired sign-in before lowering the recovery requirement.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
           content:
@@ -14036,6 +14090,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: Turn off paired sign-in before reserving email or phone for recovery only.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
           content:
@@ -29188,9 +29248,10 @@ components:
           - webauthn
           - email
           - sms
+          - email_phone
         code:
           type: string
-          description: Required for totp, backup_code, email, and sms methods. For sms, the server derives the current durable delivery operation from the signed challenge; callers do not supply a provider ID or operation ID.
+          description: Required for totp, backup_code, email, email_phone, and sms methods. For sms, the server derives the current durable delivery operation from the signed challenge; callers do not supply a provider ID or operation ID.
         assertion:
           type: object
           description: WebAuthn assertion JSON — required for the webauthn method
@@ -29665,7 +29726,7 @@ components:
           type: string
         methods:
           type: array
-          description: Login-eligible methods the client can answer with.
+          description: Login choices. The email_phone method combines email and phone in one choice.
           items:
             type: string
         recovery_only_methods:
@@ -29683,8 +29744,10 @@ components:
           enum:
           - totp
           - webauthn
-          description: Advisory. The factor to preselect among methods (most recently used, then the strongest). Omitted
-            when none applies or when the read fails; it never decides whether a challenge is issued.
+          - email
+          - sms
+          - email_phone
+          description: Advisory. The last completed sign-in method when offered, with inline factor recency as fallback.
     PhoneMFAChallengeOffer:
       type: object
       additionalProperties: false
@@ -29771,6 +29834,10 @@ components:
             type: string
         recovery_hardened:
           type: boolean
+          description: Effective recovery requirement, including any active email and phone pairing.
+        email_phone_hardened:
+          type: boolean
+          description: Explicit sign-in pairing. Legacy recovery hardening alone leaves this false.
         backup_email:
           type: string
           description: Empty string when unset

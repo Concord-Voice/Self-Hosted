@@ -47,6 +47,8 @@ const ChallengeTokenIssuer = "concordvoice-mfa"
 
 // ChallengeClaims are the JWT claims for an MFA challenge token.
 type ChallengeClaims struct {
+	EmailPhoneHardened bool  `json:"email_phone_hardened,omitempty"`
+	EmailPhoneRevision int64 `json:"email_phone_revision,omitempty"`
 	jwt.RegisteredClaims
 	UserID  string           `json:"user_id"`
 	Purpose ChallengePurpose `json:"purpose"`

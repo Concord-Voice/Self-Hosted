@@ -120,7 +120,7 @@ func phoneEnrollmentEmailProofKey(userID, enrollmentID string) string {
 func (h *Handler) enrollmentEmailRequirement(ctx context.Context, phone *PhoneOperations, userID string) (phoneEnrollmentEmailRequirement, error) {
 	var hardened bool
 	var email string
-	if err := h.db.QueryRowContext(ctx, `SELECT recovery_hardened, email FROM users WHERE id = $1`, userID).Scan(&hardened, &email); err != nil {
+	if err := h.db.QueryRowContext(ctx, `SELECT (recovery_hardened OR email_phone_hardened), email FROM users WHERE id = $1`, userID).Scan(&hardened, &email); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return phoneEnrollmentEmailRequirement{}, errSubjectGone
 		}
@@ -456,7 +456,7 @@ func (h *Handler) verifyEnrollmentEmailProofTx(
 ) error {
 	var hardened bool
 	var email, currentEpoch string
-	if err := tx.QueryRowContext(ctx, `SELECT recovery_hardened, email, COALESCE(credential_epoch, '') FROM users WHERE id = $1`, userID).Scan(&hardened, &email, &currentEpoch); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT (recovery_hardened OR email_phone_hardened), email, COALESCE(credential_epoch, '') FROM users WHERE id = $1`, userID).Scan(&hardened, &email, &currentEpoch); err != nil {
 		return err
 	}
 	if !hardened {
@@ -525,6 +525,9 @@ func (h *Handler) PhoneDisable(c *gin.Context) {
 	ctx := c.Request.Context()
 	if e, stage := h.verifyMFASettingsStepUpTx(ctx, tx, userID, subj, creds, phoneDisableStepUp, stepUpCharge{attempt, charged}); e != nil {
 		h.refuseMFASettingsStepUp(c, e, stage)
+		return
+	}
+	if h.refuseEmailPhonePairedMutationTx(c, tx, userID) {
 		return
 	}
 	if err := phone.WithdrawTx(ctx, tx, userID); err != nil {
