@@ -287,8 +287,10 @@ func (s *Service) buildAfterburnerSubParams(row afterburnerOutboxRow, info after
 			// The rollover already advanced cycleEnd, so this subscription funds the
 			// cycle in progress. Send no future billing_cycle_anchor: with
 			// proration_behavior=none Stripe makes the time before the anchor free.
-			// Without one, Stripe charges the full first month at creation, and the
-			// renewal date trails the pool's cycle end by the rollover delay.
+			// Without one, Stripe charges the full first month at creation. The renewal
+			// date normally trails the pool's cycle end by the rollover delay. For a
+			// cycle ending on the 29th to 31st it can fall before it, because AddDate
+			// overflows a short month and Stripe uses that month's last day.
 			params.PaymentBehavior = stripe.String("error_if_incomplete")
 			return params
 		}
