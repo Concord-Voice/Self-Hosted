@@ -19,7 +19,7 @@ This slice builds those pieces and ships them **dormant**: merged and tested, bu
 
 | Lands in this slice | Deferred |
 |---|---|
-| `internal/authority/credfile`: the authority's credential-file reader moved into a leaf package, so the CP reads its key under the same rules | Wiring into `cmd/server`, the signer poll, the monitor, the relay pool |
+| `internal/authority/credfile`: the authority's credential-file reader moved into a leaf package, so the CP reads its key under the same rules | Wiring into `cmd/server`, the signer poll, the monitor, the relay pool. *The wiring and the signer poll have shipped; see the [signer poll design](2026-12-21-authority-signer-poll-design.md).* |
 | `internal/authorityclient`: configuration loading and startup checks | The CP bundle store and `authority_device_bundles` |
 | `internal/authorityclient/send`: transport, leader walk, size caps | The rotation fence on `public_keys` |
 | `internal/authorityclient/outbox` and migration `authority_outbox` | The local development authority verb |
