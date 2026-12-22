@@ -27,7 +27,7 @@
 # (D-234). init seals the empty population, so it refuses a control plane
 # that already has accounts. upgrade never seals: sealing existing accounts is
 # step 3 of the activation sequence (DoR §2.17), and the control plane's side
-# of it ships with the client integration.
+# of it ships with a later release of the client.
 
 readonly AUTHORITY_IMAGE=concordvoice-account-authority:local
 readonly AUTHORITY_PG_IMAGE=concordvoice-postgres:16-alpine
@@ -533,15 +533,16 @@ _authority_lifecycle() {
 # validity control (D-204), and by overlap (DoR T11, P-OVERLAP): the
 # delegation lists the live key and its successor, the authority switches to
 # the successor, and the next renew drops the outgoing key. The CP TLS pins
-# stay: the CP holds that key, and its rotation ships with the client
-# integration. Then it installs the new trust
+# stay: the CP holds that key, and the client does not rotate it yet. Then it
+# installs the new trust
 # and keys and recreates the authority, which installs the new delegation.
 # A failure before the swap leaves the old files as they were. After it,
 # renew only goes forward: the authority installs the delegation in its
 # database once it starts, and from then on the old RSK is not in the
-# high-water delegation, so the old files cannot run it. The CP's switch to the
-# new CAK after the authority shows it (§2.16 step 5) arrives with the
-# client integration; until then nothing holds the old CAK.
+# high-water delegation, so the old files cannot run it. A control plane that
+# runs the authority client on this directory's public/trust and cp/ switches
+# to the new CAK once the authority reports the new delegation, within about
+# two minutes, and after --rotate-tls pins the new TLS key from the trust file.
 _authority_renew() {
   local rotate_tls=0
   case "$#:${1-}" in
@@ -678,7 +679,7 @@ print(" ".join(dropped))
     || _authority_warn "health's expiry record was not updated; run: $tool show-trust --anchors $dir/public/anchors --trust $dir/public/trust | sed -n 's/^not_after_ms=//p' >$dir/public/delegation-not-after-ms"
   if _authority_compose up -d --no-deps --force-recreate authority && _authority_running; then
     printf 'Delegation %s is installed; it expires in 180 days.\n' "$next"
-    (( rotate_tls )) && echo 'The authority now uses a new TLS key. The old one stays listed until the next renew drops it: renew again only after every client holds this delegation.'
+    (( rotate_tls )) && echo 'The authority now uses a new TLS key. The old one stays listed until the next renew drops it: renew again only after every client holds this delegation. A control plane that runs the authority client pins the new key by itself.'
     return 0
   fi
   # A retry would sign another delegation for nothing: fix the cause instead.
