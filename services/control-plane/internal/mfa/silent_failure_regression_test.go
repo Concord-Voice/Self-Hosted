@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-webauthn/webauthn/protocol/webauthncbor"
@@ -468,6 +469,42 @@ func TestSilentFailureSetRecoveryOnly_ClearingTheListSucceeds(t *testing.T) {
 	var stored []string
 	require.NoError(t, db.QueryRow(`SELECT recovery_only_methods FROM users WHERE id = $1`, userID).Scan(pq.Array(&stored)))
 	assert.Empty(t, stored, "clearing must store an empty list, never NULL")
+}
+
+// Setup reads "not confirmed yet" before its transaction. A confirmation that
+// commits after that read made the row a live factor, so the write must refuse
+// it instead of resetting it past the last-factor checks.
+func TestTOTPSetup_DoesNotResetAFactorConfirmedMeanwhile(t *testing.T) {
+	db := iuNewTestDB(t)
+	userID := iuCreateUser(t, db, iuPassword)
+	_, err := db.Exec(`INSERT INTO user_mfa_totp (user_id, totp_secret_enc, totp_secret_nonce, enabled, confirmed)
+		VALUES ($1, 'pending', 'nonce', TRUE, FALSE)`, userID)
+	require.NoError(t, err)
+
+	confirm, err := db.Begin()
+	require.NoError(t, err)
+	defer func() { _ = confirm.Rollback() }()
+	_, err = confirm.Exec(`UPDATE user_mfa_totp SET confirmed = TRUE WHERE user_id = $1`, userID)
+	require.NoError(t, err)
+
+	c, w := iuGinContext(http.MethodPost, "/api/v1/mfa/totp/setup", fmt.Sprintf(`{"password":%q}`, iuPassword), userID, "")
+	h := iuHandler(db, iuNewTestRedis(t), iuKeyring(t))
+	done := make(chan struct{})
+	go func() { defer close(done); h.TOTPSetup(c) }()
+	require.Eventually(t, func() bool {
+		var waiting int
+		return db.QueryRow(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+			AND wait_event_type = 'Lock' AND query LIKE '%INSERT INTO user_mfa_totp%'`).Scan(&waiting) == nil && waiting == 1
+	}, 15*time.Second, 10*time.Millisecond, "setup never reached the row being confirmed")
+	require.NoError(t, confirm.Commit())
+	<-done
+
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var secret string
+	var confirmed bool
+	require.NoError(t, db.QueryRow(`SELECT totp_secret_enc, confirmed FROM user_mfa_totp WHERE user_id = $1`, userID).Scan(&secret, &confirmed))
+	assert.True(t, confirmed)
+	assert.Equal(t, "pending", secret, "the confirmed secret must survive")
 }
 
 // An account paired before the authenticator rule may have none left. Clearing

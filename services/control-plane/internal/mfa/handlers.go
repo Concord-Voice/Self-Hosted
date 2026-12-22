@@ -1273,9 +1273,13 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 	// Upsert (replace pending setup or insert new) and sync the flags in one
 	// transaction: re-enrolling resets enabled/confirmed to FALSE, so the old
 	// "totp" entry must leave the flags in the same commit, never after it.
+	//
+	// The WHERE is the guard above, repeated on the locked row: a confirm that
+	// committed since that read made this a live factor, and resetting it here
+	// would skip every last-factor check a TOTP removal has to pass.
 	es := h.readEmailSmsForSync(ctx, userID)
-	if err := h.withMFAFactorWriteTx(ctx, userID, es, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
+	err = h.withMFAFactorWriteTx(ctx, userID, es, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO user_mfa_totp (user_id, totp_secret_enc, totp_secret_nonce, key_version, enabled, confirmed)
 			VALUES ($1, $2, $3, $4, FALSE, FALSE)
 			ON CONFLICT (user_id) DO UPDATE SET
@@ -1290,11 +1294,25 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 				backup_codes_used = '{}',
 				last_used_step = NULL,
 				updated_at = NOW()
-		`, userID, ciphertext, nonce, keyVer); err != nil {
+			WHERE NOT user_mfa_totp.confirmed
+		`, userID, ciphertext, nonce, keyVer)
+		if err != nil {
 			return fmt.Errorf("store TOTP secret: %w", err)
 		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("read TOTP secret store result: %w", err)
+		}
+		if n != 1 {
+			return errTOTPAlreadyConfirmed
+		}
 		return nil
-	}); err != nil {
+	})
+	if errors.Is(err, errTOTPAlreadyConfirmed) {
+		c.JSON(http.StatusConflict, gin.H{"error": "TOTP is already enabled. Disable it first to re-enroll."})
+		return
+	}
+	if err != nil {
 		h.failMFAFactorWrite(c, "Failed to store TOTP secret", errMsgFailedStoreTOTPSeed, err)
 		return
 	}
@@ -1483,6 +1501,7 @@ func (h *Handler) refuseUnappliedVerifySetup(ctx context.Context, c *gin.Context
 var (
 	errTOTPSetupNotStarted  = errors.New("no TOTP setup in progress")
 	errTOTPSetupNotVerified = errors.New("TOTP code not yet verified")
+	errTOTPAlreadyConfirmed = errors.New("TOTP was confirmed while setup ran")
 )
 
 // TOTPConfirmSetup activates MFA after the user confirms they saved their backup codes.

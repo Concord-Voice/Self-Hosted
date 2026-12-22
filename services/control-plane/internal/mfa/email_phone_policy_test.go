@@ -54,6 +54,17 @@ func TestEmailPhonePairReadyTxRequiresDurableEligibleFactors(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ready)
 	require.NoError(t, tx.Rollback())
+
+	// With everything else in place, a missing durable email method still
+	// refuses the pair.
+	_, err = db.Exec(`UPDATE users SET mfa_methods = '{webauthn,sms}', recovery_only_methods = '{}' WHERE id = $1`, userID)
+	require.NoError(t, err)
+	tx, err = db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	ready, err = handler.emailPhonePairReadyTx(ctx, tx, userID, true)
+	require.NoError(t, err)
+	assert.False(t, ready)
+	require.NoError(t, tx.Rollback())
 }
 
 func TestEmailPhoneHardenedTxIsIndependentFromLegacyRecovery(t *testing.T) {
