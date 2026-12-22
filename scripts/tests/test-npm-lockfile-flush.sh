@@ -469,6 +469,10 @@ add_paths=$(awk '/^          add-paths: \|/ { p = 1; next } p && /^            /
   && ok "the payload artifact is uploaded and consumed under one name and path" \
   || bad "the artifact name, its path or body-path no longer agree between the jobs"
 
+grep -qF 'flush" ! -type f ! -type d -print -quit' <<<"$OPEN_JOB" \
+  && ok "the open job refuses non-regular files from the artifact" \
+  || bad "the open job must refuse non-regular files from the artifact"
+
 echo "─────────────────────────────────"
 echo "npm-lockfile-flush test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
