@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const recoveryPolicyQuery = "SELECT recovery_only_methods, recovery_hardened, mfa_methods"
+const recoveryPolicyQuery = "SELECT recovery_only_methods, (recovery_hardened OR email_phone_hardened), mfa_methods"
 
 func TestRecoveryMethodsUseActualReservedFactors(t *testing.T) {
 	for _, tc := range []struct {
