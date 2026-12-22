@@ -34,6 +34,8 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 ### Added
 
+- **MFA:** Email and phone verification can be managed separately. Hardened Mode offers them together as one email-first sign-in method and leaves other eligible methods available.
+
 - **Account authority:** When `ACCOUNT_AUTHORITY_URLS` is set, the control plane starts its account authority client, which sends stored requests to the authority. It refuses to start when the client's configuration is invalid, when another `ACCOUNT_AUTHORITY_*` variable is set without `ACCOUNT_AUTHORITY_URLS`, or when the realm's delegation still grants `enroll_existing` (run the authority's `renew` first). It logs each send that must be retried by its class, and it reports a request the authority rejects (`authority_request_rejected`) or answers with a conflict (`authority_request_conflict`) as a security event. After the first 8 refusals in a second, the rest of that second's refusals are reported as one counted event per reason, so a burst cannot crowd out other security events. Unset, nothing changes.
 - **Account authority:** The control plane's account authority client follows an authority renewal while it runs. It switches to the new CAK once the authority runs the new delegation, re-pins the authority's TLS keys from the trust file, and reports a refused delegation (`authority_delegation_refused`) or a halted trust (`authority_trust_halted`) as a security event.
 - **Media & Entitlements:** Enabled animated GIF server icons on Mach 1+ and self-hosted servers (`AllowAnimatedServerIcon`, `animated_server_icon_mach`), raised Supersonic personal file upload limits to 1 GiB and profile banner limits to 10 MiB, and aligned the Groundspeed custom emoji cap to 100.
@@ -58,6 +60,7 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 - **Credential files:** A key file written by systemd's `LoadCredential=` (root-owned, mode 0400 or 0440, with a read ACL entry for the service user) now loads, where it was refused as not owned by the service user. A credential with a long ACL is now read and judged, where it was refused once the ACL passed 1024 bytes.
 - **Billing & Entitlements:** Applied the Founders-50 discount to Mach 2 and Mach 3 server boosts in addition to Mach 1 while founders pricing is active.
 - **Invites:** Vanity invite downgrade grace windows now update only on actual Mach 2 entitlement transitions instead of resetting on replayed billing reconciles, and vanity invite updates bind through Gin's bounded JSON validator.
+- **Directory:** If the database fails while a directory invite is being rotated, the server now logs the error and returns a server error. It used to say that the server was not listed.
 - **Directory:** Operators now see a warning if the audit log cannot record a denied moderation request. The request still returns 403.
 - **Voice:** If bandwidth limits keep changing during connection setup, the server stops retrying and closes the pending transport. It also stops applying limits when the caller leaves.
 - **Voice:** Enabling NSFW on a channel during a category update now refreshes who can see existing voice activity. A plan upgrade during connection setup applies the new bandwidth limit to the pending transport.

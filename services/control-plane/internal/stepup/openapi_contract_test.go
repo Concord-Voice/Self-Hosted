@@ -236,7 +236,7 @@ func TestChallengeDefaultMethod_DocumentedOnEveryChallenge(t *testing.T) {
 	// Both declarations carry the exact enum the server can send: a member
 	// missing from either makes a validating client reject a valid challenge.
 	challenge := component(t, lines, "schemas", "MfaChallenge")
-	assert.ElementsMatch(t, []string{MethodTOTP, MethodWebAuthn}, enumValues(block(t, challenge, 0, 8, "default_method")),
+	assert.ElementsMatch(t, []string{MethodTOTP, MethodWebAuthn, "email", "sms", "email_phone"}, enumValues(block(t, challenge, 0, 8, "default_method")),
 		"MfaChallenge default_method")
 
 	sso := block(t, lines, 0, 2, "/auth/sso/{provider}/session")
@@ -248,7 +248,7 @@ func TestChallengeDefaultMethod_DocumentedOnEveryChallenge(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, ssoMethod, "the SSO session response's MFA challenge must declare default_method")
-	assert.ElementsMatch(t, []string{MethodTOTP, MethodWebAuthn}, enumValues(ssoMethod), "SSO session default_method")
+	assert.ElementsMatch(t, []string{MethodTOTP, MethodWebAuthn, "email", "sms", "email_phone"}, enumValues(ssoMethod), "SSO session default_method")
 }
 
 // enumValues returns the "- value" items of a property block: its enum.

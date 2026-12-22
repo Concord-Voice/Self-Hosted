@@ -421,7 +421,7 @@ func TestSilentFailureTOTPSetup_ConfirmedReadFault_KeepsTheExistingFactor(t *tes
 // failed read reports recovery_hardened=false for an account where it is true.
 
 func TestSilentFailureSetRecoveryOnly_HardenedReadFault_NeverReportsFalseForTrue(t *testing.T) {
-	db, _ := sfFaultDB(t, "SELECT recovery_hardened FROM users WHERE id = $1")
+	db, _ := sfFaultDB(t, "SELECT (recovery_hardened OR email_phone_hardened) FROM users WHERE id = $1")
 	kr := iuKeyring(t)
 	userID := iuCreateUser(t, db, iuPassword)
 	secret := iuEnrollTOTP(t, db, kr, userID)

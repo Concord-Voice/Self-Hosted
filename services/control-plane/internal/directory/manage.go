@@ -244,11 +244,11 @@ func (h *Handler) RotateDirectoryInvite(c *gin.Context) {
 				WHERE server_id = $1
 				FOR UPDATE
 			`, serverID).Scan(&isListed, &delistedAt)
-			if errors.Is(scanErr, sql.ErrNoRows) || !isListed {
-				return errDirectoryNotListed
-			}
-			if scanErr != nil {
+			if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
 				return fmt.Errorf("read directory listing for rotate: %w", scanErr)
+			}
+			if !isListed { // also covers a missing row
+				return errDirectoryNotListed
 			}
 			if delistedAt != nil {
 				return errDirectoryDelisted
