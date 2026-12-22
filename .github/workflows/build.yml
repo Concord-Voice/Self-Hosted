@@ -837,6 +837,10 @@ jobs:
         id: lint
         continue-on-error: true
         working-directory: services/control-plane
+        # Must match pr-ci.yml's golangci-lint job, or its restored Go build
+        # cache misses. The reason for the flags is there.
+        env:
+          GOFLAGS: "'-gcflags=all=-N -l -dwarf=false'"
         run: golangci-lint run ./...
 
       # continue-on-error keeps the job green, so a finding on main would
