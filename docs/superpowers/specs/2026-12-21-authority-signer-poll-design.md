@@ -90,24 +90,28 @@ The signer is read before the file. Renew swaps the files before it restarts the
 
 ## 5. Signals
 
-Each failure class is logged once a minute at most, with the count it suppressed, as in the wiring design. No line carries error text, a path or key material.
+Each failure class is logged once a minute at most, with the count it suppressed, as in the wiring design. A refusal, a halt and an unreadable trust are logged every time instead: the poll already reports each of them once per cause, so they cannot flood, and a windowed line could hide the only record of a second refusal (Phase 8 review). No line carries error text, a path or key material.
 
 | Class (log) | Fields | When |
 |---|---|---|
 | `authority_poll_signer` | `kind` (`timeout`, `network`, `connection`, `certificate`, `other`) | the signer read failed |
-| `authority_poll_trust` | `kind` | the trust file could not be read or decoded |
+| `authority_poll_trust` | `kind` (`read`, `decode`, `rollback`) | the trust file could not be read or decoded, or its newest delegation is below the highest seen (decision 17) |
 | `authority_poll_cak` | `kind` | the CAK could not be read for its point |
+| `authority_poll_repin` | `kind` | the transport refused the trust's TLS points; the read is kept with the points the client still pins |
+| `authority_poll_panic` | `kind` (`other`) | a poll tick panicked; it counts as a failed read (decision 15) and never stores an older snapshot |
 | `authority_signer_mismatch` | `field` (`realm`, `rsk`) | an answer named another realm, or an RSK its delegation does not list |
 | `authority_delegation_expired` | `gen`, `serial` | the delegation signed under is outside its window |
-| `authority_delegation_refused` | `reason` (`enroll_existing`, `cak_unlisted`, `cp_tls_unpinned`, `window`), `gen`, `serial` | decision 5, with the event |
-| `authority_trust_halted` | none | decision 6, with the event |
+| `authority_delegation_refused` | `reason` (`enroll_existing`, `cak_unlisted`, `cp_tls_unpinned`, `window`), `gen`, `serial` | decision 5, with the event, not windowed |
+| `authority_trust_halted` | none | decisions 6 and 16, with the event, not windowed |
+| `authority_trust_unreadable` | none | decision 15, with the event, not windowed |
 
-INFO lines, once per transition: `account authority delegation adopted` (`gen`, `serial`), `account authority signing fenced` (`fence`: `boot`, `refused`, `ahead`, `behind`, `expired`, `halted`, `mismatch`), and `account authority TLS points changed` (`points`, a count).
+INFO lines, once per transition: `account authority delegation adopted` (`gen`, `serial`), `account authority signing fenced` (`fence`: `boot`, `refused`, `ahead`, `behind`, `expired`, `halted`, `mismatch`, `trust_unreadable`), and `account authority TLS points changed` (`points`, a count).
 
 | Reason code | Event | Evidence |
 |---|---|---|
 | `authority_delegation_refused` | `security_control` / `denied` / `high` | none (`EvidenceRef` takes only a UUID) |
 | `authority_trust_halted` | `security_control` / `denied` / `critical` | none |
+| `authority_trust_unreadable` | `security_control` / `denied` / `high` | none |
 
 No event carries an account id.
 
