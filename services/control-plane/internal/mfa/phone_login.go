@@ -52,6 +52,9 @@ func (h *Handler) PhoneChallengeSend(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgMFAChallengeAlreadyUsed})
 		return
 	}
+	if purpose == PurposeLogin && !h.allowDelivery(c, claims, claims.EmailPhoneHardened, true) {
+		return
+	}
 	operation, err := h.phone.StartChallenge(c.Request.Context(), PhoneChallengeStart{
 		UserID:          claims.UserID,
 		ChallengeJTI:    claims.ID,
@@ -119,6 +122,9 @@ func (h *Handler) verifyPhoneChallenge(ctx context.Context, c *gin.Context, req 
 		h.refuseWrongCode(ctx, c, req.Method, claims.UserID, state.lockoutKey, state.attempt)
 		return
 	}
+	if state.purpose == PurposeLogin && !h.allowDelivery(c, claims, claims.EmailPhoneHardened, true) {
+		return
+	}
 	proof, err := h.phone.CheckChallenge(ctx, PhoneChallengeCheck{
 		UserID:          claims.UserID,
 		ChallengeJTI:    claims.ID,
@@ -166,6 +172,9 @@ func (h *Handler) completeVerifiedPhoneLogin(ctx context.Context, c *gin.Context
 		return
 	}
 	validator := auth.LoginProofValidator(func(txCtx context.Context, tx *sql.Tx) error {
+		if err := h.validateDelivery(txCtx, tx, claims, claims.EmailPhoneHardened, true); err != nil {
+			return err
+		}
 		eligible, err := h.phone.FactorEligibleTx(txCtx, tx, claims.UserID)
 		if err != nil {
 			return phoneProofValidationError(err)
@@ -191,6 +200,11 @@ func (h *Handler) completeVerifiedPhoneLogin(ctx context.Context, c *gin.Context
 		return
 	}
 	if completed {
+		method := "sms"
+		if claims.EmailPhoneHardened {
+			method = "email_phone"
+		}
+		h.rememberLoginMethod(ctx, claims, method)
 		h.emitHTTPEvent(c, mfaChallengeVerifiedEvent("sms"))
 	}
 }

@@ -176,7 +176,7 @@ type phoneChallengeOfferReader interface {
 }
 
 func (h *Handler) phoneChallengeOffer(ctx context.Context, userID, jti string, offered []string, recovery bool) (*PhoneMFAOffer, []string, error) {
-	if !containsMethod(offered, "sms") {
+	if !containsMethod(offered, "sms") && !containsMethod(offered, "email_phone") {
 		return nil, offered, nil
 	}
 	reader, ok := h.mfaChecker.(phoneChallengeOfferReader)
@@ -193,7 +193,7 @@ func (h *Handler) phoneChallengeOffer(ctx context.Context, userID, jti string, o
 
 	withoutPhone := make([]string, 0, len(offered)-1)
 	for _, method := range offered {
-		if method != "sms" {
+		if method != "sms" && method != "email_phone" {
 			withoutPhone = append(withoutPhone, method)
 		}
 	}
@@ -2785,6 +2785,16 @@ func (h *Handler) checkPreMFASessionLock(c *gin.Context, token models.RefreshTok
 	}
 
 	ctx := c.Request.Context()
+	// A session issued after MFA enrollment already satisfied sign-in policy.
+	// Only older sessions need a method supported by the upgrade challenge.
+	var mfaEnabledAt sql.NullTime
+	if err := h.db.QueryRowContext(ctx, `SELECT mfa_enabled_at FROM users WHERE id = $1`, token.UserID).Scan(&mfaEnabledAt); err != nil {
+		return h.failPreMFASessionLock(c, "Failed to read MFA enablement time for pre-MFA session", err, token.UserID)
+	}
+	if !mfaEnabledAt.Valid || !token.CreatedAt.Before(mfaEnabledAt.Time) {
+		return false
+	}
+
 	loginMethods, err := h.nonPrimaryLoginMethods(ctx, token.UserID)
 	if err != nil {
 		return h.failPreMFASessionLock(c, "Failed to read MFA login methods for pre-MFA session", err, token.UserID)
@@ -2799,14 +2809,6 @@ func (h *Handler) checkPreMFASessionLock(c *gin.Context, token models.RefreshTok
 	}
 	if bypassConsumed == 1 {
 		h.log.Info("Pre-MFA session bypass consumed", "user_id", token.UserID)
-		return false
-	}
-
-	var mfaEnabledAt sql.NullTime
-	if err := h.db.QueryRow(`SELECT mfa_enabled_at FROM users WHERE id = $1`, token.UserID).Scan(&mfaEnabledAt); err != nil {
-		return h.failPreMFASessionLock(c, "Failed to read MFA enablement time for pre-MFA session", err, token.UserID)
-	}
-	if !mfaEnabledAt.Valid || !token.CreatedAt.Before(mfaEnabledAt.Time) {
 		return false
 	}
 
@@ -2921,6 +2923,9 @@ func computeRecoveryOnlyMethods(allMethods, loginMethods []string) []string {
 	loginSet := make(map[string]bool, len(loginMethods))
 	for _, m := range loginMethods {
 		loginSet[m] = true
+	}
+	if loginSet["email_phone"] {
+		loginSet["email"], loginSet["sms"] = true, true
 	}
 	var recoveryOnly []string
 	for _, m := range allMethods {
