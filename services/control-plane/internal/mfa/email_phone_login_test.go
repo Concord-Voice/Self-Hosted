@@ -90,14 +90,7 @@ func TestEmailPhoneHardenedLogin(t *testing.T) {
 	}
 	emailStage := func() {
 		t.Helper()
-		payload, err := base64.RawURLEncoding.DecodeString(strings.Split(ch.Token, ".")[1])
-		require.NoError(t, err)
-		var claims struct {
-			JTI string `json:"jti"`
-		}
-		require.NoError(t, json.Unmarshal(payload, &claims))
-		require.NotEmpty(t, claims.JTI)
-		require.NoError(t, ts.Redis.Set(t.Context(), "mfa_email_login:"+claims.JTI, "123456", time.Minute).Err())
+		seedPairedEmailCode(t, ts, ch.Token)
 		partial := verify("email_phone", "123456", http.StatusOK)
 		require.Equal(t, map[string]any{"mfa_required": true, "next_method": "sms"}, partial)
 	}
@@ -128,7 +121,7 @@ func TestEmailPhoneHardenedLogin(t *testing.T) {
 }
 
 func TestEmailPhoneSettings(t *testing.T) {
-	for _, mode := range []string{"enable", "disable", "remove", "paired_remove", "legacy_lower", "restrict_email", "restrict_sms", "withdraw_phone"} {
+	for _, mode := range []string{"enable", "disable", "disable_preserving_recovery", "remove", "paired_remove", "legacy_lower", "restrict_email", "restrict_sms", "withdraw_phone"} {
 		t.Run(mode, func(t *testing.T) {
 			checkEmailPhoneSettings(t, mode)
 		})
@@ -139,8 +132,9 @@ func checkEmailPhoneSettings(t *testing.T, mode string) {
 	t.Helper()
 	ts, user, seed := pairedAccount(t)
 	active := mode != "enable" && mode != "remove"
+	priorRecovery := active && mode != "disable"
 	if active {
-		_, err := ts.DB.Exec(`UPDATE users SET email_phone_hardened=TRUE,email_phone_revision=1,recovery_hardened=TRUE WHERE id=$1`, user.ID)
+		_, err := ts.DB.Exec(`UPDATE users SET email_phone_hardened=TRUE,email_phone_revision=1,recovery_hardened=$2 WHERE id=$1`, user.ID, priorRecovery)
 		require.NoError(t, err)
 	}
 	code, err := totp.GenerateCode(seed, time.Now().Add(30*time.Second))
@@ -174,7 +168,15 @@ func checkEmailPhoneSettings(t *testing.T, mode string) {
 	testhelpers.ParseJSON(t, status, &state)
 	paired := mode == "enable" || (active && want == http.StatusConflict)
 	assert.Equal(t, paired, state["email_phone_hardened"])
-	assert.Equal(t, paired, state["recovery_hardened"])
+	assert.Equal(t, paired || priorRecovery, state["recovery_hardened"])
+	var stored bool
+	require.NoError(t, ts.DB.QueryRow(`SELECT recovery_hardened FROM users WHERE id=$1`, user.ID).Scan(&stored))
+	assert.Equal(t, priorRecovery, stored)
+	if body["scope"] == "email_phone" {
+		var policy map[string]bool
+		testhelpers.ParseJSON(t, resp, &policy)
+		assert.Equal(t, paired || priorRecovery, policy["recovery_hardened"])
+	}
 	assert.Equal(t, mode != "remove", state["email_mfa_enabled"])
 	assert.Contains(t, state["methods"], "sms")
 	if mode == "remove" {
@@ -258,4 +260,45 @@ func TestEmailPhoneUnavailablePairRetainsOtherSignInOptions(t *testing.T) {
 	assert.NotContains(t, ch.Methods, "email")
 	assert.NotContains(t, ch.Methods, "sms")
 	assert.NotEqual(t, "email_phone", ch.Default)
+}
+
+func seedPairedEmailCode(t *testing.T, ts *testhelpers.TestServer, token string) {
+	t.Helper()
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])
+	require.NoError(t, err)
+	var claims struct {
+		JTI string `json:"jti"`
+	}
+	require.NoError(t, json.Unmarshal(payload, &claims))
+	require.NotEmpty(t, claims.JTI)
+	require.NoError(t, ts.Redis.Set(t.Context(), "mfa_email_login:"+claims.JTI, "123456", time.Minute).Err())
+}
+
+func TestEmailPhoneOnlySignInRefresh(t *testing.T) {
+	ts, user, _ := pairedAccount(t)
+	_, err := ts.DB.Exec(`UPDATE users SET recovery_only_methods='{totp}',email_phone_hardened=TRUE,mfa_enabled_at=NOW() WHERE id=$1`, user.ID)
+	require.NoError(t, err)
+	login := ts.DoRequest(http.MethodPost, urlAuthLogin, map[string]any{"email": user.Email, "password": testPassword}, nil)
+	require.Equal(t, http.StatusOK, login.Code, login.Body.String())
+	var ch deliveryChallenge
+	testhelpers.ParseJSON(t, login, &ch)
+	require.Contains(t, ch.Methods, "email_phone")
+	require.NotContains(t, ch.Methods, "totp")
+	seedPairedEmailCode(t, ts, ch.Token)
+	verify := func(method, code string) map[string]any {
+		t.Helper()
+		response := ts.DoRequest(http.MethodPost, urlMFAVerify, map[string]any{"mfa_challenge_token": ch.Token, "method": method, "code": code}, nil)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		var body map[string]any
+		testhelpers.ParseJSON(t, response, &body)
+		return body
+	}
+	require.Equal(t, "sms", verify("email_phone", "123456")["next_method"])
+	send := ts.DoRequest(http.MethodPost, "/api/v1/auth/mfa/phone/send", map[string]any{"mfa_challenge_token": ch.Token, "route": "text"}, nil)
+	require.Equal(t, http.StatusAccepted, send.Code, send.Body.String())
+	refresh, ok := verify("sms", "654321")["refresh_token"].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, refresh)
+	result := ts.DoRequest(http.MethodPost, "/api/v1/auth/refresh", nil, http.Header{"X-Refresh-Token": {refresh}})
+	require.Equal(t, http.StatusOK, result.Code, result.Body.String())
 }

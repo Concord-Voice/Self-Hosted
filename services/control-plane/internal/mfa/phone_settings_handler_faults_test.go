@@ -80,7 +80,7 @@ func TestPhoneSignInHonorsPolicyChangeBeforeCheckingCode(t *testing.T) {
 
 func TestPhoneSettingsHandlerFaultsEnrollmentWritesRollBackTogether(t *testing.T) {
 	for _, tt := range []struct{ name, statement string }{
-		{"recheck recovery policy", "SELECT recovery_hardened, email, COALESCE(credential_epoch"},
+		{"recheck recovery policy", "SELECT (recovery_hardened OR email_phone_hardened), email, COALESCE(credential_epoch"},
 		{"lock approved candidate", "SELECT o.phone_ciphertext,o.phone_nonce"},
 		{"find superseded factor", "SELECT factor_id,factor_revision FROM user_mfa_phone_factors"},
 		{"activate factor", "INSERT INTO user_mfa_phone_factors"},

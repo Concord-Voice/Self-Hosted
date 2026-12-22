@@ -64,7 +64,8 @@ func (h *Handler) emailPhonePairReadyTx(ctx context.Context, tx *sql.Tx, userID 
 	return emailMethod && !emailRestricted && !phoneRestricted, nil
 }
 
-// Authorize and persist the opt-in under the same users-row lock.
+// Pairing adds a recovery requirement without overwriting the user's
+// independent recovery preference. Report the effective policy after the write.
 func (h *Handler) setEmailPhonePolicy(c *gin.Context, userID string, enabled bool, credentials mfaStepUpCredentials) {
 	ctx := c.Request.Context()
 	var emailEnabled bool
@@ -98,11 +99,10 @@ func (h *Handler) setEmailPhonePolicy(c *gin.Context, userID string, enabled boo
 	}
 	var emailPhoneHardened, recoveryHardened bool
 	if err := tx.QueryRowContext(ctx, `UPDATE users
-			SET recovery_hardened = $1,
-				email_phone_hardened = $1,
+			SET email_phone_hardened = $1,
 				email_phone_revision = email_phone_revision + CASE WHEN email_phone_hardened IS DISTINCT FROM $1 THEN 1 ELSE 0 END
 			WHERE id = $2
-			RETURNING email_phone_hardened, recovery_hardened`, enabled, userID).Scan(&emailPhoneHardened, &recoveryHardened); err != nil {
+			RETURNING email_phone_hardened, (recovery_hardened OR email_phone_hardened)`, enabled, userID).Scan(&emailPhoneHardened, &recoveryHardened); err != nil {
 		h.failMFAFactorWrite(c, "Failed to update email/phone hardened policy", errMsgFailedUpdateSettings, err)
 		return
 	}

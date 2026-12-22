@@ -12881,6 +12881,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: Turn off paired sign-in before removing email or both delivery methods.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
           content:
@@ -13242,6 +13248,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: Turn off paired sign-in before removing the phone.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
         '429':
@@ -13704,10 +13716,11 @@ paths:
       tags:
       - MFA
       summary: Toggle hardened recovery mode
-      description: 'Scope `email_phone` requires both methods to be enrolled and eligible for sign-in.
-        Enabling it pairs them for sign-in and enables hardened recovery. Disabling it separates
-        the methods and switches off hardened recovery. The legacy scope controls recovery only
-        and cannot lower the requirement while paired sign-in is active.
+      description: 'Scope `email_phone` requires an explicit `enabled` value.
+        Enabling pairing requires email and phone to be enrolled and eligible for sign-in.
+        The pair also requires both codes for recovery. Disabling pairing restores the
+        previous recovery setting without requiring either delivery method to be available.
+        The default scope controls recovery only. It cannot lower the requirement while paired.
 
         With a verified phone enrolled, hardened recovery requires the recovery email
         proof and a phone code for the same recovery challenge. Email-only accounts continue
@@ -13734,6 +13747,7 @@ paths:
                   default: recovery
                 enabled:
                   type: boolean
+                  description: Required for the email_phone scope.
                 password:
                   type: string
                 mfa_code:
@@ -13763,6 +13777,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: Turn off paired sign-in before lowering the recovery requirement.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
           content:
@@ -14070,6 +14090,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: Turn off paired sign-in before reserving email or phone for recovery only.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
           content:
@@ -29808,6 +29834,7 @@ components:
             type: string
         recovery_hardened:
           type: boolean
+          description: Effective recovery requirement, including any active email and phone pairing.
         email_phone_hardened:
           type: boolean
           description: Explicit sign-in pairing. Legacy recovery hardening alone leaves this false.

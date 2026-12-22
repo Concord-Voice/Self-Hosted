@@ -2785,6 +2785,16 @@ func (h *Handler) checkPreMFASessionLock(c *gin.Context, token models.RefreshTok
 	}
 
 	ctx := c.Request.Context()
+	// A session issued after MFA enrollment already satisfied sign-in policy.
+	// Only older sessions need a method supported by the upgrade challenge.
+	var mfaEnabledAt sql.NullTime
+	if err := h.db.QueryRowContext(ctx, `SELECT mfa_enabled_at FROM users WHERE id = $1`, token.UserID).Scan(&mfaEnabledAt); err != nil {
+		return h.failPreMFASessionLock(c, "Failed to read MFA enablement time for pre-MFA session", err, token.UserID)
+	}
+	if !mfaEnabledAt.Valid || !token.CreatedAt.Before(mfaEnabledAt.Time) {
+		return false
+	}
+
 	loginMethods, err := h.nonPrimaryLoginMethods(ctx, token.UserID)
 	if err != nil {
 		return h.failPreMFASessionLock(c, "Failed to read MFA login methods for pre-MFA session", err, token.UserID)
@@ -2799,14 +2809,6 @@ func (h *Handler) checkPreMFASessionLock(c *gin.Context, token models.RefreshTok
 	}
 	if bypassConsumed == 1 {
 		h.log.Info("Pre-MFA session bypass consumed", "user_id", token.UserID)
-		return false
-	}
-
-	var mfaEnabledAt sql.NullTime
-	if err := h.db.QueryRow(`SELECT mfa_enabled_at FROM users WHERE id = $1`, token.UserID).Scan(&mfaEnabledAt); err != nil {
-		return h.failPreMFASessionLock(c, "Failed to read MFA enablement time for pre-MFA session", err, token.UserID)
-	}
-	if !mfaEnabledAt.Valid || !token.CreatedAt.Before(mfaEnabledAt.Time) {
 		return false
 	}
 

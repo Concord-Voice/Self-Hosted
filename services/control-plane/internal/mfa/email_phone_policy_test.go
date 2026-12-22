@@ -90,3 +90,30 @@ func TestEmailPhonePolicyUnavailableAndRestricted(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorIs(t, h.validateDelivery(ctx, db, claims, true, true), auth.ErrMFAProofInvalid)
 }
+
+func TestEmailPhonePairRecoveryUsesEffectivePolicy(t *testing.T) {
+	db, h, operations, id := newPhoneLoginPolicyFixture(t)
+	h.redis = iuNewTestRedis(t)
+	seedPolicyPhoneFactor(t, db, operations, id, true)
+	for _, tc := range []struct {
+		paired, prior bool
+		want          []string
+	}{
+		{true, false, []string{"sms"}},
+		{false, false, []string{}},
+		{true, true, []string{"sms"}},
+		{false, true, []string{"sms"}},
+	} {
+		_, err := db.Exec(`UPDATE users SET recovery_hardened=$2,email_phone_hardened=$3,mfa_methods='{email,sms}' WHERE id=$1`, id, tc.prior, tc.paired)
+		require.NoError(t, err)
+		got, err := h.GetRecoveryMethods(t.Context(), id)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got)
+		tx, err := db.BeginTx(t.Context(), nil)
+		require.NoError(t, err)
+		locked, _, err := h.lockRecoveryPolicyTx(t.Context(), tx, id)
+		require.NoError(t, tx.Rollback())
+		require.NoError(t, err)
+		require.Equal(t, tc.want, locked)
+	}
+}

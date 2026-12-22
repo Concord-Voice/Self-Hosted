@@ -1086,13 +1086,13 @@ func (h *Handler) GetStatus(c *gin.Context) {
 	result["mfa_enabled"] = flags.enabled
 	result["methods"] = flags.methods
 	result["recovery_only_methods"] = flags.recoveryOnly
-	result["recovery_hardened"] = flags.recoveryHardened
 	var emailPhoneHardened bool
 	if err := h.db.QueryRowContext(ctx, `SELECT email_phone_hardened FROM users WHERE id = $1`, userID).Scan(&emailPhoneHardened); err != nil {
 		h.failMFAStatus(c, "email_phone_hardened", err)
 		return
 	}
 	result["email_phone_hardened"] = emailPhoneHardened
+	result["recovery_hardened"] = flags.recoveryHardened || emailPhoneHardened
 	if flags.backupEmail.Valid {
 		result["backup_email"] = flags.backupEmail.String
 	} else {
@@ -3514,9 +3514,9 @@ func (h *Handler) SetRecoveryOnly(c *gin.Context) {
 
 	// recovery_hardened comes back from the write itself, so the response can
 	// never report a value the row does not hold.
-	query := `UPDATE users SET recovery_only_methods = $1 WHERE id = $2 RETURNING recovery_hardened`
+	query := `UPDATE users SET recovery_only_methods = $1 WHERE id = $2 RETURNING (recovery_hardened OR email_phone_hardened)`
 	if hasEmailOrSms(validRecoveryOnly) {
-		query = `UPDATE users SET recovery_only_methods = $1, recovery_hardened = TRUE WHERE id = $2 RETURNING recovery_hardened`
+		query = `UPDATE users SET recovery_only_methods = $1, recovery_hardened = TRUE WHERE id = $2 RETURNING (recovery_hardened OR email_phone_hardened)`
 	}
 	var recoveryHardened bool
 	if err := tx.QueryRowContext(ctx, query, pq.Array(validRecoveryOnly), userID).Scan(&recoveryHardened); err != nil {
@@ -3821,7 +3821,7 @@ func (h *Handler) EmailSmsVerify(c *gin.Context) {
 	// instead would reject legitimate non-hardened users with a confusing 400.
 	var recoveryHardened bool
 	if err := h.db.QueryRowContext(ctx,
-		`SELECT recovery_hardened FROM users WHERE id = $1`, userID,
+		`SELECT (recovery_hardened OR email_phone_hardened) FROM users WHERE id = $1`, userID,
 	).Scan(&recoveryHardened); err != nil {
 		// A missing users row is routine and client-side (a deleted account
 		// holding a still-valid JWT — AuthRequired's live check is Redis-only),
