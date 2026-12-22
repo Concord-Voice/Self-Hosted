@@ -94,6 +94,13 @@ type Config struct {
 	// readCAK and sleep are readTrust's seams; nil outside tests.
 	readCAK func() ([]byte, error)
 	sleep   func(time.Duration)
+
+	// issued is set only on a Config that Live.Signing returned. notAfterMs
+	// is its delegation's not_after_ms and clock the Live's clock, so a
+	// caller that keeps it cannot sign after its window.
+	issued     bool
+	notAfterMs uint64
+	clock      func() time.Time
 }
 
 // RefusalReason is why the client refuses a delegation for signing.

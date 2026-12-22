@@ -1,0 +1,340 @@
+package authorityclient
+
+import (
+	"crypto/ecdsa"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
+	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
+)
+
+// fixture is a realm at N, its renewal N+1 with a new CAK, and a loaded
+// Config for each.
+type fixture struct {
+	r          *authoritytest.Realm
+	n, n1      authoritytest.SignedDelegation
+	cak1       *ecdsa.PrivateKey
+	cfgN       *Config
+	cfgN1      *Config
+	rskDigest  []byte
+	clockStart time.Time
+}
+
+func loadedFrom(t *testing.T, r *authoritytest.Realm, cak *ecdsa.PrivateKey, ds ...authoritytest.SignedDelegation) *Config {
+	t.Helper()
+	cfg, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, ds...), cak, r.CPTLS, time.Now())
+	require.NoError(t, err)
+	cfg.CredentialsDir, cfg.loaded = testCreds, true
+	return cfg
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	r := newRealm(t)
+	f := &fixture{r: r, n: r.Current, cak1: newKey(t), rskDigest: ac.KeyDigest(r.RSK.PublicKey()), clockStart: time.Now()}
+	f.n1 = r.NextDelegation(t, func(d *ac.Delegation) { d.CAKPublicKeys = [][]byte{authoritytest.Point(f.cak1)} })
+	f.cfgN = loadedFrom(t, r, r.CAK, f.n)
+	f.cfgN1 = loadedFrom(t, r, f.cak1, f.n, f.n1)
+	return f
+}
+
+// acceptedRead is a trust read whose current delegation sd the client
+// accepts, signed with the CAK whose point is cak.
+func (f *fixture) acceptedRead(t *testing.T, sd authoritytest.SignedDelegation, cak []byte) *trustRead {
+	t.Helper()
+	cand, err := f.cfgN.forDelegation(nil, sd.D, cak)
+	require.NoError(t, err)
+	return &trustRead{digest: ac.Digest(sd.Msg), current: sd.D, points: clonePoints(sd.D.AuthorityTLSKeys), candidate: cand}
+}
+
+func (f *fixture) refusedRead(sd authoritytest.SignedDelegation, why RefusalReason) *trustRead {
+	return &trustRead{digest: ac.Digest(sd.Msg), current: sd.D, points: clonePoints(sd.D.AuthorityTLSKeys), refusal: why}
+}
+
+func (f *fixture) seen(sd authoritytest.SignedDelegation) *Observation {
+	return &Observation{RealmID: f.r.ID, Gen: sd.D.ProductRootGen, Serial: sd.D.Serial, RSKDigest: f.rskDigest}
+}
+
+// harness drives one Live on a fake clock.
+type harness struct {
+	t          *testing.T
+	l          *Live
+	now        time.Time
+	assertedAt time.Time // the zero value asserts now
+}
+
+func (f *fixture) harness(t *testing.T, cfg *Config) *harness {
+	t.Helper()
+	l, err := NewLive(cfg)
+	require.NoError(t, err)
+	h := &harness{t: t, l: l, now: f.clockStart}
+	l.now = func() time.Time { return h.now }
+	return h
+}
+
+func (h *harness) apply(r *trustRead, o *Observation) transition { return h.l.apply(r, o) }
+
+func (h *harness) asserted() time.Time {
+	if h.assertedAt.IsZero() {
+		return h.now
+	}
+	return h.assertedAt
+}
+
+func (h *harness) open(want []byte) {
+	h.t.Helper()
+	cfg, err := h.l.Signing(h.asserted())
+	require.NoError(h.t, err, "signing is open")
+	got, ok := cfg.SigningCAK()
+	require.True(h.t, ok)
+	assert.Equal(h.t, want, got, "the CAK signed with")
+}
+
+func (h *harness) fenced(want FenceReason) {
+	h.t.Helper()
+	cfg, err := h.l.Signing(h.asserted())
+	assert.Nil(h.t, cfg)
+	require.ErrorIs(h.t, err, ErrSigningFenced)
+	var fe *FencedError
+	require.ErrorAs(h.t, err, &fe)
+	assert.Equal(h.t, want, fe.Reason)
+}
+
+// TestSigningRule drives rule 2 through apply. Each row reaches its stop
+// point from, or next to, an open control on the same fixture.
+func TestSigningRule(t *testing.T) {
+	f := newFixture(t)
+	capN, capN1 := authoritytest.Point(f.r.CAK), authoritytest.Point(f.cak1)
+	for name, row := range map[string]func(t *testing.T, h *harness){
+		"boot": func(_ *testing.T, h *harness) {
+			h.apply(nil, nil)
+			h.fenced(FenceBoot)
+			h.apply(nil, f.seen(f.n))
+			h.open(capN)
+		},
+		"open": func(_ *testing.T, h *harness) {
+			h.apply(nil, f.seen(f.n))
+			h.open(capN)
+		},
+		"drain handover": func(_ *testing.T, h *harness) {
+			// A renew lands between two polls: the file holds N+1 while the
+			// authority still runs N.
+			h.apply(nil, f.seen(f.n))
+			h.apply(f.acceptedRead(h.t, f.n1, capN1), f.seen(f.n))
+			h.open(capN)
+		},
+		"switched": func(_ *testing.T, h *harness) {
+			h.apply(f.acceptedRead(h.t, f.n1, capN1), f.seen(f.n))
+			h.open(capN)
+			h.apply(nil, f.seen(f.n1))
+			h.open(capN1)
+		},
+		"refused": func(_ *testing.T, h *harness) {
+			// Mutation: match the observation with <= in place of ==.
+			h.apply(f.refusedRead(f.n1, RefusalEnrollExisting), f.seen(f.n))
+			h.open(capN)
+			h.apply(nil, f.seen(f.n1))
+			h.fenced(FenceRefused)
+		},
+		"ahead": func(_ *testing.T, h *harness) {
+			h.apply(nil, f.seen(f.n))
+			h.open(capN)
+			h.apply(nil, f.seen(f.n1))
+			h.fenced(FenceAhead)
+		},
+		"other generation": func(_ *testing.T, h *harness) {
+			h.apply(nil, f.seen(f.n))
+			h.open(capN)
+			h.apply(nil, &Observation{RealmID: f.r.ID, Gen: 1, Serial: 1, RSKDigest: f.rskDigest})
+			h.fenced(FenceAhead)
+		},
+		"expired now": func(_ *testing.T, h *harness) {
+			h.apply(nil, f.seen(f.n))
+			h.open(capN)
+			h.now = time.UnixMilli(int64(f.n.D.NotAfterMs)) // #nosec G115 -- a fixture's millisecond time
+			h.fenced(FenceExpired)
+			h.apply(nil, nil)
+			h.fenced(FenceExpired)
+		},
+		"asserted outside": func(_ *testing.T, h *harness) {
+			// Mutation: drop the assertedAt check.
+			h.apply(nil, f.seen(f.n))
+			h.open(capN)
+			h.assertedAt = time.UnixMilli(int64(f.n.D.NotAfterMs)) // #nosec G115 -- a fixture's millisecond time
+			h.fenced(FenceExpired)
+			h.assertedAt = time.UnixMilli(int64(f.n.D.NotBeforeMs) - 1) // #nosec G115 -- a fixture's millisecond time
+			h.fenced(FenceExpired)
+		},
+		"halted": func(_ *testing.T, h *harness) {
+			// Mutation: clear the halt on an unhalted read.
+			h.apply(nil, f.seen(f.n))
+			h.open(capN)
+			h.apply(&trustRead{halted: true}, nil)
+			h.fenced(FenceHalted)
+			h.apply(f.acceptedRead(h.t, f.n, capN), f.seen(f.n))
+			h.fenced(FenceHalted)
+		},
+		"realm mismatch": func(_ *testing.T, h *harness) {
+			h.apply(nil, f.seen(f.n))
+			h.open(capN)
+			o := f.seen(f.n)
+			o.RealmID = uuid.NewString()
+			h.apply(nil, o)
+			h.fenced(FenceMismatch)
+		},
+		"rsk mismatch": func(_ *testing.T, h *harness) {
+			h.apply(nil, f.seen(f.n))
+			h.open(capN)
+			o := f.seen(f.n)
+			o.RSKDigest = ac.KeyDigest(authoritytest.Point(newKey(h.t)))
+			h.apply(nil, o)
+			h.fenced(FenceMismatch)
+		},
+		"outage": func(_ *testing.T, h *harness) {
+			// Mutation: let an observation error clear the observation.
+			h.apply(nil, f.seen(f.n))
+			h.open(capN)
+			h.apply(f.acceptedRead(h.t, f.n, capN), nil)
+			h.open(capN)
+		},
+	} {
+		t.Run(name, func(t *testing.T) { row(t, f.harness(t, f.cfgN)) })
+	}
+	t.Run("boot then behind", func(t *testing.T) {
+		// A CP restarted mid-renew loaded N+1 while the authority runs N.
+		h := f.harness(t, f.cfgN1)
+		h.apply(nil, f.seen(f.n))
+		h.fenced(FenceBehind)
+		h.apply(nil, f.seen(f.n1))
+		h.open(capN1)
+	})
+}
+
+func TestSigningIssuesOnlyFromLive(t *testing.T) {
+	f := newFixture(t)
+	_, ok := f.cfgN.SigningCAK()
+	assert.False(t, ok, "a LoadConfig result does not sign")
+	_, ok = f.acceptedRead(t, f.n1, authoritytest.Point(f.cak1)).candidate.SigningCAK()
+	assert.False(t, ok, "a trust read's candidate does not sign")
+	_, ok = (*Config)(nil).SigningCAK()
+	assert.False(t, ok)
+
+	h := f.harness(t, f.cfgN)
+	h.apply(nil, f.seen(f.n))
+	cfg, err := h.l.Signing(h.now)
+	require.NoError(t, err)
+	got, ok := cfg.SigningCAK()
+	require.True(t, ok, "Signing's result signs")
+	assert.Equal(t, authoritytest.Point(f.r.CAK), got)
+	assert.Nil(t, cfg.tlsKey, "an issued Config holds no TLS key")
+	got[1] ^= 0xff
+	again, _ := cfg.SigningCAK()
+	assert.Equal(t, authoritytest.Point(f.r.CAK), again, "SigningCAK hands out a copy")
+
+	// A kept Config stops signing once its window passes.
+	h.now = time.UnixMilli(int64(f.n.D.NotAfterMs)) // #nosec G115 -- a fixture's millisecond time
+	_, ok = cfg.SigningCAK()
+	assert.False(t, ok, "an issued Config past not_after does not sign")
+}
+
+func TestNewLiveRefusesAnUnloadedConfig(t *testing.T) {
+	f := newFixture(t)
+	built := *f.cfgN
+	built.loaded = false
+	for name, cfg := range map[string]*Config{"nil": nil, "not loaded": &built} {
+		l, err := NewLive(cfg)
+		assert.Nil(t, l, name)
+		require.Error(t, err, name)
+	}
+}
+
+func TestApplyReportsEachTransitionOnce(t *testing.T) {
+	f := newFixture(t)
+	capN1 := authoritytest.Point(f.cak1)
+	h := f.harness(t, f.cfgN)
+	first := h.l.snap.Load()
+	assert.Equal(t, transition{}, h.apply(nil, nil), "nothing changed")
+	assert.Same(t, first, h.l.snap.Load(), "an unchanged view is not published")
+
+	tr := h.apply(nil, f.seen(f.n))
+	assert.Equal(t, &ref{f.n.D.ProductRootGen, f.n.D.Serial}, tr.adopted)
+	assert.Equal(t, transition{}, h.apply(nil, f.seen(f.n)), "the same observation again changes nothing")
+
+	// N+1 names a new TLS point set: the points follow the file at once.
+	f2 := newFixture(t)
+	succ := authoritytest.Point(newKey(t))
+	next := f2.r.NextDelegation(t, func(d *ac.Delegation) { d.AuthorityTLSKeys = append(d.AuthorityTLSKeys, succ) })
+	h2 := f2.harness(t, f2.cfgN)
+	tr = h2.apply(f2.acceptedRead(t, next, authoritytest.Point(f2.cak1)), nil)
+	assert.True(t, tr.repinned)
+	assert.Equal(t, 2, tr.points)
+	assert.Equal(t, next.D.AuthorityTLSKeys, h2.l.AuthorityPoints())
+
+	tr = h.apply(f.refusedRead(f.n1, RefusalCPTLSUnpinned), f.seen(f.n))
+	assert.Equal(t, RefusalCPTLSUnpinned, tr.refused)
+	assert.Equal(t, ref{f.n1.D.ProductRootGen, f.n1.D.Serial}, tr.refusedAt)
+	assert.Nil(t, tr.adopted)
+	assert.Empty(t, tr.fenced, "a refusal alone leaves signing open")
+
+	tr = h.apply(nil, f.seen(f.n1))
+	assert.Equal(t, FenceRefused, tr.fenced)
+
+	tr = h.apply(f.acceptedRead(t, f.n1, capN1), nil)
+	assert.Equal(t, &ref{f.n1.D.ProductRootGen, f.n1.D.Serial}, tr.adopted, "the CAK swap landed")
+
+	h.now = time.UnixMilli(int64(f.n1.D.NotAfterMs)) // #nosec G115 -- a fixture's millisecond time
+	tr = h.apply(nil, nil)
+	assert.Equal(t, FenceExpired, tr.fenced)
+	assert.Equal(t, &ref{f.n1.D.ProductRootGen, f.n1.D.Serial}, tr.expired)
+	h.now = f.clockStart
+
+	o := f.seen(f.n1)
+	o.RealmID = uuid.NewString()
+	tr = h.apply(nil, o)
+	assert.Equal(t, FenceMismatch, tr.fenced)
+	assert.Equal(t, "realm", tr.mismatch)
+
+	tr = h.apply(&trustRead{halted: true}, nil)
+	assert.True(t, tr.halted)
+	assert.Equal(t, FenceHalted, tr.fenced)
+	assert.False(t, h.apply(&trustRead{halted: true}, nil).halted, "the halt is reported once")
+}
+
+func TestAuthorityPointsIsACopy(t *testing.T) {
+	f := newFixture(t)
+	h := f.harness(t, f.cfgN)
+	pts := h.l.AuthorityPoints()
+	require.Equal(t, [][]byte{authoritytest.Point(f.r.TLSKey)}, pts)
+	pts[0][1] ^= 0xff
+	assert.Equal(t, [][]byte{authoritytest.Point(f.r.TLSKey)}, h.l.AuthorityPoints())
+}
+
+func TestNudgeNeverBlocks(t *testing.T) {
+	f := newFixture(t)
+	h := f.harness(t, f.cfgN)
+	h.l.Nudge()
+	h.l.Nudge()
+	select {
+	case <-h.l.nudge:
+	default:
+		t.Fatal("a nudge was not kept")
+	}
+	select {
+	case <-h.l.nudge:
+		t.Fatal("two nudges before a poll are one")
+	default:
+	}
+}
+
+func TestFencedErrorWrapsTheSentinel(t *testing.T) {
+	err := error(&FencedError{Reason: FenceBehind})
+	require.ErrorIs(t, err, ErrSigningFenced)
+	assert.Contains(t, err.Error(), "behind")
+	assert.False(t, errors.Is(errors.New("other"), ErrSigningFenced))
+}

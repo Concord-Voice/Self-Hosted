@@ -1,0 +1,313 @@
+package authorityclient
+
+import (
+	"bytes"
+	"errors"
+	"slices"
+	"sync/atomic"
+	"time"
+
+	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
+)
+
+// Observation is one read of the authority's GET /v1/signer: its realm, the
+// (product_root_gen, delegation_serial) it has installed, and the digest of
+// the RSK it signs with.
+type Observation struct {
+	RealmID     string
+	Gen, Serial uint64
+	RSKDigest   []byte
+}
+
+// FenceReason is why signing is closed.
+type FenceReason string
+
+// The fence reasons.
+const (
+	// FenceBoot: no observation since this process started.
+	FenceBoot FenceReason = "boot"
+	// FenceRefused: the authority runs a delegation the client refused.
+	FenceRefused FenceReason = "refused"
+	// FenceAhead: the authority runs a delegation the client does not hold.
+	FenceAhead FenceReason = "ahead"
+	// FenceBehind: the authority runs a delegation older than every one the
+	// client accepted, after a restore or a rollback.
+	FenceBehind FenceReason = "behind"
+	// FenceExpired: now, or a request's asserted time, is outside the window
+	// of the delegation the authority runs.
+	FenceExpired FenceReason = "expired"
+	// FenceHalted: the trust file halted. Only a restart clears it.
+	FenceHalted FenceReason = "halted"
+	// FenceMismatch: the authority named another realm, or an RSK its
+	// delegation does not list.
+	FenceMismatch FenceReason = "mismatch"
+)
+
+// ErrSigningFenced is every refusal of Live.Signing.
+var ErrSigningFenced = errors.New("authorityclient: signing is fenced")
+
+// FencedError is a refusal of Live.Signing and why. It wraps
+// ErrSigningFenced.
+type FencedError struct{ Reason FenceReason }
+
+func (e *FencedError) Error() string { return ErrSigningFenced.Error() + ": " + string(e.Reason) }
+func (e *FencedError) Unwrap() error { return ErrSigningFenced }
+
+// Live is the client's view of the authority while it runs: the TLS points
+// it pins and whether, and under which CAK, it may sign. The poll is its only
+// writer. Every reader loads one immutable snapshot per call.
+type Live struct {
+	cfg   *Config
+	snap  atomic.Pointer[snapshot]
+	nudge chan struct{}
+	now   func() time.Time
+}
+
+// ref names a delegation by (product_root_gen, serial).
+type ref struct{ gen, serial uint64 }
+
+func refOf(d ac.Delegation) ref { return ref{d.ProductRootGen, d.Serial} }
+
+func (a ref) less(b ref) bool { return a.gen < b.gen || (a.gen == b.gen && a.serial < b.serial) }
+
+// snapshot is one published view. It is never changed once stored.
+type snapshot struct {
+	points   [][]byte
+	accepted []*Config // at most two: the one signed under, and the newest read
+	refused  *ref      // the newest delegation the trust file held and the client refused
+	obs      *Observation
+	halted   bool
+
+	// The signing view, derived from the fields above by view.
+	match    *Config // the accepted delegation the observation names
+	fence    FenceReason
+	mismatch string // "realm" or "rsk", with FenceMismatch
+}
+
+// transition is what one apply changed, for the poll to report.
+type transition struct {
+	adopted   *ref        // signing opened on this delegation
+	fenced    FenceReason // signing closed, or closed for another reason
+	expired   *ref        // the delegation signed under left its window
+	repinned  bool        // the TLS points changed
+	points    int         // how many points, when they changed
+	refused   RefusalReason
+	refusedAt ref
+	halted    bool // the trust halted, reported once
+	mismatch  string
+}
+
+// NewLive starts the view from cfg, which LoadConfig must have returned. Its
+// delegation is the first accepted one, but signing stays closed (boot) until
+// the poll applies the first observation.
+func NewLive(cfg *Config) (*Live, error) {
+	if cfg == nil || !cfg.loaded {
+		return nil, errors.New("authorityclient: NewLive takes only a Config that LoadConfig returned")
+	}
+	l := &Live{cfg: cfg, nudge: make(chan struct{}, 1), now: time.Now}
+	s := &snapshot{points: clonePoints(cfg.authorityPoints), accepted: []*Config{cfg}}
+	s.view(cfg.RealmID, l.now())
+	l.snap.Store(s)
+	return l, nil
+}
+
+// Signing returns the Config to sign one request under, or a *FencedError.
+// It checks the delegation's window at now and at assertedAt, the time the
+// request asserts. Ask it for each request and never keep the answer.
+func (l *Live) Signing(assertedAt time.Time) (*Config, error) {
+	s := l.snap.Load()
+	if s.fence != "" {
+		return nil, &FencedError{Reason: s.fence}
+	}
+	d := s.match.Delegation
+	if !validAt(d, l.now()) || !validAt(d, assertedAt) {
+		return nil, &FencedError{Reason: FenceExpired}
+	}
+	return s.match.issue(l.now)
+}
+
+// AuthorityPoints is a copy of the TLS points the client pins now.
+func (l *Live) AuthorityPoints() [][]byte { return clonePoints(l.snap.Load().points) }
+
+// Nudge asks the poll to run as soon as its gap allows. It never blocks, and
+// nudges before a poll count as one.
+func (l *Live) Nudge() {
+	select {
+	case l.nudge <- struct{}{}:
+	default:
+	}
+}
+
+// SigningCAK returns a copy of the public point of the CAK to sign with, and
+// true, only for a Config that Live.Signing returned and whose delegation's
+// not_after_ms is still ahead. Any other Config returns nil and false.
+func (c *Config) SigningCAK() ([]byte, bool) {
+	if c == nil || !c.issued || len(c.cakPoint) == 0 || c.clock == nil {
+		return nil, false
+	}
+	if ms := c.clock().UnixMilli(); ms < 0 || uint64(ms) >= c.notAfterMs {
+		return nil, false
+	}
+	return slices.Clone(c.cakPoint), true
+}
+
+// issue is a copy of c that signs: its own delegation and points, no TLS
+// key, and the Live's clock.
+func (c *Config) issue(now func() time.Time) (*Config, error) {
+	dc, err := cloneDelegation(c.Delegation)
+	if err != nil {
+		return nil, &FencedError{Reason: FenceMismatch}
+	}
+	out := &Config{URLs: slices.Clone(c.URLs), RealmID: c.RealmID, Trust: c.Trust, Delegation: dc,
+		CredentialsDir: c.CredentialsDir, cakPoint: slices.Clone(c.cakPoint),
+		authorityPoints: clonePoints(c.authorityPoints), loaded: c.loaded,
+		issued: true, notAfterMs: dc.NotAfterMs, clock: now}
+	return out, nil
+}
+
+// apply is the only writer of the snapshot. r is this tick's trust read and
+// o its observation; either is nil when it could not be read, and then the
+// last one stands. A halt is sticky: after it, the trust is not followed.
+func (l *Live) apply(r *trustRead, o *Observation) transition {
+	old := l.snap.Load()
+	s := *old
+	var tr transition
+	if o != nil {
+		oc := *o
+		oc.RSKDigest = slices.Clone(o.RSKDigest)
+		s.obs = &oc
+	}
+	if r != nil && !s.halted {
+		switch {
+		case r.halted:
+			s.halted, tr.halted = true, true
+		default:
+			s.points = clonePoints(r.points)
+			if r.candidate != nil {
+				s.view(l.cfg.RealmID, l.now())
+				s.accepted = admit(s.accepted, s.match, r.candidate)
+			}
+			if r.refusal != "" {
+				k := refOf(r.current)
+				s.refused = &k
+				tr.refused, tr.refusedAt = r.refusal, k
+			}
+		}
+	}
+	s.view(l.cfg.RealmID, l.now())
+	if s.same(old) {
+		return tr
+	}
+	l.snap.Store(&s)
+	diff(old, &s, &tr)
+	return tr
+}
+
+// admit adds cand to accepted, which keeps at most two delegations: the one
+// the observation names, or with none the newest already accepted, and cand.
+// A candidate for a delegation already held replaces it, so the CAK follows
+// the disk.
+func admit(accepted []*Config, match, cand *Config) []*Config {
+	k := refOf(cand.Delegation)
+	for i, c := range accepted {
+		if refOf(c.Delegation) != k {
+			continue
+		}
+		if c == cand {
+			return accepted
+		}
+		out := slices.Clone(accepted)
+		out[i] = cand
+		return out
+	}
+	keep := match
+	if keep == nil {
+		keep = accepted[len(accepted)-1]
+	}
+	return []*Config{keep, cand}
+}
+
+// view derives the signing view: rule 2 less the per-request window check,
+// which Signing makes. It compares encodings by bytes and does no curve
+// arithmetic.
+func (s *snapshot) view(realm string, now time.Time) {
+	s.match, s.fence, s.mismatch = nil, "", ""
+	switch {
+	case s.halted:
+		s.fence = FenceHalted
+		return
+	case s.obs == nil:
+		s.fence = FenceBoot
+		return
+	case s.obs.RealmID != realm:
+		s.fence, s.mismatch = FenceMismatch, "realm"
+		return
+	}
+	o := ref{s.obs.Gen, s.obs.Serial}
+	behind := true
+	for _, c := range s.accepted {
+		k := refOf(c.Delegation)
+		if k == o {
+			s.match = c
+		}
+		if !o.less(k) {
+			behind = false
+		}
+	}
+	switch {
+	case s.match == nil && s.refused != nil && *s.refused == o:
+		s.fence = FenceRefused
+	case s.match == nil && behind:
+		s.fence = FenceBehind
+	case s.match == nil:
+		s.fence = FenceAhead
+	case !listsRSK(s.match.Delegation, s.obs.RSKDigest):
+		s.fence, s.mismatch = FenceMismatch, "rsk"
+	case !validAt(s.match.Delegation, now):
+		s.fence = FenceExpired
+	}
+}
+
+// listsRSK reports whether d lists an RSK whose ac.KeyDigest is digest. The
+// authority computes rsk_digest the same way, over the encoding its RSK
+// shares with the delegation (signer.P384.PublicKey, which checkNodeKeys
+// requires the delegation to list).
+func listsRSK(d ac.Delegation, digest []byte) bool {
+	return slices.ContainsFunc(d.RSKPublicKeys, func(k []byte) bool { return bytes.Equal(ac.KeyDigest(k), digest) })
+}
+
+// same reports whether s and o publish the same view.
+func (s *snapshot) same(o *snapshot) bool {
+	return slices.EqualFunc(s.points, o.points, bytes.Equal) && slices.Equal(s.accepted, o.accepted) &&
+		sameRef(s.refused, o.refused) && sameObs(s.obs, o.obs) && s.halted == o.halted &&
+		s.match == o.match && s.fence == o.fence && s.mismatch == o.mismatch
+}
+
+func sameRef(a, b *ref) bool { return a == b || (a != nil && b != nil && *a == *b) }
+
+func sameObs(a, b *Observation) bool {
+	return a == b || (a != nil && b != nil && a.RealmID == b.RealmID && a.Gen == b.Gen && a.Serial == b.Serial &&
+		bytes.Equal(a.RSKDigest, b.RSKDigest))
+}
+
+// diff records in tr how the view moved from old to s.
+func diff(old, s *snapshot, tr *transition) {
+	open, wasOpen := s.fence == "", old.fence == ""
+	if open && (!wasOpen || refOf(old.match.Delegation) != refOf(s.match.Delegation)) {
+		k := refOf(s.match.Delegation)
+		tr.adopted = &k
+	}
+	if !open && s.fence != old.fence {
+		tr.fenced = s.fence
+	}
+	if s.fence == FenceExpired && old.fence != FenceExpired {
+		k := refOf(s.match.Delegation)
+		tr.expired = &k
+	}
+	if s.fence == FenceMismatch && (old.fence != FenceMismatch || old.mismatch != s.mismatch) {
+		tr.mismatch = s.mismatch
+	}
+	if !slices.EqualFunc(s.points, old.points, bytes.Equal) {
+		tr.repinned, tr.points = true, len(s.points)
+	}
+}
