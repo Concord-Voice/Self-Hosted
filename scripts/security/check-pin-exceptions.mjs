@@ -105,13 +105,22 @@ export function exactPinsIn(pkgJson, workspace) {
  * `execFileSync` with an argument array, never `shell: true`.
  */
 const parseCache = new Map();
+// YAML readers disagree about merge keys (PyYAML 6.0.5 keeps only the last of two), so refuse them.
+const NO_MERGE_LOADER = `
+import sys, json, yaml
+class NoMerge(yaml.SafeLoader):
+    def flatten_mapping(self, node):
+        if any(k.tag == "tag:yaml.org,2002:merge" for k, _ in node.value):
+            raise yaml.constructor.ConstructorError(None, None, f"merge keys are refused (line {node.start_mark.line + 1})")
+        super().flatten_mapping(node)
+json.dump(yaml.load(sys.stdin.read(), Loader=NoMerge), sys.stdout)`;
 export function parseDependabot(yamlText) {
   if (parseCache.has(yamlText)) return parseCache.get(yamlText);
   let raw;
   try {
     raw = execFileSync(
       'python3',
-      ['-c', 'import sys, json, yaml; json.dump(yaml.safe_load(sys.stdin.read()), sys.stdout)'],
+      ['-c', NO_MERGE_LOADER],
       { input: yamlText, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }
     );
   } catch (err) {
