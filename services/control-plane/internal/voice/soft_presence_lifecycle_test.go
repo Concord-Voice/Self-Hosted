@@ -17,6 +17,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
+	concordws "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/google/uuid"
 	gorillaWS "github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -91,7 +92,7 @@ func waitForVoiceStateActionInChannel(
 	wantType, wantAction, wantUserID, wantChannelID string,
 ) voiceWireEnvelope {
 	t.Helper()
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	for {
 		var envelope voiceWireEnvelope
 		require.NoError(t, conn.ReadJSON(&envelope))
@@ -705,9 +706,27 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 	assert.Equal(t, http.StatusOK, ringResp.Code, "re-ringing DM after room_empty must not hit 409 Conflict")
 }
 
+// clearRecordingHub records the clear plans it passes on to the real hub. The hub
+// may close a viewer's socket without the clear frame when another write is in
+// flight, so the plan is where a test can assert who is told, without a race.
+type clearRecordingHub struct {
+	*concordws.Hub
+	clears []presence.DeliveryPlan
+}
+
+func (h *clearRecordingHub) DeliverRichPresenceClearsThenDisconnect(
+	ctx context.Context,
+	plans []presence.DeliveryPlan,
+	recipients map[uuid.UUID]bool,
+) error {
+	h.clears = append(h.clears, plans...)
+	return h.Hub.DeliverRichPresenceClearsThenDisconnect(ctx, plans, recipients)
+}
+
 func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
-	sub := newTestSubscriber(ts)
+	delivery := &clearRecordingHub{Hub: ts.Hub}
+	sub := newTestSubscriberWithDelivery(ts, ts.Hub, nil, delivery)
 
 	var disconnects atomic.Int32
 	sub.SetDisconnectAllRichPresenceClientsHookForTest(func() {
@@ -742,8 +761,8 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 	// No participant is connected before Peer A drops. Clearing Peer A closes every
 	// viewer's socket, and a participant whose last socket closes goes offline,
 	// which hides that participant's own Rich Presence in the background. That
-	// would race the assertions on Peer B below. The clear frame itself is covered
-	// by TestDeliverRichPresenceClearsThenDisconnectWritesClearBeforeClosing.
+	// would race the assertions on Peer B below. The clear is asserted on its
+	// delivery plan instead.
 	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
 	for idx, u := range []testhelpers.TestUser{peerA, peerB, peerC} {
 		sub.HandleJoined(mustJSON(t, map[string]interface{}{
@@ -776,6 +795,13 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 		"timestamp":      uncleanA.Format(time.RFC3339Nano),
 	}))
 	assert.Equal(t, int32(0), disconnects.Load(), "Group DM soft-disconnect must not disconnect Rich Presence clients")
+	require.Len(t, delivery.clears, 1, "only the soft-disconnected peer must be cleared")
+	assert.Equal(t, uuid.MustParse(peerA.ID), delivery.clears[0].SenderID)
+	assert.Equal(t, presence.CategoryPrivateCall, delivery.clears[0].Category)
+	assert.Equal(t, map[uuid.UUID]bool{
+		uuid.MustParse(peerB.ID): true,
+		uuid.MustParse(peerC.ID): true,
+	}, delivery.clears[0].ClearRecipients)
 
 	_, peerAFound, err := store.Get(context.Background(), uuid.MustParse(peerA.ID), presence.CategoryPrivateCall)
 	require.NoError(t, err)

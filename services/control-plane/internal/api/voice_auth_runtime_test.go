@@ -27,7 +27,8 @@ import (
 )
 
 // runtimeWait bounds waits for something that must happen, so its size changes
-// only how long a real failure takes to report. Tests that need a slice to end
+// only how long a real failure takes to report. The reconciler's own round and
+// request limits still apply below it. Tests that need a slice to end
 // cancel it after the event they observe, never by letting a short timer expire:
 // on a loaded runner the timer can expire before the claim's first query.
 const runtimeWait = 30 * time.Second
@@ -615,6 +616,7 @@ type runtimeHeldFamilyCloser struct {
 	entered    chan uuid.UUID
 	mu         sync.Mutex
 	live       map[uuid.UUID]int
+	released   atomic.Bool
 }
 
 func (h *runtimeHeldFamilyCloser) DisconnectFamilyContext(ctx context.Context, _, family uuid.UUID) error {
@@ -627,6 +629,7 @@ func (h *runtimeHeldFamilyCloser) DisconnectFamilyContext(ctx context.Context, _
 	h.entered <- family
 	if family == h.heldFamily {
 		<-ctx.Done()
+		h.released.Store(true)
 		return ctx.Err()
 	}
 	return nil
@@ -692,6 +695,7 @@ func TestVoiceAuthRuntimeHeldHubDoesNotPreventExactMediaDelivery(t *testing.T) {
 		require.NoError(t, signErr)
 		require.NoError(t, message.Respond(ack))
 	}
+	require.False(t, hub.released.Load(), "media delivery must not wait for the held local close to end")
 	if len(seen) == 2 {
 		for _, binding := range bindings {
 			runtimeRelease(t, r, binding, nil)

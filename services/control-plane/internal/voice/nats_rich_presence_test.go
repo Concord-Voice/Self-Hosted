@@ -121,7 +121,7 @@ func connectVoiceWireClientAtURL(
 	require.Equal(t, http.StatusSwitchingProtocols, response.StatusCode)
 	require.Eventually(t, func() bool {
 		return hub.GetUserClientCount(uuid.MustParse(user.ID)) == 1
-	}, time.Second, 10*time.Millisecond)
+	}, voiceWireWait, 10*time.Millisecond)
 
 	// Replay only after the intended admission, without creating another client.
 	replay, replayResponse, replayErr := gorillaWS.DefaultDialer.Dial(wsURL, nil)
@@ -200,7 +200,7 @@ func waitForPrivateVoiceWireSender(
 	wantType, senderID string,
 ) voiceWireEnvelope {
 	t.Helper()
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	for {
 		var envelope voiceWireEnvelope
 		require.NoError(t, conn.ReadJSON(&envelope))
@@ -3395,7 +3395,7 @@ func testServerJoinedBroadcast(t *testing.T, heartbeat, alreadyConnected, duplic
 		sub.HandleJoined(mustJSON(t, event))
 	}
 
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	gotJoined := false
 	gotCount := false
 	for !gotJoined || !gotCount {
@@ -3421,7 +3421,7 @@ func testServerJoinedBroadcast(t *testing.T, heartbeat, alreadyConnected, duplic
 	}
 
 	sub.HandleJoined(mustJSON(t, event))
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	for {
 		var envelope voiceWireEnvelope
 		require.NoError(t, conn.ReadJSON(&envelope))
@@ -3460,8 +3460,8 @@ func assertServerJoinedBroadcast(
 // disconnect ends it, and fails on any frame except two that say nothing about
 // the voice join. The hub computes a new client's presence audience
 // asynchronously, so the viewer's own "online" frame can arrive after
-// subscribeVoiceWireServer returns and before the disconnect. The periodic
-// server_online_counts frame can arrive at any time in a slow run. Every other
+// subscribeVoiceWireServer returns and before the disconnect. The debounced
+// server_online_counts frame that follows a presence change can too. Every other
 // frame, including a voice_state_update or server_voice_counts for the join,
 // fails the test. The window ends only on the abnormal close: a read timeout or
 // any other error fails.
