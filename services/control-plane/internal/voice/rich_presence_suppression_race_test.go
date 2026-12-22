@@ -2,6 +2,7 @@ package voice_test
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
+	gorillaWS "github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -457,4 +459,76 @@ func TestHiddenSenderSuppressionClearsViewersWhoLostAccess(t *testing.T) {
 		assert.Zero(t, f.delivery.disconnectAll)
 		assert.False(t, f.delivery.shows(viewer, sender, presence.CategoryServerVoice))
 	})
+}
+
+// The audience for a hidden sender's clear is wider than the audience for the
+// badge. A viewer who never had the badge must not learn from the clear that the
+// sender was in a private call.
+func TestHiddenSenderSuppressionTellsNobodyNew(t *testing.T) {
+	for _, overtaken := range []bool{false, true} {
+		name := "current badge"
+		if overtaken {
+			name = "overtaken badge"
+		}
+		t.Run(name, func(t *testing.T) {
+			ts := testhelpers.SetupTestServer(t)
+			f := newSuppressionRaceFixtureOn(ts, ts.Hub)
+			reconnecting := ts.CreateTestUser(t, "rp_new_reconnecting")
+			sender := ts.CreateTestUser(t, "rp_new_sender")
+			member := ts.CreateTestUser(t, "rp_new_member")
+			serverPeer := ts.CreateTestUser(t, "rp_new_server_peer")
+			serverID := ts.CreateTestServer(t, serverPeer.ID, "Race")
+			ts.AddMemberToServer(t, serverID, sender.ID, "member")
+			viewer := connectVoiceWireClient(t, ts, reconnecting)
+			synchronizeVoiceWireClient(t, viewer)
+			strangers := []*gorillaWS.Conn{
+				connectVoiceWireClient(t, ts, member), connectVoiceWireClient(t, ts, serverPeer),
+			}
+			for _, conn := range strangers {
+				synchronizeVoiceWireClient(t, conn)
+			}
+			join := startRaceCall(t, ts, f.sub, reconnecting, sender, member)
+			join(reconnecting, 0)
+			join(sender, 1)
+			waitForPrivateVoiceWireSender(t, viewer, "rich_presence_update", sender.ID)
+			var once sync.Once
+			hide := func() {
+				once.Do(func() {
+					f.gate.set(uuid.MustParse(sender.ID), true)
+					f.suppress(t, sender)
+				})
+			}
+			if overtaken {
+				f.sub.SetVoiceLifecycleClaimedHookForTest(func(presence.Category, uuid.UUID, time.Time) { hide() })
+				join(reconnecting, 2)
+			} else {
+				hide()
+			}
+
+			waitForPrivateVoiceWireSender(t, viewer, "rich_presence_clear", sender.ID)
+			for _, conn := range strangers {
+				assertNoRichPresenceAbout(t, conn, sender.ID)
+			}
+		})
+	}
+}
+
+// assertNoRichPresenceAbout reads conn up to the reply to a fresh probe, which
+// the hub queues behind everything it sent earlier.
+func assertNoRichPresenceAbout(t *testing.T, conn *gorillaWS.Conn, senderID string) {
+	t.Helper()
+	require.NoError(t, conn.WriteJSON(map[string]interface{}{
+		"type": "connection_ready_probe", "data": map[string]interface{}{"protocol_version": 2},
+	}))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
+	for {
+		var frame voiceWireEnvelope
+		require.NoError(t, conn.ReadJSON(&frame))
+		if frame.Type == "connection_ready" {
+			return
+		}
+		if strings.HasPrefix(frame.Type, "rich_presence_") {
+			assert.NotEqual(t, senderID, frame.Data["user_id"], frame.Type)
+		}
+	}
 }

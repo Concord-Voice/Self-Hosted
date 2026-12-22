@@ -515,6 +515,9 @@ func TestDeliverRichPresence_ClearsBeforeUpdatesOnEveryConnectedDevice(t *testin
 	}
 	unrelated := customTextDeliveryClient(hub, unrelatedID, 1)
 
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, clearDevices...)
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, bothDevices...)
+
 	err := hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
 		SenderID:         senderID,
 		Category:         presence.CategoryServerVoice,
@@ -539,6 +542,42 @@ func TestDeliverRichPresence_ClearsBeforeUpdatesOnEveryConnectedDevice(t *testin
 	assertNoMessage(t, unrelated)
 }
 
+// giveRichPresenceBadge records that each client was already sent the badge.
+func giveRichPresenceBadge(senderID uuid.UUID, category presence.Category, clients ...*Client) {
+	for _, client := range clients {
+		client.applyRichPresenceTransitionLocked(richPresenceDeliveryTransition{
+			key: richPresenceDeliveryKey{senderID: senderID, category: category}, present: true,
+		})
+	}
+}
+
+// A clear names the sender and the category, so a client that never had the
+// badge must not get one. It must not be disconnected for a full queue either.
+func TestDeliverRichPresence_ClearSkipsClientsThatNeverHadTheBadge(t *testing.T) {
+	for _, category := range []presence.Category{presence.CategoryServerVoice, presence.CategoryPrivateCall} {
+		t.Run(string(category), func(t *testing.T) {
+			hub := newCustomTextDeliveryHub()
+			senderID, recipientID := uuid.New(), uuid.New()
+			holder := activityRichPresenceDeliveryClient(hub, recipientID, 2)
+			stranger := activityRichPresenceDeliveryClient(hub, recipientID, 0)
+			giveRichPresenceBadge(senderID, category, holder)
+			hub.customTextClientDisconnect = func(*Client) error {
+				return errors.New("nobody should be disconnected")
+			}
+			plan := presence.DeliveryPlan{
+				SenderID: senderID, Category: category, ClearRecipients: map[uuid.UUID]bool{recipientID: true},
+			}
+
+			require.NoError(t, hub.DeliverRichPresence(context.Background(), plan))
+			require.NoError(t, hub.DeliverRichPresence(context.Background(), plan))
+
+			assertRichPresenceClear(t, readClientMsg(t, holder), senderID, category)
+			assert.Empty(t, holder.Send, "a delivered clear is not repeated")
+			assert.Empty(t, stranger.Send)
+		})
+	}
+}
+
 func TestDeliverRichPresence_RequiresUpgradeActivityCapabilityForLiveFrames(t *testing.T) {
 	hub := newCustomTextDeliveryHub()
 	senderID := uuid.New()
@@ -551,6 +590,8 @@ func TestDeliverRichPresence_RequiresUpgradeActivityCapabilityForLiveFrames(t *t
 		disconnected[client.ID]++
 		return nil
 	}
+
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, capable)
 
 	err := hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
 		SenderID:         senderID,
@@ -590,6 +631,7 @@ func TestDeliverRichPresence_LegacySnapshotHolderReconnectsOnlyForClear(t *testi
 				disconnected[client.ID]++
 				return nil
 			}
+			giveRichPresenceBadge(senderID, presence.CategoryServerVoice, capable)
 			plan := presence.DeliveryPlan{SenderID: senderID, Category: presence.CategoryServerVoice}
 			if clear {
 				plan.ClearRecipients = map[uuid.UUID]bool{recipientID: true, legacyOnlyID: true}
@@ -728,8 +770,11 @@ func TestDeliverRichPresence_FullQueueDisconnectsWithoutDroppingQueuedFrame(t *t
 		return nil
 	}
 
+	senderID := uuid.New()
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, recipient)
+
 	err := hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
-		SenderID:        uuid.New(),
+		SenderID:        senderID,
 		Category:        presence.CategoryServerVoice,
 		ClearRecipients: map[uuid.UUID]bool{recipientID: true},
 	})
@@ -752,8 +797,11 @@ func TestDeliverRichPresence_DisconnectedClearRecipientIsNotRetargetedByUpdate(t
 		return nil
 	}
 
+	senderID := uuid.New()
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, recipient)
+
 	err := hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
-		SenderID:         uuid.New(),
+		SenderID:         senderID,
 		Category:         presence.CategoryServerVoice,
 		ClearRecipients:  map[uuid.UUID]bool{recipientID: true},
 		UpdateRecipients: map[uuid.UUID]bool{recipientID: true},

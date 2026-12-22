@@ -57,7 +57,7 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 ### Fixed
 
-- **Presence:** A user who goes offline or invisible while a call or voice channel is reconnecting no longer disconnects every connected app on that server instance. Only the people who could see that user's activity are updated, including anyone who has since lost access to it.
+- **Presence:** A user who goes offline or invisible while a call or voice channel is reconnecting no longer disconnects every connected app on that server instance. Only the people who could see that user's activity are updated, including anyone who has since lost access to it. People who were never shown it are not told anything.
 - **MFA:** Pairing email and phone now needs an authenticator app or security key that is not reserved for recovery, and the last one cannot be reserved or removed while they stay paired. Before, a paired account with none left could not sign in while phone delivery was unavailable. Starting authenticator setup again also no longer resets an app that was confirmed at the same moment.
 - **Credential files:** A key file written by systemd's `LoadCredential=` (root-owned, mode 0400 or 0440, with a read ACL entry for the service user) now loads, where it was refused as not owned by the service user. A credential with a long ACL is now read and judged, where it was refused once the ACL passed 1024 bytes.
 - **Afterburner:** A pledge that joins a server boost at a cycle rollover is now charged for the cycle it funds. Before, its first cycle was free while the pledge counted as active. A database error while loading a boost for its cycle check is now logged, where the boost was skipped without a trace.

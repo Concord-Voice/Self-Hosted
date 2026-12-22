@@ -206,6 +206,9 @@ func (c *Client) enqueueRichPresence(
 	if c.securityTerminal.Load() || c.sendClosed || c.Send == nil {
 		return bootstrapBufferInactive, false
 	}
+	if c.richPresenceClearUnneededLocked(transition) {
+		return bootstrapBufferInactive, true
+	}
 	select {
 	case c.Send <- data:
 		c.applyRichPresenceTransitionLocked(transition)
@@ -213,6 +216,20 @@ func (c *Client) enqueueRichPresence(
 	default:
 		return bootstrapBufferInactive, false
 	}
+}
+
+// richPresenceClearUnneededLocked reports a voice or call clear for a badge this
+// connection was never given. Clear audiences are deliberately wide, so sending
+// it would tell people outside the audience that the sender was in a call. The
+// caller holds sendMu.
+func (c *Client) richPresenceClearUnneededLocked(transition richPresenceDeliveryTransition) bool {
+	if transition.present ||
+		(transition.key.category != presence.CategoryServerVoice &&
+			transition.key.category != presence.CategoryPrivateCall) {
+		return false
+	}
+	_, held := c.richPresenceDelivered[transition.key]
+	return !held
 }
 
 func (c *Client) appendBootstrapRichPresenceLocked(
