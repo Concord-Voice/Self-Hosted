@@ -117,6 +117,10 @@ const (
 	// factor while email or SMS is on would leave an account whose login
 	// demands an email/SMS code but whose step-up (policy P1) has no MFA leg.
 	errMsgInlineFactorRequired = "Turn off email and text-message codes before removing your last authenticator app or security key."
+
+	// errMsgPairedFactorRequired refuses a change that would leave a paired
+	// account unable to sign in whenever phone delivery is unavailable.
+	errMsgPairedFactorRequired = "While email and phone are paired, keep an authenticator app or security key available for sign-in"
 )
 
 // LoginCompleter completes the login flow after MFA verification.
@@ -1001,7 +1005,16 @@ func (h *Handler) refuseLastInlineFactorTx(c *gin.Context, tx *sql.Tx, userID st
 		return true
 	}
 	if len(remaining) > 0 {
-		return false
+		strands, err := pairedFactorRemovalStrandsTx(ctx, tx, userID)
+		if err != nil {
+			h.log.Error("Failed to check paired sign-in after factor removal", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": failBody})
+			return true
+		}
+		if strands {
+			c.JSON(http.StatusConflict, gin.H{"error": errMsgPairedFactorRequired})
+		}
+		return strands
 	}
 	on, err := h.emailOrSmsOrPhoneOnTx(ctx, tx, userID, es)
 	if err != nil {
@@ -3409,6 +3422,20 @@ func hasEmailOrSms(methods []string) bool {
 
 func (h *Handler) allowRecoveryOnlyChange(c *gin.Context, tx *sql.Tx, userID string, requested []string, delivery emailSmsState) bool {
 	if hasEmailOrSms(requested) && h.refuseEmailPhonePairedMutationTx(c, tx, userID) {
+		return false
+	}
+	paired, err := emailPhoneHardenedTx(c.Request.Context(), tx, userID)
+	strands := false
+	// Clearing the list is always allowed: it can only add a way in.
+	if err == nil && paired && len(requested) > 0 {
+		strands, err = pairStrandsSignInTx(c.Request.Context(), tx, userID, requested)
+	}
+	if err != nil {
+		h.failMFAFactorWrite(c, "Failed to check paired sign-in for recovery-only update", errMsgFailedUpdateSettings, err)
+		return false
+	}
+	if strands {
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgPairedFactorRequired})
 		return false
 	}
 	return !slices.Contains(requested, "sms") || h.syncRecoveryOnlyPhoneTx(c, tx, userID, delivery)

@@ -27,6 +27,18 @@ func TestEmailPhonePairReadyTxRequiresDurableEligibleFactors(t *testing.T) {
 	_, err = db.Exec(`UPDATE users SET mfa_methods = ARRAY['email']::text[] WHERE id = $1`, userID)
 	require.NoError(t, err)
 
+	// Without an authenticator app or security key, losing the phone would
+	// remove every way to sign in.
+	tx, err = db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	ready, err = handler.emailPhonePairReadyTx(ctx, tx, userID, true)
+	require.NoError(t, err)
+	assert.False(t, ready)
+	require.NoError(t, tx.Rollback())
+
+	_, err = db.Exec(`INSERT INTO user_mfa_webauthn (user_id, credential_id, public_key, credential_name)
+		VALUES ($1, $2, $3, 'key')`, userID, []byte("pair-key"), []byte("public-key"))
+	require.NoError(t, err)
 	tx, err = db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	ready, err = handler.emailPhonePairReadyTx(ctx, tx, userID, true)

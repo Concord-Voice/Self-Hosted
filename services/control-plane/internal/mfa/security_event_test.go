@@ -1023,6 +1023,8 @@ func (c mfaEventConn) QueryContext(_ context.Context, query string, args []drive
 		return &mfaEventRows{values: []driver.Value{true, false}}, nil
 	case strings.Contains(query, "enabled AND confirmed"):
 		return &mfaEventRows{values: []driver.Value{true}}, nil
+	case strings.Contains(query, "SELECT email_phone_hardened, COALESCE(recovery_only_methods"):
+		return &mfaEventRows{values: []driver.Value{false, []byte("{}")}}, nil
 	case strings.Contains(query, "SELECT email_phone_hardened, email_phone_revision"):
 		return &mfaEventRows{values: []driver.Value{false, int64(0)}}, nil
 	case strings.Contains(query, "SELECT u.email_phone_hardened,u.email_phone_revision"):

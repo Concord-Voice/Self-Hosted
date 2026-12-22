@@ -14091,7 +14091,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/StepUpError'
         '409':
-          description: Turn off paired sign-in before reserving email or phone for recovery only.
+          description: Turn off paired sign-in before reserving email or phone for recovery only. Also returned when a paired account would keep no authenticator app or security key for sign-in.
           content:
             application/json:
               schema:
@@ -14515,7 +14515,7 @@ paths:
             SMS have no inline verifier, so disabling this factor first would
             leave the account's step-up unable to check anything. Turn off
             email/SMS first, or leave this factor in place. Also returned when
-            TOTP enrollment appears during the request; retry before verifying.
+            TOTP enrollment appears during the request; retry before verifying. Also returned when paired email and phone sign-in is on and no other authenticator app or security key would stay available for sign-in.
           content:
             application/json:
               schema:
@@ -14947,7 +14947,7 @@ paths:
             Refused — deleting this credential would leave zero WebAuthn
             credentials while email or SMS MFA is enabled, and email/SMS have
             no inline verifier for step-up. Turn off email/SMS first, or keep
-            this credential.
+            this credential. Also returned when paired email and phone sign-in is on and no other authenticator app or security key would stay available for sign-in.
           content:
             application/json:
               schema:
