@@ -1103,8 +1103,8 @@ func TestSetRecoveryOnlyReportsTheValueItsWriteLeft(t *testing.T) {
 	h, _ := scriptedHandler(t, &mfaEventDB{passwordHash: correctPasswordHash(t)}, "test",
 		scriptedAnswer{match: "SELECT mfa_enabled FROM users", values: []driver.Value{false}},
 		scriptedAnswer{match: "SELECT mfa_methods FROM users", values: []driver.Value{[]byte("{totp,email}")}},
-		scriptedAnswer{match: "RETURNING recovery_hardened", values: []driver.Value{true}},
-		scriptedAnswer{match: "SELECT recovery_hardened FROM users", err: errReadFailed},
+		scriptedAnswer{match: "RETURNING (recovery_hardened OR email_phone_hardened)", values: []driver.Value{true}},
+		scriptedAnswer{match: "SELECT (recovery_hardened OR email_phone_hardened) FROM users", err: errReadFailed},
 	)
 	c, response := enrollRequest("/api/v1/auth/mfa/recovery-only", `{"methods":["email"],"password":"correct"}`, "session-a")
 

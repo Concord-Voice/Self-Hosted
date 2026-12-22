@@ -18,10 +18,11 @@ name: Labeler
 #    executed. actions/labeler operates on file metadata via GitHub API only.
 # 3. actions/labeler@v5+ is documented-safe under this pattern (label-only
 #    operation on GitHub-supplied metadata).
-# 4. Permissions are minimal: pull-requests: write (to apply labels) +
-#    contents: read (default for actions). NO actions: write, NO id-token,
-#    NO secrets: inherit. Do not add scopes without re-evaluating the
-#    pwn-request defense.
+# 4. Permissions are minimal: the workflow token holds nothing, and the
+#    `label` job alone gets pull-requests: write (to apply labels) +
+#    contents: read (to read the labeler config). NO actions: write, NO
+#    id-token, NO secrets: inherit. Do not add scopes without re-evaluating
+#    the pwn-request defense.
 #
 # === Future labeler additions ===
 # Add new label-to-glob mappings in .github/labeler.yml. This workflow does
@@ -32,11 +33,9 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened]
 
-# Minimum permissions to apply labels. See "CWE-94 pwn-request defense"
-# comment block above before adding new scopes.
-permissions:
-  pull-requests: write
-  contents: read
+# The workflow token holds nothing; the `label` job alone gets the scopes it
+# needs. See "CWE-94 pwn-request defense" above before adding new scopes.
+permissions: {}
 
 # Concurrency: only one labeler run per PR at a time. Older runs are
 # cancelled on rapid syncs. Mirrors the concurrency model in
@@ -50,6 +49,9 @@ jobs:
     name: Apply path-based labels
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      pull-requests: write
+      contents: read
     steps:
       # SHA-pinned per [internal]rules/electron.md "Supply-chain hardening".
       # The trailing `# v7.0.0` comment is the load-bearing human-readability
