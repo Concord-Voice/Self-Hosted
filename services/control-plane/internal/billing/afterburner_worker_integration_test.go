@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -468,7 +469,8 @@ func TestAfterburnerWorker_EdgeBranchesAndIdempotency(t *testing.T) {
 	require.NoError(t, env.DB.QueryRow(`SELECT COUNT(*) FROM afterburner_stripe_outbox WHERE pool_id = $1 AND pledge_id = $2 AND action = 'create_sub' AND idempotency_key LIKE 'ab:rollover_sub:%'`, pool4, p4q).Scan(&queuedOutbox))
 	assert.Equal(t, 1, queuedOutbox)
 
-	// ProcessAfterburnerOutbox sends error_if_incomplete + billing_cycle_anchor (no trial_end) for ab:rollover_sub:.
+	// ab:rollover_sub: charges the cycle it funds at creation. A future billing_cycle_anchor
+	// (with proration_behavior=none) or a trial_end would make that cycle free.
 	beforeRolloverSubs := len(env.Fake.requestsTo(http.MethodPost, "/v1/subscriptions"))
 	processed, err = env.Svc.ProcessAfterburnerOutbox(t.Context())
 	require.NoError(t, err)
@@ -477,7 +479,8 @@ func TestAfterburnerWorker_EdgeBranchesAndIdempotency(t *testing.T) {
 	require.Len(t, allSubsAfterRollover, beforeRolloverSubs+1)
 	rolloverReq := allSubsAfterRollover[len(allSubsAfterRollover)-1]
 	assert.Equal(t, "error_if_incomplete", rolloverReq.Form.Get("payment_behavior"))
-	assert.NotEmpty(t, rolloverReq.Form.Get("billing_cycle_anchor"))
+	assert.Equal(t, "340", rolloverReq.Form.Get("items[0][price_data][unit_amount]"))
+	assert.Empty(t, rolloverReq.Form.Get("billing_cycle_anchor"))
 	assert.Empty(t, rolloverReq.Form.Get("trial_end"))
 
 	// Transient 500 on refundInvoicePayment and cancelStripeSubNow returns staged errors.
@@ -921,6 +924,28 @@ func TestAfterburnerWorker_RemainingBranches(t *testing.T) {
 	}()
 	<-errDone1
 	<-errDone2
+}
+
+func TestEvaluateAfterburnerCycles_PoolReadErrorIsReturned(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	ownerID := dbtest.CreateUser(t, env.DB)
+	srvID := createServerAndMember(t, env, ownerID, false)
+	_, err := env.DB.Exec(`
+		INSERT INTO afterburner_pools (id, server_id, target_tier, target_net_cents, min_pledge_net_cents, state, current_cycle_start, current_cycle_end)
+		VALUES ($1, $2, 'mach2', 749, 250, 'active', NOW() - INTERVAL '31 days', NOW() - INTERVAL '7 hours')
+	`, uuid.New(), srvID)
+	require.NoError(t, err)
+
+	errRead := errors.New("pool read failed")
+	env.Svc.DB = dbtest.OpenFaulty(t, func(query string) error {
+		if strings.Contains(query, "dissolve_at_cycle_end, current_cycle_end") {
+			return errRead
+		}
+		return nil
+	})
+	updated, err := env.Svc.EvaluateAfterburnerCycles(t.Context())
+	require.ErrorIs(t, err, errRead)
+	assert.Zero(t, updated)
 }
 
 type failingServerChanger struct{}

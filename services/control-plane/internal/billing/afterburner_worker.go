@@ -284,10 +284,12 @@ func (s *Service) buildAfterburnerSubParams(row afterburnerOutboxRow, info after
 
 	if info.poolState == afterburnerStateActive && info.pledgeState == afterburnerPledgeQueuedNextCycle {
 		if strings.HasPrefix(row.idempotencyKey, "ab:rollover_sub:") {
+			// The rollover already advanced cycleEnd, so this subscription funds the
+			// cycle in progress. Send no future billing_cycle_anchor: with
+			// proration_behavior=none Stripe makes the time before the anchor free.
+			// Without one, Stripe charges the full first month at creation, and the
+			// renewal date trails the pool's cycle end by the rollover delay.
 			params.PaymentBehavior = stripe.String("error_if_incomplete")
-			if info.cycleEnd.Valid && info.cycleEnd.Time.After(s.now()) {
-				params.BillingCycleAnchor = stripe.Int64(info.cycleEnd.Time.Unix())
-			}
 			return params
 		}
 		params.PaymentBehavior = stripe.String("default_incomplete")
@@ -931,11 +933,11 @@ func (s *Service) evaluateSingleAfterburnerCycle(ctx context.Context, poolID uui
 		SELECT server_id, state, target_net_cents, dissolve_at_cycle_end, current_cycle_end
 		FROM afterburner_pools WHERE id = $1 FOR UPDATE
 	`, poolID).Scan(&serverID, &poolState, &targetNet, &dissolveAtEnd, &cycleEnd)
-	if errors.Is(err, sql.ErrNoRows) || poolState != afterburnerStateActive || !cycleEnd.Valid {
-		return false, nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, withStage("load_afterburner_cycle", err)
 	}
-	if err != nil {
-		return false, err
+	if err != nil || poolState != afterburnerStateActive || !cycleEnd.Valid {
+		return false, nil
 	}
 
 	now := s.now().UTC()
