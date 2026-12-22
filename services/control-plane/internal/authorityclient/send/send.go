@@ -8,7 +8,8 @@
 // were already stored; the only signature it makes is its own TLS client
 // certificate, minted by New. It
 // starts no goroutine of its own and polls nothing: every connection is made
-// by a caller's request.
+// by a caller's request. The authority TLS points it pins can be replaced
+// while it runs (Repin).
 package send
 
 import (
@@ -25,6 +26,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -124,14 +126,30 @@ var (
 
 	errEndpoint = errors.New("send: unknown endpoint")
 	errLane     = errors.New("send: unknown lane")
+	errNoPoints = errors.New("send: no authority TLS points")
 )
 
-// lane is one pool and the slots that bound the calls in flight on it.
+// lane is the slots that bound the calls in flight on one share of the
+// connections. The slots live on the Client, not on a generation, so a repin
+// hands out no fresh reservation.
 type lane struct {
-	client *http.Client
-	slots  chan struct{}
+	id    Lane
+	slots chan struct{}
 	// attempt bounds one request to one node; attemptTimeout outside tests.
 	attempt time.Duration
+}
+
+// generation is one set of authority TLS points and the two pools built for
+// it. It never changes once built: Repin builds a new one and swaps it in.
+type generation struct {
+	main, reg *http.Client
+	points    [][]byte // sorted, without duplicates, owned by the generation
+}
+
+// retired is a generation Repin replaced, and when.
+type retired struct {
+	gen *generation
+	at  time.Time
 }
 
 // Client is the transport. It is safe for concurrent use.
@@ -140,6 +158,12 @@ type Client struct {
 	leader atomic.Int64 // index into urls of the node that last answered as leader
 	main   *lane
 	reg    *lane
+	cert   tls.Certificate // minted by New; every generation presents it
+	gen    atomic.Pointer[generation]
+
+	mu      sync.Mutex // serializes Repin and CloseRetired, and guards retired
+	retired []retired
+	now     func() time.Time
 }
 
 // New builds a Client for urls, each "https://host[:port]" as
@@ -154,19 +178,105 @@ func New(urls []string, cpTLSKey *ecdsa.PrivateKey, authorityPoints [][]byte) (*
 	if err != nil {
 		return nil, err
 	}
-	tc, err := tlspin.ClientConfig(cert, authorityPoints)
+	c := &Client{urls: slices.Clone(urls), main: newLane(LaneMain, mainSlots), reg: newLane(LaneRegistration, registrationSlot),
+		cert: cert, now: time.Now}
+	g, err := c.newGeneration(pointSet(authorityPoints))
 	if err != nil {
 		return nil, fmt.Errorf("send: the authority TLS points: %w", err)
 	}
-	return &Client{urls: slices.Clone(urls), main: newLane(tc, mainSlots), reg: newLane(tc, registrationSlot)}, nil
+	c.gen.Store(g)
+	return c, nil
 }
 
-// newLane is a pool of at most slots connections per node and slots calls in
-// flight across all nodes. HTTP/1.1 only: TLSNextProto is empty and not nil,
-// and ForceAttemptHTTP2 is false. Proxy is nil, so no proxy is used whatever
-// the environment says; compression is off, so a body is read as sent; and
-// redirects are returned, never followed.
-func newLane(tc *tls.Config, slots int) *lane {
+// Repin makes authorityPoints the points every call that starts from now on
+// pins. It builds a new generation of both pools from the certificate New
+// minted, swaps it in, and closes the old generation's idle connections. A
+// call already walking keeps the generation it started with, so it finishes
+// on the points it started with. The same set, in any order, changes nothing.
+// An empty or malformed set is refused, and the old generation stays.
+func (c *Client) Repin(authorityPoints [][]byte) error {
+	if len(authorityPoints) == 0 {
+		return errNoPoints
+	}
+	pts := pointSet(authorityPoints)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	old := c.gen.Load()
+	if slices.EqualFunc(old.points, pts, bytes.Equal) {
+		return nil
+	}
+	g, err := c.newGeneration(pts)
+	if err != nil {
+		return fmt.Errorf("send: the authority TLS points: %w", err)
+	}
+	c.gen.Store(g)
+	old.closeIdle()
+	c.retired = append(c.retired, retired{gen: old, at: c.now()})
+	return nil
+}
+
+// CloseRetired closes the idle connections of every generation Repin
+// replaced, and forgets each one replaced more than WalkTimeout ago, the
+// longest a walk that loaded it can still run. A connection that a late walk
+// returned to an old pool is closed here or by its idle timeout.
+func (c *Client) CloseRetired() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	kept := c.retired[:0]
+	for _, r := range c.retired {
+		r.gen.closeIdle()
+		if now.Sub(r.at) <= WalkTimeout {
+			kept = append(kept, r)
+		}
+	}
+	clear(c.retired[len(kept):])
+	c.retired = kept
+}
+
+// pointSet is a sorted copy of points without duplicates, so two sets compare
+// by their bytes and a caller's later change to its slice changes nothing.
+func pointSet(points [][]byte) [][]byte {
+	out := make([][]byte, 0, len(points))
+	for _, p := range points {
+		out = append(out, bytes.Clone(p))
+	}
+	slices.SortFunc(out, bytes.Compare)
+	return slices.CompactFunc(out, bytes.Equal)
+}
+
+// newGeneration builds both pools for pts, which pointSet made.
+func (c *Client) newGeneration(pts [][]byte) (*generation, error) {
+	tc, err := tlspin.ClientConfig(c.cert, pts)
+	if err != nil {
+		return nil, err
+	}
+	return &generation{main: newHTTPClient(tc, mainSlots), reg: newHTTPClient(tc, registrationSlot), points: pts}, nil
+}
+
+// client is the generation's pool for ln.
+func (g *generation) client(ln Lane) *http.Client {
+	if ln == LaneRegistration {
+		return g.reg
+	}
+	return g.main
+}
+
+func (g *generation) closeIdle() {
+	g.main.CloseIdleConnections()
+	g.reg.CloseIdleConnections()
+}
+
+func newLane(id Lane, slots int) *lane {
+	return &lane{id: id, slots: make(chan struct{}, slots), attempt: attemptTimeout}
+}
+
+// newHTTPClient is a pool of at most slots connections per node. HTTP/1.1
+// only: TLSNextProto is empty and not nil, and ForceAttemptHTTP2 is false.
+// Proxy is nil, so no proxy is used whatever the environment says;
+// compression is off, so a body is read as sent; and redirects are returned,
+// never followed.
+func newHTTPClient(tc *tls.Config, slots int) *http.Client {
 	tr := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
 		TLSClientConfig:     tc.Clone(),
@@ -180,13 +290,9 @@ func newLane(tc *tls.Config, slots int) *lane {
 		MaxIdleConnsPerHost:   slots,
 		IdleConnTimeout:       idleTimeout,
 	}
-	return &lane{
-		client: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}},
-		slots:   make(chan struct{}, slots),
-		attempt: attemptTimeout,
-	}
+	return &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
 }
 
 // acquire takes one of the lane's slots, or gives up with ctx.
@@ -267,17 +373,21 @@ func (c *Client) Signer(ctx context.Context) (ac.Signer, error) {
 // that timed out or dropped the connection may still have committed the
 // request; the next node is sent the same stored bytes under the same request
 // id, so it answers not_leader or with the committed outcome.
+//
+// The walk loads one generation once it holds its slot and keeps it to the
+// end, so a Repin during the walk changes only the calls that start after it.
 func (c *Client) walk(ctx context.Context, l *lane, limit int, newReq func(base string) (*http.Request, error)) (idx, status int, body []byte, err error) {
 	release, err := l.acquire(ctx)
 	if err != nil {
 		return 0, 0, nil, err
 	}
 	defer release()
+	hc := c.gen.Load().client(l.id)
 	start := int(c.leader.Load())
 	var last error
 	for i := range c.urls {
 		idx = (start + i) % len(c.urls)
-		status, body, err = l.once(ctx, newReq, c.urls[idx], limit)
+		status, body, err = l.once(ctx, hc, newReq, c.urls[idx], limit)
 		switch {
 		case err != nil && ctx.Err() != nil:
 			// The caller gave up. An answer already read in full is still
@@ -299,14 +409,14 @@ func (c *Client) walk(ctx context.Context, l *lane, limit int, newReq func(base 
 // once is one request to one node, its answer read up to limit, within
 // attemptTimeout. An attempt that runs out of time while ctx is still live is
 // an error like an unreachable node, so walk moves on to the next one.
-func (l *lane) once(ctx context.Context, newReq func(base string) (*http.Request, error), base string, limit int) (int, []byte, error) {
+func (l *lane) once(ctx context.Context, hc *http.Client, newReq func(base string) (*http.Request, error), base string, limit int) (int, []byte, error) {
 	req, err := newReq(base)
 	if err != nil {
 		return 0, nil, errors.New("send: the request could not be built")
 	}
 	actx, cancel := context.WithTimeout(ctx, l.attempt)
 	defer cancel()
-	resp, err := l.client.Do(req.WithContext(actx))
+	resp, err := hc.Do(req.WithContext(actx))
 	if err != nil {
 		return 0, nil, quiet(err)
 	}

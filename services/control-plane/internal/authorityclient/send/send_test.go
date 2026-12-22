@@ -46,12 +46,14 @@ func point(t *testing.T, k *ecdsa.PrivateKey) []byte {
 }
 
 // node is one authority node under test: a TLS server on tlspin's server
-// config, counting the requests and the connections it saw.
+// config, counting the requests, the connections it saw and the ones that
+// closed.
 type node struct {
-	srv   *httptest.Server
-	key   *ecdsa.PrivateKey
-	hits  atomic.Int64
-	conns atomic.Int64
+	srv    *httptest.Server
+	key    *ecdsa.PrivateKey
+	hits   atomic.Int64
+	conns  atomic.Int64
+	closed atomic.Int64
 }
 
 func newNode(t *testing.T, h http.HandlerFunc) *node {
@@ -64,8 +66,11 @@ func newNode(t *testing.T, h http.HandlerFunc) *node {
 		h(w, r)
 	}))
 	n.srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
-		if s == http.StateNew {
+		switch s {
+		case http.StateNew:
 			n.conns.Add(1)
+		case http.StateClosed:
+			n.closed.Add(1)
 		}
 	}
 	n.srv.TLS = tlspin.ServerConfig(cert)
@@ -546,7 +551,7 @@ func TestACancelAfterAFullAnswerKeepsTheAnswer(t *testing.T) {
 	c := newClient(t, []string{"https://authority.invalid"})
 	callCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	c.main.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	c.gen.Load().main.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		cancel() // the caller gives up after the node has answered
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(okBody)), Request: r}, nil
 	})
