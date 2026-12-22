@@ -714,7 +714,8 @@ func TestVoiceAuthRuntimeHeldHubDoesNotPreventExactMediaDelivery(t *testing.T) {
 }
 
 // Repeated scans from the smallest family UUID must not starve a later member
-// of the same immutable frontier when the first callback uses its whole budget.
+// of the same immutable frontier when the first callback blocks until its attempt
+// is cancelled.
 func TestVoiceAuthRuntimeHeldFirstFamilyDoesNotStarveLaterFamiliesAcrossRetries(t *testing.T) {
 	r := newVoiceAuthRig(t)
 	bindings, owner, hub := runtimeTwoFamilyFrontier(t, r)
