@@ -81,6 +81,16 @@ The response bodies, security alternatives, header requirements, and error
 shapes are canonical in [openapi.yaml](./openapi.yaml). Keep client integrations
 bound to those operation definitions rather than duplicating them here.
 
+### Email and phone verification
+
+A boolean `email_phone_hardened` in `GET /mfa/status` signals support for independent settings. Use `POST /mfa/email-sms/disable` with `method` set to `email` to keep the verified phone. Older servers can remove both. Use `PUT /mfa/recovery-hardened` with `scope` set to `email_phone` and the desired `enabled` value to pair or separate the factors. Both changes require the usual settings verification. Enabling pairing requires both factors to be eligible for sign-in. Recovery also requires both while paired. Turning off pairing restores the independent recovery preference, even if delivery is unavailable. The `recovery_hardened` response reports the effective recovery requirement. It never implies paired sign-in.
+
+While paired, the server returns `409 Conflict` if you try to remove either method, reserve either for recovery only or lower the recovery requirement. Turn off pairing before making those changes.
+
+When the server offers `email_phone`, present one choice alongside the other offered methods. Request an email code at `POST /auth/mfa/email/send` and verify it at `POST /auth/mfa/verify` with method `email_phone`. The response `{"mfa_required":true,"next_method":"sms"}` means the challenge is still open. Keep its token, choose an offered route from `phone_mfa` and call `POST /auth/mfa/phone/send`. Verify the phone code with method `sms` and the same token. A different eligible method can still complete the challenge. Use `default_method` only when offered.
+
+Self-Hosted administrators can leave phone verification disabled. Text may arrive as RCS or SMS from the first attempt.
+
 ### Private DM Icon Reads
 
 `GET /media/dm-icons/{conversationId}` requires Bearer authentication and current
