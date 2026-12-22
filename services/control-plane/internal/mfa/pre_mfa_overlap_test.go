@@ -172,3 +172,22 @@ func TestMFAEnabledAtIsLaterThanASessionMintedAheadOfIt(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, refreshed.Code, refreshed.Body.String())
 	require.Contains(t, refreshed.Body.String(), "mfa_upgrade_required")
 }
+
+// Enrolling exempts the enrolling session from its own challenge. A replay of
+// the token it replaced must not spend that exemption.
+func TestGraceReplayDoesNotSpendTheEnrollmentBypass(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "overlapgrace")
+	_, spent := tokensOf(t, passwordLogin(ts, user))
+	access, live := tokensOf(t, refreshWith(ts, spent))
+	stageTOTP(t, ts, access)
+	on := ts.DoRequest(http.MethodPost, urlTOTPConfirmSetup, nil, testhelpers.AuthHeaders(access))
+	require.Equal(t, http.StatusOK, on.Code, on.Body.String())
+	before := liveSessions(t, ts.DB, user.ID)
+
+	replay := refreshWith(ts, spent)
+
+	require.Equal(t, http.StatusUnauthorized, replay.Code, replay.Body.String())
+	require.Equal(t, before, liveSessions(t, ts.DB, user.ID))
+	require.Equal(t, http.StatusOK, refreshWith(ts, live).Code, "the enrolling session still spends it")
+}

@@ -985,6 +985,10 @@ func (h *Handler) failMFAFactorWrite(c *gin.Context, logMsg, body string, err er
 		c.JSON(http.StatusConflict, gin.H{"error": "TOTP is already enabled. Disable it first to re-enroll."})
 		return
 	}
+	if errors.Is(err, errActivationInProgress) {
+		c.JSON(http.StatusConflict, gin.H{"error": "This code is already being checked. Try again."})
+		return
+	}
 	if errors.Is(err, errNoInlineFactor) {
 		c.JSON(http.StatusConflict, gin.H{"error": "Enable a Standard or higher MFA method first"})
 		return
@@ -992,6 +996,8 @@ func (h *Handler) failMFAFactorWrite(c *gin.Context, logMsg, body string, err er
 	h.log.Error(logMsg, "error", err)
 	c.JSON(http.StatusInternalServerError, gin.H{"error": body})
 }
+
+var errActivationInProgress = errors.New("an email/SMS activation is already running")
 
 // errNoInlineFactor refuses an email/SMS activation with no inline factor (D1).
 var errNoInlineFactor = errors.New("no inline MFA factor is enrolled")
@@ -4036,6 +4042,23 @@ func (h *Handler) EmailSmsVerify(c *gin.Context) {
 // setup checked, is checked again under the users lock: the last inline factor can be removed while the code is pending.
 func (h *Handler) activateEmailSmsMethods(ctx context.Context, userID, tokenEpoch string, codes map[string]string) error {
 	owner := uuid.NewString()
+	// One activation at a time. Two overlapping ones each read the other's value
+	// as "already on", so neither undo would take a refused method back.
+	claim := fmt.Sprintf("mfa_emailsms_activating:%s", userID)
+	claimed, err := h.redis.SetNX(ctx, claim, owner, time.Minute).Result()
+	if err != nil {
+		return fmt.Errorf("claim the email/SMS activation: %w", err)
+	}
+	if !claimed {
+		return errActivationInProgress
+	}
+	defer func() {
+		undoCtx, cancel := cleanupContext(ctx)
+		defer cancel()
+		if err := releaseOwnedScript.Run(undoCtx, h.redis, []string{claim}, owner).Err(); err != nil {
+			h.log.Error("Failed to release the email/SMS activation claim", "error", err)
+		}
+	}()
 	verified := make([]string, 0, len(codes))
 	var added []string
 	for method := range codes {

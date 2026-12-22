@@ -403,3 +403,32 @@ func TestEmailMFANeedsAnInlineFactorWhenActivated(t *testing.T) {
 	require.Empty(t, mfaMethodsOf(t, ts, user.ID))
 	require.Zero(t, ts.Redis.Exists(t.Context(), "mfa_emailsms_enabled:"+user.ID+":email").Val(), "the refused method is taken back")
 }
+
+// The same code submitted twice at once: each submit read the other's value as
+// "already on", so neither took the refused method back.
+func TestOverlappingRefusedEmailActivationsLeaveNothingOn(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "fenceemailtwice")
+	key := "mfa_emailsms_enabled:" + user.ID + ":email"
+	require.NoError(t, ts.Redis.Set(t.Context(), "mfa_emailsms_setup:"+user.ID+":email", "123456", time.Minute).Err())
+	submit := func() int {
+		return ts.DoRequest(http.MethodPost, urlEmailSmsVerify, map[string]any{"codes": map[string]string{"email": "123456"}},
+			testhelpers.AuthHeaders(user.AccessToken)).Code
+	}
+	overlap := 0
+	written := false
+	ts.Redis.AddHook(redisCmdHook(func(cmd redis.Cmder) {
+		if written && overlap == 0 { // the first submit has written its key
+			overlap = -1
+			overlap = submit()
+		}
+		if a := cmd.Args(); len(a) > 1 && cmd.Name() == "set" && a[1] == key {
+			written = true
+		}
+	}))
+
+	require.Equal(t, http.StatusConflict, submit())
+	require.Equal(t, http.StatusConflict, overlap)
+	require.Empty(t, mfaMethodsOf(t, ts, user.ID))
+	require.Zero(t, ts.Redis.Exists(t.Context(), key).Val(), "the refused method is taken back")
+}

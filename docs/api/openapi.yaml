@@ -13463,7 +13463,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: The account has no authenticator app or security key left. Email and SMS only join one of those, so enable one first; no method was turned on
+          description: The account has no authenticator app or security key left. Email and SMS only join one of those, so enable one first; no method was turned on. Also returned while another submit of the code is still running; retry
           content:
             application/json:
               schema:

@@ -2825,7 +2825,8 @@ func (h *Handler) checkPreMFASessionLock(c *gin.Context, token models.RefreshTok
 }
 
 // preMFASessionLock is checkPreMFASessionLock; with challenge false a session
-// that owes the upgrade is refused with a plain 401 and no challenge.
+// that owes the upgrade is refused with a plain 401 and no challenge, and its
+// bypass stays: grace recovery must not spend what the live session earned.
 func (h *Handler) preMFASessionLock(c *gin.Context, token models.RefreshToken, challenge bool) (sql.NullTime, bool) {
 	if h.mfaChecker == nil {
 		return sql.NullTime{}, false
@@ -2849,6 +2850,14 @@ func (h *Handler) preMFASessionLock(c *gin.Context, token models.RefreshToken, c
 	if len(loginMethods) == 0 {
 		return mfaEnabledAt, false
 	}
+	if !challenge {
+		h.log.Info("Grace recovery refused: session predates MFA",
+			"request_id", c.GetString(middleware.RequestIDContextKey),
+			"user_id", token.UserID,
+			"failure_class", "pre_mfa_session")
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidRefreshToken})
+		return mfaEnabledAt, true
+	}
 	bypassKey := MFAUpgradeBypassKey(token.UserID, token.ID)
 	bypass, err := h.redis.GetDel(ctx, bypassKey).Result()
 	if err != nil && !errors.Is(err, redis.Nil) {
@@ -2857,15 +2866,6 @@ func (h *Handler) preMFASessionLock(c *gin.Context, token models.RefreshToken, c
 	if bypass == MFAUpgradeBypassValue(mfaEnabledAt.Time) {
 		h.log.Info("Pre-MFA session bypass consumed", "user_id", token.UserID)
 		return mfaEnabledAt, false
-	}
-
-	if !challenge {
-		h.log.Info("Grace recovery refused: session predates MFA",
-			"request_id", c.GetString(middleware.RequestIDContextKey),
-			"user_id", token.UserID,
-			"failure_class", "pre_mfa_session")
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidRefreshToken})
-		return mfaEnabledAt, true
 	}
 
 	challengeToken, jti, mfaErr := h.mfaChecker.GenerateUpgradeChallenge(ctx, token.UserID, token.ID)
