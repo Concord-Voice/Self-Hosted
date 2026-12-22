@@ -948,6 +948,26 @@ func TestEvaluateAfterburnerCycles_PoolReadErrorIsReturned(t *testing.T) {
 	assert.Zero(t, updated)
 }
 
+func TestEvaluateSingleAfterburnerCycle_SkipsMissingOrInactivePool(t *testing.T) {
+	env, _ := newServerBillingEnv(t)
+	ownerID := dbtest.CreateUser(t, env.DB)
+	srvID := createServerAndMember(t, env, ownerID, false)
+	poolID := uuid.New()
+	_, err := env.DB.Exec(`
+		INSERT INTO afterburner_pools (id, server_id, target_tier, target_net_cents, min_pledge_net_cents, state, current_cycle_start, current_cycle_end)
+		VALUES ($1, $2, 'mach2', 749, 250, 'dissolved', NOW() - INTERVAL '31 days', NOW() - INTERVAL '7 hours')
+	`, poolID, srvID)
+	require.NoError(t, err)
+
+	for name, id := range map[string]uuid.UUID{"missing": uuid.New(), "inactive": poolID} {
+		t.Run(name, func(t *testing.T) {
+			updated, err := env.Svc.evaluateSingleAfterburnerCycle(t.Context(), id)
+			require.NoError(t, err)
+			assert.False(t, updated)
+		})
+	}
+}
+
 type failingServerChanger struct{}
 
 func (failingServerChanger) OnServerTierChange(context.Context, uuid.UUID, string, string) error {
