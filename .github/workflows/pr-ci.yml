@@ -277,8 +277,8 @@ jobs:
     name: golangci-lint
     needs: [ioc, detect-changes]
     if: ${{ !inputs.enforcement-only && needs.detect-changes.outputs.go-lint == 'true' }}
-    # Two recent 4-vCPU jobs hit the ten-minute limit while loading packages.
-    # Keep the whole-module lint and leave time for tool installation.
+    # The job limit leaves room for tool installation on top of the 15m lint
+    # timeout below.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -325,6 +325,16 @@ jobs:
 
       - name: Lint (whole module)
         working-directory: services/control-plane
+        # Loading packages, not linting, is most of this job: golangci-lint
+        # reads type data from `go list -export -test`, which compiles about
+        # 500 test variants of the module, and a change to a shared package
+        # recompiles most of them even with a warm cache. That object code is
+        # never run, so build it without optimization, inlining or DWARF
+        # (cold load 632s -> 239s on 4 vCPU). Keep GOFLAGS identical to
+        # build.yml's golangci-lint-cache job: the flags are part of the Go
+        # build cache key, so a mismatch makes the restored cache useless.
+        env:
+          GOFLAGS: "'-gcflags=all=-N -l -dwarf=false'"
         run: golangci-lint run --timeout=15m ./...
 
   # Trivy CVE scan of the built service images (container-image-scan.yml).
