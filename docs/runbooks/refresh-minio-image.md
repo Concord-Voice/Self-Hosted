@@ -169,7 +169,8 @@ authenticate package bytes; this does not claim protection from compromise of
 Docker's legitimate signing key.
 
 All three MinIO jobs use Ubuntu 24.04 (native arm64 uses `ubuntu-24.04-arm`) and
-install this reviewed package set with automatic recommends disabled:
+install this reviewed package set with automatic recommends disabled and downgrades
+allowed, because the runner image can ship newer packages than these pins:
 
 | Package | Exact Noble version |
 | --- | --- |
