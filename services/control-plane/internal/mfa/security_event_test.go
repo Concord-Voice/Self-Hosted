@@ -666,6 +666,11 @@ func TestTOTPDisableEmitsFactorDisabledOnlyAfterDelete(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, failureResponse.Code)
 	require.Empty(t, failureRecorder.events, "a failed TOTP delete must not emit factor_disabled")
 
+	// The fake still reports a factor after the delete, so the paired check runs.
+	pairedResponse, pairedRecorder, _ := run(t, &mfaEventDB{failPairedRead: true}, code)
+	require.Equal(t, http.StatusInternalServerError, pairedResponse.Code)
+	require.Empty(t, pairedRecorder.events, "a removal whose paired check failed must not emit factor_disabled")
+
 	successResponse, successRecorder, _ := run(t, &mfaEventDB{}, code)
 	require.Equal(t, http.StatusOK, successResponse.Code)
 	require.Equal(t, []securityevent.Event{{
@@ -863,6 +868,8 @@ type mfaEventDB struct {
 	// backup_codes_used, as Postgres array literals; empty means no codes.
 	backupHashes string
 	backupUsed   string
+	// failPairedRead fails the paired sign-in read after a factor removal.
+	failPairedRead bool
 	// deleteMatchesNothing makes every DELETE report zero rows.
 	deleteMatchesNothing bool
 	// statements logs every statement as "<conn> <sql>", plus "<conn> BEGIN"
@@ -1024,6 +1031,9 @@ func (c mfaEventConn) QueryContext(_ context.Context, query string, args []drive
 	case strings.Contains(query, "enabled AND confirmed"):
 		return &mfaEventRows{values: []driver.Value{true}}, nil
 	case strings.Contains(query, "SELECT email_phone_hardened, COALESCE(recovery_only_methods"):
+		if c.state.failPairedRead {
+			return nil, errors.New("raw-error-fixture: forced paired sign-in read failure")
+		}
 		return &mfaEventRows{values: []driver.Value{false, []byte("{}")}}, nil
 	case strings.Contains(query, "SELECT email_phone_hardened, email_phone_revision"):
 		return &mfaEventRows{values: []driver.Value{false, int64(0)}}, nil
