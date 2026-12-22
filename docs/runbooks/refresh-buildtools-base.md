@@ -1,6 +1,6 @@
 # Buildtools Base Image Refresh Runbook
 
-> **Status:** Active | **Owner:** Mark Rogers | **Last updated:** 2026-10-16
+> **Status:** Active | **Owner:** Mark Rogers | **Last updated:** 2026-12-22
 > **Related issue:** internal development reference omitted
 > **Related rules:** `.claude/rules/electron.md` (supply-chain hardening, custom base images), `.claude/rules/media-plane.md` (custom base image discipline)
 
@@ -167,6 +167,7 @@ If any step fails, the workflow exits non-zero. Common failure modes:
 | Failure | Likely cause | Fix |
 | --- | --- | --- |
 | Docker CE installation fails (step 2) | Apt repository, package or daemon startup failure | Stop publication and inspect the failed step; do not bypass the install or guard. |
+| Docker CE installation fails in `smoke-arm64`, after the push | The arm64 runner ships newer Docker packages than the pinned versions | The image is published but has no native arm64 smoke. Before you pin it, run the arm64 platform image under QEMU emulation and record the result in the PR and in §11. Do not dispatch again to get a green run: that publishes a second image under the same date tag. |
 | Docker server guard refuses (step 3 or native arm64 guard) | Old, unavailable or invalid daemon response | Stop publication; restore a compliant runner through its approved maintenance path. Do not bypass the guard or substitute the client/remote BuildKit version. |
 | GHCR auth fails (step 5) | `GITHUB_TOKEN` scope issue | Verify `permissions: packages: write` is set on the publish job |
 | Build push hangs >25 min | GHA runner network slow | Re-dispatch; the timeout-minutes is 30 |
@@ -347,6 +348,8 @@ Append one row per published image. The most recent entry is the canonical curre
 | 2026-09-04 | internal development reference omitted | `24-alpine-2026-09-04` | `sha256:f94d703b688d942e89e6225977c0110560a9f2b5095377d209aca10e4cf5df2a` | `sha256:e67514e5d0f6c46656005e1b693b2ec9d52e80b641307de684d4a015ba7a4eaf` | internal development reference omitted (consumer-bump) |
 | 2026-10-07 | internal development reference omitted | `26-alpine-2026-10-07` | `sha256:163883defd34c5afeaad2eca717d6198793ab74f4de2e1e40785dadebade1e26` | `sha256:0b36e8c136b94cd4fcf02188228e76c31ad5872eef3fec8cbd2eee500cfd9e80` | internal development reference omitted (consumer-bump) |
 | 2026-10-29 | internal development reference omitted | `26-alpine-2026-10-29` | `sha256:5ef22fe3c3cc81b7df6163ac6bd5a149424b230e7225c59186702a1ce9867b4a` | `sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94` | internal development reference omitted (consumer-bump) |
+| 2026-11-05 | [Publish run 41968823688](https://github.com/Concord-Voice/Self-Hosted/actions/runs/41968823688) | `26-alpine-2026-11-05` | `sha256:54746c0f50d9d2590e6f1511bfd948731c1838bbb2db08bdf74ef3abfff4253b` | `sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94` at publish; runtime later moved to `sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5` | internal development reference omitted (consumer-bump) |
+| 2026-12-22 | CVE-2026-143945 in Node.js 26. [Publish run 50964165880](https://github.com/Concord-Voice/Self-Hosted/actions/runs/50964165880): publish and the amd64 smoke passed; the arm64 smoke job stopped in its Docker install, before it pulled the image, because the runner ships a newer `containerd.io` than the pinned version. The arm64 toolchain was checked by running that platform image under QEMU user emulation instead | `26-alpine-2026-12-22` | `sha256:e86013e7ee2dfa9f99f0fb7165138de5a4cbf6f9a71f2c9f1e5c16aebc84a809` | `sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33` | [#767](https://github.com/Concord-Voice/Self-Hosted/pull/767) |
 
 (Append one row per future refresh.)
 
