@@ -5,18 +5,16 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,7 +22,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/tlspin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/outbox"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
@@ -32,92 +29,26 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
-// renewalAuthority is a fake account authority on tlspin.ServerConfig. Its
-// certificate and its GET /v1/signer answer can be switched while it runs.
-// It signals each signer read it answers, and answers each POST
-// /v1/transactions 503 and counts it, so a row it is sent stays pending. No
-// operation signs in this slice, so the rows it is sent carry no cp_authz to
-// read.
+// renewalAuthority is the fake signer node of authoritytest, which can switch
+// its certificate and its GET /v1/signer answer while it runs. It also
+// answers each POST /v1/transactions 503 and counts it, so a row it is sent
+// stays pending. No operation signs in this slice, so the rows it is sent
+// carry no cp_authz to read.
 type renewalAuthority struct {
-	srv   *httptest.Server
-	reads chan struct{}
-
-	mu     sync.Mutex
-	cert   tls.Certificate
-	signer []byte
-	posts  int
+	*authoritytest.SignerServer
+	posts atomic.Int64
 }
 
-func newRenewalAuthority(t *testing.T, key *ecdsa.PrivateKey) *renewalAuthority {
+func newRenewalAuthority(t *testing.T, r *authoritytest.Realm) *renewalAuthority {
 	t.Helper()
-	a := &renewalAuthority{reads: make(chan struct{}, 64)}
-	a.cert = mintServerCert(t, key)
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/signer", func(w http.ResponseWriter, _ *http.Request) {
-		a.mu.Lock()
-		body := a.signer
-		a.mu.Unlock()
-		select {
-		case a.reads <- struct{}{}:
-		default:
-		}
-		_, _ = w.Write(body)
+	a := &renewalAuthority{}
+	a.SignerServer = authoritytest.NewSignerServer(t, r, map[string]http.HandlerFunc{
+		"POST /v1/transactions": func(w http.ResponseWriter, _ *http.Request) {
+			a.posts.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		},
 	})
-	mux.HandleFunc("POST /v1/transactions", func(w http.ResponseWriter, _ *http.Request) {
-		a.mu.Lock()
-		a.posts++
-		a.mu.Unlock()
-		w.WriteHeader(http.StatusServiceUnavailable)
-	})
-	a.srv = httptest.NewUnstartedServer(mux)
-	a.srv.TLS = tlspin.ServerConfig(a.cert)
-	// The client names the server, so GetCertificate picks the key.
-	a.srv.TLS.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		c := a.cert
-		return &c, nil
-	}
-	a.srv.StartTLS()
-	t.Cleanup(a.srv.Close)
 	return a
-}
-
-func mintServerCert(t *testing.T, key *ecdsa.PrivateKey) tls.Certificate {
-	t.Helper()
-	cert, err := tlspin.Mint(key, x509.ExtKeyUsageServerAuth)
-	require.NoError(t, err)
-	return cert
-}
-
-// runs makes the authority report sd as the delegation it has installed.
-func (a *renewalAuthority) runs(t *testing.T, r *authoritytest.Realm, sd authoritytest.SignedDelegation) {
-	t.Helper()
-	body := ac.Signer{RealmID: r.ID, ProductRootGen: sd.D.ProductRootGen, DelegationSerial: sd.D.Serial,
-		Reconciled: 1, PopulationDigest: make([]byte, 48), Role: "leader", RSKDigest: ac.KeyDigest(r.RSK.PublicKey()),
-		DiskReady: 1, ArchiveOK: 1, ClockSynced: 1, SubmitLayouts: []string{"layout"},
-		Trust: ac.TrustEnvelope{Items: [][]byte{sd.Signed}}.Encode()}.Encode()
-	require.NotNil(t, body, "the fake signer encodes")
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.signer = body
-}
-
-// presents restarts the authority on key: it presents that certificate from
-// now on and drops every open connection, as a restart does.
-func (a *renewalAuthority) presents(t *testing.T, key *ecdsa.PrivateKey) {
-	t.Helper()
-	cert := mintServerCert(t, key)
-	a.mu.Lock()
-	a.cert = cert
-	a.mu.Unlock()
-	a.srv.CloseClientConnections()
-}
-
-func (a *renewalAuthority) postCount() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.posts
 }
 
 // realmDir is a realm's files as renew lays them out: the anchors and the
@@ -185,11 +116,10 @@ type renewal struct {
 func newRenewal(t *testing.T, db *sql.DB) *renewal {
 	t.Helper()
 	r := newRealm(t)
-	rw := &renewal{t: t, r: r, n: r.Current, dir: newRealmDir(t, r), auth: newRenewalAuthority(t, r.TLSKey),
+	rw := &renewal{t: t, r: r, n: r.Current, dir: newRealmDir(t, r), auth: newRenewalAuthority(t, r),
 		events: &recorder{}}
-	rw.auth.runs(t, r, r.Current)
 	env := map[string]string{
-		authorityclient.EnvURLs:           rw.auth.srv.URL,
+		authorityclient.EnvURLs:           rw.auth.URL,
 		authorityclient.EnvAnchorsPath:    filepath.Join(rw.dir.public, "anchors"),
 		authorityclient.EnvTrustPath:      filepath.Join(rw.dir.public, "trust"),
 		authorityclient.EnvCredentialsDir: rw.dir.cp,
@@ -234,15 +164,10 @@ func newP384(t *testing.T) *ecdsa.PrivateKey {
 // this poll.
 func (rw *renewal) poll() {
 	rw.t.Helper()
-	for len(rw.auth.reads) > 0 {
-		<-rw.auth.reads
-	}
+	before := rw.auth.Reads()
 	rw.live.Nudge()
-	select {
-	case <-rw.auth.reads:
-	case <-time.After(20 * time.Second):
-		rw.t.Fatal("the nudged poll never read the signer")
-	}
+	require.Eventually(rw.t, func() bool { return rw.auth.Reads() > before }, 20*time.Second, 10*time.Millisecond,
+		"the nudged poll never read the signer")
 }
 
 // count is how many log lines have msg and every field in want.
@@ -271,13 +196,20 @@ func (rw *renewal) logged(msg string, want map[string]any) {
 		"no %q line with %v", msg, want)
 }
 
-// signsWith asserts that signing is open now, under k as its CAK.
+// signsWith asserts that signing is open, under k as its CAK. A poll may
+// change the view between Signing and the key step, which then refuses, so
+// the pair is read again until both answer.
 func (rw *renewal) signsWith(k *ecdsa.PrivateKey) {
 	rw.t.Helper()
-	cfg, err := rw.live.Signing(time.Now())
-	require.NoError(rw.t, err)
-	got, ok := cfg.SigningCAK()
-	require.True(rw.t, ok)
+	var got []byte
+	require.Eventually(rw.t, func() bool {
+		cfg, err := rw.live.Signing(time.Now())
+		if err != nil {
+			return false
+		}
+		got, err = cfg.SigningCAK()
+		return err == nil
+	}, 15*time.Second, 20*time.Millisecond, "signing never opened")
 	assert.Equal(rw.t, authoritytest.Point(k), got)
 }
 
@@ -317,7 +249,7 @@ func TestRenewalSwitchesTheCAKWhenTheAuthorityReportsIt(t *testing.T) {
 	rw.signsWith(rw.r.CAK)
 
 	// 2. The authority restarts on N+1, and the next poll switches.
-	rw.auth.runs(t, rw.r, next)
+	rw.auth.Runs(t, next)
 	rw.poll()
 	rw.logged("account authority delegation adopted", map[string]any{"gen": float64(0), "serial": float64(2)})
 	rw.signsWith(cak)
@@ -333,8 +265,8 @@ func TestRotateTLSRepins(t *testing.T) {
 	next, cak, tlsNext := rw.renew()
 	rw.dir.swapTrust(t, rw.n, next)
 	rw.dir.swapKey(t, "cak", cak)
-	rw.auth.presents(t, tlsNext)
-	rw.auth.runs(t, rw.r, next)
+	rw.auth.Presents(t, tlsNext)
+	rw.auth.Runs(t, next)
 
 	// The poll's first signer read fails its certificate check and never
 	// reaches the handler, so the read poll waits for is the second one.
@@ -375,7 +307,7 @@ func TestMidSwapRaisesNoEvent(t *testing.T) {
 
 	// Control: the CAK read again is the one N+1 signs with once the
 	// authority runs it.
-	rw.auth.runs(t, rw.r, next)
+	rw.auth.Runs(t, next)
 	rw.poll()
 	rw.logged("account authority delegation adopted", map[string]any{"gen": float64(0), "serial": float64(2)})
 	rw.signsWith(cak)
@@ -410,7 +342,7 @@ func TestRefusedDelegationStopsSigningWhenReported(t *testing.T) {
 	rw.signsWith(rw.r.CAK) // the authority still runs N, which it still accepts
 	rw.poll()              // the same file again: reported once per cause
 
-	rw.auth.runs(t, rw.r, next)
+	rw.auth.Runs(t, next)
 	rw.poll()
 	rw.logged("account authority signing fenced", map[string]any{"fence": "refused"})
 	_, err := rw.live.Signing(time.Now())
@@ -425,7 +357,7 @@ func TestRefusedDelegationStopsSigningWhenReported(t *testing.T) {
 	// The worker is not stopped: it still sends a stored row, which stays
 	// pending on the authority's 503.
 	key := storeRow(t, db)
-	require.Eventually(t, func() bool { return rw.auth.postCount() > 0 }, 20*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool { return rw.auth.posts.Load() > 0 }, 20*time.Second, 20*time.Millisecond)
 	var state string
 	require.NoError(t, db.QueryRowContext(t.Context(),
 		`SELECT state FROM authority_outbox WHERE account_id = $1 AND request_id = $2`,

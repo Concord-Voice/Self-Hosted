@@ -94,8 +94,8 @@ func (h *harness) open(want []byte) {
 	h.t.Helper()
 	cfg, err := h.l.Signing(h.asserted())
 	require.NoError(h.t, err, "signing is open")
-	got, ok := cfg.SigningCAK()
-	require.True(h.t, ok)
+	got, err := cfg.SigningCAK()
+	require.NoError(h.t, err)
 	assert.Equal(h.t, want, got, "the CAK signed with")
 }
 
@@ -114,6 +114,14 @@ func (h *harness) fenced(want FenceReason) {
 func TestSigningRule(t *testing.T) {
 	f := newFixture(t)
 	capN, capN1 := authoritytest.Point(f.r.CAK), authoritytest.Point(f.cak1)
+	cak2 := newKey(t)
+	capN2 := authoritytest.Point(cak2)
+	n2 := f.r.NextDelegation(t, func(d *ac.Delegation) { d.CAKPublicKeys = [][]byte{capN2} })
+	adopted := func(t *testing.T, tr transition, sd authoritytest.SignedDelegation) {
+		t.Helper()
+		require.NotNil(t, tr.adopted, "the switch is reported as an adoption")
+		assert.Equal(t, refOf(sd.D), *tr.adopted)
+	}
 	for name, row := range map[string]func(t *testing.T, h *harness){
 		"boot": func(_ *testing.T, h *harness) {
 			h.apply(nil, nil)
@@ -132,10 +140,37 @@ func TestSigningRule(t *testing.T) {
 			h.apply(f.acceptedRead(h.t, f.n1, capN1), f.seen(f.n))
 			h.open(capN)
 		},
-		"switched": func(_ *testing.T, h *harness) {
+		"switched": func(t *testing.T, h *harness) {
 			h.apply(f.acceptedRead(h.t, f.n1, capN1), f.seen(f.n))
 			h.open(capN)
-			h.apply(nil, f.seen(f.n1))
+			// Mutation: report adopted only when signing opens from a fence.
+			adopted(t, h.apply(nil, f.seen(f.n1)), f.n1)
+			h.open(capN1)
+		},
+		"on N+1, N+2 read": func(t *testing.T, h *harness) {
+			// The delegation signed under is kept, not the older one.
+			h.apply(f.acceptedRead(h.t, f.n1, capN1), f.seen(f.n1))
+			h.open(capN1)
+			// Mutation: admit keeps accepted[0].
+			h.apply(f.acceptedRead(h.t, n2, capN2), f.seen(f.n1))
+			h.open(capN1)
+			adopted(t, h.apply(nil, f.seen(n2)), n2)
+			h.open(capN2)
+		},
+		"on N, N+1 then N+2 read": func(_ *testing.T, h *harness) {
+			// Mutation: admit keeps the newest accepted, not the match.
+			h.apply(nil, f.seen(f.n))
+			h.apply(f.acceptedRead(h.t, f.n1, capN1), f.seen(f.n))
+			h.apply(f.acceptedRead(h.t, n2, capN2), f.seen(f.n))
+			h.open(capN)
+		},
+		"N+2 read as the authority moves to N+1": func(t *testing.T, h *harness) {
+			// One apply both moves the observation and admits N+2: admit
+			// keeps the delegation the new observation names.
+			h.apply(f.acceptedRead(h.t, f.n1, capN1), f.seen(f.n))
+			h.open(capN)
+			// Mutation: skip the view before admit.
+			adopted(t, h.apply(f.acceptedRead(h.t, n2, capN2), f.seen(f.n1)), f.n1)
 			h.open(capN1)
 		},
 		"refused": func(_ *testing.T, h *harness) {
@@ -248,19 +283,20 @@ func TestSigningRule(t *testing.T) {
 
 func TestSigningIssuesOnlyFromLive(t *testing.T) {
 	f := newFixture(t)
-	_, ok := f.cfgN.SigningCAK()
-	assert.False(t, ok, "a LoadConfig result does not sign")
-	_, ok = f.acceptedRead(t, f.n1, authoritytest.Point(f.cak1)).candidate.SigningCAK()
-	assert.False(t, ok, "a trust read's candidate does not sign")
-	_, ok = (*Config)(nil).SigningCAK()
-	assert.False(t, ok)
+	_, err := f.cfgN.SigningCAK()
+	assert.ErrorIs(t, err, errNotIssued, "a LoadConfig result does not sign")
+	_, err = f.acceptedRead(t, f.n1, authoritytest.Point(f.cak1)).candidate.SigningCAK()
+	assert.ErrorIs(t, err, errNotIssued, "a trust read's candidate does not sign")
+	_, err = (*Config)(nil).SigningCAK()
+	assert.ErrorIs(t, err, errNotIssued)
+	assert.NotErrorIs(t, err, ErrSigningFenced, "a Config Signing did not issue is not fenced")
 
 	h := f.harness(t, f.cfgN)
 	h.apply(nil, f.seen(f.n))
 	cfg, err := h.l.Signing(h.now)
 	require.NoError(t, err)
-	got, ok := cfg.SigningCAK()
-	require.True(t, ok, "Signing's result signs")
+	got, err := cfg.SigningCAK()
+	require.NoError(t, err, "Signing's result signs")
 	assert.Equal(t, authoritytest.Point(f.r.CAK), got)
 	assert.Nil(t, cfg.tlsKey, "an issued Config holds no TLS key")
 	got[1] ^= 0xff
@@ -269,8 +305,8 @@ func TestSigningIssuesOnlyFromLive(t *testing.T) {
 
 	// A kept Config stops signing once its window passes.
 	h.now = time.UnixMilli(int64(f.n.D.NotAfterMs)) // #nosec G115 -- a fixture's millisecond time
-	_, ok = cfg.SigningCAK()
-	assert.False(t, ok, "an issued Config past not_after does not sign")
+	_, err = cfg.SigningCAK()
+	assert.ErrorIs(t, err, errNotIssued, "an issued Config past not_after does not sign")
 }
 
 // An issued Config and a trust read's candidate are not loaded, so NewLive
@@ -305,14 +341,17 @@ func TestSigningCAKFollowsTheLive(t *testing.T) {
 		h.apply(nil, f.seen(f.n))
 		cfg, err := h.l.Signing(h.now)
 		require.NoError(t, err)
-		got, ok := cfg.SigningCAK()
-		require.True(t, ok, "control: the key step signs while the fence is open")
+		got, err := cfg.SigningCAK()
+		require.NoError(t, err, "control: the key step signs while the fence is open")
 		assert.Equal(t, capN, got)
 		// Mutation: skip the reload.
 		h.apply(nil, f.seen(f.n1))
 		h.fenced(FenceAhead)
-		got, ok = cfg.SigningCAK()
-		assert.False(t, ok, "the fence closed between Signing and the key step")
+		got, err = cfg.SigningCAK()
+		require.ErrorIs(t, err, ErrSigningFenced, "the fence closed between Signing and the key step")
+		var fe *FencedError
+		require.ErrorAs(t, err, &fe)
+		assert.Equal(t, FenceAhead, fe.Reason)
 		assert.Nil(t, got)
 	})
 	t.Run("signing moves to another delegation", func(t *testing.T) {
@@ -322,8 +361,9 @@ func TestSigningCAKFollowsTheLive(t *testing.T) {
 		require.NoError(t, err)
 		h.apply(nil, f.seen(f.n1))
 		h.open(capN1)
-		_, ok := cfg.SigningCAK()
-		assert.False(t, ok, "the Config was issued under N, and signing is open under N+1")
+		_, err = cfg.SigningCAK()
+		require.ErrorIs(t, err, ErrSigningFenced, "the Config was issued under N, and signing is open under N+1")
+		assert.ErrorIs(t, err, errMoved)
 	})
 }
 

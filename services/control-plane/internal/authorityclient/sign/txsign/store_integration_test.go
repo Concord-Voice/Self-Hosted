@@ -138,14 +138,14 @@ func TestTxSignNudgesOnKeyChangeInTheTransaction(t *testing.T) {
 	req := userReqOn(t, db, c, ac.OpSuspend)
 	other, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	require.NoError(t, err)
-	writeKey(t, c.creds, "cak", other)
-	before := c.auth.reads.Load()
+	authoritytest.WriteKey(t, c.creds, "cak", other)
+	before := c.auth.Reads()
 
 	_, err = inTx(t, db, req)
 	require.ErrorIs(t, err, cak.ErrKeyChanged)
 	assert.Equal(t, 1, *runs)
 	assert.Zero(t, countRows(t, db))
-	require.Eventually(t, func() bool { return c.auth.reads.Load() > before }, 15*time.Second, 50*time.Millisecond,
+	require.Eventually(t, func() bool { return c.auth.Reads() > before }, 15*time.Second, 50*time.Millisecond,
 		"the nudge ran a poll before the interval")
 }
 

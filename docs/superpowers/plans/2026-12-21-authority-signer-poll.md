@@ -135,9 +135,9 @@ If (2) does not hold, `CloseRetired` still bounds the leak. Record what you foun
   - `var ErrSigningFenced` and `type FencedError struct{ Reason FenceReason }`, which wraps it
   - `func NewLive(cfg *Config) (*Live, error)`, which refuses a `Config` that `LoadConfig` did not return
   - `func (l *Live) Signing(assertedAt time.Time) (*Config, error)`
-  - `func (l *Live) AuthorityPoints() [][]byte`
+  - `func (l *Live) AuthorityPoints() [][]byte` *(removed in review: tests read the snapshot)*
   - `func (l *Live) Nudge()`
-  - `func (c *Config) SigningCAK() ([]byte, bool)`, true only for a `Config` with `issued` set whose `notAfter` is still ahead
+  - `func (c *Config) SigningCAK() ([]byte, bool)`, true only for a `Config` with `issued` set whose `notAfter` is still ahead *(changed in review to `([]byte, error)`: a fence that closed or moved since the issue wraps `ErrSigningFenced`)*
   - unexported `func (l *Live) apply(r *trustRead, o *Observation) transition`, the only writer of the snapshot
 
 - [ ] **Step 1: Write the failing test.** `TestSigningRule` is a table driven through `apply`, with a fake clock. Each row asserts `Signing`'s fence reason, or the CAK point it returns.
@@ -217,14 +217,14 @@ If (2) does not hold, `CloseRetired` still bounds the leak. Record what you foun
 
 - [ ] **Step 1: Write the failing tests.**
   - `TestForConfigRefusesALoadedConfig`: `ErrNotIssued`.
-  - `TestForConfigRefusesAnExpiredIssue`: issue a `Config`, advance the clock past `not_after`, and get `ErrNotIssued`.
+  - `TestForConfigRefusesAnExpiredIssue`: issue a `Config`, advance the clock past `not_after`, and get `ErrNotIssued`. *(Removed in review: it waited on the real clock; `TestSigningIssuesOnlyFromLive` covers the expiry on a fake one.)*
   - `TestCacheHoldsTwoKeys`: three issued `Config`s with distinct CAKs leave the first evicted, so the disk read counter goes up when it is asked for again.
   - Keep the `ErrKeyChanged` test, moved to issued `Config`s.
 - [ ] **Step 2: Run them and see them fail.** `go test -race ./internal/authorityclient/sign/... -count=1`
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run them and see them pass,** together with `TestExportedFunctionsAreTheEntryPoints` and `TestOnlyTheTreeImportsTheCAK`.
 - [ ] **Step 5: Mutations.**
-  - Use `CAKPublicKey` in place of `SigningCAK`: `TestForConfigRefusesALoadedConfig` goes red.
+  - Use `CAKPublicKey` in place of `SigningCAK`: `TestForConfigRefusesALoadedConfig` goes red. *(`CAKPublicKey` was removed in review.)*
   - Drop the eviction: `TestCacheHoldsTwoKeys` goes red.
 
   Revert each.

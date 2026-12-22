@@ -33,9 +33,10 @@ var (
 	ErrNoConfig = errors.New("cak: the authority client is not configured")
 	// ErrNotIssued is a configuration that authorityclient.Live.Signing did
 	// not return, such as a LoadConfig result or one built field by field,
-	// one whose delegation's not_after_ms has passed, or one whose Live no
-	// longer signs under its delegation.
-	ErrNotIssued = errors.New("cak: the configuration was not issued by Live.Signing, or no longer signs")
+	// or one whose delegation's not_after_ms has passed. One whose Live no
+	// longer signs under its delegation is refused with an error that wraps
+	// authorityclient.ErrSigningFenced instead.
+	ErrNotIssued = errors.New("cak: the configuration was not issued by Live.Signing, or its window has passed")
 	// ErrKeyChanged is a CAK on disk other than the one whose point
 	// Live.Signing issued the configuration with.
 	ErrKeyChanged = errors.New("cak: the key on disk is not the CAK Live.Signing issued")
@@ -75,13 +76,18 @@ var cache = struct {
 // must be the one it names: the comparison is with
 // the public point Signing issued, never with cfg.Delegation, which any
 // holder of the Config can change. A key swapped on disk before it was
-// first read is refused.
+// first read is refused. A fence that closed, or moved to another
+// delegation, since Signing issued cfg is an error that wraps
+// authorityclient.ErrSigningFenced.
 func ForConfig(cfg *authorityclient.Config) (*Key, error) {
 	if cfg == nil {
 		return nil, ErrNoConfig
 	}
-	want, ok := cfg.SigningCAK()
-	if !ok {
+	want, err := cfg.SigningCAK()
+	if errors.Is(err, authorityclient.ErrSigningFenced) {
+		return nil, fmt.Errorf("cak: %w", err)
+	}
+	if err != nil {
 		return nil, ErrNotIssued
 	}
 	if k := cached(want); k != nil {

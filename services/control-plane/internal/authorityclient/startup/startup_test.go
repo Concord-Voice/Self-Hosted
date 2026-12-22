@@ -665,9 +665,14 @@ func TestStartWaitJoinsThePoll(t *testing.T) {
 		func(ctx context.Context) { <-ctx.Done(); <-release; pollDone = true },
 	)
 	cancel()
-	close(release)
 	done := make(chan struct{})
 	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("wait returned while the poll was still running")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):

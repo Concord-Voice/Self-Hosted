@@ -5,14 +5,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/x509"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,7 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/tlspin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/sign/internal/authz"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/sign/internal/cak"
@@ -61,7 +56,7 @@ type client struct {
 	r     *authoritytest.Realm
 	live  *authorityclient.Live
 	creds string
-	reads *atomic.Int64
+	auth  *authoritytest.SignerServer
 	poll  func()
 }
 
@@ -75,10 +70,10 @@ func newClient(t *testing.T) *client {
 	r := authoritytest.NewRealm(t, func(d *ac.Delegation) {
 		d.Scope = slices.DeleteFunc(d.Scope, func(s string) bool { return s == ac.OpEnrollExisting })
 	})
-	c := &client{r: r, creds: t.TempDir(), reads: new(atomic.Int64)}
+	c := &client{r: r, creds: t.TempDir(), auth: authoritytest.NewSignerServer(t, r, nil)}
 	require.NoError(t, os.Chmod(c.creds, 0o700)) // #nosec G302 -- a credentials directory is 0700
-	writeKey(t, c.creds, "cak", r.CAK)
-	writeKey(t, c.creds, "cp-tls-key", r.CPTLS)
+	authoritytest.WriteKey(t, c.creds, "cak", r.CAK)
+	authoritytest.WriteKey(t, c.creds, "cp-tls-key", r.CPTLS)
 	pub := t.TempDir()
 	public := func(name string, b []byte) string {
 		p := filepath.Join(pub, name)
@@ -88,7 +83,7 @@ func newClient(t *testing.T) *client {
 	trust := ac.TrustEnvelope{Items: [][]byte{r.Current.Signed}}.Encode()
 	require.NotNil(t, trust)
 	env := map[string]string{
-		authorityclient.EnvURLs:           fakeAuthority(t, r, c.reads),
+		authorityclient.EnvURLs:           c.auth.URL,
 		authorityclient.EnvAnchorsPath:    public("anchors", r.AnchorBytes),
 		authorityclient.EnvTrustPath:      public("trust", trust),
 		authorityclient.EnvCredentialsDir: c.creds,
@@ -118,27 +113,6 @@ func (c *client) open(t *testing.T) *client {
 	return c
 }
 
-// fakeAuthority answers GET /v1/signer as an authority that runs r's
-// current delegation, over r's authority TLS key, and returns its URL.
-func fakeAuthority(t *testing.T, r *authoritytest.Realm, reads *atomic.Int64) string {
-	t.Helper()
-	cert, err := tlspin.Mint(r.TLSKey, x509.ExtKeyUsageServerAuth)
-	require.NoError(t, err)
-	body := ac.Signer{RealmID: r.ID, ProductRootGen: r.Current.D.ProductRootGen, DelegationSerial: r.Current.D.Serial,
-		Reconciled: 1, PopulationDigest: make([]byte, 48), Role: "leader", RSKDigest: ac.KeyDigest(r.RSK.PublicKey()),
-		DiskReady: 1, ArchiveOK: 1, ClockSynced: 1, SubmitLayouts: []string{"layout"},
-		Trust: ac.TrustEnvelope{Items: [][]byte{r.Current.Signed}}.Encode()}.Encode()
-	require.NotNil(t, body, "the fake signer encodes")
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		reads.Add(1)
-		_, _ = w.Write(body)
-	}))
-	srv.TLS = tlspin.ServerConfig(cert)
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-	return srv.URL
-}
-
 // quietHooks logs each poll signal and asserts nothing.
 func quietHooks(t *testing.T) authorityclient.PollHooks {
 	return authorityclient.PollHooks{
@@ -151,20 +125,6 @@ func quietHooks(t *testing.T) authorityclient.PollHooks {
 		Expired:    func(gen, serial uint64) { t.Log("expired", gen, serial) },
 		Unreadable: func() { t.Log("trust unreadable") },
 	}
-}
-
-// writeKey stores k as dir/name, a 0400 PKCS#8 credential, replacing any
-// file already there.
-func writeKey(t *testing.T, dir, name string, k *ecdsa.PrivateKey) {
-	t.Helper()
-	der, err := x509.MarshalPKCS8PrivateKey(k)
-	require.NoError(t, err)
-	p := filepath.Join(dir, name)
-	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-		require.NoError(t, err)
-	}
-	require.NoError(t, os.WriteFile(p, der, 0o600))
-	require.NoError(t, os.Chmod(p, 0o400))
 }
 
 func intentFor(t *testing.T, realm, op string) []byte {
@@ -267,13 +227,13 @@ func TestRelayCancelSignNudgesOnACAKThatCannotBeRead(t *testing.T) {
 	c := newClient(t).open(t)
 	// #nosec G302 -- widened on purpose, so the credential rule refuses the key
 	require.NoError(t, os.Chmod(filepath.Join(c.creds, "cak"), 0o644))
-	before := c.reads.Load()
+	before := c.auth.Reads()
 
 	// Mutation: nudge only on ErrKeyChanged.
 	_, err := RelayCancelSign(c.live, relayFor(t, intentFor(t, c.r.ID, ac.OpCancelPending)), time.Now())
 	require.Error(t, err)
 	require.NotErrorIs(t, err, cak.ErrKeyChanged, "the key was not read")
-	require.Eventually(t, func() bool { return c.reads.Load() > before }, 15*time.Second, 50*time.Millisecond,
+	require.Eventually(t, func() bool { return c.auth.Reads() > before }, 15*time.Second, 50*time.Millisecond,
 		"the nudge ran a poll before the interval")
 }
 
@@ -283,14 +243,43 @@ func TestRelayCancelSignNudgesOnKeyChange(t *testing.T) {
 	c := newClient(t).open(t)
 	other, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	require.NoError(t, err)
-	writeKey(t, c.creds, "cak", other)
-	before := c.reads.Load()
+	authoritytest.WriteKey(t, c.creds, "cak", other)
+	before := c.auth.Reads()
 
 	// Mutation: drop the nudge.
 	_, err = RelayCancelSign(c.live, relayFor(t, intentFor(t, c.r.ID, ac.OpCancelPending)), time.Now())
 	require.ErrorIs(t, err, cak.ErrKeyChanged)
-	require.Eventually(t, func() bool { return c.reads.Load() > before }, 15*time.Second, 50*time.Millisecond,
+	require.Eventually(t, func() bool { return c.auth.Reads() > before }, 15*time.Second, 50*time.Millisecond,
 		"the nudge ran a poll before the interval")
+}
+
+// A fence that closes after Signing stops the relay at the key step with an
+// error that wraps ErrSigningFenced, and asks the poll for nothing: the poll
+// closed it.
+func TestRelayCancelSignReportsAFenceThatClosedBeforeTheKeyStep(t *testing.T) {
+	c := newClient(t).open(t)
+	var before int64
+	prev := keyFor
+	keyFor = func(cfg *authorityclient.Config) (authz.Signer, error) {
+		c.auth.Runs(t, c.r.NextDelegation(t)) // a delegation the client does not hold
+		c.live.Nudge()
+		require.Eventually(t, func() bool { _, err := c.live.Signing(time.Now()); return err != nil },
+			15*time.Second, 10*time.Millisecond, "the fence never closed")
+		before = c.auth.Reads()
+		return prev(cfg)
+	}
+	t.Cleanup(func() { keyFor = prev })
+
+	// Mutation: refuse a fenced Config with cak.ErrNotIssued.
+	_, err := RelayCancelSign(c.live, relayFor(t, intentFor(t, c.r.ID, ac.OpCancelPending)), time.Now())
+	require.ErrorIs(t, err, authorityclient.ErrSigningFenced)
+	var fe *authorityclient.FencedError
+	require.ErrorAs(t, err, &fe)
+	assert.Equal(t, authorityclient.FenceAhead, fe.Reason)
+	// Mutation: nudge on every key step error. A nudged poll would read the
+	// signer 5 s after the last one began; an unnudged one is 25 s away.
+	assert.Never(t, func() bool { return c.auth.Reads() > before }, 8*time.Second, 100*time.Millisecond,
+		"a fence asks for no poll")
 }
 
 func TestRelayCancelSignRefusesEveryOtherOp(t *testing.T) {

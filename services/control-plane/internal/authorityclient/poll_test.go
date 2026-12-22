@@ -613,6 +613,34 @@ func forkedRealm(t *testing.T) (r *authoritytest.Realm, n, a, b authoritytest.Si
 	return r, n, a, b
 }
 
+// After a halt the poll reads the signer and nothing else: an unhalted file
+// with a new TLS point is not read, so nothing is re-pinned and the halt
+// stands.
+func TestPollReadsNoTrustAfterAHalt(t *testing.T) {
+	r := newRealm(t, func(d *ac.Delegation) { d.CutoverAtMs = 2_000 })
+	rig := newPollRig(t, r)
+	n := r.Current
+	lower := r.NextDelegation(t, func(d *ac.Delegation) { d.CutoverAtMs = 1_000 })
+	rewrite(t, rig.path, n, lower)
+	rig.tick()
+	rig.fencedBy(FenceHalted)
+	before := pinned(rig.l)
+	succ := authoritytest.Point(newKey(t))
+	next := r.NextDelegation(t, func(d *ac.Delegation) {
+		d.CutoverAtMs = 3_000
+		d.AuthorityTLSKeys = append(d.AuthorityTLSKeys, succ)
+	})
+	rewrite(t, rig.path, n, next)
+	rig.takeCalls()
+
+	// Mutation: read the trust after a halt.
+	rig.tick()
+	assert.Equal(t, []string{"signer", "close"}, rig.takeCalls(), "no trust read, no CAK read, no re-pin")
+	assert.Empty(t, rig.src.repins)
+	assert.Equal(t, before, pinned(rig.l), "the points are unchanged")
+	rig.fencedBy(FenceHalted)
+}
+
 // Two reads that each hold a valid delegation at one (gen, serial), with
 // different contents, are a T4 fork: the trust halts.
 func TestPollHaltsOnAForkAcrossReads(t *testing.T) {

@@ -179,7 +179,7 @@ func TestRepinKeepsRegistrationSlot(t *testing.T) {
 	require.NoError(t, c.Repin([][]byte{point(t, a.key), point(t, other)}))
 
 	// Mutation: move the slots onto the generation.
-	short, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	short, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	_, _, err := c.Post(short, LaneRegistration, EndpointDeviceTransactions, []byte("r"))
 	require.ErrorIs(t, err, context.DeadlineExceeded)

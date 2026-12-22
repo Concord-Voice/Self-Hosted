@@ -54,8 +54,9 @@ var keyFor = func(cfg *authorityclient.Config) (authz.Signer, error) {
 // canceller form and any realm but the Config's, and returns the `submit`
 // bytes for /v1/transactions: the relayed intent and signatures with a
 // `cp-authz` (actor user, asserted at receivedAt) over the constant evidence,
-// signed with the CAK. A CAK on disk other than the Config's asks the poll to
-// run at once.
+// signed with the CAK. A CAK that cannot be read, or one on disk other than
+// the Config's, asks the poll to run at once. A fence that closes before the
+// key step also wraps authorityclient.ErrSigningFenced.
 func RelayCancelSign(live *authorityclient.Live, relayed []byte, receivedAt time.Time) ([]byte, error) {
 	if live == nil {
 		return nil, cak.ErrNoConfig
@@ -85,8 +86,11 @@ func RelayCancelSign(live *authorityclient.Live, relayed []byte, receivedAt time
 	k, err := keyFor(cfg)
 	if err != nil {
 		// A CAK that cannot be read, or another CAK on disk, asks the poll
-		// to run at once and read the CAK again.
-		live.Nudge()
+		// to run at once and read the CAK again. A fence that closed since
+		// Signing asks nothing.
+		if !errors.Is(err, authorityclient.ErrSigningFenced) && !errors.Is(err, cak.ErrNotIssued) {
+			live.Nudge()
+		}
 		return nil, fmt.Errorf("relaysign: %w", err)
 	}
 	s, err := authz.Sign(k, authz.Input{

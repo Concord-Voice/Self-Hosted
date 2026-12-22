@@ -242,7 +242,9 @@ func outboxKey(p parsed) (outbox.Key, error) {
 
 // signBody signs the authorization with the CAK cfg names and returns the
 // body with it filled in. A CAK that cannot be read, or a CAK on disk other
-// than that one, asks the poll to run at once and read the CAK again.
+// than that one, asks the poll to run at once and read the CAK again. A fence
+// that closed since Signing wraps authorityclient.ErrSigningFenced and asks
+// nothing: the poll already knows.
 func signBody(req *Request, cfg *authorityclient.Config, p parsed) ([]byte, error) {
 	// Checked again here, after the op's precondition: a precondition may
 	// narrow the evidence but must never make it operator-assisted.
@@ -251,7 +253,9 @@ func signBody(req *Request, cfg *authorityclient.Config, p parsed) ([]byte, erro
 	}
 	k, err := keyFor(cfg)
 	if err != nil {
-		req.Live.Nudge()
+		if !errors.Is(err, authorityclient.ErrSigningFenced) && !errors.Is(err, cak.ErrNotIssued) {
+			req.Live.Nudge()
+		}
 		return nil, fmt.Errorf("txsign: %w", err)
 	}
 	s, err := authz.Sign(k, authz.Input{

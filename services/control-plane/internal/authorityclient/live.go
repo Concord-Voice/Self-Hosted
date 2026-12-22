@@ -3,6 +3,7 @@ package authorityclient
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -158,24 +159,39 @@ func (l *Live) Nudge() {
 	}
 }
 
-// SigningCAK returns a copy of the public point of the CAK to sign with, and
-// true, only for a Config that Live.Signing returned, whose delegation's
-// not_after_ms is still ahead, and while that Live still signs under the
-// same (gen, serial): it loads the Live's snapshot again, so a fence that
-// closed after Signing, such as while TxSign ran its database steps, stops
-// the signature here. Any other Config returns nil and false.
-func (c *Config) SigningCAK() ([]byte, bool) {
+// errNotIssued is a SigningCAK on a Config that Live.Signing did not return,
+// or one whose delegation's not_after_ms has passed.
+var errNotIssued = errors.New("authorityclient: the Config was not issued by Live.Signing, or its window has passed")
+
+// errMoved is a SigningCAK whose Live now signs under another delegation
+// than the one its Config was issued under. It wraps ErrSigningFenced: the
+// delegation the Config names is fenced.
+var errMoved = fmt.Errorf("%w: the Live signs under another delegation", ErrSigningFenced)
+
+// SigningCAK returns a copy of the public point of the CAK to sign with only
+// for a Config that Live.Signing returned, whose delegation's not_after_ms is
+// still ahead, and while that Live still signs under the same (gen, serial):
+// it loads the Live's snapshot again, so a fence that closed after Signing,
+// such as while TxSign ran its database steps, stops the signature here. A
+// fence that closed, or moved to another delegation, since the issue is an
+// error that wraps ErrSigningFenced. Any other Config is an error that does
+// not.
+func (c *Config) SigningCAK() ([]byte, error) {
 	if c == nil || !c.issued || len(c.cakPoint) == 0 || c.live == nil {
-		return nil, false
+		return nil, errNotIssued
 	}
 	if ms := c.live.now().UnixMilli(); ms < 0 || uint64(ms) >= c.notAfterMs {
-		return nil, false
+		return nil, errNotIssued
 	}
 	// An open fence always has a match.
-	if s := c.live.snap.Load(); s.fence != "" || refOf(s.match.Delegation) != c.under {
-		return nil, false
+	s := c.live.snap.Load()
+	if s.fence != "" {
+		return nil, &FencedError{Reason: s.fence}
 	}
-	return slices.Clone(c.cakPoint), true
+	if refOf(s.match.Delegation) != c.under {
+		return nil, errMoved
+	}
+	return slices.Clone(c.cakPoint), nil
 }
 
 // issue is a copy of c that signs under l: its own delegation and points, no

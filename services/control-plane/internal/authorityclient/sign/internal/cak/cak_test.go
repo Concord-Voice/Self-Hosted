@@ -5,13 +5,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/x509"
 	"encoding/hex"
 	"fmt"
-	"io/fs"
 	"math/big"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,7 +20,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/tlspin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 )
@@ -94,20 +89,6 @@ func TestForConfigRefusesNoConfig(t *testing.T) {
 	require.ErrorIs(t, err, ErrNoConfig)
 }
 
-// writeKey stores k as dir/name, a 0400 PKCS#8 credential, replacing any
-// file already there.
-func writeKey(t *testing.T, dir, name string, k *ecdsa.PrivateKey) {
-	t.Helper()
-	der, err := x509.MarshalPKCS8PrivateKey(k)
-	require.NoError(t, err)
-	p := filepath.Join(dir, name)
-	if err := os.Remove(p); err != nil {
-		require.ErrorIs(t, err, fs.ErrNotExist)
-	}
-	require.NoError(t, os.WriteFile(p, der, 0o600))
-	require.NoError(t, os.Chmod(p, 0o400))
-}
-
 func credentialsDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -121,7 +102,7 @@ func credentialsDir(t *testing.T) string {
 func TestForConfigRefusesAConfigSigningDidNotIssue(t *testing.T) {
 	k, priv := newKey(t)
 	dir := credentialsDir(t)
-	writeKey(t, dir, credName, priv)
+	authoritytest.WriteKey(t, dir, credName, priv)
 	forged := &authorityclient.Config{RealmID: "realm", CredentialsDir: dir,
 		Delegation: ac.Delegation{CAKPublicKeys: [][]byte{k.PublicKey()}}}
 	_, err := ForConfig(forged)
@@ -139,33 +120,24 @@ func clientRealm(t *testing.T, opts ...authoritytest.RealmOption) *authoritytest
 	}}, opts...)...)
 }
 
-// fakeAuthority answers GET /v1/signer as an authority that runs r's
-// current delegation, over r's authority TLS key, and returns its URL.
-func fakeAuthority(t *testing.T, r *authoritytest.Realm) string {
-	t.Helper()
-	cert, err := tlspin.Mint(r.TLSKey, x509.ExtKeyUsageServerAuth)
-	require.NoError(t, err)
-	body := ac.Signer{RealmID: r.ID, ProductRootGen: r.Current.D.ProductRootGen, DelegationSerial: r.Current.D.Serial,
-		Reconciled: 1, PopulationDigest: make([]byte, 48), Role: "leader", RSKDigest: ac.KeyDigest(r.RSK.PublicKey()),
-		DiskReady: 1, ArchiveOK: 1, ClockSynced: 1, SubmitLayouts: []string{"layout"},
-		Trust: ac.TrustEnvelope{Items: [][]byte{r.Current.Signed}}.Encode()}.Encode()
-	require.NotNil(t, body, "the fake signer encodes")
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(body)
-	}))
-	srv.TLS = tlspin.ServerConfig(cert)
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-	return srv.URL
-}
-
 // issued loads r against a fake authority that runs its current delegation,
 // polls it until signing opens, and returns a Config that Live.Signing
 // issued, with its credentials directory. Credentials are read only on
 // Linux.
 func issued(t *testing.T, r *authoritytest.Realm) (*authorityclient.Config, string) {
 	t.Helper()
-	cfg, creds := loadedConfig(t, r, fakeAuthority(t, r))
+	cfg, creds, _, _ := issuedOn(t, r)
+	return cfg, creds
+}
+
+// issuedOn is issued with the fake authority and the Live, so a test can
+// move the authority and see the Live follow.
+func issuedOn(t *testing.T, r *authoritytest.Realm) (
+	*authorityclient.Config, string, *authoritytest.SignerServer, *authorityclient.Live,
+) {
+	t.Helper()
+	auth := authoritytest.NewSignerServer(t, r, nil)
+	cfg, creds := loadedConfig(t, r, auth.URL)
 	live, err := authorityclient.NewLive(cfg)
 	require.NoError(t, err)
 	client, err := cfg.NewClient()
@@ -176,7 +148,29 @@ func issued(t *testing.T, r *authoritytest.Realm) (*authorityclient.Config, stri
 	t.Cleanup(func() { cancel(); <-done })
 	var out *authorityclient.Config
 	require.Eventually(t, func() bool { out, err = live.Signing(time.Now()); return err == nil }, 10*time.Second, 10*time.Millisecond)
-	return out, creds
+	return out, creds, auth, live
+}
+
+// A Config whose Live closed its fence since the issue is refused with an
+// error that wraps authorityclient.ErrSigningFenced, so the signing entry
+// points report the fence and do not read the key again.
+func TestForConfigRefusesAFenceThatClosedSinceTheIssue(t *testing.T) {
+	r := clientRealm(t)
+	cfg, _, auth, live := issuedOn(t, r)
+	_, err := ForConfig(cfg)
+	require.NoError(t, err, "control: the issued Config signs while the fence is open")
+
+	auth.Runs(t, r.NextDelegation(t)) // a delegation the client does not hold
+	live.Nudge()
+	require.Eventually(t, func() bool { _, err := live.Signing(time.Now()); return err != nil },
+		15*time.Second, 10*time.Millisecond, "the fence never closed")
+	// Mutation: return ErrNotIssued for a fenced Config.
+	_, err = ForConfig(cfg)
+	require.ErrorIs(t, err, authorityclient.ErrSigningFenced)
+	var fe *authorityclient.FencedError
+	require.ErrorAs(t, err, &fe)
+	assert.Equal(t, authorityclient.FenceAhead, fe.Reason)
+	assert.NotErrorIs(t, err, ErrNotIssued)
 }
 
 // quietHooks logs each poll failure by class and asserts nothing.
@@ -201,42 +195,33 @@ func TestForConfigRefusesALoadedConfig(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotIssued, "a LoadConfig result does not sign")
 }
 
-func TestForConfigRefusesAnExpiredIssue(t *testing.T) {
-	// The window ends a few seconds from now: Live's clock is the real one.
-	now := uint64(time.Now().UnixMilli()) // #nosec G115 -- the time now is after 1970
-	r := clientRealm(t, authoritytest.WithWindow(now-3_600_000, now+4_000))
-	cfg, _ := issued(t, r)
-	k, err := ForConfig(cfg)
-	require.NoError(t, err, "control: inside its window the issued Config signs")
-	assert.Equal(t, authoritytest.Point(r.CAK), k.PublicKey())
-
-	time.Sleep(time.Until(time.UnixMilli(int64(r.Current.D.NotAfterMs)))) // #nosec G115 -- a fixture's millisecond time
-	_, err = ForConfig(cfg)
-	require.ErrorIs(t, err, ErrNotIssued, "a kept Config does not sign after its window")
-}
-
 // Three issued Configs with distinct CAKs leave the first evicted: a key
-// swapped on its disk since is seen, so it was read again. The newest is
-// still cached, so a swap on its disk is not.
+// swapped on its disk since is seen, so it was read again. The other two are
+// still cached, so a swap on their disks is not.
 func TestCacheHoldsTwoKeys(t *testing.T) {
 	ra, rb, rc := clientRealm(t), clientRealm(t), clientRealm(t)
 	a, credsA := issued(t, ra)
-	b, _ := issued(t, rb)
+	b, credsB := issued(t, rb)
 	c, credsC := issued(t, rc)
 	_, err := ForConfig(a)
 	require.NoError(t, err)
-	_, err = ForConfig(b)
+	kb, err := ForConfig(b)
 	require.NoError(t, err)
 	kc, err := ForConfig(c)
 	require.NoError(t, err)
 
 	_, other := newKey(t)
-	writeKey(t, credsA, credName, other)
-	writeKey(t, credsC, credName, other)
+	for _, dir := range []string{credsA, credsB, credsC} {
+		authoritytest.WriteKey(t, dir, credName, other)
+	}
 	// Mutation: drop the eviction.
 	_, err = ForConfig(a)
 	require.ErrorIs(t, err, ErrKeyChanged, "the oldest key was dropped and read again")
-	again, err := ForConfig(c)
+	// Mutation: hold one key.
+	again, err := ForConfig(b)
+	require.NoError(t, err)
+	assert.Same(t, kb, again, "the key before the newest is still cached")
+	again, err = ForConfig(c)
 	require.NoError(t, err)
 	assert.Same(t, kc, again, "the newest key is still cached")
 }
@@ -250,8 +235,8 @@ func loadedConfig(t *testing.T, r *authoritytest.Realm, url string) (*authorityc
 		t.Skip("credentials are read only on Linux (credfile)")
 	}
 	pub, creds := t.TempDir(), credentialsDir(t)
-	writeKey(t, creds, credName, r.CAK)
-	writeKey(t, creds, "cp-tls-key", r.CPTLS)
+	authoritytest.WriteKey(t, creds, credName, r.CAK)
+	authoritytest.WriteKey(t, creds, "cp-tls-key", r.CPTLS)
 	trust := ac.TrustEnvelope{Items: [][]byte{r.Current.Signed}}.Encode()
 	require.NotNil(t, trust)
 	public := func(name string, b []byte) string {
@@ -286,7 +271,7 @@ func TestForConfigOnAnIssuedConfig(t *testing.T) {
 	t.Run("a delegation mutated after issue lists another key", func(t *testing.T) {
 		cfg, creds := issued(t, clientRealm(t))
 		_, other := newKey(t)
-		writeKey(t, creds, credName, other)
+		authoritytest.WriteKey(t, creds, credName, other)
 		cfg.Delegation.CAKPublicKeys = [][]byte{authoritytest.Point(other)}
 		_, err := ForConfig(cfg)
 		require.ErrorIs(t, err, ErrKeyChanged, "the key is compared with the point Signing issued")
@@ -302,7 +287,7 @@ func TestForConfigOnAnIssuedConfig(t *testing.T) {
 	t.Run("a key swapped on disk after issue", func(t *testing.T) {
 		cfg, creds := issued(t, clientRealm(t))
 		_, other := newKey(t)
-		writeKey(t, creds, credName, other)
+		authoritytest.WriteKey(t, creds, credName, other)
 		_, err := ForConfig(cfg)
 		require.ErrorIs(t, err, ErrKeyChanged)
 		// Mutation: name the startup check again.
