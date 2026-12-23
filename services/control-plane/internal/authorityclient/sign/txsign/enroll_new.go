@@ -60,8 +60,11 @@ const (
 	// takes no lock: an account id is drawn at random by the server, so none
 	// created later can be one a client chose.
 	enrollRequestIDSQL = `SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)`
-	// enrollUserSQL reads the users row GuardTx already holds FOR SHARE.
-	enrollUserSQL = `SELECT mfa_enabled, password_login_disabled, credential_epoch FROM users WHERE id = $1`
+	// enrollUserSQL and enrollEpochSQL read the users row GuardTx already
+	// holds FOR SHARE, so both read the row as it stands. The epoch is read in
+	// its own statement, apart from the login flags.
+	enrollUserSQL  = `SELECT mfa_enabled, password_login_disabled FROM users WHERE id = $1`
+	enrollEpochSQL = `SELECT credential_epoch FROM users WHERE id = $1`
 	// enrollPendingSQL moves the locked unenrolled binding to pending with
 	// the request fields, and clears the EK challenge so it is used once. The
 	// status guard is the lock's second line.
@@ -132,12 +135,13 @@ func enrollNew(ctx context.Context, tx *sql.Tx, req *Request) error {
 		return ErrEnrollKeyMismatch
 	}
 
-	var (
-		mfa, passwordLoginDisabled bool
-		epoch                      sql.NullString
-	)
-	if err := tx.QueryRowContext(ctx, enrollUserSQL, req.UserID).Scan(&mfa, &passwordLoginDisabled, &epoch); err != nil {
+	var mfa, passwordLoginDisabled bool
+	if err := tx.QueryRowContext(ctx, enrollUserSQL, req.UserID).Scan(&mfa, &passwordLoginDisabled); err != nil {
 		return fmt.Errorf("txsign: read the account: %w", err)
+	}
+	var epoch sql.NullString
+	if err := tx.QueryRowContext(ctx, enrollEpochSQL, req.UserID).Scan(&epoch); err != nil {
+		return fmt.Errorf("txsign: read the credential epoch: %w", err)
 	}
 	epochDigest := keystatus.EpochDigest(epoch)
 	req.Evidence = ac.CPEvidence{
