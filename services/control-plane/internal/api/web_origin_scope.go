@@ -54,6 +54,7 @@ var webRouteGroups = map[string]bool{
 	"/api/v1/auth/sso/:provider/sign-client-secret": false, // desktop app's main process
 	"/api/v1/billing/stripe":                        false, // payment webhook
 	"/api/v1/dm/conversations/:id/voice/authorize":  false, // media plane
+	"/api/v1/media/feedback-screenshots":            false, // GitHub's image proxy
 }
 
 // webOriginScope holds a browser page on a web client origin to webRouteGroups.

@@ -18,7 +18,7 @@ The server is getting a browser client. A page may read an answer only when CORS
 
 **Unlisted means refused.** A new route group is closed to the web client until someone lists it.
 
-**A route inside an allowed group that no page calls gets its own `false` entry.** There are three: the payment webhook, the direct-message voice authorization that the media plane calls, and the Apple client-secret route that the desktop app's main process calls. Channel voice join is not one of them: clients and the media plane both call it, and the media plane proves itself with a signed request.
+**A route inside an allowed group that no page calls gets its own `false` entry.** There are four: the payment webhook, the direct-message voice authorization that the media plane calls, the Apple client-secret route that the desktop app's main process calls, and the feedback screenshots that GitHub's image proxy loads. Channel voice join is not one of them: clients and the media plane both call it, and the media plane proves itself with a signed request.
 
 **The test holds its own literal table.** It has one row for each group, allowed or refused. If it read the production table, a wrong entry would agree with itself.
 
@@ -36,7 +36,7 @@ The server is getting a browser client. A page may read an answer only when CORS
 ## What later PRs need to know
 
 - **PR 2** must refuse to start when a web origin is empty, is missing from `ALLOWED_ORIGINS` as an exact entry, or equals the admin console's origin or the origin that serves the desktop client's remote page. Any of these would apply web rules to the wrong caller.
-- **PR 2** must also refuse to start when a web origin is not spelled as a browser sends it: lower-case scheme and host, no path or trailing slash, no default port. The list compares `Origin` exactly, so `https://app.example.org/` would never match and the list would never apply. Adding that spelling to `ALLOWED_ORIGINS` too would satisfy the check above.
+- **PR 2** must also refuse to start when a web origin does not use `https` (or `http` on a loopback host, for development), which also rejects the native clients' own origins such as `app://concord`, or is not spelled as a browser sends it: lower-case scheme and host, no path or trailing slash, no default port. The list compares `Origin` exactly, so `https://app.example.org/` would never match and the list would never apply. Adding that spelling to `ALLOWED_ORIGINS` too would satisfy the check above.
 - **PR 2** should give this refusal its own event reason, because it is the PR that lets the refusal happen in a deployment.
 - **PR 2** must also keep refusing web sign-in until PR 3 lands. Without PR 3, a web sign-in would receive a native session.
 - **PR 4** needs a migration. The refresh table does not record whether a successor token was ever presented.
