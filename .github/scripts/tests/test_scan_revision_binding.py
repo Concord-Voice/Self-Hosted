@@ -226,6 +226,21 @@ class EslintJobSplitTests(unittest.TestCase):
                     self.assertEqual({'version': '2.1.0', 'runs': [
                         {'tool': {'driver': {'name': 'ESLint'}}, 'results': []}]}, result)
 
+    def test_upload_refuses_a_run_without_version_or_results(self):
+        script = next(step['run'] for step in self.jobs['eslint']['steps']
+                      if step.get('name') == 'Accept only ESLint results')
+        driver = {'tool': {'driver': {'name': 'ESLint'}}}
+        for document in ({'runs': [{**driver, 'results': []}]}, {'version': '2.1.0', 'runs': [driver]},
+                         {'version': '2.1.0', 'runs': [{**driver, 'results': {}}]}):
+            with self.subTest(document=document), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory, 'eslint-sarif')
+                source.mkdir()
+                (source / 'eslint-results.sarif').write_text(json.dumps(document))
+                done = subprocess.run(['bash', '-c', script], env=dict(os.environ, RUNNER_TEMP=directory),
+                                      capture_output=True, text=True)
+                self.assertNotEqual(0, done.returncode)
+                self.assertFalse(Path(directory, 'eslint-upload.sarif').exists())
+
     def test_upload_refuses_a_second_json_document_and_drops_unknown_keys(self):
         script = next(step['run'] for step in self.jobs['eslint']['steps']
                       if step.get('name') == 'Accept only ESLint results')
@@ -270,6 +285,62 @@ class GovulncheckSarifTests(unittest.TestCase):
                     self.assertEqual(scanner_rc, outcome.returncode, outcome.stderr)
                     if scanner_rc == 0:
                         self.assertEqual(expected, json.loads((Path(tmp) / 'govulncheck.sarif').read_text()))
+
+
+class UploadIdOutputTests(unittest.TestCase):
+    """Each scanner's upload ID reaches the caller as a job output, not only as an artifact."""
+
+    def test_scanner_jobs_return_their_own_upload_ids(self):
+        for name, job, outputs in (
+                ('semgrep.yml', 'semgrep', {'custom-sarif-id': 'upload-custom', 'community-sarif-id': 'upload-community'}),
+                ('eslint-sarif.yml', 'eslint', {'sarif-id': 'upload-sarif'}),
+                ('govulncheck.yml', 'govulncheck', {'sarif-id': 'upload-sarif'}),
+                ('osv-scanner.yml', 'protected-pr-publish', {'sarif-id': 'upload-sarif'})):
+            document = workflow(name)
+            trigger = document.get('on', document.get(True))
+            for output, step_id in outputs.items():
+                with self.subTest(workflow=name, output=output):
+                    self.assertEqual(f'${{{{ jobs.{job}.outputs.{output} }}}}',
+                                     trigger['workflow_call']['outputs'][output]['value'])
+                    self.assertEqual(f'${{{{ steps.{step_id}.outputs.sarif-id }}}}',
+                                     document['jobs'][job]['outputs'][output])
+                    step = next(step for step in document['jobs'][job]['steps'] if step.get('id') == step_id)
+                    self.assertIn('codeql-action/upload-sarif@', step['uses'])
+
+    def test_report_maps_each_category_to_its_own_scanner_job(self):
+        step = next(step for step in workflow('pr-ci.yml')['jobs']['report']['steps'] if step.get('id') == 'report')
+        needs = {'needs.semgrep.outputs.custom-sarif-id': 'id-custom',
+                 'needs.semgrep.outputs.community-sarif-id': 'id-community',
+                 'needs.eslint.outputs.sarif-id': 'id-eslint',
+                 'needs.govulncheck.outputs.sarif-id': 'id-govulncheck'}
+        env = {key: needs.get(value.removeprefix('${{ ').removesuffix(' }}'), '')
+               for key, value in step['env'].items()}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory, 'output')
+            subprocess.run(['bash', '-c', step['run']], check=True,
+                           env={**os.environ, **env, 'SELECTION': '{}', 'GITHUB_OUTPUT': str(output)})
+            values = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        self.assertEqual({'semgrep-custom': 'id-custom', 'semgrep-community': 'id-community',
+                          'eslint': 'id-eslint', 'govulncheck': 'id-govulncheck'}, json.loads(values['sarif-ids']))
+        # The Sonar caller accepts exactly these five keys.
+        self.assertEqual({'ioc', 'build', 'semgrep', 'eslint', 'govulncheck'}, set(json.loads(values['jobs'])))
+
+    def test_protected_osv_publishes_the_artifact_its_scan_job_uploaded(self):
+        jobs = workflow('osv-scanner.yml')['jobs']
+        upload = next(step for step in jobs['protected-pr-scan']['steps'] if step.get('id') == 'sarif-artifact')
+        self.assertIn('actions/upload-artifact@', upload['uses'])
+        self.assertEqual('${{ steps.sarif-artifact.outputs.artifact-id }}',
+                         jobs['protected-pr-scan']['outputs']['sarif-artifact-id'])
+        download = next(step for step in jobs['protected-pr-publish']['steps']
+                        if 'actions/download-artifact@' in step.get('uses', ''))
+        self.assertEqual('${{ needs.protected-pr-scan.outputs.sarif-artifact-id }}', download['with']['artifact-ids'])
+        self.assertNotIn('name', download['with'])
+
+    def test_protected_govulncheck_restores_no_go_cache(self):
+        steps = workflow('govulncheck.yml')['jobs']['govulncheck']['steps']
+        setup = next(step for step in steps if 'actions/setup-go@' in step.get('uses', ''))
+        self.assertEqual('${{ !inputs.external-verdict }}', setup['with']['cache'])
+        self.assertFalse([step for step in steps if 'actions/cache' in step.get('uses', '')])
 
 
 if __name__ == '__main__':

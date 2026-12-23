@@ -43,6 +43,10 @@ on:
       selected-merge-sha:
         type: string
         required: false
+    outputs:
+      sarif-id:
+        description: "Code Scanning upload ID"
+        value: ${{ jobs.govulncheck.outputs.sarif-id }}
 
 # Least-privilege default; the govulncheck job elevates to the writes it needs.
 permissions:
@@ -53,6 +57,8 @@ jobs:
     name: govulncheck (control-plane)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      sarif-id: ${{ steps.upload-sarif.outputs.sarif-id }}
     permissions:
       contents: read
       # SARIF upload to Code Scanning
@@ -129,6 +135,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: services/control-plane/go.mod
+          # The protected run builds everything itself, as in license-check.yml.
+          cache: ${{ !inputs.external-verdict }}
           cache-dependency-path: services/control-plane/go.sum
 
       - name: Install govulncheck (pinned)
