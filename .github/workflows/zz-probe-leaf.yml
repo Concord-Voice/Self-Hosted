@@ -1,0 +1,22 @@
+name: Output probe leaf
+on:
+  workflow_call:
+    outputs:
+      artifact-id:
+        value: ${{ jobs.upload.outputs.artifact-id }}
+permissions:
+  contents: read
+jobs:
+  upload:
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact-id: ${{ steps.up.outputs.artifact-id }}
+    steps:
+      - run: echo probe > "$RUNNER_TEMP/probe.txt"
+      - id: up
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: output-probe
+          path: ${{ runner.temp }}/probe.txt
+          retention-days: 1
+      - run: exit 1 # outputs must survive a later failure

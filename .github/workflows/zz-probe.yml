@@ -1,0 +1,28 @@
+name: Output probe
+on:
+  push:
+    branches: ['claude/scan-pin-upload-ids-1797987935']
+permissions:
+  contents: read
+jobs:
+  mid:
+    uses: ./.github/workflows/zz-probe-mid.yml
+  check:
+    needs: [mid]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.mid.outputs.artifact-id || '0' }}
+          path: ${{ runner.temp }}/by-id
+      - run: test "$(cat "$RUNNER_TEMP/by-id/probe.txt")" = probe
+      - id: zero
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: '0'
+          path: ${{ runner.temp }}/zero
+      - env:
+          OUTCOME: ${{ steps.zero.outcome }}
+        run: test "$OUTCOME" = failure
