@@ -103,8 +103,8 @@ In a new terminal:
 ```bash
 cd services/media-plane
 
-# Install dependencies
-npm install
+# Install dependencies (compiles the mediasoup worker from source)
+MEDIASOUP_SKIP_WORKER_PREBUILT_DOWNLOAD=true npm install
 
 # Create .env file (optional)
 cat > .env << EOF

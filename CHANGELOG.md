@@ -30,7 +30,11 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-One user can again upload up to four 1 GiB files within 10 minutes.
+This release simplifies how the media plane gets its voice and video worker. One user can again upload up to four 1 GiB files within 10 minutes.
+
+### Changed
+
+- **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 
 ### Fixed
 
