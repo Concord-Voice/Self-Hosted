@@ -407,7 +407,7 @@ func bannerAnimatedPolicy(ent entitlements.ServerEntitlement) animatedPolicy {
 // PNG/JPEG/GIF/WebP, or whose bytes media.IsAnimatedImage cannot classify, is a
 // 400 (fail closed: an image the server cannot classify cannot be proven
 // static); an animated image the policy refuses is a 403, matching the upload
-// routes.
+// routes. An image over the upload routes' pixel limits is a 400.
 func checkInlineImage(dataURL, label string, policy animatedPolicy) *mediaRefusal {
 	raw, ok := decodeInlineImage(dataURL)
 	if !ok {
@@ -422,6 +422,9 @@ func checkInlineImage(dataURL, label string, policy animatedPolicy) *mediaRefusa
 			status: http.StatusForbidden,
 			body:   gin.H{"error": policy.message, "code": policy.code},
 		}
+	}
+	if err := media.CheckInlineImageSize(raw); err != nil {
+		return badMediaRequest(label + " could not be read or is too large (max 10,000 px per side and 50 megapixels)")
 	}
 	return nil
 }
@@ -663,13 +666,22 @@ func (h *Handler) CreateServer(c *gin.Context) {
 	})
 }
 
+// parseServerID parses a server id from the path. uuid.Parse also accepts two
+// spellings PostgreSQL refuses, `urn:uuid:<id>` and an id between any two
+// characters, and those would pass the check and then fail as a 500.
+func parseServerID(raw string) (uuid.UUID, bool) {
+	id, err := uuid.Parse(raw)
+	braced := strings.HasPrefix(raw, "{") && strings.HasSuffix(raw, "}")
+	return id, err == nil && (len(raw) <= 36 || braced)
+}
+
 // GetServer returns a specific server
 func (h *Handler) GetServer(c *gin.Context) {
 	userID := c.GetString("user_id")
 	serverID := c.Param("id")
 
 	// Validate server ID
-	if _, err := uuid.Parse(serverID); err != nil {
+	if _, ok := parseServerID(serverID); !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
@@ -748,7 +760,7 @@ func (h *Handler) GetServerEntitlements(c *gin.Context) {
 	userID := c.GetString("user_id")
 	serverID := c.Param("id")
 
-	if _, err := uuid.Parse(serverID); err != nil {
+	if _, ok := parseServerID(serverID); !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
@@ -778,8 +790,8 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 	serverID := c.Param("id")
 
 	// Validate server ID
-	serverUUID, err := uuid.Parse(serverID)
-	if err != nil {
+	serverUUID, ok := parseServerID(serverID)
+	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
@@ -1114,8 +1126,8 @@ func (h *Handler) DeleteServer(c *gin.Context) {
 	serverID := c.Param("id")
 
 	// Validate server ID
-	serverUUID, err := uuid.Parse(serverID)
-	if err != nil {
+	serverUUID, ok := parseServerID(serverID)
+	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}

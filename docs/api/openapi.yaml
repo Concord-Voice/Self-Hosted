@@ -15774,7 +15774,8 @@ paths:
             Validation error. Includes an inline `icon_url` or `banner_url` that is over the size
             limit, is not a base64 `data:image/` URL declaring PNG, JPEG, GIF or WebP, or whose
             bytes are not one of those formats. Animation is detected from the decoded bytes, not
-            the declared MIME type, and an image the server cannot classify is refused.
+            the declared MIME type, and an image the server cannot classify is refused. An inline
+            image over 10,000 px per side or 50 megapixels is refused too, as on the upload routes.
           content:
             application/json:
               schema:
@@ -16106,7 +16107,8 @@ paths:
             that violates Airspace directory content filtering (`directory_listing_disallowed` or
             `directory_listing_reserved`). Animation is detected from
             the decoded bytes, not the declared MIME type, and an image the server cannot classify
-            is refused.
+            is refused. An inline image over 10,000 px per side or 50 megapixels is refused too, as
+            on the upload routes.
           content:
             application/json:
               schema:

@@ -30,6 +30,13 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+Fixes for server icons, banners and server ids.
+
+### Fixed
+
+- **Servers:** A server icon or banner sent inline is now refused with `400` when it is over 10,000 px per side or 50 megapixels, the same limits as an uploaded one. Before, a small file could declare a very large picture that every member's app then had to open.
+- **Servers:** Reading, changing or deleting a server with an id the database cannot read, such as `urn:uuid:<id>`, now answers `400` "Invalid server ID" instead of `500`.
+
 ## [0.6.0] - 2026-12-23
 
 Server owners can now mark channels as NSFW, list a server in the public directory and set a custom invite link, and self-hosted servers can set their own file size limit. Before you upgrade, check `UPLOAD_MAX_SIZE` if you set it, because it is now enforced as written, and update `docker-compose.yml` together with the images. Also read the breaking change below: Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys, and people who use it are asked to update.
