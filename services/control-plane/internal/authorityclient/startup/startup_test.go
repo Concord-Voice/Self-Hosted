@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,11 +100,24 @@ func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
 
 func TestStartWithoutConfigStartsNothing(t *testing.T) {
 	// A nil configuration needs none of the other inputs: nothing is built.
-	wait, err := Start(t.Context(), nil, nil, nil, nil)
+	running, wait, err := Start(t.Context(), nil, nil, nil, nil, nil)
 	require.NoError(t, err)
+	assert.Nil(t, running)
 	require.NotNil(t, wait)
 	wait()
 	wait()
+}
+
+func TestStartUnsetNeverCallsEnrollment(t *testing.T) {
+	called := false
+	running, wait, err := Start(t.Context(), nil, nil, nil, nil, func(*Running) (Enrollment, error) {
+		called = true
+		return nil, errors.New("not called")
+	})
+	require.NoError(t, err)
+	assert.Nil(t, running)
+	wait()
+	assert.False(t, called, "an unset client builds no enrollment")
 }
 
 func TestStartRefusesMissingDependencies(t *testing.T) {
@@ -112,24 +126,170 @@ func TestStartRefusesMissingDependencies(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
 	log, _ := newLog()
-	for name, call := range map[string]func() (func(), error){
-		"database": func() (func(), error) { return Start(t.Context(), cfg, nil, securityevent.Discard, log) },
-		"emitter":  func() (func(), error) { return Start(t.Context(), cfg, db, nil, log) },
-		"logger":   func() (func(), error) { return Start(t.Context(), cfg, db, securityevent.Discard, nil) },
+	start := func(db *sql.DB, events securityevent.Emitter, log *slog.Logger) func() (*Running, func(), error) {
+		return func() (*Running, func(), error) { return Start(t.Context(), cfg, db, events, log, nil) }
+	}
+	for name, call := range map[string]func() (*Running, func(), error){
+		"database": start(nil, securityevent.Discard, log),
+		"emitter":  start(db, nil, log),
+		"logger":   start(db, securityevent.Discard, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			// Mutation: drop the dependency check.
-			wait, err := call()
+			running, wait, err := call()
 			require.EqualError(t, err, "startup: Start needs a database, an emitter and a logger")
+			assert.Nil(t, running)
 			assert.Nil(t, wait)
 		})
 	}
 	t.Run("a configuration that was not loaded builds no client", func(t *testing.T) {
 		// The zero Config holds no URLs or TLS key, so NewClient refuses it.
-		wait, err := Start(t.Context(), cfg, db, securityevent.Discard, log)
+		running, wait, err := start(db, securityevent.Discard, log)()
 		require.ErrorContains(t, err, "build client: ")
+		assert.Nil(t, running)
 		assert.Nil(t, wait)
 	})
+}
+
+// fakeEnrollment is an Enrollment whose Sweep counts its calls, reports each
+// start on started and returns when release receives or ctx ends.
+type fakeEnrollment struct {
+	calls   atomic.Int64
+	started chan int64
+	release chan struct{}
+	// returned is set as Sweep returns, after a short pause, so a wait that
+	// does not join the sweep reads it unset.
+	returned atomic.Bool
+}
+
+func newFakeEnrollment() *fakeEnrollment {
+	return &fakeEnrollment{started: make(chan int64, 16), release: make(chan struct{})}
+}
+
+func (f *fakeEnrollment) Prepare(context.Context, *sql.Tx, []byte) (bool, error) { return false, nil }
+func (f *fakeEnrollment) Apply(context.Context, *sql.Tx, []byte, string, []byte) (string, error) {
+	return "", nil
+}
+
+func (f *fakeEnrollment) Sweep(ctx context.Context, _ ReadFinal, _ func(string, string)) error {
+	f.started <- f.calls.Add(1)
+	select {
+	case <-f.release:
+	case <-ctx.Done():
+		time.Sleep(50 * time.Millisecond)
+		f.returned.Store(true)
+	}
+	return nil
+}
+
+func TestStartNilEnrollmentRegistersNoReceipt(t *testing.T) {
+	log, _ := newLog()
+	h := newHooks(securityevent.Discard, log, time.Now)
+	receipts, ticked, sweep := wire(nil, h)
+	assert.Empty(t, receipts.ByOp, "no receipt")
+	assert.Nil(t, receipts.OnSignal)
+	assert.Nil(t, sweep, "no sweep goroutine")
+	require.NotNil(t, ticked)
+	ticked()
+
+	// Control: an enrollment is registered for enroll_new alone.
+	e := newFakeEnrollment()
+	receipts, ticked, sweep = wire(e, h)
+	assert.Equal(t, map[string]outbox.Receipt{ac.OpEnrollNew: e}, receipts.ByOp)
+	assert.NotNil(t, receipts.OnSignal)
+	assert.NotNil(t, ticked)
+	assert.NotNil(t, sweep)
+}
+
+// A tick runs one sweep on the sweep's own goroutine. Ticks while it runs
+// return at once and leave one more sweep due, not ten.
+func TestTickedRunsTheSweep(t *testing.T) {
+	log, _ := newLog()
+	e := newFakeEnrollment()
+	_, ticked, sweep := wire(e, newHooks(securityevent.Discard, log, time.Now))
+	ctx, cancel := context.WithCancel(t.Context())
+	wait := run(ctx, sweep)
+	t.Cleanup(func() { cancel(); wait() })
+
+	// Mutation: run the sweep inside Ticked, and the poll stalls here.
+	tick := func() {
+		t.Helper()
+		done := make(chan struct{})
+		go func() { ticked(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Ticked blocked the poll")
+		}
+	}
+	tick()
+	require.Equal(t, int64(1), <-e.started)
+	for range 10 {
+		tick()
+	}
+	e.release <- struct{}{}
+	require.Equal(t, int64(2), <-e.started, "the ticks during the sweep left one more due")
+	cancel()
+	wait()
+	assert.Equal(t, int64(2), e.calls.Load(), "ten ticks ran at most one more sweep")
+}
+
+// startUnreachable starts the real client against a database that cannot be
+// reached and an authority that does not resolve, logging to log, with
+// enrollment.
+func startUnreachable(t *testing.T, log *slog.Logger, enrollment func(*Running) (Enrollment, error)) (*Running, func(), context.CancelFunc) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("credentials are read only on Linux (credfile)")
+	}
+	env := realmEnv(t, newRealm(t), "https://authority.invalid")
+	cfg, err := authorityclient.LoadConfig(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
+	require.NoError(t, err)
+	db, err := sql.Open("postgres", "host=/nonexistent-concord-test-socket dbname=x sslmode=disable")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	ctx, cancel := context.WithCancel(t.Context())
+	running, wait, err := Start(ctx, cfg, db, securityevent.Discard, log, enrollment)
+	require.NoError(t, err)
+	t.Cleanup(func() { cancel(); wait() })
+	return running, wait, cancel
+}
+
+// The enrollment is built, and its receipt registered, before the worker
+// claims a row: a worker that ran first would claim, fail and log its claim
+// failure while the factory waits.
+func TestStartWiresTheReceiptBeforeTheWorker(t *testing.T) {
+	log, sink := newLog()
+	e := newFakeEnrollment()
+	claimedDuring := true
+	var withRunning *Running
+	running, _, _ := startUnreachable(t, log, func(r *Running) (Enrollment, error) {
+		withRunning = r
+		assert.Nil(t, r.w, "the worker is not built yet")
+		// Mutation: start the worker before calling the factory.
+		claimedDuring = assert.Never(t, func() bool { return strings.Contains(sink.text(), classClaim) },
+			time.Second, 10*time.Millisecond, "the worker claimed before the factory returned") == false
+		return e, nil
+	})
+	assert.Same(t, running, withRunning, "the factory gets the Running Start returns")
+	assert.False(t, claimedDuring)
+	require.Eventually(t, func() bool { return strings.Contains(sink.text(), classClaim) }, 10*time.Second, 10*time.Millisecond,
+		"control: the worker runs once the factory returned")
+}
+
+func TestStartWaitJoinsTheSweep(t *testing.T) {
+	log, _ := newLog()
+	e := newFakeEnrollment()
+	_, wait, cancel := startUnreachable(t, log, func(*Running) (Enrollment, error) { return e, nil })
+	select {
+	case <-e.started: // the poll's first tick ran the sweep
+	case <-time.After(20 * time.Second):
+		t.Fatal("the first poll ran no sweep")
+	}
+	cancel()
+	wait()
+	// Mutation: leave the sweep out of the functions launch runs.
+	assert.True(t, e.returned.Load(), "wait returned only after the sweep did")
 }
 
 func TestSecurityEventDropsTheRequestIDPastTheBudgetOfASecond(t *testing.T) {
@@ -419,7 +579,7 @@ func TestStartRunsTheWorkerUntilTheContextEnds(t *testing.T) {
 	log, sink := newLog()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	wait, err := Start(ctx, cfg, db, securityevent.Discard, log)
+	_, wait, err := Start(ctx, cfg, db, securityevent.Discard, log, nil)
 	require.NoError(t, err)
 
 	// Mutation: never start Run, and no claim failure is logged.

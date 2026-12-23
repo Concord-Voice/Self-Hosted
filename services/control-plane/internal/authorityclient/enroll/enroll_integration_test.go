@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -19,8 +20,10 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/sign/txsign"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/startup"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 )
 
 // newSubmitFixture has no authority behind the node: the route backend's
@@ -404,6 +407,36 @@ func TestSessionOnlyAttackerCannotEnroll(t *testing.T) {
 	require.NoError(t, err)
 	status, _ = f.e.Enroll(t.Context(), victim.user, "", bodyWith(t, forged, nonce))
 	assert.Equal(t, http.StatusAccepted, status)
+}
+
+// The Enroller satisfies the startup wiring without startup importing it.
+var _ startup.Enrollment = (*Enroller)(nil)
+
+// Wired through startup.Start against the in-process authority, the
+// route's synchronous Deliver sends the row, the registered receipt verifies
+// the committed answer, and the route answers 200 active.
+func TestEnrollAnswers200Active(t *testing.T) {
+	f := newFixture(t)
+	var e *Enroller
+	ctx, cancel := context.WithCancel(t.Context())
+	running, wait, err := startup.Start(ctx, f.c.cfg, f.db, securityevent.Discard, f.rt.log,
+		func(r *startup.Running) (startup.Enrollment, error) {
+			var err error
+			e, err = New(r, f.db)
+			return e, err
+		})
+	require.NoError(t, err)
+	t.Cleanup(func() { cancel(); wait() })
+	require.Eventually(t, func() bool { _, err := running.Live().Signing(time.Now()); return err == nil },
+		20*time.Second, 20*time.Millisecond, "the started client's poll adopts the delegation")
+
+	a := f.newAccount(t, "")
+	status, body := e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+	assert.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, string(keystatus.Active), body["key_status"])
+	b := bindingOf(t, f.db, a.user)
+	assert.Equal(t, string(keystatus.Active), b.status)
+	assert.Equal(t, "verified", b.receipt)
 }
 
 // The route signs enroll_new only: an intent for another op is a 400 before

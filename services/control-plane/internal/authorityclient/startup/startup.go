@@ -2,11 +2,13 @@
 // loaded configuration it builds the client, its live view of the authority
 // and one outbox worker, connects the worker's hooks and the poll's to the
 // security-event emitter and the log, and runs the worker and the poll until
-// the server's cleanup context ends.
+// the server's cleanup context ends. Given an enrollment, it registers its
+// enroll_new receipt with the worker before the worker starts and runs its
+// re-verify sweep after each poll.
 //
 // It imports nothing under authorityclient/sign: the worker only sends bytes
-// already stored and the poll only reads, so the server needs no signing code
-// to run them.
+// already stored, the poll only reads, and the enrollment is passed in, so
+// the server needs no signing code to run them.
 package startup
 
 import (
@@ -20,11 +22,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/lib/pq"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/outbox"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
+	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 )
 
@@ -41,7 +45,13 @@ const (
 	classSend            = "authority_outbox_send"
 	classUnknownOp       = "authority_outbox_unknown_op"
 	classUnexpectedState = "authority_outbox_unexpected_state"
+	classSweep           = "enroll_sweep"
+	classReceiptSignal   = "enroll_receipt_signal"
+	classSweepSignal     = "enroll_sweep_signal"
 )
+
+// opSweep is the failure hook's op for a sweep whose batch read failed.
+const opSweep = "sweep"
 
 // The poll's classes that startup names itself. Poll names the classes of its
 // failures (authority_poll_signer, authority_poll_trust, authority_poll_cak,
@@ -64,28 +74,108 @@ const (
 	kindOther       = "other"
 )
 
+// ReadFinal is the enrollment sweep's read of one stored row: its request
+// bytes, its state ("pending" while it is pending) and the authority's
+// answer, read in tx with no lock. It is an alias so that a type outside
+// this package satisfies Enrollment without importing it.
+type ReadFinal = func(ctx context.Context, tx *sql.Tx, accountID, requestID string) ([]byte, string, []byte, error)
+
+// Enrollment is the enroll_new receipt and its re-verify sweep.
+type Enrollment interface {
+	outbox.Receipt
+	Sweep(ctx context.Context, read ReadFinal, onSignal func(requestID, signal string)) error
+}
+
+// Running is the started client as the enrollment routes use it: the Live
+// the poll writes, the server's logger and a synchronous delivery.
+type Running struct {
+	live *authorityclient.Live
+	log  *slog.Logger
+	w    *outbox.Worker // set before Start returns
+}
+
+// Live is the client's live view of the authority.
+func (r *Running) Live() *authorityclient.Live { return r.live }
+
+// Logger is the server's logger.
+func (r *Running) Logger() *slog.Logger { return r.log }
+
+// Deliver sends the row (accountID, requestID) now unless it is resolved,
+// and returns its state: "pending" when it is still pending.
+func (r *Running) Deliver(ctx context.Context, accountID, requestID string) (string, error) {
+	if r.w == nil {
+		return "", errors.New("startup: the worker is not running")
+	}
+	key, err := parseKey(accountID, requestID)
+	if err != nil {
+		return "", err
+	}
+	o, err := r.w.Deliver(ctx, key)
+	switch {
+	case errors.Is(err, outbox.ErrPending):
+		return string(outbox.StatePending), nil
+	case err != nil:
+		return "", err
+	}
+	return string(o.State), nil
+}
+
+// parseKey is the outbox key of (accountID, requestID).
+func parseKey(accountID, requestID string) (outbox.Key, error) {
+	account, err := uuid.Parse(accountID)
+	if err != nil {
+		return outbox.Key{}, errors.New("startup: the account id is not a uuid")
+	}
+	request, err := uuid.Parse(requestID)
+	if err != nil {
+		return outbox.Key{}, errors.New("startup: the request id is not a uuid")
+	}
+	return outbox.Key{AccountID: account, RequestID: request}, nil
+}
+
+// readFinal is the sweep's ReadFinal: outbox.ReadFinalTx, with a pending row
+// as the state "pending" and a row of another op refused.
+func readFinal(ctx context.Context, tx *sql.Tx, accountID, requestID string) ([]byte, string, []byte, error) {
+	key, err := parseKey(accountID, requestID)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	op, body, o, err := outbox.ReadFinalTx(ctx, tx, key)
+	switch {
+	case errors.Is(err, outbox.ErrPending):
+		return nil, string(outbox.StatePending), nil, nil
+	case err != nil:
+		return nil, "", nil, err
+	case op != ac.OpEnrollNew:
+		return nil, "", nil, errors.New("startup: the row is not an enroll_new")
+	}
+	return body, string(o.State), o.Body, nil
+}
+
 // Start runs the client described by cfg. A nil cfg (ACCOUNT_AUTHORITY_URLS
-// unset) starts nothing and returns a wait that returns at once. Otherwise it
-// starts one worker and the poll on ctx and returns a wait that returns once
-// both have stopped; wait may be called more than once. An error means
-// nothing was started.
-func Start(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events securityevent.Emitter, log *slog.Logger) (wait func(), err error) {
+// unset) starts nothing, never calls enrollment, and returns a nil Running
+// and a wait that returns at once. Otherwise it builds the Live and the
+// Running, then calls enrollment (when not nil) and registers its receipt
+// for enroll_new, and only then starts one worker, the poll and, with an
+// enrollment, the sweep on ctx. The wait returns once all have stopped; it
+// may be called more than once. An error means nothing was started.
+func Start(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events securityevent.Emitter, log *slog.Logger,
+	enrollment func(*Running) (Enrollment, error)) (*Running, func(), error) {
 	if cfg == nil {
-		return func() {
+		return nil, func() {
 			// Nothing was started, so there is nothing to wait for.
 		}, nil
 	}
 	if db == nil || events == nil || log == nil {
-		return nil, errors.New("startup: Start needs a database, an emitter and a logger")
+		return nil, nil, errors.New("startup: Start needs a database, an emitter and a logger")
 	}
-	_, wait, err = launch(ctx, cfg, db, events, log)
-	return wait, err
+	return launch(ctx, cfg, db, events, log, enrollment)
 }
 
-// launch is Start once its inputs are checked. It also returns the Live the
-// poll writes, which the integration test reads, so the test runs the wiring
-// Start uses.
-func launch(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events securityevent.Emitter, log *slog.Logger) (*authorityclient.Live, func(), error) {
+// launch is Start once its inputs are checked. The integration tests call it
+// too, so they run the wiring Start uses.
+func launch(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events securityevent.Emitter, log *slog.Logger,
+	enrollment func(*Running) (Enrollment, error)) (*Running, func(), error) {
 	client, err := cfg.NewClient()
 	if err != nil {
 		return nil, nil, fmt.Errorf("build client: %w", err)
@@ -95,21 +185,68 @@ func launch(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events
 		return nil, nil, fmt.Errorf("build live view: %w", err)
 	}
 	h := newHooks(events, log, time.Now)
-	w, err := newWorker(db, nudgingPoster{p: client, nudge: live.Nudge}, h)
-	if err != nil {
+	running := &Running{live: live, log: log}
+	var e Enrollment
+	if enrollment != nil {
+		if e, err = enrollment(running); err != nil {
+			return nil, nil, fmt.Errorf("build enrollment: %w", err)
+		}
+		if e == nil {
+			return nil, nil, errors.New("startup: the enrollment factory returned no enrollment")
+		}
+	}
+	receipts, ticked, sweep := wire(e, h)
+	if running.w, err = newWorker(db, nudgingPoster{p: client, nudge: live.Nudge}, h, receipts); err != nil {
 		return nil, nil, fmt.Errorf("build outbox worker: %w", err)
 	}
 	ph := h.pollHooks()
+	ph.Ticked = ticked
+	fs := []func(context.Context){running.w.Run, func(ctx context.Context) { live.Poll(ctx, client, ph) }}
+	if sweep != nil {
+		fs = append(fs, sweep)
+	}
 	log.Info("account authority client enabled", "realm_id", cfg.RealmID, "authority_urls", len(cfg.URLs))
-	return live, run(ctx, w.Run, func(ctx context.Context) { live.Poll(ctx, client, ph) }), nil
+	return running, run(ctx, fs...), nil
 }
 
-// newWorker is the worker with its hooks connected to h. Start and the
-// integration test both build it here, so the test exercises the wiring
-// Start uses.
-func newWorker(db *sql.DB, p outbox.Poster, h *hooks) (*outbox.Worker, error) {
-	// No op has a receipt yet: the enroll package wires its own here.
-	return outbox.NewWorker(db, p, h.securityEvent, h.failure, outbox.Receipts{})
+// wire is the worker's receipts, the poll's Ticked and the sweep loop for
+// e. A nil e has no receipt, a Ticked that does nothing and no sweep.
+// Otherwise Ticked hands the sweep a signal on a buffer of one and returns
+// at once, so a slow sweep never stalls the poll and ticks during a sweep
+// run it once more.
+func wire(e Enrollment, h *hooks) (outbox.Receipts, func(), func(context.Context)) {
+	if e == nil {
+		return outbox.Receipts{}, func() {
+			// No enrollment, so nothing to sweep.
+		}, nil
+	}
+	ticks := make(chan struct{}, 1)
+	ticked := func() {
+		select {
+		case ticks <- struct{}{}:
+		default: // a sweep is already due
+		}
+	}
+	sweep := func(ctx context.Context) {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticks:
+			}
+			if err := e.Sweep(ctx, readFinal, h.sweepSignal); err != nil && ctx.Err() == nil {
+				h.failure(opSweep, err)
+			}
+		}
+	}
+	return outbox.Receipts{ByOp: map[string]outbox.Receipt{ac.OpEnrollNew: e}, OnSignal: h.receiptSignal}, ticked, sweep
+}
+
+// newWorker is the worker with its hooks connected to h and receipts.
+// Start and the integration tests both build it here, so the tests exercise
+// the wiring Start uses.
+func newWorker(db *sql.DB, p outbox.Poster, h *hooks, receipts outbox.Receipts) (*outbox.Worker, error) {
+	return outbox.NewWorker(db, p, h.securityEvent, h.failure, receipts)
 }
 
 // nudgingPoster is the worker's poster: the client, and a nudge to the poll
@@ -232,6 +369,8 @@ func (h *hooks) failure(op string, err error) {
 		class = classRecord
 	case outbox.OpSend:
 		class = classSend
+	case opSweep:
+		class = classSweep
 	}
 	args, ok := h.window(class)
 	if !ok {
@@ -298,7 +437,24 @@ func (h *hooks) pollHooks() authorityclient.PollHooks {
 		Repinned: func(points int) {
 			h.log.Info("account authority TLS points changed", "points", points)
 		},
+		Ticked: func() {
+			// launch replaces it when an enrollment sweeps.
+		},
 	}
+}
+
+// receiptSignal logs a signal the enroll_new receipt raised while the
+// worker recorded an answer. The worker may report it when the commit result
+// is unknown. A later change turns it into an event.
+func (h *hooks) receiptSignal(k outbox.Key, signal string) {
+	h.log.Warn("account authority enrollment receipt signal",
+		"failure_class", classReceiptSignal, "signal", signal, "request_id", k.RequestID.String())
+}
+
+// sweepSignal logs a signal the sweep raised once its transaction committed.
+func (h *hooks) sweepSignal(requestID, signal string) {
+	h.log.Warn("account authority enrollment sweep signal",
+		"failure_class", classSweepSignal, "signal", signal, "request_id", requestID)
 }
 
 // refused reports a delegation the client refuses for signing. The poll

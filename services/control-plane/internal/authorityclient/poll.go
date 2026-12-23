@@ -77,11 +77,15 @@ type PollHooks struct {
 	// Unreadable is the trust file failing trustFailLimit reads in a row,
 	// once per outage.
 	Unreadable func()
+	// Ticked is the end of a poll, once per poll however it ended. It runs on
+	// the poll's goroutine, so it must return at once: startup hands the
+	// enrollment sweep a signal and runs the sweep elsewhere.
+	Ticked func()
 }
 
 func (h PollHooks) complete() bool {
 	return h.Refused != nil && h.Halted != nil && h.Failure != nil && h.Adopted != nil && h.Fenced != nil &&
-		h.Repinned != nil && h.Expired != nil && h.Unreadable != nil
+		h.Repinned != nil && h.Expired != nil && h.Unreadable != nil && h.Ticked != nil
 }
 
 // signerSource is what the poll needs of send.Client.
@@ -123,6 +127,7 @@ func (l *Live) poll(ctx context.Context, src signerSource, h PollHooks, after ti
 	for {
 		last := l.now()
 		p.tick(ctx)
+		h.Ticked()
 		if !l.wait(ctx, after, last) {
 			return
 		}

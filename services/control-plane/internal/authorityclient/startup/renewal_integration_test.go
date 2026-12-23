@@ -130,10 +130,10 @@ func newRenewal(t *testing.T, db *sql.DB) *renewal {
 	log, sink := newLog()
 	rw.sink = sink
 	ctx, cancel := context.WithCancel(context.Background())
-	live, wait, err := launch(ctx, cfg, db, rw.events, log)
+	running, wait, err := launch(ctx, cfg, db, rw.events, log, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { cancel(); wait() })
-	rw.live = live
+	rw.live = running.Live()
 	rw.logged("account authority delegation adopted", map[string]any{"gen": float64(0), "serial": float64(1)})
 	rw.signsWith(r.CAK)
 	return rw

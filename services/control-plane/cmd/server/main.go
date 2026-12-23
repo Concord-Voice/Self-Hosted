@@ -419,7 +419,8 @@ func runControlPlane() (runErr error) {
 	natsClient := runtime.natsClient
 	waitVoiceCommandTransport := startVoiceCommandTransportWorker(cleanupCtx, db, cfg.NATSUrl, log)
 	waitVoiceCommandOutbox := startVoiceCommandOutboxWorker(cleanupCtx, db, cfg.NATSUrl, log)
-	waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger)
+	// No enrollment yet: the enroll_new routes wire their factory here.
+	_, waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger, nil)
 	if err != nil {
 		cleanupCancel()
 		waitVoiceCommandOutbox()

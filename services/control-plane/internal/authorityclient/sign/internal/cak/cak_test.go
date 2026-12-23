@@ -184,6 +184,9 @@ func quietHooks(t *testing.T) authorityclient.PollHooks {
 		Repinned:   func(n int) { t.Log("repinned", n) },
 		Expired:    func(gen, serial uint64) { t.Log("expired", gen, serial) },
 		Unreadable: func() { t.Log("trust unreadable") },
+		Ticked: func() {
+			// The tests run no sweep.
+		},
 	}
 }
 
