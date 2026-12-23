@@ -15774,7 +15774,9 @@ paths:
             Validation error. Includes an inline `icon_url` or `banner_url` that is over the size
             limit, is not a base64 `data:image/` URL declaring PNG, JPEG, GIF or WebP, or whose
             bytes are not one of those formats. Animation is detected from the decoded bytes, not
-            the declared MIME type, and an image the server cannot classify is refused.
+            the declared MIME type, and an image the server cannot classify is refused. An inline
+            image whose dimensions cannot be read, or that is over 10,000 px per side or 50
+            megapixels, is refused too.
           content:
             application/json:
               schema:
@@ -15782,8 +15784,8 @@ paths:
         '403':
           description: >-
             An inline `icon_url` or `banner_url` that animates (a multi-frame GIF, an APNG or an
-            animated WebP) (#3856). A new server starts below Mach, so an animated banner is always
-            refused here, and an animated icon is refused at every tier. Static inline images are
+            animated WebP) on a server whose starting tier does not allow it (#3856). A self-hosted
+            instance's tier allows both; Groundspeed allows neither. Static inline images are
             accepted.
           content:
             application/json:
@@ -16005,6 +16007,12 @@ paths:
                     - owner
                     - admin
                     - member
+        '400':
+          description: Invalid server ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
           description: Not a member of this server
           content:
@@ -16074,8 +16082,9 @@ paths:
 
 
             The same status also refuses an inline `data:image/` icon or banner that animates (#3856):
-            `animated_not_supported` for an icon at every tier, `animated_server_banner_mach` for a
-            banner on a server whose tier lacks animated banners. Static inline images are accepted.
+            `animated_server_icon_mach` for an icon on a server whose tier lacks animated icons,
+            `animated_server_banner_mach` for a banner on a server whose tier lacks animated
+            banners. Static inline images are accepted.
 
 
             The same status also refuses setting or changing `server_tag` on a server whose tier
@@ -16106,7 +16115,8 @@ paths:
             that violates Airspace directory content filtering (`directory_listing_disallowed` or
             `directory_listing_reserved`). Animation is detected from
             the decoded bytes, not the declared MIME type, and an image the server cannot classify
-            is refused.
+            is refused. An inline image whose dimensions cannot be read, or that is over 10,000 px
+            per side or 50 megapixels, is refused too.
           content:
             application/json:
               schema:
@@ -26006,10 +26016,10 @@ components:
         code:
           type: string
           description: >-
-            `animated_not_supported` for an icon (no tier may animate one);
-            `animated_server_banner_mach` for a banner on a server below Mach.
+            `animated_server_icon_mach` for an icon and `animated_server_banner_mach` for a banner,
+            each on a server below Mach.
           enum:
-          - animated_not_supported
+          - animated_server_icon_mach
           - animated_server_banner_mach
       required:
       - error
@@ -27130,15 +27140,16 @@ components:
           type: string
           nullable: true
           description: >-
-            Static `data:image/` URL (PNG, JPEG, GIF or WebP, max 5 MiB). An animated icon is
-            refused with a 403.
+            Static `data:image/` URL (PNG, JPEG, GIF or WebP, max 5 MiB, 10,000 px per side and 50
+            megapixels). An animated icon is refused with a 403 unless the new server's starting
+            tier allows animated icons (a self-hosted instance's tier does; Groundspeed does not).
         banner_url:
           type: string
           nullable: true
           description: >-
-            Static `data:image/` URL (PNG, JPEG, GIF or WebP, max 5 MiB). An animated banner is
-            refused with a 403 unless the new server's starting tier allows animated banners (a
-            self-hosted instance's tier does; Groundspeed does not).
+            Static `data:image/` URL (PNG, JPEG, GIF or WebP, max 5 MiB, 10,000 px per side and 50
+            megapixels). An animated banner is refused with a 403 unless the new server's starting
+            tier allows animated banners (a self-hosted instance's tier does; Groundspeed does not).
     UpdateServerRequest:
       type: object
       required:
@@ -27152,16 +27163,18 @@ components:
           type: string
           nullable: true
           description: >-
-            The server's uploaded icon URL, a `data:image/` URL, or null to remove. An animated
-            inline icon is refused with a 403 at every tier. Re-sending the inline value the server
-            already stores is a no-op.
+            The server's uploaded icon URL, a `data:image/` URL, or null to remove. An inline
+            image is limited to 10,000 px per side and 50 megapixels. An animated inline icon is
+            refused with a 403 unless the server's tier allows animated icons. Re-sending the inline
+            value the server already stores is a no-op.
         banner_url:
           type: string
           nullable: true
           description: >-
-            The server's uploaded banner URL, a `data:image/` URL, or null to remove. An animated
-            inline banner is refused with a 403 unless the server's tier allows animated banners.
-            Re-sending the inline value the server already stores is a no-op.
+            The server's uploaded banner URL, a `data:image/` URL, or null to remove. An inline
+            image is limited to 10,000 px per side and 50 megapixels. An animated inline banner is
+            refused with a 403 unless the server's tier allows animated banners. Re-sending the
+            inline value the server already stores is a no-op.
         server_tag:
           allOf:
           - $ref: '#/components/schemas/ServerTag'
