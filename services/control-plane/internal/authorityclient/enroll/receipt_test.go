@@ -702,6 +702,67 @@ func TestReceiptConflictBlocks(t *testing.T) {
 	requireBlocked(t, f.db, a.user, "request_conflict", "none")
 }
 
+// A committed record whose answer is not a committed message is refused
+// like an answer that does not verify: blocked, receipt refused.
+func TestReceiptRefusesAnUndecodableCommittedAnswer(t *testing.T) {
+	f := newFixture(t)
+	a := f.newAccount(t, "")
+	body := f.sign(t, a)
+	_, signal := f.receipt(t, f.e, a, body, "committed", []byte("not a committed answer"))
+	assert.Equal(t, authorityclient.SignalReceiptRefused, signal)
+	requireBlocked(t, f.db, a.user, "receipt_mismatch", "refused")
+}
+
+// Apply runs only for a final state: a state that is not final fails the
+// receipt and leaves the binding pending.
+func TestReceiptRefusesAStateThatIsNotFinal(t *testing.T) {
+	f := newFixture(t)
+	a := f.newAccount(t, "")
+	body := f.sign(t, a)
+	tx, err := f.db.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	proceed, err := f.e.Prepare(t.Context(), tx, body)
+	require.NoError(t, err)
+	require.True(t, proceed)
+	signal, err := f.e.Apply(t.Context(), tx, body, "pending", nil)
+	assert.Error(t, err)
+	assert.Empty(t, signal)
+	require.NoError(t, tx.Rollback())
+	b := bindingOf(t, f.db, a.user)
+	assert.Equal(t, string(keystatus.Pending), b.status)
+	assert.Equal(t, "none", b.receipt)
+}
+
+// Prepare bounds the lock waits, then refuses a stored row that is not a
+// readable enroll_new before it locks anything.
+func TestPrepareRefusesAnUnreadableStoredRequest(t *testing.T) {
+	db, _ := enrollDB(t)
+	tx, err := db.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	proceed, err := (&Enroller{}).Prepare(t.Context(), tx, []byte("not a submit"))
+	assert.ErrorIs(t, err, errStored)
+	assert.False(t, proceed)
+}
+
+// A readable enroll_new for an account with no binding row is not this
+// receipt's: Apply writes nothing and raises nothing, whatever the state.
+func TestReceiptIgnoresAnAccountWithNoBinding(t *testing.T) {
+	db, _ := enrollDB(t)
+	built := builtEnrollNew(t)
+	tx, err := db.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	signal, err := (&Enroller{}).Apply(t.Context(), tx, built.Bytes, "conflict", nil)
+	require.NoError(t, err)
+	assert.Empty(t, signal)
+	var n int
+	require.NoError(t, tx.QueryRowContext(t.Context(), `SELECT count(*) FROM account_key_bindings WHERE user_id = $1`,
+		built.Parts.Intent.AccountID).Scan(&n))
+	assert.Zero(t, n)
+}
+
 func TestReceiptOrphanForAnErasedAccount(t *testing.T) {
 	f := newFixture(t)
 	a := f.newAccount(t, "")

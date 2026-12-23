@@ -407,6 +407,23 @@ func TestChallengeRefusesIneligible(t *testing.T) {
 		assert.Equal(t, codeAlreadyEnrolled, body["code"])
 		requireNoChallenge(t, a.user)
 	})
+	t.Run("no users row", func(t *testing.T) {
+		status, body := f.e.Challenge(t.Context(), uuid.NewString(), "")
+		assert.Equal(t, http.StatusForbidden, status)
+		assert.Equal(t, codeNotEligible, body["code"])
+	})
+	t.Run("no public key", func(t *testing.T) {
+		a := f.newAccount(t, "")
+		_, err := f.admin.ExecContext(t.Context(), `DELETE FROM public_keys WHERE user_id = $1`, a.user)
+		require.NoError(t, err)
+		_, err = f.db.ExecContext(t.Context(), `UPDATE account_key_bindings SET challenge_digest = NULL,
+			challenge_expires_at = NULL WHERE user_id = $1`, a.user)
+		require.NoError(t, err)
+		status, body := f.e.Challenge(t.Context(), a.user, "")
+		assert.Equal(t, http.StatusUnprocessableEntity, status)
+		assert.Equal(t, codeKeyMismatch, body["code"])
+		requireNoChallenge(t, a.user)
+	})
 	t.Run("a key that is not an EK", func(t *testing.T) {
 		a := f.newAccount(t, "")
 		_, err := f.db.ExecContext(t.Context(), `UPDATE public_keys SET public_key = $2 WHERE user_id = $1`,
