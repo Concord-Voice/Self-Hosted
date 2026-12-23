@@ -153,7 +153,7 @@ Behind `AuthRequired` and `RateLimitByUser` at 3 per minute, as `PUT /me/keys`. 
 
 1. `TxSign` runs as today: `Live.Signing`, then parse, realm, `sameAccount` against the authenticated id, then `credepoch.GuardTx` (users `FOR SHARE`), then `outbox.ClaimForWriteTx`. The same intent under the same request id returns the stored row here, before any precondition.
 2. The `enroll_new` precondition runs, in this order:
-   - the request is a `submit` on the registration lane;
+   - the request is a `submit` on the registration lane, and its request id is no account's id (§ 8), else 400 `Invalid enrollment request`;
    - the binding row exists, is locked `FOR UPDATE` and carries a marker, else 403 `authority_enroll_not_eligible`;
    - it is `unenrolled`, else 409 `authority_enroll_pending` or 409 `authority_already_enrolled`;
    - the EK binding names the account and realm and has generation 1 and algorithm `rsa-oaep-4096-sha256`;

@@ -215,6 +215,37 @@ func TestEnrollNeverReadsTheAccountFromTheBody(t *testing.T) {
 	requireNothingStored(t, f.db, victim.user)
 }
 
+// The request id is a v4 UUID the client chooses, and it becomes the outbox
+// key, the events' evidence reference and a log value. One that names an
+// account, the caller's or another's, would put an account id in each (spec
+// § 8), so the precondition answers it as an invalid request and stores
+// nothing.
+func TestEnrollRefusesARequestIDThatNamesAnAccount(t *testing.T) {
+	f := newSubmitFixture(t)
+	other := f.newAccount(t, "")
+	for name, id := range map[string]func(a *account) string{
+		"its own id":           func(a *account) string { return a.user },
+		"another account's id": func(*account) string { return other.user },
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := f.newAccount(t, "")
+			s := sameKeySpec(a.built.EKSPKI)
+			s.RequestID = id(a)
+			built := a.acct.Build(t, s)
+			require.Equal(t, s.RequestID, built.Parts.Intent.RequestID)
+			status, body := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(built)))
+			assert.Equal(t, http.StatusBadRequest, status)
+			assert.Equal(t, map[string]string{"error": msgInvalid}, body)
+			requireNothingStored(t, f.db, a.user)
+			requireNothingStored(t, f.db, other.user)
+
+			// Control: the same account, key and challenge under a fresh id.
+			status, body = f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.acct.Build(t, sameKeySpec(a.built.EKSPKI)))))
+			assert.Equal(t, http.StatusAccepted, status, body)
+		})
+	}
+}
+
 // requireChallengeFailed asserts the challenge refusal's answer.
 func requireChallengeFailed(t *testing.T, status int, body map[string]string) {
 	t.Helper()

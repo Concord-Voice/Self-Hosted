@@ -56,6 +56,10 @@ const (
 		COALESCE(challenge_expires_at > NOW(), FALSE)
 		FROM account_key_bindings WHERE user_id = $1 FOR UPDATE`
 	enrollKeySQL = `SELECT public_key, key_version FROM public_keys WHERE user_id = $1 FOR SHARE`
+	// enrollRequestIDSQL asks whether the request id is an account's id. It
+	// takes no lock: an account id is drawn at random by the server, so none
+	// created later can be one a client chose.
+	enrollRequestIDSQL = `SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)`
 	// enrollUserSQL reads the users row GuardTx already holds FOR SHARE.
 	enrollUserSQL = `SELECT mfa_enabled, password_login_disabled, credential_epoch FROM users WHERE id = $1`
 	// enrollPendingSQL moves the locked unenrolled binding to pending with
@@ -88,6 +92,16 @@ func enrollNew(ctx context.Context, tx *sql.Tx, req *Request) error {
 	ekb, err := ac.DecodeEKBinding(req.Submit.EKBinding)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrEnrollShape, err)
+	}
+	// The client chooses the request id, and it becomes the outbox key, the
+	// events' evidence reference and a log value: one that names an account
+	// would put an account id in each (spec § 8).
+	var namesAccount bool
+	if err := tx.QueryRowContext(ctx, enrollRequestIDSQL, in.RequestID).Scan(&namesAccount); err != nil {
+		return fmt.Errorf("txsign: check the request id: %w", err)
+	}
+	if namesAccount {
+		return fmt.Errorf("%w: the request id names an account", ErrEnrollShape)
 	}
 
 	lock, err := lockEnrollable(ctx, tx, req.UserID)
