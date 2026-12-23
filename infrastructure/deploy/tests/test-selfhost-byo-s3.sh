@@ -85,12 +85,13 @@ except ImportError:
 # entrypoint with softened TURN_SECRET guards, the BuildKit v0.34.1-rootless pin, and
 # the dormant iOS App Attest env mapping (ADR-0010 D17), and the production
 # media-plane restatement of CONTROL_PLANE_URL/JWT_SECRET/PORT for the colours,
-# the control-plane 8080 loopback-only publication (#275), and the ten
-# optional control-plane phone MFA environment mappings (#616).
+# the control-plane 8080 loopback-only publication (#275), the ten
+# optional control-plane phone MFA environment mappings (#616), and the
+# UPLOAD_MAX_SIZE mapping without a default (#797).
 # Keep explicit digests so source
 # changes require baseline review. Snapshot all inputs to detect test-side mutations.
 SOURCE_HASHES = {
-    "docker-compose.yml": "".join(('0246b9ce', 'ed4d3af6', '285286ef', '89e325b0', '66c3f4ae', '890596c7', 'b2aaad86', 'be5f0060')),
+    "docker-compose.yml": "".join(('f3bebb8e', '930ed701', 'f25ff582', 'd0382ba9', '2d768f96', 'e83cb18b', 'f6cff3fe', 'b94d7ee8')),
     "docker-compose.production.yml": "".join(('328d11b9', '42ad21b4', '0f6e5f7a', 'eca20c67', '111093d6', 'a7c0f362', 'e8d385c1', '4f50392f')),
 }
 SOURCE_FILES = tuple(SOURCE_HASHES) + ("docker-compose.selfhost.yml",)
