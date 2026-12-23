@@ -385,7 +385,10 @@ class UploadIdOutputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             values = {**dict.fromkeys(step['env'], ''), 'RUNNER_TEMP': directory, 'SCAN_EVIDENCE_DIR': directory,
                       'SELECTION_JSON': '{}', 'JOBS_JSON': '{"build":"success"}', 'COVERAGE_JSON': '{}',
-                      'SARIF_IDS_JSON': '{"eslint":"id-eslint"}', 'OSV_SARIF_ID': 'id-osv'}
+                      # The OSV job's own output wins over any entry of that name in the map.
+                      'SARIF_IDS_JSON': json.dumps({'eslint': 'id-eslint',
+                                                    '.github/workflows/osv-scanner.yml:osv-scan': 'other'}),
+                      'OSV_SARIF_ID': 'id-osv'}
             subprocess.run(['bash', '-c', 'python3() { :; }\n' + step['run']], check=True, env={**os.environ, **values})
             jobs = json.loads(Path(directory, 'scan-jobs.json').read_text())
         self.assertEqual('success', jobs['build'])
