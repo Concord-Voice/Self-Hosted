@@ -168,7 +168,7 @@ func storeWebAuthnRegistrationSession(t *testing.T, rdb *redis.Client, userID st
 	})
 	require.NoError(t, err)
 	require.NoError(t, rdb.Set(context.Background(), fmt.Sprintf(redisKeyWebAuthnReg, userID),
-		`{"session":`+strconv.Quote(string(sessionJSON))+`,"credential_name":"new-key","credential_type":"hardware"}`, time.Minute).Err())
+		`{"session":`+strconv.Quote(string(sessionJSON))+`,"credential_name":"new-key","credential_type":"hardware","mfa_proved":true}`, time.Minute).Err())
 }
 
 func seedWebAuthnCredentials(t *testing.T, db *sql.DB, userID string, n int) {
