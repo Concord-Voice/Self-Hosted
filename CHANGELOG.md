@@ -40,6 +40,10 @@ This release simplifies how the media plane gets its voice and video worker.
 
 - **Presence:** A user who goes offline or invisible while a call or voice channel is reconnecting no longer disconnects every connected app on that server instance. Only the people who could see that user's activity are updated, including anyone who has since lost access to it. Someone who never saw it is no longer told or disconnected when it ends.
 
+### Security
+
+- **Admin console:** The server now accepts browser requests to `/admin` only from the console's own address, as listed in `ADMIN_WEBAUTHN_RP_ORIGINS`. Requests from the origins in `ALLOWED_ORIGINS` get a 403.
+
 ## [0.6.0] - 2026-12-22
 
 Server owners can now mark channels as NSFW, list a server in the public directory and set a custom invite link. This release also closes gaps in how sign-in, session refresh and MFA setup handle MFA that is turned on at the same moment. Before you upgrade, read the breaking change below: Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys, and people who use it are asked to update.
@@ -88,7 +92,6 @@ Server owners can now mark channels as NSFW, list a server in the public directo
 - **MFA:** An authenticator app or security key whose setup began before you turned on MFA now needs your existing factor before it is added, and a session that was signed out can no longer finish an MFA setup.
 - **Container images:** The media plane and the admin portal build now use Node.js 26.15.1, which fixes a critical memory corruption flaw in `JSON.parse` that a remote client can trigger ([CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability)). Update every server that runs the media plane.
 - **Phone MFA:** Installations with an account policy can now block the use of a code or saved approval after the original permission expires or is withdrawn ([#700](https://github.com/Concord-Voice/Self-Hosted/issues/700)).
-- **Admin console:** The server now accepts browser requests to `/admin` only from the console's own address, as listed in `ADMIN_WEBAUTHN_RP_ORIGINS`. Requests from the origins in `ALLOWED_ORIGINS` get a 403.
 
 ## [0.5.0] - 2026-12-17
 
