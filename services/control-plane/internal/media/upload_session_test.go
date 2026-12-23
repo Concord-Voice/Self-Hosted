@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -1097,13 +1098,46 @@ func TestUploadSession_Init429OnByteBudget(t *testing.T) {
 	ss := setupSessionTest(t)
 	userID, _, channelID := ss.channelContext(t, "sess_429_budget")
 
-	// Burn the budget directly rather than by uploading a gigabyte.
+	// Burn the budget directly rather than by uploading gigabytes.
 	require.NoError(t, ss.rdb.IncrBy(
 		t.Context(), attachBudgetKey(userID), uploadBudgetBytesPerWindow).Err())
 
 	w := ss.doInit(userID, initBody(channelID, 2048))
 	assert.Equal(t, http.StatusTooManyRequests, w.Code, "body: %s", w.Body.String())
 	assert.Zero(t, ss.fake.openUploadCount())
+}
+
+// A maximum-size file must still fit after an ordinary small upload in the same window.
+func TestUploadSession_ByteBudgetAdmitsAPremiumFileAfterASmallOne(t *testing.T) {
+	ss := setupSessionTest(t)
+	ss.handler.tiers = tierStub{entitlements.TierPremium}
+	userID, _, channelID := ss.channelContext(t, "sess_budget_small_then_cap")
+	premiumCap := entitlements.For(entitlements.TierPremium).MaxAttachmentBytes
+
+	ss.initOK(t, userID, channelID, 4096)
+	ss.initOK(t, userID, channelID, premiumCap)
+
+	assert.Equal(t, 4096+premiumCap, budgetUsed(t, ss, userID))
+}
+
+// One window holds four premium-cap files and no more; cancelling frees the slot, never the budget.
+func TestUploadSession_ByteBudgetHoldsExactlyFourPremiumFiles(t *testing.T) {
+	ss := setupSessionTest(t)
+	ss.handler.tiers = tierStub{entitlements.TierPremium}
+	userID, _, channelID := ss.channelContext(t, "sess_budget_four_caps")
+	premiumCap := entitlements.For(entitlements.TierPremium).MaxAttachmentBytes
+
+	for i := 0; i < 4; i++ {
+		sessionID, _ := ss.initOK(t, userID, channelID, premiumCap)
+		require.Equal(t, http.StatusNoContent, ss.doCancel(userID, sessionID).Code)
+	}
+	opened := ss.fake.newMultipartUploadCount()
+
+	w := ss.doInit(userID, initBody(channelID, 1))
+	assert.Equal(t, http.StatusTooManyRequests, w.Code, "body: %s", w.Body.String())
+	assert.Contains(t, w.Body.String(), "Upload byte budget exhausted")
+	assert.Equal(t, 4*premiumCap, budgetUsed(t, ss, userID))
+	assert.Equal(t, opened, ss.fake.newMultipartUploadCount(), "the refused init must not open a multipart upload")
 }
 
 func TestUploadSession_502OnObjectStoreError(t *testing.T) {

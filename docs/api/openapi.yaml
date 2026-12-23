@@ -11200,7 +11200,7 @@ paths:
 
         Rate limit: 10 per minute, FAIL-CLOSED — this is where the per-user byte budget
 
-        (1 GiB per 10 minutes) and the concurrent-session cap (3) are reserved, and a budget that
+        (4 GiB per 10 minutes) and the concurrent-session cap (3) are reserved, and a budget that
 
         cannot be read cannot be enforced.
 

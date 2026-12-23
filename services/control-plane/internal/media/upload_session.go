@@ -72,8 +72,11 @@ const (
 	maxOpenUploadSessions = 3
 
 	// uploadBudgetBytesPerWindow is the fail-closed ingress budget reserved at
-	// init, in DECLARED plaintext bytes, per uploadBudgetWindow.
-	uploadBudgetBytesPerWindow int64 = 1 << 30 // 1 GiB
+	// init, in DECLARED plaintext bytes, per uploadBudgetWindow. It is four times
+	// the largest tier file cap (premium MaxAttachmentBytes, 1 GiB), so one window
+	// holds four maximum-size files. Raise both together: at 1:1, any earlier
+	// upload in the window refuses a maximum-size file.
+	uploadBudgetBytesPerWindow int64 = 4 << 30 // 4 GiB
 	uploadBudgetWindow               = 10 * time.Minute
 
 	// initRequestMaxBytes caps the init JSON body. Every ingress control on this
