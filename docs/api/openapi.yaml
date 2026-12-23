@@ -21332,10 +21332,11 @@ paths:
       summary: Mint a single-use Pilot update ticket
       description: 'Issues a 60-second single-use opaque ticket for an eligible paid SaaS account
         to fetch Pilot channel manifests, binaries, and signature files. Self-hosted instances
-        and free accounts receive 403.'
+        and free accounts receive 403. Enforces X-Attestation-Token and X-Session-ID when
+        REQUIRE_CLIENT_ATTESTATION is enabled.'
       operationId: issuePilotUpdateTicket
       security:
-      - bearerAuth: []
+      - BearerAuth: []
       responses:
         '200':
           description: Single-use Pilot update ticket issued.

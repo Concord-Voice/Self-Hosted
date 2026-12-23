@@ -49,7 +49,7 @@ func (s *stubPilotStore) PresignedGetURLWithParams(_ context.Context, key string
 	s.lastParams = reqParams
 	base := s.presignBase
 	if base == "" {
-		base = "https://e489155a831a9f9f30c8c581e7f4b207.r2.cloudflarestorage.com/concord-voice-pilot-releases-r2-us-east/"
+		base = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/concord-voice-pilot-releases-r2-us-east/"
 	}
 	return base + key + "?X-Amz-Expires=60", nil
 }
