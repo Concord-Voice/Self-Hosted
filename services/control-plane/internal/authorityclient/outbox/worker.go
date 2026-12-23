@@ -277,7 +277,8 @@ func (w *Worker) settle(ctx context.Context, c claim, v verdict) error {
 		applied, err := w.recordFinal(ctx, c.key, Outcome{State: v.state, Body: v.body})
 		// An update that applied raises the event even when the commit
 		// reported an error: the commit may have landed, and a duplicate
-		// event is better than a lost one.
+		// event is better than a lost one. recordFinal reports a commit that
+		// certainly rolled back as not applied.
 		if applied && (v.state == StateRejected || v.state == StateConflict) {
 			w.onSecurityEvent(c.key, v.state)
 		}
@@ -299,8 +300,10 @@ func (w *Worker) settle(ctx context.Context, c claim, v verdict) error {
 // record applied and Prepare returned proceed. An error from either method
 // rolls the whole transaction back, so the row stays pending and is sent
 // again. A non-empty signal goes to OnSignal once the record applied, even
-// when the commit result is unknown. A row whose op has no receipt records as
-// RecordOutcomeTx alone.
+// when the commit result is unknown; a commit that certainly rolled back
+// (rolledBack) raises no signal and reports the record as not applied, so
+// settle raises no security event for it either. A row whose op has no
+// receipt records as RecordOutcomeTx alone.
 func (w *Worker) recordFinal(ctx context.Context, key Key, o Outcome) (applied bool, err error) {
 	tx, err := w.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -332,6 +335,9 @@ func (w *Worker) recordFinal(ctx context.Context, key Key, o Outcome) (applied b
 		}
 	}
 	commitErr := tx.Commit()
+	if commitErr != nil && rolledBack(commitErr) {
+		return false, fmt.Errorf("outbox: commit record: %w", commitErr)
+	}
 	if signal != "" {
 		w.receipts.OnSignal(key, signal)
 	}
@@ -339,6 +345,15 @@ func (w *Worker) recordFinal(ctx context.Context, key Key, o Outcome) (applied b
 		return applied, fmt.Errorf("outbox: commit record: %w", commitErr)
 	}
 	return applied, nil
+}
+
+// rolledBack reports whether a commit error means the transaction certainly
+// did not commit: database/sql answers ErrTxDone for a transaction its
+// context already rolled back, and the context's error when that context
+// ended before COMMIT was sent. Any other commit error is ambiguous.
+func rolledBack(err error) bool {
+	return errors.Is(err, sql.ErrTxDone) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 // recorded reads key's row: its outcome when resolved, ErrPending while

@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
+	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
@@ -30,6 +31,8 @@ type fakeReceipt struct {
 	signal  string
 	// failPrepare and failApply fail that many calls before succeeding.
 	failPrepare, failApply int
+	// onApply, when set, runs at the end of each Apply.
+	onApply func()
 
 	mu    sync.Mutex
 	calls []string
@@ -73,6 +76,9 @@ func (f *fakeReceipt) Apply(ctx context.Context, tx *sql.Tx, body []byte, state 
 	if f.failApply > 0 {
 		f.failApply--
 		return "", errReceipt
+	}
+	if f.onApply != nil {
+		f.onApply()
 	}
 	return f.signal, nil
 }
@@ -270,6 +276,40 @@ func TestReceiptSignalAfterApply(t *testing.T) {
 				return
 			}
 			assert.Equal(t, []string{r.RequestID.String() + "/" + signal}, sig.all())
+		})
+	}
+}
+
+// A commit that certainly rolled back raises no signal and no security
+// event. The context ends after Apply and before COMMIT, so database/sql
+// rolls the transaction back and Commit answers its error: the row stays
+// pending and is sent again.
+func TestCertainRollbackRaisesNoSignalOrEvent(t *testing.T) {
+	db := outboxDB(t)
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   func(t *testing.T, key Key) []byte
+	}{
+		{"committed", http.StatusOK, committedBody},
+		{"rejected", http.StatusBadRequest, func(t *testing.T, _ Key) []byte { return envelope(t, ac.ErrorBadSignature) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := receiptRow(t, db)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f := &fakeReceipt{key: r.Key, proceed: true, signal: "authority_signal", onApply: cancel}
+			w, _, ev, sig := receiptWorker(t, db, &answer{t: t, status: tc.status, body: tc.body(t, r.Key)}, f)
+
+			_, err := w.Deliver(ctx, r.Key)
+			require.Error(t, err)
+			assert.True(t, rolledBack(err), "the commit certainly rolled back: %v", err)
+			assert.Len(t, f.got, 1, "Apply ran")
+			assert.Empty(t, sig.all(), "no signal for a record that rolled back")
+			ev.mu.Lock()
+			assert.Empty(t, ev.security, "no security event for a record that rolled back")
+			ev.mu.Unlock()
+			assert.Equal(t, StatePending, stateOf(t, db, r.Key))
 		})
 	}
 }
