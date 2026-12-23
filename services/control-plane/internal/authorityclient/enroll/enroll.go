@@ -11,12 +11,64 @@
 package enroll
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/lib/pq"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/sign/txsign"
+	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
+)
+
+// The route's answer codes (spec § 5.2).
+const (
+	codeNotEligible     = "authority_enroll_not_eligible"
+	codePending         = "authority_enroll_pending"
+	codeAlreadyEnrolled = "authority_already_enrolled"
+	codeRequestConflict = "authority_request_conflict"
+	codeKeyMismatch     = "authority_enroll_key_mismatch"
+	codeUnavailable     = "authority_unavailable"
+	codeBusy            = "authority_busy"
+)
+
+// The route's answer messages. 401 is the users package's unauthorized
+// answer.
+const (
+	msgInvalid         = "Invalid enrollment request"
+	msgUnauthorized    = "Unauthorized"
+	msgNotEligible     = "This account is not eligible to enroll its key"
+	msgPending         = "This account's key enrollment is pending"
+	msgAlreadyEnrolled = "This account's key is already enrolled"
+	msgRequestConflict = "This request id is already used by another enrollment"
+	msgKeyMismatch     = "The enrollment's key does not match the account's key"
+	msgUnavailable     = "The account authority is unavailable"
+	msgBusy            = "The account authority is busy, try again"
+	msgFailed          = "Failed to enroll the key"
+)
+
+const (
+	// classSubmitted is the info line of a committed submit; classSubmitFailed
+	// the error line of a 500, which carries the class only.
+	classSubmitted    = "enroll_submitted"
+	classSubmitFailed = "enroll_submit_failed"
+	// deliverBound is how long the route waits for the authority's answer.
+	deliverBound = 5 * time.Second
+	// statePending is Deliver's answer while the row is pending.
+	statePending = "pending"
+	// sqlstateLockTimeout is lock_not_available, the 3 s bound's error.
+	sqlstateLockTimeout = "55P03"
 )
 
 // Runtime is what the package needs of the running authority client: the
@@ -50,3 +102,133 @@ func New(rt Runtime, db *sql.DB) (*Enroller, error) {
 	}
 	return &Enroller{rt: rt, live: live, log: log, db: db}, nil
 }
+
+// request is the route's body: the client's half of an enroll_new submit,
+// each field standard base64.
+type request struct {
+	Intent       []byte `json:"intent"`
+	SigCandidate []byte `json:"sig_candidate"`
+	EKBinding    []byte `json:"ek_binding"`
+	EKBindingSig []byte `json:"ek_binding_sig"`
+	DeviceIntent []byte `json:"device_intent"`
+	SigNewDevice []byte `json:"sig_new_device"`
+}
+
+// decodeRequest reads the body as exactly one request object with no
+// unknown field, and returns its submit when the intent decodes as an
+// enroll_new: the route signs no other operation. It reads no account from
+// the body; TxSign refuses an intent for another account than the session's.
+func decodeRequest(body []byte) (*ac.Submit, bool) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	var r request
+	if err := dec.Decode(&r); err != nil {
+		return nil, false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	in, err := ac.DecodeIntent(r.Intent)
+	if err != nil || in.Op != ac.OpEnrollNew {
+		return nil, false
+	}
+	return &ac.Submit{Intent: r.Intent, SigCandidate: r.SigCandidate, EKBinding: r.EKBinding,
+		EKBindingSig: r.EKBindingSig, DeviceIntent: r.DeviceIntent, SigNewDevice: r.SigNewDevice}, true
+}
+
+// Enroll is the route backend of POST /api/v1/users/me/keys/enrollment for
+// the session's user userID and its credential-epoch claim tokenEpoch (""
+// when absent). It signs and stores the body's enroll_new in one
+// transaction, then waits up to 5 s for the authority's answer: 202 with
+// key_status pending while the row is pending or the wait fails, else 200
+// with the status the receipt wrote. It returns the status and the JSON
+// body, which never echoes the input.
+func (e *Enroller) Enroll(ctx context.Context, userID, tokenEpoch string, body []byte) (int, map[string]string) {
+	sub, ok := decodeRequest(body)
+	if !ok {
+		return http.StatusBadRequest, map[string]string{"error": msgInvalid}
+	}
+	account, requestID, err := e.submit(ctx, userID, tokenEpoch, sub)
+	if err != nil {
+		return e.answer(err)
+	}
+	e.log.Info("account authority enrollment submitted", "request_id", requestID, "class", classSubmitted)
+
+	dctx, cancel := context.WithTimeout(ctx, deliverBound)
+	state, err := e.rt.Deliver(dctx, account, requestID)
+	cancel()
+	if err != nil || state == statePending {
+		return http.StatusAccepted, map[string]string{"request_id": requestID, "key_status": string(keystatus.Pending)}
+	}
+	status, err := keystatus.StatusOf(ctx, e.db, account)
+	if err != nil {
+		return e.answer(err)
+	}
+	return http.StatusOK, map[string]string{"request_id": requestID, "key_status": string(status)}
+}
+
+// submit runs TxSign in one READ COMMITTED transaction whose first statement
+// bounds its lock waits at 3 s, and commits only when TxSign stored the row.
+// It returns the stored row's account and request ids.
+func (e *Enroller) submit(ctx context.Context, userID, tokenEpoch string, sub *ac.Submit) (account, requestID string, err error) {
+	tx, err := e.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return "", "", fmt.Errorf("enroll: begin the submit: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, fmt.Errorf("enroll: roll back the submit: %w", rbErr))
+		}
+	}()
+	if _, err := tx.ExecContext(ctx, lockTimeoutSQL); err != nil {
+		return "", "", fmt.Errorf("enroll: bound the submit's lock waits: %w", err)
+	}
+	row, err := txsign.TxSign(ctx, tx, txsign.Request{Live: e.live, UserID: userID, TokenEpoch: tokenEpoch,
+		Actor: ac.ActorUser, Lane: send.LaneRegistration, AssertedAt: time.Now(), Submit: sub})
+	if err != nil {
+		return "", "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", "", fmt.Errorf("enroll: commit the submit: %w", err)
+	}
+	return row.AccountID.String(), row.RequestID.String(), nil
+}
+
+// answer is answerFor, with a 500 logged by its class alone.
+func (e *Enroller) answer(err error) (int, map[string]string) {
+	status, body := answerFor(err)
+	if status == http.StatusInternalServerError {
+		e.log.Error("account authority enrollment failed", "class", classSubmitFailed)
+	}
+	return status, body
+}
+
+// answerFor maps a submit's error to the route's answer.
+func answerFor(err error) (int, map[string]string) {
+	var pqErr *pq.Error
+	switch {
+	case errors.Is(err, authorityclient.ErrSigningFenced), errors.Is(err, txsign.ErrCAK):
+		return http.StatusServiceUnavailable, coded(msgUnavailable, codeUnavailable)
+	case errors.As(err, &pqErr) && string(pqErr.Code) == sqlstateLockTimeout:
+		return http.StatusServiceUnavailable, coded(msgBusy, codeBusy)
+	case errors.Is(err, credepoch.ErrEpochMismatch), errors.Is(err, credepoch.ErrBlocked):
+		return http.StatusUnauthorized, map[string]string{"error": msgUnauthorized}
+	case errors.Is(err, txsign.ErrEnrollNotEligible):
+		return http.StatusForbidden, coded(msgNotEligible, codeNotEligible)
+	case errors.Is(err, txsign.ErrEnrollPending):
+		return http.StatusConflict, coded(msgPending, codePending)
+	case errors.Is(err, txsign.ErrAlreadyEnrolled):
+		return http.StatusConflict, coded(msgAlreadyEnrolled, codeAlreadyEnrolled)
+	case errors.Is(err, txsign.ErrRequestConflict):
+		return http.StatusConflict, coded(msgRequestConflict, codeRequestConflict)
+	case errors.Is(err, txsign.ErrEnrollKeyMismatch):
+		return http.StatusUnprocessableEntity, coded(msgKeyMismatch, codeKeyMismatch)
+	case errors.Is(err, txsign.ErrBody), errors.Is(err, txsign.ErrRealm), errors.Is(err, txsign.ErrAccount),
+		errors.Is(err, txsign.ErrEnrollShape):
+		return http.StatusBadRequest, map[string]string{"error": msgInvalid}
+	default:
+		return http.StatusInternalServerError, map[string]string{"error": msgFailed}
+	}
+}
+
+func coded(msg, code string) map[string]string { return map[string]string{"error": msg, "code": code} }
