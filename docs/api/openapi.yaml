@@ -5634,6 +5634,35 @@ paths:
                     type: string
                     description: Bumped when the server policy set changes.
                     example: '2026-10-01'
+                  customizedSettings:
+                    type: array
+                    description: >-
+                      User-visible settings that this self-hosted operator changed
+                      from their defaults. Omitted when there are none, and always
+                      on a hosted instance. Clients apply the settings they know,
+                      tell people about them, and ignore names they do not know.
+                    items:
+                      type: object
+                      required:
+                      - setting
+                      - value
+                      - default
+                      properties:
+                        setting:
+                          type: string
+                          description: >-
+                            attachmentMaxBytes is the per-file attachment limit in
+                            plaintext bytes (UPLOAD_MAX_SIZE). It replaces the plan
+                            limits for every user, in channels and direct messages.
+                          example: attachmentMaxBytes
+                        value:
+                          type: integer
+                          format: int64
+                          example: 52428800
+                        default:
+                          type: integer
+                          format: int64
+                          example: 1073741824
         '429':
           $ref: '#/components/responses/RateLimited'
   /dm/conversations:
@@ -11093,7 +11122,7 @@ paths:
 
         channel_id or conversation_id is required; channel uploads require the ATTACH_FILES permission.
 
-        Max upload size is server-configured (UPLOAD_MAX_SIZE, default 25 MB).
+        The size cap is the plan limit, or a lower self-hosted UPLOAD_MAX_SIZE.
 
         Rate limit: 30 requests per minute.
 
@@ -11202,7 +11231,7 @@ paths:
 
         Rate limit: 10 per minute, FAIL-CLOSED — this is where the per-user byte budget
 
-        (1 GiB per 10 minutes) and the concurrent-session cap (3) are reserved, and a budget that
+        (4 GiB per 10 minutes, or four files of a larger self-hosted UPLOAD_MAX_SIZE) and the concurrent-session cap (3) are reserved, and a budget that
 
         cannot be read cannot be enforced.
 
@@ -11265,8 +11294,8 @@ paths:
                   format: int64
                   description: >-
                     Total ciphertext length the client will upload. Checked against chunk_size and
-                    total_chunks, and against the user''s entitlement ceiling, BEFORE any storage is
-                    allocated.
+                    total_chunks, and against the user''s entitlement ceiling (or the limit a self-hosted
+                    operator set), BEFORE any storage is allocated.
       responses:
         '201':
           description: Session opened
@@ -11536,7 +11565,7 @@ paths:
       summary: Upload a profile banner image
       operationId: mediaUploadBanner
       description: 'Tier 1 authenticated upload. Image is resized to fit 1500x500 and re-encoded; max
-        raw upload 5 MiB for free users or 8 MiB for Supersonic users.
+        raw upload 5 MiB for free users or 10 MiB for Supersonic users.
 
         Rate limit: 5 requests per minute.
 

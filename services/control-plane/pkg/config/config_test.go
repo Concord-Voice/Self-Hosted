@@ -2014,3 +2014,34 @@ func TestRecoveryLegacyCodeParsing(t *testing.T) {
 	_, err := Load()
 	require.ErrorContains(t, err, "RECOVERY_LEGACY_CODE")
 }
+
+// UPLOAD_MAX_SIZE belongs to self-hosted operators. A value that cannot be
+// honoured stops startup instead of falling back to a cap nobody chose.
+func TestUploadMaxSize(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+	load := func(instance, raw string) (int64, error) {
+		t.Setenv("INSTANCE_TYPE", instance)
+		t.Setenv("UPLOAD_MAX_SIZE", raw)
+		cfg, err := Load()
+		if err != nil {
+			return 0, err
+		}
+		return cfg.InstanceUploadLimit(), nil
+	}
+	for raw, want := range map[string]int64{"": 0, "1048576": 1 << 20, " 52428800 ": 50 << 20, "4294967296": 4 << 30} {
+		got, err := load("self-hosted", raw)
+		require.NoError(t, err, raw)
+		assert.Equal(t, want, got, raw)
+	}
+	for _, raw := range []string{"0", "-1", "1048575", "4294967297", "500MB", "1e9", "99999999999999999999"} {
+		_, err := load("self-hosted", raw)
+		require.ErrorContains(t, err, "UPLOAD_MAX_SIZE", raw)
+	}
+	for _, raw := range []string{"52428800", "500MB"} {
+		got, err := load("saas", raw)
+		require.NoError(t, err, raw)
+		assert.Zero(t, got, "a hosted instance ignores UPLOAD_MAX_SIZE")
+	}
+	assert.Zero(t, (&Config{UploadMaxSize: 1 << 20}).InstanceUploadLimit())
+	assert.Zero(t, (*Config)(nil).InstanceUploadLimit())
+}

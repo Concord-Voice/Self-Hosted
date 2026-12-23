@@ -1597,6 +1597,62 @@ func TestDownloadAttachmentSuccess(t *testing.T) {
 	assert.Equal(t, "ciphertext", w.Body.String())
 }
 
+// slowStore serves an object that takes longer to read than the HTTP server's
+// WriteTimeout, as a large file on a slow link does.
+type slowStore struct {
+	*mockStore
+	delay time.Duration
+}
+
+type slowReader struct {
+	io.ReadCloser
+	delay time.Duration
+}
+
+func (s slowStore) GetObject(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	r, ct, err := s.mockStore.GetObject(ctx, key)
+	return slowReader{r, s.delay}, ct, err
+}
+
+func (r slowReader) Read(p []byte) (int, error) {
+	time.Sleep(r.delay)
+	return r.ReadCloser.Read(p)
+}
+
+func TestDownloadAttachmentOutlivesServerWriteTimeout(t *testing.T) {
+	ts := setupMediaTest(t)
+	owner := ts.createTestUser(t, "slowdownload")
+	channelID := ts.createTestChannel(t, ts.createTestServer(t, owner, "Slow Server"), "downloads")
+	fileID := uuid.New().String()
+	storageKey := fmt.Sprintf(fmtAttachmentsKey, fileID)
+	require.NoError(t, ts.store.PutObject(t.Context(), storageKey, bytes.NewReader([]byte("ciphertext")), 10, mimeOctetStream))
+	_, err := ts.db.Exec(
+		`INSERT INTO media_files (id, uploader_id, file_type, media_tier, mime_type, file_size, storage_key, key_version, channel_id)
+		 VALUES ($1, $2, 'file', 2, 'application/octet-stream', 10, $3, 1, $4)`,
+		fileID, owner, storageKey, channelID)
+	require.NoError(t, err)
+
+	const writeTimeout = 200 * time.Millisecond
+	h := NewHandler(ts.db, slowStore{ts.store, 2 * writeTimeout}, logger.New("test"), &config.Config{}, nil, freeTierStub{})
+	router := gin.New()
+	router.GET("/:file_id", func(c *gin.Context) {
+		c.Set("user_id", owner)
+		testdb.AttachRememberedActor(c, owner)
+		h.DownloadAttachment(c)
+	})
+	srv := httptest.NewUnstartedServer(router)
+	srv.Config.WriteTimeout = writeTimeout
+	srv.Start()
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL + "/" + fileID)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "ciphertext", string(got))
+}
+
 // A DM-scoped download names the conversation as its candidate scope, and a
 // legacy row with no stored format sends no format header at all.
 func TestDownloadAttachmentDMScopeHeaders(t *testing.T) {
@@ -3314,6 +3370,32 @@ func TestUploadAttachment_FreeRejectsOverLimit(t *testing.T) {
 	body, ct := makeMultipartFile(t, 40*1024*1024) // 40 MiB > free 32 MiB
 	w := doAttachmentUpload(t, free, body, ct)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code, "free rejects 40 MiB")
+}
+
+// The single-shot route enforces a self-hosted limit below the plan cap, and
+// never raises its own buffer above the plan cap.
+func TestUploadAttachment_InstanceLimit(t *testing.T) {
+	db, cleanup := setupTestDB(t)
+	defer cleanup()
+	const mib = 1 << 20
+	for name, tc := range map[string]struct {
+		limit   int64
+		tier    string
+		size    int
+		refused bool
+	}{
+		"lowered refuses above it":     {2 * mib, entitlements.TierPremium, 3 * mib, true},
+		"lowered admits below it":      {2 * mib, entitlements.TierPremium, 1 * mib, false},
+		"raised keeps the plan buffer": {64 * mib, entitlements.TierFree, 40 * mib, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{InstanceType: "self-hosted", UploadMaxSize: tc.limit}
+			h := NewHandler(db, nil, logger.New("test"), cfg, nil, tierStub{tc.tier})
+			body, ct := makeMultipartFile(t, tc.size)
+			w := doAttachmentUpload(t, h, body, ct)
+			assert.Equal(t, tc.refused, w.Code == http.StatusRequestEntityTooLarge, "got %d", w.Code)
+		})
+	}
 }
 
 // =====================================================================

@@ -292,7 +292,9 @@ services:
       STORAGE_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?}
       STORAGE_USE_SSL: "false"
       STORAGE_BUCKET: ${STORAGE_BUCKET:-${MINIO_BUCKET:-concord-media}}
-      UPLOAD_MAX_SIZE: ${UPLOAD_MAX_SIZE:-26214400}
+      # Self-hosted only: per-file attachment cap in bytes (1 MiB to 4 GiB).
+      # Empty keeps the built-in 1 GiB. Users are shown any other value.
+      UPLOAD_MAX_SIZE: ${UPLOAD_MAX_SIZE:-}
       # Message-purge engine (#1352) — lightweight tunables (soft defaults).
       PURGE_MAX_BATCH: ${PURGE_MAX_BATCH:-5000}
       PURGE_RATE_LIMIT: ${PURGE_RATE_LIMIT:-5}

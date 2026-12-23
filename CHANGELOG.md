@@ -30,14 +30,21 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-This release simplifies how the media plane gets its voice and video worker.
+This release simplifies how the media plane gets its voice and video worker. One user can now upload up to four 1 GiB files within 10 minutes. Self-hosted servers can set their own file size limit, and Concord Desktop tells people when a server uses one.
+
+### Added
+
+- **Self-host:** `GET /api/v1/server/capabilities` lists the settings an operator changed from their defaults in `customizedSettings`, so apps can tell people. The first is `attachmentMaxBytes`.
 
 ### Changed
 
+- **Self-host:** `UPLOAD_MAX_SIZE` now sets the largest file each user can send, from 1 MiB to 4 GiB, in channels and direct messages. Before, it had an effect only above 1 GiB and only in channels. Unset, the limit stays 1 GiB. If you already set it, check the value before you upgrade: it is now enforced as written, and a value outside that range stops the control plane from starting. Update `docker-compose.yml` together with the image: the old file always passed 25 MB. The 10-minute upload budget grows with a larger limit.
 - **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 
 ### Fixed
 
+- **Media:** A 1 GiB file no longer fails with `429` "Upload byte budget exhausted" when another chunked upload came first. Each user can now start 4 GiB of chunked uploads per 10 minutes instead of 1 GiB, so one window again holds four files of the largest plan size.
+- **Media:** A large attachment download is no longer cut off after 15 seconds when the reader is slower than the server.
 - **Presence:** When a slow connection misses the end of someone's activity, that viewer is no longer sent the end of a later activity they were never shown.
 - **Presence:** A user who goes offline or invisible while a call or voice channel is reconnecting no longer disconnects every connected app on that server instance. Only the people who could see that user's activity are updated, including anyone who has since lost access to it. Someone who never saw it is no longer told or disconnected when it ends.
 - **Presence:** Private calls no longer disconnect every connected app on that server instance when they end, when someone hangs up, or when a participant has activity sharing turned off. Only the people who could see the call are updated, including anyone who has since lost access to it.
