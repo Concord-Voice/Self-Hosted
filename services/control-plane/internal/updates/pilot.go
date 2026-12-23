@@ -47,10 +47,10 @@ var (
 
 	pilotManifestFileRe = regexp.MustCompile(`^pilot(?:-(?:mac|linux|linux-arm64))?\.yml$`)
 	pilotBundleFileRe   = regexp.MustCompile(
-		`^ConcordVoice-[0-9]+\.[0-9]+\.[0-9]+-pilot\.[1-9][0-9]*-(?:macos-(?:arm64|x64)\.(?:zip|dmg)|windows-(?:arm64|x64)-Setup\.exe|linux-(?:arm64|x64)\.AppImage(?:\.sig)?)$`,
+		`^ConcordVoice-[0-9]+\.[0-9]+\.0-pilot\.[1-9][0-9]*-(?:macos-(?:arm64|x64)\.(?:zip|dmg)|windows-(?:arm64|x64)-Setup\.exe|linux-(?:arm64|x64)\.AppImage(?:\.sig)?)$`,
 	)
-	pilotDebFileRe = regexp.MustCompile(`^concord-voice_[0-9]+\.[0-9]+\.[0-9]+-pilot\.[1-9][0-9]*_linux-(?:arm64|x64)\.deb(?:\.sig)?$`)
-	pilotRpmFileRe = regexp.MustCompile(`^concord-voice-[0-9]+\.[0-9]+\.[0-9]+-pilot\.[1-9][0-9]*-linux-(?:arm64|x64)\.rpm(?:\.sig)?$`)
+	pilotDebFileRe = regexp.MustCompile(`^concord-voice_[0-9]+\.[0-9]+\.0-pilot\.[1-9][0-9]*_linux-(?:arm64|x64)\.deb(?:\.sig)?$`)
+	pilotRpmFileRe = regexp.MustCompile(`^concord-voice-[0-9]+\.[0-9]+\.0-pilot\.[1-9][0-9]*-linux-(?:arm64|x64)\.rpm(?:\.sig)?$`)
 
 	pilotRedeemScript = redis.NewScript(`
 		local val = redis.call('GET', KEYS[1])
@@ -85,6 +85,7 @@ type PilotHandler struct {
 	log           *logger.Logger
 	now           func() time.Time
 	recheckAccess func(*gin.Context) (loginfamily.AccessIdentity, loginfamily.AccessGrant, error)
+	resolveAccess func(context.Context, loginfamily.AccessIdentity) (loginfamily.AccessGrant, error)
 }
 
 // NewPilotHandler creates a new gated Pilot update handler.
@@ -107,6 +108,12 @@ func NewPilotHandler(
 		log:           log,
 		now:           time.Now,
 		recheckAccess: middleware.RecheckVerifiedAccess,
+		resolveAccess: func(ctx context.Context, id loginfamily.AccessIdentity) (loginfamily.AccessGrant, error) {
+			if db == nil {
+				return loginfamily.AccessGrant{}, nil
+			}
+			return loginfamily.ResolveVerifiedAccess(ctx, db, id)
+		},
 	}
 }
 
@@ -277,11 +284,12 @@ func (h *PilotHandler) ServePilotUpdateAsset(c *gin.Context) {
 		}
 	}
 
-	if h.db != nil {
-		_, err := loginfamily.ResolveVerifiedAccess(c.Request.Context(), h.db, loginfamily.AccessIdentity{
+	if h.resolveAccess != nil {
+		_, err := h.resolveAccess(c.Request.Context(), loginfamily.AccessIdentity{
 			UserID:          userID,
 			SID:             sid,
 			CredentialEpoch: credEpoch,
+			AccessExpiresAt: time.Unix(expUnix, 0).UTC(),
 		})
 		if err != nil {
 			if errors.Is(err, loginfamily.ErrUnavailable) {

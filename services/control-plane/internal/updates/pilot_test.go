@@ -342,3 +342,61 @@ func TestPilotServeAsset_ErrorCases(t *testing.T) {
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 }
+
+func TestPilotServeAsset_ResolveAccessExpiryAndErrors(t *testing.T) {
+	h, _, _, _, _ := newTestPilotFixture(t)
+	uid := uuid.New()
+	sid := uuid.New()
+	exp := time.Now().Add(5 * time.Minute).UTC().Truncate(time.Second)
+	setVerifiedContext(h, uid, sid, "epoch-1", exp)
+
+	var seenID loginfamily.AccessIdentity
+	var resolveErr error
+	h.resolveAccess = func(_ context.Context, id loginfamily.AccessIdentity) (loginfamily.AccessGrant, error) {
+		seenID = id
+		return loginfamily.AccessGrant{}, resolveErr
+	}
+
+	r := gin.New()
+	r.POST("/updates/pilot/ticket", h.IssueTicket)
+	r.GET("/updates/pilot/:filename", h.ServePilotUpdateAsset)
+
+	mint := func() string {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/updates/pilot/ticket", nil))
+		require.Equal(t, http.StatusOK, w.Code)
+		var out struct {
+			Ticket string `json:"ticket"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+		return out.Ticket
+	}
+
+	// 1. Valid redemption passes non-zero AccessExpiresAt matching the ticket expiry
+	ticket := mint()
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/updates/pilot/pilot-mac.yml", nil)
+	req.Header.Set(PilotTicketHeader, ticket)
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusFound, w.Code)
+	assert.False(t, seenID.AccessExpiresAt.IsZero())
+	assert.Equal(t, exp.Unix(), seenID.AccessExpiresAt.Unix())
+
+	// 2. Denied -> 403
+	ticket = mint()
+	resolveErr = loginfamily.ErrDenied
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/updates/pilot/pilot-mac.yml", nil)
+	req.Header.Set(PilotTicketHeader, ticket)
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusForbidden, w.Code)
+
+	// 3. Unavailable -> 503
+	ticket = mint()
+	resolveErr = loginfamily.ErrUnavailable
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/updates/pilot/pilot-mac.yml", nil)
+	req.Header.Set(PilotTicketHeader, ticket)
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
