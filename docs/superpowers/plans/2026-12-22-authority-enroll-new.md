@@ -84,7 +84,7 @@
 
 **Files:**
 - Create: `services/control-plane/internal/keystatus/keystatus.go`
-- Test: `services/control-plane/internal/keystatus/keystatus_test.go` (unit), `services/control-plane/internal/keystatus/keystatus_integration_test.go` (database), `services/control-plane/internal/keystatus/leaf_test.go` (import guard)
+- Test: `services/control-plane/internal/keystatus/keystatus_test.go` (unit), `services/control-plane/internal/database/keystatus_integration_test.go` (database; `keystatus` imports only the standard library, so its database test lives with the migration tests), `services/control-plane/internal/keystatus/leaf_test.go` (import guard)
 
 **Interfaces:**
 - Produces (all ids are canonical UUID strings; the package imports only the standard library):
