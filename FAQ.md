@@ -300,7 +300,7 @@ One limit worth stating plainly: deleting a message removes it from the live
 service, but ciphertext already captured in an operator's backups can persist
 there until those backups age out. It stays encrypted, and the operator still
 cannot read it. Backup retention and restoration are separate operator
-obligations — see the [Privacy Policy](./docs/privacy-policy.md).
+obligations — see the [Privacy Policy](https://concordvoice.com/privacy-policy).
 
 ---
 
@@ -887,7 +887,6 @@ npm run dev
 
 - **README:** [README.md](./README.md) - Project overview
 - **TODO:** [[internal]](.[internal]) - Current priorities
-- **ROADMAP:** [ROADMAP.md](./ROADMAP.md) - Long-term plan
 - **Contributing:** [.github/CONTRIBUTING.md](./.github/CONTRIBUTING.md) - Development guidelines
 - **Security:** [.github/SECURITY.md](./.github/SECURITY.md) - Security policy
 - **Architecture:** [docs/architecture.md](./docs/architecture.md) - System design

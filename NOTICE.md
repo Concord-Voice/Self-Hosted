@@ -54,6 +54,9 @@ Shares are exact counts over the 209 components tabulated below, not estimates.
 The final two rows cover build-time and build-data dependencies, which are not
 part of that 209 and therefore carry no share of it.
 
+A check mark means the license is on `LICENSE_ALLOWLIST` in
+[license-check.yml](.github/workflows/license-check.yml).
+
 No GPL, AGPL, SSPL, BUSL, Elastic License, Commons Clause, or other strong
 copyleft / non-commercial dependency is linked into or bundled with the three
 CVSL application artifact families counted above. Concord's separately
