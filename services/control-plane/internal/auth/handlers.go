@@ -5026,21 +5026,20 @@ func (h *Handler) executeRecoveryTransaction(
 	ops []recoveryTxOp,
 	claims *RecoveryClaims,
 ) error {
-	_, err := h.runRecoveryTransaction(c, senderID, recoveryUsedKey, errMsg, fenceOp, ops, claims, false)
+	_, err := h.runRecoveryTransaction(c, senderID, recoveryUsedKey, errMsg, fenceOp,
+		h.recoveryWork(senderID, fenceOp, ops, claims, false))
 	return err
 }
 
-// runRecoveryTransaction runs the recovery transaction; supersede is
-// recoveryWork's. A nil error is a definite commit, and only then is the
-// returned result meaningful.
+// runRecoveryTransaction runs the recovery transaction whose body is work,
+// built by recoveryWork. A nil error is a definite commit, and only then is
+// the returned result meaningful.
 func (h *Handler) runRecoveryTransaction(
 	c *gin.Context,
 	senderID uuid.UUID,
 	recoveryUsedKey, errMsg string,
 	fenceOp *credepoch.Op,
-	ops []recoveryTxOp,
-	claims *RecoveryClaims,
-	supersede bool,
+	work recoveryWork,
 ) (recoveryPresenceResult, error) {
 	if h.presenceHistory == nil {
 		h.redis.Del(c.Request.Context(), recoveryUsedKey)
@@ -5057,7 +5056,7 @@ func (h *Handler) runRecoveryTransaction(
 			workStarted = true
 			var workErr error
 			result, workErr = h.execRecoveryTx(
-				c.Request.Context(), c, recoveryUsedKey, errMsg, fenceOp, h.recoveryWork(senderID, fenceOp, ops, claims, supersede),
+				c.Request.Context(), c, recoveryUsedKey, errMsg, fenceOp, work,
 			)
 			return workErr
 		})
@@ -5342,7 +5341,8 @@ func (h *Handler) RecoveryResetAccount(c *gin.Context) {
 
 	// The account reset replaces the key, so it supersedes a bound binding.
 	result, err := h.runRecoveryTransaction(
-		c, senderID, recoveryUsedKey, errFailedResetAccount, fenceOp, ops, claims, true,
+		c, senderID, recoveryUsedKey, errFailedResetAccount, fenceOp,
+		h.recoveryWork(senderID, fenceOp, ops, claims, true),
 	)
 	if err != nil {
 		// A rollback or an ambiguous commit: the supersede may not have
