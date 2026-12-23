@@ -4858,22 +4858,9 @@ func (h *Handler) recoveryWork(senderID uuid.UUID, fenceOp *credepoch.Op, ops []
 		if err != nil {
 			return recoveryPresenceResult{}, err
 		}
-		// Lock order (spec § 6): users and the chain above, then the binding
-		// FOR UPDATE, then user_keys and public_keys in the ops list.
-		var supersededRequestID string
-		if supersede {
-			requestID, superseded, err := keystatus.SupersedeTx(ctx, tx, senderID.String())
-			if err != nil {
-				return recoveryPresenceResult{}, err
-			}
-			if superseded {
-				supersededRequestID = requestID
-			}
-		}
-		for _, op := range ops {
-			if _, err := tx.ExecContext(ctx, op.query, op.args...); err != nil {
-				return recoveryPresenceResult{}, fmt.Errorf("recovery statement %s: %w", op.desc, err)
-			}
+		supersededRequestID, err := recoveryWritesTx(ctx, tx, senderID, ops, supersede)
+		if err != nil {
+			return recoveryPresenceResult{}, err
 		}
 		return recoveryPresenceResult{
 			Operation:           forcedClear.Operation,
@@ -4882,6 +4869,31 @@ func (h *Handler) recoveryWork(senderID uuid.UUID, fenceOp *credepoch.Op, ops []
 			SupersededRequestID: supersededRequestID,
 		}, nil
 	}
+}
+
+// recoveryWritesTx runs the recovery's writes after the users chain. With
+// supersede set it first moves a bound key binding to superseded, so the fence
+// trigger lets the ops list's public_keys write through. Lock order (spec § 6):
+// users and the chain above, then the binding FOR UPDATE, then user_keys and
+// public_keys in the ops list. It returns the superseded binding's request id,
+// or "" when it superseded none.
+func recoveryWritesTx(ctx context.Context, tx *sql.Tx, senderID uuid.UUID, ops []recoveryTxOp, supersede bool) (string, error) {
+	var supersededRequestID string
+	if supersede {
+		requestID, superseded, err := keystatus.SupersedeTx(ctx, tx, senderID.String())
+		if err != nil {
+			return "", err
+		}
+		if superseded {
+			supersededRequestID = requestID
+		}
+	}
+	for _, op := range ops {
+		if _, err := tx.ExecContext(ctx, op.query, op.args...); err != nil {
+			return "", fmt.Errorf("recovery statement %s: %w", op.desc, err)
+		}
+	}
+	return supersededRequestID, nil
 }
 
 // rotateRecoveryFamiliesTx never constructs user authority or owns commit.
