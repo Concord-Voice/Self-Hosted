@@ -157,6 +157,7 @@ Behind `AuthRequired` and `RateLimitByUser` at 3 per minute, as `PUT /me/keys`. 
    - the binding row exists, is locked `FOR UPDATE` and carries a marker, else 403 `authority_enroll_not_eligible`;
    - it is `unenrolled`, else 409 `authority_enroll_pending` or 409 `authority_already_enrolled`;
    - the EK binding names the account and realm and has generation 1 and algorithm `rsa-oaep-4096-sha256`;
+   - the `public_keys` row, read `FOR SHARE`, still holds the sign-up key (`key_version` 1), else 403 `authority_enroll_not_eligible` (decision 26);
    - its public key is byte-equal to the `public_keys` row, read `FOR SHARE`, else 422 `authority_enroll_key_mismatch`.
 
    It then writes the evidence of decision 19 into `req.Evidence` and moves the binding to `pending` with the request fields.
@@ -345,3 +346,9 @@ The maintainer chose this on 2026-12-23, after a security review of the precondi
 **PQC.** The `alg` tag is the seam for Self-Hosted#46. An ML-KEM EK answers with an encapsulation as the `ciphertext`, and the client returns the shared secret as the `challenge_response`. The digest, the expiry and the precondition check stay the same.
 
 **Residuals.** The challenge stops a session-only attacker. It does not stop an attacker who also holds the device's EK private key, who can already decrypt everything sent to the account. The Desktop ceremony (deferred) must implement the decrypt step.
+
+## 16. Decision 26: the registration factor attests the sign-up key
+
+26. **The registration factor attests the key written at sign-up.** An account whose `key_version` is not 1 (replaced or reset before enrolling) is not eligible for `enroll_new`; it waits for the additive enrollment path, as decision 2's unmarked accounts do. Found by the Phase 4 red-team: email-only recovery could otherwise enroll an attacker's key as the account's root.
+
+Both sign-up paths write `public_keys.key_version = 1`, and `ReplaceMyKeys` and `RecoveryResetAccount` raise it. The marker survives both, because `SupersedeTx` leaves an `unenrolled` binding as it is. The challenge route and the `enroll_new` precondition (§ 5.2) therefore each read `key_version` with the key and answer 403 `authority_enroll_not_eligible` when it is not 1.

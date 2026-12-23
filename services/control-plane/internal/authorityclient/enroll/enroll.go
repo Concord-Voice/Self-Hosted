@@ -222,9 +222,10 @@ const (
 	// enroll_new precondition does.
 	challengeLockSQL = `SELECT status, registered_at IS NOT NULL FROM account_key_bindings
 		WHERE user_id = $1 FOR UPDATE`
-	// challengeKeySQL reads the key the challenge is encrypted to. It takes
-	// no lock: the submit compares its EK binding with this row again.
-	challengeKeySQL = `SELECT public_key FROM public_keys WHERE user_id = $1`
+	// challengeKeySQL reads the key the challenge is encrypted to and its
+	// version. It takes no lock: the submit compares its EK binding with this
+	// row again.
+	challengeKeySQL = `SELECT public_key, key_version FROM public_keys WHERE user_id = $1`
 	// challengeStoreSQL stores the nonce's digest on the locked unenrolled
 	// binding, replacing any earlier challenge.
 	challengeStoreSQL = `UPDATE account_key_bindings
@@ -286,12 +287,18 @@ func (e *Enroller) challenge(ctx context.Context, userID string) (ct []byte, err
 	if err := lockEnrollable(ctx, tx, account); err != nil {
 		return nil, err
 	}
-	var key []byte
-	switch err := tx.QueryRowContext(ctx, challengeKeySQL, account).Scan(&key); {
+	var (
+		key     []byte
+		version int64
+	)
+	switch err := tx.QueryRowContext(ctx, challengeKeySQL, account).Scan(&key, &version); {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, txsign.ErrEnrollKeyMismatch
 	case err != nil:
 		return nil, fmt.Errorf("enroll: read the public key: %w", err)
+	case version != txsign.SignUpKeyVersion:
+		// A key replaced or reset since sign-up (decision 26).
+		return nil, txsign.ErrEnrollNotEligible
 	}
 	// The parser the precondition's EK binding check uses (ek-binding's
 	// rsa-oaep-4096-sha256 key), so a key it would refuse gets no challenge.

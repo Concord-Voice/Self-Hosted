@@ -21634,7 +21634,8 @@ paths:
         '403':
           description: >-
             The account may not enroll (`code` is `authority_enroll_not_eligible`). Only an account
-            created while the authority client was configured may enroll.
+            created while the authority client was configured may enroll, and only with the key it
+            signed up with: an account whose key was replaced or reset since sign-up is not eligible.
           content:
             application/json:
               schema:
@@ -21746,7 +21747,8 @@ paths:
             The account may not enroll (`code` is `authority_enroll_not_eligible`), or the
             `challenge_response` does not answer a current challenge (`code` is
             `authority_enroll_challenge_failed`). A challenge that is missing, expired or already
-            used fails the same way.
+            used fails the same way. An account whose key was replaced or reset since sign-up is
+            not eligible.
           content:
             application/json:
               schema:

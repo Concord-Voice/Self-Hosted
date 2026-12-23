@@ -19,9 +19,10 @@ var (
 	// ErrEnrollShape is an enroll_new that is not a submit on the
 	// registration lane carrying a readable EK binding and a device intent.
 	ErrEnrollShape = errors.New("txsign: enroll_new needs a submit on the registration lane with an EK binding and a device intent")
-	// ErrEnrollNotEligible is an account with no binding row, or one without
-	// the registration marker: only an account marked at sign-up may claim
-	// the registration factor.
+	// ErrEnrollNotEligible is an account with no binding row, one without
+	// the registration marker, or one whose key is no longer the sign-up key
+	// (decision 26): only an account marked at sign-up may claim the
+	// registration factor, and only for the key it signed up with.
 	ErrEnrollNotEligible = errors.New("txsign: the account is not eligible to enroll")
 	// ErrEnrollPending is an account whose binding is already pending.
 	ErrEnrollPending = errors.New("txsign: the account's enrollment is pending")
@@ -41,6 +42,11 @@ var (
 // ChallengeLen is the length of the EK challenge's nonce, and so of a
 // submit's challenge response.
 const ChallengeLen = 32
+
+// SignUpKeyVersion is the public_keys.key_version both sign-up paths write.
+// ReplaceMyKeys and RecoveryResetAccount move it, and an account whose key
+// moved before it enrolled is not eligible (decision 26).
+const SignUpKeyVersion = 1
 
 const (
 	// enrollLockSQL locks the binding after the users row (GuardTx) and the
@@ -65,7 +71,8 @@ const (
 // enrollNew is enroll_new's precondition. In order: the request's shape; the
 // binding, locked FOR UPDATE, which must carry the marker and be unenrolled;
 // the EK challenge stored on it, which the request must answer; the EK
-// binding's fields; and its key against the public_keys row, read FOR SHARE.
+// binding's fields; and its key against the public_keys row, read FOR SHARE,
+// which must still be the sign-up key (SignUpKeyVersion).
 // It then sets the evidence of decision 19 from the users row and moves the
 // binding to pending in tx, so a failed signature or insert rolls the move
 // back with it.
@@ -105,6 +112,8 @@ func enrollNew(ctx context.Context, tx *sql.Tx, req *Request) error {
 		return ErrEnrollKeyMismatch
 	case err != nil:
 		return fmt.Errorf("txsign: read the public key: %w", err)
+	case keyVersion != SignUpKeyVersion:
+		return ErrEnrollNotEligible
 	case !bytes.Equal(key, ekb.EKPublicKey):
 		return ErrEnrollKeyMismatch
 	}

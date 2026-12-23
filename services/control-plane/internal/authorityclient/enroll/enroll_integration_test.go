@@ -790,6 +790,87 @@ func TestAccountCreatedWhileUnsetIsNotEligible(t *testing.T) {
 	assert.Zero(t, outboxRows(t, f.db, user))
 }
 
+// emailOf is the email of the account user.
+func emailOf(t *testing.T, db *sql.DB, user string) string {
+	t.Helper()
+	var email string
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT email FROM users WHERE id = $1`, user).Scan(&email))
+	return email
+}
+
+// login signs email in with password and returns the access token.
+func login(t *testing.T, ts *testhelpers.TestServer, email, password string) string {
+	t.Helper()
+	w := serve(ts, http.MethodPost, "/api/v1/auth/login", jsonBody(t, map[string]string{"email": email, "password": password}), "", "")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	return accessToken(t, w)
+}
+
+// Decision 26: the registration factor attests the key written at sign-up.
+// A signed-up account whose key a recovery reset or ReplaceMyKeys moved
+// before it enrolled holds key_version 2, and both routes refuse it
+// not-eligible, even to a caller that holds the new key's EK and answers a
+// stored challenge. The reset is the red-team's attack: the victim's email
+// alone installs the attacker's key, and the marker survives it.
+func TestReplacedOrResetKeyIsNotEligible(t *testing.T) {
+	f := newSubmitFixture(t)
+	ts := testhelpers.SetupTestServerWithAuthority(t, f.e, true)
+	_, wrapped, salt, signUpKey := e2eKeyMaterial(t)
+	const newPassword = "NewStrongPassword456!" // pragma: allowlist secret
+	notEligible := `{"error":"` + msgNotEligible + `","code":"` + codeNotEligible + `"}`
+	for _, tc := range []struct {
+		name string
+		// move installs spki as user's key and returns a fresh access token.
+		move func(t *testing.T, user, email, token string, spki []byte) string
+	}{
+		{"RecoveryResetAccount", func(t *testing.T, user, email, _ string, spki []byte) string {
+			// Its own peer, so the per-IP recovery limits never refuse it.
+			const remote = "198.51.100.1:40000"
+			reset := jsonBody(t, map[string]any{
+				"recovery_token": recoveryToken(t, ts, testhelpers.TestUser{ID: user, Email: email}, remote),
+				"new_password":   newPassword, "wrapped_private_key": wrapped, "key_derivation_salt": salt,
+				"key_derivation_alg": "argon2id", "public_key": base64.StdEncoding.EncodeToString(spki),
+				"acknowledge_data_loss": true})
+			w := serve(ts, http.MethodPost, "/api/v1/auth/recovery/reset-account", reset, "", remote)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			return login(t, ts, email, newPassword)
+		}},
+		{"ReplaceMyKeys", func(t *testing.T, _, email, token string, spki []byte) string {
+			replace := jsonBody(t, map[string]any{"wrapped_private_key": wrapped, "key_derivation_salt": salt,
+				"public_key": base64.StdEncoding.EncodeToString(spki), "acknowledge_data_loss": true,
+				"current_password": e2ePassword})
+			w := serve(ts, http.MethodPut, "/api/v1/users/me/keys", replace, token, "")
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			return login(t, ts, email, e2ePassword)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user, token := signUp(t, ts, signUpKey)
+			k := authoritytest.NewLegacyKey(t) // the key the move installs
+			token = tc.move(t, user, emailOf(t, f.db, user), token, k.SPKI)
+			key, version := publicKeyOf(t, f.db, user)
+			require.Equal(t, k.SPKI, key)
+			require.Equal(t, 2, version)
+			requireMarked(t, f.db, user)
+
+			w := serve(ts, http.MethodPost, challengePath, nil, token, "")
+			assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+			assert.JSONEq(t, notEligible, w.Body.String())
+
+			// The submit, under a challenge stored as the route stores one and
+			// answered with its nonce.
+			acct := f.r.NewAccount(t)
+			acct.ID = user
+			built := acct.Build(t, realKeySpec(k))
+			w = serve(ts, http.MethodPost, enrollmentPath, bodyWith(t, clientHalf(built), f.setChallenge(t, user)), token, "")
+			assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+			assert.JSONEq(t, notEligible, w.Body.String())
+			assert.Zero(t, outboxRows(t, f.db, user))
+			assert.Equal(t, string(keystatus.Unenrolled), bindingOf(t, f.db, user).status)
+		})
+	}
+}
+
 // markUser makes the test server's user an account that may enroll: its
 // public_keys row holds the EK of a built enroll_new, its binding is
 // unenrolled with the marker, and an EK challenge is stored.
