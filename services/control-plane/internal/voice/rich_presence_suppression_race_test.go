@@ -68,8 +68,8 @@ func (d *recordingDelivery) DeliverRichPresence(_ context.Context, plan presence
 	return nil
 }
 
-// ClearSenderActiveCategory mirrors the hub, which clears whoever holds the badge.
-func (d *recordingDelivery) ClearSenderActiveCategory(senderID uuid.UUID, category presence.Category) {
+// ClearHiddenSenderBadge mirrors the hub, which clears whoever holds the badge.
+func (d *recordingDelivery) ClearHiddenSenderBadge(senderID uuid.UUID, category presence.Category) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for badge := range d.held {
@@ -77,6 +77,7 @@ func (d *recordingDelivery) ClearSenderActiveCategory(senderID uuid.UUID, catego
 			delete(d.held, badge)
 		}
 	}
+	return nil
 }
 
 func (d *recordingDelivery) shows(viewer, sender testhelpers.TestUser, category presence.Category) bool {

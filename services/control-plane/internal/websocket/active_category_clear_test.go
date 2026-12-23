@@ -179,6 +179,51 @@ func TestClearSenderActiveCategoryDropsRatherThanClosing(t *testing.T) {
 	assert.Equal(t, activeClearProbeFrame, <-victim.Send, "the queued frame must be untouched")
 }
 
+// A hidden sender's badge must not outlive the hide, so a holder that cannot take
+// the clear is disconnected. Nobody else is.
+func TestClearHiddenSenderBadgeDisconnectsOnlyUnreachableHolders(t *testing.T) {
+	hub := newTestHubWithRichPresenceClient(t)
+	senderID := uuid.New()
+	key := richPresenceDeliveryKey{senderID: senderID, category: presence.CategoryPrivateCall}
+	connect := func(capable bool) *Client {
+		client := connectClient(hub, uuid.New())
+		client.activityRichPresenceCapable = capable
+		return client
+	}
+	saturated := soleRichPresenceClient(t, hub)
+	reachable := connect(true)
+	primeActiveCategoryState(t, hub, senderID, presence.CategoryPrivateCall, saturated, reachable)
+	saturateOutboundQueue(t, saturated)
+
+	legacy := connect(false)
+	legacy.richPresenceDelivered = map[richPresenceDeliveryKey]struct{}{key: {}}
+	loadingSnapshot := connect(true)
+	loadingSnapshot.beginBootstrap()
+	loadingSnapshot.setRichPresenceSnapshot(map[richPresenceDeliveryKey]struct{}{key: {}})
+	loadingUpdate := connect(true)
+	loadingUpdate.beginBootstrap()
+	loadingUpdate.enqueueRichPresence([]byte("{}"), richPresenceDeliveryTransition{key: key, present: true})
+
+	saturateOutboundQueue(t, connect(true))
+	connect(false)
+	connect(true).beginBootstrap()
+	alreadyCleared := connect(true)
+	alreadyCleared.beginBootstrap()
+	alreadyCleared.setRichPresenceSnapshot(map[richPresenceDeliveryKey]struct{}{key: {}})
+	alreadyCleared.enqueueRichPresence([]byte("{}"), richPresenceDeliveryTransition{key: key})
+
+	var disconnected []*Client
+	hub.customTextClientDisconnect = func(client *Client) error {
+		disconnected = append(disconnected, client)
+		return nil
+	}
+
+	require.NoError(t, hub.ClearHiddenSenderBadge(senderID, presence.CategoryPrivateCall))
+
+	assert.ElementsMatch(t, []*Client{saturated, legacy, loadingSnapshot, loadingUpdate}, disconnected)
+	assert.Len(t, reachable.Send, 1, "a holder with room gets the clear and stays connected")
+}
+
 func TestClearSenderActiveCategoryIsNilSafe(t *testing.T) {
 	var hub *Hub
 	assert.NotPanics(t, func() {

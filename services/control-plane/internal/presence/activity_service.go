@@ -38,19 +38,21 @@ type clearThenDisconnectDeliverer interface {
 // badge. It reaches viewers the database no longer names, and badges whose
 // stored row is already gone.
 type badgeHolderClearer interface {
-	ClearSenderActiveCategory(uuid.UUID, Category)
+	ClearHiddenSenderBadge(uuid.UUID, Category) error
 }
 
 // clearBadgeHolders clears a hidden sender's badge from every local connection
 // that still holds it. Call it under the sender gate, after the named clears.
-func (s *ActivityService) clearBadgeHolders(senderID uuid.UUID, categories ...Category) {
+func (s *ActivityService) clearBadgeHolders(senderID uuid.UUID, categories ...Category) error {
 	holders, ok := s.delivery.(badgeHolderClearer)
 	if !ok {
-		return
+		return nil
 	}
+	var err error
 	for _, category := range categories {
-		holders.ClearSenderActiveCategory(senderID, category)
+		err = errors.Join(err, holders.ClearHiddenSenderBadge(senderID, category))
 	}
+	return err
 }
 
 type activityBuilder interface {
@@ -1004,8 +1006,8 @@ func (s *ActivityService) suppressHiddenSenderGenerationWithRecipients(
 	recipients activitySettingsRecipients,
 	resolveErr error,
 	writerOrdered bool,
-) error {
-	defer s.clearBadgeHolders(senderID, category)
+) (err error) {
+	defer func() { err = errors.Join(err, s.clearBadgeHolders(senderID, category)) }()
 	// Resolve the audience BEFORE deleting, mirroring the edge arm's ordering.
 	//
 	// The resolver reconstructs each category's scope from the STORED generation
@@ -1131,7 +1133,10 @@ func (s *ActivityService) suppressMovedGeneration(
 	prior BuiltActivity,
 	priorAudience map[uuid.UUID]bool,
 	hiddenSender bool,
-) error {
+) (err error) {
+	if hiddenSender {
+		defer func() { err = errors.Join(err, s.clearBadgeHolders(senderID, category)) }()
+	}
 	priorSourceToken, priorSourceVersion := prior.SourceToken, prior.SourceVersion
 	deleteCtx, cancelDelete := boundedActivityCleanupContext(ctx)
 	deleted, deleteErr := s.store.CompareAndDelete(

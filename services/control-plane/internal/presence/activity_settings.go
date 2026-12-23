@@ -1240,7 +1240,7 @@ func (s *ActivityService) suppressHiddenSenderActivityAlreadyGated(
 	ctx context.Context,
 	userID uuid.UUID,
 	forced bool,
-) error {
+) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1257,7 +1257,9 @@ func (s *ActivityService) suppressHiddenSenderActivityAlreadyGated(
 		return nil
 	}
 
-	defer s.clearBadgeHolders(userID, CategoryServerVoice, CategoryPrivateCall)
+	defer func() {
+		err = errors.Join(err, s.clearBadgeHolders(userID, CategoryServerVoice, CategoryPrivateCall))
+	}()
 	// Resolve the audience BEFORE deleting: the resolver reconstructs each
 	// category's scope from the stored generation, so deleting first would erase
 	// the evidence it needs.

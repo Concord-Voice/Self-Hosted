@@ -1709,6 +1709,8 @@ func (s *activityServiceStoreStub) CompareAndDelete(
 
 type activityServiceDeliveryStub struct {
 	plans              []DeliveryPlan
+	holderClears       []Category
+	holderClearErr     error
 	disconnects        []map[uuid.UUID]bool
 	disconnectAllCalls int
 	deliverErr         error
@@ -1723,6 +1725,11 @@ type activityServiceDeliveryStub struct {
 	disconnectContexts         []context.Context
 	disconnectAllContextErrors []error
 	disconnectAllContexts      []context.Context
+}
+
+func (d *activityServiceDeliveryStub) ClearHiddenSenderBadge(_ uuid.UUID, category Category) error {
+	d.holderClears = append(d.holderClears, category)
+	return d.holderClearErr
 }
 
 type activityServiceClearThenDisconnectStub struct {

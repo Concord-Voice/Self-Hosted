@@ -293,6 +293,18 @@ func TestActivityService_HiddenSenderMoveDoesNotDisconnectAll(t *testing.T) {
 	assert.Zero(t, delivery.disconnectAllCalls,
 		"an invisible user hopping voice channels must not disconnect the whole replica")
 	assert.Empty(t, store.sets, "a suppressed sender publishes no new generation")
+	assert.Equal(t, []Category{CategoryServerVoice}, delivery.holderClears,
+		"viewers of the old channel must lose the badge even if the user reappears elsewhere")
+}
+
+func TestActivityService_HiddenSenderReportsAHolderItCouldNotClear(t *testing.T) {
+	service, _, delivery := hiddenSenderRefreshFixture(t)
+	delivery.holderClearErr = errors.New("close failed")
+
+	err := service.SuppressHiddenSenderActivityAlreadyGated(context.Background(), activityServiceSender)
+
+	require.ErrorIs(t, err, delivery.holderClearErr)
+	assert.Equal(t, []Category{CategoryServerVoice, CategoryPrivateCall}, delivery.holderClears)
 }
 
 // storeBackedRecipientResolver mimics the REAL resolver's load-bearing property:
