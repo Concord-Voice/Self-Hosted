@@ -722,7 +722,11 @@ func (h *Hub) completeClientBootstrap(client *Client, snapshot []byte) bool {
 			return h.failClientBootstrapFlushLocked(client)
 		}
 	}
-	for _, frame := range client.bootstrapLive {
+	unneeded := client.unneededBootstrapClearsLocked()
+	for index, frame := range client.bootstrapLive {
+		if unneeded[index] {
+			continue
+		}
 		if !enqueueBootstrapFrame(client.Send, frame) {
 			return h.failClientBootstrapFlushLocked(client)
 		}

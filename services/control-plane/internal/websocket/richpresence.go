@@ -38,6 +38,7 @@ type richPresenceDeliveryKey struct {
 type richPresenceDeliveryTransition struct {
 	key     richPresenceDeliveryKey
 	present bool
+	frame   int // Index in bootstrapLive while the client is loading.
 }
 
 // DeliverRichPresence synchronously enqueues an authorized Rich Presence
@@ -223,13 +224,38 @@ func (c *Client) enqueueRichPresence(
 // it would tell people outside the audience that the sender was in a call. The
 // caller holds sendMu.
 func (c *Client) richPresenceClearUnneededLocked(transition richPresenceDeliveryTransition) bool {
-	if transition.present ||
-		(transition.key.category != presence.CategoryServerVoice &&
-			transition.key.category != presence.CategoryPrivateCall) {
+	if transition.present || !isVoiceOrCallCategory(transition.key.category) {
 		return false
 	}
 	_, held := c.richPresenceDelivered[transition.key]
 	return !held
+}
+
+func isVoiceOrCallCategory(category presence.Category) bool {
+	return category == presence.CategoryServerVoice || category == presence.CategoryPrivateCall
+}
+
+// unneededBootstrapClearsLocked is richPresenceClearUnneededLocked for clears
+// buffered behind a snapshot. It returns the bootstrapLive indexes to leave out:
+// clears for a badge that neither the snapshot nor an earlier buffered update
+// gives this connection. The caller holds sendMu and bootstrapMu.
+func (c *Client) unneededBootstrapClearsLocked() map[int]bool {
+	if !c.bootstrapRichPresenceSnapshotSet {
+		return nil
+	}
+	unneeded := make(map[int]bool)
+	current := make(map[richPresenceDeliveryKey]bool)
+	for _, transition := range c.bootstrapRichPresenceLive {
+		held, changed := current[transition.key]
+		if !changed {
+			_, held = c.bootstrapRichPresenceSnapshot[transition.key]
+		}
+		if !transition.present && !held && isVoiceOrCallCategory(transition.key.category) {
+			unneeded[transition.frame] = true
+		}
+		current[transition.key] = transition.present
+	}
+	return unneeded
 }
 
 func (c *Client) appendBootstrapRichPresenceLocked(
@@ -243,6 +269,7 @@ func (c *Client) appendBootstrapRichPresenceLocked(
 		c.bootstrapFailed = true
 		return bootstrapBufferOverflow
 	}
+	transition.frame = len(c.bootstrapLive)
 	c.bootstrapLive = append(c.bootstrapLive, append([]byte(nil), data...))
 	c.bootstrapRichPresenceLive = append(c.bootstrapRichPresenceLive, transition)
 	return bootstrapBufferEnqueued
@@ -352,24 +379,48 @@ func (h *Hub) deliverClearsThenDisconnectUser(
 	frames [][]byte,
 	plans []presence.DeliveryPlan,
 ) error {
-	userFrames := make([][]byte, 0, len(frames))
-	for index, plan := range plans {
-		if plan.ClearRecipients[userID] {
-			userFrames = append(userFrames, frames[index])
-		}
-	}
 	var deliveryErr error
 	for clientID := range h.userClients[userID] {
 		client, connected := h.clients[clientID]
 		if !connected {
 			continue
 		}
-		if activityRichPresenceClient(client) && client.schedulePrivacyClearsThenClose(userFrames) {
-			continue
+		if activityRichPresenceClient(client) {
+			clears, loading := client.neededRichPresenceClears(userID, frames, plans)
+			if !loading && (len(clears) == 0 || client.schedulePrivacyClearsThenClose(clears)) {
+				continue
+			}
 		}
 		deliveryErr = errors.Join(deliveryErr, h.disconnectPrivacyCriticalClient(client))
 	}
 	return deliveryErr
+}
+
+// neededRichPresenceClears returns the clears for badges this connection shows. A
+// connection that shows none is left alone, because the clear or the reconnect
+// would tell it about an activity it was never shown. A connection still loading
+// has shown nothing yet, so the caller closes it without a clear.
+func (c *Client) neededRichPresenceClears(
+	userID uuid.UUID,
+	frames [][]byte,
+	plans []presence.DeliveryPlan,
+) (clears [][]byte, loading bool) {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	c.bootstrapMu.Lock()
+	loading = c.bootstrapActive
+	c.bootstrapMu.Unlock()
+	if loading {
+		return nil, true
+	}
+	for index, plan := range plans {
+		if plan.ClearRecipients[userID] && !c.richPresenceClearUnneededLocked(richPresenceDeliveryTransition{
+			key: richPresenceDeliveryKey{senderID: plan.SenderID, category: plan.Category},
+		}) {
+			clears = append(clears, frames[index])
+		}
+	}
+	return clears, false
 }
 
 func activityRichPresenceClient(client *Client) bool {

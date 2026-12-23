@@ -118,6 +118,9 @@ func (h *Hub) eachActiveCategoryClear(
 func (c *Client) holdsRichPresence(key richPresenceDeliveryKey) bool {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
+	if c.sendClosed {
+		return false // Already closing, possibly behind the clear itself.
+	}
 	c.bootstrapMu.Lock()
 	defer c.bootstrapMu.Unlock()
 	_, held := c.richPresenceDelivered[key]

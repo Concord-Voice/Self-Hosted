@@ -206,6 +206,9 @@ func TestClearHiddenSenderBadgeDisconnectsOnlyUnreachableHolders(t *testing.T) {
 
 	saturateOutboundQueue(t, connect(true))
 	connect(false)
+	closing := connect(true)
+	closing.richPresenceDelivered = map[richPresenceDeliveryKey]struct{}{key: {}}
+	closing.sendClosed = true
 	connect(true).beginBootstrap()
 	alreadyCleared := connect(true)
 	alreadyCleared.beginBootstrap()

@@ -466,11 +466,7 @@ func TestHiddenSenderSuppressionClearsViewersWhoLostAccess(t *testing.T) {
 // badge. A viewer who never had the badge must not learn from the clear that the
 // sender was in a private call.
 func TestHiddenSenderSuppressionTellsNobodyNew(t *testing.T) {
-	for _, overtaken := range []bool{false, true} {
-		name := "current badge"
-		if overtaken {
-			name = "overtaken badge"
-		}
+	for _, name := range []string{"current badge", "overtaken badge", "leaves before the suppression"} {
 		t.Run(name, func(t *testing.T) {
 			ts := testhelpers.SetupTestServer(t)
 			f := newSuppressionRaceFixtureOn(ts, ts.Hub)
@@ -488,7 +484,8 @@ func TestHiddenSenderSuppressionTellsNobodyNew(t *testing.T) {
 			for _, conn := range strangers {
 				synchronizeVoiceWireClient(t, conn)
 			}
-			join := startRaceCall(t, ts, f.sub, reconnecting, sender, member)
+			remaining := ts.CreateTestUser(t, "rp_new_remaining")
+			join := startRaceCall(t, ts, f.sub, reconnecting, sender, member, remaining)
 			join(reconnecting, 0)
 			join(sender, 1)
 			waitForPrivateVoiceWireSender(t, viewer, "rich_presence_update", sender.ID)
@@ -499,10 +496,17 @@ func TestHiddenSenderSuppressionTellsNobodyNew(t *testing.T) {
 					f.suppress(t, sender)
 				})
 			}
-			if overtaken {
+			switch name {
+			case "overtaken badge":
 				f.sub.SetVoiceLifecycleClaimedHookForTest(func(presence.Category, uuid.UUID, time.Time) { hide() })
 				join(reconnecting, 2)
-			} else {
+			case "leaves before the suppression":
+				// A one-person call has no badge to refresh, which is a different path.
+				join(remaining, 2)
+				waitForPrivateVoiceWireSender(t, viewer, "rich_presence_update", sender.ID)
+				f.gate.set(uuid.MustParse(sender.ID), true)
+				leaveRaceCall(t, ts, f.sub, sender)
+			default:
 				hide()
 			}
 
@@ -512,6 +516,24 @@ func TestHiddenSenderSuppressionTellsNobodyNew(t *testing.T) {
 			}
 		})
 	}
+}
+
+func leaveRaceCall(
+	t *testing.T, ts *testhelpers.TestServer, sub *voice.NATSSubscriber, user testhelpers.TestUser,
+) {
+	t.Helper()
+	var conversation string
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT conversation_id FROM dm_voice_participants WHERE user_id = $1`, user.ID,
+	).Scan(&conversation))
+	badge, found, err := presence.NewActivityStore(ts.Redis).Get(
+		context.Background(), uuid.MustParse(user.ID), presence.CategoryPrivateCall)
+	require.NoError(t, err)
+	require.True(t, found)
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId": conversation, "callId": badge.SourceToken.String(), "userId": user.ID,
+		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+	}))
 }
 
 // assertNoRichPresenceAbout reads conn up to the reply to a fresh probe, which
