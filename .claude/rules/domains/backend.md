@@ -1233,6 +1233,60 @@ conventions below do not apply there. Its own rules:
   SQL and row values out; no other line carries an error's text. Never log a URL path (it can
   name an account), an account ID, a body, a key or a certificate.
 
+## Account key binding lock order
+
+Key enrollment with the account authority adds `account_key_bindings` (migration 000260;
+see [`migrations.md`](migrations.md) § Account key bindings) and a fence trigger on
+`public_keys`. Every transaction that touches a binding locks the `users` row first, as the
+credential-epoch fence and issuance binding require. Every read inside it runs on its
+`*sql.Tx`. After `users` the order is fixed: `authority_outbox`, then
+`account_key_bindings`, then `user_keys`, then `public_keys`.
+
+| Transaction | Order |
+|---|---|
+| Challenge | users `FOR SHARE` → binding `FOR UPDATE` → public_keys read, no lock |
+| Submit | users `FOR SHARE` (`GuardTx`) → outbox advisory key and row (`ClaimForWriteTx`) → binding `FOR UPDATE` → public_keys `FOR SHARE` → outbox INSERT |
+| Receipt | users `FOR SHARE` (`Prepare`) → outbox row (`RecordOutcomeTx` UPDATE) → binding `FOR UPDATE` → public_keys `FOR SHARE` |
+| Sweep | users `FOR SHARE` → outbox read, no lock (`ReadFinalTx`) → binding `FOR UPDATE` → public_keys `FOR SHARE` |
+| Sign-up | new users row → user_keys → public_keys INSERT (the trigger finds no binding) → binding INSERT (`MarkRegisteredTx`) |
+| `ReplaceMyKeys` | users `FOR NO KEY UPDATE` → binding `FOR SHARE` (`RefuseIfBoundTx`) → user_keys → public_keys (trigger: binding `FOR SHARE`) |
+| `RecoveryResetAccount` | users `FOR NO KEY UPDATE` → its existing chain → binding `FOR UPDATE` (`SupersedeTx`) → user_keys → public_keys (trigger) |
+| Key reads | public_keys and binding, no lock |
+
+- **The one inversion is safe.** The fence trigger reads the binding after the
+  `public_keys` row lock, against the order above. Only a key writer runs it, and every key
+  writer holds `users` `FOR NO KEY UPDATE`. That conflicts with the `FOR SHARE` that the
+  challenge, the submit, the receipt and the sweep take first. So a key writer and a
+  binding transaction for one account never hold locks at once, and no cycle can form.
+  Sign-up's new `users` row is invisible to every other transaction until it commits. Do
+  not add a key writer that skips the `users` lock: it would break this argument.
+- **The transition trigger's outbox read takes no lock.** A demote from `pending` to
+  `unenrolled` needs a stored `refused` or `rejected` outbox outcome. The receipt records
+  that outcome in the same transaction before it demotes, and it already holds the outbox
+  row. A locking read would take the outbox row after the binding row, against the order.
+  An outcome another transaction has not committed is not seen, so the demote is refused,
+  which fails closed.
+- **The freshness check stays out of it.** The distribution transaction
+  (`recipientKeyFresh`, `currentPublicKeyVersionsTx`) locks `public_keys` `FOR SHARE` and
+  holds no `users` lock. It must never read the binding. The receipt's `FOR SHARE` on
+  `public_keys` is compatible with it. `TestFreshnessCheckNeverNamesTheBinding` pins that
+  `channels` never names `account_key_bindings`.
+- **Timeouts.** The fence and transition triggers bound their own waits at 3 s. The
+  challenge, the submit and the receipt run `SET LOCAL lock_timeout = '3s'` first. A
+  timeout in a route answers 503 `authority_busy`. In the receipt it rolls back, and the
+  row is sent again.
+- **Writers.** `TestOnlyFourWritersTouchPublicKeys` pins the four `public_keys` writers:
+  `auth/pending.go` `Promote`, `oauth/handler.go` `createSSOUser`,
+  `users/keymaterial.go` `replaceKeyMaterialTx` and `auth/handlers.go`
+  `RecoveryResetAccount`. A new writer must take the `users` lock first and call the
+  matching `keystatus` check.
+- **Server closure.** `cmd/server` now reaches `sign/txsign`, `sign/internal/cak` and
+  `sign/internal/authz`, and never `sign/relaysign` or the authority's `store`. It admits the authority's `signer` package only through `sign/internal/cak`: `signer` is
+  an in-memory P-384 primitive whose imports are the standard library and
+  `authoritycontract`. `TestOnlyTheServerDependsOnTheClient` pins both facts.
+  `internal/api` reaches no client package; it talks to enrollment through the
+  `users.AuthorityEnroller` interface.
+
 ## Voice moderation authority
 
 Applies to every `/servers/:id/voice/:userId/*` handler and to `internal/voice/mod_authority.go` (ADR-0023 Decision 3).

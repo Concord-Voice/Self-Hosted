@@ -143,6 +143,10 @@ The anchors file does not change. It always holds generation 0 (its `root_gen` s
 
 7. Ship the updated trust file (`public/trust`) to every place that holds a copy.
 
+## What a renewal does to a pending key enrollment
+
+A key enrollment that is in progress during a renewal can stay `pending` for good. This happens when the authority signs its answer under the old delegation and the control plane reads the new delegation before it checks that answer. The control plane then treats the answer as superseded and does not mark the key active. It fails closed: the account's key replacement stays refused, and an account reset still works. This release has no way to clear such an enrollment.
+
 ## Renew after a succession
 
 `concord-selfhost authority renew` signs with `root-keys/primary-a.pem` and `root-keys/primary-b.pem`, and it starts from the record of the current delegation, `ceremony/delegation-S.json`. Before it makes any key, it checks that both key files are the current generation's primaries, as `show-trust` prints them, and that the record's `product_root_gen` is the current generation. If you did not install the new primaries (step 5) or did not record the new generation's delegation (step 2), renew stops, says which one is wrong, and changes nothing. Fix it and run renew again.
