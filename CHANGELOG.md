@@ -42,6 +42,10 @@ This release simplifies how the media plane gets its voice and video worker.
 - **Presence:** A user who goes offline or invisible while a call or voice channel is reconnecting no longer disconnects every connected app on that server instance. Only the people who could see that user's activity are updated, including anyone who has since lost access to it. Someone who never saw it is no longer told or disconnected when it ends.
 - **Presence:** Private calls no longer disconnect every connected app on that server instance when they end, when someone hangs up, or when a participant has activity sharing turned off. Only the people who could see the call are updated, including anyone who has since lost access to it.
 
+### Security
+
+- **Admin console:** The server now accepts browser requests to `/admin` only from the console's own address, as listed in `ADMIN_WEBAUTHN_RP_ORIGINS`. Requests from the origins in `ALLOWED_ORIGINS` get a 403. Links and bookmarks to the console still open it.
+
 ## [0.6.0] - 2026-12-22
 
 Server owners can now mark channels as NSFW, list a server in the public directory and set a custom invite link. This release also closes gaps in how sign-in, session refresh and MFA setup handle MFA that is turned on at the same moment. Before you upgrade, read the breaking change below: Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys, and people who use it are asked to update.
