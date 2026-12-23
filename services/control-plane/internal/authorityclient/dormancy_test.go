@@ -28,14 +28,17 @@ func moduleRoot(t *testing.T) string {
 
 // TestOnlyTheServerDependsOnTheClient pins where the client runs: of the
 // commands and the API layer, only cmd/server reaches an authorityclient
-// package, directly or through another import, and it reaches none under
-// sign/. The worker it starts sends bytes already stored, so the server binary
-// carries no signing code. go list runs from the module root.
+// package, directly or through another import. Under sign/ it reaches only
+// txsign's own tree, which signs and stores the route's enroll_new; never
+// relaysign, which signs for a relay. Of the authority's own packages it
+// reaches the signer through cak alone, and never the store. go list runs
+// from the module root.
 func TestOnlyTheServerDependsOnTheClient(t *testing.T) {
 	const module = "github.com/Concord-Voice/Self-Hosted/services/control-plane/"
 	server := module + "cmd/server"
 	client := moduleInternal + "authorityclient"
 	signer := client + "/sign"
+	serverSigning := []string{signer + "/txsign", signer + "/internal/cak", signer + "/internal/authz"}
 
 	cmd := exec.CommandContext(t.Context(), "go", "list", "-f", `{{.ImportPath}}|{{join .Deps " "}}`, "./cmd/...", "./internal/api/...")
 	cmd.Dir = moduleRoot(t)
@@ -61,18 +64,51 @@ func TestOnlyTheServerDependsOnTheClient(t *testing.T) {
 				assert.Failf(t, "only cmd/server may depend on the client", "%s depends on %s", path, dep)
 				continue
 			}
-			assert.False(t, dep == signer || strings.HasPrefix(dep, signer+"/"), "the server depends on %s", dep)
+			underSign := dep == signer || strings.HasPrefix(dep, signer+"/")
+			assert.False(t, underSign && !slices.Contains(serverSigning, dep), "the server depends on %s", dep)
 		}
 	}
-	// Positive control: the server does reach the client, through startup.
+	// Positive controls: the server does reach the client, through startup,
+	// and signs through txsign, so the allowance above is not dead.
 	require.Contains(t, roots[server], client+"/startup")
+	require.Contains(t, roots[server], signer+"/txsign")
+	assert.NotContains(t, roots[server], signer+"/relaysign", "the server depends on relaysign")
 
-	// Nor does the server carry the authority's own signing key or store: it
-	// reads credentials (credfile) and pins TLS (tlspin), nothing more.
-	for _, pkg := range []string{"authority/signer", "authority/store"} {
-		assert.NotContains(t, roots[server], moduleInternal+pkg, "the server depends on the authority's %s", pkg)
+	// Nor does the server carry the authority's store: it reads credentials
+	// (credfile) and pins TLS (tlspin). It carries the authority's signer, an
+	// in-memory P-384 signing primitive, only because sign/internal/cak signs
+	// with it, and the signer reaches nothing but the standard library and the
+	// wire contract.
+	signerPkg, storePkg := moduleInternal+"authority/signer", moduleInternal+"authority/store"
+	assert.NotContains(t, roots[server], storePkg, "the server depends on the authority's store")
+	for _, pkg := range []string{signerPkg, storePkg} {
 		// Positive control: the authority's command does, so the name is right.
-		require.Contains(t, roots[module+"cmd/account-authority"], moduleInternal+pkg)
+		require.Contains(t, roots[module+"cmd/account-authority"], pkg)
+	}
+	if !slices.Contains(roots[server], signerPkg) {
+		return
+	}
+	cmd = exec.CommandContext(t.Context(), "go", "list", "-deps", "-f", `{{.ImportPath}}|{{.Standard}}|{{join .Imports " "}}`, "./cmd/server")
+	cmd.Dir = moduleRoot(t)
+	out, err = cmd.Output()
+	require.NoError(t, err, "go list must run for the signer guard to mean anything")
+	standard, imports := map[string]bool{}, map[string][]string{}
+	for line := range strings.Lines(string(out)) {
+		fields := strings.SplitN(strings.TrimSpace(line), "|", 3)
+		require.Len(t, fields, 3, "unexpected go list line %q", line)
+		standard[fields[0]], imports[fields[0]] = fields[1] == "true", strings.Fields(fields[2])
+	}
+	var signerImporters []string
+	for path, deps := range imports {
+		if slices.Contains(deps, signerPkg) {
+			signerImporters = append(signerImporters, path)
+		}
+	}
+	slices.Sort(signerImporters)
+	assert.Equal(t, []string{signer + "/internal/cak"}, signerImporters, "only cak brings the authority's signer into the server")
+	require.Contains(t, imports, signerPkg)
+	for _, dep := range imports[signerPkg] {
+		assert.True(t, standard[dep] || dep == moduleInternal+"authoritycontract", "the authority's signer imports %s", dep)
 	}
 }
 

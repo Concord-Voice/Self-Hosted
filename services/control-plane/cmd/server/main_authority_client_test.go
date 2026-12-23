@@ -3,9 +3,11 @@ package main
 import (
 	"log/slog"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -62,11 +64,14 @@ func TestAuthorityClientRunsOnTheCleanupContextAndIsJoined(t *testing.T) {
 	require.NoError(t, err)
 	source := string(raw)
 
-	// Mutation: start it on context.Background() or with Discard.
-	const start = "_, waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger, nil)"
+	// Mutation: start it on context.Background() or with Discard, or without
+	// the enrollment factory.
+	const start = "_, waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger, bindAuthorityEnroller(authorityEnroller, db))"
 	require.Equal(t, 1, strings.Count(source, start), "the client starts once, on the cleanup context, with the server's emitter")
 	require.Equal(t, 1, strings.Count(source, "startup.Start("), "and nowhere else")
 	startAt := strings.Index(source, start)
+	// Start binds the enroller, so it runs before the listener serves a route.
+	require.Less(t, startAt, strings.Index(source, "srv.ListenAndServe()"), "the enroller binds before the listener starts")
 
 	body := func(head string) string {
 		t.Helper()
@@ -88,4 +93,19 @@ func TestAuthorityClientRunsOnTheCleanupContextAndIsJoined(t *testing.T) {
 	// The shutdown stage joins it with the other background workers.
 	// Mutation: drop it from waitBackgroundWorkers.
 	require.Contains(t, body("waitBackgroundWorkers := func() {"), "waitAuthorityClient()")
+}
+
+// TestRouterGetsTheDeferredEnroller reads main.go: the router's enroller must
+// be the one Start's factory binds. A router handed nil still answers 404
+// before the bind, so TestDeferredEnrollerAnswers404UntilBound cannot see it.
+func TestRouterGetsTheDeferredEnroller(t *testing.T) {
+	raw, err := os.ReadFile("main.go")
+	require.NoError(t, err)
+	source := string(raw)
+
+	// Mutation: pass the router nil, or a second deferred enroller.
+	assert.Len(t, regexp.MustCompile(`\bAuthorityEnroller:\s+authorityEnroller,`).FindAllString(source, -1), 1)
+	assert.Equal(t, 1, strings.Count(source, "authorityEnroller := &deferredAuthorityEnroller{}"))
+	// Sign-up writes the registration marker only while the client is set.
+	assert.Len(t, regexp.MustCompile(`\bAuthorityConfigured:\s+authorityConfig != nil,`).FindAllString(source, -1), 1)
 }
