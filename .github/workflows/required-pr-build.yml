@@ -16,7 +16,7 @@ jobs:
   pr-ci:
     name: Protected scan enforcement
     # Reviewed main commit keeps the reusable graph immutable in ruleset runs.
-    uses: Concord-Voice/Self-Hosted/.github/workflows/pr-ci.yml@1762c07e203241cfb044cce9c160069e71740cf8
+    uses: Concord-Voice/Self-Hosted/.github/workflows/pr-ci.yml@b8ee0120ccc62ade315fa5b405fe54e31db1f0df
     with:
       trusted-source: true
       enforcement-only: true
@@ -125,7 +125,7 @@ jobs:
     needs: [pr-ci]
     # always() lets selected OSV run when another pr-ci scan fails; the result still verifies both.
     if: ${{ always() && contains(needs.pr-ci.outputs.report-selection, '"osv":true') }}
-    uses: Concord-Voice/Self-Hosted/.github/workflows/osv-scanner.yml@1762c07e203241cfb044cce9c160069e71740cf8
+    uses: Concord-Voice/Self-Hosted/.github/workflows/osv-scanner.yml@b8ee0120ccc62ade315fa5b405fe54e31db1f0df
     with:
       protected-pr: true
       # v2 scans from the proven merge parent. Only the deployed v1 producer
@@ -434,7 +434,7 @@ jobs:
     name: Protected dependency license checks
     needs: [pr-ci]
     if: ${{ needs.pr-ci.result == 'success' }}
-    uses: Concord-Voice/Self-Hosted/.github/workflows/license-check.yml@1762c07e203241cfb044cce9c160069e71740cf8
+    uses: Concord-Voice/Self-Hosted/.github/workflows/license-check.yml@b8ee0120ccc62ade315fa5b405fe54e31db1f0df
     with:
       protected: true
       selection: ${{ needs.pr-ci.outputs.report-selection }}

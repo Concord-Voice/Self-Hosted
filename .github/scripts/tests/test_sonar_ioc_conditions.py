@@ -126,7 +126,7 @@ class IOCConditionPolicyTests(unittest.TestCase):
         osv = yaml.load((root / ".github/workflows/osv-scanner.yml").read_text(), Loader=yaml.BaseLoader)
         call = required["jobs"].get("osv")
         self.assertIsNotNone(call, "protected workflow must own the selected OSV execution")
-        self.assertEqual("Concord-Voice/Self-Hosted/.github/workflows/osv-scanner.yml@1762c07e203241cfb044cce9c160069e71740cf8",
+        self.assertEqual("Concord-Voice/Self-Hosted/.github/workflows/osv-scanner.yml@b8ee0120ccc62ade315fa5b405fe54e31db1f0df",
                          call.get("uses"))
         needs = call.get("needs", [])
         self.assertIn("pr-ci", needs if isinstance(needs, list) else [needs])
@@ -984,7 +984,7 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
         jobs = self.wrapper["jobs"]
         call = jobs["pr-ci"]
         self.assertEqual(call["uses"],
-                         "Concord-Voice/Self-Hosted/.github/workflows/pr-ci.yml@1762c07e203241cfb044cce9c160069e71740cf8")
+                         "Concord-Voice/Self-Hosted/.github/workflows/pr-ci.yml@b8ee0120ccc62ade315fa5b405fe54e31db1f0df")
         self.assertEqual(call["with"], {"trusted-source": "true", "enforcement-only": "true"})
         self.assertNotIn("secrets", call)
         self.assertNotIn("ioc", jobs)
