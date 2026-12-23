@@ -195,9 +195,15 @@ $$;
 --              -> superseded      the account reset
 -- An UPDATE that keeps the status passes (the receipt column, updated_at),
 -- except that a pending row's receipt never returns from 'unverified' or
--- 'superseded' to 'none'. Every other change raises, notably active or
--- blocked -> unenrolled and any move out of superseded. Nothing reaches the
--- reserved 'suspended'. The message is fixed and carries no row values.
+-- 'superseded' to 'none'. While a binding stays bound (a same-status UPDATE,
+-- pending -> active, pending -> blocked) its request fields (realm_id,
+-- request_id, the three digests, key_version, credential_epoch_digest) are
+-- fixed: only unenrolled -> pending sets them, and only the move out of the
+-- bound set may clear them. Otherwise a writer could repoint request_id at an
+-- older refused request and then demote. Every other change raises, notably
+-- active or blocked -> unenrolled and any move out of superseded. Nothing
+-- reaches the reserved 'suspended'. The message is fixed and carries no row
+-- values.
 --
 -- The outbox read takes no lock. The receipt records the outcome
 -- (RecordOutcomeTx) in the same transaction before it demotes the binding, so
@@ -217,7 +223,20 @@ BEGIN
         IF NEW.status = 'unenrolled' THEN
             RETURN NEW;
         END IF;
-    ELSIF NEW.status = OLD.status THEN
+        RAISE EXCEPTION 'account_key_binding_transition' USING ERRCODE = 'restrict_violation';
+    END IF;
+
+    IF OLD.status IN ('pending', 'active', 'blocked')
+       AND NEW.status IN ('pending', 'active', 'blocked')
+       AND (NEW.realm_id, NEW.request_id, NEW.intent_digest, NEW.root_digest,
+            NEW.ek_binding_digest, NEW.key_version, NEW.credential_epoch_digest)
+           IS DISTINCT FROM
+           (OLD.realm_id, OLD.request_id, OLD.intent_digest, OLD.root_digest,
+            OLD.ek_binding_digest, OLD.key_version, OLD.credential_epoch_digest) THEN
+        RAISE EXCEPTION 'account_key_binding_transition' USING ERRCODE = 'restrict_violation';
+    END IF;
+
+    IF NEW.status = OLD.status THEN
         IF NOT (OLD.status = 'pending' AND OLD.receipt IN ('unverified', 'superseded')
                 AND NEW.receipt = 'none') THEN
             RETURN NEW;

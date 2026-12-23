@@ -142,12 +142,22 @@ func (r m260Row) insert(q migrationExecer, userID uuid.UUID) error {
 	if err := marker.rawInsert(q, userID); err != nil {
 		return err
 	}
+	// The request fields are fixed while the binding is bound, so every step
+	// carries r's.
 	for _, step := range path[:len(path)-1] {
-		if err := m260GoodRow(step).update(q, userID); err != nil {
+		if err := m260GoodRow(step).withRequest(r).update(q, userID); err != nil {
 			return err
 		}
 	}
 	return r.update(q, userID)
+}
+
+// withRequest returns r with from's request fields.
+func (r m260Row) withRequest(from m260Row) m260Row {
+	r.realmID, r.requestID = from.realmID, from.requestID
+	r.intentDigest, r.rootDigest, r.ekDigest = from.intentDigest, from.rootDigest, from.ekDigest
+	r.keyVersion, r.epochDigest = from.keyVersion, from.epochDigest
+	return r
 }
 
 // m260Force writes r with one INSERT past the transition trigger, inside tx,
@@ -885,8 +895,14 @@ func TestBindingTransitions(t *testing.T) {
 				if from == "pending" && to == "unenrolled" {
 					require.NoError(t, m260SeedOutcome(tx, userID, fromRow.requestID, "enroll_new", "refused"))
 				}
+				// A row that carries a request keeps the fixture's, which
+				// is fixed while bound; unenrolled carries none.
+				toRow := m260GoodRow(to)
+				if from != "unenrolled" && to != "unenrolled" {
+					toRow = toRow.withRequest(fromRow)
+				}
 
-				err = m260GoodRow(to).update(tx, userID)
+				err = toRow.update(tx, userID)
 				if !want {
 					m260RequireTransition(t, err)
 					return
@@ -912,10 +928,11 @@ func TestBindingTransitionKeepsTheStatus(t *testing.T) {
 			require.NoError(t, err)
 			defer migrationRollback(t, tx)
 			userID := m260SeedUser(t, tx)
-			require.NoError(t, m260GoodRow(status).insert(tx, userID))
+			row := m260GoodRow(status)
+			require.NoError(t, row.insert(tx, userID))
 			_, err = tx.Exec(`UPDATE account_key_bindings SET status = status, updated_at = NOW() WHERE user_id = $1`, userID)
 			require.NoError(t, err)
-			require.NoError(t, m260GoodRow(status).update(tx, userID), "a rewrite of the other columns")
+			require.NoError(t, row.update(tx, userID), "a rewrite of every column with its own value")
 		})
 	}
 	for _, receipt := range []string{"unverified", "superseded", "none"} {
@@ -1076,6 +1093,95 @@ func TestBindingDemoteNeedsAFinalRefusal(t *testing.T) {
 			assert.Equal(t, "pending", status)
 		})
 	}
+}
+
+// m260RequestFields names each request field and a different, well-formed
+// value for it.
+var m260RequestFields = []struct {
+	name   string
+	change func(*m260Row)
+}{
+	{"realm_id", func(r *m260Row) { r.realmID = uuid.New() }},
+	{"request_id", func(r *m260Row) { r.requestID = uuid.New() }},
+	{"intent_digest", func(r *m260Row) { r.intentDigest = m260Digest(0x11) }},
+	{"root_digest", func(r *m260Row) { r.rootDigest = m260Digest(0x12) }},
+	{"ek_binding_digest", func(r *m260Row) { r.ekDigest = m260Digest(0x13) }},
+	{"key_version", func(r *m260Row) { r.keyVersion = 2 }},
+	{"credential_epoch_digest", func(r *m260Row) { r.epochDigest = []byte{} }},
+}
+
+// While a binding stays bound its request fields are fixed: a same-status
+// UPDATE, pending to active and pending to blocked may not change one. The
+// moves out of the bound set may keep or clear them.
+func TestBindingRequestFieldsAreFixedWhileBound(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+	moves := [][2]string{
+		{"pending", "pending"}, {"active", "active"}, {"blocked", "blocked"},
+		{"pending", "active"}, {"pending", "blocked"},
+	}
+	for _, move := range moves {
+		for _, field := range m260RequestFields {
+			t.Run(move[0]+" to "+move[1]+"/"+field.name, func(t *testing.T) {
+				tx, err := db.Begin()
+				require.NoError(t, err)
+				defer migrationRollback(t, tx)
+				userID := m260SeedUser(t, tx)
+				fromRow := m260GoodRow(move[0])
+				require.NoError(t, fromRow.insert(tx, userID))
+				toRow := m260GoodRow(move[1]).withRequest(fromRow)
+				field.change(&toRow)
+				m260RequireTransition(t, toRow.update(tx, userID))
+			})
+		}
+		t.Run(move[0]+" to "+move[1]+"/control: same request", func(t *testing.T) {
+			tx, err := db.Begin()
+			require.NoError(t, err)
+			defer migrationRollback(t, tx)
+			userID := m260SeedUser(t, tx)
+			fromRow := m260GoodRow(move[0])
+			require.NoError(t, fromRow.insert(tx, userID))
+			require.NoError(t, m260GoodRow(move[1]).withRequest(fromRow).update(tx, userID))
+		})
+	}
+	for _, status := range m260BoundStatuses {
+		t.Run(status+" to superseded with a changed request", func(t *testing.T) {
+			tx, err := db.Begin()
+			require.NoError(t, err)
+			defer migrationRollback(t, tx)
+			userID := m260SeedUser(t, tx)
+			require.NoError(t, m260GoodRow(status).insert(tx, userID))
+			require.NoError(t, m260GoodRow("superseded").update(tx, userID))
+		})
+	}
+}
+
+// The runtime cannot repoint a pending binding's request_id at an older
+// request the authority refused, and so cannot use that refusal to demote.
+func TestBindingRequestCannotBeRepointedAtARefusal(t *testing.T) {
+	runtime, cleanup := testhelpers.SetupTestDB(t)
+	defer cleanup()
+	owner := testdb.AdminDB(t)
+
+	userID := m260SeedUser(t, owner)
+	m260DeleteUserAtCleanup(t, owner, userID)
+	m260DeleteOutboxAtCleanup(t, owner, userID)
+	pending := m260GoodRow("pending")
+	require.NoError(t, pending.insert(owner, userID))
+	older := uuid.New()
+	require.NoError(t, m260SeedOutcome(owner, userID, older, "enroll_new", "refused"))
+
+	_, err := runtime.Exec(`UPDATE account_key_bindings SET request_id = $2, updated_at = NOW() WHERE user_id = $1`,
+		userID, older)
+	m260RequireTransition(t, err)
+	m260RequireTransition(t, m260GoodRow("unenrolled").update(runtime, userID))
+
+	var request uuid.UUID
+	var status string
+	require.NoError(t, owner.QueryRow(`SELECT status, request_id FROM account_key_bindings WHERE user_id = $1`,
+		userID).Scan(&status, &request))
+	assert.Equal(t, "pending", status)
+	assert.Equal(t, pending.requestID, request)
 }
 
 // A pending binding's receipt never returns from 'unverified' or 'superseded'
