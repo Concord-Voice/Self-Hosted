@@ -80,6 +80,12 @@ func (d *recordingDelivery) ClearHiddenSenderBadge(senderID uuid.UUID, category 
 	return nil
 }
 
+// ClearEndedSenderBadge matches it here: this stub never drops a clear, so it has
+// no stale badges.
+func (d *recordingDelivery) ClearEndedSenderBadge(senderID uuid.UUID, category presence.Category) error {
+	return d.ClearHiddenSenderBadge(senderID, category)
+}
+
 func (d *recordingDelivery) shows(viewer, sender testhelpers.TestUser, category presence.Category) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()

@@ -701,7 +701,11 @@ Supported uploads:
 
 ### Is there a file size limit?
 
-Yes — configurable per-deployment via the `UPLOAD_MAX_SIZE` env var on the control-plane (defaults to 25 MB for general attachments). Profile and server image uploads use entitlement-tiered caps: free users and Groundspeed servers can upload avatars, profile banners, server icons, and server banners up to 5 MiB. Supersonic users and Mach servers can upload those image assets up to 8 MiB. The authoritative values live in `services/control-plane/internal/entitlements/entitlements.go` and `services/control-plane/internal/entitlements/server_entitlements.go`, with enforcement in `services/control-plane/internal/media/handlers.go`.
+Yes. On concordvoice.chat, chat attachments follow the plan: 32 MiB on the free plan and 1 GiB on Supersonic, and a boosted server can raise the limit for its members.
+
+On a self-hosted server every user gets 1 GiB per file. To choose your own limit, set `UPLOAD_MAX_SIZE` in the root `.env` to a whole number of bytes from `1048576` (1 MiB) to `4294967296` (4 GiB), then run `up` again. It replaces the plan limits in both directions, for channels and direct messages. The control plane refuses to start on any other value. The 10-minute upload budget per user is 4 GiB, or four files of your limit if that is more. Concord Desktop shows people the limit when it is not the default. Three things to know before you raise it above 1 GiB: older Desktop releases cannot send or open files above 1 GiB, the phone app in development opens files up to 256 MiB, and an upload must finish within 2 hours.
+
+Profile and server image uploads use entitlement-tiered caps: free users and Groundspeed servers can upload avatars, profile banners, server icons, and server banners up to 5 MiB. Supersonic users and Mach servers can upload those image assets up to 8 MiB, except profile banners, which go up to 10 MiB. The authoritative values live in `services/control-plane/internal/entitlements/entitlements.go` and `services/control-plane/internal/entitlements/server_entitlements.go`, with enforcement in `services/control-plane/internal/media/handlers.go`.
 
 ---
 

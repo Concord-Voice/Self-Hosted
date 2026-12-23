@@ -5634,6 +5634,35 @@ paths:
                     type: string
                     description: Bumped when the server policy set changes.
                     example: '2026-10-01'
+                  customizedSettings:
+                    type: array
+                    description: >-
+                      User-visible settings that this self-hosted operator changed
+                      from their defaults. Omitted when there are none, and always
+                      on a hosted instance. Clients apply the settings they know,
+                      tell people about them, and ignore names they do not know.
+                    items:
+                      type: object
+                      required:
+                      - setting
+                      - value
+                      - default
+                      properties:
+                        setting:
+                          type: string
+                          description: >-
+                            attachmentMaxBytes is the per-file attachment limit in
+                            plaintext bytes (UPLOAD_MAX_SIZE). It replaces the plan
+                            limits for every user, in channels and direct messages.
+                          example: attachmentMaxBytes
+                        value:
+                          type: integer
+                          format: int64
+                          example: 52428800
+                        default:
+                          type: integer
+                          format: int64
+                          example: 1073741824
         '429':
           $ref: '#/components/responses/RateLimited'
   /dm/conversations:
@@ -11093,7 +11122,7 @@ paths:
 
         channel_id or conversation_id is required; channel uploads require the ATTACH_FILES permission.
 
-        Max upload size is server-configured (UPLOAD_MAX_SIZE, default 25 MB).
+        The size cap is the plan limit, or a lower self-hosted UPLOAD_MAX_SIZE.
 
         Rate limit: 30 requests per minute.
 
@@ -11202,7 +11231,7 @@ paths:
 
         Rate limit: 10 per minute, FAIL-CLOSED — this is where the per-user byte budget
 
-        (1 GiB per 10 minutes) and the concurrent-session cap (3) are reserved, and a budget that
+        (4 GiB per 10 minutes, or four files of a larger self-hosted UPLOAD_MAX_SIZE) and the concurrent-session cap (3) are reserved, and a budget that
 
         cannot be read cannot be enforced.
 
@@ -11265,8 +11294,8 @@ paths:
                   format: int64
                   description: >-
                     Total ciphertext length the client will upload. Checked against chunk_size and
-                    total_chunks, and against the user''s entitlement ceiling, BEFORE any storage is
-                    allocated.
+                    total_chunks, and against the user''s entitlement ceiling (or the limit a self-hosted
+                    operator set), BEFORE any storage is allocated.
       responses:
         '201':
           description: Session opened
@@ -11536,7 +11565,7 @@ paths:
       summary: Upload a profile banner image
       operationId: mediaUploadBanner
       description: 'Tier 1 authenticated upload. Image is resized to fit 1500x500 and re-encoded; max
-        raw upload 5 MiB for free users or 8 MiB for Supersonic users.
+        raw upload 5 MiB for free users or 10 MiB for Supersonic users.
 
         Rate limit: 5 requests per minute.
 
@@ -15745,7 +15774,9 @@ paths:
             Validation error. Includes an inline `icon_url` or `banner_url` that is over the size
             limit, is not a base64 `data:image/` URL declaring PNG, JPEG, GIF or WebP, or whose
             bytes are not one of those formats. Animation is detected from the decoded bytes, not
-            the declared MIME type, and an image the server cannot classify is refused.
+            the declared MIME type, and an image the server cannot classify is refused. An inline
+            image whose dimensions cannot be read, or that is over 10,000 px per side or 50
+            megapixels, is refused too.
           content:
             application/json:
               schema:
@@ -15753,8 +15784,8 @@ paths:
         '403':
           description: >-
             An inline `icon_url` or `banner_url` that animates (a multi-frame GIF, an APNG or an
-            animated WebP) (#3856). A new server starts below Mach, so an animated banner is always
-            refused here, and an animated icon is refused at every tier. Static inline images are
+            animated WebP) on a server whose starting tier does not allow it (#3856). A self-hosted
+            instance's tier allows both; Groundspeed allows neither. Static inline images are
             accepted.
           content:
             application/json:
@@ -15976,6 +16007,12 @@ paths:
                     - owner
                     - admin
                     - member
+        '400':
+          description: Invalid server ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
           description: Not a member of this server
           content:
@@ -16045,8 +16082,9 @@ paths:
 
 
             The same status also refuses an inline `data:image/` icon or banner that animates (#3856):
-            `animated_not_supported` for an icon at every tier, `animated_server_banner_mach` for a
-            banner on a server whose tier lacks animated banners. Static inline images are accepted.
+            `animated_server_icon_mach` for an icon on a server whose tier lacks animated icons,
+            `animated_server_banner_mach` for a banner on a server whose tier lacks animated
+            banners. Static inline images are accepted.
 
 
             The same status also refuses setting or changing `server_tag` on a server whose tier
@@ -16077,7 +16115,8 @@ paths:
             that violates Airspace directory content filtering (`directory_listing_disallowed` or
             `directory_listing_reserved`). Animation is detected from
             the decoded bytes, not the declared MIME type, and an image the server cannot classify
-            is refused.
+            is refused. An inline image whose dimensions cannot be read, or that is over 10,000 px
+            per side or 50 megapixels, is refused too.
           content:
             application/json:
               schema:
@@ -25834,10 +25873,10 @@ components:
         code:
           type: string
           description: >-
-            `animated_not_supported` for an icon (no tier may animate one);
-            `animated_server_banner_mach` for a banner on a server below Mach.
+            `animated_server_icon_mach` for an icon and `animated_server_banner_mach` for a banner,
+            each on a server below Mach.
           enum:
-          - animated_not_supported
+          - animated_server_icon_mach
           - animated_server_banner_mach
       required:
       - error
@@ -26958,15 +26997,16 @@ components:
           type: string
           nullable: true
           description: >-
-            Static `data:image/` URL (PNG, JPEG, GIF or WebP, max 5 MiB). An animated icon is
-            refused with a 403.
+            Static `data:image/` URL (PNG, JPEG, GIF or WebP, max 5 MiB, 10,000 px per side and 50
+            megapixels). An animated icon is refused with a 403 unless the new server's starting
+            tier allows animated icons (a self-hosted instance's tier does; Groundspeed does not).
         banner_url:
           type: string
           nullable: true
           description: >-
-            Static `data:image/` URL (PNG, JPEG, GIF or WebP, max 5 MiB). An animated banner is
-            refused with a 403 unless the new server's starting tier allows animated banners (a
-            self-hosted instance's tier does; Groundspeed does not).
+            Static `data:image/` URL (PNG, JPEG, GIF or WebP, max 5 MiB, 10,000 px per side and 50
+            megapixels). An animated banner is refused with a 403 unless the new server's starting
+            tier allows animated banners (a self-hosted instance's tier does; Groundspeed does not).
     UpdateServerRequest:
       type: object
       required:
@@ -26980,16 +27020,18 @@ components:
           type: string
           nullable: true
           description: >-
-            The server's uploaded icon URL, a `data:image/` URL, or null to remove. An animated
-            inline icon is refused with a 403 at every tier. Re-sending the inline value the server
-            already stores is a no-op.
+            The server's uploaded icon URL, a `data:image/` URL, or null to remove. An inline
+            image is limited to 10,000 px per side and 50 megapixels. An animated inline icon is
+            refused with a 403 unless the server's tier allows animated icons. Re-sending the inline
+            value the server already stores is a no-op.
         banner_url:
           type: string
           nullable: true
           description: >-
-            The server's uploaded banner URL, a `data:image/` URL, or null to remove. An animated
-            inline banner is refused with a 403 unless the server's tier allows animated banners.
-            Re-sending the inline value the server already stores is a no-op.
+            The server's uploaded banner URL, a `data:image/` URL, or null to remove. An inline
+            image is limited to 10,000 px per side and 50 megapixels. An animated inline banner is
+            refused with a 403 unless the server's tier allows animated banners. Re-sending the
+            inline value the server already stores is a no-op.
         server_tag:
           allOf:
           - $ref: '#/components/schemas/ServerTag'

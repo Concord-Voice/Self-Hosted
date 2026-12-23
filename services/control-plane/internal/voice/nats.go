@@ -1630,11 +1630,15 @@ func attachCapturedPrivateActivityGenerations(
 }
 
 // clearMovedPrivateCallBadges runs before the movers' new call is published.
-func (s *NATSSubscriber) clearMovedPrivateCallBadges(revisions []privateVoiceOldScopeRevision) error {
+// clearBadge says whether the sender gate is already held.
+func clearMovedPrivateCallBadges(
+	revisions []privateVoiceOldScopeRevision,
+	clearBadge func(moverID uuid.UUID) error,
+) error {
 	var err error
 	for _, revision := range revisions {
 		for _, moverID := range revision.recheckViewerIDs {
-			err = errors.Join(err, s.activity.ClearPrivateCallBadge(moverID))
+			err = errors.Join(err, clearBadge(moverID))
 		}
 	}
 	return err
@@ -6541,7 +6545,9 @@ func (mutation *privateVoiceJoinMutation) apply(ctx context.Context) (bool, erro
 		); deleteErr != nil {
 			return false, fmt.Errorf("delete advanced private activity generations: %w", deleteErr)
 		}
-		if clearErr := mutation.subscriber.clearMovedPrivateCallBadges(mutation.oldScopeRevisions); clearErr != nil {
+		if clearErr := clearMovedPrivateCallBadges(
+			mutation.oldScopeRevisions, mutation.subscriber.activity.ClearPrivateCallBadge,
+		); clearErr != nil {
 			return false, fmt.Errorf("clear moved private activity: %w", clearErr)
 		}
 	}
@@ -8334,7 +8340,9 @@ func (s *NATSSubscriber) finalizeDMHeartbeatRefresh(
 		preparation.capturedGenerations,
 	)
 	if refreshErr := errors.Join(
-		s.clearMovedPrivateCallBadges(result.oldScopeRevisions),
+		clearMovedPrivateCallBadges(result.oldScopeRevisions, func(moverID uuid.UUID) error {
+			return s.activity.ClearPrivateCallBadgeGated(ctx, moverID)
+		}),
 		s.refreshPrivateVoiceOldScopeRevisions(ctx, result.oldScopeRevisions, eventAt),
 	); refreshErr != nil {
 		s.log.Error("Private Call heartbeat old-scope refresh failed",

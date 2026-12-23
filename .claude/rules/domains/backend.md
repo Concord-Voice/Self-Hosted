@@ -288,7 +288,8 @@ lost. Sheds report through `reportShed` with their own
 `tierViolationShedState`, aggregated, never per message. A shed report is a DROP; nothing
 on this path disconnects anyone.
 `entitlements.ViolationRecorder` is the one sink for both counted doors (this one and the
-attachment tier-cap 413s on both upload paths in `internal/media` -- on the single-shot route
+attachment tier-cap 413s on both upload paths in `internal/media`, unless a self-hosted
+operator set the limit with `UPLOAD_MAX_SIZE` -- on the single-shot route
 only the declared-size refusal, never the body-size overflow, whose limit includes the
 multipart overhead allowance and so trips on extra form fields with a file inside the cap). A count means REFUSED,
 never "proven hostile": an honest client with a stale set just after a downgrade, or one
