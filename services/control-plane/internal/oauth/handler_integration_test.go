@@ -284,6 +284,10 @@ type fakeAuthAdapter struct {
 	DefaultMethodVia     *auth.Handler
 	PhoneOffer           *auth.PhoneMFAOffer
 	PhoneOfferErr        error
+	// OnIssueMFAChallenge runs when the handler asks whether MFA is owed.
+	// MintVia, when set, performs the no-MFA mint with the production handler.
+	OnIssueMFAChallenge func()
+	MintVia             *auth.Handler
 }
 
 func (f *fakeAuthAdapter) ChallengeDefaultMethod(ctx context.Context, userID string, offered []string) string {
@@ -301,6 +305,14 @@ func (f *fakeAuthAdapter) IssueAccessAndRefresh(_ context.Context, userID string
 	}
 	return "fake-access-" + userID, "fake-refresh-" + userID, "fake-session-" + userID, nil
 }
+
+func (f *fakeAuthAdapter) IssueAccessAndRefreshWithoutMFA(ctx context.Context, userID string, mfaSeen sql.NullTime) (string, string, string, error) {
+	if f.MintVia != nil {
+		return f.MintVia.IssueAccessAndRefreshWithoutMFA(ctx, userID, mfaSeen)
+	}
+	return f.IssueAccessAndRefresh(ctx, userID)
+}
+
 func (f *fakeAuthAdapter) IssueAccessAndRefreshBound(ctx context.Context, userID, expectedEpoch string, identity auth.SSOIdentityLink) (string, string, string, error) {
 	f.IssueAccessAndRefreshBoundCalls++
 	if f.CredentialEpoch != expectedEpoch {
@@ -318,6 +330,9 @@ func (f *fakeAuthAdapter) PrepareSSOLink(_ context.Context, _, _ string, _ auth.
 func (f *fakeAuthAdapter) IssueMFAChallenge(_ context.Context, userID string) (string, []string, []string, interface{}, *auth.PhoneMFAOffer, bool, error) {
 	if f.IssueMFAFail {
 		return "", nil, nil, nil, nil, false, fmt.Errorf("mfa unavailable")
+	}
+	if f.OnIssueMFAChallenge != nil {
+		f.OnIssueMFAChallenge()
 	}
 	if f.PhoneOfferErr != nil {
 		return "", nil, nil, nil, nil, false, f.PhoneOfferErr

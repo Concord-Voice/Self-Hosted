@@ -485,18 +485,23 @@ func TestPreMFASessionPairedOnlyRefresh(t *testing.T) {
 	h := &Handler{db: db, mfaChecker: stub, log: logger.NewWithWriter(io.Discard)}
 	fresh := models.RefreshToken{UserID: "user-fixture", CreatedAt: enabledAt.Add(time.Second)}
 	c, resp := newMFAChallengeRecorder()
-	require.False(t, h.checkPreMFASessionLock(c, fresh))
+	require.False(t, preMFABlocked(h, c, fresh))
 	require.Empty(t, resp.Body.String())
 	require.Zero(t, stub.loginCalls)
 	older := fresh
 	older.CreatedAt = enabledAt.Add(-time.Second)
 	c, resp = newMFAChallengeRecorder()
-	require.True(t, h.checkPreMFASessionLock(c, older))
+	require.True(t, preMFABlocked(h, c, older))
 	require.Equal(t, http.StatusInternalServerError, resp.Code)
 	c, resp = newMFAChallengeRecorder()
 	require.True(t, h.handleSuspiciousMachineID(c, fresh))
 	require.Equal(t, http.StatusInternalServerError, resp.Code)
 	require.Equal(t, 2, stub.loginCalls)
+}
+
+func preMFABlocked(h *Handler, c *gin.Context, token models.RefreshToken) bool {
+	_, blocked := h.checkPreMFASessionLock(c, token)
+	return blocked
 }
 
 func TestPreMFASessionRecoveryOnlyMethodsNeedNoUpgrade(t *testing.T) {
@@ -506,7 +511,7 @@ func TestPreMFASessionRecoveryOnlyMethodsNeedNoUpgrade(t *testing.T) {
 	h := &Handler{db: db, mfaChecker: stub, log: logger.NewWithWriter(io.Discard)}
 	c, rec := newMFAChallengeRecorder()
 
-	blocked := h.checkPreMFASessionLock(c, models.RefreshToken{UserID: "user-fixture"})
+	_, blocked := h.checkPreMFASessionLock(c, models.RefreshToken{UserID: "user-fixture"})
 
 	require.False(t, blocked, "a pre-MFA session cannot complete an upgrade challenge without a login MFA method")
 	require.Empty(t, rec.Body.String())
@@ -542,7 +547,7 @@ func TestPreMFASessionDependencyFailuresBlockRefresh(t *testing.T) {
 			h.SetSecurityEvents(recorder)
 			c, response := newMFAChallengeRecorder()
 
-			blocked := h.checkPreMFASessionLock(c, models.RefreshToken{UserID: "user-fixture", CreatedAt: enabledAt.Add(-time.Hour)})
+			_, blocked := h.checkPreMFASessionLock(c, models.RefreshToken{UserID: "user-fixture", CreatedAt: enabledAt.Add(-time.Hour)})
 
 			require.True(t, blocked, "dependency failures must prevent refresh-token rotation")
 			require.Equal(t, http.StatusInternalServerError, response.Code)
@@ -561,9 +566,9 @@ func TestPreMFASessionBypassIsSessionBoundAndConsumedOnce(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: mini.Addr()})
 	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
 	const sessionID = "session-fixture"
-	require.NoError(t, rdb.Set(context.Background(), MFAUpgradeBypassKey("user-fixture", sessionID), "1", time.Minute).Err())
-
 	enabledAt := time.Now().UTC()
+	require.NoError(t, rdb.Set(context.Background(), MFAUpgradeBypassKey("user-fixture", sessionID), MFAUpgradeBypassValue(enabledAt), time.Minute).Err())
+
 	db := sql.OpenDB(mfaEnabledAtConnector{enabledAt: enabledAt})
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	stub := &mfaMethodsStub{loginMethods: []string{"totp"}, enabledMethods: []string{"totp"}, challengeTok: "challenge-token"}
@@ -573,17 +578,17 @@ func TestPreMFASessionBypassIsSessionBoundAndConsumedOnce(t *testing.T) {
 	attacker, attackerResponse := newMFAChallengeRecorder()
 	attackerToken := token
 	attackerToken.ID = "other-session"
-	require.True(t, h.checkPreMFASessionLock(attacker, attackerToken))
+	require.True(t, preMFABlocked(h, attacker, attackerToken))
 	require.Equal(t, http.StatusForbidden, attackerResponse.Code)
 
 	first, firstResponse := newMFAChallengeRecorder()
-	require.False(t, h.checkPreMFASessionLock(first, token))
+	require.False(t, preMFABlocked(h, first, token))
 	require.Empty(t, firstResponse.Body.String())
 
 	second, secondResponse := newMFAChallengeRecorder()
 	secondRecorder := &securityEventRecorder{}
 	h.SetSecurityEvents(secondRecorder)
-	require.True(t, h.checkPreMFASessionLock(second, token))
+	require.True(t, preMFABlocked(h, second, token))
 	require.Equal(t, http.StatusForbidden, secondResponse.Code)
 	require.Equal(t, []securityevent.Event{{
 		EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess,

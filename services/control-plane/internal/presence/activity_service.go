@@ -34,6 +34,27 @@ type clearThenDisconnectDeliverer interface {
 	DeliverRichPresenceClearsThenDisconnect(context.Context, []DeliveryPlan, map[uuid.UUID]bool) error
 }
 
+// badgeHolderClearer is the hub's record of which connections were given a
+// badge. It reaches viewers the database no longer names, and badges whose
+// stored row is already gone.
+type badgeHolderClearer interface {
+	ClearHiddenSenderBadge(uuid.UUID, Category) error
+}
+
+// clearBadgeHolders clears a hidden sender's badge from every local connection
+// that still holds it. Call it under the sender gate, after the named clears.
+func (s *ActivityService) clearBadgeHolders(senderID uuid.UUID, categories ...Category) error {
+	holders, ok := s.delivery.(badgeHolderClearer)
+	if !ok {
+		return nil
+	}
+	var err error
+	for _, category := range categories {
+		err = errors.Join(err, holders.ClearHiddenSenderBadge(senderID, category))
+	}
+	return err
+}
+
 type activityBuilder interface {
 	Build(context.Context, uuid.UUID, Scope) (BuiltActivity, error)
 }
@@ -161,7 +182,8 @@ func NewActivityService(
 	}
 	// Hidden-sender cleanup can encounter an absent sibling category while the
 	// other category has a stored, published generation. Absence is authoritative
-	// for that sibling only; unreadable or stale stored evidence still fails closed.
+	// for that sibling only. A badge overtaken in its own channel or call is still
+	// named; unreadable or otherwise stale stored evidence fails closed.
 	service.hiddenSettingsRecipients = func(
 		ctx context.Context,
 		userID uuid.UUID,
@@ -464,9 +486,19 @@ func (s *ActivityService) suppressRefreshedActivity(
 		)
 	}
 	if decision.SuppressedBySenderPresence {
-		return s.suppressHiddenSenderGeneration(
+		err := s.suppressHiddenSenderGeneration(
 			ctx, request.senderID, request.category, built,
 		)
+		if request.category != CategoryPrivateCall || len(request.recheckViewers) == 0 {
+			return err
+		}
+		// A participant removed from the call can no longer be named from the
+		// database, so the suppression above may have missed them. They were in
+		// the call with this sender, so naming the sender tells them nothing new.
+		return errors.Join(err, s.deliverHiddenSenderClears(
+			ctx, request.senderID,
+			activitySettingsRecipients{CategoryPrivateCall: includedActivityRecipients(request.recheckViewers)},
+		))
 	}
 	// A removed participant signals a leave: its mutation may already have
 	// deleted the survivor's published generation and lost the old audience.
@@ -932,7 +964,8 @@ func (s *ActivityService) warnAbsentMarker(operation string) {
 // full-replica disconnect every heartbeat, indefinitely (#2444). And it cannot
 // leave a stale badge, because the edge arm already cleared any audience that
 // existed at the transition, or failed loudly and disconnected. This function's
-// job is preventing RE-publication, not cleanup.
+// job is preventing RE-publication, not cleanup. The exception is an older badge
+// that this event overtook before the edge arm ran: it is deleted and cleared here.
 //
 // Every other outcome keeps the conservative posture unchanged.
 func (s *ActivityService) suppressHiddenSenderGeneration(
@@ -973,7 +1006,8 @@ func (s *ActivityService) suppressHiddenSenderGenerationWithRecipients(
 	recipients activitySettingsRecipients,
 	resolveErr error,
 	writerOrdered bool,
-) error {
+) (err error) {
+	defer func() { err = errors.Join(err, s.clearBadgeHolders(senderID, category)) }()
 	// Resolve the audience BEFORE deleting, mirroring the edge arm's ordering.
 	//
 	// The resolver reconstructs each category's scope from the STORED generation
@@ -1001,36 +1035,71 @@ func (s *ActivityService) suppressHiddenSenderGenerationWithRecipients(
 		)
 	}
 
-	if deleted {
-		// We removed a live generation, so a prior audience may hold a badge.
-		// Clear it precisely rather than disconnecting (#2444 spec 3.2.1). An
-		// unusable audience is the one case that must still fail closed.
-		if s.settingsRecipients == nil {
-			return s.disconnectAll(ctx)
+	if !deleted {
+		// Not stored under this generation. Distinguish "already gone" (benign)
+		// from an older badge this event overtook, and from a newer generation
+		// that we must not silently ignore.
+		successor, inspectErr := s.hasGenerationSuccessor(ctx, senderID, category, built.SourceVersion)
+		if errors.Is(inspectErr, errActivityNotSuccessor) {
+			// A sender who rejoins while hidden reaches here before the queued
+			// edge suppression has run. The audience was resolved from this
+			// stored badge, so it can be cleared exactly.
+			inspectErr = s.deleteSupersededGeneration(ctx, senderID, category, built.SourceVersion)
+		} else if inspectErr == nil && !successor {
+			return nil // benign terminal — the steady state for an invisible sender
 		}
-		if resolveErr != nil {
-			return errors.Join(
-				wrapActivityError("resolve hidden-sender activity recipients", resolveErr),
-				s.disconnectAllWithinBudget(ctx),
-			)
+		if inspectErr != nil || successor {
+			return errors.Join(inspectErr, s.disconnectAll(ctx))
 		}
-		recipients = recipients.only(category)
-		if writerOrdered {
-			return s.deliverHiddenSenderTerminalClears(ctx, senderID, recipients)
-		}
-		return s.deliverHiddenSenderClears(ctx, senderID, recipients)
 	}
 
-	// Nothing stored. Distinguish "already gone" (benign) from "a newer
-	// generation exists that we must not silently ignore".
-	successor, inspectErr := s.hasGenerationSuccessor(ctx, senderID, category, built.SourceVersion)
-	if inspectErr != nil {
-		return errors.Join(inspectErr, s.disconnectAll(ctx))
-	}
-	if successor {
+	// We removed a live generation, so a prior audience may hold a badge.
+	// Clear it precisely rather than disconnecting (#2444 spec 3.2.1). An
+	// unusable audience is the one case that must still fail closed.
+	if s.settingsRecipients == nil {
 		return s.disconnectAll(ctx)
 	}
-	return nil // benign terminal — the steady state for an invisible sender
+	if resolveErr != nil {
+		return errors.Join(
+			wrapActivityError("resolve hidden-sender activity recipients", resolveErr),
+			s.disconnectAllWithinBudget(ctx),
+		)
+	}
+	if _, named := recipients[category]; !named {
+		// Stored after the audience was read, so nobody has been named yet.
+		return s.disconnectAll(ctx)
+	}
+	recipients = recipients.only(category)
+	if writerOrdered {
+		return s.deliverHiddenSenderTerminalClears(ctx, senderID, recipients)
+	}
+	return s.deliverHiddenSenderClears(ctx, senderID, recipients)
+}
+
+// deleteSupersededGeneration removes the badge a hidden sender published before
+// the current event. Any change under it is an error, so the caller fails closed.
+func (s *ActivityService) deleteSupersededGeneration(
+	ctx context.Context,
+	senderID uuid.UUID,
+	category Category,
+	currentVersion int64,
+) error {
+	deleteCtx, cancelDelete := boundedActivityCleanupContext(ctx)
+	defer cancelDelete()
+	state, found, err := s.store.Get(deleteCtx, senderID, category)
+	if err != nil {
+		return fmt.Errorf("inspect superseded rich-presence activity: %w", err)
+	}
+	if !found || state.SourceVersion > currentVersion {
+		return errors.New("superseded rich-presence activity changed")
+	}
+	deleted, err := s.store.CompareAndDelete(
+		deleteCtx, senderID, category, state.SourceToken, state.SourceVersion,
+	)
+	if err == nil && !deleted {
+		err = errors.New("superseded rich-presence activity changed")
+	}
+	return wrapActivityError("delete superseded rich-presence activity", err)
 }
 
 func (s *ActivityService) deliverHiddenSenderTerminalClears(
@@ -1064,7 +1133,10 @@ func (s *ActivityService) suppressMovedGeneration(
 	prior BuiltActivity,
 	priorAudience map[uuid.UUID]bool,
 	hiddenSender bool,
-) error {
+) (err error) {
+	if hiddenSender {
+		defer func() { err = errors.Join(err, s.clearBadgeHolders(senderID, category)) }()
+	}
 	priorSourceToken, priorSourceVersion := prior.SourceToken, prior.SourceVersion
 	deleteCtx, cancelDelete := boundedActivityCleanupContext(ctx)
 	deleted, deleteErr := s.store.CompareAndDelete(
@@ -1197,6 +1269,10 @@ func (s *ActivityService) disconnectAfterGenerationMiss(
 	return s.disconnectKnown(ctx, knownRecipients)
 }
 
+// errActivityNotSuccessor reports a stored generation no newer than the one the
+// caller tried to delete.
+var errActivityNotSuccessor = errors.New("inspect current rich-presence activity: state is not a successor")
+
 func (s *ActivityService) hasGenerationSuccessor(
 	ctx context.Context,
 	senderID uuid.UUID,
@@ -1213,7 +1289,7 @@ func (s *ActivityService) hasGenerationSuccessor(
 		return false, nil
 	}
 	if state.SourceVersion <= sourceVersion {
-		return false, errors.New("inspect current rich-presence activity: state is not a successor")
+		return false, errActivityNotSuccessor
 	}
 	active, err := s.store.IsActiveGeneration(
 		inspectCtx, senderID, category, state.SourceToken, state.SourceVersion,

@@ -1688,7 +1688,7 @@ func TestTOTPVerifySetupFailsWhenTheFailedAttemptCannotBeCounted(t *testing.T) {
 
 func TestTOTPConfirmSetupFailsOnAGenericReadError(t *testing.T) {
 	h, _ := scriptedHandler(t, &mfaEventDB{}, "test",
-		scriptedAnswer{match: "SELECT enabled, confirmed FROM user_mfa_totp", err: errReadFailed})
+		scriptedAnswer{match: "SELECT enabled, confirmed, EXISTS", err: errReadFailed})
 	c, response := enrollRequest("/api/v1/auth/mfa/totp/confirm-setup", "", "session-a")
 
 	h.TOTPConfirmSetup(c)
@@ -1705,7 +1705,7 @@ func TestTOTPConfirmSetupLogsWhenTheProvingSessionCannotBeRead(t *testing.T) {
 	var buf bytes.Buffer
 	db := sql.OpenDB(scriptedConnector{conn: scriptedConn{
 		mfaEventConn: mfaEventConn{state: &mfaEventDB{}, id: 1},
-		answers:      []scriptedAnswer{{match: "SELECT enabled, confirmed FROM user_mfa_totp", values: []driver.Value{true, false}}},
+		answers:      []scriptedAnswer{{match: "SELECT enabled, confirmed, EXISTS", values: []driver.Value{true, false, false}}},
 	}})
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	_, redisClient := newEnrollmentRedis(t)

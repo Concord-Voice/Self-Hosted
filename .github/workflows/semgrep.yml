@@ -63,6 +63,13 @@ on:
       selected-merge-sha:
         type: string
         required: false
+    outputs:
+      custom-sarif-id:
+        description: "Code Scanning upload ID of the custom-rules scan"
+        value: ${{ jobs.semgrep.outputs.custom-sarif-id }}
+      community-sarif-id:
+        description: "Code Scanning upload ID of the community-rules scan"
+        value: ${{ jobs.semgrep.outputs.community-sarif-id }}
 
 # Least-privilege default; the semgrep job elevates to the writes it needs.
 permissions:
@@ -74,6 +81,9 @@ jobs:
     if: inputs.run-custom || inputs.run-community || inputs.run-canary
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      custom-sarif-id: ${{ steps.upload-custom.outputs.sarif-id }}
+      community-sarif-id: ${{ steps.upload-community.outputs.sarif-id }}
     permissions:
       contents: read
       # PR summary comment (ported surface — enhanced-pr-review keys on its marker)
