@@ -342,6 +342,13 @@ func (h *Handler) SetManagedRedisRecovery(runtime *managedredis.Runtime, endpoin
 	h.recoveryWatchClient = database.NewRecoveryWatchClientFactory(runtime, endpoint, tlsConfig)
 }
 
+// SetAuthorityConfigured makes sign-up write the registration marker, so an
+// account created while the authority client is configured may enroll its key
+// with the account authority after sign-in. Call once during router setup.
+func (h *Handler) SetAuthorityConfigured(on bool) {
+	h.pending.authorityConfigured = on
+}
+
 // SetSecurityEvents injects bounded Nightwatch telemetry without widening this
 // high-fanout constructor. Telemetry never changes the authentication result.
 func (h *Handler) SetSecurityEvents(events securityevent.Emitter) {

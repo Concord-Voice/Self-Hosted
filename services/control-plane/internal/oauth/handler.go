@@ -20,6 +20,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -48,6 +49,10 @@ type HandlerDeps struct {
 	// AuditIPKey keys the HMAC that pseudonymizes client IPs in audit events.
 	// HKDF-derived from JWTSecret at wiring time — see buildOAuthHandler.
 	AuditIPKey []byte
+	// AuthorityConfigured makes SSO sign-up write the registration marker, so
+	// the new account may later enroll its key with the account authority.
+	// True only while the authority client is configured.
+	AuthorityConfigured bool
 }
 
 // AuthAdapter is the subset of internal/auth.Handler methods this package needs.
@@ -304,6 +309,7 @@ type createSSOUserParams struct {
 //   - "user_create_failed"          → 500
 //   - "key_insert_failed"           → 500
 //   - "pubkey_insert_failed"        → 500
+//   - "binding_insert_failed"       → 500
 //   - "sso_identity_insert_failed"  → 500
 func (h *Handler) createSSOUser(ctx context.Context, tx *sql.Tx, p *createSSOUserParams) (userID, errCode string, err error) {
 	err = tx.QueryRowContext(ctx,
@@ -350,6 +356,13 @@ func (h *Handler) createSSOUser(ctx context.Context, tx *sql.Tx, p *createSSOUse
 		userID, p.PubKey,
 	); err != nil {
 		return "", "pubkey_insert_failed", err
+	}
+	// The registration marker, after the key row. A failed marker fails the
+	// sign-up, so no account exists half-marked.
+	if h.deps.AuthorityConfigured {
+		if err := keystatus.MarkRegisteredTx(ctx, tx, userID); err != nil {
+			return "", "binding_insert_failed", err
+		}
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO user_sso_identities (user_id, provider, provider_user_id, provider_email, is_relay_email)

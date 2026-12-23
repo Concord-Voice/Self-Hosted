@@ -375,6 +375,10 @@ type RouterDependencies struct {
 	// rows another test seeded on purpose; a test that needs the runner starts
 	// it itself or drives a pass directly.
 	DisableAdministratorOverrideCleanup bool
+	// AuthorityConfigured is true while the account-authority client is
+	// configured. Sign-up then writes the registration marker, so a new account
+	// may enroll its key with the authority after sign-in.
+	AuthorityConfigured bool
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
 	Store                media.ObjectStore
@@ -1177,6 +1181,7 @@ func NewRouter(
 	authHandler.SetEmailService(emailSvc)
 	authHandler.SetRecoveryLegacyCode(!cfg.RecoveryLegacyCodeDisabled)
 	authHandler.SetCredentialFence(credFence)
+	authHandler.SetAuthorityConfigured(dependencies.AuthorityConfigured)
 	authHandler.SetKeyRevocationBroadcaster(websocket.KeyRevocationBroadcaster(hub))
 	authHandler.SetInitialDistributorChecker(rbacResolver.CanDistributeChannelKeyTx)
 	// Wire cross-references (breaks circular init dependency)
@@ -1466,7 +1471,7 @@ func NewRouter(
 			dm:      dmHandler,
 			erasure: accountService,
 		})
-	oauthHandler := buildOAuthHandler(db, redis, cfg, authHandler, log)
+	oauthHandler := buildOAuthHandler(db, redis, cfg, authHandler, dependencies.AuthorityConfigured, log)
 
 	// Client attestation (#677, ADR-0010). When REQUIRE_CLIENT_ATTESTATION=false
 	// (self-hosted default), we still wire the surface so the verify endpoint
