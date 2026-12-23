@@ -3,6 +3,8 @@ package enroll
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha512"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -223,26 +225,49 @@ func enrollSpec(requestID string) authoritytest.Spec {
 }
 
 // account is a fresh, marked user whose public_keys row holds the EK of its
-// built enroll_new.
+// built enroll_new, with a stored EK challenge whose nonce is response.
 type account struct {
-	user  string
-	acct  *authoritytest.Account
-	built authoritytest.Built
+	user     string
+	acct     *authoritytest.Account
+	built    authoritytest.Built
+	response []byte
 }
 
 func (f *fixture) newAccount(t *testing.T, requestID string) *account {
 	t.Helper()
+	return f.newAccountWith(t, enrollSpec(requestID))
+}
+
+// newAccountWith is newAccount for the enroll_new spec s.
+func (f *fixture) newAccountWith(t *testing.T, s authoritytest.Spec) *account {
+	t.Helper()
 	user := testdb.CreateUser(t, f.db).String()
 	acct := f.r.NewAccount(t)
 	acct.ID = user
-	b := acct.Build(t, enrollSpec(requestID))
+	b := acct.Build(t, s)
 	_, err := f.db.ExecContext(t.Context(), `INSERT INTO public_keys (user_id, public_key, key_version) VALUES ($1, $2, 1)`,
 		user, b.EKSPKI)
 	require.NoError(t, err)
 	_, err = f.db.ExecContext(t.Context(), `INSERT INTO account_key_bindings (user_id, status, registered_at)
 		VALUES ($1, 'unenrolled', NOW())`, user)
 	require.NoError(t, err)
-	return &account{user: user, acct: acct, built: b}
+	a := &account{user: user, acct: acct, built: b}
+	a.response = f.setChallenge(t, user)
+	return a
+}
+
+// setChallenge stores a fresh EK challenge on user's unenrolled binding, as
+// Challenge does, and returns its nonce. The fixture EK has no private key,
+// so the test holds the nonce instead of decrypting it.
+func (f *fixture) setChallenge(t *testing.T, user string) []byte {
+	t.Helper()
+	nonce := make([]byte, txsign.ChallengeLen)
+	_, err := rand.Read(nonce)
+	require.NoError(t, err)
+	d := sha512.Sum384(nonce)
+	_, err = f.db.ExecContext(t.Context(), challengeStoreSQL, user, d[:])
+	require.NoError(t, err)
+	return nonce
 }
 
 func (a *account) requestID() string { return a.built.Parts.Intent.RequestID }
@@ -264,7 +289,7 @@ func (f *fixture) sign(t *testing.T, a *account) []byte {
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	row, err := txsign.TxSign(t.Context(), tx, txsign.Request{Live: f.c.live, UserID: a.user, Actor: ac.ActorUser,
-		Lane: send.LaneRegistration, AssertedAt: time.Now(), Submit: clientHalf(a.built)})
+		Lane: send.LaneRegistration, AssertedAt: time.Now(), Submit: clientHalf(a.built), ChallengeResponse: a.response})
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
 	return row.Body

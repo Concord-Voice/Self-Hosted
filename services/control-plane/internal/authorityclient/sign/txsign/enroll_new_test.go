@@ -1,8 +1,11 @@
 package txsign
 
 import (
+	"crypto/sha512"
 	"database/sql"
 	"errors"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,14 +39,42 @@ func enrollSpec(mutate func(*authoritytest.Parts)) authoritytest.Spec {
 		Factors: []string{ac.FactorRegistration}, Mutate: mutate}
 }
 
-// newEnrollment builds an enrollment for a fresh, marked user on c.
+// newEnrollment builds an enrollment for a fresh, marked user on c, with a
+// fresh EK challenge that the request answers.
 func newEnrollment(t *testing.T, db *sql.DB, c *client) *enrollment {
 	t.Helper()
 	e := unmarkedEnrollment(t, db, c, enrollSpec(nil))
 	_, err := db.ExecContext(t.Context(), `INSERT INTO account_key_bindings (user_id, status, registered_at)
 		VALUES ($1, 'unenrolled', NOW())`, e.user)
 	require.NoError(t, err)
+	e.req.ChallengeResponse = setChallenge(t, db, e.user)
 	return e
+}
+
+// setChallenge stores a fresh EK challenge on user's unenrolled binding, as
+// the challenge route does, and returns its nonce: the right response. The
+// fixture's EK has no private key, so the test holds the nonce instead of
+// decrypting it.
+func setChallenge(t *testing.T, db *sql.DB, user string) []byte {
+	t.Helper()
+	nonce := randBytes(t, ChallengeLen)
+	d := sha512.Sum384(nonce)
+	res, err := db.ExecContext(t.Context(), `UPDATE account_key_bindings SET challenge_digest = $2,
+		challenge_expires_at = NOW() + interval '5 minutes', updated_at = NOW() WHERE user_id = $1`, user, d[:])
+	require.NoError(t, err)
+	n, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	return nonce
+}
+
+// challengeOf reports whether user's binding holds a challenge digest and an
+// expiry.
+func challengeOf(t *testing.T, db *sql.DB, user string) (digest, expires bool) {
+	t.Helper()
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT challenge_digest IS NOT NULL,
+		challenge_expires_at IS NOT NULL FROM account_key_bindings WHERE user_id = $1`, user).Scan(&digest, &expires))
+	return digest, expires
 }
 
 // unmarkedEnrollment builds the submit s describes for a fresh user with its
@@ -98,7 +129,8 @@ func walk(t *testing.T, admin *sql.DB, user string, statuses ...string) {
 		case "pending":
 			_, err = admin.ExecContext(t.Context(), `UPDATE account_key_bindings SET status = 'pending',
 				realm_id = $2, request_id = $3, intent_digest = $4, root_digest = $4, ek_binding_digest = $4,
-				key_version = 1, credential_epoch_digest = ''::bytea WHERE user_id = $1`,
+				key_version = 1, credential_epoch_digest = ''::bytea, challenge_digest = NULL,
+				challenge_expires_at = NULL WHERE user_id = $1`,
 				user, uuid.New(), uuid.New(), make([]byte, 48))
 		case "active":
 			_, err = admin.ExecContext(t.Context(), `UPDATE account_key_bindings SET status = 'active',
@@ -168,6 +200,9 @@ func TestEnrollNewSignsAndWritesPending(t *testing.T) {
 			assert.Equal(t, sql.NullInt64{Int64: 1, Valid: true}, b.keyVersion)
 			assert.Equal(t, keystatus.EpochDigest(tc.epoch), b.epochDigest)
 			assert.False(t, b.blockedReason.Valid)
+			digest, expires := challengeOf(t, db, e.user)
+			assert.False(t, digest, "the move to pending clears the challenge, so it is used once")
+			assert.False(t, expires)
 
 			ev := storedEvidence(t, row.Body)
 			assert.Equal(t, []string{ac.FactorRegistration}, ev.Factors)
@@ -330,6 +365,7 @@ func TestEnrollNewRefusesEKBindingFields(t *testing.T) {
 				}
 			}))
 			markRegistered(t, db, e.user)
+			e.req.ChallengeResponse = setChallenge(t, db, e.user)
 			before := bindingOf(t, db, e.user)
 
 			_, err := inTx(t, db, e.req)
@@ -504,4 +540,63 @@ func TestEnrollNewSecondRequestWaitsAndRefuses(t *testing.T) {
 	b := bindingOf(t, db, e.user)
 	assert.Equal(t, "pending", b.status)
 	assert.Equal(t, e.built.Parts.Intent.RequestID, b.requestID.String)
+}
+
+// Decision 25: the request must answer the binding's EK challenge. Each case
+// keeps everything else right, so only the challenge check can refuse it.
+func TestEnrollNewNeedsTheChallenge(t *testing.T) {
+	db, admin := signDB(t)
+	c := newClient(t).open(t)
+	for name, tc := range map[string]struct {
+		setup    func(t *testing.T, e *enrollment)
+		response func(e *enrollment) []byte
+	}{
+		"no challenge stored": {
+			setup: func(t *testing.T, e *enrollment) {
+				_, err := db.ExecContext(t.Context(), `UPDATE account_key_bindings SET challenge_digest = NULL,
+					challenge_expires_at = NULL WHERE user_id = $1`, e.user)
+				require.NoError(t, err)
+			},
+		},
+		"a wrong response": {response: func(*enrollment) []byte { return make([]byte, ChallengeLen) }},
+		"an expired challenge": {
+			setup: func(t *testing.T, e *enrollment) {
+				_, err := admin.ExecContext(t.Context(), `UPDATE account_key_bindings
+					SET challenge_expires_at = NOW() - interval '1 second' WHERE user_id = $1`, e.user)
+				require.NoError(t, err)
+			},
+		},
+		"no response":       {response: func(*enrollment) []byte { return nil }},
+		"a short response":  {response: func(e *enrollment) []byte { return e.req.ChallengeResponse[:ChallengeLen-1] }},
+		"the digest itself": {response: func(e *enrollment) []byte { d := sha512.Sum384(e.req.ChallengeResponse); return d[:] }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnrollment(t, db, c)
+			if tc.setup != nil {
+				tc.setup(t, e)
+			}
+			if tc.response != nil {
+				e.req.ChallengeResponse = tc.response(e)
+			}
+			before := bindingOf(t, db, e.user)
+			_, err := inTx(t, db, e.req)
+			requireRefused(t, db, e, before, err, ErrEnrollChallenge)
+		})
+	}
+
+	_, err := inTx(t, db, newEnrollment(t, db, c).req)
+	require.NoError(t, err, "control: the right response under a fresh challenge is signed")
+}
+
+// The challenge digest is compared in constant time: no test can see a
+// timing difference, so the source pins it.
+func TestEnrollNewComparesTheChallengeInConstantTime(t *testing.T) {
+	src, err := os.ReadFile("enroll_new.go")
+	require.NoError(t, err)
+	at := strings.Index(string(src), "func (l enrollLock) answeredBy(")
+	require.NotEqual(t, -1, at)
+	body := string(src[at:])
+	body = body[:strings.Index(body, "\n}\n")]
+	assert.Contains(t, body, "subtle.ConstantTimeCompare(d[:], l.challengeDigest) == 1")
+	assert.NotContains(t, body, "bytes.Equal")
 }

@@ -78,6 +78,8 @@ var m260NamedChecks = []string{
 	"account_key_bindings_active_shape",
 	"account_key_bindings_blocked_reason_shape",
 	"account_key_bindings_bound_shape",
+	"account_key_bindings_challenge_digest_check",
+	"account_key_bindings_challenge_shape",
 	"account_key_bindings_epoch_digest_len",
 	"account_key_bindings_unenrolled_shape",
 }
@@ -665,6 +667,148 @@ func TestMigration000260RuntimeGrants(t *testing.T) {
 				_, execErr = runtime.Exec(statement, userID)
 			}
 			migrationRequirePQError(t, execErr, "42501", "")
+		})
+	}
+}
+
+// m260SetChallengeSQL stores a fresh challenge as the challenge route does.
+const m260SetChallengeSQL = `UPDATE account_key_bindings
+	SET challenge_digest = $2, challenge_expires_at = NOW() + interval '5 minutes', updated_at = NOW()
+	WHERE user_id = $1`
+
+// m260ChallengeOf reads user's challenge columns.
+func m260ChallengeOf(t *testing.T, q *sql.Tx, userID uuid.UUID) (digest []byte, expires sql.NullTime) {
+	t.Helper()
+	require.NoError(t, q.QueryRow(`SELECT challenge_digest, challenge_expires_at FROM account_key_bindings
+		WHERE user_id = $1`, userID).Scan(&digest, &expires))
+	return digest, expires
+}
+
+// The EK challenge (decision 25): the runtime may set, replace and clear it
+// on an unenrolled row, the move to pending must clear it, and no row in
+// another status may hold one or gain one.
+func TestMigration000260Challenge(t *testing.T) {
+	runtime, cleanup := testhelpers.SetupTestDB(t)
+	defer cleanup()
+	owner := testdb.AdminDB(t)
+
+	t.Run("the runtime sets, replaces and clears it while unenrolled", func(t *testing.T) {
+		userID := m260SeedUser(t, owner)
+		m260DeleteUserAtCleanup(t, owner, userID)
+		_, err := runtime.Exec(`INSERT INTO account_key_bindings (user_id, status, registered_at) VALUES ($1, 'unenrolled', NOW())`, userID)
+		require.NoError(t, err)
+		tx, err := runtime.Begin()
+		require.NoError(t, err)
+		defer migrationRollback(t, tx)
+		for _, b := range []byte{0x0a, 0x0b} {
+			_, err = tx.Exec(m260SetChallengeSQL, userID, m260Digest(b))
+			require.NoError(t, err)
+			digest, expires := m260ChallengeOf(t, tx, userID)
+			assert.Equal(t, m260Digest(b), digest)
+			assert.True(t, expires.Valid)
+		}
+		_, err = tx.Exec(`UPDATE account_key_bindings SET challenge_digest = NULL, challenge_expires_at = NULL
+			WHERE user_id = $1`, userID)
+		require.NoError(t, err)
+		digest, expires := m260ChallengeOf(t, tx, userID)
+		assert.Nil(t, digest)
+		assert.False(t, expires.Valid)
+	})
+
+	// On an unenrolled row the trigger admits the change, so only a CHECK can
+	// refuse it.
+	for name, tc := range map[string]struct {
+		set        string
+		args       []any
+		constraint string
+	}{
+		"a digest without an expiry": {`UPDATE account_key_bindings SET challenge_digest = $2 WHERE user_id = $1`,
+			[]any{m260Digest(0x0c)}, "account_key_bindings_challenge_shape"},
+		"an expiry without a digest": {`UPDATE account_key_bindings SET challenge_expires_at = NOW() WHERE user_id = $1`,
+			nil, "account_key_bindings_challenge_shape"},
+		"a digest of 32 bytes": {m260SetChallengeSQL, []any{bytes.Repeat([]byte{0x0d}, 32)},
+			"account_key_bindings_challenge_digest_check"},
+	} {
+		t.Run("refuses "+name, func(t *testing.T) {
+			tx, err := owner.Begin()
+			require.NoError(t, err)
+			defer migrationRollback(t, tx)
+			userID := m260SeedUser(t, tx)
+			require.NoError(t, m260GoodRow("unenrolled").insert(tx, userID))
+			_, err = tx.Exec(tc.set, append([]any{userID}, tc.args...)...)
+			migrationRequirePQError(t, err, "23514", tc.constraint)
+		})
+	}
+
+	for _, status := range []string{"pending", "active", "blocked", "superseded", "suspended"} {
+		t.Run("refuses a challenge on "+status, func(t *testing.T) {
+			tx, err := owner.Begin()
+			require.NoError(t, err)
+			defer migrationRollback(t, tx)
+			userID := m260SeedUser(t, tx)
+			require.NoError(t, m260GoodRow(status).insert(tx, userID))
+			_, err = tx.Exec(m260SetChallengeSQL, userID, m260Digest(0x0e))
+			m260RequireTransition(t, err)
+		})
+	}
+
+	t.Run("unenrolled to pending must clear it", func(t *testing.T) {
+		tx, err := owner.Begin()
+		require.NoError(t, err)
+		defer migrationRollback(t, tx)
+		userID := m260SeedUser(t, tx)
+		require.NoError(t, m260GoodRow("unenrolled").insert(tx, userID))
+		_, err = tx.Exec(m260SetChallengeSQL, userID, m260Digest(0x0f))
+		require.NoError(t, err)
+		_, err = tx.Exec(`SAVEPOINT keep`)
+		require.NoError(t, err)
+		m260RequireTransition(t, m260GoodRow("pending").update(tx, userID))
+		_, err = tx.Exec(`ROLLBACK TO SAVEPOINT keep`)
+		require.NoError(t, err)
+
+		_, err = tx.Exec(`UPDATE account_key_bindings SET challenge_digest = NULL, challenge_expires_at = NULL
+			WHERE user_id = $1`, userID)
+		require.NoError(t, err)
+		require.NoError(t, m260GoodRow("pending").update(tx, userID), "control: the move with the challenge cleared")
+	})
+}
+
+// The privilege assert refuses a runtime role set that lost UPDATE on either
+// challenge column. The assert block is read from the up file and run against
+// a revoked grant inside a transaction that rolls the REVOKE back.
+func TestMigration000260GrantAssertNamesTheChallenge(t *testing.T) {
+	_, cleanup := testhelpers.SetupTestDB(t)
+	defer cleanup()
+	owner := testdb.AdminDB(t)
+	up := migrationReadFile(t, m260UpPath)
+	at := strings.Index(up, "-- Check by effective privilege")
+	require.NotEqual(t, -1, at)
+	start := strings.Index(up[at:], "DO $$")
+	require.NotEqual(t, -1, start)
+	block := up[at+start:]
+	end := strings.Index(block, "\n$$;")
+	require.NotEqual(t, -1, end)
+	block = block[:end+len("\n$$;")]
+
+	run := func(t *testing.T, revoke string) error {
+		t.Helper()
+		tx, err := owner.Begin()
+		require.NoError(t, err)
+		defer migrationRollback(t, tx)
+		if revoke != "" {
+			_, err = tx.Exec(fmt.Sprintf(`DO $$ BEGIN EXECUTE format('REVOKE UPDATE (%s) ON account_key_bindings FROM %%I',
+				'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32)); END $$`, revoke))
+			require.NoError(t, err)
+		}
+		_, err = tx.Exec(block)
+		return err
+	}
+	require.NoError(t, run(t, ""), "control: the applied grants pass the assert")
+	for _, column := range []string{"challenge_digest", "challenge_expires_at"} {
+		t.Run("refuses without UPDATE on "+column, func(t *testing.T) {
+			err := run(t, column)
+			migrationRequirePQError(t, err, "55000", "")
+			assert.Contains(t, err.Error(), "cannot update a mutable account_key_bindings column")
 		})
 	}
 }

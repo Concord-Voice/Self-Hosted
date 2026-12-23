@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -549,4 +550,24 @@ func TestBindingRequestCannotBeRepointedAtARefusal(t *testing.T) {
 	status, got := bindingStatus(t, owner, user)
 	assert.Equal(t, "pending", status)
 	assert.Equal(t, uuid.NullUUID{UUID: request, Valid: true}, got)
+}
+
+// The EK challenge changes only on a row that was unenrolled (decision 25):
+// a demote cannot carry one in, even with the refusal that admits the demote.
+func TestBindingDemoteCannotSetAChallenge(t *testing.T) {
+	runtime := outboxDB(t)
+	owner := testdb.AdminDB(t)
+	user, request := pendingBinding(t, owner)
+	seedOutcome(t, owner, user, request, "enroll_new", "refused")
+	withChallenge := strings.Replace(demoteSQL, "updated_at = NOW()",
+		"updated_at = NOW(), challenge_digest = $2, challenge_expires_at = NOW() + interval '5 minutes'", 1)
+	require.NotEqual(t, demoteSQL, withChallenge)
+
+	_, err := runtime.ExecContext(t.Context(), withChallenge, user, make([]byte, 48))
+	requireTransition(t, err)
+	status, _ := bindingStatus(t, owner, user)
+	assert.Equal(t, "pending", status)
+
+	_, err = runtime.ExecContext(t.Context(), demoteSQL, user)
+	require.NoError(t, err, "control: the demote without a challenge")
 }

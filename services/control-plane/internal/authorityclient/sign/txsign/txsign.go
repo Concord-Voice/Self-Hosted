@@ -92,6 +92,10 @@ type Request struct {
 	// Evidence is the cp-evidence the operation's preconditions admit. Its
 	// request id and salt are always set by TxSign.
 	Evidence ac.CPEvidence
+	// ChallengeResponse is enroll_new's proof of possession of the EK: the
+	// ChallengeLen bytes the client decrypted from its challenge. Only the
+	// enroll_new precondition reads it, and it is never signed or stored.
+	ChallengeResponse []byte
 	// Exactly one of Submit and DeviceSubmit is set, with an intent (or a
 	// device intent) and no cp_authz, cp_authz_sig or cp_evidence.
 	Submit       *ac.Submit

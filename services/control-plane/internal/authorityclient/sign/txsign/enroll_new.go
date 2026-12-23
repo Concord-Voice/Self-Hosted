@@ -3,6 +3,8 @@ package txsign
 import (
 	"bytes"
 	"context"
+	"crypto/sha512"
+	"crypto/subtle"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -30,31 +32,43 @@ var (
 	// realm, another generation or algorithm, is not the one the intent
 	// digests, or carries a key other than the account's public_keys row.
 	ErrEnrollKeyMismatch = errors.New("txsign: the EK binding does not match the account's key")
+	// ErrEnrollChallenge is a submit whose challenge response does not answer
+	// the binding's EK challenge (decision 25): no challenge is stored, it
+	// has expired, or SHA-384 of the response is not its digest.
+	ErrEnrollChallenge = errors.New("txsign: the EK challenge was not answered")
 )
+
+// ChallengeLen is the length of the EK challenge's nonce, and so of a
+// submit's challenge response.
+const ChallengeLen = 32
 
 const (
 	// enrollLockSQL locks the binding after the users row (GuardTx) and the
-	// outbox key (ClaimForWriteTx), the order of the design's § 6.
-	enrollLockSQL = `SELECT status, registered_at IS NOT NULL FROM account_key_bindings
-		WHERE user_id = $1 FOR UPDATE`
+	// outbox key (ClaimForWriteTx), the order of the design's § 6. It reads
+	// the EK challenge with it; an expiry of NULL reads as not unexpired.
+	enrollLockSQL = `SELECT status, registered_at IS NOT NULL, challenge_digest,
+		COALESCE(challenge_expires_at > NOW(), FALSE)
+		FROM account_key_bindings WHERE user_id = $1 FOR UPDATE`
 	enrollKeySQL = `SELECT public_key, key_version FROM public_keys WHERE user_id = $1 FOR SHARE`
 	// enrollUserSQL reads the users row GuardTx already holds FOR SHARE.
 	enrollUserSQL = `SELECT mfa_enabled, password_login_disabled, credential_epoch FROM users WHERE id = $1`
 	// enrollPendingSQL moves the locked unenrolled binding to pending with
-	// the request fields. The status guard is the lock's second line.
+	// the request fields, and clears the EK challenge so it is used once. The
+	// status guard is the lock's second line.
 	enrollPendingSQL = `UPDATE account_key_bindings
 		SET status = 'pending', realm_id = $2, request_id = $3, intent_digest = $4, root_digest = $5,
 		    ek_binding_digest = $6, key_version = $7, credential_epoch_digest = $8,
-		    receipt = 'none', updated_at = NOW()
+		    receipt = 'none', challenge_digest = NULL, challenge_expires_at = NULL, updated_at = NOW()
 		WHERE user_id = $1 AND status = 'unenrolled'`
 )
 
 // enrollNew is enroll_new's precondition. In order: the request's shape; the
 // binding, locked FOR UPDATE, which must carry the marker and be unenrolled;
-// the EK binding's fields; and its key against the public_keys row, read FOR
-// SHARE. It then sets the evidence of decision 19 from the users row and moves
-// the binding to pending in tx, so a failed signature or insert rolls the
-// move back with it.
+// the EK challenge stored on it, which the request must answer; the EK
+// binding's fields; and its key against the public_keys row, read FOR SHARE.
+// It then sets the evidence of decision 19 from the users row and moves the
+// binding to pending in tx, so a failed signature or insert rolls the move
+// back with it.
 func enrollNew(ctx context.Context, tx *sql.Tx, req *Request) error {
 	if req.Submit == nil || req.Lane != send.LaneRegistration ||
 		len(req.Submit.EKBinding) == 0 || len(req.Submit.DeviceIntent) == 0 {
@@ -69,27 +83,12 @@ func enrollNew(ctx context.Context, tx *sql.Tx, req *Request) error {
 		return fmt.Errorf("%w: %w", ErrEnrollShape, err)
 	}
 
-	var (
-		status     keystatus.Status
-		registered bool
-	)
-	err = tx.QueryRowContext(ctx, enrollLockSQL, req.UserID).Scan(&status, &registered)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return ErrEnrollNotEligible
-	case err != nil:
-		return fmt.Errorf("txsign: lock the key binding: %w", err)
-	case !registered:
-		return ErrEnrollNotEligible
+	lock, err := lockEnrollable(ctx, tx, req.UserID)
+	if err != nil {
+		return err
 	}
-	switch status {
-	case keystatus.Unenrolled:
-	case keystatus.Pending:
-		return ErrEnrollPending
-	case keystatus.Active, keystatus.Blocked, keystatus.Superseded, keystatus.Suspended:
-		return ErrAlreadyEnrolled
-	default:
-		return errors.New("txsign: the key binding has an unknown status")
+	if !lock.answeredBy(req.ChallengeResponse) {
+		return ErrEnrollChallenge
 	}
 
 	if !sameAccount(ekb.AccountID, req.UserID) || ekb.RealmID != in.RealmID || ekb.EKGeneration != 1 ||
@@ -140,6 +139,54 @@ func enrollNew(ctx context.Context, tx *sql.Tx, req *Request) error {
 		return errors.New("txsign: the locked binding was not unenrolled")
 	}
 	return nil
+}
+
+// enrollLock is what the locking read returns of an enrollable binding: its
+// EK challenge digest (nil when none is stored) and whether it is unexpired.
+type enrollLock struct {
+	challengeDigest []byte
+	unexpired       bool
+}
+
+// lockEnrollable locks userID's binding FOR UPDATE and refuses one that has
+// no row or no marker (ErrEnrollNotEligible), is pending (ErrEnrollPending)
+// or is past unenrolled (ErrAlreadyEnrolled).
+func lockEnrollable(ctx context.Context, tx *sql.Tx, userID string) (enrollLock, error) {
+	var (
+		lock       enrollLock
+		status     keystatus.Status
+		registered bool
+	)
+	err := tx.QueryRowContext(ctx, enrollLockSQL, userID).Scan(&status, &registered, &lock.challengeDigest, &lock.unexpired)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return enrollLock{}, ErrEnrollNotEligible
+	case err != nil:
+		return enrollLock{}, fmt.Errorf("txsign: lock the key binding: %w", err)
+	case !registered:
+		return enrollLock{}, ErrEnrollNotEligible
+	}
+	switch status {
+	case keystatus.Unenrolled:
+		return lock, nil
+	case keystatus.Pending:
+		return enrollLock{}, ErrEnrollPending
+	case keystatus.Active, keystatus.Blocked, keystatus.Superseded, keystatus.Suspended:
+		return enrollLock{}, ErrAlreadyEnrolled
+	default:
+		return enrollLock{}, errors.New("txsign: the key binding has an unknown status")
+	}
+}
+
+// answeredBy reports whether response answers the locked binding's EK
+// challenge: one is stored and unexpired, and SHA-384 of the response equals
+// its digest. The digests are compared in constant time.
+func (l enrollLock) answeredBy(response []byte) bool {
+	if l.challengeDigest == nil || !l.unexpired || len(response) != ChallengeLen {
+		return false
+	}
+	d := sha512.Sum384(response)
+	return subtle.ConstantTimeCompare(d[:], l.challengeDigest) == 1
 }
 
 func u01(b bool) uint64 {

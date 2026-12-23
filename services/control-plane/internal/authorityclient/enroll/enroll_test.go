@@ -32,6 +32,7 @@ func TestEnrollErrorMapping(t *testing.T) {
 		{"already enrolled", txsign.ErrAlreadyEnrolled, http.StatusConflict, codeAlreadyEnrolled},
 		{"request conflict", txsign.ErrRequestConflict, http.StatusConflict, codeRequestConflict},
 		{"key mismatch", txsign.ErrEnrollKeyMismatch, http.StatusUnprocessableEntity, codeKeyMismatch},
+		{"challenge not answered", txsign.ErrEnrollChallenge, http.StatusForbidden, codeChallengeFailed},
 		{"body", txsign.ErrBody, http.StatusBadRequest, ""},
 		{"realm", txsign.ErrRealm, http.StatusBadRequest, ""},
 		{"account", txsign.ErrAccount, http.StatusBadRequest, ""},

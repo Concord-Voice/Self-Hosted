@@ -20,6 +20,10 @@
 -- it back. A pending binding leaves the bound set for 'unenrolled' only once
 -- its authority_outbox row records a final 'refused' or 'rejected' outcome.
 --
+-- An unenrolled row may also hold the EK challenge (decision 25): the digest
+-- of a nonce encrypted to the account's key, which the submit must answer.
+-- The same trigger keeps it on unenrolled rows only.
+--
 -- What the database guarantees: these triggers stop an application bug or a
 -- single stray writer from changing a bound key. They do not stop a runtime
 -- that forges an outbox outcome (the runtime may write the outbox state):
@@ -68,6 +72,13 @@ CREATE TABLE account_key_bindings (
                                 CHECK (blocked_reason IN ('credential_moved', 'key_moved',
                                                           'receipt_mismatch', 'request_conflict')),
     activated_at            TIMESTAMPTZ,
+    -- The EK challenge (decision 25): SHA-384 of the nonce the challenge route
+    -- encrypted to the account's key, and when it stops counting. The submit
+    -- needs the decrypted nonce, and its move to pending clears both.
+    challenge_digest        BYTEA
+                                CONSTRAINT account_key_bindings_challenge_digest_check
+                                CHECK (octet_length(challenge_digest) = 48),
+    challenge_expires_at    TIMESTAMPTZ,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
@@ -89,7 +100,10 @@ CREATE TABLE account_key_bindings (
     CONSTRAINT account_key_bindings_blocked_reason_shape CHECK (
         (status = 'blocked') = (blocked_reason IS NOT NULL)),
     CONSTRAINT account_key_bindings_epoch_digest_len CHECK (
-        credential_epoch_digest IS NULL OR octet_length(credential_epoch_digest) IN (0, 48))
+        credential_epoch_digest IS NULL OR octet_length(credential_epoch_digest) IN (0, 48)),
+    -- A challenge has both its digest and its expiry, or neither.
+    CONSTRAINT account_key_bindings_challenge_shape CHECK (
+        (challenge_digest IS NULL) = (challenge_expires_at IS NULL))
 );
 
 -- The re-verify sweep's queue. Plain CREATE INDEX: the table is new and empty.
@@ -106,7 +120,8 @@ CREATE INDEX idx_account_key_bindings_unverified
 --     the runtime cannot insert a row that is already bound.
 --   * UPDATE of every column but user_id, registered_at and created_at: the
 --     submit, the receipt, the sweep and the supersede move the status and
---     the request fields. The marker is never rewritten.
+--     the request fields, and the challenge route writes the challenge. The
+--     marker is never rewritten.
 --   * No DELETE: a binding leaves only with its user, by the foreign key's
 --     cascade, which runs as the table owner.
 DO $$
@@ -118,7 +133,8 @@ BEGIN
     EXECUTE format('GRANT SELECT ON TABLE account_key_bindings TO %I', rt);
     EXECUTE format('GRANT INSERT (user_id, status, registered_at) ON TABLE account_key_bindings TO %I', rt);
     EXECUTE format('GRANT UPDATE (status, realm_id, request_id, intent_digest, root_digest, ek_binding_digest, '
-                   'key_version, credential_epoch_digest, receipt, blocked_reason, activated_at, updated_at) '
+                   'key_version, credential_epoch_digest, receipt, blocked_reason, activated_at, '
+                   'challenge_digest, challenge_expires_at, updated_at) '
                    'ON TABLE account_key_bindings TO %I', rt);
 END
 $$;
@@ -149,8 +165,8 @@ BEGIN
         END LOOP;
         FOREACH c IN ARRAY ARRAY['realm_id', 'request_id', 'intent_digest', 'root_digest',
                                  'ek_binding_digest', 'key_version', 'credential_epoch_digest',
-                                 'receipt', 'blocked_reason', 'activated_at', 'created_at',
-                                 'updated_at'] LOOP
+                                 'receipt', 'blocked_reason', 'activated_at', 'challenge_digest',
+                                 'challenge_expires_at', 'created_at', 'updated_at'] LOOP
             IF has_column_privilege(r, 'account_key_bindings', c, 'INSERT') THEN
                 RAISE EXCEPTION 'runtime role set can insert a request column of account_key_bindings'
                     USING ERRCODE = '55000';
@@ -170,7 +186,8 @@ BEGIN
         END LOOP;
         FOREACH c IN ARRAY ARRAY['status', 'realm_id', 'request_id', 'intent_digest', 'root_digest',
                                  'ek_binding_digest', 'key_version', 'credential_epoch_digest',
-                                 'receipt', 'blocked_reason', 'activated_at', 'updated_at'] LOOP
+                                 'receipt', 'blocked_reason', 'activated_at', 'challenge_digest',
+                                 'challenge_expires_at', 'updated_at'] LOOP
             IF NOT has_column_privilege(r, 'account_key_bindings', c, 'UPDATE') THEN
                 RAISE EXCEPTION 'runtime role set cannot update a mutable account_key_bindings column'
                     USING ERRCODE = '55000';
@@ -205,6 +222,12 @@ $$;
 -- reaches the reserved 'suspended'. The message is fixed and carries no row
 -- values.
 --
+-- The EK challenge (decision 25) lives only on an unenrolled row: a row in
+-- any other status must hold a NULL challenge_digest and challenge_expires_at,
+-- so unenrolled -> pending must clear them and a challenge is used once. The
+-- challenge columns change only on a row that was unenrolled; a demote to
+-- unenrolled cannot set one.
+--
 -- The outbox read takes no lock. The receipt records the outcome
 -- (RecordOutcomeTx) in the same transaction before it demotes the binding, so
 -- it sees its own write, and it already holds the outbox row before the
@@ -223,6 +246,14 @@ BEGIN
         IF NEW.status = 'unenrolled' THEN
             RETURN NEW;
         END IF;
+        RAISE EXCEPTION 'account_key_binding_transition' USING ERRCODE = 'restrict_violation';
+    END IF;
+
+    IF (NEW.status <> 'unenrolled'
+        AND (NEW.challenge_digest IS NOT NULL OR NEW.challenge_expires_at IS NOT NULL))
+       OR (OLD.status <> 'unenrolled'
+           AND (NEW.challenge_digest, NEW.challenge_expires_at)
+               IS DISTINCT FROM (OLD.challenge_digest, OLD.challenge_expires_at)) THEN
         RAISE EXCEPTION 'account_key_binding_transition' USING ERRCODE = 'restrict_violation';
     END IF;
 

@@ -13,7 +13,12 @@ package enroll
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/sha512"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +27,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/lib/pq"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
@@ -39,6 +45,7 @@ const (
 	codeAlreadyEnrolled = "authority_already_enrolled"
 	codeRequestConflict = "authority_request_conflict"
 	codeKeyMismatch     = "authority_enroll_key_mismatch"
+	codeChallengeFailed = "authority_enroll_challenge_failed"
 	codeUnavailable     = "authority_unavailable"
 	codeBusy            = "authority_busy"
 )
@@ -53,6 +60,7 @@ const (
 	msgAlreadyEnrolled = "This account's key is already enrolled"
 	msgRequestConflict = "This request id is already used by another enrollment"
 	msgKeyMismatch     = "The enrollment's key does not match the account's key"
+	msgChallenge       = "The enrollment did not answer its key challenge"
 	msgUnavailable     = "The account authority is unavailable"
 	msgBusy            = "The account authority is busy, try again"
 	msgFailed          = "Failed to enroll the key"
@@ -60,9 +68,11 @@ const (
 
 const (
 	// classSubmitted is the info line of a committed submit; classSubmitFailed
-	// the error line of a 500, which carries the class only.
-	classSubmitted    = "enroll_submitted"
-	classSubmitFailed = "enroll_submit_failed"
+	// the error line of a 500, which carries the class only, as does
+	// classChallengeFailed for the challenge route.
+	classSubmitted       = "enroll_submitted"
+	classSubmitFailed    = "enroll_submit_failed"
+	classChallengeFailed = "enroll_challenge_failed"
 	// deliverBound is how long the route waits for the authority's answer.
 	deliverBound = 5 * time.Second
 	// statePending is Deliver's answer while the row is pending.
@@ -103,37 +113,42 @@ func New(rt Runtime, db *sql.DB) (*Enroller, error) {
 	return &Enroller{rt: rt, live: live, log: log, db: db}, nil
 }
 
-// request is the route's body: the client's half of an enroll_new submit,
-// each field standard base64.
+// request is the route's body: the client's half of an enroll_new submit
+// and the decrypted EK challenge, each field standard base64.
 type request struct {
-	Intent       []byte `json:"intent"`
-	SigCandidate []byte `json:"sig_candidate"`
-	EKBinding    []byte `json:"ek_binding"`
-	EKBindingSig []byte `json:"ek_binding_sig"`
-	DeviceIntent []byte `json:"device_intent"`
-	SigNewDevice []byte `json:"sig_new_device"`
+	Intent            []byte `json:"intent"`
+	SigCandidate      []byte `json:"sig_candidate"`
+	EKBinding         []byte `json:"ek_binding"`
+	EKBindingSig      []byte `json:"ek_binding_sig"`
+	DeviceIntent      []byte `json:"device_intent"`
+	SigNewDevice      []byte `json:"sig_new_device"`
+	ChallengeResponse []byte `json:"challenge_response"`
 }
 
 // decodeRequest reads the body as exactly one request object with no
-// unknown field, and returns its submit when the intent decodes as an
-// enroll_new: the route signs no other operation. It reads no account from
-// the body; TxSign refuses an intent for another account than the session's.
-func decodeRequest(body []byte) (*ac.Submit, bool) {
+// unknown field, and returns its submit and challenge response when the
+// intent decodes as an enroll_new and the response has txsign.ChallengeLen
+// bytes: the route signs no other operation. It reads no account from the
+// body; TxSign refuses an intent for another account than the session's.
+func decodeRequest(body []byte) (*ac.Submit, []byte, bool) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	var r request
 	if err := dec.Decode(&r); err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, false
+		return nil, nil, false
+	}
+	if len(r.ChallengeResponse) != txsign.ChallengeLen {
+		return nil, nil, false
 	}
 	in, err := ac.DecodeIntent(r.Intent)
 	if err != nil || in.Op != ac.OpEnrollNew {
-		return nil, false
+		return nil, nil, false
 	}
 	return &ac.Submit{Intent: r.Intent, SigCandidate: r.SigCandidate, EKBinding: r.EKBinding,
-		EKBindingSig: r.EKBindingSig, DeviceIntent: r.DeviceIntent, SigNewDevice: r.SigNewDevice}, true
+		EKBindingSig: r.EKBindingSig, DeviceIntent: r.DeviceIntent, SigNewDevice: r.SigNewDevice}, r.ChallengeResponse, true
 }
 
 // Enroll is the route backend of POST /api/v1/users/me/keys/enrollment for
@@ -144,11 +159,11 @@ func decodeRequest(body []byte) (*ac.Submit, bool) {
 // with the status the receipt wrote. It returns the status and the JSON
 // body, which never echoes the input.
 func (e *Enroller) Enroll(ctx context.Context, userID, tokenEpoch string, body []byte) (int, map[string]string) {
-	sub, ok := decodeRequest(body)
+	sub, response, ok := decodeRequest(body)
 	if !ok {
 		return http.StatusBadRequest, map[string]string{"error": msgInvalid}
 	}
-	account, requestID, err := e.submit(ctx, userID, tokenEpoch, sub)
+	account, requestID, err := e.submit(ctx, userID, tokenEpoch, sub, response)
 	if err != nil {
 		return e.answer(err)
 	}
@@ -170,7 +185,8 @@ func (e *Enroller) Enroll(ctx context.Context, userID, tokenEpoch string, body [
 // submit runs TxSign in one READ COMMITTED transaction whose first statement
 // bounds its lock waits at 3 s, and commits only when TxSign stored the row.
 // It returns the stored row's account and request ids.
-func (e *Enroller) submit(ctx context.Context, userID, tokenEpoch string, sub *ac.Submit) (account, requestID string, err error) {
+func (e *Enroller) submit(ctx context.Context, userID, tokenEpoch string, sub *ac.Submit,
+	response []byte) (account, requestID string, err error) {
 	tx, err := e.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return "", "", fmt.Errorf("enroll: begin the submit: %w", err)
@@ -184,7 +200,8 @@ func (e *Enroller) submit(ctx context.Context, userID, tokenEpoch string, sub *a
 		return "", "", fmt.Errorf("enroll: bound the submit's lock waits: %w", err)
 	}
 	row, err := txsign.TxSign(ctx, tx, txsign.Request{Live: e.live, UserID: userID, TokenEpoch: tokenEpoch,
-		Actor: ac.ActorUser, Lane: send.LaneRegistration, AssertedAt: time.Now(), Submit: sub})
+		Actor: ac.ActorUser, Lane: send.LaneRegistration, AssertedAt: time.Now(), Submit: sub,
+		ChallengeResponse: response})
 	if err != nil {
 		return "", "", err
 	}
@@ -192,6 +209,146 @@ func (e *Enroller) submit(ctx context.Context, userID, tokenEpoch string, sub *a
 		return "", "", fmt.Errorf("enroll: commit the submit: %w", err)
 	}
 	return row.AccountID.String(), row.RequestID.String(), nil
+}
+
+const (
+	// challengeLabelPrefix is the OAEP label of a challenge before the
+	// account id.
+	challengeLabelPrefix = "concord-enroll-challenge-v1:"
+	// challengeUserSQL takes the users row first, the order of the design's
+	// § 6; FOR SHARE, as the submit's credential-epoch guard takes it.
+	challengeUserSQL = `SELECT 1 FROM users WHERE id = $1 FOR SHARE`
+	// challengeLockSQL locks the binding after the users row, as the
+	// enroll_new precondition does.
+	challengeLockSQL = `SELECT status, registered_at IS NOT NULL FROM account_key_bindings
+		WHERE user_id = $1 FOR UPDATE`
+	// challengeKeySQL reads the key the challenge is encrypted to. It takes
+	// no lock: the submit compares its EK binding with this row again.
+	challengeKeySQL = `SELECT public_key FROM public_keys WHERE user_id = $1`
+	// challengeStoreSQL stores the nonce's digest on the locked unenrolled
+	// binding, replacing any earlier challenge.
+	challengeStoreSQL = `UPDATE account_key_bindings
+		SET challenge_digest = $2, challenge_expires_at = NOW() + interval '5 minutes', updated_at = NOW()
+		WHERE user_id = $1 AND status = 'unenrolled'`
+)
+
+// challengeLabel is the OAEP label of accountID's challenge, which binds the
+// ciphertext to the account.
+func challengeLabel(accountID string) []byte { return []byte(challengeLabelPrefix + accountID) }
+
+// Challenge is the route backend of POST
+// /api/v1/users/me/keys/enrollment/challenge for the session's user userID
+// (decision 25). For an account that may enroll, as enroll_new's
+// precondition decides it, it draws a 32-byte nonce, stores its SHA-384 for
+// five minutes in place of any earlier challenge, and answers 200 with the
+// nonce encrypted to the account's public_keys key under RSA-OAEP with
+// SHA-256, labelled with the account id. Only the holder of the EK private key
+// can answer it in the submit's challenge_response.
+func (e *Enroller) Challenge(ctx context.Context, userID string) (int, map[string]string) {
+	ct, err := e.challenge(ctx, userID)
+	if err != nil {
+		status, body := answerFor(err)
+		if status == http.StatusInternalServerError {
+			e.log.Error("account authority enrollment challenge failed", "class", classChallengeFailed)
+		}
+		return status, body
+	}
+	return http.StatusOK, map[string]string{"alg": ac.EKAlgRSAOAEP4096, "ciphertext": base64.StdEncoding.EncodeToString(ct)}
+}
+
+// challenge runs Challenge's one READ COMMITTED transaction: users FOR SHARE,
+// then the binding FOR UPDATE, then the key read and the store. The
+// encryption runs before the commit, so a failure stores nothing.
+func (e *Enroller) challenge(ctx context.Context, userID string) (ct []byte, err error) {
+	account, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, txsign.ErrEnrollNotEligible
+	}
+	tx, err := e.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, fmt.Errorf("enroll: begin the challenge: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, fmt.Errorf("enroll: roll back the challenge: %w", rbErr))
+		}
+	}()
+	if _, err := tx.ExecContext(ctx, lockTimeoutSQL); err != nil {
+		return nil, fmt.Errorf("enroll: bound the challenge's lock waits: %w", err)
+	}
+	var one int
+	switch err := tx.QueryRowContext(ctx, challengeUserSQL, account).Scan(&one); {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, txsign.ErrEnrollNotEligible
+	case err != nil:
+		return nil, fmt.Errorf("enroll: lock the account: %w", err)
+	}
+	if err := lockEnrollable(ctx, tx, account); err != nil {
+		return nil, err
+	}
+	var key []byte
+	switch err := tx.QueryRowContext(ctx, challengeKeySQL, account).Scan(&key); {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, txsign.ErrEnrollKeyMismatch
+	case err != nil:
+		return nil, fmt.Errorf("enroll: read the public key: %w", err)
+	}
+	// The parser the precondition's EK binding check uses (ek-binding's
+	// rsa-oaep-4096-sha256 key), so a key it would refuse gets no challenge.
+	pub, err := ac.ValidateEKSPKI(key)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", txsign.ErrEnrollKeyMismatch, err)
+	}
+	nonce := make([]byte, txsign.ChallengeLen)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, fmt.Errorf("enroll: draw the challenge: %w", err)
+	}
+	ct, err = rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, nonce, challengeLabel(account.String()))
+	if err != nil {
+		return nil, fmt.Errorf("enroll: encrypt the challenge: %w", err)
+	}
+	digest := sha512.Sum384(nonce)
+	res, err := tx.ExecContext(ctx, challengeStoreSQL, account, digest[:])
+	if err != nil {
+		return nil, fmt.Errorf("enroll: store the challenge: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return nil, errors.Join(errors.New("enroll: the locked binding took no challenge"), err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("enroll: commit the challenge: %w", err)
+	}
+	return ct, nil
+}
+
+// lockEnrollable locks account's binding FOR UPDATE and refuses, with the
+// enroll_new precondition's errors, an account that precondition refuses
+// before the challenge check: no row or no marker, pending, or past
+// unenrolled. The sign tree exports only its entry points, so the read is
+// repeated here; TestChallengeRefusesIneligible pins that both agree.
+func lockEnrollable(ctx context.Context, tx *sql.Tx, account uuid.UUID) error {
+	var (
+		status     keystatus.Status
+		registered bool
+	)
+	switch err := tx.QueryRowContext(ctx, challengeLockSQL, account).Scan(&status, &registered); {
+	case errors.Is(err, sql.ErrNoRows):
+		return txsign.ErrEnrollNotEligible
+	case err != nil:
+		return fmt.Errorf("enroll: lock the key binding: %w", err)
+	case !registered:
+		return txsign.ErrEnrollNotEligible
+	}
+	switch status {
+	case keystatus.Unenrolled:
+		return nil
+	case keystatus.Pending:
+		return txsign.ErrEnrollPending
+	case keystatus.Active, keystatus.Blocked, keystatus.Superseded, keystatus.Suspended:
+		return txsign.ErrAlreadyEnrolled
+	default:
+		return errors.New("enroll: the key binding has an unknown status")
+	}
 }
 
 // answer is answerFor, with a 500 logged by its class alone.
@@ -223,6 +380,8 @@ func answerFor(err error) (int, map[string]string) {
 		return http.StatusConflict, coded(msgRequestConflict, codeRequestConflict)
 	case errors.Is(err, txsign.ErrEnrollKeyMismatch):
 		return http.StatusUnprocessableEntity, coded(msgKeyMismatch, codeKeyMismatch)
+	case errors.Is(err, txsign.ErrEnrollChallenge):
+		return http.StatusForbidden, coded(msgChallenge, codeChallengeFailed)
 	case errors.Is(err, txsign.ErrBody), errors.Is(err, txsign.ErrRealm), errors.Is(err, txsign.ErrAccount),
 		errors.Is(err, txsign.ErrEnrollShape):
 		return http.StatusBadRequest, map[string]string{"error": msgInvalid}
