@@ -170,6 +170,7 @@ func startRaceCall(
 			INSERT INTO user_presence_settings
 				(user_id, master_enabled, private_call_tier, private_call_show_details)
 			VALUES ($1, TRUE, $2, TRUE)
+			ON CONFLICT (user_id) DO NOTHING
 		`, member.ID, presence.TierFriends)
 		require.NoError(t, err)
 	}
@@ -501,7 +502,7 @@ func TestHiddenSenderSuppressionTellsNobodyNew(t *testing.T) {
 				f.sub.SetVoiceLifecycleClaimedHookForTest(func(presence.Category, uuid.UUID, time.Time) { hide() })
 				join(reconnecting, 2)
 			case "leaves before the suppression":
-				// A one-person call has no badge to refresh, which is a different path.
+				// Someone must stay in the call for the leaver's peers to be refreshed.
 				join(remaining, 2)
 				waitForPrivateVoiceWireSender(t, viewer, "rich_presence_update", sender.ID)
 				f.gate.set(uuid.MustParse(sender.ID), true)
@@ -522,17 +523,60 @@ func leaveRaceCall(
 	t *testing.T, ts *testhelpers.TestServer, sub *voice.NATSSubscriber, user testhelpers.TestUser,
 ) {
 	t.Helper()
-	var conversation string
-	require.NoError(t, ts.DB.QueryRow(
-		`SELECT conversation_id FROM dm_voice_participants WHERE user_id = $1`, user.ID,
-	).Scan(&conversation))
+	leaveRaceCallAs(t, ts, sub, user, "clean")
+}
+
+func leaveRaceCallAs(
+	t *testing.T, ts *testhelpers.TestServer, sub *voice.NATSSubscriber, user testhelpers.TestUser, kind string,
+) {
+	t.Helper()
+	leavePrivateCall(t, ts, sub, user, privateCallBadgeToken(t, ts, user), kind)
+}
+
+// privateCallBadgeToken reads the call id from a participant's stored badge.
+func privateCallBadgeToken(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser) uuid.UUID {
+	t.Helper()
 	badge, found, err := presence.NewActivityStore(ts.Redis).Get(
 		context.Background(), uuid.MustParse(user.ID), presence.CategoryPrivateCall)
 	require.NoError(t, err)
 	require.True(t, found)
-	sub.HandleLeft(mustJSON(t, map[string]interface{}{
-		"channelId": conversation, "callId": badge.SourceToken.String(), "userId": user.ID,
+	return badge.SourceToken
+}
+
+func privateCallConversation(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser) string {
+	t.Helper()
+	var conversation string
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT conversation_id FROM dm_voice_participants WHERE user_id = $1`, user.ID,
+	).Scan(&conversation))
+	return conversation
+}
+
+// endPrivateCall sends the event the media plane sends after the last hang-up.
+func endPrivateCall(
+	t *testing.T, sub *voice.NATSSubscriber, conversation string, callID uuid.UUID, users ...testhelpers.TestUser,
+) {
+	t.Helper()
+	ids := make([]string, 0, len(users))
+	for _, user := range users {
+		ids = append(ids, user.ID)
+	}
+	sub.HandleRoomEmpty(mustJSON(t, map[string]interface{}{
+		"channelId": conversation, "callId": callID.String(), "ringId": callID.String(),
+		"callerUserId": ids[0], "participantUserIds": ids,
+		"startedAt": time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano),
 		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+	}))
+}
+
+func leavePrivateCall(
+	t *testing.T, ts *testhelpers.TestServer, sub *voice.NATSSubscriber,
+	user testhelpers.TestUser, callID uuid.UUID, kind string,
+) {
+	t.Helper()
+	sub.HandleLeft(mustJSON(t, map[string]interface{}{
+		"channelId": privateCallConversation(t, ts, user), "callId": callID.String(), "userId": user.ID,
+		"disconnectKind": kind, "timestamp": time.Now().UTC().Format(time.RFC3339Nano),
 	}))
 }
 
@@ -552,6 +596,152 @@ func assertNoRichPresenceAbout(t *testing.T, conn *gorillaWS.Conn, senderID stri
 		}
 		if strings.HasPrefix(frame.Type, "rich_presence_") {
 			assert.NotEqual(t, senderID, frame.Data["user_id"], frame.Type)
+		}
+	}
+}
+
+// A hang-up can leave one person in the call whom nobody may see any more. Only
+// the people who still show that badge may be told, and nobody is disconnected.
+func TestPrivateCallHangupClearsOnlyTheSurvivorsViewers(t *testing.T) {
+	for _, kind := range []string{"clean", "unclean"} {
+		t.Run(kind, func(t *testing.T) {
+			ts := testhelpers.SetupTestServer(t)
+			f := newSuppressionRaceFixture(ts)
+			leaver := ts.CreateTestUser(t, "rp_hangup_leaver")
+			survivor := ts.CreateTestUser(t, "rp_hangup_survivor")
+			friend := ts.CreateTestUser(t, "rp_hangup_friend")
+			testhelpers.AddFriendship(t, ts.DB, uuid.MustParse(survivor.ID), uuid.MustParse(friend.ID))
+			testhelpers.AddFriendship(t, ts.DB, uuid.MustParse(leaver.ID), uuid.MustParse(friend.ID))
+			join := startRaceCall(t, ts, f.sub, survivor, leaver)
+			join(survivor, 0)
+			join(leaver, 1)
+			require.True(t, f.delivery.shows(friend, survivor, presence.CategoryPrivateCall))
+			require.True(t, f.delivery.shows(friend, leaver, presence.CategoryPrivateCall))
+			require.True(t, f.delivery.shows(leaver, survivor, presence.CategoryPrivateCall))
+			// The database no longer names this viewer, who still shows the badge.
+			_, err := ts.DB.Exec(`DELETE FROM friendships WHERE requester_id = $1 OR addressee_id = $1`, friend.ID)
+			require.NoError(t, err)
+
+			leaveRaceCallAs(t, ts, f.sub, leaver, kind)
+
+			assertNobodyShows(t, f, survivor, leaver, friend)
+			_, found, err := presence.NewActivityStore(ts.Redis).Get(
+				context.Background(), uuid.MustParse(survivor.ID), presence.CategoryPrivateCall)
+			require.NoError(t, err)
+			assert.False(t, found, "a person nobody may see publishes nothing")
+		})
+	}
+}
+
+// A participant who shares nothing never has a stored badge, so every refresh of
+// the call finds none. That must not disconnect the replica either, up to and
+// including the last hang-up.
+func TestPrivateCallWithAParticipantSharingNothingDisconnectsNobody(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newSuppressionRaceFixture(ts)
+	silent := ts.CreateTestUser(t, "rp_silent_member")
+	second := ts.CreateTestUser(t, "rp_silent_second")
+	third := ts.CreateTestUser(t, "rp_silent_third")
+	join := startRaceCall(t, ts, f.sub, silent, second, third)
+	_, err := ts.DB.Exec(`UPDATE user_presence_settings SET master_enabled = FALSE WHERE user_id = $1`, silent.ID)
+	require.NoError(t, err)
+
+	join(silent, 0)
+	join(second, 1)
+	join(third, 2)
+	assert.True(t, f.delivery.shows(second, third, presence.CategoryPrivateCall))
+	callID, conversation := privateCallBadgeToken(t, ts, second), privateCallConversation(t, ts, second)
+	for _, user := range []testhelpers.TestUser{third, second, silent} {
+		leavePrivateCall(t, ts, f.sub, user, callID, "clean")
+		assert.Zero(t, f.delivery.disconnectAll, "%s hanging up must not disconnect the replica", user.Username)
+		assert.Zero(t, f.replicaDisconnects, "%s hanging up must not disconnect the replica", user.Username)
+	}
+
+	endPrivateCall(t, f.sub, conversation, callID, silent, second, third)
+	assertNobodyShows(t, f, silent, second, third)
+}
+
+// A whole two-person call through the real hub: the leaver's socket is told to
+// drop the badge, and a stranger's socket stays open and hears nothing, up to
+// and including the event that ends the call.
+func TestPrivateCallHangupLeavesOtherSocketsAlone(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newSuppressionRaceFixtureOn(ts, ts.Hub)
+	leaver := ts.CreateTestUser(t, "rp_hangup_wire_leaver")
+	survivor := ts.CreateTestUser(t, "rp_hangup_wire_survivor")
+	stranger := ts.CreateTestUser(t, "rp_hangup_wire_stranger")
+	leaverConn := connectVoiceWireClient(t, ts, leaver)
+	synchronizeVoiceWireClient(t, leaverConn)
+	strangerConn := connectVoiceWireClient(t, ts, stranger)
+	synchronizeVoiceWireClient(t, strangerConn)
+	join := startRaceCall(t, ts, f.sub, survivor, leaver)
+	join(survivor, 0)
+	join(leaver, 1)
+	waitForPrivateVoiceWireSender(t, leaverConn, "rich_presence_update", survivor.ID)
+	callID, conversation := privateCallBadgeToken(t, ts, leaver), privateCallConversation(t, ts, leaver)
+
+	leaveRaceCall(t, ts, f.sub, leaver)
+
+	waitForPrivateVoiceWireSender(t, leaverConn, "rich_presence_clear", survivor.ID)
+	leavePrivateCall(t, ts, f.sub, survivor, callID, "clean")
+	endPrivateCall(t, f.sub, conversation, callID, survivor, leaver)
+	synchronizeVoiceWireClient(t, leaverConn)
+	assertNoRichPresenceAbout(t, strangerConn, survivor.ID)
+}
+
+// A participant who was briefly invisible has no stored badge until the next
+// refresh. Hanging up in that gap finds nothing to delete.
+func TestPrivateCallHangupWithNothingStoredDisconnectsNobody(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newSuppressionRaceFixture(ts)
+	leaver := ts.CreateTestUser(t, "rp_unstored_leaver")
+	survivor := ts.CreateTestUser(t, "rp_unstored_survivor")
+	join := startRaceCall(t, ts, f.sub, survivor, leaver)
+	join(survivor, 0)
+	join(leaver, 1)
+	callID := privateCallBadgeToken(t, ts, leaver)
+	f.gate.set(uuid.MustParse(leaver.ID), true)
+	f.suppress(t, leaver)
+	f.gate.set(uuid.MustParse(leaver.ID), false)
+
+	leavePrivateCall(t, ts, f.sub, leaver, callID, "clean")
+
+	assertNobodyShows(t, f, survivor, leaver)
+}
+
+// Joining a second call leaves the first one. The person left behind shares
+// nothing, and must stop seeing the one who moved.
+func TestPrivateCallMoveClearsThePersonLeftBehind(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newSuppressionRaceFixture(ts)
+	mover := ts.CreateTestUser(t, "rp_move_mover")
+	behind := ts.CreateTestUser(t, "rp_move_behind")
+	ahead := ts.CreateTestUser(t, "rp_move_ahead")
+	joinFirst := startRaceCall(t, ts, f.sub, mover, behind)
+	_, err := ts.DB.Exec(`UPDATE user_presence_settings SET master_enabled = FALSE WHERE user_id = $1`, behind.ID)
+	require.NoError(t, err)
+	joinSecond := startRaceCall(t, ts, f.sub, mover, ahead)
+	joinSecond(ahead, 0)
+	joinFirst(behind, 1)
+	joinFirst(mover, 2)
+	require.True(t, f.delivery.shows(behind, mover, presence.CategoryPrivateCall))
+
+	joinSecond(mover, 3)
+
+	assert.Zero(t, f.delivery.disconnectAll)
+	assert.Zero(t, f.replicaDisconnects)
+	assert.True(t, f.delivery.shows(ahead, mover, presence.CategoryPrivateCall))
+	assert.False(t, f.delivery.shows(behind, mover, presence.CategoryPrivateCall))
+}
+
+func assertNobodyShows(t *testing.T, f *suppressionRaceFixture, users ...testhelpers.TestUser) {
+	t.Helper()
+	assert.Zero(t, f.delivery.disconnectAll, "a hang-up must not disconnect the replica")
+	assert.Zero(t, f.replicaDisconnects, "a hang-up must not disconnect the replica")
+	for _, viewer := range users {
+		for _, sender := range users {
+			assert.False(t, f.delivery.shows(viewer, sender, presence.CategoryPrivateCall),
+				"%s still shows %s in the call", viewer.Username, sender.Username)
 		}
 	}
 }

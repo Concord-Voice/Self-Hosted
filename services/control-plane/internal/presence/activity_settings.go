@@ -1015,40 +1015,46 @@ func serverSettingsRecipientsFromRow(
 	)
 }
 
-var (
-	errAbsentAudienceUnsupportedCategory = errors.New("rich-presence absent-generation audience is server voice only")
-	errAbsentAudienceMissingServerVoice  = errors.New("rich-presence absent-generation build has no server voice context")
-)
+var errAbsentAudienceMissingContext = errors.New("rich-presence absent-generation build has no voice or call context")
 
-// absentServerVoiceRecipients names the connected clients that could hold an
-// absent Server Voice badge: the sender's server members who can view the voice
-// channel, under the widest tier, from the fresh build's server and channel.
+// absentActivityRecipients names the connected clients that could hold an absent
+// badge, under the widest tier.
 //
-// The set is bounded by channel visibility on purpose. A clear names its
-// sender, so sending one to a client outside that set would disclose that the
-// sender is in voice, while a channel viewer can already see who occupies the
-// channel. A viewer who has since lost membership or visibility is not here:
-// the revocation path captures the prior audience inside the revoking
-// transaction (#2445, #2447) and the recheck adds those captured viewers to this
-// clear. A Private Call has its own absent-state rules, so it stays fail-closed.
-func absentServerVoiceRecipients(
+// For a Private Call that is everyone the call could have been shown to. Someone
+// who just left the call is not here: the caller adds them as a recheck viewer.
+// The hub gives a clear only to a client that has the badge or is still loading.
+//
+// For Server Voice it is the sender's server members who can view the voice
+// channel, from the fresh build's server and channel. That set is bounded by
+// channel visibility on purpose. A clear names its sender, so sending one to a
+// client outside that set would disclose that the sender is in voice, while a
+// channel viewer can already see who occupies the channel. A viewer who has
+// since lost membership or visibility is not here: the revocation path captures
+// the prior audience inside the revoking transaction (#2445, #2447) and the
+// recheck adds those captured viewers to this clear.
+func absentActivityRecipients(
 	ctx context.Context,
 	dependencies activitySettingsRecipientDependencies,
 	delivery Delivery,
 	userID uuid.UUID,
 	input PolicyInput,
 ) (map[uuid.UUID]bool, error) {
-	if input.Category != CategoryServerVoice {
-		return nil, &PolicyError{class: FailureAbsentAudienceUnsupported, cause: errAbsentAudienceUnsupportedCategory}
-	}
-	if input.ServerVoice == nil {
-		return nil, &PolicyError{class: FailureInvalidInput, cause: errAbsentAudienceMissingServerVoice}
+	privateCall := input.Category == CategoryPrivateCall && input.PrivateCall != nil
+	serverVoice := input.Category == CategoryServerVoice && input.ServerVoice != nil
+	if !privateCall && !serverVoice {
+		return nil, &PolicyError{class: FailureInvalidInput, cause: errAbsentAudienceMissingContext}
 	}
 	if clients, ok := delivery.(connectedActivityClientProvider); ok {
 		dependencies.connected = clients.RichPresenceClientUserIDs()
 		if dependencies.connected == nil {
 			dependencies.connected = []uuid.UUID{}
 		}
+	}
+	if privateCall {
+		return privateSettingsRecipients(
+			ctx, dependencies.db, userID, input.PrivateCall.Context.ConversationID,
+			hiddenSenderWidestPriorSettings.PrivateCallTier, dependencies.connected,
+		)
 	}
 	voice := input.ServerVoice.Context
 	return visibleServerSettingsRecipients(

@@ -1011,12 +1011,18 @@ func TestVoiceLifecycle_TwoReplicaHubsConvergePrivateRoomTerminal(t *testing.T) 
 	})
 	winner.HandleRoomEmpty(roomEmpty)
 	loser.HandleRoomEmpty(roomEmpty)
-	require.Eventually(t, func() bool {
-		return replicaHub.GetUserClientCount(uuid.MustParse(caller.ID)) == 0 &&
-			replicaHub.GetUserClientCount(uuid.MustParse(peer.ID)) == 0
-	}, time.Second, 10*time.Millisecond,
-		"the replica that finds terminal rows already removed must reconnect local clients")
+	// The replica that finds the terminal rows already removed clears its own
+	// clients and keeps them connected.
+	waitForPrivateVoiceWireSender(t, peerConn, "rich_presence_clear", caller.ID)
+	waitForPrivateVoiceWireSender(t, callerConn, "rich_presence_clear", peer.ID)
+	for _, conn := range []*gorillaWS.Conn{callerConn, peerConn} {
+		synchronizeVoiceWireClient(t, conn)
+	}
 	require.Equal(t, 0, countDMVoiceParticipants(t, ts.DB, conversationID))
+	require.NoError(t, peerConn.Close())
+	require.Eventually(t, func() bool {
+		return replicaHub.GetUserClientCount(uuid.MustParse(peer.ID)) == 0
+	}, voiceWireWait, 10*time.Millisecond)
 
 	reconnectedPeer := connectVoiceWireClientAtURL(
 		t, ts, replicaHub, replicaURL, peer,

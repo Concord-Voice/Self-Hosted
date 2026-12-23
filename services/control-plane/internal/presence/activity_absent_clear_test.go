@@ -3,6 +3,7 @@ package presence
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -291,23 +292,52 @@ func TestActivityService_EmptyAudienceMoveClearsInsteadOfDisconnecting(t *testin
 	assert.Equal(t, map[uuid.UUID]bool{activityServiceViewer: true}, delivery.plans[0].ClearRecipients)
 }
 
-func TestAbsentServerVoiceRecipients_RefusesWithoutAServerVoiceAudience(t *testing.T) {
+func TestAbsentActivityRecipients_RefusesWithoutAnAudience(t *testing.T) {
 	cases := []struct {
 		name  string
 		input PolicyInput
-		class FailureClass
 	}{
-		{"private call", PolicyInput{Category: CategoryPrivateCall}, FailureAbsentAudienceUnsupported},
-		{"server voice without context", PolicyInput{Category: CategoryServerVoice}, FailureInvalidInput},
+		{"private call without context", PolicyInput{Category: CategoryPrivateCall}},
+		{"server voice without context", PolicyInput{Category: CategoryServerVoice}},
+		{"no category", PolicyInput{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// A nil database fails the test if the guard ever lets a query run.
-			_, err := absentServerVoiceRecipients(
+			_, err := absentActivityRecipients(
 				context.Background(), activitySettingsRecipientDependencies{}, nil, activityServiceSender, tc.input,
 			)
 			require.Error(t, err)
-			assert.Equal(t, tc.class, PolicyErrorClass(err))
+			assert.Equal(t, FailureInvalidInput, PolicyErrorClass(err))
+		})
+	}
+}
+
+// A call participant nobody may see owes a clear to the call's possible viewers,
+// to those who just left, and to whoever the hub gave the badge to, whether or
+// not a badge was still stored. It never owes a replica-wide disconnect.
+func TestActivityService_SuppressedPrivateCallClearsOnlyItsViewers(t *testing.T) {
+	leaver := uuid.New()
+	for _, stored := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stored=%t", stored), func(t *testing.T) {
+			service, _, store, delivery, _ := newActivityServiceFixture(CategoryPrivateCall)
+			service.authorize = func(context.Context, PolicyInput) (Decision, error) {
+				return Decision{Audience: map[uuid.UUID]bool{}}, nil
+			}
+			service.absentRecipients = func(context.Context, uuid.UUID, PolicyInput) (map[uuid.UUID]bool, error) {
+				return map[uuid.UUID]bool{activityServiceViewer: true}, nil
+			}
+			store.deleteResult = stored
+
+			require.NoError(t, service.RefreshPrivateCall(
+				context.Background(), activityServiceSender, privateActivityScope(),
+				map[uuid.UUID]bool{leaver: true}, nil,
+			))
+
+			assert.Zero(t, delivery.disconnectAllCalls)
+			require.Len(t, delivery.plans, 1)
+			assert.Equal(t, map[uuid.UUID]bool{activityServiceViewer: true, leaver: true}, delivery.plans[0].ClearRecipients)
+			assert.Equal(t, []Category{CategoryPrivateCall}, delivery.holderClears)
 		})
 	}
 }
