@@ -282,6 +282,7 @@ func (c *Client) appendBootstrapRichPresenceLocked(
 }
 
 func (c *Client) applyRichPresenceTransitionLocked(transition richPresenceDeliveryTransition) {
+	delete(c.richPresenceStale, transition.key)
 	if transition.present {
 		if c.richPresenceDelivered == nil {
 			c.richPresenceDelivered = make(map[richPresenceDeliveryKey]struct{})
@@ -305,6 +306,7 @@ func (c *Client) setRichPresenceSnapshot(activity map[richPresenceDeliveryKey]st
 func (c *Client) applyBootstrapRichPresenceLocked() {
 	if c.bootstrapRichPresenceSnapshotSet {
 		c.richPresenceDelivered = c.bootstrapRichPresenceSnapshot
+		c.richPresenceStale = nil
 	}
 	for _, transition := range c.bootstrapRichPresenceLive {
 		c.applyRichPresenceTransitionLocked(transition)

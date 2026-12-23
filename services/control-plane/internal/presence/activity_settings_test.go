@@ -154,6 +154,16 @@ func TestActivityService_ApplySettingsSuppressionAlreadyGated(t *testing.T) {
 				gotDeletes = append(gotDeletes, call.category)
 			}
 			assert.Equal(t, test.wantDeletes, gotDeletes)
+			wantHolders := test.wantDeletes
+			if after.MasterEnabled && after.PrivateCallTier == TierOff {
+				wantHolders = []Category{CategoryPrivateCall}
+				require.NoError(t, service.ApplySettingsSuppressionAlreadyGated(
+					context.Background(), activityServiceSender,
+					testActivityPolicySettings(true, TierServers, TierOff), after,
+				), "already off: participants keep their badge")
+				delivery.disconnects = delivery.disconnects[:1]
+			}
+			assert.ElementsMatch(t, wantHolders, delivery.holderClears)
 			if before == after {
 				assert.Empty(t, delivery.disconnects)
 			} else {

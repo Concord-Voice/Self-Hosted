@@ -720,7 +720,7 @@ func TestActivityService_GenerationMismatchNeverClearsSuccessor(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, delivery.plans, 1)
 		assert.Equal(t, map[uuid.UUID]bool{activityServiceViewer: true}, delivery.plans[0].ClearRecipients)
-		assert.Equal(t, []Category{CategoryPrivateCall}, delivery.holderClears)
+		assert.Equal(t, []Category{CategoryPrivateCall}, delivery.endedClears)
 		assert.Len(t, store.gets, 1)
 		assert.Empty(t, store.activeChecks)
 		assert.Empty(t, delivery.disconnects)
@@ -1712,6 +1712,7 @@ func (s *activityServiceStoreStub) CompareAndDelete(
 type activityServiceDeliveryStub struct {
 	plans              []DeliveryPlan
 	holderClears       []Category
+	endedClears        []Category
 	holderClearErr     error
 	disconnects        []map[uuid.UUID]bool
 	disconnectAllCalls int
@@ -1731,6 +1732,11 @@ type activityServiceDeliveryStub struct {
 
 func (d *activityServiceDeliveryStub) ClearHiddenSenderBadge(_ uuid.UUID, category Category) error {
 	d.holderClears = append(d.holderClears, category)
+	return d.holderClearErr
+}
+
+func (d *activityServiceDeliveryStub) ClearEndedSenderBadge(_ uuid.UUID, category Category) error {
+	d.endedClears = append(d.endedClears, category)
 	return d.holderClearErr
 }
 
