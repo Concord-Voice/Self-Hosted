@@ -30,11 +30,11 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-This release fixes how the media plane installs its voice and video worker.
+This release simplifies how the media plane gets its voice and video worker.
 
-### Fixed
+### Changed
 
-- **Self-host:** Installing the media plane can use mediasoup's prebuilt worker again on platforms that have one. Before, the installer downloaded it but did not unpack it, and always compiled the worker from source. The Docker image is not affected and still compiles it.
+- **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 
 ## [0.6.0] - 2026-12-22
 

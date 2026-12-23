@@ -6,7 +6,11 @@ WORKDIR /app
 # stubs/ must precede npm ci — package.json overrides node-domexception → ./stubs/node-domexception
 COPY package*.json ./
 COPY stubs ./stubs
-RUN npm ci
+# Compile the worker from the locked npm package. mediasoup's installer would
+# otherwise first download and run a release binary that no lockfile hash covers.
+ENV MEDIASOUP_SKIP_WORKER_PREBUILT_DOWNLOAD=true
+RUN npm ci \
+ && test ! -e node_modules/mediasoup/worker/prebuild
 
 # Copy source code
 COPY . .
