@@ -8966,7 +8966,7 @@ paths:
                   directory:
                     $ref: '#/components/schemas/ServerDirectoryConfig'
         '400':
-          description: Validation error (including `directory_listing_disallowed` and `directory_listing_reserved` content-filter rejections)
+          description: Invalid server ID, or a validation error (including `directory_listing_disallowed` and `directory_listing_reserved` content-filter rejections)
           content:
             application/json:
               schema:
@@ -18789,7 +18789,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/VanityInviteStatus'
         '400':
-          description: Invalid, reserved, or disallowed vanity slug
+          description: Invalid server ID, or an invalid, reserved, or disallowed vanity slug
           content:
             application/json:
               schema:
@@ -19479,8 +19479,8 @@ paths:
                   enforce_mfa_dangerous_actions:
                     type: boolean
         '400':
-          description: A malformed body, content after the JSON document, or
-            a missing `enabled` field
+          description: Invalid server ID, a malformed body, content after the JSON
+            document, or a missing `enabled` field
           content:
             application/json:
               schema:

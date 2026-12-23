@@ -62,15 +62,16 @@ func TestCanonicalServerParams(t *testing.T) {
 		status   int
 		body     string
 	}{
-		"canonical":       {canonicalUUID, canonicalUUID, http.StatusOK, canonicalUUID + " " + canonicalUUID},
-		"uppercase":       {upper, upper, http.StatusOK, canonicalUUID + " " + canonicalUUID},
-		"braces":          {"{" + upper + "}", canonicalUUID, http.StatusOK, canonicalUUID + " " + canonicalUUID},
-		"raw hex":         {strings.ReplaceAll(upper, "-", ""), canonicalUUID, http.StatusOK, canonicalUUID + " " + canonicalUUID},
-		"not a UUID":      {"me", canonicalUUID, http.StatusOK, "me " + canonicalUUID},
-		"URN":             {"urn:uuid:" + canonicalUUID, canonicalUUID, http.StatusBadRequest, `{"error":"Invalid server ID"}`},
-		"unknown quotes":  {"x" + canonicalUUID + "y", canonicalUUID, http.StatusBadRequest, `{"error":"Invalid server ID"}`},
-		"one brace":       {"{" + canonicalUUID + "y", canonicalUUID, http.StatusBadRequest, `{"error":"Invalid server ID"}`},
-		"URN for a child": {canonicalUUID, "urn:uuid:" + canonicalUUID, http.StatusBadRequest, `{"error":"Invalid ID"}`},
+		"canonical":          {canonicalUUID, canonicalUUID, http.StatusOK, canonicalUUID + " " + canonicalUUID},
+		"uppercase":          {upper, upper, http.StatusOK, canonicalUUID + " " + canonicalUUID},
+		"braces":             {"{" + upper + "}", canonicalUUID, http.StatusOK, canonicalUUID + " " + canonicalUUID},
+		"raw hex":            {strings.ReplaceAll(upper, "-", ""), canonicalUUID, http.StatusOK, canonicalUUID + " " + canonicalUUID},
+		"not a UUID":         {"me", canonicalUUID, http.StatusOK, "me " + canonicalUUID},
+		"URN":                {"urn:uuid:" + canonicalUUID, canonicalUUID, http.StatusBadRequest, `{"error":"Invalid server ID"}`},
+		"unknown quotes":     {"x" + canonicalUUID + "y", canonicalUUID, http.StatusBadRequest, `{"error":"Invalid server ID"}`},
+		"opening brace only": {"{" + canonicalUUID + "y", canonicalUUID, http.StatusBadRequest, `{"error":"Invalid server ID"}`},
+		"closing brace only": {"x" + canonicalUUID + "}", canonicalUUID, http.StatusBadRequest, `{"error":"Invalid server ID"}`},
+		"URN for a child":    {canonicalUUID, "urn:uuid:" + canonicalUUID, http.StatusBadRequest, `{"error":"Invalid ID"}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := httptest.NewRecorder()
