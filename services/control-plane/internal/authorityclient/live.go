@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -70,6 +71,9 @@ type Live struct {
 	suspect atomic.Bool
 	// polled is set by the first Poll; a second one panics.
 	polled atomic.Bool
+	// verifyMu serializes VerifyPublished on the published Trust, which is
+	// not safe for concurrent mutation (spec § 7).
+	verifyMu sync.Mutex
 }
 
 // ref names a delegation by (product_root_gen, serial).
@@ -89,6 +93,10 @@ type snapshot struct {
 	// unreadable is an outage of the trust file: its last trustFailLimit
 	// reads failed.
 	unreadable bool
+	// trust is the newest good read's Trust, for VerifyPublished: a read with
+	// no refusal publishes its own, a refused read keeps the previous one, and
+	// a halt or an outage publishes nil. It is never part of an issued Config.
+	trust *ac.Trust
 
 	// The signing view, derived from the fields above by view.
 	match    *Config // the accepted delegation the observation names
@@ -249,6 +257,9 @@ func (l *Live) apply(r *trustRead, o *Observation, unreadable bool) transition {
 	if r != nil && !s.halted {
 		s.take(r, l.cfg.RealmID, l.now(), &tr)
 	}
+	if unreadable {
+		s.trust = nil
+	}
 	s.view(l.cfg.RealmID, l.now())
 	if s.same(old) {
 		return tr
@@ -262,10 +273,13 @@ func (l *Live) apply(r *trustRead, o *Observation, unreadable bool) transition {
 // points, candidate and refusal.
 func (s *snapshot) take(r *trustRead, realm string, now time.Time, tr *transition) {
 	if r.halted {
-		s.halted, tr.halted = true, true
+		s.halted, tr.halted, s.trust = true, true, nil
 		return
 	}
 	s.points = pointSet(r.points)
+	if r.refusal == "" {
+		s.trust = r.trust
+	}
 	if r.candidate != nil {
 		s.view(realm, now)
 		s.accepted = admit(s.accepted, s.match, r.candidate)
@@ -379,11 +393,14 @@ func listsRSK(d ac.Delegation, digest []byte) bool {
 	return slices.ContainsFunc(d.RSKPublicKeys, func(k []byte) bool { return bytes.Equal(ac.KeyDigest(k), digest) })
 }
 
-// same reports whether s and o publish the same view.
+// same reports whether s and o publish the same view. A new Trust is a
+// change, so a good read is stored even when nothing else moved; diff
+// reports no transition for it.
 func (s *snapshot) same(o *snapshot) bool {
 	return slices.EqualFunc(s.points, o.points, bytes.Equal) && slices.Equal(s.accepted, o.accepted) &&
 		sameRef(s.refused, o.refused) && sameObs(s.obs, o.obs) && s.halted == o.halted &&
-		s.unreadable == o.unreadable && s.match == o.match && s.fence == o.fence && s.mismatch == o.mismatch
+		s.unreadable == o.unreadable && s.match == o.match && s.fence == o.fence && s.mismatch == o.mismatch &&
+		s.trust == o.trust
 }
 
 func sameRef(a, b *ref) bool { return a == b || (a != nil && b != nil && *a == *b) }
