@@ -453,8 +453,11 @@ func newTrustHistory(d ac.Delegation) *trustHistory {
 // judge checks the current delegation d of a read, whose digest is digest.
 // Another delegation already read at its (gen, serial) is a fork (T4), and
 // forked is true. A delegation below the highest one read is a rollback, a
-// *TrustError. Otherwise judge records d.
+// *TrustError. Otherwise judge records d. A nil h accepts every d.
 func (h *trustHistory) judge(d ac.Delegation, digest []byte) (forked bool, err error) {
+	if h == nil {
+		return false, nil
+	}
 	k := refOf(d)
 	if known, ok := h.digests[k]; ok && !bytes.Equal(known, digest) {
 		return true, nil
@@ -500,14 +503,12 @@ func (c *Config) readTrust(ctx context.Context, prev *trustRead, hist *trustHist
 		return nil, &TrustError{Kind: TrustDecode, Err: fmt.Errorf("%s: %w", EnvTrustPath, err)}
 	}
 	r := &trustRead{digest: ac.Digest(dc.Encode()), current: dc, points: pointSet(dc.AuthorityTLSKeys)}
-	if hist != nil {
-		forked, err := hist.judge(dc, r.digest)
-		if err != nil {
-			return nil, err
-		}
-		if forked {
-			return &trustRead{halted: true}, nil
-		}
+	forked, err := hist.judge(dc, r.digest)
+	if err != nil {
+		return nil, err
+	}
+	if forked {
+		return &trustRead{halted: true}, nil
 	}
 	if prev != nil && prev.candidate != nil && bytes.Equal(prev.digest, r.digest) {
 		if r.refusal = accept(dc, prev.candidate.cakPoint, c.tlsPin, now); r.refusal == "" {
