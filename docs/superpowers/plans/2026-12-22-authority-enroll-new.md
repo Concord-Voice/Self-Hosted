@@ -173,9 +173,9 @@ Do not add `keystatus` to `.protected_patterns` here. The executor's allowlist d
 
 **Files:**
 - Modify: `services/control-plane/internal/auth/handlers.go`:
-  - `recoveryWork(senderID uuid.UUID, fenceOp *credepoch.Op, ops []recoveryTxOp, claims *RecoveryClaims, supersede bool) recoveryWork`. With `supersede`, it calls `keystatus.SupersedeTx` after `BeginForcedSecurityClear` and before the ops loop.
+  - `recoveryWork(..., supersede bool)` calls `recoveryWritesTx`, which with `supersede` calls `keystatus.SupersedeTx` before the ops loop. `recoveryWork` calls it after `BeginForcedSecurityClear`.
   - `recoveryPresenceResult` gains `SupersededRequestID string`.
-  - `executeRecoveryTransaction(…, claims *RecoveryClaims, supersede bool) (recoveryPresenceResult, error)` returns the result `execRecoveryTx` already builds.
+  - `runRecoveryTransaction(c, senderID, recoveryUsedKey, errMsg, fenceOp, work) (recoveryPresenceResult, error)` carries the result. `executeRecoveryTransaction` keeps its error-only signature for the password reset.
   - `RecoveryResetAccount` passes `true`; `RecoveryResetPassword` passes `false` and ignores the result.
 - Test: `services/control-plane/internal/auth/recovery_binding_test.go` (unit), `services/control-plane/internal/auth/recovery_binding_integration_test.go` (database)
 
@@ -188,7 +188,7 @@ Do not add `keystatus` to `.protected_patterns` here. The executor's allowlist d
   - `TestRecoveryResetAccountLeavesAnUnboundBinding`: `unenrolled` and no row are unchanged.
   - `TestRecoveryResetAccountRollsBackTheSupersede`: a later op in the list fails (a test trigger on `dm_channel_keys` that raises). The binding is still `active`.
   - `TestRecoveryResetPasswordMovesTheCredentialEpoch`: `credential_epoch` changes, `public_keys` and the binding do not.
-  - `TestRecoveryWorkSupersedesBetweenClearAndOps` (unit, `recovery_binding_test.go`): parse `handlers.go` with `go/parser`. In `recoveryWork`, the `keystatus.SupersedeTx` call sits inside an `if supersede` block, after the `BeginForcedSecurityClear` call and before the `range ops` loop. Positive control: all three nodes are found.
+  - `TestRecoveryWorkSupersedesBetweenClearAndOps` (unit, `recovery_binding_test.go`): parse `handlers.go` with `go/parser`. In `recoveryWritesTx`, the `keystatus.SupersedeTx` call sits inside an `if supersede` block, after the `BeginForcedSecurityClear` call and before the `range ops` loop. Positive control: all three nodes are found.
 - [ ] **Step 2: Run them and see them fail.** `go test -race -count=1 -p 1 ./internal/auth/... -run 'TestRecoveryReset|TestRecoveryWork'`
 - [ ] **Step 3: Implement.** Keep the lock order of spec § 6: users `FOR NO KEY UPDATE` (`lockMintUserTx`), the existing chain, binding `FOR UPDATE`, then `user_keys`, then `public_keys`.
 - [ ] **Step 4: Run them and see them pass,** then all of `./internal/auth/...`.
@@ -290,6 +290,7 @@ Do not add `keystatus` to `.protected_patterns` here. The executor's allowlist d
   - `ErrAlreadyEnrolled`: `active`, `blocked`, `superseded` or `suspended`
   - `ErrEnrollKeyMismatch`: the EK binding names another account or realm, has generation other than 1 or an algorithm other than `ac.EKAlgRSAOAEP4096`, its digest is not `intent.EKBindingDigest`, or its key is not byte-equal to the `public_keys` row
   - unexported `func enrollNew(ctx context.Context, tx *sql.Tx, req *Request) error`
+- `txsign.SignUpKeyVersion = 1`; the precondition and the challenge read `key_version` with the key and answer 403 `authority_enroll_not_eligible` when it is not 1 (decision 26), or when `registered_at` is more than 7 days old (decision 27).
 - The precondition, in this order: shape; binding `FOR UPDATE`; status; EK binding fields; `public_keys` row `FOR SHARE`. Then it reads `mfa_enabled`, `password_login_disabled` and `credential_epoch` from the `users` row `GuardTx` already locked. It sets `req.Evidence` to decision 19: `Factors: []string{ac.FactorRegistration}`, `MFAEnrolled` = `mfa_enabled`, `PasswordLogin` = NOT `password_login_disabled`, `RecoveryWindowClear: 0`, `OperatorAssisted: 0`, `CredentialEpochDigest: keystatus.EpochDigest(credential_epoch)`. Last it moves the binding to `pending` with `realm_id`, `request_id`, `intent_digest` (`ac.Digest(intent)`), `root_digest` (`ac.KeyDigest(intent.CandidateRoot)`), `ek_binding_digest`, `key_version`, `credential_epoch_digest`, receipt `none`, `updated_at = NOW()`.
 
 - [ ] **Step 1: Write the failing tests.** Build the client half with `authoritytest.(*Account).EnrollNew` (set `Account.ID` to the user id), clear its `CPAuthz`, `CPAuthzSig` and `CPEvidence`, and insert the user's `public_keys` row with the built `EKSPKI`. The `Live` is open, as in `TestTxSignSignsOnceOpen`.
@@ -432,7 +433,7 @@ Do not add `keystatus` to `.protected_patterns` here. The executor's allowlist d
 
 **Interfaces:**
 - Schema: `challenge_digest BYTEA` (48 bytes) and `challenge_expires_at TIMESTAMPTZ`, NULL together. Runtime UPDATE on both, asserted in the grants block. The transition trigger admits a change to them only on an `unenrolled` row that stays `unenrolled`, and refuses any non-`unenrolled` row whose challenge columns are not NULL.
-- `func (e *Enroller) Challenge(ctx context.Context, userID string) (int, map[string]string)`: locks `users`, then the binding `FOR UPDATE`; eligibility as the precondition (403/409); `crypto/rand` 32 bytes; stores `SHA-384` and `NOW() + 5 min`; answers 200 `{"alg": "rsa-oaep-4096-sha256", "ciphertext": base64}` with `rsa.EncryptOAEP(sha256.New(), rand.Reader, ek, nonce, label)` and label `"concord-enroll-challenge-v1:" + userID`. It parses the key from `public_keys` with the same parser the precondition uses.
+- `func (e *Enroller) Challenge(ctx context.Context, userID, tokenEpoch string) (int, map[string]string)`: takes the login-family fence (`credepoch.GuardFamilyTx`; a revoked or stale session answers 401), then the binding `FOR UPDATE`; eligibility as the precondition (403/409), and it refuses a `key_version` other than 1 or a registration older than 7 days with 403; `crypto/rand` 32 bytes; stores `SHA-384` and `NOW() + 5 min`; answers 200 `{"alg": "rsa-oaep-4096-sha256", "ciphertext": base64}` with `rsa.EncryptOAEP(sha256.New(), rand.Reader, ek, nonce, label)` and label `"concord-enroll-challenge-v1:" + userID`. It parses the key from `public_keys` with the same parser the precondition uses.
 - `users.AuthorityEnroller` gains `Challenge`; route `POST /me/keys/enrollment/challenge` with `RateLimitByUser(redis, 3, 1*time.Minute)`.
 - Submit body gains `challenge_response` (base64, 32 bytes). `txsign.Request` (or the precondition input) carries it. The precondition checks it right after locking the binding: digest set, not expired (`challenge_expires_at > NOW()`), `subtle.ConstantTimeCompare(SHA-384(response), digest) == 1`, else `txsign.ErrEnrollChallenge` → 403 `authority_enroll_challenge_failed`. `unenrolled→pending` sets both columns NULL.
 
@@ -590,7 +591,7 @@ Do not add `keystatus` to `.protected_patterns` here. The executor's allowlist d
 **Interfaces:**
 - Produces: `securityevent.ReasonAuthorityEnrollReceiptRefused = "authority_enroll_receipt_refused"`, `ReasonAuthorityKeyBindingBlocked = "authority_key_binding_blocked"`, `ReasonAuthorityKeyBindingSuperseded = "authority_key_binding_superseded"`.
 - `startup`: `receiptSignal` and `sweepSignal` both call one `func (h *hooks) emitWithRef(sev securityevent.Severity, outcome securityevent.Outcome, reason securityevent.ReasonCode, requestID string)`, which shares the existing `refusalRefsPerSecond` (8) counter with `securityEvent`. `SignalReceiptRefused` maps to the refused code at `SeverityCritical`, `SignalBindingBlocked` to the blocked code at `SeverityMedium`, both `OutcomeDenied`. Any other signal logs class `authority_enroll_unknown_signal` and emits nothing.
-- `auth`: after `executeRecoveryTransaction` returns nil (a definite commit) and `result.SupersededRequestID != ""`, `h.emitSecurityEvent(ctx, securityevent.Event{EventType: securityevent.EventSecurityControl, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonAuthorityKeyBindingSuperseded, EvidenceRef: result.SupersededRequestID})`. An error return raises nothing.
+- `auth`: after `runRecoveryTransaction` returns a nil error (a definite commit) and `result.SupersededRequestID != ""`, `h.emitSecurityEvent(ctx, securityevent.Event{EventType: securityevent.EventSecurityControl, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonAuthorityKeyBindingSuperseded, EvidenceRef: result.SupersededRequestID})`. An error return raises nothing.
 
 - [ ] **Step 1: Write the failing tests.**
   - `TestWriterAcceptsAuthorityEnrollReasons`, in the shape of `TestWriterAcceptsAuthorityTrustReasons`: each code at its severity and outcome with a request-id `EvidenceRef`; `ValidationFailures == 0`; the unknown-code control stays.
@@ -610,7 +611,7 @@ Do not add `keystatus` to `.protected_patterns` here. The executor's allowlist d
 - Modify: `CHANGELOG.md` (`[Prerelease]` / `### Added`, the line of spec § 12 verbatim)
 - Modify: `services/control-plane/README.md` (the `authorityclient` entry names `enroll`, the receipt and the sweep; a new `internal/keystatus` entry)
 - Modify: `docs/api/openapi.yaml` (the new `POST /users/me/keys/enrollment` with every status of the Global Constraints list plus 202, 200, 400, 401 and 429; `key_status` with its seven-value enum on `/users/{user_id}/public-key` and `/servers/{id}/member-public-keys`; the 409 `authority_key_bound` on `PUT /users/me/keys`)
-- Modify: `docs/api/README.md` (Users count 23 to 24, and `keys/enrollment` in the route list; every `[internal]` line stays byte-for-byte)
+- Modify: `docs/api/README.md` (Users count 23 to 25, both enrollment routes in the route list; every `[internal]` line stays byte-for-byte)
 - Modify: `.claude/rules/domains/migrations.md` (a 000260 section: the guarded down, the `force 260` recovery, the Key Tables entry)
 - Modify: `.claude/rules/domains/backend.md` (the lock order of spec § 6 and the trigger inversion argument)
 - Modify: `docs/self-hosting/authority-key-succession.md` (residual 1: a renewal race can leave an enrollment `pending`; key replacement stays refused and account reset still works)

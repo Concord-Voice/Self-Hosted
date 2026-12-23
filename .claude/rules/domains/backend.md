@@ -1247,13 +1247,13 @@ credential-epoch fence and issuance binding require. Every read inside it runs o
 
 | Transaction | Order |
 |---|---|
-| Challenge | users `FOR SHARE` → binding `FOR UPDATE` → public_keys read, no lock |
-| Submit | users `FOR SHARE` (`GuardTx`) → outbox advisory key and row (`ClaimForWriteTx`) → binding `FOR UPDATE` → public_keys `FOR SHARE` → outbox INSERT |
+| Challenge | users `FOR SHARE` (`GuardFamilyTx`) → binding `FOR UPDATE` → public_keys read, no lock |
+| Submit | users `FOR SHARE` (`GuardFamilyTx`, then `TxSign`'s `GuardTx` on the held row) → outbox advisory key and row (`ClaimForWriteTx`) → binding `FOR UPDATE` → public_keys `FOR SHARE` → outbox INSERT |
 | Receipt | users `FOR SHARE` (`Prepare`) → outbox row (`RecordOutcomeTx` UPDATE) → binding `FOR UPDATE` → public_keys `FOR SHARE` |
 | Sweep | users `FOR SHARE` → outbox read, no lock (`ReadFinalTx`) → binding `FOR UPDATE` → public_keys `FOR SHARE` |
 | Sign-up | new users row → user_keys → public_keys INSERT (the trigger finds no binding) → binding INSERT (`MarkRegisteredTx`) |
 | `ReplaceMyKeys` | users `FOR NO KEY UPDATE` → binding `FOR SHARE` (`RefuseIfBoundTx`) → user_keys → public_keys (trigger: binding `FOR SHARE`) |
-| `RecoveryResetAccount` | users `FOR NO KEY UPDATE` → its existing chain → binding `FOR UPDATE` (`SupersedeTx`) → user_keys → public_keys (trigger) |
+| `RecoveryResetAccount` | users `FOR NO KEY UPDATE` → its existing chain → binding `FOR UPDATE` (`SupersedeTx` in `recoveryWritesTx`) → user_keys → public_keys (trigger) |
 | Key reads | public_keys and binding, no lock |
 
 - **The one inversion is safe.** The fence trigger reads the binding after the
@@ -1281,8 +1281,12 @@ credential-epoch fence and issuance binding require. Every read inside it runs o
 - **Writers.** `TestOnlyFourWritersTouchPublicKeys` pins the four `public_keys` writers:
   `auth/pending.go` `Promote`, `oauth/handler.go` `createSSOUser`,
   `users/keymaterial.go` `replaceKeyMaterialTx` and `auth/handlers.go`
-  `RecoveryResetAccount`. A new writer must take the `users` lock first and call the
-  matching `keystatus` check.
+  `RecoveryResetAccount`, plus the test server's fixture `testhelpers/testserver.go`. A new
+  writer must take the `users` lock first and call the matching `keystatus` check.
+- **Enrollment guard.** Both enrollment routes take the login-family fence
+  (`credepoch.GuardFamilyTx`, users `FOR SHARE`), so a revoked or stale session answers
+  401. Both refuse an account whose `registered_at` is more than 7 days old with 403
+  `authority_enroll_not_eligible`.
 - **Server closure.** `cmd/server` now reaches `sign/txsign`, `sign/internal/cak` and
   `sign/internal/authz`, and never `sign/relaysign` or the authority's `store`. It admits the authority's `signer` package only through `sign/internal/cak`: `signer` is
   an in-memory P-384 primitive whose imports are the standard library and

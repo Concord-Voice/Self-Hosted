@@ -21636,7 +21636,7 @@ paths:
                     format: byte
                     description: The encrypted nonce, standard base64
         '401':
-          description: Missing or invalid authentication
+          description: Missing or invalid authentication, a revoked session, or a session older than the account's current credential epoch
           content:
             application/json:
               schema:
@@ -21645,7 +21645,8 @@ paths:
           description: >-
             The account may not enroll (`code` is `authority_enroll_not_eligible`). Only an account
             created while the authority client was configured may enroll, and only with the key it
-            signed up with: an account whose key was replaced or reset since sign-up is not eligible.
+            signed up with: an account whose key was replaced or reset since sign-up, or an account
+            registered more than 7 days ago, is not eligible.
           content:
             application/json:
               schema:
@@ -21740,14 +21741,16 @@ paths:
           description: >-
             The body is not valid (`{"error":"Invalid enrollment request"}`): not one JSON object,
             an unknown field, a field that is not standard base64, a `challenge_response` that is
-            not 32 bytes, an intent that is not `enroll_new`, or an intent for another realm or
-            account. A body that cannot be read answers `{"error":"Invalid request body"}`.
+            not 32 bytes, an intent that is not `enroll_new`, an intent for another realm or
+            account, an EK binding that cannot be read, an empty device intent, or a request id
+            that is an account's id. A body that cannot be read answers
+            `{"error":"Invalid request body"}`.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '401':
-          description: Missing or invalid authentication, or a session older than the account's current credential epoch
+          description: Missing or invalid authentication, a revoked session, or a session older than the account's current credential epoch
           content:
             application/json:
               schema:
@@ -21757,8 +21760,8 @@ paths:
             The account may not enroll (`code` is `authority_enroll_not_eligible`), or the
             `challenge_response` does not answer a current challenge (`code` is
             `authority_enroll_challenge_failed`). A challenge that is missing, expired or already
-            used fails the same way. An account whose key was replaced or reset since sign-up is
-            not eligible.
+            used fails the same way. An account whose key was replaced or reset since sign-up, or
+            an account registered more than 7 days ago, is not eligible.
           content:
             application/json:
               schema:
@@ -21779,7 +21782,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/AuthorityEnrollmentError'
         '413':
-          description: The body is over 64 KiB (`{"error":"Request body too large"}`)
+          description: >-
+            The body is over 64 KiB, or the signed request is over the account authority's request
+            cap (`{"error":"Request body too large"}`). Nothing is stored.
           content:
             application/json:
               schema:

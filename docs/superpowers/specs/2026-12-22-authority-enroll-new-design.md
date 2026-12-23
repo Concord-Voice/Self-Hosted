@@ -31,7 +31,7 @@ Sign-up and login never wait on the authority. No Desktop code ships here.
 |---|---|
 | Migration 000260: `account_key_bindings` and the `public_keys` fence trigger | `rotate_ek`, `replace_root`, `recover`, `erase` |
 | The registration marker in both sign-up paths | Additive enrollment of accounts that have no marker |
-| `POST /api/v1/users/me/keys/enrollment` | The `suspended` status (reserved, never written) |
+| `POST /api/v1/users/me/keys/enrollment` and `POST /api/v1/users/me/keys/enrollment/challenge` (decision 25) | The `suspended` status (reserved, never written) |
 | The `enroll_new` precondition in `sign/txsign` | Client-side chain and device-ledger verification |
 | The receipt step and the re-verify sweep | The Desktop ceremony |
 | `Live.VerifyPublished`, the trust seam | A CAK preload before renew deletes it |
@@ -122,14 +122,19 @@ A partial index on `(updated_at) WHERE status = 'pending' AND receipt = 'unverif
 
 **The fence.** Function `account_key_binding_fence()` is plpgsql with `SET search_path` pinned (the 000230 shape) and `SET lock_timeout = '3s'`. The function `SET` scopes the timeout to the call and leaves the caller's transaction untouched. It reads the binding of `NEW.user_id`, and on UPDATE also of `OLD.user_id`, `FOR SHARE`. Reading with a lock makes it wait out an uncommitted transition instead of missing it. While a binding is `pending`, `active` or `blocked`, it refuses:
 
-- on INSERT, when another `public_keys` row exists for the user;
-- on UPDATE, when `(public_key, key_version, user_id)` is distinct from OLD.
+- on INSERT, any new `public_keys` row for the user, a first one included;
+- on UPDATE, when `(public_key, key_version, user_id)` is distinct from OLD;
+- on DELETE, any row, except the cascade from deleting the `users` row (decision 8).
+
+The fence does not police an unbound key: decision 26 holds because every `public_keys` writer either inserts version 1 for a new account or raises `key_version`, which the writers scan and `TestReplacedOrResetKeyIsNotEligible` pin. Holding it in the database too would need a unique index on `public_keys(user_id)`, which existing multi-row fixtures rule out for this PR.
 
 A refusal raises `restrict_violation` with the fixed message `account_key_binding_fence`. The message carries no key bytes.
 
-Trigger `account_key_binding_fence` is `BEFORE INSERT OR UPDATE ON public_keys FOR EACH ROW`, then `ENABLE ALWAYS` (as in 000189), so `session_replication_role = replica` cannot skip it. A table owner can still `DISABLE TRIGGER`; that is the accepted boundary.
+Trigger `account_key_binding_fence` is `BEFORE INSERT OR UPDATE OR DELETE ON public_keys FOR EACH ROW`, then `ENABLE ALWAYS` (as in 000189), so `session_replication_role = replica` cannot skip it. A table owner can still `DISABLE TRIGGER`; that is the accepted boundary.
 
-Grants come from default privileges (000229). Nothing is granted to `current_user`.
+**The transition trigger.** A second trigger, `account_key_binding_transition` on `account_key_bindings`, admits only the binding's allowed status moves and the columns each may change. `.claude/rules/domains/migrations.md` § "Account key bindings" lists its rules.
+
+The up revokes the default runtime privileges and grants SELECT, INSERT of `(user_id, status, registered_at)` and UPDATE of every column but `user_id`, `registered_at` and `created_at`, with no DELETE, then asserts them in the 000258 shape.
 
 **Locks while applying.** The inline foreign key takes `SHARE ROW EXCLUSIVE` on `users`, then `CREATE TRIGGER` takes the same on `public_keys`. That order is users first, under the 3 s timeout. Apply 000260 before the binary: sign-up writes the marker.
 
@@ -137,7 +142,9 @@ Grants come from default privileges (000229). Nothing is granted to `current_use
 
 1. `LOCK TABLE … IN ACCESS EXCLUSIVE MODE`, before the check;
 2. `RAISE … USING ERRCODE = 'restrict_violation'` while any binding is `pending`, `active` or `blocked`;
-3. drop the trigger, then the function, then the table.
+3. drop both triggers, then both functions, then the table.
+
+It locks `users` and `public_keys` first and must run with the control plane stopped.
 
 The down loses every registration marker, so those accounts are no longer eligible after a later up. A refused down leaves 259 dirty: confirm that the table exists, then `force 260`, never 259. An image built before 000260 refuses to boot against it, as for 000158.
 
@@ -149,12 +156,14 @@ The down loses every registration marker, so those accounts are no longer eligib
 
 ### 5.2 Submit: `POST /api/v1/users/me/keys/enrollment`
 
-Behind `AuthRequired` and `RateLimitByUser` at 3 per minute, as `PUT /me/keys`. The body is the client's half of a `submit`: the intent, `sig_candidate`, the EK binding and its signature, the device intent and `sig_new_device`. One READ COMMITTED transaction:
+Behind `AuthRequired` and `RateLimitByUser` at 3 per minute, as `PUT /me/keys`. The body is the client's half of a `submit`: the intent, `sig_candidate`, the EK binding and its signature, the device intent and `sig_new_device`, and `challenge_response` (§ 15). A body over 64 KiB, or a signed request over the authority route's cap, answers 413 `Request body too large`. One READ COMMITTED transaction:
 
 1. `TxSign` runs as today: `Live.Signing`, then parse, realm, `sameAccount` against the authenticated id, then `credepoch.GuardTx` (users `FOR SHARE`), then `outbox.ClaimForWriteTx`. The same intent under the same request id returns the stored row here, before any precondition.
 2. The `enroll_new` precondition runs, in this order:
    - the request is a `submit` on the registration lane, and its request id is no account's id (§ 8), else 400 `Invalid enrollment request`;
+   - both routes take the login-family fence (`credepoch.GuardFamilyTx`), so a revoked session gets 401;
    - the binding row exists, is locked `FOR UPDATE` and carries a marker, else 403 `authority_enroll_not_eligible`;
+   - its `registered_at` is no more than 7 days old, else 403 `authority_enroll_not_eligible` (decision 27);
    - it is `unenrolled`, else 409 `authority_enroll_pending` or 409 `authority_already_enrolled`;
    - the EK binding names the account and realm and has generation 1 and algorithm `rsa-oaep-4096-sha256`;
    - the `public_keys` row, read `FOR SHARE`, still holds the sign-up key (`key_version` 1), else 403 `authority_enroll_not_eligible` (decision 26);
@@ -201,7 +210,7 @@ A database error logs the class `sweep` and leaves the row for the next tick. `d
 
 - **`ChangePassword` and `RecoveryResetPassword`** are unchanged. They rotate the credential epoch under the user lock and touch only `user_keys`. A test pins that each moves `credential_epoch`, because the receipt's check depends on it.
 - **`ReplaceMyKeys`** calls `keystatus.RefuseIfBoundTx` right after `lockCredentialUserTx`, before step-up and any write. A `pending`, `active` or `blocked` binding answers 409 `authority_key_bound` and changes nothing. A pool pre-check runs the same read before the MFA charge, so a certain refusal spends no factor. It only refuses; a pool error falls through to the transaction. The trigger refuses the same write if the call is ever dropped.
-- **`RecoveryResetAccount`** calls `keystatus.SupersedeTx` in `recoveryWork` after `BeginForcedSecurityClear` and before its ops list. A `pending`, `active` or `blocked` binding becomes `superseded` with its request fields kept. The `public_keys` UPDATE in the ops list then passes the trigger. After a definite commit it raises `authority_key_binding_superseded`.
+- **`RecoveryResetAccount`** runs `runRecoveryTransaction` with `recoveryWork(..., supersede=true)`. Its `recoveryWritesTx` calls `keystatus.SupersedeTx` after `BeginForcedSecurityClear` and before the ops list. A `pending`, `active` or `blocked` binding becomes `superseded` with its request fields kept. The `public_keys` UPDATE in the ops list then passes the trigger. After a definite commit it raises `authority_key_binding_superseded`.
 - **Erasure** deletes the user. The binding cascades with it. A receipt that arrives later is an orphan (§ 5.3, step 1).
 
 ### 5.6 Reads
@@ -216,7 +225,8 @@ Every new transaction locks the `users` row first, as `.claude/rules/domains/bac
 
 | Transaction | Order |
 |---|---|
-| Submit | users `FOR SHARE` (`GuardTx`) → outbox advisory key and row (`ClaimForWriteTx`) → binding `FOR UPDATE` → public_keys `FOR SHARE` → outbox INSERT |
+| Challenge | users `FOR SHARE` (`GuardFamilyTx`) → binding `FOR UPDATE` → public_keys read, no lock |
+| Submit | users `FOR SHARE` (`GuardFamilyTx`, then `TxSign`'s `GuardTx` on the held row) → outbox advisory key and row (`ClaimForWriteTx`) → binding `FOR UPDATE` → public_keys `FOR SHARE` → outbox INSERT |
 | Receipt | users `FOR SHARE` (`Prepare`) → outbox row (`RecordOutcomeTx` UPDATE) → binding `FOR UPDATE` → public_keys `FOR SHARE` |
 | Sweep | users `FOR SHARE` → outbox read, no lock → binding `FOR UPDATE` → public_keys `FOR SHARE` |
 | Sign-up | new users row → user_keys → public_keys INSERT (trigger reads no binding) → binding INSERT |
@@ -228,7 +238,7 @@ Every new transaction locks the `users` row first, as `.claude/rules/domains/bac
 
 **The freshness check stays out of it.** The distribution transaction locks `public_keys` `FOR SHARE` and holds no `users` lock. It must never read the binding. The receipt's `FOR SHARE` on `public_keys` is compatible with it. A source test pins that the freshness check names no `account_key_bindings`.
 
-**Timeouts.** The trigger bounds its own wait at 3 s. The submit and the receipt run `SET LOCAL lock_timeout = '3s'` as their first statement. A timeout in the submit answers 503 `authority_busy`. In the receipt it rolls back, and the row is sent again.
+**Timeouts.** The trigger bounds its own wait at 3 s. The challenge, the submit and the receipt run `SET LOCAL lock_timeout = '3s'` as their first statement. A timeout in a route answers 503 `authority_busy`. In the receipt it rolls back, and the row is sent again.
 
 ## 7. The trust seam
 
@@ -278,7 +288,7 @@ No event carries an account id. The three codes join the closed vocabulary in `i
 All database tests run with `-p 1` and use real P-384 points from `authoritytest`. The answers come from `authoritytest.EnrollNew` and the in-process authority, not hand-built JSON.
 
 - **Migration.** Up then down then up. The down refuses under a `pending` and an `active` binding, after taking its lock, and drops an empty table. Each shape CHECK refuses its bad row.
-- **Trigger.** It refuses a key change and a second row under `pending` and `active`, and with `session_replication_role = replica`. Controls: `unenrolled`, `blocked` and `superseded` pass, and a demote earlier in the same transaction passes. The runtime role cannot disable it.
+- **Trigger.** It refuses a key change and a second row under `pending`, `active` and `blocked` (a fenced status, decision 21), and with `session_replication_role = replica`. Controls: `unenrolled` and `superseded` pass, and a demote earlier in the same transaction passes. The runtime role cannot disable it.
 - **Submit.** One test per refusal of § 5.2, each with a control that passes. The same intent twice stores one row. Another intent under the same id is a 409. A CAK read failure stores nothing.
 - **Receipt.** Each check of decision 15 has a mutation test: change one field, and the binding never becomes `active`. One test per row of the § 5.3 table. An `Apply` error rolls back the record, and the row is resent.
 - **Seam.** `VerifyPublished` under a halted read, a new delegation not yet read, a renewal that moved the minimum serial, and two concurrent callers.
@@ -299,10 +309,10 @@ All database tests run with `-p 1` and use real P-384 points from `authoritytest
 
 ## 12. Docs to update
 
-- `CHANGELOG.md`, under `[Prerelease]` / `### Added`: "**Account authority:** an account created while the authority client is configured can enroll its E2EE key with the authority after sign-in. Key reads now report `key_status`, and a key replacement is refused while the key is enrolled."
+- `CHANGELOG.md`, under `[Prerelease]` / `### Added`: "**Account authority:** an account created while the authority client is configured can enroll its E2EE key with the authority after sign-in. Key reads now report `key_status`, and a key replacement is refused while the key is enrolled. To enroll, the client first decrypts a challenge sent to that key, which proves that it holds the private key."
 - `services/control-plane/README.md`: the `authorityclient` entry names `enroll`, the receipt and the sweep. A new entry names `internal/keystatus`.
-- `docs/api/openapi.yaml`: the new `POST /users/me/keys/enrollment` with every status of § 5.2; `key_status` on `/users/{user_id}/public-key` and `/servers/{id}/member-public-keys`; the new 409 on `PUT /users/me/keys`.
-- `docs/api/README.md`: the Users count goes from 23 to 24, and the route list gains the new route. Leave any `[internal]` line byte-for-byte.
+- `docs/api/openapi.yaml`: the new `POST /users/me/keys/enrollment` and `POST /users/me/keys/enrollment/challenge` with every status of § 5.2; `key_status` on `/users/{user_id}/public-key` and `/servers/{id}/member-public-keys`; the new 409 on `PUT /users/me/keys`.
+- `docs/api/README.md`: the Users count goes from 23 to 25, and the route list gains both enrollment routes. Leave any `[internal]` line byte-for-byte.
 - `.claude/rules/domains/migrations.md`: a 000260 section with the guarded down, the `force 260` recovery and the Key Tables entry.
 - `.claude/rules/domains/backend.md`: the lock order of § 6 and the trigger inversion argument.
 - `docs/self-hosting/authority-key-succession.md`: what a renewal does to a pending enrollment (residual 1).
@@ -337,7 +347,7 @@ The maintainer chose this on 2026-12-23, after a security review of the precondi
 
 **The rule.** `enroll_new` needs proof that the caller holds the EK private key:
 
-1. `POST /api/v1/users/me/keys/enrollment/challenge`, behind `AuthRequired` and `RateLimitByUser` at 3 per minute. In one transaction it takes the credential-epoch guard (`credepoch.GuardTx`, users `FOR SHARE`, as the submit does; a stale epoch answers 401), then locks the binding `FOR UPDATE`. The binding must carry a marker and be `unenrolled`, else the same 403 or 409 codes as § 5.2. It draws 32 random bytes from `crypto/rand`, stores `challenge_digest = SHA-384(nonce)` and `challenge_expires_at = NOW() + 5 minutes` (a new challenge replaces the old one), and answers `{"alg": "rsa-oaep-4096-sha256", "ciphertext": <base64>}`. The ciphertext is RSA-OAEP with SHA-256 under the `public_keys` row's key, with the OAEP label `concord-enroll-challenge-v1:` followed by the account id.
+1. `POST /api/v1/users/me/keys/enrollment/challenge`, behind `AuthRequired` and `RateLimitByUser` at 3 per minute. In one transaction it takes the login-family fence (`credepoch.GuardFamilyTx`, users `FOR SHARE`, as the submit does; a revoked or stale session answers 401), then locks the binding `FOR UPDATE`. The binding must carry a marker and be `unenrolled`, else the same 403 or 409 codes as § 5.2. It draws 32 random bytes from `crypto/rand`, stores `challenge_digest = SHA-384(nonce)` and `challenge_expires_at = NOW() + 5 minutes` (a new challenge replaces the old one), and answers `{"alg": "rsa-oaep-4096-sha256", "ciphertext": <base64>}`. The ciphertext is RSA-OAEP with SHA-256 under the `public_keys` row's key, with the OAEP label `concord-enroll-challenge-v1:` followed by the account id.
 2. The submit body gains `challenge_response`, the decrypted 32 bytes in standard base64. The `enroll_new` precondition checks it right after it locks the binding: the digest must be set, unexpired, and equal `SHA-384(response)` in constant time, else 403 `authority_enroll_challenge_failed`. The move to `pending` clears both columns, so a challenge is used once.
 3. The same intent under a stored request id still returns the stored row before the precondition (§ 5.2 step 1). That replay creates nothing new, so it needs no challenge.
 
@@ -347,8 +357,10 @@ The maintainer chose this on 2026-12-23, after a security review of the precondi
 
 **Residuals.** The challenge stops a session-only attacker. It does not stop an attacker who also holds the device's EK private key, who can already decrypt everything sent to the account. The Desktop ceremony (deferred) must implement the decrypt step.
 
-## 16. Decision 26: the registration factor attests the sign-up key
+## 16. Decisions 26-27: the registration factor attests a fresh sign-up and its key
 
 26. **The registration factor attests the key written at sign-up.** An account whose `key_version` is not 1 (replaced or reset before enrolling) is not eligible for `enroll_new`; it waits for the additive enrollment path, as decision 2's unmarked accounts do. Found by the Phase 4 red-team: email-only recovery could otherwise enroll an attacker's key as the account's root.
 
 Both sign-up paths write `public_keys.key_version = 1`, and `ReplaceMyKeys` and `RecoveryResetAccount` raise it. The marker survives both, because `SupersedeTx` leaves an `unenrolled` binding as it is. The challenge route and the `enroll_new` precondition (§ 5.2) therefore each read `key_version` with the key and answer 403 `authority_enroll_not_eligible` when it is not 1.
+
+27. **The registration factor attests a fresh sign-up.** Both enrollment routes refuse an account whose `registered_at` is more than 7 days old (403 `authority_enroll_not_eligible`); it waits for the additive enrollment path, as decision 2's unmarked accounts do. Found by the Phase 8 security review: without a bound, a password stolen months later could enroll an attacker's root first.
