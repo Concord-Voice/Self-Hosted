@@ -17,7 +17,14 @@
 -- A second trigger, on account_key_bindings itself, admits only the status
 -- transitions the application performs, so a writer that may UPDATE status
 -- cannot walk a bound binding out of the bound set, change the key and walk
--- it back.
+-- it back. A pending binding leaves the bound set for 'unenrolled' only once
+-- its authority_outbox row records a final 'refused' or 'rejected' outcome.
+--
+-- What the database guarantees: these triggers stop an application bug or a
+-- single stray writer from changing a bound key. They do not stop a runtime
+-- that forges an outbox outcome (the runtime may write the outbox state):
+-- such a runtime also holds the CAK and can sign for the account, which is
+-- out of scope here.
 --
 -- Apply before the binary: sign-up writes the marker. The inline foreign key
 -- takes SHARE ROW EXCLUSIVE on users, then CREATE TRIGGER takes the same on
@@ -180,13 +187,25 @@ $$;
 --   unenrolled -> pending         the submit
 --   pending    -> active          the receipt or the sweep: verified
 --   pending    -> blocked         a mismatch, a moved key or epoch, a conflict
---   pending    -> unenrolled      the authority refused or rejected the submit
+--   pending    -> unenrolled      the authority refused or rejected the submit:
+--                                 only when the outbox row for (user_id,
+--                                 OLD.request_id, 'enroll_new') holds that
+--                                 final state
 --   pending, active, blocked
 --              -> superseded      the account reset
--- An UPDATE that keeps the status passes (the receipt column, updated_at).
--- Every other change raises, notably active or blocked -> unenrolled and any
--- move out of superseded. Nothing reaches the reserved 'suspended'. The
--- message is fixed and carries no row values.
+-- An UPDATE that keeps the status passes (the receipt column, updated_at),
+-- except that a pending row's receipt never returns from 'unverified' or
+-- 'superseded' to 'none'. Every other change raises, notably active or
+-- blocked -> unenrolled and any move out of superseded. Nothing reaches the
+-- reserved 'suspended'. The message is fixed and carries no row values.
+--
+-- The outbox read takes no lock. The receipt records the outcome
+-- (RecordOutcomeTx) in the same transaction before it demotes the binding, so
+-- it sees its own write, and it already holds the outbox row before the
+-- binding, the order of spec section 6. A locking read here would take the
+-- outbox row after the binding row, against that order, so the read is plain
+-- instead: an outcome another transaction has not committed is not seen, and
+-- the demote is refused, which fails closed.
 CREATE FUNCTION account_key_binding_transition()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -198,12 +217,24 @@ BEGIN
         IF NEW.status = 'unenrolled' THEN
             RETURN NEW;
         END IF;
-    ELSIF NEW.status = OLD.status
-       OR (OLD.status, NEW.status) IN (
+    ELSIF NEW.status = OLD.status THEN
+        IF NOT (OLD.status = 'pending' AND OLD.receipt IN ('unverified', 'superseded')
+                AND NEW.receipt = 'none') THEN
+            RETURN NEW;
+        END IF;
+    ELSIF OLD.status = 'pending' AND NEW.status = 'unenrolled' THEN
+        IF EXISTS (SELECT 1
+                     FROM authority_outbox o
+                    WHERE o.account_id = OLD.user_id
+                      AND o.request_id = OLD.request_id
+                      AND o.op = 'enroll_new'
+                      AND o.state IN ('refused', 'rejected')) THEN
+            RETURN NEW;
+        END IF;
+    ELSIF (OLD.status, NEW.status) IN (
               ('unenrolled', 'pending'),
               ('pending', 'active'),
               ('pending', 'blocked'),
-              ('pending', 'unenrolled'),
               ('pending', 'superseded'),
               ('active', 'superseded'),
               ('blocked', 'superseded')) THEN
