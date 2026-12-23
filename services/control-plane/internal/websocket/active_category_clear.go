@@ -125,6 +125,9 @@ func (c *Client) holdsRichPresence(key richPresenceDeliveryKey) bool {
 	c.bootstrapMu.Lock()
 	defer c.bootstrapMu.Unlock()
 	_, held := c.richPresenceDelivered[key]
+	if _, stale := c.richPresenceStale[key]; stale {
+		held = true
+	}
 	if !c.bootstrapActive {
 		return held
 	}
@@ -157,11 +160,21 @@ func (c *Client) enqueueActiveCategoryClear(
 	if _, ok := c.richPresenceDelivered[key]; !ok {
 		return false, false
 	}
+	// The receipt goes either way. A dropped clear leaves this viewer with
+	// the stale badge it already shows, but its source generation is gone, so
+	// no later clear for this key can belong to state the viewer holds; a kept
+	// receipt would let an unrelated later clear disclose a call the viewer
+	// never saw. A new update records the key again. Until then the badge is
+	// stale, which holdsRichPresence still counts.
+	delete(c.richPresenceDelivered, key)
 	select {
 	case c.Send <- data:
-		delete(c.richPresenceDelivered, key)
 		return true, true
 	default:
+		if c.richPresenceStale == nil {
+			c.richPresenceStale = make(map[richPresenceDeliveryKey]struct{})
+		}
+		c.richPresenceStale[key] = struct{}{}
 		return true, false
 	}
 }
