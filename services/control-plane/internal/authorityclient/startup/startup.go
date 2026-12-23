@@ -48,6 +48,9 @@ const (
 	classSweep           = "enroll_sweep"
 	classReceiptSignal   = "enroll_receipt_signal"
 	classSweepSignal     = "enroll_sweep_signal"
+	// classUnknownSignal logs a receipt or sweep signal outside the closed
+	// set; it emits no event.
+	classUnknownSignal = "authority_enroll_unknown_signal"
 )
 
 // opSweep is the failure hook's op for a sweep whose batch read failed.
@@ -285,20 +288,21 @@ type hooks struct {
 
 	mu      sync.Mutex
 	windows map[string]*logWindow
-	// refSecond and refs count the refusals reported with their request id
-	// in the current second.
+	// refSecond and refs count the events reported with their request id in
+	// the current second: refusals and enrollment signals alike.
 	refSecond time.Time
 	refs      int
 }
 
-// refusalRefsPerSecond is how many refusals a second carry their request id.
-// The security-event writer keeps at most 100 distinct events a second for the
-// whole control plane and keys an event on its EvidenceRef, so a request id
-// makes every refusal distinct: unbounded, a burst of refusals would fill that
-// budget and the writer would drop every other event in the second. Past this
-// many, a refusal is emitted without a request id, and the writer coalesces
-// the rest of the second into one counted event per reason. The row keeps the
-// refusal either way.
+// refusalRefsPerSecond is how many events a second carry their request id,
+// refusals and enrollment signals together. The security-event writer keeps
+// at most 100 distinct events a second for the whole control plane and keys
+// an event on its EvidenceRef, so a request id makes every event distinct:
+// unbounded, a burst would fill that budget and the writer would drop every
+// other event in the second. Past this many, an event is emitted without a
+// request id, and the writer coalesces the rest of the second into one
+// counted event per reason. The row keeps the refusal, and the binding its
+// state, either way.
 const refusalRefsPerSecond = 8
 
 // logWindow is one failure class's current window: when it opened and how
@@ -336,7 +340,13 @@ func (h *hooks) securityEvent(k outbox.Key, s outbox.State) {
 			"failure_class", classUnexpectedState, "state", string(s))
 		return
 	}
-	ref := k.RequestID.String()
+	h.emitWithRef(securityevent.SeverityHigh, securityevent.OutcomeDenied, reason, k.RequestID.String())
+}
+
+// emitWithRef reports an event whose evidence is requestID. The first
+// refusalRefsPerSecond such events of a second carry it; later ones carry no
+// evidence. It carries no account id.
+func (h *hooks) emitWithRef(sev securityevent.Severity, outcome securityevent.Outcome, reason securityevent.ReasonCode, requestID string) {
 	second := h.now().Truncate(time.Second)
 	h.mu.Lock()
 	if !second.Equal(h.refSecond) {
@@ -344,15 +354,15 @@ func (h *hooks) securityEvent(k outbox.Key, s outbox.State) {
 	}
 	h.refs++
 	if h.refs > refusalRefsPerSecond {
-		ref = ""
+		requestID = ""
 	}
 	h.mu.Unlock()
 	h.events.Emit(context.Background(), securityevent.Event{
 		EventType:   securityevent.EventSecurityControl,
-		Outcome:     securityevent.OutcomeDenied,
-		Severity:    securityevent.SeverityHigh,
+		Outcome:     outcome,
+		Severity:    sev,
 		ReasonCode:  reason,
-		EvidenceRef: ref,
+		EvidenceRef: requestID,
 	})
 }
 
@@ -443,18 +453,39 @@ func (h *hooks) pollHooks() authorityclient.PollHooks {
 	}
 }
 
-// receiptSignal logs a signal the enroll_new receipt raised while the
-// worker recorded an answer. The worker may report it when the commit result
-// is unknown. A later change turns it into an event.
+// receiptSignal reports a signal the enroll_new receipt raised while the
+// worker recorded an answer: one line and one event. The worker may report
+// it when the commit result is unknown.
 func (h *hooks) receiptSignal(k outbox.Key, signal string) {
-	h.log.Warn("account authority enrollment receipt signal",
-		"failure_class", classReceiptSignal, "signal", signal, "request_id", k.RequestID.String())
+	h.enrollSignal("account authority enrollment receipt signal", classReceiptSignal, k.RequestID.String(), signal)
 }
 
-// sweepSignal logs a signal the sweep raised once its transaction committed.
+// sweepSignal reports a signal the sweep raised once its transaction
+// committed: one line and one event.
 func (h *hooks) sweepSignal(requestID, signal string) {
-	h.log.Warn("account authority enrollment sweep signal",
-		"failure_class", classSweepSignal, "signal", signal, "request_id", requestID)
+	h.enrollSignal("account authority enrollment sweep signal", classSweepSignal, requestID, signal)
+}
+
+// enrollSignal logs a receipt or sweep signal by class, then emits its event
+// with the request id as evidence, sharing the refusals' budget of request
+// ids. A signal outside the closed set logs its own class and emits nothing.
+// The line comes first, so an emitter that panics still leaves it.
+func (h *hooks) enrollSignal(msg, class, requestID, signal string) {
+	var sev securityevent.Severity
+	var reason securityevent.ReasonCode
+	switch signal {
+	case authorityclient.SignalReceiptRefused:
+		sev, reason = securityevent.SeverityCritical, securityevent.ReasonAuthorityEnrollReceiptRefused
+	case authorityclient.SignalBindingBlocked:
+		sev, reason = securityevent.SeverityMedium, securityevent.ReasonAuthorityKeyBindingBlocked
+	default:
+		// A programming error: the receipt and the sweep raise fixed constants.
+		h.log.Error("account authority enrollment raised an unknown signal",
+			"failure_class", classUnknownSignal, "signal", signal, "request_id", requestID)
+		return
+	}
+	h.log.Warn(msg, "failure_class", class, "signal", signal, "request_id", requestID)
+	h.emitWithRef(sev, securityevent.OutcomeDenied, reason, requestID)
 }
 
 // refused reports a delegation the client refuses for signing. The poll

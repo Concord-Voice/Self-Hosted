@@ -5214,10 +5214,24 @@ func (h *Handler) RecoveryResetAccount(c *gin.Context) {
 	})
 
 	// The account reset replaces the key, so it supersedes a bound binding.
-	if _, err := h.runRecoveryTransaction(
+	result, err := h.runRecoveryTransaction(
 		c, senderID, recoveryUsedKey, errFailedResetAccount, fenceOp, ops, claims, true,
-	); err != nil {
+	)
+	if err != nil {
+		// A rollback or an ambiguous commit: the supersede may not have
+		// landed, so it raises nothing.
 		return
+	}
+	// A nil error is a definite commit, so the binding is superseded. The
+	// evidence is the binding's request id, never the account id.
+	if result.SupersededRequestID != "" {
+		h.emitSecurityEvent(ctx, securityevent.Event{
+			EventType:   securityevent.EventSecurityControl,
+			Outcome:     securityevent.OutcomeSuccess,
+			Severity:    securityevent.SeverityHigh,
+			ReasonCode:  securityevent.ReasonAuthorityKeyBindingSuperseded,
+			EvidenceRef: result.SupersededRequestID,
+		})
 	}
 
 	h.log.Info("Account reset via recovery (data loss acknowledged)", "operation", "forced_security_clear")

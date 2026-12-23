@@ -323,6 +323,119 @@ func TestSecurityEventDropsTheRequestIDPastTheBudgetOfASecond(t *testing.T) {
 	assert.Equal(t, securityevent.ReasonAuthorityRequestConflict, got[len(keys)].ReasonCode)
 }
 
+// TestReceiptSignalsMapToCodes calls each enrollment signal once, from the
+// receipt and from the sweep, and checks the whole line and the one event.
+// The request id is the evidence; the account id is in neither.
+func TestReceiptSignalsMapToCodes(t *testing.T) {
+	key := outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}
+	requestID := key.RequestID.String()
+	for _, tc := range []struct {
+		name   string
+		call   func(*hooks)
+		msg    string
+		class  string
+		signal string
+		sev    securityevent.Severity
+		reason securityevent.ReasonCode
+	}{
+		{"receipt refused", func(h *hooks) { h.receiptSignal(key, authorityclient.SignalReceiptRefused) },
+			"account authority enrollment receipt signal", classReceiptSignal, "receipt_refused",
+			securityevent.SeverityCritical, securityevent.ReasonAuthorityEnrollReceiptRefused},
+		{"receipt blocked", func(h *hooks) { h.receiptSignal(key, authorityclient.SignalBindingBlocked) },
+			"account authority enrollment receipt signal", classReceiptSignal, "binding_blocked",
+			securityevent.SeverityMedium, securityevent.ReasonAuthorityKeyBindingBlocked},
+		{"sweep refused", func(h *hooks) { h.sweepSignal(requestID, authorityclient.SignalReceiptRefused) },
+			"account authority enrollment sweep signal", classSweepSignal, "receipt_refused",
+			securityevent.SeverityCritical, securityevent.ReasonAuthorityEnrollReceiptRefused},
+		{"sweep blocked", func(h *hooks) { h.sweepSignal(requestID, authorityclient.SignalBindingBlocked) },
+			"account authority enrollment sweep signal", classSweepSignal, "binding_blocked",
+			securityevent.SeverityMedium, securityevent.ReasonAuthorityKeyBindingBlocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := &recorder{}
+			log, sink := newLog()
+			// Mutation: emit the refused code at SeverityHigh, or without the
+			// request id.
+			tc.call(newHooks(events, log, time.Now))
+			assert.Equal(t, []securityevent.Event{{
+				EventType: securityevent.EventSecurityControl, Outcome: securityevent.OutcomeDenied,
+				Severity: tc.sev, ReasonCode: tc.reason, EvidenceRef: requestID,
+			}}, events.all())
+			lines := sink.lines(t)
+			require.Len(t, lines, 1)
+			assert.Equal(t, map[string]any{"level": "WARN", "msg": tc.msg, "failure_class": tc.class,
+				"signal": tc.signal, "request_id": requestID}, lineFields(lines[0]))
+			assert.NotContains(t, sink.text(), key.AccountID.String())
+		})
+	}
+}
+
+// TestReceiptSignalsShareTheRefLimit reports 8 refusals and then 4 enrollment
+// signals in one second. The signals share the refusals' budget of request
+// ids, so the ninth event and every later one carry none; a new second
+// restores it.
+func TestReceiptSignalsShareTheRefLimit(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	now := t0
+	events := &recorder{}
+	log, _ := newLog()
+	h := newHooks(events, log, func() time.Time { return now })
+	for i := range refusalRefsPerSecond {
+		now = t0.Add(time.Duration(i) * time.Millisecond)
+		h.securityEvent(outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}, outbox.StateRejected)
+	}
+	h.receiptSignal(outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}, authorityclient.SignalReceiptRefused)
+	h.receiptSignal(outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}, authorityclient.SignalBindingBlocked)
+	h.sweepSignal(uuid.NewString(), authorityclient.SignalReceiptRefused)
+	h.sweepSignal(uuid.NewString(), authorityclient.SignalBindingBlocked)
+	now = t0.Add(time.Second)
+	next := outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}
+	h.receiptSignal(next, authorityclient.SignalBindingBlocked)
+
+	got := events.all()
+	require.Len(t, got, refusalRefsPerSecond+5, "every refusal and signal is still reported")
+	for i, e := range got[:refusalRefsPerSecond] {
+		assert.NotEmpty(t, e.EvidenceRef, "refusal %d of its second", i+1)
+	}
+	for i, e := range got[refusalRefsPerSecond : refusalRefsPerSecond+4] {
+		// Mutation: count the signals apart from the refusals.
+		assert.Empty(t, e.EvidenceRef, "event %d of its second", refusalRefsPerSecond+i+1)
+		assert.NotEmpty(t, e.ReasonCode)
+	}
+	assert.Equal(t, next.RequestID.String(), got[len(got)-1].EvidenceRef, "a new second restores the request id")
+}
+
+// TestUnknownSignalEmitsNothing: a signal outside the closed set logs its
+// class and emits no event, from the receipt or the sweep.
+func TestUnknownSignalEmitsNothing(t *testing.T) {
+	key := outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}
+	for _, tc := range []struct {
+		name string
+		call func(h *hooks, signal string)
+	}{
+		{"receipt", func(h *hooks, signal string) { h.receiptSignal(key, signal) }},
+		{"sweep", func(h *hooks, signal string) { h.sweepSignal(key.RequestID.String(), signal) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := &recorder{}
+			log, sink := newLog()
+			h := newHooks(events, log, time.Now)
+			// Mutation: map an unknown signal to the blocked code.
+			tc.call(h, "binding_unknown")
+			assert.Empty(t, events.all())
+			lines := sink.lines(t)
+			require.Len(t, lines, 1)
+			assert.Equal(t, "ERROR", lines[0]["level"])
+			assert.Equal(t, "authority_enroll_unknown_signal", lines[0]["failure_class"])
+			assert.Equal(t, key.RequestID.String(), lines[0]["request_id"])
+			assert.NotContains(t, sink.text(), key.AccountID.String())
+
+			tc.call(h, authorityclient.SignalBindingBlocked)
+			assert.Len(t, events.all(), 1, "control: a known signal emits")
+		})
+	}
+}
+
 // TestARefusalBurstLeavesTheWritersBudgetToOtherEvents drives the hook into
 // the real writer, whose budget of distinct events is per wall-clock second,
 // so it retries until the burst fits in one second.

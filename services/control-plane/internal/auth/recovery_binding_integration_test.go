@@ -8,8 +8,10 @@ package auth_test
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"net/http"
+	"sync"
 	"testing"
 
 	"github.com/google/uuid"
@@ -17,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
@@ -191,6 +194,116 @@ func TestRecoveryResetAccountRollsBackTheSupersede(t *testing.T) {
 	assert.Equal(t, string(keystatus.Active), got.status, "a rolled-back reset leaves the binding bound")
 	assert.Equal(t, requestID, got.requestID.String)
 	assert.Equal(t, before, rbReadKey(t, ts.DB, user.ID))
+}
+
+// rbEvents records the router's security events.
+type rbEvents struct {
+	mu     sync.Mutex
+	events []securityevent.Event
+}
+
+func (r *rbEvents) Emit(_ context.Context, e securityevent.Event) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, e)
+}
+
+func (r *rbEvents) all() []securityevent.Event {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]securityevent.Event(nil), r.events...)
+}
+
+func (r *rbEvents) withReason(reason securityevent.ReasonCode) []securityevent.Event {
+	var out []securityevent.Event
+	for _, e := range r.all() {
+		if e.ReasonCode == reason {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// rbSetupEvents is setupTS with the router's security events recorded.
+func rbSetupEvents(t *testing.T) (*testhelpers.TestServer, *rbEvents) {
+	t.Helper()
+	events := &rbEvents{}
+	ts := testhelpers.SetupTestServerWithSecurityEvents(t, events)
+	_, err := ts.DB.Exec(`DELETE FROM pending_registrations`)
+	require.NoError(t, err)
+	return ts, events
+}
+
+// rbSuperseded is the one event a definite reset of a bound binding raises.
+func rbSuperseded(requestID string) []securityevent.Event {
+	return []securityevent.Event{{
+		EventType: securityevent.EventSecurityControl, Outcome: securityevent.OutcomeSuccess,
+		Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonAuthorityKeyBindingSuperseded,
+		EvidenceRef: requestID,
+	}}
+}
+
+func TestRecoveryResetAccountRaisesSupersededAfterCommit(t *testing.T) {
+	for _, status := range rbBoundStatuses {
+		t.Run(string(status), func(t *testing.T) {
+			ts, events := rbSetupEvents(t)
+			user := ts.CreateTestUser(t, "rbraise_"+string(status))
+			requestID := rbBind(t, user.ID, status)
+
+			code, body := rbResetAccount(t, ts, user)
+			require.Equal(t, http.StatusOK, code, body)
+
+			// Mutation: drop the event, or give it the account id as evidence.
+			assert.Equal(t, rbSuperseded(requestID), events.withReason(securityevent.ReasonAuthorityKeyBindingSuperseded))
+			for _, e := range events.all() {
+				assert.NotEqual(t, user.ID, e.EvidenceRef, "no event carries the account id")
+			}
+		})
+	}
+}
+
+func TestRecoveryResetAccountRaisesNothingWhenNotBound(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status keystatus.Status // "" writes no binding row
+	}{
+		{"unenrolled", keystatus.Unenrolled},
+		{"no row", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, events := rbSetupEvents(t)
+			user := ts.CreateTestUser(t, "rbquiet_"+string(tc.status))
+			if tc.status != "" {
+				rbBind(t, user.ID, tc.status)
+			}
+
+			code, body := rbResetAccount(t, ts, user)
+			require.Equal(t, http.StatusOK, code, body)
+
+			assert.Empty(t, events.withReason(securityevent.ReasonAuthorityKeyBindingSuperseded))
+			assert.Len(t, events.withReason(securityevent.ReasonRecoveryReset), 1, "control: the recorder sees the route's events")
+		})
+	}
+}
+
+func TestRecoveryResetAccountRaisesNothingOnRollback(t *testing.T) {
+	ts, events := rbSetupEvents(t)
+	user := ts.CreateTestUser(t, "rbquietrollback")
+	requestID := rbBind(t, user.ID, keystatus.Active)
+	rbRefuseDMKeyDeletes(t)
+
+	code, body := rbResetAccount(t, ts, user)
+	require.NotEqual(t, http.StatusOK, code, body)
+	// Mutation: raise the event once SupersedeTx returns, before the commit.
+	assert.Empty(t, events.withReason(securityevent.ReasonAuthorityKeyBindingSuperseded), "a rolled-back reset raises nothing")
+	assert.Equal(t, string(keystatus.Active), rbReadBinding(t, user.ID).status)
+
+	// Control: the same binding, reset once the op succeeds, raises the event.
+	_, err := testhelpers.AdminDB(t).Exec(`DROP TRIGGER auth_rb_test_refuse ON dm_channel_keys`)
+	require.NoError(t, err)
+	code, body = rbResetAccount(t, ts, user)
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, rbSuperseded(requestID), events.withReason(securityevent.ReasonAuthorityKeyBindingSuperseded))
 }
 
 // The receipt's check depends on the password reset moving the credential

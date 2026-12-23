@@ -26,6 +26,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -130,11 +131,20 @@ func setupTestServer(t *testing.T, routerDB *sql.DB, phoneProvider phoneverify.P
 	return setupTestServerWithSMTP(t, routerDB, phoneProvider, "", 0, nil, authorityDeps{})
 }
 
-// authorityDeps are the router's two account-authority dependencies; the
-// zero value is an unset client.
+// authorityDeps are the router's two account-authority dependencies and the
+// emitter its security events go to; the zero value is an unset client whose
+// events are discarded.
 type authorityDeps struct {
 	enroller   users.AuthorityEnroller
 	configured bool
+	events     securityevent.Emitter
+}
+
+// SetupTestServerWithSecurityEvents is SetupTestServer with the router's
+// security events sent to events, so a test can assert what a route raises.
+func SetupTestServerWithSecurityEvents(t *testing.T, events securityevent.Emitter) *TestServer {
+	t.Helper()
+	return setupTestServerWithSMTP(t, nil, nil, "", 0, nil, authorityDeps{events: events})
 }
 
 // SetupTestServerWithAuthority is SetupTestServer with the router's
@@ -250,6 +260,7 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 			DisableAdministratorOverrideCleanup: true,
 			AuthorityEnroller:                   authority.enroller,
 			AuthorityConfigured:                 authority.configured,
+			SecurityEvents:                      authority.events,
 		},
 	)
 	if err != nil {

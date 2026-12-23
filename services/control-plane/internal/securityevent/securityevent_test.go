@@ -110,6 +110,46 @@ func TestWriterAcceptsAuthorityTrustReasons(t *testing.T) {
 	})
 }
 
+// TestWriterAcceptsAuthorityEnrollReasons pins the three codes key
+// enrollment reports into the closed schema, each at its severity and
+// outcome with a request id as its evidence. The control case proves the
+// fixture would count a refusal.
+func TestWriterAcceptsAuthorityEnrollReasons(t *testing.T) {
+	const requestID = "6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f"
+	for _, tc := range []struct {
+		reason   ReasonCode
+		wire     string
+		outcome  Outcome
+		severity Severity
+	}{
+		{ReasonAuthorityEnrollReceiptRefused, "authority_enroll_receipt_refused", OutcomeDenied, SeverityCritical},
+		{ReasonAuthorityKeyBindingBlocked, "authority_key_binding_blocked", OutcomeDenied, SeverityMedium},
+		{ReasonAuthorityKeyBindingSuperseded, "authority_key_binding_superseded", OutcomeSuccess, SeverityHigh},
+	} {
+		t.Run(tc.wire, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			clock := newFakeClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
+			w := newWriter(path, ServiceControlPlane, nil, clock.Now, newUUIDv4)
+			// Mutation: leave the code out of the reasons set.
+			w.Emit(context.Background(), Event{EventType: EventSecurityControl, Outcome: tc.outcome, Severity: tc.severity, ReasonCode: tc.reason, EvidenceRef: requestID})
+			clock.Advance(time.Second)
+			require.NoError(t, w.Close())
+			require.Zero(t, w.Health().ValidationFailures)
+			line := readOneJSONLine(t, path)
+			require.Equal(t, tc.wire, line["reason_code"])
+			require.Equal(t, string(EventSecurityControl), line["event_type"])
+			require.Equal(t, string(tc.outcome), line["outcome"])
+			require.Equal(t, string(tc.severity), line["severity"])
+			require.Equal(t, requestID, line["evidence_ref"])
+		})
+	}
+	t.Run("control: an unknown code is refused", func(t *testing.T) {
+		w := newWriter(filepath.Join(t.TempDir(), "events.jsonl"), ServiceControlPlane, nil, time.Now, newUUIDv4)
+		w.Emit(context.Background(), Event{EventType: EventSecurityControl, Outcome: OutcomeDenied, Severity: SeverityCritical, ReasonCode: "authority_enroll_unknown", EvidenceRef: requestID})
+		require.Equal(t, uint64(1), w.Health().ValidationFailures)
+	})
+}
+
 func TestWriterRejectsUnknownEnumAndEvidence(t *testing.T) {
 	w := newWriter(filepath.Join(t.TempDir(), "events.jsonl"), ServiceControlPlane, nil, time.Now, newUUIDv4)
 	w.Emit(context.Background(), Event{EventType: EventType("unknown")})
