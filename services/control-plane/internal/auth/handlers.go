@@ -30,6 +30,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/managedredis"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
@@ -4666,6 +4667,10 @@ type recoveryPresenceResult struct {
 	// Owners locate the families the epoch rotation made terminal; they are
 	// uncommitted references until the completion proves the commit.
 	Owners []loginfamily.DeliveryOwner
+	// SupersededRequestID is the request id of the key binding the account
+	// reset superseded, "" when it superseded none. Like Owners it is
+	// uncommitted until the transaction returns nil.
+	SupersededRequestID string
 }
 
 type recoveryWork func(context.Context, *sql.Tx) (recoveryPresenceResult, error)
@@ -4707,7 +4712,11 @@ func recoveryPresenceOverrideResetOps(userID string) []recoveryTxOp {
 	}
 }
 
-func (h *Handler) recoveryWork(senderID uuid.UUID, fenceOp *credepoch.Op, ops []recoveryTxOp, claims *RecoveryClaims) recoveryWork {
+// recoveryWork builds the recovery transaction's body. supersede is set by the
+// account reset, which replaces the key: a bound key binding then moves to
+// superseded before the ops list writes public_keys, so the fence trigger lets
+// that write through.
+func (h *Handler) recoveryWork(senderID uuid.UUID, fenceOp *credepoch.Op, ops []recoveryTxOp, claims *RecoveryClaims, supersede bool) recoveryWork {
 	return func(ctx context.Context, tx *sql.Tx) (recoveryPresenceResult, error) {
 		if h.mfaChecker == nil {
 			return recoveryPresenceResult{}, ErrRecoveryPolicyUnavailable
@@ -4734,15 +4743,28 @@ func (h *Handler) recoveryWork(senderID uuid.UUID, fenceOp *credepoch.Op, ops []
 		if err != nil {
 			return recoveryPresenceResult{}, err
 		}
+		// Lock order (spec § 6): users and the chain above, then the binding
+		// FOR UPDATE, then user_keys and public_keys in the ops list.
+		var supersededRequestID string
+		if supersede {
+			requestID, superseded, err := keystatus.SupersedeTx(ctx, tx, senderID.String())
+			if err != nil {
+				return recoveryPresenceResult{}, err
+			}
+			if superseded {
+				supersededRequestID = requestID
+			}
+		}
 		for _, op := range ops {
 			if _, err := tx.ExecContext(ctx, op.query, op.args...); err != nil {
 				return recoveryPresenceResult{}, fmt.Errorf("recovery statement %s: %w", op.desc, err)
 			}
 		}
 		return recoveryPresenceResult{
-			Operation: forcedClear.Operation,
-			Plan:      forcedClear.Plan,
-			Owners:    revoked.Owners,
+			Operation:           forcedClear.Operation,
+			Plan:                forcedClear.Plan,
+			Owners:              revoked.Owners,
+			SupersededRequestID: supersededRequestID,
 		}, nil
 	}
 }
@@ -4867,6 +4889,8 @@ func classifyRecoveryFenceCompletion(ctx context.Context, fenceOp *credepoch.Op,
 	fenceOp.ReconcileCommittedEviction(ctx)
 }
 
+// executeRecoveryTransaction runs a recovery transaction that keeps the key,
+// so it supersedes no binding (the password reset).
 func (h *Handler) executeRecoveryTransaction(
 	c *gin.Context,
 	senderID uuid.UUID,
@@ -4875,20 +4899,38 @@ func (h *Handler) executeRecoveryTransaction(
 	ops []recoveryTxOp,
 	claims *RecoveryClaims,
 ) error {
+	_, err := h.runRecoveryTransaction(c, senderID, recoveryUsedKey, errMsg, fenceOp, ops, claims, false)
+	return err
+}
+
+// runRecoveryTransaction runs the recovery transaction; supersede is
+// recoveryWork's. A nil error is a definite commit, and only then is the
+// returned result meaningful.
+func (h *Handler) runRecoveryTransaction(
+	c *gin.Context,
+	senderID uuid.UUID,
+	recoveryUsedKey, errMsg string,
+	fenceOp *credepoch.Op,
+	ops []recoveryTxOp,
+	claims *RecoveryClaims,
+	supersede bool,
+) (recoveryPresenceResult, error) {
 	if h.presenceHistory == nil {
 		h.redis.Del(c.Request.Context(), recoveryUsedKey)
 		if fenceOp != nil {
 			fenceOp.Rollback(c.Request.Context())
 		}
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsg})
-		return errors.New("recovery presence history unavailable")
+		return recoveryPresenceResult{}, errors.New("recovery presence history unavailable")
 	}
 	workStarted := false
+	var result recoveryPresenceResult
 	err := h.presenceHistory.WithReadySenderMode(
 		c.Request.Context(), senderID, presencehistory.ForcedSecurityClear, func() error {
 			workStarted = true
-			_, workErr := h.execRecoveryTx(
-				c.Request.Context(), c, recoveryUsedKey, errMsg, fenceOp, h.recoveryWork(senderID, fenceOp, ops, claims),
+			var workErr error
+			result, workErr = h.execRecoveryTx(
+				c.Request.Context(), c, recoveryUsedKey, errMsg, fenceOp, h.recoveryWork(senderID, fenceOp, ops, claims, supersede),
 			)
 			return workErr
 		})
@@ -4899,7 +4941,10 @@ func (h *Handler) executeRecoveryTransaction(
 		}
 		h.respondRecoveryReadinessFailure(c, errMsg, err)
 	}
-	return err
+	if err != nil {
+		return recoveryPresenceResult{}, err
+	}
+	return result, nil
 }
 
 func (h *Handler) respondRecoveryReadinessFailure(c *gin.Context, errMsg string, err error) {
@@ -5168,8 +5213,9 @@ func (h *Handler) RecoveryResetAccount(c *gin.Context) {
 		[]interface{}{claims.UserID}, "Failed to revoke refresh tokens",
 	})
 
-	if err := h.executeRecoveryTransaction(
-		c, senderID, recoveryUsedKey, errFailedResetAccount, fenceOp, ops, claims,
+	// The account reset replaces the key, so it supersedes a bound binding.
+	if _, err := h.runRecoveryTransaction(
+		c, senderID, recoveryUsedKey, errFailedResetAccount, fenceOp, ops, claims, true,
 	); err != nil {
 		return
 	}
