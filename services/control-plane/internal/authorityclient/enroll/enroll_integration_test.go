@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -33,6 +34,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/authorityinproc"
 )
 
 // newSubmitFixture has no authority behind the node: the route backend's
@@ -426,9 +428,16 @@ var _ startup.Enrollment = (*Enroller)(nil)
 // started client's poll adopted the delegation. The client stops at cleanup.
 func (f *fixture) startEnroller(t *testing.T) *Enroller {
 	t.Helper()
+	return f.startEnrollerEmitting(t, securityevent.Discard)
+}
+
+// startEnrollerEmitting is startEnroller with the started client's security
+// events sent to events.
+func (f *fixture) startEnrollerEmitting(t *testing.T, events securityevent.Emitter) *Enroller {
+	t.Helper()
 	var e *Enroller
 	ctx, cancel := context.WithCancel(t.Context())
-	running, wait, err := startup.Start(ctx, f.c.cfg, f.db, securityevent.Discard, f.rt.log,
+	running, wait, err := startup.Start(ctx, f.c.cfg, f.db, events, f.rt.log,
 		func(r *startup.Running) (startup.Enrollment, error) {
 			var err error
 			e, err = New(r, f.db)
@@ -454,6 +463,120 @@ func TestEnrollAnswers200Active(t *testing.T) {
 	b := bindingOf(t, f.db, a.user)
 	assert.Equal(t, string(keystatus.Active), b.status)
 	assert.Equal(t, "verified", b.receipt)
+}
+
+// recorder keeps every security event the started client emits.
+type recorder struct {
+	mu     sync.Mutex
+	events []securityevent.Event
+}
+
+func (r *recorder) Emit(_ context.Context, e securityevent.Event) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, e)
+}
+
+// of is the recorded events with reason.
+func (r *recorder) of(reason securityevent.ReasonCode) []securityevent.Event {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var got []securityevent.Event
+	for _, e := range r.events {
+		if e.ReasonCode == reason {
+			got = append(got, e)
+		}
+	}
+	return got
+}
+
+// requireOneEvent asserts the started client emitted exactly one event with
+// reason: a denied security_control of severity sev whose evidence is
+// requestID, naming no account.
+func requireOneEvent(t *testing.T, rec *recorder, reason securityevent.ReasonCode, sev securityevent.Severity,
+	requestID, user string) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(rec.of(reason)) > 0 }, 10*time.Second, 10*time.Millisecond,
+		"no %s event", reason)
+	got := rec.of(reason)
+	require.Len(t, got, 1)
+	assert.Equal(t, securityevent.Event{EventType: securityevent.EventSecurityControl, Outcome: securityevent.OutcomeDenied,
+		Severity: sev, ReasonCode: reason, EvidenceRef: requestID}, got[0])
+	assert.NotContains(t, fmt.Sprintf("%+v", got[0]), user, "the event names no account")
+}
+
+// newTappedFixture is newFixture whose node passes each answer of the
+// in-process authority through tap and sends what tap returns.
+func newTappedFixture(t *testing.T, tap func(answer []byte) []byte) *fixture {
+	t.Helper()
+	linuxOnly(t)
+	db, admin := enrollDB(t)
+	a := authorityinproc.Start(t, withoutEnrollExisting)
+	submit := a.Routes()["POST /v1/transactions"]
+	return finish(t, db, admin, a.Realm, a, map[string]http.HandlerFunc{
+		"POST /v1/transactions": func(w http.ResponseWriter, r *http.Request) {
+			rec := httptest.NewRecorder()
+			submit(rec, r)
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(tap(rec.Body.Bytes()))
+		},
+	})
+}
+
+// Wired through startup.Start, a committed answer whose result signature
+// changed on the way is refused, and the started client's receipt hook
+// raises one critical event naming the request.
+func TestEnrollRefusedReceiptEmitsOneEvent(t *testing.T) {
+	f := newTappedFixture(t, func(answer []byte) []byte {
+		c, err := ac.CheckCommitted(answer)
+		if err != nil {
+			return answer
+		}
+		c.ResultSig = slices.Clone(c.ResultSig)
+		c.ResultSig[len(c.ResultSig)-1] ^= 0x01
+		return c.Encode()
+	})
+	rec := &recorder{}
+	e := f.startEnrollerEmitting(t, rec)
+	a := f.newAccount(t, "")
+	status, body := e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, string(keystatus.Blocked), body["key_status"])
+	requireBlocked(t, f.db, a.user, "receipt_mismatch", "refused")
+	requireOneEvent(t, rec, securityevent.ReasonAuthorityEnrollReceiptRefused, securityevent.SeverityCritical,
+		a.requestID(), a.user)
+	assert.Empty(t, rec.of(securityevent.ReasonAuthorityKeyBindingBlocked))
+}
+
+// Wired through startup.Start, the credential epoch moves after the
+// authority committed and before the receipt, as a password change would, so
+// the receipt blocks the binding credential_moved and the started client's
+// receipt hook raises one event naming the request. The move is a direct
+// write, not the password route: that route takes about 2 s under -race,
+// all of it inside the submit's 5 s delivery bound.
+func TestEnrollBlockedReceiptEmitsOneEvent(t *testing.T) {
+	var (
+		once sync.Once
+		move func() // set before the submit
+	)
+	f := newTappedFixture(t, func(answer []byte) []byte { once.Do(move); return answer })
+	rec := &recorder{}
+	e := f.startEnrollerEmitting(t, rec)
+	a := f.newAccount(t, "")
+	// moveEpoch's statement: the node's goroutine runs it, so it may not call
+	// require.
+	var moveErr error
+	move = func() {
+		_, moveErr = f.admin.Exec(`UPDATE users SET credential_epoch = $2 WHERE id = $1`, a.user, uuid.NewString())
+	}
+	status, body := e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+	require.NoError(t, moveErr, "the epoch moved between the submit and the receipt")
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, string(keystatus.Blocked), body["key_status"])
+	requireBlocked(t, f.db, a.user, "credential_moved", "verified")
+	requireOneEvent(t, rec, securityevent.ReasonAuthorityKeyBindingBlocked, securityevent.SeverityMedium,
+		a.requestID(), a.user)
+	assert.Empty(t, rec.of(securityevent.ReasonAuthorityEnrollReceiptRefused))
 }
 
 // The route signs enroll_new only: an intent for another op is a 400 before
