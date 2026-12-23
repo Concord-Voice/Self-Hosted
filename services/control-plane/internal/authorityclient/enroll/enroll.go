@@ -224,8 +224,10 @@ const (
 	// account id.
 	challengeLabelPrefix = "concord-enroll-challenge-v1:"
 	// challengeLockSQL locks the binding after the users row, as the
-	// enroll_new precondition does.
-	challengeLockSQL = `SELECT status, registered_at IS NOT NULL FROM account_key_bindings
+	// enroll_new precondition does, and reads whether the sign-up is inside
+	// txsign.SignUpWindow ($2) under the lock.
+	challengeLockSQL = `SELECT status, registered_at IS NOT NULL,
+		COALESCE(registered_at > NOW() - $2::interval, FALSE) FROM account_key_bindings
 		WHERE user_id = $1 FOR UPDATE`
 	// challengeKeySQL reads the key the challenge is encrypted to and its
 	// version. It takes no lock: the submit compares its EK binding with this
@@ -340,15 +342,17 @@ func (e *Enroller) challenge(ctx context.Context, userID, tokenEpoch string) (ct
 
 // lockEnrollable locks account's binding FOR UPDATE and refuses, with the
 // enroll_new precondition's errors, an account that precondition refuses
-// before the challenge check: no row or no marker, pending, or past
-// unenrolled. The sign tree exports only its entry points, so the read is
-// repeated here; TestChallengeRefusesIneligible pins that both agree.
+// before the challenge check: no row or no marker, pending, past unenrolled,
+// or unenrolled with its sign-up outside txsign.SignUpWindow. The sign tree
+// exports only its entry points, so the read is repeated here;
+// TestChallengeRefusesIneligible and TestStaleSignUpIsNotEligible pin that
+// both agree.
 func lockEnrollable(ctx context.Context, tx *sql.Tx, account uuid.UUID) error {
 	var (
-		status     keystatus.Status
-		registered bool
+		status            keystatus.Status
+		registered, fresh bool
 	)
-	switch err := tx.QueryRowContext(ctx, challengeLockSQL, account).Scan(&status, &registered); {
+	switch err := tx.QueryRowContext(ctx, challengeLockSQL, account, txsign.SignUpWindow).Scan(&status, &registered, &fresh); {
 	case errors.Is(err, sql.ErrNoRows):
 		return txsign.ErrEnrollNotEligible
 	case err != nil:
@@ -358,6 +362,9 @@ func lockEnrollable(ctx context.Context, tx *sql.Tx, account uuid.UUID) error {
 	}
 	switch status {
 	case keystatus.Unenrolled:
+		if !fresh {
+			return txsign.ErrEnrollNotEligible
+		}
 		return nil
 	case keystatus.Pending:
 		return txsign.ErrEnrollPending

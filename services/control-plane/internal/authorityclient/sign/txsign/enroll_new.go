@@ -48,11 +48,20 @@ const ChallengeLen = 32
 // moved before it enrolled is not eligible (decision 26).
 const SignUpKeyVersion = 1
 
+// SignUpWindow is how long after sign-up an account may claim the
+// registration factor, as a SQL interval (decision 27): the factor is a fresh
+// sign-up, so an unenrolled binding whose registered_at is this long ago or
+// longer is not eligible. Both routes compare it in SQL under the binding's
+// lock.
+const SignUpWindow = "7 days"
+
 const (
 	// enrollLockSQL locks the binding after the users row (GuardTx) and the
 	// outbox key (ClaimForWriteTx), the order of the design's § 6. It reads
-	// the EK challenge with it; an expiry of NULL reads as not unexpired.
-	enrollLockSQL = `SELECT status, registered_at IS NOT NULL, challenge_digest,
+	// whether the sign-up is inside SignUpWindow ($2) and the EK challenge
+	// with it; an expiry of NULL reads as not unexpired.
+	enrollLockSQL = `SELECT status, registered_at IS NOT NULL,
+		COALESCE(registered_at > NOW() - $2::interval, FALSE), challenge_digest,
 		COALESCE(challenge_expires_at > NOW(), FALSE)
 		FROM account_key_bindings WHERE user_id = $1 FOR UPDATE`
 	enrollKeySQL = `SELECT public_key, key_version FROM public_keys WHERE user_id = $1 FOR SHARE`
@@ -176,15 +185,17 @@ type enrollLock struct {
 }
 
 // lockEnrollable locks userID's binding FOR UPDATE and refuses one that has
-// no row or no marker (ErrEnrollNotEligible), is pending (ErrEnrollPending)
-// or is past unenrolled (ErrAlreadyEnrolled).
+// no row or no marker (ErrEnrollNotEligible), is pending (ErrEnrollPending),
+// is past unenrolled (ErrAlreadyEnrolled), or is unenrolled with its sign-up
+// outside SignUpWindow (ErrEnrollNotEligible).
 func lockEnrollable(ctx context.Context, tx *sql.Tx, userID string) (enrollLock, error) {
 	var (
-		lock       enrollLock
-		status     keystatus.Status
-		registered bool
+		lock              enrollLock
+		status            keystatus.Status
+		registered, fresh bool
 	)
-	err := tx.QueryRowContext(ctx, enrollLockSQL, userID).Scan(&status, &registered, &lock.challengeDigest, &lock.unexpired)
+	err := tx.QueryRowContext(ctx, enrollLockSQL, userID, SignUpWindow).Scan(&status, &registered, &fresh,
+		&lock.challengeDigest, &lock.unexpired)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return enrollLock{}, ErrEnrollNotEligible
@@ -195,6 +206,9 @@ func lockEnrollable(ctx context.Context, tx *sql.Tx, userID string) (enrollLock,
 	}
 	switch status {
 	case keystatus.Unenrolled:
+		if !fresh {
+			return enrollLock{}, ErrEnrollNotEligible
+		}
 		return lock, nil
 	case keystatus.Pending:
 		return enrollLock{}, ErrEnrollPending

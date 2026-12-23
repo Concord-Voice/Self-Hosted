@@ -533,6 +533,44 @@ func TestChallengeRefusesIneligible(t *testing.T) {
 	})
 }
 
+// Decision 27: the registration factor is a fresh sign-up. An account
+// registered 8 days ago is refused the not-eligible answer on both routes and
+// nothing is stored; one registered 6 days ago still draws a challenge and
+// enrolls. The runtime cannot write registered_at, so the owner moves it.
+func TestStaleSignUpIsNotEligible(t *testing.T) {
+	f := newSubmitFixture(t)
+	registered := func(t *testing.T, a *account, ago string) {
+		t.Helper()
+		_, err := f.admin.ExecContext(t.Context(), `UPDATE account_key_bindings
+			SET registered_at = NOW() - $2::interval WHERE user_id = $1`, a.user, ago)
+		require.NoError(t, err)
+	}
+	t.Run("8 days", func(t *testing.T) {
+		a := f.newAccount(t, "")
+		registered(t, a, "8 days")
+		before := challengeDigestOf(t, f.db, a.user)
+		status, body := f.e.Challenge(f.as(t, a.user), a.user, "")
+		assert.Equal(t, http.StatusForbidden, status, body)
+		assert.Equal(t, codeNotEligible, body["code"])
+		assert.Equal(t, before, challengeDigestOf(t, f.db, a.user), "no challenge was stored")
+
+		status, body = f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
+		assert.Equal(t, http.StatusForbidden, status, body)
+		assert.Equal(t, codeNotEligible, body["code"])
+		requireNothingStored(t, f.db, a.user)
+	})
+	t.Run("6 days", func(t *testing.T) {
+		a := f.newAccount(t, "")
+		registered(t, a, "6 days")
+		status, body := f.e.Challenge(f.as(t, a.user), a.user, "")
+		assert.Equal(t, http.StatusOK, status, body)
+
+		// The challenge replaced the fixture's; store one whose nonce the test holds.
+		status, body = f.e.Enroll(f.as(t, a.user), a.user, "", bodyWith(t, clientHalf(a.built), f.setChallenge(t, a.user)))
+		assert.Equal(t, http.StatusAccepted, status, body)
+	})
+}
+
 // The challenge writes the binding, so it takes the credential-epoch guard
 // the submit takes: a token minted under an older epoch is refused 401 and
 // the stored challenge is left as it was.
