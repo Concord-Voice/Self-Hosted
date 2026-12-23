@@ -379,6 +379,7 @@ type RouterDependencies struct {
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
 	Store                media.ObjectStore
+	PilotStore           updates.PilotObjectStore
 	OpsMetricsReader     opsmetrics.Reader
 	PresenceHistory      *presencehistory.Service
 	SecurityEvents       securityevent.Emitter
@@ -1437,6 +1438,7 @@ func NewRouter(
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
 		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler) == "")
 	updatesHandler := updates.NewHandler(cfg, log)
+	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
 		db, redis, log, usersHandler, hub,
 		erasureStepUpWiring{mfaVerifier: mfaHandler, emailSender: emailSvc},
@@ -1783,9 +1785,21 @@ func NewRouter(
 		)
 
 		// Desktop update assets (public — electron-updater needs this pre-auth)
-		v1.GET("/updates/*filename",
+		v1.GET("/updates/:filename",
 			middleware.RateLimitByIP(redis, 30, 1*time.Minute),
 			updatesHandler.ServeUpdateAsset,
+		)
+
+		// Private Pilot update channel (SaaS-only, TierPremium, single-use ticket).
+		// Enforces AuthRequired, RequireVerifiedEmail, RequireSessionHeaderMatchesToken,
+		// and RequireAttestation, while staying outside RequireClientVersion so
+		// attested Pilot clients can still self-update.
+		v1.POST("/updates/pilot/ticket",
+			pilotTicketHandlers(cfg, redis, db, credFence, log, pilotUpdatesHandler)...,
+		)
+		v1.GET("/updates/pilot/:filename",
+			middleware.RateLimitByIPFailClosed(redis, 60, 1*time.Minute),
+			pilotUpdatesHandler.ServePilotUpdateAsset,
 		)
 
 		// Public invite preview/card routes for invite.concordvoice.chat. The
@@ -3892,4 +3906,29 @@ func wireServerTierResolver(resolver entitlements.ServerTierResolver, consumers 
 	for _, consumer := range consumers {
 		consumer.SetServerTierResolver(resolver)
 	}
+}
+
+// pilotTicketHandlers builds the middleware chain for POST /updates/pilot/ticket.
+func pilotTicketHandlers(
+	cfg *config.Config,
+	redisClient *redis.Client,
+	db *sql.DB,
+	credFence *credepoch.Fence,
+	log *logger.Logger,
+	pilotUpdatesHandler *updates.PilotHandler,
+) []gin.HandlerFunc {
+	handlers := []gin.HandlerFunc{
+		middleware.AuthRequired(cfg.JWTSecret, redisClient, db, credFence),
+		middleware.RequireVerifiedEmail(),
+	}
+	if cfg.RequireClientAttestation {
+		handlers = append(handlers, middleware.RequireSessionHeaderMatchesToken())
+	}
+	handlers = append(handlers,
+		middleware.RequireAttestation(cfg.RequireClientAttestation, redisClient, log),
+		middleware.RateLimitByUserFailClosed(redisClient, 20, 1*time.Minute),
+		middleware.RateLimitByIPFailClosed(redisClient, 60, 1*time.Minute),
+		pilotUpdatesHandler.IssueTicket,
+	)
+	return handlers
 }
