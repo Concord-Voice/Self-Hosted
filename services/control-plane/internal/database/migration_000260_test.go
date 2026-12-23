@@ -48,11 +48,16 @@ var m260Statuses = []string{"unenrolled", "pending", "active", "blocked", "super
 // the application makes (spec § 5), written out so no test takes its
 // expectation from the trigger it checks. An UPDATE that keeps the status
 // always passes.
+//
+// pending to unenrolled is allowed only once the binding's own enroll_new
+// outbox row holds a refused or rejected outcome. No such row exists here, so
+// the move is refused here. The tests that store the outcome and see the
+// move pass are in internal/authorityclient/outbox/receipts_test.go: no Go
+// source outside internal/authorityclient names the outbox table.
 var m260Transitions = map[[2]string]bool{
 	{"unenrolled", "pending"}: true, // the submit
 	{"pending", "active"}:     true, // the receipt or the sweep: verified
 	{"pending", "blocked"}:    true, // a mismatch, a moved key or epoch, a conflict
-	{"pending", "unenrolled"}: true, // refused or rejected: only with that outcome stored (m260SeedOutcome)
 	{"pending", "superseded"}: true, // the account reset
 	{"active", "superseded"}:  true,
 	{"blocked", "superseded"}: true,
@@ -892,9 +897,6 @@ func TestBindingTransitions(t *testing.T) {
 				userID := m260SeedUser(t, tx)
 				fromRow := m260GoodRow(from)
 				require.NoError(t, fromRow.insert(tx, userID))
-				if from == "pending" && to == "unenrolled" {
-					require.NoError(t, m260SeedOutcome(tx, userID, fromRow.requestID, "enroll_new", "refused"))
-				}
 				// A row that carries a request keeps the fixture's, which
 				// is fixed while bound; unenrolled carries none.
 				toRow := m260GoodRow(to)
@@ -996,14 +998,14 @@ func TestBindingTransitionHoldsForTheRuntimeRole(t *testing.T) {
 			m260RequireFence(t, err, key)
 		})
 	}
-	t.Run("control: pending to unenrolled after a refusal", func(t *testing.T) {
+	// The control that the runtime may demote after a refusal is
+	// TestBindingDemoteNeedsAFinalRefusal in the outbox package.
+	t.Run("control: pending to superseded", func(t *testing.T) {
 		userID := m260SeedUser(t, owner)
 		m260DeleteUserAtCleanup(t, owner, userID)
 		pending := m260GoodRow("pending")
 		require.NoError(t, pending.insert(owner, userID))
-		m260DeleteOutboxAtCleanup(t, owner, userID)
-		require.NoError(t, m260SeedOutcome(owner, userID, pending.requestID, "enroll_new", "refused"))
-		require.NoError(t, m260GoodRow("unenrolled").update(runtime, userID))
+		require.NoError(t, m260GoodRow("superseded").withRequest(pending).update(runtime, userID))
 	})
 	for _, status := range []string{"superseded", "suspended"} {
 		t.Run("insert "+status, func(t *testing.T) {
@@ -1012,85 +1014,6 @@ func TestBindingTransitionHoldsForTheRuntimeRole(t *testing.T) {
 			_, err := runtime.Exec(`INSERT INTO account_key_bindings (user_id, status, registered_at) VALUES ($1, $2, NOW())`,
 				userID, status)
 			m260RequireTransition(t, err)
-		})
-	}
-}
-
-// m260SeedOutcome writes userID's authority_outbox row for requestID in state,
-// with an outcome unless the row is pending. It runs as the owner: the runtime
-// cannot insert a resolved row.
-func m260SeedOutcome(q migrationExecer, userID uuid.UUID, requestID any, op, state string) error {
-	_, err := q.Exec(`INSERT INTO authority_outbox
-		(account_id, request_id, endpoint, lane, op, body, intent_digest, state, outcome, resolved_at)
-		VALUES ($1, $2, 'transactions', 'registration', $3, '\x01'::bytea, $4, $5::text,
-		        CASE WHEN $5::text = 'pending' THEN NULL ELSE '\x02'::bytea END,
-		        CASE WHEN $5::text = 'pending' THEN NULL ELSE NOW() END)`,
-		userID, requestID, op, m260Digest(0x01), state)
-	return err
-}
-
-// m260DeleteOutboxAtCleanup removes userID's outbox rows, which have no
-// foreign key and so do not cascade with the user.
-func m260DeleteOutboxAtCleanup(t *testing.T, owner *sql.DB, userID uuid.UUID) {
-	t.Helper()
-	t.Cleanup(func() {
-		_, err := owner.Exec(`DELETE FROM authority_outbox WHERE account_id = $1`, userID)
-		assert.NoError(t, err)
-	})
-}
-
-// A pending binding leaves the bound set for 'unenrolled' only when its own
-// enroll_new outbox row holds a final refused or rejected outcome: the
-// receipt records the outcome before it demotes the binding. The runtime role
-// runs every demote, so only the trigger can refuse it.
-func TestBindingDemoteNeedsAFinalRefusal(t *testing.T) {
-	runtime, cleanup := testhelpers.SetupTestDB(t)
-	defer cleanup()
-	owner := testdb.AdminDB(t)
-
-	type outboxRow struct {
-		otherRequest bool
-		op, state    string
-	}
-	cases := []struct {
-		name   string
-		outbox *outboxRow
-		allow  bool
-	}{
-		{"no outbox row", nil, false},
-		{"outbox row still pending", &outboxRow{op: "enroll_new", state: "pending"}, false},
-		{"outcome committed", &outboxRow{op: "enroll_new", state: "committed"}, false},
-		{"outcome conflict", &outboxRow{op: "enroll_new", state: "conflict"}, false},
-		{"refusal of another request", &outboxRow{otherRequest: true, op: "enroll_new", state: "refused"}, false},
-		{"refusal of another op", &outboxRow{op: "rotate_ek", state: "refused"}, false},
-		{"outcome refused", &outboxRow{op: "enroll_new", state: "refused"}, true},
-		{"outcome rejected", &outboxRow{op: "enroll_new", state: "rejected"}, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			userID := m260SeedUser(t, owner)
-			m260DeleteUserAtCleanup(t, owner, userID)
-			m260DeleteOutboxAtCleanup(t, owner, userID)
-			pending := m260GoodRow("pending")
-			require.NoError(t, pending.insert(owner, userID))
-			if tc.outbox != nil {
-				requestID := pending.requestID
-				if tc.outbox.otherRequest {
-					requestID = uuid.New()
-				}
-				require.NoError(t, m260SeedOutcome(owner, userID, requestID, tc.outbox.op, tc.outbox.state))
-			}
-
-			err := m260GoodRow("unenrolled").update(runtime, userID)
-			var status string
-			require.NoError(t, owner.QueryRow(`SELECT status FROM account_key_bindings WHERE user_id = $1`, userID).Scan(&status))
-			if tc.allow {
-				require.NoError(t, err)
-				assert.Equal(t, "unenrolled", status)
-				return
-			}
-			m260RequireTransition(t, err)
-			assert.Equal(t, "pending", status)
 		})
 	}
 }
@@ -1154,34 +1077,6 @@ func TestBindingRequestFieldsAreFixedWhileBound(t *testing.T) {
 			require.NoError(t, m260GoodRow("superseded").update(tx, userID))
 		})
 	}
-}
-
-// The runtime cannot repoint a pending binding's request_id at an older
-// request the authority refused, and so cannot use that refusal to demote.
-func TestBindingRequestCannotBeRepointedAtARefusal(t *testing.T) {
-	runtime, cleanup := testhelpers.SetupTestDB(t)
-	defer cleanup()
-	owner := testdb.AdminDB(t)
-
-	userID := m260SeedUser(t, owner)
-	m260DeleteUserAtCleanup(t, owner, userID)
-	m260DeleteOutboxAtCleanup(t, owner, userID)
-	pending := m260GoodRow("pending")
-	require.NoError(t, pending.insert(owner, userID))
-	older := uuid.New()
-	require.NoError(t, m260SeedOutcome(owner, userID, older, "enroll_new", "refused"))
-
-	_, err := runtime.Exec(`UPDATE account_key_bindings SET request_id = $2, updated_at = NOW() WHERE user_id = $1`,
-		userID, older)
-	m260RequireTransition(t, err)
-	m260RequireTransition(t, m260GoodRow("unenrolled").update(runtime, userID))
-
-	var request uuid.UUID
-	var status string
-	require.NoError(t, owner.QueryRow(`SELECT status, request_id FROM account_key_bindings WHERE user_id = $1`,
-		userID).Scan(&status, &request))
-	assert.Equal(t, "pending", status)
-	assert.Equal(t, pending.requestID, request)
 }
 
 // A pending binding's receipt never returns from 'unverified' or 'superseded'

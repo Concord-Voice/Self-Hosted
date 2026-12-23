@@ -9,10 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
 // receiptOp is the op the fake receipt is registered for.
@@ -370,4 +373,180 @@ func TestReadFinalTxTakesNoLock(t *testing.T) {
 		}
 		t.Fatal("ReadFinalTx waited on the row lock")
 	}
+}
+
+// The tests below pin the rule of migration 000260's transition trigger that
+// the receipt relies on: a pending key binding leaves the bound set for
+// 'unenrolled' only once its own enroll_new outbox row holds a final refused
+// or rejected outcome, which the receipt records before it demotes. They live
+// here because no Go source outside this client names the outbox table; the
+// rest of 000260's tests are in internal/database.
+
+const transitionMessage = "account_key_binding_transition"
+
+// pendingBinding stores, as the owner, a user whose binding was walked from
+// the unenrolled marker to pending under a fresh request id, and returns the
+// user and the request id. The user is deleted at cleanup; the binding goes
+// with it, and outboxDB empties the outbox.
+func pendingBinding(t *testing.T, owner *sql.DB) (user, request uuid.UUID) {
+	t.Helper()
+	user, request = testdb.CreateUser(t, owner), uuid.New()
+	t.Cleanup(func() {
+		_, err := owner.Exec(`DELETE FROM users WHERE id = $1`, user)
+		assert.NoError(t, err)
+	})
+	_, err := owner.ExecContext(t.Context(), `INSERT INTO account_key_bindings (user_id, status, registered_at)
+		VALUES ($1, 'unenrolled', NOW())`, user)
+	require.NoError(t, err)
+	d := make([]byte, 48)
+	_, err = owner.ExecContext(t.Context(), `UPDATE account_key_bindings SET status = 'pending', realm_id = $2,
+		request_id = $3, intent_digest = $4, root_digest = $4, ek_binding_digest = $4, key_version = 1,
+		credential_epoch_digest = $4, updated_at = NOW() WHERE user_id = $1`, user, uuid.New(), request, d)
+	require.NoError(t, err)
+	return user, request
+}
+
+// seedOutcome writes user's outbox row for request in state, with an outcome
+// unless the row is pending. It runs as the owner: the runtime cannot insert
+// a resolved row.
+func seedOutcome(t *testing.T, owner *sql.DB, user, request uuid.UUID, op, state string) {
+	t.Helper()
+	_, err := owner.ExecContext(t.Context(), `INSERT INTO authority_outbox
+		(account_id, request_id, endpoint, lane, op, body, intent_digest, state, outcome, resolved_at)
+		VALUES ($1, $2, 'transactions', 'registration', $3, '\x01'::bytea, $4, $5::text,
+		        CASE WHEN $5::text = 'pending' THEN NULL ELSE '\x02'::bytea END,
+		        CASE WHEN $5::text = 'pending' THEN NULL ELSE NOW() END)`,
+		user, request, op, make([]byte, 48), state)
+	require.NoError(t, err)
+}
+
+// demoteSQL moves a binding to unenrolled and clears its request fields, as
+// the receipt does for a refused or rejected answer.
+const demoteSQL = `UPDATE account_key_bindings
+	SET status = 'unenrolled', realm_id = NULL, request_id = NULL, intent_digest = NULL, root_digest = NULL,
+	    ek_binding_digest = NULL, key_version = NULL, credential_epoch_digest = NULL, receipt = 'none',
+	    blocked_reason = NULL, activated_at = NULL, updated_at = NOW()
+	WHERE user_id = $1`
+
+// requireTransition asserts err is the transition trigger's refusal, whose
+// message is fixed and carries nothing of the row.
+func requireTransition(t *testing.T, err error) {
+	t.Helper()
+	var pqErr *pq.Error
+	require.ErrorAs(t, err, &pqErr)
+	assert.Equal(t, "23001", string(pqErr.Code))
+	assert.Equal(t, transitionMessage, pqErr.Message)
+	assert.Empty(t, pqErr.Detail)
+	assert.Empty(t, pqErr.Hint)
+}
+
+func bindingStatus(t *testing.T, db *sql.DB, user uuid.UUID) (status string, request uuid.NullUUID) {
+	t.Helper()
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT status, request_id FROM account_key_bindings
+		WHERE user_id = $1`, user).Scan(&status, &request))
+	return status, request
+}
+
+// The runtime role runs every demote, so only the trigger can refuse it.
+func TestBindingDemoteNeedsAFinalRefusal(t *testing.T) {
+	runtime := outboxDB(t)
+	owner := testdb.AdminDB(t)
+
+	type outboxRow struct {
+		otherRequest bool
+		op, state    string
+	}
+	cases := []struct {
+		name   string
+		outbox *outboxRow
+		allow  bool
+	}{
+		{"no outbox row", nil, false},
+		{"outbox row still pending", &outboxRow{op: "enroll_new", state: "pending"}, false},
+		{"outcome committed", &outboxRow{op: "enroll_new", state: "committed"}, false},
+		{"outcome conflict", &outboxRow{op: "enroll_new", state: "conflict"}, false},
+		{"refusal of another request", &outboxRow{otherRequest: true, op: "enroll_new", state: "refused"}, false},
+		{"refusal of another op", &outboxRow{op: "rotate_ek", state: "refused"}, false},
+		{"outcome refused", &outboxRow{op: "enroll_new", state: "refused"}, true},
+		{"outcome rejected", &outboxRow{op: "enroll_new", state: "rejected"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			user, request := pendingBinding(t, owner)
+			if tc.outbox != nil {
+				if tc.outbox.otherRequest {
+					request = uuid.New()
+				}
+				seedOutcome(t, owner, user, request, tc.outbox.op, tc.outbox.state)
+			}
+
+			_, err := runtime.ExecContext(t.Context(), demoteSQL, user)
+			status, _ := bindingStatus(t, owner, user)
+			if tc.allow {
+				require.NoError(t, err)
+				assert.Equal(t, "unenrolled", status)
+				return
+			}
+			requireTransition(t, err)
+			assert.Equal(t, "pending", status)
+		})
+	}
+}
+
+// The order the receipt uses: RecordOutcomeTx, then the demote, in one
+// transaction. The trigger's plain read sees the transaction's own record;
+// the demote before the record is refused.
+func TestBindingDemoteSeesTheOutcomeRecordedInTheSameTransaction(t *testing.T) {
+	runtime := outboxDB(t)
+	owner := testdb.AdminDB(t)
+	for _, recordFirst := range []bool{true, false} {
+		name := "demote before the record"
+		if recordFirst {
+			name = "record, then demote"
+		}
+		t.Run(name, func(t *testing.T) {
+			user, request := pendingBinding(t, owner)
+			key := Key{AccountID: user, RequestID: request}
+			r := pendingRow(t, send.EndpointTransactions, send.LaneRegistration)
+			r.Key, r.Op = key, receiptOp
+			insert(t, runtime, r)
+
+			tx, err := runtime.BeginTx(t.Context(), nil)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			if !recordFirst {
+				_, err = tx.ExecContext(t.Context(), demoteSQL, user)
+				requireTransition(t, err)
+				return
+			}
+			applied, err := RecordOutcomeTx(t.Context(), tx, key, Outcome{State: StateRefused, Body: refusedBody(t, request)})
+			require.NoError(t, err)
+			require.True(t, applied)
+			_, err = tx.ExecContext(t.Context(), demoteSQL, user)
+			require.NoError(t, err)
+			require.NoError(t, tx.Commit())
+			status, _ := bindingStatus(t, owner, user)
+			assert.Equal(t, "unenrolled", status)
+		})
+	}
+}
+
+// The runtime cannot repoint a pending binding's request_id at an older
+// request the authority refused, and so cannot use that refusal to demote.
+func TestBindingRequestCannotBeRepointedAtARefusal(t *testing.T) {
+	runtime := outboxDB(t)
+	owner := testdb.AdminDB(t)
+	user, request := pendingBinding(t, owner)
+	older := uuid.New()
+	seedOutcome(t, owner, user, older, "enroll_new", "refused")
+
+	_, err := runtime.ExecContext(t.Context(), `UPDATE account_key_bindings SET request_id = $2, updated_at = NOW()
+		WHERE user_id = $1`, user, older)
+	requireTransition(t, err)
+	_, err = runtime.ExecContext(t.Context(), demoteSQL, user)
+	requireTransition(t, err)
+
+	status, got := bindingStatus(t, owner, user)
+	assert.Equal(t, "pending", status)
+	assert.Equal(t, uuid.NullUUID{UUID: request, Valid: true}, got)
 }
