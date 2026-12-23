@@ -32,7 +32,7 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [0.6.0] - 2026-12-23
 
-Server owners can now mark channels as NSFW, list a server in the public directory and set a custom invite link. This release also closes gaps in how sign-in, session refresh and MFA setup handle MFA that is turned on at the same moment. One user can now upload up to four 1 GiB files within 10 minutes, and self-hosted servers can set their own file size limit. Before you upgrade, check `UPLOAD_MAX_SIZE` if you set it, because it is now enforced as written, and update `docker-compose.yml` together with the images. Also read the breaking change below: Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys, and people who use it are asked to update.
+Server owners can now mark channels as NSFW, list a server in the public directory and set a custom invite link, and self-hosted servers can set their own file size limit. Before you upgrade, check `UPLOAD_MAX_SIZE` if you set it, because it is now enforced as written, and update `docker-compose.yml` together with the images. Also read the breaking change below: Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys, and people who use it are asked to update.
 
 ### Added
 
@@ -65,7 +65,7 @@ Server owners can now mark channels as NSFW, list a server in the public directo
 - **Media:** A 1 GiB file no longer fails with `429` "Upload byte budget exhausted" when another chunked upload came first. Each user can now start 4 GiB of chunked uploads per 10 minutes instead of 1 GiB, so one window again holds four files of the largest plan size.
 - **Media:** A large attachment download is no longer cut off after 15 seconds when the reader is slower than the server.
 - **Presence:** When a slow connection misses the end of someone's activity, that viewer is no longer sent the end of a later activity they were never shown.
-- **Presence:** Turning activity sharing off, or moving to another private call, now also removes the old badge for people who still show it after a slow connection.
+- **Presence:** Turning activity sharing off now also removes the old badge for people who still show it after a slow connection.
 - **Presence:** A user who goes offline or invisible while a call or voice channel is reconnecting no longer disconnects every connected app on that server instance. Only the people who could see that user's activity are updated, including anyone who has since lost access to it. Someone who never saw it is no longer told or disconnected when it ends.
 - **Presence:** Private calls no longer disconnect every connected app on that server instance when they end, when someone hangs up, or when a participant has activity sharing turned off. Only the people who could see the call are updated, including anyone who has since lost access to it.
 - **MFA:** Pairing email and phone now needs an authenticator app or security key that is not reserved for recovery, and the last one cannot be reserved or removed while they stay paired. Before, a paired account with none left could not sign in while phone delivery was unavailable. Starting authenticator setup again also no longer resets an app that was confirmed at the same moment.
