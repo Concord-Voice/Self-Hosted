@@ -281,34 +281,58 @@ class GovulncheckSarifTests(unittest.TestCase):
             for scanner_rc in (0, 42):
                 with self.subTest(scanner_rc=scanner_rc):
                     outcome = subprocess.run(['bash', '-ec', f'scanner_rc={scanner_rc}\n' + command],
-                                             cwd=tmp, input=json.dumps(raw), text=True, capture_output=True)
+                                             cwd=tmp, input=json.dumps(raw), text=True, capture_output=True,
+                                             env=dict(os.environ, RUNNER_TEMP=tmp))
                     self.assertEqual(scanner_rc, outcome.returncode, outcome.stderr)
                     if scanner_rc == 0:
                         self.assertEqual(expected, json.loads((Path(tmp) / 'govulncheck.sarif').read_text()))
+
+    def test_a_committed_link_cannot_redirect_the_uploaded_report(self):
+        steps = workflow('govulncheck.yml')['jobs']['govulncheck']['steps']
+        scan = next(step['run'] for step in steps if step.get('name') == 'Scan (SARIF)')
+        upload = next(step['with']['sarif_file'] for step in steps if step.get('id') == 'upload-sarif')
+        raw = {'version': '2.1.0', 'runs': [{'results': [{'ruleId': 'GO-1', 'level': 'error'}]}]}
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as temp:
+            module = Path(root, 'services/control-plane')
+            module.mkdir(parents=True)
+            (module / 'govulncheck.sarif').symlink_to('/proc/self/cwd/clean.sarif')
+            Path(root, 'clean.sarif').write_text('{"runs":[{"results":[]}]}')
+            subprocess.run(['bash', '-ec', 'govulncheck() { cat; }\n' + scan], cwd=module, check=True, text=True,
+                           input=json.dumps(raw), env=dict(os.environ, RUNNER_TEMP=temp))
+            # The upload action resolves its input from the workspace root.
+            read = subprocess.run(['cat', upload.replace('${{ runner.temp }}', temp)], cwd=root, check=True,
+                                  capture_output=True, text=True)
+        self.assertEqual(raw, json.loads(read.stdout))
 
 
 class UploadIdOutputTests(unittest.TestCase):
     """Each scanner's upload ID reaches the caller as a job output, not only as an artifact."""
 
     def test_scanner_jobs_return_their_own_upload_ids(self):
-        for name, job, outputs in (
-                ('semgrep.yml', 'semgrep', {'custom-sarif-id': 'upload-custom', 'community-sarif-id': 'upload-community'}),
-                ('eslint-sarif.yml', 'eslint', {'sarif-id': 'upload-sarif'}),
-                ('govulncheck.yml', 'govulncheck', {'sarif-id': 'upload-sarif'}),
-                ('osv-scanner.yml', 'protected-pr-publish', {'sarif-id': 'upload-sarif'})):
-            document = workflow(name)
-            trigger = document.get('on', document.get(True))
-            for output, step_id in outputs.items():
-                with self.subTest(workflow=name, output=output):
-                    self.assertEqual(f'${{{{ jobs.{job}.outputs.{output} }}}}',
-                                     trigger['workflow_call']['outputs'][output]['value'])
-                    self.assertEqual(f'${{{{ steps.{step_id}.outputs.sarif-id }}}}',
-                                     document['jobs'][job]['outputs'][output])
-                    step = next(step for step in document['jobs'][job]['steps'] if step.get('id') == step_id)
-                    self.assertIn('codeql-action/upload-sarif@', step['uses'])
+        for name, job, output, category in (
+                ('semgrep.yml', 'semgrep', 'custom-sarif-id', 'semgrep-custom'),
+                ('semgrep.yml', 'semgrep', 'community-sarif-id', 'semgrep-community'),
+                ('eslint-sarif.yml', 'eslint', 'sarif-id', 'eslint'),
+                ('govulncheck.yml', 'govulncheck', 'sarif-id', 'govulncheck'),
+                ('osv-scanner.yml', 'protected-pr-publish', 'sarif-id', '.github/workflows/osv-scanner.yml:osv-scan')):
+            with self.subTest(workflow=name, output=output):
+                document = workflow(name)
+                trigger = document.get('on', document.get(True))
+                self.assertEqual(f'${{{{ jobs.{job}.outputs.{output} }}}}',
+                                 trigger['workflow_call']['outputs'][output]['value'])
+                step = next(step for step in document['jobs'][job]['steps']
+                            if 'codeql-action/upload-sarif@' in step.get('uses', '')
+                            and step['with']['category'] == category)
+                self.assertEqual(f"${{{{ steps.{step['id']}.outputs.sarif-id }}}}",
+                                 document['jobs'][job]['outputs'][output])
 
     def test_report_maps_each_category_to_its_own_scanner_job(self):
-        step = next(step for step in workflow('pr-ci.yml')['jobs']['report']['steps'] if step.get('id') == 'report')
+        document = workflow('pr-ci.yml')
+        report = document['jobs']['report']
+        trigger = document.get('on', document.get(True))
+        self.assertEqual('${{ jobs.report.outputs.sarif-ids }}', trigger['workflow_call']['outputs']['sarif-ids']['value'])
+        self.assertEqual('${{ steps.report.outputs.sarif-ids }}', report['outputs']['sarif-ids'])
+        step = next(step for step in report['steps'] if step.get('id') == 'report')
         needs = {'needs.semgrep.outputs.custom-sarif-id': 'id-custom',
                  'needs.semgrep.outputs.community-sarif-id': 'id-community',
                  'needs.eslint.outputs.sarif-id': 'id-eslint',
@@ -335,6 +359,23 @@ class UploadIdOutputTests(unittest.TestCase):
                         if 'actions/download-artifact@' in step.get('uses', ''))
         self.assertEqual('${{ needs.protected-pr-scan.outputs.sarif-artifact-id }}', download['with']['artifact-ids'])
         self.assertNotIn('name', download['with'])
+        guard = next(step for step in jobs['protected-pr-publish']['steps'] if 'ARTIFACT_ID' in step.get('env', {}))
+        self.assertEqual(download['with']['artifact-ids'], guard['env']['ARTIFACT_ID'])
+        for value, accepted in (('123', True), ('', False), ('0', False), ('1,2', False), ('1\n2', False)):
+            with self.subTest(value=value):
+                outcome = subprocess.run(['bash', '-ec', guard['run']], env={**os.environ, 'ARTIFACT_ID': value})
+                self.assertEqual(accepted, outcome.returncode == 0)
+
+    def test_ioc_scan_returns_its_warning_artifact_id(self):
+        document = workflow('ioc-scanning.yml')
+        job = document['jobs']['supply-chain-scan']
+        upload = next(step for step in job['steps'] if step.get('id') == 'install-script-warnings')
+        self.assertEqual('ioc-install-script-warnings', upload['with']['name'])
+        name = 'install-script-warnings-id'
+        self.assertEqual('${{ steps.install-script-warnings.outputs.artifact-id }}', job['outputs'][name])
+        for document, job in ((document, 'supply-chain-scan'), (workflow('pr-ci.yml'), 'ioc')):
+            trigger = document.get('on', document.get(True))
+            self.assertEqual(f'${{{{ jobs.{job}.outputs.{name} }}}}', trigger['workflow_call']['outputs'][name]['value'])
 
     def test_protected_govulncheck_restores_no_go_cache(self):
         steps = workflow('govulncheck.yml')['jobs']['govulncheck']['steps']

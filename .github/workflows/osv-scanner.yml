@@ -494,6 +494,11 @@ jobs:
           path: scan
           persist-credentials: false
 
+      - name: Require one scan artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.protected-pr-scan.outputs.sarif-artifact-id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           # By ID, not name: this is the artifact that protected-pr-scan uploaded.

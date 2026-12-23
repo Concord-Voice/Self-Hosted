@@ -144,13 +144,18 @@ jobs:
 
       - name: Scan (SARIF)
         working-directory: services/control-plane
+        # Resolve and load the module as the control-plane images build it.
+        env:
+          CGO_ENABLED: '0'
+          GOWORK: 'off'
         run: |
           set -o pipefail
+          # The report stays outside the checkout, as for ESLint and OSV.
           # govulncheck can emit identical stacks for one finding. SARIF requires unique entries.
           govulncheck -format sarif ./... | jq -e '
             (.runs[].results[]? | .stacks | arrays) |=
               (reduce .[] as $stack ([]; if any(.[]; . == $stack) then . else . + [$stack] end))
-          ' > govulncheck.sarif
+          ' > "$RUNNER_TEMP/govulncheck.sarif"
 
       - name: Upload SARIF to Code Scanning
         # first-party, SHA-pinned for the Code Scanning Gate (#1431).
@@ -159,7 +164,7 @@ jobs:
         id: upload-sarif
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
-          sarif_file: services/control-plane/govulncheck.sarif
+          sarif_file: ${{ runner.temp }}/govulncheck.sarif
           category: govulncheck
           ref: ${{ inputs.external-verdict && format('refs/pull/{0}/merge', inputs.selected-pr-number) || github.ref }}
           sha: ${{ inputs.external-verdict && inputs.selected-merge-sha || github.sha }}
@@ -190,7 +195,7 @@ jobs:
         env:
           EXTERNAL_VERDICT: ${{ inputs.external-verdict }}
         run: |
-          COUNT=$(jq '[.runs[].results[]? | select(.level != "note")] | length' govulncheck.sarif)
+          COUNT=$(jq '[.runs[].results[]? | select(.level != "note")] | length' "$RUNNER_TEMP/govulncheck.sarif")
           echo "govulncheck findings (non-note): ${COUNT}"
           if [ "${COUNT}" -gt 0 ] && [ "$EXTERNAL_VERDICT" != 'true' ]; then
             echo "::error::govulncheck found ${COUNT} reachable vulnerability finding(s) — see the Security tab (category: govulncheck)."

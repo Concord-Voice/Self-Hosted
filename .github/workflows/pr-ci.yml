@@ -43,6 +43,9 @@ on:
       sarif-ids:
         description: "Code Scanning upload IDs by category, as reported by the scanner jobs"
         value: ${{ jobs.report.outputs.sarif-ids }}
+      install-script-warnings-id:
+        description: "Artifact ID of the install-script warnings, as reported by the IOC scan job"
+        value: ${{ jobs.ioc.outputs.install-script-warnings-id }}
   pull_request:
     types: [opened, synchronize, reopened, edited]
     branches: [main]
