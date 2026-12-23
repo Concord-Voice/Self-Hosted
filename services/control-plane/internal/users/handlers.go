@@ -2729,13 +2729,17 @@ func (h *Handler) SearchUsers(c *gin.Context) {
 func (h *Handler) GetPublicKey(c *gin.Context) {
 	targetUserID := c.Param("user_id")
 
+	// key_status is additive (spec decision 4): the key bytes are returned in
+	// every status, and the binding is read without a lock.
 	var publicKey []byte
 	var keyVersion int
+	var keyStatus string
 	err := h.db.QueryRow(
-		`SELECT public_key, key_version FROM public_keys
-		 WHERE user_id = $1 ORDER BY key_version DESC LIMIT 1`,
+		`SELECT pk.public_key, pk.key_version, `+keystatus.Select+` FROM public_keys pk
+		 LEFT JOIN account_key_bindings b ON b.user_id = pk.user_id
+		 WHERE pk.user_id = $1 ORDER BY pk.key_version DESC LIMIT 1`,
 		targetUserID,
-	).Scan(&publicKey, &keyVersion)
+	).Scan(&publicKey, &keyVersion, &keyStatus)
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -2751,6 +2755,7 @@ func (h *Handler) GetPublicKey(c *gin.Context) {
 		"user_id":     targetUserID,
 		"public_key":  base64.StdEncoding.EncodeToString(publicKey),
 		"key_version": keyVersion,
+		"key_status":  keyStatus,
 	})
 }
 
