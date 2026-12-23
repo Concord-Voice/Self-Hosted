@@ -337,7 +337,7 @@ func TestActivityService_SuppressedPrivateCallClearsOnlyItsViewers(t *testing.T)
 			assert.Zero(t, delivery.disconnectAllCalls)
 			require.Len(t, delivery.plans, 1)
 			assert.Equal(t, map[uuid.UUID]bool{activityServiceViewer: true, leaver: true}, delivery.plans[0].ClearRecipients)
-			assert.Equal(t, []Category{CategoryPrivateCall}, delivery.holderClears)
+			assert.Equal(t, []Category{CategoryPrivateCall}, delivery.endedClears)
 		})
 	}
 }

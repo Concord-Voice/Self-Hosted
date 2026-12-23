@@ -891,7 +891,7 @@ func (s *ActivityService) clearEndedPrivateCallSender(
 			PrivateCall: &PrivateCallPolicyInput{Context: PrivateCallContext{ConversationID: conversationID}},
 		},
 		SourceToken: callID,
-	}, participants, s.clearEndedBadgeHolders)
+	}, participants)
 }
 
 func validateActivityServiceCall(
@@ -949,14 +949,14 @@ func (s *ActivityService) suppressGeneration(
 			disconnectErr = s.disconnectAll(ctx)
 		case !successor:
 			disconnectErr = s.clearAbsentGeneration(
-				ctx, senderID, category, built, recheckViewers, s.clearBadgeHolders,
+				ctx, senderID, category, built, recheckViewers,
 			)
 		}
 		return errors.Join(inspectErr, disconnectErr)
 	}
 	if deleted && category == CategoryPrivateCall {
 		// The call goes on without anyone who may see the sender.
-		return s.clearAbsentGeneration(ctx, senderID, category, built, recheckViewers, s.clearBadgeHolders)
+		return s.clearAbsentGeneration(ctx, senderID, category, built, recheckViewers)
 	}
 	disconnectErr = s.disconnectAll(ctx)
 	return errors.Join(
@@ -978,14 +978,14 @@ func (s *ActivityService) suppressGeneration(
 // published and then lost is cleared again. An unnameable audience still fails
 // closed.
 //
-// clearHolders is clearBadgeHolders, or clearEndedBadgeHolders when the call ended.
+// The sender here is always visible: a hidden one is suppressed elsewhere, so a
+// stale badge is left alone.
 func (s *ActivityService) clearAbsentGeneration(
 	ctx context.Context,
 	senderID uuid.UUID,
 	category Category,
 	built BuiltActivity,
 	recheckViewers map[uuid.UUID]bool,
-	clearHolders func(uuid.UUID, Category) error,
 ) error {
 	if s.absentRecipients == nil {
 		return s.disconnectAll(ctx)
@@ -1019,7 +1019,7 @@ func (s *ActivityService) clearAbsentGeneration(
 	recipients = unionActivityRecipients(recipients, owed)
 	if err := errors.Join(
 		s.deliverHiddenSenderClears(ctx, senderID, activitySettingsRecipients{category: recipients}),
-		clearHolders(senderID, category),
+		s.clearEndedBadgeHolders(senderID, category),
 	); err != nil {
 		return errors.Join(markerErr, err)
 	}
@@ -1277,7 +1277,7 @@ func (s *ActivityService) suppressMovedGeneration(
 		case successor:
 			return s.disconnectKnown(ctx, priorAudience)
 		default:
-			return s.clearAbsentGeneration(ctx, senderID, category, prior, priorAudience, s.clearBadgeHolders)
+			return s.clearAbsentGeneration(ctx, senderID, category, prior, priorAudience)
 		}
 	}
 	if len(priorAudience) == 0 {
