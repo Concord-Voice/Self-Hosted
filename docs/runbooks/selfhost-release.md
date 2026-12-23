@@ -194,6 +194,19 @@ decision remains HOLD under [#74](https://github.com/Concord-Voice/Self-Hosted/i
 The beta evidence is retained in the private release-evidence directory under
 `selfhost74-beta-readiness/v0.4.1-beta.1`.
 
+## v0.6.0 acceptance
+
+**2026-12-23: PASS; published.** Protected acceptance
+[run `51309501297`](https://github.com/Concord-Voice/Self-Hosted/actions/runs/51309501297)
+tested the attested v0.6.0 archive from build `51309164648` on KVM. The fresh-host
+receipt holds 31 rows and the upgrade receipt from v0.5.0 holds 24, all `PASS`, on
+the first attempt. The upgrade lane updates, then rolls back and restores the v0.5.0
+backup. Release-Ops Publish Self-Hosted published it from verify run
+`51309404498`. The published assets have the digests in the receipts.
+
+Both lanes cover the guest only. Public ingress, internet TURN and media UDP,
+and ACME issuance and renewal were not tested.
+
 ## v0.5.0 acceptance
 
 **2026-12-17 — HOLD.** Protected acceptance
