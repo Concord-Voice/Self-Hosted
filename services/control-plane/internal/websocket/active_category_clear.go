@@ -61,10 +61,11 @@ func (h *Hub) ClearSenderActiveCategory(senderID uuid.UUID, category presence.Ca
 	}
 }
 
-// ClearHiddenSenderBadge is ClearSenderActiveCategory for a sender who hid. A
-// badge that outlives the hide is a privacy failure, so a holder that cannot take
-// the clear (full queue, still loading its snapshot, or no live activity support)
-// is disconnected and rebuilds from a fresh snapshot. Nobody else is closed.
+// ClearHiddenSenderBadge is ClearSenderActiveCategory for a sender who hid, or
+// whom nobody may see any more. A badge that outlives that is a privacy failure,
+// so a holder that cannot take the clear (full queue, still loading its snapshot,
+// or no live activity support) is disconnected and rebuilds from a fresh
+// snapshot. Nobody else is closed.
 func (h *Hub) ClearHiddenSenderBadge(senderID uuid.UUID, category presence.Category) error {
 	var disconnectErr error
 	h.eachActiveCategoryClear(senderID, category, func(client *Client, data []byte, key richPresenceDeliveryKey) {
