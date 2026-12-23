@@ -21,6 +21,7 @@ const (
 	classReceiptUnverified = "enroll_receipt_unverified"
 	classReceiptSuperseded = "enroll_receipt_superseded"
 	classReceiptOrphan     = "enroll_receipt_orphan"
+	classReceiptStale      = "enroll_receipt_stale"
 )
 
 // The recorded outbox states a receipt acts on.
@@ -165,8 +166,13 @@ func (e *Enroller) applyTx(ctx context.Context, tx *sql.Tx, body []byte, state s
 		return "", err
 	}
 	b, ours, err := lockBinding(ctx, tx, s)
-	if err != nil || !ours {
+	if err != nil {
 		return "", err
+	}
+	if !ours {
+		e.log.Info("account authority enrollment receipt found its binding no longer pending under it",
+			"request_id", s.request.String(), "class", classReceiptStale)
+		return "", nil
 	}
 	switch state {
 	case stateCommitted:

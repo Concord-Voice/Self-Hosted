@@ -685,11 +685,23 @@ func (f *fixture) startEnroller(t *testing.T) *Enroller {
 // events sent to events.
 func (f *fixture) startEnrollerEmitting(t *testing.T, events securityevent.Emitter) *Enroller {
 	t.Helper()
-	var e *Enroller
+	e, _ := f.startClient(t, events)
+	return e
+}
+
+// startClient is startEnrollerEmitting, and also returns the started client
+// the enrollment factory was given.
+func (f *fixture) startClient(t *testing.T, events securityevent.Emitter) (*Enroller, *startup.Running) {
+	t.Helper()
+	var (
+		e       *Enroller
+		running *startup.Running
+	)
 	ctx, cancel := context.WithCancel(t.Context())
-	running, wait, err := startup.Start(ctx, f.c.cfg, f.db, events, f.rt.log,
+	_, wait, err := startup.Start(ctx, f.c.cfg, f.db, events, f.rt.log,
 		func(r *startup.Running) (startup.Enrollment, error) {
 			var err error
+			running = r
 			e, err = New(r, f.db)
 			return e, err
 		})
@@ -697,7 +709,70 @@ func (f *fixture) startEnrollerEmitting(t *testing.T, events securityevent.Emitt
 	t.Cleanup(func() { cancel(); wait() })
 	require.Eventually(t, func() bool { _, err := running.Live().Signing(time.Now()); return err == nil },
 		20*time.Second, 20*time.Millisecond, "the started client's poll adopts the delegation")
-	return e
+	return e, running
+}
+
+// The started client's sweep reads each row through startup's readFinal. An
+// unverified binding whose row is committed is verified and activated; one
+// whose row is still pending (due after the test, so the started worker does
+// not send it) is passed over with no error and no write. The pending one is
+// older, so the sweep reaches it first in the batch that activates the other.
+func TestStartedSweepReadsThroughReadFinal(t *testing.T) {
+	f := newFixture(t)
+	p := f.newAccount(t, "")
+	f.sign(t, p)
+	_, err := f.admin.ExecContext(t.Context(), `UPDATE authority_outbox SET next_attempt_at = NOW() + interval '1 hour'
+		WHERE account_id = $1`, p.user)
+	require.NoError(t, err)
+	_, err = f.db.ExecContext(t.Context(), receiptMarkSQL, p.user, p.requestID(), receiptUnverified)
+	require.NoError(t, err)
+	before := bindingOf(t, f.db, p.user)
+	a := f.newAccount(t, "")
+	f.unverified(t, f.unreadEnroller(t), a)
+
+	_, running := f.startClient(t, securityevent.Discard)
+	require.Eventually(t, func() bool {
+		running.Live().Nudge()
+		return bindingOf(t, f.db, a.user).status == string(keystatus.Active)
+	}, 20*time.Second, 50*time.Millisecond, "the started sweep activates the committed row's binding")
+	assert.Equal(t, before, bindingOf(t, f.db, p.user), "the pending row's binding and its updated_at are unchanged")
+	var state string
+	require.NoError(t, f.db.QueryRowContext(t.Context(), `SELECT state FROM authority_outbox WHERE account_id = $1`,
+		p.user).Scan(&state))
+	assert.Equal(t, statePending, state)
+	assert.NotContains(t, f.logs.String(), `"class":"`+classSweep+`"`, "no sweep row failed")
+}
+
+// The receipt bounds its lock waits at 3 s: with the binding held FOR UPDATE
+// past that, it fails with 55P03 well inside 5 s, and the record rolls back
+// with it, so the outbox row and the binding stay pending.
+func TestReceiptLockWaitIsBounded(t *testing.T) {
+	f := newFixture(t)
+	a := f.newAccount(t, "")
+	body, outcome := f.signed(t, a)
+	holder, err := f.admin.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = holder.Rollback() }()
+	_, err = holder.ExecContext(t.Context(), `SELECT 1 FROM account_key_bindings WHERE user_id = $1 FOR UPDATE`, a.user)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	start := time.Now()
+	r := f.runReceipt(ctx, a, body, "committed", outcome)
+	elapsed := time.Since(start)
+	require.NoError(t, holder.Rollback())
+	var pqErr *pq.Error
+	require.ErrorAs(t, r.err, &pqErr)
+	assert.Equal(t, sqlstateLockTimeout, string(pqErr.Code))
+	assert.Less(t, elapsed, 5*time.Second)
+	var state string
+	require.NoError(t, f.db.QueryRowContext(t.Context(), `SELECT state FROM authority_outbox WHERE account_id = $1`,
+		a.user).Scan(&state))
+	assert.Equal(t, statePending, state, "the record rolled back")
+	b := bindingOf(t, f.db, a.user)
+	assert.Equal(t, string(keystatus.Pending), b.status)
+	assert.Equal(t, receiptNone, b.receipt)
 }
 
 // Wired through startup.Start against the in-process authority, the

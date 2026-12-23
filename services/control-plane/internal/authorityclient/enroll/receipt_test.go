@@ -628,6 +628,53 @@ func TestReceiptLeavesASupersededVerdictPending(t *testing.T) {
 	assert.Contains(t, f.logs.String(), `"class":"enroll_receipt_superseded"`)
 }
 
+// lockBinding's receipt guard: once a receipt marked the binding superseded
+// it is no longer a receipt's to move. From the state of
+// TestReceiptLeavesASupersededVerdictPending, a second receipt whose Live
+// verifies the answer leaves the binding as it is, raises no signal and logs
+// the stale class.
+func TestReceiptLeavesASupersededBindingAsItIs(t *testing.T) {
+	f := newFixture(t)
+	verifying := f.enrollerOn(t, newClient(t, f.r, nil).live) // its own trust file and node stay on N
+	n := f.r.Current
+	a := f.newAccount(t, "")
+	body := f.sign(t, a)
+	outcome := f.committed(t, body)
+	sub, err := ac.DecodeSubmit(body)
+	require.NoError(t, err)
+	c, err := ac.CheckCommitted(outcome)
+	require.NoError(t, err)
+
+	n1 := f.r.NextDelegation(t)
+	f.c.writeTrust(t, n, n1)
+	f.c.node.Runs(t, n1)
+	require.Eventually(t, func() bool {
+		f.c.live.Nudge()
+		return f.c.live.VerifyPublished(bundleOf(sub, c), f.r.ID, a.user) == authorityclient.VerdictSuperseded
+	}, 15*time.Second, 20*time.Millisecond, "the poll never read N+1")
+	_, signal := f.receipt(t, f.e, a, body, "committed", outcome)
+	require.Empty(t, signal)
+	before := bindingOf(t, f.db, a.user)
+	require.Equal(t, "superseded", before.receipt)
+	require.Equal(t, authorityclient.VerdictVerified, verifying.live.VerifyPublished(bundleOf(sub, c), f.r.ID, a.user),
+		"control: the second receipt's Live verifies the answer")
+
+	tx, err := f.db.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	proceed, err := verifying.Prepare(t.Context(), tx, body)
+	require.NoError(t, err)
+	require.True(t, proceed)
+	signal, err = verifying.Apply(t.Context(), tx, body, "committed", outcome)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	assert.Empty(t, signal)
+	assert.Equal(t, before, bindingOf(t, f.db, a.user), "the binding and its updated_at are unchanged")
+	logs := f.logs.String()
+	assert.Equal(t, 1, strings.Count(logs, `"class":"`+classReceiptStale+`"`))
+	assert.Contains(t, logs, `"request_id":"`+a.requestID()+`"`)
+}
+
 func TestReceiptBlocksAMovedKeyVersion(t *testing.T) {
 	f := newFixture(t)
 	a := f.newAccount(t, "")

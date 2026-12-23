@@ -148,6 +148,52 @@ func TestSweepDatabaseErrorLogsAndContinues(t *testing.T) {
 	assert.NotContains(t, logs, first.user, "no account id is logged")
 }
 
+// A row that always fails is moved to the back of the batch: with the first
+// 16 rows' stored bodies unreadable, the first sweep's batch is those 16 and
+// the second sweep reaches the 17th.
+func TestSweepMovesAFailedRowBack(t *testing.T) {
+	f := newFixture(t)
+	unread := f.unreadEnroller(t)
+	accounts := make([]*account, sweepBatch+1)
+	failing := map[string]bool{}
+	for i := range accounts {
+		accounts[i] = f.newAccount(t, "")
+		f.unverified(t, unread, accounts[i])
+		failing[accounts[i].user] = i < sweepBatch
+	}
+	read := func(ctx context.Context, tx *sql.Tx, account, request string) ([]byte, string, []byte, error) {
+		if failing[account] {
+			return []byte("not a stored enroll_new"), "committed", nil, nil
+		}
+		return outboxRead(ctx, tx, account, request)
+	}
+	last := accounts[sweepBatch]
+	var s signals
+	require.NoError(t, f.e.Sweep(t.Context(), read, s.on))
+	require.Equal(t, "unverified", bindingOf(t, f.db, last.user).receipt, "the first batch was the 16 failing rows")
+	require.NoError(t, f.e.Sweep(t.Context(), read, s.on))
+	assert.Equal(t, string(keystatus.Active), bindingOf(t, f.db, last.user).status, "the second sweep reached the 17th")
+	for _, a := range accounts[:sweepBatch] {
+		assert.Equal(t, "unverified", bindingOf(t, f.db, a.user).receipt, "a failed row is left unverified")
+	}
+	assert.NotContains(t, f.logs.String(), classSweepTouch)
+}
+
+// A sweep whose re-verify blocks the binding raises that block's signal,
+// once, after its transaction committed: the credential epoch moved since
+// the submit.
+func TestSweepRaisesTheSignalOfABlock(t *testing.T) {
+	f := newFixture(t)
+	a := f.newAccount(t, "")
+	f.unverified(t, f.unreadEnroller(t), a)
+	f.moveEpoch(t, a.user)
+
+	var s signals
+	require.NoError(t, f.e.Sweep(t.Context(), outboxRead, s.on))
+	requireBlocked(t, f.db, a.user, reasonCredentialMoved, receiptVerified)
+	assert.Equal(t, []string{a.requestID() + " " + authorityclient.SignalBindingBlocked}, s.got)
+}
+
 // A batch read that fails is returned, not logged per row.
 func TestSweepReturnsAFailedBatchRead(t *testing.T) {
 	f := newFixture(t)
