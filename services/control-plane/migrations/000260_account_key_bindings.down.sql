@@ -4,6 +4,8 @@
 -- is, or may be, enrolled with the account authority, and dropping the fence
 -- would let the local key diverge from the enrolled one.
 --
+-- Stop the control plane first: the down takes ACCESS EXCLUSIVE on users and public_keys.
+--
 -- The down loses every registration marker, so those accounts are no longer
 -- eligible to enroll after a later up.
 --
@@ -18,6 +20,12 @@ DECLARE
     migration_schema TEXT := current_schema();
     has_bound        BOOLEAN;
 BEGIN
+    -- users, then public_keys, as the up takes them, and only then the
+    -- bindings: DROP TRIGGER needs public_keys, and DROP TABLE removes the
+    -- foreign key's trigger on users.
+    EXECUTE format('LOCK TABLE %I.users, %I.public_keys IN ACCESS EXCLUSIVE MODE',
+                   migration_schema, migration_schema);
+
     IF to_regclass(format('%I.account_key_bindings', migration_schema)) IS NOT NULL THEN
         -- Lock before the check so a binding cannot commit between the check
         -- and the DROP.

@@ -402,23 +402,71 @@ func TestMigration000260DownRefusesWhileBound(t *testing.T) {
 	})
 }
 
+// The blocker moves a committed unenrolled binding to pending. That UPDATE
+// locks neither users nor public_keys, so the down takes both and parks on the
+// bindings lock.
 func TestMigration000260DownLocksBeforeItChecks(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	down := migrationReadFile(t, m260DownPath)
 
-	userID := uuid.New()
+	userID := m260SeedUser(t, db)
 	m260DeleteUserAtCleanup(t, db, userID)
+	require.NoError(t, m260GoodRow("unenrolled").insert(db, userID))
 	migrationRequireGuardRunsUnderLock(t, db, down, "account_key_bindings", m260DownMessage, func(tx *sql.Tx) error {
-		if err := migration000189InsertUser(tx, userID); err != nil {
-			return err
-		}
-		return m260GoodRow("pending").insert(tx, userID)
+		return m260GoodRow("pending").update(tx, userID)
 	})
 
 	var exists bool
 	require.NoError(t, db.QueryRow(`SELECT to_regclass('account_key_bindings') IS NOT NULL`).Scan(&exists))
 	assert.True(t, exists, "the refused down must leave the table in place")
+}
+
+// The down locks users, then public_keys, as the up does, and only then the
+// bindings: parked on the bindings, it already holds ACCESS EXCLUSIVE on the
+// other two.
+func TestMigration000260DownLocksUsersAndKeysFirst(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+	down := migrationReadFile(t, m260DownPath)
+
+	userID := m260SeedUser(t, db)
+	m260DeleteUserAtCleanup(t, db, userID)
+	require.NoError(t, m260GoodRow("unenrolled").insert(db, userID))
+
+	probe, err := sql.Open("postgres", testdb.DatabaseURL())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, probe.Close()) })
+
+	// downTx's rollback is deferred first so it runs last, as in
+	// migrationRequireGuardRunsUnderLock.
+	downTx, err := db.Begin()
+	require.NoError(t, err)
+	defer migrationRollback(t, downTx)
+	blocker, err := db.Begin()
+	require.NoError(t, err)
+	defer migrationRollback(t, blocker)
+	require.NoError(t, m260GoodRow("pending").update(blocker, userID))
+
+	result := make(chan error, 1)
+	go func() {
+		_, execErr := downTx.Exec(down)
+		result <- execErr
+	}()
+	testdb.WaitForRelationLockWaiter(t, probe, "account_key_bindings", "AccessExclusiveLock")
+
+	var held int
+	require.NoError(t, probe.QueryRow(`SELECT count(*)
+		  FROM pg_locks waiting
+		  JOIN pg_locks held ON held.pid = waiting.pid
+		 WHERE waiting.locktype = 'relation' AND NOT waiting.granted
+		   AND waiting.relation = to_regclass('account_key_bindings')
+		   AND held.locktype = 'relation' AND held.granted AND held.mode = 'AccessExclusiveLock'
+		   AND held.relation IN (to_regclass('users'), to_regclass('public_keys'))`).Scan(&held))
+	assert.Equal(t, 2, held, "the down must hold users and public_keys before it waits on the bindings")
+
+	require.NoError(t, blocker.Rollback())
+	require.NoError(t, <-result, "control: with the move rolled back the down drops")
 }
 
 func TestMigration000260ShapeChecks(t *testing.T) {

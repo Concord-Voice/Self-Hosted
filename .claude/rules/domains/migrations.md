@@ -1205,8 +1205,10 @@ control plane's record of an account's E2EE key enrollment with the account auth
   `active` or `blocked` to `superseded`. `pending` to `unenrolled` passes only when the
   `authority_outbox` row for that account, request id and `enroll_new` holds a stored
   `refused` or `rejected` outcome. That read takes no lock (see backend.md § Account key
-  binding lock order). While a binding stays bound, its request fields are frozen. A
-  non-`unenrolled` row must hold NULL challenge columns. Every other change raises
+  binding lock order). An UPDATE that keeps the status passes, except that a pending
+  binding's receipt never returns from `unverified` or `superseded` to `none`. While a
+  binding stays bound, its request fields are frozen. A non-`unenrolled` row must hold
+  NULL challenge columns. Every other change raises
   `restrict_violation` with the fixed message `account_key_binding_transition`.
 - **Grants.** The runtime holds SELECT, INSERT of `user_id`, `status` and
   `registered_at` only, and UPDATE of every column but `user_id`, `registered_at` and
@@ -1217,10 +1219,12 @@ control plane's record of an account's E2EE key enrollment with the account auth
   `lock_timeout = '3s'`. Its inline foreign key takes SHARE ROW EXCLUSIVE on `users`, then
   `CREATE TRIGGER` takes the same on `public_keys`, so `users` is locked first.
 - **The guarded down.** It sets `lock_timeout = '3s'`, takes ACCESS EXCLUSIVE on
+  `users`, then `public_keys` (the up's order: `DROP TRIGGER` needs `public_keys`, and
+  `DROP TABLE` removes the foreign key's trigger on `users`), then on
   `account_key_bindings` before its check, and raises `restrict_violation` while any
   binding is `pending`, `active` or `blocked`. Otherwise it drops both triggers, both
-  functions and the table. `DROP TRIGGER` on `public_keys` takes ACCESS EXCLUSIVE there,
-  which blocks every key read, so stop the control plane before you run the down. The
+  functions and the table. Those locks block every read of `users` and of the keys, so
+  stop the control plane before you run the down. The
   down loses every registration marker: those accounts can no longer enroll after a
   later up.
 - **Recovery.** A failed up (usually `55P03` from the 3 s lock timeout) rolls back whole
