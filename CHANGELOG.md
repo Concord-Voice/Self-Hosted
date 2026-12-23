@@ -36,6 +36,8 @@ Fixes for server icons, banners and server ids.
 
 - **Servers:** A server icon or banner sent inline is now refused with `400` when it is over 10,000 px per side or 50 megapixels, the same per-side and pixel limits as an uploaded one, or when its size cannot be read. Before, a small file could declare a very large picture that every member's app then had to open.
 - **Servers:** Reading, changing or deleting a server with an id the database cannot read, such as `urn:uuid:<id>`, now answers `400` "Invalid server ID" instead of `500`.
+- **Servers:** Other routes under a server, such as members, roles, invites and bans, now also answer `400` for any id the database cannot read. Before, most answered `500` and a few accepted it. Billing and Afterburner routes are unchanged.
+- **Servers:** Removing a server icon or banner now deletes the stored image however the request writes the server id, and an upload always stores it under the same name. Before, a request that wrote the id in capitals or without hyphens cleared the setting but left the image in storage.
 
 ## [0.6.0] - 2026-12-23
 

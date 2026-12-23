@@ -666,22 +666,13 @@ func (h *Handler) CreateServer(c *gin.Context) {
 	})
 }
 
-// parseServerID parses a server id from the path. uuid.Parse also accepts two
-// spellings PostgreSQL refuses, `urn:uuid:<id>` and an id between any two
-// characters, and those would pass the check and then fail as a 500.
-func parseServerID(raw string) (uuid.UUID, bool) {
-	id, err := uuid.Parse(raw)
-	braced := strings.HasPrefix(raw, "{") && strings.HasSuffix(raw, "}")
-	return id, err == nil && (len(raw) <= 36 || braced)
-}
-
 // GetServer returns a specific server
 func (h *Handler) GetServer(c *gin.Context) {
 	userID := c.GetString("user_id")
 	serverID := c.Param("id")
 
 	// Validate server ID
-	if _, ok := parseServerID(serverID); !ok {
+	if _, err := uuid.Parse(serverID); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
@@ -760,7 +751,7 @@ func (h *Handler) GetServerEntitlements(c *gin.Context) {
 	userID := c.GetString("user_id")
 	serverID := c.Param("id")
 
-	if _, ok := parseServerID(serverID); !ok {
+	if _, err := uuid.Parse(serverID); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
@@ -790,8 +781,8 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 	serverID := c.Param("id")
 
 	// Validate server ID
-	serverUUID, ok := parseServerID(serverID)
-	if !ok {
+	serverUUID, err := uuid.Parse(serverID)
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
@@ -1126,8 +1117,8 @@ func (h *Handler) DeleteServer(c *gin.Context) {
 	serverID := c.Param("id")
 
 	// Validate server ID
-	serverUUID, ok := parseServerID(serverID)
-	if !ok {
+	serverUUID, err := uuid.Parse(serverID)
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
