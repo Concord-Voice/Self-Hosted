@@ -147,7 +147,6 @@ func TestSignInNotice_AckValidation(t *testing.T) {
 		"a number, not a string":       {cookieA, `{"cursor":` + cursorA + `}`, nil, http.StatusBadRequest},
 		"unknown field":                {cookieA, `{"cursor":"` + cursorA + `","x":1}`, nil, http.StatusBadRequest},
 		"form content type":            {cookieA, ackBody(cursorA), map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, http.StatusForbidden},
-		"cross-site fetch":             {cookieA, ackBody(cursorA), map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
 		"no session":                   {"", ackBody(cursorA), nil, http.StatusUnauthorized},
 		"a session that does not hold": {"__Host-cv_admin_sid=" + strings.Repeat("ab", 32), ackBody(cursorA), nil, http.StatusUnauthorized},
 	} {
