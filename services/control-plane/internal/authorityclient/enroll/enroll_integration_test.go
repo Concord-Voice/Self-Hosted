@@ -1,29 +1,38 @@
 package enroll
 
 import (
+	"bytes"
 	"context"
 	"crypto/rsa"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/sign/txsign"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/startup"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
 // newSubmitFixture has no authority behind the node: the route backend's
@@ -412,11 +421,11 @@ func TestSessionOnlyAttackerCannotEnroll(t *testing.T) {
 // The Enroller satisfies the startup wiring without startup importing it.
 var _ startup.Enrollment = (*Enroller)(nil)
 
-// Wired through startup.Start against the in-process authority, the
-// route's synchronous Deliver sends the row, the registered receipt verifies
-// the committed answer, and the route answers 200 active.
-func TestEnrollAnswers200Active(t *testing.T) {
-	f := newFixture(t)
+// startEnroller starts the authority client through startup.Start with the
+// Enroller bound as cmd/server binds it, and returns that Enroller once the
+// started client's poll adopted the delegation. The client stops at cleanup.
+func (f *fixture) startEnroller(t *testing.T) *Enroller {
+	t.Helper()
 	var e *Enroller
 	ctx, cancel := context.WithCancel(t.Context())
 	running, wait, err := startup.Start(ctx, f.c.cfg, f.db, securityevent.Discard, f.rt.log,
@@ -429,7 +438,15 @@ func TestEnrollAnswers200Active(t *testing.T) {
 	t.Cleanup(func() { cancel(); wait() })
 	require.Eventually(t, func() bool { _, err := running.Live().Signing(time.Now()); return err == nil },
 		20*time.Second, 20*time.Millisecond, "the started client's poll adopts the delegation")
+	return e
+}
 
+// Wired through startup.Start against the in-process authority, the
+// route's synchronous Deliver sends the row, the registered receipt verifies
+// the committed answer, and the route answers 200 active.
+func TestEnrollAnswers200Active(t *testing.T) {
+	f := newFixture(t)
+	e := f.startEnroller(t)
 	a := f.newAccount(t, "")
 	status, body := e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
 	assert.Equal(t, http.StatusOK, status, body)
@@ -454,4 +471,655 @@ func TestEnrollSignsOnlyEnrollNew(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, status)
 	assert.Equal(t, map[string]string{"error": msgInvalid}, body)
 	requireNothingStored(t, f.db, a.user)
+}
+
+// End to end: the routes of a test server whose router reaches a real
+// Enroller.
+
+const (
+	challengePath  = "/api/v1/users/me/keys/enrollment/challenge"
+	enrollmentPath = "/api/v1/users/me/keys/enrollment"
+	e2ePassword    = "TestPassword123!" // pragma: allowlist secret
+)
+
+// serve sends body to ts's router as one request from remote ("" for the
+// test peer), with token as its bearer when it is not "". The body is sent
+// as given, so a test can send bytes that are not JSON.
+func serve(ts *testhelpers.TestServer, method, path string, body []byte, token, remote string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if remote != "" {
+		req.RemoteAddr = remote
+	}
+	w := httptest.NewRecorder()
+	ts.Router.ServeHTTP(w, req)
+	return w
+}
+
+func jsonBody(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	require.NoError(t, err)
+	return b
+}
+
+// suffix is a fresh lower-case name suffix.
+func suffix() string { return strings.ReplaceAll(uuid.NewString(), "-", "")[:10] }
+
+// userByEmail is the id of the account with email.
+func userByEmail(t *testing.T, db *sql.DB, email string) string {
+	t.Helper()
+	var id string
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT id FROM users WHERE email = $1`, email).Scan(&id))
+	return id
+}
+
+// signUp registers and confirms a password account whose public key is spki
+// through the HTTP routes, then signs in, and returns the account's id and
+// access token.
+func signUp(t *testing.T, ts *testhelpers.TestServer, spki []byte) (user, token string) {
+	t.Helper()
+	s := suffix()
+	email := "e2e-" + s + "@test.concord.chat"
+	_, wrapped, salt := testhelpers.E2EETestKeys()
+	w := serve(ts, http.MethodPost, "/api/v1/auth/register", jsonBody(t, map[string]any{
+		"email": email, "username": "e2e" + s, "password": e2ePassword, "age_confirmation": true,
+		"public_key": base64.StdEncoding.EncodeToString(spki), "wrapped_private_key": wrapped, "key_derivation_salt": salt,
+	}), "", "")
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	var reg struct {
+		PendingID string `json:"pending_id"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reg))
+	w = serve(ts, http.MethodPost, "/api/v1/auth/register/confirm", jsonBody(t, map[string]string{
+		"pending_id": reg.PendingID, "code": testhelpers.FetchVerificationCode(t, ts, reg.PendingID)}), "", "")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	w = serve(ts, http.MethodPost, "/api/v1/auth/login", jsonBody(t, map[string]string{"email": email, "password": e2ePassword}), "", "")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	return userByEmail(t, ts.DB, email), accessToken(t, w)
+}
+
+// ssoSignUp creates an account whose public key is spki through the SSO
+// create path, as the oauth integration tests drive it: an sso_token the
+// provider callback would have stored, then complete-registration.
+func ssoSignUp(t *testing.T, ts *testhelpers.TestServer, spki []byte) (user, token string) {
+	t.Helper()
+	s := suffix()
+	email := "e2e-sso-" + s + "@example.test"
+	ssoToken := "sso-token-e2e-" + s
+	require.NoError(t, ts.Redis.Set(t.Context(), "sso_token:"+ssoToken, jsonBody(t, map[string]any{
+		"provider": "google", "provider_user_id": "e2e-sso-" + s, "provider_email": email, "name": "E2E SSO",
+		"branch": "new_user", "created_at": time.Now().UTC().Format(time.RFC3339),
+	}), 15*time.Minute).Err())
+	_, wrapped, salt := testhelpers.E2EETestKeys()
+	w := serve(ts, http.MethodPost, "/api/v1/auth/sso/google/complete-registration", jsonBody(t, map[string]any{
+		"sso_token": ssoToken, "username": "e2esso" + s, "password": "TestPassphrase!12345", // pragma: allowlist secret
+		"wrapped_private_key": wrapped, "key_derivation_salt": salt, "public_key": base64.StdEncoding.EncodeToString(spki),
+	}), "", "")
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	return userByEmail(t, ts.DB, email), accessToken(t, w)
+}
+
+func accessToken(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	var body struct {
+		AccessToken string `json:"access_token"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	require.NotEmpty(t, body.AccessToken)
+	return body.AccessToken
+}
+
+// enrollOverRoutes is the client's side of enrollment for a session whose
+// account holds the EK k: it asks for the challenge, decrypts it with the EK
+// private key under the account's label, and submits a client half built
+// for the account and k with the nonce. It returns the request id and the
+// submit's answer.
+func (f *fixture) enrollOverRoutes(t *testing.T, ts *testhelpers.TestServer, user, token string,
+	k authoritytest.LegacyKey) (string, *httptest.ResponseRecorder) {
+	t.Helper()
+	w := serve(ts, http.MethodPost, challengePath, nil, token, "")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var ch map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &ch))
+	require.Equal(t, "rsa-oaep-4096-sha256", ch["alg"])
+	ct, err := base64.StdEncoding.DecodeString(ch["ciphertext"])
+	require.NoError(t, err)
+	nonce, err := rsa.DecryptOAEP(sha256.New(), nil, k.Priv, ct, []byte("concord-enroll-challenge-v1:"+user))
+	require.NoError(t, err)
+	acct := f.r.NewAccount(t)
+	acct.ID = user
+	built := acct.Build(t, realKeySpec(k))
+	return built.Parts.Intent.RequestID, serve(ts, http.MethodPost, enrollmentPath,
+		bodyWith(t, clientHalf(built), nonce), token, "")
+}
+
+// requireActiveOverRoutes asserts the submit answered 200 active and the
+// key read reports key_status active.
+func requireActiveOverRoutes(t *testing.T, ts *testhelpers.TestServer, user, token, requestID string,
+	w *httptest.ResponseRecorder) {
+	t.Helper()
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.JSONEq(t, `{"request_id":"`+requestID+`","key_status":"active"}`, w.Body.String())
+	r := serve(ts, http.MethodGet, "/api/v1/users/"+user+"/public-key", nil, token, "")
+	require.Equal(t, http.StatusOK, r.Code, r.Body.String())
+	var key struct {
+		KeyStatus string `json:"key_status"`
+	}
+	require.NoError(t, json.Unmarshal(r.Body.Bytes(), &key))
+	assert.Equal(t, string(keystatus.Active), key.KeyStatus)
+}
+
+// requireMarked asserts sign-up wrote the registration marker.
+func requireMarked(t *testing.T, db *sql.DB, user string) {
+	t.Helper()
+	b := bindingOf(t, db, user)
+	assert.Equal(t, string(keystatus.Unenrolled), b.status)
+	assert.True(t, b.registered, "sign-up wrote the registration marker")
+}
+
+func TestPasswordSignUpEnrollsToActive(t *testing.T) {
+	f := newFixture(t)
+	ts := testhelpers.SetupTestServerWithAuthority(t, f.startEnroller(t), true)
+	k := authoritytest.NewLegacyKey(t)
+	user, token := signUp(t, ts, k.SPKI)
+	requireMarked(t, f.db, user)
+	requestID, w := f.enrollOverRoutes(t, ts, user, token, k)
+	requireActiveOverRoutes(t, ts, user, token, requestID, w)
+}
+
+func TestSSOSignUpEnrollsToActive(t *testing.T) {
+	f := newFixture(t)
+	ts := testhelpers.SetupTestServerWithAuthority(t, f.startEnroller(t), true)
+	k := authoritytest.NewLegacyKey(t)
+	user, token := ssoSignUp(t, ts, k.SPKI)
+	requireMarked(t, f.db, user)
+	requestID, w := f.enrollOverRoutes(t, ts, user, token, k)
+	requireActiveOverRoutes(t, ts, user, token, requestID, w)
+}
+
+// An account created while the client was unset has no marker, so neither
+// route admits it even once an enroller is wired.
+func TestAccountCreatedWhileUnsetIsNotEligible(t *testing.T) {
+	f := newSubmitFixture(t)
+	ts := testhelpers.SetupTestServerWithAuthority(t, f.e, false)
+	k := authoritytest.NewLegacyKey(t)
+	user, token := signUp(t, ts, k.SPKI)
+	var n int
+	require.NoError(t, f.db.QueryRowContext(t.Context(), `SELECT count(*) FROM account_key_bindings WHERE user_id = $1`,
+		user).Scan(&n))
+	require.Zero(t, n, "sign-up with the client unset writes no marker")
+	notEligible := `{"error":"` + msgNotEligible + `","code":"` + codeNotEligible + `"}`
+
+	w := serve(ts, http.MethodPost, challengePath, nil, token, "")
+	assert.Equal(t, http.StatusForbidden, w.Code)
+	assert.JSONEq(t, notEligible, w.Body.String())
+
+	acct := f.r.NewAccount(t)
+	acct.ID = user
+	built := acct.Build(t, realKeySpec(k))
+	w = serve(ts, http.MethodPost, enrollmentPath, bodyWith(t, clientHalf(built), make([]byte, txsign.ChallengeLen)), token, "")
+	assert.Equal(t, http.StatusForbidden, w.Code)
+	assert.JSONEq(t, notEligible, w.Body.String())
+	assert.Zero(t, outboxRows(t, f.db, user))
+}
+
+// markUser makes the test server's user an account that may enroll: its
+// public_keys row holds the EK of a built enroll_new, its binding is
+// unenrolled with the marker, and an EK challenge is stored.
+func (f *fixture) markUser(t *testing.T, user string) *account {
+	t.Helper()
+	acct := f.r.NewAccount(t)
+	acct.ID = user
+	b := acct.Build(t, enrollSpec(""))
+	_, err := f.db.ExecContext(t.Context(), `UPDATE public_keys SET public_key = $2 WHERE user_id = $1`, user, b.EKSPKI)
+	require.NoError(t, err)
+	_, err = f.db.ExecContext(t.Context(), `INSERT INTO account_key_bindings (user_id, status, registered_at)
+		VALUES ($1, 'unenrolled', NOW())`, user)
+	require.NoError(t, err)
+	a := &account{user: user, acct: acct, built: b}
+	a.response = f.setChallenge(t, user)
+	return a
+}
+
+// Review Focus 4, through the route and the real Enroller: a body that is not
+// JSON, or whose base64 does not decode, answers 400 with the fixed message
+// alone and stores nothing.
+func TestEnrollMyKeyRefusesBadBodies(t *testing.T) {
+	f := newSubmitFixture(t)
+	ts := testhelpers.SetupTestServerWithAuthority(t, f.e, true)
+	badField := func(field string) func(t *testing.T, valid []byte) []byte {
+		return func(t *testing.T, valid []byte) []byte {
+			var m map[string]any
+			require.NoError(t, json.Unmarshal(valid, &m))
+			m[field] = "zq!!not-base64!!" + field
+			return jsonBody(t, m)
+		}
+	}
+	// Each case has its own account: the route admits three calls a minute
+	// per user.
+	n := 0
+	for name, bad := range map[string]func(t *testing.T, valid []byte) []byte{
+		"not JSON":                      func(*testing.T, []byte) []byte { return []byte("zq-not-json <intent>") },
+		"truncated JSON":                func(_ *testing.T, valid []byte) []byte { return valid[:len(valid)/2] },
+		"bad base64 intent":             badField("intent"),
+		"bad base64 ek_binding":         badField("ek_binding"),
+		"bad base64 challenge_response": badField("challenge_response"),
+	} {
+		n++
+		t.Run(name, func(t *testing.T) {
+			user := ts.CreateTestUser(t, fmt.Sprintf("e2ebadbody%d", n))
+			a := f.markUser(t, user.ID)
+			w := serve(ts, http.MethodPost, enrollmentPath, bad(t, a.body(t, clientHalf(a.built))), user.AccessToken, "")
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.JSONEq(t, `{"error":"`+msgInvalid+`"}`, w.Body.String(), "the answer echoes no input byte")
+			assert.NotContains(t, w.Body.String(), "zq")
+			requireNothingStored(t, f.db, user.ID)
+		})
+	}
+	// Control: the same route and fixture with a well-formed body signs.
+	user := ts.CreateTestUser(t, "e2ebadbodycontrol")
+	a := f.markUser(t, user.ID)
+	w := serve(ts, http.MethodPost, enrollmentPath, a.body(t, clientHalf(a.built)), user.AccessToken, "")
+	assert.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+}
+
+// Lock pairs (spec § 6): each pair runs lockRuns times, in both orders (see
+// raceOrdered), and no run may outlast lockDeadline.
+
+const (
+	lockRuns     = 50
+	lockDeadline = 10 * time.Second
+)
+
+// race runs a and b at once and fails the test when they have not both
+// returned within lockDeadline: a deadlock, or a lock wait past the 3 s
+// bound that did not end in an answer.
+func race(t *testing.T, a, b func(ctx context.Context)) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), lockDeadline)
+	defer cancel()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, fn := range []func(context.Context){a, b} {
+		wg.Go(func() { <-start; fn(ctx) })
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	close(start)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatalf("a lock pair did not finish within %s", lockDeadline)
+	}
+}
+
+// The probes awaitUsersLock runs on the users row.
+const (
+	// probeShare conflicts with every lock a writer of the row takes.
+	probeShare = `SELECT 1 FROM users WHERE id = $1 FOR SHARE NOWAIT`
+	// probeGone takes no lock, so it reports only that the row is gone: the
+	// erasure locks the row, FOR UPDATE included, in earlier transactions
+	// than its DELETE, so no lock conflict marks the DELETE itself.
+	probeGone = `SELECT 1 FROM users WHERE id = $1`
+)
+
+// raceOrdered races run i of a pair whose side a is a request that locks
+// user's users row. On even runs both start at once. Released at once, one
+// side reaches its lock first every time, so on odd runs b waits until a
+// holds the row in a mode probe conflicts with (or the row is gone, or a
+// returned) and its first lock then queues behind a's: both orders are
+// reached.
+func (f *fixture) raceOrdered(t *testing.T, i int, user, probe string, a, b func(context.Context)) {
+	t.Helper()
+	if i%2 == 0 {
+		race(t, a, b)
+		return
+	}
+	done := make(chan struct{})
+	wait := done
+	if probe == probeGone {
+		// The erasure answers 204 before its users row is gone, so b waits
+		// for the row to go, never for the answer.
+		wait = nil
+	}
+	race(t, func(ctx context.Context) { defer close(done); a(ctx) },
+		func(ctx context.Context) { f.awaitUsersLock(ctx, probe, user, wait); b(ctx) })
+}
+
+// awaitUsersLock returns once another transaction holds user's users row in
+// a mode probe conflicts with, the row is gone, done is closed, or ctx ends.
+func (f *fixture) awaitUsersLock(ctx context.Context, probe, user string, done <-chan struct{}) {
+	for {
+		select {
+		case <-done:
+			return
+		case <-ctx.Done():
+			return
+		default:
+		}
+		var one int
+		err := f.db.QueryRowContext(ctx, probe, user).Scan(&one)
+		var pqErr *pq.Error
+		if errors.Is(err, sql.ErrNoRows) || errors.As(err, &pqErr) && string(pqErr.Code) == sqlstateLockTimeout {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// requireBothOrders asserts a pair reached each order at least once.
+func requireBothOrders(t *testing.T, first, second int, names string) {
+	t.Helper()
+	t.Logf("%s: %d / %d", names, first, second)
+	assert.Positive(t, first, "%s: the first order was never reached", names)
+	assert.Positive(t, second, "%s: the second order was never reached", names)
+}
+
+// receiptResult is one receipt transaction's outcome.
+type receiptResult struct {
+	proceed bool
+	signal  string
+	err     error
+}
+
+// runReceipt is fixture.receipt for a goroutine that may not fail the test:
+// Prepare, the record, then Apply when Prepare returned proceed, in one
+// transaction, with every failure returned.
+func (f *fixture) runReceipt(ctx context.Context, a *account, body []byte, state string, outcome []byte) (r receiptResult) {
+	tx, err := f.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return receiptResult{err: err}
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			r.err = errors.Join(r.err, rbErr)
+		}
+	}()
+	if r.proceed, r.err = f.e.Prepare(ctx, tx, body); r.err != nil {
+		return r
+	}
+	res, err := tx.ExecContext(ctx, recordSQL, a.user, a.requestID(), state, outcome)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		r.err = errors.Join(fmt.Errorf("the record applied to %d rows", n), err)
+		return r
+	}
+	if r.proceed {
+		if r.signal, r.err = f.e.Apply(ctx, tx, body, state, outcome); r.err != nil {
+			return r
+		}
+	}
+	r.err = tx.Commit()
+	return r
+}
+
+// signed signs a's enroll_new, so its binding is pending, and returns the
+// stored body and the authority's committed answer.
+func (f *fixture) signed(t *testing.T, a *account) (body, outcome []byte) {
+	t.Helper()
+	body = f.sign(t, a)
+	return body, f.committed(t, body)
+}
+
+func publicKeyOf(t *testing.T, db *sql.DB, user string) (key []byte, version int) {
+	t.Helper()
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT public_key, key_version FROM public_keys WHERE user_id = $1`,
+		user).Scan(&key, &version))
+	return key, version
+}
+
+// e2eKeyMaterial is the test key material the replace and reset bodies
+// carry, and its public key decoded.
+func e2eKeyMaterial(t *testing.T) (pub, wrapped, salt string, pubBytes []byte) {
+	t.Helper()
+	pub, wrapped, salt = testhelpers.E2EETestKeys()
+	pubBytes, err := base64.StdEncoding.DecodeString(pub)
+	require.NoError(t, err)
+	return pub, wrapped, salt, pubBytes
+}
+
+// The submit and ReplaceMyKeys both lock users first. Either the submit wins
+// and ReplaceMyKeys answers 409, or ReplaceMyKeys wins: it moved the
+// credential epoch, so the submit's session is refused (401) and nothing is
+// stored.
+func TestLocksSubmitAndReplaceMyKeys(t *testing.T) {
+	f := newSubmitFixture(t)
+	ts := testhelpers.SetupTestServerWithAuthority(t, f.e, true)
+	pub, wrapped, salt, pubBytes := e2eKeyMaterial(t)
+	var submitFirst, replaceFirst int
+	for i := range lockRuns {
+		user := ts.CreateTestUser(t, fmt.Sprintf("lockreplace%02d", i))
+		a := f.markUser(t, user.ID)
+		submit := a.body(t, clientHalf(a.built))
+		replace := jsonBody(t, map[string]any{"wrapped_private_key": wrapped, "key_derivation_salt": salt,
+			"public_key": pub, "acknowledge_data_loss": true, "current_password": user.Password})
+		var sw, rw *httptest.ResponseRecorder
+		f.raceOrdered(t, i, user.ID, probeShare, func(context.Context) {
+			rw = serve(ts, http.MethodPut, "/api/v1/users/me/keys", replace, user.AccessToken, "")
+		}, func(context.Context) { sw = serve(ts, http.MethodPost, enrollmentPath, submit, user.AccessToken, "") })
+		key, _ := publicKeyOf(t, f.db, user.ID)
+		switch {
+		case sw.Code == http.StatusAccepted:
+			submitFirst++
+			require.Equal(t, http.StatusConflict, rw.Code, "run %d: %s", i, rw.Body.String())
+			assert.Contains(t, rw.Body.String(), `"code":"authority_key_bound"`)
+			assert.Equal(t, string(keystatus.Pending), bindingOf(t, f.db, user.ID).status)
+			assert.Equal(t, 1, outboxRows(t, f.db, user.ID))
+			assert.Equal(t, a.built.EKSPKI, key, "the bound key did not move")
+		case rw.Code == http.StatusOK:
+			replaceFirst++
+			require.Equal(t, http.StatusUnauthorized, sw.Code, "run %d: %s", i, sw.Body.String())
+			requireNothingStored(t, f.db, user.ID)
+			assert.Equal(t, pubBytes, key)
+		default:
+			t.Fatalf("run %d: submit %d %s, ReplaceMyKeys %d %s", i, sw.Code, sw.Body.String(), rw.Code, rw.Body.String())
+		}
+	}
+	requireBothOrders(t, submitFirst, replaceFirst, "submit first / ReplaceMyKeys first")
+}
+
+// The receipt locks users FOR SHARE and ChangePassword FOR NO KEY UPDATE.
+// Either the receipt activates first, or the password moved the credential
+// epoch first and the receipt blocks the binding credential_moved.
+func TestLocksReceiptAndChangePassword(t *testing.T) {
+	f := newFixture(t)
+	ts := testhelpers.SetupTestServerWithAuthority(t, f.e, true)
+	_, wrapped, salt, _ := e2eKeyMaterial(t)
+	var receiptFirst, passwordFirst int
+	for i := range lockRuns {
+		user := ts.CreateTestUser(t, fmt.Sprintf("lockpassword%02d", i))
+		a := f.markUser(t, user.ID)
+		body, outcome := f.signed(t, a)
+		change := jsonBody(t, map[string]any{"current_password": user.Password, "new_password": "NewStrongPassword456!", // pragma: allowlist secret
+			"wrapped_private_key": wrapped, "key_derivation_salt": salt})
+		var r receiptResult
+		var cw *httptest.ResponseRecorder
+		f.raceOrdered(t, i, user.ID, probeShare, func(context.Context) {
+			cw = serve(ts, http.MethodPost, "/api/v1/users/me/password", change, user.AccessToken, "")
+		}, func(ctx context.Context) { r = f.runReceipt(ctx, a, body, "committed", outcome) })
+		require.NoError(t, r.err, "run %d", i)
+		require.True(t, r.proceed)
+		require.Equal(t, http.StatusOK, cw.Code, "run %d: %s", i, cw.Body.String())
+		switch b := bindingOf(t, f.db, user.ID); b.status {
+		case string(keystatus.Active):
+			receiptFirst++
+			assert.Equal(t, "verified", b.receipt)
+			assert.Empty(t, r.signal)
+		case string(keystatus.Blocked):
+			passwordFirst++
+			requireBlocked(t, f.db, user.ID, "credential_moved", "verified")
+			assert.Equal(t, authorityclient.SignalBindingBlocked, r.signal)
+		default:
+			t.Fatalf("run %d: the binding ended %s", i, b.status)
+		}
+	}
+	requireBothOrders(t, receiptFirst, passwordFirst, "receipt first / ChangePassword first")
+}
+
+// recoveryToken verifies a seeded recovery code from remote and returns the
+// recovery token.
+func recoveryToken(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser, remote string) string {
+	t.Helper()
+	const code = "222333"
+	hash := sha256.Sum256([]byte(code))
+	require.NoError(t, ts.Redis.Set(t.Context(), "recovery_code:"+strings.ToLower(user.Email), jsonBody(t, map[string]any{
+		"code_hash": hex.EncodeToString(hash[:]), "user_id": user.ID, "attempts": 0,
+	}), 10*time.Minute).Err())
+	w := serve(ts, http.MethodPost, "/api/v1/auth/recovery/verify-code",
+		jsonBody(t, map[string]string{"email": user.Email, "code": code}), "", remote)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body struct {
+		RecoveryToken string `json:"recovery_token"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	require.NotEmpty(t, body.RecoveryToken)
+	return body.RecoveryToken
+}
+
+// The reset supersedes the binding before it writes public_keys. Either the
+// receipt activates first and the reset supersedes the active binding, or
+// the reset supersedes the pending one first and the receipt is a no-op.
+// Either way the reset's key write passes the fence.
+func TestLocksReceiptAndRecoveryResetAccount(t *testing.T) {
+	f := newFixture(t)
+	ts := testhelpers.SetupTestServerWithAuthority(t, f.e, true)
+	pub, wrapped, salt, pubBytes := e2eKeyMaterial(t)
+	var receiptFirst, resetFirst int
+	for i := range lockRuns {
+		user := ts.CreateTestUser(t, fmt.Sprintf("lockreset%02d", i))
+		a := f.markUser(t, user.ID)
+		body, outcome := f.signed(t, a)
+		_, version := publicKeyOf(t, f.db, user.ID)
+		// Each run its own peer, so the per-IP recovery limits never refuse it.
+		remote := fmt.Sprintf("203.0.113.%d:40000", i+1)
+		reset := jsonBody(t, map[string]any{"recovery_token": recoveryToken(t, ts, user, remote),
+			"new_password": "NewStrongPassword456!", "wrapped_private_key": wrapped, "key_derivation_salt": salt, // pragma: allowlist secret
+			"key_derivation_alg": "argon2id", "public_key": pub, "acknowledge_data_loss": true})
+		var r receiptResult
+		var rw *httptest.ResponseRecorder
+		f.raceOrdered(t, i, user.ID, probeShare, func(context.Context) {
+			rw = serve(ts, http.MethodPost, "/api/v1/auth/recovery/reset-account", reset, "", remote)
+		}, func(ctx context.Context) { r = f.runReceipt(ctx, a, body, "committed", outcome) })
+		require.NoError(t, r.err, "run %d", i)
+		require.Equal(t, http.StatusOK, rw.Code, "run %d: %s", i, rw.Body.String())
+		assert.Empty(t, r.signal)
+		b := bindingOf(t, f.db, user.ID)
+		require.Equal(t, string(keystatus.Superseded), b.status, "run %d", i)
+		if b.activated {
+			receiptFirst++
+		} else {
+			resetFirst++
+		}
+		key, after := publicKeyOf(t, f.db, user.ID)
+		assert.Equal(t, pubBytes, key)
+		assert.Equal(t, version+1, after, "the reset wrote public_keys past the fence")
+	}
+	requireBothOrders(t, receiptFirst, resetFirst, "receipt first / RecoveryResetAccount first")
+}
+
+// logged reports whether a log line of class names requestID.
+func logged(logs *logBuffer, class, requestID string) bool {
+	for line := range strings.Lines(logs.String()) {
+		if strings.Contains(line, `"class":"`+class+`"`) && strings.Contains(line, requestID) {
+			return true
+		}
+	}
+	return false
+}
+
+// Erasure deletes the users row the receipt locks FOR SHARE. Either the
+// receipt activates first and the erasure removes the active binding, or
+// the erasure runs first and the receipt logs the orphan. The binding is
+// gone either way.
+func TestLocksReceiptAndErasure(t *testing.T) {
+	f := newFixture(t)
+	ts := testhelpers.SetupTestServerWithAuthority(t, f.e, true)
+	var receiptFirst, erasureFirst int
+	for i := range lockRuns {
+		user := ts.CreateTestUser(t, fmt.Sprintf("lockerase%02d", i))
+		a := f.markUser(t, user.ID)
+		body, outcome := f.signed(t, a)
+		erase := jsonBody(t, map[string]any{"password": user.Password, "confirmed_owned_server_ids": []string{}})
+		var r receiptResult
+		var ew *httptest.ResponseRecorder
+		f.raceOrdered(t, i, user.ID, probeGone, func(context.Context) {
+			ew = serve(ts, http.MethodPost, "/api/v1/privacy/erase-account", erase, user.AccessToken, "")
+		}, func(ctx context.Context) { r = f.runReceipt(ctx, a, body, "committed", outcome) })
+		require.NoError(t, r.err, "run %d", i)
+		require.Equal(t, http.StatusNoContent, ew.Code, "run %d: %s", i, ew.Body.String())
+		assert.Empty(t, r.signal)
+		var n int
+		require.NoError(t, f.db.QueryRowContext(t.Context(), `SELECT count(*) FROM account_key_bindings WHERE user_id = $1`,
+			user.ID).Scan(&n))
+		require.Zero(t, n, "run %d: the binding went with the account", i)
+		orphan := logged(f.logs, classReceiptOrphan, a.requestID())
+		if r.proceed {
+			receiptFirst++
+			assert.False(t, orphan, "run %d: a receipt that applied is no orphan", i)
+		} else {
+			erasureFirst++
+			assert.True(t, orphan, "run %d: the receipt after the erasure logs the orphan", i)
+		}
+	}
+	requireBothOrders(t, receiptFirst, erasureFirst, "receipt first / erasure first")
+}
+
+// applyAgain is a second receipt for the stored answer: Prepare and Apply in
+// one transaction, with no record, as a receipt for a row already final.
+func (f *fixture) applyAgain(ctx context.Context, body, outcome []byte) (r receiptResult) {
+	tx, err := f.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return receiptResult{err: err}
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			r.err = errors.Join(r.err, rbErr)
+		}
+	}()
+	if r.proceed, r.err = f.e.Prepare(ctx, tx, body); r.err != nil || !r.proceed {
+		return r
+	}
+	if r.signal, r.err = f.e.Apply(ctx, tx, body, "committed", outcome); r.err != nil {
+		return r
+	}
+	r.err = tx.Commit()
+	return r
+}
+
+// The sweep and a receipt both verify an inconclusive answer, users FOR
+// SHARE then the binding FOR UPDATE. One of the two activates the binding;
+// the other finds it active and does nothing.
+func TestLocksSweepAndReceipt(t *testing.T) {
+	f := newFixture(t)
+	unread := f.unreadEnroller(t)
+	for i := range lockRuns {
+		a := f.newAccount(t, "")
+		f.unverified(t, unread, a)
+		var body, outcome []byte
+		require.NoError(t, f.db.QueryRowContext(t.Context(), `SELECT body, outcome FROM authority_outbox
+			WHERE account_id = $1 AND request_id = $2`, a.user, a.requestID()).Scan(&body, &outcome))
+		var (
+			s        signals
+			sweepErr error
+			r        receiptResult
+		)
+		race(t, func(ctx context.Context) { sweepErr = f.e.Sweep(ctx, outboxRead, s.on) },
+			func(ctx context.Context) { r = f.applyAgain(ctx, body, outcome) })
+		require.NoError(t, sweepErr, "run %d", i)
+		require.NoError(t, r.err, "run %d", i)
+		assert.Empty(t, s.got)
+		assert.Empty(t, r.signal)
+		b := bindingOf(t, f.db, a.user)
+		assert.Equal(t, string(keystatus.Active), b.status, "run %d", i)
+		assert.Equal(t, "verified", b.receipt)
+		assert.True(t, b.activated)
+	}
+	assert.NotContains(t, f.logs.String(), classSweep, "no sweep row failed")
 }

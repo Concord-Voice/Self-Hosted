@@ -26,6 +26,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -115,7 +116,7 @@ func SetupTestServerWithRouterDB(t *testing.T, routerDB *sql.DB) *TestServer {
 // MFA service. Provider calls remain entirely in-process.
 func SetupTestServerWithPhoneVerificationProvider(t *testing.T, provider phoneverify.Provider) *TestServer {
 	t.Helper()
-	return setupTestServerWithSMTP(t, nil, provider, "", 0, nil)
+	return setupTestServerWithSMTP(t, nil, provider, "", 0, nil, authorityDeps{})
 }
 
 // SetupTestServerWithPhoneProviderAndRouterDB uses routerDB for the request and
@@ -126,7 +127,23 @@ func SetupTestServerWithPhoneProviderAndRouterDB(t *testing.T, routerDB *sql.DB,
 }
 
 func setupTestServer(t *testing.T, routerDB *sql.DB, phoneProvider phoneverify.Provider) *TestServer {
-	return setupTestServerWithSMTP(t, routerDB, phoneProvider, "", 0, nil)
+	return setupTestServerWithSMTP(t, routerDB, phoneProvider, "", 0, nil, authorityDeps{})
+}
+
+// authorityDeps are the router's two account-authority dependencies; the
+// zero value is an unset client.
+type authorityDeps struct {
+	enroller   users.AuthorityEnroller
+	configured bool
+}
+
+// SetupTestServerWithAuthority is SetupTestServer with the router's
+// account-authority dependencies set: enroller backs the key enrollment
+// routes (nil answers 404), and configured makes sign-up write the
+// registration marker.
+func SetupTestServerWithAuthority(t *testing.T, enroller users.AuthorityEnroller, configured bool) *TestServer {
+	t.Helper()
+	return setupTestServerWithSMTP(t, nil, nil, "", 0, nil, authorityDeps{enroller: enroller, configured: configured})
 }
 
 // SetupTestServerWithPhoneVerificationProviderAndSMTP adds a loopback SMTP
@@ -134,10 +151,10 @@ func setupTestServer(t *testing.T, routerDB *sql.DB, phoneProvider phoneverify.P
 // codes through the delivery channel.
 func SetupTestServerWithPhoneVerificationProviderAndSMTP(t *testing.T, provider phoneverify.Provider, host string, port int, roots *x509.CertPool) *TestServer {
 	t.Helper()
-	return setupTestServerWithSMTP(t, nil, provider, host, port, roots)
+	return setupTestServerWithSMTP(t, nil, provider, host, port, roots, authorityDeps{})
 }
 
-func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phoneverify.Provider, smtpHost string, smtpPort int, roots *x509.CertPool) *TestServer {
+func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phoneverify.Provider, smtpHost string, smtpPort int, roots *x509.CertPool, authority authorityDeps) *TestServer {
 	t.Helper()
 
 	// Ensure handlers that gate test-only behaviour (e.g. writing the plaintext
@@ -231,6 +248,8 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 			// A background #452 cleanup pass would clean bit-62 rows that a
 			// test seeded on purpose.
 			DisableAdministratorOverrideCleanup: true,
+			AuthorityEnroller:                   authority.enroller,
+			AuthorityConfigured:                 authority.configured,
 		},
 	)
 	if err != nil {
