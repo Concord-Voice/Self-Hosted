@@ -1790,14 +1790,11 @@ func NewRouter(
 		)
 
 		// Private Pilot update channel (SaaS-only, TierPremium, single-use ticket).
-		// Ticket minting sits outside RequireClientVersion/RequireAttestation so
-		// an outdated or attestation-revoked Pilot client can still self-update.
+		// Enforces AuthRequired, RequireVerifiedEmail, RequireSessionHeaderMatchesToken,
+		// and RequireAttestation, while staying outside RequireClientVersion so
+		// attested Pilot clients can still self-update.
 		v1.POST("/updates/pilot/ticket",
-			middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
-			middleware.RequireVerifiedEmail(),
-			middleware.RateLimitByUserFailClosed(redis, 20, 1*time.Minute),
-			middleware.RateLimitByIPFailClosed(redis, 60, 1*time.Minute),
-			pilotUpdatesHandler.IssueTicket,
+			pilotTicketHandlers(cfg, redis, db, credFence, log, pilotUpdatesHandler)...,
 		)
 		v1.GET("/updates/pilot/:filename",
 			middleware.RateLimitByIPFailClosed(redis, 60, 1*time.Minute),
@@ -3906,4 +3903,29 @@ func wireServerTierResolver(resolver entitlements.ServerTierResolver, consumers 
 	for _, consumer := range consumers {
 		consumer.SetServerTierResolver(resolver)
 	}
+}
+
+// pilotTicketHandlers builds the middleware chain for POST /updates/pilot/ticket.
+func pilotTicketHandlers(
+	cfg *config.Config,
+	redisClient *redis.Client,
+	db *sql.DB,
+	credFence *credepoch.Fence,
+	log *logger.Logger,
+	pilotUpdatesHandler *updates.PilotHandler,
+) []gin.HandlerFunc {
+	handlers := []gin.HandlerFunc{
+		middleware.AuthRequired(cfg.JWTSecret, redisClient, db, credFence),
+		middleware.RequireVerifiedEmail(),
+	}
+	if cfg.RequireClientAttestation {
+		handlers = append(handlers, middleware.RequireSessionHeaderMatchesToken())
+	}
+	handlers = append(handlers,
+		middleware.RequireAttestation(cfg.RequireClientAttestation, redisClient, log),
+		middleware.RateLimitByUserFailClosed(redisClient, 20, 1*time.Minute),
+		middleware.RateLimitByIPFailClosed(redisClient, 60, 1*time.Minute),
+		pilotUpdatesHandler.IssueTicket,
+	)
+	return handlers
 }
