@@ -794,16 +794,20 @@ func TestPrepareRefusesAnUnreadableStoredRequest(t *testing.T) {
 }
 
 // A readable enroll_new for an account with no binding row is not this
-// receipt's: Apply writes nothing and raises nothing, whatever the state.
+// receipt's: Apply writes nothing and raises nothing, whatever the state, and
+// logs the stale class.
 func TestReceiptIgnoresAnAccountWithNoBinding(t *testing.T) {
 	db, _ := enrollDB(t)
 	built := builtEnrollNew(t)
 	tx, err := db.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
-	signal, err := (&Enroller{}).Apply(t.Context(), tx, built.Bytes, "conflict", nil)
+	logs := &logBuffer{}
+	e := &Enroller{log: slog.New(slog.NewJSONHandler(logs, nil))}
+	signal, err := e.Apply(t.Context(), tx, built.Bytes, "conflict", nil)
 	require.NoError(t, err)
 	assert.Empty(t, signal)
+	assert.Contains(t, logs.String(), `"class":"`+classReceiptStale+`"`)
 	var n int
 	require.NoError(t, tx.QueryRowContext(t.Context(), `SELECT count(*) FROM account_key_bindings WHERE user_id = $1`,
 		built.Parts.Intent.AccountID).Scan(&n))
