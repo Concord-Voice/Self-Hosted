@@ -4,7 +4,6 @@
 **MinIO distribution addendum updated:** 2026-09-27
 **Admin portal family added:** 2026-08-28
 **Concord Voice License:** [Concord Voice Source License 1.1 (CVSL 1.1)](./LICENSE) → AGPL-3.0-or-later on 2030-02-15
-**Audit reference:** [docs/legal/dependency-license-audit.md](docs/legal/dependency-license-audit.md)
 
 This NOTICE file lists the third-party open-source software used by Concord
 Voice and acknowledges the copyright holders of that software, as required by
@@ -53,9 +52,10 @@ Application-dependency license distribution:
 
 Shares are exact counts over the 209 components tabulated below, not estimates.
 The final two rows cover build-time and build-data dependencies, which are not
-part of that 209 and therefore carry no share of it; see
-[docs/legal/dependency-license-audit.md](docs/legal/dependency-license-audit.md)
-for their treatment.
+part of that 209 and therefore carry no share of it.
+
+A check mark means the license is on `LICENSE_ALLOWLIST` in
+[license-check.yml](.github/workflows/license-check.yml).
 
 No GPL, AGPL, SSPL, BUSL, Elastic License, Commons Clause, or other strong
 copyleft / non-commercial dependency is linked into or bundled with the three
@@ -499,13 +499,10 @@ Each table below is sorted the way `license-checker` sorts its CSV: by the full
 `name@version` key, which is why `@types/estree-jsx` precedes `@types/estree`
 (`-` sorts before `@`). Preserve that order so regenerated output diffs cleanly.
 
-See [docs/legal/dependency-license-audit.md](docs/legal/dependency-license-audit.md)
-for the full audit methodology and license-compatibility framework.
-
 ## Contact
 
 For licensing questions about Concord Voice's use of these dependencies,
 contact: [contact-us@concordvoice.com](mailto:contact-us@concordvoice.com).
 
 For licensing questions about Concord Voice itself, see [LICENSE](./LICENSE)
-and [docs/legal/commercial-license.md](docs/legal/commercial-license.md).
+and [Commercial Licensing](https://concordvoice.com/commercial-license).

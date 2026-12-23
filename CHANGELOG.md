@@ -39,6 +39,7 @@ This release simplifies how the media plane gets its voice and video worker.
 ### Fixed
 
 - **Presence:** A user who goes offline or invisible while a call or voice channel is reconnecting no longer disconnects every connected app on that server instance. Only the people who could see that user's activity are updated, including anyone who has since lost access to it. Someone who never saw it is no longer told or disconnected when it ends.
+- **Presence:** Private calls no longer disconnect every connected app on that server instance when they end, when someone hangs up, or when a participant has activity sharing turned off. Only the people who could see the call are updated, including anyone who has since lost access to it.
 
 ### Security
 
