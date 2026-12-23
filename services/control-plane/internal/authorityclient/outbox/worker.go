@@ -84,6 +84,7 @@ type Worker struct {
 	poster          Poster
 	onSecurityEvent func(Key, State)
 	onError         func(op string, err error)
+	receipts        Receipts
 
 	now     func() time.Time
 	randN   func(n int64) int64 // uniform in [0, n)
@@ -98,13 +99,18 @@ type Worker struct {
 // keeps the refusal. onError is called with OpClaim or OpRecord for each
 // database failure, and with OpSend and a *RetryError for each send that
 // leaves the row pending. Neither may be nil, so neither kind of event can be
-// dropped.
-func NewWorker(db *sql.DB, p Poster, onSecurityEvent func(Key, State), onError func(op string, err error)) (*Worker, error) {
+// dropped. receipts runs an op's Receipt in the record transaction of each of
+// its rows; a non-empty ByOp needs OnSignal and no nil Receipt.
+func NewWorker(db *sql.DB, p Poster, onSecurityEvent func(Key, State), onError func(op string, err error),
+	receipts Receipts) (*Worker, error) {
 	if db == nil || p == nil || onSecurityEvent == nil || onError == nil {
 		return nil, errors.New("outbox: NewWorker needs a database, a poster and both hooks")
 	}
+	if err := receipts.check(); err != nil {
+		return nil, err
+	}
 	return &Worker{
-		db: db, poster: p, onSecurityEvent: onSecurityEvent, onError: onError,
+		db: db, poster: p, onSecurityEvent: onSecurityEvent, onError: onError, receipts: receipts,
 		now:     time.Now,
 		randN:   cryptoInt64N,
 		timeout: requestTimeout,
@@ -288,7 +294,13 @@ func (w *Worker) settle(ctx context.Context, c claim, v verdict) error {
 	return nil
 }
 
-// recordFinal is RecordOutcomeTx in its own short transaction.
+// recordFinal is RecordOutcomeTx in its own short transaction, with the
+// receipt of the row's op around it: Prepare, the record, then Apply when the
+// record applied and Prepare returned proceed. An error from either method
+// rolls the whole transaction back, so the row stays pending and is sent
+// again. A non-empty signal goes to OnSignal once the record applied, even
+// when the commit result is unknown. A row whose op has no receipt records as
+// RecordOutcomeTx alone.
 func (w *Worker) recordFinal(ctx context.Context, key Key, o Outcome) (applied bool, err error) {
 	tx, err := w.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -299,12 +311,32 @@ func (w *Worker) recordFinal(ctx context.Context, key Key, o Outcome) (applied b
 			err = errors.Join(err, fmt.Errorf("outbox: roll back record: %w", rbErr))
 		}
 	}()
+	rc, op, body, err := w.receiptFor(ctx, tx, key)
+	if err != nil {
+		return false, err
+	}
+	proceed := false
+	if rc != nil {
+		if proceed, err = rc.Prepare(ctx, tx, body); err != nil {
+			return false, fmt.Errorf("outbox: prepare the %s receipt: %w", op, err)
+		}
+	}
 	applied, err = RecordOutcomeTx(ctx, tx, key, o)
 	if err != nil {
 		return false, err
 	}
-	if err := tx.Commit(); err != nil {
-		return applied, fmt.Errorf("outbox: commit record: %w", err)
+	var signal string
+	if applied && proceed {
+		if signal, err = rc.Apply(ctx, tx, body, string(o.State), o.Body); err != nil {
+			return false, fmt.Errorf("outbox: apply the %s receipt: %w", op, err)
+		}
+	}
+	commitErr := tx.Commit()
+	if signal != "" {
+		w.receipts.OnSignal(key, signal)
+	}
+	if commitErr != nil {
+		return applied, fmt.Errorf("outbox: commit record: %w", commitErr)
 	}
 	return applied, nil
 }
@@ -326,21 +358,7 @@ func (w *Worker) recorded(ctx context.Context, key Key) (Outcome, error) {
 	if err != nil {
 		return Outcome{}, fmt.Errorf("outbox: read outcome: %w", err)
 	}
-	s := State(state)
-	switch {
-	case s == StatePending:
-		return Outcome{}, ErrPending
-	case !s.Final() || len(body) == 0:
-		return Outcome{}, errors.New("outbox: a stored row has an unknown state")
-	}
-	ep, err := parseEndpoint(endpoint)
-	if err != nil {
-		return Outcome{}, fmt.Errorf("outbox: read outcome: %w", err)
-	}
-	if !storedOutcomeHolds(key, ep, s, body) {
-		return Outcome{}, ErrUnverifiedOutcome
-	}
-	return Outcome{State: s, Body: body}, nil
+	return storedOutcome(key, state, endpoint, body)
 }
 
 // ErrUnverifiedOutcome is a resolved row whose stored outcome is not one

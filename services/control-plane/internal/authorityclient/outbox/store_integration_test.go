@@ -172,8 +172,14 @@ func (e *events) securityEvents() []State {
 // fresh rows are due), the largest jitter draw, and p.
 func testWorker(t *testing.T, db *sql.DB, p Poster) (*Worker, *clock, *events) {
 	t.Helper()
+	return testWorkerWith(t, db, p, Receipts{})
+}
+
+// testWorkerWith is testWorker with receipts.
+func testWorkerWith(t *testing.T, db *sql.DB, p Poster, receipts Receipts) (*Worker, *clock, *events) {
+	t.Helper()
 	ev := &events{}
-	w, err := NewWorker(db, p, ev.onSecurity, ev.onError)
+	w, err := NewWorker(db, p, ev.onSecurity, ev.onError, receipts)
 	require.NoError(t, err)
 	var dbNow time.Time
 	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT NOW()`).Scan(&dbNow))

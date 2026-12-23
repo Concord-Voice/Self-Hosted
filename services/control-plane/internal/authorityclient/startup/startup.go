@@ -108,7 +108,8 @@ func launch(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events
 // integration test both build it here, so the test exercises the wiring
 // Start uses.
 func newWorker(db *sql.DB, p outbox.Poster, h *hooks) (*outbox.Worker, error) {
-	return outbox.NewWorker(db, p, h.securityEvent, h.failure)
+	// No op has a receipt yet: the enroll package wires its own here.
+	return outbox.NewWorker(db, p, h.securityEvent, h.failure, outbox.Receipts{})
 }
 
 // nudgingPoster is the worker's poster: the client, and a nudge to the poll
