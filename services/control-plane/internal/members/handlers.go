@@ -16,7 +16,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurefence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
@@ -270,8 +269,9 @@ func (h *Handler) ListMembers(c *gin.Context) {
 
 // memberPublicKeysSQL reads each member's current key and its binding status.
 // The binding is joined without a lock and never filters a member out (spec
-// decision 4).
-const memberPublicKeysSQL = `SELECT sm.user_id, pk.public_key, pk.key_version, ` + keystatus.Select + `
+// decision 4). The status column is keystatus.Select written out, so the
+// query is one literal; a unit test pins the two together.
+const memberPublicKeysSQL = `SELECT sm.user_id, pk.public_key, pk.key_version, COALESCE(b.status, 'unenrolled')
 	 FROM server_members sm
 	 LEFT JOIN LATERAL (
 		SELECT public_key, key_version FROM public_keys

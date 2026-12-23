@@ -2728,6 +2728,13 @@ func (h *Handler) SearchUsers(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"users": results})
 }
 
+// publicKeyWithStatusSQL reads a user's latest key and its binding status.
+// The status column is keystatus.Select written out, so the query is one
+// literal; a unit test pins the two together.
+const publicKeyWithStatusSQL = `SELECT pk.public_key, pk.key_version, COALESCE(b.status, 'unenrolled') FROM public_keys pk
+	 LEFT JOIN account_key_bindings b ON b.user_id = pk.user_id
+	 WHERE pk.user_id = $1 ORDER BY pk.key_version DESC LIMIT 1`
+
 // GetPublicKey returns a user's latest public key (for E2EE key wrapping).
 func (h *Handler) GetPublicKey(c *gin.Context) {
 	targetUserID := c.Param("user_id")
@@ -2737,12 +2744,7 @@ func (h *Handler) GetPublicKey(c *gin.Context) {
 	var publicKey []byte
 	var keyVersion int
 	var keyStatus string
-	err := h.db.QueryRow(
-		`SELECT pk.public_key, pk.key_version, `+keystatus.Select+` FROM public_keys pk
-		 LEFT JOIN account_key_bindings b ON b.user_id = pk.user_id
-		 WHERE pk.user_id = $1 ORDER BY pk.key_version DESC LIMIT 1`,
-		targetUserID,
-	).Scan(&publicKey, &keyVersion, &keyStatus)
+	err := h.db.QueryRow(publicKeyWithStatusSQL, targetUserID).Scan(&publicKey, &keyVersion, &keyStatus)
 
 	if err != nil {
 		if err == sql.ErrNoRows {
