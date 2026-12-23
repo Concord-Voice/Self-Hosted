@@ -480,17 +480,9 @@ func (h *trustHistory) judge(d ac.Delegation, digest []byte) (forked bool, err e
 // after confirmDelay before it is refused. A file that cannot be read or
 // decoded is a *TrustError, and a ctx that ends during the wait is its error.
 func (c *Config) readTrust(ctx context.Context, prev *trustRead, hist *trustHistory, now time.Time) (*trustRead, error) {
-	b, err := credfile.ReadTrustFile(EnvTrustPath, c.trustPath, ac.CapTrust)
+	tr, err := c.loadTrust()
 	if err != nil {
-		return nil, &TrustError{Kind: TrustRead, Err: err}
-	}
-	tr, err := ac.NewTrust(c.anchors)
-	if err != nil {
-		return nil, &TrustError{Kind: TrustDecode, Err: fmt.Errorf("%s: %w", EnvAnchorsPath, err)}
-	}
-	var halt *ac.HaltError
-	if err := tr.AddTrust(b); err != nil && !errors.As(err, &halt) {
-		return nil, &TrustError{Kind: TrustDecode, Err: fmt.Errorf("%s: %w", EnvTrustPath, err)}
+		return nil, err
 	}
 	// Current reports false for a halted trust, which includes one with no
 	// delegation for the current generation.
@@ -527,6 +519,24 @@ func (c *Config) readTrust(ctx context.Context, prev *trustRead, hist *trustHist
 		}
 	}
 	return r, nil
+}
+
+// loadTrust reads the trust file into a fresh Trust. A halted trust is
+// returned like any other, and every error is a *TrustError.
+func (c *Config) loadTrust() (*ac.Trust, error) {
+	b, err := credfile.ReadTrustFile(EnvTrustPath, c.trustPath, ac.CapTrust)
+	if err != nil {
+		return nil, &TrustError{Kind: TrustRead, Err: err}
+	}
+	tr, err := ac.NewTrust(c.anchors)
+	if err != nil {
+		return nil, &TrustError{Kind: TrustDecode, Err: fmt.Errorf("%s: %w", EnvAnchorsPath, err)}
+	}
+	var halt *ac.HaltError
+	if err := tr.AddTrust(b); err != nil && !errors.As(err, &halt) {
+		return nil, &TrustError{Kind: TrustDecode, Err: fmt.Errorf("%s: %w", EnvTrustPath, err)}
+	}
+	return tr, nil
 }
 
 // checkCAK runs accept on d. The refusals that need no CAK come first, and
