@@ -40,6 +40,7 @@ This release simplifies how the media plane gets its voice and video worker. One
 
 - **Media:** A 1 GiB file no longer fails with `429` "Upload byte budget exhausted" when another chunked upload came first. Each user can now start 4 GiB of chunked uploads per 10 minutes instead of 1 GiB, so one window again holds four files of the largest plan size.
 - **Presence:** A user who goes offline or invisible while a call or voice channel is reconnecting no longer disconnects every connected app on that server instance. Only the people who could see that user's activity are updated, including anyone who has since lost access to it. Someone who never saw it is no longer told or disconnected when it ends.
+- **Presence:** Private calls no longer disconnect every connected app on that server instance when they end, when someone hangs up, or when a participant has activity sharing turned off. Only the people who could see the call are updated, including anyone who has since lost access to it.
 
 ## [0.6.0] - 2026-12-22
 

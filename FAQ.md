@@ -50,7 +50,7 @@ See the full text in [LICENSE](./LICENSE).
 - You're using the **hosted SaaS** at [concordvoice.com](https://concordvoice.com) (subject to its [Terms of Service](https://concordvoice.com/terms))
 - You're running the **unmodified Concord Voice apps** to connect to Concord Voice or to a properly licensed server, even as a business or government body
 
-If you're a **for-profit business** or **governmental entity** that wants to self-host, you need a commercial license. See [Commercial Licensing](./docs/legal/commercial-license.md).
+If you're a **for-profit business** or **governmental entity** that wants to self-host, you need a commercial license. See [Commercial Licensing](https://concordvoice.com/commercial-license).
 
 ---
 
@@ -64,7 +64,7 @@ You **don't need a license** if you're:
 - An educational institution
 - An individual using it for personal/family use
 
-See [docs/legal/commercial-license.md](./docs/legal/commercial-license.md) for program details.
+See [Commercial Licensing](https://concordvoice.com/commercial-license) for program details.
 
 ---
 
@@ -221,7 +221,7 @@ If you're unsure whether your intended use is a Competing Use, contact contact-u
 | Building integrations/bots                | No (complementary services allowed) |
 | Using the hosted SaaS API                 | Subject to [Terms of Service](https://concordvoice.com/terms) |
 
-**When in doubt**, email contact-us@concordvoice.com for clarification, or see the full [commercial license program documentation](./docs/legal/commercial-license.md).
+**When in doubt**, email contact-us@concordvoice.com for clarification, or see the full [commercial license program documentation](https://concordvoice.com/commercial-license).
 
 ---
 
@@ -300,7 +300,7 @@ One limit worth stating plainly: deleting a message removes it from the live
 service, but ciphertext already captured in an operator's backups can persist
 there until those backups age out. It stays encrypted, and the operator still
 cannot read it. Backup retention and restoration are separate operator
-obligations — see the [Privacy Policy](./docs/privacy-policy.md).
+obligations — see the [Privacy Policy](https://concordvoice.com/privacy-policy).
 
 ---
 
@@ -887,7 +887,6 @@ npm run dev
 
 - **README:** [README.md](./README.md) - Project overview
 - **TODO:** [[internal]](.[internal]) - Current priorities
-- **ROADMAP:** [ROADMAP.md](./ROADMAP.md) - Long-term plan
 - **Contributing:** [.github/CONTRIBUTING.md](./.github/CONTRIBUTING.md) - Development guidelines
 - **Security:** [.github/SECURITY.md](./.github/SECURITY.md) - Security policy
 - **Architecture:** [docs/architecture.md](./docs/architecture.md) - System design

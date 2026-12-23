@@ -115,6 +115,44 @@ func createSettingsServerMembers(t *testing.T, db *sql.DB, serverID uuid.UUID, c
 	return userIDs
 }
 
+// A finished call names its possible viewers, and nobody else on the replica.
+func TestActivityService_EndedPrivateCallClearsOnlyConnectedPossibleViewers(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	redisClient, redisCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(dbCleanup)
+	t.Cleanup(redisCleanup)
+	senderID := testhelpers.CreateUser(t, db)
+	_, serverID, _ := createServerVoiceBuilderFixtureForUser(t, db, senderID, "Ended call peers", "Voice")
+	peers := createSettingsServerMembers(t, db, serverID, 2)
+	viewerID, offlineID := peers[0], peers[1]
+	unrelatedID := testhelpers.CreateUser(t, db)
+	participantID := testhelpers.CreateUser(t, db)
+	conversationID := uuid.New()
+	lifecycleAt := time.Date(2026, 10, 20, 11, 0, 0, 0, time.UTC)
+	createPrivateCallBuilderFixture(t, db, conversationID, false, map[uuid.UUID]time.Time{
+		senderID: lifecycleAt, participantID: lifecycleAt,
+	})
+	store := presence.NewActivityStore(redisClient)
+	delivery := &connectedSettingsActivityDelivery{
+		connectedUserIDs: []uuid.UUID{senderID, participantID, unrelatedID, viewerID},
+	}
+	service := presence.NewActivityService(
+		presencehistory.NewService(nil, presencehistory.DisclosureState{}, false),
+		presence.NewActivityBuilder(db, &activityLeaseVerifier{match: true}, store), store, db,
+		activitySnapshotVisibility{allow: true}, delivery, permitAllPresence{},
+	)
+
+	require.NoError(t, service.ClearEndedPrivateCall(
+		context.Background(), conversationID, uuid.New(), []uuid.UUID{senderID},
+	))
+
+	assert.Zero(t, delivery.all)
+	require.Len(t, delivery.plans, 1)
+	assert.Contains(t, delivery.plans[0].ClearRecipients, viewerID)
+	assert.NotContains(t, delivery.plans[0].ClearRecipients, unrelatedID)
+	assert.NotContains(t, delivery.plans[0].ClearRecipients, offlineID)
+}
+
 func TestActivitySettingsResolver_PrivateCallFiltersConnectedServerPeersBeforeLimit(t *testing.T) {
 	db, dbCleanup := testhelpers.SetupTestDB(t)
 	redisClient, redisCleanup := testhelpers.SetupTestRedis(t)
