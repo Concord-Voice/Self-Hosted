@@ -8919,6 +8919,8 @@ paths:
                 properties:
                   directory:
                     $ref: '#/components/schemas/ServerDirectoryConfig'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Insufficient permissions
           content:
@@ -9007,6 +9009,8 @@ paths:
                 properties:
                   message:
                     type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Insufficient permissions
           content:
@@ -9050,6 +9054,8 @@ paths:
                 properties:
                   invite_code:
                     type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '409':
           description: Server is not currently listed (`not_listed`)
           content:
@@ -9092,6 +9098,8 @@ paths:
       responses:
         '200':
           description: Server delisted
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Invalid admin token
         '404':
@@ -9130,6 +9138,8 @@ paths:
       responses:
         '200':
           description: Server reinstated
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Invalid admin token
         '404':
@@ -18393,6 +18403,8 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/ChannelGroup'
+        '400':
+          $ref: '#/components/responses/BadRequest'
     post:
       tags:
       - ChannelGroups
@@ -18426,6 +18438,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ChannelGroup'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           description: Missing, invalid, or stale bearer token
           content:
@@ -18478,6 +18492,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ChannelGroup'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           description: Missing, invalid, or stale bearer token
           content:
@@ -18510,6 +18526,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           description: Missing, invalid, or stale bearer token
           content:
@@ -18544,6 +18562,8 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/Channel'
+        '400':
+          $ref: '#/components/responses/BadRequest'
   /servers/{id}/channels/reorder:
     put:
       tags:
@@ -18591,6 +18611,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           description: Missing, invalid, or stale bearer token
           content:
@@ -18629,6 +18651,8 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/ServerInviteWithCreator'
+        '400':
+          $ref: '#/components/responses/BadRequest'
     post:
       tags:
       - Invites
@@ -18659,6 +18683,8 @@ paths:
                 properties:
                   invite:
                     $ref: '#/components/schemas/ServerInvite'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Insufficient permissions
           content:
@@ -18692,6 +18718,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
   /servers/{id}/vanity-invite:
     get:
       tags:
@@ -18871,6 +18899,8 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/MemberWithUser'
+        '400':
+          $ref: '#/components/responses/BadRequest'
     post:
       tags:
       - Members
@@ -18900,6 +18930,8 @@ paths:
                 properties:
                   member:
                     $ref: '#/components/schemas/ServerMember'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Insufficient permissions
           content:
@@ -18941,6 +18973,8 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/MemberPublicKey'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Not a member of this server
           content:
@@ -18989,6 +19023,8 @@ paths:
                 properties:
                   member:
                     $ref: '#/components/schemas/ServerMember'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Insufficient permissions
           content:
@@ -19051,6 +19087,8 @@ paths:
                     type: string
                   purge:
                     $ref: '#/components/schemas/PurgeOutcome'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           description: Missing, invalid, or stale bearer token
           content:
@@ -19351,6 +19389,8 @@ paths:
                       messages, manage dev resources) at every
                       resolver exit, in `ListServers`, and at the role-assignment
                       pre-check, until they enroll.
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: >-
             Not a member (the membership refusal), or a member who is neither
