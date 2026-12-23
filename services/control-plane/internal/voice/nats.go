@@ -3670,10 +3670,10 @@ func (s *NATSSubscriber) deleteCapturedPrivateActivityGenerations(
 				fmt.Errorf("inspect captured private activity generation: %w", inspectErr),
 			)
 		case !currentFound:
-			deleteErr = errors.Join(
-				deleteErr,
-				errors.New("captured private activity generation absent after compare-delete miss"),
-			)
+			// Something else retired it after the capture, most often the
+			// suppression of a peer who just went offline or invisible, which
+			// clears that peer's viewers itself. Every caller here republishes
+			// the visible participants next, so this is not a failure.
 		case current.SourceVersion <= generation.SourceVersion:
 			deleteErr = errors.Join(
 				deleteErr,
