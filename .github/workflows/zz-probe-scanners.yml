@@ -1,0 +1,23 @@
+name: ZZ probe scanners
+on:
+  push:
+    branches: [claude/scan-pin-upload-ids-1797987935]
+permissions:
+  contents: read
+jobs:
+  govulncheck:
+    uses: Concord-Voice/Self-Hosted/.github/workflows/govulncheck.yml@b8ee0120ccc62ade315fa5b405fe54e31db1f0df
+    permissions: {contents: read, security-events: write, actions: read}
+  eslint:
+    uses: Concord-Voice/Self-Hosted/.github/workflows/eslint-sarif.yml@b8ee0120ccc62ade315fa5b405fe54e31db1f0df
+    permissions: {contents: read, security-events: write, actions: read}
+  ids:
+    needs: [govulncheck, eslint]
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GO_ID: ${{ needs.govulncheck.outputs.sarif-id }}
+          ESLINT_ID: ${{ needs.eslint.outputs.sarif-id }}
+        run: |
+          echo "govulncheck=$GO_ID eslint=$ESLINT_ID"
+          test -n "$GO_ID" && test -n "$ESLINT_ID"
