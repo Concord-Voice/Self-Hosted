@@ -276,7 +276,7 @@ func (f *fixture) as(t *testing.T, user string) context.Context {
 
 // revoke terminalizes the login family of ctx's identity as a logout or a
 // revoke-one does, which leaves the credential epoch as it was.
-func (f *fixture) revoke(t *testing.T, ctx context.Context) {
+func (f *fixture) revoke(ctx context.Context, t *testing.T) {
 	t.Helper()
 	identity, ok := loginfamily.AccessIdentityFromContext(ctx)
 	require.True(t, ok)
@@ -315,7 +315,7 @@ func TestRevokedSessionIs401OnBothRoutes(t *testing.T) {
 	f := newSubmitFixture(t)
 	a := f.newAccount(t, "")
 	revoked := f.as(t, a.user)
-	f.revoke(t, revoked)
+	f.revoke(revoked, t)
 	before := challengeDigestOf(t, f.db, a.user)
 	require.NotNil(t, before)
 
