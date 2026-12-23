@@ -235,15 +235,27 @@ func TestVerifyPublishedDuringAnOutage(t *testing.T) {
 	assert.Equal(t, VerdictVerified, l.VerifyPublished(b, a.Realm.ID, account), "the first good read ends it")
 }
 
-func TestVerifyPublishedKeepsTheTrustOnARefusedRead(t *testing.T) {
+// A signing refusal is about this client, not about the authority's chain. N+1
+// raises min_valid_serial and lists a CAK the client does not hold, so the
+// read is refused (cak_unlisted). A result signed under N must still be judged
+// against N+1's high-water mark, never verified against the older Trust.
+func TestVerifyPublishedUsesARefusedReadsTrust(t *testing.T) {
 	a, l := startAuthority(t)
-	b, account, _ := enroll(t, a)
 	n := a.Realm.Current
+	b, account, serial := enroll(t, a)
+	require.Equal(t, n.D.Serial, serial, "the authority signed under N")
 	l.apply(goodRead(t, a.Realm, n), nil, false)
-	refused := goodRead(t, a.Realm, n)
-	refused.trust, refused.refusal = nil, RefusalWindow
+	require.Equal(t, VerdictVerified, l.VerifyPublished(b, a.Realm.ID, account), "control")
+
+	other := authoritytest.Point(newKey(t))
+	n1 := a.Realm.NextDelegation(t, func(d *ac.Delegation) { d.CAKPublicKeys = [][]byte{other} })
+	require.Equal(t, n1.D.Serial, n1.D.MinValidSerial, "N+1 raises min_valid_serial past N")
+	refused := goodRead(t, a.Realm, n, n1)
+	refused.refusal = RefusalCAKUnlisted
 	l.apply(refused, nil, false)
-	assert.Equal(t, VerdictVerified, l.VerifyPublished(b, a.Realm.ID, account), "a refused read keeps the previous Trust")
+	assert.NotEqual(t, VerdictVerified, l.VerifyPublished(b, a.Realm.ID, account),
+		"a result under N is not verified once N+1 superseded it")
+	assert.Equal(t, VerdictSuperseded, l.VerifyPublished(b, a.Realm.ID, account))
 }
 
 func TestVerifyPublishedNewDelegationNotYetRead(t *testing.T) {

@@ -93,9 +93,10 @@ type snapshot struct {
 	// unreadable is an outage of the trust file: its last trustFailLimit
 	// reads failed.
 	unreadable bool
-	// trust is the newest good read's Trust, for VerifyPublished: a read with
-	// no refusal publishes its own, a refused read keeps the previous one, and
-	// a halt or an outage publishes nil. It is never part of an issued Config.
+	// trust is the newest read's Trust, for VerifyPublished: every read that
+	// is not halted publishes its own, a signing refusal included; a halt or an
+	// outage publishes nil, and a failed or rolled-back read changes nothing.
+	// It is never part of an issued Config.
 	trust *ac.Trust
 
 	// The signing view, derived from the fields above by view.
@@ -277,9 +278,11 @@ func (s *snapshot) take(r *trustRead, realm string, now time.Time, tr *transitio
 		return
 	}
 	s.points = pointSet(r.points)
-	if r.refusal == "" {
-		s.trust = r.trust
-	}
+	// A refusal is about signing under the read's delegation, not about the
+	// authority's chain: the read's Trust is authenticated under the anchors
+	// either way, and keeping an older one would verify against a stale
+	// high-water mark.
+	s.trust = r.trust
 	if r.candidate != nil {
 		s.view(realm, now)
 		s.accepted = admit(s.accepted, s.match, r.candidate)
