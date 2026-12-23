@@ -379,6 +379,9 @@ type RouterDependencies struct {
 	// configured. Sign-up then writes the registration marker, so a new account
 	// may enroll its key with the authority after sign-in.
 	AuthorityConfigured bool
+	// AuthorityEnroller backs POST /users/me/keys/enrollment and its challenge
+	// route. Nil answers both 404 authority_not_configured.
+	AuthorityEnroller users.AuthorityEnroller
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
 	Store                media.ObjectStore
@@ -1209,6 +1212,7 @@ func NewRouter(
 	usersHandler.SetRedis(redis)
 	usersHandler.SetPasswordVerifier(authHandler)
 	usersHandler.SetTier1ErasureWake(dependencies.Tier1ErasureWake)
+	usersHandler.SetAuthorityEnroller(dependencies.AuthorityEnroller)
 	requireStepUpBudgetWired(log, usersHandler)
 	usersHandler.SetPresenceHistory(presenceHistoryService)
 	usersHandler.SetActivitySettingsSuppressor(activityService)
@@ -2382,6 +2386,17 @@ func NewRouter(
 				userRoutes.PUT("/me/keys",
 					middleware.RateLimitByUser(redis, 3, 1*time.Minute),
 					usersHandler.ReplaceMyKeys,
+				)
+
+				// Enroll the E2EE key with the account authority, after the
+				// challenge that proves the private key is held
+				userRoutes.POST("/me/keys/enrollment/challenge",
+					middleware.RateLimitByUser(redis, 3, 1*time.Minute),
+					usersHandler.EnrollMyKeyChallenge,
+				)
+				userRoutes.POST("/me/keys/enrollment",
+					middleware.RateLimitByUser(redis, 3, 1*time.Minute),
+					usersHandler.EnrollMyKey,
 				)
 
 				// Change password (5 requests per minute - sensitive)

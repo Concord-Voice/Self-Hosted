@@ -126,6 +126,9 @@ type Handler struct {
 	// its pre-#2446 behaviour.
 	graphPresence     presencecapture.GraphPresenceCapture
 	voiceNSFWEnforcer VoiceNSFWEnforcer
+
+	// authorityEnroller backs the key enrollment routes. Nil answers 404.
+	authorityEnroller AuthorityEnroller
 }
 
 // NewHandler creates a new user handler.
