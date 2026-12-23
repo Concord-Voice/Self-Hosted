@@ -169,6 +169,8 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 		// immediately on an empty minimum, so those suites' greenness carried no
 		// information about the gate. A test opts in with t.Setenv.
 		ClientMinVersion: os.Getenv("TEST_CLIENT_MIN_VERSION"),
+		// Empty by default, so the directory admin routes answer 503.
+		DirectoryAdminToken: os.Getenv("TEST_DIRECTORY_ADMIN_TOKEN"),
 	}
 	if phoneProvider != nil {
 		values := map[string]string{

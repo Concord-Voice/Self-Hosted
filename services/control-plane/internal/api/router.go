@@ -47,6 +47,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/purge"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servercapabilities"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
@@ -2162,6 +2163,7 @@ func NewRouter(
 			adminDirectory.Use(
 				middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
 				directoryHandler.AdminGate(),
+				requestid.CanonicalServerParams(),
 			)
 			{
 				adminDirectory.POST("/servers/:id/delist", directoryHandler.AdminDelistServer)
@@ -2557,6 +2559,7 @@ func NewRouter(
 
 			// Server routes
 			serverRoutes := protected.Group("/servers")
+			serverRoutes.Use(requestid.CanonicalServerParams())
 			{
 				// List user's servers (30 requests per minute)
 				serverRoutes.GET("",

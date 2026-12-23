@@ -36,6 +36,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/vanityinvite"
@@ -1686,10 +1687,13 @@ func validateTier1Context(c *gin.Context, h *Handler, userID, purpose string) (s
 			c.JSON(http.StatusBadRequest, gin.H{"error": "server_id is required"})
 			return "", "", false
 		}
-		if _, err := uuid.Parse(serverID); err != nil {
+		// The id names the stored object, so every spelling must give one key.
+		canonical, err := requestid.Canonical(serverID)
+		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid server_id"})
 			return "", "", false
 		}
+		serverID = canonical
 		if !h.userCanManageServer(c, userID, serverID) {
 			return "", "", false
 		}
@@ -1700,10 +1704,12 @@ func validateTier1Context(c *gin.Context, h *Handler, userID, purpose string) (s
 			c.JSON(http.StatusBadRequest, gin.H{"error": "conversation_id is required"})
 			return "", "", false
 		}
-		if _, err := uuid.Parse(conversationID); err != nil {
+		canonical, err := requestid.Canonical(conversationID)
+		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid conversation_id"})
 			return "", "", false
 		}
+		conversationID = canonical
 		if !h.userIsDMAdmin(c, userID, conversationID) {
 			return "", "", false
 		}
