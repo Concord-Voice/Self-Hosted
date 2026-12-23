@@ -93,7 +93,7 @@ or Go module cache and is not duplicated here.
 **Exception — the admin portal bundle.** Only the compiled `dist` output is
 copied out of the `admin-ui-builder` stage, so that family's `node_modules`
 (and the license texts inside it) stay in the builder stage and never reach the
-runtime image. Attribution for those four packages therefore rests on the
+runtime image. Attribution for those six packages therefore rests on the
 Admin Portal table in this file and the canonical SPDX URLs above, not on
 shipped `node_modules`.
 
