@@ -53,10 +53,11 @@ sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets
 
 ## Acceptance scope
 
-The [protected KVM run](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46990619839) passed on the exact published archive. Local Ubuntu checks covered service startup, health and port checks, retention of all four named volumes when switching to the published archive, and authenticated TURN relay over UDP and TCP. Temporary public HTTPS tunnels passed hostname and TLS verification, nginx and API health, media polling and the WebSocket upgrade.
+The [protected KVM run](https://github.com/Concord-Voice/Self-Hosted/actions/runs/51309501297) passed on the exact published v0.6.0 archive. On a disposable Ubuntu guest it covered installation, the served TLS certificate, port bindings, stopping and restarting with data kept, the update from v0.5.0, and the rollback to v0.5.0 with its backup.
 
-The [maintainer acceptance receipt](https://github.com/Concord-Voice/Self-Hosted/issues/74#issuecomment-7362976816) leaves these checks unverified on the published archive.
+These checks are unverified on the v0.6.0 archive:
 
+- Public HTTPS access and TURN relay. Both passed through temporary tunnels or locally on [v0.4.0](https://github.com/Concord-Voice/Self-Hosted/issues/74#issuecomment-7362976816) only.
 - Direct internet TURN and media UDP, including provider firewall and NAT behavior.
 - ACME issuance and renewal on a deployment-owned hostname.
 - Public SMTP registration, packaged Desktop system-CA trust, and a two-client call.
