@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -29,7 +30,10 @@ const (
 // A request with neither Origin nor Sec-Fetch-Site passes: command-line clients
 // and browsers without fetch metadata look like that. Authentication still
 // applies to it.
-func AdminSameOrigin(adminOrigins []string) gin.HandlerFunc {
+//
+// The request's Host is not checked, since a proxy may rewrite it. Keeping
+// /admin off the user-facing hosts is the proxy's job.
+func AdminSameOrigin(adminOrigins []string, log *slog.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if !isAdminPath(c.Request.URL.Path) || isAdminSameOriginRequest(c.Request, adminOrigins) {
 			c.Next()
@@ -41,6 +45,7 @@ func AdminSameOrigin(adminOrigins []string) gin.HandlerFunc {
 			Severity:  securityevent.SeverityMedium,
 			Reason:    securityevent.ReasonOriginRejected,
 		})
+		log.Warn("admin request refused as cross-origin; if it came from the admin console, check ADMIN_WEBAUTHN_RP_ORIGINS")
 		c.Header("Cache-Control", "private, no-store")
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross_origin_request"})
 	}

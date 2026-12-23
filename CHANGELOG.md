@@ -42,7 +42,7 @@ This release simplifies how the media plane gets its voice and video worker.
 
 ### Security
 
-- **Admin console:** The server now accepts browser requests to `/admin` only from the console's own address, as listed in `ADMIN_WEBAUTHN_RP_ORIGINS`. Requests from the origins in `ALLOWED_ORIGINS` get a 403.
+- **Admin console:** The server now accepts browser requests to `/admin` only from the console's own address, as listed in `ADMIN_WEBAUTHN_RP_ORIGINS`. Requests from the origins in `ALLOWED_ORIGINS` get a 403. Links and bookmarks to the console still open it.
 
 ## [0.6.0] - 2026-12-22
 

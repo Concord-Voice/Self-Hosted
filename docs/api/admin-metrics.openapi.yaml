@@ -245,8 +245,8 @@ components:
     CloudflareAccessForbidden:
       description: >-
         Missing or invalid Cloudflare Access assertion, with an empty body; or a
-        browser request from an origin other than the admin console, with
-        `cross_origin_request`
+        browser request from an origin other than the admin console, or one that
+        opens an API address directly, with `cross_origin_request`
       headers:
         Cache-Control:
           $ref: '#/components/headers/CacheControl'

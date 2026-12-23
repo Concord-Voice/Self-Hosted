@@ -179,7 +179,6 @@ func TestNewRouter_AdminRoutesRefuseUserOrigins(t *testing.T) {
 	}
 
 	origins := append(adminRoutesUserOrigins(), adminRoutesUnlisted)
-	requests := 0
 	for _, route := range adminRoutes {
 		target := adminRoutesTarget(route.Path)
 		t.Run(route.Method+" "+route.Path, func(t *testing.T) {
@@ -187,18 +186,15 @@ func TestNewRouter_AdminRoutesRefuseUserOrigins(t *testing.T) {
 				t.Run(origin, func(t *testing.T) {
 					refused(t, serveAdminRoute(router, route.Method, target, origin, "same-site"))
 					refused(t, serveAdminRoute(router, http.MethodOptions, target, origin, ""))
-					requests += 2
 				})
 			}
 			t.Run("fetch metadata only", func(t *testing.T) {
 				refused(t, serveAdminRoute(router, route.Method, target, "", "same-site"))
-				requests++
 			})
 			t.Run("console origin control", func(t *testing.T) {
 				w := serveAdminRoute(router, route.Method, target, adminRoutesConsoleOrigin, "same-origin")
 				assert.NotEqual(t, adminRoutesRefusal, adminRoutesErrorCode(w))
 				assert.NotEqual(t, http.StatusNotFound, w.Code, "control must reach a registered route")
-				requests++
 				recorder.events = nil
 			})
 		})
@@ -211,7 +207,6 @@ func TestNewRouter_AdminRoutesRefuseUserOrigins(t *testing.T) {
 		assert.Equal(t, "/admin/", w.Header().Get("Location"))
 		assert.Empty(t, w.Header().Get("Access-Control-Allow-Origin"))
 	})
-	t.Logf("%d /admin routes, %d requests, %d console handlers", len(adminRoutes), requests, adminHandlers)
 
 	t.Run("user origin keeps CORS outside the console", func(t *testing.T) {
 		for _, origin := range adminRoutesUserOrigins() {

@@ -40,7 +40,8 @@ func (h *Handler) AcknowledgeSignInNotice(c *gin.Context) {
 		c.AbortWithStatus(http.StatusUnauthorized)
 		return
 	}
-	if !hasJSONBody(c.Request) {
+	mediaType, _, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
+	if err != nil || mediaType != contentTypeJSON {
 		c.JSON(http.StatusForbidden, gin.H{"error": "forbidden"})
 		return
 	}
@@ -68,10 +69,4 @@ func (h *Handler) AcknowledgeSignInNotice(c *gin.Context) {
 		h.log.Error("admin sign-in notice acknowledgement failed", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": msgInternalError})
 	}
-}
-
-// hasJSONBody reports whether r declares a JSON body.
-func hasJSONBody(r *http.Request) bool {
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	return err == nil && mediaType == contentTypeJSON
 }
