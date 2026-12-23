@@ -54,9 +54,9 @@ var ErrBound = errors.New("keystatus: the key is bound to an authority enrollmen
 const (
 	markRegisteredSQL = `INSERT INTO account_key_bindings (user_id, status, registered_at)
 		VALUES ($1, 'unenrolled', NOW())`
-	// statusSQL is shared by the pool read and, with forShare, the locked read.
-	statusSQL = `SELECT status FROM account_key_bindings WHERE user_id = $1`
-	forShare  = ` FOR SHARE`
+	// statusSQL is the pool read, and statusForShareSQL the locked read.
+	statusSQL         = `SELECT status FROM account_key_bindings WHERE user_id = $1`
+	statusForShareSQL = `SELECT status FROM account_key_bindings WHERE user_id = $1 FOR SHARE`
 
 	supersedeLockSQL = `SELECT status, request_id FROM account_key_bindings WHERE user_id = $1 FOR UPDATE`
 	// A superseded row keeps its request fields. Only a blocked row may carry
@@ -88,7 +88,7 @@ func MarkRegisteredTx(ctx context.Context, tx *sql.Tx, userID string) error {
 // RefuseIfBoundTx reads the binding FOR SHARE in tx and returns ErrBound when
 // the key is bound. Any other error is a failed read, not a refusal.
 func RefuseIfBoundTx(ctx context.Context, tx *sql.Tx, userID string) error {
-	return refuseIfBound(tx.QueryRowContext(ctx, statusSQL+forShare, userID))
+	return refuseIfBound(tx.QueryRowContext(ctx, statusForShareSQL, userID))
 }
 
 // RefuseIfBound is RefuseIfBoundTx on the pool, with no lock. It suits a
