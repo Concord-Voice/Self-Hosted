@@ -100,7 +100,10 @@ func (h *Handler) emailPhonePairReadyTx(ctx context.Context, tx *sql.Tx, userID 
 		return false, nil
 	}
 	strands, err := pairStrandsSignInTx(ctx, tx, userID, restricted)
-	return !strands, err
+	if err != nil {
+		return false, err
+	}
+	return !strands, nil
 }
 
 // Pairing adds a recovery requirement without overwriting the user's

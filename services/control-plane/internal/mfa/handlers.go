@@ -18,6 +18,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/backuphash"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/devicerecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
@@ -775,11 +776,13 @@ var errWebAuthnCredentialLimit = errors.New("WebAuthn credential limit reached")
 // also the first-activation rule: mfa_enabled_at is set only on a NULL → on
 // transition (pre-existing sessions are challenged on their next refresh) and
 // cleared when MFA goes fully off, so re-enabling later stamps a fresh one.
+// clock_timestamp(), not NOW(): NOW() is when the transaction began, which can
+// be before a session minted while this one waited for the users row lock.
 const mfaFlagsExactSQL = `
 	UPDATE users
 	SET mfa_methods    = $1::text[],
 	    mfa_enabled    = cardinality($1::text[]) > 0,
-	    mfa_enabled_at = CASE WHEN cardinality($1::text[]) > 0 THEN COALESCE(mfa_enabled_at, NOW()) END
+	    mfa_enabled_at = CASE WHEN cardinality($1::text[]) > 0 THEN COALESCE(mfa_enabled_at, clock_timestamp()) END
 	WHERE id = $2`
 
 // mfaFlagsDegradedSQL writes the flags when the email/SMS state could not be
@@ -793,20 +796,24 @@ const mfaFlagsDegradedSQL = `
 	        WHERE m IN ('email', 'sms') AND m <> ALL ($1::text[])),
 	    mfa_enabled    = cardinality($1::text[]) > 0 OR mfa_methods && ARRAY['email', 'sms'],
 	    mfa_enabled_at = CASE WHEN cardinality($1::text[]) > 0 OR mfa_methods && ARRAY['email', 'sms']
-	                          THEN COALESCE(mfa_enabled_at, NOW()) END
+	                          THEN COALESCE(mfa_enabled_at, clock_timestamp()) END
 	WHERE id = $2`
 
-// mfaNeverEnabled reports whether MFA has never been active on the account.
-// Read it before the enable's flag-sync transaction writes
-// users.mfa_enabled_at. A read error answers false, which keeps the pre-MFA
-// challenge.
-func (h *Handler) mfaNeverEnabled(ctx context.Context, userID string) bool {
-	var never bool
-	if err := h.db.QueryRowContext(ctx, `SELECT mfa_enabled_at IS NULL FROM users WHERE id = $1`, userID).Scan(&never); err != nil {
-		h.log.Error("Failed to read MFA enablement for the enrollment upgrade", "user_id", userID, "error", err)
-		return false
+// guardEnrollmentTx re-checks, under the users lock a factor write just took,
+// the session that is finishing an enrollment, and reports whether MFA has
+// never been active. A finish step asks for no credential, so it rests on that
+// session: one revoked while the write waited gets errSubjectGone.
+func guardEnrollmentTx(ctx context.Context, tx *sql.Tx, userID, tokenEpoch string) (neverEnabled bool, err error) {
+	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
+		if errors.Is(err, credepoch.ErrEpochMismatch) {
+			return false, errSubjectGone
+		}
+		return false, fmt.Errorf("guard MFA enrollment session: %w", err)
 	}
-	return never
+	if err := tx.QueryRowContext(ctx, `SELECT mfa_enabled_at IS NULL FROM users WHERE id = $1`, userID).Scan(&neverEnabled); err != nil {
+		return false, fmt.Errorf("read MFA enablement for the enrollment upgrade: %w", err)
+	}
+	return neverEnabled, nil
 }
 
 // grantEnrollmentUpgrade exempts the enrolling session from the pre-MFA refresh
@@ -818,10 +825,23 @@ func (h *Handler) grantEnrollmentUpgrade(ctx context.Context, userID, sessionID 
 	if sessionID == "" {
 		return
 	}
-	if err := h.redis.Set(ctx, auth.MFAUpgradeBypassKey(userID, sessionID), "1", mfaUpgradeBypassTTL).Err(); err != nil {
+	if err := h.setUpgradeBypass(ctx, userID, sessionID); err != nil {
 		// The enable succeeded; this session is simply challenged as before.
 		h.log.Error("Failed to exempt the enrolling session from the MFA upgrade challenge", "user_id", userID, "error", err)
 	}
+}
+
+// setUpgradeBypass records that a session proved a factor of the MFA enable now
+// in force. With MFA off there is no challenge to pass, so nothing is written.
+func (h *Handler) setUpgradeBypass(ctx context.Context, userID, sessionID string) error {
+	var enabledAt sql.NullTime
+	if err := h.db.QueryRowContext(ctx, `SELECT mfa_enabled_at FROM users WHERE id = $1`, userID).Scan(&enabledAt); err != nil {
+		return fmt.Errorf("read MFA enablement for the upgrade bypass: %w", err)
+	}
+	if !enabledAt.Valid {
+		return nil
+	}
+	return h.redis.Set(ctx, auth.MFAUpgradeBypassKey(userID, sessionID), auth.MFAUpgradeBypassValue(enabledAt.Time), mfaUpgradeBypassTTL).Err()
 }
 
 // emailSmsState is the Redis half of the flags, read before a transaction.
@@ -957,8 +977,50 @@ func (h *Handler) failMFAFactorWrite(c *gin.Context, logMsg, body string, err er
 		c.JSON(http.StatusUnauthorized, gin.H{"error": stepup.ErrMsgSessionNoLongerValid})
 		return
 	}
+	if errors.Is(err, errFactorAddedDuringSetup) {
+		c.JSON(http.StatusConflict, gin.H{"error": "Another MFA method was added after this setup began. Start setup again."})
+		return
+	}
+	if errors.Is(err, errTOTPAlreadyConfirmed) {
+		c.JSON(http.StatusConflict, gin.H{"error": "TOTP is already enabled. Disable it first to re-enroll."})
+		return
+	}
+	if errors.Is(err, errActivationInProgress) {
+		c.JSON(http.StatusConflict, gin.H{"error": "This code is already being checked. Try again."})
+		return
+	}
+	if errors.Is(err, errNoInlineFactor) {
+		c.JSON(http.StatusConflict, gin.H{"error": "Enable a Standard or higher MFA method first"})
+		return
+	}
 	h.log.Error(logMsg, "error", err)
 	c.JSON(http.StatusInternalServerError, gin.H{"error": body})
+}
+
+var errActivationInProgress = errors.New("an email/SMS activation is already running")
+
+// errNoInlineFactor refuses an email/SMS activation with no inline factor (D1).
+var errNoInlineFactor = errors.New("no inline MFA factor is enrolled")
+
+// errFactorAddedDuringSetup refuses a setup opened by the password alone once
+// the account has an authenticator app or security key. Finishing it would add
+// a factor that never answered the existing one.
+var errFactorAddedDuringSetup = errors.New("an inline MFA factor was added after this setup began")
+
+// refuseUnprovedSetupTx applies errFactorAddedDuringSetup under the users lock.
+// mfaProved is whether the setup's own step-up verified an MFA code.
+func refuseUnprovedSetupTx(ctx context.Context, tx *sql.Tx, userID string, mfaProved bool) error {
+	if mfaProved {
+		return nil
+	}
+	methods, err := stepup.InlineMFAMethods(ctx, tx, userID)
+	if err != nil {
+		return err
+	}
+	if len(methods) > 0 {
+		return errFactorAddedDuringSetup
+	}
+	return nil
 }
 
 // emailOrSmsOnTx answers D1's "is email or SMS on?" for a transaction that
@@ -1212,6 +1274,45 @@ func (h *Handler) resyncStaleMFAFlags(ctx context.Context, userID string, f *mfa
 	return nil
 }
 
+// storePendingTOTPTx stores a setup's secret, replacing a pending one.
+//
+// The WHERE repeats TOTPSetup's confirmed check on the locked row: a confirm that
+// committed since that read made this a live factor, and resetting it here would
+// skip every last-factor check a TOTP removal has to pass. created_at is this
+// setup's time under the users lock; confirm-setup compares it with the security
+// keys' created_at.
+func storePendingTOTPTx(ctx context.Context, tx *sql.Tx, userID string, ciphertext, nonce []byte, keyVer int) error {
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO user_mfa_totp (user_id, totp_secret_enc, totp_secret_nonce, key_version, enabled, confirmed, created_at)
+		VALUES ($1, $2, $3, $4, FALSE, FALSE, clock_timestamp())
+		ON CONFLICT (user_id) DO UPDATE SET
+			totp_secret_enc = EXCLUDED.totp_secret_enc,
+			totp_secret_nonce = EXCLUDED.totp_secret_nonce,
+			key_version = EXCLUDED.key_version,
+			enabled = FALSE,
+			confirmed = FALSE,
+			verified_at = NULL,
+			confirmed_at = NULL,
+			backup_codes_hash = '{}',
+			backup_codes_used = '{}',
+			last_used_step = NULL,
+			created_at = EXCLUDED.created_at,
+			updated_at = NOW()
+		WHERE NOT user_mfa_totp.confirmed
+	`, userID, ciphertext, nonce, keyVer)
+	if err != nil {
+		return fmt.Errorf("store TOTP secret: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read TOTP secret store result: %w", err)
+	}
+	if n != 1 {
+		return errTOTPAlreadyConfirmed
+	}
+	return nil
+}
+
 // TOTPSetup initiates TOTP enrollment. Requires password confirmation (and MFA if already active).
 func (h *Handler) TOTPSetup(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -1225,7 +1326,8 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 		return
 	}
 
-	if _, ok := h.requirePasswordAndMFA(c, userID, req.mfaStepUpCredentials, totpSetupStepUp); !ok {
+	subj, ok := h.requirePasswordAndMFA(c, userID, req.mfaStepUpCredentials, totpSetupStepUp)
+	if !ok {
 		return
 	}
 
@@ -1273,46 +1375,16 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 	// Upsert (replace pending setup or insert new) and sync the flags in one
 	// transaction: re-enrolling resets enabled/confirmed to FALSE, so the old
 	// "totp" entry must leave the flags in the same commit, never after it.
-	//
-	// The WHERE is the guard above, repeated on the locked row: a confirm that
-	// committed since that read made this a live factor, and resetting it here
-	// would skip every last-factor check a TOTP removal has to pass.
 	es := h.readEmailSmsForSync(ctx, userID)
-	err = h.withMFAFactorWriteTx(ctx, userID, es, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `
-			INSERT INTO user_mfa_totp (user_id, totp_secret_enc, totp_secret_nonce, key_version, enabled, confirmed)
-			VALUES ($1, $2, $3, $4, FALSE, FALSE)
-			ON CONFLICT (user_id) DO UPDATE SET
-				totp_secret_enc = EXCLUDED.totp_secret_enc,
-				totp_secret_nonce = EXCLUDED.totp_secret_nonce,
-				key_version = EXCLUDED.key_version,
-				enabled = FALSE,
-				confirmed = FALSE,
-				verified_at = NULL,
-				confirmed_at = NULL,
-				backup_codes_hash = '{}',
-				backup_codes_used = '{}',
-				last_used_step = NULL,
-				updated_at = NOW()
-			WHERE NOT user_mfa_totp.confirmed
-		`, userID, ciphertext, nonce, keyVer)
-		if err != nil {
-			return fmt.Errorf("store TOTP secret: %w", err)
+	if err := h.withMFAFactorWriteTx(ctx, userID, es, func(tx *sql.Tx) error {
+		if _, err := guardEnrollmentTx(ctx, tx, userID, middleware.TokenCredentialEpoch(c)); err != nil {
+			return err
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("read TOTP secret store result: %w", err)
+		if err := refuseUnprovedSetupTx(ctx, tx, userID, subj.MFAEnabled); err != nil {
+			return err
 		}
-		if n != 1 {
-			return errTOTPAlreadyConfirmed
-		}
-		return nil
-	})
-	if errors.Is(err, errTOTPAlreadyConfirmed) {
-		c.JSON(http.StatusConflict, gin.H{"error": "TOTP is already enabled. Disable it first to re-enroll."})
-		return
-	}
-	if err != nil {
+		return storePendingTOTPTx(ctx, tx, userID, ciphertext, nonce, keyVer)
+	}); err != nil {
 		h.failMFAFactorWrite(c, "Failed to store TOTP secret", errMsgFailedStoreTOTPSeed, err)
 		return
 	}
@@ -1517,13 +1589,17 @@ func (h *Handler) TOTPConfirmSetup(c *gin.Context) {
 	// completed activation (409); the healing retry answers 200 and grants as
 	// a first confirm would.
 	es := h.readEmailSmsForSync(ctx, userID)
-	firstActivation := h.mfaNeverEnabled(ctx, userID)
-	alreadyActive := false
+	var firstActivation, alreadyActive bool
 	err := h.withMFAFactorWriteTx(ctx, userID, es, func(tx *sql.Tx) error {
-		var enabled, confirmed bool
-		err := tx.QueryRowContext(ctx,
-			`SELECT enabled, confirmed FROM user_mfa_totp WHERE user_id = $1 FOR UPDATE`, userID,
-		).Scan(&enabled, &confirmed)
+		var err error
+		if firstActivation, err = guardEnrollmentTx(ctx, tx, userID, middleware.TokenCredentialEpoch(c)); err != nil {
+			return err
+		}
+		var enabled, confirmed, keyAddedSince bool
+		err = tx.QueryRowContext(ctx,
+			`SELECT enabled, confirmed, EXISTS (SELECT 1 FROM user_mfa_webauthn w WHERE w.user_id = t.user_id AND w.created_at > t.created_at)
+			 FROM user_mfa_totp t WHERE user_id = $1 FOR UPDATE`, userID,
+		).Scan(&enabled, &confirmed, &keyAddedSince)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			return errTOTPSetupNotStarted
@@ -1539,6 +1615,10 @@ func (h *Handler) TOTPConfirmSetup(c *gin.Context) {
 				return fmt.Errorf("read TOTP activation state: %w", err)
 			}
 			return nil
+		case keyAddedSince:
+			// This route takes no credential, and setup's step-up could not
+			// have asked for a key that did not exist yet.
+			return errFactorAddedDuringSetup
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE user_mfa_totp SET confirmed = TRUE, confirmed_at = NOW(), updated_at = NOW() WHERE user_id = $1
@@ -1831,7 +1911,8 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 		return
 	}
 
-	if _, ok := h.requirePasswordAndMFA(c, userID, req.mfaStepUpCredentials, webAuthnRegisterStepUp); !ok {
+	subj, ok := h.requirePasswordAndMFA(c, userID, req.mfaStepUpCredentials, webAuthnRegisterStepUp)
+	if !ok {
 		return
 	}
 
@@ -1891,7 +1972,7 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 	}
 	// Options handed out without their stored session describe a ceremony
 	// the finish step can never complete, so a failed store fails the request.
-	if err := h.storeRegistrationSession(ctx, userID, session, credName, credType); err != nil {
+	if err := h.storeRegistrationSession(ctx, userID, session, credName, credType, subj.MFAEnabled); err != nil {
 		h.log.Error("Failed to store WebAuthn registration session", "error", err, "user_id", userID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartReg})
 		return
@@ -1899,6 +1980,30 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 
 	h.clearStepUpAfterSuccess(c, userID)
 	c.JSON(http.StatusOK, creation)
+}
+
+// storeWebAuthnCredentialTx stores a verified key, up to ten per account. The
+// caller holds the users lock, so created_at orders it against a TOTP setup.
+func storeWebAuthnCredentialTx(ctx context.Context, tx *sql.Tx, userID string, credential *webauthn.Credential, name, credType string) error {
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_mfa_webauthn WHERE user_id = $1`, userID).Scan(&count); err != nil {
+		return fmt.Errorf("count WebAuthn credentials: %w", err)
+	}
+	if count >= 10 {
+		return errWebAuthnCredentialLimit
+	}
+	transports := make([]string, 0, len(credential.Transport))
+	for _, t := range credential.Transport {
+		transports = append(transports, string(t))
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO user_mfa_webauthn (user_id, credential_id, public_key, aaguid, sign_count, credential_name, credential_type, transports, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp())
+	`, userID, credential.ID, credential.PublicKey, credential.Authenticator.AAGUID,
+		credential.Authenticator.SignCount, name, credType, pq.Array(transports)); err != nil {
+		return fmt.Errorf("store WebAuthn credential: %w", err)
+	}
+	return nil
 }
 
 // WebAuthnRegisterFinish completes WebAuthn credential registration.
@@ -1923,6 +2028,7 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 		Session        string `json:"session"`
 		CredentialName string `json:"credential_name"`
 		CredentialType string `json:"credential_type"`
+		MFAProved      bool   `json:"mfa_proved"`
 	}
 	if err := json.Unmarshal(metaJSON, &meta); err != nil {
 		h.log.Error("Failed to decode WebAuthn registration metadata", "error", err)
@@ -1951,33 +2057,19 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 		return
 	}
 
-	firstActivation := h.mfaNeverEnabled(ctx, userID)
-
-	// Store credential in DB
-	transports := make([]string, 0, len(credential.Transport))
-	for _, t := range credential.Transport {
-		transports = append(transports, string(t))
-	}
-
 	// The credential and the flags commit together (B1): a key that is stored
 	// but not listed is never challenged at login.
 	es := h.readEmailSmsForSync(ctx, userID)
+	var firstActivation bool
 	if err := h.withMFAFactorWriteTx(ctx, userID, es, func(tx *sql.Tx) error {
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_mfa_webauthn WHERE user_id = $1`, userID).Scan(&count); err != nil {
-			return fmt.Errorf("count WebAuthn credentials: %w", err)
+		var err error
+		if firstActivation, err = guardEnrollmentTx(ctx, tx, userID, middleware.TokenCredentialEpoch(c)); err != nil {
+			return err
 		}
-		if count >= 10 {
-			return errWebAuthnCredentialLimit
+		if err := refuseUnprovedSetupTx(ctx, tx, userID, meta.MFAProved); err != nil {
+			return err
 		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO user_mfa_webauthn (user_id, credential_id, public_key, aaguid, sign_count, credential_name, credential_type, transports)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		`, userID, credential.ID, credential.PublicKey, credential.Authenticator.AAGUID,
-			credential.Authenticator.SignCount, meta.CredentialName, meta.CredentialType, pq.Array(transports)); err != nil {
-			return fmt.Errorf("store WebAuthn credential: %w", err)
-		}
-		return nil
+		return storeWebAuthnCredentialTx(ctx, tx, userID, credential, meta.CredentialName, meta.CredentialType)
 	}); err != nil {
 		if errors.Is(err, errWebAuthnCredentialLimit) {
 			c.JSON(http.StatusConflict, gin.H{"error": "Maximum of 10 WebAuthn credentials reached. Remove an existing key first."})
@@ -2531,7 +2623,7 @@ func (h *Handler) recordCodeFailure(ctx context.Context, userID, attemptsKey, lo
 
 // storeRegistrationSession stores the registration ceremony's session data
 // together with the requested credential metadata (keyed by user ID, 5-min TTL).
-func (h *Handler) storeRegistrationSession(ctx context.Context, userID string, session *webauthn.SessionData, credName, credType string) error {
+func (h *Handler) storeRegistrationSession(ctx context.Context, userID string, session *webauthn.SessionData, credName, credType string, mfaProved bool) error {
 	sessionJSON, err := json.Marshal(session)
 	if err != nil {
 		return fmt.Errorf("marshal registration session: %w", err)
@@ -2540,6 +2632,7 @@ func (h *Handler) storeRegistrationSession(ctx context.Context, userID string, s
 		"session":         string(sessionJSON),
 		"credential_name": credName,
 		"credential_type": credType,
+		"mfa_proved":      mfaProved,
 	}
 	metaJSON, err := json.Marshal(meta)
 	if err != nil {
@@ -2857,8 +2950,7 @@ func (h *Handler) completeVerifyPurpose(ctx context.Context, c *gin.Context, cla
 		return h.completeLoginChallenge(ctx, c, claims, rememberMe, verifiedMethod)
 
 	case PurposeMFAUpgrade:
-		bypassKey := auth.MFAUpgradeBypassKey(claims.UserID, claims.RefreshSessionID)
-		if err := h.redis.Set(ctx, bypassKey, "1", mfaUpgradeBypassTTL).Err(); err != nil {
+		if err := h.setUpgradeBypass(ctx, claims.UserID, claims.RefreshSessionID); err != nil {
 			h.verifyDependencyFailed(c, claims.UserID, err)
 			return false
 		}
@@ -3901,8 +3993,8 @@ func (h *Handler) EmailSmsVerify(c *gin.Context) {
 
 	// Extracted to keep EmailSmsVerify under the cognitive-complexity budget
 	// (go:S3776). The sequencing rationale lives on the helper.
-	if err := h.activateEmailSmsMethods(ctx, userID, middleware.TokenSessionID(c), req.Codes); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to activate MFA methods"})
+	if err := h.activateEmailSmsMethods(ctx, userID, middleware.TokenCredentialEpoch(c), req.Codes); err != nil {
+		h.failMFAFactorWrite(c, "Failed to activate email/SMS MFA", "Failed to activate MFA methods", err)
 		return
 	}
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorEnabled})
@@ -3945,12 +4037,28 @@ func (h *Handler) EmailSmsVerify(c *gin.Context) {
 // so the undo of a timed-out earlier attempt cannot switch off a method the
 // retry reported on.
 //
-// This request checked the code, so the session activating the method is the
-// one that proved it, and a first activation exempts that session as TOTP and
-// WebAuthn do.
-func (h *Handler) activateEmailSmsMethods(ctx context.Context, userID, sessionID string, codes map[string]string) error {
-	firstActivation := h.mfaNeverEnabled(ctx, userID)
+// It grants no enrollment upgrade: email and SMS only join an inline factor, so
+// this is never the account's first activation. That rule (D1), which
+// setup checked, is checked again under the users lock: the last inline factor can be removed while the code is pending.
+func (h *Handler) activateEmailSmsMethods(ctx context.Context, userID, tokenEpoch string, codes map[string]string) error {
 	owner := uuid.NewString()
+	// One activation at a time. Two overlapping ones each read the other's value
+	// as "already on", so neither undo would take a refused method back.
+	claim := fmt.Sprintf("mfa_emailsms_activating:%s", userID)
+	claimed, err := h.redis.SetNX(ctx, claim, owner, time.Minute).Result()
+	if err != nil {
+		return fmt.Errorf("claim the email/SMS activation: %w", err)
+	}
+	if !claimed {
+		return errActivationInProgress
+	}
+	defer func() {
+		undoCtx, cancel := cleanupContext(ctx)
+		defer cancel()
+		if err := releaseOwnedScript.Run(undoCtx, h.redis, []string{claim}, owner).Err(); err != nil {
+			h.log.Error("Failed to release the email/SMS activation claim", "error", err)
+		}
+	}()
 	verified := make([]string, 0, len(codes))
 	var added []string
 	for method := range codes {
@@ -3962,20 +4070,24 @@ func (h *Handler) activateEmailSmsMethods(ctx context.Context, userID, sessionID
 			continue
 		}
 		if err != nil {
-			h.log.Error("Failed to persist MFA method activation", "method", method, "error", err)
 			h.withdrawEmailSmsMethods(ctx, userID, owner, added)
-			return err
+			return fmt.Errorf("persist %s MFA activation: %w", method, err)
 		}
 	}
 
 	es := h.readEmailSmsForSync(ctx, userID).withKnownOn(verified)
-	if err := h.withMFAFactorWriteTx(ctx, userID, es, nil); err != nil {
-		h.log.Error("Failed to update MFA flags after email/sms enable", "error", err)
+	if err := h.withMFAFactorWriteTx(ctx, userID, es, func(tx *sql.Tx) error {
+		if _, err := guardEnrollmentTx(ctx, tx, userID, tokenEpoch); err != nil {
+			return err
+		}
+		inline, err := stepup.InlineMFAMethods(ctx, tx, userID)
+		if err == nil && len(inline) == 0 {
+			err = errNoInlineFactor
+		}
+		return err
+	}); err != nil {
 		h.withdrawEmailSmsMethods(ctx, userID, owner, added)
 		return err
-	}
-	if firstActivation {
-		h.grantEnrollmentUpgrade(ctx, userID, sessionID)
 	}
 
 	// Best-effort cleanup, and only now that the activation is durable. The

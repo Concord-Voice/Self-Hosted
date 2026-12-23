@@ -573,10 +573,10 @@ func TestEmailSmsVerifyEmitsFactorEnabledOnlyAfterFlagWrite(t *testing.T) {
 		h.EmailSmsVerify(c)
 		return response, recorder
 	}
-	failureResponse, failureRecorder := run(t, &mfaEventDB{failFirstExec: true})
+	failureResponse, failureRecorder := run(t, &mfaEventDB{failFirstExec: true, totpEnabled: true, totpConfirmed: true})
 	require.Equal(t, http.StatusInternalServerError, failureResponse.Code)
 	require.Empty(t, failureRecorder.events, "a failed MFA flag write must not emit factor_enabled")
-	successResponse, successRecorder := run(t, &mfaEventDB{})
+	successResponse, successRecorder := run(t, &mfaEventDB{totpEnabled: true, totpConfirmed: true})
 	require.Equal(t, http.StatusOK, successResponse.Code)
 	require.Equal(t, []securityevent.Event{{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorEnabled}}, successRecorder.events)
 }
@@ -800,7 +800,8 @@ func TestWebAuthnRegisterFinishEmitsFactorEnabledOnlyAfterCredentialInsert(t *te
 		c, _ := gin.CreateTestContext(response)
 		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/auth/mfa/webauthn/register/finish", strings.NewReader(webAuthnRegistrationResponse))
 		c.Request.Header.Set("Content-Type", "application/json")
-		c.Set("user_id", "user-fixture")
+		c.Set("user_id", fixtureUserID)
+		attachFamily(c, fixtureUserID)
 		return c, response
 	}
 	run := func(t *testing.T, state *mfaEventDB) (*httptest.ResponseRecorder, *securityEventRecorder) {
@@ -809,10 +810,10 @@ func TestWebAuthnRegisterFinishEmitsFactorEnabledOnlyAfterCredentialInsert(t *te
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
 		sessionJSON, err := json.Marshal(webauthn.SessionData{
 			Challenge: webAuthnChallenge, RelyingPartyID: "webauthn.io",
-			UserID: []byte("user-fixture"), CredParams: webauthn.CredentialParametersDefault(),
+			UserID: []byte(fixtureUserID), CredParams: webauthn.CredentialParametersDefault(),
 		})
 		require.NoError(t, err)
-		require.NoError(t, redisClient.Set(context.Background(), fmt.Sprintf(redisKeyWebAuthnReg, "user-fixture"), `{"session":`+strconv.Quote(string(sessionJSON))+`,"credential_name":"credential-fixture","credential_type":"device-fixture"}`, time.Minute).Err())
+		require.NoError(t, redisClient.Set(context.Background(), fmt.Sprintf(redisKeyWebAuthnReg, fixtureUserID), `{"session":`+strconv.Quote(string(sessionJSON))+`,"credential_name":"credential-fixture","credential_type":"device-fixture"}`, time.Minute).Err())
 		h := NewHandler(db, redisClient, logger.New("test"), nil, "test", webAuthnService, "test")
 		recorder := &securityEventRecorder{}
 		h.SetSecurityEvents(recorder)
@@ -1024,10 +1025,12 @@ func (c mfaEventConn) QueryContext(_ context.Context, query string, args []drive
 		return &mfaEventRows{values: []driver.Value{[]byte(arrayOrEmpty(c.state.backupHashes)), []byte(arrayOrEmpty(c.state.backupUsed))}}, nil
 	case strings.Contains(query, "COALESCE(display_name"):
 		return &mfaEventRows{values: []driver.Value{"email-fixture@example.test", "user-fixture", "User Fixture"}}, nil
+	case strings.Contains(query, "SELECT enabled, confirmed, EXISTS"):
+		return &mfaEventRows{values: []driver.Value{true, false, false}}, nil
+	case query == "SELECT mfa_enabled_at FROM users WHERE id = $1":
+		return &mfaEventRows{values: []driver.Value{time.Now()}}, nil
 	case strings.Contains(query, "FROM user_mfa_webauthn") && !strings.Contains(query, "COUNT"):
 		return mfaEventNoRows{}, nil
-	case strings.Contains(query, "enabled, confirmed"):
-		return &mfaEventRows{values: []driver.Value{true, false}}, nil
 	case strings.Contains(query, "enabled AND confirmed"):
 		return &mfaEventRows{values: []driver.Value{true}}, nil
 	case strings.Contains(query, "SELECT email_phone_hardened, COALESCE(recovery_only_methods"):
