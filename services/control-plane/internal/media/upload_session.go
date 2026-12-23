@@ -72,12 +72,13 @@ const (
 	maxOpenUploadSessions = 3
 
 	// uploadBudgetBytesPerWindow is the fail-closed ingress budget reserved at
-	// init, in DECLARED plaintext bytes, per uploadBudgetWindow. It is four times
-	// the largest tier file cap (premium MaxAttachmentBytes, 1 GiB), so one window
-	// holds four maximum-size files. Raise both together: at 1:1, any earlier
-	// upload in the window refuses a maximum-size file. A self-hosted
-	// UPLOAD_MAX_SIZE above 1 GiB raises the channel file cap but not this budget.
-	uploadBudgetBytesPerWindow int64 = 4 << 30 // 4 GiB
+	// init, in DECLARED plaintext bytes, per uploadBudgetWindow. It is
+	// uploadBudgetFiles times the largest tier file cap (premium
+	// MaxAttachmentBytes, 1 GiB). Raise both together: at 1:1, any earlier upload
+	// in the window refuses a maximum-size file. uploadBudget raises it with a
+	// larger self-hosted UPLOAD_MAX_SIZE.
+	uploadBudgetBytesPerWindow int64 = uploadBudgetFiles << 30 // 4 GiB
+	uploadBudgetFiles                = 4
 	uploadBudgetWindow               = 10 * time.Minute
 
 	// initRequestMaxBytes caps the init JSON body. Every ingress control on this
@@ -160,7 +161,7 @@ func attachIngressKey(sessionID string) string {
 // Nothing else can find them. The session sweeper's work queue is
 // ListMultipartUploads, which by definition cannot see a completed object, and
 // the bucket lifecycle rule only aborts INCOMPLETE uploads. Without this list a
-// failed delete strands up to 256 MiB permanently, with no database row
+// failed delete strands up to a whole file (4 GiB at most) permanently, with no database row
 // pointing at it and no process that will ever look.
 const orphanedObjectsKey = "attach_orphaned_objects"
 
@@ -719,7 +720,7 @@ func validateInitArithmetic(
 	}
 	// mime_type reaches a VARCHAR(100) column at commit. Unvalidated, an
 	// over-long value survived the entire upload and failed at the INSERT --
-	// AFTER CompleteMultipartUpload had concatenated up to 256 MiB, which then
+	// AFTER CompleteMultipartUpload had concatenated the whole file, which then
 	// had to be deleted. Cheap for the caller, expensive for the server, and it
 	// turned a deterministic client error into an operator-visible 500.
 	if len(req.MimeType) > maxMimeTypeLen {
@@ -830,8 +831,12 @@ func (h *Handler) validateSessionContext(c *gin.Context, userID, channelID, conv
 
 // attachmentPlaintextCap composes the per-file PLAINTEXT limit for this upload.
 // DM uploads stay user-axis only; a channel upload takes the better of the user
-// and server axes (the product rule is max, never min).
+// and server axes (the product rule is max, never min). A self-hosted instance
+// that sets its own limit overrides both axes, up or down, in channels and DMs.
 func (h *Handler) attachmentPlaintextCap(ctx context.Context, userID, channelID string) int64 {
+	if limit := h.cfg.InstanceUploadLimit(); limit > 0 {
+		return limit
+	}
 	user := entitlements.For(h.tiers.GetTier(ctx, userID))
 	if channelID == "" {
 		return user.MaxAttachmentBytes
@@ -851,14 +856,10 @@ func (h *Handler) attachmentPlaintextCap(ctx context.Context, userID, channelID 
 	effective := entitlements.EffectiveAttachmentBytes(
 		user, entitlements.ForServer(h.serverTier(ctx, serverID)))
 	if effective < 0 {
-		// ServerLimitUnlimited (selfhost). Its caller contract requires the
-		// sentinel to become a config ceiling before any comparison. UPLOAD_MAX_SIZE
-		// is that ceiling -- but it defaults BELOW the free-tier allowance, so it
-		// may only ever raise the user axis, never lower it.
+		// ServerLimitUnlimited (selfhost, no instance limit set). Its caller
+		// contract requires a real ceiling before any comparison, and the user
+		// axis is it.
 		effective = user.MaxAttachmentBytes
-		if h.cfg != nil && h.cfg.UploadMaxSize > effective {
-			effective = h.cfg.UploadMaxSize
-		}
 	}
 	return effective
 }
@@ -979,7 +980,7 @@ func (h *Handler) reserveIngress(
 		return false
 	}
 
-	withinBudget, err := reserveUploadBudget(ctx, rdb, userID, plaintextBytes)
+	withinBudget, err := reserveUploadBudget(ctx, rdb, userID, plaintextBytes, h.uploadBudget())
 	if err != nil {
 		// Fail closed: the budget is the ingress control, and an outage must not
 		// open the floodgate.
@@ -1024,11 +1025,18 @@ func (h *Handler) reserveIngress(
 	return true
 }
 
+// uploadBudget is the per-window byte budget. A self-hosted cap above the largest
+// plan raises it, so one window always holds uploadBudgetFiles files of the
+// largest allowed size. A lower cap leaves it alone.
+func (h *Handler) uploadBudget() int64 {
+	return max(uploadBudgetBytesPerWindow, uploadBudgetFiles*h.cfg.InstanceUploadLimit())
+}
+
 // reserveUploadBudget charges plaintextBytes against the user's rolling window.
 // Mirrors middleware.AllowUserAction's INCR + TTL-repair, in bytes rather than
 // requests: a key left without an expiry would never reset and, once over
 // budget, lock the user out permanently.
-func reserveUploadBudget(ctx context.Context, rdb *redis.Client, userID string, plaintextBytes int64) (bool, error) {
+func reserveUploadBudget(ctx context.Context, rdb *redis.Client, userID string, plaintextBytes, budget int64) (bool, error) {
 	key := attachBudgetKey(userID)
 	total, err := rdb.IncrBy(ctx, key, plaintextBytes).Result()
 	if err != nil {
@@ -1043,7 +1051,7 @@ func reserveUploadBudget(ctx context.Context, rdb *redis.Client, userID string, 
 			return false, fmt.Errorf("set upload budget ttl: %w", err)
 		}
 	}
-	return total <= uploadBudgetBytesPerWindow, nil
+	return total <= budget, nil
 }
 
 // compensationCtx detaches a compensating write from the request context.

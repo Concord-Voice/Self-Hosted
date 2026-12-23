@@ -1140,6 +1140,47 @@ func TestUploadSession_ByteBudgetHoldsExactlyFourPremiumFiles(t *testing.T) {
 	assert.Equal(t, opened, ss.fake.newMultipartUploadCount(), "the refused init must not open a multipart upload")
 }
 
+// A self-hosted instance limit replaces the plan caps, up or down, in channels and
+// DMs alike, and the budget still holds four files of the largest allowed size.
+func TestUploadSession_InstanceLimitReplacesPlanCaps(t *testing.T) {
+	const mib = int64(1) << 20
+	for name, limit := range map[string]int64{"lowered": 50 * mib, "raised": 2048 * mib} {
+		t.Run(name, func(t *testing.T) {
+			ss := setupSessionTest(t)
+			ss.handler.tiers = tierStub{entitlements.TierPremium}
+			ss.handler.serverTiers = serverTierStub{entitlements.TierSelfHost}
+			ss.handler.cfg = &config.Config{InstanceType: "self-hosted", UploadMaxSize: limit}
+			userID, _, channelID := ss.channelContext(t, "sess_instance_"+name)
+			conversationID := ss.createTestDMConversation(t, userID, ss.createTestUser(t, "sess_instance_peer_"+name))
+			dmBody := func(size int64) map[string]any {
+				b := initBody("", size)
+				delete(b, "channel_id")
+				b["conversation_id"] = conversationID
+				return b
+			}
+
+			for _, over := range []map[string]any{initBody(channelID, limit+1), dmBody(limit + 1)} {
+				w := ss.doInit(userID, over)
+				require.Equal(t, http.StatusRequestEntityTooLarge, w.Code, "body: %s", w.Body.String())
+				assert.Equal(t, float64(limit), parseBody(t, w)["max_size"])
+			}
+			for i, body := range []map[string]any{initBody(channelID, limit), dmBody(limit), dmBody(limit), dmBody(limit)} {
+				w := ss.doInit(userID, body)
+				require.Equal(t, http.StatusCreated, w.Code, "file %d body: %s", i, w.Body.String())
+				sessionID, _ := parseBody(t, w)["session_id"].(string)
+				require.Equal(t, http.StatusNoContent, ss.doCancel(userID, sessionID).Code)
+			}
+
+			fifth := ss.doInit(userID, initBody(channelID, 1))
+			if limit*4 >= uploadBudgetBytesPerWindow {
+				assert.Equal(t, http.StatusTooManyRequests, fifth.Code, "a raised budget is still a budget")
+			} else {
+				assert.Equal(t, http.StatusCreated, fifth.Code, "a lower cap leaves the 4 GiB budget alone")
+			}
+		})
+	}
+}
+
 func TestUploadSession_502OnObjectStoreError(t *testing.T) {
 	ss := setupSessionTest(t)
 	userID, _, channelID := ss.channelContext(t, "sess_502")
