@@ -92,6 +92,12 @@ func (s *ActivityService) ApplySettingsSuppressionAlreadyGated(
 	// policy transition occurred, so the removal count adds nothing here.
 	_, suppressionErrors := s.deleteSuppressedActivity(workCtx, userID, after)
 	cleanupErrors = append(cleanupErrors, suppressionErrors...)
+	// The audience above is who may see the activity now, not who still shows a badge.
+	if !after.MasterEnabled {
+		cleanupErrors = append(cleanupErrors, s.clearBadgeHolders(userID, CategoryServerVoice, CategoryPrivateCall))
+	} else if after.ServerVoiceTier == TierOff {
+		cleanupErrors = append(cleanupErrors, s.clearBadgeHolders(userID, CategoryServerVoice))
+	}
 	return errors.Join(cleanupErrors...)
 }
 

@@ -67,14 +67,28 @@ func (h *Hub) ClearSenderActiveCategory(senderID uuid.UUID, category presence.Ca
 // or no live activity support) is disconnected and rebuilds from a fresh
 // snapshot. Nobody else is closed.
 func (h *Hub) ClearHiddenSenderBadge(senderID uuid.UUID, category presence.Category) error {
+	return h.clearBadgeHolders(senderID, category, true)
+}
+
+// ClearEndedSenderBadge is ClearHiddenSenderBadge for a visible sender whose
+// activity ended or moved. It leaves a stale badge alone: closing that viewer now
+// would tell them when an activity they were never shown ended.
+func (h *Hub) ClearEndedSenderBadge(senderID uuid.UUID, category presence.Category) error {
+	return h.clearBadgeHolders(senderID, category, false)
+}
+
+func (h *Hub) clearBadgeHolders(senderID uuid.UUID, category presence.Category, includeStale bool) error {
 	var disconnectErr error
 	h.eachActiveCategoryClear(senderID, category, func(client *Client, data []byte, key richPresenceDeliveryKey) {
+		dropped := false
 		if activityRichPresenceClient(client) {
-			if _, delivered := client.enqueueActiveCategoryClear(data, key); delivered {
+			eligible, delivered := client.enqueueActiveCategoryClear(data, key)
+			if delivered {
 				return
 			}
+			dropped = eligible
 		}
-		if client.holdsRichPresence(key) {
+		if dropped || client.holdsRichPresence(key, includeStale) {
 			disconnectErr = errors.Join(disconnectErr, h.disconnectPrivacyCriticalClient(client))
 		}
 	})
@@ -115,8 +129,9 @@ func (h *Hub) eachActiveCategoryClear(
 }
 
 // holdsRichPresence reports whether the client shows this badge, or will once
-// the snapshot and updates it is still loading are applied.
-func (c *Client) holdsRichPresence(key richPresenceDeliveryKey) bool {
+// the snapshot and updates it is still loading are applied. A stale badge counts
+// only with includeStale.
+func (c *Client) holdsRichPresence(key richPresenceDeliveryKey, includeStale bool) bool {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 	if c.sendClosed {
@@ -125,7 +140,7 @@ func (c *Client) holdsRichPresence(key richPresenceDeliveryKey) bool {
 	c.bootstrapMu.Lock()
 	defer c.bootstrapMu.Unlock()
 	_, held := c.richPresenceDelivered[key]
-	if _, stale := c.richPresenceStale[key]; stale {
+	if _, stale := c.richPresenceStale[key]; stale && includeStale {
 		held = true
 	}
 	if !c.bootstrapActive {
@@ -165,7 +180,7 @@ func (c *Client) enqueueActiveCategoryClear(
 	// no later clear for this key can belong to state the viewer holds; a kept
 	// receipt would let an unrelated later clear disclose a call the viewer
 	// never saw. A new update records the key again. Until then the badge is
-	// stale, which holdsRichPresence still counts.
+	// stale, which ClearHiddenSenderBadge still counts.
 	delete(c.richPresenceDelivered, key)
 	select {
 	case c.Send <- data:

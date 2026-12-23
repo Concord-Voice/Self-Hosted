@@ -3,6 +3,7 @@ package websocket
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -233,12 +234,44 @@ func TestClearHiddenSenderBadgeDisconnectsHolderOfDroppedClear(t *testing.T) {
 		want := 1
 		if replaced {
 			primeActiveCategoryState(t, hub, senderID, presence.CategoryPrivateCall, victim)
+			hub.ClearSenderActiveCategory(senderID, presence.CategoryPrivateCall)
+			require.Len(t, victim.Send, 1, "the newer badge's clear got through")
 			want = 0
 		}
+		require.NoError(t, hub.ClearEndedSenderBadge(senderID, presence.CategoryPrivateCall))
+		require.Zero(t, disconnects, "a later end must not reveal itself to this viewer")
 
 		require.NoError(t, hub.ClearHiddenSenderBadge(senderID, presence.CategoryPrivateCall))
 		assert.Equal(t, want, disconnects, "replaced=%t", replaced)
 	}
+}
+
+// The first snapshot can give a badge to an app that cannot take a live clear, so
+// hiding must disconnect it, and report it when that fails.
+func TestClearHiddenSenderBadgeDisconnectsLegacySnapshotHolder(t *testing.T) {
+	hub := newTestHubWithRichPresenceClient(t)
+	legacy := connectClient(hub, uuid.New())
+	senderID := uuid.New()
+	hub.activitySnapshot = func(context.Context, uuid.UUID) (presence.ActivitySnapshot, error) {
+		return presence.ActivitySnapshot{senderID: {presence.CategoryPrivateCall: {
+			Payload: json.RawMessage(`{"kind":"test"}`), UpdatedAt: 1,
+		}}}, nil
+	}
+	legacy.beginBootstrap()
+	hub.runClientBootstrap(context.Background(), legacy, presenceSnapshotSeed{
+		viewerID: legacy.UserID, connectedIDs: []uuid.UUID{legacy.UserID},
+	})
+	disconnectFailed := errors.New("disconnect failed")
+	var disconnected []uuid.UUID
+	hub.customTextClientDisconnect = func(client *Client) error {
+		disconnected = append(disconnected, client.ID)
+		return disconnectFailed
+	}
+
+	err := hub.ClearHiddenSenderBadge(senderID, presence.CategoryPrivateCall)
+
+	require.ErrorIs(t, err, disconnectFailed)
+	assert.Equal(t, []uuid.UUID{legacy.ID}, disconnected)
 }
 
 // A hidden sender's badge must not outlive the hide, so a holder that cannot take

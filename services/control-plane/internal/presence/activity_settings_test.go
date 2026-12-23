@@ -154,6 +154,7 @@ func TestActivityService_ApplySettingsSuppressionAlreadyGated(t *testing.T) {
 				gotDeletes = append(gotDeletes, call.category)
 			}
 			assert.Equal(t, test.wantDeletes, gotDeletes)
+			assert.ElementsMatch(t, test.wantDeletes, delivery.holderClears)
 			if before == after {
 				assert.Empty(t, delivery.disconnects)
 			} else {

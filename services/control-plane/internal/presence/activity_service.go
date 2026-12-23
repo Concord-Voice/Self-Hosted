@@ -39,6 +39,7 @@ type clearThenDisconnectDeliverer interface {
 // stored row is already gone.
 type badgeHolderClearer interface {
 	ClearHiddenSenderBadge(uuid.UUID, Category) error
+	ClearEndedSenderBadge(uuid.UUID, Category) error
 }
 
 // clearBadgeHolders clears a suppressed sender's badge from every local connection
@@ -53,6 +54,15 @@ func (s *ActivityService) clearBadgeHolders(senderID uuid.UUID, categories ...Ca
 		err = errors.Join(err, holders.ClearHiddenSenderBadge(senderID, category))
 	}
 	return err
+}
+
+// clearEndedBadgeHolders is clearBadgeHolders for a visible sender whose activity
+// ended or moved.
+func (s *ActivityService) clearEndedBadgeHolders(senderID uuid.UUID, category Category) error {
+	if holders, ok := s.delivery.(badgeHolderClearer); ok {
+		return holders.ClearEndedSenderBadge(senderID, category)
+	}
+	return nil
 }
 
 type activityBuilder interface {
@@ -790,7 +800,7 @@ func (s *ActivityService) deleteAndDeliverActivityClear(
 		// invisible. The audience above still names who could show the badge.
 	}
 	// Someone who lost access while the badge was up is not in the audience.
-	defer func() { err = errors.Join(err, s.clearBadgeHolders(request.senderID, request.category)) }()
+	defer func() { err = errors.Join(err, s.clearEndedBadgeHolders(request.senderID, request.category)) }()
 	if len(audience) == 0 {
 		return nil
 	}
@@ -817,9 +827,21 @@ func (s *ActivityService) deleteAndDeliverActivityClear(
 
 // ClearPrivateCallBadge clears a sender's badge from every local connection that
 // holds it. Call it before publishing the call the sender moved to: the people
-// left behind in the old call are not in the new call's audience.
+// left behind in the old call are not in the new call's audience. The caller owns
+// the sender gate; without it, use ClearPrivateCallBadgeGated.
 func (s *ActivityService) ClearPrivateCallBadge(senderID uuid.UUID) error {
-	return s.clearBadgeHolders(senderID, CategoryPrivateCall)
+	return s.clearEndedBadgeHolders(senderID, CategoryPrivateCall)
+}
+
+// ClearPrivateCallBadgeGated is ClearPrivateCallBadge under the sender gate, so a
+// viewer whose snapshot of the old call is being published is cleared after it.
+func (s *ActivityService) ClearPrivateCallBadgeGated(ctx context.Context, senderID uuid.UUID) error {
+	if s == nil || s.coordinator == nil {
+		return errors.New("rich-presence activity service unavailable")
+	}
+	return s.coordinator.WithSender(ctx, senderID, func() error {
+		return s.ClearPrivateCallBadge(senderID)
+	})
 }
 
 // ClearEndedPrivateCall clears the badges of a finished call's participants from
