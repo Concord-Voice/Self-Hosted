@@ -378,6 +378,7 @@ type RouterDependencies struct {
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
 	Store                media.ObjectStore
+	PilotStore           updates.PilotObjectStore
 	OpsMetricsReader     opsmetrics.Reader
 	PresenceHistory      *presencehistory.Service
 	SecurityEvents       securityevent.Emitter
@@ -1436,6 +1437,7 @@ func NewRouter(
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
 		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler) == "")
 	updatesHandler := updates.NewHandler(cfg, log)
+	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
 		db, redis, log, usersHandler, hub,
 		erasureStepUpWiring{mfaVerifier: mfaHandler, emailSender: emailSvc},
@@ -1782,9 +1784,24 @@ func NewRouter(
 		)
 
 		// Desktop update assets (public — electron-updater needs this pre-auth)
-		v1.GET("/updates/*filename",
+		v1.GET("/updates/:filename",
 			middleware.RateLimitByIP(redis, 30, 1*time.Minute),
 			updatesHandler.ServeUpdateAsset,
+		)
+
+		// Private Pilot update channel (SaaS-only, TierPremium, single-use ticket).
+		// Ticket minting sits outside RequireClientVersion/RequireAttestation so
+		// an outdated or attestation-revoked Pilot client can still self-update.
+		v1.POST("/updates/pilot/ticket",
+			middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
+			middleware.RequireVerifiedEmail(),
+			middleware.RateLimitByUserFailClosed(redis, 20, 1*time.Minute),
+			middleware.RateLimitByIPFailClosed(redis, 60, 1*time.Minute),
+			pilotUpdatesHandler.IssueTicket,
+		)
+		v1.GET("/updates/pilot/:filename",
+			middleware.RateLimitByIPFailClosed(redis, 60, 1*time.Minute),
+			pilotUpdatesHandler.ServePilotUpdateAsset,
 		)
 
 		// Public invite preview/card routes for invite.concordvoice.chat. The

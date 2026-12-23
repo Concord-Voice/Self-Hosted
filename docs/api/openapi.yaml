@@ -21325,6 +21325,106 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /updates/pilot/ticket:
+    post:
+      tags:
+      - Platform
+      summary: Mint a single-use Pilot update ticket
+      description: 'Issues a 60-second single-use opaque ticket for an eligible paid SaaS account
+        to fetch Pilot channel manifests, binaries, and signature files. Self-hosted instances
+        and free accounts receive 403.'
+      operationId: issuePilotUpdateTicket
+      security:
+      - bearerAuth: []
+      responses:
+        '200':
+          description: Single-use Pilot update ticket issued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - ticket
+                - expires_in
+                properties:
+                  ticket:
+                    type: string
+                    description: 64-char lowercase hex single-use ticket
+                  expires_in:
+                    type: integer
+                    description: Ticket lifetime in seconds
+        '401':
+          description: Authentication required or expired session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Pilot updates not available for this account or instance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Pilot update store or auth dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /updates/pilot/{filename}:
+    get:
+      tags:
+      - Platform
+      summary: Download a gated Pilot desktop update asset
+      description: 'Atomically redeems a single-use X-Pilot-Update-Ticket header, re-verifies
+        live SaaS entitlement and account authority, and redirects (302) to a short-lived
+        presigned private R2 URL with Cache-Control: private, no-store.'
+      operationId: getPilotUpdateAsset
+      security: []
+      parameters:
+      - name: filename
+        in: path
+        required: true
+        schema:
+          type: string
+        description: Pilot manifest (pilot*.yml) or signed Pilot bundle/signature filename
+      - name: X-Pilot-Update-Ticket
+        in: header
+        required: true
+        schema:
+          type: string
+        description: 64-char lowercase hex single-use ticket from POST /updates/pilot/ticket
+      responses:
+        '302':
+          description: Redirect to short-lived presigned R2 object URL
+        '401':
+          description: Missing, invalid, expired, or already-redeemed ticket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Account disabled, downgraded, or self-hosted instance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Disallowed or missing Pilot asset
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Pilot update store or authority dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /users/me:
     get:
       tags:

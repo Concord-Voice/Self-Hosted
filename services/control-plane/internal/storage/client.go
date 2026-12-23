@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"sort"
 	"time"
 
@@ -275,11 +276,17 @@ func (c *Client) GetObject(ctx context.Context, key string) (io.ReadCloser, stri
 // PresignedGetURL generates a time-limited download URL for an object.
 // The URL is signed with the service credentials and expires after the given duration.
 func (c *Client) PresignedGetURL(ctx context.Context, key string, expires time.Duration) (string, error) {
-	url, err := c.minio.PresignedGetObject(ctx, c.bucket, key, expires, nil)
+	return c.PresignedGetURLWithParams(ctx, key, expires, nil)
+}
+
+// PresignedGetURLWithParams generates a time-limited download URL with signed
+// S3 response-override query parameters (such as response-cache-control).
+func (c *Client) PresignedGetURLWithParams(ctx context.Context, key string, expires time.Duration, reqParams url.Values) (string, error) {
+	u, err := c.minio.PresignedGetObject(ctx, c.bucket, key, expires, reqParams)
 	if err != nil {
 		return "", fmt.Errorf("storage: failed to generate presigned URL for %q: %w", key, err)
 	}
-	return url.String(), nil
+	return u.String(), nil
 }
 
 // DeleteObject removes an object from the configured bucket.

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
 // The destination check added with ADR-0038 / #2759.
@@ -173,6 +174,27 @@ func TestNewVendorClient_AcceptsAGenuineVendorEndpoint(t *testing.T) {
 	}
 	if c == nil {
 		t.Fatal("client is nil despite a nil error")
+	}
+
+	emptyClient, err := NewVendorClient(config.ObjectBackend{ID: config.PilotReleasesBackendID}, nil)
+	if err != nil || emptyClient != nil {
+		t.Fatalf("expected (nil, nil) for unconfigured NewVendorClient, got (%v, %v)", emptyClient, err)
+	}
+
+	reg := NewRegistry(&config.Config{
+		InstanceType: config.InstanceTypeSaaS,
+		PilotReleasesR2: config.CloudflareR2Config{
+			Endpoint:        "https://synthetic-account.r2.cloudflarestorage.com",
+			Region:          "auto",
+			Bucket:          "pilot-releases",
+			AccessKeyID:     "pilot-k",
+			SecretAccessKey: "pilot-s",
+		},
+	}, nil, logger.New("error"))
+	for _, id := range reg.BackendIDs() {
+		if string(id) == config.PilotReleasesBackendID {
+			t.Fatalf("PilotReleasesR2 must never be registered in storage.Registry")
+		}
 	}
 }
 

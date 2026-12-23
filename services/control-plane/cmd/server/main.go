@@ -48,6 +48,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage/probe"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/subscriptions"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/updates"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -287,6 +288,14 @@ func runControlPlane() (runErr error) {
 	// aborts boot: a non-legacy backend that will not construct registers as
 	// unavailable and fails closed only for the rows that name it.
 	storageRegistry := storage.NewRegistry(cfg, storageClient, log)
+	var pilotStorageClient *storage.Client
+	if pilotBackend, ok := cfg.PilotReleasesBackend(); ok {
+		var pilotErr error
+		pilotStorageClient, pilotErr = storage.NewVendorClient(pilotBackend, log)
+		if pilotErr != nil {
+			log.Warn("Pilot releases R2 client disabled due to configuration error", "error", pilotErr)
+		}
+	}
 	purgeReaper := purge.NewReaper(
 		db, log,
 		media.NewDeleterResolver(media.NewRegistryStoreResolver(storageRegistry), mediaStore),
@@ -372,6 +381,7 @@ func runControlPlane() (runErr error) {
 				log,
 				api.RouterDependencies{
 					Store:                mediaStore,
+					PilotStore:           pilotObjectStore(pilotStorageClient),
 					RoomPlacementEnabled: cfg.RoomPlacementEnabled,
 					OpsMetricsReader:     adminMetricsRouterReader,
 					PresenceHistory:      presenceHistoryService,
@@ -1141,6 +1151,13 @@ func closeRedisClient(redisClient *redis.Client, log *logger.Logger) {
 // asserts `got == nil` fails the moment someone "simplifies" this back to a
 // direct assignment.
 func mediaObjectStore(client *storage.Client) media.ObjectStore {
+	if client == nil {
+		return nil
+	}
+	return client
+}
+
+func pilotObjectStore(client *storage.Client) updates.PilotObjectStore {
 	if client == nil {
 		return nil
 	}

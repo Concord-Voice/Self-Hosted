@@ -1,0 +1,344 @@
+package updates
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+)
+
+type stubPilotStore struct {
+	exists      map[string]bool
+	existsErr   error
+	presignErr  error
+	presignBase string
+	lastParams  url.Values
+	lastKey     string
+}
+
+func (s *stubPilotStore) ObjectExists(_ context.Context, key string) (bool, error) {
+	if s.existsErr != nil {
+		return false, s.existsErr
+	}
+	return s.exists[key], nil
+}
+
+func (s *stubPilotStore) PresignedGetURLWithParams(_ context.Context, key string, _ time.Duration, reqParams url.Values) (string, error) {
+	if s.presignErr != nil {
+		return "", s.presignErr
+	}
+	s.lastKey = key
+	s.lastParams = reqParams
+	base := s.presignBase
+	if base == "" {
+		base = "https://e489155a831a9f9f30c8c581e7f4b207.r2.cloudflarestorage.com/concord-voice-pilot-releases-r2-us-east/"
+	}
+	return base + key + "?X-Amz-Expires=60", nil
+}
+
+type stubTierChecker struct {
+	tier  string
+	err   error
+	calls int
+}
+
+func (s *stubTierChecker) GetTierChecked(_ context.Context, _ string) (string, error) {
+	s.calls++
+	return s.tier, s.err
+}
+
+func setVerifiedContext(h *PilotHandler, userID, sid uuid.UUID, credEpoch string, exp time.Time) {
+	h.recheckAccess = func(_ *gin.Context) (loginfamily.AccessIdentity, loginfamily.AccessGrant, error) {
+		return loginfamily.AccessIdentity{
+			UserID:          userID,
+			SID:             sid,
+			CredentialEpoch: credEpoch,
+			AccessExpiresAt: exp,
+		}, loginfamily.AccessGrant{
+			SID:             sid,
+			UserID:          userID,
+			CredentialEpoch: credEpoch,
+			AccessExpiresAt: exp,
+			FamilyID:        uuid.New(),
+		}, nil
+	}
+}
+
+func newTestPilotFixture(t *testing.T) (*PilotHandler, *miniredis.Miniredis, *redis.Client, *stubPilotStore, *stubTierChecker) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	store := &stubPilotStore{
+		exists: map[string]bool{
+			"pilot-mac.yml": true,
+			"ConcordVoice-0.7.0-pilot.1-macos-arm64.zip":        true,
+			"ConcordVoice-0.7.0-pilot.1-linux-x64.AppImage.sig": true,
+		},
+	}
+	tiers := &stubTierChecker{tier: entitlements.TierPremium}
+	cfg := &config.Config{InstanceType: config.InstanceTypeSaaS}
+	l := logger.New("error")
+	h := NewPilotHandler(cfg, nil, rdb, nil, tiers, store, l)
+	return h, mr, rdb, store, tiers
+}
+
+func TestPilotIssueTicket_SelfHostedRejectedWithoutTouchingTiers(t *testing.T) {
+	h, _, _, _, tiers := newTestPilotFixture(t)
+	h.cfg.InstanceType = config.InstanceTypeSelfHosted
+
+	r := gin.New()
+	r.POST("/updates/pilot/ticket", h.IssueTicket)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/updates/pilot/ticket", nil)
+	r.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusForbidden, w.Code)
+	assert.Equal(t, pilotCacheControl, w.Header().Get("Cache-Control"))
+	assert.Equal(t, 0, tiers.calls, "self-hosted must fail closed before consulting entitlements")
+}
+
+func TestPilotIssueTicket_FreeAndErrorFailClosed(t *testing.T) {
+	uid := uuid.New()
+	sid := uuid.New()
+	exp := time.Now().Add(5 * time.Minute)
+
+	for _, tc := range []struct {
+		name string
+		tier string
+		err  error
+	}{
+		{"free tier", entitlements.TierFree, nil},
+		{"tier db error", "", errors.New("db down")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, _, _, tiers := newTestPilotFixture(t)
+			tiers.tier = tc.tier
+			tiers.err = tc.err
+
+			setVerifiedContext(h, uid, sid, "epoch-1", exp)
+			r := gin.New()
+			r.POST("/updates/pilot/ticket", func(c *gin.Context) {
+				c.Header("Vary", "Origin")
+				h.IssueTicket(c)
+			})
+
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/updates/pilot/ticket", nil)
+			r.ServeHTTP(w, req)
+
+			assert.Equal(t, http.StatusForbidden, w.Code)
+			assert.Equal(t, pilotCacheControl, w.Header().Get("Cache-Control"))
+			assert.Contains(t, w.Header().Values("Vary"), "Origin")
+			assert.Contains(t, w.Header().Values("Vary"), "Authorization")
+		})
+	}
+}
+
+func TestPilotIssueTicket_And_SingleUseRedemption_ConcurrentReplay(t *testing.T) {
+	h, _, _, store, _ := newTestPilotFixture(t)
+	uid := uuid.New()
+	sid := uuid.New()
+	exp := time.Now().Add(5 * time.Minute)
+
+	setVerifiedContext(h, uid, sid, "epoch-1", exp)
+	r := gin.New()
+	r.POST("/updates/pilot/ticket", func(c *gin.Context) {
+		c.Header("Vary", "Origin")
+		h.IssueTicket(c)
+	})
+	r.GET("/updates/pilot/:filename", func(c *gin.Context) {
+		c.Header("Vary", "Origin")
+		h.ServePilotUpdateAsset(c)
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/updates/pilot/ticket", nil)
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var body struct {
+		Ticket    string `json:"ticket"`
+		ExpiresIn int    `json:"expires_in"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	assert.Regexp(t, pilotTicketHexRe, body.Ticket)
+	assert.Equal(t, 60, body.ExpiresIn)
+
+	// 10 concurrent goroutines try to redeem the exact same ticket:
+	// exactly 1 must get 302 Found and 9 must get 401 Unauthorized.
+	const workers = 10
+	codes := make(chan int, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			rw := httptest.NewRecorder()
+			greq := httptest.NewRequest(http.MethodGet, "/updates/pilot/pilot-mac.yml", nil)
+			greq.Header.Set(PilotTicketHeader, body.Ticket)
+			r.ServeHTTP(rw, greq)
+			codes <- rw.Code
+		}()
+	}
+	wg.Wait()
+	close(codes)
+
+	foundCount, unauthCount := 0, 0
+	for code := range codes {
+		switch code {
+		case http.StatusFound:
+			foundCount++
+		case http.StatusUnauthorized:
+			unauthCount++
+		default:
+			t.Fatalf("unexpected status code: %d", code)
+		}
+	}
+	assert.Equal(t, 1, foundCount)
+	assert.Equal(t, workers-1, unauthCount)
+	assert.Equal(t, "pilot-mac.yml", store.lastKey)
+	assert.Equal(t, pilotCacheControl, store.lastParams.Get("response-cache-control"))
+}
+
+func TestPilotServeAsset_RevokedPostIssuanceAndAllowlist(t *testing.T) {
+	h, mr, rdb, _, tiers := newTestPilotFixture(t)
+	uid := uuid.New()
+	sid := uuid.New()
+	exp := time.Now().Add(5 * time.Minute)
+
+	setVerifiedContext(h, uid, sid, "epoch-1", exp)
+	r := gin.New()
+	r.POST("/updates/pilot/ticket", h.IssueTicket)
+	r.GET("/updates/pilot/:filename", h.ServePilotUpdateAsset)
+
+	mint := func() string {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/updates/pilot/ticket", nil))
+		require.Equal(t, http.StatusOK, w.Code)
+		var out struct {
+			Ticket string `json:"ticket"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+		return out.Ticket
+	}
+
+	// 1. Disabled user at redemption -> 403
+	ticket := mint()
+	require.NoError(t, rdb.Set(context.Background(), middleware.UserDisabledKey(uid.String()), "1", time.Minute).Err())
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/updates/pilot/pilot-mac.yml", nil)
+	req.Header.Set(PilotTicketHeader, ticket)
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusForbidden, w.Code)
+	assert.Equal(t, pilotCacheControl, w.Header().Get("Cache-Control"))
+	mr.Del(middleware.UserDisabledKey(uid.String()))
+
+	// 2. Downgraded to Free at redemption -> 403
+	ticket = mint()
+	tiers.tier = entitlements.TierFree
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/updates/pilot/pilot-mac.yml", nil)
+	req.Header.Set(PilotTicketHeader, ticket)
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusForbidden, w.Code)
+	tiers.tier = entitlements.TierPremium
+
+	// 3. Disallowed filenames -> 404 (and ticket consumed)
+	for _, bad := range []string{"latest-mac.yml", "foo.cdx.json", "sboms"} {
+		ticket = mint()
+		w = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodGet, "/updates/pilot/"+bad, nil)
+		req.Header.Set(PilotTicketHeader, ticket)
+		r.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusNotFound, w.Code, "filename=%s", bad)
+	}
+
+	// 4. Valid .sig asset -> 302
+	ticket = mint()
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/updates/pilot/ConcordVoice-0.7.0-pilot.1-linux-x64.AppImage.sig", nil)
+	req.Header.Set(PilotTicketHeader, ticket)
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusFound, w.Code)
+}
+
+func TestPilotServeAsset_ErrorCases(t *testing.T) {
+	h, mr, _, store, _ := newTestPilotFixture(t)
+	uid := uuid.New()
+	sid := uuid.New()
+	setVerifiedContext(h, uid, sid, "epoch-1", time.Now().Add(5*time.Minute))
+
+	r := gin.New()
+	r.POST("/updates/pilot/ticket", h.IssueTicket)
+	r.GET("/updates/pilot/:filename", h.ServePilotUpdateAsset)
+
+	mint := func() string {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/updates/pilot/ticket", nil))
+		require.Equal(t, http.StatusOK, w.Code)
+		var out struct {
+			Ticket string `json:"ticket"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+		return out.Ticket
+	}
+
+	// Missing / malformed ticket -> 401
+	for _, hdr := range []string{"", "not-a-valid-ticket"} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/updates/pilot/pilot-mac.yml", nil)
+		if hdr != "" {
+			req.Header.Set(PilotTicketHeader, hdr)
+		}
+		r.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+	}
+
+	// Expired ticket -> 401
+	ticket := mint()
+	mr.FastForward(pilotTicketTTL + time.Second)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/updates/pilot/pilot-mac.yml", nil)
+	req.Header.Set(PilotTicketHeader, ticket)
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+
+	// Valid allowlisted filename missing in R2 -> 404
+	ticket = mint()
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/updates/pilot/pilot-linux.yml", nil)
+	req.Header.Set(PilotTicketHeader, ticket)
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusNotFound, w.Code)
+
+	// ObjectExists error -> 503
+	ticket = mint()
+	store.existsErr = errors.New("r2 unreachable")
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/updates/pilot/pilot-mac.yml", nil)
+	req.Header.Set(PilotTicketHeader, ticket)
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
