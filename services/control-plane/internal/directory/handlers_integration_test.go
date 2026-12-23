@@ -468,7 +468,7 @@ func TestDirectory_SearchFiltersDowngradeTagsAndPagination(t *testing.T) {
 	} {
 		rec := doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+tc.id+"/directory", ownerToken, map[string]any{
 			"is_listed":        true,
-			"description":      "Listing", // not an id prefix: the content filter rejects some
+			"description":      "Server " + tc.id[:4],
 			"primary_language": tc.lang,
 			"tags":             tc.tags,
 			"keywords":         tc.kws,
