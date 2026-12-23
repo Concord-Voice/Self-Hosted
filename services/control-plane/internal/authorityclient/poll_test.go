@@ -929,3 +929,19 @@ func TestPollRecoversAPanickingTick(t *testing.T) {
 		rig.fencedBy(FenceTrustUnreadable)
 	})
 }
+
+// A read outside the poll has no history: a rollback of the delegation that a
+// history refuses is accepted, because there is nothing to compare it with.
+func TestTrustHistoryNilAcceptsEveryDelegation(t *testing.T) {
+	r := newRealm(t)
+	n := r.Current.D
+	hist := newTrustHistory(r.NextDelegation(t).D)
+	digest := ac.Digest(n.Encode())
+
+	_, err := hist.judge(n, digest)
+	require.Error(t, err, "control: a history refuses the rollback")
+
+	forked, err := (*trustHistory)(nil).judge(n, digest)
+	require.NoError(t, err)
+	assert.False(t, forked)
+}
