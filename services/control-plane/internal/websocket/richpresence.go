@@ -82,7 +82,7 @@ func (h *Hub) DeliverRichPresence(ctx context.Context, plan presence.DeliveryPla
 
 	disconnected := make(map[*Client]bool)
 	if len(clearData) > 0 {
-		if err := h.disconnectLegacyRichPresenceClients(ctx, plan.ClearRecipients); err != nil {
+		if err := h.disconnectLegacyRichPresenceClients(ctx, plan); err != nil {
 			return err
 		}
 		if err := h.deliverRichPresenceToUsers(
@@ -235,13 +235,13 @@ func isVoiceOrCallCategory(category presence.Category) bool {
 	return category == presence.CategoryServerVoice || category == presence.CategoryPrivateCall
 }
 
-// unneededBootstrapClearsLocked is richPresenceClearUnneededLocked for clears
-// buffered behind a snapshot. It returns the bootstrapLive indexes to leave out:
-// clears for a badge that neither the snapshot nor an earlier buffered update
-// gives this connection. The caller holds sendMu and bootstrapMu.
-func (c *Client) unneededBootstrapClearsLocked() map[int]bool {
+// neededBootstrapLiveLocked is richPresenceClearUnneededLocked for clears
+// buffered behind a snapshot. It returns bootstrapLive without the clears for a
+// badge that neither the snapshot nor an earlier buffered update gives this
+// connection. The caller holds sendMu and bootstrapMu.
+func (c *Client) neededBootstrapLiveLocked() [][]byte {
 	if !c.bootstrapRichPresenceSnapshotSet {
-		return nil
+		return c.bootstrapLive
 	}
 	unneeded := make(map[int]bool)
 	current := make(map[richPresenceDeliveryKey]bool)
@@ -255,7 +255,13 @@ func (c *Client) unneededBootstrapClearsLocked() map[int]bool {
 		}
 		current[transition.key] = transition.present
 	}
-	return unneeded
+	frames := make([][]byte, 0, len(c.bootstrapLive))
+	for index, frame := range c.bootstrapLive {
+		if !unneeded[index] {
+			frames = append(frames, frame)
+		}
+	}
+	return frames
 }
 
 func (c *Client) appendBootstrapRichPresenceLocked(
@@ -307,17 +313,23 @@ func (c *Client) applyBootstrapRichPresenceLocked() {
 
 // Legacy clients can hold activity from bootstrap, but cannot consume its live
 // clear. Reconnect only those devices in the revoked audience for a fresh snapshot.
-func (h *Hub) disconnectLegacyRichPresenceClients(ctx context.Context, recipients map[uuid.UUID]bool) error {
+// A loaded device that was never given the badge stays: a wide clear audience
+// would otherwise tell it when the sender's activity ended.
+func (h *Hub) disconnectLegacyRichPresenceClients(ctx context.Context, plan presence.DeliveryPlan) error {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	var disconnectErr error
-	for userID, included := range recipients {
+	for userID, included := range plan.ClearRecipients {
 		if !included {
 			continue
 		}
 		for clientID := range h.userClients[userID] {
 			client := h.clients[clientID]
-			if client != nil && !activityRichPresenceClient(client) {
+			if client == nil || activityRichPresenceClient(client) {
+				continue
+			}
+			clears, loading := client.neededRichPresenceClears(userID, [][]byte{nil}, []presence.DeliveryPlan{plan})
+			if loading || len(clears) > 0 {
 				disconnectErr = errors.Join(disconnectErr, h.disconnectPrivacyCriticalClient(client))
 			}
 		}
@@ -385,11 +397,10 @@ func (h *Hub) deliverClearsThenDisconnectUser(
 		if !connected {
 			continue
 		}
-		if activityRichPresenceClient(client) {
-			clears, loading := client.neededRichPresenceClears(userID, frames, plans)
-			if !loading && (len(clears) == 0 || client.schedulePrivacyClearsThenClose(clears)) {
-				continue
-			}
+		clears, loading := client.neededRichPresenceClears(userID, frames, plans)
+		if !loading && (len(clears) == 0 ||
+			(activityRichPresenceClient(client) && client.schedulePrivacyClearsThenClose(clears))) {
+			continue
 		}
 		deliveryErr = errors.Join(deliveryErr, h.disconnectPrivacyCriticalClient(client))
 	}

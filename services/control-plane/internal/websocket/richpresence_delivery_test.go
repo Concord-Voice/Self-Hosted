@@ -592,6 +592,9 @@ func TestDeliverRichPresenceClearsThenDisconnectSkipsClientsThatNeverHadTheBadge
 	stranger := activityRichPresenceDeliveryClient(hub, recipientID, 2)
 	loading := activityRichPresenceDeliveryClient(hub, recipientID, 2)
 	loading.beginBootstrap()
+	legacyStranger := customTextDeliveryClient(hub, recipientID, 2)
+	legacyHolder := customTextDeliveryClient(hub, recipientID, 2)
+	giveRichPresenceBadge(senderID, presence.CategoryPrivateCall, legacyHolder)
 	var disconnected []*Client
 	hub.customTextClientDisconnect = func(client *Client) error {
 		disconnected = append(disconnected, client)
@@ -607,8 +610,9 @@ func TestDeliverRichPresenceClearsThenDisconnectSkipsClientsThatNeverHadTheBadge
 		map[uuid.UUID]bool{recipientID: true},
 	))
 
-	assert.Equal(t, []*Client{loading}, disconnected)
+	assert.ElementsMatch(t, []*Client{loading, legacyHolder}, disconnected)
 	assert.Empty(t, stranger.Send)
+	assert.Empty(t, legacyStranger.Send)
 	assert.Empty(t, loading.Send)
 	assert.Empty(t, loading.bootstrapLive)
 }
@@ -667,7 +671,7 @@ func TestDeliverRichPresence_RequiresUpgradeActivityCapabilityForLiveFrames(t *t
 		return nil
 	}
 
-	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, capable)
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, capable, legacy)
 
 	err := hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
 		SenderID:         senderID,
@@ -700,6 +704,7 @@ func TestDeliverRichPresence_LegacySnapshotHolderReconnectsOnlyForClear(t *testi
 			legacy := customTextDeliveryClient(hub, recipientID, 2)
 			secondLegacy := customTextDeliveryClient(hub, recipientID, 2)
 			legacyOnly := customTextDeliveryClient(hub, legacyOnlyID, 2)
+			neverHeld := customTextDeliveryClient(hub, recipientID, 2)
 			unrelatedLegacy := customTextDeliveryClient(hub, uuid.New(), 2)
 			unrelatedCapable := activityRichPresenceDeliveryClient(hub, uuid.New(), 2)
 			disconnected := make(map[uuid.UUID]int)
@@ -707,7 +712,7 @@ func TestDeliverRichPresence_LegacySnapshotHolderReconnectsOnlyForClear(t *testi
 				disconnected[client.ID]++
 				return nil
 			}
-			giveRichPresenceBadge(senderID, presence.CategoryServerVoice, capable)
+			giveRichPresenceBadge(senderID, presence.CategoryServerVoice, capable, legacy, secondLegacy, legacyOnly)
 			plan := presence.DeliveryPlan{SenderID: senderID, Category: presence.CategoryServerVoice}
 			if clear {
 				plan.ClearRecipients = map[uuid.UUID]bool{recipientID: true, legacyOnlyID: true}
@@ -722,13 +727,13 @@ func TestDeliverRichPresence_LegacySnapshotHolderReconnectsOnlyForClear(t *testi
 
 			if clear {
 				assert.Equal(t, map[uuid.UUID]int{legacy.ID: 1, secondLegacy.ID: 1, legacyOnly.ID: 1}, disconnected,
-					"every targeted legacy device must refresh its bootstrap snapshot")
+					"every targeted legacy device that shows the badge must refresh its bootstrap snapshot")
 				assertRichPresenceClear(t, readClientMsg(t, capable), senderID, presence.CategoryServerVoice)
 			} else {
 				assert.Empty(t, disconnected, "an update does not revoke a legacy bootstrap projection")
 				assertServerVoiceUpdate(t, readClientMsg(t, capable), senderID)
 			}
-			for _, client := range []*Client{legacy, secondLegacy, legacyOnly, unrelatedLegacy, unrelatedCapable} {
+			for _, client := range []*Client{legacy, secondLegacy, legacyOnly, neverHeld, unrelatedLegacy, unrelatedCapable} {
 				assert.Empty(t, client.Send, "only targeted capable devices accept live activity frames")
 			}
 		})
@@ -747,8 +752,11 @@ func TestDeliverRichPresence_LegacyClearDisconnectFailurePropagates(t *testing.T
 		return disconnectErr
 	}
 
+	senderID := uuid.New()
+	giveRichPresenceBadge(senderID, presence.CategoryPrivateCall, legacy)
+
 	err := hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
-		SenderID: uuid.New(), Category: presence.CategoryPrivateCall,
+		SenderID: senderID, Category: presence.CategoryPrivateCall,
 		ClearRecipients: map[uuid.UUID]bool{recipientID: true},
 	})
 
