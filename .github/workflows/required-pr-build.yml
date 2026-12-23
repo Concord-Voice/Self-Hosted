@@ -159,7 +159,8 @@ jobs:
       - name: Download install-script warnings
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ioc-install-script-warnings
+          # By ID, as the IOC scan job returned it. No artifact has ID 0, so a missing ID fails.
+          artifact-ids: ${{ needs.pr-ci.outputs.install-script-warnings-id || '0' }}
           path: ${{ runner.temp }}/ioc-warning-artifact
 
       - name: Publish install-script warnings to PR
@@ -174,7 +175,7 @@ jobs:
             if (!Number.isSafeInteger(count) || count < 0 || !Array.isArray(warnings) ||
                 warnings.length !== Math.min(count, 50) ||
                 !warnings.every(w => typeof w === 'string' &&
-                  Buffer.byteLength(w, 'utf8') <= 1000 &&
+                  Buffer.byteLength(w, 'utf8') <= 1000 && !/[\r\n]/.test(w) &&
                   w.startsWith('[WARN] New install script:'))) {
               throw new Error('Invalid IOC warning artifact');
             }
@@ -572,6 +573,8 @@ jobs:
           SELECTION_JSON: ${{ needs.pr-ci.outputs.report-selection || '{}' }}
           JOBS_JSON: ${{ needs.pr-ci.outputs.report-jobs || '{}' }}
           COVERAGE_JSON: ${{ needs.pr-ci.outputs.coverage-uploads || '{}' }}
+          SARIF_IDS_JSON: ${{ needs.pr-ci.outputs.sarif-ids || '{}' }}
+          OSV_SARIF_ID: ${{ needs.osv.outputs.sarif-id }}
           OSV_RESULT: ${{ needs.osv.result }}
           SONAR_RESULT: ${{ needs.protected-sonar.result }}
           SONAR_CHILD_RUN_ID: ${{ needs.protected-sonar.outputs.child-run-id }}
@@ -584,8 +587,10 @@ jobs:
           mkdir -p "$SCAN_EVIDENCE_DIR"
           printf '%s\n' "$SELECTION_JSON" > "$RUNNER_TEMP/scan-selection.json"
           jq -cn --argjson jobs "$JOBS_JSON" --argjson coverage "$COVERAGE_JSON" --arg osv "$OSV_RESULT" \
+            --argjson sarif_ids "$SARIF_IDS_JSON" --arg osv_sarif_id "$OSV_SARIF_ID" \
             --arg sonar "$SONAR_RESULT" --arg sonar_child "$SONAR_CHILD_RUN_ID" \
-            '$jobs + {osv:$osv,sonar:$sonar,sonar_child_run_id:$sonar_child,coverage_uploads:$coverage}' \
+            '$jobs + {osv:$osv,sonar:$sonar,sonar_child_run_id:$sonar_child,coverage_uploads:$coverage,
+              sarif_ids:($sarif_ids + {".github/workflows/osv-scanner.yml:osv-scan":$osv_sarif_id})}' \
             > "$RUNNER_TEMP/scan-jobs.json"
           python3 protected/.github/scripts/verify-pr-scan-results.py \
             --selection "$RUNNER_TEMP/scan-selection.json" \
