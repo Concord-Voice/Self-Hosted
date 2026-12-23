@@ -14,8 +14,9 @@ import (
 )
 
 // publicKeysWrite matches a statement that writes public_keys, in any case
-// and across any whitespace, line breaks included.
-var publicKeysWrite = regexp.MustCompile(`(?i)\b(?:insert\s+into|update(?:\s+only)?|delete\s+from(?:\s+only)?)\s+(?:public\.)?"?public_keys"?\b`)
+// and across any whitespace, line breaks included, with the schema and the
+// table quoted or not.
+var publicKeysWrite = regexp.MustCompile(`(?i)\b(?:insert\s+into|merge\s+into(?:\s+only)?|update(?:\s+only)?|delete\s+from(?:\s+only)?)\s+(?:"?public"?\.)?"?public_keys"?\b`)
 
 // publicKeysWriters are the only non-test files that write public_keys: the
 // fence trigger keeps a bound account's key fixed (spec § 6), and each writer
@@ -82,6 +83,10 @@ func TestPublicKeysWritePattern(t *testing.T) {
 		"DELETE FROM public_keys WHERE user_id = $1",
 		"Delete\nFrom\npublic.public_keys",
 		`UPDATE "public_keys" SET`,
+		"MERGE INTO public_keys pk USING staged s ON pk.user_id = s.user_id",
+		"merge\ninto only public_keys",
+		`UPDATE "public"."public_keys" SET key_version = 2`,
+		`insert into "public".public_keys (user_id)`,
 	} {
 		assert.True(t, publicKeysWrite.MatchString(s), s)
 	}

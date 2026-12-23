@@ -51,9 +51,10 @@ const (
 )
 
 // The route's answer messages. 401 is the users package's unauthorized
-// answer.
+// answer, and 413 its body-cap answer.
 const (
 	msgInvalid         = "Invalid enrollment request"
+	msgTooLarge        = "Request body too large"
 	msgUnauthorized    = "Unauthorized"
 	msgNotEligible     = "This account is not eligible to enroll its key"
 	msgPending         = "This account's key enrollment is pending"
@@ -215,9 +216,6 @@ const (
 	// challengeLabelPrefix is the OAEP label of a challenge before the
 	// account id.
 	challengeLabelPrefix = "concord-enroll-challenge-v1:"
-	// challengeUserSQL takes the users row first, the order of the design's
-	// § 6; FOR SHARE, as the submit's credential-epoch guard takes it.
-	challengeUserSQL = `SELECT 1 FROM users WHERE id = $1 FOR SHARE`
 	// challengeLockSQL locks the binding after the users row, as the
 	// enroll_new precondition does.
 	challengeLockSQL = `SELECT status, registered_at IS NOT NULL FROM account_key_bindings
@@ -244,9 +242,11 @@ func challengeLabel(accountID string) []byte { return []byte(challengeLabelPrefi
 // five minutes in place of any earlier challenge, and answers 200 with the
 // nonce encrypted to the account's public_keys key under RSA-OAEP with
 // SHA-256, labelled with the account id. Only the holder of the EK private key
-// can answer it in the submit's challenge_response.
-func (e *Enroller) Challenge(ctx context.Context, userID string) (int, map[string]string) {
-	ct, err := e.challenge(ctx, userID)
+// can answer it in the submit's challenge_response. tokenEpoch is the
+// session's credential-epoch claim ("" when absent), checked as the submit
+// checks it.
+func (e *Enroller) Challenge(ctx context.Context, userID, tokenEpoch string) (int, map[string]string) {
+	ct, err := e.challenge(ctx, userID, tokenEpoch)
 	if err != nil {
 		status, body := answerFor(err)
 		if status == http.StatusInternalServerError {
@@ -257,10 +257,10 @@ func (e *Enroller) Challenge(ctx context.Context, userID string) (int, map[strin
 	return http.StatusOK, map[string]string{"alg": ac.EKAlgRSAOAEP4096, "ciphertext": base64.StdEncoding.EncodeToString(ct)}
 }
 
-// challenge runs Challenge's one READ COMMITTED transaction: users FOR SHARE,
-// then the binding FOR UPDATE, then the key read and the store. The
+// challenge runs Challenge's one READ COMMITTED transaction: users FOR SHARE
+// through credepoch.GuardTx, then the binding FOR UPDATE, then the key read and the store. The
 // encryption runs before the commit, so a failure stores nothing.
-func (e *Enroller) challenge(ctx context.Context, userID string) (ct []byte, err error) {
+func (e *Enroller) challenge(ctx context.Context, userID, tokenEpoch string) (ct []byte, err error) {
 	account, err := uuid.Parse(userID)
 	if err != nil {
 		return nil, txsign.ErrEnrollNotEligible
@@ -277,12 +277,14 @@ func (e *Enroller) challenge(ctx context.Context, userID string) (ct []byte, err
 	if _, err := tx.ExecContext(ctx, lockTimeoutSQL); err != nil {
 		return nil, fmt.Errorf("enroll: bound the challenge's lock waits: %w", err)
 	}
-	var one int
-	switch err := tx.QueryRowContext(ctx, challengeUserSQL, account).Scan(&one); {
+	// The credential-epoch guard takes the users row FOR SHARE first, the
+	// order of the design's § 6, as the submit's does, and refuses a session
+	// minted under an earlier epoch before anything is written.
+	switch err := credepoch.GuardTx(ctx, tx, account.String(), tokenEpoch); {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, txsign.ErrEnrollNotEligible
 	case err != nil:
-		return nil, fmt.Errorf("enroll: lock the account: %w", err)
+		return nil, fmt.Errorf("enroll: guard the challenge: %w", err)
 	}
 	if err := lockEnrollable(ctx, tx, account); err != nil {
 		return nil, err
@@ -389,6 +391,8 @@ func answerFor(err error) (int, map[string]string) {
 		return http.StatusUnprocessableEntity, coded(msgKeyMismatch, codeKeyMismatch)
 	case errors.Is(err, txsign.ErrEnrollChallenge):
 		return http.StatusForbidden, coded(msgChallenge, codeChallengeFailed)
+	case errors.Is(err, txsign.ErrTooLarge):
+		return http.StatusRequestEntityTooLarge, map[string]string{"error": msgTooLarge}
 	case errors.Is(err, txsign.ErrBody), errors.Is(err, txsign.ErrRealm), errors.Is(err, txsign.ErrAccount),
 		errors.Is(err, txsign.ErrEnrollShape):
 		return http.StatusBadRequest, map[string]string{"error": msgInvalid}

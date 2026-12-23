@@ -27,8 +27,8 @@ func (r *recordingEnroller) Enroll(_ context.Context, userID, tokenEpoch string,
 	return r.status, r.answer
 }
 
-func (r *recordingEnroller) Challenge(_ context.Context, userID string) (int, map[string]string) {
-	r.userID = userID
+func (r *recordingEnroller) Challenge(_ context.Context, userID, tokenEpoch string) (int, map[string]string) {
+	r.userID, r.tokenEpoch = userID, tokenEpoch
 	return r.status, r.answer
 }
 
@@ -37,7 +37,7 @@ func assertNotConfigured(t *testing.T, d *deferredAuthorityEnroller) {
 	status, body := d.Enroll(t.Context(), "user", "epoch", []byte(`{}`))
 	assert.Equal(t, http.StatusNotFound, status)
 	assert.Equal(t, notConfigured, body)
-	status, body = d.Challenge(t.Context(), "user")
+	status, body = d.Challenge(t.Context(), "user", "epoch")
 	assert.Equal(t, http.StatusNotFound, status)
 	assert.Equal(t, notConfigured, body)
 }
@@ -61,7 +61,7 @@ func TestDeferredEnrollerBindsOnce(t *testing.T) {
 	require.NoError(t, d.Bind(first))
 	require.Error(t, d.Bind(&recordingEnroller{}), "a second bind is refused")
 
-	_, body := d.Challenge(t.Context(), "user")
+	_, body := d.Challenge(t.Context(), "user", "epoch")
 	assert.Equal(t, first.answer, body, "the first enroller stays bound")
 
 	var unset *deferredAuthorityEnroller
@@ -81,10 +81,11 @@ func TestDeferredEnrollerPassesThrough(t *testing.T) {
 	assert.Equal(t, []byte(`{"a":1}`), bound.body)
 
 	bound.status, bound.answer = http.StatusOK, map[string]string{"alg": "a", "ciphertext": "c"}
-	status, body = d.Challenge(t.Context(), "user-2")
+	status, body = d.Challenge(t.Context(), "user-2", "epoch-2")
 	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, bound.answer, body)
 	assert.Equal(t, "user-2", bound.userID)
+	assert.Equal(t, "epoch-2", bound.tokenEpoch)
 }
 
 // TestBindAuthorityEnrollerRefusesAnIncompleteRuntime: a factory that cannot

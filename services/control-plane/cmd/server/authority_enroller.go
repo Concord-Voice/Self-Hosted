@@ -47,12 +47,12 @@ func (d *deferredAuthorityEnroller) Enroll(ctx context.Context, userID, tokenEpo
 }
 
 // Challenge is the bound enroller's Challenge, or 404 while unbound.
-func (d *deferredAuthorityEnroller) Challenge(ctx context.Context, userID string) (int, map[string]string) {
+func (d *deferredAuthorityEnroller) Challenge(ctx context.Context, userID, tokenEpoch string) (int, map[string]string) {
 	e := d.bound()
 	if e == nil {
 		return authorityNotConfigured()
 	}
-	return e.Challenge(ctx, userID)
+	return e.Challenge(ctx, userID, tokenEpoch)
 }
 
 func (d *deferredAuthorityEnroller) bound() users.AuthorityEnroller {

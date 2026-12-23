@@ -42,9 +42,9 @@ func (f *fakeEnroller) Enroll(_ context.Context, userID, tokenEpoch string, body
 	return f.status, f.answer
 }
 
-func (f *fakeEnroller) Challenge(_ context.Context, userID string) (int, map[string]string) {
+func (f *fakeEnroller) Challenge(_ context.Context, userID, tokenEpoch string) (int, map[string]string) {
 	f.calls++
-	f.userID = userID
+	f.userID, f.tokenEpoch = userID, tokenEpoch
 	return f.status, f.answer
 }
 
@@ -174,6 +174,7 @@ func TestEnrollMyKeyChallengePassesTheSessionUser(t *testing.T) {
 
 	require.Equal(t, 1, fake.calls)
 	assert.Equal(t, enrollSessionUser, fake.userID, "only the session names the account")
+	assert.Equal(t, enrollSessionEpoch, fake.tokenEpoch, "the session's credential epoch reaches the guard")
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, fake.answer, decodeAnswer(t, w), "the enroller's answer is written unchanged")
 }

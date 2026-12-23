@@ -20,7 +20,8 @@ type AuthorityEnroller interface {
 	// tokenEpoch is the session token's credential-epoch claim, "" when absent.
 	Enroll(ctx context.Context, userID, tokenEpoch string, body []byte) (int, map[string]string)
 	// Challenge issues the session user's proof-of-possession challenge.
-	Challenge(ctx context.Context, userID string) (int, map[string]string)
+	// tokenEpoch is the session token's credential-epoch claim, as for Enroll.
+	Challenge(ctx context.Context, userID, tokenEpoch string) (int, map[string]string)
 }
 
 // enrollmentBodyCap bounds the enrollment body read before the enroller sees it.
@@ -63,7 +64,7 @@ func (h *Handler) EnrollMyKeyChallenge(c *gin.Context) {
 	if !ok || !h.authorityConfigured(c) {
 		return
 	}
-	status, answer := h.authorityEnroller.Challenge(c.Request.Context(), userID)
+	status, answer := h.authorityEnroller.Challenge(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c))
 	c.JSON(status, answer)
 }
 

@@ -344,7 +344,7 @@ func TestChallengeDecryptsWithTheEK(t *testing.T) {
 	k := authoritytest.NewLegacyKey(t)
 	a := f.newAccountWith(t, realKeySpec(k))
 
-	status, body := f.e.Challenge(t.Context(), a.user)
+	status, body := f.e.Challenge(t.Context(), a.user, "")
 	require.Equal(t, http.StatusOK, status, body)
 	assert.Equal(t, "rsa-oaep-4096-sha256", body["alg"])
 	assert.Len(t, body, 2)
@@ -377,7 +377,7 @@ func TestChallengeRefusesIneligible(t *testing.T) {
 		require.NoError(t, err)
 		_, err = f.db.ExecContext(t.Context(), `INSERT INTO account_key_bindings (user_id, status) VALUES ($1, 'unenrolled')`, a.user)
 		require.NoError(t, err)
-		status, body := f.e.Challenge(t.Context(), a.user)
+		status, body := f.e.Challenge(t.Context(), a.user, "")
 		assert.Equal(t, http.StatusForbidden, status)
 		assert.Equal(t, codeNotEligible, body["code"])
 		requireNoChallenge(t, a.user)
@@ -386,7 +386,7 @@ func TestChallengeRefusesIneligible(t *testing.T) {
 		a := f.newAccount(t, "")
 		_, err := f.admin.ExecContext(t.Context(), `DELETE FROM account_key_bindings WHERE user_id = $1`, a.user)
 		require.NoError(t, err)
-		status, body := f.e.Challenge(t.Context(), a.user)
+		status, body := f.e.Challenge(t.Context(), a.user, "")
 		assert.Equal(t, http.StatusForbidden, status)
 		assert.Equal(t, codeNotEligible, body["code"])
 	})
@@ -394,7 +394,7 @@ func TestChallengeRefusesIneligible(t *testing.T) {
 		a := f.newAccount(t, "")
 		status, _ := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
 		require.Equal(t, http.StatusAccepted, status)
-		status, body := f.e.Challenge(t.Context(), a.user)
+		status, body := f.e.Challenge(t.Context(), a.user, "")
 		assert.Equal(t, http.StatusConflict, status)
 		assert.Equal(t, codePending, body["code"])
 		requireNoChallenge(t, a.user)
@@ -402,7 +402,7 @@ func TestChallengeRefusesIneligible(t *testing.T) {
 		_, err := f.admin.ExecContext(t.Context(), `UPDATE account_key_bindings SET status = 'active',
 			receipt = 'verified', activated_at = NOW() WHERE user_id = $1`, a.user)
 		require.NoError(t, err)
-		status, body = f.e.Challenge(t.Context(), a.user)
+		status, body = f.e.Challenge(t.Context(), a.user, "")
 		assert.Equal(t, http.StatusConflict, status)
 		assert.Equal(t, codeAlreadyEnrolled, body["code"])
 		requireNoChallenge(t, a.user)
@@ -412,14 +412,41 @@ func TestChallengeRefusesIneligible(t *testing.T) {
 		_, err := f.db.ExecContext(t.Context(), `UPDATE public_keys SET public_key = $2 WHERE user_id = $1`,
 			a.user, []byte("not an rsa spki"))
 		require.NoError(t, err)
-		status, body := f.e.Challenge(t.Context(), a.user)
+		status, body := f.e.Challenge(t.Context(), a.user, "")
 		assert.Equal(t, http.StatusUnprocessableEntity, status)
 		assert.Equal(t, codeKeyMismatch, body["code"])
 	})
 	t.Run("control: an eligible account", func(t *testing.T) {
-		status, _ := f.e.Challenge(t.Context(), f.newAccount(t, "").user)
+		status, _ := f.e.Challenge(t.Context(), f.newAccount(t, "").user, "")
 		assert.Equal(t, http.StatusOK, status)
 	})
+}
+
+// The challenge writes the binding, so it takes the credential-epoch guard
+// the submit takes: a token minted under an older epoch is refused 401 and
+// the stored challenge is left as it was.
+func TestChallengeStaleEpochIs401(t *testing.T) {
+	f := newSubmitFixture(t)
+	a := f.newAccount(t, "")
+	_, err := f.admin.ExecContext(t.Context(), `UPDATE users SET credential_epoch = 'epoch-2' WHERE id = $1`, a.user)
+	require.NoError(t, err)
+	digest := func() []byte {
+		var d []byte
+		require.NoError(t, f.db.QueryRowContext(t.Context(), `SELECT challenge_digest FROM account_key_bindings
+			WHERE user_id = $1`, a.user).Scan(&d))
+		return d
+	}
+	before := digest()
+	require.NotNil(t, before)
+
+	status, body := f.e.Challenge(t.Context(), a.user, "epoch-1")
+	assert.Equal(t, http.StatusUnauthorized, status)
+	assert.Equal(t, map[string]string{"error": "Unauthorized"}, body)
+	assert.Equal(t, before, digest(), "no challenge was stored")
+
+	status, _ = f.e.Challenge(t.Context(), a.user, "epoch-2")
+	assert.Equal(t, http.StatusOK, status, "control: the current epoch draws a challenge")
+	assert.NotEqual(t, before, digest())
 }
 
 // The gap decision 25 closes: a stolen session alone, with its own root and
@@ -434,7 +461,7 @@ func TestSessionOnlyAttackerCannotEnroll(t *testing.T) {
 	attacker.ID = victim.user
 	forged := clientHalf(attacker.Build(t, sameKeySpec(k.SPKI)))
 
-	status, body := f.e.Challenge(t.Context(), victim.user)
+	status, body := f.e.Challenge(t.Context(), victim.user, "")
 	require.Equal(t, http.StatusOK, status)
 	ct, err := base64.StdEncoding.DecodeString(body["ciphertext"])
 	require.NoError(t, err)

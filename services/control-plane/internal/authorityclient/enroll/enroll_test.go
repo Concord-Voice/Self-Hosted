@@ -37,6 +37,7 @@ func TestEnrollErrorMapping(t *testing.T) {
 		{"realm", txsign.ErrRealm, http.StatusBadRequest, ""},
 		{"account", txsign.ErrAccount, http.StatusBadRequest, ""},
 		{"shape", txsign.ErrEnrollShape, http.StatusBadRequest, ""},
+		{"signed body over the route's cap", txsign.ErrTooLarge, http.StatusRequestEntityTooLarge, ""},
 		{"anything else", errors.New("boom"), http.StatusInternalServerError, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -52,6 +53,8 @@ func TestEnrollErrorMapping(t *testing.T) {
 	}
 	_, body := answerFor(credepoch.ErrEpochMismatch)
 	assert.Equal(t, map[string]string{"error": "Unauthorized"}, body, "the users package's unauthorized answer")
+	_, body = answerFor(fmt.Errorf("txsign: %w", txsign.ErrTooLarge))
+	assert.Equal(t, map[string]string{"error": "Request body too large"}, body, "the users package's body-cap answer")
 }
 
 // A body that is not exactly one request with an enroll_new intent is a
