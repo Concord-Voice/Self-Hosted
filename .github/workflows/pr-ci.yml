@@ -40,6 +40,12 @@ on:
       coverage-uploads:
         description: "Actual build coverage upload flags"
         value: ${{ jobs.report.outputs.coverage-uploads }}
+      sarif-ids:
+        description: "Code Scanning upload IDs by category, as reported by the scanner jobs"
+        value: ${{ jobs.report.outputs.sarif-ids }}
+      install-script-warnings-id:
+        description: "Artifact ID of the install-script warnings, as reported by the IOC scan job"
+        value: ${{ jobs.ioc.outputs.install-script-warnings-id }}
   pull_request:
     types: [opened, synchronize, reopened, edited]
     branches: [main]
@@ -1247,6 +1253,7 @@ jobs:
       selection: ${{ steps.report.outputs.selection }}
       jobs: ${{ steps.report.outputs.jobs }}
       coverage-uploads: ${{ steps.report.outputs.coverage-uploads }}
+      sarif-ids: ${{ steps.report.outputs.sarif-ids }}
     steps:
       - name: Check out immutable workflow source
         if: ${{ inputs.trusted-source }}
@@ -1283,6 +1290,10 @@ jobs:
           SEMGREP_RESULT: ${{ needs.semgrep.result }}
           ESLINT_RESULT: ${{ needs.eslint.result }}
           GOVULNCHECK_RESULT: ${{ needs.govulncheck.result }}
+          SEMGREP_CUSTOM_SARIF_ID: ${{ needs.semgrep.outputs.custom-sarif-id }}
+          SEMGREP_COMMUNITY_SARIF_ID: ${{ needs.semgrep.outputs.community-sarif-id }}
+          ESLINT_SARIF_ID: ${{ needs.eslint.outputs.sarif-id }}
+          GOVULNCHECK_SARIF_ID: ${{ needs.govulncheck.outputs.sarif-id }}
           DESKTOP_COVERAGE: ${{ needs.build.outputs.desktop-coverage == 'true' }}
           CONTROL_PLANE_COVERAGE: ${{ needs.build.outputs.control-plane-coverage == 'true' }}
           MEDIA_PLANE_COVERAGE: ${{ needs.build.outputs.media-plane-coverage == 'true' }}
@@ -1306,6 +1317,12 @@ jobs:
               'media_plane': os.environ['MEDIA_PLANE_COVERAGE'] == 'true',
               'admin': os.environ['ADMIN_COVERAGE'] == 'true',
           }
+          sarif_ids = {
+              'semgrep-custom': os.environ['SEMGREP_CUSTOM_SARIF_ID'],
+              'semgrep-community': os.environ['SEMGREP_COMMUNITY_SARIF_ID'],
+              'eslint': os.environ['ESLINT_SARIF_ID'],
+              'govulncheck': os.environ['GOVULNCHECK_SARIF_ID'],
+          }
           try:
               selection = json.loads(os.environ['SELECTION'])
               if not isinstance(selection, dict):
@@ -1314,6 +1331,7 @@ jobs:
               selection = {}
           output = Path(os.environ['GITHUB_OUTPUT'])
           with output.open('a', encoding='utf-8') as stream:
-              for name, value in (('selection', selection), ('jobs', jobs), ('coverage-uploads', coverage)):
+              for name, value in (('selection', selection), ('jobs', jobs), ('coverage-uploads', coverage),
+                                  ('sarif-ids', sarif_ids)):
                   stream.write(f'{name}={json.dumps(value, separators=(",", ":"))}\n')
           PY
