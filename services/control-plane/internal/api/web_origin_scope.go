@@ -18,7 +18,8 @@ import (
 // it has no route here.
 //
 // A route inside an allowed group that no page calls, such as one for another
-// service or for the desktop app's main process, needs its own false entry. Every group also needs a row in web_origin_scope_test.go.
+// service or for the desktop app's main process, needs its own false entry.
+// Every group also needs a row in web_origin_scope_test.go.
 var webRouteGroups = map[string]bool{
 	"/health":                     true,
 	"/api/v1/age":                 true,
