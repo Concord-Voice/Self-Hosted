@@ -337,7 +337,7 @@ func TestActivityService_SuppressedPrivateCallClearsOnlyItsViewers(t *testing.T)
 			assert.Zero(t, delivery.disconnectAllCalls)
 			require.Len(t, delivery.plans, 1)
 			assert.Equal(t, map[uuid.UUID]bool{activityServiceViewer: true, leaver: true}, delivery.plans[0].ClearRecipients)
-			assert.Equal(t, []Category{CategoryPrivateCall}, delivery.holderClears)
+			assert.Equal(t, []Category{CategoryPrivateCall}, delivery.endedClears)
 		})
 	}
 }
@@ -385,7 +385,8 @@ func TestActivityService_ClearEndedPrivateCall(t *testing.T) {
 			assert.Zero(t, delivery.disconnectAllCalls)
 			assert.Len(t, store.deletes, tc.deletes)
 			assert.Len(t, delivery.plans, tc.clears)
-			assert.Len(t, delivery.holderClears, tc.clears)
+			assert.Len(t, delivery.endedClears, tc.clears)
+			assert.Empty(t, delivery.holderClears, "nobody hid")
 		})
 	}
 }
@@ -393,14 +394,19 @@ func TestActivityService_ClearEndedPrivateCall(t *testing.T) {
 func TestActivityService_ClearEndedPrivateCallRefusesWithoutDependencies(t *testing.T) {
 	var service *ActivityService
 	require.Error(t, service.ClearEndedPrivateCall(context.Background(), uuid.New(), uuid.New(), nil))
+	require.Error(t, service.ClearPrivateCallBadgeGated(context.Background(), uuid.New()))
 }
 
 func TestActivityService_ClearPrivateCallBadgeReachesOnlyItsHolders(t *testing.T) {
-	service, _, _, delivery, _ := newActivityServiceFixture(CategoryPrivateCall)
+	service, _, _, delivery, coordinator := newActivityServiceFixture(CategoryPrivateCall)
 
 	require.NoError(t, service.ClearPrivateCallBadge(activityServiceSender))
+	assert.Zero(t, coordinator.calls, "this caller already owns the sender gate")
+	require.NoError(t, service.ClearPrivateCallBadgeGated(context.Background(), activityServiceSender))
+	assert.Equal(t, 1, coordinator.calls)
 
-	assert.Equal(t, []Category{CategoryPrivateCall}, delivery.holderClears)
+	assert.Equal(t, []Category{CategoryPrivateCall, CategoryPrivateCall}, delivery.endedClears)
+	assert.Empty(t, delivery.holderClears, "nobody hid")
 	assert.Empty(t, delivery.plans)
 	assert.Zero(t, delivery.disconnectAllCalls)
 }

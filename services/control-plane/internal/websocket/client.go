@@ -210,7 +210,11 @@ type Client struct {
 	// received. Direct delivery is serialized by sendMu; bootstrap replacements
 	// stage their baseline and ordered live transitions under bootstrapMu, then
 	// publish the resulting projection while holding both locks.
-	richPresenceDelivered            map[richPresenceDeliveryKey]struct{}
+	richPresenceDelivered map[richPresenceDeliveryKey]struct{}
+	// richPresenceStale holds badges whose clear was dropped by a full queue. No
+	// clear is owed for them, but the sender hiding must still take them away.
+	// Guarded by sendMu.
+	richPresenceStale                map[richPresenceDeliveryKey]struct{}
 	bootstrapRichPresenceSnapshot    map[richPresenceDeliveryKey]struct{}
 	bootstrapRichPresenceSnapshotSet bool
 	bootstrapRichPresenceLive        []richPresenceDeliveryTransition

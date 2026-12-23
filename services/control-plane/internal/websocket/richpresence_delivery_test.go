@@ -706,6 +706,8 @@ func TestDeliverRichPresence_LegacySnapshotHolderReconnectsOnlyForClear(t *testi
 			legacyOnly := customTextDeliveryClient(hub, legacyOnlyID, 2)
 			neverHeld := customTextDeliveryClient(hub, recipientID, 2)
 			unrelatedLegacy := customTextDeliveryClient(hub, uuid.New(), 2)
+			loading := customTextDeliveryClient(hub, recipientID, 2)
+			loading.beginBootstrap()
 			unrelatedCapable := activityRichPresenceDeliveryClient(hub, uuid.New(), 2)
 			disconnected := make(map[uuid.UUID]int)
 			hub.customTextClientDisconnect = func(client *Client) error {
@@ -726,8 +728,8 @@ func TestDeliverRichPresence_LegacySnapshotHolderReconnectsOnlyForClear(t *testi
 			require.NoError(t, hub.DeliverRichPresence(context.Background(), plan))
 
 			if clear {
-				assert.Equal(t, map[uuid.UUID]int{legacy.ID: 1, secondLegacy.ID: 1, legacyOnly.ID: 1}, disconnected,
-					"every targeted legacy device that shows the badge must refresh its bootstrap snapshot")
+				assert.Equal(t, map[uuid.UUID]int{legacy.ID: 1, secondLegacy.ID: 1, legacyOnly.ID: 1, loading.ID: 1}, disconnected,
+					"every targeted legacy device that shows the badge, or may once loaded, must refresh its bootstrap snapshot")
 				assertRichPresenceClear(t, readClientMsg(t, capable), senderID, presence.CategoryServerVoice)
 			} else {
 				assert.Empty(t, disconnected, "an update does not revoke a legacy bootstrap projection")
