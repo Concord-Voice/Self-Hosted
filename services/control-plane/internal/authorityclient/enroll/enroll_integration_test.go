@@ -32,9 +32,11 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/startup"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/authorityinproc"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
 // newSubmitFixture has no authority behind the node: the route backend's
@@ -103,7 +105,7 @@ func TestEnrollAnswers202WhilePending(t *testing.T) {
 	d := &deliveries{}
 	f.rt.deliver = d.deliver
 	a := f.newAccount(t, "")
-	status, body := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+	status, body := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
 	require.Equal(t, http.StatusAccepted, status, body)
 	assert.Equal(t, map[string]string{"request_id": a.requestID(), "key_status": "pending"}, body)
 	assert.Equal(t, [][2]string{{a.user, a.requestID()}}, d.calls, "the route delivers its own row")
@@ -122,13 +124,13 @@ func TestEnrollAnswersTheStatusOnceFinal(t *testing.T) {
 			activated_at = NOW() WHERE user_id = $1`, accountID)
 		return "committed", err
 	}}).deliver
-	status, body := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+	status, body := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
 	require.Equal(t, http.StatusOK, status, body)
 	assert.Equal(t, map[string]string{"request_id": a.requestID(), "key_status": "active"}, body)
 
 	b := f.newAccount(t, "")
 	f.rt.deliver = (&deliveries{answer: func(string, string) (string, error) { return "", context.DeadlineExceeded }}).deliver
-	status, body = f.e.Enroll(t.Context(), b.user, "", b.body(t, clientHalf(b.built)))
+	status, body = f.e.Enroll(f.as(t, b.user), b.user, "", b.body(t, clientHalf(b.built)))
 	assert.Equal(t, http.StatusAccepted, status)
 	assert.Equal(t, "pending", body["key_status"])
 }
@@ -138,7 +140,7 @@ func TestEnrollSameIntentTwiceStoresOneRow(t *testing.T) {
 	a := f.newAccount(t, "")
 	body := a.body(t, clientHalf(a.built))
 	for range 2 {
-		status, answer := f.e.Enroll(t.Context(), a.user, "", body)
+		status, answer := f.e.Enroll(f.as(t, a.user), a.user, "", body)
 		require.Equal(t, http.StatusAccepted, status, answer)
 		assert.Equal(t, a.requestID(), answer["request_id"])
 	}
@@ -148,10 +150,10 @@ func TestEnrollSameIntentTwiceStoresOneRow(t *testing.T) {
 func TestEnrollAnotherIntentSameIDIs409(t *testing.T) {
 	f := newSubmitFixture(t)
 	a := f.newAccount(t, "")
-	status, _ := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+	status, _ := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
 	require.Equal(t, http.StatusAccepted, status)
 	other := a.acct.Build(t, enrollSpec(a.requestID()))
-	status, body := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(other)))
+	status, body := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(other)))
 	assert.Equal(t, http.StatusConflict, status)
 	assert.Equal(t, codeRequestConflict, body["code"])
 	assert.Equal(t, 1, outboxRows(t, f.db, a.user))
@@ -163,7 +165,7 @@ func TestEnrollCAKUnreadableStoresNothing(t *testing.T) {
 	f := newSubmitFixture(t)
 	a := f.newAccount(t, "")
 	require.NoError(t, os.Remove(filepath.Join(f.c.creds, "cak")))
-	status, body := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+	status, body := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
 	assert.Equal(t, http.StatusServiceUnavailable, status)
 	assert.Equal(t, codeUnavailable, body["code"])
 	requireNothingStored(t, f.db, a.user)
@@ -179,7 +181,7 @@ func TestEnrollLockTimeoutIs503Busy(t *testing.T) {
 	defer func() { _ = holder.Rollback() }()
 	_, err = holder.ExecContext(t.Context(), `SELECT 1 FROM account_key_bindings WHERE user_id = $1 FOR UPDATE`, a.user)
 	require.NoError(t, err)
-	status, body := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+	status, body := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
 	require.NoError(t, holder.Rollback())
 	assert.Equal(t, http.StatusServiceUnavailable, status)
 	assert.Equal(t, codeBusy, body["code"])
@@ -191,16 +193,103 @@ func TestEnrollLockTimeoutIs503Busy(t *testing.T) {
 func TestEnrollStaleEpochIs401(t *testing.T) {
 	f := newSubmitFixture(t)
 	a := f.newAccount(t, "")
-	_, err := f.admin.ExecContext(t.Context(), `UPDATE users SET credential_epoch = 'epoch-2' WHERE id = $1`, a.user)
-	require.NoError(t, err)
+	f.setEpoch(t, a.user, epoch1)
+	stale := f.as(t, a.user) // minted under epoch1
+	f.setEpoch(t, a.user, epoch2)
 	body := a.body(t, clientHalf(a.built))
-	status, answer := f.e.Enroll(t.Context(), a.user, "epoch-1", body)
+	status, answer := f.e.Enroll(stale, a.user, epoch1, body)
 	assert.Equal(t, http.StatusUnauthorized, status)
 	assert.Equal(t, map[string]string{"error": "Unauthorized"}, answer)
 	requireNothingStored(t, f.db, a.user)
 
-	status, _ = f.e.Enroll(t.Context(), a.user, "epoch-2", body)
+	status, _ = f.e.Enroll(f.as(t, a.user), a.user, epoch2, body)
 	assert.Equal(t, http.StatusAccepted, status, "control: the current epoch signs")
+}
+
+// Two credential epochs in the form a login family records.
+const (
+	epoch1 = "0123456789abcdef0123456789abcdef"
+	epoch2 = "fedcba9876543210fedcba9876543210"
+)
+
+// setEpoch moves user's credential epoch as the owner, as a reset does.
+func (f *fixture) setEpoch(t *testing.T, user, epoch string) {
+	t.Helper()
+	_, err := f.admin.ExecContext(t.Context(), `UPDATE users SET credential_epoch = $2 WHERE id = $1`, user, epoch)
+	require.NoError(t, err)
+}
+
+// as is a request context carrying a live signed identity for user under its
+// current credential epoch, as middleware.AuthRequired sets it: both routes'
+// login-family fence reads it.
+func (f *fixture) as(t *testing.T, user string) context.Context {
+	t.Helper()
+	return testdb.ActorContext(t.Context(), t, f.db, user)
+}
+
+// revoke terminalizes the login family of ctx's identity as a logout or a
+// revoke-one does, which leaves the credential epoch as it was.
+func (f *fixture) revoke(t *testing.T, ctx context.Context) {
+	t.Helper()
+	identity, ok := loginfamily.AccessIdentityFromContext(ctx)
+	require.True(t, ok)
+	tx, err := f.db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	barrier, err := loginfamily.AcquireWriterBarrierTx(t.Context(), tx)
+	require.NoError(t, err)
+	users, err := loginfamily.LockUsersTx(t.Context(), tx, barrier, []uuid.UUID{identity.UserID}, loginfamily.UserNoKeyUpdate)
+	require.NoError(t, err)
+	owner, err := users.ForUser(identity.UserID)
+	require.NoError(t, err)
+	targets, err := loginfamily.ResolveTargetSIDTx(t.Context(), tx, owner, identity.SID)
+	require.NoError(t, err)
+	result, err := loginfamily.RevokeFamiliesTx(t.Context(), tx, targets,
+		loginfamily.AuthCause{Scope: loginfamily.ScopeSession, Reason: loginfamily.ReasonLogout})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, result.NewlyTerminalFamilies)
+	require.NoError(t, tx.Commit())
+}
+
+// challengeDigestOf is user's stored EK challenge digest.
+func challengeDigestOf(t *testing.T, db *sql.DB, user string) []byte {
+	t.Helper()
+	var d []byte
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT challenge_digest FROM account_key_bindings
+		WHERE user_id = $1`, user).Scan(&d))
+	return d
+}
+
+// Both routes take the login-family fence: a session whose family was
+// revoked (a logout or a revoke-one, which leave the credential epoch as it
+// was) is refused 401 before anything is written, so neither the epoch guard
+// nor TxSign's GuardTx is what refuses it.
+func TestRevokedSessionIs401OnBothRoutes(t *testing.T) {
+	f := newSubmitFixture(t)
+	a := f.newAccount(t, "")
+	revoked := f.as(t, a.user)
+	f.revoke(t, revoked)
+	before := challengeDigestOf(t, f.db, a.user)
+	require.NotNil(t, before)
+
+	status, answer := f.e.Enroll(revoked, a.user, "", a.body(t, clientHalf(a.built)))
+	assert.Equal(t, http.StatusUnauthorized, status, answer)
+	assert.Equal(t, map[string]string{"error": "Unauthorized"}, answer)
+	requireNothingStored(t, f.db, a.user)
+
+	status, answer = f.e.Challenge(revoked, a.user, "")
+	assert.Equal(t, http.StatusUnauthorized, status, answer)
+	assert.Equal(t, map[string]string{"error": "Unauthorized"}, answer)
+	assert.Equal(t, before, challengeDigestOf(t, f.db, a.user), "no challenge was stored")
+
+	var epoch sql.NullString
+	require.NoError(t, f.db.QueryRowContext(t.Context(), `SELECT credential_epoch FROM users WHERE id = $1`,
+		a.user).Scan(&epoch))
+	assert.False(t, epoch.Valid, "the revocation left the epoch as it was")
+
+	// Control: a live session of the same account enrolls.
+	status, answer = f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
+	assert.Equal(t, http.StatusAccepted, status, answer)
 }
 
 // The account is the session's: an intent for another account is a 400 and
@@ -208,7 +297,7 @@ func TestEnrollStaleEpochIs401(t *testing.T) {
 func TestEnrollNeverReadsTheAccountFromTheBody(t *testing.T) {
 	f := newSubmitFixture(t)
 	a, victim := f.newAccount(t, ""), f.newAccount(t, "")
-	status, body := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(victim.built)))
+	status, body := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(victim.built)))
 	assert.Equal(t, http.StatusBadRequest, status)
 	assert.Equal(t, map[string]string{"error": msgInvalid}, body)
 	requireNothingStored(t, f.db, a.user)
@@ -233,14 +322,14 @@ func TestEnrollRefusesARequestIDThatNamesAnAccount(t *testing.T) {
 			s.RequestID = id(a)
 			built := a.acct.Build(t, s)
 			require.Equal(t, s.RequestID, built.Parts.Intent.RequestID)
-			status, body := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(built)))
+			status, body := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(built)))
 			assert.Equal(t, http.StatusBadRequest, status)
 			assert.Equal(t, map[string]string{"error": msgInvalid}, body)
 			requireNothingStored(t, f.db, a.user)
 			requireNothingStored(t, f.db, other.user)
 
 			// Control: the same account, key and challenge under a fresh id.
-			status, body = f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.acct.Build(t, sameKeySpec(a.built.EKSPKI)))))
+			status, body = f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.acct.Build(t, sameKeySpec(a.built.EKSPKI)))))
 			assert.Equal(t, http.StatusAccepted, status, body)
 		})
 	}
@@ -275,13 +364,13 @@ func TestEnrollNeedsTheChallenge(t *testing.T) {
 		_, err := f.db.ExecContext(t.Context(), `UPDATE account_key_bindings SET challenge_digest = NULL,
 			challenge_expires_at = NULL WHERE user_id = $1`, a.user)
 		require.NoError(t, err)
-		status, body := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+		status, body := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
 		requireChallengeFailed(t, status, body)
 		requireNothingStored(t, f.db, a.user)
 	})
 	t.Run("a wrong response", func(t *testing.T) {
 		a := f.newAccount(t, "")
-		status, body := f.e.Enroll(t.Context(), a.user, "", bodyWith(t, clientHalf(a.built), make([]byte, txsign.ChallengeLen)))
+		status, body := f.e.Enroll(f.as(t, a.user), a.user, "", bodyWith(t, clientHalf(a.built), make([]byte, txsign.ChallengeLen)))
 		requireChallengeFailed(t, status, body)
 		requireNothingStored(t, f.db, a.user)
 	})
@@ -290,14 +379,14 @@ func TestEnrollNeedsTheChallenge(t *testing.T) {
 		_, err := f.admin.ExecContext(t.Context(), `UPDATE account_key_bindings
 			SET challenge_expires_at = NOW() - interval '1 second' WHERE user_id = $1`, a.user)
 		require.NoError(t, err)
-		status, body := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+		status, body := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
 		requireChallengeFailed(t, status, body)
 		requireNothingStored(t, f.db, a.user)
 	})
 	t.Run("a response that is not 32 bytes", func(t *testing.T) {
 		a := f.newAccount(t, "")
 		for _, r := range [][]byte{nil, a.response[:txsign.ChallengeLen-1], append(append([]byte{}, a.response...), 0)} {
-			status, body := f.e.Enroll(t.Context(), a.user, "", bodyWith(t, clientHalf(a.built), r))
+			status, body := f.e.Enroll(f.as(t, a.user), a.user, "", bodyWith(t, clientHalf(a.built), r))
 			assert.Equal(t, http.StatusBadRequest, status)
 			assert.Equal(t, map[string]string{"error": msgInvalid}, body)
 		}
@@ -305,7 +394,7 @@ func TestEnrollNeedsTheChallenge(t *testing.T) {
 	})
 	t.Run("a reused challenge", func(t *testing.T) {
 		a := f.newAccount(t, "")
-		status, _ := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+		status, _ := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
 		require.Equal(t, http.StatusAccepted, status)
 		var stored []byte
 		require.NoError(t, f.db.QueryRowContext(t.Context(), `SELECT body FROM authority_outbox WHERE account_id = $1`,
@@ -315,12 +404,12 @@ func TestEnrollNeedsTheChallenge(t *testing.T) {
 
 		// A new request for the same key, sent with the response already used.
 		again := a.acct.Build(t, sameKeySpec(a.built.EKSPKI))
-		status, body := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(again)))
+		status, body := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(again)))
 		requireChallengeFailed(t, status, body)
 		assert.Equal(t, 1, outboxRows(t, f.db, a.user), "no new outbox row")
 		requireUnenrolled(t, f.db, a.user)
 
-		status, _ = f.e.Enroll(t.Context(), a.user, "", bodyWith(t, clientHalf(again), f.setChallenge(t, a.user)))
+		status, _ = f.e.Enroll(f.as(t, a.user), a.user, "", bodyWith(t, clientHalf(again), f.setChallenge(t, a.user)))
 		assert.Equal(t, http.StatusAccepted, status, "control: the same request under a fresh challenge")
 	})
 }
@@ -344,7 +433,7 @@ func TestChallengeDecryptsWithTheEK(t *testing.T) {
 	k := authoritytest.NewLegacyKey(t)
 	a := f.newAccountWith(t, realKeySpec(k))
 
-	status, body := f.e.Challenge(t.Context(), a.user, "")
+	status, body := f.e.Challenge(f.as(t, a.user), a.user, "")
 	require.Equal(t, http.StatusOK, status, body)
 	assert.Equal(t, "rsa-oaep-4096-sha256", body["alg"])
 	assert.Len(t, body, 2)
@@ -356,9 +445,9 @@ func TestChallengeDecryptsWithTheEK(t *testing.T) {
 	_, err = rsa.DecryptOAEP(sha256.New(), nil, k.Priv, ct, []byte("concord-enroll-challenge-v1:"+uuid.NewString()))
 	require.Error(t, err, "the label binds the ciphertext to the account")
 
-	status, answer := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+	status, answer := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
 	requireChallengeFailed(t, status, answer) // the fixture's earlier challenge was replaced
-	status, answer = f.e.Enroll(t.Context(), a.user, "", bodyWith(t, clientHalf(a.built), nonce))
+	status, answer = f.e.Enroll(f.as(t, a.user), a.user, "", bodyWith(t, clientHalf(a.built), nonce))
 	assert.Equal(t, http.StatusAccepted, status, answer)
 }
 
@@ -377,7 +466,7 @@ func TestChallengeRefusesIneligible(t *testing.T) {
 		require.NoError(t, err)
 		_, err = f.db.ExecContext(t.Context(), `INSERT INTO account_key_bindings (user_id, status) VALUES ($1, 'unenrolled')`, a.user)
 		require.NoError(t, err)
-		status, body := f.e.Challenge(t.Context(), a.user, "")
+		status, body := f.e.Challenge(f.as(t, a.user), a.user, "")
 		assert.Equal(t, http.StatusForbidden, status)
 		assert.Equal(t, codeNotEligible, body["code"])
 		requireNoChallenge(t, a.user)
@@ -386,15 +475,15 @@ func TestChallengeRefusesIneligible(t *testing.T) {
 		a := f.newAccount(t, "")
 		_, err := f.admin.ExecContext(t.Context(), `DELETE FROM account_key_bindings WHERE user_id = $1`, a.user)
 		require.NoError(t, err)
-		status, body := f.e.Challenge(t.Context(), a.user, "")
+		status, body := f.e.Challenge(f.as(t, a.user), a.user, "")
 		assert.Equal(t, http.StatusForbidden, status)
 		assert.Equal(t, codeNotEligible, body["code"])
 	})
 	t.Run("pending", func(t *testing.T) {
 		a := f.newAccount(t, "")
-		status, _ := f.e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+		status, _ := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
 		require.Equal(t, http.StatusAccepted, status)
-		status, body := f.e.Challenge(t.Context(), a.user, "")
+		status, body := f.e.Challenge(f.as(t, a.user), a.user, "")
 		assert.Equal(t, http.StatusConflict, status)
 		assert.Equal(t, codePending, body["code"])
 		requireNoChallenge(t, a.user)
@@ -402,13 +491,17 @@ func TestChallengeRefusesIneligible(t *testing.T) {
 		_, err := f.admin.ExecContext(t.Context(), `UPDATE account_key_bindings SET status = 'active',
 			receipt = 'verified', activated_at = NOW() WHERE user_id = $1`, a.user)
 		require.NoError(t, err)
-		status, body = f.e.Challenge(t.Context(), a.user, "")
+		status, body = f.e.Challenge(f.as(t, a.user), a.user, "")
 		assert.Equal(t, http.StatusConflict, status)
 		assert.Equal(t, codeAlreadyEnrolled, body["code"])
 		requireNoChallenge(t, a.user)
 	})
 	t.Run("no users row", func(t *testing.T) {
-		status, body := f.e.Challenge(t.Context(), uuid.NewString(), "")
+		// A signed identity for an erased account: the fence's users read
+		// finds no row.
+		id := uuid.New()
+		ctx := loginfamily.WithAccessIdentity(t.Context(), loginfamily.AccessIdentity{UserID: id, SID: uuid.New()})
+		status, body := f.e.Challenge(ctx, id.String(), "")
 		assert.Equal(t, http.StatusForbidden, status)
 		assert.Equal(t, codeNotEligible, body["code"])
 	})
@@ -419,7 +512,7 @@ func TestChallengeRefusesIneligible(t *testing.T) {
 		_, err = f.db.ExecContext(t.Context(), `UPDATE account_key_bindings SET challenge_digest = NULL,
 			challenge_expires_at = NULL WHERE user_id = $1`, a.user)
 		require.NoError(t, err)
-		status, body := f.e.Challenge(t.Context(), a.user, "")
+		status, body := f.e.Challenge(f.as(t, a.user), a.user, "")
 		assert.Equal(t, http.StatusUnprocessableEntity, status)
 		assert.Equal(t, codeKeyMismatch, body["code"])
 		requireNoChallenge(t, a.user)
@@ -429,12 +522,13 @@ func TestChallengeRefusesIneligible(t *testing.T) {
 		_, err := f.db.ExecContext(t.Context(), `UPDATE public_keys SET public_key = $2 WHERE user_id = $1`,
 			a.user, []byte("not an rsa spki"))
 		require.NoError(t, err)
-		status, body := f.e.Challenge(t.Context(), a.user, "")
+		status, body := f.e.Challenge(f.as(t, a.user), a.user, "")
 		assert.Equal(t, http.StatusUnprocessableEntity, status)
 		assert.Equal(t, codeKeyMismatch, body["code"])
 	})
 	t.Run("control: an eligible account", func(t *testing.T) {
-		status, _ := f.e.Challenge(t.Context(), f.newAccount(t, "").user, "")
+		a := f.newAccount(t, "")
+		status, _ := f.e.Challenge(f.as(t, a.user), a.user, "")
 		assert.Equal(t, http.StatusOK, status)
 	})
 }
@@ -445,23 +539,19 @@ func TestChallengeRefusesIneligible(t *testing.T) {
 func TestChallengeStaleEpochIs401(t *testing.T) {
 	f := newSubmitFixture(t)
 	a := f.newAccount(t, "")
-	_, err := f.admin.ExecContext(t.Context(), `UPDATE users SET credential_epoch = 'epoch-2' WHERE id = $1`, a.user)
-	require.NoError(t, err)
-	digest := func() []byte {
-		var d []byte
-		require.NoError(t, f.db.QueryRowContext(t.Context(), `SELECT challenge_digest FROM account_key_bindings
-			WHERE user_id = $1`, a.user).Scan(&d))
-		return d
-	}
+	f.setEpoch(t, a.user, epoch1)
+	stale := f.as(t, a.user) // minted under epoch1
+	f.setEpoch(t, a.user, epoch2)
+	digest := func() []byte { return challengeDigestOf(t, f.db, a.user) }
 	before := digest()
 	require.NotNil(t, before)
 
-	status, body := f.e.Challenge(t.Context(), a.user, "epoch-1")
+	status, body := f.e.Challenge(stale, a.user, epoch1)
 	assert.Equal(t, http.StatusUnauthorized, status)
 	assert.Equal(t, map[string]string{"error": "Unauthorized"}, body)
 	assert.Equal(t, before, digest(), "no challenge was stored")
 
-	status, _ = f.e.Challenge(t.Context(), a.user, "epoch-2")
+	status, _ = f.e.Challenge(f.as(t, a.user), a.user, epoch2)
 	assert.Equal(t, http.StatusOK, status, "control: the current epoch draws a challenge")
 	assert.NotEqual(t, before, digest())
 }
@@ -478,12 +568,12 @@ func TestSessionOnlyAttackerCannotEnroll(t *testing.T) {
 	attacker.ID = victim.user
 	forged := clientHalf(attacker.Build(t, sameKeySpec(k.SPKI)))
 
-	status, body := f.e.Challenge(t.Context(), victim.user, "")
+	status, body := f.e.Challenge(f.as(t, victim.user), victim.user, "")
 	require.Equal(t, http.StatusOK, status)
 	ct, err := base64.StdEncoding.DecodeString(body["ciphertext"])
 	require.NoError(t, err)
 	for _, guess := range [][]byte{make([]byte, txsign.ChallengeLen), ct[:txsign.ChallengeLen], victim.response} {
-		status, answer := f.e.Enroll(t.Context(), victim.user, "", bodyWith(t, forged, guess))
+		status, answer := f.e.Enroll(f.as(t, victim.user), victim.user, "", bodyWith(t, forged, guess))
 		requireChallengeFailed(t, status, answer)
 	}
 	requireNothingStored(t, f.db, victim.user)
@@ -491,7 +581,7 @@ func TestSessionOnlyAttackerCannotEnroll(t *testing.T) {
 	// Control: the forged submit lacked only the nonce, which needs the EK.
 	nonce, err := rsa.DecryptOAEP(sha256.New(), nil, k.Priv, ct, challengeLabel(victim.user))
 	require.NoError(t, err)
-	status, _ = f.e.Enroll(t.Context(), victim.user, "", bodyWith(t, forged, nonce))
+	status, _ = f.e.Enroll(f.as(t, victim.user), victim.user, "", bodyWith(t, forged, nonce))
 	assert.Equal(t, http.StatusAccepted, status)
 }
 
@@ -532,7 +622,7 @@ func TestEnrollAnswers200Active(t *testing.T) {
 	f := newFixture(t)
 	e := f.startEnroller(t)
 	a := f.newAccount(t, "")
-	status, body := e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+	status, body := e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
 	assert.Equal(t, http.StatusOK, status, body)
 	assert.Equal(t, string(keystatus.Active), body["key_status"])
 	b := bindingOf(t, f.db, a.user)
@@ -614,7 +704,7 @@ func TestEnrollRefusedReceiptEmitsOneEvent(t *testing.T) {
 	rec := &recorder{}
 	e := f.startEnrollerEmitting(t, rec)
 	a := f.newAccount(t, "")
-	status, body := e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+	status, body := e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
 	require.Equal(t, http.StatusOK, status, body)
 	assert.Equal(t, string(keystatus.Blocked), body["key_status"])
 	requireBlocked(t, f.db, a.user, "receipt_mismatch", "refused")
@@ -644,7 +734,7 @@ func TestEnrollBlockedReceiptEmitsOneEvent(t *testing.T) {
 	move = func() {
 		_, moveErr = f.admin.Exec(`UPDATE users SET credential_epoch = $2 WHERE id = $1`, a.user, uuid.NewString())
 	}
-	status, body := e.Enroll(t.Context(), a.user, "", a.body(t, clientHalf(a.built)))
+	status, body := e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
 	require.NoError(t, moveErr, "the epoch moved between the submit and the receipt")
 	require.Equal(t, http.StatusOK, status, body)
 	assert.Equal(t, string(keystatus.Blocked), body["key_status"])
@@ -665,7 +755,7 @@ func TestEnrollSignsOnlyEnrollNew(t *testing.T) {
 	sub := clientHalf(a.built)
 	sub.Intent = in.Encode()
 	require.NotNil(t, sub.Intent)
-	status, body := f.e.Enroll(t.Context(), a.user, "", a.body(t, sub))
+	status, body := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, sub))
 	assert.Equal(t, http.StatusBadRequest, status)
 	assert.Equal(t, map[string]string{"error": msgInvalid}, body)
 	requireNothingStored(t, f.db, a.user)

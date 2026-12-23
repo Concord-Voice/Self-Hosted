@@ -200,6 +200,13 @@ func (e *Enroller) submit(ctx context.Context, userID, tokenEpoch string, sub *a
 	if _, err := tx.ExecContext(ctx, lockTimeoutSQL); err != nil {
 		return "", "", fmt.Errorf("enroll: bound the submit's lock waits: %w", err)
 	}
+	// The login-family fence before anything is written: the writer barrier,
+	// users FOR SHARE and the session's family FOR SHARE, so a revoked or
+	// logged-out session stores nothing. TxSign's GuardTx then re-reads the
+	// users row this transaction already holds in the same mode.
+	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
+		return "", "", fmt.Errorf("enroll: guard the submit: %w", err)
+	}
 	row, err := txsign.TxSign(ctx, tx, txsign.Request{Live: e.live, UserID: userID, TokenEpoch: tokenEpoch,
 		Actor: ac.ActorUser, Lane: send.LaneRegistration, AssertedAt: time.Now(), Submit: sub,
 		ChallengeResponse: response})
@@ -258,7 +265,7 @@ func (e *Enroller) Challenge(ctx context.Context, userID, tokenEpoch string) (in
 }
 
 // challenge runs Challenge's one READ COMMITTED transaction: users FOR SHARE
-// through credepoch.GuardTx, then the binding FOR UPDATE, then the key read and the store. The
+// through credepoch.GuardFamilyTx, then the binding FOR UPDATE, then the key read and the store. The
 // encryption runs before the commit, so a failure stores nothing.
 func (e *Enroller) challenge(ctx context.Context, userID, tokenEpoch string) (ct []byte, err error) {
 	account, err := uuid.Parse(userID)
@@ -277,10 +284,11 @@ func (e *Enroller) challenge(ctx context.Context, userID, tokenEpoch string) (ct
 	if _, err := tx.ExecContext(ctx, lockTimeoutSQL); err != nil {
 		return nil, fmt.Errorf("enroll: bound the challenge's lock waits: %w", err)
 	}
-	// The credential-epoch guard takes the users row FOR SHARE first, the
-	// order of the design's § 6, as the submit's does, and refuses a session
-	// minted under an earlier epoch before anything is written.
-	switch err := credepoch.GuardTx(ctx, tx, account.String(), tokenEpoch); {
+	// The login-family fence takes the users row FOR SHARE first, the order
+	// of the design's § 6, as the submit's does, and refuses a session minted
+	// under an earlier epoch or whose family was revoked before anything is
+	// written.
+	switch err := credepoch.GuardFamilyTx(ctx, tx, account.String(), tokenEpoch); {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, txsign.ErrEnrollNotEligible
 	case err != nil:
