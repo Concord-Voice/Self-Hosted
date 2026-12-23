@@ -1,14 +1,22 @@
 package servers_test
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
 // uuid.Parse accepts spellings PostgreSQL refuses, so an id could pass the
@@ -57,4 +65,36 @@ func TestServerRoutesRefuseIDsPostgresCannotRead(t *testing.T) {
 			})
 		}
 	}
+}
+
+type recordingDeleter struct{ keys []string }
+
+func (d *recordingDeleter) DeleteObject(_ context.Context, key string) error {
+	d.keys = append(d.keys, key)
+	return nil
+}
+
+// The stored image is named after the canonical id. Removing it through another
+// spelling used to clear the column and leave the file.
+func TestUpdateServerRemovesTheStoredImageForAnySpelling(t *testing.T) {
+	ts := setupTS(t)
+	store := &recordingDeleter{}
+	h := servers.NewHandler(ts.DB, logger.New("test"), ts.Hub,
+		rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), logger.New("test")), fixedServerTierResolver{})
+	h.SetRedis(ts.Redis)
+	h.SetMediaStore(store)
+	r := gin.New()
+	r.PATCH("/servers/:id", middleware.AuthRequired(testhelpers.TestJWTSecret, ts.Redis, ts.DB, nil),
+		requestid.CanonicalServerParams(), h.UpdateServer)
+
+	user := newInlineOwner(t, ts)
+	serverID := ts.CreateTestServer(t, user.ID, "Spelling")
+	req := httptest.NewRequest(http.MethodPatch, "/servers/"+strings.ToUpper(serverID),
+		strings.NewReader(`{"name":"Spelling","icon_url":null,"banner_url":null}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+user.AccessToken)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.ElementsMatch(t, []string{"server-icons/" + serverID, "server-banners/" + serverID}, store.keys)
 }
