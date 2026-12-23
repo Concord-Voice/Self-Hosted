@@ -5224,13 +5224,13 @@ func (h *Handler) RecoveryResetAccount(c *gin.Context) {
 	}
 	// A nil error is a definite commit, so the binding is superseded. The
 	// evidence is the binding's request id, never the account id.
-	if result.SupersededRequestID != "" {
+	if supersededRequestID := result.SupersededRequestID; supersededRequestID != "" {
 		h.emitSecurityEvent(ctx, securityevent.Event{
 			EventType:   securityevent.EventSecurityControl,
 			Outcome:     securityevent.OutcomeSuccess,
 			Severity:    securityevent.SeverityHigh,
 			ReasonCode:  securityevent.ReasonAuthorityKeyBindingSuperseded,
-			EvidenceRef: result.SupersededRequestID,
+			EvidenceRef: supersededRequestID,
 		})
 	}
 

@@ -333,6 +333,9 @@ var closedEventIdentifierAllowances = []closedEventIdentifierAllowance{
 	{path: "handlers.go", field: "AuthMethod", identifier: "primaryAuthMethod", count: 2},
 	{path: "../admin/audit.go", field: "Outcome", identifier: "outcome", count: 5},
 	{path: "../rbac/audit.go", field: "EvidenceRef", identifier: "evidenceRef", count: 1},
+	// RecoveryResetAccount's superseded event: the request id of the key binding
+	// the committed reset superseded, read from the binding row; never the account id.
+	{path: "handlers.go", field: "EvidenceRef", identifier: "supersededRequestID", count: 1},
 	// authenticateForRevoke receives only closed route constants from its three callers.
 	// Three events use it: the MFA refusal, the wrong-password refusal and the lockout.
 	{path: "../sessions/handlers.go", field: "RouteTemplate", identifier: "route", count: 3},
