@@ -75,7 +75,8 @@ const (
 	// init, in DECLARED plaintext bytes, per uploadBudgetWindow. It is four times
 	// the largest tier file cap (premium MaxAttachmentBytes, 1 GiB), so one window
 	// holds four maximum-size files. Raise both together: at 1:1, any earlier
-	// upload in the window refuses a maximum-size file.
+	// upload in the window refuses a maximum-size file. A self-hosted
+	// UPLOAD_MAX_SIZE above 1 GiB raises the channel file cap but not this budget.
 	uploadBudgetBytesPerWindow int64 = 4 << 30 // 4 GiB
 	uploadBudgetWindow               = 10 * time.Minute
 
