@@ -74,6 +74,12 @@ const (
 	classSubmitted       = "enroll_submitted"
 	classSubmitFailed    = "enroll_submit_failed"
 	classChallengeFailed = "enroll_challenge_failed"
+	// classDeliverFailed is the warn line of a Deliver that failed for
+	// another reason than its bound, and classStatusReadFailed that of a
+	// status read after the commit; both carry the request id only, and the
+	// route still answers 202.
+	classDeliverFailed    = "enroll_deliver_failed"
+	classStatusReadFailed = "enroll_status_read_failed"
 	// deliverBound is how long the route waits for the authority's answer.
 	deliverBound = 5 * time.Second
 	// statePending is Deliver's answer while the row is pending.
@@ -156,8 +162,8 @@ func decodeRequest(body []byte) (*ac.Submit, []byte, bool) {
 // the session's user userID and its credential-epoch claim tokenEpoch (""
 // when absent). It signs and stores the body's enroll_new in one
 // transaction, then waits up to 5 s for the authority's answer: 202 with
-// key_status pending while the row is pending or the wait fails, else 200
-// with the status the receipt wrote. It returns the status and the JSON
+// key_status pending while the row is pending, the wait fails or the status
+// cannot be read, else 200 with the status the receipt wrote. It returns the status and the JSON
 // body, which never echoes the input.
 func (e *Enroller) Enroll(ctx context.Context, userID, tokenEpoch string, body []byte) (int, map[string]string) {
 	sub, response, ok := decodeRequest(body)
@@ -170,15 +176,21 @@ func (e *Enroller) Enroll(ctx context.Context, userID, tokenEpoch string, body [
 	}
 	e.log.Info("account authority enrollment submitted", "request_id", requestID, "class", classSubmitted)
 
+	pending := map[string]string{"request_id": requestID, "key_status": string(keystatus.Pending)}
 	dctx, cancel := context.WithTimeout(ctx, deliverBound)
 	state, err := e.rt.Deliver(dctx, account, requestID)
 	cancel()
-	if err != nil || state == statePending {
-		return http.StatusAccepted, map[string]string{"request_id": requestID, "key_status": string(keystatus.Pending)}
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		e.log.Warn("account authority enrollment delivery failed", "request_id", requestID, "class", classDeliverFailed)
 	}
+	if err != nil || state == statePending {
+		return http.StatusAccepted, pending
+	}
+	// The submit committed, so a failed read answers as a pending row does.
 	status, err := keystatus.StatusOf(ctx, e.db, account)
 	if err != nil {
-		return e.answer(err)
+		e.log.Warn("account authority enrollment status read failed", "request_id", requestID, "class", classStatusReadFailed)
+		return http.StatusAccepted, pending
 	}
 	return http.StatusOK, map[string]string{"request_id": requestID, "key_status": string(status)}
 }

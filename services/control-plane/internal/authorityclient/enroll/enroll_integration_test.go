@@ -135,6 +135,53 @@ func TestEnrollAnswersTheStatusOnceFinal(t *testing.T) {
 	assert.Equal(t, "pending", body["key_status"])
 }
 
+// A Deliver that fails for another reason than its bound is logged by class
+// and request id alone, and the route still answers 202; a Deliver cut off by
+// its bound is not logged.
+func TestEnrollLogsAFailedDeliver(t *testing.T) {
+	f := newSubmitFixture(t)
+	a := f.newAccount(t, "")
+	f.rt.deliver = (&deliveries{answer: func(string, string) (string, error) {
+		return "", errors.New("the worker failed")
+	}}).deliver
+	status, body := f.e.Enroll(f.as(t, a.user), a.user, "", a.body(t, clientHalf(a.built)))
+	assert.Equal(t, http.StatusAccepted, status, body)
+	assert.Equal(t, map[string]string{"request_id": a.requestID(), "key_status": "pending"}, body)
+	logs := f.logs.String()
+	assert.Equal(t, 1, strings.Count(logs, `"class":"`+classDeliverFailed+`"`))
+	assert.Contains(t, logs, `"request_id":"`+a.requestID()+`"`)
+	assert.NotContains(t, logs, "the worker failed", "no error text is logged")
+	assert.NotContains(t, logs, a.user, "no account id is logged")
+
+	b := f.newAccount(t, "")
+	f.rt.deliver = (&deliveries{answer: func(string, string) (string, error) { return "", context.DeadlineExceeded }}).deliver
+	status, _ = f.e.Enroll(f.as(t, b.user), b.user, "", b.body(t, clientHalf(b.built)))
+	assert.Equal(t, http.StatusAccepted, status)
+	assert.Equal(t, 1, strings.Count(f.logs.String(), `"class":"`+classDeliverFailed+`"`), "a bounded wait is not logged")
+}
+
+// The submit committed before the status read, so a read that fails answers
+// the 202 a pending row gets, logged by class and request id, never a 500.
+func TestEnrollStatusReadFailureAnswers202(t *testing.T) {
+	f := newSubmitFixture(t)
+	a := f.newAccount(t, "")
+	ctx, cancel := context.WithCancel(f.as(t, a.user))
+	defer cancel()
+	f.rt.deliver = (&deliveries{answer: func(string, string) (string, error) {
+		cancel() // the status read runs on ctx, which is now done
+		return "committed", nil
+	}}).deliver
+	status, body := f.e.Enroll(ctx, a.user, "", a.body(t, clientHalf(a.built)))
+	assert.Equal(t, http.StatusAccepted, status, body)
+	assert.Equal(t, map[string]string{"request_id": a.requestID(), "key_status": "pending"}, body)
+	assert.Equal(t, 1, outboxRows(t, f.db, a.user), "the submit committed")
+	logs := f.logs.String()
+	assert.Equal(t, 1, strings.Count(logs, `"class":"`+classStatusReadFailed+`"`))
+	assert.Contains(t, logs, `"request_id":"`+a.requestID()+`"`)
+	assert.NotContains(t, logs, classSubmitFailed)
+	assert.NotContains(t, logs, a.user, "no account id is logged")
+}
+
 func TestEnrollSameIntentTwiceStoresOneRow(t *testing.T) {
 	f := newSubmitFixture(t)
 	a := f.newAccount(t, "")
