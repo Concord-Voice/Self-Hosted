@@ -28,8 +28,8 @@ type noticeAckRequest struct {
 //
 // It is a gated route (AdminAuthRequired), so it needs the SameSite=Strict
 // session cookie. It also takes only a JSON body, which a cross-site form
-// cannot send without a CORS preflight, and refuses a request the browser
-// marks as cross-site. The cursor is checked against the one this session's
+// cannot send without a CORS preflight. middleware.AdminSameOrigin refuses
+// other origins on every admin route. The cursor is checked against the one this session's
 // sign-in showed (AuditLog.AcknowledgeSignInNotice), so a client cannot skip
 // creations by acknowledging a higher one.
 func (h *Handler) AcknowledgeSignInNotice(c *gin.Context) {
@@ -40,7 +40,7 @@ func (h *Handler) AcknowledgeSignInNotice(c *gin.Context) {
 		c.AbortWithStatus(http.StatusUnauthorized)
 		return
 	}
-	if !sameOriginJSON(c.Request) {
+	if !hasJSONBody(c.Request) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "forbidden"})
 		return
 	}
@@ -70,13 +70,8 @@ func (h *Handler) AcknowledgeSignInNotice(c *gin.Context) {
 	}
 }
 
-// sameOriginJSON reports whether r carries a JSON body and is not marked by
-// the browser as cross-site (Sec-Fetch-Site, when present, is same-origin).
-func sameOriginJSON(r *http.Request) bool {
+// hasJSONBody reports whether r declares a JSON body.
+func hasJSONBody(r *http.Request) bool {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != contentTypeJSON {
-		return false
-	}
-	site := r.Header.Get("Sec-Fetch-Site")
-	return site == "" || site == "same-origin"
+	return err == nil && mediaType == contentTypeJSON
 }

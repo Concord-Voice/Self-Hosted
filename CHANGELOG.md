@@ -74,6 +74,7 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 - **Container images:** The media plane and the admin portal build now use Node.js 26.15.1, which fixes a critical memory corruption flaw in `JSON.parse` that a remote client can trigger ([CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability)). Update every server that runs the media plane.
 - **Phone MFA:** Installations with an account policy can now block the use of a code or saved approval after the original permission expires or is withdrawn ([#700](https://github.com/Concord-Voice/Self-Hosted/issues/700)).
+- **Admin console:** The server now accepts browser requests to `/admin` only from the console's own address, as listed in `ADMIN_WEBAUTHN_RP_ORIGINS`. Requests from the origins in `ALLOWED_ORIGINS` get a 403.
 
 ## [0.5.0] - 2026-12-17
 

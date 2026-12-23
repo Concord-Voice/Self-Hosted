@@ -149,7 +149,7 @@ Optional phone MFA uses Twilio Verify and stays off until its provider, destinat
 
 ## Administration, backup and recovery
 
-The Admin Console uses separate administrator identities and WebAuthn. When the optional host agent is present, the control plane reaches it over a Unix socket. The agent runs fixed commands for status, health and service logs.
+The Admin Console uses separate administrator identities and WebAuthn. Its `/admin` paths accept browser requests only from the origins in `ADMIN_WEBAUTHN_RP_ORIGINS`. The user-facing `ALLOWED_ORIGINS` list does not apply to them. When the optional host agent is present, the control plane reaches it over a Unix socket. The agent runs fixed commands for status, health and service logs.
 
 An agent-local WebAuthn approval and a configured alert destination guard write actions. Actions include start, stop, restart, backup, restore and update. The agent serializes writes. Its setup wizard runs separately from the installed console. [Host agent runbook](runbooks/selfhost-host-agent.md)
 
