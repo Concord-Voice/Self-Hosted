@@ -66,7 +66,7 @@ func TestAuthorityClientRunsOnTheCleanupContextAndIsJoined(t *testing.T) {
 
 	// Mutation: start it on context.Background() or with Discard, or without
 	// the enrollment factory.
-	const start = "_, waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger, bindAuthorityEnroller(authorityEnroller, db))"
+	const start = "waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger, bindAuthorityEnroller(authorityEnroller, db))"
 	require.Equal(t, 1, strings.Count(source, start), "the client starts once, on the cleanup context, with the server's emitter")
 	require.Equal(t, 1, strings.Count(source, "startup.Start("), "and nowhere else")
 	startAt := strings.Index(source, start)

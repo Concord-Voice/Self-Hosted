@@ -100,9 +100,8 @@ func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
 
 func TestStartWithoutConfigStartsNothing(t *testing.T) {
 	// A nil configuration needs none of the other inputs: nothing is built.
-	running, wait, err := Start(t.Context(), nil, nil, nil, nil, nil)
+	wait, err := Start(t.Context(), nil, nil, nil, nil, nil)
 	require.NoError(t, err)
-	assert.Nil(t, running)
 	require.NotNil(t, wait)
 	wait()
 	wait()
@@ -110,12 +109,11 @@ func TestStartWithoutConfigStartsNothing(t *testing.T) {
 
 func TestStartUnsetNeverCallsEnrollment(t *testing.T) {
 	called := false
-	running, wait, err := Start(t.Context(), nil, nil, nil, nil, func(*Running) (Enrollment, error) {
+	wait, err := Start(t.Context(), nil, nil, nil, nil, func(*Running) (Enrollment, error) {
 		called = true
 		return nil, errors.New("not called")
 	})
 	require.NoError(t, err)
-	assert.Nil(t, running)
 	wait()
 	assert.False(t, called, "an unset client builds no enrollment")
 }
@@ -126,27 +124,25 @@ func TestStartRefusesMissingDependencies(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
 	log, _ := newLog()
-	start := func(db *sql.DB, events securityevent.Emitter, log *slog.Logger) func() (*Running, func(), error) {
-		return func() (*Running, func(), error) { return Start(t.Context(), cfg, db, events, log, nil) }
+	start := func(db *sql.DB, events securityevent.Emitter, log *slog.Logger) func() (func(), error) {
+		return func() (func(), error) { return Start(t.Context(), cfg, db, events, log, nil) }
 	}
-	for name, call := range map[string]func() (*Running, func(), error){
+	for name, call := range map[string]func() (func(), error){
 		"database": start(nil, securityevent.Discard, log),
 		"emitter":  start(db, nil, log),
 		"logger":   start(db, securityevent.Discard, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			// Mutation: drop the dependency check.
-			running, wait, err := call()
+			wait, err := call()
 			require.EqualError(t, err, "startup: Start needs a database, an emitter and a logger")
-			assert.Nil(t, running)
 			assert.Nil(t, wait)
 		})
 	}
 	t.Run("a configuration that was not loaded builds no client", func(t *testing.T) {
 		// The zero Config holds no URLs or TLS key, so NewClient refuses it.
-		running, wait, err := start(db, securityevent.Discard, log)()
+		wait, err := start(db, securityevent.Discard, log)()
 		require.ErrorContains(t, err, "build client: ")
-		assert.Nil(t, running)
 		assert.Nil(t, wait)
 	})
 }
@@ -249,7 +245,7 @@ func startUnreachable(t *testing.T, log *slog.Logger, enrollment func(*Running) 
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
 	ctx, cancel := context.WithCancel(t.Context())
-	running, wait, err := Start(ctx, cfg, db, securityevent.Discard, log, enrollment)
+	running, wait, err := launch(ctx, cfg, db, securityevent.Discard, log, enrollment)
 	require.NoError(t, err)
 	t.Cleanup(func() { cancel(); wait() })
 	return running, wait, cancel
@@ -692,7 +688,7 @@ func TestStartRunsTheWorkerUntilTheContextEnds(t *testing.T) {
 	log, sink := newLog()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	_, wait, err := Start(ctx, cfg, db, securityevent.Discard, log, nil)
+	wait, err := Start(ctx, cfg, db, securityevent.Discard, log, nil)
 	require.NoError(t, err)
 
 	// Mutation: never start Run, and no claim failure is logged.

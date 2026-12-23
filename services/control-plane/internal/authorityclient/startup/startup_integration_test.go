@@ -142,7 +142,7 @@ func TestStartReportsARefusalThroughTheCallersEmitter(t *testing.T) {
 	events := &recorder{}
 	log, _ := newLog()
 	ctx, cancel := context.WithCancel(t.Context())
-	_, wait, err := Start(ctx, cfg, db, events, log, nil)
+	wait, err := Start(ctx, cfg, db, events, log, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { cancel(); wait() })
 

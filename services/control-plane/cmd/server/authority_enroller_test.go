@@ -52,26 +52,10 @@ func TestDeferredEnrollerAnswers404UntilBound(t *testing.T) {
 	})
 }
 
-func TestDeferredEnrollerBindsOnce(t *testing.T) {
-	d := &deferredAuthorityEnroller{}
-	require.Error(t, d.Bind(nil), "a nil enroller is refused")
-	assertNotConfigured(t, d)
-
-	first := &recordingEnroller{status: http.StatusOK, answer: map[string]string{"from": "first"}}
-	require.NoError(t, d.Bind(first))
-	require.Error(t, d.Bind(&recordingEnroller{}), "a second bind is refused")
-
-	_, body := d.Challenge(t.Context(), "user", "epoch")
-	assert.Equal(t, first.answer, body, "the first enroller stays bound")
-
-	var unset *deferredAuthorityEnroller
-	require.Error(t, unset.Bind(first), "a nil deferred enroller refuses to bind")
-}
-
 func TestDeferredEnrollerPassesThrough(t *testing.T) {
 	bound := &recordingEnroller{status: http.StatusAccepted, answer: map[string]string{"key_status": "pending"}}
 	d := &deferredAuthorityEnroller{}
-	require.NoError(t, d.Bind(bound))
+	d.Bind(bound)
 
 	status, body := d.Enroll(t.Context(), "user-1", "epoch-1", []byte(`{"a":1}`))
 	assert.Equal(t, http.StatusAccepted, status)
@@ -92,14 +76,9 @@ func TestDeferredEnrollerPassesThrough(t *testing.T) {
 // build the enroller returns an error, which stops startup.Start, and binds
 // nothing, so the routes keep answering 404.
 func TestBindAuthorityEnrollerRefusesAnIncompleteRuntime(t *testing.T) {
-	db := new(sql.DB)
-	for name, r := range map[string]*startup.Running{"nil": nil, "no live": {}} {
-		t.Run(name, func(t *testing.T) {
-			d := &deferredAuthorityEnroller{}
-			enrollment, err := bindAuthorityEnroller(d, db)(r)
-			require.Error(t, err)
-			assert.Nil(t, enrollment)
-			assertNotConfigured(t, d)
-		})
-	}
+	d := &deferredAuthorityEnroller{}
+	enrollment, err := bindAuthorityEnroller(d, new(sql.DB))(&startup.Running{})
+	require.Error(t, err)
+	assert.Nil(t, enrollment)
+	assertNotConfigured(t, d)
 }

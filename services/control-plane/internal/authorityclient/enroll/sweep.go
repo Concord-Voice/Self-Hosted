@@ -119,7 +119,7 @@ func (e *Enroller) sweepOne(ctx context.Context,
 	if state == statePending {
 		return "", nil
 	}
-	if signal, err = e.applyTx(ctx, tx, body, state, outcome); err != nil {
+	if signal, err = e.Apply(ctx, tx, body, state, outcome); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {

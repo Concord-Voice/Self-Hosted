@@ -426,7 +426,7 @@ func runControlPlane() (runErr error) {
 	waitVoiceCommandOutbox := startVoiceCommandOutboxWorker(cleanupCtx, db, cfg.NATSUrl, log)
 	// The factory binds the key enroller for the enrollment routes. With the
 	// client unset Start never calls it, and the routes keep answering 404.
-	_, waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger, bindAuthorityEnroller(authorityEnroller, db))
+	waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger, bindAuthorityEnroller(authorityEnroller, db))
 	if err != nil {
 		cleanupCancel()
 		waitVoiceCommandOutbox()

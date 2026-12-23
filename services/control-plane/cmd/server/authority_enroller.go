@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -23,18 +22,12 @@ type deferredAuthorityEnroller struct {
 	e  users.AuthorityEnroller
 }
 
-// Bind sets the enroller. It refuses nil and a second bind.
-func (d *deferredAuthorityEnroller) Bind(e users.AuthorityEnroller) error {
-	if d == nil || e == nil {
-		return errors.New("deferred authority enroller binding is incomplete")
-	}
+// Bind sets the enroller. Start's enrollment factory calls it once, with the
+// enroller it built.
+func (d *deferredAuthorityEnroller) Bind(e users.AuthorityEnroller) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.e != nil {
-		return errors.New("deferred authority enroller is already bound")
-	}
 	d.e = e
-	return nil
 }
 
 // Enroll is the bound enroller's Enroll, or 404 while unbound.
@@ -74,16 +67,11 @@ func authorityNotConfigured() (int, map[string]string) {
 // Start and leaves d unbound.
 func bindAuthorityEnroller(d *deferredAuthorityEnroller, db *sql.DB) func(*startup.Running) (startup.Enrollment, error) {
 	return func(r *startup.Running) (startup.Enrollment, error) {
-		if r == nil {
-			return nil, errors.New("build key enroller: the client is not running")
-		}
 		e, err := enroll.New(r, db)
 		if err != nil {
 			return nil, fmt.Errorf("build key enroller: %w", err)
 		}
-		if err := d.Bind(e); err != nil {
-			return nil, fmt.Errorf("bind key enroller: %w", err)
-		}
+		d.Bind(e)
 		return e, nil
 	}
 }

@@ -149,18 +149,13 @@ func (e *Enroller) Prepare(ctx context.Context, tx *sql.Tx, body []byte) (bool, 
 	return true, nil
 }
 
-// Apply is the receipt's second phase, after the record applied: it moves
-// the account's binding as the authority's answer requires (spec § 5.3) and
-// returns the signal to raise, or "".
+// Apply is the receipt's second phase, for the worker's record (after the
+// record applied) and the sweep alike: it moves the account's binding as the
+// authority's answer requires (spec § 5.3) and returns the signal to raise,
+// or "". The caller holds the account's users row FOR SHARE. It does nothing
+// unless the binding is pending under the stored request with receipt none
+// or unverified.
 func (e *Enroller) Apply(ctx context.Context, tx *sql.Tx, body []byte, state string, outcome []byte) (string, error) {
-	return e.applyTx(ctx, tx, body, state, outcome)
-}
-
-// applyTx is Apply, for the worker's record and the sweep alike. The caller
-// holds the account's users row FOR SHARE. It does nothing unless the
-// binding is pending under the stored request with receipt none or
-// unverified.
-func (e *Enroller) applyTx(ctx context.Context, tx *sql.Tx, body []byte, state string, outcome []byte) (string, error) {
 	s, err := decodeStored(body)
 	if err != nil {
 		return "", err

@@ -156,27 +156,28 @@ func readFinal(ctx context.Context, tx *sql.Tx, accountID, requestID string) ([]
 }
 
 // Start runs the client described by cfg. A nil cfg (ACCOUNT_AUTHORITY_URLS
-// unset) starts nothing, never calls enrollment, and returns a nil Running
-// and a wait that returns at once. Otherwise it builds the Live and the
-// Running, then calls enrollment (when not nil) and registers its receipt
-// for enroll_new, and only then starts one worker, the poll and, with an
+// unset) starts nothing, never calls enrollment, and returns a wait that
+// returns at once. Otherwise it builds the Live and the Running, then calls
+// enrollment (when not nil) with the Running and registers its receipt for
+// enroll_new, and only then starts one worker, the poll and, with an
 // enrollment, the sweep on ctx. The wait returns once all have stopped; it
 // may be called more than once. An error means nothing was started.
 func Start(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events securityevent.Emitter, log *slog.Logger,
-	enrollment func(*Running) (Enrollment, error)) (*Running, func(), error) {
+	enrollment func(*Running) (Enrollment, error)) (func(), error) {
 	if cfg == nil {
-		return nil, func() {
+		return func() {
 			// Nothing was started, so there is nothing to wait for.
 		}, nil
 	}
 	if db == nil || events == nil || log == nil {
-		return nil, nil, errors.New("startup: Start needs a database, an emitter and a logger")
+		return nil, errors.New("startup: Start needs a database, an emitter and a logger")
 	}
-	return launch(ctx, cfg, db, events, log, enrollment)
+	_, wait, err := launch(ctx, cfg, db, events, log, enrollment)
+	return wait, err
 }
 
-// launch is Start once its inputs are checked. The integration tests call it
-// too, so they run the wiring Start uses.
+// launch is Start once its inputs are checked, and also returns the Running.
+// The integration tests call it too, so they run the wiring Start uses.
 func launch(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events securityevent.Emitter, log *slog.Logger,
 	enrollment func(*Running) (Enrollment, error)) (*Running, func(), error) {
 	client, err := cfg.NewClient()
@@ -193,9 +194,6 @@ func launch(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events
 	if enrollment != nil {
 		if e, err = enrollment(running); err != nil {
 			return nil, nil, fmt.Errorf("build enrollment: %w", err)
-		}
-		if e == nil {
-			return nil, nil, errors.New("startup: the enrollment factory returned no enrollment")
 		}
 	}
 	receipts, ticked, sweep := wire(e, h)

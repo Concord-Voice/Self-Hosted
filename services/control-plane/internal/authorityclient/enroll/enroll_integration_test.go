@@ -698,7 +698,7 @@ func (f *fixture) startClient(t *testing.T, events securityevent.Emitter) (*Enro
 		running *startup.Running
 	)
 	ctx, cancel := context.WithCancel(t.Context())
-	_, wait, err := startup.Start(ctx, f.c.cfg, f.db, events, f.rt.log,
+	wait, err := startup.Start(ctx, f.c.cfg, f.db, events, f.rt.log,
 		func(r *startup.Running) (startup.Enrollment, error) {
 			var err error
 			running = r
