@@ -660,16 +660,6 @@ assert verifier["env"]["GITHUB_RUN_ATTEMPT"] == "${{ github.run_attempt }}"
 assert "verify-pr-scan-results.py" in verifier["run"]
 assert verifier["env"]["SARIF_IDS_JSON"] == "${{ needs.pr-ci.outputs.sarif-ids || '{}' }}"
 assert verifier["env"]["OSV_SARIF_ID"] == "${{ needs.osv.outputs.sarif-id }}"
-# The step hands the verifier every upload ID by category, OSV included.
-with tempfile.TemporaryDirectory() as temporary:
-    subprocess.run(["bash", "-c", "python3() { :; }\n" + verifier["run"]], check=True, env={
-        **os.environ, "RUNNER_TEMP": temporary, "SCAN_EVIDENCE_DIR": temporary + "/evidence",
-        "SELECTION_JSON": "{}", "JOBS_JSON": '{"build":"success"}', "COVERAGE_JSON": "{}",
-        "SARIF_IDS_JSON": '{"eslint":"id-eslint"}', "OSV_SARIF_ID": "id-osv", "OSV_RESULT": "success",
-        "SONAR_RESULT": "success", "SONAR_CHILD_RUN_ID": "1", "PR_NUMBER": "1", "RUN_ID": "1"})
-    handed = json.loads((Path(temporary) / "scan-jobs.json").read_text())
-assert handed["build"] == "success" and handed["sarif_ids"] == {
-    "eslint": "id-eslint", ".github/workflows/osv-scanner.yml:osv-scan": "id-osv"}, handed
 pins = next(step for step in result["steps"] if step.get("id") == "pins")
 assert pins["if"] == "${{ always() }}"
 assert pins["env"] == {"HEAD_SHA": "${{ github.event.pull_request.head.sha }}"}

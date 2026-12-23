@@ -377,6 +377,39 @@ class UploadIdOutputTests(unittest.TestCase):
             trigger = document.get('on', document.get(True))
             self.assertEqual(f'${{{{ jobs.{job}.outputs.{name} }}}}', trigger['workflow_call']['outputs'][name]['value'])
 
+    def test_wrapper_hands_the_verifier_every_upload_id_by_category(self):
+        steps = workflow('required-pr-build.yml')['jobs']['result']['steps']
+        step = next(step for step in steps if step.get('id') == 'verify')
+        self.assertEqual("${{ needs.pr-ci.outputs.sarif-ids || '{}' }}", step['env']['SARIF_IDS_JSON'])
+        self.assertEqual('${{ needs.osv.outputs.sarif-id }}', step['env']['OSV_SARIF_ID'])
+        with tempfile.TemporaryDirectory() as directory:
+            values = {**dict.fromkeys(step['env'], ''), 'RUNNER_TEMP': directory, 'SCAN_EVIDENCE_DIR': directory,
+                      'SELECTION_JSON': '{}', 'JOBS_JSON': '{"build":"success"}', 'COVERAGE_JSON': '{}',
+                      'SARIF_IDS_JSON': '{"eslint":"id-eslint"}', 'OSV_SARIF_ID': 'id-osv'}
+            subprocess.run(['bash', '-c', 'python3() { :; }\n' + step['run']], check=True, env={**os.environ, **values})
+            jobs = json.loads(Path(directory, 'scan-jobs.json').read_text())
+        self.assertEqual('success', jobs['build'])
+        self.assertEqual({'eslint': 'id-eslint', '.github/workflows/osv-scanner.yml:osv-scan': 'id-osv'},
+                         jobs['sarif_ids'])
+
+    def test_wrapper_publishes_only_the_warning_artifact_the_ioc_scan_returned(self):
+        download, publish = workflow('required-pr-build.yml')['jobs']['publish-install-script-warnings']['steps']
+        self.assertEqual("${{ needs.pr-ci.outputs.install-script-warnings-id || '0' }}",
+                         download['with']['artifact-ids'])
+        self.assertNotIn('name', download['with'])
+        # An accepted payload goes on to the GitHub client, which this harness leaves undefined.
+        harness = ("new (async () => {}).constructor('require', 'process', process.env.SCRIPT)(require, process)"
+                   ".catch(error => console.log(error.message))")
+        warning = '[WARN] New install script: example@1.0.0'
+        for text, accepted in ((warning, True), (warning + '\n# heading', False), (warning + '\r# heading', False)):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as directory:
+                payload = Path(directory, 'warnings.json')
+                payload.write_text(json.dumps({'count': 1, 'warnings': [text]}))
+                outcome = subprocess.run(['node', '-e', harness], check=True, capture_output=True, text=True, env={
+                    **os.environ, 'SCRIPT': publish['with']['script'], 'WARNINGS_PATH': str(payload)})
+                self.assertEqual('github is not defined' if accepted else 'Invalid IOC warning artifact',
+                                 outcome.stdout.strip())
+
     def test_protected_govulncheck_restores_no_go_cache(self):
         steps = workflow('govulncheck.yml')['jobs']['govulncheck']['steps']
         setup = next(step for step in steps if 'actions/setup-go@' in step.get('uses', ''))
