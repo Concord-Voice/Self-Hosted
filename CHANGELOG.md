@@ -30,35 +30,13 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-This release simplifies how the media plane gets its voice and video worker. One user can now upload up to four 1 GiB files within 10 minutes. Self-hosted servers can set their own file size limit, and Concord Desktop tells people when a server uses one.
+## [0.6.0] - 2026-12-23
+
+Server owners can now mark channels as NSFW, list a server in the public directory and set a custom invite link. This release also closes gaps in how sign-in, session refresh and MFA setup handle MFA that is turned on at the same moment. One user can now upload up to four 1 GiB files within 10 minutes, and self-hosted servers can set their own file size limit. Before you upgrade, check `UPLOAD_MAX_SIZE` if you set it, because it is now enforced as written, and update `docker-compose.yml` together with the images. Also read the breaking change below: Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys, and people who use it are asked to update.
 
 ### Added
 
 - **Self-host:** `GET /api/v1/server/capabilities` lists the settings an operator changed from their defaults in `customizedSettings`, so apps can tell people. The first is `attachmentMaxBytes`.
-
-### Changed
-
-- **Self-host:** `UPLOAD_MAX_SIZE` now sets the largest file each user can send, from 1 MiB to 4 GiB, in channels and direct messages. Before, it had an effect only above 1 GiB and only in channels. Unset, the limit stays 1 GiB. If you already set it, check the value before you upgrade: it is now enforced as written, and a value outside that range stops the control plane from starting. Update `docker-compose.yml` together with the image: the old file always passed 25 MB. The 10-minute upload budget grows with a larger limit.
-- **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
-
-### Fixed
-
-- **Media:** A 1 GiB file no longer fails with `429` "Upload byte budget exhausted" when another chunked upload came first. Each user can now start 4 GiB of chunked uploads per 10 minutes instead of 1 GiB, so one window again holds four files of the largest plan size.
-- **Media:** A large attachment download is no longer cut off after 15 seconds when the reader is slower than the server.
-- **Presence:** When a slow connection misses the end of someone's activity, that viewer is no longer sent the end of a later activity they were never shown.
-- **Presence:** A user who goes offline or invisible while a call or voice channel is reconnecting no longer disconnects every connected app on that server instance. Only the people who could see that user's activity are updated, including anyone who has since lost access to it. Someone who never saw it is no longer told or disconnected when it ends.
-- **Presence:** Private calls no longer disconnect every connected app on that server instance when they end, when someone hangs up, or when a participant has activity sharing turned off. Only the people who could see the call are updated, including anyone who has since lost access to it.
-
-### Security
-
-- **Admin console:** The server now accepts browser requests to `/admin` only from the console's own address, as listed in `ADMIN_WEBAUTHN_RP_ORIGINS`. Requests from the origins in `ALLOWED_ORIGINS` get a 403. Links and bookmarks to the console still open it.
-
-## [0.6.0] - 2026-12-22
-
-Server owners can now mark channels as NSFW, list a server in the public directory and set a custom invite link. This release also closes gaps in how sign-in, session refresh and MFA setup handle MFA that is turned on at the same moment. Before you upgrade, read the breaking change below: Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys, and people who use it are asked to update.
-
-### Added
-
 - **MFA:** Email and phone verification can be managed separately. Hardened Mode offers them together as one email-first sign-in method and leaves other eligible methods available.
 
 - **Account authority:** When `ACCOUNT_AUTHORITY_URLS` is set, the control plane starts its account authority client, which sends stored requests to the authority. It refuses to start when the client's configuration is invalid, when another `ACCOUNT_AUTHORITY_*` variable is set without `ACCOUNT_AUTHORITY_URLS`, or when the realm's delegation still grants `enroll_existing` (run the authority's `renew` first). It logs each send that must be retried by its class, and it reports a request the authority rejects (`authority_request_rejected`) or answers with a conflict (`authority_request_conflict`) as a security event. After the first 8 refusals in a second, the rest of that second's refusals are reported as one counted event per reason, so a burst cannot crowd out other security events. Unset, nothing changes.
@@ -78,10 +56,18 @@ Server owners can now mark channels as NSFW, list a server in the public directo
 
 ### Changed
 
+- **Self-host:** `UPLOAD_MAX_SIZE` now sets the largest file each user can send, from 1 MiB to 4 GiB, in channels and direct messages. Before, it had an effect only above 1 GiB and only in channels. Unset, the limit stays 1 GiB. If you already set it, check the value before you upgrade: it is now enforced as written, and a value outside that range stops the control plane from starting. Update `docker-compose.yml` together with the image: the old file always passed 25 MB. The 10-minute upload budget grows with a larger limit.
+- **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 - **Encryption:** **BREAKING** `POST /channels`, `POST /channels/{id}/keys`, `POST /e2ee/keys/{context_id}` and `POST /dm/conversations/{id}/rotate-key` now require `wrapped_key_versions` to name exactly the `wrapped_keys` recipients, each at version 1 or higher, and answer `400` (`wrapped_key_versions_invalid`) before writing anything or spending the rotation budget. Desktop older than 0.4.4 gets `403` `CLIENT_VERSION_TOO_OLD` on these routes and is prompted to update.
 
 ### Fixed
 
+- **Media:** A 1 GiB file no longer fails with `429` "Upload byte budget exhausted" when another chunked upload came first. Each user can now start 4 GiB of chunked uploads per 10 minutes instead of 1 GiB, so one window again holds four files of the largest plan size.
+- **Media:** A large attachment download is no longer cut off after 15 seconds when the reader is slower than the server.
+- **Presence:** When a slow connection misses the end of someone's activity, that viewer is no longer sent the end of a later activity they were never shown.
+- **Presence:** Turning activity sharing off, or moving to another private call, now also removes the old badge for people who still show it after a slow connection.
+- **Presence:** A user who goes offline or invisible while a call or voice channel is reconnecting no longer disconnects every connected app on that server instance. Only the people who could see that user's activity are updated, including anyone who has since lost access to it. Someone who never saw it is no longer told or disconnected when it ends.
+- **Presence:** Private calls no longer disconnect every connected app on that server instance when they end, when someone hangs up, or when a participant has activity sharing turned off. Only the people who could see the call are updated, including anyone who has since lost access to it.
 - **MFA:** Pairing email and phone now needs an authenticator app or security key that is not reserved for recovery, and the last one cannot be reserved or removed while they stay paired. Before, a paired account with none left could not sign in while phone delivery was unavailable. Starting authenticator setup again also no longer resets an app that was confirmed at the same moment.
 - **Credential files:** A key file written by systemd's `LoadCredential=` (root-owned, mode 0400 or 0440, with a read ACL entry for the service user) now loads, where it was refused as not owned by the service user. A credential with a long ACL is now read and judged, where it was refused once the ACL passed 1024 bytes.
 - **Afterburner:** A pledge that joins a server boost at a cycle rollover is now charged for the cycle it funds. Before, its first cycle was free while the pledge counted as active. A database error while loading a boost for its cycle check is now logged, where the boost was skipped without a trace.
@@ -97,6 +83,7 @@ Server owners can now mark channels as NSFW, list a server in the public directo
 
 ### Security
 
+- **Admin console:** The server now accepts browser requests to `/admin` only from the console's own address, as listed in `ADMIN_WEBAUTHN_RP_ORIGINS`. Requests from the origins in `ALLOWED_ORIGINS` get a 403. Links and bookmarks to the console still open it.
 - **MFA:** A sign-in or session refresh that happens while you turn on MFA now asks for the new factor.
 - **MFA:** An authenticator app or security key whose setup began before you turned on MFA now needs your existing factor before it is added, and a session that was signed out can no longer finish an MFA setup.
 - **Container images:** The media plane and the admin portal build now use Node.js 26.15.1, which fixes a critical memory corruption flaw in `JSON.parse` that a remote client can trigger ([CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability)). Update every server that runs the media plane.
