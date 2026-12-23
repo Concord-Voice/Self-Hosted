@@ -385,7 +385,8 @@ func TestActivityService_ClearEndedPrivateCall(t *testing.T) {
 			assert.Zero(t, delivery.disconnectAllCalls)
 			assert.Len(t, store.deletes, tc.deletes)
 			assert.Len(t, delivery.plans, tc.clears)
-			assert.Len(t, delivery.holderClears, tc.clears)
+			assert.Len(t, delivery.endedClears, tc.clears)
+			assert.Empty(t, delivery.holderClears, "nobody hid")
 		})
 	}
 }

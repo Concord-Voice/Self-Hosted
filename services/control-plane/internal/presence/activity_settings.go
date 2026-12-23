@@ -93,10 +93,13 @@ func (s *ActivityService) ApplySettingsSuppressionAlreadyGated(
 	_, suppressionErrors := s.deleteSuppressedActivity(workCtx, userID, after)
 	cleanupErrors = append(cleanupErrors, suppressionErrors...)
 	// The audience above is who may see the activity now, not who still shows a badge.
-	if !after.MasterEnabled {
-		cleanupErrors = append(cleanupErrors, s.clearBadgeHolders(userID, CategoryServerVoice, CategoryPrivateCall))
-	} else if after.ServerVoiceTier == TierOff {
+	// Call participants still may see a private call that is off. The change closed
+	// them for a new snapshot, so a call that was off already is left alone.
+	if !after.MasterEnabled || after.ServerVoiceTier == TierOff {
 		cleanupErrors = append(cleanupErrors, s.clearBadgeHolders(userID, CategoryServerVoice))
+	}
+	if !after.MasterEnabled || (after.PrivateCallTier == TierOff && before.PrivateCallTier != TierOff) {
+		cleanupErrors = append(cleanupErrors, s.clearBadgeHolders(userID, CategoryPrivateCall))
 	}
 	return errors.Join(cleanupErrors...)
 }
@@ -1270,7 +1273,8 @@ func (s *ActivityService) suppressHiddenSenderActivityAlreadyGated(
 	}
 
 	defer func() {
-		err = errors.Join(err, s.clearBadgeHolders(userID, CategoryServerVoice, CategoryPrivateCall))
+		err = errors.Join(err,
+			s.clearBadgeHolders(userID, CategoryServerVoice), s.clearBadgeHolders(userID, CategoryPrivateCall))
 	}()
 	// Resolve the audience BEFORE deleting: the resolver reconstructs each
 	// category's scope from the stored generation, so deleting first would erase

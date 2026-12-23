@@ -44,16 +44,11 @@ type badgeHolderClearer interface {
 
 // clearBadgeHolders clears a suppressed sender's badge from every local connection
 // that still holds it. Call it under the sender gate, after the named clears.
-func (s *ActivityService) clearBadgeHolders(senderID uuid.UUID, categories ...Category) error {
-	holders, ok := s.delivery.(badgeHolderClearer)
-	if !ok {
-		return nil
+func (s *ActivityService) clearBadgeHolders(senderID uuid.UUID, category Category) error {
+	if holders, ok := s.delivery.(badgeHolderClearer); ok {
+		return holders.ClearHiddenSenderBadge(senderID, category)
 	}
-	var err error
-	for _, category := range categories {
-		err = errors.Join(err, holders.ClearHiddenSenderBadge(senderID, category))
-	}
-	return err
+	return nil
 }
 
 // clearEndedBadgeHolders is clearBadgeHolders for a visible sender whose activity
@@ -896,7 +891,7 @@ func (s *ActivityService) clearEndedPrivateCallSender(
 			PrivateCall: &PrivateCallPolicyInput{Context: PrivateCallContext{ConversationID: conversationID}},
 		},
 		SourceToken: callID,
-	}, participants)
+	}, participants, s.clearEndedBadgeHolders)
 }
 
 func validateActivityServiceCall(
@@ -954,14 +949,14 @@ func (s *ActivityService) suppressGeneration(
 			disconnectErr = s.disconnectAll(ctx)
 		case !successor:
 			disconnectErr = s.clearAbsentGeneration(
-				ctx, senderID, category, built, recheckViewers,
+				ctx, senderID, category, built, recheckViewers, s.clearBadgeHolders,
 			)
 		}
 		return errors.Join(inspectErr, disconnectErr)
 	}
 	if deleted && category == CategoryPrivateCall {
 		// The call goes on without anyone who may see the sender.
-		return s.clearAbsentGeneration(ctx, senderID, category, built, recheckViewers)
+		return s.clearAbsentGeneration(ctx, senderID, category, built, recheckViewers, s.clearBadgeHolders)
 	}
 	disconnectErr = s.disconnectAll(ctx)
 	return errors.Join(
@@ -982,12 +977,15 @@ func (s *ActivityService) suppressGeneration(
 // badge is a client-side no-op. Publication forgets the marker, so a generation
 // published and then lost is cleared again. An unnameable audience still fails
 // closed.
+//
+// clearHolders is clearBadgeHolders, or clearEndedBadgeHolders when the call ended.
 func (s *ActivityService) clearAbsentGeneration(
 	ctx context.Context,
 	senderID uuid.UUID,
 	category Category,
 	built BuiltActivity,
 	recheckViewers map[uuid.UUID]bool,
+	clearHolders func(uuid.UUID, Category) error,
 ) error {
 	if s.absentRecipients == nil {
 		return s.disconnectAll(ctx)
@@ -1021,7 +1019,7 @@ func (s *ActivityService) clearAbsentGeneration(
 	recipients = unionActivityRecipients(recipients, owed)
 	if err := errors.Join(
 		s.deliverHiddenSenderClears(ctx, senderID, activitySettingsRecipients{category: recipients}),
-		s.clearBadgeHolders(senderID, category),
+		clearHolders(senderID, category),
 	); err != nil {
 		return errors.Join(markerErr, err)
 	}
@@ -1279,7 +1277,7 @@ func (s *ActivityService) suppressMovedGeneration(
 		case successor:
 			return s.disconnectKnown(ctx, priorAudience)
 		default:
-			return s.clearAbsentGeneration(ctx, senderID, category, prior, priorAudience)
+			return s.clearAbsentGeneration(ctx, senderID, category, prior, priorAudience, s.clearBadgeHolders)
 		}
 	}
 	if len(priorAudience) == 0 {
