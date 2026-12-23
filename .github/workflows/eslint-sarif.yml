@@ -42,6 +42,10 @@ on:
       selected-merge-sha:
         type: string
         required: false
+    outputs:
+      sarif-id:
+        description: "Code Scanning upload ID"
+        value: ${{ jobs.eslint.outputs.sarif-id }}
 
 # Least-privilege default; only the upload job elevates.
 permissions:
@@ -217,6 +221,8 @@ jobs:
     if: ${{ !cancelled() && (!inputs.external-verdict || needs.scan.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      sarif-id: ${{ steps.upload-sarif.outputs.sarif-id }}
     permissions:
       contents: read
       # SARIF upload to Code Scanning
@@ -250,7 +256,8 @@ jobs:
           set -euo pipefail
           raw="$RUNNER_TEMP/eslint-sarif/eslint-results.sarif"
           if [ ! -f "$raw" ] || [ -L "$raw" ]; then echo '::error::ESLint SARIF is not a regular file'; exit 1; fi
-          jq -se 'length == 1 and (.[0].runs | type == "array" and length == 1) and .[0].runs[0].tool.driver.name == "ESLint"' "$raw" >/dev/null \
+          jq -se 'length == 1 and (.[0].runs | type == "array" and length == 1) and .[0].version == "2.1.0" and
+            .[0].runs[0].tool.driver.name == "ESLint" and (.[0].runs[0].results | type == "array")' "$raw" >/dev/null \
             || { echo '::error::SARIF does not hold exactly one ESLint run'; exit 1; }
           jq 'def keep($keys): with_entries(select(.key | IN($keys[])));
             keep(["$schema", "version", "runs"])
