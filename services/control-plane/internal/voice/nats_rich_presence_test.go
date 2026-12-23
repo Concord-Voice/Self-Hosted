@@ -372,6 +372,13 @@ func TestPrivateCallCrossScopeMoveRefreshesOldScopeImmediately(t *testing.T) {
 			oldViewerConn := connectVoiceWireClient(t, ts, oldViewer)
 			synchronizeVoiceWireClient(t, moverConn)
 			synchronizeVoiceWireClient(t, oldViewerConn)
+			// The mover was in the call, so its client shows the old peer's badge.
+			require.NoError(t, ts.Hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
+				SenderID: oldPeerID, Category: presence.CategoryPrivateCall,
+				Payload:          json.RawMessage(`{"call_type":"dm","participant_count":2}`),
+				UpdatedAt:        oldAt.Unix(),
+				UpdateRecipients: map[uuid.UUID]bool{moverID: true},
+			}))
 
 			if eventKind == "join" {
 				sub.HandleJoined(mustJSON(t, map[string]interface{}{

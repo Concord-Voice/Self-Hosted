@@ -293,6 +293,18 @@ func TestActivityService_HiddenSenderMoveDoesNotDisconnectAll(t *testing.T) {
 	assert.Zero(t, delivery.disconnectAllCalls,
 		"an invisible user hopping voice channels must not disconnect the whole replica")
 	assert.Empty(t, store.sets, "a suppressed sender publishes no new generation")
+	assert.Equal(t, []Category{CategoryServerVoice}, delivery.holderClears,
+		"viewers of the old channel must lose the badge even if the user reappears elsewhere")
+}
+
+func TestActivityService_HiddenSenderReportsAHolderItCouldNotClear(t *testing.T) {
+	service, _, delivery := hiddenSenderRefreshFixture(t)
+	delivery.holderClearErr = errors.New("close failed")
+
+	err := service.SuppressHiddenSenderActivityAlreadyGated(context.Background(), activityServiceSender)
+
+	require.ErrorIs(t, err, delivery.holderClearErr)
+	assert.Equal(t, []Category{CategoryServerVoice, CategoryPrivateCall}, delivery.holderClears)
 }
 
 // storeBackedRecipientResolver mimics the REAL resolver's load-bearing property:
@@ -550,4 +562,101 @@ func TestSuppressHiddenSenderActivity_ProbeFailureFailsClosed(t *testing.T) {
 	assert.Equal(t, 1, delivery.disconnectAllCalls,
 		"an unknown store state cannot rule out a live badge")
 	assert.Empty(t, store.exactDeletes)
+}
+
+// A hidden sender can rejoin before the queued edge suppression runs, so the
+// store still holds the older badge. Treating that as an unknown state
+// disconnected every client on the replica. The audience was resolved from that
+// badge, so it is cleared exactly; anything less certain still fails closed.
+func TestActivityService_HiddenSenderRefreshClearsSupersededGeneration(t *testing.T) {
+	priorToken := uuid.New()
+	priorVersion := activityServiceEvent.UnixMicro() - 1
+	for _, tc := range []struct {
+		name           string
+		arrange        func(*ActivityService, *activityServiceStoreStub)
+		wantDisconnect bool
+	}{
+		{name: "the older badge is deleted and its viewers cleared"},
+		{
+			name: "the older badge changed before the delete",
+			arrange: func(_ *ActivityService, store *activityServiceStoreStub) {
+				store.compareAndDelete = nil
+			},
+			wantDisconnect: true,
+		},
+		{
+			name: "the audience cannot be named",
+			arrange: func(service *ActivityService, _ *activityServiceStoreStub) {
+				service.settingsRecipients = func(
+					context.Context, uuid.UUID, ActivityPolicySettings, ActivityPolicySettings,
+				) (activitySettingsRecipients, error) {
+					return nil, errors.New("forced resolution failure")
+				}
+			},
+			wantDisconnect: true,
+		},
+		{
+			name: "the badge was stored after the audience was read",
+			arrange: func(service *ActivityService, _ *activityServiceStoreStub) {
+				service.settingsRecipients = func(
+					context.Context, uuid.UUID, ActivityPolicySettings, ActivityPolicySettings,
+				) (activitySettingsRecipients, error) {
+					return activitySettingsRecipients{}, nil
+				}
+			},
+			wantDisconnect: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, store, delivery := hiddenSenderRefreshFixture(t)
+			store.deleteResult = false
+			store.getFound = true
+			store.getState = ActivityState{SourceToken: priorToken, SourceVersion: priorVersion}
+			store.compareAndDelete = func(
+				_ context.Context, _ uuid.UUID, _ Category, token uuid.UUID, version int64,
+			) (bool, error) {
+				return token == priorToken && version == priorVersion, nil
+			}
+			if tc.arrange != nil {
+				tc.arrange(service, store)
+			}
+
+			err := service.RefreshServerVoice(
+				context.Background(), activityServiceSender, serverActivityScope(), nil,
+			)
+
+			if tc.wantDisconnect {
+				assert.Equal(t, 1, delivery.disconnectAllCalls)
+				assert.Empty(t, delivery.plans)
+				return
+			}
+			require.NoError(t, err)
+			assert.Zero(t, delivery.disconnectAllCalls)
+			require.Len(t, delivery.plans, 1)
+			assert.Equal(t, map[uuid.UUID]bool{activityServiceViewer: true}, delivery.plans[0].ClearRecipients)
+		})
+	}
+}
+
+// A participant removed from the call is no longer in the database, so only the
+// refresh that follows the removal can still name them. A hidden sender's
+// refresh must clear them too.
+func TestActivityService_HiddenSenderRefreshClearsRemovedCallParticipant(t *testing.T) {
+	service, _, store, delivery, _ := newActivityServiceFixture(CategoryPrivateCall)
+	service.authorize = func(context.Context, PolicyInput) (Decision, error) {
+		return Decision{SuppressedBySenderPresence: true}, nil
+	}
+	store.deleteResult = false
+	removed := uuid.New()
+
+	err := service.RefreshPrivateCall(
+		context.Background(), activityServiceSender, privateActivityScope(),
+		map[uuid.UUID]bool{removed: true}, nil,
+	)
+
+	require.NoError(t, err)
+	assert.Zero(t, delivery.disconnectAllCalls)
+	require.Len(t, delivery.plans, 1)
+	assert.Equal(t, CategoryPrivateCall, delivery.plans[0].Category)
+	assert.Equal(t, map[uuid.UUID]bool{removed: true}, delivery.plans[0].ClearRecipients)
 }
