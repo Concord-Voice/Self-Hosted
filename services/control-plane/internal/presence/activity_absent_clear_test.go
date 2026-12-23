@@ -341,3 +341,66 @@ func TestActivityService_SuppressedPrivateCallClearsOnlyItsViewers(t *testing.T)
 		})
 	}
 }
+
+func TestActivityService_ClearEndedPrivateCall(t *testing.T) {
+	other := uuid.New()
+	storeErr := errors.New("forced store failure")
+	cases := []struct {
+		name    string
+		arrange func(*activityServiceStoreStub)
+		wantErr string
+		deletes int
+		clears  int
+	}{
+		{"nothing stored", func(*activityServiceStoreStub) {}, "", 0, 1},
+		{"leftover badge", func(s *activityServiceStoreStub) {
+			s.getFound, s.getState = true, ActivityState{SourceToken: activityServiceCall, SourceVersion: 7}
+		}, "", 1, 1},
+		{"badge of another call", func(s *activityServiceStoreStub) {
+			s.getFound, s.getState = true, ActivityState{SourceToken: other}
+		}, "", 0, 0},
+		{"unreadable badge", func(s *activityServiceStoreStub) { s.getErr = storeErr }, storeErr.Error(), 0, 0},
+		{"badge replaced meanwhile", func(s *activityServiceStoreStub) {
+			s.getFound, s.getState = true, ActivityState{SourceToken: activityServiceCall}
+			s.deleteResult = false
+		}, "not deleted", 1, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			service, _, store, delivery, _ := newActivityServiceFixture(CategoryPrivateCall)
+			service.absentRecipients = func(context.Context, uuid.UUID, PolicyInput) (map[uuid.UUID]bool, error) {
+				return map[uuid.UUID]bool{activityServiceViewer: true}, nil
+			}
+			tc.arrange(store)
+
+			err := service.ClearEndedPrivateCall(
+				context.Background(), activityServiceRoom, activityServiceCall, []uuid.UUID{activityServiceSender},
+			)
+
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+			assert.Zero(t, delivery.disconnectAllCalls)
+			assert.Len(t, store.deletes, tc.deletes)
+			assert.Len(t, delivery.plans, tc.clears)
+			assert.Len(t, delivery.holderClears, tc.clears)
+		})
+	}
+}
+
+func TestActivityService_ClearEndedPrivateCallRefusesWithoutDependencies(t *testing.T) {
+	var service *ActivityService
+	require.Error(t, service.ClearEndedPrivateCall(context.Background(), uuid.New(), uuid.New(), nil))
+}
+
+func TestActivityService_ClearPrivateCallBadgeReachesOnlyItsHolders(t *testing.T) {
+	service, _, _, delivery, _ := newActivityServiceFixture(CategoryPrivateCall)
+
+	require.NoError(t, service.ClearPrivateCallBadge(activityServiceSender))
+
+	assert.Equal(t, []Category{CategoryPrivateCall}, delivery.holderClears)
+	assert.Empty(t, delivery.plans)
+	assert.Zero(t, delivery.disconnectAllCalls)
+}

@@ -841,31 +841,40 @@ func (s *ActivityService) ClearEndedPrivateCall(
 	var errs []error
 	for senderID := range participants {
 		errs = append(errs, s.coordinator.WithSender(ctx, senderID, func() error {
-			state, found, err := s.store.Get(ctx, senderID, CategoryPrivateCall)
-			if err != nil {
-				return err
-			}
-			if found && state.SourceToken != callID {
-				return nil
-			}
-			if found {
-				deleted, err := s.store.CompareAndDelete(
-					ctx, senderID, CategoryPrivateCall, callID, state.SourceVersion,
-				)
-				if err != nil || !deleted {
-					return errors.Join(err, errors.New("ended private call activity not deleted"))
-				}
-			}
-			return s.clearAbsentGeneration(ctx, senderID, CategoryPrivateCall, BuiltActivity{
-				Input: PolicyInput{
-					SenderID: senderID, Category: CategoryPrivateCall,
-					PrivateCall: &PrivateCallPolicyInput{Context: PrivateCallContext{ConversationID: conversationID}},
-				},
-				SourceToken: callID,
-			}, participants)
+			return s.clearEndedPrivateCallSender(ctx, senderID, conversationID, callID, participants)
 		}))
 	}
 	return errors.Join(errs...)
+}
+
+// clearEndedPrivateCallSender runs under the sender's gate.
+func (s *ActivityService) clearEndedPrivateCallSender(
+	ctx context.Context,
+	senderID, conversationID, callID uuid.UUID,
+	participants map[uuid.UUID]bool,
+) error {
+	state, found, err := s.store.Get(ctx, senderID, CategoryPrivateCall)
+	if err != nil {
+		return err
+	}
+	if found && state.SourceToken != callID {
+		return nil
+	}
+	if found {
+		deleted, err := s.store.CompareAndDelete(
+			ctx, senderID, CategoryPrivateCall, callID, state.SourceVersion,
+		)
+		if err != nil || !deleted {
+			return errors.Join(err, errors.New("ended private call activity not deleted"))
+		}
+	}
+	return s.clearAbsentGeneration(ctx, senderID, CategoryPrivateCall, BuiltActivity{
+		Input: PolicyInput{
+			SenderID: senderID, Category: CategoryPrivateCall,
+			PrivateCall: &PrivateCallPolicyInput{Context: PrivateCallContext{ConversationID: conversationID}},
+		},
+		SourceToken: callID,
+	}, participants)
 }
 
 func validateActivityServiceCall(

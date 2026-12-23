@@ -561,9 +561,13 @@ func endPrivateCall(
 	for _, user := range users {
 		ids = append(ids, user.ID)
 	}
+	caller := ""
+	if len(ids) > 0 {
+		caller = ids[0]
+	}
 	sub.HandleRoomEmpty(mustJSON(t, map[string]interface{}{
 		"channelId": conversation, "callId": callID.String(), "ringId": callID.String(),
-		"callerUserId": ids[0], "participantUserIds": ids,
+		"callerUserId": caller, "participantUserIds": ids,
 		"startedAt": time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano),
 		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
 	}))
@@ -707,6 +711,27 @@ func TestPrivateCallHangupWithNothingStoredDisconnectsNobody(t *testing.T) {
 	leavePrivateCall(t, ts, f.sub, leaver, callID, "clean")
 
 	assertNobodyShows(t, f, survivor, leaver)
+}
+
+// Without a participant list the replica cannot tell whose badges to clear, so
+// it falls back to reconnecting everyone.
+func TestPrivateCallEndWithoutParticipantsFailsClosed(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	f := newSuppressionRaceFixture(ts)
+	caller := ts.CreateTestUser(t, "rp_nolist_caller")
+	other := ts.CreateTestUser(t, "rp_nolist_other")
+	join := startRaceCall(t, ts, f.sub, caller, other)
+	join(caller, 0)
+	join(other, 1)
+	conversation := privateCallConversation(t, ts, caller)
+	callID := privateCallBadgeToken(t, ts, caller)
+	leavePrivateCall(t, ts, f.sub, caller, callID, "clean")
+	leavePrivateCall(t, ts, f.sub, other, callID, "clean")
+	require.Zero(t, f.replicaDisconnects)
+
+	endPrivateCall(t, f.sub, conversation, callID)
+
+	assert.Equal(t, 1, f.replicaDisconnects)
 }
 
 // Joining a second call leaves the first one. The person left behind shares
