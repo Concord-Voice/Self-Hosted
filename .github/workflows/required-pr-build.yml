@@ -6,7 +6,7 @@ name: Required PR build
 
 on:
   pull_request:
-    branches: [main]
+    branches: [__ruleset_only__]
 
 # Every job declares its own grants; the workflow default stays read-only.
 permissions:
@@ -36,7 +36,7 @@ jobs:
   protected-sonar:
     name: Protected Sonar analysis
     needs: [pr-ci]
-    if: ${{ false }}
+    if: ${{ needs.pr-ci.result == 'success' && github.event.pull_request.head.repo.full_name == github.repository && contains(needs.pr-ci.outputs.report-selection, '"sonar":true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
