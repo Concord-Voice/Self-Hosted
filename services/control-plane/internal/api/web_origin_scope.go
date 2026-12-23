@@ -17,8 +17,8 @@ import (
 // none of them is refused. Media signalling is Socket.IO on the media plane, so
 // it has no route here.
 //
-// A route that another service calls from inside an allowed group needs its own
-// false entry. Every group also needs a row in web_origin_scope_test.go.
+// A route inside an allowed group that no page calls, such as one for another
+// service or for the desktop app's main process, needs its own false entry. Every group also needs a row in web_origin_scope_test.go.
 var webRouteGroups = map[string]bool{
 	"/health":                     true,
 	"/api/v1/age":                 true,
@@ -50,8 +50,9 @@ var webRouteGroups = map[string]bool{
 	"/api/v1/voice/soft-presence": true,
 	"/api/v1/ws":                  true,
 
-	"/api/v1/billing/stripe":                       false, // payment webhook
-	"/api/v1/dm/conversations/:id/voice/authorize": false, // media plane
+	"/api/v1/auth/sso/:provider/sign-client-secret": false, // desktop app's main process
+	"/api/v1/billing/stripe":                        false, // payment webhook
+	"/api/v1/dm/conversations/:id/voice/authorize":  false, // media plane
 }
 
 // webOriginScope holds a browser page on a web client origin to webRouteGroups.

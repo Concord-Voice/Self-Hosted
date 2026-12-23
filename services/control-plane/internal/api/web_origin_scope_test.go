@@ -66,9 +66,10 @@ var webScopeRows = map[string]bool{
 	"/api/v1/internal":                   false, // service and CI routes
 	"/api/v1/updates":                    false, // desktop updater
 	"/api/v1/voice/enforcement-sessions": false, // media plane
-	// Service routes inside a group that the web client may call.
-	"/api/v1/billing/stripe":                       false, // payment webhook
-	"/api/v1/dm/conversations/:id/voice/authorize": false, // media plane
+	// Routes that no page calls, inside a group that the web client may call.
+	"/api/v1/auth/sso/:provider/sign-client-secret": false, // desktop app's main process
+	"/api/v1/billing/stripe":                        false, // payment webhook
+	"/api/v1/dm/conversations/:id/voice/authorize":  false, // media plane
 }
 
 // webScopeRow returns the longest row that covers a route template.
@@ -139,8 +140,12 @@ func TestNewRouter_WebOriginScopeCoversEveryRoute(t *testing.T) {
 	for row := range webScopeRows {
 		assert.True(t, used[row], "row %q covers no registered route: remove it, or enable its group in this fixture", row)
 	}
-	for group := range webRouteGroups {
-		assert.True(t, used[group], "webRouteGroups entry %q has no row in webScopeRows", group)
+	// The values too: AdminSameOrigin answers /admin first, so a wrong entry there
+	// changes no response above.
+	for group, allowed := range webRouteGroups {
+		row, found := webScopeRows[group]
+		assert.True(t, found, "webRouteGroups entry %q has no row in webScopeRows", group)
+		assert.Equal(t, row, allowed, "webRouteGroups entry %q disagrees with its row", group)
 	}
 }
 

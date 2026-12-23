@@ -12,7 +12,7 @@ paths:
 - Handler-struct pattern with dependency injection (`NewHandler(db, redis, log)`)
 - All handlers follow: `func (h *Handler) EndpointName(c *gin.Context)`
 - REST routes + WebSocket hub on port 8080
-- **A new route group needs a row in `webScopeRows`** (`internal/api/web_origin_scope_test.go`), and an entry in `webRouteGroups` (`web_origin_scope.go`) if the web client may call it. A route that no entry covers is refused to web client origins. A route that another service calls from inside an allowed group needs its own `false` entry, because the test cannot see that it is one. The scope judges `c.FullPath()`, never the request path: gin accepts an empty `:id`, so a path matcher can disagree with the router.
+- **A new route group needs a row in `webScopeRows`** (`internal/api/web_origin_scope_test.go`), and an entry in `webRouteGroups` (`web_origin_scope.go`) if the web client may call it. A route that no entry covers is refused to web client origins. A route inside an allowed group that no page calls, such as one for another service or for the desktop app's main process, needs its own `false` entry, because the test cannot see that it is one. The scope judges `c.FullPath()`, never the request path: gin accepts an empty `:id`, so a path matcher can disagree with the router.
 
 ## Client compatibility
 
