@@ -14,6 +14,11 @@
 -- delete that cascades from erasing the users row. 'suspended' is reserved
 -- and never written.
 --
+-- A second trigger, on account_key_bindings itself, admits only the status
+-- transitions the application performs, so a writer that may UPDATE status
+-- cannot walk a bound binding out of the bound set, change the key and walk
+-- it back.
+--
 -- Apply before the binary: sign-up writes the marker. The inline foreign key
 -- takes SHARE ROW EXCLUSIVE on users, then CREATE TRIGGER takes the same on
 -- public_keys, so users is locked first, under the 3 s timeout below.
@@ -167,6 +172,53 @@ BEGIN
     END LOOP;
 END
 $$;
+
+-- The transition guard. The runtime may UPDATE status (the submit, the
+-- receipt, the sweep and the account reset move it), so the trigger admits
+-- only the transitions of those flows (spec section 5):
+--   INSERT                        'unenrolled' only: the registration marker
+--   unenrolled -> pending         the submit
+--   pending    -> active          the receipt or the sweep: verified
+--   pending    -> blocked         a mismatch, a moved key or epoch, a conflict
+--   pending    -> unenrolled      the authority refused or rejected the submit
+--   pending, active, blocked
+--              -> superseded      the account reset
+-- An UPDATE that keeps the status passes (the receipt column, updated_at).
+-- Every other change raises, notably active or blocked -> unenrolled and any
+-- move out of superseded. Nothing reaches the reserved 'suspended'. The
+-- message is fixed and carries no row values.
+CREATE FUNCTION account_key_binding_transition()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+SET lock_timeout = '3s'
+AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.status = 'unenrolled' THEN
+            RETURN NEW;
+        END IF;
+    ELSIF NEW.status = OLD.status
+       OR (OLD.status, NEW.status) IN (
+              ('unenrolled', 'pending'),
+              ('pending', 'active'),
+              ('pending', 'blocked'),
+              ('pending', 'unenrolled'),
+              ('pending', 'superseded'),
+              ('active', 'superseded'),
+              ('blocked', 'superseded')) THEN
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'account_key_binding_transition' USING ERRCODE = 'restrict_violation';
+END
+$$;
+
+CREATE TRIGGER account_key_binding_transition
+    BEFORE INSERT OR UPDATE ON account_key_bindings
+    FOR EACH ROW EXECUTE FUNCTION account_key_binding_transition();
+
+-- ALWAYS, as for the fence below.
+ALTER TABLE account_key_bindings ENABLE ALWAYS TRIGGER account_key_binding_transition;
 
 -- The fence. It reads the binding of NEW.user_id, and on UPDATE or DELETE also
 -- of OLD.user_id, FOR SHARE, so it waits out a transaction that is moving the

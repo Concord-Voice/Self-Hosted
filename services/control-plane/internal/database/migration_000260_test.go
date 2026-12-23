@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -27,10 +28,11 @@ import (
 // row cascade with it.
 
 const (
-	m260UpPath       = "../../migrations/000260_account_key_bindings.up.sql"
-	m260DownPath     = "../../migrations/000260_account_key_bindings.down.sql"
-	m260FenceMessage = "account_key_binding_fence"
-	m260DownMessage  = "cannot drop account_key_bindings while a key binding is pending, active or blocked"
+	m260UpPath            = "../../migrations/000260_account_key_bindings.up.sql"
+	m260DownPath          = "../../migrations/000260_account_key_bindings.down.sql"
+	m260FenceMessage      = "account_key_binding_fence"
+	m260TransitionMessage = "account_key_binding_transition"
+	m260DownMessage       = "cannot drop account_key_bindings while a key binding is pending, active or blocked"
 )
 
 // m260BoundStatuses is the bound set (decision 21).
@@ -38,6 +40,33 @@ var m260BoundStatuses = []string{"pending", "active", "blocked"}
 
 // m260UnboundStatuses are the other statuses the table admits.
 var m260UnboundStatuses = []string{"unenrolled", "superseded", "suspended"}
+
+// m260Statuses is every status the table admits.
+var m260Statuses = []string{"unenrolled", "pending", "active", "blocked", "superseded", "suspended"}
+
+// m260Transitions is the transition guard's allowed set, one entry per change
+// the application makes (spec § 5), written out so no test takes its
+// expectation from the trigger it checks. An UPDATE that keeps the status
+// always passes.
+var m260Transitions = map[[2]string]bool{
+	{"unenrolled", "pending"}: true, // the submit
+	{"pending", "active"}:     true, // the receipt or the sweep: verified
+	{"pending", "blocked"}:    true, // a mismatch, a moved key or epoch, a conflict
+	{"pending", "unenrolled"}: true, // the authority refused or rejected the submit
+	{"pending", "superseded"}: true, // the account reset
+	{"active", "superseded"}:  true,
+	{"blocked", "superseded"}: true,
+}
+
+// m260Paths is how a fixture reaches a status through m260Transitions after
+// the unenrolled marker row. The reserved 'suspended' has no path.
+var m260Paths = map[string][]string{
+	"unenrolled": {},
+	"pending":    {"pending"},
+	"active":     {"pending", "active"},
+	"blocked":    {"pending", "blocked"},
+	"superseded": {"pending", "active", "superseded"},
+}
 
 // m260NamedChecks are the shape CHECKs the application code relies on.
 var m260NamedChecks = []string{
@@ -70,10 +99,70 @@ const m260InsertSQL = `INSERT INTO account_key_bindings
 	VALUES ($1, $2, CASE WHEN $3::boolean THEN NOW() END, $4, $5, $6, $7, $8, $9, $10, $11, $12,
 	        CASE WHEN $13::boolean THEN NOW() END)`
 
-func (r m260Row) insert(q migrationExecer, userID uuid.UUID) error {
+// m260UpdateSQL rewrites every column but the marker, which is immutable.
+const m260UpdateSQL = `UPDATE account_key_bindings
+	SET status = $2, realm_id = $3, request_id = $4, intent_digest = $5, root_digest = $6,
+	    ek_binding_digest = $7, key_version = $8, credential_epoch_digest = $9, receipt = $10,
+	    blocked_reason = $11, activated_at = CASE WHEN $12::boolean THEN NOW() END, updated_at = NOW()
+	WHERE user_id = $1`
+
+// rawInsert writes r with one INSERT, which the transition trigger refuses
+// for any status but 'unenrolled'.
+func (r m260Row) rawInsert(q migrationExecer, userID uuid.UUID) error {
 	_, err := q.Exec(m260InsertSQL, userID, r.status, r.registered, r.realmID, r.requestID,
 		r.intentDigest, r.rootDigest, r.ekDigest, r.keyVersion, r.epochDigest, r.receipt,
 		r.blockedReason, r.activated)
+	return err
+}
+
+// update rewrites userID's binding to r, keeping its marker.
+func (r m260Row) update(q migrationExecer, userID uuid.UUID) error {
+	_, err := q.Exec(m260UpdateSQL, userID, r.status, r.realmID, r.requestID, r.intentDigest,
+		r.rootDigest, r.ekDigest, r.keyVersion, r.epochDigest, r.receipt, r.blockedReason, r.activated)
+	return err
+}
+
+// insert writes r for userID the way the application reaches it: the
+// unenrolled marker row, then the transitions of m260Paths, the last of which
+// writes r. 'suspended' has no path, so inside a transaction it is forced
+// past the transition trigger (m260Force); on a pool it is an error.
+func (r m260Row) insert(q migrationExecer, userID uuid.UUID) error {
+	path, ok := m260Paths[r.status]
+	if !ok {
+		tx, isTx := q.(*sql.Tx)
+		if !isTx {
+			return fmt.Errorf("status %q has no transition path; force it inside a transaction", r.status)
+		}
+		return m260Force(tx, userID, r)
+	}
+	if len(path) == 0 {
+		return r.rawInsert(q, userID)
+	}
+	marker := m260Row{status: "unenrolled", receipt: "none", registered: r.registered}
+	if err := marker.rawInsert(q, userID); err != nil {
+		return err
+	}
+	for _, step := range path[:len(path)-1] {
+		if err := m260GoodRow(step).update(q, userID); err != nil {
+			return err
+		}
+	}
+	return r.update(q, userID)
+}
+
+// m260Force writes r with one INSERT past the transition trigger, inside tx,
+// which the caller rolls back. The shape checks need it, so that a bad row
+// meets its CHECK and not the trigger, and so does the reserved 'suspended',
+// which no transition reaches. The trigger is ENABLE ALWAYS again when the
+// call returns nil; on an error the caller's rollback restores it.
+func m260Force(tx *sql.Tx, userID uuid.UUID, r m260Row) error {
+	if _, err := tx.Exec(`ALTER TABLE account_key_bindings DISABLE TRIGGER account_key_binding_transition`); err != nil {
+		return err
+	}
+	if err := r.rawInsert(tx, userID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`ALTER TABLE account_key_bindings ENABLE ALWAYS TRIGGER account_key_binding_transition`)
 	return err
 }
 
@@ -128,15 +217,51 @@ func m260DeleteUserAtCleanup(t *testing.T, db *sql.DB, id uuid.UUID) {
 	})
 }
 
+// m260Func is one trigger function as the catalog holds it.
+type m260Func struct {
+	exists bool
+	secdef bool
+	config string
+}
+
 // m260Schema is what 000260 creates, as one transaction sees it.
 type m260Schema struct {
-	table     bool
-	function  bool
-	secdef    bool
-	config    string
-	trigger   string // tgenabled, "" when absent
-	indexDef  string // "" when absent
-	checkCons []string
+	table             bool
+	fence             m260Func
+	transition        m260Func
+	fenceTrigger      string // tgenabled, "" when absent
+	transitionTrigger string // tgenabled, "" when absent
+	indexDef          string // "" when absent
+	checkCons         []string
+}
+
+func m260InspectFunc(t *testing.T, tx *sql.Tx, name string) m260Func {
+	t.Helper()
+	var f m260Func
+	err := tx.QueryRow(`SELECT p.prosecdef, COALESCE(p.proconfig, '{}')::text
+		  FROM pg_proc p
+		 WHERE p.proname = $1
+		   AND p.pronamespace = current_schema()::regnamespace`, name).Scan(&f.secdef, &f.config)
+	if !errors.Is(err, sql.ErrNoRows) {
+		require.NoError(t, err)
+		f.exists = true
+	}
+	return f
+}
+
+// m260InspectTrigger returns the trigger's tgenabled, or "" when the trigger
+// or its table is absent.
+func m260InspectTrigger(t *testing.T, tx *sql.Tx, table, name string) string {
+	t.Helper()
+	var enabled string
+	err := tx.QueryRow(`SELECT tg.tgenabled::text
+		  FROM pg_trigger tg
+		 WHERE tg.tgrelid = to_regclass(format('%I.%I', current_schema(), $1::text)) AND tg.tgname = $2`,
+		table, name).Scan(&enabled)
+	if !errors.Is(err, sql.ErrNoRows) {
+		require.NoError(t, err)
+	}
+	return enabled
 }
 
 func m260Inspect(t *testing.T, tx *sql.Tx) m260Schema {
@@ -144,24 +269,12 @@ func m260Inspect(t *testing.T, tx *sql.Tx) m260Schema {
 	var s m260Schema
 	require.NoError(t, tx.QueryRow(
 		`SELECT to_regclass(format('%I.account_key_bindings', current_schema())) IS NOT NULL`).Scan(&s.table))
+	s.fence = m260InspectFunc(t, tx, "account_key_binding_fence")
+	s.transition = m260InspectFunc(t, tx, "account_key_binding_transition")
+	s.fenceTrigger = m260InspectTrigger(t, tx, "public_keys", "account_key_binding_fence")
+	s.transitionTrigger = m260InspectTrigger(t, tx, "account_key_bindings", "account_key_binding_transition")
 
-	err := tx.QueryRow(`SELECT p.prosecdef, COALESCE(p.proconfig, '{}')::text
-		  FROM pg_proc p
-		 WHERE p.proname = 'account_key_binding_fence'
-		   AND p.pronamespace = current_schema()::regnamespace`).Scan(&s.secdef, &s.config)
-	if !errors.Is(err, sql.ErrNoRows) {
-		require.NoError(t, err)
-		s.function = true
-	}
-
-	err = tx.QueryRow(`SELECT tg.tgenabled::text
-		  FROM pg_trigger tg
-		 WHERE tg.tgrelid = 'public_keys'::regclass AND tg.tgname = 'account_key_binding_fence'`).Scan(&s.trigger)
-	if !errors.Is(err, sql.ErrNoRows) {
-		require.NoError(t, err)
-	}
-
-	err = tx.QueryRow(`SELECT indexdef FROM pg_indexes
+	err := tx.QueryRow(`SELECT indexdef FROM pg_indexes
 		 WHERE schemaname = current_schema() AND indexname = 'idx_account_key_bindings_unverified'`).Scan(&s.indexDef)
 	if !errors.Is(err, sql.ErrNoRows) {
 		require.NoError(t, err)
@@ -186,11 +299,14 @@ func m260RequireApplied(t *testing.T, tx *sql.Tx, when string) {
 	t.Helper()
 	s := m260Inspect(t, tx)
 	assert.True(t, s.table, "table after %s", when)
-	assert.True(t, s.function, "function after %s", when)
-	assert.False(t, s.secdef, "the fence runs as the caller, not SECURITY DEFINER")
-	assert.Contains(t, s.config, "search_path=pg_catalog, public, pg_temp", when)
-	assert.Contains(t, s.config, "lock_timeout=3s", when)
-	assert.Equal(t, "A", s.trigger, "the fence must be ENABLE ALWAYS after %s", when)
+	for name, f := range map[string]m260Func{"fence": s.fence, "transition": s.transition} {
+		assert.True(t, f.exists, "%s function after %s", name, when)
+		assert.False(t, f.secdef, "the %s runs as the caller, not SECURITY DEFINER", name)
+		assert.Contains(t, f.config, "search_path=pg_catalog, public, pg_temp", "%s after %s", name, when)
+		assert.Contains(t, f.config, "lock_timeout=3s", "%s after %s", name, when)
+	}
+	assert.Equal(t, "A", s.fenceTrigger, "the fence must be ENABLE ALWAYS after %s", when)
+	assert.Equal(t, "A", s.transitionTrigger, "the transition guard must be ENABLE ALWAYS after %s", when)
 	assert.Contains(t, s.indexDef, "(updated_at) WHERE ((status = 'pending'::text) AND (receipt = 'unverified'::text))", when)
 	for _, name := range m260NamedChecks {
 		assert.Contains(t, s.checkCons, name, when)
@@ -201,8 +317,10 @@ func m260RequireDropped(t *testing.T, tx *sql.Tx, when string) {
 	t.Helper()
 	s := m260Inspect(t, tx)
 	assert.False(t, s.table, "table after %s", when)
-	assert.False(t, s.function, "function after %s", when)
-	assert.Empty(t, s.trigger, "trigger after %s", when)
+	assert.False(t, s.fence.exists, "fence function after %s", when)
+	assert.False(t, s.transition.exists, "transition function after %s", when)
+	assert.Empty(t, s.fenceTrigger, "fence trigger after %s", when)
+	assert.Empty(t, s.transitionTrigger, "transition trigger after %s", when)
 	assert.Empty(t, s.indexDef, "index after %s", when)
 	assert.Empty(t, s.checkCons, "checks after %s", when)
 }
@@ -351,12 +469,13 @@ func TestMigration000260ShapeChecks(t *testing.T) {
 	add("ek binding digest of 32 bytes", "account_key_bindings_ek_binding_digest_check",
 		func(r *m260Row) { r.ekDigest = bytes.Repeat([]byte{0x03}, 32) }, "pending")
 
+	// A bad row is forced past the transition trigger, so it meets its CHECK.
 	for _, tc := range bad {
 		t.Run("refuses "+tc.name, func(t *testing.T) {
 			tx, err := db.Begin()
 			require.NoError(t, err)
 			defer migrationRollback(t, tx)
-			err = tc.row.insert(tx, m260SeedUser(t, tx))
+			err = m260Force(tx, m260SeedUser(t, tx), tc.row)
 			migrationRequirePQError(t, err, "23514", tc.constraint)
 		})
 	}
@@ -724,5 +843,182 @@ func TestFenceCannotBeDisabledByTheRuntimeRole(t *testing.T) {
 	var enabled string
 	require.NoError(t, owner.QueryRow(`SELECT tgenabled::text FROM pg_trigger
 		 WHERE tgrelid = 'public_keys'::regclass AND tgname = 'account_key_binding_fence'`).Scan(&enabled))
+	assert.Equal(t, "A", enabled)
+}
+
+// m260RequireTransition asserts err is the transition guard's refusal, whose
+// message is fixed and carries nothing of the row.
+func m260RequireTransition(t *testing.T, err error) {
+	t.Helper()
+	migrationRequirePQError(t, err, "23001", "")
+	var pqErr *pq.Error
+	require.ErrorAs(t, err, &pqErr)
+	assert.Equal(t, m260TransitionMessage, pqErr.Message)
+	assert.Empty(t, pqErr.Detail)
+	assert.Empty(t, pqErr.Hint)
+}
+
+// Every pair of distinct statuses: the transition guard admits exactly
+// m260Transitions. Each case walks a fixture to from (forcing 'suspended') and
+// writes a well-formed row in to, so only the trigger can refuse it.
+func TestBindingTransitions(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+
+	allowed := 0
+	for _, from := range m260Statuses {
+		for _, to := range m260Statuses {
+			if from == to {
+				continue
+			}
+			want := m260Transitions[[2]string{from, to}]
+			if want {
+				allowed++
+			}
+			t.Run(from+" to "+to, func(t *testing.T) {
+				tx, err := db.Begin()
+				require.NoError(t, err)
+				defer migrationRollback(t, tx)
+				userID := m260SeedUser(t, tx)
+				require.NoError(t, m260GoodRow(from).insert(tx, userID))
+
+				err = m260GoodRow(to).update(tx, userID)
+				if !want {
+					m260RequireTransition(t, err)
+					return
+				}
+				require.NoError(t, err)
+				var status string
+				require.NoError(t, tx.QueryRow(`SELECT status FROM account_key_bindings WHERE user_id = $1`, userID).Scan(&status))
+				assert.Equal(t, to, status)
+			})
+		}
+	}
+	assert.Equal(t, len(m260Transitions), allowed, "every allowed transition is exercised")
+}
+
+// An UPDATE that keeps the status passes in every status: the receipt and the
+// sweep rewrite the receipt column and updated_at of a pending binding.
+func TestBindingTransitionKeepsTheStatus(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+	for _, status := range m260Statuses {
+		t.Run(status, func(t *testing.T) {
+			tx, err := db.Begin()
+			require.NoError(t, err)
+			defer migrationRollback(t, tx)
+			userID := m260SeedUser(t, tx)
+			require.NoError(t, m260GoodRow(status).insert(tx, userID))
+			_, err = tx.Exec(`UPDATE account_key_bindings SET status = status, updated_at = NOW() WHERE user_id = $1`, userID)
+			require.NoError(t, err)
+			require.NoError(t, m260GoodRow(status).update(tx, userID), "a rewrite of the other columns")
+		})
+	}
+	for _, receipt := range []string{"unverified", "superseded", "none"} {
+		t.Run("pending with receipt "+receipt, func(t *testing.T) {
+			tx, err := db.Begin()
+			require.NoError(t, err)
+			defer migrationRollback(t, tx)
+			userID := m260SeedUser(t, tx)
+			require.NoError(t, m260GoodRow("pending").insert(tx, userID))
+			_, err = tx.Exec(`UPDATE account_key_bindings SET receipt = $2, updated_at = NOW() WHERE user_id = $1`, userID, receipt)
+			require.NoError(t, err)
+		})
+	}
+}
+
+// INSERT admits only 'unenrolled', the registration marker. A well-formed row
+// in any other status is refused by the trigger, not by a CHECK.
+func TestBindingInsertAdmitsOnlyUnenrolled(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+	rows := map[string]m260Row{}
+	for _, status := range m260Statuses {
+		rows[status] = m260GoodRow(status)
+	}
+	noMarker := m260GoodRow("unenrolled")
+	noMarker.registered = false
+	rows["unenrolled without a marker"] = noMarker
+	for name, row := range rows {
+		t.Run(name, func(t *testing.T) {
+			tx, err := db.Begin()
+			require.NoError(t, err)
+			defer migrationRollback(t, tx)
+			err = row.rawInsert(tx, m260SeedUser(t, tx))
+			if row.status == "unenrolled" {
+				require.NoError(t, err)
+				return
+			}
+			m260RequireTransition(t, err)
+		})
+	}
+}
+
+// The runtime role may UPDATE status, so only the trigger keeps it from
+// walking a bound binding out of the bound set to change the key. It may also
+// INSERT a status, and no shape CHECK refuses a bare 'superseded' or
+// 'suspended' row, so only the trigger refuses those.
+func TestBindingTransitionHoldsForTheRuntimeRole(t *testing.T) {
+	runtime, cleanup := testhelpers.SetupTestDB(t)
+	defer cleanup()
+	owner := testdb.AdminDB(t)
+
+	for _, status := range []string{"active", "blocked"} {
+		t.Run(status+" to unenrolled", func(t *testing.T) {
+			userID, key := m260SeedKey(t, owner)
+			m260DeleteUserAtCleanup(t, owner, userID)
+			require.NoError(t, m260GoodRow(status).insert(owner, userID))
+
+			m260RequireTransition(t, m260GoodRow("unenrolled").update(runtime, userID))
+			_, err := runtime.Exec(`UPDATE public_keys SET public_key = $2 WHERE user_id = $1`,
+				userID, []byte("m260-walked-key"))
+			m260RequireFence(t, err, key)
+		})
+	}
+	t.Run("control: pending to unenrolled", func(t *testing.T) {
+		userID := m260SeedUser(t, owner)
+		m260DeleteUserAtCleanup(t, owner, userID)
+		require.NoError(t, m260GoodRow("pending").insert(owner, userID))
+		require.NoError(t, m260GoodRow("unenrolled").update(runtime, userID))
+	})
+	for _, status := range []string{"superseded", "suspended"} {
+		t.Run("insert "+status, func(t *testing.T) {
+			userID := m260SeedUser(t, owner)
+			m260DeleteUserAtCleanup(t, owner, userID)
+			_, err := runtime.Exec(`INSERT INTO account_key_bindings (user_id, status, registered_at) VALUES ($1, $2, NOW())`,
+				userID, status)
+			m260RequireTransition(t, err)
+		})
+	}
+}
+
+func TestBindingTransitionHoldsUnderReplica(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+	for _, status := range []string{"active", "blocked"} {
+		t.Run(status, func(t *testing.T) {
+			tx, err := db.Begin()
+			require.NoError(t, err)
+			defer migrationRollback(t, tx)
+			userID := m260SeedUser(t, tx)
+			require.NoError(t, m260GoodRow(status).insert(tx, userID))
+			_, err = tx.Exec(`SET LOCAL session_replication_role = replica`)
+			require.NoError(t, err)
+			m260RequireTransition(t, m260GoodRow("unenrolled").update(tx, userID))
+		})
+	}
+}
+
+func TestBindingTransitionCannotBeDisabledByTheRuntimeRole(t *testing.T) {
+	runtime, cleanup := testhelpers.SetupTestDB(t)
+	defer cleanup()
+	owner := testdb.AdminDB(t)
+
+	_, err := runtime.Exec(`ALTER TABLE account_key_bindings DISABLE TRIGGER account_key_binding_transition`)
+	migrationRequirePQError(t, err, "42501", "")
+
+	var enabled string
+	require.NoError(t, owner.QueryRow(`SELECT tgenabled::text FROM pg_trigger
+		 WHERE tgrelid = 'account_key_bindings'::regclass AND tgname = 'account_key_binding_transition'`).Scan(&enabled))
 	assert.Equal(t, "A", enabled)
 }

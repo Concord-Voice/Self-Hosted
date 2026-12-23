@@ -40,31 +40,65 @@ func ksSetup(t *testing.T) (runtime, owner *sql.DB) {
 	return runtime, testdb.AdminDB(t)
 }
 
-// ksInsertBinding writes a well-formed binding in status for userID.
+// ksInsertBinding writes a well-formed binding in status for userID. The
+// binding's transition trigger admits only an unenrolled INSERT, so the
+// fixture writes the marker and walks the transitions the application makes:
+// unenrolled to pending, then pending to the status. Nothing reaches the
+// reserved suspended, so that row is forced past the trigger in one
+// transaction that puts the trigger back before it commits.
 func ksInsertBinding(t *testing.T, db *sql.DB, userID uuid.UUID, status keystatus.Status) ksBinding {
 	t.Helper()
+	if status == keystatus.Suspended {
+		ksForceSuspended(t, db, userID)
+		return ksBinding{}
+	}
+	_, err := db.Exec(`INSERT INTO account_key_bindings (user_id, status, registered_at)
+		VALUES ($1, 'unenrolled', NOW())`, userID)
+	require.NoError(t, err)
 	if status == keystatus.Unenrolled {
-		_, err := db.Exec(`INSERT INTO account_key_bindings (user_id, status, registered_at)
-			VALUES ($1, 'unenrolled', NOW())`, userID)
-		require.NoError(t, err)
 		return ksBinding{}
 	}
 	b := ksBinding{realmID: uuid.New(), requestID: uuid.New()}
-	receipt, reason, activated := "none", sql.NullString{}, false
+	digest := bytes.Repeat([]byte{0x2a}, 48)
+	_, err = db.Exec(`UPDATE account_key_bindings
+		SET status = 'pending', realm_id = $2, request_id = $3, intent_digest = $4, root_digest = $4,
+		    ek_binding_digest = $4, key_version = 1, credential_epoch_digest = $5, updated_at = NOW()
+		WHERE user_id = $1`, userID, b.realmID, b.requestID, digest, []byte{})
+	require.NoError(t, err)
+	if status == keystatus.Pending {
+		return b
+	}
+	receipt, reason, activated := "verified", sql.NullString{}, false
 	switch status {
 	case keystatus.Active, keystatus.Superseded:
-		receipt, activated = "verified", true
+		activated = true
 	case keystatus.Blocked:
-		receipt, reason = "verified", sql.NullString{String: "credential_moved", Valid: true}
+		reason = sql.NullString{String: "credential_moved", Valid: true}
 	}
-	digest := bytes.Repeat([]byte{0x2a}, 48)
-	_, err := db.Exec(`INSERT INTO account_key_bindings
-		(user_id, status, registered_at, realm_id, request_id, intent_digest, root_digest,
-		 ek_binding_digest, key_version, credential_epoch_digest, receipt, blocked_reason, activated_at)
-		VALUES ($1, $2, NOW(), $3, $4, $5, $5, $5, 1, $6, $7, $8, CASE WHEN $9::boolean THEN NOW() END)`,
-		userID, string(status), b.realmID, b.requestID, digest, []byte{}, receipt, reason, activated)
+	_, err = db.Exec(`UPDATE account_key_bindings
+		SET status = $2, receipt = $3, blocked_reason = $4,
+		    activated_at = CASE WHEN $5::boolean THEN NOW() END, updated_at = NOW()
+		WHERE user_id = $1`, userID, string(status), receipt, reason, activated)
 	require.NoError(t, err)
 	return b
+}
+
+// ksForceSuspended writes a suspended binding past the transition trigger. The
+// trigger is disabled, the row written and the trigger enabled ALWAYS again in
+// one transaction, so a failure leaves the trigger as it was.
+func ksForceSuspended(t *testing.T, db *sql.DB, userID uuid.UUID) {
+	t.Helper()
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	defer ksRollback(t, tx)
+	_, err = tx.Exec(`ALTER TABLE account_key_bindings DISABLE TRIGGER account_key_binding_transition`)
+	require.NoError(t, err)
+	_, err = tx.Exec(`INSERT INTO account_key_bindings (user_id, status, registered_at)
+		VALUES ($1, 'suspended', NOW())`, userID)
+	require.NoError(t, err)
+	_, err = tx.Exec(`ALTER TABLE account_key_bindings ENABLE ALWAYS TRIGGER account_key_binding_transition`)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
 }
 
 // ksRequireLocked asserts another transaction cannot take userID's binding

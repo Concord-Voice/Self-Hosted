@@ -34,10 +34,14 @@ BEGIN
                 'cannot drop account_key_bindings while a key binding is pending, active or blocked'
                 USING ERRCODE = 'restrict_violation';
         END IF;
+
+        EXECUTE format('DROP TRIGGER IF EXISTS account_key_binding_transition ON %I.account_key_bindings',
+                       migration_schema);
     END IF;
 
     EXECUTE format('DROP TRIGGER IF EXISTS account_key_binding_fence ON %I.public_keys', migration_schema);
     EXECUTE format('DROP FUNCTION IF EXISTS %I.account_key_binding_fence()', migration_schema);
+    EXECUTE format('DROP FUNCTION IF EXISTS %I.account_key_binding_transition()', migration_schema);
     EXECUTE format('DROP TABLE IF EXISTS %I.account_key_bindings', migration_schema);
 END
 $$;
