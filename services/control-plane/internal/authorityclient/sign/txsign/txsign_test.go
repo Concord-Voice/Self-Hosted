@@ -209,11 +209,19 @@ func deviceReq(t *testing.T, c *client, account, op string) Request {
 		DeviceSubmit: &ac.DeviceSubmit{DeviceIntent: di}}
 }
 
+// enabledOps are the ops with a real precondition. Every other op is refused
+// before the transaction is touched (the tests pass a nil tx).
+var enabledOps = []string{ac.OpEnrollNew}
+
 func TestEveryRealOpIsNotEnabled(t *testing.T) {
 	c := newClient(t).open(t)
 	key := useKey(t)
+	for _, op := range enabledOps {
+		assert.Contains(t, preconditions, op, "%s is enabled", op)
+	}
+	assert.Len(t, preconditions, len(enabledOps), "only the listed ops are enabled")
 	for _, op := range publishedOps {
-		if op == ac.OpRecover {
+		if op == ac.OpRecover || slices.Contains(enabledOps, op) {
 			continue
 		}
 		t.Run("intent "+op, func(t *testing.T) {
@@ -222,7 +230,7 @@ func TestEveryRealOpIsNotEnabled(t *testing.T) {
 		})
 	}
 	for _, op := range deviceOps {
-		if op == ac.OpRecover {
+		if op == ac.OpRecover || slices.Contains(enabledOps, op) {
 			continue
 		}
 		t.Run("device-intent "+op, func(t *testing.T) {
