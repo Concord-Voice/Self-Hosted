@@ -6,6 +6,10 @@ WORKDIR /app
 # stubs/ must precede npm ci — package.json overrides node-domexception → ./stubs/node-domexception
 COPY package*.json ./
 COPY stubs ./stubs
+# Compile the worker from the source in the locked npm package. mediasoup's
+# installer would otherwise first try a prebuilt binary that no lockfile hash
+# covers. The build tools it fetches with pip are not locked either.
+ENV MEDIASOUP_SKIP_WORKER_PREBUILT_DOWNLOAD=true
 RUN npm ci
 
 # Copy source code
@@ -17,10 +21,12 @@ RUN npm run build
 # Drop dev deps after build, then verify the `file:` override symlink survived prune.
 # Defense against future npm versions changing prune semantics in a way that
 # would silently break the node-domexception override (per #1083 → #1097).
+# worker/prebuild exists only if mediasoup's installer tried its download.
 RUN npm prune --omit=dev \
  && test -L node_modules/node-domexception \
  && test -d node_modules/node-domexception/ \
- && npm ls node-domexception
+ && npm ls node-domexception \
+ && test ! -e node_modules/mediasoup/worker/prebuild
 
 # Production stage — NO compilation toolchain.
 # mediasoup-worker (native ELF) was compiled in the builder stage above.

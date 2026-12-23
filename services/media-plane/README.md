@@ -79,10 +79,10 @@ Run `ls src/lib/` for the current set. The modules group as follows.
 
 ### Setup
 
-1. **Install dependencies**
+1. **Install dependencies** (compiles the mediasoup worker from source)
 
    ```bash
-   npm install
+   MEDIASOUP_SKIP_WORKER_PREBUILT_DOWNLOAD=true npm install
    ```
 
 2. **Set up environment variables**

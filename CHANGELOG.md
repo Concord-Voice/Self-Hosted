@@ -30,6 +30,12 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+This release simplifies how the media plane gets its voice and video worker.
+
+### Changed
+
+- **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
+
 ### Fixed
 
 - **Presence:** A user who goes offline or invisible while a call or voice channel is reconnecting no longer disconnects every connected app on that server instance. Only the people who could see that user's activity are updated, including anyone who has since lost access to it. Someone who never saw it is no longer told or disconnected when it ends.
