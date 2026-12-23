@@ -147,9 +147,9 @@
       "ecosystem": "pip",
       "workspace": ".github/semgrep",
       "package": "opentelemetry-*",
-      "pinned": "1.45.2",
+      "pinned": "1.45.3",
       "available": "1.46.1",
-      "reason": "semgrep 1.189.0 declares opentelemetry-api, -sdk and -exporter-otlp-proto-http ~=1.45.2 and the instrumentation packages ~=0.66b2, and the lock does not override them. sdk 1.45.2 and the 0.x packages pin 0.66b2 siblings exactly, so the 0.67b1 releases that go with 1.46.1 are held too. The ignore covers only major and minor version updates, so patches inside the range and security updates still arrive. Re-check when SEMGREP_VERSION moves: drop or widen the rule if the new semgrep accepts 1.46.1.",
+      "reason": "semgrep 1.189.0 declares opentelemetry-api, -sdk and -exporter-otlp-proto-http ~=1.45.2 and the instrumentation packages ~=0.66b2, and the lock does not override them. Each sdk release and its 0.x packages pin their matching 0.x siblings exactly, so the 0.67b1 releases that go with 1.46.1 are held too. The ignore covers only major and minor version updates, so patches inside the range and security updates still arrive. Re-check when SEMGREP_VERSION moves: drop or widen the rule if the new semgrep accepts 1.46.1.",
       "authority": "#782",
       "recorded": "2026-12-22",
       "review_by": "2027-05-31"

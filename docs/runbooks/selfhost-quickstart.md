@@ -113,6 +113,11 @@ The migration-bearing update from v0.3.0 and its paired backup and restore are u
 
 The update that adds the split database roles (migrations 000229-000230) needs one root step. Before it, keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After you install the new release, `up` refuses and prints `sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets`. That command copies `.env` byte for byte to `.env.pre-db-roles`, moves the current owner password into the secret files, writes the fixed value `owner-password-in-secret-file` in its place and adds a new `POSTGRES_APP_PASSWORD`. The database owner password does not change. Then run `up` again. Keep `.env.pre-db-roles` (mode 0600) while you might roll back or restore a backup taken before the update, and delete it after that. On the updated release, run restore as root: `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`. Restore reads the owner password from the secret file itself. A restore that does not run as root changes nothing and prints that line. Restore accepts only a backup taken by the same release; to restore a backup taken before the update, roll back first. For the checks and the rollback steps, see [Migrations 000229-000230](selfhost-backup-restore.md#migrations-000229-000230-database-roles).
 
+For v0.6.0, check two things first:
+
+- `UPLOAD_MAX_SIZE` is now enforced as written, as the largest file each user can send: whole bytes, from `1048576` (1 MiB) to `4294967296` (4 GiB). The control plane refuses to start on any other value. Leave it unset for the 1 GiB default. Update `docker-compose.yml` together with the images, because the old file always passes `26214400`, which would now limit files to 25 MiB.
+- Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys. Ask people who use it to update.
+
 ### Trusted proxy gateway provenance
 
 For a verified release carrying this source contract, the installer owns the

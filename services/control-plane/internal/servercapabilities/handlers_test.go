@@ -2,6 +2,7 @@ package servercapabilities_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -112,6 +113,35 @@ func TestGetCapabilities_PartialOAuth_GoogleOnly(t *testing.T) {
 	var resp servercapabilities.Response
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, []string{"google"}, resp.Auth.OAuthProviders)
+}
+
+func TestGetCapabilities_CustomizedSettings(t *testing.T) {
+	const gib = int64(1) << 30
+	limit := func(value int64) string {
+		return fmt.Sprintf(`[{"setting":"attachmentMaxBytes","value":%d,"default":%d}]`, value, gib)
+	}
+	for name, tc := range map[string]struct {
+		cfg  config.Config
+		want string // empty: the key is omitted
+	}{
+		"unset":          {config.Config{InstanceType: "self-hosted"}, ""},
+		"set to default": {config.Config{InstanceType: "self-hosted", UploadMaxSize: gib}, ""},
+		"lowered":        {config.Config{InstanceType: "self-hosted", UploadMaxSize: 50 << 20}, limit(50 << 20)},
+		"raised":         {config.Config{InstanceType: "self-hosted", UploadMaxSize: 2 * gib}, limit(2 * gib)},
+		"hosted":         {config.Config{InstanceType: "saas", UploadMaxSize: 50 << 20}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, c := newTestContext()
+			servercapabilities.NewHandler(&tc.cfg).GetCapabilities(c)
+			var raw map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &raw))
+			got, present := raw["customizedSettings"]
+			require.Equal(t, tc.want != "", present)
+			if present {
+				assert.JSONEq(t, tc.want, string(got))
+			}
+		})
+	}
 }
 
 func TestGetCapabilities_EmptyArraysMarshalNotNull(t *testing.T) {

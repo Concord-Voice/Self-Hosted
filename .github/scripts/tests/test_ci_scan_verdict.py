@@ -568,6 +568,20 @@ class ScanVerdictTests(unittest.TestCase):
         self.assertEqual({report["category"]: "osv-id"},
                          MODULE._report_ids(reports, selected, RUN_ID, ATTEMPT))
 
+    def test_reports_must_name_the_upload_their_scanner_job_returned(self):
+        reported = {"semgrep-custom": "custom-id", "govulncheck": "go-id"}
+        # An unselected category is empty, or absent when its job never ran.
+        for produced in (reported, {**reported, "eslint": "", "semgrep-community": ""}):
+            MODULE._confirm_upload_ids(reported, {"sarif_ids": produced})
+        MODULE._confirm_upload_ids({}, {})
+        for jobs in ({}, {"sarif_ids": None}, {"sarif_ids": ["custom-id", "go-id"]},
+                     {"sarif_ids": {"semgrep-custom": "custom-id"}},
+                     {"sarif_ids": {**reported, "govulncheck": ""}},
+                     {"sarif_ids": {**reported, "govulncheck": "other-id"}},
+                     {"sarif_ids": {"semgrep-custom": "go-id", "govulncheck": "custom-id"}}):
+            with self.subTest(jobs=jobs), self.assertRaisesRegex(MODULE.Unknown, "upload ID"):
+                MODULE._confirm_upload_ids(reported, jobs)
+
     def test_standalone_osv_run_without_protected_report_cannot_satisfy_selection(self):
         selected = selection({"osv": True})
         evidence = evidence_for([analysis("osv-scanner", ".github/workflows/osv-scanner.yml:osv-scan",
@@ -1737,7 +1751,8 @@ class StandaloneScanCollectionTests(unittest.TestCase):
                 analysis_created="2026-10-08T12:00:40Z",
                 run_status="in_progress", run_updated="2026-10-08T12:02:00Z",
                 osv_pin=POLICY, osv_reference_sha=None, same_repo=False,
-                child=None, proof=True, child_run_id="777"):
+                child=None, proof=True, child_run_id="777",
+                osv_upload_id="osv-sarif-19"):
         head_repo = "Concord-Voice/Self-Hosted" if same_repo else "contributor/repo"
         pr = {"number": 3691, "created_at": "2026-10-08T11:30:00Z",
               "head": {"sha": HEAD, "repo": {"full_name": head_repo}},
@@ -1833,9 +1848,14 @@ class StandaloneScanCollectionTests(unittest.TestCase):
                     patch.object(MODULE, "_protected_osv_pin", return_value=osv_pin), \
                     patch.object(MODULE, "_local_reports", return_value=reports):
                 current_pr, evidence = MODULE._collect(api, selection_data,
-                    {"build": "success", selected_key: "success", "sonar_child_run_id": child_run_id},
+                    {"build": "success", selected_key: "success", "sonar_child_run_id": child_run_id,
+                     "sarif_ids": {self.OSV_CATEGORY: osv_upload_id}},
                     3691, int(RUN_ID))
             return selection_data, current_pr, evidence, api.paths
+
+    def test_collection_refuses_a_report_that_names_another_upload(self):
+        with self.assertRaisesRegex(MODULE.Unknown, "upload ID"):
+            self.collect(selected_key="osv", osv_upload_id="osv-sarif-20")
 
     def test_independent_osv_pin_must_match_the_protected_wrapper(self):
         promoted = "e" * 40

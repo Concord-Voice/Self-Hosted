@@ -519,7 +519,7 @@ paths:
                 type: string
                 format: uuid
         '401':
-          description: Invalid credentials
+          description: Invalid credentials. MFA turned on while the sign-in was in progress gets the same answer; sign in again to get the challenge.
           content:
             application/json:
               schema:
@@ -537,7 +537,7 @@ paths:
         '429':
           $ref: '#/components/responses/RateLimited'
         '503':
-          description: Two-factor verification is required but no method can answer it right now — a security key is the only login method and its ceremony could not begin. Retry. A challenge offers `webauthn` only together with `webauthn_options`.
+          description: Two-factor verification is required but no method can answer it right now — a security key is the only login method and its ceremony could not begin. Retry. A challenge offers `webauthn` only together with `webauthn_options`. Also returned when the account's MFA state could not be read again before the session was issued.
           content:
             application/json:
               schema:
@@ -1659,7 +1659,7 @@ paths:
           description: 'Either an MFA challenge instead of a rotation, or a disabled account (error_code: account_disabled,
             when the account is disabled after the token lookup or during grace-period recovery). The challenge''s error is
             suspicious_session_mfa (a same-IP refresh from a different machine) or mfa_upgrade_required (a session that predates
-            MFA enrolment); answer it at /auth/mfa/verify.'
+            MFA enrolment, including one refreshed while MFA is being turned on); answer it at /auth/mfa/verify.'
           content:
             application/json:
               schema:
@@ -2491,6 +2491,8 @@ paths:
         '403':
           description: Self-hosted deployments reject requests reaching the SSO group (`sso_disabled_self_hosted`),
             Apple reports the email as unverified (`oauth_email_unverified`), cross-site request, or invalid Origin.
+            Also a disabled account (`account_disabled`), or MFA turned on while the sign-in was in progress
+            (`mfa_required`; sign in again to get the challenge).
           content:
             application/json:
               schema:
@@ -5632,6 +5634,35 @@ paths:
                     type: string
                     description: Bumped when the server policy set changes.
                     example: '2026-10-01'
+                  customizedSettings:
+                    type: array
+                    description: >-
+                      User-visible settings that this self-hosted operator changed
+                      from their defaults. Omitted when there are none, and always
+                      on a hosted instance. Clients apply the settings they know,
+                      tell people about them, and ignore names they do not know.
+                    items:
+                      type: object
+                      required:
+                      - setting
+                      - value
+                      - default
+                      properties:
+                        setting:
+                          type: string
+                          description: >-
+                            attachmentMaxBytes is the per-file attachment limit in
+                            plaintext bytes (UPLOAD_MAX_SIZE). It replaces the plan
+                            limits for every user, in channels and direct messages.
+                          example: attachmentMaxBytes
+                        value:
+                          type: integer
+                          format: int64
+                          example: 52428800
+                        default:
+                          type: integer
+                          format: int64
+                          example: 1073741824
         '429':
           $ref: '#/components/responses/RateLimited'
   /dm/conversations:
@@ -11091,7 +11122,7 @@ paths:
 
         channel_id or conversation_id is required; channel uploads require the ATTACH_FILES permission.
 
-        Max upload size is server-configured (UPLOAD_MAX_SIZE, default 25 MB).
+        The size cap is the plan limit, or a lower self-hosted UPLOAD_MAX_SIZE.
 
         Rate limit: 30 requests per minute.
 
@@ -11200,7 +11231,7 @@ paths:
 
         Rate limit: 10 per minute, FAIL-CLOSED — this is where the per-user byte budget
 
-        (1 GiB per 10 minutes) and the concurrent-session cap (3) are reserved, and a budget that
+        (4 GiB per 10 minutes, or four files of a larger self-hosted UPLOAD_MAX_SIZE) and the concurrent-session cap (3) are reserved, and a budget that
 
         cannot be read cannot be enforced.
 
@@ -11263,8 +11294,8 @@ paths:
                   format: int64
                   description: >-
                     Total ciphertext length the client will upload. Checked against chunk_size and
-                    total_chunks, and against the user''s entitlement ceiling, BEFORE any storage is
-                    allocated.
+                    total_chunks, and against the user''s entitlement ceiling (or the limit a self-hosted
+                    operator set), BEFORE any storage is allocated.
       responses:
         '201':
           description: Session opened
@@ -11534,7 +11565,7 @@ paths:
       summary: Upload a profile banner image
       operationId: mediaUploadBanner
       description: 'Tier 1 authenticated upload. Image is resized to fit 1500x500 and re-encoded; max
-        raw upload 5 MiB for free users or 8 MiB for Supersonic users.
+        raw upload 5 MiB for free users or 10 MiB for Supersonic users.
 
         Rate limit: 5 requests per minute.
 
@@ -13460,6 +13491,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: The account has no authenticator app or security key left. Email and SMS only join one of those, so enable one first; no method was turned on. Also returned while another submit of the code is still running; retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           description: MFA settings or a pending code could not be read, or activation could not be completed. No method is left partly on and the pending codes are kept, so retry with the same codes.
           content:
@@ -14448,7 +14485,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: TOTP MFA is already active
+          description: TOTP MFA is already active, or a security key was added after this setup began. In the second case start setup again, which asks for the key
           content:
             application/json:
               schema:
@@ -14607,7 +14644,7 @@ paths:
         '503':
           $ref: '#/components/responses/StepUpBudgetUnavailable'
         '409':
-          description: TOTP is already enabled — disable it first to re-enroll
+          description: TOTP is already enabled (disable it first to re-enroll), or another MFA method was added while this request ran (start setup again)
           content:
             application/json:
               schema:
@@ -15104,7 +15141,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: Maximum of 10 WebAuthn credentials reached
+          description: Maximum of 10 WebAuthn credentials reached, or another MFA method was added after a registration that no existing factor approved began. In the second case start registration again, which asks for that method
           content:
             application/json:
               schema:

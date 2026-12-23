@@ -49,6 +49,40 @@ func IsSelfHostedInstance(raw string) bool {
 	return NormalizeInstanceType(raw) == InstanceTypeSelfHosted
 }
 
+// Bounds for UPLOAD_MAX_SIZE. The maximum is the largest attachment a desktop
+// client opens (MAX_STREAMED_ATTACHMENT_BYTES in the Desktop repository). Raise
+// the two together, clients first.
+const (
+	MinUploadMaxSize int64 = 1 << 20 // 1 MiB
+	MaxUploadMaxSize int64 = 4 << 30 // 4 GiB
+)
+
+// loadUploadMaxSize reads UPLOAD_MAX_SIZE on a self-hosted instance. Hosted
+// plans own their caps, so the variable is ignored there. A value that cannot be
+// honoured refuses startup: a silent fallback would leave the operator, and the
+// users who are shown the limit, believing in a cap that is not enforced.
+func loadUploadMaxSize() (int64, error) {
+	raw := strings.TrimSpace(os.Getenv("UPLOAD_MAX_SIZE"))
+	if raw == "" || !IsSelfHostedInstance(os.Getenv("INSTANCE_TYPE")) {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < MinUploadMaxSize || n > MaxUploadMaxSize {
+		return 0, fmt.Errorf("UPLOAD_MAX_SIZE must be a whole number of bytes from %d (1 MiB) to %d (4 GiB), got %q",
+			MinUploadMaxSize, MaxUploadMaxSize, raw)
+	}
+	return n, nil
+}
+
+// InstanceUploadLimit is the per-file attachment cap this self-hosted instance
+// sets for every user in place of the plan caps, or 0 when it sets none.
+func (c *Config) InstanceUploadLimit() int64 {
+	if c == nil || !IsSelfHostedInstance(c.InstanceType) {
+		return 0
+	}
+	return c.UploadMaxSize
+}
+
 // Development-only connection values. NOT secrets — match docker-compose.yml.
 // validate() rejects these in production.
 var (
@@ -324,7 +358,7 @@ type Config struct {
 	// enabled with an unset/localhost RP_ID, empty origins, OR an empty AAGUID
 	// allow-list — checkAAGUID is fail-closed, so empty would brick enrollment).
 	AdminWebAuthnRPID           string   // Admin Relying Party ID (e.g. "admin.concordvoice.chat")
-	AdminWebAuthnRPOrigins      []string // Allowed origins for the admin RP
+	AdminWebAuthnRPOrigins      []string // Allowed origins for the admin RP and for browser requests to /admin; unset means https://localhost:8443
 	AdminWebAuthnAllowedAAGUIDs []string // Allow-listed authenticator AAGUIDs (e.g. approved YubiKey models)
 	CFAccessAUD                 string   // Cloudflare Access audience tag verified by the origin
 	CFAccessTeamDomain          string   // Cloudflare Access team domain (issuer + JWKS base URL)
@@ -338,7 +372,9 @@ type Config struct {
 	StorageSecretKey string // Secret key // #nosec G101 -- config field, loaded from env
 	StorageUseSSL    bool   // Use TLS for the storage connection
 	StorageBucket    string // Bucket name for media storage (e.g. "concord-media")
-	UploadMaxSize    int64  // Global max upload size in bytes (default 25 MB)
+	// UploadMaxSize is UPLOAD_MAX_SIZE: a self-hosted instance's own per-file
+	// attachment cap in bytes, 0 when unset. Read it through InstanceUploadLimit.
+	UploadMaxSize int64
 
 	// CloudflareR2 holds the Cloudflare R2 attachment-bucket destination and
 	// credential (ADR-0038).
@@ -495,6 +531,10 @@ func Load() (*Config, error) {
 		}
 		mfaEncryptionKeyVersion = parsed
 	}
+	uploadMaxSize, err := loadUploadMaxSize()
+	if err != nil {
+		return nil, err
+	}
 	opsMetrics, err := LoadOpsMetricsConfig()
 	if err != nil {
 		return nil, err
@@ -580,7 +620,7 @@ func Load() (*Config, error) {
 		StorageSecretKey:            getEnvAlias("STORAGE_SECRET_KEY", "MINIO_SECRET_KEY", devMinIOSecretKey), // #nosec G101 -- env var name, not a secret
 		StorageUseSSL:               getEnvAlias("STORAGE_USE_SSL", "MINIO_USE_SSL", "false") == "true",
 		StorageBucket:               getEnvAlias("STORAGE_BUCKET", "MINIO_BUCKET", "concord-media"),
-		UploadMaxSize:               getEnvInt64("UPLOAD_MAX_SIZE", 25*1024*1024), // 25 MB default
+		UploadMaxSize:               uploadMaxSize,
 		// Cloudflare R2 attachment-bucket credential (ADR-0038). Managed SaaS
 		// production requires the pair for every provision and restart, regardless
 		// of the write selector; only self-hosted leaves it empty. See
@@ -1495,7 +1535,7 @@ func (c *Config) validateProduction() error {
 		{c.appleSSOWithoutBridge(),
 			"APPLE_SSO_ENABLED=true requires CLOUDFLARE_KV_BRIDGE_ENABLED=true in production. Apple SSO authorization uses the Worker bridge callback; without the KV bridge every Apple login dead-ends at the Worker."},
 		{c.AdminConsoleEnabled && len(c.AdminWebAuthnRPOrigins) == 0,
-			"ADMIN_WEBAUTHN_RP_ORIGINS must be set in production when ADMIN_CONSOLE_ENABLED=true. Without it the admin WebAuthn ceremony rejects every origin. Example: 'https://admin.concordvoice.chat'."},
+			"ADMIN_WEBAUTHN_RP_ORIGINS must be set in production when ADMIN_CONSOLE_ENABLED=true. With an empty list the server refuses every console request that carries an Origin header, sign-in included, and the admin WebAuthn ceremony rejects every origin. Example: 'https://admin.concordvoice.chat'."},
 		{c.AdminConsoleEnabled && len(c.AdminWebAuthnAllowedAAGUIDs) == 0,
 			"ADMIN_WEBAUTHN_ALLOWED_AAGUIDS must list at least one authenticator AAGUID in production when ADMIN_CONSOLE_ENABLED=true. checkAAGUID is fail-closed — an empty list rejects every enrollment, bricking the console. Configure the approved YubiKey AAGUIDs (coordinate with #558)."},
 		{c.AdminConsoleEnabled && c.CFAccessAUD == "",
@@ -1714,15 +1754,6 @@ func getEnvAlias(primary, alias, defaultValue string) string {
 func getEnvInt(key string, defaultValue int) int {
 	if value := os.Getenv(key); value != "" {
 		if n, err := strconv.Atoi(value); err == nil {
-			return n
-		}
-	}
-	return defaultValue
-}
-
-func getEnvInt64(key string, defaultValue int64) int64 {
-	if value := os.Getenv(key); value != "" {
-		if n, err := strconv.ParseInt(value, 10, 64); err == nil {
 			return n
 		}
 	}

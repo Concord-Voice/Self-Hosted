@@ -1001,6 +1001,7 @@ func NewRouter(
 	router.Use(nightwatchSecurityObserver(securityEvents))
 	router.Use(middleware.Logger(log))
 	router.Use(middleware.SecurityHeaders(cfg.Environment, cfg.HSTSHeaderValue))
+	router.Use(middleware.AdminSameOrigin(cfg.AdminWebAuthnRPOrigins, log.Logger)) // before CORS, which answers preflights
 	router.Use(middleware.CORS(cfg.AllowedOrigins))
 	router.Use(middleware.ValidateCustomHeaders())
 

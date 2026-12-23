@@ -328,7 +328,7 @@ func TestUpdateMeLoneMatchingResendDoesNotBroadcast(t *testing.T) {
 	readProfileWireUntil(t, conn, "profile_updated")
 }
 
-func dialProfileObserver(t *testing.T, ts *testhelpers.TestServer, userID string) *gorillaWS.Conn {
+func dialProfileObserver(t *testing.T, ts *testhelpers.TestServer, userID string, options ...string) *gorillaWS.Conn {
 	t.Helper()
 	// The token helper also verifies email: require that existing identity first,
 	// so observer admission cannot silently repair an unverified fixture.
@@ -355,7 +355,8 @@ func dialProfileObserver(t *testing.T, ts *testhelpers.TestServer, userID string
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
 	require.NoError(t, resp.Body.Close())
 	require.NotEmpty(t, body.Ticket)
-	conn, _, err := gorillaWS.DefaultDialer.Dial("ws"+srv.URL[4:]+"/api/v1/ws?ticket="+url.QueryEscape(body.Ticket), nil)
+	query := strings.Join(append([]string{"ticket=" + url.QueryEscape(body.Ticket)}, options...), "&")
+	conn, _, err := gorillaWS.DefaultDialer.Dial("ws"+srv.URL[4:]+"/api/v1/ws?"+query, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	require.Eventually(t, func() bool {

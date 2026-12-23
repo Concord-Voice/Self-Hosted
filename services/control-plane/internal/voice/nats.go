@@ -1629,6 +1629,21 @@ func attachCapturedPrivateActivityGenerations(
 	}
 }
 
+// clearMovedPrivateCallBadges runs before the movers' new call is published.
+// clearBadge says whether the sender gate is already held.
+func clearMovedPrivateCallBadges(
+	revisions []privateVoiceOldScopeRevision,
+	clearBadge func(moverID uuid.UUID) error,
+) error {
+	var err error
+	for _, revision := range revisions {
+		for _, moverID := range revision.recheckViewerIDs {
+			err = errors.Join(err, clearBadge(moverID))
+		}
+	}
+	return err
+}
+
 func (s *NATSSubscriber) refreshPrivateVoiceOldScopeRevisions(
 	ctx context.Context,
 	revisions []privateVoiceOldScopeRevision,
@@ -3670,10 +3685,10 @@ func (s *NATSSubscriber) deleteCapturedPrivateActivityGenerations(
 				fmt.Errorf("inspect captured private activity generation: %w", inspectErr),
 			)
 		case !currentFound:
-			deleteErr = errors.Join(
-				deleteErr,
-				errors.New("captured private activity generation absent after compare-delete miss"),
-			)
+			// Something else retired it after the capture, most often the
+			// suppression of a peer who just went offline or invisible, which
+			// clears that peer's viewers itself. Every caller here republishes
+			// the visible participants next, so this is not a failure.
 		case current.SourceVersion <= generation.SourceVersion:
 			deleteErr = errors.Join(
 				deleteErr,
@@ -6530,6 +6545,11 @@ func (mutation *privateVoiceJoinMutation) apply(ctx context.Context) (bool, erro
 		); deleteErr != nil {
 			return false, fmt.Errorf("delete advanced private activity generations: %w", deleteErr)
 		}
+		if clearErr := clearMovedPrivateCallBadges(
+			mutation.oldScopeRevisions, mutation.subscriber.activity.ClearPrivateCallBadge,
+		); clearErr != nil {
+			return false, fmt.Errorf("clear moved private activity: %w", clearErr)
+		}
 	}
 	mutation.applied = applied
 	return applied, err
@@ -7436,10 +7456,10 @@ func (s *NATSSubscriber) finishDMRoomEmptyLiveState(
 		s.persistDMRoomEmptyFallback(ctx, event, conversationID, eventAt)
 	}
 	if event.CallID != "" && len(participantRecords) == 0 {
-		// Another replica may already have removed the shared rows for this exact
-		// terminal. Its local Hub cannot clear this replica's clients, so reconnect
-		// them before emitting the idempotent local room-empty base frame.
-		s.disconnectAllRichPresenceClients()
+		// The last hang-up, perhaps handled by another replica, already removed the
+		// shared rows. That replica's Hub cannot clear this replica's clients, so
+		// clear them before emitting the idempotent local room-empty base frame.
+		s.clearEndedPrivateCall(ctx, event, conversationID)
 	}
 	callID, err := parseOptionalDMRoomEmptyCallID(event.CallID)
 	if err != nil {
@@ -7465,6 +7485,29 @@ func (s *NATSSubscriber) finishDMRoomEmptyLiveState(
 	return s.verifyDMRoomEmptyTerminal(
 		ctx, event, conversationID, len(participantRecords), removedCount,
 	)
+}
+
+// clearEndedPrivateCall falls back to a replica-wide disconnect when the event
+// does not say who was in the call, or a badge cannot be cleared.
+func (s *NATSSubscriber) clearEndedPrivateCall(
+	ctx context.Context,
+	event voiceRoomEmptyEvent,
+	conversationID uuid.UUID,
+) {
+	callID, err := parseDMRoomEmptyCallID(event.CallID)
+	if err != nil {
+		return // The caller rejects the event.
+	}
+	participantIDs, err := parseCompletedCallParticipants(event.ParticipantUserIDs)
+	if err != nil || len(participantIDs) == 0 {
+		s.disconnectAllRichPresenceClients()
+		return
+	}
+	if err := s.activity.ClearEndedPrivateCall(ctx, conversationID, callID, participantIDs); err != nil {
+		s.log.Error("Private Call Rich Presence terminal clear failed",
+			"failure_class", presence.PolicyErrorClass(err))
+		s.disconnectAllRichPresenceClients()
+	}
 }
 
 func (s *NATSSubscriber) verifyDMRoomEmptyTerminal(
@@ -8296,8 +8339,11 @@ func (s *NATSSubscriber) finalizeDMHeartbeatRefresh(
 		ctx, currentParticipants, result.removedParticipantIDs,
 		preparation.capturedGenerations,
 	)
-	if refreshErr := s.refreshPrivateVoiceOldScopeRevisions(
-		ctx, result.oldScopeRevisions, eventAt,
+	if refreshErr := errors.Join(
+		clearMovedPrivateCallBadges(result.oldScopeRevisions, func(moverID uuid.UUID) error {
+			return s.activity.ClearPrivateCallBadgeGated(ctx, moverID)
+		}),
+		s.refreshPrivateVoiceOldScopeRevisions(ctx, result.oldScopeRevisions, eventAt),
 	); refreshErr != nil {
 		s.log.Error("Private Call heartbeat old-scope refresh failed",
 			"failure_class", presence.PolicyErrorClass(refreshErr))

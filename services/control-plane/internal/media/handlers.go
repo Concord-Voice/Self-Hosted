@@ -437,7 +437,12 @@ func (h *Handler) UploadFeedbackScreenshot(c *gin.Context) {
 // The file body is pre-encrypted ciphertext — the server stores it as-is.
 func (h *Handler) UploadAttachment(c *gin.Context) {
 	userID := c.GetString("user_id")
-	ent := entitlements.For(h.tiers.GetTier(c.Request.Context(), userID))
+	maxPlaintext := entitlements.For(h.tiers.GetTier(c.Request.Context(), userID)).MaxAttachmentBytes
+	// A self-hosted instance limit only ever LOWERS this route, which buffers the
+	// whole body. A limit above the plan cap is reached through the chunked session.
+	if limit := h.cfg.InstanceUploadLimit(); limit > 0 {
+		maxPlaintext = min(maxPlaintext, limit)
+	}
 
 	// Cap request body size before multipart parsing to prevent memory/disk DoS.
 	// User-axis cap only: the server-wide uplift (entitlements.EffectiveAttachmentBytes)
@@ -448,9 +453,9 @@ func (h *Handler) UploadAttachment(c *gin.Context) {
 	// headers. The envelope term is not slack: without it this cap sits BELOW the
 	// size a fully-allowed file actually puts on the wire.
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body,
-		ent.MaxAttachmentBytes+LegacyEnvelopeOverheadBytes+4096)
+		maxPlaintext+LegacyEnvelopeOverheadBytes+4096)
 
-	file, header, err := parseAttachmentFile(c, ent.MaxAttachmentBytes)
+	file, header, err := parseAttachmentFile(c, maxPlaintext)
 	if err != nil {
 		h.observeAttachmentRefusal(c, userID, err)
 		return // response already sent
@@ -530,6 +535,11 @@ func (h *Handler) UploadAttachment(c *gin.Context) {
 		"file_size":   header.Size,
 	})
 }
+
+const (
+	attachmentDownloadGrace             = 30 * time.Second
+	attachmentDownloadMinBytesPerSecond = 256 << 10 // slowest link served: about 2 Mbit/s
+)
 
 // DownloadAttachment proxies an E2EE attachment download through the control plane.
 // GET /api/v1/media/attachments/:file_id
@@ -639,6 +649,14 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	}
 	c.Header(headerCacheControl, "private, no-store")
 	c.Status(http.StatusOK)
+
+	// The server-wide WriteTimeout (15s) covers the whole response, so it would cut
+	// a large or slow download mid-body. Size the deadline to the file instead of
+	// clearing it, so a stalled reader still ends.
+	budget := attachmentDownloadGrace + time.Duration(fileSize/attachmentDownloadMinBytesPerSecond)*time.Second
+	if err := http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(budget)); err != nil {
+		h.log.Warn("Failed to extend attachment write deadline", "error", err)
+	}
 
 	if _, err := io.Copy(c.Writer, obj); err != nil {
 		h.log.Warn("Failed to stream attachment to client", "error", err)

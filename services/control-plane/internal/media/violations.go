@@ -40,7 +40,8 @@ func (h *Handler) observeAttachmentRefusal(c *gin.Context, userID string, err er
 // fail on a real request; if it ever does, nothing is recorded rather than a
 // key being built from an unparsed string.
 func (h *Handler) recordAttachmentOverTier(c *gin.Context, userID string) {
-	if h.violations == nil {
+	// An operator's own limit is not a tier, and older clients do not know it.
+	if h.violations == nil || h.cfg.InstanceUploadLimit() > 0 {
 		return
 	}
 	id, err := uuid.Parse(userID)
