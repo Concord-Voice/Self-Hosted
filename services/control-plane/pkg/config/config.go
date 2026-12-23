@@ -358,7 +358,7 @@ type Config struct {
 	// enabled with an unset/localhost RP_ID, empty origins, OR an empty AAGUID
 	// allow-list — checkAAGUID is fail-closed, so empty would brick enrollment).
 	AdminWebAuthnRPID           string   // Admin Relying Party ID (e.g. "admin.concordvoice.chat")
-	AdminWebAuthnRPOrigins      []string // Allowed origins for the admin RP
+	AdminWebAuthnRPOrigins      []string // Allowed origins for the admin RP and for browser requests to /admin; unset means https://localhost:8443
 	AdminWebAuthnAllowedAAGUIDs []string // Allow-listed authenticator AAGUIDs (e.g. approved YubiKey models)
 	CFAccessAUD                 string   // Cloudflare Access audience tag verified by the origin
 	CFAccessTeamDomain          string   // Cloudflare Access team domain (issuer + JWKS base URL)
@@ -1535,7 +1535,7 @@ func (c *Config) validateProduction() error {
 		{c.appleSSOWithoutBridge(),
 			"APPLE_SSO_ENABLED=true requires CLOUDFLARE_KV_BRIDGE_ENABLED=true in production. Apple SSO authorization uses the Worker bridge callback; without the KV bridge every Apple login dead-ends at the Worker."},
 		{c.AdminConsoleEnabled && len(c.AdminWebAuthnRPOrigins) == 0,
-			"ADMIN_WEBAUTHN_RP_ORIGINS must be set in production when ADMIN_CONSOLE_ENABLED=true. Without it the admin WebAuthn ceremony rejects every origin. Example: 'https://admin.concordvoice.chat'."},
+			"ADMIN_WEBAUTHN_RP_ORIGINS must be set in production when ADMIN_CONSOLE_ENABLED=true. With an empty list the server refuses every console request that carries an Origin header, sign-in included, and the admin WebAuthn ceremony rejects every origin. Example: 'https://admin.concordvoice.chat'."},
 		{c.AdminConsoleEnabled && len(c.AdminWebAuthnAllowedAAGUIDs) == 0,
 			"ADMIN_WEBAUTHN_ALLOWED_AAGUIDS must list at least one authenticator AAGUID in production when ADMIN_CONSOLE_ENABLED=true. checkAAGUID is fail-closed — an empty list rejects every enrollment, bricking the console. Configure the approved YubiKey AAGUIDs (coordinate with #558)."},
 		{c.AdminConsoleEnabled && c.CFAccessAUD == "",
