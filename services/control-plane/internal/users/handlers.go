@@ -17,6 +17,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
@@ -652,6 +653,16 @@ func (h *Handler) ReplaceMyKeys(c *gin.Context) {
 	}
 }
 
+// errCodeAuthorityKeyBound marks ReplaceMyKeys' refusal while the key is bound
+// to an authority enrollment (pending, active or blocked).
+const errCodeAuthorityKeyBound = "authority_key_bound"
+
+const errMsgAuthorityKeyBound = "Your key is enrolled with the account authority and cannot be replaced yet"
+
+// preCheckBinding is the pool pre-check ReplaceMyKeys runs before it spends a
+// factor. A test replaces it to reach the transaction's own check.
+var preCheckBinding = keystatus.RefuseIfBound
+
 func (h *Handler) replaceMyKeysCoordinated(
 	c *gin.Context,
 	userID interface{},
@@ -659,6 +670,13 @@ func (h *Handler) replaceMyKeysCoordinated(
 	req ReplaceKeysRequest,
 	wrappedKeyBytes, saltBytes, publicKeyBytes []byte,
 ) {
+	// A bound key cannot be replaced (spec § 5.5). Refuse before the password
+	// check and the MFA charge, so a certain refusal spends no factor. Only
+	// ErrBound refuses; a failed read falls through to the transaction's check.
+	if errors.Is(preCheckBinding(c.Request.Context(), h.db, senderID.String()), keystatus.ErrBound) {
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgAuthorityKeyBound, "code": errCodeAuthorityKeyBound})
+		return
+	}
 	// Check the password through the shared lockout first, so this route
 	// cannot keep guessing once the account is locked. The locked re-check
 	// inside the transaction still guards against a concurrent recovery.
@@ -693,6 +711,18 @@ func (h *Handler) replaceMyKeysCoordinated(
 	if err != nil {
 		fenceOp.Rollback(c.Request.Context())
 		h.respondKeyReplacementReauthenticationFailure(c, err)
+		return
+	}
+	// The authoritative binding check, under the users lock and before step-up
+	// and any write. The public_keys fence trigger refuses the same write.
+	if err := keystatus.RefuseIfBoundTx(c.Request.Context(), tx, senderID.String()); err != nil {
+		fenceOp.Rollback(c.Request.Context())
+		if errors.Is(err, keystatus.ErrBound) {
+			c.JSON(http.StatusConflict, gin.H{"error": errMsgAuthorityKeyBound, "code": errCodeAuthorityKeyBound})
+			return
+		}
+		h.log.Error("Failed to read the key binding before key replacement", "error_class", "key_binding")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedReplaceKeys})
 		return
 	}
 	// Factor consumption is a users-serialized prerequisite to family capture.
