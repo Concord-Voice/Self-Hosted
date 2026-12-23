@@ -30,6 +30,12 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+This release fixes how the media plane installs its voice and video worker.
+
+### Fixed
+
+- **Self-host:** Installing the media plane can use mediasoup's prebuilt worker again on platforms that have one. Before, the installer downloaded it but did not unpack it, and always compiled the worker from source.
+
 ## [0.6.0] - 2026-12-22
 
 Server owners can now mark channels as NSFW, list a server in the public directory and set a custom invite link. This release also closes gaps in how sign-in, session refresh and MFA setup handle MFA that is turned on at the same moment. Before you upgrade, read the breaking change below: Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys, and people who use it are asked to update.
