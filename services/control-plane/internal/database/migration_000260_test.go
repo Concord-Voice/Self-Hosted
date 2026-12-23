@@ -381,20 +381,30 @@ func TestMigration000260ShapeChecks(t *testing.T) {
 	}
 }
 
+// Erasing an enrolled account is allowed (decision 8): the users row's
+// cascade removes the key row past the fence, and the binding with it. The
+// erasure runs as the runtime role, which holds no DELETE on the binding.
 func TestMigration000260BindingGoesWithTheUser(t *testing.T) {
-	db, cleanup := setupOwnerDB(t)
+	runtime, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
+	owner := testdb.AdminDB(t)
 
-	tx, err := db.Begin()
-	require.NoError(t, err)
-	defer migrationRollback(t, tx)
-	userID, _ := m260SeedKey(t, tx)
-	require.NoError(t, m260GoodRow("active").insert(tx, userID))
-	_, err = tx.Exec(`DELETE FROM users WHERE id = $1`, userID)
-	require.NoError(t, err, "erasing an enrolled account is allowed (decision 8)")
-	var n int
-	require.NoError(t, tx.QueryRow(`SELECT count(*) FROM account_key_bindings WHERE user_id = $1`, userID).Scan(&n))
-	assert.Zero(t, n)
+	for _, status := range m260BoundStatuses {
+		t.Run(status, func(t *testing.T) {
+			userID, _ := m260SeedKey(t, owner)
+			m260DeleteUserAtCleanup(t, owner, userID)
+			require.NoError(t, m260GoodRow(status).insert(owner, userID))
+
+			_, err := runtime.Exec(`DELETE FROM users WHERE id = $1`, userID)
+			require.NoError(t, err)
+			var bindings, keys int
+			require.NoError(t, owner.QueryRow(`SELECT
+				(SELECT count(*) FROM account_key_bindings WHERE user_id = $1),
+				(SELECT count(*) FROM public_keys WHERE user_id = $1)`, userID).Scan(&bindings, &keys))
+			assert.Zero(t, bindings)
+			assert.Zero(t, keys)
+		})
+	}
 }
 
 // m260FenceWrite is one write on public_keys. user is the fixture user; other
@@ -416,6 +426,113 @@ var m260FenceWrites = []m260FenceWrite{
 		func(u, o uuid.UUID) []any { return []any{u, o} }},
 	{"insert a second key", `INSERT INTO public_keys (user_id, public_key, key_version) VALUES ($1, $2, 2)`,
 		func(u, _ uuid.UUID) []any { return []any{u, []byte("m260-second-key")} }},
+	{"delete the key", `DELETE FROM public_keys WHERE user_id = $1`,
+		func(u, _ uuid.UUID) []any { return []any{u} }},
+}
+
+// A bound account with no key row still cannot gain one: otherwise a DELETE
+// and an INSERT would swap the bound key.
+func TestFenceRefusesAFirstKeyUnderBound(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+	for _, status := range append(append([]string{}, m260BoundStatuses...), m260UnboundStatuses...) {
+		t.Run(status, func(t *testing.T) {
+			tx, err := db.Begin()
+			require.NoError(t, err)
+			defer migrationRollback(t, tx)
+			userID := m260SeedUser(t, tx)
+			require.NoError(t, m260GoodRow(status).insert(tx, userID))
+			key := []byte("m260-first-key-" + userID.String())
+			_, err = tx.Exec(`INSERT INTO public_keys (user_id, public_key, key_version) VALUES ($1, $2, 1)`, userID, key)
+			if status == "pending" || status == "active" || status == "blocked" {
+				m260RequireFence(t, err, key)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestFenceRefusesDeleteThenInsert(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+	for _, status := range m260BoundStatuses {
+		t.Run(status, func(t *testing.T) {
+			tx, err := db.Begin()
+			require.NoError(t, err)
+			defer migrationRollback(t, tx)
+			userID, key := m260SeedKey(t, tx)
+			require.NoError(t, m260GoodRow(status).insert(tx, userID))
+			_, err = tx.Exec(`DELETE FROM public_keys WHERE user_id = $1`, userID)
+			m260RequireFence(t, err, key)
+		})
+		t.Run(status+"/control: demoted first in the same transaction", func(t *testing.T) {
+			tx, err := db.Begin()
+			require.NoError(t, err)
+			defer migrationRollback(t, tx)
+			userID, _ := m260SeedKey(t, tx)
+			require.NoError(t, m260GoodRow(status).insert(tx, userID))
+			_, err = tx.Exec(`UPDATE account_key_bindings SET status = 'superseded', blocked_reason = NULL WHERE user_id = $1`, userID)
+			require.NoError(t, err)
+			res, err := tx.Exec(`DELETE FROM public_keys WHERE user_id = $1`, userID)
+			require.NoError(t, err)
+			affected, err := res.RowsAffected()
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), affected)
+			_, err = tx.Exec(`INSERT INTO public_keys (user_id, public_key, key_version) VALUES ($1, $2, 2)`,
+				userID, []byte("m260-new-key"))
+			require.NoError(t, err)
+		})
+	}
+}
+
+// The runtime role holds exactly the binding rights the application paths
+// use: no DELETE (a binding leaves only with its user), INSERT of the marker
+// columns only, and UPDATE of every column but user_id, registered_at and
+// created_at.
+func TestMigration000260RuntimeGrants(t *testing.T) {
+	runtime, cleanup := testhelpers.SetupTestDB(t)
+	defer cleanup()
+	owner := testdb.AdminDB(t)
+	userID := m260SeedUser(t, owner)
+	m260DeleteUserAtCleanup(t, owner, userID)
+
+	_, err := runtime.Exec(`INSERT INTO account_key_bindings (user_id, status, registered_at) VALUES ($1, 'unenrolled', NOW())`, userID)
+	require.NoError(t, err, "sign-up writes the marker as the runtime")
+	tx, err := runtime.Begin()
+	require.NoError(t, err)
+	defer migrationRollback(t, tx)
+	_, err = tx.Exec(`SELECT 1 FROM account_key_bindings WHERE user_id = $1 FOR UPDATE`, userID)
+	require.NoError(t, err)
+	p := m260GoodRow("pending")
+	_, err = tx.Exec(`UPDATE account_key_bindings
+		   SET status = 'pending', realm_id = $2, request_id = $3, intent_digest = $4, root_digest = $5,
+		       ek_binding_digest = $6, key_version = 1, credential_epoch_digest = $7, receipt = 'none',
+		       blocked_reason = NULL, activated_at = NULL, updated_at = NOW()
+		 WHERE user_id = $1`,
+		userID, p.realmID, p.requestID, p.intentDigest, p.rootDigest, p.ekDigest, p.epochDigest)
+	require.NoError(t, err, "the submit and the receipt update the request columns")
+	require.NoError(t, tx.Rollback())
+
+	for name, statement := range map[string]string{
+		"delete":            `DELETE FROM account_key_bindings WHERE user_id = $1`,
+		"update user_id":    `UPDATE account_key_bindings SET user_id = user_id WHERE user_id = $1`,
+		"update the marker": `UPDATE account_key_bindings SET registered_at = NOW() WHERE user_id = $1`,
+		"update created_at": `UPDATE account_key_bindings SET created_at = NOW() WHERE user_id = $1`,
+		"insert a request":  `INSERT INTO account_key_bindings (user_id, status, request_id) VALUES ($1, 'unenrolled', NULL)`,
+		"insert a receipt":  `INSERT INTO account_key_bindings (user_id, status, receipt) VALUES ($1, 'unenrolled', 'none')`,
+		"truncate":          `TRUNCATE account_key_bindings`,
+	} {
+		t.Run("refuses "+name, func(t *testing.T) {
+			var execErr error
+			if name == "truncate" {
+				_, execErr = runtime.Exec(statement)
+			} else {
+				_, execErr = runtime.Exec(statement, userID)
+			}
+			migrationRequirePQError(t, execErr, "42501", "")
+		})
+	}
 }
 
 // m260TryFenceWrite seeds a user with a key and, unless status is empty, a

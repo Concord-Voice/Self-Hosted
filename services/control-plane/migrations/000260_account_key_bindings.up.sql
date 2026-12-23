@@ -10,16 +10,18 @@
 --
 -- The bound statuses are 'pending', 'active' and 'blocked'. While a binding is
 -- bound, the fence trigger refuses a change of public_keys.public_key,
--- key_version or user_id, and a second key row. 'suspended' is reserved and
--- never written.
+-- key_version or user_id, any new key row and any key delete, except the
+-- delete that cascades from erasing the users row. 'suspended' is reserved
+-- and never written.
 --
 -- Apply before the binary: sign-up writes the marker. The inline foreign key
 -- takes SHARE ROW EXCLUSIVE on users, then CREATE TRIGGER takes the same on
 -- public_keys, so users is locked first, under the 3 s timeout below.
 --
--- The runtime's grants on the new table come from default privileges (000229).
--- Nothing is granted to current_user. The trigger function is not SECURITY
--- DEFINER: it runs as the writer, whose UPDATE right covers its FOR SHARE read.
+-- The runtime's rights on the new table are narrowed below, by role name, in
+-- the 000258 shape. Nothing is granted to current_user. The trigger function
+-- is not SECURITY DEFINER: it runs as the writer, whose column UPDATE right
+-- covers its FOR SHARE read.
 SET LOCAL lock_timeout = '3s';
 
 CREATE TABLE account_key_bindings (
@@ -83,10 +85,99 @@ CREATE INDEX idx_account_key_bindings_unverified
     ON account_key_bindings (updated_at)
     WHERE status = 'pending' AND receipt = 'unverified';
 
--- The fence. It reads the binding of NEW.user_id, and on UPDATE also of
--- OLD.user_id, FOR SHARE, so it waits out a transaction that is moving the
+-- Privileges. 000229's default privileges give the runtime group SELECT,
+-- INSERT, UPDATE and DELETE on every new table. Remove all of it, then grant
+-- back what the application paths use, column by column (a table-wide UPDATE
+-- would override a column REVOKE):
+--   * SELECT: the key reads, the status reads and the locking reads.
+--   * INSERT of the marker columns only: sign-up writes an unenrolled row, so
+--     the runtime cannot insert a row that is already bound.
+--   * UPDATE of every column but user_id, registered_at and created_at: the
+--     submit, the receipt, the sweep and the supersede move the status and
+--     the request fields. The marker is never rewritten.
+--   * No DELETE: a binding leaves only with its user, by the foreign key's
+--     cascade, which runs as the table owner.
+DO $$
+DECLARE
+    rt text := 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
+BEGIN
+    REVOKE ALL ON TABLE account_key_bindings FROM PUBLIC;
+    EXECUTE format('REVOKE ALL ON TABLE account_key_bindings FROM %I', rt);
+    EXECUTE format('GRANT SELECT ON TABLE account_key_bindings TO %I', rt);
+    EXECUTE format('GRANT INSERT (user_id, status, registered_at) ON TABLE account_key_bindings TO %I', rt);
+    EXECUTE format('GRANT UPDATE (status, realm_id, request_id, intent_digest, root_digest, ek_binding_digest, '
+                   'key_version, credential_epoch_digest, receipt, blocked_reason, activated_at, updated_at) '
+                   'ON TABLE account_key_bindings TO %I', rt);
+END
+$$;
+
+-- Check by effective privilege, whatever its source, for the group, the login
+-- role and the audit role the runtime may SET ROLE to (000229).
+DO $$
+DECLARE
+    h text := left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
+    r text;
+    c text;
+BEGIN
+    FOREACH r IN ARRAY ARRAY['concord_rt_' || h, 'concord_app_' || h, 'concord_admin_rt_' || h] LOOP
+        IF has_table_privilege(r, 'account_key_bindings', 'DELETE')
+           OR has_table_privilege(r, 'account_key_bindings', 'TRUNCATE')
+           OR has_table_privilege(r, 'account_key_bindings', 'TRIGGER')
+           OR has_table_privilege(r, 'account_key_bindings', 'REFERENCES')
+           OR has_table_privilege(r, 'account_key_bindings', 'INSERT')
+           OR has_table_privilege(r, 'account_key_bindings', 'UPDATE') THEN
+            RAISE EXCEPTION 'runtime role set holds a table-wide or destructive privilege on account_key_bindings'
+                USING ERRCODE = '55000';
+        END IF;
+        FOREACH c IN ARRAY ARRAY['user_id', 'registered_at', 'created_at'] LOOP
+            IF has_column_privilege(r, 'account_key_bindings', c, 'UPDATE') THEN
+                RAISE EXCEPTION 'runtime role set can update an immutable account_key_bindings column'
+                    USING ERRCODE = '55000';
+            END IF;
+        END LOOP;
+        FOREACH c IN ARRAY ARRAY['realm_id', 'request_id', 'intent_digest', 'root_digest',
+                                 'ek_binding_digest', 'key_version', 'credential_epoch_digest',
+                                 'receipt', 'blocked_reason', 'activated_at', 'created_at',
+                                 'updated_at'] LOOP
+            IF has_column_privilege(r, 'account_key_bindings', c, 'INSERT') THEN
+                RAISE EXCEPTION 'runtime role set can insert a request column of account_key_bindings'
+                    USING ERRCODE = '55000';
+            END IF;
+        END LOOP;
+    END LOOP;
+    FOREACH r IN ARRAY ARRAY['concord_rt_' || h, 'concord_app_' || h] LOOP
+        IF NOT has_table_privilege(r, 'account_key_bindings', 'SELECT') THEN
+            RAISE EXCEPTION 'runtime role set cannot read account_key_bindings'
+                USING ERRCODE = '55000';
+        END IF;
+        FOREACH c IN ARRAY ARRAY['user_id', 'status', 'registered_at'] LOOP
+            IF NOT has_column_privilege(r, 'account_key_bindings', c, 'INSERT') THEN
+                RAISE EXCEPTION 'runtime role set cannot write the registration marker'
+                    USING ERRCODE = '55000';
+            END IF;
+        END LOOP;
+        FOREACH c IN ARRAY ARRAY['status', 'realm_id', 'request_id', 'intent_digest', 'root_digest',
+                                 'ek_binding_digest', 'key_version', 'credential_epoch_digest',
+                                 'receipt', 'blocked_reason', 'activated_at', 'updated_at'] LOOP
+            IF NOT has_column_privilege(r, 'account_key_bindings', c, 'UPDATE') THEN
+                RAISE EXCEPTION 'runtime role set cannot update a mutable account_key_bindings column'
+                    USING ERRCODE = '55000';
+            END IF;
+        END LOOP;
+    END LOOP;
+END
+$$;
+
+-- The fence. It reads the binding of NEW.user_id, and on UPDATE or DELETE also
+-- of OLD.user_id, FOR SHARE, so it waits out a transaction that is moving the
 -- binding instead of reading the old status. The read does not filter on the
--- status: a filter would test the old row version and skip the lock.
+-- status: a filter would test the old row version and skip the lock. A binding
+-- demoted earlier in the same transaction reads as its new status and passes.
+--
+-- While bound it refuses a key change, any INSERT and any DELETE: a DELETE
+-- and a later INSERT would otherwise swap the bound key. The one DELETE it
+-- lets through is the cascade from erasing the users row (decision 8): the
+-- users row is already gone then, and the binding goes with it.
 --
 -- The function's own lock_timeout bounds that wait to 3 s and is restored when
 -- the call returns. The refusal's message is fixed and carries no key bytes.
@@ -98,45 +189,46 @@ SET lock_timeout = '3s'
 AS $$
 DECLARE
     old_user_id    UUID;
+    new_user_id    UUID;
     binding_status TEXT;
-    bound          BOOLEAN := FALSE;
 BEGIN
-    IF TG_OP = 'UPDATE' THEN
-        IF (NEW.public_key, NEW.key_version, NEW.user_id)
+    IF TG_OP = 'UPDATE'
+       AND (NEW.public_key, NEW.key_version, NEW.user_id)
            IS NOT DISTINCT FROM (OLD.public_key, OLD.key_version, OLD.user_id) THEN
-            RETURN NEW;
-        END IF;
+        RETURN NEW;
+    END IF;
+    IF TG_OP IN ('UPDATE', 'DELETE') THEN
         old_user_id := OLD.user_id;
+    END IF;
+    IF TG_OP IN ('INSERT', 'UPDATE') THEN
+        new_user_id := NEW.user_id;
+    END IF;
+
+    IF TG_OP = 'DELETE' AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = OLD.user_id) THEN
+        RETURN OLD;
     END IF;
 
     FOR binding_status IN
         SELECT b.status
           FROM account_key_bindings b
-         WHERE b.user_id IN (NEW.user_id, old_user_id)
+         WHERE b.user_id IN (new_user_id, old_user_id)
          ORDER BY b.user_id
            FOR SHARE
     LOOP
         IF binding_status IN ('pending', 'active', 'blocked') THEN
-            bound := TRUE;
+            RAISE EXCEPTION 'account_key_binding_fence' USING ERRCODE = 'restrict_violation';
         END IF;
     END LOOP;
 
-    IF NOT bound THEN
-        RETURN NEW;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
     END IF;
-
-    -- A bound account keeps exactly one key row.
-    IF TG_OP = 'INSERT' AND NOT EXISTS (
-        SELECT 1 FROM public_keys pk WHERE pk.user_id = NEW.user_id) THEN
-        RETURN NEW;
-    END IF;
-
-    RAISE EXCEPTION 'account_key_binding_fence' USING ERRCODE = 'restrict_violation';
+    RETURN NEW;
 END
 $$;
 
 CREATE TRIGGER account_key_binding_fence
-    BEFORE INSERT OR UPDATE ON public_keys
+    BEFORE INSERT OR UPDATE OR DELETE ON public_keys
     FOR EACH ROW EXECUTE FUNCTION account_key_binding_fence();
 
 -- ALWAYS, so session_replication_role = replica cannot skip it (as in 000189).
