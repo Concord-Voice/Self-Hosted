@@ -327,3 +327,21 @@ The maintainer took the recommended answer on each (2026-12-22).
 22. **The distribution freshness check gets no `key_status`.** Decision 4 names it among the reads, but it returns no key bytes, only counts and stale user ids, and the status would add a binding read to the distribution transaction. It stays unchanged, and a source test pins that it never filters on or reads the binding (§ 9).
 23. **The device result's signature is checked structurally only.** Full verification needs `VerifyDeviceLedger` and a device status, both deferred. This slice accepts the structural check of decision 15.
 24. **A `conflict` answer blocks the binding.** The authority holds another intent under this request id, so its state for the account is unknown. The binding goes to `blocked` with reason `request_conflict`. Returning it to `unenrolled` could let a second enrollment race the first.
+
+## 15. Decision 25: proof of possession of the EK
+
+The maintainer chose this on 2026-12-23, after a security review of the precondition.
+
+**The gap.** The precondition checks that the EK binding's public key equals the `public_keys` row. That key is public. A stolen session alone, without the password or the device, could make its own root and device keys and submit an EK binding that names the victim's key. The authority would then record the attacker's root for the account. Step-up does not close this: SSO accounts have no password, and a new account rarely has MFA.
+
+**The rule.** `enroll_new` needs proof that the caller holds the EK private key:
+
+1. `POST /api/v1/users/me/keys/enrollment/challenge`, behind `AuthRequired` and `RateLimitByUser` at 3 per minute. In one transaction it locks `users`, then the binding `FOR UPDATE`. The binding must carry a marker and be `unenrolled`, else the same 403 or 409 codes as § 5.2. It draws 32 random bytes from `crypto/rand`, stores `challenge_digest = SHA-384(nonce)` and `challenge_expires_at = NOW() + 5 minutes` (a new challenge replaces the old one), and answers `{"alg": "rsa-oaep-4096-sha256", "ciphertext": <base64>}`. The ciphertext is RSA-OAEP with SHA-256 under the `public_keys` row's key, with the OAEP label `concord-enroll-challenge-v1:` followed by the account id.
+2. The submit body gains `challenge_response`, the decrypted 32 bytes in standard base64. The `enroll_new` precondition checks it right after it locks the binding: the digest must be set, unexpired, and equal `SHA-384(response)` in constant time, else 403 `authority_enroll_challenge_failed`. The move to `pending` clears both columns, so a challenge is used once.
+3. The same intent under a stored request id still returns the stored row before the precondition (§ 5.2 step 1). That replay creates nothing new, so it needs no challenge.
+
+**Schema.** Migration 000260 gains `challenge_digest BYTEA CHECK (octet_length(challenge_digest) = 48)` and `challenge_expires_at TIMESTAMPTZ`, both NULL together (a CHECK). The runtime role may UPDATE both. The transition trigger allows a change to them only while the status stays `unenrolled`, and requires them NULL on any row that is not `unenrolled`.
+
+**PQC.** The `alg` tag is the seam for Self-Hosted#46. An ML-KEM EK answers with an encapsulation as the `ciphertext`, and the client returns the shared secret as the `challenge_response`. The digest, the expiry and the precondition check stay the same.
+
+**Residuals.** The challenge stops a session-only attacker. It does not stop an attacker who also holds the device's EK private key, who can already decrypt everything sent to the account. The Desktop ceremony (deferred) must implement the decrypt step.

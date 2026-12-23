@@ -423,6 +423,31 @@ Do not add `keystatus` to `.protected_patterns` here. The executor's allowlist d
 - [ ] **Step 5: Mutations.** Map `ErrSigningFenced` to 500: the mapping test goes red. Commit before `TxSign` returns (sign outside the transaction): `TestEnrollCAKUnreadableStoresNothing` goes red. Revert each.
 - [ ] **Step 6: Commit.** `feat(enroll): sign and store enroll_new from the route`.
 
+### Task 11a: Proof of possession of the EK (spec § 15, decision 25)
+
+**Files:**
+- Modify: `services/control-plane/migrations/000260_account_key_bindings.up.sql` and `.down.sql` (unpushed, edit in place), `internal/database/migration_000260_test.go`
+- Modify: `internal/authorityclient/sign/txsign/enroll_new.go` and `enroll_new_test.go`, `internal/authorityclient/enroll/enroll.go` and its tests
+- Modify (Task 13 adds the route): `internal/users/authority_enrollment.go`
+
+**Interfaces:**
+- Schema: `challenge_digest BYTEA` (48 bytes) and `challenge_expires_at TIMESTAMPTZ`, NULL together. Runtime UPDATE on both, asserted in the grants block. The transition trigger admits a change to them only on an `unenrolled` row that stays `unenrolled`, and refuses any non-`unenrolled` row whose challenge columns are not NULL.
+- `func (e *Enroller) Challenge(ctx context.Context, userID string) (int, map[string]string)`: locks `users`, then the binding `FOR UPDATE`; eligibility as the precondition (403/409); `crypto/rand` 32 bytes; stores `SHA-384` and `NOW() + 5 min`; answers 200 `{"alg": "rsa-oaep-4096-sha256", "ciphertext": base64}` with `rsa.EncryptOAEP(sha256.New(), rand.Reader, ek, nonce, label)` and label `"concord-enroll-challenge-v1:" + userID`. It parses the key from `public_keys` with the same parser the precondition uses.
+- `users.AuthorityEnroller` gains `Challenge`; route `POST /me/keys/enrollment/challenge` with `RateLimitByUser(redis, 3, 1*time.Minute)`.
+- Submit body gains `challenge_response` (base64, 32 bytes). `txsign.Request` (or the precondition input) carries it. The precondition checks it right after locking the binding: digest set, not expired (`challenge_expires_at > NOW()`), `subtle.ConstantTimeCompare(SHA-384(response), digest) == 1`, else `txsign.ErrEnrollChallenge` → 403 `authority_enroll_challenge_failed`. `unenrolled→pending` sets both columns NULL.
+
+- [ ] **Step 1: Failing tests.**
+  - Migration: runtime can set and clear a challenge on `unenrolled`; refused on a bound row; a bound row with a non-NULL challenge is refused; the NULL-together CHECK; grants assert UPDATE on both columns.
+  - `TestEnrollNeedsTheChallenge`: no challenge, a wrong response, an expired challenge (set `challenge_expires_at` in the past through the owner pool), and a reused challenge each answer 403 `authority_enroll_challenge_failed` and store no outbox row; the right response under a fresh challenge answers 202.
+  - `TestChallengeDecryptsWithTheEK`: the test holds the EK private key, decrypts the ciphertext with the label, and the result submits; decrypting with a label for another account fails.
+  - `TestChallengeRefusesIneligible`: no marker 403, pending 409.
+  - `TestSessionOnlyAttackerCannotEnroll`: an attacker-made root and device keys, the victim's public EK, no private EK: refused, binding stays `unenrolled`.
+- [ ] **Step 2: Run and see them fail.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run and see them pass,** with the full `./internal/authorityclient/...` and the 000260 tests.
+- [ ] **Step 5: Mutations.** Skip the check: `TestEnrollNeedsTheChallenge` red. Drop the expiry clause: the expired case red. Do not clear on `pending`: the reused case red. Use `bytes.Equal`: no test, but `grep -n ConstantTimeCompare` pins it in a source test. Revert each.
+- [ ] **Step 6: Commit.** `feat(enroll): require proof of possession of the EK`.
+
 ### Task 12: The sweep and the startup wiring
 
 **Files:**
