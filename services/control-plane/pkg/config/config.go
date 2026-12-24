@@ -266,6 +266,10 @@ type Config struct {
 
 	// CORS settings
 	AllowedOrigins []string
+	// WebClientOrigins are the exact page origins of the web client. The router
+	// holds them to a route list. No setting fills this yet, so no deployment
+	// has a web client.
+	WebClientOrigins []string
 
 	// Media plane
 	MediaPlaneURL        string
