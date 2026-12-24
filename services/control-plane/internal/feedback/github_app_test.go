@@ -261,10 +261,12 @@ func TestClient_RefusesRedirectToAnotherOrigin(t *testing.T) {
 	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Add(1) }))
 	t.Cleanup(other.Close)
 	gh := &fakeGitHubAPI{issue: func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+		http.Redirect(w, r, other.URL+"/?t=installation-1", http.StatusTemporaryRedirect)
 	}}
 	client, _, _ := newFakeGitHubApp(t, gh)
-	require.ErrorContains(t, fileTestIssue(client), "redirect to another origin refused")
+	err := fileTestIssue(client)
+	require.ErrorContains(t, err, "redirect to another origin refused")
+	assert.NotContains(t, err.Error(), "installation-", "the refused Location must not reach the log")
 	assert.Zero(t, reached.Load())
 }
 

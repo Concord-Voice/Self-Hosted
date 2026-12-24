@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -143,6 +144,12 @@ func (c *Client) post(ctx context.Context, path, bearer string, in, out any) err
 
 	resp, err := c.httpClient.Do(httpReq) // #nosec G704 -- False positive: host is c.baseURL (trusted GitHub API base from config) and the path is operator-configured; user content is in the POST body, not the URL.
 	if err != nil {
+		// url.Error quotes the raw Location header of a refused redirect, which
+		// could echo the credential into the log.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		return fmt.Errorf("github: transport: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
