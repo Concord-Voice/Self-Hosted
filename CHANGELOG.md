@@ -48,6 +48,11 @@ This release simplifies how the media plane gets its voice and video worker and 
 - **Servers:** Removing a server icon or banner now deletes the stored image however the request writes the server id, and an upload always stores it under the same name. Before, a request that wrote the id in capitals or without hyphens cleared the setting but left the image in storage.
 - **Messages:** Pinned messages in a DM now come with their attachments. The DM pin list returned each message without them, so a pinned picture, attached GIF or video showed as an empty pin in the app ([Desktop#14](https://github.com/Concord-Voice/Desktop/issues/14)). API: on `GET /api/v1/channels/{id}/pins`, a DM conversation's items now carry `attachments`, as a channel's items do.
 
+### Security
+
+- **Server:** The control plane and the ops agent no longer write the password or token from `NATS_URL` into their logs when they reconnect to NATS. The reconnect line now names only the server's host and port. A default install has no credentials in `NATS_URL` and was not affected. If yours had them, treat earlier control-plane and ops-agent logs as holding them, and rotate the credential.
+- **Server:** A NATS server can no longer write lines of its own into the control plane's log. The disconnect and reconnect lines now quote the text and the address that the server supplied.
+
 ## [0.6.0] - 2026-12-23
 
 Server owners can now mark channels as NSFW, list a server in the public directory and set a custom invite link, and self-hosted servers can set their own file size limit. Before you upgrade, check `UPLOAD_MAX_SIZE` if you set it, because it is now enforced as written, and update `docker-compose.yml` together with the images. Also read the breaking change below: Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys, and people who use it are asked to update.

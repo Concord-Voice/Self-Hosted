@@ -997,6 +997,8 @@ func NewRouter(
 	router.Use(middleware.Logger(log))
 	router.Use(middleware.SecurityHeaders(cfg.Environment, cfg.HSTSHeaderValue))
 	router.Use(middleware.AdminSameOrigin(cfg.AdminWebAuthnRPOrigins, log.Logger)) // before CORS, which answers preflights
+	// Also before CORS, so a refusal carries no CORS header.
+	router.Use(webOriginScope(cfg.WebClientOrigins, log.Logger))
 	router.Use(middleware.CORS(cfg.AllowedOrigins))
 	router.Use(middleware.ValidateCustomHeaders())
 

@@ -44,7 +44,7 @@ func adminRoutesUserOrigins() []string {
 	}
 }
 
-func newAdminRoutesRouter(t *testing.T, events securityevent.Emitter) *gin.Engine {
+func newAdminRoutesRouter(t *testing.T, events securityevent.Emitter, configure ...func(*config.Config)) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	mr := miniredis.RunT(t)
@@ -66,6 +66,9 @@ func newAdminRoutesRouter(t *testing.T, events securityevent.Emitter) *gin.Engin
 		AdminWebAuthnAllowedAAGUIDs: []string{"ee882879-721c-4913-9775-3dfcce97072a"},
 		CFAccessAUD:                 "test-access-aud",
 		CFAccessTeamDomain:          "https://team.cloudflareaccess.com",
+	}
+	for _, change := range configure {
+		change(cfg)
 	}
 	router, hub, natsClient, opsRuntime, enforcer, _, closePresence, _, _, _, err := NewRouter(
 		t.Context(), db, rdb, cfg, nil, logger.NewWithWriter(io.Discard),
