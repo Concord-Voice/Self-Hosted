@@ -45,6 +45,10 @@ func (e *issueAPIStatusError) Error() string {
 }
 
 func isDefinitiveIssueRejection(err error) bool {
+	var noToken *appTokenError
+	if errors.As(err, &noToken) {
+		return true // The issue request was never sent.
+	}
 	var status *issueAPIStatusError
 	return errors.As(err, &status) &&
 		(status.status == http.StatusBadRequest || status.status == http.StatusUnauthorized ||
@@ -53,20 +57,22 @@ func isDefinitiveIssueRejection(err error) bool {
 }
 
 // Client is a minimal GitHub issues API client scoped to a single repo. The
-// caller constructs one at startup with the feedback PAT and the
-// `owner/repo` slug, then reuses it for every submission.
+// caller constructs one at startup with the feedback credential (a PAT, or a
+// GitHub App through NewAppClient) and the `owner/repo` slug, then reuses it for
+// every submission.
 //
-// The PAT is held in memory only. It is never logged. The String() shape on
-// Config redacts it (see config.go).
+// The credential is held in memory only. It is never logged. The String() shape
+// on Config redacts it (see config.go).
 type Client struct {
 	httpClient *http.Client
-	token      string
-	repoSlug   string // "owner/repo"
-	baseURL    string // overridable for tests
+	token      string          // PAT; empty when app is set
+	app        *appCredentials // nil when a PAT is used
+	repoSlug   string          // "owner/repo"
+	baseURL    string          // overridable for tests
 }
 
 // NewClient constructs a Client. `repoSlug` is the `owner/repo` shape (e.g.
-// "Concord-Voice/Concord-Voice-Feedback"). `token` is a fine-scoped PAT with
+// "Concord-Voice/Feedback"). `token` is a fine-scoped PAT with
 // `issues:write` on the target repo.
 func NewClient(token, repoSlug string) *Client {
 	return &Client{
@@ -79,7 +85,7 @@ func NewClient(token, repoSlug string) *Client {
 
 // CreateIssue POSTs an issue to the feedback repo and returns the response.
 //
-// Errors fall into two categories:
+// Errors fall into three categories:
 //  1. Transport errors (network unreachable, DNS fail, TLS error) — returned
 //     as-is wrapped with `github: transport: %w`. The caller's handler
 //     surfaces HTTP 502 to the client and logs the underlying.
@@ -87,26 +93,44 @@ func NewClient(token, repoSlug string) *Client {
 //     response body (truncated to 200 bytes). The caller surfaces HTTP 502;
 //     the client never sees the GitHub error body directly (it could leak
 //     repo-internal info on a misconfig).
+//  3. No GitHub App token — returned as `github: app token: %w` before any issue
+//     request is sent. There is no fallback to another credential.
 func (c *Client) CreateIssue(ctx context.Context, req IssueRequest) (*IssueResponse, error) {
-	body, err := json.Marshal(req)
+	token, err := c.bearer(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("github: marshal request: %w", err)
+		return nil, err
+	}
+	var issue IssueResponse
+	if err := c.post(ctx, "/repos/"+c.repoSlug+"/issues", token, req, &issue); err != nil {
+		var status *issueAPIStatusError
+		if errors.As(err, &status) && status.status == http.StatusUnauthorized {
+			c.forgetAppToken(token)
+		}
+		return nil, err
+	}
+	return &issue, nil
+}
+
+// post sends one JSON request to the GitHub REST API and decodes the response.
+func (c *Client) post(ctx context.Context, path, bearer string, in, out any) error {
+	body, err := json.Marshal(in)
+	if err != nil {
+		return fmt.Errorf("github: marshal request: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/repos/%s/issues", c.baseURL, c.repoSlug)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("github: build request: %w", err)
+		return fmt.Errorf("github: build request: %w", err)
 	}
 	httpReq.Header.Set("Accept", "application/vnd.github+json")
-	httpReq.Header.Set("Authorization", "Bearer "+c.token)
+	httpReq.Header.Set("Authorization", "Bearer "+bearer)
 	httpReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("User-Agent", "concord-feedback-bot")
 
-	resp, err := c.httpClient.Do(httpReq) // #nosec G704 -- False positive: host is c.baseURL (trusted GitHub API base from config) and repoSlug is operator-configured; user content is in the POST body, not the URL.
+	resp, err := c.httpClient.Do(httpReq) // #nosec G704 -- False positive: host is c.baseURL (trusted GitHub API base from config) and the path is operator-configured; user content is in the POST body, not the URL.
 	if err != nil {
-		return nil, fmt.Errorf("github: transport: %w", err)
+		return fmt.Errorf("github: transport: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -115,12 +139,11 @@ func (c *Client) CreateIssue(ctx context.Context, req IssueRequest) (*IssueRespo
 		// surface this to the end-user (handlers.go returns a generic 502);
 		// it is logged for the operator.
 		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
-		return nil, &issueAPIStatusError{status: resp.StatusCode, body: string(bodyBytes)}
+		return &issueAPIStatusError{status: resp.StatusCode, body: string(bodyBytes)}
 	}
 
-	var issue IssueResponse
-	if err := json.NewDecoder(resp.Body).Decode(&issue); err != nil {
-		return nil, fmt.Errorf("github: decode response: %w", err)
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("github: decode response: %w", err)
 	}
-	return &issue, nil
+	return nil
 }

@@ -8542,7 +8542,13 @@ paths:
         enable submission by configuring their feedback repository and FEEDBACK_PAT.
 
 
-        Development configurations with an empty repository or FEEDBACK_PAT use
+        The server files issues either with FEEDBACK_PAT or as a GitHub App with
+        FEEDBACK_APP_CLIENT_ID, FEEDBACK_APP_INSTALLATION_ID and
+        FEEDBACK_APP_PRIVATE_KEY_B64 (the base64-encoded PEM key). Setting both
+        stops startup. The self-host bundle passes only FEEDBACK_PAT.
+
+
+        Development configurations with an empty repository or credential use
         the dev stub, which logs the assembled issue body and returns `{dev: true}`
         without filing a real issue. Production credential validation still applies.
 
@@ -8687,7 +8693,7 @@ paths:
                   dev:
                     type: boolean
                     description: True when a development configuration logged the
-                      issue body instead of filing it (repository or FEEDBACK_PAT unset).
+                      issue body instead of filing it (repository or credential unset).
         '400':
           description: Invalid request body or screenshot attachment (including ownership, expiry, and upload state)
         '401':
