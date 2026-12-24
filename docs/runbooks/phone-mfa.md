@@ -266,7 +266,9 @@ Each phone request is bound to one account, purpose, signed challenge and
 enrolled-factor revision. Concord Voice keeps one live delivery operation for a
 destination across replicas. A retry reuses the same ceremony and rate budget.
 The normal manual cooldown is 30 seconds, and a ceremony permits at most three
-application sends. Account, route, IP, and operation budgets can also refuse a
+application sends. A refused first send ends its operation, so a fresh request
+in the same ceremony counts again; the account, number and IP budgets still limit
+it. An IPv6 /64 is one IP. Account, route, IP, and operation budgets can also refuse a
 send or retry with 429 and `Retry-After`; wait for that value rather than
 starting a parallel ceremony. Twilio-managed fallback does not create a second
 application send.

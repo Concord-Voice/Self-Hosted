@@ -116,7 +116,9 @@ the other route, and `Retry-After: 30` is a minimum, because the send budgets ca
 Enrollment accepts any number, so a reason reveals something about it, such as "landline". The old fence was per
 number and never limited trying many. The real limits stay: password and MFA step-up, 3 requests per 15 minutes per
 user, and 3 sends per 15 minutes per account, number and source. `phone_opted_out` can hint at earlier use of a number;
-that is accepted, because its owner needs the message. A refused attempt also stops locking someone else's number.
+that is accepted, because its owner needs the message. A number that is verified on another account still answers 409
+instead of the refusal. A refused number is no longer fenced, so that check can be repeated within the same limits; this
+is accepted too. A refused attempt also stops locking someone else's number.
 
 ## 6. PR B: consent record
 
