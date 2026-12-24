@@ -33,6 +33,8 @@ const (
 	otherAccount             = "44444444-4444-4444-8444-444444444444"
 	objectID                 = "55555555-5555-4555-8555-555555555555"
 	otherObject              = "66666666-6666-4666-8666-666666666666"
+	inputPath                = "/input/"
+	versionPath              = "submission_fields/4"
 	actor                    = "77777777-7777-4777-8777-777777777777"
 	otherActor               = "88888888-8888-4888-8888-888888888888"
 	contextCitation          = "ADR-0051 Canonical non-authority context"
@@ -242,7 +244,7 @@ func credentialCases() {
 		{"short-salt", "salt_b64", b64(salt[:15])},
 		{"invalid-password-utf8", "password_utf8_b64", b64([]byte{0xff})},
 	} {
-		reject("credential/derive/"+bad.name, "credential", "derive", cite, replace(deriveBase, bad.key, bad.value), rejection{"credential/derive/base", "replace", "/input/" + bad.key, bad.key, "validate", "invalid_field"})
+		reject("credential/derive/"+bad.name, "credential", "derive", cite, replace(deriveBase, bad.key, bad.value), rejection{"credential/derive/base", "replace", inputPath + bad.key, bad.key, "validate", "invalid_field"})
 	}
 	base := obj(field("authenticated_realm", realm), field("descriptor_b64", b64(descriptor(realm, subject, 1, salt, 65536, 3, 4))))
 	out := obj(field("realm", realm), field("subject_b64", b64(subject)), field("generation", 1), field("salt_b64", b64(salt)), field("m_kib", 65536), field("t", 3), field("p", 4))
@@ -299,7 +301,7 @@ func legacyProofCases() {
 		{"long-nonce", "nonce_b64", invalidField, b64(fixed(33, 0x70))},
 		{"invalid-password-utf8", "password_utf8_b64", invalidField, b64([]byte{0xff})},
 	} {
-		reject("credential/legacy-proof/"+bad.name, "credential", legacyProof, legacyProofCitation, replace(base, bad.key, bad.value), rejection{"credential/legacy-proof/base", "replace", "/input/" + bad.key, bad.key, "validate", bad.reason})
+		reject("credential/legacy-proof/"+bad.name, "credential", legacyProof, legacyProofCitation, replace(base, bad.key, bad.value), rejection{"credential/legacy-proof/base", "replace", inputPath + bad.key, bad.key, "validate", bad.reason})
 	}
 }
 
@@ -359,17 +361,17 @@ func upgradeProofCases() {
 	}{
 		{"missing-field", "truncate", "submission_fields", encoded[:len(encoded)-1]},
 		{"extra-field", "insert", "submission_fields", append(append([]string{}, encoded...), "")},
-		{"leading-zero-version", "replace", "submission_fields/4", withField(4, "03")},
-		{"data-at-version-zero", "replace", "submission_fields/4", withField(4, "0")},
+		{"leading-zero-version", "replace", versionPath, withField(4, "03")},
+		{"data-at-version-zero", "replace", versionPath, withField(4, "0")},
 		{"last-pair-at-version-zero", "replace", "submission_fields/12", withField(12, "0")},
-		{"version-too-large", "replace", "submission_fields/4", withField(4, "9007199254740992")},
+		{"version-too-large", "replace", versionPath, withField(4, "9007199254740992")},
 		{"short-secret", "replace", "secret_b64", b64(secret[:31])},
 		{"long-secret", "replace", "secret_b64", b64(fixed(33, 0xa0))},
 		{"short-ticket", "replace", "ticket_b64", b64(ticket[:31])},
 		{"long-ticket", "replace", "ticket_b64", b64(fixed(33, 0x80))},
 	} {
 		key, _, _ := strings.Cut(bad.path, "/")
-		reject("credential/upgrade-proof/"+bad.name, "credential", upgradeProof, upgradeCitation, replace(in, key, bad.value), rejection{upgradeProofBase, bad.kind, "/input/" + bad.path, key, "validate", invalidField})
+		reject("credential/upgrade-proof/"+bad.name, "credential", upgradeProof, upgradeCitation, replace(in, key, bad.value), rejection{upgradeProofBase, bad.kind, inputPath + bad.path, key, "validate", invalidField})
 	}
 }
 
