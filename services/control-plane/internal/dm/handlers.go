@@ -2237,9 +2237,10 @@ func (h *Handler) transferMemberRemovalCreator(
 	return newCreatorID, nil
 }
 
-// removeMemberRows deletes the member's participant and voice rows and returns
-// the conversation's current epoch for the key_revocation cue. Its caller
-// records the departure's ledger row in the same transaction.
+// removeMemberRows deletes the member's participant, voice and pending key
+// request rows and returns the conversation's current epoch for the
+// key_revocation cue. Its caller records the departure's ledger row in the
+// same transaction.
 func removeMemberRows(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -2249,6 +2250,10 @@ func removeMemberRows(
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM dm_voice_participants WHERE conversation_id = $1 AND user_id = $2`, convID, targetID.String()); err != nil {
 		return 0, fmt.Errorf("delete voice participant: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM dm_pending_key_requests WHERE conversation_id = $1 AND user_id = $2`, convID, targetID.String()); err != nil {
+		return 0, fmt.Errorf("delete pending key request: %w", err)
 	}
 	result, err := tx.ExecContext(ctx,
 		`DELETE FROM dm_participants WHERE conversation_id = $1 AND user_id = $2`, convID, targetID.String())

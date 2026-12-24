@@ -156,10 +156,10 @@ func parsePendingKeysPage(c *gin.Context, cursors pendingCursorCodec) (limit int
 // arm returns a request only to a holder of the channel's active epoch: an
 // active initial-distribution marker pins its successor epoch and stays
 // creator-only; otherwise the active epoch is the newer of the surviving
-// wrapped-key rows and the revocation ledger. The DM arm returns another
-// participant's request only to a holder of the conversation's current epoch,
-// because a fulfiller wraps the key it holds and the server stamps the row at
-// the current epoch.
+// wrapped-key rows and the revocation ledger. The DM arm returns a current
+// participant's request only to another holder of the conversation's current
+// epoch, because a fulfiller wraps the key it holds and the server stamps the
+// row at the current epoch.
 const pendingCandidatesQuery = `
 	SELECT u.source, u.id, u.context_id, u.user_id, u.key_version, u.created_at
 	FROM (
@@ -188,6 +188,10 @@ const pendingCandidatesQuery = `
 		WHERE dpkr.user_id != $1
 		  AND dck.key_version = (
 			SELECT MAX(key_version) FROM dm_channel_keys WHERE conversation_id = dpkr.conversation_id
+		  )
+		  AND EXISTS (
+			SELECT 1 FROM dm_participants dp
+			WHERE dp.conversation_id = dpkr.conversation_id AND dp.user_id = dpkr.user_id
 		  )
 	) u
 	WHERE $2::timestamptz IS NULL

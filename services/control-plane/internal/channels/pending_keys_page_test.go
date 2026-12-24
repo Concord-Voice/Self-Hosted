@@ -222,6 +222,20 @@ func TestPendingKeys_MixedSourcesStableOrder(t *testing.T) {
 	}
 }
 
+func TestPendingKeys_DMRequesterMustBeParticipant(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "pkpartown")
+	peer := ts.CreateTestUser(t, "pkpartpeer")
+	outsider := ts.CreateTestUser(t, "pkpartout")
+	conv := ts.CreateDMConversation(t, owner.ID, peer.ID)
+	ts.SeedDMKey(t, conv, owner.ID, 1)
+	seedPendingDMRequestAt(t, ts, conv, outsider.ID, pendingSeedBase)
+	want := seedPendingDMRequestAt(t, ts, conv, peer.ID, pendingSeedBase.Add(time.Millisecond))
+
+	page := getPendingPage(t, ts, owner.AccessToken, pendingQuery(100, ""))
+	assert.Equal(t, []string{want}, page.ids, "only a current participant's request is offered")
+}
+
 func TestPendingKeys_ScanCapAdvancesCursor(t *testing.T) {
 	ts, owner, serverID, channelID := setupEncryptedChannel(t)
 	// Non-members cannot view the channel, so their 1,200 rows are invisible.
