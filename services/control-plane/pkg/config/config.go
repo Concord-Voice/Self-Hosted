@@ -399,6 +399,9 @@ type Config struct {
 	StorageSecretKey string // Secret key // #nosec G101 -- config field, loaded from env
 	StorageUseSSL    bool   // Use TLS for the storage connection
 	StorageBucket    string // Bucket name for media storage (e.g. "concord-media")
+	// StorageDiskPath is a directory on the disk MinIO writes to, for the disk
+	// occupancy gate. Empty means MinIO shares the host's root disk.
+	StorageDiskPath string
 	// UploadMaxSize is UPLOAD_MAX_SIZE: a self-hosted instance's own per-file
 	// attachment cap in bytes, 0 when unset. Read it through InstanceUploadLimit.
 	UploadMaxSize int64
@@ -650,6 +653,7 @@ func Load() (*Config, error) {
 		StorageSecretKey:            getEnvAlias("STORAGE_SECRET_KEY", "MINIO_SECRET_KEY", devMinIOSecretKey), // #nosec G101 -- env var name, not a secret
 		StorageUseSSL:               getEnvAlias("STORAGE_USE_SSL", "MINIO_USE_SSL", "false") == "true",
 		StorageBucket:               getEnvAlias("STORAGE_BUCKET", "MINIO_BUCKET", "concord-media"),
+		StorageDiskPath:             getEnv("STORAGE_DISK_PATH", ""),
 		UploadMaxSize:               uploadMaxSize,
 		// Cloudflare R2 attachment-bucket credential (ADR-0038). Managed SaaS
 		// production requires the pair for every provision and restart, regardless

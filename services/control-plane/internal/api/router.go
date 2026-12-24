@@ -845,6 +845,7 @@ func wireMediaHandler(
 	watermark := dependencies.MediaDiskWatermark
 	if watermark == nil {
 		watermark = media.NewDiskWatermark(config.IsSelfHostedInstance(cfg.InstanceType), log)
+		watermark.SetStorePath(cfg.StorageDiskPath)
 	}
 	watermark.SetSecurityEvents(dependencies.SecurityEvents)
 	handler.SetDiskWatermark(watermark)
