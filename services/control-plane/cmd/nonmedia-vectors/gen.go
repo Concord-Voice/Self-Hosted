@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
@@ -38,11 +39,11 @@ const (
 	attachmentV4             = "attachment-v4"
 	splitAuthWrapV1          = "split-auth-wrap-v1"
 	domainSeparationCitation = "ADR-0051 Credential domain separation"
-	passwordScalars          = "password-scalars"
+	passwordScalars          = "password-scalars" // pragma: allowlist secret
 	descriptorBase           = "credential/descriptor/base"
 	descriptorInputPath      = "/input/descriptor_b64"
 	serverSelectedV2         = "server-selected-v2"
-	accountKeyPurpose        = "account-rsa-oaep4096-pss-sha256"
+	accountKeyPurpose        = "account-rsa-oaep4096-pss-sha256" // pragma: allowlist secret
 	recoveryPrefsWrapV1      = "recovery-prefs-wrap-v1"
 	preferencesPurpose       = "preferences-aes256-gcm"
 	aeadEncryptPrefix        = "aead/encrypt/"
@@ -57,6 +58,12 @@ const (
 	attachmentParseBase      = "context/parse/attachment-v4/base"
 	ambiguousCommit          = "ambiguous-commit"
 	requestConflict          = "request-conflict"
+	legacyProofCitation      = "ADR-0051 Legacy login proof"
+	upgradeCitation          = "ADR-0051 Credential upgrade"
+	legacyProof              = "legacy-proof"
+	upgradeChallenge         = "upgrade-challenge"
+	upgradeProof             = "upgrade-proof"
+	invalidField             = "invalid_field"
 )
 
 type entry struct {
@@ -187,7 +194,9 @@ func envelope(format string, nonce, sealed, fileNonce []byte) []byte {
 	return []byte(prefix + b64(append(append([]byte{}, nonce...), sealed...)))
 }
 func credential(password []byte, realm string, subject []byte, generation uint64, salt []byte) (root, auth, wrap, prefs []byte) {
-	root = argon2.IDKey(password, salt, 3, 65536, 4, 32)
+	// The label keeps root apart from every legacy Argon2id output of the same
+	// password, whose salt is exactly 16 bytes.
+	root = argon2.IDKey(password, append(append([]byte{}, salt...), "concord-credential-root-v1\x00"...), 3, 65536, 4, 32)
 	bind := append([]byte("concord-credential-bind-v1\x00"+realm), subject...)
 	var gen [8]byte
 	binary.BigEndian.PutUint64(gen[:], generation)
@@ -247,6 +256,96 @@ func credentialCases() {
 	reject("credential/descriptor/zero-generation", "credential", "descriptor", cite, replace(base, "descriptor_b64", b64(descriptor(realm, subject, 0, salt, 65536, 3, 4))), rejection{descriptorBase, "replace", descriptorInputPath, "generation", "parse", "malformed_descriptor"})
 	trailingField := jsonBytes([]any{splitAuthWrapV1, realm, b64(subject), 1, b64(salt), 65536, 3, 4, "extra"})
 	reject("credential/descriptor/trailing-field", "credential", "descriptor", cite, replace(base, "descriptor_b64", b64(trailingField)), rejection{descriptorBase, "insert", descriptorInputPath, "descriptor_b64", "parse", "malformed_descriptor"})
+}
+
+func hmac256(key []byte, parts ...[]byte) []byte {
+	h := hmac.New(sha256.New, key)
+	h.Write(bytes.Join(parts, nil))
+	return h.Sum(nil)
+}
+func sum256(b []byte) []byte { h := sha256.Sum256(b); return h[:] }
+
+func legacyProofCases() {
+	// The salt equals the one in credential/derive/base: verifier and root must differ.
+	password, salt, subject, email, nonce := []byte("páss"), fixed(16, 0x50), fixed(32, 0x30), []byte("user@example.invalid"), fixed(32, 0x70)
+	verifier := argon2.IDKey(password, salt, 3, 65536, 4, 32)
+	digest := sum256(email)
+	proof := hmac256(verifier, []byte("concord-legacy-login-v1\x00"+realm), subject, digest, nonce)
+	base := obj(field("password_utf8_b64", b64(password)), field("m_kib", 65536), field("t", 3), field("p", 4), field("legacy_salt_b64", b64(salt)), field("realm", realm), field("subject_b64", b64(subject)), field("email_utf8_b64", b64(email)), field("nonce_b64", b64(nonce)))
+	accept("credential/legacy-proof/base", "credential", legacyProof, legacyProofCitation, base, obj(field("verifier_b64", b64(verifier)), field("email_digest_b64", b64(digest)), field("proof_b64", b64(proof))))
+	for _, bad := range []struct {
+		name, key, reason string
+		value             any
+	}{
+		{"weak-parameters", "m_kib", "weak_parameters", 32768},
+		{"weak-iterations", "t", "weak_parameters", 2},
+		{"other-parallelism", "p", "weak_parameters", 2},
+		{"short-salt", "legacy_salt_b64", invalidField, b64(salt[:15])},
+		{"long-salt", "legacy_salt_b64", invalidField, b64(fixed(17, 0x50))},
+		{"short-subject", "subject_b64", invalidField, b64(subject[:31])},
+		{"empty-email", "email_utf8_b64", invalidField, ""},
+		{"short-nonce", "nonce_b64", invalidField, b64(nonce[:31])},
+		{"invalid-password-utf8", "password_utf8_b64", invalidField, b64([]byte{0xff})},
+	} {
+		reject("credential/legacy-proof/"+bad.name, "credential", legacyProof, legacyProofCitation, replace(base, bad.key, bad.value), rejection{"credential/legacy-proof/base", "replace", "/input/" + bad.key, bad.key, "validate", bad.reason})
+	}
+}
+
+func upgradeProofCases() {
+	ticket, secret := fixed(32, 0x80), fixed(32, 0xa0)
+	ticketDigest := sum256(ticket)
+	challenge := func(tag string, digest, secret []byte) []byte {
+		return bytes.Join([][]byte{[]byte(tag + "\x00"), digest, secret}, nil)
+	}
+	const tag = "concord-upgrade-challenge-v1"
+	good := challenge(tag, ticketDigest, secret)
+	base := obj(field("ticket_b64", b64(ticket)), field("challenge_b64", b64(good)))
+	accept("credential/upgrade-challenge/base", "credential", upgradeChallenge, upgradeCitation, base, obj(field("ticket_digest_b64", b64(ticketDigest)), field("secret_b64", b64(secret))))
+	for _, bad := range []struct {
+		name, semantic, kind string
+		value                []byte
+	}{
+		{"wrong-tag", "tag", "replace", challenge("concord-upgrade-challenge-v2", ticketDigest, secret)},
+		{"wrong-ticket", "ticket_digest", "replace", challenge(tag, sum256(secret), secret)},
+		{"short-secret", "secret", "truncate", good[:len(good)-1]},
+		{"trailing-byte", "secret", "insert", append(append([]byte{}, good...), 0)},
+		{"bare-key", "challenge_b64", "replace", secret},
+	} {
+		reject("credential/upgrade-challenge/"+bad.name, "credential", upgradeChallenge, upgradeCitation, replace(base, "challenge_b64", b64(bad.value)), rejection{"credential/upgrade-challenge/base", bad.kind, "/input/challenge_b64", bad.semantic, "authenticate", "invalid_challenge"})
+	}
+
+	_, auth, _, _ := credential([]byte("páss"), realm, fixed(32, 0x30), 2, fixed(16, 0x50))
+	// The exact UTF-8 text of each submitted value, in the order the ADR fixes.
+	fields := []string{
+		account, string(descriptor(realm, fixed(32, 0x30), 2, fixed(16, 0x50), 65536, 3, 4)),
+		base64.RawURLEncoding.EncodeToString(auth), b64([]byte("synthetic wrapped private key")),
+		"3", b64([]byte("synthetic preferences")),
+		"0", "",
+		"2", b64([]byte("synthetic friend organization")),
+		"5", "",
+		"1", b64([]byte("synthetic presence overrides")),
+	}
+	submission := []byte("concord-upgrade-submission-v1\x00")
+	encoded := make([]string, len(fields))
+	for i, f := range fields {
+		submission = binary.BigEndian.AppendUint32(submission, uint32(len(f))) // #nosec G115 -- fixed short fixtures.
+		submission = append(submission, f...)
+		encoded[i] = b64([]byte(f))
+	}
+	digest := sum256(submission)
+	proof := hmac256(secret, []byte("concord-upgrade-proof-v1\x00"), ticketDigest, digest)
+	in := obj(field("ticket_b64", b64(ticket)), field("secret_b64", b64(secret)), field("submission_fields", encoded))
+	accept("credential/upgrade-proof/base", "credential", upgradeProof, upgradeCitation, in, obj(field("submission_digest_b64", b64(digest)), field("proof_b64", b64(proof))))
+	reject("credential/upgrade-proof/missing-field", "credential", upgradeProof, upgradeCitation, replace(in, "submission_fields", encoded[:len(encoded)-1]), rejection{"credential/upgrade-proof/base", "truncate", "/input/submission_fields", "submission_fields", "validate", invalidField})
+	withVersion := func(v string) []string {
+		out := append([]string{}, encoded...)
+		out[4] = b64([]byte(v))
+		return out
+	}
+	reject("credential/upgrade-proof/leading-zero-version", "credential", upgradeProof, upgradeCitation, replace(in, "submission_fields", withVersion("03")), rejection{"credential/upgrade-proof/base", "replace", "/input/submission_fields/4", "submission_fields", "validate", invalidField})
+	reject("credential/upgrade-proof/data-at-version-zero", "credential", upgradeProof, upgradeCitation, replace(in, "submission_fields", withVersion("0")), rejection{"credential/upgrade-proof/base", "replace", "/input/submission_fields/4", "submission_fields", "validate", invalidField})
+	reject("credential/upgrade-proof/short-secret", "credential", upgradeProof, upgradeCitation, replace(in, "secret_b64", b64(secret[:31])), rejection{"credential/upgrade-proof/base", "replace", "/input/secret_b64", "secret_b64", "validate", invalidField})
+	reject("credential/upgrade-proof/short-ticket", "credential", upgradeProof, upgradeCitation, replace(in, "ticket_b64", b64(ticket[:31])), rejection{"credential/upgrade-proof/base", "replace", "/input/ticket_b64", "ticket_b64", "validate", invalidField})
 }
 
 type tagFixture struct {
@@ -455,43 +554,11 @@ func uniformityCases() {
 		// All descriptor bytes are public synthetic fixtures; none includes the probe identity.
 		subject, salt := fixed(32, byte(0xa0+i)), fixed(16, byte(0xc0+i))
 		in := obj(field("account_class", class), field("probe_public_account_uuid", otherObject), field("descriptor_b64", b64(descriptor(realm, subject, 1, salt, 65536, 3, 4))), field("proof_verdict", "wrong"))
-		out := obj(field("descriptor_shape", "split-auth-wrap-v1-fixed"), field("failed_proof_status", 401), field("failed_proof_shape", "opaque-continuation-v1"), field("failed_proof_error_class", "invalid-credentials"), field("attempt_charge", 1))
+		out := obj(field("descriptor_shape", "split-auth-wrap-v1-fixed"), field("failed_proof_status", 401), field("failed_proof_shape", "login-failure-v1"), field("failed_proof_error_class", "invalid-credentials"), field("attempt_charge", 1))
 		accept("policy/descriptor-uniformity/"+class, "policy", "descriptor-uniformity", cite, in, out)
 	}
 }
 
-type legacyDecisionInput struct {
-	device, protocol, proof  string
-	realmMatch, accountMatch bool
-	freshness                string
-	notExpired, continuation bool
-}
-
-func legacyInput(p legacyDecisionInput) ordered {
-	return obj(field("device_state", p.device), field("account_protocol", p.protocol), field("authority_proof", p.proof), field("realm_match", p.realmMatch), field("account_match", p.accountMatch), field("freshness", p.freshness), field("not_expired", p.notExpired), field("control_plane_continuation", p.continuation))
-}
-func generatedLegacyDecision(protocol, proof string, realmMatch, accountMatch bool, freshness string, notExpired, continuation bool) (string, string) {
-	switch {
-	case protocol != "legacy":
-		return "deny", "not-legacy"
-	case proof == "absent":
-		return "deny", "missing-authority-proof"
-	case proof == "invalid":
-		return "deny", "invalid-authority-proof"
-	case freshness != "current":
-		return "deny", "stale-authority-proof"
-	case !accountMatch:
-		return "deny", "wrong-account"
-	case !realmMatch:
-		return "deny", "wrong-realm"
-	case !notExpired:
-		return "deny", "expired-proof"
-	case !continuation:
-		return "deny", "no-continuation"
-	default:
-		return "submit-raw-password", "eligible"
-	}
-}
 func policyOutput(decision, reason string) ordered {
 	return obj(field("decision", decision), field("reason", reason))
 }
@@ -500,18 +567,6 @@ func slot(b bool) string {
 		return "t"
 	}
 	return "f"
-}
-func addLegacy(name string, in ordered) {
-	p := func(key string) any {
-		for _, e := range in {
-			if e.key == key {
-				return e.value
-			}
-		}
-		panic(key)
-	}
-	decision, reason := generatedLegacyDecision(p("account_protocol").(string), p("authority_proof").(string), p("realm_match").(bool), p("account_match").(bool), p("freshness").(string), p("not_expired").(bool), p("control_plane_continuation").(bool))
-	accept(name, "policy", "legacy-continuation", "ADR-0051 Credential domain separation and Migration and activation", in, policyOutput(decision, reason))
 }
 func combinations(dimensions [][]any, visit func([]any)) {
 	values := make([]any, len(dimensions))
@@ -527,42 +582,6 @@ func combinations(dimensions [][]any, visit func([]any)) {
 		}
 	}
 	walk(0)
-}
-func legacyCases() {
-	base := legacyInput(legacyDecisionInput{"existing", "legacy", "verified", true, true, "current", true, true})
-	for _, named := range []struct {
-		name    string
-		changes []entry
-	}{
-		{"eligible", nil},
-		{"forged-split", []entry{field("account_protocol", "split")}},
-		{"invalid-proof", []entry{field("authority_proof", "invalid")}},
-		{"existing-device-no-proof", []entry{field("authority_proof", "absent")}},
-		{"stale-post-upgrade", []entry{field("freshness", "stale")}},
-		{"wrong-account", []entry{field("account_match", false)}},
-		{"wrong-realm", []entry{field("realm_match", false)}},
-		{"expired-proof", []entry{field("not_expired", false)}},
-		{"no-continuation", []entry{field("control_plane_continuation", false)}},
-		{"fresh-device-no-proof", []entry{field("device_state", "fresh"), field("authority_proof", "absent")}},
-		{"fresh-device-invalid-proof", []entry{field("device_state", "fresh"), field("authority_proof", "invalid")}},
-	} {
-		in := base
-		for _, change := range named.changes {
-			in = replace(in, change.key, change.value)
-		}
-		addLegacy("policy/legacy-continuation/"+named.name, in)
-	}
-	combinations([][]any{
-		{"existing", "fresh"}, {"legacy", "split"}, {"verified", "absent", "invalid"},
-		{true, false}, {true, false}, {"current", "stale"}, {true, false}, {true, false},
-	}, func(v []any) {
-		device, protocol, proof := v[0].(string), v[1].(string), v[2].(string)
-		realmMatch, accountMatch := v[3].(bool), v[4].(bool)
-		freshness := v[5].(string)
-		notExpired, continuation := v[6].(bool), v[7].(bool)
-		name := fmt.Sprintf("policy/legacy-continuation/matrix/%s/%s/%s/%s/%s/%s/%s/%s", device, protocol, proof, slot(realmMatch), slot(accountMatch), freshness, slot(notExpired), slot(continuation))
-		addLegacy(name, legacyInput(legacyDecisionInput{device, protocol, proof, realmMatch, accountMatch, freshness, notExpired, continuation}))
-	})
 }
 func upgradeInput(prior, authorization string, match, mfa bool, commit string) ordered {
 	return obj(field("prior_state", prior), field("authorization_state", authorization), field("request_match", match), field("mfa_complete", mfa), field("commit_state", commit))
@@ -642,9 +661,10 @@ func upgradeCases() {
 func generate(source []byte) []byte {
 	cases = nil
 	credentialCases()
+	legacyProofCases()
+	upgradeProofCases()
 	allContextCases()
 	uniformityCases()
-	legacyCases()
 	upgradeCases()
 	var body bytes.Buffer
 	for i, v := range cases {

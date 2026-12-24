@@ -45,6 +45,10 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Recovery:** Setting up a new Recovery Circle, or changing a saved one, is now paused, as Recovery Circle recovery already was. A saved one is kept and still shown, and the API can still delete it. API: `PUT /api/v1/mfa/recovery-circle` answers `503` `recovery_circle_paused` and stores nothing.
 - **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 
+### Removed
+
+- **Authentication:** Removed the unused credential-authority v2 codec and its test vectors. The proposal in ADR-0051 no longer lets an app send its raw password in any case, so the proof that the codec described is not needed.
+
 ### Fixed
 
 - **Encryption:** A pending key request in a group DM is now deleted when its requester leaves or is removed, and the pending list no longer offers a request from someone who is not in the DM.

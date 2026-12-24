@@ -9,7 +9,7 @@ const corpusBytes = readFileSync(
   new URL('../../../../../docs/design/nonmedia-e2ee-v1-vectors.json', import.meta.url)
 );
 const corpusPin =
-  '4a16bb107203d840152ce432bcbeda286c7ecb79b2b519713eebb2d3701589433f54fad511d0e52b439ea230d49833e2';
+  'a3d3b5bb705997408d3dd831c0c248552f122c62149f8f1b83cbd67a1a7e9c68f1e378a3fd94cb1552ffffc9e6615d29'; // pragma: allowlist secret
 const sha384 = (bytes: Uint8Array): string => createHash('sha384').update(bytes).digest('hex');
 if (sha384(corpusBytes) !== corpusPin)
   throw new Error('ADR-0051 corpus SHA-384 mismatch before parse');
@@ -236,13 +236,9 @@ function classifyReject(v: V): string {
   if (v.suite === 'credential' && v.operation === 'derive') {
     const subject = unb64(get(v, 'subject_b64'));
     const salt = unb64(get(v, 'salt_b64'));
-    let utf8Valid = true;
-    try {
-      new TextDecoder('utf-8', { fatal: true }).decode(unb64(get(v, 'password_utf8_b64')));
-    } catch {
-      utf8Valid = false;
-    }
-    if (subject.length !== 32 || salt.length !== 16 || !utf8Valid) return 'validate/invalid_field';
+    const password = unb64(get(v, 'password_utf8_b64'));
+    if (subject.length !== 32 || salt.length !== 16 || !isUtf8(password))
+      return 'validate/invalid_field';
   }
   if (v.suite === 'credential' && v.operation === 'descriptor') {
     const raw = unb64(get(v, 'descriptor_b64')).toString();
@@ -267,6 +263,35 @@ function classifyReject(v: V): string {
     }
     if (d[5] !== 65536 || d[6] !== 3 || d[7] !== 4) return 'validate/weak_parameters';
     if (d[1] !== get(v, 'authenticated_realm')) return 'validate/wrong_realm';
+  }
+  if (v.suite === 'credential' && v.operation === 'legacy-proof') {
+    if (v.input.m_kib !== 65536 || v.input.t !== 3 || v.input.p !== 4)
+      return 'validate/weak_parameters';
+    if (
+      unb64(get(v, 'legacy_salt_b64')).length !== 16 ||
+      unb64(get(v, 'subject_b64')).length !== 32 ||
+      unb64(get(v, 'email_utf8_b64')).length === 0 ||
+      unb64(get(v, 'nonce_b64')).length !== 32 ||
+      !isUtf8(unb64(get(v, 'password_utf8_b64')))
+    )
+      return 'validate/invalid_field';
+  }
+  if (v.suite === 'credential' && v.operation === 'upgrade-challenge') {
+    const challenge = unb64(get(v, 'challenge_b64'));
+    const head = Buffer.concat([
+      utf8('concord-upgrade-challenge-v1\0'),
+      sha256(unb64(get(v, 'ticket_b64'))),
+    ]);
+    if (challenge.length !== head.length + 32 || !challenge.subarray(0, head.length).equals(head))
+      return 'authenticate/invalid_challenge';
+  }
+  if (v.suite === 'credential' && v.operation === 'upgrade-proof') {
+    if (
+      unb64(get(v, 'ticket_b64')).length !== 32 ||
+      unb64(get(v, 'secret_b64')).length !== 32 ||
+      !validSubmission((v.input.submission_fields as string[]).map((f) => unb64(f).toString()))
+    )
+      return 'validate/invalid_field';
   }
   if (v.suite === 'context' && v.operation === 'encode') {
     const tag = get(v, 'tag');
@@ -347,17 +372,28 @@ function classifyReject(v: V): string {
   }
   throw new Error(`rejecting vector did not reject: ${v.name}`);
 }
-function legacyPolicy(input: Record<string, unknown>): [string, string] {
-  if (input.account_protocol !== 'legacy') return ['deny', 'not-legacy'];
-  if (input.authority_proof === 'absent') return ['deny', 'missing-authority-proof'];
-  if (input.authority_proof === 'invalid') return ['deny', 'invalid-authority-proof'];
-  if (input.freshness !== 'current') return ['deny', 'stale-authority-proof'];
-  if (!input.account_match) return ['deny', 'wrong-account'];
-  if (!input.realm_match) return ['deny', 'wrong-realm'];
-  if (!input.not_expired) return ['deny', 'expired-proof'];
-  if (!input.control_plane_continuation) return ['deny', 'no-continuation'];
-  return ['submit-raw-password', 'eligible'];
-}
+const sha256 = (bytes: Uint8Array): Buffer => createHash('sha256').update(bytes).digest();
+const hmac256 = (key: Buffer, ...parts: Uint8Array[]): Buffer =>
+  createHmac('sha256', key).update(Buffer.concat(parts)).digest();
+const isUtf8 = (bytes: Uint8Array): boolean => {
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return true;
+  } catch {
+    return false;
+  }
+};
+// Fields 4 to 13 are five pairs of an expected version and a ciphertext.
+const validSubmission = (fields: string[]): boolean =>
+  fields.length === 14 &&
+  [4, 6, 8, 10, 12].every(
+    (i) => /^(0|[1-9]\d*)$/.test(fields[i]) && (fields[i] !== '0' || fields[i + 1] === '')
+  );
+const u32be = (n: number): Buffer => {
+  const out = Buffer.alloc(4);
+  out.writeUInt32BE(n);
+  return out;
+};
 function upgradePolicy(input: Record<string, unknown>): [string, string] {
   if (input.commit_state === 'ambiguous') return ['reconcile', 'ambiguous-commit'];
   if (!input.mfa_complete) return ['deny', 'mfa-required'];
@@ -430,7 +466,7 @@ describe('ADR-0051 shared byte vectors', () => {
         const root = Buffer.from(
           await argon2id({
             password,
-            salt,
+            salt: Buffer.concat([salt, utf8('concord-credential-root-v1\0')]),
             iterations: 3,
             memorySize: 65536,
             parallelism: 4,
@@ -453,6 +489,67 @@ describe('ADR-0051 shared byte vectors', () => {
         );
         expect(b64(expand(prk, 'concord-wrap-key-v1')), v.name).toBe(v.expect.outputs?.wrap_b64);
         expect(b64(expand(prk, 'concord-prefs-key-v1')), v.name).toBe(v.expect.outputs?.prefs_b64);
+      } else if (v.operation === 'legacy-proof') {
+        const verifier = Buffer.from(
+          await argon2id({
+            password: unb64(get(v, 'password_utf8_b64')),
+            salt: unb64(get(v, 'legacy_salt_b64')),
+            iterations: 3,
+            memorySize: 65536,
+            parallelism: 4,
+            hashLength: 32,
+            outputType: 'binary',
+          })
+        );
+        const emailDigest = sha256(unb64(get(v, 'email_utf8_b64')));
+        const proof = hmac256(
+          verifier,
+          utf8('concord-legacy-login-v1\0' + get(v, 'realm')),
+          unb64(get(v, 'subject_b64')),
+          emailDigest,
+          unb64(get(v, 'nonce_b64'))
+        );
+        expect(v.expect.outputs, v.name).toEqual({
+          verifier_b64: b64(verifier),
+          email_digest_b64: b64(emailDigest),
+          proof_b64: b64(proof),
+        });
+      } else if (v.operation === 'upgrade-challenge') {
+        const ticketDigest = sha256(unb64(get(v, 'ticket_b64')));
+        const secret = unb64(v.expect.outputs?.secret_b64 as string);
+        expect(secret.length, v.name).toBe(32);
+        expect(b64(ticketDigest), v.name).toBe(v.expect.outputs?.ticket_digest_b64);
+        expect(get(v, 'challenge_b64'), v.name).toBe(
+          b64(Buffer.concat([utf8('concord-upgrade-challenge-v1\0'), ticketDigest, secret]))
+        );
+      } else if (v.operation === 'upgrade-proof') {
+        const fields = (v.input.submission_fields as string[]).map(unb64);
+        const text = fields.map(String);
+        expect(validSubmission(text), v.name).toBe(true);
+        expect(text[0], v.name).toMatch(/^[0-9a-f-]{36}$/);
+        expect(text[1], v.name).toMatch(/^\["split-auth-wrap-v1",/);
+        expect(text[2], v.name).toMatch(/^[\w-]{43}$/);
+        expect(text.slice(3).map((f) => (/^\d$/.test(f) ? f : unb64(f).toString()))).toEqual([
+          'synthetic wrapped private key',
+          ...['3', 'synthetic preferences', '0', '', '2', 'synthetic friend organization'],
+          ...['5', '', '1', 'synthetic presence overrides'],
+        ]);
+        const digest = sha256(
+          Buffer.concat([
+            utf8('concord-upgrade-submission-v1\0'),
+            ...fields.flatMap((field) => [u32be(field.length), field]),
+          ])
+        );
+        const proof = hmac256(
+          unb64(get(v, 'secret_b64')),
+          utf8('concord-upgrade-proof-v1\0'),
+          sha256(unb64(get(v, 'ticket_b64'))),
+          digest
+        );
+        expect(v.expect.outputs, v.name).toEqual({
+          submission_digest_b64: b64(digest),
+          proof_b64: b64(proof),
+        });
       } else if (v.operation === 'descriptor') {
         const d = JSON.parse(unb64(get(v, 'descriptor_b64')).toString()) as unknown[];
         expect(d[0], v.name).toBe('split-auth-wrap-v1');
@@ -533,21 +630,16 @@ describe('ADR-0051 shared byte vectors', () => {
       expect(classifyReject(v), v.name).toBe(`${v.expect.stage}/${v.expect.reason}`);
       count++;
     }
-    expect(count).toBe(132);
+    expect(count).toBe(151);
   });
 
   it('independently evaluates every policy outcome and descriptor shape', () => {
     const uniform: Record<string, unknown>[] = [];
-    let legacy = 0;
     let upgrades = 0;
     for (const v of corpus.vectors.filter((candidate) => candidate.suite === 'policy')) {
       const out = v.expect.outputs;
       expect(v.expect.verdict, v.name).toBe('accept');
-      if (v.operation === 'legacy-continuation') {
-        const [decision, reason] = legacyPolicy(v.input);
-        expect([out?.decision, out?.reason], v.name).toEqual([decision, reason]);
-        if (v.name.includes('/matrix/')) legacy++;
-      } else if (v.operation === 'upgrade-outcome') {
+      if (v.operation === 'upgrade-outcome') {
         const [decision, reason] = upgradePolicy(v.input);
         expect([out?.decision, out?.reason], v.name).toEqual([decision, reason]);
         if (v.name.includes('/matrix/')) upgrades++;
@@ -585,7 +677,6 @@ describe('ADR-0051 shared byte vectors', () => {
         uniform.push(out as Record<string, unknown>);
       }
     }
-    expect(legacy).toBe(384);
     expect(upgrades).toBe(96);
     expect(uniform).toHaveLength(3);
     expect(uniform[1]).toEqual(uniform[0]);

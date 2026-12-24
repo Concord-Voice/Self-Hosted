@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -153,42 +154,6 @@ func TestCorpusHasClosedObjectShapesAndUniqueNames(t *testing.T) {
 	}
 }
 
-func TestCorpusExhaustivelyPinsLegacyContinuationPolicy(t *testing.T) {
-	vectors := policyVectors(t, "legacy-continuation")
-	for _, device := range []string{"existing", "fresh"} {
-		for _, protocol := range []string{"legacy", "split"} {
-			for _, proof := range []string{"verified", "absent", "invalid"} {
-				for _, realm := range []bool{true, false} {
-					for _, account := range []bool{true, false} {
-						for _, freshness := range []string{"current", "stale"} {
-							for _, notExpired := range []bool{true, false} {
-								for _, continuation := range []bool{true, false} {
-									name := fmt.Sprintf("policy/legacy-continuation/matrix/%s/%s/%s/%s/%s/%s/%s/%s", device, protocol, proof, boolSlot(realm), boolSlot(account), freshness, boolSlot(notExpired), boolSlot(continuation))
-									v, ok := vectors[name]
-									if !ok {
-										t.Fatalf("missing required legacy policy vector %q", name)
-									}
-									input := object(t, v.Input)
-									mustEqualJSON(t, input, "device_state", device)
-									mustEqualJSON(t, input, "account_protocol", protocol)
-									mustEqualJSON(t, input, "authority_proof", proof)
-									mustEqualJSON(t, input, "realm_match", realm)
-									mustEqualJSON(t, input, "account_match", account)
-									mustEqualJSON(t, input, "freshness", freshness)
-									mustEqualJSON(t, input, "not_expired", notExpired)
-									mustEqualJSON(t, input, "control_plane_continuation", continuation)
-									decision, reason := legacyDecision(protocol, proof, realm, account, freshness, notExpired, continuation)
-									assertPolicyExpect(t, v.Expect, decision, reason)
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
 func TestCorpusContainsClosedRequiredCaseManifest(t *testing.T) {
 	var c corpus
 	decodeCorpus(t, readFile(t, filepath.Join(repositoryRoot(t), corpusRelativePath)), &c)
@@ -266,9 +231,6 @@ func TestCorpusContainsClosedRequiredCaseManifest(t *testing.T) {
 	for _, class := range []string{"split", "legacy", "unknown"} {
 		requireNamedVector(t, byName, "policy/descriptor-uniformity/"+class, "policy", "descriptor-uniformity")
 	}
-	for _, name := range []string{"eligible", "forged-split", "invalid-proof", "existing-device-no-proof", "stale-post-upgrade", "wrong-account", "wrong-realm", "expired-proof", "no-continuation", "fresh-device-no-proof", "fresh-device-invalid-proof"} {
-		requireNamedVector(t, byName, "policy/legacy-continuation/"+name, "policy", "legacy-continuation")
-	}
 	for _, name := range []string{"fresh-authorization", "fresh-request-conflict", "already-split", "replay", "request-conflict", "mfa-required", "ambiguous-commit", "expired-authorization", "missing-authorization"} {
 		requireNamedVector(t, byName, "policy/upgrade-outcome/"+name, "policy", "upgrade-outcome")
 	}
@@ -319,7 +281,7 @@ func TestCorpusPositiveVectorsMatchIndependentGoPrimitives(t *testing.T) {
 		if !ok || generation < 1 || generation != float64(uint64(generation)) {
 			t.Fatalf("invalid generation %#v", input["generation"])
 		}
-		root := argon2.IDKey(password, salt, 3, 65536, 4, 32)
+		root := argon2.IDKey(password, []byte(string(salt)+"concord-credential-root-v1\x00"), 3, 65536, 4, 32)
 		var generationBytes [8]byte
 		binary.BigEndian.PutUint64(generationBytes[:], uint64(generation))
 		bind := append([]byte("concord-credential-bind-v1\x00"+stringValue(t, input["realm"])), subject...)
@@ -402,6 +364,88 @@ func TestEveryPositiveCryptoBaseMatchesIndependentGoPrimitives(t *testing.T) {
 	}
 }
 
+// The named rejections pin the reason each malformed sign-in or upgrade input
+// must fail with, and the positive cases are recomputed without the generator.
+func TestSignInProofVectorsMatchIndependentGoPrimitives(t *testing.T) {
+	vectors := corpusVectorsByName(t)
+	for name, want := range map[string]string{
+		"legacy-proof/weak-iterations": "validate/weak_parameters", "legacy-proof/other-parallelism": "validate/weak_parameters",
+		"upgrade-proof/leading-zero-version": "validate/invalid_field", "upgrade-proof/data-at-version-zero": "validate/invalid_field",
+		"legacy-proof/weak-parameters": "validate/weak_parameters", "legacy-proof/short-salt": "validate/invalid_field",
+		"legacy-proof/long-salt": "validate/invalid_field", "legacy-proof/short-subject": "validate/invalid_field",
+		"legacy-proof/empty-email": "validate/invalid_field", "legacy-proof/short-nonce": "validate/invalid_field",
+		"legacy-proof/invalid-password-utf8": "validate/invalid_field",
+		"upgrade-challenge/wrong-tag":        "authenticate/invalid_challenge", "upgrade-challenge/wrong-ticket": "authenticate/invalid_challenge",
+		"upgrade-challenge/short-secret": "authenticate/invalid_challenge", "upgrade-challenge/trailing-byte": "authenticate/invalid_challenge",
+		"upgrade-challenge/bare-key":  "authenticate/invalid_challenge",
+		"upgrade-proof/missing-field": "validate/invalid_field", "upgrade-proof/short-secret": "validate/invalid_field",
+		"upgrade-proof/short-ticket": "validate/invalid_field",
+	} {
+		stage, reason, _ := strings.Cut(want, "/")
+		operation, _, _ := strings.Cut(name, "/")
+		assertRejectCategory(t, requireNamedVector(t, vectors, "credential/"+name, "credential", operation), stage, reason)
+	}
+	sha := func(b []byte) []byte { sum := sha256.Sum256(b); return sum[:] }
+	bytesOf := func(m map[string]any, key string) []byte { return mustBase64(t, m[key]) }
+
+	v := requireNamedVector(t, vectors, "credential/legacy-proof/base", "credential", "legacy-proof")
+	in, out := object(t, v.Input), acceptedOutputs(t, v)
+	verifier := argon2.IDKey(bytesOf(in, "password_utf8_b64"), bytesOf(in, "legacy_salt_b64"), 3, 65536, 4, 32)
+	message := "concord-legacy-login-v1\x00" + stringValue(t, in["realm"]) + string(bytesOf(in, "subject_b64")) + string(sha(bytesOf(in, "email_utf8_b64"))) + string(bytesOf(in, "nonce_b64"))
+	assertEncodedOutput(t, out, "verifier_b64", verifier, base64.StdEncoding)
+	derived := requireNamedVector(t, vectors, "credential/derive/base", "credential", "derive")
+	derivedInput := object(t, derived.Input)
+	if derivedInput["salt_b64"] != in["legacy_salt_b64"] || derivedInput["password_utf8_b64"] != in["password_utf8_b64"] {
+		t.Fatal("legacy proof and derivation must share a password and a salt")
+	}
+	if acceptedOutputs(t, derived)["root_b64"] == out["verifier_b64"] {
+		t.Fatal("the split root equals the legacy password hash")
+	}
+	assertEncodedOutput(t, out, "email_digest_b64", sha(bytesOf(in, "email_utf8_b64")), base64.StdEncoding)
+	assertEncodedOutput(t, out, "proof_b64", hmacSHA256(verifier, []byte(message)), base64.StdEncoding)
+
+	v = requireNamedVector(t, vectors, "credential/upgrade-challenge/base", "credential", "upgrade-challenge")
+	in, out = object(t, v.Input), acceptedOutputs(t, v)
+	ticketDigest := sha(bytesOf(in, "ticket_b64"))
+	assertEncodedOutput(t, out, "ticket_digest_b64", ticketDigest, base64.StdEncoding)
+	want := "concord-upgrade-challenge-v1\x00" + string(ticketDigest) + string(bytesOf(out, "secret_b64"))
+	if string(bytesOf(in, "challenge_b64")) != want || len(bytesOf(out, "secret_b64")) != 32 {
+		t.Fatal("upgrade challenge is not tag, ticket digest and a 32-byte secret")
+	}
+
+	v = requireNamedVector(t, vectors, "credential/upgrade-proof/base", "credential", "upgrade-proof")
+	in, out = object(t, v.Input), acceptedOutputs(t, v)
+	fields := arrayValue(t, in["submission_fields"])
+	if len(fields) != 14 {
+		t.Fatalf("upgrade submission has %d fields, want 14", len(fields))
+	}
+	// Every position is pinned here, so a swap in the generator fails.
+	for i, prefix := range []string{
+		"33333333", `["split-auth-wrap-v1",`, "", b64Text("synthetic wrapped private key"),
+		"3", b64Text("synthetic preferences"), "0", "", "2", b64Text("synthetic friend organization"),
+		"5", "", "1", b64Text("synthetic presence overrides"),
+	} {
+		if got := string(mustBase64(t, fields[i])); !strings.HasPrefix(got, prefix) || (i > 3 && got != prefix) {
+			t.Fatalf("upgrade submission field %d is %q", i, got)
+		}
+	}
+	submission := []byte("concord-upgrade-submission-v1\x00")
+	for _, f := range fields {
+		raw := mustBase64(t, f)
+		if len(raw) > 255 {
+			t.Fatal("the fixture must keep every field under 256 bytes")
+		}
+		submission = append(submission, 0, 0, 0, byte(len(raw))) // #nosec G115 -- bounded above.
+		submission = append(submission, raw...)
+	}
+	digest := sha(submission)
+	assertEncodedOutput(t, out, "submission_digest_b64", digest, base64.StdEncoding)
+	proofInput := "concord-upgrade-proof-v1\x00" + string(sha(bytesOf(in, "ticket_b64"))) + string(digest)
+	assertEncodedOutput(t, out, "proof_b64", hmacSHA256(bytesOf(in, "secret_b64"), []byte(proofInput)), base64.StdEncoding)
+}
+
+func b64Text(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+
 func TestPasswordScalarVectorsUseIndependentStrictUTF16(t *testing.T) {
 	for name, v := range corpusVectorsByName(t) {
 		if v.Suite != "credential" || v.Operation != "password-scalars" {
@@ -464,7 +508,7 @@ func assertCredentialDerivation(t *testing.T, v vector) {
 	if !ok || generation < 1 || generation != float64(uint64(generation)) {
 		t.Fatalf("invalid generation %#v", input["generation"])
 	}
-	root := argon2.IDKey(password, salt, 3, 65536, 4, 32)
+	root := argon2.IDKey(password, []byte(string(salt)+"concord-credential-root-v1\x00"), 3, 65536, 4, 32)
 	var generationBytes [8]byte
 	binary.BigEndian.PutUint64(generationBytes[:], uint64(generation))
 	bind := append([]byte("concord-credential-bind-v1\x00"+stringValue(t, input["realm"])), subject...)
@@ -922,29 +966,6 @@ func assertContextParseCandidateMutation(t *testing.T, v vector, vectors map[str
 
 func assertNamedPolicyPredicates(t *testing.T, vectors map[string]vector) {
 	t.Helper()
-	legacyBase := map[string]any{"device_state": "existing", "account_protocol": "legacy", "authority_proof": "verified", "realm_match": true, "account_match": true, "freshness": "current", "not_expired": true, "control_plane_continuation": true}
-	legacy := map[string]map[string]any{
-		"eligible":                   legacyBase,
-		"forged-split":               policyInput(legacyBase, map[string]any{"account_protocol": "split"}),
-		"invalid-proof":              policyInput(legacyBase, map[string]any{"authority_proof": "invalid"}),
-		"existing-device-no-proof":   policyInput(legacyBase, map[string]any{"authority_proof": "absent"}),
-		"stale-post-upgrade":         policyInput(legacyBase, map[string]any{"freshness": "stale"}),
-		"wrong-account":              policyInput(legacyBase, map[string]any{"account_match": false}),
-		"wrong-realm":                policyInput(legacyBase, map[string]any{"realm_match": false}),
-		"expired-proof":              policyInput(legacyBase, map[string]any{"not_expired": false}),
-		"no-continuation":            policyInput(legacyBase, map[string]any{"control_plane_continuation": false}),
-		"fresh-device-no-proof":      policyInput(legacyBase, map[string]any{"device_state": "fresh", "authority_proof": "absent"}),
-		"fresh-device-invalid-proof": policyInput(legacyBase, map[string]any{"device_state": "fresh", "authority_proof": "invalid"}),
-	}
-	for name, predicate := range legacy {
-		v := requireNamedVector(t, vectors, "policy/legacy-continuation/"+name, "policy", "legacy-continuation")
-		input := object(t, v.Input)
-		mustEqualPolicyInput(t, input, predicate)
-		decision, reason := legacyDecision(
-			stringValue(t, input["account_protocol"]), stringValue(t, input["authority_proof"]), boolValue(t, input["realm_match"]), boolValue(t, input["account_match"]), stringValue(t, input["freshness"]), boolValue(t, input["not_expired"]), boolValue(t, input["control_plane_continuation"]),
-		)
-		assertPolicyExpect(t, v.Expect, decision, reason)
-	}
 	upgradeBase := map[string]any{"prior_state": "legacy", "authorization_state": "fresh", "request_match": true, "mfa_complete": true, "commit_state": "none"}
 	upgrade := map[string]map[string]any{
 		"fresh-authorization":    upgradeBase,
@@ -1035,28 +1056,6 @@ func assertPolicyExpect(t *testing.T, raw json.RawMessage, decision, reason stri
 	}
 }
 
-func legacyDecision(protocol, proof string, realm, account bool, freshness string, notExpired, continuation bool) (string, string) {
-	switch {
-	case protocol != "legacy":
-		return "deny", "not-legacy"
-	case proof == "absent":
-		return "deny", "missing-authority-proof"
-	case proof != "verified":
-		return "deny", "invalid-authority-proof"
-	case freshness != "current":
-		return "deny", "stale-authority-proof"
-	case !account:
-		return "deny", "wrong-account"
-	case !realm:
-		return "deny", "wrong-realm"
-	case !notExpired:
-		return "deny", "expired-proof"
-	case !continuation:
-		return "deny", "no-continuation"
-	default:
-		return "submit-raw-password", "eligible"
-	}
-}
 func upgradeDecision(prior, authorization string, match, mfa bool, commit string) (string, string) {
 	switch {
 	case commit == "ambiguous":
@@ -1111,6 +1110,9 @@ func assertClosedOperationShape(t *testing.T, v vector) {
 		"credential/password-scalars":  {"utf16_units_hex"},
 		"credential/derive":            {"password_utf8_b64", "realm", "subject_b64", "generation", "salt_b64"},
 		"credential/descriptor":        {"authenticated_realm", "descriptor_b64"},
+		"credential/legacy-proof":      {"password_utf8_b64", "m_kib", "t", "p", "legacy_salt_b64", "realm", "subject_b64", "email_utf8_b64", "nonce_b64"},
+		"credential/upgrade-challenge": {"ticket_b64", "challenge_b64"},
+		"credential/upgrade-proof":     {"ticket_b64", "secret_b64", "submission_fields"},
 		"context/encode":               {"tag", "context_fields"},
 		"context/parse":                {"context_b64"},
 		"aead/encrypt":                 {"format", "key_b64", "nonce_b64", "context_b64", "plaintext_b64"},
@@ -1118,13 +1120,15 @@ func assertClosedOperationShape(t *testing.T, v vector) {
 		"rsa-label/derive":             {"context_fields"},
 		"rsa-label/verify":             {"context_fields", "candidate_label_b64"},
 		"policy/descriptor-uniformity": {"account_class", "probe_public_account_uuid", "descriptor_b64", "proof_verdict"},
-		"policy/legacy-continuation":   {"device_state", "account_protocol", "authority_proof", "realm_match", "account_match", "freshness", "not_expired", "control_plane_continuation"},
 		"policy/upgrade-outcome":       {"prior_state", "authorization_state", "request_match", "mfa_complete", "commit_state"},
 	}
 	outputKeys := map[string][]string{
 		"credential/password-scalars":  {"password_utf8_b64"},
 		"credential/derive":            {"root_b64", "auth_b64", "wrap_b64", "prefs_b64"},
 		"credential/descriptor":        {"realm", "subject_b64", "generation", "salt_b64", "m_kib", "t", "p"},
+		"credential/legacy-proof":      {"verifier_b64", "email_digest_b64", "proof_b64"},
+		"credential/upgrade-challenge": {"ticket_digest_b64", "secret_b64"},
+		"credential/upgrade-proof":     {"submission_digest_b64", "proof_b64"},
 		"context/encode":               {"context_b64"},
 		"context/parse":                {"tag", "context_fields"},
 		"aead/encrypt":                 {"envelope_b64"},
@@ -1132,7 +1136,6 @@ func assertClosedOperationShape(t *testing.T, v vector) {
 		"rsa-label/derive":             {"label_b64"},
 		"rsa-label/verify":             {},
 		"policy/descriptor-uniformity": {"descriptor_shape", "failed_proof_status", "failed_proof_shape", "failed_proof_error_class", "attempt_charge"},
-		"policy/legacy-continuation":   {"decision", "reason"},
 		"policy/upgrade-outcome":       {"decision", "reason"},
 	}
 	want, ok := inputKeys[v.Suite+"/"+v.Operation]
@@ -1200,7 +1203,7 @@ func assertVectorMutation(t *testing.T, v vector, seen map[string]vector) {
 	if path == "/input/"+semantic {
 		parentInput := object(t, parent.Input)
 		childInput := object(t, v.Input)
-		if parentInput[semantic] == childInput[semantic] {
+		if reflect.DeepEqual(parentInput[semantic], childInput[semantic]) {
 			t.Fatalf("vector %q mutation did not change %q", v.Name, semantic)
 		}
 	}
