@@ -1234,8 +1234,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
         '400':
-          description: Invalid body, data loss not acknowledged, weak password, or malformed base64 key
-            material
+          description: Invalid body, data loss not acknowledged, weak password, or key material that is
+            not valid base64 or not the required public key form
           content:
             application/json:
               schema:
@@ -6980,14 +6980,15 @@ paths:
         revoke the only epoch anyone held.
 
         The claimed key_version must be exactly the current epoch plus one. For a rotation — a
-        conversation that already has an epoch — the caller must also hold the current epoch,
-        wrapped_keys must cover every participant, and every wrapped_key_versions entry must still
+        conversation that already has an epoch — the caller must also hold the current epoch (unless
+        no participant holds it any more),
+        wrapped_keys must cover every participant whose stored public key is usable, and every wrapped_key_versions entry must still
         match that participant''s identity key (a mismatch refuses the whole batch rather than
         committing a successor that strands them). On every request wrapped_key_versions is
         required and must name exactly the wrapped_keys recipients at version 1 or higher; a map
         that does not is refused with 400 before the rotation budget is reserved. The first distribution (key_version 1 on a
-        conversation with no key) carries neither the current-epoch holder requirement nor the
-        every-participant coverage requirement, and revokes nothing. On a group
+        conversation with no key) has no current-epoch holder requirement, may omit only
+        the caller, and revokes nothing. On a group
         conversation only the creator or an admin-role participant may rotate. key_fingerprint is
         accepted and ignored for DM contexts.
 
@@ -7060,7 +7061,7 @@ paths:
                     type: integer
         '400':
           description: Invalid conversation ID, invalid or missing body, or a batch that does not cover
-            every participant (`missing` counts them); a `wrapped_key_versions` map that does not name exactly the
+            every participant whose stored public key is usable (`missing` counts them); a `wrapped_key_versions` map that does not name exactly the
             `wrapped_keys` recipients at version 1 or higher returns `wrapped_key_versions_invalid`
             with a `reason` (`WrappedKeyVersionsError`); two spellings of one recipient inside one map
             return `Duplicate wrapped-key recipient`.
@@ -7071,7 +7072,7 @@ paths:
                 - $ref: '#/components/schemas/Error'
                 - $ref: '#/components/schemas/WrappedKeyVersionsError'
         '403':
-          description: The caller does not hold the current epoch, or is a group member without creator
+          description: The caller does not hold the current epoch while another participant does, or is a group member without creator
             or admin authority (`Error`); or a Desktop client (no `X-Concord-Client-Platform`) whose
             `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
             gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
@@ -8041,7 +8042,7 @@ paths:
                         type: string
                         format: date-time
         '404':
-          description: No key found for this context (`code` NO_KEY_YET, with `pending` true). On the channel path `pending` is true whether or not enrollment succeeded; a refused or timed-out enroll is retried on the next fetch. A `?version` request for any epoch other than the newest issued one (the higher of the newest wrapped epoch and the newest revocation successor) answers `pending` false and enrolls nothing, because a rewrap only ever delivers the issued epoch. Or the caller's current DM epoch is revoked (`code` REVOKED_EPOCH, with `successor_epoch` naming the ledger's replacement so the client can claim it)
+          description: No key found for this context (`code` NO_KEY_YET, with `pending` true). On the channel path `pending` is true whether or not enrollment succeeded; a refused or timed-out enroll is retried on the next fetch. A `?version` request for any epoch other than the newest issued one (the higher of the newest wrapped epoch and the newest revocation successor) answers `pending` false and enrolls nothing, because a rewrap only ever delivers the issued epoch. Or the caller's current DM epoch is revoked (`code` REVOKED_EPOCH, with `successor_epoch` naming the ledger's replacement so the client can claim it). A participant with no DM key also gets REVOKED_EPOCH when the newest epoch is revoked and no participant holds it
           content:
             application/json:
               schema:
@@ -8066,13 +8067,14 @@ paths:
         DM successor claims: a `key_version` one above the conversation''s current
         epoch claims its successor. A fenced successor (one a `dm_key_revocations`
         row already names, such as after a member departure) may be completed by any
-        participant holding the current epoch, with no rotation budget. Any other
+        participant holding the current epoch, or by any participant when none holds it,
+        with no rotation budget. Any other
         successor of an established epoch is an unfenced rotation: in a group only
         the creator or an admin may claim it (403 otherwise), and it spends the
         per-conversation rotation budget shared with
         `POST /dm/conversations/{id}/rotate-key` (429 with `Retry-After` when spent,
         503 when the budget cannot be reserved). Completeness counts only participants
-        that have an encryption key.
+        whose stored public key is usable. The first epoch may omit only the caller.
 
         '
       security:
@@ -8151,7 +8153,9 @@ paths:
                 error: Too many wrapped keys
         '403':
           description: On a channel context, the caller lacks the channel key or an active initial
-            distribution is restricted to its creator (`Error`); on either context, a Desktop client (no `X-Concord-Client-Platform`) whose
+            distribution is restricted to its creator (`Error`); on a DM context, the caller does not hold the
+            current epoch while another participant does, or an unfenced group rotation comes from a member
+            without creator or admin authority (`Error`); on either context, a Desktop client (no `X-Concord-Client-Platform`) whose
             `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
             gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
           content:
@@ -8169,7 +8173,7 @@ paths:
               example:
                 error: Request body too large
         '409':
-          description: A channel rotation batch omitted or mismatched the established key fingerprint, or the requested channel epoch has been revoked
+          description: A channel rotation batch omitted or mismatched the established key fingerprint, or the requested channel epoch has been revoked. On a DM context, the `key_version` is not the next epoch, or a batch for the current epoch includes a caller who already holds it and a participant who does not (the caller lost a concurrent claim)
           content:
             application/json:
               schema:
@@ -26947,7 +26951,7 @@ components:
           description: Must be true (user confirms they are 16+)
         public_key:
           type: string
-          description: Base64-encoded SPKI RSA-4096 public key; at most 1 KiB decoded
+          description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537; at most 1 KiB decoded
         wrapped_private_key:
           type: string
           maxLength: 43692
@@ -27297,7 +27301,8 @@ components:
         public_key:
           type: string
           format: byte
-          description: Base64-encoded SPKI public key matching the replacement private key
+          description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537,
+            matching the replacement private key
         current_password:
           type: string
           description: Current account password required for destructive step-up authentication
@@ -29882,6 +29887,7 @@ components:
         public_key:
           type: string
           format: byte
+          description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537
         acknowledge_data_loss:
           type: boolean
           description: Must be true — all encrypted message history is permanently lost
@@ -29930,6 +29936,7 @@ components:
         public_key:
           type: string
           format: byte
+          description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537
     SSOCompleteLinkRequest:
       type: object
       required:
