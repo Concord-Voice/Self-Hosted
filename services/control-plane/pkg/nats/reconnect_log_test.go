@@ -3,6 +3,7 @@ package nats
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"log"
 	"net"
 	"strings"
@@ -84,6 +85,25 @@ func TestDisconnectLogLineQuotesWhatTheServerSent(t *testing.T) {
 	// above would pass for any handler.
 	require.True(t, strings.Contains(logLineWith(logs.String(), disconnectedLine), marker),
 		"the disconnect line does not carry the text the server sent")
+}
+
+// CWE-117. The voice command client is a connection of its own. Without an
+// error handler, nats.go writes the server's -ERR text to stderr as it came, and
+// a carriage return with an erase-line code replaces the line a terminal shows.
+func TestVoiceCommandClientQuotesWhatTheServerSent(t *testing.T) {
+	logs := captureStandardLog(t)
+	server := startReconnectStub(t)
+	client, err := NewVoiceCommandClient(context.Background(), "nats://"+server.addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+
+	const marker = "forged-by-the-server"
+	_, err = server.nextConn(t).Write([]byte("-ERR 'Permissions Violation for Publish\r\x1b[2K" + marker + "\r'\r\n"))
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool { return logLineWith(logs.String(), marker) != "" },
+		10*time.Second, 10*time.Millisecond, "the server's text never reached the standard logger")
+	require.False(t, strings.ContainsAny(logs.String(), "\r\x1b"), "the log carries raw control characters")
 }
 
 func TestConnectedServerKeepsOnlyTheHost(t *testing.T) {
