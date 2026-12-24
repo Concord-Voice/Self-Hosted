@@ -31,6 +31,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	unitTestEmojiName     = "valid_name"
+	unitTestEmojiFileName = "a.png"
+)
+
 func init() {
 	gin.SetMode(gin.TestMode)
 }
@@ -277,7 +282,7 @@ func TestCreateEmoji_UnitValidation(t *testing.T) {
 		{
 			name:     "invalid emoji name too short",
 			fields:   map[string]string{"name": "a"},
-			fileName: "a.png",
+			fileName: unitTestEmojiFileName,
 			fileData: makeUnitPNG(t, 16, 16),
 			wantCode: http.StatusBadRequest,
 			wantBody: "invalid_emoji_name",
@@ -285,29 +290,29 @@ func TestCreateEmoji_UnitValidation(t *testing.T) {
 		{
 			name:     "invalid emoji name hyphen",
 			fields:   map[string]string{"name": "bad-name"},
-			fileName: "a.png",
+			fileName: unitTestEmojiFileName,
 			fileData: makeUnitPNG(t, 16, 16),
 			wantCode: http.StatusBadRequest,
 			wantBody: "invalid_emoji_name",
 		},
 		{
 			name:     "oversized mfa_code",
-			fields:   map[string]string{"name": "valid_name", "mfa_code": strings.Repeat("x", maxStepUpCodeLen+1)},
-			fileName: "a.png",
+			fields:   map[string]string{"name": unitTestEmojiName, "mfa_code": strings.Repeat("x", maxStepUpCodeLen+1)},
+			fileName: unitTestEmojiFileName,
 			fileData: makeUnitPNG(t, 16, 16),
 			wantCode: http.StatusBadRequest,
 			wantBody: errMsgInvalidRequestBody,
 		},
 		{
 			name:     "missing file",
-			fields:   map[string]string{"name": "valid_name"},
+			fields:   map[string]string{"name": unitTestEmojiName},
 			fileName: "",
 			wantCode: http.StatusBadRequest,
 			wantBody: "Missing or invalid emoji file",
 		},
 		{
 			name:     "file exceeds 2 MiB limit",
-			fields:   map[string]string{"name": "valid_name"},
+			fields:   map[string]string{"name": unitTestEmojiName},
 			fileName: "big.png",
 			fileData: make([]byte, media.EmojiMaxUploadBytes+1),
 			wantCode: http.StatusRequestEntityTooLarge,
@@ -315,7 +320,7 @@ func TestCreateEmoji_UnitValidation(t *testing.T) {
 		},
 		{
 			name:     "unsupported SVG image",
-			fields:   map[string]string{"name": "valid_name"},
+			fields:   map[string]string{"name": unitTestEmojiName},
 			fileName: "bad.svg",
 			fileData: []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`),
 			wantCode: http.StatusBadRequest,
@@ -323,7 +328,7 @@ func TestCreateEmoji_UnitValidation(t *testing.T) {
 		},
 		{
 			name:     "corrupt PNG image",
-			fields:   map[string]string{"name": "valid_name"},
+			fields:   map[string]string{"name": unitTestEmojiName},
 			fileName: "bad.png",
 			fileData: []byte("\x89PNG\r\n\x1a\ncorrupt"),
 			wantCode: http.StatusBadRequest,

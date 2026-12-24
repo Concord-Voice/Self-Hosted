@@ -227,7 +227,11 @@ func (r *OrphanReaper) claimedKeys(ctx context.Context, keys []string) (map[stri
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && r.log != nil {
+			r.log.Warn("Failed to close claimed keys rows", "error", closeErr)
+		}
+	}()
 	for rows.Next() {
 		var key string
 		if err := rows.Scan(&key); err != nil {

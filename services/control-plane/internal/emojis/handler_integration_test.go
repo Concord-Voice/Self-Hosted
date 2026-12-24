@@ -38,6 +38,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	testServersRoutePrefix  = "/api/v1/servers/"
+	testEmojisRouteSuffix   = "/emojis"
+	testMyEmojisRoute       = "/api/v1/users/me/emojis"
+	testEmojiNameTakenCode  = "emoji_name_taken"
+	testEmojiMIMEImagePNG   = "image/png"
+	testEmojiSampleFileName = "a.png"
+)
+
 type emojiMockStore struct {
 	mu      sync.Mutex
 	objects map[string][]byte
@@ -390,7 +399,7 @@ func TestListEmojis_OrderingAndAvailabilityFlipOnDowngradeAndReupgrade(t *testin
 	env.ts.AddMemberToServer(t, serverID, member.ID, "member")
 
 	// Non-member gets 403.
-	wOut := env.doJSON(http.MethodGet, "/api/v1/servers/"+serverID+"/emojis", outsider.AccessToken, nil)
+	wOut := env.doJSON(http.MethodGet, testServersRoutePrefix+serverID+testEmojisRouteSuffix, outsider.AccessToken, nil)
 	assert.Equal(t, http.StatusForbidden, wOut.Code)
 
 	// Seed 103 emojis with deterministic ascending created_at and tie-broken IDs.
@@ -402,7 +411,7 @@ func TestListEmojis_OrderingAndAvailabilityFlipOnDowngradeAndReupgrade(t *testin
 	}
 
 	// Mach 1 (limit 250): all 103 available in created_at ASC order.
-	w := env.doJSON(http.MethodGet, "/api/v1/servers/"+serverID+"/emojis", member.AccessToken, nil)
+	w := env.doJSON(http.MethodGet, testServersRoutePrefix+serverID+testEmojisRouteSuffix, member.AccessToken, nil)
 	require.Equal(t, http.StatusOK, w.Code)
 	var listResp struct {
 		Emojis []models.ServerEmoji `json:"emojis"`
@@ -420,7 +429,7 @@ func TestListEmojis_OrderingAndAvailabilityFlipOnDowngradeAndReupgrade(t *testin
 
 	// Downgrade to Groundspeed (limit 100): first 100 available, last 3 locked.
 	env.tiers.setTier(serverID, entitlements.TierGroundspeed)
-	wDown := env.doJSON(http.MethodGet, "/api/v1/servers/"+serverID+"/emojis", member.AccessToken, nil)
+	wDown := env.doJSON(http.MethodGet, testServersRoutePrefix+serverID+testEmojisRouteSuffix, member.AccessToken, nil)
 	require.Equal(t, http.StatusOK, wDown.Code)
 	testhelpers.ParseJSON(t, wDown, &listResp)
 	assert.Equal(t, 103, listResp.Count)
@@ -435,7 +444,7 @@ func TestListEmojis_OrderingAndAvailabilityFlipOnDowngradeAndReupgrade(t *testin
 
 	// Re-upgrade back to Mach 1: all 103 flip back to available.
 	env.tiers.setTier(serverID, entitlements.TierMach1)
-	wUp := env.doJSON(http.MethodGet, "/api/v1/servers/"+serverID+"/emojis", member.AccessToken, nil)
+	wUp := env.doJSON(http.MethodGet, testServersRoutePrefix+serverID+testEmojisRouteSuffix, member.AccessToken, nil)
 	require.Equal(t, http.StatusOK, wUp.Code)
 	testhelpers.ParseJSON(t, wUp, &listResp)
 	assert.Equal(t, 250, listResp.Limit)
@@ -462,7 +471,7 @@ func TestListMyEmojis_BatchedAcrossMultipleServers(t *testing.T) {
 	e2 := seedEmojiDirect(t, env.ts.DB, s2, other.ID, "s2_a", t0.Add(time.Minute), nil)
 	_ = seedEmojiDirect(t, env.ts.DB, s3, other.ID, "s3_secret", t0, nil)
 
-	w := env.doJSON(http.MethodGet, "/api/v1/users/me/emojis", user.AccessToken, nil)
+	w := env.doJSON(http.MethodGet, testMyEmojisRoute, user.AccessToken, nil)
 	require.Equal(t, http.StatusOK, w.Code)
 
 	var resp struct {
@@ -518,13 +527,13 @@ func TestCreateEmoji_CapAnimatedGIFDuplicateNameAndStorageCleanup(t *testing.T) 
 
 	// WS server_emoji_created broadcast observed.
 	wsFrame := wsObs.nextOfType(t, "server_emoji_created")
-	wsData := wsFrame["data"].(map[string]any)
+	wsData := testhelpers.JSONField[map[string]any](t, wsFrame, "data")
 	assert.Equal(t, serverID, wsData["server_id"])
 
 	// Duplicate name (case-insensitive after normalization) -> 409 emoji_name_taken.
 	wDup := env.doUpload(t, serverID, owner.AccessToken, "PARTY_GIF", "", "dup.png", makeEmojiPNGBytes(t, 32, 32))
 	require.Equal(t, http.StatusConflict, wDup.Code)
-	assert.Contains(t, wDup.Body.String(), "emoji_name_taken")
+	assert.Contains(t, wDup.Body.String(), testEmojiNameTakenCode)
 
 	// Seed 99 more emojis to reach Groundspeed cap of 100.
 	base := time.Now().UTC().Add(-150 * time.Minute)
@@ -692,7 +701,8 @@ func TestUpdateAndDeleteEmoji_LockedPromotionAuditAndWS(t *testing.T) {
 
 	// WS server_emoji_updated emitted.
 	updWS := wsObs.nextOfType(t, "server_emoji_updated")
-	assert.Equal(t, serverID, updWS["data"].(map[string]any)["server_id"])
+	updData := testhelpers.JSONField[map[string]any](t, updWS, "data")
+	assert.Equal(t, serverID, updData["server_id"])
 
 	// Audit log row written for emoji_updated.
 	var updAuditCount int
@@ -703,27 +713,27 @@ func TestUpdateAndDeleteEmoji_LockedPromotionAuditAndWS(t *testing.T) {
 	assert.Equal(t, 1, updAuditCount)
 
 	// Rename collision returns 409 emoji_name_taken.
-	wCol := env.doJSON(http.MethodPatch, "/api/v1/servers/"+serverID+"/emojis/"+lockedID, owner.AccessToken, map[string]any{
+	wCol := env.doJSON(http.MethodPatch, testServersRoutePrefix+serverID+testEmojisRouteSuffix+"/"+lockedID, owner.AccessToken, map[string]any{
 		"name": "em_000",
 	})
 	require.Equal(t, http.StatusConflict, wCol.Code)
-	assert.Contains(t, wCol.Body.String(), "emoji_name_taken")
+	assert.Contains(t, wCol.Body.String(), testEmojiNameTakenCode)
 
 	// Update nonexistent emoji -> 404.
-	wNF := env.doJSON(http.MethodPatch, "/api/v1/servers/"+serverID+"/emojis/"+uuid.NewString(), owner.AccessToken, map[string]any{
+	wNF := env.doJSON(http.MethodPatch, testServersRoutePrefix+serverID+testEmojisRouteSuffix+"/"+uuid.NewString(), owner.AccessToken, map[string]any{
 		"name": "no_such",
 	})
 	require.Equal(t, http.StatusNotFound, wNF.Code)
 
 	// Delete the active emoji (index 0); this promotes the 101st (lockedID) into the top 100.
-	wDel := env.doJSON(http.MethodDelete, "/api/v1/servers/"+serverID+"/emojis/"+activeID, owner.AccessToken, nil)
+	wDel := env.doJSON(http.MethodDelete, testServersRoutePrefix+serverID+testEmojisRouteSuffix+"/"+activeID, owner.AccessToken, nil)
 	require.Equal(t, http.StatusOK, wDel.Code, wDel.Body.String())
 	assert.False(t, env.store.hasObject(models.EmojiStorageKey(serverID, activeID)), "post-commit blob must be deleted")
 	assert.Contains(t, env.store.deletedKeys(), models.EmojiStorageKey(serverID, activeID))
 
 	// WS server_emoji_deleted emitted.
 	delWS := wsObs.nextOfType(t, "server_emoji_deleted")
-	delData := delWS["data"].(map[string]any)
+	delData := testhelpers.JSONField[map[string]any](t, delWS, "data")
 	assert.Equal(t, serverID, delData["server_id"])
 	assert.Equal(t, activeID, delData["emoji_id"])
 

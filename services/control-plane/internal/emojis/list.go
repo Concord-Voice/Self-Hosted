@@ -20,7 +20,7 @@ type myServerEmojis struct {
 // GET /api/v1/users/me/emojis
 func (h *Handler) ListMyEmojis(c *gin.Context) {
 	ctx := c.Request.Context()
-	userID := c.GetString("user_id")
+	userID := c.GetString(ctxKeyUserID)
 
 	rows, err := h.db.QueryContext(ctx, `
 		SELECT se.id, se.server_id, se.name, se.mime_type, se.file_size,
@@ -32,11 +32,11 @@ func (h *Handler) ListMyEmojis(c *gin.Context) {
 		ORDER BY se.server_id, se.created_at ASC, se.id ASC
 	`, userID)
 	if err != nil {
-		h.log.Error("Failed to query user emojis", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalError})
+		h.log.Error("Failed to query user emojis", jsonKeyError, err)
+		c.JSON(http.StatusInternalServerError, gin.H{jsonKeyError: errMsgInternalError})
 		return
 	}
-	defer func() { _ = rows.Close() }()
+	defer h.closeRows(rows)
 
 	serverIDs := make([]string, 0)
 	byServer := make(map[string][]models.ServerEmoji)
@@ -47,8 +47,8 @@ func (h *Handler) ListMyEmojis(c *gin.Context) {
 			&e.Width, &e.Height, &e.IsAnimated, &e.UploaderID,
 			&e.CreatedAt, &e.UpdatedAt,
 		); err != nil {
-			h.log.Error("Failed to scan user emoji", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalError})
+			h.log.Error("Failed to scan user emoji", jsonKeyError, err)
+			c.JSON(http.StatusInternalServerError, gin.H{jsonKeyError: errMsgInternalError})
 			return
 		}
 		if _, exists := byServer[e.ServerID]; !exists {
@@ -57,8 +57,8 @@ func (h *Handler) ListMyEmojis(c *gin.Context) {
 		byServer[e.ServerID] = append(byServer[e.ServerID], e)
 	}
 	if err := rows.Err(); err != nil {
-		h.log.Error("Failed to iterate user emojis", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalError})
+		h.log.Error("Failed to iterate user emojis", jsonKeyError, err)
+		c.JSON(http.StatusInternalServerError, gin.H{jsonKeyError: errMsgInternalError})
 		return
 	}
 
@@ -82,13 +82,13 @@ func (h *Handler) ListMyEmojis(c *gin.Context) {
 // ListEmojis returns all custom emojis for a server, annotated with availability.
 // GET /api/v1/servers/:id/emojis
 func (h *Handler) ListEmojis(c *gin.Context) {
-	serverUUID, ok := parseCanonicalUUID(c.Param("id"))
+	serverUUID, ok := parseCanonicalUUID(c.Param(paramServerID))
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: errMsgInvalidServerID})
 		return
 	}
 	serverID := serverUUID.String()
-	userID := c.GetString("user_id")
+	userID := c.GetString(ctxKeyUserID)
 	ctx := c.Request.Context()
 
 	var isMember bool
@@ -96,12 +96,12 @@ func (h *Handler) ListEmojis(c *gin.Context) {
 		`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
 		serverID, userID,
 	).Scan(&isMember); err != nil {
-		h.log.Error("Failed to check server membership for emojis", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalError})
+		h.log.Error("Failed to check server membership for emojis", jsonKeyError, err)
+		c.JSON(http.StatusInternalServerError, gin.H{jsonKeyError: errMsgInternalError})
 		return
 	}
 	if !isMember {
-		c.JSON(http.StatusForbidden, gin.H{"error": "Not a member of this server"})
+		c.JSON(http.StatusForbidden, gin.H{jsonKeyError: "Not a member of this server"})
 		return
 	}
 
@@ -117,11 +117,11 @@ func (h *Handler) ListEmojis(c *gin.Context) {
 		ORDER BY created_at ASC, id ASC
 	`, serverID)
 	if err != nil {
-		h.log.Error("Failed to query server emojis", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalError})
+		h.log.Error("Failed to query server emojis", jsonKeyError, err)
+		c.JSON(http.StatusInternalServerError, gin.H{jsonKeyError: errMsgInternalError})
 		return
 	}
-	defer func() { _ = rows.Close() }()
+	defer h.closeRows(rows)
 
 	emojis := make([]models.ServerEmoji, 0)
 	for rows.Next() {
@@ -131,15 +131,15 @@ func (h *Handler) ListEmojis(c *gin.Context) {
 			&e.Width, &e.Height, &e.IsAnimated, &e.UploaderID,
 			&e.CreatedAt, &e.UpdatedAt,
 		); err != nil {
-			h.log.Error("Failed to scan server emoji", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalError})
+			h.log.Error("Failed to scan server emoji", jsonKeyError, err)
+			c.JSON(http.StatusInternalServerError, gin.H{jsonKeyError: errMsgInternalError})
 			return
 		}
 		emojis = append(emojis, e)
 	}
 	if err := rows.Err(); err != nil {
-		h.log.Error("Failed to iterate server emojis", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalError})
+		h.log.Error("Failed to iterate server emojis", jsonKeyError, err)
+		c.JSON(http.StatusInternalServerError, gin.H{jsonKeyError: errMsgInternalError})
 		return
 	}
 

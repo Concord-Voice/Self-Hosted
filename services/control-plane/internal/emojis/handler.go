@@ -38,6 +38,19 @@ const (
 	errMsgEmojiNotFound      = "Emoji not found"
 	errMsgServerNotFound     = "Server not found"
 	errMsgCheckManagePerm    = "Failed to check manage server permission"
+	errMsgInvalidEmojiName   = "Invalid emoji name"
+
+	errCodeInvalidEmojiName = "invalid_emoji_name"
+	errCodeEmojiNameTaken   = "emoji_name_taken"
+
+	jsonKeyError    = "error"
+	jsonKeyCode     = "code"
+	jsonKeyEmoji    = "emoji"
+	jsonKeyServerID = "server_id"
+	jsonKeyEmojiID  = "emoji_id"
+	ctxKeyUserID    = "user_id"
+	paramServerID   = "id"
+	paramEmojiID    = "emoji_id"
 )
 
 var (
@@ -127,18 +140,38 @@ func computeAvailability(emojis []models.ServerEmoji, limit int) {
 	}
 }
 
+func (h *Handler) rollbackTx(tx *sql.Tx) {
+	if tx == nil {
+		return
+	}
+	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		if h.log != nil {
+			h.log.Warn("Failed to roll back emoji transaction", jsonKeyError, err)
+		}
+	}
+}
+
+func (h *Handler) closeRows(rows *sql.Rows) {
+	if rows == nil {
+		return
+	}
+	if err := rows.Close(); err != nil && h.log != nil {
+		h.log.Warn("Failed to close emoji query rows", jsonKeyError, err)
+	}
+}
+
 func (h *Handler) resolveTier1WriteStore(c *gin.Context) (media.ObjectStore, bool) {
 	if h.writeRouter != nil {
 		store, err := h.writeRouter.ResolveTier1WriteStore()
 		if err != nil || store == nil {
-			h.log.Error("Could not resolve Tier-1 write store for emoji upload", "error", err)
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgStorageUnavailable})
+			h.log.Error("Could not resolve Tier-1 write store for emoji upload", jsonKeyError, err)
+			c.JSON(http.StatusServiceUnavailable, gin.H{jsonKeyError: errMsgStorageUnavailable})
 			return nil, false
 		}
 		return store, true
 	}
 	if h.store == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgStorageUnavailable})
+		c.JSON(http.StatusServiceUnavailable, gin.H{jsonKeyError: errMsgStorageUnavailable})
 		return nil, false
 	}
 	return h.store, true
@@ -165,17 +198,17 @@ type emojiGateConfirm struct {
 
 func (h *Handler) requireManageServerPrecheck(c *gin.Context, serverID, userID string) bool {
 	if h.resolver == nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalError})
+		c.JSON(http.StatusInternalServerError, gin.H{jsonKeyError: errMsgInternalError})
 		return false
 	}
 	hasPerm, err := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", rbac.PermManageServer)
 	if err != nil {
-		h.log.Error(errMsgCheckManagePerm, "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalError})
+		h.log.Error(errMsgCheckManagePerm, jsonKeyError, err)
+		c.JSON(http.StatusInternalServerError, gin.H{jsonKeyError: errMsgInternalError})
 		return false
 	}
 	if !hasPerm {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		c.JSON(http.StatusForbidden, gin.H{jsonKeyError: errMsgInsufficientPerms})
 		return false
 	}
 	return true
@@ -220,23 +253,23 @@ func (h *Handler) beginEmojiMutationTx(
 		return nil, mfaenforce.Gate{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '3s'`); err != nil {
-		_ = tx.Rollback()
+		h.rollbackTx(tx)
 		return nil, mfaenforce.Gate{}, err
 	}
 	if _, err := tx.ExecContext(ctx,
 		`SELECT pg_advisory_xact_lock(hashtextextended('concord.server_emoji.server:' || $1, 0))`,
 		serverID,
 	); err != nil {
-		_ = tx.Rollback()
+		h.rollbackTx(tx)
 		return nil, mfaenforce.Gate{}, err
 	}
 	g, err := mfaenforce.LockGateTx(ctx, tx, serverID, userID, stepup.LockForShare, mfaenforce.ServerForShare, tokenEpoch)
 	if err != nil {
-		_ = tx.Rollback()
+		h.rollbackTx(tx)
 		return nil, mfaenforce.Gate{}, err
 	}
 	if err := h.requireManageServerTx(ctx, tx, serverID, userID); err != nil {
-		_ = tx.Rollback()
+		h.rollbackTx(tx)
 		return nil, mfaenforce.Gate{}, err
 	}
 	return tx, g, nil
@@ -258,31 +291,31 @@ func (h *Handler) requireManageServerTx(ctx context.Context, tx *sql.Tx, serverI
 
 func (h *Handler) writeEmojiMutationError(c *gin.Context, err error) {
 	if errors.Is(err, errEmojiInsufficientPerm) {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		c.JSON(http.StatusForbidden, gin.H{jsonKeyError: errMsgInsufficientPerms})
 		return
 	}
 	if errors.Is(err, errEmojiNotFound) {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgEmojiNotFound})
+		c.JSON(http.StatusNotFound, gin.H{jsonKeyError: errMsgEmojiNotFound})
 		return
 	}
 	if errors.Is(err, errEmojiNameTaken) {
 		c.JSON(http.StatusConflict, gin.H{
-			"error": "An emoji with this name already exists in this server",
-			"code":  "emoji_name_taken",
+			jsonKeyError: "An emoji with this name already exists in this server",
+			jsonKeyCode:  errCodeEmojiNameTaken,
 		})
 		return
 	}
 	var capErr *cosmeticCapReachedError
 	if errors.As(err, &capErr) {
 		c.JSON(http.StatusForbidden, gin.H{
-			"error": capErr.Error(),
-			"code":  "cosmetic_cap_reached",
-			"kind":  string(entitlements.CosmeticEmoji),
-			"limit": capErr.limit,
+			jsonKeyError: capErr.Error(),
+			jsonKeyCode:  "cosmetic_cap_reached",
+			"kind":       string(entitlements.CosmeticEmoji),
+			"limit":      capErr.limit,
 		})
 		return
 	}
 	mfaenforce.WriteError(c, h.log, err, func(ctx *gin.Context) {
-		ctx.JSON(http.StatusNotFound, gin.H{"error": errMsgServerNotFound})
+		ctx.JSON(http.StatusNotFound, gin.H{jsonKeyError: errMsgServerNotFound})
 	})
 }

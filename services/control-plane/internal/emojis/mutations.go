@@ -34,9 +34,9 @@ type deletedEmojiRow struct {
 // CreateEmoji uploads, processes, and registers a new custom emoji for a server.
 // POST /api/v1/servers/:id/emojis
 func (h *Handler) CreateEmoji(c *gin.Context) {
-	serverUUID, ok := parseCanonicalUUID(c.Param("id"))
+	serverUUID, ok := parseCanonicalUUID(c.Param(paramServerID))
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: errMsgInvalidServerID})
 		return
 	}
 	serverID := serverUUID.String()
@@ -46,7 +46,7 @@ func (h *Handler) CreateEmoji(c *gin.Context) {
 		return
 	}
 
-	userID := c.GetString("user_id")
+	userID := c.GetString(ctxKeyUserID)
 	if !h.requireManageServerPrecheck(c, serverID, userID) {
 		return
 	}
@@ -72,7 +72,7 @@ func (h *Handler) CreateEmoji(c *gin.Context) {
 	)
 	if err != nil {
 		if rErr := stepup.RefundIfBusy(ctx, err, confirm.charged); rErr != nil {
-			h.log.Warn("Could not refund busy emoji create gate attempt", "error", rErr)
+			h.log.Warn("Could not refund busy emoji create gate attempt", jsonKeyError, rErr)
 		}
 		h.writeEmojiMutationError(c, err)
 		return
@@ -80,17 +80,17 @@ func (h *Handler) CreateEmoji(c *gin.Context) {
 
 	h.settleEmojiGate(ctx, outcome, confirm, userID)
 	h.broadcastEmojiEvent(serverUUID, "server_emoji_created", gin.H{
-		"server_id": serverID,
-		"emoji":     emoji,
+		jsonKeyServerID: serverID,
+		jsonKeyEmoji:    emoji,
 	})
-	c.JSON(http.StatusCreated, gin.H{"emoji": emoji})
+	c.JSON(http.StatusCreated, gin.H{jsonKeyEmoji: emoji})
 }
 
 func writeEmojiFileTooLarge(c *gin.Context) {
 	c.JSON(http.StatusRequestEntityTooLarge, gin.H{
-		"error":    "Emoji file is too large",
-		"code":     "emoji_file_too_large",
-		"max_size": media.EmojiMaxUploadBytes,
+		jsonKeyError: "Emoji file is too large",
+		jsonKeyCode:  "emoji_file_too_large",
+		"max_size":   media.EmojiMaxUploadBytes,
 	})
 }
 
@@ -103,25 +103,29 @@ func (h *Handler) parseEmojiUploadForm(c *gin.Context) (name, mfaCode string, ra
 			writeEmojiFileTooLarge(c)
 			return "", "", nil, false
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid multipart form"})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: "Invalid multipart form"})
 		return "", "", nil, false
 	}
 	if c.Request.MultipartForm != nil {
-		defer func() { _ = c.Request.MultipartForm.RemoveAll() }()
+		defer func() {
+			if rmErr := c.Request.MultipartForm.RemoveAll(); rmErr != nil && h.log != nil {
+				h.log.Warn("Failed to clean up emoji multipart temp files", jsonKeyError, rmErr)
+			}
+		}()
 	}
 
 	name = models.NormalizeEmojiName(c.Request.FormValue("name"))
 	if !models.IsValidEmojiName(name) {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Invalid emoji name",
-			"code":  "invalid_emoji_name",
+			jsonKeyError: errMsgInvalidEmojiName,
+			jsonKeyCode:  errCodeInvalidEmojiName,
 		})
 		return "", "", nil, false
 	}
 
 	mfaCode = c.Request.FormValue("mfa_code")
 	if len(mfaCode) > maxStepUpCodeLen {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: errMsgInvalidRequestBody})
 		return "", "", nil, false
 	}
 
@@ -132,10 +136,14 @@ func (h *Handler) parseEmojiUploadForm(c *gin.Context) (name, mfaCode string, ra
 			writeEmojiFileTooLarge(c)
 			return "", "", nil, false
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Missing or invalid emoji file"})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: "Missing or invalid emoji file"})
 		return "", "", nil, false
 	}
-	defer func() { _ = file.Close() }()
+	defer func() {
+		if closeErr := file.Close(); closeErr != nil && h.log != nil {
+			h.log.Warn("Failed to close uploaded emoji file", jsonKeyError, closeErr)
+		}
+	}()
 
 	if header.Size > media.EmojiMaxUploadBytes {
 		writeEmojiFileTooLarge(c)
@@ -149,7 +157,7 @@ func (h *Handler) parseEmojiUploadForm(c *gin.Context) (name, mfaCode string, ra
 			writeEmojiFileTooLarge(c)
 			return "", "", nil, false
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Failed to read emoji file"})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: "Failed to read emoji file"})
 		return "", "", nil, false
 	}
 	if int64(len(raw)) > media.EmojiMaxUploadBytes {
@@ -167,30 +175,30 @@ func (h *Handler) processEmojiUpload(c *gin.Context, raw []byte) (*media.Process
 	if errors.Is(err, media.ErrEmojiProcessingBusy) {
 		c.Header("Retry-After", "1")
 		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"error": "Emoji processing is busy, please try again",
-			"code":  "emoji_processing_busy",
+			jsonKeyError: "Emoji processing is busy, please try again",
+			jsonKeyCode:  "emoji_processing_busy",
 		})
 		return nil, false
 	}
 	if errors.Is(err, media.ErrEmojiUnsupportedFormat) {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Unsupported image type",
-			"code":  "unsupported_image_type",
+			jsonKeyError: "Unsupported image type",
+			jsonKeyCode:  "unsupported_image_type",
 		})
 		return nil, false
 	}
 	var tooLarge *media.EmojiOutputTooLargeError
 	if errors.As(err, &tooLarge) {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{
-			"error":    tooLarge.Error(),
-			"code":     "emoji_processed_too_large",
-			"max_size": tooLarge.MaxBytes,
+			jsonKeyError: tooLarge.Error(),
+			jsonKeyCode:  "emoji_processed_too_large",
+			"max_size":   tooLarge.MaxBytes,
 		})
 		return nil, false
 	}
 	c.JSON(http.StatusBadRequest, gin.H{
-		"error": "Invalid emoji image",
-		"code":  "invalid_emoji_image",
+		jsonKeyError: "Invalid emoji image",
+		jsonKeyCode:  "invalid_emoji_image",
 	})
 	return nil, false
 }
@@ -206,7 +214,7 @@ func (h *Handler) createEmojiTx(
 	if err != nil {
 		return models.ServerEmoji{}, mfaenforce.Unconfirmed, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer h.rollbackTx(tx)
 
 	if err := h.checkEmojiCapAndNameTx(ctx, tx, serverID, name); err != nil {
 		return models.ServerEmoji{}, mfaenforce.Unconfirmed, err
@@ -235,7 +243,7 @@ func (h *Handler) createEmojiTx(
 
 	emoji, err := insertEmojiAndAuditTx(ctx, tx, emojiID, serverID, userID, name, storageKey, processed)
 	if err != nil {
-		_ = tx.Rollback()
+		h.rollbackTx(tx)
 		h.cleanupOrphanEmojiPut(ctx, store, storageKey)
 		return models.ServerEmoji{}, mfaenforce.Unconfirmed, err
 	}
@@ -333,21 +341,21 @@ func (h *Handler) cleanupOrphanEmojiPut(ctx context.Context, store media.ObjectS
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), emojiCleanupDeleteTimeout)
 	defer cancel()
 	if err := store.DeleteObject(cleanupCtx, storageKey); err != nil {
-		h.log.Warn("Best-effort cleanup of failed emoji upload incomplete", "error", err)
+		h.log.Warn("Best-effort cleanup of failed emoji upload incomplete", jsonKeyError, err)
 	}
 }
 
 // UpdateEmoji renames a custom server emoji (allowed even on locked emojis).
 // PATCH /api/v1/servers/:id/emojis/:emoji_id
 func (h *Handler) UpdateEmoji(c *gin.Context) {
-	serverUUID, ok := parseCanonicalUUID(c.Param("id"))
+	serverUUID, ok := parseCanonicalUUID(c.Param(paramServerID))
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: errMsgInvalidServerID})
 		return
 	}
-	emojiUUID, ok := parseCanonicalUUID(c.Param("emoji_id"))
+	emojiUUID, ok := parseCanonicalUUID(c.Param(paramEmojiID))
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidEmojiID})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: errMsgInvalidEmojiID})
 		return
 	}
 	serverID := serverUUID.String()
@@ -358,7 +366,7 @@ func (h *Handler) UpdateEmoji(c *gin.Context) {
 		return
 	}
 
-	userID := c.GetString("user_id")
+	userID := c.GetString(ctxKeyUserID)
 	if !h.requireManageServerPrecheck(c, serverID, userID) {
 		return
 	}
@@ -374,7 +382,7 @@ func (h *Handler) UpdateEmoji(c *gin.Context) {
 	)
 	if err != nil {
 		if rErr := stepup.RefundIfBusy(ctx, err, confirm.charged); rErr != nil {
-			h.log.Warn("Could not refund busy emoji update gate attempt", "error", rErr)
+			h.log.Warn("Could not refund busy emoji update gate attempt", jsonKeyError, rErr)
 		}
 		h.writeEmojiMutationError(c, err)
 		return
@@ -382,10 +390,10 @@ func (h *Handler) UpdateEmoji(c *gin.Context) {
 
 	h.settleEmojiGate(ctx, outcome, confirm, userID)
 	h.broadcastEmojiEvent(serverUUID, "server_emoji_updated", gin.H{
-		"server_id": serverID,
-		"emoji":     emoji,
+		jsonKeyServerID: serverID,
+		jsonKeyEmoji:    emoji,
 	})
-	c.JSON(http.StatusOK, gin.H{"emoji": emoji})
+	c.JSON(http.StatusOK, gin.H{jsonKeyEmoji: emoji})
 }
 
 func decodeUpdateEmojiRequest(c *gin.Context) (updateEmojiRequest, string, bool) {
@@ -394,34 +402,34 @@ func decodeUpdateEmojiRequest(c *gin.Context) (updateEmojiRequest, string, bool)
 	if err := c.ShouldBindBodyWithJSON(&req); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "Request body too large"})
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{jsonKeyError: "Request body too large"})
 			return updateEmojiRequest{}, "", false
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: errMsgInvalidRequestBody})
 		return updateEmojiRequest{}, "", false
 	}
 	cached, _ := c.Get(gin.BodyBytesKey)
 	raw, isBytes := cached.([]byte)
 	if !isBytes || !json.Valid(raw) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: errMsgInvalidRequestBody})
 		return updateEmojiRequest{}, "", false
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var strict updateEmojiRequest
 	if err := dec.Decode(&strict); err != nil || dec.Decode(&struct{}{}) != io.EOF {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: errMsgInvalidRequestBody})
 		return updateEmojiRequest{}, "", false
 	}
 	if len(strict.MFACode) > maxStepUpCodeLen {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: errMsgInvalidRequestBody})
 		return updateEmojiRequest{}, "", false
 	}
 	normalized := models.NormalizeEmojiName(strict.Name)
 	if !models.IsValidEmojiName(normalized) {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Invalid emoji name",
-			"code":  "invalid_emoji_name",
+			jsonKeyError: errMsgInvalidEmojiName,
+			jsonKeyCode:  errCodeInvalidEmojiName,
 		})
 		return updateEmojiRequest{}, "", false
 	}
@@ -437,7 +445,7 @@ func (h *Handler) updateEmojiTx(
 	if err != nil {
 		return models.ServerEmoji{}, mfaenforce.Unconfirmed, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer h.rollbackTx(tx)
 
 	var emoji models.ServerEmoji
 	err = tx.QueryRowContext(ctx, `
@@ -548,14 +556,14 @@ func (h *Handler) computeLiveEmojiAvailabilityTx(
 // DeleteEmoji removes a custom server emoji (always allowed on locked emojis).
 // DELETE /api/v1/servers/:id/emojis/:emoji_id
 func (h *Handler) DeleteEmoji(c *gin.Context) {
-	serverUUID, ok := parseCanonicalUUID(c.Param("id"))
+	serverUUID, ok := parseCanonicalUUID(c.Param(paramServerID))
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: errMsgInvalidServerID})
 		return
 	}
-	emojiUUID, ok := parseCanonicalUUID(c.Param("emoji_id"))
+	emojiUUID, ok := parseCanonicalUUID(c.Param(paramEmojiID))
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidEmojiID})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyError: errMsgInvalidEmojiID})
 		return
 	}
 	serverID := serverUUID.String()
@@ -567,7 +575,7 @@ func (h *Handler) DeleteEmoji(c *gin.Context) {
 		return
 	}
 
-	userID := c.GetString("user_id")
+	userID := c.GetString(ctxKeyUserID)
 	if !h.requireManageServerPrecheck(c, serverID, userID) {
 		return
 	}
@@ -583,7 +591,7 @@ func (h *Handler) DeleteEmoji(c *gin.Context) {
 	)
 	if err != nil {
 		if rErr := stepup.RefundIfBusy(ctx, err, confirm.charged); rErr != nil {
-			h.log.Warn("Could not refund busy emoji delete gate attempt", "error", rErr)
+			h.log.Warn("Could not refund busy emoji delete gate attempt", jsonKeyError, rErr)
 		}
 		h.writeEmojiMutationError(c, err)
 		return
@@ -592,12 +600,12 @@ func (h *Handler) DeleteEmoji(c *gin.Context) {
 	h.settleEmojiGate(ctx, outcome, confirm, userID)
 	h.deleteEmojiBlobBestEffort(ctx, deleted.storageKey, deleted.storageBackend)
 	h.broadcastEmojiEvent(serverUUID, "server_emoji_deleted", gin.H{
-		"server_id": serverID,
-		"emoji_id":  emojiID,
+		jsonKeyServerID: serverID,
+		jsonKeyEmojiID:  emojiID,
 	})
 	c.JSON(http.StatusOK, gin.H{
-		"deleted":  true,
-		"emoji_id": emojiID,
+		"deleted":      true,
+		jsonKeyEmojiID: emojiID,
 	})
 }
 
@@ -610,7 +618,7 @@ func (h *Handler) deleteEmojiTx(
 	if err != nil {
 		return deletedEmojiRow{}, mfaenforce.Unconfirmed, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer h.rollbackTx(tx)
 
 	var row deletedEmojiRow
 	err = tx.QueryRowContext(ctx, `
@@ -666,13 +674,13 @@ func (h *Handler) deleteEmojiTx(
 func (h *Handler) deleteEmojiBlobBestEffort(ctx context.Context, storageKey string, storageBackend *string) {
 	store, err := h.resolveStoreForBackend(storageBackend)
 	if err != nil {
-		h.log.Warn("Could not resolve storage backend for deleted emoji cleanup", "error", err)
+		h.log.Warn("Could not resolve storage backend for deleted emoji cleanup", jsonKeyError, err)
 		return
 	}
 	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), emojiPostDeleteTimeout)
 	defer cancel()
 	if err := store.DeleteObject(delCtx, storageKey); err != nil {
-		h.log.Warn("Best-effort object delete after emoji deletion incomplete", "error", err)
+		h.log.Warn("Best-effort object delete after emoji deletion incomplete", jsonKeyError, err)
 	}
 }
 

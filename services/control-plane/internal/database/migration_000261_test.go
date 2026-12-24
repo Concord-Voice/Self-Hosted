@@ -53,23 +53,39 @@ func TestMigration000261_UpDownUpAndSchemaInvariants(t *testing.T) {
 
 	emojiID := uuid.New()
 	validKey := "emojis/" + serverID.String() + "/" + emojiID.String()
-	_, err = tx.Exec(`
+
+	assertCheckViolation := func(savepointName, wantConstraint, query string, args ...any) {
+		t.Helper()
+		_, spErr := tx.Exec("SAVEPOINT " + savepointName)
+		require.NoError(t, spErr)
+
+		_, execErr := tx.Exec(query, args...)
+		require.Error(t, execErr, "expected CHECK constraint %s violation", wantConstraint)
+		var pqErr *pq.Error
+		require.True(t, errors.As(execErr, &pqErr), "expected *pq.Error, got %T: %v", execErr, execErr)
+		assert.Equal(t, "23514", string(pqErr.Code), "expected SQLSTATE 23514 (check_violation)")
+		assert.Equal(t, wantConstraint, pqErr.Constraint)
+
+		_, spErr = tx.Exec("ROLLBACK TO SAVEPOINT " + savepointName)
+		require.NoError(t, spErr)
+		_, spErr = tx.Exec("RELEASE SAVEPOINT " + savepointName)
+		require.NoError(t, spErr)
+	}
+
+	assertCheckViolation("sp_bad_name", "server_emojis_name_format", `
 		INSERT INTO server_emojis (id, server_id, name, storage_key, mime_type, file_size, width, height, is_animated, uploader_id)
 		VALUES ($1, $2, 'bad-name', $3, 'image/png', 100, 64, 64, FALSE, $4)
 	`, emojiID, serverID, validKey, uid)
-	require.Error(t, err, "invalid name format must be rejected by CHECK")
 
-	_, err = tx.Exec(`
+	assertCheckViolation("sp_animated_mime", "server_emojis_animated_mime", `
 		INSERT INTO server_emojis (id, server_id, name, storage_key, mime_type, file_size, width, height, is_animated, uploader_id)
 		VALUES ($1, $2, 'good_name', $3, 'image/png', 100, 64, 64, TRUE, $4)
 	`, emojiID, serverID, validKey, uid)
-	require.Error(t, err, "mismatched is_animated=TRUE + image/png must be rejected by CHECK")
 
-	_, err = tx.Exec(`
+	assertCheckViolation("sp_storage_key", "server_emojis_storage_key_format", `
 		INSERT INTO server_emojis (id, server_id, name, storage_key, mime_type, file_size, width, height, is_animated, uploader_id)
 		VALUES ($1, $2, 'good_name', 'emojis/wrong/key', 'image/png', 100, 64, 64, FALSE, $3)
 	`, emojiID, serverID, uid)
-	require.Error(t, err, "mismatched storage_key must be rejected by CHECK")
 	require.NoError(t, tx.Rollback())
 
 	// Clean down -> up round-trip on an empty table/columns.
@@ -99,7 +115,7 @@ func TestMigration000261_DownGuardsRestrictViolation(t *testing.T) {
 		require.Error(t, err)
 		var pqErr *pq.Error
 		require.True(t, errors.As(err, &pqErr), "expected *pq.Error, got %T: %v", err, err)
-		assert.Equal(t, pq.ErrorCode("23001"), pqErr.Code, "expected SQLSTATE 23001 (restrict_violation)")
+		assert.Equal(t, "23001", string(pqErr.Code), "expected SQLSTATE 23001 (restrict_violation)")
 	}
 
 	t.Run("refuses down when server_emojis row exists", func(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
 	"github.com/google/uuid"
 	gorillaWS "github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -178,7 +179,7 @@ func TestCustomEmojiReaction_ExternalPermissionAndDM(t *testing.T) {
 	`, int64(rbac.PermUseExternalEmoji), serverA)
 	require.NoError(t, err)
 	// Clear RBAC cache so updated @all role takes effect immediately.
-	ts.Redis.FlushDB(t.Context())
+	require.NoError(t, redistest.Reset(t.Context(), ts.Redis))
 
 	// Cross-server channel reaction fails with 403 external_emoji_forbidden when lacking permission.
 	wDenied := ts.DoRequest(http.MethodPut, reactURL(msgID), emojiBody(extToken), testhelpers.AuthHeaders(member.AccessToken))
@@ -309,7 +310,7 @@ func TestCustomEmojiReaction_DowngradeLockedAddRejectedAndRemoveFirstSucceeds(t 
 		WHERE server_id = $2 AND is_default = TRUE
 	`, int64(rbac.PermUseExternalEmoji), targetServer)
 	require.NoError(t, err)
-	ts.Redis.FlushDB(t.Context())
+	require.NoError(t, redistest.Reset(t.Context(), ts.Redis))
 
 	for _, msgID := range []string{chanMsgID, dmMsgID} {
 		w := ts.DoRequest(http.MethodPut, reactURL(msgID), emojiBody(activeToken), testhelpers.AuthHeaders(member.AccessToken))
@@ -350,8 +351,9 @@ func TestCustomEmojiReaction_BatchHydrationPinsDMsAndBroadcasts(t *testing.T) {
 	require.Equal(t, http.StatusOK, wChanPut.Code, wChanPut.Body.String())
 
 	chanFrame := chanWS.nextReactionEvent(t, "message_reaction_added")
-	chanSummary := chanFrame["data"].(map[string]any)["reaction_summary"].(map[string]any)
-	chanCustom := chanSummary["custom_emoji"].(map[string]any)
+	chanData := testhelpers.JSONField[map[string]any](t, chanFrame, "data")
+	chanSummary := testhelpers.JSONField[map[string]any](t, chanData, "reaction_summary")
+	chanCustom := testhelpers.JSONField[map[string]any](t, chanSummary, "custom_emoji")
 	assert.Equal(t, emojiID, chanCustom["id"])
 	assert.Equal(t, serverID, chanCustom["server_id"])
 	assert.Equal(t, "hydrate_wave", chanCustom["name"])
@@ -363,8 +365,9 @@ func TestCustomEmojiReaction_BatchHydrationPinsDMsAndBroadcasts(t *testing.T) {
 	require.Equal(t, http.StatusOK, wDMPut.Code, wDMPut.Body.String())
 
 	dmFrame := dmWS.nextReactionEvent(t, "message_reaction_added")
-	dmSummary := dmFrame["data"].(map[string]any)["reaction_summary"].(map[string]any)
-	dmCustom := dmSummary["custom_emoji"].(map[string]any)
+	dmData := testhelpers.JSONField[map[string]any](t, dmFrame, "data")
+	dmSummary := testhelpers.JSONField[map[string]any](t, dmData, "reaction_summary")
+	dmCustom := testhelpers.JSONField[map[string]any](t, dmSummary, "custom_emoji")
 	assert.Equal(t, emojiID, dmCustom["id"])
 
 	// Verify batch hydration on GetMessages, GetChannelPins, dm.GetMessages, and GetReactions.

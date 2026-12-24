@@ -246,19 +246,19 @@ func TestIsRecognizedEmojiKey(t *testing.T) {
 	sid := uuid.NewString()
 	eid := uuid.NewString()
 
-	assert.True(t, isRecognizedEmojiKey("emojis/"+sid+"/"+eid))
+	assert.True(t, isRecognizedEmojiKey(emojiKeyPrefix+sid+"/"+eid))
 	assert.False(t, isRecognizedEmojiKey(""))
 	assert.False(t, isRecognizedEmojiKey("attachments/"+sid+"/"+eid))
-	assert.False(t, isRecognizedEmojiKey("emojis/"+sid))
-	assert.False(t, isRecognizedEmojiKey("emojis/"+sid+"/"+eid+"/extra"))
-	assert.False(t, isRecognizedEmojiKey("emojis/"+strings.ToUpper(sid)+"/"+eid))
-	assert.False(t, isRecognizedEmojiKey("emojis/not-a-uuid/"+eid))
-	assert.False(t, isRecognizedEmojiKey("emojis/"+sid+"/{"+eid+"}"))
+	assert.False(t, isRecognizedEmojiKey(emojiKeyPrefix+sid))
+	assert.False(t, isRecognizedEmojiKey(emojiKeyPrefix+sid+"/"+eid+"/extra"))
+	assert.False(t, isRecognizedEmojiKey(emojiKeyPrefix+strings.ToUpper(sid)+"/"+eid))
+	assert.False(t, isRecognizedEmojiKey(emojiKeyPrefix+"not-a-uuid/"+eid))
+	assert.False(t, isRecognizedEmojiKey(emojiKeyPrefix+sid+"/{"+eid+"}"))
 }
 
 func seedServerEmojiRow(t *testing.T, ts *testSetup, serverID, emojiID, name, mimeType string, isAnimated bool, backend *string) string {
 	t.Helper()
-	key := "emojis/" + serverID + "/" + emojiID
+	key := emojiKeyPrefix + serverID + "/" + emojiID
 	_, err := ts.db.Exec(`
 		INSERT INTO server_emojis (
 			id, server_id, name, storage_key, storage_backend,

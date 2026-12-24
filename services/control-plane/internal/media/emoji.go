@@ -28,6 +28,9 @@ const (
 	headerNoSniff             = "nosniff"
 	cacheControlEmoji         = "public, max-age=86400, immutable"
 	errMsgEmojiNotFound       = "Emoji not found"
+	emojiJSONErrorKey         = "error"
+	emojiParamServerID        = "server_id"
+	emojiParamEmojiID         = "emoji_id"
 )
 
 var (
@@ -136,16 +139,16 @@ func isCanonicalUUID(raw string) bool {
 // ProxyServerEmoji streams a custom server emoji from object storage.
 // GET /api/v1/media/emojis/:server_id/:emoji_id
 func (h *Handler) ProxyServerEmoji(c *gin.Context) {
-	serverID := c.Param("server_id")
+	serverID := c.Param(emojiParamServerID)
 	if !isCanonicalUUID(serverID) {
 		c.Header(headerCacheControl, cacheControlNoStore)
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid server ID"})
+		c.JSON(http.StatusBadRequest, gin.H{emojiJSONErrorKey: "Invalid server ID"})
 		return
 	}
-	emojiID := c.Param("emoji_id")
+	emojiID := c.Param(emojiParamEmojiID)
 	if !isCanonicalUUID(emojiID) {
 		c.Header(headerCacheControl, cacheControlNoStore)
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid emoji ID"})
+		c.JSON(http.StatusBadRequest, gin.H{emojiJSONErrorKey: "Invalid emoji ID"})
 		return
 	}
 
@@ -162,18 +165,18 @@ func (h *Handler) ProxyServerEmoji(c *gin.Context) {
 	if err != nil {
 		c.Header(headerCacheControl, cacheControlNoStore)
 		if errors.Is(err, sql.ErrNoRows) {
-			c.JSON(http.StatusNotFound, gin.H{"error": errMsgEmojiNotFound})
+			c.JSON(http.StatusNotFound, gin.H{emojiJSONErrorKey: errMsgEmojiNotFound})
 			return
 		}
-		h.log.Error("Failed to look up server emoji", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalServer})
+		h.log.Error("Failed to look up server emoji", emojiJSONErrorKey, err)
+		c.JSON(http.StatusInternalServerError, gin.H{emojiJSONErrorKey: errMsgInternalServer})
 		return
 	}
 
 	if mimeType != mimePNG && mimeType != mimeGIF {
 		c.Header(headerCacheControl, cacheControlNoStore)
 		h.log.Error("Unexpected server emoji MIME type", "mime_type", mimeType)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalServer})
+		c.JSON(http.StatusInternalServerError, gin.H{emojiJSONErrorKey: errMsgInternalServer})
 		return
 	}
 
@@ -187,16 +190,16 @@ func (h *Handler) ProxyServerEmoji(c *gin.Context) {
 	if err != nil {
 		c.Header(headerCacheControl, cacheControlNoStore)
 		if errors.Is(err, storage.ErrObjectNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": errMsgEmojiNotFound})
+			c.JSON(http.StatusNotFound, gin.H{emojiJSONErrorKey: errMsgEmojiNotFound})
 			return
 		}
-		h.log.Error("Failed to fetch server emoji from storage", "error", err)
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgStorageUnavailable})
+		h.log.Error("Failed to fetch server emoji from storage", emojiJSONErrorKey, err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{emojiJSONErrorKey: errMsgStorageUnavailable})
 		return
 	}
 	defer func() {
 		if closeErr := obj.Close(); closeErr != nil {
-			h.log.Warn("Failed to close server emoji stream", "error", closeErr)
+			h.log.Warn("Failed to close server emoji stream", emojiJSONErrorKey, closeErr)
 		}
 	}()
 
@@ -205,6 +208,6 @@ func (h *Handler) ProxyServerEmoji(c *gin.Context) {
 	c.Header(headerCacheControl, cacheControlEmoji)
 	c.Status(http.StatusOK)
 	if _, err := io.Copy(c.Writer, obj); err != nil {
-		h.log.Warn("Failed to stream server emoji to client", "error", err)
+		h.log.Warn("Failed to stream server emoji to client", emojiJSONErrorKey, err)
 	}
 }
