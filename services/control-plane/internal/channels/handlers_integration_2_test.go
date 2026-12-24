@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
@@ -1895,10 +1896,10 @@ func TestDistributeUnifiedKeysDM(t *testing.T) {
 		assert.Equal(t, float64(1), body["distributed"])
 	})
 
-	t.Run("RejectsBodyOver16KiB", func(t *testing.T) {
+	t.Run("RejectsBodyOver29KiB", func(t *testing.T) {
 		w := ts.DoRequest("POST", pathE2EEKeys+convID, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			keyWrappedKeys: map[string]string{
-				user2.ID: strings.Repeat("x", 16*1024),
+				user2.ID: strings.Repeat("x", 29*1024),
 			},
 		}), testhelpers.AuthHeaders(user1.AccessToken))
 		assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
@@ -1910,7 +1911,7 @@ func TestDistributeUnifiedKeysDM(t *testing.T) {
 			`{"wrapped_keys":{%q:%q}}{}`,
 			user2.ID,
 			testhelpers.ValidCiphertext(),
-		) + strings.Repeat(" ", 16*1024)
+		) + strings.Repeat(" ", 29*1024)
 
 		withRenamedTable(t, ts, "dm_channel_keys", func() {
 			w := doRawChunkedJSONRequest(
@@ -1941,9 +1942,9 @@ func TestDistributeUnifiedKeysDM(t *testing.T) {
 		})
 	})
 
-	t.Run("RejectsMoreThan10WrappedKeyVersions", func(t *testing.T) {
-		wrappedKeyVersions := make(map[string]int, 11)
-		for i := range 11 {
+	t.Run("RejectsMoreWrappedKeyVersionsThanAFullGroup", func(t *testing.T) {
+		wrappedKeyVersions := make(map[string]int, dmlimits.MaxGroupParticipants+1)
+		for i := range dmlimits.MaxGroupParticipants + 1 {
 			wrappedKeyVersions[fmt.Sprintf("00000000-0000-0000-0000-%012d", i+1)] = 1
 		}
 
@@ -1957,9 +1958,9 @@ func TestDistributeUnifiedKeysDM(t *testing.T) {
 		assert.Contains(t, w.Body.String(), "Too many wrapped keys")
 	})
 
-	t.Run("RejectsMoreThan10WrappedKeysBeforeDatabaseFanout", func(t *testing.T) {
-		wrappedKeys := make(map[string]string, 11)
-		for i := range 11 {
+	t.Run("RejectsMoreWrappedKeysThanAFullGroupBeforeDatabaseFanout", func(t *testing.T) {
+		wrappedKeys := make(map[string]string, dmlimits.MaxGroupParticipants+1)
+		for i := range dmlimits.MaxGroupParticipants + 1 {
 			wrappedKeys[fmt.Sprintf("00000000-0000-0000-0000-%012d", i+1)] = "k"
 		}
 
@@ -2931,7 +2932,7 @@ func TestDistributeUnifiedKeysDM_LimiterPrecedesBodyParse(t *testing.T) {
 	caller := members[0]
 	ts.Redis.Del(ctx, fmt.Sprintf(fmtUserRLKeyUnifiedDist, caller.ID))
 
-	// Comfortably past the 16 KiB DM body cap.
+	// Comfortably past the 29 KiB DM body cap.
 	oversized := make(map[string]string, 64)
 	for i := 0; i < 64; i++ {
 		oversized[uuid.New().String()] = strings.Repeat("A", 512)

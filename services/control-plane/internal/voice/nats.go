@@ -19,6 +19,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasureclear"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/ingressbudget"
@@ -523,7 +524,12 @@ const (
 	// explicit media-admission bound; heartbeat DB and media sets are each capped
 	// independently, so stale+replacement reconciliation remains possible at
 	// full capacity while total work is still bounded to twice the room limit.
-	maxPrivateVoiceParticipantIDs        = 255
+	maxPrivateVoiceParticipantIDs = 255
+	// One event also covers the other calls its people were last seen in, and
+	// all of those calls' members: a full group, and one more full group for
+	// each of its people. A refusal here fails the whole event, and a failed
+	// heartbeat closes every client on this process.
+	maxPrivateVoiceScopeSubjects         = dmlimits.MaxGroupParticipants * (dmlimits.MaxGroupParticipants + 1)
 	maxServerVoiceParticipantIDs         = 1000
 	serverHeartbeatParticipantWorkers    = 5
 	serverVoiceTerminalClaimLease        = 15 * time.Second
@@ -840,7 +846,7 @@ func (s *NATSSubscriber) claimPrivateVoiceLifecycles(
 		return voiceLifecycleRejected, err
 	}
 	if s == nil || s.redis == nil || len(claims) == 0 ||
-		len(claims) > maxPrivateVoiceParticipantIDs {
+		len(claims) > maxPrivateVoiceScopeSubjects {
 		return voiceLifecycleRejected, errors.New("invalid private voice participant-set claim")
 	}
 
@@ -1073,7 +1079,7 @@ func privateVoiceConversationSubjectsTx(
 	rows, err := tx.QueryContext(ctx, `
 		SELECT conversation_id, user_id FROM dm_participants
 		WHERE conversation_id = ANY($1::uuid[])
-		ORDER BY conversation_id, user_id LIMIT $2`, pq.Array(rawConversationIDs), maxPrivateVoiceParticipantIDs+1)
+		ORDER BY conversation_id, user_id LIMIT $2`, pq.Array(rawConversationIDs), maxPrivateVoiceScopeSubjects+1)
 	if err != nil {
 		return nil, fmt.Errorf("list private voice conversation subjects: %w", err)
 	}
@@ -1090,7 +1096,7 @@ func privateVoiceConversationSubjectsTx(
 		}
 		subjects[conversationID] = append(subjects[conversationID], userID)
 		count++
-		if count > maxPrivateVoiceParticipantIDs {
+		if count > maxPrivateVoiceScopeSubjects {
 			return nil, errors.New("private voice conversation subject limit exceeded")
 		}
 	}
@@ -1193,7 +1199,7 @@ func lockPrivateVoiceParticipantLifecycles(
 		}
 		unique = append(unique, participantID)
 	}
-	if len(unique) > maxPrivateVoiceParticipantIDs {
+	if len(unique) > maxPrivateVoiceScopeSubjects {
 		return nil, errors.New("private voice participant limit exceeded")
 	}
 	for _, participantID := range unique {
@@ -1545,11 +1551,11 @@ func (s *NATSSubscriber) capturePrivateVoiceOldScopeRevisions(
 			return nil, buildErr
 		}
 		allParticipantIDs = append(allParticipantIDs, participantIDs...)
-		if len(allParticipantIDs) > maxPrivateVoiceParticipantIDs {
+		if len(allParticipantIDs) > maxPrivateVoiceScopeSubjects {
 			return nil, errors.New("private voice old-scope participant limit exceeded")
 		}
 		totalRecheckViewers += len(revision.recheckViewerIDs)
-		if totalRecheckViewers > maxPrivateVoiceParticipantIDs {
+		if totalRecheckViewers > maxPrivateVoiceScopeSubjects {
 			return nil, errors.New("private voice old-scope recheck limit exceeded")
 		}
 		revisions = append(revisions, revision)

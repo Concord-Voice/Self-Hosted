@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servercapabilities"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -533,6 +534,19 @@ func TestGetCapabilities_ServerTagsSupported(t *testing.T) {
 			assert.True(t, supported)
 		})
 	}
+}
+
+// Clients size the group DM member picker from this key.
+func TestGetCapabilities_MaxGroupDMMembers(t *testing.T) {
+	w, c := newTestContext()
+	servercapabilities.NewHandler(&config.Config{}).GetCapabilities(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	features, ok := body["features"].(map[string]any)
+	require.True(t, ok, "features object missing")
+	assert.EqualValues(t, dmlimits.MaxGroupParticipants, features["maxGroupDMMembers"])
 }
 
 // Clients gate the Airspace entry point on this key: a server without the

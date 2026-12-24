@@ -96,7 +96,7 @@ The descriptor carries, in one round-trip:
 
 - `server.name`, `server.version`, and `server.instanceType` (`saas` or `self-hosted`).
 - `auth.emailVerificationRequired`, `auth.mfaEnabled`, `auth.mfaMethods`, and `auth.oauthProviders`. An empty OAuth-provider array suppresses SSO for self-hosted.
-- `features.voiceTiersSupported`, `features.e2eeEnforcedEverywhere`, `features.maxMembersPerServer`, and `features.entitlementMode`.
+- `features.voiceTiersSupported`, `features.e2eeEnforcedEverywhere`, `features.maxMembersPerServer`, `features.maxGroupDMMembers`, and `features.entitlementMode`.
 - Optional `features.activityHistorySupported`: `true` only when the server's
   Activity History gate is on, with an explicit replica count of one. Otherwise
   the server omits it.

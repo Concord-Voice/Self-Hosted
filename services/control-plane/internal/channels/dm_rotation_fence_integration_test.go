@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
@@ -159,25 +160,25 @@ func TestUnifiedDM_UnfencedClaimByAdminAndOneToOneAllowed(t *testing.T) {
 func TestDMRotationBudget_SharedAcrossRoutes(t *testing.T) {
 	g := newFenceGroup(t, "fence-shared")
 	all := g.ids(g.owner, g.member, g.removed)
-	g.setBudget(t, 9)
+	g.setBudget(t, dmlimits.MaxGroupParticipants-1)
 	res := g.rotate(g.owner, 2, all...)
 	require.Equal(t, http.StatusOK, res.code, res.body)
-	assert.Equal(t, 10, g.budget(t))
+	assert.Equal(t, dmlimits.MaxGroupParticipants, g.budget(t))
 
 	w := g.ts.DoRequest(http.MethodPost, pathE2EEKeys+g.convID, dmRotationBody(t, g.ts, 3, all...), testhelpers.AuthHeaders(g.owner.AccessToken))
 	require.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
 	assert.NotEmpty(t, w.Header().Get("Retry-After"))
 	assert.Equal(t, []int{1, 2}, dmKeyVersions(t, g.ts, g.convID, g.owner.ID))
-	assert.Equal(t, 10, g.budget(t))
+	assert.Equal(t, dmlimits.MaxGroupParticipants, g.budget(t))
 }
 
 func TestDMRotationBudget_FencedClaimNeitherCheckedNorSpent(t *testing.T) {
 	g := newFenceGroup(t, "fence-exh")
-	g.setBudget(t, 10)
+	g.setBudget(t, dmlimits.MaxGroupParticipants)
 	g.fenceByDeparture(t)
 	code, body := g.claim(g.member, 2, g.ids(g.owner, g.member)...)
 	require.Equal(t, http.StatusOK, code, body)
-	assert.Equal(t, 10, g.budget(t))
+	assert.Equal(t, dmlimits.MaxGroupParticipants, g.budget(t))
 }
 
 func TestDMRotationBudget_FencedClaimExemptForAnyReason(t *testing.T) {
@@ -185,10 +186,10 @@ func TestDMRotationBudget_FencedClaimExemptForAnyReason(t *testing.T) {
 	_, err := g.ts.DB.Exec(`INSERT INTO dm_key_revocations (conversation_id, revoked_epoch, successor_epoch, reason)
 		VALUES ($1, 1, 2, 'scheduled_rotation')`, g.convID)
 	require.NoError(t, err)
-	g.setBudget(t, 10)
+	g.setBudget(t, dmlimits.MaxGroupParticipants)
 	code, body := g.claim(g.member, 2, g.ids(g.owner, g.member, g.removed)...)
 	require.Equal(t, http.StatusOK, code, body)
-	assert.Equal(t, 10, g.budget(t))
+	assert.Equal(t, dmlimits.MaxGroupParticipants, g.budget(t))
 }
 
 func TestDMRotationBudget_RefusedAndFencedClaimsReleaseTheirSlot(t *testing.T) {
@@ -213,7 +214,7 @@ func TestDMRotationBudget_ConcurrentUnfencedClaimsCannotOvershoot(t *testing.T) 
 	_, err := g.ts.DB.Exec(`UPDATE dm_participants SET role = 'admin' WHERE conversation_id = $1 AND user_id = $2`, g.convID, g.member.ID)
 	require.NoError(t, err)
 	all := g.ids(g.owner, g.member, g.removed)
-	g.setBudget(t, 9)
+	g.setBudget(t, dmlimits.MaxGroupParticipants-1)
 
 	var wg sync.WaitGroup
 	codes := make([]int, 2)
@@ -231,7 +232,7 @@ func TestDMRotationBudget_ConcurrentUnfencedClaimsCannotOvershoot(t *testing.T) 
 	// The slot holder establishes epoch 2. The other request is refused
 	// (429 for the spent budget, 409 for a stale claim) or, when it runs
 	// after the commit, lands as a no-op rewrap of epoch 2, which reads no
-	// budget. Either way one rotation commits and the counter stops at 10.
+	// budget. Either way one rotation commits and the counter stops at the budget.
 	ok := 0
 	for _, c := range codes {
 		assert.Contains(t, []int{http.StatusOK, http.StatusTooManyRequests, http.StatusConflict}, c)
@@ -241,17 +242,17 @@ func TestDMRotationBudget_ConcurrentUnfencedClaimsCannotOvershoot(t *testing.T) 
 	}
 	assert.GreaterOrEqual(t, ok, 1, "one rotation commits: %v", codes)
 	assert.Equal(t, 1, dmRevocationCount(t, g.ts, g.convID))
-	assert.Equal(t, 10, g.budget(t))
+	assert.Equal(t, dmlimits.MaxGroupParticipants, g.budget(t))
 	assert.Equal(t, []int{1, 2}, dmKeyVersions(t, g.ts, g.convID, g.removed.ID))
 }
 
 func TestRotateDMKey_FencedClaimDoesNotSpend(t *testing.T) {
 	g := newFenceGroup(t, "fence-rot")
-	g.setBudget(t, 10)
+	g.setBudget(t, dmlimits.MaxGroupParticipants)
 	g.fenceByDeparture(t)
 	res := g.rotate(g.owner, 2, g.ids(g.owner, g.member)...)
 	require.Equal(t, http.StatusOK, res.code, res.body)
-	assert.Equal(t, 10, g.budget(t))
+	assert.Equal(t, dmlimits.MaxGroupParticipants, g.budget(t))
 	assert.Equal(t, []int{1, 2}, dmKeyVersions(t, g.ts, g.convID, g.member.ID))
 }
 

@@ -42,6 +42,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Changed
 
+- **DMs:** A group DM can now hold up to 25 people, the creator included. Before, the limit was 10. An app needs a version that knows the new limit to offer more than 10. API: `GET /api/v1/server/capabilities` now reports `features.maxGroupDMMembers`. `GET /api/v1/users/{id}/public-key` and `GET /api/v1/users/{id}/mutual-servers` now allow 75 requests a minute instead of 30, because an app reads them once per person in a group. A DM's key can now be rotated 25 times in 24 hours instead of 10, because each person who is added needs a new key ([#118](https://github.com/Concord-Voice/Self-Hosted/issues/118)).
 - **Recovery:** Setting up a new Recovery Circle, or changing a saved one, is now paused, as Recovery Circle recovery already was. A saved one is kept and still shown, and the API can still delete it. API: `PUT /api/v1/mfa/recovery-circle` answers `503` `recovery_circle_paused` and stores nothing.
 - **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 

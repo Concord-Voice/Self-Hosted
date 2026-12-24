@@ -7,6 +7,7 @@ package servercapabilities
 import (
 	"net/http"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/clientversion"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -104,9 +105,12 @@ type PhoneMFAInfo struct {
 
 // FeaturesInfo advertises the feature surface the client clamps to.
 type FeaturesInfo struct {
-	VoiceTiersSupported      bool   `json:"voiceTiersSupported"`
-	E2EEEnforcedEverywhere   bool   `json:"e2eeEnforcedEverywhere"`
-	MaxMembersPerServer      int    `json:"maxMembersPerServer"`
+	VoiceTiersSupported    bool `json:"voiceTiersSupported"`
+	E2EEEnforcedEverywhere bool `json:"e2eeEnforcedEverywhere"`
+	MaxMembersPerServer    int  `json:"maxMembersPerServer"`
+	// Most participants one group DM may hold, the creator included. NOT
+	// omitempty: a client reads its absence as an older server capped at 10.
+	MaxGroupDMMembers        int    `json:"maxGroupDMMembers"`
 	EntitlementMode          string `json:"entitlementMode"`
 	ActivityHistorySupported *bool  `json:"activityHistorySupported,omitempty"`
 	// Whether the chunked attachment upload session (#2157 PR 2) is reachable.
@@ -234,6 +238,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			VoiceTiersSupported:             instanceType == config.InstanceTypeSaaS,
 			E2EEEnforcedEverywhere:          true,
 			MaxMembersPerServer:             maxMembersPerServer,
+			MaxGroupDMMembers:               dmlimits.MaxGroupParticipants,
 			EntitlementMode:                 entitlementMode,
 			ActivityHistorySupported:        activityHistorySupported(h.cfg),
 			ChunkedAttachmentUpload:         h.chunkedAttachmentUpload,

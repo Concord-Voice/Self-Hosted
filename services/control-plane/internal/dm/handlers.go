@@ -17,6 +17,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/expiration"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/joinpause"
@@ -37,6 +38,7 @@ import (
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -763,6 +765,28 @@ func dmTopologyBlockedTx(ctx context.Context, q dmRowQuerier, leftID, rightID st
 	return pending, nil
 }
 
+// dmTopologyAnyBlockedTx is dmTopologyBlockedTx for every pair in users, in one
+// statement: a full group has 300 pairs, and its callers hold the users locked.
+func dmTopologyAnyBlockedTx(ctx context.Context, q dmRowQuerier, users []uuid.UUID) (bool, error) {
+	ids := make([]string, len(users))
+	for i, id := range users {
+		ids[i] = id.String()
+	}
+	var blocked bool
+	if err := q.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM friendships
+			WHERE requester_id = ANY($1::uuid[]) AND addressee_id = ANY($1::uuid[])
+			  AND status = 'blocked'
+		) OR EXISTS(
+			SELECT 1 FROM dm_block_reconciliations
+			WHERE user_a_id = ANY($1::uuid[]) AND user_b_id = ANY($1::uuid[])
+		)`, pq.Array(ids)).Scan(&blocked); err != nil {
+		return false, fmt.Errorf("recheck dm topology blocks: %w", err)
+	}
+	return blocked, nil
+}
+
 func dmTopologyPermittedTx(ctx context.Context, q dmRowQuerier, senderID, targetID string) (bool, error) {
 	blocked, err := dmTopologyBlockedTx(ctx, q, senderID, targetID)
 	if err != nil || blocked {
@@ -810,16 +834,12 @@ func dmTopologyPermittedTx(ctx context.Context, q dmRowQuerier, senderID, target
 }
 
 func recheckDMTopologyTx(ctx context.Context, q dmRowQuerier, actor uuid.UUID, users []uuid.UUID) error {
-	for left := range users {
-		for right := left + 1; right < len(users); right++ {
-			blocked, err := dmTopologyBlockedTx(ctx, q, users[left].String(), users[right].String())
-			if err != nil {
-				return err
-			}
-			if blocked {
-				return errDMTopologyBlocked
-			}
-		}
+	blocked, err := dmTopologyAnyBlockedTx(ctx, q, users)
+	if err != nil {
+		return err
+	}
+	if blocked {
+		return errDMTopologyBlocked
 	}
 	for _, target := range users {
 		if target == actor {
@@ -1219,8 +1239,8 @@ func validateGroupMembers(userIDs []string, callerID string) string {
 	if len(userIDs) < 1 {
 		return "At least one other user is required"
 	}
-	if len(userIDs) > 9 {
-		return "Group DMs are limited to 10 participants"
+	if len(userIDs) > dmlimits.MaxGroupParticipants-1 {
+		return fmt.Sprintf("Group DMs are limited to %d participants", dmlimits.MaxGroupParticipants)
 	}
 	for _, uid := range userIDs {
 		if _, err := uuid.Parse(uid); err != nil {
@@ -1525,8 +1545,8 @@ func (h *Handler) AddMember(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAddMember})
 		return
 	}
-	if count >= 10 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Group DM cannot exceed 10 members"})
+	if count >= dmlimits.MaxGroupParticipants {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Group DM cannot exceed %d members", dmlimits.MaxGroupParticipants)})
 		return
 	}
 
@@ -1684,7 +1704,7 @@ func (h *Handler) addMemberTx(ctx context.Context, convID, targetUserID, callerU
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM dm_participants WHERE conversation_id = $1`, convID).Scan(&count); err != nil {
 		return 0, fmt.Errorf("recheck participant count: %w", err)
 	}
-	if count >= 10 {
+	if count >= dmlimits.MaxGroupParticipants {
 		return 0, dmblock.ErrMembershipChanged
 	}
 	var pendingEjection int

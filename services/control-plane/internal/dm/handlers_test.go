@@ -18,12 +18,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
@@ -979,9 +981,9 @@ func TestCreateGroup_TooManyParticipants(t *testing.T) {
 	ts := setupTS(t)
 	creator := ts.CreateTestUser(t, "grpbig")
 
-	// Create 10 other users — exceeds the limit of 9
-	userIDs := make([]string, 10)
-	for i := 0; i < 10; i++ {
+	// One more than a full group, once the creator is counted
+	userIDs := make([]string, dmlimits.MaxGroupParticipants)
+	for i := range userIDs {
 		u := ts.CreateTestUser(t, fmt.Sprintf("grpbig%d", i))
 		userIDs[i] = u.ID
 	}
@@ -993,7 +995,7 @@ func TestCreateGroup_TooManyParticipants(t *testing.T) {
 
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
-	assert.Contains(t, body["error"], "10 participants")
+	assert.Contains(t, body["error"], "25 participants")
 }
 
 func TestCreateGroup_InvalidUserID(t *testing.T) {
@@ -1024,9 +1026,9 @@ func TestCreateGroup_MaxParticipants(t *testing.T) {
 	ts := setupTS(t)
 	creator := ts.CreateTestUser(t, "grpmax")
 
-	// Create exactly 9 other users — total 10 including creator, at the limit
-	userIDs := make([]string, 9)
-	for i := 0; i < 9; i++ {
+	// A full group: the creator and every other member
+	userIDs := make([]string, dmlimits.MaxGroupParticipants-1)
+	for i := range userIDs {
 		u := ts.CreateTestUser(t, fmt.Sprintf("grpmax%d", i))
 		userIDs[i] = u.ID
 		ts.CreateFriendship(t, creator.ID, u.ID, statusAccepted) // CV-CAN-029: valid targets
@@ -3232,15 +3234,15 @@ func TestAddMemberMaxParticipants(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "addmax0")
 
-	// Create 9 members (total 10 with admin)
-	members := make([]testhelpers.TestUser, 9)
-	for i := 0; i < 9; i++ {
+	// A full group: the admin and every other member
+	members := make([]testhelpers.TestUser, dmlimits.MaxGroupParticipants-1)
+	for i := range members {
 		members[i] = ts.CreateTestUser(t, fmt.Sprintf("addmax%d", i+1))
 	}
 
 	convID := createTestGroup(t, ts, admin, members...)
 
-	// Try to add an 11th
+	// Try to add one more
 	extra := ts.CreateTestUser(t, "addmaxextra")
 	w := ts.DoRequest("POST", pathDMConversationsPrefix+convID+pathMembers, map[string]interface{}{
 		"user_id": extra.ID,
@@ -3249,7 +3251,49 @@ func TestAddMemberMaxParticipants(t *testing.T) {
 
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
-	assert.Contains(t, body["error"], "10")
+	assert.Contains(t, body["error"], "25 members")
+}
+
+// Several people added at once to a group with one place left: exactly one gets
+// it, so the group reaches the cap and never passes it.
+func TestAddMemberConcurrentAddsForTheLastPlace(t *testing.T) {
+	ts := setupTS(t)
+	admin := ts.CreateTestUser(t, "addrace0")
+	members := make([]testhelpers.TestUser, dmlimits.MaxGroupParticipants-2)
+	for i := range members {
+		members[i] = ts.CreateTestUser(t, fmt.Sprintf("addrace%d", i+1))
+	}
+	convID := createTestGroup(t, ts, admin, members...)
+
+	const racers = 4
+	codes := make([]int, racers)
+	var wg sync.WaitGroup
+	for i := range racers {
+		extra := ts.CreateTestUser(t, fmt.Sprintf("addracer%d", i))
+		ts.CreateFriendship(t, admin.ID, extra.ID, statusAccepted)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes[i] = ts.DoRequest("POST", pathDMConversationsPrefix+convID+pathMembers, map[string]interface{}{
+				"user_id": extra.ID,
+			}, testhelpers.AuthHeaders(admin.AccessToken)).Code
+		}()
+	}
+	wg.Wait()
+
+	added := 0
+	for _, code := range codes {
+		if code < http.StatusMultipleChoices {
+			added++
+		} else {
+			assert.Less(t, code, http.StatusInternalServerError, "a refused add is not a server error")
+		}
+	}
+	assert.Equal(t, 1, added, "statuses: %v", codes)
+	var participants int
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT COUNT(*) FROM dm_participants WHERE conversation_id = $1`, convID).Scan(&participants))
+	assert.Equal(t, dmlimits.MaxGroupParticipants, participants)
 }
 
 func TestAddMemberAlreadyParticipant(t *testing.T) {
