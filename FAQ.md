@@ -361,7 +361,7 @@ See [.github/SECURITY.md](./.github/SECURITY.md) for full policy.
 - TOTP (Google Authenticator, Authy)
 - WebAuthn/FIDO2 (hardware security keys like YubiKey, passkeys)
 - Backup codes
-- Recovery circles
+- Recovery circles (temporarily paused: you cannot set one up, change one or recover with one)
 - Trusted devices
 
 MFA is available now. Enable it in your account security settings.
