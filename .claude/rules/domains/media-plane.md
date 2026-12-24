@@ -1195,6 +1195,17 @@ applies them (latch, pause, evict, emit, log).
     failed ticks. A worker-wide IPC backlog can disconnect legitimate calls. The ordinary
     rate policer still does not shape individual ingress packets between samples.
 
+12. **The audio packet limit credits padding-only probes.** On an audio-only transport a stock
+    client sends bandwidth probes as padding on the audio SSRC. On a lossy link they reach
+    hundreds of packets a second. mediasoup counts them in the producer's `packetCount`, but
+    counts their bytes only in the transport's `rtpBytesReceived`. `paddingOnlyPackets` divides
+    the RTP bytes that no producer accounts for by the largest padding packet (283 bytes) and
+    subtracts the result from both audio slots. `audio_pps` therefore counts audio frames. RTX
+    bytes give no credit. A modified client can buy credit by uploading junk RTP and so send
+    shorter frames than its tier allows; the audio byte limit takes no credit and still bounds
+    what is forwarded. Do not remove the credit or raise `TAU_PPS` instead: without the credit
+    an ordinary call on a poor connection is paused and then evicted.
+
 **Reset-detection residual.** Baselines are keyed per SSRC, so a new SSRC is always counted from zero. A
 stream recreated on the SAME SSRC is detected only while its new counter is still below the old
 baseline; if it has already climbed past by the next read, that one interval's delta is computed

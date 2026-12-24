@@ -36,6 +36,12 @@ export const FEC_HEADROOM = 1.5;
  * E2EE GCM tag and v5 trailer (16 + 22). Measured 67; rounded up to a multiple of 8.
  */
 export const PER_PACKET_OVERHEAD_BYTES = 72;
+/**
+ * The largest padding-only RTP packet: 255 bytes of padding (RFC 3550 §5.1) plus
+ * the 28-byte header and extensions. Dividing by the largest size never credits
+ * more probe packets than the padding bytes can hold.
+ */
+export const PADDING_PACKET_MAX_BYTES = 283;
 export const TAU_AUDIO = 1.25;
 export const TAU_PPS = 1.5;
 export const TAU_AGGREGATE = 1.5;
@@ -69,6 +75,7 @@ export const MEDIA_POLICER_CONSTANTS = Object.freeze({
   POLICER_READ_TIMEOUT_MS,
   FEC_HEADROOM,
   PER_PACKET_OVERHEAD_BYTES,
+  PADDING_PACKET_MAX_BYTES,
   TAU_AUDIO,
   TAU_PPS,
   TAU_AGGREGATE,
@@ -116,7 +123,7 @@ export interface ParticipantCaps {
 export interface PolicerLimits {
   /** Per audio slot, RTP-layer bits per second after SRTP decryption (excludes IP/UDP headers and the SRTP tag). */
   readonly audioBps: number;
-  /** Per audio slot, packets per second. Enforces minPtimeMs without reading fmtp. */
+  /** Per audio slot, packets per second less padding-only probes. Enforces minPtimeMs without reading fmtp. */
   readonly audioPps: number;
   /** Coarse simultaneous-source RTP/RTX envelope per send transport, not an encoder entitlement. */
   readonly aggregateBps: number;
@@ -524,6 +531,8 @@ export interface AggregateBucketState {
   debtBits: number;
   /** rtp + rtx bytes at the last evaluation. */
   baseTransportBytes: number;
+  /** rtp bytes alone at the last evaluation, for the padding-only packet credit. */
+  baseRtpBytes: number;
 }
 
 export interface PolicerStateSnapshot {
@@ -706,17 +715,19 @@ function sumUnlatched(
 /**
  * Leaky bucket: debt grows by what arrived and drains at the limit over the
  * real elapsed time since the last GOOD evaluation, so a read after a gap
- * averages over the whole gap. Debt resets on a trip.
+ * averages over the whole gap. Debt resets on a trip. `paddingPkts` is the
+ * probe credit from `paddingOnlyPackets`; it reduces the packet count only.
  */
 function settleSlot(
   bucket: SlotBucketState,
   bits: number,
   pkts: number,
-  nowMs: number
+  nowMs: number,
+  paddingPkts = 0
 ): { check: PolicerCheck; ratioBucket: RatioBucket } | null {
   const dtS = Math.max(0, nowMs - bucket.lastEvalAtMs) / 1000;
   const intervalBits = bits + bucket.pendingBits;
-  const intervalPkts = pkts + bucket.pendingPkts;
+  const intervalPkts = Math.max(0, pkts + bucket.pendingPkts - paddingPkts);
   const { audioBps, audioPps } = bucket.limits;
   bucket.debtBits = Math.max(0, bucket.debtBits + intervalBits - audioBps * dtS);
   bucket.debtPkts = Math.max(0, bucket.debtPkts + intervalPkts - audioPps * dtS);
@@ -887,6 +898,8 @@ export class MediaPolicer {
   ): PolicerTrip[] {
     const limits = deriveLimits(reading.caps);
     const deltas = this.advanceBaselines(reading.producers);
+    const aggregate = this.aggregateBucket(reading);
+    const paddingPkts = this.paddingOnlyPackets(reading, aggregate, deltas);
     const trips: PolicerTrip[] = [];
     for (const slot of POLICED_SLOTS) {
       const key = slotKey(reading.roomId, reading.userId, slot);
@@ -894,7 +907,7 @@ export class MediaPolicer {
       const inSlot = reading.producers.filter(
         (p) => p.kind === 'audio' && slotFor(p.source) === slot
       );
-      const trip = this.evaluateSlot(key, reading, inSlot, deltas, limits, nowMs);
+      const trip = this.evaluateSlot(key, reading, inSlot, deltas, limits, nowMs, paddingPkts);
       if (trip) trips.push(trip);
     }
     for (const slot of VIDEO_SLOTS) {
@@ -906,9 +919,59 @@ export class MediaPolicer {
       const interval = this.evaluateVideoSlot(key, reading, inSlot, deltas, limits, slot, nowMs);
       if (interval) videoIntervals.push(interval);
     }
-    const aggregateTrip = this.evaluateAggregate(reading, deltas, limits, nowMs);
+    const aggregateTrip = this.evaluateAggregate(reading, aggregate, deltas, limits, nowMs);
     if (aggregateTrip) trips.push(aggregateTrip);
     return trips;
+  }
+
+  /**
+   * How many of this interval's audio packets were padding-only bandwidth probes.
+   *
+   * On an audio-only transport a stock client probes with padding on the audio
+   * SSRC, hundreds of packets a second after a loss. mediasoup counts them in the
+   * producer's `packetCount` but their bytes only in the transport's RTP counter,
+   * so the RTP bytes no producer accounts for are the probes. They are never
+   * forwarded and are not audio frames, so `audio_pps` must not count them.
+   *
+   * Producers closed since the last tick left their bytes in `pendingBits`. RTX is
+   * excluded: it is video's, and would credit every camera user.
+   *
+   * ponytail: both audio slots get the whole credit, because the counters do not
+   * say which SSRC carried the padding. A modified client can also buy credit by
+   * uploading junk RTP. Either way the byte check, which takes no credit, still
+   * bounds what is forwarded.
+   */
+  private paddingOnlyPackets(
+    reading: ParticipantReading,
+    aggregate: AggregateBucketState,
+    deltas: ReadonlyMap<string, Delta>
+  ): number {
+    let unattributed = counterDelta(reading.rtpBytesReceived, aggregate.baseRtpBytes);
+    aggregate.baseRtpBytes = reading.rtpBytesReceived;
+    for (const delta of deltas.values()) unattributed -= delta.bytes;
+    for (const slot of POLICED_SLOTS) {
+      const bucket = this.slots.get(slotKey(reading.roomId, reading.userId, slot));
+      unattributed -= (bucket?.pendingBits ?? 0) / 8;
+    }
+    for (const slot of VIDEO_SLOTS) {
+      const bucket = this.videoSlots.get(slotKey(reading.roomId, reading.userId, slot));
+      unattributed -= (bucket?.pendingBits ?? 0) / 8;
+    }
+    return Math.max(0, unattributed) / PADDING_PACKET_MAX_BYTES;
+  }
+
+  private aggregateBucket(reading: ParticipantReading): AggregateBucketState {
+    let bucket = this.aggregates.get(reading.sendTransportId);
+    if (!bucket) {
+      bucket = {
+        lastEvalAtMs: reading.sendTransportCreatedAtMs,
+        debtBits: 0,
+        baseTransportBytes: 0,
+        baseRtpBytes: 0,
+      };
+      this.aggregates.set(reading.sendTransportId, bucket);
+    }
+    return bucket;
   }
 
   private advanceBaselines(producers: readonly ProducerReading[]): Map<string, Delta> {
@@ -932,7 +995,8 @@ export class MediaPolicer {
     inSlot: readonly ProducerReading[],
     deltas: ReadonlyMap<string, Delta>,
     limits: PolicerLimits,
-    nowMs: number
+    nowMs: number,
+    paddingPkts: number
   ): PolicerTrip | null {
     let bucket = this.slots.get(key);
     if (!bucket) {
@@ -947,7 +1011,7 @@ export class MediaPolicer {
     }
     bucket.limits = limits;
     const { bits, pkts, offender, pktOffender } = sumUnlatched(inSlot, deltas);
-    const verdict = settleSlot(bucket, bits, pkts, nowMs);
+    const verdict = settleSlot(bucket, bits, pkts, nowMs, paddingPkts);
     if (inSlot.length === 0 && bucket.debtBits === 0 && bucket.debtPkts === 0) {
       this.slots.delete(key);
     }
@@ -1044,19 +1108,11 @@ export class MediaPolicer {
 
   private evaluateAggregate(
     reading: ParticipantReading,
+    bucket: AggregateBucketState,
     deltas: ReadonlyMap<string, Delta>,
     limits: PolicerLimits,
     nowMs: number
   ): PolicerTrip | null {
-    let bucket = this.aggregates.get(reading.sendTransportId);
-    if (!bucket) {
-      bucket = {
-        lastEvalAtMs: reading.sendTransportCreatedAtMs,
-        debtBits: 0,
-        baseTransportBytes: 0,
-      };
-      this.aggregates.set(reading.sendTransportId, bucket);
-    }
     const transportBytes = reading.rtpBytesReceived + reading.rtxBytesReceived;
     const transportDelta = counterDelta(transportBytes, bucket.baseTransportBytes);
     let latchedBytes = 0;

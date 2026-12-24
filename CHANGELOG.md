@@ -58,6 +58,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Servers:** Other routes under a server, such as members, roles, invites and bans, now also answer `400` for any id the database cannot read. Before, most answered `500` and a few accepted it. Billing and Afterburner routes are unchanged.
 - **Servers:** Removing a server icon or banner now deletes the stored image however the request writes the server id, and an upload always stores it under the same name. Before, a request that wrote the id in capitals or without hyphens cleared the setting but left the image in storage.
 - **Messages:** Pinned messages in a DM now come with their attachments. The DM pin list returned each message without them, so a pinned picture, attached GIF or video showed as an empty pin in the app ([Desktop#14](https://github.com/Concord-Voice/Desktop/issues/14)). API: on `GET /api/v1/channels/{id}/pins`, a DM conversation's items now carry `attachments`, as a channel's items do.
+- **Voice:** an ordinary voice call on a poor connection is no longer paused, or removed and blocked for 15 minutes, for sending too much data. The media plane counted the empty packets that the app sends to probe the network as audio packets ([#827](https://github.com/Concord-Voice/Self-Hosted/issues/827)).
 
 ### Security
 

@@ -374,6 +374,16 @@ class Sim {
     this.nowMs += ms;
   }
 
+  /**
+   * Padding-only bandwidth probes on an audio SSRC, as mediasoup counts them:
+   * the packets reach the producer's packetCount, but their bytes reach only the
+   * transport's counter.
+   */
+  probe(id: string, packets: number, bytesPerPacket: number): void {
+    this.producer(id).streams[0].packetCount += packets;
+    this.rtpBytes += packets * bytesPerPacket;
+  }
+
   /** The stream was recreated by the worker: its cumulative counters restart from zero. */
   resetStream(id: string): void {
     const stream = this.producer(id).streams[0];
@@ -712,6 +722,87 @@ describe('MediaPolicer — audio slots', () => {
       });
       expect(tick.trips).toEqual([]);
     }
+  });
+});
+
+describe('MediaPolicer — padding-only bandwidth probes', () => {
+  const stockMic: Flow = { id: 'mic-1', bps: 105_000, pps: STOCK_MIC_PPS };
+  /** More than the free packet limit, with bytes far under the byte limit. */
+  const shortFrames: Flow = { id: 'mic-1', bps: 88_000, pps: 110 };
+
+  /** Drives a mic with `probePps` probe packets a second beside `flows`. */
+  function driveWithProbes(sim: Sim, flows: Flow[], probePps: number, size: number): TimedTrip[] {
+    const trips: TimedTrip[] = [];
+    for (let elapsed = 0; elapsed < 60_000; elapsed += POLICER_INTERVAL_MS) {
+      sim.probe('mic-1', (probePps * POLICER_INTERVAL_MS) / 1000, size);
+      trips.push(...sim.drive(POLICER_INTERVAL_MS, flows));
+    }
+    return trips;
+  }
+
+  // Shapes a stock client reached on a lossy link: many full-size probes, or
+  // fewer small ones. Both exceed 75 pps; neither is a single extra audio frame.
+  it.each([
+    [300, 275],
+    [45, 150],
+  ])('never trips an ordinary mic whose client sends %i probes/s of %i bytes', (pps, size) => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    expect(driveWithProbes(sim, [stockMic], pps, size)).toEqual([]);
+  });
+
+  it('never trips ordinary screen audio beside a probing mic', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    sim.add('sa-1', 'audio', 'screen-audio', { ssrcs: [2] });
+    const screenAudio: Flow = { id: 'sa-1', bps: 123_000, pps: STOCK_MIC_PPS };
+    expect(driveWithProbes(sim, [stockMic, screenAudio], 300, 275)).toEqual([]);
+  });
+
+  it('still trips a sender whose audio frames exceed the limit beneath its probes', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    const trips = driveWithProbes(sim, [shortFrames], 40, 275);
+    expect(trips[0]).toMatchObject({ trip: { check: 'audio_pps', producerId: 'mic-1' } });
+  });
+
+  it('does not count video, retransmitted or latched bytes as probes', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    sim.add('cam-1', 'video', 'camera', { ssrcs: [2] });
+    sim.add('mic-0', 'audio', 'mic', { ssrcs: [3], policed: true });
+    const trips = sim.drive(30_000, [
+      shortFrames,
+      { id: 'cam-1', bps: 2_000_000, pps: 250 },
+      { id: 'mic-0', bps: 500_000, pps: 50 },
+    ]);
+    expect(trips[0]).toMatchObject({ atMs: 25_000, trip: { check: 'audio_pps' } });
+
+    const rtx = new Sim();
+    rtx.add('mic-1', 'audio', 'mic');
+    for (let i = 0; i < 4; i++) {
+      rtx.rtxBytes += 1_000_000;
+      expect(rtx.drive(POLICER_INTERVAL_MS, [shortFrames])).toEqual([]);
+    }
+    rtx.rtxBytes += 1_000_000;
+    expect(rtx.drive(POLICER_INTERVAL_MS, [shortFrames])).toHaveLength(1);
+  });
+
+  it('does not count the bytes of a producer closed between ticks as probes', () => {
+    const sim = new Sim();
+    const trips: TimedTrip[] = [];
+    for (let i = 0; i < 6; i++) {
+      sim.add(`mic-${i}`, 'audio', 'mic', { ssrcs: [i + 1] });
+      sim.add(`cam-${i}`, 'video', 'camera', { ssrcs: [i + 100] });
+      sim.advance(POLICER_INTERVAL_MS, [
+        { ...shortFrames, id: `mic-${i}` },
+        { id: `cam-${i}`, bps: 2_000_000, pps: 250 },
+      ]);
+      sim.closeFromClient(`mic-${i}`);
+      sim.closeFromClient(`cam-${i}`);
+      for (const t of sim.tick().trips) trips.push({ atMs: sim.nowMs - T0, trip: t });
+    }
+    expect(trips[0]).toMatchObject({ atMs: 25_000, trip: { check: 'audio_pps' } });
   });
 });
 
