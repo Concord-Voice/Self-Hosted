@@ -30,9 +30,10 @@ const (
 )
 
 // maxGroupVoiceCandidates bounds the participants one group deletion may name
-// as active-call subjects. It equals the group cap, as activepresence's own
-// maxActiveSubjects (unexported there) does: addMemberTx recounts participants
-// under the conversation lock, so no group exceeds the cap. Exceeding this one
+// as active-call subjects. It equals the group cap: addMemberTx recounts
+// participants under the conversation lock, so no group exceeds the cap.
+// activepresence's own maxActiveSubjects (unexported there) is twice this,
+// because account erasure can name two full groups. Exceeding this one
 // is a derivation bug and fails CLOSED — including on a replica with no rail,
 // so an oversized set can never be deleted with its obligation silently
 // dropped.

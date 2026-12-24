@@ -1202,6 +1202,7 @@ func lockPrivateVoiceParticipantLifecycles(
 	if len(unique) > maxPrivateVoiceScopeSubjects {
 		return nil, errors.New("private voice participant limit exceeded")
 	}
+	lockKeys := make([]int64, 0, len(unique))
 	for _, participantID := range unique {
 		lockKey, err := voiceLifecycleAdvisoryKey(
 			presence.CategoryPrivateCall, participantID,
@@ -1209,11 +1210,14 @@ func lockPrivateVoiceParticipantLifecycles(
 		if err != nil {
 			return nil, err
 		}
-		if _, err = tx.ExecContext(
-			ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey,
-		); err != nil {
-			return nil, fmt.Errorf("lock private voice participant lifecycle: %w", err)
-		}
+		lockKeys = append(lockKeys, lockKey)
+	}
+	// One statement, because a full group's event can name hundreds of people.
+	// unnest returns the keys in array order, so every caller locks in one order.
+	if _, err := tx.ExecContext(
+		ctx, `SELECT pg_advisory_xact_lock(lock_key) FROM unnest($1::bigint[]) AS lock_key`, pq.Array(lockKeys),
+	); err != nil {
+		return nil, fmt.Errorf("lock private voice participant lifecycle: %w", err)
 	}
 	return unique, nil
 }
@@ -1650,6 +1654,16 @@ func clearMovedPrivateCallBadges(
 	return err
 }
 
+// renewLifecycleBudget gives work that follows a committed change its own time
+// budget. The change is saved, so running out of the event's budget here only
+// closes every client on this process. Each caller bounds how often it renews.
+func renewLifecycleBudget(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), richPresenceLifecycleTimeout)
+}
+
+// refreshPrivateVoiceOldScopeRevisions gives each old call its own budget: one
+// event can leave a full group's worth of full calls. The first failure stops
+// it, so a dependency that hangs costs one budget, not one per call.
 func (s *NATSSubscriber) refreshPrivateVoiceOldScopeRevisions(
 	ctx context.Context,
 	revisions []privateVoiceOldScopeRevision,
@@ -1663,33 +1677,49 @@ func (s *NATSSubscriber) refreshPrivateVoiceOldScopeRevisions(
 		return errors.New("invalid private voice old-scope refresh")
 	}
 	presence.InvalidateActivityBuildCache(ctx)
+	// Every old call's generations go first, before any of them is rebuilt.
+	deleteCtx, cancelDelete := renewLifecycleBudget(ctx)
+	defer cancelDelete()
 	for _, revision := range revisions {
 		if err := s.deleteCapturedPrivateActivityGenerations(
-			ctx, revision.participantIDs, revision.capturedGenerations,
+			deleteCtx, revision.participantIDs, revision.capturedGenerations,
 		); err != nil {
 			return fmt.Errorf("delete old-scope private activity generations: %w", err)
 		}
 	}
 	for _, revision := range revisions {
-		recheckViewers := make(map[uuid.UUID]bool, len(revision.recheckViewerIDs))
-		for _, viewerID := range revision.recheckViewerIDs {
-			recheckViewers[viewerID] = true
+		if err := s.refreshPrivateVoiceOldScope(ctx, revision, eventAt); err != nil {
+			return err
 		}
-		for _, participantID := range revision.participantIDs {
-			if err := s.activity.RefreshPrivateCall(
-				ctx,
-				participantID,
-				presence.Scope{
-					Category:    presence.CategoryPrivateCall,
-					RoomID:      revision.conversationID,
-					LifecycleID: revision.callID,
-					EventAt:     eventAt,
-				},
-				recheckViewers,
-				nil,
-			); err != nil {
-				return fmt.Errorf("refresh old-scope private activity: %w", err)
-			}
+	}
+	return nil
+}
+
+func (s *NATSSubscriber) refreshPrivateVoiceOldScope(
+	ctx context.Context,
+	revision privateVoiceOldScopeRevision,
+	eventAt time.Time,
+) error {
+	ctx, cancel := renewLifecycleBudget(ctx)
+	defer cancel()
+	recheckViewers := make(map[uuid.UUID]bool, len(revision.recheckViewerIDs))
+	for _, viewerID := range revision.recheckViewerIDs {
+		recheckViewers[viewerID] = true
+	}
+	for _, participantID := range revision.participantIDs {
+		if err := s.activity.RefreshPrivateCall(
+			ctx,
+			participantID,
+			presence.Scope{
+				Category:    presence.CategoryPrivateCall,
+				RoomID:      revision.conversationID,
+				LifecycleID: revision.callID,
+				EventAt:     eventAt,
+			},
+			recheckViewers,
+			nil,
+		); err != nil {
+			return fmt.Errorf("refresh old-scope private activity: %w", err)
 		}
 	}
 	return nil
@@ -6722,8 +6752,10 @@ func (s *NATSSubscriber) finishPrivateVoiceJoin(
 	if mutation.requiresFullReconnect || len(mutation.reconnectParticipantIDs) > 0 {
 		s.disconnectAllRichPresenceClients()
 	}
+	peersCtx, cancelPeers := renewLifecycleBudget(ctx)
+	defer cancelPeers()
 	s.refreshPrivateVoicePeers(
-		ctx, mutation.conversationID, mutation.callID, mutation.eventAt,
+		peersCtx, mutation.conversationID, mutation.callID, mutation.eventAt,
 		mutation.senderID, nil,
 	)
 	return true
@@ -8329,6 +8361,8 @@ func (s *NATSSubscriber) finalizeDMHeartbeatRefresh(
 	result dmHeartbeatRefreshResult,
 	removedParticipants map[uuid.UUID]bool,
 ) bool {
+	ctx, cancel := renewLifecycleBudget(ctx)
+	defer cancel()
 	if len(result.appliedParticipants) > 0 || len(result.removedParticipantIDs) > 0 {
 		presence.InvalidateActivityBuildCache(ctx)
 	}
@@ -8359,8 +8393,10 @@ func (s *NATSSubscriber) finalizeDMHeartbeatRefresh(
 	if result.reconnect {
 		s.disconnectAllRichPresenceClients()
 	}
+	participantsCtx, cancelParticipants := renewLifecycleBudget(ctx)
+	defer cancelParticipants()
 	s.refreshDMHeartbeatParticipants(
-		ctx, conversationID, callID, eventAt, currentParticipants, removedParticipants,
+		participantsCtx, conversationID, callID, eventAt, currentParticipants, removedParticipants,
 	)
 	return true
 }

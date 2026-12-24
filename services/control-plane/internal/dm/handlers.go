@@ -1176,10 +1176,12 @@ func (h *Handler) CreateGroup(c *gin.Context) {
 		return
 	}
 
-	if errMsg := validateGroupMembers(req.UserIDs, userID); errMsg != "" {
+	members, errMsg := normalizeGroupMembers(req.UserIDs, userID)
+	if errMsg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 		return
 	}
+	req.UserIDs = members
 
 	// Group DM creation must honor each target's DM privacy settings — otherwise a
 	// caller can pull a user who has DMs disabled (or restricted to friends/FoF/
@@ -1235,22 +1237,34 @@ func (h *Handler) CreateGroup(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"conversation": conv})
 }
 
-func validateGroupMembers(userIDs []string, callerID string) string {
+// normalizeGroupMembers returns the canonical, distinct member IDs, so a
+// repeated ID or another spelling of one neither counts twice against the cap
+// nor hides the caller. The string result is the message for a refused list.
+func normalizeGroupMembers(userIDs []string, callerID string) ([]string, string) {
 	if len(userIDs) < 1 {
-		return "At least one other user is required"
+		return nil, "At least one other user is required"
 	}
-	if len(userIDs) > dmlimits.MaxGroupParticipants-1 {
-		return fmt.Sprintf("Group DMs are limited to %d participants", dmlimits.MaxGroupParticipants)
-	}
-	for _, uid := range userIDs {
-		if _, err := uuid.Parse(uid); err != nil {
-			return "Invalid user ID: " + uid
+	seen := make(map[string]bool, dmlimits.MaxGroupParticipants)
+	members := make([]string, 0, dmlimits.MaxGroupParticipants)
+	for _, raw := range userIDs {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			return nil, "Invalid user ID: " + raw
 		}
+		uid := id.String()
 		if uid == callerID {
-			return "Cannot include yourself in user_ids"
+			return nil, "Cannot include yourself in user_ids"
 		}
+		if seen[uid] {
+			continue
+		}
+		if len(members) == dmlimits.MaxGroupParticipants-1 {
+			return nil, fmt.Sprintf("Group DMs are limited to %d participants", dmlimits.MaxGroupParticipants)
+		}
+		seen[uid] = true
+		members = append(members, uid)
 	}
-	return ""
+	return members, ""
 }
 
 func (h *Handler) insertGroupConversation(ctx context.Context, name *string, creatorID string, allUserIDs []string, credentialEpoch string) (string, error) {

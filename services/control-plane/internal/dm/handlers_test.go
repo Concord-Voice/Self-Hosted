@@ -1040,6 +1040,29 @@ func TestCreateGroup_MaxParticipants(t *testing.T) {
 	assert.Equal(t, http.StatusCreated, w.Code)
 }
 
+// A repeated ID, in any spelling, is one member; the caller's own ID is
+// refused in any spelling.
+func TestCreateGroup_RepeatedAndRespelledIDs(t *testing.T) {
+	ts := setupTS(t)
+	creator := ts.CreateTestUser(t, "grpdup")
+	member := ts.CreateTestUser(t, "grpdupm")
+	ts.CreateFriendship(t, creator.ID, member.ID, statusAccepted)
+
+	w := ts.DoRequest("POST", pathDMConversations+pathGroup, map[string]interface{}{
+		"user_ids": []string{member.ID, member.ID, strings.ToUpper(member.ID)},
+	}, testhelpers.AuthHeaders(creator.AccessToken))
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	conv := testhelpers.JSONField[map[string]interface{}](t, body, "conversation")
+	assert.Len(t, testhelpers.JSONField[[]interface{}](t, conv, "participants"), 2)
+
+	w = ts.DoRequest("POST", pathDMConversations+pathGroup, map[string]interface{}{
+		"user_ids": []string{member.ID, strings.ToUpper(creator.ID)},
+	}, testhelpers.AuthHeaders(creator.AccessToken))
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+}
+
 func TestCreateGroup_Unauthorized(t *testing.T) {
 	ts := setupTS(t)
 	_ = ts

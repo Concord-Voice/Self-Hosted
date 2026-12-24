@@ -81,7 +81,7 @@ func TestParseHelpersRejectUnknownValues(t *testing.T) {
 // failure instead of a silent relaxation, and keeps the package honest about
 // which bounds it actually owns.
 func TestBoundsArePinned(t *testing.T) {
-	require.GreaterOrEqual(t, maxActiveSubjects, dmlimits.MaxGroupParticipants)
+	require.Equal(t, 2*dmlimits.MaxGroupParticipants, maxActiveSubjects)
 	require.Equal(t, 1000, maxPlanBatch)
 	require.Equal(t, 5, maxPlanAttempts)
 	require.Equal(t, 5*time.Second, reconcileInterval)
