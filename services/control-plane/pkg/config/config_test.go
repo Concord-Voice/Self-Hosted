@@ -468,7 +468,7 @@ func validProductionConfig() *Config { // #nosec G101 -- test fixture with fake 
 		// either is a fatal-exit per the guards added on this branch.
 		GitHubFeedback: GitHubFeedbackConfig{ //nolint:gosec // G101: test fixture with fake PAT, not a real credential
 			Token: "ghp_real_production_pat", // #nosec G101 -- test fixture, not a real PAT
-			Repo:  "Concord-Voice/Concord-Voice-Feedback",
+			Repo:  "Concord-Voice/Feedback",
 		},
 		// #1688 — admin WebAuthn relying party. When the console is enabled,
 		// production requires RP_ID, ≥1 origin, AND a non-empty AAGUID allow-list
@@ -841,13 +841,13 @@ func TestMediaPlaneURLIsRoot(t *testing.T) {
 func TestLoad_FeedbackFieldsAreTrimmed(t *testing.T) {
 	t.Setenv("ENVIRONMENT", "development")
 	t.Setenv("FEEDBACK_PAT", "  ghp_trim_me\n") //nolint:gosec // test fixture, not a real PAT
-	t.Setenv("FEEDBACK_REPO", "\tConcord-Voice/Concord-Voice-Feedback \n")
+	t.Setenv("FEEDBACK_REPO", "\tConcord-Voice/Feedback \n")
 
 	cfg, err := Load()
 	require.NoError(t, err)
 	assert.Equal(t, "ghp_trim_me", cfg.GitHubFeedback.Token,
 		"FEEDBACK_PAT must be TrimSpace'd at Load")
-	assert.Equal(t, "Concord-Voice/Concord-Voice-Feedback", cfg.GitHubFeedback.Repo,
+	assert.Equal(t, "Concord-Voice/Feedback", cfg.GitHubFeedback.Repo,
 		"FEEDBACK_REPO must be TrimSpace'd at Load")
 }
 
@@ -883,7 +883,7 @@ func TestValidateProductionRejectsMalformedFeedbackRepo(t *testing.T) {
 // the shape check doesn't reject legitimate values).
 func TestValidateProductionAcceptsValidFeedbackRepo(t *testing.T) {
 	accepts := []string{
-		"Concord-Voice/Concord-Voice-Feedback",
+		"Concord-Voice/Feedback",
 		"owner/repo",
 		"a/b",
 		"org.with.dots/repo_with-mix.123",
@@ -905,7 +905,7 @@ func TestFeedbackRepoHasValidShape(t *testing.T) {
 	}{
 		// Valid:
 		{"owner/repo", true},
-		{"Concord-Voice/Concord-Voice-Feedback", true},
+		{"Concord-Voice/Feedback", true},
 		{"a/b", true},
 		{"org.with.dots/repo_with-mix.123", true},
 		// Invalid:
@@ -1588,13 +1588,13 @@ func TestValidateAttestation_AcceptsFullyQualifiedSubjectPrefix(t *testing.T) {
 func TestGitHubFeedbackConfig_String_Redacts_Token(t *testing.T) {
 	cfg := GitHubFeedbackConfig{ //nolint:gosec // G101: test fixture with fake PAT
 		Token: "ghp_1234567890abcdef1234567890abcdef12345678", // #nosec G101 -- test fixture, not a real PAT // pragma: allowlist secret
-		Repo:  "Concord-Voice/Concord-Voice-Feedback",
+		Repo:  "Concord-Voice/Feedback",
 	}
 	s := cfg.String()
 	assert.NotContains(t, s, "ghp_1234567890abcdef1234567890abcdef12345678", // pragma: allowlist secret
 		"PAT must NEVER appear in String() output")
 	assert.Contains(t, s, "[REDACTED")
-	assert.Contains(t, s, "Concord-Voice/Concord-Voice-Feedback",
+	assert.Contains(t, s, "Concord-Voice/Feedback",
 		"Repo slug is non-sensitive and SHOULD appear in String() for diagnostics")
 }
 
