@@ -5450,7 +5450,7 @@ func distributeDMKeysTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBat
 // established epoch. A fenced successor is one a dm_key_revocations row
 // already names (revoked_epoch = previous, successor_epoch = claimed): a
 // departure or any other fence wrote it ahead of the mint, so any holder of
-// the previous epoch may complete it and no budget is read or spent,
+// the previous epoch, or anyone when none is left, may complete it and no budget is read or spent,
 // whatever the row's reason. Any other successor is an unfenced, manual
 // rotation: in a group it needs the creator or an admin, and it needs the
 // budget slot reserved before the transaction. It reports whether the claim
@@ -5540,7 +5540,7 @@ func applyDMKeyBatchTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBatc
 // skipped rather than stored (#2420), which on a rewrap is a transient the
 // pending queue heals — but here the epoch it would have joined is about to be
 // revoked, and a participant holding only the revoked one cannot claim its way
-// out (they are not a holder). A stale recipient therefore refuses the whole
+// out while another participant holds the successor. A stale recipient therefore refuses the whole
 // claim; the client refetches public keys and posts again. For an unfenced
 // rotation the ledger row commits WITH the successor wraps. A fence may have
 // written the row ahead of the successor (a departure, for example); the claim
@@ -5628,7 +5628,8 @@ func dmEpochOrphanedTx(ctx context.Context, tx *sql.Tx, conversationID string, v
 // or can: an epoch that is not the next one leaves a gap, or means another
 // claimant already won and this batch would fill in behind it with a
 // different key; a claimant who never held the current key would re-key the
-// conversation onto material the established members never agreed to; and a
+// conversation onto material the established members never agreed to (unless
+// no participant holds it any more); and a
 // batch that omits a participant strands them at an epoch about to be
 // revoked. A recipient whose public key has since changed is not visible here
 // — distributeOneDMKey discovers that per row — and distributeDMKeysTx refuses
@@ -5698,8 +5699,8 @@ func admitDMSuccessorClaimTx(ctx context.Context, tx *sql.Tx, conversationID, ac
 // so requiring completeness on every initial POST would refuse the normal DM
 // bootstrap. The lockout (B1, red-team on PR #3343) needs the actor to make
 // ITSELF an initial holder while keyed peers get nothing — once epoch 1 exists
-// the holder fence makes every omitted keyed participant a permanent
-// non-holder — so the completeness requirement binds only a batch that
+// the holder fence makes every omitted keyed participant a
+// non-holder for as long as a holder remains — so the completeness requirement binds only a batch that
 // includes the actor's own wrap. Residual (inherent, not closable here): a
 // founder can still strand a peer by wrapping GARBAGE bytes for them, the same
 // limit that lets any holder rotate garbage since the server never sees

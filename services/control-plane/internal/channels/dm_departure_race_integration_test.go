@@ -263,24 +263,42 @@ func insertGroupMessage(t *testing.T, g fenceGroup, author testhelpers.TestUser)
 }
 
 // When the only holder of the newest epoch leaves, a remaining member can claim
-// the next one, and only with a wrap for everyone.
+// the next one, and only with a wrap for everyone. Their wraps of an older
+// epoch do not count.
 func TestDMEpochWithoutHolderCanBeClaimed(t *testing.T) {
 	g := adminGroup(t, "dm-orphan")
-	_, err := g.ts.DB.Exec(`DELETE FROM dm_channel_keys WHERE conversation_id = $1 AND user_id <> $2`,
-		g.convID, g.removed.ID)
-	require.NoError(t, err)
+	g.ts.SeedDMKey(t, g.convID, g.removed.ID, 2)
 
-	code, body := g.claim(g.member, 2, g.owner.ID, g.member.ID, g.removed.ID)
-	require.Equal(t, http.StatusForbidden, code, "a holder is still in the group: %s", body)
+	code, body := g.claim(g.owner, 3, g.owner.ID, g.member.ID, g.removed.ID)
+	require.Equal(t, http.StatusForbidden, code, body)
+	require.Contains(t, body, "You must hold the current key", "a holder is still in the group")
 
 	left := receive(t, g.removeAsync(g.removed, g.removed))
 	require.Equal(t, http.StatusOK, left.code, left.body)
 	g.clearUserLimits()
 
-	code, body = g.claim(g.member, 1, g.owner.ID, g.member.ID)
-	assert.Equal(t, http.StatusForbidden, code, "the lost epoch itself stays closed: %s", body)
-	code, body = g.claim(g.member, 2, g.member.ID)
-	assert.NotEqual(t, http.StatusOK, code, "a batch that omits the owner: %s", body)
 	code, body = g.claim(g.member, 2, g.owner.ID, g.member.ID)
+	assert.Equal(t, http.StatusForbidden, code, "the lost epoch itself stays closed: %s", body)
+	code, body = g.claim(g.member, 3, g.member.ID)
+	assert.Equal(t, http.StatusBadRequest, code, "a batch that omits the owner: %s", body)
+	code, body = g.claim(g.member, 3, g.owner.ID, g.member.ID)
 	assert.Equal(t, http.StatusOK, code, body)
+}
+
+// Without a fence the claim is still a manual rotation, which a plain member
+// may not make.
+func TestDMEpochWithoutHolderOrFenceNeedsAnAdmin(t *testing.T) {
+	g := adminGroup(t, "dm-orphan-nofence")
+	g.ts.SeedDMKey(t, g.convID, g.removed.ID, 2)
+	left := receive(t, g.removeAsync(g.removed, g.removed))
+	require.Equal(t, http.StatusOK, left.code, left.body)
+	_, err := g.ts.DB.Exec(`DELETE FROM dm_key_revocations WHERE conversation_id = $1`, g.convID)
+	require.NoError(t, err)
+	g.clearUserLimits()
+
+	code, body := g.claim(g.member, 3, g.owner.ID, g.member.ID)
+	assert.Equal(t, http.StatusForbidden, code, body)
+	code, body = g.claim(g.owner, 3, g.owner.ID, g.member.ID)
+	assert.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, 1, g.budget(t))
 }

@@ -1234,8 +1234,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
         '400':
-          description: Invalid body, data loss not acknowledged, weak password, or malformed base64 key
-            material
+          description: Invalid body, data loss not acknowledged, weak password, or key material that is
+            not valid base64 or not the required public key form
           content:
             application/json:
               schema:
@@ -7072,7 +7072,7 @@ paths:
                 - $ref: '#/components/schemas/Error'
                 - $ref: '#/components/schemas/WrappedKeyVersionsError'
         '403':
-          description: The caller does not hold the current epoch, or is a group member without creator
+          description: The caller does not hold the current epoch while another participant does, or is a group member without creator
             or admin authority (`Error`); or a Desktop client (no `X-Concord-Client-Platform`) whose
             `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
             gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
@@ -8153,7 +8153,9 @@ paths:
                 error: Too many wrapped keys
         '403':
           description: On a channel context, the caller lacks the channel key or an active initial
-            distribution is restricted to its creator (`Error`); on either context, a Desktop client (no `X-Concord-Client-Platform`) whose
+            distribution is restricted to its creator (`Error`); on a DM context, the caller does not hold the
+            current epoch while another participant does, or an unfenced group rotation comes from a member
+            without creator or admin authority (`Error`); on either context, a Desktop client (no `X-Concord-Client-Platform`) whose
             `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
             gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
           content:
@@ -26949,7 +26951,7 @@ components:
           description: Must be true (user confirms they are 16+)
         public_key:
           type: string
-          description: Base64-encoded SPKI RSA-4096 public key; at most 1 KiB decoded
+          description: Base64-encoded SPKI RSA-4096 public key with an odd modulus and exponent 65537; at most 1 KiB decoded
         wrapped_private_key:
           type: string
           maxLength: 43692
@@ -27299,7 +27301,8 @@ components:
         public_key:
           type: string
           format: byte
-          description: Base64-encoded SPKI public key matching the replacement private key
+          description: Base64-encoded SPKI RSA-4096 public key with an odd modulus and exponent 65537,
+            matching the replacement private key
         current_password:
           type: string
           description: Current account password required for destructive step-up authentication
@@ -29884,6 +29887,7 @@ components:
         public_key:
           type: string
           format: byte
+          description: Base64-encoded SPKI RSA-4096 public key with an odd modulus and exponent 65537
         acknowledge_data_loss:
           type: boolean
           description: Must be true — all encrypted message history is permanently lost
@@ -29932,6 +29936,7 @@ components:
         public_key:
           type: string
           format: byte
+          description: Base64-encoded SPKI RSA-4096 public key with an odd modulus and exponent 65537
     SSOCompleteLinkRequest:
       type: object
       required:

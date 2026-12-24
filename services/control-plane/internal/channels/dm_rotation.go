@@ -414,7 +414,7 @@ func (h *Handler) rollbackDMRotationTx(tx *sql.Tx) {
 // rotateDMKeyTx runs the shared DM distribution transaction body as a successor
 // claim; distributeDMKeysTx records the revocation of the epoch it supersedes
 // in the same commit. The claim fences (next epoch only, current-key holder
-// only, every participant wrapped, no stale recipient) live there so the
+// only while one remains, every participant wrapped, no stale recipient) live there so the
 // unified route enforces them too; what this route adds is that a rotation
 // must ADVANCE — a batch at the current epoch is a rewrap, not a rotation,
 // and is refused here.
