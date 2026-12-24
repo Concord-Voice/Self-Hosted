@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/hkdf"
@@ -63,6 +64,7 @@ const (
 	legacyProof              = "legacy-proof"
 	upgradeChallenge         = "upgrade-challenge"
 	upgradeProof             = "upgrade-proof"
+	upgradeProofBase         = "credential/upgrade-proof/base"
 	invalidField             = "invalid_field"
 )
 
@@ -269,10 +271,18 @@ func legacyProofCases() {
 	// The salt equals the one in credential/derive/base: verifier and root must differ.
 	password, salt, subject, email, nonce := []byte("páss"), fixed(16, 0x50), fixed(32, 0x30), []byte("user@example.invalid"), fixed(32, 0x70)
 	verifier := argon2.IDKey(password, salt, 3, 65536, 4, 32)
-	digest := sum256(email)
-	proof := hmac256(verifier, []byte("concord-legacy-login-v1\x00"+realm), subject, digest, nonce)
-	base := obj(field("password_utf8_b64", b64(password)), field("m_kib", 65536), field("t", 3), field("p", 4), field("legacy_salt_b64", b64(salt)), field("realm", realm), field("subject_b64", b64(subject)), field("email_utf8_b64", b64(email)), field("nonce_b64", b64(nonce)))
-	accept("credential/legacy-proof/base", "credential", legacyProof, legacyProofCitation, base, obj(field("verifier_b64", b64(verifier)), field("email_digest_b64", b64(digest)), field("proof_b64", b64(proof))))
+	input := func(email []byte) ordered {
+		return obj(field("password_utf8_b64", b64(password)), field("m_kib", 65536), field("t", 3), field("p", 4), field("legacy_salt_b64", b64(salt)), field("realm", realm), field("subject_b64", b64(subject)), field("email_utf8_b64", b64(email)), field("nonce_b64", b64(nonce)))
+	}
+	base := input(email)
+	acceptProof := func(name string, email []byte) {
+		digest := sum256(email)
+		proof := hmac256(verifier, []byte("concord-legacy-login-v1\x00"+realm), subject, digest, nonce)
+		accept("credential/legacy-proof/"+name, "credential", legacyProof, legacyProofCitation, input(email), obj(field("verifier_b64", b64(verifier)), field("email_digest_b64", b64(digest)), field("proof_b64", b64(proof))))
+	}
+	acceptProof("base", email)
+	// The digest covers the submitted bytes, before any trim or lowercase.
+	acceptProof("exact-email", []byte(" User@Example.invalid "))
 	for _, bad := range []struct {
 		name, key, reason string
 		value             any
@@ -285,6 +295,8 @@ func legacyProofCases() {
 		{"short-subject", "subject_b64", invalidField, b64(subject[:31])},
 		{"empty-email", "email_utf8_b64", invalidField, ""},
 		{"short-nonce", "nonce_b64", invalidField, b64(nonce[:31])},
+		{"long-subject", "subject_b64", invalidField, b64(fixed(33, 0x30))},
+		{"long-nonce", "nonce_b64", invalidField, b64(fixed(33, 0x70))},
 		{"invalid-password-utf8", "password_utf8_b64", invalidField, b64([]byte{0xff})},
 	} {
 		reject("credential/legacy-proof/"+bad.name, "credential", legacyProof, legacyProofCitation, replace(base, bad.key, bad.value), rejection{"credential/legacy-proof/base", "replace", "/input/" + bad.key, bad.key, "validate", bad.reason})
@@ -318,7 +330,7 @@ func upgradeProofCases() {
 	// The exact UTF-8 text of each submitted value, in the order the ADR fixes.
 	fields := []string{
 		account, string(descriptor(realm, fixed(32, 0x30), 2, fixed(16, 0x50), 65536, 3, 4)),
-		base64.RawURLEncoding.EncodeToString(auth), b64([]byte("synthetic wrapped private key")),
+		base64.RawURLEncoding.EncodeToString(auth), b64(fixed(300, 0xc0)), // over 256 bytes, so the length prefix needs two bytes
 		"3", b64([]byte("synthetic preferences")),
 		"0", "",
 		"2", b64([]byte("synthetic friend organization")),
@@ -335,17 +347,30 @@ func upgradeProofCases() {
 	digest := sum256(submission)
 	proof := hmac256(secret, []byte("concord-upgrade-proof-v1\x00"), ticketDigest, digest)
 	in := obj(field("ticket_b64", b64(ticket)), field("secret_b64", b64(secret)), field("submission_fields", encoded))
-	accept("credential/upgrade-proof/base", "credential", upgradeProof, upgradeCitation, in, obj(field("submission_digest_b64", b64(digest)), field("proof_b64", b64(proof))))
-	reject("credential/upgrade-proof/missing-field", "credential", upgradeProof, upgradeCitation, replace(in, "submission_fields", encoded[:len(encoded)-1]), rejection{"credential/upgrade-proof/base", "truncate", "/input/submission_fields", "submission_fields", "validate", invalidField})
-	withVersion := func(v string) []string {
+	accept(upgradeProofBase, "credential", upgradeProof, upgradeCitation, in, obj(field("submission_digest_b64", b64(digest)), field("proof_b64", b64(proof))))
+	withField := func(i int, v string) []string {
 		out := append([]string{}, encoded...)
-		out[4] = b64([]byte(v))
+		out[i] = b64([]byte(v))
 		return out
 	}
-	reject("credential/upgrade-proof/leading-zero-version", "credential", upgradeProof, upgradeCitation, replace(in, "submission_fields", withVersion("03")), rejection{"credential/upgrade-proof/base", "replace", "/input/submission_fields/4", "submission_fields", "validate", invalidField})
-	reject("credential/upgrade-proof/data-at-version-zero", "credential", upgradeProof, upgradeCitation, replace(in, "submission_fields", withVersion("0")), rejection{"credential/upgrade-proof/base", "replace", "/input/submission_fields/4", "submission_fields", "validate", invalidField})
-	reject("credential/upgrade-proof/short-secret", "credential", upgradeProof, upgradeCitation, replace(in, "secret_b64", b64(secret[:31])), rejection{"credential/upgrade-proof/base", "replace", "/input/secret_b64", "secret_b64", "validate", invalidField})
-	reject("credential/upgrade-proof/short-ticket", "credential", upgradeProof, upgradeCitation, replace(in, "ticket_b64", b64(ticket[:31])), rejection{"credential/upgrade-proof/base", "replace", "/input/ticket_b64", "ticket_b64", "validate", invalidField})
+	for _, bad := range []struct {
+		name, kind, path string
+		value            any
+	}{
+		{"missing-field", "truncate", "submission_fields", encoded[:len(encoded)-1]},
+		{"extra-field", "insert", "submission_fields", append(append([]string{}, encoded...), "")},
+		{"leading-zero-version", "replace", "submission_fields/4", withField(4, "03")},
+		{"data-at-version-zero", "replace", "submission_fields/4", withField(4, "0")},
+		{"last-pair-at-version-zero", "replace", "submission_fields/12", withField(12, "0")},
+		{"version-too-large", "replace", "submission_fields/4", withField(4, "9007199254740992")},
+		{"short-secret", "replace", "secret_b64", b64(secret[:31])},
+		{"long-secret", "replace", "secret_b64", b64(fixed(33, 0xa0))},
+		{"short-ticket", "replace", "ticket_b64", b64(ticket[:31])},
+		{"long-ticket", "replace", "ticket_b64", b64(fixed(33, 0x80))},
+	} {
+		key, _, _ := strings.Cut(bad.path, "/")
+		reject("credential/upgrade-proof/"+bad.name, "credential", upgradeProof, upgradeCitation, replace(in, key, bad.value), rejection{upgradeProofBase, bad.kind, "/input/" + bad.path, key, "validate", invalidField})
+	}
 }
 
 type tagFixture struct {

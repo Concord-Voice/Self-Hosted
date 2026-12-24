@@ -379,7 +379,10 @@ func TestSignInProofVectorsMatchIndependentGoPrimitives(t *testing.T) {
 		"upgrade-challenge/short-secret": "authenticate/invalid_challenge", "upgrade-challenge/trailing-byte": "authenticate/invalid_challenge",
 		"upgrade-challenge/bare-key":  "authenticate/invalid_challenge",
 		"upgrade-proof/missing-field": "validate/invalid_field", "upgrade-proof/short-secret": "validate/invalid_field",
-		"upgrade-proof/short-ticket": "validate/invalid_field",
+		"upgrade-proof/short-ticket": "validate/invalid_field", "upgrade-proof/long-ticket": "validate/invalid_field",
+		"upgrade-proof/long-secret": "validate/invalid_field", "upgrade-proof/extra-field": "validate/invalid_field",
+		"upgrade-proof/last-pair-at-version-zero": "validate/invalid_field", "upgrade-proof/version-too-large": "validate/invalid_field",
+		"legacy-proof/long-subject": "validate/invalid_field", "legacy-proof/long-nonce": "validate/invalid_field",
 	} {
 		stage, reason, _ := strings.Cut(want, "/")
 		operation, _, _ := strings.Cut(name, "/")
@@ -388,24 +391,29 @@ func TestSignInProofVectorsMatchIndependentGoPrimitives(t *testing.T) {
 	sha := func(b []byte) []byte { sum := sha256.Sum256(b); return sum[:] }
 	bytesOf := func(m map[string]any, key string) []byte { return mustBase64(t, m[key]) }
 
-	v := requireNamedVector(t, vectors, "credential/legacy-proof/base", "credential", "legacy-proof")
-	in, out := object(t, v.Input), acceptedOutputs(t, v)
-	verifier := argon2.IDKey(bytesOf(in, "password_utf8_b64"), bytesOf(in, "legacy_salt_b64"), 3, 65536, 4, 32)
-	message := "concord-legacy-login-v1\x00" + stringValue(t, in["realm"]) + string(bytesOf(in, "subject_b64")) + string(sha(bytesOf(in, "email_utf8_b64"))) + string(bytesOf(in, "nonce_b64"))
-	assertEncodedOutput(t, out, "verifier_b64", verifier, base64.StdEncoding)
 	derived := requireNamedVector(t, vectors, "credential/derive/base", "credential", "derive")
 	derivedInput := object(t, derived.Input)
-	if derivedInput["salt_b64"] != in["legacy_salt_b64"] || derivedInput["password_utf8_b64"] != in["password_utf8_b64"] {
-		t.Fatal("legacy proof and derivation must share a password and a salt")
+	for name, email := range map[string]string{"base": "user@example.invalid", "exact-email": " User@Example.invalid "} {
+		v := requireNamedVector(t, vectors, "credential/legacy-proof/"+name, "credential", "legacy-proof")
+		in, out := object(t, v.Input), acceptedOutputs(t, v)
+		if in["m_kib"] != 65536.0 || in["t"] != 3.0 || in["p"] != 4.0 || string(bytesOf(in, "email_utf8_b64")) != email {
+			t.Fatalf("%s does not use the legacy settings and the exact email", name)
+		}
+		verifier := argon2.IDKey(bytesOf(in, "password_utf8_b64"), bytesOf(in, "legacy_salt_b64"), 3, 65536, 4, 32)
+		message := "concord-legacy-login-v1\x00" + stringValue(t, in["realm"]) + string(bytesOf(in, "subject_b64")) + string(sha([]byte(email))) + string(bytesOf(in, "nonce_b64"))
+		assertEncodedOutput(t, out, "verifier_b64", verifier, base64.StdEncoding)
+		if derivedInput["salt_b64"] != in["legacy_salt_b64"] || derivedInput["password_utf8_b64"] != in["password_utf8_b64"] {
+			t.Fatal("legacy proof and derivation must share a password and a salt")
+		}
+		if acceptedOutputs(t, derived)["root_b64"] == out["verifier_b64"] {
+			t.Fatal("the split root equals the legacy password hash")
+		}
+		assertEncodedOutput(t, out, "email_digest_b64", sha([]byte(email)), base64.StdEncoding)
+		assertEncodedOutput(t, out, "proof_b64", hmacSHA256(verifier, []byte(message)), base64.StdEncoding)
 	}
-	if acceptedOutputs(t, derived)["root_b64"] == out["verifier_b64"] {
-		t.Fatal("the split root equals the legacy password hash")
-	}
-	assertEncodedOutput(t, out, "email_digest_b64", sha(bytesOf(in, "email_utf8_b64")), base64.StdEncoding)
-	assertEncodedOutput(t, out, "proof_b64", hmacSHA256(verifier, []byte(message)), base64.StdEncoding)
 
-	v = requireNamedVector(t, vectors, "credential/upgrade-challenge/base", "credential", "upgrade-challenge")
-	in, out = object(t, v.Input), acceptedOutputs(t, v)
+	v := requireNamedVector(t, vectors, "credential/upgrade-challenge/base", "credential", "upgrade-challenge")
+	in, out := object(t, v.Input), acceptedOutputs(t, v)
 	ticketDigest := sha(bytesOf(in, "ticket_b64"))
 	assertEncodedOutput(t, out, "ticket_digest_b64", ticketDigest, base64.StdEncoding)
 	want := "concord-upgrade-challenge-v1\x00" + string(ticketDigest) + string(bytesOf(out, "secret_b64"))
@@ -419,23 +427,28 @@ func TestSignInProofVectorsMatchIndependentGoPrimitives(t *testing.T) {
 	if len(fields) != 14 {
 		t.Fatalf("upgrade submission has %d fields, want 14", len(fields))
 	}
+	// The new credential is generation 2 of the password and salt in derive/base.
+	bind := "concord-credential-bind-v1\x00" + stringValue(t, derivedInput["realm"]) + string(bytesOf(derivedInput, "subject_b64")) + "\x00\x00\x00\x00\x00\x00\x00\x02"
+	prk := hmacSHA256([]byte(bind), bytesOf(acceptedOutputs(t, derived), "root_b64"))
+	auth := base64.RawURLEncoding.EncodeToString(hkdfExpand32(prk, "concord-auth-secret-v1\x00"))
+	wrapped := make([]byte, 300)
+	for i := range wrapped {
+		wrapped[i] = byte(0xc0 + i) // #nosec G115 -- the fixture pattern wraps at 256.
+	}
 	// Every position is pinned here, so a swap in the generator fails.
 	for i, prefix := range []string{
-		"33333333", `["split-auth-wrap-v1",`, "", b64Text("synthetic wrapped private key"),
+		"33333333", `["split-auth-wrap-v1",`, auth, base64.StdEncoding.EncodeToString(wrapped),
 		"3", b64Text("synthetic preferences"), "0", "", "2", b64Text("synthetic friend organization"),
 		"5", "", "1", b64Text("synthetic presence overrides"),
 	} {
-		if got := string(mustBase64(t, fields[i])); !strings.HasPrefix(got, prefix) || (i > 3 && got != prefix) {
+		if got := string(mustBase64(t, fields[i])); !strings.HasPrefix(got, prefix) || (i > 1 && got != prefix) {
 			t.Fatalf("upgrade submission field %d is %q", i, got)
 		}
 	}
 	submission := []byte("concord-upgrade-submission-v1\x00")
 	for _, f := range fields {
 		raw := mustBase64(t, f)
-		if len(raw) > 255 {
-			t.Fatal("the fixture must keep every field under 256 bytes")
-		}
-		submission = append(submission, 0, 0, 0, byte(len(raw))) // #nosec G115 -- bounded above.
+		submission = binary.BigEndian.AppendUint32(submission, uint32(len(raw))) // #nosec G115 -- short fixtures.
 		submission = append(submission, raw...)
 	}
 	digest := sha(submission)

@@ -9,7 +9,7 @@ const corpusBytes = readFileSync(
   new URL('../../../../../docs/design/nonmedia-e2ee-v1-vectors.json', import.meta.url)
 );
 const corpusPin =
-  'a3d3b5bb705997408d3dd831c0c248552f122c62149f8f1b83cbd67a1a7e9c68f1e378a3fd94cb1552ffffc9e6615d29'; // pragma: allowlist secret
+  'fd113c7f8aa58a3afba20fa002b03b5da038a1bc33cd85d91ebfeb820757597eae4f4b5c0c1af497c63769c4fd54b7ff'; // pragma: allowlist secret
 const sha384 = (bytes: Uint8Array): string => createHash('sha384').update(bytes).digest('hex');
 if (sha384(corpusBytes) !== corpusPin)
   throw new Error('ADR-0051 corpus SHA-384 mismatch before parse');
@@ -387,7 +387,10 @@ const isUtf8 = (bytes: Uint8Array): boolean => {
 const validSubmission = (fields: string[]): boolean =>
   fields.length === 14 &&
   [4, 6, 8, 10, 12].every(
-    (i) => /^(0|[1-9]\d*)$/.test(fields[i]) && (fields[i] !== '0' || fields[i + 1] === '')
+    (i) =>
+      /^(0|[1-9]\d*)$/.test(fields[i]) &&
+      Number.isSafeInteger(Number(fields[i])) &&
+      (fields[i] !== '0' || fields[i + 1] === '')
   );
 const u32be = (n: number): Buffer => {
   const out = Buffer.alloc(4);
@@ -490,6 +493,7 @@ describe('ADR-0051 shared byte vectors', () => {
         expect(b64(expand(prk, 'concord-wrap-key-v1')), v.name).toBe(v.expect.outputs?.wrap_b64);
         expect(b64(expand(prk, 'concord-prefs-key-v1')), v.name).toBe(v.expect.outputs?.prefs_b64);
       } else if (v.operation === 'legacy-proof') {
+        expect([v.input.m_kib, v.input.t, v.input.p], v.name).toEqual([65536, 3, 4]);
         const verifier = Buffer.from(
           await argon2id({
             password: unb64(get(v, 'password_utf8_b64')),
@@ -528,9 +532,21 @@ describe('ADR-0051 shared byte vectors', () => {
         expect(validSubmission(text), v.name).toBe(true);
         expect(text[0], v.name).toMatch(/^[0-9a-f-]{36}$/);
         expect(text[1], v.name).toMatch(/^\["split-auth-wrap-v1",/);
-        expect(text[2], v.name).toMatch(/^[\w-]{43}$/);
-        expect(text.slice(3).map((f) => (/^\d$/.test(f) ? f : unb64(f).toString()))).toEqual([
-          'synthetic wrapped private key',
+        // The new credential is generation 2 of the password and salt in derive/base.
+        const derived = vectors.get('credential/derive/base') as V;
+        const bind = Buffer.concat([
+          utf8('concord-credential-bind-v1\0' + get(derived, 'realm')),
+          unb64(get(derived, 'subject_b64')),
+          Buffer.from([0, 0, 0, 0, 0, 0, 0, 2]),
+        ]);
+        const root = unb64(derived.expect.outputs?.root_b64 as string);
+        expect(text[2], v.name).toBe(
+          expand(extract(root, bind), 'concord-auth-secret-v1').toString('base64url')
+        );
+        expect(
+          unb64(text[3]).equals(Buffer.from(Array.from({ length: 300 }, (_, i) => 0xc0 + i)))
+        ).toBe(true);
+        expect(text.slice(4).map((f) => (/^\d$/.test(f) ? f : unb64(f).toString()))).toEqual([
           ...['3', 'synthetic preferences', '0', '', '2', 'synthetic friend organization'],
           ...['5', '', '1', 'synthetic presence overrides'],
         ]);
@@ -630,7 +646,7 @@ describe('ADR-0051 shared byte vectors', () => {
       expect(classifyReject(v), v.name).toBe(`${v.expect.stage}/${v.expect.reason}`);
       count++;
     }
-    expect(count).toBe(151);
+    expect(count).toBe(158);
   });
 
   it('independently evaluates every policy outcome and descriptor shape', () => {
