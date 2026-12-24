@@ -2,6 +2,7 @@ package media
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"strings"
 	"syscall"
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
@@ -45,7 +47,7 @@ func TestDiskWatermark_NilReceiver_AlwaysAllows(t *testing.T) {
 func TestDiskWatermark_OccupancyPercent_ComputesFromBlocksAndAvailable(t *testing.T) {
 	w := newDiskWatermark("/", false, fixedDiskStatFS(100, 25), logger.NewWithWriter(&bytes.Buffer{}))
 
-	percent, err := w.occupancyPercent()
+	percent, err := w.occupancyPercent("/")
 
 	require.NoError(t, err)
 	assert.InDelta(t, 75.0, percent, 0.0001)
@@ -54,7 +56,7 @@ func TestDiskWatermark_OccupancyPercent_ComputesFromBlocksAndAvailable(t *testin
 func TestDiskWatermark_OccupancyPercent_ZeroBlocksErrors(t *testing.T) {
 	w := newDiskWatermark("/", false, fixedDiskStatFS(0, 0), logger.NewWithWriter(&bytes.Buffer{}))
 
-	_, err := w.occupancyPercent()
+	_, err := w.occupancyPercent("/")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "zero blocks")
@@ -66,7 +68,7 @@ func TestDiskWatermark_OccupancyPercent_AvailableExceedsTotalErrors(t *testing.T
 	// never as a negative or wrapped-around percentage.
 	w := newDiskWatermark("/", false, fixedDiskStatFS(100, 150), logger.NewWithWriter(&bytes.Buffer{}))
 
-	_, err := w.occupancyPercent()
+	_, err := w.occupancyPercent("/")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exceed")
@@ -75,7 +77,7 @@ func TestDiskWatermark_OccupancyPercent_AvailableExceedsTotalErrors(t *testing.T
 func TestDiskWatermark_OccupancyPercent_PropagatesStatFSError(t *testing.T) {
 	w := newDiskWatermark("/", false, failingDiskStatFS, logger.NewWithWriter(&bytes.Buffer{}))
 
-	_, err := w.occupancyPercent()
+	_, err := w.occupancyPercent("/")
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errFakeDiskStatFS)
@@ -205,7 +207,7 @@ func TestNewDiskWatermark_UsesRealStatfsOnRootPath(t *testing.T) {
 	// than a stub -- occupancy on any live filesystem is a value in [0, 100].
 	w := NewDiskWatermark(false, logger.NewWithWriter(&bytes.Buffer{}))
 
-	percent, err := w.occupancyPercent()
+	percent, err := w.occupancyPercent("/")
 
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, percent, 0.0)
@@ -218,4 +220,86 @@ func TestNewDiskWatermark_CheckDoesNotPanicOnRealDisk(t *testing.T) {
 	assert.NotPanics(t, func() {
 		_ = w.Check()
 	})
+}
+
+// --- CheckStaging: screenshot staging refuses later than object writes ------
+
+type recordedWatermarkEvents struct{ outcomes []securityevent.Outcome }
+
+func (r *recordedWatermarkEvents) Emit(_ context.Context, event securityevent.Event) {
+	r.outcomes = append(r.outcomes, event.Outcome)
+}
+
+func TestDiskWatermark_CheckStaging_Thresholds(t *testing.T) {
+	tests := []struct {
+		name       string
+		available  uint64
+		selfHosted bool
+		wantErr    bool
+	}{
+		{name: "attachment threshold allows staging", available: 25},
+		{name: "just below staging threshold allows", available: 11},
+		{name: "staging threshold refuses", available: 10, wantErr: true},
+		{name: "full disk refuses", available: 0, wantErr: true},
+		{name: "self-hosted never refuses", available: 0, selfHosted: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newDiskWatermark("/", tt.selfHosted, fixedDiskStatFS(100, tt.available), logger.NewWithWriter(&bytes.Buffer{}))
+			err := w.CheckStaging()
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrAttachmentStorageAtCapacity)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+	var unset *DiskWatermark
+	require.NoError(t, unset.CheckStaging())
+}
+
+func TestDiskWatermark_SeparateStoreDisk(t *testing.T) {
+	full := map[string]uint64{"/": 5, "/store": 60} // available blocks of 100
+	w := newDiskWatermark("/", false, func(path string, stat *syscall.Statfs_t) error {
+		return fixedDiskStatFS(100, full[path])(path, stat)
+	}, logger.NewWithWriter(&bytes.Buffer{}))
+	w.SetStorePath("")
+	require.Error(t, w.Check(), "without a store path, MinIO shares the root disk")
+
+	w.SetStorePath("/store")
+	require.NoError(t, w.Check(), "a full root disk must not refuse writes to MinIO's own volume")
+	require.Error(t, w.CheckStaging())
+
+	full["/"], full["/store"] = 60, 5
+	require.Error(t, w.Check())
+	require.NoError(t, w.CheckStaging(), "a full MinIO volume must not refuse PostgreSQL staging")
+}
+
+func TestDiskWatermark_UnreadableStorePathIsReported(t *testing.T) {
+	var logBuf bytes.Buffer
+	w := NewDiskWatermark(false, logger.NewWithWriter(&logBuf))
+	w.SetStorePath(t.TempDir())
+	require.Empty(t, logBuf.String())
+
+	w.SetStorePath(t.TempDir() + "/missing")
+	assert.Contains(t, logBuf.String(), "level=ERROR")
+	assert.Contains(t, logBuf.String(), "STORAGE_DISK_PATH is not readable")
+}
+
+func TestDiskWatermark_CheckStaging_DoesNotReportAttachmentRecovery(t *testing.T) {
+	available := uint64(20)
+	w := newDiskWatermark("/", false, func(path string, stat *syscall.Statfs_t) error {
+		return fixedDiskStatFS(100, available)(path, stat)
+	}, logger.NewWithWriter(&bytes.Buffer{}))
+	events := &recordedWatermarkEvents{}
+	w.SetSecurityEvents(events)
+
+	require.Error(t, w.Check())
+	require.NoError(t, w.CheckStaging())
+	assert.Equal(t, []securityevent.Outcome{securityevent.OutcomeDenied}, events.outcomes,
+		"attachments are still refused at 80 percent, so staging must not report recovery")
+
+	available = 50
+	require.NoError(t, w.Check())
+	assert.Equal(t, []securityevent.Outcome{securityevent.OutcomeDenied, securityevent.OutcomeRestored}, events.outcomes)
 }

@@ -11781,9 +11781,9 @@ paths:
         is public immediately after upload, including before issue submission. Anyone with that media URL can
         fetch the image; the client passes it to POST /feedback as attachments[].url for public issue embeds.
 
-        On SaaS, a configured shared-disk watermark refuses uploads at 75% occupancy
-        before staging the image (HTTP 507). The worker checks it again before
-        offloading to the legacy store. Deferred offload uses the backend selected
+        On SaaS, uploads are refused before staging the image (HTTP 507) when the
+        disk that holds PostgreSQL is 90% full or more. Before it offloads to the
+        legacy store, the worker checks the disk of that store, at 75%. Deferred offload uses the backend selected
         at upload, including the dedicated R2 bucket when configured.
 
         Uploads atomically stage processed image bytes, lifecycle state and media
@@ -11808,7 +11808,9 @@ paths:
         charged in PostgreSQL pending operator reconciliation. The storage SDK
         may retry internally, so this is not a physical object-version limit.
         Submitted screenshots remain available and count toward retained storage
-        after offload. The returned public URL remains the same throughout.
+        after offload. On SaaS they are deleted 180 days after upload: the URL then
+        answers 404, and the stored object is removed by the next daily sweep.
+        A self-hosted instance keeps them until the account is erased. The returned public URL remains the same throughout.
 
         Explicitly disabled feedback returns 503 feedback_disabled with Cache-Control: no-store before reading the upload body or processing images.
 
@@ -11896,7 +11898,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '507':
-          description: Shared local media storage is at capacity (SaaS disk watermark)
+          description: The disk that holds staged screenshots is at capacity (SaaS disk watermark)
           content:
             application/json:
               schema:

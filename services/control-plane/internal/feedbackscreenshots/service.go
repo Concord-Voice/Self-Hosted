@@ -16,6 +16,10 @@ import (
 	"github.com/google/uuid"
 )
 
+// HostedRetention is how long the hosted service keeps a submitted screenshot,
+// counted from its upload.
+const HostedRetention = 180 * 24 * time.Hour
+
 const (
 	reservationTTL  = 72 * time.Hour
 	failedRetry     = time.Hour
@@ -54,7 +58,19 @@ type ResolvePutter func(backend *string) (ObjectPutter, error)
 type DiskChecker interface{ Check() error }
 
 // Service owns screenshot lifecycle records and quota enforcement.
-type Service struct{ db *sql.DB }
+type Service struct {
+	db *sql.DB
+	// Retention is how long after upload Sweep deletes a submitted screenshot.
+	// Zero keeps submitted screenshots until their account is erased.
+	Retention time.Duration
+}
+
+// pastRetentionSQL reports whether screenshot fs is older than the retention
+// passed as $2 seconds. Rows that migration 000177 backfilled carry the
+// migration time, so the older media_files timestamp decides.
+const pastRetentionSQL = `($2::float8>0 AND LEAST(fs.created_at,
+	(SELECT min(mf.created_at) FROM media_files mf WHERE mf.storage_key='` + storagePrefix + `'||fs.object_key::text)
+	)<=NOW()-make_interval(secs=>$2::float8))`
 
 // New creates a lifecycle service backed by PostgreSQL.
 func New(db *sql.DB) *Service { return &Service{db: db} }
@@ -359,8 +375,10 @@ func (s *Service) Read(ctx context.Context, key string) (data []byte, contentTyp
 	return nil, "", false, false, fmt.Errorf("screenshot %s has no readable bytes", id)
 }
 
-// Sweep claims a bounded expired batch, then removes each pending image's bytes
-// and metadata atomically. Failed rows keep a retry lease so one bad deletion
+// Sweep claims a bounded batch of abandoned uploads and, when Retention is set,
+// submitted images past it. It then removes each image's staged bytes and
+// metadata atomically. Without that metadata an offloaded object is an orphan,
+// which media.OrphanReaper deletes from its bucket on its next daily pass. Failed rows keep a retry lease so one bad deletion
 // cannot block every later abandoned upload.
 func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -370,15 +388,15 @@ func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
 	defer tx.Rollback() //nolint:errcheck // The next defer reports rollback errors.
 	defer rollbackScreenshotTx(tx, "screenshot sweep claim", &retErr)
 	rows, err := tx.QueryContext(ctx, `WITH expired AS (
-        SELECT object_key FROM feedback_screenshot_uploads
+        SELECT object_key FROM feedback_screenshot_uploads fs
         WHERE ((state='pending' AND (expires_at<=NOW() OR user_id IS NULL))
-            OR (state='pinned' AND user_id IS NULL))
+            OR (state='pinned' AND (user_id IS NULL OR `+pastRetentionSQL+`)))
           AND (retry_at IS NULL OR retry_at<=NOW())
         ORDER BY expires_at,object_key FOR UPDATE SKIP LOCKED LIMIT $1
     ) UPDATE feedback_screenshot_uploads fs
-      SET retry_at=NOW()+$2::interval,updated_at=NOW()
+      SET retry_at=NOW()+$3::interval,updated_at=NOW()
       FROM expired WHERE fs.object_key=expired.object_key RETURNING fs.object_key`,
-		maxSweepBatch, failedRetry.String())
+		maxSweepBatch, s.Retention.Seconds(), failedRetry.String())
 	if err != nil {
 		return 0, fmt.Errorf("claim expired screenshots: %w", err)
 	}
@@ -409,10 +427,12 @@ func (s *Service) reclaimOne(ctx context.Context, id uuid.UUID) (retErr error) {
 	defer rollbackScreenshotTx(tx, "expired screenshot cleanup", &retErr)
 	var state string
 	var owner sql.NullString
-	if err = tx.QueryRowContext(ctx, `SELECT state,user_id FROM feedback_screenshot_uploads WHERE object_key=$1 FOR UPDATE`, id).Scan(&state, &owner); err != nil {
+	var pastRetention bool
+	if err = tx.QueryRowContext(ctx, `SELECT state,user_id,`+pastRetentionSQL+`
+		FROM feedback_screenshot_uploads fs WHERE object_key=$1 FOR UPDATE`, id, s.Retention.Seconds()).Scan(&state, &owner, &pastRetention); err != nil {
 		return fmt.Errorf("lock expired screenshot cleanup: %w", err)
 	}
-	if state != "pending" && (state != "pinned" || owner.Valid) {
+	if state != "pending" && (state != "pinned" || (owner.Valid && !pastRetention)) {
 		return ErrInvalid
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM media_files WHERE storage_key=$1 AND media_tier=1`, storageKey(id)); err != nil {
@@ -422,7 +442,7 @@ func (s *Service) reclaimOne(ctx context.Context, id uuid.UUID) (retErr error) {
         SET state='deleted',user_id=NULL,staged_data=NULL,content_type=NULL,
             published=FALSE,retained=FALSE,pin_attempts=0,pin_tokens='{}',
             retained_at=NULL,retry_at=NULL,updated_at=NOW()
-		WHERE object_key=$1 AND (state='pending' OR (state='pinned' AND user_id IS NULL))`, id)
+		WHERE object_key=$1 AND state<>'deleted'`, id)
 	if err != nil {
 		return fmt.Errorf("reclaim expired screenshot bytes: %w", err)
 	}
