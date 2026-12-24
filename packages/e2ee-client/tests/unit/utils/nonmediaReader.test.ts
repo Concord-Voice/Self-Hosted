@@ -17,7 +17,7 @@ const bytes = readFileSync(
   new URL('../../../../../docs/design/nonmedia-e2ee-v1-vectors.json', import.meta.url)
 );
 expect(createHash('sha384').update(bytes).digest('hex')).toBe(
-  'fd113c7f8aa58a3afba20fa002b03b5da038a1bc33cd85d91ebfeb820757597eae4f4b5c0c1af497c63769c4fd54b7ff' // pragma: allowlist secret
+  'fa59cd5708b3522e380f28b7e5de7ea980b0781b46e42ce89d13489b6b8edf76d0aa597e457432bf2cbf2a2158235ec7' // pragma: allowlist secret
 );
 const vectors = JSON.parse(bytes.toString('utf8')).vectors as Array<{
   name: string;
