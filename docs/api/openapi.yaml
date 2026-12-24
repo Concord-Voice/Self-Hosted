@@ -7616,6 +7616,51 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/VoiceParticipant'
+                  call_event:
+                    description: >-
+                      The conversation's rung call while it is live. `null` confirms that
+                      no rung call is live. The field is absent when the server cannot say,
+                      and the client then keeps what it has.
+                    type: object
+                    nullable: true
+                    required: [message_id, created_at, call_event_payload]
+                    properties:
+                      message_id:
+                        type: string
+                        format: uuid
+                        description: The call ID. The stored row uses the same ID when the call ends.
+                      created_at:
+                        type: string
+                        format: date-time
+                      call_event_payload:
+                        type: object
+                        required: [ring_id, caller_user_id, participant_user_ids, started_at, status, duration_seconds]
+                        properties:
+                          ring_id:
+                            type: string
+                            format: uuid
+                          caller_user_id:
+                            type: string
+                            format: uuid
+                          participant_user_ids:
+                            type: array
+                            description: Only the caller while the call is live.
+                            items:
+                              type: string
+                              format: uuid
+                          started_at:
+                            type: string
+                            format: date-time
+                          answered_at:
+                            type: string
+                            format: date-time
+                            description: Present once the call is answered.
+                          status:
+                            type: string
+                            enum: [started, answered]
+                          duration_seconds:
+                            type: integer
+                            description: Always 0 while the call is live.
         '400':
           description: Invalid conversation ID
           content:
@@ -23924,6 +23969,8 @@ paths:
         | `voice_state_update` | `channel_id`, `action`, `server_id`, `user_id`, `username`, `display_name`, optional v2 fields (`avatar_url`, mute/video/screen/server-mod flags, `joined_at`, `connection_state`, `disconnected_at`, `disconnect_expires_at`, `reclaimed`, `event_ts_us`) | Server voice channel state delta; `action: "soft_disconnected"` is delivered only to `?voice_roster_v2=1` connections |
 
         | `dm_voice_state_update` | `conversation_id`, `action`, `user_id`, `username`, `display_name`, `call_id`, optional v2 fields (`avatar_url`, mute/video/screen flags, `joined_at`, `connection_state`, `disconnected_at`, `disconnect_expires_at`, `reclaimed`, `event_ts_us`) | DM voice call state delta; `action: "soft_disconnected"` is delivered only to `?voice_roster_v2=1` connections |
+
+        | `dm_call_event` | `conversation_id`, `message_id`, `created_at`, `call_event_payload` | One DM call''s timeline entry, sent to all participants. `message_id` is the call ID and stays the same for the whole call. `call_event_payload.status` is `started` or `answered` while a rung call is live; these states are never stored. A terminal status (`completed`, `missed`, `declined`, `canceled`, `failed`) is sent only after that row is stored. Clients that do not know this event ignore it |
 
         | `unread_notify` | `channel_id`, `server_id` | Unread notification |
 

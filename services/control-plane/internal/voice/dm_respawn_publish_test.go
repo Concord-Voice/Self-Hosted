@@ -28,9 +28,10 @@ func TestHandleRoomEmpty_DMSummaryRespawnPublishesToHiddenParticipant(t *testing
 	synchronizeVoiceWireClient(t, conn)
 
 	endedAt := time.Now().UTC()
+	callID := uuid.NewString()
 	sub.HandleRoomEmptyAt(mustJSON(t, map[string]interface{}{
 		"channelId":          convID,
-		"callId":             uuid.NewString(),
+		"callId":             callID,
 		"callerUserId":       caller.ID,
 		"participantUserIds": []string{caller.ID, callee.ID},
 		"startedAt":          endedAt.Add(-time.Minute).Format(time.RFC3339),
@@ -41,4 +42,13 @@ func TestHandleRoomEmpty_DMSummaryRespawnPublishesToHiddenParticipant(t *testing
 	assert.Equal(t, convID, frame.Data["conversation_id"])
 	assert.Contains(t, frame.Data, "hidden_at")
 	assert.Nil(t, frame.Data["hidden_at"], "a respawn publishes the visible (null) state")
+
+	// The stored row follows, under the call ID, before room_empty (#98).
+	row := waitForVoiceWireType(t, conn, "dm_call_event")
+	assert.Equal(t, convID, row.Data["conversation_id"])
+	assert.Equal(t, callID, row.Data["message_id"])
+	payload, ok := row.Data["call_event_payload"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "completed", payload["status"])
+	assert.EqualValues(t, 60, payload["duration_seconds"])
 }

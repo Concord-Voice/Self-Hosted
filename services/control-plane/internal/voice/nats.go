@@ -7279,11 +7279,11 @@ func (s *NATSSubscriber) persistDMRoomEmptySummary(
 		// Persist an exact old-call summary even when a newer call now owns
 		// live presence. The call ID makes this insert idempotent and distinct
 		// from the replacement lifecycle.
-		respawned, insertErr := dm.InsertCompletedCallEvent(ctx, s.db, conversationID, summary)
+		row, insertErr := dm.InsertCompletedCallEvent(ctx, s.db, conversationID, summary)
 		if insertErr != nil {
 			s.logDMCallEventFailure(insertErr)
 		}
-		s.publishDMRespawn(ctx, conversationID, respawned)
+		s.publishDMCallEvent(ctx, conversationID, row)
 	default:
 		// Best-effort legacy fallback only. ID-less media events cannot renew or
 		// terminate an exact shared lease and therefore do not provide complete
@@ -7828,11 +7828,11 @@ func (s *NATSSubscriber) persistDMRoomEmptyFallback(
 	endedAt time.Time,
 ) {
 	if event.CallID == "" {
-		respawned, err := dm.InsertCompletedCallEventForDMRoom(ctx, s.db, conversationID)
+		row, err := dm.InsertCompletedCallEventForDMRoom(ctx, s.db, conversationID)
 		if err != nil {
 			s.logDMCallEventFailure(err)
 		}
-		s.publishDMRespawn(ctx, conversationID, respawned)
+		s.publishDMCallEvent(ctx, conversationID, row)
 		return
 	}
 
@@ -7854,13 +7854,13 @@ func (s *NATSSubscriber) persistDMRoomEmptyFallback(
 			"failure_class", "invalid_event")
 		return
 	}
-	respawned, err := dm.InsertCompletedCallEventForDMHeartbeat(
+	row, err := dm.InsertCompletedCallEventForDMHeartbeat(
 		ctx, s.db, conversationID, callID, ringID, callerUserID, endedAt,
 	)
 	if err != nil {
 		s.logDMCallEventFailure(err)
 	}
-	s.publishDMRespawn(ctx, conversationID, respawned)
+	s.publishDMCallEvent(ctx, conversationID, row)
 }
 
 func (s *NATSSubscriber) handleEmptyDMHeartbeat(
@@ -9748,12 +9748,16 @@ func (s *NATSSubscriber) reEnforceDM(ctx context.Context, channelID, userID stri
 	)
 }
 
-// publishDMRespawn publishes a respawn within the caller's cleanup budget.
-// A frame dropped at the deadline only delays the thread's return until the
-// client's next conversation-list fetch, so it is logged, not retried.
-func (s *NATSSubscriber) publishDMRespawn(ctx context.Context, conversationID uuid.UUID, respawned []uuid.UUID) {
-	if !s.hub.PublishDMRespawnContext(ctx, conversationID, respawned) {
-		s.log.Warn("DM respawn frame dropped at the cleanup deadline",
+// publishDMCallEvent publishes a stored call row, and any respawn it caused,
+// within the caller's cleanup budget. A frame dropped at the deadline only delays
+// the row until the client's next fetch, so it is logged, not retried.
+func (s *NATSSubscriber) publishDMCallEvent(ctx context.Context, conversationID uuid.UUID, row *dm.CallEventRow) {
+	if row == nil {
+		return
+	}
+	if !s.hub.PublishDMRespawnContext(ctx, conversationID, row.Respawned) ||
+		!s.hub.BroadcastToDMParticipantsContext(ctx, conversationID, row.Message(conversationID)) {
+		s.log.Warn("DM call event frame dropped at the cleanup deadline",
 			"failure_class", "delivery")
 	}
 }
