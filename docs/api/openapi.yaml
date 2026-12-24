@@ -8544,8 +8544,8 @@ paths:
 
         The server files issues either with FEEDBACK_PAT or as a GitHub App with
         FEEDBACK_APP_CLIENT_ID, FEEDBACK_APP_INSTALLATION_ID and
-        FEEDBACK_APP_PRIVATE_KEY_B64 (the base64-encoded PEM key). Setting both
-        stops startup. The self-host bundle passes only FEEDBACK_PAT.
+        FEEDBACK_APP_PRIVATE_KEY_B64 (the base64-encoded PEM key). Setting both,
+        only some of the App values, or App values without a valid FEEDBACK_REPO, stops startup. The self-host bundle passes only FEEDBACK_PAT.
 
 
         Development configurations with an empty repository or credential use
@@ -8658,7 +8658,8 @@ paths:
                     from the first unresolved pending-to-pinned transition, without
                     claiming publication success. Later pins do not extend this deadline.
                     Before permanent retention, a definitive
-                    provider rejection releases only that submission''s pin and restores
+                    provider rejection, or a failure to get a GitHub App token before the
+                    issue request is sent, releases only that submission''s pin and restores
                     pending state when no other attempt protects the image, clearing
                     retained_at so a later independent pin starts a new retention window. Original pending
                     expiry remains 72 hours after staging, so a late rejection can make an

@@ -22,17 +22,18 @@ const (
 	// token stops being used.
 	appTokenRefreshMargin = 5 * time.Minute
 
-	// appTokenRetryDelay is how long a failed mint is remembered, so a burst of
+	// appMintTimeout bounds one mint, so a lost token request cannot spend the
+	// whole budget of its report and of the reports waiting behind it.
+	appMintTimeout = 5 * time.Second
+
+	// appTokenRetryDelay is how long a refused mint is remembered, so a burst of
 	// reports during an outage makes one attempt instead of one per report.
 	appTokenRetryDelay = 10 * time.Second
 )
 
-// appTokenError means no installation token was available, so the issue request
+// errAppToken marks a failure to get an installation token, so the issue request
 // was never sent.
-type appTokenError struct{ err error }
-
-func (e *appTokenError) Error() string { return "github: app token: " + e.err.Error() }
-func (e *appTokenError) Unwrap() error { return e.err }
+var errAppToken = errors.New("github: app token")
 
 // appCredentials mints and caches GitHub App installation tokens. The private
 // key and the tokens are held in memory only and are never logged.
@@ -78,7 +79,7 @@ func (c *Client) bearer(ctx context.Context) (string, error) {
 	case a.lock <- struct{}{}:
 		defer func() { <-a.lock }()
 	case <-ctx.Done():
-		return "", &appTokenError{ctx.Err()}
+		return "", fmt.Errorf("%w: %w", errAppToken, ctx.Err())
 	}
 
 	now := a.now()
@@ -86,29 +87,37 @@ func (c *Client) bearer(ctx context.Context) (string, error) {
 		return a.token, nil
 	}
 	if now.Before(a.retryAt) {
-		return "", &appTokenError{a.lastErr}
+		return "", fmt.Errorf("%w: %w", errAppToken, a.lastErr)
 	}
 
-	token, expires, err := c.mintAppToken(ctx, now)
+	mintCtx, cancel := context.WithTimeout(ctx, appMintTimeout)
+	defer cancel()
+	token, expires, err := c.mintAppToken(mintCtx, now)
 	if err != nil {
-		// A reporter who disconnects says nothing about GitHub's health.
-		if !errors.Is(ctx.Err(), context.Canceled) {
-			a.lastErr, a.retryAt = err, now.Add(appTokenRetryDelay)
+		// A mint that ran out of time can be one lost connection, and a reporter
+		// who disconnects says nothing about GitHub, so the next report tries again.
+		if mintCtx.Err() == nil {
+			a.lastErr, a.retryAt = err, a.now().Add(appTokenRetryDelay)
 		}
-		return "", &appTokenError{err}
+		return "", fmt.Errorf("%w: %w", errAppToken, err)
 	}
 	a.token, a.expires = token, expires
 	return token, nil
 }
 
 // forgetAppToken drops a cached token that GitHub refused, unless another
-// report has already replaced it. The next report mints a new one.
-func (c *Client) forgetAppToken(token string) {
+// report has already replaced it. The next report mints a new one. If ctx ends
+// first the token stays, and the next refusal drops it.
+func (c *Client) forgetAppToken(ctx context.Context, token string) {
 	if c.app == nil {
 		return
 	}
-	c.app.lock <- struct{}{}
-	defer func() { <-c.app.lock }()
+	select {
+	case c.app.lock <- struct{}{}:
+		defer func() { <-c.app.lock }()
+	case <-ctx.Done():
+		return
+	}
 	if c.app.token == token {
 		c.app.token = ""
 	}

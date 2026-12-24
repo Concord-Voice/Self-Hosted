@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
@@ -152,7 +153,7 @@ func (a AppleSSOConfig) String() string {
 type GitHubFeedbackConfig struct {
 	// Token is a fine-scoped PAT with `issues:write` on the feedback-only
 	// repo. Never logged — redacted by String() below. #nosec G101 -- type field name, not a secret.
-	Token string
+	Token string `json:"-"`
 	// Repo is the `owner/repo` slug (e.g. "Concord-Voice/Feedback").
 	Repo string
 
@@ -160,7 +161,7 @@ type GitHubFeedbackConfig struct {
 	// and no person's token is on the server. All three are set, or none is.
 	AppClientID       string
 	AppInstallationID int64
-	AppKey            *rsa.PrivateKey // the App's private key
+	AppKey            *rsa.PrivateKey `json:"-"` // the App's private key
 }
 
 // String redacts the PAT and the App key. Mirrors the AppleSSO /
@@ -177,6 +178,13 @@ func (c GitHubFeedbackConfig) String() string {
 	return fmt.Sprintf("GitHubFeedbackConfig{Token:%s Repo:%q AppClientID:%q AppInstallationID:%d AppKey:%s}",
 		token, c.Repo, c.AppClientID, c.AppInstallationID, key)
 }
+
+// GoString and LogValue extend the redaction to %#v and to slog, whose JSON
+// handler ignores String() (the BillingConfig pattern).
+func (c GitHubFeedbackConfig) GoString() string { return c.String() }
+
+// LogValue makes slog render the redacted form.
+func (c GitHubFeedbackConfig) LogValue() slog.Value { return slog.StringValue(c.String()) }
 
 // CloudflareKVBridgeConfig holds the Workers KV write credentials for the
 // apple-sso-bridge state→port mapping (#973). Disabled by default; the
@@ -1018,6 +1026,11 @@ func loadGitHubFeedbackAppConfig(cfg *Config) error {
 	if cfg.GitHubFeedback.Token != "" {
 		return errors.New("FEEDBACK_PAT and FEEDBACK_APP_* are both set: remove FEEDBACK_PAT to file feedback as the GitHub App")
 	}
+	// In every environment: the slug also names the repository that each token is
+	// narrowed to, and an empty one silently selects the log-only stub.
+	if !feedbackRepoHasValidShape(cfg.GitHubFeedback.Repo) {
+		return errors.New("the feedback GitHub App needs FEEDBACK_REPO as a valid 'owner/repo' slug")
+	}
 
 	id, err := strconv.ParseInt(installationID, 10, 64)
 	if err != nil || id <= 0 {
@@ -1030,6 +1043,9 @@ func loadGitHubFeedbackAppConfig(cfg *Config) error {
 	key, err := jwt.ParseRSAPrivateKeyFromPEM(pemBytes)
 	if err != nil {
 		return errors.New("FEEDBACK_APP_PRIVATE_KEY_B64 does not hold an RSA private key in PEM form")
+	}
+	if key.N.BitLen() < 2048 {
+		return errors.New("FEEDBACK_APP_PRIVATE_KEY_B64 holds an RSA key shorter than 2048 bits")
 	}
 
 	cfg.GitHubFeedback.AppClientID = clientID

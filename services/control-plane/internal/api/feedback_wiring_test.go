@@ -39,7 +39,7 @@ import (
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
 )
 
-// TestBuildFeedbackHandler_DevStub verifies that an empty PAT / repo lands the
+// TestBuildFeedbackHandler_DevStub verifies that an empty credential / repo lands the
 // handler on the log-only dev-stub path (handlers.go's `nil` GitHubIssueCreator
 // branch). Production guard at config.go fatal-exits before we reach this with
 // empty values in `ENVIRONMENT=production`, so the dev-stub is a

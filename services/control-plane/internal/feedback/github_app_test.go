@@ -6,8 +6,10 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -192,4 +194,89 @@ func TestAppClient_RefusedTokenIsReplaced(t *testing.T) {
 	gh.issue = nil
 	require.NoError(t, fileTestIssue(client))
 	assert.EqualValues(t, 2, gh.mints.Load())
+}
+
+// A report whose token was refused must not wait past its own deadline for
+// another report's slow mint.
+func TestForgetAppToken_HonorsDeadlineBehindSlowMint(t *testing.T) {
+	c := NewAppClient("Iv-test-client", 77, nil, "owner/repo")
+	c.app.token = "refused"
+	c.app.lock <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		c.forgetAppToken(ctx, "refused")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("forgetAppToken ignored its context")
+	}
+}
+
+// One lost token request costs one report: it ends well inside that report's
+// budget and does not hold back the next one.
+func TestAppClient_LostMintCostsOneReport(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHubAPI{}
+	gh.mint = func(w http.ResponseWriter, r *http.Request) {
+		if gh.mints.Load() == 1 {
+			_, _ = io.Copy(io.Discard, r.Body) // the server notices a hang-up only after the body
+			<-r.Context().Done()
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"token":"second","expires_at":%q}`, testAppClock.Add(time.Hour).Format(time.RFC3339))
+	}
+	client, _, _ := newFakeGitHubApp(t, gh)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*appMintTimeout)
+	defer cancel()
+	_, err := client.CreateIssue(ctx, IssueRequest{Title: "t", Body: "b"})
+	require.ErrorIs(t, err, errAppToken)
+	require.NoError(t, ctx.Err(), "the mint must end before its report's budget")
+	require.NoError(t, fileTestIssue(client))
+}
+
+// GitHub answers a request for a renamed repository with a redirect on the same
+// origin. Any other redirect would carry the credential away.
+func TestSameOriginOnly(t *testing.T) {
+	first := httptest.NewRequest(http.MethodPost, "https://api.example.invalid/repos/o/r/issues", nil)
+	for target, allowed := range map[string]bool{
+		"https://api.example.invalid/repositories/1/issues": true,
+		"http://api.example.invalid/repos/o/r/issues":       false,
+		"https://api.example.invalid:8443/x":                false,
+		"https://sub.api.example.invalid/x":                 false,
+	} {
+		err := sameOriginOnly(httptest.NewRequest(http.MethodPost, target, nil), []*http.Request{first})
+		assert.Equal(t, allowed, err == nil, target)
+	}
+	require.Error(t, sameOriginOnly(first, make([]*http.Request, 10)))
+}
+
+func TestClient_RefusesRedirectToAnotherOrigin(t *testing.T) {
+	var reached atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Add(1) }))
+	t.Cleanup(other.Close)
+	gh := &fakeGitHubAPI{issue: func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+	}}
+	client, _, _ := newFakeGitHubApp(t, gh)
+	require.ErrorContains(t, fileTestIssue(client), "redirect to another origin refused")
+	assert.Zero(t, reached.Load())
+}
+
+func TestClient_ErrorExcerptNeverHoldsTheCredential(t *testing.T) {
+	for _, padding := range []int{0, 185, 199} { // the last ones straddle the 200-byte cut
+		gh := &fakeGitHubAPI{issue: func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = fmt.Fprint(w, strings.Repeat("x", padding), "Bearer installation-1") // the request's own header
+		}}
+		client, _, _ := newFakeGitHubApp(t, gh)
+		err := fileTestIssue(client)
+		require.ErrorContains(t, err, "502")
+		assert.NotContains(t, err.Error(), "installation-", "padding %d", padding)
+	}
 }

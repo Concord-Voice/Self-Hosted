@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -45,8 +46,7 @@ func (e *issueAPIStatusError) Error() string {
 }
 
 func isDefinitiveIssueRejection(err error) bool {
-	var noToken *appTokenError
-	if errors.As(err, &noToken) {
+	if errors.Is(err, errAppToken) {
 		return true // The issue request was never sent.
 	}
 	var status *issueAPIStatusError
@@ -76,11 +76,24 @@ type Client struct {
 // `issues:write` on the target repo.
 func NewClient(token, repoSlug string) *Client {
 	return &Client{
-		httpClient: &http.Client{Timeout: 15 * time.Second},
+		httpClient: &http.Client{Timeout: 15 * time.Second, CheckRedirect: sameOriginOnly},
 		token:      token,
 		repoSlug:   repoSlug,
 		baseURL:    githubAPIBase,
 	}
+}
+
+// sameOriginOnly follows GitHub's redirect for a renamed repository but never
+// leaves the API origin. net/http keeps the Authorization header on a redirect to
+// the same hostname or a subdomain, whatever the scheme or port.
+func sameOriginOnly(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if first := via[0].URL; req.URL.Scheme != first.Scheme || req.URL.Host != first.Host {
+		return errors.New("redirect to another origin refused")
+	}
+	return nil
 }
 
 // CreateIssue POSTs an issue to the feedback repo and returns the response.
@@ -104,7 +117,7 @@ func (c *Client) CreateIssue(ctx context.Context, req IssueRequest) (*IssueRespo
 	if err := c.post(ctx, "/repos/"+c.repoSlug+"/issues", token, req, &issue); err != nil {
 		var status *issueAPIStatusError
 		if errors.As(err, &status) && status.status == http.StatusUnauthorized {
-			c.forgetAppToken(token)
+			c.forgetAppToken(ctx, token)
 		}
 		return nil, err
 	}
@@ -135,11 +148,16 @@ func (c *Client) post(ctx context.Context, path, bearer string, in, out any) err
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Read up to 200 bytes of the error body for diagnostics. We don't
+		// Keep up to 200 bytes of the error body for diagnostics. We don't
 		// surface this to the end-user (handlers.go returns a generic 502);
-		// it is logged for the operator.
-		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
-		return &issueAPIStatusError{status: resp.StatusCode, body: string(bodyBytes)}
+		// it is logged for the operator, so remove the credential first in case
+		// the upstream echoes the request.
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		excerpt := string(raw)
+		if bearer != "" {
+			excerpt = strings.ReplaceAll(excerpt, bearer, "[REDACTED]")
+		}
+		return &issueAPIStatusError{status: resp.StatusCode, body: excerpt[:min(len(excerpt), 200)]}
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
