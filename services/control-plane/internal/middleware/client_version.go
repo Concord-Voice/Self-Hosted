@@ -16,6 +16,10 @@ const ClientVersionHeader = "X-Concord-Client-Version"
 // Desktop sends none, so an absent value selects the desktop minimum.
 const ClientPlatformHeader = "X-Concord-Client-Platform"
 
+// WebClientOriginKey is the context flag set when a request carries the Origin
+// of a configured web client.
+const WebClientOriginKey = "web_client_origin"
+
 // ClientMinimums holds the per-platform minimum client versions. An empty
 // value disables the check for that platform.
 type ClientMinimums struct {

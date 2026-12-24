@@ -221,3 +221,22 @@ func TestLoginFamilyCleanupPreservesShorterParentDeadline(t *testing.T) {
 	assert.Contains(t, logs.String(), "failed=true")
 	assert.Contains(t, logs.String(), "failure_class=canceled")
 }
+
+// Expired consent records hold sealed numbers and IP addresses, so an earlier
+// task that uses the whole 30 s task budget must not stop their purge.
+func TestPhoneCleanupRunsAfterTheTaskBudgetIsSpent(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for the 30 s task budget")
+	}
+	db, rdb := loginFamilyCleanupStores(t)
+	_, err := db.Exec(`INSERT INTO phone_mfa_consent_events (consent_id, destination_digest, action, route, consent_version,
+			terms_url, privacy_url, captured_at, retained_until, retention_days)
+		VALUES (gen_random_uuid(), repeat('a',64), 'grant', 'text', '1.0', 'https://example.test/terms', 'https://example.test/privacy',
+			NOW() - INTERVAL '2 days', NOW() - INTERVAL '1 day', 1)`)
+	require.NoError(t, err)
+	var logs bytes.Buffer
+	runCleanup(context.Background(), db, rdb, logger.NewWithWriter(&logs), func(ctx context.Context) { <-ctx.Done() })
+	var remaining int
+	require.NoError(t, db.QueryRow(`SELECT count(*) FROM phone_mfa_consent_events`).Scan(&remaining))
+	assert.Zero(t, remaining, logs.String())
+}

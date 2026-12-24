@@ -49,9 +49,9 @@ func TestRunMainPhoneCandidateBlocksRetirement(t *testing.T) {
 	code := runMain(context.Background(), nil, &out, &errOut)
 
 	assert.Equal(t, 1, code)
-	assert.Contains(t, out.String(), "phone factors rekeyed 0")
-	assert.Contains(t, errOut.String(), "0 active factor(s) and 1 live enrollment/replacement candidate(s)")
-	assert.Contains(t, errOut.String(), "Retain the old key until both counts are zero")
+	assert.Contains(t, out.String(), "phone factors and consent records rekeyed 0")
+	assert.Contains(t, errOut.String(), "0 active factor(s), 1 live enrollment/replacement candidate(s) and 0 consent record(s)")
+	assert.Contains(t, errOut.String(), "Retain the old key until all three counts are zero")
 	assert.NotContains(t, out.String(), "candidate-ciphertext-not-reported")
 	assert.NotContains(t, errOut.String(), "candidate-ciphertext-not-reported")
 }
@@ -78,7 +78,7 @@ func TestRunMainPhoneFailureReportsOpaqueIdentifierOnly(t *testing.T) {
 
 	assert.Equal(t, 1, code)
 	assert.Contains(t, errOut.String(), "FAILED phone_factor="+factorID+" sealed_version=3")
-	assert.Contains(t, errOut.String(), "PENDING: 1 active factor(s) and 0 live enrollment/replacement candidate(s)")
+	assert.Contains(t, errOut.String(), "PENDING: 1 active factor(s), 0 live enrollment/replacement candidate(s) and 0 consent record(s)")
 	assert.NotContains(t, out.String(), ciphertext)
 	assert.NotContains(t, out.String(), nonce)
 	assert.NotContains(t, errOut.String(), ciphertext)

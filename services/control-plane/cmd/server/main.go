@@ -1315,11 +1315,11 @@ func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient
 	// Task 7: Purge expired durable phone MFA artifacts. This remains active
 	// while phone MFA is disabled so stale enrollment data cannot accumulate;
 	// CleanupExpiredPhoneMFA retains active factors and any unexpired fence.
-	phoneCtx, phoneCancel := context.WithTimeout(taskCtx, phoneMFACleanupBudget)
+	phoneCtx, phoneCancel := context.WithTimeout(ctx, phoneMFACleanupBudget)
 	phoneResult, phoneErr := mfa.CleanupExpiredPhoneMFA(phoneCtx, db, mfa.PhoneMFACleanupBatch)
 	phoneCancel()
 	if phoneErr != nil {
-		log.Error("Cleanup: failed to purge expired phone MFA artifacts", "error", phoneErr)
+		log.Error("Cleanup: failed to purge expired phone MFA artifacts", "error", phoneErr, logKeyCount, phoneResult.Total())
 	} else if phoneResult.Total() > 0 {
 		log.Info("Cleanup: purged expired phone MFA artifacts", logKeyCount, phoneResult.Total())
 	}

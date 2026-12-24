@@ -170,7 +170,7 @@ func (p *PhoneOperations) retireFactorsTx(ctx context.Context, tx *sql.Tx, userI
 		}
 		// An unfinished enrollment has already captured a disclosure grant but
 		// has no factor foreign key. Once its operation is terminated, retain
-		// only the pseudonymous receipt for its originally captured duration.
+		// only the unlinked consent record for its originally captured duration.
 		if _, err := tx.ExecContext(ctx, `UPDATE phone_mfa_consent_events SET
 			user_id=NULL,retained_until=LEAST(retained_until,clock_timestamp()+retention_days*interval '1 day')
 			WHERE user_id=$1 AND action='grant' AND factor_id IS NULL
@@ -187,13 +187,18 @@ func (p *PhoneOperations) retireFactorsTx(ctx context.Context, tx *sql.Tx, userI
 	if err != nil {
 		return err
 	}
-	// A receipt is retained for each previously authorized route. These
-	// receipts carry a keyed digest and the disclosures, never contact data.
+	// Each previously authorized route gets its own withdrawal record. It names
+	// the grant, which alone holds the sealed number. The grant's deadline is set
+	// after this one, so the number outlives the link.
+	source := phoneSourceFrom(ctx)
 	_, err = tx.ExecContext(ctx, `INSERT INTO phone_mfa_consent_events
-		(destination_digest,action,route,consent_version,terms_url,privacy_url,retained_until,retention_days)
+		(destination_digest,action,route,consent_version,terms_url,privacy_url,retained_until,retention_days,
+			grant_consent_id,ip_address,client_application,client_version)
 		SELECT destination_digest,'withdraw',route,consent_version,terms_url,privacy_url,
-			clock_timestamp()+retention_days*interval '1 day',retention_days FROM phone_mfa_consent_events
-		WHERE user_id=$1 AND factor_id=$2 AND action='grant' AND retained_until IS NULL`, userID, id)
+			clock_timestamp()+retention_days*interval '1 day',retention_days,
+			consent_id,NULLIF($3,'')::inet,NULLIF($4,''),NULLIF($5,'') FROM phone_mfa_consent_events
+		WHERE user_id=$1 AND factor_id=$2 AND action='grant' AND retained_until IS NULL`, userID, id,
+		source.address(), source.application, source.version)
 	if err != nil {
 		return err
 	}

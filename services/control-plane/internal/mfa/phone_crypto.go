@@ -64,14 +64,40 @@ func phoneAssociatedData(owner, record string, enrollment bool) ([]byte, error) 
 	return aad[:], nil
 }
 
-func (k *Keyring) sealPhone(owner, record string, enrollment bool, number string) (ciphertext, nonce []byte, version int, err error) {
-	canonical, err := phoneNormalizeE164(number)
-	if k == nil || err != nil || canonical != number {
-		return nil, nil, 0, errPhoneCiphertext
+// phoneConsentAssociatedData binds a consent record's number to its consent ID.
+// It names no account, so the record still opens after the account is gone, and
+// its own use byte keeps it from opening as a factor or an enrollment candidate.
+func phoneConsentAssociatedData(consentID string) ([]byte, error) {
+	recordID, err := uuid.Parse(consentID)
+	if err != nil {
+		return nil, errPhoneCiphertext
 	}
+	var aad [33]byte
+	aad[0] = 2
+	copy(aad[17:], recordID[:])
+	return aad[:], nil
+}
+
+func (k *Keyring) sealPhone(owner, record string, enrollment bool, number string) (ciphertext, nonce []byte, version int, err error) {
 	aad, err := phoneAssociatedData(owner, record, enrollment)
 	if err != nil {
 		return nil, nil, 0, err
+	}
+	return k.sealPhoneWith(aad, number)
+}
+
+func (k *Keyring) sealConsentPhone(consentID, number string) (ciphertext, nonce []byte, version int, err error) {
+	aad, err := phoneConsentAssociatedData(consentID)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return k.sealPhoneWith(aad, number)
+}
+
+func (k *Keyring) sealPhoneWith(aad []byte, number string) (ciphertext, nonce []byte, version int, err error) {
+	canonical, err := phoneNormalizeE164(number)
+	if k == nil || err != nil || canonical != number {
+		return nil, nil, 0, errPhoneCiphertext
 	}
 	gcm, err := k.phoneCipher(k.activeVersion)
 	if err != nil {
@@ -82,12 +108,24 @@ func (k *Keyring) sealPhone(owner, record string, enrollment bool, number string
 }
 
 func (k *Keyring) openPhone(owner, record string, enrollment bool, ciphertext, nonce []byte, version int) (string, error) {
-	if len(nonce) != phoneNonceSize || len(ciphertext) > 64 {
-		return "", errPhoneCiphertext
-	}
 	aad, err := phoneAssociatedData(owner, record, enrollment)
 	if err != nil {
 		return "", err
+	}
+	return k.openPhoneWith(aad, ciphertext, nonce, version)
+}
+
+func (k *Keyring) openConsentPhone(consentID string, ciphertext, nonce []byte, version int) (string, error) {
+	aad, err := phoneConsentAssociatedData(consentID)
+	if err != nil {
+		return "", err
+	}
+	return k.openPhoneWith(aad, ciphertext, nonce, version)
+}
+
+func (k *Keyring) openPhoneWith(aad, ciphertext, nonce []byte, version int) (string, error) {
+	if len(nonce) != phoneNonceSize || len(ciphertext) > 64 {
+		return "", errPhoneCiphertext
 	}
 	gcm, err := k.phoneCipher(version)
 	if err != nil {

@@ -20,11 +20,14 @@ func TestPhoneRekeyStorageErrorsPreserveOldMaterial(t *testing.T) {
 		{name: "dry run inventory", statement: "COUNT(*) FROM user_mfa_phone_factors WHERE enabled", dryRun: true},
 		{name: "read batch", statement: "SELECT factor_id::text, user_id::text, phone_ciphertext", factor: true},
 		{name: "update ciphertext", statement: "UPDATE user_mfa_phone_factors", factor: true},
-		{name: "commit ciphertext", statement: "UPDATE user_mfa_phone_factors", factor: true, rejectCommit: true},
+		{name: "consent schema probe", statement: "to_regclass('phone_mfa_consent_events')"},
+		{name: "read consent batch", statement: "SELECT consent_id::text, '', phone_ciphertext"},
 		{name: "lock operation inventory", statement: "LOCK TABLE phone_mfa_operations IN SHARE MODE"},
 		{name: "lock factor inventory", statement: "LOCK TABLE user_mfa_phone_factors IN SHARE MODE"},
 		{name: "count locked inventory", statement: "COUNT(*) FROM user_mfa_phone_factors WHERE enabled"},
 		{name: "commit inventory", statement: "COUNT(*) FROM user_mfa_phone_factors WHERE enabled", rejectCommit: true},
+		{name: "lock consent inventory", statement: "LOCK TABLE phone_mfa_consent_events IN SHARE MODE"},
+		{name: "count consent inventory", statement: "COUNT(*) FROM phone_mfa_consent_events"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var db *sql.DB
@@ -75,24 +78,23 @@ func requirePhoneStorageFault(t *testing.T, hook *stmthook.Hook) {
 	require.Equal(t, 1, hits)
 }
 
-func TestPhoneCleanupReportsOnlyCommittedStages(t *testing.T) {
-	afterOperations := PhoneMFACleanupResult{Operations: 1, CandidateReceipts: 1}
-	afterProofs := afterOperations
-	afterProofs.RecoveryProofs = 1
-	afterReceipts := afterProofs
-	afterReceipts.ConsentReceipts = 1
+func TestPhoneCleanupRunsEveryStageAndReportsOnlyCommittedOnes(t *testing.T) {
+	noOperations := PhoneMFACleanupResult{RecoveryProofs: 1, ConsentReceipts: 1, DestinationFences: 1}
+	noProofs := PhoneMFACleanupResult{Operations: 1, CandidateReceipts: 1, ConsentReceipts: 1, DestinationFences: 1}
+	noReceipts := PhoneMFACleanupResult{Operations: 1, CandidateReceipts: 1, RecoveryProofs: 1, DestinationFences: 1}
+	noFences := PhoneMFACleanupResult{Operations: 1, CandidateReceipts: 1, RecoveryProofs: 1, ConsentReceipts: 1}
 	for _, tc := range []struct {
 		name, statement string
 		rejectCommit    bool
 		want            PhoneMFACleanupResult
 	}{
-		{name: "select batch", statement: "SELECT operation_id::text, purpose"},
-		{name: "unlink candidate consent", statement: "UPDATE phone_mfa_consent_events"},
-		{name: "delete operation after unlink", statement: "WHERE operation_id = $1::uuid"},
-		{name: "commit operation and consent together", statement: "WHERE operation_id = $1::uuid", rejectCommit: true},
-		{name: "delete recovery proof", statement: "WHERE proof.recovery_jti = expired.recovery_jti", want: afterOperations},
-		{name: "delete expired consent", statement: "WHERE event.consent_id = expired.consent_id", want: afterProofs},
-		{name: "delete expired fence", statement: "WHERE claim.service_namespace = expired.service_namespace", want: afterReceipts},
+		{name: "select batch", statement: "SELECT operation_id::text, purpose", want: noOperations},
+		{name: "unlink candidate consent", statement: "UPDATE phone_mfa_consent_events", want: noOperations},
+		{name: "delete operation after unlink", statement: "WHERE operation_id = $1::uuid", want: noOperations},
+		{name: "commit operation and consent together", statement: "WHERE operation_id = $1::uuid", rejectCommit: true, want: noOperations},
+		{name: "delete recovery proof", statement: "WHERE proof.recovery_jti = expired.recovery_jti", want: noProofs},
+		{name: "delete expired consent", statement: "WHERE event.consent_id = expired.consent_id", want: noReceipts},
+		{name: "delete expired fence", statement: "WHERE claim.service_namespace = expired.service_namespace", want: noFences},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, _ := testdb.SetupTestDB(t)
@@ -142,7 +144,7 @@ func TestPhoneCleanupReportsOnlyCommittedStages(t *testing.T) {
 			require.Equal(t, tc.want.CandidateReceipts == 0, candidateLinked)
 			require.Equal(t, tc.want.RecoveryProofs == 0, proof)
 			require.Equal(t, tc.want.ConsentReceipts == 0, consent)
-			require.True(t, fence)
+			require.Equal(t, tc.want.DestinationFences == 0, fence)
 			require.Equal(t, tc.want, result)
 		})
 	}

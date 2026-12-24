@@ -24,7 +24,7 @@ control-plane configuration.
 | PHONE_MFA_CONSENT_VERSION | Your published consent-disclosure revision. |
 | PHONE_MFA_TERMS_URL | Absolute public HTTPS Terms URL. |
 | PHONE_MFA_PRIVACY_URL | Absolute public HTTPS Privacy URL. |
-| PHONE_MFA_CONSENT_RETENTION_DAYS | Consent-receipt retention after termination. Defaults to 30 and accepts 1 through 3650. |
+| PHONE_MFA_CONSENT_RETENTION_DAYS | How long a consent record, including its phone number, is kept after the consent ends. Defaults to 30 and accepts 1 through 3650. |
 
 Text asks Twilio Verify for SMS. Twilio can upgrade delivery to RCS or fall back
 to SMS, so describe it as Text message and disclose that SMS can arrive.
@@ -37,6 +37,8 @@ Before anyone requests a code, the client must show the phone-number use,
 message-and-data-rates disclosure, Terms and Privacy links, and a way to
 withdraw consent. The operator owns the legal text and the current
 PHONE_MFA_CONSENT_VERSION. Record a new version before changing its meaning.
+Your privacy notice must say that each consent record keeps the phone number,
+IP address, client application and client version, and for how long.
 
 ## Enable
 
@@ -208,18 +210,46 @@ exist.
 ## What the service stores
 
 Concord Voice encrypts the enrolled E.164 number and uses a separate keyed
-digest to serialize live delivery work. It records the consent version, route
-and timestamp. Verification codes, full numbers, API secrets and raw provider
-responses are excluded from normal application logs and public responses.
+digest to serialize live delivery work. Verification codes, full numbers, API
+secrets and raw provider responses are excluded from normal application logs and
+public responses.
 
-Pending enrollment consent expires with its ceremony. Revocation and expiry
-clear abandoned consent material. Withdrawing or replacing a number stops
-future sends and removes the routable value. The server retains a
-pseudonymous consent or withdrawal receipt for
-PHONE_MFA_CONSENT_RETENTION_DAYS, then purges it. A hash-only destination fence
-can remain until the provider-safety window expires, so a late provider response
-cannot authorize a new account. It contains no routable number, account ID,
-consent record, or provider verification ID.
+Each consent writes one record per route before the first message:
+
+| Field | Source |
+|---|---|
+| Phone number | Encrypted with the phone key and bound to this record. It is not on a withdrawal |
+| Route, consent version, Terms and Privacy URLs, time | The server |
+| IP address | The connection, by `TRUSTED_PROXY_CIDRS`. With a wrong value every record holds the proxy's address, so check one login entry in the server log for a real client address first |
+| Client application (`desktop`, `ios`, `android`, `web`) and version | The client's own claim. Empty when it is missing or malformed. The web client sends no version |
+
+Removing or replacing a number stops future sends and deletes the number from
+the sign-in factor. It also writes a withdrawal record for each route, with that
+request's own address, application and version, and the ID of the consent it
+ends. The consent record then has no account link, but it keeps the encrypted
+number for PHONE_MFA_CONSENT_RETENTION_DAYS as evidence. Then the server purges
+both. Account deletion has the same effect without a withdrawal record. An
+enrollment that is abandoned after a code was sent keeps its record for the same
+time. When the server confirms that the first message was not sent, it deletes
+the record, because the number can be a typing error. If the server stops or
+cannot confirm this, the record stays for the retention period. Each record
+keeps the retention period it was written with, so a new value applies to new
+records only.
+
+A consent recorded before migration 261 has none of the new fields, and they are
+not filled in later. A withdrawal of it still records its own request.
+
+There is no command that reads a consent record. Reading one needs database
+access and the MFA encryption key.
+
+A STOP reply does not create a withdrawal record. The provider handles it, and
+the server learns of it only if a later send is refused with `phone_opted_out`.
+The factor stays on, so an opt-out cannot lock the owner out. To withdraw
+consent, the owner removes the phone in Settings.
+
+A hash-only destination fence can remain until the provider-safety window
+expires, so a late provider response cannot authorize a new account. It contains
+no routable number, account ID, consent record, or provider verification ID.
 
 An enabled verified number takes priority over another account's enrollment.
 If a sign-in or recovery challenge expires while the verification is still
@@ -253,12 +283,19 @@ phone MFA, drain every replica, confirm there are no enabled factors or live
 destination fences, then wait at least 15 minutes after the last Redis window
 before changing the key.
 
-To rotate the MFA encryption key, roll the new active key and the old decrypt-only
-key to every serving replica and drain writers that still use the old active
-version. Run `mfa-rekey` to re-encrypt verified phone factors. A pending phone
+To rotate the MFA encryption key, roll the new active key and the old
+decrypt-only key to every serving replica and drain writers that still use the
+old active version. Run `mfa-rekey` from the same release as the server or
+later, because an older one does not know about consent records and can report
+success too early. It re-encrypts verified phone factors and the numbers in
+consent records, including records whose account is gone. A pending phone
 enrollment or replacement can still need the old key until it finishes or
 expires. Keep the decrypt-only key available and rerun `mfa-rekey` until it
-exits successfully with no factors or live enrollments requiring that key.
+exits successfully with no factors, consent records or live enrollments
+requiring that key. If you retire a key too early, the numbers it sealed cannot
+be read. `mfa-rekey` names each record it cannot decrypt and fails on every run
+until that record is purged. Restore the missing key instead of removing the
+record.
 
 ## Delivery, retries, and provider uncertainty
 
@@ -433,6 +470,25 @@ to discard live factors, pending phone or recovery-proof authority, retained
 consent receipts, or an unexpired destination-fence quarantine; drain those
 states before retrying it. Keep the additive schema while compatible readers
 are still serving.
+
+Apply migration 261 before the binary that writes consent evidence.
+
+The steps below need `cmd/migrate` from a source checkout and a `DATABASE_URL`
+that reaches the database (`./migrate -command=down -steps=1`,
+`./migrate -command=force -force-version=N`). A standard self-host install has
+neither. There, recover the previous release from its pre-update captures, as in
+[Backup and restore](selfhost-backup-restore.md).
+
+- **To roll back before the first consent:** stop the control plane, run the 261
+  down from this release's source, then start the older image. An older image
+  cannot start while 261 is recorded.
+- **After the first consent:** recover by rolling forward. The down refuses while
+  any record holds a number, address, application, version or grant link.
+- **A failed up** (usually the 3-second lock timeout, `55P03`) rolls back whole and
+  leaves 261 dirty. If `phone_mfa_consent_events.phone_ciphertext` does not exist,
+  fix the cause, force **260**, and migrate again.
+- **A refused or timed-out down** leaves 260 dirty with the schema still at 261. If
+  the column exists, force **261**.
 
 ## Policy-aware rollout
 

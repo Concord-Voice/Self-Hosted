@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -164,7 +165,11 @@ func TestWebOriginScope(t *testing.T) {
 		engine := gin.New()
 		engine.Use(webOriginScope(webOrigins, slog.New(slog.NewTextHandler(logs, nil))))
 		engine.Use(middleware.CORS(allowed))
-		handler := func(c *gin.Context) { c.Status(reached) }
+		handler := func(c *gin.Context) {
+			assert.Equal(t, slices.Contains(webOrigins, c.GetHeader("Origin")), c.GetBool(middleware.WebClientOriginKey),
+				"the web flag follows the configured origins")
+			c.Status(reached)
+		}
 		engine.GET("/health", handler)
 		engine.GET("/healthz", handler)
 		engine.GET("/api/v1/updates/*filename", handler)

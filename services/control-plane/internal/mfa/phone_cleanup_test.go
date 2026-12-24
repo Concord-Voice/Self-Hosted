@@ -35,8 +35,9 @@ func TestCleanupExpiredPhoneMFARespectsActiveConsentAndFenceDeadlines(t *testing
 		(consent_id, user_id, factor_id, destination_digest, action, route, consent_version, terms_url, privacy_url, captured_at, retained_until)
 		VALUES
 		($1, $2, $3, $4, 'grant', 'text', 'cleanup-v1', 'https://terms.test', 'https://privacy.test', clock_timestamp()-interval '2 days', clock_timestamp()-interval '1 day'),
-		($5, NULL, NULL, $6, 'withdraw', 'text', 'cleanup-v1', 'https://terms.test', 'https://privacy.test', clock_timestamp()-interval '2 days', clock_timestamp()-interval '1 day')`,
-		uuid.NewString(), userID, factorID, digest, uuid.NewString(), strings.Repeat("b", 64))
+		($5, NULL, NULL, $6, 'withdraw', 'text', 'cleanup-v1', 'https://terms.test', 'https://privacy.test', clock_timestamp()-interval '2 days', clock_timestamp()-interval '1 day'),
+		($7, NULL, NULL, $6, 'withdraw', 'whatsapp', 'cleanup-v1', 'https://terms.test', 'https://privacy.test', clock_timestamp()-interval '2 days', clock_timestamp()-interval '1 day')`,
+		uuid.NewString(), userID, factorID, digest, uuid.NewString(), strings.Repeat("b", 64), uuid.NewString())
 	require.NoError(t, err)
 
 	_, err = db.ExecContext(ctx, `INSERT INTO phone_mfa_operations
@@ -58,11 +59,11 @@ func TestCleanupExpiredPhoneMFARespectsActiveConsentAndFenceDeadlines(t *testing
 		strings.Repeat("c", 64), generationID, strings.Repeat("d", 64))
 	require.NoError(t, err)
 
-	result, err := CleanupExpiredPhoneMFA(ctx, db, 10)
+	result, err := CleanupExpiredPhoneMFA(ctx, db, 1)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, result.Operations)
 	assert.EqualValues(t, 1, result.RecoveryProofs)
-	assert.EqualValues(t, 1, result.ConsentReceipts)
+	assert.EqualValues(t, 2, result.ConsentReceipts, "a full batch is followed by another")
 	assert.EqualValues(t, 1, result.DestinationFences)
 
 	var activeReceipts, futureFences, factors int

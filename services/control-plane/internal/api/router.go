@@ -2299,7 +2299,7 @@ func NewRouter(
 				mfaRoutes.POST("/phone/setup", middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentStart)
 				mfaRoutes.POST("/phone/retry", middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentRetry)
 				mfaRoutes.POST("/phone/verify", middleware.RateLimitByUserFailClosed(redis, 5, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentVerify)
-				mfaRoutes.POST("/phone/disable", middleware.RateLimitByUserFailClosed(redis, 3, time.Minute), mfaHandler.PhoneDisable)
+				mfaRoutes.POST("/phone/disable", middleware.RateLimitByUserFailClosed(redis, 3, time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneDisable)
 
 				// Keep the existing email enrollment and combined removal contract.
 				mfaRoutes.POST("/email-sms/setup",
@@ -2312,6 +2312,7 @@ func NewRouter(
 				)
 				mfaRoutes.POST("/email-sms/disable",
 					middleware.RateLimitByUser(redis, 3, 1*time.Minute),
+					mfa.PhoneRequestSource,
 					mfaHandler.EmailSmsDisable,
 				)
 				mfaRoutes.GET("/email-sms/status",

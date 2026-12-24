@@ -1,7 +1,7 @@
 # Phone MFA: provider rejections and consent records (#615)
 
-**Status:** PR A (rejections) built in #832; PR B (consent record) not built.
-Section 1.A and the code references in section 5 describe the code before #832.
+**Status:** built. PR A (rejections), then PR B (consent record, migration 000261).
+Section 1 and the code references in section 5 describe the code before #832.
 Paths are relative to `services/control-plane/` unless they start with `docs/`.
 
 ## 1. Problem
@@ -20,7 +20,7 @@ Out of scope: a country check of our own, a new admin view, and any change to co
 
 | Item | PR A | PR B |
 |---|---|---|
-| Code | `internal/phoneverify`, `internal/mfa/phone_{dispatch,settings,login}.go` | `internal/mfa/phone_{dispatch,factors,crypto,rekey,budget}.go`, `internal/api/{router,web_origin_scope}.go`, `cmd/mfa-rekey`, one migration |
+| Code | `internal/phoneverify`, `internal/mfa/phone_{dispatch,settings,login}.go` | `internal/mfa/phone_{dispatch,factors,crypto,rekey,budget,cleanup}.go`, `internal/middleware/client_version.go`, `internal/api/{router,web_origin_scope}.go`, `cmd/mfa-rekey`, one migration |
 | Rules | `domains/backend.md` (client compatibility, checked errors, equal-work refusals), `domains/tests.md`, `internal-placeholders.md` | the same, plus `migrations.md` and `domains/migrations.md` |
 | Reviewers | security, silent-failure (`**/*.go`), test, docs (`.md`), code (unless Codex covered the head), red-team (`risk: security`) | the same with `risk: privacy`, plus migration (`migrations/*.sql`) |
 | Counts | none: `.claude/repo-config.json` sets no `docs.counts_script` | none |
@@ -156,7 +156,8 @@ Take the next free number at build time (highest today: 000260). All columns are
   two, so a route added on retry also stores the number.
 - The factor's own copy is still deleted on removal. The receipt's copy stays until the deadline.
 - **Rekey:** `mfa-rekey` rewraps every sealed receipt, linked or not, with the same compare-and-set as factors. Receipts
-  join the pending count, and their table is locked `SHARE` after operations and factors. The command must not exit 0
+  join the pending count, and their table is locked `SHARE` in a separate transaction, after the operations and factors check commits,
+  because a retry writes a consent record and then updates its operation. The command must not exit 0
   while a receipt needs an old key. A column check keeps it working on an older schema.
 
 ### 6.3 IP address, application and version
@@ -184,6 +185,8 @@ two routes that withdraw without it: `/mfa/phone/disable` (`router.go:2301`) and
 | Abandoned enrollment | A code was sent, so the grant stays until its deadline |
 | First send released (5.2) | **Delete its grant.** Nothing was sent, and the number may be a typo that belongs to someone else |
 | Rows from before this change | New columns stay NULL; no backfill. A new `PHONE_MFA_CONSENT_VERSION` makes those users consent again |
+
+**Cleanup:** consent records are purged first and in repeated batches, and every stage runs even if another fails.
 
 Retention stays `PHONE_MFA_CONSENT_RETENTION_DAYS` (1461 on Hosted, 30 by default). **Self-hosters get the same
 record**, with that shorter default, so there is one behavior to test. The runbook tells them to disclose the new fields.
