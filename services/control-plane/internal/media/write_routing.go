@@ -189,12 +189,13 @@ func (h *Handler) requireTier1UploadStore(c *gin.Context, purpose string) (Objec
 }
 
 // checkFeedbackScreenshotDiskWatermark gates staged PostgreSQL screenshot
-// bytes on the shared disk, regardless of their eventual object backend.
+// bytes on the shared disk, regardless of their eventual object backend. It
+// refuses later than the attachment gate; see diskWatermarkStagingRefusePercent.
 func (h *Handler) checkFeedbackScreenshotDiskWatermark(c *gin.Context, purpose string) bool {
 	if purpose != purposeFeedbackScreenshot {
 		return true
 	}
-	return h.checkAttachmentDiskWatermark(c, "")
+	return allowDiskWrite(c, h.diskWatermark.CheckStaging())
 }
 
 // checkAttachmentDiskWatermark applies the shared-disk occupancy gate, but ONLY
@@ -217,7 +218,12 @@ func (h *Handler) checkAttachmentDiskWatermark(c *gin.Context, backendID string)
 	if backendID != "" {
 		return true
 	}
-	if err := h.diskWatermark.Check(); err != nil {
+	return allowDiskWrite(c, h.diskWatermark.Check())
+}
+
+// allowDiskWrite answers 507 when a disk watermark check refused the write.
+func allowDiskWrite(c *gin.Context, err error) bool {
+	if err != nil {
 		c.JSON(http.StatusInsufficientStorage, gin.H{"error": errMsgAttachmentStorageAtCapacity})
 		return false
 	}

@@ -151,6 +151,12 @@ MEDIA_PLANE_URL=http://localhost:3000
 # fall back to 172.16.0.0/12 when unset; other environments trust no peer.
 # IPv4-mapped IPv6 entries are rejected; use canonical IPv4 or IPv6.
 TRUSTED_PROXY_CIDRS=172.19.0.0/16
+
+# STORAGE_DISK_PATH — Optional. A directory, visible to the control plane, on the
+# disk MinIO writes to. The disk check for files written to MinIO reads it. Empty
+# (default) means the root disk. Only the hosted service refuses writes on disk
+# usage. The bundled Compose files do not pass this setting through.
+STORAGE_DISK_PATH=
 ```
 
 ### Remote SPA discovery

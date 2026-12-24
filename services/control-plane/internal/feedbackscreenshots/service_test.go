@@ -426,6 +426,50 @@ func TestLateRejectionAfterUploadExpiryReleasesPendingEvidenceForSweep(t *testin
 	require.Equal(t, "deleted", state)
 }
 
+func TestSweepPurgesSubmittedScreenshotsPastRetention(t *testing.T) {
+	db, userID := setup(t)
+	svc := New(db)
+	ctx := context.Background()
+	submit := func(ledgerDays, mediaDays int) string {
+		id := uuid.NewString()
+		stageForTest(t, svc, userID, id, []byte("submitted"))
+		paths := []string{publicPathForTest(id)}
+		require.NoError(t, svc.ConfirmPublished(ctx, pinForTest(t, svc, userID, paths), paths))
+		_, err := db.Exec(`UPDATE feedback_screenshot_uploads SET created_at=NOW()-make_interval(days=>$2) WHERE object_key=$1`, id, ledgerDays)
+		require.NoError(t, err)
+		_, err = db.Exec(`UPDATE media_files SET created_at=NOW()-make_interval(days=>$2) WHERE storage_key=$1`, storageKeyForTest(id), mediaDays)
+		require.NoError(t, err)
+		return id
+	}
+	recent := submit(179, 179)
+	expired := submit(181, 181)
+	backfilled := submit(1, 181) // Migration 000177 stamped the migration time.
+	offloaded := submit(181, 181)
+	_, err := db.Exec(`UPDATE feedback_screenshot_uploads SET staged_data=NULL,content_type=NULL,put_completed=TRUE WHERE object_key=$1`, offloaded)
+	require.NoError(t, err)
+
+	count, err := svc.Sweep(ctx)
+	require.NoError(t, err)
+	require.Zero(t, count, "without a retention, submitted screenshots stay")
+
+	svc.Retention = HostedRetention
+	count, err = svc.Sweep(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 3, count)
+
+	for _, id := range []string{expired, backfilled, offloaded} {
+		_, _, _, allowed, readErr := svc.Read(ctx, storageKeyForTest(id))
+		require.NoError(t, readErr)
+		require.False(t, allowed)
+		var metadata int
+		require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM media_files WHERE storage_key=$1`, storageKeyForTest(id)).Scan(&metadata))
+		require.Zero(t, metadata, "the orphan reaper deletes only objects without metadata")
+	}
+	_, _, _, allowed, err := svc.Read(ctx, storageKeyForTest(recent))
+	require.NoError(t, err)
+	require.True(t, allowed)
+}
+
 func TestSweepDeleteFailureRollsBackLifecycleTransition(t *testing.T) {
 	db, userID := setup(t)
 	svc := New(db)
@@ -480,7 +524,10 @@ func TestCleanupCannotDeleteImagePinnedAfterExpiryClaim(t *testing.T) {
 	stageForTest(t, svc, userID, id, data)
 	path := publicPathForTest(id)
 	pinForTest(t, svc, userID, []string{path})
-	require.ErrorIs(t, svc.reclaimOne(context.Background(), uuid.MustParse(id)), ErrInvalid)
+	for _, retention := range []time.Duration{0, HostedRetention} {
+		svc.Retention = retention
+		require.ErrorIs(t, svc.reclaimOne(context.Background(), uuid.MustParse(id)), ErrInvalid)
+	}
 	got, _, remote, allowed, err := svc.Read(context.Background(), storageKeyForTest(id))
 	require.NoError(t, err)
 	require.True(t, allowed)
