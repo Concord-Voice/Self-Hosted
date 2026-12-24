@@ -106,6 +106,9 @@ const (
 	PurposeServerDirectoryRotateInvite Purpose = "servers.directory_rotate_invite"
 	PurposeServerAfterburnerPoolCreate Purpose = "servers.afterburner_pool_create"
 	PurposeServerAfterburnerPoolCancel Purpose = "servers.afterburner_pool_cancel"
+	PurposeServerEmojiCreate           Purpose = "servers.emoji_create"
+	PurposeServerEmojiUpdate           Purpose = "servers.emoji_update"
+	PurposeServerEmojiDelete           Purpose = "servers.emoji_delete"
 )
 
 // allPurposes is the closed set Valid checks. A constant missing from it can
@@ -170,6 +173,9 @@ var allPurposes = [...]Purpose{
 	PurposeServerDirectoryRotateInvite,
 	PurposeServerAfterburnerPoolCreate,
 	PurposeServerAfterburnerPoolCancel,
+	PurposeServerEmojiCreate,
+	PurposeServerEmojiUpdate,
+	PurposeServerEmojiDelete,
 }
 
 // ownRulePurposes are the routes stepup.VerifyOwnRuleTx guards: the only
@@ -218,6 +224,9 @@ var graceEligiblePurposes = [...]Purpose{
 	PurposeServerDirectoryUpdate,
 	PurposeServerDirectoryDelete,
 	PurposeServerDirectoryRotateInvite,
+	PurposeServerEmojiCreate,
+	PurposeServerEmojiUpdate,
+	PurposeServerEmojiDelete,
 }
 
 // GraceEligible reports whether a step-up grace may cover p (see

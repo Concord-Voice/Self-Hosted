@@ -368,6 +368,7 @@ Migrations 000243–000244 add custom vanity invite links (`server_vanity_invite
 | 000256 | validate_server_subs_afterburner | Validates `server_subscriptions_afterburner_pool_id_fkey` and `server_subscriptions_afterburner_pool_check` (`SHARE UPDATE EXCLUSIVE`). Down is a no-op (`000255` down drops the column and constraints). |
 | 000257 | idx_server_subs_live_afterburner | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` partial unique index `idx_server_subscriptions_live_afterburner_pool` on `server_subscriptions (afterburner_pool_id)` where `afterburner_pool_id IS NOT NULL` and status is live. Down drops the index concurrently. |
 | 000258 | authority_outbox | Creates `authority_outbox`, the outbox of signed requests to the account authority, keyed `(account_id, request_id)` with no foreign key to `users`, plus the partial index `idx_authority_outbox_pending_next_attempt` on `(next_attempt_at) WHERE state = 'pending'`, and the owner-owned `BEFORE UPDATE` trigger `trg_authority_outbox_resolved_is_final` (function `authority_outbox_resolved_is_final()`), which refuses with `55000` any update of a row no longer `pending`, so a resolved row is final. Revokes the default runtime-group privileges and grants SELECT, column-level INSERT of the request columns and column-level UPDATE of the delivery-state columns only (no DELETE, no UPDATE of the stored request bytes or keys, no insert of a resolved row), then checks them by effective privilege for the group, the login role and the audit role. Guarded down locks the table and refuses while any `pending` row remains with `restrict_violation`, otherwise drops the trigger, the index and the table, then the function; after a refusal confirm `authority_outbox` exists, then force **258**, never 257. |
+| 000259 | create_server_emojis | Creates `server_emojis` (declaring `users` FK before `servers` FK for canonical lock order) with PNG/GIF, dimension, storage-key, and name-format CHECKs and four indexes, and widens `message_reactions.emoji` and `dm_message_reactions.emoji` from `VARCHAR(32)` to `VARCHAR(64)`. Guarded down locks `server_emojis`, `message_reactions`, and `dm_message_reactions` in `ACCESS EXCLUSIVE` mode and refuses (`restrict_violation`) while any `server_emojis` row or any reaction with `char_length(emoji) > 32` or `emoji LIKE 'custom:%'` remains; after a refusal confirm `server_emojis` exists, then force **259**, never 258. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 
@@ -664,6 +665,12 @@ is missing, or a permit remains) leaves **233** recorded dirty while the schema
 is still at 234. Confirm `phone_mfa_dispatch_gate` exists, then force **234**,
 never 233, because a following down would run 000233's down. Reopen the gate or
 drain the permits (`docs/runbooks/phone-mfa.md`), then run the down again.
+
+A refused 000259 down (`restrict_violation`: `server_emojis` rows remain, or
+`message_reactions`/`dm_message_reactions` contain an `emoji` with
+`char_length(emoji) > 32` or `LIKE 'custom:%'`) leaves golang-migrate recording
+**258** as dirty while schema 259 is intact. Confirm `server_emojis` exists,
+then force **259**, never 258, because a following down would run 000258's down.
 
 ## Troubleshooting
 

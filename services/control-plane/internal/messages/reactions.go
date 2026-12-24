@@ -4,12 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"time"
 	"unicode"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/purge"
@@ -26,7 +29,24 @@ const (
 	errMsgFetchReactions = "Failed to fetch reactions"
 )
 
-var errDMReactionNotParticipant = errors.New("dm reaction user is not a current participant")
+var (
+	errDMReactionNotParticipant = errors.New("dm reaction user is not a current participant")
+	errCustomEmojiNotFound      = &reactionHTTPError{status: http.StatusNotFound, body: gin.H{"error": "Custom emoji not found", "code": "emoji_not_found"}}
+	errCustomEmojiUnavailable   = &reactionHTTPError{status: http.StatusForbidden, body: gin.H{"error": "This custom emoji is currently unavailable due to server tier limits", "code": "emoji_unavailable"}}
+	errExternalEmojiForbidden   = &reactionHTTPError{status: http.StatusForbidden, body: gin.H{"error": "You don't have permission to use external emojis in this channel", "code": "external_emoji_forbidden"}}
+)
+
+type reactionHTTPError struct {
+	status int
+	body   gin.H
+}
+
+func (e *reactionHTTPError) Error() string {
+	if msg, ok := e.body["error"].(string); ok {
+		return msg
+	}
+	return "reaction error"
+}
 
 const (
 	messageReactionInsertSQL = `
@@ -139,10 +159,14 @@ type ToggleReactionRequest struct {
 	Emoji string `json:"emoji" binding:"required"`
 }
 
-// isValidEmoji checks that the string is a plausible emoji sequence:
+// isValidEmoji checks that the string is either a canonical custom emoji token
+// ("custom:<lowercase-uuid>") or a plausible Unicode emoji sequence:
 // non-empty, at most 32 bytes, no ASCII letters/digits, no control/whitespace,
 // and contains at least one non-ASCII rune (standard emoji are non-ASCII).
 func isValidEmoji(s string) bool {
+	if _, ok := models.ParseCustomEmojiToken(s); ok {
+		return true
+	}
 	if len(s) == 0 || len(s) > 32 {
 		return false
 	}
@@ -312,13 +336,18 @@ func (h *Handler) ToggleReaction(c *gin.Context) {
 			h.log.Error("Failed to rollback reaction transaction", "error", rbErr)
 		}
 	}()
-	lockedChannelID, _, _, allowed := h.lockChannelMessageMutationTx(c, tx, messageID, userID, rbac.PermSendMessages, errMsgReactionFailed)
+	lockedChannelID, lockedServerID, _, allowed := h.lockChannelMessageMutationTx(c, tx, messageID, userID, rbac.PermSendMessages, errMsgReactionFailed)
 	if !allowed {
 		return
 	}
 	channelID = lockedChannelID
-	action, err := toggleReactionRowTx(c.Request.Context(), tx, messageReactionInsertSQL, messageReactionDeleteSQL, messageID, userID, req.Emoji)
+	action, err := h.toggleReactionRemoveFirstTx(c.Request.Context(), tx, messageReactionInsertSQL, messageReactionDeleteSQL, messageID, userID, lockedServerID, req.Emoji, false)
 	if err != nil {
+		var httpErr *reactionHTTPError
+		if errors.As(err, &httpErr) {
+			c.JSON(httpErr.status, httpErr.body)
+			return
+		}
 		h.log.Error("Failed to toggle reaction", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgReactionFailed})
 		return
@@ -335,9 +364,8 @@ func (h *Handler) ToggleReaction(c *gin.Context) {
 
 }
 
-func toggleReactionRowTx(ctx context.Context, tx *sql.Tx, insertSQL, deleteSQL, messageID, userID, emoji string) (string, error) {
-	reactionID := uuid.New().String()
-	result, err := tx.ExecContext(ctx, insertSQL, reactionID, messageID, userID, emoji)
+func (h *Handler) toggleReactionRemoveFirstTx(ctx context.Context, tx *sql.Tx, insertSQL, deleteSQL, messageID, userID, targetServerID, emoji string, isDM bool) (string, error) {
+	result, err := tx.ExecContext(ctx, deleteSQL, messageID, userID, emoji)
 	if err != nil {
 		return "", err
 	}
@@ -346,17 +374,76 @@ func toggleReactionRowTx(ctx context.Context, tx *sql.Tx, insertSQL, deleteSQL, 
 		return "", err
 	}
 	if rowsAffected > 0 {
-		return "added", nil
+		return "removed", nil
 	}
-	if _, err := tx.ExecContext(ctx, deleteSQL, messageID, userID, emoji); err != nil {
+
+	if customID, ok := models.ParseCustomEmojiToken(emoji); ok {
+		if err := h.authorizeCustomEmojiReactionAddTx(ctx, tx, customID, userID, targetServerID, isDM); err != nil {
+			return "", err
+		}
+	}
+
+	reactionID := uuid.New().String()
+	if _, err := tx.ExecContext(ctx, insertSQL, reactionID, messageID, userID, emoji); err != nil {
 		return "", err
 	}
-	return "removed", nil
+	return "added", nil
+}
+
+func (h *Handler) authorizeCustomEmojiReactionAddTx(ctx context.Context, tx *sql.Tx, customID, userID, targetServerID string, isDM bool) error {
+	var sourceServerID string
+	var createdAt time.Time
+	err := tx.QueryRowContext(ctx, `
+		SELECT se.server_id, se.created_at
+		FROM server_emojis se
+		INNER JOIN server_members sm ON sm.server_id = se.server_id AND sm.user_id = $2
+		WHERE se.id = $1
+	`, customID, userID).Scan(&sourceServerID, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errCustomEmojiNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("lookup custom emoji for reaction: %w", err)
+	}
+
+	tier, err := entitlements.ResolveServerTierForInstanceTx(ctx, tx, sourceServerID, h.instanceType)
+	if err != nil {
+		return fmt.Errorf("resolve custom emoji server tier: %w", err)
+	}
+	if limit := entitlements.ForServer(tier).MaxServerCustomEmoji; limit >= 0 {
+		var rank int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM server_emojis
+			WHERE server_id = $1 AND (created_at, id) < ($2, $3::uuid)
+		`, sourceServerID, createdAt, customID).Scan(&rank); err != nil {
+			return fmt.Errorf("count custom emoji tier rank: %w", err)
+		}
+		if rank >= limit {
+			return errCustomEmojiUnavailable
+		}
+	}
+
+	if !isDM && sourceServerID != targetServerID {
+		perms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, targetServerID, userID)
+		if err != nil {
+			return fmt.Errorf("resolve external emoji permissions: %w", err)
+		}
+		if !perms.Has(rbac.PermUseExternalEmoji) {
+			return errExternalEmojiForbidden
+		}
+	}
+	return nil
 }
 
 func (h *Handler) toggleDMReaction(c *gin.Context, messageID, userID, emoji, conversationID string) {
 	action, err := h.toggleDMReactionInConversation(c.Request.Context(), messageID, userID, middleware.TokenCredentialEpoch(c), emoji, conversationID)
 	if err != nil {
+		var httpErr *reactionHTTPError
+		if errors.As(err, &httpErr) {
+			c.JSON(httpErr.status, httpErr.body)
+			return
+		}
 		if errors.Is(err, errDMReactionNotParticipant) {
 			c.JSON(http.StatusNotFound, gin.H{"error": errMsgMessageNotFound})
 			return
@@ -390,7 +477,7 @@ func (h *Handler) toggleDMReactionInConversation(ctx context.Context, messageID,
 			return err
 		}
 		var mutationErr error
-		action, mutationErr = toggleReactionRowTx(ctx, tx, dmMessageReactionInsertSQL, dmMessageReactionDeleteSQL, messageID, userID, emoji)
+		action, mutationErr = h.toggleReactionRemoveFirstTx(ctx, tx, dmMessageReactionInsertSQL, dmMessageReactionDeleteSQL, messageID, userID, "", emoji, true)
 		return mutationErr
 	})
 	if errors.Is(err, errDMMessageMutationNotParticipant) || errors.Is(err, errDMReactionNotParticipant) {
@@ -443,6 +530,7 @@ func (h *Handler) buildDMReactionSummary(messageID, emoji, currentUserID string)
 		h.log.Error("Error iterating DM reaction summary rows", "error", err)
 		return nil
 	}
+	hydrateReactionSummary(h.db, summary, h.log.Warn)
 	return summary
 }
 
@@ -457,6 +545,7 @@ func (h *Handler) buildReactionSummaryWithQuery(query, messageID, emoji, current
 		h.log.Error("Error iterating reaction summary rows", "error", err)
 		return nil
 	}
+	hydrateReactionSummary(h.db, summary, h.log.Warn)
 	return summary
 }
 
@@ -648,6 +737,7 @@ func (h *Handler) writeReactionRowsResponse(
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFetchReactions})
 		return
 	}
+	hydrateReactionSummaries(h.db, reactions, h.log.Warn)
 	c.JSON(http.StatusOK, gin.H{"reactions": reactions})
 }
 
@@ -666,7 +756,12 @@ func LoadDMReactionsForMessages(db *sql.DB, messageIDs []string, currentUserID s
 	if err != nil {
 		return nil, err
 	}
-	return scanReactionsForMessages(rows, currentUserID)
+	result, err := scanReactionsForMessages(rows, currentUserID)
+	if err != nil {
+		return nil, err
+	}
+	hydrateReactionMap(db, result)
+	return result, nil
 }
 
 func loadReactionsForMessagesWithQuery(db *sql.DB, query string, messageIDs []string, currentUserID string) (map[string][]models.ReactionSummary, error) {
@@ -677,7 +772,123 @@ func loadReactionsForMessagesWithQuery(db *sql.DB, query string, messageIDs []st
 	if err != nil {
 		return nil, err
 	}
-	return scanReactionsForMessages(rows, currentUserID)
+	result, err := scanReactionsForMessages(rows, currentUserID)
+	if err != nil {
+		return nil, err
+	}
+	hydrateReactionMap(db, result)
+	return result, nil
+}
+
+func hydrateCustomEmojiMap(db *sql.DB, ids []string) (result map[string]*models.CustomEmojiSummary, err error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	unique := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+
+	rows, err := db.Query(`
+		SELECT id, server_id, name, is_animated
+		FROM server_emojis
+		WHERE id = ANY($1::uuid[])
+	`, pq.Array(unique))
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); err == nil && closeErr != nil {
+			err = closeErr
+		}
+	}()
+
+	result = make(map[string]*models.CustomEmojiSummary, len(unique))
+	for rows.Next() {
+		var s models.CustomEmojiSummary
+		if err := rows.Scan(&s.ID, &s.ServerID, &s.Name, &s.IsAnimated); err != nil {
+			return nil, err
+		}
+		s.URL = models.EmojiMediaURL(s.ServerID, s.ID)
+		result[s.ID] = &s
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func hydrateReactionSummary(db *sql.DB, summary *models.ReactionSummary, warn func(string, ...any)) {
+	if summary == nil {
+		return
+	}
+	customID, ok := models.ParseCustomEmojiToken(summary.Emoji)
+	if !ok {
+		return
+	}
+	emojiMap, err := hydrateCustomEmojiMap(db, []string{customID})
+	if err != nil {
+		warn("Failed to hydrate custom emoji reaction", "error", err, "emoji_id", customID)
+		return
+	}
+	summary.CustomEmoji = emojiMap[customID]
+}
+
+func hydrateReactionSummaries(db *sql.DB, summaries []models.ReactionSummary, warn func(string, ...any)) {
+	var ids []string
+	for i := range summaries {
+		if customID, ok := models.ParseCustomEmojiToken(summaries[i].Emoji); ok {
+			ids = append(ids, customID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	emojiMap, err := hydrateCustomEmojiMap(db, ids)
+	if err != nil {
+		warn("Failed to hydrate custom emoji reactions", "error", err)
+		return
+	}
+	for i := range summaries {
+		if customID, ok := models.ParseCustomEmojiToken(summaries[i].Emoji); ok {
+			summaries[i].CustomEmoji = emojiMap[customID]
+		}
+	}
+}
+
+func hydrateReactionMap(db *sql.DB, reactionMap map[string][]models.ReactionSummary) {
+	var ids []string
+	for _, list := range reactionMap {
+		for i := range list {
+			if customID, ok := models.ParseCustomEmojiToken(list[i].Emoji); ok {
+				ids = append(ids, customID)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	emojiMap, err := hydrateCustomEmojiMap(db, ids)
+	if err != nil {
+		slog.Warn("Failed to hydrate custom emoji reactions", "error", err)
+		return
+	}
+	for msgID, list := range reactionMap {
+		for i := range list {
+			if customID, ok := models.ParseCustomEmojiToken(list[i].Emoji); ok {
+				list[i].CustomEmoji = emojiMap[customID]
+			}
+		}
+		reactionMap[msgID] = list
+	}
 }
 
 func scanReactionsForMessages(rows *sql.Rows, currentUserID string) (result map[string][]models.ReactionSummary, err error) {

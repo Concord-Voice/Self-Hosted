@@ -14,7 +14,7 @@ package entitlements
 // Values are the pricing ground truth (concordvoice-com teams.astro/compare.astro,
 // finalized 2026-06-18) — see ADR-0028. Do not change a row without checking the
 // live pricing pages; the client mirror
-// (client/desktop/src/renderer/utils/policy/serverEntitlements.ts) must change in lockstep.
+// (Concord-Voice/Desktop:desktop/src/renderer/utils/policy/serverEntitlements.ts) must change in lockstep.
 
 // Server-tier identifiers (ADR-0028 ladder). Stored as VARCHAR for
 // extensibility. The pre-ladder binary "mach" string is RETIRED, and ForServer
@@ -89,7 +89,7 @@ type ServerEntitlement struct {
 var (
 	groundspeedServerEntitlement = ServerEntitlement{
 		Tier:                 TierGroundspeed,
-		MaxServerCustomEmoji: 75,
+		MaxServerCustomEmoji: 100,
 		MaxServerStickers:    10,
 		// Groundspeed soundboard baseline 15 per the founder entitlement matrix
 		// (docs/design/entitlements/entitlement-matrix.md §1/§2), the SoT the

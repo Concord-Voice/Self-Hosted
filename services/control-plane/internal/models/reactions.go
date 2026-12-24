@@ -4,10 +4,11 @@ import "time"
 
 // ReactionSummary is a grouped reaction for a message, used in API responses.
 type ReactionSummary struct {
-	Emoji string         `json:"emoji"`
-	Count int            `json:"count"`
-	Users []ReactionUser `json:"users"`
-	Me    bool           `json:"me"`
+	Emoji       string              `json:"emoji"`
+	Count       int                 `json:"count"`
+	Users       []ReactionUser      `json:"users"`
+	Me          bool                `json:"me"`
+	CustomEmoji *CustomEmojiSummary `json:"custom_emoji,omitempty"`
 }
 
 // ReactionUser is a minimal user representation for reaction tooltips.
