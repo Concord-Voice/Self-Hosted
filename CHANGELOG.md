@@ -30,11 +30,16 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-A new account can enroll its E2EE key with the account authority, and the server then refuses to change an enrolled key except through account reset; nothing changes unless the account authority client is configured. Also fixes for server icons, banners and server ids.
+A new account can enroll its E2EE key with the account authority, and the server then refuses to change an enrolled key except through account reset; nothing changes unless the account authority client is configured. This release also simplifies how the media plane gets its voice and video worker and fixes server icons, banners and server ids.
 
 ### Added
 
 - **Account authority:** an account created while the authority client is configured can enroll its E2EE key with the authority after sign-in. Key reads now report `key_status`, and a key replacement is refused while the key is enrolled. To enroll, the client first decrypts a challenge sent to that key, which proves that it holds the private key.
+- **Updates:** Added gated SaaS Pilot update ticket issuance (`POST /api/v1/updates/pilot/ticket`) and single-use presigned asset delivery (`GET /api/v1/updates/pilot/{filename}`) backed by a dedicated private R2 bucket (fails closed on self-hosted and free accounts).
+
+### Changed
+
+- **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 
 ### Fixed
 
