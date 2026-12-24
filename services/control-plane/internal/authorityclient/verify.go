@@ -18,7 +18,9 @@ const (
 	VerdictVerified
 	// VerdictInconclusive: no Trust is published (before the first read,
 	// after a halt, during an outage), or the result names a delegation this
-	// process has not read yet. Verify again later.
+	// process has not read yet. From VerifyCovered it is also every reason but
+	// ok and fork, such as a status that is expired, held or forged. Verify
+	// again later.
 	VerdictInconclusive
 	// VerdictSuperseded: the result was signed under a delegation the newest
 	// Trust calls superseded (T7). Only a covering status clears it.
@@ -60,10 +62,11 @@ func (l *Live) VerifyPublished(b ac.Bundle, realm, account string) Verdict {
 // VerifyCovered is VerifyPublished with status, a signed status of the account
 // that covers a result whose delegation was superseded (T7). The chain is b
 // alone, so a verified status names b's entry as the account's head, is still
-// valid and holds nothing against it. It returns VerdictVerified for the
-// reason ok, VerdictForked for fork and VerdictInconclusive for every other
-// reason, never VerdictRefused: a cover can open a stored result, not refuse it.
-func (l *Live) VerifyCovered(b ac.Bundle, realm, account string, status []byte) Verdict {
+// valid and holds nothing against it. It returns the reason, and
+// VerdictVerified for the reason ok, VerdictForked for fork and
+// VerdictInconclusive for every other, never VerdictRefused: a cover can open a
+// stored result, not refuse it.
+func (l *Live) VerifyCovered(b ac.Bundle, realm, account string, status []byte) (Verdict, ac.Reason) {
 	t := l.snap.Load().trust // nil without a trust read, and then nothing verifies
 	l.verifyMu.Lock()
 	defer l.verifyMu.Unlock()
@@ -71,11 +74,11 @@ func (l *Live) VerifyCovered(b ac.Bundle, realm, account string, status []byte) 
 		ac.ChainInput{Bundles: [][]byte{b.Encode()}, Status: status}, ac.AccountMemory{}, l.now(), ac.UseHistory)
 	switch r {
 	case ac.ReasonOK:
-		return VerdictVerified
+		return VerdictVerified, r
 	case ac.ReasonFork:
-		return VerdictForked
+		return VerdictForked, r
 	default:
-		return VerdictInconclusive
+		return VerdictInconclusive, r
 	}
 }
 

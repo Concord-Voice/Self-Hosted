@@ -358,12 +358,12 @@ func restatus(t *testing.T, r *authoritytest.Realm, status []byte, mutate func(*
 func TestVerifyCoveredClearsASupersededResult(t *testing.T) {
 	a, l, b, account, status := covered(t)
 	require.Equal(t, VerdictSuperseded, l.VerifyPublished(b, a.Realm.ID, account), "control: no status, no cover")
-	assert.Equal(t, VerdictVerified, l.VerifyCovered(b, a.Realm.ID, account, status))
+	assert.Equal(t, VerdictVerified, cover(l, b, a.Realm.ID, account, status))
 
 	// It waits for the mutex that guards the published Trust.
 	l.verifyMu.Lock()
 	got := make(chan Verdict, 1)
-	go func() { got <- l.VerifyCovered(b, a.Realm.ID, account, status) }()
+	go func() { got <- cover(l, b, a.Realm.ID, account, status) }()
 	select {
 	case <-got:
 		t.Fatal("VerifyCovered ran without verifyMu")
@@ -408,20 +408,20 @@ func TestVerifyCoveredVerdicts(t *testing.T) {
 		{"none", nil, VerdictInconclusive},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, l.VerifyCovered(b, realm, account, tc.status))
+			assert.Equal(t, tc.want, cover(l, b, realm, account, tc.status))
 		})
 	}
 	t.Run("a tampered result", func(t *testing.T) {
 		bad := b
 		bad.ResultSig = flip(b.ResultSig)
-		assert.Equal(t, VerdictInconclusive, l.VerifyCovered(bad, realm, account, status))
-		assert.Equal(t, VerdictInconclusive, l.VerifyCovered(ac.Bundle{}, realm, account, status), "a bundle that does not encode")
+		assert.Equal(t, VerdictInconclusive, cover(l, bad, realm, account, status))
+		assert.Equal(t, VerdictInconclusive, cover(l, ac.Bundle{}, realm, account, status), "a bundle that does not encode")
 	})
 	t.Run("no trust", func(t *testing.T) {
 		l.apply(nil, nil, true)
-		assert.Equal(t, VerdictInconclusive, l.VerifyCovered(b, realm, account, status), "an outage")
+		assert.Equal(t, VerdictInconclusive, cover(l, b, realm, account, status), "an outage")
 		l.apply(&trustRead{halted: true}, nil, false)
-		assert.Equal(t, VerdictInconclusive, l.VerifyCovered(b, realm, account, status), "a halt")
+		assert.Equal(t, VerdictInconclusive, cover(l, b, realm, account, status), "a halt")
 	})
 }
 
@@ -440,4 +440,10 @@ func TestTrustOnlyChangeReportsNoTransition(t *testing.T) {
 	tr := l.apply(&again, f.seen(f.n), false)
 	assert.Equal(t, transition{}, tr, "a trust-only change reports no transition")
 	assert.Same(t, again.trust, l.snap.Load().trust, "the newer good read's Trust is published")
+}
+
+// cover is VerifyCovered's verdict.
+func cover(l *Live, b ac.Bundle, realm, account string, status []byte) Verdict {
+	v, _ := l.VerifyCovered(b, realm, account, status)
+	return v
 }

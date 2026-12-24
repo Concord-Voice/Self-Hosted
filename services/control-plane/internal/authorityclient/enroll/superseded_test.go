@@ -182,6 +182,7 @@ func TestSupersededSweepNeverBlocksOnACover(t *testing.T) {
 		})
 	}
 	assert.Equal(t, forked, s.got, "only a forked cover raises a signal")
+	assert.Contains(t, f.logs.String(), `"reason":"`+string(ac.ReasonBadSignature)+`"`, "the forged cover's reason")
 	assert.NotContains(t, f.logs.String(), `"class":"`+classSweep+`"`)
 }
 
@@ -308,7 +309,28 @@ func TestSupersededSweepYieldsToAnAccountReset(t *testing.T) {
 	assert.Equal(t, string(keystatus.Superseded), reset.status)
 	assert.Equal(t, reset, bindingOf(t, f.db, a.user), "the reset binding is unchanged")
 	assert.False(t, logged(f.logs, classSweep, a.requestID()), "nothing to do is not a failure")
+	assert.True(t, logged(f.logs, classReceiptStale, a.requestID()))
 	assert.Empty(t, s.got)
+	require.NoError(t, f.e.SweepSuperseded(t.Context(), func(context.Context, string) ([]byte, error) {
+		t.Error("a reset binding is still due")
+		return nil, errors.New("no cover")
+	}, outboxRead, s.on))
+}
+
+// A reset that lands during a cover that fails is not moved back either.
+func TestSupersededSweepTouchesOnlyWhatIsStillSuperseded(t *testing.T) {
+	f := newSubmitFixture(t)
+	user := f.marked(t, 1)[0]
+	var reset bindingRow
+	var s signals
+	require.NoError(t, f.e.SweepSuperseded(t.Context(), func(context.Context, string) ([]byte, error) {
+		_, err := f.db.ExecContext(t.Context(), `UPDATE account_key_bindings SET status = 'superseded', updated_at = NOW()
+			WHERE user_id = $1`, user)
+		require.NoError(t, err)
+		reset = bindingOf(t, f.db, user)
+		return nil, &send.StatusError{Status: http.StatusBadRequest, Code: "malformed"}
+	}, outboxRead, s.on))
+	assert.Equal(t, reset, bindingOf(t, f.db, user))
 }
 
 // With one connection in the pool, a cover that needs it would wait forever

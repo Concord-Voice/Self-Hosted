@@ -62,21 +62,21 @@ package send // GETs on LaneMain, leader only: the walk moves on after not_leade
 
 // Each refuses an id that is not a canonical lowercase UUID before any I/O.
 func (c *Client) Head(ctx context.Context, accountID string) (ac.Head, error)
-func (c *Client) History(ctx context.Context, accountID string, afterSeq uint64) (ac.History, error)
-func (c *Client) PendingHeads(ctx context.Context, after string) (ac.PendingHeads, error) // after "" starts
+func (c *Client) History(ctx context.Context, accountID string, afterSeq uint64) (ac.History, error) // part B
+func (c *Client) PendingHeads(ctx context.Context, after string) (ac.PendingHeads, error) // part B; after "" starts
 type StatusError struct { Status int; Code string } // not 200; Code is an enum value or "unreadable"
 
 package authorityclient
 
 // VerifyHead runs ac.VerifyChain under verifyMu with the published Trust. A nil
 // from is the account's genesis head in the configured realm. With no published
-// Trust the reason is trust_halt. On a refusal it returns from.
+// Trust the reason is trust_halt. On a refusal it returns from. Part B.
 func (l *Live) VerifyHead(account string, from *ac.ChainHead, in ac.ChainInput) (ac.ChainHead, ac.VerifiedStatus, ac.Reason)
 
-// VerifyCovered is VerifyPublished with a covering status. It returns
+// VerifyCovered is VerifyPublished with a covering status. It returns the reason, and
 // VerdictVerified for the reason ok, VerdictForked for fork, and
 // VerdictInconclusive for every other reason.
-func (l *Live) VerifyCovered(b ac.Bundle, realm, account string, status []byte) Verdict
+func (l *Live) VerifyCovered(b ac.Bundle, realm, account string, status []byte) (Verdict, ac.Reason)
 
 const VerdictForked Verdict = 4 // appended; VerdictRefused stays the zero value
 const SignalHeadRollback = "head_rollback"
@@ -89,7 +89,7 @@ func (e *Enroller) SweepSuperseded(ctx context.Context,
 ```
 
 - **Response caps.** Each read has its own, computed from the contract's caps, because `ResponseCap` holds one bundle only: about 70 KB for `head`, 11 MB for `history` and 32 KB for `pending-heads`. `History` refuses an answer that names another account. `Signer`'s handling of a non-200 answer moves into the shared helper.
-- **Transport.** `startup.Enrollment` gains `SweepSuperseded`. `startup` passes a `cover` that calls `send.Client.Head` and returns its `Status`, so `enroll` still reaches no transport.
+- **Transport.** `startup.Enrollment` gains `SweepSuperseded`. `startup` passes a `cover` that calls `send.Client.Head` and returns its `Status`, so `enroll` sends nothing itself. Its sweep uses `send` only to recognize `ErrNoAuthority` and `StatusError`.
 
 ```go
 package monitor // internal/authorityclient/monitor; no database/sql
@@ -128,8 +128,8 @@ The relay's live read will need the function that reads and verifies one head. I
 `startup`'s sweep loop calls `Sweep` on each tick as today, then `SweepSuperseded` when it is due. It takes up to 16 bindings with `status = 'pending' AND receipt = 'superseded'`, oldest `updated_at` first. For each binding:
 
 1. Read the cover: one `GET /v1/accounts/{id}/head`, with no transaction open. Any error moves this binding to the back, so one account that always fails cannot hold back the others. A transport error or a 503 also ends the run.
-2. Open the transaction and take the locks in the sweep's order: `users` `FOR SHARE`, the stored row (no lock), the binding `FOR UPDATE`, `public_keys` `FOR SHARE`. Do nothing unless the binding is still `pending` and `superseded` under this request id.
-3. Call `VerifyCovered` with the stored bundle and the cover.
+2. Open the transaction and take the locks in the sweep's order: `users` `FOR SHARE`, the stored row (no lock), the binding `FOR UPDATE`. Do nothing unless the binding is still `pending` and `superseded` under this request id.
+3. Call `VerifyCovered` with the stored bundle and the cover. Only a verified verdict goes on to lock `public_keys` `FOR SHARE` and run the checks of enroll-new decision 15.
 
 | Verdict | Binding | Signal |
 |---|---|---|
@@ -137,6 +137,8 @@ The relay's live read will need the function that reads and verifies one head. I
 | Verified, a check fails | `blocked`, as in enroll-new § 5.3 | the existing signals |
 | Forked | unchanged, `updated_at` moved | `authority_head_rollback` |
 | Inconclusive | unchanged, `updated_at` moved | warn log |
+
+A failed transaction, such as a stored row that does not read as a committed `enroll_new`, changes no status. It logs `enroll_sweep` with the request id and moves the binding to the back. A commit whose result is unknown still raises its signal.
 
 Migration 000260's transition trigger already admits `pending` with receipt `superseded` to `active` with `verified`. The queries for this sweep are their own literals. A receipt parameter in the existing sweep's query could stop its partial index from being used.
 
@@ -181,9 +183,9 @@ A full set is refreshed in 64 passes, about 32 minutes. A head is typically a fe
 
 | Input | Monitor | Superseded sweep |
 |---|---|---|
-| Authority unreachable, or 503 (`not_ready`, `busy`, `not_leader` on every node) | The pass ends. Verified heads stay `Member`; 2 minutes later every other account reads `Unknown` | The run ends |
+| Authority unreachable, `not_leader` on every node, or any 503 (such as `not_ready`, `busy` or `store`) | The pass ends. Verified heads stay `Member`; 2 minutes later every other account reads `Unknown` | The binding moves to the back, then the run ends |
 | Any other error for one account | That account is tried last next time; the pass goes on | The binding moves to the back; the run goes on |
-| Malformed answer, bad signature, wrong realm or account, or a field that does not match the chain | The head is not taken, the old one stays, `authority_head_refused` | Inconclusive |
+| Malformed answer, bad signature, wrong realm or account, or a field that does not match the chain | The head is not taken, the old one stays, `authority_head_refused` | Inconclusive. An answer that is not a readable `head`, or is over its cap, is handled as "any other error" above |
 | `delegation_unknown`, `status_superseded` (a renewal in progress), `status_future`, `status_expired`, `chain_behind` (the head moved between two reads) | Retried on a later pass, no event | Inconclusive |
 | `fork` against a retained head or the stored result | The head stays, `authority_head_rollback` | Forked |
 | `fork` with no retained head | As a bad signature | Not applicable |
@@ -196,16 +198,17 @@ A full set is refreshed in 64 passes, about 32 minutes. A head is typically a fe
 | Reason code | Event | Evidence |
 |---|---|---|
 | `authority_head_rollback` | `security_control` / `denied` / `critical` | The request id of the retained or stored result |
-| `authority_head_refused` | `security_control` / `denied` / `high` | None |
+| `authority_head_refused` (part B) | `security_control` / `denied` / `high` | None |
 
-The rollback event is raised once per request id in the process, within the existing limit of 8 request ids a second. `startup`'s hooks keep at most 1 024 such ids for both callers, and clear them when full. The refusal event shares its log line's window of one a minute.
+The rollback event is raised once per request id in the process, within the existing limit of 8 request ids a second. An event past that limit carries no request id and does not count, so a later sweep raises it again. `startup`'s hooks keep at most 1 024 such ids for both callers, and clear them when full. The refusal event shares its log line's window of one a minute.
 
 Log classes, each windowed to one line a minute unless it carries a request id:
 
-- `enroll_cover`, `authority_monitor_read` (error): a failed read, by kind, or by status and code.
-- `authority_monitor_refused` (error), `authority_monitor_retry` (warn): the contract's reason.
-- `authority_monitor_incomplete` (warn): which bound was reached.
-- `enroll_cover_inconclusive` (warn), `authority_head_rollback` (error): the request id.
+- `enroll_cover`, and in part B `authority_monitor_read` (error): a failed read, by kind, or by status and code.
+- `authority_monitor_refused` (error), `authority_monitor_retry` (warn), part B: the contract's reason.
+- `authority_monitor_incomplete` (warn), part B: which bound was reached.
+- `enroll_sweep`, `enroll_sweep_touch` (error), both existing: a failed transaction or batch read, and a binding that could not be moved back.
+- `enroll_cover_inconclusive` (warn): the request id and the verification reason. `authority_head_rollback` (error): the request id.
 
 No line or event carries an account id, a key, a digest or a number of accounts.
 
@@ -219,8 +222,8 @@ No line or event carries an account id, a key, a digest or a number of accounts.
 Fixtures come from `authoritytest` (`NewRealm`, `NewSignerServer`, the `Account` builders) with real P-384 points. Database tests run with `-p 1`. Each refusal has a control that passes, and each guard is proven by a mutation.
 
 - **Reads.** The leader walk; each response cap; a wrong account in `history`; a non-canonical id sends no request; a 503 becomes a `StatusError`.
-- **`VerifyCovered`.** A result under N with a status under N+1 is verified, and `VerifyPublished` on the same bundle is superseded. Forked: a status at sequence 0, and one with another entry at sequence 1. Inconclusive: sequence 2, held, expired, a bad signature, another account, no trust.
-- **Superseded sweep.** One test per row of § 5.1. An expired or forged cover never writes `blocked`. A moved key version and a moved credential epoch still block. A concurrent account reset wins. A `cover` that queries through a pool of one connection does not hang, which proves that no transaction is open during the read. The 5-minute gate, with a set clock.
+- **`VerifyCovered`.** A result under N with a status under N+1 is verified, and `VerifyPublished` on the same bundle is superseded. Forked: a status at sequence 0, and one with another entry at sequence 1. Inconclusive: sequence 2, held, expired, from the future, under a superseded or unread delegation, a bad signature, a tampered result, another account or realm, no status, no trust.
+- **Superseded sweep.** One test per row of § 5.1. An expired or forged cover never writes `blocked`. A moved key version and a moved credential epoch still block. A concurrent account reset wins. A `cover` that queries through a pool of one connection does not hang, which proves that no transaction is open during the read. The 5-minute gate, with a set clock. Sixteen covers that always fail do not hold back the 17th binding, and an outage ends the run and moves its binding back.
 - **End to end.** Enroll, renew before the receipt verifies, then tick: the binding ends `active`.
 - **Set.** A listed account is `Unverified`, then `Member`. An unlisted account stays until a verified status shows that it left. Activation, cancellation and a dispute. A list that failed half way never gives `Outside`. A renewal between two passes extends the retained head. A halt keeps the set and sends no read.
 - **`Lookup`.** One test per row of § 5.3, each side of the 2-minute and activation limits, `Unknown` before the first pass, and `Lookup` during `Pass` under the race detector.
@@ -238,7 +241,7 @@ Fixtures come from `authoritytest` (`NewRealm`, `NewSignerServer`, the `Account`
 
 - `CHANGELOG.md`, `[Prerelease]`: a key enrollment that a delegation renewal overtook now completes on its own.
 - `docs/self-hosting/authority-key-succession.md`, "What a renewal does to a pending key enrollment": replace the statement that nothing clears it. The control plane now clears it, usually within 5 minutes once it can read the authority. State what `authority_head_rollback` means and that the operator should check for a restored authority database.
-- `services/control-plane/README.md`: the `authorityclient` entry names the reads, the superseded sweep and `monitor`.
+- `services/control-plane/README.md`: the `authorityclient` entry names the head read and the superseded sweep, and `monitor` with part B.
 - `.claude/rules/domains/backend.md`: the sweep reads the authority before it opens its transaction (decision 10), and the lock order is unchanged.
 - `2026-12-22-authority-enroll-new-design.md`: a pointer to this spec from residual 1 and decision 20.
 

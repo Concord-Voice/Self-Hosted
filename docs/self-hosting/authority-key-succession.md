@@ -149,7 +149,7 @@ A key enrollment that is in progress during a renewal can stay `pending` for a f
 
 The control plane clears such an enrollment by itself, usually within 5 minutes once it can read the authority. It asks the authority for the account's current status and marks the key active only when that status, signed under the new delegation, names the same enrollment. Until then the account's key replacement stays refused, and an account reset still works.
 
-If the authority's status names no enrollment for the account, or a different one, the control plane leaves the key `pending`, logs `authority_head_rollback` and raises a critical security event with that reason code. Its evidence is the enrollment's request id. The event means that the authority signed the enrollment earlier and no longer holds it. Check whether the authority's database was restored from a backup that is older than the enrollment.
+If the authority's status names no enrollment for the account, or a different one, the control plane leaves the key `pending`, logs `authority_head_rollback` and raises a critical security event with that reason code. Its evidence is the enrollment's request id. The event is raised once per enrollment while the control plane runs, and the log line repeats. The event means that the authority signed the enrollment earlier and no longer holds it. Check whether the authority's database was restored from a backup that is older than the enrollment.
 
 ## Renew after a succession
 

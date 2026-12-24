@@ -87,7 +87,7 @@ const (
 	kindOther       = "other"
 )
 
-// ReadFinal is the enrollment sweep's read of one stored row: its request
+// ReadFinal is the enrollment sweeps' read of one stored row: its request
 // bytes, its state ("pending" while it is pending) and the authority's
 // answer, read in tx with no lock. It is an alias so that a type outside
 // this package satisfies Enrollment without importing it.
@@ -381,8 +381,8 @@ func (h *hooks) securityEvent(k outbox.Key, s outbox.State) {
 
 // emitWithRef reports an event whose evidence is requestID. The first
 // refusalRefsPerSecond such events of a second carry it; later ones carry no
-// evidence. It carries no account id.
-func (h *hooks) emitWithRef(sev securityevent.Severity, outcome securityevent.Outcome, reason securityevent.ReasonCode, requestID string) {
+// evidence, and it reports whether this one did. It carries no account id.
+func (h *hooks) emitWithRef(sev securityevent.Severity, outcome securityevent.Outcome, reason securityevent.ReasonCode, requestID string) bool {
 	second := h.now().Truncate(time.Second)
 	h.mu.Lock()
 	if !second.Equal(h.refSecond) {
@@ -400,9 +400,10 @@ func (h *hooks) emitWithRef(sev securityevent.Severity, outcome securityevent.Ou
 		ReasonCode:  reason,
 		EvidenceRef: requestID,
 	})
+	return requestID != ""
 }
 
-// failure logs a failed claim, record or send by class, at most once per
+// failure logs a failed claim, record, send, sweep batch read or head read by class, at most once per
 // window per class. A line carries the failures it suppressed since the last
 // one and when that count began, and then either the retry class (a send),
 // the SQLSTATE, the status and code (a head read), or the kind of failure;
@@ -502,8 +503,9 @@ func (h *hooks) receiptSignal(k outbox.Key, signal string) {
 	h.enrollSignal("account authority enrollment receipt signal", classReceiptSignal, k.RequestID.String(), signal)
 }
 
-// sweepSignal reports a signal the sweep raised once its transaction
-// committed: one line and one event.
+// sweepSignal reports a signal the sweep raised, as receiptSignal does: one
+// line and one event, also when the commit result is unknown. headRollback
+// raises its event once per request id.
 func (h *hooks) sweepSignal(requestID, signal string) {
 	h.enrollSignal("account authority enrollment sweep signal", classSweepSignal, requestID, signal)
 }
@@ -535,7 +537,8 @@ func (h *hooks) enrollSignal(msg, class, requestID, signal string) {
 
 // headRollback reports that the authority no longer holds the entry requestID
 // names: one line each time it is seen, and one event per request id until
-// maxRollbacks ids are held.
+// maxRollbacks ids are held. An event past the second's budget of request ids
+// does not count, so the next sweep raises it again.
 func (h *hooks) headRollback(requestID string) {
 	h.log.Error("account authority head rolled back", "failure_class", classHeadRollback, "request_id", requestID)
 	h.mu.Lock()
@@ -547,8 +550,10 @@ func (h *hooks) headRollback(requestID string) {
 		h.rollbacks[requestID] = true
 	}
 	h.mu.Unlock()
-	if !raised {
-		h.emitWithRef(securityevent.SeverityCritical, securityevent.OutcomeDenied, securityevent.ReasonAuthorityHeadRollback, requestID)
+	if !raised && !h.emitWithRef(securityevent.SeverityCritical, securityevent.OutcomeDenied, securityevent.ReasonAuthorityHeadRollback, requestID) {
+		h.mu.Lock()
+		delete(h.rollbacks, requestID)
+		h.mu.Unlock()
 	}
 }
 

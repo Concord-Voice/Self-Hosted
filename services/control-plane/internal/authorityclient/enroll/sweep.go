@@ -10,7 +10,8 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
 )
 
-// sweepBatch is how many bindings one sweep re-verifies (spec § 5.4).
+// sweepBatch is how many bindings one run of either sweep takes (spec § 5.4,
+// monitor spec § 5.1).
 const sweepBatch = 16
 
 // classSweep is the log class of a sweep step that failed, and
@@ -50,9 +51,11 @@ type applyFunc func(ctx context.Context, tx *sql.Tx, body []byte, state string, 
 // at 3 s, locks the users row FOR SHARE, reads the stored body and answer
 // through read, which takes no lock, and runs the receipt's Apply when the
 // answer is final. read reports a row still pending as the state
-// "pending". A signal is passed to onSignal once its transaction committed.
+// "pending". A signal is passed to onSignal unless its transaction
+// certainly rolled back.
 // A failed row is logged by class, moved to the back of the batch on the
-// pool and left for a later sweep; only a failed batch read is returned.
+// pool and left for a later sweep; only a failed batch read or
+// ctx's end is returned.
 func (e *Enroller) Sweep(ctx context.Context,
 	read func(ctx context.Context, tx *sql.Tx, accountID, requestID string) (body []byte, state string, outcome []byte, err error),
 	onSignal func(requestID, signal string)) error {
@@ -116,19 +119,21 @@ func authorityDown(err error) bool {
 }
 
 // sweepRow runs one due row d through sweepOne and passes its signal on. A
-// failed row is logged and moved back; only ctx's end is returned.
+// failed row is logged and moved back; only ctx's end is returned. The signal
+// goes first: once its commit landed, no later sweep raises it again.
 func (e *Enroller) sweepRow(ctx context.Context,
 	read func(ctx context.Context, tx *sql.Tx, accountID, requestID string) ([]byte, string, []byte, error),
 	apply applyFunc, onSignal func(requestID, signal string), touchSQL string, d [2]string) error {
 	signal, err := e.sweepOne(ctx, read, apply, d[0], d[1])
+	if signal != "" {
+		onSignal(d[1], signal)
+	}
 	switch {
 	case ctx.Err() != nil:
 		return ctx.Err()
 	case err != nil:
 		e.log.Error("account authority enrollment sweep failed", "request_id", d[1], "class", classSweep)
 		e.touch(ctx, touchSQL, d)
-	case signal != "":
-		onSignal(d[1], signal)
 	}
 	return nil
 }
@@ -167,7 +172,8 @@ func (e *Enroller) sweepDue(ctx context.Context, dueSQL string) (due [][2]string
 }
 
 // sweepOne runs apply on one binding in its own transaction and returns the
-// signal it raised, or "".
+// signal it raised, or "". A commit whose result is unknown returns the signal
+// with its error: a repeated event is better than a lost one.
 func (e *Enroller) sweepOne(ctx context.Context,
 	read func(ctx context.Context, tx *sql.Tx, accountID, requestID string) ([]byte, string, []byte, error),
 	apply applyFunc, account, request string) (signal string, err error) {
@@ -201,7 +207,10 @@ func (e *Enroller) sweepOne(ctx context.Context,
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
-		return "", fmt.Errorf("enroll: commit the sweep: %w", err)
+		if errors.Is(err, sql.ErrTxDone) || ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			signal = "" // certainly rolled back, as the outbox worker's rolledBack
+		}
+		return signal, fmt.Errorf("enroll: commit the sweep: %w", err)
 	}
 	return signal, nil
 }

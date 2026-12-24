@@ -195,8 +195,13 @@ func (e *Enroller) applyCovered(ctx context.Context, tx *sql.Tx, body []byte, st
 		return "", err
 	}
 	b, ours, err := lockBinding(ctx, tx, s, receiptSuperseded)
-	if err != nil || !ours {
+	if err != nil {
 		return "", err
+	}
+	if !ours {
+		e.log.Info("account authority enrollment sweep found its binding no longer superseded under it",
+			"request_id", s.request.String(), "class", classReceiptStale)
+		return "", nil
 	}
 	if state != stateCommitted {
 		return "", errors.New("enroll: a superseded receipt whose stored answer is not committed")
@@ -206,14 +211,15 @@ func (e *Enroller) applyCovered(ctx context.Context, tx *sql.Tx, body []byte, st
 		return "", fmt.Errorf("enroll: read the stored answer: %w", err)
 	}
 	signal := ""
-	switch e.live.VerifyCovered(bundleOf(s.sub, c), s.in.RealmID, s.in.AccountID, status) {
+	verdict, reason := e.live.VerifyCovered(bundleOf(s.sub, c), s.in.RealmID, s.in.AccountID, status)
+	switch verdict {
 	case authorityclient.VerdictVerified:
 		return e.activateTx(ctx, tx, s, b, c)
 	case authorityclient.VerdictForked:
 		signal = authorityclient.SignalHeadRollback
 	default:
 		e.log.Warn("account authority status does not cover the superseded enrollment",
-			"request_id", s.request.String(), "class", classCoverInconclusive)
+			"request_id", s.request.String(), "class", classCoverInconclusive, "reason", string(reason))
 	}
 	return signal, writeOne(ctx, tx, receiptMarkSQL, b.user, b.requestID, receiptSuperseded)
 }
