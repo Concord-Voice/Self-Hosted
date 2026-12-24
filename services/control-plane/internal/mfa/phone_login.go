@@ -165,11 +165,7 @@ func (h *Handler) completeVerifiedPhoneLogin(ctx context.Context, c *gin.Context
 		return
 	}
 	h.delBestEffort(ctx, "Failed to clear MFA verification attempt counter", claims.UserID, fmt.Sprintf(redisKeyMFAVerifyAttempts, claims.UserID))
-	if h.loginCompleter == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationUnavailable})
-		return
-	}
-	completer, ok := h.loginCompleter.(ProofLoginCompleter)
+	completer, ok := h.loginCompleter.(ProofLoginCompleter) // false for a nil completer
 	if !ok {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationUnavailable})
 		return
