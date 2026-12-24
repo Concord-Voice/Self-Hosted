@@ -39,6 +39,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Account authority:** the control plane reads the authority's list of accounts whose key change is pending or disputed, and verifies each account's head. A new security event, `authority_head_refused`, reports a head that does not verify. It is raised at most once a minute, and it holds no account id.
 - **Account authority:** `POST /api/v1/authority/relay` accepts a cancel of a pending root key change from a client that may be signed out, and forwards it to the authority when the account's current root signed it. The route has no session and answers every body the same way, so it does not show which accounts have a pending change. Without the account authority client it answers `404`. No key change can be pending yet, so the route forwards nothing in this release.
 - **Updates:** Added gated SaaS Pilot update ticket issuance (`POST /api/v1/updates/pilot/ticket`) and single-use presigned asset delivery (`GET /api/v1/updates/pilot/{filename}`) backed by a dedicated private R2 bucket (fails closed on self-hosted and free accounts).
+- **Servers:** Added custom server emojis (PNG, JPEG, WebP, and animated GIF across all tiers, up to 100/250/350/500 on Groundspeed/Mach 1/Mach 2/Mach 3 and uncapped on self-hosted) with downgrade disable-excess enforcement, step-up MFA on emoji mutations, and `custom:<uuid>` message reactions across channels and DMs.
 
 ### Changed
 
