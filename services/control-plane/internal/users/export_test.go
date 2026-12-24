@@ -2,6 +2,8 @@ package users
 
 import (
 	"context"
+	"database/sql"
+	"testing"
 
 	"github.com/google/uuid"
 
@@ -39,6 +41,14 @@ func ReclaimErasedMediaForTest(
 	ctx context.Context, s *AccountService, tier1, tier2 []media.BlobRef,
 ) {
 	s.reclaimErasedMedia(ctx, "", false, erasedMedia{tier1: tier1, tier2: tier2})
+}
+
+// SkipBindingPreCheckForTest replaces ReplaceMyKeys' pool pre-check with a
+// no-op until the test ends, so only the transaction's check can refuse.
+func SkipBindingPreCheckForTest(t testing.TB) {
+	saved := preCheckBinding
+	preCheckBinding = func(context.Context, *sql.DB, string) error { return nil }
+	t.Cleanup(func() { preCheckBinding = saved })
 }
 
 // MaxInlineResendLen exposes the inline re-send length bound to the boundary test.

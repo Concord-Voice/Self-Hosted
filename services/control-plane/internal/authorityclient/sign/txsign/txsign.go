@@ -10,12 +10,16 @@
 // recovery-key signature, which only the recovery relay may forward); that
 // the operation is enabled here; the credential-epoch guard;
 // the outbox, where a stored request with the same intent is returned as it
-// is and one with another intent is refused; then the operation's own
-// preconditions. Only then does it sign and store.
+// is and one with another intent is refused (ErrRequestConflict); then the
+// operation's own preconditions. Only then does it sign and store.
 //
-// No operation is enabled yet: each later step adds its operation to the
-// preconditions table together with its checks, so every request is
-// refused with ErrOpNotEnabled until then.
+// A precondition may narrow req.Evidence and write its op's own state. It
+// writes in the caller's transaction, so a signature or an insert that fails
+// after it rolls that state back with the rest.
+//
+// enroll_new is enabled (enroll_new.go). Each later step adds its operation
+// to the preconditions table together with its checks; every other request
+// is refused with ErrOpNotEnabled.
 package txsign
 
 import (
@@ -62,6 +66,13 @@ var (
 	ErrOpNotEnabled = errors.New("txsign: the operation is not enabled")
 	// ErrTooLarge is a signed request over its route's cap.
 	ErrTooLarge = errors.New("txsign: the signed request is over its route's cap")
+	// ErrRequestConflict is a request id already stored for another intent.
+	// It wraps outbox.ErrDigestMismatch.
+	ErrRequestConflict = errors.New("txsign: the request id is stored for another intent")
+	// ErrCAK is a CAK that cannot be read at the key step, for any reason
+	// but a closed signing fence, which wraps authorityclient.ErrSigningFenced
+	// instead.
+	ErrCAK = errors.New("txsign: the CAK cannot be read")
 )
 
 // Request is one authenticated request, before signing.
@@ -81,6 +92,10 @@ type Request struct {
 	// Evidence is the cp-evidence the operation's preconditions admit. Its
 	// request id and salt are always set by TxSign.
 	Evidence ac.CPEvidence
+	// ChallengeResponse is enroll_new's proof of possession of the EK: the
+	// ChallengeLen bytes the client decrypted from its challenge. Only the
+	// enroll_new precondition reads it, and it is never signed or stored.
+	ChallengeResponse []byte
 	// Exactly one of Submit and DeviceSubmit is set, with an intent (or a
 	// device intent) and no cp_authz, cp_authz_sig or cp_evidence.
 	Submit       *ac.Submit
@@ -88,12 +103,14 @@ type Request struct {
 }
 
 // precondition is one operation's own checks, run inside the transaction
-// after the credential-epoch guard. It may narrow req.Evidence.
+// after the credential-epoch guard and the outbox claim. It may narrow
+// req.Evidence and write its op's own state in tx.
 type precondition func(ctx context.Context, tx *sql.Tx, req *Request) error
 
-// preconditions is the table of enabled operations. It is empty: no
-// operation is enabled yet.
-var preconditions = map[string]precondition{}
+// preconditions is the table of enabled operations.
+var preconditions = map[string]precondition{
+	ac.OpEnrollNew: enrollNew,
+}
 
 // keyFor is the CAK of cfg; tests replace it.
 var keyFor = func(cfg *authorityclient.Config) (authz.Signer, error) {
@@ -202,7 +219,7 @@ func TxSign(ctx context.Context, tx *sql.Tx, req Request) (outbox.Row, error) {
 		return outbox.Row{}, fmt.Errorf("txsign: %w", err)
 	}
 	if err := outbox.CheckExisting(stored, p.digest); err != nil {
-		return outbox.Row{}, fmt.Errorf("txsign: %w", err)
+		return outbox.Row{}, fmt.Errorf("%w: %w", ErrRequestConflict, err)
 	}
 	if stored != nil {
 		return *stored, nil
@@ -242,9 +259,9 @@ func outboxKey(p parsed) (outbox.Key, error) {
 
 // signBody signs the authorization with the CAK cfg names and returns the
 // body with it filled in. A CAK that cannot be read, or a CAK on disk other
-// than that one, asks the poll to run at once and read the CAK again. A fence
-// that closed since Signing wraps authorityclient.ErrSigningFenced and asks
-// nothing: the poll already knows.
+// than that one, asks the poll to run at once and read the CAK again; the
+// error wraps ErrCAK. A fence that closed since Signing wraps
+// authorityclient.ErrSigningFenced and asks nothing: the poll already knows.
 func signBody(req *Request, cfg *authorityclient.Config, p parsed) ([]byte, error) {
 	// Checked again here, after the op's precondition: a precondition may
 	// narrow the evidence but must never make it operator-assisted.
@@ -253,10 +270,13 @@ func signBody(req *Request, cfg *authorityclient.Config, p parsed) ([]byte, erro
 	}
 	k, err := keyFor(cfg)
 	if err != nil {
-		if !errors.Is(err, authorityclient.ErrSigningFenced) && !errors.Is(err, cak.ErrNotIssued) {
+		if errors.Is(err, authorityclient.ErrSigningFenced) {
+			return nil, fmt.Errorf("txsign: %w", err)
+		}
+		if !errors.Is(err, cak.ErrNotIssued) {
 			req.Live.Nudge()
 		}
-		return nil, fmt.Errorf("txsign: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrCAK, err)
 	}
 	s, err := authz.Sign(k, authz.Input{
 		RealmID: p.realm, AccountID: p.account, RequestID: p.requestID,

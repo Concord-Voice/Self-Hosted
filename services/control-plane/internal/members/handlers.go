@@ -209,6 +209,9 @@ type MemberPublicKey struct {
 	UserID     string `json:"user_id"`
 	PublicKey  string `json:"public_key"`
 	KeyVersion int    `json:"key_version"`
+	// KeyStatus is the key's authority binding status (keystatus.Status). It
+	// is additive: no member is dropped or filtered on it.
+	KeyStatus string `json:"key_status"`
 }
 
 // ListMembers returns all members of a server
@@ -264,6 +267,20 @@ func (h *Handler) ListMembers(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"members": members})
 }
 
+// memberPublicKeysSQL reads each member's current key and its binding status.
+// The binding is joined without a lock and never filters a member out (spec
+// decision 4). The status column is keystatus.Select written out, so the
+// query is one literal; a unit test pins the two together.
+const memberPublicKeysSQL = `SELECT sm.user_id, pk.public_key, pk.key_version, COALESCE(b.status, 'unenrolled')
+	 FROM server_members sm
+	 LEFT JOIN LATERAL (
+		SELECT public_key, key_version FROM public_keys
+		WHERE user_id = sm.user_id ORDER BY key_version DESC LIMIT 1
+	 ) pk ON TRUE
+	 LEFT JOIN account_key_bindings b ON b.user_id = sm.user_id
+	 WHERE sm.server_id = $1
+	 ORDER BY sm.joined_at ASC`
+
 // ListMemberPublicKeys returns current E2EE public keys for the server's members.
 func (h *Handler) ListMemberPublicKeys(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -292,17 +309,7 @@ func (h *Handler) ListMemberPublicKeys(c *gin.Context) {
 		return
 	}
 
-	rows, err := h.db.Query(
-		`SELECT sm.user_id, pk.public_key, pk.key_version
-		 FROM server_members sm
-		 LEFT JOIN LATERAL (
-			SELECT public_key, key_version FROM public_keys
-			WHERE user_id = sm.user_id ORDER BY key_version DESC LIMIT 1
-		 ) pk ON TRUE
-		 WHERE sm.server_id = $1
-		 ORDER BY sm.joined_at ASC`,
-		serverID,
-	)
+	rows, err := h.db.Query(memberPublicKeysSQL, serverID)
 	if err != nil {
 		h.log.Error("Failed to query member public keys", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchMembers})
@@ -319,7 +326,7 @@ func (h *Handler) ListMemberPublicKeys(c *gin.Context) {
 		var key MemberPublicKey
 		var publicKey []byte
 		var keyVersion sql.NullInt64
-		if err := rows.Scan(&key.UserID, &publicKey, &keyVersion); err != nil {
+		if err := rows.Scan(&key.UserID, &publicKey, &keyVersion, &key.KeyStatus); err != nil {
 			h.log.Error("Failed to scan member public key", "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchMembers})
 			return

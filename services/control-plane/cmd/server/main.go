@@ -336,6 +336,9 @@ func runControlPlane() (runErr error) {
 	retentionWorker := presencehistory.NewRetentionWorker(db, log)
 	var deferredAdminMetricsReader *deferredAdminOpsMetricsReader
 	var adminMetricsRouterReader opsmetrics.Reader
+	// The enrollment routes are built before the authority client starts;
+	// startup.Start binds the enroller below, before the listener starts.
+	authorityEnroller := &deferredAuthorityEnroller{}
 	if cfg.AdminConsoleEnabled && cfg.OpsMetrics.Enabled {
 		deferredAdminMetricsReader = &deferredAdminOpsMetricsReader{}
 		adminMetricsRouterReader = deferredAdminMetricsReader
@@ -395,6 +398,8 @@ func runControlPlane() (runErr error) {
 					RedisTLSConfig:       redisTLSConfig,
 					WSEventAdmitter:      wsEventAdmitter,
 					EntitlementWatermark: entitlementWatermark,
+					AuthorityConfigured:  authorityConfig != nil,
+					AuthorityEnroller:    authorityEnroller,
 					OnVoiceSubscriber: func(sub *voice.NATSSubscriber) {
 						voiceSub = sub
 					},
@@ -429,7 +434,9 @@ func runControlPlane() (runErr error) {
 	natsClient := runtime.natsClient
 	waitVoiceCommandTransport := startVoiceCommandTransportWorker(cleanupCtx, db, cfg.NATSUrl, log)
 	waitVoiceCommandOutbox := startVoiceCommandOutboxWorker(cleanupCtx, db, cfg.NATSUrl, log)
-	waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger)
+	// The factory binds the key enroller for the enrollment routes. With the
+	// client unset Start never calls it, and the routes keep answering 404.
+	waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger, bindAuthorityEnroller(authorityEnroller, db))
 	if err != nil {
 		cleanupCancel()
 		waitVoiceCommandOutbox()

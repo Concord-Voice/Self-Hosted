@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,11 +100,22 @@ func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
 
 func TestStartWithoutConfigStartsNothing(t *testing.T) {
 	// A nil configuration needs none of the other inputs: nothing is built.
-	wait, err := Start(t.Context(), nil, nil, nil, nil)
+	wait, err := Start(t.Context(), nil, nil, nil, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, wait)
 	wait()
 	wait()
+}
+
+func TestStartUnsetNeverCallsEnrollment(t *testing.T) {
+	called := false
+	wait, err := Start(t.Context(), nil, nil, nil, nil, func(*Running) (Enrollment, error) {
+		called = true
+		return nil, errors.New("not called")
+	})
+	require.NoError(t, err)
+	wait()
+	assert.False(t, called, "an unset client builds no enrollment")
 }
 
 func TestStartRefusesMissingDependencies(t *testing.T) {
@@ -112,10 +124,13 @@ func TestStartRefusesMissingDependencies(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
 	log, _ := newLog()
+	start := func(db *sql.DB, events securityevent.Emitter, log *slog.Logger) func() (func(), error) {
+		return func() (func(), error) { return Start(t.Context(), cfg, db, events, log, nil) }
+	}
 	for name, call := range map[string]func() (func(), error){
-		"database": func() (func(), error) { return Start(t.Context(), cfg, nil, securityevent.Discard, log) },
-		"emitter":  func() (func(), error) { return Start(t.Context(), cfg, db, nil, log) },
-		"logger":   func() (func(), error) { return Start(t.Context(), cfg, db, securityevent.Discard, nil) },
+		"database": start(nil, securityevent.Discard, log),
+		"emitter":  start(db, nil, log),
+		"logger":   start(db, securityevent.Discard, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			// Mutation: drop the dependency check.
@@ -126,10 +141,151 @@ func TestStartRefusesMissingDependencies(t *testing.T) {
 	}
 	t.Run("a configuration that was not loaded builds no client", func(t *testing.T) {
 		// The zero Config holds no URLs or TLS key, so NewClient refuses it.
-		wait, err := Start(t.Context(), cfg, db, securityevent.Discard, log)
+		wait, err := start(db, securityevent.Discard, log)()
 		require.ErrorContains(t, err, "build client: ")
 		assert.Nil(t, wait)
 	})
+}
+
+// fakeEnrollment is an Enrollment whose Sweep counts its calls, reports each
+// start on started and returns when release receives or ctx ends.
+type fakeEnrollment struct {
+	calls   atomic.Int64
+	started chan int64
+	release chan struct{}
+	// returned is set as Sweep returns, after a short pause, so a wait that
+	// does not join the sweep reads it unset.
+	returned atomic.Bool
+}
+
+func newFakeEnrollment() *fakeEnrollment {
+	return &fakeEnrollment{started: make(chan int64, 16), release: make(chan struct{})}
+}
+
+func (f *fakeEnrollment) Prepare(context.Context, *sql.Tx, []byte) (bool, error) { return false, nil }
+func (f *fakeEnrollment) Apply(context.Context, *sql.Tx, []byte, string, []byte) (string, error) {
+	return "", nil
+}
+
+func (f *fakeEnrollment) Sweep(ctx context.Context, _ ReadFinal, _ func(string, string)) error {
+	f.started <- f.calls.Add(1)
+	select {
+	case <-f.release:
+	case <-ctx.Done():
+		time.Sleep(50 * time.Millisecond)
+		f.returned.Store(true)
+	}
+	return nil
+}
+
+func TestStartNilEnrollmentRegistersNoReceipt(t *testing.T) {
+	log, _ := newLog()
+	h := newHooks(securityevent.Discard, log, time.Now)
+	receipts, ticked, sweep := wire(nil, h)
+	assert.Empty(t, receipts.ByOp, "no receipt")
+	assert.Nil(t, receipts.OnSignal)
+	assert.Nil(t, sweep, "no sweep goroutine")
+	require.NotNil(t, ticked)
+	ticked()
+
+	// Control: an enrollment is registered for enroll_new alone.
+	e := newFakeEnrollment()
+	receipts, ticked, sweep = wire(e, h)
+	assert.Equal(t, map[string]outbox.Receipt{ac.OpEnrollNew: e}, receipts.ByOp)
+	assert.NotNil(t, receipts.OnSignal)
+	assert.NotNil(t, ticked)
+	assert.NotNil(t, sweep)
+}
+
+// A tick runs one sweep on the sweep's own goroutine. Ticks while it runs
+// return at once and leave one more sweep due, not ten.
+func TestTickedRunsTheSweep(t *testing.T) {
+	log, _ := newLog()
+	e := newFakeEnrollment()
+	_, ticked, sweep := wire(e, newHooks(securityevent.Discard, log, time.Now))
+	ctx, cancel := context.WithCancel(t.Context())
+	wait := run(ctx, sweep)
+	t.Cleanup(func() { cancel(); wait() })
+
+	// Mutation: run the sweep inside Ticked, and the poll stalls here.
+	tick := func() {
+		t.Helper()
+		done := make(chan struct{})
+		go func() { ticked(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Ticked blocked the poll")
+		}
+	}
+	tick()
+	require.Equal(t, int64(1), <-e.started)
+	for range 10 {
+		tick()
+	}
+	e.release <- struct{}{}
+	require.Equal(t, int64(2), <-e.started, "the ticks during the sweep left one more due")
+	cancel()
+	wait()
+	assert.Equal(t, int64(2), e.calls.Load(), "ten ticks ran at most one more sweep")
+}
+
+// startUnreachable starts the real client against a database that cannot be
+// reached and an authority that does not resolve, logging to log, with
+// enrollment.
+func startUnreachable(t *testing.T, log *slog.Logger, enrollment func(*Running) (Enrollment, error)) (*Running, func(), context.CancelFunc) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("credentials are read only on Linux (credfile)")
+	}
+	env := realmEnv(t, newRealm(t), "https://authority.invalid")
+	cfg, err := authorityclient.LoadConfig(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
+	require.NoError(t, err)
+	db, err := sql.Open("postgres", "host=/nonexistent-concord-test-socket dbname=x sslmode=disable")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	ctx, cancel := context.WithCancel(t.Context())
+	running, wait, err := launch(ctx, cfg, db, securityevent.Discard, log, enrollment)
+	require.NoError(t, err)
+	t.Cleanup(func() { cancel(); wait() })
+	return running, wait, cancel
+}
+
+// The enrollment is built, and its receipt registered, before the worker
+// claims a row: a worker that ran first would claim, fail and log its claim
+// failure while the factory waits.
+func TestStartWiresTheReceiptBeforeTheWorker(t *testing.T) {
+	log, sink := newLog()
+	e := newFakeEnrollment()
+	claimedDuring := true
+	var withRunning *Running
+	running, _, _ := startUnreachable(t, log, func(r *Running) (Enrollment, error) {
+		withRunning = r
+		assert.Nil(t, r.w, "the worker is not built yet")
+		// Mutation: start the worker before calling the factory.
+		claimedDuring = assert.Never(t, func() bool { return strings.Contains(sink.text(), classClaim) },
+			time.Second, 10*time.Millisecond, "the worker claimed before the factory returned") == false
+		return e, nil
+	})
+	assert.Same(t, running, withRunning, "the factory gets the Running Start returns")
+	assert.False(t, claimedDuring)
+	require.Eventually(t, func() bool { return strings.Contains(sink.text(), classClaim) }, 10*time.Second, 10*time.Millisecond,
+		"control: the worker runs once the factory returned")
+}
+
+func TestStartWaitJoinsTheSweep(t *testing.T) {
+	log, _ := newLog()
+	e := newFakeEnrollment()
+	_, wait, cancel := startUnreachable(t, log, func(*Running) (Enrollment, error) { return e, nil })
+	select {
+	case <-e.started: // the poll's first tick ran the sweep
+	case <-time.After(20 * time.Second):
+		t.Fatal("the first poll ran no sweep")
+	}
+	cancel()
+	wait()
+	// Mutation: leave the sweep out of the functions launch runs.
+	assert.True(t, e.returned.Load(), "wait returned only after the sweep did")
 }
 
 func TestSecurityEventDropsTheRequestIDPastTheBudgetOfASecond(t *testing.T) {
@@ -161,6 +317,119 @@ func TestSecurityEventDropsTheRequestIDPastTheBudgetOfASecond(t *testing.T) {
 	}
 	assert.Equal(t, next.RequestID.String(), got[len(keys)].EvidenceRef)
 	assert.Equal(t, securityevent.ReasonAuthorityRequestConflict, got[len(keys)].ReasonCode)
+}
+
+// TestReceiptSignalsMapToCodes calls each enrollment signal once, from the
+// receipt and from the sweep, and checks the whole line and the one event.
+// The request id is the evidence; the account id is in neither.
+func TestReceiptSignalsMapToCodes(t *testing.T) {
+	key := outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}
+	requestID := key.RequestID.String()
+	for _, tc := range []struct {
+		name   string
+		call   func(*hooks)
+		msg    string
+		class  string
+		signal string
+		sev    securityevent.Severity
+		reason securityevent.ReasonCode
+	}{
+		{"receipt refused", func(h *hooks) { h.receiptSignal(key, authorityclient.SignalReceiptRefused) },
+			"account authority enrollment receipt signal", classReceiptSignal, "receipt_refused",
+			securityevent.SeverityCritical, securityevent.ReasonAuthorityEnrollReceiptRefused},
+		{"receipt blocked", func(h *hooks) { h.receiptSignal(key, authorityclient.SignalBindingBlocked) },
+			"account authority enrollment receipt signal", classReceiptSignal, "binding_blocked",
+			securityevent.SeverityMedium, securityevent.ReasonAuthorityKeyBindingBlocked},
+		{"sweep refused", func(h *hooks) { h.sweepSignal(requestID, authorityclient.SignalReceiptRefused) },
+			"account authority enrollment sweep signal", classSweepSignal, "receipt_refused",
+			securityevent.SeverityCritical, securityevent.ReasonAuthorityEnrollReceiptRefused},
+		{"sweep blocked", func(h *hooks) { h.sweepSignal(requestID, authorityclient.SignalBindingBlocked) },
+			"account authority enrollment sweep signal", classSweepSignal, "binding_blocked",
+			securityevent.SeverityMedium, securityevent.ReasonAuthorityKeyBindingBlocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := &recorder{}
+			log, sink := newLog()
+			// Mutation: emit the refused code at SeverityHigh, or without the
+			// request id.
+			tc.call(newHooks(events, log, time.Now))
+			assert.Equal(t, []securityevent.Event{{
+				EventType: securityevent.EventSecurityControl, Outcome: securityevent.OutcomeDenied,
+				Severity: tc.sev, ReasonCode: tc.reason, EvidenceRef: requestID,
+			}}, events.all())
+			lines := sink.lines(t)
+			require.Len(t, lines, 1)
+			assert.Equal(t, map[string]any{"level": "WARN", "msg": tc.msg, "failure_class": tc.class,
+				"signal": tc.signal, "request_id": requestID}, lineFields(lines[0]))
+			assert.NotContains(t, sink.text(), key.AccountID.String())
+		})
+	}
+}
+
+// TestReceiptSignalsShareTheRefLimit reports 8 refusals and then 4 enrollment
+// signals in one second. The signals share the refusals' budget of request
+// ids, so the ninth event and every later one carry none; a new second
+// restores it.
+func TestReceiptSignalsShareTheRefLimit(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	now := t0
+	events := &recorder{}
+	log, _ := newLog()
+	h := newHooks(events, log, func() time.Time { return now })
+	for i := range refusalRefsPerSecond {
+		now = t0.Add(time.Duration(i) * time.Millisecond)
+		h.securityEvent(outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}, outbox.StateRejected)
+	}
+	h.receiptSignal(outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}, authorityclient.SignalReceiptRefused)
+	h.receiptSignal(outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}, authorityclient.SignalBindingBlocked)
+	h.sweepSignal(uuid.NewString(), authorityclient.SignalReceiptRefused)
+	h.sweepSignal(uuid.NewString(), authorityclient.SignalBindingBlocked)
+	now = t0.Add(time.Second)
+	next := outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}
+	h.receiptSignal(next, authorityclient.SignalBindingBlocked)
+
+	got := events.all()
+	require.Len(t, got, refusalRefsPerSecond+5, "every refusal and signal is still reported")
+	for i, e := range got[:refusalRefsPerSecond] {
+		assert.NotEmpty(t, e.EvidenceRef, "refusal %d of its second", i+1)
+	}
+	for i, e := range got[refusalRefsPerSecond : refusalRefsPerSecond+4] {
+		// Mutation: count the signals apart from the refusals.
+		assert.Empty(t, e.EvidenceRef, "event %d of its second", refusalRefsPerSecond+i+1)
+		assert.NotEmpty(t, e.ReasonCode)
+	}
+	assert.Equal(t, next.RequestID.String(), got[len(got)-1].EvidenceRef, "a new second restores the request id")
+}
+
+// TestUnknownSignalEmitsNothing: a signal outside the closed set logs its
+// class and emits no event, from the receipt or the sweep.
+func TestUnknownSignalEmitsNothing(t *testing.T) {
+	key := outbox.Key{AccountID: uuid.New(), RequestID: uuid.New()}
+	for _, tc := range []struct {
+		name string
+		call func(h *hooks, signal string)
+	}{
+		{"receipt", func(h *hooks, signal string) { h.receiptSignal(key, signal) }},
+		{"sweep", func(h *hooks, signal string) { h.sweepSignal(key.RequestID.String(), signal) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := &recorder{}
+			log, sink := newLog()
+			h := newHooks(events, log, time.Now)
+			// Mutation: map an unknown signal to the blocked code.
+			tc.call(h, "binding_unknown")
+			assert.Empty(t, events.all())
+			lines := sink.lines(t)
+			require.Len(t, lines, 1)
+			assert.Equal(t, "ERROR", lines[0]["level"])
+			assert.Equal(t, "authority_enroll_unknown_signal", lines[0]["failure_class"])
+			assert.Equal(t, key.RequestID.String(), lines[0]["request_id"])
+			assert.NotContains(t, sink.text(), key.AccountID.String())
+
+			tc.call(h, authorityclient.SignalBindingBlocked)
+			assert.Len(t, events.all(), 1, "control: a known signal emits")
+		})
+	}
 }
 
 // TestARefusalBurstLeavesTheWritersBudgetToOtherEvents drives the hook into
@@ -419,7 +688,7 @@ func TestStartRunsTheWorkerUntilTheContextEnds(t *testing.T) {
 	log, sink := newLog()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	wait, err := Start(ctx, cfg, db, securityevent.Discard, log)
+	wait, err := Start(ctx, cfg, db, securityevent.Discard, log, nil)
 	require.NoError(t, err)
 
 	// Mutation: never start Run, and no claim failure is logged.

@@ -21695,6 +21695,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: >-
+            The key is enrolled with the account authority (`code` is `authority_key_bound`). The
+            account's key binding is `pending`, `active` or `blocked`, so the key cannot be replaced
+            yet. Nothing is changed, and no MFA attempt is spent when the refusal is certain before
+            the MFA check.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - code
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+                    enum:
+                    - authority_key_bound
         '423':
           description: The account is locked after repeated wrong passwords. A wrong `current_password` here counts toward the same lockout as `/auth/login`.
           content:
@@ -21711,6 +21731,233 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /users/me/keys/enrollment/challenge:
+    post:
+      tags:
+      - Users
+      summary: Get a key enrollment challenge
+      description: >-
+        Issue a challenge that proves the caller holds the E2EE private key before it enrolls
+        the key with the account authority. The server draws a 32-byte nonce and encrypts it to
+        the account's current public key with RSA-OAEP and SHA-256. The OAEP label is
+        `concord-enroll-challenge-v1:` followed by the account id. The client decrypts it and
+        sends the 32 bytes as `challenge_response` in `POST /users/me/keys/enrollment`.
+
+
+        A challenge lasts 5 minutes and can be used once. A new challenge replaces the old one.
+        Only an account that may enroll gets one: the same 403 and 409 codes as the enrollment
+        apply. The account is the session's; the request has no body.
+
+
+        With the account authority client unset, the route answers 404 `authority_not_configured`.
+
+
+        Rate limit: 3 requests per minute.
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: The encrypted challenge
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - alg
+                - ciphertext
+                properties:
+                  alg:
+                    type: string
+                    enum:
+                    - rsa-oaep-4096-sha256
+                    description: >-
+                      How the nonce is encrypted. A later key type may add a value here.
+                  ciphertext:
+                    type: string
+                    format: byte
+                    description: The encrypted nonce, standard base64
+        '401':
+          description: Missing or invalid authentication, a revoked session, or a session older than the account's current credential epoch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            The account may not enroll (`code` is `authority_enroll_not_eligible`). Only an account
+            created while the authority client was configured may enroll, and only with the key it
+            signed up with: an account whose key was replaced or reset since sign-up, or an account
+            registered more than 7 days ago, is not eligible.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '404':
+          description: The account authority client is not configured (`code` is `authority_not_configured`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '409':
+          description: >-
+            The enrollment is already pending (`code` is `authority_enroll_pending`), or the key
+            binding is past `unenrolled` (`code` is `authority_already_enrolled`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '422':
+          description: >-
+            The account has no public key, or its key is not an `rsa-oaep-4096-sha256` key
+            (`code` is `authority_enroll_key_mismatch`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: The challenge could not be issued. Nothing is stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: >-
+            A lock wait passed 3 seconds (`code` is `authority_busy`). Try again later.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+  /users/me/keys/enrollment:
+    post:
+      tags:
+      - Users
+      summary: Enroll the E2EE key with the account authority
+      description: >-
+        Sign and store the session user's `enroll_new` request for the account authority, then
+        wait up to 5 seconds for the authority's answer. The account is the session's; no body
+        field names it, and an intent for another account is refused with 400.
+
+
+        Only an account created while the authority client was configured may enroll. Call
+        `POST /users/me/keys/enrollment/challenge` first and send the decrypted nonce as
+        `challenge_response`. The same intent sent again under the same request id returns the
+        stored request and does not check the challenge again, though `challenge_response` must
+        still be 32 bytes. Another intent under a stored request id is refused with 409
+        `authority_request_conflict`.
+
+
+        The answer is 202 while the authority's answer is still pending, else 200 with the
+        status the receipt wrote. Read the status later from `GET /users/{user_id}/public-key`
+        with your own id.
+
+
+        With the account authority client unset, the route answers 404 `authority_not_configured`.
+
+
+        Rate limit: 3 requests per minute.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KeyEnrollmentRequest'
+      responses:
+        '200':
+          description: The authority answered, and the receipt wrote the final status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeyEnrollmentResponse'
+        '202':
+          description: The request is stored and the authority's answer is pending (`key_status` is `pending`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeyEnrollmentResponse'
+        '400':
+          description: >-
+            The body is not valid (`{"error":"Invalid enrollment request"}`): not one JSON object,
+            an unknown field, a field that is not standard base64, a `challenge_response` that is
+            not 32 bytes, an intent that is not `enroll_new`, an intent for another realm or
+            account, an EK binding that cannot be read, an empty device intent, or a request id
+            that is an account's id. A body that cannot be read answers
+            `{"error":"Invalid request body"}`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing or invalid authentication, a revoked session, or a session older than the account's current credential epoch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            The account may not enroll (`code` is `authority_enroll_not_eligible`), or the
+            `challenge_response` does not answer a current challenge (`code` is
+            `authority_enroll_challenge_failed`). A challenge that is missing, expired or already
+            used fails the same way. An account whose key was replaced or reset since sign-up, or
+            an account registered more than 7 days ago, is not eligible.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '404':
+          description: The account authority client is not configured (`code` is `authority_not_configured`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '409':
+          description: >-
+            The enrollment is already pending (`code` is `authority_enroll_pending`), the key
+            binding is past `unenrolled` (`code` is `authority_already_enrolled`), or the request id
+            is stored with another intent (`code` is `authority_request_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '413':
+          description: >-
+            The body is over 64 KiB, or the signed request is over the account authority's request
+            cap (`{"error":"Request body too large"}`). Nothing is stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: >-
+            The EK binding's public key is not the account's current public key (`code` is
+            `authority_enroll_key_mismatch`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: >-
+            The enrollment failed. If the request was already stored, its status can be read from
+            `GET /users/{user_id}/public-key`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: >-
+            The account authority is unavailable (`code` is `authority_unavailable`): signing is
+            halted, the server's authority key cannot be read, or the time is outside the signing
+            window. Or a lock wait passed 3 seconds (`code` is `authority_busy`). Nothing is
+            stored, and the account may try again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
   /users/me/keys/reveal:
     post:
       tags:
@@ -23436,6 +23683,8 @@ paths:
                     description: Base64-encoded SPKI public key
                   key_version:
                     type: integer
+                  key_status:
+                    $ref: '#/components/schemas/KeyStatus'
         '404':
           description: User or public key not found
           content:
@@ -28065,6 +28314,101 @@ components:
         key_version:
           type: integer
           minimum: 1
+        key_status:
+          $ref: '#/components/schemas/KeyStatus'
+    KeyStatus:
+      type: string
+      enum:
+      - missing
+      - unenrolled
+      - pending
+      - active
+      - blocked
+      - superseded
+      - suspended
+      description: >-
+        The key's enrollment status with the account authority. It is additive: a key read
+        returns the key bytes in every status and never filters on it. `unenrolled` covers an
+        account with no enrollment record. `pending` means the authority's answer is not yet
+        verified; `active` means it is verified. `blocked` means the answer did not match what
+        was submitted, or the key or credentials changed before it was verified. `superseded`
+        means an account reset replaced the enrolled key. The current reads never return
+        `missing`: a user with no key gets 404 from the single read and 409 from the batch read.
+        `suspended` is reserved and never written.
+    KeyEnrollmentRequest:
+      type: object
+      additionalProperties: false
+      description: >-
+        The client's half of an `enroll_new` submit, plus the decrypted challenge. Every field
+        is standard base64. An unknown field is refused with 400.
+      required:
+      - intent
+      - sig_candidate
+      - ek_binding
+      - ek_binding_sig
+      - device_intent
+      - sig_new_device
+      - challenge_response
+      properties:
+        intent:
+          type: string
+          format: byte
+          description: The `enroll_new` intent. Its request id keys the enrollment.
+        sig_candidate:
+          type: string
+          format: byte
+          description: The candidate root key's signature over the intent
+        ek_binding:
+          type: string
+          format: byte
+          description: The EK binding. Its public key must equal the account's current public key.
+        ek_binding_sig:
+          type: string
+          format: byte
+          description: The signature over the EK binding
+        device_intent:
+          type: string
+          format: byte
+          description: The attached new-device intent
+        sig_new_device:
+          type: string
+          format: byte
+          description: The new device key's signature over the device intent
+        challenge_response:
+          type: string
+          format: byte
+          description: The 32-byte nonce decrypted from `POST /users/me/keys/enrollment/challenge`
+    KeyEnrollmentResponse:
+      type: object
+      required:
+      - request_id
+      - key_status
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        key_status:
+          $ref: '#/components/schemas/KeyStatus'
+    AuthorityEnrollmentError:
+      type: object
+      required:
+      - error
+      - code
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          enum:
+          - authority_not_configured
+          - authority_enroll_not_eligible
+          - authority_enroll_challenge_failed
+          - authority_enroll_pending
+          - authority_already_enrolled
+          - authority_request_conflict
+          - authority_enroll_key_mismatch
+          - authority_unavailable
+          - authority_busy
     ServerInvite:
       type: object
       properties:

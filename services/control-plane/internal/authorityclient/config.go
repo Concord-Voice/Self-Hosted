@@ -390,7 +390,9 @@ func loadRefusal(why RefusalReason) error {
 // the client accepts it, candidate is a Config for it. digest names the
 // current delegation, so the next read can tell whether it changed. cakErr is
 // a CAK that could not be read for its point: such a read has neither a
-// candidate nor a refusal.
+// candidate nor a refusal. trust is the read's own Trust, set on every read
+// that is not halted; nothing mutates it once the read returns, so Live
+// publishes it for VerifyPublished.
 type trustRead struct {
 	digest    []byte
 	halted    bool
@@ -399,6 +401,7 @@ type trustRead struct {
 	candidate *Config
 	refusal   RefusalReason
 	cakErr    error
+	trust     *ac.Trust
 }
 
 // pinning is r with points in place of the file's, after a re-pin failed:
@@ -494,7 +497,7 @@ func (c *Config) readTrust(ctx context.Context, prev *trustRead, hist *trustHist
 	if err != nil {
 		return nil, &TrustError{Kind: TrustDecode, Err: fmt.Errorf("%s: %w", EnvTrustPath, err)}
 	}
-	r := &trustRead{digest: ac.Digest(dc.Encode()), current: dc, points: pointSet(dc.AuthorityTLSKeys)}
+	r := &trustRead{digest: ac.Digest(dc.Encode()), current: dc, points: pointSet(dc.AuthorityTLSKeys), trust: tr}
 	forked, err := hist.judge(dc, r.digest)
 	if err != nil {
 		return nil, err

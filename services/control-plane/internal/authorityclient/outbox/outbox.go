@@ -20,8 +20,9 @@
 // request bytes or its intent digest, nor insert a row in any state but
 // pending, and the schema refuses every update of a resolved row; this
 // package needs no such change.
-// cmd/server runs one Worker through package startup; nothing writes a row
-// until an operation is enabled in sign/txsign.
+// cmd/server runs one Worker through package startup; only sign/txsign writes
+// rows, for the operations it enables. An op's Receipt runs in the record
+// transaction of each of its rows (receipts.go).
 package outbox
 
 import (

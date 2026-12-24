@@ -71,7 +71,7 @@ func TestARefusedRowEmitsItsEventThroughTheHooks(t *testing.T) {
 			key := storeRow(t, db)
 			events := &recorder{}
 			log, sink := newLog()
-			w, err := newWorker(db, tc.answer, newHooks(events, log, time.Now))
+			w, err := newWorker(db, tc.answer, newHooks(events, log, time.Now), outbox.Receipts{})
 			require.NoError(t, err)
 
 			got, err := w.Deliver(t.Context(), key)
@@ -142,7 +142,7 @@ func TestStartReportsARefusalThroughTheCallersEmitter(t *testing.T) {
 	events := &recorder{}
 	log, _ := newLog()
 	ctx, cancel := context.WithCancel(t.Context())
-	wait, err := Start(ctx, cfg, db, events, log)
+	wait, err := Start(ctx, cfg, db, events, log, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { cancel(); wait() })
 
@@ -150,6 +150,46 @@ func TestStartReportsARefusalThroughTheCallersEmitter(t *testing.T) {
 	require.Eventually(t, func() bool { return len(events.all()) == 1 }, 20*time.Second, 20*time.Millisecond)
 	assert.Equal(t, securityevent.ReasonAuthorityRequestRejected, events.all()[0].ReasonCode)
 	assert.Equal(t, key.RequestID.String(), events.all()[0].EvidenceRef)
+}
+
+// Running.Deliver answers the row's state, with a row the attempt left
+// pending as "pending" and no error.
+func TestRunningDeliverMapsPending(t *testing.T) {
+	if os.Getenv("DATABASE_URL") == "" {
+		t.Skip("DATABASE_URL must explicitly select an isolated database")
+	}
+	db, _ := testdb.SetupTestDB(t)
+	admin := testdb.AdminDB(t)
+	truncate := func() {
+		_, err := admin.Exec(`TRUNCATE authority_outbox`)
+		require.NoError(t, err)
+	}
+	truncate()
+	t.Cleanup(truncate)
+	log, _ := newLog()
+	running := func(a answer) *Running {
+		w, err := newWorker(db, a, newHooks(securityevent.Discard, log, time.Now), outbox.Receipts{})
+		require.NoError(t, err)
+		return &Running{log: log, w: w}
+	}
+
+	key := storeRow(t, db)
+	state, err := running(answer{http.StatusServiceUnavailable, nil}).Deliver(t.Context(), key.AccountID.String(), key.RequestID.String())
+	require.NoError(t, err)
+	assert.Equal(t, "pending", state)
+
+	// Control: a refusal is final and answers its state.
+	refusal := ac.ErrorEnvelope{Code: string(ac.ErrorMalformed)}.Encode()
+	state, err = running(answer{http.StatusBadRequest, refusal}).Deliver(t.Context(), key.AccountID.String(), key.RequestID.String())
+	require.NoError(t, err)
+	assert.Equal(t, string(outbox.StateRejected), state)
+
+	_, err = running(answer{http.StatusBadRequest, refusal}).Deliver(t.Context(), uuid.NewString(), uuid.NewString())
+	require.ErrorIs(t, err, outbox.ErrNotFound, "an absent row is an error, not a state")
+	_, err = running(answer{}).Deliver(t.Context(), "not a uuid", key.RequestID.String())
+	require.Error(t, err)
+	_, err = (&Running{log: log}).Deliver(t.Context(), key.AccountID.String(), key.RequestID.String())
+	require.Error(t, err, "no worker, no delivery")
 }
 
 // storeRow inserts one pending row and returns its key.

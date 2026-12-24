@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,6 +68,8 @@ type recorder struct {
 	mu   sync.Mutex
 	got  []string
 	errs []error
+	// ticks counts Ticked, which the loop calls once per poll.
+	ticks atomic.Int64
 }
 
 func (r *recorder) add(line string, err error) {
@@ -96,6 +99,7 @@ func (r *recorder) hooks() PollHooks {
 		Repinned:   func(points int) { r.add(fmt.Sprintf("repinned %d", points), nil) },
 		Expired:    func(gen, serial uint64) { r.add(fmt.Sprintf("expired %d/%d", gen, serial), nil) },
 		Unreadable: func() { r.add("unreadable", nil) },
+		Ticked:     func() { r.ticks.Add(1) },
 	}
 }
 
@@ -408,6 +412,25 @@ func TestNudgeWaitsForTheGap(t *testing.T) {
 	})
 }
 
+// The loop calls Ticked once at the end of every poll, and only then: the
+// enrollment sweep runs once per poll.
+func TestPollTickedOncePerPoll(t *testing.T) {
+	rig := newPollRig(t, newRealm(t))
+	start := rig.clock()
+	timers, stop := rig.runLoop(t)
+	regular := nextTimer(t, timers)
+	assert.EqualValues(t, 1, rig.hooks.ticks.Load(), "the start poll ticked once")
+	rig.set(start.Add(regular.d))
+	regular.ch <- rig.clock()
+	nextTimer(t, timers)
+	stop()
+	assert.EqualValues(t, 2, rig.hooks.ticks.Load(), "each poll ticks once")
+	assert.Len(t, rig.src.at, 2)
+
+	rig.tick()
+	assert.EqualValues(t, 2, rig.hooks.ticks.Load(), "a tick outside the loop is not the end of a poll")
+}
+
 func TestRefusedReportedOncePerCause(t *testing.T) {
 	r := newRealm(t)
 	rig := newPollRig(t, r)
@@ -572,6 +595,7 @@ func TestPollNeedsEveryHookAndAClient(t *testing.T) {
 		"no Repinned":   func() PollHooks { h := full; h.Repinned = nil; return h }(),
 		"no Expired":    func() PollHooks { h := full; h.Expired = nil; return h }(),
 		"no Unreadable": func() PollHooks { h := full; h.Unreadable = nil; return h }(),
+		"no Ticked":     func() PollHooks { h := full; h.Ticked = nil; return h }(),
 	} {
 		assert.Panics(t, func() { rig.l.Poll(t.Context(), c, h) }, name)
 	}
