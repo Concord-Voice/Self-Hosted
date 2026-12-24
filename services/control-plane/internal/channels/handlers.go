@@ -4045,9 +4045,9 @@ type pendingKeyRequest struct {
 
 // GetPendingKeyRequests lists, one page at a time, the pending channel and DM
 // key requests the caller may service: channel requests filtered fail-closed
-// to channels the caller and the requester can both view (CV-CAN-005), DM
-// requests to conversations still available to the caller. The page is
-// bounded by ?limit= (default 100, max 200) and the work by a scan cap
+// to channels the caller and the requester can both view, DM requests to
+// conversations still available to the caller whose requester is still a
+// participant. The page is bounded by ?limit= (default 100, max 200) and the work by a scan cap
 // (VULN-080, VULN-207); next_cursor is null on the last page.
 // GET /api/v1/e2ee/pending-keys
 func (h *Handler) GetPendingKeyRequests(c *gin.Context) {

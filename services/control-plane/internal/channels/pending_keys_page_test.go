@@ -228,6 +228,7 @@ func TestPendingKeys_DMRequesterMustBeParticipant(t *testing.T) {
 	peer := ts.CreateTestUser(t, "pkpartpeer")
 	outsider := ts.CreateTestUser(t, "pkpartout")
 	conv := ts.CreateDMConversation(t, owner.ID, peer.ID)
+	ts.CreateDMConversation(t, owner.ID, outsider.ID) // in another DM, not in conv
 	ts.SeedDMKey(t, conv, owner.ID, 1)
 	seedPendingDMRequestAt(t, ts, conv, outsider.ID, pendingSeedBase)
 	want := seedPendingDMRequestAt(t, ts, conv, peer.ID, pendingSeedBase.Add(time.Millisecond))

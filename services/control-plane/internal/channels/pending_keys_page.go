@@ -284,10 +284,12 @@ func (h *Handler) pendingKeyRequestsPage(ctx context.Context, callerID string, a
 }
 
 // pendingVisibility applies the visibility rule of the unpaged reader it
-// replaced (kept as the test oracle legacyPendingKeyRequests). A channel request is visible
-// when both the caller and the requester can VIEW the channel (CV-CAN-005); a
-// DM request is visible when the conversation is still available to the
-// caller. Results are memoized for the request.
+// replaced (kept as the test oracle legacyPendingKeyRequests). A channel
+// request is visible when both the caller and the requester can VIEW the
+// channel; a DM request is visible when the conversation is still available
+// to the caller. pendingCandidatesQuery has already dropped a DM request whose
+// requester is not a participant, which the unpaged reader did not do.
+// Results are memoized for the request.
 type pendingVisibility struct {
 	h          *Handler
 	callerID   string
