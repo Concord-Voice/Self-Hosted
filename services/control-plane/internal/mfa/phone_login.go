@@ -99,6 +99,9 @@ func validLoginCompletionKind(kind CompletionKind) bool {
 }
 
 func (h *Handler) writePhoneChallengeStartError(c *gin.Context, err error) {
+	if writePhoneRejection(c, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, ErrPhoneMFACooldown):
 		setPhoneRetryAfter(c, err)

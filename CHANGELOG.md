@@ -47,6 +47,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
+- **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
 - **Encryption:** A pending key request in a group DM is now deleted when its requester leaves or is removed, and the pending list no longer offers a request from someone who is not in the DM.
 - **Encryption:** When the last participant who holds a DM's newest key leaves, a remaining participant can now set up the next key. Before, the DM could not get a new key.
 - **Encryption:** The server now checks that an account's public key has exactly the form the apps create.

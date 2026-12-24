@@ -277,6 +277,28 @@ more than one provider state. It never grants a session or recovery authority.
 The active operation becomes unavailable until its safety window ends, then the
 user starts a fresh ceremony or uses another eligible factor.
 
+A documented refusal is different: Twilio rejects the request and sends nothing.
+A refused first send frees the number at once. A refused retry keeps the earlier
+code and its reservation. The service counts the attempt and returns a `code`
+that the app can explain. It logs one warning
+with `failure_class=phone_provider_rejected`, the reason, the route and
+`provider_code`. The log never holds the number or the account.
+
+| Response `code` | Meaning | Provider codes | What to check |
+|---|---|---|---|
+| `phone_number_unsupported` | This number cannot receive codes | 60200, 60205, 60605, 21211, 21408, 21614 | 60605 and 21408 mean that the country is off in Geo Permissions |
+| `phone_route_unavailable` | This route cannot deliver codes | 60223, 60242, 60428, 68008 | The channel is on in the Verify Service, and WhatsApp has a sender |
+| `phone_temporarily_blocked` | A fraud control blocked the send | 60238, 60410, 60412, 60413 | Fraud Guard and the Verify logs. A 60410 block lasts 12 hours |
+| `phone_opted_out` | The owner replied STOP | 21610, 30630 | Nothing. The owner replies START to the same sender |
+| `phone_rate_limited` (429) | Twilio did not process the request | 20429 | The account's API concurrency |
+| none (503) | Twilio refused the API key | 20003 | The restricted key and its Verify permission |
+
+Every other failure keeps the number reserved for about 24 hours, because a code
+may still be live. That includes 60203 (too many sends) and 60212 (too many
+concurrent requests). The app's own limits are lower than Twilio's, so these two
+codes suggest that another application uses the same Verify Service. Give this
+deployment a Verify Service of its own.
+
 ## Recovery and factor removal
 
 An email-only account keeps its existing recovery behavior. A verified phone on

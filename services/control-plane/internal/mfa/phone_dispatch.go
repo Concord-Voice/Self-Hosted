@@ -118,10 +118,14 @@ func (p *PhoneOperations) dispatchReserved(ctx context.Context, d phoneDispatch,
 	recordCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	var op PhoneOperation
 	var err error
-	if started {
+	var rejection *phoneverify.Rejection
+	switch {
+	case !started:
+		err = p.releaseSend(recordCtx, d, nil)
+	case errors.As(sendErr, &rejection):
+		err = p.releaseSend(recordCtx, d, rejection)
+	default:
 		op, err = p.recordSend(recordCtx, d, channel, result, sendErr)
-	} else {
-		err = p.cancelUnstartedSend(recordCtx, d)
 	}
 	stop()
 	finishCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -436,8 +440,8 @@ func (p *PhoneOperations) recordSend(ctx context.Context, d phoneDispatch, chann
 		return PhoneOperation{}, err
 	}
 	if sendErr != nil || v.Status != phoneverify.StatusPending || v.SID == "" || v.Channel != channel || (d.expectedSID != "" && v.SID != d.expectedSID) {
-		// Even a terminal provider response can follow an accepted earlier
-		// dispatch. Never infer the absence of a surviving code.
+		// Only a phoneverify.Rejection proves that nothing was sent, and it never
+		// reaches here. Any other failure can leave a surviving code.
 		_, err = tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET state='send_unknown',dispatch_state='unknown',
 			quarantine_until=clock_timestamp()+$3*interval '1 second',updated_at=clock_timestamp()
 			WHERE operation_id=$1 AND dispatch_generation=$2 AND state='issuing' AND dispatch_state='in_flight'`, d.id, d.nonce, int(phoneOperationFence.Seconds()))
@@ -484,10 +488,12 @@ func (p *PhoneOperations) recordSend(ctx context.Context, d phoneDispatch, chann
 	}, nil
 }
 
-// cancelUnstartedSend reconciles only our reservation. Keep the attempt budget
-// charged, but restore any prior verification and its original reuse deadline.
-// A canceled first attempt releases the signed challenge for a fresh request.
-func (p *PhoneOperations) cancelUnstartedSend(ctx context.Context, d phoneDispatch) error {
+// releaseSend reconciles a send that delivered nothing: one that never started
+// (rejection is nil) or one the provider definitely refused. Keep the attempt
+// budget charged, but restore any prior verification and its original reuse
+// deadline. A canceled first attempt releases the signed challenge for a fresh
+// request. A refused retry stays counted and starts the normal cooldown.
+func (p *PhoneOperations) releaseSend(ctx context.Context, d phoneDispatch, rejection *phoneverify.Rejection) error {
 	tx, err := p.beginTx(ctx)
 	if err != nil {
 		return ErrPhoneMFAUncertain
@@ -496,14 +502,17 @@ func (p *PhoneOperations) cancelUnstartedSend(ctx context.Context, d phoneDispat
 	retry := d.priorReuse != nil
 	result, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET
 		state=CASE WHEN $4 THEN 'pending' ELSE 'canceled' END,
-		dispatch_state='completed', send_attempts=send_attempts-1,
+		dispatch_state='completed',
+		send_attempts=CASE WHEN $5 THEN send_attempts ELSE send_attempts-1 END,
+		next_send_at=CASE WHEN $4 AND $5 THEN clock_timestamp()+$6*interval '1 second' ELSE next_send_at END,
 		challenge_jti=CASE WHEN $4 THEN challenge_jti END,
 		phone_ciphertext=CASE WHEN $4 THEN phone_ciphertext END,
 		phone_nonce=CASE WHEN $4 THEN phone_nonce END,
 		encryption_key_version=CASE WHEN $4 THEN encryption_key_version END,
 		updated_at=clock_timestamp()
 		WHERE operation_id=$1 AND dispatch_generation=$2 AND provider_generation=$3
-			AND state='issuing' AND dispatch_state='in_flight'`, d.id, d.nonce, p.generationID, retry)
+			AND state='issuing' AND dispatch_state='in_flight'`, d.id, d.nonce, p.generationID, retry,
+		rejection != nil, int(phoneOperationCooldown.Seconds()))
 	if err != nil {
 		return ErrPhoneMFAUncertain
 	}
@@ -526,7 +535,21 @@ func (p *PhoneOperations) cancelUnstartedSend(ctx context.Context, d phoneDispat
 			"failure_class", "phone_dispatch_cancel_commit", "dispatch_id", d.nonce, "revision", d.revision, "error", err)
 		return ErrPhoneMFAUncertain
 	}
-	return ErrPhoneMFAUnavailable
+	if rejection == nil {
+		return ErrPhoneMFAUnavailable
+	}
+	// Operators need the provider code; the number and account stay out.
+	slog.Default().Warn("Phone provider refused a send",
+		"failure_class", "phone_provider_rejected", "reason", rejection.Reason, "provider_code", rejection.Code, "route", d.route)
+	if matched != 1 {
+		// The operation was revoked or removed during the send. Its fence can
+		// remain, so do not report that the number is free.
+		return ErrPhoneMFAUncertain
+	}
+	if rejection.Reason == phoneverify.ReasonCredentials {
+		return ErrPhoneMFAUnavailable
+	}
+	return rejection
 }
 
 // phoneGateError maps a dispatch gate read to ErrPhoneMFAUnavailable. A closed
