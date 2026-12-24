@@ -43,7 +43,7 @@ func TestAListedAccountIsAMemberOnceVerified(t *testing.T) {
 	_, signals = f.pass(t)
 	assert.Empty(t, signals)
 	h = f.member(t, a.ID)
-	assert.Equal(t, a.Head.Entry, h.EntryDigest)
+	assert.Equal(t, a.Head.Entry, h.Status.HeadEntryDigest)
 	assert.Equal(t, ac.OpReplaceRoot, h.Result.Op)
 	assert.Equal(t, uint64(2), h.Result.Seq)
 	assert.Equal(t, a.Head.Root, h.Result.ActiveRoot)
@@ -169,6 +169,106 @@ func TestOnlyACompleteRecentListSaysOutside(t *testing.T) {
 	assert.Equal(t, []string{listPath + "?after="}, seen, "a failed list makes no member due")
 	assert.Equal(t, Unknown, f.answers(absent), "a failed list does not count as one")
 	f.member(t, first)
+}
+
+// A status older than the authority's answers can be is a replay: it shows
+// neither who left the set, nor a member, nor a rollback.
+func TestAReplayedStatusShowsNothing(t *testing.T) {
+	f := newFixture(t)
+	a := f.active(t)
+	now, before := f.r.Clock.Ms, a.Status()
+	f.m.now = func() time.Time { return time.UnixMilli(int64(now)) } // #nosec G115 -- a fixture's millisecond time
+	a.Publish(t, a.ReplaceRoot(t))
+	f.list(a.ID)
+	replay := func(age uint64) {
+		st := before
+		st.AsOfMs, st.ValidUntilMs = st.AsOfMs-age, st.ValidUntilMs-age
+		body := ac.Head{Status: f.r.SignStatus(t, st), DeviceStatus: []byte("unread"), LatestBundle: a.Bundles[0]}.Encode()
+		f.answer[headPath(a.ID)] = func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(body) }
+	}
+	stale := []string{ClassRetry + " authority monitor: status_stale_tau"}
+
+	replay(ac.EpsilonMs + 1)
+	_, signals := f.pass(t)
+	assert.Equal(t, stale, signals)
+	assert.Equal(t, Unverified, f.answers(a.ID))
+	replay(ac.EpsilonMs)
+	_, signals = f.pass(t)
+	assert.Empty(t, signals)
+	assert.Equal(t, Outside, f.answers(a.ID), "control: at the limit")
+
+	delete(f.answer, headPath(a.ID))
+	f.pass(t)
+	want := f.member(t, a.ID)
+	f.list() // so every pass reads it
+	replay(ac.EpsilonMs + 1)
+	_, signals = f.pass(t)
+	assert.Equal(t, stale, signals)
+	replay(ac.EpsilonMs)
+	_, signals = f.pass(t)
+	assert.Equal(t, []string{"rollback " + want.Result.RequestID}, signals, "control: at the limit")
+	assert.Equal(t, want, f.member(t, a.ID))
+}
+
+// A restored authority that moved on past the retained head is refused and not
+// a rollback: the history that shows it is unsigned.
+func TestADivergedAuthorityAheadIsRefused(t *testing.T) {
+	f := newFixture(t)
+	a := f.active(t)
+	restored := *a
+	restored.Bundles = slices.Clone(a.Bundles)
+	a.Publish(t, a.ReplaceRoot(t))
+	f.list(a.ID)
+	f.pass(t)
+	want := f.member(t, a.ID)
+	restored.Publish(t, restored.ReplaceRoot(t))
+	restored.Publish(t, restored.CancelByRoot(t))
+	f.accounts[a.ID] = &restored
+	f.list()
+	_, signals := f.pass(t)
+	assert.Equal(t, []string{"refused head_mismatch"}, signals)
+	assert.Equal(t, want, f.member(t, a.ID))
+}
+
+// A named account is Unverified from the end of the list on, before its head
+// is read and when the rest of the list fails.
+func TestTheListIsPublishedBeforeTheHeadsAreRead(t *testing.T) {
+	f := newFixture(t)
+	f.list()
+	f.pass(t)
+	a := f.pending(t)
+	require.Equal(t, Outside, f.answers(a.ID), "control: the last complete list")
+	during := Unknown
+	f.answer[headPath(a.ID)] = func(w http.ResponseWriter, _ *http.Request) {
+		during = f.answers(a.ID)
+		w.WriteHeader(http.StatusNotFound)
+	}
+	f.list(a.ID)
+	f.pass(t)
+	assert.Equal(t, Unverified, during)
+
+	b := f.pending(t)
+	f.pages = []ac.PendingHeads{{AccountIDs: []string{b.ID}, Next: b.ID}}
+	f.answer[listPath] = func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("after") != "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		f.serveList(w, r)
+	}
+	require.Equal(t, Outside, f.answers(b.ID), "control")
+	seen, _ := f.pass(t)
+	assert.Len(t, seen, 2, "the pass ended with the list")
+	assert.Equal(t, Unverified, f.answers(b.ID))
+}
+
+// Only an empty Next ends the list, not an empty page.
+func TestAnEmptyPageDoesNotEndTheList(t *testing.T) {
+	f := newFixture(t)
+	a := f.pending(t)
+	f.pages = []ac.PendingHeads{{Next: absent}, {AccountIDs: []string{a.ID}}}
+	f.pass(t)
+	f.member(t, a.ID)
 }
 
 // An authentic status that does not hold the retained head changes nothing and
@@ -342,6 +442,11 @@ func TestARenewalExtendsTheHead(t *testing.T) {
 	assert.Empty(t, signals)
 	assert.Equal(t, uint64(2), f.member(t, a.ID).Result.DelegationSerial, "N's entry, then N+1's")
 	assert.Equal(t, uint64(1), f.member(t, b.ID).Result.DelegationSerial, "N's entry under N+1's status")
+
+	f.list() // both are due
+	f.status[a.ID] = func(st *ac.Status) { st.DelegationSerial-- }
+	_, signals = f.pass(t)
+	assert.Equal(t, []string{ClassRetry + " authority monitor: status_superseded"}, signals, "N's status after N+1")
 }
 
 // Without a published Trust a pass reads nothing and changes nothing.
@@ -377,7 +482,14 @@ func TestADownAuthorityEndsThePass(t *testing.T) {
 		seen, _ = f.pass(t)
 		assert.Len(t, seen, 1+reads, "%d", status)
 	}
+	for _, x := range []*authoritytest.Account{a, b} { // a history that cannot be read, too
+		f.answer[headPath(x.ID)], f.answer["/v1/accounts/"+x.ID+"/history"] = nil, code(http.StatusServiceUnavailable)
+	}
+	seen, signals = f.pass(t)
+	assert.Len(t, seen, 3, "the list, one head and its history")
+	assert.Equal(t, []string{ClassRead}, signals)
 	// a always fails, and does not hold b back.
+	f.answer["/v1/accounts/"+b.ID+"/history"] = nil
 	f.answer[headPath(a.ID)], f.answer[headPath(b.ID)] = code(http.StatusServiceUnavailable), nil
 	f.pass(t)
 	f.pass(t)
@@ -512,7 +624,7 @@ func TestLookupDuringPasses(t *testing.T) {
 			running = false
 		default:
 			if h, got := f.m.Lookup(a.ID); got == Member {
-				assert.Len(t, h.EntryDigest, 48)
+				assert.Len(t, h.Status.HeadEntryDigest, 48)
 			}
 		}
 	}

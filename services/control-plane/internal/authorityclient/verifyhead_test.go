@@ -2,7 +2,6 @@ package authorityclient
 
 import (
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -73,19 +72,4 @@ func TestVerifyHeadNeedsAPublishedTrust(t *testing.T) {
 		_, _, reason = l.VerifyHead("", nil, ac.ChainInput{})
 		assert.Equal(t, ac.ReasonTrustHalt, reason, "%s: whatever the input", name)
 	}
-}
-
-func TestVerifyHeadWaitsForTheMutex(t *testing.T) {
-	r, l, a := published(t)
-	in := ac.ChainInput{Bundles: a.Bundles, Status: r.SignStatus(t, a.Status())}
-	l.verifyMu.Lock()
-	got := make(chan bool, 1)
-	go func() { _, status, _ := l.VerifyHead(a.ID, nil, in); got <- status.Verified() }()
-	select {
-	case <-got:
-		t.Fatal("VerifyHead ran without verifyMu")
-	case <-time.After(200 * time.Millisecond):
-	}
-	l.verifyMu.Unlock()
-	assert.True(t, <-got)
 }

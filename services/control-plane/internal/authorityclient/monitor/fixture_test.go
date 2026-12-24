@@ -20,7 +20,8 @@ import (
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 )
 
-// absent is an account the fake authority does not know: its head answers 404.
+// absent is an account the fake authority does not know. Its head answers 404
+// here; a real authority signs an `absent` status.
 const absent = "6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f"
 
 // fixture is a Monitor over the real client and a fake authority that serves

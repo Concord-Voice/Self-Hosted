@@ -134,7 +134,7 @@ func TestThePollRunsTheHeadMonitor(t *testing.T) {
 	accounts := map[string]*authoritytest.Account{kept.ID: kept, refused.ID: refused, retried.ID: retried}
 	ids := []string{kept.ID, refused.ID, retried.ID, uuid.NewString()} // the node does not know the last
 	slices.Sort(ids)
-	var rolledBack atomic.Bool
+	var served, rolledBack atomic.Bool // served: kept's own head was answered
 	running, _, events, sink := startMonitored(t, r, map[string]http.HandlerFunc{
 		"GET /v1/pending-heads": func(w http.ResponseWriter, _ *http.Request) {
 			list := ac.PendingHeads{AccountIDs: ids}
@@ -158,6 +158,8 @@ func TestThePollRunsTheHeadMonitor(t *testing.T) {
 			case rolledBack.Load():
 				st = fresh.Status()
 				st.AccountID = a.ID
+			default:
+				served.Store(true)
 			}
 			_, _ = w.Write(ac.Head{Status: r.SignStatus(t, st), DeviceStatus: []byte("unread"),
 				LatestBundle: a.Bundles[len(a.Bundles)-1]}.Encode())
@@ -169,7 +171,7 @@ func TestThePollRunsTheHeadMonitor(t *testing.T) {
 	}, nil)
 
 	require.Eventually(t, func() bool {
-		return classCount(t, sink, "authority_monitor_read") == 1 && classCount(t, sink, "authority_monitor_refused") == 1 &&
+		return served.Load() && classCount(t, sink, "authority_monitor_read") == 1 && classCount(t, sink, "authority_monitor_refused") == 1 &&
 			classCount(t, sink, "authority_monitor_retry") == 1
 	}, 20*time.Second, 10*time.Millisecond, "the first poll ran no pass")
 

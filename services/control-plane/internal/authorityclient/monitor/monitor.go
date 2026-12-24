@@ -1,11 +1,11 @@
 // Package monitor keeps, in memory, the accounts whose head at the account
 // authority is pending or disputed, each head verified by this server.
 //
-// The authority's list of such accounts is unsigned, so it only adds work: a
-// listed account is unverified until its head verifies, and it leaves only when
-// a verified status shows a head that is neither. Nothing from the authority is
-// kept before authorityclient.Live.VerifyHead accepts it, and no read runs
-// under a lock.
+// The authority's list of such accounts is unsigned. Naming an account only adds
+// work: it is unverified until its head verifies, and it leaves only when a
+// verified status shows a head that is neither. Not naming one is not proof: an
+// old list makes an account Outside (spec § 11). No head is kept before
+// authorityclient.Live.VerifyHead accepts it, and no read runs under a lock.
 package monitor
 
 import (
@@ -54,9 +54,10 @@ const (
 
 // Head is one verified head. Its slices are shared: read only.
 type Head struct {
-	EntryDigest []byte    // what a cancel's expected_head_digest must equal
-	Result      ac.Result // op, sequence, active root, pin
-	Status      ac.Status // effective state, activation time, held, as_of
+	Result ac.Result // op, sequence, active root, pin
+	// Status is the effective state, activation time, held and as_of. A
+	// cancel's expected_head_digest must equal its HeadEntryDigest.
+	Status ac.Status
 }
 
 // pending reports whether h is disputed, or pending and not yet activated at
@@ -139,7 +140,8 @@ func (m *Monitor) Lookup(accountID string) (Head, Answer) {
 		return Head{}, Unverified
 	}
 	id, err := uuid.Parse(accountID)
-	if err != nil || id.String() != accountID || now.Sub(s.listed) > listFresh {
+	if err != nil || id.String() != accountID || now.Sub(s.listed) > listFresh ||
+		now.Round(0).Sub(s.listed) > listFresh { // the monotonic clock stops while the host is suspended
 		return Head{}, Unknown
 	}
 	return Head{}, Outside
@@ -284,6 +286,11 @@ func (m *Monitor) read(ctx context.Context, accountID string, from *ac.ChainHead
 		return Head{}, nil, err
 	}
 	chain, status, reason := m.live.VerifyHead(accountID, from, in)
+	// The authority signs a status for each read, so an older one is a replay:
+	// the head may have moved since, so it shows neither a head nor a rollback.
+	if (status.Verified() || reason == ac.ReasonFork) && ms(m.now()) > claimed(in.Status).AsOfMs+ac.EpsilonMs {
+		status, reason = ac.VerifiedStatus{}, ac.ReasonStatusStaleTau
+	}
 	if !status.Verified() {
 		m.refused(from, reason)
 		return Head{}, nil, nil
@@ -291,7 +298,7 @@ func (m *Monitor) read(ctx context.Context, accountID string, from *ac.ChainHead
 	// The status names the chain's last entry, or nothing at genesis, where
 	// there is no result to decode either.
 	res, _ := ac.DecodeResult(chain.HeadResult)
-	return Head{EntryDigest: status.Status.HeadEntryDigest, Result: res, Status: status.Status}, &chain, nil
+	return Head{Result: res, Status: status.Status}, &chain, nil
 }
 
 // fetch reads accountID's head and the entries that lead to it from from. The
@@ -306,7 +313,7 @@ func (m *Monitor) fetch(ctx context.Context, accountID string, from *ac.ChainHea
 	if from != nil {
 		have = uint64(len(from.SeqIndex)) // one record per entry
 	}
-	in, seq := ac.ChainInput{Status: h.Status}, sequence(h.Status)
+	in, seq := ac.ChainInput{Status: h.Status}, claimed(h.Status).Seq
 	switch {
 	case seq == have+1:
 		in.Bundles = [][]byte{h.LatestBundle}
@@ -320,27 +327,29 @@ func (m *Monitor) fetch(ctx context.Context, accountID string, from *ac.ChainHea
 	return in, nil
 }
 
-// sequence is the sequence a signed status claims, or 0 when it does not
-// decode.
-func sequence(signed []byte) uint64 {
+// claimed is what a signed status says, not verified, or the zero Status when
+// it does not decode.
+func claimed(signed []byte) ac.Status {
 	sg, err := ac.DecodeSigned(signed)
 	if err != nil {
-		return 0
+		return ac.Status{}
 	}
 	st, err := ac.DecodeStatus(sg.Msg)
 	if err != nil {
-		return 0
+		return ac.Status{}
 	}
-	return st.Seq
+	return st
 }
 
 // passing are the reasons that a renewal, a clock or a head that moved between
-// two reads gives an honest answer. A later pass tries again.
+// two reads gives an honest answer. A later pass tries again. A head more than
+// maxEntries ahead is also chain_behind, and no later pass clears that.
 var passing = []ac.Reason{ac.ReasonDelegationUnknown, ac.ReasonStatusSuperseded, ac.ReasonStatusFuture,
-	ac.ReasonStatusExpired, ac.ReasonChainBehind, ac.ReasonTrustHalt}
+	ac.ReasonStatusExpired, ac.ReasonStatusStaleTau, ac.ReasonChainBehind, ac.ReasonTrustHalt}
 
-// refused reports a head that did not verify on from. A fork against a
-// retained chain is an authentic status that does not hold that chain's head.
+// refused reports a head that did not verify on from. A fork on a
+// retained chain is an authentic status that contradicts that chain's head, or
+// the entries just read after it.
 func (m *Monitor) refused(from *ac.ChainHead, reason ac.Reason) {
 	switch {
 	case reason == ac.ReasonFork && from != nil:

@@ -332,8 +332,8 @@ func run(ctx context.Context, fs ...func(context.Context)) (wait func()) {
 	return wg.Wait
 }
 
-// hooks are the worker's two callbacks. The worker's Run loop and every
-// Deliver caller may call them at once.
+// hooks are the callbacks of the worker, the poll, the sweeps and the head
+// monitor. They may be called at once.
 type hooks struct {
 	events securityevent.Emitter
 	log    *slog.Logger
@@ -342,7 +342,8 @@ type hooks struct {
 	mu      sync.Mutex
 	windows map[string]*logWindow
 	// refSecond and refs count the events reported with their request id in
-	// the current second: refusals and enrollment signals alike.
+	// the current second: refusals, enrollment signals and head rollbacks
+	// alike.
 	refSecond time.Time
 	refs      int
 	// rollbacks is when each request id's rollback event was last raised.
@@ -358,7 +359,7 @@ const maxRollbacks = 1024
 const rollbackRepeat = time.Hour
 
 // refusalRefsPerSecond is how many events a second carry their request id,
-// refusals and enrollment signals together. The security-event writer keeps
+// refusals, enrollment signals and head rollbacks together. The security-event writer keeps
 // at most 100 distinct events a second for the whole control plane and keys
 // an event on its EvidenceRef, so a request id makes every event distinct:
 // unbounded, a burst would fill that budget and the writer would drop every
@@ -567,7 +568,7 @@ func (h *hooks) enrollSignal(msg, class, requestID, signal string) {
 // headRollback reports that the authority no longer holds the entry requestID
 // names: one line each time it is seen, and one event an hour per request id
 // until maxRollbacks ids are held. An event past the second's budget of request ids
-// does not count, so the next sweep raises it again.
+// does not count, so the next sweep or monitor pass raises it again.
 func (h *hooks) headRollback(requestID string) {
 	h.log.Error("account authority head rolled back", "failure_class", classHeadRollback, "request_id", requestID)
 	now := h.now()

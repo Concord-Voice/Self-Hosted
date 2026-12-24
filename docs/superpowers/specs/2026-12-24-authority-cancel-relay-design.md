@@ -94,9 +94,9 @@ Everything not listed here stands as designed.
 
 | Change | Reason |
 |---|---|
-| `send.Client.Head` and `History` take a `Lane` after the context, as `Post` does. `PendingHeads` stays on the main lane | The live read has its own connection |
-| The snapshot keeps each member's `ac.ChainHead`, unexported | The live read extends it. `Pass` holds the same value already |
-| The function that reads and verifies one head is shared by `Pass` and the new `Read` | One verification path |
+| `send.Client.Head` takes a `Lane` after the context, as `Post` and `History` do. `PendingHeads` stays on the main lane | The live read has its own connection |
+| None to the snapshot: it already keeps each member's `ac.ChainHead`, unexported | The live read extends it |
+| The new `Read` calls the existing unexported `read`, which `Pass` uses | One verification path, with the same freshness rule |
 | The guard "only `startup` imports `monitor`" stays as it is | `startup` adapts, so the widening that the monitor spec expected is not needed |
 
 `Read` runs one read per account at a time, and later callers wait for its result. The result is reused for 1 s, so a flood of bad cancels cannot use up the owner's read. Each new read takes one token from the budget of 5 a second with a burst of 5, or answers `Unknown` at once. The token bucket is about 12 lines here, because `golang.org/x/time` is not a dependency. A read lasts at most 10 s, takes at most one history page like the pass, and raises the pass's signals.
@@ -208,10 +208,11 @@ Fixtures come from `authoritytest` with real P-384 points. Each guard and each c
 ## 12. Residuals
 
 1. **A new pending head can read `Outside` for up to one pass**, usually 35 s. The client's repeats cover it. `Observe` closes it.
-2. **A chain of more than 100 entries cannot be verified after a restart**, so its cancel is not forwarded. Enrolled accounts have one entry today. The first operation that adds entries must read more pages.
-3. **While the list is `Unknown`, a flood can use up the live-read budget** and delay an owner. It cannot use the cancel connection. The query slice will share this budget, so its reply must not show that the budget is empty.
-4. **People behind one source address share its 60 requests a minute.** The bundled proxy adds only its own per-source limit. An operator who puts a challenge page in front of the server must exempt this route.
-5. **A thief who holds the current root can cancel too.** The authority design accepts this: a cancel restores the earlier state and moves no authority.
+2. **A head more than 100 entries ahead of what the process holds cannot be verified**, so its cancel is not forwarded: after a restart, or when a thief adds that many entries between two reads. Enrolled accounts have one entry today. The first operation that adds entries must read more pages and limit the entries of one account.
+3. **A list that leaves a pending account out drops its cancel in silence** (monitor spec, residual 5). The signed list closes it, and must land with the first operation that can leave a head pending.
+4. **While the list is `Unknown`, a flood can use up the live-read budget** and delay an owner. It cannot use the cancel connection. The query slice will share this budget, so its reply must not show that the budget is empty.
+5. **People behind one source address share its 60 requests a minute.** The bundled proxy adds only its own per-source limit. An operator who puts a challenge page in front of the server must exempt this route.
+6. **A thief who holds the current root can cancel too.** The authority design accepts this: a cancel restores the earlier state and moves no authority.
 
 ## 13. Where the authority design and the code differ
 
