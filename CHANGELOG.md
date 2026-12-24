@@ -56,7 +56,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 ### Security
 
 - **Server:** The control plane and the ops agent no longer write the password or token from `NATS_URL` into their logs when they reconnect to NATS. The reconnect line now names only the server's host and port. A default install has no credentials in `NATS_URL` and was not affected. If yours had them, treat earlier control-plane and ops-agent logs as holding them, and rotate the credential.
-- **Server:** A NATS server can no longer write lines of its own into the control plane's log. The disconnect and reconnect lines now quote the text and the address that the server supplied.
+- **Server:** A NATS server can no longer write lines of its own into the control plane's log. The disconnect, reconnect and error lines now quote the text and the address that the server supplied, on the voice command connection too.
 
 ## [0.6.0] - 2026-12-23
 
