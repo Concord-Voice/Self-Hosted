@@ -91,14 +91,29 @@ func TestRemoveMemberWithoutKeysWritesNoFence(t *testing.T) {
 }
 
 // TestRemoveMemberRollbackLeavesNoFence: a removal that fails rolls the fence
-// back with the participant row. Two failures: the existing presence capture
-// failure, and a failure at commit, after every write of the removal
-// transaction, the fence included.
+// back with the participant row. Three failures: the existing presence capture
+// failure, a failed delete of the member's pending key request, and a failure
+// at commit, after every write of the removal transaction, the fence included.
 func TestRemoveMemberRollbackLeavesNoFence(t *testing.T) {
 	t.Run("capture failure", func(t *testing.T) {
 		db, convID, creator, target, h, _ := seedMemberRemovalFixture(t, true)
 		seedEpochOneKeys(t, db, convID)
 		h.activePlans = failingRemovalRail{db: db, t: t}
+
+		r := invokeRemoveMember(t, h, convID, creator.String(), target.String())
+		require.Equal(t, 500, r.Code, r.Body.String())
+		requireRemovalRolledBack(t, db, convID, target)
+	})
+	t.Run("pending key request delete failure", func(t *testing.T) {
+		db, convID, creator, target, h, _ := seedMemberRemovalFixture(t, false)
+		seedEpochOneKeys(t, db, convID)
+		admin := dbtest.AdminDB(t) // DDL needs the owner
+		_, err := admin.Exec(`ALTER TABLE dm_pending_key_requests RENAME TO dm_pending_key_requests_hidden_for_test`)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_, err := admin.Exec(`ALTER TABLE dm_pending_key_requests_hidden_for_test RENAME TO dm_pending_key_requests`)
+			require.NoError(t, err)
+		})
 
 		r := invokeRemoveMember(t, h, convID, creator.String(), target.String())
 		require.Equal(t, 500, r.Code, r.Body.String())
