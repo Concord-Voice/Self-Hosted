@@ -5890,8 +5890,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '404':
-          description: Conversation not found
+        '500':
+          description: The conversation could not be read. Not a statement about membership
           content:
             application/json:
               schema:

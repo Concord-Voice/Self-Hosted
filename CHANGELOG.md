@@ -45,6 +45,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 ### Fixed
 
 - **Encryption:** A pending key request in a group DM is now deleted when its requester leaves or is removed, and the pending list no longer offers a request from someone who is not in the DM.
+- **DMs:** Reading a DM conversation now answers `500` when the database fails. Before, it answered `403` or `404`, as if the caller were not in the conversation.
 - **Billing:** Rolling back migration 000236 with the Concord migration tool (`cmd/migrate`) now keeps the check that stops a code-redeemed server subscription from carrying Stripe ids. Before, the rollback removed it.
 - **Servers:** A server icon or banner sent inline is now refused with `400` when it is over 10,000 px per side or 50 megapixels, the same per-side and pixel limits as an uploaded one, or when its size cannot be read. Before, a small file could declare a very large picture that every member's app then had to open.
 - **Servers:** Reading, changing or deleting a server with an id the database cannot read, such as `urn:uuid:<id>`, now answers `400` "Invalid server ID" instead of `500`.

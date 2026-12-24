@@ -1328,15 +1328,25 @@ func (h *Handler) GetConversation(c *gin.Context) {
 		return
 	}
 
-	// Verify participation
-	if !h.isParticipant(convID, userID) {
+	// Verify participation. Clients read a 403 as "not a participant", so a
+	// failed query must not answer one.
+	var participant bool
+	if err := h.db.QueryRowContext(c.Request.Context(), `
+		SELECT EXISTS(SELECT 1 FROM dm_participants WHERE conversation_id = $1 AND user_id = $2)
+	`, convID, userID).Scan(&participant); err != nil {
+		h.log.Error("Failed to check DM participation", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckConversation})
+		return
+	}
+	if !participant {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotParticipant})
 		return
 	}
 
 	conv := h.fetchConversationResponse(convID, userID)
-	if conv == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Conversation not found"})
+	if conv == nil { // the caller is a participant, so a read failed
+		h.log.Error("Failed to load DM conversation", "conversation_id", convID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckConversation})
 		return
 	}
 
