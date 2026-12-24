@@ -252,28 +252,31 @@ func wire(e Enrollment, h *hooks,
 		}
 		return hd.Status, err
 	}
-	sweep := func(ctx context.Context) {
-		var last time.Time
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticks:
-			}
-			if err := e.Sweep(ctx, readFinal, h.sweepSignal); err != nil && ctx.Err() == nil {
-				h.failure(opSweep, err)
-			}
-			now := h.now()
-			if now.Sub(last) < supersededEvery {
-				continue
-			}
-			last = now
-			if err := e.SweepSuperseded(ctx, cover, readFinal, h.sweepSignal); err != nil && ctx.Err() == nil {
-				h.failure(opSweep, err)
-			}
+	sweep := func(ctx context.Context) { sweepLoop(ctx, e, h, ticks, cover) }
+	return outbox.Receipts{ByOp: map[string]outbox.Receipt{ac.OpEnrollNew: e}, OnSignal: h.receiptSignal}, ticked, sweep
+}
+
+// sweepLoop runs e's sweeps on ticks until ctx ends, as wire describes.
+func sweepLoop(ctx context.Context, e Enrollment, h *hooks, ticks <-chan struct{},
+	cover func(ctx context.Context, accountID string) ([]byte, error)) {
+	report := func(err error) {
+		if err != nil && ctx.Err() == nil {
+			h.failure(opSweep, err)
 		}
 	}
-	return outbox.Receipts{ByOp: map[string]outbox.Receipt{ac.OpEnrollNew: e}, OnSignal: h.receiptSignal}, ticked, sweep
+	var last time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+		}
+		report(e.Sweep(ctx, readFinal, h.sweepSignal))
+		if now := h.now(); now.Sub(last) >= supersededEvery {
+			last = now
+			report(e.SweepSuperseded(ctx, cover, readFinal, h.sweepSignal))
+		}
+	}
 }
 
 // newWorker is the worker with its hooks connected to h and receipts.
