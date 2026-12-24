@@ -88,7 +88,6 @@ func subscribeDMVoiceEnforcement(t *testing.T, subject string) chan map[string]i
 		natsURL = "nats://localhost:4222"
 	}
 	observer := natstest.Connect(t, natsURL)
-	t.Cleanup(func() { _ = observer.Close() })
 	messages := make(chan map[string]interface{}, 8)
 	subscription, err := observer.Subscribe(subject, func(data []byte) {
 		var payload map[string]interface{}
