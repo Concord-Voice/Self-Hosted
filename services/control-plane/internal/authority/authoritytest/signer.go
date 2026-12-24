@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -116,4 +117,34 @@ func WriteKey(t testing.TB, dir, name string, k *ecdsa.PrivateKey) {
 	}
 	require.NoError(t, os.WriteFile(p, der, 0o600))
 	require.NoError(t, os.Chmod(p, 0o400))
+}
+
+// ClientRealm is a realm whose delegation no longer grants enroll_existing, as
+// a realm's must before its client starts.
+func ClientRealm(t testing.TB) *Realm {
+	t.Helper()
+	return NewRealm(t, func(d *ac.Delegation) {
+		d.Scope = slices.DeleteFunc(d.Scope, func(s string) bool { return s == ac.OpEnrollExisting })
+	})
+}
+
+// ClientEnv writes r's anchors, trust file and credentials, and returns the
+// client environment that names them, with url as the one authority.
+func (r *Realm) ClientEnv(t testing.TB, url string) map[string]string {
+	t.Helper()
+	pub, creds := t.TempDir(), t.TempDir()
+	require.NoError(t, os.Chmod(creds, 0o700)) // #nosec G302 -- a credentials directory is 0700
+	WriteKey(t, creds, "cak", r.CAK)
+	WriteKey(t, creds, "cp-tls-key", r.CPTLS)
+	public := func(name string, b []byte) string {
+		p := filepath.Join(pub, name)
+		require.NoError(t, os.WriteFile(p, b, 0o644)) // #nosec G306 -- a trust file is public
+		return p
+	}
+	return map[string]string{
+		"ACCOUNT_AUTHORITY_URLS":            url,
+		"ACCOUNT_AUTHORITY_ANCHORS_PATH":    public("anchors", r.AnchorBytes),
+		"ACCOUNT_AUTHORITY_TRUST_PATH":      public("trust", ac.TrustEnvelope{Items: [][]byte{r.Current.Signed}}.Encode()),
+		"ACCOUNT_AUTHORITY_CREDENTIALS_DIR": creds,
+	}
 }

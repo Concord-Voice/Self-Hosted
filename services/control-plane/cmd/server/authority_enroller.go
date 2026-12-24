@@ -3,12 +3,17 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/enroll"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/startup"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityrelay"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 )
 
@@ -61,17 +66,44 @@ func authorityNotConfigured() (int, map[string]string) {
 	return http.StatusNotFound, map[string]string{"error": "Account authority is not configured", "code": "authority_not_configured"}
 }
 
-// bindAuthorityEnroller is startup.Start's enrollment factory: it builds the
-// enroller over the started client and db, binds it to d for the routes, and
-// returns it so Start registers its receipt and runs its sweep. An error stops
-// Start and leaves d unbound.
-func bindAuthorityEnroller(d *deferredAuthorityEnroller, db *sql.DB) func(*startup.Running) (startup.Enrollment, error) {
+// deferredAuthorityRelay is the cancel relay's route, as
+// deferredAuthorityEnroller is the enrollment's: 404 until the factory stores
+// the relay.
+type deferredAuthorityRelay struct {
+	atomic.Pointer[authorityrelay.Relay]
+}
+
+func (d *deferredAuthorityRelay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if r := d.Load(); r != nil {
+		r.ServeHTTP(w, req)
+		return
+	}
+	status, body := authorityNotConfigured()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// bindAuthorityRoutes is startup.Start's enrollment factory: it builds the
+// enroller and the cancel relay over the started client, binds them for the
+// routes, and returns the enroller so Start registers its receipt and runs its
+// sweep. The relay gets no database. An error stops Start and binds neither.
+func bindAuthorityRoutes(d *deferredAuthorityEnroller, relay *deferredAuthorityRelay, db *sql.DB,
+	rdb redis.Cmdable) func(*startup.Running) (startup.Enrollment, error) {
 	return func(r *startup.Running) (startup.Enrollment, error) {
 		e, err := enroll.New(r, db)
 		if err != nil {
 			return nil, fmt.Errorf("build key enroller: %w", err)
 		}
+		cancels, err := authorityrelay.New(authorityrelay.Config{
+			Live: r.Live(), Heads: r, Post: r.PostCancel, Record: r.RecordCancel, Redis: rdb, Failed: r.Failed,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("build cancel relay: %w", err)
+		}
+		r.Go(cancels.Run)
 		d.Bind(e)
+		relay.Store(cancels)
 		return e, nil
 	}
 }

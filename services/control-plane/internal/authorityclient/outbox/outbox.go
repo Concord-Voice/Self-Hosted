@@ -1,7 +1,9 @@
 // Package outbox stores each signed request to the account authority before
 // it is sent, and delivers it from the stored bytes, so every retry is
 // byte-identical and the authority never receives bytes that are not already
-// stored.
+// stored. A relayed cancel is the one exception: package startup stores it
+// after its first send, so that a database that is down cannot stop it, and the
+// worker then repeats the same bytes.
 //
 // A row is written inside the handler's transaction: ClaimForWriteTx locks
 // the key, CheckExisting compares a stored row's intent digest with the new
@@ -9,7 +11,8 @@
 // outside any transaction and records the answer in a short transaction that
 // changes only a row still pending, so each row is resolved exactly once.
 // Deliver sends one row at once and returns only an outcome that is already
-// recorded.
+// recorded. A relayed cancel has no handler transaction: package startup
+// inserts it in one of its own.
 //
 // A row is never given up on: an unavailable authority, a timeout or a lost
 // connection leaves it pending with a jittered backoff, and the authority's
@@ -20,9 +23,12 @@
 // request bytes or its intent digest, nor insert a row in any state but
 // pending, and the schema refuses every update of a resolved row; this
 // package needs no such change.
-// cmd/server runs one Worker through package startup; only sign/txsign writes
-// rows, for the operations it enables. An op's Receipt runs in the record
-// transaction of each of its rows (receipts.go).
+// cmd/server runs one Worker through package startup. Only sign/txsign, for the
+// operations it enables, and startup, for a relayed cancel, write rows. An op's
+// Receipt runs in the record transaction of each of its rows (receipts.go).
+//
+// A row names the main lane or the registration lane. The cancel relay's two
+// lanes have no stored name, so no row can use up their connections.
 package outbox
 
 import (

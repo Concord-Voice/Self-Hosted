@@ -6,8 +6,8 @@
 // RelayCancelSign refuses every operation except cancel_pending, and builds
 // the evidence itself: no factors, every bit 0, no credential epoch and a
 // fresh salt. It takes no evidence argument, so nothing the relay holds can
-// raise the authorization it signs. The owner's signature is the gate; the
-// authority verifies it.
+// raise the authorization it signs. The owner's signature is the gate: the
+// relay verifies it before it calls, and the authority verifies it again.
 //
 // The package uses no database, so a database writer can neither block nor
 // delay a protective cancel. A test pins that database/sql and lib/pq stay

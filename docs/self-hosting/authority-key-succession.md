@@ -155,6 +155,16 @@ The control plane also checks the accounts whose key change the authority lists 
 
 `authority_head_rollback` means that the authority signed the enrollment or the change earlier and no longer holds it. Check whether the authority's database was restored from an older backup. `authority_head_refused` with the reason `head_mismatch` can have the same cause, when the restored authority has already signed newer changes for that account.
 
+The control plane also accepts a cancel of a pending key change from a client that may be signed out (`POST /api/v1/authority/relay`). To check one it can read the account's status once, which raises the same signals as above. It does not log a cancel that it refuses. It logs a fault by `failure_class`, at most one line a minute for each class and without the account or the request. Search for the class, because the message of these lines is the outbox's:
+
+- `authority_relay_limit`: Redis did not answer. The cancel was still sent.
+- `authority_relay_sign`: the cancel could not be signed, for example during a renewal. The client repeats it.
+- `authority_relay_send`: three attempts got no final answer. The stored request is sent again.
+- `authority_relay_record`: the cancel was sent or tried, but its copy could not be stored.
+- `authority_relay_panic`: a defect in the server. Report it.
+
+If you put a challenge page or a bot check in front of the server, exempt this route: its caller cannot answer one. The route allows 60 requests a minute for each source address, so users who share one address share that limit.
+
 ## Renew after a succession
 
 `concord-selfhost authority renew` signs with `root-keys/primary-a.pem` and `root-keys/primary-b.pem`, and it starts from the record of the current delegation, `ceremony/delegation-S.json`. Before it makes any key, it checks that both key files are the current generation's primaries, as `show-trust` prints them, and that the record's `product_root_gen` is the current generation. If you did not install the new primaries (step 5) or did not record the new generation's delegation (step 2), renew stops, says which one is wrong, and changes nothing. Fix it and run renew again.

@@ -74,18 +74,16 @@ func TestTheVerifiedStateDecides(t *testing.T) {
 	assert.Equal(t, uint64(1), f.member(t, held.ID).Status.Held)
 }
 
-// The list stopping to name an account only makes its head due.
+// The list no longer naming an account shows nothing: a status must.
 func TestAnUnlistedAccountStaysUntilAStatusShowsThatItLeft(t *testing.T) {
 	f := newFixture(t)
 	a := f.pending(t)
 	f.list(a.ID)
 	f.pass(t)
-	seen, _ := f.pass(t)
-	assert.Equal(t, []string{listPath + "?after="}, seen, "control: a fresh Member is not read again")
 
 	f.list()
 	f.answer[headPath(a.ID)] = code(http.StatusInternalServerError)
-	seen, _ = f.pass(t)
+	seen, _ := f.pass(t)
 	assert.Contains(t, seen, headPath(a.ID))
 	f.member(t, a.ID)
 
@@ -165,8 +163,7 @@ func TestOnlyACompleteRecentListSaysOutside(t *testing.T) {
 	f.m.now = func() time.Time { return listed.Add(listFresh + time.Nanosecond) }
 	assert.Equal(t, Unknown, f.answers(absent))
 	f.answer[listPath] = code(http.StatusInternalServerError)
-	seen, _ = f.pass(t)
-	assert.Equal(t, []string{listPath + "?after="}, seen, "a failed list makes no member due")
+	f.pass(t)
 	assert.Equal(t, Unknown, f.answers(absent), "a failed list does not count as one")
 	f.member(t, first)
 }
@@ -200,7 +197,7 @@ func TestAReplayedStatusShowsNothing(t *testing.T) {
 	delete(f.answer, headPath(a.ID))
 	f.pass(t)
 	want := f.member(t, a.ID)
-	f.list() // so every pass reads it
+	f.list()
 	replay(ac.EpsilonMs + 1)
 	_, signals = f.pass(t)
 	assert.Equal(t, stale, signals)
@@ -279,7 +276,7 @@ func TestARollbackKeepsTheHead(t *testing.T) {
 	f.list(a.ID)
 	f.pass(t)
 	want := f.member(t, a.ID)
-	f.list() // so every pass reads it
+	f.list()
 	old := f.r.NewAccount(t)
 	for name, change := range map[string]func(*ac.Status){
 		"a lower sequence": func(st *ac.Status) { *st = old.Status(); st.AccountID = a.ID },
@@ -427,7 +424,7 @@ func TestARenewalExtendsTheHead(t *testing.T) {
 	n := f.r.Current
 	n1 := f.r.NextDelegation(t)
 	f.list(a.ID, b.ID)
-	f.m.set[a.ID] = member{head: Head{}, chain: f.m.set[a.ID].chain} // due
+	f.m.set[a.ID] = member{head: Head{}, chain: f.m.set[a.ID].chain}
 	_, signals := f.pass(t)
 	assert.Equal(t, slices.Repeat([]string{ClassRetry + " authority monitor: delegation_unknown"}, 2), signals, "N+1 is not read yet")
 
@@ -443,7 +440,7 @@ func TestARenewalExtendsTheHead(t *testing.T) {
 	assert.Equal(t, uint64(2), f.member(t, a.ID).Result.DelegationSerial, "N's entry, then N+1's")
 	assert.Equal(t, uint64(1), f.member(t, b.ID).Result.DelegationSerial, "N's entry under N+1's status")
 
-	f.list() // both are due
+	f.list()
 	f.status[a.ID] = func(st *ac.Status) { st.DelegationSerial-- }
 	_, signals = f.pass(t)
 	assert.Equal(t, []string{ClassRetry + " authority monitor: status_superseded"}, signals, "N's status after N+1")
@@ -583,7 +580,7 @@ func TestTheChainsAreBounded(t *testing.T) {
 	f.list(a.ID, absent)
 	for size, want := range map[int]Answer{maxChainBytes - e.size: Member, maxChainBytes - e.size + 1: Unverified} {
 		f.m.set[absent] = member{size: size}
-		f.m.set[a.ID] = member{chain: e.chain, size: e.size} // due
+		f.m.set[a.ID] = member{chain: e.chain, size: e.size}
 		_, signals := f.pass(t)
 		full := slices.Contains(signals, ClassIncomplete+" authority monitor: bytes")
 		assert.Equal(t, want, f.answers(a.ID), "%d", size)
@@ -592,19 +589,18 @@ func TestTheChainsAreBounded(t *testing.T) {
 	}
 }
 
-// An old status is read again before the head is due for another cause.
-func TestAnOldStatusIsReadAgain(t *testing.T) {
+// A member that moved is found by the next pass, although the list names it as
+// before.
+func TestAMovedMemberIsReadByTheNextPass(t *testing.T) {
 	f := newFixture(t)
 	a := f.pending(t)
-	a.Publish(t, a.ReplaceRoot(t)) // disputed: no activation time
 	f.list(a.ID)
 	f.pass(t)
-	asOf := time.UnixMilli(int64(f.member(t, a.ID).Status.AsOfMs)) // #nosec G115 -- a fixture's millisecond time
-	for after, reads := range map[time.Duration]int{staleMs * time.Millisecond: 0, (staleMs + 1) * time.Millisecond: 1} {
-		f.m.now = func() time.Time { return asOf.Add(after) }
-		seen, _ := f.pass(t)
-		assert.Len(t, seen, 1+reads, "%s", after)
-	}
+	f.member(t, a.ID)
+	a.Publish(t, a.CancelByRoot(t))
+	a.Publish(t, a.ReplaceRoot(t))
+	f.pass(t)
+	assert.Equal(t, a.Status().HeadEntryDigest, f.member(t, a.ID).Status.HeadEntryDigest)
 }
 
 func TestLookupDuringPasses(t *testing.T) {

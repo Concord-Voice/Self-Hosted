@@ -1,7 +1,7 @@
 # Account-Authority Client: Head Monitor — Design
 
 **Date:** 2026-12-24
-**Status:** Accepted. Parts A and B are built. Of the changes in § 5 of [Cancel Relay](2026-12-24-authority-cancel-relay-design.md), part B already has the `Lane` of `History`; the others land with the relay.
+**Status:** Accepted. Parts A and B are built. The changes in § 5 of [Cancel Relay](2026-12-24-authority-cancel-relay-design.md) are built too.
 **Builds on:** [Enroll New Accounts](2026-12-22-authority-enroll-new-design.md), [Signer Poll and CAK Fence](2026-12-21-authority-signer-poll-design.md), [Client Wiring](2026-12-20-authority-client-wiring-design.md)
 
 ---
@@ -61,7 +61,7 @@ No migration, route, environment variable or dependency.
 package send // GETs on LaneMain, History on ln; leader only: the walk moves on after not_leader
 
 // Each refuses an id that is not a canonical lowercase UUID before any I/O.
-func (c *Client) Head(ctx context.Context, accountID string) (ac.Head, error)
+func (c *Client) Head(ctx context.Context, ln Lane, accountID string) (ac.Head, error)
 func (c *Client) History(ctx context.Context, ln Lane, accountID string, afterSeq uint64) (ac.History, error) // part B
 func (c *Client) PendingHeads(ctx context.Context, after string) (ac.PendingHeads, error) // part B; after "" starts
 type StatusError struct { Status int; Code string } // not 200; Code is an enum value or "unreadable"
@@ -147,7 +147,7 @@ A pass runs on its own goroutine behind its own buffer-of-one signal, so it dela
 
 1. **Trust.** With no published trust, return.
 2. **List.** Read `GET /v1/pending-heads` from the first page to the last. Add each new id as unverified. If the list ends early, on an error or at a bound, keep what was added and mark this list incomplete. Publish.
-3. **Choose.** A head is due when it is unverified, when the complete list no longer names it, when its activation time passed, or when its `as_of` is older than 30 minutes. Take the 64 least recently tried.
+3. **Choose.** Take the 64 accounts of the set that were tried least recently, members included. The list names accounts and not heads, so a member whose head moved is found only by reading it.
 4. **Read and verify.** For each, `GET head`. Decode the status to learn its sequence. This is only a hint, because `VerifyChain` judges the status itself. If it is not above the retained head, verify with no bundle. If it is one above, verify with `latest_bundle`. If it is 2 to 100 above, read one history page and verify the entries up to that sequence. If it is further, read no history; the head does not verify (`chain_behind`).
 5. **Apply.** Keep the new `ChainHead`, drop an account that left the set, and publish once at the end.
 
@@ -186,7 +186,7 @@ A full set is refreshed in 64 passes, about 32 minutes. A head is typically a fe
 | Authority unreachable, `not_leader` on every node, or any 503 (such as `not_ready`, `busy` or `store`) | The pass ends. Verified heads stay `Member`; 2 minutes after the last complete list, every account outside the set reads `Unknown` | The binding moves to the back, then the run ends |
 | Any other error for one account | That account is tried last next time; the pass goes on | The binding moves to the back; the run goes on |
 | Malformed answer, bad signature, wrong realm or account, or a field that does not match the chain | The head is not taken, the old one stays, `authority_head_refused` | Inconclusive. An answer that is not a readable `head`, or is over its cap, is handled as "any other error" above |
-| Malformed or oversize `pending-heads` | The list is incomplete, `authority_monitor_read`, no event; the pass goes on with the heads that are due | Not applicable |
+| Malformed or oversize `pending-heads` | The list is incomplete, `authority_monitor_read`, no event; the pass goes on with the set | Not applicable |
 | `delegation_unknown`, `status_superseded` (a renewal in progress), `status_future`, `status_expired`, `status_stale_tau` (monitor only), `chain_behind` (the head moved between two reads, or is more than 100 entries ahead, which does not clear by itself) | Retried on a later pass, no event | Inconclusive |
 | `fork` against a retained head or the stored result | The head stays, `authority_head_rollback` | Forked |
 | `fork` with no retained head | As a bad signature | Not applicable |

@@ -1296,12 +1296,44 @@ credential-epoch fence and issuance binding require. Every read inside it runs o
   (`credepoch.GuardFamilyTx`, users `FOR SHARE`), so a revoked or stale session answers
   401. Both refuse an account whose `registered_at` is more than 7 days old with 403
   `authority_enroll_not_eligible`.
-- **Server closure.** `cmd/server` now reaches `sign/txsign`, `sign/internal/cak` and
-  `sign/internal/authz`, and never `sign/relaysign` or the authority's `store`. It admits the authority's `signer` package only through `sign/internal/cak`: `signer` is
+- **Server closure.** `cmd/server` now reaches `sign/txsign`, `sign/relaysign` (through
+  `internal/authorityrelay` alone), `sign/internal/cak` and `sign/internal/authz`, and never
+  the authority's `store`. It admits the authority's `signer` package only through `sign/internal/cak`: `signer` is
   an in-memory P-384 primitive whose imports are the standard library and
   `authoritycontract`. `TestOnlyTheServerDependsOnTheClient` pins both facts.
   `internal/api` reaches no client package; it talks to enrollment through the
-  `users.AuthorityEnroller` interface.
+  `users.AuthorityEnroller` interface and to the relay through an `http.Handler`.
+
+## Account authority cancel relay
+
+`POST /api/v1/authority/relay` (`internal/authorityrelay`) is open to strangers and leads to
+a signature. The owner of an account may be signed out when a thief replaces its root key.
+
+- **One answer.** Every body that passes the IP limit gets the same 202, malformed and
+  oversize ones included. The handler queues the body and answers; it never decodes it or
+  reads account state. A 400, or a reply that waits for a check, would tell a stranger which
+  accounts have a pending change.
+- **No trace of a refusal.** The worker drops what it refuses with no log line, event or
+  metric. Only a fault after the signature check, a live read that fails or does not
+  verify (the monitor's own classes and events) and a worker's panic are logged, by class.
+  Never log an account id, request id, digest or byte of the intent.
+- **The signature comes before the mark and the bucket.** The relay verifies
+  `sig_current_root` under the root of the verified head first. Otherwise a stranger could
+  hold an account's in-flight mark or use up its 30 cancels a minute, and so block the owner.
+- **No database.** `TestTheRelayReachesNoDatabase` pins that the package reaches neither
+  `database/sql` nor `lib/pq`. The outbox row is written after the send, through
+  `Running.RecordCancel`, so a database that is down or hostile cannot stop a cancel.
+  At most a quarter of the workers may wait for it, because `lib/pq` can outlast a context.
+- **A cancel the authority must refuse is neither sent nor counted.** The authority stores a
+  refusal as the final answer for the request id, and the account's bucket is the owner's.
+  `cancels` checks the head's positions, the expiry has both bounds, and a 409 is taken off
+  the bucket. A new refusal at the authority needs its check here.
+- **Equal work.** Every well-formed body costs one P-384 verification, against a decoy root
+  when no head matches. Do not return before it.
+- **Its own connections.** `send.LaneCancel` carries cancels only and `send.LaneLiveRead`
+  live reads only. The outbox stores no row on either. At most half of the workers may
+  wait for a live read, so a stranger's bad cancels leave workers for a cancel of a head in
+  memory, which needs no read.
 
 ## Voice moderation authority
 

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"database/sql"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/tlspin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/outbox"
@@ -133,7 +135,7 @@ func TestStartReportsARefusalThroughTheCallersEmitter(t *testing.T) {
 	node.StartTLS()
 	t.Cleanup(node.Close)
 
-	env := realmEnv(t, r, node.URL)
+	env := r.ClientEnv(t, node.URL)
 	cfg, err := authorityclient.LoadConfig(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
 	require.NoError(t, err)
 	require.NotNil(t, cfg)
@@ -190,6 +192,85 @@ func TestRunningDeliverMapsPending(t *testing.T) {
 	require.Error(t, err)
 	_, err = (&Running{log: log}).Deliver(t.Context(), key.AccountID.String(), key.RequestID.String())
 	require.Error(t, err, "no worker, no delivery")
+}
+
+// A relayed cancel is stored as a pending row, which the worker resolves with
+// the authority's answer to its repeat. What is stored already stays as it is.
+func TestRecordCancelStoresARowForTheWorker(t *testing.T) {
+	if os.Getenv("DATABASE_URL") == "" {
+		t.Skip("DATABASE_URL must explicitly select an isolated database")
+	}
+	db, _ := testdb.SetupTestDB(t)
+	admin := testdb.AdminDB(t)
+	truncate := func() {
+		_, err := admin.Exec(`TRUNCATE authority_outbox`)
+		require.NoError(t, err)
+	}
+	truncate()
+	t.Cleanup(truncate)
+
+	a := newRealm(t).NewAccount(t)
+	a.Publish(t, a.EnrollNew(t))
+	a.Publish(t, a.ReplaceRoot(t))
+	first := a.CancelByRoot(t)
+	in := first.Parts.Intent
+	refused := ac.Refused{RequestID: in.RequestID, Code: string(ac.RefusalExpired)}.Encode()
+	require.NotNil(t, refused)
+	log, _ := newLog()
+	w, err := newWorker(db, answer{http.StatusOK, refused}, newHooks(securityevent.Discard, log, time.Now), outbox.Receipts{})
+	require.NoError(t, err)
+	running := &Running{db: db, log: log, w: w}
+	stored := func() (body []byte, row []string) {
+		// Exactly one row: Scan reads the first and the count proves the rest.
+		var n int
+		row = make([]string, 5)
+		require.NoError(t, db.QueryRow(`SELECT COUNT(*) OVER (), body, state, lane, endpoint, op, encode(intent_digest, 'hex')
+			FROM authority_outbox`).Scan(&n, &body, &row[0], &row[1], &row[2], &row[3], &row[4]))
+		require.Equal(t, 1, n)
+		return body, row
+	}
+
+	require.NoError(t, running.RecordCancel(t.Context(), first.Bytes))
+	body, row := stored()
+	assert.Equal(t, first.Bytes, body)
+	assert.Equal(t, []string{"pending", "main", "transactions", ac.OpCancelPending,
+		hex.EncodeToString(ac.Digest(first.Parts.Submit.Intent))}, row)
+
+	again := a.Build(t, authoritytest.Spec{Op: ac.OpCancelPending, RootSigns: true, RequestID: in.RequestID})
+	require.NotEqual(t, first.Bytes, again.Bytes)
+	require.NoError(t, running.RecordCancel(t.Context(), again.Bytes))
+	body, _ = stored()
+	assert.Equal(t, first.Bytes, body)
+
+	got, err := running.Deliver(t.Context(), in.AccountID, in.RequestID)
+	require.NoError(t, err)
+	assert.Equal(t, string(outbox.StateRefused), got)
+	require.NoError(t, running.RecordCancel(t.Context(), first.Bytes), "a resolved row too")
+
+	require.Error(t, running.RecordCancel(t.Context(), []byte("not a submit")))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Error(t, running.RecordCancel(ctx, a.CancelByRoot(t).Bytes))
+	stored()
+
+	// A database that refuses the row, or its commit, is reported.
+	t.Cleanup(func() {
+		_, err := admin.Exec(`DROP FUNCTION IF EXISTS relay_test_refuse() CASCADE`)
+		assert.NoError(t, err)
+	})
+	_, err = admin.Exec(`CREATE FUNCTION relay_test_refuse() RETURNS trigger
+		LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'relay_test_refuse'; END $$`)
+	require.NoError(t, err)
+	for _, tc := range []struct{ trigger, want string }{
+		{`CREATE CONSTRAINT TRIGGER relay_test_refuse AFTER INSERT ON authority_outbox DEFERRABLE INITIALLY DEFERRED`, "commit the cancel's row"},
+		{`CREATE TRIGGER relay_test_refuse BEFORE INSERT ON authority_outbox`, "relay_test_refuse"},
+	} {
+		_, err = admin.Exec(`DROP TRIGGER IF EXISTS relay_test_refuse ON authority_outbox; ` + tc.trigger +
+			` FOR EACH ROW EXECUTE FUNCTION relay_test_refuse()`)
+		require.NoError(t, err)
+		require.ErrorContains(t, running.RecordCancel(t.Context(), a.CancelByRoot(t).Bytes), tc.want)
+		stored()
+	}
 }
 
 // storeRow inserts one pending row and returns its key.

@@ -52,9 +52,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f := &fixture{accounts: map[string]*authoritytest.Account{}, status: map[string]func(*ac.Status){},
 		answer: map[string]http.HandlerFunc{}}
-	f.r = authoritytest.NewRealm(t, func(d *ac.Delegation) {
-		d.Scope = slices.DeleteFunc(d.Scope, func(s string) bool { return s == ac.OpEnrollExisting })
-	})
+	f.r = authoritytest.ClientRealm(t)
 	f.start(t, map[string]http.HandlerFunc{
 		"GET /v1/pending-heads":         f.route(f.serveList),
 		"GET /v1/accounts/{id}/head":    f.route(func(w http.ResponseWriter, r *http.Request) { f.serveHead(t, w, r) }),

@@ -4,10 +4,10 @@
 // leader, and the contract's size caps on every body.
 //
 // It sends the bytes it is given and signs no authorization. It imports
-// nothing under authorityclient/sign, so a retry can only resend bytes that
-// were already stored; the only signature it makes is its own TLS client
-// certificate, minted by New. It
-// starts no goroutine of its own and polls nothing: every connection is made
+// nothing under authorityclient/sign, so a retry can only resend the same
+// bytes: the outbox's are stored before they are sent, the cancel relay's only
+// after. The one signature it makes is its own TLS client certificate, minted
+// by New. It starts no goroutine of its own and polls nothing: every connection is made
 // by a caller's request. The authority TLS points it pins can be replaced
 // while it runs (Repin).
 package send
@@ -42,10 +42,14 @@ import (
 type Lane int
 
 // The lanes. Registration has a small reservation of its own, so a backlog
-// on the main lane never holds up a new account.
+// on the main lane never holds up a new account. The cancel relay has one
+// connection for its cancels and another for the live reads that strangers can
+// cause, so neither a backlog nor those reads hold up a cancel.
 const (
 	LaneMain Lane = iota + 1
 	LaneRegistration
+	LaneCancel
+	LaneLiveRead
 )
 
 // Endpoint is an authority route Post may send to.
@@ -73,6 +77,10 @@ const (
 	mainSlots        = 8
 	registrationSlot = 2
 )
+
+// laneSlots is each lane's share: its calls in flight, and its connections to
+// one node. The authority design allows this server 16 in all.
+var laneSlots = map[Lane]int{LaneMain: mainSlots, LaneRegistration: registrationSlot, LaneCancel: 1, LaneLiveRead: 1}
 
 const (
 	// MaxNodes is how many authority URLs a Client takes.
@@ -149,8 +157,10 @@ var (
 	errSwitched  = errors.New("send: the node switched protocols")
 )
 
-// StatusError is a read answered with a status other than 200. Code is the
-// error envelope's code, an enum value and never free text, or "unreadable".
+// StatusError is a read answered with a status other than 200, or a relayed
+// cancel's answer that a repeat may change. Code is the error envelope's code,
+// an enum value and never free text, or "unreadable", as it always is for a
+// cancel.
 type StatusError struct {
 	Status int
 	Code   string
@@ -176,11 +186,11 @@ type lane struct {
 	attempt time.Duration
 }
 
-// generation is one set of authority TLS points and the two pools built for
-// it. It never changes once built: Repin builds a new one and swaps it in.
+// generation is one set of authority TLS points and the pools built for it, one
+// a lane. It never changes once built: Repin builds a new one and swaps it in.
 type generation struct {
-	main, reg *http.Client
-	points    [][]byte // sorted, without duplicates, owned by the generation
+	pools  map[Lane]*http.Client
+	points [][]byte // sorted, without duplicates, owned by the generation
 }
 
 // retired is a generation Repin replaced, and when.
@@ -193,8 +203,7 @@ type retired struct {
 type Client struct {
 	urls   []string
 	leader atomic.Int64 // index into urls of the node that last answered as leader
-	main   *lane
-	reg    *lane
+	lanes  map[Lane]*lane
 	cert   tls.Certificate // minted by New; every generation presents it
 	gen    atomic.Pointer[generation]
 
@@ -215,8 +224,10 @@ func New(urls []string, cpTLSKey *ecdsa.PrivateKey, authorityPoints [][]byte) (*
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{urls: slices.Clone(urls), main: newLane(LaneMain, mainSlots), reg: newLane(LaneRegistration, registrationSlot),
-		cert: cert, now: time.Now}
+	c := &Client{urls: slices.Clone(urls), lanes: map[Lane]*lane{}, cert: cert, now: time.Now}
+	for ln, slots := range laneSlots {
+		c.lanes[ln] = &lane{id: ln, slots: make(chan struct{}, slots), attempt: attemptTimeout}
+	}
 	g, err := c.newGeneration(pointSet(authorityPoints))
 	if err != nil {
 		return nil, fmt.Errorf("send: the authority TLS points: %w", err)
@@ -226,7 +237,7 @@ func New(urls []string, cpTLSKey *ecdsa.PrivateKey, authorityPoints [][]byte) (*
 }
 
 // Repin makes authorityPoints the points every call that starts from now on
-// pins. It builds a new generation of both pools from the certificate New
+// pins. It builds a new generation of every pool from the certificate New
 // minted, swaps it in, and closes the old generation's idle connections. A
 // call already walking keeps the generation it started with, so it finishes
 // on the points it started with. The same set, in any order, changes nothing.
@@ -282,30 +293,23 @@ func pointSet(points [][]byte) [][]byte {
 	return slices.CompactFunc(out, bytes.Equal)
 }
 
-// newGeneration builds both pools for pts, which pointSet made.
+// newGeneration builds every lane's pool for pts, which pointSet made.
 func (c *Client) newGeneration(pts [][]byte) (*generation, error) {
 	tc, err := tlspin.ClientConfig(c.cert, pts)
 	if err != nil {
 		return nil, err
 	}
-	return &generation{main: newHTTPClient(tc, mainSlots), reg: newHTTPClient(tc, registrationSlot), points: pts}, nil
-}
-
-// client is the generation's pool for ln.
-func (g *generation) client(ln Lane) *http.Client {
-	if ln == LaneRegistration {
-		return g.reg
+	g := &generation{pools: map[Lane]*http.Client{}, points: pts}
+	for ln, slots := range laneSlots {
+		g.pools[ln] = newHTTPClient(tc, slots)
 	}
-	return g.main
+	return g, nil
 }
 
 func (g *generation) closeIdle() {
-	g.main.CloseIdleConnections()
-	g.reg.CloseIdleConnections()
-}
-
-func newLane(id Lane, slots int) *lane {
-	return &lane{id: id, slots: make(chan struct{}, slots), attempt: attemptTimeout}
+	for _, hc := range g.pools {
+		hc.CloseIdleConnections()
+	}
 }
 
 // newHTTPClient is a pool of at most slots connections per node. HTTP/1.1
@@ -344,14 +348,10 @@ func (l *lane) acquire(ctx context.Context) (release func(), err error) {
 
 // lane is the lane ln names.
 func (c *Client) lane(ln Lane) (*lane, error) {
-	switch ln {
-	case LaneMain:
-		return c.main, nil
-	case LaneRegistration:
-		return c.reg, nil
-	default:
-		return nil, errLane
+	if l := c.lanes[ln]; l != nil {
+		return l, nil
 	}
+	return nil, errLane
 }
 
 // Post sends body to ep on ln's lane and returns the status and body of the
@@ -387,7 +387,7 @@ func (c *Client) Post(ctx context.Context, ln Lane, ep Endpoint, body []byte) (s
 // answers it, so the walk moves only past a node that cannot be reached, and
 // the leader cache moves only to a node that reports itself leader.
 func (c *Client) Signer(ctx context.Context) (ac.Signer, error) {
-	idx, body, err := c.get(ctx, c.main, signerPath, signerCap)
+	idx, body, err := c.get(ctx, c.lanes[LaneMain], signerPath, signerCap)
 	if err != nil {
 		return ac.Signer{}, err
 	}
@@ -401,15 +401,19 @@ func (c *Client) Signer(ctx context.Context) (ac.Signer, error) {
 	return s, nil
 }
 
-// Head is one read of GET /v1/accounts/{id}/head on the main lane, decoded
-// and not verified. Only the leader answers it, so the walk moves past a
+// Head is one read of GET /v1/accounts/{id}/head on ln's lane, decoded and not
+// verified. Only the leader answers it, so the walk moves past a
 // standby and the leader cache moves to the node that answered. An accountID
 // that is not a canonical lowercase UUID is refused before any I/O.
-func (c *Client) Head(ctx context.Context, accountID string) (ac.Head, error) {
+func (c *Client) Head(ctx context.Context, ln Lane, accountID string) (ac.Head, error) {
+	l, err := c.lane(ln)
+	if err != nil {
+		return ac.Head{}, err
+	}
 	if !canonicalID(accountID) {
 		return ac.Head{}, errAccountID
 	}
-	return leaderRead(ctx, c, c.main, "/v1/accounts/"+accountID+"/head", headCap, ac.DecodeHead)
+	return leaderRead(ctx, c, l, "/v1/accounts/"+accountID+"/head", headCap, ac.DecodeHead)
 }
 
 // History is one page of GET /v1/accounts/{id}/history on ln's lane: at most
@@ -439,7 +443,7 @@ func (c *Client) PendingHeads(ctx context.Context, after string) (ac.PendingHead
 	if after != "" && !canonicalID(after) {
 		return ac.PendingHeads{}, errAccountID
 	}
-	return leaderRead(ctx, c, c.main, "/v1/pending-heads?after="+after, pendingHeadsCap, ac.DecodePendingHeads)
+	return leaderRead(ctx, c, c.lanes[LaneMain], "/v1/pending-heads?after="+after, pendingHeadsCap, ac.DecodePendingHeads)
 }
 
 func canonicalID(id string) bool {
@@ -487,8 +491,8 @@ func (c *Client) get(ctx context.Context, l *lane, path string, limit int) (int,
 // that answered 503 not_leader, and returns the first other answer with its
 // node's index. A cancelled ctx or an oversize answer ends the walk. A node
 // that timed out or dropped the connection may still have committed the
-// request; the next node is sent the same stored bytes under the same request
-// id, so it answers not_leader or with the committed outcome.
+// request; the next node is sent the same bytes under the same request id, so
+// it answers not_leader or with the committed outcome.
 //
 // The walk loads one generation once it holds its slot and keeps it to the
 // end, so a Repin during the walk changes only the calls that start after it.
@@ -498,7 +502,7 @@ func (c *Client) walk(ctx context.Context, l *lane, limit int, newReq func(base 
 		return 0, 0, nil, err
 	}
 	defer release()
-	hc := c.gen.Load().client(l.id)
+	hc := c.gen.Load().pools[l.id]
 	start := int(c.leader.Load())
 	var last error
 	// certFailed is a node that failed its certificate check. The final

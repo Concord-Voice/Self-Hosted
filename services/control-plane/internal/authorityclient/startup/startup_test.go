@@ -3,8 +3,6 @@ package startup
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/x509"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
@@ -17,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -481,7 +478,7 @@ func startUnreachable(t *testing.T, log *slog.Logger, enrollment func(*Running) 
 	if runtime.GOOS != "linux" {
 		t.Skip("credentials are read only on Linux (credfile)")
 	}
-	env := realmEnv(t, newRealm(t), "https://authority.invalid")
+	env := newRealm(t).ClientEnv(t, "https://authority.invalid")
 	cfg, err := authorityclient.LoadConfig(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
 	require.NoError(t, err)
 	db, err := sql.Open("postgres", "host=/nonexistent-concord-test-socket dbname=x sslmode=disable")
@@ -876,41 +873,7 @@ func TestRunWaitsForItsFunctionToReturn(t *testing.T) {
 	wait() // a second wait returns too
 }
 
-// newRealm is a test realm that no longer grants enroll_existing, as a
-// realm's delegation must before its client starts.
-func newRealm(t *testing.T) *authoritytest.Realm {
-	t.Helper()
-	return authoritytest.NewRealm(t, func(d *ac.Delegation) {
-		d.Scope = slices.DeleteFunc(d.Scope, func(s string) bool { return s == ac.OpEnrollExisting })
-	})
-}
-
-// realmEnv writes r's anchors, trust file and credentials and returns the
-// environment that names them, with url as the one authority.
-func realmEnv(t *testing.T, r *authoritytest.Realm, url string) map[string]string {
-	t.Helper()
-	pub, creds := t.TempDir(), t.TempDir()
-	require.NoError(t, os.Chmod(creds, 0o700)) // #nosec G302 -- a credentials directory is 0700
-	write := func(dir, name string, b []byte, mode os.FileMode) string {
-		p := filepath.Join(dir, name)
-		require.NoError(t, os.WriteFile(p, b, 0o600))
-		require.NoError(t, os.Chmod(p, mode))
-		return p
-	}
-	for name, k := range map[string]*ecdsa.PrivateKey{"cak": r.CAK, "cp-tls-key": r.CPTLS} {
-		der, err := x509.MarshalPKCS8PrivateKey(k)
-		require.NoError(t, err)
-		write(creds, name, der, 0o400)
-	}
-	trust := ac.TrustEnvelope{Items: [][]byte{r.Current.Signed}}.Encode()
-	require.NotNil(t, trust)
-	return map[string]string{
-		authorityclient.EnvURLs:           url,
-		authorityclient.EnvAnchorsPath:    write(pub, "anchors", r.AnchorBytes, 0o644),
-		authorityclient.EnvTrustPath:      write(pub, "trust", trust, 0o644),
-		authorityclient.EnvCredentialsDir: creds,
-	}
-}
+func newRealm(t *testing.T) *authoritytest.Realm { return authoritytest.ClientRealm(t) }
 
 // TestStartRunsTheWorkerUntilTheContextEnds starts the real client and worker
 // on a database that cannot be reached: the worker's first claim fails and
@@ -920,7 +883,7 @@ func TestStartRunsTheWorkerUntilTheContextEnds(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("credentials are read only on Linux (credfile)")
 	}
-	env := realmEnv(t, newRealm(t), "https://authority.invalid")
+	env := newRealm(t).ClientEnv(t, "https://authority.invalid")
 	cfg, err := authorityclient.LoadConfig(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
 	require.NoError(t, err)
 	require.NotNil(t, cfg)

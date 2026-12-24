@@ -161,6 +161,28 @@ func TestRepinInFlightCallFinishes(t *testing.T) {
 	})
 }
 
+// A repin covers every lane: it closes the lane's idle connection, and the
+// lane's next call pins the new points.
+func TestRepinCoversEveryLane(t *testing.T) {
+	a, b := newNode(t, answer(http.StatusOK, okBody)), newNode(t, answer(http.StatusOK, okBody))
+	c := newClient(t, []string{a.srv.URL}, a)
+	post := func(ln Lane) error {
+		_, _, err := c.Post(ctx(t), ln, EndpointTransactions, []byte("x"))
+		return err
+	}
+	for ln := range laneSlots {
+		require.NoError(t, post(ln))
+	}
+	require.NoError(t, c.Repin([][]byte{point(t, b.key)}))
+	assert.Eventually(t, func() bool { return a.closed.Load() == int64(len(laneSlots)) }, 5*time.Second, 10*time.Millisecond)
+	for ln := range laneSlots {
+		aim(c, a)
+		require.ErrorIs(t, post(ln), ErrCertificate)
+		aim(c, b)
+		require.NoError(t, post(ln))
+	}
+}
+
 // TestRepinKeepsRegistrationSlot pins that the slots live on the Client, not
 // on a generation: a repin does not hand out a fresh reservation.
 func TestRepinKeepsRegistrationSlot(t *testing.T) {
@@ -303,7 +325,7 @@ func TestRetiredConnNotReused(t *testing.T) {
 	// flag, so its connection goes back to the old pool.
 	req, err := http.NewRequestWithContext(ctx(t), http.MethodPost, a.srv.URL+string(EndpointTransactions), strings.NewReader("x"))
 	require.NoError(t, err)
-	resp, err := old.main.Do(req)
+	resp, err := old.pools[LaneMain].Do(req)
 	require.NoError(t, err)
 	_, err = io.Copy(io.Discard, resp.Body)
 	require.NoError(t, err)
