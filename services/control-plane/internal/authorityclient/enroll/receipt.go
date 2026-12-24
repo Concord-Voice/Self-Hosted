@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 
@@ -22,6 +23,7 @@ const (
 	classReceiptSuperseded = "enroll_receipt_superseded"
 	classReceiptOrphan     = "enroll_receipt_orphan"
 	classReceiptStale      = "enroll_receipt_stale"
+	classCoverInconclusive = "enroll_cover_inconclusive"
 )
 
 // The recorded outbox states a receipt acts on.
@@ -160,7 +162,7 @@ func (e *Enroller) Apply(ctx context.Context, tx *sql.Tx, body []byte, state str
 	if err != nil {
 		return "", err
 	}
-	b, ours, err := lockBinding(ctx, tx, s)
+	b, ours, err := lockBinding(ctx, tx, s, receiptNone, receiptUnverified)
 	if err != nil {
 		return "", err
 	}
@@ -181,9 +183,50 @@ func (e *Enroller) Apply(ctx context.Context, tx *sql.Tx, body []byte, state str
 	}
 }
 
-// lockBinding locks s's binding FOR UPDATE and reports whether it is this
-// receipt's: pending under s's request, with receipt none or unverified.
-func lockBinding(ctx context.Context, tx *sql.Tx, s stored) (bound, bool, error) {
+// applyCovered is Apply for a binding whose receipt is superseded, with
+// status, the account's signed status read before tx began. A verified status
+// opens the checks every activation passes. Any other verdict leaves the
+// binding pending and moves it to the back of the batch: a status can open a
+// superseded receipt, never block it. It does nothing unless the binding is
+// still pending under the stored request with receipt superseded.
+func (e *Enroller) applyCovered(ctx context.Context, tx *sql.Tx, body []byte, state string, outcome, status []byte) (string, error) {
+	s, err := decodeStored(body)
+	if err != nil {
+		return "", err
+	}
+	b, ours, err := lockBinding(ctx, tx, s, receiptSuperseded)
+	if err != nil {
+		return "", err
+	}
+	if !ours {
+		e.log.Info("account authority enrollment sweep found its binding no longer superseded under it",
+			"request_id", s.request.String(), "class", classReceiptStale)
+		return "", nil
+	}
+	if state != stateCommitted {
+		return "", errors.New("enroll: a superseded receipt whose stored answer is not committed")
+	}
+	c, err := ac.CheckCommitted(outcome)
+	if err != nil {
+		return "", fmt.Errorf("enroll: read the stored answer: %w", err)
+	}
+	signal := ""
+	verdict, reason := e.live.VerifyCovered(bundleOf(s.sub, c), s.in.RealmID, s.in.AccountID, status)
+	switch verdict {
+	case authorityclient.VerdictVerified:
+		return e.activateTx(ctx, tx, s, b, c)
+	case authorityclient.VerdictForked:
+		signal = authorityclient.SignalHeadRollback
+	default:
+		e.log.Warn("account authority status does not cover the superseded enrollment",
+			"request_id", s.request.String(), "class", classCoverInconclusive, "reason", string(reason))
+	}
+	return signal, writeOne(ctx, tx, receiptMarkSQL, b.user, b.requestID, receiptSuperseded)
+}
+
+// lockBinding locks s's binding FOR UPDATE and reports whether it is the
+// caller's: pending under s's request, with one of receipts.
+func lockBinding(ctx context.Context, tx *sql.Tx, s stored, receipts ...string) (bound, bool, error) {
 	var (
 		b              bound
 		realm, request sql.NullString
@@ -197,7 +240,7 @@ func lockBinding(ctx context.Context, tx *sql.Tx, s stored) (bound, bool, error)
 	if err != nil {
 		return bound{}, false, fmt.Errorf("enroll: lock the key binding: %w", err)
 	}
-	if b.status != keystatus.Pending || (b.receipt != receiptNone && b.receipt != receiptUnverified) ||
+	if b.status != keystatus.Pending || !slices.Contains(receipts, b.receipt) ||
 		!sameUUID(request.String, s.request.String()) {
 		return bound{}, false, nil
 	}
@@ -206,8 +249,7 @@ func lockBinding(ctx context.Context, tx *sql.Tx, s stored) (bound, bool, error)
 }
 
 // committedTx acts on a committed answer, in the order of decision 15: the
-// verdict, then the fields, then, under the locks, the key version and the
-// credential epoch the binding recorded at submit.
+// verdict, then activateTx's checks.
 func (e *Enroller) committedTx(ctx context.Context, tx *sql.Tx, s stored, b bound, outcome []byte) (string, error) {
 	c, err := ac.CheckCommitted(outcome)
 	if err != nil {
@@ -232,12 +274,18 @@ func (e *Enroller) committedTx(ctx context.Context, tx *sql.Tx, s stored, b boun
 	default:
 		return refuseTx(ctx, tx, b)
 	}
+	return e.activateTx(ctx, tx, s, b, c)
+}
+
+// activateTx is the rest of decision 15 for an answer whose verdict is
+// verified, and the only path to active: the fields, then, under the locks,
+// the key version and the credential epoch the binding recorded at submit.
+func (e *Enroller) activateTx(ctx context.Context, tx *sql.Tx, s stored, b bound, c ac.Committed) (string, error) {
 	if !verifiedFieldsHold(b, s, c) {
 		return refuseTx(ctx, tx, b)
 	}
-
 	var keyVersion int64
-	err = tx.QueryRowContext(ctx, receiptKeySQL, b.user).Scan(&keyVersion)
+	err := tx.QueryRowContext(ctx, receiptKeySQL, b.user).Scan(&keyVersion)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return blockTx(ctx, tx, b, reasonKeyMoved, authorityclient.SignalReceiptRefused)

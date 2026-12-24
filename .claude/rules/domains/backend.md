@@ -1252,6 +1252,7 @@ credential-epoch fence and issuance binding require. Every read inside it runs o
 | Submit | users `FOR SHARE` (`GuardFamilyTx`, then `TxSign`'s `GuardTx` on the held row) → outbox advisory key and row (`ClaimForWriteTx`) → binding `FOR UPDATE` → public_keys `FOR SHARE` → outbox INSERT |
 | Receipt | users `FOR SHARE` (`Prepare`) → outbox row (`RecordOutcomeTx` UPDATE) → binding `FOR UPDATE` → public_keys `FOR SHARE` |
 | Sweep | users `FOR SHARE` → outbox read, no lock (`ReadFinalTx`) → binding `FOR UPDATE` → public_keys `FOR SHARE` |
+| Superseded sweep | the authority's head read, before the transaction → then the sweep's order |
 | Sign-up | new users row → user_keys → public_keys INSERT (the trigger finds no binding) → binding INSERT (`MarkRegisteredTx`) |
 | `ReplaceMyKeys` | users `FOR NO KEY UPDATE` → binding `FOR SHARE` (`RefuseIfBoundTx`) → user_keys → public_keys (trigger: binding `FOR SHARE`) |
 | `RecoveryResetAccount` | users `FOR NO KEY UPDATE` → its existing chain → binding `FOR UPDATE` (`SupersedeTx` in `recoveryWritesTx`) → user_keys → public_keys (trigger) |
@@ -1260,7 +1261,7 @@ credential-epoch fence and issuance binding require. Every read inside it runs o
 - **The one inversion is safe.** The fence trigger reads the binding after the
   `public_keys` row lock, against the order above. Only a key writer runs it, and every key
   writer holds `users` `FOR NO KEY UPDATE`. That conflicts with the `FOR SHARE` that the
-  challenge, the submit, the receipt and the sweep take first. So a key writer and a
+  challenge, the submit, the receipt and the sweeps take first. So a key writer and a
   binding transaction for one account never hold locks at once, and no cycle can form.
   Sign-up's new `users` row is invisible to every other transaction until it commits. Do
   not add a key writer that skips the `users` lock: it would break this argument.
@@ -1270,15 +1271,22 @@ credential-epoch fence and issuance binding require. Every read inside it runs o
   row. A locking read would take the outbox row after the binding row, against the order.
   An outcome another transaction has not committed is not seen, so the demote is refused,
   which fails closed.
+- **No network call inside the transaction.** `SweepSuperseded` clears a receipt that a
+  delegation renewal overtook. It reads the account's head from the authority before it
+  begins its transaction, so a slow authority never holds a row lock or a pool connection.
+  The status may be stale once the locks are held. An unverified one leaves the binding
+  `pending`. A verified one opens the receipt's usual checks, which activate the binding or
+  block it. The lock order is the sweep's.
 - **The freshness check stays out of it.** The distribution transaction
   (`recipientKeyFresh`, `currentPublicKeyVersionsTx`) locks `public_keys` `FOR SHARE` and
   holds no `users` lock. It must never read the binding. The receipt's `FOR SHARE` on
   `public_keys` is compatible with it. `TestFreshnessCheckNeverNamesTheBinding` pins that
   `channels` never names `account_key_bindings`.
 - **Timeouts.** The fence and transition triggers bound their own waits at 3 s. The
-  challenge, the submit and the receipt run `SET LOCAL lock_timeout = '3s'` first. A
-  timeout in a route answers 503 `authority_busy`. In the receipt it rolls back, and the
-  row is sent again.
+  challenge, the submit, the receipt and both sweeps run `SET LOCAL lock_timeout = '3s'`
+  first. A timeout in a route answers 503 `authority_busy`. In the receipt it rolls back,
+  and the row is sent again. In a sweep it rolls back, and the binding moves to the back of
+  the batch.
 - **Writers.** `TestOnlyFourWritersTouchPublicKeys` pins the four `public_keys` writers:
   `auth/pending.go` `Promote`, `oauth/handler.go` `createSSOUser`,
   `users/keymaterial.go` `replaceKeyMaterialTx` and `auth/handlers.go`

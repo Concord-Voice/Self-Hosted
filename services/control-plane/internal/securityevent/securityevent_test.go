@@ -110,7 +110,7 @@ func TestWriterAcceptsAuthorityTrustReasons(t *testing.T) {
 	})
 }
 
-// TestWriterAcceptsAuthorityEnrollReasons pins the three codes key
+// TestWriterAcceptsAuthorityEnrollReasons pins the four codes key
 // enrollment reports into the closed schema, each at its severity and
 // outcome with a request id as its evidence. The control case proves the
 // fixture would count a refusal.
@@ -125,6 +125,7 @@ func TestWriterAcceptsAuthorityEnrollReasons(t *testing.T) {
 		{ReasonAuthorityEnrollReceiptRefused, "authority_enroll_receipt_refused", OutcomeDenied, SeverityCritical},
 		{ReasonAuthorityKeyBindingBlocked, "authority_key_binding_blocked", OutcomeDenied, SeverityMedium},
 		{ReasonAuthorityKeyBindingSuperseded, "authority_key_binding_superseded", OutcomeSuccess, SeverityHigh},
+		{ReasonAuthorityHeadRollback, "authority_head_rollback", OutcomeDenied, SeverityCritical},
 	} {
 		t.Run(tc.wire, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "events.jsonl")
