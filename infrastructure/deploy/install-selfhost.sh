@@ -925,6 +925,7 @@ write_env_file() (
     "NGINX_CLIENT_IP_MODE=${CFG_CLIENT_IP_MODE:-direct}"
     "SMTP_HOST=$smtp_host" "SMTP_PORT=$smtp_port" "SMTP_USERNAME=$smtp_user"
     "SMTP_PASSWORD=$smtp_pass" "SMTP_FROM=$smtp_from"
+    REQUIRE_MFA_AT_SIGNUP=false
     PHONE_MFA_ENABLED=false
     "FEEDBACK_REPO=$quoted_repo" "FEEDBACK_PAT=$quoted_pat"
     ACTIVITY_HISTORY_CLUSTER_ENABLED=false CONTROL_PLANE_REPLICA_COUNT=1

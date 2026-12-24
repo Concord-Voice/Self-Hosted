@@ -80,6 +80,10 @@ type AuthInfo struct {
 	EmailVerificationRequired bool          `json:"emailVerificationRequired"`
 	MFAEnabled                bool          `json:"mfaEnabled"`
 	MFAMethods                []string      `json:"mfaMethods"`
+	MFARequiredAtSignup       bool          `json:"mfaRequiredAtSignup"`
+	PasskeysSupported         bool          `json:"passkeysSupported"`
+	TermsURL                  string        `json:"termsUrl,omitempty"`
+	PrivacyPolicyURL          string        `json:"privacyPolicyUrl,omitempty"`
 	OAuthProviders            []string      `json:"oauthProviders"`
 	LDAPEnabled               bool          `json:"ldapEnabled"`
 	SAMLEnabled               bool          `json:"samlEnabled"`
@@ -95,6 +99,7 @@ type PhoneMFAInfo struct {
 	ConsentRetentionDays    int      `json:"consentRetentionDays"`
 	TermsURL                string   `json:"termsUrl"`
 	PrivacyURL              string   `json:"privacyUrl"`
+	MobilePolicyURL         string   `json:"mobilePolicyUrl,omitempty"`
 	RecoverySupported       bool     `json:"recoverySupported"`
 	EnrollmentPolicyVersion int      `json:"enrollmentPolicyVersion"`
 }
@@ -200,6 +205,10 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			EmailVerificationRequired: true,
 			MFAEnabled:                true,
 			MFAMethods:                mfaMethods,
+			MFARequiredAtSignup:       h.cfg.RequireMFAAtSignup,
+			PasskeysSupported:         h.cfg.WebAuthnRPID != "",
+			TermsURL:                  h.cfg.TermsURL,
+			PrivacyPolicyURL:          h.cfg.PrivacyPolicyURL,
 			OAuthProviders:            oauthProviders,
 			LDAPEnabled:               false,
 			SAMLEnabled:               false,
@@ -229,6 +238,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			ConsentRetentionDays:    h.cfg.PhoneMFA.ConsentRetentionDays,
 			TermsURL:                h.cfg.PhoneMFA.TermsURL,
 			PrivacyURL:              h.cfg.PhoneMFA.PrivacyURL,
+			MobilePolicyURL:         h.cfg.PhoneMFA.MobilePolicyURL,
 			RecoverySupported:       true,
 			EnrollmentPolicyVersion: 1,
 		}

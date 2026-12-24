@@ -314,6 +314,7 @@ type Handler struct {
 	keyBroadcaster            keyrotation.Broadcaster
 	initialDistributorChecker keyrotation.InitialDistributorChecker
 	securityEvents            securityevent.Emitter
+	requireMFAAtSignup        bool
 	theftRetryMu              sync.Mutex
 	theftRetries              map[string][]*tokenTheftRetryTask
 	recoveryQueue             chan recoveryJob
@@ -522,6 +523,19 @@ func (h *Handler) SetMFAChecker(checker MFAChecker) {
 	h.mfaChecker = checker
 }
 
+type passkeyLoginTokenVerifier interface {
+	VerifyPasskeyLoginToken(ctx context.Context, rawToken, expectedUserID, expectedEpoch string) error
+}
+
+// SetRequireMFAAtSignup configures whether newly promoted accounts start with
+// setup_completed_at = NULL (#110).
+func (h *Handler) SetRequireMFAAtSignup(required bool) {
+	h.requireMFAAtSignup = required
+	if h.pending != nil {
+		h.pending.SetRequireMFAAtSignup(required)
+	}
+}
+
 // DefaultMethodReader returns the advisory default_method for an MFA challenge
 // that offers these methods, or "" for none. Production wires
 // stepup.DefaultMethodReader in router.go; internal/auth cannot import
@@ -558,6 +572,8 @@ type RegisterRequest struct {
 	Username          string `json:"username" binding:"required,min=3,max=50"`
 	Password          string `json:"password" binding:"required"` // #nosec G117 -- False positive: request field, not stored secret
 	AgeConfirmation   bool   `json:"age_confirmation" binding:"required"`
+	TermsAccepted     bool   `json:"terms_accepted"`
+	PrivacyAccepted   bool   `json:"privacy_accepted"`
 	PublicKey         string `json:"public_key" binding:"required"`          // base64 encoded SPKI
 	WrappedPrivateKey string `json:"wrapped_private_key" binding:"required"` // base64 encoded
 	KeyDerivationSalt string `json:"key_derivation_salt" binding:"required"` // base64 encoded
@@ -592,14 +608,18 @@ func bindRegisterRequest(c *gin.Context, req *RegisterRequest) error {
 
 // LoginRequest represents login payload
 type LoginRequest struct {
-	Email      string `json:"email" binding:"required,email"`
-	Password   string `json:"password" binding:"required"` // #nosec G117 -- False positive: request field, not stored secret
-	RememberMe *bool  `json:"remember_me"`                 // nil defaults to true for backward compat
+	Email        string `json:"email" binding:"required,email"`
+	Password     string `json:"password" binding:"required"` // #nosec G117 -- False positive: request field, not stored secret
+	RememberMe   *bool  `json:"remember_me"`                 // nil defaults to true for backward compat
+	PasskeyToken string `json:"passkey_token"`               // #nosec G101 -- short-lived single-use passkey assertion proof
 }
 
 func (h *Handler) validateRegistration(req *RegisterRequest) error {
 	if !req.AgeConfirmation {
 		return fmt.Errorf("You must be at least 16 years old to create an account") //nolint:staticcheck // ST1005: user-facing message rendered directly in UI
+	}
+	if !req.TermsAccepted || !req.PrivacyAccepted {
+		return fmt.Errorf("You must accept the Terms of Service and Privacy Policy to create an account") //nolint:staticcheck // ST1005: user-facing message rendered directly in UI
 	}
 	if err := ValidateUsername(req.Username); err != nil {
 		return err
@@ -770,6 +790,8 @@ func (h *Handler) Register(c *gin.Context) {
 			KeyDerivationSalt: salt,
 			KeyDerivationAlg:  req.KeyDerivationAlg,
 			PublicKey:         publicKey,
+			TermsAccepted:     req.TermsAccepted,
+			PrivacyAccepted:   req.PrivacyAccepted,
 		},
 		req.Password,
 	)
@@ -1494,10 +1516,11 @@ func (h *Handler) writeConfirmSuccess(c *gin.Context, access, refresh, sessionID
 		"expires_in":    900,
 		"remember_me":   true,
 		"user": gin.H{
-			"id":             u.id,
-			"username":       u.username,
-			"email":          u.email,
-			"email_verified": true,
+			"id":                 u.id,
+			"username":           u.username,
+			"email":              u.email,
+			"email_verified":     true,
+			"mfa_setup_required": h.requireMFAAtSignup,
 		},
 	})
 }
@@ -2052,7 +2075,16 @@ func (h *Handler) Login(c *gin.Context) {
 	h.clearLoginAttempts(ctx, req.Email)
 	rememberMe := resolveRememberMe(&req)
 
-	if h.mfaChecker != nil && h.handleMFAChallenge(ctx, c, user.ID, rememberMe, loginEpoch, securityevent.AuthPassword) {
+	passkeyVerified := false
+	if req.PasskeyToken != "" {
+		if pv, ok := h.mfaChecker.(passkeyLoginTokenVerifier); ok {
+			if err := pv.VerifyPasskeyLoginToken(ctx, req.PasskeyToken, user.ID, loginEpoch); err == nil {
+				passkeyVerified = true
+			}
+		}
+	}
+
+	if !passkeyVerified && h.mfaChecker != nil && h.handleMFAChallenge(ctx, c, user.ID, rememberMe, loginEpoch, securityevent.AuthPassword) {
 		return
 	}
 
@@ -2119,12 +2151,12 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 	var credEpoch sql.NullString
 	if err := tx.QueryRowContext(ctx,
 		`SELECT id, email, username, password_hash, display_name, bio, avatar_url, COALESCE(links, '[]'::jsonb),
-		        email_verified, age_verified, created_at, updated_at, password_login_disabled, disabled, credential_epoch
+		        email_verified, age_verified, setup_completed_at IS NULL, created_at, updated_at, password_login_disabled, disabled, credential_epoch
 		 FROM users WHERE id = $1`, userID,
 	).Scan(
 		&user.ID, &user.Email, &user.Username, &user.PasswordHash,
 		&user.DisplayName, &user.Bio, &user.AvatarURL, &user.Links,
-		&user.EmailVerified, &user.AgeVerified,
+		&user.EmailVerified, &user.AgeVerified, &user.MFASetupRequired,
 		&user.CreatedAt, &user.UpdatedAt, &user.PasswordLoginDisabled, &user.Disabled, &credEpoch,
 	); err != nil {
 		h.log.Error("Failed to lock user for login mint", "error", err)
@@ -3887,6 +3919,15 @@ func (h *Handler) processRecoveryBegin(job recoveryJob) {
 	err := h.db.QueryRowContext(ctx,
 		`SELECT id FROM users WHERE LOWER(email) = LOWER($1)`, job.addr,
 	).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = h.db.QueryRowContext(ctx,
+			`SELECT user_id FROM user_backup_emails
+			 WHERE normalized_email = LOWER(TRIM($1))
+			   AND verified_at IS NOT NULL
+			   AND maturity_contested_at IS NULL
+			   AND matures_at <= NOW()`, job.addr,
+		).Scan(&userID)
+	}
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return

@@ -413,6 +413,8 @@ func TestCompleteRegistration_HappyPath(t *testing.T) {
 		"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte(strings.Repeat("w", auth.MaxWrappedPrivateKeyDecoded))),
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte(strings.Repeat("s", auth.MaxKeyDerivationSaltDecoded))),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -476,6 +478,8 @@ func TestCompleteRegistrationKeyMaterialLimitPreservesToken(t *testing.T) {
 				"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("wrapped")),
 				"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("salt")),
 				"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 			}
 			body[test.field] = test.value
 			encoded, err := json.Marshal(body)
@@ -522,6 +526,8 @@ func TestCompleteRegistration_ConsumedTokenNotReusable(t *testing.T) {
 		"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("wrapped-priv-key-bytes")),
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("salt-bytes-xxxxxxx")),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -571,6 +577,8 @@ func TestCompleteRegistration_NormalizesUsername(t *testing.T) {
 		"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("wrapped-priv-key-bytes")),
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("salt-bytes-xxxxxxx")),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -609,6 +617,8 @@ func TestCompleteRegistration_ReplayedSSOToken_Rejected(t *testing.T) {
 		"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("k")),
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("s")),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -668,6 +678,8 @@ func TestCompleteRegistration_BranchMismatch_Rejected(t *testing.T) {
 		"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("k")),
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("s")),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -716,6 +728,8 @@ func TestCompleteRegistration_InvalidKeyMaterial(t *testing.T) {
 		"wrapped_private_key": "!!!not-base64!!!",
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("s")),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -759,6 +773,8 @@ func TestCompleteRegistration_EmailTaken_409(t *testing.T) {
 		"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("k")),
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("s")),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -800,6 +816,8 @@ func TestCompleteRegistration_UsernameTaken_409(t *testing.T) {
 		"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("k")),
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("s")),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -845,6 +863,8 @@ func TestCompleteRegistration_UsernameTaken_CaseVariant_409(t *testing.T) {
 		"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("k")),
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("s")),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -885,6 +905,8 @@ func TestCompleteRegistration_TokenIssuanceFails(t *testing.T) {
 		"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("k")),
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("s")),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -936,6 +958,8 @@ func TestCompleteRegistration_HashFails(t *testing.T) {
 		"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("k")),
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("s")),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -977,6 +1001,8 @@ func TestCompleteRegistration_MalformedRedisJSON(t *testing.T) {
 		"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("k")),
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("s")),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -1019,6 +1045,8 @@ func TestCompleteRegistration_InvalidUsername(t *testing.T) {
 		"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("k")),
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("s")),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -1075,6 +1103,8 @@ func TestCompleteRegistration_InvalidPassword(t *testing.T) {
 		"wrapped_private_key": base64.StdEncoding.EncodeToString([]byte("k")),
 		"key_derivation_salt": base64.StdEncoding.EncodeToString([]byte("s")),
 		"public_key":          testhelpers.E2EETestPublicKey,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 	}
 	bodyJSON, err := json.Marshal(body)
 	require.NoError(t, err)

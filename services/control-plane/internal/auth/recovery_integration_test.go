@@ -732,6 +732,8 @@ func TestLogoutWithCookie(t *testing.T) {
 		"username":            "logoutcookie",
 		"password":            "TestPassword123!", //nolint:gosec // test credential
 		"age_confirmation":    true,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 		"public_key":          pub,
 		"wrapped_private_key": wrappedKey,
 		"key_derivation_salt": salt,

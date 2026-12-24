@@ -303,6 +303,9 @@ type Config struct {
 	MFAEncryptionKeysRetired string   // Retired decrypt-only keys during a rotation window: "1:<hex64>,2:<hex64>" (normally empty)
 	WebAuthnRPID             string   // Relying Party ID (domain, e.g. "concordvoice.chat")
 	WebAuthnRPOrigins        []string // Allowed origins for WebAuthn (e.g. "https://concordvoice.chat")
+	RequireMFAAtSignup       bool     // REQUIRE_MFA_AT_SIGNUP: true by default on saas, false by default on self-hosted
+	TermsURL                 string   // TERMS_URL: public HTTPS Terms of Service URL
+	PrivacyPolicyURL         string   // PRIVACY_POLICY_URL: public HTTPS Privacy Policy URL
 	PhoneMFA                 PhoneMFAConfig
 
 	// Admin console (#1688). AdminConsoleEnabled gates the entire platform-admin
@@ -507,6 +510,15 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	instanceType := getEnv("INSTANCE_TYPE", "saas")
+	requireMFAAtSignup, err := loadRequireMFAAtSignup(os.LookupEnv, instanceType)
+	if err != nil {
+		return nil, err
+	}
+	termsURL, privacyPolicyURL, err := loadLegalPolicyURLs(os.LookupEnv, instanceType)
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
 		WSEventBudget: wsEventBudget,
@@ -550,7 +562,7 @@ func Load() (*Config, error) {
 		SpaPrereleaseVersion:      getEnv("SPA_PRERELEASE_VERSION", ""),
 		SpaConfigFile:             getEnv("SPA_CONFIG_FILE", ""),
 		PublicMediaBaseURL:        strings.TrimRight(getEnv("PUBLIC_MEDIA_BASE_URL", ""), "/"),
-		InstanceType:              getEnv("INSTANCE_TYPE", "saas"),
+		InstanceType:              instanceType,
 		ServerVersion:             getEnv("SERVER_VERSION", "dev"),
 		ReleasesDir:               getEnv("RELEASES_DIR", ""),
 		SMTPHost:                  getEnv("SMTP_HOST", ""),
@@ -563,6 +575,9 @@ func Load() (*Config, error) {
 		MFAEncryptionKeysRetired:  getEnv("MFA_ENCRYPTION_KEYS_RETIRED", ""),
 		WebAuthnRPID:              getEnv("WEBAUTHN_RP_ID", "localhost"),
 		WebAuthnRPOrigins:         parseOrigins(getEnv("WEBAUTHN_RP_ORIGINS", "http://localhost:3001")),
+		RequireMFAAtSignup:        requireMFAAtSignup,
+		TermsURL:                  termsURL,
+		PrivacyPolicyURL:          privacyPolicyURL,
 		PhoneMFA:                  phoneMFA,
 		// Admin console (#1688) — dormant by default; the dev RP defaults point at
 		// https-localhost (the console requires Secure for the __Host- session
@@ -1502,6 +1517,8 @@ func (c *Config) validateProduction() error {
 			"CF_ACCESS_AUD must be set when ADMIN_CONSOLE_ENABLED=true — it is the Cloudflare Access audience tag the origin verifies; an empty AUD would accept any Access token (CWE-287)."},
 		{c.AdminConsoleEnabled && !strings.HasPrefix(c.CFAccessTeamDomain, httpsPrefix),
 			"CF_ACCESS_TEAM_DOMAIN must be the https Cloudflare Access team domain (JWKS + issuer source) when ADMIN_CONSOLE_ENABLED=true."},
+		{!IsSelfHostedInstance(c.InstanceType) && !c.RequireMFAAtSignup,
+			"REQUIRE_MFA_AT_SIGNUP must be true in production on SaaS deployments."},
 		// #1303 — redemption admin token. An UNSET token is allowed in
 		// production (it simply disables the HTTP code-generation endpoint;
 		// codes can still be issued via the CLI). But a SET-yet-weak token is a

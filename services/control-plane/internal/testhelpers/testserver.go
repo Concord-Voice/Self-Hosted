@@ -334,8 +334,8 @@ func (ts *TestServer) createTestUserWithVerification(t *testing.T, username stri
 	normalizedUsername := auth.NormalizeUsername(username)
 
 	_, err := ts.DB.Exec(
-		`INSERT INTO users (id, email, username, password_hash, age_verified, email_verified)
-		 VALUES ($1, $2, $3, $4, true, $5)`,
+		`INSERT INTO users (id, email, username, password_hash, age_verified, email_verified, setup_completed_at)
+		 VALUES ($1, $2, $3, $4, true, $5, NOW())`,
 		userID, email, normalizedUsername, TestAuthHash, emailVerified,
 	)
 	if err != nil {
