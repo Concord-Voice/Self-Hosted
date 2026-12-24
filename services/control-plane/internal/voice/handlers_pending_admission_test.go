@@ -42,6 +42,8 @@ func admissionNATSTestURL() string {
 }
 
 func TestActivatedAdmissionReleasesInitialFenceBeforePrepareAndRetainsReservation(t *testing.T) {
+	// First, so the helper separates a refused URL, which fails, from an outage.
+	control := natstest.Connect(t, admissionNATSTestURL())
 	bus, err := rawnats.Connect(admissionNATSTestURL())
 	if err != nil {
 		natstest.Unavailable(t, "the raw connection failed")
@@ -54,7 +56,6 @@ func TestActivatedAdmissionReleasesInitialFenceBeforePrepareAndRetainsReservatio
 	require.NoError(t, insertPendingAdmissionJoinFixture(db, owner, member, serverID, channelID, roleID))
 	admissionID, socketID := uuid.NewString(), "a2-socket"
 	require.NoError(t, db.QueryRow(`INSERT INTO voice_pending_admissions (channel_id,user_id,admission_id,socket_id,expires_at) VALUES ($1,$2,$3,$4,clock_timestamp()+INTERVAL '30 seconds') RETURNING admission_id`, channelID, member, admissionID, socketID).Scan(&admissionID))
-	control := natstest.Connect(t, admissionNATSTestURL())
 	prepared := make(chan *rawnats.Msg, 1)
 	sub, err := bus.Subscribe(voiceAdmissionActivationSubject, func(msg *rawnats.Msg) { prepared <- msg })
 	require.NoError(t, err)
@@ -140,6 +141,8 @@ func exerciseActivatedAdmissionMutation(
 	mutate func(*sql.DB, uuid.UUID, uuid.UUID, uuid.UUID, string, string) error,
 ) (int, string) {
 	t.Helper()
+	// First, so the helper separates a refused URL, which fails, from an outage.
+	control := natstest.Connect(t, admissionNATSTestURL())
 	bus, err := rawnats.Connect(admissionNATSTestURL())
 	if err != nil {
 		natstest.Unavailable(t, "the raw connection failed")
@@ -153,7 +156,6 @@ func exerciseActivatedAdmissionMutation(
 	admissionID, socketID := uuid.NewString(), "mutation-socket"
 	_, err = db.Exec(`INSERT INTO voice_pending_admissions (channel_id,user_id,admission_id,socket_id,expires_at) VALUES ($1,$2,$3,$4,clock_timestamp()+INTERVAL '30 seconds')`, channelID, member, admissionID, socketID)
 	require.NoError(t, err)
-	control := natstest.Connect(t, admissionNATSTestURL())
 	prepared := make(chan *rawnats.Msg, 1)
 	sub, err := bus.Subscribe(voiceAdmissionActivationSubject, func(msg *rawnats.Msg) { prepared <- msg })
 	require.NoError(t, err)

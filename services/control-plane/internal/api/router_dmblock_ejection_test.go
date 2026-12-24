@@ -375,6 +375,8 @@ func TestRedTeamUnauthenticatedNATSResponderCannotSpoofMediaTeardownACK(t *testi
 	if url == "" {
 		url = rawnats.DefaultURL
 	}
+	// First, so the helper separates a refused URL, which fails, from an outage.
+	requester := natstest.Connect(t, url)
 	attacker, err := rawnats.Connect(url)
 	if err != nil {
 		natstest.Unavailable(t, "the raw connection failed")
@@ -420,7 +422,6 @@ func TestRedTeamUnauthenticatedNATSResponderCannotSpoofMediaTeardownACK(t *testi
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
 	require.NoError(t, attacker.Flush())
 
-	requester := natstest.Connect(t, url)
 	require.NoError(t, publishDMBlockVoiceEjection(
 		context.Background(), requester, dmBlockVoiceEjectionTestSecret, controlChannel, userID,
 	), "control: the subscriber's echoed reply with the genuine proof was not accepted over this bus, so the forged case proves nothing")

@@ -435,8 +435,10 @@ broken service as a pass.
   enforces something over NATS: with the server down and neither variable set,
   those tests skip, and `go test` without `-v` prints only `ok`.
 - **A test on the raw `nats.go` client** gets a real error from its first dial.
-  It passes the decision to `natstest.Unavailable(t, "<fixed phrase>")`, so it
-  skips and fails on the same rule.
+  That error does not say whether the server is down or the URL is refused, so
+  the test opens its `natstest` client first, with the same URL. It passes a raw
+  dial error to `natstest.Unavailable(t, "<fixed phrase>")`, so it skips and
+  fails on the same rule.
 - **Never put the connect error or the URL in the message.** A NATS URL can carry
   credentials, and the error can quote the URL. `natstest` prints fixed phrases.
 - **A test that checks the result of `Close` keeps its own cleanup.** That
