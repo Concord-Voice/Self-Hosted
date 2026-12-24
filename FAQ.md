@@ -50,7 +50,7 @@ See the full text in [LICENSE](./LICENSE).
 - You're using the **hosted SaaS** at [concordvoice.com](https://concordvoice.com) (subject to its [Terms of Service](https://concordvoice.com/terms))
 - You're running the **unmodified Concord Voice apps** to connect to Concord Voice or to a properly licensed server, even as a business or government body
 
-If you're a **for-profit business** or **governmental entity** that wants to self-host, you need a commercial license. See [Commercial Licensing](./docs/legal/commercial-license.md).
+If you're a **for-profit business** or **governmental entity** that wants to self-host, you need a commercial license. See [Commercial Licensing](https://concordvoice.com/commercial-license).
 
 ---
 
@@ -64,7 +64,7 @@ You **don't need a license** if you're:
 - An educational institution
 - An individual using it for personal/family use
 
-See [docs/legal/commercial-license.md](./docs/legal/commercial-license.md) for program details.
+See [Commercial Licensing](https://concordvoice.com/commercial-license) for program details.
 
 ---
 
@@ -221,7 +221,7 @@ If you're unsure whether your intended use is a Competing Use, contact contact-u
 | Building integrations/bots                | No (complementary services allowed) |
 | Using the hosted SaaS API                 | Subject to [Terms of Service](https://concordvoice.com/terms) |
 
-**When in doubt**, email contact-us@concordvoice.com for clarification, or see the full [commercial license program documentation](./docs/legal/commercial-license.md).
+**When in doubt**, email contact-us@concordvoice.com for clarification, or see the full [commercial license program documentation](https://concordvoice.com/commercial-license).
 
 ---
 
@@ -300,7 +300,7 @@ One limit worth stating plainly: deleting a message removes it from the live
 service, but ciphertext already captured in an operator's backups can persist
 there until those backups age out. It stays encrypted, and the operator still
 cannot read it. Backup retention and restoration are separate operator
-obligations — see the [Privacy Policy](./docs/privacy-policy.md).
+obligations — see the [Privacy Policy](https://concordvoice.com/privacy-policy).
 
 ---
 
@@ -361,7 +361,7 @@ See [.github/SECURITY.md](./.github/SECURITY.md) for full policy.
 - TOTP (Google Authenticator, Authy)
 - WebAuthn/FIDO2 (hardware security keys like YubiKey, passkeys)
 - Backup codes
-- Recovery circles
+- Recovery circles (temporarily paused: you cannot set one up, change one or recover with one)
 - Trusted devices
 
 MFA is available now. Enable it in your account security settings.
@@ -701,7 +701,11 @@ Supported uploads:
 
 ### Is there a file size limit?
 
-Yes — configurable per-deployment via the `UPLOAD_MAX_SIZE` env var on the control-plane (defaults to 25 MB for general attachments). Profile and server image uploads use entitlement-tiered caps: free users and Groundspeed servers can upload avatars, profile banners, server icons, and server banners up to 5 MiB. Supersonic users and Mach servers can upload those image assets up to 8 MiB. The authoritative values live in `services/control-plane/internal/entitlements/entitlements.go` and `services/control-plane/internal/entitlements/server_entitlements.go`, with enforcement in `services/control-plane/internal/media/handlers.go`.
+Yes. On concordvoice.chat, chat attachments follow the plan: 32 MiB on the free plan and 1 GiB on Supersonic, and a boosted server can raise the limit for its members.
+
+On a self-hosted server every user gets 1 GiB per file. To choose your own limit, set `UPLOAD_MAX_SIZE` in the root `.env` to a whole number of bytes from `1048576` (1 MiB) to `4294967296` (4 GiB), then run `up` again. It replaces the plan limits in both directions, for channels and direct messages. The control plane refuses to start on any other value. The 10-minute upload budget per user is 4 GiB, or four files of your limit if that is more. Concord Desktop shows people the limit when it is not the default. Three things to know before you raise it above 1 GiB: older Desktop releases cannot send or open files above 1 GiB, the phone app in development opens files up to 256 MiB, and an upload must finish within 2 hours.
+
+Profile and server image uploads use entitlement-tiered caps: free users and Groundspeed servers can upload avatars, profile banners, server icons, and server banners up to 5 MiB. Supersonic users and Mach servers can upload those image assets up to 8 MiB, except profile banners, which go up to 10 MiB. The authoritative values live in `services/control-plane/internal/entitlements/entitlements.go` and `services/control-plane/internal/entitlements/server_entitlements.go`, with enforcement in `services/control-plane/internal/media/handlers.go`.
 
 ---
 
@@ -887,7 +891,6 @@ npm run dev
 
 - **README:** [README.md](./README.md) - Project overview
 - **TODO:** [[internal]](.[internal]) - Current priorities
-- **ROADMAP:** [ROADMAP.md](./ROADMAP.md) - Long-term plan
 - **Contributing:** [.github/CONTRIBUTING.md](./.github/CONTRIBUTING.md) - Development guidelines
 - **Security:** [.github/SECURITY.md](./.github/SECURITY.md) - Security policy
 - **Architecture:** [docs/architecture.md](./docs/architecture.md) - System design

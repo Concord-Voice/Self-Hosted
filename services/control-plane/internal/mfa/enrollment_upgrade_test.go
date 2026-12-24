@@ -92,6 +92,7 @@ func (c enrollConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.
 		return c.mfaEventConn.BeginTx(ctx, opts)
 	}
 	c.tx.open, c.tx.undo = true, nil
+	c.state.guard.Reset()
 	return enrollTx{log: c.tx}, nil
 }
 
@@ -118,7 +119,7 @@ func (c enrollConn) ExecContext(ctx context.Context, query string, args []driver
 	switch {
 	// The B1 flag write (mfaFlagsExactSQL / mfaFlagsDegradedSQL): a non-empty
 	// method list stamps mfa_enabled_at, an empty one clears it.
-	case strings.Contains(query, "COALESCE(mfa_enabled_at, NOW())"):
+	case strings.Contains(query, "COALESCE(mfa_enabled_at, clock_timestamp())"):
 		if strings.Contains(query, "m IN ('email', 'sms')") {
 			c.set(c.degradedWrite)
 		}
@@ -140,12 +141,17 @@ func (c enrollConn) QueryContext(ctx context.Context, query string, args []drive
 		return nil, fmt.Errorf("read failed: %s", *c.failQuery)
 	}
 	switch {
-	case c.confirmed != nil && strings.Contains(query, "enabled, confirmed FROM user_mfa_totp"):
-		return &mfaEventRows{values: []driver.Value{true, *c.confirmed}}, nil
+	case c.confirmed != nil && strings.Contains(query, "SELECT enabled, confirmed, EXISTS"):
+		return &mfaEventRows{values: []driver.Value{true, *c.confirmed, false}}, nil
 	case strings.Contains(query, "= ANY(mfa_methods)"):
 		return &mfaEventRows{values: []driver.Value{*c.enabledAtSet}}, nil
 	case strings.Contains(query, "mfa_enabled_at IS NULL"):
 		return &mfaEventRows{values: []driver.Value{c.neverEnabled && !*c.enabledAtSet}}, nil
+	case query == "SELECT mfa_enabled_at FROM users WHERE id = $1":
+		if c.neverEnabled && !*c.enabledAtSet {
+			return &mfaEventRows{values: []driver.Value{nil}}, nil
+		}
+		return &mfaEventRows{values: []driver.Value{time.Now()}}, nil
 	// stepup.InlineMFAMethods, read by the B1 flag sync inside its transaction:
 	// TOTP counts once confirm-setup has confirmed it, WebAuthn once its
 	// credential is stored. stepup.LoadSubject's read carries the same TOTP
@@ -592,17 +598,17 @@ func TestTOTPVerifySetupFailsClosedWhenTheLockoutCannotBeRead(t *testing.T) {
 	require.False(t, e.mini.Exists(fmt.Sprintf(redisKeyTOTPSetupSession, enrollUser)), "a request stopped by the limit must record no proving session")
 }
 
-// runEmailVerification checks a pending email code as sessionID. The code is
-// checked in the same request that activates the method, as with WebAuthn, so
-// the proof and the activation share one session (red-team, PR #3437).
-func runEmailVerification(t *testing.T, state *mfaEventDB, neverEnabled bool, sessionID string) (*miniredis.Miniredis, *httptest.ResponseRecorder) {
+// runEmailVerification checks a pending email code as sessionID, on an account
+// whose authenticator app is already confirmed (D1).
+func runEmailVerification(t *testing.T, state *mfaEventDB, sessionID string) (*miniredis.Miniredis, *httptest.ResponseRecorder) {
 	t.Helper()
 	mini, redisClient := newEnrollmentRedis(t)
 	require.NoError(t, redisClient.Set(context.Background(), fmt.Sprintf(redisKeyEmailSmsSetup, enrollUser, "email"), "123456", time.Minute).Err())
+	confirmed := true
 	db := sql.OpenDB(enrollConnector{conn: enrollConn{
 		mfaEventConn: mfaEventConn{state: state},
-		neverEnabled: neverEnabled,
 		enabledAtSet: new(bool),
+		confirmed:    &confirmed,
 		tx:           new(enrollTxLog),
 	}})
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
@@ -613,30 +619,17 @@ func runEmailVerification(t *testing.T, state *mfaEventDB, neverEnabled bool, se
 	return mini, response
 }
 
-func TestEmailEnrollmentExemptsTheEnrollingSession(t *testing.T) {
-	mini, verify := runEmailVerification(t, &mfaEventDB{}, true, "session-enrolling")
-
-	require.Equal(t, http.StatusOK, verify.Code, verify.Body.String())
-	require.True(t, upgradeGranted(mini, "session-enrolling"))
-}
-
-func TestEmailEnrollmentGrantsNothingWhenMFAWasAlreadyOn(t *testing.T) {
-	mini, verify := runEmailVerification(t, &mfaEventDB{}, false, "session-enrolling")
+// Email joins an existing factor, so a session older than that factor's enable
+// must still pass the challenge its age earns it.
+func TestEmailEnrollmentGrantsNoUpgrade(t *testing.T) {
+	mini, verify := runEmailVerification(t, &mfaEventDB{}, "session-enrolling")
 
 	require.Equal(t, http.StatusOK, verify.Code, verify.Body.String())
 	noUpgradeGranted(t, mini)
 }
 
-func TestEmailEnrollmentGrantsNothingToATokenWithoutASessionID(t *testing.T) {
-	mini, verify := runEmailVerification(t, &mfaEventDB{}, true, "")
-
-	require.Equal(t, http.StatusOK, verify.Code, verify.Body.String())
-	noUpgradeGranted(t, mini)
-}
-
-func TestEmailEnrollmentGrantsNothingWhenTheMFAFlagsCannotBeWritten(t *testing.T) {
-	mini, verify := runEmailVerification(t, &mfaEventDB{failExecAt: 1}, true, "session-enrolling")
+func TestEmailEnrollmentFailsWhenTheMFAFlagsCannotBeWritten(t *testing.T) {
+	_, verify := runEmailVerification(t, &mfaEventDB{failExecAt: 1}, "session-enrolling")
 
 	require.Equal(t, http.StatusInternalServerError, verify.Code, verify.Body.String())
-	noUpgradeGranted(t, mini)
 }

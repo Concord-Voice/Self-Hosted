@@ -11,6 +11,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
+	"github.com/golang-migrate/migrate/v4/source"
 	_ "github.com/golang-migrate/migrate/v4/source/file" // register file source driver for side effects
 	_ "github.com/joho/godotenv/autoload"                // register dotenv autoload for side effects
 	_ "github.com/lib/pq"                                // register PostgreSQL driver for side effects
@@ -106,11 +107,12 @@ func initMigrate(migrationsPath string) *migrate.Migrate {
 		log.Fatalf("Could not create migration driver: %v", err)
 	}
 
-	m, err := migrate.NewWithDatabaseInstance(
-		fmt.Sprintf("file://%s", migrationsPath),
-		"postgres",
-		driver,
-	)
+	migrations, err := source.Open(fmt.Sprintf("file://%s", migrationsPath))
+	if err != nil {
+		log.Fatalf("Could not open migration source: %v", err)
+	}
+
+	m, err := migrate.NewWithInstance("file", rollbackSource{Driver: migrations}, "postgres", driver)
 	if err != nil {
 		log.Fatalf("Could not create migrate instance: %v", err)
 	}

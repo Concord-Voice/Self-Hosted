@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"regexp"
 	"strconv"
@@ -641,6 +642,11 @@ func NewVoiceCommandClient(ctx context.Context, url string) (*VoiceCommandClient
 		natssdk.SkipHostLookup(), natssdk.SetCustomDialer(voiceCommandDialFunc(func(network, address string) (net.Conn, error) {
 			return dialer.DialContext(ctx, network, address)
 		})),
+		// Without a handler nats.go writes the server's text to stderr as it
+		// came (CWE-117).
+		natssdk.ErrorHandler(func(_ *natssdk.Conn, sub *natssdk.Subscription, err error) {
+			log.Print(asyncErrorLogLine(sub, err))
+		}),
 	)
 	if !stopCancellation() {
 		<-closed

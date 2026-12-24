@@ -1,6 +1,6 @@
 # Self-host release guidance
 
-[Self-Hosted v0.4.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.4.0) is the first official 0.4 release. Use the immutable published archive and this maintained guide. The tag points to `1cc26055545ff8d9d50b6e245a01c03069db10cc` and the archive SHA-256 is `7f62956e28639885bd5b4ad924756c9425a3590547121a651624a3a536e90f00`. The [original v0.4.0 draft](selfhost-release.md#historical-v040-draft-hold) has a different source and archive.
+[Self-Hosted v0.6.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.6.0) is the current release. Use the immutable published archive and this maintained guide. The tag points to `5eefd3bf4045c4cca03857f94678a71d76f77b54` and the archive SHA-256 is `c7c01dedad0cda77f752dd20c03fcc1ae80e0f088744e2399381cc91859ec19d`. See its [acceptance record](selfhost-release.md#v060-acceptance).
 
 ## Verify the release
 
@@ -9,14 +9,14 @@ Sign in to GitHub CLI and run these commands from an empty directory. Continue a
 ```sh
 (
   set -eu
-  gh release download v0.4.0 --repo Concord-Voice/Self-Hosted \
-    --pattern concord-selfhost-0.4.0.tar.gz --pattern selfhost-manifest.json \
+  gh release download v0.6.0 --repo Concord-Voice/Self-Hosted \
+    --pattern concord-selfhost-0.6.0.tar.gz --pattern selfhost-manifest.json \
     --pattern SHA256SUMS
-  for asset in concord-selfhost-0.4.0.tar.gz selfhost-manifest.json SHA256SUMS; do
+  for asset in concord-selfhost-0.6.0.tar.gz selfhost-manifest.json SHA256SUMS; do
     gh attestation verify "$asset" --repo Concord-Voice/Self-Hosted \
       --signer-workflow Concord-Voice/Self-Hosted/.github/workflows/release.yml \
-      --source-ref refs/tags/v0.4.0 \
-      --source-digest 1cc26055545ff8d9d50b6e245a01c03069db10cc
+      --source-ref refs/tags/v0.6.0 \
+      --source-digest 5eefd3bf4045c4cca03857f94678a71d76f77b54
   done
   sha256sum -c SHA256SUMS
 )
@@ -30,9 +30,9 @@ The accepted procedure used a fresh Ubuntu 24.04 amd64 host, Docker Engine and i
 umask go-w
 (
   umask 022
-  tar --extract --gzip --same-permissions --no-same-owner --file concord-selfhost-0.4.0.tar.gz
+  tar --extract --gzip --same-permissions --no-same-owner --file concord-selfhost-0.6.0.tar.gz
 )
-cd concord-selfhost-0.4.0
+cd concord-selfhost-0.6.0
 ./infrastructure/deploy/install-selfhost.sh --preflight-only
 ```
 
@@ -53,10 +53,11 @@ sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets
 
 ## Acceptance scope
 
-The [protected KVM run](https://github.com/Concord-Voice/Self-Hosted/actions/runs/46990619839) passed on the exact published archive. Local Ubuntu checks covered service startup, health and port checks, retention of all four named volumes when switching to the published archive, and authenticated TURN relay over UDP and TCP. Temporary public HTTPS tunnels passed hostname and TLS verification, nginx and API health, media polling and the WebSocket upgrade.
+The [protected KVM run](https://github.com/Concord-Voice/Self-Hosted/actions/runs/51309501297) passed on the exact published v0.6.0 archive. On a disposable Ubuntu guest it covered installation, the served TLS certificate, port bindings, stopping and restarting with data kept, the update from v0.5.0, and the rollback to v0.5.0 with its backup.
 
-The [maintainer acceptance receipt](https://github.com/Concord-Voice/Self-Hosted/issues/74#issuecomment-7362976816) leaves these checks unverified on the published archive.
+These checks are unverified on the v0.6.0 archive:
 
+- Public HTTPS access and TURN relay. Both passed through temporary tunnels or locally on [v0.4.0](https://github.com/Concord-Voice/Self-Hosted/issues/74#issuecomment-7362976816) only.
 - Direct internet TURN and media UDP, including provider firewall and NAT behavior.
 - ACME issuance and renewal on a deployment-owned hostname.
 - Public SMTP registration, packaged Desktop system-CA trust, and a two-client call.
@@ -112,6 +113,11 @@ If `up` fails before the media plane finishes starting, the media plane can be l
 The migration-bearing update from v0.3.0 and its paired backup and restore are unverified. Keep the existing deployment in place while you rehearse the exact version pair on a disposable host. See [self-host archive update and recovery](selfhost-archive-update.md) for the rehearsal procedure. The `concord-selfhost update --to` command applies to Git checkouts.
 
 The update that adds the split database roles (migrations 000229-000230) needs one root step. Before it, keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After you install the new release, `up` refuses and prints `sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets`. That command copies `.env` byte for byte to `.env.pre-db-roles`, moves the current owner password into the secret files, writes the fixed value `owner-password-in-secret-file` in its place and adds a new `POSTGRES_APP_PASSWORD`. The database owner password does not change. Then run `up` again. Keep `.env.pre-db-roles` (mode 0600) while you might roll back or restore a backup taken before the update, and delete it after that. On the updated release, run restore as root: `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`. Restore reads the owner password from the secret file itself. A restore that does not run as root changes nothing and prints that line. Restore accepts only a backup taken by the same release; to restore a backup taken before the update, roll back first. For the checks and the rollback steps, see [Migrations 000229-000230](selfhost-backup-restore.md#migrations-000229-000230-database-roles).
+
+The update from v0.5.0 to v0.6.0, and the rollback to v0.5.0 with its backup, [passed](selfhost-release.md#v060-acceptance) on a disposable guest. For v0.6.0, check two things first:
+
+- `UPLOAD_MAX_SIZE` is now enforced as written, as the largest file each user can send: whole bytes, from `1048576` (1 MiB) to `4294967296` (4 GiB). The control plane refuses to start on any other value. Leave it unset for the 1 GiB default. Update `docker-compose.yml` together with the images, because the old file always passes `26214400`, which would now limit files to 25 MiB.
+- Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys. Ask people who use it to update.
 
 ### Trusted proxy gateway provenance
 

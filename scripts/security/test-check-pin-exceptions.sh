@@ -475,6 +475,16 @@ updates:
 D=$(mkroot_raw nulldir "$EMPTY_REG" "$NULL_DIR")
 run "an explicit null directory counts as present"  "$D" 2 "declares both"
 
+# ── 29. YAML readers resolve merge keys differently, so a file that uses one is refused.
+MERGE_KEYS='version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    <<: { ignore: [{ dependency-name: "left-pad" }] }
+    <<: { labels: ["dependencies"] }'
+D=$(mkroot_raw mergekeys "$EMPTY_REG" "$MERGE_KEYS")
+run "a merge key exits 2"                          "$D" 2 "merge keys are refused"
+
 echo
 echo "check-pin-exceptions tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

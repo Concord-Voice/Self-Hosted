@@ -10,7 +10,8 @@ import (
 // channelKeyAccess, then one unbounded DM query filtered row by row through
 // dmPendingConversationAvailable. It is kept only as the oracle for
 // TestPendingKeys_VisibilityMatchesLegacy, which shows that the paged reader
-// returns the same rows.
+// returns the same rows when every DM requester is a participant. The paged
+// reader also drops a DM request from a non-participant; this one does not.
 func (h *Handler) legacyPendingKeyRequests(ctx context.Context, callerID string) ([]pendingKeyRequest, error) {
 	channelRows, err := h.db.QueryContext(ctx, `
 		SELECT DISTINCT pkr.id, pkr.channel_id, pkr.user_id, COALESCE(cid.key_version, active_epoch.key_version), pkr.created_at

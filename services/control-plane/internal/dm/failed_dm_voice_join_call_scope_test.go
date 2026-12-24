@@ -27,7 +27,6 @@ func newCallScopedDMVoiceHandler(t *testing.T, ts *testhelpers.TestServer) *dm.H
 		url = configured
 	}
 	bus := natstest.Connect(t, url)
-	t.Cleanup(func() { _ = bus.Close() })
 	return dm.NewHandler(dm.HandlerDeps{
 		DB:       ts.DB,
 		Log:      logger.New("test"),

@@ -119,3 +119,49 @@ func TestObjectBackendString_EmptyCredentialsRenderZeroLength(t *testing.T) {
 	rendered := ObjectBackend{ID: "r2-eu"}.String()
 	assert.Equal(t, 2, strings.Count(rendered, "0 bytes"))
 }
+
+func TestPilotReleasesBackend_And_Validation(t *testing.T) {
+	base := CloudflareR2Config{
+		Endpoint:        "https://account.r2.cloudflarestorage.com",
+		Region:          "auto",
+		Bucket:          "pilot-releases",
+		AccessKeyID:     "pilot-id",
+		SecretAccessKey: "pilot-key",
+	}
+
+	// Dormant when empty
+	cfg := &Config{InstanceType: InstanceTypeSaaS}
+	_, ok := cfg.PilotReleasesBackend()
+	assert.False(t, ok)
+	assert.NoError(t, cfg.validatePilotReleasesR2())
+
+	// Half-populated pair fails
+	cfg.PilotReleasesR2 = CloudflareR2Config{Endpoint: base.Endpoint, Bucket: base.Bucket, AccessKeyID: base.AccessKeyID}
+	assert.Error(t, cfg.validatePilotReleasesR2())
+
+	// Self-hosted rejects Pilot credentials
+	cfg.InstanceType = InstanceTypeSelfHosted
+	cfg.PilotReleasesR2 = base
+	assert.Error(t, cfg.validatePilotReleasesR2())
+
+	// SaaS rejects non-HTTPS endpoint, shared bucket, shared key
+	cfg.InstanceType = InstanceTypeSaaS
+	cfg.PilotReleasesR2.Endpoint = "http://account.r2.cloudflarestorage.com"
+	assert.Error(t, cfg.validatePilotReleasesR2())
+
+	cfg.PilotReleasesR2 = base
+	cfg.CloudflareR2 = CloudflareR2Config{Bucket: "pilot-releases", AccessKeyID: "att-id", SecretAccessKey: "att-key"}
+	assert.Error(t, cfg.validatePilotReleasesR2())
+
+	cfg.CloudflareR2.Bucket = "attachments"
+	cfg.CloudflareR2.AccessKeyID = "pilot-id"
+	assert.Error(t, cfg.validatePilotReleasesR2())
+
+	// Valid isolated SaaS config succeeds
+	cfg.CloudflareR2.AccessKeyID = "att-id"
+	assert.NoError(t, cfg.validatePilotReleasesR2())
+	backend, ok := cfg.PilotReleasesBackend()
+	assert.True(t, ok)
+	assert.Equal(t, PilotReleasesBackendID, backend.ID)
+	assert.Equal(t, ".r2.cloudflarestorage.com", backend.ExpectedHostSuffix)
+}

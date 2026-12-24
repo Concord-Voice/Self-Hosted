@@ -310,6 +310,18 @@ else
   bad "GITHUB_TOKEN may hold one write scope only: pull-requests, in the guard job" "$writes"
 fi
 
+if grep -qF -- '--author app/dependabot' <<<"$GUARD_JOB" \
+   && grep -qF '.author.login == "app/dependabot" and .isCrossRepository == false' <<<"$GUARD_JOB"; then
+  ok "the guard defers only for Dependabot's own pull requests"
+else
+  bad "the guard must filter on author and origin, not on the branch name alone"
+fi
+if grep -qF 'flush" ! -type f ! -type d -print -quit' <<<"$OPEN_JOB"; then
+  ok "the open job refuses non-regular files from the artifact"
+else
+  bad "the open job must refuse non-regular files from the artifact"
+fi
+
 echo "─────────────────────────────────"
 echo "go-transitive-flush render test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

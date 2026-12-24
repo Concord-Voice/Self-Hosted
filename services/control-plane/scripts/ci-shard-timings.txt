@@ -17,7 +17,6 @@
 cmd/account-authority             12.832
 cmd/authority-ceremony            20.454
 cmd/concord-agent                 3.220
-cmd/credential-authority-vectors  1.157
 cmd/issue-codes                   1.092
 cmd/message-id-reservation-backfill5.269
 cmd/mfa-rekey                     10.851
@@ -44,7 +43,6 @@ internal/authority/signer         1.101
 internal/authority/store          163.770
 internal/authority/tlspin         2.055
 internal/authoritycontract        272.741
-internal/authoritycredential      1.298
 internal/backuphash               1.270
 internal/billing                  97.002
 internal/cfkv                     1.187

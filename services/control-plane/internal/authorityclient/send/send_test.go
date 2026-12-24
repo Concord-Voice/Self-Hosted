@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,12 +47,14 @@ func point(t *testing.T, k *ecdsa.PrivateKey) []byte {
 }
 
 // node is one authority node under test: a TLS server on tlspin's server
-// config, counting the requests and the connections it saw.
+// config, counting the requests, the connections it saw and the ones that
+// closed.
 type node struct {
-	srv   *httptest.Server
-	key   *ecdsa.PrivateKey
-	hits  atomic.Int64
-	conns atomic.Int64
+	srv    *httptest.Server
+	key    *ecdsa.PrivateKey
+	hits   atomic.Int64
+	conns  atomic.Int64
+	closed atomic.Int64
 }
 
 func newNode(t *testing.T, h http.HandlerFunc) *node {
@@ -64,8 +67,11 @@ func newNode(t *testing.T, h http.HandlerFunc) *node {
 		h(w, r)
 	}))
 	n.srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
-		if s == http.StateNew {
+		switch s {
+		case http.StateNew:
 			n.conns.Add(1)
+		case http.StateClosed:
+			n.closed.Add(1)
 		}
 	}
 	n.srv.TLS = tlspin.ServerConfig(cert)
@@ -166,6 +172,19 @@ func TestAnUnpinnedNodeIsRefused(t *testing.T) {
 	assert.ErrorAs(t, err, &verify)
 	assert.Zero(t, n.hits.Load())
 	assert.NotContains(t, err.Error(), strings.TrimPrefix(n.srv.URL, "https://"), "the error names the node's position, not its address")
+}
+
+// A walk that ends at a node it cannot reach still says that an earlier node
+// failed its certificate check, so the poll re-pins and reads again.
+func TestTheWalkKeepsACertificateFailure(t *testing.T) {
+	n := newNode(t, answer(http.StatusOK, okBody))
+	c, err := New([]string{n.srv.URL, deadURL(t)}, p384(t), [][]byte{point(t, p384(t))})
+	require.NoError(t, err)
+	// Mutation: keep only the last node's error.
+	_, err = c.Signer(ctx(t))
+	require.ErrorIs(t, err, ErrNoAuthority)
+	assert.ErrorIs(t, err, ErrCertificate, "the first node failed its certificate check")
+	assert.Zero(t, n.hits.Load())
 }
 
 func TestTheWalkMovesPastNotLeaderAndCachesTheLeader(t *testing.T) {
@@ -406,63 +425,235 @@ func TestSignerReadsAnyNodeAndCachesOnlyALeader(t *testing.T) {
 	})
 }
 
-// The registration lane has slots of its own: with every main slot held, a
-// registration still goes through, and a further main call waits for a slot
-// rather than opening a ninth connection.
-func TestTheRegistrationLaneIsNotStarvedByTheMainLane(t *testing.T) {
-	var inFlight atomic.Int64
-	held := make(chan struct{}, mainSlots)
-	release := make(chan struct{})
-	n := newNode(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == string(EndpointTransactions) {
-			inFlight.Add(1)
-			held <- struct{}{}
-			<-release
-		}
-		_, _ = w.Write(okBody)
-	})
-	// Unblock the handlers before the server's own cleanup waits on them,
-	// so a failure below fails the test instead of hanging it.
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
-	t.Cleanup(unblock)
-	c := newClient(t, []string{n.srv.URL}, n)
+const headAccount = "6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f"
 
-	var wg sync.WaitGroup
-	errs := make(chan error, mainSlots)
-	for range mainSlots {
-		wg.Go(func() {
-			_, _, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
-			errs <- err
+// maxHead is a `head` with every position at its largest.
+func maxHead() ac.Head {
+	return ac.Head{Status: make([]byte, ac.CapSigned), LatestBundle: make([]byte, ac.CapBundle), DeviceStatus: make([]byte, 2<<10)}
+}
+
+func TestHeadCapHoldsTheLargestHead(t *testing.T) {
+	b := maxHead().Encode()
+	require.NotNil(t, b, "the maximal head does not encode")
+	assert.LessOrEqual(t, len(b), headCap)
+	assert.Greater(t, len(b), ResponseCap, "a head needs a cap of its own")
+	for name, over := range map[string]func(*ac.Head){
+		"status":        func(h *ac.Head) { h.Status = append(h.Status, 0) },
+		"latest_bundle": func(h *ac.Head) { h.LatestBundle = append(h.LatestBundle, 0) },
+		"device_status": func(h *ac.Head) { h.DeviceStatus = append(h.DeviceStatus, 0) },
+	} {
+		h := maxHead()
+		over(&h)
+		assert.Nil(t, h.Encode(), "%s: the maximal head above is not the largest", name)
+	}
+}
+
+func TestReadsRefuseANonCanonicalIDBeforeAnyIO(t *testing.T) {
+	n := newNode(t, answer(http.StatusOK, maxHead().Encode()))
+	c := newClient(t, []string{n.srv.URL}, n)
+	for _, id := range []string{"", "x", strings.ToUpper(headAccount), strings.ReplaceAll(headAccount, "-", ""),
+		"{" + headAccount + "}", "urn:uuid:" + headAccount, headAccount + "/../x", "../signer"} {
+		_, err := c.Head(ctx(t), LaneMain, id)
+		require.ErrorIs(t, err, errAccountID, "%q", id)
+		_, err = c.History(ctx(t), LaneMain, id, 0)
+		require.ErrorIs(t, err, errAccountID, "%q", id)
+		if id != "" { // the start of the list
+			_, err = c.PendingHeads(ctx(t), id)
+			require.ErrorIs(t, err, errAccountID, "%q", id)
+		}
+	}
+	assert.Zero(t, n.conns.Load(), "no connection was opened")
+	_, err := c.Head(ctx(t), LaneMain, headAccount)
+	require.NoError(t, err, "control: the canonical id is read")
+}
+
+// readCase is one read: its request with the query, its largest answer, encoded
+// and decoded, and its cap.
+type readCase struct {
+	path string
+	max  []byte
+	cap  int
+	read func(context.Context, *Client) (any, error)
+	want any
+}
+
+// reads are the three reads that only the leader answers.
+func reads() map[string]readCase {
+	page := ac.History{AccountID: headAccount, Bundles: slices.Repeat([][]byte{make([]byte, ac.CapBundle)}, ac.HistoryPage)}
+	list := ac.PendingHeads{Next: headAccount}
+	for i := range ac.StatusBatch {
+		list.AccountIDs = append(list.AccountIDs, fmt.Sprintf("00000000-0000-4000-8000-%012d", i))
+	}
+	return map[string]readCase{
+		"head": {"/v1/accounts/" + headAccount + "/head", maxHead().Encode(), headCap,
+			func(ctx context.Context, c *Client) (any, error) { return c.Head(ctx, LaneMain, headAccount) }, maxHead()},
+		"history": {"/v1/accounts/" + headAccount + "/history?after_seq=7", page.Encode(), historyCap,
+			func(ctx context.Context, c *Client) (any, error) { return c.History(ctx, LaneMain, headAccount, 7) }, page},
+		"pending-heads": {"/v1/pending-heads?after=" + headAccount, list.Encode(), pendingHeadsCap,
+			func(ctx context.Context, c *Client) (any, error) { return c.PendingHeads(ctx, headAccount) }, list},
+	}
+}
+
+// Each read takes its largest answer from the leader, past a standby, and its
+// cap is its own: one byte over it is refused.
+func TestLeaderReads(t *testing.T) {
+	for name, tc := range reads() {
+		t.Run(name, func(t *testing.T) {
+			require.NotNil(t, tc.max, "the largest answer does not encode")
+			var uri atomic.Value
+			standby := newNode(t, answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorNotLeader)))
+			leader := newNode(t, func(w http.ResponseWriter, r *http.Request) {
+				uri.Store(r.Method + " " + r.RequestURI)
+				_, _ = w.Write(tc.max)
+			})
+			c := newClient(t, []string{standby.srv.URL, leader.srv.URL}, standby, leader)
+			for range 2 {
+				got, err := tc.read(ctx(t), c)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, got)
+			}
+			assert.Equal(t, "GET "+tc.path, uri.Load())
+			assert.Equal(t, [2]int64{1, 2}, [2]int64{standby.hits.Load(), leader.hits.Load()})
+
+			assert.Less(t, tc.cap-len(tc.max), 2*ac.CapAnchors, "the cap is close to the largest answer")
+			for size, want := range map[int]error{tc.cap: ac.ErrMalformed, tc.cap + 1: ErrResponseTooLarge} {
+				n := newNode(t, answer(http.StatusOK, bytes.Repeat([]byte("a"), size)))
+				_, err := tc.read(ctx(t), newClient(t, []string{n.srv.URL}, n))
+				require.ErrorIs(t, err, want)
+			}
+			busy := newNode(t, answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorNotReady)))
+			_, err := tc.read(ctx(t), newClient(t, []string{busy.srv.URL}, busy))
+			var got *StatusError
+			require.ErrorAs(t, err, &got)
+			assert.Equal(t, &StatusError{503, "not_ready"}, got)
 		})
 	}
-	for range mainSlots {
-		select {
-		case <-held:
-		case <-time.After(10 * time.Second):
-			t.Fatal("the main lane did not fill")
-		}
-	}
+}
 
-	// Every main slot is held: a registration still completes.
-	reg, cancelReg := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancelReg()
-	status, _, err := c.Post(reg, LaneRegistration, EndpointDeviceTransactions, []byte("r"))
+func TestPendingHeadsStartsAtTheFirstAccount(t *testing.T) {
+	var uri atomic.Value
+	n := newNode(t, func(w http.ResponseWriter, r *http.Request) {
+		uri.Store(r.RequestURI)
+		_, _ = w.Write(ac.PendingHeads{AccountIDs: []string{}}.Encode())
+	})
+	c := newClient(t, []string{n.srv.URL}, n)
+	_, err := c.PendingHeads(ctx(t), "")
 	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "/v1/pending-heads?after=", uri.Load())
+}
 
-	// A ninth main call waits for a slot and never reaches the node.
-	short, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-	defer cancel()
-	_, _, err = c.Post(short, LaneMain, EndpointTransactions, []byte("x"))
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Equal(t, int64(mainSlots), inFlight.Load())
+func TestHistoryRefusesAnotherAccountAndAnUnknownLane(t *testing.T) {
+	const other = "00000000-0000-4000-8000-000000000001"
+	n := newNode(t, answer(http.StatusOK, ac.History{AccountID: other, Bundles: [][]byte{}}.Encode()))
+	c := newClient(t, []string{n.srv.URL}, n)
+	h, err := c.History(ctx(t), LaneMain, headAccount, 0)
+	require.ErrorIs(t, err, ac.ErrMalformed)
+	assert.Zero(t, h)
+	_, err = c.History(ctx(t), LaneRegistration, other, 0)
+	require.NoError(t, err, "control: the account that was asked for, on either lane")
 
-	unblock()
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		require.NoError(t, err)
+	hits := n.hits.Load()
+	_, err = c.History(ctx(t), Lane(0), other, 0)
+	require.ErrorIs(t, err, errLane)
+	_, err = c.Head(ctx(t), Lane(0), other)
+	require.ErrorIs(t, err, errLane)
+	assert.Equal(t, hits, n.hits.Load())
+}
+
+func TestDown(t *testing.T) {
+	for err, want := range map[error]bool{
+		nil: false,
+		fmt.Errorf("%w: %w", ErrNoAuthority, ErrNotLeader):     true,
+		fmt.Errorf("send: %w", &StatusError{503, "busy"}):      true,
+		fmt.Errorf("send: %w", &StatusError{500, "store"}):     false,
+		fmt.Errorf("authority URL 1: %w", ErrResponseTooLarge): false,
+	} {
+		assert.Equal(t, want, Down(err), "%v", err)
+	}
+}
+
+func TestHeadAnswersThatAreNotAHead(t *testing.T) {
+	for name, tc := range map[string]struct {
+		h    http.HandlerFunc
+		want *StatusError
+		is   error
+	}{
+		"503 not_ready":    {h: answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorNotReady)), want: &StatusError{503, "not_ready"}},
+		"400 malformed":    {h: answer(http.StatusBadRequest, errorEnvelope(t, ac.ErrorMalformed)), want: &StatusError{400, "malformed"}},
+		"404, no envelope": {h: answer(http.StatusNotFound, []byte("free text")), want: &StatusError{404, "unreadable"}},
+		"not a head":       {h: answer(http.StatusOK, okBody), is: ac.ErrMalformed},
+		"at the cap":       {h: answer(http.StatusOK, bytes.Repeat([]byte("a"), headCap)), is: ac.ErrMalformed},
+		"one byte over":    {h: answer(http.StatusOK, bytes.Repeat([]byte("a"), headCap+1)), is: ErrResponseTooLarge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			first, second := newNode(t, tc.h), newNode(t, answer(http.StatusOK, maxHead().Encode()))
+			c := newClient(t, []string{deadURL(t), first.srv.URL, second.srv.URL}, first, second)
+			h, err := c.Head(ctx(t), LaneMain, headAccount)
+			require.Error(t, err)
+			assert.Zero(t, h)
+			assert.NotContains(t, err.Error(), "free text")
+			assert.NotContains(t, err.Error(), headAccount)
+			if tc.want != nil {
+				var got *StatusError
+				require.ErrorAs(t, err, &got)
+				assert.Equal(t, tc.want, got)
+			} else {
+				require.ErrorIs(t, err, tc.is)
+			}
+			assert.Zero(t, second.hits.Load(), "an answer ends the walk")
+			assert.Zero(t, c.leader.Load(), "only a head moves the leader cache")
+		})
+	}
+	t.Run("no node answers", func(t *testing.T) {
+		_, err := newClient(t, []string{deadURL(t)}).Head(ctx(t), LaneMain, headAccount)
+		require.ErrorIs(t, err, ErrNoAuthority)
+	})
+}
+
+// Each lane has slots of its own: with every other lane full, a call still goes
+// through, and a lane that is full holds back its own next call.
+func TestNoLaneTakesAnothersSlots(t *testing.T) {
+	require.Equal(t, map[Lane]int{LaneMain: 8, LaneRegistration: 2, LaneCancel: 1, LaneLiveRead: 1}, laneSlots)
+	for free, slots := range laneSlots {
+		t.Run(strconv.Itoa(int(free)), func(t *testing.T) {
+			g, through := newGate(t, 12), answer(http.StatusOK, okBody)
+			n := newNode(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == string(EndpointTransactions) {
+					g.handler(through)(w, r)
+					return
+				}
+				through(w, r)
+			})
+			c := newClient(t, []string{n.srv.URL}, n)
+			var held []<-chan result
+			fill := func(ln Lane) {
+				for range laneSlots[ln] {
+					held = append(held, postAsync(t, c, ln, EndpointTransactions))
+				}
+				g.wait(t, laneSlots[ln])
+			}
+			for ln := range laneSlots {
+				if ln != free {
+					fill(ln)
+				}
+			}
+			r := await(t, postAsync(t, c, free, EndpointDeviceTransactions))
+			require.NoError(t, r.err)
+			assert.Equal(t, http.StatusOK, r.status)
+
+			fill(free)
+			hits := n.hits.Load()
+			short, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+			_, _, err := c.Post(short, free, EndpointDeviceTransactions, []byte("x"))
+			require.ErrorIs(t, err, context.DeadlineExceeded, "call %d of the lane", slots+1)
+			assert.Equal(t, hits, n.hits.Load())
+
+			g.open()
+			for _, ch := range held {
+				require.NoError(t, await(t, ch).err)
+			}
+		})
 	}
 }
 
@@ -520,7 +711,7 @@ func TestTheWalkMovesPastANodeThatNeverAnswers(t *testing.T) {
 	c := newClient(t, []string{hung.srv.URL, leader.srv.URL}, hung, leader)
 	// Long enough for a fresh hybrid TLS 1.3 handshake under -race on a loaded
 	// runner, still well inside ctx(t)'s 10-second deadline.
-	c.main.attempt = 2 * time.Second
+	c.lanes[LaneMain].attempt = 2 * time.Second
 
 	status, body, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
 	require.NoError(t, err, "the hung node must cost one attempt, not the caller's deadline")
@@ -532,6 +723,44 @@ func TestTheWalkMovesPastANodeThatNeverAnswers(t *testing.T) {
 	_, _, err = c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("y"))
 	require.NoError(t, err)
 	assert.Equal(t, [2]int64{1, 2}, [2]int64{hung.hits.Load(), leader.hits.Load()})
+}
+
+// A 101 answer hands the raw connection over, and no context ends a read of
+// it. The walk must move past it like any other failed node.
+func TestTheWalkMovesPastANodeThatSwitchesProtocols(t *testing.T) {
+	hold := make(chan struct{})
+	switched := newNode(t, func(w http.ResponseWriter, _ *http.Request) {
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n")
+		_ = buf.Flush()
+		<-hold
+	})
+	// Registered after newNode, so it runs before the server's Close.
+	t.Cleanup(func() { close(hold) })
+	leader := newNode(t, answer(http.StatusOK, okBody))
+	c := newClient(t, []string{switched.srv.URL, leader.srv.URL}, switched, leader)
+
+	type result struct {
+		body []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, body, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
+		done <- result{body, err}
+	}()
+	select {
+	case r := <-done:
+		require.NoError(t, r.err)
+		assert.Equal(t, okBody, r.body)
+	case <-time.After(15 * time.Second):
+		t.Fatal("the call is still blocked past its deadline")
+	}
+	assert.Equal(t, [2]int64{1, 1}, [2]int64{switched.hits.Load(), leader.hits.Load()})
 }
 
 // roundTripFunc is an http.RoundTripper made from a function.
@@ -546,7 +775,7 @@ func TestACancelAfterAFullAnswerKeepsTheAnswer(t *testing.T) {
 	c := newClient(t, []string{"https://authority.invalid"})
 	callCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	c.main.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	c.gen.Load().pools[LaneMain].Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		cancel() // the caller gives up after the node has answered
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(okBody)), Request: r}, nil
 	})

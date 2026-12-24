@@ -36,6 +36,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/vanityinvite"
@@ -437,7 +438,12 @@ func (h *Handler) UploadFeedbackScreenshot(c *gin.Context) {
 // The file body is pre-encrypted ciphertext — the server stores it as-is.
 func (h *Handler) UploadAttachment(c *gin.Context) {
 	userID := c.GetString("user_id")
-	ent := entitlements.For(h.tiers.GetTier(c.Request.Context(), userID))
+	maxPlaintext := entitlements.For(h.tiers.GetTier(c.Request.Context(), userID)).MaxAttachmentBytes
+	// A self-hosted instance limit only ever LOWERS this route, which buffers the
+	// whole body. A limit above the plan cap is reached through the chunked session.
+	if limit := h.cfg.InstanceUploadLimit(); limit > 0 {
+		maxPlaintext = min(maxPlaintext, limit)
+	}
 
 	// Cap request body size before multipart parsing to prevent memory/disk DoS.
 	// User-axis cap only: the server-wide uplift (entitlements.EffectiveAttachmentBytes)
@@ -448,9 +454,9 @@ func (h *Handler) UploadAttachment(c *gin.Context) {
 	// headers. The envelope term is not slack: without it this cap sits BELOW the
 	// size a fully-allowed file actually puts on the wire.
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body,
-		ent.MaxAttachmentBytes+LegacyEnvelopeOverheadBytes+4096)
+		maxPlaintext+LegacyEnvelopeOverheadBytes+4096)
 
-	file, header, err := parseAttachmentFile(c, ent.MaxAttachmentBytes)
+	file, header, err := parseAttachmentFile(c, maxPlaintext)
 	if err != nil {
 		h.observeAttachmentRefusal(c, userID, err)
 		return // response already sent
@@ -530,6 +536,11 @@ func (h *Handler) UploadAttachment(c *gin.Context) {
 		"file_size":   header.Size,
 	})
 }
+
+const (
+	attachmentDownloadGrace             = 30 * time.Second
+	attachmentDownloadMinBytesPerSecond = 256 << 10 // slowest link served: about 2 Mbit/s
+)
 
 // DownloadAttachment proxies an E2EE attachment download through the control plane.
 // GET /api/v1/media/attachments/:file_id
@@ -639,6 +650,14 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	}
 	c.Header(headerCacheControl, "private, no-store")
 	c.Status(http.StatusOK)
+
+	// The server-wide WriteTimeout (15s) covers the whole response, so it would cut
+	// a large or slow download mid-body. Size the deadline to the file instead of
+	// clearing it, so a stalled reader still ends.
+	budget := attachmentDownloadGrace + time.Duration(fileSize/attachmentDownloadMinBytesPerSecond)*time.Second
+	if err := http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(budget)); err != nil {
+		h.log.Warn("Failed to extend attachment write deadline", "error", err)
+	}
 
 	if _, err := io.Copy(c.Writer, obj); err != nil {
 		h.log.Warn("Failed to stream attachment to client", "error", err)
@@ -1668,10 +1687,13 @@ func validateTier1Context(c *gin.Context, h *Handler, userID, purpose string) (s
 			c.JSON(http.StatusBadRequest, gin.H{"error": "server_id is required"})
 			return "", "", false
 		}
-		if _, err := uuid.Parse(serverID); err != nil {
+		// The id names the stored object, so every spelling must give one key.
+		canonical, err := requestid.Canonical(serverID)
+		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid server_id"})
 			return "", "", false
 		}
+		serverID = canonical
 		if !h.userCanManageServer(c, userID, serverID) {
 			return "", "", false
 		}
@@ -1682,10 +1704,12 @@ func validateTier1Context(c *gin.Context, h *Handler, userID, purpose string) (s
 			c.JSON(http.StatusBadRequest, gin.H{"error": "conversation_id is required"})
 			return "", "", false
 		}
-		if _, err := uuid.Parse(conversationID); err != nil {
+		canonical, err := requestid.Canonical(conversationID)
+		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid conversation_id"})
 			return "", "", false
 		}
+		conversationID = canonical
 		if !h.userIsDMAdmin(c, userID, conversationID) {
 			return "", "", false
 		}
@@ -1868,18 +1892,21 @@ func (h *Handler) processGIFTier1Image(c *gin.Context, file multipart.File, job 
 const (
 	CodeAnimatedProfilePremium   = "animated_profile_premium"
 	CodeAnimatedServerBannerMach = "animated_server_banner_mach"
+	CodeAnimatedServerIconMach   = "animated_server_icon_mach"
 	CodeAnimatedNotSupported     = "animated_not_supported"
 
 	MsgAnimatedProfilePremium   = "Animated avatars and banners require a premium subscription"
 	MsgAnimatedServerBannerMach = "Animated server banners require a Mach server boost"
+	MsgAnimatedServerIconMach   = "Animated server icons require a Mach server boost"
 	MsgAnimatedNotSupported     = "Animated images are not supported for this upload type"
 )
 
 // authorizeAnimatedUpload enforces the animated-media entitlements (#1302):
 // user axis (AllowAnimatedProfile) for avatar/banner, server axis
-// (AllowAnimatedServerBanner) for server banners, rejected for every other
-// purpose. Typed codes let the client render the upsell affordance (#1522
-// pattern). On rejection the 403 response is written and false returned.
+// (AllowAnimatedServerBanner / AllowAnimatedServerIcon) for server banners and
+// icons, rejected for every other purpose. Typed codes let the client render
+// the upsell affordance (#1522 pattern). On rejection the 403 response is
+// written and false returned.
 func (h *Handler) authorizeAnimatedUpload(c *gin.Context, userID, purpose, serverID string) bool {
 	switch purpose {
 	case purposeAvatar, purposeBanner:
@@ -1888,6 +1915,15 @@ func (h *Handler) authorizeAnimatedUpload(c *gin.Context, userID, purpose, serve
 			c.JSON(http.StatusForbidden, gin.H{
 				"error": MsgAnimatedProfilePremium,
 				"code":  CodeAnimatedProfilePremium,
+			})
+			return false
+		}
+	case purposeServerIcon:
+		serverEnt := entitlements.ForServer(h.serverTier(c.Request.Context(), serverID))
+		if !serverEnt.AllowAnimatedServerIcon {
+			c.JSON(http.StatusForbidden, gin.H{
+				"error": MsgAnimatedServerIconMach,
+				"code":  CodeAnimatedServerIconMach,
 			})
 			return false
 		}

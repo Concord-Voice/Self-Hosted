@@ -60,6 +60,9 @@ before allocation; it does not change existing rows or reads.
 | `features.linkPreviewPolicySync` | boolean, optional | Emitted as `true` only when the independent encrypted link-preview-policy endpoint and its password-rotation contract are both available. Missing or `false` means confirmed unsupported; a request, status, or schema failure is not confirmation and clients must fail closed to no automatic previews. |
 | `features.chunkedAttachmentUpload` | boolean | Whether the chunked upload session routes are reachable on this deployment (#2157). Always emitted — deliberately not `omitempty`, because an explicit `false` is the useful answer when object storage or the session Redis is absent. Mirrors the route-registration condition exactly (`internal/api/router.go:816`). A server that predates the field omits it; the client's zero value is `false`, so it fails closed to the single-shot path. |
 | `features.serverTagsSupported` | boolean | Whether this deployment supports server tags (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false` and hides server-tag controls. |
+| `features.vanityInvitesSupported` | boolean | Whether this deployment supports custom invite links (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false`. |
+| `features.airspaceSupported` | boolean | Whether this deployment has the public server directory (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false`. |
+| `customizedSettings` | object[], optional | Self-hosted only: the settings that the operator changed from their defaults and that people notice, each with `setting`, `value` and `default`. Omitted when there are none. The first is `attachmentMaxBytes`, the largest file each user can send, in bytes. Clients should tell people about the settings they know and ignore the others. |
 | `policyVersion` | string | Bumped when the server policy set changes. Current value: `"2026-10-01"`, including the self-hosted SSO policy. |
 
 ### SSO deployment policy
@@ -99,8 +102,8 @@ operator/disclosure-unavailable state.
 
 The schema is **versioned by addition**: new fields are optional. **Old clients
 ignore unknown fields, and new clients tolerate missing *optional* fields**. The
-rule covers additive fields only — the table above marks `auth.phoneMfa` and
-`features.activityHistorySupported` optional,
+rule covers additive fields only — the table above marks `auth.phoneMfa`,
+`features.activityHistorySupported` and `customizedSettings` optional,
 and the rest are always emitted. A client MUST NOT treat a missing
 `auth.mfaEnabled` or `features.e2eeEnforcedEverywhere` as a tolerable absence and
 degrade its posture; an absent non-optional field is a malformed response. The
@@ -195,6 +198,7 @@ GET /api/v1/server/capabilities
 | `SERVER_VERSION` | `dev` | Advertised server version. Sourced from the optional `vars.SERVER_VERSION` repository/environment variable and resolved to `dev` when unset (`provision-secrets.yml:499`). The variable is **currently unset, so production advertises `"dev"`** — the deploy pipeline does not stamp the release tag. |
 | `ACTIVITY_HISTORY_CLUSTER_ENABLED` | `false` | Activity History rollout gate. Support is advertised only when this is `true`. |
 | `CONTROL_PLANE_REPLICA_COUNT` | unset | Must be explicitly set to `1`, together with the enabled cluster gate, before Activity History support is advertised. Independently of that gate (#2178), any explicitly set value other than `1` now fails control-plane startup unconditionally — `validateControlPlaneReplicaCount()` rejects it regardless of environment or feature flags, because the WebSocket hub holds per-connection session state in process memory. Horizontal scaling is tracked in [#2757](internal development reference omitted). |
+| `UPLOAD_MAX_SIZE` | unset | Self-hosted only. The largest file each user can send, a whole number of bytes from `1048576` (1 MiB) to `4294967296` (4 GiB). It replaces the plan limits in channels and direct messages, and is listed in `customizedSettings` unless it equals the 1 GiB default. The control plane refuses to start on any other value. |
 
 These values are non-secret and flow through the deployment configuration.
 Other fields derive from existing server config (SMTP, SSO, WebAuthn presence).

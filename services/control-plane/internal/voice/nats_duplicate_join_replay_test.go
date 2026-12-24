@@ -34,7 +34,6 @@ type duplicateJoinFixture struct {
 func newDuplicateJoinFixture(t *testing.T) duplicateJoinFixture {
 	t.Helper()
 	publisher := natstest.Connect(t, natsTestURL())
-	t.Cleanup(func() { _ = publisher.Close() })
 	ts := testhelpers.SetupTestServer(t)
 	user := ts.CreateTestUser(t, "dup_join_replay_user")
 	serverID := ts.CreateTestServer(t, user.ID, "Dup Join Replay")
@@ -42,9 +41,7 @@ func newDuplicateJoinFixture(t *testing.T) duplicateJoinFixture {
 
 	// Keep only this test's user, so a late disconnect from another test on the
 	// shared subject cannot land in the window. Never block the NATS callback.
-	observer, err := natsclient.Connect(natsTestURL())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = observer.Close() })
+	observer := natstest.Connect(t, natsTestURL())
 	disconnects := make(chan map[string]interface{}, 4)
 	subscription, err := observer.Subscribe(natsSubjectEnforceDisconnectForTest, func(data []byte) {
 		var payload map[string]interface{}

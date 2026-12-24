@@ -837,6 +837,10 @@ jobs:
         id: lint
         continue-on-error: true
         working-directory: services/control-plane
+        # Must match pr-ci.yml's golangci-lint job, or its restored Go build
+        # cache misses. The reason for the flags is there.
+        env:
+          GOFLAGS: "'-gcflags=all=-N -l -dwarf=false'"
         run: golangci-lint run ./...
 
       # continue-on-error keeps the job green, so a finding on main would
@@ -1262,7 +1266,7 @@ jobs:
           '
 
       # #2178: the media-plane compose healthcheck probes /health with BusyBox
-      # wget, which node:24-alpine ships but no apk line in the Dockerfile
+      # wget, which node:26-alpine ships but no apk line in the Dockerfile
       # installs. If a future base-image bump drops it, the healthcheck starts
       # failing silently and every SCOPED media deploy then fails `--wait` —
       # a deploy-time failure with no PR-time signal. Assert it here instead.

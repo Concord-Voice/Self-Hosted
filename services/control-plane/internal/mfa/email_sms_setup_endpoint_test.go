@@ -103,6 +103,7 @@ func TestEmailSmsVerifyHardenedIsDormantWithoutSms(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, urlEmailSmsVerify, strings.NewReader(`{"codes":{"email":"123456"}}`))
 	c.Request.Header.Set("Content-Type", "application/json")
 
+	testhelpers.AttachUserIdentity(t, c, user.ID)
 	handler.EmailSmsVerify(c)
 
 	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())

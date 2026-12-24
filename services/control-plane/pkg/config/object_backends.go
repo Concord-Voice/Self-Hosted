@@ -107,6 +107,10 @@ func (b ObjectBackend) String() string {
 		b.ID, b.Endpoint, b.Region, b.Bucket, len(b.AccessKeyID), len(b.SecretAccessKey))
 }
 
+// r2HostSuffix is the reviewed host suffix that every R2 backend must match.
+// The leading dot is load-bearing; see ObjectBackend.ExpectedHostSuffix.
+const r2HostSuffix = ".r2.cloudflarestorage.com"
+
 // AttachmentBackends returns every non-legacy backend this deployment holds a
 // complete credential for. The result is the registry's whole input: a
 // backend that is not returned here is never constructed, and a row naming it
@@ -148,7 +152,7 @@ func (c *Config) FeedbackScreenshotBackends() []ObjectBackend {
 	backend := ObjectBackend{
 		ID:                 FeedbackScreenshotBackendR2USEast,
 		Endpoint:           c.FeedbackScreenshotR2.Endpoint,
-		ExpectedHostSuffix: ".r2.cloudflarestorage.com",
+		ExpectedHostSuffix: r2HostSuffix,
 		Region:             c.FeedbackScreenshotR2.Region,
 		Bucket:             c.FeedbackScreenshotR2.Bucket,
 		AccessKeyID:        c.FeedbackScreenshotR2.AccessKeyID,
@@ -158,6 +162,26 @@ func (c *Config) FeedbackScreenshotBackends() []ObjectBackend {
 		return nil
 	}
 	return []ObjectBackend{backend}
+}
+
+// PilotReleasesBackendID identifies the standalone private R2 bucket for Pilot builds.
+const PilotReleasesBackendID = "pilot-r2-us-east"
+
+// PilotReleasesBackend returns the isolated R2 backend for gated Pilot desktop
+// releases when configured, or (_, false) when dormant/unconfigured.
+func (c *Config) PilotReleasesBackend() (ObjectBackend, bool) {
+	if c == nil || c.PilotReleasesR2.AccessKeyID == "" || c.PilotReleasesR2.SecretAccessKey == "" {
+		return ObjectBackend{}, false
+	}
+	return ObjectBackend{
+		ID:                 PilotReleasesBackendID,
+		Endpoint:           c.PilotReleasesR2.Endpoint,
+		ExpectedHostSuffix: r2HostSuffix,
+		Region:             c.PilotReleasesR2.Region,
+		Bucket:             c.PilotReleasesR2.Bucket,
+		AccessKeyID:        c.PilotReleasesR2.AccessKeyID,
+		SecretAccessKey:    c.PilotReleasesR2.SecretAccessKey,
+	}, true
 }
 
 // attachmentBackendCandidates is the UNFILTERED declaration table -- every
@@ -180,7 +204,7 @@ func attachmentBackendCandidates(c *Config) []ObjectBackend {
 			ID:       AttachmentBackendR2USEast,
 			Endpoint: c.CloudflareR2.Endpoint,
 			// Reviewed-source counterweight to the env-supplied Endpoint above.
-			ExpectedHostSuffix: ".r2.cloudflarestorage.com",
+			ExpectedHostSuffix: r2HostSuffix,
 			Region:             c.CloudflareR2.Region,
 			Bucket:             c.CloudflareR2.Bucket,
 			AccessKeyID:        c.CloudflareR2.AccessKeyID,

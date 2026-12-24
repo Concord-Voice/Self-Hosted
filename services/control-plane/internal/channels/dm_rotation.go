@@ -41,6 +41,7 @@ var (
 	// errDMEpochClaimNotHolder mirrors the channel rotator's admission: only a
 	// holder of the current epoch may establish its successor, so a participant
 	// who never received the key cannot re-key the conversation onto their own.
+	// An epoch that no participant holds any more is the exception.
 	errDMEpochClaimNotHolder = errors.New("dm epoch claim requires the current key")
 	// errDMEpochClaimIncomplete: a successor batch that omits a participant
 	// strands them at a revoked epoch the moment the claim commits — the prod
@@ -413,7 +414,7 @@ func (h *Handler) rollbackDMRotationTx(tx *sql.Tx) {
 // rotateDMKeyTx runs the shared DM distribution transaction body as a successor
 // claim; distributeDMKeysTx records the revocation of the epoch it supersedes
 // in the same commit. The claim fences (next epoch only, current-key holder
-// only, every participant wrapped, no stale recipient) live there so the
+// only while one remains, every participant wrapped, no stale recipient) live there so the
 // unified route enforces them too; what this route adds is that a rotation
 // must ADVANCE — a batch at the current epoch is a rewrap, not a rotation,
 // and is refused here.

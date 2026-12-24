@@ -202,7 +202,7 @@ class RunnerEngine(unittest.TestCase):
             self.assertEqual(args[args.index("--name") + 1], "concord-ci-" + name)
             # Postgres takes server flags after the image (start-control-plane-services.sh).
             self.assertEqual(args[args.index(image) + 1:],
-                             ["-c", "max_connections=250"] if name == "postgres" else [])
+                             ["-c", "max_connections=250", "-c", "fsync=off"] if name == "postgres" else [])
             self.assertIn("127.0.0.1:" + str(port) + ":" + str(port), args)
             self.assertEqual(args[args.index("--health-cmd") + 1], health)
         self.assertIn("POSTGRES_DB=concord_test", starts[0])

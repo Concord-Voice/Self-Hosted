@@ -5,8 +5,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -316,6 +319,37 @@ func TestDirectory_LifecycleRotateAndAdminSurviveDeletion(t *testing.T) {
 	assert.True(t, isRevoked)
 }
 
+func TestDirectory_RotateInviteReportsListingReadFailure(t *testing.T) {
+	h := setupDirectoryHarness(t, "")
+	owner := h.ts.CreateTestUser(t, "rotate_fault_owner")
+	serverID := h.ts.CreateTestServer(t, owner.ID, "Rotate Fault Hangar")
+
+	var logs bytes.Buffer
+	faulty := directory.NewHandler(directory.HandlerDeps{
+		DB: dbtest.OpenFaulty(t, func(query string) error {
+			if strings.Contains(query, "SELECT is_listed, delisted_at") {
+				return errors.New("injected listing read failure")
+			}
+			return nil
+		}),
+		Log:         logger.NewWithWriter(&logs),
+		Redis:       h.ts.Redis,
+		Resolver:    h.rbacResolver,
+		ServerTiers: h.tiers,
+		MFAVerifier: h.mfa,
+	})
+	r := gin.New()
+	r.POST("/servers/:id/directory/rotate-invite",
+		middleware.AuthRequired(testhelpers.TestJWTSecret, h.ts.Redis, h.ts.DB, nil), faulty.RotateDirectoryInvite)
+
+	rec := doJSONReq(t, r, http.MethodPost, "/servers/"+serverID+"/directory/rotate-invite", owner.AccessToken, nil)
+
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "not_listed")
+	assert.NotContains(t, rec.Body.String(), "injected listing read failure")
+	assert.Contains(t, logs.String(), "read directory listing for rotate: injected listing read failure")
+}
+
 func TestDirectory_AutoNSFWHookAndLock(t *testing.T) {
 	h := setupDirectoryHarness(t, "")
 	owner := h.ts.CreateTestUser(t, "nsfw_owner")
@@ -434,7 +468,7 @@ func TestDirectory_SearchFiltersDowngradeTagsAndPagination(t *testing.T) {
 	} {
 		rec := doJSONReq(t, h.router, http.MethodPut, "/api/v1/servers/"+tc.id+"/directory", ownerToken, map[string]any{
 			"is_listed":        true,
-			"description":      "Server " + tc.id[:4],
+			"description":      "Search fixture", // fixed: the content filter rejects some random ID prefixes
 			"primary_language": tc.lang,
 			"tags":             tc.tags,
 			"keywords":         tc.kws,

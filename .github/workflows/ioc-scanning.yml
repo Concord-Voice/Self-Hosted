@@ -35,6 +35,10 @@ on:
         type: boolean
         required: false
         default: false
+    outputs:
+      install-script-warnings-id:
+        description: Artifact ID of the install-script warnings that this run's scan wrote
+        value: ${{ jobs.supply-chain-scan.outputs.install-script-warnings-id }}
 
 # Jobs that check out and execute repository code use this read-only default.
 permissions:
@@ -61,6 +65,7 @@ jobs:
     # here is free.
     outputs:
       security-scripts: ${{ steps.filter.outputs.security-scripts }}
+      install-script-warnings-id: ${{ steps.install-script-warnings.outputs.artifact-id }}
     steps:
       - name: Verify protected workflow identity
         if: ${{ inputs.trusted-source }}
@@ -212,6 +217,7 @@ jobs:
           echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
 
       - name: Upload install-script warnings
+        id: install-script-warnings
         # always() carries warnings to the protected publisher before a blocking verdict fails this job.
         if: always() && inputs.trusted-source && github.event_name == 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

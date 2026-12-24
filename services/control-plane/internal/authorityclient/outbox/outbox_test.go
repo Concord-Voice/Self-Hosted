@@ -179,7 +179,7 @@ func TestBackoffDrawsFromTheInjectedSource(t *testing.T) {
 	assert.Equal(t, 1234*time.Millisecond, backoff(3, func(int64) int64 { return int64(1234 * time.Millisecond) }))
 
 	// The production source stays inside the bounds.
-	w, err := NewWorker(&sql.DB{}, fakePoster(nil), func(Key, State) {}, func(string, error) {})
+	w, err := NewWorker(&sql.DB{}, fakePoster(nil), func(Key, State) {}, func(string, error) {}, Receipts{})
 	require.NoError(t, err)
 	for range 1000 {
 		d := backoff(7, w.randN)
@@ -216,8 +216,10 @@ func TestStoredNamesRoundTrip(t *testing.T) {
 	}
 	_, ok := endpointName("/v1/signer")
 	assert.False(t, ok)
-	_, ok = laneName(0)
-	assert.False(t, ok)
+	for _, ln := range []send.Lane{0, send.LaneCancel, send.LaneLiveRead} {
+		_, ok = laneName(ln)
+		assert.False(t, ok, "lane %d", ln)
+	}
 	_, err := parseEndpoint("signer")
 	assert.Error(t, err)
 	_, err = parseLane("bulk")
@@ -231,10 +233,10 @@ func TestNewWorkerRefusesAMissingDependency(t *testing.T) {
 		name  string
 		build func() (*Worker, error)
 	}{
-		{"database", func() (*Worker, error) { return NewWorker(nil, p, sec, onErr) }},
-		{"poster", func() (*Worker, error) { return NewWorker(db, nil, sec, onErr) }},
-		{"security hook", func() (*Worker, error) { return NewWorker(db, p, nil, onErr) }},
-		{"error hook", func() (*Worker, error) { return NewWorker(db, p, sec, nil) }},
+		{"database", func() (*Worker, error) { return NewWorker(nil, p, sec, onErr, Receipts{}) }},
+		{"poster", func() (*Worker, error) { return NewWorker(db, nil, sec, onErr, Receipts{}) }},
+		{"security hook", func() (*Worker, error) { return NewWorker(db, p, nil, onErr, Receipts{}) }},
+		{"error hook", func() (*Worker, error) { return NewWorker(db, p, sec, nil, Receipts{}) }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w, err := c.build()
@@ -242,11 +244,40 @@ func TestNewWorkerRefusesAMissingDependency(t *testing.T) {
 			assert.Error(t, err)
 		})
 	}
-	w, err := NewWorker(db, p, sec, onErr)
+	w, err := NewWorker(db, p, sec, onErr, Receipts{})
 	require.NoError(t, err)
 	assert.Equal(t, requestTimeout, w.timeout)
 	assert.Greater(t, requestTimeout, send.WalkTimeout, "a send must outlast a walk past every hung node")
 	assert.Less(t, requestTimeout, leaseDuration, "a send must end before its lease does")
+}
+
+// A receipt needs the signal hook, and a registered receipt needs a value, so
+// no signal an Apply returns can be dropped.
+func TestNewWorkerRefusesAReceiptWithoutASignalHook(t *testing.T) {
+	db, p := &sql.DB{}, fakePoster(nil)
+	sec, onErr, onSignal := func(Key, State) {}, func(string, error) {}, func(Key, string) {}
+	rc := &fakeReceipt{}
+	for name, r := range map[string]Receipts{
+		"no signal hook": {ByOp: map[string]Receipt{"enroll_new": rc}},
+		"a nil receipt":  {ByOp: map[string]Receipt{"enroll_new": nil}, OnSignal: onSignal},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, err := NewWorker(db, p, sec, onErr, r)
+			assert.Nil(t, w)
+			assert.Error(t, err)
+		})
+	}
+	for name, r := range map[string]Receipts{
+		"no receipts":                    {},
+		"a signal hook and no receipts":  {OnSignal: onSignal},
+		"a receipt with its signal hook": {ByOp: map[string]Receipt{"enroll_new": rc}, OnSignal: onSignal},
+	} {
+		t.Run("control: "+name, func(t *testing.T) {
+			w, err := NewWorker(db, p, sec, onErr, r)
+			require.NoError(t, err)
+			assert.NotNil(t, w)
+		})
+	}
 }
 
 func TestRecordOutcomeTxRefusesAnInvalidOutcomeBeforeTheDatabase(t *testing.T) {
@@ -271,6 +302,8 @@ func TestInsertTxRefusesAnInvalidRowBeforeTheDatabase(t *testing.T) {
 		"no request id":     func(r *Row) { r.RequestID = uuid.Nil },
 		"unknown endpoint":  func(r *Row) { r.Endpoint = "/v1/signer" },
 		"unknown lane":      func(r *Row) { r.Lane = 0 },
+		"cancel lane":       func(r *Row) { r.Lane = send.LaneCancel },
+		"live read lane":    func(r *Row) { r.Lane = send.LaneLiveRead },
 		"empty body":        func(r *Row) { r.Body = nil },
 		"body over the cap": func(r *Row) { r.Body = make([]byte, send.RequestCap+1) },
 		"device body over the device cap": func(r *Row) {

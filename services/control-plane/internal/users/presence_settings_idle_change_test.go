@@ -7,20 +7,38 @@ package users_test
 // cleanup marker that made every later change fail the same way.
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	gorillaWS "github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
 func dialPresenceObserver(t *testing.T, ts *testhelpers.TestServer, userID string) {
 	t.Helper()
 	dialProfileObserver(t, ts, userID)
+}
+
+// readUntilFrame waits for one frame type, so the test acts after it was applied.
+func readUntilFrame(t *testing.T, conn *gorillaWS.Conn, frameType string) {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	for {
+		var frame struct {
+			Type string `json:"type"`
+		}
+		require.NoError(t, conn.ReadJSON(&frame), "waiting for %s", frameType)
+		if frame.Type == frameType {
+			return
+		}
+	}
 }
 
 func patchPresenceTier(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser, field string, tier int) {
@@ -115,23 +133,35 @@ func TestUpdatePresenceSettingsResumesLeftoverIdleCleanup(t *testing.T) {
 
 // TestUpdatePresenceSettingsInVoiceSenderReconnectsOnlyPriorAudience: a sender
 // the database shows in voice, with nothing stored, is treated like a stored
-// badge. The change succeeds, the viewer the prior policy reached is cleared
-// and reconnected, and a user outside that audience keeps their socket (#3444
-// R2). Before, this answered 503 and disconnected every local client.
+// badge. The change succeeds, the viewer who shows the badge is cleared and
+// reconnected, and nobody else is: not a user outside the prior audience, and
+// not a member inside it who never had the badge (#3444 R2). Before, this
+// answered 503 and disconnected every local client.
 func TestUpdatePresenceSettingsInVoiceSenderReconnectsOnlyPriorAudience(t *testing.T) {
 	ts := setupTS(t)
 	actor := ts.CreateTestUser(t, "presinvoice")
 	viewer := ts.CreateTestUser(t, "presinvoiceview")
+	newcomer := ts.CreateTestUser(t, "presinvoicenew")
 	stranger := ts.CreateTestUser(t, "presinvoiceobs")
 	serverID := ts.CreateTestServer(t, actor.ID, "presinvoice")
 	ts.AddMemberToServer(t, serverID, viewer.ID, "member")
+	ts.AddMemberToServer(t, serverID, newcomer.ID, "member")
 	channelID := ts.CreateVoiceChannel(t, serverID, "presinvoice-voice")
 	_, err := ts.DB.Exec(`INSERT INTO voice_participants (channel_id, user_id, joined_at, lifecycle_event_at)
 		VALUES ($1, $2, NOW(), NOW())`, channelID, actor.ID)
 	require.NoError(t, err)
 	patchPresenceTier(t, ts, actor, "server_voice_tier", 2)
-	dialPresenceObserver(t, ts, viewer.ID)
+	viewerConn := dialProfileObserver(t, ts, viewer.ID, "activity_rich_presence=1")
+	readUntilFrame(t, dialProfileObserver(t, ts, newcomer.ID), "presence_snapshot")
 	dialPresenceObserver(t, ts, stranger.ID)
+	payload, err := json.Marshal(map[string]string{"channel_id": channelID, "server_id": serverID})
+	require.NoError(t, err)
+	require.NoError(t, ts.Hub.DeliverRichPresence(t.Context(), presence.DeliveryPlan{
+		SenderID: uuid.MustParse(actor.ID), Category: presence.CategoryServerVoice,
+		UpdateRecipients: map[uuid.UUID]bool{uuid.MustParse(viewer.ID): true},
+		Minimized:        true, Payload: payload, UpdatedAt: time.Now().Unix(),
+	}))
+	readUntilFrame(t, viewerConn, "rich_presence_update")
 
 	patchPresenceTier(t, ts, actor, "server_voice_tier", 1)
 
@@ -140,6 +170,7 @@ func TestUpdatePresenceSettingsInVoiceSenderReconnectsOnlyPriorAudience(t *testi
 		return ts.Hub.GetUserClientCount(uuid.MustParse(viewer.ID)) == 0
 	}, 2*time.Second, 20*time.Millisecond, "the prior audience was not reconnected")
 	assert.Never(t, func() bool {
-		return ts.Hub.GetUserClientCount(uuid.MustParse(stranger.ID)) == 0
-	}, 500*time.Millisecond, 20*time.Millisecond, "a user outside the audience was disconnected")
+		return ts.Hub.GetUserClientCount(uuid.MustParse(stranger.ID)) == 0 ||
+			ts.Hub.GetUserClientCount(uuid.MustParse(newcomer.ID)) == 0
+	}, 500*time.Millisecond, 20*time.Millisecond, "a user who never showed the badge was disconnected")
 }

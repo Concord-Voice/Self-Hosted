@@ -9,5 +9,5 @@ ecosystem = "npm"
 version = "4.0.7"
 group = "dev"
 vulnerability.ignore = true
-effectiveUntil = 2026-12-18
+effectiveUntil = 2027-01-20
 reason = "GHSA-fc5q-39xc-vjpf (ReDoS via repeated extglobs) has no fixed release, and picomatch is a dev/build-time dependency here. https://github.com/advisories/GHSA-fc5q-39xc-vjpf"

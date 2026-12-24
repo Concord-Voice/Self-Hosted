@@ -1597,6 +1597,62 @@ func TestDownloadAttachmentSuccess(t *testing.T) {
 	assert.Equal(t, "ciphertext", w.Body.String())
 }
 
+// slowStore serves an object that takes longer to read than the HTTP server's
+// WriteTimeout, as a large file on a slow link does.
+type slowStore struct {
+	*mockStore
+	delay time.Duration
+}
+
+type slowReader struct {
+	io.ReadCloser
+	delay time.Duration
+}
+
+func (s slowStore) GetObject(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	r, ct, err := s.mockStore.GetObject(ctx, key)
+	return slowReader{r, s.delay}, ct, err
+}
+
+func (r slowReader) Read(p []byte) (int, error) {
+	time.Sleep(r.delay)
+	return r.ReadCloser.Read(p)
+}
+
+func TestDownloadAttachmentOutlivesServerWriteTimeout(t *testing.T) {
+	ts := setupMediaTest(t)
+	owner := ts.createTestUser(t, "slowdownload")
+	channelID := ts.createTestChannel(t, ts.createTestServer(t, owner, "Slow Server"), "downloads")
+	fileID := uuid.New().String()
+	storageKey := fmt.Sprintf(fmtAttachmentsKey, fileID)
+	require.NoError(t, ts.store.PutObject(t.Context(), storageKey, bytes.NewReader([]byte("ciphertext")), 10, mimeOctetStream))
+	_, err := ts.db.Exec(
+		`INSERT INTO media_files (id, uploader_id, file_type, media_tier, mime_type, file_size, storage_key, key_version, channel_id)
+		 VALUES ($1, $2, 'file', 2, 'application/octet-stream', 10, $3, 1, $4)`,
+		fileID, owner, storageKey, channelID)
+	require.NoError(t, err)
+
+	const writeTimeout = 200 * time.Millisecond
+	h := NewHandler(ts.db, slowStore{ts.store, 2 * writeTimeout}, logger.New("test"), &config.Config{}, nil, freeTierStub{})
+	router := gin.New()
+	router.GET("/:file_id", func(c *gin.Context) {
+		c.Set("user_id", owner)
+		testdb.AttachRememberedActor(c, owner)
+		h.DownloadAttachment(c)
+	})
+	srv := httptest.NewUnstartedServer(router)
+	srv.Config.WriteTimeout = writeTimeout
+	srv.Start()
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL + "/" + fileID)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "ciphertext", string(got))
+}
+
 // A DM-scoped download names the conversation as its candidate scope, and a
 // legacy row with no stored format sends no format header at all.
 func TestDownloadAttachmentDMScopeHeaders(t *testing.T) {
@@ -3293,7 +3349,7 @@ func doAttachmentUpload(t *testing.T, h *Handler, body *bytes.Buffer, ct string)
 }
 
 // TestUploadAttachment_PremiumAllowsLargerThanFree confirms a premium user can
-// upload 40 MiB (> free 32 MiB, < premium 256 MiB) — should NOT get 413.
+// upload 40 MiB (> free 32 MiB, < Supersonic 1 GiB) — should NOT get 413.
 func TestUploadAttachment_PremiumAllowsLargerThanFree(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
@@ -3314,6 +3370,32 @@ func TestUploadAttachment_FreeRejectsOverLimit(t *testing.T) {
 	body, ct := makeMultipartFile(t, 40*1024*1024) // 40 MiB > free 32 MiB
 	w := doAttachmentUpload(t, free, body, ct)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code, "free rejects 40 MiB")
+}
+
+// The single-shot route enforces a self-hosted limit below the plan cap, and
+// never raises its own buffer above the plan cap.
+func TestUploadAttachment_InstanceLimit(t *testing.T) {
+	db, cleanup := setupTestDB(t)
+	defer cleanup()
+	const mib = 1 << 20
+	for name, tc := range map[string]struct {
+		limit   int64
+		tier    string
+		size    int
+		refused bool
+	}{
+		"lowered refuses above it":     {2 * mib, entitlements.TierPremium, 3 * mib, true},
+		"lowered admits below it":      {2 * mib, entitlements.TierPremium, 1 * mib, false},
+		"raised keeps the plan buffer": {64 * mib, entitlements.TierFree, 40 * mib, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{InstanceType: "self-hosted", UploadMaxSize: tc.limit}
+			h := NewHandler(db, nil, logger.New("test"), cfg, nil, tierStub{tc.tier})
+			body, ct := makeMultipartFile(t, tc.size)
+			w := doAttachmentUpload(t, h, body, ct)
+			assert.Equal(t, tc.refused, w.Code == http.StatusRequestEntityTooLarge, "got %d", w.Code)
+		})
+	}
 }
 
 // =====================================================================
@@ -3354,6 +3436,24 @@ func TestUploadBanner_FreeCapsAtFiveMiB(t *testing.T) {
 	free := NewHandler(db, nil, logger.New("test"), cfg, nil, tierStub{entitlements.TierFree})
 	w := doImageUpload(t, free.UploadBanner, 6*1024*1024)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+}
+
+// TestUploadBanner_PremiumAllowsNineMiBAndCapsAtTenMiB verifies the Supersonic
+// 10 MiB banner upload ceiling (lifted from the old 8 MiB cap).
+func TestUploadBanner_PremiumAllowsNineMiBAndCapsAtTenMiB(t *testing.T) {
+	db, cleanup := setupTestDB(t)
+	defer cleanup()
+	cfg := &config.Config{}
+	premium := NewHandler(db, nil, logger.New("test"), cfg, nil, tierStub{entitlements.TierPremium})
+
+	allowed := doImageUpload(t, premium.UploadBanner, 9*1024*1024)
+	assert.NotEqual(t, http.StatusRequestEntityTooLarge, allowed.Code, "premium accepts 9 MiB banner")
+
+	atCap := doImageUpload(t, premium.UploadBanner, 10*1024*1024)
+	assert.NotEqual(t, http.StatusRequestEntityTooLarge, atCap.Code, "premium accepts exact 10 MiB banner")
+
+	rejected := doImageUpload(t, premium.UploadBanner, 10*1024*1024+1)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rejected.Code, "premium rejects >10 MiB banner")
 }
 
 // tierStub satisfies entitlements.TierResolver with a configurable tier.
@@ -3675,8 +3775,8 @@ func TestUploadServerBannerAnimatedGIF_SelfhostPreserved(t *testing.T) {
 	assert.Len(t, out.Image, 3, "animation preserved")
 }
 
-func TestUploadServerIconAnimatedGIF_RejectedUnsupported(t *testing.T) {
-	ts := setupMediaTest(t)
+func TestUploadServerIconAnimatedGIF_GroundspeedRejected(t *testing.T) {
+	ts := setupMediaTest(t) // serverTiers nil → ResolveServerTier → groundspeed
 	owner := ts.createTestUser(t, "animiconowner")
 	serverID := ts.createTestServer(t, owner, "Anim Icon Server")
 
@@ -3686,7 +3786,37 @@ func TestUploadServerIconAnimatedGIF_RejectedUnsupported(t *testing.T) {
 
 	require.Equal(t, http.StatusForbidden, w.Code)
 	resp := parseBody(t, w)
-	assert.Equal(t, "animated_not_supported", resp["code"], "server icons stay static at every tier")
+	assert.Equal(t, "animated_server_icon_mach", resp["code"])
+	assert.False(t, ts.store.hasObject(fmt.Sprintf("server-icons/%s", serverID)))
+}
+
+func TestUploadServerIconAnimatedGIF_MachAndSelfhostPreserved(t *testing.T) {
+	for _, tier := range []string{
+		entitlements.TierMach1,
+		entitlements.TierMach2,
+		entitlements.TierMach3,
+		entitlements.TierSelfHost,
+	} {
+		t.Run(tier, func(t *testing.T) {
+			ts := setupMediaTest(t)
+			ts.handler.serverTiers = serverTierStub{tier}
+			owner := ts.createTestUser(t, "iconanim_"+tier)
+			serverID := ts.createTestServer(t, owner, "Animated Icon "+tier)
+
+			body, ct := multipartBody(t, "file", "icon.gif", makeAnimatedGIFUpload(t),
+				map[string]string{keyServerID: serverID})
+			w := ts.doMultipart(ts.handler.UploadServerIcon, "POST", pathUploadServerIcon, owner, body, ct)
+
+			require.Equal(t, http.StatusCreated, w.Code, "body: %s", w.Body.String())
+			data, contentType := ts.storedObject(t, fmt.Sprintf("server-icons/%s", serverID))
+			assert.Equal(t, "image/gif", contentType)
+
+			out, err := gif.DecodeAll(bytes.NewReader(data))
+			require.NoError(t, err)
+			assert.Len(t, out.Image, 3, "animation preserved")
+			assert.Equal(t, []int{10, 20, 30}, out.Delay, "delays preserved")
+		})
+	}
 }
 
 func TestUploadDMIconAnimatedGIF_RejectedUnsupported(t *testing.T) {

@@ -319,7 +319,7 @@ const reviewedOutboxClaim = `func (w *Worker) claimDue(ctx context.Context) (*cl
 	defer cancel()
 	now := w.now()
 	return scanClaim(w.db.QueryRowContext(cctx, ` + "`" + `UPDATE authority_outbox o
-		SET claimed_until = $2, attempts = o.attempts + 1
+		SET claimed_until = $2, attempts = LEAST(o.attempts, 2147483646) + 1
 		FROM (SELECT account_id, request_id FROM authority_outbox
 			WHERE state = 'pending' AND next_attempt_at <= $1
 			AND (claimed_until IS NULL OR claimed_until <= $1)

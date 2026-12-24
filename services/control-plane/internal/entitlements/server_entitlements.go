@@ -55,10 +55,10 @@ type ServerEntitlement struct {
 	MaxServerIconBytes   int64
 	MaxServerBannerBytes int64
 
-	// Animation-preserving GIF server BANNER (#1302 — matrix §1a "animated GIF
-	// server banner" from Mach 1). Server ICONS stay static at every tier; the
-	// user-axis avatar/banner analogue is Entitlement.AllowAnimatedProfile.
+	// Animation-preserving GIF server BANNER and ICON (Mach 1+ / self-host).
+	// The user-axis avatar/banner analogue is Entitlement.AllowAnimatedProfile.
 	AllowAnimatedServerBanner bool
+	AllowAnimatedServerIcon   bool
 
 	// Per-file upload cap, server-wide (composes with the user axis via
 	// EffectiveAttachmentBytes; handler wiring deferred to #1556 — see spec S3).
@@ -102,6 +102,7 @@ var (
 		MaxServerStoragePoolBytes:    ServerStoragePoolUnset,
 		UnlockServerAudioQualityCaps: false,
 		AllowAnimatedServerBanner:    false, // animated GIF server banner is Mach 1+ (#1302)
+		AllowAnimatedServerIcon:      false, // animated GIF server icon is Mach 1+
 		AllowServerTag:               false,
 		AllowVanityInvite:            false,
 	}
@@ -117,6 +118,7 @@ var (
 		MaxServerStoragePoolBytes:    ServerStoragePoolUnset, // 250 GB pending #1523
 		UnlockServerAudioQualityCaps: true,
 		AllowAnimatedServerBanner:    true,
+		AllowAnimatedServerIcon:      true,
 		ServerVideoFloorHeight:       1080,
 		ServerVideoFloorFps:          60,
 		ServerVideoFloorPixelRate:    124_416_000, // 1920*1080*60
@@ -135,6 +137,7 @@ var (
 		MaxServerStoragePoolBytes:    ServerStoragePoolUnset, // 1 TB pending #1523
 		UnlockServerAudioQualityCaps: true,
 		AllowAnimatedServerBanner:    true,
+		AllowAnimatedServerIcon:      true,
 		ServerVideoFloorHeight:       1440,
 		ServerVideoFloorFps:          60,
 		ServerVideoFloorPixelRate:    221_184_000, // 2560*1440*60
@@ -153,6 +156,7 @@ var (
 		MaxServerStoragePoolBytes:    ServerStoragePoolUnset, // 2.5 TB pending #1523
 		UnlockServerAudioQualityCaps: true,
 		AllowAnimatedServerBanner:    true,
+		AllowAnimatedServerIcon:      true,
 		ServerVideoFloorHeight:       2160,
 		ServerVideoFloorFps:          60,
 		ServerVideoFloorPixelRate:    497_664_000, // 3840*2160*60
@@ -171,6 +175,7 @@ var (
 		MaxServerStoragePoolBytes:    ServerLimitUnlimited, // "unlimited server file storage"
 		UnlockServerAudioQualityCaps: true,
 		AllowAnimatedServerBanner:    true,
+		AllowAnimatedServerIcon:      true,
 		// Floor = top ladder floor: floors are GRANTS (minimum quality), and
 		// "uncapped" applies to caps — this is what #1542/#1602 read as the
 		// server-granted minimum.

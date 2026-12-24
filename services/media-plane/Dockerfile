@@ -1,11 +1,15 @@
 # Build stage
-FROM ghcr.io/concord-voice/node-buildtools:26-alpine-2026-11-05@sha256:54746c0f50d9d2590e6f1511bfd948731c1838bbb2db08bdf74ef3abfff4253b AS builder
+FROM ghcr.io/concord-voice/node-buildtools:26-alpine-2026-12-22@sha256:e86013e7ee2dfa9f99f0fb7165138de5a4cbf6f9a71f2c9f1e5c16aebc84a809 AS builder
 
 WORKDIR /app
 
 # stubs/ must precede npm ci — package.json overrides node-domexception → ./stubs/node-domexception
 COPY package*.json ./
 COPY stubs ./stubs
+# Compile the worker from the source in the locked npm package. mediasoup's
+# installer would otherwise first try a prebuilt binary that no lockfile hash
+# covers. The build tools it fetches with pip are not locked either.
+ENV MEDIASOUP_SKIP_WORKER_PREBUILT_DOWNLOAD=true
 RUN npm ci
 
 # Copy source code
@@ -17,10 +21,12 @@ RUN npm run build
 # Drop dev deps after build, then verify the `file:` override symlink survived prune.
 # Defense against future npm versions changing prune semantics in a way that
 # would silently break the node-domexception override (per #1083 → #1097).
+# worker/prebuild exists only if mediasoup's installer tried its download.
 RUN npm prune --omit=dev \
  && test -L node_modules/node-domexception \
  && test -d node_modules/node-domexception/ \
- && npm ls node-domexception
+ && npm ls node-domexception \
+ && test ! -e node_modules/mediasoup/worker/prebuild
 
 # Production stage — NO compilation toolchain.
 # mediasoup-worker (native ELF) was compiled in the builder stage above.
@@ -28,7 +34,7 @@ RUN npm prune --omit=dev \
 # stubs/ must persist at runtime — fetch-blob resolves the symlink at require time.
 # See [internal]rules/media-plane.md "Docker Build Context Invariant" for the discipline.
 # Pin the runtime independently so deploy rebuilds cannot reuse a stale floating Node base.
-FROM node:26-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
 
 LABEL org.opencontainers.image.source="https://github.com/Concord-Voice/Self-Hosted"
 LABEL org.opencontainers.image.description="Concord Voice media-plane (mediasoup SFU)"
@@ -48,7 +54,8 @@ COPY --from=builder /app/package*.json ./
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
     /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
 
-# zlib: CVE-2026-4738 is fixed in 1.4-r0, which the pinned base predates.
+# zlib: CVE-2026-4738 is fixed in 1.4-r0. The pinned base already has it; the
+# upgrade keeps the floor if a later pin does not.
 # busybox, ssl_client: CVE-2026-140044 is fixed in 1.37.0-r32. OpenSSL
 # (libcrypto3, libssl3): CVE-2026-107494 and CVE-2026-124709 are fixed in 3.5.10-r0.
 # Same upgrade as the control-plane runtime stage.

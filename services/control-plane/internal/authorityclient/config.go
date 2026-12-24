@@ -9,11 +9,12 @@
 // plane's authorization key (CAK) and pins its TLS key. A refusal names the
 // variable, never its value.
 //
-// Nothing in the server imports this package yet; it ships dormant.
+// cmd/server loads it at start-up and runs it through package startup.
 package authorityclient
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
@@ -37,10 +38,12 @@ const (
 	EnvCredentialsDir = "ACCOUNT_AUTHORITY_CREDENTIALS_DIR"
 )
 
-// The credentials read from EnvCredentialsDir, each a P-384 PKCS#8 key.
+// The credentials read from EnvCredentialsDir, each a P-384 PKCS#8 key. The
+// names are the ones selfhost-authority.sh writes into the realm's cp/
+// directory; its tls-key is the authority's own key and lives elsewhere.
 const (
 	credCAK = "cak"
-	credTLS = "tls-key"
+	credTLS = "cp-tls-key" // #nosec G101 -- a file name, not a credential.
 )
 
 // Config is the loaded configuration. It holds the TLS key unexported and
@@ -80,7 +83,47 @@ type Config struct {
 	// does not change which authority the client accepts.
 	authorityPoints [][]byte
 	loaded          bool
+
+	// anchors are the realm's anchors read at load. Every later read of the
+	// trust file starts a fresh Trust from them; they are not read again.
+	anchors ac.Anchors
+	// trustPath is the trust file the poll reads again.
+	trustPath string
+	// tlsPin is the cp_tls_pins form of the control plane's TLS key, computed
+	// at load. The key is not read again.
+	tlsPin []byte
+	// readCAK and sleep are readTrust's seams; nil outside tests.
+	readCAK func() ([]byte, error)
+	sleep   func(time.Duration)
+
+	// issued is set only on a Config that Live.Signing returned. under and
+	// notAfterMs are its delegation's (gen, serial) and not_after_ms, and
+	// live the Live that issued it, so a caller that keeps it cannot sign
+	// after its window or once that Live stops signing under it. They are
+	// unexported because any holder can change Delegation.
+	issued     bool
+	under      ref
+	notAfterMs uint64
+	live       *Live
 }
+
+// RefusalReason is why the client refuses a delegation for signing.
+type RefusalReason string
+
+// The refusal reasons. LoadConfig refuses to start on each one. The poll
+// reports each one, and signs on under the delegation the authority still
+// runs.
+const (
+	RefusalEnrollExisting RefusalReason = "enroll_existing"
+	RefusalCAKUnlisted    RefusalReason = "cak_unlisted"
+	RefusalCPTLSUnpinned  RefusalReason = "cp_tls_unpinned"
+	RefusalWindow         RefusalReason = "window"
+)
+
+// confirmDelay is how long readTrust waits before it reads an unlisted CAK
+// again. Renew swaps the trust file before the CAK, so a read can land
+// between the two moves.
+const confirmDelay = 2 * time.Second
 
 // String keeps the keys out of a formatted Config or *Config.
 func (c Config) String() string {
@@ -89,18 +132,6 @@ func (c Config) String() string {
 
 // GoString is String for %#v, which would otherwise print every field.
 func (c Config) GoString() string { return c.String() }
-
-// CAKPublicKey returns a copy of the 97-byte public point of the CAK that the
-// startup check verified against the then-current delegation, and true, for
-// a Config that LoadConfig returned. Any other Config returns nil and false.
-// The point is recorded at load, so a later change to Delegation does not
-// change which key the signing tree accepts.
-func (c *Config) CAKPublicKey() ([]byte, bool) {
-	if c == nil || !c.loaded || len(c.cakPoint) == 0 {
-		return nil, false
-	}
-	return slices.Clone(c.cakPoint), true
-}
 
 // NewClient builds the transport to the authority over the control plane's
 // TLS key and the authority TLS points the current delegation listed at
@@ -156,6 +187,7 @@ func loadConfig(lookup func(string) (string, bool), now func() time.Time) (*Conf
 		return nil, err
 	}
 	cfg.CredentialsDir = e.creds
+	cfg.trustPath = e.trustPath
 	cfg.loaded = true
 	return cfg, nil
 }
@@ -175,10 +207,17 @@ func dropKey(k *ecdsa.PrivateKey) {
 
 // readEnv is LoadConfig's pure half: enabled is false when the URL list is
 // unset. Set, even to the empty string, the list must parse and every other
-// variable must be a clean absolute path.
+// variable must be a clean absolute path. Unset while another of the
+// variables is set is refused, so a misspelt switch is never a client that is
+// silently off.
 func readEnv(lookup func(string) (string, bool)) (e env, enabled bool, err error) {
 	raw, set := lookup(EnvURLs)
 	if !set {
+		for _, name := range []string{EnvTrustPath, EnvAnchorsPath, EnvCredentialsDir} {
+			if _, ok := lookup(name); ok {
+				return env{}, false, fmt.Errorf("%s is set but %s is not", name, EnvURLs)
+			}
+		}
 		return env{}, false, nil
 	}
 	if e.urls, err = parseURLs(raw); err != nil {
@@ -253,9 +292,9 @@ func parseURL(s string) (string, error) {
 
 // build is the startup checks over what LoadConfig read: the anchors start
 // the trust, the trust file must leave it unhalted with a current
-// delegation, that delegation's window must hold now, and it must list the
-// CAK's public key and pin the TLS key's SPKI (SHA-384, the form tlspin.Pin
-// computes from a minted certificate).
+// delegation, and that delegation must pass accept for the CAK's public key
+// and the TLS key's SPKI pin (SHA-384, the form tlspin.Pin computes from a
+// minted certificate). Each refusal keeps its own text.
 func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey, now time.Time) (*Config, error) {
 	a, err := ac.DecodeAnchors(anchors)
 	if err != nil {
@@ -272,15 +311,9 @@ func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey, 
 	if !ok {
 		return nil, fmt.Errorf("%s: the trust holds no current delegation for the realm", EnvTrustPath)
 	}
-	if !validAt(d, now) {
-		return nil, fmt.Errorf("%s: the current delegation is not valid at load time", EnvTrustPath)
-	}
 	cakPoint, err := point(cak)
 	if err != nil {
 		return nil, fmt.Errorf("%s: credential %s: %w", EnvCredentialsDir, credCAK, err)
-	}
-	if !slices.ContainsFunc(d.CAKPublicKeys, func(k []byte) bool { return bytes.Equal(k, cakPoint) }) {
-		return nil, fmt.Errorf("%s: credential %s is not a CAK the current delegation lists", EnvCredentialsDir, credCAK)
 	}
 	tlsPoint, err := point(tlsKey)
 	if err != nil {
@@ -290,19 +323,311 @@ func build(urls []string, anchors, trust []byte, cak, tlsKey *ecdsa.PrivateKey, 
 	if err != nil {
 		return nil, fmt.Errorf("%s: credential %s: %w", EnvCredentialsDir, credTLS, err)
 	}
-	if !slices.ContainsFunc(d.CPTLSPins, func(p []byte) bool { return bytes.Equal(p, pin) }) {
-		return nil, fmt.Errorf("%s: credential %s is not pinned by the current delegation", EnvCredentialsDir, credTLS)
+	if why := accept(d, cakPoint, pin, now); why != "" {
+		return nil, loadRefusal(why)
 	}
 	dc, err := cloneDelegation(d)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", EnvTrustPath, err)
 	}
-	points := make([][]byte, len(d.AuthorityTLSKeys))
-	for i, p := range d.AuthorityTLSKeys {
-		points[i] = slices.Clone(p)
-	}
 	return &Config{URLs: slices.Clone(urls), RealmID: a.RealmID, Trust: tr, Delegation: dc,
-		tlsKey: tlsKey, cakPoint: cakPoint, authorityPoints: points}, nil
+		tlsKey: tlsKey, cakPoint: cakPoint, authorityPoints: clonePoints(d.AuthorityTLSKeys),
+		anchors: a, tlsPin: pin}, nil
+}
+
+// accept is the rule a delegation must pass before the client signs under
+// it: its window holds now, it grants no enroll_existing, it pins the TLS key
+// whose pin is tlsPin, and it lists the CAK whose point is cakPoint. It
+// returns "" when it accepts. The startup check and the poll share it.
+func accept(d ac.Delegation, cakPoint, tlsPin []byte, now time.Time) RefusalReason {
+	if why := refuseWithoutCAK(d, tlsPin, now); why != "" {
+		return why
+	}
+	if !slices.ContainsFunc(d.CAKPublicKeys, func(k []byte) bool { return bytes.Equal(k, cakPoint) }) {
+		return RefusalCAKUnlisted
+	}
+	return ""
+}
+
+// refuseWithoutCAK is the part of accept that needs no CAK. The poll runs it
+// before it reads the CAK, so a CAK that cannot be read hides none of these
+// refusals.
+func refuseWithoutCAK(d ac.Delegation, tlsPin []byte, now time.Time) RefusalReason {
+	switch {
+	case !validAt(d, now):
+		return RefusalWindow
+	case slices.Contains(d.Scope, ac.OpEnrollExisting):
+		return RefusalEnrollExisting
+	case !slices.ContainsFunc(d.CPTLSPins, func(p []byte) bool { return bytes.Equal(p, tlsPin) }):
+		return RefusalCPTLSUnpinned
+	}
+	return ""
+}
+
+// loadRefusal is the startup check's text for each refusal.
+func loadRefusal(why RefusalReason) error {
+	switch why {
+	case RefusalWindow:
+		return fmt.Errorf("%s: the current delegation is not valid at load time", EnvTrustPath)
+	case RefusalEnrollExisting:
+		// A realm created before the authority stopped granting
+		// enroll_existing keeps it until its operator runs renew. The client
+		// does not start under such a delegation, so no release depends on
+		// that renew having happened.
+		return fmt.Errorf("%s: the current delegation grants %s: run the authority's renew first", EnvTrustPath, ac.OpEnrollExisting)
+	case RefusalCAKUnlisted:
+		return fmt.Errorf("%s: credential %s is not a CAK the current delegation lists", EnvCredentialsDir, credCAK)
+	case RefusalCPTLSUnpinned:
+		return fmt.Errorf("%s: credential %s is not pinned by the current delegation", EnvCredentialsDir, credTLS)
+	}
+	return fmt.Errorf("%s: the current delegation is refused", EnvTrustPath)
+}
+
+// trustRead is one read of the trust file. A halted read carries nothing
+// else. Otherwise it names the current delegation and the authority TLS
+// points it lists, as a pointSet, whether or not the client accepts it for
+// signing. When
+// the client accepts it, candidate is a Config for it. digest names the
+// current delegation, so the next read can tell whether it changed. cakErr is
+// a CAK that could not be read for its point: such a read has neither a
+// candidate nor a refusal. trust is the read's own Trust, set on every read
+// that is not halted; nothing mutates it once the read returns, so Live
+// publishes it for VerifyPublished.
+type trustRead struct {
+	digest    []byte
+	halted    bool
+	current   ac.Delegation
+	points    [][]byte
+	candidate *Config
+	refusal   RefusalReason
+	cakErr    error
+	trust     *ac.Trust
+}
+
+// pinning is r with points in place of the file's, after a re-pin failed:
+// the rest of the read still applies.
+func (r *trustRead) pinning(points [][]byte) *trustRead {
+	out := *r
+	out.points = clonePoints(points)
+	return &out
+}
+
+// The kinds of TrustError.
+const (
+	// TrustRead: the trust file could not be read under the trust-file rule
+	// (missing, unreadable, wrong mode, too large).
+	TrustRead = "read"
+	// TrustDecode: the file was read but does not decode, or does not hold
+	// against the anchors.
+	TrustDecode = "decode"
+	// TrustRollback: the file's current delegation is older than one the
+	// poll already read.
+	TrustRollback = "rollback"
+)
+
+// TrustError is a trust read that failed, and how. Kind is TrustRead,
+// TrustDecode or TrustRollback. It wraps the cause, whose text is not for a
+// log line.
+type TrustError struct {
+	Kind string
+	Err  error
+}
+
+func (e *TrustError) Error() string {
+	return "authorityclient: trust file " + e.Kind + ": " + e.Err.Error()
+}
+func (e *TrustError) Unwrap() error { return e.Err }
+
+var errTrustRollback = errors.New("the current delegation is older than one already read")
+
+// trustHistory is what the poll keeps of the trust file for the life of the
+// process: the digest of each current delegation it read, by (gen, serial),
+// and the highest (gen, serial) read. It starts from the loaded delegation.
+type trustHistory struct {
+	high    ref
+	digests map[ref][]byte
+}
+
+func newTrustHistory(d ac.Delegation) *trustHistory {
+	k := refOf(d)
+	return &trustHistory{high: k, digests: map[ref][]byte{k: ac.Digest(d.Encode())}}
+}
+
+// judge checks the current delegation d of a read, whose digest is digest.
+// Another delegation already read at its (gen, serial) is a fork (T4), and
+// forked is true. A delegation below the highest one read is a rollback, a
+// *TrustError. Otherwise judge records d. A nil h accepts every d.
+func (h *trustHistory) judge(d ac.Delegation, digest []byte) (forked bool, err error) {
+	if h == nil {
+		return false, nil
+	}
+	k := refOf(d)
+	if known, ok := h.digests[k]; ok && !bytes.Equal(known, digest) {
+		return true, nil
+	}
+	if k.less(h.high) {
+		return false, &TrustError{Kind: TrustRollback, Err: errTrustRollback}
+	}
+	h.digests[k] = slices.Clone(digest)
+	h.high = k
+	return false, nil
+}
+
+// readTrust reads the trust file again under credfile's trust-file rule.
+// Each read starts a fresh Trust from the anchors loaded at start, because a
+// Trust is not safe for concurrent mutation. With hist, a fork across reads
+// is a halted read and a rollback is an error. It reads the CAK for its point
+// only when the current delegation changed since prev or prev did not accept
+// it, and only once the refusals that need no CAK have passed, and drops the
+// scalar as load does. A CAK the delegation does not list is read once more
+// after confirmDelay before it is refused. A file that cannot be read or
+// decoded is a *TrustError, and a ctx that ends during the wait is its error.
+func (c *Config) readTrust(ctx context.Context, prev *trustRead, hist *trustHistory, now time.Time) (*trustRead, error) {
+	tr, err := c.loadTrust()
+	if err != nil {
+		return nil, err
+	}
+	// Current reports false for a halted trust, which includes one with no
+	// delegation for the current generation.
+	d, ok := tr.Current()
+	if !ok {
+		return &trustRead{halted: true}, nil
+	}
+	dc, err := cloneDelegation(d)
+	if err != nil {
+		return nil, &TrustError{Kind: TrustDecode, Err: fmt.Errorf("%s: %w", EnvTrustPath, err)}
+	}
+	r := &trustRead{digest: ac.Digest(dc.Encode()), current: dc, points: pointSet(dc.AuthorityTLSKeys), trust: tr}
+	forked, err := hist.judge(dc, r.digest)
+	if err != nil {
+		return nil, err
+	}
+	if forked {
+		return &trustRead{halted: true}, nil
+	}
+	if prev != nil && prev.candidate != nil && bytes.Equal(prev.digest, r.digest) {
+		if r.refusal = accept(dc, prev.candidate.cakPoint, c.tlsPin, now); r.refusal == "" {
+			r.candidate = prev.candidate
+		}
+		return r, nil
+	}
+	var cakPoint []byte
+	cakPoint, r.refusal, r.cakErr = c.checkCAK(ctx, dc, now)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.refusal == "" && r.cakErr == nil {
+		if r.candidate, err = c.forDelegation(tr, dc, cakPoint); err != nil {
+			return nil, &TrustError{Kind: TrustDecode, Err: err}
+		}
+	}
+	return r, nil
+}
+
+// loadTrust reads the trust file into a fresh Trust. A halted trust is
+// returned like any other, and every error is a *TrustError.
+func (c *Config) loadTrust() (*ac.Trust, error) {
+	b, err := credfile.ReadTrustFile(EnvTrustPath, c.trustPath, ac.CapTrust)
+	if err != nil {
+		return nil, &TrustError{Kind: TrustRead, Err: err}
+	}
+	tr, err := ac.NewTrust(c.anchors)
+	if err != nil {
+		return nil, &TrustError{Kind: TrustDecode, Err: fmt.Errorf("%s: %w", EnvAnchorsPath, err)}
+	}
+	var halt *ac.HaltError
+	if err := tr.AddTrust(b); err != nil && !errors.As(err, &halt) {
+		return nil, &TrustError{Kind: TrustDecode, Err: fmt.Errorf("%s: %w", EnvTrustPath, err)}
+	}
+	return tr, nil
+}
+
+// checkCAK runs accept on d. The refusals that need no CAK come first, and
+// then it reads the CAK for its point. An unlisted CAK is read once more
+// after confirmDelay before it is refused. A CAK that cannot be read is
+// returned as the error, and is not a refusal. A ctx that ends during the
+// wait ends it, and is returned as the error.
+func (c *Config) checkCAK(ctx context.Context, d ac.Delegation, now time.Time) ([]byte, RefusalReason, error) {
+	if why := refuseWithoutCAK(d, c.tlsPin, now); why != "" {
+		return nil, why, nil
+	}
+	cakPoint, err := c.readCAKPoint()
+	if err != nil {
+		return nil, "", err
+	}
+	why := accept(d, cakPoint, c.tlsPin, now)
+	if why != RefusalCAKUnlisted {
+		return cakPoint, why, nil
+	}
+	if err := c.pause(ctx, confirmDelay); err != nil {
+		return nil, "", err
+	}
+	if cakPoint, err = c.readCAKPoint(); err != nil {
+		return nil, "", err
+	}
+	return cakPoint, accept(d, cakPoint, c.tlsPin, now), nil
+}
+
+// readCAKPoint reads the CAK for its public point and clears its scalar.
+func (c *Config) readCAKPoint() ([]byte, error) {
+	if c.readCAK != nil {
+		return c.readCAK()
+	}
+	k, err := credfile.ReadKey(c.CredentialsDir, credCAK)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", EnvCredentialsDir, err)
+	}
+	defer dropKey(k)
+	return point(k)
+}
+
+// pause waits d, or until ctx ends, which it returns as ctx.Err().
+func (c *Config) pause(ctx context.Context, d time.Duration) error {
+	if c.sleep != nil {
+		c.sleep(d)
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// forDelegation is a Config like c for the accepted delegation d, signed
+// with the CAK whose point is cakPoint, and the trust tr it was read from. It
+// holds its own copy of d and no TLS key: only the loaded Config builds a
+// client.
+func (c *Config) forDelegation(tr *ac.Trust, d ac.Delegation, cakPoint []byte) (*Config, error) {
+	dc, err := cloneDelegation(d)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", EnvTrustPath, err)
+	}
+	out := c.derive(dc, cakPoint)
+	out.Trust, out.anchors, out.trustPath, out.tlsPin = tr, c.anchors, c.trustPath, c.tlsPin
+	return out, nil
+}
+
+// derive is the base that forDelegation and Live's issue share: a Config like
+// c for d, which the caller has already copied, signed with the CAK whose
+// point is cakPoint. It holds no TLS key and no Trust and is not loaded, so
+// NewLive refuses it and only the loaded Config builds a client.
+func (c *Config) derive(d ac.Delegation, cakPoint []byte) *Config {
+	return &Config{URLs: slices.Clone(c.URLs), RealmID: c.RealmID, Delegation: d,
+		CredentialsDir: c.CredentialsDir, cakPoint: slices.Clone(cakPoint),
+		authorityPoints: clonePoints(d.AuthorityTLSKeys)}
+}
+
+// clonePoints is a deep copy of points.
+func clonePoints(points [][]byte) [][]byte {
+	out := make([][]byte, len(points))
+	for i, p := range points {
+		out[i] = slices.Clone(p)
+	}
+	return out
 }
 
 // validAt is the authority's own window rule: not_before_ms <= now <

@@ -519,7 +519,7 @@ paths:
                 type: string
                 format: uuid
         '401':
-          description: Invalid credentials
+          description: Invalid credentials. MFA turned on while the sign-in was in progress gets the same answer; sign in again to get the challenge.
           content:
             application/json:
               schema:
@@ -537,7 +537,7 @@ paths:
         '429':
           $ref: '#/components/responses/RateLimited'
         '503':
-          description: Two-factor verification is required but no method can answer it right now — a security key is the only login method and its ceremony could not begin. Retry. A challenge offers `webauthn` only together with `webauthn_options`.
+          description: Two-factor verification is required but no method can answer it right now — a security key is the only login method and its ceremony could not begin. Retry. A challenge offers `webauthn` only together with `webauthn_options`. Also returned when the account's MFA state could not be read again before the session was issued.
           content:
             application/json:
               schema:
@@ -763,6 +763,9 @@ paths:
         token issued at login or after recovery email verification.
 
         Identity and completion kind come from the signed challenge. It can complete only once.
+        For `email_phone`, request the email code, then verify it with method `email_phone`.
+        Keep the challenge token when the server returns `mfa_required` and `next_method`.
+        Use POST /auth/mfa/phone/send and verify method `sms` on that same token to finish.
         For compound recovery, keep the same unexpired token across proof steps. If a local failure
         interrupts phone recovery after approval, repeat the original sms verification request.
         A saved approval is usable only for that challenge. The server rechecks proof, expiry and
@@ -800,6 +803,17 @@ paths:
             application/json:
               schema:
                 anyOf:
+                - type: object
+                  description: Email accepted for paired sign-in. Phone proof is still required.
+                  additionalProperties: false
+                  required: [mfa_required, next_method]
+                  properties:
+                    mfa_required:
+                      type: boolean
+                      enum: [true]
+                    next_method:
+                      type: string
+                      enum: [sms]
                 - type: object
                   description: Login completion (purpose = login)
                   required:
@@ -1220,8 +1234,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
         '400':
-          description: Invalid body, data loss not acknowledged, weak password, or malformed base64 key
-            material
+          description: Invalid body, data loss not acknowledged, weak password, or key material that is
+            not valid base64 or not the required public key form
           content:
             application/json:
               schema:
@@ -1645,7 +1659,7 @@ paths:
           description: 'Either an MFA challenge instead of a rotation, or a disabled account (error_code: account_disabled,
             when the account is disabled after the token lookup or during grace-period recovery). The challenge''s error is
             suspicious_session_mfa (a same-IP refresh from a different machine) or mfa_upgrade_required (a session that predates
-            MFA enrolment); answer it at /auth/mfa/verify.'
+            MFA enrolment, including one refreshed while MFA is being turned on); answer it at /auth/mfa/verify.'
           content:
             application/json:
               schema:
@@ -2419,8 +2433,10 @@ paths:
                       enum:
                       - totp
                       - webauthn
-                      description: Advisory. The factor to preselect among methods (most recently used, then the
-                        strongest). Omitted when none applies or when the read fails.
+                      - email
+                      - sms
+                      - email_phone
+                      description: Advisory. The last completed sign-in method when offered, with inline factor recency as fallback.
                     phone_mfa:
                       $ref: '#/components/schemas/PhoneMFAChallengeOffer'
                 - type: object
@@ -2475,6 +2491,8 @@ paths:
         '403':
           description: Self-hosted deployments reject requests reaching the SSO group (`sso_disabled_self_hosted`),
             Apple reports the email as unverified (`oauth_email_unverified`), cross-site request, or invalid Origin.
+            Also a disabled account (`account_disabled`), or MFA turned on while the sign-in was in progress
+            (`mfa_required`; sign in again to get the challenge).
           content:
             application/json:
               schema:
@@ -4355,7 +4373,9 @@ paths:
 
         newest pin first. For DM conversations the items carry `conversation_id` and `type` instead of
 
-        `channel_id`, and the top-level `conversation_id` is set.
+        `channel_id`, and the top-level `conversation_id` is set. Items of either kind carry
+
+        `attachments` when the message has files.
 
         Rate limit: 30 requests per minute.
 
@@ -4382,7 +4402,15 @@ paths:
                   pinned_messages:
                     type: array
                     items:
-                      $ref: '#/components/schemas/MessageWithUser'
+                      allOf:
+                      - $ref: '#/components/schemas/MessageWithUser'
+                      - type: object
+                        properties:
+                          attachments:
+                            type: array
+                            description: Present only when the message has file attachments
+                            items:
+                              $ref: '#/components/schemas/AttachmentSummary'
                   count:
                     type: integer
                   conversation_id:
@@ -5344,6 +5372,70 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /authority/relay:
+    post:
+      tags:
+      - Platform
+      summary: Cancel a pending root key change without a session
+      description: >-
+        Hand the server a cancel of a pending change of an account's root key. The owner may be
+        signed out, so the route takes no credentials. The gate is the signature of the account's
+        current root inside the body.
+
+
+        The body is the account authority's `relay` message in its canonical encoding, at most
+        8 KiB, and only its `sig_current_root` form is forwarded. The server checks it after it
+        has answered.
+
+
+        A 202 promises nothing. The answer is the same for every body, malformed and oversize ones
+        included, and does not say whether the account exists, has a pending change, or whether
+        the cancel was accepted. Send the same bytes again after 1, 3, 10 and 30 seconds and then
+        every minute, until the authority reports a final status or the cancel expires. A cancel
+        that expires more than 11 minutes ahead by the server's clock is dropped until it is in
+        range.
+
+
+        With the account authority client unset, the route answers 404 `authority_not_configured`.
+        A web client origin is refused.
+
+
+        Rate limit: 60 requests per minute (IP-based).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              description: >-
+                `["concord-account-authority", 1, "relay", intent, sig_current_root, "", ""]`. The
+                intent and the signature are encoded as in the authority's own messages.
+              minItems: 7
+              maxItems: 7
+              items: {}
+      responses:
+        '202':
+          description: The request was received. This is not a result.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                    - accepted
+        '404':
+          description: The account authority client is not configured (`code` is `authority_not_configured`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /client/config:
     get:
       tags:
@@ -5616,6 +5708,35 @@ paths:
                     type: string
                     description: Bumped when the server policy set changes.
                     example: '2026-10-01'
+                  customizedSettings:
+                    type: array
+                    description: >-
+                      User-visible settings that this self-hosted operator changed
+                      from their defaults. Omitted when there are none, and always
+                      on a hosted instance. Clients apply the settings they know,
+                      tell people about them, and ignore names they do not know.
+                    items:
+                      type: object
+                      required:
+                      - setting
+                      - value
+                      - default
+                      properties:
+                        setting:
+                          type: string
+                          description: >-
+                            attachmentMaxBytes is the per-file attachment limit in
+                            plaintext bytes (UPLOAD_MAX_SIZE). It replaces the plan
+                            limits for every user, in channels and direct messages.
+                          example: attachmentMaxBytes
+                        value:
+                          type: integer
+                          format: int64
+                          example: 52428800
+                        default:
+                          type: integer
+                          format: int64
+                          example: 1073741824
         '429':
           $ref: '#/components/responses/RateLimited'
   /dm/conversations:
@@ -5833,8 +5954,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '404':
-          description: Conversation not found
+        '500':
+          description: The conversation could not be read. Not a statement about membership
           content:
             application/json:
               schema:
@@ -6177,7 +6298,7 @@ paths:
         - Direct Messages
       summary: Remove a member from a group DM (or leave when targeting yourself)
       description: >-
-        Group conversations only. Admins may remove other members; any participant may leave. The creator can only be removed by self-leave. Membership removal and exact-session disconnect obligations commit in one transaction. HTTP 200 confirms removal and durable queue acceptance with enforcement_status queued; live transport closure is asynchronous. Existing presence reconciliation and DM heartbeat ejection remain active. Rate limit: 10 requests per minute per user.
+        Group conversations only. Admins may remove other members; any participant may leave. The creator can only be removed by self-leave. Membership removal and exact-session disconnect obligations commit in one transaction, which also deletes the member's pending key request for the conversation. HTTP 200 confirms removal and durable queue acceptance with enforcement_status queued; live transport closure is asynchronous. Existing presence reconciliation and DM heartbeat ejection remain active. Rate limit: 10 requests per minute per user.
       operationId: removeDMGroupMember
       security:
         - BearerAuth: []
@@ -6923,14 +7044,15 @@ paths:
         revoke the only epoch anyone held.
 
         The claimed key_version must be exactly the current epoch plus one. For a rotation — a
-        conversation that already has an epoch — the caller must also hold the current epoch,
-        wrapped_keys must cover every participant, and every wrapped_key_versions entry must still
+        conversation that already has an epoch — the caller must also hold the current epoch (unless
+        no participant holds it any more),
+        wrapped_keys must cover every participant whose stored public key is usable, and every wrapped_key_versions entry must still
         match that participant''s identity key (a mismatch refuses the whole batch rather than
         committing a successor that strands them). On every request wrapped_key_versions is
         required and must name exactly the wrapped_keys recipients at version 1 or higher; a map
         that does not is refused with 400 before the rotation budget is reserved. The first distribution (key_version 1 on a
-        conversation with no key) carries neither the current-epoch holder requirement nor the
-        every-participant coverage requirement, and revokes nothing. On a group
+        conversation with no key) has no current-epoch holder requirement, may omit only
+        the caller, and revokes nothing. On a group
         conversation only the creator or an admin-role participant may rotate. key_fingerprint is
         accepted and ignored for DM contexts.
 
@@ -7003,7 +7125,7 @@ paths:
                     type: integer
         '400':
           description: Invalid conversation ID, invalid or missing body, or a batch that does not cover
-            every participant (`missing` counts them); a `wrapped_key_versions` map that does not name exactly the
+            every participant whose stored public key is usable (`missing` counts them); a `wrapped_key_versions` map that does not name exactly the
             `wrapped_keys` recipients at version 1 or higher returns `wrapped_key_versions_invalid`
             with a `reason` (`WrappedKeyVersionsError`); two spellings of one recipient inside one map
             return `Duplicate wrapped-key recipient`.
@@ -7014,7 +7136,7 @@ paths:
                 - $ref: '#/components/schemas/Error'
                 - $ref: '#/components/schemas/WrappedKeyVersionsError'
         '403':
-          description: The caller does not hold the current epoch, or is a group member without creator
+          description: The caller does not hold the current epoch while another participant does, or is a group member without creator
             or admin authority (`Error`); or a Desktop client (no `X-Concord-Client-Platform`) whose
             `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
             gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
@@ -7984,7 +8106,7 @@ paths:
                         type: string
                         format: date-time
         '404':
-          description: No key found for this context (`code` NO_KEY_YET, with `pending` true). On the channel path `pending` is true whether or not enrollment succeeded; a refused or timed-out enroll is retried on the next fetch. A `?version` request for any epoch other than the newest issued one (the higher of the newest wrapped epoch and the newest revocation successor) answers `pending` false and enrolls nothing, because a rewrap only ever delivers the issued epoch. Or the caller's current DM epoch is revoked (`code` REVOKED_EPOCH, with `successor_epoch` naming the ledger's replacement so the client can claim it)
+          description: No key found for this context (`code` NO_KEY_YET, with `pending` true). On the channel path `pending` is true whether or not enrollment succeeded; a refused or timed-out enroll is retried on the next fetch. A `?version` request for any epoch other than the newest issued one (the higher of the newest wrapped epoch and the newest revocation successor) answers `pending` false and enrolls nothing, because a rewrap only ever delivers the issued epoch. Or the caller's current DM epoch is revoked (`code` REVOKED_EPOCH, with `successor_epoch` naming the ledger's replacement so the client can claim it). A participant with no DM key also gets REVOKED_EPOCH when the newest epoch is revoked and no participant holds it
           content:
             application/json:
               schema:
@@ -8009,13 +8131,14 @@ paths:
         DM successor claims: a `key_version` one above the conversation''s current
         epoch claims its successor. A fenced successor (one a `dm_key_revocations`
         row already names, such as after a member departure) may be completed by any
-        participant holding the current epoch, with no rotation budget. Any other
+        participant holding the current epoch, or by any participant when none holds it,
+        with no rotation budget. Any other
         successor of an established epoch is an unfenced rotation: in a group only
         the creator or an admin may claim it (403 otherwise), and it spends the
         per-conversation rotation budget shared with
         `POST /dm/conversations/{id}/rotate-key` (429 with `Retry-After` when spent,
         503 when the budget cannot be reserved). Completeness counts only participants
-        that have an encryption key.
+        whose stored public key is usable. The first epoch may omit only the caller.
 
         '
       security:
@@ -8094,7 +8217,9 @@ paths:
                 error: Too many wrapped keys
         '403':
           description: On a channel context, the caller lacks the channel key or an active initial
-            distribution is restricted to its creator (`Error`); on either context, a Desktop client (no `X-Concord-Client-Platform`) whose
+            distribution is restricted to its creator (`Error`); on a DM context, the caller does not hold the
+            current epoch while another participant does, or an unfenced group rotation comes from a member
+            without creator or admin authority (`Error`); on either context, a Desktop client (no `X-Concord-Client-Platform`) whose
             `X-Concord-Client-Version` is below the built-in floor of the wrapped-key routes (0.4.4)
             gets `CLIENT_VERSION_TOO_OLD` (`AttestationError`) and should update.
           content:
@@ -8112,7 +8237,7 @@ paths:
               example:
                 error: Request body too large
         '409':
-          description: A channel rotation batch omitted or mismatched the established key fingerprint, or the requested channel epoch has been revoked
+          description: A channel rotation batch omitted or mismatched the established key fingerprint, or the requested channel epoch has been revoked. On a DM context, the `key_version` is not the next epoch, or a batch for the current epoch includes a caller who already holds it and a participant who does not (the caller lost a concurrent claim)
           content:
             application/json:
               schema:
@@ -8222,8 +8347,9 @@ paths:
         before DM), then ID. Follow `next_cursor` until it is null. A page can hold
         fewer than `limit` rows, or none, while `next_cursor` is still set: one
         request examines a bounded number of rows, and only rows the caller may
-        see are returned. A full page always has a `next_cursor`, so the last
-        page can be empty.
+        see are returned. A DM request is returned only while its requester is
+        a participant in the conversation. A full page always has a
+        `next_cursor`, so the last page can be empty.
 
         Rate limit: 30 requests per minute.
 
@@ -8521,7 +8647,8 @@ paths:
                     charged to pending allowance until publication or permanent retention.
                     Publication outcomes remain recordable after account deletion.
                     Confirmed published images
-                    remain retained. Unresolved publication pins become permanently retained
+                    remain retained. On SaaS, every submitted screenshot, including a
+                    permanently retained one, is deleted 180 days after upload. Unresolved publication pins become permanently retained
                     and eligible for offload at a separate retained_at deadline, 72 hours
                     from the first unresolved pending-to-pinned transition, without
                     claiming publication success. Later pins do not extend this deadline.
@@ -8872,6 +8999,8 @@ paths:
                 properties:
                   directory:
                     $ref: '#/components/schemas/ServerDirectoryConfig'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Insufficient permissions
           content:
@@ -8917,7 +9046,7 @@ paths:
                   directory:
                     $ref: '#/components/schemas/ServerDirectoryConfig'
         '400':
-          description: Validation error (including `directory_listing_disallowed` and `directory_listing_reserved` content-filter rejections)
+          description: Invalid server ID, or a validation error (including `directory_listing_disallowed` and `directory_listing_reserved` content-filter rejections)
           content:
             application/json:
               schema:
@@ -8960,6 +9089,8 @@ paths:
                 properties:
                   message:
                     type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Insufficient permissions
           content:
@@ -9003,6 +9134,8 @@ paths:
                 properties:
                   invite_code:
                     type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '409':
           description: Server is not currently listed (`not_listed`)
           content:
@@ -9045,6 +9178,8 @@ paths:
       responses:
         '200':
           description: Server delisted
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Invalid admin token
         '404':
@@ -9083,6 +9218,8 @@ paths:
       responses:
         '200':
           description: Server reinstated
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Invalid admin token
         '404':
@@ -10889,7 +11026,8 @@ paths:
         A live media_files row is required; missing or erased rows return 404.
         Pending images are read from PostgreSQL. Abandoned uploads expire after
         72 hours. Published or retained images remain readable from PostgreSQL
-        until offload is confirmed. Remote reads use the row''s storage_backend,
+        until offload is confirmed. On SaaS, a submitted image returns 404 once
+        it is deleted, 180 days after upload. Remote reads use the row''s storage_backend,
         which selects the private bucket; unavailable backends return 503.
         Responses use Cache-Control: no-store, though external issue image caches
         may retain copies.
@@ -11141,7 +11279,7 @@ paths:
 
         channel_id or conversation_id is required; channel uploads require the ATTACH_FILES permission.
 
-        Max upload size is server-configured (UPLOAD_MAX_SIZE, default 25 MB).
+        The size cap is the plan limit, or a lower self-hosted UPLOAD_MAX_SIZE.
 
         Rate limit: 30 requests per minute.
 
@@ -11250,7 +11388,7 @@ paths:
 
         Rate limit: 10 per minute, FAIL-CLOSED — this is where the per-user byte budget
 
-        (1 GiB per 10 minutes) and the concurrent-session cap (3) are reserved, and a budget that
+        (4 GiB per 10 minutes, or four files of a larger self-hosted UPLOAD_MAX_SIZE) and the concurrent-session cap (3) are reserved, and a budget that
 
         cannot be read cannot be enforced.
 
@@ -11313,8 +11451,8 @@ paths:
                   format: int64
                   description: >-
                     Total ciphertext length the client will upload. Checked against chunk_size and
-                    total_chunks, and against the user''s entitlement ceiling, BEFORE any storage is
-                    allocated.
+                    total_chunks, and against the user''s entitlement ceiling (or the limit a self-hosted
+                    operator set), BEFORE any storage is allocated.
       responses:
         '201':
           description: Session opened
@@ -11584,7 +11722,7 @@ paths:
       summary: Upload a profile banner image
       operationId: mediaUploadBanner
       description: 'Tier 1 authenticated upload. Image is resized to fit 1500x500 and re-encoded; max
-        raw upload 5 MiB for free users or 8 MiB for Supersonic users.
+        raw upload 5 MiB for free users or 10 MiB for Supersonic users.
 
         Rate limit: 5 requests per minute.
 
@@ -11711,9 +11849,9 @@ paths:
         is public immediately after upload, including before issue submission. Anyone with that media URL can
         fetch the image; the client passes it to POST /feedback as attachments[].url for public issue embeds.
 
-        On SaaS, a configured shared-disk watermark refuses uploads at 75% occupancy
-        before staging the image (HTTP 507). The worker checks it again before
-        offloading to the legacy store. Deferred offload uses the backend selected
+        On SaaS, uploads are refused before staging the image (HTTP 507) when the
+        disk that holds PostgreSQL is 90% full or more. Before it offloads to the
+        legacy store, the worker checks the disk of that store, at 75%. Deferred offload uses the backend selected
         at upload, including the dedicated R2 bucket when configured.
 
         Uploads atomically stage processed image bytes, lifecycle state and media
@@ -11738,7 +11876,9 @@ paths:
         charged in PostgreSQL pending operator reconciliation. The storage SDK
         may retry internally, so this is not a physical object-version limit.
         Submitted screenshots remain available and count toward retained storage
-        after offload. The returned public URL remains the same throughout.
+        after offload. On SaaS they are deleted 180 days after upload: the URL then
+        answers 404, and the stored object is removed by the next daily sweep.
+        A self-hosted instance keeps them until the account is erased. The returned public URL remains the same throughout.
 
         Explicitly disabled feedback returns 503 feedback_disabled with Cache-Control: no-store before reading the upload body or processing images.
 
@@ -11785,7 +11925,8 @@ paths:
             Rate-limit responses include Retry-After. Pending allowance can recover
             when abandoned screenshots expire after 72 hours; staged-byte allowance
             can also recover after confirmed offload. Retained published images
-            continue to count toward retained object and byte allowances.
+            continue to count toward retained object and byte allowances until they
+            are deleted (on SaaS, 180 days after upload).
           headers:
             Retry-After:
               description: Seconds until the route rate-limit window resets, when rate-limited
@@ -11826,7 +11967,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '507':
-          description: Shared local media storage is at capacity (SaaS disk watermark)
+          description: The disk that holds staged screenshots is at capacity (SaaS disk watermark)
           content:
             application/json:
               schema:
@@ -12884,7 +13025,9 @@ paths:
       tags:
       - MFA
       summary: Disable email/SMS MFA methods
-      description: 'Removes both email and SMS MFA methods and clears them from
+      description: 'Use method `email` to remove only email verification and leave the phone enrolled.
+        While paired sign-in is active, turn off Hardened Mode before removing either factor.
+        Omitting method removes both email and SMS MFA methods and clears them from
 
         recovery-only settings. Idempotent. Step-up auth: requires `password` (plus
         `mfa_code` for an account with an inline-verifiable factor — TOTP or WebAuthn),
@@ -12906,6 +13049,10 @@ paths:
             schema:
               type: object
               properties:
+                method:
+                  type: string
+                  enum: [email]
+                  description: Omit for legacy combined removal.
                 password:
                   type: string
                   description: Required to authorize the change (see the 403 responses below)
@@ -12937,6 +13084,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: Turn off paired sign-in before removing email or both delivery methods.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
           content:
@@ -13298,6 +13451,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: Turn off paired sign-in before removing the phone.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
         '429':
@@ -13504,6 +13663,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: The account has no authenticator app or security key left. Email and SMS only join one of those, so enable one first; no method was turned on. Also returned while another submit of the code is still running; retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           description: MFA settings or a pending code could not be read, or activation could not be completed. No method is left partly on and the pending codes are kept, so retry with the same codes.
           content:
@@ -13565,8 +13730,17 @@ paths:
     put:
       tags:
       - MFA
-      summary: Create or update the recovery circle
-      description: 'Upserts the user''s social recovery circle with client-side-generated
+      summary: Create or update the recovery circle (temporarily paused)
+      description: 'Temporarily paused: after the parent gates, every request returns
+
+        503 `recovery_circle_paused` and stores nothing. The rest of this
+
+        description, the request body and the 200, 400, 423, 429 and 500
+
+        responses apply when setup reopens.
+
+
+        Upserts the user''s social recovery circle with client-side-generated
 
         Shamir shares, each encrypted to one contact. Requires password (and an
 
@@ -13651,15 +13825,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '401':
+          description: Unchanged parent authentication refusal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Step-up required or rejected. The body sets `password_required` when
+          description: While setup is paused, only a parent gate's refusal. When setup reopens, step-up required or rejected. The body sets `password_required` when
             a password is still needed, or `mfa_required` together with `methods` when a
             code is still needed; a supplied-but-wrong factor returns "Invalid password" or
             "Invalid MFA code" instead.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StepUpError'
+                anyOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/StepUpError'
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
           content:
@@ -13671,7 +13853,7 @@ paths:
         '500':
           $ref: '#/components/responses/StepUpVerificationFailed'
         '503':
-          $ref: '#/components/responses/StepUpBudgetUnavailable'
+          $ref: '#/components/responses/RecoveryCircleSetupPaused'
     delete:
       tags:
       - MFA
@@ -13760,7 +13942,14 @@ paths:
       tags:
       - MFA
       summary: Toggle hardened recovery mode
-      description: 'With a verified phone enrolled, hardened recovery requires the recovery email
+      description: 'Scope `email_phone` requires an explicit `enabled` value.
+        Enabling pairing requires email and phone to be enrolled and eligible for sign-in,
+        plus an authenticator app or security key that is not reserved for recovery.
+        The pair also requires both codes for recovery. Disabling pairing restores the
+        previous recovery setting without requiring either delivery method to be available.
+        The default scope controls recovery only. It cannot lower the requirement while paired.
+
+        With a verified phone enrolled, hardened recovery requires the recovery email
         proof and a phone code for the same recovery challenge. Email-only accounts continue
         to use the recovery email and any reserved inline factor.
 
@@ -13779,8 +13968,13 @@ paths:
               required:
               - password
               properties:
+                scope:
+                  type: string
+                  enum: [recovery, email_phone]
+                  default: recovery
                 enabled:
                   type: boolean
+                  description: Required for the email_phone scope.
                 password:
                   type: string
                 mfa_code:
@@ -13796,6 +13990,9 @@ paths:
                 properties:
                   recovery_hardened:
                     type: boolean
+                  email_phone_hardened:
+                    type: boolean
+                    description: Returned for the email_phone scope.
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -13807,6 +14004,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: Turn off paired sign-in before lowering the recovery requirement.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
           content:
@@ -14114,6 +14317,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: Turn off paired sign-in before reserving email or phone for recovery only. Also returned when a paired account would keep no authenticator app or security key for sign-in.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
           content:
@@ -14465,7 +14674,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: TOTP MFA is already active
+          description: TOTP MFA is already active, or a security key was added after this setup began. In the second case start setup again, which asks for the key
           content:
             application/json:
               schema:
@@ -14533,7 +14742,10 @@ paths:
             SMS have no inline verifier, so disabling this factor first would
             leave the account's step-up unable to check anything. Turn off
             email/SMS first, or leave this factor in place. Also returned when
-            TOTP enrollment appears during the request; retry before verifying.
+            TOTP enrollment appears during the request; retry before verifying. Also
+            returned, without `inline_factor_required`, when paired email and
+            phone sign-in is on and every remaining authenticator app and
+            security key is reserved for recovery.
           content:
             application/json:
               schema:
@@ -14621,7 +14833,7 @@ paths:
         '503':
           $ref: '#/components/responses/StepUpBudgetUnavailable'
         '409':
-          description: TOTP is already enabled — disable it first to re-enroll
+          description: TOTP is already enabled (disable it first to re-enroll), or another MFA method was added while this request ran (start setup again)
           content:
             application/json:
               schema:
@@ -14965,7 +15177,10 @@ paths:
             Refused — deleting this credential would leave zero WebAuthn
             credentials while email or SMS MFA is enabled, and email/SMS have
             no inline verifier for step-up. Turn off email/SMS first, or keep
-            this credential.
+            this credential. Also
+            returned, without `inline_factor_required`, when paired email and
+            phone sign-in is on and every remaining authenticator app and
+            security key is reserved for recovery.
           content:
             application/json:
               schema:
@@ -15115,7 +15330,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: Maximum of 10 WebAuthn credentials reached
+          description: Maximum of 10 WebAuthn credentials reached, or another MFA method was added after a registration that no existing factor approved began. In the second case start registration again, which asks for that method
           content:
             application/json:
               schema:
@@ -15751,7 +15966,9 @@ paths:
             Validation error. Includes an inline `icon_url` or `banner_url` that is over the size
             limit, is not a base64 `data:image/` URL declaring PNG, JPEG, GIF or WebP, or whose
             bytes are not one of those formats. Animation is detected from the decoded bytes, not
-            the declared MIME type, and an image the server cannot classify is refused.
+            the declared MIME type, and an image the server cannot classify is refused. An inline
+            image whose dimensions cannot be read, or that is over 10,000 px per side or 50
+            megapixels, is refused too.
           content:
             application/json:
               schema:
@@ -15759,8 +15976,8 @@ paths:
         '403':
           description: >-
             An inline `icon_url` or `banner_url` that animates (a multi-frame GIF, an APNG or an
-            animated WebP) (#3856). A new server starts below Mach, so an animated banner is always
-            refused here, and an animated icon is refused at every tier. Static inline images are
+            animated WebP) on a server whose starting tier does not allow it (#3856). A self-hosted
+            instance's tier allows both; Groundspeed allows neither. Static inline images are
             accepted.
           content:
             application/json:
@@ -15982,6 +16199,12 @@ paths:
                     - owner
                     - admin
                     - member
+        '400':
+          description: Invalid server ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
           description: Not a member of this server
           content:
@@ -16051,8 +16274,9 @@ paths:
 
 
             The same status also refuses an inline `data:image/` icon or banner that animates (#3856):
-            `animated_not_supported` for an icon at every tier, `animated_server_banner_mach` for a
-            banner on a server whose tier lacks animated banners. Static inline images are accepted.
+            `animated_server_icon_mach` for an icon on a server whose tier lacks animated icons,
+            `animated_server_banner_mach` for a banner on a server whose tier lacks animated
+            banners. Static inline images are accepted.
 
 
             The same status also refuses setting or changing `server_tag` on a server whose tier
@@ -16083,7 +16307,8 @@ paths:
             that violates Airspace directory content filtering (`directory_listing_disallowed` or
             `directory_listing_reserved`). Animation is detected from
             the decoded bytes, not the declared MIME type, and an image the server cannot classify
-            is refused.
+            is refused. An inline image whose dimensions cannot be read, or that is over 10,000 px
+            per side or 50 megapixels, is refused too.
           content:
             application/json:
               schema:
@@ -18360,6 +18585,8 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/ChannelGroup'
+        '400':
+          $ref: '#/components/responses/BadRequest'
     post:
       tags:
       - ChannelGroups
@@ -18393,6 +18620,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ChannelGroup'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           description: Missing, invalid, or stale bearer token
           content:
@@ -18445,6 +18674,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ChannelGroup'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           description: Missing, invalid, or stale bearer token
           content:
@@ -18477,6 +18708,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           description: Missing, invalid, or stale bearer token
           content:
@@ -18511,6 +18744,8 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/Channel'
+        '400':
+          $ref: '#/components/responses/BadRequest'
   /servers/{id}/channels/reorder:
     put:
       tags:
@@ -18558,6 +18793,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           description: Missing, invalid, or stale bearer token
           content:
@@ -18596,6 +18833,8 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/ServerInviteWithCreator'
+        '400':
+          $ref: '#/components/responses/BadRequest'
     post:
       tags:
       - Invites
@@ -18626,6 +18865,8 @@ paths:
                 properties:
                   invite:
                     $ref: '#/components/schemas/ServerInvite'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Insufficient permissions
           content:
@@ -18659,6 +18900,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
   /servers/{id}/emojis:
     get:
       tags:
@@ -18955,7 +19198,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/VanityInviteStatus'
         '400':
-          description: Invalid, reserved, or disallowed vanity slug
+          description: Invalid server ID, or an invalid, reserved, or disallowed vanity slug
           content:
             application/json:
               schema:
@@ -19065,6 +19308,8 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/MemberWithUser'
+        '400':
+          $ref: '#/components/responses/BadRequest'
     post:
       tags:
       - Members
@@ -19094,6 +19339,8 @@ paths:
                 properties:
                   member:
                     $ref: '#/components/schemas/ServerMember'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Insufficient permissions
           content:
@@ -19135,6 +19382,8 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/MemberPublicKey'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Not a member of this server
           content:
@@ -19183,6 +19432,8 @@ paths:
                 properties:
                   member:
                     $ref: '#/components/schemas/ServerMember'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: Insufficient permissions
           content:
@@ -19245,6 +19496,8 @@ paths:
                     type: string
                   purge:
                     $ref: '#/components/schemas/PurgeOutcome'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           description: Missing, invalid, or stale bearer token
           content:
@@ -19545,6 +19798,8 @@ paths:
                       messages, manage dev resources) at every
                       resolver exit, in `ListServers`, and at the role-assignment
                       pre-check, until they enroll.
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '403':
           description: >-
             Not a member (the membership refusal), or a member who is neither
@@ -19633,8 +19888,8 @@ paths:
                   enforce_mfa_dangerous_actions:
                     type: boolean
         '400':
-          description: A malformed body, content after the JSON document, or
-            a missing `enabled` field
+          description: Invalid server ID, a malformed body, content after the JSON
+            document, or a missing `enabled` field
           content:
             application/json:
               schema:
@@ -21558,6 +21813,107 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /updates/pilot/ticket:
+    post:
+      tags:
+      - Platform
+      summary: Mint a single-use Pilot update ticket
+      description: 'Issues a 60-second single-use opaque ticket for an eligible paid SaaS account
+        to fetch Pilot channel manifests, binaries, and signature files. Self-hosted instances
+        and free accounts receive 403. Enforces X-Attestation-Token and X-Session-ID when
+        REQUIRE_CLIENT_ATTESTATION is enabled.'
+      operationId: issuePilotUpdateTicket
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Single-use Pilot update ticket issued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - ticket
+                - expires_in
+                properties:
+                  ticket:
+                    type: string
+                    description: 64-char lowercase hex single-use ticket
+                  expires_in:
+                    type: integer
+                    description: Ticket lifetime in seconds
+        '401':
+          description: Authentication required or expired session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Pilot updates not available for this account or instance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Pilot update store or auth dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /updates/pilot/{filename}:
+    get:
+      tags:
+      - Platform
+      summary: Download a gated Pilot desktop update asset
+      description: 'Atomically redeems a single-use X-Pilot-Update-Ticket header, re-verifies
+        live SaaS entitlement and account authority, and redirects (302) to a short-lived
+        presigned private R2 URL with Cache-Control: private, no-store.'
+      operationId: getPilotUpdateAsset
+      security: []
+      parameters:
+      - name: filename
+        in: path
+        required: true
+        schema:
+          type: string
+        description: Pilot manifest (pilot*.yml) or signed Pilot bundle/signature filename
+      - name: X-Pilot-Update-Ticket
+        in: header
+        required: true
+        schema:
+          type: string
+        description: 64-char lowercase hex single-use ticket from POST /updates/pilot/ticket
+      responses:
+        '302':
+          description: Redirect to short-lived presigned R2 object URL
+        '401':
+          description: Missing, invalid, expired, or already-redeemed ticket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Account disabled, downgraded, or self-hosted instance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Disallowed or missing Pilot asset
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Pilot update store or authority dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /users/me:
     get:
       tags:
@@ -21768,6 +22124,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: >-
+            The key is enrolled with the account authority (`code` is `authority_key_bound`). The
+            account's key binding is `pending`, `active` or `blocked`, so the key cannot be replaced
+            yet. Nothing is changed, and no MFA attempt is spent when the refusal is certain before
+            the MFA check.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - code
+                properties:
+                  error:
+                    type: string
+                  code:
+                    type: string
+                    enum:
+                    - authority_key_bound
         '423':
           description: The account is locked after repeated wrong passwords. A wrong `current_password` here counts toward the same lockout as `/auth/login`.
           content:
@@ -21784,6 +22160,233 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /users/me/keys/enrollment/challenge:
+    post:
+      tags:
+      - Users
+      summary: Get a key enrollment challenge
+      description: >-
+        Issue a challenge that proves the caller holds the E2EE private key before it enrolls
+        the key with the account authority. The server draws a 32-byte nonce and encrypts it to
+        the account's current public key with RSA-OAEP and SHA-256. The OAEP label is
+        `concord-enroll-challenge-v1:` followed by the account id. The client decrypts it and
+        sends the 32 bytes as `challenge_response` in `POST /users/me/keys/enrollment`.
+
+
+        A challenge lasts 5 minutes and can be used once. A new challenge replaces the old one.
+        Only an account that may enroll gets one: the same 403 and 409 codes as the enrollment
+        apply. The account is the session's; the request has no body.
+
+
+        With the account authority client unset, the route answers 404 `authority_not_configured`.
+
+
+        Rate limit: 3 requests per minute.
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: The encrypted challenge
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - alg
+                - ciphertext
+                properties:
+                  alg:
+                    type: string
+                    enum:
+                    - rsa-oaep-4096-sha256
+                    description: >-
+                      How the nonce is encrypted. A later key type may add a value here.
+                  ciphertext:
+                    type: string
+                    format: byte
+                    description: The encrypted nonce, standard base64
+        '401':
+          description: Missing or invalid authentication, a revoked session, or a session older than the account's current credential epoch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            The account may not enroll (`code` is `authority_enroll_not_eligible`). Only an account
+            created while the authority client was configured may enroll, and only with the key it
+            signed up with: an account whose key was replaced or reset since sign-up, or an account
+            registered more than 7 days ago, is not eligible.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '404':
+          description: The account authority client is not configured (`code` is `authority_not_configured`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '409':
+          description: >-
+            The enrollment is already pending (`code` is `authority_enroll_pending`), or the key
+            binding is past `unenrolled` (`code` is `authority_already_enrolled`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '422':
+          description: >-
+            The account has no public key, or its key is not an `rsa-oaep-4096-sha256` key
+            (`code` is `authority_enroll_key_mismatch`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: The challenge could not be issued. Nothing is stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: >-
+            A lock wait passed 3 seconds (`code` is `authority_busy`). Try again later.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+  /users/me/keys/enrollment:
+    post:
+      tags:
+      - Users
+      summary: Enroll the E2EE key with the account authority
+      description: >-
+        Sign and store the session user's `enroll_new` request for the account authority, then
+        wait up to 5 seconds for the authority's answer. The account is the session's; no body
+        field names it, and an intent for another account is refused with 400.
+
+
+        Only an account created while the authority client was configured may enroll. Call
+        `POST /users/me/keys/enrollment/challenge` first and send the decrypted nonce as
+        `challenge_response`. The same intent sent again under the same request id returns the
+        stored request and does not check the challenge again, though `challenge_response` must
+        still be 32 bytes. Another intent under a stored request id is refused with 409
+        `authority_request_conflict`.
+
+
+        The answer is 202 while the authority's answer is still pending, else 200 with the
+        status the receipt wrote. Read the status later from `GET /users/{user_id}/public-key`
+        with your own id.
+
+
+        With the account authority client unset, the route answers 404 `authority_not_configured`.
+
+
+        Rate limit: 3 requests per minute.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KeyEnrollmentRequest'
+      responses:
+        '200':
+          description: The authority answered, and the receipt wrote the final status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeyEnrollmentResponse'
+        '202':
+          description: The request is stored and the authority's answer is pending (`key_status` is `pending`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeyEnrollmentResponse'
+        '400':
+          description: >-
+            The body is not valid (`{"error":"Invalid enrollment request"}`): not one JSON object,
+            an unknown field, a field that is not standard base64, a `challenge_response` that is
+            not 32 bytes, an intent that is not `enroll_new`, an intent for another realm or
+            account, an EK binding that cannot be read, an empty device intent, or a request id
+            that is an account's id. A body that cannot be read answers
+            `{"error":"Invalid request body"}`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing or invalid authentication, a revoked session, or a session older than the account's current credential epoch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: >-
+            The account may not enroll (`code` is `authority_enroll_not_eligible`), or the
+            `challenge_response` does not answer a current challenge (`code` is
+            `authority_enroll_challenge_failed`). A challenge that is missing, expired or already
+            used fails the same way. An account whose key was replaced or reset since sign-up, or
+            an account registered more than 7 days ago, is not eligible.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '404':
+          description: The account authority client is not configured (`code` is `authority_not_configured`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '409':
+          description: >-
+            The enrollment is already pending (`code` is `authority_enroll_pending`), the key
+            binding is past `unenrolled` (`code` is `authority_already_enrolled`), or the request id
+            is stored with another intent (`code` is `authority_request_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '413':
+          description: >-
+            The body is over 64 KiB, or the signed request is over the account authority's request
+            cap (`{"error":"Request body too large"}`). Nothing is stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: >-
+            The EK binding's public key is not the account's current public key (`code` is
+            `authority_enroll_key_mismatch`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: >-
+            The enrollment failed. If the request was already stored, its status can be read from
+            `GET /users/{user_id}/public-key`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: >-
+            The account authority is unavailable (`code` is `authority_unavailable`): signing is
+            halted, the server's authority key cannot be read, or the time is outside the signing
+            window. Or a lock wait passed 3 seconds (`code` is `authority_busy`). Nothing is
+            stored, and the account may try again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
   /users/me/keys/reveal:
     post:
       tags:
@@ -23509,6 +24112,8 @@ paths:
                     description: Base64-encoded SPKI public key
                   key_version:
                     type: integer
+                  key_status:
+                    $ref: '#/components/schemas/KeyStatus'
         '404':
           description: User or public key not found
           content:
@@ -24025,6 +24630,22 @@ components:
             $ref: '#/components/schemas/RecoveryCirclePausedError'
           example:
             error: Recovery Circle recovery is temporarily paused. Use another recovery method.
+            error_code: recovery_circle_paused
+    RecoveryCircleSetupPaused:
+      description: >-
+        Creating or replacing a Recovery Circle is temporarily paused. After the existing parent gates,
+        the pause returns exactly the recovery_circle_paused body, with no Retry-After header and no
+        body parsing, step-up check, stored-data change or route-specific limiter execution. Before the
+        pause, authentication or attestation dependencies may instead return their unchanged
+        unavailable response. No success response is reachable.
+      content:
+        application/json:
+          schema:
+            anyOf:
+            - $ref: '#/components/schemas/RecoveryCirclePausedError'
+            - $ref: '#/components/schemas/Error'
+          example:
+            error: Recovery Circle setup is temporarily paused. A saved Recovery Circle is not changed.
             error_code: recovery_circle_paused
     RecoveryCirclePausedOrParentUnavailable:
       description: >-
@@ -25665,6 +26286,7 @@ components:
           type: string
           enum:
           - Recovery Circle recovery is temporarily paused. Use another recovery method.
+          - Recovery Circle setup is temporarily paused. A saved Recovery Circle is not changed.
         error_code:
           type: string
           enum: [recovery_circle_paused]
@@ -25986,10 +26608,10 @@ components:
         code:
           type: string
           description: >-
-            `animated_not_supported` for an icon (no tier may animate one);
-            `animated_server_banner_mach` for a banner on a server below Mach.
+            `animated_server_icon_mach` for an icon and `animated_server_banner_mach` for a banner,
+            each on a server below Mach.
           enum:
-          - animated_not_supported
+          - animated_server_icon_mach
           - animated_server_banner_mach
       required:
       - error
@@ -26726,7 +27348,7 @@ components:
           description: Must be true (user confirms they are 16+)
         public_key:
           type: string
-          description: Base64-encoded SPKI RSA-4096 public key; at most 1 KiB decoded
+          description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537; at most 1 KiB decoded
         wrapped_private_key:
           type: string
           maxLength: 43692
@@ -27076,7 +27698,8 @@ components:
         public_key:
           type: string
           format: byte
-          description: Base64-encoded SPKI public key matching the replacement private key
+          description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537,
+            matching the replacement private key
         current_password:
           type: string
           description: Current account password required for destructive step-up authentication
@@ -27110,15 +27733,16 @@ components:
           type: string
           nullable: true
           description: >-
-            Static `data:image/` URL (PNG, JPEG, GIF or WebP, max 5 MiB). An animated icon is
-            refused with a 403.
+            Static `data:image/` URL (PNG, JPEG, GIF or WebP, max 5 MiB, 10,000 px per side and 50
+            megapixels). An animated icon is refused with a 403 unless the new server's starting
+            tier allows animated icons (a self-hosted instance's tier does; Groundspeed does not).
         banner_url:
           type: string
           nullable: true
           description: >-
-            Static `data:image/` URL (PNG, JPEG, GIF or WebP, max 5 MiB). An animated banner is
-            refused with a 403 unless the new server's starting tier allows animated banners (a
-            self-hosted instance's tier does; Groundspeed does not).
+            Static `data:image/` URL (PNG, JPEG, GIF or WebP, max 5 MiB, 10,000 px per side and 50
+            megapixels). An animated banner is refused with a 403 unless the new server's starting
+            tier allows animated banners (a self-hosted instance's tier does; Groundspeed does not).
     UpdateServerRequest:
       type: object
       required:
@@ -27132,16 +27756,18 @@ components:
           type: string
           nullable: true
           description: >-
-            The server's uploaded icon URL, a `data:image/` URL, or null to remove. An animated
-            inline icon is refused with a 403 at every tier. Re-sending the inline value the server
-            already stores is a no-op.
+            The server's uploaded icon URL, a `data:image/` URL, or null to remove. An inline
+            image is limited to 10,000 px per side and 50 megapixels. An animated inline icon is
+            refused with a 403 unless the server's tier allows animated icons. Re-sending the inline
+            value the server already stores is a no-op.
         banner_url:
           type: string
           nullable: true
           description: >-
-            The server's uploaded banner URL, a `data:image/` URL, or null to remove. An animated
-            inline banner is refused with a 403 unless the server's tier allows animated banners.
-            Re-sending the inline value the server already stores is a no-op.
+            The server's uploaded banner URL, a `data:image/` URL, or null to remove. An inline
+            image is limited to 10,000 px per side and 50 megapixels. An animated inline banner is
+            refused with a 403 unless the server's tier allows animated banners. Re-sending the
+            inline value the server already stores is a no-op.
         server_tag:
           allOf:
           - $ref: '#/components/schemas/ServerTag'
@@ -28032,39 +28658,42 @@ components:
             type: array
             description: Present only when the message has file attachments.
             items:
-              type: object
-              properties:
-                id:
-                  type: string
-                  format: uuid
-                file_type:
-                  type: string
-                mime_type:
-                  type: string
-                file_size:
-                  type: integer
-                uploader_id:
-                  type: string
-                  format: uuid
-                key_version:
-                  type: integer
-                  minimum: 1
-                  description: Stored key epoch when the attachment row carries one; omitted for legacy rows.
-                channel_id:
-                  type: string
-                  format: uuid
-                  description: Candidate channel scope. Exactly one of channel_id and conversation_id is present.
-                conversation_id:
-                  type: string
-                  format: uuid
-                  description: Candidate DM scope. Exactly one of channel_id and conversation_id is present.
-                e2ee_format:
-                  type: string
-                  enum: [attachment-v4]
-                  description: >-
-                    Omitted for legacy rows.
-                    Stored attachment envelope format. Descriptive only: attachment
-                    decryption still requires verified enclosing-message context.
+              $ref: '#/components/schemas/AttachmentSummary'
+    AttachmentSummary:
+      type: object
+      description: A file attached to a message. The file itself is fetched through the media endpoints.
+      properties:
+        id:
+          type: string
+          format: uuid
+        file_type:
+          type: string
+        mime_type:
+          type: string
+        file_size:
+          type: integer
+        uploader_id:
+          type: string
+          format: uuid
+        key_version:
+          type: integer
+          minimum: 1
+          description: Stored key epoch when the attachment row carries one; omitted for legacy rows.
+        channel_id:
+          type: string
+          format: uuid
+          description: Candidate channel scope. Exactly one of channel_id and conversation_id is present.
+        conversation_id:
+          type: string
+          format: uuid
+          description: Candidate DM scope. Exactly one of channel_id and conversation_id is present.
+        e2ee_format:
+          type: string
+          enum: [attachment-v4]
+          description: >-
+            Omitted for legacy rows.
+            Stored attachment envelope format. Descriptive only: attachment
+            decryption still requires verified enclosing-message context.
     ServerMember:
       type: object
       properties:
@@ -28135,6 +28764,101 @@ components:
         key_version:
           type: integer
           minimum: 1
+        key_status:
+          $ref: '#/components/schemas/KeyStatus'
+    KeyStatus:
+      type: string
+      enum:
+      - missing
+      - unenrolled
+      - pending
+      - active
+      - blocked
+      - superseded
+      - suspended
+      description: >-
+        The key's enrollment status with the account authority. It is additive: a key read
+        returns the key bytes in every status and never filters on it. `unenrolled` covers an
+        account with no enrollment record. `pending` means the authority's answer is not yet
+        verified; `active` means it is verified. `blocked` means the answer did not match what
+        was submitted, or the key or credentials changed before it was verified. `superseded`
+        means an account reset replaced the enrolled key. The current reads never return
+        `missing`: a user with no key gets 404 from the single read and 409 from the batch read.
+        `suspended` is reserved and never written.
+    KeyEnrollmentRequest:
+      type: object
+      additionalProperties: false
+      description: >-
+        The client's half of an `enroll_new` submit, plus the decrypted challenge. Every field
+        is standard base64. An unknown field is refused with 400.
+      required:
+      - intent
+      - sig_candidate
+      - ek_binding
+      - ek_binding_sig
+      - device_intent
+      - sig_new_device
+      - challenge_response
+      properties:
+        intent:
+          type: string
+          format: byte
+          description: The `enroll_new` intent. Its request id keys the enrollment.
+        sig_candidate:
+          type: string
+          format: byte
+          description: The candidate root key's signature over the intent
+        ek_binding:
+          type: string
+          format: byte
+          description: The EK binding. Its public key must equal the account's current public key.
+        ek_binding_sig:
+          type: string
+          format: byte
+          description: The signature over the EK binding
+        device_intent:
+          type: string
+          format: byte
+          description: The attached new-device intent
+        sig_new_device:
+          type: string
+          format: byte
+          description: The new device key's signature over the device intent
+        challenge_response:
+          type: string
+          format: byte
+          description: The 32-byte nonce decrypted from `POST /users/me/keys/enrollment/challenge`
+    KeyEnrollmentResponse:
+      type: object
+      required:
+      - request_id
+      - key_status
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        key_status:
+          $ref: '#/components/schemas/KeyStatus'
+    AuthorityEnrollmentError:
+      type: object
+      required:
+      - error
+      - code
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          enum:
+          - authority_not_configured
+          - authority_enroll_not_eligible
+          - authority_enroll_challenge_failed
+          - authority_enroll_pending
+          - authority_already_enrolled
+          - authority_request_conflict
+          - authority_enroll_key_mismatch
+          - authority_unavailable
+          - authority_busy
     ServerInvite:
       type: object
       properties:
@@ -28788,39 +29512,7 @@ components:
           type: array
           description: Present only when the message has file attachments
           items:
-            type: object
-            properties:
-              id:
-                type: string
-                format: uuid
-              file_type:
-                type: string
-              mime_type:
-                type: string
-              file_size:
-                type: integer
-              uploader_id:
-                type: string
-                format: uuid
-              key_version:
-                type: integer
-                minimum: 1
-                description: Stored key epoch when the attachment row carries one; omitted for legacy rows.
-              channel_id:
-                type: string
-                format: uuid
-                description: Candidate channel scope. Exactly one of channel_id and conversation_id is present.
-              conversation_id:
-                type: string
-                format: uuid
-                description: Candidate DM scope. Exactly one of channel_id and conversation_id is present.
-              e2ee_format:
-                type: string
-                enum: [attachment-v4]
-                description: >-
-                  Omitted for legacy rows.
-                  Stored attachment envelope format. Descriptive only: attachment
-                  decryption still requires verified enclosing-message context.
+            $ref: '#/components/schemas/AttachmentSummary'
         reactions:
           type: array
           description: Present only when the message has reactions
@@ -29516,9 +30208,10 @@ components:
           - webauthn
           - email
           - sms
+          - email_phone
         code:
           type: string
-          description: Required for totp, backup_code, email, and sms methods. For sms, the server derives the current durable delivery operation from the signed challenge; callers do not supply a provider ID or operation ID.
+          description: Required for totp, backup_code, email, email_phone, and sms methods. For sms, the server derives the current durable delivery operation from the signed challenge; callers do not supply a provider ID or operation ID.
         assertion:
           type: object
           description: WebAuthn assertion JSON — required for the webauthn method
@@ -29591,6 +30284,7 @@ components:
         public_key:
           type: string
           format: byte
+          description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537
         acknowledge_data_loss:
           type: boolean
           description: Must be true — all encrypted message history is permanently lost
@@ -29639,6 +30333,7 @@ components:
         public_key:
           type: string
           format: byte
+          description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537
     SSOCompleteLinkRequest:
       type: object
       required:
@@ -30118,7 +30813,7 @@ components:
           type: string
         methods:
           type: array
-          description: Login-eligible methods the client can answer with.
+          description: Login choices. The email_phone method combines email and phone in one choice.
           items:
             type: string
         recovery_only_methods:
@@ -30136,8 +30831,10 @@ components:
           enum:
           - totp
           - webauthn
-          description: Advisory. The factor to preselect among methods (most recently used, then the strongest). Omitted
-            when none applies or when the read fails; it never decides whether a challenge is issued.
+          - email
+          - sms
+          - email_phone
+          description: Advisory. The last completed sign-in method when offered, with inline factor recency as fallback.
     PhoneMFAChallengeOffer:
       type: object
       additionalProperties: false
@@ -30224,6 +30921,10 @@ components:
             type: string
         recovery_hardened:
           type: boolean
+          description: Effective recovery requirement, including any active email and phone pairing.
+        email_phone_hardened:
+          type: boolean
+          description: Explicit sign-in pairing. Legacy recovery hardening alone leaves this false.
         backup_email:
           type: string
           description: Empty string when unset

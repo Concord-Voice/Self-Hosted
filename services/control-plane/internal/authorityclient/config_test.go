@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,16 @@ const (
 	testAnchor = "/etc/concord/authority/anchors"
 	testCreds  = "/run/credentials/concord"
 )
+
+// newRealm is a test realm that no longer grants enroll_existing, as a
+// realm's delegation must before the client starts (§ build).
+func newRealm(t *testing.T, opts ...authoritytest.RealmOption) *authoritytest.Realm {
+	t.Helper()
+	without := func(d *ac.Delegation) {
+		d.Scope = slices.DeleteFunc(d.Scope, func(s string) bool { return s == ac.OpEnrollExisting })
+	}
+	return authoritytest.NewRealm(t, append([]authoritytest.RealmOption{without}, opts...)...)
+}
 
 func lookupOf(m map[string]string) func(string) (string, bool) {
 	return func(k string) (string, bool) {
@@ -70,16 +81,24 @@ func trustFile(t *testing.T, ds ...authoritytest.SignedDelegation) []byte {
 	return b
 }
 
-func TestLoadConfigDisabledWhenURLsUnset(t *testing.T) {
-	for name, env := range map[string]map[string]string{
-		"nothing set":             {},
-		"only the others are set": {EnvTrustPath: testTrust, EnvAnchorsPath: testAnchor, EnvCredentialsDir: testCreds},
-	} {
-		t.Run(name, func(t *testing.T) {
-			cfg, err := LoadConfig(lookupOf(env))
-			require.NoError(t, err)
-			assert.Nil(t, cfg)
-		})
+func TestLoadConfigDisabledWhenNothingIsSet(t *testing.T) {
+	cfg, err := LoadConfig(lookupOf(map[string]string{"UNRELATED": "x"}))
+	require.NoError(t, err)
+	assert.Nil(t, cfg)
+}
+
+// A variable set without the URL list is a misspelt switch, not a client
+// that is off: each one alone refuses, even set to the empty string.
+func TestLoadConfigRefusesAnotherVariableWithoutTheURLs(t *testing.T) {
+	for _, name := range []string{EnvTrustPath, EnvAnchorsPath, EnvCredentialsDir} {
+		for _, value := range []string{testTrust, ""} {
+			t.Run(fmt.Sprintf("%s=%q", name, value), func(t *testing.T) {
+				// Mutation: drop the check, and this loads nothing without an error.
+				cfg, err := LoadConfig(lookupOf(map[string]string{name: value}))
+				assert.Nil(t, cfg)
+				require.EqualError(t, err, name+" is set but "+EnvURLs+" is not")
+			})
+		}
 	}
 }
 
@@ -170,7 +189,7 @@ func TestBuildAcceptsTheRealmsKeysAndPassesTheDelegationThroughUnchanged(t *test
 	// Capabilities this build has never heard of must reach the caller as
 	// signed, never filtered.
 	caps := []string{"future.cap-1", "zz_unknown"}
-	r := authoritytest.NewRealm(t, func(d *ac.Delegation) { d.RequiredCaps = caps })
+	r := newRealm(t, func(d *ac.Delegation) { d.RequiredCaps = caps })
 	urls := []string{"https://a.test", "https://b.test"}
 	cfg, err := build(urls, r.AnchorBytes, trustFile(t, r.Current), r.CAK, r.CPTLS, time.Now())
 	require.NoError(t, err)
@@ -195,7 +214,7 @@ func TestBuildAcceptsTheRealmsKeysAndPassesTheDelegationThroughUnchanged(t *test
 }
 
 func TestBuildRefusesKeysTheTrustDoesNotList(t *testing.T) {
-	r := authoritytest.NewRealm(t)
+	r := newRealm(t)
 	trust := trustFile(t, r.Current)
 	t.Run("CAK not in the trust", func(t *testing.T) {
 		_, err := build([]string{testURL}, r.AnchorBytes, trust, newKey(t), r.CPTLS, time.Now())
@@ -205,24 +224,25 @@ func TestBuildRefusesKeysTheTrustDoesNotList(t *testing.T) {
 	t.Run("TLS key not pinned", func(t *testing.T) {
 		_, err := build([]string{testURL}, r.AnchorBytes, trust, r.CAK, newKey(t), time.Now())
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), EnvCredentialsDir+": credential tls-key is not pinned by the current delegation")
+		assert.Contains(t, err.Error(), EnvCredentialsDir+": credential cp-tls-key is not pinned by the current delegation")
 	})
 	t.Run("keys swapped", func(t *testing.T) {
-		// The CP's TLS key is no CAK: the trust keeps the two sets apart.
+		// The CP's TLS key is no CAK: the trust keeps the two sets apart. The
+		// TLS pin is judged before the CAK, so that is the refusal named.
 		_, err := build([]string{testURL}, r.AnchorBytes, trust, r.CPTLS, r.CAK, time.Now())
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "credential cak is not a CAK")
+		assert.Contains(t, err.Error(), "credential cp-tls-key is not pinned")
 	})
 	t.Run("the authority's own TLS key is not the CP's", func(t *testing.T) {
 		_, err := build([]string{testURL}, r.AnchorBytes, trust, r.CAK, r.TLSKey, time.Now())
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "credential tls-key is not pinned")
+		assert.Contains(t, err.Error(), "credential cp-tls-key is not pinned")
 	})
 }
 
 func TestBuildRefusesTrustInputsThatDoNotHold(t *testing.T) {
-	r := authoritytest.NewRealm(t)
-	other := authoritytest.NewRealm(t)
+	r := newRealm(t)
+	other := newRealm(t)
 	for name, c := range map[string]struct {
 		anchors, trust []byte
 		want           string
@@ -243,7 +263,7 @@ func TestBuildRefusesTrustInputsThatDoNotHold(t *testing.T) {
 func TestBuildRefusesAHaltedTrust(t *testing.T) {
 	// A higher serial that lowers an earlier non-zero cutover halts the
 	// trust (T4); each delegation alone is valid.
-	r := authoritytest.NewRealm(t, func(d *ac.Delegation) { d.CutoverAtMs = 2_000 })
+	r := newRealm(t, func(d *ac.Delegation) { d.CutoverAtMs = 2_000 })
 	first := r.Current
 	lower := r.NextDelegation(t, func(d *ac.Delegation) { d.CutoverAtMs = 1_000 })
 	_, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, first, lower), r.CAK, r.CPTLS, time.Now())
@@ -256,9 +276,30 @@ func TestBuildRefusesAHaltedTrust(t *testing.T) {
 
 // The current delegation must hold the load time, by the authority's own
 // window rule: not_before_ms <= now < not_after_ms.
+// A realm whose live delegation still grants enroll_existing (one created
+// before the authority withheld it, not yet renewed) starts no client. The
+// control proves the same realm without it loads.
+func TestBuildRefusesADelegationThatGrantsEnrollExisting(t *testing.T) {
+	granted := authoritytest.NewRealm(t) // the fixture's full scope includes it
+	require.Contains(t, granted.Current.D.Scope, ac.OpEnrollExisting)
+	// Mutation: drop the check, and this builds.
+	_, err := build([]string{testURL}, granted.AnchorBytes, trustFile(t, granted.Current), granted.CAK, granted.CPTLS, time.Now())
+	require.EqualError(t, err, EnvTrustPath+": the current delegation grants enroll_existing: run the authority's renew first")
+
+	only := authoritytest.NewRealm(t, authoritytest.WithScope(ac.OpEnrollExisting))
+	_, err = build([]string{testURL}, only.AnchorBytes, trustFile(t, only.Current), only.CAK, only.CPTLS, time.Now())
+	require.ErrorContains(t, err, "grants enroll_existing")
+
+	r := newRealm(t)
+	require.NotContains(t, r.Current.D.Scope, ac.OpEnrollExisting)
+	cfg, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, r.Current), r.CAK, r.CPTLS, time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, r.Current.D.Scope, cfg.Delegation.Scope)
+}
+
 func TestBuildRefusesADelegationOutsideItsWindow(t *testing.T) {
 	const nb, na = 1_800_000_000_000, 1_800_000_000_000 + 86_400_000
-	r := authoritytest.NewRealm(t, authoritytest.WithWindow(nb, na))
+	r := newRealm(t, authoritytest.WithWindow(nb, na))
 	trust := trustFile(t, r.Current)
 	for _, c := range []struct {
 		name string
@@ -290,7 +331,7 @@ func TestBuildRefusesADelegationOutsideItsWindow(t *testing.T) {
 // No format verb prints a key: the String and GoString methods cover a
 // Config and a *Config alike.
 func TestConfigFormatsWithoutKeys(t *testing.T) {
-	r := authoritytest.NewRealm(t)
+	r := newRealm(t)
 	cfg, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, r.Current), r.CAK, r.CPTLS, time.Now())
 	require.NoError(t, err)
 	out := fmt.Sprintf("%v|%+v|%#v|%s|%v|%+v|%#v", cfg, cfg, cfg, cfg, *cfg, *cfg, *cfg)
@@ -302,24 +343,6 @@ func TestConfigFormatsWithoutKeys(t *testing.T) {
 		}
 	}
 	assert.Contains(t, out, r.ID)
-}
-
-// Only LoadConfig marks a Config as loaded: build records the point it
-// verified, but a Config from build or from a literal hands out none.
-func TestCAKPublicKeyIsHandedOutOnlyForALoadedConfig(t *testing.T) {
-	r := authoritytest.NewRealm(t)
-	cfg, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, r.Current), r.CAK, r.CPTLS, time.Now())
-	require.NoError(t, err)
-	assert.Equal(t, authoritytest.Point(r.CAK), cfg.cakPoint, "build records the verified point")
-	for name, c := range map[string]*Config{
-		"built":     cfg,
-		"a literal": {RealmID: r.ID, Delegation: cfg.Delegation, CredentialsDir: testCreds},
-		"nil":       nil,
-	} {
-		pt, ok := c.CAKPublicKey()
-		assert.False(t, ok, name)
-		assert.Nil(t, pt, name)
-	}
 }
 
 // dropKey zeroes the scalar's words in place, and survives a key without one.
@@ -336,7 +359,7 @@ func TestDropKeyClearsTheScalar(t *testing.T) {
 }
 
 func TestNewClientUsesTheConfigsKeysAndPoints(t *testing.T) {
-	r := authoritytest.NewRealm(t)
+	r := newRealm(t)
 	cfg, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, r.Current), r.CAK, r.CPTLS, time.Now())
 	require.NoError(t, err)
 	c, err := cfg.NewClient()
@@ -347,7 +370,7 @@ func TestNewClientUsesTheConfigsKeysAndPoints(t *testing.T) {
 // The pins are the ones recorded at load: a later change to the exported
 // Delegation does not reach the client.
 func TestNewClientPinsThePointsRecordedAtLoad(t *testing.T) {
-	r := authoritytest.NewRealm(t)
+	r := newRealm(t)
 	cfg, err := build([]string{testURL}, r.AnchorBytes, trustFile(t, r.Current), r.CAK, r.CPTLS, time.Now())
 	require.NoError(t, err)
 	require.NotEmpty(t, cfg.Delegation.AuthorityTLSKeys)
@@ -370,7 +393,7 @@ func writeFile(t *testing.T, dir, name string, b []byte, mode os.FileMode) strin
 }
 
 // realmFiles writes r's anchors and trust file and a 0700 credentials
-// directory holding cak and tls-key, and returns the environment naming them.
+// directory holding cak and cp-tls-key, and returns the environment naming them.
 func realmFiles(t *testing.T, r *authoritytest.Realm, cak, tlsKey *ecdsa.PrivateKey) map[string]string {
 	t.Helper()
 	pub := t.TempDir()
@@ -390,7 +413,7 @@ func realmFiles(t *testing.T, r *authoritytest.Realm, cak, tlsKey *ecdsa.Private
 }
 
 func TestLoadConfigNamesAnUnreadableTrustInputByItsVariable(t *testing.T) {
-	r := authoritytest.NewRealm(t)
+	r := newRealm(t)
 	for _, name := range []string{EnvAnchorsPath, EnvTrustPath} {
 		t.Run(name, func(t *testing.T) {
 			env := realmFiles(t, r, r.CAK, r.CPTLS)
@@ -414,7 +437,7 @@ func TestLoadConfigRefusesCredentialsOffLinux(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		t.Skip("credentials are readable on Linux; TestLoadConfigFromFilesOnLinux covers it")
 	}
-	r := authoritytest.NewRealm(t)
+	r := newRealm(t)
 	env := realmFiles(t, r, r.CAK, r.CPTLS)
 	cfg, err := LoadConfig(lookupOf(env))
 	assert.Nil(t, cfg)
@@ -425,7 +448,7 @@ func TestLoadConfigFromFilesOnLinux(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("credentials are read only on Linux (credfile)")
 	}
-	r := authoritytest.NewRealm(t)
+	r := newRealm(t)
 	t.Run("happy path", func(t *testing.T) {
 		env := realmFiles(t, r, r.CAK, r.CPTLS)
 		cfg, err := LoadConfig(lookupOf(env))
@@ -437,16 +460,7 @@ func TestLoadConfigFromFilesOnLinux(t *testing.T) {
 		assert.True(t, cfg.tlsKey.Equal(r.CPTLS), "the TLS key read is the one written")
 		assert.Equal(t, env[EnvCredentialsDir], cfg.CredentialsDir, "the signing tree reads the CAK from here")
 
-		// The verified CAK point is recorded at load, handed out as a copy,
-		// and unaffected by a later change to the delegation.
-		pt, ok := cfg.CAKPublicKey()
-		require.True(t, ok, "a loaded Config carries its verified CAK")
-		assert.Equal(t, authoritytest.Point(r.CAK), pt)
-		pt[1] ^= 0xff
-		cfg.Delegation.CAKPublicKeys = [][]byte{authoritytest.Point(newKey(t))}
-		again, ok := cfg.CAKPublicKey()
-		require.True(t, ok)
-		assert.Equal(t, authoritytest.Point(r.CAK), again)
+		assert.Equal(t, authoritytest.Point(r.CAK), cfg.cakPoint, "the verified CAK point is recorded at load")
 	})
 	t.Run("CAK not in the trust", func(t *testing.T) {
 		env := realmFiles(t, r, newKey(t), r.CPTLS)
@@ -456,7 +470,7 @@ func TestLoadConfigFromFilesOnLinux(t *testing.T) {
 	t.Run("TLS key not pinned", func(t *testing.T) {
 		env := realmFiles(t, r, r.CAK, newKey(t))
 		_, err := LoadConfig(lookupOf(env))
-		requireNoValue(t, err, EnvCredentialsDir+": credential tls-key is not pinned", env)
+		requireNoValue(t, err, EnvCredentialsDir+": credential cp-tls-key is not pinned", env)
 	})
 	t.Run("a clock past the delegation's window", func(t *testing.T) {
 		// The realm's window ends 180 days less an hour from now.
@@ -470,6 +484,6 @@ func TestLoadConfigFromFilesOnLinux(t *testing.T) {
 		env := realmFiles(t, r, r.CAK, r.CPTLS)
 		require.NoError(t, os.Chmod(filepath.Join(env[EnvCredentialsDir], credTLS), 0o440)) // #nosec G302 -- the refused mode under test
 		_, err := LoadConfig(lookupOf(env))
-		requireNoValue(t, err, EnvCredentialsDir+": credential tls-key", env)
+		requireNoValue(t, err, EnvCredentialsDir+": credential cp-tls-key", env)
 	})
 }

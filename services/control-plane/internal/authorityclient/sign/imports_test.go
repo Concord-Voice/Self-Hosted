@@ -38,7 +38,7 @@ var entryPoints = []string{"TxSign", "RelayCancelSign", "ErasureRemintSign", "Op
 // importerAllowlist names, per entry package, the packages outside the tree
 // that may import it. Each later step adds its own importers.
 var importerAllowlist = map[string][]string{
-	txsignPkg:    {},
+	txsignPkg:    {moduleInternal + "authorityclient/enroll"},
 	relaysignPkg: {moduleInternal + "authorityrelay"},
 }
 

@@ -26,5 +26,6 @@ linters:
 run:
   # 10m: a cold Go build cache on GitHub's 4 vCPU runner exceeded 5m loading
   # packages (PR #38); warm runs finish in about a minute. 14m: in December
-  # 2026 cold loads reached 10m on every branch. The job's own limit is 15m.
+  # 2026 cold loads reached 10m on every branch. The PR lint job (pr-ci.yml)
+  # overrides this with its own --timeout; every other caller uses this value.
   timeout: 14m

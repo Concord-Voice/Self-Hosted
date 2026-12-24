@@ -49,3 +49,35 @@ func TestParam_MalformedUUIDDoesNotMutateResponse(t *testing.T) {
 	assert.Empty(t, recorder.Body.String(), "Param must not write an error body")
 	assert.False(t, context.IsAborted(), "Param must not abort the handler chain")
 }
+
+func TestCanonicalServerParams(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/:id/:role_id", CanonicalServerParams(), func(c *gin.Context) {
+		c.String(http.StatusOK, c.Param("id")+" "+c.Param("role_id"))
+	})
+	upper := strings.ToUpper(canonicalUUID)
+	for name, tc := range map[string]struct {
+		id, role string
+		status   int
+		body     string
+	}{
+		"canonical":          {canonicalUUID, canonicalUUID, http.StatusOK, canonicalUUID + " " + canonicalUUID},
+		"uppercase":          {upper, upper, http.StatusOK, canonicalUUID + " " + canonicalUUID},
+		"braces":             {"{" + upper + "}", canonicalUUID, http.StatusOK, canonicalUUID + " " + canonicalUUID},
+		"raw hex":            {strings.ReplaceAll(upper, "-", ""), canonicalUUID, http.StatusOK, canonicalUUID + " " + canonicalUUID},
+		"not a UUID":         {"me", canonicalUUID, http.StatusOK, "me " + canonicalUUID},
+		"URN":                {"urn:uuid:" + canonicalUUID, canonicalUUID, http.StatusBadRequest, `{"error":"Invalid server ID"}`},
+		"unknown quotes":     {"x" + canonicalUUID + "y", canonicalUUID, http.StatusBadRequest, `{"error":"Invalid server ID"}`},
+		"opening brace only": {"{" + canonicalUUID + "y", canonicalUUID, http.StatusBadRequest, `{"error":"Invalid server ID"}`},
+		"closing brace only": {"x" + canonicalUUID + "}", canonicalUUID, http.StatusBadRequest, `{"error":"Invalid server ID"}`},
+		"URN for a child":    {canonicalUUID, "urn:uuid:" + canonicalUUID, http.StatusBadRequest, `{"error":"Invalid ID"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/"+tc.id+"/"+tc.role, nil))
+			assert.Equal(t, tc.status, w.Code)
+			assert.Equal(t, tc.body, w.Body.String())
+		})
+	}
+}
