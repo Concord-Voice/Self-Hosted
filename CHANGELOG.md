@@ -42,7 +42,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Changed
 
-- **Feedback:** The hosted service now deletes a bug report's screenshot 180 days after upload, including screenshots it already holds. The image in the report then stops loading. Self-hosted servers keep theirs.
+- **Feedback:** The hosted service now deletes a bug report's screenshot 72 hours after upload, once the feedback repository holds its own copy. The copy is public and permanent, like the report, so it also outlives the account. A screenshot that never got a copy is deleted after 180 days. This includes screenshots it already holds. Self-hosted servers keep theirs.
 - **Recovery:** Setting up a new Recovery Circle, or changing a saved one, is now paused, as Recovery Circle recovery already was. A saved one is kept and still shown, and the API can still delete it. API: `PUT /api/v1/mfa/recovery-circle` answers `503` `recovery_circle_paused` and stores nothing.
 - **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 

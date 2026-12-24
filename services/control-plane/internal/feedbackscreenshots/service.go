@@ -16,9 +16,14 @@ import (
 	"github.com/google/uuid"
 )
 
-// HostedRetention is how long the hosted service keeps a submitted screenshot,
-// counted from its upload.
-const HostedRetention = 180 * 24 * time.Hour
+const (
+	// HostedRetention is how long the hosted service keeps a submitted
+	// screenshot, counted from its upload, once the feedback repository holds a
+	// copy.
+	HostedRetention = 72 * time.Hour
+	// uncopiedRetention bounds a screenshot that never got a copy.
+	uncopiedRetention = 180 * 24 * time.Hour
+)
 
 const (
 	reservationTTL  = 72 * time.Hour
@@ -63,6 +68,9 @@ type Service struct {
 	// Retention is how long after upload Sweep deletes a submitted screenshot.
 	// Zero keeps submitted screenshots until their account is erased.
 	Retention time.Duration
+	// Copied gates that deletion: a screenshot without a copy stays, up to
+	// uncopiedRetention. Nil means that nothing has a copy.
+	Copied CopyChecker
 }
 
 // New creates a lifecycle service backed by PostgreSQL.
@@ -377,6 +385,9 @@ func (s *Service) Read(ctx context.Context, key string) (data []byte, contentTyp
 // rows that migration 000177 backfilled carry the migration time. reclaimOne
 // repeats the same age test under its row lock.
 //
+// A submitted image without a copy in the feedback repository stays, up to
+// uncopiedRetention, and is checked again when its retry lease ends.
+//
 // Failed rows keep a retry lease so one bad deletion cannot block every later
 // abandoned upload.
 func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
@@ -409,7 +420,28 @@ func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
 		return 0, fmt.Errorf("commit screenshot sweep claims: %w", err)
 	}
 	var failures []error
+	copyCheckFailed := false
 	for _, id := range ids {
+		needsCopy, err := s.needsCopy(ctx, id)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		if needsCopy {
+			// One failed check ends the checks for this pass, so an outage
+			// cannot spend the whole pass on timeouts.
+			if copyCheckFailed || s.Copied == nil {
+				continue
+			}
+			copied, err := s.Copied(ctx, id)
+			if err != nil {
+				copyCheckFailed = true
+				failures = append(failures, err)
+			}
+			if !copied {
+				continue
+			}
+		}
 		if err = s.reclaimOne(ctx, id); err != nil {
 			failures = append(failures, err)
 		} else {
@@ -417,6 +449,20 @@ func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
 		}
 	}
 	return deletedCount, errors.Join(failures...)
+}
+
+// needsCopy reports whether a claimed row is a live user's submitted screenshot
+// that is still inside uncopiedRetention.
+func (s *Service) needsCopy(ctx context.Context, id uuid.UUID) (needsCopy bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT state='pinned' AND user_id IS NOT NULL
+            AND LEAST(fs.created_at,
+                (SELECT min(mf.created_at) FROM media_files mf WHERE mf.storage_key=$3||fs.object_key::text)
+                )>NOW()-make_interval(secs=>$2::float8)
+        FROM feedback_screenshot_uploads fs WHERE object_key=$1`, id, uncopiedRetention.Seconds(), storagePrefix).Scan(&needsCopy)
+	if err != nil {
+		return false, fmt.Errorf("read screenshot copy requirement: %w", err)
+	}
+	return needsCopy, nil
 }
 
 func (s *Service) reclaimOne(ctx context.Context, id uuid.UUID) (retErr error) {
@@ -695,6 +741,7 @@ func (s *Service) Start(ctx context.Context, resolve ResolvePutter, checker Disk
 			if log != nil && time.Since(lastCappedReport) >= time.Hour && ctx.Err() == nil {
 				lastCappedReport = time.Now()
 				s.reportCappedOffloads(ctx, log)
+				s.reportUncopied(ctx, log)
 			}
 			select {
 			case <-ctx.Done():
@@ -736,5 +783,24 @@ func (s *Service) reportCappedOffloads(ctx context.Context, log *logger.Logger) 
 		log.Error("feedback screenshot capped-offload check failed", "error", err)
 	} else if capped > 0 {
 		log.Warn("feedback screenshot offload needs operator reconciliation", "capped_count", capped)
+	}
+}
+
+// reportUncopied warns about screenshots kept past Retention because the
+// feedback repository has no copy. The extra day leaves room for the retry lease.
+func (s *Service) reportUncopied(ctx context.Context, log *logger.Logger) {
+	if s.Retention <= 0 {
+		return
+	}
+	statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var uncopied int
+	err := s.db.QueryRowContext(statusCtx, `SELECT COUNT(*) FROM feedback_screenshot_uploads
+		WHERE state='pinned' AND user_id IS NOT NULL
+		  AND created_at<=NOW()-make_interval(secs=>$1::float8)`, (s.Retention + 24*time.Hour).Seconds()).Scan(&uncopied)
+	if err != nil {
+		log.Error("feedback screenshot copy report failed", "error", err)
+	} else if uncopied > 0 {
+		log.Warn("feedback screenshots are kept because the feedback repository has no copy", "uncopied_count", uncopied)
 	}
 }

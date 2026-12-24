@@ -441,10 +441,12 @@ func TestSweepPurgesSubmittedScreenshotsPastRetention(t *testing.T) {
 		require.NoError(t, err)
 		return id
 	}
-	recent := submit(179, 179)
-	expired := submit(181, 181)
-	backfilled := submit(1, 181) // Migration 000177 stamped the migration time.
-	offloaded := submit(181, 181)
+	recent := submit(2, 2)
+	expired := submit(4, 4)
+	backfilled := submit(1, 4) // Migration 000177 stamped the migration time.
+	offloaded := submit(4, 4)
+	uncopied := submit(179, 179)
+	uncopiedTooLong := submit(181, 181)
 	_, err := db.Exec(`UPDATE feedback_screenshot_uploads SET staged_data=NULL,content_type=NULL,put_completed=TRUE WHERE object_key=$1`, offloaded)
 	require.NoError(t, err)
 
@@ -453,11 +455,17 @@ func TestSweepPurgesSubmittedScreenshotsPastRetention(t *testing.T) {
 	require.Zero(t, count, "without a retention, submitted screenshots stay")
 
 	svc.Retention = HostedRetention
+	var checked []string
+	svc.Copied = func(_ context.Context, id uuid.UUID) (bool, error) {
+		checked = append(checked, id.String())
+		return id.String() != uncopied, nil
+	}
 	count, err = svc.Sweep(ctx)
 	require.NoError(t, err)
-	require.Equal(t, 3, count)
+	require.Equal(t, 4, count)
+	require.ElementsMatch(t, []string{expired, backfilled, offloaded, uncopied}, checked)
 
-	for _, id := range []string{expired, backfilled, offloaded} {
+	for _, id := range []string{expired, backfilled, offloaded, uncopiedTooLong} {
 		_, _, _, allowed, readErr := svc.Read(ctx, storageKeyForTest(id))
 		require.NoError(t, readErr)
 		require.False(t, allowed)
@@ -465,9 +473,62 @@ func TestSweepPurgesSubmittedScreenshotsPastRetention(t *testing.T) {
 		require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM media_files WHERE storage_key=$1`, storageKeyForTest(id)).Scan(&metadata))
 		require.Zero(t, metadata, "the orphan reaper deletes only objects without metadata")
 	}
-	_, _, _, allowed, err := svc.Read(ctx, storageKeyForTest(recent))
+	for _, id := range []string{recent, uncopied} {
+		_, _, _, allowed, readErr := svc.Read(ctx, storageKeyForTest(id))
+		require.NoError(t, readErr)
+		require.True(t, allowed)
+	}
+}
+
+func TestSweepKeepsScreenshotsWhenTheCopyCheckFails(t *testing.T) {
+	db, userID := setup(t)
+	svc := New(db)
+	ctx := context.Background()
+	abandoned := uuid.NewString()
+	stageForTest(t, svc, userID, abandoned, []byte("abandoned"))
+	_, err := db.Exec(`UPDATE feedback_screenshot_uploads SET expires_at=NOW()-INTERVAL '1 second' WHERE object_key=$1`, abandoned)
 	require.NoError(t, err)
-	require.True(t, allowed)
+	submitted := []string{uuid.NewString(), uuid.NewString()}
+	for _, id := range submitted {
+		stageForTest(t, svc, userID, id, []byte("submitted"))
+		paths := []string{publicPathForTest(id)}
+		require.NoError(t, svc.ConfirmPublished(ctx, pinForTest(t, svc, userID, paths), paths))
+		_, err = db.Exec(`UPDATE feedback_screenshot_uploads SET created_at=NOW()-INTERVAL '4 days' WHERE object_key=$1`, id)
+		require.NoError(t, err)
+	}
+	svc.Retention = HostedRetention
+	calls := 0
+	outage := errors.New("copy host unavailable")
+	svc.Copied = func(context.Context, uuid.UUID) (bool, error) { calls++; return false, outage }
+
+	count, err := svc.Sweep(ctx)
+	require.ErrorIs(t, err, outage)
+	require.Equal(t, 1, count, "an outage must not stop cleanup of abandoned uploads")
+	require.Equal(t, 1, calls, "one failed check ends the checks for the pass")
+	for _, id := range submitted {
+		_, _, _, allowed, readErr := svc.Read(ctx, storageKeyForTest(id))
+		require.NoError(t, readErr)
+		require.True(t, allowed)
+	}
+}
+
+func TestReportUncopiedWarnsOnlyOnTheHostedService(t *testing.T) {
+	db, userID := setup(t)
+	svc := New(db)
+	ctx := context.Background()
+	id := uuid.NewString()
+	stageForTest(t, svc, userID, id, []byte("submitted"))
+	paths := []string{publicPathForTest(id)}
+	require.NoError(t, svc.ConfirmPublished(ctx, pinForTest(t, svc, userID, paths), paths))
+	_, err := db.Exec(`UPDATE feedback_screenshot_uploads SET created_at=NOW()-INTERVAL '5 days' WHERE object_key=$1`, id)
+	require.NoError(t, err)
+	var out bytes.Buffer
+	log := logger.NewWithWriter(&out)
+	svc.reportUncopied(ctx, log)
+	require.Empty(t, out.String())
+	svc.Retention = HostedRetention
+	svc.reportUncopied(ctx, log)
+	require.Contains(t, out.String(), "uncopied_count")
 }
 
 func TestSweepDeleteFailureRollsBackLifecycleTransition(t *testing.T) {
