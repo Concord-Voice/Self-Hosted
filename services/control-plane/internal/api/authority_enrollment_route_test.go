@@ -42,6 +42,24 @@ func TestEnrollmentRouteIsRateLimitedAndAuthenticated(t *testing.T) {
 	}
 }
 
+// TestRelayRouteIsOpenAndRateLimited drives the cancel relay's route with no
+// token. The shared test server wires no relay, so the handler answers 404 with
+// the code. The limit is per source, and it runs before the handler.
+func TestRelayRouteIsOpenAndRateLimited(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	call := func() int {
+		w := ts.DoRequest(http.MethodPost, "/api/v1/authority/relay", map[string]string{}, nil)
+		if w.Code == http.StatusNotFound {
+			assert.JSONEq(t, `{"error":"Account authority is not configured","code":"authority_not_configured"}`, w.Body.String())
+		}
+		return w.Code
+	}
+	for n := 1; n <= 60; n++ {
+		require.Equal(t, http.StatusNotFound, call(), "call %d", n)
+	}
+	assert.Equal(t, http.StatusTooManyRequests, call(), "the 61st call in a minute is limited")
+}
+
 // TestRouterWiresTheAuthorityEnroller pins the one line that hands the
 // router's dependency to the users handler: the shared test server passes no
 // enroller, so the route test above cannot tell a missing line from a nil one.

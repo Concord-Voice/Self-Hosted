@@ -63,6 +63,7 @@ var webScopeRows = map[string]bool{
 	"/voice-join-pause":                  false, // loopback operator check
 	"/api/v1/admin":                      false, // operator token
 	"/api/v1/attestation":                false, // native client attestation
+	"/api/v1/authority":                  false, // cancel relay; no web page holds a root key
 	"/api/v1/internal":                   false, // service and CI routes
 	"/api/v1/updates":                    false, // desktop updater
 	"/api/v1/voice/enforcement-sessions": false, // media plane

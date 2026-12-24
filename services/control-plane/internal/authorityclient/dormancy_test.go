@@ -29,8 +29,8 @@ func moduleRoot(t *testing.T) string {
 // TestOnlyTheServerDependsOnTheClient pins where the client runs: of the
 // commands and the API layer, only cmd/server reaches an authorityclient
 // package, directly or through another import. Under sign/ it reaches only
-// txsign's own tree, which signs and stores the route's enroll_new; never
-// relaysign, which signs for a relay. Of the authority's own packages it
+// txsign, which signs and stores the route's enroll_new, relaysign, which signs
+// a relayed cancel, and what both sign with. Of the authority's own packages it
 // reaches the signer through cak alone, and never the store. go list runs
 // from the module root.
 func TestOnlyTheServerDependsOnTheClient(t *testing.T) {
@@ -38,7 +38,7 @@ func TestOnlyTheServerDependsOnTheClient(t *testing.T) {
 	server := module + "cmd/server"
 	client := moduleInternal + "authorityclient"
 	signer := client + "/sign"
-	serverSigning := []string{signer + "/txsign", signer + "/internal/cak", signer + "/internal/authz"}
+	serverSigning := []string{signer + "/txsign", signer + "/relaysign", signer + "/internal/cak", signer + "/internal/authz"}
 
 	cmd := exec.CommandContext(t.Context(), "go", "list", "-f", `{{.ImportPath}}|{{join .Deps " "}}`, "./cmd/...", "./internal/api/...")
 	cmd.Dir = moduleRoot(t)
@@ -69,10 +69,10 @@ func TestOnlyTheServerDependsOnTheClient(t *testing.T) {
 		}
 	}
 	// Positive controls: the server does reach the client, through startup,
-	// and signs through txsign, so the allowance above is not dead.
-	require.Contains(t, roots[server], client+"/startup")
-	require.Contains(t, roots[server], signer+"/txsign")
-	assert.NotContains(t, roots[server], signer+"/relaysign", "the server depends on relaysign")
+	// and signs through txsign and relaysign, so the allowance above is not dead.
+	for _, pkg := range []string{client + "/startup", signer + "/txsign", signer + "/relaysign"} {
+		require.Contains(t, roots[server], pkg)
+	}
 
 	// Nor does the server carry the authority's store: it reads credentials
 	// (credfile) and pins TLS (tlspin). It carries the authority's signer, an

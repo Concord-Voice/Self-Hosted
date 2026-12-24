@@ -66,12 +66,12 @@ func TestAuthorityClientRunsOnTheCleanupContextAndIsJoined(t *testing.T) {
 
 	// Mutation: start it on context.Background() or with Discard, or without
 	// the enrollment factory.
-	const start = "waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger, bindAuthorityEnroller(authorityEnroller, db))"
+	const start = "waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger, bindAuthorityRoutes(authorityEnroller, authorityRelay, db, redisClient))"
 	require.Equal(t, 1, strings.Count(source, start), "the client starts once, on the cleanup context, with the server's emitter")
 	require.Equal(t, 1, strings.Count(source, "startup.Start("), "and nowhere else")
 	startAt := strings.Index(source, start)
-	// Start binds the enroller, so it runs before the listener serves a route.
-	require.Less(t, startAt, strings.Index(source, "srv.ListenAndServe()"), "the enroller binds before the listener starts")
+	// Start binds the routes, so it runs before the listener serves one.
+	require.Less(t, startAt, strings.Index(source, "srv.ListenAndServe()"), "the routes bind before the listener starts")
 
 	body := func(head string) string {
 		t.Helper()
@@ -95,10 +95,11 @@ func TestAuthorityClientRunsOnTheCleanupContextAndIsJoined(t *testing.T) {
 	require.Contains(t, body("waitBackgroundWorkers := func() {"), "waitAuthorityClient()")
 }
 
-// TestRouterGetsTheDeferredEnroller reads main.go: the router's enroller must
-// be the one Start's factory binds. A router handed nil still answers 404
-// before the bind, so TestDeferredEnrollerAnswers404UntilBound cannot see it.
-func TestRouterGetsTheDeferredEnroller(t *testing.T) {
+// TestRouterGetsTheDeferredRoutes reads main.go: the router's enroller and
+// relay must be the ones Start's factory binds. A router handed nil still
+// answers 404 before the bind, so the tests of the deferred types cannot see
+// it.
+func TestRouterGetsTheDeferredRoutes(t *testing.T) {
 	raw, err := os.ReadFile("main.go")
 	require.NoError(t, err)
 	source := string(raw)
@@ -106,6 +107,8 @@ func TestRouterGetsTheDeferredEnroller(t *testing.T) {
 	// Mutation: pass the router nil, or a second deferred enroller.
 	assert.Len(t, regexp.MustCompile(`\bAuthorityEnroller:\s+authorityEnroller,`).FindAllString(source, -1), 1)
 	assert.Equal(t, 1, strings.Count(source, "authorityEnroller := &deferredAuthorityEnroller{}"))
+	assert.Len(t, regexp.MustCompile(`\bAuthorityRelay:\s+authorityRelay,`).FindAllString(source, -1), 1)
+	assert.Equal(t, 1, strings.Count(source, "authorityRelay := &deferredAuthorityRelay{}"))
 	// Sign-up writes the registration marker only while the client is set.
 	assert.Len(t, regexp.MustCompile(`\bAuthorityConfigured:\s+authorityConfig != nil,`).FindAllString(source, -1), 1)
 }

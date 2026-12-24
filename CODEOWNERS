@@ -31,6 +31,7 @@ services/control-plane/internal/authority/           @Concord-Voice/security
 services/control-plane/internal/authorityclient/     @Concord-Voice/security
 services/control-plane/internal/authoritycontract/   @Concord-Voice/security
 services/control-plane/internal/authoritycredential/ @Concord-Voice/security
+services/control-plane/internal/authorityrelay/      @Concord-Voice/security
 services/control-plane/internal/oauth/               @Concord-Voice/security
 services/control-plane/internal/entitlements/        @Concord-Voice/security
 services/control-plane/internal/middleware/          @Concord-Voice/security

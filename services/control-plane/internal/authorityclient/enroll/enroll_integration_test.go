@@ -255,8 +255,8 @@ func TestEnrollStaleEpochIs401(t *testing.T) {
 
 // Two credential epochs in the form a login family records.
 const (
-	epoch1 = "0123456789abcdef0123456789abcdef"
-	epoch2 = "fedcba9876543210fedcba9876543210"
+	epoch1 = "0123456789abcdef0123456789abcdef" // pragma: allowlist secret
+	epoch2 = "fedcba9876543210fedcba9876543210" // pragma: allowlist secret
 )
 
 // setEpoch moves user's credential epoch as the owner, as a reset does.
@@ -954,8 +954,8 @@ func jsonBody(t *testing.T, v any) []byte {
 	return b
 }
 
-// suffix is a fresh lower-case name suffix.
-func suffix() string { return strings.ReplaceAll(uuid.NewString(), "-", "")[:10] }
+// suffix is a fresh lower-case name suffix, without the 7 that spells "bot" in b07.
+func suffix() string { return strings.NewReplacer("-", "", "7", "g").Replace(uuid.NewString())[:10] }
 
 // userByEmail is the id of the account with email.
 func userByEmail(t *testing.T, db *sql.DB, email string) string {

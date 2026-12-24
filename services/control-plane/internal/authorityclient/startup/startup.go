@@ -5,11 +5,13 @@
 // the server's cleanup context ends. Given an enrollment, it registers its
 // enroll_new receipt with the worker before the worker starts, runs its
 // re-verify sweep after each poll, and clears receipts a renewal overtook. It
-// also runs a pass of the head monitor after each poll.
+// also runs a pass of the head monitor after each poll, and gives the cancel
+// relay what it needs: the monitor, a connection of its own, the outbox write
+// and the log (Running).
 //
 // It imports nothing under authorityclient/sign: the worker only sends bytes
-// already stored, the poll only reads, and the enrollment is passed in, so
-// the server needs no signing code to run them.
+// already stored, the poll only reads, and the enrollment and the relay are
+// built by the caller, so the server needs no signing code to run them.
 package startup
 
 import (
@@ -106,12 +108,18 @@ type Enrollment interface {
 		read ReadFinal, onSignal func(requestID, signal string)) error
 }
 
-// Running is the started client as the enrollment routes use it: the Live
-// the poll writes, the server's logger and a synchronous delivery.
+// Running is the started client as the server's routes use it. The enrollment
+// takes the Live the poll writes, the server's logger and a synchronous
+// delivery. The cancel relay takes the Live and the methods after Deliver.
 type Running struct {
-	live *authorityclient.Live
-	log  *slog.Logger
-	w    *outbox.Worker // set before Start returns
+	live  *authorityclient.Live
+	log   *slog.Logger
+	w     *outbox.Worker // set before Start returns
+	db    *sql.DB
+	hooks *hooks
+	heads *monitor.Monitor
+	post  outbox.Poster
+	fs    []func(context.Context) // what Go was given
 }
 
 // Live is the client's live view of the authority.
@@ -139,6 +147,79 @@ func (r *Running) Deliver(ctx context.Context, accountID, requestID string) (str
 	}
 	return string(o.State), nil
 }
+
+// Cached is the pending or disputed head the monitor holds for accountID, or
+// nil. ask is true when only a live read can tell whether there is one.
+func (r *Running) Cached(accountID string) (head *ac.Result, ask bool) {
+	h, answer := r.heads.Lookup(accountID)
+	if answer == monitor.Member {
+		return &h.Result, false
+	}
+	return nil, answer != monitor.Outside
+}
+
+// Read is the monitor's bounded live read: the account's pending or disputed
+// head as it is now, or nil.
+func (r *Running) Read(ctx context.Context, accountID string) *ac.Result {
+	if h, answer := r.heads.Read(ctx, accountID); answer == monitor.Member {
+		return &h.Result
+	}
+	return nil
+}
+
+// PostCancel sends a signed cancel on the connection that nothing else uses,
+// and returns the answer's status.
+func (r *Running) PostCancel(ctx context.Context, body []byte) (int, error) {
+	status, _, err := r.post.Post(ctx, send.LaneCancel, send.EndpointTransactions, body)
+	return status, err
+}
+
+// RecordCancel stores a signed cancel that was already sent as a pending row.
+// The worker sends it once more, and the authority's answer to that repeat
+// resolves the row. A request already stored is left as it is.
+func (r *Running) RecordCancel(ctx context.Context, body []byte) (err error) {
+	sub, err := ac.DecodeSubmit(body)
+	if err != nil {
+		return err
+	}
+	in, err := ac.DecodeIntent(sub.Intent)
+	if err != nil {
+		return err
+	}
+	key, err := parseKey(in.AccountID, in.RequestID)
+	if err != nil {
+		return err
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("startup: begin the cancel's row: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, fmt.Errorf("startup: roll back the cancel's row: %w", rbErr))
+		}
+	}()
+	err = outbox.InsertTx(ctx, tx, outbox.Row{Key: key, Endpoint: send.EndpointTransactions, Lane: send.LaneMain,
+		Op: in.Op, Body: body, IntentDigest: ac.Digest(sub.Intent)})
+	switch {
+	case errors.Is(err, outbox.ErrExists):
+		return nil
+	case err != nil:
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("startup: commit the cancel's row: %w", err)
+	}
+	return nil
+}
+
+// Failed logs a fault of the relay by class, at most once a minute per class,
+// and never with err's text.
+func (r *Running) Failed(class string, err error) { r.hooks.logFailure(class, err) }
+
+// Go adds f to what Start runs and its wait joins. Only the function that Start
+// is given may call it: Start reads the list once, after that function returns.
+func (r *Running) Go(f func(context.Context)) { r.fs = append(r.fs, f) }
 
 // parseKey is the outbox key of (accountID, requestID).
 func parseKey(accountID, requestID string) (outbox.Key, error) {
@@ -176,9 +257,10 @@ func readFinal(ctx context.Context, tx *sql.Tx, accountID, requestID string) ([]
 // unset) starts nothing, never calls enrollment, and returns a wait that
 // returns at once. Otherwise it builds the Live and the Running, then calls
 // enrollment (when not nil) with the Running and registers its receipt for
-// enroll_new, and only then starts one worker, the poll, the head monitor and,
-// with an enrollment, the sweep on ctx. The wait returns once all have stopped;
-// it may be called more than once. An error means nothing was started.
+// enroll_new, and only then starts one worker, the poll, the head monitor,
+// what enrollment gave to Running.Go and, with an enrollment, the sweep on ctx.
+// The wait returns once all have stopped; it may be called more than once. An
+// error means nothing was started.
 func Start(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events securityevent.Emitter, log *slog.Logger,
 	enrollment func(*Running) (Enrollment, error)) (func(), error) {
 	if cfg == nil {
@@ -206,23 +288,26 @@ func launch(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events
 		return nil, nil, fmt.Errorf("build live view: %w", err)
 	}
 	h := newHooks(events, log, time.Now)
-	running := &Running{live: live, log: log}
+	post := nudgingPoster{p: client, nudge: live.Nudge}
+	running := &Running{live: live, log: log, db: db, hooks: h, post: post,
+		heads: monitor.New(live, client, monitor.Signals{Rollback: h.headRollback, Refused: h.headRefused, Failure: h.monitorFailure})}
 	var e Enrollment
 	if enrollment != nil {
 		if e, err = enrollment(running); err != nil {
 			return nil, nil, fmt.Errorf("build enrollment: %w", err)
 		}
 	}
-	receipts, ticked, sweep := wire(e, h, client.Head)
-	if running.w, err = newWorker(db, nudgingPoster{p: client, nudge: live.Nudge}, h, receipts); err != nil {
+	receipts, ticked, sweep := wire(e, h, func(ctx context.Context, accountID string) (ac.Head, error) {
+		return client.Head(ctx, send.LaneMain, accountID)
+	})
+	if running.w, err = newWorker(db, post, h, receipts); err != nil {
 		return nil, nil, fmt.Errorf("build outbox worker: %w", err)
 	}
 	due, ticks := newTicks()
-	heads := monitor.New(live, client, monitor.Signals{Rollback: h.headRollback, Refused: h.headRefused, Failure: h.monitorFailure})
 	ph := h.pollHooks()
 	ph.Ticked = func() { ticked(); due() }
-	fs := []func(context.Context){running.w.Run, func(ctx context.Context) { live.Poll(ctx, client, ph) },
-		func(ctx context.Context) { onTicks(ctx, ticks, heads.Pass) }}
+	fs := append(running.fs, running.w.Run, func(ctx context.Context) { live.Poll(ctx, client, ph) },
+		func(ctx context.Context) { onTicks(ctx, ticks, running.heads.Pass) })
 	if sweep != nil {
 		fs = append(fs, sweep)
 	}
@@ -305,10 +390,10 @@ func newWorker(db *sql.DB, p outbox.Poster, h *hooks, receipts outbox.Receipts) 
 	return outbox.NewWorker(db, p, h.securityEvent, h.failure, receipts)
 }
 
-// nudgingPoster is the worker's poster: the client, and a nudge to the poll
-// when a send fails its certificate check. After a renew --rotate-tls that is
-// how the client first meets the authority's new key, and the poll then
-// re-pins from the trust file.
+// nudgingPoster is the poster of the worker and the cancel relay: the client,
+// and a nudge to the poll when a send fails its certificate check. After a
+// renew --rotate-tls that is how the client first meets the authority's new
+// key, and the poll then re-pins from the trust file.
 type nudgingPoster struct {
 	p     outbox.Poster
 	nudge func()
@@ -332,8 +417,8 @@ func run(ctx context.Context, fs ...func(context.Context)) (wait func()) {
 	return wg.Wait
 }
 
-// hooks are the callbacks of the worker, the poll, the sweeps and the head
-// monitor. They may be called at once.
+// hooks are the callbacks of the worker, the poll, the sweeps, the head monitor
+// and the cancel relay. They may be called at once.
 type hooks struct {
 	events securityevent.Emitter
 	log    *slog.Logger
@@ -432,12 +517,9 @@ func (h *hooks) emitWithRef(sev securityevent.Severity, outcome securityevent.Ou
 }
 
 // failure logs a failed claim, record, send, sweep batch read or authority read
-// by class, at most once per window per class. A line carries the failures it
-// suppressed since the last one and when that count began, and then either the
-// retry class (a send), the SQLSTATE, the status and code (an authority read),
-// or the kind of failure; never the error text.
+// by its class.
 func (h *hooks) failure(op string, err error) {
-	class := classUnknownOp
+	var class string
 	switch op {
 	case outbox.OpClaim:
 		class = classClaim
@@ -451,14 +533,24 @@ func (h *hooks) failure(op string, err error) {
 		class = classCover
 	case monitor.ClassRead:
 		class = monitor.ClassRead
+	default: // a programming error; the worker's ops are fixed constants
+		h.logFailure(classUnknownOp, err, "op", op)
+		return
 	}
+	h.logFailure(class, err)
+}
+
+// logFailure logs a failure by class, at most once per window per class. A line
+// carries the failures it suppressed since the last one and when that count
+// began, then more, and then either the retry class (a send), the SQLSTATE, the
+// status and code (an authority answer), or the kind of failure; never the
+// error text.
+func (h *hooks) logFailure(class string, err error, more ...any) {
 	args, ok := h.window(class)
 	if !ok {
 		return
 	}
-	if class == classUnknownOp {
-		args = append(args, "op", op) // a programming error; the worker's ops are fixed constants
-	}
+	args = append(args, more...)
 	var retry *outbox.RetryError
 	var pqErr *pq.Error
 	var answered *send.StatusError

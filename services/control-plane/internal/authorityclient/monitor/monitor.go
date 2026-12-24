@@ -14,6 +14,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,6 +39,14 @@ const (
 	passTimeout = 60 * time.Second
 	staleMs     = 30 * 60 * 1000  // the age of a status that is read again
 	listFresh   = 2 * time.Minute // how long a complete list says who is outside
+)
+
+// The bounds of Read (cancel relay spec § 5).
+const (
+	liveTimeout = 10 * time.Second
+	liveReuse   = time.Second // how long one account's result is given again
+	liveRate    = 5           // reads a second, all accounts together
+	liveBurst   = 5
 )
 
 // Answer is what Lookup knows about an account.
@@ -67,7 +76,7 @@ func (h Head) pending(nowMs uint64) bool {
 	return h.Status.State == ac.StateDisputed || nowMs < h.Status.ActivationNotBeforeMs
 }
 
-// The classes Pass gives Signals.Failure.
+// The classes given to Signals.Failure.
 const (
 	ClassRead       = "authority_monitor_read"       // a failed read
 	ClassRetry      = "authority_monitor_retry"      // a Cause: the contract's reason
@@ -80,8 +89,9 @@ type Cause string
 
 func (c Cause) Error() string { return "authority monitor: " + string(c) }
 
-// Signals are what Pass reports, from its own goroutine. Every field is
-// required, and none is given an account id.
+// Signals are what Pass and Read report. Read has many callers, so the fields
+// may be called at once. Every field is required, and none is given an account
+// id.
 type Signals struct {
 	// Rollback is an authority that no longer holds a verified head, with the
 	// request id of that head's result.
@@ -107,6 +117,13 @@ type snapshot struct {
 	listed time.Time // when the last complete list was asked for
 }
 
+// liveRead is one read that Read made.
+type liveRead struct {
+	done chan struct{} // closed once head is set
+	head Head          // zero when the read failed
+	at   time.Time     // when it ended, under Monitor.mu; zero while it runs
+}
+
 // Monitor is the verified set. Pass is its only writer.
 type Monitor struct {
 	live *authorityclient.Live
@@ -119,12 +136,18 @@ type Monitor struct {
 	set    map[string]member
 	listed time.Time
 	tries  uint64
+
+	// Read's own state, under mu.
+	mu     sync.Mutex
+	reads  map[string]*liveRead
+	tokens float64
+	filled time.Time // when tokens was last counted
 }
 
 // New builds a Monitor that reads the authority through c and verifies with
 // live. Until its first Pass every account is Unknown.
 func New(live *authorityclient.Live, c *send.Client, s Signals) *Monitor {
-	m := &Monitor{live: live, c: c, s: s, now: time.Now, set: map[string]member{}}
+	m := &Monitor{live: live, c: c, s: s, now: time.Now, set: map[string]member{}, reads: map[string]*liveRead{}}
 	m.publish()
 	return m
 }
@@ -145,6 +168,72 @@ func (m *Monitor) Lookup(accountID string) (Head, Answer) {
 		return Head{}, Unknown
 	}
 	return Head{}, Outside
+}
+
+// Read reads accountID's head now and verifies it. The answer is Member, Outside
+// (verified, neither pending nor disputed) or Unknown (no budget, a failed read,
+// or a head that did not verify). It never changes the set. One read an account
+// runs at a time, under its first caller's ctx: later callers wait for it, and
+// callers in the second after it are given the same result.
+func (m *Monitor) Read(ctx context.Context, accountID string) (Head, Answer) {
+	ctx, cancel := context.WithTimeout(ctx, liveTimeout)
+	defer cancel()
+	r, own := m.join(accountID)
+	switch {
+	case r == nil:
+		return Head{}, Unknown
+	case own:
+		m.run(ctx, accountID, r)
+	}
+	select {
+	case <-r.done:
+	case <-ctx.Done():
+		return Head{}, Unknown
+	}
+	switch r.head.Status.State {
+	case ac.StatePending, ac.StateDisputed:
+		if r.head.pending(ms(m.now())) {
+			return r.head, Member
+		}
+		return Head{}, Unknown // its activation time has just passed
+	case "": // the read failed
+		return Head{}, Unknown
+	}
+	return Head{}, Outside
+}
+
+// join returns accountID's read, and whether the caller must run it. Without
+// one, and with no token left to start it, it returns nil.
+func (m *Monitor) join(accountID string) (r *liveRead, own bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	maps.DeleteFunc(m.reads, func(_ string, r *liveRead) bool { return !r.at.IsZero() && now.Sub(r.at) >= liveReuse })
+	if r = m.reads[accountID]; r != nil {
+		return r, false
+	}
+	m.tokens = min(liveBurst, m.tokens+liveRate*now.Sub(m.filled).Seconds())
+	m.filled = now
+	if m.tokens < 1 {
+		return nil, false
+	}
+	m.tokens--
+	r = &liveRead{done: make(chan struct{})}
+	m.reads[accountID] = r
+	return r, true
+}
+
+// run makes r's read, on the chain the last Pass published for accountID.
+func (m *Monitor) run(ctx context.Context, accountID string, r *liveRead) {
+	defer func() {
+		m.mu.Lock()
+		r.at = m.now()
+		m.mu.Unlock()
+		close(r.done)
+	}()
+	if m.trusted() {
+		r.head, _, _ = m.read(ctx, send.LaneLiveRead, accountID, m.snap.Load().set[accountID].chain)
+	}
 }
 
 // Pass reads the authority's list and then the heads that are due, the least
@@ -247,7 +336,7 @@ func (m *Monitor) refresh(ctx context.Context, id string) error {
 	m.tries++
 	e.tried = m.tries
 	m.set[id] = e
-	head, chain, err := m.read(ctx, id, e.chain)
+	head, chain, err := m.read(ctx, send.LaneMain, id, e.chain)
 	if chain == nil {
 		return err
 	}
@@ -271,12 +360,13 @@ func (m *Monitor) refresh(ctx context.Context, id string) error {
 	return nil
 }
 
-// read reads accountID's head now and verifies it on from, the chain retained
-// for the account, or from genesis when from is nil. It returns the head and
-// its chain, or a nil chain when the read failed or the head did not verify,
-// which it has then reported. It reads and changes nothing of the set.
-func (m *Monitor) read(ctx context.Context, accountID string, from *ac.ChainHead) (Head, *ac.ChainHead, error) {
-	in, err := m.fetch(ctx, accountID, from)
+// read reads accountID's head now, on ln's lane, and verifies it on from, the
+// chain retained for the account, or from genesis when from is nil. It returns
+// the head and its chain, or a nil chain when the read failed or the head did
+// not verify, which it has then reported. It reads and changes nothing of the
+// set.
+func (m *Monitor) read(ctx context.Context, ln send.Lane, accountID string, from *ac.ChainHead) (Head, *ac.ChainHead, error) {
+	in, err := m.fetch(ctx, ln, accountID, from)
 	switch {
 	case errors.Is(err, ac.ErrMalformed), errors.Is(err, send.ErrResponseTooLarge):
 		m.s.Refused(ac.ReasonMalformed)
@@ -304,8 +394,8 @@ func (m *Monitor) read(ctx context.Context, accountID string, from *ac.ChainHead
 // fetch reads accountID's head and the entries that lead to it from from. The
 // sequence in the status is not verified yet: it only chooses what to read. A
 // head more than maxEntries ahead is given no entries, and so does not verify.
-func (m *Monitor) fetch(ctx context.Context, accountID string, from *ac.ChainHead) (ac.ChainInput, error) {
-	h, err := m.c.Head(ctx, accountID)
+func (m *Monitor) fetch(ctx context.Context, ln send.Lane, accountID string, from *ac.ChainHead) (ac.ChainInput, error) {
+	h, err := m.c.Head(ctx, ln, accountID)
 	if err != nil {
 		return ac.ChainInput{}, err
 	}
@@ -318,7 +408,7 @@ func (m *Monitor) fetch(ctx context.Context, accountID string, from *ac.ChainHea
 	case seq == have+1:
 		in.Bundles = [][]byte{h.LatestBundle}
 	case seq > have && seq-have <= maxEntries:
-		page, err := m.c.History(ctx, send.LaneMain, accountID, have)
+		page, err := m.c.History(ctx, ln, accountID, have)
 		if err != nil {
 			return ac.ChainInput{}, err
 		}

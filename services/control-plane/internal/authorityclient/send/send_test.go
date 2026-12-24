@@ -453,7 +453,7 @@ func TestReadsRefuseANonCanonicalIDBeforeAnyIO(t *testing.T) {
 	c := newClient(t, []string{n.srv.URL}, n)
 	for _, id := range []string{"", "x", strings.ToUpper(headAccount), strings.ReplaceAll(headAccount, "-", ""),
 		"{" + headAccount + "}", "urn:uuid:" + headAccount, headAccount + "/../x", "../signer"} {
-		_, err := c.Head(ctx(t), id)
+		_, err := c.Head(ctx(t), LaneMain, id)
 		require.ErrorIs(t, err, errAccountID, "%q", id)
 		_, err = c.History(ctx(t), LaneMain, id, 0)
 		require.ErrorIs(t, err, errAccountID, "%q", id)
@@ -463,7 +463,7 @@ func TestReadsRefuseANonCanonicalIDBeforeAnyIO(t *testing.T) {
 		}
 	}
 	assert.Zero(t, n.conns.Load(), "no connection was opened")
-	_, err := c.Head(ctx(t), headAccount)
+	_, err := c.Head(ctx(t), LaneMain, headAccount)
 	require.NoError(t, err, "control: the canonical id is read")
 }
 
@@ -486,7 +486,7 @@ func reads() map[string]readCase {
 	}
 	return map[string]readCase{
 		"head": {"/v1/accounts/" + headAccount + "/head", maxHead().Encode(), headCap,
-			func(ctx context.Context, c *Client) (any, error) { return c.Head(ctx, headAccount) }, maxHead()},
+			func(ctx context.Context, c *Client) (any, error) { return c.Head(ctx, LaneMain, headAccount) }, maxHead()},
 		"history": {"/v1/accounts/" + headAccount + "/history?after_seq=7", page.Encode(), historyCap,
 			func(ctx context.Context, c *Client) (any, error) { return c.History(ctx, LaneMain, headAccount, 7) }, page},
 		"pending-heads": {"/v1/pending-heads?after=" + headAccount, list.Encode(), pendingHeadsCap,
@@ -555,6 +555,8 @@ func TestHistoryRefusesAnotherAccountAndAnUnknownLane(t *testing.T) {
 	hits := n.hits.Load()
 	_, err = c.History(ctx(t), Lane(0), other, 0)
 	require.ErrorIs(t, err, errLane)
+	_, err = c.Head(ctx(t), Lane(0), other)
+	require.ErrorIs(t, err, errLane)
 	assert.Equal(t, hits, n.hits.Load())
 }
 
@@ -586,7 +588,7 @@ func TestHeadAnswersThatAreNotAHead(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			first, second := newNode(t, tc.h), newNode(t, answer(http.StatusOK, maxHead().Encode()))
 			c := newClient(t, []string{deadURL(t), first.srv.URL, second.srv.URL}, first, second)
-			h, err := c.Head(ctx(t), headAccount)
+			h, err := c.Head(ctx(t), LaneMain, headAccount)
 			require.Error(t, err)
 			assert.Zero(t, h)
 			assert.NotContains(t, err.Error(), "free text")
@@ -603,68 +605,55 @@ func TestHeadAnswersThatAreNotAHead(t *testing.T) {
 		})
 	}
 	t.Run("no node answers", func(t *testing.T) {
-		_, err := newClient(t, []string{deadURL(t)}).Head(ctx(t), headAccount)
+		_, err := newClient(t, []string{deadURL(t)}).Head(ctx(t), LaneMain, headAccount)
 		require.ErrorIs(t, err, ErrNoAuthority)
 	})
 }
 
-// The registration lane has slots of its own: with every main slot held, a
-// registration still goes through, and a further main call waits for a slot
-// rather than opening a ninth connection.
-func TestTheRegistrationLaneIsNotStarvedByTheMainLane(t *testing.T) {
-	var inFlight atomic.Int64
-	held := make(chan struct{}, mainSlots)
-	release := make(chan struct{})
-	n := newNode(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == string(EndpointTransactions) {
-			inFlight.Add(1)
-			held <- struct{}{}
-			<-release
-		}
-		_, _ = w.Write(okBody)
-	})
-	// Unblock the handlers before the server's own cleanup waits on them,
-	// so a failure below fails the test instead of hanging it.
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
-	t.Cleanup(unblock)
-	c := newClient(t, []string{n.srv.URL}, n)
+// Each lane has slots of its own: with every other lane full, a call still goes
+// through, and a lane that is full holds back its own next call.
+func TestNoLaneTakesAnothersSlots(t *testing.T) {
+	require.Equal(t, map[Lane]int{LaneMain: 8, LaneRegistration: 2, LaneCancel: 1, LaneLiveRead: 1}, laneSlots)
+	for free, slots := range laneSlots {
+		t.Run(strconv.Itoa(int(free)), func(t *testing.T) {
+			g, through := newGate(t, 12), answer(http.StatusOK, okBody)
+			n := newNode(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == string(EndpointTransactions) {
+					g.handler(through)(w, r)
+					return
+				}
+				through(w, r)
+			})
+			c := newClient(t, []string{n.srv.URL}, n)
+			var held []<-chan result
+			fill := func(ln Lane) {
+				for range laneSlots[ln] {
+					held = append(held, postAsync(t, c, ln, EndpointTransactions))
+				}
+				g.wait(t, laneSlots[ln])
+			}
+			for ln := range laneSlots {
+				if ln != free {
+					fill(ln)
+				}
+			}
+			r := await(t, postAsync(t, c, free, EndpointDeviceTransactions))
+			require.NoError(t, r.err)
+			assert.Equal(t, http.StatusOK, r.status)
 
-	var wg sync.WaitGroup
-	errs := make(chan error, mainSlots)
-	for range mainSlots {
-		wg.Go(func() {
-			_, _, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
-			errs <- err
+			fill(free)
+			hits := n.hits.Load()
+			short, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+			_, _, err := c.Post(short, free, EndpointDeviceTransactions, []byte("x"))
+			require.ErrorIs(t, err, context.DeadlineExceeded, "call %d of the lane", slots+1)
+			assert.Equal(t, hits, n.hits.Load())
+
+			g.open()
+			for _, ch := range held {
+				require.NoError(t, await(t, ch).err)
+			}
 		})
-	}
-	for range mainSlots {
-		select {
-		case <-held:
-		case <-time.After(10 * time.Second):
-			t.Fatal("the main lane did not fill")
-		}
-	}
-
-	// Every main slot is held: a registration still completes.
-	reg, cancelReg := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancelReg()
-	status, _, err := c.Post(reg, LaneRegistration, EndpointDeviceTransactions, []byte("r"))
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, status)
-
-	// A ninth main call waits for a slot and never reaches the node.
-	short, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-	defer cancel()
-	_, _, err = c.Post(short, LaneMain, EndpointTransactions, []byte("x"))
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Equal(t, int64(mainSlots), inFlight.Load())
-
-	unblock()
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		require.NoError(t, err)
 	}
 }
 
@@ -722,7 +711,7 @@ func TestTheWalkMovesPastANodeThatNeverAnswers(t *testing.T) {
 	c := newClient(t, []string{hung.srv.URL, leader.srv.URL}, hung, leader)
 	// Long enough for a fresh hybrid TLS 1.3 handshake under -race on a loaded
 	// runner, still well inside ctx(t)'s 10-second deadline.
-	c.main.attempt = 2 * time.Second
+	c.lanes[LaneMain].attempt = 2 * time.Second
 
 	status, body, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
 	require.NoError(t, err, "the hung node must cost one attempt, not the caller's deadline")
@@ -786,7 +775,7 @@ func TestACancelAfterAFullAnswerKeepsTheAnswer(t *testing.T) {
 	c := newClient(t, []string{"https://authority.invalid"})
 	callCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	c.gen.Load().main.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	c.gen.Load().pools[LaneMain].Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		cancel() // the caller gives up after the node has answered
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(okBody)), Request: r}, nil
 	})

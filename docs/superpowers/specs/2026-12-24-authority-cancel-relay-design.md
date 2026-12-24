@@ -1,7 +1,7 @@
 # Account-Authority Client: Cancel Relay — Design
 
 **Date:** 2026-12-24
-**Status:** Proposed. Two pull requests, in the order of § 14.
+**Status:** Accepted. Both pull requests of § 14 are built.
 **Builds on:** [Head Monitor](2026-12-24-authority-monitor-design.md) (part B ships here), [Client Outbox](2026-12-18-authority-client-outbox-design.md), [Signer Poll and CAK Fence](2026-12-21-authority-signer-poll-design.md)
 
 ---
@@ -141,6 +141,7 @@ All bounds are constants. Nothing is persisted but the outbox row.
 | Request body | 8 KiB. The largest valid `relay` is about 4.4 KB | 202, dropped |
 | Requests per source | 60 a minute, in Redis | 429 |
 | Queue and workers | 64 queued, 64 running: about 1 MiB of bodies | 202, dropped |
+| Workers that wait for a live read | 32, half of them | 202, dropped. A cancel of a head in memory needs no read and still has workers |
 | In-flight marks | One per account, at most one per worker | 202, dropped |
 | Signed cancels per account | 30 a minute, in Redis | 202, dropped |
 | Live reads | 5 a second, burst 5, for the whole process; 1 a second per account; 10 s each | No read, dropped |

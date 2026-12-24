@@ -383,6 +383,9 @@ type RouterDependencies struct {
 	// AuthorityEnroller backs POST /users/me/keys/enrollment and its challenge
 	// route. Nil answers both 404 authority_not_configured.
 	AuthorityEnroller users.AuthorityEnroller
+	// AuthorityRelay backs POST /authority/relay. Nil answers 404
+	// authority_not_configured.
+	AuthorityRelay http.Handler
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
 	Store                media.ObjectStore
@@ -798,6 +801,16 @@ func requireMessageDeleteGuardWired(log *logger.Logger, messagesH *messages.Hand
 	if !dmH.HasRedis() {
 		log.Fatal("dm handler has no Redis client: the delete-rate soft-lock would deny every DM delete")
 	}
+}
+
+// authorityRelayHandler serves the cancel relay, or 404 when there is none.
+func authorityRelayHandler(relay http.Handler) gin.HandlerFunc {
+	if relay == nil {
+		return func(c *gin.Context) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Account authority is not configured", "code": "authority_not_configured"})
+		}
+	}
+	return gin.WrapH(relay)
 }
 
 // wireMediaHandler injects the media handler's optional dependencies.
@@ -1793,6 +1806,13 @@ func NewRouter(
 		v1.GET("/server/capabilities",
 			middleware.RateLimitByIP(redis, 30, 1*time.Minute),
 			serverCapabilitiesHandler.GetCapabilities,
+		)
+
+		// Cancel relay (public: the owner may be signed out). Every body gets
+		// the same answer, so no handler or middleware here may look at it.
+		v1.POST("/authority/relay",
+			middleware.RateLimitByIP(redis, 60, 1*time.Minute),
+			authorityRelayHandler(dependencies.AuthorityRelay),
 		)
 
 		// Desktop update assets (public — electron-updater needs this pre-auth)

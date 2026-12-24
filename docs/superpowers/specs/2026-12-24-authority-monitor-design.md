@@ -1,7 +1,7 @@
 # Account-Authority Client: Head Monitor — Design
 
 **Date:** 2026-12-24
-**Status:** Accepted. Parts A and B are built. Of the changes in § 5 of [Cancel Relay](2026-12-24-authority-cancel-relay-design.md), part B already has the `Lane` of `History`; the others land with the relay.
+**Status:** Accepted. Parts A and B are built. The changes in § 5 of [Cancel Relay](2026-12-24-authority-cancel-relay-design.md) are built too.
 **Builds on:** [Enroll New Accounts](2026-12-22-authority-enroll-new-design.md), [Signer Poll and CAK Fence](2026-12-21-authority-signer-poll-design.md), [Client Wiring](2026-12-20-authority-client-wiring-design.md)
 
 ---

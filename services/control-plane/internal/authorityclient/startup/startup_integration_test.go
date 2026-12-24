@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/tlspin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/outbox"
@@ -190,6 +191,63 @@ func TestRunningDeliverMapsPending(t *testing.T) {
 	require.Error(t, err)
 	_, err = (&Running{log: log}).Deliver(t.Context(), key.AccountID.String(), key.RequestID.String())
 	require.Error(t, err, "no worker, no delivery")
+}
+
+// A relayed cancel is stored as a pending row, which the worker resolves with
+// the authority's answer to its repeat. What is stored already stays as it is.
+func TestRecordCancelStoresARowForTheWorker(t *testing.T) {
+	if os.Getenv("DATABASE_URL") == "" {
+		t.Skip("DATABASE_URL must explicitly select an isolated database")
+	}
+	db, _ := testdb.SetupTestDB(t)
+	admin := testdb.AdminDB(t)
+	truncate := func() {
+		_, err := admin.Exec(`TRUNCATE authority_outbox`)
+		require.NoError(t, err)
+	}
+	truncate()
+	t.Cleanup(truncate)
+
+	a := newRealm(t).NewAccount(t)
+	a.Publish(t, a.EnrollNew(t))
+	a.Publish(t, a.ReplaceRoot(t))
+	first := a.CancelByRoot(t)
+	in := first.Parts.Intent
+	refused := ac.Refused{RequestID: in.RequestID, Code: string(ac.RefusalExpired)}.Encode()
+	require.NotNil(t, refused)
+	log, _ := newLog()
+	w, err := newWorker(db, answer{http.StatusOK, refused}, newHooks(securityevent.Discard, log, time.Now), outbox.Receipts{})
+	require.NoError(t, err)
+	running := &Running{db: db, log: log, w: w}
+	stored := func() (body []byte, state, lane, op string) {
+		// Exactly one row: Scan reads the first and the count proves the rest.
+		var n int
+		require.NoError(t, db.QueryRow(`SELECT COUNT(*) OVER (), body, state, lane, op FROM authority_outbox`).Scan(&n, &body, &state, &lane, &op))
+		require.Equal(t, 1, n)
+		return body, state, lane, op
+	}
+
+	require.NoError(t, running.RecordCancel(t.Context(), first.Bytes))
+	body, state, lane, op := stored()
+	assert.Equal(t, first.Bytes, body)
+	assert.Equal(t, []string{"pending", "main", ac.OpCancelPending}, []string{state, lane, op})
+
+	again := a.Build(t, authoritytest.Spec{Op: ac.OpCancelPending, RootSigns: true, RequestID: in.RequestID})
+	require.NotEqual(t, first.Bytes, again.Bytes)
+	require.NoError(t, running.RecordCancel(t.Context(), again.Bytes))
+	body, _, _, _ = stored()
+	assert.Equal(t, first.Bytes, body)
+
+	got, err := running.Deliver(t.Context(), in.AccountID, in.RequestID)
+	require.NoError(t, err)
+	assert.Equal(t, string(outbox.StateRefused), got)
+	require.NoError(t, running.RecordCancel(t.Context(), first.Bytes), "a resolved row too")
+
+	require.Error(t, running.RecordCancel(t.Context(), []byte("not a submit")))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Error(t, running.RecordCancel(ctx, a.CancelByRoot(t).Bytes))
+	stored()
 }
 
 // storeRow inserts one pending row and returns its key.

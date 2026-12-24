@@ -216,8 +216,10 @@ func TestStoredNamesRoundTrip(t *testing.T) {
 	}
 	_, ok := endpointName("/v1/signer")
 	assert.False(t, ok)
-	_, ok = laneName(0)
-	assert.False(t, ok)
+	for _, ln := range []send.Lane{0, send.LaneCancel, send.LaneLiveRead} {
+		_, ok = laneName(ln)
+		assert.False(t, ok, "lane %d", ln)
+	}
 	_, err := parseEndpoint("signer")
 	assert.Error(t, err)
 	_, err = parseLane("bulk")
@@ -300,6 +302,8 @@ func TestInsertTxRefusesAnInvalidRowBeforeTheDatabase(t *testing.T) {
 		"no request id":     func(r *Row) { r.RequestID = uuid.Nil },
 		"unknown endpoint":  func(r *Row) { r.Endpoint = "/v1/signer" },
 		"unknown lane":      func(r *Row) { r.Lane = 0 },
+		"cancel lane":       func(r *Row) { r.Lane = send.LaneCancel },
+		"live read lane":    func(r *Row) { r.Lane = send.LaneLiveRead },
 		"empty body":        func(r *Row) { r.Body = nil },
 		"body over the cap": func(r *Row) { r.Body = make([]byte, send.RequestCap+1) },
 		"device body over the device cap": func(r *Row) {

@@ -336,9 +336,10 @@ func runControlPlane() (runErr error) {
 	retentionWorker := presencehistory.NewRetentionWorker(db, log)
 	var deferredAdminMetricsReader *deferredAdminOpsMetricsReader
 	var adminMetricsRouterReader opsmetrics.Reader
-	// The enrollment routes are built before the authority client starts;
-	// startup.Start binds the enroller below, before the listener starts.
+	// The enrollment and cancel relay routes are built before the authority
+	// client starts; startup.Start binds them below, before the listener starts.
 	authorityEnroller := &deferredAuthorityEnroller{}
+	authorityRelay := &deferredAuthorityRelay{}
 	if cfg.AdminConsoleEnabled && cfg.OpsMetrics.Enabled {
 		deferredAdminMetricsReader = &deferredAdminOpsMetricsReader{}
 		adminMetricsRouterReader = deferredAdminMetricsReader
@@ -400,6 +401,7 @@ func runControlPlane() (runErr error) {
 					EntitlementWatermark: entitlementWatermark,
 					AuthorityConfigured:  authorityConfig != nil,
 					AuthorityEnroller:    authorityEnroller,
+					AuthorityRelay:       authorityRelay,
 					OnVoiceSubscriber: func(sub *voice.NATSSubscriber) {
 						voiceSub = sub
 					},
@@ -434,9 +436,10 @@ func runControlPlane() (runErr error) {
 	natsClient := runtime.natsClient
 	waitVoiceCommandTransport := startVoiceCommandTransportWorker(cleanupCtx, db, cfg.NATSUrl, log)
 	waitVoiceCommandOutbox := startVoiceCommandOutboxWorker(cleanupCtx, db, cfg.NATSUrl, log)
-	// The factory binds the key enroller for the enrollment routes. With the
-	// client unset Start never calls it, and the routes keep answering 404.
-	waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger, bindAuthorityEnroller(authorityEnroller, db))
+	// The factory binds the key enroller and the cancel relay for their routes.
+	// With the client unset Start never calls it, and the routes keep answering
+	// 404.
+	waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger, bindAuthorityRoutes(authorityEnroller, authorityRelay, db, redisClient))
 	if err != nil {
 		cleanupCancel()
 		waitVoiceCommandOutbox()

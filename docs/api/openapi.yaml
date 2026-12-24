@@ -5372,6 +5372,68 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /authority/relay:
+    post:
+      tags:
+      - Platform
+      summary: Cancel a pending root key change without a session
+      description: >-
+        Hand the server a cancel of a pending change of an account's root key. The owner may be
+        signed out, so the route takes no credentials. The gate is the signature of the account's
+        current root inside the body.
+
+
+        The body is the account authority's `relay` message in its canonical encoding, at most
+        8 KiB, and only its `sig_current_root` form is forwarded. The server checks it after it
+        has answered.
+
+
+        A 202 promises nothing. The answer is the same for every body, malformed and oversize ones
+        included, and does not say whether the account exists, has a pending change, or whether
+        the cancel was accepted. Send the same bytes again after 1, 3, 10 and 30 seconds and then
+        every minute, until the authority reports a final status or the cancel expires.
+
+
+        With the account authority client unset, the route answers 404 `authority_not_configured`.
+        A web client origin is refused.
+
+
+        Rate limit: 60 requests per minute (IP-based).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              description: >-
+                `["concord-account-authority", 1, "relay", intent, sig_current_root, "", ""]`. The
+                intent and the signature are encoded as in the authority's own messages.
+              minItems: 7
+              maxItems: 7
+              items: {}
+      responses:
+        '202':
+          description: The request was received. This is not a result.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                    - accepted
+        '404':
+          description: The account authority client is not configured (`code` is `authority_not_configured`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityEnrollmentError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /client/config:
     get:
       tags:
