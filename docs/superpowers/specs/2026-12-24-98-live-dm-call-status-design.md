@@ -28,7 +28,7 @@ The ring ID is the call ID. The voice call lease already enforces this for an ac
 - `created_at`: the position in the timeline
 - `call_event_payload`: the same object that the message list returns, with the two live states and the optional `answered_at`
 
-A terminal event is sent only after its row commits, and before the existing `dm_voice_call_timed_out`, `dm_voice_call_canceled` or `room_empty` event. If the row could not be stored (for example, message storage is full), no terminal `dm_call_event` is sent, and the existing event still ends the live row. `dm_voice_call_canceled` with `canceled_by: someone_accepted` is not an end.
+A terminal event is sent only after its row commits, and only to participants who can see that row, so a repeated event cannot bring back cleared history. The visibility check runs in the background, so the existing `dm_voice_call_timed_out`, `dm_voice_call_canceled` or `room_empty` event can arrive first. If the row could not be stored (for example, message storage is full), no terminal `dm_call_event` is sent, and the existing event still ends the live row. `dm_voice_call_canceled` with `canceled_by: someone_accepted` is not an end.
 
 **`GET /dm/conversations/{id}/voice/participants`** gains `call_event`, for a client that opens the conversation or reconnects in the middle of a call:
 

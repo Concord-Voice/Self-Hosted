@@ -9756,7 +9756,7 @@ func (s *NATSSubscriber) publishDMCallEvent(ctx context.Context, conversationID 
 		return
 	}
 	if !s.hub.PublishDMRespawnContext(ctx, conversationID, row.Respawned) ||
-		!s.hub.BroadcastToDMParticipantsContext(ctx, conversationID, row.Message(conversationID)) {
+		!s.hub.BroadcastToDMMessageViewersContext(ctx, conversationID, row.MessageID, row.Message(conversationID)) {
 		s.log.Warn("DM call event frame dropped at the cleanup deadline",
 			"failure_class", "delivery")
 	}

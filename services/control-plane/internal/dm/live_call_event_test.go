@@ -87,8 +87,7 @@ func TestLiveCallEvent_RingThenAccept(t *testing.T) {
 	assert.Zero(t, stored, "live states are never stored")
 }
 
-// A canceled ring stores its row under the ring ID and publishes it before the
-// older terminal event.
+// A canceled ring stores its row under the ring ID and publishes it.
 func TestLiveCallEvent_CancelPublishesStoredRow(t *testing.T) {
 	ts := setupTS(t)
 	t.Cleanup(dm.ResetPendingDMCallsForTest)
@@ -104,7 +103,6 @@ func TestLiveCallEvent_CancelPublishesStoredRow(t *testing.T) {
 
 	payload := requireCallFrame(t, readVisibilityFrame(t, calleeConn, "dm_call_event"), convID, ringID, caller.ID, "canceled")
 	assert.NotEmpty(t, payload["ended_at"])
-	readVisibilityFrame(t, calleeConn, "dm_voice_call_canceled")
 
 	var storedID string
 	require.NoError(t, ts.DB.QueryRow(`SELECT id FROM dm_messages WHERE conversation_id = $1`, convID).Scan(&storedID))

@@ -6831,6 +6831,31 @@ func (h *Hub) BroadcastToDMMessageAllParticipants(
 	}
 }
 
+// BroadcastToDMMessageViewersContext sends a stored message row to every
+// connected participant who can currently view it, so a repeated event cannot
+// bring back a row from history the participant cleared. It reports false when
+// the frame was not queued before the caller's cancellation.
+func (h *Hub) BroadcastToDMMessageViewersContext(
+	ctx context.Context,
+	conversationID, messageID uuid.UUID,
+	msg OutgoingMessage,
+) bool {
+	source := NewDMMessageVisibilitySource(messageID)
+	select {
+	case h.dmBroadcast <- DMBroadcastMessage{
+		ConversationID:   conversationID,
+		VisibilitySource: &source,
+		VisibilityMode:   dmVisibilityDeliveryAllConnected,
+		Data:             msg,
+	}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-h.done:
+		return false
+	}
+}
+
 // BroadcastToDMParticipants sends to every connected client owned by a current
 // participant, regardless of which DM that client has selected. Live and
 // terminal call events use this path so background conversations update their

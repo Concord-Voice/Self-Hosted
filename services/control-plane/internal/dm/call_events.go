@@ -197,7 +197,8 @@ func (h *Handler) insertCallEvent(ctx context.Context, convID uuid.UUID, payload
 		return nil
 	}
 	h.hub.PublishDMRespawn(convID, row.Respawned)
-	h.hub.BroadcastToDMParticipants(convID, row.Message(convID))
+	// Queued even if the request that ended the call is gone: the row is committed.
+	h.hub.BroadcastToDMMessageViewersContext(context.WithoutCancel(ctx), convID, row.MessageID, row.Message(convID))
 	return nil
 }
 
