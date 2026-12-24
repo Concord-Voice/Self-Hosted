@@ -846,6 +846,7 @@ func wireMediaHandler(
 	watermark := dependencies.MediaDiskWatermark
 	if watermark == nil {
 		watermark = media.NewDiskWatermark(config.IsSelfHostedInstance(cfg.InstanceType), log)
+		watermark.SetStorePath(cfg.StorageDiskPath)
 	}
 	watermark.SetSecurityEvents(dependencies.SecurityEvents)
 	handler.SetDiskWatermark(watermark)
@@ -2135,7 +2136,7 @@ func NewRouter(
 			)
 
 			// Feedback (#158): bug report / feature request submission. This
-			// is the one privileged-PAT write to a PUBLIC GitHub repo, so the
+			// is the one privileged-credential write to a PUBLIC GitHub repo, so the
 			// rate limiters are the SOLE velocity controls — they fail CLOSED
 			// (a Redis blip must not remove the flood cap). Two layers:
 			//   1. RateLimitByUserFailClosed — per-user 10/hour. Fail-closed

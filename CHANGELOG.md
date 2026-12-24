@@ -39,15 +39,23 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Account authority:** the control plane reads the authority's list of accounts whose key change is pending or disputed, and verifies each account's head. A new security event, `authority_head_refused`, reports a head that does not verify. It is raised at most once a minute, and it holds no account id.
 - **Account authority:** `POST /api/v1/authority/relay` accepts a cancel of a pending root key change from a client that may be signed out, and forwards it to the authority when the account's current root signed it. The route has no session and answers every body the same way, so it does not show which accounts have a pending change. Without the account authority client it answers `404`. No key change can be pending yet, so the route forwards nothing in this release.
 - **Updates:** Added gated SaaS Pilot update ticket issuance (`POST /api/v1/updates/pilot/ticket`) and single-use presigned asset delivery (`GET /api/v1/updates/pilot/{filename}`) backed by a dedicated private R2 bucket (fails closed on self-hosted and free accounts).
+- **Feedback:** The server can file feedback issues as a GitHub App instead of with a personal access token. Set `FEEDBACK_APP_CLIENT_ID`, `FEEDBACK_APP_INSTALLATION_ID` and `FEEDBACK_APP_PRIVATE_KEY_B64`, and remove `FEEDBACK_PAT`; setting both, only some of the App values, or App values without `FEEDBACK_REPO`, stops startup. The self-host bundle still uses `FEEDBACK_PAT`.
 
 ### Changed
 
 - **DMs:** A group DM can now hold up to 25 people, the creator included. Before, the limit was 10. An app needs a version that knows the new limit to offer more than 10. API: `GET /api/v1/server/capabilities` now reports `features.maxGroupDMMembers`. `GET /api/v1/users/{id}/public-key` and `GET /api/v1/users/{id}/mutual-servers` now allow 75 requests a minute instead of 30, because an app reads them once per person in a group. A DM's key can now be rotated 25 times in 24 hours instead of 10, because each person who is added needs a new key ([#118](https://github.com/Concord-Voice/Self-Hosted/issues/118)).
+- **Feedback:** The hosted service now deletes a bug report's screenshot 180 days after upload, including screenshots it already holds. The image in the report then stops loading. Self-hosted servers keep theirs.
 - **Recovery:** Setting up a new Recovery Circle, or changing a saved one, is now paused, as Recovery Circle recovery already was. A saved one is kept and still shown, and the API can still delete it. API: `PUT /api/v1/mfa/recovery-circle` answers `503` `recovery_circle_paused` and stores nothing.
 - **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 
+### Removed
+
+- **Authentication:** Removed the unused credential-authority v2 codec and its test vectors. The proposal in ADR-0051 no longer lets an app send its raw password in any case, so the proof that the codec described is not needed.
+
 ### Fixed
 
+- **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.
+- **Storage:** The hosted service's disk space check for files written to MinIO can now read MinIO's own volume instead of the main disk (`STORAGE_DISK_PATH`).
 - **Encryption:** A pending key request in a group DM is now deleted when its requester leaves or is removed, and the pending list no longer offers a request from someone who is not in the DM.
 - **Encryption:** When the last participant who holds a DM's newest key leaves, a remaining participant can now set up the next key. Before, the DM could not get a new key.
 - **Encryption:** The server now checks that an account's public key has exactly the form the apps create.

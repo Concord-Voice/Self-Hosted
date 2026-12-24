@@ -9,4 +9,6 @@ useDefault = true
 [allowlist]
   paths = [
     ".secrets.baseline",
+    # ADR-0051 test vectors: synthetic bytes that cmd/nonmedia-vectors reproduces.
+    "^docs/design/nonmedia-e2ee-v1-vectors\\.json$",
   ]

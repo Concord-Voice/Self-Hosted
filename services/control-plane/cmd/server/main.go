@@ -547,7 +547,7 @@ func runControlPlane() (runErr error) {
 	waitTier1ErasureReclaimer = tier1ErasureReclaimer.Start(cleanupCtx)
 	// The worker checks the shared-disk watermark before legacy-store PUTs.
 	// Pending uploads are staged in PostgreSQL and can expire without object I/O.
-	screenshotWatermark := media.NewDiskWatermark(config.IsSelfHostedInstance(cfg.InstanceType), log)
+	screenshots, screenshotWatermark := newScreenshotWorker(db, cfg, log)
 	screenshotWatermark.SetSecurityEvents(securityEvents)
 	resolveScreenshotStore := func(backend *string) (feedbackscreenshots.ObjectPutter, error) {
 		store, err := storageRegistry.ResolveRow(backend)
@@ -559,7 +559,7 @@ func runControlPlane() (runErr error) {
 		}
 		return store, nil
 	}
-	waitFeedbackScreenshots = feedbackscreenshots.New(db).Start(cleanupCtx, resolveScreenshotStore, screenshotWatermark, log)
+	waitFeedbackScreenshots = screenshots.Start(cleanupCtx, resolveScreenshotStore, screenshotWatermark, log)
 
 	// Tier-2 orphan reclamation (#2759 follow-on). A SIBLING of the sweeper
 	// above, not a duplicate: that one aborts INCOMPLETE multipart uploads,
