@@ -1436,35 +1436,8 @@ func (h *Handler) TOTPVerifySetup(c *gin.Context) {
 		return
 	}
 
-	// Fetch the pending TOTP secret
-	var secretEnc, secretNonce []byte
-	var keyVersion int
-	var enabled bool
-
-	err = h.db.QueryRowContext(ctx,
-		`SELECT totp_secret_enc, totp_secret_nonce, key_version, enabled FROM user_mfa_totp WHERE user_id = $1`,
-		userID,
-	).Scan(&secretEnc, &secretNonce, &keyVersion, &enabled)
-	if errors.Is(err, sql.ErrNoRows) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "No TOTP setup in progress. Call /mfa/totp/setup first."})
-		return
-	}
-	if err != nil {
-		h.log.Error("Failed to read the pending TOTP secret", "user_id", userID, "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyCode})
-		return
-	}
-	if enabled {
-		c.JSON(http.StatusConflict, gin.H{"error": "TOTP is already verified"})
-		return
-	}
-
-	// Decrypt and validate
-	secret, err := h.keyring.Open(secretEnc, secretNonce, keyVersion)
-	if err != nil {
-		h.log.Error("Failed to decrypt TOTP secret",
-			"user_id", userID, "sealed_version", keyVersion, "active_version", h.keyring.ActiveVersion(), "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyCode})
+	secret, secretNonce, ok := h.loadPendingTOTPSecret(ctx, c, userID)
+	if !ok {
 		return
 	}
 
@@ -1478,17 +1451,7 @@ func (h *Handler) TOTPVerifySetup(c *gin.Context) {
 
 	step, matched := MatchCodeStep(string(secret), req.Code)
 	if !matched {
-		// Arm the 15-minute lockout at the threshold, and keep attemptsKey at
-		// >= failedAttemptLimit so a failed lockout SET still refuses retries
-		// for the remainder of the attempt window.
-		if attempt >= failedAttemptLimit {
-			if err := h.redis.Set(ctx, lockoutKey, "1", verifyLockoutDuration).Err(); err != nil {
-				h.log.Error("Failed to arm MFA setup lockout", "user_id", userID, "error", err)
-				c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationUnavailable})
-				return
-			}
-		}
-		c.JSON(http.StatusForbidden, gin.H{"error": "Invalid code"})
+		h.refuseWrongSetupCode(ctx, c, userID, lockoutKey, attempt)
 		return
 	}
 
@@ -1536,6 +1499,55 @@ func (h *Handler) TOTPVerifySetup(c *gin.Context) {
 		"backup_codes": codes,
 		"message":      "TOTP verified. Save your backup codes, then call /mfa/totp/confirm-setup to activate MFA.",
 	})
+}
+
+// loadPendingTOTPSecret fetches and decrypts the user's unverified TOTP secret.
+// On failure or if already verified, it writes the HTTP response and returns false.
+func (h *Handler) loadPendingTOTPSecret(ctx context.Context, c *gin.Context, userID string) ([]byte, []byte, bool) {
+	var secretEnc, secretNonce []byte
+	var keyVersion int
+	var enabled bool
+
+	err := h.db.QueryRowContext(ctx,
+		`SELECT totp_secret_enc, totp_secret_nonce, key_version, enabled FROM user_mfa_totp WHERE user_id = $1`,
+		userID,
+	).Scan(&secretEnc, &secretNonce, &keyVersion, &enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "No TOTP setup in progress. Call /mfa/totp/setup first."})
+		return nil, nil, false
+	}
+	if err != nil {
+		h.log.Error("Failed to read the pending TOTP secret", "user_id", userID, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyCode})
+		return nil, nil, false
+	}
+	if enabled {
+		c.JSON(http.StatusConflict, gin.H{"error": "TOTP is already verified"})
+		return nil, nil, false
+	}
+
+	secret, err := h.keyring.Open(secretEnc, secretNonce, keyVersion)
+	if err != nil {
+		h.log.Error("Failed to decrypt TOTP secret",
+			"user_id", userID, "sealed_version", keyVersion, "active_version", h.keyring.ActiveVersion(), "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyCode})
+		return nil, nil, false
+	}
+	return secret, secretNonce, true
+}
+
+// refuseWrongSetupCode arms the 15-minute setup lockout at the threshold and
+// leaves mfa_setup_attempts:<userID> at >= failedAttemptLimit so a failed
+// lockout SET still blocks retries for the remainder of the attempt window.
+func (h *Handler) refuseWrongSetupCode(ctx context.Context, c *gin.Context, userID, lockoutKey string, attempt int64) {
+	if attempt >= failedAttemptLimit {
+		if err := h.redis.Set(ctx, lockoutKey, "1", verifyLockoutDuration).Err(); err != nil {
+			h.log.Error("Failed to arm MFA setup lockout", "user_id", userID, "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationUnavailable})
+			return
+		}
+	}
+	c.JSON(http.StatusForbidden, gin.H{"error": "Invalid code"})
 }
 
 // enableVerifiedTOTP runs TOTPVerifySetup's guarded UPDATE: it marks the
