@@ -102,12 +102,15 @@ func (committedLoginCompleter) CompleteSSOLink(c *gin.Context, _, _, _, _ string
 }
 
 type recordingLoginCompleter struct {
+	mu     sync.Mutex
 	called bool
 	calls  int
 	method securityevent.AuthMethod
 }
 
 func (c *recordingLoginCompleter) CompleteLogin(_ *gin.Context, _ string, _ bool, _ string, method securityevent.AuthMethod) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.called = true
 	c.calls++
 	c.method = method
@@ -116,6 +119,12 @@ func (c *recordingLoginCompleter) CompleteLogin(_ *gin.Context, _ string, _ bool
 
 func (c *recordingLoginCompleter) CompleteSSOLink(_ *gin.Context, _, _, _, _ string) bool {
 	return false
+}
+
+func (c *recordingLoginCompleter) callCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
 }
 
 func TestCompleteVerifyPurposePreservesSignedPrimaryAuthMethod(t *testing.T) {
@@ -291,6 +300,7 @@ func TestCompleteVerifiedChallengeClaimsOnceBeforeLoginMint(t *testing.T) {
 
 	require.True(t, completer.called)
 	require.Equal(t, 1, completer.calls)
+	require.Equal(t, 1, completer.callCount())
 	used, err := redisClient.Get(context.Background(), "mfa_challenge_used:test-challenge-once").Result()
 	require.NoError(t, err)
 	require.Equal(t, "1", used)

@@ -29,8 +29,10 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-webauthn/webauthn/protocol/webauthncbor"
@@ -42,6 +44,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
@@ -201,6 +204,7 @@ func TestSilentFailureVerify_AttemptChargeFault_FailsClosed(t *testing.T) {
 
 type sfSetupFixture struct {
 	h      *Handler
+	db     *sql.DB
 	clean  *redis.Client
 	userID string
 	secret string
@@ -224,7 +228,7 @@ func sfNewSetupFixture(t *testing.T, hooks ...redis.Hook) sfSetupFixture {
 		VALUES ($1, $2, $3, $4, false, false)
 	`, userID, enc, nonce, keyVersion)
 	require.NoError(t, err)
-	return sfSetupFixture{h: iuHandler(db, hooked, kr), clean: clean, userID: userID, secret: iuTOTPSecret}
+	return sfSetupFixture{h: iuHandler(db, hooked, kr), db: db, clean: clean, userID: userID, secret: iuTOTPSecret}
 }
 
 func sfVerifySetup(t *testing.T, f sfSetupFixture, code string) (int, map[string]interface{}) {
@@ -261,29 +265,69 @@ func TestSilentFailureSetup_LockoutReadFault_DoesNotEvaluateCode(t *testing.T) {
 	assert.Equal(t, 0, sfSetupAttempts(t, f), "a Redis fault on the setup lockout read must not let a code be evaluated")
 }
 
-func TestSilentFailureSetup_AttemptIncrFault_FailsClosed(t *testing.T) {
-	hook, hits := sfFault("incr", "mfa_setup_attempts:")
+// The count, its window and its window ID are one script (stepup.ChargeKey),
+// so one fault on that script covers a lost count and a lost window alike.
+func TestSilentFailureSetup_AttemptChargeFault_FailsClosed(t *testing.T) {
+	hook, hits := sfFault("evalsha|eval", "mfa_setup_attempts:")
 	f := sfNewSetupFixture(t, hook)
-	status, _ := sfVerifySetup(t, f, sfWrongCode(t, f.secret))
+	status, body := sfVerifySetup(t, f, sfWrongCode(t, f.secret))
 	sfRequireFired(t, hits)
-	assert.Equal(t, http.StatusInternalServerError, status, "a wrong setup code whose attempt could not be counted must fail closed")
-}
-
-func TestSilentFailureSetup_AttemptExpireFault_FailsClosed(t *testing.T) {
-	hook, hits := sfFault("expire", "mfa_setup_attempts:")
-	f := sfNewSetupFixture(t, hook)
-	status, _ := sfVerifySetup(t, f, sfWrongCode(t, f.secret))
-	sfRequireFired(t, hits)
-	assert.Equal(t, http.StatusInternalServerError, status, "a setup attempt counter whose window could not be set must fail closed")
+	sfRequireUnavailable(t, status, body, "a wrong setup code whose attempt could not be counted must fail closed, not answer 'invalid code'")
 }
 
 func TestSilentFailureSetup_LockoutSetFault_FailsClosedAtThreshold(t *testing.T) {
 	hook, hits := sfFault("set", "mfa_setup_lockout:")
 	f := sfNewSetupFixture(t, hook)
 	require.NoError(t, f.clean.Set(context.Background(), "mfa_setup_attempts:"+f.userID, 4, 0).Err())
-	status, _ := sfVerifySetup(t, f, sfWrongCode(t, f.secret))
+	status, body := sfVerifySetup(t, f, sfWrongCode(t, f.secret))
 	sfRequireFired(t, hits)
-	assert.Equal(t, http.StatusInternalServerError, status, "the setup attempt that reaches the threshold must fail closed when the lockout cannot be written")
+	sfRequireUnavailable(t, status, body, "the setup attempt that reaches the threshold must fail closed when the lockout cannot be written")
+
+	status2, body2 := sfVerifySetup(t, f, iuTOTPCode(t, f.secret))
+	assert.Equal(t, http.StatusTooManyRequests, status2, "a subsequent valid code must be refused past the threshold: %v", body2)
+	var enabled bool
+	require.NoError(t, f.db.QueryRow(`SELECT enabled FROM user_mfa_totp WHERE user_id = $1`, f.userID).Scan(&enabled))
+	assert.False(t, enabled, "TOTP must remain unverified after a refused setup attempt")
+}
+
+func TestSilentFailureSetup_RefusalRefundFault_ArmsTheLockout(t *testing.T) {
+	refundHits := new(atomic.Int32)
+	f := sfNewSetupFixture(t, sfRefundFaultHook{prefix: "mfa_setup_attempts:", hits: refundHits})
+	require.NoError(t, f.clean.Set(context.Background(), "mfa_setup_attempts:"+f.userID, 5, 0).Err())
+	status, body := sfVerifySetup(t, f, iuTOTPCode(t, f.secret))
+	sfRequireFired(t, refundHits)
+	assert.Equal(t, http.StatusTooManyRequests, status, "%v", body)
+	assert.Equal(t, int64(1), f.clean.Exists(context.Background(), "mfa_setup_lockout:"+f.userID).Val(),
+		"a setup refusal whose refund failed must arm the lockout")
+	var enabled bool
+	require.NoError(t, f.db.QueryRow(`SELECT enabled FROM user_mfa_totp WHERE user_id = $1`, f.userID).Scan(&enabled))
+	assert.False(t, enabled, "a refused setup attempt must not enable TOTP")
+}
+
+func TestSilentFailureSetup_LockoutSetFault_FailsClosedPastThreshold(t *testing.T) {
+	hook, hits := sfFault("set|setnx", "mfa_setup_lockout:")
+	refundHits := new(atomic.Int32)
+	f := sfNewSetupFixture(t, hook, sfRefundFaultHook{prefix: "mfa_setup_attempts:", hits: refundHits})
+	require.NoError(t, f.clean.Set(context.Background(), "mfa_setup_attempts:"+f.userID, 5, 0).Err())
+	status, body := sfVerifySetup(t, f, sfWrongCode(t, f.secret))
+	sfRequireFired(t, refundHits)
+	sfRequireFired(t, hits)
+	sfRequireUnavailable(t, status, body, "a setup attempt refused past the limit must fail closed when neither its refund nor the lockout can be written")
+}
+
+func TestSilentFailureSetup_LockoutSetFault_PastThresholdRefundsInstead(t *testing.T) {
+	hook, hits := sfFault("set|setnx", "mfa_setup_lockout:")
+	f := sfNewSetupFixture(t, hook)
+	require.NoError(t, f.clean.Set(context.Background(), "mfa_setup_attempts:"+f.userID, 5, 0).Err())
+	status, body := sfVerifySetup(t, f, iuTOTPCode(t, f.secret))
+	assert.Equal(t, http.StatusTooManyRequests, status, "%v", body)
+	assert.Zero(t, hits.Load(), "a refunded setup refusal does not write the lockout")
+	got, err := f.clean.Get(context.Background(), "mfa_setup_attempts:"+f.userID).Int()
+	require.NoError(t, err)
+	assert.Equal(t, 5, got, "the refusal's own charge came back")
+	var enabled bool
+	require.NoError(t, f.db.QueryRow(`SELECT enabled FROM user_mfa_totp WHERE user_id = $1`, f.userID).Scan(&enabled))
+	assert.False(t, enabled, "a refused setup attempt must not enable TOTP")
 }
 
 // ── SQL fault injection ─────────────────────────────────────────────────────
@@ -950,4 +994,118 @@ func TestSilentFailureSocialRecoveryResponse_RowCountFault_IsNotReportedAsDuplic
 	_, msg, status := h.executeSocialRecoveryResponse(context.Background(), requestID, contact, []byte("share"), 2)
 	sfRequireFired(t, hits)
 	assert.Equal(t, http.StatusInternalServerError, status, "an insert whose row count is unknown must not be answered as 'already responded': %s", msg)
+}
+
+// ── Concurrent real-DB single-use challenge verification ────────────────────
+
+func TestSilentFailureVerify_BackupCodesConcurrent_ClaimsChallengeOnce(t *testing.T) {
+	const n = 2
+	db := iuNewTestDB(t)
+	kr := iuKeyring(t)
+	clean := iuNewTestRedis(t)
+	hooked := redis.NewClient(&redis.Options{Addr: clean.Options().Addr})
+	t.Cleanup(func() { _ = hooked.Close() })
+	hooked.AddHook(newSetNXBarrierHook("mfa_challenge_used:", n, 5*time.Second))
+
+	userID := iuCreateUser(t, db, iuPassword)
+	iuEnrollTOTP(t, db, kr, userID)
+	codes, hashes, err := GenerateBackupCodes(context.Background())
+	require.NoError(t, err)
+	_, err = db.Exec(`
+		UPDATE user_mfa_totp SET backup_codes_hash = $1, backup_codes_used = $2 WHERE user_id = $3
+	`, pq.Array(hashes), pq.Array(make([]bool, len(hashes))), userID)
+	require.NoError(t, err)
+
+	h := iuHandler(db, hooked, kr)
+	completer := &concurrentLoginCompleter{}
+	h.SetLoginCompleter(completer)
+	token, jti, err := h.GenerateLoginChallenge(context.Background(), userID, false, "", securityevent.AuthPassword)
+	require.NoError(t, err)
+
+	statuses := make([]int, n)
+	bodies := make([]string, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			body := fmt.Sprintf(`{"mfa_challenge_token":%q,"method":"backup_code","code":%q}`, token, codes[idx])
+			c, w := iuGinContext(http.MethodPost, "/api/v1/auth/mfa/verify", body, "", "")
+			h.Verify(c)
+			statuses[idx] = w.Code
+			bodies[idx] = w.Body.String()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	require.Equal(t, int32(1), completer.calls.Load())
+	counts := map[int]int{}
+	for i, status := range statuses {
+		counts[status]++
+		if status == http.StatusUnauthorized {
+			assert.Contains(t, bodies[i], errMsgMFAChallengeAlreadyUsed)
+		}
+	}
+	require.Equal(t, map[int]int{http.StatusOK: 1, http.StatusUnauthorized: 1}, counts)
+
+	exists, err := clean.Exists(context.Background(), "mfa_challenge_used:"+jti).Result()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), exists)
+}
+
+func TestSilentFailureLoginWebAuthn_ConcurrentAssertions_ClaimsChallengeOnce(t *testing.T) {
+	const n = failedAttemptLimit
+	db := iuNewTestDB(t)
+	clean := iuNewTestRedis(t)
+	userID := iuCreateUser(t, db, iuPassword)
+	authenticator := sfNewAuthenticator(t, db, userID)
+	h := sfWebAuthnHandler(t, db, clean, iuKeyring(t))
+	completer := &concurrentLoginCompleter{}
+	h.SetLoginCompleter(completer)
+
+	token, jti, err := h.GenerateLoginChallenge(context.Background(), userID, false, "", securityevent.AuthPassword)
+	require.NoError(t, err)
+	_, err = h.BeginWebAuthnLogin(context.Background(), userID, jti)
+	require.NoError(t, err)
+	raw, err := clean.Get(context.Background(), "mfa_webauthn_session:"+jti).Bytes()
+	require.NoError(t, err)
+	var session webauthn.SessionData
+	require.NoError(t, json.Unmarshal(raw, &session))
+
+	assertions := make([]string, n)
+	for i := range n {
+		assertions[i] = authenticator.assertion(t, session.Challenge)
+	}
+
+	statuses := make([]int, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			body := fmt.Sprintf(`{"mfa_challenge_token":%q,"method":"webauthn","assertion":%s}`, token, assertions[idx])
+			c, w := iuGinContext(http.MethodPost, "/api/v1/auth/mfa/verify", body, "", "")
+			h.Verify(c)
+			statuses[idx] = w.Code
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	require.Equal(t, int32(1), completer.calls.Load())
+	okCount := 0
+	for _, status := range statuses {
+		if status == http.StatusOK {
+			okCount++
+			continue
+		}
+		require.Contains(t, []int{http.StatusBadRequest, http.StatusUnauthorized}, status,
+			"unexpected status %d in concurrent WebAuthn login (must be 200, 400, or 401)", status)
+	}
+	require.Equal(t, 1, okCount)
 }

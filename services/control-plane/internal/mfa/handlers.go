@@ -41,6 +41,9 @@ const (
 	verifyAttemptsPrefix         = "mfa_verify_attempts:"
 	redisKeyMFAVerifyAttempts    = verifyAttemptsPrefix + "%s"
 	redisKeyMFAVerifyLockout     = "mfa_verify_lockout:%s"
+	setupAttemptsPrefix          = "mfa_setup_attempts:"
+	redisKeyMFASetupAttempts     = setupAttemptsPrefix + "%s"
+	redisKeyMFASetupLockout      = "mfa_setup_lockout:%s"
 	redisKeyEmailSmsEnabled      = "mfa_emailsms_enabled:%s:%s"
 	redisKeyEmailSmsEnabledEmail = "mfa_emailsms_enabled:%s:email"
 	redisKeyEmailSmsSetup        = "mfa_emailsms_setup:%s:%s"
@@ -58,9 +61,9 @@ const (
 	// login verification and TOTP setup verification alike.
 	failedAttemptLimit = 5
 	// verifyAttemptWindow is how long an attempt count lives: fixed from the
-	// first attempt at login (reserveVerifyAttempt), renewed by each wrong code
-	// at TOTP setup (recordCodeFailure). verifyLockoutDuration is how long the
-	// lockout lasts.
+	// first attempt at both login verification (reserveVerifyAttempt) and TOTP
+	// setup verification (reserveSetupAttempt). verifyLockoutDuration is how
+	// long the lockout lasts.
 	verifyAttemptWindow   = 5 * time.Minute
 	verifyLockoutDuration = 15 * time.Minute
 	// emailCodeTTL is how long a login email code, and the one-send-per-challenge
@@ -1311,7 +1314,7 @@ func (h *Handler) TOTPVerifySetup(c *gin.Context) {
 
 	// Rate limit: check for MFA setup lockout. An unreadable lockout fails
 	// closed — reading it as "not locked" lets codes be guessed during an outage.
-	lockoutKey := fmt.Sprintf("mfa_setup_lockout:%s", userID)
+	lockoutKey := fmt.Sprintf(redisKeyMFASetupLockout, userID)
 	locked, err := h.redis.Exists(ctx, lockoutKey).Result()
 	if err != nil {
 		h.log.Error("Failed to read the MFA setup lockout", "user_id", userID, "error", err)
@@ -1355,15 +1358,25 @@ func (h *Handler) TOTPVerifySetup(c *gin.Context) {
 		return
 	}
 
+	// Reserve the attempt BEFORE judging the code so concurrent requests are
+	// bounded to failedAttemptLimit and an outage fails closed without judging.
+	attemptsKey := fmt.Sprintf(redisKeyMFASetupAttempts, userID)
+	attempt, charged, ok := h.reserveSetupAttempt(ctx, c, userID, attemptsKey, lockoutKey)
+	if !ok {
+		return
+	}
+
 	step, matched := MatchCodeStep(string(secret), req.Code)
 	if !matched {
-		// Track failed attempts. An attempt that could not be counted fails
-		// closed rather than answering "invalid code" uncounted.
-		attemptsKey := fmt.Sprintf("mfa_setup_attempts:%s", userID)
-		if err := h.recordCodeFailure(ctx, userID, attemptsKey, lockoutKey); err != nil {
-			h.log.Error("Failed to record MFA setup attempt", "error", err, "user_id", userID)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationUnavailable})
-			return
+		// Arm the 15-minute lockout at the threshold, and keep attemptsKey at
+		// >= failedAttemptLimit so a failed lockout SET still refuses retries
+		// for the remainder of the attempt window.
+		if attempt >= failedAttemptLimit {
+			if err := h.redis.Set(ctx, lockoutKey, "1", verifyLockoutDuration).Err(); err != nil {
+				h.log.Error("Failed to arm MFA setup lockout", "user_id", userID, "error", err)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationUnavailable})
+				return
+			}
 		}
 		c.JSON(http.StatusForbidden, gin.H{"error": "Invalid code"})
 		return
@@ -1372,6 +1385,9 @@ func (h *Handler) TOTPVerifySetup(c *gin.Context) {
 	// Code valid — generate backup codes
 	codes, hashes, err := GenerateBackupCodes(ctx)
 	if err != nil {
+		if rErr := stepup.RefundIfBusy(ctx, err, charged); rErr != nil {
+			h.log.Warn("Could not refund a busy MFA setup attempt", "user_id", userID, "error", rErr)
+		}
 		h.log.Error(errMsgFailedBackupCodes, "user_id", userID, "error", err)
 		writeBackupHashFailure(c, err, errMsgFailedBackupCodes)
 		return
@@ -1392,8 +1408,11 @@ func (h *Handler) TOTPVerifySetup(c *gin.Context) {
 	// The UPDATE autocommitted, so this is after its commit.
 	h.invalidatePermissionState(ctx, userID)
 
-	// Clear attempt tracking
-	h.delBestEffort(ctx, "Failed to clear MFA setup attempt counter", userID, fmt.Sprintf("mfa_setup_attempts:%s", userID))
+	// Post-commit Redis operations below are best-effort: plaintext backup
+	// codes exist only in this 200 response (a retry hits 409), and both fail
+	// in the safe direction (higher attempt counter, or refresh-challenge
+	// exemption withheld in TOTPConfirmSetup).
+	h.delBestEffort(ctx, "Failed to clear MFA setup attempt counter", userID, attemptsKey)
 
 	// confirm-setup takes no code, so it may exempt a session from the pre-MFA
 	// challenge only if that session is the one that proved the code here.
@@ -2378,11 +2397,17 @@ func answeredFactor(requested, matched string) string {
 // refusal's refund fails, SET NX arms the lockout instead (keeping any
 // existing expiry), and if that write fails too the request fails closed with
 // a 500.
-func (h *Handler) reserveVerifyAttempt(ctx context.Context, c *gin.Context, claims *ChallengeClaims, attemptsKey, lockoutKey string) (int64, stepup.Charged, bool) {
+// reserveCodeAttempt atomically charges one attempt against attemptsKey on a
+// fixed verifyAttemptWindow. Past failedAttemptLimit, it refunds the excess
+// charge (or arms lockoutKey via SetNX if the refund fails) and reports
+// exceeded = true so the caller refuses the request without judging a code.
+func (h *Handler) reserveCodeAttempt(ctx context.Context, attemptsKey, lockoutKey string) (int64, stepup.Charged, bool, error) {
+	if h.redis == nil {
+		return 0, stepup.Charged{}, false, errors.New("MFA attempt counter has no Redis client")
+	}
 	attempt, charged, err := stepup.ChargeKey(ctx, h.redis, attemptsKey, verifyAttemptWindow)
 	if err != nil {
-		h.verifyDependencyFailed(c, claims.UserID, fmt.Errorf("count MFA verify attempt: %w", err))
-		return 0, stepup.Charged{}, false
+		return 0, stepup.Charged{}, false, fmt.Errorf("count MFA attempt: %w", err)
 	}
 	if attempt > failedAttemptLimit {
 		// A refused attempt judges nothing, so it gives its own charge back and
@@ -2391,12 +2416,37 @@ func (h *Handler) reserveVerifyAttempt(ctx context.Context, c *gin.Context, clai
 		// A refund that cannot be made would leave the count past the limit,
 		// so that case arms the lockout instead and fails closed without it.
 		if rErr := charged.Refund(ctx); rErr != nil {
-			if err := h.redis.SetNX(ctx, lockoutKey, "1", verifyLockoutDuration).Err(); err != nil {
-				h.verifyDependencyFailed(c, claims.UserID, errors.Join(rErr, fmt.Errorf("lock out MFA verify attempts: %w", err)))
-				return 0, stepup.Charged{}, false
+			if lockErr := h.redis.SetNX(ctx, lockoutKey, "1", verifyLockoutDuration).Err(); lockErr != nil {
+				return 0, stepup.Charged{}, false, errors.Join(rErr, fmt.Errorf("lock out MFA attempts: %w", lockErr))
 			}
 		}
+		return 0, stepup.Charged{}, true, nil
+	}
+	return attempt, charged, false, nil
+}
+
+func (h *Handler) reserveVerifyAttempt(ctx context.Context, c *gin.Context, claims *ChallengeClaims, attemptsKey, lockoutKey string) (int64, stepup.Charged, bool) {
+	attempt, charged, exceeded, err := h.reserveCodeAttempt(ctx, attemptsKey, lockoutKey)
+	if err != nil {
+		h.verifyDependencyFailed(c, claims.UserID, err)
+		return 0, stepup.Charged{}, false
+	}
+	if exceeded {
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeLocked, RouteTemplate: securityevent.RouteAuthMFAVerify})
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": errMsgTooManyAttempts})
+		return 0, stepup.Charged{}, false
+	}
+	return attempt, charged, true
+}
+
+func (h *Handler) reserveSetupAttempt(ctx context.Context, c *gin.Context, userID, attemptsKey, lockoutKey string) (int64, stepup.Charged, bool) {
+	attempt, charged, exceeded, err := h.reserveCodeAttempt(ctx, attemptsKey, lockoutKey)
+	if err != nil {
+		h.log.Error("Failed to count MFA setup attempt", "user_id", userID, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationUnavailable})
+		return 0, stepup.Charged{}, false
+	}
+	if exceeded {
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": errMsgTooManyAttempts})
 		return 0, stepup.Charged{}, false
 	}
@@ -2457,30 +2507,6 @@ func (h *Handler) delBestEffort(ctx context.Context, msg, userID string, keys ..
 	if err := h.redis.Del(ctx, keys...).Err(); err != nil {
 		h.log.Warn(msg, "user_id", userID)
 	}
-}
-
-// recordCodeFailure counts one wrong code against attemptsKey and arms
-// lockoutKey at the threshold. These writes are what bound code guessing, so
-// every error is returned: a failed INCR leaves the attempt uncounted, a
-// failed EXPIRE leaves a window that never slides, and a failed SET leaves
-// the threshold reached with no lockout in force. The caller fails closed on
-// any of them rather than answering an ordinary wrong code.
-func (h *Handler) recordCodeFailure(ctx context.Context, userID, attemptsKey, lockoutKey string) error {
-	attempts, err := h.redis.Incr(ctx, attemptsKey).Result()
-	if err != nil {
-		return fmt.Errorf("count failed attempt: %w", err)
-	}
-	if err := h.redis.Expire(ctx, attemptsKey, verifyAttemptWindow).Err(); err != nil {
-		return fmt.Errorf("set attempt window: %w", err)
-	}
-	if attempts < failedAttemptLimit {
-		return nil
-	}
-	if err := h.redis.Set(ctx, lockoutKey, "1", verifyLockoutDuration).Err(); err != nil {
-		return fmt.Errorf("arm lockout: %w", err)
-	}
-	h.delBestEffort(ctx, "Failed to reset MFA attempt counter after lockout", userID, attemptsKey)
-	return nil
 }
 
 // storeRegistrationSession stores the registration ceremony's session data

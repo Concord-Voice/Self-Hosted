@@ -63,6 +63,7 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 ### Security
 
+- **MFA:** TOTP setup verification now reserves attempt budget before judging a code and keeps the counter at the threshold if a lockout write fails, blocking subsequent valid-code retries for the attempt window; added barrier-controlled concurrency tests for single-use MFA challenge consumption.
 - **Phone MFA:** Installations with an account policy can now block the use of a code or saved approval after the original permission expires or is withdrawn ([#700](https://github.com/Concord-Voice/Self-Hosted/issues/700)).
 
 ## [0.5.0] - 2026-12-17
