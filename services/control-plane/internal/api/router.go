@@ -2352,6 +2352,7 @@ func NewRouter(
 					mfaHandler.GetRecoveryCircle,
 				)
 				mfaRoutes.PUT(routeRecoveryCircle,
+					middleware.RecoveryCircleSetupPaused,
 					middleware.RateLimitByUser(redis, 3, 1*time.Minute),
 					mfaHandler.UpsertRecoveryCircle,
 				)

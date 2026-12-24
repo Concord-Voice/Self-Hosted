@@ -33,8 +33,9 @@ rewraps the account key under the new password, rotates credentials and revokes
 sessions. Recovery-key and explicitly consented destructive-reset paths retain
 their existing behavior. Recovery Circle recovery is temporarily paused by C10a
 (#3676): the five social-flow routes refuse share release, polling, listing and
-approval after their existing parent gates. Saved configuration remains available
-to its owner for management. The pause does not recall previously delivered shares.
+approval after their existing parent gates. Creating or replacing a circle is
+paused too. The owner can still read and delete a saved one. The pause does not
+recall previously delivered shares.
 
 Trusted-device v2 transcript composition and request completion remain unchanged.
 C10c (#3687) owns future reuse of this transcript for Recovery Circle; the pause

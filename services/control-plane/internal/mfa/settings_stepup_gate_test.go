@@ -864,6 +864,16 @@ type poolStepUpRoute struct {
 	credentialRequired string
 }
 
+// do sends the request through the public router. The recovery circle PUT is
+// paused there, so its handler is reached the way the other paused ones are.
+func (rt poolStepUpRoute) do(t *testing.T, ts *testhelpers.TestServer, body map[string]interface{}, headers http.Header) *httptest.ResponseRecorder {
+	t.Helper()
+	if rt.name == "UpsertRecoveryCircle" {
+		return doDormantCircleRequest(t, ts, rt.method, rt.url, body, headers)
+	}
+	return ts.DoRequest(rt.method, rt.url, body, headers)
+}
+
 var poolStepUpRoutes = []poolStepUpRoute{
 	{"TOTPSetup", "POST", urlTOTPSetup, func() map[string]interface{} { return map[string]interface{}{} },
 		"Enter your password to set up an authenticator app."},
@@ -907,7 +917,7 @@ func TestStepUpSettings_PoolRoutesSpeakTheSeam(t *testing.T) {
 			t.Run("no credentials: route copy + password_required", func(t *testing.T) {
 				ts := setupTS(t)
 				user := ts.CreateTestUser(t, nextStepUpUsername())
-				w := ts.DoRequest(rt.method, rt.url, rt.body(), testhelpers.AuthHeaders(user.AccessToken))
+				w := rt.do(t, ts, rt.body(), testhelpers.AuthHeaders(user.AccessToken))
 				assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 				var body map[string]interface{}
 				testhelpers.ParseJSON(t, w, &body)
@@ -919,7 +929,7 @@ func TestStepUpSettings_PoolRoutesSpeakTheSeam(t *testing.T) {
 				user := ts.CreateTestUser(t, nextStepUpUsername())
 				body := rt.body()
 				body["password"] = testBadPassword // pragma: allowlist secret -- test credential constant
-				w := ts.DoRequest(rt.method, rt.url, body, testhelpers.AuthHeaders(user.AccessToken))
+				w := rt.do(t, ts, body, testhelpers.AuthHeaders(user.AccessToken))
 				assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 				var resp map[string]interface{}
 				testhelpers.ParseJSON(t, w, &resp)
@@ -935,7 +945,7 @@ func TestStepUpSettings_PoolRoutesSpeakTheSeam(t *testing.T) {
 				require.NoError(t, err)
 				body := rt.body()
 				body["password"] = testPassword // pragma: allowlist secret -- test credential constant
-				w := ts.DoRequest(rt.method, rt.url, body, testhelpers.AuthHeaders(user.AccessToken))
+				w := rt.do(t, ts, body, testhelpers.AuthHeaders(user.AccessToken))
 				assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 				var resp map[string]interface{}
 				testhelpers.ParseJSON(t, w, &resp)
@@ -954,7 +964,7 @@ func TestStepUpSettings_PoolRoutesSpeakTheSeam(t *testing.T) {
 				body := rt.body()
 				body["password"] = testPassword // pragma: allowlist secret -- test credential constant
 				body["mfa_code"] = "123456"
-				w := ts.DoRequest(rt.method, rt.url, body, testhelpers.AuthHeaders(user.AccessToken))
+				w := rt.do(t, ts, body, testhelpers.AuthHeaders(user.AccessToken))
 				assert.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
 				var resp map[string]interface{}
 				testhelpers.ParseJSON(t, w, &resp)

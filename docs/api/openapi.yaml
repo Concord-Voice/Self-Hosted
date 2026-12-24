@@ -13578,8 +13578,15 @@ paths:
     put:
       tags:
       - MFA
-      summary: Create or update the recovery circle
-      description: 'Upserts the user''s social recovery circle with client-side-generated
+      summary: Create or update the recovery circle (temporarily paused)
+      description: 'Temporarily paused: after the parent gates, every request returns
+
+        503 `recovery_circle_paused` and stores nothing. The rest of this
+
+        description applies when setup reopens.
+
+
+        Upserts the user''s social recovery circle with client-side-generated
 
         Shamir shares, each encrypted to one contact. Requires password (and an
 
@@ -13684,7 +13691,7 @@ paths:
         '500':
           $ref: '#/components/responses/StepUpVerificationFailed'
         '503':
-          $ref: '#/components/responses/StepUpBudgetUnavailable'
+          $ref: '#/components/responses/RecoveryCircleSetupPaused'
     delete:
       tags:
       - MFA
@@ -24212,6 +24219,22 @@ components:
           example:
             error: Recovery Circle recovery is temporarily paused. Use another recovery method.
             error_code: recovery_circle_paused
+    RecoveryCircleSetupPaused:
+      description: >-
+        Creating or replacing a Recovery Circle is temporarily paused. After the existing parent gates,
+        the pause returns exactly the recovery_circle_paused body, with no Retry-After header and no
+        body parsing, step-up check, stored-data change or route-specific limiter execution. Before the
+        pause, authentication or attestation dependencies may instead return their unchanged
+        unavailable response. No success response is reachable.
+      content:
+        application/json:
+          schema:
+            anyOf:
+            - $ref: '#/components/schemas/RecoveryCirclePausedError'
+            - $ref: '#/components/schemas/Error'
+          example:
+            error: Recovery Circle setup is temporarily paused. A saved Recovery Circle is not changed.
+            error_code: recovery_circle_paused
     RecoveryCirclePausedOrParentUnavailable:
       description: >-
         After the existing parent gates, the terminal pause returns exactly the recovery_circle_paused
@@ -25851,6 +25874,7 @@ components:
           type: string
           enum:
           - Recovery Circle recovery is temporarily paused. Use another recovery method.
+          - Recovery Circle setup is temporarily paused. A saved Recovery Circle is not changed.
         error_code:
           type: string
           enum: [recovery_circle_paused]

@@ -20,6 +20,7 @@ import (
 )
 
 const pauseJSON = `{"error":"Recovery Circle recovery is temporarily paused. Use another recovery method.","error_code":"recovery_circle_paused"}`
+const setupPauseJSON = `{"error":"Recovery Circle setup is temporarily paused. A saved Recovery Circle is not changed.","error_code":"recovery_circle_paused"}`
 const pauseCiphertext = "pause-regression-stored-encrypted-share"
 
 type pauseFixture struct {
@@ -218,7 +219,7 @@ func TestRecoveryCirclePausePreservesParents(t *testing.T) {
 func TestRecoveryCirclePausePreservesManagement(t *testing.T) {
 	f := setupPauseFixture(t)
 	route := "/api/v1/mfa/recovery-circle"
-	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
 		w := f.ts.DoRequest(method, route, nil, nil)
 		require.Equal(t, http.StatusUnauthorized, w.Code, "owner management must retain authentication")
 	}
@@ -230,15 +231,6 @@ func TestRecoveryCirclePausePreservesManagement(t *testing.T) {
 		assertPaused(t, servePauseCall(f, c))
 	}
 	assert.Equal(t, before, snapshotPauseRows(t, f.ts.DB), "pause preserves saved owner configuration before deliberate management")
-	encoded := base64.StdEncoding.EncodeToString([]byte("replacement-encrypted-share"))
-	w = f.ts.DoRequest(http.MethodPut, route, map[string]interface{}{
-		"password": f.owner.Password, "threshold_k": 2, "total_shares_n": 2,
-		"shares": []map[string]interface{}{{"contact_id": f.contact.ID, "share_index": 1, "encrypted_share": encoded}, {"contact_id": f.other.ID, "share_index": 2, "encrypted_share": encoded}},
-	}, testhelpers.AuthHeaders(f.owner.AccessToken))
-	require.Equal(t, http.StatusOK, w.Code, "authorized owner must still save configuration: %s", w.Body.String())
-	var version int
-	require.NoError(t, f.ts.DB.QueryRow(`SELECT share_version FROM recovery_circles WHERE user_id=$1`, f.owner.ID).Scan(&version))
-	assert.Equal(t, 2, version, "owner PUT must really persist the replacement")
 	w = f.ts.DoRequest(http.MethodGet, route, nil, testhelpers.AuthHeaders(f.owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Body.String(), f.contact.ID)
@@ -247,6 +239,46 @@ func TestRecoveryCirclePausePreservesManagement(t *testing.T) {
 	var count int
 	require.NoError(t, f.ts.DB.QueryRow(`SELECT count(*) FROM recovery_circles WHERE user_id=$1`, f.owner.ID).Scan(&count))
 	assert.Zero(t, count, "owner DELETE must really remove the circle")
+}
+
+// The owner can still read and delete a saved circle, but can neither create one
+// nor replace it, and a refused PUT costs no rate limit or step-up budget.
+func TestRecoveryCirclePauseSetup(t *testing.T) {
+	f := setupPauseFixture(t)
+	route := "/api/v1/mfa/recovery-circle"
+	encoded := base64.StdEncoding.EncodeToString([]byte("replacement-encrypted-share"))
+	body := func(password string) map[string]interface{} {
+		return map[string]interface{}{
+			"password": password, "threshold_k": 2, "total_shares_n": 2,
+			"shares": []map[string]interface{}{{"contact_id": f.contact.ID, "share_index": 1, "encrypted_share": encoded}, {"contact_id": f.other.ID, "share_index": 2, "encrypted_share": encoded}},
+		}
+	}
+	w := f.ts.DoRequest(http.MethodPut, route, nil, nil)
+	require.Equal(t, http.StatusUnauthorized, w.Code, "authentication must precede the setup pause")
+
+	newcomer := f.ts.CreateTestUser(t, "pausenewcomer")
+	f.ts.CreateFriendship(t, newcomer.ID, f.contact.ID, "accepted")
+	f.ts.CreateFriendship(t, newcomer.ID, f.other.ID, "accepted")
+	before := snapshotPauseRows(t, f.ts.DB)
+	for _, tc := range []struct {
+		name string
+		user testhelpers.TestUser
+		body interface{}
+	}{
+		{"create", newcomer, body(newcomer.Password)},
+		{"replace", f.owner, body(f.owner.Password)},
+		{"wrong password", f.owner, body("incorrect-test-password")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := 0; i < 4; i++ { // one more than the route's limit of 3 per minute
+				w := f.ts.DoRequest(http.MethodPut, route, tc.body, testhelpers.AuthHeaders(tc.user.AccessToken))
+				require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+				assert.JSONEq(t, setupPauseJSON, w.Body.String())
+				assert.Empty(t, w.Header().Get("Retry-After"), "pause must not promise a reopening time")
+			}
+		})
+	}
+	assert.Equal(t, before, snapshotPauseRows(t, f.ts.DB), "a paused setup must not change stored recovery data")
 }
 
 func TestRecoveryCirclePausePreservesParentsClientVersion(t *testing.T) {

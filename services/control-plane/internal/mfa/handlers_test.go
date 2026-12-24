@@ -688,7 +688,7 @@ func TestUpsertRecoveryCircleSelfReference(t *testing.T) {
 	user := ts.CreateTestUser(t, "recircleself")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -708,7 +708,7 @@ func TestUpsertRecoveryCircleBadThreshold(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "recirclebad")
 
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    1,
 		"total_shares_n": 2,
@@ -723,7 +723,7 @@ func TestUpsertRecoveryCircleShareCountMismatch(t *testing.T) {
 	user := ts.CreateTestUser(t, "recirclemis")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 3,
@@ -741,7 +741,7 @@ func TestUpsertRecoveryCircleNonFriend(t *testing.T) {
 	other := ts.CreateTestUser(t, "recirclenf2")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -768,7 +768,7 @@ func TestUpsertRecoveryCircleWithFriends(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte("share-data-encrypted"))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -1532,7 +1532,7 @@ func TestGetRecoveryCircleAfterSetup(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte("encrypted-share"))
-	ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -1710,7 +1710,7 @@ func TestDeleteRecoveryCircleAfterCreate(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte("share-for-delete"))
-	ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -1743,7 +1743,7 @@ func TestGetMyRecoverySharesAsContact(t *testing.T) {
 	ts.CreateFriendship(t, owner.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte("my-share-data"))
-	ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -2633,7 +2633,7 @@ func TestUpsertRecoveryCircleDuplicateContacts(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -2660,7 +2660,7 @@ func TestUpsertRecoveryCircleDuplicateIndexes(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -2687,7 +2687,7 @@ func TestUpsertRecoveryCircleShareIndexOutOfRange(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -2710,7 +2710,7 @@ func TestUpsertRecoveryCircleTooManyShares(t *testing.T) {
 	user := ts.CreateTestUser(t, "circletoomany")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    3,
 		"total_shares_n": 8,
@@ -2727,7 +2727,7 @@ func TestUpsertRecoveryCircleThresholdExceedsTotal(t *testing.T) {
 	user := ts.CreateTestUser(t, "circlebadthresh")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    5,
 		"total_shares_n": 3,
@@ -3180,7 +3180,7 @@ func TestUpsertRecoveryCircleBadBase64Share(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend1.ID, "accepted")
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -3205,7 +3205,7 @@ func TestDeleteRecoveryCircleWrongPassword(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte("share"))
-	ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -3591,7 +3591,7 @@ func TestUpsertRecoveryCircleUpdate(t *testing.T) {
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
 
 	// Create initial circle with 2 contacts
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -3606,7 +3606,7 @@ func TestUpsertRecoveryCircleUpdate(t *testing.T) {
 	version1 := body1["share_version"].(float64)
 
 	// Update circle with 3 contacts
-	w = ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w = doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 3,
@@ -4716,14 +4716,17 @@ func (*beforeScriptHook) ProcessPipelineHook(next redis.ProcessPipelineHook) red
 	return next
 }
 
-// doDormantCircleRequest keeps handler-specific share and approval assertions
+// doDormantCircleRequest keeps handler-specific setup, share and approval assertions
 // effective behind the public pause, with real authenticated identity/epoch state.
 func doDormantCircleRequest(t *testing.T, ts *testhelpers.TestServer, method, path string, body interface{}, headers http.Header) *httptest.ResponseRecorder {
 	t.Helper()
 	log := logger.NewWithWriter(io.Discard)
-	h := mfa.NewHandler(ts.DB, ts.Redis, log, nil, testhelpers.TestJWTSecret, nil, "test")
+	keyring, err := mfa.ParseKeyring(ts.Config.MFAEncryptionKey, ts.Config.MFAEncryptionKeyVersion, "")
+	require.NoError(t, err)
+	h := mfa.NewHandler(ts.DB, ts.Redis, log, keyring, testhelpers.TestJWTSecret, nil, "test")
 	router := gin.New()
 	router.Use(middleware.AuthRequired(testhelpers.TestJWTSecret, ts.Redis, ts.DB, credepoch.New(ts.DB, ts.Redis, log)))
+	router.PUT(urlRecoveryCircle, h.UpsertRecoveryCircle)
 	router.GET(urlRecoveryCircleShares, h.GetMyRecoveryShares)
 	router.GET(urlSocialRecoveryReqs, h.ListSocialRecoveryRequests)
 	router.POST(urlSocialRecoveryReqs+"/:id/respond", h.RespondToSocialRecovery)
