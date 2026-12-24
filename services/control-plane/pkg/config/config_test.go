@@ -324,6 +324,14 @@ func TestClientVersionValidationRejectsMalformedValuesInEveryEnvironment(t *test
 // public-mirror leak-prevention requirement — the leak-check guard
 // (scripts/check-public-mirror-leaks.sh) regression-locks the source side;
 // this test regression-locks the runtime default.
+func TestLoad_StorageDiskPath(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development") // skip production guards
+	t.Setenv("STORAGE_DISK_PATH", "/srv/object-disk")
+	cfg, err := Load()
+	require.NoError(t, err)
+	assert.Equal(t, "/srv/object-disk", cfg.StorageDiskPath)
+}
+
 func TestLoad_AllowedOriginsDefault_OmitsHostedSpaOrigin(t *testing.T) {
 	t.Setenv("ENVIRONMENT", "development") // skip production guards
 	t.Setenv("ALLOWED_ORIGINS", "")        // force default

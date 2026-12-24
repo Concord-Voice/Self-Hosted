@@ -261,10 +261,16 @@ func TestDiskWatermark_CheckStaging_Thresholds(t *testing.T) {
 func TestDiskWatermark_SeparateStoreDisk(t *testing.T) {
 	full := map[string]uint64{"/": 5, "/store": 60} // available blocks of 100
 	w := newDiskWatermark("/", false, func(path string, stat *syscall.Statfs_t) error {
+		if path == "/missing" {
+			return syscall.ENOENT
+		}
 		return fixedDiskStatFS(100, full[path])(path, stat)
 	}, logger.NewWithWriter(&bytes.Buffer{}))
 	w.SetStorePath("")
 	require.Error(t, w.Check(), "without a store path, MinIO shares the root disk")
+
+	w.SetStorePath("/missing")
+	require.Error(t, w.Check(), "an unreadable store path must not turn the check off")
 
 	w.SetStorePath("/store")
 	require.NoError(t, w.Check(), "a full root disk must not refuse writes to MinIO's own volume")
@@ -302,4 +308,15 @@ func TestDiskWatermark_CheckStaging_DoesNotReportAttachmentRecovery(t *testing.T
 	available = 50
 	require.NoError(t, w.Check())
 	assert.Equal(t, []securityevent.Outcome{securityevent.OutcomeDenied, securityevent.OutcomeRestored}, events.outcomes)
+
+	// Both refuse, then the disk falls to 80 percent: only staging recovers.
+	events.outcomes, available = nil, 8
+	require.Error(t, w.Check())
+	require.Error(t, w.CheckStaging())
+	available = 20
+	require.NoError(t, w.CheckStaging())
+	assert.Equal(t, []securityevent.Outcome{securityevent.OutcomeDenied, securityevent.OutcomeDenied}, events.outcomes)
+	available = 50
+	require.NoError(t, w.Check())
+	assert.Equal(t, securityevent.OutcomeRestored, events.outcomes[len(events.outcomes)-1])
 }

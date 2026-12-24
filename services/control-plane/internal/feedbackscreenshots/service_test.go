@@ -524,7 +524,10 @@ func TestCleanupCannotDeleteImagePinnedAfterExpiryClaim(t *testing.T) {
 	stageForTest(t, svc, userID, id, data)
 	path := publicPathForTest(id)
 	pinForTest(t, svc, userID, []string{path})
-	require.ErrorIs(t, svc.reclaimOne(context.Background(), uuid.MustParse(id)), ErrInvalid)
+	for _, retention := range []time.Duration{0, HostedRetention} {
+		svc.Retention = retention
+		require.ErrorIs(t, svc.reclaimOne(context.Background(), uuid.MustParse(id)), ErrInvalid)
+	}
 	got, _, remote, allowed, err := svc.Read(context.Background(), storageKeyForTest(id))
 	require.NoError(t, err)
 	require.True(t, allowed)

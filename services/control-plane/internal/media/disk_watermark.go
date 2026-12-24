@@ -3,10 +3,10 @@ package media
 // Shared-disk occupancy watermark for MinIO-backed attachment writes
 // (#2759 unit A1).
 //
-// SaaS runs MinIO single-node, single-drive, command `server /data`, on a
-// plain Docker volume that shares its host's NVMe with Postgres (+ its WAL
-// archive), Redis and NATS -- no erasure coding, no separate volume. If
-// MinIO fills that disk, Postgres stops accepting writes: an unbounded,
+// SaaS runs MinIO single-node, single-drive, command `server /data`, with no
+// erasure coding. Where its volume shares the host disk with Postgres (+ its
+// WAL archive), Redis and NATS, and MinIO fills that disk, Postgres stops
+// accepting writes: an unbounded,
 // unquota-ed, user-driven upload path can cause a database outage. This
 // watermark is the acute mitigation. It is independent of, and does not
 // attempt, the real per-tier storage-pool quota
@@ -54,14 +54,12 @@ const (
 	// themselves the way unbounded attachment writes can.
 	diskWatermarkStagingRefusePercent = 90.0
 
-	// diskWatermarkPath is the path statfs targets by default. Control-plane has no
-	// bind mount onto MinIO's own volume, but on the single-node deployment
-	// this gate addresses, MinIO's named Docker volume and the
-	// control-plane container's own writable layer share the same backing
-	// host disk under Docker's default overlay2 storage driver -- statfs
-	// from inside ANY container on that host reports the underlying host
-	// filesystem's block counts (the same thing `docker exec <ctr> df -h /`
-	// shows), so this observes the same occupancy MinIO would fill.
+	// diskWatermarkPath is the root disk, which holds PostgreSQL. It is also
+	// the default for MinIO's disk: without a volume of its own, MinIO's named
+	// Docker volume shares the host disk, whose block counts statfs reports
+	// from inside any container under the default overlay2 storage driver (the
+	// same thing `docker exec <ctr> df -h /` shows). SetStorePath overrides it
+	// for MinIO.
 	diskWatermarkPath = "/"
 )
 
@@ -99,8 +97,8 @@ type DiskWatermark struct {
 	stagingRefusing bool
 }
 
-// NewDiskWatermark builds a watermark check for the shared MinIO disk using
-// the real syscall.Statfs. selfHosted should be
+// NewDiskWatermark builds a watermark check for the root disk (see
+// SetStorePath for MinIO's) using the real syscall.Statfs. selfHosted should be
 // config.IsSelfHostedInstance(cfg.InstanceType) at the call site -- see
 // scoping rule (a): self-hosted / dev / air-gapped deployments only warn,
 // they never refuse.
@@ -117,16 +115,19 @@ func newDiskWatermark(path string, selfHosted bool, statFS diskStatFSFunc, log *
 // default, a MinIO that shares the root disk. Call it before the gate is in use.
 //
 // Check allows writes when it cannot read its disk, so a wrong path would turn
-// the gate off. That is reported here, at startup, as an error.
+// the gate off. An unreadable path is reported and the root disk stays in use.
 func (w *DiskWatermark) SetStorePath(path string) {
 	if path == "" {
 		return
 	}
-	w.storePath = path
-	if _, err := w.occupancyPercent(path); err != nil && w.log != nil {
-		w.log.Error("STORAGE_DISK_PATH is not readable; the disk check for object storage writes is OFF",
-			"path", path, "error", err)
+	if _, err := w.occupancyPercent(path); err != nil {
+		if w.log != nil {
+			w.log.Error("STORAGE_DISK_PATH is not readable; the disk check for object storage writes reads the root disk",
+				"path", path, "error", err)
+		}
+		return
 	}
+	w.storePath = path
 }
 
 // SetSecurityEvents injects bounded Nightwatch telemetry without changing the watermark constructor.
@@ -140,15 +141,18 @@ func (w *DiskWatermark) SetSecurityEvents(events securityevent.Emitter) {
 }
 
 // transitionRefusing changes the refusal state and snapshots the configured
-// emitter. Callers must emit after this method returns so an external emitter
+// emitter. It reports whether the change left neither gate refusing: both emit
+// the same event, so one gate's recovery must not hide the other's refusal.
+// Callers must emit after this method returns so an external emitter
 // cannot run while the watermark lock is held.
 func (w *DiskWatermark) transitionRefusing(state *bool, refusing bool) (securityevent.Emitter, bool) {
 	w.mu.Lock()
 	changed := *state != refusing
 	*state = refusing
+	recovered := changed && !w.refusing && !w.stagingRefusing
 	events := w.events
 	w.mu.Unlock()
-	return events, changed
+	return events, recovered
 }
 
 func (w *DiskWatermark) recoverRefusal(state *bool) {
