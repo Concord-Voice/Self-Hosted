@@ -298,7 +298,7 @@ All database tests run with `-p 1` and use real P-384 points from `authoritytest
 
 ## 11. Residuals
 
-1. **A renewal race can leave a binding `pending` for good** (decision 20). Fail closed: `ReplaceMyKeys` stays refused, and `RecoveryResetAccount` still works.
+1. **A renewal race can leave a binding `pending` for good** (decision 20). Fail closed: `ReplaceMyKeys` stays refused, and `RecoveryResetAccount` still works. Resolved by the superseded sweep of [Head Monitor](2026-12-24-authority-monitor-design.md) (§ 5.1).
 2. **The device result's signature is not checked** (decision 23).
 3. **The authority keeps an erased account's record** until `erase` ships.
 4. **A `blocked` or `superseded` account cannot enroll again.** The authority already holds sequence 1 for it. `rotate_ek` or `recover` clears it.
@@ -333,7 +333,7 @@ From the dispatch table in `.claude/skills/_shared/pr-review-agent-dispatch.md`:
 
 The maintainer took the recommended answer on each (2026-12-22).
 
-20. **A result superseded by a renewal race stays `pending`.** The authority signs under delegation N and the CP reads N+1 before it verifies, so T7 calls the result superseded. The binding stays `pending` with receipt `superseded`, which fails closed. Clearing it needs a head read and `VerifyChain` with a covering status, which belong to the client-side chain verification slice.
+20. **A result superseded by a renewal race stays `pending`.** The authority signs under delegation N and the CP reads N+1 before it verifies, so T7 calls the result superseded. The binding stays `pending` with receipt `superseded`, which fails closed. Clearing it needs a head read and `VerifyChain` with a covering status, which belong to the client-side chain verification slice. [Head Monitor](2026-12-24-authority-monitor-design.md) adds both (its decisions 10-13).
 21. **`blocked` is fenced like `pending` and `active`.** The authority may hold a blocked account as active. The trigger, `RefuseIfBoundTx` and the down guard treat `blocked` as bound, and `SupersedeTx` demotes it to `superseded`. The bound status set, used in § 4, § 5.5 and decision 5, is `pending`, `active`, `blocked`.
 22. **The distribution freshness check gets no `key_status`.** Decision 4 names it among the reads, but it returns no key bytes, only counts and stale user ids, and the status would add a binding read to the distribution transaction. It stays unchanged, and a source test pins that it never filters on or reads the binding (§ 9).
 23. **The device result's signature is checked structurally only.** Full verification needs `VerifyDeviceLedger` and a device status, both deferred. This slice accepts the structural check of decision 15.

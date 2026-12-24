@@ -78,7 +78,18 @@ func (a *Authority) Submit(t testing.TB, body []byte) (status int, resp []byte) 
 	return out.HTTP, out.Body
 }
 
-// Routes is POST /v1/transactions over Submit, for
+// Status is account's signed status as the authority's head read serves it.
+func (a *Authority) Status(t testing.TB, account string) []byte {
+	t.Helper()
+	out := a.Store.Head(context.Background(), account)
+	h, err := ac.DecodeHead(out.Body)
+	if out.HTTP != http.StatusOK || err != nil {
+		t.Fatalf("authorityinproc: the head read answered %d %s: %v", out.HTTP, out.Code, err)
+	}
+	return h.Status
+}
+
+// Routes is POST /v1/transactions over Submit and the store's head read, for
 // authoritytest.NewSignerServer.
 func (a *Authority) Routes() map[string]http.HandlerFunc {
 	return map[string]http.HandlerFunc{
@@ -89,6 +100,11 @@ func (a *Authority) Routes() map[string]http.HandlerFunc {
 				return
 			}
 			out := a.Store.Submit(r.Context(), body)
+			w.WriteHeader(out.HTTP)
+			_, _ = w.Write(out.Body)
+		},
+		"GET /v1/accounts/{id}/head": func(w http.ResponseWriter, r *http.Request) {
+			out := a.Store.Head(r.Context(), r.PathValue("id"))
 			w.WriteHeader(out.HTTP)
 			_, _ = w.Write(out.Body)
 		},

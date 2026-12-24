@@ -332,6 +332,99 @@ func TestVerifyPublishedConcurrentCallers(t *testing.T) {
 	assert.Zero(t, wrong.Load(), "every concurrent verify verified")
 }
 
+// covered is an enrollment the authority signed under N, read once N+1
+// superseded it: its bundle, account and the account's status under N+1.
+func covered(t *testing.T) (a *authorityinproc.Authority, l *Live, b ac.Bundle, account string, status []byte) {
+	t.Helper()
+	a, l = startAuthority(t)
+	n := a.Realm.Current
+	b, account, _ = enroll(t, a)
+	n1 := a.Renew(t)
+	l.apply(goodRead(t, a.Realm, n, n1), nil, false)
+	return a, l, b, account, a.Status(t, account)
+}
+
+// restatus is status, changed by mutate and signed again by the realm's RSK.
+func restatus(t *testing.T, r *authoritytest.Realm, status []byte, mutate func(*ac.Status)) []byte {
+	t.Helper()
+	sg, err := ac.DecodeSigned(status)
+	require.NoError(t, err)
+	st, err := ac.DecodeStatus(sg.Msg)
+	require.NoError(t, err)
+	mutate(&st)
+	return r.SignStatus(t, st)
+}
+
+func TestVerifyCoveredClearsASupersededResult(t *testing.T) {
+	a, l, b, account, status := covered(t)
+	require.Equal(t, VerdictSuperseded, l.VerifyPublished(b, a.Realm.ID, account), "control: no status, no cover")
+	assert.Equal(t, VerdictVerified, l.VerifyCovered(b, a.Realm.ID, account, status))
+
+	// It waits for the mutex that guards the published Trust.
+	l.verifyMu.Lock()
+	got := make(chan Verdict, 1)
+	go func() { got <- l.VerifyCovered(b, a.Realm.ID, account, status) }()
+	select {
+	case <-got:
+		t.Fatal("VerifyCovered ran without verifyMu")
+	case <-time.After(200 * time.Millisecond):
+	}
+	l.verifyMu.Unlock()
+	assert.Equal(t, VerdictVerified, <-got)
+}
+
+// Only the reason ok verifies, only fork is forked, and nothing is refused: a
+// cover can open a stored result, never block it.
+func TestVerifyCoveredVerdicts(t *testing.T) {
+	a, l, b, account, status := covered(t)
+	realm := a.Realm.ID
+	resign := func(mutate func(*ac.Status)) []byte { return restatus(t, a.Realm, status, mutate) }
+	_, other, _ := enroll(t, a)
+	flip := func(p []byte) []byte { c := slices.Clone(p); c[len(c)-1] ^= 0x01; return c }
+	forged, err := ac.DecodeSigned(status)
+	require.NoError(t, err)
+	forged.SigA = flip(forged.SigA)
+	nowMs := uint64(time.Now().UnixMilli())
+
+	for _, tc := range []struct {
+		name   string
+		status []byte
+		want   Verdict
+	}{
+		{"control: signed again unchanged", resign(func(*ac.Status) {}), VerdictVerified},
+		{"sequence 0", restatus(t, a.Realm, a.Status(t, "00000000-0000-4000-8000-000000000001"),
+			func(st *ac.Status) { st.AccountID = account }), VerdictForked},
+		{"another entry at sequence 1", resign(func(st *ac.Status) { st.HeadEntryDigest = flip(st.HeadEntryDigest) }), VerdictForked},
+		{"sequence 2", resign(func(st *ac.Status) { st.Seq = 2 }), VerdictInconclusive},
+		{"held", resign(func(st *ac.Status) { st.Held = 1 }), VerdictInconclusive},
+		{"expired", resign(func(st *ac.Status) { st.AsOfMs, st.ValidUntilMs = nowMs-1_800_000, nowMs-600_000 }), VerdictInconclusive},
+		{"control: older than tau, not expired", resign(func(st *ac.Status) { st.AsOfMs, st.ValidUntilMs = nowMs-1_800_000, nowMs+600_000 }), VerdictVerified},
+		{"from the future", resign(func(st *ac.Status) { st.AsOfMs += 600_000; st.ValidUntilMs += 600_000 }), VerdictInconclusive},
+		{"under the superseded delegation", resign(func(st *ac.Status) { st.DelegationSerial-- }), VerdictInconclusive},
+		{"under a delegation not yet read", resign(func(st *ac.Status) { st.DelegationSerial++ }), VerdictInconclusive},
+		{"a bad signature", forged.Encode(), VerdictInconclusive},
+		{"another account's", a.Status(t, other), VerdictInconclusive},
+		{"another realm's", resign(func(st *ac.Status) { st.RealmID = other }), VerdictInconclusive},
+		{"none", nil, VerdictInconclusive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, l.VerifyCovered(b, realm, account, tc.status))
+		})
+	}
+	t.Run("a tampered result", func(t *testing.T) {
+		bad := b
+		bad.ResultSig = flip(b.ResultSig)
+		assert.Equal(t, VerdictInconclusive, l.VerifyCovered(bad, realm, account, status))
+		assert.Equal(t, VerdictInconclusive, l.VerifyCovered(ac.Bundle{}, realm, account, status), "a bundle that does not encode")
+	})
+	t.Run("no trust", func(t *testing.T) {
+		l.apply(nil, nil, true)
+		assert.Equal(t, VerdictInconclusive, l.VerifyCovered(b, realm, account, status), "an outage")
+		l.apply(&trustRead{halted: true}, nil, false)
+		assert.Equal(t, VerdictInconclusive, l.VerifyCovered(b, realm, account, status), "a halt")
+	})
+}
+
 func TestTrustOnlyChangeReportsNoTransition(t *testing.T) {
 	f := newFixture(t)
 	l, err := NewLive(f.cfgN)

@@ -424,6 +424,102 @@ func TestSignerReadsAnyNodeAndCachesOnlyALeader(t *testing.T) {
 	})
 }
 
+const headAccount = "6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f"
+
+// maxHead is a `head` with every position at its largest.
+func maxHead() ac.Head {
+	return ac.Head{Status: make([]byte, ac.CapSigned), LatestBundle: make([]byte, ac.CapBundle), DeviceStatus: make([]byte, 2<<10)}
+}
+
+func TestHeadCapHoldsTheLargestHead(t *testing.T) {
+	b := maxHead().Encode()
+	require.NotNil(t, b, "the maximal head does not encode")
+	assert.LessOrEqual(t, len(b), headCap)
+	assert.Greater(t, len(b), ResponseCap, "a head needs a cap of its own")
+	for name, over := range map[string]func(*ac.Head){
+		"status":        func(h *ac.Head) { h.Status = append(h.Status, 0) },
+		"latest_bundle": func(h *ac.Head) { h.LatestBundle = append(h.LatestBundle, 0) },
+		"device_status": func(h *ac.Head) { h.DeviceStatus = append(h.DeviceStatus, 0) },
+	} {
+		h := maxHead()
+		over(&h)
+		assert.Nil(t, h.Encode(), "%s: the maximal head above is not the largest", name)
+	}
+}
+
+// Only the leader answers a head read: the walk moves past a standby, and the
+// next call starts at the leader.
+func TestHeadWalksToTheLeader(t *testing.T) {
+	want := maxHead()
+	standby := newNode(t, answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorNotLeader)))
+	var method, path atomic.Value
+	leader := newNode(t, func(w http.ResponseWriter, r *http.Request) {
+		method.Store(r.Method)
+		path.Store(r.URL.Path)
+		_, _ = w.Write(want.Encode())
+	})
+	c := newClient(t, []string{standby.srv.URL, leader.srv.URL}, standby, leader)
+	for range 2 {
+		got, err := c.Head(ctx(t), headAccount)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+	assert.Equal(t, http.MethodGet, method.Load())
+	assert.Equal(t, "/v1/accounts/"+headAccount+"/head", path.Load())
+	assert.Equal(t, [2]int64{1, 2}, [2]int64{standby.hits.Load(), leader.hits.Load()})
+}
+
+func TestHeadRefusesANonCanonicalIDBeforeAnyIO(t *testing.T) {
+	n := newNode(t, answer(http.StatusOK, maxHead().Encode()))
+	c := newClient(t, []string{n.srv.URL}, n)
+	for _, id := range []string{"", "x", strings.ToUpper(headAccount), strings.ReplaceAll(headAccount, "-", ""),
+		"{" + headAccount + "}", "urn:uuid:" + headAccount, headAccount + "/../x", "../signer"} {
+		_, err := c.Head(ctx(t), id)
+		require.ErrorIs(t, err, errAccountID, "%q", id)
+	}
+	assert.Zero(t, n.conns.Load(), "no connection was opened")
+	_, err := c.Head(ctx(t), headAccount)
+	require.NoError(t, err, "control: the canonical id is read")
+}
+
+func TestHeadAnswersThatAreNotAHead(t *testing.T) {
+	for name, tc := range map[string]struct {
+		h    http.HandlerFunc
+		want *StatusError
+		is   error
+	}{
+		"503 not_ready":    {h: answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorNotReady)), want: &StatusError{503, "not_ready"}},
+		"400 malformed":    {h: answer(http.StatusBadRequest, errorEnvelope(t, ac.ErrorMalformed)), want: &StatusError{400, "malformed"}},
+		"404, no envelope": {h: answer(http.StatusNotFound, []byte("free text")), want: &StatusError{404, "unreadable"}},
+		"not a head":       {h: answer(http.StatusOK, okBody), is: ac.ErrMalformed},
+		"at the cap":       {h: answer(http.StatusOK, bytes.Repeat([]byte("a"), headCap)), is: ac.ErrMalformed},
+		"one byte over":    {h: answer(http.StatusOK, bytes.Repeat([]byte("a"), headCap+1)), is: ErrResponseTooLarge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			first, second := newNode(t, tc.h), newNode(t, answer(http.StatusOK, maxHead().Encode()))
+			c := newClient(t, []string{deadURL(t), first.srv.URL, second.srv.URL}, first, second)
+			h, err := c.Head(ctx(t), headAccount)
+			require.Error(t, err)
+			assert.Zero(t, h)
+			assert.NotContains(t, err.Error(), "free text")
+			assert.NotContains(t, err.Error(), headAccount)
+			if tc.want != nil {
+				var got *StatusError
+				require.ErrorAs(t, err, &got)
+				assert.Equal(t, tc.want, got)
+			} else {
+				require.ErrorIs(t, err, tc.is)
+			}
+			assert.Zero(t, second.hits.Load(), "an answer ends the walk")
+			assert.Zero(t, c.leader.Load(), "only a head moves the leader cache")
+		})
+	}
+	t.Run("no node answers", func(t *testing.T) {
+		_, err := newClient(t, []string{deadURL(t)}).Head(ctx(t), headAccount)
+		require.ErrorIs(t, err, ErrNoAuthority)
+	})
+}
+
 // The registration lane has slots of its own: with every main slot held, a
 // registration still goes through, and a further main call waits for a slot
 // rather than opening a ninth connection.

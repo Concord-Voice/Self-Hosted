@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
 )
 
 // sweepBatch is how many bindings one sweep re-verifies (spec § 5.4).
@@ -29,6 +32,19 @@ const sweepDueSQL = `SELECT user_id, request_id FROM account_key_bindings
 const sweepTouchSQL = `UPDATE account_key_bindings SET updated_at = NOW()
 	WHERE user_id = $1 AND request_id = $2 AND status = 'pending' AND receipt = 'unverified'`
 
+// The superseded sweep's batch and touch are literals of their own: a receipt
+// parameter in sweepDueSQL could stop its partial index from being used.
+const (
+	supersededDueSQL = `SELECT user_id, request_id FROM account_key_bindings
+	WHERE status = 'pending' AND receipt = 'superseded'
+	ORDER BY updated_at LIMIT $1`
+	supersededTouchSQL = `UPDATE account_key_bindings SET updated_at = NOW()
+	WHERE user_id = $1 AND request_id = $2 AND status = 'pending' AND receipt = 'superseded'`
+)
+
+// applyFunc is a sweep's step under the users lock, with Apply's signature.
+type applyFunc func(ctx context.Context, tx *sql.Tx, body []byte, state string, outcome []byte) (string, error)
+
 // Sweep re-verifies the oldest pending bindings whose committed answer was
 // inconclusive (spec § 5.4), one transaction each: it bounds the lock waits
 // at 3 s, locks the users row FOR SHARE, reads the stored body and answer
@@ -40,33 +56,95 @@ const sweepTouchSQL = `UPDATE account_key_bindings SET updated_at = NOW()
 func (e *Enroller) Sweep(ctx context.Context,
 	read func(ctx context.Context, tx *sql.Tx, accountID, requestID string) (body []byte, state string, outcome []byte, err error),
 	onSignal func(requestID, signal string)) error {
-	due, err := e.sweepDue(ctx)
+	due, err := e.sweepDue(ctx, sweepDueSQL)
 	if err != nil {
 		return err
 	}
 	for _, d := range due {
-		signal, err := e.sweepOne(ctx, read, d[0], d[1])
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err != nil {
-			e.log.Error("account authority enrollment sweep failed", "request_id", d[1], "class", classSweep)
-			if _, err := e.db.ExecContext(ctx, sweepTouchSQL, d[0], d[1]); err != nil && ctx.Err() == nil {
-				e.log.Error("account authority enrollment sweep could not move a failed row back",
-					"request_id", d[1], "class", classSweepTouch)
-			}
-			continue
-		}
-		if signal != "" {
-			onSignal(d[1], signal)
+		if err := e.sweepRow(ctx, read, e.Apply, onSignal, sweepTouchSQL, d); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// sweepDue reads the batch: the account and request id of each binding due.
-func (e *Enroller) sweepDue(ctx context.Context) (due [][2]string, err error) {
-	rows, err := e.db.QueryContext(ctx, sweepDueSQL, sweepBatch)
+// SweepSuperseded clears the oldest pending bindings whose committed answer a
+// delegation renewal overtook (monitor spec § 5.1). For each it reads the
+// account's signed status through cover, with no transaction open, and then
+// runs applyCovered in Sweep's transaction and lock order. A failed cover
+// moves its binding to the back of the batch. One that failed because no node
+// answered, or with a 503, also ends the run: the other accounts would likely
+// fail too, and if only this one does, the next run starts after it. The
+// caller's cover reports its own failures. Signals, failed rows and the
+// returned error are Sweep's.
+func (e *Enroller) SweepSuperseded(ctx context.Context,
+	cover func(ctx context.Context, accountID string) (status []byte, err error),
+	read func(ctx context.Context, tx *sql.Tx, accountID, requestID string) (body []byte, state string, outcome []byte, err error),
+	onSignal func(requestID, signal string)) error {
+	due, err := e.sweepDue(ctx, supersededDueSQL)
+	if err != nil {
+		return err
+	}
+	for _, d := range due {
+		status, err := cover(ctx, d[0])
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			e.touch(ctx, supersededTouchSQL, d)
+			if authorityDown(err) {
+				return nil
+			}
+			continue
+		}
+		apply := func(ctx context.Context, tx *sql.Tx, body []byte, state string, outcome []byte) (string, error) {
+			return e.applyCovered(ctx, tx, body, state, outcome, status)
+		}
+		if err := e.sweepRow(ctx, read, apply, onSignal, supersededTouchSQL, d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// authorityDown reports a cover's error that is likely the authority's and not
+// one account's: no node answered, or the answer was a 503.
+func authorityDown(err error) bool {
+	var answered *send.StatusError
+	return errors.Is(err, send.ErrNoAuthority) ||
+		(errors.As(err, &answered) && answered.Status == http.StatusServiceUnavailable)
+}
+
+// sweepRow runs one due row d through sweepOne and passes its signal on. A
+// failed row is logged and moved back; only ctx's end is returned.
+func (e *Enroller) sweepRow(ctx context.Context,
+	read func(ctx context.Context, tx *sql.Tx, accountID, requestID string) ([]byte, string, []byte, error),
+	apply applyFunc, onSignal func(requestID, signal string), touchSQL string, d [2]string) error {
+	signal, err := e.sweepOne(ctx, read, apply, d[0], d[1])
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case err != nil:
+		e.log.Error("account authority enrollment sweep failed", "request_id", d[1], "class", classSweep)
+		e.touch(ctx, touchSQL, d)
+	case signal != "":
+		onSignal(d[1], signal)
+	}
+	return nil
+}
+
+// touch moves d to the back of its batch, on the pool.
+func (e *Enroller) touch(ctx context.Context, touchSQL string, d [2]string) {
+	if _, err := e.db.ExecContext(ctx, touchSQL, d[0], d[1]); err != nil && ctx.Err() == nil {
+		e.log.Error("account authority enrollment sweep could not move a failed row back",
+			"request_id", d[1], "class", classSweepTouch)
+	}
+}
+
+// sweepDue reads dueSQL's batch: the account and request id of each binding
+// due.
+func (e *Enroller) sweepDue(ctx context.Context, dueSQL string) (due [][2]string, err error) {
+	rows, err := e.db.QueryContext(ctx, dueSQL, sweepBatch)
 	if err != nil {
 		return nil, fmt.Errorf("enroll: read the sweep's batch: %w", err)
 	}
@@ -88,11 +166,11 @@ func (e *Enroller) sweepDue(ctx context.Context) (due [][2]string, err error) {
 	return due, nil
 }
 
-// sweepOne re-verifies one binding in its own transaction and returns the
-// signal Apply raised, or "".
+// sweepOne runs apply on one binding in its own transaction and returns the
+// signal it raised, or "".
 func (e *Enroller) sweepOne(ctx context.Context,
 	read func(ctx context.Context, tx *sql.Tx, accountID, requestID string) ([]byte, string, []byte, error),
-	account, request string) (signal string, err error) {
+	apply applyFunc, account, request string) (signal string, err error) {
 	tx, err := e.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return "", fmt.Errorf("enroll: begin the sweep: %w", err)
@@ -119,7 +197,7 @@ func (e *Enroller) sweepOne(ctx context.Context,
 	if state == statePending {
 		return "", nil
 	}
-	if signal, err = e.Apply(ctx, tx, body, state, outcome); err != nil {
+	if signal, err = apply(ctx, tx, body, state, outcome); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {

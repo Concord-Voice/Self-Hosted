@@ -71,8 +71,8 @@ type Live struct {
 	suspect atomic.Bool
 	// polled is set by the first Poll; a second one panics.
 	polled atomic.Bool
-	// verifyMu serializes VerifyPublished on the published Trust, which is
-	// not safe for concurrent mutation (spec § 7).
+	// verifyMu serializes VerifyPublished and VerifyCovered on the published
+	// Trust, which is not safe for concurrent mutation (spec § 7).
 	verifyMu sync.Mutex
 }
 
@@ -93,7 +93,7 @@ type snapshot struct {
 	// unreadable is an outage of the trust file: its last trustFailLimit
 	// reads failed.
 	unreadable bool
-	// trust is the newest read's Trust, for VerifyPublished: every read that
+	// trust is the newest read's Trust, for the verify methods: every read that
 	// is not halted publishes its own, a signing refusal included; a halt or an
 	// outage publishes nil, and a failed or rolled-back read changes nothing.
 	// It is never part of an issued Config.

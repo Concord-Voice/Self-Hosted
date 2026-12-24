@@ -1252,6 +1252,7 @@ credential-epoch fence and issuance binding require. Every read inside it runs o
 | Submit | users `FOR SHARE` (`GuardFamilyTx`, then `TxSign`'s `GuardTx` on the held row) → outbox advisory key and row (`ClaimForWriteTx`) → binding `FOR UPDATE` → public_keys `FOR SHARE` → outbox INSERT |
 | Receipt | users `FOR SHARE` (`Prepare`) → outbox row (`RecordOutcomeTx` UPDATE) → binding `FOR UPDATE` → public_keys `FOR SHARE` |
 | Sweep | users `FOR SHARE` → outbox read, no lock (`ReadFinalTx`) → binding `FOR UPDATE` → public_keys `FOR SHARE` |
+| Superseded sweep | the authority's head read, before the transaction → then the sweep's order |
 | Sign-up | new users row → user_keys → public_keys INSERT (the trigger finds no binding) → binding INSERT (`MarkRegisteredTx`) |
 | `ReplaceMyKeys` | users `FOR NO KEY UPDATE` → binding `FOR SHARE` (`RefuseIfBoundTx`) → user_keys → public_keys (trigger: binding `FOR SHARE`) |
 | `RecoveryResetAccount` | users `FOR NO KEY UPDATE` → its existing chain → binding `FOR UPDATE` (`SupersedeTx` in `recoveryWritesTx`) → user_keys → public_keys (trigger) |
@@ -1270,6 +1271,11 @@ credential-epoch fence and issuance binding require. Every read inside it runs o
   row. A locking read would take the outbox row after the binding row, against the order.
   An outcome another transaction has not committed is not seen, so the demote is refused,
   which fails closed.
+- **No network call inside the transaction.** `SweepSuperseded` clears a receipt that a
+  delegation renewal overtook. It reads the account's head from the authority before it
+  begins its transaction, so a slow authority never holds a row lock or a pool connection.
+  The status may be stale once the locks are held: it can only activate the binding or
+  leave it `pending`, never block it. The lock order is the sweep's.
 - **The freshness check stays out of it.** The distribution transaction
   (`recipientKeyFresh`, `currentPublicKeyVersionsTx`) locks `public_keys` `FOR SHARE` and
   holds no `users` lock. It must never read the binding. The receipt's `FOR SHARE` on

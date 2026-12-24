@@ -147,15 +147,20 @@ func TestStartRefusesMissingDependencies(t *testing.T) {
 	})
 }
 
+// coverFunc is the read SweepSuperseded is given.
+type coverFunc = func(context.Context, string) ([]byte, error)
+
 // fakeEnrollment is an Enrollment whose Sweep counts its calls, reports each
-// start on started and returns when release receives or ctx ends.
+// start on started and returns when release receives or ctx ends. Its
+// SweepSuperseded runs superseded, if set.
 type fakeEnrollment struct {
 	calls   atomic.Int64
 	started chan int64
 	release chan struct{}
 	// returned is set as Sweep returns, after a short pause, so a wait that
 	// does not join the sweep reads it unset.
-	returned atomic.Bool
+	returned   atomic.Bool
+	superseded func(context.Context, coverFunc) error
 }
 
 func newFakeEnrollment() *fakeEnrollment {
@@ -178,10 +183,23 @@ func (f *fakeEnrollment) Sweep(ctx context.Context, _ ReadFinal, _ func(string, 
 	return nil
 }
 
+func (f *fakeEnrollment) SweepSuperseded(ctx context.Context, cover func(context.Context, string) ([]byte, error),
+	_ ReadFinal, _ func(string, string)) error {
+	if f.superseded == nil {
+		return nil
+	}
+	return f.superseded(ctx, cover)
+}
+
+// noHead is the head read of a test that expects none.
+func noHead(context.Context, string) (ac.Head, error) {
+	return ac.Head{}, errors.New("no head read expected")
+}
+
 func TestStartNilEnrollmentRegistersNoReceipt(t *testing.T) {
 	log, _ := newLog()
 	h := newHooks(securityevent.Discard, log, time.Now)
-	receipts, ticked, sweep := wire(nil, h)
+	receipts, ticked, sweep := wire(nil, h, noHead)
 	assert.Empty(t, receipts.ByOp, "no receipt")
 	assert.Nil(t, receipts.OnSignal)
 	assert.Nil(t, sweep, "no sweep goroutine")
@@ -190,7 +208,7 @@ func TestStartNilEnrollmentRegistersNoReceipt(t *testing.T) {
 
 	// Control: an enrollment is registered for enroll_new alone.
 	e := newFakeEnrollment()
-	receipts, ticked, sweep = wire(e, h)
+	receipts, ticked, sweep = wire(e, h, noHead)
 	assert.Equal(t, map[string]outbox.Receipt{ac.OpEnrollNew: e}, receipts.ByOp)
 	assert.NotNil(t, receipts.OnSignal)
 	assert.NotNil(t, ticked)
@@ -202,7 +220,7 @@ func TestStartNilEnrollmentRegistersNoReceipt(t *testing.T) {
 func TestTickedRunsTheSweep(t *testing.T) {
 	log, _ := newLog()
 	e := newFakeEnrollment()
-	_, ticked, sweep := wire(e, newHooks(securityevent.Discard, log, time.Now))
+	_, ticked, sweep := wire(e, newHooks(securityevent.Discard, log, time.Now), noHead)
 	ctx, cancel := context.WithCancel(t.Context())
 	wait := run(ctx, sweep)
 	t.Cleanup(func() { cancel(); wait() })
@@ -228,6 +246,185 @@ func TestTickedRunsTheSweep(t *testing.T) {
 	cancel()
 	wait()
 	assert.Equal(t, int64(2), e.calls.Load(), "ten ticks ran at most one more sweep")
+}
+
+// sweeps runs wire's sweep loop over e with the clock and the head read, and
+// returns a tick that waits for its sweeps to end.
+func sweeps(t *testing.T, e *fakeEnrollment, h *hooks, head func(context.Context, string) (ac.Head, error)) (tick, stop func()) {
+	t.Helper()
+	_, ticked, sweep := wire(e, h, head)
+	ctx, cancel := context.WithCancel(t.Context())
+	wait := run(ctx, sweep)
+	stop = func() { cancel(); wait() }
+	t.Cleanup(stop)
+	return func() {
+		t.Helper()
+		// The second sweep starts only after the first tick's two sweeps ended.
+		for range 2 {
+			ticked()
+			<-e.started
+			e.release <- struct{}{}
+		}
+	}, stop
+}
+
+// The superseded sweep runs at the first tick, then at the first one 5
+// minutes after its last run began.
+func TestSupersededSweepRunsEveryFiveMinutes(t *testing.T) {
+	var clock atomic.Int64
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) { clock.Store(int64(d)) }
+	log, _ := newLog()
+	var ran atomic.Int64
+	e := newFakeEnrollment()
+	e.superseded = func(context.Context, coverFunc) error { ran.Add(1); return nil }
+	tick, _ := sweeps(t, e, newHooks(securityevent.Discard, log, func() time.Time { return t0.Add(time.Duration(clock.Load())) }), noHead)
+
+	for _, step := range []struct {
+		at   time.Duration
+		want int64
+	}{
+		{0, 1}, // the first tick
+		{supersededEvery - time.Second, 1},
+		{supersededEvery + time.Minute, 2}, // a late tick
+		{2 * supersededEvery, 2},           // the gate counts from that run
+		{2*supersededEvery + time.Minute, 3},
+	} {
+		at(step.at)
+		tick()
+		assert.Equal(t, step.want, ran.Load(), "at %s", step.at)
+	}
+}
+
+// The cover is the head's status. A failed read is returned to the sweep and
+// logged by status and code or by kind, once a window; an ended context logs
+// nothing.
+func TestSupersededSweepReadsAndLogsTheCover(t *testing.T) {
+	const account = "4bd90b9a-3a6c-4d0e-8a86-2f6a7c1e5d10"
+	answered := fmt.Errorf("send: authority URL 1: %w", &send.StatusError{Status: 400, Code: "malformed"})
+	unreachable := fmt.Errorf("%w: %w", send.ErrNoAuthority, &net.OpError{Op: "dial", Err: errors.New("do-not-log")})
+	for _, tc := range []struct {
+		name string
+		err  error
+		want map[string]any
+	}{
+		{"answered", answered, map[string]any{"status": float64(400), "code": "malformed"}},
+		{"unreachable", unreachable, map[string]any{"kind": kindNetwork}},
+		{"read", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log, sink := newLog()
+			e := newFakeEnrollment()
+			e.superseded = func(ctx context.Context, cover coverFunc) error {
+				for range 2 { // the second failure is inside the first one's window
+					status, err := cover(ctx, account)
+					assert.Equal(t, tc.err, err)
+					if tc.err == nil {
+						assert.Equal(t, []byte("status"), status)
+					}
+				}
+				return nil
+			}
+			tick, _ := sweeps(t, e, newHooks(securityevent.Discard, log, time.Now), func(_ context.Context, id string) (ac.Head, error) {
+				assert.Equal(t, account, id)
+				if tc.err != nil {
+					return ac.Head{}, tc.err
+				}
+				return ac.Head{Status: []byte("status")}, nil
+			})
+			tick()
+			lines := sink.lines(t)
+			if tc.want == nil {
+				assert.Empty(t, lines)
+				return
+			}
+			require.Len(t, lines, 1)
+			assert.Equal(t, "enroll_cover", lines[0]["failure_class"])
+			for k, v := range tc.want {
+				assert.Equal(t, v, lines[0][k], k)
+			}
+			assert.NotContains(t, sink.text(), account, "no account id is logged")
+			assert.NotContains(t, sink.text(), "do-not-log", "the error text is never logged")
+		})
+	}
+}
+
+func TestSupersededSweepFailureIsLoggedUntilTheServerStops(t *testing.T) {
+	log, sink := newLog()
+	e := newFakeEnrollment()
+	e.superseded = func(context.Context, coverFunc) error { return errors.New("the due query failed") }
+	tick, _ := sweeps(t, e, newHooks(securityevent.Discard, log, time.Now), noHead)
+	tick()
+	lines := sink.lines(t)
+	require.Len(t, lines, 1)
+	assert.Equal(t, classSweep, lines[0]["failure_class"])
+
+	// A read and a sweep that failed because the server stops log nothing.
+	log, sink = newLog()
+	e = newFakeEnrollment()
+	reading := make(chan struct{})
+	e.superseded = func(ctx context.Context, cover coverFunc) error {
+		_, err := cover(ctx, uuid.NewString())
+		return err
+	}
+	_, ticked, sweep := wire(e, newHooks(securityevent.Discard, log, time.Now), func(ctx context.Context, _ string) (ac.Head, error) {
+		close(reading)
+		<-ctx.Done()
+		return ac.Head{}, ctx.Err()
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	wait := run(ctx, sweep)
+	ticked()
+	<-e.started
+	e.release <- struct{}{}
+	<-reading
+	cancel()
+	wait()
+	assert.Empty(t, sink.lines(t))
+}
+
+// A rolled-back head logs its line each time it is seen, and raises one
+// event per request id, with that id as its evidence.
+func TestHeadRollbackEmitsOncePerRequest(t *testing.T) {
+	events := &recorder{}
+	log, sink := newLog()
+	clock := &fakeClock{t: time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)}
+	h := newHooks(events, log, clock.now)
+	first, second := uuid.NewString(), uuid.NewString()
+	for _, id := range []string{first, first, second, first} {
+		h.sweepSignal(id, authorityclient.SignalHeadRollback)
+	}
+	event := func(id string) securityevent.Event {
+		return securityevent.Event{EventType: securityevent.EventSecurityControl, Outcome: securityevent.OutcomeDenied,
+			Severity: securityevent.SeverityCritical, ReasonCode: securityevent.ReasonAuthorityHeadRollback, EvidenceRef: id}
+	}
+	assert.Equal(t, []securityevent.Event{event(first), event(second)}, events.all())
+	lines := sink.lines(t)
+	require.Len(t, lines, 4)
+	assert.Equal(t, map[string]any{"level": "ERROR", "msg": "account authority head rolled back",
+		"failure_class": "authority_head_rollback", "request_id": first}, lineFields(lines[0]))
+
+	// The ids share the refusals' budget of request ids a second.
+	for range refusalRefsPerSecond {
+		h.sweepSignal(uuid.NewString(), authorityclient.SignalHeadRollback)
+	}
+	got := events.all()
+	require.Len(t, got, refusalRefsPerSecond+2)
+	assert.NotEmpty(t, got[refusalRefsPerSecond-1].EvidenceRef)
+	assert.Empty(t, got[refusalRefsPerSecond].EvidenceRef, "past the budget of its second")
+
+	// The set holds at most maxRollbacks ids. One more clears it, so an id
+	// raised before may raise a second event.
+	for len(h.rollbacks) < maxRollbacks {
+		h.sweepSignal(uuid.NewString(), authorityclient.SignalHeadRollback)
+	}
+	before := len(events.all())
+	h.sweepSignal(first, authorityclient.SignalHeadRollback)
+	assert.Len(t, events.all(), before, "a full set still holds the first id")
+	h.sweepSignal(uuid.NewString(), authorityclient.SignalHeadRollback)
+	assert.Len(t, h.rollbacks, 1)
+	h.sweepSignal(first, authorityclient.SignalHeadRollback)
+	assert.Len(t, events.all(), before+2)
 }
 
 // startUnreachable starts the real client against a database that cannot be

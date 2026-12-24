@@ -30,6 +30,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/tlspin"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 )
@@ -109,6 +111,13 @@ func RequestCapFor(ep Endpoint) int {
 
 var signerCap = base64.StdEncoding.EncodedLen(ac.CapTrust) + ac.CapAnchors
 
+// headCap holds the largest `head`: its signed status, its bundle and its
+// device-status, base64-encoded, plus CapAnchors for the frame. The contract
+// exports no constant for the device-status position's 2 KiB; a test pins
+// the sum to the largest head that encodes.
+var headCap = base64.StdEncoding.EncodedLen(ac.CapSigned) + base64.StdEncoding.EncodedLen(ac.CapBundle) +
+	base64.StdEncoding.EncodedLen(2<<10) + ac.CapAnchors
+
 var (
 	// ErrRequestTooLarge is a body over RequestCap, refused before any I/O.
 	ErrRequestTooLarge = errors.New("send: the request is larger than the contract's cap")
@@ -124,10 +133,20 @@ var (
 	// is dropped.
 	ErrCertificate = errors.New("send: the authority certificate did not verify")
 
-	errEndpoint = errors.New("send: unknown endpoint")
-	errLane     = errors.New("send: unknown lane")
-	errNoPoints = errors.New("send: no authority TLS points")
+	errAccountID = errors.New("send: the account id is not a canonical UUID")
+	errEndpoint  = errors.New("send: unknown endpoint")
+	errLane      = errors.New("send: unknown lane")
+	errNoPoints  = errors.New("send: no authority TLS points")
 )
+
+// StatusError is a read answered with a status other than 200. Code is the
+// error envelope's code, an enum value and never free text, or "unreadable".
+type StatusError struct {
+	Status int
+	Code   string
+}
+
+func (e *StatusError) Error() string { return fmt.Sprintf("the read answered %d %s", e.Status, e.Code) }
 
 // lane is the slots that bound the calls in flight on one share of the
 // connections. The slots live on the Client, not on a generation, so a repin
@@ -343,18 +362,9 @@ func (c *Client) Post(ctx context.Context, ln Lane, ep Endpoint, body []byte) (s
 // answers it, so the walk moves only past a node that cannot be reached, and
 // the leader cache moves only to a node that reports itself leader.
 func (c *Client) Signer(ctx context.Context) (ac.Signer, error) {
-	idx, status, body, err := c.walk(ctx, c.main, signerCap, func(base string) (*http.Request, error) {
-		return http.NewRequestWithContext(ctx, http.MethodGet, base+signerPath, nil)
-	})
+	idx, body, err := c.get(ctx, signerPath, signerCap)
 	if err != nil {
 		return ac.Signer{}, err
-	}
-	if status != http.StatusOK {
-		code := "unreadable"
-		if e, derr := ac.DecodeErrorEnvelope(body); derr == nil {
-			code = e.Code // an enum value, never free text
-		}
-		return ac.Signer{}, fmt.Errorf("send: authority URL %d: the signer read answered %d %s", idx+1, status, code)
 	}
 	s, err := ac.DecodeSigner(body)
 	if err != nil {
@@ -364,6 +374,45 @@ func (c *Client) Signer(ctx context.Context) (ac.Signer, error) {
 		c.leader.Store(int64(idx))
 	}
 	return s, nil
+}
+
+// Head is one read of GET /v1/accounts/{id}/head on the main lane, decoded
+// and not verified. Only the leader answers it, so the walk moves past a
+// standby and the leader cache moves to the node that answered. An accountID
+// that is not a canonical lowercase UUID is refused before any I/O.
+func (c *Client) Head(ctx context.Context, accountID string) (ac.Head, error) {
+	if id, err := uuid.Parse(accountID); err != nil || id.String() != accountID {
+		return ac.Head{}, errAccountID
+	}
+	idx, body, err := c.get(ctx, "/v1/accounts/"+accountID+"/head", headCap)
+	if err != nil {
+		return ac.Head{}, err
+	}
+	h, err := ac.DecodeHead(body)
+	if err != nil {
+		return ac.Head{}, fmt.Errorf("send: authority URL %d: the head: %w", idx+1, err)
+	}
+	c.leader.Store(int64(idx))
+	return h, nil
+}
+
+// get reads path on the main lane, its answer up to limit, and returns the
+// body of a 200 with its node's index. Any other status is a *StatusError.
+func (c *Client) get(ctx context.Context, path string, limit int) (int, []byte, error) {
+	idx, status, body, err := c.walk(ctx, c.main, limit, func(base string) (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	if status != http.StatusOK {
+		code := "unreadable"
+		if e, derr := ac.DecodeErrorEnvelope(body); derr == nil {
+			code = e.Code
+		}
+		return 0, nil, fmt.Errorf("send: authority URL %d: %w", idx+1, &StatusError{Status: status, Code: code})
+	}
+	return idx, body, nil
 }
 
 // walk holds one of l's slots and tries each node at most once, starting at

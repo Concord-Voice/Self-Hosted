@@ -3,8 +3,8 @@
 // and one outbox worker, connects the worker's hooks and the poll's to the
 // security-event emitter and the log, and runs the worker and the poll until
 // the server's cleanup context ends. Given an enrollment, it registers its
-// enroll_new receipt with the worker before the worker starts and runs its
-// re-verify sweep after each poll.
+// enroll_new receipt with the worker before the worker starts, runs its
+// re-verify sweep after each poll, and clears receipts a renewal overtook.
 //
 // It imports nothing under authorityclient/sign: the worker only sends bytes
 // already stored, the poll only reads, and the enrollment is passed in, so
@@ -48,13 +48,23 @@ const (
 	classSweep           = "enroll_sweep"
 	classReceiptSignal   = "enroll_receipt_signal"
 	classSweepSignal     = "enroll_sweep_signal"
+	classCover           = "enroll_cover"
+	classHeadRollback    = "authority_head_rollback"
 	// classUnknownSignal logs a receipt or sweep signal outside the closed
 	// set; it emits no event.
 	classUnknownSignal = "authority_enroll_unknown_signal"
 )
 
-// opSweep is the failure hook's op for a sweep whose batch read failed.
-const opSweep = "sweep"
+// The failure hook's ops for a sweep whose batch read failed, and for a
+// failed read of an account's head.
+const (
+	opSweep = "sweep"
+	opCover = "cover"
+)
+
+// supersededEvery is the least time between two superseded sweeps: each
+// scans the binding table, which has no index for them.
+const supersededEvery = 5 * time.Minute
 
 // The poll's classes that startup names itself. Poll names the classes of its
 // failures (authority_poll_signer, authority_poll_trust, authority_poll_cak,
@@ -83,10 +93,14 @@ const (
 // this package satisfies Enrollment without importing it.
 type ReadFinal = func(ctx context.Context, tx *sql.Tx, accountID, requestID string) ([]byte, string, []byte, error)
 
-// Enrollment is the enroll_new receipt and its re-verify sweep.
+// Enrollment is the enroll_new receipt, its re-verify sweep and the sweep
+// that clears a receipt a renewal overtook. cover reads an account's signed
+// status from the authority.
 type Enrollment interface {
 	outbox.Receipt
 	Sweep(ctx context.Context, read ReadFinal, onSignal func(requestID, signal string)) error
+	SweepSuperseded(ctx context.Context, cover func(ctx context.Context, accountID string) (status []byte, err error),
+		read ReadFinal, onSignal func(requestID, signal string)) error
 }
 
 // Running is the started client as the enrollment routes use it: the Live
@@ -196,7 +210,7 @@ func launch(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events
 			return nil, nil, fmt.Errorf("build enrollment: %w", err)
 		}
 	}
-	receipts, ticked, sweep := wire(e, h)
+	receipts, ticked, sweep := wire(e, h, client.Head)
 	if running.w, err = newWorker(db, nudgingPoster{p: client, nudge: live.Nudge}, h, receipts); err != nil {
 		return nil, nil, fmt.Errorf("build outbox worker: %w", err)
 	}
@@ -214,8 +228,11 @@ func launch(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events
 // e. A nil e has no receipt, a Ticked that does nothing and no sweep.
 // Otherwise Ticked hands the sweep a signal on a buffer of one and returns
 // at once, so a slow sweep never stalls the poll and ticks during a sweep
-// run it once more.
-func wire(e Enrollment, h *hooks) (outbox.Receipts, func(), func(context.Context)) {
+// run it once more. The superseded sweep follows the first tick's sweep, and
+// then the first one at least supersededEvery after its last run began; it
+// reads each account's head through head.
+func wire(e Enrollment, h *hooks,
+	head func(ctx context.Context, accountID string) (ac.Head, error)) (outbox.Receipts, func(), func(context.Context)) {
 	if e == nil {
 		return outbox.Receipts{}, func() {
 			// No enrollment, so nothing to sweep.
@@ -228,7 +245,15 @@ func wire(e Enrollment, h *hooks) (outbox.Receipts, func(), func(context.Context
 		default: // a sweep is already due
 		}
 	}
+	cover := func(ctx context.Context, accountID string) ([]byte, error) {
+		hd, err := head(ctx, accountID)
+		if err != nil && ctx.Err() == nil {
+			h.failure(opCover, err)
+		}
+		return hd.Status, err
+	}
 	sweep := func(ctx context.Context) {
+		var last time.Time
 		for {
 			select {
 			case <-ctx.Done():
@@ -236,6 +261,14 @@ func wire(e Enrollment, h *hooks) (outbox.Receipts, func(), func(context.Context
 			case <-ticks:
 			}
 			if err := e.Sweep(ctx, readFinal, h.sweepSignal); err != nil && ctx.Err() == nil {
+				h.failure(opSweep, err)
+			}
+			now := h.now()
+			if now.Sub(last) < supersededEvery {
+				continue
+			}
+			last = now
+			if err := e.SweepSuperseded(ctx, cover, readFinal, h.sweepSignal); err != nil && ctx.Err() == nil {
 				h.failure(opSweep, err)
 			}
 		}
@@ -290,7 +323,12 @@ type hooks struct {
 	// the current second: refusals and enrollment signals alike.
 	refSecond time.Time
 	refs      int
+	// rollbacks is the request ids whose rollback event was raised.
+	rollbacks map[string]bool
 }
+
+// maxRollbacks bounds hooks.rollbacks, which is cleared when full.
+const maxRollbacks = 1024
 
 // refusalRefsPerSecond is how many events a second carry their request id,
 // refusals and enrollment signals together. The security-event writer keeps
@@ -311,7 +349,7 @@ type logWindow struct {
 }
 
 func newHooks(events securityevent.Emitter, log *slog.Logger, now func() time.Time) *hooks {
-	return &hooks{events: events, log: log, now: now, windows: map[string]*logWindow{}}
+	return &hooks{events: events, log: log, now: now, windows: map[string]*logWindow{}, rollbacks: map[string]bool{}}
 }
 
 // refusalReason maps a refused state to its reason code.
@@ -367,7 +405,8 @@ func (h *hooks) emitWithRef(sev securityevent.Severity, outcome securityevent.Ou
 // failure logs a failed claim, record or send by class, at most once per
 // window per class. A line carries the failures it suppressed since the last
 // one and when that count began, and then either the retry class (a send),
-// the SQLSTATE, or the kind of failure; never the error text.
+// the SQLSTATE, the status and code (a head read), or the kind of failure;
+// never the error text.
 func (h *hooks) failure(op string, err error) {
 	class := classUnknownOp
 	switch op {
@@ -379,6 +418,8 @@ func (h *hooks) failure(op string, err error) {
 		class = classSend
 	case opSweep:
 		class = classSweep
+	case opCover:
+		class = classCover
 	}
 	args, ok := h.window(class)
 	if !ok {
@@ -389,11 +430,14 @@ func (h *hooks) failure(op string, err error) {
 	}
 	var retry *outbox.RetryError
 	var pqErr *pq.Error
+	var answered *send.StatusError
 	switch {
 	case errors.As(err, &retry):
 		args = append(args, "retry_class", retry.Class)
 	case errors.As(err, &pqErr):
 		args = append(args, "sqlstate", string(pqErr.Code))
+	case errors.As(err, &answered):
+		args = append(args, "status", answered.Status, "code", answered.Code)
 	default:
 		args = append(args, "kind", failureKind(err))
 	}
@@ -476,6 +520,9 @@ func (h *hooks) enrollSignal(msg, class, requestID, signal string) {
 		sev, reason = securityevent.SeverityCritical, securityevent.ReasonAuthorityEnrollReceiptRefused
 	case authorityclient.SignalBindingBlocked:
 		sev, reason = securityevent.SeverityMedium, securityevent.ReasonAuthorityKeyBindingBlocked
+	case authorityclient.SignalHeadRollback:
+		h.headRollback(requestID)
+		return
 	default:
 		// A programming error: the receipt and the sweep raise fixed constants.
 		h.log.Error("account authority enrollment raised an unknown signal",
@@ -484,6 +531,25 @@ func (h *hooks) enrollSignal(msg, class, requestID, signal string) {
 	}
 	h.log.Warn(msg, "failure_class", class, "signal", signal, "request_id", requestID)
 	h.emitWithRef(sev, securityevent.OutcomeDenied, reason, requestID)
+}
+
+// headRollback reports that the authority no longer holds the entry requestID
+// names: one line each time it is seen, and one event per request id until
+// maxRollbacks ids are held.
+func (h *hooks) headRollback(requestID string) {
+	h.log.Error("account authority head rolled back", "failure_class", classHeadRollback, "request_id", requestID)
+	h.mu.Lock()
+	raised := h.rollbacks[requestID]
+	if !raised {
+		if len(h.rollbacks) >= maxRollbacks {
+			clear(h.rollbacks)
+		}
+		h.rollbacks[requestID] = true
+	}
+	h.mu.Unlock()
+	if !raised {
+		h.emitWithRef(securityevent.SeverityCritical, securityevent.OutcomeDenied, securityevent.ReasonAuthorityHeadRollback, requestID)
+	}
 }
 
 // refused reports a delegation the client refuses for signing. The poll
