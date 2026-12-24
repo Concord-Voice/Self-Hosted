@@ -67,11 +67,7 @@ func (l *Live) VerifyPublished(b ac.Bundle, realm, account string) Verdict {
 // VerdictInconclusive for every other, never VerdictRefused: a cover can open a
 // stored result, not refuse it.
 func (l *Live) VerifyCovered(b ac.Bundle, realm, account string, status []byte) (Verdict, ac.Reason) {
-	t := l.snap.Load().trust // nil without a trust read, and then nothing verifies
-	l.verifyMu.Lock()
-	defer l.verifyMu.Unlock()
-	_, _, _, r := ac.VerifyChain(t, t.HighWater(), ac.GenesisHead(realm, account),
-		ac.ChainInput{Bundles: [][]byte{b.Encode()}, Status: status}, ac.AccountMemory{}, l.now(), ac.UseHistory)
+	_, _, r := l.verifyChain(ac.GenesisHead(realm, account), ac.ChainInput{Bundles: [][]byte{b.Encode()}, Status: status})
 	switch r {
 	case ac.ReasonOK:
 		return VerdictVerified, r
@@ -80,6 +76,30 @@ func (l *Live) VerifyCovered(b ac.Bundle, realm, account string, status []byte) 
 	default:
 		return VerdictInconclusive, r
 	}
+}
+
+// VerifyHead runs ac.VerifyChain over in from the head from, or from the
+// account's genesis head in the configured realm when from is nil, against the
+// published Trust. The use is history and the memory empty: this server never
+// wraps a key, and past genesis the pin is part of the chain. Without a
+// published Trust the reason is trust_halt, whatever in holds. The head was
+// taken only when the status is Verified: a refusal returns from.
+func (l *Live) VerifyHead(account string, from *ac.ChainHead, in ac.ChainInput) (ac.ChainHead, ac.VerifiedStatus, ac.Reason) {
+	head := ac.GenesisHead(l.cfg.RealmID, account)
+	if from != nil {
+		head = *from
+	}
+	return l.verifyChain(head, in)
+}
+
+// verifyChain is ac.VerifyChain from head under verifyMu with the published
+// Trust, which is nil without a trust read, and then nothing verifies.
+func (l *Live) verifyChain(head ac.ChainHead, in ac.ChainInput) (ac.ChainHead, ac.VerifiedStatus, ac.Reason) {
+	t := l.snap.Load().trust
+	l.verifyMu.Lock()
+	defer l.verifyMu.Unlock()
+	next, status, _, r := ac.VerifyChain(t, t.HighWater(), head, in, ac.AccountMemory{}, l.now(), ac.UseHistory)
+	return next, status, r
 }
 
 // verdictFor maps a verification Reason to a Verdict. Every reason but the

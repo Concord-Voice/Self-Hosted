@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/http"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
@@ -100,7 +99,7 @@ func (e *Enroller) SweepSuperseded(ctx context.Context,
 		}
 		if err != nil {
 			e.touch(ctx, supersededTouchSQL, d)
-			if authorityDown(err) {
+			if send.Down(err) {
 				return nil
 			}
 			continue
@@ -113,14 +112,6 @@ func (e *Enroller) SweepSuperseded(ctx context.Context,
 		}
 	}
 	return nil
-}
-
-// authorityDown reports a cover's error that is likely the authority's and not
-// one account's: no node answered, or the answer was a 503.
-func authorityDown(err error) bool {
-	var answered *send.StatusError
-	return errors.Is(err, send.ErrNoAuthority) ||
-		(errors.As(err, &answered) && answered.Status == http.StatusServiceUnavailable)
 }
 
 // sweepRow runs one due row d through sweepOne and passes its signal on. A

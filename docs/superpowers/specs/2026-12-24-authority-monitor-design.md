@@ -1,7 +1,7 @@
 # Account-Authority Client: Head Monitor — Design
 
 **Date:** 2026-12-24
-**Status:** Accepted. Part A is built first; part B ships with the relay slice (decision 1).
+**Status:** Accepted. Part A is built, and part B is built with the changes in § 5 of [Cancel Relay](2026-12-24-authority-cancel-relay-design.md) that affect its signatures.
 **Builds on:** [Enroll New Accounts](2026-12-22-authority-enroll-new-design.md), [Signer Poll and CAK Fence](2026-12-21-authority-signer-poll-design.md), [Client Wiring](2026-12-20-authority-client-wiring-design.md)
 
 ---
@@ -20,7 +20,7 @@ The client stays dormant unless `ACCOUNT_AUTHORITY_URLS` is set. The slice has t
 | **A** | The head read and the clearing of superseded receipts | Yes |
 | **B** | The pending and disputed set | Not until the relay reads it. `enroll_new` is the only enabled operation and its result is `active` at once, so the set is empty today |
 
-Part A ships on its own. Part B ships with the relay slice, which is the first code that reads it (decision 1).
+Part A ships on its own. Part B ships in the same release as the relay, which is the first code that reads it (decision 1).
 
 ## 2. Scope
 
@@ -39,12 +39,12 @@ No migration, route, environment variable or dependency.
 
 ## 3. Decisions
 
-1. **Two parts, one spec.** A fixes a state that exists today. B is designed now so that the relay slice has a fixed interface. They share only `send.Client.Head`. A goes first and brings no part of B: until an operation can leave a head pending and the relay reads the set, B would be code that nothing uses.
+1. **Two parts, one spec.** A fixes a state that exists today. B is designed now so that the relay slice has a fixed interface. They share only `send.Client.Head`. A goes first and brings no part of B: until an operation can leave a head pending and the relay reads the set, B would be code that nothing uses. B then lands as its own PR just before the relay's, so that each stays small enough to review, and both go out in one release.
 2. **No status schedule.** The fixed-phase batches exist to fill a cache that co-members read. Nothing reads such a cache yet, and the relay does not need one. A schedule now would cost one status per account every few minutes for no reader. One rule is fixed now for the slice that adds it: a status the monitor read through `head` never enters a cache that serves another account. Otherwise the time of a private read would show in what a co-member is served.
 3. **The list only adds work.** `GET /v1/pending-heads` is unsigned. A listed account enters the set as unverified. It becomes a member only when its head verifies. It leaves only when a verified status shows a state that is neither pending nor disputed, never because the list stopped naming it.
 4. **The list is read in full on every pass.** One pass runs after each poll tick (25-35 s). This needs no new timer, covers a restart, and finds a change whose answer this CP lost. When no head is pending it costs one small read a pass.
 5. **Verification starts at genesis.** `ac.VerifyChain` accepts only a genesis head or a head it verified before. After a restart the monitor reads the account's whole history once. The segment's opener is therefore always verified, and no "unverified segment" case exists. Later reads extend the retained head.
-6. **At most one history page per read.** A chain that needs more than `ac.HistoryPage` (200) new entries stays unverified. That bounds one answer, and the time `verifyMu` is held. The implementer measures a 200-entry chain; if it holds the mutex for more than 500 ms, the cap goes down.
+6. **At most one history page per read.** A chain that needs more than `ac.HistoryPage` (200) new entries stays unverified. That bounds one answer, and the time `verifyMu` is held. The implementer measures a 200-entry chain; if it holds the mutex for more than 500 ms, the cap goes down. Measured on 4 CPUs: 200 entries take 0.5 to 0.8 s and 100 entries 0.3 to 0.4 s, so the cap is 100 entries.
 7. **`UseHistory`, no wrap.** The CP never wraps a key, so τ freshness and `required_caps` do not apply. `VerifyHead` passes an empty `AccountMemory`: past genesis the pin is a chain field, and the retained head fixes it.
 8. **The retained head is the high-water mark.** `VerifyChain` answers `fork` when an authentic status names a lower sequence, or another entry at the same sequence. The monitor then keeps its head and raises `authority_head_rollback`. It never follows the authority down. Heads of accounts that left the set are dropped: a permanent mark per account belongs to the restore slice, which can store it.
 9. **The published trust governs, not the signing fence.** The monitor and the covered receipt verify with the `Trust` of the newest good read, as `VerifyPublished` does. A signing refusal is about this server's key, so reads go on. With no published trust (before the first read, after a halt, in an outage) the pass does nothing and the set stays as it is.
@@ -62,7 +62,7 @@ package send // GETs on LaneMain, leader only: the walk moves on after not_leade
 
 // Each refuses an id that is not a canonical lowercase UUID before any I/O.
 func (c *Client) Head(ctx context.Context, accountID string) (ac.Head, error)
-func (c *Client) History(ctx context.Context, accountID string, afterSeq uint64) (ac.History, error) // part B
+func (c *Client) History(ctx context.Context, ln Lane, accountID string, afterSeq uint64) (ac.History, error) // part B
 func (c *Client) PendingHeads(ctx context.Context, after string) (ac.PendingHeads, error) // part B; after "" starts
 type StatusError struct { Status int; Code string } // not 200; Code is an enum value or "unreadable"
 
@@ -234,7 +234,7 @@ Fixtures come from `authoritytest` (`NewRealm`, `NewSignerServer`, the `Account`
 
 1. **A new pending head can read `Outside` until the next pass**, usually within 35 s. No enabled operation creates one. `Observe` closes this and must land with the first operation that does (§ 2).
 2. **A rollback is seen only for heads the process holds**, and for stored enrollments the sweep checks. The authority's reconcile gate stays the main control.
-3. **A chain of more than 200 entries stays `Unverified`** after a restart. A live read through the same function has the same limit, so the relay slice must decide how many pages its live read takes.
+3. **A chain of more than 100 entries stays `Unverified`** after a restart. A live read through the same function has the same limit, so the relay slice must decide how many pages its live read takes.
 4. **An enrollment whose head already moved past sequence 1 stays `pending`.** No CP path moves a head while its binding is `pending`, and an account reset still works.
 
 ## 12. Docs to update

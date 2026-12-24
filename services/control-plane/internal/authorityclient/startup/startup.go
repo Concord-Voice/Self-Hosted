@@ -4,7 +4,8 @@
 // security-event emitter and the log, and runs the worker and the poll until
 // the server's cleanup context ends. Given an enrollment, it registers its
 // enroll_new receipt with the worker before the worker starts, runs its
-// re-verify sweep after each poll, and clears receipts a renewal overtook.
+// re-verify sweep after each poll, and clears receipts a renewal overtook. It
+// also runs a pass of the head monitor after each poll.
 //
 // It imports nothing under authorityclient/sign: the worker only sends bytes
 // already stored, the poll only reads, and the enrollment is passed in, so
@@ -26,6 +27,7 @@ import (
 	"github.com/lib/pq"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/monitor"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/outbox"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
@@ -50,6 +52,7 @@ const (
 	classSweepSignal     = "enroll_sweep_signal"
 	classCover           = "enroll_cover"
 	classHeadRollback    = "authority_head_rollback"
+	classHeadRefused     = "authority_monitor_refused"
 	// classUnknownSignal logs a receipt or sweep signal outside the closed
 	// set; it emits no event.
 	classUnknownSignal = "authority_enroll_unknown_signal"
@@ -173,9 +176,9 @@ func readFinal(ctx context.Context, tx *sql.Tx, accountID, requestID string) ([]
 // unset) starts nothing, never calls enrollment, and returns a wait that
 // returns at once. Otherwise it builds the Live and the Running, then calls
 // enrollment (when not nil) with the Running and registers its receipt for
-// enroll_new, and only then starts one worker, the poll and, with an
-// enrollment, the sweep on ctx. The wait returns once all have stopped; it
-// may be called more than once. An error means nothing was started.
+// enroll_new, and only then starts one worker, the poll, the head monitor and,
+// with an enrollment, the sweep on ctx. The wait returns once all have stopped;
+// it may be called more than once. An error means nothing was started.
 func Start(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events securityevent.Emitter, log *slog.Logger,
 	enrollment func(*Running) (Enrollment, error)) (func(), error) {
 	if cfg == nil {
@@ -214,9 +217,12 @@ func launch(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events
 	if running.w, err = newWorker(db, nudgingPoster{p: client, nudge: live.Nudge}, h, receipts); err != nil {
 		return nil, nil, fmt.Errorf("build outbox worker: %w", err)
 	}
+	due, ticks := newTicks()
+	heads := monitor.New(live, client, monitor.Signals{Rollback: h.headRollback, Refused: h.headRefused, Failure: h.monitorFailure})
 	ph := h.pollHooks()
-	ph.Ticked = ticked
-	fs := []func(context.Context){running.w.Run, func(ctx context.Context) { live.Poll(ctx, client, ph) }}
+	ph.Ticked = func() { ticked(); due() }
+	fs := []func(context.Context){running.w.Run, func(ctx context.Context) { live.Poll(ctx, client, ph) },
+		func(ctx context.Context) { onTicks(ctx, ticks, heads.Pass) }}
 	if sweep != nil {
 		fs = append(fs, sweep)
 	}
@@ -224,13 +230,37 @@ func launch(ctx context.Context, cfg *authorityclient.Config, db *sql.DB, events
 	return running, run(ctx, fs...), nil
 }
 
+// newTicks is a signal on a buffer of one: tick returns at once, and ticks
+// during a run leave one more due.
+func newTicks() (tick func(), ticks <-chan struct{}) {
+	ch := make(chan struct{}, 1)
+	return func() {
+		select {
+		case ch <- struct{}{}:
+		default: // a run is already due
+		}
+	}, ch
+}
+
+// onTicks runs f on each of ticks until ctx ends.
+func onTicks(ctx context.Context, ticks <-chan struct{}, f func(context.Context)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+			f(ctx)
+		}
+	}
+}
+
 // wire is the worker's receipts, the poll's Ticked and the sweep loop for
 // e. A nil e has no receipt, a Ticked that does nothing and no sweep.
-// Otherwise Ticked hands the sweep a signal on a buffer of one and returns
-// at once, so a slow sweep never stalls the poll and ticks during a sweep
-// run it once more. The superseded sweep follows the first tick's sweep, and
-// then the first one at least supersededEvery after its last run began; it
-// reads each account's head through head.
+// Otherwise Ticked hands the sweep a signal and returns at once, so a slow
+// sweep never stalls the poll and ticks during a sweep run it once more. The
+// superseded sweep follows the first tick's sweep, and then the first one at
+// least supersededEvery after its last run began; it reads each account's head
+// through head.
 func wire(e Enrollment, h *hooks,
 	head func(ctx context.Context, accountID string) (ac.Head, error)) (outbox.Receipts, func(), func(context.Context)) {
 	if e == nil {
@@ -238,13 +268,7 @@ func wire(e Enrollment, h *hooks,
 			// No enrollment, so nothing to sweep.
 		}, nil
 	}
-	ticks := make(chan struct{}, 1)
-	ticked := func() {
-		select {
-		case ticks <- struct{}{}:
-		default: // a sweep is already due
-		}
-	}
+	ticked, ticks := newTicks()
 	cover := func(ctx context.Context, accountID string) ([]byte, error) {
 		hd, err := head(ctx, accountID)
 		if err != nil && ctx.Err() == nil {
@@ -265,18 +289,13 @@ func sweepLoop(ctx context.Context, e Enrollment, h *hooks, ticks <-chan struct{
 		}
 	}
 	var last time.Time
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticks:
-		}
+	onTicks(ctx, ticks, func(ctx context.Context) {
 		report(e.Sweep(ctx, readFinal, h.sweepSignal))
 		if now := h.now(); now.Sub(last) >= supersededEvery {
 			last = now
 			report(e.SweepSuperseded(ctx, cover, readFinal, h.sweepSignal))
 		}
-	}
+	})
 }
 
 // newWorker is the worker with its hooks connected to h and receipts.
@@ -411,11 +430,11 @@ func (h *hooks) emitWithRef(sev securityevent.Severity, outcome securityevent.Ou
 	return requestID != ""
 }
 
-// failure logs a failed claim, record, send, sweep batch read or head read by class, at most once per
-// window per class. A line carries the failures it suppressed since the last
-// one and when that count began, and then either the retry class (a send),
-// the SQLSTATE, the status and code (a head read), or the kind of failure;
-// never the error text.
+// failure logs a failed claim, record, send, sweep batch read or authority read
+// by class, at most once per window per class. A line carries the failures it
+// suppressed since the last one and when that count began, and then either the
+// retry class (a send), the SQLSTATE, the status and code (an authority read),
+// or the kind of failure; never the error text.
 func (h *hooks) failure(op string, err error) {
 	class := classUnknownOp
 	switch op {
@@ -429,6 +448,8 @@ func (h *hooks) failure(op string, err error) {
 		class = classSweep
 	case opCover:
 		class = classCover
+	case monitor.ClassRead:
+		class = monitor.ClassRead
 	}
 	args, ok := h.window(class)
 	if !ok {
@@ -499,7 +520,7 @@ func (h *hooks) pollHooks() authorityclient.PollHooks {
 			h.log.Info("account authority TLS points changed", "points", points)
 		},
 		Ticked: func() {
-			// launch replaces it when an enrollment sweeps.
+			// launch replaces it.
 		},
 	}
 }
@@ -567,6 +588,28 @@ func (h *hooks) headRollback(requestID string) {
 	}
 }
 
+// headRefused reports a head that the monitor read and that did not verify:
+// one line and one event a window, with no evidence.
+func (h *hooks) headRefused(reason ac.Reason) {
+	if args, ok := h.window(classHeadRefused); ok {
+		h.log.Error("account authority head refused", append(args, "reason", string(reason))...)
+		h.emit(securityevent.SeverityHigh, securityevent.ReasonAuthorityHeadRefused)
+	}
+}
+
+// monitorFailure logs what the monitor's next passes may clear: a failed read
+// as failure does, or the reason or the bound that a monitor.Cause names.
+func (h *hooks) monitorFailure(class string, err error) {
+	var cause monitor.Cause
+	if !errors.As(err, &cause) {
+		h.failure(class, err)
+		return
+	}
+	if args, ok := h.window(class); ok {
+		h.log.Warn("account authority head monitor is not up to date", append(args, "reason", string(cause))...)
+	}
+}
+
 // refused reports a delegation the client refuses for signing. The poll
 // calls it once per (gen, serial, reason), and again after that delegation
 // was accepted in between.
@@ -616,9 +659,10 @@ func (h *hooks) pollFailure(class string, err error) {
 	h.log.Error("account authority poll failure", args...)
 }
 
-// emit reports one of the poll's three events. It carries no account id. Each
-// hook logs its line first, so an emitter that panics still leaves the line
-// of a signal the poll does not report again.
+// emit reports an event that has no evidence: one of the poll's three, or a
+// refused head. It carries no account id. Each hook logs its line first, so an
+// emitter that panics still leaves the line of a signal the poll does not
+// report again.
 func (h *hooks) emit(sev securityevent.Severity, reason securityevent.ReasonCode) {
 	h.events.Emit(context.Background(), securityevent.Event{
 		EventType:  securityevent.EventSecurityControl,

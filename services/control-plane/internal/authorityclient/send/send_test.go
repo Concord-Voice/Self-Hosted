@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -447,39 +448,126 @@ func TestHeadCapHoldsTheLargestHead(t *testing.T) {
 	}
 }
 
-// Only the leader answers a head read: the walk moves past a standby, and the
-// next call starts at the leader.
-func TestHeadWalksToTheLeader(t *testing.T) {
-	want := maxHead()
-	standby := newNode(t, answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorNotLeader)))
-	var method, path atomic.Value
-	leader := newNode(t, func(w http.ResponseWriter, r *http.Request) {
-		method.Store(r.Method)
-		path.Store(r.URL.Path)
-		_, _ = w.Write(want.Encode())
-	})
-	c := newClient(t, []string{standby.srv.URL, leader.srv.URL}, standby, leader)
-	for range 2 {
-		got, err := c.Head(ctx(t), headAccount)
-		require.NoError(t, err)
-		assert.Equal(t, want, got)
-	}
-	assert.Equal(t, http.MethodGet, method.Load())
-	assert.Equal(t, "/v1/accounts/"+headAccount+"/head", path.Load())
-	assert.Equal(t, [2]int64{1, 2}, [2]int64{standby.hits.Load(), leader.hits.Load()})
-}
-
-func TestHeadRefusesANonCanonicalIDBeforeAnyIO(t *testing.T) {
+func TestReadsRefuseANonCanonicalIDBeforeAnyIO(t *testing.T) {
 	n := newNode(t, answer(http.StatusOK, maxHead().Encode()))
 	c := newClient(t, []string{n.srv.URL}, n)
 	for _, id := range []string{"", "x", strings.ToUpper(headAccount), strings.ReplaceAll(headAccount, "-", ""),
 		"{" + headAccount + "}", "urn:uuid:" + headAccount, headAccount + "/../x", "../signer"} {
 		_, err := c.Head(ctx(t), id)
 		require.ErrorIs(t, err, errAccountID, "%q", id)
+		_, err = c.History(ctx(t), LaneMain, id, 0)
+		require.ErrorIs(t, err, errAccountID, "%q", id)
+		if id != "" { // the start of the list
+			_, err = c.PendingHeads(ctx(t), id)
+			require.ErrorIs(t, err, errAccountID, "%q", id)
+		}
 	}
 	assert.Zero(t, n.conns.Load(), "no connection was opened")
 	_, err := c.Head(ctx(t), headAccount)
 	require.NoError(t, err, "control: the canonical id is read")
+}
+
+// readCase is one read: its request with the query, its largest answer, encoded
+// and decoded, and its cap.
+type readCase struct {
+	path string
+	max  []byte
+	cap  int
+	read func(context.Context, *Client) (any, error)
+	want any
+}
+
+// reads are the three reads that only the leader answers.
+func reads() map[string]readCase {
+	page := ac.History{AccountID: headAccount, Bundles: slices.Repeat([][]byte{make([]byte, ac.CapBundle)}, ac.HistoryPage)}
+	list := ac.PendingHeads{Next: headAccount}
+	for i := range ac.StatusBatch {
+		list.AccountIDs = append(list.AccountIDs, fmt.Sprintf("00000000-0000-4000-8000-%012d", i))
+	}
+	return map[string]readCase{
+		"head": {"/v1/accounts/" + headAccount + "/head", maxHead().Encode(), headCap,
+			func(ctx context.Context, c *Client) (any, error) { return c.Head(ctx, headAccount) }, maxHead()},
+		"history": {"/v1/accounts/" + headAccount + "/history?after_seq=7", page.Encode(), historyCap,
+			func(ctx context.Context, c *Client) (any, error) { return c.History(ctx, LaneMain, headAccount, 7) }, page},
+		"pending-heads": {"/v1/pending-heads?after=" + headAccount, list.Encode(), pendingHeadsCap,
+			func(ctx context.Context, c *Client) (any, error) { return c.PendingHeads(ctx, headAccount) }, list},
+	}
+}
+
+// Each read takes its largest answer from the leader, past a standby, and its
+// cap is its own: one byte over it is refused.
+func TestLeaderReads(t *testing.T) {
+	for name, tc := range reads() {
+		t.Run(name, func(t *testing.T) {
+			require.NotNil(t, tc.max, "the largest answer does not encode")
+			var uri atomic.Value
+			standby := newNode(t, answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorNotLeader)))
+			leader := newNode(t, func(w http.ResponseWriter, r *http.Request) {
+				uri.Store(r.Method + " " + r.RequestURI)
+				_, _ = w.Write(tc.max)
+			})
+			c := newClient(t, []string{standby.srv.URL, leader.srv.URL}, standby, leader)
+			for range 2 {
+				got, err := tc.read(ctx(t), c)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, got)
+			}
+			assert.Equal(t, "GET "+tc.path, uri.Load())
+			assert.Equal(t, [2]int64{1, 2}, [2]int64{standby.hits.Load(), leader.hits.Load()})
+
+			assert.Less(t, tc.cap-len(tc.max), 2*ac.CapAnchors, "the cap is close to the largest answer")
+			for size, want := range map[int]error{tc.cap: ac.ErrMalformed, tc.cap + 1: ErrResponseTooLarge} {
+				n := newNode(t, answer(http.StatusOK, bytes.Repeat([]byte("a"), size)))
+				_, err := tc.read(ctx(t), newClient(t, []string{n.srv.URL}, n))
+				require.ErrorIs(t, err, want)
+			}
+			busy := newNode(t, answer(http.StatusServiceUnavailable, errorEnvelope(t, ac.ErrorNotReady)))
+			_, err := tc.read(ctx(t), newClient(t, []string{busy.srv.URL}, busy))
+			var got *StatusError
+			require.ErrorAs(t, err, &got)
+			assert.Equal(t, &StatusError{503, "not_ready"}, got)
+		})
+	}
+}
+
+func TestPendingHeadsStartsAtTheFirstAccount(t *testing.T) {
+	var uri atomic.Value
+	n := newNode(t, func(w http.ResponseWriter, r *http.Request) {
+		uri.Store(r.RequestURI)
+		_, _ = w.Write(ac.PendingHeads{AccountIDs: []string{}}.Encode())
+	})
+	c := newClient(t, []string{n.srv.URL}, n)
+	_, err := c.PendingHeads(ctx(t), "")
+	require.NoError(t, err)
+	assert.Equal(t, "/v1/pending-heads?after=", uri.Load())
+}
+
+func TestHistoryRefusesAnotherAccountAndAnUnknownLane(t *testing.T) {
+	const other = "00000000-0000-4000-8000-000000000001"
+	n := newNode(t, answer(http.StatusOK, ac.History{AccountID: other, Bundles: [][]byte{}}.Encode()))
+	c := newClient(t, []string{n.srv.URL}, n)
+	h, err := c.History(ctx(t), LaneMain, headAccount, 0)
+	require.ErrorIs(t, err, ac.ErrMalformed)
+	assert.Zero(t, h)
+	_, err = c.History(ctx(t), LaneRegistration, other, 0)
+	require.NoError(t, err, "control: the account that was asked for, on either lane")
+
+	hits := n.hits.Load()
+	_, err = c.History(ctx(t), Lane(0), other, 0)
+	require.ErrorIs(t, err, errLane)
+	assert.Equal(t, hits, n.hits.Load())
+}
+
+func TestDown(t *testing.T) {
+	for err, want := range map[error]bool{
+		nil: false,
+		fmt.Errorf("%w: %w", ErrNoAuthority, ErrNotLeader):     true,
+		fmt.Errorf("send: %w", &StatusError{503, "busy"}):      true,
+		fmt.Errorf("send: %w", &StatusError{500, "store"}):     false,
+		fmt.Errorf("authority URL 1: %w", ErrResponseTooLarge): false,
+	} {
+		assert.Equal(t, want, Down(err), "%v", err)
+	}
 }
 
 func TestHeadAnswersThatAreNotAHead(t *testing.T) {
