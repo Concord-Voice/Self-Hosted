@@ -1658,9 +1658,13 @@ _up_media_plane() {
     # Pass 2 (`npm rebuild`): re-run install hooks in a context where every
     # override target is already in place.
     #
+    # The worker is compiled from the locked package, as in the Dockerfile: no
+    # lockfile hash covers mediasoup's prebuilt download.
+    #
     # Cost: a full reinstall only when package-lock.json changed (or no stamp
     # exists yet); zero cost on a warm tree whose stamp matches the lockfile.
-    _npm_ci_if_lock_changed "media-plane, two-pass" --ignore-scripts -- npm rebuild || return 1
+    _npm_ci_if_lock_changed "media-plane, two-pass" --ignore-scripts -- \
+      env MEDIASOUP_SKIP_WORKER_PREBUILT_DOWNLOAD=true npm rebuild || return 1
   fi
 
   # Explicit lifecycle verbs own replacement. Stage the complete actual build

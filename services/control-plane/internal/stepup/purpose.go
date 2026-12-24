@@ -30,10 +30,13 @@ const (
 	PurposeTOTPSetup              Purpose = "mfa_settings.totp_setup"
 	PurposeTOTPDisable            Purpose = "mfa_settings.totp_disable"
 	PurposeWebAuthnRegister       Purpose = "mfa_settings.webauthn_register"
+	PurposeWebAuthnDelete         Purpose = "mfa_settings.webauthn_delete"
 	PurposeRecoveryOnlySet        Purpose = "mfa_settings.recovery_only_set"
 	PurposeRecoveryHardenedSet    Purpose = "mfa_settings.recovery_hardened_set"
 	PurposeEmailSmsSetup          Purpose = "mfa_settings.email_sms_setup"
 	PurposeEmailSmsDisable        Purpose = "mfa_settings.email_sms_disable"
+	PurposePhoneEnrollment        Purpose = "mfa_settings.phone_enrollment"
+	PurposePhoneDisable           Purpose = "mfa_settings.phone_disable"
 	PurposeBackupEmailSet         Purpose = "mfa_settings.backup_email_set"
 	PurposeRecoveryKeyReplace     Purpose = "mfa_settings.recovery_key_replace"
 	PurposeRecoveryKeyRemove      Purpose = "mfa_settings.recovery_key_remove"
@@ -47,6 +50,9 @@ const (
 	PurposePasswordChange    Purpose = "account.password_change"
 	PurposeE2EEKeyReset      Purpose = "account.e2ee_key_reset"
 	PurposePurgeFenceDisable Purpose = "privacy.purge_fence_disable"
+	PurposeAccountErase      Purpose = "privacy.account_erase"
+	PurposeSSOUnlink         Purpose = "account.sso_unlink"
+	PurposeSSOTrustEnable    Purpose = "account.sso_trust_enable"
 
 	// internal/sessions.
 	PurposeSessionRevoke     Purpose = "sessions.revoke"
@@ -54,8 +60,9 @@ const (
 	PurposeRevocationModeSet Purpose = "sessions.revocation_mode_set"
 
 	// internal/ownership.
-	PurposeOwnershipTransfer Purpose = "ownership.transfer_initiate"
-	PurposeOwnershipReverse  Purpose = "ownership.transfer_reverse"
+	PurposeOwnershipTransfer        Purpose = "ownership.transfer_initiate"
+	PurposeOwnershipReverse         Purpose = "ownership.transfer_reverse"
+	PurposeOwnershipTransferConfirm Purpose = "ownership.transfer_confirm"
 
 	// internal/dm. PurposeDMMessageDelete confirms a DM message delete past the
 	// delete-rate soft-lock (#3455).
@@ -77,19 +84,28 @@ const (
 	// D1 route. A D1 channel or server purge reuses PurposeChannelPurge and
 	// PurposeServerPurge, because it is the same route and the same request as
 	// the self-purge, and one verification must not run under two purposes.
-	PurposeChannelDelete            Purpose = "channels.delete"
-	PurposeServerUpdate             Purpose = "servers.update"
-	PurposeServerIconUpload         Purpose = "media.server_icon_upload"
-	PurposeServerBannerUpload       Purpose = "media.server_banner_upload"
-	PurposeMemberBan                Purpose = "members.ban"
-	PurposeMemberKickPurge          Purpose = "members.kick_purge"
-	PurposeRoleDelete               Purpose = "roles.delete"
-	PurposeRoleCreate               Purpose = "roles.create"
-	PurposeRoleUpdate               Purpose = "roles.update"
-	PurposeChannelExpirationShorten Purpose = "channels.expiration_shorten"
-	PurposeServerDelete             Purpose = "servers.delete"
-	PurposeChannelOverrideUpsert    Purpose = "overrides.channel_upsert"
-	PurposeCategoryOverrideUpsert   Purpose = "overrides.category_upsert"
+	PurposeChannelDelete               Purpose = "channels.delete"
+	PurposeServerUpdate                Purpose = "servers.update"
+	PurposeServerIconUpload            Purpose = "media.server_icon_upload"
+	PurposeServerBannerUpload          Purpose = "media.server_banner_upload"
+	PurposeMemberBan                   Purpose = "members.ban"
+	PurposeMemberKickPurge             Purpose = "members.kick_purge"
+	PurposeRoleDelete                  Purpose = "roles.delete"
+	PurposeRoleCreate                  Purpose = "roles.create"
+	PurposeRoleUpdate                  Purpose = "roles.update"
+	PurposeChannelExpirationShorten    Purpose = "channels.expiration_shorten"
+	PurposeServerDelete                Purpose = "servers.delete"
+	PurposeChannelOverrideUpsert       Purpose = "overrides.channel_upsert"
+	PurposeCategoryOverrideUpsert      Purpose = "overrides.category_upsert"
+	PurposeServerBillingCheckout       Purpose = "servers.billing_checkout"
+	PurposeServerBillingCancel         Purpose = "servers.billing_cancel"
+	PurposeServerVanityInviteSet       Purpose = "servers.vanity_invite_set"
+	PurposeServerVanityInviteDelete    Purpose = "servers.vanity_invite_delete"
+	PurposeServerDirectoryUpdate       Purpose = "servers.directory_update"
+	PurposeServerDirectoryDelete       Purpose = "servers.directory_delete"
+	PurposeServerDirectoryRotateInvite Purpose = "servers.directory_rotate_invite"
+	PurposeServerAfterburnerPoolCreate Purpose = "servers.afterburner_pool_create"
+	PurposeServerAfterburnerPoolCancel Purpose = "servers.afterburner_pool_cancel"
 )
 
 // allPurposes is the closed set Valid checks. A constant missing from it can
@@ -99,10 +115,13 @@ var allPurposes = [...]Purpose{
 	PurposeTOTPSetup,
 	PurposeTOTPDisable,
 	PurposeWebAuthnRegister,
+	PurposeWebAuthnDelete,
 	PurposeRecoveryOnlySet,
 	PurposeRecoveryHardenedSet,
 	PurposeEmailSmsSetup,
 	PurposeEmailSmsDisable,
+	PurposePhoneEnrollment,
+	PurposePhoneDisable,
 	PurposeBackupEmailSet,
 	PurposeRecoveryKeyReplace,
 	PurposeRecoveryKeyRemove,
@@ -113,11 +132,15 @@ var allPurposes = [...]Purpose{
 	PurposePasswordChange,
 	PurposeE2EEKeyReset,
 	PurposePurgeFenceDisable,
+	PurposeAccountErase,
+	PurposeSSOUnlink,
+	PurposeSSOTrustEnable,
 	PurposeSessionRevoke,
 	PurposeSessionsRevokeAll,
 	PurposeRevocationModeSet,
 	PurposeOwnershipTransfer,
 	PurposeOwnershipReverse,
+	PurposeOwnershipTransferConfirm,
 	PurposeDMPurge,
 	PurposeDMClear,
 	PurposeDMMessageDelete,
@@ -138,6 +161,15 @@ var allPurposes = [...]Purpose{
 	PurposeServerDelete,
 	PurposeChannelOverrideUpsert,
 	PurposeCategoryOverrideUpsert,
+	PurposeServerBillingCheckout,
+	PurposeServerBillingCancel,
+	PurposeServerVanityInviteSet,
+	PurposeServerVanityInviteDelete,
+	PurposeServerDirectoryUpdate,
+	PurposeServerDirectoryDelete,
+	PurposeServerDirectoryRotateInvite,
+	PurposeServerAfterburnerPoolCreate,
+	PurposeServerAfterburnerPoolCancel,
 }
 
 // ownRulePurposes are the routes stepup.VerifyOwnRuleTx guards: the only
@@ -181,6 +213,11 @@ var graceEligiblePurposes = [...]Purpose{
 	PurposeMemberKickPurge,
 	PurposeRoleDelete,
 	PurposeChannelExpirationShorten,
+	PurposeServerVanityInviteSet,
+	PurposeServerVanityInviteDelete,
+	PurposeServerDirectoryUpdate,
+	PurposeServerDirectoryDelete,
+	PurposeServerDirectoryRotateInvite,
 }
 
 // GraceEligible reports whether a step-up grace may cover p (see

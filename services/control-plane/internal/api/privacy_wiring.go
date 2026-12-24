@@ -2,14 +2,17 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasureclear"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/privacy"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -25,9 +28,16 @@ type erasureClearWiring struct {
 	secret  string
 }
 
+// erasureStepUpWiring is what account erasure needs to judge a fresh proof:
+// the MFA code verifier, and the sender of the email confirmation link.
+type erasureStepUpWiring struct {
+	mfaVerifier stepup.MFATxCodeVerifier
+	emailSender *email.Service
+}
+
 // buildPrivacyHandler constructs the privacy handler wired to the
 // account-deletion service. Telemetry-related wiring was removed in #758 (sub-epic G);
-// the handler now exposes only POST /api/v1/privacy/erase-account.
+// the handler now exposes only the account-erasure POST and its owned-server preview.
 //
 // It also returns the AccountService itself (#2447). The service is constructed
 // here rather than in NewRouter, so returning it is what lets the boot guard
@@ -39,9 +49,12 @@ func buildPrivacyHandler(
 	log *logger.Logger,
 	activityCleanup *users.Handler,
 	hub *websocket.Hub,
+	stepUp erasureStepUpWiring,
 	erasure erasureClearWiring,
 ) (*privacy.Handler, *users.AccountService) {
 	account := users.NewAccountService(db, log)
+	account.SetRedis(redisClient)
+	account.SetMFAVerifier(stepUp.mfaVerifier)
 	account.SetActivitySettingsCleanupHandler(activityCleanup)
 	// #2447: the erasure capture and the cross-replica clear publisher. Returned
 	// alongside the handler so the router's boot guard can interrogate the
@@ -55,19 +68,53 @@ func buildPrivacyHandler(
 	// itself rather than trusting that this line still exists.
 	account.SetAudienceFence(hub)
 	if hub != nil {
-		account.SetChannelDeletedBroadcaster(func(serverID, channelID string) {
-			serverUUID, err := uuid.Parse(serverID)
-			if err != nil {
-				if log != nil {
-					log.Error("erase-account: invalid deleted channel server", "error", err)
-				}
-				return
+		// The erasure's DM fences use the key_revocation shape the block
+		// reconciler sends (dmblock_wiring.go), after the commit.
+		account.SetDMKeyRevocationBroadcaster(erasureDMKeyRevocationBroadcaster(hub, log))
+		account.SetChannelDeletedBroadcaster(erasureChannelDeletedBroadcaster(hub, log))
+	}
+	handler := privacy.NewHandler(account, redisClient, log)
+	handler.SetErasureEmailSender(stepUp.emailSender)
+	handler.SetOwnedServersDB(db)
+	return handler, account
+}
+
+// erasureDMKeyRevocationBroadcaster sends the key_revocation cue for a DM key
+// fence an erasure committed, to the conversation's remaining participants.
+func erasureDMKeyRevocationBroadcaster(hub *websocket.Hub, log *logger.Logger) users.DMKeyRevocationBroadcaster {
+	return func(ctx context.Context, conversationID string, revokedEpoch int, reason string) {
+		conversation, err := uuid.Parse(conversationID)
+		if err != nil {
+			return
+		}
+		if !hub.BroadcastToDMParticipantsExceptContext(ctx, conversation, nil, websocket.OutgoingMessage{
+			Type: "key_revocation",
+			Data: map[string]interface{}{
+				"channel_id":    conversationID,
+				"revoked_epoch": revokedEpoch,
+				"new_epoch":     revokedEpoch + 1,
+				"reason":        reason,
+			},
+		}) && log != nil {
+			log.Error("erase-account: DM key revocation delivery failed", "failure_class", "key_revocation_delivery")
+		}
+	}
+}
+
+// erasureChannelDeletedBroadcaster sends channel_deleted for an incomplete
+// channel an erasure deleted, to its server's subscribers.
+func erasureChannelDeletedBroadcaster(hub *websocket.Hub, log *logger.Logger) users.ChannelDeletedBroadcaster {
+	return func(serverID, channelID string) {
+		serverUUID, err := uuid.Parse(serverID)
+		if err != nil {
+			if log != nil {
+				log.Error("erase-account: invalid deleted channel server", "error", err)
 			}
-			hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
-				Type: "channel_deleted",
-				Data: map[string]interface{}{"channel_id": channelID, "server_id": serverID},
-			})
+			return
+		}
+		hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
+			Type: "channel_deleted",
+			Data: map[string]interface{}{"channel_id": channelID, "server_id": serverID},
 		})
 	}
-	return privacy.NewHandler(account, redisClient, log), account
 }

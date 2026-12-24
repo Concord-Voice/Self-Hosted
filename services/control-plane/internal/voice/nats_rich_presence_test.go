@@ -20,6 +20,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	concordws "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -120,7 +121,7 @@ func connectVoiceWireClientAtURL(
 	require.Equal(t, http.StatusSwitchingProtocols, response.StatusCode)
 	require.Eventually(t, func() bool {
 		return hub.GetUserClientCount(uuid.MustParse(user.ID)) == 1
-	}, time.Second, 10*time.Millisecond)
+	}, voiceWireWait, 10*time.Millisecond)
 
 	// Replay only after the intended admission, without creating another client.
 	replay, replayResponse, replayErr := gorillaWS.DefaultDialer.Dial(wsURL, nil)
@@ -172,13 +173,18 @@ func newVoiceReplicaHub(
 	return hub, server.URL
 }
 
+// voiceWireWait bounds waits for a frame or close that must arrive. A loaded
+// runner can take seconds to deliver one; the size changes only how long a real
+// failure takes to report.
+const voiceWireWait = 15 * time.Second
+
 func waitForVoiceWireType(
 	t *testing.T,
 	conn *gorillaWS.Conn,
 	wantType string,
 ) voiceWireEnvelope {
 	t.Helper()
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	for {
 		var envelope voiceWireEnvelope
 		require.NoError(t, conn.ReadJSON(&envelope))
@@ -194,7 +200,7 @@ func waitForPrivateVoiceWireSender(
 	wantType, senderID string,
 ) voiceWireEnvelope {
 	t.Helper()
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	for {
 		var envelope voiceWireEnvelope
 		require.NoError(t, conn.ReadJSON(&envelope))
@@ -366,6 +372,13 @@ func TestPrivateCallCrossScopeMoveRefreshesOldScopeImmediately(t *testing.T) {
 			oldViewerConn := connectVoiceWireClient(t, ts, oldViewer)
 			synchronizeVoiceWireClient(t, moverConn)
 			synchronizeVoiceWireClient(t, oldViewerConn)
+			// The mover was in the call, so its client shows the old peer's badge.
+			require.NoError(t, ts.Hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
+				SenderID: oldPeerID, Category: presence.CategoryPrivateCall,
+				Payload:          json.RawMessage(`{"call_type":"dm","participant_count":2}`),
+				UpdatedAt:        oldAt.Unix(),
+				UpdateRecipients: map[uuid.UUID]bool{moverID: true},
+			}))
 
 			if eventKind == "join" {
 				sub.HandleJoined(mustJSON(t, map[string]interface{}{
@@ -555,7 +568,7 @@ func TestOwnershipTransfer_ReconcilesServerVoiceRecipients(t *testing.T) {
 		testhelpers.AuthHeaders(oldOwner.AccessToken))
 	require.Equal(t, http.StatusCreated, initiate.Code)
 	confirm := ts.DoRequest("POST", "/api/v1/servers/"+serverID+"/transfer-ownership/confirm",
-		nil, testhelpers.AuthHeaders(oldOwner.AccessToken))
+		map[string]interface{}{"password": testhelpers.TestAuthPlaintext}, testhelpers.AuthHeaders(oldOwner.AccessToken))
 	require.Equal(t, http.StatusOK, confirm.Code)
 	resolver := rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), logger.New("test-ownership-repro"))
 	oldVisible, visibilityErr := resolver.HasPermission(context.Background(), serverID, oldOwner.ID, channelID, rbac.PermViewVoiceChannels)
@@ -619,8 +632,8 @@ func TestOwnershipReversal_ReconcilesInverseRecipients(t *testing.T) {
 		map[string]interface{}{"target_user_id": newOwner.ID, "password": testhelpers.TestAuthPlaintext},
 		testhelpers.AuthHeaders(oldOwner.AccessToken))
 	require.Equal(t, http.StatusCreated, initiate.Code)
-	confirm := ts.DoRequest("POST", "/api/v1/servers/"+serverID+"/transfer-ownership/confirm", nil,
-		testhelpers.AuthHeaders(oldOwner.AccessToken))
+	confirm := ts.DoRequest("POST", "/api/v1/servers/"+serverID+"/transfer-ownership/confirm",
+		map[string]interface{}{"password": testhelpers.TestAuthPlaintext}, testhelpers.AuthHeaders(oldOwner.AccessToken))
 	require.Equal(t, http.StatusOK, confirm.Code)
 	_, err = receiveVoiceWireType(oldConn, sender.ID, "rich_presence_clear")
 	require.NoError(t, err)
@@ -998,12 +1011,18 @@ func TestVoiceLifecycle_TwoReplicaHubsConvergePrivateRoomTerminal(t *testing.T) 
 	})
 	winner.HandleRoomEmpty(roomEmpty)
 	loser.HandleRoomEmpty(roomEmpty)
-	require.Eventually(t, func() bool {
-		return replicaHub.GetUserClientCount(uuid.MustParse(caller.ID)) == 0 &&
-			replicaHub.GetUserClientCount(uuid.MustParse(peer.ID)) == 0
-	}, time.Second, 10*time.Millisecond,
-		"the replica that finds terminal rows already removed must reconnect local clients")
+	// The replica that finds the terminal rows already removed clears its own
+	// clients and keeps them connected.
+	waitForPrivateVoiceWireSender(t, peerConn, "rich_presence_clear", caller.ID)
+	waitForPrivateVoiceWireSender(t, callerConn, "rich_presence_clear", peer.ID)
+	for _, conn := range []*gorillaWS.Conn{callerConn, peerConn} {
+		synchronizeVoiceWireClient(t, conn)
+	}
 	require.Equal(t, 0, countDMVoiceParticipants(t, ts.DB, conversationID))
+	require.NoError(t, peerConn.Close())
+	require.Eventually(t, func() bool {
+		return replicaHub.GetUserClientCount(uuid.MustParse(peer.ID)) == 0
+	}, voiceWireWait, 10*time.Millisecond)
 
 	reconnectedPeer := connectVoiceWireClientAtURL(
 		t, ts, replicaHub, replicaURL, peer,
@@ -2727,7 +2746,7 @@ func TestUpsertServerVoiceParticipant_DoesNotPublishReplayBeforeCommit(t *testin
 		VALUES ($1, $2, $3, $3)
 	`, oldRoom, sender.ID, joinedAt)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_fail_voice_move_commit() RETURNS trigger AS $$
 		BEGIN
 			RAISE EXCEPTION 'simulated deferred voice move commit failure';
@@ -2740,7 +2759,7 @@ func TestUpsertServerVoiceParticipant_DoesNotPublishReplayBeforeCommit(t *testin
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(`
+		_, _ = testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_voice_move_commit ON voice_participants;
 			DROP FUNCTION IF EXISTS test_fail_voice_move_commit();
 		`)
@@ -3326,6 +3345,23 @@ func TestHandleHeartbeat_PrivateCallDoesNotResurrectParticipantAfterNewerLeft(t 
 }
 
 func TestHandleHeartbeat_ServerRestorationBroadcastsAuthoritativeBaseAndCount(t *testing.T) {
+	testServerJoinedBroadcast(t, true, false, false)
+}
+
+func TestHandleJoined_ServerBroadcastsParticipantMetadata(t *testing.T) {
+	testServerJoinedBroadcast(t, false, false, false)
+}
+
+func TestHandleJoined_LegacyRefreshBroadcastsParticipantMetadata(t *testing.T) {
+	testServerJoinedBroadcast(t, false, true, false)
+}
+
+func TestHandleJoined_LegacyRefreshDuplicateReplayBroadcastsParticipantMetadata(t *testing.T) {
+	testServerJoinedBroadcast(t, false, true, true)
+}
+
+func testServerJoinedBroadcast(t *testing.T, heartbeat, alreadyConnected, duplicate bool) {
+	t.Helper()
 	ts := testhelpers.SetupTestServer(t)
 	sub := newTestSubscriber(ts)
 	sender := ts.CreateTestUser(t, "rp_server_restore_sender")
@@ -3333,12 +3369,26 @@ func TestHandleHeartbeat_ServerRestorationBroadcastsAuthoritativeBaseAndCount(t 
 	serverID := ts.CreateTestServer(t, sender.ID, "RP Server Restore")
 	ts.AddMemberToServer(t, serverID, viewer.ID, "member")
 	channelID := ts.CreateVoiceChannel(t, serverID, "rp-server-restore")
-	_, err := ts.DB.Exec(`
+	_, err := ts.DB.Exec("UPDATE users SET display_name = 'Stored Name', avatar_url = '/avatar/test' WHERE id = $1", sender.ID)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec("UPDATE server_members SET server_muted = TRUE WHERE server_id = $1 AND user_id = $2", serverID, sender.ID)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`
 		INSERT INTO user_presence_settings
 			(user_id, master_enabled, server_voice_tier, server_voice_show_details)
 		VALUES ($1, TRUE, $2, TRUE)
 	`, sender.ID, presence.TierServers)
 	require.NoError(t, err)
+
+	eventAt := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Second)
+	joinedAt := eventAt
+	if alreadyConnected {
+		joinedAt = eventAt.Add(-time.Second)
+		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			"channelId": channelID, "userId": sender.ID, "timestamp": joinedAt.Format(time.RFC3339Nano),
+		}))
+		require.True(t, voiceParticipantExists(t, ts.DB, channelID, sender.ID))
+	}
 
 	conn := connectVoiceWireClient(t, ts, viewer)
 	require.NoError(t, conn.WriteJSON(map[string]interface{}{
@@ -3347,13 +3397,18 @@ func TestHandleHeartbeat_ServerRestorationBroadcastsAuthoritativeBaseAndCount(t 
 	}))
 	synchronizeVoiceWireClient(t, conn)
 
-	sub.HandleHeartbeat(mustJSON(t, map[string]interface{}{
-		"channelId": channelID,
-		"userIds":   []string{sender.ID},
-		"timestamp": time.Date(2026, 7, 15, 22, 30, 0, 0, time.UTC).Format(time.RFC3339Nano),
-	}))
+	event := map[string]interface{}{"channelId": channelID, "timestamp": eventAt.Format(time.RFC3339Nano)}
+	if heartbeat {
+		event["userIds"] = []string{sender.ID}
+		sub.HandleHeartbeat(mustJSON(t, event))
+	} else {
+		event["userId"] = sender.ID
+		event["username"] = "event_name"
+		event["displayName"] = "Event Name"
+		sub.HandleJoined(mustJSON(t, event))
+	}
 
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	gotJoined := false
 	gotCount := false
 	for !gotJoined || !gotCount {
@@ -3361,15 +3416,9 @@ func TestHandleHeartbeat_ServerRestorationBroadcastsAuthoritativeBaseAndCount(t 
 		require.NoError(t, conn.ReadJSON(&envelope))
 		switch envelope.Type {
 		case "voice_state_update":
-			if envelope.Data["action"] != "joined" || envelope.Data["user_id"] != sender.ID {
+			if !assertServerJoinedBroadcast(t, envelope, channelID, serverID, sender.ID, sender.Username, joinedAt, eventAt) {
 				continue
 			}
-			require.Equal(t, channelID, envelope.Data["channel_id"])
-			require.Equal(t, serverID, envelope.Data["server_id"])
-			_, hasUsername := envelope.Data["username"]
-			_, hasDisplayName := envelope.Data["display_name"]
-			require.False(t, hasUsername, "heartbeat recovery must not trust event username metadata")
-			require.False(t, hasDisplayName, "heartbeat recovery must not trust event display metadata")
 			gotJoined = true
 		case "server_voice_counts":
 			counts, ok := envelope.Data["counts"].(map[string]interface{})
@@ -3380,6 +3429,145 @@ func TestHandleHeartbeat_ServerRestorationBroadcastsAuthoritativeBaseAndCount(t 
 		}
 	}
 	require.True(t, voiceParticipantExists(t, ts.DB, channelID, sender.ID))
+	if !duplicate {
+		return
+	}
+
+	sub.HandleJoined(mustJSON(t, event))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
+	for {
+		var envelope voiceWireEnvelope
+		require.NoError(t, conn.ReadJSON(&envelope))
+		if assertServerJoinedBroadcast(t, envelope, channelID, serverID, sender.ID, sender.Username, joinedAt, eventAt) {
+			return
+		}
+	}
+}
+
+func assertServerJoinedBroadcast(
+	t *testing.T,
+	envelope voiceWireEnvelope,
+	channelID, serverID, userID, username string,
+	joinedAt, eventAt time.Time,
+) bool {
+	t.Helper()
+	if envelope.Type != "voice_state_update" || envelope.Data["action"] != "joined" || envelope.Data["user_id"] != userID {
+		return false
+	}
+	require.Equal(t, channelID, envelope.Data["channel_id"])
+	require.Equal(t, serverID, envelope.Data["server_id"])
+	require.Equal(t, username, envelope.Data["username"])
+	require.Equal(t, "Stored Name", envelope.Data["display_name"])
+	require.Equal(t, "/avatar/test", envelope.Data["avatar_url"])
+	for _, key := range []string{"is_muted", "is_deafened", "is_video_on", "is_screen_sharing", "server_deafened"} {
+		require.Equal(t, false, envelope.Data[key], key)
+	}
+	require.Equal(t, true, envelope.Data["server_muted"])
+	require.Equal(t, "connected", envelope.Data["connection_state"])
+	require.Equal(t, joinedAt.Format(time.RFC3339Nano), envelope.Data["joined_at"])
+	require.Equal(t, float64(eventAt.UnixMicro()), envelope.Data["event_ts_us"])
+	return true
+}
+
+// requireVoiceWireClosedWithoutBroadcast reads conn until the fail-closed
+// disconnect ends it, and fails on any frame except two that say nothing about
+// the voice join. The hub computes a new client's presence audience
+// asynchronously, so the viewer's own "online" frame can arrive after
+// subscribeVoiceWireServer returns and before the disconnect. The debounced
+// server_online_counts frame that follows a presence change can too. Every other
+// frame, including a voice_state_update or server_voice_counts for the join,
+// fails the test. The window ends only on the abnormal close: a read timeout or
+// any other error fails.
+func requireVoiceWireClosedWithoutBroadcast(t *testing.T, conn *gorillaWS.Conn, senderID string) {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
+	for {
+		var envelope voiceWireEnvelope
+		err := conn.ReadJSON(&envelope)
+		if err != nil {
+			var closeErr *gorillaWS.CloseError
+			require.ErrorAs(t, err, &closeErr)
+			require.Equal(t, gorillaWS.CloseAbnormalClosure, closeErr.Code)
+			return
+		}
+		if envelope.Type == "server_online_counts" ||
+			(envelope.Type == "presence" && envelope.Data["user_id"] != senderID) {
+			continue
+		}
+		require.Failf(t, "unexpected frame before fail-closed disconnect",
+			"type=%s data=%v", envelope.Type, envelope.Data)
+	}
+}
+
+func TestHandleJoined_LegacyServerMetadataFailureRollsBackWithoutBroadcast(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	hook, db := stmthook.Open(t)
+	sub := newTestSubscriberWithVoiceDB(ts, db)
+	user := ts.CreateTestUser(t, "voice_metadata_failure")
+	viewer := ts.CreateTestUser(t, "voice_metadata_viewer")
+	serverID := ts.CreateTestServer(t, user.ID, "Voice metadata failure")
+	ts.AddMemberToServer(t, serverID, viewer.ID, "member")
+	channelID := ts.CreateVoiceChannel(t, serverID, "voice")
+	conn := connectVoiceWireClient(t, ts, viewer)
+	subscribeVoiceWireServer(t, conn, serverID)
+
+	fault := errors.New("injected metadata query failure")
+	hook.Arm([]string{"WITH prior_target AS MATERIALIZED", "LEFT JOIN server_members sm"}, nil, fault)
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": channelID, "userId": user.ID, "timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+	}))
+
+	seen, _ := hook.Report()
+	require.Equal(t, 2, seen, "expected the move query followed by the metadata query")
+	require.False(t, voiceParticipantExists(t, ts.DB, channelID, user.ID))
+	requireVoiceWireClosedWithoutBroadcast(t, conn, user.ID)
+}
+
+func TestHandleJoined_LegacyServerCommitFailureDoesNotBroadcast(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	sub := newTestSubscriber(ts)
+	sender := ts.CreateTestUser(t, "voice_commit_failure_sender")
+	viewer := ts.CreateTestUser(t, "voice_commit_failure_viewer")
+	serverID := ts.CreateTestServer(t, sender.ID, "Voice commit failure")
+	ts.AddMemberToServer(t, serverID, viewer.ID, "member")
+	channelID := ts.CreateVoiceChannel(t, serverID, "voice")
+	_, err := ts.DB.Exec(
+		`INSERT INTO user_presence_settings
+			(user_id, master_enabled, server_voice_tier, server_voice_show_details)
+		VALUES ($1, TRUE, $2, TRUE)`,
+		sender.ID, presence.TierServers,
+	)
+	require.NoError(t, err)
+	_, err = testhelpers.AdminDB(t).Exec(`
+		CREATE FUNCTION test_fail_legacy_voice_join_commit() RETURNS trigger AS $$
+		BEGIN
+			RAISE EXCEPTION 'simulated legacy voice join commit failure';
+		END;
+		$$ LANGUAGE plpgsql;
+		CREATE CONSTRAINT TRIGGER test_fail_legacy_voice_join_commit
+			AFTER INSERT OR UPDATE ON voice_participants
+			DEFERRABLE INITIALLY DEFERRED
+			FOR EACH ROW EXECUTE FUNCTION test_fail_legacy_voice_join_commit();
+	`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = testhelpers.AdminDB(t).Exec(`
+			DROP TRIGGER IF EXISTS test_fail_legacy_voice_join_commit ON voice_participants;
+			DROP FUNCTION IF EXISTS test_fail_legacy_voice_join_commit();
+		`)
+	})
+	conn := connectVoiceWireClient(t, ts, viewer)
+	subscribeVoiceWireServer(t, conn, serverID)
+
+	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		"channelId": channelID,
+		"userId":    sender.ID,
+		"username":  "legacy_event_name",
+		"timestamp": time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano),
+	}))
+
+	require.False(t, voiceParticipantExists(t, ts.DB, channelID, sender.ID))
+	requireVoiceWireClosedWithoutBroadcast(t, conn, sender.ID)
 }
 
 func TestHandleHeartbeat_PrivateCallRestorationBroadcastsAuthoritativeBase(t *testing.T) {
@@ -3491,7 +3679,7 @@ func TestHandleHeartbeat_ReconciliationErrorDisconnectsAllClients(t *testing.T) 
 	)
 	require.NoError(t, err)
 	require.True(t, claimed)
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_fail_server_voice_delete() RETURNS trigger AS $$
 		BEGIN
 			RAISE EXCEPTION 'simulated server voice participant delete failure';
@@ -3504,7 +3692,7 @@ func TestHandleHeartbeat_ReconciliationErrorDisconnectsAllClients(t *testing.T) 
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(`
+		_, _ = testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_server_voice_delete ON voice_participants;
 			DROP FUNCTION IF EXISTS test_fail_server_voice_delete();
 		`)

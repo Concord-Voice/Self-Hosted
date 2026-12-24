@@ -10,7 +10,7 @@ Read this before any mutating phase. It defines what each mode is allowed to do,
 | 1 Catalog | run | run | run |
 | 2 Cluster | run | run | run |
 | 3 Consolidate (close dupes) | **apply** (within caps) | plan only | **digest → wait** |
-| 4 Tracker `/issue-creation` | **apply** (Status=Triage) | plan only | **digest → wait** |
+| 4 Tracker `/issue-creation` | **apply** via `/issue-creation --unattended` (Status=Triage; each checkpoint logged in the digest) | plan only | **digest → wait** |
 | 5 Public tracking note | apply | plan only | apply (additive) |
 | 6 Reverse sync (close public) | **apply** (within caps) | plan only | **digest → wait** |
 | 6.5 Known Issues regen | apply (additive) | plan only (print body) | apply (additive) |

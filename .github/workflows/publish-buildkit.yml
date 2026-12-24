@@ -1,0 +1,205 @@
+name: Validate and publish Concord-built BuildKit
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/publish-buildkit.yml
+      - .github/ci/docker-engine-packages.lock
+      - infrastructure/docker/buildkit/**
+      - scripts/buildkit/**
+      - scripts/ci/*buildkit*
+      - scripts/ci/check-oci-tag.sh
+      - scripts/ci/install-docker-engine.sh
+      - scripts/ci/require-docker-engine.sh
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full protected-main SHA approved for release publication
+        required: true
+        type: string
+      reason:
+        description: Release approval and corresponding-source distribution record
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  native:
+    name: Validate exact BuildKit images on native ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Validate dispatch scope
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          RELEASE_REASON: ${{ inputs.reason }}
+        run: |
+          test "$GITHUB_REPOSITORY" = Concord-Voice/Self-Hosted
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_REF_PROTECTED" = true
+          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+          [[ $RELEASE_REASON =~ [^[:space:]] ]]
+      - name: Checkout exact source
+        # pragma: allowlist nextline secret
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install locked Docker Engine and native test tooling
+        env:
+          ARCHITECTURE: ${{ matrix.arch }}
+        run: bash scripts/ci/install-buildkit-engine.sh "$ARCHITECTURE"
+      - name: Set up ORAS for the read-only MinIO source smoke check
+        # pragma: allowlist nextline secret
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: 1.3.3
+      - name: Build, run and scan both variants
+        env:
+          ARCHITECTURE: ${{ matrix.arch }}
+        run: bash scripts/ci/validate-buildkit-native.sh "$ARCHITECTURE" "$RUNNER_TEMP/buildkit-native"
+      - name: Keep OCI archives and native scan evidence
+        if: success()
+        # pragma: allowlist nextline secret
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: buildkit-native-${{ github.run_attempt }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/buildkit-native
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: Keep failing native validation evidence
+        if: failure()
+        # pragma: allowlist nextline secret
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: buildkit-failed-${{ github.run_attempt }}-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/buildkit-native/**/*.json
+            ${{ runner.temp }}/buildkit-native/native.log
+            ${{ runner.temp }}/buildkit-native/minio.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  source:
+    name: Collect corresponding source for the four exact image inventories
+    needs: native
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'Concord-Voice/Self-Hosted' && github.ref == 'refs/heads/main' && github.ref_protected && github.sha == inputs.expected_sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout the same exact source
+        # pragma: allowlist nextline secret
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download this run attempt's immutable native artifacts
+        # pragma: allowlist nextline secret
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: buildkit-native-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/native-artifacts
+      - name: Collect and verify corresponding source
+        run: |
+          python3 scripts/ci/buildkit-release.py inventory "$RUNNER_TEMP/native-artifacts" "$RUNNER_TEMP/inventory" "$GITHUB_RUN_ATTEMPT"
+          python3 scripts/buildkit/corresponding-source.py collect --inventory-dir "$RUNNER_TEMP/inventory" --output-dir "$RUNNER_TEMP/source-bundle"
+          python3 scripts/buildkit/corresponding-source.py verify --inventory-dir "$RUNNER_TEMP/inventory" --output-dir "$RUNNER_TEMP/source-bundle"
+      - name: Keep the verified source archive and checksum
+        # pragma: allowlist nextline secret
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: buildkit-source-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/source-bundle
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  publish:
+    name: Publish only native-tested BuildKit OCI content
+    needs: [native, source]
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'Concord-Voice/Self-Hosted' && github.ref == 'refs/heads/main' && github.ref_protected && github.sha == inputs.expected_sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    concurrency:
+      group: publish-concord-buildkit
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    env:
+      EXPECTED_SHA: ${{ inputs.expected_sha }}
+    steps:
+      - name: Checkout the same exact source
+        # pragma: allowlist nextline secret
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download this run attempt's immutable native artifacts
+        # pragma: allowlist nextline secret
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: buildkit-native-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/native-artifacts
+      - name: Download this run attempt's immutable corresponding-source artifact
+        # pragma: allowlist nextline secret
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: buildkit-source-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/source-bundle
+      - name: Verify archive and evidence digests and assemble OCI indices
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          python3 scripts/ci/buildkit-release.py prepare "$RUNNER_TEMP/native-artifacts" "$RUNNER_TEMP/publication" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$EXPECTED_SHA"
+          python3 scripts/ci/buildkit-release.py inventory "$RUNNER_TEMP/native-artifacts" "$RUNNER_TEMP/inventory" "$GITHUB_RUN_ATTEMPT"
+          python3 scripts/buildkit/corresponding-source.py verify --inventory-dir "$RUNNER_TEMP/inventory" --output-dir "$RUNNER_TEMP/source-bundle"
+      - name: Set up ORAS
+        # pragma: allowlist nextline secret
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: 1.3.3
+      - name: Log in to GHCR in the publishing job
+        # pragma: allowlist nextline secret
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish and read back corresponding source, then stage tested OCI and SBOMs
+        id: staged
+        run: bash scripts/ci/publish-buildkit.sh stage "$RUNNER_TEMP/publication" "$RUNNER_TEMP/native-artifacts" "$RUNNER_TEMP/source-bundle"
+      - name: Attest the regular BuildKit OCI index
+        # pragma: allowlist nextline secret
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/concord-voice/buildkit
+          subject-digest: ${{ steps.staged.outputs.buildkit }}
+          push-to-registry: true
+      - name: Attest the rootless BuildKit OCI index
+        # pragma: allowlist nextline secret
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/concord-voice/buildkit
+          subject-digest: ${{ steps.staged.outputs.rootless }}
+          push-to-registry: true
+      - name: Publish and anonymously verify both immutable release tags
+        run: bash scripts/ci/publish-buildkit.sh promote "$RUNNER_TEMP/publication"

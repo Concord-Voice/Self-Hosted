@@ -12,7 +12,7 @@ import (
 )
 
 func TestMigration000153_DirectBlockedFriendshipInsertIsRejected(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	a := testhelpers.CreateUser(t, db)
 	b := testhelpers.CreateUser(t, db)
@@ -33,7 +33,7 @@ func TestMigration000153_DirectBlockedFriendshipInsertIsRejected(t *testing.T) {
 }
 
 func TestMigration000153_DirectAcceptedToBlockedUpdateIsRejected(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	a := testhelpers.CreateUser(t, db)
 	b := testhelpers.CreateUser(t, db)
@@ -52,7 +52,7 @@ func TestMigration000153_DirectAcceptedToBlockedUpdateIsRejected(t *testing.T) {
 }
 
 func TestMigration000153_BlockedFriendshipIDChangeWithoutMarkerIsRejected(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	a := testhelpers.CreateUser(t, db)
 	b := testhelpers.CreateUser(t, db)
@@ -85,7 +85,7 @@ func TestMigration000153_BlockedFriendshipIDChangeWithoutMarkerIsRejected(t *tes
 }
 
 func TestMigration000153_BlockedFriendshipIDChangeWithCurrentMarkerIsAccepted(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	a := testhelpers.CreateUser(t, db)
 	b := testhelpers.CreateUser(t, db)
@@ -113,7 +113,7 @@ func TestMigration000153_BlockedFriendshipIDChangeWithCurrentMarkerIsAccepted(t 
 }
 
 func TestMigration000153_CurrentWriterMarkerPreservesDirectionalAuthority(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	a := testhelpers.CreateUser(t, db)
 	b := testhelpers.CreateUser(t, db)
@@ -143,7 +143,7 @@ func TestMigration000153_CurrentWriterMarkerPreservesDirectionalAuthority(t *tes
 }
 
 func TestMigration000153_CurrentWriterMarkerInsideSavepointIsAccepted(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	a := testhelpers.CreateUser(t, db)
 	b := testhelpers.CreateUser(t, db)
@@ -166,7 +166,7 @@ func TestMigration000153_CurrentWriterMarkerInsideSavepointIsAccepted(t *testing
 }
 
 func TestMigration000153_RolledBackMarkerDoesNotSatisfyBlockedFriendship(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	a := testhelpers.CreateUser(t, db)
 	b := testhelpers.CreateUser(t, db)
@@ -189,7 +189,7 @@ func TestMigration000153_RolledBackMarkerDoesNotSatisfyBlockedFriendship(t *test
 }
 
 func TestMigration000153_BlockedToBlockedCannotReuseStaleMarker(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	a := testhelpers.CreateUser(t, db)
 	b := testhelpers.CreateUser(t, db)
@@ -218,7 +218,7 @@ func TestMigration000153_BlockedToBlockedCannotReuseStaleMarker(t *testing.T) {
 }
 
 func TestMigration000153_BlockThenUnblockInOneTransactionIsSafe(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	a := testhelpers.CreateUser(t, db)
 	b := testhelpers.CreateUser(t, db)
@@ -235,7 +235,7 @@ func TestMigration000153_BlockThenUnblockInOneTransactionIsSafe(t *testing.T) {
 }
 
 func TestMigration000153_BlockThenDeleteInOneTransactionIsSafe(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	a := testhelpers.CreateUser(t, db)
 	b := testhelpers.CreateUser(t, db)
@@ -250,7 +250,7 @@ func TestMigration000153_BlockThenDeleteInOneTransactionIsSafe(t *testing.T) {
 }
 
 func TestMigration000153_DifferentPairMarkerDoesNotSatisfyBlockedPair(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	a := testhelpers.CreateUser(t, db)
 	b := testhelpers.CreateUser(t, db)
@@ -277,7 +277,7 @@ func TestMigration000153_DifferentPairMarkerDoesNotSatisfyBlockedPair(t *testing
 }
 
 func TestMigration000153_CleanOld130UpgradeRestoresStrongFence(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	tx, err := db.BeginTx(t.Context(), nil)
 	require.NoError(t, err)
@@ -321,7 +321,7 @@ func TestMigration000153_Old130BlockedStateFailsClosed(t *testing.T) {
 			name = "with marker"
 		}
 		t.Run(name, func(t *testing.T) {
-			db, cleanup := testhelpers.SetupTestDB(t)
+			db, cleanup := setupOwnerDB(t)
 			defer cleanup()
 			a := testhelpers.CreateUser(t, db)
 			b := testhelpers.CreateUser(t, db)
@@ -370,7 +370,7 @@ func TestMigration000153_Old130BlockedStateFailsClosed(t *testing.T) {
 }
 
 func TestMigration000153_IncompatiblePreexistingStampColumnIsRejected(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	tx, err := db.BeginTx(t.Context(), nil)
 	require.NoError(t, err)
@@ -392,7 +392,7 @@ func TestMigration000153_IncompatiblePreexistingStampColumnIsRejected(t *testing
 }
 
 func TestMigration000153_DownRetainsStrongFence(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	a := testhelpers.CreateUser(t, db)
 	b := testhelpers.CreateUser(t, db)

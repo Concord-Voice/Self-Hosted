@@ -86,10 +86,12 @@ func (a *AuditWriter) Log(ctx context.Context, serverID string, actorID *string,
 func (a *AuditWriter) emitAuditCommitted(ctx context.Context, action, evidenceRef string) {
 	switch action {
 	case "role_created", "role_updated", "role_deleted", "roles_reordered", "role_assigned", "role_unassigned",
-		"channel_override_created", "channel_override_updated", "channel_override_deleted",
+		"channel_override_created", "channel_override_updated", "channel_override_deleted", "channel_override_administrator_revoked",
 		"category_override_created", "category_override_updated", "category_override_deleted", "channel_sync_updated",
+		"channel_updated", "channel_deleted", "channel_expiration_updated",
 		"member_timed_out", "member_timeout_removed", "member_banned", "member_updated", "member_removed", "member_left", "member_unbanned",
-		"ownership_transfer_initiated", "ownership_transfer_cancelled", "ownership_transfer_reversed", "ownership_transferred", "voice_member_moved":
+		"ownership_transfer_initiated", "ownership_transfer_cancelled", "ownership_transfer_reversed", "ownership_transferred", "voice_member_moved",
+		"voice_moderation_any_rank":
 		a.securityEventEmitter().Emit(ctx, securityevent.Event{
 			EventType: securityevent.EventAudit, Outcome: securityevent.OutcomeSuccess,
 			Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonAuditCommitted, EvidenceRef: evidenceRef,

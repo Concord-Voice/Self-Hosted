@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -101,7 +100,7 @@ func TestMigration000135_FilesAndSchemaLock(t *testing.T) {
 // TestMigration000135_UpDownReUp proves the constraint actually gates the keys in
 // both directions against a real database, rather than merely reading as if it does.
 func TestMigration000135_UpDownReUp(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 	tx, err := ts.DB.BeginTx(ctx, nil)
 	require.NoError(t, err)

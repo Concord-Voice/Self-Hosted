@@ -15,7 +15,8 @@ allowed-tools:
 # IPC Channel Audit
 
 Audit the Electron IPC surface for completeness and security per
-the repo's own `.claude/rules/electron.md` when it has one (the tooling does not ship that
+the repo's own Electron rule file when it has one (`.claude/rules/electron.md` or
+`.claude/rules/domains/electron.md`) (the tooling does not ship that
 file; without it, the Background rules below are the baseline). This skill is read-only by default; pass
 `--fix` to have Claude propose patches for any gaps found.
 
@@ -30,7 +31,7 @@ Args: $0
 
 ## Background (Read First)
 
-The baseline (a repo's `.claude/rules/electron.md`, when present, adds to it):
+The baseline (a repo's Electron rule file, when present, adds to it):
 - All renderer→main IPC goes through `src/preload/` via `contextBridge.exposeInMainWorld`
 - Main-process handlers MUST validate `event.senderFrame.url` before processing
 - No `@electron/remote`, no `nodeIntegration`, sandbox ON, contextIsolation ON
@@ -118,7 +119,7 @@ Total: 7 channels, 1 CRITICAL, 1 LOW, 1 dead
 ### Findings
 For each non-✓ row, print:
 - `file:line` of the handler
-- the rule from `.claude/rules/electron.md`
+- the rule from the repo's Electron rule file, or the baseline above
 - severity and fix
 
 ## Severity Scale

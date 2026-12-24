@@ -32,6 +32,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/feedbackscreenshots"
 	invitecodes "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/invites"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
@@ -74,6 +75,13 @@ func mediaTestRedis(t *testing.T) *redis.Client {
 // internal/testhelpers import cycle described above.
 func mediaBrokenResolver(t *testing.T, rdb *redis.Client) *rbac.Resolver {
 	t.Helper()
+	return rbac.NewResolver(closedTestDB(t), rbac.NewPermissionCache(rdb), logger.New("test"))
+}
+
+// closedTestDB returns a *sql.DB that has already been closed, so every query
+// on it fails. Used to force the database-error branches.
+func closedTestDB(t *testing.T) *sql.DB {
+	t.Helper()
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		dbURL = defaultTestDatabaseURL // existing package var (assembled from parts)
@@ -81,7 +89,7 @@ func mediaBrokenResolver(t *testing.T, rdb *redis.Client) *rbac.Resolver {
 	closed, err := sql.Open("postgres", dbURL)
 	require.NoError(t, err)
 	require.NoError(t, closed.Close())
-	return rbac.NewResolver(closed, rbac.NewPermissionCache(rdb), logger.New("test"))
+	return closed
 }
 
 // freeTierStub satisfies entitlements.TierResolver and always returns TierFree.
@@ -855,18 +863,18 @@ func TestProfileUploadWithLiveTombstonePerformsNoPut(t *testing.T) {
 	assert.Equal(t, 1, obligationCountForKey(t, ts.db, legacyKey))
 }
 
-func installTier1MetadataFailure(t *testing.T, db *sql.DB) func() {
+func installTier1MetadataFailure(t *testing.T, _ *sql.DB) func() {
 	t.Helper()
-	_, err := db.Exec(`CREATE OR REPLACE FUNCTION test_tier1_metadata_failure() RETURNS trigger AS $$
+	_, err := ownerPool(t).Exec(`CREATE OR REPLACE FUNCTION test_tier1_metadata_failure() RETURNS trigger AS $$
 	BEGIN RAISE EXCEPTION 'forced metadata failure'; END; $$ LANGUAGE plpgsql`)
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE TRIGGER test_tier1_metadata_failure_trigger BEFORE INSERT OR UPDATE ON media_files FOR EACH ROW EXECUTE FUNCTION test_tier1_metadata_failure()`)
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER test_tier1_metadata_failure_trigger BEFORE INSERT OR UPDATE ON media_files FOR EACH ROW EXECUTE FUNCTION test_tier1_metadata_failure()`)
 	require.NoError(t, err)
 	return func() {
-		if _, dropErr := db.Exec(`DROP TRIGGER IF EXISTS test_tier1_metadata_failure_trigger ON media_files`); dropErr != nil {
+		if _, dropErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS test_tier1_metadata_failure_trigger ON media_files`); dropErr != nil {
 			t.Errorf("drop test trigger: %v", dropErr)
 		}
-		if _, dropErr := db.Exec(`DROP FUNCTION IF EXISTS test_tier1_metadata_failure()`); dropErr != nil {
+		if _, dropErr := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS test_tier1_metadata_failure()`); dropErr != nil {
 			t.Errorf("drop test function: %v", dropErr)
 		}
 	}
@@ -1216,6 +1224,30 @@ func TestUploadAttachment_Resolver_OwnerSucceeds(t *testing.T) {
 	assert.Equal(t, http.StatusCreated, w.Code, "body: %s", w.Body.String())
 }
 
+// A member holding only view+send+attach (no administrator bit, not the owner)
+// uploads successfully with a real resolver. This is the lock on the upload
+// path's `required == 0` arm in channelAccessAllowed: Has(0) is false for a
+// non-administrator, so dropping that arm answers every such upload 403.
+func TestUploadAttachment_Resolver_NonAdminMemberSucceeds(t *testing.T) {
+	ts := resolverTestSetup(t)
+	owner := ts.createTestUser(t, "attach_res_nonadmin_owner")
+	member := ts.createTestUser(t, "attach_res_nonadmin_member")
+	serverID := ts.createTestServer(t, owner, "Attach NonAdmin Server")
+	channelID := ts.createTestChannel(t, serverID, "res-nonadmin")
+	addMember(t, ts, serverID, member)
+	ts.createTestRoleWithPerms(t, serverID, member, "uploader", rbac.PermViewTextChannels|rbac.PermSendMessages|rbac.PermAttachFiles)
+
+	body, ct := multipartBody(t, "file", fileEncryptedBin, []byte("ciphertext"), map[string]string{
+		"channel_id":  channelID,
+		"file_type":   "file",
+		"mime_type":   mimeOctetStream,
+		"key_version": "1",
+	})
+	w := ts.doMultipart(ts.handler.UploadAttachment, "POST", pathUploadAttachment, member, body, ct)
+
+	assert.Equal(t, http.StatusCreated, w.Code, "body: %s", w.Body.String())
+}
+
 // CV-CAN-004: with a real resolver, a member with no RBAC role (no SEND) is
 // rejected — exercises the `!hasPerm` 403 branch of checkSendPermission.
 func TestUploadAttachment_Resolver_NoSendPermission403(t *testing.T) {
@@ -1534,7 +1566,7 @@ func TestDownloadAttachmentMembershipRequired(t *testing.T) {
 	// Outsider tries to download
 	w := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, outsider, gin.Params{{Key: "file_id", Value: fileID}})
 
-	assert.Equal(t, http.StatusForbidden, w.Code)
+	requireDeniedAsMissing(t, ts, outsider, w)
 }
 
 func TestDownloadAttachmentSuccess(t *testing.T) {
@@ -1547,8 +1579,8 @@ func TestDownloadAttachmentSuccess(t *testing.T) {
 	storageKey := fmt.Sprintf(fmtAttachmentsKey, fileID)
 	require.NoError(t, ts.store.PutObject(context.TODO(), storageKey, bytes.NewReader([]byte("ciphertext")), 10, mimeOctetStream))
 	_, err := ts.db.Exec(
-		`INSERT INTO media_files (id, uploader_id, file_type, media_tier, mime_type, file_size, storage_key, key_version, channel_id)
-		 VALUES ($1, $2, 'photo', 2, 'image/jpeg', 10, $3, 1, $4)`,
+		`INSERT INTO media_files (id, uploader_id, file_type, media_tier, mime_type, file_size, storage_key, key_version, channel_id, e2ee_format)
+		 VALUES ($1, $2, 'photo', 2, 'image/jpeg', 10, $3, 1, $4, 'attachment-v4')`,
 		fileID, owner, storageKey, channelID,
 	)
 	require.NoError(t, err)
@@ -1558,7 +1590,94 @@ func TestDownloadAttachmentSuccess(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, mimeOctetStream, w.Header().Get("Content-Type"))
 	assert.Equal(t, "image/jpeg", w.Header().Get("X-File-Mime-Type"))
+	assert.Equal(t, "attachment-v4", w.Header().Get(middleware.FileE2EEFormatHeader))
+	assert.Equal(t, owner, w.Header().Get(middleware.FileUploaderIDHeader))
+	assert.Equal(t, "channel", w.Header().Get(middleware.FileScopeHeader))
+	assert.Equal(t, channelID, w.Header().Get(middleware.FileScopeIDHeader))
 	assert.Equal(t, "ciphertext", w.Body.String())
+}
+
+// slowStore serves an object that takes longer to read than the HTTP server's
+// WriteTimeout, as a large file on a slow link does.
+type slowStore struct {
+	*mockStore
+	delay time.Duration
+}
+
+type slowReader struct {
+	io.ReadCloser
+	delay time.Duration
+}
+
+func (s slowStore) GetObject(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	r, ct, err := s.mockStore.GetObject(ctx, key)
+	return slowReader{r, s.delay}, ct, err
+}
+
+func (r slowReader) Read(p []byte) (int, error) {
+	time.Sleep(r.delay)
+	return r.ReadCloser.Read(p)
+}
+
+func TestDownloadAttachmentOutlivesServerWriteTimeout(t *testing.T) {
+	ts := setupMediaTest(t)
+	owner := ts.createTestUser(t, "slowdownload")
+	channelID := ts.createTestChannel(t, ts.createTestServer(t, owner, "Slow Server"), "downloads")
+	fileID := uuid.New().String()
+	storageKey := fmt.Sprintf(fmtAttachmentsKey, fileID)
+	require.NoError(t, ts.store.PutObject(t.Context(), storageKey, bytes.NewReader([]byte("ciphertext")), 10, mimeOctetStream))
+	_, err := ts.db.Exec(
+		`INSERT INTO media_files (id, uploader_id, file_type, media_tier, mime_type, file_size, storage_key, key_version, channel_id)
+		 VALUES ($1, $2, 'file', 2, 'application/octet-stream', 10, $3, 1, $4)`,
+		fileID, owner, storageKey, channelID)
+	require.NoError(t, err)
+
+	const writeTimeout = 200 * time.Millisecond
+	h := NewHandler(ts.db, slowStore{ts.store, 2 * writeTimeout}, logger.New("test"), &config.Config{}, nil, freeTierStub{})
+	router := gin.New()
+	router.GET("/:file_id", func(c *gin.Context) {
+		c.Set("user_id", owner)
+		testdb.AttachRememberedActor(c, owner)
+		h.DownloadAttachment(c)
+	})
+	srv := httptest.NewUnstartedServer(router)
+	srv.Config.WriteTimeout = writeTimeout
+	srv.Start()
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL + "/" + fileID)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "ciphertext", string(got))
+}
+
+// A DM-scoped download names the conversation as its candidate scope, and a
+// legacy row with no stored format sends no format header at all.
+func TestDownloadAttachmentDMScopeHeaders(t *testing.T) {
+	ts := setupMediaTest(t)
+	uploader := ts.createTestUser(t, "dmscopeuploader")
+	peer := ts.createTestUser(t, "dmscopepeer")
+	convID := ts.createTestDMConversation(t, uploader, peer)
+	fileID, _ := insertDMDownloadFixture(t, ts, uploader, convID, []byte("dm-bytes"))
+	download := func() *httptest.ResponseRecorder {
+		return ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, peer, gin.Params{{Key: "file_id", Value: fileID}})
+	}
+
+	w := download()
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, uploader, w.Header().Get(middleware.FileUploaderIDHeader))
+	assert.Equal(t, "dm", w.Header().Get(middleware.FileScopeHeader))
+	assert.Equal(t, convID, w.Header().Get(middleware.FileScopeIDHeader))
+	_, present := w.Header()[http.CanonicalHeaderKey(middleware.FileE2EEFormatHeader)]
+	assert.False(t, present, "a legacy row must not send a format header")
+
+	_, err := ts.db.Exec(`UPDATE media_files SET e2ee_format = 'attachment-v4' WHERE id = $1`, fileID)
+	require.NoError(t, err)
+	w = download()
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "attachment-v4", w.Header().Get(middleware.FileE2EEFormatHeader))
 }
 
 func insertDMDownloadFixture(t *testing.T, ts *testSetup, uploader, conversationID string, payload []byte) (fileID, messageID string) {
@@ -1612,7 +1731,7 @@ func TestDownloadAttachmentDMVisibility_PinnedMessageUnderClearRange(t *testing.
 	_, err = ts.db.Exec(`UPDATE dm_messages SET pinned_at = NULL, pinned_by = NULL WHERE id = $1`, messageID)
 	require.NoError(t, err)
 	unpinned := download()
-	assert.Equal(t, http.StatusForbidden, unpinned.Code)
+	requireDeniedAsMissing(t, ts, actor, unpinned)
 	assert.False(t, bytes.Contains(unpinned.Body.Bytes(), []byte("pinned-bytes")))
 }
 
@@ -1626,7 +1745,7 @@ func TestDownloadAttachmentDMVisibility(t *testing.T) {
 		hideDMMessageForDownload(t, ts, actor, convID, time.Unix(0, 0), time.Now().Add(time.Minute), true)
 
 		actorResponse := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, actor, gin.Params{{Key: "file_id", Value: fileID}})
-		assert.Equal(t, http.StatusForbidden, actorResponse.Code)
+		requireDeniedAsMissing(t, ts, actor, actorResponse)
 		assert.False(t, bytes.Contains(actorResponse.Body.Bytes(), []byte("dm-secret")))
 		peerResponse := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, peer, gin.Params{{Key: "file_id", Value: fileID}})
 		assert.Equal(t, http.StatusOK, peerResponse.Code)
@@ -1640,14 +1759,14 @@ func TestDownloadAttachmentDMVisibility(t *testing.T) {
 		convID := ts.createTestDMConversation(t, actor, peer)
 		fileID, oldMessageID := insertDMDownloadFixture(t, ts, actor, convID, []byte("shared-bytes"))
 		laterMessageID := uuid.New().String()
-		_, err := ts.db.Exec(`INSERT INTO dm_messages (id, conversation_id, user_id, content, type, key_version, created_at) VALUES ($1, $2, $3, 'later', 'text', 1, NOW() + INTERVAL '1 minute')`, laterMessageID, convID, peer)
+		_, err := ts.db.Exec(`INSERT INTO dm_messages (id, conversation_id, user_id, content, type, key_version, created_at) VALUES ($1, $2, $3, 'later', 'user', 1, NOW() + INTERVAL '1 minute')`, laterMessageID, convID, peer)
 		require.NoError(t, err)
 		var oldCreated time.Time
 		require.NoError(t, ts.db.QueryRow(`SELECT created_at FROM dm_messages WHERE id = $1`, oldMessageID).Scan(&oldCreated))
 		hideDMMessageForDownload(t, ts, actor, convID, oldCreated.Add(-time.Second), time.Now().Add(30*time.Second), true)
 
 		beforeLaterLink := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, actor, gin.Params{{Key: "file_id", Value: fileID}})
-		require.Equal(t, http.StatusForbidden, beforeLaterLink.Code)
+		requireDeniedAsMissing(t, ts, actor, beforeLaterLink)
 		_, err = ts.db.Exec(`INSERT INTO dm_message_attachments (message_id, file_id, position) VALUES ($1, $2, 1)`, laterMessageID, fileID)
 		require.NoError(t, err)
 		response := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, actor, gin.Params{{Key: "file_id", Value: fileID}})
@@ -1675,11 +1794,11 @@ func TestDownloadAttachmentDMVisibility(t *testing.T) {
 		assert.Equal(t, http.StatusOK, after.Code)
 		assert.Equal(t, []byte("preview"), after.Body.Bytes())
 		peerResponse := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, peer, gin.Params{{Key: "file_id", Value: fileID}})
-		assert.Equal(t, http.StatusForbidden, peerResponse.Code)
+		requireDeniedAsMissing(t, ts, peer, peerResponse)
 		_, err = ts.db.Exec(`DELETE FROM dm_participants WHERE conversation_id = $1 AND user_id = $2`, convID, uploader)
 		require.NoError(t, err)
 		removedUploader := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, uploader, gin.Params{{Key: "file_id", Value: fileID}})
-		assert.Equal(t, http.StatusForbidden, removedUploader.Code)
+		requireDeniedAsMissing(t, ts, uploader, removedUploader)
 	})
 
 	t.Run("unlinked group DM uploader preview requires current membership", func(t *testing.T) {
@@ -1700,7 +1819,7 @@ func TestDownloadAttachmentDMVisibility(t *testing.T) {
 		_, err = ts.db.Exec(`DELETE FROM dm_participants WHERE conversation_id = $1 AND user_id = $2`, convID, uploader)
 		require.NoError(t, err)
 		removed := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, uploader, gin.Params{{Key: "file_id", Value: fileID}})
-		assert.Equal(t, http.StatusForbidden, removed.Code)
+		requireDeniedAsMissing(t, ts, uploader, removed)
 	})
 
 	t.Run("bridge outside conversation blocks preview fallback", func(t *testing.T) {
@@ -1716,12 +1835,12 @@ func TestDownloadAttachmentDMVisibility(t *testing.T) {
 		_, err := ts.db.Exec(`INSERT INTO media_files (id, uploader_id, file_type, media_tier, mime_type, file_size, storage_key, key_version, conversation_id) VALUES ($1, $2, 'file', 2, 'application/octet-stream', 5, $3, 1, $4)`, fileID, uploader, storageKey, convID)
 		require.NoError(t, err)
 		otherMessageID := uuid.New().String()
-		_, err = ts.db.Exec(`INSERT INTO dm_messages (id, conversation_id, user_id, content, type, key_version) VALUES ($1, $2, $3, 'other conversation', 'text', 1)`, otherMessageID, otherConvID, uploader)
+		_, err = ts.db.Exec(`INSERT INTO dm_messages (id, conversation_id, user_id, content, type, key_version) VALUES ($1, $2, $3, 'other conversation', 'user', 1)`, otherMessageID, otherConvID, uploader)
 		require.NoError(t, err)
 		_, err = ts.db.Exec(`INSERT INTO dm_message_attachments (message_id, file_id, position) VALUES ($1, $2, 0)`, otherMessageID, fileID)
 		require.NoError(t, err)
 		response := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, uploader, gin.Params{{Key: "file_id", Value: fileID}})
-		assert.Equal(t, http.StatusForbidden, response.Code)
+		requireDeniedAsMissing(t, ts, uploader, response)
 	})
 
 	t.Run("channel-only bridge blocks DM preview fallback", func(t *testing.T) {
@@ -1742,7 +1861,7 @@ func TestDownloadAttachmentDMVisibility(t *testing.T) {
 		_, err = ts.db.Exec(`INSERT INTO message_attachments (message_id, file_id, position) VALUES ($1, $2, 0)`, messageID, fileID)
 		require.NoError(t, err)
 		response := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, uploader, gin.Params{{Key: "file_id", Value: fileID}})
-		assert.Equal(t, http.StatusForbidden, response.Code)
+		requireDeniedAsMissing(t, ts, uploader, response)
 	})
 }
 
@@ -1751,8 +1870,8 @@ func TestDownloadAttachmentDMVisibility(t *testing.T) {
 // file UUID. This is the endpoint-level regression guard for the core download
 // fix — membership alone is insufficient once view is denied. The owner
 // (OwnerPermissions) download of the same file is asserted as a positive control
-// so the member's 403 is provably the VIEW gate, not a broken fixture.
-func TestDownloadAttachment_Resolver_NoViewPermission403(t *testing.T) {
+// so the member's 404 (identical to a missing file) is provably the VIEW gate, not a broken fixture.
+func TestDownloadAttachment_Resolver_NoViewPermissionNotFound(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	t.Cleanup(cleanup)
 	rdb := mediaTestRedis(t)
@@ -1763,9 +1882,11 @@ func TestDownloadAttachment_Resolver_NoViewPermission403(t *testing.T) {
 	member := ts.createTestUser(t, "dl_res_member")
 	serverID := ts.createTestServer(t, owner, "DL Resolver Server")
 	channelID := ts.createTestChannel(t, serverID, "hidden")
-	// Member is in the server but has no RBAC role -> zero permissions -> no VIEW.
+	// Member is in the server and holds read-history ONLY: the view bit is the
+	// sole gate that can deny, so a 404 pins the view check and not the history one.
 	_, err := ts.db.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member')`, serverID, member)
 	require.NoError(t, err)
+	ts.createTestRoleWithPerms(t, serverID, member, "history-only", rbac.PermReadMessageHistory)
 
 	// Owner-uploaded attachment living in the (member-hidden) channel.
 	fileID := uuid.New().String()
@@ -1780,7 +1901,7 @@ func TestDownloadAttachment_Resolver_NoViewPermission403(t *testing.T) {
 
 	// Member with membership but no VIEW is blocked at the endpoint (CV-CAN-003).
 	wMember := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, member, gin.Params{{Key: "file_id", Value: fileID}})
-	assert.Equal(t, http.StatusForbidden, wMember.Code, "body: %s", wMember.Body.String())
+	requireDeniedAsMissing(t, ts, member, wMember)
 	assert.NotEqual(t, "ciphertext", wMember.Body.String(), "ciphertext must not be streamed on a VIEW-deny")
 
 	// Positive control: the owner can download the same file.
@@ -1829,11 +1950,12 @@ func TestDownloadAttachment_Resolver_VoiceChannelUsesVoiceViewBit(t *testing.T) 
 
 // CV-CAN-003: a member who can VIEW a channel but lacks READ_MESSAGE_HISTORY
 // must not download that channel's attachments by file UUID. The download path
-// requires read-history in addition to the type-appropriate VIEW bit, mirroring
-// the message-read path (messages.checkChannelAccess). The owner (all
-// permissions) download of the same file is a positive control so the member's
-// 403 is provably the read-history gate, not a broken fixture.
-func TestDownloadAttachment_Resolver_NoReadHistory403(t *testing.T) {
+// requires read-history in addition to the type-appropriate VIEW bit; it does
+// not share code with messages.checkChannelAccess, so this test pins the rule
+// itself. The denial answers the same 404 as a missing file. The owner (all
+// permissions) download of the same file is a positive control so the 404 is
+// provably the read-history gate, not a broken fixture.
+func TestDownloadAttachment_Resolver_NoReadHistoryNotFound(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	t.Cleanup(cleanup)
 	rdb := mediaTestRedis(t)
@@ -1846,8 +1968,8 @@ func TestDownloadAttachment_Resolver_NoReadHistory403(t *testing.T) {
 	channelID := ts.createTestChannel(t, serverID, "rh-hidden")
 	_, err := ts.db.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member')`, serverID, member)
 	require.NoError(t, err)
-	// VIEW but deliberately NO read-history: passes userHasChannelAccess, fails
-	// the download-only read-history gate.
+	// VIEW but deliberately NO read-history: download requires read-history on
+	// top of the view bit (channelAccessAllowed), so this member is denied.
 	ts.createTestRoleWithPerms(t, serverID, member, "viewer-no-history", rbac.PermViewTextChannels)
 
 	fileID := uuid.New().String()
@@ -1860,9 +1982,9 @@ func TestDownloadAttachment_Resolver_NoReadHistory403(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// Member has VIEW but not read-history -> blocked at the endpoint (CV-CAN-003).
+	// Member has VIEW but not read-history -> answered as a missing file.
 	wMember := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, member, gin.Params{{Key: "file_id", Value: fileID}})
-	assert.Equal(t, http.StatusForbidden, wMember.Code, "body: %s", wMember.Body.String())
+	requireDeniedAsMissing(t, ts, member, wMember)
 	assert.NotEqual(t, "ciphertext", wMember.Body.String(), "ciphertext must not be streamed on a read-history deny")
 
 	// Positive control: the owner (all perms) can download the same file.
@@ -2301,15 +2423,15 @@ func TestDeleteMediaSkippedUpdateKeepsRowAndObject(t *testing.T) {
 	_, err := ts.db.Exec(`INSERT INTO media_files (id, uploader_id, file_type, media_tier, mime_type, file_size, storage_key, key_version, channel_id)
 		VALUES ($1, $2, 'file', 2, 'application/octet-stream', 4, $3, 1, $4)`, fileID, uploader, storageKey, channelID)
 	require.NoError(t, err)
-	_, err = ts.db.Exec(`CREATE FUNCTION skip_media_soft_delete_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$`)
+	_, err = ownerPool(t).Exec(`CREATE FUNCTION skip_media_soft_delete_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropTriggerErr := ts.db.Exec(`DROP TRIGGER IF EXISTS skip_media_soft_delete_test ON media_files`)
+		_, dropTriggerErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS skip_media_soft_delete_test ON media_files`)
 		assert.NoError(t, dropTriggerErr)
-		_, dropFunctionErr := ts.db.Exec(`DROP FUNCTION IF EXISTS skip_media_soft_delete_test()`)
+		_, dropFunctionErr := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS skip_media_soft_delete_test()`)
 		assert.NoError(t, dropFunctionErr)
 	})
-	_, err = ts.db.Exec(`CREATE TRIGGER skip_media_soft_delete_test BEFORE UPDATE OF deleted_at ON media_files FOR EACH ROW EXECUTE FUNCTION skip_media_soft_delete_test()`)
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER skip_media_soft_delete_test BEFORE UPDATE OF deleted_at ON media_files FOR EACH ROW EXECUTE FUNCTION skip_media_soft_delete_test()`)
 	require.NoError(t, err)
 
 	w := ts.doJSON(ts.handler.DeleteMedia, http.MethodDelete, pathMediaPrefix+fileID, uploader, gin.Params{{Key: "file_id", Value: fileID}})
@@ -2331,15 +2453,15 @@ func TestDeleteMediaUpdateFailureKeepsRowAndObject(t *testing.T) {
 	_, err := ts.db.Exec(`INSERT INTO media_files (id, uploader_id, file_type, media_tier, mime_type, file_size, storage_key, key_version, channel_id)
 		VALUES ($1, $2, 'file', 2, 'application/octet-stream', 4, $3, 1, $4)`, fileID, uploader, storageKey, channelID)
 	require.NoError(t, err)
-	_, err = ts.db.Exec(`CREATE FUNCTION reject_media_soft_delete_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic media update refusal'; END $$`)
+	_, err = ownerPool(t).Exec(`CREATE FUNCTION reject_media_soft_delete_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic media update refusal'; END $$`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropTriggerErr := ts.db.Exec(`DROP TRIGGER IF EXISTS reject_media_soft_delete_test ON media_files`)
+		_, dropTriggerErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS reject_media_soft_delete_test ON media_files`)
 		assert.NoError(t, dropTriggerErr)
-		_, dropFunctionErr := ts.db.Exec(`DROP FUNCTION IF EXISTS reject_media_soft_delete_test()`)
+		_, dropFunctionErr := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS reject_media_soft_delete_test()`)
 		assert.NoError(t, dropFunctionErr)
 	})
-	_, err = ts.db.Exec(`CREATE TRIGGER reject_media_soft_delete_test BEFORE UPDATE OF deleted_at ON media_files FOR EACH ROW EXECUTE FUNCTION reject_media_soft_delete_test()`)
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER reject_media_soft_delete_test BEFORE UPDATE OF deleted_at ON media_files FOR EACH ROW EXECUTE FUNCTION reject_media_soft_delete_test()`)
 	require.NoError(t, err)
 
 	w := ts.doJSON(ts.handler.DeleteMedia, http.MethodDelete, pathMediaPrefix+fileID, uploader, gin.Params{{Key: "file_id", Value: fileID}})
@@ -2996,15 +3118,15 @@ func TestStoreDMIconURLUpdateFailureRollsBackMetadata(t *testing.T) {
 	admin := ts.createTestUser(t, "dmiconurlfailure")
 	peer := ts.createTestUser(t, "dmiconurlfailurepeer")
 	convID := ts.createTestGroupDM(t, admin, peer)
-	_, err := ts.db.Exec(`CREATE FUNCTION reject_dm_icon_url_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic icon URL refusal'; END $$`)
+	_, err := ownerPool(t).Exec(`CREATE FUNCTION reject_dm_icon_url_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic icon URL refusal'; END $$`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropTriggerErr := ts.db.Exec(`DROP TRIGGER IF EXISTS reject_dm_icon_url_test ON dm_conversations`)
+		_, dropTriggerErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS reject_dm_icon_url_test ON dm_conversations`)
 		assert.NoError(t, dropTriggerErr)
-		_, dropFunctionErr := ts.db.Exec(`DROP FUNCTION IF EXISTS reject_dm_icon_url_test()`)
+		_, dropFunctionErr := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS reject_dm_icon_url_test()`)
 		assert.NoError(t, dropFunctionErr)
 	})
-	_, err = ts.db.Exec(`CREATE TRIGGER reject_dm_icon_url_test BEFORE UPDATE OF icon_url ON dm_conversations FOR EACH ROW EXECUTE FUNCTION reject_dm_icon_url_test()`)
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER reject_dm_icon_url_test BEFORE UPDATE OF icon_url ON dm_conversations FOR EACH ROW EXECUTE FUNCTION reject_dm_icon_url_test()`)
 	require.NoError(t, err)
 
 	w := callStoreDMIcon(t, ts, admin, convID)
@@ -3020,15 +3142,15 @@ func TestStoreDMIconMetadataInsertFailureKeepsFixedKeyObject(t *testing.T) {
 	admin := ts.createTestUser(t, "dmiconinsertfailure")
 	peer := ts.createTestUser(t, "dmiconinsertfailurepeer")
 	convID := ts.createTestGroupDM(t, admin, peer)
-	_, err := ts.db.Exec(`CREATE FUNCTION reject_dm_icon_insert_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic icon insert refusal'; END $$`)
+	_, err := ownerPool(t).Exec(`CREATE FUNCTION reject_dm_icon_insert_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic icon insert refusal'; END $$`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropTriggerErr := ts.db.Exec(`DROP TRIGGER IF EXISTS reject_dm_icon_insert_test ON media_files`)
+		_, dropTriggerErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS reject_dm_icon_insert_test ON media_files`)
 		assert.NoError(t, dropTriggerErr)
-		_, dropFunctionErr := ts.db.Exec(`DROP FUNCTION IF EXISTS reject_dm_icon_insert_test()`)
+		_, dropFunctionErr := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS reject_dm_icon_insert_test()`)
 		assert.NoError(t, dropFunctionErr)
 	})
-	_, err = ts.db.Exec(`CREATE TRIGGER reject_dm_icon_insert_test BEFORE INSERT ON media_files FOR EACH ROW EXECUTE FUNCTION reject_dm_icon_insert_test()`)
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER reject_dm_icon_insert_test BEFORE INSERT ON media_files FOR EACH ROW EXECUTE FUNCTION reject_dm_icon_insert_test()`)
 	require.NoError(t, err)
 
 	w := callStoreDMIcon(t, ts, admin, convID)
@@ -3044,15 +3166,15 @@ func TestStoreDMIconCommitFailureKeepsFixedKeyObject(t *testing.T) {
 	admin := ts.createTestUser(t, "dmiconcommitfailure")
 	peer := ts.createTestUser(t, "dmiconcommitfailurepeer")
 	convID := ts.createTestGroupDM(t, admin, peer)
-	_, err := ts.db.Exec(`CREATE FUNCTION reject_dm_icon_commit_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic icon commit refusal'; END $$`)
+	_, err := ownerPool(t).Exec(`CREATE FUNCTION reject_dm_icon_commit_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic icon commit refusal'; END $$`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropTriggerErr := ts.db.Exec(`DROP TRIGGER IF EXISTS reject_dm_icon_commit_test ON media_files`)
+		_, dropTriggerErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS reject_dm_icon_commit_test ON media_files`)
 		assert.NoError(t, dropTriggerErr)
-		_, dropFunctionErr := ts.db.Exec(`DROP FUNCTION IF EXISTS reject_dm_icon_commit_test()`)
+		_, dropFunctionErr := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS reject_dm_icon_commit_test()`)
 		assert.NoError(t, dropFunctionErr)
 	})
-	_, err = ts.db.Exec(`CREATE CONSTRAINT TRIGGER reject_dm_icon_commit_test AFTER INSERT ON media_files DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_dm_icon_commit_test()`)
+	_, err = ownerPool(t).Exec(`CREATE CONSTRAINT TRIGGER reject_dm_icon_commit_test AFTER INSERT ON media_files DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_dm_icon_commit_test()`)
 	require.NoError(t, err)
 
 	w := callStoreDMIcon(t, ts, admin, convID)
@@ -3227,7 +3349,7 @@ func doAttachmentUpload(t *testing.T, h *Handler, body *bytes.Buffer, ct string)
 }
 
 // TestUploadAttachment_PremiumAllowsLargerThanFree confirms a premium user can
-// upload 40 MiB (> free 32 MiB, < premium 256 MiB) — should NOT get 413.
+// upload 40 MiB (> free 32 MiB, < Supersonic 1 GiB) — should NOT get 413.
 func TestUploadAttachment_PremiumAllowsLargerThanFree(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
@@ -3248,6 +3370,32 @@ func TestUploadAttachment_FreeRejectsOverLimit(t *testing.T) {
 	body, ct := makeMultipartFile(t, 40*1024*1024) // 40 MiB > free 32 MiB
 	w := doAttachmentUpload(t, free, body, ct)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code, "free rejects 40 MiB")
+}
+
+// The single-shot route enforces a self-hosted limit below the plan cap, and
+// never raises its own buffer above the plan cap.
+func TestUploadAttachment_InstanceLimit(t *testing.T) {
+	db, cleanup := setupTestDB(t)
+	defer cleanup()
+	const mib = 1 << 20
+	for name, tc := range map[string]struct {
+		limit   int64
+		tier    string
+		size    int
+		refused bool
+	}{
+		"lowered refuses above it":     {2 * mib, entitlements.TierPremium, 3 * mib, true},
+		"lowered admits below it":      {2 * mib, entitlements.TierPremium, 1 * mib, false},
+		"raised keeps the plan buffer": {64 * mib, entitlements.TierFree, 40 * mib, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{InstanceType: "self-hosted", UploadMaxSize: tc.limit}
+			h := NewHandler(db, nil, logger.New("test"), cfg, nil, tierStub{tc.tier})
+			body, ct := makeMultipartFile(t, tc.size)
+			w := doAttachmentUpload(t, h, body, ct)
+			assert.Equal(t, tc.refused, w.Code == http.StatusRequestEntityTooLarge, "got %d", w.Code)
+		})
+	}
 }
 
 // =====================================================================
@@ -3290,6 +3438,24 @@ func TestUploadBanner_FreeCapsAtFiveMiB(t *testing.T) {
 	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
 }
 
+// TestUploadBanner_PremiumAllowsNineMiBAndCapsAtTenMiB verifies the Supersonic
+// 10 MiB banner upload ceiling (lifted from the old 8 MiB cap).
+func TestUploadBanner_PremiumAllowsNineMiBAndCapsAtTenMiB(t *testing.T) {
+	db, cleanup := setupTestDB(t)
+	defer cleanup()
+	cfg := &config.Config{}
+	premium := NewHandler(db, nil, logger.New("test"), cfg, nil, tierStub{entitlements.TierPremium})
+
+	allowed := doImageUpload(t, premium.UploadBanner, 9*1024*1024)
+	assert.NotEqual(t, http.StatusRequestEntityTooLarge, allowed.Code, "premium accepts 9 MiB banner")
+
+	atCap := doImageUpload(t, premium.UploadBanner, 10*1024*1024)
+	assert.NotEqual(t, http.StatusRequestEntityTooLarge, atCap.Code, "premium accepts exact 10 MiB banner")
+
+	rejected := doImageUpload(t, premium.UploadBanner, 10*1024*1024+1)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rejected.Code, "premium rejects >10 MiB banner")
+}
+
 // tierStub satisfies entitlements.TierResolver with a configurable tier.
 type tierStub struct{ tier string }
 
@@ -3298,6 +3464,19 @@ func (s tierStub) GetTier(context.Context, string) string { return s.tier }
 type serverTierStub struct{ tier string }
 
 func (s serverTierStub) GetServerTier(context.Context, string) string { return s.tier }
+
+func (s serverTierStub) GetServerTiers(_ context.Context, serverIDs []string) map[string]string {
+	if len(serverIDs) == 0 {
+		return nil
+	}
+	res := make(map[string]string, len(serverIDs))
+	for _, id := range serverIDs {
+		if id != "" {
+			res[id] = s.tier
+		}
+	}
+	return res
+}
 
 // =====================================================================
 // Animated GIF uploads (#1302) — entitlement-gated animation preservation
@@ -3596,8 +3775,8 @@ func TestUploadServerBannerAnimatedGIF_SelfhostPreserved(t *testing.T) {
 	assert.Len(t, out.Image, 3, "animation preserved")
 }
 
-func TestUploadServerIconAnimatedGIF_RejectedUnsupported(t *testing.T) {
-	ts := setupMediaTest(t)
+func TestUploadServerIconAnimatedGIF_GroundspeedRejected(t *testing.T) {
+	ts := setupMediaTest(t) // serverTiers nil → ResolveServerTier → groundspeed
 	owner := ts.createTestUser(t, "animiconowner")
 	serverID := ts.createTestServer(t, owner, "Anim Icon Server")
 
@@ -3607,7 +3786,37 @@ func TestUploadServerIconAnimatedGIF_RejectedUnsupported(t *testing.T) {
 
 	require.Equal(t, http.StatusForbidden, w.Code)
 	resp := parseBody(t, w)
-	assert.Equal(t, "animated_not_supported", resp["code"], "server icons stay static at every tier")
+	assert.Equal(t, "animated_server_icon_mach", resp["code"])
+	assert.False(t, ts.store.hasObject(fmt.Sprintf("server-icons/%s", serverID)))
+}
+
+func TestUploadServerIconAnimatedGIF_MachAndSelfhostPreserved(t *testing.T) {
+	for _, tier := range []string{
+		entitlements.TierMach1,
+		entitlements.TierMach2,
+		entitlements.TierMach3,
+		entitlements.TierSelfHost,
+	} {
+		t.Run(tier, func(t *testing.T) {
+			ts := setupMediaTest(t)
+			ts.handler.serverTiers = serverTierStub{tier}
+			owner := ts.createTestUser(t, "iconanim_"+tier)
+			serverID := ts.createTestServer(t, owner, "Animated Icon "+tier)
+
+			body, ct := multipartBody(t, "file", "icon.gif", makeAnimatedGIFUpload(t),
+				map[string]string{keyServerID: serverID})
+			w := ts.doMultipart(ts.handler.UploadServerIcon, "POST", pathUploadServerIcon, owner, body, ct)
+
+			require.Equal(t, http.StatusCreated, w.Code, "body: %s", w.Body.String())
+			data, contentType := ts.storedObject(t, fmt.Sprintf("server-icons/%s", serverID))
+			assert.Equal(t, "image/gif", contentType)
+
+			out, err := gif.DecodeAll(bytes.NewReader(data))
+			require.NoError(t, err)
+			assert.Len(t, out.Image, 3, "animation preserved")
+			assert.Equal(t, []int{10, 20, 30}, out.Delay, "delays preserved")
+		})
+	}
 }
 
 func TestUploadDMIconAnimatedGIF_RejectedUnsupported(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -313,6 +314,86 @@ func (c *testChannelPermissionChecker) HasChannelPermissionsUncached(
 	return true, nil
 }
 
+func (c *testChannelPermissionChecker) FilterVisibleChannelIDsForUser(
+	ctx context.Context,
+	userID string,
+	channelIDs []string,
+) ([]string, error) {
+	visible := make([]string, 0, len(channelIDs))
+	for _, channelID := range channelIDs {
+		var serverID string
+		if err := c.db.QueryRowContext(
+			ctx,
+			`SELECT server_id FROM channels WHERE id = $1 AND type = 'voice' AND linked_voice_channel_id IS NULL`,
+			channelID,
+		).Scan(&serverID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return nil, err
+		}
+		allowed, err := c.HasChannelPermission(ctx, serverID, userID, channelID, testPermViewVoiceChannels)
+		if err != nil {
+			return nil, err
+		}
+		if allowed {
+			visible = append(visible, channelID)
+		}
+	}
+	return visible, nil
+}
+
+func (c *testChannelPermissionChecker) FilterVisibleUsersForChannelsFresh(
+	ctx context.Context,
+	serverID string,
+	channelIDs []string,
+	candidateUserIDs []string,
+) (map[string][]string, error) {
+	result := make(map[string][]string, len(channelIDs))
+	for _, channelID := range channelIDs {
+		for _, userID := range candidateUserIDs {
+			allowed, err := c.HasChannelPermission(ctx, serverID, userID, channelID, testPermViewVoiceChannels)
+			if err != nil {
+				return nil, err
+			}
+			if allowed {
+				result[channelID] = append(result[channelID], userID)
+			}
+		}
+	}
+	return result, nil
+}
+
+type allowAllTestVoiceVisibilityChecker struct{}
+
+func (allowAllTestVoiceVisibilityChecker) HasChannelPermission(
+	_ context.Context, _, _, _ string, _ int64,
+) (bool, error) {
+	return true, nil
+}
+
+func (allowAllTestVoiceVisibilityChecker) HasChannelPermissionsUncached(
+	_ context.Context, _, _, _ string, _ ...int64,
+) (bool, error) {
+	return true, nil
+}
+
+func (allowAllTestVoiceVisibilityChecker) FilterVisibleChannelIDsForUser(
+	_ context.Context, _ string, channelIDs []string,
+) ([]string, error) {
+	return append([]string(nil), channelIDs...), nil
+}
+
+func (allowAllTestVoiceVisibilityChecker) FilterVisibleUsersForChannelsFresh(
+	_ context.Context, _ string, channelIDs []string, candidateUserIDs []string,
+) (map[string][]string, error) {
+	out := make(map[string][]string, len(channelIDs))
+	for _, chID := range channelIDs {
+		out[chID] = append([]string(nil), candidateUserIDs...)
+	}
+	return out, nil
+}
+
 func TestHandleMessagePlaintextSuccess(t *testing.T) {
 	setup := setupMessageTest(t)
 	channelID := setup.convID
@@ -448,7 +529,7 @@ func TestDeliveryAuthForChannelLoadsViewPermission(t *testing.T) {
 	channelUUID, err := uuid.Parse(setup.convID)
 	require.NoError(t, err)
 
-	serverID, viewPerm, ok := setup.hub.deliveryAuthForChannel(channelUUID)
+	serverID, viewPerm, _, ok := setup.hub.deliveryAuthForChannel(channelUUID)
 
 	assert.True(t, ok)
 	assert.Equal(t, setup.user2, serverID)
@@ -1073,6 +1154,62 @@ func TestHandleSubscribeDMMissingConversationID(t *testing.T) {
 }
 
 // --- handleDMMessage additional tests ---
+
+func TestHandleMessageReservationQuotaReturnsCapacityError(t *testing.T) {
+	setup := setupMessageTest(t)
+	nonce := strings.Repeat("n", 128)
+	var reservationsBefore int
+	require.NoError(t, setup.db.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservationsBefore))
+	_, err := setup.db.Exec(`UPDATE message_id_reservation_quota
+		SET max_issued = issued`)
+	require.NoError(t, err)
+
+	setup.hub.handleMessage(setup.live(t, IncomingMessage{
+		Type: "message", UserID: setup.user1, ClientID: setup.client.ID,
+		Data: map[string]interface{}{
+			keyChannelID: setup.convID, keyContent: "ciphertext", keyKeyVersion: float64(1), keyNonce: nonce,
+		},
+	}))
+	response := readClientMsg(t, setup.client)
+	require.Equal(t, "error", response["type"])
+	data := presenceFrameData(t, response)
+	assert.Equal(t, "message_storage_capacity", data["code"])
+	assert.Equal(t, "Message storage is at capacity", data[keyMessage])
+	assert.Equal(t, nonce, data[keyNonce])
+	assert.Equal(t, setup.convID, data[keyChannelID])
+	assert.NotContains(t, data, keyConversationID)
+	var reservations int
+	require.NoError(t, setup.db.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservations))
+	assert.Equal(t, reservationsBefore, reservations)
+}
+
+func TestHandleDMMessageReservationQuotaReturnsCapacityError(t *testing.T) {
+	setup := setupEpochTest(t, false, false)
+	nonce := strings.Repeat("d", 128)
+	var reservationsBefore int
+	require.NoError(t, setup.db.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservationsBefore))
+	_, err := setup.db.Exec(`UPDATE message_id_reservation_quota
+		SET max_issued = issued`)
+	require.NoError(t, err)
+
+	setup.hub.handleDMMessage(setup.live(t, IncomingMessage{
+		Type: "dm_message", UserID: setup.user1, ClientID: setup.client.ID,
+		Data: map[string]interface{}{
+			keyConversationID: setup.convID, keyContent: "ciphertext", keyKeyVersion: float64(1), keyNonce: nonce,
+		},
+	}))
+	response := readClientMsg(t, setup.client)
+	require.Equal(t, "error", response["type"])
+	data := presenceFrameData(t, response)
+	assert.Equal(t, "message_storage_capacity", data["code"])
+	assert.Equal(t, "Message storage is at capacity", data[keyMessage])
+	assert.Equal(t, nonce, data[keyNonce])
+	assert.Equal(t, setup.convID, data[keyConversationID])
+	assert.NotContains(t, data, keyChannelID)
+	var reservations int
+	require.NoError(t, setup.db.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservations))
+	assert.Equal(t, reservationsBefore, reservations)
+}
 
 func TestHandleDMMessageEmptyContent(t *testing.T) {
 	setup := setupEpochTest(t, false, false)
@@ -3589,12 +3726,13 @@ func TestBroadcastServerVoiceCountsEmptyResult(t *testing.T) {
 func TestSendVoiceCountsSnapshotSuccess(t *testing.T) {
 	db := setupHubTestDB(t)
 	hub := NewHub(db, nil)
+	hub.SetChannelPermissionChecker(allowAllTestVoiceVisibilityChecker{})
 
 	userID := uuid.New()
 	client := newTestClient(hub, userID)
 	hub.clients[client.ID] = client
 
-	hub.sendVoiceCountsSnapshot(context.Background(), client)
+	hub.sendVoiceBootstrapSnapshots(context.Background(), client)
 
 	// Should receive server_voice_counts message
 	resp := readClientMsg(t, client)
@@ -3638,6 +3776,7 @@ func seedVoiceTestUser(t *testing.T, db *sql.DB, name string) uuid.UUID {
 func TestSendVoiceCountsSnapshot_ExcludesNonMemberServers(t *testing.T) {
 	db := setupHubTestDB(t)
 	hub := NewHub(db, nil)
+	hub.SetChannelPermissionChecker(allowAllTestVoiceVisibilityChecker{})
 
 	owner := seedVoiceTestUser(t, db, "vcsnapowner")
 	member := seedVoiceTestUser(t, db, "vcsnapmember")
@@ -3649,11 +3788,14 @@ func TestSendVoiceCountsSnapshot_ExcludesNonMemberServers(t *testing.T) {
 
 	client := newTestClient(hub, member)
 	hub.clients[client.ID] = client
-	hub.sendVoiceCountsSnapshot(context.Background(), client)
+	hub.sendVoiceBootstrapSnapshots(context.Background(), client)
 
 	resp := readClientMsg(t, client)
 	require.Equal(t, "server_voice_counts", resp["type"])
-	counts := resp["data"].(map[string]interface{})[keyCounts].(map[string]interface{})
+	data, ok := resp["data"].(map[string]interface{})
+	require.True(t, ok)
+	counts, ok := data[keyCounts].(map[string]interface{})
+	require.True(t, ok)
 	assert.Contains(t, counts, serverA.String(), "member's server must be present")
 	assert.NotContains(t, counts, serverB.String(), "non-member server must be absent")
 }
@@ -3664,6 +3806,7 @@ func TestSendVoiceCountsSnapshot_ExcludesNonMemberServers(t *testing.T) {
 func TestBroadcastServerVoiceCounts_ScopedToSubscribedServers(t *testing.T) {
 	db := setupHubTestDB(t)
 	hub := NewHub(db, nil)
+	hub.SetChannelPermissionChecker(allowAllTestVoiceVisibilityChecker{})
 
 	owner := seedVoiceTestUser(t, db, "vcbcowner")
 	serverA := seedVoiceServer(t, db, owner, "BC A")
@@ -3697,6 +3840,7 @@ func TestBroadcastServerVoiceCounts_ScopedToSubscribedServers(t *testing.T) {
 func TestBroadcastServerVoiceCounts_SharedAndDistinctPayloads(t *testing.T) {
 	db := setupHubTestDB(t)
 	hub := NewHub(db, nil)
+	hub.SetChannelPermissionChecker(allowAllTestVoiceVisibilityChecker{})
 
 	owner := seedVoiceTestUser(t, db, "vcshareowner")
 	serverA := seedVoiceServer(t, db, owner, "Share A") // count = 1
@@ -3742,6 +3886,7 @@ func TestBroadcastServerVoiceCounts_SharedAndDistinctPayloads(t *testing.T) {
 func TestHandleSubscribeServer_SendsSubscribedVoiceCounts(t *testing.T) {
 	db := setupHubTestDB(t)
 	hub := NewHub(db, nil)
+	hub.SetChannelPermissionChecker(&testChannelPermissionChecker{db: db})
 
 	owner := seedVoiceTestUser(t, db, "vcsubowner")
 	serverA := seedVoiceServer(t, db, owner, "Sub A") // owner is a member + 1 voice participant
@@ -3848,6 +3993,7 @@ func TestApplyVoiceCountCatchup_SkipsDisconnectedClient(t *testing.T) {
 func TestEvictServerSubscriber_StopsVoiceCountFanout(t *testing.T) {
 	db := setupHubTestDB(t)
 	hub := NewHub(db, nil)
+	hub.SetChannelPermissionChecker(&testChannelPermissionChecker{db: db})
 
 	owner := seedVoiceTestUser(t, db, "vcrevowner")
 	serverA := seedVoiceServer(t, db, owner, "Rev A") // owner is a voice participant (count=1)

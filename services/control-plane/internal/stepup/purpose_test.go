@@ -12,7 +12,7 @@ import (
 // routes shared would let a token minted for one be spent on the other.
 func TestPurposes_ClosedSet(t *testing.T) {
 	all := Purposes()
-	require.Len(t, all, 42, "one purpose per consumer route; update the table and this count together")
+	require.Len(t, all, 58, "one purpose per consumer route; update the table and this count together")
 
 	seen := map[Purpose]bool{}
 	for _, p := range all {
@@ -21,9 +21,10 @@ func TestPurposes_ClosedSet(t *testing.T) {
 		seen[p] = true
 	}
 	for _, p := range []Purpose{
-		PurposeBackupEmailSet, PurposeEmailSmsDisable, PurposeServerMFAEnforcementOff,
+		PurposeBackupEmailSet, PurposeEmailSmsDisable, PurposePhoneEnrollment, PurposePhoneDisable, PurposeServerMFAEnforcementOff,
 		PurposeDMPurge, PurposeSessionRevoke, PurposeOwnershipTransfer, PurposePasswordChange, PurposeE2EEKeyReset,
 		PurposeMessageDelete, PurposeDMMessageDelete, PurposeChannelPurge, PurposeServerPurge,
+		PurposeAccountErase, PurposeWebAuthnDelete, PurposeSSOUnlink, PurposeSSOTrustEnable, PurposeOwnershipTransferConfirm,
 	} {
 		require.True(t, seen[p], "%q must be in the closed set", p)
 	}
@@ -38,25 +39,36 @@ func TestPurposes_ClosedSet(t *testing.T) {
 	require.Equal(t, Purpose("dm.message_delete"), PurposeDMMessageDelete)
 	require.Equal(t, Purpose("messages.channel_purge"), PurposeChannelPurge)
 	require.Equal(t, Purpose("messages.server_purge"), PurposeServerPurge)
+	require.Equal(t, Purpose("mfa_settings.phone_enrollment"), PurposePhoneEnrollment)
+	require.Equal(t, Purpose("mfa_settings.phone_disable"), PurposePhoneDisable)
 
 	// The dangerous-action purposes (#3454) are wire-visible: #3456's desktop
 	// sends them in the WebAuthn begin body. Pinned by value, in A-5's order.
 	dangerous := map[Purpose]string{
-		PurposeChannelDelete:            "channels.delete",
-		PurposeServerUpdate:             "servers.update",
-		PurposeServerIconUpload:         "media.server_icon_upload",
-		PurposeServerBannerUpload:       "media.server_banner_upload",
-		PurposeMemberBan:                "members.ban",
-		PurposeMemberKickPurge:          "members.kick_purge",
-		PurposeRoleDelete:               "roles.delete",
-		PurposeRoleCreate:               "roles.create",
-		PurposeRoleUpdate:               "roles.update",
-		PurposeChannelExpirationShorten: "channels.expiration_shorten",
-		PurposeServerDelete:             "servers.delete",
-		PurposeChannelOverrideUpsert:    "overrides.channel_upsert",
-		PurposeCategoryOverrideUpsert:   "overrides.category_upsert",
+		PurposeChannelDelete:               "channels.delete",
+		PurposeServerUpdate:                "servers.update",
+		PurposeServerIconUpload:            "media.server_icon_upload",
+		PurposeServerBannerUpload:          "media.server_banner_upload",
+		PurposeMemberBan:                   "members.ban",
+		PurposeMemberKickPurge:             "members.kick_purge",
+		PurposeRoleDelete:                  "roles.delete",
+		PurposeRoleCreate:                  "roles.create",
+		PurposeRoleUpdate:                  "roles.update",
+		PurposeChannelExpirationShorten:    "channels.expiration_shorten",
+		PurposeServerDelete:                "servers.delete",
+		PurposeChannelOverrideUpsert:       "overrides.channel_upsert",
+		PurposeCategoryOverrideUpsert:      "overrides.category_upsert",
+		PurposeServerBillingCheckout:       "servers.billing_checkout",
+		PurposeServerBillingCancel:         "servers.billing_cancel",
+		PurposeServerVanityInviteSet:       "servers.vanity_invite_set",
+		PurposeServerVanityInviteDelete:    "servers.vanity_invite_delete",
+		PurposeServerDirectoryUpdate:       "servers.directory_update",
+		PurposeServerDirectoryDelete:       "servers.directory_delete",
+		PurposeServerDirectoryRotateInvite: "servers.directory_rotate_invite",
+		PurposeServerAfterburnerPoolCreate: "servers.afterburner_pool_create",
+		PurposeServerAfterburnerPoolCancel: "servers.afterburner_pool_cancel",
 	}
-	require.Len(t, dangerous, 13, "A-5 adds exactly 13 purposes")
+	require.Len(t, dangerous, 22, "A-5 + server billing + vanity invites + airspace directory + Afterburner adds 22 dangerous purposes")
 	for p, wire := range dangerous {
 		require.Equal(t, Purpose(wire), p)
 		require.True(t, seen[p], "%q must be in the closed set", p)
@@ -76,6 +88,8 @@ func TestGraceEligiblePurposes_ClosedSet(t *testing.T) {
 		PurposeMessageDelete, PurposeDMMessageDelete, PurposeChannelPurge, PurposeServerPurge,
 		PurposeChannelDelete, PurposeServerUpdate, PurposeServerIconUpload, PurposeServerBannerUpload,
 		PurposeMemberBan, PurposeMemberKickPurge, PurposeRoleDelete, PurposeChannelExpirationShorten,
+		PurposeServerVanityInviteSet, PurposeServerVanityInviteDelete,
+		PurposeServerDirectoryUpdate, PurposeServerDirectoryDelete, PurposeServerDirectoryRotateInvite,
 	}
 	require.ElementsMatch(t, want, GraceEligiblePurposes())
 
@@ -86,11 +100,23 @@ func TestGraceEligiblePurposes_ClosedSet(t *testing.T) {
 	for _, p := range []Purpose{
 		PurposeServerDelete, PurposeServerMFAEnforcementOff, PurposeRoleCreate, PurposeRoleUpdate,
 		PurposeChannelOverrideUpsert, PurposeCategoryOverrideUpsert,
+		PurposeServerBillingCheckout, PurposeServerBillingCancel,
+		PurposeServerAfterburnerPoolCreate, PurposeServerAfterburnerPoolCancel,
 		// The own-rule-only and settings routes are outside D-2 entirely.
-		PurposeDMClear, PurposeDMPurge, PurposeTOTPDisable, PurposePasswordChange,
+		PurposeDMClear, PurposeDMPurge, PurposeTOTPDisable, PurposePhoneEnrollment, PurposePhoneDisable, PurposePasswordChange,
+		PurposeAccountErase, PurposeWebAuthnDelete, PurposeSSOUnlink, PurposeSSOTrustEnable, PurposeOwnershipTransferConfirm,
 		"", "not.a.purpose",
 	} {
 		require.False(t, p.GraceEligible(), "%q must always ask for a fresh confirmation", p)
+	}
+
+	// The fresh-proof purposes verify a password and code in their own
+	// transaction; none may accept a password token. PurposeDMClear is
+	// deliberately own-rule, so it is not in this list.
+	for _, p := range []Purpose{
+		PurposeAccountErase, PurposeWebAuthnDelete, PurposeSSOUnlink, PurposeSSOTrustEnable, PurposeOwnershipTransferConfirm,
+	} {
+		require.False(t, p.OwnRule(), "%q must never accept a password token", p)
 	}
 
 	got := GraceEligiblePurposes()

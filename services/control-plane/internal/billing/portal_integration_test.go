@@ -658,14 +658,14 @@ func TestPortal_ErrorBranches(t *testing.T) {
 		env.Fake.seedDeletedCustomer(env.Customer)
 		env.Fake.failOn(http.MethodPost, portalSessionsPath, http.StatusNotFound, missingCustomerBody)
 		block := uniqueSQLName("test_block_mapping_delete")
-		_, err := env.DB.Exec(`
+		_, err := ownerPool(t).Exec(`
 			CREATE FUNCTION ` + block + `() RETURNS trigger LANGUAGE plpgsql AS
 			$$ BEGIN RAISE EXCEPTION 'delete blocked by test'; END $$;
 			CREATE TRIGGER ` + block + ` BEFORE DELETE ON stripe_customers
 				FOR EACH ROW EXECUTE FUNCTION ` + block + `();`)
 		require.NoError(t, err)
 		t.Cleanup(func() {
-			_, derr := env.DB.Exec(`DROP TRIGGER ` + block + ` ON stripe_customers; DROP FUNCTION ` + block + `()`)
+			_, derr := ownerPool(t).Exec(`DROP TRIGGER ` + block + ` ON stripe_customers; DROP FUNCTION ` + block + `()`)
 			require.NoError(t, derr)
 		})
 

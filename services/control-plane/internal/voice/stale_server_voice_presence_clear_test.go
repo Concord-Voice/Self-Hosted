@@ -175,7 +175,7 @@ func TestStaleServerVoiceReapPlanFailureRollsBackTheReap(t *testing.T) {
 		"username": sender.Username, "displayName": "Reap Sender",
 		"timestamp": time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano),
 	}))
-	_, err := ts.DB.Exec(`
+	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_reject_reap_plan_capture() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced plan capture failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -184,7 +184,7 @@ func TestStaleServerVoiceReapPlanFailureRollsBackTheReap(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_reap_plan_capture()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_reap_plan_capture ON presence_active_pending_plans;
 			DROP FUNCTION IF EXISTS test_reject_reap_plan_capture()`)
 		require.NoError(t, cleanupErr)

@@ -20,12 +20,12 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/natstest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/mediaproof"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	rawnats "github.com/nats-io/nats.go"
@@ -236,7 +236,8 @@ func TestAuthorizeMediaVoiceAdmissionPendingLookupErrors(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			db, _ := dbtest.SetupTestDB(t)
-			conn, err := db.Conn(context.Background())
+			// CREATE TEMP needs the owner role; the handler still runs on the runtime pool.
+			conn, err := dbtest.AdminDB(t).Conn(context.Background())
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = conn.Close() })
 			_, err = conn.ExecContext(context.Background(), test.table)

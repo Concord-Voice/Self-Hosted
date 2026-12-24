@@ -3,6 +3,7 @@ package stepup
 import (
 	"context"
 	"net/http"
+	"slices"
 
 	"github.com/gin-gonic/gin"
 
@@ -53,6 +54,13 @@ func RequirementsHandler(q RowQuerier, log *logger.Logger) gin.HandlerFunc {
 // the caller's to log and treat as "omit the field".
 func DefaultMethodReader(q RowQuerier) func(ctx context.Context, userID string, offered []string) (string, error) {
 	return func(ctx context.Context, userID string, offered []string) (string, error) {
+		var last string
+		if err := q.QueryRowContext(ctx, `SELECT COALESCE(last_login_mfa_method, '') FROM users WHERE id = $1`, userID).Scan(&last); err != nil {
+			return "", err
+		}
+		if last != "" && slices.Contains(offered, last) {
+			return last, nil
+		}
 		f, e := InlineMFAFactors(ctx, q, userID)
 		if e != nil {
 			// The cause, when there is one, is what the caller's log needs:

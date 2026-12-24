@@ -84,13 +84,15 @@ func TestGraphPresenceCarriesNoAcceptedEdgeSQLOfItsOwn(t *testing.T) {
 }
 
 // Guard 2 (C2) forbids locking pooled probes, including SKIP LOCKED reads.
-// The one reviewed owner mutation is recognized by its complete function AST,
-// not its filename, package, statement prefix or presence of SKIP LOCKED.
-// Its row-contention avoidance does not prevent DDL, pool or transport waits;
-// the independently checked ten-second context bounds those via cancellation.
+// Each reviewed owner mutation in reviewedClaims is recognized by its package
+// and its complete function AST, not its filename, statement prefix or
+// presence of SKIP LOCKED. Row-contention avoidance does not prevent DDL, pool
+// or transport waits; an independently checked ten-second context bounds
+// those via cancellation: the dmblock claim's caller holds one, and the outbox
+// claim holds its own (claimTimeout), inside the pinned function.
 func TestNoPooledProbeTakesARowLock(t *testing.T) {
 	root := controlPlaneInternal(t)
-	recognized, callers, boundedRounds, timeoutConstants := 0, 0, 0, 0
+	recognized, callers, boundedRounds, timeoutConstants, outboxTimeouts := 0, 0, 0, 0, 0
 	for _, path := range nonTestGoFiles(t, root) {
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, path, nil, 0)
@@ -144,10 +146,14 @@ func TestNoPooledProbeTakesARowLock(t *testing.T) {
 				return true
 			})
 		}
+		if file.Name.Name == "outbox" {
+			outboxTimeouts += tenSecondConstants(t, file, "claimTimeout")
+		}
 	}
 	require.Equal(t, 1, boundedRounds, "bounded round must remain present")
 	require.Equal(t, 1, timeoutConstants, "actual ten-second timeout must remain present")
-	require.Equal(t, 1, recognized, "exact reviewed atomic claim must remain present")
+	require.Equal(t, 1, outboxTimeouts, "the outbox claim's ten-second timeout must remain present")
+	require.Equal(t, len(reviewedClaims), recognized, "every exact reviewed atomic claim must remain present")
 	require.Equal(t, 1, callers, "claim must retain its sole bounded production caller")
 }
 
@@ -158,15 +164,62 @@ func astText(t *testing.T, n ast.Node) string {
 	return strings.Join(strings.Fields(out.String()), " ")
 }
 
+// tenSecondConstants counts the declarations of name in file, each required
+// to be exactly 10 * time.Second.
+func tenSecondConstants(t *testing.T, file *ast.File, name string) int {
+	t.Helper()
+	n := 0
+	ast.Inspect(file, func(node ast.Node) bool {
+		spec, ok := node.(*ast.ValueSpec)
+		if !ok {
+			return true
+		}
+		for i, id := range spec.Names {
+			if id.Name == name {
+				n++
+				require.Len(t, spec.Values, len(spec.Names))
+				require.Equal(t, "10 * time.Second", astText(t, spec.Values[i]))
+			}
+		}
+		return true
+	})
+	return n
+}
+
+// reviewedClaim is one locking pooled mutation that passed review: the
+// package it must live in and its complete function source.
+type reviewedClaim struct{ pkg, source string }
+
+var reviewedClaims = []reviewedClaim{
+	{"dmblock", reviewedAtomicClaim},
+	{"outbox", reviewedOutboxClaim},
+}
+
+// isReviewedClaim reports whether fn, declared in package pkg, is exactly one
+// of reviewedClaims.
+func isReviewedClaim(t *testing.T, pkg string, fn *ast.FuncDecl) bool {
+	t.Helper()
+	got := astText(t, fn)
+	for _, c := range reviewedClaims {
+		if c.pkg != pkg {
+			continue
+		}
+		expected, err := parser.ParseFile(token.NewFileSet(), "reviewed.go", "package "+c.pkg+"\n"+c.source, 0)
+		require.NoError(t, err)
+		if got == astText(t, expected.Decls[0]) {
+			return true
+		}
+	}
+	return false
+}
+
 func pooledLockViolations(t *testing.T, fset *token.FileSet, file *ast.File) ([]string, int) {
 	t.Helper()
-	expected, err := parser.ParseFile(token.NewFileSet(), "reviewed.go", "package dmblock\n"+reviewedAtomicClaim, 0)
-	require.NoError(t, err)
 	var violations []string
 	accepted := 0
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		exactClaim := ok && file.Name.Name == "dmblock" && astText(t, fn) == astText(t, expected.Decls[0])
+		exactClaim := ok && isReviewedClaim(t, file.Name.Name, fn)
 		if exactClaim {
 			accepted++
 		}
@@ -232,6 +285,50 @@ func TestPooledLockGuardRecognizesOnlyReviewedAtomicClaim(t *testing.T) {
 		})
 	}
 }
+
+func TestPooledLockGuardRecognizesOnlyReviewedOutboxClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name, pkg, source    string
+		accepted, violations int
+	}{
+		{"reviewed claim", "outbox", reviewedOutboxClaim, 1, 0},
+		{"claim without skip locked", "outbox", strings.Replace(reviewedOutboxClaim, " SKIP LOCKED", "", 1), 0, 1},
+		{"claim without its timeout", "outbox", strings.Replace(reviewedOutboxClaim, "QueryRowContext(cctx,", "QueryRowContext(ctx,", 1), 0, 1},
+		{"claim without pending predicate", "outbox", strings.Replace(reviewedOutboxClaim, "state = 'pending'", "TRUE", 1), 0, 1},
+		{"claim without lease predicate", "outbox", strings.Replace(reviewedOutboxClaim, "claimed_until <= $1", "TRUE", 1), 0, 1},
+		{"claim updates different row", "outbox", strings.Replace(reviewedOutboxClaim, "o.request_id = due.request_id", "TRUE", 1), 0, 1},
+		{"claim in another package", "dmblock", reviewedOutboxClaim, 0, 1},
+		{"dmblock claim in the outbox package", "outbox", reviewedAtomicClaim, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "fixture.go", "package "+tc.pkg+"\n"+tc.source, 0)
+			require.NoError(t, err)
+			violations, accepted := pooledLockViolations(t, fset, file)
+			require.Equal(t, tc.accepted, accepted)
+			require.Len(t, violations, tc.violations)
+		})
+	}
+}
+
+// Pinned to the outbox worker's claim. It holds its own ten-second bound, so
+// its callers need none; any body/receiver/query change requires renewed
+// review.
+const reviewedOutboxClaim = `func (w *Worker) claimDue(ctx context.Context) (*claim, error) {
+	cctx, cancel := context.WithTimeout(ctx, claimTimeout)
+	defer cancel()
+	now := w.now()
+	return scanClaim(w.db.QueryRowContext(cctx, ` + "`" + `UPDATE authority_outbox o
+		SET claimed_until = $2, attempts = LEAST(o.attempts, 2147483646) + 1
+		FROM (SELECT account_id, request_id FROM authority_outbox
+			WHERE state = 'pending' AND next_attempt_at <= $1
+			AND (claimed_until IS NULL OR claimed_until <= $1)
+			ORDER BY next_attempt_at LIMIT 1
+			FOR UPDATE SKIP LOCKED) due
+		WHERE o.account_id = due.account_id AND o.request_id = due.request_id
+		RETURNING o.account_id, o.request_id, o.endpoint, o.lane, o.body, o.attempts` + "`" + `,
+		now, now.Add(leaseDuration)))
+}`
 
 // Pinned to the task6a reviewed owner claim. Any body/receiver/query change
 // requires renewed review; no other query in this function is silently exempt.

@@ -160,6 +160,26 @@ func (c *Config) FeedbackScreenshotBackends() []ObjectBackend {
 	return []ObjectBackend{backend}
 }
 
+// PilotReleasesBackendID identifies the standalone private R2 bucket for Pilot builds.
+const PilotReleasesBackendID = "pilot-r2-us-east"
+
+// PilotReleasesBackend returns the isolated R2 backend for gated Pilot desktop
+// releases when configured, or (_, false) when dormant/unconfigured.
+func (c *Config) PilotReleasesBackend() (ObjectBackend, bool) {
+	if c == nil || c.PilotReleasesR2.AccessKeyID == "" || c.PilotReleasesR2.SecretAccessKey == "" {
+		return ObjectBackend{}, false
+	}
+	return ObjectBackend{
+		ID:                 PilotReleasesBackendID,
+		Endpoint:           c.PilotReleasesR2.Endpoint,
+		ExpectedHostSuffix: ".r2.cloudflarestorage.com",
+		Region:             c.PilotReleasesR2.Region,
+		Bucket:             c.PilotReleasesR2.Bucket,
+		AccessKeyID:        c.PilotReleasesR2.AccessKeyID,
+		SecretAccessKey:    c.PilotReleasesR2.SecretAccessKey,
+	}, true
+}
+
 // attachmentBackendCandidates is the UNFILTERED declaration table -- every
 // backend this build knows how to reach, before the credential gate decides
 // which of them this deployment actually holds.

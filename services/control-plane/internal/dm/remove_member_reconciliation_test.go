@@ -18,10 +18,10 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/natstest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	gorillaWS "github.com/gorilla/websocket"
@@ -369,9 +369,9 @@ func TestRemoveMemberDeliveryFailureStillQueuesEnforcementAndBroadcasts(t *testi
 	require.NoError(t, db.QueryRow(`SELECT created_by FROM dm_conversations WHERE id = $1`, convID).Scan(&newCreator))
 	require.Equal(t, successor, newCreator)
 	require.Equal(t, 1, countRows(t, db, `SELECT count(*) FROM presence_active_pending_plans WHERE user_id = $1 AND category = $2 AND resolution = 'conservative'`, target, string(presence.CategoryPrivateCall)))
-	// The removal cues a rotation; the ledger row is written by the successor
-	// claim, never ahead of the successor wraps.
-	require.Equal(t, 0, countRows(t, db, `SELECT count(*) FROM dm_key_revocations WHERE conversation_id = $1`, convID))
+	// A departure fences the current epoch in its own transaction; the cue
+	// then asks for the fenced successor.
+	require.Equal(t, 1, countRows(t, db, `SELECT count(*) FROM dm_key_revocations WHERE conversation_id = $1 AND reason = 'member_left'`, convID))
 }
 
 func TestRemoveMemberLocksUserBeforeConversation(t *testing.T) {

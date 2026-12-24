@@ -3,14 +3,17 @@ package testhelpers
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +23,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
@@ -103,6 +107,37 @@ func SetupTestServer(t *testing.T) *TestServer {
 // through the returned TestServer's DB, the ordinary test pool, so only the
 // router's own traffic crosses routerDB.
 func SetupTestServerWithRouterDB(t *testing.T, routerDB *sql.DB) *TestServer {
+	return setupTestServer(t, routerDB, nil)
+}
+
+// SetupTestServerWithPhoneVerificationProvider builds the ordinary real
+// PostgreSQL/Redis test server with an enabled, synthetically configured phone
+// MFA service. Provider calls remain entirely in-process.
+func SetupTestServerWithPhoneVerificationProvider(t *testing.T, provider phoneverify.Provider) *TestServer {
+	t.Helper()
+	return setupTestServerWithSMTP(t, nil, provider, "", 0, nil)
+}
+
+// SetupTestServerWithPhoneProviderAndRouterDB uses routerDB for the request and
+// keeps the regular fixture pool available for observing committed state.
+func SetupTestServerWithPhoneProviderAndRouterDB(t *testing.T, routerDB *sql.DB, provider phoneverify.Provider) *TestServer {
+	t.Helper()
+	return setupTestServer(t, routerDB, provider)
+}
+
+func setupTestServer(t *testing.T, routerDB *sql.DB, phoneProvider phoneverify.Provider) *TestServer {
+	return setupTestServerWithSMTP(t, routerDB, phoneProvider, "", 0, nil)
+}
+
+// SetupTestServerWithPhoneVerificationProviderAndSMTP adds a loopback SMTP
+// endpoint before router construction for tests that must consume dispatched
+// codes through the delivery channel.
+func SetupTestServerWithPhoneVerificationProviderAndSMTP(t *testing.T, provider phoneverify.Provider, host string, port int, roots *x509.CertPool) *TestServer {
+	t.Helper()
+	return setupTestServerWithSMTP(t, nil, provider, host, port, roots)
+}
+
+func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phoneverify.Provider, smtpHost string, smtpPort int, roots *x509.CertPool) *TestServer {
 	t.Helper()
 
 	// Ensure handlers that gate test-only behaviour (e.g. writing the plaintext
@@ -134,6 +169,36 @@ func SetupTestServerWithRouterDB(t *testing.T, routerDB *sql.DB) *TestServer {
 		// immediately on an empty minimum, so those suites' greenness carried no
 		// information about the gate. A test opts in with t.Setenv.
 		ClientMinVersion: os.Getenv("TEST_CLIENT_MIN_VERSION"),
+		// Empty by default, so the directory admin routes answer 503.
+		DirectoryAdminToken: os.Getenv("TEST_DIRECTORY_ADMIN_TOKEN"),
+	}
+	if phoneProvider != nil {
+		values := map[string]string{
+			"PHONE_MFA_ENABLED":                "true",
+			"TWILIO_VERIFY_API_KEY_SID":        "SK" + strings.Repeat("0", 32),
+			"TWILIO_VERIFY_API_KEY_SECRET":     "test-phone-provider-secret",
+			"TWILIO_VERIFY_SERVICE_SID":        "VA0123456789abcdef0123456789abcdef",
+			"PHONE_MFA_DESTINATION_HMAC_KEY":   strings.Repeat("fixture-", 4),
+			"PHONE_MFA_CONSENT_VERSION":        "test-phone-consent-v1",
+			"PHONE_MFA_CONSENT_RETENTION_DAYS": "30",
+			"PHONE_MFA_TERMS_URL":              "https://example.test/terms",
+			"PHONE_MFA_PRIVACY_URL":            "https://example.test/privacy",
+			"PHONE_MFA_ROUTES":                 "text,whatsapp",
+		}
+		var err error
+		cfg.PhoneMFA, err = config.LoadPhoneMFAConfig(func(name string) (string, bool) {
+			value, ok := values[name]
+			return value, ok
+		})
+		if err != nil {
+			t.Fatalf("testhelpers: load synthetic phone MFA config: %v", err)
+		}
+	}
+	if smtpHost != "" {
+		cfg.Environment = "production"
+		cfg.SMTPHost = smtpHost
+		cfg.SMTPPort = smtpPort
+		cfg.SMTPFrom = "noreply@example.test"
 	}
 
 	// Route logs through a MultiWriter: humans running `go test -v` still see
@@ -161,7 +226,14 @@ func SetupTestServerWithRouterDB(t *testing.T, routerDB *sql.DB) *TestServer {
 		cfg,
 		nil,
 		log,
-		api.RouterDependencies{PresenceHistory: presenceHistoryService},
+		api.RouterDependencies{
+			PhoneVerificationProvider: phoneProvider,
+			SMTPRootCAs:               roots,
+			PresenceHistory:           presenceHistoryService,
+			// A background #452 cleanup pass would clean bit-62 rows that a
+			// test seeded on purpose.
+			DisableAdministratorOverrideCleanup: true,
+		},
 	)
 	if err != nil {
 		t.Fatalf("testhelpers: initialize router: %v", err)
@@ -699,6 +771,65 @@ func (ts *TestServer) CreateChannelOverride(t *testing.T, channelID, targetType,
 	)
 	if err != nil {
 		t.Fatalf("testhelpers: failed to create channel override: %v", err)
+	}
+}
+
+// CreateLegacyChannelOverride seeds an override row a pre-000209 binary could
+// have written, one carrying bit 62 (administrator), through
+// WithNoAdminChecksDropped. Every other caller keeps using
+// CreateChannelOverride, which still goes through the constraints.
+func (ts *TestServer) CreateLegacyChannelOverride(t *testing.T, channelID, targetType, targetID string, allow, deny int64) {
+	t.Helper()
+
+	ts.WithNoAdminChecksDropped(t, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(
+			`INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny)
+			 VALUES ($1, $2, $3, $4, $5, $6)`,
+			uuid.New().String(), channelID, targetType, targetID, allow, deny,
+		); err != nil {
+			return fmt.Errorf("failed to create legacy channel override: %w", err)
+		}
+		return nil
+	})
+}
+
+// WithNoAdminChecksDropped runs insert with migration 000209's two NOT VALID
+// *_no_admin CHECKs dropped, then re-adds them NOT VALID exactly as the
+// migration defines them, all in one transaction. It is the one copy of that
+// DDL for test fixtures: a row carrying bit 62 can only be seeded this way,
+// because the CHECKs refuse it on insert and session_replication_role =
+// replica does not bypass CHECK constraints. The row survives the re-add
+// because a NOT VALID constraint is not checked against existing rows. If a
+// later migration changes or VALIDATEs these CHECKs, change this function.
+// An error from insert fails the test with the error's own text, so insert
+// should say what it was writing.
+func (ts *TestServer) WithNoAdminChecksDropped(t *testing.T, insert func(tx *sql.Tx) error) {
+	t.Helper()
+
+	tx, err := AdminDB(t).Begin()
+	if err != nil {
+		t.Fatalf("testhelpers: failed to begin legacy override tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		`ALTER TABLE channel_permission_overrides DROP CONSTRAINT channel_permission_overrides_allow_no_admin`,
+		`ALTER TABLE channel_permission_overrides DROP CONSTRAINT channel_permission_overrides_deny_no_admin`,
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			t.Fatalf("testhelpers: failed to drop no_admin constraint: %v", err)
+		}
+	}
+	// The callback's error names what it wrote; this adds only the prefix.
+	if err := insert(tx); err != nil {
+		t.Fatalf("testhelpers: %v", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE channel_permission_overrides
+		ADD CONSTRAINT channel_permission_overrides_allow_no_admin CHECK ((allow & 4611686018427387904::bigint) = 0) NOT VALID,
+		ADD CONSTRAINT channel_permission_overrides_deny_no_admin CHECK ((deny & 4611686018427387904::bigint) = 0) NOT VALID`); err != nil {
+		t.Fatalf("testhelpers: failed to restore no_admin constraints: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("testhelpers: failed to commit legacy override: %v", err)
 	}
 }
 

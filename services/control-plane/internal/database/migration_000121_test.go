@@ -9,7 +9,7 @@ import (
 )
 
 func TestMigration000121_ProfileStorageShape(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	insert := func(userID, slot, key string, tier int) error {
@@ -64,7 +64,7 @@ func TestMigration000121_ProfileStorageShape(t *testing.T) {
 }
 
 func TestMigration000122_DownRestoresUnvalidatedGuards(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	tx, err := db.Begin()
 	require.NoError(t, err)
@@ -84,7 +84,7 @@ func TestMigration000122_DownRestoresUnvalidatedGuards(t *testing.T) {
 }
 
 func TestMigration000126_BackfillsSoftDeletedLegacyProfileRows(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	userID := testhelpers.CreateUser(t, db).String()
 	tx, err := db.Begin()
@@ -122,7 +122,7 @@ func TestMigration000126_BackfillsSoftDeletedLegacyProfileRows(t *testing.T) {
 }
 
 func TestMigration000119DownRefusesPendingEvidence(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	tx, err := db.Begin()
 	require.NoError(t, err)
@@ -143,7 +143,7 @@ func TestMigration000119DownRefusesPendingEvidence(t *testing.T) {
 }
 
 func TestProfileStorageRollbackChainGuardsAndReapplies(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	tx, err := db.Begin()
 	require.NoError(t, err)

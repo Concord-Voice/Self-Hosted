@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 const maxPrivateCallParticipants = 255
@@ -17,8 +18,7 @@ const maxPrivateCallParticipants = 255
 type ChannelVisibilityResolver interface {
 	FilterVisibleUserIDsForChannelFresh(
 		ctx context.Context,
-		serverID string,
-		channelID string,
+		serverID, channelID string,
 		candidateUserIDs []string,
 	) ([]string, error)
 }
@@ -266,7 +266,8 @@ func prepareServerVoiceDecision(
 	if settings.serverTier == TierOff {
 		return pendingPolicyDecision{}, true, nil
 	}
-	if _, err := loadServerVoiceState(ctx, db, input.SenderID, *input.ServerVoice); err != nil {
+	state, err := loadServerVoiceState(ctx, db, input.SenderID, *input.ServerVoice)
+	if err != nil {
 		return pendingPolicyDecision{}, false, policyFailure(FailureStateRead, err)
 	}
 	audience, err := computeServerVoicePolicyAudience(
@@ -277,11 +278,20 @@ func prepareServerVoiceDecision(
 		settings.serverTier,
 		input.ServerVoice.Context,
 	)
+	if err != nil {
+		return pendingPolicyDecision{}, false, err
+	}
+	if state.isNSFW {
+		audience, err = filterNSFWPresenceAudience(ctx, db, audience)
+		if err != nil {
+			return pendingPolicyDecision{}, false, err
+		}
+	}
 	return pendingPolicyDecision{
 		audience: audience,
 		payload:  input.ServerVoice.Payload,
 		details:  settings.serverDetails,
-	}, false, err
+	}, false, nil
 }
 
 func preparePrivateCallDecision(
@@ -423,6 +433,47 @@ func visibleServerVoiceCandidates(
 		}
 	}
 	return audience, nil
+}
+
+func filterNSFWPresenceAudience(
+	ctx context.Context,
+	db DBTX,
+	audience map[uuid.UUID]bool,
+) (map[uuid.UUID]bool, error) {
+	if len(audience) == 0 {
+		return audience, nil
+	}
+	candidateIDs := make([]string, 0, len(audience))
+	for candidateID := range audience {
+		candidateIDs = append(candidateIDs, candidateID.String())
+	}
+	rows, err := db.QueryContext(ctx, `
+		SELECT a.user_id
+		FROM age_verification_records a
+		JOIN privacy_settings ps ON ps.user_id = a.user_id
+		WHERE a.user_id = ANY($1::uuid[])
+		  AND a.valid_age = TRUE
+		  AND a.nsfw_auth = TRUE
+		  AND ps.nsfw_access_enabled = TRUE
+	`, pq.Array(candidateIDs))
+	if err != nil {
+		return nil, policyFailure(FailureAuthorizationRead, err)
+	}
+	defer func() { _ = rows.Close() }()
+	allowed := make(map[uuid.UUID]bool, len(audience))
+	for rows.Next() {
+		var uid uuid.UUID
+		if scanErr := rows.Scan(&uid); scanErr != nil {
+			return nil, policyFailure(FailureAuthorizationRead, scanErr)
+		}
+		if audience[uid] {
+			allowed[uid] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, policyFailure(FailureAuthorizationRead, err)
+	}
+	return allowed, nil
 }
 
 func computePrivateCallPolicyAudience(

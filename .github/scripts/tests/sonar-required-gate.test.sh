@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 if [[ ! -f "$ROOT/infrastructure/github/apply-alpha-scan-relevance.sh" ]]; then
-  # The cases below drive Alpha's ruleset appliers under infrastructure/github,
-  # which stay with Alpha. Run the suites this split checkout owns, including
+  # The cases below drive the ruleset appliers under infrastructure/github,
+  # which this checkout does not carry. Run the suites this split checkout owns, including
   # the protected Sonar bridge (F7, #36).
   python3 -m unittest discover -s "$ROOT/.github/scripts/tests" -p test_protected_sonar_workflows.py
   python3 -m unittest discover -s "$ROOT/scripts/sonar/tests"
@@ -19,8 +19,8 @@ if [[ ! -f "$ROOT/infrastructure/github/apply-alpha-scan-relevance.sh" ]]; then
 fi
 python3 "$ROOT/.github/scripts/tests/test_sonar_ioc_conditions.py"
 python3 "$ROOT/.github/scripts/tests/test_codeql_required_workflow.py"
-# Self-Hosted: test_ruleset_hardening.py covers Alpha's ruleset files under
-# infrastructure/github, which stay with Alpha.
+# Self-Hosted: test_ruleset_hardening.py covers the ruleset files under
+# infrastructure/github, which this checkout does not carry.
 python3 -m unittest discover -s "$ROOT/.github/scripts/tests" -p test_ci_scan_verdict.py
 python3 "$ROOT/.github/scripts/tests/test_scan_revision_binding.py"
 python3 "$ROOT/.github/scripts/tests/test_scan_revision_preflight.py"
@@ -542,7 +542,8 @@ assert publisher["permissions"] == {"actions": "read", "pull-requests": "write"}
 assert [s["name"] for s in publisher["steps"]] == [
     "Download install-script warnings", "Publish install-script warnings to PR",
 ]
-assert publisher["steps"][0]["with"]["name"] == "ioc-install-script-warnings"
+assert publisher["steps"][0]["with"]["artifact-ids"] == "${{ needs.pr-ci.outputs.install-script-warnings-id || '0' }}"
+assert "name" not in publisher["steps"][0]["with"]
 assert "download-artifact@" in publisher["steps"][0]["uses"]
 assert "github-script@" in publisher["steps"][1]["uses"]
 assert all("run" not in s and "checkout@" not in s["uses"] for s in publisher["steps"])
@@ -641,6 +642,7 @@ with tempfile.TemporaryDirectory() as temporary:
     publish_case({"count": 2, "warnings": [warning]}, [attacker, bot], None)
     publish_case({"count": 1, "warnings": ["untrusted text"]}, [attacker, bot], None)
     publish_case({"count": 1, "warnings": [warning + "x" * 1000]}, [attacker, bot], None)
+    publish_case({"count": 1, "warnings": [warning + "\n# heading"]}, [attacker, bot], None)
 result = jobs["result"]
 assert result["needs"] == ["pr-ci", "protected-sonar", "osv", "publish-install-script-warnings", "migration-lint"]
 assert result["if"] == "${{ always() }}"
@@ -656,6 +658,8 @@ assert verifier["env"]["JOBS_JSON"] == "${{ needs.pr-ci.outputs.report-jobs || '
 assert verifier["env"]["COVERAGE_JSON"] == "${{ needs.pr-ci.outputs.coverage-uploads || '{}' }}"
 assert verifier["env"]["GITHUB_RUN_ATTEMPT"] == "${{ github.run_attempt }}"
 assert "verify-pr-scan-results.py" in verifier["run"]
+assert verifier["env"]["SARIF_IDS_JSON"] == "${{ needs.pr-ci.outputs.sarif-ids || '{}' }}"
+assert verifier["env"]["OSV_SARIF_ID"] == "${{ needs.osv.outputs.sarif-id }}"
 pins = next(step for step in result["steps"] if step.get("id") == "pins")
 assert pins["if"] == "${{ always() }}"
 assert pins["env"] == {"HEAD_SHA": "${{ github.event.pull_request.head.sha }}"}

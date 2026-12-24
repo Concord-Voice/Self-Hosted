@@ -54,7 +54,7 @@ func TestReconcileDue_ReapsEmptyConversationAttachmentAfterCommit(t *testing.T) 
 func TestReconcileDue_DoesNotEnqueueEmptyConversationAttachmentBeforeCommit(t *testing.T) {
 	db, _ := dbtest.SetupTestDB(t)
 	conversation, fileID, _ := seedEmptyConversationAttachmentFixture(t, db)
-	_, err := db.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_empty_conversation_delete() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced empty conversation delete failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -63,7 +63,7 @@ func TestReconcileDue_DoesNotEnqueueEmptyConversationAttachmentBeforeCommit(t *t
 		FOR EACH ROW EXECUTE FUNCTION test_reject_empty_conversation_delete()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := db.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_empty_conversation_delete ON dm_conversations;
 			DROP FUNCTION IF EXISTS test_reject_empty_conversation_delete()`)
 		if cleanupErr != nil {

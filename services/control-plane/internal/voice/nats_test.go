@@ -17,12 +17,12 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/natstest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	concordws "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
@@ -35,6 +35,12 @@ import (
 // exercised end-to-end.
 func newTestSubscriber(ts *testhelpers.TestServer) *voice.NATSSubscriber {
 	return newTestSubscriberWithHub(ts, ts.Hub)
+}
+
+// newTestSubscriberWithVoiceDB routes the subscriber's direct queries through
+// voiceDB while the resolver and activity service keep using the fixture DB.
+func newTestSubscriberWithVoiceDB(ts *testhelpers.TestServer, voiceDB *sql.DB) *voice.NATSSubscriber {
+	return newTestSubscriberWithDBAndDelivery(ts, voiceDB, ts.Hub, nil, ts.Hub)
 }
 
 func newTestSubscriberWithHub(
@@ -61,6 +67,16 @@ func newTestSubscriberWithDelivery(
 	nats *natsclient.Client,
 	delivery presence.Delivery,
 ) *voice.NATSSubscriber {
+	return newTestSubscriberWithDBAndDelivery(ts, ts.DB, hub, nats, delivery)
+}
+
+func newTestSubscriberWithDBAndDelivery(
+	ts *testhelpers.TestServer,
+	voiceDB *sql.DB,
+	hub *concordws.Hub,
+	nats *natsclient.Client,
+	delivery presence.Delivery,
+) *voice.NATSSubscriber {
 	log := logger.New("test")
 	resolver := rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), log)
 	activityStore := presence.NewActivityStore(ts.Redis)
@@ -75,7 +91,7 @@ func newTestSubscriberWithDelivery(
 		delivery,
 		permitAllPresence{},
 	)
-	return voice.NewNATSSubscriber(ts.DB, log, hub, nats, ts.Redis, resolver, activity)
+	return voice.NewNATSSubscriber(voiceDB, log, hub, nats, ts.Redis, resolver, activity)
 }
 
 type testCallLeaseVerifier struct {
@@ -684,7 +700,7 @@ func TestHandleRoomEmpty_DMParticipantDeleteRetriesTransientFailure(t *testing.T
 	))
 	insertDMVoiceParticipant(t, ts.DB, convID, caller.ID)
 
-	_, err := ts.DB.Exec(`
+	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE SEQUENCE test_dm_voice_delete_attempt;
 		CREATE FUNCTION test_fail_first_dm_voice_delete() RETURNS trigger AS $$
 		BEGIN
@@ -700,7 +716,7 @@ func TestHandleRoomEmpty_DMParticipantDeleteRetriesTransientFailure(t *testing.T
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, err := ts.DB.Exec(`
+		if _, err := testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_first_dm_voice_delete ON dm_voice_participants;
 			DROP FUNCTION IF EXISTS test_fail_first_dm_voice_delete();
 			DROP SEQUENCE IF EXISTS test_dm_voice_delete_attempt;

@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -166,7 +165,7 @@ func TestMigration000189_UpsertConflictBranchGetsAFreshVersion(t *testing.T) {
 // fast default), and every value the sequence hands out afterwards is at least 2,
 // so no new credential can collide with a legacy one.
 func TestMigration000189_LegacyRowsReadOneAndNewVersionsStartAtTwo(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	up, down := migration000189UpSQL(t), migration000189DownSQL(t)
 
 	tx, err := db.Begin()
@@ -205,7 +204,7 @@ func TestMigration000189_LegacyRowsReadOneAndNewVersionsStartAtTwo(t *testing.T)
 // would be searched in pg_temp first, so a session's own TEMP SEQUENCE of the
 // same name would choose the version.
 func TestMigration000189_SessionTempSequenceDoesNotSupplyTheVersion(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000189Fresh(t, db)
 
 	const shadowStart = 5000000
@@ -237,7 +236,7 @@ func TestMigration000189_SessionTempSequenceDoesNotSupplyTheVersion(t *testing.T
 // writer supplied, as the factor tables do: a kept value could equal a later draw
 // for the same row.
 func TestMigration000189_UsersInsertDiscardsWriterSuppliedVersions(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000189Fresh(t, db)
 
 	for _, supplied := range []int64{1, 2, agWriterVersion} {
@@ -319,7 +318,7 @@ func TestMigration000189_MaterialTriggersFireUnderReplicaRole(t *testing.T) {
 // All five accountguard_material triggers are ENABLE ALWAYS ('A'), not the
 // ordinary origin-only 'O'.
 func TestMigration000189_MaterialTriggersAreEnableAlways(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000189Fresh(t, db)
 
 	rows, err := tx.Query(`

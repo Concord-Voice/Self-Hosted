@@ -43,10 +43,10 @@ func TestVectorsHygiene(t *testing.T) {
 	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join("testdata", "vectors.json"))
 	require.NoError(t, err)
-	// 8 MiB is PR-A2's recorded budget (contract doc, "As built — PR-A2").
-	// .pre-commit-config.yaml excludes the file from check-added-large-files
+	// 12 MiB leaves room for larger key sizes and the vectors they add
+	// (contract doc, "As built"). .pre-commit-config.yaml excludes the file from check-added-large-files
 	// (5000 KB), so this test is its only size bound.
-	require.LessOrEqual(t, len(raw), 8<<20, "vectors.json over its 8 MiB budget: stop and report, never trim")
+	require.LessOrEqual(t, len(raw), 12<<20, "vectors.json over its 12 MiB budget: stop and report, never trim")
 	var doc any
 	require.NoError(t, json.Unmarshal(raw, &doc))
 	require.Empty(t, unknownKeys(doc, nil), "closed field-name set")

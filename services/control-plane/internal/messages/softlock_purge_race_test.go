@@ -26,7 +26,7 @@ func (s *softLockHarness) trigger(t *testing.T, event, when, stmt string) {
 	t.Helper()
 	name := "test_softlock_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 	table := event[strings.LastIndex(event, " ")+1:]
-	_, err := s.ts.DB.Exec(fmt.Sprintf(`
+	_, err := ownerPool(t).Exec(fmt.Sprintf(`
 		CREATE FUNCTION %[1]s() RETURNS trigger AS $$
 		BEGIN %[2]s; IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END;
 		$$ LANGUAGE plpgsql;
@@ -34,7 +34,7 @@ func (s *softLockHarness) trigger(t *testing.T, event, when, stmt string) {
 		FOR EACH ROW WHEN (%[4]s) EXECUTE FUNCTION %[1]s()`, name, stmt, event, when))
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, cleanupErr := s.ts.DB.Exec(fmt.Sprintf(
+		if _, cleanupErr := ownerPool(t).Exec(fmt.Sprintf(
 			`DROP TRIGGER IF EXISTS %[1]s ON %[2]s; DROP FUNCTION IF EXISTS %[1]s()`, name, table)); cleanupErr != nil {
 			t.Errorf("cleanup %s: %v", name, cleanupErr)
 		}

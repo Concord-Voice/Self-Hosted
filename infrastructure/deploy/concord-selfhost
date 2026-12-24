@@ -5,7 +5,11 @@
 # Actions-pipeline verbs (sync-releases, verify-registration, sudoers-sync, nginx-reload).
 #
 # Usage: ./infrastructure/deploy/concord-selfhost <verb> [args]
-#   Run from the repo root (compose auto-loads ./.env). Migrations auto-run at startup.
+#   Run from the repo root (compose auto-loads ./.env). Before each control-plane
+#   start, `up` runs the migrations as the database owner in a one-shot
+#   control-plane-migrate container; the control plane itself has no DDL (#220).
+#   The owner password lives in root-prepared secret files: `up` refuses, with
+#   the `sudo .../selfhost-db-roles.sh init-secrets` line, until they exist.
 #
 # Exit codes: 0 ok | 1 runtime / unknown verb
 set -euo pipefail
@@ -75,8 +79,10 @@ compose() {
 }
 
 # guarded_ctl ARGS... — reuse the canonical rollout/rollback state machine in
-# a strictly-attested self-host mode. The root installer .env is the sole
-# canonical writer; concord-ctl still compares it with rendered production
+# a strictly-attested self-host mode. The root installer .env is the canonical
+# writer; the only other writer is `selfhost-db-roles.sh init-secrets` (#220),
+# which moves the owner password out and adds POSTGRES_APP_PASSWORD with the
+# installer's writer rules. concord-ctl still compares it with rendered production
 # Compose and refuses a managed-style deploy.env.local rollout writer.
 guarded_ctl() {
   if [[ ! -x "$CONCORD_CTL" ]]; then
@@ -87,6 +93,127 @@ guarded_ctl() {
     COMPOSE_OVERRIDE=docker-compose.production.yml \
     COMPOSE_PROFILES=services \
     "$CONCORD_CTL" "$@"
+}
+
+require_root() {
+  if (( EUID != 0 )); then
+    echo 'concord-selfhost: admin reset-enrollment requires root' >&2
+    return 1
+  fi
+}
+
+trusted_root_path() {
+  local candidate="$1" owner mode
+  while :; do
+    [[ ! -L "$candidate" ]] || return 1
+    read -r owner mode < <(stat -c '%u %a' "$candidate" 2>/dev/null) || return 1
+    [[ "$owner" == 0 && "$mode" =~ ^[0-7]{1,2}[0145][0145]$ ]] || return 1
+    [[ "$candidate" == / ]] && return 0
+    candidate="${candidate%/*}"
+    [[ -n "$candidate" ]] || candidate=/
+  done
+}
+
+find_agent_binary() {
+  local path
+  for path in "$@"; do
+    if [[ -f "$path" && -x "$path" ]] && trusted_root_path "$path"; then
+      printf '%s\n' "$path"
+      return 0
+    fi
+  done
+  echo 'concord-selfhost: installed concord-agent binary is missing' >&2
+  return 1
+}
+
+safe_empty_authorizer_projection() {
+  local file="$1" dir="${1%/*}"
+  [[ -d "$dir" && ! -e "$file" && ! -L "$file" ]] && trusted_root_path "$dir"
+}
+
+# no_host_agent_installed — true only when there is nothing Host Agent to revoke:
+# no authorizer directory, no installed agent binary, no agent group. Anything
+# less (a directory without a binary, a binary without a directory) still fails
+# closed in verb_admin.
+no_host_agent_installed() {
+  [[ ! -e /etc/concord-voice/agent-authorizers && ! -L /etc/concord-voice/agent-authorizers ]] \
+    && ! find_agent_binary /usr/libexec/concord-agent /usr/local/libexec/concord-agent >/dev/null 2>&1 \
+    && ! getent group concord-agent >/dev/null 2>&1
+}
+
+# stdin_is_terminal — the reset's confirmation mode; a function so tests can
+# drive the interactive branch.
+stdin_is_terminal() { [[ -t 0 ]]; }
+
+verb_admin() {
+  local uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  # Simple tests only: the pinned Semgrep cannot parse a parenthesised group inside [[ ]].
+  local bad=0
+  if [[ $# -ne 3 && $# -ne 5 ]]; then bad=1
+  elif [[ "$1" != reset-enrollment || "$2" != --username || -z "$3" ]]; then bad=1
+  elif [[ $# -eq 5 && "$4" != --admin-id ]]; then bad=1
+  elif [[ $# -eq 5 ]] && ! [[ "$5" =~ $uuid_re ]]; then bad=1
+  fi
+  if (( bad )); then
+    echo 'concord-selfhost: expected admin reset-enrollment --username <handle> [--admin-id <uuid>]' >&2
+    return 1
+  fi
+  require_root || return 1
+  local username="$3" expected_id="${5:-}" interactive=0 admin_id agent_bin
+  stdin_is_terminal && interactive=1
+  # Without a terminal nobody can confirm the account below, so the caller
+  # must name the admin ID it expects and the lookup must agree.
+  if (( ! interactive )) && [[ -z "$expected_id" ]]; then
+    echo 'concord-selfhost: without a terminal, pass --admin-id <uuid> as shown by concord-agent authorizer list; enrollment unchanged' >&2
+    return 1
+  fi
+  if ! admin_id="$(compose exec -T control-plane ./main admin lookup-id --username "$username")"; then
+    echo 'concord-selfhost: admin ID lookup failed; enrollment unchanged' >&2
+    return 1
+  fi
+  if [[ ! "$admin_id" =~ $uuid_re ]]; then
+    echo 'concord-selfhost: admin ID lookup returned an invalid UUID; enrollment unchanged' >&2
+    return 1
+  fi
+  if [[ -n "$expected_id" && "$admin_id" != "$expected_id" ]]; then
+    echo "concord-selfhost: '${username}' resolves to admin ${admin_id}, not --admin-id ${expected_id}; enrollment unchanged" >&2
+    return 1
+  fi
+  if no_host_agent_installed; then
+    : # no Host Agent on this host: nothing to revoke
+  elif ! safe_empty_authorizer_projection /etc/concord-voice/agent-authorizers/authorizers.json; then
+    agent_bin="$(find_agent_binary /usr/libexec/concord-agent /usr/local/libexec/concord-agent)" || return 1
+    # The ID above came from the control-plane container, which this check exists
+    # to distrust. Show the root store so the operator can see what it holds, and
+    # on a terminal make them confirm the account before anything is revoked.
+    echo "concord-selfhost: Host Agent authorizers (revoking admin ${admin_id} for '${username}'):" >&2
+    "$agent_bin" authorizer list >&2 || {
+      echo 'concord-selfhost: cannot list Host Agent authorizers; enrollment unchanged' >&2
+      return 1
+    }
+    local allow_missing=()
+    if (( interactive )); then
+      local answer
+      read -r -p "Type the username to confirm this is the account being reset: " answer
+      if [[ "$answer" != "$username" ]]; then
+        echo 'concord-selfhost: not confirmed; enrollment unchanged' >&2
+        return 1
+      fi
+      # Only a confirmed operator may accept an admin the store never held.
+      allow_missing=(--allow-missing)
+    fi
+    # Without a terminal confirmation the agent exits non-zero when that admin
+    # had no credential to revoke, so an unknown ID cannot silently pass.
+    if ! "$agent_bin" authorizer revoke ${allow_missing[@]+"${allow_missing[@]}"} --admin-id "$admin_id"; then
+      echo 'concord-selfhost: Host Agent revocation failed or revoked nothing; enrollment unchanged' >&2
+      return 1
+    fi
+    echo "concord-selfhost: Host Agent revoke step finished for admin ${admin_id}" >&2
+  fi
+  if ! compose exec -T control-plane ./main admin reset-enrollment --username "$username"; then
+    echo 'concord-selfhost: enrollment reset failed AFTER Host Agent trust was revoked; fix the cause and run the same command again' >&2
+    return 1
+  fi
 }
 
 # require_security_log_boundary — refuse `up` before Docker's opaque "bind source
@@ -113,11 +240,16 @@ Usage: ./infrastructure/deploy/concord-selfhost <verb> [args]
 Verbs:
   up           guarded build + start; refuses implicit first activation
                (a previously activated stack restarts via its durable receipt)
-               and refuses until the security-event log boundary is prepared
+               and refuses until the security-event log boundary and the
+               database secrets (selfhost-db-roles.sh init-secrets) are prepared
   activity-history-activate --confirm-drained
                explicitly activate from a fully drained control-plane set
   activity-history-rollback --confirm-drained --old-image <digest> [--downgrade-schema]
                guarded disable/checkpoint/immutable old-image rollback
+  db-roles-rollback --confirm
+               after down, empty the database, drop the runtime roles and
+               put .env.pre-db-roles back, ready to restore a backup with the
+               release before the database-roles update
   down         stop AND remove containers + network (docker compose down)
   stop         pause containers, leave them in place (docker compose stop)
                up, down and stop also manage the account-key authority once
@@ -142,6 +274,7 @@ Verbs:
                write a 0600 archive (database dump, bundled MinIO data, .env,
                checksummed manifest) to DIR (default ./backups, mode 0700)
   restore ARCHIVE --confirm [--json]
+               run as root (sudo); it reads the database owner secret itself.
                verify the archive matches this release, storage mode and .env,
                stop the stack, restore the database (and bundled MinIO data),
                then run up and health
@@ -151,16 +284,32 @@ Verbs:
   authority init --export-dir DIR
                as root, once: create the account-key authority's keys, first
                delegation and database, export the encrypted recovery keys to
-               DIR, then start it (dormant until the client integration ships)
+               DIR, then start it (dormant: no deployment template turns on
+               the control plane's authority client)
   authority upgrade --export-dir DIR
                as init, for an install that already has accounts; it never
-               seals: sealing them comes with the client integration
+               seals: sealing them comes with a later release of the client
+  authority upgrade-contract
+               as root, after updating from 0.4.x: archive the authority's
+               anchors, trust and delegation records, convert them to
+               contract v1 rev 2, clear the old delegations from its database
+               and start it on the new files; then run authority renew. Safe
+               to run again (docs/self-hosting/authority-contract-upgrade.md)
   authority renew [--rotate-tls]
                as root: sign the next delegation (new RSK and CAK, 180 days)
                with primaries A and B, install it and restart the authority;
                if the authority does not stay up, keep it and fix the cause.
                --rotate-tls also gives the authority a new TLS key, listed
-               beside the old one, which the next renew drops
+               beside the old one, which the next renew drops. It also drops
+               any scope value this release no longer grants, and adds none.
+               A control plane that runs the authority client follows the new
+               delegation by itself. Run no authority end-drain until it logs
+               "account authority delegation adopted" with the new serial.
+  admin reset-enrollment --username HANDLE [--admin-id UUID]
+               as root: resolve the admin ID, revoke its Host Agent authorizer,
+               then reset its enrollment in the control plane; any failure
+               before reset leaves enrollment unchanged. Without a terminal,
+               --admin-id is required and must match the resolved ID
   --help       show this help
 
 Run from the repo root. The .env in the repo root is auto-loaded by compose.
@@ -428,11 +577,21 @@ authority_lifecycle() {
   echo "WARNING: the stack's $1 finished, but the account-key authority's did not (see above)" >&2
 }
 
+# require_db_roles_secrets — refuse `up`, before anything starts, until root has
+# run `selfhost-db-roles.sh init-secrets` (#220): the owner password is in its
+# 0400 secret files and .env holds the marker and POSTGRES_APP_PASSWORD. The
+# refusal prints the exact sudo line. The operator cannot write those files.
+require_db_roles_secrets() {
+  # shellcheck source=selfhost-db-roles.sh
+  { declare -F selfhost_db_roles_require >/dev/null || source "$SCRIPT_DIR/selfhost-db-roles.sh"; } \
+    && selfhost_db_roles_require "$PROJECT_ROOT/.env"
+}
+
 # ── Verb dispatch ──────────────────────────────────────────────────────
 
 main() {
   case "${1:-}" in
-    up)         require_security_log_boundary && guarded_ctl rebuild && authority_lifecycle up ;;
+    up)         require_security_log_boundary && require_db_roles_secrets && guarded_ctl rebuild && authority_lifecycle up ;;
     activity-history-activate)
       shift
       guarded_ctl activity-history-activate "$@"
@@ -441,8 +600,18 @@ main() {
       shift
       guarded_ctl activity-history-rollback "$@"
       ;;
+    db-roles-rollback)
+      [[ "${2:-}" == --confirm && $# -eq 2 ]] || {
+        echo 'db-roles-rollback empties the database for the earlier release; re-run with --confirm' >&2
+        return 1
+      }
+      # shellcheck source=selfhost-db-roles.sh
+      { declare -F selfhost_db_roles_rollback >/dev/null || source "$SCRIPT_DIR/selfhost-db-roles.sh"; } \
+        && COMPOSE_CMD=compose selfhost_db_roles_rollback "$PROJECT_ROOT/.env" \
+        && echo 'Next: check out the earlier release, put back its NATS volume copy, then run its restore with the backup taken before the update (see the backup and restore runbook).'
+      ;;
     down)       compose down && authority_lifecycle down ;;
-    stop)       compose stop && authority_lifecycle stop ;;
+    stop)       guarded_ctl stop && authority_lifecycle stop ;;
     status)     shift; verb_status "$@" ;;
     logs)       shift; verb_logs "$@" ;;
     health)     shift; verb_health "$@" ;;
@@ -464,6 +633,7 @@ main() {
       source "$SCRIPT_DIR/selfhost-authority.sh" || return 1
       shift; verb_authority "$@"
       ;;
+    admin) shift; verb_admin "$@" ;;
     --help|-h|"") usage ;;
     *)
       echo -e "${RED}unknown verb: $1${NC}" >&2

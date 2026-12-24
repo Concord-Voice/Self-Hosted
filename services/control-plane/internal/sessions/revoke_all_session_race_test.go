@@ -41,7 +41,7 @@ func TestRevokeAllSessions_ConcurrentMintDoesNotSurvive(t *testing.T) {
 	user := ts.CreateTestUser(t, "revokeallmint")
 	ctx := context.Background()
 
-	installRevokeAllMintBarrier(t, ts.DB)
+	installRevokeAllMintBarrier(t, testhelpers.AdminDB(t))
 	releaseMint := holdRevokeAllMintBarrier(t)
 
 	mintHandler := auth.NewHandler(

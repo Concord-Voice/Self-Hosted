@@ -6,18 +6,16 @@ name: Workflow Validate
 # Trust contract: ../../[internal]specs/2026-10-02-3569-trusted-workflow-validation-design.md.
 # Failure patterns consulted: ../../[internal]workflow-failure-patterns.md (P2/P3/P5/P14).
 
+# Validate same-repo revisions directly: GITHUB_TOKEN-applied labels cannot
+# trigger another workflow. The trusted helper emits no comment for non-workflow changes.
 on:
   pull_request_target:
-    types: [labeled, synchronize]
+    types: [opened, synchronize, reopened, labeled]
     branches: [main]
 
 permissions:
   contents: read
   pull-requests: none
-
-concurrency:
-  group: workflow-validate-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 
 jobs:
   notify-fork-pr:
@@ -26,6 +24,11 @@ jobs:
       github.event.pull_request.base.ref == 'main'
       && contains(github.event.pull_request.labels.*.name, 'workflow-validation: dispatch')
       && github.event.pull_request.head.repo.full_name != github.repository
+      && (github.event.action == 'synchronize'
+          || (github.event.action == 'labeled' && github.event.label.name == 'workflow-validation: dispatch'))
+    concurrency:
+      group: workflow-validate-fork-notice-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -51,8 +54,12 @@ jobs:
     name: Analyze changed workflows
     if: |
       github.event.pull_request.base.ref == 'main'
-      && contains(github.event.pull_request.labels.*.name, 'workflow-validation: dispatch')
+      && (github.event.action != 'labeled' || github.event.label.name == 'workflow-validation: dispatch')
       && github.event.pull_request.head.repo.full_name == github.repository
+    # Ordinary label events skip this job and cannot cancel an active analysis.
+    concurrency:
+      group: workflow-validate-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -92,6 +99,14 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          [[ -s "$COMMENT_PATH" ]] || exit 0
+          marker='<!-- concord-workflow-validation-report -->'
+          comment_id=$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" |
+            jq -sr --arg marker "$marker" '
+              [.[][] | select(.user.login == "github-actions[bot]" and .user.type == "Bot"
+                and .performed_via_github_app.slug == "github-actions")
+                | select((.body // "") | startswith($marker + "\n"))
+                | .id | select(type == "number")] | max // empty')
           live=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")
           live_head=$(jq -r '.head.sha' <<< "$live")
           live_base=$(jq -r '.base.ref' <<< "$live")
@@ -99,6 +114,14 @@ jobs:
             echo 'Report skipped: PR head or base changed while analysis was running.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if [[ -s "$COMMENT_PATH" ]]; then
-            gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file "$COMMENT_PATH"
+          marked_report="$COMMENT_PATH.marked"
+          {
+            printf '%s\n\nAnalyzed revision: %s.\n\n' "$marker" "$EVENT_HEAD_SHA"
+            cat "$COMMENT_PATH"
+          } > "$marked_report"
+          if [[ -n "$comment_id" ]]; then
+            gh api --method PATCH "repos/${REPO}/issues/comments/${comment_id}" --silent \
+              -F "body=@${marked_report}"
+          else
+            gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file "$marked_report"
           fi

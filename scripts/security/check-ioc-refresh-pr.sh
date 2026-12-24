@@ -94,8 +94,13 @@ SHA_RE = re.compile(r"^# SHA256 of source CSV:\s*([0-9a-fA-F]{64})\s*$", re.MULT
 COMMIT_RE = re.compile(r"^# Source commit:\s*([0-9a-fA-F]{40}|main)\s*$", re.MULTILINE)
 
 
+def safe(text: str) -> str:
+    # Feed text reaches a PR body inside a code fence: keep it on one short line, without backticks.
+    return re.sub(r"[^\x20-\x5f\x61-\x7e]", "?", text)[:300]
+
+
 def die_internal(message: str) -> None:
-    print(f"[ERROR] {message}", file=sys.stderr)
+    print(f"[ERROR] {safe(message)}", file=sys.stderr)
     sys.exit(10)
 
 
@@ -280,19 +285,19 @@ print(f"Removals: {len(removals)}")
 if additions:
     print("Added names:")
     for name in additions[:50]:
-        print(f"- {name}")
+        print(f"- {safe(name)}")
     if len(additions) > 50:
         print(f"- ... {len(additions) - 50} more")
 if removals:
     print("Removed names:")
     for name in removals[:50]:
-        print(f"- {name}")
+        print(f"- {safe(name)}")
     if len(removals) > 50:
         print(f"- ... {len(removals) - 50} more")
 if failures:
     print("Failures:")
     for failure in failures:
-        print(f"- {failure}")
+        print(f"- {safe(failure)}")
     if package_set_unchanged and len(failures) == 1:
         sys.exit(noop_exit_code)
     sys.exit(1)

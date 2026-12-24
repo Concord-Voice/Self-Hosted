@@ -122,23 +122,23 @@ func TestDeleteServerPersistsActivePresencePlanWhenAcknowledgementFails(t *testi
 		control.ID, controlOperation, uuid.New(), eventAt)
 	require.NoError(t, err)
 
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE OR REPLACE FUNCTION concord_test_fail_active_plan_ack() RETURNS TRIGGER AS $$
 		BEGIN
 			RAISE EXCEPTION 'concord test: forced active plan acknowledgement failure';
 		END;
 		$$ LANGUAGE plpgsql`)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE TRIGGER concord_test_fail_active_plan_ack_trg
 		BEFORE DELETE ON presence_active_pending_plans
 		FOR EACH ROW EXECUTE FUNCTION concord_test_fail_active_plan_ack()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, err := ts.DB.Exec(`DROP TRIGGER IF EXISTS concord_test_fail_active_plan_ack_trg ON presence_active_pending_plans`); err != nil {
+		if _, err := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS concord_test_fail_active_plan_ack_trg ON presence_active_pending_plans`); err != nil {
 			t.Errorf("drop active plan trigger: %v", err)
 		}
-		if _, err := ts.DB.Exec(`DROP FUNCTION IF EXISTS concord_test_fail_active_plan_ack()`); err != nil {
+		if _, err := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS concord_test_fail_active_plan_ack()`); err != nil {
 			t.Errorf("drop active plan trigger function: %v", err)
 		}
 	})
@@ -203,7 +203,7 @@ func TestDeleteServerPersistsActivePresencePlanWhenAcknowledgementFails(t *testi
 	assert.Equal(t, 1, controlRows,
 		"the positive-control plan must be preserved when the acknowledgement trigger fires")
 
-	_, err = ts.DB.Exec(`DROP TRIGGER concord_test_fail_active_plan_ack_trg ON presence_active_pending_plans`)
+	_, err = ownerPool(t).Exec(`DROP TRIGGER concord_test_fail_active_plan_ack_trg ON presence_active_pending_plans`)
 	require.NoError(t, err)
 	_, err = ts.DB.Exec(`
 		DELETE FROM presence_active_pending_plans

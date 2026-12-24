@@ -55,6 +55,9 @@ const (
 
 	ReasonTrustHalt  Reason = "trust_halt"  // T4: realm-wide refuse-op
 	ReasonSenderSide Reason = "sender_side" // the caller's own key or state; never returned by the verifier
+	// The status's delegation lists a capability this verifier lacks (§4.7):
+	// no new secret is sealed; history still reads.
+	ReasonUpgradeRequired Reason = "upgrade_required"
 )
 
 // Own-device reasons (LD-32): VerifyDeviceLedger and VerifyDeviceWrap only.
@@ -123,7 +126,8 @@ var reasonTable = map[Reason]reasonClass{
 	ReasonDelegationWindow: {VerdictWithhold, false}, ReasonOutOfScope: {VerdictWithhold, false},
 	ReasonStatusSuperseded: {VerdictWithhold, false}, ReasonRealmMismatch: {VerdictWithhold, false},
 	ReasonTrustHalt: {VerdictHalt, true}, ReasonSenderSide: {VerdictRefuseOp, false},
-	ReasonDeviceBehind: {VerdictTransient, false}, ReasonDeviceStatusStale: {VerdictTransient, false},
+	ReasonUpgradeRequired: {VerdictRefuseOp, true},
+	ReasonDeviceBehind:    {VerdictTransient, false}, ReasonDeviceStatusStale: {VerdictTransient, false},
 	ReasonDeviceStatusMismatch: {VerdictWithhold, false}, ReasonDeviceGap: {VerdictWithhold, true},
 	ReasonDeviceFork: {VerdictWithhold, true}, ReasonDeviceRule: {VerdictWithhold, true},
 	ReasonWrapInvalid: {VerdictWithhold, false},

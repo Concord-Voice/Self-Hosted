@@ -39,7 +39,7 @@ func TestRevokeSession_ConcurrentRequestsAllowOnlyOneFreeRevoke(t *testing.T) {
 	createSession(t, ts, user.ID, "Device4", "10.0.0.4")
 	assertSessionState(t, ts, user.ID, 4, false)
 
-	installFreeRevokeEffectBarrier(t, ts.DB)
+	installFreeRevokeEffectBarrier(t, testhelpers.AdminDB(t))
 	releaseBarrier := holdFreeRevokeEffectBarrier(t)
 	request := func(target string) freeRevokeResponse {
 		response := ts.DoRequest(http.MethodDelete, sessionsPath+"/"+target, nil,

@@ -1,0 +1,7 @@
+{
+  "mfa_required": true,
+  "mfa_challenge_token": "<signed-challenge>",
+  "methods": [
+    "totp"
+  ]
+}

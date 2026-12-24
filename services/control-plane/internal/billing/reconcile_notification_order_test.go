@@ -35,6 +35,7 @@ type notificationOrderStore struct {
 	user      string
 	status    string
 	tier      string
+	version   int64
 	end       time.Time
 	attempted chan bool
 }
@@ -104,6 +105,9 @@ func (c *notificationOrderConn) ExecContext(ctx context.Context, q string, a []d
 		c.s.mu.Unlock()
 		return driver.RowsAffected(1), nil
 	}
+	if q == consumeConversionGraceSQL {
+		return driver.RowsAffected(0), nil
+	}
 	return nil, fmt.Errorf("unexpected Exec %s", q)
 }
 func (c *notificationOrderConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
@@ -118,8 +122,17 @@ func (c *notificationOrderConn) QueryContext(_ context.Context, q string, _ []dr
 		return notificationOrderResult(c.s.user), nil
 	case lockUsersAscSQL:
 		return notificationOrderResult(c.s.user), nil
+	case "SELECT user_id FROM subscriptions WHERE stripe_subscription_id = $1":
+		return notificationOrderResult(c.s.user), nil
+	case "SELECT id, user_id FROM subscriptions WHERE stripe_subscription_id = $1":
+		return notificationOrderResult("00000000-0000-4000-8000-000000000001", c.s.user), nil
 	case seatPartiesSQL, activeHolderSQL, ownOpenSeatSQL, heldActiveSeatSQL:
 		return &notificationOrderRows{cols: []string{"id"}}, nil
+	}
+	if strings.Contains(q, "bundle_boost_slots") {
+		return &notificationOrderRows{cols: []string{"assigned_server_id"}}, nil
+	}
+	switch q {
 	case selectStoredRowSQL:
 		return notificationOrderResult(c.s.user, c.s.tier, c.s.status, "cus_scan", c.s.end, false, "wing", "year", false, nil,
 			int64(16489), nil, nil, nil, nil), nil
@@ -128,6 +141,10 @@ func (c *notificationOrderConn) QueryContext(_ context.Context, q string, _ []dr
 			return notificationOrderResult(int64(1)), nil
 		}
 		return notificationOrderResult(int64(0)), nil
+	}
+	if strings.Contains(q, "UPDATE users") && strings.Contains(q, "entitlement_version") {
+		c.s.version++
+		return notificationOrderResult(c.s.version), nil
 	}
 	if strings.HasPrefix(q, "SELECT tier FROM") {
 		if c.s.status == "active" {

@@ -10,7 +10,7 @@ import (
 // Every CHECK must reject its negative case. A constraint nobody tests is a
 // constraint a later migration can silently drop.
 func TestMigration000111_RejectsInvalidRows(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	userID := testhelpers.CreateUser(t, db)
 
@@ -42,7 +42,7 @@ func TestMigration000111_RejectsInvalidRows(t *testing.T) {
 // A user cannot be erased out from under an unresolved obligation. This is what
 // makes the erasure drain in a later task mandatory rather than optional.
 func TestMigration000111_ForeignKeyRestrictsUserDeletion(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	userID := testhelpers.CreateUser(t, db)
 
@@ -62,7 +62,7 @@ func TestMigration000111_ForeignKeyRestrictsUserDeletion(t *testing.T) {
 // clean once the table is empty. Executed inside rolled-back transactions so
 // the test does not leave the schema downgraded for the rest of the package.
 func TestMigration000111_DownGuard(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	userID := testhelpers.CreateUser(t, db)
 
@@ -112,7 +112,7 @@ func migration000111DownSQL(t *testing.T) string {
 // case, and two did not. A constraint nobody tests is a constraint a later
 // migration can silently drop.
 func TestMigration000111_RejectsNegativeAttemptsAndBackdatedReconcile(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	userID := testhelpers.CreateUser(t, db)
 

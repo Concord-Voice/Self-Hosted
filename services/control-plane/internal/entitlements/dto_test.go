@@ -26,7 +26,8 @@ func TestToDTO_PremiumTier(t *testing.T) {
 	assert.Equal(t, "premium", dto.Tier)
 	assert.True(t, dto.AllowMusicMode)
 	assert.Equal(t, 16, dto.MaxAudioLastN)
-	assert.Equal(t, int64(268435456), dto.MaxAttachmentBytes)
+	assert.Equal(t, int64(1073741824), dto.MaxAttachmentBytes)
+	assert.Equal(t, int64(10485760), dto.MaxBannerBytes)
 	assert.Equal(t, 3, dto.UsernameChangeIntervalMonths)
 	assert.Equal(t, int64(91*24*60*60), dto.UsernameChangeIntervalSeconds)
 }

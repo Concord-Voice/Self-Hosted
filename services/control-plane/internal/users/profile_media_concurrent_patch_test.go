@@ -90,7 +90,7 @@ func TestUpdateMeClearRollsBackMediaCleanupWhenCommitFails(t *testing.T) {
 	_, err := ts.DB.Exec(`UPDATE users SET avatar_url = $1 WHERE id = $2`, originalURL, user.ID)
 	require.NoError(t, err)
 
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_profile_cleanup_commit_failure() RETURNS trigger AS $$
 		BEGIN
 			RAISE EXCEPTION 'simulated profile cleanup commit failure';
@@ -103,7 +103,7 @@ func TestUpdateMeClearRollsBackMediaCleanupWhenCommitFails(t *testing.T) {
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_profile_cleanup_commit_failure ON users;
 			DROP FUNCTION IF EXISTS test_profile_cleanup_commit_failure();
 		`)
@@ -134,7 +134,7 @@ func TestUpdateMeClearReturns500WhenMediaCleanupFails(t *testing.T) {
 	_, err := ts.DB.Exec(`UPDATE users SET avatar_url = $1 WHERE id = $2`, originalURL, user.ID)
 	require.NoError(t, err)
 
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_profile_cleanup_media_failure() RETURNS trigger AS $$
 		BEGIN
 			RAISE EXCEPTION 'simulated media cleanup failure';
@@ -146,7 +146,7 @@ func TestUpdateMeClearReturns500WhenMediaCleanupFails(t *testing.T) {
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_profile_cleanup_media_failure ON media_files;
 			DROP FUNCTION IF EXISTS test_profile_cleanup_media_failure();
 		`)

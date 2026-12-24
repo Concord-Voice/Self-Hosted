@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -47,11 +48,11 @@ type sqlBudgetFixture struct {
 func newSQLBudgetFixture(t *testing.T, epoch string) sqlBudgetFixture {
 	t.Helper()
 	f := newBudgetActorHTTPFixture(t, epoch)
-	_, err := f.db.ExecContext(t.Context(), sqlBudgetFixtureDDL)
+	_, err := testdb.AdminDB(t).ExecContext(t.Context(), sqlBudgetFixtureDDL)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		// Registered after the actor fixture: remove restrictive evidence before its reset.
-		_, err := f.db.Exec(`DROP TABLE step_up_attempt_budgets; DROP FUNCTION step_up_receipts_valid(uuid[])`)
+		_, err := testdb.AdminDB(t).Exec(`DROP TABLE step_up_attempt_budgets; DROP FUNCTION step_up_receipts_valid(uuid[])`)
 		require.NoError(t, err)
 	})
 	return sqlBudgetFixture{budgetActorHTTPFixture: f, actor: sqlBudgetCaptureActor(t, f)}
@@ -272,8 +273,10 @@ func sqlBudgetPID(t *testing.T, db *sql.DB) int {
 	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT pg_backend_pid()`).Scan(&pid))
 	return pid
 }
-func sqlBudgetWaitForLock(t *testing.T, observer *sql.DB, pid int) {
+func sqlBudgetWaitForLock(t *testing.T, _ *sql.DB, pid int) {
 	t.Helper()
+	// Wait events of the runtime role's sessions are visible only to the owner.
+	observer := testdb.AdminDB(t)
 	require.Eventually(t, func() bool {
 		var waiting bool
 		err := observer.QueryRowContext(t.Context(), `SELECT COALESCE(wait_event_type='Lock',false) FROM pg_stat_activity WHERE pid=$1`, pid).Scan(&waiting)

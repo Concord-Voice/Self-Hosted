@@ -57,7 +57,7 @@ func billingRouter(t *testing.T, ts *testhelpers.TestServer, instanceType string
 	}
 	router, hub, natsClient, opsRuntime, permissionEnforcer, _, closePresence, _, _, _, err := api.NewRouter(
 		t.Context(), ts.DB, ts.Redis, cfg, nil, logger.NewWithWriter(io.Discard),
-		api.RouterDependencies{PresenceHistory: presencehistory.NewService(ts.DB,
+		api.RouterDependencies{DisableAdministratorOverrideCleanup: true, PresenceHistory: presencehistory.NewService(ts.DB,
 			presencehistory.BuildDisclosure(presencehistory.DisclosureOptions{InstanceType: "saas"}), true)},
 	)
 	require.NoError(t, err)

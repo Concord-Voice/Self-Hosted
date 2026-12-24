@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/migrationrunner"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
 const (
@@ -27,6 +30,19 @@ func neverCalledStatus(t *testing.T) func(context.Context, string) (migrationrun
 		t.Fatal("status reader must not be called")
 		return migrationrunner.Status{}, nil
 	}
+}
+
+func neverCalledApply(t *testing.T) func(context.Context, string) (migrationrunner.Status, error) {
+	t.Helper()
+	return func(context.Context, string) (migrationrunner.Status, error) {
+		t.Fatal("apply must not be called")
+		return migrationrunner.Status{}, nil
+	}
+}
+
+func statusOnly(t *testing.T, status func(context.Context, string) (migrationrunner.Status, error)) migrationsCtlOps {
+	t.Helper()
+	return migrationsCtlOps{status: status, apply: neverCalledApply(t)}
 }
 
 func TestDispatchRoutesMigrationsToItsRunner(t *testing.T) {
@@ -73,7 +89,7 @@ func TestMigrationsCtl_ExitCodeTable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var out, errOut bytes.Buffer
 			code := runMigrationsCtlWith([]string{"status"}, env, &out, &errOut,
-				func(context.Context, string) (migrationrunner.Status, error) { return tc.st, nil })
+				statusOnly(t, func(context.Context, string) (migrationrunner.Status, error) { return tc.st, nil }))
 			// Mutation: exit 0 for every line, or 3 for current, or print anything but Line()+"\n".
 			require.Equal(t, tc.code, code)
 			require.Equal(t, tc.line+"\n", out.String())
@@ -86,14 +102,15 @@ func TestMigrationsCtl_UsageErrorsExit64(t *testing.T) {
 	env := envOf(map[string]string{"DATABASE_URL": "postgres://u:" + sentinelDSNMark + "@db.invalid/x"})
 	for name, args := range map[string][]string{
 		"no verb":      nil,
-		"unknown verb": {"apply"},
+		"unknown verb": {"verify"},
+		"apply extra":  {"apply", "extra"},
 		"extra args":   {"status", "extra"},
 		"empty verb":   {""},
 		"verb in caps": {"Status"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var out, errOut bytes.Buffer
-			code := runMigrationsCtlWith(args, env, &out, &errOut, neverCalledStatus(t))
+			code := runMigrationsCtlWith(args, env, &out, &errOut, statusOnly(t, neverCalledStatus(t)))
 			// Mutation: ignore extra args / accept unknown verbs / read the database before parsing args.
 			require.Equal(t, 64, code)
 			require.Empty(t, out.String())
@@ -104,7 +121,7 @@ func TestMigrationsCtl_UsageErrorsExit64(t *testing.T) {
 
 func TestMigrationsCtl_EmptyDatabaseURLIsFixedFailure(t *testing.T) {
 	var out, errOut bytes.Buffer
-	code := runMigrationsCtlWith([]string{"status"}, envOf(nil), &out, &errOut, neverCalledStatus(t))
+	code := runMigrationsCtlWith([]string{"status"}, envOf(nil), &out, &errOut, statusOnly(t, neverCalledStatus(t)))
 	// Mutation: fall through to a default DSN, or word the stderr line differently, or print to stdout.
 	require.Equal(t, 1, code)
 	require.Equal(t, unavailableLine, errOut.String())
@@ -115,9 +132,9 @@ func TestMigrationsCtl_ReaderFailureNeverLeaksDetail(t *testing.T) {
 	dsn := "postgres://admin:" + sentinelDSNMark + "@db.invalid:5432/app"
 	var out, errOut bytes.Buffer
 	code := runMigrationsCtlWith([]string{"status"}, envOf(map[string]string{"DATABASE_URL": dsn}), &out, &errOut,
-		func(context.Context, string) (migrationrunner.Status, error) {
+		statusOnly(t, func(context.Context, string) (migrationrunner.Status, error) {
 			return migrationrunner.Status{}, errors.New("dial " + dsn + ": refused")
-		})
+		}))
 	// Mutation: print the wrapped error (or a prefix of it) to stderr.
 	require.Equal(t, 1, code)
 	require.Equal(t, unavailableLine, errOut.String())
@@ -214,5 +231,161 @@ func TestServePathRefusesInvalidModeBeforeOpeningDatabase(t *testing.T) {
 	t.Run("control: a valid mode reaches the unreachable database", func(t *testing.T) {
 		t.Setenv("MIGRATIONS_MODE", "verify")
 		require.ErrorContains(t, runControlPlane(), "connect to database:")
+	})
+}
+
+const (
+	applyUnavailableLine = "migrations apply: unavailable\n"
+	applyAheadLine       = "migrations apply: schema ahead of this image\n"
+)
+
+func TestMigrationsCtlApply(t *testing.T) {
+	env := envOf(map[string]string{"DATABASE_URL": "postgres://u:" + sentinelDSNMark + "@db.invalid/x"})
+	current := migrationrunner.Status{Initialised: true, Version: 7, Latest: 7}
+	pending := func(context.Context, string) (migrationrunner.Status, error) {
+		return migrationrunner.Status{Initialised: true, Version: 5, Latest: 7}, nil
+	}
+
+	t.Run("success prints the status line and exits 0", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		applied := 0
+		ops := migrationsCtlOps{
+			status: pending,
+			apply:  func(context.Context, string) (migrationrunner.Status, error) { applied++; return current, nil },
+		}
+		code := runMigrationsCtlWith([]string{"apply"}, env, &out, &errOut, ops)
+		// Mutation: skip the apply, print the pre-apply status, or exit non-zero.
+		require.Equal(t, 0, code)
+		require.Equal(t, 1, applied)
+		require.Equal(t, "current 7\n", out.String())
+		require.Empty(t, errOut.String())
+	})
+
+	t.Run("an apply error is the fixed unavailable line", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		ops := migrationsCtlOps{
+			status: pending,
+			apply: func(context.Context, string) (migrationrunner.Status, error) {
+				return migrationrunner.Status{}, errors.New("dial postgres://u:" + sentinelDSNMark + "@db.invalid/x")
+			},
+		}
+		code := runMigrationsCtlWith([]string{"apply"}, env, &out, &errOut, ops)
+		// Mutation: print the wrapped error (which can echo the DSN) or exit 0.
+		require.Equal(t, 1, code)
+		require.Equal(t, applyUnavailableLine, errOut.String())
+		require.Empty(t, out.String())
+	})
+
+	t.Run("a status read error is the fixed unavailable line and applies nothing", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		ops := migrationsCtlOps{
+			status: func(context.Context, string) (migrationrunner.Status, error) {
+				return migrationrunner.Status{}, errors.New("refused " + sentinelDSNMark)
+			},
+			apply: neverCalledApply(t),
+		}
+		code := runMigrationsCtlWith([]string{"apply"}, env, &out, &errOut, ops)
+		require.Equal(t, 1, code)
+		require.Equal(t, applyUnavailableLine, errOut.String())
+		require.Empty(t, out.String())
+	})
+
+	t.Run("an ahead database is refused and nothing is applied", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		ops := migrationsCtlOps{
+			status: func(context.Context, string) (migrationrunner.Status, error) {
+				return migrationrunner.Status{Initialised: true, Version: 9, Latest: 7}, nil
+			},
+			apply: neverCalledApply(t),
+		}
+		code := runMigrationsCtlWith([]string{"apply"}, env, &out, &errOut, ops)
+		// Mutation: apply over an ahead schema, or reuse the unavailable line for it.
+		require.Equal(t, 1, code)
+		require.Equal(t, applyAheadLine, errOut.String())
+		require.Empty(t, out.String())
+	})
+
+	t.Run("an ahead error from the apply itself is the ahead line", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		ops := migrationsCtlOps{
+			status: pending,
+			apply: func(context.Context, string) (migrationrunner.Status, error) {
+				return migrationrunner.Status{}, errSchemaAheadOfImage
+			},
+		}
+		code := runMigrationsCtlWith([]string{"apply"}, env, &out, &errOut, ops)
+		require.Equal(t, 1, code)
+		require.Equal(t, applyAheadLine, errOut.String())
+	})
+
+	t.Run("an empty DATABASE_URL is the fixed unavailable line", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		code := runMigrationsCtlWith([]string{"apply"}, envOf(nil), &out, &errOut,
+			migrationsCtlOps{status: neverCalledStatus(t), apply: neverCalledApply(t)})
+		require.Equal(t, 1, code)
+		require.Equal(t, applyUnavailableLine, errOut.String())
+	})
+}
+
+func TestMigrationsCtlApply_UnreachableDatabaseLeaksNoDSN(t *testing.T) {
+	dsn := "postgres://admin:" + sentinelDSNMark + "@127.0.0.1:1/app?sslmode=disable"
+	var out, errOut bytes.Buffer
+	code := runMigrationsCtl([]string{"apply"}, envOf(map[string]string{"DATABASE_URL": dsn}), &out, &errOut)
+	combined := out.String() + errOut.String()
+	require.Equal(t, 1, code)
+	require.Equal(t, applyUnavailableLine, errOut.String())
+	for _, frag := range []string{sentinelDSNMark, "admin", "127.0.0.1", "app?"} {
+		require.NotContains(t, combined, frag)
+	}
+}
+
+// The real apply path on a current database applies nothing and prints the
+// current line; the version table is unchanged.
+func TestMigrationsCtlApply_CurrentDatabaseIsUnchanged(t *testing.T) {
+	db, _ := testhelpers.SetupTestDB(t)
+	readVersion := func() (int64, bool) {
+		t.Helper()
+		var v int64
+		var dirty bool
+		require.NoError(t, db.QueryRow(`SELECT version, dirty FROM schema_migrations`).Scan(&v, &dirty))
+		return v, dirty
+	}
+	beforeV, beforeDirty := readVersion()
+	// The image runs from the directory holding migrations/, as the module root does.
+	t.Chdir("../..")
+	var out, errOut bytes.Buffer
+	code := runMigrationsCtl([]string{"apply"}, os.Getenv, &out, &errOut)
+	require.Equal(t, 0, code, errOut.String())
+	require.Equal(t, "current "+strconv.FormatInt(beforeV, 10)+"\n", out.String())
+	afterV, afterDirty := readVersion()
+	require.Equal(t, beforeV, afterV)
+	require.Equal(t, beforeDirty, afterDirty)
+}
+
+func TestResolveStartupMigrations(t *testing.T) {
+	never := func() (bool, error) { t.Fatal("probe must not run in verify mode"); return false, nil }
+	t.Run("verify mode verifies without probing", func(t *testing.T) {
+		verify, err := resolveStartupMigrations(true, never)
+		require.NoError(t, err)
+		require.True(t, verify)
+	})
+	t.Run("a capable role applies", func(t *testing.T) {
+		verify, err := resolveStartupMigrations(false, func() (bool, error) { return true, nil })
+		// Mutation: verify for a role that can migrate (breaks the dev stack and contract mode).
+		require.NoError(t, err)
+		require.False(t, verify)
+	})
+	t.Run("an incapable role verifies", func(t *testing.T) {
+		verify, err := resolveStartupMigrations(false, func() (bool, error) { return false, nil })
+		// Mutation: apply as the runtime role, which fails on DDL.
+		require.NoError(t, err)
+		require.True(t, verify)
+	})
+	t.Run("a probe error refuses with a fixed line", func(t *testing.T) {
+		_, err := resolveStartupMigrations(false, func() (bool, error) {
+			return false, errors.New("dial " + sentinelDSNMark)
+		})
+		// Mutation: default to apply or verify on a probe error, or echo the driver error.
+		require.EqualError(t, err, "probe migration rights: unavailable")
 	})
 }

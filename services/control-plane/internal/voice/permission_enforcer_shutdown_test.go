@@ -114,8 +114,10 @@ func (c permissionEnforcerShutdownConn) QueryContext(
 	if c.scenario.blockMemberQuery && strings.Contains(query, "SELECT EXISTS(SELECT 1 FROM server_members") {
 		return c.scenario.block(ctx)
 	}
-	if strings.Contains(query, "FOR UPDATE OF c, sm") ||
-		strings.Contains(query, "SELECT id FROM users") ||
+	if strings.Contains(query, "FOR UPDATE OF c, sm") {
+		return &permissionEnforcerShutdownLockRows{withNSFW: true}, nil
+	}
+	if strings.Contains(query, "SELECT id FROM users") ||
 		strings.Contains(query, "SELECT id FROM servers") {
 		return &permissionEnforcerShutdownLockRows{}, nil
 	}
@@ -128,16 +130,27 @@ func (c permissionEnforcerShutdownConn) QueryContext(
 	return nil, errors.New("unexpected permission-enforcer shutdown query")
 }
 
-type permissionEnforcerShutdownLockRows struct{ returned bool }
+type permissionEnforcerShutdownLockRows struct {
+	withNSFW bool
+	returned bool
+}
 
-func (permissionEnforcerShutdownLockRows) Columns() []string { return []string{"id"} }
-func (permissionEnforcerShutdownLockRows) Close() error      { return nil }
+func (r permissionEnforcerShutdownLockRows) Columns() []string {
+	if r.withNSFW {
+		return []string{"id", "is_nsfw"}
+	}
+	return []string{"id"}
+}
+func (permissionEnforcerShutdownLockRows) Close() error { return nil }
 func (r *permissionEnforcerShutdownLockRows) Next(dest []driver.Value) error {
 	if r.returned {
 		return io.EOF
 	}
 	r.returned = true
 	dest[0] = "11111111-1111-1111-1111-111111111111"
+	if r.withNSFW {
+		dest[1] = false
+	}
 	return nil
 }
 
@@ -262,4 +275,125 @@ func TestPermissionEnforcerFailClosedRecheckDeadlinePublishesDisconnect(t *testi
 
 	enforcer.failClosedRecheck("server_lock", fmt.Errorf("wrapped: %w", context.Canceled), "server", "channel", "user")
 	assert.Len(t, publisher.messages, 1, "cancellation must not publish a disconnect")
+}
+
+type nsfwErrorBranchConnector struct {
+	failNSFWPresence bool
+	scanErrPresence  bool
+	nsfwChannel      bool
+	failAgeQuery     bool
+}
+
+func (c nsfwErrorBranchConnector) Connect(context.Context) (driver.Conn, error) {
+	return nsfwErrorBranchConn(c), nil
+}
+func (c nsfwErrorBranchConnector) Driver() driver.Driver { return c }
+func (c nsfwErrorBranchConnector) Open(string) (driver.Conn, error) {
+	return nsfwErrorBranchConn(c), nil
+}
+
+type nsfwErrorBranchConn struct {
+	failNSFWPresence bool
+	scanErrPresence  bool
+	nsfwChannel      bool
+	failAgeQuery     bool
+}
+
+func (nsfwErrorBranchConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("not supported")
+}
+func (nsfwErrorBranchConn) Close() error              { return nil }
+func (nsfwErrorBranchConn) Begin() (driver.Tx, error) { return nsfwErrorBranchTx{}, nil }
+
+type nsfwErrorBranchTx struct{}
+
+func (nsfwErrorBranchTx) Commit() error   { return nil }
+func (nsfwErrorBranchTx) Rollback() error { return nil }
+
+func (c nsfwErrorBranchConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "c.is_nsfw = TRUE") {
+		if c.failNSFWPresence {
+			return nil, errors.New("injected nsfw presence query error")
+		}
+		if c.scanErrPresence {
+			return &nsfwScanErrRows{}, nil
+		}
+	}
+	if strings.Contains(query, "FOR UPDATE OF c, sm") {
+		return &nsfwChannelLockRows{isNSFW: c.nsfwChannel}, nil
+	}
+	if strings.Contains(query, "SELECT id FROM users") || strings.Contains(query, "SELECT id FROM servers") {
+		return &permissionEnforcerShutdownLockRows{}, nil
+	}
+	if strings.Contains(query, "age_verification_records") && c.failAgeQuery {
+		return nil, errors.New("injected age query error")
+	}
+	return permissionEnforcerShutdownRows{}, nil
+}
+
+var _ driver.QueryerContext = nsfwErrorBranchConn{}
+
+type nsfwScanErrRows struct{ returned bool }
+
+func (nsfwScanErrRows) Columns() []string { return []string{"server_id", "channel_id"} }
+func (nsfwScanErrRows) Close() error      { return nil }
+func (r *nsfwScanErrRows) Next(dest []driver.Value) error {
+	if r.returned {
+		return io.EOF
+	}
+	r.returned = true
+	dest[0] = nil // scanning NULL into string triggers scan error
+	dest[1] = nil
+	return nil
+}
+
+type nsfwChannelLockRows struct {
+	isNSFW   bool
+	returned bool
+}
+
+func (nsfwChannelLockRows) Columns() []string { return []string{"id", "is_nsfw"} }
+func (nsfwChannelLockRows) Close() error      { return nil }
+func (r *nsfwChannelLockRows) Next(dest []driver.Value) error {
+	if r.returned {
+		return io.EOF
+	}
+	r.returned = true
+	dest[0] = "11111111-1111-1111-1111-111111111111"
+	dest[1] = r.isNSFW
+	return nil
+}
+
+func TestPermissionEnforcer_NSFWErrorBranches(t *testing.T) {
+	t.Run("recheckUserNSFWSync handles query error and scan error without publishing", func(t *testing.T) {
+		for _, conn := range []nsfwErrorBranchConnector{
+			{failNSFWPresence: true},
+			{scanErrPresence: true},
+		} {
+			db := sql.OpenDB(conn)
+			pub := &captureVoicePublisher{}
+			enforcer := NewPermissionEnforcer(db, logger.NewWithWriter(io.Discard), nil, nil)
+			enforcer.nats = pub
+			enforcer.recheckUserNSFWSync(context.Background(), "user-1")
+			assert.Empty(t, pub.messages)
+			_ = db.Close()
+		}
+	})
+
+	t.Run("lockRecheckAuthorityTx fails closed with disconnect when NSFW age check errors", func(t *testing.T) {
+		db := sql.OpenDB(nsfwErrorBranchConnector{nsfwChannel: true, failAgeQuery: true})
+		defer func() { _ = db.Close() }()
+		pub := &captureVoicePublisher{}
+		enforcer := NewPermissionEnforcer(db, logger.NewWithWriter(io.Discard), nil, nil)
+		enforcer.nats = pub
+
+		tx, err := db.Begin()
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+
+		ok := enforcer.lockRecheckAuthorityTx(context.Background(), tx, "srv-1", "ch-1", "user-1")
+		assert.False(t, ok)
+		require.Len(t, pub.messages, 1)
+		assert.Equal(t, natsSubjectEnforceDisconnect, pub.subjects[0])
+	})
 }

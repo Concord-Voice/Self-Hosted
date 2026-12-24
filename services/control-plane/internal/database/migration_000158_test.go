@@ -56,7 +56,7 @@ func requireMigration000158Shape(t *testing.T, tx *sql.Tx, step string) {
 }
 
 func TestMigration000158_UpDownUpRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	up := migration000158UpSQL(t)
@@ -90,7 +90,7 @@ func TestMigration000158_UpDownUpRoundTrip(t *testing.T) {
 // predates the column reads NULL, which the compare-and-advance guard treats
 // as "no step accepted yet".
 func TestMigration000158_ExistingRowsReadNull(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	userID := testhelpers.CreateUser(t, db)

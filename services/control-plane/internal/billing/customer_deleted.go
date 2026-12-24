@@ -17,9 +17,14 @@ import (
 // failure leaves both in place, and Stripe's retry reprocesses the whole event.
 
 const (
-	subscriptionsByCustomerSQL = `SELECT stripe_subscription_id FROM subscriptions
+	subscriptionsByCustomerSQL = `SELECT stripe_subscription_id FROM (
+		SELECT stripe_subscription_id FROM subscriptions
 		WHERE stripe_customer_id = $1 AND source = 'stripe' AND stripe_subscription_id IS NOT NULL
-		ORDER BY stripe_subscription_id`
+		UNION
+		SELECT stripe_subscription_id FROM server_subscriptions
+		WHERE stripe_customer_id = $1 AND source = 'stripe' AND stripe_subscription_id IS NOT NULL
+	) AS all_subs
+	ORDER BY stripe_subscription_id`
 	deleteMappingSQL = `DELETE FROM stripe_customers WHERE stripe_customer_id = $1`
 
 	// Failure stages of the customer.deleted pass (logKeyStage values).

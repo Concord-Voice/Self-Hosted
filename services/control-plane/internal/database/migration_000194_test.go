@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,7 +19,7 @@ import (
 // under test is the file, never whatever the shared database was migrated with.
 //
 // Ordering rule for every caller (as in migration_000189_test.go): call
-// testhelpers.SetupTestDB(t) BEFORE migration000194Fresh, so the rollback runs
+// setupOwnerDB(t) BEFORE migration000194Fresh, so the rollback runs
 // before SetupTestDB's TRUNCATE cleanup.
 
 const migration000194Restrict = "23001" // restrict_violation
@@ -120,7 +119,7 @@ func migration000194Snapshot(t *testing.T, tx *sql.Tx) map[string][]string {
 }
 
 func TestMigration000194_UpDownUpRoundTrip(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000194Fresh(t, db)
 	first := migration000194Snapshot(t, tx)
 	for _, table := range migration000194Tables {
@@ -147,7 +146,7 @@ func TestMigration000194_UpDownUpRoundTrip(t *testing.T) {
 }
 
 func TestMigration000194_DownRefusesWhenOwnEvidenceExists(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	down := migration000194DownSQL(t)
 
 	t.Run("activated floor", func(t *testing.T) {
@@ -195,7 +194,7 @@ func TestMigration000194_DownRefusesWhenOwnEvidenceExists(t *testing.T) {
 // running server: live calls write voice_enforcement_sessions (000154) and
 // credential-epoch ejections (000151). Neither is created by this migration.
 func TestMigration000194_DownSucceedsWithLiveVoiceEnforcementRows(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000194Fresh(t, db)
 
 	_, err := tx.Exec(`
@@ -220,7 +219,7 @@ func TestMigration000194_DownSucceedsWithLiveVoiceEnforcementRows(t *testing.T) 
 }
 
 func TestMigration000194_DownFailsWithinLockTimeoutBehindAHeldLock(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	down := migration000194DownSQL(t)
 
 	blocker, err := db.Begin()
@@ -248,7 +247,7 @@ func TestMigration000194_DownSetsBoundedTimeouts(t *testing.T) {
 }
 
 func TestMigration000194_RolloutFloorIsImmutableIncludingTruncate(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000194Fresh(t, db)
 
 	_, err := tx.Exec(`UPDATE login_family_rollout SET activated_at = clock_timestamp(), receipt = '{"image":"a"}'`)
@@ -276,7 +275,7 @@ func TestMigration000194_RolloutFloorIsImmutableIncludingTruncate(t *testing.T) 
 }
 
 func TestMigration000194_EveryEvidenceTableRefusesTruncate(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000194Fresh(t, db)
 	for _, table := range migration000194Tables {
 		migration000194Expect(t, tx, migration000194Restrict, "immutable", `TRUNCATE `+table+` CASCADE`)
@@ -286,7 +285,7 @@ func TestMigration000194_EveryEvidenceTableRefusesTruncate(t *testing.T) {
 }
 
 func TestMigration000194_SocketIDBoundMatchesVoiceEnforcementSessions(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000194Fresh(t, db)
 	boot, family, user := migration000194SeedBootAndFamily(t, tx)
 
@@ -315,7 +314,7 @@ func TestMigration000194_SocketIDBoundMatchesVoiceEnforcementSessions(t *testing
 // The closure insert trigger must serialise with boot retirement on the same
 // advisory lock login_family_boot_guard takes, before it reads retired_at.
 func TestMigration000194_ClosureInsertTakesBootGenerationLock(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000194Fresh(t, db)
 
 	// A boot this transaction never fenced or locked: only the closure trigger

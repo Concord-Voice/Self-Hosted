@@ -37,6 +37,12 @@ case_ whitespace    ' 0.3.0 \n\n' v0.3.0 yes pass version=0.3.0
 case_ mismatch      '0.3.0\n'   v0.3.1 yes fail
 case_ prefix-in-file 'v0.3.0\n' v0.3.0 yes fail
 case_ prerelease    '0.3.0-rc1\n' v0.3.0-rc1 yes fail
+case_ beta          '0.4.1-beta.1\n' v0.4.1-beta.1 yes pass version=0.4.1-beta.1
+case_ beta-mismatch '0.4.2-beta.1\n' v0.4.2-beta.2 yes fail
+case_ beta-zero     '0.4.1-beta.0\n' v0.4.1-beta.0 yes fail
+case_ beta-padding  '0.4.1-beta.01\n' v0.4.1-beta.01 yes fail
+case_ beta-longest  '0.4.1-beta.123456789012345678901\n' v0.4.1-beta.123456789012345678901 yes pass version=0.4.1-beta.123456789012345678901
+case_ beta-too-long '0.4.1-beta.1234567890123456789012\n' v0.4.1-beta.1234567890123456789012 yes fail
 case_ leading-zero  '0.03.0\n'  v0.03.0 yes fail
 case_ two-lines     '0.3.0\n0.3.1\n' v0.3.0 yes fail
 case_ split-joins   '0.3.1\n0\n' v0.3.10 yes fail

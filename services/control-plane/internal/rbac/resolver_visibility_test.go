@@ -443,7 +443,8 @@ func TestFilterVisibleUserIDsForChannelFreshMatchesPerViewerVisibility(t *testin
 	viewVoice := int64(rbac.PermViewVoiceChannels)
 	ts.CreateChannelOverride(t, channelID, "user", denied.ID, 0, viewVoice)
 	ts.CreateChannelOverride(t, channelID, "user", outsider.ID, viewVoice, 0)
-	ts.CreateChannelOverride(
+	// A legacy row: the no_admin CHECKs refuse a new bit-62 write.
+	ts.CreateLegacyChannelOverride(
 		t,
 		channelID,
 		"user",

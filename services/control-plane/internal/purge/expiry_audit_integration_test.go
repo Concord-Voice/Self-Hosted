@@ -266,7 +266,7 @@ func TestExpiryAudit_FailureBeforeCommitLeavesNoRowAndNoDeletion(t *testing.T) {
 
 	// A BEFORE DELETE trigger fails the delete statement, which runs AFTER the
 	// audit insert in the same transaction: the row must go with it.
-	_, err := s.db.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE OR REPLACE FUNCTION test_reject_expiry_audit_delete() RETURNS trigger AS $$
 		BEGIN
 			IF OLD.content = 'expiry-audit-forced-failure' THEN RAISE EXCEPTION 'forced expiry delete failure'; END IF;
@@ -279,7 +279,7 @@ func TestExpiryAudit_FailureBeforeCommitLeavesNoRowAndNoDeletion(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_expiry_audit_delete()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, cleanupErr := s.db.Exec(`DROP TRIGGER IF EXISTS test_reject_expiry_audit_delete ON messages; DROP FUNCTION IF EXISTS test_reject_expiry_audit_delete()`); cleanupErr != nil {
+		if _, cleanupErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS test_reject_expiry_audit_delete ON messages; DROP FUNCTION IF EXISTS test_reject_expiry_audit_delete()`); cleanupErr != nil {
 			t.Errorf("cleanup expiry audit delete trigger: %v", cleanupErr)
 		}
 	})

@@ -174,7 +174,7 @@ func TestReconcileDue_LegacyBlockedPairRemainsQuarantinedWithoutDestructiveDirec
 	require.NoError(t, err)
 	_, err = db.Exec(`INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2), ($1, $3), ($1, $4)`, conversation, a, b, c)
 	require.NoError(t, err)
-	tx, err := db.BeginTx(context.Background(), nil)
+	tx, err := dbtest.AdminDB(t).BeginTx(context.Background(), nil) // DISABLE TRIGGER needs the table owner
 	require.NoError(t, err)
 	_, err = tx.Exec(`ALTER TABLE friendships DISABLE TRIGGER require_blocked_friendship_reconciliation`)
 	require.NoError(t, err)

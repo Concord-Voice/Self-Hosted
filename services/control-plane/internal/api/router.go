@@ -4,6 +4,7 @@ package api // revive:disable-line:var-naming
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -12,10 +13,12 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/clientconfig"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/directory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
@@ -38,11 +41,13 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/notifications"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/ownership"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/purge"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servercapabilities"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
@@ -71,20 +76,21 @@ const headerCacheControl = "Cache-Control"
 
 // Route path constants — extracted to satisfy go:S1192 (no duplicate string literals).
 const (
-	routeTransferOwnership = "/:id/transfer-ownership"
-	routeRecoveryKey       = "/recovery-key"
-	routeRecoveryCircle    = "/recovery-circle"
-	pathIDMembers          = "/:id/members"
-	pathIDMembersUserID    = "/:id/members/:user_id"
-	pathIDMembersTimeout   = "/:id/members/:user_id/timeout"
-	pathIDRead             = "/:id/read"
-	pathIDKeys             = "/:id/keys"
-	pathIDOverrides        = "/:id/overrides"
-	routeVoiceMute         = "/:id/voice/:userId/mute"
-	routeVoiceDeafen       = "/:id/voice/:userId/deafen"
-	routeVoiceMove         = "/:id/voice/:userId/move"
-	routeVoiceDisconnect   = "/:id/voice/:userId/disconnect"
-	routeVoiceTempAccess   = "/:id/voice/:userId/temp-access"
+	routeTransferOwnership   = "/:id/transfer-ownership"
+	routeRecoveryKey         = "/recovery-key"
+	routeRecoveryCircle      = "/recovery-circle"
+	pathIDMembers            = "/:id/members"
+	pathIDMembersUserID      = "/:id/members/:user_id"
+	pathIDMembersTimeout     = "/:id/members/:user_id/timeout"
+	pathIDRead               = "/:id/read"
+	pathIDKeys               = "/:id/keys"
+	pathIDOverrides          = "/:id/overrides"
+	pathIDOverridesEffective = "/:id/overrides/effective"
+	routeVoiceMute           = "/:id/voice/:userId/mute"
+	routeVoiceDeafen         = "/:id/voice/:userId/deafen"
+	routeVoiceMove           = "/:id/voice/:userId/move"
+	routeVoiceDisconnect     = "/:id/voice/:userId/disconnect"
+	routeVoiceTempAccess     = "/:id/voice/:userId/temp-access"
 )
 
 // permissionCheckerAdapter adapts an rbac.Resolver to websocket checker interfaces
@@ -175,6 +181,28 @@ func (a *permissionCheckerAdapter) FilterVisibleUserIDsForChannelFresh(
 ) ([]string, error) {
 	return a.resolver.FilterVisibleUserIDsForChannelFresh(ctx, serverID, channelID, candidateUserIDs)
 }
+
+func (a *permissionCheckerAdapter) FilterVisibleChannelIDsForUser(
+	ctx context.Context,
+	userID string,
+	channelIDs []string,
+) ([]string, error) {
+	return a.resolver.FilterVisibleChannelIDsForUser(ctx, userID, channelIDs)
+}
+
+func (a *permissionCheckerAdapter) FilterVisibleUsersForChannelsFresh(
+	ctx context.Context,
+	serverID string,
+	channelIDs, candidateUserIDs []string,
+) (map[string][]string, error) {
+	return a.resolver.FilterVisibleUsersForChannelsFresh(ctx, serverID, channelIDs, candidateUserIDs)
+}
+
+var (
+	_ websocket.ChannelPermissionChecker         = (*permissionCheckerAdapter)(nil)
+	_ websocket.ChannelAudiencePermissionChecker = (*permissionCheckerAdapter)(nil)
+	_ websocket.VoiceVisibilityChecker           = (*permissionCheckerAdapter)(nil)
+)
 
 // configureTrustedProxies applies the CIDR allowlist (validated + defaulted at
 // config Load time, production-guarded) and emits a startup audit log. When a
@@ -329,20 +357,33 @@ func normalizeSecurityEvents(events securityevent.Emitter) securityevent.Emitter
 
 // RouterDependencies groups runtime services that are injected into NewRouter.
 type RouterDependencies struct {
-	RedisRuntime   *managedredis.Runtime
-	RedisTLSConfig *tls.Config
+	// PhoneVerificationProvider permits deterministic Verify responses in
+	// integration tests. A disabled deployment never uses this provider.
+	PhoneVerificationProvider phoneverify.Provider
+	PhonePolicy               mfa.PhonePolicy
+	SMTPRootCAs               *x509.CertPool
+	RedisRuntime              *managedredis.Runtime
+	RedisTLSConfig            *tls.Config
 	// WSEventAdmitter is process-owned; the Hub only borrows it.
 	WSEventAdmitter websocket.EventAdmitter
 	// RoomPlacementEnabled is an explicit rollout gate for ADR-0042 room
 	// placement. Keep false until media create fencing and deployment colour
 	// registration are validated together. Its zero value is safely disabled.
 	RoomPlacementEnabled bool
+	// DisableAdministratorOverrideCleanup keeps NewRouter from starting the
+	// #452 administrator override cleanup runner. Production leaves it false.
+	// The shared test server sets it, so a background pass never cleans bit-62
+	// rows another test seeded on purpose; a test that needs the runner starts
+	// it itself or drives a pass directly.
+	DisableAdministratorOverrideCleanup bool
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
-	Store            media.ObjectStore
-	OpsMetricsReader opsmetrics.Reader
-	PresenceHistory  *presencehistory.Service
-	SecurityEvents   securityevent.Emitter
+	Store                media.ObjectStore
+	PilotStore           updates.PilotObjectStore
+	OpsMetricsReader     opsmetrics.Reader
+	PresenceHistory      *presencehistory.Service
+	SecurityEvents       securityevent.Emitter
+	EntitlementWatermark *EntitlementWatermark
 	// MediaDiskWatermark permits a deterministic filesystem reading in router
 	// integration tests. Production leaves it nil and constructs the real gate.
 	MediaDiskWatermark *media.DiskWatermark
@@ -375,6 +416,12 @@ type RouterDependencies struct {
 	// receiver, so an embedder or test that leaves this unset gets a
 	// never-draining default rather than a panic.
 	Readiness *health.Readiness
+
+	// OnVoiceSubscriber, when non-nil, receives the router's voice.NATSSubscriber
+	// after configuration so cmd/server can run and cleanly drain process-owned
+	// background workers (e.g., the 2s soft-presence reaper) without altering
+	// NewRouter's pinned return signature.
+	OnVoiceSubscriber func(*voice.NATSSubscriber)
 }
 
 // requirePresenceRecheckWired fails startup when either Rich Presence capture
@@ -449,7 +496,8 @@ func graphPresenceWiringComplete(c graphPresenceConsumers) bool {
 		c.dm.HasActivePlanRail() &&
 		c.servers.HasActivePlanRail() &&
 		c.erasure.HasActivePlanDrain() &&
-		c.erasure.AudienceFenceWired()
+		c.erasure.AudienceFenceWired() &&
+		c.erasure.HasChannelKeyFencer()
 }
 
 // graphPresenceConsumers groups the seven consumers the boot guard interrogates.
@@ -842,6 +890,19 @@ func wireVoicePendingAdmissionCleanup(
 	)
 }
 
+func wireVoiceSoftPresence(
+	voiceHandler *voice.Handler,
+	voiceSub *voice.NATSSubscriber,
+	activePlanReconciler *activepresence.Reconciler,
+	dependencies RouterDependencies,
+) {
+	voiceHandler.SetSoftPresenceCleaner(voiceSub)
+	activePlanReconciler.SetSoftPresenceCleanup(voiceSub.ReconcileExpiredSoftDisconnectedVoice)
+	if dependencies.OnVoiceSubscriber != nil {
+		dependencies.OnVoiceSubscriber(voiceSub)
+	}
+}
+
 // connectNATS keeps startup usable when the optional inter-service bus is
 // unavailable. Bus-dependent wiring remains guarded by the returned client.
 func connectNATS(cfg *config.Config, log *logger.Logger) *natsclient.Client {
@@ -890,6 +951,25 @@ func configureManagedRedisRecovery(authHandler *auth.Handler, cfg *config.Config
 	return nil
 }
 
+func initPhoneOperations(ctx context.Context, db *sql.DB, limits *redis.Client, keyring *mfa.Keyring, cfg config.PhoneMFAConfig, provider phoneverify.Provider, policy mfa.PhonePolicy) (*mfa.PhoneOperations, error) {
+	if !cfg.Available() {
+		provider = nil
+	} else if provider == nil {
+		client, err := phoneverify.New(cfg, nil)
+		if err != nil {
+			return nil, err
+		}
+		provider = client
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	generation, err := mfa.InitializePhoneGeneration(ctx, db, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return mfa.NewPhoneOperationsWithPolicy(db, keyring, cfg, provider, generation, limits, policy)
+}
+
 // NewRouter creates a new API router and returns its background runtime dependencies.
 func NewRouter(
 	lifecycleCtx context.Context,
@@ -916,6 +996,7 @@ func NewRouter(
 	router.Use(nightwatchSecurityObserver(securityEvents))
 	router.Use(middleware.Logger(log))
 	router.Use(middleware.SecurityHeaders(cfg.Environment, cfg.HSTSHeaderValue))
+	router.Use(middleware.AdminSameOrigin(cfg.AdminWebAuthnRPOrigins, log.Logger)) // before CORS, which answers preflights
 	router.Use(middleware.CORS(cfg.AllowedOrigins))
 	router.Use(middleware.ValidateCustomHeaders())
 
@@ -935,6 +1016,17 @@ func NewRouter(
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
 	if err := bindPresenceHistoryRuntime(hub, presenceHistoryService); err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
+
+	// Fence the phone generation after admission validation and before opening
+	// NATS connections or starting the readiness prober.
+	mfaKeyring, err := mfa.ParseKeyring(cfg.MFAEncryptionKey, cfg.MFAEncryptionKeyVersion, cfg.MFAEncryptionKeysRetired)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
+	phoneOperations, err := initPhoneOperations(lifecycleCtx, db, redis, mfaKeyring, cfg.PhoneMFA, dependencies.PhoneVerificationProvider, dependencies.PhonePolicy)
+	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
 
@@ -994,17 +1086,12 @@ func NewRouter(
 	router.GET("/readyz", readyzHandler)
 	router.HEAD("/readyz", readyzHandler)
 
-	// Initialize MFA handler — versioned keyring (#2307). ParseKeyring errors
-	// never contain key material, only version numbers.
-	mfaKeyring, err := mfa.ParseKeyring(cfg.MFAEncryptionKey, cfg.MFAEncryptionKeyVersion, cfg.MFAEncryptionKeysRetired)
-	if err != nil {
-		log.Fatal("Invalid MFA encryption keyring", "error", err)
-	}
 	webauthnSvc, err := mfa.NewWebAuthnService(cfg.WebAuthnRPID, "ConcordVoice", cfg.WebAuthnRPOrigins)
 	if err != nil {
 		log.Fatal("Failed to create WebAuthn service", "error", err)
 	}
 	mfaHandler := mfa.NewHandler(db, redis, log, mfaKeyring, cfg.JWTSecret, webauthnSvc, cfg.Environment)
+	mfaHandler.SetPhoneOperations(phoneOperations)
 	mfaHandler.SetSecurityEvents(securityEvents)
 
 	// Initialize RBAC components (before handlers that depend on resolver)
@@ -1075,6 +1162,7 @@ func NewRouter(
 
 	// Initialize email service
 	emailSvc := email.NewService(cfg, log)
+	emailSvc.SetTrustedRoots(dependencies.SMTPRootCAs)
 
 	// Credential-epoch fence (#2201): the single process-wide verifier/mutator
 	// for users.credential_epoch. Injected into AuthRequired, the WS surfaces,
@@ -1122,6 +1210,7 @@ func NewRouter(
 	requireStepUpBudgetWired(log, usersHandler)
 	usersHandler.SetPresenceHistory(presenceHistoryService)
 	usersHandler.SetActivitySettingsSuppressor(activityService)
+	usersHandler.SetVoiceNSFWEnforcer(voicePermEnforcer)
 	presenceHistoryHandler := presencehistory.NewHandler(presenceHistoryService)
 	serversHandler := servers.NewHandler(db, log, hub, rbacResolver, serverEntCache)
 	serversHandler.SetMFAVerifier(mfaHandler)
@@ -1131,6 +1220,12 @@ func NewRouter(
 	channelsHandler := channels.NewHandler(db, log, hub, rbacResolver, redis, serverEntCache)
 	channelsHandler.SetAuthorityHandler(rbacHandler)
 	channelsHandler.SetMFAVerifier(mfaHandler)
+	channelsHandler.SetVoiceEnforcer(voicePermEnforcer)
+	// The four routes that bind wrapped keys require a complete
+	// wrapped_key_versions map. A Desktop older than the first release that
+	// sends one gets the client-version 403 (and its update prompt) there
+	// instead of a 400. It runs first on each route, so a 429 never hides it.
+	wrappedKeyVersionsFloor := channels.RequireDesktopWrappedKeyVersionsFloor()
 	voiceEnforcementSessionHandler := newVoiceEnforcementSessionHandler(db, cfg.JWTSecret, natsClient)
 	membersHandler := members.NewHandler(db, log, redis, hub, rbacResolver, auditWriter)
 	membersHandler.SetAuthorityHandler(rbacHandler)
@@ -1161,6 +1256,18 @@ func NewRouter(
 	// sharing the standalone purge endpoint's fail-closed rate-limit config (Codex P2 review).
 	membersHandler.SetServerMessagePurger(messagesHandler, purgeRateLimit, purgeRateWindow)
 	invitesHandler := invites.NewHandler(db, log, hub, rbacResolver)
+	directoryHandler := directory.NewHandler(directory.HandlerDeps{
+		DB:          db,
+		Log:         log,
+		Redis:       redis,
+		Resolver:    rbacResolver,
+		ServerTiers: serverEntCache,
+		MFAVerifier: mfaHandler,
+		AdminAudit:  admin.NewAuditLog(db),
+		AdminToken:  cfg.DirectoryAdminToken,
+	})
+	channelsHandler.SetNSFWRatioHook(directory.SyncAutoNSFWTx)
+	serversHandler.SetDirectorySearchSyncHook(directory.SyncServerNameTx)
 	voiceHandler := voice.NewHandler(voice.HandlerDeps{
 		DB:                   db,
 		Log:                  log,
@@ -1212,6 +1319,17 @@ func NewRouter(
 	// HandleUserDisconnect to cancel any rings they initiated.
 	hub.SetDMRingCanceller(dmHandler.HandleUserDisconnect)
 	friendsHandler := friends.NewHandler(db, log, hub)
+	wireServerTierResolver(
+		serverEntCache,
+		usersHandler,
+		membersHandler,
+		messagesHandler,
+		dmHandler,
+		friendsHandler,
+		invitesHandler,
+		directoryHandler,
+		hub,
+	)
 
 	// Pre-mutation Rich Presence capture for graph-destroying writes (#2446). It
 	// imports presence; friends and users import neither, via the presencecapture
@@ -1293,7 +1411,10 @@ func NewRouter(
 		mediaHandler.SetViolationRecorder(violationRecorder)
 		serversHandler.SetMediaStore(store)
 	}
-	requireDangerousActionGatesWired(log, channelsHandler, membersHandler, rbacHandler, mediaHandler)
+	invitesHandler.SetMFAVerifier(mfaHandler)
+	invitesHandler.SetRedis(redis)
+	invitesHandler.SetInstanceType(cfg.InstanceType)
+	requireDangerousActionGatesWired(log, channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler)
 	wsHandler := websocket.NewHandler(hub, db, redis, cfg.JWTSecret, cfg.AllowedOrigins,
 		credFence, middleware.SecurityHeaderSet(cfg.Environment, cfg.HSTSHeaderValue))
 	wsHandler.SetAttestation(cfg.RequireClientAttestation, log)
@@ -1315,16 +1436,21 @@ func NewRouter(
 	// #3454: the same predicate the boot guard above enforced, so the
 	// capability can never advertise a gate the guard would not have admitted.
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
-		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler) == "")
+		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler) == "")
 	updatesHandler := updates.NewHandler(cfg, log)
+	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
 		db, redis, log, usersHandler, hub,
+		erasureStepUpWiring{mfaVerifier: mfaHandler, emailSender: emailSvc},
 		erasureClearWiring{capture: graphPresenceCapture, nats: natsClient, secret: cfg.MFAEncryptionKey})
 
 	// The erasure drain (#2448). Wired here rather than beside the DM rail for
 	// the same reason the guard below runs here: accountService does not exist
 	// until buildPrivacyHandler returns on the line above.
 	accountService.SetActivePlanRail(activePlanRail)
+	// Account erasure fences every non-owned server's channel keys through the
+	// same authority coordinator member removal uses; the boot guard asserts it.
+	accountService.SetChannelKeyFencer(rbacHandler)
 
 	// Durable erasure wiring: Tier-1 wakes its worker and Tier-2 goes only to
 	// the existing purge queue.
@@ -1357,6 +1483,7 @@ func NewRouter(
 	// Age-verification claim handler (#1623). hub satisfies age.SessionDisconnector
 	// for the terminal-disable live-session kick on valid_age=false.
 	ageHandler := buildAgeHandler(db, redis, hub, log)
+	ageHandler.SetVoiceNSFWEnforcer(voicePermEnforcer)
 
 	// Entitlement capability set handler (#1297). Owns its own read-through Cache
 	// (NOT borrowed from auth.Handler — internal/auth is a protected path).
@@ -1374,19 +1501,38 @@ func NewRouter(
 	// EntitlementNotifier (built here from the hub + the shared entCache). The
 	// admin generation endpoint is gated by REDEMPTION_ADMIN_TOKEN; empty
 	// disables it (503).
-	redemptionEntNotifier := NewEntitlementNotifier(hub, log)
+	redemptionEntNotifier, fanoutErr := wireEntitlementFanout(db, hub, natsClient, cfg, dependencies.EntitlementWatermark, voicePermEnforcer, log)
+	if fanoutErr != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fanoutErr
+	}
 
 	// Stripe billing (#2033 PR-2): nil unless keys are configured and the
 	// instance is not self-hosted, so production without keys registers no
 	// billing route and runs no billing worker. The workers live as long as
 	// the router's lifecycle context. Built before redemption, which uses it
 	// for code credit (D1).
-	billingSvc := wireBilling(cfg, db, entCache, redemptionEntNotifier, redemptionEntNotifier, opsCounters, log)
+	billingSvc := wireBilling(billingWiringDeps{
+		cfg:          cfg,
+		db:           db,
+		rdb:          redis,
+		cache:        entCache,
+		serverCache:  serverEntCache,
+		notifier:     redemptionEntNotifier,
+		rbacResolver: rbacResolver,
+		mfaVerifier:  mfaHandler,
+		counters:     opsCounters,
+		log:          log,
+	})
 	startBillingWorkers(lifecycleCtx, billingSvc)
 	if billingSvc != nil {
 		accountService.SetErasedSeatNotifier(erasedSeatNotifier(billingSvc))
+		accountService.SetErasedBoostSlotNotifier(erasedBoostSlotNotifier(billingSvc))
 		friendsHandler.SetSeatPairNotifier(billingSvc.OnPairChanged)
 	}
+	// Account erasure jobs the request could not finish (migration 000235).
+	// Started after the last erasure setter above, so a resumed job runs with
+	// the same wiring as the request's own run.
+	go accountService.RunErasureWorker(lifecycleCtx, users.ErasureWorkerInterval)
 	redemptionHandler := buildRedemptionHandler(db, entCache, redemptionEntNotifier, billingSvc, cfg, log)
 
 	// DM-block convergence is pure SQL and must run on every Block-serving
@@ -1428,6 +1574,7 @@ func NewRouter(
 	}
 	requireServerVoiceCleanupWired(log, activePlanReconciler)
 	requireActivePlanCleanupsWired(log, activePlanReconciler)
+	wireVoiceSoftPresence(voiceHandler, voiceSub, activePlanReconciler, dependencies)
 	// API v1 routes
 	noStore := func(c *gin.Context) {
 		c.Header(headerCacheControl, "no-store")
@@ -1453,7 +1600,7 @@ func NewRouter(
 			// e2e suite's ~18 single-IP registrations don't trip the cap. See
 			// #1274 and authFlowTestRateLimit().
 			authRoutes.POST("/register",
-				middleware.RateLimitByIP(redis, authFlowTestRateLimit(5), 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, authFlowTestRateLimit(5), 15*time.Minute),
 				authHandler.Register,
 			)
 
@@ -1462,25 +1609,25 @@ func NewRouter(
 			// CONCORD_ENV=test alongside /register — the e2e suite also drives
 			// ~18 confirmations. See #1274.
 			authRoutes.POST("/register/confirm",
-				middleware.RateLimitByIP(redis, authFlowTestRateLimit(10), 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, authFlowTestRateLimit(10), 15*time.Minute),
 				authHandler.ConfirmRegistration,
 			)
 
 			// Resend verification code: 20 attempts per 15 minutes. See #621.
 			authRoutes.POST("/register/resend",
-				middleware.RateLimitByIP(redis, 20, 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 20, 15*time.Minute),
 				authHandler.ResendRegistrationCode,
 			)
 
 			// Change email mid-registration: 10 attempts per 15 minutes. See #621.
 			authRoutes.POST("/register/change-email",
-				middleware.RateLimitByIP(redis, 10, 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
 				authHandler.ChangeRegistrationEmail,
 			)
 
 			// Abandon pending registration: 20 attempts per 15 minutes. See #621.
 			authRoutes.DELETE("/register/:pending_id",
-				middleware.RateLimitByIP(redis, 20, 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 20, 15*time.Minute),
 				authHandler.AbandonRegistration,
 			)
 
@@ -1490,75 +1637,82 @@ func NewRouter(
 			// which registration does not), exceeding 10/15min from one CI IP.
 			// See #1274.
 			authRoutes.POST("/login",
-				middleware.RateLimitByIP(redis, authFlowTestRateLimit(10), 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, authFlowTestRateLimit(10), 15*time.Minute),
 				authHandler.Login,
 			)
 
 			// Refresh: 30 attempts per minute (normal usage, but prevent abuse)
 			authRoutes.POST("/refresh",
-				middleware.RateLimitByIP(redis, 30, 1*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 30, 1*time.Minute),
 				authHandler.Refresh,
 			)
 
 			// Logout: 10 attempts per minute
 			authRoutes.POST("/logout",
-				middleware.RateLimitByIP(redis, 10, 1*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 10, 1*time.Minute),
 				authHandler.Logout,
 			)
 
 			// MFA verify (unauthenticated — uses challenge token from login)
 			authRoutes.POST("/mfa/verify",
-				middleware.RateLimitByIP(redis, 10, 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
+				mfa.PhoneRequestSource,
 				mfaHandler.Verify,
 			)
 
 			// MFA email code delivery (unauthenticated — uses challenge token)
 			authRoutes.POST("/mfa/email/send",
-				middleware.RateLimitByIP(redis, 3, 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 3, 15*time.Minute),
 				mfaHandler.SendEmailMFACode,
+			)
+
+			authRoutes.POST("/mfa/phone/send",
+				middleware.RateLimitByIPFailClosed(redis, 3, 15*time.Minute),
+				mfa.PhoneRequestSource,
+				mfaHandler.PhoneChallengeSend,
 			)
 
 			// Account recovery (unauthenticated — uses email verification + recovery tokens)
 			authRoutes.POST("/recovery/begin",
-				middleware.RateLimitByIP(redis, 3, 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 3, 15*time.Minute),
 				authHandler.RecoveryBegin,
 			)
 			authRoutes.POST("/recovery/verify-code",
-				middleware.RateLimitByIP(redis, 5, 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 5, 15*time.Minute),
 				authHandler.RecoveryVerifyCode,
 			)
 			authRoutes.POST("/recovery/reset-password",
-				middleware.RateLimitByIP(redis, 5, 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 5, 15*time.Minute),
 				authHandler.RecoveryResetPassword,
 			)
 			authRoutes.POST("/recovery/reset-account",
-				middleware.RateLimitByIP(redis, 3, 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 3, 15*time.Minute),
 				authHandler.RecoveryResetAccount,
 			)
 
 			// Trusted device recovery (unauthenticated — uses recovery token)
 			authRoutes.POST("/recovery/device-request",
-				middleware.RateLimitByIP(redis, 3, 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 3, 15*time.Minute),
 				authHandler.CreateDeviceRecoveryRequest,
 			)
 			authRoutes.GET("/recovery/device-request/:id",
-				middleware.RateLimitByIP(redis, 60, time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 60, time.Minute),
 				authHandler.PollDeviceRecoveryRequest,
 			)
 			authRoutes.POST("/recovery/device-request/:id/complete",
-				middleware.RateLimitByIP(redis, 5, time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 5, time.Minute),
 				authHandler.CompleteDeviceRecoveryRequest,
 			)
 
 			// Social recovery (unauthenticated — uses recovery token)
 			authRoutes.POST("/recovery/social-request",
 				middleware.RecoveryCirclePaused,
-				middleware.RateLimitByIP(redis, 3, 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 3, 15*time.Minute),
 				authHandler.CreateSocialRecoveryRequest,
 			)
 			authRoutes.GET("/recovery/social-request/:id",
 				middleware.RecoveryCirclePaused,
-				middleware.RateLimitByIP(redis, 10, 15*time.Minute),
+				middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
 				authHandler.PollSocialRecoveryRequest,
 			)
 
@@ -1587,23 +1741,23 @@ func NewRouter(
 			ssoRoutes.Use(requireSSODeployment(cfg))
 			{
 				ssoRoutes.GET("/:provider",
-					middleware.RateLimitByIP(redis, 10, 15*time.Minute),
+					middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
 					oauthHandler.Initiate,
 				)
 				ssoRoutes.POST("/:provider/complete-registration",
-					middleware.RateLimitByIP(redis, 5, 15*time.Minute),
+					middleware.RateLimitByIPFailClosed(redis, 5, 15*time.Minute),
 					oauthHandler.CompleteRegistration,
 				)
 				ssoRoutes.POST("/:provider/complete-link",
-					middleware.RateLimitByIP(redis, 5, 15*time.Minute),
+					middleware.RateLimitByIPFailClosed(redis, 5, 15*time.Minute),
 					oauthHandler.CompleteLink,
 				)
 				ssoRoutes.POST("/:provider/sign-client-secret",
-					middleware.RateLimitByIP(redis, 5, time.Minute),
+					middleware.RateLimitByIPFailClosed(redis, 5, time.Minute),
 					oauthHandler.SignAppleClientSecret,
 				)
 				ssoRoutes.POST("/:provider/session",
-					middleware.RateLimitByIP(redis, 10, 15*time.Minute),
+					middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
 					oauthHandler.ProviderSession,
 				)
 			}
@@ -1631,9 +1785,21 @@ func NewRouter(
 		)
 
 		// Desktop update assets (public — electron-updater needs this pre-auth)
-		v1.GET("/updates/*filename",
+		v1.GET("/updates/:filename",
 			middleware.RateLimitByIP(redis, 30, 1*time.Minute),
 			updatesHandler.ServeUpdateAsset,
+		)
+
+		// Private Pilot update channel (SaaS-only, TierPremium, single-use ticket).
+		// Enforces AuthRequired, RequireVerifiedEmail, RequireSessionHeaderMatchesToken,
+		// and RequireAttestation, while staying outside RequireClientVersion so
+		// attested Pilot clients can still self-update.
+		v1.POST("/updates/pilot/ticket",
+			pilotTicketHandlers(cfg, redis, db, credFence, log, pilotUpdatesHandler)...,
+		)
+		v1.GET("/updates/pilot/:filename",
+			middleware.RateLimitByIPFailClosed(redis, 60, 1*time.Minute),
+			pilotUpdatesHandler.ServePilotUpdateAsset,
 		)
 
 		// Public invite preview/card routes for invite.concordvoice.chat. The
@@ -1727,6 +1893,7 @@ func NewRouter(
 		v1.POST("/internal/voice/auth-connections/retire-boot", voiceEnforcementSessionHandler.RetireBoot)
 		v1.POST("/internal/voice/enforcement-sessions/release", voiceEnforcementSessionHandler.Release)
 		v1.POST("/internal/voice/enforcement/health", voiceEnforcementSessionHandler.HealthBootstrap)
+		v1.POST("/internal/voice/entitlements/resolve", newVoiceEntitlementsResolveHandler(db, cfg.JWTSecret, cfg.InstanceType).Resolve)
 
 		// Protected routes — split into two tiers:
 		// pendingOK: authenticated but email may be unverified (verification, logout, basic profile)
@@ -1786,6 +1953,10 @@ func NewRouter(
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
 					billingSvc.Plans,
 				)
+				authRequired.GET("/billing/server-plans",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					billingSvc.ServerPlans,
+				)
 			}
 
 			// Privacy endpoints — GDPR Article 17 erasure.
@@ -1793,6 +1964,10 @@ func NewRouter(
 			// even before email verification completes.
 			privacyRoutes := authRequired.Group("/privacy")
 			{
+				privacyRoutes.GET("/erase-account/owned-servers",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					privacyHandler.ListOwnedServers,
+				)
 				privacyRoutes.POST("/erase-account",
 					middleware.RateLimitByUser(redis, 3, 24*time.Hour),
 					privacyHandler.EraseAccount,
@@ -1834,9 +2009,12 @@ func NewRouter(
 				seatLimit := middleware.RateLimitByUser(redis, 10, 1*time.Hour)
 				protected.POST("/billing/seat/invite", seatLimit, billingSvc.SeatInvite)
 				protected.DELETE("/billing/seat", seatLimit, billingSvc.SeatRevoke)
+				protected.DELETE("/billing/seats/:seat_id", seatLimit, billingSvc.SeatRevokeByID)
 				protected.POST("/billing/seat/leave", seatLimit, billingSvc.SeatLeave)
 				protected.POST("/billing/seat-invites/:id/accept", seatLimit, billingSvc.SeatAccept)
 				protected.POST("/billing/seat-invites/:id/decline", seatLimit, billingSvc.SeatDecline)
+				protected.PUT("/billing/boost-slot/server", seatLimit, billingSvc.AssignBoostSlotServer)
+				protected.DELETE("/billing/boost-slot/server", seatLimit, billingSvc.RevokeBoostSlotServer)
 				protected.POST("/billing/plan-change",
 					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
 					billingSvc.PlanChange,
@@ -1852,6 +2030,42 @@ func NewRouter(
 				protected.POST("/billing/subscription-cancel",
 					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
 					billingSvc.CancelSubscription,
+				)
+				protected.GET("/servers/:id/billing/status",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					billingSvc.ServerBillingStatus,
+				)
+				protected.POST("/servers/:id/billing/checkout-session",
+					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
+					billingSvc.ServerCheckoutSession,
+				)
+				protected.POST("/servers/:id/billing/portal-session",
+					middleware.RateLimitByUser(redis, 10, 10*time.Minute),
+					billingSvc.ServerPortalSession,
+				)
+				protected.POST("/servers/:id/billing/cancel",
+					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
+					billingSvc.ServerCancelSubscription,
+				)
+				protected.GET("/servers/:id/afterburner",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					billingSvc.AfterburnerStatus,
+				)
+				protected.POST("/servers/:id/afterburner/pools",
+					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
+					billingSvc.CreateAfterburnerPool,
+				)
+				protected.DELETE("/servers/:id/afterburner/pools/:pool_id",
+					middleware.RateLimitByUser(redis, 5, 10*time.Minute),
+					billingSvc.CancelAfterburnerPool,
+				)
+				protected.POST("/servers/:id/afterburner/pools/:pool_id/pledges",
+					middleware.RateLimitByUser(redis, 10, 10*time.Minute),
+					billingSvc.CreateAfterburnerPledge,
+				)
+				protected.DELETE("/servers/:id/afterburner/pools/:pool_id/pledges/me",
+					middleware.RateLimitByUser(redis, 10, 10*time.Minute),
+					billingSvc.WithdrawAfterburnerPledge,
 				)
 			}
 			// WebSocket ticket (short-lived, single-use)
@@ -1952,6 +2166,22 @@ func NewRouter(
 				)
 			}
 
+			// Airspace non-curated public directory (#719)
+			protected.GET("/directory/servers",
+				middleware.RateLimitByUser(redis, 60, 1*time.Minute),
+				directoryHandler.SearchServers,
+			)
+			adminDirectory := protected.Group("/admin/directory")
+			adminDirectory.Use(
+				middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
+				directoryHandler.AdminGate(),
+				requestid.CanonicalServerParams(),
+			)
+			{
+				adminDirectory.POST("/servers/:id/delist", directoryHandler.AdminDelistServer)
+				adminDirectory.POST("/servers/:id/reinstate", directoryHandler.AdminReinstateServer)
+			}
+
 			// MFA management routes (authenticated)
 			mfaRoutes := protected.Group("/mfa")
 			{
@@ -2033,8 +2263,13 @@ func NewRouter(
 					mfaHandler.SetRecoveryHardened,
 				)
 
-				// Email MFA setup; SMS is refused outside a development or test
-				// environment until provider integration
+				mfaRoutes.GET("/phone", middleware.RateLimitByUserFailClosed(redis, 10, time.Minute), mfaHandler.PhoneStatus)
+				mfaRoutes.POST("/phone/setup", middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentStart)
+				mfaRoutes.POST("/phone/retry", middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentRetry)
+				mfaRoutes.POST("/phone/verify", middleware.RateLimitByUserFailClosed(redis, 5, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentVerify)
+				mfaRoutes.POST("/phone/disable", middleware.RateLimitByUserFailClosed(redis, 3, time.Minute), mfaHandler.PhoneDisable)
+
+				// Keep the existing email enrollment and combined removal contract.
 				mfaRoutes.POST("/email-sms/setup",
 					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
 					mfaHandler.EmailSmsSetup,
@@ -2218,6 +2453,16 @@ func NewRouter(
 					usersHandler.UpdatePreferences,
 				)
 
+				// Encrypted link-preview policy (independent cross-device sync)
+				userRoutes.GET("/me/link-preview-policy",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					usersHandler.GetLinkPreviewPolicy,
+				)
+				userRoutes.PUT("/me/link-preview-policy",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					usersHandler.UpdateLinkPreviewPolicy,
+				)
+
 				// Encrypted saved GIFs (cross-device sync)
 				userRoutes.GET("/me/saved-gifs",
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
@@ -2326,6 +2571,7 @@ func NewRouter(
 
 			// Server routes
 			serverRoutes := protected.Group("/servers")
+			serverRoutes.Use(requestid.CanonicalServerParams())
 			{
 				// List user's servers (30 requests per minute)
 				serverRoutes.GET("",
@@ -2469,6 +2715,38 @@ func NewRouter(
 				serverRoutes.DELETE("/:id/invites/:invite_id",
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					invitesHandler.RevokeInvite,
+				)
+
+				// Custom vanity invite link management (Mach 2+)
+				serverRoutes.GET("/:id/vanity-invite",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					invitesHandler.GetVanityInvite,
+				)
+				serverRoutes.PUT("/:id/vanity-invite",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					invitesHandler.PutVanityInvite,
+				)
+				serverRoutes.DELETE("/:id/vanity-invite",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					invitesHandler.DeleteVanityInvite,
+				)
+
+				// Airspace server directory listing management (#719)
+				serverRoutes.GET("/:id/directory",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					directoryHandler.GetServerDirectory,
+				)
+				serverRoutes.PUT("/:id/directory",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					directoryHandler.UpsertServerDirectory,
+				)
+				serverRoutes.DELETE("/:id/directory",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					directoryHandler.DeleteServerDirectory,
+				)
+				serverRoutes.POST("/:id/directory/rotate-invite",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					directoryHandler.RotateDirectoryInvite,
 				)
 
 				// Channel group routes
@@ -2639,11 +2917,18 @@ func NewRouter(
 				ownershipHandler.ReverseTransfer,
 			)
 
+			// Voice soft-presence self-dismissal (30 requests per minute per user)
+			protected.POST("/voice/soft-presence/dismiss",
+				middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+				voiceHandler.DismissSoftPresence,
+			)
+
 			// Channel routes
 			channelRoutes := protected.Group("/channels")
 			{
 				// Create channel (10 requests per minute)
 				channelRoutes.POST("",
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					channelsHandler.CreateChannel,
 				)
@@ -2709,6 +2994,7 @@ func NewRouter(
 
 				// Distribute channel keys to new members (E2EE key distribution)
 				channelRoutes.POST(pathIDKeys,
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					channelsHandler.DistributeChannelKeys,
 				)
@@ -2734,6 +3020,11 @@ func NewRouter(
 				channelRoutes.GET(pathIDOverrides,
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
 					rbacHandler.ListChannelOverrides,
+				)
+				// A target's values without and with its own override row.
+				channelRoutes.GET(pathIDOverridesEffective,
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					rbacHandler.GetChannelOverrideEffective,
 				)
 				channelRoutes.PUT(pathIDOverrides,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
@@ -2764,6 +3055,11 @@ func NewRouter(
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
 					rbacHandler.ListCategoryOverrides,
 				)
+				// A target's values without and with its own override row.
+				categoryRoutes.GET(pathIDOverridesEffective,
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					rbacHandler.GetCategoryOverrideEffective,
+				)
 				categoryRoutes.PUT(pathIDOverrides,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					rbacHandler.UpsertCategoryOverride,
@@ -2791,6 +3087,7 @@ func NewRouter(
 					channelsHandler.GetUnifiedKeys,
 				)
 				e2eeRoutes.POST("/keys/:context_id",
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					channelsHandler.DistributeUnifiedKeys,
 				)
@@ -3101,6 +3398,7 @@ func NewRouter(
 				// transaction). 10 per 24h per conversation, enforced in the
 				// handler; 5 requests/min per user, enforced here.
 				dmRoutes.POST("/:id/rotate-key",
+					wrappedKeyVersionsFloor,
 					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
 					channelsHandler.RotateDMKey,
 				)
@@ -3234,13 +3532,45 @@ func NewRouter(
 	// wiring-order guard, which is exactly the kind of assertion that should
 	// not be defeated by an unrelated change.
 	presenceCloser := closePresenceWorkers
+	// The #452 administrator override cleanup starts here: after
+	// requirePresenceRecheckWired, once the RBAC handler is fully wired, and
+	// after hub.Run, because its post-commit effects deliver through the
+	// presence executor and the hub. The closer stops it and waits for it
+	// BEFORE presenceCloser, which closes the executor, and so before the
+	// caller's hub.Shutdown. Its own cancel, rather than the lifecycle context
+	// alone, keeps that wait from depending on the caller cancelling first.
+	// Stopping rolls back a channel that has not committed, and the wait is
+	// bounded by rbac.AdministratorOverrideCleanupStopWait, so the runner can
+	// never take the presence drain's share of the shutdown budget (D-P23).
+	stopAdministratorOverrideCleanup, waitAdministratorOverrideCleanup := startAdministratorOverrideCleanup(lifecycleCtx, dependencies.DisableAdministratorOverrideCleanup, func(cleanupCtx context.Context) func() {
+		return rbac.StartAdministratorOverrideCleanup(
+			cleanupCtx, rbacHandler, rbac.AdministratorOverrideCleanupInterval)
+	})
 	closePresenceWorkers = func() {
 		readinessProber.Stop()
+		stopAdministratorOverrideCleanup()
+		rbac.AwaitAdministratorOverrideCleanupStop(waitAdministratorOverrideCleanup, rbac.AdministratorOverrideCleanupStopWait, log)
 		presenceCloser()
 		authHandler.CloseRecoveryJobs()
 	}
 
 	return router, hub, natsClient, opsRuntime, voicePermEnforcer, presenceRecheckExecutor, closePresenceWorkers, activePlanRail, activePlanReconciler, ownershipHandler.CompleteExpiredTransfers, nil
+}
+
+// startAdministratorOverrideCleanup gives the #452 cleanup runner its own
+// cancel under parent and, unless disabled, starts it through start. It
+// returns that cancel and the runner's wait; the caller cancels and waits from
+// its closer (see the ordering comment at the NewRouter call site). The start
+// call stays at the call site, where
+// TestShutdownOrdering_CleanupBeforePresenceClose pins its text and position.
+func startAdministratorOverrideCleanup(parent context.Context, disabled bool, start func(context.Context) func()) (context.CancelFunc, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	if disabled {
+		return cancel, func() {
+			// No runner was started, so there is nothing to wait for.
+		}
+	}
+	return cancel, start(ctx)
 }
 
 // credentialEpochVoiceEjector is the one dmblock.Reconciler method the
@@ -3491,9 +3821,9 @@ const (
 // cheaper password oracle than /login:
 //
 //   - AuthBanCheck, /login's per-IP auth-failure ban, which the handler feeds;
-//   - the per-IP limit /login has, but FAIL-CLOSED: a Redis outage that lets
-//     /login fall back on the email lockout must not leave this route open to
-//     unbounded Argon2 guesses from a live session;
+//   - the per-IP limit /login has, FAIL-CLOSED like /login: a Redis outage
+//     must not leave this route open to unbounded Argon2 guesses from a live
+//     session;
 //   - a fail-closed per-user limit, so a session cannot spread its guesses
 //     across addresses. /login has no session to key one on.
 //
@@ -3566,4 +3896,39 @@ func newRichPresenceHiddenSuppressor(
 			log.Warn("rich-presence hidden-sender suppression failed", "error", err)
 		}
 	}
+}
+
+type serverTierResolverConsumer interface {
+	SetServerTierResolver(entitlements.ServerTierResolver)
+}
+
+func wireServerTierResolver(resolver entitlements.ServerTierResolver, consumers ...serverTierResolverConsumer) {
+	for _, consumer := range consumers {
+		consumer.SetServerTierResolver(resolver)
+	}
+}
+
+// pilotTicketHandlers builds the middleware chain for POST /updates/pilot/ticket.
+func pilotTicketHandlers(
+	cfg *config.Config,
+	redisClient *redis.Client,
+	db *sql.DB,
+	credFence *credepoch.Fence,
+	log *logger.Logger,
+	pilotUpdatesHandler *updates.PilotHandler,
+) []gin.HandlerFunc {
+	handlers := []gin.HandlerFunc{
+		middleware.AuthRequired(cfg.JWTSecret, redisClient, db, credFence),
+		middleware.RequireVerifiedEmail(),
+	}
+	if cfg.RequireClientAttestation {
+		handlers = append(handlers, middleware.RequireSessionHeaderMatchesToken())
+	}
+	handlers = append(handlers,
+		middleware.RequireAttestation(cfg.RequireClientAttestation, redisClient, log),
+		middleware.RateLimitByUserFailClosed(redisClient, 20, 1*time.Minute),
+		middleware.RateLimitByIPFailClosed(redisClient, 60, 1*time.Minute),
+		pilotUpdatesHandler.IssueTicket,
+	)
+	return handlers
 }

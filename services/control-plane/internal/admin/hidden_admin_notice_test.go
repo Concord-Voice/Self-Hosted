@@ -90,7 +90,7 @@ func TestAdminsAddedSinceLastSignIn_SanitizedActorStillCounted(t *testing.T) {
 				Detail: map[string]any{"created_admin_id": createdID},
 			}))
 			t.Cleanup(func() {
-				_, err := db.Exec(`DELETE FROM admin_audit_log WHERE detail->>'created_admin_id' = $1`, createdID)
+				_, err := ownerPool(t).Exec(`DELETE FROM admin_audit_log WHERE detail->>'created_admin_id' = $1`, createdID)
 				assert.NoError(t, err)
 			})
 

@@ -22,6 +22,7 @@ for i in "${!names[@]}"; do
     refuse 'invalid Docker package lock'
 done
 
+bash "$root/scripts/ci/drop-unused-apt-sources.sh"
 sudo apt-get update -q
 sudo apt-get install -y -q --no-install-recommends --no-remove ca-certificates curl gnupg
 sudo install -m 0755 -d /etc/apt/keyrings
@@ -48,7 +49,34 @@ Architectures: amd64
 Signed-By: /etc/apt/keyrings/docker.asc 9DC858229FC7DD38854AE2D88D81803C0EBFCD88
 EOF
 sudo apt-get update -q
-sudo apt-get install -y -q --no-install-recommends --no-remove "${packages[@]}"
-sudo systemctl restart docker
-sudo systemctl is-active --quiet docker
-bash "$root/scripts/ci/require-docker-engine.sh"
+# The runner image can ship a newer containerd.io than the lock; the pin must win.
+sudo apt-get install -y -q --no-install-recommends --no-remove --allow-downgrades "${packages[@]}"
+
+# Extract the engine release from the Debian package version (epoch:release-revision).
+locked_engine_version=${packages[0]#docker-ce=}
+locked_engine_version=${locked_engine_version#*:}
+locked_engine_version=${locked_engine_version%-*}
+
+admit_locked_engine() {
+  local server_version
+  sudo systemctl is-active --quiet docker || return
+  server_version=$(docker version --format '{{.Server.Version}}' 2>/dev/null) || return 1
+  [[ $server_version == "$locked_engine_version" ]] || return 1
+  bash "$root/scripts/ci/require-docker-engine.sh"
+}
+
+# APT can already have started the locked daemon. Another start can hit systemd's limit.
+if admit_locked_engine || { sudo systemctl restart docker && admit_locked_engine; }; then
+  exit 0
+else
+  daemon_status=$?
+fi
+
+# Preserve the admission failure even if systemd or its journal is unresponsive.
+printf 'error: Docker daemon startup or admission failed (exit %s)\n' "$daemon_status" >&2
+sudo timeout --kill-after=2s 5s systemctl show \
+  --property=Id,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus \
+  docker.service docker.socket containerd.service >&2 || true
+sudo timeout --kill-after=2s 5s journalctl --boot --lines=80 --no-pager \
+  --unit=docker.service --unit=docker.socket --unit=containerd.service >&2 || true
+exit "$daemon_status"

@@ -27,7 +27,7 @@ func TestMigration000146_LocksUsersAndFriendshipsBeforeChangingSchema(t *testing
 }
 
 func TestMigration000146_BlockedPairAndCanonicalChecks(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	a := testhelpers.CreateUser(t, db)
@@ -78,7 +78,7 @@ func TestMigration000146_BlockedPairAndCanonicalChecks(t *testing.T) {
 }
 
 func TestMigration000146_ConcurrentBlockedParticipantsSerialize(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	a := testhelpers.CreateUser(t, db)
@@ -130,7 +130,7 @@ func TestMigration000146_ConcurrentBlockedParticipantsSerialize(t *testing.T) {
 }
 
 func TestMigration000146_UncommittedFriendshipBlockRejectsParticipant(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	a := testhelpers.CreateUser(t, db)
 	b := testhelpers.CreateUser(t, db)
@@ -176,7 +176,7 @@ func TestMigration000146_UncommittedFriendshipBlockRejectsParticipant(t *testing
 }
 
 func TestMigration000146_FreshInstallOwnsStrongFriendshipFence(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	historicalA := testhelpers.CreateUser(t, db)
 	historicalB := testhelpers.CreateUser(t, db)
@@ -229,7 +229,7 @@ func TestMigration000146_FreshInstallOwnsStrongFriendshipFence(t *testing.T) {
 }
 
 func TestMigration000146_DownGuardRetainsEvidence(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	a := testhelpers.CreateUser(t, db)

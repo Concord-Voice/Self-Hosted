@@ -1,6 +1,6 @@
 # Buildtools Base Image Refresh Runbook
 
-> **Status:** Active | **Owner:** Mark Rogers | **Last updated:** 2026-10-16
+> **Status:** Active | **Owner:** Mark Rogers | **Last updated:** 2026-12-22
 > **Related issue:** internal development reference omitted
 > **Related rules:** `.claude/rules/electron.md` (supply-chain hardening, custom base images), `.claude/rules/media-plane.md` (custom base image discipline)
 
@@ -49,7 +49,7 @@ Before dispatching the publish workflow, confirm:
 
    This is the same expression the publish workflow uses to build the tag prefix, so what you inspect and what it publishes cannot disagree.
 
-2. **The parent pin is current — confirm it BEFORE dispatching, never after.** Dependabot watches `infrastructure/docker/buildtools` and proposes the parent bump weekly, so the first check is that no Dependabot pull request for that directory is open and unmerged: `gh pr list --search "head:dependabot/docker/infrastructure/docker/buildtools" --state open`. Merge or close any that is open first, then pull and re-run item 1: a bump can move the tag as well as the digest, and the tag is the published prefix (§10). Merging publishes nothing; that happens in §4. The media-plane runtime stage pins the same Node image and gets its own Dependabot pull request (`head:dependabot/docker/services/media-plane`); that one is the runtime pin of §6. The parent is digest-pinned, so the publish builds from whatever digest is committed *now*. If upstream has advanced and you dispatch first, you publish an image built from the stale digest, and §5's comparison against the freshly-resolved runtime index then mandates STOP — after the push has already happened, with a junk tag occupying that date. Dependabot runs weekly and can lag upstream, so an absent pull request does not prove the pin is current: re-resolve per §10 as well, and land any change before §4.
+2. **The parent pin is current — confirm it BEFORE dispatching, never after.** Dependabot watches `infrastructure/docker/buildtools` and proposes the parent bump monthly, so the first check is that no Dependabot pull request for that directory is open and unmerged: `gh pr list --search "head:dependabot/docker/infrastructure/docker/buildtools" --state open`. Merge or close any that is open first, then pull and re-run item 1: a bump can move the tag as well as the digest, and the tag is the published prefix (§10). Merging publishes nothing; that happens in §4. The media-plane runtime stage pins the same Node image and gets its own Dependabot pull request (`head:dependabot/docker/services/media-plane`); that one is the runtime pin of §6. The parent is digest-pinned, so the publish builds from whatever digest is committed *now*. If upstream has advanced and you dispatch first, you publish an image built from the stale digest, and §5's comparison against the freshly-resolved runtime index then mandates STOP — after the push has already happened, with a junk tag occupying that date. Dependabot runs monthly and can lag upstream, so an absent pull request does not prove the pin is current: re-resolve per §10 as well, and land any change before §4.
 3. **No in-flight breaking change in the consumer.** Check `services/media-plane/Dockerfile` for any recent edits that depend on toolchain version specifics. If there's an in-flight PR touching the builder stage, coordinate with its author.
 4. **Alpine version is current.** `node:${NODE_TAG}` tracks alpine major lines automatically. Verify on Docker Hub that no critical advisories are outstanding for the current line.
 5. **No known broken packages.** Check the alpine-linux Bugtraq feed and CVE-tracking sources for advisories on the four apk packages we install.
@@ -76,7 +76,8 @@ The publish job runs only when dispatched from `main`; a dispatch from any
 other branch skips both jobs. Both jobs install Docker CE the same way as the
 MinIO publisher: the downloaded Docker signing key must have primary
 fingerprint `9DC858229FC7DD38854AE2D88D81803C0EBFCD88`, apt pins that key in
-`Signed-By:`, and the Engine packages are installed at exact versions.
+`Signed-By:`, and the Engine packages are installed at exact versions. The install
+allows downgrades, because the runner image can ship newer packages than the pins.
 `scripts/tests/test-publish-minio-engine-pins.py` enforces both publishers.
 
 The hosted amd64 publish job installs Docker CE from Docker's signed Ubuntu
@@ -167,6 +168,7 @@ If any step fails, the workflow exits non-zero. Common failure modes:
 | Failure | Likely cause | Fix |
 | --- | --- | --- |
 | Docker CE installation fails (step 2) | Apt repository, package or daemon startup failure | Stop publication and inspect the failed step; do not bypass the install or guard. |
+| Docker CE installation fails in `smoke-arm64`, after the push | Apt repository, package or daemon startup failure | The image is published but has no native arm64 smoke. Before you pin it, run the arm64 platform image under QEMU emulation and record the result in the PR and in §11. Do not dispatch again to get a green run: that publishes a second image under the same date tag. |
 | Docker server guard refuses (step 3 or native arm64 guard) | Old, unavailable or invalid daemon response | Stop publication; restore a compliant runner through its approved maintenance path. Do not bypass the guard or substitute the client/remote BuildKit version. |
 | GHCR auth fails (step 5) | `GITHUB_TOKEN` scope issue | Verify `permissions: packages: write` is set on the publish job |
 | Build push hangs >25 min | GHA runner network slow | Re-dispatch; the timeout-minutes is 30 |
@@ -347,6 +349,8 @@ Append one row per published image. The most recent entry is the canonical curre
 | 2026-09-04 | internal development reference omitted | `24-alpine-2026-09-04` | `sha256:f94d703b688d942e89e6225977c0110560a9f2b5095377d209aca10e4cf5df2a` | `sha256:e67514e5d0f6c46656005e1b693b2ec9d52e80b641307de684d4a015ba7a4eaf` | internal development reference omitted (consumer-bump) |
 | 2026-10-07 | internal development reference omitted | `26-alpine-2026-10-07` | `sha256:163883defd34c5afeaad2eca717d6198793ab74f4de2e1e40785dadebade1e26` | `sha256:0b36e8c136b94cd4fcf02188228e76c31ad5872eef3fec8cbd2eee500cfd9e80` | internal development reference omitted (consumer-bump) |
 | 2026-10-29 | internal development reference omitted | `26-alpine-2026-10-29` | `sha256:5ef22fe3c3cc81b7df6163ac6bd5a149424b230e7225c59186702a1ce9867b4a` | `sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94` | internal development reference omitted (consumer-bump) |
+| 2026-11-05 | [Publish run 41968823688](https://github.com/Concord-Voice/Self-Hosted/actions/runs/41968823688) | `26-alpine-2026-11-05` | `sha256:54746c0f50d9d2590e6f1511bfd948731c1838bbb2db08bdf74ef3abfff4253b` | `sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94` at publish; runtime later moved to `sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5` | internal development reference omitted (consumer-bump) |
+| 2026-12-22 | CVE-2026-143945 in Node.js 26. [Publish run 50964165880](https://github.com/Concord-Voice/Self-Hosted/actions/runs/50964165880): publish and the amd64 smoke passed; the arm64 smoke job stopped in its Docker install, before it pulled the image, because the runner ships a newer `containerd.io` than the pinned version. The arm64 toolchain was checked by running that platform image under QEMU user emulation instead | `26-alpine-2026-12-22` | `sha256:e86013e7ee2dfa9f99f0fb7165138de5a4cbf6f9a71f2c9f1e5c16aebc84a809` | `sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33` | [#767](https://github.com/Concord-Voice/Self-Hosted/pull/767) |
 
 (Append one row per future refresh.)
 

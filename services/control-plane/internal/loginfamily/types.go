@@ -127,14 +127,13 @@ const (
 // The PostgreSQL marker binds the private lock history to this transaction.
 // Callers must not roll back savepoints or reset that marker.
 type authorityState struct {
-	mu           sync.Mutex
-	tx           *sql.Tx
-	marker       uuid.UUID
-	users        []uuid.UUID
-	epochs       map[uuid.UUID]string
-	mode         UserLockMode
-	usersToken   uuid.UUID
-	targetsReady bool
+	mu         sync.Mutex
+	tx         *sql.Tx
+	marker     uuid.UUID
+	users      []uuid.UUID
+	epochs     map[uuid.UUID]string
+	mode       UserLockMode
+	usersToken uuid.UUID
 }
 
 // WriterBarrier carries private same-transaction rollout-lock provenance.
@@ -157,11 +156,13 @@ type LiveFamily struct {
 	token   uuid.UUID
 }
 
-// Targets retains a complete transaction-bound family capture in SQL storage.
+// Targets retains a complete transaction-bound family capture: the locked
+// family_id frontier in ascending order, held in memory.
 type Targets struct {
-	user  UserAuthority
-	token uuid.UUID
-	epoch *string
+	user     UserAuthority
+	token    uuid.UUID
+	epoch    *string
+	families []uuid.UUID
 }
 
 // Binding returns only a snapshot; the zero capability returns the zero binding.

@@ -440,6 +440,24 @@ async function controlPlane(connection: NatsConnection) {
         response.writeHead(signed.status).end(Buffer.from(signed.body));
         return;
       }
+      if (path === '/api/v1/internal/voice/entitlements/resolve') {
+        response.end(
+          JSON.stringify({
+            user_tier: 'free',
+            entitlement_version: '1',
+            base_entitlements: {
+              tier: 'free',
+              allowed_audio_tiers: ['minimum', 'low', 'moderate', 'standard'],
+              min_ptime_ms: 20,
+              max_manual_bitrate_bps: 96_000,
+              camera_max_bitrate_bps: 2_500_000,
+              screen_max_bitrate_bps: 4_000_000,
+            },
+            channel_entitlements: {},
+          })
+        );
+        return;
+      }
       if (path.toLowerCase() === `/api/v1/channels/${roomId}/voice/join`) {
         authorizations++;
         if (!authorizeEnabled) {

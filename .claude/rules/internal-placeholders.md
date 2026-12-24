@@ -35,8 +35,3 @@ rewritten line blocks every later change until it is fixed here.
   text. Leave that file out of the check above (add `':(top,exclude)<file>'`
   after the paths), and diff the file alone against the last commit before its
   line was first rewritten; that must print nothing.
-
-It has happened at least four times: #210 and #224, then #331, which rewrote a
-`"//"` comment in `services/media-plane/.audit-allowlist.json` (fixed in #358),
-and #338, which rewrote the squawk item in
-`services/control-plane/migrations/README.md` (fixed in #363).

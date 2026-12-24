@@ -5,8 +5,8 @@
 # and makes the draft. Release-Ops lists this file in release-sources.json and
 # pins attestations to it at the tag, so renaming it breaks the lane.
 #
-# The version comes from the root VERSION file (one X.Y.Z line), never from a
-# client package. Fresh-host acceptance is a separate release gate; see
+# The version comes from the root VERSION file (one X.Y.Z or X.Y.Z-beta.N line).
+# Fresh-host acceptance is a separate release gate; see
 # docs/runbooks/selfhost-release.md.
 name: Self-Hosted Release
 

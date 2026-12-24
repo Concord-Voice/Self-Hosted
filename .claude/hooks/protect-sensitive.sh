@@ -1,6 +1,7 @@
 #!/bin/bash
 # protect-sensitive.sh — PreToolUse hook for Edit|Write AND Bash. Blocks (exit 2)
-# edits to security-critical files unless authorized via the per-branch marker file.
+# edits to security-critical files unless authorized via the per-branch marker file, which
+# lives under ~/.claude/hook-bypass/ (see bypass_marker_path), never in the repository.
 # Protected regexes come from .claude/repo-config.json (.hooks.protected_patterns[]);
 # absent/empty => nothing blocked (the global deny-list still covers .env/.ssh).
 #
@@ -30,11 +31,12 @@
 # subject a second time with a leading `/` attached; see the comment there for
 # why BOTH forms are tested and never the rooted one alone.
 #
-# KNOWN LIMITATION, deliberately not "fixed": a branch whose NAME matches a
-# protected pattern cannot write its own bypass marker, because the marker's
-# filename contains the branch name. Exempting the marker directory would let an
-# agent self-authorize, which is worse than the inconvenience. It fails closed;
-# the developer creates the marker, or the branch is renamed.
+# MARKERS LIVE OUTSIDE THE REPOSITORY. A marker in the checkout could arrive in a
+# pull request (committed, symlinked, or in another letter or Unicode form of the
+# name), so the hook reads only ~/.claude/hook-bypass/<repo-key>/<branch-key>.txt.
+# The agent cannot write a marker either: the developer creates it in their own terminal.
+# The hook itself guards the folder against shell writes (MARKER FOLDER, below); it does not rely on repo config or on the sandbox, which
+# is off unless enabled. Exempting the marker directory would let an agent self-authorize.
 #
 # KNOWN GAPS, recognised and deliberately NOT closed. Coverage was frozen after
 # 43 review rounds because each widening of this denylist created new adjacent
@@ -72,6 +74,61 @@
 # Widening any of these is fine. Doing it WITHOUT a regression test that fails
 # with only that change reverted is what this file has repeatedly punished.
 set -o pipefail
+
+# Two values as two lines: the accumulator idiom used for scan text, cwd and alias sets.
+join_lines() { local first="$1" second="$2"; printf '%s\n%s' "$first" "$second"; }
+
+# bypass_marker_path <canonical project root> [branch dir] — prints the marker path for the
+# branch checked out at <branch dir> (default: the current directory):
+#   $HOME/.claude/hook-bypass/<repo-key>/<branch-key>.txt
+# <repo-key> is the root without its leading "/", with "_" written as "_u", a space as "_w"
+# and "/" as "__". The encoding is one-to-one, so two roots never share a key; a root with any
+# other character gets no marker. <branch-key> is the current branch encoded the same way
+# ("_" as "_u", then "/" as "__"); a branch with a character outside [A-Za-z0-9._/-] gets none.
+bypass_marker_path() {
+  local root="$1" bdir="${2:-.}" branch branch_key repo_key root_ok='^[A-Za-z0-9._ /-]+$'
+  [[ "$root" == /?* && "${HOME%/}" == /?* ]] || return 1
+  branch=$(git -C "$bdir" branch --show-current 2>/dev/null) || return 1
+  [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
+  branch_key="${branch//_/_u}"; branch_key="${branch_key//\//__}"
+  repo_key="${root#/}"
+  [[ "$repo_key" =~ $root_ok ]] || return 1
+  repo_key="${repo_key//_/_u}"; repo_key="${repo_key// /_w}"; repo_key="${repo_key//\//__}"
+  printf '%s/.claude/hook-bypass/%s/%s.txt\n' "${HOME%/}" "$repo_key" "$branch_key"
+}
+
+# marker_trusted <path> — the marker and every directory from ~/.claude down to it must be
+# real (no symlink) and owned by this user.
+marker_trusted() {
+  local p="$1" home="${HOME%/}" d f exact=""
+  [[ -f "$p" && ! -L "$p" && -O "$p" ]] || return 1
+  # A second hard link elsewhere is another name for the marker that no folder check sees.
+  [[ -n "$(find "$p" -maxdepth 0 -links 1 2>/dev/null)" ]] || return 1
+  # On-disk names must be exactly the expected ones. A case-insensitive filesystem opens
+  # ~/.claude/Hook-Bypass (or a name that case-folds to it) as ~/.claude/hook-bypass, and the
+  # agent may have created that folder under a spelling the write guard did not recognise.
+  d=$(cd -P -- "${p%/*}" 2>/dev/null && /bin/pwd -P) || return 1
+  f=$(cd -P -- "$home" 2>/dev/null && /bin/pwd -P) || return 1
+  f="$f${p#"$home"}"
+  [[ "$d" == "${f%/*}" ]] || return 1
+  for f in "$d"/*; do [[ "${f##*/}" == "${p##*/}" ]] && exact=1; done
+  [[ -n "$exact" ]] || return 1
+  p=$(dirname "$p")
+  while [[ "$p" == "$home"/?* ]]; do
+    [[ -d "$p" && ! -L "$p" && -O "$p" ]] || return 1
+    p=$(dirname "$p")
+  done
+  [[ "$p" == "$home" ]]
+}
+
+# `protect-sensitive.sh --marker-path [project-dir]` prints the marker path for the current
+# branch. Pass the directory Claude Code was opened in when it is not the checkout root.
+if [[ "${1:-}" == --marker-path ]]; then
+  MP_ROOT="${2:-${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null)}}"
+  MP_ROOT=$(cd "$MP_ROOT" 2>/dev/null && pwd -P) && bypass_marker_path "$MP_ROOT" && exit 0
+  echo "No marker path: no project directory, a project path with characters outside [A-Za-z0-9._ /-], no named branch, or a branch name with characters outside [A-Za-z0-9._/-]." >&2
+  exit 1
+fi
 # A hook that outlives the harness timeout is skipped, which fails OPEN, and the
 # Bash walk below grows with the number of segments. So the work runs under its own
 # 20s deadline (the hook timeout is 30s) and running out of time blocks.
@@ -119,16 +176,144 @@ COMMAND=$(printf '%s' "$COMMAND" | awk '{
   while (i > 0 && substr($0, i, 1) == "\\") { n++; i-- }
   if (n % 2 == 1) printf "%s", substr($0, 1, length($0) - 1); else print
 }')
-[ -z "$FILE_PATH" ] && [ -z "$COMMAND" ] && exit 0
-REPO_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || echo "")}"
+[[ -z "$FILE_PATH" ]] && [[ -z "$COMMAND" ]] && exit 0
+# WHERE THE CALL RUNS is the hook input's `cwd`. In a worktree session CLAUDE_PROJECT_DIR and
+# this process's directory are the MAIN checkout; only `cwd` is the worktree. Reading the
+# project directory instead resolved relative Bash operands against main (an `rm -rf` of a
+# folder that exists only in the worktree walked nothing) and checked main's marker for a
+# write that lands in the worktree. Input without `cwd` keeps the old behaviour.
+HOOK_CWD=$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null || true)
+# Fixed before the `cd` below: a relative $0 (`bash .claude/hooks/protect-sensitive.sh`) would
+# otherwise name a file in the call's checkout, which a pull request controls.
+HOOK_DIR=$(cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P) || { echo "BLOCKED: cannot locate protect-sensitive.sh." >&2; exit 2; }
+START_DIR=$PWD
+PROJ_DIR="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || echo "")}"
+if [[ -n "$HOOK_CWD" ]] && ! cd -- "$HOOK_CWD" 2>/dev/null && [[ -n "$COMMAND" ]]; then
+  echo "BLOCKED: cannot enter the working directory $HOOK_CWD to check this command." >&2; exit 2
+fi
+# git_dir <dir> <--absolute-git-dir|--git-common-dir> -- that git directory of the checkout
+# at <dir>, physical.
+git_dir() {
+  local dir="$1" which="$2" g
+  g=$(git -C "$dir" rev-parse "$which" 2>/dev/null) || return 1
+  (cd -- "$dir" && cd -- "$g" && pwd -P)
+}
+# REPO_ROOT is the innermost checkout around `cwd` that belongs to the project's repository
+# (the same git common directory): a registered worktree qualifies, a repository planted
+# inside a checkout never does, so its own config and marker are never read. A `cwd` in the
+# project's own checkout, or in none, keeps the project directory.
+REPO_ROOT="$PROJ_DIR"
+if [[ -n "$HOOK_CWD" && -n "$PROJ_DIR" ]] && PROJ_COMMON=$(git_dir "$PROJ_DIR" --git-common-dir) \
+   && PROJ_GITDIR=$(git_dir "$PROJ_DIR" --absolute-git-dir); then
+  wt_dir=$PWD
+  while wt_top=$(git -C "$wt_dir" rev-parse --show-toplevel 2>/dev/null) && [[ -n "$wt_top" ]]; do
+    if [[ "$(git_dir "$wt_top" --git-common-dir)" == "$PROJ_COMMON" ]]; then
+      [[ "$(git_dir "$wt_top" --absolute-git-dir)" == "$PROJ_GITDIR" ]] || REPO_ROOT="$wt_top"
+      break
+    fi
+    [[ "$wt_top" == / ]] && break
+    wt_dir=$(dirname "$wt_top")
+  done
+fi
 # The repo root reached through symlinks, resolved once. Used to turn a physically
 # resolved path back into a repo-relative one; empty when the root is unknown.
 REPO_REAL=""
-[ -n "$REPO_ROOT" ] && REPO_REAL=$(cd "$REPO_ROOT" 2>/dev/null && pwd -P)
-RC_FILE="${REPO_ROOT:+$REPO_ROOT/}.claude/repo-config.json"; [ -f "$RC_FILE" ] || RC_FILE=".claude/repo-config.json"
-# No patterns means nothing is protected, so skip the walk instead of paying for it
-# on every Bash call. A marker can only widen what is allowed, so it does not matter here.
-[[ -n "$(jq -r '.hooks.protected_patterns[]? // empty' "$RC_FILE" 2>/dev/null)" ]] || exit 0
+[[ -n "$REPO_ROOT" ]] && REPO_REAL=$(cd "$REPO_ROOT" 2>/dev/null && pwd -P)
+RC_FILE="${REPO_ROOT:+$REPO_ROOT/}.claude/repo-config.json"; [[ -f "$RC_FILE" ]] || RC_FILE="$START_DIR/.claude/repo-config.json"
+# A worktree's own config can add protection but never remove what the project directory's
+# protects: both are read, as the default branch's is below.
+RC_PROJ=""
+[[ -n "$PROJ_DIR" && "$REPO_ROOT" != "$PROJ_DIR" ]] && RC_PROJ="$PROJ_DIR/.claude/repo-config.json"
+# Protected patterns are the UNION of the working-tree and default-branch configs: a pull
+# request can add protection in its own checkout but cannot remove what the default branch
+# protects. Without the helper or a default branch, the working tree alone applies.
+# shellcheck source=default-branch-config.sh
+. "$HOOK_DIR/default-branch-config.sh" 2>/dev/null
+RC_DEFAULT=""
+declare -F rc_default_config >/dev/null && RC_DEFAULT=$(rc_default_config "$REPO_ROOT") || RC_DEFAULT=""
+PROTECTED_PATTERNS=$( { [[ -f "$RC_FILE" ]] && jq -r '.hooks.protected_patterns[]? // empty' "$RC_FILE"
+  [[ -n "$RC_PROJ" && -f "$RC_PROJ" ]] && jq -r '.hooks.protected_patterns[]? // empty' "$RC_PROJ"
+  [[ -n "$RC_DEFAULT" ]] && jq -r '.hooks.protected_patterns[]? // empty' <<<"$RC_DEFAULT"; } 2>/dev/null | awk 'NF && !seen[$0]++')
+# No patterns means nothing is protected, so the exit below skips the walk instead of paying
+# for it on every Bash call. The file-tool backstop and the shell text check for the marker
+# folder (MARKER FOLDER) both run before that exit.
+# File tools: the settings' Edit(~/.claude/hook-bypass/**) deny rule is the guard for the
+# marker folder. This backstop catches what a literal rule can miss: another letter case on a
+# case-insensitive disk, "..", or symlinks. The last component's link chain is followed to its
+# end, and every hop's deepest existing folder is resolved; a path component named hook-bypass
+# anywhere along the way is refused. A dangling link on the way (which the walk cannot resolve)
+# or a chain past 40 hops is refused outright. It runs before the no-patterns exit, as does
+# the shell check (MARKER FOLDER, below).
+mk_block() {
+  echo "BLOCKED: Editing the bypass-marker folder ~/.claude/hook-bypass ($1): $FILE_PATH. Write markers yourself, in your own terminal." >&2
+  exit 2
+}
+# mk_lex <absolute path> -- the path with "." and ".." removed as text, the way a tool that
+# tidies a path before opening it reads it.
+mk_lex() {
+  local rest="${1#/}" out="" c
+  while [[ -n "$rest" ]]; do
+    c="${rest%%/*}"
+    if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+    case "$c" in
+      "" | .) ;;
+      ..) out="${out%/*}" ;;
+      *) out+="/$c" ;;
+    esac
+  done
+  printf '%s' "${out:-/}"
+}
+if [[ -n "$FILE_PATH" ]]; then
+  mk_abs="$FILE_PATH"; [[ "$mk_abs" == /* ]] || mk_abs="${REPO_ROOT:-$PWD}/$mk_abs"
+  mk_seen=""
+  # Both readings: ".." applied by the kernel after any link, and ".." tidied as text first.
+  for mk_p in "$mk_abs" "$(mk_lex "$mk_abs")"; do
+    mk_hops=0
+    while :; do
+      mk_d="${mk_p%/*}"
+      while [[ -n "$mk_d" && ! -d "$mk_d" ]]; do
+        [[ -L "$mk_d" ]] && mk_block "dangling link on the path"
+        mk_d="${mk_d%/*}"
+      done
+      mk_seen+="$mk_p"$'\n'"$(cd -P -- "${mk_d:-/}" 2>/dev/null && /bin/pwd -P)"$'\n'
+      if [[ ! -L "$mk_p" ]]; then
+        # A file with a second hard link may be a marker under another name: no path check
+        # sees where its other name lives, so writes to any hard-linked file are refused.
+        [[ -f "$mk_p" && -z "$(find "$mk_p" -maxdepth 0 -links 1 2>/dev/null)" ]] && mk_block "hard-linked file, which may be a marker"
+        break
+      fi
+      mk_hops=$((mk_hops + 1)); (( mk_hops <= 40 )) || mk_block "link chain too long"
+      mk_t=$(readlink -- "$mk_p") || mk_block "unreadable link"
+      [[ "$mk_t" == /* ]] || mk_t="${mk_p%/*}/$mk_t"
+      mk_p="$mk_t"
+    done
+  done
+  printf '%s' "$mk_seen" | tr '[:upper:]' '[:lower:]' | grep -qE '(^|/)hook-bypass(/|$)' && mk_block "or a path into it"
+fi
+# MARKER FOLDER. A marker lets a listed path skip every protected pattern, so a shell write
+# into ~/.claude/hook-bypass/ would let an agent authorize itself. The folder is global and
+# its markers are keyed by repository, so this text check runs in EVERY repository, before the
+# no-patterns exit. The sandbox's denyWrite does not cover this, because the sandbox is off
+# unless enabled. Refused: a command whose text names a path into the folder (`/hook-bypass`
+# or `hook-bypass/`, read in lower case with quotes, backslashes and []{} removed). The bare
+# word passes, so `grep hook-bypass README.md` still runs. Where patterns exist, a built-in
+# pattern (after the exit) also lets the write walk catch a name assembled from a variable or
+# reached by `cd`.
+# ponytail: a light guard against mistakes, kept deliberately simple (owner decision
+# 2026-12-16: no more hoops). A path built on purpose (a glob, $(...), an encoded string)
+# still gets through; widening this into a full shell parser was tried and rejected.
+if [[ -n "$COMMAND" ]]; then
+  mk_strip=$'\\\\"\'[]{}'  # tr reads \\ as one backslash; then both quotes, [ ] { }
+  mk_cmd=$(printf '%s' "$COMMAND" | tr -d "$mk_strip" | tr '[:upper:]' '[:lower:]')
+  if [[ "$mk_cmd" =~ /hook.?bypas|hook.?bypass/ ]]; then
+    echo "BLOCKED: shell commands may not name a path into the bypass-marker folder ~/.claude/hook-bypass. Write markers yourself, in your own terminal." >&2
+    exit 2
+  fi
+fi
+[[ -n "$PROTECTED_PATTERNS" ]] || exit 0
+# The marker folder is protected for the write walk wherever patterns exist (MARKER FOLDER).
+
+PROTECTED_PATTERNS+=$'\n''(^|/)\.[cC][lL][aA][uU][dD][eE]/[hH][oO][oO][kK].?[bB][yY][pP][aA][sS][sS](/|$)'
 
 # list_descendants <repo-relative-dir> — what a recursive delete of it would take.
 #
@@ -146,7 +331,7 @@ list_descendants() {
   # outside it there is no index to consult, so the walk runs on its own.
   case "$d" in
     "$root"/*) d="${d#"$root"/}" ;;
-    /*) [ -d "$d" ] && find "$d" -maxdepth 6 2>/dev/null; return 0 ;;
+    /*) [[ -d "$d" ]] && find "$d" -maxdepth 6 2>/dev/null; return 0 ;;
     *) ;;
   esac
   git -C "$root" ls-files -- "$d" 2>/dev/null
@@ -158,8 +343,8 @@ list_descendants() {
   # The walk is skipped when git positively reports IGNORED. This is a DELIBERATE
   # fail-open, kept after being removed and measured, not an oversight:
   #
-  #   rm -rf client/desktop/node_modules  ->  @types/node/crypto.d.ts   (/crypto)
-  #   rm -rf client/desktop/dist          ->  dist/preload/preload.js.map (/preload/)
+  #   rm -rf app/node_modules            ->  @types/node/crypto.d.ts   (/crypto)
+  #   rm -rf app/dist                    ->  dist/preload/preload.js.map (/preload/)
   #
   # Under patterns that name a component rather than a full path -- which is what the
   # consuming repo actually configures -- VENDORED and GENERATED files match the same
@@ -182,11 +367,11 @@ list_descendants() {
     *[*?[]*)
       ( cd "$root" 2>/dev/null || exit 0
         set +f
-        for g in $d; do [ -e "$g" ] && find "$g" -maxdepth 6 2>/dev/null; done )
+        for g in $d; do [[ -e "$g" ]] && find "$g" -maxdepth 6 2>/dev/null; done )
       return 0 ;;
     *) ;;
   esac
-  [ -d "${root}/${d}" ] || return 0
+  [[ -d "${root}/${d}" ]] || return 0
   ( cd "$root" 2>/dev/null && find "$d" -maxdepth 6 2>/dev/null )
 }
 
@@ -204,12 +389,12 @@ expand_embedded() {
   # A literal `$` held in a variable: written inline, `${txt%%$*}` expands `$*` to the
   # positional parameters before the pattern is matched, and the split silently did
   # nothing at all.
-  local DOL='$'
-  while [ "$i" -lt 8 ]; do
+  local dol='$'
+  while [[ "$i" -lt 8 ]]; do
     case "$txt" in
-        *"$DOL"*) ;; *) break ;;
+        *"$dol"*) ;; *) break ;;
       esac
-    pre="${txt%%$DOL*}"; post="${txt#*$DOL}"
+    pre="${txt%%$dol*}"; post="${txt#*$dol}"
     case "$post" in
       \{*) name="${post%%\}*}"; name="${name#\{}"; post="${post#*\}}" ;;
       *)   name=$(printf '%s' "$post" | grep -oE '^[A-Za-z_][A-Za-z0-9_]*')
@@ -223,7 +408,7 @@ expand_embedded() {
       *) break ;;
     esac
     val=$(printf '%s\n' "$VARS" | awk -F= -v n="$name" 'index($0, n "=") == 1 { sub(/^[^=]*=/, ""); v = $0 } END { print v }')
-    [ -n "$val" ] || val=$(printenv "$name" 2>/dev/null) || val=""
+    [[ -n "$val" ]] || val=$(printenv "$name" 2>/dev/null) || val=""
     # Unknown: drop the reference and keep the literal remainder, which is the same
     # conservative reading the top-level suffix fallback uses.
     txt="${pre}${val}${post}"
@@ -251,11 +436,11 @@ glob_expand() {
     *)  pfx="${REPO_ROOT:+${REPO_ROOT%/}/}${b:+${b%/}/}"; pat="${pfx}${t}" ;;
   esac
   for m in $pat; do
-    [ -e "$m" ] || continue
+    [[ -e "$m" ]] || continue
     any=1
     printf '%s\n' "${m#"$pfx"}"
   done
-  [ "$any" -eq 0 ] && printf '%s\n' "$t"
+  [[ "$any" -eq 0 ]] && printf '%s\n' "$t"
   return 0
 }
 
@@ -294,7 +479,7 @@ var_values() {
           esac ;;
         *) vn="" ;;
       esac
-      [ -n "$vn" ] || { printf '%s\n' "$t"; return 0; } ;;
+      [[ -n "$vn" ]] || { printf '%s\n' "$t"; return 0; } ;;
     # A literal PREFIX does not mean there is no expansion: `services/$p/login.go`
     # was returned unchanged because it does not START with `$`, so the target loop
     # accepted it verbatim and never saw services/auth/login.go.
@@ -306,13 +491,13 @@ var_values() {
   # target loop accepted it as a literal and the protected path was never seen.
   rest=$(expand_embedded "$rest")
   hit=$(printf '%s\n' "$VARS" | awk -F= -v n="$vn" -v r="$rest" 'index($0, n "=") == 1 { sub(/^[^=]*=/, ""); v = $0 } END { if (v != "") print v r }')
-  [ -n "$hit" ] && printf '%s\n' "$hit"
+  [[ -n "$hit" ]] && printf '%s\n' "$hit"
   printf '%s\n' "$VARS_ALT" | awk -F= -v n="$vn" -v r="$rest" 'index($0, n "=") == 1 { sub(/^[^=]*=/, ""); print $0 r }'
   # No assignment in the command itself does not mean the expansion is empty: the
   # variable may be INHERITED. `echo x > "$CLAUDE_PROJECT_DIR/services/auth/login.go"`
   # was skipped as unresolved while bash expanded it and wrote the protected file.
   # The hook's own environment answers that exactly when the variable is set there.
-  if [ -z "$hit" ]; then
+  if [[ -z "$hit" ]]; then
     local env_val
     # `printenv`, NOT bash's indirect expansion `${!vn}`. Indirect expansion EVALUATES
     # its argument as a parameter expression, so an array subscript containing a
@@ -324,9 +509,9 @@ var_values() {
     # It reads only EXPORTED variables, which is the correct scope — an unexported
     # shell variable of the caller was never visible to this process anyway.
     env_val=$(printenv "$vn" 2>/dev/null) || env_val=""
-    if [ -n "$env_val" ]; then
+    if [[ -n "$env_val" ]]; then
       printf '%s\n' "${env_val}${rest}"
-    elif [ -n "$rest" ]; then
+    elif [[ -n "$rest" ]]; then
       # Unset here too, so the value is genuinely unknown — but the LITERAL suffix is
       # not, and a pattern matching it matches wherever the prefix points. Checking it
       # is the conservative reading; dropping the whole token was fail-open.
@@ -339,7 +524,8 @@ var_values() {
 # ../public` left the running directory as `services/auth/../public`, which still
 # matched a `/auth/` pattern and false-blocked a write to a directory it had left.
 norm_path() {
-  printf '%s' "$1" | awk '{
+  local path="$1"
+  printf '%s' "$path" | awk '{
     abs = ($0 ~ /^\//); n = 0; m = split($0, p, "/")
     for (i = 1; i <= m; i++) {
       if (p[i] == "" || p[i] == ".") continue
@@ -354,21 +540,16 @@ norm_path() {
 # marker_allows <path> — 0 if the per-branch marker lists it. Shared by both
 # modes, so an authorization granted for a path holds however the write is spelled.
 marker_allows() {
-  local target="$1" branch branch_safe marker rel ap
-  branch=$(git branch --show-current 2>/dev/null || true)
-  [ -n "$branch" ] || return 1
-  branch_safe="${branch//\//__}"
-  [[ "$branch_safe" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
-  marker="${REPO_ROOT:+$REPO_ROOT/}.claude/state/hook-bypass/${branch_safe}.txt"
-  [ -f "$marker" ] && [ ! -L "$marker" ] \
-    && [ "$(wc -c < "$marker" 2>/dev/null || echo 0)" -le 16384 ] || return 1
+  local target="$1" marker rel ap
+  marker=$(bypass_marker_path "$REPO_REAL" "$REPO_REAL") || return 1
+  marker_trusted "$marker" && [[ "$(wc -c < "$marker" 2>/dev/null || echo 0)" -le 16384 ]] || return 1
   rel="$target"
-  [ -n "$REPO_ROOT" ] && [[ "$target" = "$REPO_ROOT"/* ]] && rel="${target#"$REPO_ROOT"/}"
-  while IFS= read -r ap || [ -n "$ap" ]; do
-    [[ "$ap" =~ ^[[:space:]]*# ]] && continue; [ -z "$ap" ] && continue
+  [[ -n "$REPO_ROOT" ]] && [[ "$target" = "$REPO_ROOT"/* ]] && rel="${target#"$REPO_ROOT"/}"
+  while IFS= read -r ap || [[ -n "$ap" ]]; do
+    [[ "$ap" =~ ^[[:space:]]*# ]] && continue; [[ -z "$ap" ]] && continue
     [[ "$ap" == /* ]] && continue; [[ "$ap" =~ (^|/)\.\.(/|$) ]] && continue
-    if [ "$rel" = "$ap" ]; then
-      echo "ALLOWED: $target (marker ${branch_safe}.txt, branch $branch)" >&2; return 0
+    if [[ "$rel" = "$ap" ]]; then
+      echo "ALLOWED: $target (marker $marker)" >&2; return 0
     fi
   done < "$marker"
   return 1
@@ -401,34 +582,34 @@ MATCHED_PATTERN=""
 matches_protected() {
   local subject="$1" pattern rc rooted
   MATCHED_PATTERN=""
-  [ -f "$RC_FILE" ] || return 1
+  [[ -n "$PROTECTED_PATTERNS" ]] || return 1
   # Empty when the subject is already absolute, which is the flag the loop reads.
   case "$subject" in
       /*) rooted="" ;; *) rooted="/$subject" ;;
     esac
   while IFS= read -r pattern; do
-    [ -z "$pattern" ] && continue
+    [[ -z "$pattern" ]] && continue
     [[ "$subject" =~ $pattern ]]; rc=$?
     # Only on a clean MISS. An invalid regex is rc 2 against either form, and
     # re-testing it would report the same failure twice for no gain.
-    if [ "$rc" -eq 1 ] && [ -n "$rooted" ]; then
+    if [[ "$rc" -eq 1 ]] && [[ -n "$rooted" ]]; then
       [[ "$rooted" =~ $pattern ]]; rc=$?
     fi
-    if [ "$rc" -eq 2 ]; then
+    if [[ "$rc" -eq 2 ]]; then
       MATCHED_PATTERN="$pattern"; return 2
-    elif [ "$rc" -eq 0 ]; then
+    elif [[ "$rc" -eq 0 ]]; then
       MATCHED_PATTERN="$pattern"; return 0
     fi
-  done < <(jq -r '.hooks.protected_patterns[]? // empty' "$RC_FILE" 2>/dev/null)
+  done <<< "$PROTECTED_PATTERNS"
   return 1
 }
 
 check_or_die() {  # check_or_die <subject> <label> ; blocks or returns
   local subject="$1" label="$2" rc
   matches_protected "$subject"; rc=$?
-  if [ "$rc" -eq 2 ]; then
+  if [[ "$rc" -eq 2 ]]; then
     echo "BLOCKED: invalid regex in protected_patterns: $MATCHED_PATTERN. Failing closed." >&2; exit 2
-  elif [ "$rc" -eq 0 ]; then
+  elif [[ "$rc" -eq 0 ]]; then
     marker_allows "$subject" && return 0
     echo "BLOCKED: ${label} (matched: $MATCHED_PATTERN). Requires explicit user approval." >&2
     exit 2
@@ -473,7 +654,7 @@ resolve_and_check() {
     */*) pdir="${eff%/*}"; prest="${eff##*/}" ;;
     *)   pdir=""; prest="" ;;
   esac
-  if [ -n "$pdir" ] && [ -n "$prest" ]; then
+  if [[ -n "$pdir" ]] && [[ -n "$prest" ]]; then
     case "$pdir" in
       /*) pabs="$pdir" ;;
       *)  pabs="${REPO_ROOT:+${REPO_ROOT%/}/}$pdir" ;;
@@ -483,16 +664,16 @@ resolve_and_check() {
     # immediate parent is absent when the hook looks and a whole-parent test finds
     # nothing to resolve. The tail that does not exist yet is carried along.
     ptail=""
-    while [ -n "$pabs" ] && [ ! -d "$pabs" ]; do
+    while [[ -n "$pabs" ]] && [[ ! -d "$pabs" ]]; do
       case "$pabs" in
         */*) ptail="${pabs##*/}${ptail:+/$ptail}"; pabs="${pabs%/*}" ;;
         *) pabs="" ;;
       esac
     done
-    [ -n "$ptail" ] && prest="${ptail}/${prest}"
-    if [ -d "$pabs" ]; then
+    [[ -n "$ptail" ]] && prest="${ptail}/${prest}"
+    if [[ -d "$pabs" ]]; then
       preal=$(cd "$pabs" 2>/dev/null && pwd -P) || preal=""
-      if [ -n "$preal" ] && [ "$preal" != "$pabs" ]; then
+      if [[ -n "$preal" ]] && [[ "$preal" != "$pabs" ]]; then
         # Repo-relative when the resolved directory is still inside the repo,
         # absolute when the link points out of it. A marker can authorize either.
         pcand="${preal%/}/$prest"
@@ -504,13 +685,13 @@ resolve_and_check() {
         # but a `/auth/` match once the leading slash arrives.
         case "$pcand" in
           "${REPO_ROOT%/}"/*) pcand="${pcand#"${REPO_ROOT%/}"/}" ;;
-          *) if [ -n "$REPO_REAL" ]; then
+          *) if [[ -n "$REPO_REAL" ]]; then
                case "$pcand" in
                    "${REPO_REAL%/}"/*) pcand="${pcand#"${REPO_REAL%/}"/}" ;; *) ;;
                  esac
              fi ;;
         esac
-        if [ "$pcand" != "$eff" ]; then
+        if [[ "$pcand" != "$eff" ]]; then
           marker_allows "$pcand" || check_or_die "$pcand" "Bash command writes security-critical file through a symlinked directory: $eff -> $pcand"
         fi
       fi
@@ -523,9 +704,9 @@ resolve_and_check() {
     /*) abs="$eff" ;;
     *)  abs="${REPO_ROOT:+${REPO_ROOT%/}/}$eff" ;;
   esac
-  if [ -L "$abs" ]; then
+  if [[ -L "$abs" ]]; then
     lnk=$(readlink "$abs" 2>/dev/null) || lnk=""
-    if [ -n "$lnk" ]; then
+    if [[ -n "$lnk" ]]; then
       case "$lnk" in
         /*) : ;;
         # A relative link target resolves from the LINK's own directory.
@@ -540,7 +721,7 @@ resolve_and_check() {
 }
 
 # ── Bash mode ────────────────────────────────────────────────────────────────
-if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
+if [[ -z "$FILE_PATH" ]] && [[ -n "$COMMAND" ]]; then
   # git is deliberately exempt: its writes move content that was already committed,
   # and therefore already reviewable as a diff when it was authored. Two limits on
   # that, both of which the first version of this block got wrong:
@@ -606,7 +787,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
     local t prev i=0
     t=$(cat)
     prev=""
-    while [ "$t" != "$prev" ] && [ "$i" -lt 8 ]; do
+    while [[ "$t" != "$prev" ]] && [[ "$i" -lt 8 ]]; do
       prev="$t"
       # Both substitutions in ONE sed pass, applied in this order -- that is exactly
       # one round of the alternation, at half the subprocess cost. The loop runs per
@@ -826,7 +1007,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
                       }
                     }
                   }'; } 2>/dev/null || true)
-  SCAN=$(printf '%s\n%s' "$COMMAND" "$SUBSTS" \
+  SCAN=$(join_lines "$COMMAND" "$SUBSTS" \
     | sed -E "s/(^|[[:space:];&|])[[:space:]]*((bash|sh|zsh|dash)[[:space:]]+-[a-zA-Z]*c|eval)[[:space:]]+'([^']*)'/\1\4/g" \
     | sed -E 's/(^|[[:space:];&|])[[:space:]]*((bash|sh|zsh|dash)[[:space:]]+-[a-zA-Z]*c|eval)[[:space:]]+"([^"]*)"/\1\4/g' \
     | sed 's/>|/>/g' \
@@ -851,7 +1032,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
   # invalid bracket range aborted mask_quoted mid-pipeline: SCAN came back empty, no
   # targets were extracted, and the entire Bash side returned 0 without a word. A
   # tokenizer that dies must not read as "nothing to protect here".
-  if [ -z "$(printf '%s' "$SCAN" | tr -d '[:space:]')" ]; then
+  if [[ -z "$(printf '%s' "$SCAN" | tr -d '[:space:]')" ]]; then
     echo "BLOCKED: could not tokenize the command in protect-sensitive.sh. Failing closed." >&2
     exit 2
   fi
@@ -934,7 +1115,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
     | grep -vE "^[[:space:]]*${GIT_GLOBAL}clean([[:space:]]+-[^[:space:]]*)*[[:space:]]+-[a-zA-Z]*n" \
     | grep -vE '^[[:space:]]*unzip[^;&|]*[[:space:]]-[a-zA-Z]*[ltvzpc]' \
     | grep -vE '^[[:space:]]*(tar|bsdtar|gtar)[^;&|]*([[:space:]]-[a-zA-Z]*O|[[:space:]]--to-stdout)' || true)
-  if [ -n "$(jq -r '.hooks.protected_patterns[]? // empty' "$RC_FILE" 2>/dev/null)" ] \
+  if [[ -n "$PROTECTED_PATTERNS" ]] \
      && { printf '%s' "$OPAQUE" | grep -qE "^[[:space:]]*${GIT_GLOBAL}(apply|am)([[:space:]]|$)|^[[:space:]]*${GIT_GLOBAL}stash[[:space:]]+(apply|pop)([[:space:]]|$)|^[[:space:]]*patch([[:space:]]|$)|^[[:space:]]*${GIT_GLOBAL}clean([[:space:]]+-[^[:space:]]+)*[[:space:]]+(-[^[:space:]-]*f[^[:space:]]*|--force)([[:space:]]+-[^[:space:]]+)*[[:space:]]*\$" \
      || printf '%s' "$OPAQUE" | grep -qE "^[[:space:]]*(tar|bsdtar|gtar)([[:space:]]+-[^[:space:]]*)*[[:space:]]+(-[a-zA-Z]*x|--extract|--get)|^[[:space:]]*(tar|bsdtar|gtar)[[:space:]]+-?[a-zA-Z]*x[a-zA-Z]*([[:space:]]|\$)|^[[:space:]]*unzip([[:space:]]|\$)" \
      || printf '%s' "$OPAQUE" | grep -qE "^[[:space:]]*${GIT_GLOBAL}(restore|checkout)([[:space:]][^;&|]*)?(stash@\{|refs/stash([^/A-Za-z0-9_-]|\$))" \
@@ -985,7 +1166,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
   CWD_STACK=""
   INTERP_BASES=""
   while IFS= read -r raw; do
-    [ -z "$raw" ] && continue
+    [[ -z "$raw" ]] && continue
     # Assignments from the RAW segment, before LEAD strips them as leading noise.
     # Only the LEADING run counts: matching `name=value` anywhere let ordinary
     # argument text (`echo p=src/util.go > "$p"`) overwrite the tracked value and
@@ -1014,8 +1195,8 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
     # its chain becomes uncertain again: in `cd a && cd b; echo x > f` the write
     # runs even if `cd b` did not. The directory held before that cd is added back
     # as an alternative at the first unconditional segment after it.
-    if [ "$cond" = 0 ] && [ -n "$CWD_PENDING" ]; then
-      CWD_ALT=$(printf '%s\n%s' "$CWD_ALT" "$CWD_PENDING"); CWD_PENDING=""
+    if [[ "$cond" = 0 ]] && [[ -n "$CWD_PENDING" ]]; then
+      CWD_ALT=$(join_lines "$CWD_ALT" "$CWD_PENDING"); CWD_PENDING=""
     fi
     # `for NAME in WORDS` BINDS a variable the same way an assignment does, and the
     # binding was invisible: `for f in <protected>; do touch "$f"; done` resolved
@@ -1035,8 +1216,8 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
       | grep -oE '^[[:space:]]*for[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+in[[:space:]]+[^;&|]*' \
       | sed -E 's/^[[:space:]]*for[[:space:]]+//' \
       | awk '{ n = $1; for (i = 3; i <= NF; i++) { if ($i == "do") continue; print n "=" $i } }' || true)
-    if [ -n "$forvars" ]; then
-      VARS_ALT=$(printf '%s\n%s' "$VARS_ALT" "$forvars")
+    if [[ -n "$forvars" ]]; then
+      VARS_ALT=$(join_lines "$VARS_ALT" "$forvars")
     fi
     newvars=$(printf '%s' "$raw" \
       | sed -E 's/^[[:space:]]*((then|else|elif|do)[[:space:]]+)*(export|declare|local|readonly|typeset)?[[:space:]]*(-[^[:space:]]+[[:space:]]+)*//' \
@@ -1050,12 +1231,12 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
     # (`p=src/util.go echo x > "$p"`) sets the variable for the command's environment,
     # but bash expands the redirection using the value from BEFORE it — so recording
     # it here pointed the check at the new path while the shell wrote the old one.
-    if [ -n "$newvars" ] \
-       && [ -z "$(printf '%s' "$raw" \
+    if [[ -n "$newvars" ]] \
+       && [[ -z "$(printf '%s' "$raw" \
             | sed -E 's/^[[:space:]]*((then|else|elif|do)[[:space:]]+)*(export|declare|local|readonly|typeset)?[[:space:]]*(-[^[:space:]]+[[:space:]]+)*//' \
             | sed -E 's/^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:];&|]*[[:space:]]*)+//' \
             | sed -E 's/[0-9]*[<>]{1,2}&?[[:space:]]*[^[:space:];&|]*//g' \
-            | tr -d '[:space:]')" ]; then
+            | tr -d '[:space:]')" ]]; then
       # A segment after `&&`/`||` may not run, and the tokenizer otherwise discards
       # that. Recording it as a replacement let a SKIPPED assignment overwrite the
       # value the shell actually used. Conditional assignments are additive instead:
@@ -1063,16 +1244,16 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
       # Either marker: unlike the working directory, an assignment inside an `&&`
       # chain is still uncertain for the rest of the COMMAND, because a `;` can
       # follow the chain and let a later write run with the earlier value.
-      if [ "$cond" != 0 ] || [ "$BRANCH" -gt 0 ]; then
-        VARS_ALT=$(printf '%s\n%s' "$VARS_ALT" "$newvars")
+      if [[ "$cond" != 0 ]] || [[ "$BRANCH" -gt 0 ]]; then
+        VARS_ALT=$(join_lines "$VARS_ALT" "$newvars")
       else
-        VARS=$(printf '%s\n%s' "$VARS" "$newvars")
+        VARS=$(join_lines "$VARS" "$newvars")
       fi
     fi
 
     case "$raw" in
       *[!A-Za-z0-9_]fi[[:space:]]*|fi[[:space:]]*|*[!A-Za-z0-9_]esac[[:space:]]*|esac[[:space:]]*)
-        [ "$BRANCH" -gt 0 ] && BRANCH=$((BRANCH - 1)) ;;
+        [[ "$BRANCH" -gt 0 ]] && BRANCH=$((BRANCH - 1)) ;;
       *) ;;
     esac
     # A leading executable PATH hides the verb: every extractor here is anchored on a
@@ -1080,7 +1261,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
     # not recognised as rm or tee at all. The directory part is stripped from the
     # first word only -- an OPERAND that happens to look like a path is untouched.
     seg=$(printf '%s' "$raw" | tr -d '\004' | strip_lead)
-    [ -z "$seg" ] && continue
+    [[ -z "$seg" ]] && continue
     # `git -C DIR` and `--work-tree=DIR` rebase relative operands for THIS segment
     # only, so they are captured before the global-option run is folded away.
     # Captured from ANYWHERE in that run rather than from the position immediately
@@ -1228,7 +1409,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
             # services/new/auth/login.go, with no `tree` component. Skipping the
             # non-directory case outright discarded that walk entirely -- a hole the
             # directory gate opened, not one it inherited.
-            [ "$cpdisdir" = 0 ] || printf '%s' "$cpline" | awk -v d="$cpd" '{ for (i = 2; i < NF; i++) { if ($i ~ /^-/) continue; n = split($i, p, "/"); print d "/" p[n] } }'
+            [[ "$cpdisdir" = 0 ]] || printf '%s' "$cpline" | awk -v d="$cpd" '{ for (i = 2; i < NF; i++) { if ($i ~ /^-/) continue; n = split($i, p, "/"); print d "/" p[n] } }'
             # A RECURSIVE copy brings the source's whole subtree with it:
             # `cp -r /tmp/tree services` creates services/tree/auth/login.go, which
             # neither `services` nor `services/tree` names. Bounded like every other
@@ -1239,11 +1420,11 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
                   | while IFS= read -r cpsrc; do
                       cpsabs="$cpsrc"
                       [[ "$cpsabs" == /* ]] || cpsabs="${REPO_ROOT:+${REPO_ROOT%/}/}${CWD:+${CWD%/}/}$cpsrc"
-                      [ -d "$cpsabs" ] || continue
+                      [[ -d "$cpsabs" ]] || continue
                       # Into `<dest>/<basename>/` when the destination exists as a
                       # directory, and directly into `<dest>/` when it does not --
                       # which is what cp itself does with a single source.
-                      if [ "$cpdisdir" = 1 ]; then cppfx="${cpd}/${cpsrc##*/}"; else cppfx="$cpd"; fi
+                      if [[ "$cpdisdir" = 1 ]]; then cppfx="${cpd}/${cpsrc##*/}"; else cppfx="$cpd"; fi
                       find "$cpsabs" -maxdepth 6 2>/dev/null \
                         | sed "s|^${cpsabs%/}/||" | grep -v "^${cpsabs}\$" \
                         | while IFS= read -r rel; do printf '%s/%s\n' "$cppfx" "$rel"; done
@@ -1584,25 +1765,25 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
         *) ;;
       esac
       while IFS= read -r t; do
-        [ -z "$t" ] && continue
+        [[ -z "$t" ]] && continue
         t="${t%\"}"; t="${t#\"}"; t="${t%\'}"; t="${t#\'}"
         t="${t%\)}"; t="${t%\}}"
-        [ -z "$t" ] && continue
+        [[ -z "$t" ]] && continue
         # A literal assignment earlier in the command names the real path. EVERY value
         # it could hold is checked — the last unconditional one, plus any recorded
         # behind `&&`/`||`, where the tokenizer cannot know whether the branch ran.
         while IFS= read -r tv; do
-          [ -z "$tv" ] && continue
+          [[ -z "$tv" ]] && continue
           case "$tv" in
               \$*) continue ;; *) ;;
             esac   # unresolved expansion: nothing to check
           # A symlink DEREFERENCES, so a write through the alias reaches the protected
           # file: `ln -s <protected> a; echo x > a`.
           while IFS= read -r av; do
-            [ -n "$av" ] && resolve_and_check "$av" "$base"
+            [[ -n "$av" ]] && resolve_and_check "$av" "$base"
           done <<< "$(printf '%s\n' "$ALIASES" | awk -F'\t' -v a="$tv" '$1 == a { print $2 }')"
           while IFS= read -r gv; do
-            [ -n "$gv" ] && resolve_and_check "$gv" "$base"
+            [[ -n "$gv" ]] && resolve_and_check "$gv" "$base"
           done <<< "$(glob_expand "$tv" "$base")"
         done <<< "$(brace_expand "$t" | while IFS= read -r bx; do var_values "$bx"; done)"
       done <<< "$items"
@@ -1634,7 +1815,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
       # the mode or owner rather than a path.
       DEL_OPERANDS=$(printf '%s' "$seg" | grep -oE '^[[:space:]]*(chmod|chown|chgrp)\b[^;&|]*' | grep -v -- '--reference' \
         | tr ' ' '\n' | grep -vE '^-|^chmod$|^chown$|^chgrp$|^$' | awk 'NR > 1')
-      [ -n "$DEL_OPERANDS" ] || DEL_OPERANDS=$(printf '%s' "$seg" | grep -oE '^[[:space:]]*(chmod|chown|chgrp)\b[^;&|]*--reference[^;&|]*' \
+      [[ -n "$DEL_OPERANDS" ]] || DEL_OPERANDS=$(printf '%s' "$seg" | grep -oE '^[[:space:]]*(chmod|chown|chgrp)\b[^;&|]*--reference[^;&|]*' \
         | sed -E 's/--reference(=|[[:space:]]+)[^[:space:]]+//g' | tr ' ' '\n' | grep -vE '^-|^chmod$|^chown$|^chgrp$|^$')
       DEL_VERB="recursive permission change"
     elif printf '%s' "$seg" | grep -qE "^[[:space:]]*find\b[^;&|]*[[:space:]](-delete([[:space:]]|\$)|-exec(dir)?[[:space:]]+${MUTATING_VERBS}([[:space:]]|\$))"; then
@@ -1654,13 +1835,13 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
         | awk 'NR > 1 { if ($0 ~ /^-/ || $0 == "") exit; print }')
       DEL_VERB="find -delete"
     fi
-    if [ -n "$DEL_OPERANDS" ]; then
+    if [[ -n "$DEL_OPERANDS" ]]; then
       while IFS= read -r draw; do
-        [ -z "$draw" ] && continue
+        [[ -z "$draw" ]] && continue
         # Quotes come off FIRST, as the ordinary target loop does it: `"$d"` is not a
         # variable reference until they are gone, so var_values returned it verbatim.
         draw="${draw%\"}"; draw="${draw#\"}"; draw="${draw%\'}"; draw="${draw#\'}"
-        [ -z "$draw" ] && continue
+        [[ -z "$draw" ]] && continue
         case "$draw" in
             -*) continue ;; *) ;;
           esac
@@ -1668,7 +1849,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
         # `$d`, found no such directory and enumerated nothing, so `d=services;
         # rm -rf "$d"` never saw services/auth/login.go.
         while IFS= read -r d; do
-        [ -z "$d" ] && continue
+        [[ -z "$d" ]] && continue
         case "$d" in
             \$*) continue ;; *) ;;
           esac
@@ -1685,14 +1866,14 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
         # most destructive spelling of all was the one never checked: `rm -rf .` and
         # `find . -delete` both returned 0 with protected files directly beneath.
         # Found by probing this branch, not reported.
-        [ -n "$dd" ] || dd="."
+        [[ -n "$dd" ]] || dd="."
         # The ROOT is checked as well as its descendants. `find services/auth -delete`
         # removes the directory itself, and with an EMPTY protected directory the
         # descendant walk had nothing to report, so it returned 0 while `rm -rf` on
         # the same path blocked -- the two spellings disagreed about the same write.
         # The trailing separator is fabricated for the same reason it is elsewhere: a
         # `/auth/`-shaped pattern cannot match a directory operand without one.
-        if [ "$dd" != "." ]; then
+        if [[ "$dd" != "." ]]; then
           for dcand in "$dd" "${dd%/}/"; do
             matches_protected "$dcand" || continue
             marker_allows "$dcand" && continue
@@ -1701,12 +1882,12 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
           done
         fi
         while IFS= read -r child; do
-          [ -z "$child" ] && continue
+          [[ -z "$child" ]] && continue
           matches_protected "$child"; crc=$?
-          if [ "$crc" -eq 2 ]; then
+          if [[ "$crc" -eq 2 ]]; then
             echo "BLOCKED: invalid regex in protected_patterns: $MATCHED_PATTERN. Failing closed." >&2; exit 2
           fi
-          [ "$crc" -eq 0 ] || continue
+          [[ "$crc" -eq 0 ]] || continue
           marker_allows "$child" && continue
           echo "BLOCKED: ${DEL_VERB} of ${d} would reach security-critical ${child} (matched: $MATCHED_PATTERN). Requires explicit user approval." >&2
           exit 2
@@ -1748,7 +1929,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
     # `ln -s TARGET LINK` makes LINK dereference to TARGET, so a later write through
     # LINK reaches the protected file. Recorded as the walk passes it.
     if printf '%s' "$seg" | grep -qE '^[[:space:]]*ln\b[^;&|]*(-[a-zA-Z]*s|--symbolic)'; then
-      ALIASES=$(printf '%s\n%s' "$ALIASES" \
+      ALIASES=$(join_lines "$ALIASES" \
         "$(printf '%s' "$seg" | grep -oE '^[[:space:]]*ln\b[^;&|]*' | tr ' ' '\n' \
            | grep -vE '^-|^ln$|^$' | awk 'NR==1{t=$0} NR==2{
                 l = $0
@@ -1765,7 +1946,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
     fi
 
     if printf '%s' "$raw" | grep -qE '\b(python3?|node|ruby|perl)\b'; then
-      INTERP_BASES=$(printf '%s\n%s' "$INTERP_BASES" "$CWD")
+      INTERP_BASES=$(join_lines "$INTERP_BASES" "$CWD")
     fi
 
     if printf '%s' "$seg" | grep -qE '^[[:space:]]*cd[[:space:]]+'; then
@@ -1776,12 +1957,12 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
       # composed `$d/login.go`, which matches nothing. First value only — a base has to
       # be ONE directory, unlike a target, which may legitimately be checked severally.
       newd=$(var_values "$newd" | head -1)
-      if [ -n "$newd" ]; then
+      if [[ -n "$newd" ]]; then
         case "$newd" in
           /*) nd=$(norm_path "$newd") ;;
           *)  nd=$(norm_path "${CWD:+${CWD%/}/}$newd") ;;
         esac
-        if [ "$cond" = 2 ]; then
+        if [[ "$cond" = 2 ]]; then
           CWD_ALT=$(printf '%s\n:%s' "$CWD_ALT" "$nd")
         else
           # A later cd applies from every base that is still possible, not only from
@@ -1810,7 +1991,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
     case "$raw" in
       *')'*)
         frame=$(printf '%s\n' "$CWD_STACK" | grep '^:' | tail -1)
-        if [ -n "$frame" ]; then
+        if [[ -n "$frame" ]]; then
           frest="${frame#:}"; nalt="${frest%%:*}"; CWD="${frest#*:}"
           # Truncate to the alternative count recorded at the opener. Without it a
           # conditional cd INSIDE the subshell outlived it and false-blocked later
@@ -1875,7 +2056,7 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
     fi
     interp_hit=0
     while IFS= read -r cand; do
-      [ -z "$cand" ] && continue
+      [[ -z "$cand" ]] && continue
       # Authorization on the CANONICAL candidate first — the fabricated `<path>/`
       # can never equal a marker entry, and checking it unconditionally re-blocks
       # what the marker just allowed. That defect was fixed once already on the
@@ -1889,10 +2070,10 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
       # pattern even after its destination was extracted correctly.
       for v in "$cand" "${cand%/}/"; do
         matches_protected "$v"; crc=$?
-        if [ "$crc" -eq 2 ]; then
+        if [[ "$crc" -eq 2 ]]; then
           echo "BLOCKED: invalid regex in protected_patterns: $MATCHED_PATTERN. Failing closed." >&2; exit 2
         fi
-        [ "$crc" -eq 0 ] || continue
+        [[ "$crc" -eq 0 ]] || continue
         interp_hit=1
         check_or_die "$v" "Bash command writes a security-critical path via an interpreter: $v"
       done
@@ -1906,16 +2087,16 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
     # broad sweep above still runs, bare, which is where a non-relative protected
     # path is caught.
     while IFS= read -r wp; do
-      [ -z "$wp" ] && continue
+      [[ -z "$wp" ]] && continue
       case "$wp" in
           /*|\$*|-*) continue ;; *) ;;
         esac
       while IFS= read -r ib; do
-        [ -z "$ib" ] && continue
+        [[ -z "$ib" ]] && continue
         for v in "${ib%/}/$wp" "${ib%/}/${wp%/}/"; do
           matches_protected "$v"; crc=$?
-          [ "$crc" -eq 2 ] && { echo "BLOCKED: invalid regex in protected_patterns: $MATCHED_PATTERN. Failing closed." >&2; exit 2; }
-          [ "$crc" -eq 0 ] || continue
+          [[ "$crc" -eq 2 ]] && { echo "BLOCKED: invalid regex in protected_patterns: $MATCHED_PATTERN. Failing closed." >&2; exit 2; }
+          [[ "$crc" -eq 0 ]] || continue
           interp_hit=1
           marker_allows "$v" && continue
           check_or_die "$v" "Bash command writes a security-critical path via an interpreter: $v"
@@ -1939,16 +2120,29 @@ if [ -z "$FILE_PATH" ] && [ -n "$COMMAND" ]; then
         | grep -oE '[A-Za-z0-9_.]*Path\([^)]*\)\.[[:space:]]*(write_text|write_bytes)' \
         | sed -E 's/^[^(]*\([[:space:]]*//; s/\).*$//; s/["'"'"'[:space:]]//g'; } )"
 
-    [ "$interp_hit" -eq 0 ] && [ "$narrowed" -eq 0 ] \
+    [[ "$interp_hit" -eq 0 ]] && [[ "$narrowed" -eq 0 ]] \
       && check_or_die "$COMMAND" "Bash command writes a security-critical path via an interpreter"
   fi
   exit 0
 fi
 
 # ── Edit|Write mode (the complete path) ──────────────────────────────────────
-[ -z "$FILE_PATH" ] && exit 0
+[[ -z "$FILE_PATH" ]] && exit 0
 marker_allows "$FILE_PATH" && exit 0
-# Skip non-executable Claude metadata (names may contain security terms).
-if [[ "$FILE_PATH" =~ /\.claude/(agents|skills|rules)/ ]] || [[ "$FILE_PATH" =~ ^\.claude/(agents|skills|rules)/ ]]; then exit 0; fi
+# Skip non-executable Claude metadata (names may contain security terms) -- judged on where
+# the write lands, so neither ".." nor a symlink under .claude/skills reaches a protected
+# file through it. Only the project's own folders and the user's count. The deepest folder
+# that exists is resolved; the rest (a new skill folder) may not hold "..".
+meta_abs="$FILE_PATH"; [[ "$meta_abs" == /* ]] || meta_abs="${REPO_ROOT:-$PWD}/$meta_abs"
+meta_d="${meta_abs%/*}"; meta_tail="${meta_abs##*/}"
+while [[ -n "$meta_d" && ! -d "$meta_d" && ! -L "$meta_d" ]]; do
+  meta_tail="${meta_d##*/}/$meta_tail"; meta_d="${meta_d%/*}"
+done
+if [[ ! -L "$meta_abs" && "/$meta_tail/" != */../* ]] \
+   && meta_d=$(cd -P -- "${meta_d:-/}" 2>/dev/null && /bin/pwd -P); then
+  for meta_root in "${REPO_REAL:-}" "$(cd -P -- "${HOME%/}" 2>/dev/null && /bin/pwd -P)"; do
+    [[ -n "$meta_root" && "${meta_d%/}/$meta_tail" =~ ^"$meta_root"/\.claude/(agents|skills|rules)/ ]] && exit 0
+  done
+fi
 check_or_die "$FILE_PATH" "Editing security-critical file: $FILE_PATH"
 exit 0

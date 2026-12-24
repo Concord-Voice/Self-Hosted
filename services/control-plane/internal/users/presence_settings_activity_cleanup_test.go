@@ -357,7 +357,7 @@ func TestUpdatePresenceSettingsSuppressionReceiptSurvivesFinalizationRollback(t 
 	handler, _ := newActivitySettingsCleanupHandler(
 		t, db, &task9Delivery{}, suppressor,
 	)
-	require.NoError(t, execActivityCleanupTestSQL(db, `
+	require.NoError(t, execActivityCleanupTestSQL(testhelpers.AdminDB(t), `
 		CREATE OR REPLACE FUNCTION reject_activity_cleanup_delete_for_test()
 		RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
@@ -365,17 +365,17 @@ func TestUpdatePresenceSettingsSuppressionReceiptSurvivesFinalizationRollback(t 
 		END
 		$$
 	`))
-	require.NoError(t, execActivityCleanupTestSQL(db, `
+	require.NoError(t, execActivityCleanupTestSQL(testhelpers.AdminDB(t), `
 		CREATE TRIGGER reject_activity_cleanup_delete_for_test
 		BEFORE DELETE ON activity_settings_pending_cleanups
 		FOR EACH ROW EXECUTE FUNCTION reject_activity_cleanup_delete_for_test()
 	`))
 	t.Cleanup(func() {
-		assert.NoError(t, execActivityCleanupTestSQL(db, `
+		assert.NoError(t, execActivityCleanupTestSQL(testhelpers.AdminDB(t), `
 			DROP TRIGGER IF EXISTS reject_activity_cleanup_delete_for_test
 			ON activity_settings_pending_cleanups
 		`))
-		assert.NoError(t, execActivityCleanupTestSQL(db,
+		assert.NoError(t, execActivityCleanupTestSQL(testhelpers.AdminDB(t),
 			`DROP FUNCTION IF EXISTS reject_activity_cleanup_delete_for_test()`))
 	})
 
@@ -393,7 +393,7 @@ func TestUpdatePresenceSettingsSuppressionReceiptSurvivesFinalizationRollback(t 
 	assert.True(t, suppressionCompleted,
 		"successful external suppression needs a durable receipt before marker finalization")
 
-	require.NoError(t, execActivityCleanupTestSQL(db, `
+	require.NoError(t, execActivityCleanupTestSQL(testhelpers.AdminDB(t), `
 		DROP TRIGGER reject_activity_cleanup_delete_for_test
 		ON activity_settings_pending_cleanups
 	`))

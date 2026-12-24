@@ -63,15 +63,15 @@ assert [line for line in aop.splitlines() if line and not line.startswith("#")] 
 api_start = vhost.index("# HTTPS — API + WebSocket Hub")
 media_start = vhost.index("# HTTPS — Media Plane")
 api_block = vhost[api_start:media_start]
-assert 'map "$ssl_server_name:$validated_host" $api_tls_name_match {' in vhost, "API SNI/Host guard map missing"
-tls_map = re.search(r'map "\$ssl_server_name:\$validated_host" \$api_tls_name_match \{(?P<body>.*?)^\}', vhost, re.MULTILINE | re.DOTALL)
+api_sni_map = re.search(r'^map \$ssl_server_name \$api_tls_sni_allowed \{(?P<body>.*?)^\}', vhost, re.MULTILINE | re.DOTALL)
+assert api_sni_map, "API SNI allowlist map missing"
+allowed_sni = set(re.findall(r'^\s*([^\s;]+)\s+1;$', api_sni_map.group("body"), re.MULTILINE))
+assert allowed_sni == {"api.concordvoice.chat", "concordvoice.chat"}, f"API SNI allowlist drifted: {allowed_sni}"
+tls_map = re.search(r'^map "\$api_tls_sni_allowed:\$validated_host" \$api_tls_name_match \{(?P<body>.*?)^\}', vhost, re.MULTILINE | re.DOTALL)
 assert tls_map, "API SNI/Host guard map is unterminated"
 tls_pairs = set(re.findall(r'^\s*"([^"]+)"\s+1;$', tls_map.group("body"), re.MULTILINE))
 assert tls_pairs == {
-    "api.concordvoice.chat:api.concordvoice.chat",
-    "concordvoice.chat:concordvoice.chat",
-    "api.concordvoice.chat:concordvoice.chat",
-    "concordvoice.chat:api.concordvoice.chat",
+    "1:api.concordvoice.chat", "1:concordvoice.chat",
 }, f"API SNI/Host guard allow-list drifted: {tls_pairs}"
 assert "if ($api_tls_name_match = 0) { return 444; }" in api_block, "API must reject Host routing after a different TLS SNI handshake"
 assert "if ($api_tls_name_match = 0) { return 444; }" not in vhost[media_start:], "media must not receive the API SNI/Host guard"
@@ -209,7 +209,7 @@ with tempfile.TemporaryDirectory(prefix="cv-aop-sni-host-") as temporary:
     client_csr = temp / "client.csr"
     client_cert = temp / "client.pem"
     openssl_command("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key), "-out", str(ca_cert), "-subj", "/CN=Concord AOP test CA", "-days", "1")
-    openssl_command("req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(server_key), "-out", str(server_csr), "-subj", "/CN=api.example.test")
+    openssl_command("req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(server_key), "-out", str(server_csr), "-subj", "/CN=api.selfhost74.example.test")
     openssl_command("x509", "-req", "-in", str(server_csr), "-CA", str(ca_cert), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(server_cert), "-days", "1")
     openssl_command("req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(client_key), "-out", str(client_csr), "-subj", "/CN=Cloudflare AOP test client")
     openssl_command("x509", "-req", "-in", str(client_csr), "-CA", str(ca_cert), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(client_cert), "-days", "1")
@@ -218,23 +218,21 @@ with tempfile.TemporaryDirectory(prefix="cv-aop-sni-host-") as temporary:
         reserve.bind(("127.0.0.1", 0))
         tls_port = reserve.getsockname()[1]
     conf = temp / "nginx.conf"
+    tls_maps = (api_sni_map.group() + "\n" + tls_map.group()).replace(
+        "concordvoice.chat", "selfhost74.example.test"
+    )
     conf.write_text(f"""worker_processes 1;
 pid {temp}/nginx.pid;
 error_log {temp}/error.log;
 events {{ worker_connections 128; }}
 http {{
     access_log {temp}/access.log;
-    map $host $validated_host {{ default ""; api.example.test api.example.test; apex.example.test apex.example.test; }}
-    map \"$ssl_server_name:$validated_host\" $api_tls_name_match {{
-        default 0;
-        \"api.example.test:api.example.test\" 1;
-        \"apex.example.test:apex.example.test\" 1;
-        \"api.example.test:apex.example.test\" 1;
-        \"apex.example.test:api.example.test\" 1;
-    }}
+    map_hash_bucket_size 64;
+    map $host $validated_host {{ default ""; api.selfhost74.example.test api.selfhost74.example.test; selfhost74.example.test selfhost74.example.test; }}
+    {tls_maps}
     server {{
         listen 127.0.0.1:{tls_port} ssl default_server;
-        server_name api.example.test apex.example.test;
+        server_name api.selfhost74.example.test selfhost74.example.test;
         ssl_certificate {server_cert};
         ssl_certificate_key {server_key};
         ssl_client_certificate {ca_cert};
@@ -301,10 +299,10 @@ http {{
                     return connection.recv(4096)
 
         for sni, host in (
-            ("api.example.test", "api.example.test"),
-            ("api.example.test", "apex.example.test"),
-            ("apex.example.test", "api.example.test"),
-            ("apex.example.test", "apex.example.test"),
+            ("api.selfhost74.example.test", "api.selfhost74.example.test"),
+            ("api.selfhost74.example.test", "selfhost74.example.test"),
+            ("selfhost74.example.test", "api.selfhost74.example.test"),
+            ("selfhost74.example.test", "selfhost74.example.test"),
         ):
             response = tls_request(sni, host)
             expected = (b"HTTP/1.1 204",) if sni == host else (b"HTTP/1.1 204", b"HTTP/1.1 421")
@@ -318,7 +316,7 @@ http {{
             ("unknown", "unknown.example.test"),
             ("no-SNI", None),
         ):
-            response = tls_request(sni, "api.example.test")
+            response = tls_request(sni, "api.selfhost74.example.test")
             # nginx can issue 421 for a server-name mismatch before the API
             # block's 444 guard. Either way, the request must not reach API.
             assert not response.startswith(b"HTTP/1.1 204"), \

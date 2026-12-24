@@ -100,6 +100,29 @@ func setupHubTestDB(t *testing.T) *sql.DB {
 		if _, err := db.Exec(`TRUNCATE users, dm_conversations, dm_participants, dm_channel_keys, dm_key_revocations, dm_messages CASCADE`); err != nil {
 			t.Errorf("hub_epoch_test: failed to truncate tables: %v", err)
 		}
+		// This package owns its database reset without importing testhelpers.
+		// Restore the one-way quota only in the disposable scratch database,
+		// using the same superuser-only replica exception as the shared helper.
+		tx, err := db.Begin()
+		if err != nil {
+			t.Errorf("hub_epoch_test: begin quota reset: %v", err)
+		} else {
+			defer func() { _ = tx.Rollback() }()
+			if _, err = tx.Exec(`SET LOCAL session_replication_role = replica`); err == nil {
+				_, err = tx.Exec(`UPDATE message_id_reservation_quota
+					SET issued = 0, max_issued = 78125`)
+			}
+			if err == nil {
+				_, err = tx.Exec(`UPDATE message_id_reservation_policy
+					SET max_per_account = 250000 WHERE singleton = TRUE`)
+			}
+			if err == nil {
+				err = tx.Commit()
+			}
+			if err != nil {
+				t.Errorf("hub_epoch_test: reset quota: %v", err)
+			}
+		}
 		_ = db.Close()
 	})
 	return db
@@ -556,6 +579,69 @@ func TestHandleDMMessageUnissuedEpochRejected(t *testing.T) {
 
 	resp := readClientMsg(t, setup.client)
 	assert.Equal(t, "error", resp["type"])
+	var rows int
+	require.NoError(t, setup.db.QueryRow(`SELECT COUNT(*) FROM dm_messages WHERE conversation_id = $1`, setup.convID).Scan(&rows))
+	assert.Zero(t, rows)
+}
+
+// A departure fences the newest epoch before anyone mints its successor. The
+// refusal must name the successor, not the still-newest wrapped epoch, so the
+// client rotates forward instead of retrying at the fenced epoch.
+func TestHandleDMMessageRevokedEpochReportsLedgerSuccessor(t *testing.T) {
+	setup := setupEpochTest(t, true, false)
+	_, err := setup.db.Exec(`INSERT INTO dm_key_revocations (conversation_id, revoked_epoch, successor_epoch, reason)
+		VALUES ($1, 1, 2, 'member_removed')`, setup.convID)
+	require.NoError(t, err)
+
+	setup.hub.handleDMMessage(setup.live(t, IncomingMessage{
+		Type:     msgTypeDM,
+		UserID:   setup.user1,
+		ClientID: setup.client.ID,
+		Data: map[string]interface{}{
+			keyConversationID: setup.convID,
+			keyContent:        "sent at the fenced epoch",
+			keyKeyVersion:     float64(1),
+		},
+	}))
+
+	resp := readClientMsg(t, setup.client)
+	require.Equal(t, "error", resp["type"])
+	data := resp["data"].(map[string]interface{})
+	assert.Equal(t, "epoch_revoked", data["code"])
+	assert.Equal(t, float64(2), data["current_epoch"])
+	assert.Equal(t, setup.convID, data[keyConversationID])
+}
+
+// A fence that commits after the pre-check but before the persist lock must
+// answer with the same epoch_revoked reply as the pre-check, not the generic
+// save failure, and must store nothing.
+func TestHandleDMMessageFenceUnderLockReportsEpochRevoked(t *testing.T) {
+	setup := setupEpochTest(t, true, false)
+	setup.hub.beforeDMPersistHook = func(conversationID uuid.UUID) {
+		_, err := setup.db.Exec(`INSERT INTO dm_key_revocations (conversation_id, revoked_epoch, successor_epoch, reason)
+			VALUES ($1, 1, 2, 'member_removed')`, conversationID)
+		require.NoError(t, err)
+	}
+
+	setup.hub.handleDMMessage(setup.live(t, IncomingMessage{
+		Type:     msgTypeDM,
+		UserID:   setup.user1,
+		ClientID: setup.client.ID,
+		Data: map[string]interface{}{
+			keyConversationID: setup.convID,
+			keyContent:        "raced by a departure",
+			keyKeyVersion:     float64(1),
+		},
+	}))
+
+	resp := readClientMsg(t, setup.client)
+	require.Equal(t, "error", resp["type"])
+	data := resp["data"].(map[string]interface{})
+	assert.Equal(t, "epoch_revoked", data["code"])
+	assert.Equal(t, float64(2), data["current_epoch"])
+	assert.Equal(t, setup.convID, data[keyConversationID])
+	assert.Equal(t, setup.convID, data[keyChannelID])
+
 	var rows int
 	require.NoError(t, setup.db.QueryRow(`SELECT COUNT(*) FROM dm_messages WHERE conversation_id = $1`, setup.convID).Scan(&rows))
 	assert.Zero(t, rows)

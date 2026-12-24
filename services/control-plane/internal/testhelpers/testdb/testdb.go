@@ -43,6 +43,9 @@ const testDBAdvisoryLockID int64 = 0x434f4e434f5244 // "CONCORD"
 // failing well inside the default timeout, with a message naming the cause.
 const testDBLockTimeout = 120 * time.Second
 
+// closeDatabaseErrFormat reports a failed close of a test database pool.
+const closeDatabaseErrFormat = "testhelpers: failed to close database: %v"
+
 // defaultTestDatabaseURL is used when DATABASE_URL is not set.
 // Assembled from parts to satisfy static credential analysis (S6698/S2068).
 var defaultTestDatabaseURL = "postgres://concord:" + testDBVal + "@localhost:5432/concord?sslmode=disable" //nolint:gosec // Test-only default, not a production credential
@@ -59,51 +62,110 @@ func DatabaseURL() string {
 }
 
 // SetupTestDB creates a database connection, runs migrations, and returns a cleanup function.
+// The returned pool connects as the runtime login role, as the self-host
+// control plane does. Migrations and the between-test truncation run on an
+// owner pool private to this helper; fixtures that need owner rights call
+// AdminDB.
 func SetupTestDB(t *testing.T) (*sql.DB, func()) {
 	t.Helper()
 
 	dbURL := DatabaseURL()
 
-	db, err := sql.Open("postgres", dbURL)
+	owner, err := sql.Open("postgres", dbURL)
 	if err != nil {
 		t.Fatalf("testhelpers: failed to open database: %v", err)
 	}
 
-	if err := db.Ping(); err != nil {
+	if err := owner.Ping(); err != nil {
 		t.Fatalf("testhelpers: failed to ping database: %v", err)
 	}
 
-	db.SetMaxOpenConns(5)
-	db.SetMaxIdleConns(2)
-	db.SetConnMaxLifetime(30 * time.Second)
-	db.SetConnMaxIdleTime(10 * time.Second)
+	owner.SetMaxOpenConns(5)
+	owner.SetMaxIdleConns(2)
+	owner.SetConnMaxLifetime(30 * time.Second)
+	owner.SetConnMaxIdleTime(10 * time.Second)
 
 	releaseLock := acquireTestDatabaseLock(t, dbURL)
 
 	// Migrate once per package binary; cleanup truncation between tests ensures isolation.
-	if err := ensureMigrations(db); err != nil {
+	if err := ensureMigrations(owner); err != nil {
 		releaseLock()
-		if closeErr := db.Close(); closeErr != nil {
-			t.Errorf("testhelpers: failed to close database: %v", closeErr)
+		if closeErr := owner.Close(); closeErr != nil {
+			t.Errorf(closeDatabaseErrFormat, closeErr)
 		}
 		t.Fatalf("testhelpers: migration failed: %v", err)
+	}
+
+	db, err := openRuntimeDB(owner)
+	if err != nil {
+		releaseLock()
+		if closeErr := owner.Close(); closeErr != nil {
+			t.Errorf(closeDatabaseErrFormat, closeErr)
+		}
+		t.Fatalf("testhelpers: runtime pool failed: %v", err)
 	}
 
 	var cleanupOnce sync.Once
 	cleanup := func() {
 		cleanupOnce.Do(func() {
-			if err := TruncateAllTables(db); err != nil {
+			if err := TruncateAllTables(owner); err != nil {
 				t.Errorf("testhelpers: failed to truncate tables: %v", err)
 			}
 			releaseLock()
 			if err := db.Close(); err != nil {
-				t.Errorf("testhelpers: failed to close database: %v", err)
+				t.Errorf("testhelpers: failed to close runtime database: %v", err)
+			}
+			if err := owner.Close(); err != nil {
+				t.Errorf(closeDatabaseErrFormat, err)
 			}
 		})
 	}
 	t.Cleanup(cleanup)
 
 	return db, cleanup
+}
+
+// RuntimeDB returns a pool connected as the runtime login role, as the
+// self-host control plane connects, for a test that already holds
+// SetupTestDB's lock. It bootstraps the role's LOGIN through AdminDB. The
+// pool closes when the test ends.
+func RuntimeDB(t testing.TB) *sql.DB {
+	t.Helper()
+	db, err := openRuntimeDB(AdminDB(t))
+	if err != nil {
+		t.Fatalf("testdb: runtime pool failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("testdb: failed to close runtime database: %v", err)
+		}
+	})
+	return db
+}
+
+// openRuntimeDB bootstraps the runtime login on the owner pool and opens a
+// pool as that role, sized like the owner pool.
+func openRuntimeDB(owner *sql.DB) (*sql.DB, error) {
+	runtimeURL, err := RuntimeDatabaseURL()
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureRuntimeLogin(context.Background(), owner, runtimeURL); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("postgres", runtimeURL)
+	if err != nil {
+		return nil, errors.New("testdb: open runtime database")
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, errors.New("testdb: ping runtime database")
+	}
+	db.SetMaxOpenConns(5)
+	db.SetMaxIdleConns(2)
+	db.SetConnMaxLifetime(30 * time.Second)
+	db.SetConnMaxIdleTime(10 * time.Second)
+	return db, nil
 }
 
 // CreateUser inserts the smallest user row required by database-focused tests.
@@ -307,6 +369,7 @@ func truncateAllTablesOnce(db *sql.DB) error {
 		channel_keys,
 		pending_key_requests,
 		messages,
+		server_directory_listings,
 		server_invites,
 		channel_read_states,
 		user_preferences,
@@ -330,6 +393,16 @@ func truncateAllTablesOnce(db *sql.DB) error {
 		dm_voice_participants,
 		user_mfa_totp,
 		user_mfa_webauthn,
+		user_mfa_phone_factors,
+		phone_mfa_consent_events,
+		phone_mfa_deployment_state,
+		phone_mfa_dispatch_gate,
+		phone_mfa_dispatch_permits,
+		phone_mfa_provider_generations,
+		phone_mfa_destination_claims,
+		phone_mfa_operations,
+		phone_mfa_challenges,
+		mfa_recovery_phone_proofs,
 		media_files,
 		message_attachments,
 		dm_message_attachments,
@@ -341,9 +414,15 @@ func truncateAllTablesOnce(db *sql.DB) error {
 		stripe_webhook_events,
 		billing_erasure_outbox,
 		billing_credit_outbox,
+		billing_grace_settlements,
+		server_subscriptions,
+		server_billing_cancel_outbox,
 		user_presence_settings
 	CASCADE`)
 	if err != nil {
+		return err
+	}
+	if _, err := db.Exec(`INSERT INTO phone_mfa_dispatch_gate (singleton) VALUES (TRUE)`); err != nil {
 		return err
 	}
 	// Only this disposable-test reset replaces the rollout singleton. Production's
@@ -354,6 +433,62 @@ func truncateAllTablesOnce(db *sql.DB) error {
 	}
 	if _, err := db.Exec(`
 		INSERT INTO voice_command_sequence (id) VALUES (TRUE)
+	`); err != nil {
+		return err
+	}
+	// The message-ID reservation namespace is permanent in a real database.
+	// This is the isolated disposable-test reset, after its source tables have
+	// been truncated under replica mode; reset the otherwise one-way baseline
+	// so separate test cases cannot inherit a completed rollout.
+	if _, err := ExecReplica(db, `TRUNCATE message_id_reservations`); err != nil {
+		return err
+	}
+	// The prospective quota is one-way in production. Each isolated test case
+	// starts with an empty reservation namespace and the migration defaults.
+	if _, err := ExecReplica(db, `
+		UPDATE message_id_reservation_quota
+		SET issued = 0, max_issued = 78125
+	`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`UPDATE message_id_reservation_policy
+		SET max_per_account = 250000 WHERE singleton = TRUE`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`
+		INSERT INTO message_id_reservation_rollout (singleton, backfill_complete)
+		VALUES (TRUE, FALSE)
+		ON CONFLICT (singleton) DO UPDATE SET backfill_complete = FALSE
+	`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`
+		DO $$
+		BEGIN
+			IF NOT EXISTS (
+				SELECT 1 FROM pg_trigger
+				WHERE tgrelid = 'messages'::regclass
+					AND tgname = 'message_id_reservations_before_delete'
+					AND NOT tgisinternal
+			) THEN
+				CREATE TRIGGER message_id_reservations_before_delete
+				BEFORE DELETE ON messages
+				FOR EACH ROW EXECUTE FUNCTION reserve_message_id_on_delete();
+			END IF;
+			IF NOT EXISTS (
+				SELECT 1 FROM pg_trigger
+				WHERE tgrelid = 'dm_messages'::regclass
+					AND tgname = 'message_id_reservations_before_delete'
+					AND NOT tgisinternal
+			) THEN
+				CREATE TRIGGER message_id_reservations_before_delete
+				BEFORE DELETE ON dm_messages
+				FOR EACH ROW EXECUTE FUNCTION reserve_message_id_on_delete();
+			END IF;
+		END;
+		$$;
+		ALTER TABLE messages ENABLE ALWAYS TRIGGER message_id_reservations_before_delete;
+		ALTER TABLE dm_messages ENABLE ALWAYS TRIGGER message_id_reservations_before_delete;
 	`); err != nil {
 		return err
 	}

@@ -263,11 +263,45 @@ func TestRevokeTempAccess_HierarchyBlocked(t *testing.T) {
 	w := ts.DoRequest("DELETE", voiceEnforcePath(serverID, target.ID, pathTempAccess),
 		map[string]interface{}{"channel_id": channelID}, testhelpers.AuthHeaders(mover.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code, "temp-access revoke enforces hierarchy")
+	assert.JSONEq(t, hierarchyBody, w.Body.String())
+}
+
+// L14: Revoke Temporary Access follows Move's rank rule. Move reaches a
+// member at the actor's own position; "Move any rank" reaches a higher member
+// and the owner; a non-owner acting on themselves is refused.
+func TestRevokeTempAccess_RankRule(t *testing.T) {
+	revoke := func(t *testing.T, f rankFixture, targetID string) (int, string) {
+		t.Helper()
+		seedTempGrant(t, f.ts, f.serverID, f.chX, targetID)
+		return f.do(t, f.actor, http.MethodDelete, pathTempAccess, targetID, map[string]interface{}{"channel_id": f.chX})
+	}
+	const revokedBody = `{"revoked":true}`
+	t.Run("move reaches an equal member, not a higher one or the actor", func(t *testing.T) {
+		f := newRankFixture(t, "tar_rank", rbac.PermMoveMembers)
+		code, body := revoke(t, f, f.peer.ID)
+		require.Equal(t, http.StatusOK, code, body)
+		assert.JSONEq(t, revokedBody, body)
+		for _, target := range []testhelpers.TestUser{f.senior, f.actor} {
+			code, body = revoke(t, f, target.ID)
+			assert.Equal(t, http.StatusForbidden, code, body)
+			assert.JSONEq(t, hierarchyBody, body)
+			assert.True(t, tempOverrideExists(t, f.ts.DB, f.chX, target.ID), "a refused revoke leaves the grant")
+		}
+	})
+	t.Run("move any rank reaches a higher member and the owner", func(t *testing.T) {
+		f := newRankFixture(t, "tar_rank_any", rbac.PermMoveMembers|rbac.PermMoveMembersAnyRank)
+		for _, target := range []testhelpers.TestUser{f.senior, f.owner} {
+			code, body := revoke(t, f, target.ID)
+			require.Equal(t, http.StatusOK, code, body)
+			assert.JSONEq(t, revokedBody, body)
+			assert.False(t, tempOverrideExists(t, f.ts.DB, f.chX, target.ID))
+		}
+	})
 }
 
 // TestRevokeTempAccess_CrossServerIDOR: a moderator with MOVE_MEMBERS in server A
 // cannot revoke a temp grant on a voice channel in server B by passing server B's
-// channel_id on server A's path. authorizeVoiceMod only authorized the actor for
+// channel_id on server A's path. authorizeVoiceModWith only authorized the actor for
 // server A (:id), so the body channel_id MUST be scoped to that server. Expect 400
 // AND that server B's temp override is STILL PRESENT (not deleted) and NO
 // key_revocations row was inserted for server B's channel (CSK not rotated).

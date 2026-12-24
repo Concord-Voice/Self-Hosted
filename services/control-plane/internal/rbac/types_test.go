@@ -119,7 +119,8 @@ func TestPermissionNamesAllMapped(t *testing.T) {
 		PermViewTextChannels, PermViewVoiceChannels, PermSendMessages, PermReadMessageHistory, PermManageOwnMessages,
 		PermManageAllMessages, PermPinMessages, PermJoinVoice, PermSpeak, PermMuteMembers, PermDeafenMembers,
 		PermMoveMembers, PermScreenShare, PermAttachFiles, PermUseExternalEmoji,
-		PermMentionEveryone, PermMentionRoles, PermMentionUsers, PermManageDevResources, PermVideo, PermTimeoutMembers, PermAdministrator,
+		PermMentionEveryone, PermMentionRoles, PermMentionUsers, PermManageDevResources, PermVideo, PermTimeoutMembers,
+		PermManageSubscription, PermInitiateAfterburnerBoost, PermAdministrator,
 	}
 
 	for _, perm := range allPerms {
@@ -137,7 +138,8 @@ func TestPermissionNoBitOverlap(t *testing.T) {
 		PermViewTextChannels, PermViewVoiceChannels, PermSendMessages, PermReadMessageHistory, PermManageOwnMessages,
 		PermManageAllMessages, PermPinMessages, PermJoinVoice, PermSpeak, PermMuteMembers, PermDeafenMembers,
 		PermMoveMembers, PermScreenShare, PermAttachFiles, PermUseExternalEmoji,
-		PermMentionEveryone, PermMentionRoles, PermMentionUsers, PermManageDevResources, PermVideo, PermTimeoutMembers, PermAdministrator,
+		PermMentionEveryone, PermMentionRoles, PermMentionUsers, PermManageDevResources, PermVideo, PermTimeoutMembers,
+		PermManageSubscription, PermInitiateAfterburnerBoost, PermAdministrator,
 	}
 
 	for i := 0; i < len(allPerms); i++ {
@@ -146,4 +148,75 @@ func TestPermissionNoBitOverlap(t *testing.T) {
 				"Permissions %d and %d should not share bits", allPerms[i], allPerms[j])
 		}
 	}
+}
+
+// The catalog literals below are hand-derived from the bit table in types.go,
+// never computed from the sets under test, so a wrong constant cannot agree with
+// its own expectation (#452).
+func TestChannelOverridablePermissions_PinsCatalog(t *testing.T) {
+	assert.Equal(t, Permission(0xE5D7FFE08), ChannelOverridablePermissions, "C")
+	assert.Equal(t, Permission(0x30228001F7), ServerOnlyPermissions, "S")
+	assert.Zero(t, ChannelOverridablePermissions&ServerOnlyPermissions, "C and S are disjoint")
+
+	// Every named permission except bit 62 is in exactly one of C and S, so a new
+	// Perm* with no catalog decision fails here.
+	var named Permission
+	for p := range PermissionNames {
+		if p == PermAdministrator {
+			continue
+		}
+		inC := ChannelOverridablePermissions&p != 0
+		inS := ServerOnlyPermissions&p != 0
+		assert.True(t, inC != inS, "%s (%#x) must be in exactly one of C and S", PermissionNames[p], int64(p))
+		named |= p
+	}
+	assert.Equal(t, ConcretePermissions, ChannelOverridablePermissions|ServerOnlyPermissions, "C|S == concrete")
+	assert.Equal(t, ConcretePermissions, named, "the named permissions are exactly the concrete set")
+	assert.Zero(t, (ChannelOverridablePermissions|ServerOnlyPermissions)&PermAdministrator, "bit 62 is in neither")
+}
+
+func TestChannelTypeCatalogs_PinLiterals(t *testing.T) {
+	assert.Equal(t, Permission(0x4D40FC08), TextChannelOverridablePermissions, "C_text")
+	assert.Equal(t, Permission(0xE5D7FFA08), VoiceChannelOverridablePermissions, "C_voice")
+	assert.Equal(t, Permission(0xE5D7FFE08), ChannelOverridablePermissions, "C")
+	assert.Equal(t, ChannelOverridablePermissions, TextChannelOverridablePermissions|VoiceChannelOverridablePermissions)
+	assert.Equal(t, Permission(0xE103F0200),
+		VoiceChannelOverridablePermissions&^TextChannelOverridablePermissions, "voice-only bits 9, 16-21, 28, 33-35")
+	assert.Equal(t, Permission(0x400), TextChannelOverridablePermissions&^VoiceChannelOverridablePermissions, "text-only is exactly bit 10")
+
+	// Bit 30 is a catalog bit on both types and on the union.
+	assert.Equal(t, Permission(0xE5D7FFE08), ChannelOverridablePermissions)
+	assert.Equal(t, PermManageChannelPermissions, ChannelOverridablePermissions&PermManageChannelPermissions)
+	assert.Equal(t, PermManageChannelPermissions, TextChannelOverridablePermissions&PermManageChannelPermissions)
+	assert.Equal(t, PermManageChannelPermissions, VoiceChannelOverridablePermissions&PermManageChannelPermissions)
+
+	assert.Equal(t, Permission(1<<30), PermManageChannelPermissions)
+	assert.Equal(t, "manage_channel_permissions", PermissionNames[PermManageChannelPermissions])
+	assert.Equal(t, Permission(0x304200419B), DangerousPermissions)
+	assert.Equal(t, Permission(0x3E7FFFFFFF), ConcretePermissions)
+	assert.Equal(t, Permission(0x3E7FFFFFFF), OwnerPermissions)
+
+	assert.Equal(t, VoiceChannelOverridablePermissions, OverridablePermissionsForChannelType("voice"))
+	for _, ct := range []string{"text", "bulletin", "", "unknown"} {
+		assert.Equal(t, TextChannelOverridablePermissions, OverridablePermissionsForChannelType(ct), "type %q fails closed to C_text", ct)
+	}
+}
+
+func TestCanManageServerSubscriptionSetup(t *testing.T) {
+	assert.True(t, CanManageServerSubscriptionSetup(true, false, 0))
+	assert.True(t, CanManageServerSubscriptionSetup(true, true, 0))
+	assert.False(t, CanManageServerSubscriptionSetup(false, false, PermManageSubscription))
+	assert.False(t, CanManageServerSubscriptionSetup(false, false, PermAdministrator))
+	assert.False(t, CanManageServerSubscriptionSetup(false, true, 0))
+	assert.True(t, CanManageServerSubscriptionSetup(false, true, PermManageSubscription))
+	assert.True(t, CanManageServerSubscriptionSetup(false, true, PermAdministrator))
+}
+
+func TestCanInitiateAfterburner(t *testing.T) {
+	assert.False(t, CanInitiateAfterburner(true, false, PermAdministrator))
+	assert.False(t, CanInitiateAfterburner(false, false, PermInitiateAfterburnerBoost))
+	assert.True(t, CanInitiateAfterburner(true, true, 0))
+	assert.False(t, CanInitiateAfterburner(false, true, 0))
+	assert.True(t, CanInitiateAfterburner(false, true, PermInitiateAfterburnerBoost))
+	assert.True(t, CanInitiateAfterburner(false, true, PermAdministrator))
 }

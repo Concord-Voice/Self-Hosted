@@ -337,6 +337,7 @@ describe('RedisService', () => {
         userId: 'u-1',
         socketId: 'sock-1',
         e2eeEpoch: 3,
+        disconnectKind: 'explicit',
       });
 
       expect(mockMulti.sRem).toHaveBeenCalled();

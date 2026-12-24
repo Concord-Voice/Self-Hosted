@@ -13,6 +13,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
@@ -588,7 +589,7 @@ func TestPrivateJoinExactReplayRepairsDatabaseAfterPostClaimFailure(t *testing.T
 	`, conversationID, peerID, oldAt)
 	require.NoError(t, err)
 	seedPrivateVoiceGeneration(t, ts, peerID, callID, oldAt)
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		CREATE OR REPLACE FUNCTION test_fail_private_set_replay()
 		RETURNS trigger AS $fn$
 		BEGIN
@@ -607,7 +608,7 @@ func TestPrivateJoinExactReplayRepairsDatabaseAfterPostClaimFailure(t *testing.T
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(`
+		_, _ = testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_private_set_replay_trigger ON dm_voice_participants;
 			DROP FUNCTION IF EXISTS test_fail_private_set_replay();
 		`)
@@ -625,7 +626,7 @@ func TestPrivateJoinExactReplayRepairsDatabaseAfterPostClaimFailure(t *testing.T
 	require.Equal(t, fmt.Sprintf("%d", joinAt.UnixMicro()), ts.Redis.HGet(
 		context.Background(), peerLifecycleKey, "version",
 	).Val(), "the accepted Redis batch remains a fail-closed replay fence")
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		DROP TRIGGER test_fail_private_set_replay_trigger ON dm_voice_participants;
 		DROP FUNCTION test_fail_private_set_replay();
 	`)
@@ -688,7 +689,7 @@ func TestPrivateTerminalHealsFailedCrossScopeJoinWithoutRebindingSuccessor(t *te
 			seedPrivateVoiceGeneration(t, ts, oldPeerID, oldCallID, oldAt)
 			seedPrivateVoiceGeneration(t, ts, newPeerID, newCallID, oldAt)
 
-			_, err = ts.DB.Exec(`
+			_, err = dbtest.AdminDB(t).Exec(`
 				CREATE OR REPLACE FUNCTION test_fail_private_scope_successor()
 				RETURNS trigger AS $fn$
 				BEGIN
@@ -708,7 +709,7 @@ func TestPrivateTerminalHealsFailedCrossScopeJoinWithoutRebindingSuccessor(t *te
 			`)
 			require.NoError(t, err)
 			t.Cleanup(func() {
-				_, _ = ts.DB.Exec(`
+				_, _ = dbtest.AdminDB(t).Exec(`
 					DROP TRIGGER IF EXISTS test_fail_private_scope_successor_trigger
 						ON dm_voice_participants;
 					DROP FUNCTION IF EXISTS test_fail_private_scope_successor();
@@ -737,7 +738,7 @@ func TestPrivateTerminalHealsFailedCrossScopeJoinWithoutRebindingSuccessor(t *te
 				ctx, moverLifecycleKey, "version",
 			).Val())
 
-			_, err = ts.DB.Exec(`
+			_, err = testhelpers.AdminDB(t).Exec(`
 				DROP TRIGGER test_fail_private_scope_successor_trigger
 					ON dm_voice_participants;
 				DROP FUNCTION test_fail_private_scope_successor();

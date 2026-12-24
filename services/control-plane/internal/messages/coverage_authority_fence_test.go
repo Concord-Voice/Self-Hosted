@@ -36,7 +36,7 @@ func TestMessageAuthorityFencesFailClosedOnMissingRowsAndDatabaseErrors(t *testi
 		require.NoError(t, err)
 		defer func() { _ = tx.Rollback() }()
 		c, w := authorityFenceContext()
-		_, ok := h.lockMessageChannelTx(context.Background(), c, tx, messageChannelAuthorization{
+		_, _, ok := h.lockMessageChannelTx(context.Background(), c, tx, messageChannelAuthorization{
 			serverID: missing, channelID: missing, userID: missing, genericMsg: "send failed",
 		})
 		assert.False(t, ok)
@@ -50,7 +50,7 @@ func TestMessageAuthorityFencesFailClosedOnMissingRowsAndDatabaseErrors(t *testi
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		c, w := authorityFenceContext()
-		_, ok := h.lockMessageChannelTx(ctx, c, tx, messageChannelAuthorization{
+		_, _, ok := h.lockMessageChannelTx(ctx, c, tx, messageChannelAuthorization{
 			serverID: missing, channelID: missing, userID: missing, genericMsg: "send failed",
 		})
 		assert.False(t, ok)

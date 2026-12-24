@@ -264,13 +264,67 @@ func TestRekey_FetchPendingBatch_CloseFailureIsJoinedAndDropsTheBatch(t *testing
 	}
 	db := s.open(t)
 
-	batch, err := fetchPendingBatch(context.Background(), db, 2, zeroUUID, 10)
+	batch, err := fetchPendingBatch(context.Background(), db, 2, "", 10)
 
 	assert.Nil(t, batch)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errRekeyStubClose)
 	assert.ErrorContains(t, err, "close pending rows")
 	assert.ErrorContains(t, err, "scan pending row")
+}
+
+// The first page has no cursor predicate, so no uuid (the nil uuid included) is
+// skipped; later pages filter on the cursor.
+func TestRekey_FetchPendingBatch_CursorPredicateOnlyAfterFirstPage(t *testing.T) {
+	s := &rekeyStub{}
+	db := s.open(t)
+
+	_, err := fetchPendingBatch(context.Background(), db, 2, "", 10)
+	require.NoError(t, err)
+	assert.NotContains(t, s.lastQuery, "user_id >")
+	assert.Len(t, s.lastArgs, 2)
+
+	const cursor = "11111111-1111-1111-1111-111111111111"
+	_, err = fetchPendingBatch(context.Background(), db, 2, cursor, 10)
+	require.NoError(t, err)
+	assert.Contains(t, s.lastQuery, "user_id > $3::uuid")
+	require.Len(t, s.lastArgs, 3)
+	assert.Equal(t, cursor, s.lastArgs[2].Value)
+}
+
+func rekeyStubRing(t *testing.T) *Keyring {
+	t.Helper()
+	ring, err := ParseKeyring("0202020202020202020202020202020202020202020202020202020202020202", 2, "")
+	require.NoError(t, err)
+	return ring
+}
+
+// A failed final count must fail the run, wrapped so the operator can tell it
+// from a failure during the scan, and the count's transaction is rolled back.
+func TestRekey_ConvergenceCountFailureIsWrapped(t *testing.T) {
+	s := &rekeyStub{execErr: errRekeyStubExec} // the empty batch ends the scan; SET LOCAL then fails
+	db := s.open(t)
+
+	_, err := Rekey(context.Background(), db, rekeyStubRing(t), 10, false)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errRekeyStubExec)
+	assert.ErrorContains(t, err, "verify rekey convergence")
+	assert.ErrorContains(t, err, "set convergence lock timeout")
+	assert.True(t, s.rolledBack, "the convergence check's transaction must be rolled back")
+}
+
+// A dry run whose count fails returns the error rather than a zero count.
+func TestRekey_DryRunCountFailureReturnsError(t *testing.T) {
+	s := &rekeyStub{columns: []string{"count"}} // no rows: Scan fails with sql.ErrNoRows
+	db := s.open(t)
+
+	res, err := Rekey(context.Background(), db, rekeyStubRing(t), 10, true)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, sql.ErrNoRows)
+	assert.ErrorContains(t, err, "count pending rows")
+	assert.Zero(t, res.Scanned)
 }
 
 // The CAS pins material_version, against a real database: a confirmation that
@@ -313,6 +367,14 @@ func TestRekey_ResealRowTx_CASPinsMaterialVersionAgainstADatabase(t *testing.T) 
 	keyVersion, materialVersion := readRow()
 	assert.Equal(t, 1, keyVersion, "the lost CAS must leave the row alone")
 	assert.Equal(t, current, materialVersion)
+	pending, err := countPendingRows(context.Background(), db, 2)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, pending, 1, "the convergence check must expose the confirmed row still under key version 1")
+	// The shared test database may hold other packages' rows, so pin this row
+	// with the same predicate, scoped to it.
+	var mine int
+	require.NoError(t, db.QueryRow(countPendingSQL+` AND user_id = $2`, 2, id).Scan(&mine))
+	assert.Equal(t, 1, mine, "this confirmed row must be one of the pending rows")
 
 	fresh := pendingRow{userID: id.String(), enc: enc, version: 1, materialVersion: current}
 	n, err = resealRowTx(context.Background(), db, fresh, []byte("sealed-under-v2"), []byte("nonce-v2"), 2)

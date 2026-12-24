@@ -759,7 +759,7 @@ func TestCaptureDegradesWhenTheVoiceScopeReadFails(t *testing.T) {
 	a, b := seedFriendship(t, env)
 	ctx := context.Background()
 
-	tx, err := env.DB.BeginTx(ctx, nil)
+	tx, err := testhelpers.AdminDB(t).BeginTx(ctx, nil) // CREATE SCHEMA needs the database owner; the rollback discards it
 	require.NoError(t, err, "begin")
 	defer func() { _ = tx.Rollback() }()
 

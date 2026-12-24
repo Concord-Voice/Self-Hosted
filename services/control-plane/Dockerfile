@@ -1,12 +1,11 @@
-# Admin Portal build stage. This is the reviewed node:26-alpine multi-platform
-# index at sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94;
-# the named admin_ui context keeps the primary Go context narrow.
+# Admin Portal build stage. The base is the reviewed node:26-alpine multi-platform
+# index; the named admin_ui context keeps the primary Go context narrow.
 # The `node:26-alpine` tag component is load-bearing, not decorative: a bare
 # `FROM node@sha256:` gives Dependabot no variant to anchor on, so it resolves
 # the default tag (`node:latest`, currently Debian-based `node:26`). PR #2800
 # did exactly that -- swapping this stage to a 443 MB Debian image with nothing
 # in the diff to show it. Keep tag+digest together on every bump.
-FROM node:26-alpine@sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94 AS admin-ui-builder
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS admin-ui-builder
 
 WORKDIR /src
 COPY --from=admin_ui package.json package-lock.json ./
@@ -24,7 +23,7 @@ RUN npm run build && test -f dist/index.html
 # the shipped stdlib directly, without a GOTOOLCHAIN build-time download.
 # The `go` directive separately controls the module's compatibility defaults.
 # scripts/check-go-toolchain.py enforces alignment with Dockerfile.ops-agent.
-FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS builder
+FROM golang:1.27.5-alpine3.25@sha256:373193bcdbf03ded14f4fce730caddd5fd877bebf719d7829c50a75589e45c8d AS builder
 
 WORKDIR /app
 
@@ -50,15 +49,17 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       ./cmd/server ./cmd/migrate-media ./cmd/mfa-rekey
 
 # Final stage. Tracks the supported Alpine line -- 3.21 reaches EOL 2026-11-01.
-FROM alpine:3.24@sha256:3f4d6b32e26703c6082839234f43769d5046b3ac7c910033911d1e71d8cd630a
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 LABEL org.opencontainers.image.source="https://github.com/Concord-Voice/Self-Hosted"
 LABEL org.opencontainers.image.description="Concord Voice control-plane service"
-LABEL org.opencontainers.image.licenses="LicenseRef-CVSL-1.0"
+LABEL org.opencontainers.image.licenses="LicenseRef-CVSL-1.1"
 LABEL org.concord.redis-credential-modes="legacy,managed"
 
 # zlib: CVE-2026-4738 is fixed in 1.4-r0, which the pinned base predates.
-RUN apk --no-cache upgrade zlib \
+# busybox, ssl_client: CVE-2026-140044 is fixed in 1.37.0-r32. OpenSSL
+# (libcrypto3, libssl3): CVE-2026-107494 and CVE-2026-124709 are fixed in 3.5.10-r0.
+RUN apk --no-cache upgrade zlib busybox ssl_client libcrypto3 libssl3 \
     && apk --no-cache add ca-certificates \
     && addgroup -S -g 10006 appuser && adduser -S -u 10006 -G appuser appuser
 

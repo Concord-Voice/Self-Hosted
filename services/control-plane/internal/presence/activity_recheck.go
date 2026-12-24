@@ -76,7 +76,7 @@ func CurrentServerVoiceScope(
 		SELECT vp.channel_id, vp.lifecycle_event_at
 		FROM voice_participants vp
 		JOIN channels c ON c.id = vp.channel_id
-		WHERE vp.user_id = $1 AND c.type = 'voice'
+		WHERE vp.user_id = $1 AND c.type = 'voice' AND vp.disconnected_at IS NULL
 		ORDER BY vp.channel_id
 		LIMIT 2
 	`, senderID)
@@ -137,8 +137,7 @@ func CaptureServerVoiceCandidates(
 	ctx context.Context,
 	db DBTX,
 	senderPresence SenderPresenceResolver,
-	senderID uuid.UUID,
-	serverID uuid.UUID,
+	senderID, serverID uuid.UUID,
 ) (map[uuid.UUID]bool, error) {
 	return captureServerVoiceCandidates(ctx, db, senderPresence, senderID, serverID, nil, false)
 }
@@ -161,8 +160,7 @@ func CaptureServerVoiceCandidatesWithMembers(
 	ctx context.Context,
 	db DBTX,
 	senderPresence SenderPresenceResolver,
-	senderID uuid.UUID,
-	serverID uuid.UUID,
+	senderID, serverID uuid.UUID,
 	loader *ServerMemberLoader,
 ) (map[uuid.UUID]bool, error) {
 	return captureServerVoiceCandidates(
@@ -176,8 +174,7 @@ func CaptureServerVoiceCandidatesWithMembersStrict(
 	ctx context.Context,
 	db DBTX,
 	senderPresence SenderPresenceResolver,
-	senderID uuid.UUID,
-	serverID uuid.UUID,
+	senderID, serverID uuid.UUID,
 	loader *ServerMemberLoader,
 ) (map[uuid.UUID]bool, error) {
 	return captureServerVoiceCandidates(
@@ -207,8 +204,7 @@ func CaptureServerVoiceCandidatesStrict(
 	ctx context.Context,
 	db DBTX,
 	senderPresence SenderPresenceResolver,
-	senderID uuid.UUID,
-	serverID uuid.UUID,
+	senderID, serverID uuid.UUID,
 ) (map[uuid.UUID]bool, error) {
 	return captureServerVoiceCandidates(ctx, db, senderPresence, senderID, serverID, nil, true)
 }
@@ -217,8 +213,7 @@ func captureServerVoiceCandidates(
 	ctx context.Context,
 	db DBTX,
 	senderPresence SenderPresenceResolver,
-	senderID uuid.UUID,
-	serverID uuid.UUID,
+	senderID, serverID uuid.UUID,
 	loader *ServerMemberLoader,
 	strictPresence bool,
 ) (map[uuid.UUID]bool, error) {

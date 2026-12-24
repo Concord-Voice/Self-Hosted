@@ -4,11 +4,12 @@
 # Merge gate enforcing the per-comment DISPOSITION LEDGER on a PR's review
 # surface. Consumed by /enhanced-pr-review Phase 4 and /dev-lifecycle Step 9.1.
 #
-# The ledger checks qualifying inline threads and bot reconciliation.
-# The review workflow separately verifies linked written decisions for actionable maintainer feedback.
+# The ledger checks qualifying inline threads and the bot reconciliation post.
+# Actionable human findings outside inline threads require a linked written decision
+# in the review workflow. This script does not judge prose or verify those decisions.
 #
 #   Assertion 1 — thread coverage: every review thread that is unresolved OR
-#     contains a reviewer comment (a bot or a rostered account) carries a
+#     reviewer-authored (a Bot, or a login in the roster `.bots[]`) carries a
 #     `<!-- cv-disposition: ... -->` marker written by a non-reviewer author.
 #
 #     Calibrated on the resolver-agnostic signal deliberately. The obvious
@@ -21,9 +22,14 @@
 #     threads that received no reply at all. Keying on whether a human
 #     disposition exists clears the housekeeping and catches the silence.
 #
-#   Assertion 2 — deferral integrity: every `deferred` disposition names an
-#     issue that actually exists. A follow-up issue that was promised but never
-#     filed is an accepted finding wearing a deferral's clothes.
+#   Assertion 2 — no deferrals: the final dispositions are `accepted` (fixed
+#     here), `rejected` (with a reason) and `companion` (fixed now in a
+#     companion PR). A `companion` disposition must name a pull request that is
+#     MERGED; a promised PR that does not exist is an accepted finding with no
+#     fix, and an open one can still change or never land. While review is in
+#     progress, CV_COMPANION_OPEN_OK=1 also accepts an OPEN companion (Phase
+#     3.5.3); the pre-merge, approval and merge runs leave it unset. `deferred`
+#     always blocks.
 #
 #   Assertion 3 — reconciliation post: exactly one `<!-- cv-review-reconciliation -->`
 #     comment exists, authored by a repo member (not a bot — Assertion 1 fences
@@ -42,8 +48,9 @@
 #     gate prints "all threads resolved" over a review surface it never read.
 #
 # WHAT THIS PROVES, AND WHAT IT DOES NOT.
-#   Proves: a decision is recorded for each qualifying inline thread; that deferrals name issues that exist and are issues rather
-#   than PRs; and that a repo member — not a drive-by account — recorded them.
+#   Proves: a decision is recorded on each qualifying inline thread; that no
+#   thread is deferred; that companion dispositions name a merged pull request
+#   (or an open one, while review is in progress); and that a repo member — not a drive-by account — recorded them.
 #   It does NOT parse the reconciliation post's Decisions table or cross-check
 #   its Thread handles; the table is house format, the coverage clause is teeth.
 #   Does NOT prove a human made the decision. `gh` authenticates as the repo
@@ -62,6 +69,9 @@
 #   CV_REVIEW_FIXTURE   path to a JSON file matching the GraphQL response shape,
 #                       used instead of calling the API.
 #   CV_SKIP_EXISTENCE_CHECKS 1 = skip the `gh issue view` existence probe (offline).
+#   CV_COMPANION_OPEN_OK 1 = accept an OPEN companion PR while review is in
+#                       progress. Never set it for the pre-merge, approval or
+#                       merge run: there a companion must already be merged.
 #
 # Reviewer naming is encoded ONLY in the repo roster `.bots[]` (read from the
 # merge base). Registering a reviewer, or disambiguating two personas that share
@@ -70,12 +80,67 @@
 set -euo pipefail
 
 PR="${1:-}"
-if [ "$#" -ne 1 ] || [ -z "$PR" ]; then
+if [[ -z "$PR" ]]; then
     echo "usage: $0 <pr-number>" >&2
     exit 2
 fi
 
-VALID_DISPOSITIONS="accepted rejected deferred undecided"
+# Optional read-only operations used by the trusted review collector. Suppress raw
+# diagnostics in these modes; only validated links or a head-bound formal-state receipt leave the collector.
+MODE=${2:-}
+if [[ -n "$MODE" ]]; then
+    requested=${3:-}
+    EXPECTED_HEAD=${4:-}
+    [[ $# == 4 && "$PR" =~ ^[1-9][0-9]*$ && "$requested" =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$ && "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]] || exit 2
+    case "$MODE" in
+        --maintainer-sources|--formal-state) ;;
+        *) exit 2 ;;
+    esac
+    exec 2>/dev/null
+    export GH_HOST=github.com GH_REPO="github.com/$requested"
+    # GitHub repository identity is case-insensitive. Retain its canonical
+    # spelling for every query, source URL and formal-state receipt.
+    TARGET=$(gh repo view --json nameWithOwner |
+        jq -er --arg requested "$requested" '.nameWithOwner |
+          select(type == "string" and ascii_downcase == ($requested | ascii_downcase))') || exit 2
+    export GH_REPO="github.com/$TARGET"
+    # These operations always obtain live state. Fixture tests supply an offline gh.
+    unset CV_REVIEW_FIXTURE CV_SKIP_EXISTENCE_CHECKS CV_COMPANION_OPEN_OK
+elif [[ $# != 1 ]]; then
+    exit 2
+fi
+
+if [[ "$MODE" == --formal-state ]]; then
+    # GitHub supplies the latest opinionated review per writer, including when
+    # branch protection leaves the aggregate reviewDecision null.
+    FORMAL_QUERY='query($owner:String!,$repo:String!,$pr:Int!,$endCursor:String){
+      repository(owner:$owner,name:$repo){pullRequest(number:$pr){
+        headRefOid reviewDecision latestOpinionatedReviews(writersOnly:true,first:100,after:$endCursor){
+          pageInfo{hasNextPage endCursor} nodes{state}
+        }
+      }}
+    }'
+    if ! verdict=$(gh api graphql --hostname github.com --paginate --slurp \
+        -f owner="${TARGET%/*}" -f repo="${TARGET#*/}" -F pr="$PR" -f query="$FORMAL_QUERY" |
+        jq -er --arg head "$EXPECTED_HEAD" '
+          def valid: .data.repository.pullRequest as $p | (.errors == null)
+            and ($p.headRefOid == $head) and ($p | has("reviewDecision"))
+            and ($p.reviewDecision | IN(null,"APPROVED","REVIEW_REQUIRED","CHANGES_REQUESTED"))
+            and ($p.latestOpinionatedReviews.nodes | type == "array" and all(.[]; .state | IN("APPROVED","DISMISSED","CHANGES_REQUESTED")))
+            and ($p.latestOpinionatedReviews.pageInfo.hasNextPage | type == "boolean");
+          if type != "array" or length == 0 or (all(.[]; valid) | not)
+             or last.data.repository.pullRequest.latestOpinionatedReviews.pageInfo.hasNextPage != false
+          then error("incomplete") else
+            any(.[]; .data.repository.pullRequest | .reviewDecision == "CHANGES_REQUESTED"
+                or any(.latestOpinionatedReviews.nodes[]; .state == "CHANGES_REQUESTED"))
+            | if . then "blocked" else "clear" end end'); then exit 2; fi
+    [[ "$verdict" == clear ]] || exit 1
+    jq -cn --arg repository "$TARGET" --arg pr "$PR" --arg head "$EXPECTED_HEAD" \
+        '{state:"clear",repository:$repository,pr:$pr,head:$head}' || exit 2
+    exit 0
+fi
+
+VALID_DISPOSITIONS="accepted rejected companion undecided"
 # Set on the live path; may stay empty under CV_REVIEW_FIXTURE. Every use is
 # conditional, so an unset repo degrades to "no -R" rather than tripping set -u.
 OWNER=""
@@ -87,7 +152,7 @@ fail=0
 # (top-level master/summary comments). They are distinct GitHub objects; a gate
 # that reads only the first is structurally blind to the second.
 RAW=""
-if [ -n "${CV_REVIEW_FIXTURE:-}" ]; then
+if [[ -n "${CV_REVIEW_FIXTURE:-}" ]]; then
     # Error-checked: an unreadable fixture exited 1 under `set -e`, which the
     # caller reads as "blocking violations found" rather than "could not run".
     if ! RAW=$(cat "$CV_REVIEW_FIXTURE" 2>&1); then
@@ -99,7 +164,9 @@ else
     # with gh's own code (1), which the caller reads as "blocking violations
     # found" when the truth is "the check could not run". Fail-closed means exit
     # 2 — UNKNOWN — not a 1 that sends the developer hunting a list that is empty.
-    if ! OWNER_REPO=$(gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>&1); then
+    if [[ "$MODE" == --maintainer-sources ]]; then
+        OWNER_REPO=$TARGET
+    elif ! OWNER_REPO=$(gh repo view --json nameWithOwner --jq '.nameWithOwner' 2>&1); then
         echo "STOP: could not resolve the repository: ${OWNER_REPO}" >&2
         echo "      Cannot determine the review surface. Treat as UNKNOWN, not clean." >&2
         exit 2
@@ -140,9 +207,10 @@ query($owner:String!,$repo:String!,$pr:Int!,$endCursor:String){
 query($owner:String!,$repo:String!,$pr:Int!,$endCursor:String){
   repository(owner:$owner,name:$repo){
     pullRequest(number:$pr){
+      headRefOid
       comments(first:100, after:$endCursor){
         pageInfo{hasNextPage endCursor}
-        nodes{author{__typename login} authorAssociation body}
+        nodes{author{__typename login} authorAssociation body fullDatabaseId updatedAt}
       }
     }
   }
@@ -151,9 +219,10 @@ query($owner:String!,$repo:String!,$pr:Int!,$endCursor:String){
 query($owner:String!,$repo:String!,$pr:Int!,$endCursor:String){
   repository(owner:$owner,name:$repo){
     pullRequest(number:$pr){
+      headRefOid
       reviews(first:100, after:$endCursor){
         pageInfo{hasNextPage endCursor}
-        nodes{author{__typename login} body}
+        nodes{author{__typename login} authorAssociation body fullDatabaseId updatedAt state}
       }
     }
   }
@@ -199,6 +268,17 @@ query($owner:String!,$repo:String!,$pr:Int!,$endCursor:String){
         fi
     done
 
+    if [[ "$MODE" == --maintainer-sources ]]; then
+        for connection in comments reviews; do
+            pages=$COMMENT_PAGES
+            [[ "$connection" != reviews ]] || pages=$REVIEW_PAGES
+            jq -e --arg head "$EXPECTED_HEAD" --arg key "$connection" '
+              type == "array" and length > 0 and all(.[];
+                (.errors == null) and (.data.repository.pullRequest as $p | $p.headRefOid == $head
+                and ($p[$key].nodes | type == "array") and ($p[$key].pageInfo.hasNextPage | type == "boolean")))
+              and last.data.repository.pullRequest[$key].pageInfo.hasNextPage == false' <<< "$pages" >/dev/null || exit 2
+        done
+    fi
     # Reassemble the exact shape the assertions (and every fixture) expect. The
     # Each pageInfo flag is the LAST page's own flag. gh stops without an error
     # when a page says hasNextPage:true but gives no usable cursor, so the
@@ -291,11 +371,11 @@ TRUNCATED=$(echo "$RAW" | jq -r '
     (.data.repository.pullRequest.reviewThreads.nodes[]?.comments.pageInfo.hasNextPage // false
         | if . then "thread-comments" else empty end)
   ] | unique | join(", ")' 2>/dev/null || echo "JQERR")
-if [ "$TRUNCATED" = "JQERR" ]; then
+if [[ "$TRUNCATED" = "JQERR" ]]; then
     echo "STOP: could not evaluate pagination state for #${PR}." >&2
     exit 2
 fi
-if [ -n "$TRUNCATED" ]; then
+if [[ -n "$TRUNCATED" ]]; then
     echo "STOP: review surface is truncated (more pages on: ${TRUNCATED})." >&2
     echo "      Part of the review was never read. UNKNOWN, not clean." >&2
     exit 2
@@ -312,11 +392,11 @@ fi
 # branch the gate is judging: a one-line `.bots[]` diff could declare an alias
 # that satisfies coverage for every reviewer, and the PR would clear its own
 # review. The roster that governs a review must come from the branch being
-# merged INTO. `CV_REPO_CONFIG` overrides for tests only.
+# merged INTO. The fleet collector supplies its verified snapshot in CV_REPO_CONFIG.
 ROSTER_JSON='[]'
 ROSTER_SOURCE='(none — login-only matching)'
-if [ -n "${CV_REPO_CONFIG:-}" ]; then
-    if [ -f "$CV_REPO_CONFIG" ]; then
+if [[ -n "${CV_REPO_CONFIG:-}" ]]; then
+    if [[ -f "$CV_REPO_CONFIG" ]]; then
         ROSTER_RAW=$(cat "$CV_REPO_CONFIG" 2>&1) || ROSTER_RAW=''
         ROSTER_SOURCE="$CV_REPO_CONFIG (override)"
     else
@@ -329,9 +409,17 @@ elif git rev-parse --git-dir >/dev/null 2>&1; then
     # silently reads the wrong one, and on a default branch with no roster the
     # output is indistinguishable from a legitimately roster-less repo.
     # /dev-lifecycle knows this from `gh pr view --json baseRefName`.
-    BASE_REF="${CV_BASE_REF:-${GITHUB_BASE_REF:-}}"
-    [ -n "$BASE_REF" ] && BASE_REF="refs/remotes/origin/${BASE_REF#origin/}"   # full refname: a local branch or tag named origin/<x> cannot shadow it
-    if [ -z "$BASE_REF" ]; then
+    if [[ "$MODE" == --maintainer-sources ]]; then
+        export GIT_NO_REPLACE_OBJECTS=1
+        BASE_REF=$(gh pr view "$PR" --repo "$GH_REPO" --json baseRefOid,headRefOid |
+            jq -er --arg head "$EXPECTED_HEAD" 'select(.headRefOid == $head) | .baseRefOid
+               | select(type == "string" and test("\\A[0-9a-f]{40}\\z"))') || exit 2
+        parent_entry=$(git ls-tree --full-tree "$BASE_REF" -- .claude) || exit 2
+        [[ -z "$parent_entry" || "$parent_entry" == "040000 tree "* ]] || exit 2
+    elif [[ -n "${CV_BASE_REF:-${GITHUB_BASE_REF:-}}" ]]; then
+        BASE_REF="${CV_BASE_REF:-${GITHUB_BASE_REF:-}}"
+        BASE_REF="refs/remotes/origin/${BASE_REF#origin/}"
+    else
         BASE_REF=$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null) \
             || BASE_REF="refs/remotes/origin/${CV_DEFAULT_BRANCH:-main}"
     fi
@@ -352,13 +440,16 @@ elif git rev-parse --git-dir >/dev/null 2>&1; then
             echo "STOP: cannot read the reviewer roster at ${ROSTER_SOURCE}." >&2
             exit 2
         fi
+        if [[ "$MODE" == --maintainer-sources ]]; then
+            ROSTER_RAW=$(jq -ces 'select(length == 1) | .[0] | objects' <<<"$ROSTER_RAW") || exit 2
+        fi
     fi
 else
     echo "STOP: a Git checkout is required to verify the base reviewer roster." >&2
     exit 2
 fi
 
-if [ -n "$ROSTER_RAW" ]; then
+if [[ -n "$ROSTER_RAW" ]]; then
     # A malformed roster is a config error, not a reason to quietly fall back to
     # login-only: silent degradation blocks correctly-written posts while telling
     # the operator the accepted spelling is the raw login, with no hint why.
@@ -367,7 +458,7 @@ if [ -n "$ROSTER_RAW" ]; then
         echo "      Reviewer coverage cannot be evaluated. UNKNOWN, not clean." >&2
         exit 2
     fi
-    [ -z "$ROSTER_JSON" ] && ROSTER_JSON='[]'
+    [[ -z "$ROSTER_JSON" ]] && ROSTER_JSON='[]'
 
     # Validate before trusting. An unvalidated `.name` is a universal key: a
     # single-space name matches any prose body, and a newline inside one splits
@@ -406,7 +497,7 @@ if [ -n "$ROSTER_RAW" ]; then
         echo "      Reviewer coverage cannot be evaluated. UNKNOWN, not clean." >&2
         exit 2
     fi
-    if [ -n "$ROSTER_BAD" ]; then
+    if [[ -n "$ROSTER_BAD" ]]; then
         echo "STOP: reviewer roster at ${ROSTER_SOURCE} has unusable entries:" >&2
         printf '%s\n' "$ROSTER_BAD" | sed 's/^/      /' >&2
         echo "      An over-broad alias satisfies coverage for reviewers it does not name;" >&2
@@ -438,9 +529,14 @@ if [ -n "$ROSTER_RAW" ]; then
     fi
 fi
 
+if [[ "$ROSTER_JSON" == "[]" ]]; then
+    printf 'WARNING: no reviewer roster at %s. Only GitHub Bot accounts can be identified automatically.\n' "$ROSTER_SOURCE" >&2
+fi
+
 # --- Assertion 1 — thread coverage -------------------------------------------
 # Unresolved threads and threads containing a reviewer comment require a disposition.
-# A resolved human-only thread is already decided.
+# A human-only thread can also be settled by its opener or by a verified repository writer.
+# Other resolvers need an authorized disposition.
 # A rostered machine USER account is a reviewer too (see `rostered` below), so its
 # resolved threads stay in scope and its own comments never count as a disposition.
 # Shared by Assertions 1 and 3 so the two cannot drift. A null login (a deleted
@@ -463,10 +559,91 @@ JQ_ROSTERED='
             loginmatches($e; $l)
             or ((matchstr($e) != "") and ($l | contains(matchstr($e) | ascii_downcase)))))
          | length) > 0);'
-THREAD_ROWS=$(echo "$RAW" | jq -r --argjson roster "$ROSTER_JSON" "$JQ_ROSTERED"'
+# An organization member can have read-only or triage access to this repository.
+# Look up only members recording a decision, once per login. OWNER is GitHub's
+# repository-owner association. Keep the existing exclusion of outside collaborators.
+# In a fixture, permissions are supplied alongside the simulated API response.
+if ! candidates=$(printf '%s' "$RAW" | jq -r --arg mode "$MODE" --argjson roster "$ROSTER_JSON" "$JQ_ROSTERED"'
+    .data.repository.pullRequest
+    | . as $pr
+    | ([.comments.nodes[]?, .reviewThreads.nodes[]?.comments.nodes[]?]
+    | map(select(.author.__typename == "User" and .authorAssociation == "MEMBER")
+          | select(rostered(.author.login) | not)
+          | select(.body | test("<!--\\s*cv-(disposition:|review-reconciliation\\s*-->)"))
+          | .author.login))
+    + [$pr.reviewThreads.nodes[]? | select(.isResolved and .comments.nodes[0].author.__typename == "User")
+       | select(rostered(.comments.nodes[0].author.login) | not)
+       | select(.resolvedBy.login != .comments.nodes[0].author.login)
+       | .resolvedBy.login | select(type == "string" and length > 0)
+       | select(endswith("[bot]") or rostered(.) | not)]
+    + (if $mode == "--maintainer-sources" then
+          [$pr.comments.nodes[], $pr.reviews.nodes[] | select(.author.__typename == "User" and .authorAssociation != "OWNER")
+            | select(.body | type == "string" and test("[^[:space:]]"))
+            | select(rostered(.author.login) | not) | .author.login]
+       else [] end)
+    | unique[]'); then
+    echo "STOP: could not identify review decision authors." >&2
+    exit 2
+fi
+writers='[]'
+while IFS= read -r login; do
+    [[ -n "$login" ]] || continue
+    if [[ ! "$login" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]; then
+        echo "STOP: invalid review author login." >&2
+        exit 2
+    fi
+    if [[ -n "${CV_REVIEW_FIXTURE:-}" ]]; then
+        permission=$(printf '%s' "$RAW" | jq -r --arg login "$login" '.fixturePermissions[$login] // "none"') || exit 2
+    else
+        # Read the HTTP status independently of the service's error body.
+        # A 404 grants this author no authority. Other failures leave the
+        # lookup incomplete and cannot establish a decision.
+        endpoint="repos/${OWNER}/${REPO}/collaborators/${login}/permission"
+        if response=$(gh api --include "$endpoint" --jq '.permission' 2>/dev/null); then
+            permission=${response##*$'\n'}
+        elif [[ "${response%%$'\n'*}" =~ ^HTTP/[0-9.]+[[:space:]]404([[:space:]]|$) ]]; then
+            permission=none
+        else
+            echo "STOP: could not verify repository permission for ${login}." >&2
+            exit 2
+        fi
+    fi
+    case "$permission" in
+        admin|maintain|write) writers=$(jq -cn --argjson list "$writers" --arg login "$login" '$list + [$login]') || exit 2 ;;
+        read|triage|none) ;;
+        *) echo "STOP: unrecognized repository permission for ${login}." >&2; exit 2 ;;
+    esac
+done <<< "$candidates"
+JQ_DECIDER='def decision_author:
+    .author.__typename == "User" and
+    (.authorAssociation == "OWNER" or
+      (.authorAssociation == "MEMBER" and (.author.login as $login | $writers | index($login) != null)));'
+if [[ "$MODE" == --maintainer-sources ]]; then
+    # The parent gets canonical links and update timestamps, never authored text.
+    # Stage the entire list before emitting it so malformed metadata cannot yield a partial receipt.
+    if ! sources=$(jq -ce --arg target "$TARGET" --arg pr "$PR" --argjson writers "$writers" \
+        --argjson roster "$ROSTER_JSON" "$JQ_ROSTERED"'
+        def source($anchor):
+          select(.author.__typename == "User" and (rostered(.author.login) | not))
+          | select(.authorAssociation == "OWNER" or (.author.login as $login | $writers | index($login) != null))
+          | if (.body | type) != "string" then error("missing body") else . end
+          | select(.body | test("[^[:space:]]"))
+          | (.fullDatabaseId | tostring) as $id
+          | if ($id | test("\\A[1-9][0-9]*\\z")) and (.updatedAt | type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z\\z"))
+            then {url:("https://github.com/"+$target+"/pull/"+$pr+"#"+$anchor+$id), updatedAt}
+            else error("invalid source identity") end;
+        .data.repository.pullRequest
+        | [.comments.nodes[] | source("issuecomment-")] + [.reviews.nodes[] | select(.state != "PENDING") | source("pullrequestreview-")]' <<< "$RAW"); then exit 2; fi
+    printf '%s\n' "$sources"
+    exit 0
+fi
+THREAD_ROWS=$(echo "$RAW" | jq -r --argjson roster "$ROSTER_JSON" --argjson writers "$writers" "$JQ_ROSTERED$JQ_DECIDER"'
   def reviewer: .author.__typename == "Bot" or rostered(.author.login);
   .data.repository.pullRequest.reviewThreads.nodes[]
-  | select(.isResolved == false or any(.comments.nodes[]; reviewer))
+  | select(.isResolved == false or any(.comments.nodes[]; reviewer)
+           or ((.resolvedBy.login // "") as $resolver
+               | ($resolver != "" and ($resolver == .comments.nodes[0].author.login
+                  or ($writers | index($resolver) != null))) | not))
   | . as $t
   # The marker must come from a NON-bot author. A bot echoing a marker back into
   # the thread (quoting a reply, or an autofix agent mimicking the format) must
@@ -474,16 +651,8 @@ THREAD_ROWS=$(echo "$RAW" | jq -r --argjson roster "$ROSTER_JSON" "$JQ_ROSTERED"
   # corrected disposition supersedes an earlier one in the same thread.
   | ([$t.comments.nodes[]
       | select(reviewer | not)
-      # Identity class alone is not authorization. Without this, ANY GitHub
-      # account that can comment could clear every finding on a PR. COLLABORATOR
-      # is deliberately NOT accepted: GitHub returns it for read and triage
-      # access, so it would admit someone who cannot push. Repos that genuinely
-      # want an outside collaborator deciding findings should add them to a team
-      # (making them MEMBER) rather than widening this set. Harmless
-      # today (the gate runs from a developer session on a private repo), but
-      # the name "merge gate" invites wiring it into a workflow, and this repo
-      # goes AGPL in 2030 — cheap now, load-bearing later.
-      | select((.authorAssociation // "NONE") | IN("OWNER","MEMBER"))
+      # Use the same verified authority as the reconciliation post.
+      | select(decision_author)
       | .body
       | capture("<!--\\s*cv-disposition:\\s*(?<d>[a-z]+)(?<rest>[^>]*?)-->"; "g")
      ] | last) as $m
@@ -517,102 +686,106 @@ if [[ "$THREAD_ROWS" = "JQERR" ]] || printf '%s' "$THREAD_ROWS" | grep '^jq: err
     exit 2
 fi
 
-if [ -n "$THREAD_ROWS" ]; then
+if [[ -n "$THREAD_ROWS" ]]; then
     while IFS=$'\t' read -r disp evidence path line bot resolved_by; do
-        [ -z "${disp:-}" ] && continue
+        [[ -z "${disp:-}" ]] && continue
         # Decode the jq sentinel. `-` means "this field was empty"; the sentinel
         # exists only to stop an empty @tsv field collapsing against its tab in
         # `read`. Decoding it here is what makes the `-z "$evidence"` guard below
         # reachable — without this line the guard is dead code and a disposition
         # with no evidence exits 0.
-        [ "$evidence" = "-" ] && evidence=""
+        [[ "$evidence" = "-" ]] && evidence=""
         loc="${path}:${line}"
         case "$disp" in
             MISSING)
                 echo "BLOCKING: no human disposition — ${loc} (${bot}, resolved by ${resolved_by})" >&2
                 fail=1
                 ;;
-            accepted|rejected|deferred|undecided)
-                if [ -z "$evidence" ]; then
+            deferred)
+                echo "BLOCKING: 'deferred' is not a disposition — fix it here (accepted), reject it with a reason (rejected), or fix it now in a companion PR (companion evidence: #<PR>) — ${loc} (${bot})"
+                fail=1
+                ;;
+            accepted|rejected|companion|undecided)
+                if [[ -z "$evidence" ]]; then
                     echo "BLOCKING: disposition '${disp}' has no evidence: field — ${loc} (${bot})"
                     fail=1
                     continue
                 fi
-                if [ "$disp" = "undecided" ]; then
+                if [[ "$disp" = "undecided" ]]; then
                     # Blocks, like MISSING — but for the opposite reason. MISSING is
                     # "nobody decided and nobody noticed"; undecided is "we know this
                     # is open and here is what it waits on". Distinguishing them is
                     # what stops an open question being mis-filed as rejected or
-                    # deferred just to clear the gate.
+                    # accepted just to clear the gate.
                     echo "BLOCKING (open): awaiting ${evidence} — ${loc} (${bot})"
                     fail=1
                     continue
                 fi
-                # Assertion 2 — a deferral is only a deferral if the issue exists.
-                if [ "$disp" = "deferred" ]; then
-                    issue="${evidence#\#}"
-                    case "$issue" in
+                # Assertion 2 — a companion fix is only a fix if the PR exists.
+                if [[ "$disp" = "companion" ]]; then
+                    pr_ref="${evidence#\#}"
+                    case "$pr_ref" in
                         ''|*[!0-9]*)
-                            echo "BLOCKING: deferred disposition needs 'evidence: #NNN', got '${evidence}' — ${loc}"
+                            echo "BLOCKING: companion disposition needs 'evidence: #NNN' (a pull request), got '${evidence}' — ${loc}"
                             fail=1
                             ;;
                         *)
-                            if [ "${CV_SKIP_EXISTENCE_CHECKS:-0}" != "1" ]; then
+                            # The PR under review is not a companion to itself: its own
+                            # OPEN state would clear the finding with no separate fix.
+                            # Both are digit strings: compare them with leading zeros stripped,
+                            # so no value reads as octal.
+                            ref_n=${pr_ref#"${pr_ref%%[!0]*}"}
+                            pr_n=${PR#"${PR%%[!0]*}"}
+                            if [[ "$PR" =~ ^[0-9]+$ && "${ref_n:-0}" == "${pr_n:-0}" ]]; then
+                                echo "BLOCKING: companion evidence names this PR (#${pr_ref}); a companion is a separate pull request — ${loc}"
+                                fail=1
+                            elif [[ "${CV_SKIP_EXISTENCE_CHECKS:-0}" != "1" ]]; then
                                 # -R pins the repo: without it `gh` resolves against
-                                # cwd, which in a fork is the PARENT, so a deferral
-                                # could name an upstream issue and pass. `--json
-                                # number,url` then confirms it is an ISSUE, not a PR
-                                # — `gh issue view` succeeds on a PR number, so
-                                # `deferred evidence: #<some PR>` used to satisfy
-                                # "the issue exists".
-                                # Capture output and status SEPARATELY. The earlier
-                                # `|| ISSUE_URL=""` blanked the message on every failure,
-                                # so "not found" and "the token expired" were the same
-                                # value — and the script then asserted the issue did not
-                                # exist, a fact it had not established, sending the
-                                # developer to file an issue that was already there.
-                                # `|| ISSUE_RC=$?` rather than a bare assignment: under
-                                # `set -e` an assignment from a failing command
-                                # substitution aborts the script before the next line
-                                # runs, so a separate `ISSUE_RC=$?` never executes and
-                                # every transport failure exited 1 instead of 2.
-                                ISSUE_RC=0
-                                if [ -n "$OWNER" ] && [ -n "$REPO" ]; then
-                                    ISSUE_OUT=$(gh issue view "$issue" -R "${OWNER}/${REPO}" --json url --jq '.url' 2>&1) || ISSUE_RC=$?
+                                # cwd, which in a fork is the PARENT, so a companion
+                                # could name an upstream PR and pass. The URL check
+                                # confirms a pull request; the state check rejects a
+                                # PR closed without merging. An open companion
+                                # passes only while review is in progress.
+                                PR_RC=0
+                                if [[ -n "$OWNER" ]] && [[ -n "$REPO" ]]; then
+                                    PR_OUT=$(gh pr view "$pr_ref" -R "${OWNER}/${REPO}" --json url,state --jq '.url + " " + .state' 2>&1) || PR_RC=$?
                                 else
-                                    ISSUE_OUT=$(gh issue view "$issue" --json url --jq '.url' 2>&1) || ISSUE_RC=$?
+                                    PR_OUT=$(gh pr view "$pr_ref" --json url,state --jq '.url + " " + .state' 2>&1) || PR_RC=$?
                                 fi
-                                case "${ISSUE_RC}:${ISSUE_OUT}" in
-                                    0:*/issues/*) ;;
-                                    0:*/pull/*)
-                                        echo "BLOCKING: deferred to #${issue}, which is a pull request, not an issue — ${loc}" >&2
+                                case "${PR_RC}:${PR_OUT}" in
+                                    0:*/pull/*" MERGED") ;;
+                                    0:*/pull/*" OPEN")
+                                        if [[ "${CV_COMPANION_OPEN_OK:-0}" == "1" ]]; then
+                                            echo "NOTE: companion PR #${pr_ref} is open; it must merge before this PR is approved or merged — ${loc}" >&2
+                                        else
+                                            echo "BLOCKING: companion PR #${pr_ref} is still open; merge it before this PR is approved or merged — ${loc}" >&2
+                                            fail=1
+                                        fi ;;
+                                    0:*/pull/*" CLOSED")
+                                        echo "BLOCKING: companion PR #${pr_ref} was closed without merging — ${loc}" >&2
                                         fail=1 ;;
                                     0:*)
-                                        echo "BLOCKING: deferred to #${issue} resolved to an unexpected URL '"'"'${ISSUE_OUT}'"'"' — ${loc}" >&2
+                                        printf "BLOCKING: companion #%s resolved to an unexpected result '%s' — %s\n" "$pr_ref" "$PR_OUT" "$loc" >&2
                                         fail=1 ;;
-                                    *"Could not resolve"*|*"not found"*|*"Not Found"*|*"NOT_FOUND"*)
-                                        echo "BLOCKING: deferred to #${issue} but that issue does not exist — ${loc}" >&2
-                                        echo "          A follow-up that was never filed is an accepted finding." >&2
-                                        fail=1 ;;
-                                    *)  echo "STOP: could not verify issue #${issue} (${loc}): ${ISSUE_OUT}" >&2
-                                        echo "      A transport or auth failure is not a missing issue. UNKNOWN, not clean." >&2
+                                    *)  echo "STOP: could not verify companion PR #${pr_ref} (${loc}): ${PR_OUT}" >&2
+                                        echo "      A transport or auth failure is not a missing PR. UNKNOWN, not clean." >&2
                                         exit 2 ;;
                                 esac
                             fi
                             ;;
                     esac
                 fi
-                if [ "$disp" = "accepted" ]; then
+                if [[ "$disp" = "accepted" ]]; then
                     # 'accepted' means a fix landed; evidence is the commit that landed it.
                     if ! echo "$evidence" | grep -E '^[0-9a-f]{7,40}$' >/dev/null; then
                         echo "BLOCKING: accepted disposition needs 'evidence: <commit-sha>', got '${evidence}' — ${loc}"
                         fail=1
-                    elif [ "${CV_SKIP_EXISTENCE_CHECKS:-0}" != "1" ] \
+                    elif [[ "${CV_SKIP_EXISTENCE_CHECKS:-0}" != "1" ]] \
                          && ! git rev-parse --git-dir >/dev/null 2>&1; then
                         echo "NOTE: not inside a git checkout — the accepted-SHA sanity" >&2
                         echo "      check was SKIPPED for ${evidence}. Absence of a WARN" >&2
                         echo "      here is not a verification." >&2
-                    elif [ "${CV_SKIP_EXISTENCE_CHECKS:-0}" != "1" ] \
+                    elif [[ "${CV_SKIP_EXISTENCE_CHECKS:-0}" != "1" ]] \
                          && ! git cat-file -e "${evidence}^{commit}" 2>/dev/null; then
                         # WARN, never BLOCK: a shallow/fresh checkout legitimately
                         # lacks the object. A typo'd SHA is the case worth catching,
@@ -716,39 +889,40 @@ fi
 # cannot mint its own decision, and a bot-authored reconciliation post would
 # reopen that hole one level up. Codesmith is installed on this repo and posts.
 # A rostered machine USER account is excluded too, exactly as in Assertion 1.
-RECON_COUNT=$(echo "$RAW" | jq --argjson roster "$ROSTER_JSON" "$JQ_ROSTERED"'[.data.repository.pullRequest.comments.nodes[]?
+RECON_COUNT=$(echo "$RAW" | jq --argjson roster "$ROSTER_JSON" --argjson writers "$writers" "$JQ_ROSTERED$JQ_DECIDER"'[.data.repository.pullRequest.comments.nodes[]?
     | select(.author.__typename != "Bot")
     | select(rostered(.author.login) | not)
-    | select((.authorAssociation // "NONE") | IN("OWNER","MEMBER"))
+    | select(decision_author)
     | select(.body | test("<!--\\s*cv-review-reconciliation\\s*-->"))] | length' 2>/dev/null || echo "JQERR")
-if [ "$RECON_COUNT" = "JQERR" ]; then
+if [[ "$RECON_COUNT" = "JQERR" ]]; then
     echo "STOP: could not read reconciliation posts for #${PR}." >&2
     exit 2
 fi
 
-if [ -z "$REQUIRED" ] && [ "$RECON_COUNT" -eq 0 ]; then
-    # No bot or rostered reviewer needs reconciliation here.
-    # The workflow checks top-level maintainer feedback separately.
+if [[ -z "$REQUIRED" ]] && [[ "$RECON_COUNT" -eq 0 ]]; then
+    # Nobody reviewed anything. Requiring a post that reconciles nothing is
+    # ceremony, and Step 9.1 runs this gate on EVERY PR including ones no bot
+    # ever touches. Assertion 1 still governs any human thread on such a PR.
     echo "INFO: no bot or rostered reviewer posted; no bot reconciliation post required."
-elif [ "$RECON_COUNT" -eq 0 ]; then
+elif [[ "$RECON_COUNT" -eq 0 ]]; then
     echo "BLOCKING: no /enhanced-pr-review reconciliation post on this PR."
     echo "          Post it per /enhanced-pr-review Phase 3.5 before the merge gate."
     fail=1
-elif [ "$RECON_COUNT" -gt 1 ]; then
+elif [[ "$RECON_COUNT" -gt 1 ]]; then
     echo "BLOCKING: ${RECON_COUNT} reconciliation posts found — expected exactly 1."
     echo "          Phase 3.5 edits its post in place (gh api PATCH); it never re-posts."
     fail=1
 else
-    if ! RECON_BODY=$(echo "$RAW" | jq -r --argjson roster "$ROSTER_JSON" "$JQ_ROSTERED"'.data.repository.pullRequest.comments.nodes[]?
+    if ! RECON_BODY=$(echo "$RAW" | jq -r --argjson roster "$ROSTER_JSON" --argjson writers "$writers" "$JQ_ROSTERED$JQ_DECIDER"'.data.repository.pullRequest.comments.nodes[]?
         | select(.author.__typename != "Bot")
         | select(rostered(.author.login) | not)
-        | select((.authorAssociation // "NONE") | IN("OWNER","MEMBER"))
+        | select(decision_author)
         | select(.body | test("<!--\\s*cv-review-reconciliation\\s*-->")) | .body' 2>&1); then
         echo "STOP: could not read the reconciliation post for #${PR}: ${RECON_BODY}" >&2
         exit 2
     fi
     while IFS= read -r want; do
-        [ -z "$want" ] && continue
+        [[ -z "$want" ]] && continue
         # -F: fixed string, never a pattern. --: a value starting with a hyphen
         # can never be read as a grep option. Both verified by review.
         if ! printf '%s' "$RECON_BODY" | grep -iF -- "$want" >/dev/null; then
@@ -761,7 +935,7 @@ else
 fi
 
 # --- Verdict -----------------------------------------------------------------
-if [ "$fail" -eq 0 ]; then
+if [[ "$fail" -eq 0 ]]; then
     echo "✅ Inline thread and bot reconciliation checks passed for PR #${PR}."
     exit 0
 fi

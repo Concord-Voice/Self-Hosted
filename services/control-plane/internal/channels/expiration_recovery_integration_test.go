@@ -156,7 +156,7 @@ func TestChannelExpirationREST_CommitFailureResponseContract(t *testing.T) {
 func installChannelExpirationFailure(t *testing.T, db *sql.DB, channelID string) {
 	t.Helper()
 	t.Cleanup(func() { removeChannelExpirationFailure(t, db) })
-	_, err := db.Exec(`
+	_, err := ownerPool(t).Exec(`
 CREATE TABLE expiration_recovery_channel_control (channel_id UUID PRIMARY KEY, fail BOOLEAN NOT NULL);
 CREATE OR REPLACE FUNCTION expiration_recovery_channel_fail() RETURNS trigger AS $$
 BEGIN
@@ -175,7 +175,7 @@ FOR EACH ROW EXECUTE FUNCTION expiration_recovery_channel_fail()`)
 func installChannelExpirationCommitFailure(t *testing.T, db *sql.DB, channelID string) {
 	t.Helper()
 	t.Cleanup(func() { removeChannelExpirationCommitFailure(t, db) })
-	_, err := db.Exec(`
+	_, err := ownerPool(t).Exec(`
 CREATE TABLE expiration_recovery_channel_commit_control (scope_id UUID PRIMARY KEY, fail BOOLEAN NOT NULL);
 CREATE OR REPLACE FUNCTION expiration_recovery_channel_commit_fail() RETURNS trigger AS $$
 BEGIN
@@ -192,10 +192,10 @@ FOR EACH ROW EXECUTE FUNCTION expiration_recovery_channel_commit_fail()`)
 	require.NoError(t, err)
 }
 
-func removeChannelExpirationCommitFailure(t *testing.T, db *sql.DB) {
+func removeChannelExpirationCommitFailure(t *testing.T, _ *sql.DB) {
 	t.Helper()
 	for _, q := range []string{`DROP TRIGGER IF EXISTS expiration_recovery_channel_commit_trigger ON channels`, `DROP FUNCTION IF EXISTS expiration_recovery_channel_commit_fail()`, `DROP TABLE IF EXISTS expiration_recovery_channel_commit_control`} {
-		if _, err := db.Exec(q); err != nil {
+		if _, err := ownerPool(t).Exec(q); err != nil {
 			t.Errorf("cleanup %q: %v", q, err)
 		}
 	}
@@ -218,10 +218,10 @@ func channelExpirationState(t *testing.T, db *sql.DB, channelID string) channelE
 	return state
 }
 
-func removeChannelExpirationFailure(t *testing.T, db *sql.DB) {
+func removeChannelExpirationFailure(t *testing.T, _ *sql.DB) {
 	t.Helper()
 	for _, q := range []string{`DROP TRIGGER IF EXISTS expiration_recovery_channel_trigger ON messages`, `DROP FUNCTION IF EXISTS expiration_recovery_channel_fail()`, `DROP TABLE IF EXISTS expiration_recovery_channel_control`} {
-		if _, err := db.Exec(q); err != nil {
+		if _, err := ownerPool(t).Exec(q); err != nil {
 			t.Errorf("cleanup %q: %v", q, err)
 		}
 	}

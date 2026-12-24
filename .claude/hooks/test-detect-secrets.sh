@@ -11,7 +11,8 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 HOOK="$HERE/detect-secrets.sh"
 fail=0; pass=0
-check() { if eval "$2"; then pass=$((pass+1)); else echo "FAIL: $1"; fail=$((fail+1)); fi; }
+readonly EXPECT_PASS='[ "$RC" -eq 0 ]'
+check() { local name="$1" cond="$2"; if eval "$cond"; then pass=$((pass+1)); else echo "FAIL: $name"; fail=$((fail+1)); fi; }
 
 # run <json-prompt> -> captures combined output in $OUT, exit code in $RC
 # shellcheck disable=SC2034 # OUT/RC are read by the eval'd check expressions
@@ -19,7 +20,7 @@ run() { OUT="$(printf '%s' "$1" | bash "$HOOK" 2>&1)"; RC=$?; }
 
 # 1. Benign prose mentioning db engines → PASS (exit 0)
 run '{"prompt":"please fix the postgres database connection timeout in prod"}'
-check "benign prose passes (exit 0)"                '[ "$RC" -eq 0 ]'
+check "benign prose passes (exit 0)"                "$EXPECT_PASS"
 
 # 2. Private-key header → BLOCK (exit 2) AND no grep option-parse error.
 B=BEGIN; K='PRIVATE KEY'; HDR="-----${B} RSA ${K}-----"
@@ -34,11 +35,11 @@ check "credentialed connection string blocks"       '[ "$RC" -eq 2 ]'
 
 # 4. Bare engine words (no ://user:pass@) → PASS (exit 0) — no false positive
 run '{"prompt":"matched pattern (postgres|mysql|redis|mongodb) unrecognized option"}'
-check "bare pattern words pass (no false positive)" '[ "$RC" -eq 0 ]'
+check "bare pattern words pass (no false positive)" "$EXPECT_PASS"
 
 # 5. Empty prompt → PASS (exit 0)
 run '{"prompt":""}'
-check "empty prompt passes (exit 0)"                '[ "$RC" -eq 0 ]'
+check "empty prompt passes (exit 0)"                "$EXPECT_PASS"
 
 # ── DB-URI userinfo anchoring (2026-07-31) ───────────────────────────────────
 # Founding regression: the userinfo groups were '[^:]+' and '[^@]+', which
@@ -50,11 +51,11 @@ check "empty prompt passes (exit 0)"                '[ "$RC" -eq 0 ]'
 
 # 6. Bare host:port + an unrelated @mention → PASS (exit 0)
 run '{"prompt":"redis://localhost:6379 is healthy, ask @markd to confirm"}'
-check "host:port + @mention passes"                 '[ "$RC" -eq 0 ]'
+check "host:port + @mention passes"                 "$EXPECT_PASS"
 
 # 7. Bare host:port with a path + an email later in the line → PASS (exit 0)
 run '{"prompt":"postgres://localhost:5432/example-org is up — ping ops@example.com"}'
-check "host:port + email passes"                    '[ "$RC" -eq 0 ]'
+check "host:port + email passes"                    "$EXPECT_PASS"
 
 # 8. Empty-userinfo credential URI (redis://:secret@host) → BLOCK (exit 2).
 # The pre-fix '[^:]+' required >=1 char before the colon, so this real
@@ -70,4 +71,4 @@ run "$(printf '{"prompt":"please set it to %s before deploying"}' "$URL9")"
 check "mid-sentence credential URI blocks"          '[ "$RC" -eq 2 ]'
 
 echo "── ${pass} passed, ${fail} failed"
-[ "$fail" -eq 0 ]
+[[ "$fail" -eq 0 ]]

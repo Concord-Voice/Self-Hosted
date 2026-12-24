@@ -155,3 +155,27 @@ func TestCapturedFamilySubsetMatchesOnlyCapturedFamilies(t *testing.T) {
 	_, err = lf.CapturedFamilySubsetTx(ctx, tx, lf.Targets{}, []uuid.UUID{selectedFamily})
 	require.Error(t, err, "an unvalidated capture target must not query the transaction frontier")
 }
+
+// A capture holds its frontier in memory: no temporary relation exists, so the
+// runtime role needs no TEMPORARY privilege.
+func TestCaptureTargets_NoTempTable(t *testing.T) {
+	db := database(t)
+	user := testdb.CreateUser(t, db)
+	own := newFamily(t, db, user, expires())
+	tx := transaction(t, db)
+	u := authority(t, tx, user, lf.UserNoKeyUpdate)
+	targets, err := lf.CaptureUserTargetsTx(ctx, tx, u, nil)
+	require.NoError(t, err)
+	_, err = lf.CaptureDisplacementTargetsTx(ctx, tx, u, "machine-none", "", "")
+	require.NoError(t, err)
+	_, err = lf.ResolveMatchedSIDsTx(ctx, tx, u, []uuid.UUID{own.SID})
+	require.NoError(t, err)
+	var temps int
+	require.NoError(t, tx.QueryRow(`SELECT count(*) FROM pg_class WHERE relpersistence = 't'`).Scan(&temps))
+	require.Zero(t, temps)
+	result, err := lf.RevokeFamiliesTx(ctx, tx, targets, lf.AuthCause{Scope: lf.ScopeUser, Reason: lf.ReasonExplicitRevoke})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, result.NewlyTerminalFamilies)
+	require.NoError(t, tx.QueryRow(`SELECT count(*) FROM pg_class WHERE relpersistence = 't'`).Scan(&temps))
+	require.Zero(t, temps)
+}

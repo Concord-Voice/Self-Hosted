@@ -52,7 +52,7 @@ func migration000186Enqueue(q migrationExecer, redemptionID uuid.UUID, amount in
 }
 
 func TestMigration000186_UpDownUpRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
@@ -82,7 +82,7 @@ func TestMigration000186_UpDownUpRoundTrip(t *testing.T) {
 }
 
 func TestMigration000186_DownRefusesUnderLock(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	down := migration000186DownSQL(t)
 
@@ -105,7 +105,7 @@ func TestMigration000186_DownRefusesUnderLock(t *testing.T) {
 }
 
 func TestMigration000186_Constraints(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	t.Run("rejects a non-positive amount", func(t *testing.T) {

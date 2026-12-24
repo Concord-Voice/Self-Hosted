@@ -9,7 +9,7 @@ info:
     name: Concord
     url: https://github.com/Concord-Voice/Self-Hosted
   license:
-    name: CVSL 1.0
+    name: CVSL 1.1
     url: https://github.com/Concord-Voice/Self-Hosted/blob/main/LICENSE
 servers:
   - url: https://{adminHost}/admin/api/v1
@@ -243,10 +243,17 @@ components:
         Cache-Control:
           $ref: '#/components/headers/CacheControl'
     CloudflareAccessForbidden:
-      description: Missing or invalid Cloudflare Access assertion; response body is empty
+      description: >-
+        Missing or invalid Cloudflare Access assertion, with an empty body; or a
+        browser request from an origin other than the admin console, or one that
+        opens an API address directly, with `cross_origin_request`
       headers:
         Cache-Control:
           $ref: '#/components/headers/CacheControl'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AdminCrossOriginError'
     RateLimited:
       description: Admin metrics request rate exceeded
       headers:
@@ -676,6 +683,16 @@ components:
             - invalid_metric_key
             - invalid_window
             - invalid_node
+    AdminCrossOriginError:
+      type: object
+      additionalProperties: false
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          enum:
+            - cross_origin_request
     AdminRateLimitedError:
       type: object
       additionalProperties: false

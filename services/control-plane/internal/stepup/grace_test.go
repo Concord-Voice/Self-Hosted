@@ -500,3 +500,15 @@ func TestCharge(t *testing.T) {
 	require.Equal(t, true, e.Body["step_up_budget_unavailable"])
 	require.Error(t, e.Cause)
 }
+
+// TestParseGraceStamp_OneObjectOnly: a stamp followed by anything but
+// whitespace is no grace, including a stray ] or } that dec.More() misses.
+func TestParseGraceStamp_OneObjectOnly(t *testing.T) {
+	stamp := `{"cred_epoch":"e","user_gen":"u","server_gen":"","strength":"mfa"}`
+	_, ok := parseGraceStamp(stamp + "\n")
+	require.True(t, ok, "precondition: the stamp parses")
+	for _, tail := range []string{`{}`, `]`, `}`, `]{}`, ` x`} {
+		_, ok := parseGraceStamp(stamp + tail)
+		require.False(t, ok, "tail %q", tail)
+	}
+}

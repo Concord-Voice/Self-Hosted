@@ -1,8 +1,7 @@
 // @vitest-environment node
 // DoR §3.1 cross-language check, Node side: every committed vector verifies
 // under the second implementation (precedent: stepUpPurpose.parity.test.ts).
-// This file lives under scripts/ (private): a test under client/ that read
-// scripts/ would ENOENT in the public mirror's frontend CI.
+// This file lives under scripts/, beside the generator it imports.
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import * as gen from './gen.mjs';

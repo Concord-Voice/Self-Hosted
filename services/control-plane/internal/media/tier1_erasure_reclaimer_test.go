@@ -290,19 +290,19 @@ func TestTier1ErasureReclaimer_AcknowledgementFailureRetainsForIdempotentRetry(t
 	t.Cleanup(cleanup)
 	key := "avatars/reclaim-ack-failure"
 	insertDueObligation(t, db, key)
-	_, err := db.Exec(`DROP TRIGGER IF EXISTS reclaim_ack_trigger ON tier1_erasure_delete_obligations`)
+	_, err := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS reclaim_ack_trigger ON tier1_erasure_delete_obligations`)
 	require.NoError(t, err)
-	_, err = db.Exec(`DROP FUNCTION IF EXISTS reclaim_ack_fail()`)
+	_, err = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS reclaim_ack_fail()`)
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE FUNCTION reclaim_ack_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'acknowledgement failure'; END $$`)
+	_, err = ownerPool(t).Exec(`CREATE FUNCTION reclaim_ack_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'acknowledgement failure'; END $$`)
 	require.NoError(t, err)
-	_, err = db.Exec(`CREATE TRIGGER reclaim_ack_trigger BEFORE UPDATE ON tier1_erasure_delete_obligations FOR EACH ROW WHEN (OLD.storage_key = 'avatars/reclaim-ack-failure' AND NEW.last_delete_at IS DISTINCT FROM OLD.last_delete_at) EXECUTE FUNCTION reclaim_ack_fail()`)
+	_, err = ownerPool(t).Exec(`CREATE TRIGGER reclaim_ack_trigger BEFORE UPDATE ON tier1_erasure_delete_obligations FOR EACH ROW WHEN (OLD.storage_key = 'avatars/reclaim-ack-failure' AND NEW.last_delete_at IS DISTINCT FROM OLD.last_delete_at) EXECUTE FUNCTION reclaim_ack_fail()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, dropErr := db.Exec(`DROP TRIGGER IF EXISTS reclaim_ack_trigger ON tier1_erasure_delete_obligations`); dropErr != nil {
+		if _, dropErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS reclaim_ack_trigger ON tier1_erasure_delete_obligations`); dropErr != nil {
 			t.Errorf("drop test trigger: %v", dropErr)
 		}
-		if _, dropErr := db.Exec(`DROP FUNCTION IF EXISTS reclaim_ack_fail()`); dropErr != nil {
+		if _, dropErr := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS reclaim_ack_fail()`); dropErr != nil {
 			t.Errorf("drop test function: %v", dropErr)
 		}
 	})
@@ -311,7 +311,7 @@ func TestTier1ErasureReclaimer_AcknowledgementFailureRetainsForIdempotentRetry(t
 	require.NoError(t, err)
 	assert.Equal(t, 1, stats.Retained)
 	assert.Equal(t, []string{key}, store.attempts(), "object delete must happen once before failed tombstone update")
-	_, err = db.Exec(`DROP TRIGGER reclaim_ack_trigger ON tier1_erasure_delete_obligations`)
+	_, err = ownerPool(t).Exec(`DROP TRIGGER reclaim_ack_trigger ON tier1_erasure_delete_obligations`)
 	require.NoError(t, err)
 	_, err = db.Exec(`UPDATE tier1_erasure_delete_obligations SET reconcile_after = now() - interval '1 minute' WHERE storage_key = $1`, key)
 	require.NoError(t, err)

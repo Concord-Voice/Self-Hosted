@@ -13,9 +13,48 @@
 # Needs Compose >= 2.33.1 for gw_priority: older Compose also IGNORES !override and MERGES the
 # lists, rendering 0.0.0.0:8080 next to 127.0.0.1:8080. The posture gate in
 # concord-ctl.sh refuses that render; see infrastructure/deploy/selfhost-port-posture.py.
+#
+# Database roles (#220). The control plane connects as the runtime login role,
+# which has no DDL. The owner password lives in two 0400 files under
+# ${CONCORD_DB_DIR:-/etc/concord-db}/secrets (written by root with
+# `selfhost-db-roles.sh init-secrets`), not in .env: .env keeps
+# POSTGRES_PASSWORD only as the marker owner-password-in-secret-file, because the
+# base files interpolate it before this overlay merges. Every rendered use of it
+# is replaced here. control-plane-migrate runs `migrations apply` as the owner
+# before each control-plane start (selfhost-db-roles.sh); it is started with
+# `docker compose --profile cp-migrate run --rm --no-deps control-plane-migrate`.
+# The runtime role name is derived from the database name; for `concord` it is
+# concord_app_7a039460d488c46aab1a70265bf960d0 (database.RuntimeRoleNames).
 services:
   postgres:
     ports: !reset []
+    environment:
+      # The image ignores an empty variable and refuses two non-empty ones,
+      # so a missed override fails closed. Read only on an empty volume.
+      POSTGRES_PASSWORD: ""
+      POSTGRES_PASSWORD_FILE: /run/secrets/cp_owner_password
+    secrets:
+      - cp_owner_password
+  control-plane-migrate:
+    image: "${CONTROL_PLANE_IMAGE:-concordvoice-control-plane:local}"
+    profiles: [cp-migrate]
+    restart: "no"
+    command: ["./main", "migrations", "apply"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    read_only: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    environment:
+      DATABASE_URL: "postgres://concord@postgres:5432/concord?sslmode=disable&passfile=/run/secrets/cp_owner_pgpass"
+    secrets:
+      - cp_owner_pgpass
+    networks:
+      - concordvoice-data
   redis:
     ports: !reset []
     environment:
@@ -28,6 +67,7 @@ services:
     ports: !reset []
   control-plane:
     environment:
+      DATABASE_URL: "postgres://concord_app_7a039460d488c46aab1a70265bf960d0:${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD must be set}@postgres:5432/concord?sslmode=disable"
       REDIS_CREDENTIAL_MODE: legacy
       INSTANCE_TYPE: self-hosted
       SITE_ID: ${SITE_ID:-}
@@ -50,3 +90,9 @@ services:
     ports: !override
       - "127.0.0.1:3000:3000"
       - "40000-41999:40000-41999/udp"
+
+secrets:
+  cp_owner_password:
+    file: ${CONCORD_DB_DIR:-/etc/concord-db}/secrets/owner-password
+  cp_owner_pgpass:
+    file: ${CONCORD_DB_DIR:-/etc/concord-db}/secrets/owner-pgpass

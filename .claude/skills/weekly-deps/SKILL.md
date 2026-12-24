@@ -76,6 +76,8 @@ case "${RC_ENT%% *}" in
   *) echo "FATAL: the default-branch .claude/repo-config.json is not a regular file" >&2; return 1 2>/dev/null || exit 1 ;;
 esac
 DEFAULT_BRANCH="${RC_REF#refs/remotes/origin/}"
+if [ -n "${RC_OWN:-}" ]; then rm -f "$RC_OWN"; fi; RC_FILE="$(mktemp)"; RC_OWN="$RC_FILE"; trap 'rm -f "$RC_OWN"' EXIT   # rc_get reads the default branch's config; the copy is removed when this shell exits
+if [ -n "$RC_TRUSTED_CFG" ]; then printf '%s' "$RC_TRUSTED_CFG" > "$RC_FILE"; else rm -f "$RC_FILE"; fi   # absent config: rc_get's [ -f ] guard returns the defaults
 
 # Pinned ecosystem set (OPTIONAL). Empty → auto-detect from live PR diffs in Phase 1.5.
 ECOSYSTEMS_PIN="$(rc_get '.ecosystems | join(" ")' '')"
@@ -119,7 +121,7 @@ Group the union by `.repository.nameWithOwner`. Search returns only the fields l
 **3. Config is loaded per repository, from its default branch.** The helper (`rc_get`, `rc_has`) is loaded once, as above, from the current repository. Each repository's config comes from the API, which serves the default branch, so a PR branch cannot supply it:
 
 ```bash
-RC_FILE="$(mktemp)"   # rc_get reads $RC_FILE; one file per repository
+RC_FILE="${RC_OWN:-$(mktemp)}"; RC_OWN="$RC_FILE"; trap 'rm -f "$RC_OWN"' EXIT   # reuses the Phase 0 copy (one file per call, overwritten per repository); removed on exit
 CONFIG_STATE=ok       # reset for every repository; only the lines below may change it
 if ! ERR="$(gh api "repos/$OWNER_REPO/contents/.claude/repo-config.json" -H 'Accept: application/vnd.github.raw' 2>&1 >"$RC_FILE")"; then
   case "$ERR" in
@@ -350,7 +352,9 @@ If a PR touches manifests for an ecosystem outside the detected/pinned set (shou
 
 ## Phase 2: CATEGORIZE
 
-Bucket each PR into one of four risk tiers using the rules below, then present the tier table to the developer.
+**Which policy applies.** Read `weekly_deps.risk_policy` from the trusted default-branch config. `evidence-v1` selects the **evidence policy** ([references/risk-policy.md](references/risk-policy.md)), which replaces the tier rules below and the Phase 3.5 confidence label; it is the recommended setting. Unset selects the **tier-rule policy** described in this phase and Phase 3.5. Every other phase applies to both.
+
+Bucket each PR into one of four risk tiers using the selected policy, then present the tier table to the developer.
 
 ### The tier concept (generic) + the data (config)
 
@@ -389,9 +393,9 @@ To classify a PR: test it against every rule. If rules of more than one tier mat
 
 The group name and the package list are separate tests on purpose. A group can hold members of different risk: a rule with `groups` and `packages` together admits the group only while all its members are in the low-risk list, and the same group with one other member falls through to Tier C.
 
-**With `.weekly_deps.tiers == {}` (the safe default), no package matches any group, so every bump falls through to Tier C (manual deep review).** This is intentional: a repo that hasn't declared its tier data gets conservative, never-fast-merged behavior rather than an unsafe fast-track.
+**With `.weekly_deps.tiers == {}` (the safe default), no package matches any group, so every bump falls through to Tier C (manual deep review).** This is intentional: a repo that hasn't declared its tier data gets conservative, never-fast-merged behavior rather than an unsafe fast-track. Under the evidence policy (see "Which policy applies" above), use its tiers and separate readiness gates instead.
 
-**The major-bump override is universal and always applies, regardless of config:**
+**The following major-bump override applies to every PR under the tier-rule policy.**
 
 > **Any major-version bump (`X.Y.Z → X+1.0.0`) → Tier C**, regardless of which group the package belongs to. The dependabot group label / config group is a *starting* signal, not the final answer. Always check the version shape before final tier assignment.
 
@@ -487,18 +491,10 @@ them. If an entry looks exposed, say so in the digest and name the runtime probe
 catch it. A repo with no register gets Steps 1–2 only; say so in the digest rather than
 implying the walk happened.
 
-> **Founding incident (a past outage).** The Electron package was already Tier C, and the
-> tier was honored. It still missed, because the Tier C question was *"check release notes
-> for `contextIsolation` / `sandbox` / `webPreferences`"* — an **Electron-API-security**
-> checklist that never asks what the bundled Chromium changed. A minor Electron bump rolled
-> Chromium by a patch. That patch stopped routing frames through an encoded transform
-> attached after the media receiver went live, so unprocessed frames went straight to the
-> decoder and a core media feature broke for every user.
->
-> **No code reviewer could have caught this, and that is the point** — the diff is a
-> version string, so the entire risk lives in behavior the patch does not contain. Do not
-> respond to a miss in this class by asking reviewers to try harder. The controls that
-> work are the three steps above, plus the runtime probes named in the register.
+> **Why.** A bundled-engine bump can change runtime behavior that no diff shows: the diff is
+> a version string. Tier C for such a bump asks what the engine changed, not only the
+> package's API-security checklist. Reviewers cannot catch this class by trying harder; the
+> controls are the three steps above plus the runtime probes named in the register.
 >
 > **Honest limit:** the engine never documented the regression, so Step 1 alone would
 > probably not have caught it either. What *would* have is reading the platform docs for
@@ -748,7 +744,7 @@ For grouped PRs (`chore: bump the X group ...`), the lookup runs once per packag
 
 ### 3.5 Confidence assessment
 
-Combine the signals from 3.1–3.4 plus the tier from Phase 2 plus the bumped-package identity into a single confidence label per PR. The label drives Phase 3.6 (whether to request Copilot review) and Phase 4 (whether to fast-merge or hold for triage).
+Under the tier-rule policy, combine the signals from 3.1–3.4 plus the tier from Phase 2 plus the bumped-package identity into a single confidence label per PR. The label drives Phase 3.6 (whether to request Copilot review) and Phase 4 (whether to fast-merge or hold for triage). The [evidence-based policy](references/risk-policy.md) keeps readiness separate from tiering.
 
 Confidence is biased toward false-positives. The cost of an unnecessary Copilot review is low (a few minutes of bot time the user already pays for via subscription); the cost of a missed regression in a security-sensitive bump is potentially much higher.
 
@@ -759,7 +755,7 @@ Confidence is biased toward false-positives. The cost of an unnecessary Copilot 
 | **LOW** | ANY of: Tier C; CI red or pending; surprise diff; breaking-change keywords (`BREAKING`, `MAJOR`, `deprecate`, `remove`, `behavior change`, `default changed`) in PR body; any bumped package matches the security-sensitive list; community-signal lookup returned LOW verdict (active GHSA/CVE against the bumped-to version, or strong-negative release-note keyword match); a github-actions PR whose Phase 3.3b pinned-ref upstream resolution failed or could not be completed |
 | **UNKNOWN** | Missing signal — CI state `missing` or `unknown` (Phase 3.1), unparseable bump shape, unreadable repo config, community-signal lookup failed, or any pre-flight check returned an error. Treat as LOW. |
 
-**Why a grouped dev-only minor is HIGH and a single-package minor is MEDIUM.** The two rows used to overlap: HIGH said "patch bump (or grouped dev-only)" and MEDIUM said "Tier A minor bump", so a grouped dev-only minor bump satisfied both. The grouped case is HIGH because the repo declared the group and its dev-only boundary as data, and the rule verified the dependency type for every member from the diff: a breakage stays in the local toolchain and CI is the test for it. A single-package PR has no declared group behind it, so a minor bump gets the per-PR look of Phase 4.B. A grouped PR in which one member fails the dev-only check does not match the rule at all, so it cannot be HIGH by this path.
+**Why a grouped dev-only minor is HIGH and a single-package minor is MEDIUM.** The grouped case is HIGH because the repo declared the group and its dev-only boundary as data, and the rule verified the dependency type for every member from the diff: a breakage stays in the local toolchain and CI is the test for it. A single-package PR has no declared group behind it, so a minor bump gets the per-PR look of Phase 4.B. A grouped PR in which one member fails the dev-only check does not match the rule at all, so it cannot be HIGH by this path.
 
 "CI green" in the HIGH row needs a result from `pr-checks` or `check-runs`. A `green (actions-runs)` result is green for MEDIUM at most, because that source cannot see checks from other Apps.
 
@@ -906,7 +902,7 @@ Coverage is bound to the **current head SHA**. It is a submitted review whose `c
 | `--mode=triage` | Record only. Re-check the line (autonomous-mode Step T4a); the suite waits for the interactive pass (see **No unattended suite** below). |
 | Interactive Phase 4 | Run the suite, then confirm with the developer before posting the record (one batch prompt, the same as Step 3.6.2), before the PR's merge prompt. |
 
-To run it: for a Tier C PR in interactive mode, Phase 4.C's `$DEEP_REVIEW_SKILL` pass *is* the first-party review. Do not run the suite twice. `/enhanced-pr-review` records its own pass (its Phase 1 Step 6, `suite=/enhanced-pr-review`). If `$DEEP_REVIEW_SKILL` finished on the head SHA but left no record (the configured skill is not `/enhanced-pr-review`), post it here with `suite=$DEEP_REVIEW_SKILL`. If the developer declined the deep review, or declined its record, there is no pass to record: leave the PR at ZERO. In every other interactive case, run the `/review-pr` suite: the model cannot invoke the user-only `/review-pr` skill, so dispatch the specialist subagents directly (per `_shared/pr-review-agent-dispatch.md`, unioned with the repo's `.claude/repo-config.json` `.review_agents`), the same fallback as Phase 3.6. Pin the SHA first: capture `REVIEWED_SHA="$(gh pr view $PR -R "$OWNER_REPO" --json headRefOid -q .headRefOid)"` before dispatch and give every reviewer that SHA. Post a record only after every dispatched reviewer returned a result, and only if the head is still `$REVIEWED_SHA`. A suite that did not run leaves the PR at ZERO, and that is what gets reported.
+To run it: for a Tier C PR in interactive mode, Phase 4.C's `$DEEP_REVIEW_SKILL` pass *is* the first-party review. Do not run the suite twice. `/enhanced-pr-review` records its own pass (its Phase 1 Step 6, `suite=/enhanced-pr-review`). If `$DEEP_REVIEW_SKILL` finished on the head SHA but left no record (the configured skill is not `/enhanced-pr-review`), post it here with `suite=$DEEP_REVIEW_SKILL`. If the developer declined the deep review, or declined its record, there is no pass to record: leave the PR at ZERO. In every other interactive case, run the `review-pr` specialist suite yourself: the model cannot invoke the user-only `review-pr` skill, so dispatch the specialist subagents directly (per `_shared/pr-review-agent-dispatch.md`, unioned with the repo's `.claude/repo-config.json` `.review_agents`), the same fallback as Phase 3.6. Pin the SHA first: capture `REVIEWED_SHA="$(gh pr view $PR -R "$OWNER_REPO" --json headRefOid -q .headRefOid)"` before dispatch and give every reviewer that SHA. Post a record only after every dispatched reviewer returned a result, and only if the head is still `$REVIEWED_SHA`. A suite that did not run leaves the PR at ZERO, and that is what gets reported.
 
 **No unattended suite.** Neither autonomous mode runs the first-party suite. It reads Dependabot PR bodies and upstream release notes, which are untrusted text, and a reviewer's tool list cannot make it read-only: `git diff`, `git log` and `git show` all accept `--output=<file>`, and a hook runner executes repo code. With no human present to stop a prompt injection, the suite runs only in the interactive pass.
 
@@ -921,7 +917,7 @@ Post one record per reviewed SHA. First look for your own unedited `cv-review-co
 
 ---
 
-## Phase 4: PROCESS
+## Phase 4: PROCESS — under the evidence policy, apply its tier and policy eligibility before the existing readiness and approval checks
 
 Work through tiers in the proposed order. Within each tier, walk PRs sequentially **within each lockfile group**, but across lockfile groups you can interleave (different directories don't contend).
 
@@ -1042,7 +1038,7 @@ For each Tier B PR in turn:
 
 Tier C deserves the most care. For each Tier C PR:
 
-1. **Read release notes thoroughly — the package's AND the engine's.** Scan the upstream project's release notes / CHANGELOG for the new version. Grep for breaking-change markers relevant to the package class — generic ones include `BREAKING CHANGE`, `removed`, `deprecated`, `default changed`, plus any security-boundary keywords specific to the package (for Electron: `contextIsolation`, `sandbox`, `nodeIntegration`, `webPreferences`; a repo may track these per-package family in its rules docs). **For any bundled-engine package, this step is not complete until the engine delta is extracted at full patch precision and reported** (§ Special rule: bundled-engine PRs). Scanning only the wrapper's notes is exactly the gap behind the founding incident there — the engine roll was printed in the dependabot body and nothing asked anyone to read it.
+1. **Read release notes thoroughly — the package's AND the engine's.** Scan the upstream project's release notes / CHANGELOG for the new version. Grep for breaking-change markers relevant to the package class — generic ones include `BREAKING CHANGE`, `removed`, `deprecated`, `default changed`, plus any security-boundary keywords specific to the package (for Electron: `contextIsolation`, `sandbox`, `nodeIntegration`, `webPreferences`; a repo may track these per-package family in its rules docs). **For any bundled-engine package, this step is not complete until the engine delta is extracted at full patch precision and reported** (§ Special rule: bundled-engine PRs). Scanning only the wrapper's notes misses the engine roll, even when the bot's PR body prints it.
 2. **Cross-reference any repo rules docs** that govern the surface the package defends (whatever per-surface rules docs the repo keeps, if any). Any default that changed in the new version is a potential rules-doc update.
 
    **2b. Walk the platform-behavior register** (if the repo keeps one) on every bundled-engine bump. For each entry, ask whether this engine delta could have changed it, and name the runtime probe that would catch it if so. A register entry with no armed probe is the finding — say so rather than passing the PR.

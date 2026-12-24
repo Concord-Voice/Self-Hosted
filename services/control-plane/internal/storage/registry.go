@@ -290,7 +290,7 @@ func (r *Registry) FeedbackScreenshotWriteBackendID() BackendID {
 	return r.feedbackScreenshotWrite
 }
 
-// newVendorClient builds a client for a non-legacy backend.
+// NewVendorClient builds a client for a non-legacy backend.
 //
 // It performs NO NETWORK I/O AND NEVER CALLS ensureBucket, for two independent
 // reasons either of which is sufficient:
@@ -309,6 +309,16 @@ func (r *Registry) FeedbackScreenshotWriteBackendID() BackendID {
 // fail here, and that failure is recorded as UNAVAILABLE. A live outage
 // surfaces per request at GetObject, which is already handled and is already
 // scoped to the objects that actually live there.
+// NewVendorClient builds an isolated S3-compatible vendor client using the
+// same pure-local HTTPS + ExpectedHostSuffix checks as Registry.register.
+// Performs no network I/O at boot; returns (nil, nil) when credentials are empty.
+func NewVendorClient(backend config.ObjectBackend, log *logger.Logger) (*Client, error) {
+	if backend.AccessKeyID == "" && backend.SecretAccessKey == "" {
+		return nil, nil
+	}
+	return newVendorClient(backend, log)
+}
+
 func newVendorClient(backend config.ObjectBackend, log *logger.Logger) (*Client, error) {
 	if backend.Bucket == "" {
 		return nil, fmt.Errorf("storage: backend %q has no bucket configured", backend.ID)

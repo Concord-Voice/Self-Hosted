@@ -47,15 +47,45 @@ func (f *fakeStripe) createSession(w http.ResponseWriter, r *http.Request) {
 	}
 	expiresAt, _ := strconv.ParseInt(r.PostForm.Get("expires_at"), 10, 64)
 	id := f.nextID("cs")
+	md := formMetadata(r.PostForm)
+	mode := r.PostForm.Get("mode")
+	var si any
+	if mode == "setup" {
+		si = map[string]any{
+			"id":             f.nextID("seti"),
+			"object":         "setup_intent",
+			"status":         "succeeded",
+			"payment_method": f.nextID("pm"),
+			"metadata":       md,
+		}
+	}
 	cs := &fakeSession{
-		ID: id, Object: "checkout.session", Customer: customer, Status: "open",
-		URL: "https://checkout.stripe.test/c/pay/" + id, ExpiresAt: expiresAt,
+		ID: id, Object: "checkout.session", Customer: customer, Mode: mode, Status: "open",
+		URL: "https://checkout.stripe.test/c/pay/" + id, ExpiresAt: expiresAt, Metadata: md, SetupIntent: si,
 	}
 	f.sessions = append(f.sessions, cs)
 	if f.onSessionCreate != nil {
 		f.onSessionCreate()
 	}
 	f.writeJSON(w, cs)
+}
+
+func (f *fakeStripe) retrieveSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	expandSI := requestsExpand(r.URL.Query(), "setup_intent")
+	for _, cs := range f.sessions {
+		if cs.ID == id {
+			out := *cs
+			if !expandSI {
+				if m, ok := cs.SetupIntent.(map[string]any); ok {
+					out.SetupIntent = m["id"]
+				}
+			}
+			f.writeJSON(w, out)
+			return
+		}
+	}
+	f.writeRaw(w, http.StatusNotFound, `{"error":{"type":"invalid_request_error","code":"resource_missing","message":"No such checkout.session"}}`)
 }
 
 // refuseSessionFor makes the next session create for customer answer

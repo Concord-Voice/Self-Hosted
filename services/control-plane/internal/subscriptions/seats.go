@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
@@ -42,6 +43,7 @@ type SeatDTO struct {
 	State             string  `json:"state,omitempty"`
 	CounterpartUserID string  `json:"counterpart_user_id,omitempty"`
 	InviteExpiresAt   *string `json:"invite_expires_at,omitempty"`
+	LeavingAt         *string `json:"leaving_at,omitempty"`
 	NextSwapAt        *string `json:"next_swap_at,omitempty"`
 	Suspended         bool    `json:"suspended,omitempty"`
 }
@@ -55,19 +57,21 @@ type InviteDTO struct {
 }
 
 const (
-	// payerWingQuery: the caller's live premium Wing, most recent first, and
-	// its open seat, if any. A pending invite past its expiry reads expired.
-	payerWingQuery = `SELECT s.id, s.holder_user_id,
-	       CASE WHEN s.state = 'pending' AND s.invite_expires_at <= NOW() THEN 'expired' ELSE s.state END,
-	       s.invite_expires_at
-	  FROM subscriptions
-	  LEFT JOIN subscription_seats s
-	    ON s.subscription_id = subscriptions.id AND s.state IN ('pending', 'active')
-	 WHERE subscriptions.user_id = $1 AND subscriptions.source = 'stripe'
-	   AND subscriptions.plan = 'wing' AND subscriptions.tier = 'premium'
-	   AND ` + entitlements.LiveRowPredicate + `
-	 ORDER BY subscriptions.current_period_end DESC, subscriptions.created_at DESC, subscriptions.id
+	payerSubQuery = `SELECT id, plan FROM subscriptions
+	 WHERE user_id = $1 AND source = 'stripe'
+	   AND plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3', 'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3', 'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3', 'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3')
+	   AND tier = 'premium'
+	   AND status IN ('active', 'trialing', 'past_due')
+	   AND current_period_end > NOW() - INTERVAL '6 hours'
+	 ORDER BY current_period_end DESC, created_at DESC, id
 	 LIMIT 1`
+
+	payerSeatsQuery = `SELECT s.id, s.holder_user_id,
+	       CASE WHEN s.state = 'pending' AND s.invite_expires_at <= NOW() THEN 'expired' ELSE s.state END,
+	       s.invite_expires_at, s.leaving_at
+	  FROM subscription_seats s
+	 WHERE s.subscription_id = $1 AND s.state IN ('pending', 'active', 'leaving')
+	 ORDER BY s.invited_at ASC, s.id ASC`
 
 	// nextSwapQuery mirrors billing's cooldown for "anyone but the current
 	// holder": the latest counted activation plus 30 days, while that is
@@ -76,28 +80,36 @@ const (
 	 WHERE payer_user_id = $1 AND activated_at > NOW() - INTERVAL '30 days'
 	   AND end_reason IS DISTINCT FROM 'holder_subscribed'`
 
-	// memberSeatQuery: the caller's active seat, entitling or not, with the
-	// parent's tier, status and period end for the legacy top-level fields.
-	// A seat whose parent is paused or lapsed stays active (Reconcile leaves
-	// it), so it is still shown, marked suspended, for Leave Wing.
-	memberSeatQuery = `SELECT s.id, s.payer_user_id, subscriptions.tier, subscriptions.status,
-	       subscriptions.current_period_end, (` + entitlements.LiveSeatParentPredicate + `)
+	// memberSeatQuery: the caller's active or leaving seat, entitling or not,
+	// with the parent's tier, status and period end for the legacy top-level fields.
+	memberSeatQuery = `SELECT s.id, s.payer_user_id, s.state, s.leaving_at, subscriptions.tier, subscriptions.status,
+	       subscriptions.current_period_end,
+	       (s.state IN ('active', 'leaving')
+	        AND subscriptions.source = 'stripe'
+	        AND subscriptions.plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3', 'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3', 'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3', 'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3')
+	        AND subscriptions.tier = 'premium'
+	        AND subscriptions.status IN ('active', 'trialing', 'past_due')
+	        AND subscriptions.current_period_end > NOW() - INTERVAL '6 hours')
 	  FROM subscription_seats s
 	  JOIN subscriptions ON subscriptions.id = s.subscription_id
-	 WHERE s.holder_user_id = $1 AND s.state = 'active'`
+	 WHERE s.holder_user_id = $1 AND s.state IN ('active', 'leaving')`
 
 	invitesQuery = `SELECT s.id, s.payer_user_id, s.invite_expires_at
 	  FROM subscription_seats s
 	  JOIN subscriptions ON subscriptions.id = s.subscription_id
 	 WHERE s.holder_user_id = $1 AND s.state = 'pending' AND s.invite_expires_at > NOW()
-	   AND subscriptions.source = 'stripe' AND subscriptions.plan = 'wing'
-	   AND subscriptions.tier = 'premium' AND ` + entitlements.LiveRowPredicate + `
+	   AND subscriptions.source = 'stripe'
+	   AND subscriptions.plan IN ('wing', 'wing_mach1', 'wing_mach2', 'wing_mach3', 'squadron4_mach1', 'squadron4_mach2', 'squadron4_mach3', 'squadron8_mach1', 'squadron8_mach2', 'squadron8_mach3', 'squadron12_mach1', 'squadron12_mach2', 'squadron12_mach3')
+	   AND subscriptions.tier = 'premium'
+	   AND subscriptions.status IN ('active', 'trialing', 'past_due')
+	   AND subscriptions.current_period_end > NOW() - INTERVAL '6 hours'
 	 ORDER BY s.invited_at DESC, s.id`
 )
 
 // seatRead is the caller's seat side of /me.
 type seatRead struct {
 	seat    *SeatDTO
+	seats   []SeatDTO
 	member  *liveRow // the member seat as a legacy row, or nil
 	invites []InviteDTO
 }
@@ -106,14 +118,18 @@ type seatRead struct {
 // caller has a live own Stripe row (an invite they cannot accept yet).
 func (h *Handler) readSeats(ctx context.Context, userID string, ownStripe bool) (seatRead, error) {
 	var out seatRead
-	payer, err := h.readPayerSeat(ctx, userID)
+	payer, payerSeats, err := h.readPayerSeats(ctx, userID)
 	if err != nil {
 		return seatRead{}, err
 	}
 	out.seat = payer
+	out.seats = payerSeats
 	if payer == nil {
 		if out.seat, out.member, err = h.readMemberSeat(ctx, userID); err != nil {
 			return seatRead{}, err
+		}
+		if out.seat != nil {
+			out.seats = []SeatDTO{*out.seat}
 		}
 	}
 	if out.invites, err = h.readInvites(ctx, userID, ownStripe); err != nil {
@@ -122,40 +138,83 @@ func (h *Handler) readSeats(ctx context.Context, userID string, ownStripe bool) 
 	return out, nil
 }
 
-func (h *Handler) readPayerSeat(ctx context.Context, userID string) (*SeatDTO, error) {
-	var seatID, holder, state sql.NullString
-	var expires sql.NullTime
-	err := h.db.QueryRowContext(ctx, payerWingQuery, userID).Scan(&seatID, &holder, &state, &expires)
+func (h *Handler) readPayerSeats(ctx context.Context, userID string) (*SeatDTO, []SeatDTO, error) {
+	var subID, plan string
+	err := h.db.QueryRowContext(ctx, payerSubQuery, userID).Scan(&subID, &plan)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read payer seat: %w", err)
+		return nil, nil, fmt.Errorf("read payer subscription: %w", err)
 	}
-	dto := &SeatDTO{Role: seatRolePayer, SeatID: seatID.String, State: state.String, CounterpartUserID: holder.String}
-	if state.String == "pending" {
-		dto.InviteExpiresAt = nullTimeString(expires)
+	rows, err := h.db.QueryContext(ctx, payerSeatsQuery, subID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read payer seats: %w", err)
 	}
-	var next sql.NullTime
-	if err := h.db.QueryRowContext(ctx, nextSwapQuery, userID).Scan(&next); err != nil {
-		return nil, fmt.Errorf("read next swap: %w", err)
+	var seats []SeatDTO
+	for rows.Next() {
+		var seatID, holder, state string
+		var expires, leaving sql.NullTime
+		if err := rows.Scan(&seatID, &holder, &state, &expires, &leaving); err != nil {
+			_ = rows.Close()
+			return nil, nil, fmt.Errorf("scan payer seat: %w", err)
+		}
+		dto := SeatDTO{
+			Role:              seatRolePayer,
+			SeatID:            seatID,
+			State:             state,
+			CounterpartUserID: holder,
+			LeavingAt:         nullTimeString(leaving),
+		}
+		if state == "pending" {
+			dto.InviteExpiresAt = nullTimeString(expires)
+		}
+		seats = append(seats, dto)
 	}
-	dto.NextSwapAt = nullTimeString(next)
-	return dto, nil
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, nil, fmt.Errorf("read payer seats: %w", err)
+	}
+	var nextSwap *string
+	if !strings.HasPrefix(plan, "squadron") {
+		var next sql.NullTime
+		if err := h.db.QueryRowContext(ctx, nextSwapQuery, userID).Scan(&next); err != nil {
+			return nil, nil, fmt.Errorf("read next swap: %w", err)
+		}
+		nextSwap = nullTimeString(next)
+	}
+	var primary *SeatDTO
+	if len(seats) > 0 {
+		seats[0].NextSwapAt = nextSwap
+		copySeat := seats[0]
+		primary = &copySeat
+	} else {
+		primary = &SeatDTO{Role: seatRolePayer, NextSwapAt: nextSwap}
+	}
+	return primary, seats, nil
 }
 
 func (h *Handler) readMemberSeat(ctx context.Context, userID string) (*SeatDTO, *liveRow, error) {
-	var seatID, payer string
+	var seatID, payer, state string
+	var leaving sql.NullTime
 	var entitling bool
 	row := liveRow{source: sourceSeat}
-	err := h.db.QueryRowContext(ctx, memberSeatQuery, userID).Scan(&seatID, &payer, &row.tier, &row.status, &row.periodEnd, &entitling)
+	err := h.db.QueryRowContext(ctx, memberSeatQuery, userID).Scan(
+		&seatID, &payer, &state, &leaving, &row.tier, &row.status, &row.periodEnd, &entitling,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, nil
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("read member seat: %w", err)
 	}
-	dto := &SeatDTO{Role: seatRoleMember, SeatID: seatID, State: "active", CounterpartUserID: payer, Suspended: !entitling}
+	dto := &SeatDTO{
+		Role:              seatRoleMember,
+		SeatID:            seatID,
+		State:             state,
+		CounterpartUserID: payer,
+		LeavingAt:         nullTimeString(leaving),
+		Suspended:         !entitling,
+	}
 	if !entitling {
 		return dto, nil, nil
 	}

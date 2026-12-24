@@ -14,6 +14,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/messages"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -97,7 +98,7 @@ func TestOpsMessageCounterRESTSkipsValidationAndInsertFailures(t *testing.T) {
 	})
 	require.Equal(t, http.StatusBadRequest, invalidResponse.Code)
 
-	_, err := ts.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_fail_ops_message_insert() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced message insert failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -106,7 +107,7 @@ func TestOpsMessageCounterRESTSkipsValidationAndInsertFailures(t *testing.T) {
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_ops_message_insert ON messages;
 			DROP FUNCTION IF EXISTS test_fail_ops_message_insert();
 		`)
@@ -164,6 +165,33 @@ func TestSendMessageSuccess(t *testing.T) {
 	msg := body["message"].(map[string]interface{})
 	assert.Equal(t, ciphertext, msg["content"])
 	assert.Equal(t, user.ID, msg["user_id"])
+}
+
+func TestSendMessageReservationQuotaReturnsStorageCapacity(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "sendmsgquota")
+	serverID := ts.CreateTestServer(t, user.ID, "Quota Server")
+	channelID := ts.CreateTestChannel(t, serverID, "general")
+	var messagesBefore, reservationsBefore int
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM messages`).Scan(&messagesBefore))
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservationsBefore))
+
+	_, err := ownerPool(t).Exec(`UPDATE message_id_reservation_quota
+		SET max_issued = issued`)
+	require.NoError(t, err)
+	w := ts.DoRequest("POST", "/api/v1/messages", map[string]interface{}{
+		"channel_id": channelID, "content": testhelpers.ValidCiphertext(), "key_version": 1,
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusInsufficientStorage, w.Code, w.Body.String())
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	assert.Equal(t, reservationquota.Code, body["code"])
+	assert.Equal(t, reservationquota.Message, body["error"])
+	var messages, reservations int
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM messages`).Scan(&messages))
+	require.NoError(t, ts.DB.QueryRow(`SELECT count(*) FROM message_id_reservations`).Scan(&reservations))
+	assert.Equal(t, messagesBefore, messages)
+	assert.Equal(t, reservationsBefore, reservations)
 }
 
 func TestSendMessageTimedOutMemberForbidden(t *testing.T) {
@@ -265,6 +293,26 @@ func TestGetMessagesSuccess(t *testing.T) {
 	testhelpers.ParseJSON(t, w, &body)
 	messages := body["messages"].([]interface{})
 	assert.GreaterOrEqual(t, len(messages), 1)
+	message := messages[0].(map[string]interface{})
+	assert.NotContains(t, message, "e2ee_format")
+	assert.NotContains(t, message, "request_fingerprint")
+}
+
+func TestGetMessagesExposesStoredFormatWithoutRequestFingerprint(t *testing.T) {
+	ts, user, _, channelID, messageID := setupWithMessage(t)
+	fingerprint := bytes.Repeat([]byte{0x7a}, 32)
+	_, err := ts.DB.Exec(`UPDATE messages SET e2ee_format = 'message-v1', request_fingerprint = $2 WHERE id = $1`, messageID, fingerprint)
+	require.NoError(t, err)
+
+	w := ts.DoRequest("GET", "/api/v1/channels/"+channelID+"/messages", nil, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code)
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	messages := testhelpers.JSONField[[]interface{}](t, body, "messages")
+	require.Len(t, messages, 1)
+	message := testhelpers.JSONElem[map[string]interface{}](t, messages, 0)
+	assert.Equal(t, "message-v1", message["e2ee_format"])
+	assert.NotContains(t, message, "request_fingerprint")
 }
 
 func TestGetMessagesEmpty(t *testing.T) {
@@ -420,7 +468,7 @@ func TestDeleteMessage_CommitFailureRollsBackWithoutBroadcast(t *testing.T) {
 	ts, user, serverID, channelID, msgID := setupWithMessage(t)
 	fileID := insertChannelAttachmentForDeleteTest(t, ts, user.ID, channelID, msgID)
 	conn := dialPurgeObserver(t, ts, user, serverID, channelID)
-	_, err := ts.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_message_delete_commit() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced message delete commit failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -430,7 +478,7 @@ func TestDeleteMessage_CommitFailureRollsBackWithoutBroadcast(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_message_delete_commit()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_message_delete_commit ON messages;
 			DROP FUNCTION IF EXISTS test_reject_message_delete_commit()`)
 		require.NoError(t, cleanupErr)
@@ -447,7 +495,7 @@ func TestDeleteMessage_CommitFailureRollsBackWithoutBroadcast(t *testing.T) {
 	require.NoError(t, ts.DB.QueryRow(`SELECT deleted_at FROM media_files WHERE id = $1`, fileID).Scan(&deletedAt))
 	assert.False(t, deletedAt.Valid, "commit failure must not retire media")
 
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		DROP TRIGGER IF EXISTS test_reject_message_delete_commit ON messages;
 		DROP FUNCTION IF EXISTS test_reject_message_delete_commit()`)
 	require.NoError(t, err)

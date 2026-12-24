@@ -67,8 +67,7 @@ func CleanupTokensForSession(ctx context.Context, rdb *redis.Client, log *logger
 	shortID := redactSessionID(sessionID)
 
 	var deleted int
-	for iter.Next(ctx) {
-		key := iter.Val()
+	for key := range iter.Vals(ctx) {
 		if err := rdb.Del(ctx, key).Err(); err != nil {
 			if log != nil {
 				log.With("event", "attestation.cleanup_del_failed",

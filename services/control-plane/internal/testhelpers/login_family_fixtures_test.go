@@ -143,7 +143,7 @@ func TestAccessOnlyFamilyFixtures_DisposableCleanupRestoresIsolation(t *testing.
 		require.NoError(t, err)
 		// Choose active initial state in this disposable fixture, without invoking
 		// production activation or mutating an existing active floor to prepared.
-		_, err = testdb.ExecReplica(db, `TRUNCATE login_family_rollout`)
+		_, err = testdb.ExecReplica(testdb.AdminDB(t), `TRUNCATE login_family_rollout`)
 		require.NoError(t, err)
 		_, err = db.Exec(`INSERT INTO login_family_rollout(id,activated_at,receipt) VALUES(TRUE,clock_timestamp(),'{}')`)
 		require.NoError(t, err)
@@ -154,7 +154,7 @@ func TestAccessOnlyFamilyFixtures_DisposableCleanupRestoresIsolation(t *testing.
 		var retained int
 		require.NoError(t, db.QueryRow(`SELECT count(*) FROM login_family_sids WHERE user_id=$1`, user.ID).Scan(&retained))
 		require.Equal(t, 1, retained, "user deletion deliberately retains family evidence")
-		require.NoError(t, testdb.TruncateAllTables(db))
+		require.NoError(t, testdb.TruncateAllTables(testdb.AdminDB(t)))
 		rows, err := db.Query(`
 			SELECT 'login_family_sids', count(*) FROM login_family_sids
 			UNION ALL SELECT 'login_families', count(*) FROM login_families

@@ -1,6 +1,6 @@
 ---
 name: feedback-analyst
-description: "Groups supplied issue or feedback records by symptom and identifies possible duplicates for the caller."
+description: "Clusters feedback records and duplicates."
 tools: []
 mainAgent: false
 subagent: true
