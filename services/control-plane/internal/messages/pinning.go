@@ -474,18 +474,14 @@ func (h *Handler) UnpinMessage(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgUnpinFailed})
 		return
 	}
-	if rowsAffected == 0 {
-		if err := tx.Commit(); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgUnpinFailed})
-			return
-		}
-		// Already unpinned — idempotent success
-		c.JSON(http.StatusOK, gin.H{"message_id": messageID, "already_unpinned": true})
-		return
-	}
 	if err := tx.Commit(); err != nil {
 		h.log.Error(errMsgUnpinFailed, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgUnpinFailed})
+		return
+	}
+	if rowsAffected == 0 {
+		// Already unpinned — idempotent success
+		c.JSON(http.StatusOK, gin.H{"message_id": messageID, "already_unpinned": true})
 		return
 	}
 
