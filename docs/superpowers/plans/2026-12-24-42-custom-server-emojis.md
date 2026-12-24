@@ -8,9 +8,9 @@
 
 ## Tasks
 
-### Task 1: Migration `000259_create_server_emojis` (`@database-migration`)
-- Create `services/control-plane/migrations/000259_create_server_emojis.up.sql` (`server_emojis` table with `uploader_id` FK before `server_id` FK, lowercase `name` check, indexes, metadata-only `VARCHAR(64)` widening on `message_reactions.emoji` and `dm_message_reactions.emoji` with `-- squawk-ignore changing-column-type`).
-- Create `services/control-plane/migrations/000259_create_server_emojis.down.sql` (guarded `ACCESS EXCLUSIVE` lock + emptiness check with `restrict_violation`).
+### Task 1: Migration `000261_create_server_emojis` (`@database-migration`)
+- Create `services/control-plane/migrations/000261_create_server_emojis.up.sql` (`server_emojis` table with `uploader_id` FK before `server_id` FK, lowercase `name` check, indexes, metadata-only `VARCHAR(64)` widening on `message_reactions.emoji` and `dm_message_reactions.emoji` with `-- squawk-ignore changing-column-type`).
+- Create `services/control-plane/migrations/000261_create_server_emojis.down.sql` (guarded `ACCESS EXCLUSIVE` lock + emptiness check with `restrict_violation`).
 - Update `services/control-plane/migrations/README.md`.
 
 ### Task 2: Entitlements, Models & Step-Up Purposes (inline)
@@ -38,7 +38,7 @@
 - Update `packages/protocol/src/renderer/types/ws-events.ts` (`CustomEmojiSummarySchema`, `ServerEmojiPayloadSchema`, `ReactionSummarySchema.custom_emoji`, `server_emoji_{created,updated,deleted}`).
 
 ### Task 7: Dedicated Test Suite (`@test-writer`)
-- Unit & integration tests across `entitlements`, `models`, `media`, `database` (`migration_000259_test.go`), `emojis`, `messages`, `api`, and `packages/protocol`.
+- Unit & integration tests across `entitlements`, `models`, `media`, `database` (`migration_000261_test.go`), `emojis`, `messages`, `api`, and `packages/protocol`.
 
 ---
 
@@ -47,11 +47,11 @@
 cd services/control-plane
 go vet ./...
 go test ./internal/entitlements/... ./internal/stepup/... ./internal/models/... ./internal/media/... ./internal/emojis/... ./internal/messages/... ./internal/dm/... ./internal/api/...
-go test ./internal/database/... -run TestMigration000259
+go test ./internal/database/... -run TestMigration000261
 
 cd ../..
 bash scripts/api/check-openapi-coverage.sh
-pre-commit run squawk --files services/control-plane/migrations/000259_create_server_emojis.up.sql
+pre-commit run squawk --files services/control-plane/migrations/000261_create_server_emojis.up.sql
 npm test --workspace=@concord-voice/protocol
 npm run typecheck
 npm run lint

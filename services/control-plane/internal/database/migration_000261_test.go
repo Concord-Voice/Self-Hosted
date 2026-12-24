@@ -26,16 +26,16 @@ func columnMaxLen(t *testing.T, db *sql.DB, tableName, columnName string) int {
 	return maxLen
 }
 
-func TestMigration000259_UpDownUpAndSchemaInvariants(t *testing.T) {
+func TestMigration000261_UpDownUpAndSchemaInvariants(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
-	up259 := migrationReadFile(t, "../../migrations/000259_create_server_emojis.up.sql")
-	down259 := migrationReadFile(t, "../../migrations/000259_create_server_emojis.down.sql")
+	up261 := migrationReadFile(t, "../../migrations/000261_create_server_emojis.up.sql")
+	down261 := migrationReadFile(t, "../../migrations/000261_create_server_emojis.down.sql")
 
 	var exists bool
 	require.NoError(t, db.QueryRow(`SELECT to_regclass('public.server_emojis') IS NOT NULL`).Scan(&exists))
-	require.True(t, exists, "server_emojis table must exist after 000259 up")
+	require.True(t, exists, "server_emojis table must exist after 000261 up")
 	assert.Equal(t, 64, columnMaxLen(t, db, "message_reactions", "emoji"))
 	assert.Equal(t, 64, columnMaxLen(t, db, "dm_message_reactions", "emoji"))
 
@@ -46,9 +46,9 @@ func TestMigration000259_UpDownUpAndSchemaInvariants(t *testing.T) {
 
 	uid := uuid.New()
 	serverID := uuid.New()
-	_, err = tx.Exec(`INSERT INTO users (id, username, email, password_hash) VALUES ($1, 'mig259u', 'mig259u@example.com', 'h')`, uid)
+	_, err = tx.Exec(`INSERT INTO users (id, username, email, password_hash) VALUES ($1, 'mig261u', 'mig261u@example.com', 'h')`, uid)
 	require.NoError(t, err)
-	_, err = tx.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'Mig259 Server', $2)`, serverID, uid)
+	_, err = tx.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'Mig261 Server', $2)`, serverID, uid)
 	require.NoError(t, err)
 
 	emojiID := uuid.New()
@@ -73,26 +73,26 @@ func TestMigration000259_UpDownUpAndSchemaInvariants(t *testing.T) {
 	require.NoError(t, tx.Rollback())
 
 	// Clean down -> up round-trip on an empty table/columns.
-	_, err = db.Exec(down259)
+	_, err = db.Exec(down261)
 	require.NoError(t, err)
 	require.NoError(t, db.QueryRow(`SELECT to_regclass('public.server_emojis') IS NOT NULL`).Scan(&exists))
-	assert.False(t, exists, "server_emojis must be dropped after clean 000259 down")
+	assert.False(t, exists, "server_emojis must be dropped after clean 000261 down")
 	assert.Equal(t, 32, columnMaxLen(t, db, "message_reactions", "emoji"))
 	assert.Equal(t, 32, columnMaxLen(t, db, "dm_message_reactions", "emoji"))
 
-	_, err = db.Exec(up259)
+	_, err = db.Exec(up261)
 	require.NoError(t, err)
 	require.NoError(t, db.QueryRow(`SELECT to_regclass('public.server_emojis') IS NOT NULL`).Scan(&exists))
-	assert.True(t, exists, "server_emojis must exist after re-applying 000259 up")
+	assert.True(t, exists, "server_emojis must exist after re-applying 000261 up")
 	assert.Equal(t, 64, columnMaxLen(t, db, "message_reactions", "emoji"))
 	assert.Equal(t, 64, columnMaxLen(t, db, "dm_message_reactions", "emoji"))
 }
 
-func TestMigration000259_DownGuardsRestrictViolation(t *testing.T) {
+func TestMigration000261_DownGuardsRestrictViolation(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
-	down259 := migrationReadFile(t, "../../migrations/000259_create_server_emojis.down.sql")
+	down261 := migrationReadFile(t, "../../migrations/000261_create_server_emojis.down.sql")
 
 	assertRestrictViolation := func(t *testing.T, err error) {
 		t.Helper()
@@ -110,7 +110,7 @@ func TestMigration000259_DownGuardsRestrictViolation(t *testing.T) {
 		uid := uuid.New()
 		serverID := uuid.New()
 		emojiID := uuid.New()
-		_, err = tx.Exec(`INSERT INTO users (id, username, email, password_hash) VALUES ($1, 'mig259g1', 'mig259g1@example.com', 'h')`, uid)
+		_, err = tx.Exec(`INSERT INTO users (id, username, email, password_hash) VALUES ($1, 'mig261g1', 'mig261g1@example.com', 'h')`, uid)
 		require.NoError(t, err)
 		_, err = tx.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'Guard Srv', $2)`, serverID, uid)
 		require.NoError(t, err)
@@ -120,7 +120,7 @@ func TestMigration000259_DownGuardsRestrictViolation(t *testing.T) {
 		`, emojiID, serverID, "emojis/"+serverID.String()+"/"+emojiID.String(), uid)
 		require.NoError(t, err)
 
-		_, err = tx.Exec(down259)
+		_, err = tx.Exec(down261)
 		assertRestrictViolation(t, err)
 	})
 
@@ -133,7 +133,7 @@ func TestMigration000259_DownGuardsRestrictViolation(t *testing.T) {
 		serverID := uuid.New()
 		channelID := uuid.New()
 		msgID := uuid.New()
-		_, err = tx.Exec(`INSERT INTO users (id, username, email, password_hash) VALUES ($1, 'mig259g2', 'mig259g2@example.com', 'h')`, uid)
+		_, err = tx.Exec(`INSERT INTO users (id, username, email, password_hash) VALUES ($1, 'mig261g2', 'mig261g2@example.com', 'h')`, uid)
 		require.NoError(t, err)
 		_, err = tx.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'Guard Srv 2', $2)`, serverID, uid)
 		require.NoError(t, err)
@@ -145,7 +145,7 @@ func TestMigration000259_DownGuardsRestrictViolation(t *testing.T) {
 			uuid.New(), msgID, uid, "custom:"+uuid.NewString())
 		require.NoError(t, err)
 
-		_, err = tx.Exec(down259)
+		_, err = tx.Exec(down261)
 		assertRestrictViolation(t, err)
 	})
 
@@ -157,7 +157,7 @@ func TestMigration000259_DownGuardsRestrictViolation(t *testing.T) {
 		uid := uuid.New()
 		convID := uuid.New()
 		msgID := uuid.New()
-		_, err = tx.Exec(`INSERT INTO users (id, username, email, password_hash) VALUES ($1, 'mig259g3', 'mig259g3@example.com', 'h')`, uid)
+		_, err = tx.Exec(`INSERT INTO users (id, username, email, password_hash) VALUES ($1, 'mig261g3', 'mig261g3@example.com', 'h')`, uid)
 		require.NoError(t, err)
 		_, err = tx.Exec(`INSERT INTO dm_conversations (id, created_by) VALUES ($1, $2)`, convID, uid)
 		require.NoError(t, err)
@@ -167,12 +167,12 @@ func TestMigration000259_DownGuardsRestrictViolation(t *testing.T) {
 			uuid.New(), msgID, uid, "custom:"+uuid.NewString())
 		require.NoError(t, err)
 
-		_, err = tx.Exec(down259)
+		_, err = tx.Exec(down261)
 		assertRestrictViolation(t, err)
 	})
 }
 
-func TestMigration000259_ForeignKeyCascades(t *testing.T) {
+func TestMigration000261_ForeignKeyCascades(t *testing.T) {
 	db, _ := testdb.SetupTestDB(t)
 
 	ownerID := testdb.CreateUser(t, db)
