@@ -5,6 +5,8 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,7 +14,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phonedispatch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/google/uuid"
 	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
@@ -121,19 +122,39 @@ func TestPhoneRefusedRetryKeepsTheEarlierCode(t *testing.T) {
 	require.NoError(t, err, "the earlier code still works")
 }
 
-func TestPhoneRefusedLoginSendCanBeRepeated(t *testing.T) {
-	ts, _, user, _, _ := phoneRecoveryFixture(t, nil)
-	provider := &refusingPhoneDelivery{refusal: &phoneverify.Rejection{Reason: phoneverify.ReasonOptedOut, Code: 21610}}
-	provider.sid = "VEaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	engine := phoneReplica(t, ts, provider)
-	request := mfa.PhoneChallengeStart{UserID: user.ID, CredentialEpoch: fixturePhoneEpoch(t, ts, user.ID),
-		ChallengeJTI: uuid.NewString(), Purpose: mfa.PhonePurposeLogin, Route: config.PhoneMFARouteText}
-	_, err := engine.StartChallenge(t.Context(), request)
-	require.ErrorIs(t, err, phoneverify.ErrRejected)
-	provider.refusal = nil
-	op, err := engine.StartChallenge(t.Context(), request)
-	require.NoError(t, err, "the same challenge can send again")
-	assert.NotEmpty(t, op.ID)
+func TestPhoneRefusedChallengeSendCanSwitchRoute(t *testing.T) {
+	for _, purpose := range []string{"login", "recovery"} {
+		t.Run(purpose, func(t *testing.T) {
+			ts, provider, user, _, challenge := phoneRecoveryFixture(t, nil)
+			if purpose == "login" {
+				login := ts.DoRequest(http.MethodPost, urlAuthLogin, map[string]any{"email": user.Email, "password": testPassword}, nil)
+				require.Equal(t, http.StatusOK, login.Code, login.Body.String())
+				var body struct {
+					Token string `json:"mfa_challenge_token"`
+				}
+				testhelpers.ParseJSON(t, login, &body)
+				challenge = body.Token
+			}
+			_, err := ts.DB.Exec(`INSERT INTO phone_mfa_consent_events
+				(consent_id,user_id,factor_id,destination_digest,action,route,consent_version,terms_url,privacy_url,retention_days)
+				SELECT $2,user_id,factor_id,destination_digest,action,'whatsapp',consent_version,terms_url,privacy_url,retention_days
+				FROM phone_mfa_consent_events WHERE user_id=$1 AND action='grant' AND route='text'`, user.ID, uuid.NewString())
+			require.NoError(t, err)
+			send := func(route string) *httptest.ResponseRecorder {
+				return ts.DoRequest(http.MethodPost, phoneRecoveryPhoneSendPath,
+					map[string]string{"mfa_challenge_token": challenge, "route": route}, nil)
+			}
+
+			provider.refuse = &phoneverify.Rejection{Reason: phoneverify.ReasonRouteUnavailable, Code: 60223}
+			refused := send("text")
+			require.Equal(t, http.StatusUnprocessableEntity, refused.Code, refused.Body.String())
+			assert.Contains(t, refused.Body.String(), `"code":"phone_route_unavailable"`)
+
+			provider.refuse = nil
+			switched := send("whatsapp")
+			require.Equal(t, http.StatusAccepted, switched.Code, switched.Body.String())
+		})
+	}
 }
 
 // hookedPhoneDelivery runs a step while a refused send is in flight.
@@ -153,6 +174,10 @@ func TestPhoneRefusalThatCannotBeRecordedKeepsTheFence(t *testing.T) {
 		"release blocked until it ends": `SELECT 1 FROM phone_mfa_operations FOR UPDATE`,
 	} {
 		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(previous) })
 			provider := &hookedPhoneDelivery{refusingPhoneDelivery: refusingPhoneDelivery{refusal: landline}}
 			ts, engine, request, ctx := newDispatchContractFixture(t, provider)
 			tx, err := ts.DB.Begin()
@@ -172,6 +197,8 @@ func TestPhoneRefusalThatCannotBeRecordedKeepsTheFence(t *testing.T) {
 			require.NoError(t, ts.DB.QueryRow(`SELECT safe_reuse_after > clock_timestamp()+interval '1 hour'
 				FROM phone_mfa_destination_claims`).Scan(&fenced))
 			assert.True(t, fenced)
+			assert.Contains(t, logs.String(), "provider_code=60205", "the refusal is logged even when it cannot be recorded")
+			assert.Equal(t, name != "revoked during the send", strings.Contains(logs.String(), "phone_dispatch_cancel_commit"))
 		})
 	}
 }
@@ -202,4 +229,25 @@ func TestPhoneSetupReportsTheRefusalReason(t *testing.T) {
 	}, testhelpers.AuthHeaders(user.AccessToken))
 	require.Equal(t, http.StatusUnprocessableEntity, response.Code, response.Body.String())
 	assert.Contains(t, response.Body.String(), `"code":"phone_number_unsupported"`)
+
+	provider.refusal = nil
+	provider.sid = "VE0123456789abcdef0123456789abcdef"
+	code, err = totp.GenerateCode(secret, time.Now().Add(30*time.Second))
+	require.NoError(t, err)
+	response = ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/setup", map[string]any{
+		"password": testPassword, "mfa_code": code, "phone": "+14155550123", "route": "text",
+		"consent_version": ts.Config.PhoneMFA.ConsentVersion, "consented": true,
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusCreated, response.Code, response.Body.String())
+	var operation struct {
+		ID string `json:"enrollment_id"`
+	}
+	testhelpers.ParseJSON(t, response, &operation)
+	readyPhoneResend(t, ts, operation.ID)
+	provider.refusal = &phoneverify.Rejection{Reason: phoneverify.ReasonRateLimited, Code: 20429}
+	response = ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/retry",
+		map[string]any{"enrollment_id": operation.ID, "route": "text"}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusTooManyRequests, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), `"code":"phone_rate_limited"`)
+	assert.Equal(t, "30", response.Header().Get("Retry-After"))
 }

@@ -494,9 +494,19 @@ func (p *PhoneOperations) recordSend(ctx context.Context, d phoneDispatch, chann
 // deadline. A canceled first attempt releases the signed challenge for a fresh
 // request. A refused retry stays counted and starts the normal cooldown.
 func (p *PhoneOperations) releaseSend(ctx context.Context, d phoneDispatch, rejection *phoneverify.Rejection) error {
+	if rejection != nil {
+		// Operators need the provider code; the number and account stay out.
+		slog.Default().Warn("Phone provider refused a send",
+			"failure_class", "phone_provider_rejected", "reason", rejection.Reason, "provider_code", rejection.Code, "route", d.route)
+	}
+	unrecorded := func(err error) error {
+		slog.Default().Error("Phone dispatch cancellation not committed",
+			"failure_class", "phone_dispatch_cancel_commit", "dispatch_id", d.nonce, "revision", d.revision, "error", err)
+		return ErrPhoneMFAUncertain
+	}
 	tx, err := p.beginTx(ctx)
 	if err != nil {
-		return ErrPhoneMFAUncertain
+		return unrecorded(err)
 	}
 	defer rollbackPhone(tx)
 	retry := d.priorReuse != nil
@@ -514,11 +524,11 @@ func (p *PhoneOperations) releaseSend(ctx context.Context, d phoneDispatch, reje
 			AND state='issuing' AND dispatch_state='in_flight'`, d.id, d.nonce, p.generationID, retry,
 		rejection != nil, int(phoneOperationCooldown.Seconds()))
 	if err != nil {
-		return ErrPhoneMFAUncertain
+		return unrecorded(err)
 	}
 	matched, err := result.RowsAffected()
 	if err != nil {
-		return ErrPhoneMFAUncertain
+		return unrecorded(err)
 	}
 	// Cleanup can remove an expired operation while its worker is asleep.
 	// An unmatched live operation or a transferred claim must remain untouched.
@@ -528,19 +538,14 @@ func (p *PhoneOperations) releaseSend(ctx context.Context, d phoneDispatch, reje
 			AND ($6 OR NOT EXISTS (SELECT 1 FROM phone_mfa_operations WHERE operation_id=$3))`,
 		phoneServiceNamespace, d.digest, d.id, p.generationID, d.priorReuse, matched == 1)
 	if err != nil {
-		return ErrPhoneMFAUncertain
+		return unrecorded(err)
 	}
 	if err = tx.Commit(); err != nil {
-		slog.Default().Error("Phone dispatch cancellation not committed",
-			"failure_class", "phone_dispatch_cancel_commit", "dispatch_id", d.nonce, "revision", d.revision, "error", err)
-		return ErrPhoneMFAUncertain
+		return unrecorded(err)
 	}
 	if rejection == nil {
 		return ErrPhoneMFAUnavailable
 	}
-	// Operators need the provider code; the number and account stay out.
-	slog.Default().Warn("Phone provider refused a send",
-		"failure_class", "phone_provider_rejected", "reason", rejection.Reason, "provider_code", rejection.Code, "route", d.route)
 	if matched != 1 {
 		// The operation was revoked or removed during the send. Its fence can
 		// remain, so do not report that the number is free.

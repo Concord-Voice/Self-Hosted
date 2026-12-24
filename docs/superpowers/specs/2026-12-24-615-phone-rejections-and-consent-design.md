@@ -1,6 +1,7 @@
 # Phone MFA: provider rejections and consent records (#615)
 
-**Status:** design, not built. **Ships as:** PR A (rejections), then PR B (consent record).
+**Status:** PR A (rejections) built in #832; PR B (consent record) not built.
+Section 1.A and the code references in section 5 describe the code before #832.
 Paths are relative to `services/control-plane/` unless they start with `docs/`.
 
 ## 1. Problem
