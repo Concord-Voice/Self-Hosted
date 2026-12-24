@@ -5391,7 +5391,9 @@ paths:
         A 202 promises nothing. The answer is the same for every body, malformed and oversize ones
         included, and does not say whether the account exists, has a pending change, or whether
         the cancel was accepted. Send the same bytes again after 1, 3, 10 and 30 seconds and then
-        every minute, until the authority reports a final status or the cancel expires.
+        every minute, until the authority reports a final status or the cancel expires. A cancel
+        that expires more than 11 minutes ahead by the server's clock is dropped until it is in
+        range.
 
 
         With the account authority client unset, the route answers 404 `authority_not_configured`.

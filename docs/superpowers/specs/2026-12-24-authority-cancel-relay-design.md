@@ -33,14 +33,16 @@ No migration, environment variable or dependency.
 1. **One answer.** Every body that passes the IP limit gets the same 202, malformed and oversize ones included. A 400 would be a second answer to keep free of account state, and the client does nothing with it.
 2. **The reply comes first.** The handler reads the body, queues it and answers. Decoding, lookup, checks, signing and sending run after it. The authority design lists the 202 after the checks, but no check changes it, and a reply that waited for a live read would tell a stranger that the account has a pending change.
 3. **The signature is checked before the mark.** The relay verifies `sig_current_root` under the root of the verified head, as the authority does. Without this, anyone who knows the head's digest could hold the account's in-flight mark and use up its bucket, and so block the owner.
-4. **An expired cancel is dropped.** The authority judges a cancel's expiry against the CP's assertion time, so it would record `expired`. That record would also be the final answer for the stored copy of the same request, whose earlier assertion could still commit (decision 9). It also stops the replay of an old captured cancel.
+4. **A cancel that is expired, or expires more than 660 s after its receipt, is dropped.** The authority judges a cancel's expiry against the CP's assertion time, so it would record `expired` or `expiry_out_of_range`. That record would also be the final answer for the stored copy of the same request, whose earlier assertion could still commit (decision 9), and for a repeat that a fast device clock put out of range by seconds. It also stops the replay of an old captured cancel.
 5. **One check, one atomic mark.** The checks read one immutable head and do no I/O. The mark is one `LoadOrStore`. Nothing another request does can change a check's result, so this equals one critical section. No live read happens after the checks.
 6. **`Unknown` and `Unverified` take a live read; `Outside` takes none.** `Member` takes one only when the digest differs, because the head may have moved. A bad signature under a matching digest is final: the digest fixes the root, so a new read cannot help.
 7. **The live read belongs to the monitor.** It has the chain head to extend and the verification code. The query slice will use the same function and thus the same budget. It never writes to the set: `Pass` stays the only writer.
 8. **The relay has no database.** It gets the outbox write as a function from `startup`, which already imports `outbox`.
 9. **The outbox row is written after the send, as a normal pending row.** The worker sends it once more, the authority returns the stored outcome, and the row resolves with the existing events. This needs no new code in `outbox`, and it is also the durable retry when all three attempts failed. The cost is one extra request per cancel.
-10. **The mark ends with the send, before the outbox write.** A database that hangs must not hold up the next cancel.
-11. **Refusals leave no trace.** No log line, event or metric says that a relayed body was dropped, or why. Only failures after the signature check, and a live read that fails, are logged (§ 9).
+10. **The mark ends with the send, before the outbox write.** A database that hangs must not hold up the next cancel. The driver can outlast the write's time limit, so at most 16 workers may wait for the database.
+11. **Refusals leave no trace.** No log line, event or metric says that a relayed body was dropped, or why. Only failures after the signature check, a live read that fails or does not verify, and a worker's panic are logged (§ 9).
+12. **A cancel that the authority must refuse is not counted.** The relay drops one that the head rules out before the mark and the bucket. A 409, for a request id that was used before, is taken off the bucket again and is not stored. Only a holder of the root can sign either, and a thief could otherwise use up the account's minute without cancelling, and so keep the owner out.
+13. **Every well-formed body costs one signature check.** Without a matching head the relay checks the signature against a decoy root and drops the body. Otherwise the work after the reply, seen in the latency of the next request, would show a pending change.
 
 ## 4. Packages and signatures
 
@@ -99,7 +101,7 @@ Everything not listed here stands as designed.
 | The new `Read` calls the existing unexported `read`, which `Pass` uses | One verification path, with the same freshness rule |
 | The guard "only `startup` imports `monitor`" stays as it is | `startup` adapts, so the widening that the monitor spec expected is not needed |
 
-`Read` runs one read per account at a time, and later callers wait for its result. The result is reused for 1 s, so a flood of bad cancels cannot use up the owner's read. Each new read takes one token from the budget of 5 a second with a burst of 5, or answers `Unknown` at once. The token bucket is about 12 lines here, because `golang.org/x/time` is not a dependency. A read lasts at most 10 s, takes at most one history page like the pass, and raises the pass's signals.
+`Read` runs one read per account at a time, and later callers wait for its result. The result is reused for 1 s, so a flood of bad cancels for one account causes one read a second, and the owner's cancel uses the same result. The relay limits how many workers wait (§ 7). Each new read takes one token from the budget of 5 a second with a burst of 5, or answers `Unknown` at once. The token bucket is about 12 lines here, because `golang.org/x/time` is not a dependency. A read lasts at most 10 s, takes at most one history page like the pass, and raises the pass's signals.
 
 ## 6. The pipeline
 
@@ -112,9 +114,9 @@ Everything not listed here stands as designed.
 
 **Worker.** Every "drop" ends the job in silence.
 
-5. `ac.CheckRelay`. Drop a malformed body, another operation, the form without `sig_current_root`, and an intent whose `expires_at_ms` is not later than the time of receipt.
-6. `Heads.Cached`. No head and no `ask`: drop, with no I/O.
-7. Check the cached head, if there is one, in the order below. When there is none, or its digest differs, call `Heads.Read` once and check that head instead. Drop on any other failure:
+5. `ac.CheckRelay`. Drop a malformed body, another operation, the form without `sig_current_root`, and an intent whose `expires_at_ms` is not later than the time of receipt, or is more than 660 s after it.
+6. `Heads.Cached`. No head and no `ask`: check the signature against the decoy root and drop, with no I/O.
+7. Check the cached head, if there is one, in the order below. When there is none, or its digest differs, call `Heads.Read` once and check that head instead, or drop when 32 workers already wait for a live read. Drop on any other failure, after the signature check of the decoy root:
 
    | Check | Condition |
    |---|---|
@@ -122,12 +124,13 @@ Everything not listed here stands as designed.
    | Digest | `expected_head_digest` equals the head's entry digest |
    | Operation | The head's last operation is not `recover`. The authority refuses a root cancel there |
    | Realm | The intent names the head's realm |
+   | Positions | `expected_seq`, `expected_recovery_gen` and `predecessor_root_digest` are the head's, no position of another operation is filled, and the root is not revoked |
    | Signature | `sig_current_root` verifies under the head's `active_root` over the intent digest, role `current-root` |
 
 8. Set the account's in-flight mark. Drop if it is already set.
 9. Redis bucket for the account: 30 a minute, `INCR` and `EXPIRE NX` in one `MULTI`, 2 s limit. Past the limit: clear the mark and drop. A Redis error admits the cancel.
 10. `relaysign.RelayCancelSign` with the time of receipt. On an error, such as a closed signing fence: clear the mark, log, end.
-11. Send on the cancel connection: at most 3 attempts in 30 s, with the same bytes, 1 s and 3 s apart. A 200, 400 or 409 ends it. Any other status or an error is tried again. Then clear the mark.
+11. Send on the cancel connection: at most 3 attempts in 30 s, with the same bytes, 1 s and 3 s apart. A 200, 400 or 409 ends it. Any other status or an error is tried again. After a 409, take the cancel off the bucket. Then clear the mark. A 409 ends the job here.
 12. `Record` the signed bytes, 5 s limit. A failure is logged and changes nothing.
 
 The client is expected to repeat identical bytes after 1, 3, 10 and 30 s and then every minute. So every drop above, a restart included, is repaired by the next attempt.
@@ -142,6 +145,7 @@ All bounds are constants. Nothing is persisted but the outbox row.
 | Requests per source | 60 a minute, in Redis | 429 |
 | Queue and workers | 64 queued, 64 running: about 1 MiB of bodies | 202, dropped |
 | Workers that wait for a live read | 32, half of them | 202, dropped. A cancel of a head in memory needs no read and still has workers |
+| Workers that wait for the database | 16, a quarter of them | The cancel was sent. Its row is lost, and logged |
 | In-flight marks | One per account, at most one per worker | 202, dropped |
 | Signed cancels per account | 30 a minute, in Redis | 202, dropped |
 | Live reads | 5 a second, burst 5, for the whole process; 1 a second per account; 10 s each | No read, dropped |
@@ -161,16 +165,18 @@ The two new lanes have their own slots and pools, as the existing ones do. `outb
 | Authority unreachable | Live reads fail, so an account that is not a `Member` is dropped. A `Member`'s cancel is tried 3 times, then stored, and the worker keeps trying |
 | Signing fence closed, trust halted or unreadable | Nothing is signed or stored. The client's next attempt after the fence opens goes through |
 | The answer is lost after the commit | The next attempt or the worker gets the stored outcome |
-| Held head | Forwarded. The authority refuses it as `held` |
-| 400 or 409 from the authority | The send ends. The worker's copy gets the same answer and raises the existing event |
+| Held head | Forwarded. The authority refuses it as `held`, which is final for its request id. After the hold ends the client needs a new cancel |
+| 400 from the authority | The send ends. The worker's copy gets the same answer and raises the existing event |
+| 409 from the authority | The send ends. Nothing is counted or stored |
 | Two CP processes during a cutover | Each has its own marks. The authority deduplicates by request id |
+| A worker panics | The job ends, the account's mark is cleared and `authority_relay_panic` is logged. The server and the other jobs go on |
 | Shutdown | Queued and running jobs end, and their cancels are not stored. The client's next attempt repairs it |
 
 ## 9. What can be learned
 
 - **A caller.** Status, body and headers do not depend on the account. The only other answers are 404 (configuration), 429 (the source) and 403 (a web origin). Whether the account exists, has a pending change, or accepted the cancel is not visible, and neither is a full queue.
-- **A timing measurement.** Before the reply the handler does the same work for every body of one size: a read, a queue attempt and a write. It reads no account state.
-- **A log.** The access log and the request metrics show the same line for every 202, and a 429 raises only the limiter's existing event. Refusals add nothing. Four classes, each windowed to one line a minute with no request id, say only that some authentic cancel met a fault: `authority_relay_limit`, `authority_relay_sign`, `authority_relay_send` and `authority_relay_record`. A failed live read uses the monitor's `authority_monitor_read`, which the pass also uses. No line carries an account id, a request id, a digest, or any byte of the intent.
+- **A timing measurement.** Before the reply the handler does the same work for every body of one size: a read, a queue attempt and a write. It reads no account state. After it, every well-formed body costs one signature check (decision 13).
+- **A log.** The access log and the request metrics show the same line for every 202, and a 429 raises only the limiter's existing event. Refusals add nothing. Five classes, each windowed to one line a minute with no request id, report faults. Four say only that some authentic cancel met one: `authority_relay_limit`, `authority_relay_sign`, `authority_relay_send` and `authority_relay_record`. The fifth, `authority_relay_panic`, says that a worker panicked, which any body may have caused. A live read raises the monitor's signals, which the pass also raises: `authority_monitor_read`, `authority_monitor_retry`, `authority_monitor_refused` with the event `authority_head_refused`, and `authority_head_rollback`. The rollback line carries the request id of the retained head. No other line carries a request id, and no line carries an account id, a digest, or any byte of the intent.
 - **The operator.** The outbox row names the account and the request, as for every operation. The Redis bucket key names the account for one minute.
 - **The network between the CP and the authority.** A request on the cancel connection means that an authentic cancel exists.
 
@@ -193,11 +199,14 @@ Fixtures come from `authoritytest` with real P-384 points. Each guard and each c
 | State | An active head, and one past its activation time. Controls: pending, disputed and pending erase |
 | Digest | An older digest: exactly one live read, no send. Control: a head that moved since the pass is found by the live read and forwarded |
 | Operation | A pending `recover`: zero requests |
-| Realm, expiry | Another realm. Expired at the time of receipt; control 1 ms later. An expired copy never reaches the authority while its stored row is pending |
+| Realm, positions, expiry | Another realm. Another sequence, generation or predecessor; a revoked root. Expired at the time of receipt; control 1 ms later. More than 660 s ahead; control 1 ms less. An expired copy never reaches the authority while its stored row is pending |
 | Signature | Another root, the candidate root, another role: no mark, no bucket use, no live read when the digest matches |
 | In flight | Two at once: one send. The mark clears after a 200, after three failures, after a sign error and after a bucket refusal. It is clear while `Record` hangs |
 | Bucket | The 31st in a minute; control the 30th. A dead Redis admits |
 | Budget | The 6th account in one instant gets no read; control the 5th. 100 bad cancels of one account in 1 s: one read, and the owner's cancel in the same second is sent |
+| Hanging database | 16 hanging records: the next cancel is still sent, and its worker returns |
+| Conflict | A 409 leaves the bucket as it was and stores nothing; control: a 200 counts and is stored |
+| Reading workers | 32 hanging live reads: the owner's cancel of a head in memory is still sent |
 
 - **Uniform reply.** With the authority, the monitor and the workers all blocked, the handler still answers. A full queue answers the same bytes.
 - **Send.** The bytes of all attempts are identical. A 503 and then a 200: two attempts. A 400 ends at one. The 30 s limit holds against a node that never answers. The relay sends with `Record` failing. The row that `RecordCancel` stores is resolved by the worker, and a second record of the same key changes nothing.
@@ -211,9 +220,9 @@ Fixtures come from `authoritytest` with real P-384 points. Each guard and each c
 1. **A new pending head can read `Outside` for up to one pass**, usually 35 s. The client's repeats cover it. `Observe` closes it.
 2. **A head more than 100 entries ahead of what the process holds cannot be verified**, so its cancel is not forwarded: after a restart, or when a thief adds that many entries between two reads. Enrolled accounts have one entry today. The first operation that adds entries must read more pages and limit the entries of one account.
 3. **A list that leaves a pending account out drops its cancel in silence** (monitor spec, residual 5). The signed list closes it, and must land with the first operation that can leave a head pending.
-4. **While the list is `Unknown`, a flood can use up the live-read budget** and delay an owner. It cannot use the cancel connection. The query slice will share this budget, so its reply must not show that the budget is empty.
+4. **A flood can use up the live reads** and delay an owner whose cancel needs one: for a head that moved since the last pass, for one pass, or longer when more than 64 accounts are pending. While the list is `Unknown` it can spend the budget. While a read is slow it can also hold the 32 workers that may wait for one, even with a complete list, by naming a listed account with a wrong digest. A cancel that matches a head in memory needs no read, and a flood cannot use the cancel connection. The budget also shows who is pending: a body that names a listed account takes a token, and one that names another account takes none. A stranger who empties the budget and then sees whether a cancel of its own needs and gets a read learns that. No route shows a cancel's result today. The query slice, which does, must close this, and its reply must not show that the budget is empty.
 5. **People behind one source address share its 60 requests a minute.** The bundled proxy adds only its own per-source limit. An operator who puts a challenge page in front of the server must exempt this route.
-6. **A thief who holds the current root can cancel too.** The authority design accepts this: a cancel restores the earlier state and moves no authority.
+6. **A thief who holds the current root can cancel too.** The authority design accepts this: a cancel restores the earlier state and moves no authority. The thief can also send request ids that were used before, which are not counted, and so sometimes hold the account's mark when the owner's cancel arrives. The owner's repeats get through.
 
 ## 13. Where the authority design and the code differ
 

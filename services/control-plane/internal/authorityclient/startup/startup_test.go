@@ -478,7 +478,7 @@ func startUnreachable(t *testing.T, log *slog.Logger, enrollment func(*Running) 
 	if runtime.GOOS != "linux" {
 		t.Skip("credentials are read only on Linux (credfile)")
 	}
-	env := realmEnv(t, newRealm(t), "https://authority.invalid")
+	env := newRealm(t).ClientEnv(t, "https://authority.invalid")
 	cfg, err := authorityclient.LoadConfig(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
 	require.NoError(t, err)
 	db, err := sql.Open("postgres", "host=/nonexistent-concord-test-socket dbname=x sslmode=disable")
@@ -875,10 +875,6 @@ func TestRunWaitsForItsFunctionToReturn(t *testing.T) {
 
 func newRealm(t *testing.T) *authoritytest.Realm { return authoritytest.ClientRealm(t) }
 
-func realmEnv(t *testing.T, r *authoritytest.Realm, url string) map[string]string {
-	return r.ClientEnv(t, url)
-}
-
 // TestStartRunsTheWorkerUntilTheContextEnds starts the real client and worker
 // on a database that cannot be reached: the worker's first claim fails and
 // is logged by class, which proves it runs, and cancelling the context stops
@@ -887,7 +883,7 @@ func TestStartRunsTheWorkerUntilTheContextEnds(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("credentials are read only on Linux (credfile)")
 	}
-	env := realmEnv(t, newRealm(t), "https://authority.invalid")
+	env := newRealm(t).ClientEnv(t, "https://authority.invalid")
 	cfg, err := authorityclient.LoadConfig(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
 	require.NoError(t, err)
 	require.NotNil(t, cfg)

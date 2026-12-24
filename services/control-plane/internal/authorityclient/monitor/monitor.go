@@ -6,6 +6,9 @@
 // verified status shows a head that is neither. Not naming one is not proof: an
 // old list makes an account Outside (spec § 11). No head is kept before
 // authorityclient.Live.VerifyHead accepts it, and no read runs under a lock.
+//
+// Read is one bounded live read of an account, for the cancel relay. It never
+// changes the set.
 package monitor
 
 import (
@@ -37,7 +40,6 @@ const (
 	maxEntries = 100
 
 	passTimeout = 60 * time.Second
-	staleMs     = 30 * 60 * 1000  // the age of a status that is read again
 	listFresh   = 2 * time.Minute // how long a complete list says who is outside
 )
 
@@ -236,7 +238,7 @@ func (m *Monitor) run(ctx context.Context, accountID string, r *liveRead) {
 	}
 }
 
-// Pass reads the authority's list and then the heads that are due, the least
+// Pass reads the authority's list and then the heads of the set, the least
 // recently tried first, and publishes the set after each step. It does nothing
 // while the authority's trust is not published. It ends early when the
 // authority is down, and after passTimeout. Only one caller may run it at a
@@ -247,12 +249,12 @@ func (m *Monitor) Pass(ctx context.Context) {
 	if !m.trusted() {
 		return
 	}
-	named, err := m.list(ctx)
+	err := m.list(ctx)
 	m.publish()
 	if stops(ctx, err) {
 		return
 	}
-	for _, id := range m.due(named) {
+	for _, id := range m.due() {
 		if !m.trusted() || stops(ctx, m.refresh(ctx, id)) {
 			break
 		}
@@ -274,15 +276,15 @@ func (m *Monitor) publish() {
 	m.snap.Store(&snapshot{set: maps.Clone(m.set), listed: m.listed})
 }
 
-// list adds the accounts the authority lists to the set, unverified. It returns
-// their ids only when it read the whole list, and nil otherwise.
-func (m *Monitor) list(ctx context.Context) (map[string]bool, error) {
-	start, named := m.now(), map[string]bool{}
+// list adds the accounts the authority lists to the set, unverified. Only a
+// whole list, read to its end, says from then on who is outside.
+func (m *Monitor) list(ctx context.Context) error {
+	start := m.now()
 	for after, page := "", 0; page < maxPages; page++ {
 		p, err := m.c.PendingHeads(ctx, after)
 		if err != nil {
 			m.failed(err)
-			return nil, err
+			return err
 		}
 		for _, id := range p.AccountIDs {
 			if !m.add(id) {
@@ -290,17 +292,16 @@ func (m *Monitor) list(ctx context.Context) (map[string]bool, error) {
 				// earlier list may call them outside.
 				m.listed = time.Time{}
 				m.s.Failure(ClassIncomplete, Cause("accounts"))
-				return nil, nil
+				return nil
 			}
-			named[id] = true
 		}
 		if after = p.Next; after == "" {
 			m.listed = start
-			return named, nil
+			return nil
 		}
 	}
 	m.s.Failure(ClassIncomplete, Cause("pages"))
-	return nil, nil
+	return nil
 }
 
 // add puts id in the set, and reports whether it is in it.
@@ -315,17 +316,10 @@ func (m *Monitor) add(id string) bool {
 	return true
 }
 
-// due is the accounts to read now: every one that is not a Member, that named,
-// a complete list, does not hold, or whose status is old.
-func (m *Monitor) due(named map[string]bool) []string {
-	now := ms(m.now())
-	var ids []string
-	for id, e := range m.set {
-		if !e.head.pending(now) || (named != nil && !named[id]) || e.head.Status.AsOfMs+staleMs < now {
-			ids = append(ids, id)
-		}
-	}
-	slices.SortFunc(ids, func(a, b string) int { return cmp.Compare(m.set[a].tried, m.set[b].tried) })
+// due is the accounts to read in this pass. Every member is one: a cancel
+// needs the newest head, and one that moved is found by no other means.
+func (m *Monitor) due() []string {
+	ids := slices.SortedFunc(maps.Keys(m.set), func(a, b string) int { return cmp.Compare(m.set[a].tried, m.set[b].tried) })
 	return ids[:min(len(ids), maxReads)]
 }
 

@@ -11,7 +11,8 @@
 // outside any transaction and records the answer in a short transaction that
 // changes only a row still pending, so each row is resolved exactly once.
 // Deliver sends one row at once and returns only an outcome that is already
-// recorded.
+// recorded. A relayed cancel has no handler transaction: package startup
+// inserts it in one of its own.
 //
 // A row is never given up on: an unavailable authority, a timeout or a lost
 // connection leaves it pending with a jittered backoff, and the authority's

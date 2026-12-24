@@ -96,7 +96,7 @@ func startMonitored(t *testing.T, r *authoritytest.Realm, routes map[string]http
 	t.Helper()
 	skipOffLinux(t)
 	node := authoritytest.NewSignerServer(t, r, routes)
-	env := realmEnv(t, r, node.URL)
+	env := r.ClientEnv(t, node.URL)
 	cfg, err := authorityclient.LoadConfig(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
 	require.NoError(t, err)
 	events := &recorder{}

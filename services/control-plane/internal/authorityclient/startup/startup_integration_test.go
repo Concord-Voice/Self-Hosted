@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"database/sql"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -134,7 +135,7 @@ func TestStartReportsARefusalThroughTheCallersEmitter(t *testing.T) {
 	node.StartTLS()
 	t.Cleanup(node.Close)
 
-	env := realmEnv(t, r, node.URL)
+	env := r.ClientEnv(t, node.URL)
 	cfg, err := authorityclient.LoadConfig(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
 	require.NoError(t, err)
 	require.NotNil(t, cfg)
@@ -219,23 +220,26 @@ func TestRecordCancelStoresARowForTheWorker(t *testing.T) {
 	w, err := newWorker(db, answer{http.StatusOK, refused}, newHooks(securityevent.Discard, log, time.Now), outbox.Receipts{})
 	require.NoError(t, err)
 	running := &Running{db: db, log: log, w: w}
-	stored := func() (body []byte, state, lane, op string) {
+	stored := func() (body []byte, row []string) {
 		// Exactly one row: Scan reads the first and the count proves the rest.
 		var n int
-		require.NoError(t, db.QueryRow(`SELECT COUNT(*) OVER (), body, state, lane, op FROM authority_outbox`).Scan(&n, &body, &state, &lane, &op))
+		row = make([]string, 5)
+		require.NoError(t, db.QueryRow(`SELECT COUNT(*) OVER (), body, state, lane, endpoint, op, encode(intent_digest, 'hex')
+			FROM authority_outbox`).Scan(&n, &body, &row[0], &row[1], &row[2], &row[3], &row[4]))
 		require.Equal(t, 1, n)
-		return body, state, lane, op
+		return body, row
 	}
 
 	require.NoError(t, running.RecordCancel(t.Context(), first.Bytes))
-	body, state, lane, op := stored()
+	body, row := stored()
 	assert.Equal(t, first.Bytes, body)
-	assert.Equal(t, []string{"pending", "main", ac.OpCancelPending}, []string{state, lane, op})
+	assert.Equal(t, []string{"pending", "main", "transactions", ac.OpCancelPending,
+		hex.EncodeToString(ac.Digest(first.Parts.Submit.Intent))}, row)
 
 	again := a.Build(t, authoritytest.Spec{Op: ac.OpCancelPending, RootSigns: true, RequestID: in.RequestID})
 	require.NotEqual(t, first.Bytes, again.Bytes)
 	require.NoError(t, running.RecordCancel(t.Context(), again.Bytes))
-	body, _, _, _ = stored()
+	body, _ = stored()
 	assert.Equal(t, first.Bytes, body)
 
 	got, err := running.Deliver(t.Context(), in.AccountID, in.RequestID)
@@ -248,6 +252,25 @@ func TestRecordCancelStoresARowForTheWorker(t *testing.T) {
 	cancel()
 	require.Error(t, running.RecordCancel(ctx, a.CancelByRoot(t).Bytes))
 	stored()
+
+	// A database that refuses the row, or its commit, is reported.
+	t.Cleanup(func() {
+		_, err := admin.Exec(`DROP FUNCTION IF EXISTS relay_test_refuse() CASCADE`)
+		assert.NoError(t, err)
+	})
+	_, err = admin.Exec(`CREATE FUNCTION relay_test_refuse() RETURNS trigger
+		LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'relay_test_refuse'; END $$`)
+	require.NoError(t, err)
+	for _, tc := range []struct{ trigger, want string }{
+		{`CREATE CONSTRAINT TRIGGER relay_test_refuse AFTER INSERT ON authority_outbox DEFERRABLE INITIALLY DEFERRED`, "commit the cancel's row"},
+		{`CREATE TRIGGER relay_test_refuse BEFORE INSERT ON authority_outbox`, "relay_test_refuse"},
+	} {
+		_, err = admin.Exec(`DROP TRIGGER IF EXISTS relay_test_refuse ON authority_outbox; ` + tc.trigger +
+			` FOR EACH ROW EXECUTE FUNCTION relay_test_refuse()`)
+		require.NoError(t, err)
+		require.ErrorContains(t, running.RecordCancel(t.Context(), a.CancelByRoot(t).Bytes), tc.want)
+		stored()
+	}
 }
 
 // storeRow inserts one pending row and returns its key.

@@ -114,8 +114,8 @@ func TestOnlyTheServerDependsOnTheClient(t *testing.T) {
 
 // TestOnlyTheSignerImportsTheOutbox pins the outbox's Go API, which the
 // table-name walk below cannot see: only sign/txsign, which stores signed
-// requests, startup, which runs the worker, and the outbox's own tests import
-// it, tests included.
+// requests, startup, which runs the worker and stores relayed cancels, and the
+// outbox's own tests import it, tests included.
 func TestOnlyTheSignerImportsTheOutbox(t *testing.T) {
 	outboxPkg := moduleInternal + "authorityclient/outbox"
 	outboxImporters := []string{

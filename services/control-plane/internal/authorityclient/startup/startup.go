@@ -660,7 +660,7 @@ func (h *hooks) enrollSignal(msg, class, requestID, signal string) {
 // headRollback reports that the authority no longer holds the entry requestID
 // names: one line each time it is seen, and one event an hour per request id
 // until maxRollbacks ids are held. An event past the second's budget of request ids
-// does not count, so the next sweep or monitor pass raises it again.
+// does not count, so the next sweep, monitor pass or live read raises it again.
 func (h *hooks) headRollback(requestID string) {
 	h.log.Error("account authority head rolled back", "failure_class", classHeadRollback, "request_id", requestID)
 	now := h.now()

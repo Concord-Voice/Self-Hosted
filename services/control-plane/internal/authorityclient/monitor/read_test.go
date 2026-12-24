@@ -136,12 +136,12 @@ func TestReadIsSharedByAnAccountsCallers(t *testing.T) {
 	advance := f.freeze()
 	a := f.pending(t)
 	reached, release := make(chan struct{}), make(chan struct{})
-	f.answer[headPath(a.ID)] = func(w http.ResponseWriter, _ *http.Request) {
+	f.answer[headPath(a.ID)] = func(w http.ResponseWriter, r *http.Request) {
 		reached <- struct{}{}
 		<-release
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		f.serveHead(t, w, headRequest(a.ID))
+		f.serveHead(t, w, r)
 	}
 	answers := make(chan Answer, 100)
 	var wg sync.WaitGroup
@@ -175,13 +175,6 @@ func TestReadIsSharedByAnAccountsCallers(t *testing.T) {
 	assert.NotContains(t, f.m.reads, a.ID)
 }
 
-// headRequest is a request for id's head, as the mux gives it to a handler.
-func headRequest(id string) *http.Request {
-	r := &http.Request{}
-	r.SetPathValue("id", id)
-	return r
-}
-
 // All accounts together get 5 reads at once and 5 a second after them.
 func TestReadHasABudget(t *testing.T) {
 	f := newFixture(t)
@@ -203,25 +196,24 @@ func TestReadHasABudget(t *testing.T) {
 	assert.Equal(t, 5, read(all[6:12]), "an idle hour saves no more than the burst")
 }
 
-// Live reads share one connection of their own: while one hangs, another waits
-// for it and a pass does not. Both end within the limit.
+// Live reads share one connection of their own: while one hangs at its history,
+// another waits for it and a pass does not. Both end within the limit.
 func TestAReadIsBoundedAndHasItsOwnConnection(t *testing.T) {
 	f := newFixture(t)
 	a := f.pending(t)
 	f.list(a.ID)
-	hung := ids(2)
+	hung := []string{f.pending(t).ID, absent}
 	reached, done := make(chan struct{}, len(hung)), make(chan Answer)
-	for _, id := range hung {
-		f.answer[headPath(id)] = func(_ http.ResponseWriter, r *http.Request) {
-			reached <- struct{}{}
-			<-r.Context().Done()
-		}
+	hang := func(_ http.ResponseWriter, r *http.Request) {
+		reached <- struct{}{}
+		<-r.Context().Done()
 	}
+	f.answer["/v1/accounts/"+hung[0]+"/history"], f.answer[headPath(absent)] = hang, hang
 	start := time.Now()
-	for _, id := range hung {
-		go func() { _, got := f.m.Read(t.Context(), id); done <- got }()
-	}
+	read := func(id string) { _, got := f.m.Read(t.Context(), id); done <- got }
+	go read(hung[0])
 	<-reached
+	go read(hung[1])
 	require.Eventually(t, func() bool {
 		f.m.mu.Lock()
 		defer f.m.mu.Unlock()

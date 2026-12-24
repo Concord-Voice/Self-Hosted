@@ -102,6 +102,14 @@ func TestEveryBodyGetsOneAnswer(t *testing.T) {
 	for len(r.queue) > 0 {
 		<-r.queue
 	}
+	large := bytes.NewReader(make([]byte, 1<<20))
+	post(large)
+	assert.Equal(t, 1<<20-(maxBody+1), large.Len(), "nothing is read past the cap")
+	before := time.Now()
+	post(bytes.NewReader(valid))
+	after := time.Now()
+	at := (<-r.queue).at
+	assert.False(t, at.Before(before) || at.After(after), "the time is the receipt's, not a worker's")
 
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -171,6 +179,13 @@ func TestOnlyTheOwnersCancelIsForwarded(t *testing.T) {
 		{"control: a pending erase", erased, cancel(t, erased), true, 0},
 		{"control: 1 ms before its expiry", pending, expires(at.UnixMilli() + 1), true, 0},
 		{"at its expiry", pending, expires(at.UnixMilli()), false, 0},
+		{"control: the latest expiry the authority takes", pending, expires(at.UnixMilli() + 660_000), true, 0},
+		{"1 ms later", pending, expires(at.UnixMilli() + 660_001), false, 0},
+		{"another sequence", pending, cancel(t, pending, func(in *ac.Intent) { in.ExpectedSeq++ }), false, 0},
+		{"another recovery generation", pending, cancel(t, pending, func(in *ac.Intent) { in.ExpectedRecoveryGen++ }), false, 0},
+		{"no predecessor", pending, cancel(t, pending, func(in *ac.Intent) { in.PredecessorRootDigest = nil }), false, 0},
+		{"another predecessor", pending, cancel(t, pending, func(in *ac.Intent) { in.PredecessorRootDigest = make([]byte, 48) }), false, 0},
+		{"a position of another operation", pending, cancel(t, pending, func(in *ac.Intent) { in.EKBindingDigest = make([]byte, 48) }), false, 0},
 		{"no pending change", active, cancel(t, active), false, 0},
 		{"a change past its activation time", activated, cancel(t, activated), false, 0},
 		// Before the next case, whose live read is reused for a second.
@@ -237,6 +252,7 @@ func TestACancelMatchesItsHeadsOperationAndRealm(t *testing.T) {
 		"a pending recover": {func(h *ac.Result) { h.Op = ac.OpRecover }, 0},
 		"another realm":     {func(h *ac.Result) { h.RealmID = uuid.NewString() }, 0},
 		"no root":           {func(h *ac.Result) { h.ActiveRoot = nil }, 0},
+		"a revoked root":    {func(h *ac.Result) { h.RootRevoked = 1 }, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			head := *held
@@ -291,7 +307,8 @@ func TestAHangingReadDelaysNoCancel(t *testing.T) {
 	a := f.pending(t)
 	f.start(t)
 	reached, release := make(chan struct{}), make(chan struct{})
-	f.answers(headPath(a.ID), func(http.ResponseWriter, *http.Request) { close(reached); <-release })
+	var once sync.Once // a pass may read the head too
+	f.answers(headPath(a.ID), func(http.ResponseWriter, *http.Request) { once.Do(func() { close(reached) }); <-release })
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -393,6 +410,86 @@ func TestTheMarkCoversOneSend(t *testing.T) {
 	assert.Zero(t, marked(r))
 }
 
+// A request id that was used before does not use up the account's cancels: a
+// thief who holds the root could otherwise block the owner with it.
+func TestAConflictIsNeitherCountedNorStored(t *testing.T) {
+	f := newFixture()
+	a := f.pending(t)
+	f.start(t)
+	key := "ratelimit:authority-relay:" + a.ID
+	for status, want := range map[int]string{http.StatusConflict: "29", http.StatusOK: "30"} {
+		stored := false
+		require.NoError(t, f.redis.Set(key, "29"))
+		f.with(t, func(c *Config) {
+			c.Post = func(context.Context, []byte) (int, error) { return status, nil }
+			c.Record = func(context.Context, []byte) error { stored = true; return nil }
+		}).relay(t.Context(), received(cancel(t, a)))
+		got, err := f.redis.Get(key)
+		require.NoError(t, err)
+		assert.Equal(t, want, got, "%d", status)
+		assert.Equal(t, status == http.StatusOK, stored, "%d", status)
+	}
+}
+
+// A database that hangs past the time limit leaves workers for the owner.
+func TestAHangingDatabaseLeavesWorkers(t *testing.T) {
+	f := newFixture()
+	a := f.pending(t)
+	f.start(t)
+	release := make(chan struct{})
+	var sent atomic.Int32
+	r := f.with(t, func(c *Config) {
+		c.Post = func(context.Context, []byte) (int, error) { sent.Add(1); return http.StatusOK, nil }
+		c.Record = func(context.Context, []byte) error { <-release; return nil }
+	})
+	var wg sync.WaitGroup
+	for i := range maxRecording {
+		wg.Go(func() { r.relay(t.Context(), received(cancel(t, a))) })
+		require.Eventually(t, func() bool { return len(r.recording) == i+1 }, 10*time.Second, time.Millisecond)
+	}
+	assert.Empty(t, f.take().failed)
+	r.relay(t.Context(), received(cancel(t, a))) // returns, though the database hangs
+	assert.EqualValues(t, maxRecording+1, sent.Load())
+	assert.Equal(t, []string{classRecord}, f.take().failed)
+	close(release)
+	wg.Wait()
+	assert.Empty(t, r.recording, "a record gives its slot back")
+}
+
+// A body costs one signature check whether or not its account has a pending
+// change, and the decoy's signature opens nothing.
+func TestTheCheckTakesTheSameTimeForEveryAccount(t *testing.T) {
+	f := newFixture()
+	a := f.pending(t)
+	f.start(t)
+	head, _ := f.relay.cfg.Heads.Cached(a.ID)
+	require.NotNil(t, head)
+	bad := cancel(t, a)
+	bad.SigCurrentRoot = authoritytest.SignSig(t, a.Pending, ac.RoleCurrentRoot, ac.Digest(bad.Intent))
+	median := func(head *ac.Result) time.Duration {
+		r := f.with(t, func(c *Config) {
+			c.Heads = fakeHeads{cached: func() (*ac.Result, bool) { return head, false }}
+		})
+		var took [51]time.Duration
+		for i := range took {
+			j := received(bad)
+			start := time.Now()
+			r.relay(t.Context(), j)
+			took[i] = time.Since(start)
+		}
+		slices.Sort(took[:])
+		return took[len(took)/2]
+	}
+	assert.Greater(t, median(nil), median(head)/2)
+
+	r := f.with(t, func(c *Config) {
+		c.Heads = fakeHeads{cached: func() (*ac.Result, bool) { return nil, false }}
+	})
+	r.decoy = authoritytest.Point(a.Pending)
+	r.relay(t.Context(), received(bad))
+	assert.Zero(t, f.take())
+}
+
 func TestAnAccountHasThirtyCancelsAMinute(t *testing.T) {
 	f := newFixture()
 	a := f.pending(t)
@@ -430,9 +527,8 @@ func TestALogLineNamesNoCancel(t *testing.T) {
 	f.redis.Close()
 	f.answers(transactions, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
 	rel := cancel(t, a)
-	for _, body := range [][]byte{rel.Encode(), cancel(t, a, func(in *ac.Intent) { in.ExpectedHeadDigest = make([]byte, 48) }).Encode()} {
-		f.relay.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body)))
-	}
+	f.relay.relay(t.Context(), received(cancel(t, a, func(in *ac.Intent) { in.ExpectedHeadDigest = make([]byte, 48) })))
+	f.relay.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(rel.Encode())))
 	var got seen
 	require.Eventually(t, func() bool {
 		s := f.take()
@@ -557,7 +653,11 @@ func TestSendRepeatsTheSameBytes(t *testing.T) {
 				}
 				r, err := New(c)
 				require.NoError(t, err)
-				assert.Equal(t, tc.want, r.send(t.Context(), body))
+				status, err := r.send(t.Context(), body)
+				assert.Equal(t, tc.want, err)
+				if err == nil {
+					assert.Equal(t, tc.answers[len(at)-1].status, status)
+				}
 				assert.Equal(t, tc.at, at)
 				assert.Equal(t, tc.took, time.Since(start))
 			})

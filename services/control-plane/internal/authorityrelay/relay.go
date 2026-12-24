@@ -13,6 +13,8 @@ package authorityrelay
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
 	"errors"
 	"io"
 	"net/http"
@@ -33,6 +35,7 @@ const (
 	maxQueued    = 64
 	workers      = 64
 	maxReading   = workers / 2 // workers that may wait for a live read at once
+	maxRecording = workers / 4 // workers that may wait for the database at once
 	accountLimit = 30          // cancels an account signs a minute
 
 	limitTimeout  = 2 * time.Second
@@ -83,10 +86,12 @@ type job struct {
 
 // Relay is the route's handler and its workers.
 type Relay struct {
-	cfg     Config
-	queue   chan job
-	reading chan struct{} // a slot for each worker that waits for a live read
-	marks   sync.Map      // the accounts whose cancel is being sent
+	cfg       Config
+	queue     chan job
+	reading   chan struct{} // a slot for each worker that waits for a live read
+	recording chan struct{} // a slot for each worker that waits for the database
+	marks     sync.Map      // the accounts whose cancel is being sent
+	decoy     []byte        // a root that signs nothing (authentic)
 }
 
 // New builds a Relay. It handles nothing until Run.
@@ -94,7 +99,12 @@ func New(c Config) (*Relay, error) {
 	if c.Live == nil || c.Heads == nil || c.Post == nil || c.Record == nil || c.Redis == nil || c.Failed == nil {
 		return nil, errors.New("authorityrelay: the configuration is incomplete")
 	}
-	return &Relay{cfg: c, queue: make(chan job, maxQueued), reading: make(chan struct{}, maxReading)}, nil
+	decoy, err := ecdh.P384().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	return &Relay{cfg: c, queue: make(chan job, maxQueued), reading: make(chan struct{}, maxReading),
+		recording: make(chan struct{}, maxRecording), decoy: decoy.PublicKey().Bytes()}, nil
 }
 
 // ServeHTTP queues the body and answers 202. The answer comes first and is
@@ -144,13 +154,24 @@ func (r *Relay) relay(ctx context.Context, j job) {
 		return
 	}
 	in, err := ac.DecodeIntent(rel.Intent)
-	// The authority would record an expired cancel as the final answer for its
-	// request id, also for a stored copy that was in time.
-	if err != nil || in.ExpiresAtMs <= uint64(max(j.at.UnixMilli(), 0)) || !r.authentic(ctx, in, rel) {
+	// The authority would record its refusal of a cancel that is expired, or
+	// expires too late, as the final answer for the request id: also for a stored
+	// copy that was in time, and for a repeat that will be.
+	now := uint64(max(j.at.UnixMilli(), 0))
+	if err != nil || in.ExpiresAtMs <= now || in.ExpiresAtMs > now+ac.IntentWindowMs || !r.authentic(ctx, in, rel) {
 		return
 	}
 	signed := r.forward(ctx, in.AccountID, j)
 	if signed == nil || ctx.Err() != nil {
+		return
+	}
+	// A database that hangs can outlast the time limit, so it never holds every
+	// worker.
+	select {
+	case r.recording <- struct{}{}:
+		defer func() { <-r.recording }()
+	default:
+		r.failed(ctx, classRecord, errors.New("authorityrelay: too many cancels wait for the database"))
 		return
 	}
 	rctx, cancel := context.WithTimeout(ctx, recordTimeout)
@@ -163,19 +184,18 @@ func (r *Relay) relay(ctx context.Context, j job) {
 // authentic reports whether the current root of the account's pending or
 // disputed head signed rel for that head. The signature is checked here, before
 // the account's mark and limit are touched: else a stranger could use them up.
+// It is checked for every head and for none, because the time it takes would
+// show who has a pending change.
 func (r *Relay) authentic(ctx context.Context, in ac.Intent, rel ac.Relay) bool {
 	head, ask := r.cfg.Heads.Cached(in.AccountID)
-	if head == nil && !ask {
-		return false
+	if (head != nil || ask) && !names(in, head) { // the head may have moved
+		head = r.read(ctx, in.AccountID)
 	}
-	if !names(in, head) { // the head may have moved
-		if head = r.read(ctx, in.AccountID); !names(in, head) {
-			return false
-		}
+	root, ok := r.decoy, names(in, head) && cancels(in, head)
+	if ok {
+		root = head.ActiveRoot
 	}
-	// The authority refuses a root's cancel of a recovery.
-	return head.Op != ac.OpRecover && in.RealmID == head.RealmID && ac.VerifyP384(head.ActiveRoot,
-		ac.Sig{Role: ac.RoleCurrentRoot, Digest: ac.Digest(rel.Intent)}.Encode(), rel.SigCurrentRoot)
+	return ac.VerifyP384(root, ac.Sig{Role: ac.RoleCurrentRoot, Digest: ac.Digest(rel.Intent)}.Encode(), rel.SigCurrentRoot) && ok
 }
 
 // read is one live read, or nil when enough workers wait for one already. A
@@ -196,14 +216,24 @@ func names(in ac.Intent, head *ac.Result) bool {
 	return head != nil && bytes.Equal(in.ExpectedHeadDigest, ac.EntryDigest(head.Encode()))
 }
 
+// cancels reports whether the authority can accept in for head, which it names.
+// A holder of the root could sign cancels that it must refuse, and so use up
+// the account's limit without cancelling. A root cannot cancel a recovery.
+func cancels(in ac.Intent, head *ac.Result) bool {
+	return head.Op != ac.OpRecover && head.RootRevoked == 0 && in.RealmID == head.RealmID &&
+		in.ExpectedSeq == head.Seq && in.ExpectedRecoveryGen == head.RecoveryGen &&
+		bytes.Equal(in.PredecessorRootDigest, ac.KeyDigest(head.ActiveRoot)) &&
+		ac.IntentForOp(in, ac.ActorUser, false, true) == ""
+}
+
 // forward signs j's cancel and sends it, one at a time for an account, and
-// returns the signed bytes. It returns nil when it signed nothing.
+// returns the signed bytes to store, or nil when there are none.
 func (r *Relay) forward(ctx context.Context, accountID string, j job) []byte {
 	if _, busy := r.marks.LoadOrStore(accountID, nil); busy {
 		return nil
 	}
 	defer r.marks.Delete(accountID)
-	if !r.admitted(ctx, accountID) {
+	if r.count(ctx, accountID, 1) > accountLimit {
 		return nil
 	}
 	signed, err := relaysign.RelayCancelSign(r.cfg.Live, j.body, j.at)
@@ -211,34 +241,41 @@ func (r *Relay) forward(ctx context.Context, accountID string, j job) []byte {
 		r.failed(ctx, classSign, err)
 		return nil
 	}
-	if err := r.send(ctx, signed); err != nil {
+	switch status, err := r.send(ctx, signed); {
+	case err != nil:
 		r.failed(ctx, classSend, err)
+	case status == http.StatusConflict:
+		// The request id was used before. Only the root's holder can sign that,
+		// and it must not use up the owner's cancels. A stored copy would only
+		// get the same answer.
+		r.count(ctx, accountID, -1)
+		return nil
 	}
 	return signed
 }
 
-// admitted counts one cancel of the account and reports whether it is within
-// the limit. Without Redis it admits: the signature is the gate.
-func (r *Relay) admitted(ctx context.Context, accountID string) bool {
+// count adds by to the cancels of the account in this minute and returns their
+// number. Without Redis it is 0, which admits: the signature is the gate.
+func (r *Relay) count(ctx context.Context, accountID string, by int64) int64 {
 	lctx, cancel := context.WithTimeout(ctx, limitTimeout)
 	defer cancel()
 	var n *redis.IntCmd
 	_, err := r.cfg.Redis.TxPipelined(lctx, func(p redis.Pipeliner) error {
 		key := "ratelimit:authority-relay:" + accountID
-		n = p.Incr(lctx, key)
+		n = p.IncrBy(lctx, key, by)
 		p.ExpireNX(lctx, key, time.Minute)
 		return nil
 	})
 	if err != nil {
 		r.failed(ctx, classLimit, err)
-		return true
+		return 0
 	}
-	return n.Val() <= accountLimit
+	return n.Val()
 }
 
 // send posts signed until the authority gives an answer that a repeat cannot
-// change, and returns the last attempt's error when none did.
-func (r *Relay) send(ctx context.Context, signed []byte) error {
+// change, and returns its status, or the last attempt's error when none did.
+func (r *Relay) send(ctx context.Context, signed []byte) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 	for attempt := 0; ; attempt++ {
@@ -246,16 +283,16 @@ func (r *Relay) send(ctx context.Context, signed []byte) error {
 		if err == nil {
 			switch status {
 			case http.StatusOK, http.StatusBadRequest, http.StatusConflict:
-				return nil
+				return status, nil
 			}
 			err = &send.StatusError{Status: status, Code: "unreadable"}
 		}
 		if attempt == len(pauses) {
-			return err
+			return 0, err
 		}
 		select {
 		case <-ctx.Done():
-			return err
+			return 0, err
 		case <-time.After(pauses[attempt]):
 		}
 	}

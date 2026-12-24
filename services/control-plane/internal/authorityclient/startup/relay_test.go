@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,14 +33,21 @@ func TestRunningShowsTheRelayTheMonitor(t *testing.T) {
 	}
 	listed, unlisted, active := account(true), account(true), account(false)
 	accounts := map[string]*authoritytest.Account{listed.ID: listed, unlisted.ID: unlisted, active.ID: active}
+	broken := r.NewAccount(t) // on the list, and its head cannot be read
+	ids := []string{listed.ID, broken.ID}
+	slices.Sort(ids)
 	list := make(chan struct{})
 	running, _, _, _ := startMonitored(t, r, map[string]http.HandlerFunc{
 		"GET /v1/pending-heads": func(w http.ResponseWriter, _ *http.Request) {
 			<-list
-			_, _ = w.Write(ac.PendingHeads{AccountIDs: []string{listed.ID}}.Encode())
+			_, _ = w.Write(ac.PendingHeads{AccountIDs: ids}.Encode())
 		},
 		"GET /v1/accounts/{id}/head": func(w http.ResponseWriter, req *http.Request) {
 			a := accounts[req.PathValue("id")]
+			if a == nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			_, _ = w.Write(ac.Head{Status: r.SignStatus(t, a.Status()), DeviceStatus: []byte("unread"),
 				LatestBundle: a.Bundles[len(a.Bundles)-1]}.Encode())
 		},
@@ -56,6 +64,9 @@ func TestRunningShowsTheRelayTheMonitor(t *testing.T) {
 	require.Eventually(t, func() bool { head, ask = running.Cached(listed.ID); return head != nil }, 20*time.Second, 10*time.Millisecond)
 	assert.False(t, ask)
 	assert.Equal(t, listed.Head.Entry, ac.EntryDigest(head.Encode()))
+	head, ask = running.Cached(broken.ID)
+	assert.Nil(t, head)
+	assert.True(t, ask, "its head did not verify, so only a live read can tell")
 	head, ask = running.Cached(unlisted.ID)
 	assert.Nil(t, head)
 	assert.False(t, ask, "a complete list does not hold it")

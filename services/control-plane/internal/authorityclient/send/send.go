@@ -7,8 +7,7 @@
 // nothing under authorityclient/sign, so a retry can only resend the same
 // bytes: the outbox's are stored before they are sent, the cancel relay's only
 // after. The one signature it makes is its own TLS client certificate, minted
-// by New. It
-// starts no goroutine of its own and polls nothing: every connection is made
+// by New. It starts no goroutine of its own and polls nothing: every connection is made
 // by a caller's request. The authority TLS points it pins can be replaced
 // while it runs (Repin).
 package send
@@ -158,8 +157,10 @@ var (
 	errSwitched  = errors.New("send: the node switched protocols")
 )
 
-// StatusError is a read answered with a status other than 200. Code is the
-// error envelope's code, an enum value and never free text, or "unreadable".
+// StatusError is a read answered with a status other than 200, or a relayed
+// cancel's answer that a repeat may change. Code is the error envelope's code,
+// an enum value and never free text, or "unreadable", as it always is for a
+// cancel.
 type StatusError struct {
 	Status int
 	Code   string
