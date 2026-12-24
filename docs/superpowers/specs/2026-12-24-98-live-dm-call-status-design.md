@@ -40,12 +40,14 @@ For an answered call, the snapshot uses the time the first current participant j
 
 ## Client rules
 
-- Keep at most one live call for each conversation, and remember the last call that ended, so that a late event cannot reopen it.
+- Keep at most one live call for each conversation, and remember the IDs of the calls that ended, so that a late event cannot reopen one.
 - For the same call, a state only moves forward: started, answered, ended. For a different call, only a later `started_at` replaces the current one.
+- When a call with a later `started_at` ends, drop an older call that still looks live: the client missed its end.
 - An end that arrives before its start is remembered too. The `started` broadcast runs after the ring is published, so a fast cancel can overtake it.
-- Apply a `null` snapshot only if the live call is unchanged since the request started, so an old response cannot remove a newer call.
+- Apply a `null` snapshot only if the live call is unchanged since the request started, so an old response cannot remove a newer call. If two requests overlap, ignore the older one's response when it arrives last.
 - Show the live row only while the timeline has no stored row for that call (by message ID, or by `ring_id` for rows written by an older server).
-- Insert or replace the stored row by `message_id` when a terminal event arrives, so an open conversation shows the result without a reload.
+- Insert or replace the stored row by `message_id` when a terminal event arrives, even while the first history request is on its way.
+- Show the live row in every view of the conversation's history, including the chat panel inside the call.
 - Only show what the server sent. Clicking Call does not add a row; the call controls already show that progress.
 
 ## Compatibility and rollout
