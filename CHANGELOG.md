@@ -40,12 +40,17 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Account authority:** `POST /api/v1/authority/relay` accepts a cancel of a pending root key change from a client that may be signed out, and forwards it to the authority when the account's current root signed it. The route has no session and answers every body the same way, so it does not show which accounts have a pending change. Without the account authority client it answers `404`. No key change can be pending yet, so the route forwards nothing in this release.
 - **Updates:** Added gated SaaS Pilot update ticket issuance (`POST /api/v1/updates/pilot/ticket`) and single-use presigned asset delivery (`GET /api/v1/updates/pilot/{filename}`) backed by a dedicated private R2 bucket (fails closed on self-hosted and free accounts).
 - **Direct messages:** the server reports when a direct message call starts and when it is answered, so an app can show one history line that follows the call. The new `dm_call_event` WebSocket event and the `call_event` field of the voice participants route carry these states. They are not stored, and older apps ignore them. Missed, declined and canceled calls now use the call's own ID as the history row ID, so a repeated end cannot add a second row.
+- **Feedback:** The server can file feedback issues as a GitHub App instead of with a personal access token. Set `FEEDBACK_APP_CLIENT_ID`, `FEEDBACK_APP_INSTALLATION_ID` and `FEEDBACK_APP_PRIVATE_KEY_B64`, and remove `FEEDBACK_PAT`; setting both, only some of the App values, or App values without `FEEDBACK_REPO`, stops startup. The self-host bundle still uses `FEEDBACK_PAT`.
 
 ### Changed
 
 - **Feedback:** The hosted service now deletes a bug report's screenshot 180 days after upload, including screenshots it already holds. The image in the report then stops loading. Self-hosted servers keep theirs.
 - **Recovery:** Setting up a new Recovery Circle, or changing a saved one, is now paused, as Recovery Circle recovery already was. A saved one is kept and still shown, and the API can still delete it. API: `PUT /api/v1/mfa/recovery-circle` answers `503` `recovery_circle_paused` and stores nothing.
 - **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
+
+### Removed
+
+- **Authentication:** Removed the unused credential-authority v2 codec and its test vectors. The proposal in ADR-0051 no longer lets an app send its raw password in any case, so the proof that the codec described is not needed.
 
 ### Fixed
 
