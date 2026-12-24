@@ -307,6 +307,15 @@ type createSSOUserParams struct {
 //   - "pubkey_insert_failed"        → 500
 //   - "sso_identity_insert_failed"  → 500
 func (h *Handler) createSSOUser(ctx context.Context, tx *sql.Tx, p *createSSOUserParams) (userID, errCode string, err error) {
+	if err = auth.AcquireEmailAddressLockTx(ctx, tx, p.Info.ProviderEmail); err != nil {
+		return "", "user_create_failed", err
+	}
+	if err = auth.CheckAddressAvailableTx(ctx, tx, p.Info.ProviderEmail, "", ""); err != nil {
+		if errors.Is(err, auth.ErrEmailAddressTaken) {
+			return "", "email_taken", err
+		}
+		return "", "user_create_failed", err
+	}
 	var setupCompletedAt any
 	if !h.deps.RequireMFAAtSignup {
 		setupCompletedAt = time.Now().UTC()

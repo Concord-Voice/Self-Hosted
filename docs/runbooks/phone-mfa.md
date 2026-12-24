@@ -24,6 +24,7 @@ control-plane configuration.
 | PHONE_MFA_CONSENT_VERSION | Your published consent-disclosure revision. |
 | PHONE_MFA_TERMS_URL | Absolute public HTTPS Terms URL. |
 | PHONE_MFA_PRIVACY_URL | Absolute public HTTPS Privacy URL. |
+| PHONE_MFA_MOBILE_POLICY_URL | Absolute public HTTPS Mobile Verification Policy URL (defaults to `https://concordvoice.com/mobile-terms`). |
 | PHONE_MFA_CONSENT_RETENTION_DAYS | Consent-receipt retention after termination. Defaults to 30 and accepts 1 through 3650. |
 
 Text asks Twilio Verify for SMS. Twilio can upgrade delivery to RCS or fall back
@@ -34,7 +35,7 @@ override disabled on the dedicated Verify Service. Disclose that a WhatsApp
 request may fall back to SMS. [Twilio Verify channel selection](https://www.twilio.com/docs/verify/fallback-scenarios)
 
 Before anyone requests a code, the client must show the phone-number use,
-message-and-data-rates disclosure, Terms and Privacy links, and a way to
+message-and-data-rates disclosure, Terms, Privacy, and Mobile Verification Policy links, and a way to
 withdraw consent. The operator owns the legal text and the current
 PHONE_MFA_CONSENT_VERSION. Record a new version before changing its meaning.
 

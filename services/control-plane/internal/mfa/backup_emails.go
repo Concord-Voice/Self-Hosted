@@ -1,6 +1,7 @@
 package mfa
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -267,6 +268,7 @@ func (h *Handler) VerifyBackupEmail(c *gin.Context) {
 	expectedHash := parts[2]
 	actualHash := hashCodeSHA256(code)
 	if subtle.ConstantTimeCompare([]byte(expectedHash), []byte(actualHash)) != 1 {
+		h.recordWrongOTPAttempt(ctx, fmt.Sprintf(redisKeyBackupEmailVerifyCode, backupID))
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Incorrect verification code"})
 		return
 	}
@@ -427,8 +429,26 @@ func (h *Handler) SelfRemoveBackupEmailConfirm(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired verification code"})
 		return
 	}
-	_, _ = h.db.ExecContext(ctx, `DELETE FROM user_backup_emails WHERE normalized_email = $1 AND verified_at IS NOT NULL`, norm)
+	if _, err := h.db.ExecContext(ctx, `DELETE FROM user_backup_emails WHERE normalized_email = $1 AND verified_at IS NOT NULL`, norm); err != nil {
+		h.log.Error("Failed to remove backup email", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to remove backup email"})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"message": "Backup email removed"})
+}
+
+func (h *Handler) recordWrongOTPAttempt(ctx context.Context, codeKey string) {
+	if h.redis == nil {
+		return
+	}
+	attemptKey := "otp_attempts:" + codeKey
+	n, err := h.redis.Incr(ctx, attemptKey).Result()
+	if err == nil {
+		_ = h.redis.Expire(ctx, attemptKey, backupEmailVerifyTTL).Err()
+		if n >= 5 {
+			_ = h.redis.Del(ctx, codeKey, attemptKey).Err()
+		}
+	}
 }
 
 // SetEmailMFATarget sets the user's email-MFA delivery target in Postgres
@@ -600,6 +620,7 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 	}
 	parts := strings.SplitN(stored, ":", 3)
 	if len(parts) != 3 || parts[0] != userID || subtle.ConstantTimeCompare([]byte(parts[2]), []byte(hashCodeSHA256(code))) != 1 {
+		h.recordWrongOTPAttempt(ctx, "primary_email_change:"+req.ChangeID)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Incorrect verification code"})
 		return
 	}
@@ -623,10 +644,13 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email"})
 		return
 	}
+	committed := false
 	defer func() {
-		_ = tx.Rollback()
-		if fenceOp != nil {
-			fenceOp.Rollback(ctx)
+		if !committed {
+			_ = tx.Rollback()
+			if fenceOp != nil {
+				fenceOp.Rollback(ctx)
+			}
 		}
 	}()
 
@@ -676,13 +700,16 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 			return
 		}
 	}
+	// Once Commit is called, do not roll back fenceOp on an ambiguous error.
+	fenced := fenceOp
+	fenceOp = nil
 	if err := tx.Commit(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email"})
 		return
 	}
-	if fenceOp != nil {
-		fenceOp.Commit(ctx)
-		fenceOp = nil
+	committed = true
+	if fenced != nil {
+		fenced.Commit(ctx)
 	}
 
 	_ = h.redis.Del(ctx, "primary_email_change:"+req.ChangeID).Err()

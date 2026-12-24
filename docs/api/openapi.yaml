@@ -12722,6 +12722,44 @@ paths:
       responses:
         '200':
           description: Single-use passkey_token and resolved user email/username
+  /auth/backup-email/remove/begin:
+    post:
+      tags:
+      - Auth
+      summary: Request sessionless removal of a verified backup email
+      security: []
+      responses:
+        '200':
+          description: Removal request accepted (generic response)
+  /auth/backup-email/remove/confirm:
+    post:
+      tags:
+      - Auth
+      summary: Confirm sessionless removal of a verified backup email
+      security: []
+      responses:
+        '200':
+          description: Backup email removed
+  /users/me/email/begin:
+    post:
+      tags:
+      - Users
+      summary: Begin primary email change (requires step-up)
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Verification code sent to new primary email
+  /users/me/email/confirm:
+    post:
+      tags:
+      - Users
+      summary: Confirm primary email change and rotate credential epoch
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Primary email updated
   /mfa/backup-emails:
     get:
       tags:
@@ -27499,6 +27537,8 @@ components:
         email_verified:
           type: boolean
         age_verified:
+          type: boolean
+        mfa_setup_required:
           type: boolean
         created_at:
           type: string

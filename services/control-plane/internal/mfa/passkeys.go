@@ -120,7 +120,7 @@ func (h *Handler) PasskeyLoginFinish(c *gin.Context) {
 		var email, username, displayName, epoch string
 		var disabled bool
 		err := h.db.QueryRowContext(ctx, `
-			SELECT email, username, COALESCE(display_name, username), credential_epoch, disabled
+			SELECT email, username, COALESCE(display_name, username), COALESCE(credential_epoch::text, ''), disabled
 			FROM users WHERE id = $1
 		`, uID).Scan(&email, &username, &displayName, &epoch, &disabled)
 		if err != nil || disabled {

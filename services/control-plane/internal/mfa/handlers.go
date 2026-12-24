@@ -945,13 +945,6 @@ func (h *Handler) syncMFAFlagsTx(ctx context.Context, tx *sql.Tx, userID string,
 				return err
 			}
 		}
-	} else if h.requireMFAAtSignup {
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE users SET setup_completed_at = NULL WHERE id = $1 AND setup_completed_at IS NOT NULL`,
-			userID,
-		); err != nil {
-			return fmt.Errorf("clear setup_completed_at: %w", err)
-		}
 	}
 	return nil
 }
@@ -4184,7 +4177,11 @@ func (h *Handler) EmailSmsStatus(c *gin.Context) {
 
 	var targetID sql.NullString
 	var primaryEmail string
-	_ = h.db.QueryRowContext(ctx, `SELECT email_mfa_target_id::text, email FROM users WHERE id = $1`, userID).Scan(&targetID, &primaryEmail)
+	if err := h.db.QueryRowContext(ctx, `SELECT email_mfa_target_id::text, email FROM users WHERE id = $1`, userID).Scan(&targetID, &primaryEmail); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		h.log.Error("Failed to read email MFA target", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load email MFA status"})
+		return
+	}
 
 	var emailTargetID *string
 	if targetID.Valid && targetID.String != "" {

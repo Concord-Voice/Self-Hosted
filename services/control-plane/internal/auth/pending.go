@@ -605,6 +605,9 @@ func (r *PendingRepo) Promote(ctx context.Context, id, expectedEmail string, ver
 	if err = verifyCodeCurrent(); err != nil {
 		return "", err
 	}
+	if err = CheckAddressAvailableTx(ctx, tx, p.Email, "", id); err != nil {
+		return "", err
+	}
 
 	// Step 2: insert into users
 	newUserID := uuid.New().String()
