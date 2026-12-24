@@ -33,4 +33,13 @@ func TestValidateE2EEPublicKey(t *testing.T) {
 		})
 	}
 	assert.Error(t, ValidateE2EEPublicKey([]byte("not a key")))
+
+	// Go parses a key with an extra element. WebCrypto refuses it.
+	der, err := x509.MarshalPKIXPublicKey(&rsa.PublicKey{N: odd, E: 65537})
+	require.NoError(t, err)
+	extra := append(der, 0x02, 0x01, 0x07)
+	extra[3] += 3 // the outer length's low byte
+	_, err = x509.ParsePKIXPublicKey(extra)
+	require.NoError(t, err)
+	assert.Error(t, ValidateE2EEPublicKey(extra))
 }

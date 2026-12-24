@@ -48,6 +48,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Encryption:** A pending key request in a group DM is now deleted when its requester leaves or is removed, and the pending list no longer offers a request from someone who is not in the DM.
 - **Encryption:** When the last participant who holds a DM's newest key leaves, a remaining participant can now set up the next key. Before, the DM could not get a new key.
 - **Encryption:** The server now checks that an account's public key has exactly the form the apps create.
+- **Encryption:** The server now checks group DM key setup more strictly.
 - **DMs:** Reading a DM conversation now answers `500` when the database fails. Before, it answered `403` or `404`, as if the caller were not in the conversation.
 - **Billing:** Rolling back migration 000236 with the Concord migration tool (`cmd/migrate`) now keeps the check that stops a code-redeemed server subscription from carrying Stripe ids. Before, the rollback removed it.
 - **Servers:** A server icon or banner sent inline is now refused with `400` when it is over 10,000 px per side or 50 megapixels, the same per-side and pixel limits as an uploaded one, or when its size cannot be read. Before, a small file could declare a very large picture that every member's app then had to open.

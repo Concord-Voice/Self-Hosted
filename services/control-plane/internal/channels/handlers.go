@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
@@ -4727,8 +4728,17 @@ func fetchDMKeyLockedTx(ctx context.Context, tx *sql.Tx, conversationID, userID 
 	}
 	key, err := readLockedDMKeyTx(ctx, tx, conversationID, userID, versionStr, version)
 	if errors.Is(err, sql.ErrNoRows) {
+		successor := 0
+		if versionStr == "" {
+			if successor, err = dmOrphanedSuccessorTx(ctx, tx, conversationID); err != nil {
+				return dmKey{}, false, 0, err
+			}
+		}
 		if commitErr := tx.Commit(); commitErr != nil {
 			return dmKey{}, false, 0, fmt.Errorf("commit missing dm key: %w", commitErr)
+		}
+		if successor > 0 {
+			return dmKey{}, true, successor, nil
 		}
 		return dmKey{}, false, 0, sql.ErrNoRows
 	}
@@ -4744,6 +4754,14 @@ func fetchDMKeyLockedTx(ctx context.Context, tx *sql.Tx, conversationID, userID 
 		if err != nil {
 			return dmKey{}, false, 0, err
 		}
+	}
+	if revoked {
+		// The reader's newest key can be older than the epoch that lost its holders.
+		orphaned, err := dmOrphanedSuccessorTx(ctx, tx, conversationID)
+		if err != nil {
+			return dmKey{}, false, 0, err
+		}
+		successorEpoch = max(successorEpoch, orphaned)
 	}
 	if err := tx.Commit(); err != nil {
 		return dmKey{}, false, 0, fmt.Errorf("commit locked dm key fetch: %w", err)
@@ -4804,6 +4822,25 @@ func dmKeyRevokedTx(ctx context.Context, tx *sql.Tx, conversationID string, keyV
 		return false, 0, fmt.Errorf("read locked dm key revocation: %w", err)
 	}
 	return true, successorEpoch, nil
+}
+
+// dmOrphanedSuccessorTx returns the epoch that a reader without its key may
+// claim: the successor of a revoked newest epoch that no participant holds.
+// It returns 0 when there is none, and the reader then waits for a holder.
+func dmOrphanedSuccessorTx(ctx context.Context, tx *sql.Tx, conversationID string) (int, error) {
+	var newest int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(key_version), 0) FROM dm_channel_keys WHERE conversation_id = $1`,
+		conversationID,
+	).Scan(&newest); err != nil {
+		return 0, fmt.Errorf("read dm newest epoch: %w", err)
+	}
+	orphaned, err := dmEpochOrphanedTx(ctx, tx, conversationID, newest)
+	if err != nil || !orphaned {
+		return 0, err
+	}
+	_, successor, err := dmKeyRevokedTx(ctx, tx, conversationID, newest)
+	return successor, err
 }
 
 func (h *Handler) getDMKeyResponse(c *gin.Context, contextID, userID string) {
@@ -5435,6 +5472,12 @@ func distributeDMKeysTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBat
 	if err != nil {
 		return dmDistributionOutcome{}, err
 	}
+	// A holder's batch for the current epoch that includes the holder is a claim
+	// that lost to another one. Its key is not this epoch's key. A losing batch
+	// that omits its sender looks like a rewrap and is not caught here.
+	if !successorClaim && len(delivered) > 0 && slices.Contains(alreadyHeld, actorID) {
+		return dmDistributionOutcome{}, &dmEpochClaimStaleError{current: keyVersion}
+	}
 	outcome.delivered = delivered
 	if err := recordDMSuccessorRevocationTx(ctx, tx, batch, previousVersion, keyVersion, stale); err != nil {
 		return dmDistributionOutcome{}, err
@@ -5638,14 +5681,13 @@ func admitDMSuccessorClaimTx(ctx context.Context, tx *sql.Tx, conversationID, ac
 	if claimedVersion != previousVersion+1 {
 		return &dmEpochClaimStaleError{current: previousVersion}
 	}
-	// The holder and completeness requirements below bind a ROTATION only. The
-	// initial epoch of a fresh conversation (previousVersion == 0) has no holder
-	// yet, so it takes a narrower fence — admitInitialDMEpochCompleteTx — that
-	// refuses only a SELF-SERVING claim (the B1 lockout) while leaving the #1023
-	// peer-fulfillment bootstrap, where the distributor wraps for the peer and
-	// omits its own row, untouched.
+	// The first epoch has no holder yet, and its distributor may omit only
+	// themself (#1023: their own row is peer-fulfilled later). Once it exists, the
+	// holder check below shuts out everyone the batch omitted. The server cannot
+	// tell a usable wrap from garbage bytes, so a participant can still strand
+	// others that way.
 	if previousVersion == 0 {
-		return admitInitialDMEpochCompleteTx(ctx, tx, conversationID, actorID, wrappedKeys)
+		return requireDMWrapsTx(ctx, tx, conversationID, actorID, wrappedKeys)
 	}
 	holder, err := dmActorHoldsEpochTx(ctx, tx, conversationID, actorID, previousVersion)
 	if err != nil {
@@ -5662,13 +5704,21 @@ func admitDMSuccessorClaimTx(ctx context.Context, tx *sql.Tx, conversationID, ac
 			return errDMEpochClaimNotHolder
 		}
 	}
-	// Only participants with an encryption key can receive a wrap, so only
-	// they count toward completeness, as for the initial epoch. A keyless
-	// participant reaches the successor later through the pending queue.
+	return requireDMWrapsTx(ctx, tx, conversationID, "", wrappedKeys)
+}
+
+// requireDMWrapsTx refuses a batch that omits a participant, other than
+// exceptID, who could receive a wrap. A participant with no key, or with a
+// stored key that no client can use, does not count: they reach the epoch
+// later through the pending queue.
+func requireDMWrapsTx(ctx context.Context, tx *sql.Tx, conversationID, exceptID string, wrappedKeys map[string]string) error {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT dp.user_id FROM dm_participants dp
-		WHERE dp.conversation_id = $1
-		  AND EXISTS (SELECT 1 FROM public_keys pk WHERE pk.user_id = dp.user_id)`, conversationID)
+		SELECT dp.user_id, (
+			SELECT pk.public_key FROM public_keys pk
+			WHERE pk.user_id = dp.user_id ORDER BY pk.key_version DESC LIMIT 1
+		)
+		FROM dm_participants dp
+		WHERE dp.conversation_id = $1`, conversationID)
 	if err != nil {
 		return fmt.Errorf("read dm epoch claim participants: %w", err)
 	}
@@ -5676,62 +5726,17 @@ func admitDMSuccessorClaimTx(ctx context.Context, tx *sql.Tx, conversationID, ac
 	missing := 0
 	for rows.Next() {
 		var participantID string
-		if err := rows.Scan(&participantID); err != nil {
+		var publicKey []byte
+		if err := rows.Scan(&participantID, &publicKey); err != nil {
 			return fmt.Errorf("scan dm epoch claim participant: %w", err)
 		}
-		if !wrappedKeysContainUser(wrappedKeys, participantID) {
+		if !strings.EqualFold(participantID, exceptID) && !wrappedKeysContainUser(wrappedKeys, participantID) &&
+			auth.ValidateE2EEPublicKey(publicKey) == nil {
 			missing++
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("iterate dm epoch claim participants: %w", err)
-	}
-	if missing > 0 {
-		return &dmEpochClaimIncompleteError{missing: missing}
-	}
-	return nil
-}
-
-// admitInitialDMEpochCompleteTx fences the FIRST epoch of a conversation that
-// has no holder yet. Only a SELF-SERVING claim is refused: the #1023
-// peer-fulfillment bootstrap posts a batch that wraps for the PEER and
-// legitimately omits the distributor (whose own row is peer-fulfilled later),
-// so requiring completeness on every initial POST would refuse the normal DM
-// bootstrap. The lockout (B1, red-team on PR #3343) needs the actor to make
-// ITSELF an initial holder while keyed peers get nothing — once epoch 1 exists
-// the holder fence makes every omitted keyed participant a
-// non-holder for as long as a holder remains — so the completeness requirement binds only a batch that
-// includes the actor's own wrap. Residual (inherent, not closable here): a
-// founder can still strand a peer by wrapping GARBAGE bytes for them, the same
-// limit that lets any holder rotate garbage since the server never sees
-// plaintext. This closes the trivial self-only primitive, not that tail.
-func admitInitialDMEpochCompleteTx(ctx context.Context, tx *sql.Tx, conversationID, actorID string, wrappedKeys map[string]string) error {
-	if !wrappedKeysContainUser(wrappedKeys, actorID) {
-		return nil
-	}
-	rows, err := tx.QueryContext(ctx, `
-		SELECT dp.user_id
-		FROM dm_participants dp
-		WHERE dp.conversation_id = $1
-		  AND dp.user_id <> $2
-		  AND EXISTS (SELECT 1 FROM public_keys pk WHERE pk.user_id = dp.user_id)
-	`, conversationID, actorID)
-	if err != nil {
-		return fmt.Errorf("read dm initial epoch participants: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	missing := 0
-	for rows.Next() {
-		var participantID string
-		if err := rows.Scan(&participantID); err != nil {
-			return fmt.Errorf("scan dm initial epoch participant: %w", err)
-		}
-		if !wrappedKeysContainUser(wrappedKeys, participantID) {
-			missing++
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("iterate dm initial epoch participants: %w", err)
 	}
 	if missing > 0 {
 		return &dmEpochClaimIncompleteError{missing: missing}

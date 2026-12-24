@@ -302,3 +302,79 @@ func TestDMEpochWithoutHolderOrFenceNeedsAnAdmin(t *testing.T) {
 	assert.Equal(t, http.StatusOK, code, body)
 	assert.Equal(t, 1, g.budget(t))
 }
+
+// The first batch may leave out only its sender.
+func TestFirstDMEpochNeedsAWrapForEveryoneElse(t *testing.T) {
+	g := newFenceGroup(t, "dm-first")
+	_, err := g.ts.DB.Exec(`DELETE FROM dm_channel_keys WHERE conversation_id = $1`, g.convID)
+	require.NoError(t, err)
+
+	code, body := g.claim(g.member, 1, g.removed.ID)
+	assert.Equal(t, http.StatusBadRequest, code, body)
+	code, body = g.claim(g.member, 1, g.owner.ID, g.removed.ID)
+	assert.Equal(t, http.StatusOK, code, body)
+}
+
+// A stored key that no client can wrap for does not block the others.
+func TestDMEpochClaimSkipsAnUnusableStoredKey(t *testing.T) {
+	g := newFenceGroup(t, "dm-badkey")
+	g.fenceByDeparture(t)
+	code, body := g.claim(g.owner, 2, g.owner.ID)
+	require.Equal(t, http.StatusBadRequest, code, body)
+
+	_, err := g.ts.DB.Exec(`UPDATE public_keys SET public_key = 'junk' WHERE user_id = $1`, g.member.ID)
+	require.NoError(t, err)
+	code, body = g.claim(g.owner, 2, g.owner.ID)
+	assert.Equal(t, http.StatusOK, code, body)
+}
+
+// A member without any key learns which epoch to claim once no holder is left.
+func TestDMKeyReadNamesTheEpochToClaim(t *testing.T) {
+	g := newFenceGroup(t, "dm-cue")
+	_, err := g.ts.DB.Exec(`DELETE FROM dm_channel_keys WHERE conversation_id = $1 AND user_id = $2`, g.convID, g.member.ID)
+	require.NoError(t, err)
+	g.fenceByDeparture(t)
+	read := func() string {
+		return g.ts.DoRequest(http.MethodGet, pathE2EEKeys+g.convID, nil, testhelpers.AuthHeaders(g.member.AccessToken)).Body.String()
+	}
+	assert.Contains(t, read(), "NO_KEY_YET", "the owner still holds the epoch")
+
+	_, err = g.ts.DB.Exec(`DELETE FROM dm_channel_keys WHERE conversation_id = $1 AND user_id = $2`, g.convID, g.owner.ID)
+	require.NoError(t, err)
+	body := read()
+	assert.Contains(t, body, "REVOKED_EPOCH")
+	assert.Contains(t, body, `"successor_epoch":2`)
+	code, body := g.claim(g.member, 2, g.owner.ID, g.member.ID)
+	assert.Equal(t, http.StatusOK, code, body)
+}
+
+// The same holds for a member whose newest key is older than the lost epoch.
+func TestDMKeyReadWithAnOldKeyNamesTheEpochToClaim(t *testing.T) {
+	g := adminGroup(t, "dm-cue-old")
+	g.ts.SeedDMKeyRevocation(t, g.convID, 1, 2)
+	g.ts.SeedDMKey(t, g.convID, g.removed.ID, 2)
+	left := receive(t, g.removeAsync(g.removed, g.removed))
+	require.Equal(t, http.StatusOK, left.code, left.body)
+
+	read := g.ts.DoRequest(http.MethodGet, pathE2EEKeys+g.convID, nil, testhelpers.AuthHeaders(g.member.AccessToken))
+	assert.Contains(t, read.Body.String(), `"successor_epoch":3`)
+	code, body := g.claim(g.member, 3, g.owner.ID, g.member.ID)
+	assert.Equal(t, http.StatusOK, code, body)
+}
+
+// A claim that lost must not give its key to a member who has no key at the
+// winner's epoch.
+func TestLosingDMClaimLeavesTheEpochAlone(t *testing.T) {
+	g := newFenceGroup(t, "dm-loser")
+	g.fenceByDeparture(t)
+	code, body := g.claim(g.owner, 2, g.owner.ID, g.member.ID)
+	require.Equal(t, http.StatusOK, code, body)
+	_, err := g.ts.DB.Exec(`DELETE FROM dm_channel_keys WHERE conversation_id = $1 AND user_id = $2`, g.convID, g.member.ID)
+	require.NoError(t, err)
+
+	code, body = g.claim(g.owner, 2, g.owner.ID, g.member.ID)
+	assert.Equal(t, http.StatusConflict, code, body)
+	assert.Empty(t, dmKeyVersions(t, g.ts, g.convID, g.member.ID))
+	code, body = g.claim(g.owner, 2, g.member.ID)
+	assert.Equal(t, http.StatusOK, code, "a holder can still give the key to one member: %s", body)
+}

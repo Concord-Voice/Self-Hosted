@@ -2,6 +2,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -655,7 +656,7 @@ func decodeBoundedBase64(value, label string, maxDecoded int) ([]byte, error) {
 }
 
 // ValidateE2EEPublicKey accepts only the key form clients generate: an RSA-4096
-// SPKI public key with an odd modulus and exponent 65537.
+// SPKI public key in canonical DER with an odd modulus and exponent 65537.
 func ValidateE2EEPublicKey(publicKey []byte) error {
 	parsed, err := x509.ParsePKIXPublicKey(publicKey)
 	if err != nil {
@@ -663,6 +664,12 @@ func ValidateE2EEPublicKey(publicKey []byte) error {
 	}
 	rsaKey, ok := parsed.(*rsa.PublicKey)
 	if !ok || rsaKey.N.BitLen() != 4096 || rsaKey.N.Bit(0) == 0 || rsaKey.E != 65537 {
+		return fmt.Errorf("Invalid public key format") //nolint:staticcheck // ST1005: user-facing message rendered directly in UI
+	}
+	// The parser ignores extra elements that WebCrypto refuses, so accept only
+	// the exact encoding.
+	canonical, err := x509.MarshalPKIXPublicKey(rsaKey)
+	if err != nil || !bytes.Equal(canonical, publicKey) {
 		return fmt.Errorf("Invalid public key format") //nolint:staticcheck // ST1005: user-facing message rendered directly in UI
 	}
 	return nil
