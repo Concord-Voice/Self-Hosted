@@ -35,7 +35,8 @@ A new account can enroll its E2EE key with the account authority, and the server
 ### Added
 
 - **Account authority:** an account created while the authority client is configured can enroll its E2EE key with the authority after sign-in. Key reads now report `key_status`, and a key replacement is refused while the key is enrolled. To enroll, the client first decrypts a challenge sent to that key, which proves that it holds the private key.
-- **Account authority:** a key enrollment that a delegation renewal overtook completes on its own, usually within 5 minutes once the control plane can read the authority. A new security event, `authority_head_rollback`, reports an authority that no longer holds an enrollment it signed.
+- **Account authority:** a key enrollment that a delegation renewal overtook completes on its own, usually within 5 minutes once the control plane can read the authority. A new security event, `authority_head_rollback`, reports an authority that no longer holds an enrollment, or another key change, that it signed.
+- **Account authority:** the control plane reads the authority's list of accounts whose key change is pending or disputed, and verifies each account's head. A new security event, `authority_head_refused`, reports a head that does not verify. It is raised at most once a minute, and it holds no account id.
 - **Updates:** Added gated SaaS Pilot update ticket issuance (`POST /api/v1/updates/pilot/ticket`) and single-use presigned asset delivery (`GET /api/v1/updates/pilot/{filename}`) backed by a dedicated private R2 bucket (fails closed on self-hosted and free accounts).
 
 ### Changed

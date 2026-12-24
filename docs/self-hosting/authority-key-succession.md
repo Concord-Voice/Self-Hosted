@@ -149,7 +149,11 @@ A key enrollment that is in progress during a renewal can stay `pending` for a f
 
 The control plane clears such an enrollment by itself, usually within 5 minutes once it can read the authority. It asks the authority for the account's current status and marks the key active only when that status, signed under the new delegation, names the same enrollment. Until then the account's key replacement stays refused, and an account reset still works.
 
-If the authority's status names no enrollment for the account, or a different one, the control plane leaves the key `pending`, logs `authority_head_rollback` and raises a critical security event with that reason code. Its evidence is the enrollment's request id. The event is raised once per enrollment while the control plane runs, and the log line repeats. The event means that the authority signed the enrollment earlier and no longer holds it. Check whether the authority's database was restored from a backup that is older than the enrollment.
+If the authority's status names no enrollment for the account, or a different one, the control plane leaves the key `pending`, logs `authority_head_rollback` and raises a critical security event with that reason code. Its evidence is the enrollment's request id. The event is raised at most once an hour for each request id, and the log line repeats.
+
+The control plane also checks the accounts whose key change the authority lists as pending or disputed. It raises `authority_head_rollback` when the authority no longer holds a change that the control plane verified before; the evidence is then that change's request id. It raises `authority_head_refused` (high) when the authority's answer for an account does not verify. That event is raised at most once a minute and has no evidence. The log line with `failure_class` `authority_monitor_refused` gives the reason.
+
+`authority_head_rollback` means that the authority signed the enrollment or the change earlier and no longer holds it. Check whether the authority's database was restored from an older backup. `authority_head_refused` with the reason `head_mismatch` can have the same cause, when the restored authority has already signed newer changes for that account.
 
 ## Renew after a succession
 

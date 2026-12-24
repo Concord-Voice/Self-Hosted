@@ -71,8 +71,8 @@ type Live struct {
 	suspect atomic.Bool
 	// polled is set by the first Poll; a second one panics.
 	polled atomic.Bool
-	// verifyMu serializes VerifyPublished and VerifyCovered on the published
-	// Trust, which is not safe for concurrent mutation (spec § 7).
+	// verifyMu serializes the verify methods on the published Trust, which is
+	// not safe for concurrent mutation (spec § 7).
 	verifyMu sync.Mutex
 }
 

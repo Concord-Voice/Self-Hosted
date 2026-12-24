@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -118,6 +119,14 @@ var signerCap = base64.StdEncoding.EncodedLen(ac.CapTrust) + ac.CapAnchors
 var headCap = base64.StdEncoding.EncodedLen(ac.CapSigned) + base64.StdEncoding.EncodedLen(ac.CapBundle) +
 	base64.StdEncoding.EncodedLen(2<<10) + ac.CapAnchors
 
+// historyCap holds the largest `history`: a page of bundles, base64-encoded,
+// each with its quotes and comma, plus CapAnchors for the frame.
+var historyCap = ac.HistoryPage*(base64.StdEncoding.EncodedLen(ac.CapBundle)+3) + ac.CapAnchors
+
+// pendingHeadsCap holds the largest `pending-heads`: a page of account ids,
+// each with its quotes and comma, plus CapAnchors for the frame.
+const pendingHeadsCap = ac.StatusBatch*(36+3) + ac.CapAnchors
+
 var (
 	// ErrRequestTooLarge is a body over RequestCap, refused before any I/O.
 	ErrRequestTooLarge = errors.New("send: the request is larger than the contract's cap")
@@ -148,6 +157,14 @@ type StatusError struct {
 }
 
 func (e *StatusError) Error() string { return fmt.Sprintf("the read answered %d %s", e.Status, e.Code) }
+
+// Down reports a read's error that is likely the authority's and not one
+// account's: no node answered, or the answer was a 503.
+func Down(err error) bool {
+	var answered *StatusError
+	return errors.Is(err, ErrNoAuthority) ||
+		(errors.As(err, &answered) && answered.Status == http.StatusServiceUnavailable)
+}
 
 // lane is the slots that bound the calls in flight on one share of the
 // connections. The slots live on the Client, not on a generation, so a repin
@@ -325,6 +342,18 @@ func (l *lane) acquire(ctx context.Context) (release func(), err error) {
 	}
 }
 
+// lane is the lane ln names.
+func (c *Client) lane(ln Lane) (*lane, error) {
+	switch ln {
+	case LaneMain:
+		return c.main, nil
+	case LaneRegistration:
+		return c.reg, nil
+	default:
+		return nil, errLane
+	}
+}
+
 // Post sends body to ep on ln's lane and returns the status and body of the
 // first node that answers other than 503 not_leader. A body over RequestCap
 // is refused before any I/O; an answer over ResponseCap is an error. The
@@ -336,14 +365,9 @@ func (c *Client) Post(ctx context.Context, ln Lane, ep Endpoint, body []byte) (s
 	if len(body) > RequestCapFor(ep) {
 		return 0, nil, ErrRequestTooLarge
 	}
-	var l *lane
-	switch ln {
-	case LaneMain:
-		l = c.main
-	case LaneRegistration:
-		l = c.reg
-	default:
-		return 0, nil, errLane
+	l, err := c.lane(ln)
+	if err != nil {
+		return 0, nil, err
 	}
 	idx, status, respBody, err := c.walk(ctx, l, ResponseCap, func(base string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+string(ep), bytes.NewReader(body))
@@ -363,7 +387,7 @@ func (c *Client) Post(ctx context.Context, ln Lane, ep Endpoint, body []byte) (s
 // answers it, so the walk moves only past a node that cannot be reached, and
 // the leader cache moves only to a node that reports itself leader.
 func (c *Client) Signer(ctx context.Context) (ac.Signer, error) {
-	idx, body, err := c.get(ctx, signerPath, signerCap)
+	idx, body, err := c.get(ctx, c.main, signerPath, signerCap)
 	if err != nil {
 		return ac.Signer{}, err
 	}
@@ -382,25 +406,67 @@ func (c *Client) Signer(ctx context.Context) (ac.Signer, error) {
 // standby and the leader cache moves to the node that answered. An accountID
 // that is not a canonical lowercase UUID is refused before any I/O.
 func (c *Client) Head(ctx context.Context, accountID string) (ac.Head, error) {
-	if id, err := uuid.Parse(accountID); err != nil || id.String() != accountID {
+	if !canonicalID(accountID) {
 		return ac.Head{}, errAccountID
 	}
-	idx, body, err := c.get(ctx, "/v1/accounts/"+accountID+"/head", headCap)
-	if err != nil {
-		return ac.Head{}, err
-	}
-	h, err := ac.DecodeHead(body)
-	if err != nil {
-		return ac.Head{}, fmt.Errorf("send: authority URL %d: the head: %w", idx+1, err)
-	}
-	c.leader.Store(int64(idx))
-	return h, nil
+	return leaderRead(ctx, c, c.main, "/v1/accounts/"+accountID+"/head", headCap, ac.DecodeHead)
 }
 
-// get reads path on the main lane, its answer up to limit, and returns the
-// body of a 200 with its node's index. Any other status is a *StatusError.
-func (c *Client) get(ctx context.Context, path string, limit int) (int, []byte, error) {
-	idx, status, body, err := c.walk(ctx, c.main, limit, func(base string) (*http.Request, error) {
+// History is one page of GET /v1/accounts/{id}/history on ln's lane: at most
+// ac.HistoryPage published bundles after afterSeq, decoded and not verified.
+// It is otherwise as Head. An answer that names another account is malformed.
+func (c *Client) History(ctx context.Context, ln Lane, accountID string, afterSeq uint64) (ac.History, error) {
+	l, err := c.lane(ln)
+	if err != nil {
+		return ac.History{}, err
+	}
+	if !canonicalID(accountID) {
+		return ac.History{}, errAccountID
+	}
+	path := "/v1/accounts/" + accountID + "/history?after_seq=" + strconv.FormatUint(afterSeq, 10)
+	h, err := leaderRead(ctx, c, l, path, historyCap, ac.DecodeHistory)
+	if err == nil && h.AccountID != accountID {
+		return ac.History{}, fmt.Errorf("send: the history names another account: %w", ac.ErrMalformed)
+	}
+	return h, err
+}
+
+// PendingHeads is one page of GET /v1/pending-heads on the main lane: the
+// accounts after after, or from the first when after is "", whose head the
+// authority says is pending or disputed. The answer is unsigned. It is
+// otherwise as Head.
+func (c *Client) PendingHeads(ctx context.Context, after string) (ac.PendingHeads, error) {
+	if after != "" && !canonicalID(after) {
+		return ac.PendingHeads{}, errAccountID
+	}
+	return leaderRead(ctx, c, c.main, "/v1/pending-heads?after="+after, pendingHeadsCap, ac.DecodePendingHeads)
+}
+
+func canonicalID(id string) bool {
+	u, err := uuid.Parse(id)
+	return err == nil && u.String() == id
+}
+
+// leaderRead reads path on l and decodes the answer. Only the leader answers
+// these reads, so the leader cache moves to the node that did.
+func leaderRead[T any](ctx context.Context, c *Client, l *lane, path string, limit int, decode func([]byte) (T, error)) (T, error) {
+	var none T
+	idx, body, err := c.get(ctx, l, path, limit)
+	if err != nil {
+		return none, err
+	}
+	m, err := decode(body)
+	if err != nil {
+		return none, fmt.Errorf("send: authority URL %d: the answer: %w", idx+1, err)
+	}
+	c.leader.Store(int64(idx))
+	return m, nil
+}
+
+// get reads path on l, its answer up to limit, and returns the body of a 200
+// with its node's index. Any other status is a *StatusError.
+func (c *Client) get(ctx context.Context, l *lane, path string, limit int) (int, []byte, error) {
+	idx, status, body, err := c.walk(ctx, l, limit, func(base string) (*http.Request, error) {
 		return http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
 	})
 	if err != nil {
