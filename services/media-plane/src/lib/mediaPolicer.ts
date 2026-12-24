@@ -39,9 +39,14 @@ export const PER_PACKET_OVERHEAD_BYTES = 72;
 /**
  * The largest padding-only RTP packet: 255 bytes of padding (RFC 3550 §5.1) plus
  * the 28-byte header and extensions. Dividing by the largest size never credits
- * more probe packets than the padding bytes can hold.
+ * more probe packets than the padding bytes can hold; smaller ones earn less than one.
  */
 export const PADDING_PACKET_MAX_BYTES = 283;
+/**
+ * The most probe packets a second the credit covers. A stock client on a lossy
+ * link reached about 400. Without a cap, junk RTP would buy an unlimited packet rate.
+ */
+export const MAX_PROBE_CREDIT_PPS = 600;
 export const TAU_AUDIO = 1.25;
 export const TAU_PPS = 1.5;
 export const TAU_AGGREGATE = 1.5;
@@ -76,6 +81,7 @@ export const MEDIA_POLICER_CONSTANTS = Object.freeze({
   FEC_HEADROOM,
   PER_PACKET_OVERHEAD_BYTES,
   PADDING_PACKET_MAX_BYTES,
+  MAX_PROBE_CREDIT_PPS,
   TAU_AUDIO,
   TAU_PPS,
   TAU_AGGREGATE,
@@ -761,7 +767,8 @@ function settleSlot(
  *   the audio limit whatever source it declares. Self-paused producers count;
  *   latched ones do not.
  * - Aggregate buckets, keyed by send-transport id, bound the transport's
- *   producer-attributed RTP+RTX traffic, minus the latched producers' bytes.
+ *   RTP+RTX traffic, minus the latched producers' bytes. They also hold the
+ *   RTP baseline for the padding-only packet credit.
  * - A failed read is a no-op for that participant's rate accounting: no baseline
  *   moves, no debt drains, no strike. The tick closes its exact send session
  *   after FAILURE_STREAK_K consecutive failed reads.
@@ -899,7 +906,7 @@ export class MediaPolicer {
     const limits = deriveLimits(reading.caps);
     const deltas = this.advanceBaselines(reading.producers);
     const aggregate = this.aggregateBucket(reading);
-    const paddingPkts = this.paddingOnlyPackets(reading, aggregate, deltas);
+    const paddingPkts = this.paddingOnlyPackets(reading, aggregate, deltas, nowMs);
     const trips: PolicerTrip[] = [];
     for (const slot of POLICED_SLOTS) {
       const key = slotKey(reading.roomId, reading.userId, slot);
@@ -930,21 +937,24 @@ export class MediaPolicer {
    * On an audio-only transport a stock client probes with padding on the audio
    * SSRC, hundreds of packets a second after a loss. mediasoup counts them in the
    * producer's `packetCount` but their bytes only in the transport's RTP counter,
-   * so the RTP bytes no producer accounts for are the probes. They are never
-   * forwarded and are not audio frames, so `audio_pps` must not count them.
+   * so the RTP bytes no producer accounts for are almost all probes (the rest is
+   * rejected packets and rewritten header extensions). Probes are never forwarded
+   * and are not audio frames, so `audio_pps` must not count them.
    *
-   * Producers closed since the last tick left their bytes in `pendingBits`. RTX is
+   * Producers closed since the last tick left their bytes in `pendingBits`, unless
+   * the close took no final sample, which gives credit for that interval. RTX is
    * excluded: it is video's, and would credit every camera user.
    *
    * ponytail: both audio slots get the whole credit, because the counters do not
    * say which SSRC carried the padding. A modified client can also buy credit by
-   * uploading junk RTP. Either way the byte check, which takes no credit, still
-   * bounds what is forwarded.
+   * uploading junk RTP. MAX_PROBE_CREDIT_PPS bounds the packet rate that gains, and
+   * the byte check takes no credit.
    */
   private paddingOnlyPackets(
     reading: ParticipantReading,
     aggregate: AggregateBucketState,
-    deltas: ReadonlyMap<string, Delta>
+    deltas: ReadonlyMap<string, Delta>,
+    nowMs: number
   ): number {
     let unattributed = counterDelta(reading.rtpBytesReceived, aggregate.baseRtpBytes);
     aggregate.baseRtpBytes = reading.rtpBytesReceived;
@@ -957,7 +967,11 @@ export class MediaPolicer {
       const bucket = this.videoSlots.get(slotKey(reading.roomId, reading.userId, slot));
       unattributed -= (bucket?.pendingBits ?? 0) / 8;
     }
-    return Math.max(0, unattributed) / PADDING_PACKET_MAX_BYTES;
+    const dtS = Math.max(0, nowMs - aggregate.lastEvalAtMs) / 1000;
+    return Math.min(
+      Math.max(0, unattributed) / PADDING_PACKET_MAX_BYTES,
+      MAX_PROBE_CREDIT_PPS * dtS
+    );
   }
 
   private aggregateBucket(reading: ParticipantReading): AggregateBucketState {

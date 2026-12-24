@@ -7,6 +7,8 @@ import {
   MediaPolicer,
   MediaPolicyLedger,
   PER_PACKET_OVERHEAD_BYTES,
+  PADDING_PACKET_MAX_BYTES,
+  MAX_PROBE_CREDIT_PPS,
   POLICER_INTERVAL_MS,
   POLICER_READ_TIMEOUT_MS,
   STRIKE_WINDOW_MS,
@@ -136,6 +138,8 @@ describe('media policer limits', () => {
       POLICER_READ_TIMEOUT_MS,
       FEC_HEADROOM,
       PER_PACKET_OVERHEAD_BYTES,
+      PADDING_PACKET_MAX_BYTES,
+      MAX_PROBE_CREDIT_PPS,
       TAU_AUDIO,
       TAU_PPS,
       TAU_AGGREGATE,
@@ -730,6 +734,10 @@ describe('MediaPolicer — padding-only bandwidth probes', () => {
   /** More than the free packet limit, with bytes far under the byte limit. */
   const shortFrames: Flow = { id: 'mic-1', bps: 88_000, pps: 110 };
 
+  function packetDebt(sim: Sim, slot: 'mic' | 'screen-audio'): number | undefined {
+    return sim.policer.snapshot().slots.get(slotKey(ROOM, USER, slot))?.debtPkts;
+  }
+
   /** Drives a mic with `probePps` probe packets a second beside `flows`. */
   function driveWithProbes(sim: Sim, flows: Flow[], probePps: number, size: number): TimedTrip[] {
     const trips: TimedTrip[] = [];
@@ -757,6 +765,74 @@ describe('MediaPolicer — padding-only bandwidth probes', () => {
     sim.add('sa-1', 'audio', 'screen-audio', { ssrcs: [2] });
     const screenAudio: Flow = { id: 'sa-1', bps: 123_000, pps: STOCK_MIC_PPS };
     expect(driveWithProbes(sim, [stockMic, screenAudio], 300, 275)).toEqual([]);
+  });
+
+  it('never trips ordinary screen audio whose own stream carries the probes', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    sim.add('sa-1', 'audio', 'screen-audio', { ssrcs: [2] });
+    const screenAudio: Flow = { id: 'sa-1', bps: 123_000, pps: STOCK_MIC_PPS };
+    for (let i = 0; i < 12; i++) {
+      sim.probe('sa-1', 1_500, 275);
+      expect(sim.drive(POLICER_INTERVAL_MS, [stockMic, screenAudio])).toEqual([]);
+    }
+  });
+
+  it('credits probes when a producer closed in the same interval', () => {
+    const sim = new Sim();
+    sim.add('mic-0', 'audio', 'mic');
+    sim.add('cam-0', 'video', 'camera', { ssrcs: [2] });
+    sim.advance(POLICER_INTERVAL_MS / 2, [
+      { ...stockMic, id: 'mic-0' },
+      { id: 'cam-0', bps: 2_000_000, pps: 250 },
+    ]);
+    sim.closeFromClient('mic-0');
+    sim.closeFromClient('cam-0');
+    sim.add('mic-1', 'audio', 'mic', { ssrcs: [3] });
+    sim.probe('mic-1', 1_500, 275);
+    expect(sim.drive(POLICER_INTERVAL_MS / 2, [stockMic])).toEqual([]);
+  });
+
+  it('credits one packet per full-size probe and no more', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    sim.probe('mic-1', 1_000, 283);
+    sim.drive(POLICER_INTERVAL_MS, [shortFrames]);
+    expect(packetDebt(sim, 'mic')).toBeCloseTo((110 - 75) * 5);
+  });
+
+  it('trips a flood of tiny frames whatever junk is uploaded beside it', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    // Under the byte limit, with far more junk than the packets need for full credit.
+    const tinyFrames: Flow = { id: 'mic-1', bps: 200_000, pps: 2_000 };
+    sim.rtpBytes += 5_000_000;
+    const [first] = sim.drive(POLICER_INTERVAL_MS, [tinyFrames]);
+    expect(first).toMatchObject({ trip: { check: 'audio_pps', producerId: 'mic-1' } });
+  });
+
+  it('does not charge audio for video bytes that were repaired by RTX', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    sim.add('cam-1', 'video', 'camera', { ssrcs: [2] });
+    const trips = sim.drive(60_000, [
+      stockMic,
+      { id: 'cam-1', bps: 2_000_000, pps: 250 },
+      { id: 'cam-1', bps: 500_000, rtx: true },
+    ]);
+    expect(trips).toEqual([]);
+  });
+
+  it('does not let one interval of probes erase packet debt already owed', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    sim.add('sa-1', 'audio', 'screen-audio', { ssrcs: [2] });
+    const screenAudio: Flow = { ...shortFrames, id: 'sa-1' };
+    sim.drive(20_000, [stockMic, screenAudio]);
+    const before = packetDebt(sim, 'screen-audio') ?? 0;
+    sim.probe('mic-1', 1_500, 275);
+    sim.drive(POLICER_INTERVAL_MS, [stockMic, screenAudio]);
+    expect(packetDebt(sim, 'screen-audio')).toBeCloseTo(before - 75 * 5);
   });
 
   it('still trips a sender whose audio frames exceed the limit beneath its probes', () => {
