@@ -208,102 +208,15 @@ func (h *PilotHandler) ServePilotUpdateAsset(c *gin.Context) {
 
 	// Atomically consume the ticket BEFORE filename/object checks so probes
 	// cannot test filenames or amplify R2 StatObject calls without burning a ticket.
-	redeemCtx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
-	defer cancel()
-	rawVal, err := pilotRedeemScript.Run(redeemCtx, h.redis, []string{pilotTicketPrefix + ticket}).Result()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": pilotInvalidTicket})
-			return
-		}
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": pilotUnavailMessage})
-		return
+	identity, status, message := h.redeemPilotTicket(c.Request.Context(), ticket)
+	if status == 0 {
+		status, message = h.checkPilotAccount(c.Request.Context(), identity)
 	}
-
-	valStr, ok := rawVal.(string)
-	if !ok || valStr == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": pilotInvalidTicket})
-		return
+	if status == 0 {
+		status, message = h.checkPilotEntitlement(c.Request.Context(), identity)
 	}
-
-	parts := strings.Split(valStr, ":")
-	if len(parts) != 4 {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": pilotInvalidTicket})
-		return
-	}
-	userID, err := uuid.Parse(parts[0])
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": pilotInvalidTicket})
-		return
-	}
-	sid, err := uuid.Parse(parts[1])
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": pilotInvalidTicket})
-		return
-	}
-	credEpoch := parts[2]
-	expUnix, err := strconv.ParseInt(parts[3], 10, 64)
-	if err != nil || !h.now().Before(time.Unix(expUnix, 0)) {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": pilotInvalidTicket})
-		return
-	}
-	canonicalUserID := userID.String()
-
-	// Re-verify live account authority (all fail closed).
-	disabledCtx, disabledCancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
-	defer disabledCancel()
-	disabledExists, err := h.redis.Exists(disabledCtx, middleware.UserDisabledKey(canonicalUserID)).Result()
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": pilotUnavailMessage})
-		return
-	}
-	if disabledExists > 0 {
-		c.JSON(http.StatusForbidden, gin.H{"error": pilotDeniedMessage})
-		return
-	}
-
-	if h.db != nil {
-		if err := middleware.CheckTokenTheftBlocked(c.Request.Context(), h.redis, h.db, canonicalUserID); err != nil {
-			if errors.Is(err, middleware.ErrTokenTheftRevocationPending) {
-				c.JSON(http.StatusForbidden, gin.H{"error": pilotDeniedMessage})
-				return
-			}
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": pilotUnavailMessage})
-			return
-		}
-	}
-
-	if h.credFence != nil {
-		if err := h.credFence.Check(c.Request.Context(), canonicalUserID, credEpoch); err != nil {
-			if errors.Is(err, credepoch.ErrBlocked) || errors.Is(err, credepoch.ErrEpochMismatch) {
-				c.JSON(http.StatusForbidden, gin.H{"error": pilotDeniedMessage})
-				return
-			}
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": pilotUnavailMessage})
-			return
-		}
-	}
-
-	if h.resolveAccess != nil {
-		_, err := h.resolveAccess(c.Request.Context(), loginfamily.AccessIdentity{
-			UserID:          userID,
-			SID:             sid,
-			CredentialEpoch: credEpoch,
-			AccessExpiresAt: time.Unix(expUnix, 0).UTC(),
-		})
-		if err != nil {
-			if errors.Is(err, loginfamily.ErrUnavailable) {
-				c.JSON(http.StatusServiceUnavailable, gin.H{"error": pilotUnavailMessage})
-				return
-			}
-			c.JSON(http.StatusForbidden, gin.H{"error": pilotDeniedMessage})
-			return
-		}
-	}
-
-	tier, err := h.tiers.GetTierChecked(c.Request.Context(), canonicalUserID)
-	if err != nil || tier != entitlements.TierPremium {
-		c.JSON(http.StatusForbidden, gin.H{"error": pilotDeniedMessage})
+	if status != 0 {
+		c.JSON(status, gin.H{"error": message})
 		return
 	}
 
@@ -336,6 +249,99 @@ func (h *PilotHandler) ServePilotUpdateAsset(c *gin.Context) {
 	}
 
 	c.Redirect(http.StatusFound, presignedURL)
+}
+
+// redeemPilotTicket atomically consumes a ticket and returns the identity it
+// was issued to. A nonzero status is the HTTP refusal to send.
+func (h *PilotHandler) redeemPilotTicket(ctx context.Context, ticket string) (loginfamily.AccessIdentity, int, string) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	rawVal, err := pilotRedeemScript.Run(ctx, h.redis, []string{pilotTicketPrefix + ticket}).Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return loginfamily.AccessIdentity{}, http.StatusServiceUnavailable, pilotUnavailMessage
+	}
+
+	// A missing ticket leaves rawVal nil, which parses as an invalid value.
+	value, _ := rawVal.(string)
+	identity, ok := parsePilotTicketValue(value)
+	if !ok || !h.now().Before(identity.AccessExpiresAt) {
+		return loginfamily.AccessIdentity{}, http.StatusUnauthorized, pilotInvalidTicket
+	}
+	return identity, 0, ""
+}
+
+// parsePilotTicketValue decodes the "user:sid:epoch:expiry" value stored by IssueTicket.
+func parsePilotTicketValue(value string) (loginfamily.AccessIdentity, bool) {
+	parts := strings.Split(value, ":")
+	if len(parts) != 4 {
+		return loginfamily.AccessIdentity{}, false
+	}
+	userID, userErr := uuid.Parse(parts[0])
+	sid, sidErr := uuid.Parse(parts[1])
+	expUnix, expErr := strconv.ParseInt(parts[3], 10, 64)
+	if userErr != nil || sidErr != nil || expErr != nil {
+		return loginfamily.AccessIdentity{}, false
+	}
+	return loginfamily.AccessIdentity{
+		UserID:          userID,
+		SID:             sid,
+		CredentialEpoch: parts[2],
+		AccessExpiresAt: time.Unix(expUnix, 0).UTC(),
+	}, true
+}
+
+// checkPilotAccount re-verifies that the account is not disabled, blocked for
+// token theft, or past the ticket's credential epoch. Every check fails closed.
+// A nonzero status is the HTTP refusal to send.
+func (h *PilotHandler) checkPilotAccount(ctx context.Context, identity loginfamily.AccessIdentity) (int, string) {
+	userID := identity.UserID.String()
+
+	disabledCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	disabled, err := h.redis.Exists(disabledCtx, middleware.UserDisabledKey(userID)).Result()
+	if err != nil {
+		return http.StatusServiceUnavailable, pilotUnavailMessage
+	}
+	if disabled > 0 {
+		return http.StatusForbidden, pilotDeniedMessage
+	}
+
+	if h.db != nil {
+		err = middleware.CheckTokenTheftBlocked(ctx, h.redis, h.db, userID)
+	}
+	if err == nil && h.credFence != nil {
+		err = h.credFence.Check(ctx, userID, identity.CredentialEpoch)
+	}
+	switch {
+	case err == nil:
+		return 0, ""
+	case errors.Is(err, middleware.ErrTokenTheftRevocationPending),
+		errors.Is(err, credepoch.ErrBlocked),
+		errors.Is(err, credepoch.ErrEpochMismatch):
+		return http.StatusForbidden, pilotDeniedMessage
+	default:
+		return http.StatusServiceUnavailable, pilotUnavailMessage
+	}
+}
+
+// checkPilotEntitlement re-verifies the login session and the live paid tier.
+// Every check fails closed. A nonzero status is the HTTP refusal to send.
+func (h *PilotHandler) checkPilotEntitlement(ctx context.Context, identity loginfamily.AccessIdentity) (int, string) {
+	if h.resolveAccess != nil {
+		_, err := h.resolveAccess(ctx, identity)
+		if errors.Is(err, loginfamily.ErrUnavailable) {
+			return http.StatusServiceUnavailable, pilotUnavailMessage
+		}
+		if err != nil {
+			return http.StatusForbidden, pilotDeniedMessage
+		}
+	}
+
+	tier, err := h.tiers.GetTierChecked(ctx, identity.UserID.String())
+	if err != nil || tier != entitlements.TierPremium {
+		return http.StatusForbidden, pilotDeniedMessage
+	}
+	return 0, ""
 }
 
 func isAllowedPilotFilename(name string) bool {
