@@ -7,9 +7,10 @@
 // so it stores plaintext — defense-in-depth at the DB layer is
 // delegated to Postgres data-at-rest encryption.
 //
-// All call_event_payload INSERTs MUST go through insertCallEvent —
-// no raw INSERTs against the column from other call sites. This is
-// enforced by convention (Go has no compile-time invariant for it).
+// All call_event_payload INSERTs MUST go through insertCallEvent or
+// insertCompletedCallEvent — no raw INSERTs against the column from other
+// call sites. This is enforced by convention (Go has no compile-time
+// invariant for it).
 package dm
 
 import (
@@ -32,10 +33,11 @@ import (
 // renderer's CallEventMessage rendering branch.
 type CallEventStatus string
 
-// Call event status constants — discrete terminal-state values that
-// classify how a DM voice call ended. Renderer's CallEventMessage
-// component branches on these to choose the display string ("Voice
-// call — 5:23" for completed, "Missed voice call" for missed, etc.).
+// Call event status constants. The first group classifies how a DM voice
+// call ended; the live states below it describe a call in progress.
+// Renderer's CallEventMessage component branches on these to choose the
+// display string ("Voice call — 5:23" for completed, "Missed voice call"
+// for missed, etc.).
 const (
 	CallEventCompleted CallEventStatus = "completed"
 	CallEventMissed    CallEventStatus = "missed"

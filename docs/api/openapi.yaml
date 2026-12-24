@@ -7393,7 +7393,9 @@ paths:
       summary: Cancel a DM voice call ring
       description: 'Cancel a pending ring before any callee accepts. Only the ring initiator may
 
-        cancel; broadcasts dm_voice_call_canceled to the conversation.
+        cancel; broadcasts dm_voice_call_canceled to the conversation, after a dm_call_event
+
+        when the history row is stored.
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -7688,6 +7690,8 @@ paths:
         Invisible, missing, unknown, or unavailable presence is treated as offline and
 
         receives no invitation. Only one ring may be pending per conversation at a time.
+
+        Also sends dm_call_event with status started to every participant.
 
         Rate limit: 10 requests per minute (user-based).
 
