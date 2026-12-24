@@ -137,6 +137,7 @@ var (
 	errEndpoint  = errors.New("send: unknown endpoint")
 	errLane      = errors.New("send: unknown lane")
 	errNoPoints  = errors.New("send: no authority TLS points")
+	errSwitched  = errors.New("send: the node switched protocols")
 )
 
 // StatusError is a read answered with a status other than 200. Code is the
@@ -478,6 +479,12 @@ func (l *lane) once(ctx context.Context, hc *http.Client, newReq func(base strin
 		return 0, nil, quiet(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		// net/http hands a switched connection to its caller, so no context
+		// and no timeout would end a read of this body. The authority never
+		// sends a 101.
+		return 0, nil, errSwitched
+	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
 		return 0, nil, quiet(err)

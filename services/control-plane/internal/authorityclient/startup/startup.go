@@ -323,12 +323,17 @@ type hooks struct {
 	// the current second: refusals and enrollment signals alike.
 	refSecond time.Time
 	refs      int
-	// rollbacks is the request ids whose rollback event was raised.
-	rollbacks map[string]bool
+	// rollbacks is when each request id's rollback event was last raised.
+	rollbacks map[string]time.Time
 }
 
 // maxRollbacks bounds hooks.rollbacks, which is cleared when full.
 const maxRollbacks = 1024
+
+// rollbackRepeat is how long a raised rollback event is not raised again. The
+// security-event writer may drop an event in a busy second and does not say
+// so, thus one event per process could be lost for good.
+const rollbackRepeat = time.Hour
 
 // refusalRefsPerSecond is how many events a second carry their request id,
 // refusals and enrollment signals together. The security-event writer keeps
@@ -349,7 +354,7 @@ type logWindow struct {
 }
 
 func newHooks(events securityevent.Emitter, log *slog.Logger, now func() time.Time) *hooks {
-	return &hooks{events: events, log: log, now: now, windows: map[string]*logWindow{}, rollbacks: map[string]bool{}}
+	return &hooks{events: events, log: log, now: now, windows: map[string]*logWindow{}, rollbacks: map[string]time.Time{}}
 }
 
 // refusalReason maps a refused state to its reason code.
@@ -505,7 +510,7 @@ func (h *hooks) receiptSignal(k outbox.Key, signal string) {
 
 // sweepSignal reports a signal the sweep raised, as receiptSignal does: one
 // line and one event, also when the commit result is unknown. headRollback
-// raises its event once per request id.
+// raises its event once an hour per request id.
 func (h *hooks) sweepSignal(requestID, signal string) {
 	h.enrollSignal("account authority enrollment sweep signal", classSweepSignal, requestID, signal)
 }
@@ -536,18 +541,20 @@ func (h *hooks) enrollSignal(msg, class, requestID, signal string) {
 }
 
 // headRollback reports that the authority no longer holds the entry requestID
-// names: one line each time it is seen, and one event per request id until
-// maxRollbacks ids are held. An event past the second's budget of request ids
+// names: one line each time it is seen, and one event an hour per request id
+// until maxRollbacks ids are held. An event past the second's budget of request ids
 // does not count, so the next sweep raises it again.
 func (h *hooks) headRollback(requestID string) {
 	h.log.Error("account authority head rolled back", "failure_class", classHeadRollback, "request_id", requestID)
+	now := h.now()
 	h.mu.Lock()
-	raised := h.rollbacks[requestID]
+	at, raised := h.rollbacks[requestID]
+	raised = raised && now.Sub(at) < rollbackRepeat
 	if !raised {
 		if len(h.rollbacks) >= maxRollbacks {
 			clear(h.rollbacks)
 		}
-		h.rollbacks[requestID] = true
+		h.rollbacks[requestID] = now
 	}
 	h.mu.Unlock()
 	if !raised && !h.emitWithRef(securityevent.SeverityCritical, securityevent.OutcomeDenied, securityevent.ReasonAuthorityHeadRollback, requestID) {

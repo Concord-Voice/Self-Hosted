@@ -200,7 +200,7 @@ A full set is refreshed in 64 passes, about 32 minutes. A head is typically a fe
 | `authority_head_rollback` | `security_control` / `denied` / `critical` | The request id of the retained or stored result |
 | `authority_head_refused` (part B) | `security_control` / `denied` / `high` | None |
 
-The rollback event is raised once per request id in the process, within the existing limit of 8 request ids a second. An event past that limit carries no request id and does not count, so a later sweep raises it again. `startup`'s hooks keep at most 1 024 such ids for both callers, and clear them when full. The refusal event shares its log line's window of one a minute.
+The rollback event is raised once an hour per request id, because the event writer may drop one in a busy second, within the existing limit of 8 request ids a second. An event past that limit carries no request id and does not count, so a later sweep raises it again. `startup`'s hooks keep at most 1 024 such ids for both callers, and clear them when full. The refusal event shares its log line's window of one a minute.
 
 Log classes, each windowed to one line a minute unless it carries a request id:
 

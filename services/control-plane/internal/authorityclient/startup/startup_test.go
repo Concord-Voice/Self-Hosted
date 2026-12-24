@@ -415,7 +415,7 @@ func TestSupersededSweepFailureIsLoggedUntilTheServerStops(t *testing.T) {
 
 // A rolled-back head logs its line each time it is seen, and raises one
 // event per request id, with that id as its evidence.
-func TestHeadRollbackEmitsOncePerRequest(t *testing.T) {
+func TestHeadRollbackEmitsOnceAnHourPerRequest(t *testing.T) {
 	events := &recorder{}
 	log, sink := newLog()
 	clock := &fakeClock{t: time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)}
@@ -464,6 +464,13 @@ func TestHeadRollbackEmitsOncePerRequest(t *testing.T) {
 	assert.Len(t, h.rollbacks, 1)
 	h.sweepSignal(first, authorityclient.SignalHeadRollback)
 	assert.Len(t, events.all(), before+2)
+
+	clock.advance(rollbackRepeat - time.Second)
+	h.sweepSignal(first, authorityclient.SignalHeadRollback)
+	assert.Len(t, events.all(), before+2)
+	clock.advance(time.Second)
+	h.sweepSignal(first, authorityclient.SignalHeadRollback)
+	assert.Len(t, events.all(), before+3, "a dropped event is not lost for good")
 }
 
 // startUnreachable starts the real client against a database that cannot be

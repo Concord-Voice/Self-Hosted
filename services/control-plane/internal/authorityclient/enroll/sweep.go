@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/send"
 )
@@ -13,6 +14,10 @@ import (
 // sweepBatch is how many bindings one run of either sweep takes (spec § 5.4,
 // monitor spec § 5.1).
 const sweepBatch = 16
+
+// touchTimeout bounds touch, whose update may wait for another transaction's
+// row lock.
+const touchTimeout = 3 * time.Second
 
 // classSweep is the log class of a sweep step that failed, and
 // classSweepTouch that of a failed row that could not be moved back.
@@ -140,7 +145,9 @@ func (e *Enroller) sweepRow(ctx context.Context,
 
 // touch moves d to the back of its batch, on the pool.
 func (e *Enroller) touch(ctx context.Context, touchSQL string, d [2]string) {
-	if _, err := e.db.ExecContext(ctx, touchSQL, d[0], d[1]); err != nil && ctx.Err() == nil {
+	bounded, cancel := context.WithTimeout(ctx, touchTimeout)
+	defer cancel()
+	if _, err := e.db.ExecContext(bounded, touchSQL, d[0], d[1]); err != nil && ctx.Err() == nil {
 		e.log.Error("account authority enrollment sweep could not move a failed row back",
 			"request_id", d[1], "class", classSweepTouch)
 	}

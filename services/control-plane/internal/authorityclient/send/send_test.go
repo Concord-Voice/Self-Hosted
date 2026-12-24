@@ -648,6 +648,44 @@ func TestTheWalkMovesPastANodeThatNeverAnswers(t *testing.T) {
 	assert.Equal(t, [2]int64{1, 2}, [2]int64{hung.hits.Load(), leader.hits.Load()})
 }
 
+// A 101 answer hands the raw connection over, and no context ends a read of
+// it. The walk must move past it like any other failed node.
+func TestTheWalkMovesPastANodeThatSwitchesProtocols(t *testing.T) {
+	hold := make(chan struct{})
+	switched := newNode(t, func(w http.ResponseWriter, _ *http.Request) {
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n")
+		_ = buf.Flush()
+		<-hold
+	})
+	// Registered after newNode, so it runs before the server's Close.
+	t.Cleanup(func() { close(hold) })
+	leader := newNode(t, answer(http.StatusOK, okBody))
+	c := newClient(t, []string{switched.srv.URL, leader.srv.URL}, switched, leader)
+
+	type result struct {
+		body []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, body, err := c.Post(ctx(t), LaneMain, EndpointTransactions, []byte("x"))
+		done <- result{body, err}
+	}()
+	select {
+	case r := <-done:
+		require.NoError(t, r.err)
+		assert.Equal(t, okBody, r.body)
+	case <-time.After(15 * time.Second):
+		t.Fatal("the call is still blocked past its deadline")
+	}
+	assert.Equal(t, [2]int64{1, 1}, [2]int64{switched.hits.Load(), leader.hits.Load()})
+}
+
 // roundTripFunc is an http.RoundTripper made from a function.
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
