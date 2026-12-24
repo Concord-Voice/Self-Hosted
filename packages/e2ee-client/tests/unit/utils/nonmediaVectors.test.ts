@@ -218,9 +218,6 @@ function seal(key: Buffer, nonce: Buffer, plain: Buffer, aad: Buffer): Buffer {
   const encrypted = Buffer.concat([cipher.update(plain), cipher.final()]);
   return Buffer.concat([encrypted, cipher.getAuthTag()]);
 }
-function extract(root: Buffer, bind: Buffer): Buffer {
-  return createHmac('sha256', bind).update(root).digest();
-}
 function expand(prk: Buffer, label: string): Buffer {
   return createHmac('sha256', prk)
     .update(Buffer.concat([utf8(label), Buffer.from([0, 1])]))
@@ -485,7 +482,7 @@ describe('ADR-0051 shared byte vectors', () => {
           unb64(get(v, 'subject_b64')),
           generation,
         ]);
-        const prk = extract(root, bind);
+        const prk = hmac256(bind, root);
         expect(b64(root), v.name).toBe(v.expect.outputs?.root_b64);
         expect(expand(prk, 'concord-auth-secret-v1').toString('base64url'), v.name).toBe(
           v.expect.outputs?.auth_b64
@@ -541,7 +538,7 @@ describe('ADR-0051 shared byte vectors', () => {
         ]);
         const root = unb64(derived.expect.outputs?.root_b64 as string);
         expect(text[2], v.name).toBe(
-          expand(extract(root, bind), 'concord-auth-secret-v1').toString('base64url')
+          expand(hmac256(bind, root), 'concord-auth-secret-v1').toString('base64url')
         );
         expect(
           unb64(text[3]).equals(Buffer.from(Array.from({ length: 300 }, (_, i) => 0xc0 + i)))
