@@ -42,6 +42,7 @@ This release simplifies how the media plane gets its voice and video worker and 
 
 ### Fixed
 
+- **Billing:** Rolling back migration 000236 with the Concord migration tool (`cmd/migrate`) now keeps the check that stops a code-redeemed server subscription from carrying Stripe ids. Before, the rollback removed it.
 - **Servers:** A server icon or banner sent inline is now refused with `400` when it is over 10,000 px per side or 50 megapixels, the same per-side and pixel limits as an uploaded one, or when its size cannot be read. Before, a small file could declare a very large picture that every member's app then had to open.
 - **Servers:** Reading, changing or deleting a server with an id the database cannot read, such as `urn:uuid:<id>`, now answers `400` "Invalid server ID" instead of `500`.
 - **Servers:** Other routes under a server, such as members, roles, invites and bans, now also answer `400` for any id the database cannot read. Before, most answered `500` and a few accepted it. Billing and Afterburner routes are unchanged.
