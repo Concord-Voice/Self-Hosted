@@ -70,11 +70,11 @@ func authorityNotConfigured() (int, map[string]string) {
 // deferredAuthorityEnroller is the enrollment's: 404 until the factory stores
 // the relay.
 type deferredAuthorityRelay struct {
-	atomic.Pointer[authorityrelay.Relay]
+	bound atomic.Pointer[authorityrelay.Relay]
 }
 
 func (d *deferredAuthorityRelay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	if r := d.Load(); r != nil {
+	if r := d.bound.Load(); r != nil {
 		r.ServeHTTP(w, req)
 		return
 	}
@@ -103,7 +103,7 @@ func bindAuthorityRoutes(d *deferredAuthorityEnroller, relay *deferredAuthorityR
 		}
 		r.Go(cancels.Run)
 		d.Bind(e)
-		relay.Store(cancels)
+		relay.bound.Store(cancels)
 		return e, nil
 	}
 }
