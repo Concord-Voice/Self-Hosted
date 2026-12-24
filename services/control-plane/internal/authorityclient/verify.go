@@ -4,7 +4,8 @@ import (
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 )
 
-// Verdict is what VerifyPublished concludes about a published result.
+// Verdict is what VerifyPublished or VerifyCovered concludes about a published
+// result.
 type Verdict uint8
 
 // The verdicts. Refused is the zero value, so a Verdict that was never
@@ -17,17 +18,25 @@ const (
 	VerdictVerified
 	// VerdictInconclusive: no Trust is published (before the first read,
 	// after a halt, during an outage), or the result names a delegation this
-	// process has not read yet. Verify again later.
+	// process has not read yet. From VerifyCovered it is also every reason but
+	// ok and fork, such as a status that is expired, held or forged. Verify
+	// again later.
 	VerdictInconclusive
 	// VerdictSuperseded: the result was signed under a delegation the newest
 	// Trust calls superseded (T7). Only a covering status clears it.
 	VerdictSuperseded
+	// VerdictForked: an authentic status of the account does not hold the
+	// result: it names an earlier sequence, or another entry at the result's.
+	// Only VerifyCovered returns it.
+	VerdictForked
 )
 
-// The closed signals a receipt reports; startup maps them to security events.
+// The closed signals a receipt or a sweep reports; startup maps them to
+// security events.
 const (
 	SignalReceiptRefused = "receipt_refused"
 	SignalBindingBlocked = "binding_blocked"
+	SignalHeadRollback   = "head_rollback"
 )
 
 // VerifyPublished verifies the published bundle b of a new account, account
@@ -48,6 +57,29 @@ func (l *Live) VerifyPublished(b ac.Bundle, realm, account string) Verdict {
 	defer l.verifyMu.Unlock()
 	_, r := ac.VerifyBundle(t, t.HighWater(), ac.GenesisHead(realm, account), enc, nil)
 	return verdictFor(r)
+}
+
+// VerifyCovered is VerifyPublished with status, a signed status of the account
+// that covers a result whose delegation was superseded (T7). The chain is b
+// alone, so a verified status names b's entry as the account's head, is still
+// valid and holds nothing against it. It returns the reason, and
+// VerdictVerified for the reason ok, VerdictForked for fork and
+// VerdictInconclusive for every other, never VerdictRefused: a cover can open a
+// stored result, not refuse it.
+func (l *Live) VerifyCovered(b ac.Bundle, realm, account string, status []byte) (Verdict, ac.Reason) {
+	t := l.snap.Load().trust // nil without a trust read, and then nothing verifies
+	l.verifyMu.Lock()
+	defer l.verifyMu.Unlock()
+	_, _, _, r := ac.VerifyChain(t, t.HighWater(), ac.GenesisHead(realm, account),
+		ac.ChainInput{Bundles: [][]byte{b.Encode()}, Status: status}, ac.AccountMemory{}, l.now(), ac.UseHistory)
+	switch r {
+	case ac.ReasonOK:
+		return VerdictVerified, r
+	case ac.ReasonFork:
+		return VerdictForked, r
+	default:
+		return VerdictInconclusive, r
+	}
 }
 
 // verdictFor maps a verification Reason to a Verdict. Every reason but the

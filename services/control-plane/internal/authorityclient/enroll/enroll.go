@@ -1,9 +1,11 @@
 // Package enroll is the control plane's side of enroll_new beyond the
 // signature: the route backend that signs and stores a client-built
 // enroll_new, the receipt that verifies the authority's answer before it
-// marks the account's key binding active, and the sweep that verifies an
+// marks the account's key binding active, the sweep that verifies an
 // inconclusive receipt again (design:
-// docs/superpowers/specs/2026-12-22-authority-enroll-new-design.md).
+// docs/superpowers/specs/2026-12-22-authority-enroll-new-design.md), and the
+// sweep that clears a receipt a delegation renewal overtook (design:
+// docs/superpowers/specs/2026-12-24-authority-monitor-design.md, part A).
 //
 // The package reaches the outbox only through the worker's receipt hook,
 // whose methods use standard types, so it never imports the outbox package.
@@ -98,7 +100,7 @@ type Runtime interface {
 	Deliver(ctx context.Context, accountID, requestID string) (state string, err error)
 }
 
-// Enroller is the route backend, the receipt and the sweep over one
+// Enroller is the route backend, the receipt and the sweeps over one
 // Runtime and the control plane's database.
 type Enroller struct {
 	rt   Runtime

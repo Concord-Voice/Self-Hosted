@@ -179,6 +179,29 @@ func TestSweepMovesAFailedRowBack(t *testing.T) {
 	assert.NotContains(t, f.logs.String(), classSweepTouch)
 }
 
+// A row that another transaction holds costs a sweep touchTimeout, not the
+// other transaction's lifetime.
+func TestTouchDoesNotWaitOutARowLock(t *testing.T) {
+	f := newFixture(t)
+	a := f.newAccount(t, "")
+	f.unverified(t, f.unreadEnroller(t), a)
+	b := bindingOf(t, f.db, a.user)
+	tx, err := f.db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	_, err = tx.Exec(`SELECT 1 FROM account_key_bindings WHERE user_id = $1 FOR UPDATE`, a.user)
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	go func() { f.e.touch(t.Context(), sweepTouchSQL, [2]string{a.user, b.requestID.String}); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(lockDeadline):
+		t.Fatal("touch waited out the row lock")
+	}
+	assert.Contains(t, f.logs.String(), classSweepTouch)
+}
+
 // A sweep whose re-verify blocks the binding raises that block's signal,
 // once, after its transaction committed: the credential epoch moved since
 // the submit.
