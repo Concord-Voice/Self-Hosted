@@ -30,7 +30,15 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-Fixes for server icons, banners and server ids.
+This release simplifies how the media plane gets its voice and video worker and fixes server icons, banners and server ids.
+
+### Added
+
+- **Updates:** Added gated SaaS Pilot update ticket issuance (`POST /api/v1/updates/pilot/ticket`) and single-use presigned asset delivery (`GET /api/v1/updates/pilot/{filename}`) backed by a dedicated private R2 bucket (fails closed on self-hosted and free accounts).
+
+### Changed
+
+- **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 
 ### Fixed
 

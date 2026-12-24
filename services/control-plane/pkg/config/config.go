@@ -404,6 +404,9 @@ type Config struct {
 	// FeedbackScreenshotWriteBackend selects the destination for new screenshots.
 	// Legacy remains the default until the dedicated bucket cutover.
 	FeedbackScreenshotWriteBackend string
+	// PilotReleasesR2 holds the private Cloudflare R2 bucket and read-only
+	// credential for serving gated Pilot desktop builds.
+	PilotReleasesR2 CloudflareR2Config
 
 	// Message-purge engine (#1352). Lightweight compose-only tunables — NOT in
 	// validate()/provision-secrets.yml (won't fatal-exit, won't trip Class-1 drift).
@@ -657,6 +660,13 @@ func Load() (*Config, error) {
 			SecretAccessKey: getEnv("CLOUDFLARE_R2_FEEDBACK_ID_KEY", ""), // #nosec G101 -- env var name, not a secret
 		},
 		FeedbackScreenshotWriteBackend: normalizeAttachmentWriteBackend(getEnv("FEEDBACK_SCREENSHOT_WRITE_BACKEND", "")),
+		PilotReleasesR2: CloudflareR2Config{
+			Endpoint:        getEnv("CLOUDFLARE_R2_PILOT_ENDPOINT", ""),
+			Region:          getEnv("CLOUDFLARE_R2_PILOT_REGION", "auto"),
+			Bucket:          getEnv("CLOUDFLARE_R2_PILOT_BUCKET", ""),
+			AccessKeyID:     getEnv("CLOUDFLARE_R2_PILOT_ID", ""),
+			SecretAccessKey: getEnv("CLOUDFLARE_R2_PILOT_ID_KEY", ""), // #nosec G101 -- env var name, not a secret
+		},
 		PurgeMaxBatch:                  getEnvInt("PURGE_MAX_BATCH", 5000),
 		PurgeRateLimit:                 getEnvInt("PURGE_RATE_LIMIT", 5),
 		PurgeRateWindowSec:             getEnvInt("PURGE_RATE_WINDOW_SEC", 3600),
@@ -987,6 +997,9 @@ func (c *Config) validate() error {
 	if err := c.validateFeedbackScreenshotWriteBackend(); err != nil {
 		return err
 	}
+	if err := c.validatePilotReleasesR2(); err != nil {
+		return err
+	}
 	if err := c.validateSiteID(); err != nil {
 		return err
 	}
@@ -1151,6 +1164,29 @@ func (c *Config) validateFeedbackScreenshotWriteBackend() error {
 		if r2.AccessKeyID == c.CloudflareR2.AccessKeyID {
 			return errors.New("FEEDBACK_SCREENSHOT_WRITE_BACKEND requires a credential separate from attachments")
 		}
+	}
+	return nil
+}
+
+func (c *Config) validatePilotReleasesR2() error {
+	r2 := c.PilotReleasesR2
+	if (r2.AccessKeyID == "") != (r2.SecretAccessKey == "") {
+		return errors.New("CLOUDFLARE_R2_PILOT_ID and CLOUDFLARE_R2_PILOT_ID_KEY must be set together")
+	}
+	if r2.AccessKeyID == "" {
+		return nil
+	}
+	if IsSelfHostedInstance(c.InstanceType) {
+		return errors.New("CLOUDFLARE_R2_PILOT_* credentials are not supported on self-hosted deployments")
+	}
+	if r2.Bucket == "" || !strings.HasPrefix(r2.Endpoint, httpsPrefix) {
+		return errors.New("CLOUDFLARE_R2_PILOT_* requires a complete private HTTPS R2 bucket configuration")
+	}
+	if r2.Bucket == c.CloudflareR2.Bucket || (c.FeedbackScreenshotR2.Bucket != "" && r2.Bucket == c.FeedbackScreenshotR2.Bucket) {
+		return errors.New("CLOUDFLARE_R2_PILOT_BUCKET must be separate from attachment and feedback buckets")
+	}
+	if r2.AccessKeyID == c.CloudflareR2.AccessKeyID || (c.FeedbackScreenshotR2.AccessKeyID != "" && r2.AccessKeyID == c.FeedbackScreenshotR2.AccessKeyID) {
+		return errors.New("CLOUDFLARE_R2_PILOT_ID must be separate from attachment and feedback credentials")
 	}
 	return nil
 }
