@@ -2,11 +2,14 @@ package updates
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,10 +17,12 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	_ "github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
@@ -399,4 +404,74 @@ func TestPilotServeAsset_ResolveAccessExpiryAndErrors(t *testing.T) {
 	req.Header.Set(PilotTicketHeader, ticket)
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
+
+// Each case stores a ticket value directly and pins the refusal the redemption
+// path must return for it.
+func TestPilotServeAsset_RedemptionRefusals(t *testing.T) {
+	uid, sid := uuid.New(), uuid.New()
+	valid := fmt.Sprintf("%s:%s:epoch-1:%d", uid, sid, time.Now().Add(5*time.Minute).Unix())
+	ticket := strings.Repeat("a", 64)
+
+	closedDB := func(t *testing.T) *sql.DB {
+		t.Helper()
+		db, err := sql.Open("postgres", "")
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+		return db
+	}
+
+	cases := []struct {
+		name       string
+		value      string
+		setup      func(*testing.T, *PilotHandler, *miniredis.Miniredis)
+		wantStatus int
+		wantError  string
+	}{
+		{"empty value", "", nil, http.StatusUnauthorized, pilotInvalidTicket},
+		{"wrong field count", "a:b:c", nil, http.StatusUnauthorized, pilotInvalidTicket},
+		{"bad user id", fmt.Sprintf("nope:%s:epoch-1:9999999999", sid), nil, http.StatusUnauthorized, pilotInvalidTicket},
+		{"bad session id", fmt.Sprintf("%s:nope:epoch-1:9999999999", uid), nil, http.StatusUnauthorized, pilotInvalidTicket},
+		{"bad expiry", fmt.Sprintf("%s:%s:epoch-1:soon", uid, sid), nil, http.StatusUnauthorized, pilotInvalidTicket},
+		{"access token expired", fmt.Sprintf("%s:%s:epoch-1:1", uid, sid), nil, http.StatusUnauthorized, pilotInvalidTicket},
+		{"redis down", valid, func(_ *testing.T, _ *PilotHandler, mr *miniredis.Miniredis) {
+			mr.SetError("down")
+		}, http.StatusServiceUnavailable, pilotUnavailMessage},
+		{"token theft pending", valid, func(t *testing.T, h *PilotHandler, mr *miniredis.Miniredis) {
+			h.db = closedDB(t)
+			require.NoError(t, mr.Set(middleware.TokenTheftBlockedKey(uid.String()), "1"))
+		}, http.StatusForbidden, pilotDeniedMessage},
+		{"token theft store down", valid, func(t *testing.T, h *PilotHandler, _ *miniredis.Miniredis) {
+			h.db = closedDB(t)
+		}, http.StatusServiceUnavailable, pilotUnavailMessage},
+		{"credential epoch rotated", valid, func(t *testing.T, h *PilotHandler, mr *miniredis.Miniredis) {
+			h.credFence = credepoch.New(closedDB(t), h.redis, h.log)
+			require.NoError(t, mr.Set(credepoch.Key(uid.String()), "active:epoch-2"))
+		}, http.StatusForbidden, pilotDeniedMessage},
+		{"credential change in progress", valid, func(t *testing.T, h *PilotHandler, mr *miniredis.Miniredis) {
+			h.credFence = credepoch.New(closedDB(t), h.redis, h.log)
+			require.NoError(t, mr.Set(credepoch.Key(uid.String()), "blocked:op"))
+		}, http.StatusForbidden, pilotDeniedMessage},
+		{"credential epoch store down", valid, func(t *testing.T, h *PilotHandler, _ *miniredis.Miniredis) {
+			h.credFence = credepoch.New(closedDB(t), h.redis, h.log)
+		}, http.StatusServiceUnavailable, pilotUnavailMessage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, mr, _, _, _ := newTestPilotFixture(t)
+			require.NoError(t, mr.Set(pilotTicketPrefix+ticket, tc.value))
+			if tc.setup != nil {
+				tc.setup(t, h, mr)
+			}
+			r := gin.New()
+			r.GET("/updates/pilot/:filename", h.ServePilotUpdateAsset)
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/updates/pilot/pilot-mac.yml", nil)
+			req.Header.Set(PilotTicketHeader, ticket)
+			r.ServeHTTP(w, req)
+
+			assert.Equal(t, tc.wantStatus, w.Code)
+			assert.JSONEq(t, fmt.Sprintf(`{"error":%q}`, tc.wantError), w.Body.String())
+		})
+	}
 }
