@@ -8692,7 +8692,8 @@ paths:
                     charged to pending allowance until publication or permanent retention.
                     Publication outcomes remain recordable after account deletion.
                     Confirmed published images
-                    remain retained. Unresolved publication pins become permanently retained
+                    remain retained. On SaaS, every submitted screenshot, including a
+                    permanently retained one, is deleted 180 days after upload. Unresolved publication pins become permanently retained
                     and eligible for offload at a separate retained_at deadline, 72 hours
                     from the first unresolved pending-to-pinned transition, without
                     claiming publication success. Later pins do not extend this deadline.
@@ -11070,7 +11071,8 @@ paths:
         A live media_files row is required; missing or erased rows return 404.
         Pending images are read from PostgreSQL. Abandoned uploads expire after
         72 hours. Published or retained images remain readable from PostgreSQL
-        until offload is confirmed. Remote reads use the row''s storage_backend,
+        until offload is confirmed. On SaaS, a submitted image returns 404 once
+        it is deleted, 180 days after upload. Remote reads use the row''s storage_backend,
         which selects the private bucket; unavailable backends return 503.
         Responses use Cache-Control: no-store, though external issue image caches
         may retain copies.
@@ -11826,9 +11828,9 @@ paths:
         is public immediately after upload, including before issue submission. Anyone with that media URL can
         fetch the image; the client passes it to POST /feedback as attachments[].url for public issue embeds.
 
-        On SaaS, a configured shared-disk watermark refuses uploads at 75% occupancy
-        before staging the image (HTTP 507). The worker checks it again before
-        offloading to the legacy store. Deferred offload uses the backend selected
+        On SaaS, uploads are refused before staging the image (HTTP 507) when the
+        disk that holds PostgreSQL is 90% full or more. Before it offloads to the
+        legacy store, the worker checks the disk of that store, at 75%. Deferred offload uses the backend selected
         at upload, including the dedicated R2 bucket when configured.
 
         Uploads atomically stage processed image bytes, lifecycle state and media
@@ -11853,7 +11855,9 @@ paths:
         charged in PostgreSQL pending operator reconciliation. The storage SDK
         may retry internally, so this is not a physical object-version limit.
         Submitted screenshots remain available and count toward retained storage
-        after offload. The returned public URL remains the same throughout.
+        after offload. On SaaS they are deleted 180 days after upload: the URL then
+        answers 404, and the stored object is removed by the next daily sweep.
+        A self-hosted instance keeps them until the account is erased. The returned public URL remains the same throughout.
 
         Explicitly disabled feedback returns 503 feedback_disabled with Cache-Control: no-store before reading the upload body or processing images.
 
@@ -11900,7 +11904,8 @@ paths:
             Rate-limit responses include Retry-After. Pending allowance can recover
             when abandoned screenshots expire after 72 hours; staged-byte allowance
             can also recover after confirmed offload. Retained published images
-            continue to count toward retained object and byte allowances.
+            continue to count toward retained object and byte allowances until they
+            are deleted (on SaaS, 180 days after upload).
           headers:
             Retry-After:
               description: Seconds until the route rate-limit window resets, when rate-limited
@@ -11941,7 +11946,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '507':
-          description: Shared local media storage is at capacity (SaaS disk watermark)
+          description: The disk that holds staged screenshots is at capacity (SaaS disk watermark)
           content:
             application/json:
               schema:
