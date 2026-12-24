@@ -34,14 +34,14 @@ func TestCredEpochRace_CreateChannelRejected(t *testing.T) {
 	require.NoError(t, boundary.Arm(owner.AccessToken))
 	boundary.Hook.ArmArg([]string{channelEpochGuardSQL}, owner.ID, nil, nil)
 
-	w := ts.DoRequest("POST", "/api/v1/channels", map[string]interface{}{
+	w := ts.DoRequest("POST", "/api/v1/channels", ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		"server_id": serverID,
 		"name":      "fenced-channel",
 		"type":      "text",
 		"wrapped_keys": map[string]string{
 			owner.ID: "d3JhcHBlZC1rZXktb3duZXI=",
 		},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	boundary.RequireRotated(t)
 	seen, hookErr := boundary.Hook.Report()
 	require.NoError(t, hookErr)
@@ -159,14 +159,14 @@ func TestCredEpochRace_CreateChannelGuardReadErrorFailsClosed(t *testing.T) {
 
 	boundary.Hook.ArmArg([]string{channelEpochGuardSQL}, owner.ID, nil, errors.New("injected channel-create guard read failure"))
 
-	w := ts.DoRequest("POST", "/api/v1/channels", map[string]interface{}{
+	w := ts.DoRequest("POST", "/api/v1/channels", ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		"server_id": serverID,
 		"name":      "guard-err-channel",
 		"type":      "text",
 		"wrapped_keys": map[string]string{
 			owner.ID: "d3JhcHBlZC1rZXktb3duZXI=",
 		},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	seen, hookErr := boundary.Hook.Report()
 	require.NoError(t, hookErr)
 	require.Equal(t, 1, seen, "named handler GuardTx fault must be reached after valid auth")
@@ -193,9 +193,9 @@ func TestCredEpochRace_DistributionGuardReadErrorFailsClosed(t *testing.T) {
 
 	boundary.Hook.ArmArg([]string{channelEpochGuardSQL}, owner.ID, nil, errors.New("injected key-distribution guard read failure"))
 
-	w := ts.DoRequest("POST", "/api/v1/channels/"+channelID+"/keys", map[string]interface{}{
+	w := ts.DoRequest("POST", "/api/v1/channels/"+channelID+"/keys", ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		"wrapped_keys": map[string]string{owner.ID: "d3JhcHBlZC1rZXk="},
-	}, testhelpers.AuthHeaders(owner.AccessToken))
+	}), testhelpers.AuthHeaders(owner.AccessToken))
 	seen, hookErr := boundary.Hook.Report()
 	require.NoError(t, hookErr)
 	require.Equal(t, 1, seen, "named handler GuardTx fault must be reached after valid auth")

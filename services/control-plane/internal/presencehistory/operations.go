@@ -444,8 +444,7 @@ func isTopologyOperationID(operationID uuid.UUID) bool {
 func writeTopologyOperationMarker(
 	ctx context.Context,
 	tx *sql.Tx,
-	senderID uuid.UUID,
-	operationID uuid.UUID,
+	senderID, operationID uuid.UUID,
 	now time.Time,
 ) error {
 	result, err := tx.ExecContext(ctx, `
@@ -730,8 +729,7 @@ func validateAudienceOperationReadiness(
 func writeAudienceOperationPending(
 	ctx context.Context,
 	tx *sql.Tx,
-	senderID uuid.UUID,
-	operationID uuid.UUID,
+	senderID, operationID uuid.UUID,
 	priorVersion int64,
 	now time.Time,
 	pendingExists bool,
@@ -769,8 +767,7 @@ func writeAudienceOperationPending(
 func writeAudienceOperationVersion(
 	ctx context.Context,
 	tx *sql.Tx,
-	senderID uuid.UUID,
-	operationID uuid.UUID,
+	senderID, operationID uuid.UUID,
 	nextVersion int64,
 	now time.Time,
 ) error {

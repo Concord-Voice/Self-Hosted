@@ -54,7 +54,7 @@ func TestNewRouterRequiresOneUnboundActivityHistoryService(t *testing.T) {
 	cfg := &config.Config{Environment: "test", WSEventBudget: config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100}}
 	log := logger.NewWithWriter(io.Discard)
 
-	_, _, _, _, _, _, _, _, _, _, err := api.NewRouter(t.Context(), nil, nil, cfg, nil, log, api.RouterDependencies{})
+	_, _, _, _, _, _, _, _, _, _, err := api.NewRouter(t.Context(), nil, nil, cfg, nil, log, api.RouterDependencies{DisableAdministratorOverrideCleanup: true})
 	require.ErrorContains(t, err, "presence history service unavailable")
 
 	service := presencehistory.NewService(nil, presencehistory.DisclosureState{}, false)
@@ -66,7 +66,7 @@ func TestNewRouterRequiresOneUnboundActivityHistoryService(t *testing.T) {
 		cfg,
 		nil,
 		log,
-		api.RouterDependencies{PresenceHistory: service},
+		api.RouterDependencies{DisableAdministratorOverrideCleanup: true, PresenceHistory: service},
 	)
 	require.ErrorContains(t, err, "bind presence history delivery")
 }

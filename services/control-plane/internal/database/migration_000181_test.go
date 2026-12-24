@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,7 +31,7 @@ func migration000181InsertEvent(q migrationExecer, eventID, eventType string) er
 }
 
 func TestMigration000181_UpDownUpRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
@@ -71,7 +70,7 @@ func TestMigration000181_UpDownUpRoundTrip(t *testing.T) {
 // The down is deliberately unguarded: it drops the table even while it holds
 // rows. This pins that decision so a later guard is a reviewed change.
 func TestMigration000181_DownDropsRowsUnguarded(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
@@ -85,7 +84,7 @@ func TestMigration000181_DownDropsRowsUnguarded(t *testing.T) {
 }
 
 func TestMigration000181_Constraints(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	t.Run("accepts an evt_ id with a type of up to 128 characters", func(t *testing.T) {

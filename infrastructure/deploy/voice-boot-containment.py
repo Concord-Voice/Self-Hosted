@@ -603,8 +603,8 @@ def hold_container(args):
         # Fail before the boot line: the caller stops nothing until it reads it.
         retirement_route(owner)
         print(owner.boot, flush=True)
-        # One bounded lifetime covers the stop grace plus the post-stop
-        # verify/retire/publish round trips; enumeration never gets a second one.
+        # One bounded lifetime covers Docker stop (including any cleanup
+        # allowance) and the post-stop verify/retire/publish round trips.
         deadline = time.monotonic() + args.timeout_seconds + POST_STOP_SECONDS
         verified = False
         while True:
@@ -827,7 +827,7 @@ def main():
     owner_parser.add_argument("--container-id", required=True)
     owner_parser.add_argument("--slot", required=True, choices=sorted(SLOTS))
     owner_parser.add_argument("--compose-project", required=True)
-    owner_parser.add_argument("--timeout-seconds", type=int, choices=[45], required=True)
+    owner_parser.add_argument("--timeout-seconds", type=int, choices=[45, 105], required=True)
     for operation in ("association-state", "association-invalidate", "association-read", "association-consume", "association-match", "stopped-identity"):
         association_parser = commands.add_parser(operation)
         if operation not in ("association-match", "stopped-identity"):

@@ -97,9 +97,9 @@ func outboxBackoff(attempts int) time.Duration {
 	return min(d, outboxMaxBackoff)
 }
 
-// RunOutboxWorker processes the erasure and code-credit outboxes at startup
-// and then every outboxInterval until ctx is canceled. It blocks; start it
-// with go.
+// RunOutboxWorker processes the erasure, code-credit, grace settlement, server
+// cancel, and Afterburner outboxes at startup and then every outboxInterval
+// until ctx is canceled. It blocks; start it with go.
 func (s *Service) RunOutboxWorker(ctx context.Context) {
 	runTicker(ctx, outboxInterval, func(ctx context.Context) {
 		deleted, err := s.ProcessOutbox(ctx)
@@ -117,6 +117,30 @@ func (s *Service) RunOutboxWorker(ctx context.Context) {
 				logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
 		case applied > 0:
 			s.Log.Info("billing: applied code credits", "applied", applied)
+		}
+		settled, err := s.ProcessGraceOutbox(ctx)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			s.Log.Warn("billing: grace settlement outbox pass failed",
+				logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
+		case settled > 0:
+			s.Log.Info("billing: settled grace invoices", "settled", settled)
+		}
+		srvCanceled, err := s.ProcessServerCancelOutbox(ctx)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			s.Log.Warn("billing: server cancel outbox pass failed",
+				logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
+		case srvCanceled > 0:
+			s.Log.Info("billing: canceled deleted-server Stripe subscriptions", "canceled", srvCanceled)
+		}
+		abProcessed, err := s.ProcessAfterburnerOutbox(ctx)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			s.Log.Warn("billing: afterburner outbox pass failed",
+				logKeyErrorClass, errorClass(err), logKeyStage, errorStage(err))
+		case abProcessed > 0:
+			s.Log.Info("billing: processed afterburner outbox rows", "processed", abProcessed)
 		}
 	})
 }
@@ -139,6 +163,13 @@ func (s *Service) ProcessOutbox(ctx context.Context) (deleted int, err error) {
 				return deleted, cerr // the lease expires and the row is retried
 			}
 			s.recordOutboxFailure(ctx, row, err)
+			continue
+		}
+		// Settlement rows hold only Stripe ids, and nothing is collectable now.
+		if _, err := s.DB.ExecContext(ctx, deleteCustomerGraceSQL, row.customerID); err != nil {
+			// The erasure row stays; the next pass confirms the deletion and retries this.
+			s.Log.Warn("billing: removing an erased customer's grace settlements failed",
+				logKeyCustomerID, row.customerID, logKeyErrorClass, errorClass(err), logKeyStage, "delete_grace_rows")
 			continue
 		}
 		if _, err := s.DB.ExecContext(ctx, deleteOutboxSQL, row.id); err != nil {
@@ -236,13 +267,21 @@ func (s *Service) confirmCustomerDeleted(ctx context.Context, cusID string) erro
 }
 
 // expireOpenSessions expires every open Checkout session of cusID so none can
-// complete against a Customer about to be deleted. resource_missing on the
-// list or an expire means there is nothing left to expire. An expire Stripe
-// refuses as an invalid request means the session is no longer open (it
-// completed or expired first), which is also done (R-d); any other failure
-// retries the row.
+// complete against a Customer about to be deleted.
 func (s *Service) expireOpenSessions(ctx context.Context, cusID string) error {
-	ids, err := s.openSessionIDs(ctx, cusID)
+	return s.expireMatchingOpenSessions(ctx, cusID, func(*stripe.CheckoutSession) bool { return true })
+}
+
+// expireOpenPersonalSessions expires open personal/group Checkout sessions of
+// cusID, leaving server-boost and Afterburner setup sessions untouched.
+func (s *Service) expireOpenPersonalSessions(ctx context.Context, cusID string) error {
+	return s.expireMatchingOpenSessions(ctx, cusID, func(sess *stripe.CheckoutSession) bool {
+		return sess.Metadata[metadataKeyServerID] == "" && sess.Metadata[metadataKeyKind] != kindAfterburner
+	})
+}
+
+func (s *Service) expireMatchingOpenSessions(ctx context.Context, cusID string, match func(*stripe.CheckoutSession) bool) error {
+	ids, err := s.openSessionIDs(ctx, cusID, match)
 	if err != nil {
 		return err
 	}
@@ -272,8 +311,8 @@ func (s *Service) logSessionNoLongerOpen(sessionID string, err error) {
 		logKeySessionID, sessionID, logKeyStripeErrCode, code)
 }
 
-// openSessionIDs lists the ids of cusID's open Checkout sessions.
-func (s *Service) openSessionIDs(ctx context.Context, cusID string) ([]string, error) {
+// openSessionIDs lists the ids of cusID's open Checkout sessions matching match.
+func (s *Service) openSessionIDs(ctx context.Context, cusID string, match func(*stripe.CheckoutSession) bool) ([]string, error) {
 	params := &stripe.CheckoutSessionListParams{
 		Customer: stripe.String(cusID),
 		Status:   stripe.String(string(stripe.CheckoutSessionStatusOpen)),
@@ -286,7 +325,9 @@ func (s *Service) openSessionIDs(ctx context.Context, cusID string) ([]string, e
 			}
 			return nil, withStage("list_sessions", fmt.Errorf("billing: outbox: list checkout sessions: %w", err))
 		}
-		ids = append(ids, sess.ID)
+		if match(sess) {
+			ids = append(ids, sess.ID)
+		}
 	}
 	return ids, nil
 }

@@ -41,7 +41,7 @@ run() {
     local out
     out=$(CV_REVIEW_FIXTURE="$TMP/f.json" CV_SKIP_EXISTENCE_CHECKS=1 "$SCRIPT" 999 2>&1)
     local got=$?
-    if [ "$got" -eq "$want" ]; then
+    if [[ "$got" -eq "$want" ]]; then
         printf '  ok   %-52s (exit %d)\n' "$name" "$got"
         pass=$((pass + 1))
     else
@@ -53,6 +53,7 @@ run() {
 
 # Reusable pieces -------------------------------------------------------------
 BOT='{"author":{"__typename":"Bot","login":"coderabbitai"},"body":"nil deref here"}'
+XBOT='x[bot]'
 BOT_TOP='{"author":{"__typename":"Bot","login":"gitar-bot"},"body":"<kbd>Approved</kbd>"}'
 # A reconciliation post naming both bots that appear in these fixtures.
 # Written in the DISPLAY NAMES the skill mandates (SKILL.md 3.5.1), not raw
@@ -88,6 +89,31 @@ run_out() {
 
 echo "check-review-dispositions.sh — fixture suite"
 
+# Exercise the real Git lookup separately from the fixture roster override.
+# Clear inherited repository-local variables before creating the throwaway repo.
+test_base_roster_lookup() (
+    unset CV_REPO_CONFIG GITHUB_BASE_REF
+    # shellcheck disable=SC2046
+    unset $(git rev-parse --local-env-vars)
+    export CV_BASE_REF=main
+    git init -q "$TMP/base-lookup" && cd "$TMP/base-lookup" || exit 1
+    git -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -qm base || exit 1
+    local empty
+    empty=$(doc '' '')
+    run "unavailable base leaves reviewer coverage unknown" 2 "$empty"
+    git update-ref refs/remotes/origin/main HEAD || exit 1
+    run "verified base can omit a roster" 0 "$empty"
+    mkdir .claude && cp "$TMP/repo-config.json" .claude/repo-config.json || exit 1
+    git add .claude/repo-config.json &&
+        git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm roster &&
+        git update-ref refs/remotes/origin/main HEAD || exit 1
+    mkdir nested && cd nested || exit 1
+    run "configured base roster applies from a subdirectory" 1 "$(doc '' '{"author":{"__typename":"User","login":"ci-machine"},"body":"Review complete"}')"
+    [[ "$fail" == 0 ]]
+)
+if test_base_roster_lookup; then pass=$((pass + 3)); else fail=$((fail + 1)); fi
+
+
 # --- Assertion 1: thread coverage -------------------------------------------
 run "clean: bot-resolved thread WITH human disposition" 0 \
     "$(doc "$(thread true 'coderabbitai[bot]' "$BOT,$(human 'Fixed.\n<!-- cv-disposition: accepted evidence: e5c34d0 -->')")" "$BOT_TOP,$RECON")"
@@ -105,10 +131,10 @@ run "BLOCK: bot-authored marker does not count as human" 1 \
     "$(doc "$(thread true 'coderabbitai[bot]' "$BOT,$(botsay coderabbitai '<!-- cv-disposition: accepted evidence: deadbee -->')")" "$BOT_TOP,$RECON")"
 
 run "BLOCK: unknown disposition verb" 1 \
-    "$(doc "$(thread true 'x[bot]' "$BOT,$(human '<!-- cv-disposition: maybe evidence: e5c34d0 -->')")" "$BOT_TOP,$RECON")"
+    "$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: maybe evidence: e5c34d0 -->')")" "$BOT_TOP,$RECON")"
 
 run "BLOCK: accepted without a commit sha" 1 \
-    "$(doc "$(thread true 'x[bot]' "$BOT,$(human '<!-- cv-disposition: accepted evidence: soon -->')")" "$BOT_TOP,$RECON")"
+    "$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: accepted evidence: soon -->')")" "$BOT_TOP,$RECON")"
 
 # The fail-open these were missing. A marker present but carrying no `evidence:`
 # key is the SECOND empty path for that field; the first sentinel patch covered
@@ -117,13 +143,13 @@ run "BLOCK: accepted without a commit sha" 1 \
 # an undecided-shaped case is a wrong-reason green and proves nothing about the
 # evidence guard.
 run "BLOCK: rejected with no evidence field (fail-open)" 1 \
-    "$(doc "$(thread true 'x[bot]' "$BOT,$(human '<!-- cv-disposition: rejected -->')")" "$BOT_TOP,$RECON")"
+    "$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: rejected -->')")" "$BOT_TOP,$RECON")"
 
 run "BLOCK: accepted with no evidence field (fail-open)" 1 \
-    "$(doc "$(thread true 'x[bot]' "$BOT,$(human '<!-- cv-disposition: accepted -->')")" "$BOT_TOP,$RECON")"
+    "$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: accepted -->')")" "$BOT_TOP,$RECON")"
 
 run_out "no-evidence violation names the evidence guard, not a shifted column" "has no evidence: field — a/b.go:12" \
-    "$(doc "$(thread true 'x[bot]' "$BOT,$(human '<!-- cv-disposition: rejected -->')")" "$BOT_TOP,$RECON")"
+    "$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: rejected -->')")" "$BOT_TOP,$RECON")"
 
 # Multi-word evidence is the DOCUMENTED shape for rejected ("the row it
 # duplicates") and undecided ("what it waits on"). Every fixture here used a
@@ -132,17 +158,27 @@ run_out "multi-word rejected evidence survives intact" "duplicate of row 3" \
     "$(doc "$(thread false 'NONE' "$BOT,$(human '<!-- cv-disposition: undecided evidence: duplicate of row 3 -->')")" "$BOT_TOP,$RECON")"
 
 run "ok: multi-word rejected evidence is accepted" 0 \
-    "$(doc "$(thread true 'x[bot]' "$BOT,$(human '<!-- cv-disposition: rejected evidence: measured 0.4 ms on 500k rows -->')")" "$BOT_TOP,$RECON")"
+    "$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: rejected evidence: measured 0.4 ms on 500k rows -->')")" "$BOT_TOP,$RECON")"
 
 run "ok: rejected carries free-text evidence" 0 \
-    "$(doc "$(thread true 'x[bot]' "$BOT,$(human 'FP.\n<!-- cv-disposition: rejected evidence: .claude/rules/backend.md -->')")" "$BOT_TOP,$RECON")"
+    "$(doc "$(thread true "$XBOT" "$BOT,$(human 'FP.\n<!-- cv-disposition: rejected evidence: .claude/rules/backend.md -->')")" "$BOT_TOP,$RECON")"
 
 run "ok: later disposition supersedes an earlier one" 0 \
-    "$(doc "$(thread true 'x[bot]' "$BOT,$(human '<!-- cv-disposition: maybe evidence: x -->'),$(human '<!-- cv-disposition: accepted evidence: e5c34d0 -->')")" "$BOT_TOP,$RECON")"
+    "$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: maybe evidence: x -->'),$(human '<!-- cv-disposition: accepted evidence: e5c34d0 -->')")" "$BOT_TOP,$RECON")"
 
 # Human-authored + human-resolved threads are self-evidently decided.
 run "ok: human thread resolved by human needs no marker" 0 \
     "$(doc '{"id":"T","isResolved":true,"resolvedBy":{"login":"dev"},"path":"a/b.go","line":1,"comments":{"nodes":[{"author":{"__typename":"User","login":"dev"},"authorAssociation":"OWNER","body":"note to self"}]}}' "$BOT_TOP,$RECON")"
+
+human_resolved=$(doc "$(thread true second "$(human 'review note')")" "$BOT_TOP,$RECON")
+run "BLOCK: resolved human finding needs a trusted resolver" 1 "$(jq '.fixturePermissions.second="read"' <<< "$human_resolved")"
+run "ok: repository writer resolves a human finding" 0 "$(jq '.fixturePermissions.second="write"' <<< "$human_resolved")"
+
+mixed_comments="$(human 'Initial review note'),$BOT"
+run "BLOCK: reviewer reply on a resolved human thread needs a decision" 1 "$(doc "$(thread true dev "$mixed_comments")" "$RECON")"
+run "ok: disposition covers the reviewer reply" 0 "$(doc "$(thread true dev "$mixed_comments,$(human '<!-- cv-disposition:rejected evidence: reviewed behavior -->')")" "$RECON")"
+bot_resolver=$(doc "$(thread true 'automation[bot]' "$(human 'review note'),$(human '<!-- cv-disposition:rejected evidence: documented behavior -->')")" "$BOT_TOP,$RECON")
+run "ok: a bot resolver keeps the authorized human disposition" 0 "$bot_resolver"
 
 run "BLOCK: unresolved human thread still needs a decision" 1 \
     "$(doc '{"id":"T","isResolved":false,"resolvedBy":null,"path":"a/b.go","line":1,"comments":{"nodes":[{"author":{"__typename":"User","login":"teammate"},"authorAssociation":"MEMBER","body":"is this right?"}]}}' "$BOT_TOP,$RECON")"
@@ -168,12 +204,18 @@ run_out "undecided reports as OPEN, distinguishable from MISSING" "BLOCKING (ope
 run "BLOCK: undecided still needs an evidence field" 1 \
     "$(doc "$(thread false 'NONE' "$BOT,$(human '<!-- cv-disposition: undecided -->')")" "$BOT_TOP,$RECON")"
 
-# --- Assertion 2: deferral integrity ----------------------------------------
-run "BLOCK: deferred with a non-numeric issue ref" 1 \
-    "$(doc "$(thread true 'x[bot]' "$BOT,$(human '<!-- cv-disposition: deferred evidence: later -->')")" "$BOT_TOP,$RECON")"
+# --- Assertion 2: no deferrals; companion PRs must exist ---------------------
+run "BLOCK: deferred is never a disposition" 1 \
+    "$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: deferred evidence: #1234 -->')")" "$BOT_TOP,$RECON")"
 
-run "ok: deferred with a well-formed issue ref" 0 \
-    "$(doc "$(thread true 'x[bot]' "$BOT,$(human '<!-- cv-disposition: deferred evidence: #1234 -->')")" "$BOT_TOP,$RECON")"
+run "BLOCK: companion with a non-numeric PR ref" 1 \
+    "$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: companion evidence: later -->')")" "$BOT_TOP,$RECON")"
+
+run "BLOCK: companion naming the PR under review" 1 \
+    "$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: companion evidence: #999 -->')")" "$BOT_TOP,$RECON")"
+
+run "ok: companion with a well-formed PR ref" 0 \
+    "$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: companion evidence: #1234 -->')")" "$BOT_TOP,$RECON")"
 
 # --- Assertion 3: reconciliation post ---------------------------------------
 # The master-comment coverage clause. The observed shape: zero threads,
@@ -253,7 +295,7 @@ run "BLOCK: post omits the array-login reviewer that spoke" 1 \
 # `superseded` was deleted: it validated identically to `rejected`, no fixture
 # ever exercised it, and nothing branched on it. It must now read as unknown.
 run "BLOCK: superseded is no longer a valid verb" 1 \
-    "$(doc "$(thread true 'x[bot]' "$BOT,$(human '<!-- cv-disposition: superseded evidence: row 1 -->')")" "$BOT_TOP,$RECON")"
+    "$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: superseded evidence: row 1 -->')")" "$BOT_TOP,$RECON")"
 
 # --- Assertion 3 redesign: display names, aliases, author fence, exemption ---
 # The regression the 6-char stem caused: prose "SonarCloud" / "Gitar" must PASS.
@@ -347,11 +389,12 @@ run "ok: a human reconciliation still counts beside a machine one" 0 \
 
 # --- Roster validation: an alias is a key, so it is validated before trust ---
 badroster() { # badroster <name> <expected-exit> <roster-json>
-    printf '%s' "$3" > "$TMP/bad.json"
+    local name="$1" want="$2" roster="$3"
+    printf '%s' "$roster" > "$TMP/bad.json"
     printf '%s' "$(doc "" "$(botsay gitar-bot 'verdict'),$(human '<!-- cv-review-reconciliation -->\nNothing to see here.')")" > "$TMP/f.json"
     local out; out=$(CV_REVIEW_FIXTURE="$TMP/f.json" CV_REPO_CONFIG="$TMP/bad.json" CV_SKIP_EXISTENCE_CHECKS=1 "$SCRIPT" 999 2>&1); local got=$?
-    if [ "$got" -eq "$2" ]; then printf '  ok   %-52s (exit %d)\n' "$1" "$got"; pass=$((pass+1))
-    else printf '  FAIL %-52s (want %d, got %d)\n' "$1" "$2" "$got"; printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1)); fi
+    if [[ "$got" -eq "$want" ]]; then printf '  ok   %-52s (exit %d)\n' "$name" "$got"; pass=$((pass+1))
+    else printf '  FAIL %-52s (want %d, got %d)\n' "$name" "$want" "$got"; printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1)); fi
 }
 
 badroster "STOP: single-space name is a universal alias" 2 \
@@ -620,10 +663,11 @@ badroster "ok: a login-only entry needs no match at all" 1 \
 # accept, so requiring its literal login is the honest bar. This must not
 # silently pass on a display name the roster never declared.
 noroster() { # noroster <name> <expected-exit> <fixture>
-    printf '%s' "$3" > "$TMP/f.json"
+    local name="$1" want="$2" fixture="$3"
+    printf '%s' "$fixture" > "$TMP/f.json"
     local out; out=$(CV_REVIEW_FIXTURE="$TMP/f.json" CV_SKIP_EXISTENCE_CHECKS=1 CV_REPO_CONFIG="$TMP/absent.json" "$SCRIPT" 999 2>&1); local got=$?
-    if [ "$got" -eq "$2" ]; then printf '  ok   %-52s (exit %d)\n' "$1" "$got"; pass=$((pass+1))
-    else printf '  FAIL %-52s (want %d, got %d)\n' "$1" "$2" "$got"; printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1)); fi
+    if [[ "$got" -eq "$want" ]]; then printf '  ok   %-52s (exit %d)\n' "$name" "$got"; pass=$((pass+1))
+    else printf '  FAIL %-52s (want %d, got %d)\n' "$name" "$want" "$got"; printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1)); fi
 }
 
 noroster "no roster: display name alone does NOT satisfy coverage" 1 \
@@ -644,7 +688,7 @@ run "FAIL-CLOSED: null pullRequest is exit 2, not a pass" 2 \
 printf '#!/bin/sh\necho "error connecting to api.github.com" >&2\nexit 1\n' > "$TMP/gh"
 chmod +x "$TMP/gh"
 out=$(PATH="$TMP:$PATH" "$SCRIPT" 999 2>&1); got=$?
-if [ "$got" -eq 2 ]; then
+if [[ "$got" -eq 2 ]]; then
     printf '  ok   %-52s (exit 2)\n' "FAIL-CLOSED: gh failure on live path is exit 2"
     pass=$((pass + 1))
 else
@@ -658,54 +702,115 @@ outsider() { printf '{"author":{"__typename":"User","login":"drive-by"},"authorA
 member()   { printf '{"author":{"__typename":"User","login":"teammate"},"authorAssociation":"MEMBER","body":"%s"}' "$1"; }
 
 run "BLOCK: a NONE-association commenter cannot clear a finding" 1 \
-    "$(doc "$(thread true 'x[bot]' "$BOT,$(outsider '<!-- cv-disposition: rejected evidence: .claude/rules/backend.md -->')")" "$BOT_TOP,$RECON")"
+    "$(doc "$(thread true "$XBOT" "$BOT,$(outsider '<!-- cv-disposition: rejected evidence: .claude/rules/backend.md -->')")" "$BOT_TOP,$RECON")"
 
 run "BLOCK: a NONE-association reconciliation post does not count" 1 \
     "$(doc "" "$(botsay coderabbitai 'summary'),$(outsider '<!-- cv-review-reconciliation -->\n| CodeRabbit |')")"
 
-run "ok: MEMBER association is accepted" 0 \
-    "$(doc "$(thread true 'x[bot]' "$BOT,$(member '<!-- cv-disposition: rejected evidence: .claude/rules/backend.md -->')")" "$BOT_TOP,$RECON")"
+member_fixture="$(doc "$(thread true "$XBOT" "$BOT,$(member '<!-- cv-disposition: rejected evidence: .claude/rules/backend.md -->')")" "$BOT_TOP,$RECON")"
+for role in read triage none; do
+    run "BLOCK: organization member with $role access" 1 "$(jq --arg role "$role" '.fixturePermissions.teammate=$role' <<< "$member_fixture")"
+done
+for role in write maintain admin; do
+    run "ok: organization member with $role access" 0 "$(jq --arg role "$role" '.fixturePermissions.teammate=$role' <<< "$member_fixture")"
+done
+member_recon="$(doc "" "$(botsay gitar-bot 'summary'),$(member '<!-- cv-review-reconciliation --> Gitar')")"
+run "BLOCK: read-only member reconciliation" 1 "$(jq '.fixturePermissions.teammate="read"' <<< "$member_recon")"
+run "ok: write member reconciliation" 0 "$(jq '.fixturePermissions.teammate="write"' <<< "$member_recon")"
 
-# --- Assertion 2 gets its first real coverage --------------------------------
-# Every other fixture sets CV_SKIP_EXISTENCE_CHECKS=1, so the `gh issue view`
-# probe — the thing advertised as "deferral integrity, fail-closed" — had ZERO
-# coverage. These three shim `gh` to exercise it for real.
-gh_shim() { # gh_shim <issue-view-behavior>
+# --- Assertion 2: the companion-PR probe, for real ---------------------------
+# Every other fixture sets CV_SKIP_EXISTENCE_CHECKS=1, so these shim `gh` to
+# exercise the `gh pr view` probe.
+gh_shim() { # gh_shim <pr-view-behavior>
     cat > "$TMP/gh" <<SHIM
 #!/bin/bash
 case "\$1 \$2" in
   "repo view")  echo "example-org/example-repo"; exit 0 ;;
-  "issue view") $1 ;;
+  "pr view") $1 ;;
   *) echo "unexpected: \$*" >&2; exit 1 ;;
 esac
 SHIM
     chmod +x "$TMP/gh"
 }
-run_shim() { # run_shim <name> <expected-exit> <fixture> <issue-view-behavior>
-    local name="$1" want="$2" json="$3"
-    gh_shim "$4"
+run_shim() { # run_shim <name> <expected-exit> <fixture> <pr-view-behavior> [output-substring]
+    # OPEN_OK (default 0) sets CV_COMPANION_OPEN_OK: 1 = review in progress, 0 = merge gate.
+    local name="$1" want="$2" json="$3" behavior="$4" expect="${5:-}"
+    gh_shim "$behavior"
     printf '%s' "$json" > "$TMP/f.json"
-    local out; out=$(CV_REVIEW_FIXTURE="$TMP/f.json" PATH="$TMP:$PATH" "$SCRIPT" 999 2>&1); local got=$?
-    if [ "$got" -eq "$want" ]; then printf '  ok   %-52s (exit %d)\n' "$name" "$got"; pass=$((pass+1))
+    local out; out=$(CV_COMPANION_OPEN_OK="${OPEN_OK:-0}" CV_REVIEW_FIXTURE="$TMP/f.json" PATH="$TMP:$PATH" "$SCRIPT" 999 2>&1); local got=$?
+    if [[ "$got" -eq "$want" && "$out" == *"$expect"* ]]; then printf '  ok   %-52s (exit %d)\n' "$name" "$got"; pass=$((pass+1))
     else printf '  FAIL %-52s (want %d, got %d)\n' "$name" "$want" "$got"; printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1)); fi
 }
 
-DEFER_DOC="$(doc "$(thread true 'x[bot]' "$BOT,$(human '<!-- cv-disposition: deferred evidence: #1234 -->')")" "$BOT_TOP,$RECON")"
+COMPANION_DOC="$(doc "$(thread true "$XBOT" "$BOT,$(human '<!-- cv-disposition: companion evidence: #1234 -->')")" "$BOT_TOP,$RECON")"
 
-run_shim "Assertion 2: deferred issue EXISTS -> pass" 0 "$DEFER_DOC" \
-    'echo "https://github.com/example-org/example-repo/issues/1234"; exit 0'
+OPEN_OK=1 run_shim "Assertion 2: open companion, review in progress -> pass" 0 "$COMPANION_DOC" \
+    'echo "https://github.com/example-org/example-repo/pull/1234 OPEN"; exit 0' \
+    "companion PR #1234 is open; it must merge"
 
-run_shim "Assertion 2: deferred issue MISSING -> block" 1 "$DEFER_DOC" \
-    'echo "GraphQL: Could not resolve to an Issue" >&2; exit 1'
+# The merge gate: an open companion can still change or never land, so the PR
+# it fixes is not approved or merged until the companion has merged.
+run_shim "Assertion 2: open companion at the merge gate -> block" 1 "$COMPANION_DOC" \
+    'echo "https://github.com/example-org/example-repo/pull/1234 OPEN"; exit 0' \
+    "companion PR #1234 is still open"
 
-# A transport/auth failure is NOT a missing issue; conflating them asserts a
+# Only the exact value 1 relaxes the gate.
+OPEN_OK=true run_shim "Assertion 2: OPEN_OK other than 1 -> block" 1 "$COMPANION_DOC" \
+    'echo "https://github.com/example-org/example-repo/pull/1234 OPEN"; exit 0' \
+    "companion PR #1234 is still open"
+
+OPEN_OK=1 run_shim "Assertion 2: merged companion, review in progress -> pass" 0 "$COMPANION_DOC" \
+    'echo "https://github.com/example-org/example-repo/pull/1234 MERGED"; exit 0'
+
+run_shim "Assertion 2: companion PR is merged -> pass" 0 "$COMPANION_DOC" \
+    'echo "https://github.com/example-org/example-repo/pull/1234 MERGED"; exit 0'
+
+# Every merge-gate call site in the skills must pin CV_COMPANION_OPEN_OK=0, so a
+# shell that exported 1 cannot relax the merged-companion requirement. Run each
+# site's own command line with an exported 1: it must still block.
+merge_sites=0
+for skill in "$(dirname "$SCRIPT")/SKILL.md" "$(dirname "$SCRIPT")/../dev-lifecycle/SKILL.md"; do
+    [[ -f "$skill" ]] || continue
+    # Each skill has at most one review-time run (=1). A second =1 site means a
+    # merge-gate run was flipped to the relaxed value, which the loop below would skip.
+    review_sites=$(grep -cE 'CV_COMPANION_OPEN_OK=1 bash -c "\$GATE_SH" check-review-dispositions' "$skill" || true)
+    if [[ "$review_sites" -le 1 ]]; then
+        printf '  ok   %-52s\n' "at most one review-time site (${skill##*/skills/})"; pass=$((pass+1))
+    else
+        printf '  FAIL %-52s (found %d)\n' "at most one review-time site (${skill##*/skills/})" "$review_sites"; fail=$((fail+1))
+    fi
+    while IFS= read -r site; do
+        merge_sites=$((merge_sites+1))
+        gh_shim 'echo "https://github.com/example-org/example-repo/pull/1234 OPEN"; exit 0'
+        printf '%s' "$COMPANION_DOC" > "$TMP/f.json"
+        out=$(GATE_SH=$(<"$SCRIPT") PR_NUMBER=999 CV_COMPANION_OPEN_OK=1 CV_REVIEW_FIXTURE="$TMP/f.json" \
+            PATH="$TMP:$PATH" bash -c "$site" 999 2>&1); got=$?
+        if [[ "$got" -eq 1 && "$out" == *"companion PR #1234 is still open"* ]]; then
+            printf '  ok   %-52s (exit %d)\n' "merge gate ignores exported OPEN_OK (${skill##*/skills/})" "$got"; pass=$((pass+1))
+        else
+            printf '  FAIL %-52s (want 1, got %d)\n' "merge gate ignores exported OPEN_OK (${skill##*/skills/})" "$got"
+            printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1))
+        fi
+    done < <(grep -E 'bash -c "\$GATE_SH" check-review-dispositions' "$skill" | grep -v 'CV_COMPANION_OPEN_OK=1')
+done
+if [[ "$merge_sites" -ge 1 ]]; then printf '  ok   %-52s\n' "merge-gate call sites found ($merge_sites)"; pass=$((pass+1))
+else printf '  FAIL %-52s\n' "no merge-gate call site found in SKILL.md"; fail=$((fail+1)); fi
+
+run_shim "Assertion 2: companion PR closed unmerged -> block" 1 "$COMPANION_DOC" \
+    'echo "https://github.com/example-org/example-repo/pull/1234 CLOSED"; exit 0' \
+    "closed without merging"
+
+run_shim "Assertion 2: absent or inaccessible PR -> unknown" 2 "$COMPANION_DOC" \
+    'echo "GraphQL: Could not resolve to a PullRequest" >&2; exit 1'
+
+# A transport/auth failure is NOT a missing PR; conflating them asserts a
 # fact the probe never established.
-run_shim "Assertion 2: transport failure is exit 2, not a false BLOCK" 2 "$DEFER_DOC" \
+run_shim "Assertion 2: transport failure is exit 2, not a false BLOCK" 2 "$COMPANION_DOC" \
     'echo "error connecting to api.github.com" >&2; exit 1'
 
-# `gh issue view` succeeds on a PR number, so a deferral could name a PR.
-run_shim "Assertion 2: deferred ref is a PR, not an issue -> block" 1 "$DEFER_DOC" \
-    'echo "https://github.com/example-org/example-repo/pull/1234"; exit 0'
+run_shim "Assertion 2: unexpected result preserves the diagnostic text" 1 "$COMPANION_DOC" \
+    'printf "%s\n" "unexpected   URL [fixture] 100%"' \
+    "resolved to an unexpected result 'unexpected   URL [fixture] 100%'"
 
 # --- Live-path fail-closed, second stage -------------------------------------
 # The earlier shim fails on the FIRST gh call, so only the repo-resolution guard
@@ -719,12 +824,12 @@ esac
 SHIM
 chmod +x "$TMP/gh"
 out=$(PATH="$TMP:$PATH" "$SCRIPT" 999 2>&1); got=$?
-if [ "$got" -eq 2 ]; then printf '  ok   %-52s (exit 2)\n' "FAIL-CLOSED: graphql failure is exit 2"; pass=$((pass+1))
+if [[ "$got" -eq 2 ]]; then printf '  ok   %-52s (exit 2)\n' "FAIL-CLOSED: graphql failure is exit 2"; pass=$((pass+1))
 else printf '  FAIL %-52s (want 2, got %d)\n' "FAIL-CLOSED: graphql failure is exit 2" "$got"; fail=$((fail+1)); fi
 
 # A missing fixture file exited 1 ("blocking violations") instead of 2.
 out=$(CV_REVIEW_FIXTURE="$TMP/does-not-exist.json" "$SCRIPT" 999 2>&1); got=$?
-if [ "$got" -eq 2 ]; then printf '  ok   %-52s (exit 2)\n' "FAIL-CLOSED: unreadable fixture is exit 2"; pass=$((pass+1))
+if [[ "$got" -eq 2 ]]; then printf '  ok   %-52s (exit 2)\n' "FAIL-CLOSED: unreadable fixture is exit 2"; pass=$((pass+1))
 else printf '  FAIL %-52s (want 2, got %d)\n' "FAIL-CLOSED: unreadable fixture is exit 2" "$got"; fail=$((fail+1)); fi
 
 # --- Live-path pagination ----------------------------------------------------
@@ -748,13 +853,36 @@ rpage() { printf '{"data":{"repository":{"pullRequest":{"reviews":{"pageInfo":{"
 paginate_shim() {
     cat > "$TMP/gh" <<'SHIM'
 #!/bin/bash
+canonical_repo=${CV_TEST_CANONICAL_REPO:-example-org/example-repo}
 case "$1 $2" in
-  "repo view") echo "example-org/example-repo"; exit 0 ;;
+  "repo view")
+    if [[ "$*" == "repo view --json nameWithOwner" ]]; then
+      jq -nc --arg repo "$canonical_repo" '{nameWithOwner:$repo}'
+    else
+      echo "$canonical_repo"
+    fi
+    exit 0 ;;
+  "pr view")
+    [[ "$*" == "pr view 999 --repo github.com/$canonical_repo --json baseRefOid,headRefOid" ]] || exit 1
+    cat "$CV_TEST_PAGES/target.json"; exit $? ;;
+  "api --include")
+    [[ "$3" == "repos/$canonical_repo/collaborators/teammate/permission" && "$4" == "--jq" && "$5" == ".permission" ]] || exit 1
+    case "${TEST_MEMBER_PERMISSION:-}" in
+      absent) printf 'HTTP/2.0 404 Not Found\r\n\r\n{}\n'; exit 1 ;;
+      denied) printf 'HTTP/2.0 403 Forbidden\r\n\r\n{}\n'; exit 1 ;;
+      '') exit 1 ;;
+      *) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' "$TEST_MEMBER_PERMISSION"; exit 0 ;;
+    esac ;;
 esac
 q=""
-for a in "$@"; do case "$a" in query=*) q="$a" ;; esac; done
+for a in "$@"; do
+    case "$a" in
+        query=*) q="$a" ;;
+    esac
+done
 case "$q" in
   *"node(id:"*)        f=threadcomments ;;
+  *latestOpinionatedReviews*) f=formal ;;
   *reviewThreads*)     f=threads ;;
   *"reviews(first"*)   f=reviews ;;
   *)                   f=comments ;;
@@ -780,6 +908,23 @@ run_pages() { # run_pages <name> <expected-exit> <threads-array> <comments-array
     if [[ "$got" -eq "$want" ]]; then printf '  ok   %-52s (exit %d)\n' "$name" "$got"; pass=$((pass+1))
     else printf '  FAIL %-52s (want %d, got %d)\n' "$name" "$want" "$got"; printf '%s\n' "$out" | sed 's/^/         | /'; fail=$((fail+1)); fi
 }
+
+# Exercise REST permission lookup from the same live-path API shim as pagination.
+member_pages="[$(cpage false "$(botsay gitar-bot 'summary'),$(member '<!-- cv-review-reconciliation --> Gitar')")]"
+for permission in write read absent denied unavailable; do
+    case "$permission" in
+        write) want=0 ;;
+        read|absent) want=1 ;;
+        denied|unavailable) want=2 ;;
+        *) echo "Unexpected permission fixture: $permission" >&2; exit 1 ;;
+    esac
+    if [[ "$permission" == unavailable ]]; then unset TEST_MEMBER_PERMISSION; else export TEST_MEMBER_PERMISSION="$permission"; fi
+    run_pages "live permission lookup: $permission" "$want" "[$(tpage false "")]" "$member_pages" "[$(rpage false "")]"
+done
+export TEST_MEMBER_PERMISSION=absent
+mixed_pages="[$(cpage false "$BOT_TOP,$RECON,$(member '<!-- cv-review-reconciliation --> Gitar')")]"
+run_pages "a missing member does not invalidate the owner's reconciliation" 0 "[$(tpage false "")]" "$mixed_pages" "[$(rpage false "")]"
+unset TEST_MEMBER_PERMISSION
 
 CLEAN_T="$(thread2 T1 true 'coderabbitai[bot]' "$BOT,$(human '<!-- cv-disposition: accepted evidence: e5c34d0 -->')")"
 NAKED_T="$(thread2 T2 true 'coderabbitai[bot]' "$BOT")"
@@ -1010,6 +1155,186 @@ LONG_FIXTURE=$(jq -cn --argjson reviewer "$BOT_TOP" '
     ]},reviews:{nodes:[]}}}}}')
 run "large reconciliation body keeps an early reviewer match" 0 "$LONG_FIXTURE"
 
+# Use the live pagination/permission shim for the two metadata-only operations.
+# No inline threads, a writer comment and review, plus ordinary status and bot traffic.
+paginate_shim
+mkdir -p "$TMP/pages"
+oid=1111111111111111111111111111111111111111
+target=example-org/example-repo
+export TEST_MEMBER_PERMISSION=write
+source_node() {
+    local id=$1 login=$2 association=$3 kind=$4 body=$5
+    jq -nc --arg id "$id" --arg login "$login" --arg association "$association" --arg type "$kind" --arg body "$body" \
+       '{fullDatabaseId:$id,author:{__typename:$type,login:$login},authorAssociation:$association,body:$body,updatedAt:"2026-01-01T00:00:00Z",state:"COMMENTED"}'
+}
+fixture_page() {
+    local key=$1 nodes=$2
+    jq -nc --arg sha "$oid" --arg key "$key" --argjson nodes "$nodes" \
+       '[{data:{repository:{pullRequest:{headRefOid:$sha,($key):{pageInfo:{hasNextPage:false},nodes:$nodes}}}}}]'
+}
+writer=$(source_node 101 teammate MEMBER User "Clarify the date in the guide")
+status=$(source_node 102 owner OWNER User "Build finished")
+machine=$(source_node 103 gitar-bot MEMBER User "Automated status")
+bot=$(source_node 104 bot MEMBER Bot "Build result")
+review=$(source_node 105 teammate COLLABORATOR User "The new wording also needs a reference")
+run "human-only comment and review need no separate bot post" 0 \
+    "$(doc '' "$status" | jq --argjson review "$review" '.data.repository.pullRequest.reviews={nodes:[$review]}')"
+fixture_page reviewThreads '[]' > "$TMP/pages/threads.json"
+fixture_page comments "[$writer,$status,$machine,$bot]" > "$TMP/pages/comments.json"
+fixture_page reviews "[$review]" > "$TMP/pages/reviews.json"
+meta_run() {
+    local mode=$1
+    shift
+    CV_TEST_PAGES="$TMP/pages" PATH="$TMP:$PATH" "$SCRIPT" 999 "$mode" "$target" "${1:-$oid}"
+}
+src=$(meta_run --maintainer-sources); got=$?
+if [[ $got != 0 ]] || ! jq -e --arg p "https://github.com/$target/pull/999#" '
+    [.[].url] == [($p+"issuecomment-101"),($p+"issuecomment-102"),($p+"pullrequestreview-105")]
+    and all(.[]; keys == ["updatedAt","url"])' <<< "$src" >/dev/null; then
+    echo "FAIL: source inventory must return writer and owner links only, without raw comments"; exit 1
+fi
+# A second page can carry a decision source added without a head change.
+fixture_page comments "[$status]" | jq --argjson writer "$writer"   '.[0] as $first | [($first | .data.repository.pullRequest.comments.pageInfo={hasNextPage:true,endCursor:"c"}), ($first | .data.repository.pullRequest.comments.nodes=[$writer])]' > "$TMP/pages/comments.json"
+src=$(meta_run --maintainer-sources); got=$?
+[[ $got == 0 ]] && jq -e 'length==3 and (.[1].url|endswith("issuecomment-101"))' <<< "$src" >/dev/null || exit 1
+fixture_page comments "[$writer,$status,$machine,$bot]" > "$TMP/pages/comments.json"
+src=$(meta_run --maintainer-sources 2222222222222222222222222222222222222222); got=$?
+[[ $got == 2 && -z "$src" ]] || exit 1
+for perm in read denied; do
+    export TEST_MEMBER_PERMISSION=$perm
+    src=$(meta_run --maintainer-sources); got=$?
+    case $perm in
+      read) [[ $got == 0 ]] && jq -e 'length==1 and (.[0].url | endswith("issuecomment-102"))' <<< "$src" >/dev/null ;;
+      denied) [[ $got == 2 && -z "$src" ]] ;;
+      *) exit 1 ;;
+    esac || { echo "FAIL: uncertain maintainer authority must not pass"; exit 1; }
+done
+unset TEST_MEMBER_PERMISSION
+formal_fixture() {
+    local aggregate=$1 states=$2
+    jq -nc --arg sha "$oid" --argjson aggregate "$aggregate" --argjson states "$states" \
+      '[{data:{repository:{pullRequest:{headRefOid:$sha,reviewDecision:$aggregate,latestOpinionatedReviews:{pageInfo:{hasNextPage:false},nodes:[$states[]|{state:.}]}}}}}]'
+}
+formal_case() {
+    local name=$1 want=$2 data=$3
+    printf '%s' "$data" > "$TMP/pages/formal.json"
+    meta_run --formal-state >/dev/null; local got=$?
+    [[ "$got" == "$want" ]] || { echo "FAIL: $name (expected $want, got $got)"; exit 1; }
+}
+formal_case 'no applicable aggregate rule' 0 "$(formal_fixture null '[]')"
+formal_case 'current writer requests changes' 1 "$(formal_fixture null '["CHANGES_REQUESTED"]')"
+formal_case 'GitHub aggregate still blocks' 1 "$(formal_fixture '"CHANGES_REQUESTED"' '[]')"
+formal_case 'new approval supersedes earlier opinion' 0 "$(formal_fixture '"APPROVED"' '["APPROVED","DISMISSED"]')"
+formal_case 'missing decision field is unknown' 2 "$(formal_fixture null '[]' | jq 'del(.[0].data.repository.pullRequest.reviewDecision)')"
+formal_case 'moved head is unknown' 2 "$(formal_fixture null '[]' | jq '.[0].data.repository.pullRequest.headRefOid="other"')"
+formal_case 'partial connection is unknown' 2 "$(formal_fixture null '[]' | jq '.[0].data.repository.pullRequest.latestOpinionatedReviews.pageInfo.hasNextPage=true')"
+formal_case 'lookup failure is unknown' 2 'MISSING-FIXTURE-SENTINEL'
+# Exercise the exact ordinary-install commands shipped in the workflow. The
+# checkout retains a successful one-argument ledger and has a different roster
+# on its default revision than on the release revision targeted by the PR.
+installed_compatibility() (
+    set -e
+    local installed=${SCRIPT%/*} base old output status mode manifest
+    local target_dir="$TMP/ordinary-target"
+    mkdir -p "$target_dir/.claude/skills/enhanced-pr-review"
+    local git_variable
+    while IFS= read -r git_variable; do
+        unset "$git_variable"
+    done < <(git rev-parse --local-env-vars)
+    cd "$target_dir"
+    git init -q --template=
+    old=.claude/skills/enhanced-pr-review/check-review-dispositions.sh
+    printf '%s\n' '#!/bin/bash' 'exit 0' > "$old"
+    git add "$old"
+    git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm default
+    git update-ref refs/remotes/origin/main HEAD
+    cp "$TMP/repo-config.json" .claude/repo-config.json
+    git add .claude/repo-config.json
+    git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm release
+    base=$(git rev-parse HEAD)
+    jq -nc --arg base "$base" --arg head "$oid" '{baseRefOid:$base,headRefOid:$head}' > "$TMP/pages/target.json"
+    formal_fixture null '[]' > "$TMP/pages/formal.json"
+    awk '/^# Installed supplemental check$/{emit=1;next} emit && /^```/{exit} emit{print}' \
+        "$installed/references/maintainer-decisions.md" > "$TMP/installed.bash"
+    [[ -s "$TMP/installed.bash" ]]
+    export REVIEW_SKILL_DIR="$installed" PR=999 TARGET_REPO="$target" REVIEWED_SHA="$oid"
+    export CV_TEST_PAGES="$TMP/pages" TEST_MEMBER_PERMISSION=write PATH="$TMP:$PATH"
+    manifest="$installed/../../../../config/fleet-workflows/sources.json"
+    if [[ -f "$manifest" ]]; then
+        REVIEW_GATE_SHA256=$(jq -er '."enhanced-pr-review/check-review-dispositions.sh".sha256' "$manifest")
+    else
+        # A consumer install has no source manifest: pin the installed gate itself.
+        REVIEW_GATE_SHA256=$(shasum -a 256 < "$installed/check-review-dispositions.sh")
+        REVIEW_GATE_SHA256=${REVIEW_GATE_SHA256%% *}
+    fi
+    export REVIEW_GATE_SHA256
+    # Deliberately set a conflicting override; the installed procedure clears it.
+    echo '{}' > "$TMP/unrelated-config.json"
+    export CV_REPO_CONFIG="$TMP/unrelated-config.json"
+    output=$(MODE=--maintainer-sources bash "$TMP/installed.bash")
+    jq -e '[.[].url | split("#")[1]] == ["issuecomment-101","issuecomment-102","pullrequestreview-105"]' <<<"$output" >/dev/null
+    output=$(MODE=--formal-state bash "$TMP/installed.bash")
+    jq -e --arg repo "$target" --arg head "$oid" '. == {repository:$repo,pr:"999",head:$head,state:"clear"}' <<<"$output" >/dev/null
+    export CV_TEST_CANONICAL_REPO=Example-Org/Example-Repo
+    local spelling
+    for spelling in example-org/example-repo eXample-Org/Example-rePo; do
+        output=$(TARGET_REPO="$spelling" MODE=--maintainer-sources bash "$TMP/installed.bash")
+        jq -e --arg prefix "https://github.com/$CV_TEST_CANONICAL_REPO/pull/999#" \
+            'length == 3 and all(.[]; .url | startswith($prefix))' <<<"$output" >/dev/null
+        output=$(TARGET_REPO="$spelling" MODE=--formal-state bash "$TMP/installed.bash")
+        jq -e --arg repo "$CV_TEST_CANONICAL_REPO" --arg head "$oid" \
+            '. == {repository:$repo,pr:"999",head:$head,state:"clear"}' <<<"$output" >/dev/null
+    done
+    for mode in --maintainer-sources --formal-state; do
+        for spelling in Other-Org/Example-Repo Example-Org/Other-Repo; do
+            status=0
+            output=$(TARGET_REPO="$spelling" MODE="$mode" bash "$TMP/installed.bash") || status=$?
+            [[ $status == 2 && -z "$output" ]]
+        done
+    done
+    unset CV_TEST_CANONICAL_REPO
+    fixture_page comments '[]' > "$TMP/pages/comments.json"
+    fixture_page reviews '[]' > "$TMP/pages/reviews.json"
+    output=$(MODE=--maintainer-sources bash "$TMP/installed.bash")
+    [[ "$output" == '[]' ]]
+    formal_fixture null '["CHANGES_REQUESTED"]' > "$TMP/pages/formal.json"
+    status=0
+    MODE=--formal-state bash "$TMP/installed.bash" && status=0 || status=$?
+    [[ $status == 1 ]]
+    jq -nc --arg head "$oid" '{headRefOid:$head,baseRefOid:"0000000000000000000000000000000000000000"}' > "$TMP/pages/target.json"
+    status=0
+    output=$(MODE=--maintainer-sources bash "$TMP/installed.bash") || status=$?
+    [[ $status == 2 && -z "$output" ]]
+    echo null > .claude/repo-config.json
+    git add .claude/repo-config.json
+    git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm malformed
+    base=$(git rev-parse HEAD)
+    jq -nc --arg head "$oid" --arg base "$base" '{headRefOid:$head,baseRefOid:$base}' > "$TMP/pages/target.json"
+    status=0
+    output=$(MODE=--maintainer-sources bash "$TMP/installed.bash") || status=$?
+    [[ $status == 2 && -z "$output" ]]
+    # This consumer's base still clears its original ledger, even with extra args.
+    /bin/bash "$old" "$PR"
+    /bin/bash "$old" "$PR" --formal-state "$target" "$oid"
+    export REVIEW_SKILL_DIR="$target_dir/${old%/*}"
+    for mode in --maintainer-sources --formal-state; do
+        status=0
+        output=$(MODE="$mode" bash "$TMP/installed.bash") || status=$?
+        [[ $status == 2 && -z "$output" ]]
+    done
+    # A legacy package even with its own matching digest cannot produce receipts.
+    REVIEW_GATE_SHA256=$(shasum -a 256 < "$old"); REVIEW_GATE_SHA256=${REVIEW_GATE_SHA256%% *}
+    for mode in --maintainer-sources --formal-state; do
+        status=0
+        output=$(MODE="$mode" bash "$TMP/installed.bash") || status=$?
+        [[ $status == 2 && -z "$output" ]]
+    done
+)
+installed_compatibility
+[[ $? == 0 ]] || { echo 'FAIL: ordinary installed supplemental check'; exit 1; }
+echo 'PASS: installed review with a legacy consumer ledger and a release-branch roster'
+echo 'PASS: linked maintainer source and current formal decision fixtures'
+
 echo ""
 echo "passed: $pass   failed: $fail"
-[ "$fail" -eq 0 ] || exit 1
+[[ "$fail" -eq 0 ]] || exit 1

@@ -17,7 +17,13 @@ if [[ "${SELFHOST_CERT_TEST_INNER:-}" != 1 ]]; then
     cat >"$tooling_build/Dockerfile" <<'DOCKERFILE'
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends bash coreutils openssl util-linux findutils gawk grep sed python3 \
+RUN ok=0 && for attempt in 1 2 3; do \
+      apt-get -o Acquire::Retries=5 update \
+      && apt-get -o Acquire::Retries=5 install -y --no-install-recommends bash coreutils openssl util-linux findutils gawk grep sed python3 \
+      && { ok=1; break; }; \
+      echo "apt attempt ${attempt}/3 failed; retrying after a fresh update" >&2; sleep 20; \
+    done \
+    && [ "$ok" = 1 ] \
     && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
     docker build --network default -t "$image" "$tooling_build" >/dev/null || {
@@ -198,7 +204,7 @@ case "${1:-}" in
       fi
     }
     emit_inspect_set() {
-      local image="coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e" status=running running=true paused=false restarting=false inspect_records=""
+      local image="coturn/coturn:4.19.2-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01" status=running running=true paused=false restarting=false inspect_records=""
       local project=concordvoice id=2504c0ffee01
       case "${DOCKER_MODE:-}" in
         created) status=created; running=false ;;

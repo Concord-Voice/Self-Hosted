@@ -554,6 +554,7 @@ func TestSignSuccession(t *testing.T) {
 	tr := r.Trust(t)
 	require.NoError(t, tr.AddSigned(signed))
 	require.Equal(t, uint64(1), tr.CurrentGen())
+	require.Contains(t, stdout, "Destroy recovery keys A′ and B′ of generation 0 once every shipped trust holds generation 1.")
 	a, b := tr.CurrentPrimaries()
 	require.Equal(t, authoritytest.Point(next[0]), a)
 	require.Equal(t, authoritytest.Point(next[1]), b)
@@ -793,12 +794,20 @@ func TestMakeAnchors(t *testing.T) {
 	keys := newKeys(t, 4)
 	id := uuid.NewString()
 	out := filepath.Join(f.dir, "anchors")
-	code, stdout, stderr := runTool("", "make-anchors", "--spec", f.file("spec", anchorsJSON(t, id, keys)), "--out", out)
+	// Trailing whitespace, such as an editor's final newline, is accepted.
+	spec := append(anchorsJSON(t, id, keys), " \t\r\n"...)
+	code, stdout, stderr := runTool("", "make-anchors", "--spec", f.file("spec", spec), "--out", out)
 	require.Equal(t, 0, code, stderr)
 	b, err := os.ReadFile(out) //nolint:gosec // G304: a test temp file
 	require.NoError(t, err)
 	require.Contains(t, stdout, "sha384="+hex.EncodeToString(ac.Digest(b)))
 	require.Contains(t, stdout, "primary_a="+hex.EncodeToString(authoritytest.Point(keys[0])))
+	// The encoded anchors carry the root_gen element (#8) as 0: a struct
+	// compare cannot tell a written 0 from an element the file lacks.
+	var elems []json.RawMessage
+	require.NoError(t, json.Unmarshal(b, &elems))
+	require.Len(t, elems, 9, "header, realm_id, four keys and root_gen")
+	require.Equal(t, "0", string(elems[8]), "make-anchors writes root_gen 0")
 	a, err := ac.DecodeAnchors(b)
 	require.NoError(t, err)
 	require.Equal(t, ac.Anchors{RealmID: id, PrimaryA: authoritytest.Point(keys[0]), PrimaryB: authoritytest.Point(keys[1]),
@@ -831,12 +840,19 @@ func TestMakeAnchorsRefuses(t *testing.T) {
 			`unknown field "PRIMARY_A"`},
 		"a key given twice": {[]byte(strings.Replace(string(anchorsJSON(t, id, keys)), `{`, `{"primary_a":"00",`, 1)),
 			"primary_a is given twice"},
-		"trailing data": {append(anchorsJSON(t, id, keys), []byte(`{}`)...), "trailing data"},
-		"not an object": {[]byte(`[]`), "not a JSON object"},
+		"trailing data":            {append(anchorsJSON(t, id, keys), []byte(`{}`)...), "trailing data"},
+		"trailing closing bracket": {append(anchorsJSON(t, id, keys), []byte(`]["ignored"]`)...), "trailing data"},
+		"trailing closing brace":   {append(anchorsJSON(t, id, keys), []byte(`}{"ignored":true}`)...), "trailing data"},
+		"trailing comma":           {append(anchorsJSON(t, id, keys), []byte(`,`)...), "trailing data"},
+		"trailing colon":           {append(anchorsJSON(t, id, keys), []byte(`:`)...), "trailing data"},
+		"trailing open string":     {append(anchorsJSON(t, id, keys), []byte(` "abc`)...), "trailing data"},
+		"trailing partial literal": {append(anchorsJSON(t, id, keys), []byte(` tru`)...), "trailing data"},
+		"trailing NUL byte":        {append(anchorsJSON(t, id, keys), 0), "trailing data"},
+		"not an object":            {[]byte(`[]`), "not a JSON object"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			out := filepath.Join(f.dir, "out")
+			out := filepath.Join(t.TempDir(), "out") // its own path, so one wrongly accepted spec cannot fail the others
 			code, _, stderr := runTool("", "make-anchors", "--spec", f.file("spec", c.spec), "--out", out)
 			require.Equal(t, 1, code)
 			require.Contains(t, stderr, c.want)
@@ -861,15 +877,30 @@ func TestShowTrust(t *testing.T) {
 	code, stdout, stderr := runTool("", "show-trust", "--anchors", anchors,
 		"--trust", f.file("trust", trustFile(d1.Signed, d2.Signed)))
 	require.Equal(t, 0, code, stderr)
-	require.Equal(t, fmt.Sprintf("realm_id=%s\ngeneration=0\nserial=%d\nmin_valid_serial=%d\nnot_before_ms=%d\nnot_after_ms=%d\n",
-		r.ID, d2.D.Serial, d2.D.MinValidSerial, d2.D.NotBeforeMs, d2.D.NotAfterMs), stdout)
+	hexPt := func(k *ecdsa.PrivateKey) string { return hex.EncodeToString(authoritytest.Point(k)) }
+	require.Equal(t, fmt.Sprintf("realm_id=%s\ngeneration=0\nserial=%d\nmin_valid_serial=%d\nnot_before_ms=%d\nnot_after_ms=%d\nprimary_a=%s\nprimary_b=%s\n",
+		r.ID, d2.D.Serial, d2.D.MinValidSerial, d2.D.NotBeforeMs, d2.D.NotAfterMs, hexPt(r.PrimaryA), hexPt(r.PrimaryB)), stdout)
 
 	code, _, _ = runTool("", "show-trust", "--anchors", anchors, "--trust", f.file("empty", trustFile()))
 	require.Equal(t, 1, code, "an empty trust")
-	succ := signedSuccession(t, r, newKeys(t, 4))
+	next := newKeys(t, 4)
+	succ := signedSuccession(t, r, next)
 	code, _, stderr = runTool("", "show-trust", "--anchors", anchors, "--trust", f.file("succ", trustFile(succ, d1.Signed)))
 	require.Equal(t, 1, code, "a succession with no delegation of the new generation is halted")
 	require.Contains(t, stderr, "no valid delegation for the current generation", "the halt says why")
+
+	// After a succession and the new generation's first delegation, the
+	// primaries are the new generation's: the keys renew must sign with.
+	g1 := d1.D
+	g1.ProductRootGen = 1
+	msg := g1.Encode()
+	g1Signed := ac.Signed{Type: "delegation", Msg: msg, SigA: authoritytest.SignRaw(t, next[0], msg),
+		SigB: authoritytest.SignRaw(t, next[1], msg)}.Encode()
+	code, stdout, stderr = runTool("", "show-trust", "--anchors", anchors,
+		"--trust", f.file("gen1", trustFile(succ, d1.Signed, g1Signed)))
+	require.Equal(t, 0, code, stderr)
+	require.Contains(t, stdout, "\ngeneration=1\n")
+	require.Contains(t, stdout, "\nprimary_a="+hexPt(next[0])+"\nprimary_b="+hexPt(next[1])+"\n")
 	other := authoritytest.NewRealm(t)
 	code, _, _ = runTool("", "show-trust", "--anchors", f.file("other", other.AnchorBytes),
 		"--trust", f.file("trust1", trustFile(d1.Signed)))

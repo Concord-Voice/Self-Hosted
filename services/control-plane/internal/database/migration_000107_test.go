@@ -6,13 +6,12 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMigration000107_DefaultsFutureRotationClaimsUnclaimed(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 	owner := ts.CreateTestUser(t, "migration107owner")
 	serverID := ts.CreateTestServer(t, owner.ID, "Migration 107 Server")

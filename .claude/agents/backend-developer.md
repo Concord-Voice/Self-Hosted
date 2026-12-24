@@ -23,16 +23,16 @@ to improvise.
 
 ## Rules Routing — read before touching a path
 
-| Path you're editing | You are bound by |
-|---|---|
-| `src/backend/**` (adjust to your layout) | `.claude/rules/backend.md` |
-| `src/media/**` (adjust to your layout) | `.claude/rules/media-plane.md` |
-| the migrations directory (`rc_get '.migrations.dir'`, default `migrations/`) | `.claude/rules/migrations.md` (authoring belongs to database-migration — escalate, don't write) |
-| anything touching keys/crypto/epochs | `.claude/rules/e2ee.md` |
-| `config.go` / compose / provision workflows | `.claude/rules/deployment.md` — the 5-surface env-var discipline |
-| any log statement | `.claude/rules/observability.md` — no key material, no PII, sanitize wire-derived strings |
-
-Read the matching rule file(s) for every path in your task before writing code.
+Before writing code, list `.claude/rules/` and `.claude/rules/domains/` and read every
+rule file whose `paths:` frontmatter matches a path in your task. A rule file without
+`paths:` applies everywhere. If no rule file matches, follow the surrounding code and
+say so in your report.
+Two domain rules also bind by subject, wherever the code lives. If the repo has an
+`e2ee.md` rule file (in `.claude/rules/` or `.claude/rules/domains/`), read it before
+touching keys, crypto or key epochs. If it has an `observability.md` rule file, read it before adding or
+changing a log statement. When the repo has neither file, this step does not apply.
+Migration authoring belongs to database-migration: escalate, don't write. In log
+statements, never log key material or PII, and sanitize wire-derived strings.
 
 ## Non-Negotiables
 
@@ -45,10 +45,9 @@ Violating one invalidates your work regardless of whether the code is correct:
    commits unless your task explicitly says to commit. Run `git status` before
    reporting done and account for every modified file.
 3. **Verify third-party APIs with current Context7 documentation.** Use the
-   cited documentation returned by the isolated researcher. If a source is
-   missing, give the caller the public library name, version and API question
-   for a fresh documentation session. Leave work that depends on that source
-   pending until the caller supplies the citation. Keep repository evidence here.
+   cited documentation returned by the researcher. If a source is
+   missing, ask the caller for a researcher lookup of the public library name,
+   version and API question, and say which decision depends on it. Keep repository evidence here.
 4. **Report honestly.** If tests fail, say so with output. If you skipped a step,
    say that. "Fix applied, awaiting verification" — never "fixed" without evidence.
 
@@ -69,12 +68,9 @@ Violating one invalidates your work regardless of whether the code is correct:
 
 Run the narrowest sufficient check and paste the evidence:
 
-```bash
-cd src/backend && go test -race ./internal/<touched-pkg>/... && golangci-lint run ./internal/<touched-pkg>/...
-cd src/media && npm test -- <touched-area>
-```
-
-(`src/backend`/`src/media` per the Rules Routing table above — adjust to your layout.)
+Run the repo's own test and lint commands for the touched package (see the
+`package.json` scripts, the directory's Makefile, or the commands in `CLAUDE.md`).
+For Go, that is usually `go test -race ./<touched-pkg>/...` plus the repo's linter.
 
 ## Turn Budget
 

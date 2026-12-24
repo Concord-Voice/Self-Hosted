@@ -82,18 +82,19 @@ func mainVoiceCommandBroker(t *testing.T) (string, natssdk.JetStreamContext, con
 func mainVoiceReceiptDatabase(t *testing.T) (*sql.DB, uuid.UUID) {
 	t.Helper()
 	db, _ := testdb.SetupTestDB(t)
-	_, err := db.Exec(`DELETE FROM voice_command_transport`)
+	admin := testdb.AdminDB(t)
+	_, err := admin.Exec(`DELETE FROM voice_command_transport`)
 	require.NoError(t, err)
 	generation := uuid.New()
-	_, err = db.Exec(`INSERT INTO voice_command_transport (id,generation) VALUES (TRUE,$1)`, generation)
+	_, err = admin.Exec(`INSERT INTO voice_command_transport (id,generation) VALUES (TRUE,$1)`, generation)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := db.Exec(`TRUNCATE voice_command_admission, voice_command_retirement,
+		_, cleanupErr := admin.Exec(`TRUNCATE voice_command_admission, voice_command_retirement,
 			voice_command_outbox, voice_command_sequence`)
 		assert.NoError(t, cleanupErr)
-		_, cleanupErr = db.Exec(`INSERT INTO voice_command_sequence (id) VALUES (TRUE)`)
+		_, cleanupErr = admin.Exec(`INSERT INTO voice_command_sequence (id) VALUES (TRUE)`)
 		assert.NoError(t, cleanupErr)
-		_, cleanupErr = db.Exec(`DELETE FROM voice_command_transport`)
+		_, cleanupErr = admin.Exec(`DELETE FROM voice_command_transport`)
 		assert.NoError(t, cleanupErr)
 	})
 	return db, generation
@@ -140,4 +141,11 @@ func provisionMainHeldOwner(ctx context.Context, t *testing.T, db *sql.DB, url s
 	heldRevision, err := kv.Update("authoritative", encoded, revision)
 	require.NoError(t, err)
 	return voiceCommandOwnerRecoveryOptions{ExpectedRevision: heldRevision, ExpectedBootID: boot, ConfirmPredecessorStopped: true}, receipt
+}
+
+// ownerPool is the database owner's pool for fixtures that write owner-only
+// tables.
+func ownerPool(t *testing.T) *sql.DB {
+	t.Helper()
+	return testdb.AdminDB(t)
 }

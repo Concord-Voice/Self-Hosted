@@ -79,7 +79,7 @@ _update_run() {
   fi
   _update_fail "the stack did not come back healthy on $tag"
   local backup_name="${BACKUP_LAST_NAME:-LATEST_BACKUP}"
-  printf 'To roll back:\n  git -C %q checkout --detach %s\n  ./infrastructure/deploy/concord-selfhost restore backups/%s --confirm\n' \
+  printf 'To roll back:\n  git -C %q checkout --detach %s\n  sudo ./infrastructure/deploy/concord-selfhost restore backups/%s --confirm\n' \
     "$PROJECT_ROOT" "$previous" "$backup_name" >&2
   return 1
 }

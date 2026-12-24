@@ -142,7 +142,13 @@ describe('handlePermissionsUpdate (CV-CAN-007 P1 mid-session enforcement)', () =
     // fresh AuthorizeJoin would reject; closing producers is insufficient.
     await handlePermissionsUpdate(rm, io, CHANNEL_ID, USER_ID, PERM_JOIN_VOICE | PERM_SPEAK);
 
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
     expect(disconnect).toHaveBeenCalledWith(true);
     // No producer audit / permissions-changed on the disconnect path.
     expect(closeForbiddenProducers).not.toHaveBeenCalled();
@@ -158,7 +164,13 @@ describe('handlePermissionsUpdate (CV-CAN-007 P1 mid-session enforcement)', () =
     // Only ViewVoiceChannels remains.
     await handlePermissionsUpdate(rm, io, CHANNEL_ID, USER_ID, PERM_VIEW_VOICE | PERM_SPEAK);
 
-    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(CHANNEL_ID, USER_ID, SOCKET_ID);
+    expect(leaveRoomIfSocketOwned).toHaveBeenCalledWith(
+      CHANNEL_ID,
+      USER_ID,
+      SOCKET_ID,
+      undefined,
+      'forced'
+    );
     expect(disconnect).toHaveBeenCalledWith(true);
     expect(closeForbiddenProducers).not.toHaveBeenCalled();
   });

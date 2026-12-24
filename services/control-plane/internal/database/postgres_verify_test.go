@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
 type recordedVersion struct {
@@ -45,7 +44,7 @@ func readRecordedVersions(t *testing.T, db *sql.DB) []recordedVersion {
 }
 
 func TestVerifyMigrations_CurrentSchemaPasses(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	t.Chdir("../..")
 
 	// Mutation: return the not-current error unconditionally.
@@ -53,7 +52,7 @@ func TestVerifyMigrations_CurrentSchemaPasses(t *testing.T) {
 }
 
 func TestVerifyMigrations_RefusesWithStatusLineAndWritesNothing(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	var latest int64
 	require.NoError(t, db.QueryRow(`SELECT version FROM schema_migrations`).Scan(&latest))
 	t.Cleanup(func() { setRecordedVersions(t, db, recordedVersion{version: latest}) })

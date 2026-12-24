@@ -157,8 +157,8 @@ func TestRefusalFlags_DeclaredByTheResponseSchemas(t *testing.T) {
 	for response, flags := range map[string][]string{
 		"StepUpAttemptsExhausted":   {"step_up_budget_exhausted"},
 		"DeleteRateOrBudgetLimited": {"step_up_budget_exhausted"},
-		"StepUpBudgetUnavailable":   {"step_up_budget_unavailable"},
-		"DeleteSoftLockUnavailable": {"step_up_budget_unavailable", "lock_conflict"},
+		"StepUpBudgetUnavailable":   {"step_up_budget_unavailable", "verification_busy"},
+		"DeleteSoftLockUnavailable": {"step_up_budget_unavailable", "lock_conflict", "verification_busy"},
 		"DeleteSoftLockForbidden":   {"step_up_token_invalid", "delete_rate_limited"},
 	} {
 		refs := schemaRef.FindAllStringSubmatch(strings.Join(component(t, lines, "responses", response), "\n"), -1)
@@ -236,7 +236,7 @@ func TestChallengeDefaultMethod_DocumentedOnEveryChallenge(t *testing.T) {
 	// Both declarations carry the exact enum the server can send: a member
 	// missing from either makes a validating client reject a valid challenge.
 	challenge := component(t, lines, "schemas", "MfaChallenge")
-	assert.ElementsMatch(t, []string{MethodTOTP, MethodWebAuthn}, enumValues(block(t, challenge, 0, 8, "default_method")),
+	assert.ElementsMatch(t, []string{MethodTOTP, MethodWebAuthn, "email", "sms", "email_phone"}, enumValues(block(t, challenge, 0, 8, "default_method")),
 		"MfaChallenge default_method")
 
 	sso := block(t, lines, 0, 2, "/auth/sso/{provider}/session")
@@ -248,7 +248,7 @@ func TestChallengeDefaultMethod_DocumentedOnEveryChallenge(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, ssoMethod, "the SSO session response's MFA challenge must declare default_method")
-	assert.ElementsMatch(t, []string{MethodTOTP, MethodWebAuthn}, enumValues(ssoMethod), "SSO session default_method")
+	assert.ElementsMatch(t, []string{MethodTOTP, MethodWebAuthn, "email", "sms", "email_phone"}, enumValues(ssoMethod), "SSO session default_method")
 }
 
 // enumValues returns the "- value" items of a property block: its enum.

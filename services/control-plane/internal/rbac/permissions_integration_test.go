@@ -30,8 +30,8 @@ func invalidatePermCache(t *testing.T, ts *testhelpers.TestServer, serverID, use
 	// Scan and delete channel-level keys
 	iter := ts.Redis.Scan(ctx, 0, fmt.Sprintf("perm:%s:%s:*", serverID, userID), 100).Iterator()
 	var keys []string
-	for iter.Next(ctx) {
-		keys = append(keys, iter.Val())
+	for key := range iter.Vals(ctx) {
+		keys = append(keys, key)
 	}
 	require.NoError(t, iter.Err())
 	if len(keys) > 0 {

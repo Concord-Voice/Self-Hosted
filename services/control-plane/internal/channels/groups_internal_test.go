@@ -122,7 +122,7 @@ func TestRespondChannelGroupDeleteMutationError_ClassifiesAuthorityFailures(t *t
 		t.Run(tc.name, func(t *testing.T) {
 			h := brokenDBHandler(t)
 			c, w := brokenCtx()
-			h.respondChannelGroupDeleteMutationError(c, "server", nil, tc.err)
+			h.respondChannelGroupDeleteMutationError(c, "server", nil, rbac.AdministratorOverrideStrips{}, tc.err)
 			assert.Equal(t, tc.code, w.Code)
 		})
 	}

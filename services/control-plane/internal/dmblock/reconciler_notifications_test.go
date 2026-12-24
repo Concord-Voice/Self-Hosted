@@ -32,7 +32,7 @@ func TestReconcileDue_NotifiesCommittedParticipantRemovals(t *testing.T) {
 	require.False(t, notifier.roleCallbacksBeforeCommit)
 }
 
-func TestReconcileDue_EmitsCommittedKeyRevocationCueWithoutPrematureLedger(t *testing.T) {
+func TestReconcileDue_EmitsCueAfterCommittedFence(t *testing.T) {
 	db, _ := dbtest.SetupTestDB(t)
 	a, b, survivor := canonicalPair(dbtest.CreateUser(t, db), dbtest.CreateUser(t, db), dbtest.CreateUser(t, db))
 	conversation, operation := uuid.New(), uuid.New()
@@ -53,9 +53,15 @@ func TestReconcileDue_EmitsCommittedKeyRevocationCueWithoutPrematureLedger(t *te
 		conversationID: conversation.String(), revokedEpoch: 1, reason: "user_blocked",
 	}}, notifier.keyRevocations)
 	require.False(t, notifier.keyRevocationCallbacksBeforeCommit)
-	var revocationCount int
-	require.NoError(t, db.QueryRow(`SELECT count(*) FROM dm_key_revocations WHERE conversation_id = $1`, conversation).Scan(&revocationCount))
-	require.Zero(t, revocationCount, "the cue must not revoke an epoch before a successor wrap exists")
+	var revoked, successor int
+	var reason string
+	var revokedBy sql.NullString
+	require.NoError(t, db.QueryRow(`SELECT revoked_epoch, successor_epoch, reason, revoked_by::text
+		FROM dm_key_revocations WHERE conversation_id = $1`, conversation).Scan(&revoked, &successor, &reason, &revokedBy))
+	require.Equal(t, 1, revoked)
+	require.Equal(t, 2, successor, "the block removal fences the epoch the removed member held")
+	require.Equal(t, "user_blocked", reason)
+	require.False(t, revokedBy.Valid, "the reconciler is a system actor")
 }
 
 func TestReconcileDue_NotifiesCommittedGroupDeletion(t *testing.T) {

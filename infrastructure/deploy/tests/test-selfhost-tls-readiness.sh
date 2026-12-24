@@ -24,7 +24,13 @@ if [[ ${SELFHOST_TLS_TEST_INNER:-} != 1 ]]; then
     cat >"$tooling_build/Dockerfile" <<'DOCKERFILE'
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends bash coreutils grep sed openssl python3 \
+RUN ok=0 && for attempt in 1 2 3; do \
+      apt-get -o Acquire::Retries=5 update \
+      && apt-get -o Acquire::Retries=5 install -y --no-install-recommends bash coreutils grep sed openssl python3 \
+      && { ok=1; break; }; \
+      echo "apt attempt ${attempt}/3 failed; retrying after a fresh update" >&2; sleep 20; \
+    done \
+    && [ "$ok" = 1 ] \
     && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
     docker build --network default -t "$image" "$tooling_build" >/dev/null || {
@@ -275,17 +281,18 @@ state="$stage/state"
 mkdir -p "$fixture" "$state" "$stage/bin"
 mkdir -p "$fixture/infrastructure/docker/coturn"
 : >"$fixture/infrastructure/docker/coturn/turnserver.conf"
+: >"$fixture/infrastructure/docker/coturn/coturn-entrypoint.sh"
 printf '%s\n' 'SELFHOST_STORAGE_MODE=bundled' 'DOMAIN=example.invalid' \
   'COTURN_CERTS_DIR=/opt/concord/certs/coturn' >"$fixture/.env"
 for file in docker-compose.yml docker-compose.production.yml docker-compose.selfhost.yml docker-compose.byo-s3.yml; do : >"$fixture/$file"; done
 cat >"$state/model.json" <<JSON
-{"name":"concordfixture","services":{"coturn":{"image":"coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e","command":["turnserver","-c","/etc/coturn/turnserver.conf","--static-auth-secret=fixture-turn-secret","--realm=concordvoice.chat","--listening-ip=0.0.0.0","--external-ip=192.0.2.10","--relay-ip=192.0.2.10","--cert=/etc/coturn/certs/cert.pem","--pkey=/etc/coturn/certs/key.pem"],"volumes":[{"type":"bind","source":"/opt/concord/certs/coturn","target":"/etc/coturn/certs","read_only":true},{"type":"bind","source":"$fixture/infrastructure/docker/coturn/turnserver.conf","target":"/etc/coturn/turnserver.conf","read_only":true}],"ports":[{"target":5349,"published":"5349","protocol":"tcp"}]}}}
+{"name":"concordfixture","services":{"coturn":{"image":"coturn/coturn:4.19.2-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01","entrypoint":["/bin/sh","/usr/local/bin/coturn-entrypoint.sh"],"command":["turnserver","-c","/etc/coturn/turnserver.conf","--static-auth-secret=fixture-turn-secret","--realm=concordvoice.chat","--listening-ip=0.0.0.0","--external-ip=192.0.2.10","--cert=/etc/coturn/certs/cert.pem","--pkey=/etc/coturn/certs/key.pem"],"volumes":[{"type":"bind","source":"/opt/concord/certs/coturn","target":"/etc/coturn/certs","read_only":true},{"type":"bind","source":"$fixture/infrastructure/docker/coturn/turnserver.conf","target":"/etc/coturn/turnserver.conf","read_only":true},{"type":"bind","source":"$fixture/infrastructure/docker/coturn/coturn-entrypoint.sh","target":"/usr/local/bin/coturn-entrypoint.sh","read_only":true}],"ports":[{"target":5349,"published":"5349","protocol":"tcp"}]}}}
 JSON
 cat >"$state/container.json" <<JSON
-{"Config":{"Image":"coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e","User":"nobody:nogroup","Labels":{"com.docker.compose.project":"concordfixture","com.docker.compose.service":"coturn"},"Cmd":["turnserver","-c","/etc/coturn/turnserver.conf","--static-auth-secret=fixture-turn-secret","--realm=concordvoice.chat","--listening-ip=0.0.0.0","--external-ip=192.0.2.10","--relay-ip=192.0.2.10","--cert=/etc/coturn/certs/cert.pem","--pkey=/etc/coturn/certs/key.pem"]},"State":{"Status":"running","Running":true,"Paused":false,"Restarting":false},"Mounts":[{"Type":"bind","Source":"/opt/concord/certs/coturn","Destination":"/etc/coturn/certs","RW":false},{"Type":"bind","Source":"$fixture/infrastructure/docker/coturn/turnserver.conf","Destination":"/etc/coturn/turnserver.conf","RW":false}],"NetworkSettings":{"Ports":{"5349/tcp":[{"HostIp":"0.0.0.0","HostPort":"5349"}]}}}
+{"Config":{"Image":"coturn/coturn:4.19.2-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01","User":"nobody:nogroup","Entrypoint":["/bin/sh","/usr/local/bin/coturn-entrypoint.sh"],"Labels":{"com.docker.compose.project":"concordfixture","com.docker.compose.service":"coturn"},"Cmd":["turnserver","-c","/etc/coturn/turnserver.conf","--static-auth-secret=fixture-turn-secret","--realm=concordvoice.chat","--listening-ip=0.0.0.0","--external-ip=192.0.2.10","--cert=/etc/coturn/certs/cert.pem","--pkey=/etc/coturn/certs/key.pem"]},"State":{"Status":"running","Running":true,"Paused":false,"Restarting":false},"Mounts":[{"Type":"bind","Source":"/opt/concord/certs/coturn","Destination":"/etc/coturn/certs","RW":false},{"Type":"bind","Source":"$fixture/infrastructure/docker/coturn/turnserver.conf","Destination":"/etc/coturn/turnserver.conf","RW":false},{"Type":"bind","Source":"$fixture/infrastructure/docker/coturn/coturn-entrypoint.sh","Destination":"/usr/local/bin/coturn-entrypoint.sh","RW":false}],"NetworkSettings":{"Ports":{"5349/tcp":[{"HostIp":"0.0.0.0","HostPort":"5349"}]}}}
 JSON
 cat >"$state/inspect-template.txt" <<'TEMPLATE'
-{"Config":{"Image":{{json .Config.Image}},"User":{{json .Config.User}},"Labels":{"com.docker.compose.project":{{json (index .Config.Labels "com.docker.compose.project")}},"com.docker.compose.service":{{json (index .Config.Labels "com.docker.compose.service")}}},"Cmd":{{json .Config.Cmd}}},"State":{"Status":{{json .State.Status}},"Running":{{json .State.Running}},"Paused":{{json .State.Paused}},"Restarting":{{json .State.Restarting}}},"Mounts":{{json .Mounts}},"NetworkSettings":{"Ports":{{json .NetworkSettings.Ports}}}}
+{"Config":{"Image":{{json .Config.Image}},"User":{{json .Config.User}},"Entrypoint":{{json .Config.Entrypoint}},"Labels":{"com.docker.compose.project":{{json (index .Config.Labels "com.docker.compose.project")}},"com.docker.compose.service":{{json (index .Config.Labels "com.docker.compose.service")}}},"Cmd":{{json .Config.Cmd}}},"State":{"Status":{{json .State.Status}},"Running":{{json .State.Running}},"Paused":{{json .State.Paused}},"Restarting":{{json .State.Restarting}}},"Mounts":{{json .Mounts}},"NetworkSettings":{"Ports":{{json .NetworkSettings.Ports}}}}
 TEMPLATE
 cat >"$stage/listener.py" <<'PY'
 import pathlib, socket, ssl, sys, time
@@ -414,6 +421,9 @@ if grep -qE 'fixture-turn-secret|opaque-.*sentinel|-----BEGIN|PRIVATE KEY|/opt/c
   "$state/admit.out" "$state/admit.err" "$state/ready.out" "$state/ready.err"; then
   fail 'private output contained secret, raw diagnostic, or key material'
 fi
+[[ $(wc -l <"$state/ready.out") -eq 1 ]] \
+  && grep -qxE '^self-host coturn TLS ready \(tls=TLSv1\.3 key_exchange=[A-Za-z0-9]+ pqc=(hybrid|classical|unknown|unavailable)\)$' "$state/ready.out" \
+  || fail 'ordinary TLS readiness output did not match structured TLS 1.3 contract'
 
 # Every TLS consumer call must preserve the exact currently resolved authority.
 # Validate each ordinary config/ps invocation, not merely the earlier resolver.
@@ -462,6 +472,9 @@ selfhost_tls_ready >"$state/byo-ready.out" 2>"$state/byo-ready.err" \
   || fail 'BYO selected authority did not reach the TLS readiness consumer'
 if grep -qE 'synthetic-access|synthetic-secret|fixture-turn-secret|PRIVATE KEY|/opt/concord/|example\.invalid' \
   "$state/byo-admit.out" "$state/byo-admit.err" "$state/byo-ready.out" "$state/byo-ready.err"; then fail 'BYO readiness leaked private fixture values'; fi
+[[ $(wc -l <"$state/byo-ready.out") -eq 1 ]] \
+  && grep -qxE '^self-host coturn TLS ready \(tls=TLSv1\.3 key_exchange=[A-Za-z0-9]+ pqc=(hybrid|classical|unknown|unavailable)\)$' "$state/byo-ready.out" \
+  || fail 'BYO TLS readiness output did not match structured TLS 1.3 contract'
 
 # Same otherwise-valid resolved control reaches each private refusal boundary.
 export TLS_SCENARIO=render-error
@@ -515,6 +528,45 @@ elapsed_ns=$((after-before))
 (( elapsed_ns < 1500000000 )) || fail 'staged shared deadline exceeded bounded failure time'
 if grep -qE 'opaque-.*sentinel|fixture-turn-secret|/opt/concord/|example\.invalid' "$state/staged-refusal"; then
   fail 'staged deadline refusal exposed raw diagnostics'
+fi
+
+# Swap to a TLS 1.2-only loopback listener and verify fail-closed refusal with
+# the exact handshake refusal reason and zero diagnostic leakage.
+kill "$listener_pid" 2>/dev/null || true
+wait "$listener_pid" 2>/dev/null || true
+unset listener_pid
+export TLS_SCENARIO=ok
+cat >"$stage/listener-tls12.py" <<'PY'
+import pathlib, socket, ssl, sys
+sock=socket.socket(); sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+sock.bind(("127.0.0.1",5349)); sock.listen(20)
+ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+ctx.maximum_version=ssl.TLSVersion.TLSv1_2
+ctx.load_cert_chain(sys.argv[1],sys.argv[2])
+pathlib.Path(sys.argv[3]).touch()
+while True:
+    conn,_=sock.accept()
+    try:
+        conn.settimeout(4)
+        with ctx.wrap_socket(conn,server_side=True): pass
+    except (OSError,ssl.SSLError):
+        try: conn.close()
+        except OSError: pass
+PY
+python3 "$stage/listener-tls12.py" "$CERT_ROOT/cert.pem" "$CERT_ROOT/key.pem" "$state/listener-tls12-ready" \
+  >"$state/listener-tls12.log" 2>&1 &
+listener_pid=$!
+for _ in {1..100}; do [[ -e "$state/listener-tls12-ready" ]] && break; sleep 0.02; done
+[[ -e "$state/listener-tls12-ready" ]] || fail 'SETUP: TLS 1.2-only loopback listener did not bind 5349'
+rc=0; selfhost_tls_ready 1 >"$state/tls12-refusal.out" 2>"$state/tls12-refusal.err" || rc=$?
+[[ $rc -ne 0 ]] || fail 'readiness accepted a TLS 1.2-only listener'
+[[ ! -s "$state/tls12-refusal.out" ]] || fail 'TLS 1.2 refusal emitted unexpected stdout'
+[[ $(cat "$state/tls12-refusal.err") == 'self-host TLS handshake refused' ]] \
+  || fail 'TLS 1.2-only listener did not return fixed handshake refusal'
+if grep -qE 'synthetic-access|synthetic-secret|fixture-turn-secret|opaque-.*sentinel|-----BEGIN|PRIVATE KEY|/opt/concord/|example\.invalid|TLSv1\.2' \
+  "$state/tls12-refusal.out" "$state/tls12-refusal.err"; then
+  fail 'TLS 1.2 refusal leaked private fixture values or raw diagnostics'
 fi
 
 printf 'PASS: self-host TLS source and decoder contracts\n'

@@ -450,7 +450,9 @@ func TestMFAEnforcement_LockTimeoutIs503WithinTheBound(t *testing.T) {
 //     REFERENCE users and never locks a users row. Its preflight transaction
 //     locks S alone and commits first. No edge from S back to users.
 //   - Erasure of the actor: [advisory scopes] -> users(actor, …) FOR UPDATE
-//     -> … -> DELETE users(actor). Both transactions start at users(actor);
+//     -> … -> UPDATE users(actor) SET disabled in the request transaction,
+//     and the same prefix again before DELETE users(actor) in the job's
+//     final transaction. Both transactions start at users(actor);
 //     whichever gets it runs to commit while the other waits holding nothing.
 //   - Erasure of the owner: users(owner) FOR UPDATE -> … -> DELETE
 //     users(owner), whose cascade deletes S (FOR UPDATE). The PUT never locks
@@ -490,7 +492,7 @@ func TestMFAEnforcement_LockOrderHasNoDeadlockWithItsCounterparts(t *testing.T) 
 	env := setupMFAEnforcementEnvWithDB(t, routerDB)
 
 	control := newLockFixture(t, env, false)
-	requireSpyCountsADeadlock(t, spy, routerDB, env.ts.DB, control.owner.ID, control.admin.ID)
+	requireSpyCountsADeadlock(t, spy, routerDB, ownerPool(t), control.owner.ID, control.admin.ID)
 	baseline := spy.count(sqlStateDeadlock)
 
 	for _, c := range lockCounterparts() {
@@ -607,8 +609,11 @@ type lockCounterpart struct {
 }
 
 func lockCounterparts() []lockCounterpart {
-	erase := func(u testhelpers.TestUser, env *mfaEnv) *httptest.ResponseRecorder {
-		return env.ts.DoRequest(http.MethodPost, "/api/v1/privacy/erase-account", nil, testhelpers.AuthHeaders(u.AccessToken))
+	erase := func(u testhelpers.TestUser, env *mfaEnv, mfaCode string, confirmedOwnedServerIDs []string) *httptest.ResponseRecorder {
+		return env.ts.DoRequest(http.MethodPost, "/api/v1/privacy/erase-account", map[string]any{
+			"password": testhelpers.TestAuthPlaintext, "mfa_code": mfaCode,
+			"confirmed_owned_server_ids": confirmedOwnedServerIDs,
+		}, testhelpers.AuthHeaders(u.AccessToken))
 	}
 	return []lockCounterpart{
 		{
@@ -627,10 +632,19 @@ func lockCounterparts() []lockCounterpart {
 			putQueuesBehind: true,
 		},
 		{
-			name:     "erasure of the actor",
-			fragment: `DELETE FROM users WHERE id = $1`,
-			do: func(_ *testing.T, env *mfaEnv, f lockFixture) *httptest.ResponseRecorder {
-				return erase(f.admin, env)
+			name: "erasure of the actor",
+			// The request transaction disables the actor while it holds
+			// users(actor) FOR UPDATE; once it commits, authentication
+			// refuses the PUT, so the pause must sit inside it.
+			fragment: `UPDATE users SET disabled = TRUE`,
+			do: func(t *testing.T, env *mfaEnv, f lockFixture) *httptest.ResponseRecorder {
+				// An odd run's PUT spends the actor's one backup code, so the
+				// actor's erasure proves with a live TOTP code of its own.
+				code, err := totp.GenerateCode(f.adminTOTPSecret, time.Now())
+				if err != nil {
+					t.Errorf("generate TOTP code: %v", err)
+				}
+				return erase(f.admin, env, code, []string{})
 			},
 			wantCode:        http.StatusNoContent,
 			putOutcomes:     []string{putOK, putActorGone, putNotAMember},
@@ -640,7 +654,7 @@ func lockCounterparts() []lockCounterpart {
 			name:     "erasure of the owner",
 			fragment: `DELETE FROM users WHERE id = $1`,
 			do: func(_ *testing.T, env *mfaEnv, f lockFixture) *httptest.ResponseRecorder {
-				return erase(f.owner, env)
+				return erase(f.owner, env, mfaBackupCode, []string{f.serverID})
 			},
 			wantCode:        http.StatusNoContent,
 			putOutcomes:     []string{putOK, putServerGone, putNotAMember},
@@ -699,7 +713,7 @@ func runLockPair(t *testing.T, env *mfaEnv, spy *sqlStateSpy, c lockCounterpart,
 		put = startRequest(doPut)
 		waitForSignal(t, held, put, "the PUT to take its gate locks")
 		cp = startRequest(doCounterpart)
-		blocked := waitForLockWaitOrDone(t, env.ts.DB, cp.done)
+		blocked := waitForLockWaitOrDone(t, ownerPool(t), cp.done)
 		release()
 		if sched == schedPutHoldsGate {
 			assert.True(t, blocked, "the counterpart must queue behind the PUT's locks, or this interleaving proved nothing")
@@ -713,7 +727,7 @@ func runLockPair(t *testing.T, env *mfaEnv, spy *sqlStateSpy, c lockCounterpart,
 		cp = startRequest(doCounterpart)
 		waitForSignal(t, pause.reached, cp, "the counterpart to reach "+fragment)
 		put = startRequest(doPut)
-		blocked := waitForLockWaitOrDone(t, env.ts.DB, put.done)
+		blocked := waitForLockWaitOrDone(t, ownerPool(t), put.done)
 		pause.Release()
 		if mustQueue {
 			assert.True(t, blocked, "the PUT must queue behind the paused counterpart, or this interleaving proved nothing")

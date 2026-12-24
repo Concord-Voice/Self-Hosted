@@ -53,7 +53,7 @@ may persist. Origin-side metrics storage remains governed by ADR-0030.
 Rejected. An embedded dashboard introduces another authentication boundary,
 iframe and CSP complexity, an outbound target and SSRF defense, a separate visual
 system, and a broader data surface than the fixed, closed aggregate catalog
-(see `.claude/rules/opsmetrics.md` (in Concord-Voice-Alpha) and
+(see `.claude/rules/opsmetrics.md` (not in this repository) and
 `services/control-plane/internal/opsmetrics/catalog.go` for the current key set).
 
 ### Repository-root control-plane Docker context

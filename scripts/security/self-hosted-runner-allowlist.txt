@@ -9,3 +9,15 @@
 # group-heading per runner pool with rationale and onboarding date.
 #
 # (Initially empty — no self-hosted runners in use.)
+
+# SuperCI self-hosted runners (added 2026-12, SuperCI rollout).
+# Jobs reach these labels only through the SuperCI route workflow pinned to a
+# full commit SHA; the route sends fork pull requests to GitHub-hosted
+# runners.
+# queue=docker: SuperCI's computers, then other runner providers, then GitHub;
+# every runner has the full Ubuntu 24.04 image with Docker. Used for the
+# control-plane test shards and the Go build-cache warm job (8 vCPU).
+superci/cpu=8/ram=16/queue=docker
+# queue=protected: SuperCI's computers, then GitHub only. For a moved job
+# that holds a secret, a credential, OIDC or a write-scoped token.
+superci/cpu=8/ram=16/queue=protected

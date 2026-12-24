@@ -352,7 +352,7 @@ func TestMigration000197Down_RefusesAfterReset(t *testing.T) {
 
 	down, err := os.ReadFile("../../migrations/000197_add_admin_session_generation.down.sql")
 	require.NoError(t, err)
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := ownerPool(t).BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.ExecContext(ctx, string(down))
@@ -372,7 +372,7 @@ func TestMigration000199Up_RefusesExistingZero(t *testing.T) {
 	require.NoError(t, err)
 	registerAdminCleanup(t, db, created.ID)
 
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := ownerPool(t).BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.ExecContext(ctx, "ALTER TABLE admin_users DROP CONSTRAINT admin_users_session_generation_positive")

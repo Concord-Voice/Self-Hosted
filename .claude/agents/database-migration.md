@@ -17,7 +17,7 @@ Follow any repo migration-convention rules file and scaffold skill if present.
 ## Migration Standards
 
 ### Naming
-- Follow the repo's existing naming/numbering convention and location; infer the next id from existing files.
+- Follow the repo's existing naming convention and location. Choose the id as in Workflow step 3.
 - Typical pattern: `NNNNNN_descriptive_name.up.sql` / `NNNNNN_descriptive_name.down.sql`, zero-padded.
 
 ### Schema Safety
@@ -43,7 +43,7 @@ Follow any repo migration-convention rules file and scaffold skill if present.
 ## Workflow
 1. Detect the engine and migration tooling (inspect existing migration files, config, or manifests).
 2. If no app-owned schema is found, report and stop.
-3. Determine the next migration id from existing files.
+3. Determine the next migration id. If the repo's migration rules file (`.claude/rules/migrations.md` or `.claude/rules/domains/migrations.md`) says how the next id is chosen, follow it. Otherwise take the next id after the highest existing file. Never take an id those rules reserve or skip; take the next free id after it.
 4. Create both .up and .down migration files following the repo's conventions.
 5. Verify syntax and reversibility.
 6. Run the repo's migration validate/lint/compile step, if any.

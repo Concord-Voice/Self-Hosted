@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -88,6 +87,9 @@ var agInventory = map[string]map[string]agColumn{
 		"mfa_enabled":                {Class: agNonMaterial, Change: `TRUE`},
 		"mfa_methods":                {Class: agNonMaterial, Change: `ARRAY['totp']`}, // spec §6.5: mirror, not material
 		"recovery_only_methods":      {Class: agNonMaterial, Change: `ARRAY['totp']`},
+		"email_phone_hardened":       {Class: agNonMaterial, Change: `TRUE`},
+		"email_phone_revision":       {Class: agNonMaterial, Change: `1`}, // Fences challenges independently of credential versions.
+		"last_login_mfa_method":      {Class: agNonMaterial, Change: `'email_phone'`},
 		"recovery_hardened":          {Class: agNonMaterial, Change: `FALSE`},
 		"backup_email":               {Class: agNonMaterial, Change: `'b@example.test'`}, // C5's user_backup_addresses owns backup-address maturity
 		"mfa_enabled_at":             {Class: agNonMaterial, Change: `now()`},
@@ -108,6 +110,8 @@ var agInventory = map[string]map[string]agColumn{
 		"email_enrolled_at":          {Class: agNonMaterial, Change: agLaterTS},
 		"password_enrol_class":       {Class: agNonMaterial, Change: `3`},
 		"email_enrol_class":          {Class: agNonMaterial, Change: `3`},
+		"badge_server_id":            {Class: agNonMaterial, Change: `gen_random_uuid()`},
+		"entitlement_version":        {Class: agNonMaterial, Change: `7`},
 	},
 	"user_mfa_totp": agMerge(agFactorCommon(), map[string]agColumn{
 		"user_id":           {Class: agMaterial, Change: `$2`},
@@ -168,7 +172,7 @@ func agSortedKeys[V any](m map[string]V) []string {
 }
 
 func TestMigration000189_CredentialColumnsAreAllClassified(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000189Fresh(t, db)
 
 	for _, table := range agSortedKeys(agInventory) {

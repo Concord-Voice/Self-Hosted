@@ -144,6 +144,7 @@ func (h *Handler) HandleWebSocket(c *gin.Context) {
 		}
 	}()
 	activityRichPresenceCapable := requestSupportsActivityRichPresence(c.Request)
+	voiceRosterV2Capable := requestSupportsVoiceRosterV2(c.Request)
 	deadline, ok := liveWebSocketDeadline(c)
 	if !ok {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
@@ -186,6 +187,7 @@ func (h *Handler) HandleWebSocket(c *gin.Context) {
 		Send:                        make(chan []byte, 256),
 		Channels:                    make(map[uuid.UUID]bool),
 		activityRichPresenceCapable: activityRichPresenceCapable,
+		voiceRosterV2Capable:        voiceRosterV2Capable,
 		privacyClearThenCloseWake:   make(chan struct{}, 1),
 		releaseAdmission:            release,
 	}
@@ -339,6 +341,14 @@ func requestSupportsActivityRichPresence(request *http.Request) bool {
 		return false
 	}
 	values := request.URL.Query()["activity_rich_presence"]
+	return len(values) == 1 && values[0] == "1"
+}
+
+func requestSupportsVoiceRosterV2(request *http.Request) bool {
+	if request == nil || request.URL == nil {
+		return false
+	}
+	values := request.URL.Query()["voice_roster_v2"]
 	return len(values) == 1 && values[0] == "1"
 }
 

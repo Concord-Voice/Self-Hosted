@@ -91,6 +91,8 @@ case "${RC_ENT%% *}" in
   *) echo "FATAL: the default-branch .claude/repo-config.json is not a regular file" >&2; return 1 2>/dev/null || exit 1 ;;
 esac
 DEFAULT_BRANCH="${RC_REF#refs/remotes/origin/}"
+if [ -n "${RC_OWN:-}" ]; then rm -f "$RC_OWN"; fi; RC_FILE="$(mktemp)"; RC_OWN="$RC_FILE"; trap 'rm -f "$RC_OWN"' EXIT   # rc_get reads the default branch's config; the copy is removed when this shell exits
+if [ -n "$RC_TRUSTED_CFG" ]; then printf '%s' "$RC_TRUSTED_CFG" > "$RC_FILE"; else rm -f "$RC_FILE"; fi   # absent config: rc_get's [ -f ] guard returns the defaults
 # Repo pair and sentinel prefix come from .claude/repo-config.json (.feedback_triage.*);
 # a flag (--public / --tracker, or a repo named in the request) still wins. A scheduled
 # run passes no flags, so a repo that runs this routine MUST set .feedback_triage.public
@@ -173,14 +175,20 @@ gh issue list -R "$PUBLIC" --state open  --limit 200 \
   --json number,title,body,labels,createdAt,updatedAt,comments,reactionGroups,author > "$scratch/open.json"
 gh issue list -R "$PUBLIC" --state closed --limit 300 --search "closed:>=$(date -u -v-30d +%Y-%m-%d 2>/dev/null || date -u -d '30 days ago' +%Y-%m-%d)" \
   --json number,title,body,labels,closedAt > "$scratch/closed.json"
+# gh issue list stops silently at --limit. A full page means the window may be truncated.
+for f in open:200 closed:300; do
+  [ "$(jq length "$scratch/${f%%:*}.json")" -ge "${f##*:}" ] && echo "TRUNCATED ${f%%:*}"
+done
 ```
+
+If any `TRUNCATED` line prints, add a `digest: catalog truncated (<window>)` item and **skip the Phase 6.5 Known Issues rewrite** this run: a list built from a partial catalog would drop live entries. Consolidation still runs on what was fetched (an uncatalogued dupe is simply caught on a later run).
 
 For each open issue derive its **state record** (see [`references/idempotency.md`](references/idempotency.md) for the full re-derivation rules):
 
 - **kind** — `bug` (`[Bug Report]` / `type: bug`) or `feature` (`[Feature Request]` / `type: feature`).
 - **reporter_id** — the dedup/uniqueness key; parsed from the `report \`<token>\`` line — now the per-user HMAC correlation token (stable per user; no longer a raw UUID).
 - **managed marker** — parse the routine's status comment if present (`reports`, `consolidated`, `alpha`, `state`, `release`, `fixed_in`, `last_synced`). Absent ⇒ `state: untriaged`.
-- **human-touched?** — any non-routine maintainer comment, or a `wontfix`/`duplicate`/`invalid`/`question` label. Human-touched issues are **reported in the catalog but excluded from auto-consolidation and auto-close** — a human already exercised judgment.
+- **human-touched?** — any non-routine maintainer comment, or a `wontfix`/`duplicate`/`invalid`/`question` label. Exception: a `duplicate` label on an issue that also carries the routine's own consolidation sentinel comment (authored by `$ME`, see `references/markers-and-templates.md`) is the routine's partial Phase 3 work, not a human decision, so the close guard can still finish it. Human-touched issues are **reported in the catalog but excluded from auto-consolidation and auto-close** — a human already exercised judgment.
 - **Routine artifacts excluded.** The routine's own pinned **Known Issues** issue (its body starts with the `<!-- $SP:known-issues v1 -->` sentinel, where `$SP` is the Phase 0 sentinel prefix) is NOT user feedback — skip it entirely in catalog / cluster / consolidate. See [`references/known-issues.md`](references/known-issues.md).
 
 Emit the catalog table: `# | kind | age | reporter | status | reports | alpha | flags`.
@@ -217,7 +225,7 @@ jq -ces --slurpfile catalog "$scratch/eligible-ids-and-kinds.json" \
   > "$scratch/validated.json" 2>/dev/null
 ```
 
-Derive each survivor from the trusted catalog's oldest creation timestamp. Use the lowest issue number if timestamps tie. Build the **consolidation plan**: per high-confidence cluster, survivor = oldest; dupes = the rest; `merged_reports = Σ (each member's existing marker reports, default 1)`. Clusters above `MAX_CLUSTER_SIZE`, or below `high` confidence, become digest review items — not auto-actions.
+Derive each survivor from the trusted catalog's oldest creation timestamp. Use the lowest issue number if timestamps tie. Build the **consolidation plan**: per high-confidence cluster, survivor = oldest; dupes = the rest; `merged_reports` = the number of **distinct reporter tokens** across the survivor, its existing `consolidated` list, the new dupes, and each new dupe's own `consolidated` list, expanded transitively (read each member's body; a member with no token counts as one reporter). Every expanded member is also appended to the survivor's `consolidated` list, so a former survivor's folded-in reports carry over. One person filing the same bug twice counts once, and a dupe already folded in on an earlier run cannot be counted again. Clusters above `MAX_CLUSTER_SIZE`, or below `high` confidence, become digest review items — not auto-actions.
 
 ---
 
@@ -226,10 +234,10 @@ Derive each survivor from the trusted catalog's oldest creation timestamp. Use t
 Per eligible cluster (auto applies; dry-run prints; gated → digest). Order: update survivor first, then close dupes, so a mid-run crash leaves the survivor already counted. Full templates in [`references/markers-and-templates.md`](references/markers-and-templates.md).
 
 **On the survivor:**
-1. Upsert the **managed status comment**: set `reports = merged_reports`, append dupes to `consolidated`, refresh the visible "👥 Reported by N users" line. Locate-by-sentinel, then PATCH that comment by its integer id (see `references/markers-and-templates.md` § Locate + parse) — never a second comment, and never `gh issue comment --edit-last` (it has no sentinel awareness and would clobber a later consolidation/fixed comment).
+1. Upsert the **managed status comment**: set `reports = merged_reports`, append the dupes and their transitively expanded `consolidated` members to `consolidated`, refresh the visible "👥 Reported by N users" line. Locate-by-sentinel, then PATCH that comment by its integer id (see `references/markers-and-templates.md` § Locate + parse) — never a second comment, and never `gh issue comment --edit-last` (it has no sentinel awareness and would clobber a later consolidation/fixed comment).
 2. Ensure exactly **one bot 👍** on the issue (`gh api .../reactions` is idempotent per account — adding again is a safe no-op; check first to avoid noise).
 
-**On each dupe (skip if already closed with the consolidation sentinel):**
+**On each dupe (skip if already closed with the consolidation sentinel, or reopened after it: a `reopened` event dated after the sentinel comment goes to the digest and the dupe stays open):**
 3. Post the consolidation comment (template in `references/markers-and-templates.md`) — it thanks the reporter, points to the survivor `#<survivor>`, AND links the **Known Issues** list so they see we're already aware and tracking it.
 4. Add the `duplicate` label (exists in the repo; do **not** create labels).
 5. Close as **not planned** (`gh issue close --reason "not planned"`).
@@ -242,7 +250,7 @@ Respect the closure cap; overflow → digest.
 
 For each **surviving, non-human-touched** issue that represents real work and whose marker has no `alpha:` ref:
 
-1. **Determine and validate the owning tracker repo (`TARGET_REPO`).** Read `.feedback_triage.routing` (see [`references/alpha-sync.md`](references/alpha-sync.md) § Owning-repo routing & multi-repo epics): route to the repo that owns the feedback/fix by surface and root cause, falling back to `$TRACKER` when `.feedback_triage.routing` is unset or ambiguous. Strip any `.git` suffix and validate that `TARGET_REPO` matches one of `$CANDIDATE_TRACKERS` (case-insensitively) and is never `$PUBLIC`; fail closed otherwise.
+1. **Determine and validate the owning tracker repo (`TARGET_REPO`).** Read `.feedback_triage.routing` (see [`references/tracker-sync.md`](references/tracker-sync.md) § Owning-repo routing & multi-repo epics): route to the repo that owns the feedback/fix by surface and root cause, falling back to `$TRACKER` when `.feedback_triage.routing` is unset or ambiguous. Strip any `.git` suffix and validate that `TARGET_REPO` matches one of `$CANDIDATE_TRACKERS` (case-insensitively) and is never `$PUBLIC`; fail closed otherwise.
 2. **Idempotency guard (belt-and-suspenders).** Before creating, search **every candidate tracker repo** (`$CANDIDATE_TRACKERS`: `$TRACKER` plus configured `.feedback_triage.routing` targets) for an existing back-reference (covers a prior run that created the issue in any owning repo but failed to write the marker). The match is **line-based and routine-owned**: only the **trailing block** of consecutive `Refs <url>` / `<!-- feedback-triage:ref <url> -->` lines at the very end of the tracker body counts (blank lines ignored), and one line in it must be exactly `Refs <PUB_URL>` or `<!-- feedback-triage:ref <PUB_URL> -->`, so `issues/91` never matches `issues/910`. A tracker issue reused for several public reports carries one line per report in that block. A URL anywhere else never counts, because the reporter's Description is seeded into that body. GitHub search **tokenizes** a raw URL (splitting on `/` and `.`), so a bare-URL query matches noise — any tracker issue mentioning the bare number `$N` would falsely hit. Quote the URL as a **phrase** AND post-filter on literal body containment while inspecting `labels` (the search is best-effort; the filter is authoritative):
    ```bash
    PUB_URL="https://github.com/$PUBLIC_CLEAN/issues/$N"
@@ -296,8 +304,8 @@ For each **surviving, non-human-touched** issue that represents real work and wh
    - **Multiple** hits (for example, a parent epic plus child issues referencing `$PUB_URL`): if `EPIC_HITS` has **exactly one** line, reuse that `type: epic` parent ref (after the reconciliation below); if `EPIC_HITS` has **zero or more than one** match, do **not** create or guess — log an ambiguity conflict to the Phase 7 digest for human resolution.
    - **Reusing a parent epic** (from either branch above) ⇒ first **reconcile** it: list its sub-issues (`gh api "repos/$EPIC_REPO/issues/$EPIC_NUM/sub_issues"`), create any missing child tasking issue per step 3, and link any unlinked child. Record `alpha` **only after** every required child exists and is linked; if reconciliation fails or the required child set is unclear, leave `alpha` unset (so the next run retries Phase 4) and log it to the Phase 7 digest. Recording `alpha` early would exclude the item from Phase 4 forever and leave the breakdown incomplete.
    The marker's `alpha:` field stays the primary record; this search is only the crash-recovery fallback.
-3. **Dispatch `/issue-creation`** in `$TARGET_REPO` with a tracking-request payload (target repo, topic, kind→labels, the public body, `reports=N` as the demand signal, and the public URL as a `Refs` back-reference). If the fix spans **multiple repositories**, create the **epic-style parent** (`type: epic`) in `$TARGET_REPO` (the main repo owning the fix, carrying `Refs https://github.com/$PUBLIC_CLEAN/issues/$N`), create child tasking issues in each sibling repo that owns an individual tasking (referencing the parent `owner/repo#PARENT_NUM` rather than repeating bare `Refs $PUB_URL`), and link every cross-repo child via GitHub's native sub-issues API (`POST repos/{owner}/{repo}/issues/{parent_num}/sub_issues` with `sub_issue_id`, without `replace_parent=true`). The dispatch contract — including how `/issue-creation`'s human checkpoints are answered in auto mode, routing rules, label/domain/release mapping, and demand-signal→Priority mapping — lives in [`references/alpha-sync.md`](references/alpha-sync.md). Created tracking issues land at board **Status = Triage/Backlog**, never `Ready`: a human still vets scope before work starts.
-4. Capture the full new (or reused) `<owner/repo>#NNN` ref (the parent epic when multi-repo) and its **`release:` label** (the shipping stream) → the **release window** (`v0.2.0-Beta`, `v1.0.0`, … or `a future release`). The window derives from the ship stream, NOT the milestone (a complete-by deadline). Derivation in [`references/alpha-sync.md`](references/alpha-sync.md). The full ref is for internal use only; write the public marker per Phase 5, never with an `owner/` slug.
+3. **Dispatch `/issue-creation`** in `$TARGET_REPO` with a tracking-request payload (target repo, topic, kind→labels, the public body, `reports=N` as the demand signal, and the public URL as a `Refs` back-reference). If the fix spans **multiple repositories**, create the **epic-style parent** (`type: epic`) in `$TARGET_REPO` (the main repo owning the fix, carrying `Refs https://github.com/$PUBLIC_CLEAN/issues/$N`), create child tasking issues in each sibling repo that owns an individual tasking (referencing the parent `owner/repo#PARENT_NUM` rather than repeating bare `Refs $PUB_URL`), and link every cross-repo child via GitHub's native sub-issues API (`POST repos/{owner}/{repo}/issues/{parent_num}/sub_issues` with `sub_issue_id`, without `replace_parent=true`). The dispatch contract — including how `/issue-creation`'s human checkpoints are answered in auto mode, routing rules, label/domain/release mapping, and demand-signal→Priority mapping — lives in [`references/tracker-sync.md`](references/tracker-sync.md). Created tracking issues land at board **Status = Triage/Backlog**, never `Ready`: a human still vets scope before work starts.
+4. Capture the full new (or reused) `<owner/repo>#NNN` ref (the parent epic when multi-repo) and its **`release:` label** (the shipping stream) → the **release window** (the stored token from `.feedback_triage.release_windows`, the label value, or `future`). The window derives from the ship stream, NOT the milestone (a complete-by deadline). Derivation in [`references/tracker-sync.md`](references/tracker-sync.md). The full ref is for internal use only; write the public marker per Phase 5, never with an `owner/` slug.
 
 ---
 
@@ -306,19 +314,19 @@ For each **surviving, non-human-touched** issue that represents real work and wh
 Update the survivor's **managed status comment** so a public reader sees it's tracked. The HTML marker is **not private**: anyone can read a comment's raw body. So never write an `owner/` slug into it. Write the marker's `alpha:` field per `DISCLOSURE` (read in Phase 0 from `.feedback_triage.disclosure`; anything other than exactly `repo` means `internal`): `repo#NNN` when it is `repo` (repository names may be shown), or the opaque `internal#NNN` when it is `internal` (private names withheld; **the default**); Phase 6 resolves both against `$CANDIDATE_TRACKERS`. The **visible** `alpha_display` token uses the same value (full schema in [`references/markers-and-templates.md`](references/markers-and-templates.md)):
 
 ```
-📌 Tracked internally as internal#NNN — tracked for an upcoming Beta update.
+📌 Tracked internally as internal#NNN — tracked for the v2.0 release.
 ```
 
-…(`example-repo-private#NNN` instead when `DISCLOSURE=repo`) or `tracked for a future release.` when no version is known. The public-facing window string is the marker `release` token passed through the **Public release-window display** normalization in [`references/markers-and-templates.md`](references/markers-and-templates.md) — never the raw `v0.2.0-Beta` token, which reads as an overdue patch (this project ships rolling Beta updates). The managed status comment also carries the **Known Issues** link, so a reader lands on the full list. Write `state: tracked`, `alpha`, `release` (the **stored token**, e.g. `v0.2.0-Beta`, NOT the display string — it is the idempotency comparator), `last_synced=TODAY` into the marker. **Skip entirely if the marker already records the same `alpha` + `release`, compared in the `DISCLOSURE` form** (a legacy `owner/repo#N` or `#N` marker is rewritten to that form whenever it is read, so an old slug never stays public) — no-op on unchanged state.
+…(`example-repo-private#NNN` instead when `DISCLOSURE=repo`) or `tracked for a future release.` when no version is known. The public-facing window string is the marker `release` token passed through the **Public release-window display** normalization in [`references/markers-and-templates.md`](references/markers-and-templates.md) — never the raw token. The managed status comment also carries the **Known Issues** link, so a reader lands on the full list. Write `state: tracked`, `alpha`, `release` (the **stored token**, e.g. `v0.2.0-Beta`, NOT the display string — it is the idempotency comparator), `last_synced=TODAY` into the marker. **Skip entirely if the marker already records the same `alpha` + `release`, compared in the `DISCLOSURE` form** (a legacy `owner/repo#N` or `#N` marker is rewritten to that form whenever it is read, so an old slug never stays public) — no-op on unchanged state.
 
 ---
 
 ## Phase 6 — Reverse sync: shipped fix → close/annotate public (mode-gated)
 
-For every public issue whose marker carries an `alpha:` ref, parse `ALPHA_REPO` and `ALPHA_NUM` strictly across every supported form (`repo#N`, `internal#N`, and legacy `owner/repo#N`, `#N`, bare `N`) before querying GitHub. `internal#N` is resolved by finding the one candidate tracker whose issue `N` carries the public issue's `Refs` back-reference in the **trailing block** of `Refs <url>` lines at the end of its body, as the exact line `Refs <public URL>` or the `feedback-triage:ref` comment (`$5` is that public issue number). The issue counts only if the running identity authored it **or** its repo is `PRIVATE` (not internal or public), the same trust rule as Phase 4; the identity is resolved inside the function. Only the exact not-found message for that issue number counts as absence (the tracker has no readable issue `N`, including a deleted or transferred one); any other failed lookup fails the whole resolution, because an unreachable tracker is not proof of absence, so the caller defers the item to the next run:
+For every public issue whose marker carries an `alpha:` ref, parse `TRACKED_REPO` and `TRACKED_NUM` strictly across every supported form (`repo#N`, `internal#N`, and legacy `owner/repo#N`, `#N`, bare `N`) before querying GitHub. `internal#N` is resolved by finding the one candidate tracker whose issue `N` carries the public issue's `Refs` back-reference in the **trailing block** of `Refs <url>` lines at the end of its body, as the exact line `Refs <public URL>` or the `feedback-triage:ref` comment (`$5` is that public issue number). The issue counts only if the running identity authored it **or** its repo is `PRIVATE` (not internal or public), the same trust rule as Phase 4; the identity is resolved inside the function. Only the exact not-found message for that issue number counts as absence (the tracker has no readable issue `N`, including a deleted or transferred one); any other failed lookup fails the whole resolution, because an unreachable tracker is not proof of absence, so the caller defers the item to the next run:
 
 ```bash
-resolve_alpha_ref() {
+resolve_tracker_ref() {
   local raw="$1" tracker="$2" candidates="$3" pub="$4" pub_num="${5:-}"
   local pub_norm repo_part num matches repo body url vis issue_json me block
   pub_norm=$(printf '%s' "${pub%.git}" | tr '[:upper:]' '[:lower:]')
@@ -330,8 +338,8 @@ resolve_alpha_ref() {
       [[ "$repo_part" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ && "$num" =~ ^[0-9]+$ ]] || return 1
       printf '%s\n' "$candidates" | awk -v want="$(printf '%s' "$repo_part" | tr '[:upper:]' '[:lower:]')" \
         'NF && tolower($0) == want { found = 1 } END { exit !found }' || return 1
-      ALPHA_REPO="$repo_part"
-      ALPHA_NUM="$num"
+      TRACKED_REPO="$repo_part"
+      TRACKED_NUM="$num"
       ;;
     internal\#*)
       num="${raw#internal#}"
@@ -367,14 +375,14 @@ resolve_alpha_ref() {
         fi
       done <<< "$candidates"
       [ "$(printf '%s\n' "$matches" | awk 'NF{c++} END{print c+0}')" = 1 ] || return 1
-      ALPHA_REPO="$matches"
-      ALPHA_NUM="$num"
+      TRACKED_REPO="$matches"
+      TRACKED_NUM="$num"
       ;;
     \#*)
       num="${raw#\#}"
       [[ "$num" =~ ^[0-9]+$ ]] || return 1
-      ALPHA_REPO="${tracker%.git}"
-      ALPHA_NUM="$num"
+      TRACKED_REPO="${tracker%.git}"
+      TRACKED_NUM="$num"
       ;;
     *\#*)
       repo_part="${raw%#*}"
@@ -384,28 +392,28 @@ resolve_alpha_ref() {
         NF { split($0, p, "/"); if (tolower(p[2]) == name) print $0 }
       ')
       case "$(printf '%s\n' "$matches" | awk 'NF{c++} END{print c+0}')" in
-        1) ALPHA_REPO="$matches" ;;
+        1) TRACKED_REPO="$matches" ;;
         0) return 1 ;; # a basename outside $CANDIDATE_TRACKERS is never trusted
         *) return 1 ;; # ambiguous basename across multiple orgs in $CANDIDATE_TRACKERS
       esac
-      ALPHA_NUM="$num"
+      TRACKED_NUM="$num"
       ;;
     [0-9]*)
       # Bare number. Matched after repo#N so a digit-leading repo name (3d-client#89) parses as repo#N.
       [[ "$raw" =~ ^[0-9]+$ ]] || return 1
-      ALPHA_REPO="${tracker%.git}"
-      ALPHA_NUM="$raw"
+      TRACKED_REPO="${tracker%.git}"
+      TRACKED_NUM="$raw"
       ;;
     *)
       return 1
       ;;
   esac
-  [[ "$ALPHA_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || return 1
-  [ "$(printf '%s' "$ALPHA_REPO" | tr '[:upper:]' '[:lower:]')" != "$pub_norm" ]
+  [[ "$TRACKED_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || return 1
+  [ "$(printf '%s' "$TRACKED_REPO" | tr '[:upper:]' '[:lower:]')" != "$pub_norm" ]
 }
 ```
 
-Call it as `resolve_alpha_ref "$ALPHA_RAW" "$TRACKER" "$CANDIDATE_TRACKERS" "$PUBLIC_CLEAN" "$N"`. If `resolve_alpha_ref` fails (malformed marker, a ref outside `$CANDIDATE_TRACKERS`, ambiguous `repo#N` basename across orgs, no resolvable running identity, a failed visibility or issue lookup, or an `internal#N` that matches zero or several candidate trackers), emit a `digest:` error, **defer** the item to the next run, and skip closing the public issue.
+Call it as `resolve_tracker_ref "$TRACKED_RAW" "$TRACKER" "$CANDIDATE_TRACKERS" "$PUBLIC_CLEAN" "$N"`. If `resolve_tracker_ref` fails (malformed marker, a ref outside `$CANDIDATE_TRACKERS`, ambiguous `repo#N` basename across orgs, no resolvable running identity, a failed visibility or issue lookup, or an `internal#N` that matches zero or several candidate trackers), emit a `digest:` error, **defer** the item to the next run, and skip closing the public issue.
 
 **Legacy bindings (migration).** A tracker issue bound before the trailing-block rule may hold its `Refs` line mid-body, for example above `/issue-creation`'s `## Notes` footer. It fails the strict resolution and Phase 4 never revisits an item whose marker already has an `alpha` ref, so it would be deferred on every run. When an `internal#N` resolves to zero trackers, run this check. It is a diagnostic and never binds anything, because a reporter-controlled line would pass it too:
 
@@ -427,17 +435,17 @@ ref_repair_candidates() {
 
 Exactly one hit means the body holds the back-reference outside the trailing block. Emit `digest: repair-needed <repo>#<N> (back-reference not in the trailing block)` and keep deferring. Never edit the body unattended. In an interactive run, show the maintainer the tracker issue and its `Refs` line, and on their explicit yes move that line (and any other `Refs` lines) to the end of the body. The next run then resolves it strictly. Zero or several hits stay a plain deferral.
 
-When reading the tracker's state, if `ALPHA_REPO#ALPHA_NUM` is a parent / `type: epic` issue, inspect its children via `gh api "repos/$ALPHA_REPO/issues/$ALPHA_NUM/sub_issues"` — a parent epic ships **only** when both the parent AND **every** child sub-issue are closed with `state_reason == "completed"` (or explicitly split out); open or `not_planned` children keep the public issue `in-progress` and emit a `digest:` warning. Post **only on a transition** (full state machine in [`references/idempotency.md`](references/idempotency.md)):
+When reading the tracker's state, if `TRACKED_REPO#TRACKED_NUM` is a parent / `type: epic` issue, inspect its children via `gh api "repos/$TRACKED_REPO/issues/$TRACKED_NUM/sub_issues"` — a parent epic ships **only** when both the parent AND **every** child sub-issue are closed with `state_reason == "completed"` (or explicitly split out); open or `not_planned` children keep the public issue `in-progress` and emit a `digest:` warning. Post **only on a transition** (full state machine in [`references/idempotency.md`](references/idempotency.md)):
 
 | Tracker state | Public action | Marker → |
 |---|---|---|
-| Closed + completed (merged fix PR / a shipped release build containing the fix) | Comment `✅ Fixed in <version> (shipped <date>) — thanks for reporting!` and **close** the public issue. | `state: fixed`, `fixed_in: <version>` |
+| Closed + completed, and a shipped release build contains the fix (a merged-but-unreleased fix stays in row 2) | Comment `✅ Fixed in <version> (shipped <date>) — thanks for reporting!` and **close** the public issue. If it already has the fixed sentinel and a `reopened` event dated after it, a person reopened it: digest it, do not close it again. | `state: fixed`, `fixed_in: <version>` |
 | In progress / open fix PR | Update note: `🔧 Fix in progress, targeting <version>.` | `state: in-progress` |
 | Still open, untouched | No public post (avoid noise). | unchanged |
 | Closed as **not planned** / wontfix | Comment `We've decided not to pursue this for now — rationale: <tracker reason>.` and close. | `state: declined` |
 
 Version derivation is case-aware (the milestone — a complete-by deadline — is never the target in either case):
-- **Shipped fix** (`fixed_in`, row 1): prefer a concrete desktop release tag (`desktop-vX.Y.Z`) that includes the fix; else `a recent release`.
+- **Shipped fix** (`fixed_in`, row 1): the concrete release tag (`vX.Y.Z`, or the prefix in `.feedback_triage.release_tag_prefix`) that includes the fix. No such tag ⇒ not shipped ⇒ row 2.
 - **In-progress target** (`targeting <version>`, row 2): the fix hasn't shipped, so derive the target from the tracker issue's `release:` **shipping stream** via the release-window normalization in [`references/markers-and-templates.md`](references/markers-and-templates.md) (e.g. `release: beta` → "an upcoming Beta update") — NOT a desktop tag (none exists yet) and NOT `a recent release` (past-looking).
 
 Respect the combined closure cap.

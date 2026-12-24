@@ -45,14 +45,25 @@ elif kind == 'gpg':
 elif kind == 'sudo':
     if args[:1] == ['tee']:
         with open(os.environ['ENGINE_TRACE'], 'a') as f: f.write(json.dumps(['source', sys.stdin.read()])+'\n')
+    if mode in ('restart-fail', 'inactive', 'query-fail') and args[:2] == ['timeout', '--kill-after=2s']:
+        if 'journalctl' in args: print('fixture daemon journal', file=sys.stderr)
+        sys.exit(44)
     if mode == 'trust-fail' and args[:3] == ['install', '-m', '0644']: sys.exit(42)
     if mode == 'apt-fail' and any(x.startswith('docker-ce=') for x in args): sys.exit(42)
-    if mode == 'restart-fail' and args[:2] == ['systemctl', 'restart']: sys.exit(42)
-    if mode == 'inactive' and args[:2] == ['systemctl', 'is-active']: sys.exit(42)
+    if mode in ('restart-fail', 'healthy-refuses-restart') and args[:2] == ['systemctl', 'restart']: sys.exit(42)
+    if args[:2] == ['systemctl', 'is-active']:
+        active_checks = sum(1 for line in pathlib.Path(os.environ['ENGINE_TRACE']).read_text().splitlines()
+                            if json.loads(line) == [kind, args])
+        if mode == 'inactive' or (mode in ('inactive-before-restart', 'restart-fail') and active_checks == 1): sys.exit(42)
 elif kind == 'docker':
     if args == ['context', 'show']: print('remote' if mode == 'remote-context' else 'default')
     elif args[:1] == ['version']:
-        print('28.0.4' if mode == 'old-server' else '29.9.2')
+        version_queries = sum(1 for line in pathlib.Path(os.environ['ENGINE_TRACE']).read_text().splitlines()
+                              if json.loads(line) == [kind, args])
+        if mode == 'old-server': print('28.0.4')
+        elif mode == 'newer-server': print('30.0.0')
+        elif mode == 'stale-before-restart' and version_queries == 1: print('28.0.4')
+        else: print('29.9.2')
         if mode == 'query-fail': sys.exit(42)
     elif args[:1] == ['run']:
         if mode == 'service-run-fail': sys.exit(42)
@@ -92,7 +103,7 @@ class RunnerEngine(unittest.TestCase):
         result, calls = self.execute("good")
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         install = next(args for kind, args in calls if kind == "sudo" and any(x.startswith("docker-ce=") for x in args))
-        self.assertEqual(install, ["apt-get", "install", "-y", "-q", "--no-install-recommends", "--no-remove", *PACKAGES])
+        self.assertEqual(install, ["apt-get", "install", "-y", "-q", "--no-install-recommends", "--no-remove", "--allow-downgrades", *PACKAGES])
         source = next(args for kind, args in calls if kind == "source")
         self.assertIn("Signed-By: /etc/apt/keyrings/docker.asc " + KEY, source)
         download = next(args for kind, args in calls if kind == "curl")
@@ -101,10 +112,31 @@ class RunnerEngine(unittest.TestCase):
         trusted = next(args for kind, args in calls if kind == "sudo" and args[:3] == ["install", "-m", "0644"])
         self.assertEqual(verified[-1], downloaded)
         self.assertEqual(trusted, ["install", "-m", "0644", downloaded, "/etc/apt/keyrings/docker.asc"])
-        restart = next(i for i, c in enumerate(calls) if c == ["sudo", ["systemctl", "restart", "docker"]])
-        version = next(i for i, c in enumerate(calls) if c[0] == "docker" and c[1][:1] == ["version"])
-        self.assertLess(restart, version)
+        install_index = next(i for i, call in enumerate(calls)
+                             if call[0] == "sudo" and any(arg.startswith("docker-ce=") for arg in call[1]))
+        version_index = next(i for i, call in enumerate(calls)
+                             if call[0] == "docker" and call[1][:1] == ["version"])
+        self.assertLess(install_index, version_index, "locked packages must install before daemon admission")
         self.assertIn(b"Docker Engine server 29.9.2 satisfies >=29.8.2", result.stdout)
+
+    def test_healthy_locked_daemon_is_admitted_without_restart(self):
+        result, calls = self.execute("healthy-refuses-restart")
+        self.assertEqual(
+            result.returncode,
+            0,
+            "an active daemon at the locked version must be admitted without a restart",
+        )
+        self.assertNotIn(["sudo", ["systemctl", "restart", "docker"]], calls)
+        self.assertIn(b"Docker Engine server 29.9.2 satisfies >=29.8.2", result.stdout)
+
+    def test_unavailable_or_stale_daemon_restarts_once_before_admission(self):
+        for mode in ("inactive-before-restart", "stale-before-restart"):
+            with self.subTest(mode=mode):
+                result, calls = self.execute(mode)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                restarts = [call for call in calls if call == ["sudo", ["systemctl", "restart", "docker"]]]
+                self.assertEqual(restarts, [["sudo", ["systemctl", "restart", "docker"]]])
+                self.assertIn(b"Docker Engine server 29.9.2 satisfies >=29.8.2", result.stdout)
 
     def test_bad_key_or_failed_download_never_reaches_root_trust(self):
         for mode in ("wrong-key", "extra-key", "duplicate-key", "empty-key", "gpg-fail", "download-fail"):
@@ -118,12 +150,35 @@ class RunnerEngine(unittest.TestCase):
                     self.assertFalse(Path(downloads[0][downloads[0].index("-o") + 1]).parent.exists())
 
     def test_install_startup_and_guard_failures_are_fatal(self):
-        for mode in ("trust-fail", "apt-fail", "restart-fail", "inactive", "old-server", "query-fail"):
+        for mode in ("trust-fail", "apt-fail", "restart-fail", "inactive", "old-server", "newer-server", "query-fail"):
             with self.subTest(mode=mode):
                 result, calls = self.execute(mode)
                 self.assertNotEqual(result.returncode, 0)
                 if mode in ("trust-fail", "apt-fail", "restart-fail", "inactive"):
                     self.assertFalse(any(k == "docker" and a[:1] == ["version"] for k, a in calls))
+
+    def test_daemon_startup_failures_emit_bounded_diagnostics_without_masking_failure(self):
+        diagnostics = [
+            "timeout", "--kill-after=2s", "5s", "systemctl", "show",
+            "--property=Id,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus",
+            "docker.service", "docker.socket", "containerd.service",
+        ]
+        journal = [
+            "timeout", "--kill-after=2s", "5s", "journalctl", "--boot", "--lines=80",
+            "--no-pager", "--unit=docker.service", "--unit=docker.socket", "--unit=containerd.service",
+        ]
+        expected_statuses = {"restart-fail": 42, "inactive": 42, "query-fail": 1}
+        for mode, expected_status in expected_statuses.items():
+            with self.subTest(mode=mode):
+                result, calls = self.execute(mode)
+                self.assertEqual(result.returncode, expected_status)
+                diagnostic_calls = [args for kind, args in calls if kind == "sudo" and args[:1] == ["timeout"]]
+                self.assertEqual(diagnostic_calls, [diagnostics, journal])
+                self.assertIn(b"fixture daemon journal", result.stderr)
+
+        result, calls = self.execute("apt-fail")
+        self.assertEqual(result.returncode, 42)
+        self.assertFalse(any(kind == "sudo" and args[:1] == ["timeout"] for kind, args in calls))
 
     def test_wrong_runner_or_remote_daemon_refuses_without_package_mutation(self):
         for mode, env in (("wrong-os", {}), ("wrong-arch", {}), ("remote-context", {}),
@@ -145,7 +200,9 @@ class RunnerEngine(unittest.TestCase):
                 ("postgres", "redis", "nats"), ("postgres:16-alpine", "redis:8-alpine", "nats:2-alpine"),
                 (5432, 6379, 4222), ("pg_isready -U concord -d concord_test", "redis-cli ping", "nc -z 127.0.0.1 4222 || exit 1")):
             self.assertEqual(args[args.index("--name") + 1], "concord-ci-" + name)
-            self.assertEqual(args[-1], image)
+            # Postgres takes server flags after the image (start-control-plane-services.sh).
+            self.assertEqual(args[args.index(image) + 1:],
+                             ["-c", "max_connections=250", "-c", "fsync=off"] if name == "postgres" else [])
             self.assertIn("127.0.0.1:" + str(port) + ":" + str(port), args)
             self.assertEqual(args[args.index("--health-cmd") + 1], health)
         self.assertIn("POSTGRES_DB=concord_test", starts[0])
@@ -274,6 +331,43 @@ class JobOrdering(unittest.TestCase):
         self.assertEqual(install["if"], suite["if"])
         self.assertNotIn("continue-on-error", install)
         self.assertEqual(job["permissions"], {"contents": "read"})
+
+
+class UnusedAptSources(unittest.TestCase):
+    """The runner image's packages.microsoft.com source must go before apt-get update."""
+
+    def test_removes_only_microsoft_sources_and_installers_call_it_before_update(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            p = Path(temporary)
+            bin_dir, sources = p / "bin", p / "sources.list.d"
+            bin_dir.mkdir()
+            sources.mkdir()
+            sudo = bin_dir / "sudo"
+            sudo.write_text('#!/bin/sh\nexec "$@"\n')
+            sudo.chmod(0o755)
+            (sources / "microsoft-prod.list").write_text(
+                "deb [arch=amd64] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n")
+            (sources / "docker.sources").write_text("URIs: https://download.docker.com/linux/ubuntu\n")
+            (sources / "notes.txt").write_text("unrelated\n")
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            helper = ROOT / "scripts/ci/drop-unused-apt-sources.sh"
+            result = subprocess.run(["bash", str(helper), str(sources)], env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(sorted(x.name for x in sources.iterdir()), ["docker.sources", "notes.txt"])
+            again = subprocess.run(["bash", str(helper), str(sources)], env=env, capture_output=True)
+            self.assertEqual(again.returncode, 0, again.stderr.decode())
+            self.assertEqual(again.stdout, b"")
+            self.assertEqual(sorted(x.name for x in sources.iterdir()), ["docker.sources", "notes.txt"])
+            empty = p / "empty"
+            empty.mkdir()
+            none = subprocess.run(["bash", str(helper), str(empty)], env=env, capture_output=True)
+            self.assertEqual((none.returncode, none.stdout), (0, b""), none.stderr.decode())
+        call = 'bash "$root/scripts/ci/drop-unused-apt-sources.sh"'
+        for script in ("install-docker-engine.sh", "install-buildkit-engine.sh"):
+            text = (ROOT / "scripts/ci" / script).read_text()
+            with self.subTest(script=script):
+                self.assertIn(call, text)
+                self.assertLess(text.index(call), text.index("sudo apt-get update"))
 
 
 if __name__ == "__main__":

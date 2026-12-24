@@ -29,7 +29,7 @@ func migration000179DownSQL(t *testing.T) string {
 }
 
 func TestMigration000179_UpDownUpRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
@@ -99,7 +99,7 @@ func TestMigration000179_UpDownUpRoundTrip(t *testing.T) {
 }
 
 func TestMigration000179_DownRefusesUnderLock(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	down := migration000179DownSQL(t)
 
@@ -178,7 +178,7 @@ func TestMigration000179_DownRefusesUnderLock(t *testing.T) {
 }
 
 func TestMigration000179_LiveRowIndexes(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	t.Run("a live code row and live Stripe rows coexist for one user", func(t *testing.T) {

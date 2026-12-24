@@ -1,6 +1,7 @@
 package dm_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -29,7 +30,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
-	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	gorillaWS "github.com/gorilla/websocket"
@@ -86,10 +87,7 @@ func subscribeDMVoiceEnforcement(t *testing.T, subject string) chan map[string]i
 	if natsURL == "" {
 		natsURL = "nats://localhost:4222"
 	}
-	observer, err := natsclient.Connect(natsURL)
-	if err != nil {
-		t.Skipf("NATS unavailable (%v); skipping live DM enforcement test", err)
-	}
+	observer := natstest.Connect(t, natsURL)
 	t.Cleanup(func() { _ = observer.Close() })
 	messages := make(chan map[string]interface{}, 8)
 	subscription, err := observer.Subscribe(subject, func(data []byte) {
@@ -130,7 +128,7 @@ func insertDMMessage(t *testing.T, ts *testhelpers.TestServer, convID, userID, c
 	t.Helper()
 	msgID := uuid.New().String()
 	_, err := ts.DB.Exec(
-		`INSERT INTO dm_messages (id, conversation_id, user_id, content, type, key_version) VALUES ($1, $2, $3, $4, 'text', 1)`,
+		`INSERT INTO dm_messages (id, conversation_id, user_id, content, type, key_version) VALUES ($1, $2, $3, $4, 'user', 1)`,
 		msgID, convID, userID, content,
 	)
 	require.NoError(t, err, "failed to insert DM message")
@@ -503,6 +501,11 @@ func TestDMTopologyBlockRejectsNewConversationAndGroup(t *testing.T) {
 
 	tx, err := ts.DB.Begin()
 	require.NoError(t, err)
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			t.Errorf("rollback block setup: %v", rbErr)
+		}
+	}()
 	require.NoError(t, dmblock.RecordBlockTx(context.Background(), tx, caller.ID, target.ID, uuid.NewString()))
 	require.NoError(t, tx.Commit())
 
@@ -539,13 +542,13 @@ func TestDMTopologyBlockRejectsNewConversationAndGroup(t *testing.T) {
 	ts.SeedDMKey(t, conversationID, caller.ID, 1)
 	ts.SeedDMKey(t, conversationID, target.ID, 1)
 	rotate := ts.DoRequest("POST", pathDMConversationsPrefix+conversationID+pathRotateKey,
-		map[string]interface{}{
+		ts.WithWrappedKeyVersions(t, map[string]interface{}{
 			"wrapped_keys": map[string]string{
 				caller.ID: "wrapped-topoblockcaller-v2",
 				target.ID: "wrapped-topoblocktarget-v2",
 			},
 			"key_version": 2,
-		}, testhelpers.AuthHeaders(caller.AccessToken))
+		}), testhelpers.AuthHeaders(caller.AccessToken))
 	require.Equal(t, http.StatusNotFound, rotate.Code, rotate.Body.String())
 	body = nil
 	testhelpers.ParseJSON(t, rotate, &body)
@@ -836,7 +839,7 @@ func TestOpenConversation_FriendshipsQueryError_FailsClosed(t *testing.T) {
 
 	// Rename the friendships table so the EXISTS query returns
 	// "relation \"friendships\" does not exist" — a non-nil error from Scan.
-	_, err := ts.DB.Exec("ALTER TABLE friendships RENAME TO friendships_dberrtest")
+	_, err := ownerPool(t).Exec("ALTER TABLE friendships RENAME TO friendships_dberrtest")
 	require.NoError(t, err, "failed to rename friendships table for fault injection")
 	t.Cleanup(func() {
 		// Surface rename-back failures explicitly — silently swallowing them
@@ -844,7 +847,7 @@ func TestOpenConversation_FriendshipsQueryError_FailsClosed(t *testing.T) {
 		// every subsequent test would fail with confusing "relation does not
 		// exist" errors that don't point at this cleanup. t.Errorf (not
 		// t.Fatalf) marks the test failed but allows other cleanups to run.
-		if _, err := ts.DB.Exec("ALTER TABLE friendships_dberrtest RENAME TO friendships"); err != nil {
+		if _, err := ownerPool(t).Exec("ALTER TABLE friendships_dberrtest RENAME TO friendships"); err != nil {
 			t.Errorf("cleanup: failed to rename friendships back to original: %v", err)
 		}
 	})
@@ -875,12 +878,12 @@ func TestOpenConversation_ServerMembersQueryError_FailsClosed(t *testing.T) {
 	// the shared-server fallback path inside isDMAllowedByRelationship.
 	setDMPrivacy(t, ts, target.ID, 2, false)
 
-	_, err := ts.DB.Exec("ALTER TABLE server_members RENAME TO server_members_dberrtest")
+	_, err := ownerPool(t).Exec("ALTER TABLE server_members RENAME TO server_members_dberrtest")
 	require.NoError(t, err, "failed to rename server_members table for fault injection")
 	t.Cleanup(func() {
 		// See TestOpenConversation_FriendshipsQueryError_FailsClosed cleanup
 		// comment: surface rename-back failures rather than silently swallow.
-		if _, err := ts.DB.Exec("ALTER TABLE server_members_dberrtest RENAME TO server_members"); err != nil {
+		if _, err := ownerPool(t).Exec("ALTER TABLE server_members_dberrtest RENAME TO server_members"); err != nil {
 			t.Errorf("cleanup: failed to rename server_members back to original: %v", err)
 		}
 	})
@@ -1489,10 +1492,11 @@ func TestGetMessages_MessageFields(t *testing.T) {
 	convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
 
 	msgID := uuid.New().String()
+	fingerprint := bytes.Repeat([]byte{0x5a}, 32)
 	_, err := ts.DB.Exec(`
-		INSERT INTO dm_messages (id, conversation_id, user_id, content, type, key_version)
-		VALUES ($1, $2, $3, 'test content', 'text', 2)
-	`, msgID, convID, user1.ID)
+		INSERT INTO dm_messages (id, conversation_id, user_id, content, type, key_version, e2ee_format, request_fingerprint)
+		VALUES ($1, $2, $3, 'test content', 'user', 2, 'message-v1', $4)
+	`, msgID, convID, user1.ID, fingerprint)
 	require.NoError(t, err)
 
 	w := ts.DoRequest("GET", pathDMConversationsPrefix+convID+pathMessages, nil, testhelpers.AuthHeaders(user1.AccessToken))
@@ -1509,7 +1513,9 @@ func TestGetMessages_MessageFields(t *testing.T) {
 	assert.Equal(t, user1.ID, msg["user_id"])
 	assert.Equal(t, "test content", msg["content"])
 	assert.Equal(t, float64(2), msg["key_version"])
-	assert.Equal(t, "text", msg["type"])
+	assert.Equal(t, "user", msg["type"])
+	assert.Equal(t, "message-v1", msg["e2ee_format"])
+	assert.NotContains(t, msg, "request_fingerprint")
 	assert.NotEmpty(t, msg["created_at"])
 	assert.NotEmpty(t, msg["username"])
 }
@@ -1771,6 +1777,11 @@ func TestGetKeys_BlockedTopologyFailsClosed(t *testing.T) {
 
 	tx, err := ts.DB.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			t.Errorf("rollback block setup: %v", rbErr)
+		}
+	}()
 	require.NoError(t, dmblock.RecordBlockTx(context.Background(), tx, caller.ID, target.ID, uuid.NewString()))
 	require.NoError(t, tx.Commit())
 
@@ -1796,9 +1807,9 @@ func TestDistributeKeys_LegacyRouteRemoved(t *testing.T) {
 	ts.CreateFriendship(t, user1.ID, user2.ID, statusAccepted)
 	convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
 
-	w := ts.DoRequest("POST", pathDMConversationsPrefix+convID+"/keys", map[string]interface{}{
+	w := ts.DoRequest("POST", pathDMConversationsPrefix+convID+"/keys", ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		"wrapped_keys": map[string]string{user2.ID: testhelpers.ValidCiphertext()},
-	}, testhelpers.AuthHeaders(user1.AccessToken))
+	}), testhelpers.AuthHeaders(user1.AccessToken))
 
 	// Not an exact 404: this path still has a registered GET, so the POST
 	// returns 404 only because gin's HandleMethodNotAllowed is off. Flipping
@@ -2037,6 +2048,36 @@ func TestUpdateMessage_Success(t *testing.T) {
 	assert.NotNil(t, msg["edited_at"], "edited_at should be set")
 }
 
+// Pins: server-authored DM rows (system, call_event) are never user-editable,
+// even when they record the participant as user_id.
+func TestUpdateMessage_RefusesSystemRows(t *testing.T) {
+	for _, rowType := range []string{"system", "call_event"} {
+		t.Run(rowType, func(t *testing.T) {
+			ts := setupTS(t)
+			user1 := ts.CreateTestUser(t, "updmsgsys1"+rowType[:3])
+			user2 := ts.CreateTestUser(t, "updmsgsys2"+rowType[:3])
+			ts.CreateFriendship(t, user1.ID, user2.ID, statusAccepted)
+			convID := ts.CreateDMConversation(t, user1.ID, user2.ID)
+			msgID := uuid.New().String()
+			_, err := ts.DB.Exec(`INSERT INTO dm_messages (id, conversation_id, user_id, content, type, key_version) VALUES ($1, $2, $3, 'server row', $4, 1)`,
+				msgID, convID, user1.ID, rowType)
+			require.NoError(t, err)
+
+			w := ts.DoRequest("PATCH", pathDMConversationsPrefix+convID+pathMsgSlash+msgID, map[string]interface{}{
+				"content":     testhelpers.ValidCiphertext(),
+				"key_version": 1,
+			}, testhelpers.AuthHeaders(user1.AccessToken))
+			assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+
+			var content string
+			var editedAt *string
+			require.NoError(t, ts.DB.QueryRow(`SELECT content, edited_at::text FROM dm_messages WHERE id = $1`, msgID).Scan(&content, &editedAt))
+			assert.Equal(t, "server row", content)
+			assert.Nil(t, editedAt)
+		})
+	}
+}
+
 func TestUpdateMessage_StoresKeyVersion(t *testing.T) {
 	ts := setupTS(t)
 	user1 := ts.CreateTestUser(t, "updatemsgkeyversion1")
@@ -2047,7 +2088,7 @@ func TestUpdateMessage_StoresKeyVersion(t *testing.T) {
 	msgID := uuid.New().String()
 	_, err := ts.DB.Exec(`
 		INSERT INTO dm_messages (id, conversation_id, user_id, content, type, key_version)
-		VALUES ($1, $2, $3, $4, 'text', 1)
+		VALUES ($1, $2, $3, $4, 'user', 1)
 	`, msgID, convID, user1.ID, originalCiphertext)
 	require.NoError(t, err)
 	editedCiphertext := testhelpers.ValidCiphertext()
@@ -2470,7 +2511,7 @@ func TestDeleteMessage_RetirementFailureRollsBack(t *testing.T) {
 			break
 		}
 	}
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_dm_delete_media_retirement() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced media retirement failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -2479,7 +2520,7 @@ func TestDeleteMessage_RetirementFailureRollsBack(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_dm_delete_media_retirement()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := ownerPool(t).Exec(`
 			DROP TRIGGER IF EXISTS test_reject_dm_delete_media_retirement ON media_files;
 			DROP FUNCTION IF EXISTS test_reject_dm_delete_media_retirement()`)
 		require.NoError(t, cleanupErr)
@@ -2496,7 +2537,7 @@ func TestDeleteMessage_RetirementFailureRollsBack(t *testing.T) {
 	require.NoError(t, ts.DB.QueryRow(`SELECT deleted_at FROM media_files WHERE id = $1`, fileID).Scan(&deletedAt))
 	assert.False(t, deletedAt.Valid, "retirement failure must not retire media")
 
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		DROP TRIGGER IF EXISTS test_reject_dm_delete_media_retirement ON media_files;
 		DROP FUNCTION IF EXISTS test_reject_dm_delete_media_retirement()`)
 	require.NoError(t, err)
@@ -2657,6 +2698,8 @@ func TestGetMessagesWithAttachments(t *testing.T) {
 
 	msgID := insertDMMessage(t, ts, convID, user1.ID, "see attached")
 	fileID := insertDMMediaFile(t, ts, user1.ID, convID, "photo", mimeImagePNG, 12345)
+	_, err := ts.DB.Exec(`UPDATE media_files SET e2ee_format = 'attachment-v4' WHERE id = $1`, fileID)
+	require.NoError(t, err)
 	insertDMMessageAttachment(t, ts, msgID, fileID, 0)
 
 	w := ts.DoRequest("GET", pathDMConversationsPrefix+convID+pathMessages, nil, testhelpers.AuthHeaders(user1.AccessToken))
@@ -2666,10 +2709,15 @@ func TestGetMessagesWithAttachments(t *testing.T) {
 		Messages []struct {
 			ID          string `json:"id"`
 			Attachments []struct {
-				ID       string `json:"id"`
-				FileType string `json:"file_type"`
-				MimeType string `json:"mime_type"`
-				FileSize int64  `json:"file_size"`
+				ID             string  `json:"id"`
+				FileType       string  `json:"file_type"`
+				MimeType       string  `json:"mime_type"`
+				FileSize       int64   `json:"file_size"`
+				UploaderID     string  `json:"uploader_id"`
+				KeyVersion     int     `json:"key_version"`
+				ChannelID      *string `json:"channel_id"`
+				ConversationID *string `json:"conversation_id"`
+				E2EEFormat     *string `json:"e2ee_format"`
 			} `json:"attachments"`
 		} `json:"messages"`
 	}
@@ -2684,6 +2732,13 @@ func TestGetMessagesWithAttachments(t *testing.T) {
 			assert.Equal(t, "photo", msg.Attachments[0].FileType)
 			assert.Equal(t, mimeImagePNG, msg.Attachments[0].MimeType)
 			assert.Equal(t, int64(12345), msg.Attachments[0].FileSize)
+			assert.Equal(t, user1.ID, msg.Attachments[0].UploaderID)
+			assert.Equal(t, 1, msg.Attachments[0].KeyVersion)
+			assert.Nil(t, msg.Attachments[0].ChannelID)
+			require.NotNil(t, msg.Attachments[0].ConversationID)
+			assert.Equal(t, convID, *msg.Attachments[0].ConversationID)
+			require.NotNil(t, msg.Attachments[0].E2EEFormat)
+			assert.Equal(t, "attachment-v4", *msg.Attachments[0].E2EEFormat)
 			break
 		}
 	}

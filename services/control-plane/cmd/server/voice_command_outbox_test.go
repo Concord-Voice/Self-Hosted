@@ -376,18 +376,18 @@ func TestVoiceCommandOutboxWorkerCloseFailureUsesFixedClass(t *testing.T) {
 func mainOutboxDatabase(t *testing.T) *sql.DB {
 	t.Helper()
 	db, _ := mainVoiceReceiptDatabase(t)
-	_, err := db.Exec(`TRUNCATE voice_command_admission, voice_command_retirement,
+	_, err := ownerPool(t).Exec(`TRUNCATE voice_command_admission, voice_command_retirement,
 		voice_command_outbox, voice_command_sequence`)
 	require.NoError(t, err)
-	_, err = db.Exec(`INSERT INTO voice_command_sequence (id) VALUES (TRUE)`)
+	_, err = ownerPool(t).Exec(`INSERT INTO voice_command_sequence (id) VALUES (TRUE)`)
 	require.NoError(t, err)
 	// This cleanup runs before the existing receipt fixture's ON DELETE RESTRICT
 	// cleanup. Worker wait closures are registered later and run before both.
 	t.Cleanup(func() {
-		_, cleanupErr := db.Exec(`TRUNCATE voice_command_admission, voice_command_retirement,
+		_, cleanupErr := ownerPool(t).Exec(`TRUNCATE voice_command_admission, voice_command_retirement,
 			voice_command_outbox, voice_command_sequence`)
 		assert.NoError(t, cleanupErr)
-		_, cleanupErr = db.Exec(`INSERT INTO voice_command_sequence (id) VALUES (TRUE)`)
+		_, cleanupErr = ownerPool(t).Exec(`INSERT INTO voice_command_sequence (id) VALUES (TRUE)`)
 		assert.NoError(t, cleanupErr)
 	})
 	return db

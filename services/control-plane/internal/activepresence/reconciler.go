@@ -91,6 +91,7 @@ type Reconciler struct {
 	serverVoiceCleanup    func(context.Context, int) (int, error)
 	voiceAdmissionCleanup func(context.Context, int) (int, error)
 	dmBlockCleanup        func(context.Context, int) (int, error)
+	softPresenceCleanup   func(context.Context, int) (int, error)
 }
 
 // NewReconciler wires the pass. log may be nil.
@@ -137,6 +138,14 @@ func (r *Reconciler) SetDMBlockCleanup(cleanup func(context.Context, int) (int, 
 	}
 }
 
+// SetSoftPresenceCleanup attaches bounded expired soft-presence voice cleanup
+// (server VC + DM call) to this reconciler's 5-second pass and startup pass.
+func (r *Reconciler) SetSoftPresenceCleanup(cleanup func(context.Context, int) (int, error)) {
+	if r != nil {
+		r.softPresenceCleanup = cleanup
+	}
+}
+
 // HasServerVoiceCleanup reports whether the optional cleanup is wired.
 func (r *Reconciler) HasServerVoiceCleanup() bool {
 	return r != nil && r.serverVoiceCleanup != nil
@@ -150,6 +159,11 @@ func (r *Reconciler) HasVoicePendingAdmissionCleanup() bool {
 // HasDMBlockCleanup reports whether durable DM-block reconciliation is wired.
 func (r *Reconciler) HasDMBlockCleanup() bool {
 	return r != nil && r.dmBlockCleanup != nil
+}
+
+// HasSoftPresenceCleanup reports whether expired soft-presence cleanup is wired.
+func (r *Reconciler) HasSoftPresenceCleanup() bool {
+	return r != nil && r.softPresenceCleanup != nil
 }
 
 // PassStats is the aggregate one pass reports. Counts only -- no subject, no
@@ -233,11 +247,26 @@ func (r *Reconciler) ReconcilePass(ctx context.Context, limit int) (PassStats, e
 	return pass.stats, nil
 }
 
+type prePlanCleanupKind uint8
+
+const (
+	prePlanCleanupDMBlock prePlanCleanupKind = iota
+	prePlanCleanupServerVoice
+	prePlanCleanupVoiceAdmission
+	prePlanCleanupSoftPresence
+)
+
 type prePlanCleanupResult struct {
+	kind    prePlanCleanupKind
+	removed int
+	err     error
+}
+
+type prePlanCleanupPending struct {
 	serverVoice    bool
 	voiceAdmission bool
-	removed        int
-	err            error
+	dmBlock        bool
+	softPresence   bool
 }
 
 // runPrePlanCleanup keeps all bounded cleanup rails under the existing pass budget.
@@ -245,44 +274,41 @@ func (r *Reconciler) runPrePlanCleanup(ctx context.Context, limit int) int {
 	serverVoiceCleanup := r.serverVoiceCleanup
 	voiceAdmissionCleanup := r.voiceAdmissionCleanup
 	dmBlockCleanup := r.dmBlockCleanup
-	if serverVoiceCleanup == nil && voiceAdmissionCleanup == nil && dmBlockCleanup == nil {
+	softPresenceCleanup := r.softPresenceCleanup
+	if serverVoiceCleanup == nil && voiceAdmissionCleanup == nil && dmBlockCleanup == nil && softPresenceCleanup == nil {
 		return 0
 	}
 	cleanupCtx, cancelCleanup := context.WithTimeout(ctx, claimTimeout)
 	defer cancelCleanup()
-	results := make(chan prePlanCleanupResult, 3)
+	results := make(chan prePlanCleanupResult, 4)
 	cleanupCount := 0
-	serverVoicePending := serverVoiceCleanup != nil
-	voiceAdmissionPending := voiceAdmissionCleanup != nil
-	dmBlockPending := dmBlockCleanup != nil
-	if serverVoiceCleanup != nil {
+	pending := prePlanCleanupPending{
+		serverVoice:    serverVoiceCleanup != nil,
+		voiceAdmission: voiceAdmissionCleanup != nil,
+		dmBlock:        dmBlockCleanup != nil,
+		softPresence:   softPresenceCleanup != nil,
+	}
+	launch := func(kind prePlanCleanupKind, fn func(context.Context, int) (int, error)) {
+		if fn == nil {
+			return
+		}
 		cleanupCount++
 		go func() {
-			removed, err := serverVoiceCleanup(cleanupCtx, limit)
-			results <- prePlanCleanupResult{serverVoice: true, removed: removed, err: err}
+			removed, err := fn(cleanupCtx, limit)
+			results <- prePlanCleanupResult{kind: kind, removed: removed, err: err}
 		}()
 	}
-	if voiceAdmissionCleanup != nil {
-		cleanupCount++
-		go func() {
-			removed, err := voiceAdmissionCleanup(cleanupCtx, limit)
-			results <- prePlanCleanupResult{voiceAdmission: true, removed: removed, err: err}
-		}()
-	}
-	if dmBlockCleanup != nil {
-		cleanupCount++
-		go func() {
-			removed, err := dmBlockCleanup(cleanupCtx, limit)
-			results <- prePlanCleanupResult{removed: removed, err: err}
-		}()
-	}
+	launch(prePlanCleanupServerVoice, serverVoiceCleanup)
+	launch(prePlanCleanupVoiceAdmission, voiceAdmissionCleanup)
+	launch(prePlanCleanupDMBlock, dmBlockCleanup)
+	launch(prePlanCleanupSoftPresence, softPresenceCleanup)
 	serverVoiceRemoved := 0
 	for range cleanupCount {
-		result, ok := r.waitForPrePlanCleanupResult(cleanupCtx, results, serverVoicePending, voiceAdmissionPending, dmBlockPending)
+		result, ok := r.waitForPrePlanCleanupResult(cleanupCtx, results, pending)
 		if !ok {
 			return serverVoiceRemoved
 		}
-		r.recordPrePlanCleanupResult(result, &serverVoiceRemoved, &serverVoicePending, &voiceAdmissionPending, &dmBlockPending)
+		r.recordPrePlanCleanupResult(result, &serverVoiceRemoved, &pending)
 	}
 	return serverVoiceRemoved
 }
@@ -290,20 +316,23 @@ func (r *Reconciler) runPrePlanCleanup(ctx context.Context, limit int) int {
 func (r *Reconciler) waitForPrePlanCleanupResult(
 	ctx context.Context,
 	results <-chan prePlanCleanupResult,
-	serverVoicePending, voiceAdmissionPending, dmBlockPending bool,
+	pending prePlanCleanupPending,
 ) (prePlanCleanupResult, bool) {
 	select {
 	case result := <-results:
 		return result, true
 	case <-ctx.Done():
-		if serverVoicePending {
+		if pending.serverVoice {
 			r.logCleanupFailure("server voice participant cleanup timed out", "server_voice_cleanup")
 		}
-		if voiceAdmissionPending {
+		if pending.voiceAdmission {
 			r.logCleanupFailure("voice pending admission cleanup timed out", "voice_pending_admission_cleanup")
 		}
-		if dmBlockPending {
+		if pending.dmBlock {
 			r.logCleanupFailure("DM block reconciliation timed out", "dm_block_cleanup")
+		}
+		if pending.softPresence {
+			r.logCleanupFailure("soft-presence voice cleanup timed out", "soft_presence_cleanup")
 		}
 		return prePlanCleanupResult{}, false
 	}
@@ -312,26 +341,30 @@ func (r *Reconciler) waitForPrePlanCleanupResult(
 func (r *Reconciler) recordPrePlanCleanupResult(
 	result prePlanCleanupResult,
 	serverVoiceRemoved *int,
-	serverVoicePending, voiceAdmissionPending, dmBlockPending *bool,
+	pending *prePlanCleanupPending,
 ) {
-	if result.serverVoice {
-		*serverVoicePending = false
+	switch result.kind {
+	case prePlanCleanupServerVoice:
+		pending.serverVoice = false
 		*serverVoiceRemoved = result.removed
 		if result.err != nil {
 			r.logCleanupFailure("server voice participant cleanup failed", "server_voice_cleanup")
 		}
-		return
-	}
-	if result.voiceAdmission {
-		*voiceAdmissionPending = false
+	case prePlanCleanupVoiceAdmission:
+		pending.voiceAdmission = false
 		if result.err != nil {
 			r.logCleanupFailure("voice pending admission cleanup failed", "voice_pending_admission_cleanup")
 		}
-		return
-	}
-	*dmBlockPending = false
-	if result.err != nil {
-		r.logCleanupFailure("DM block reconciliation failed", "dm_block_cleanup")
+	case prePlanCleanupSoftPresence:
+		pending.softPresence = false
+		if result.err != nil {
+			r.logCleanupFailure("soft-presence voice cleanup failed", "soft_presence_cleanup")
+		}
+	default:
+		pending.dmBlock = false
+		if result.err != nil {
+			r.logCleanupFailure("DM block reconciliation failed", "dm_block_cleanup")
+		}
 	}
 }
 

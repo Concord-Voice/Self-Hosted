@@ -59,7 +59,7 @@ func TestLoginFamilySecurityCredentialWriters(t *testing.T) {
 				var oldWrapped []byte
 				require.NoError(t, ts.DB.QueryRow(`SELECT wrapped_private_key FROM user_keys WHERE user_id=$1`, user.ID).Scan(&oldWrapped))
 				// Domain writes may start only after the old frontier is epoch-owned.
-				_, err = ts.DB.Exec(`CREATE FUNCTION family_security_key_probe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+				_, err = testhelpers.AdminDB(t).Exec(`CREATE FUNCTION family_security_key_probe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
      IF EXISTS(SELECT 1 FROM login_families WHERE user_id=NEW.user_id AND terminal_at IS NULL)
       OR NOT EXISTS(SELECT 1 FROM login_families f JOIN credential_epoch_voice_ejections e ON e.generation=f.epoch_generation AND e.user_id=f.user_id WHERE f.user_id=NEW.user_id)
      THEN RAISE EXCEPTION 'family capture missing before key write'; END IF;
@@ -67,14 +67,14 @@ func TestLoginFamilySecurityCredentialWriters(t *testing.T) {
      CREATE TRIGGER family_security_key_probe BEFORE UPDATE ON user_keys FOR EACH ROW EXECUTE FUNCTION family_security_key_probe()`)
 				require.NoError(t, err)
 				t.Cleanup(func() {
-					_, err := ts.DB.Exec(`DROP TRIGGER IF EXISTS family_security_key_probe ON user_keys; DROP FUNCTION IF EXISTS family_security_key_probe()`)
+					_, err := testhelpers.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS family_security_key_probe ON user_keys; DROP FUNCTION IF EXISTS family_security_key_probe()`)
 					require.NoError(t, err)
 				})
 				if rollback {
-					_, err = ts.DB.Exec(`ALTER TABLE user_keys ADD CONSTRAINT family_security_rollback CHECK(false) NOT VALID`)
+					_, err = testhelpers.AdminDB(t).Exec(`ALTER TABLE user_keys ADD CONSTRAINT family_security_rollback CHECK(false) NOT VALID`)
 					require.NoError(t, err)
 					t.Cleanup(func() {
-						_, err := ts.DB.Exec(`ALTER TABLE user_keys DROP CONSTRAINT family_security_rollback`)
+						_, err := testhelpers.AdminDB(t).Exec(`ALTER TABLE user_keys DROP CONSTRAINT family_security_rollback`)
 						require.NoError(t, err)
 					})
 				}
@@ -183,7 +183,7 @@ func TestLoginFamilySecurityErasureEvidenceSurvivesUser(t *testing.T) {
 			service.SetGraphPresenceCapture(capture)
 			fence := &erasureFamilyFence{}
 			users.SetErasureFamilyCloserForTest(service, fence)
-			err := service.DeleteAccount(testhelpers.ActorContextForDB(context.Background(), t, ts.DB, user.ID), user.ID)
+			err := service.DeleteAccountForTest(testhelpers.ActorContextForDB(context.Background(), t, ts.DB, user.ID), user.ID)
 			switch outcome {
 			case "commit":
 				require.NoError(t, err)
@@ -194,9 +194,10 @@ func TestLoginFamilySecurityErasureEvidenceSurvivesUser(t *testing.T) {
 			}
 			require.Equal(t, 1, capture.captures)
 			require.Equal(t, 1, capture.completes)
-			if outcome == "rollback" {
-				require.Empty(t, fence.families, "a rolled-back erasure fences nothing")
-			} else {
+			// The request transaction terminates and fences the erased user's
+			// families before the final transaction, so every outcome, a
+			// rolled-back final step included, has fenced them.
+			{
 				// A committed (or committed-but-unacknowledged) erasure fences the
 				// erased user's sockets before returning; the survivor is untouched.
 				var erased []uuid.UUID
@@ -218,11 +219,11 @@ func TestLoginFamilySecurityErasureEvidenceSurvivesUser(t *testing.T) {
 			require.NoError(t, ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE id=$1)`, user.ID).Scan(&exists))
 			require.Equal(t, outcome == "rollback", exists)
 			require.NoError(t, ts.DB.QueryRow(`SELECT terminal_at IS NOT NULL,auth_operation_id FROM login_families WHERE family_id=$1`, family).Scan(&terminal, &operation))
-			require.Equal(t, outcome != "rollback", terminal)
+			require.True(t, terminal, "the request transaction terminates the family, whatever the final step does")
 			var survivorLive bool
 			require.NoError(t, ts.DB.QueryRow(`SELECT terminal_at IS NULL FROM login_families WHERE family_id=$1`, other).Scan(&survivorLive))
 			require.True(t, survivorLive)
-			if outcome != "rollback" {
+			{
 				require.True(t, operation.Valid)
 				var sealed bool
 				require.NoError(t, ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM login_family_revocations o JOIN login_family_revocation_targets t USING(operation_id,user_id) WHERE o.operation_id=$1 AND o.scope='user' AND o.reason='erasure' AND o.sealed_at IS NOT NULL AND t.family_id=$2)`, operation.String, family).Scan(&sealed))
@@ -342,7 +343,7 @@ func TestLoginFamilySecurityErasureSortedUsersBeforeFamiliesAndConversations(t *
 	defer cancel()
 	done := make(chan error, 1)
 	actor := testhelpers.WithAccessIdentity(ctx, t, erased)
-	go func() { done <- service.DeleteAccount(actor, erased.ID) }()
+	go func() { done <- service.DeleteAccountForTest(actor, erased.ID) }()
 	securityWaitBlocker(t, ts.DB, userPID)
 	// KEY SHARE conflicts with UPDATE, while it permits NO KEY UPDATE.
 	for _, subject := range subjects[:2] {
@@ -400,7 +401,7 @@ func TestLoginFamilySecurityRevokedRequesterCannotErase(t *testing.T) {
 	require.NoError(t, revoke.Commit())
 
 	service := users.NewAccountService(ts.DB, logger.New("test"))
-	err = service.DeleteAccount(testhelpers.WithAccessIdentity(ctx, t, stale), stale.ID)
+	err = service.DeleteAccountForTest(testhelpers.WithAccessIdentity(ctx, t, stale), stale.ID)
 
 	require.ErrorIs(t, err, credepoch.ErrEpochMismatch, "the handler maps this to 401")
 	require.ErrorIs(t, err, loginfamily.ErrDenied)
@@ -421,7 +422,7 @@ func TestLoginFamilySecurityEraseRequiresRequesterIdentity(t *testing.T) {
 		"no identity":    context.Background(),
 		"other identity": testhelpers.WithAccessIdentity(context.Background(), t, other),
 	} {
-		err := service.DeleteAccount(ctx, target.ID)
+		err := service.DeleteAccountForTest(ctx, target.ID)
 		require.ErrorIs(t, err, credepoch.ErrEpochMismatch, name)
 		require.ErrorIs(t, err, loginfamily.ErrDenied, name)
 	}

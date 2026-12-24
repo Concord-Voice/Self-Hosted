@@ -41,7 +41,7 @@ func setupFamilyRolloutDB(t *testing.T) *sql.DB {
 	db, _ := dbtest.SetupTestDB(t)
 	// The generic fixture intentionally preserves global authority evidence.
 	// Reset it only inside this explicitly disposable test database.
-	_, err = dbtest.ExecReplica(db, `TRUNCATE login_family_rollout, voice_auth_room_closures,
+	_, err = dbtest.ExecReplica(dbtest.AdminDB(t), `TRUNCATE login_family_rollout, voice_auth_room_closures,
   voice_auth_connection_closures, voice_auth_boot_fences, login_family_revocations,
   login_families, voice_enforcement_sessions CASCADE`)
 	require.NoError(t, err)
@@ -567,12 +567,12 @@ func TestLoginFamilyRolloutVerifyRetiredBootObservationFailureDoesNotMutate(t *t
 	_, err := db.Exec(`INSERT INTO voice_auth_boot_fences(node_boot_id,retired_at) VALUES($1,clock_timestamp())`, boot)
 	require.NoError(t, err)
 	before := retirementStateSnapshot(t, db)
-	_, err = db.Exec(`ALTER TABLE voice_auth_connections RENAME TO rollout_test_connections_unavailable`)
+	_, err = ownerPool(t).Exec(`ALTER TABLE voice_auth_connections RENAME TO rollout_test_connections_unavailable`)
 	require.NoError(t, err)
 	restored := false
 	t.Cleanup(func() {
 		if !restored {
-			_, restoreErr := db.Exec(`ALTER TABLE rollout_test_connections_unavailable RENAME TO voice_auth_connections`)
+			_, restoreErr := ownerPool(t).Exec(`ALTER TABLE rollout_test_connections_unavailable RENAME TO voice_auth_connections`)
 			require.NoError(t, restoreErr)
 		}
 	})
@@ -580,7 +580,7 @@ func TestLoginFamilyRolloutVerifyRetiredBootObservationFailureDoesNotMutate(t *t
 	assert.Equal(t, 1, code)
 	assert.Empty(t, stdout)
 	assert.Contains(t, stderr, "observe retired boot failed")
-	_, err = db.Exec(`ALTER TABLE rollout_test_connections_unavailable RENAME TO voice_auth_connections`)
+	_, err = ownerPool(t).Exec(`ALTER TABLE rollout_test_connections_unavailable RENAME TO voice_auth_connections`)
 	require.NoError(t, err)
 	restored = true
 	assert.Equal(t, before, retirementStateSnapshot(t, db))

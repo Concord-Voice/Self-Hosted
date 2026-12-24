@@ -64,6 +64,10 @@ type AuthAdapter interface {
 	// IssueAccessAndRefresh mints the access token, refresh token, and refresh-row
 	// session ID for the given userID. The caller owns the response cookie/body.
 	IssueAccessAndRefresh(ctx context.Context, userID string) (accessToken, refreshToken, sessionID string, err error)
+	// IssueAccessAndRefreshWithoutMFA is IssueAccessAndRefresh for a sign-in that
+	// owed no MFA when users.mfa_enabled_at read mfaSeen; it returns
+	// auth.ErrMFARequired if MFA was turned on since.
+	IssueAccessAndRefreshWithoutMFA(ctx context.Context, userID string, mfaSeen sql.NullTime) (accessToken, refreshToken, sessionID string, err error)
 	// IssueAccessAndRefreshBound refuses a changed credential epoch, effective
 	// password disable, or newly enrolled login MFA at the locked final read.
 	IssueAccessAndRefreshBound(ctx context.Context, userID, expectedEpoch string, identity auth.SSOIdentityLink) (accessToken, refreshToken, sessionID string, err error)
@@ -76,11 +80,12 @@ type AuthAdapter interface {
 	//   - methods: login-eligible methods (e.g. ["totp","webauthn"]) — drives modal layout
 	//   - recoveryOnlyMethods: methods present but disqualified for login (e.g. backup_code)
 	//   - webauthnOptions: PublicKeyCredentialRequestOptions when "webauthn" is in methods, else nil
+	//   - phoneOffer: account-specific masked delivery choices when "sms" is in methods, else nil
 	//   - mfaEnabled: false when the user has no MFA enrolled — caller must skip the
 	//     challenge step and issue tokens directly. The password path checks IsEnabled
 	//     before calling handleMFAChallenge; the SSO path's only entry point is here, so
 	//     surfacing it on this method keeps behavior parallel.
-	IssueMFAChallenge(ctx context.Context, userID string) (challengeToken string, methods []string, recoveryOnlyMethods []string, webauthnOptions interface{}, mfaEnabled bool, err error)
+	IssueMFAChallenge(ctx context.Context, userID string) (challengeToken string, methods []string, recoveryOnlyMethods []string, webauthnOptions interface{}, phoneOffer *auth.PhoneMFAOffer, mfaEnabled bool, err error)
 	// ChallengeDefaultMethod is the advisory default_method for an MFA
 	// challenge offering these methods, or "" to omit the field (MFA picker
 	// spec §2). It never fails a challenge; the adapter logs a failed read.
@@ -740,13 +745,14 @@ func (h *Handler) respondExistingSSO(c *gin.Context, info *UserInfo) {
 	ctx := c.Request.Context()
 	var userID string
 	var trustSSO bool
+	var mfaSeen sql.NullTime
 	err := h.deps.DB.QueryRowContext(ctx,
-		`SELECT u.id::text, u.trust_sso_security
+		`SELECT u.id::text, u.trust_sso_security, u.mfa_enabled_at
 		 FROM users u
 		 JOIN user_sso_identities s ON s.user_id = u.id
 		 WHERE s.provider = $1 AND s.provider_user_id = $2`,
 		info.Provider, info.ProviderUserID,
-	).Scan(&userID, &trustSSO)
+	).Scan(&userID, &trustSSO, &mfaSeen)
 	if err != nil {
 		// Race: the row was present at classify time but vanished by now.
 		// Generic error — do not echo SQL detail to the response.
@@ -770,14 +776,15 @@ func (h *Handler) respondExistingSSO(c *gin.Context, info *UserInfo) {
 		// case — the SSO link itself is the second factor, the trust flag
 		// merely signals "MFA when available", and falling through here would
 		// deadlock the user with a challenge they cannot complete.
-		challenge, methods, recoveryOnly, webauthnOptions, mfaEnabled, err := h.deps.AuthHandler.IssueMFAChallenge(ctx, userID)
+		challenge, methods, recoveryOnly, webauthnOptions, phoneOffer, mfaEnabled, err := h.deps.AuthHandler.IssueMFAChallenge(ctx, userID)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error_code": "mfa_challenge_failed"})
 			return
 		}
 		if !mfaEnabled {
-			// Same trust posture as the trustSSO branch below — fall through.
-			access, refresh, sessionID, err := h.deps.AuthHandler.IssueAccessAndRefresh(ctx, userID)
+			// Same trust posture as the trustSSO branch below — fall through,
+			// unless MFA was turned on since it was read.
+			access, refresh, sessionID, err := h.deps.AuthHandler.IssueAccessAndRefreshWithoutMFA(ctx, userID, mfaSeen)
 			if handleSSOIssueError(c, err) {
 				return
 			}
@@ -798,9 +805,7 @@ func (h *Handler) respondExistingSSO(c *gin.Context, info *UserInfo) {
 		if len(recoveryOnly) > 0 {
 			resp["recovery_only_methods"] = recoveryOnly
 		}
-		if webauthnOptions != nil {
-			resp["webauthn_options"] = webauthnOptions
-		}
+		addMFAChallengeOptions(resp, webauthnOptions, phoneOffer)
 		if method := h.deps.AuthHandler.ChallengeDefaultMethod(ctx, userID, methods); method != "" {
 			resp["default_method"] = method
 		}
@@ -1175,9 +1180,7 @@ func (h *Handler) CompleteLink(c *gin.Context) {
 		if method := h.deps.AuthHandler.ChallengeDefaultMethod(ctx, info.TargetUserID, challenge.Methods); method != "" {
 			body["default_method"] = method
 		}
-		if challenge.WebAuthnOptions != nil {
-			body["webauthn_options"] = challenge.WebAuthnOptions
-		}
+		addMFAChallengeOptions(body, challenge.WebAuthnOptions, challenge.Phone)
 		c.JSON(http.StatusOK, body)
 		return
 	}
@@ -1198,4 +1201,13 @@ func (h *Handler) CompleteLink(c *gin.Context) {
 		"session_id":    sessionID,
 		"remember_me":   true,
 	})
+}
+
+func addMFAChallengeOptions(body gin.H, webauthnOptions any, phone *auth.PhoneMFAOffer) {
+	if webauthnOptions != nil {
+		body["webauthn_options"] = webauthnOptions
+	}
+	if phone != nil {
+		body["phone_mfa"] = phone
+	}
 }

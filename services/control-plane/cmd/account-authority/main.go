@@ -35,7 +35,8 @@ import (
 
 const usage = "usage: account-authority serve | migrate --realm <uuid> | keygen --out <path> | restore-begin | " +
 	"reconcile-complete | clear-held [--dry-run] <account>... | seal-legacy --cp-digest <hex> | " +
-	"end-drain <gen>:<serial> | revoke-key <cak|operator|cp_tls> <hex> | replication-gate <on|off>"
+	"end-drain <gen>:<serial> | revoke-key <cak|operator|cp_tls> <hex> | replication-gate <on|off> | " +
+	"legacy-trust-reset --realm <uuid> [--drop <hex>]..."
 
 func main() {
 	ctx, stop := signalContext(context.Background(), signal.NotifyContext, syscall.SIGTERM, os.Interrupt)

@@ -36,13 +36,13 @@ cd /path/to/minio-source
 go run -mod=readonly /path/to/concord/scripts/tests/minio/verify-parquet.go
 ```
 
-After the Docker Engine admission check in the [source recipe](../../../infrastructure/docker/minio/SOURCE-BUILD.md) passes, run inside the pinned builder container (`golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af`):
+After the Docker Engine admission check in the [source recipe](../../../infrastructure/docker/minio/SOURCE-BUILD.md) passes, run inside the pinned builder container (`golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52`):
 
 ```bash
 docker run --rm \
   -v "$PWD/infrastructure/docker/minio/dependencies.patch:/tmp/dependencies.patch:ro" \
   -v "$PWD/scripts/tests/minio/verify-parquet.go:/tmp/verify-parquet.go:ro" \
-  golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af \
+  golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 \
   bash -c '
     set -euo pipefail
     export GOTOOLCHAIN=local
@@ -63,9 +63,9 @@ nonoverlapping ranges return 416. The total requested bytes remain smaller
 than the asset, so the older aggregate-size fallback cannot produce a false
 pass. No exhaustion workload or timing threshold is used.
 
-Run the same file under the old and new compilers, from the patched MinIO
-source directory. `CONCORD_ROOT` names this repository and `MINIO_TEST_GO`
-names the absolute path to the selected compiler:
+Run the test with the pinned compiler from the patched MinIO source directory.
+`CONCORD_ROOT` names this repository and `MINIO_TEST_GO` names the absolute
+path to the pinned compiler:
 
 ```bash
 # Working directory: the patched MinIO source, whose go.mod says go 1.26.0.
@@ -73,13 +73,10 @@ GODEBUG= GOTOOLCHAIN=local "$MINIO_TEST_GO" test -mod=readonly -count=1 -v \
   "$CONCORD_ROOT/scripts/tests/minio/range-regression_test.go"
 ```
 
-Use a writable `GOCACHE` when the normal cache is unavailable. Do not run with
-`GO111MODULE=off`: the newer compiler then selects a legacy compatibility
-range limit of one, so that test would not represent this derivative. Do not
-set `httpservecontentmaxranges=0`; it disables the corrected bound. The Go
-1.26.8 run must fail the 201-range case (206 instead of 200); Go 1.26.10 must
-pass all six cases. The publisher contract suite separately exercises both
-actual native metadata steps, accepting 1.26.10 and rejecting 1.26.8.
+Keep module mode enabled and run with the default `GODEBUG` settings so the
+test reflects this derivative. Expect all six cases to pass with Go 1.26.11.
+The publisher contract suite separately checks compiler and linked OpenTelemetry
+metadata in both native verification steps.
 
 This harness is an explicit validation command, not a newly added PR-CI job.
 It proves standard-library behavior, not the exact MinIO console route. That

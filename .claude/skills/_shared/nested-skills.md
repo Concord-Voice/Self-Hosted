@@ -5,6 +5,12 @@ Use its reported source and namespace. If the project selects an owner-specific
 version, verify that source before running it. Preserve model-invocation
 restrictions, required approvals and the current mode.
 
+Exception: a caller in a declared unattended mode may run a nested skill that
+documents an unattended caller mode (for example `issue-creation --unattended`)
+only when the caller's own mode matrix marks that step `apply`. The nested
+skill's rules then answer each checkpoint, and the caller logs every answer in
+its run record. Without both conditions, keep the approvals.
+
 When the client exposes a skill invocation tool, invoke the resolved name with
 the requested arguments. On clients that activate skills by reading their
 instructions, load the resolved `SKILL.md`, bind the arguments and target

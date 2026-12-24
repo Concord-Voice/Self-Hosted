@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -41,7 +40,7 @@ func migration000182Enqueue(q migrationExecer, customerID string) (int64, error)
 }
 
 func TestMigration000182_UpDownUpRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
@@ -79,7 +78,7 @@ func TestMigration000182_UpDownUpRoundTrip(t *testing.T) {
 }
 
 func TestMigration000182_DownRefusesUnderLock(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	down := migration000182DownSQL(t)
 
@@ -109,7 +108,7 @@ func TestMigration000182_DownRefusesUnderLock(t *testing.T) {
 }
 
 func TestMigration000182_Constraints(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	t.Run("one obligation per Customer; a repeat enqueue is a no-op", func(t *testing.T) {

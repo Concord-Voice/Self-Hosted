@@ -50,11 +50,10 @@ func requireBackendURL(t *testing.T, name string, b stripe.Backend, want string)
 // TestNewClient_UsesBaseURLWithoutTelemetry sends two real requests, to a stub.
 // With telemetry on, stripe-go v87 would write $XDG_CONFIG_HOME/stripe/telemetry_id
 // on the first request and put telemetry_id in X-Stripe-Client-User-Agent. It
-// queues the first request's metrics only when the response carries a
-// Request-Id header (maybeEnqueueTelemetryMetrics returns early on an empty
-// id), and sends them as X-Stripe-Client-Telemetry on the second request. The
-// stub therefore sets Request-Id; without it the telemetry-header assertion
-// below could never fail. The SDK reads XDG_CONFIG_HOME itself on every
+// buffers the first request's metrics (recordRequestMetrics) and sends them as
+// X-Stripe-Client-Telemetry on the second request, so the telemetry-header
+// assertion needs both. The stub sets Request-Id, as Stripe does, but the
+// metrics do not depend on it. The SDK reads XDG_CONFIG_HOME itself on every
 // non-Windows OS, darwin included (telemetry_id.go getConfigDir; it never calls
 // os.UserConfigDir), so the Setenv below redirects the write on the developer's
 // Mac and in CI alike. TestMain also redirects it for the whole package, because

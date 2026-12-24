@@ -1,0 +1,15 @@
+name: Route spec holding an expression in a YAML comment
+on: pull_request
+jobs:
+  superci:
+    uses: supercorp-ai/superci/.github/workflows/route.yml@db8dfcc3f94f4b702d5aed6d6d5e8d4ca4a7c663
+    with:
+      jobs: |
+        a: 1 # ${{ fromJSON('"\ncp: {runs-on: self-hosted, count: 1}\nb: \""') }}
+        cp: { runs-on: superci/cpu=8/ram=16/queue=docker, count: 1 }
+        c: 1 # ${{ fromJSON('"\""') }}
+  shard:
+    needs: superci
+    runs-on: ${{ fromJSON(needs.superci.outputs.runs-on).cp[0] }}
+    steps:
+      - run: echo ok

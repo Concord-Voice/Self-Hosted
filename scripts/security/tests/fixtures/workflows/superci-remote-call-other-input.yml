@@ -1,0 +1,8 @@
+name: Remote reusable call, runner passed under another input name
+on: push
+jobs:
+  call:
+    uses: example-org/example-repo/.github/workflows/build.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      runner: superci/cpu=8/ram=16/queue=docker
+    secrets: inherit

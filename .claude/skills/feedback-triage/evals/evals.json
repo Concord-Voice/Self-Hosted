@@ -21,12 +21,12 @@
       "id": 1,
       "name": "consolidation-plan",
       "prompt": "Look at the open issues in the public example-org/example-repo feedback repo and propose how to consolidate duplicates — the oldest issue survives, newer ones fold in, and I want a count of how many times each thing was reported so we can prioritize. Don't actually change anything yet.",
-      "expected_output": "A consolidation plan grouping same-root-cause reports, oldest selected as survivor per cluster, a per-cluster report count (sum of members), and a note that the GitHub author is a single bot so identity comes from the body. No mutations.",
+      "expected_output": "A consolidation plan grouping same-root-cause reports, oldest selected as survivor per cluster, a per-cluster report count (distinct reporters across the folded-in members), and a note that the GitHub author is a single bot so identity comes from the body. No mutations.",
       "files": [],
       "assertions": [
         {"text": "Groups duplicates by same root cause / same feature, not merely same surface or area"},
         {"text": "Selects the OLDEST issue (earliest createdAt) as the survivor in each cluster"},
-        {"text": "Computes a report count per surviving cluster (sum of folded-in members)"},
+        {"text": "Computes a report count per surviving cluster (distinct reporters across the folded-in members)"},
         {"text": "Makes no mutations (plan only)"},
         {"text": "Uses the body's internal reporter as identity OR notes the GitHub author is one shared bot"}
       ]
@@ -42,6 +42,7 @@
         {"text": "Checks the linked tracker issue's state to decide fixed / in-progress / leave-open on the public side"},
         {"text": "Confirms idempotency: already-handled items are not re-processed/re-counted/re-closed"},
         {"text": "Derives a release/version window for tracked or fixed items (or says 'a future release')"},
+        {"text": "Leaves open, and digests, any issue a person reopened after the routine's consolidation or fixed sentinel comment (a reopened event dated after the sentinel); it is not treated as an interrupted close"},
         {"text": "Makes no mutations (read-only)"}
       ]
     }

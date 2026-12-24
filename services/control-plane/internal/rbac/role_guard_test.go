@@ -232,7 +232,7 @@ func TestAuthorizeRoleMutationTx_NullOwnerID_FailsClosed(t *testing.T) {
 	require.NoError(t, err, "control: the owner is normally allowed above their ceiling")
 
 	ctx := context.Background()
-	tx, err := f.db.BeginTx(ctx, nil)
+	tx, err := dbtest.AdminDB(t).BeginTx(ctx, nil) // CREATE TEMP needs the owner; the runtime role has no TEMP
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	// enforce_mfa_dangerous_actions must be present so roleGuardSelect's
@@ -327,7 +327,7 @@ func TestPreCheckRoleMutation_IgnoresCrossServerActorRole(t *testing.T) {
 	foreignRole := uuid.New().String()
 	guardExec(t, f.db, `INSERT INTO roles (id, server_id, name, position, permissions, is_default, is_managed)
 		VALUES ($1, $2, 'foreign', 1, $3, FALSE, FALSE)`, foreignRole, otherServer, int64(PermBan))
-	tx, err := f.db.BeginTx(ctx, nil)
+	tx, err := dbtest.AdminDB(t).BeginTx(ctx, nil) // replica mode needs the owner
 	require.NoError(t, err)
 	_, err = tx.ExecContext(ctx, `SET LOCAL session_replication_role = 'replica'`)
 	if err == nil {
@@ -410,7 +410,7 @@ func TestAuthorizeRoleMutationTx_ActorNotAMember_PropagatesErrNotMemberUnwrapped
 	require.NoError(t, err, "control: the actor is a member and the requested bits are a subset")
 
 	ctx := context.Background()
-	tx, err := f.db.BeginTx(ctx, nil)
+	tx, err := dbtest.AdminDB(t).BeginTx(ctx, nil) // CREATE TEMP needs the owner; the runtime role has no TEMP
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	shadowWithEmptyTemp(t, tx,
@@ -669,6 +669,28 @@ func TestPreCheckRoleMutation_Verdicts(t *testing.T) {
 			require.ErrorIs(t, err, tc.wantErr)
 		})
 	}
+}
+
+// The pre-check's escalation half reads the actor's permissions MASKED, so an
+// Administrator through a role is exempt only while bit 62 survives the mask:
+// unenrolled on an enforcing server it loses bit 62 and is denied a dangerous
+// bit (Manage Channels) early, as the authoritative guard would deny it. Kills:
+// the pre-check comparing raw ActorBasePermissions (bit 62 intact, so the
+// exemption passes it), which no HTTP test sees because the guard re-decides.
+func TestPreCheckRoleMutation_MaskedAdministratorIsNotExempt(t *testing.T) {
+	f := newGuardFixture(t)
+	f.grantActorRole(t, 5, PermAdministrator)
+	below := f.createRole(t, "below", 1, 0)
+	ctx := context.Background()
+
+	require.NoError(t,
+		f.h.preCheckRoleMutation(ctx, f.serverID, f.actorID, below, confersRequested, int64(PermManageChannels)),
+		"control: a non-enforcing server leaves bit 62, so the Administrator is exempt")
+
+	guardExec(t, f.db, `UPDATE servers SET enforce_mfa_dangerous_actions = TRUE WHERE id = $1`, f.serverID)
+	require.ErrorIs(t,
+		f.h.preCheckRoleMutation(ctx, f.serverID, f.actorID, below, confersRequested, int64(PermManageChannels)),
+		errEscalationDenied)
 }
 
 // The one function in this file whose ERROR PATH IS THE SECURITY DECISION.

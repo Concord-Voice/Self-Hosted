@@ -12,11 +12,19 @@ The user-facing **Known Issues** list is a single **pinned issue** in `$PUBLIC` 
 ## Locate / create / pin
 
 ```bash
-# Locate by sentinel (title is stable; confirm via the body sentinel, never the title alone).
-# $ME is resolved once, as in markers-and-templates.md (FT_ME; a bot in its <name>[bot] form).
-KI=$(gh issue list -R "$PUBLIC" --state open --search "Known Issues in:title" --limit 20 \
-  --json number,body,author \
-  | jq -r --arg me "$ME" --arg s "<!-- $SP:known-issues v1 -->" '[.[] | select((.author.login | if startswith("app/") then ltrimstr("app/") + "[bot]" else . end) == $me and (.body | startswith($s)))][0].number')
+# Locate by author + sentinel. Anyone can copy the sentinel, so only an issue opened by the
+# routine's own identity counts. $ME is resolved once, as in markers-and-templates.md
+# (FT_ME; a bot in its <name>[bot] form, which is also how REST reports it).
+# List every open issue rather than searching by title: a bounded title search can be
+# crowded out by other issues, and a missed match would create a second list.
+KI_ALL=$(gh api "repos/$PUBLIC/issues?state=open&per_page=100" --paginate \
+  | jq -s --arg me "$ME" --arg s "<!-- $SP:known-issues v1 -->" '[add[] | select(.pull_request | not)
+      | select((.user.login | ascii_downcase) == ($me | ascii_downcase) and ((.body // "") | startswith($s)))
+      | .number]')
+if [ "$(jq length <<<"$KI_ALL")" -gt 1 ]; then
+  echo "digest: multiple routine-owned Known Issues issues $KI_ALL; a human must close the extras"; exit 1  # never pick one
+fi
+KI=$(jq -r '.[0] // empty' <<<"$KI_ALL")
 
 # First run only — create + pin with a BOOTSTRAP body (the real body is built later,
 # in Phase 6.5; Phase 0 just needs the issue to exist so Phases 3/5 can link it).
@@ -26,13 +34,19 @@ if [ -z "$KI" ] || [ "$KI" = "null" ]; then
   # Anchor the number-extraction to the `issues/<n>` URL tail so a stray stdout notice line can't break it.
   KI=$(gh issue create -R "$PUBLIC" --title "📋 Known Issues — check here before filing" \
     --label documentation --body-file /tmp/ft-ki-bootstrap.md | grep -oE 'issues/[0-9]+$' | grep -oE '[0-9]+$')
-  NODE=$(gh api "repos/$PUBLIC/issues/$KI" --jq .node_id)
-  gh api graphql -f query='mutation($id:ID!){ pinIssue(input:{issueId:$id}){ issue{ number } } }' -F id="$NODE"
+fi
+# Pin separately from creation, so a run that created the issue but failed to pin it is retried.
+read -r NODE PINNED < <(gh api graphql -F o="${PUBLIC%/*}" -F r="${PUBLIC#*/}" -F n="$KI" \
+  -f query='query($o:String!,$r:String!,$n:Int!){ repository(owner:$o,name:$r){ issue(number:$n){ id isPinned } } }' \
+  --jq '.data.repository.issue | "\(.id) \(.isPinned)"')
+if [ "$PINNED" != "true" ]; then
+  gh api graphql -f query='mutation($id:ID!){ pinIssue(input:{issueId:$id}){ issue{ number } } }' -F id="$NODE" \
+    || echo "digest: Known Issues #$KI is not pinned (pin slots full?)"
 fi
 KI_URL="https://github.com/$PUBLIC/issues/$KI"
 ```
 
-Re-pinning an already-pinned issue is a safe no-op. If all 3 pin slots are taken and none is ours, **surface it in the digest** — do NOT unpin someone else's issue.
+In dry-run, run only the locate step and report a missing or unpinned issue; the create and pin steps are mutations. An already-pinned issue is left alone. If all 3 pin slots are taken and none is ours, **surface it in the digest** — do NOT unpin someone else's issue.
 
 ## Body template (regenerated wholesale each run)
 

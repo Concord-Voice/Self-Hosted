@@ -82,6 +82,7 @@ func TestMigrateProfileRowPutFailureRollsBackMetadataAndURL(t *testing.T) {
 
 func TestMigrateProfileRowURLUpdateFailureRollsBackAndRetries(t *testing.T) {
 	db, cleanup := testdb.SetupTestDB(t)
+	admin := testdb.AdminDB(t)
 	t.Cleanup(cleanup)
 	userID := uuid.New().String()
 	originalURL := "data:image/png;base64,AAAA"
@@ -91,13 +92,13 @@ func TestMigrateProfileRowURLUpdateFailureRollsBackAndRetries(t *testing.T) {
 	require.NoError(t, err)
 
 	dropTrigger := func() error {
-		_, dropErr := db.Exec(`
+		_, dropErr := admin.Exec(`
 			DROP TRIGGER IF EXISTS test_migrate_url_update_failure_trg ON users;
 			DROP FUNCTION IF EXISTS test_migrate_url_update_failure()`)
 		return dropErr
 	}
 	t.Cleanup(func() { require.NoError(t, dropTrigger()) })
-	_, err = db.Exec(`
+	_, err = admin.Exec(`
 		CREATE FUNCTION test_migrate_url_update_failure() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			RAISE EXCEPTION 'simulated profile URL update failure';
@@ -132,6 +133,7 @@ func TestMigrateProfileRowURLUpdateFailureRollsBackAndRetries(t *testing.T) {
 
 func TestMigrateProfileRowCommitFailureRollsBackAndRetries(t *testing.T) {
 	db, cleanup := testdb.SetupTestDB(t)
+	admin := testdb.AdminDB(t)
 	t.Cleanup(cleanup)
 	userID := uuid.New().String()
 	originalURL := "data:image/png;base64,AAAA"
@@ -141,13 +143,13 @@ func TestMigrateProfileRowCommitFailureRollsBackAndRetries(t *testing.T) {
 	require.NoError(t, err)
 
 	dropTrigger := func() error {
-		_, dropErr := db.Exec(`
+		_, dropErr := admin.Exec(`
 			DROP TRIGGER IF EXISTS test_migrate_commit_failure_trg ON users;
 			DROP FUNCTION IF EXISTS test_migrate_commit_failure()`)
 		return dropErr
 	}
 	t.Cleanup(func() { require.NoError(t, dropTrigger()) })
-	_, err = db.Exec(`
+	_, err = admin.Exec(`
 		CREATE FUNCTION test_migrate_commit_failure() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			RAISE EXCEPTION 'simulated profile migration commit failure';

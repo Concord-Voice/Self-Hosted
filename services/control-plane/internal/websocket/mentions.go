@@ -251,10 +251,10 @@ func uuidArrayParam(ids []string) string {
 // a "mentioned: true" flag on the notification so clients can differentiate mentions
 // from regular unreads.
 func (h *Hub) routeMentionNotifications(
-	serverID, channelID uuid.UUID,
-	senderUserID uuid.UUID,
+	serverID, channelID, senderUserID uuid.UUID,
 	addendum *MentionAddendum,
 	viewPerm int64,
+	isNSFW bool,
 ) {
 	if addendum == nil || addendum.IsEmpty() {
 		return
@@ -273,7 +273,7 @@ func (h *Hub) routeMentionNotifications(
 
 	// Send mention-enhanced unread_notify to mentioned users who are connected
 	// but NOT subscribed to the channel (they'll detect it client-side if subscribed)
-	h.sendMentionNotify(serverID, channelID, mentionedUserIDs, addendum.Everyone, addendum.Here, viewPerm)
+	h.sendMentionNotify(serverID, channelID, mentionedUserIDs, addendum.Everyone, addendum.Here, viewPerm, isNSFW)
 }
 
 // resolveDirectUserMentions validates direct @user mentions against server membership
@@ -395,6 +395,7 @@ func (h *Hub) sendMentionNotify(
 	mentionedUsers map[uuid.UUID]bool,
 	isEveryone, isHere bool,
 	viewPerm int64,
+	isNSFW bool,
 ) {
 	// Marshal once — payload is identical for all recipients
 	notifyMsg, err := marshalOutgoing(OutgoingMessage{
@@ -433,6 +434,7 @@ func (h *Hub) sendMentionNotify(
 		serverID:   serverID,
 		channelID:  channelID,
 		viewPerm:   viewPerm,
+		isNSFW:     isNSFW,
 		data:       notifyMsg,
 		recipients: recipients,
 	})

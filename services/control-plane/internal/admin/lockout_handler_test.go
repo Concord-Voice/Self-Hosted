@@ -555,20 +555,20 @@ func enrollBeginOK(t *testing.T, engine *gin.Engine, username, token string) (st
 // failCredentialInserts makes every insert into admin_webauthn_credentials fail
 // with the given SQLSTATE, the way a database fault would, until the test ends.
 // P0001 is a generic fault; 23505 is a unique violation.
-func failCredentialInserts(t *testing.T, db *sql.DB, sqlstate string) {
+func failCredentialInserts(t *testing.T, _ *sql.DB, sqlstate string) {
 	t.Helper()
 	ctx := context.Background()
 	fn := "cv_test_fail_cred_insert_" + strings.ReplaceAll(uuid.NewString(), "-", "_")
-	_, err := db.ExecContext(ctx, fmt.Sprintf(
+	_, err := ownerPool(t).ExecContext(ctx, fmt.Sprintf(
 		`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected credential store fault' USING ERRCODE = '%s'; END $$`, fn, sqlstate))
 	require.NoError(t, err)
-	_, err = db.ExecContext(ctx, fmt.Sprintf(
+	_, err = ownerPool(t).ExecContext(ctx, fmt.Sprintf(
 		`CREATE TRIGGER %s BEFORE INSERT ON admin_webauthn_credentials FOR EACH ROW EXECUTE FUNCTION %s()`, fn, fn))
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, triggerErr := db.ExecContext(context.Background(), fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON admin_webauthn_credentials`, fn))
+		_, triggerErr := ownerPool(t).ExecContext(context.Background(), fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON admin_webauthn_credentials`, fn))
 		assert.NoError(t, triggerErr)
-		_, functionErr := db.ExecContext(context.Background(), fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fn))
+		_, functionErr := ownerPool(t).ExecContext(context.Background(), fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fn))
 		assert.NoError(t, functionErr)
 	})
 }

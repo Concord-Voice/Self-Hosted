@@ -13,7 +13,7 @@ import (
 // against the live PostgreSQL catalog. Migration 000118 adds the nullable
 // last_delete_at metadata column without changing the 000117 base shape.
 func TestMigration000117_DurableObligationSchema(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	// Positive control: prove SetupTestDB reached an existing migrated relation
@@ -142,7 +142,7 @@ func TestMigration000117_DurableObligationSchema(t *testing.T) {
 // TestMigration000117_DownGuard refuses to discard unresolved evidence and
 // drops the table once its obligations have drained.
 func TestMigration000117_DownGuard(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	down := migrationReadFile(t, "../../migrations/000117_tier1_erasure_delete_obligations.down.sql")

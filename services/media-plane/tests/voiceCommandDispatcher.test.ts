@@ -537,7 +537,13 @@ describe('VoiceCommandDispatcher exact durable effects', () => {
     await f.dispatcher.applyDurable(
       command({ kind: 'disconnect', action: 'disconnect', reason: 'moderator_request' })
     );
-    expect(f.leave).toHaveBeenCalledWith(roomId, userId, 'socket-fixture', sessionGeneration);
+    expect(f.leave).toHaveBeenCalledWith(
+      roomId,
+      userId,
+      'socket-fixture',
+      sessionGeneration,
+      'forced'
+    );
     expect(f.remove).not.toHaveBeenCalled();
     expect(f.order).toEqual(['leave-admitted', 'disconnect']);
   });
@@ -597,12 +603,22 @@ describe('VoiceCommandDispatcher exact durable effects', () => {
       const firstAttempt = f.dispatcher.applyDurable(disconnectCommand);
       const rejectedAttempt = expect(firstAttempt).rejects.toBe(nativeFailure);
       await firstProofStarted.promise;
-      expect(phase === 'admitted' ? f.leave : f.remove).toHaveBeenCalledWith(
-        roomId,
-        userId,
-        'socket-fixture',
-        sessionGeneration
-      );
+      if (phase === 'admitted') {
+        expect(f.leave).toHaveBeenCalledWith(
+          roomId,
+          userId,
+          'socket-fixture',
+          sessionGeneration,
+          'forced'
+        );
+      } else {
+        expect(f.remove).toHaveBeenCalledWith(
+          roomId,
+          userId,
+          'socket-fixture',
+          sessionGeneration
+        );
+      }
       expect(f.manager.getParticipant()).toBeUndefined();
       expect(f.manager.getProvisionalParticipant()).toBeUndefined();
       expect(f.socketEmit).not.toHaveBeenCalled();

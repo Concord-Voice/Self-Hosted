@@ -19,9 +19,9 @@ This document answers common questions about Concord Voice's licensing, security
 
 ## 📜 Licensing & Legal
 
-### What is CVSL 1.0?
+### What is CVSL 1.1?
 
-The Concord Voice Source License 1.0 (CVSL) is a custom source-available license — structurally inspired by the Functional Source License 1.1 (FSL) and the Business Source License 1.1 (BSL) — that allows you to:
+The Concord Voice Source License 1.1 (CVSL) is a custom source-available license — structurally inspired by the Functional Source License 1.1 (FSL) and the Business Source License 1.1 (BSL) — that allows you to:
 
 - ✅ View and audit the source code
 - ✅ Use the software for personal or non-profit purposes, free of charge
@@ -47,9 +47,10 @@ See the full text in [LICENSE](./LICENSE).
 
 - You're an **individual** using it for personal, non-commercial purposes (homelab, family, hobby)
 - You're a **non-profit organization** (501(c)(3) or foreign equivalent), educational institution, or public-research organization
-- You're using the **hosted SaaS** at [www.concordvoice.com](https://www.concordvoice.com) (subject to its [Terms of Service](./docs/legal/terms-of-service.md))
+- You're using the **hosted SaaS** at [concordvoice.com](https://concordvoice.com) (subject to its [Terms of Service](https://concordvoice.com/terms))
+- You're running the **unmodified Concord Voice apps** to connect to Concord Voice or to a properly licensed server, even as a business or government body
 
-If you're a **for-profit business** or **governmental entity** that wants to self-host, you need a commercial license. See [Commercial Licensing](./docs/legal/commercial-license.md).
+If you're a **for-profit business** or **governmental entity** that wants to self-host, you need a commercial license. See [Commercial Licensing](https://concordvoice.com/commercial-license).
 
 ---
 
@@ -63,7 +64,7 @@ You **don't need a license** if you're:
 - An educational institution
 - An individual using it for personal/family use
 
-See [docs/legal/commercial-license.md](./docs/legal/commercial-license.md) for program details.
+See [Commercial Licensing](https://concordvoice.com/commercial-license) for program details.
 
 ---
 
@@ -84,10 +85,9 @@ See [docs/legal/commercial-license.md](./docs/legal/commercial-license.md) for p
 
 **Absolutely!** We welcome contributions. When you contribute code:
 
-- Your contributions are licensed under the same CVSL 1.0 terms
-- On the Change Date, they become AGPL-3.0-or-later (fully open source)
-- You retain copyright to your original work
-- For substantial contributions, we may request a Contributor License Agreement (CLA)
+- You keep ownership of your contribution
+- Before your first pull request is merged, you accept the [Contributor License Agreement](https://concordvoice.com/contributor-agreement) once
+- Contributions ship under the CVSL and become AGPL-3.0-or-later on the Change Date, unless you offer them under an allowed permissive license (MIT, BSD 2-Clause, BSD 3-Clause, ISC or Apache-2.0)
 - See [CONTRIBUTING.md](./.github/CONTRIBUTING.md) for guidelines
 
 **How to contribute:**
@@ -114,7 +114,7 @@ On the applicable Change Date, each version of Concord Voice becomes additionall
 
 ### Why a custom license? Why not just use FSL, Polyform, AGPL, or MIT?
 
-We chose CVSL 1.0 because it combines properties no off-the-shelf license offered cleanly:
+We chose CVSL 1.1 because it combines properties no off-the-shelf license offered cleanly:
 
 - **Protects development investment** — Competing Use prohibition prevents free-riding while we build the platform
 - **Free for the right users** — Personal and non-profit use is free, indefinitely, with no quotas or limits
@@ -151,7 +151,7 @@ After the Change Date, the converted version may be used under AGPL-3.0-or-later
 - Premium features: Proprietary forever
 - Creates permanent split between free and paid
 
-**CVSL 1.0 (Concord Voice's approach):**
+**CVSL 1.1 (Concord Voice's approach):**
 
 - All features: Source-available immediately
 - All code: Becomes fully open source on the Change Date (AGPL-3.0-or-later)
@@ -177,7 +177,7 @@ We believe this is **more open** long-term than traditional open core models, wh
 - You're offering Concord Voice as a hosted or managed service to third-party customers (Enterprise + MSP/OEM tracks)
 - You're embedding Concord Voice in a commercial product you sell to customers
 
-For-profit internal-team self-hosting requires a commercial license under CVSL 1.0.
+For-profit internal-team self-hosting requires a commercial license under CVSL 1.1.
 
 ---
 
@@ -190,13 +190,13 @@ For-profit internal-team self-hosting requires a commercial license under CVSL 1
 - Use it for teaching purposes
 - No commercial license required
 
-Educational institutions qualify under Non-Profit Use in CVSL 1.0. We encourage educational use and welcome academic contributions.
+Educational institutions qualify under Non-Profit Use in CVSL 1.1. We encourage educational use and welcome academic contributions.
 
 ---
 
 ### What if I want to compete with Concord Voice?
 
-Under CVSL 1.0, you **cannot** use Concord Voice (or any modification or derivative) to develop, market, distribute, host, or operate a product or service that competes with Concord Voice or the hosted Concord Voice service. This Competing Use prohibition is in effect for the duration of the License.
+Under CVSL 1.1, you **cannot** use Concord Voice (or any modification or derivative) to develop, market, distribute, host, or operate a product or service that competes with Concord Voice or the hosted Concord Voice service. This Competing Use prohibition is in effect for the duration of the License.
 
 **However:**
 
@@ -219,17 +219,17 @@ If you're unsure whether your intended use is a Competing Use, contact contact-u
 | Hosting Concord Voice for your customers  | **Yes** (MSP & OEM license — authorized resellers are NOT a Competing Use) |
 | Embedding in your product (for customers) | **Yes** (MSP & OEM with Livery)     |
 | Building integrations/bots                | No (complementary services allowed) |
-| Using the hosted SaaS API                 | Subject to [Terms of Service](./docs/legal/terms-of-service.md) |
+| Using the hosted SaaS API                 | Subject to [Terms of Service](https://concordvoice.com/terms) |
 
-**When in doubt**, email contact-us@concordvoice.com for clarification, or see the full [commercial license program documentation](./docs/legal/commercial-license.md).
+**When in doubt**, email contact-us@concordvoice.com for clarification, or see the full [commercial license program documentation](https://concordvoice.com/commercial-license).
 
 ---
 
-### How does CVSL 1.0 compare to other licenses?
+### How does CVSL 1.1 compare to other licenses?
 
 | License      | Source Available? | Can Self-Host?                                                         | Can Compete?                       | Eventually Open?                    |
 | ------------ | ----------------- | ---------------------------------------------------------------------- | ---------------------------------- | ----------------------------------- |
-| **CVSL 1.0** | ✅ Yes            | ✅ Personal/non-profit free; commercial license for for-profit/government | ❌ No (until Change Date 2030-02-15) | ✅ Yes (AGPL-3.0-or-later)         |
+| **CVSL 1.1** | ✅ Yes            | ✅ Personal/non-profit free; commercial license for for-profit/government | ❌ No (until Change Date 2030-02-15) | ✅ Yes (AGPL-3.0-or-later)         |
 | MIT          | ✅ Yes            | ✅ Yes                                                                 | ✅ Yes                             | ✅ Already open                     |
 | AGPL-3.0     | ✅ Yes            | ✅ Yes                                                                 | ✅ Yes (must share changes)        | ✅ Already open                     |
 | BSL 1.1      | ✅ Yes            | ✅ Yes (no commercial-status restriction)                              | ❌ Multi-tenant SaaS resale only   | ✅ Yes (after Change Date)          |
@@ -237,7 +237,7 @@ If you're unsure whether your intended use is a Competing Use, contact contact-u
 | Proprietary  | ❌ No             | ❌ No                                                                  | ❌ No                              | ❌ No                                |
 | Open Core    | ✅ Partial        | ⚠️ Partial                                                             | ⚠️ Partial                         | ⚠️ Core only                        |
 
-CVSL 1.0 balances immediate transparency, sustainable development, free use for the right users (personal and non-profit), and eventual full openness.
+CVSL 1.1 balances immediate transparency, sustainable development, free use for the right users (personal and non-profit), and eventual full openness.
 
 ---
 
@@ -300,7 +300,7 @@ One limit worth stating plainly: deleting a message removes it from the live
 service, but ciphertext already captured in an operator's backups can persist
 there until those backups age out. It stays encrypted, and the operator still
 cannot read it. Backup retention and restoration are separate operator
-obligations — see the [Privacy Policy](./docs/privacy-policy.md).
+obligations — see the [Privacy Policy](https://concordvoice.com/privacy-policy).
 
 ---
 
@@ -399,7 +399,7 @@ If we shut down or change direction, you can always self-host.
 ```bash
 # 1. Clone the repository
 git clone https://github.com/Concord-Voice/Self-Hosted.git
-cd Concord-Voice-Alpha
+cd Self-Hosted
 
 # 2. Install git hooks (prevents committing secrets)
 ./scripts/install-git-hooks.sh
@@ -419,7 +419,7 @@ See [docs/GETTING_STARTED.md](./docs/GETTING_STARTED.md) for detailed instructio
 **Required:**
 
 - **Node.js** 24.15.0+ (the highest `engines.node` floor across the Node workspaces)
-- **Go** 1.27.4 (the supported toolchain, recorded in `services/control-plane/go.mod`)
+- **Go** 1.27.5 (the supported toolchain, recorded in `services/control-plane/go.mod`)
 - **Docker** & **Docker Compose**
 - **Git**
 
@@ -664,7 +664,7 @@ The desktop Electron app works on laptops/tablets, but no native mobile UI yet.
 | ------------------ | -------------------- | ----------------------------------- |
 | **E2EE**           | ❌                   | ✅ Yes                              |
 | **Self-Hosting**   | ❌                   | ✅ Yes (Phase 3)                    |
-| **Source Code**    | ❌ Proprietary       | ✅ CVSL 1.0 (→ AGPL-3.0)            |
+| **Source Code**    | ❌ Proprietary       | ✅ CVSL 1.1 (→ AGPL-3.0)            |
 | **Privacy**        | ⚠️ Collects data     | ✅ No telemetry                     |
 | **Business Model** | Subscription upsells | À-la-carte + self-host              |
 | **Voice Quality**  | Good (Opus)         | ✅ Hi-Fi (256kbps+, 7 quality tiers) |
@@ -701,7 +701,11 @@ Supported uploads:
 
 ### Is there a file size limit?
 
-Yes — configurable per-deployment via the `UPLOAD_MAX_SIZE` env var on the control-plane (defaults to 25 MB for general attachments). Profile and server image uploads use entitlement-tiered caps: free users and Groundspeed servers can upload avatars, profile banners, server icons, and server banners up to 5 MiB. Supersonic users and Mach servers can upload those image assets up to 8 MiB. The authoritative values live in `services/control-plane/internal/entitlements/entitlements.go` and `services/control-plane/internal/entitlements/server_entitlements.go`, with enforcement in `services/control-plane/internal/media/handlers.go`.
+Yes. On concordvoice.chat, chat attachments follow the plan: 32 MiB on the free plan and 1 GiB on Supersonic, and a boosted server can raise the limit for its members.
+
+On a self-hosted server every user gets 1 GiB per file. To choose your own limit, set `UPLOAD_MAX_SIZE` in the root `.env` to a whole number of bytes from `1048576` (1 MiB) to `4294967296` (4 GiB), then run `up` again. It replaces the plan limits in both directions, for channels and direct messages. The control plane refuses to start on any other value. The 10-minute upload budget per user is 4 GiB, or four files of your limit if that is more. Concord Desktop shows people the limit when it is not the default. Three things to know before you raise it above 1 GiB: older Desktop releases cannot send or open files above 1 GiB, the phone app in development opens files up to 256 MiB, and an upload must finish within 2 hours.
+
+Profile and server image uploads use entitlement-tiered caps: free users and Groundspeed servers can upload avatars, profile banners, server icons, and server banners up to 5 MiB. Supersonic users and Mach servers can upload those image assets up to 8 MiB, except profile banners, which go up to 10 MiB. The authoritative values live in `services/control-plane/internal/entitlements/entitlements.go` and `services/control-plane/internal/entitlements/server_entitlements.go`, with enforcement in `services/control-plane/internal/media/handlers.go`.
 
 ---
 
@@ -783,6 +787,10 @@ make migrate-up
 cd services/control-plane
 make migrate-down
 ```
+
+Migration 000208 refuses rollback on an installation with messages or permanent
+message-ID reservations. Keep that migration and use a compatible server binary;
+see the [reservation operator procedure](./docs/design/message-id-reservation-baseline.md#prospective-issuance-quota-migration-000208).
 
 **If migrations fail**, ensure PostgreSQL is running and accessible:
 
@@ -883,7 +891,6 @@ npm run dev
 
 - **README:** [README.md](./README.md) - Project overview
 - **TODO:** [[internal]](.[internal]) - Current priorities
-- **ROADMAP:** [ROADMAP.md](./ROADMAP.md) - Long-term plan
 - **Contributing:** [.github/CONTRIBUTING.md](./.github/CONTRIBUTING.md) - Development guidelines
 - **Security:** [.github/SECURITY.md](./.github/SECURITY.md) - Security policy
 - **Architecture:** [docs/architecture.md](./docs/architecture.md) - System design

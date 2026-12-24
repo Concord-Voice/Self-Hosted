@@ -3,12 +3,19 @@ package api
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/billing"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
@@ -22,6 +29,7 @@ import (
 type entitlementBroadcaster interface {
 	DisconnectUserContext(ctx context.Context, userID uuid.UUID) bool
 	BroadcastToUserContext(ctx context.Context, userID uuid.UUID, msg websocket.OutgoingMessage) bool
+	BroadcastToServerContext(ctx context.Context, serverID uuid.UUID, msg websocket.OutgoingMessage) bool
 }
 
 var _ entitlementBroadcaster = (*websocket.Hub)(nil)
@@ -37,21 +45,77 @@ var _ entitlements.SessionNotifier = (*EntitlementNotifier)(nil)
 // The same adapter carries billing's seat events.
 var _ billing.SeatNotifier = (*EntitlementNotifier)(nil)
 
-// EntitlementNotifier adapts *websocket.Hub to entitlements.SessionNotifier so
-// entitlements.OnTierChange can push entitlements_changed + force-disconnect
-// without the entitlements package importing websocket. Exported + constructed
-// here so future live callers (#1303 redemption, #1306 Stripe webhook) inject it
-// into OnTierChange; it has no live caller in #1297 (matches OnTierChange's own
-// build-ahead pattern from PR #1681).
+// Compile-time proof the adapter is a valid entitlements.ServerTierNotifier.
+var _ entitlements.ServerTierNotifier = (*EntitlementNotifier)(nil)
+var _ entitlements.TierChangeEventPublisher = (*EntitlementNotifier)(nil)
+var _ entitlements.LocalVersionRecorder = (*EntitlementNotifier)(nil)
+
+func websocketOutgoingMessage(data map[string]any) websocket.OutgoingMessage {
+	return websocket.OutgoingMessage{Type: "entitlements_changed", Data: data}
+}
+
+// EntitlementNotifier adapts *websocket.Hub (plus optional NATS fan-out and
+// per-replica version watermark) to entitlements.SessionNotifier,
+// billing.SeatNotifier, entitlements.ServerTierNotifier,
+// entitlements.TierChangeEventPublisher, and entitlements.LocalVersionRecorder
+// without the entitlements package importing websocket.
 type EntitlementNotifier struct {
-	hub entitlementBroadcaster
-	log *logger.Logger
+	hub       entitlementBroadcaster
+	log       *logger.Logger
+	nats      *natsclient.Client
+	hmacKey   []byte
+	watermark *EntitlementWatermark
 }
 
 // NewEntitlementNotifier builds the adapter. The concrete *websocket.Hub passed
 // by router wiring satisfies entitlementBroadcaster; tests inject a fake.
 func NewEntitlementNotifier(hub entitlementBroadcaster, log *logger.Logger) *EntitlementNotifier {
 	return &EntitlementNotifier{hub: hub, log: log}
+}
+
+// NewEntitlementNotifierWithNATS builds an adapter that publishes versioned
+// tier-change events to NATS and shares watermark with the replica's subscriber.
+func NewEntitlementNotifierWithNATS(
+	hub entitlementBroadcaster,
+	natsClient *natsclient.Client,
+	jwtSecret string,
+	watermark *EntitlementWatermark,
+	log *logger.Logger,
+) *EntitlementNotifier {
+	return &EntitlementNotifier{
+		hub:       hub,
+		log:       log,
+		nats:      natsClient,
+		hmacKey:   entitlements.DeriveTierChangeHMACKey(jwtSecret),
+		watermark: watermark,
+	}
+}
+
+// PublishTierChange publishes a signed entitlements.tier_changed NATS envelope.
+// Returns entitlements.ErrNATSUnavailable when NATS is not configured, and an
+// error when the connection is currently disconnected/reconnecting so the caller
+// executes local synchronous delivery instead of relying on reconnect buffering.
+func (n *EntitlementNotifier) PublishTierChange(_ context.Context, userID uuid.UUID, changeVersion int64, isDowngrade bool) error {
+	if n == nil || n.nats == nil {
+		return entitlements.ErrNATSUnavailable
+	}
+	if !n.nats.IsConnected() {
+		return errors.New("entitlements: nats connection unavailable; falling back locally")
+	}
+	raw, err := entitlements.SignTierChangeEnvelope(n.hmacKey, userID, changeVersion, isDowngrade, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	return n.nats.Publish(entitlements.NATSSubjectTierChanged, json.RawMessage(raw))
+}
+
+// RecordLocalTierChangeVersion records a locally fallen-back version in the
+// replica watermark so a delayed NATS echo does not double-act.
+func (n *EntitlementNotifier) RecordLocalTierChangeVersion(userID uuid.UUID, changeVersion int64, isDowngrade bool) {
+	if n == nil || n.watermark == nil {
+		return
+	}
+	n.watermark.Record(userID, changeVersion, isDowngrade, time.Now().UTC())
 }
 
 // DisconnectUserContext bounds the downgrade enqueue by the notification budget.
@@ -83,6 +147,32 @@ func (n *EntitlementNotifier) BroadcastEntitlementsContext(ctx context.Context, 
 	return n.hub.BroadcastToUserContext(ctx, userID, websocket.OutgoingMessage{Type: "entitlements_changed", Data: data})
 }
 
+// BroadcastServerTierChangedContext pushes a server_tier_changed event to all
+// clients subscribed to the server.
+func (n *EntitlementNotifier) BroadcastServerTierChangedContext(ctx context.Context, serverID uuid.UUID, oldTier, newTier string) bool {
+	return n.hub.BroadcastToServerContext(ctx, serverID, websocket.OutgoingMessage{
+		Type: "server_tier_changed",
+		Data: map[string]any{
+			"server_id":     serverID.String(),
+			"tier":          newTier,
+			"previous_tier": oldTier,
+		},
+	})
+}
+
+// NotifyAfterburnerPoolUpdated pushes an afterburner_pool_updated event
+// (IDs and state only) to all clients subscribed to serverID.
+func (n *EntitlementNotifier) NotifyAfterburnerPoolUpdated(ctx context.Context, serverID, poolID uuid.UUID, state string) bool {
+	return n.hub.BroadcastToServerContext(ctx, serverID, websocket.OutgoingMessage{
+		Type: "afterburner_pool_updated",
+		Data: map[string]any{
+			"server_id": serverID.String(),
+			"pool_id":   poolID.String(),
+			"state":     state,
+		},
+	})
+}
+
 // newViolationRecorder builds #1308's misbehaviour recorder. Its threshold
 // resync rides the same entitlements_changed push as a tier change, through
 // this file's adapter, and reads the tier through the SAME cache the upload
@@ -99,4 +189,30 @@ func newViolationRecorder(
 	events securityevent.Emitter,
 ) *entitlements.ViolationRecorder {
 	return entitlements.NewViolationRecorder(rdb, log, tiers, NewEntitlementNotifier(hub, log), events)
+}
+
+func wireEntitlementFanout(
+	db *sql.DB,
+	hub entitlementBroadcaster,
+	natsClient *natsclient.Client,
+	cfg *config.Config,
+	watermark *EntitlementWatermark,
+	voicePermEnforcer interface{ AddCloseHook(func()) },
+	log *logger.Logger,
+) (*EntitlementNotifier, error) {
+	if watermark == nil {
+		watermark = NewEntitlementWatermark()
+	}
+	notifier := NewEntitlementNotifierWithNATS(hub, natsClient, cfg.JWTSecret, watermark, log)
+	if natsClient == nil {
+		return notifier, nil
+	}
+	sub := NewEntitlementNATSSubscriber(db, hub, natsClient, cfg.JWTSecret, cfg.InstanceType, watermark, log)
+	if err := sub.Subscribe(); err != nil {
+		return nil, fmt.Errorf("subscribe to entitlement NATS fan-out: %w", err)
+	}
+	if voicePermEnforcer != nil {
+		voicePermEnforcer.AddCloseHook(sub.Close)
+	}
+	return notifier, nil
 }

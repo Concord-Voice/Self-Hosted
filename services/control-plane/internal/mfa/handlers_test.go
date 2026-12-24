@@ -275,8 +275,8 @@ func TestTOTPDisableNotEnabled(t *testing.T) {
 		"password": testPassword,
 	}, testhelpers.AuthHeaders(user.AccessToken))
 
-	// Should return 404 or similar since TOTP not set up
-	assert.Contains(t, []int{http.StatusNotFound, http.StatusBadRequest}, w.Code)
+	// Disabling a missing factor is an idempotent cleanup.
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 // --- Backup Codes ---
@@ -653,6 +653,7 @@ func TestListRecoveryRequestsEmpty(t *testing.T) {
 func TestRespondToRecoveryRequestNotFound(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "recreqresp")
+	testhelpers.TrustSession(t, ts.DB, user.ID, user.AccessToken)
 	w := ts.DoRequest("POST", urlRecoveryRequests+"/nonexistent/respond", map[string]any{"action": "reject", "protocol_version": 2}, testhelpers.AuthHeaders(user.AccessToken))
 	require.Equal(t, 404, w.Code, w.Body.String())
 }
@@ -1390,6 +1391,8 @@ func TestVerifyWithEmailCode(t *testing.T) {
 	user := ts.CreateTestUser(t, "verifyemail")
 	enrollTOTP(t, ts, user)
 
+	_, syncErr := ts.DB.Exec(`UPDATE users SET mfa_methods='{totp,email}' WHERE id=$1`, user.ID)
+	require.NoError(t, syncErr)
 	// Enable email MFA via Redis
 	ctx := context.Background()
 	ts.Redis.Set(ctx, fmt.Sprintf(redisEmailSMSEnabled, user.ID), "1", 0)
@@ -1576,12 +1579,44 @@ func TestListTrustedDevicesAfterDesignate(t *testing.T) {
 	assert.Len(t, devices, 1)
 }
 
+// TestListTrustedDevicesOmitsMachineID proves the list never returns the
+// machine identifier a responder check is keyed on; only the designating
+// response tells a device its own value.
+func TestListTrustedDevicesOmitsMachineID(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "listdevnomachine")
+	const machineID = "c2d3e4f5-a6b7-4890-abcd-ef1234567890"
+	headers := testhelpers.AuthHeaders(user.AccessToken)
+	headers.Set(headerMachineID, machineID)
+	headers.Set(headerDeviceName, "My Desktop")
+	designated := ts.DoRequest("POST", urlTrustedDevices, map[string]interface{}{
+		"password":    testPassword,
+		"device_name": "My Desktop",
+	}, headers)
+	require.Equal(t, http.StatusOK, designated.Code, designated.Body.String())
+	require.Contains(t, designated.Body.String(), machineID, "the designate response is unchanged")
+
+	w := ts.DoRequest("GET", urlTrustedDevices, nil, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NotContains(t, w.Body.String(), "machine_id")
+	require.NotContains(t, w.Body.String(), machineID)
+	var body struct {
+		Devices []map[string]any `json:"devices"`
+	}
+	testhelpers.ParseJSON(t, w, &body)
+	require.Len(t, body.Devices, 1)
+	for _, key := range []string{"id", "device_name", "designated_at", "last_seen_at"} {
+		require.Contains(t, body.Devices[0], key)
+	}
+}
+
 // --- ListRecoveryRequests (more paths) ---
 
 func TestRespondToRecoveryRequestApprove(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "recoveryv2")
 	r, offer, approve := recoveryV2Fixture(t, ts, user.ID)
+	testhelpers.TrustSession(t, ts.DB, user.ID, user.AccessToken)
 	route := urlRecoveryRequests + "/" + r.RequestID + respondSuffix
 	headers := testhelpers.AuthHeaders(user.AccessToken)
 	w := ts.DoRequest("POST", route, actionV2Map(offer), headers)
@@ -1594,6 +1629,7 @@ func TestRespondToRecoveryRequestReject(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "recoveryv2")
 	r, offer, approve := recoveryV2Fixture(t, ts, user.ID)
+	testhelpers.TrustSession(t, ts.DB, user.ID, user.AccessToken)
 	route := urlRecoveryRequests + "/" + r.RequestID + respondSuffix
 	headers := testhelpers.AuthHeaders(user.AccessToken)
 	_ = offer
@@ -2321,29 +2357,30 @@ func TestEmailSmsVerifyNoPendingCode(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
 
-// --- Email/SMS Verify: Hardened mode missing SMS code ---
+// A historical recovery default must not prevent independent email enrollment.
 
-func TestEmailSmsVerifyHardenedMissingSms(t *testing.T) {
+func TestEmailSmsVerifyLegacyRecoveryAllowsEmailEnrollment(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "hardsms")
 	enrollTOTP(t, ts, user)
 
-	// Enable hardened mode
+	// Retain the historical recovery setting without opting into sign-in pairing.
 	_, err := ts.DB.Exec(`UPDATE users SET recovery_hardened = TRUE WHERE id = $1`, user.ID)
 	require.NoError(t, err)
 
 	ctx := context.Background()
 	ts.Redis.Set(ctx, fmt.Sprintf(redisEmailSmsSetup, user.ID), "123456", 10*time.Minute)
 
-	// Provide only email, missing sms
+	// Verify the email factor alone.
 	w := ts.DoRequest("POST", urlEmailSmsVerify, map[string]interface{}{
 		"codes": map[string]string{"email": "123456"},
 	}, testhelpers.AuthHeaders(user.AccessToken))
 
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var body map[string]interface{}
-	testhelpers.ParseJSON(t, w, &body)
-	assert.Contains(t, body["error"], "Hardened mode")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var paired, legacy bool
+	require.NoError(t, ts.DB.QueryRow(`SELECT email_phone_hardened,recovery_hardened FROM users WHERE id=$1`, user.ID).Scan(&paired, &legacy))
+	assert.False(t, paired)
+	assert.True(t, legacy)
 }
 
 // --- Email/SMS Verify: Hardened mode missing email code ---
@@ -2780,12 +2817,15 @@ func TestRespondToRecoveryRequestNotOwner(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "recoveryv2")
 	r, offer, approve := recoveryV2Fixture(t, ts, user.ID)
+	testhelpers.TrustSession(t, ts.DB, user.ID, user.AccessToken)
 	route := urlRecoveryRequests + "/" + r.RequestID + respondSuffix
 	headers := testhelpers.AuthHeaders(user.AccessToken)
 	_ = offer
 	_ = approve
 	_ = headers
 	other := ts.CreateTestUser(t, "recoveryother")
+	// The other account's own trusted device still cannot see this request.
+	testhelpers.TrustSession(t, ts.DB, other.ID, other.AccessToken)
 	w := ts.DoRequest("POST", route, map[string]any{"action": "reject", "protocol_version": 2}, testhelpers.AuthHeaders(other.AccessToken))
 	require.Equal(t, 404, w.Code, w.Body.String())
 }
@@ -2796,6 +2836,7 @@ func TestRespondToRecoveryRequestAlreadyResponded(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "recoveryv2")
 	r, offer, approve := recoveryV2Fixture(t, ts, user.ID)
+	testhelpers.TrustSession(t, ts.DB, user.ID, user.AccessToken)
 	route := urlRecoveryRequests + "/" + r.RequestID + respondSuffix
 	headers := testhelpers.AuthHeaders(user.AccessToken)
 	w := ts.DoRequest("POST", route, actionV2Map(offer), headers)
@@ -2812,6 +2853,7 @@ func TestRespondToRecoveryRequestApproveWithoutPayload(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "recoveryv2")
 	r, offer, approve := recoveryV2Fixture(t, ts, user.ID)
+	testhelpers.TrustSession(t, ts.DB, user.ID, user.AccessToken)
 	route := urlRecoveryRequests + "/" + r.RequestID + respondSuffix
 	headers := testhelpers.AuthHeaders(user.AccessToken)
 	_ = offer
@@ -3054,9 +3096,8 @@ func TestTOTPDisableNotEnrolledIdempotent(t *testing.T) {
 
 // --- TOTP Disable: undecryptable stored secret ---
 
-// decryptErrorBody is what the disable handler writes when the stored TOTP
-// secret cannot be decrypted.
-const decryptErrorBody = "MFA verification failed because of a server error. Contact support if this continues."
+// decryptErrorBody deliberately matches the opaque step-up failure response.
+const decryptErrorBody = "Verification failed"
 
 // A stored secret that cannot be decrypted must refuse the disable with the
 // same error body whether its nonce is the wrong length or it was sealed
@@ -3798,6 +3839,7 @@ func TestRespondToRecoveryRequestBadBase64Payload(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "recoveryv2")
 	r, offer, approve := recoveryV2Fixture(t, ts, user.ID)
+	testhelpers.TrustSession(t, ts.DB, user.ID, user.AccessToken)
 	route := urlRecoveryRequests + "/" + r.RequestID + respondSuffix
 	headers := testhelpers.AuthHeaders(user.AccessToken)
 	_ = offer
@@ -3810,6 +3852,7 @@ func TestRespondToRecoveryRequestBadBase64PubKey(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "recoveryv2")
 	r, offer, approve := recoveryV2Fixture(t, ts, user.ID)
+	testhelpers.TrustSession(t, ts.DB, user.ID, user.AccessToken)
 	route := urlRecoveryRequests + "/" + r.RequestID + respondSuffix
 	headers := testhelpers.AuthHeaders(user.AccessToken)
 	_ = approve
@@ -3836,6 +3879,7 @@ func TestListRecoveryRequestsWithData(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "recoverylist")
 	r, _, _ := recoveryV2Fixture(t, ts, user.ID)
+	testhelpers.TrustSession(t, ts.DB, user.ID, user.AccessToken)
 	w := ts.DoRequest("GET", urlRecoveryRequests, nil, testhelpers.AuthHeaders(user.AccessToken))
 	require.Equal(t, 200, w.Code, w.Body.String())
 	var body struct {
@@ -3924,6 +3968,7 @@ func TestEmailSmsVerifyEmptyCodes(t *testing.T) {
 func TestEmailSmsVerifySuccess(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "emsmsok")
+	enrollTOTP(t, ts, user) // email joins an inline factor (D1)
 
 	ctx := context.Background()
 	// Ensure recovery_hardened is false for this test
@@ -3943,9 +3988,9 @@ func TestEmailSmsVerifySuccess(t *testing.T) {
 	assert.Contains(t, verified, "email")
 }
 
-// --- EmailSmsVerify: Hardened mode requires both ---
+// Legacy recovery does not substitute for a valid enrollment code.
 
-func TestEmailSmsVerifyHardenedRequiresBoth(t *testing.T) {
+func TestEmailSmsVerifyLegacyRecoveryRequiresPendingEmail(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "emsmshardreq")
 
@@ -3958,11 +4003,11 @@ func TestEmailSmsVerifyHardenedRequiresBoth(t *testing.T) {
 	}, testhelpers.AuthHeaders(user.AccessToken))
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	// Pin the hardened-mode branch: the invalid-method 400 would also pass the
+	// Pin the missing-code branch: the invalid-method 400 would also pass the
 	// status check alone.
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
-	assert.Contains(t, body["error"], "Hardened mode requires both")
+	assert.Contains(t, body["error"], "No pending email code")
 }
 
 // --- WebAuthn Register Finish: No body ---
@@ -4204,6 +4249,7 @@ func TestTOTPSetup_StampsNonDefaultActiveVersion(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, urlTOTPSetup, bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Set("user_id", user.ID)
+	testhelpers.AttachUserIdentity(t, c, user.ID)
 
 	handler.TOTPSetup(c)
 	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
@@ -4360,6 +4406,7 @@ func invokeEmailSmsVerify(t *testing.T, h *mfa.Handler, userID, jsonBody string)
 	c.Request = httptest.NewRequest(http.MethodPost, urlEmailSmsVerify, bytes.NewBufferString(jsonBody))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Set("user_id", userID)
+	testhelpers.AttachUserIdentity(t, c, userID)
 
 	h.EmailSmsVerify(c)
 	return w
@@ -4624,6 +4671,7 @@ func TestEmailSmsVerifyUndoLeavesAMethodARetryTurnedOn(t *testing.T) {
 func TestEmailSmsVerifyLeavesANewerSetupCode(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "emsmsnewer")
+	enrollTOTP(t, ts, user) // email joins an inline factor (D1)
 	_, err := ts.DB.Exec(`UPDATE users SET recovery_hardened = FALSE WHERE id = $1`, user.ID)
 	require.NoError(t, err)
 	ctx := context.Background()

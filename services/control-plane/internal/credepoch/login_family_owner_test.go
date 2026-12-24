@@ -55,14 +55,14 @@ func ownerReason(t *testing.T, err error, reason lf.ErrorReason) {
 // observe even attempted mutations that a later SQL error would otherwise hide.
 func ownerMutationObserver(t *testing.T, db *sql.DB) func() int64 {
 	t.Helper()
-	_, err := db.Exec(`CREATE SEQUENCE epoch_test_mutation_seq MINVALUE 0 START 0;
+	_, err := testdb.AdminDB(t).Exec(`CREATE SEQUENCE epoch_test_mutation_seq MINVALUE 0 START 0;
  CREATE FUNCTION epoch_test_observe() RETURNS trigger LANGUAGE plpgsql AS $$
  BEGIN PERFORM nextval('epoch_test_mutation_seq'); RETURN NEW; END $$;
  CREATE TRIGGER epoch_test_user BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION epoch_test_observe();
  CREATE TRIGGER epoch_test_parent BEFORE INSERT OR UPDATE ON credential_epoch_voice_ejections FOR EACH ROW EXECUTE FUNCTION epoch_test_observe()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := db.Exec(`DROP TRIGGER epoch_test_user ON users; DROP TRIGGER epoch_test_parent ON credential_epoch_voice_ejections; DROP FUNCTION epoch_test_observe(); DROP SEQUENCE epoch_test_mutation_seq`)
+		_, err := testdb.AdminDB(t).Exec(`DROP TRIGGER epoch_test_user ON users; DROP TRIGGER epoch_test_parent ON credential_epoch_voice_ejections; DROP FUNCTION epoch_test_observe(); DROP SEQUENCE epoch_test_mutation_seq`)
 		require.NoError(t, err)
 	})
 	return func() int64 {
@@ -153,11 +153,11 @@ func TestLoginFamilyOwnerFailedFirstAttemptNeverResets(t *testing.T) {
 				require.NoError(t, op.CapturePreviousEpochTx(ctx, tx))
 				attempt = ownerTx(t, db)
 			case "SQL failure":
-				_, err = db.Exec(`CREATE FUNCTION epoch_test_fail_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'epoch-test-injected'; END $$;
+				_, err = testdb.AdminDB(t).Exec(`CREATE FUNCTION epoch_test_fail_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'epoch-test-injected'; END $$;
      CREATE TRIGGER epoch_test_fail BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION epoch_test_fail_update()`)
 				require.NoError(t, err)
 				t.Cleanup(func() {
-					_, err := db.Exec(`DROP TRIGGER epoch_test_fail ON users; DROP FUNCTION epoch_test_fail_update()`)
+					_, err := testdb.AdminDB(t).Exec(`DROP TRIGGER epoch_test_fail ON users; DROP FUNCTION epoch_test_fail_update()`)
 					require.NoError(t, err)
 				})
 			}
@@ -208,7 +208,7 @@ func TestLoginFamilyOwnerReturnedTupleOwnsFamiliesAndRetainsCompletedEvidence(t 
 	// Retained family evidence intentionally survives users/parent deletion; remove
 	// it explicitly before the baseline fixture's user cleanup.
 	t.Cleanup(func() {
-		_, err := testdb.ExecReplica(db, `TRUNCATE login_family_revocation_targets,login_family_sids,login_families,login_family_revocations CASCADE`)
+		_, err := testdb.ExecReplica(testdb.AdminDB(t), `TRUNCATE login_family_revocation_targets,login_family_sids,login_families,login_family_revocations CASCADE`)
 		require.NoError(t, err)
 	})
 	tx := ownerTx(t, db)
@@ -303,12 +303,12 @@ func TestLoginFamilyOwnerUsesReturningGenerationAndPreservesExistingParentAge(t 
 			} else {
 				// Database-side identity substitution distinguishes actual RETURNING from a
 				// separately generated locator that merely happens to look like a UUID.
-				_, err = db.Exec(`CREATE FUNCTION epoch_test_generation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.generation := 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'::uuid; RETURN NEW; END $$;
+				_, err = testdb.AdminDB(t).Exec(`CREATE FUNCTION epoch_test_generation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.generation := 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'::uuid; RETURN NEW; END $$;
      CREATE TRIGGER epoch_test_generation BEFORE INSERT ON credential_epoch_voice_ejections FOR EACH ROW EXECUTE FUNCTION epoch_test_generation()`)
 				require.NoError(t, err)
 				expected = uuid.MustParse("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
 				t.Cleanup(func() {
-					_, err := db.Exec(`DROP TRIGGER epoch_test_generation ON credential_epoch_voice_ejections; DROP FUNCTION epoch_test_generation()`)
+					_, err := testdb.AdminDB(t).Exec(`DROP TRIGGER epoch_test_generation ON credential_epoch_voice_ejections; DROP FUNCTION epoch_test_generation()`)
 					require.NoError(t, err)
 				})
 			}
@@ -352,7 +352,7 @@ func TestLoginFamilyOwnerFamilyTerminalizationRollsBackWithEpoch(t *testing.T) {
 	f, db, uid := ownerFence(t)
 	ctx := context.Background()
 	t.Cleanup(func() {
-		_, err := testdb.ExecReplica(db, `TRUNCATE login_family_revocation_targets,login_family_sids,login_families,login_family_revocations CASCADE`)
+		_, err := testdb.ExecReplica(testdb.AdminDB(t), `TRUNCATE login_family_revocation_targets,login_family_sids,login_families,login_family_revocations CASCADE`)
 		require.NoError(t, err)
 	})
 	tx := ownerTx(t, db)

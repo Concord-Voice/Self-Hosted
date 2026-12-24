@@ -8,14 +8,13 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMigration000084_UpDownReUp(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 
 	preferenceExists := migration000084TableExists(t, ts.DB, "presence_override_preferences")
@@ -44,7 +43,7 @@ func TestMigration000084_UpDownReUp(t *testing.T) {
 }
 
 func TestMigration000084_ConstraintsAndCascades(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 
 	assert.Equal(t, "user_id,category", migration000084PrimaryKeyColumns(t, ts.DB, "presence_override_preferences"))

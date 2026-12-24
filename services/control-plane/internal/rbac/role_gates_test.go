@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/backuphash"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
@@ -556,7 +557,7 @@ const rgCategoryOverrideSQL = `INSERT INTO category_permission_overrides (catego
 // override onto synced children with no gate (C11). An unmasked override, an
 // enrolled owner and an override on another server's channel stay assignable.
 // Kills: the override read removed from preCheckOwnerConferral AND from
-// unenrolledOwnerConferral (the Administrator row is assigned); the category
+// unenrolledOwnerConferral (the ManageChannels row is assigned); the category
 // arm dropped from roleOverrideAllowsQuery (the category row is assigned); the
 // same-server predicate dropped (the foreign row is refused).
 func TestRoleGate_RS4CountsOverrideAllows(t *testing.T) {
@@ -573,6 +574,16 @@ func TestRoleGate_RS4CountsOverrideAllows(t *testing.T) {
 		_, err := ts.DB.Exec(rgCategoryOverrideSQL, rgCategory(t, ts.DB, f.serverID), roleID, allow)
 		require.NoError(t, err)
 	}
+	// A linked chat's own rows confer nothing (#467 I1): the resolver reads its
+	// voice channel's. PR 569 review, Codex.
+	linkedChatOverride := func(t *testing.T, f rgFixture, roleID string, allow int64) {
+		ts.CreateChannelOverride(t, rgLinkedChat(t, ts, f.serverID), "role", roleID, allow, 0)
+	}
+	// AssignRole strips bit 62 from the role's channel rows before it writes
+	// member_roles, so a legacy bit-62 allow is never conferred.
+	legacyBit62Override := func(t *testing.T, f rgFixture, roleID string, allow int64) {
+		ts.CreateLegacyChannelOverride(t, ts.CreateTestChannel(t, f.serverID, "rs4"), "role", roleID, allow, 0)
+	}
 	cases := []struct {
 		name     string
 		enrolled bool
@@ -580,14 +591,19 @@ func TestRoleGate_RS4CountsOverrideAllows(t *testing.T) {
 		allow    int64
 		want     string
 	}{
-		{"channel override, Administrator", false, channelOverride, int64(rbac.PermAdministrator), rgEnrollment},
+		{"channel override, ManageChannels (masked, dangerous)", false, channelOverride, int64(rbac.PermManageChannels), rgEnrollment},
 		{"channel override, ManageAllMessages (masked, not D)", false, channelOverride,
 			int64(rbac.PermManageAllMessages), rgEnrollment},
-		{"category override, ManageDevResources", false, categoryOverride,
-			int64(rbac.PermManageDevResources), rgEnrollment},
+		{"category override, ManageChannels", false, categoryOverride,
+			int64(rbac.PermManageChannels), rgEnrollment},
 		{"channel override, unmasked bit", false, channelOverride, int64(rbac.PermSendMessages), rgOK},
-		{"enrolled owner keeps the bypass", true, channelOverride, int64(rbac.PermAdministrator), rgOK},
-		{"override on another server's channel", false, foreignChannelOverride, int64(rbac.PermAdministrator), rgOK},
+		{"enrolled owner keeps the bypass", true, channelOverride, int64(rbac.PermManageChannels), rgOK},
+		{"override on another server's channel", false, foreignChannelOverride, int64(rbac.PermManageChannels), rgOK},
+		{"dead row on a linked chat, ManageAllMessages", false, linkedChatOverride,
+			int64(rbac.PermManageAllMessages), rgOK},
+		{"legacy channel row, bit 62 only", false, legacyBit62Override, int64(rbac.PermAdministrator), rgOK},
+		{"legacy channel row, bit 62 and ManageAllMessages", false, legacyBit62Override,
+			int64(rbac.PermAdministrator | rbac.PermManageAllMessages), rgEnrollment},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -621,7 +637,7 @@ func TestRoleGate_RS4OverridePreCheckAndGuardEachRefuse(t *testing.T) {
 		ts.AddMemberToServer(t, f.serverID, target.ID, "member")
 		role := ts.CreateTestRole(t, f.serverID, "chanmod", 2, 0)
 		ts.CreateChannelOverride(t, ts.CreateTestChannel(t, f.serverID, "rs4"), "role", role,
-			int64(rbac.PermAdministrator), 0)
+			int64(rbac.PermManageChannels), 0)
 		hook.Arm([]string{guardStatementFragment}, nil, nil)
 		w := rgAssign(ts, f, f.owner.AccessToken, target.ID, role)
 		seen, _ := hook.Report()
@@ -636,7 +652,7 @@ func TestRoleGate_RS4OverridePreCheckAndGuardEachRefuse(t *testing.T) {
 		role := ts.CreateTestRole(t, f.serverID, "late-chanmod", 2, 0)
 		categoryID := rgCategory(t, ts.DB, f.serverID)
 		hook.Arm([]string{guardStatementFragment}, func() error {
-			_, err := ts.DB.Exec(rgCategoryOverrideSQL, categoryID, role, int64(rbac.PermAdministrator))
+			_, err := ts.DB.Exec(rgCategoryOverrideSQL, categoryID, role, int64(rbac.PermManageChannels))
 			return err
 		}, nil)
 		w := rgAssign(ts, f, f.owner.AccessToken, target.ID, role)
@@ -1016,4 +1032,137 @@ func TestRoleGate_DeleteRoleGraceCoversTheSameSessionOnly(t *testing.T) {
 	create := roleGateRoutes()[0]
 	assert.Equal(t, rgRequired, classifyRoleGate(create, create.do(ts, first, f, "")), "roles.create is always fresh")
 	assert.False(t, create.applied(t, ts.DB, f.serverID, ""))
+}
+
+// rgBusyRoute is one gated rbac route driven straight at its handler, so the
+// test can install a verifier that reports a busy backup-code check.
+type rgBusyRoute struct {
+	name     string
+	method   string
+	okStatus int
+	call     func(h *rbac.Handler, c *gin.Context)
+	params   func(f ogFixture) gin.Params
+	body     func(f ogFixture, code string) any
+	applied  func(t *testing.T, ts *testhelpers.TestServer, f ogFixture) bool
+}
+
+func rgBusyRoutes() []rgBusyRoute {
+	roles := roleGateRoutes()
+	overrides := overrideGateRoutes()
+	role := func(i int, call func(h *rbac.Handler, c *gin.Context)) rgBusyRoute {
+		r := roles[i]
+		return rgBusyRoute{
+			name: r.name, method: r.method, okStatus: r.okStatus, call: call,
+			params: func(f ogFixture) gin.Params {
+				return gin.Params{{Key: "id", Value: f.serverID}, {Key: "role_id", Value: f.roleID}}
+			},
+			body: func(_ ogFixture, code string) any { return r.body(code) },
+			applied: func(t *testing.T, ts *testhelpers.TestServer, f ogFixture) bool {
+				return r.applied(t, ts.DB, f.serverID, f.roleID)
+			},
+		}
+	}
+	// An override route sends allow 18|33: the any-rank bits are
+	// the dangerous-grant bits that reach the override request arm.
+	override := func(i int, parent func(f ogFixture) string, call func(h *rbac.Handler, c *gin.Context)) rgBusyRoute {
+		r := overrides[i]
+		return rgBusyRoute{
+			name: r.name, method: http.MethodPut, okStatus: http.StatusOK, call: call,
+			params: func(f ogFixture) gin.Params { return gin.Params{{Key: "id", Value: parent(f)}} },
+			body:   func(f ogFixture, code string) any { return ogBody(f.roleID, arMutePair, 0, code) },
+			applied: func(t *testing.T, ts *testhelpers.TestServer, f ogFixture) bool {
+				return r.rows(t, ts, f, arMutePair) == 1
+			},
+		}
+	}
+	return []rgBusyRoute{
+		role(0, (*rbac.Handler).CreateRole),
+		role(1, (*rbac.Handler).UpdateRole),
+		role(2, (*rbac.Handler).DeleteRole),
+		override(0, func(f ogFixture) string { return f.channelID }, (*rbac.Handler).UpsertChannelOverride),
+		override(1, func(f ogFixture) string { return f.categoryID }, (*rbac.Handler).UpsertCategoryOverride),
+	}
+}
+
+func (r rgBusyRoute) do(t *testing.T, ts *testhelpers.TestServer, h *rbac.Handler, f ogFixture, code string) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(r.body(f, code))
+	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Params = r.params(f)
+	c.Set("user_id", f.owner.ID)
+	c.Request = httptest.NewRequest(r.method, "/", bytes.NewReader(body))
+	ts.AttachActorIdentity(t, c, f.owner.ID)
+	r.call(h, c)
+	return w
+}
+
+// The override routes are driven with allow 18|33: bits 62, 25 and 4 cannot
+// reach the gate through them (the #452 PR 1 catalog refuses those bits
+// first), but bits 33-35 are catalog bits and reach the request arm
+// (any-rank D-P3). The fixture's channel and synced child are voice
+// channels, so that allow lands once verified. The role routes guard the
+// same set.
+//
+// A busy backup-code check judged nothing, so on every gated rbac route it is
+// a 503 with Retry-After: 1 that writes nothing and leaves the shared budget
+// where it was. Busy answers past the budget's limit never become 429; a wrong
+// code afterwards costs exactly one attempt, and the right code still lands.
+// Kills: the busy refund dropped from any of the five routes (the budget
+// climbs and the sixth busy request answers 429).
+func TestRoleGate_BusyVerificationRefundsTheAttempt(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	for _, r := range rgBusyRoutes() {
+		t.Run(r.name, func(t *testing.T) { runBusyVerificationCase(t, ts, r) })
+	}
+}
+
+// runBusyVerificationCase is TestRoleGate_BusyVerificationRefundsTheAttempt's
+// case for one route, on a fresh enforcing fixture with an enrolled owner.
+func runBusyVerificationCase(t *testing.T, ts *testhelpers.TestServer, r rgBusyRoute) {
+	t.Helper()
+	const accept = "246810"
+	f := newOGVoiceFixture(t, ts, true, true)
+	verifier := &testhelpers.FakeMFAVerifier{Err: fmt.Errorf("verify: %w", backuphash.ErrBusy)}
+	log := logger.New("test")
+	cache := rbac.NewPermissionCache(ts.Redis)
+	h := rbac.NewHandler(ts.DB, log, ts.Redis, websocket.NewHub(ts.DB, ts.Redis), rbac.NewResolver(ts.DB, cache, log), cache, nil)
+	h.SetMFAVerifier(verifier)
+
+	for i := 0; i <= stepup.BudgetLimit; i++ {
+		before := rgBudget(t, ts.Redis, f.owner.ID)
+		w := r.do(t, ts, h, f, accept)
+		require.Equal(t, http.StatusServiceUnavailable, w.Code, "busy attempt %d: %s", i+1, w.Body.String())
+		assert.True(t, rgSameJSON(w.Body.String(),
+			fmt.Sprintf(`{"error":%q,"verification_busy":true}`, stepup.ErrMsgVerificationBusy)), w.Body.String())
+		assert.Equal(t, "1", w.Header().Get("Retry-After"))
+		assert.Equal(t, before, rgBudget(t, ts.Redis, f.owner.ID), "a busy check costs no attempt")
+		assert.False(t, r.applied(t, ts, f), "a busy check writes nothing")
+	}
+	require.Equal(t, stepup.BudgetLimit+1, verifier.Calls(), "every busy request reached the verifier")
+
+	verifier.Err = nil
+	verifier.AcceptCode = accept
+	w := r.do(t, ts, h, f, rgWrongCode)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	assert.Equal(t, 1, rgBudget(t, ts.Redis, f.owner.ID), "a wrong code burns exactly one attempt")
+	assert.False(t, r.applied(t, ts, f))
+
+	w = r.do(t, ts, h, f, accept)
+	require.Equal(t, r.okStatus, w.Code, w.Body.String())
+	assert.True(t, r.applied(t, ts, f), "the right code lands")
+	assert.Equal(t, 0, rgBudget(t, ts.Redis, f.owner.ID), "a verified commit clears the budget")
+}
+
+// rgLinkedChat creates a voice channel and its linked chat, the row
+// createLinkedTextChannel inserts, and returns the chat's id.
+func rgLinkedChat(t *testing.T, ts *testhelpers.TestServer, serverID string) string {
+	t.Helper()
+	voiceID := ts.CreateVoiceChannel(t, serverID, "rs4-voice")
+	chatID := uuid.NewString()
+	_, err := ts.DB.Exec(`INSERT INTO channels (id, server_id, name, type, linked_voice_channel_id, position)
+		VALUES ($1, $2, 'rs4-voice', 'text', $3, 1)`, chatID, serverID, voiceID)
+	require.NoError(t, err)
+	return chatID
 }

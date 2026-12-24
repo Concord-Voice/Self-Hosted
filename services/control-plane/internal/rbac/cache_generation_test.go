@@ -66,7 +66,7 @@ func TestPermissionCache_AbsentGenerationSeedsAndSkips(t *testing.T) {
 	assert.Equal(t, rbac.PermKick, got)
 	raw, err := ts.Redis.Get(ctx, "perm:s-absent:u-absent").Result()
 	require.NoError(t, err)
-	assert.Equal(t, fmt.Sprintf("2|%d|%s|%s", int64(rbac.PermKick), tags.User, tags.Server), raw)
+	assert.Equal(t, fmt.Sprintf("3|%d|%s|%s", int64(rbac.PermKick), tags.User, tags.Server), raw)
 }
 
 // Seeding never overwrites a generation another writer created (SET NX).
@@ -135,7 +135,7 @@ func TestPermissionCache_BumpMakesEntriesMiss(t *testing.T) {
 	assert.False(t, ok, "a server bump reaches every member's entry")
 }
 
-// I-4: a bare integer (the pre-#3453 format) and every malformed v2 shape miss.
+// I-4: a bare integer (the pre-#3453 format) and every malformed v3 shape miss.
 func TestPermissionCache_UnrecognizedValueIsAMiss(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	cache := rbac.NewPermissionCache(ts.Redis)
@@ -144,19 +144,19 @@ func TestPermissionCache_UnrecognizedValueIsAMiss(t *testing.T) {
 
 	for _, value := range []string{
 		"12345",
-		"2|12345",
-		"2|12345|" + tags.User,
-		"2|x|" + tags.User + "|" + tags.Server,
-		"3|12345|" + tags.User + "|" + tags.Server,
-		"2|12345|" + tags.User + "|" + tags.Server + "|extra",
-		"2|12345||",
+		"3|12345",
+		"3|12345|" + tags.User,
+		"3|x|" + tags.User + "|" + tags.Server,
+		"2|12345|" + tags.User + "|" + tags.Server,
+		"3|12345|" + tags.User + "|" + tags.Server + "|extra",
+		"3|12345||",
 	} {
 		require.NoError(t, ts.Redis.Set(ctx, "perm:s-fmt:u-fmt", value, time.Minute).Err())
 		_, ok, got := cache.Get(ctx, "s-fmt", "u-fmt", "")
 		assert.False(t, ok, "value %q must miss", value)
 		assert.Equal(t, tags, got, "a miss still returns the generations it read")
 	}
-	require.NoError(t, ts.Redis.Set(ctx, "perm:s-fmt:u-fmt", "2|12345|"+tags.User+"|"+tags.Server, time.Minute).Err())
+	require.NoError(t, ts.Redis.Set(ctx, "perm:s-fmt:u-fmt", "3|12345|"+tags.User+"|"+tags.Server, time.Minute).Err())
 	got, ok, _ := cache.Get(ctx, "s-fmt", "u-fmt", "")
 	require.True(t, ok, "control: the well-formed value is served")
 	assert.Equal(t, rbac.Permission(12345), got)

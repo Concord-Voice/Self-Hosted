@@ -297,6 +297,49 @@ var (
 	jpegSignature = []byte{0xFF, 0xD8, 0xFF}
 )
 
+// CheckInlineImageSize applies the upload path's size limits (validateDecodeDims)
+// to an image that is stored as sent and decoded only by clients. It reads
+// headers and never decodes pixels. Call it after IsAnimatedImage.
+func CheckInlineImageSize(raw []byte) error {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("media: failed to decode image config: %w", err)
+	}
+	if err := validateDecodeDims(cfg.Width, cfg.Height); err != nil {
+		return err
+	}
+	if format != "gif" {
+		return nil
+	}
+	return checkFirstGIFFrameSize(raw)
+}
+
+// checkFirstGIFFrameSize bounds a GIF's first frame. A browser grows the canvas
+// to a first frame larger than the logical screen, so the screen size alone does
+// not bound what a client allocates.
+func checkFirstGIFFrameSize(raw []byte) error {
+	pos, err := skipGIFHeaderAndGCT(raw)
+	if err != nil {
+		return err
+	}
+	for pos < len(raw) {
+		if raw[pos] == gifImageDescriptor {
+			_, width, height, err := scanGIFImageDescriptor(raw, pos+1)
+			if err != nil {
+				return err
+			}
+			return validateDecodeDims(width, height)
+		}
+		if raw[pos] != gifExtension {
+			break
+		}
+		if pos, err = scanGIFExtension(raw, pos+1); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("media: malformed gif: no image data")
+}
+
 // isAnimatedGIFStructure walks the GIF block list without decoding any pixels
 // and calls the image animated once its second frame parses. It stops there,
 // so the upload pipeline's frame and pixel budgets never apply: a 500-frame GIF

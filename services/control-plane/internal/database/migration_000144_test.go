@@ -28,7 +28,7 @@ import (
 // rejected everything would satisfy the refusal assertions alone, so the
 // controls are what make a pass meaningful rather than vacuous.
 func TestMigration000144_CrossServerRoleAssignment(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 
 	t.Run("the composite unique and FK constraints exist", func(t *testing.T) {
@@ -141,7 +141,8 @@ func TestMigration000144_CrossServerRoleAssignment(t *testing.T) {
 // sign bit on all five bitfield columns: constraining some would leave exactly
 // the asymmetry #2869 exists to remove.
 func TestMigration000144_PermissionBitfieldsRejectNegatives(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
+	migration144Without209(t, ts)
 	ctx := context.Background()
 
 	owner := ts.CreateTestUser(t, "mig144negowner")
@@ -221,7 +222,8 @@ func TestMigration000144_UpGuardsAndDenyNormalisation(t *testing.T) {
 	up := migrationReadFile(t, "../../migrations/000144_member_roles_server_composite_fk.up.sql")
 	down := migrationReadFile(t, "../../migrations/000144_member_roles_server_composite_fk.down.sql")
 
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
+	migration144Without209(t, ts)
 	ctx := context.Background()
 
 	owner := ts.CreateTestUser(t, "mig144guardowner")
@@ -392,5 +394,72 @@ func TestMigration000144_UpGuardsAndDenyNormalisation(t *testing.T) {
 
 	t.Run("up after down rebuilds exactly the original constraints", func(t *testing.T) {
 		assert.Equal(t, migrated, constraints(t))
+	})
+}
+
+// migration144Without209 takes migration 000209's catalog and no_admin CHECKs
+// out of the way for one test, by running its down migration, so the 000144
+// non-negative CHECKs and its up-migration normalisation are tested in
+// isolation: the catalog CHECKs would otherwise refuse every seed these tests
+// use (MaxInt64, a negative bitfield) before a 000144 constraint is reached.
+// The cleanup re-applies the 000209 up migration. It is registered before the
+// tests' own cleanups, which run first (LIFO) and put the 000144 schema back.
+func migration144Without209(t *testing.T, ts *testhelpers.TestServer) {
+	t.Helper()
+	ctx := context.Background()
+	up := migrationReadFile(t, "../../migrations/000209_channel_override_catalog.up.sql")
+	down := migrationReadFile(t, "../../migrations/000209_channel_override_catalog.down.sql")
+	applied := func() bool {
+		var n int
+		require.NoError(t, ts.DB.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM pg_constraint WHERE conname = 'channel_permission_overrides_allow_catalog'`).Scan(&n))
+		return n == 1
+	}
+	require.True(t, applied(), "the test database must be on the 000209 schema")
+	migration211Lifted(t, ts)
+	_, err := ts.DB.ExecContext(ctx, down)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if applied() {
+			return
+		}
+		if _, err := ts.DB.ExecContext(ctx, up); err != nil {
+			t.Errorf("cleanup: could not re-apply 000209: %v", err)
+		}
+	})
+}
+
+// migration211Lifted puts the shared test database back on the 000209 schema for
+// one test, by running 000211's down migration when it is applied: 000211 widens
+// 000209's catalog CHECKs and adds the any-rank parent and deny CHECKs, so a
+// historical test that seeds S bits (MaxInt64, -1) or re-runs 000209's up file
+// would otherwise meet 000211's constraints first, or replace its widened catalog
+// literal with the old one. The cleanup re-applies the 000211 up migration, which
+// reads the flags the down saved back from any_rank_rollback_state. It is
+// registered before the caller's own cleanups, which run first (LIFO), so the
+// 000209 schema is back by the time 000211 goes on top of it.
+func migration211Lifted(t *testing.T, ts *testhelpers.TestServer) {
+	t.Helper()
+	ctx := context.Background()
+	applied := func() bool {
+		var n int
+		require.NoError(t, ts.DB.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM pg_constraint WHERE conname = 'roles_permissions_any_rank_parent'`).Scan(&n))
+		return n == 1
+	}
+	if !applied() {
+		return
+	}
+	up := migrationReadFile(t, "../../migrations/000211_voice_any_rank_permissions.up.sql")
+	down := migrationReadFile(t, "../../migrations/000211_voice_any_rank_permissions.down.sql")
+	_, err := ts.DB.ExecContext(ctx, down)
+	require.NoError(t, err, "000211 down must lift cleanly before a historical test")
+	t.Cleanup(func() {
+		if applied() {
+			return
+		}
+		if _, err := ts.DB.ExecContext(ctx, up); err != nil {
+			t.Errorf("cleanup: could not re-apply 000211: %v", err)
+		}
 	})
 }

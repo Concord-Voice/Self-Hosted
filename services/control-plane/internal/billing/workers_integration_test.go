@@ -156,7 +156,7 @@ func TestOutbox_RowRemovalFailureIsLoggedAndRetried(t *testing.T) {
 	// A unique name per run: the test database is shared, and a fixed-name
 	// trigger left by a crashed run would block every later delete.
 	block := uniqueSQLName("test_block_outbox_delete")
-	_, err := env.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION ` + block + `() RETURNS trigger LANGUAGE plpgsql AS
 		$$ BEGIN RAISE EXCEPTION 'delete blocked by test'; END $$;
 		CREATE TRIGGER ` + block + ` BEFORE DELETE ON billing_erasure_outbox
@@ -168,7 +168,7 @@ func TestOutbox_RowRemovalFailureIsLoggedAndRetried(t *testing.T) {
 			return
 		}
 		dropped = true
-		_, derr := env.DB.Exec(`DROP TRIGGER ` + block + ` ON billing_erasure_outbox;
+		_, derr := ownerPool(t).Exec(`DROP TRIGGER ` + block + ` ON billing_erasure_outbox;
 			DROP FUNCTION ` + block + `()`)
 		require.NoError(t, derr)
 	}

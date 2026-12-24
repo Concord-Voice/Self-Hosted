@@ -1,12 +1,14 @@
 // Command authority-ceremony is the account-key authority's workstation tool
 // (#3593, DoR §2.16 and §4): it signs a delegation with the two product-root
 // primaries (LD-3, the 2-of-2 ceremony), a succession with the two recovery
-// keys (T2), and an operator intent with an operator YubiKey (LD-4). The
-// managed realm signs with YubiKeys on an operator workstation; a self-host
-// install signs with software keys in files (--key-file, D-218). It also
-// writes a realm's anchors file (make-anchors) and prints a trust file's
-// current delegation for scripts (show-trust). It is never built into a
-// server image (D-43).
+// keys (T2), and an operator intent with an operator YubiKey (LD-4). A realm
+// whose operator signs with hardware keys on a workstation uses YubiKeys; a
+// self-host install signs with software keys in files (--key-file, D-218). It also
+// writes a realm's anchors file (make-anchors), prints a trust file's
+// current delegation for scripts (show-trust), converts a 0.4.x self-host
+// realm's stored anchors and trust to contract v1r2 (convert-rev1) and prints
+// the contract revision it writes (version). It is never built into a server
+// image (D-43).
 package main
 
 import (
@@ -37,9 +39,11 @@ const usage = "usage: authority-ceremony sign-delegation --anchors <file> (--tru
 	"       authority-ceremony add-trust --anchors <file> (--trust <file> | --first) --signed <file> --out <file>\n" +
 	"       authority-ceremony operator-sign --intent <file> --key <hex point> [--slot <slot>] [--piv-tool <path>]\n" +
 	"       authority-ceremony make-anchors --spec <file> --out <file>\n" +
-	"       authority-ceremony show-trust --anchors <file> --trust <file>"
+	"       authority-ceremony show-trust --anchors <file> --trust <file>\n" +
+	"       authority-ceremony convert-rev1 --in <dir> --out <dir> [--slot <slot>] [--piv-tool <path> | --key-file <file>... [--yes]]\n" +
+	"       authority-ceremony version"
 
-// errUsage is exit 2; every other error is exit 1.
+// errUsage is exit 2; errNothingToDo is exit 3; every other error is exit 1.
 var errUsage = errors.New("usage")
 
 func main() {
@@ -58,7 +62,7 @@ type env struct {
 }
 
 // run dispatches a verb and returns the exit code: 0 done, 1 refused or
-// failed, 2 usage.
+// failed, 2 usage, 3 nothing to do (convert-rev1 on revision-2 input).
 func run(args []string, e env) int {
 	verb, rest := "", []string(nil)
 	if len(args) > 0 {
@@ -78,6 +82,10 @@ func run(args []string, e env) int {
 		err = makeAnchors(rest, e)
 	case "show-trust":
 		err = showTrust(rest, e)
+	case "convert-rev1":
+		err = convertRev1(rest, e)
+	case "version":
+		err = version(rest, e)
 	default:
 		err = errUsage
 	}
@@ -87,6 +95,9 @@ func run(args []string, e env) int {
 	case errors.Is(err, errUsage):
 		_, _ = fmt.Fprintln(e.errw, usage) // stderr is the only place to report to
 		return 2
+	case errors.Is(err, errNothingToDo):
+		_, _ = fmt.Fprintln(e.errw, err)
+		return 3
 	default:
 		_, _ = fmt.Fprintln(e.errw, "refused:", err)
 		return 1
@@ -247,7 +258,9 @@ func signSuccession(args []string, e env) error {
 	if err := c.run(); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(e.out, "wrote %s: generation %d to %d, digest %x\n", *outPath, m.PrevRootGen, m.NewRootGen, ac.Digest(msg))
+	_, err = fmt.Fprintf(e.out, "wrote %s: generation %d to %d, digest %x\n"+
+		"Destroy recovery keys A′ and B′ of generation %d once every shipped trust holds generation %d.\n",
+		*outPath, m.PrevRootGen, m.NewRootGen, ac.Digest(msg), m.PrevRootGen, m.NewRootGen)
 	return err
 }
 
@@ -411,8 +424,9 @@ var specFields = []string{"realm_id", "serial", "min_valid_serial", "product_roo
 
 // readStrict decodes the JSON file at path into v: every field in fields
 // must be present once, spelled exactly, and not null, and any other key is
-// refused. encoding/json alone would match a key in any case and let a later
-// duplicate win, so a spec could sign a value its reader never saw.
+// refused. Nothing but whitespace may follow the object. encoding/json alone
+// would match a key in any case and let a later duplicate win, so a spec could
+// sign a value its reader never saw.
 func readStrict(path string, fields []string, v any) error {
 	b, err := os.ReadFile(path) //nolint:gosec // G304: operator-supplied path
 	if err != nil {
@@ -445,7 +459,7 @@ func readStrict(path string, fields []string, v any) error {
 }
 
 // topLevelKeys returns the object's keys and raw values, refusing a key
-// given twice.
+// given twice and anything but whitespace after the closing brace.
 func topLevelKeys(b []byte) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
@@ -470,7 +484,7 @@ func topLevelKeys(b []byte) (map[string]json.RawMessage, error) {
 	if _, err := dec.Token(); err != nil {
 		return nil, err
 	}
-	if dec.More() {
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
 		return nil, errors.New("trailing data after the object")
 	}
 	return out, nil
@@ -486,7 +500,7 @@ func readSpec(path string) ([]byte, ac.Delegation, error) {
 	d := ac.Delegation{RealmID: s.RealmID, Serial: s.Serial, MinValidSerial: s.MinValidSerial,
 		ProductRootGen: s.ProductRootGen, NotBeforeMs: s.NotBeforeMs, NotAfterMs: s.NotAfterMs,
 		Scope: s.Scope, AcceptedVersions: s.AcceptedVersions, TauMs: s.TauMs, DeltaMs: s.DeltaMs, GMs: s.GMs,
-		CutoverAtMs: s.CutoverAtMs}
+		CutoverAtMs: s.CutoverAtMs, RequiredCaps: []string{}} // a v1 delegation lists no capability
 	for _, f := range []struct {
 		name string
 		in   []string
@@ -798,7 +812,7 @@ func makeAnchors(args []string, e env) error {
 	if err := readStrict(*specPath, anchorsFields, &s); err != nil {
 		return err
 	}
-	a := ac.Anchors{RealmID: s.RealmID}
+	a := ac.Anchors{RealmID: s.RealmID, RootGen: 0} // v1 anchors are generation 0
 	for _, f := range []struct {
 		name, in string
 		out      *[]byte
@@ -844,9 +858,13 @@ func showTrust(args []string, e env) error {
 		return fmt.Errorf("trust: %w", tr.Halted())
 	}
 	hw := tr.HighWater()
+	// primary_a and primary_b are the current generation's primaries, the
+	// keys sign-delegation requires: renew checks its key files against them,
+	// so a succession whose primaries are not installed fails before it signs.
+	pa, pb := tr.CurrentPrimaries()
 	p := &printer{w: e.out}
-	p.f("realm_id=%s\ngeneration=%d\nserial=%d\nmin_valid_serial=%d\nnot_before_ms=%d\nnot_after_ms=%d\n",
-		d.RealmID, hw.Gen, hw.Serial, hw.MinValid, d.NotBeforeMs, d.NotAfterMs)
+	p.f("realm_id=%s\ngeneration=%d\nserial=%d\nmin_valid_serial=%d\nnot_before_ms=%d\nnot_after_ms=%d\nprimary_a=%x\nprimary_b=%x\n",
+		d.RealmID, hw.Gen, hw.Serial, hw.MinValid, d.NotBeforeMs, d.NotAfterMs, pa, pb)
 	return p.err
 }
 

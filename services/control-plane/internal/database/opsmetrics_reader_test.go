@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -18,24 +17,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var opsMetricsReaderPasswordPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
-
 const (
 	opsMetricsReaderTestDatabaseURL = "OPS_METRICS_TEST_DATABASE_URL"
 	opsMetricsReaderFixtureRole     = "concord_ops_metrics_reader_0123456789abcdef0123456789abcdef"
 	opsMetricsReaderTestPassword    = "temporary_reader-password_123" // pragma: allowlist secret -- isolated test-only credential
 )
-
-func TestGenerateOpsMetricsReaderPassword(t *testing.T) {
-	first, err := generateOpsMetricsReaderPassword()
-	require.NoError(t, err)
-	second, err := generateOpsMetricsReaderPassword()
-	require.NoError(t, err)
-
-	assert.Regexp(t, opsMetricsReaderPasswordPattern, first)
-	assert.Regexp(t, opsMetricsReaderPasswordPattern, second)
-	assert.NotEqual(t, first, second)
-}
 
 func TestBuildOpsMetricsReaderURL(t *testing.T) {
 	//nolint:gosec // Fixed non-secret fixture.
@@ -344,11 +330,12 @@ func TestOpsMetricsReaderLoginIsRejectedByPeerDatabaseIntegration(t *testing.T) 
 	require.NoError(t, err)
 
 	peerURL := createOpsMetricsReaderPeerDatabase(ctx, t, adminDB, databaseURL)
-	require.NoError(t, activateOpsMetricsReaderLogin(ctx, adminDB, roleState.name, opsMetricsReaderTestPassword))
-
-	primaryReaderURL, err := buildOpsMetricsReaderURL(databaseURL, opsMetricsReaderTestPassword, roleState.name)
+	readerSecret, err := activateOpsMetricsReaderLogin(ctx, adminDB, roleState.name)
 	require.NoError(t, err)
-	peerReaderURL, err := buildOpsMetricsReaderURL(peerURL, opsMetricsReaderTestPassword, roleState.name)
+
+	primaryReaderURL, err := buildOpsMetricsReaderURL(databaseURL, readerSecret, roleState.name)
+	require.NoError(t, err)
+	peerReaderURL, err := buildOpsMetricsReaderURL(peerURL, readerSecret, roleState.name)
 	require.NoError(t, err)
 	primaryReader := openPinnedOpsMetricsReaderSession(ctx, t, primaryReaderURL)
 	peerReader, err := sql.Open("postgres", peerReaderURL)
@@ -378,8 +365,9 @@ func TestDisableOpsMetricsReaderLoginClosesConcurrentReconnectWindowIntegration(
 	roleState, err := inspectOpsMetricsReaderRole(ctx, adminDB)
 	require.NoError(t, err)
 
-	require.NoError(t, activateOpsMetricsReaderLogin(ctx, adminDB, roleState.name, opsMetricsReaderTestPassword))
-	readerURL, err := buildOpsMetricsReaderURL(databaseURL, opsMetricsReaderTestPassword, roleState.name)
+	readerSecret, err := activateOpsMetricsReaderLogin(ctx, adminDB, roleState.name)
+	require.NoError(t, err)
+	readerURL, err := buildOpsMetricsReaderURL(databaseURL, readerSecret, roleState.name)
 	require.NoError(t, err)
 
 	lockTx, err := adminDB.BeginTx(ctx, nil)
@@ -485,8 +473,11 @@ func TestEnsureOpsMetricsReaderLoginDisabledDoesNotAlterSafeRoleIntegration(t *t
 	require.Equal(t, "concord_ops_metrics_reconcile_test", currentUser)
 	require.NoError(t, EnsureOpsMetricsReaderLoginDisabled(ctx, limitedDB))
 
-	require.NoError(t, activateOpsMetricsReaderLogin(ctx, adminDB, roleState.name, opsMetricsReaderTestPassword))
-	assertPostgresPermissionDenied(t, EnsureOpsMetricsReaderLoginDisabled(ctx, limitedDB))
+	_, err = activateOpsMetricsReaderLogin(ctx, adminDB, roleState.name)
+	require.NoError(t, err)
+	// The wrapper refuses a caller without EXECUTE; the error carries a fixed
+	// reason, never the driver error.
+	assert.ErrorContains(t, EnsureOpsMetricsReaderLoginDisabled(ctx, limitedDB), "wrapper_refused")
 	require.NoError(t, EnsureOpsMetricsReaderLoginDisabled(ctx, adminDB))
 
 	var canLogin bool
@@ -514,8 +505,9 @@ func TestEnsureOpsMetricsReaderLoginDisabledDrainsAlreadyDisabledRoleIntegration
 	roleState, err := inspectOpsMetricsReaderRole(ctx, adminDB)
 	require.NoError(t, err)
 
-	require.NoError(t, activateOpsMetricsReaderLogin(ctx, adminDB, roleState.name, opsMetricsReaderTestPassword))
-	readerURL, err := buildOpsMetricsReaderURL(databaseURL, opsMetricsReaderTestPassword, roleState.name)
+	readerSecret, err := activateOpsMetricsReaderLogin(ctx, adminDB, roleState.name)
+	require.NoError(t, err)
+	readerURL, err := buildOpsMetricsReaderURL(databaseURL, readerSecret, roleState.name)
 	require.NoError(t, err)
 	readerSession := openPinnedOpsMetricsReaderSession(ctx, t, readerURL)
 
@@ -552,9 +544,18 @@ func prepareOpsMetricsReaderIntegrationSchema(ctx context.Context, t *testing.T,
 
 	_, err = db.ExecContext(ctx, opsMetricsReaderMigrationSQL(t, "000088_ops_metrics_reader.up.sql"))
 	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, opsMetricsReaderWrapperSQL(t))
+	require.NoError(t, err)
 	t.Cleanup(func() {
 		assert.NoError(t, DisableOpsMetricsReaderLogin(context.Background(), db))
-		_, cleanupErr := db.ExecContext(context.Background(), opsMetricsReaderMigrationSQL(t, "000088_ops_metrics_reader.down.sql"))
+		_, cleanupErr := db.ExecContext(context.Background(), `
+			DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_disable();
+			DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_enable();
+			DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_terminate();
+			DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_password_is_null();
+			DROP FUNCTION IF EXISTS public.concord_rt_ops_reader_renew();`)
+		assert.NoError(t, cleanupErr)
+		_, cleanupErr = db.ExecContext(context.Background(), opsMetricsReaderMigrationSQL(t, "000088_ops_metrics_reader.down.sql"))
 		assert.NoError(t, cleanupErr)
 		_, cleanupErr = db.ExecContext(context.Background(), opsMetricsReaderMigrationSQL(t, "000086_ops_metrics.down.sql"))
 		assert.NoError(t, cleanupErr)
@@ -631,6 +632,31 @@ func assertOpsMetricsReaderHasNoSessions(t *testing.T, adminDB *sql.DB, roleName
 		WHERE usename = $1
 	`, roleName).Scan(&sessionCount))
 	assert.Zero(t, sessionCount)
+}
+
+// opsMetricsReaderWrapperSQL returns the reader wrapper definitions exactly as
+// 000229 and 000230 write them (000230 replaces enable and adds renew). The
+// isolated reader database holds only 000086 and 000088, so the test installs
+// the wrappers without the runtime grants, and the owner calls them.
+func opsMetricsReaderWrapperSQL(t *testing.T) string {
+	t.Helper()
+	cut := func(text, from, to string) string {
+		start := strings.Index(text, from)
+		require.GreaterOrEqual(t, start, 0, from)
+		end := strings.Index(text[start:], to)
+		require.GreaterOrEqual(t, end, 0, to)
+		return text[start : start+end]
+	}
+	return cut(opsMetricsReaderMigrationSQL(t, "000229_cp_runtime_role.up.sql"),
+		"CREATE OR REPLACE FUNCTION public.concord_rt_ops_reader_disable()",
+		"REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_disable()") +
+		cut(opsMetricsReaderMigrationSQL(t, "000230_cp_runtime_reach_hardening.up.sql"),
+			"CREATE OR REPLACE FUNCTION public.concord_rt_ops_reader_enable()",
+			"REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_renew()") + `
+REVOKE ALL ON FUNCTION public.concord_rt_ops_reader_disable(), public.concord_rt_ops_reader_enable(),
+    public.concord_rt_ops_reader_terminate(), public.concord_rt_ops_reader_password_is_null(),
+    public.concord_rt_ops_reader_renew() FROM PUBLIC;
+`
 }
 
 func opsMetricsReaderMigrationSQL(t *testing.T, name string) string {

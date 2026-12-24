@@ -32,12 +32,12 @@ func TestMigration000077_AdminAuthSchema(t *testing.T) {
 // under SET LOCAL ROLE concord_admin_rt an INSERT succeeds but UPDATE and DELETE
 // are denied. This is the load-bearing security property of #1688's audit log.
 func TestMigration000077_AuditLogIsAppendOnly(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	_, cleanup := testhelpers.SetupTestDB(t)
 	defer cleanup()
 	ctx := context.Background()
 
 	// INSERT under the restricted role succeeds.
-	insTx, err := db.BeginTx(ctx, nil)
+	insTx, err := ownerPool(t).BeginTx(ctx, nil)
 	require.NoError(t, err)
 	_, err = insTx.ExecContext(ctx, `SET LOCAL ROLE concord_admin_rt`)
 	require.NoError(t, err)
@@ -47,7 +47,7 @@ func TestMigration000077_AuditLogIsAppendOnly(t *testing.T) {
 	require.NoError(t, insTx.Commit())
 
 	// UPDATE under the restricted role is denied by Postgres.
-	updTx, err := db.BeginTx(ctx, nil)
+	updTx, err := ownerPool(t).BeginTx(ctx, nil)
 	require.NoError(t, err)
 	_, err = updTx.ExecContext(ctx, `SET LOCAL ROLE concord_admin_rt`)
 	require.NoError(t, err)
@@ -57,7 +57,7 @@ func TestMigration000077_AuditLogIsAppendOnly(t *testing.T) {
 	require.NoError(t, updTx.Rollback())
 
 	// DELETE under the restricted role is denied by Postgres.
-	delTx, err := db.BeginTx(ctx, nil)
+	delTx, err := ownerPool(t).BeginTx(ctx, nil)
 	require.NoError(t, err)
 	_, err = delTx.ExecContext(ctx, `SET LOCAL ROLE concord_admin_rt`)
 	require.NoError(t, err)

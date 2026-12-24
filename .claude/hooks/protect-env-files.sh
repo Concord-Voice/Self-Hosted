@@ -38,7 +38,7 @@ if [[ -z "$FILE_PATH" ]] && [[ -n "$COMMAND" ]]; then
     exit 0
 fi
 
-[ -z "$FILE_PATH" ] && exit 0
+[[ -z "$FILE_PATH" ]] && exit 0
 
 # Block .env files (but allow .env.example)
 BASE="${FILE_PATH##*/}"

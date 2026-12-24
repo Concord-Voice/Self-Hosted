@@ -77,9 +77,6 @@ func TestCheckBindingProofRefusesWhatItsCallersRuleOut(t *testing.T) {
 		"root not in root_index": func(f bindProofFixture) {
 			f.c.head.RootIndex = nil
 		},
-		"unparseable recover_index": func(f bindProofFixture) {
-			f.c.head.RecoverIndex = []string{"x." + b64s(rnd(48))}
-		},
 	}
 	for name, mut := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -93,12 +90,17 @@ func TestCheckBindingProofRefusesWhatItsCallersRuleOut(t *testing.T) {
 func TestCheckBindingProofRecoverIndexClauses(t *testing.T) {
 	f := newBindProofFixture(t, 2, 4, 3)
 	key := Digest(f.c.pb.bind.RecoveryKey)
+	b := f.c.pb.bind
 	f.c.head.RecoverIndex = []string{RecoverRecord(2, rnd(48))}
-	require.Equal(t, ReasonOK, checkBindingProof(f.c), "B at the activated recover's own seq is at least it")
+	require.Equal(t, ReasonOK, checkRecoverIndex(f.c.head, b), "B at the activated recover's own seq is at least it")
 	f.c.head.RecoverIndex = []string{RecoverRecord(3, rnd(48))}
-	require.Equal(t, ReasonTransitionInvalid, checkBindingProof(f.c), "position below an activated recover")
+	require.Equal(t, ReasonTransitionInvalid, checkRecoverIndex(f.c.head, b), "position below an activated recover")
+	require.Equal(t, ReasonOK, checkBindingProof(f.c), "check 6's position clause is not a selection check (E3-06)")
 	f.c.head.RecoverIndex = []string{RecoverRecord(1, key)}
-	require.Equal(t, ReasonTransitionInvalid, checkBindingProof(f.c), "a key an activated recover burned")
+	require.Equal(t, ReasonTransitionInvalid, checkRecoverIndex(f.c.head, b), "a key an activated recover burned")
+	require.Equal(t, ReasonOK, checkBindingProof(f.c), "check 6's key clause is not a selection check (E3-06)")
+	f.c.head.RecoverIndex = []string{"x." + b64s(rnd(48))}
+	require.Equal(t, ReasonTransitionInvalid, checkRecoverIndex(f.c.head, b), "an unparseable recover_index record")
 }
 
 func TestRootByDigest(t *testing.T) {
@@ -120,4 +122,47 @@ func TestCheckPendingRecoveryKey(t *testing.T) {
 	require.Equal(t, ReasonBadSignature, checkPendingRecoveryKey(c))
 	c.head.PendingRecoveryKey = nil
 	require.Equal(t, ReasonTransitionInvalid, checkPendingRecoveryKey(c), "a head with no pending recover has no row 21")
+}
+
+// E3-06: result n is a pending recover, and n+1, issued at or
+// after n's anb and built on H_act, is a recover that replays n's binding
+// proof. Under H_pend n never activated, so the key is not burned and the
+// proof passes, but the result describes H_act's post-state and checkPost
+// refuses it. H_act passes every selection check, R3 selects it, and check
+// 6's key clause then refuses the burned key: transition_invalid, never
+// hypothesis_conflict.
+func TestE3_06RecoverReusingBurnedKey(t *testing.T) {
+	v := vectorOf(t, "neg/e3-06/recover-reuses-burned-key", "bundle-verify")
+	tr, r := trustOf(t, v)
+	require.Equal(t, ReasonOK, r)
+	prev := prevHeadOf(t, v)
+	bundle := mustB64(t, v.BytesB64)
+	pb, r := parseBundle(bundle)
+	require.Equal(t, ReasonOK, r)
+	pp, r := headPub(prev)
+	require.Equal(t, ReasonOK, r)
+	prevRes, err := DecodeResult(prev.HeadResult)
+	require.NoError(t, err)
+	dels := tr.delegations(pb.res.DelegationGen, pb.res.DelegationSerial)
+	require.NotEmpty(t, dels)
+	hs := hypotheses(pp, pb.res.IssuedAtMs)
+	require.Len(t, hs, 2, "n is raw pending and n+1 is issued at or after its anb")
+	for _, h := range hs {
+		head, move := formHypothesis(prev, prevRes, h)
+		c := &bundleCtx{t: tr, head: head, pb: pb, f: h.p, act: h.act, del: dels[0], move: move}
+		got := c.match()
+		require.Equal(t, 20, c.row.N, "row 20 is admitted under both hypotheses")
+		if h.act {
+			require.Equal(t, ReasonOK, got, "H_act passes every selection check")
+			require.Equal(t, ReasonTransitionInvalid, checkRecoverIndex(c.head, pb.bind), "n's activation burned the key")
+			continue
+		}
+		require.Equal(t, ReasonOK, checkBindingProof(c), "under H_pend the key is not burned")
+		post := checkPost(c.row, c.f, rowCtx{in: pb.intent, res: pb.res, outcomeP: pb.res.State == StatePending,
+			segment: segmentOf(c.head, c.f.Root), bindingSegment: c.bindingSegment})
+		require.NotEqual(t, ReasonOK, post, "H_pend fails checkPost: the result is H_act's post-state")
+		require.Equal(t, post, got)
+	}
+	_, got := VerifyBundle(tr, hwOf(v.HW), prev, bundle, nil)
+	require.Equal(t, ReasonTransitionInvalid, got)
 }

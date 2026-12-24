@@ -685,7 +685,7 @@ func TestActivityService_GenerationMismatchNeverClearsSuccessor(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Empty(t, delivery.plans)
-		assert.Len(t, store.gets, 1)
+		assert.Len(t, store.gets, 2)
 		require.Len(t, store.activeChecks, 1)
 		assert.Equal(t, store.getState.SourceToken, store.activeChecks[0].token)
 		assert.Equal(t, store.getState.SourceVersion, store.activeChecks[0].version)
@@ -711,18 +711,20 @@ func TestActivityService_GenerationMismatchNeverClearsSuccessor(t *testing.T) {
 		assert.Equal(t, 1, delivery.disconnectAllCalls)
 	})
 
-	t.Run("clear missing generation disconnects all", func(t *testing.T) {
+	t.Run("clear missing generation clears the audience and badge holders", func(t *testing.T) {
 		service, _, store, delivery, _ := newActivityServiceFixture(CategoryPrivateCall)
 		store.deleteResult = false
 
 		err := service.ClearPrivateCall(context.Background(), activityServiceSender, privateActivityScope(), nil, nil)
 
 		require.NoError(t, err)
-		assert.Empty(t, delivery.plans)
+		require.Len(t, delivery.plans, 1)
+		assert.Equal(t, map[uuid.UUID]bool{activityServiceViewer: true}, delivery.plans[0].ClearRecipients)
+		assert.Equal(t, []Category{CategoryPrivateCall}, delivery.endedClears)
 		assert.Len(t, store.gets, 1)
 		assert.Empty(t, store.activeChecks)
 		assert.Empty(t, delivery.disconnects)
-		assert.Equal(t, 1, delivery.disconnectAllCalls)
+		assert.Zero(t, delivery.disconnectAllCalls)
 	})
 
 	t.Run("clear malformed stored state disconnects all and returns error", func(t *testing.T) {
@@ -1709,6 +1711,9 @@ func (s *activityServiceStoreStub) CompareAndDelete(
 
 type activityServiceDeliveryStub struct {
 	plans              []DeliveryPlan
+	holderClears       []Category
+	endedClears        []Category
+	holderClearErr     error
 	disconnects        []map[uuid.UUID]bool
 	disconnectAllCalls int
 	deliverErr         error
@@ -1723,6 +1728,16 @@ type activityServiceDeliveryStub struct {
 	disconnectContexts         []context.Context
 	disconnectAllContextErrors []error
 	disconnectAllContexts      []context.Context
+}
+
+func (d *activityServiceDeliveryStub) ClearHiddenSenderBadge(_ uuid.UUID, category Category) error {
+	d.holderClears = append(d.holderClears, category)
+	return d.holderClearErr
+}
+
+func (d *activityServiceDeliveryStub) ClearEndedSenderBadge(_ uuid.UUID, category Category) error {
+	d.endedClears = append(d.endedClears, category)
+	return d.holderClearErr
 }
 
 type activityServiceClearThenDisconnectStub struct {

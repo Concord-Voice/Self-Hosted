@@ -12,15 +12,63 @@
 
 readonly BACKUP_PG_SERVICE=postgres
 readonly BACKUP_HELPER_IMAGE=concordvoice-postgres:16-alpine
+readonly BACKUP_MAX_ARCHIVES=24
+readonly BACKUP_RESERVE_BYTES=$((1024 * 1024 * 1024))
 
 _backup_fail() { printf 'selfhost-backup: %s\n' "$1" >&2; return 1; }
+_backup_is_root() { [[ "$(id -u)" == 0 ]]; }  # seam the tests replace
+_backup_owner_uid() { stat -c %u -- "$1"; }   # seam the tests replace
+
+# _restore_owner — restore runs as root (#220), but its final up and health
+# must not: files they create (the deploy lock included) would become
+# root-owned. Resolve the deploy directory's owner, or refuse unless that owner
+# is a named non-root user. Sets RESTORE_OWNER and RESTORE_OWNER_HOME.
+_restore_owner() {
+  local dir="${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}" uid name='' home=''
+  RESTORE_OWNER='' RESTORE_OWNER_HOME=''
+  if uid="$(_backup_owner_uid "$dir" 2>/dev/null)" && [[ "$uid" =~ ^[0-9]+$ && "$uid" != 0 ]]; then
+    IFS=: read -r name _ _ _ _ home _ < <(getent passwd "$uid") || name=''
+  fi
+  if [[ -z "$name" || -z "$home" ]]; then
+    _backup_fail "restore starts the stack as the owner of $dir, and that owner is root or unknown"
+    printf '  Make %s owned by the user who runs concord-selfhost up (not root), then re-run restore.\n' "$dir" >&2
+    return 1
+  fi
+  RESTORE_OWNER="$name" RESTORE_OWNER_HOME="$home"
+}
+
+# _restore_as_owner VERB — run concord-selfhost VERB as RESTORE_OWNER, with
+# that user's groups (docker) and home, from the project root.
+_restore_as_owner() {
+  (
+    cd -- "$PROJECT_ROOT" || exit 1
+    runuser -u "$RESTORE_OWNER" -- env HOME="$RESTORE_OWNER_HOME" \
+      "${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}/concord-selfhost" "$1"
+  )
+}
+
+# _backup_git ARGS... — git on the deploy checkout. As root it runs as the
+# deploy owner: git refuses a repository another user owns unless SUDO_UID
+# names that owner, and root must not load the owner's git config anyway.
+_backup_git() {
+  if _backup_is_root; then
+    [[ -n "${RESTORE_OWNER:-}" ]] || _restore_owner >/dev/null 2>&1 || true
+    if [[ -n "${RESTORE_OWNER:-}" ]]; then
+      runuser -u "$RESTORE_OWNER" -- git -C "$PROJECT_ROOT" "$@"
+      return
+    fi
+  fi
+  git -C "$PROJECT_ROOT" "$@"
+}
 
 # _backup_release — identity a restore must match. A git checkout uses its
 # commit, since one VERSION spans many commits and schemas; a packaged install
-# without git uses VERSION. Unknown identity refuses restore.
+# without git uses VERSION. A checkout whose commit cannot be read prints
+# nothing, never VERSION, so restore refuses instead of comparing a version
+# with a commit.
 _backup_release() {
-  if git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    git -C "$PROJECT_ROOT" rev-parse HEAD 2>/dev/null
+  if [[ -e "$PROJECT_ROOT/.git" ]]; then
+    _backup_git rev-parse HEAD 2>/dev/null
   elif [[ -f "$PROJECT_ROOT/VERSION" ]]; then
     tr -d '[:space:]' <"$PROJECT_ROOT/VERSION"
   fi
@@ -68,6 +116,63 @@ _backup_prepare_dir() {
     || { _backup_fail 'backup directory must be owned by this user with no group or other access (0700)'; return 1; }
 }
 
+_backup_archive_count() (
+  local entry name count=0
+  shopt -s nullglob
+  for entry in "$1"/*; do
+    name="${entry##*/}"
+    [[ "$name" =~ ^concord-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz$ && -f "$entry" && ! -L "$entry" ]] \
+      && count=$((count + 1))
+  done
+  printf '%s\n' "$count"
+)
+
+_backup_pg_bytes() {
+  compose exec -T "$BACKUP_PG_SERVICE" psql -U concord -d concord -Atc "SELECT pg_database_size('concord')"
+}
+
+_backup_minio_bytes() {
+  docker run --rm --network none -u 0 -v "$(_backup_minio_volume):/data:ro" \
+    --entrypoint du "$BACKUP_HELPER_IMAGE" -sb /data
+}
+
+_backup_available_bytes() {
+  local report
+  # No pipefail here: a failing df must not look like an empty answer.
+  report="$(df -PB1 -- "$1")" || return 1
+  printf '%s\n' "$report" | awk 'END { print $4 }'
+}
+
+# _backup_admit checks retention and staging headroom before any data copy.
+_backup_admit() {
+  local out="$1" pg minio=0 available count
+  count="$(_backup_archive_count "$out")" || { _backup_fail 'cannot count existing backups'; return 1; }
+  [[ "$count" =~ ^[0-9]+$ && "$count" -lt "$BACKUP_MAX_ARCHIVES" ]] \
+    || { _backup_fail 'backup archive limit reached'; return 1; }
+  pg="$(_backup_pg_bytes)" || { _backup_fail 'cannot determine database size'; return 1; }
+  if [[ "$SELFHOST_STORAGE_MODE_RESOLVED" == bundled ]]; then
+    minio="$(_backup_minio_bytes)" || { _backup_fail 'cannot determine bundled storage size'; return 1; }
+    minio="${minio%%[[:space:]]*}"
+  fi
+  available="$(_backup_available_bytes "$out")" || { _backup_fail 'cannot determine free space'; return 1; }
+  local gate_rc=0
+  python3 - "$pg" "$minio" "$available" "$BACKUP_RESERVE_BYTES" <<'PY' || gate_rc=$?
+import re, sys
+values = sys.argv[1:]
+if not all(re.fullmatch(r"[0-9]+", value) for value in values):
+    sys.exit(2)  # a size probe returned something that is not a byte count
+source = int(values[0]) + int(values[1])
+required = source * 2 + int(values[3])
+if int(values[2]) < required:
+    sys.exit(1)  # genuinely not enough free space
+PY
+  case "$gate_rc" in
+    0) ;;
+    2) _backup_fail 'a backup size or free-space probe returned a value that is not numeric'; return 1 ;;
+    *) _backup_fail 'insufficient free space for backup staging'; return 1 ;;
+  esac
+}
+
 _backup_run() {
   local out="$1" stage release
   BACKUP_LAST_NAME=''
@@ -75,6 +180,7 @@ _backup_run() {
   release="$(_backup_release)" && [[ -n "$release" ]] || { _backup_fail 'release identity unavailable'; return 1; }
   [[ -f "$PROJECT_ROOT/.env" ]] || { _backup_fail 'no .env: nothing installed to back up'; return 1; }
   _backup_prepare_dir "$out" || return 1
+  _backup_admit "$out" || return 1
   stage="$(umask 077; mktemp -d "$out/.staging.XXXXXX")" || { _backup_fail 'cannot create staging'; return 1; }
   local rc=0
   _backup_body "$out" "$stage" "$release" || rc=$?
@@ -137,6 +243,20 @@ verb_restore() {
   done
   [[ -n "$archive" ]] || { _backup_fail 'restore needs an archive path'; return 1; }
   (( confirm )) || { _backup_fail 'restore replaces the database and stored files; re-run with --confirm'; return 1; }
+  # Restore runs as root (#220): it reads the root-only owner-password secret
+  # itself, never from argv or output. It restores only an archive made by
+  # this same release; to undo an update, restore with the earlier release.
+  if ! _backup_is_root; then
+    local json_flag=''
+    (( json )) && json_flag=' --json'
+    # `|| true`: callers run under errexit, and _backup_fail returns 1, which
+    # would exit before the sudo line prints.
+    _backup_fail 'restore must be run as root (use sudo):' || true
+    printf '    sudo %q restore %q --confirm%s\n' "${SCRIPT_DIR:-$PROJECT_ROOT/infrastructure/deploy}/concord-selfhost" \
+      "$archive" "$json_flag" >&2
+    return 1
+  fi
+  _restore_owner || return 1
   if (( json )); then
     _restore_run "$archive" >&2 || rc=$?
     if (( rc == 0 )); then _backup_json true; else _backup_json false; fi
@@ -395,9 +515,14 @@ PY
       <"$stage/minio.tar" \
       || { _restore_incomplete 'MinIO restore failed after the database was restored'; return 1; }
   fi
-  echo 'Starting the stack...'
-  main up || return 1
-  main health || return 1
+  # Guarded up seeds the services network only for an empty project. An old
+  # stopped media container can also outlive its retirement in the restored DB.
+  # Remove the project containers and networks while keeping the named volumes.
+  compose down \
+    || { _restore_incomplete 'cannot remove restore containers before guarded startup. Backing services may remain'; return 1; }
+  echo "Starting the stack as $RESTORE_OWNER..."
+  _restore_as_owner up || return 1
+  _restore_as_owner health || return 1
   echo 'Restore complete. Every user must sign in again. Password, MFA, key, invite and ownership-transfer changes made after this backup were rolled back; re-apply them (see the restore runbook).'
 }
 

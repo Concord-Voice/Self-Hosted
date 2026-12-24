@@ -15,8 +15,7 @@ import (
 // role/user SBAC overrides in one fresh database query.
 func (r *Resolver) FilterVisibleUserIDsForChannelFresh(
 	ctx context.Context,
-	serverID string,
-	channelID string,
+	serverID, channelID string,
 	candidateUserIDs []string,
 ) (viewerIDs []string, returnErr error) {
 	return filterVisibleUserIDsForChannel(ctx, r.db, serverID, channelID, candidateUserIDs)
@@ -27,8 +26,7 @@ func (r *Resolver) FilterVisibleUserIDsForChannelFresh(
 func (r *Resolver) FilterVisibleUserIDsForChannelTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	serverID string,
-	channelID string,
+	serverID, channelID string,
 	candidateUserIDs []string,
 ) (viewerIDs []string, returnErr error) {
 	return filterVisibleUserIDsForChannel(ctx, tx, serverID, channelID, candidateUserIDs)
@@ -48,16 +46,27 @@ type channelViewerQueryer interface {
 func filterVisibleUserIDsForChannel(
 	ctx context.Context,
 	queryer channelViewerQueryer,
-	serverID string,
-	channelID string,
+	serverID, channelID string,
 	candidateUserIDs []string,
 ) (viewerIDs []string, returnErr error) {
 	if len(candidateUserIDs) == 0 {
 		return []string{}, nil
 	}
 
+	// target is the channel's authority: its voice channel for a linked chat,
+	// else the channel itself (#467). A link to anything but a voice channel of
+	// $1 yields no target, and so no viewers (D15).
 	const query = `
-		WITH candidates AS (
+		WITH target AS (
+			SELECT p.id, p.type
+			FROM channels c
+			JOIN channels p
+			  ON p.id = COALESCE(c.linked_voice_channel_id, c.id)
+			 AND p.server_id = $1
+			 AND (c.linked_voice_channel_id IS NULL OR p.type = 'voice')
+			WHERE c.id = $2 AND c.server_id = $1
+		),
+		candidates AS (
 			SELECT DISTINCT candidate_id AS user_id
 			FROM unnest($3::uuid[]) AS supplied(candidate_id)
 		),
@@ -80,14 +89,14 @@ func filterVisibleUserIDsForChannel(
 		role_overrides AS (
 			SELECT members.user_id,
 			       COALESCE(BIT_OR(cpo.allow), 0) AS role_allow,
-			       COALESCE(BIT_OR(cpo.deny), 0) AS role_deny
+			       COALESCE(BIT_OR(` + expandedChannelDenySQL + `), 0) AS role_deny
 			FROM members
 			LEFT JOIN member_roles mr
 			  ON mr.server_id = $1 AND mr.user_id = members.user_id
 			LEFT JOIN roles override_roles
 			  ON override_roles.id = mr.role_id AND override_roles.server_id = $1
 			LEFT JOIN channel_permission_overrides cpo
-			  ON cpo.channel_id = $2
+			  ON cpo.channel_id = (SELECT target.id FROM target)
 			 AND cpo.target_type = 'role'
 			 AND cpo.target_id = override_roles.id
 			GROUP BY members.user_id
@@ -95,17 +104,17 @@ func filterVisibleUserIDsForChannel(
 		user_overrides AS (
 			SELECT members.user_id,
 			       COALESCE(BIT_OR(cpo.allow), 0) AS user_allow,
-			       COALESCE(BIT_OR(cpo.deny), 0) AS user_deny
+			       COALESCE(BIT_OR(` + expandedChannelDenySQL + `), 0) AS user_deny
 			FROM members
 			LEFT JOIN channel_permission_overrides cpo
-			  ON cpo.channel_id = $2
+			  ON cpo.channel_id = (SELECT target.id FROM target)
 			 AND cpo.target_type = 'user'
 			 AND cpo.target_id = members.user_id
 			GROUP BY members.user_id
 		)
 		SELECT members.user_id
 		FROM members
-		JOIN channels c ON c.id = $2 AND c.server_id = $1
+		CROSS JOIN target
 		JOIN servers s ON s.id = $1
 		JOIN base_permissions bp ON bp.user_id = members.user_id
 		JOIN role_overrides ro ON ro.user_id = members.user_id
@@ -120,7 +129,7 @@ func filterVisibleUserIDsForChannel(
 						| uo.user_allow
 					) & ~uo.user_deny
 				) &
-				CASE WHEN c.type = 'voice' THEN $6::bigint ELSE $5::bigint END
+				CASE WHEN target.type = 'voice' THEN $6::bigint ELSE $5::bigint END
 				!= 0
 			)
 		ORDER BY members.user_id

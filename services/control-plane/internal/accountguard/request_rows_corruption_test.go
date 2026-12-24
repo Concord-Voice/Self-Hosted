@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountguard/decide"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -55,7 +56,7 @@ func TestRequestStoreLoadRejectsMalformedPersistedRows(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tx := requestTx(t, f.db)
+			tx := requestTx(t, testdb.AdminDB(t)) // DDL needs the owner (#220)
 			for _, check := range tc.dropChecks {
 				_, err := tx.ExecContext(t.Context(), `ALTER TABLE account_pending_requests DROP CONSTRAINT `+check)
 				require.NoError(t, err)

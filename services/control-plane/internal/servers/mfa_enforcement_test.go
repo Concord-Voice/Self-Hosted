@@ -130,7 +130,7 @@ func setupMFAEnforcementEnvWithDB(t *testing.T, routerDB *sql.DB) *mfaEnv {
 	}
 	router, hub, natsClient, opsRuntime, enforcer, _, closePresence, _, _, _, err := api.NewRouter(
 		t.Context(), routerDB, rdb, cfg, nil, logger.NewWithWriter(logs),
-		api.RouterDependencies{PresenceHistory: history, SecurityEvents: recorder},
+		api.RouterDependencies{DisableAdministratorOverrideCleanup: true, PresenceHistory: history, SecurityEvents: recorder},
 	)
 	require.NoError(t, err)
 	if natsClient != nil {

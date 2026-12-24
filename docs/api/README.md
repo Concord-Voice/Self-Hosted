@@ -81,6 +81,16 @@ The response bodies, security alternatives, header requirements, and error
 shapes are canonical in [openapi.yaml](./openapi.yaml). Keep client integrations
 bound to those operation definitions rather than duplicating them here.
 
+### Email and phone verification
+
+A boolean `email_phone_hardened` in `GET /mfa/status` signals support for independent settings. Use `POST /mfa/email-sms/disable` with `method` set to `email` to keep the verified phone. Older servers can remove both. Use `PUT /mfa/recovery-hardened` with `scope` set to `email_phone` and the desired `enabled` value to pair or separate the factors. Both changes require the usual settings verification. Enabling pairing requires both factors to be eligible for sign-in, plus an authenticator app or security key that is not reserved for recovery, so that the user can still sign in when phone delivery is unavailable. Recovery also requires both while paired. Turning off pairing restores the independent recovery preference, even if delivery is unavailable. The `recovery_hardened` response reports the effective recovery requirement. It never implies paired sign-in.
+
+While paired, the server returns `409 Conflict` if you try to remove either method, reserve either for recovery only, lower the recovery requirement, or reserve or remove the last authenticator app or security key available for sign-in. Turn off pairing before making those changes.
+
+When the server offers `email_phone`, present one choice alongside the other offered methods. Request an email code at `POST /auth/mfa/email/send` and verify it at `POST /auth/mfa/verify` with method `email_phone`. The response `{"mfa_required":true,"next_method":"sms"}` means the challenge is still open. Keep its token, choose an offered route from `phone_mfa` and call `POST /auth/mfa/phone/send`. Verify the phone code with method `sms` and the same token. A different eligible method can still complete the challenge. Use `default_method` only when offered.
+
+Self-Hosted administrators can leave phone verification disabled. Text may arrive as RCS or SMS from the first attempt.
+
 ### Private DM Icon Reads
 
 `GET /media/dm-icons/{conversationId}` requires Bearer authentication and current
@@ -109,42 +119,40 @@ orientation aid, not the inventory.** For the authoritative list, run the extrac
 scripts/api/extract-routes.py --list
 ```
 
-It prints the union of supported operations from both surfaces and the
-`verify-openapi-coverage` CI job checks it against the router in both drift
-directions, so it cannot fall behind the way this table can.
-
-Counts measured on 2026-11-18: 305 operations use 27 tags in `openapi.yaml`
-(24 tags are declared in its top-level list), plus 4 `Admin Metrics` operations
-in `admin-metrics.openapi.yaml`: 309 supported operations across both surfaces.
+The extractor lists each supported operation once across the public and admin
+metrics APIs and prints the total. The `verify-openapi-coverage` CI job checks
+both APIs against the router. An operation can have multiple tags, so adding
+the counts below can count the same operation twice.
 
 | Tag | Ops | Representative paths | Auth |
 | --- | ---: | --- | --- |
-| Auth | 26 | `/auth/{register,login,refresh,logout,ws-ticket}`, `/auth/register/*`, `/auth/recovery/*`, `/auth/sso/{provider}/*`, `/auth/mfa/{verify,email/send}` | Mixed — public (rate-limited), refresh cookie or `X-Refresh-Token`, MFA challenge token, Bearer for `ws-ticket` |
-| MFA | 35 | `/mfa/{status,totp/*,webauthn/*,backup-codes/*,trusted-devices/*,recovery-*,backup-email,email-sms/*}` | Bearer |
-| Users | 21 | `/users/me`, `/users/me/{keys,password,preferences,security,saved-gifs,sso-identities,friend-organization}`, `/users/search`, `/users/{user_id}/{profile,public-key,friend-request-eligibility}` | Bearer |
+| Auth | 27 | `/auth/{register,login,refresh,logout,ws-ticket}`, `/auth/register/*`, `/auth/recovery/*`, `/auth/sso/{provider}/*`, `/auth/mfa/{verify,email/send}` | Mixed — public (rate-limited), refresh cookie or `X-Refresh-Token`, MFA challenge token, Bearer for `ws-ticket` |
+| MFA | 40 | `/mfa/{status,totp/*,webauthn/*,backup-codes/*,trusted-devices/*,recovery-*,backup-email,email-sms/*}` | Bearer |
+| Users | 23 | `/users/me`, `/users/me/{keys,password,preferences,link-preview-policy,security,saved-gifs,sso-identities,friend-organization}`, `/users/search`, `/users/{user_id}/{profile,public-key,friend-request-eligibility}` | Bearer |
 | Sessions | 4 | `/sessions`, `/sessions/{id}`, `/sessions/{revoke-all,revocation-mode}` | Bearer |
-| Servers | 22 | `/servers`, `/servers/{id}`, `/servers/unread-status`, `/servers/{id}/{roles,roles/{role_id},roles/reorder,permissions,audit-log,entitlements,mute-states,transfer-ownership}`, `/ownership/reverse/{token}` | Bearer |
+| Servers | 26 | `/servers`, `/servers/{id}`, `/servers/unread-status`, `/servers/{id}/{roles,roles/{role_id},roles/reorder,permissions,audit-log,entitlements,mute-states,transfer-ownership}`, `/ownership/reverse/{token}` | Bearer |
+| Directory | 7 | `/directory/servers`, `/servers/{id}/directory`, `/servers/{id}/directory/rotate-invite`, `/admin/directory/servers/*` | Mixed — public directory search, Bearer (`Manage Server` + MFA) for listing management, Admin token for moderation |
 | Members | 12 | `/servers/{id}/members`, `/servers/{id}/members/{userId}`, `/servers/{id}/bans`, `/servers/{id}/member-public-keys` | Bearer |
-| Invites | 7 | `/servers/{id}/invites`, `/invites/join`, `/invites/{code}`, `/invites/{code}/{icon,preview}` | Mixed — preview/icon public, the rest Bearer |
-| Channels | 14 | `/channels`, `/channels/{id}`, `/channels/{id}/{read,overrides}` | Bearer |
-| ChannelGroups | 8 | `/servers/{id}/channel-groups`, `/categories/{id}/overrides`, `/categories/{id}/overrides/{override_id}` | Bearer |
+| Invites | 10 | `/servers/{id}/invites`, `/servers/{id}/vanity-invite`, `/invites/join`, `/invites/{code}`, `/invites/{code}/{icon,preview}` | Mixed — preview/icon public, the rest Bearer |
+| Channels | 15 | `/channels`, `/channels/{id}`, `/channels/{id}/{read,overrides}`, `/channels/{id}/overrides/effective` | Bearer. Channel overrides, and their effective-permissions read: Manage Channels at server scope, or Manage Channel Permissions (bit 30) on the channel under the delegation rules (#452). PATCH and DELETE `/channels/{id}`: Manage Channels on the channel; a category move also needs it at server scope |
+| ChannelGroups | 9 | `/servers/{id}/channel-groups`, `/categories/{id}/overrides`, `/categories/{id}/overrides/{override_id}`, `/categories/{id}/overrides/effective` | Bearer. Category overrides, and their effective-permissions read, stay server-scope Manage Channels |
 | Messages | 13 | `/channels/{id}/messages`, `/channels/{id}/messages/bulk`, `/channels/{id}/pins`, `/messages/{id}` | Bearer |
 | DM | 31 | `/dm/conversations`, `/dm/conversations/{personal,group}`, `/dm/conversations/{id}/{hide,clear}`, `/dm/conversations/{id}/{messages,members,keys,read}` | Bearer |
 | Direct Messages | 2 | `/dm/conversations/{id}/members/{userId}` | Bearer — a stray tag spelling of `DM` in the spec, listed so the row count reconciles |
 | E2EE | 9 | `/e2ee/pending-keys`, `/channels/{id}/keys`, `/channels/{id}/rotate-key`, `/dm/conversations/{id}/rotate-key` | Bearer |
-| Voice | 30 | `/channels/{id}/voice/{join,participants}`, `/servers/{id}/voice/{userId}/{mute,deafen,move,disconnect,temp-access}`, `/dm/conversations/{id}/voice/{join,ring,decline,cancel,participants}` | Bearer |
+| Voice | 32 | `/channels/{id}/voice/{join,participants}`, `/servers/{id}/voice/{userId}/{mute,deafen,move,disconnect,temp-access}`, `/dm/conversations/{id}/voice/{join,ring,decline,cancel,participants}`, `/internal/voice/entitlements/resolve` | Bearer (HMAC service proof for `/internal/voice/*`) |
 | Media | 19 | `/media/{file_id}`, `/media/{attachments,avatars,banners,server-icons,server-banners,dm-icons}/…`, `/media/upload/{avatar,banner,attachment,server-icon,server-banner,dm-icon}`, `/media/upload/attachment/session/*` (chunked upload, #2157) | Mixed — DM-icon reads Bearer + current membership; public image reads remain public, uploads Bearer |
 | Friends | 6 | `/friends`, `/friends/request`, `/friends/request/{id}` | Bearer |
 | FriendCodes | 7 | `/friends/codes`, `/friends/codes/{code}`, `/friends/codes/{code}/{avatar,preview,claim}` | Mixed — preview/avatar public, the rest Bearer |
 | Presence | 8 | `/users/me/presence-history`, `/users/me/presence-history/settings` (Activity History), `/users/me/presence-overrides/{category}` (Custom Status) | Bearer; authenticated subject only |
-| Privacy | 3 | `/users/me/privacy`, `/privacy/erase-account` | Bearer |
+| Privacy | 4 | `/users/me/privacy`, `/privacy/erase-account`, `/privacy/erase-account/owned-servers` | Bearer |
 | Notifications | 2 | `/notifications/{mute,preferences}` | Bearer |
 | GIFs | 11 | `/klipy/gifs/{items,categories,trending}`, `/klipy/customer-id` | Bearer |
 | Age Verification | 2 | `/age/claim`, `/age/status` | Bearer + verified email |
 | Attestation | 4 | `/attestation/verify`, `/internal/attestation/publish/{binary,spa}` | Bearer |
 | Redemption | 2 | `/redeem`, `/admin/redemption/codes` | Bearer; the admin path additionally requires an admin token |
 | Feedback | 1 | `/feedback` | Bearer |
-| Platform | 18 | `/client/config`, `/server/capabilities`, `/entitlements`, `/subscriptions/me`, `/updates/{filename}` | Mixed — `client/config` and `server/capabilities` public (rate-limited), the rest Bearer |
+| Platform | 21 | `/client/config`, `/server/capabilities`, `/entitlements`, `/subscriptions/me`, `/updates/{filename}` | Mixed — `client/config` and `server/capabilities` public (rate-limited), the rest Bearer |
 | WebSocket | 1 | `/ws` | Ticket or Bearer |
 | Admin Metrics | 4 | `/admin/api/v1/*` — see [admin-metrics.openapi.yaml](./admin-metrics.openapi.yaml) | Admin token |
 

@@ -20,8 +20,7 @@ func (r *Repository) RecordCustomTextTransition(
 	ctx context.Context,
 	tx *sql.Tx,
 	userID uuid.UUID,
-	before CustomTextState,
-	after CustomTextState,
+	before, after CustomTextState,
 ) error {
 	before = normalizeCustomTextState(before)
 	after = normalizeCustomTextState(after)

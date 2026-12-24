@@ -593,7 +593,7 @@ func TestRevokeTemporaryChannelAccess_KeyPurgeFailureRollsBackAndRetries(t *test
 	require.NoError(t, mgr.Grant(context.Background(), serverID, channelID, mover.ID))
 	tgSeedChannelKey(t, ts.DB, channelID, mover.ID)
 	tgSeedPendingKeyRequest(t, ts.DB, channelID, mover.ID)
-	_, err := ts.DB.Exec(`
+	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_fail_temp_revoke_key_purge() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced temp revoke key purge failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -601,7 +601,7 @@ func TestRevokeTemporaryChannelAccess_KeyPurgeFailureRollsBackAndRetries(t *test
 		FOR EACH ROW EXECUTE FUNCTION test_fail_temp_revoke_key_purge()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, cleanupErr := ts.DB.Exec(`
+		_, cleanupErr := testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_temp_revoke_key_purge ON channel_keys;
 			DROP FUNCTION IF EXISTS test_fail_temp_revoke_key_purge()`)
 		if cleanupErr != nil {
@@ -616,7 +616,7 @@ func TestRevokeTemporaryChannelAccess_KeyPurgeFailureRollsBackAndRetries(t *test
 	assert.True(t, tgPendingKeyRequestExists(t, ts.DB, channelID, mover.ID))
 	assert.Zero(t, tgKeyRevocationCount(t, ts.DB, channelID))
 	require.NoError(t, func() error {
-		_, dropErr := ts.DB.Exec(`DROP TRIGGER test_fail_temp_revoke_key_purge ON channel_keys; DROP FUNCTION test_fail_temp_revoke_key_purge()`)
+		_, dropErr := testhelpers.AdminDB(t).Exec(`DROP TRIGGER test_fail_temp_revoke_key_purge ON channel_keys; DROP FUNCTION test_fail_temp_revoke_key_purge()`)
 		return dropErr
 	}())
 

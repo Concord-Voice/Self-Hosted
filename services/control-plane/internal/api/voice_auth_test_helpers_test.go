@@ -64,7 +64,7 @@ func newVoiceAuthRigState(t *testing.T, mintTime time.Time, state voiceAuthFixtu
 	db, cleanup := testdb.SetupTestDB(t)
 	t.Cleanup(cleanup)
 	// The fixture owns the isolated rollout/boot state; this is not activation.
-	_, err := testdb.ExecReplica(db, `TRUNCATE login_family_rollout,login_family_revocations,login_families,login_family_sids,voice_auth_connections,voice_enforcement_sessions,voice_auth_boot_fences CASCADE`)
+	_, err := testdb.ExecReplica(testdb.AdminDB(t), `TRUNCATE login_family_rollout,login_family_revocations,login_families,login_family_sids,voice_auth_connections,voice_enforcement_sessions,voice_auth_boot_fences CASCADE`)
 	require.NoError(t, err)
 	// Select the disposable singleton's initial state before the real mint.
 	// An active fixture is never changed back into a prepared fixture.
@@ -78,7 +78,7 @@ func newVoiceAuthRigState(t *testing.T, mintTime time.Time, state voiceAuthFixtu
 	}
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := testdb.ExecReplica(db, `TRUNCATE login_family_rollout,login_family_revocations,login_families,login_family_sids,voice_auth_connections,voice_enforcement_sessions,voice_auth_boot_fences CASCADE`)
+		_, err := testdb.ExecReplica(testdb.AdminDB(t), `TRUNCATE login_family_rollout,login_family_revocations,login_families,login_family_sids,voice_auth_connections,voice_enforcement_sessions,voice_auth_boot_fences CASCADE`)
 		require.NoError(t, err)
 		_, err = db.Exec(`INSERT INTO login_family_rollout(id) VALUES(true)`)
 		require.NoError(t, err)

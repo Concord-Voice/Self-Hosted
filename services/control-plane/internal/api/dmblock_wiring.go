@@ -107,8 +107,8 @@ func (n *dmBlockReconciliationNotifier) RoleChanged(ctx context.Context, convers
 }
 
 // KeyRevocation wakes the existing rotation coordinator after the topology
-// transaction commits. It is deliberately a cue, not a ledger entry: the
-// coordinator atomically records the revocation with successor wraps.
+// transaction commits. The ledger row was already committed with the removal,
+// so the cue follows a fence; the coordinator's successor claim completes it.
 func (n *dmBlockReconciliationNotifier) KeyRevocation(ctx context.Context, conversationID string, revokedEpoch int, reason string) error {
 	conversation, err := uuid.Parse(conversationID)
 	if err != nil || n == nil || n.hub == nil || revokedEpoch <= 0 || reason == "" {

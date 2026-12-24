@@ -648,6 +648,47 @@ run_case "a heading ending in ')' is not treated as a sentence" 0 "$r"
 # mis-fired on ordinary headings would turn that case red. Rule 5 reads only
 # '^### ' lines and never sees a '## [' heading at all.
 
+r=$(make_repo 0.2.20)
+seed_unreleased_promotable "$r" "A test candidate." "The beta has release notes." \
+  && commit_all "$r"
+promote_fixture "$r" 0.2.21-beta.1
+set_version "$r" 0.2.21-beta.1 && commit_all "$r"
+run_case "the promoter's exact beta heading satisfies the guard" 0 "$r"
+
+r=$(make_repo 0.2.21-beta.2)
+set_version "$r" 0.2.21-beta.10 && commit_all "$r"
+run_case "a higher beta number requires its own heading" 1 "$r"
+
+r=$(make_repo 0.2.21-beta.10)
+set_version "$r" 0.2.21-beta.2 && commit_all "$r"
+run_case "a lower beta number follows the revert path" 0 "$r"
+
+r=$(make_repo 0.2.21-beta.1)
+add_entry "$r" 0.2.21-beta.1 && commit_all "$r"
+set_version "$r" 0.2.21 && commit_all "$r"
+run_case "a beta heading does not satisfy a stable successor" 1 "$r"
+
+r=$(make_repo 0.2.21-beta.1)
+seed_unreleased_promotable "$r" "The stable release." "Promotion adds its own notes." \
+  && commit_all "$r"
+promote_fixture "$r" 0.2.21
+set_version "$r" 0.2.21 && commit_all "$r"
+run_case "a stable successor with its own promoted heading passes" 0 "$r"
+
+r=$(make_repo 0.2.20)
+seed_unreleased_promotable "$r" "A test candidate." "The beta has release notes." \
+  && commit_all "$r"
+promote_fixture "$r" 0.2.21-beta.1
+set_version "$r" 0.2.21-beta.2 && commit_all "$r"
+run_case "promotion refuses a heading for a different beta" 1 "$r"
+
+for bad_beta in 0.2.21-beta.0 0.2.21-beta.01 0.2.21-rc.1 0.4.1-beta.1234567890123456789012 \
+  '0.2.21-beta. 1' $'0.2.21-beta.1\nextra'; do
+  r=$(make_repo 0.2.21)
+  set_version "$r" "$bad_beta" && commit_all "$r"
+  run_case "noncanonical prerelease VERSION $bad_beta fails" 1 "$r"
+done
+
 echo "----"
 echo "verify-changelog.test.sh: $PASS passed, $FAIL failed"
 [[ "$FAIL" == "0" ]]

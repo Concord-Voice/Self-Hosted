@@ -181,7 +181,7 @@ planes. Conflating them is the trap.
 | Plane | Owner | Self-hosted behavior |
 | --- | --- | --- |
 | **Per-user subscription** (premium feature gating) | #1294 entitlements + #1521 resolver | **Fully granted.** The resolver returns the complete entitlement set when deployment mode = self-hosted (#1620) — one branch, server-authoritative, the client never self-grants. |
-| **Per-server license** (CVSL commercial license) | `docs/legal/commercial-license.md` — **contractual, not technically enforced** | Still required for for-profit / governmental self-hosting (Enterprise single-server or MSP & OEM Fleet). What was cancelled in #210 (2026-08-27) is the *runtime enforcement service* — no license keys, tokens, or validation ship. The obligation is honoured by agreement and audit. Separately, #2475 Ground Control is a self-hosted *subscription* for two network-side services, enforced SaaS-side at call time. |
+| **Per-server license** (CVSL commercial license) | `LICENSE` and [Commercial Licensing](https://concordvoice.com/commercial-license) — **contractual, not technically enforced** | Still required for for-profit / governmental self-hosting (Enterprise single-server or MSP & OEM Fleet). What was cancelled in #210 (2026-08-27) is the *runtime enforcement service* — no license keys, tokens, or validation ship. The obligation is honoured by agreement and audit. Separately, #2475 Ground Control is a self-hosted *subscription* for two network-side services, enforced SaaS-side at call time. |
 
 A self-hosted deployment turns **off the per-user plane**; there is no per-server
 **runtime licensing-enforcement** plane. The contractual per-server license is
@@ -233,7 +233,7 @@ Epic #1615
   omits the providers and rejects the routes. Client hiding is UX only. Advertise
   only the `Enabled` booleans (the `gifsEnabled` = `cfg.KlipyAPIKey != ""` precedent)
   — never client IDs / keys. Do **not** re-introduce `GOOGLE_CLIENT_SECRET` (#975).
-- **Installer secrets bootstrapping** (`.claude/rules/deployment.md` (in Concord-Voice-Alpha)
+- **Installer secrets bootstrapping** (`.claude/rules/deployment.md` (not in this repository)
   Class-3 writer-conflict). The self-host installer owns a **separate** writer story
   for its `.env`. It must not re-create a server-side writer that conflicts with
   the org single-writer workflows.

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -974,14 +975,14 @@ func TestResendRegistrationCode_PendingExpiredAfterIncrement(t *testing.T) {
 	}
 	testhelpers.ParseJSON(t, w, &reg)
 
-	_, err := ts.DB.Exec(`DROP TRIGGER IF EXISTS test_expire_pending_on_resend_1914 ON pending_registrations;
+	_, err := dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS test_expire_pending_on_resend_1914 ON pending_registrations;
 DROP FUNCTION IF EXISTS test_expire_pending_on_resend_1914()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(`DROP TRIGGER IF EXISTS test_expire_pending_on_resend_1914 ON pending_registrations;
+		_, _ = dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS test_expire_pending_on_resend_1914 ON pending_registrations;
 DROP FUNCTION IF EXISTS test_expire_pending_on_resend_1914()`)
 	})
-	_, err = ts.DB.Exec(`CREATE FUNCTION test_expire_pending_on_resend_1914()
+	_, err = dbtest.AdminDB(t).Exec(`CREATE FUNCTION test_expire_pending_on_resend_1914()
 RETURNS trigger AS $$
 BEGIN
 	IF NEW.resend_count > OLD.resend_count THEN
@@ -1469,14 +1470,14 @@ func TestChangeRegistrationEmail_PendingExpiredAfterEmailUpdate(t *testing.T) {
 	}
 	testhelpers.ParseJSON(t, w, &reg)
 
-	_, err := ts.DB.Exec(`DROP TRIGGER IF EXISTS test_expire_pending_on_email_1914 ON pending_registrations;
+	_, err := dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS test_expire_pending_on_email_1914 ON pending_registrations;
 DROP FUNCTION IF EXISTS test_expire_pending_on_email_1914()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(`DROP TRIGGER IF EXISTS test_expire_pending_on_email_1914 ON pending_registrations;
+		_, _ = dbtest.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS test_expire_pending_on_email_1914 ON pending_registrations;
 DROP FUNCTION IF EXISTS test_expire_pending_on_email_1914()`)
 	})
-	_, err = ts.DB.Exec(`CREATE FUNCTION test_expire_pending_on_email_1914()
+	_, err = dbtest.AdminDB(t).Exec(`CREATE FUNCTION test_expire_pending_on_email_1914()
 RETURNS trigger AS $$
 BEGIN
 	IF NEW.email IS DISTINCT FROM OLD.email THEN

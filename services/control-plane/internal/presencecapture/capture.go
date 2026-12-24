@@ -257,6 +257,17 @@ type Subject struct {
 	// Counterpart is the other friendship or block endpoint. uuid.Nil for
 	// families that have none, such as a friends-of-friends toggle.
 	Counterpart uuid.UUID
+
+	// PriorAudience is the Principal's Custom Status audience as an EARLIER
+	// committed transaction of the same operation read it, under the same
+	// users lock and with the Principal unable to change it since (account
+	// erasure: the request stores it, then disables the account; the job's
+	// batches then remove memberships before the final capture). It only
+	// ADDS viewers to the audience the capture reads in tx, and only while
+	// the Principal's Custom Status is active there, so it can never hide a
+	// viewer the in-transaction read finds. It is not a pre-transaction
+	// substitute for that read (#2445). nil for every other caller.
+	PriorAudience []uuid.UUID
 }
 
 // Plan is the opaque capture handed back to the consumer. Consumer packages

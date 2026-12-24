@@ -20,6 +20,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
@@ -166,6 +167,18 @@ type initiateTransferRequest struct {
 	TargetUserID string `json:"target_user_id" binding:"required,uuid"`
 	Password     string `json:"password" binding:"required"` //nolint:gosec // G117: request binding field, not a credential
 	MFACode      string `json:"mfa_code"`
+}
+
+// confirmTransferRequest is a new proof for completing a pending ownership
+// transfer. The initiation proof never grants confirmation authority.
+type confirmTransferRequest struct {
+	Password string `json:"password" binding:"required"` //nolint:gosec // G117: request binding field, not a credential
+	MFACode  string `json:"mfa_code"`
+}
+
+var ownershipConfirmStepUpCopy = stepup.Copy{
+	NoFactors:          "Confirming ownership transfer requires proving your identity, but this account has no password and no MFA method.",
+	CredentialRequired: "Current password required to confirm ownership transfer",
 }
 
 // InitiateTransfer starts an ownership transfer to a target user.
@@ -444,6 +457,12 @@ func (h *Handler) ConfirmTransfer(c *gin.Context) {
 		return
 	}
 
+	var req confirmTransferRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
+		return
+	}
+
 	if err := h.requireServerOwner(ctx, c, serverID, userID, "confirm the transfer"); err != nil {
 		return
 	}
@@ -465,8 +484,38 @@ func (h *Handler) ConfirmTransfer(c *gin.Context) {
 		return
 	}
 
-	// Execute the transfer
-	if err := h.executeTransfer(ctx, serverID, transferID, fromUserID, toUserID, middleware.TokenCredentialEpoch(c)); err != nil {
+	// The password lockout and MFA guess budget both make Redis calls, before
+	// the coordinator transaction takes its user/server locks. Charge MFA first:
+	// an exhausted budget must not leave an unchecked password guess reserved.
+	charged, stepErr := stepup.ChargeAttempt(ctx, stepup.DangerousActionBudget(h.redis), userID, req.MFACode)
+	if stepErr != nil {
+		h.writeOwnershipConfirmStepUpError(c, stepErr)
+		return
+	}
+	attempt, stepErr := stepup.ReserveUserPasswordAttempt(ctx, h.db, h.redis, userID, req.Password)
+	if stepErr != nil {
+		h.writeOwnershipConfirmStepUpError(c, stepErr)
+		return
+	}
+	defer h.settleOwnershipConfirmPassword(attempt)
+
+	// Execute the proof and transfer under the same coordinator transaction.
+	// In particular, backup-code redemption must roll back with any rejected
+	// ownership write.
+	mfaVerified, err := h.executeConfirmedTransfer(ctx,
+		expiredTransfer{id: transferID, serverID: serverID, fromUserID: fromUserID, toUserID: toUserID}, userID,
+		middleware.TokenCredentialEpoch(c), req, attempt)
+	if err != nil {
+		var proofErr *stepup.Error
+		if errors.As(err, &proofErr) {
+			// The coordinator transaction has ended, so a busy check's refund
+			// runs under no lock.
+			if rErr := stepup.RefundIfBusy(ctx, proofErr, charged); rErr != nil {
+				h.log.Warn("Could not refund a busy ownership confirmation attempt", "error", rErr)
+			}
+			h.writeOwnershipConfirmStepUpError(c, proofErr)
+			return
+		}
 		switch {
 		case errors.Is(err, credepoch.ErrEpochMismatch), errors.Is(err, credepoch.ErrBlocked):
 			c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthenticationRequired})
@@ -485,6 +534,9 @@ func (h *Handler) ConfirmTransfer(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to complete transfer"})
 		}
 		return
+	}
+	if mfaVerified {
+		h.clearOwnershipMFABudget(c, userID)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -612,12 +664,10 @@ func (h *Handler) requireServerOwner(ctx context.Context, c *gin.Context, server
 	return nil
 }
 
+// requireMembership treats an account with a queued erasure as a non-member,
+// so the owner cannot learn that a member asked to be erased.
 func (h *Handler) requireMembership(ctx context.Context, c *gin.Context, serverID, targetUserID string) error {
-	var exists bool
-	err := h.db.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
-		serverID, targetUserID,
-	).Scan(&exists)
+	exists, err := transferRecipientEligible(ctx, h.db, serverID, targetUserID)
 	if err != nil {
 		h.internalError(c, "Failed to check target membership", "Failed to verify target user", err)
 		return err
@@ -699,15 +749,14 @@ func (h *Handler) insertTransferRecord(ctx context.Context, c *gin.Context, rec 
 	if ownerID != rec.fromUserID {
 		return h.transferOwnershipChanged(c)
 	}
-	var targetIsMember bool
-	if err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
-		rec.serverID, rec.toUserID,
-	).Scan(&targetIsMember); err != nil {
+	// An erasure queued since the check before this transaction gets the
+	// answer for a member who left in that window. Completion checks again.
+	targetEligible, err := transferRecipientEligible(ctx, tx, rec.serverID, rec.toUserID)
+	if err != nil {
 		h.internalError(c, "Failed to revalidate transfer target membership", errMsgFailedInitiateTransfer, err)
-		return fmt.Errorf("revalidate transfer target membership: %w", err)
+		return err
 	}
-	if !targetIsMember {
+	if !targetEligible {
 		c.JSON(http.StatusConflict, gin.H{"error": "Target user is no longer a member of this server"})
 		return errToUserNotMember
 	}
@@ -885,7 +934,9 @@ func applyReversalTx(ctx context.Context, tx *sql.Tx, rec *reversalRecord, trans
 	`, rec.serverID); err != nil {
 		return fmt.Errorf("cancel pending transfers for reversal: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE servers SET owner_id = $1 WHERE id = $2`, rec.fromUserID, rec.serverID); err != nil {
+	// The Mach-boost delegation is an owner's grant, so it never survives an
+	// owner change, including a reversal: the restored owner re-enables it.
+	if _, err := tx.ExecContext(ctx, `UPDATE servers SET owner_id = $1, allow_role_subscription_management = FALSE WHERE id = $2`, rec.fromUserID, rec.serverID); err != nil {
 		return fmt.Errorf("update server owner for reversal: %w", err)
 	}
 	if err := setReversalMemberRolesTx(ctx, tx, rec); err != nil {
@@ -1108,6 +1159,12 @@ func (h *Handler) withOwnershipCaptureGuardedOutcome(
 
 	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
 		return nil, ownershipWriteUnchanged, fmt.Errorf("lock ownership visibility capture: %w", err)
+	}
+	// The visibility advisory lock must be the transaction's first statement.
+	// The family writer barrier follows it but still precedes every users-row
+	// lock. A fresh confirmation proof then observes the already-locked actor.
+	if err := loginfamily.EnsureWriterBarrierTx(ctx, tx); err != nil {
+		return nil, ownershipWriteUnchanged, fmt.Errorf("acquire ownership family writer barrier: %w", err)
 	}
 	if err := lockOwnershipUsersTx(ctx, tx, userIDs...); err != nil {
 		return nil, ownershipWriteUnchanged, fmt.Errorf("lock ownership users: %w", err)
@@ -1350,6 +1407,12 @@ func (h *Handler) executePendingOwnershipTransferTx(
 	if err != nil || outcome != ownershipWriteChanged {
 		return ownershipAuthorityMutation{}, outcome, err
 	}
+	return h.completePreparedOwnershipTransferTx(ctx, tx, transfer, pendingTransferID)
+}
+
+func (h *Handler) completePreparedOwnershipTransferTx(
+	ctx context.Context, tx *sql.Tx, transfer expiredTransfer, pendingTransferID string,
+) (ownershipAuthorityMutation, ownershipWriteOutcome, error) {
 	if h.authority == nil {
 		return ownershipAuthorityMutation{}, ownershipWriteUnchanged, errors.New("ownership authority coordinator unavailable")
 	}
@@ -1398,6 +1461,36 @@ func (h *Handler) preparePendingOwnershipTransferTx(
 	return pendingTransferID, ownershipWriteChanged, nil
 }
 
+type ownershipRowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// transferRecipientEligibleQuery reports whether $2 is a member of server $1
+// with no queued account erasure. The two lookups are separate arms of one
+// UNION ALL, so both always run: a queued erasure costs the same work as a
+// missing membership and cannot be told apart by timing.
+const transferRecipientEligibleQuery = `
+	SELECT COUNT(*) FILTER (WHERE source = 'member') > 0
+	   AND COUNT(*) FILTER (WHERE source = 'erasure') = 0
+	FROM (
+		SELECT 'member' AS source FROM server_members WHERE server_id = $1 AND user_id = $2
+		UNION ALL
+		SELECT 'erasure' AS source FROM account_erasure_jobs WHERE user_id = $2
+	) lookups`
+
+// transferRecipientEligible reports whether the user can still receive the
+// server. An account with a queued erasure is leaving every server, so it
+// counts as a member who left. Inside an ownership transaction the caller
+// holds the user's row lock, which the erasure request also takes, so a job
+// committed before the lock is seen and one committed after it waits.
+func transferRecipientEligible(ctx context.Context, q ownershipRowQuerier, serverID, userID string) (bool, error) {
+	var eligible bool
+	if err := q.QueryRowContext(ctx, transferRecipientEligibleQuery, serverID, userID).Scan(&eligible); err != nil {
+		return false, fmt.Errorf("read transfer recipient eligibility: %w", err)
+	}
+	return eligible, nil
+}
+
 func completePendingOwnershipTransferTx(
 	ctx context.Context, tx *sql.Tx, transfer expiredTransfer, pendingTransferID string,
 ) (bool, error) {
@@ -1415,7 +1508,9 @@ func completePendingOwnershipTransferTx(
 	if rows == 0 {
 		return false, nil
 	}
-	res, err = tx.ExecContext(ctx, `UPDATE servers SET owner_id = $1 WHERE id = $2 AND owner_id = $3`, transfer.toUserID, transfer.serverID, transfer.fromUserID)
+	// The Mach-boost delegation is the previous owner's grant; the new owner
+	// starts without it and enables it explicitly.
+	res, err = tx.ExecContext(ctx, `UPDATE servers SET owner_id = $1, allow_role_subscription_management = FALSE WHERE id = $2 AND owner_id = $3`, transfer.toUserID, transfer.serverID, transfer.fromUserID)
 	if err != nil {
 		return false, fmt.Errorf("update server owner: %w", err)
 	}
@@ -1425,6 +1520,18 @@ func completePendingOwnershipTransferTx(
 	}
 	if rows == 0 {
 		return false, errTransferOwnershipChanged
+	}
+	// Erasure deletes every server its account owns when it finishes, and a
+	// recipient whose erasure is queued never agreed to that. It fails here
+	// exactly as a recipient who left does: same error, same rollback, the
+	// transfer stays pending. This runs after the owner's proof on confirm,
+	// so a wrong password is answered first in both cases.
+	eligible, err := transferRecipientEligible(ctx, tx, transfer.serverID, transfer.toUserID)
+	if err != nil {
+		return false, err
+	}
+	if !eligible {
+		return false, errToUserNotMember
 	}
 	if err := swapOwnershipMemberRoles(ctx, tx, transfer.serverID, transfer.fromUserID, transfer.toUserID); err != nil {
 		return false, err
@@ -1526,8 +1633,19 @@ func (h *Handler) executeTransfer(ctx context.Context, serverID, transferID, fro
 		mutation, outcome, writeErr = h.executePendingOwnershipTransferTx(ctx, tx, transfer)
 		return outcome, writeErr
 	})
+	return h.finishOwnershipTransfer(ctx, transfer, plan, outcome, mutation, err)
+}
+
+// finishOwnershipTransfer maps a transfer transaction's result to its error
+// and, after a confirmed change, runs the post-commit reconciliation,
+// broadcast and audit record.
+func (h *Handler) finishOwnershipTransfer(
+	ctx context.Context, transfer expiredTransfer, plan rbac.PresenceRecheckPlan,
+	outcome ownershipWriteOutcome, mutation ownershipAuthorityMutation, err error,
+) error {
+	serverID, fromUserID, toUserID := transfer.serverID, transfer.fromUserID, transfer.toUserID
 	if err != nil {
-		return h.resolveTransferExecutionError(ctx, serverID, transferID, fromUserID, toUserID, mutation.channelIDs, err)
+		return h.resolveTransferExecutionError(ctx, serverID, transfer.id, fromUserID, toUserID, mutation.channelIDs, err)
 	}
 	if outcome == ownershipWriteStaleCancelled {
 		return errTransferOwnershipChanged
@@ -1563,6 +1681,86 @@ func (h *Handler) executeTransfer(ctx context.Context, serverID, transferID, fro
 	}
 
 	return nil
+}
+
+// executeConfirmedTransfer binds confirmation proof and the ownership mutation
+// to one coordinator transaction. The pending row is locked and revalidated
+// before credentials are checked, and a backup-code redemption is therefore
+// rolled back if any subsequent transfer check or write cannot commit.
+func (h *Handler) executeConfirmedTransfer(
+	ctx context.Context, transfer expiredTransfer, actorUserID, tokenEpoch string,
+	req confirmTransferRequest, attempt *stepup.PasswordAttempt,
+) (mfaVerified bool, retErr error) {
+	serverID, fromUserID, toUserID := transfer.serverID, transfer.fromUserID, transfer.toUserID
+	var mutation ownershipAuthorityMutation
+	var outcome ownershipWriteOutcome
+	plan, outcome, err := h.withOwnershipCaptureGuardedOutcome(ctx, serverID, []string{fromUserID, toUserID}, actorUserID, tokenEpoch,
+		func(ctx context.Context, tx *sql.Tx) (ownershipWriteOutcome, error) {
+			pendingTransferID, pendingOutcome, err := h.preparePendingOwnershipTransferTx(ctx, tx, transfer)
+			if err != nil || pendingOutcome != ownershipWriteChanged {
+				return pendingOutcome, err
+			}
+			if actorUserID != fromUserID {
+				return ownershipWriteUnchanged, errTransferOwnershipChanged
+			}
+			verified, proofErr := h.verifyOwnershipConfirmProofTx(ctx, tx, actorUserID, tokenEpoch, req, attempt)
+			if proofErr != nil {
+				return ownershipWriteUnchanged, proofErr
+			}
+			mfaVerified = verified
+
+			var writeErr error
+			mutation, outcome, writeErr = h.completePreparedOwnershipTransferTx(ctx, tx, transfer, pendingTransferID)
+			return outcome, writeErr
+		})
+	if err := h.finishOwnershipTransfer(ctx, transfer, plan, outcome, mutation, err); err != nil {
+		return false, err
+	}
+	return mfaVerified, nil
+}
+
+// verifyOwnershipConfirmProofTx verifies the confirming owner's fresh proof
+// under the locked users row: the password always, and an MFA code when the
+// account has an inline factor. mfaVerified reports that a code was verified.
+func (h *Handler) verifyOwnershipConfirmProofTx(
+	ctx context.Context, tx *sql.Tx, actorUserID, tokenEpoch string,
+	req confirmTransferRequest, attempt *stepup.PasswordAttempt,
+) (mfaVerified bool, err error) {
+	subj, proofErr := stepup.LockSubjectTx(ctx, tx, actorUserID, stepup.LockForShare, tokenEpoch)
+	if proofErr != nil {
+		return false, proofErr
+	}
+	if proofErr = stepup.VerifyPasswordFactor(attempt, subj, req.Password, ownershipConfirmStepUpCopy); proofErr != nil {
+		return false, proofErr
+	}
+	if !subj.MFAEnabled {
+		return false, nil
+	}
+	if h.mfaVerifier == nil {
+		return false, &stepup.Error{
+			Status: http.StatusInternalServerError,
+			Body:   gin.H{"error": stepup.ErrMsgVerificationFailed},
+			Cause:  errors.New("MFA verifier is not configured for ownership confirmation"),
+		}
+	}
+	if proofErr = stepup.VerifyMFAFactorTx(ctx, tx, h.mfaVerifier, actorUserID,
+		stepup.PurposeOwnershipTransferConfirm, req.MFACode, subj.MFAMethods); proofErr != nil {
+		return false, proofErr
+	}
+	return true, nil
+}
+
+func (h *Handler) writeOwnershipConfirmStepUpError(c *gin.Context, e *stepup.Error) {
+	if e.Cause != nil {
+		h.log.Error("Ownership confirmation step-up failed", "status", e.Status, "error", e.Cause)
+	}
+	e.Write(c)
+}
+
+func (h *Handler) settleOwnershipConfirmPassword(attempt *stepup.PasswordAttempt) {
+	if err := attempt.Settle(context.Background()); err != nil {
+		h.log.Warn("Could not settle ownership confirmation password attempt", "error", err)
+	}
 }
 
 func (h *Handler) resolveTransferExecutionError(
@@ -1651,7 +1849,8 @@ func (h *Handler) verifyMFA(c *gin.Context, userID string, purpose stepup.Purpos
 		return false, fmt.Errorf("MFA required")
 	}
 
-	if e := stepup.Charge(ctx, stepup.DangerousActionBudget(h.redis), userID, mfaCode); e != nil {
+	charged, e := stepup.ChargeAttempt(ctx, stepup.DangerousActionBudget(h.redis), userID, mfaCode)
+	if e != nil {
 		if e.Cause != nil {
 			h.log.Error("Ownership MFA budget unavailable", "error", e.Cause)
 		}
@@ -1661,6 +1860,16 @@ func (h *Handler) verifyMFA(c *gin.Context, userID string, purpose stepup.Purpos
 
 	valid, err := h.mfaVerifier.VerifyCode(ctx, userID, purpose, mfaCode)
 	if err != nil {
+		// A busy backup-code check judged nothing: give the attempt back and
+		// answer a retryable 503. No transaction is open here.
+		if stepup.IsBusy(err) {
+			if rErr := stepup.RefundIfBusy(ctx, err, charged); rErr != nil {
+				h.log.Warn("Could not refund a busy ownership MFA attempt", "error", rErr)
+			}
+			busy := stepup.BusyError(err)
+			busy.Write(c)
+			return false, busy
+		}
 		h.log.Error(errMsgFailedVerifyMFACode, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyMFACode})
 		return false, err

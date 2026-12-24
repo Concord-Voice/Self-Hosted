@@ -387,6 +387,10 @@ func TestGetChannelPins_DM_CarriesAttachments(t *testing.T) {
 		FileType string `json:"file_type"`
 		MimeType string `json:"mime_type"`
 		FileSize int64  `json:"file_size"`
+		// The scope and key epoch a client needs to open the file.
+		UploaderID     string `json:"uploader_id"`
+		KeyVersion     int    `json:"key_version"`
+		ConversationID string `json:"conversation_id"`
 	}
 	var resp struct {
 		PinnedMessages []struct {
@@ -406,12 +410,12 @@ func TestGetChannelPins_DM_CarriesAttachments(t *testing.T) {
 	}
 	require.NotNil(t, got[withFiles])
 	assert.Equal(t, []attachment{
-		{ID: photo, FileType: "photo", MimeType: "image/png", FileSize: 1024},
-		{ID: video, FileType: "video", MimeType: "video/mp4", FileSize: 2048},
+		{ID: photo, FileType: "photo", MimeType: "image/png", FileSize: 1024, UploaderID: u1.ID, KeyVersion: 1, ConversationID: convID},
+		{ID: video, FileType: "video", MimeType: "video/mp4", FileSize: 2048, UploaderID: u1.ID, KeyVersion: 1, ConversationID: convID},
 	}, *got[withFiles], "attachments in position order, the deleted one left out")
 	require.NotNil(t, got[oneFile])
 	assert.Equal(t, []attachment{
-		{ID: audio, FileType: "audio", MimeType: "audio/ogg", FileSize: 512},
+		{ID: audio, FileType: "audio", MimeType: "audio/ogg", FileSize: 512, UploaderID: u2.ID, KeyVersion: 1, ConversationID: convID},
 	}, *got[oneFile], "each pin carries its own files")
 	assert.Nil(t, got[bare], "a pin with no files omits the field, as a DM message does")
 	assert.Nil(t, got[deletedOnly], "a pin whose only file is deleted omits the field too")

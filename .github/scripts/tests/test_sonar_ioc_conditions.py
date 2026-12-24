@@ -126,7 +126,7 @@ class IOCConditionPolicyTests(unittest.TestCase):
         osv = yaml.load((root / ".github/workflows/osv-scanner.yml").read_text(), Loader=yaml.BaseLoader)
         call = required["jobs"].get("osv")
         self.assertIsNotNone(call, "protected workflow must own the selected OSV execution")
-        self.assertEqual("Concord-Voice/Self-Hosted/.github/workflows/osv-scanner.yml@52a73e362484c4590928ca4dd34ed9c5fbf16c5a",
+        self.assertEqual("Concord-Voice/Self-Hosted/.github/workflows/osv-scanner.yml@b8ee0120ccc62ade315fa5b405fe54e31db1f0df",
                          call.get("uses"))
         needs = call.get("needs", [])
         self.assertIn("pr-ci", needs if isinstance(needs, list) else [needs])
@@ -608,8 +608,22 @@ PY
                      "media-plane-tests-changed", "admin-changed", "production-docker-changed"):
             self.assertIn("needs.detect-changes.outputs", with_args.get(name, ""),
                           f"{name} must continue using the raw component matcher")
-        self.assertIn("force-coverage", with_args,
-                      "full/Hotfix/global-Sonar coverage needs a dedicated test-only input")
+        selection = "fromJSON(needs.detect-changes.outputs.scan-selection)"
+        all_suites = " && ".join(f"{selection}.coverage_required.{suite}"
+                                 for suite in ("desktop", "control_plane", "media_plane", "admin"))
+        # The trust check encloses every fallback. Unknown selection forces all
+        # suites and short-circuits before fromJSON reads the selection.
+        expected = ("${{ inputs.trusted-source == true && "
+                    "(needs.detect-changes.result != 'success' || "
+                    "needs.detect-changes.outputs.scan-known != 'true' || "
+                    f"{selection}.selected.sonar_force_all || ({all_suites}))" + " }}")
+        self.assertEqual(with_args.get("force-coverage"), expected)
+        # Its producer runs on the test filter alone, so a required suite must start it.
+        self.assertEqual(with_args.get("media-plane-tests-changed"),
+                         "${{ (needs.detect-changes.result == 'success' && "
+                         "needs.detect-changes.outputs.scan-known == 'true' && "
+                         f"{selection}.coverage_required.media_plane) && 'true' || "
+                         "needs.detect-changes.outputs.media-plane-tests }}")
 
     def test_actual_semgrep_custom_step_distinguishes_findings_engine_and_parse_failure(self):
         root = CHECKER.parents[3]
@@ -892,6 +906,34 @@ exit "$MOCK_SCAN_EXIT"
             self.assertEqual("*.md\n", (repo / "docs/.semgrepignore").read_text())
             self.assertEqual("eval(input())\n", (repo / "app/main.py").read_text(), "the PR's code is still scanned")
 
+            restore = steps[names.index("Restore the merge SHA for SARIF uploads")]
+            self.assertEqual("inputs.external-verdict && (inputs.run-custom || inputs.run-community)", restore["if"])
+            self.assertEqual("${{ inputs.selected-merge-sha }}", restore["env"]["MERGE_SHA"])
+            self.assertLess(names.index("Strip in-source-suppressed results from SARIF"), steps.index(restore))
+            reports = ("semgrep-custom", "semgrep-community")
+            for category in reports:
+                upload = next(s for s in steps if s.get("with", {}).get("category") == category)
+                self.assertLess(steps.index(restore), steps.index(upload))
+                write(upload["with"]["sarif_file"], category)
+
+            def restore_for_upload(sha):
+                return subprocess.run(["bash", "-e", "-c", restore["run"]], cwd=repo,
+                                      env={**os.environ, "MERGE_SHA": sha}, capture_output=True)
+
+            overlay = git_revision(repo, "rev-parse", "HEAD")
+            self.assertNotEqual(base, pr)
+            self.assertNotEqual(pr, overlay)
+            self.assertNotEqual(0, restore_for_upload(base).returncode)
+            self.assertEqual(overlay, git_revision(repo, "rev-parse", "HEAD"))
+            self.assertEqual(0, restore_for_upload(pr).returncode)
+            self.assertEqual(pr, git_revision(repo, "rev-parse", "HEAD"))
+            self.assertEqual("rules: [base]\n", (repo / ".semgrep/rule.yml").read_text())
+            self.assertEqual(".semgrep/tests/\n", (repo / ".semgrepignore").read_text())
+            for category in reports:
+                report = repo / (category + ".sarif")
+                self.assertFalse(report.is_symlink())
+                self.assertEqual(category, report.read_text())
+
 
 class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
     """Exercise the actual Actions definitions that own the protected verdict."""
@@ -942,7 +984,7 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
         jobs = self.wrapper["jobs"]
         call = jobs["pr-ci"]
         self.assertEqual(call["uses"],
-                         "Concord-Voice/Self-Hosted/.github/workflows/pr-ci.yml@6614ec9fbcc8aa19f76cf8cd8dd326ef06cf4979")
+                         "Concord-Voice/Self-Hosted/.github/workflows/pr-ci.yml@b8ee0120ccc62ade315fa5b405fe54e31db1f0df")
         self.assertEqual(call["with"], {"trusted-source": "true", "enforcement-only": "true"})
         self.assertNotIn("secrets", call)
         self.assertNotIn("ioc", jobs)
@@ -957,7 +999,7 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
         self.assertEqual(report["outputs"]["selection"], "${{ steps.report.outputs.selection }}")
         self.assertEqual(jobs["result"]["needs"],
                          ["pr-ci", "protected-sonar", "osv", "publish-install-script-warnings", "migration-lint",
-                          "base-image-lint"])
+                          "base-image-lint", "dependency-licenses"])
         # The protected migration lint (#4175) waits on pr-ci's IOC gate, runs only for
         # control-plane changes or an unknown selection, and may only pass or skip.
         lint_if = jobs["migration-lint"]["if"]
@@ -969,6 +1011,10 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
         self.assertNotIn("needs", jobs["base-image-lint"])
         self.assertNotIn("if", jobs["base-image-lint"])
         self.assertIn('"$BASE_IMAGE_LINT_RESULT" == success', str(jobs["result"]))
+        licenses = jobs["dependency-licenses"]
+        self.assertEqual(licenses["needs"], ["pr-ci"])
+        self.assertEqual(licenses["with"],
+                         {"protected": "true", "selection": "${{ needs.pr-ci.outputs.report-selection }}"})
         result_text = str(jobs["result"])
         for token in ("needs.pr-ci.outputs.report-selection", "needs.pr-ci.outputs.report-jobs",
                       "needs.pr-ci.outputs.coverage-uploads"):
@@ -981,7 +1027,7 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
             self.assertIn(token, wrapper_result)
         self.assertIn("needs.osv.result", str(jobs["result"]))
 
-    def test_protected_base_image_lint_blocks_unless_it_succeeds(self):
+    def test_protected_base_image_lint_uses_the_protected_checker(self):
         jobs = self.wrapper["jobs"]
         lint = jobs["base-image-lint"]
         self.assertEqual(lint["permissions"], {"contents": "read"})
@@ -997,23 +1043,28 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
         self.assertIn('"$(git -C protected rev-parse HEAD)" != "$WORKFLOW_SHA"', check)
         self.assertIn('python3 -I protected/.github/scripts/check-base-images.py --root "$GITHUB_WORKSPACE/pr"',
                       check)
-        require = next(s for s in jobs["result"]["steps"]
+
+    def test_base_image_and_license_verdicts_each_require_success(self):
+        require = next(s for s in self.wrapper["jobs"]["result"]["steps"]
                        if s.get("name") == "Require protected verdict and warning publication")
         self.assertEqual(require["env"]["BASE_IMAGE_LINT_RESULT"], "${{ needs.base-image-lint.result }}")
-        # Nothing legitimately skips this job, so unlike migration-lint, skipped blocks.
-        for base_image, passes in (("success", True), ("skipped", False), ("failure", False),
-                                   ("cancelled", False), ("", False)):
-            with self.subTest(base_image=base_image):
-                run = subprocess.run(
-                    ["bash", "-e", "-o", "pipefail", "-c", require["run"]],
-                    env={**os.environ, "PR_CI_RESULT": "success", "PUBLISH_RESULT": "success",
-                         "VERIFIER_OUTCOME": "success", "PINS_OUTCOME": "success",
-                         "OSV_RESULT": "skipped", "SONAR_RESULT": "skipped",
-                         "MIGRATION_LINT_RESULT": "skipped", "BASE_IMAGE_LINT_RESULT": base_image},
-                    capture_output=True, text=True)
-                self.assertEqual(run.returncode == 0, passes, run)
-                if not passes:
-                    self.assertIn(f"base-image-lint={base_image},", run.stdout)
+        self.assertEqual(require["env"]["LICENSE_RESULT"], "${{ needs.dependency-licenses.result }}")
+        env = {**os.environ, "PR_CI_RESULT": "success", "PUBLISH_RESULT": "success",
+               "VERIFIER_OUTCOME": "success", "PINS_OUTCOME": "success", "OSV_RESULT": "skipped",
+               "SONAR_RESULT": "skipped", "MIGRATION_LINT_RESULT": "skipped",
+               "BASE_IMAGE_LINT_RESULT": "success", "LICENSE_RESULT": "success"}
+        for variable, diagnostic in (("BASE_IMAGE_LINT_RESULT", "base-image-lint"), ("LICENSE_RESULT", "licenses")):
+            for outcome in ("success", "skipped", "failure", "cancelled", ""):
+                with self.subTest(variable=variable, outcome=outcome):
+                    run = subprocess.run(
+                        ["bash", "-e", "-o", "pipefail", "-c", require["run"]],
+                        env={**env, variable: outcome}, capture_output=True, text=True)
+                    if outcome == "success":
+                        self.assertEqual(run.returncode, 0, run)
+                        self.assertIn("Required PR scan verdict succeeded.", run.stdout)
+                    else:
+                        self.assertEqual(run.returncode, 1, run)
+                        self.assertIn(f"{diagnostic}={outcome}", run.stdout)
 
     def test_protected_pr_ci_keeps_ioc_first_and_limits_enforcement_mode(self):
         jobs = self.pr["jobs"]
@@ -1023,7 +1074,7 @@ class ProtectedRequiredWorkflowWiringTests(unittest.TestCase):
         static = jobs["static-guards"]
         self.assertIn("needs.detect-changes.outputs.spa == 'true'", static["if"])
         self.assertIn("needs.detect-changes.outputs.services == 'true'", static["if"])
-        # Self-Hosted: the deploy-spa.sh / deploy.sh dry-run steps run in Hosted.
+        # Self-Hosted: the deploy-spa.sh / deploy.sh dry-run steps are not used in this repository.
         for token in ("inputs.enforcement-only", "inputs.trusted-source", "force-coverage",
                       "needs.ioc.result == 'success'", "coverage_required"):
             self.assertIn(token, serialized)

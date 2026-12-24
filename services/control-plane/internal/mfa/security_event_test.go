@@ -19,6 +19,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/alicebob/miniredis/v2"
@@ -572,10 +573,10 @@ func TestEmailSmsVerifyEmitsFactorEnabledOnlyAfterFlagWrite(t *testing.T) {
 		h.EmailSmsVerify(c)
 		return response, recorder
 	}
-	failureResponse, failureRecorder := run(t, &mfaEventDB{failFirstExec: true})
+	failureResponse, failureRecorder := run(t, &mfaEventDB{failFirstExec: true, totpEnabled: true, totpConfirmed: true})
 	require.Equal(t, http.StatusInternalServerError, failureResponse.Code)
 	require.Empty(t, failureRecorder.events, "a failed MFA flag write must not emit factor_enabled")
-	successResponse, successRecorder := run(t, &mfaEventDB{})
+	successResponse, successRecorder := run(t, &mfaEventDB{totpEnabled: true, totpConfirmed: true})
 	require.Equal(t, http.StatusOK, successResponse.Code)
 	require.Equal(t, []securityevent.Event{{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorEnabled}}, successRecorder.events)
 }
@@ -665,6 +666,11 @@ func TestTOTPDisableEmitsFactorDisabledOnlyAfterDelete(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, failureResponse.Code)
 	require.Empty(t, failureRecorder.events, "a failed TOTP delete must not emit factor_disabled")
 
+	// The fake still reports a factor after the delete, so the paired check runs.
+	pairedResponse, pairedRecorder, _ := run(t, &mfaEventDB{failPairedRead: true}, code)
+	require.Equal(t, http.StatusInternalServerError, pairedResponse.Code)
+	require.Empty(t, pairedRecorder.events, "a removal whose paired check failed must not emit factor_disabled")
+
 	successResponse, successRecorder, _ := run(t, &mfaEventDB{}, code)
 	require.Equal(t, http.StatusOK, successResponse.Code)
 	require.Equal(t, []securityevent.Event{{
@@ -695,7 +701,7 @@ func TestVerifyTOTPOrBackupEmitsDependencyEventOnVerificationFailure(t *testing.
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/auth/mfa/verify", nil)
 
 	require.NoError(t, db.Close())
-	valid, method, responded := h.verifyTOTPOrBackup(c.Request.Context(), c, "123456", "user-fixture")
+	valid, method, responded := h.verifyTOTPOrBackup(c.Request.Context(), c, "123456", "user-fixture", stepup.Charged{})
 	require.False(t, valid)
 	require.Empty(t, method)
 	require.True(t, responded)
@@ -794,7 +800,8 @@ func TestWebAuthnRegisterFinishEmitsFactorEnabledOnlyAfterCredentialInsert(t *te
 		c, _ := gin.CreateTestContext(response)
 		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/auth/mfa/webauthn/register/finish", strings.NewReader(webAuthnRegistrationResponse))
 		c.Request.Header.Set("Content-Type", "application/json")
-		c.Set("user_id", "user-fixture")
+		c.Set("user_id", fixtureUserID)
+		attachFamily(c, fixtureUserID)
 		return c, response
 	}
 	run := func(t *testing.T, state *mfaEventDB) (*httptest.ResponseRecorder, *securityEventRecorder) {
@@ -803,10 +810,10 @@ func TestWebAuthnRegisterFinishEmitsFactorEnabledOnlyAfterCredentialInsert(t *te
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
 		sessionJSON, err := json.Marshal(webauthn.SessionData{
 			Challenge: webAuthnChallenge, RelyingPartyID: "webauthn.io",
-			UserID: []byte("user-fixture"), CredParams: webauthn.CredentialParametersDefault(),
+			UserID: []byte(fixtureUserID), CredParams: webauthn.CredentialParametersDefault(),
 		})
 		require.NoError(t, err)
-		require.NoError(t, redisClient.Set(context.Background(), fmt.Sprintf(redisKeyWebAuthnReg, "user-fixture"), `{"session":`+strconv.Quote(string(sessionJSON))+`,"credential_name":"credential-fixture","credential_type":"device-fixture"}`, time.Minute).Err())
+		require.NoError(t, redisClient.Set(context.Background(), fmt.Sprintf(redisKeyWebAuthnReg, fixtureUserID), `{"session":`+strconv.Quote(string(sessionJSON))+`,"credential_name":"credential-fixture","credential_type":"device-fixture"}`, time.Minute).Err())
 		h := NewHandler(db, redisClient, logger.New("test"), nil, "test", webAuthnService, "test")
 		recorder := &securityEventRecorder{}
 		h.SetSecurityEvents(recorder)
@@ -862,6 +869,8 @@ type mfaEventDB struct {
 	// backup_codes_used, as Postgres array literals; empty means no codes.
 	backupHashes string
 	backupUsed   string
+	// failPairedRead fails the paired sign-in read after a factor removal.
+	failPairedRead bool
 	// deleteMatchesNothing makes every DELETE report zero rows.
 	deleteMatchesNothing bool
 	// statements logs every statement as "<conn> <sql>", plus "<conn> BEGIN"
@@ -993,16 +1002,15 @@ func (c mfaEventConn) QueryContext(_ context.Context, query string, args []drive
 		if c.state.failInline {
 			return nil, errors.New("raw-error-fixture: forced subject read failure")
 		}
-		return &mfaEventRows{values: []driver.Value{c.state.passwordHash, false, false}}, nil
+		return &mfaEventRows{values: []driver.Value{c.state.passwordHash, c.state.totpEnabled && c.state.totpConfirmed, false}}, nil
 	// stepup.InlineMFAMethods' two-column EXISTS query also contains
 	// "SELECT EXISTS", so it must be matched ahead of the single-column case
-	// below (TOTPDisable's existence probe). None of this file's fixtures need
-	// an inline-verifiable factor, so both columns are false.
+	// below (TOTPDisable's existence probe).
 	case strings.Contains(query, "AND enabled AND confirmed"):
 		if c.state.failInline {
 			return nil, errors.New("raw-error-fixture: forced inline factor read failure")
 		}
-		return &mfaEventRows{values: []driver.Value{false, false}}, nil
+		return &mfaEventRows{values: []driver.Value{c.state.totpEnabled && c.state.totpConfirmed, false}}, nil
 	case strings.Contains(query, "SELECT EXISTS"):
 		return &mfaEventRows{values: []driver.Value{c.state.totpExists}}, nil
 	// verifyUserPassword's lockout-keyed read.
@@ -1017,12 +1025,25 @@ func (c mfaEventConn) QueryContext(_ context.Context, query string, args []drive
 		return &mfaEventRows{values: []driver.Value{[]byte(arrayOrEmpty(c.state.backupHashes)), []byte(arrayOrEmpty(c.state.backupUsed))}}, nil
 	case strings.Contains(query, "COALESCE(display_name"):
 		return &mfaEventRows{values: []driver.Value{"email-fixture@example.test", "user-fixture", "User Fixture"}}, nil
+	case strings.Contains(query, "SELECT enabled, confirmed, EXISTS"):
+		return &mfaEventRows{values: []driver.Value{true, false, false}}, nil
+	case query == "SELECT mfa_enabled_at FROM users WHERE id = $1":
+		return &mfaEventRows{values: []driver.Value{time.Now()}}, nil
 	case strings.Contains(query, "FROM user_mfa_webauthn") && !strings.Contains(query, "COUNT"):
 		return mfaEventNoRows{}, nil
-	case strings.Contains(query, "enabled, confirmed"):
-		return &mfaEventRows{values: []driver.Value{true, false}}, nil
 	case strings.Contains(query, "enabled AND confirmed"):
 		return &mfaEventRows{values: []driver.Value{true}}, nil
+	case strings.Contains(query, "SELECT email_phone_hardened, COALESCE(recovery_only_methods"):
+		if c.state.failPairedRead {
+			return nil, errors.New("raw-error-fixture: forced paired sign-in read failure")
+		}
+		return &mfaEventRows{values: []driver.Value{false, []byte("{}")}}, nil
+	case strings.Contains(query, "SELECT email_phone_hardened, email_phone_revision"):
+		return &mfaEventRows{values: []driver.Value{false, int64(0)}}, nil
+	case strings.Contains(query, "SELECT u.email_phone_hardened,u.email_phone_revision"):
+		return &mfaEventRows{values: []driver.Value{false, int64(0), true, false, false, ""}}, nil
+	case strings.Contains(query, "SELECT mfa_methods, recovery_only_methods, email_phone_hardened"):
+		return &mfaEventRows{values: []driver.Value{[]byte(c.state.mfaMethodsArray()), []byte(c.state.recoveryOnlyArray()), false}}, nil
 	case strings.Contains(query, "recovery_only_methods FROM users"):
 		return &mfaEventRows{values: []driver.Value{[]byte(c.state.mfaMethodsArray()), []byte(c.state.recoveryOnlyArray())}}, nil
 	default:

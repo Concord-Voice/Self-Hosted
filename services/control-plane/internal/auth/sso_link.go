@@ -26,6 +26,7 @@ type SSOLinkChallenge struct {
 	Methods             []string
 	RecoveryOnlyMethods []string
 	WebAuthnOptions     interface{}
+	Phone               *PhoneMFAOffer
 }
 
 type ssoLinkPending struct {
@@ -60,7 +61,7 @@ func (h *Handler) PrepareSSOLink(ctx context.Context, userID, expectedEpoch stri
 	if err := credepoch.MatchEpoch(epoch, expectedEpoch); err != nil {
 		return nil, fmt.Errorf("SSO link credential epoch: %w", err)
 	}
-	methods, err := h.mfaChecker.GetLoginMethods(ctx, userID)
+	methods, err := h.primaryLoginMethods(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("read SSO link MFA methods: %w", err)
 	}
@@ -81,6 +82,11 @@ func (h *Handler) PrepareSSOLink(ctx context.Context, userID, expectedEpoch stri
 		clean()
 		return nil, fmt.Errorf("offer SSO link MFA: %w", err)
 	}
+	phoneOffer, offered, err := h.phoneChallengeOffer(ctx, userID, jti, offered, false)
+	if err != nil {
+		clean()
+		return nil, fmt.Errorf("offer SSO link phone MFA: %w", err)
+	}
 	payload, err := json.Marshal(ssoLinkPending{UserID: userID, CredentialEpoch: expectedEpoch, Identity: identity})
 	if err != nil {
 		clean()
@@ -95,13 +101,27 @@ func (h *Handler) PrepareSSOLink(ctx context.Context, userID, expectedEpoch stri
 		clean()
 		return nil, errors.New("SSO link challenge JTI collision")
 	}
-	return &SSOLinkChallenge{Token: token, Methods: offered, RecoveryOnlyMethods: computeRecoveryOnlyMethods(allMethods, methods), WebAuthnOptions: options}, nil
+	return &SSOLinkChallenge{Token: token, Methods: offered, RecoveryOnlyMethods: computeRecoveryOnlyMethods(allMethods, methods), WebAuthnOptions: options, Phone: phoneOffer}, nil
 }
 
 // CompleteSSOLink is called only by MFA.Verify after factor proof and the
 // one-use challenge claim. It spends the pending identity before policy reads;
 // any failure makes the account-link flow restart from password proof.
 func (h *Handler) CompleteSSOLink(c *gin.Context, userID, jti, expectedEpoch, verifiedMethod string) bool {
+	return h.completeSSOLink(c, userID, jti, expectedEpoch, verifiedMethod, nil)
+}
+
+// CompleteSSOLinkWithProof completes a password-authorized SSO link only when
+// the MFA proof remains valid under the final users-row lock.
+func (h *Handler) CompleteSSOLinkWithProof(c *gin.Context, userID, jti, expectedEpoch, verifiedMethod string, validator LoginProofValidator) bool {
+	if validator == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "sso_link_invalid"})
+		return false
+	}
+	return h.completeSSOLink(c, userID, jti, expectedEpoch, verifiedMethod, validator)
+}
+
+func (h *Handler) completeSSOLink(c *gin.Context, userID, jti, expectedEpoch, verifiedMethod string, validator LoginProofValidator) bool {
 	if userID == "" || jti == "" || verifiedMethod == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "sso_link_invalid"})
 		return false
@@ -132,16 +152,16 @@ func (h *Handler) CompleteSSOLink(c *gin.Context, userID, jti, expectedEpoch, ve
 		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "sso_link_invalid"})
 		return false
 	}
-	access, refresh, sessionID, err := h.issueAccessAndRefresh(ctx, userID, &expectedEpoch, &pending.Identity, &ssoLinkProof{verifiedMethod: verifiedMethod})
+	access, refresh, sessionID, err := h.issueAccessAndRefresh(ctx, userID, &expectedEpoch, &pending.Identity, &ssoLinkProof{verifiedMethod: verifiedMethod}, validator)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrAccountDisabled):
 			c.JSON(http.StatusForbidden, gin.H{"error_code": "account_disabled"})
 		case errors.Is(err, ErrSSOPasswordDisabled):
 			c.JSON(http.StatusForbidden, gin.H{"error_code": "account_uses_sso"})
-		case errors.Is(err, ErrSSOLinkProofInvalid), errors.Is(err, credepoch.ErrEpochMismatch), errors.Is(err, ErrMFARequired):
+		case errors.Is(err, ErrSSOLinkProofInvalid), errors.Is(err, ErrMFAProofInvalid), errors.Is(err, credepoch.ErrEpochMismatch), errors.Is(err, ErrMFARequired):
 			c.JSON(http.StatusUnauthorized, gin.H{"error_code": "sso_link_invalid"})
-		case errors.Is(err, loginfamily.ErrUnavailable):
+		case errors.Is(err, ErrMFAProofUnavailable), errors.Is(err, loginfamily.ErrUnavailable):
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error_code": "sso_link_unavailable"})
 		default:
 			c.JSON(http.StatusInternalServerError, gin.H{"error_code": "token_issuance_failed"})

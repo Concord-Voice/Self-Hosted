@@ -23,7 +23,7 @@ REAL_PYTHON = sys.executable
 HOST = r'''
 import json, os, pathlib, shutil, signal, stat, subprocess, sys
 name, args = pathlib.Path(sys.argv[0]).stem, sys.argv[1:]
-root = pathlib.Path(os.environ['PAIR_ROOT'])
+root = pathlib.Path(os.environ['PAIR_ROOT']).resolve()
 meta_path = root/'metadata.json'
 meta = json.loads(meta_path.read_text())
 fault = os.environ.get('PAIR_FAULT', '')
@@ -145,6 +145,8 @@ elif name == 'rm':
 elif name == 'docker':
     running = os.environ.get('PAIR_RUNNING_CONSUMERS') == '1'
     ident = '123456789abc'
+    image = os.environ.get('PAIR_COTURN_IMAGE', 'coturn/coturn:4.19.2-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01')
+    coturn_state = os.environ.get('PAIR_COTURN_STATE', 'running')
     if args and args[0] == 'ps' and '--all' in args:
         event('coturn-discovery')
         if running:
@@ -152,8 +154,8 @@ elif name == 'docker':
                 'com.docker.compose.project':'owned','com.docker.compose.service':'coturn'}}))
     elif running and args[:2] == ['inspect','--format'] and args[-1] == ident:
         event('coturn-inspection')
-        print(json.dumps({'Name':'/concordvoice-coturn','Image':'coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e',
-            'Project':'owned','Service':'coturn','Status':'running','Running':True,
+        print(json.dumps({'Name':'/concordvoice-coturn','Image':image,
+            'Project':'owned','Service':'coturn','Status':coturn_state,'Running':coturn_state == 'running',
             'Paused':False,'Restarting':False}))
     elif running and args == ['restart',ident]: event('coturn-restart')
     else: raise RuntimeError('unexpected closed Docker operation')
@@ -268,7 +270,7 @@ class CertificateReplacement(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="concord-cert-replacement-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         for label in ("source", "bin", "live", "hooks", "next"):
             (self.root/label).mkdir()
         for name in ("provision-cert.sh", "copy-certs.sh"):
@@ -309,6 +311,7 @@ class CertificateReplacement(unittest.TestCase):
         if mode == "import": args += ["--cert", str(self.root/"next"/"fullchain.pem"), "--key", str(self.root/"next"/"privkey.pem")]
         elif mode == "local": args += ["--days", "30"]
         elif mode == "letsencrypt": args = ["--domain", domain, "--email", "fixture@example.invalid"]
+        elif mode == "renewal-hook": args = ["--domain", domain]
         result = subprocess.run(["bash", "-c", 'export PAIR_MAIN_PID=$BASHPID; exec bash "$@"', "owned-cert-main",
                                  str(self.root/"source"/"provision-cert.sh"), mode, *args],
                                 env=dict(self.env, PAIR_FAULT=fault, PAIR_EUID=str(euid)), capture_output=True, timeout=30)
@@ -549,6 +552,230 @@ class CertificateReplacement(unittest.TestCase):
 
     def test_installed_renewal_hook_delivers_selected_lineage_with_reordered_domains(self):
         self.assert_selected_installed_renewal_delivers("turn."+BASE+" media."+BASE+" api."+BASE+" "+BASE)
+
+    def test_existing_lineage_reconciliation_replaces_a_stale_hook_without_issuance(self):
+        # #463: an archive upgrade may run the new coturn image while Certbot
+        # still owns a prior, lineage-bound executable outside that archive.
+        hook = self.provision_installed_renewal_hook()
+        current_image = (b"coturn/coturn:4.19.2-alpine@sha256:"
+                         b"974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01")
+        previous_image = (b"coturn/coturn:4.19.0-alpine@sha256:"
+                          b"136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e")
+        predecessor = hook.read_bytes().replace(current_image, previous_image)
+        self.assertNotEqual(hook.read_bytes(), predecessor,
+                            "fixture predecessor must differ only at the coturn image admission")
+        hook.write_bytes(predecessor)
+        hook.chmod(0o755)
+
+        # The predecessor is viable with the predecessor coturn image; this is
+        # the positive control for the paired archive rollback below.
+        self.env["PAIR_COTURN_IMAGE"] = previous_image.decode("ascii")
+        (self.root/"effects").write_text("")
+        rc, output = self.invoke_installed_renewal(hook, self.live, BASE)
+        self.assertEqual(0, rc, output)
+        self.assert_running_delivery()
+
+        # The predecessor is still correctly bound to this lineage, but its
+        # exact image gate refuses the target coturn image before fan-out.
+        self.env["PAIR_COTURN_IMAGE"] = current_image.decode("ascii")
+        (self.root/"effects").write_text("")
+        rc, output = self.invoke_installed_renewal(hook, self.live, BASE)
+        self.assertNotEqual(0, rc, output)
+        self.assertIn("delivery not complete", output)
+        self.assertNotIn("delivery-certificate-write", (self.root/"effects").read_text())
+
+        before_lineage = tuple((os.readlink(self.live/name),
+                                (self.live/name).read_bytes())
+                               for name in ("fullchain.pem", "privkey.pem"))
+        (self.root/"effects").write_text("")
+        rc, output = self.invoke("renewal-hook")
+        self.assertEqual(0, rc, output)
+        self.assertNotIn("certbot-managed-lineage", (self.root/"effects").read_text(),
+                         "reconciliation must not issue or renew a certificate")
+        self.assertNotEqual(predecessor, hook.read_bytes(),
+                            "reconciliation must atomically replace the stale predecessor")
+        self.assertIn(current_image, hook.read_bytes(),
+                      "the installed hook must admit the target coturn image")
+        self.assertEqual(before_lineage,
+                         tuple((os.readlink(self.live/name), (self.live/name).read_bytes())
+                               for name in ("fullchain.pem", "privkey.pem")),
+                         "reconciliation must retain the existing certificate lineage")
+        self.assert_running_delivery()
+
+        # The rollback keeps the exact predecessor in a root-private archive,
+        # stages its bytes on the hook filesystem, and atomically restores it
+        # before the predecessor archive's restore and restart.
+        backup = self.root/"saved-predecessor"
+        backup.write_bytes(predecessor)
+        backup.chmod(0o755)
+        self.assertEqual(predecessor, backup.read_bytes(),
+                         "rollback fixture must retain the exact old executable")
+        staged = self.root/"hooks/.rollback-copy-certs"
+        shutil.copyfile(backup, staged)
+        staged.chmod(0o755)
+        os.replace(staged, hook)
+        self.assertFalse(staged.exists(), "rollback must atomically publish the staged predecessor")
+        self.assertEqual(predecessor, hook.read_bytes(),
+                         "rollback must restore the exact old executable")
+        self.env["PAIR_COTURN_IMAGE"] = previous_image.decode("ascii")
+        (self.root/"effects").write_text("")
+        rc, output = self.invoke_installed_renewal(hook, self.live, BASE)
+        self.assertEqual(0, rc, output)
+        self.assert_running_delivery()
+
+    def test_reconciliation_refusals_preserve_the_existing_hook(self):
+        hook = self.provision_installed_renewal_hook()
+        predecessor = self.hook_contract_snapshot(hook)
+
+        rc, output = self.invoke("renewal-hook", domain="unrelated.example")
+        self.assertEqual(1, rc, output)
+        self.assertIn("existing Certbot lineage required", output)
+        self.assertEqual(predecessor, self.hook_contract_snapshot(hook),
+                         "a different lineage must not replace the selected hook")
+
+        uploader = self.root/"hooks/upload-cert-to-cloudflare.sh"
+        uploader.write_text("#!/usr/bin/env bash\nexit 0\n")
+        uploader.chmod(0o750)
+        rc, output = self.invoke("renewal-hook")
+        self.assertEqual(1, rc, output)
+        self.assertIn("managed renewal hook present", output)
+        self.assertEqual(predecessor, self.hook_contract_snapshot(hook),
+                         "a retained managed uploader must refuse before replacement")
+        uploader.unlink()
+
+        retained = self.root/"retained-unsafe-hook"
+        hook.rename(retained)
+        hook.symlink_to(retained)
+        rc, output = self.invoke("renewal-hook")
+        self.assertEqual(1, rc, output)
+        self.assertIn("installed renewal hook invalid", output)
+        self.assertTrue(hook.is_symlink() and os.readlink(hook) == str(retained),
+                        "unsafe installed hook must be left untouched")
+
+    def test_reconciliation_failure_restores_the_predecessor_hook(self):
+        hook = self.provision_installed_renewal_hook()
+        current_image = (b"coturn/coturn:4.19.2-alpine@sha256:"
+                         b"974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01")
+        previous_image = (b"coturn/coturn:4.19.0-alpine@sha256:"
+                          b"136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e")
+        predecessor = hook.read_bytes().replace(current_image, previous_image)
+        hook.write_bytes(predecessor)
+        hook.chmod(0o755)
+        before = self.hook_contract_snapshot(hook)
+
+        rc, output = self.invoke("renewal-hook", fault="renewal-hook-partial-copy-fail")
+        self.assertEqual(1, rc, output)
+        self.assertIn("renewal hook installation failed", output)
+        self.assertEqual(before, self.hook_contract_snapshot(hook),
+                         "a failed atomic replacement must restore the byte-exact predecessor")
+
+        (self.root/"fault-fired").unlink()
+        rc, output = self.invoke("renewal-hook", fault="delivery-key-fail")
+        self.assertEqual(1, rc, output)
+        self.assertIn("renewal hook delivery failed", output)
+        self.assertEqual(before, self.hook_contract_snapshot(hook),
+                         "a failed new-hook delivery must restore the byte-exact predecessor")
+
+    def test_reconciliation_requires_a_running_coturn(self):
+        hook = self.provision_installed_renewal_hook()
+        self.next_renewal_helper()
+        predecessor = self.hook_contract_snapshot(hook)
+        self.env["PAIR_COTURN_STATE"] = "created"
+        (self.root/"effects").write_text("")
+
+        rc, output = self.invoke("renewal-hook")
+
+        self.assertEqual(1, rc, output)
+        self.assertIn("delivery result unavailable", output)
+        self.assertNotIn("coturn-restart", (self.root/"effects").read_text())
+        self.assertEqual(predecessor, self.hook_contract_snapshot(hook))
+
+    def test_unprivileged_hook_directory_lock_does_not_block_writers(self):
+        hook = self.provision_installed_renewal_hook()
+        self.next_renewal_helper()
+        lock = os.open(hook.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for mode in ("letsencrypt", "renewal-hook"):
+                with self.subTest(mode=mode):
+                    rc, output = self.invoke(mode)
+                    self.assertEqual(0, rc, output)
+                    self.assertIn("Certificate source and coturn delivery complete.", output)
+        finally:
+            os.close(lock)
+
+    def test_protected_hook_lock_refuses_both_writers_before_effects(self):
+        hook = self.provision_installed_renewal_hook()
+        self.next_renewal_helper()
+        predecessor = self.hook_contract_snapshot(hook)
+        (self.root/"effects").write_text("")
+        lock = self.root/".concord-renewal-hook.lock"
+        self.assertTrue(lock.is_file() and not lock.is_symlink())
+        self.assertEqual(0o600, stat.S_IMODE(lock.stat().st_mode))
+        self.assertNotEqual(hook.parent, lock.parent)
+        with lock.open("a+b") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for mode in ("letsencrypt", "renewal-hook"):
+                with self.subTest(mode=mode):
+                    rc, output = self.invoke(mode)
+                    self.assertEqual(1, rc, output)
+                    self.assertIn("renewal hook transaction lock unavailable", output)
+                    self.assertEqual(predecessor, self.hook_contract_snapshot(hook))
+                    self.assertEqual([], list(hook.parent.glob(".copy-certs.*")))
+                    self.assertEqual("", (self.root/"effects").read_text())
+
+        rc, output = self.invoke("renewal-hook")
+        self.assertEqual(0, rc, output)
+        self.assertNotEqual(predecessor, self.hook_contract_snapshot(hook))
+
+    def test_untrusted_renewal_hook_lock_refuses_both_writers_before_effects(self):
+        hook = self.provision_installed_renewal_hook()
+        self.next_renewal_helper()
+        predecessor = self.hook_contract_snapshot(hook)
+        lock = self.root/".concord-renewal-hook.lock"
+        sentinel = self.root/"renewal-lock-sentinel"
+        sentinel.write_text("owned-neighbor-canary\n")
+        sentinel.chmod(0o600)
+        for fault in ("symlink", "directory", "mode", "owner", "group"):
+            if lock.is_symlink() or lock.is_file(): lock.unlink()
+            elif lock.is_dir(): lock.rmdir()
+            meta = json.loads((self.root/"metadata.json").read_text())
+            meta.pop(str(lock), None)
+            if fault == "symlink": lock.symlink_to(sentinel)
+            elif fault == "directory": lock.mkdir(mode=0o700)
+            else:
+                lock.write_text("")
+                lock.chmod(0o644 if fault == "mode" else 0o600)
+                if fault == "owner": meta[str(lock)] = [1000, 0, 0o600]
+                if fault == "group": meta[str(lock)] = [0, 1000, 0o600]
+            (self.root/"metadata.json").write_text(json.dumps(meta))
+            for mode in ("letsencrypt", "renewal-hook"):
+                with self.subTest(fault=fault, mode=mode):
+                    (self.root/"effects").write_text("")
+                    rc, output = self.invoke(mode)
+                    self.assertEqual(1, rc, output)
+                    self.assertIn("renewal hook transaction lock unavailable"
+                                  " (not a root-owned 0600 regular file)", output)
+                    self.assertEqual(predecessor, self.hook_contract_snapshot(hook))
+                    self.assertEqual([], list(hook.parent.glob(".copy-certs.*")))
+                    self.assertEqual("", (self.root/"effects").read_text())
+                    self.assertEqual("owned-neighbor-canary\n", sentinel.read_text())
+
+    def test_renewal_hook_creates_root_owned_lock_after_older_release(self):
+        self.provision_installed_renewal_hook()
+        self.next_renewal_helper()
+        lock = self.root/".concord-renewal-hook.lock"
+        meta = json.loads((self.root/"metadata.json").read_text())
+        self.assertEqual([0, 0, 0o600], meta[str(lock)], "creation must pin root ownership")
+        # A host provisioned by an older release has no lock file yet.
+        lock.unlink()
+        meta.pop(str(lock))
+        (self.root/"metadata.json").write_text(json.dumps(meta))
+        rc, output = self.invoke("renewal-hook")
+        self.assertEqual(0, rc, output)
+        self.assertTrue(lock.is_file() and not lock.is_symlink())
+        self.assertEqual(0o600, stat.S_IMODE(lock.stat().st_mode))
+        self.assertEqual([0, 0, 0o600], json.loads((self.root/"metadata.json").read_text())[str(lock)])
 
     def next_renewal_helper(self):
         # Owned candidate differs from the working installed generation, but

@@ -1,32 +1,123 @@
 # Self-host release guidance
 
-Self-host releases are published on the [Self-Hosted releases page](https://github.com/Concord-Voice/Self-Hosted/releases). [v0.3.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.3.0) is published with its bundle, manifest and `SHA256SUMS`, and each file carries a build attestation you can check with `gh attestation verify <file> --repo Concord-Voice/Self-Hosted --signer-workflow Concord-Voice/Self-Hosted/.github/workflows/release.yml --source-ref refs/tags/v0.3.0`. It has no supported install procedure yet: fresh-host acceptance ([#74](https://github.com/Concord-Voice/Self-Hosted/issues/74)) has not passed, so installation and an install link are unavailable. The `install-selfhost.sh` inside the v0.3.0 bundle is not a supported install path.
+[Self-Hosted v0.6.0](https://github.com/Concord-Voice/Self-Hosted/releases/tag/v0.6.0) is the current release. Use the immutable published archive and this maintained guide. The tag points to `5eefd3bf4045c4cca03857f94678a71d76f77b54` and the archive SHA-256 is `c7c01dedad0cda77f752dd20c03fcc1ae80e0f088744e2399381cc91859ec19d`. See its [acceptance record](selfhost-release.md#v060-acceptance).
 
-Once a release passes fresh-host acceptance, use the operator guide retained with that release's immutable tag and archive. No release, v0.3.0 included, qualifies yet, so the "selected verified release guide" sections below do not apply to any published release. This ordinary snapshot provides availability guidance; it does not announce a release or provide an installation procedure.
+## Verify the release
+
+Sign in to GitHub CLI and run these commands from an empty directory. Continue after all attestations and checksums pass.
+
+```sh
+(
+  set -eu
+  gh release download v0.6.0 --repo Concord-Voice/Self-Hosted \
+    --pattern concord-selfhost-0.6.0.tar.gz --pattern selfhost-manifest.json \
+    --pattern SHA256SUMS
+  for asset in concord-selfhost-0.6.0.tar.gz selfhost-manifest.json SHA256SUMS; do
+    gh attestation verify "$asset" --repo Concord-Voice/Self-Hosted \
+      --signer-workflow Concord-Voice/Self-Hosted/.github/workflows/release.yml \
+      --source-ref refs/tags/v0.6.0 \
+      --source-digest 5eefd3bf4045c4cca03857f94678a71d76f77b54
+  done
+  sha256sum -c SHA256SUMS
+)
+```
+
+## Fresh installation
+
+The accepted procedure used a fresh Ubuntu 24.04 amd64 host, Docker Engine and its Compose plugin, Python 3, nginx, and logrotate. Run the installer as an unprivileged user with Docker access. Use sudo only for the host preparation commands printed by the installer.
+
+```sh
+umask go-w
+(
+  umask 022
+  tar --extract --gzip --same-permissions --no-same-owner --file concord-selfhost-0.6.0.tar.gz
+)
+cd concord-selfhost-0.6.0
+./infrastructure/deploy/install-selfhost.sh --preflight-only
+```
+
+After preflight passes, run `./infrastructure/deploy/install-selfhost.sh` for the interactive setup. The protected run used `./infrastructure/deploy/install-selfhost.sh --env-file /path/to/answers.env` with a mode-0600 answer file, local TLS and bundled storage. Use your own values for the hostname, network and configuration. The installer prints certificate, nginx and security-event logging setup. Complete those steps before startup and keep the self-signed TLS mode on a trusted local network.
+
+The control plane connects to the database as a runtime role that cannot change the schema. A one-shot container runs the migrations as the database owner before each control-plane start. The owner password is not in `.env`: it is kept in two 0400 files under `/etc/concord-db/secrets`, owned by the postgres and control-plane container users. The installer runs as your user and cannot create those files, so it prints one root command for them. Run it once before the first `up`. It is safe to run again: a second run keeps the existing files and changes nothing.
+
+```sh
+sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets
+```
+
+`up` refuses to start anything until the files exist, and prints the same command. Keep `/etc/concord-db/secrets` in your host backup. If it is lost while the database volume is kept, the command writes a new owner password that the existing database does not accept, and the migration step fails to log in.
+
+```sh
+./infrastructure/deploy/concord-selfhost up
+./infrastructure/deploy/concord-selfhost health
+```
+
+## Acceptance scope
+
+The [protected KVM run](https://github.com/Concord-Voice/Self-Hosted/actions/runs/51309501297) passed on the exact published v0.6.0 archive. On a disposable Ubuntu guest it covered installation, the served TLS certificate, port bindings, stopping and restarting with data kept, the update from v0.5.0, and the rollback to v0.5.0 with its backup.
+
+These checks are unverified on the v0.6.0 archive:
+
+- Public HTTPS access and TURN relay. Both passed through temporary tunnels or locally on [v0.4.0](https://github.com/Concord-Voice/Self-Hosted/issues/74#issuecomment-7362976816) only.
+- Direct internet TURN and media UDP, including provider firewall and NAT behavior.
+- ACME issuance and renewal on a deployment-owned hostname.
+- Public SMTP registration, packaged Desktop system-CA trust, and a two-client call.
+- The migration-bearing v0.3.0 upgrade and its paired backup and restore recovery.
+
+For network layout and settings, see the [architecture](../architecture.md) and the [configuration reference](https://github.com/Concord-Voice/Self-Hosted/wiki/Configuration-and-Secrets).
 
 ## Requirements
 
-The selected verified release guide supplies its supported host, software, capacity and network requirements.
+Start with the tested host and software in [Fresh installation](#fresh-installation). The packaged preflight checks operating system, Docker and Compose versions, CPU, memory, disk, log rotation and available ports.
 
 ## Firewall and Docker publish boundary
 
-The selected verified release guide supplies the host firewall, Docker publication, provider firewall and NAT requirements for each supported address family.
+Review the port list printed by the packaged installer against the host firewall, provider firewall and NAT for each address family you expose. Keep the database, Redis and NATS without published host ports. The API and media signaling listeners on ports 8080 and 3000 should listen on loopback.
 
 ### Firewall (UFW)
 
-Use the selected verified release guide for any UFW-specific guidance together with the Docker publication boundary.
+The installer prints UFW commands for the nginx host ports and the selected TURN and media ports. On IPv4, Docker's published-port rules run before UFW. Check the Docker publication and provider rules as well as UFW.
+
+### Reserve the media and TURN ports
+
+The media plane publishes UDP 40000-41999, and TURN relays use UDP 49152-49252. Both ranges are inside the default Linux range for automatic local ports (32768-60999). If an outgoing connection on the host takes one of these ports first, the media plane or TURN cannot bind it and fails to start. Reserve the two ranges before the first `up`:
+
+```bash
+echo 'net.ipv4.ip_local_reserved_ports = 40000-41999,49152-49252' | sudo tee /etc/sysctl.d/90-concord-ports.conf
+sudo sysctl --system
+cat /proc/sys/net/ipv4/ip_local_reserved_ports
+```
+
+The last command must show both ranges. If the host already reserves other ports, add them to the same line, because this setting replaces the whole list.
 
 ## Verify your exposure
 
-Follow the selected verified release guide for external exposure checks. Local health checks cannot establish public ingress safety.
+Before public use, check the intended DNS records and permitted and forbidden listeners from a separate network. Use the [manual public-host checklist](selfhost-public-acceptance.md#manual-public-host-lane) for the external checks.
 
 ## Object storage (bundled or BYO S3)
 
-The selected verified release guide defines its supported storage choices and their lifecycle limits.
+The acceptance run used bundled storage. If you choose your own S3-compatible storage, verify connectivity and your storage backup and recovery separately.
+
+## If a start fails partway
+
+If `up` fails before the media plane finishes starting, the media plane can be left stopped or restarting. Then `stop` and a second `up` refuse with "media-plane lacks its exact retired association" or "media-plane has no retirement route". This guard protects voice enforcement, so do not work around it. Remove the containers, fix the cause (often the [port reservation](#reserve-the-media-and-turn-ports)), then start again:
+
+```bash
+./infrastructure/deploy/concord-selfhost down
+./infrastructure/deploy/concord-selfhost up
+```
+
+`down` keeps your volumes, so no data is lost.
 
 ## Updating
 
-The exact target release guide supplies its verification, backup, compatibility and update procedure.
+The migration-bearing update from v0.3.0 and its paired backup and restore are unverified. Keep the existing deployment in place while you rehearse the exact version pair on a disposable host. See [self-host archive update and recovery](selfhost-archive-update.md) for the rehearsal procedure. The `concord-selfhost update --to` command applies to Git checkouts.
+
+The update that adds the split database roles (migrations 000229-000230) needs one root step. Before it, keep a rollback point: a backup plus a copy of the NATS volume ([how](selfhost-backup-restore.md#before-the-update-keep-a-rollback-point)). After you install the new release, `up` refuses and prints `sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets`. That command copies `.env` byte for byte to `.env.pre-db-roles`, moves the current owner password into the secret files, writes the fixed value `owner-password-in-secret-file` in its place and adds a new `POSTGRES_APP_PASSWORD`. The database owner password does not change. Then run `up` again. Keep `.env.pre-db-roles` (mode 0600) while you might roll back or restore a backup taken before the update, and delete it after that. On the updated release, run restore as root: `sudo ./infrastructure/deploy/concord-selfhost restore ARCHIVE --confirm`. Restore reads the owner password from the secret file itself. A restore that does not run as root changes nothing and prints that line. Restore accepts only a backup taken by the same release; to restore a backup taken before the update, roll back first. For the checks and the rollback steps, see [Migrations 000229-000230](selfhost-backup-restore.md#migrations-000229-000230-database-roles).
+
+The update from v0.5.0 to v0.6.0, and the rollback to v0.5.0 with its backup, [passed](selfhost-release.md#v060-acceptance) on a disposable guest. For v0.6.0, check two things first:
+
+- `UPLOAD_MAX_SIZE` is now enforced as written, as the largest file each user can send: whole bytes, from `1048576` (1 MiB) to `4294967296` (4 GiB). The control plane refuses to start on any other value. Leave it unset for the 1 GiB default. Update `docker-compose.yml` together with the images, because the old file always passes `26214400`, which would now limit files to 25 MiB.
+- Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys. Ask people who use it to update.
 
 ### Trusted proxy gateway provenance
 
@@ -80,6 +171,16 @@ from Cloudflare request context. Do not use Pseudo IPv4 header-overwrite mode.
 During certificate rotation, trust the old and new public CA bundles together,
 switch Cloudflare to the new client certificate, verify the probes, then remove
 the old CA.
+
+Pre-auth source controls use an IPv4 `/32` or native IPv6 `/64` identity across
+nginx, control-plane Redis budgets, Admin Console lockout, and media admission.
+`TRUSTED_PROXY_CIDRS` and `TRUSTED_PROXIES` must therefore be established before
+those controls can safely count a forwarded address. In production the media
+plane refuses startup if it has no valid exact trusted-proxy host route. A Redis
+failure on `/api/v1/auth/*` returns 503 with a jittered `Retry-After` of 2 to 4 seconds rather than
+admitting an uncounted credential attempt. Every address in one native IPv6
+`/64` shares those budgets and bans, so one abusive host can lock out its
+neighbours on the same `/64`, the same trade-off an IPv4 NAT already carries.
 
 ### WebSocket event-budget preparation
 
@@ -143,4 +244,4 @@ supplies no restart or deployment authorization.
 
 ## TLS
 
-The selected verified release guide supplies certificate provisioning and client trust requirements.
+Run the certificate provisioning command printed by the installer before testing and starting nginx. Keep self-signed certificates on a trusted local network. Before public use, verify certificate issuance, renewal and Desktop system-CA trust separately.

@@ -59,7 +59,7 @@ func (m *RelayRecover) spec() (string, []field) {
 		{"intent", kBUpTo(2048).OrEmpty(), &m.Intent},               // 3
 		{"sig_candidate", kB(96).OrEmpty(), &m.SigCandidate},        // 4
 		{"sig_recovery", kB(96), &m.SigRecovery},                    // 5
-		{"ek_binding", kBUpTo(2048).OrEmpty(), &m.EKBinding},        // 6
+		{"ek_binding", kBUpTo(12288).OrEmpty(), &m.EKBinding},       // 6
 		{"ek_binding_sig", kB(96).OrEmpty(), &m.EKBindingSig},       // 7
 		{"recovery_bind", kBUpTo(1024).OrEmpty(), &m.RecoveryBind},  // 8
 		{"recovery_bind_sig", kB(96).OrEmpty(), &m.RecoveryBindSig}, // 9

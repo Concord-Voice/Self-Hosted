@@ -47,6 +47,26 @@ const goldenOwnerAt3421022 = rbac.Permission(0x3effffff)
 // use @all/@here. TestMFAMaskGolden_RS9DeltaIsOneNewBit pins it.
 const rs9OwnerMentionEveryone = rbac.PermMentionEveryone
 
+// pr452OwnerManageChannelPermissions is the second intended delta (#452 PR 1):
+// OwnerPermissions gains bit 30 (manage_channel_permissions), so the owner
+// golden is 0x7FFFFFFF. TestMFAMaskGolden_RS9DeltaIsOneNewBit pins it.
+const pr452OwnerManageChannelPermissions = rbac.PermManageChannelPermissions
+
+// s71OwnerAnyRank is the third intended delta: OwnerPermissions
+// gains the voice any-rank sub-permissions, bits 33-35, so the owner golden is
+// 0xE7FFFFFFF. TestMFAMaskGolden_RS9DeltaIsOneNewBit pins it.
+const s71OwnerAnyRank = rbac.AnyRankPermissions
+
+// mach1556OwnerManageSubscription is the fourth intended delta (#1556 Slice 1):
+// OwnerPermissions gains bit 36 (manage_subscription), so the owner golden is
+// 0x1E7FFFFFFF. TestMFAMaskGolden_RS9DeltaIsOneNewBit pins it.
+const mach1556OwnerManageSubscription = rbac.PermManageSubscription
+
+// afterburnerOwnerInitiate is the fifth intended delta (Afterburner):
+// OwnerPermissions gains bit 37 (initiate_afterburner_boost), so the owner
+// golden is 0x3E7FFFFFFF. TestMFAMaskGolden_RS9DeltaIsOneNewBit pins it.
+const afterburnerOwnerInitiate = rbac.PermInitiateAfterburnerBoost
+
 // goldenPersonaOrder is the fixed persona iteration order asserted below.
 var goldenPersonaOrder = []string{"owner", "admin", "adminDeny", "moderator", "member", "memberAllow", "memberDeny"}
 
@@ -232,15 +252,15 @@ var goldenPerms = map[string]map[string]rbac.Permission{
 		// short-circuit in resolveServerPermissions returns it before SBAC is
 		// ever consulted, so server and channel scope agree. The value is the
 		// baseline recorded at 3421022 plus the one named RS9 delta.
-		"GetEffectivePermissions/server":              goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"GetEffectivePermissions/channel":             goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveEffectivePermissionsFresh/server":     goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveEffectivePermissionsFresh/channel":    goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveEffectivePermissionsUncached/server":  goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveEffectivePermissionsUncached/channel": goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveServerPermissionsTx":                  goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveChannelPermissionsTx":                 goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
-		"ResolveEffectivePermissionsForChannelsFresh": goldenOwnerAt3421022 | rs9OwnerMentionEveryone,
+		"GetEffectivePermissions/server":              goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
+		"GetEffectivePermissions/channel":             goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
+		"ResolveEffectivePermissionsFresh/server":     goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
+		"ResolveEffectivePermissionsFresh/channel":    goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
+		"ResolveEffectivePermissionsUncached/server":  goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
+		"ResolveEffectivePermissionsUncached/channel": goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
+		"ResolveServerPermissionsTx":                  goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
+		"ResolveChannelPermissionsTx":                 goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
+		"ResolveEffectivePermissionsForChannelsFresh": goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
 	},
 	"admin": { // BasePermissions|PermAdministrator (0x400000001ce3be00): the
 		// RAW role bitfield (default @all role OR'd with the Admin role,
@@ -518,6 +538,23 @@ func TestMFAMaskGolden_RS9DeltaIsOneNewBit(t *testing.T) {
 		"the RS9 delta must be a bit the 3421022 baseline did not have")
 	require.Equal(t, 1, bits.OnesCount64(uint64(rs9OwnerMentionEveryone)),
 		"the RS9 delta must be exactly one bit")
-	require.Equal(t, rbac.OwnerPermissions, goldenOwnerAt3421022|rs9OwnerMentionEveryone,
-		"OwnerPermissions must be the 3421022 baseline plus the RS9 delta, and nothing else")
+	require.Equal(t, rbac.Permission(0), (goldenOwnerAt3421022|rs9OwnerMentionEveryone)&pr452OwnerManageChannelPermissions,
+		"the #452 delta must be a bit neither earlier baseline had")
+	require.Equal(t, 1, bits.OnesCount64(uint64(pr452OwnerManageChannelPermissions)),
+		"the #452 delta must be exactly one bit")
+	require.Equal(t, rbac.Permission(0), (goldenOwnerAt3421022|rs9OwnerMentionEveryone|pr452OwnerManageChannelPermissions)&s71OwnerAnyRank,
+		"the any-rank delta must be bits no earlier baseline had")
+	require.Equal(t, 3, bits.OnesCount64(uint64(s71OwnerAnyRank)),
+		"the any-rank delta must be exactly bits 33-35")
+	require.Equal(t, rbac.Permission(0), (goldenOwnerAt3421022|rs9OwnerMentionEveryone|pr452OwnerManageChannelPermissions|s71OwnerAnyRank)&mach1556OwnerManageSubscription,
+		"the #1556 delta must be a bit no earlier baseline had")
+	require.Equal(t, 1, bits.OnesCount64(uint64(mach1556OwnerManageSubscription)),
+		"the #1556 delta must be exactly bit 36")
+	require.Equal(t, rbac.Permission(0), (goldenOwnerAt3421022|rs9OwnerMentionEveryone|pr452OwnerManageChannelPermissions|s71OwnerAnyRank|mach1556OwnerManageSubscription)&afterburnerOwnerInitiate,
+		"the Afterburner delta must be a bit no earlier baseline had")
+	require.Equal(t, 1, bits.OnesCount64(uint64(afterburnerOwnerInitiate)),
+		"the Afterburner delta must be exactly bit 37")
+	require.Equal(t, rbac.OwnerPermissions,
+		goldenOwnerAt3421022|rs9OwnerMentionEveryone|pr452OwnerManageChannelPermissions|s71OwnerAnyRank|mach1556OwnerManageSubscription|afterburnerOwnerInitiate,
+		"OwnerPermissions must be the 3421022 baseline plus the RS9, #452, any-rank, #1556 and Afterburner deltas, and nothing else")
 }

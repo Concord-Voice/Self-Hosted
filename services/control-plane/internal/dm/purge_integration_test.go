@@ -292,23 +292,23 @@ func TestPurgeConversationHideAuditFailureIsAtomic(t *testing.T) {
 	convID := ts.CreateDMConversation(t, alice.ID, bob.ID)
 	insertDMMsg(t, ts, convID, alice.ID, "delete me")
 	insertDMMsg(t, ts, convID, bob.ID, "keep me")
-	_, err := ts.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE OR REPLACE FUNCTION test_reject_dm_hide_audit() RETURNS trigger AS $$
 		BEGIN
 			IF NEW.hidden_count > 0 THEN RAISE EXCEPTION 'forced receiver-hide audit failure'; END IF;
 			RETURN NEW;
 		END $$ LANGUAGE plpgsql`)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE TRIGGER test_reject_dm_hide_audit
 		BEFORE UPDATE OF hidden_count ON message_purges
 		FOR EACH ROW EXECUTE FUNCTION test_reject_dm_hide_audit()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, err := ts.DB.Exec(`DROP TRIGGER IF EXISTS test_reject_dm_hide_audit ON message_purges`); err != nil {
+		if _, err := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS test_reject_dm_hide_audit ON message_purges`); err != nil {
 			t.Errorf("drop purge audit test trigger: %v", err)
 		}
-		if _, err := ts.DB.Exec(`DROP FUNCTION IF EXISTS test_reject_dm_hide_audit()`); err != nil {
+		if _, err := ownerPool(t).Exec(`DROP FUNCTION IF EXISTS test_reject_dm_hide_audit()`); err != nil {
 			t.Errorf("drop purge audit test function: %v", err)
 		}
 	})
@@ -432,14 +432,10 @@ func (purgeBudgetIncrFaultHook) DialHook(next redis.DialHook) redis.DialHook { r
 
 func (h purgeBudgetIncrFaultHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if cmd.Name() == "incr" {
-			if args := cmd.Args(); len(args) >= 2 {
-				if key, ok := args[1].(string); ok && key == h.key {
-					err := errors.New("forced DM-purge MFA budget failure")
-					cmd.SetErr(err)
-					return err
-				}
-			}
+		if stepup.ChargeCommandKey(cmd) == h.key {
+			err := errors.New("forced DM-purge MFA budget failure")
+			cmd.SetErr(err)
+			return err
 		}
 		return next(ctx, cmd)
 	}

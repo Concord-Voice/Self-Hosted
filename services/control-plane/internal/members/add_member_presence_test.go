@@ -17,7 +17,7 @@ func TestAddMemberRollsBackWhenDefaultRoleInsertFails(t *testing.T) {
 	joiner := ts.CreateTestUser(t, "atomicjoiner")
 	serverID := ts.CreateTestServer(t, owner.ID, "AtomicServer")
 
-	_, err := ts.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE OR REPLACE FUNCTION concord_test_fail_member_roles() RETURNS TRIGGER AS $$
 		BEGIN
 			RAISE EXCEPTION 'concord test: forced member_roles failure';
@@ -25,15 +25,15 @@ func TestAddMemberRollsBackWhenDefaultRoleInsertFails(t *testing.T) {
 		$$ LANGUAGE plpgsql;
 	`)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE TRIGGER concord_test_fail_member_roles_trg
 		BEFORE INSERT ON member_roles
 		FOR EACH ROW EXECUTE FUNCTION concord_test_fail_member_roles();
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(`DROP TRIGGER IF EXISTS concord_test_fail_member_roles_trg ON member_roles`)
-		_, _ = ts.DB.Exec(`DROP FUNCTION IF EXISTS concord_test_fail_member_roles()`)
+		_, _ = ownerPool(t).Exec(`DROP TRIGGER IF EXISTS concord_test_fail_member_roles_trg ON member_roles`)
+		_, _ = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS concord_test_fail_member_roles()`)
 	})
 
 	w := ts.DoRequest("POST", membersPath(serverID),

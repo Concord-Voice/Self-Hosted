@@ -83,6 +83,14 @@ else:
 class _OwnedExecutor:
     """A tiny stateful model of shipped commands; it never starts host work."""
 
+    LOCAL_CERT_SOURCE = "/etc/letsencrypt/live/ci-selfhost.example.test/fullchain.pem"
+    LOCAL_CERT_PEM = "-----BEGIN CERTIFICATE-----\nT1dORURfUFVCTElDX1RFU1RfTEVBRg==\n-----END CERTIFICATE-----\n"
+    ATTESTED_MEDIA_READY = {
+        "ready": True, "voiceEnforcementProtocol": 4,
+        "nodeBootId": "aabbccdd-1234-4567-8910-112233445566",
+        "voiceEnforcementTransportOK": True, "voiceEnforcementAdmissionGranted": True,
+    }
+
     def __init__(self, workspace: Path):
         self.workspace = workspace
         self.calls: list[list[str]] = []
@@ -118,6 +126,8 @@ class _OwnedExecutor:
         self.sha_mismatch = False
         self.invalid_answer_zero = False
         self.valid_installer_result = None
+        self.installer_preflight_result = None
+        self.installer_timeouts: list[tuple[str, int | float]] = []
         self.live_variant: str | None = None
         self.ops_agent_exit_code = 0
         self.daemon_endpoint = "unix:///var/run/docker.sock"
@@ -127,6 +137,18 @@ class _OwnedExecutor:
         self.daemon_cpus = 2
         self.capacity_model_mutation = None
         self.route_variant: str | None = None
+        self.attested = False
+        # Database-role fixtures (#220): the shipped helper gates `up` until
+        # root has prepared the owner secret files.
+        self.db_secrets_ready = False
+        self.env_db_lines = (f"POSTGRES_PASSWORD=owner-password-in-secret-file\n"
+                             f"POSTGRES_APP_PASSWORD={self.APP_PASSWORD}\n")
+        self.role_attributes = "f|f|f|f|f|t"
+        self.ddl_probe_result = self._result(1, "", "ERROR:  42501: permission denied for schema public\n")
+        self.ddl_probes: list[tuple[list[str], str | None]] = []
+        self.attested_media_ready = dict(self.ATTESTED_MEDIA_READY)
+        self.local_cert_pem = self.LOCAL_CERT_PEM
+        self.trust_copy: Path | None = None
         self.engineio_sid_counter = 0
         self.served_leaf_mismatch = False
         self.identity_project = PROJECT
@@ -139,9 +161,11 @@ class _OwnedExecutor:
         self.delivered_tls_metadata_variant: str | None = None
         self.nginx_active = False
         self.nginx_failure: str | None = None
+        self.nginx_test = ["nginx", "-t", "-c", "/etc/nginx/concord-selfhost-ci.conf"]
         self.startup_stdout = ""
         self.startup_returncode = 37
         self.startup_phase = None
+        self.dependency_snapshot_result = None
         self.startup_inspect_result = self._result(1, "", "owned diagnostic unavailable")
         self.startup_logs_result = self._result()
         # Installer output is an explicitly untracked fixture even when a new
@@ -153,11 +177,29 @@ class _OwnedExecutor:
         self.log_sample_result = None
         self.invalid_logs_diagnostic = "selfhost-storage: unknown log service"
 
+    APP_PASSWORD = "5" * 64
+
+    def ships_db_roles(self) -> bool:
+        return self.attested and (self.workspace / "infrastructure/deploy/selfhost-db-roles.sh").is_file()
+
     @staticmethod
     def _result(returncode: int = 0, stdout: str = "", stderr: str = ""):
         # Construct the public helper contract's result type so the runner is
         # exercised through the same boundary as a real subprocess executor.
         return acceptance.CommandResult(returncode, stdout, stderr)
+
+    def _uses_owned_trust_cert(self, source: str) -> bool:
+        if not self.attested:
+            return source == self.LOCAL_CERT_SOURCE
+        path = Path(source)
+        if (path.name != "local-ca.pem" or not path.parent.name.startswith("selfhost-acceptance-")
+                or path.parent.parent != self.workspace or path.is_symlink() or not path.is_file()
+                or path.parent.stat().st_mode & 0o777 != 0o700 or path.stat().st_mode & 0o777 != 0o600
+                or path.read_text(encoding="ascii") != self.LOCAL_CERT_PEM):
+            return False
+        if self.trust_copy is None:
+            self.trust_copy = path
+        return path == self.trust_copy
 
     def docker_inspect_fixture(self) -> list[dict]:
         """Convert the owned live projection to a bounded Docker inspect shape.
@@ -272,6 +314,15 @@ class _OwnedExecutor:
             return finish(self._result(stdout="logrotate 3.21.0\n"))
 
         if "install-selfhost.sh" in command:
+            if argv[-2:] == ["--preflight-only", "--json"]:
+                self.events.append(("installer-preflight", timeout))
+                if self.installer_preflight_result is None:
+                    raise AssertionError("unexpected installer preflight diagnostic")
+                if isinstance(self.installer_preflight_result, acceptance.AcceptanceError):
+                    raise self.installer_preflight_result
+                return finish(self.installer_preflight_result)
+            if "--env-file" in argv:
+                self.installer_timeouts.append((Path(argv[-1]).name, timeout))
             if self.env_exists or (self.workspace / ".env").exists():
                 env_file = self.workspace / ".env"
                 before_bytes = env_file.read_bytes() if env_file.exists() else None
@@ -314,6 +365,8 @@ class _OwnedExecutor:
                     self.events.append(("installer-invalid", str((self.workspace / ".env").exists())))
                     return finish(self._result(1, "", "invalid public IP: expected an IPv4 or IPv6 address"))
             if self.valid_installer_result is not None:
+                if isinstance(self.valid_installer_result, acceptance.AcceptanceError):
+                    raise self.valid_installer_result
                 self.events.append(("installer-failure", self.valid_installer_result.returncode))
                 return finish(self.valid_installer_result)
             self.env_exists = True
@@ -321,7 +374,8 @@ class _OwnedExecutor:
                 self.source_mutation(self)
             (self.workspace / ".env").write_text(
                 "DOMAIN=ci-selfhost.example.test\nPUBLIC_IP=127.0.0.1\n"
-                "SELFHOST_STORAGE_MODE=bundled\n",
+                "SELFHOST_STORAGE_MODE=bundled\n"
+                + (self.env_db_lines if self.ships_db_roles() else ""),
                 encoding="utf-8",
             )
             (self.workspace / ".env").chmod(0o600)
@@ -338,6 +392,12 @@ class _OwnedExecutor:
             published_mode = (self.workspace / ".env").stat().st_mode & 0o777
             self.events.append(("installer-valid", published_bytes, published_mode))
             return finish(self._result(stdout="installer: configuration written"))
+        if "selfhost-db-roles.sh" in command and "init-secrets" in argv:
+            if argv[:2] != ["sudo", "-n"] or not self.ships_db_roles():
+                raise AssertionError("database secrets must be prepared as root from the shipped helper")
+            self.db_secrets_ready = True
+            self.events.append(("db-secrets", "init-secrets"))
+            return finish(self._result(stderr="selfhost-db-roles: owner-password and owner-pgpass ready\n"))
         if "provision-cert.sh" in command:
             self.tls_ready = True
             self.events.append(("provision-tls", "local"))
@@ -385,6 +445,19 @@ class _OwnedExecutor:
             if self.rendered_variant == "service-invalid":
                 model["services"]["postgres"] = None
             return finish(self._result(stdout=json.dumps(model)))
+        if argv[:2] == ["docker", "ps"] and "{{json .HealthStatus}}" in argv[-1]:
+            template = ('{"id":{{json .ID}},"name":{{json .Names}},'
+                        '"project":{{json (.Label "com.docker.compose.project")}},'
+                        '"service":{{json (.Label "com.docker.compose.service")}},'
+                        '"state":{{json .State}},"health":{{json .HealthStatus}}}')
+            expected = ["docker", "ps", "-a", "--no-trunc", "--filter",
+                        f"label=com.docker.compose.project={self.identity_project}", "--format", template]
+            if argv != expected or not 0 < timeout <= 8 or self.dependency_snapshot_result is None:
+                raise AssertionError("unexpected dependency snapshot command")
+            self.events.append(("startup-diagnostic", "dependencies", timeout))
+            if isinstance(self.dependency_snapshot_result, Exception):
+                raise self.dependency_snapshot_result
+            return finish(self.dependency_snapshot_result)
         if argv[:2] == ["docker", "logs"]:
             if argv != ["docker", "logs", "--tail=20", "concordvoice-media-plane"] or timeout != 8:
                 raise AssertionError("startup logs must be a bounded read of the selected media container")
@@ -487,7 +560,9 @@ class _OwnedExecutor:
             self.wrapper_timeouts.append((verb, timeout))
             if verb in {"stop", "down"}:
                 if self.shutdown_failure is not None and self.shutdown_failure[0] == verb:
-                    return finish(self._result(self.shutdown_failure[1], "", self.failure_sentinel))
+                    stderr = (self.shutdown_failure[2] if len(self.shutdown_failure) > 2
+                              else self.failure_sentinel)
+                    return finish(self._result(self.shutdown_failure[1], "", stderr))
                 if self.required_shutdown_seconds is not None and timeout < self.required_shutdown_seconds:
                     return finish(self._result(124, "", "owned shutdown exceeded caller budget"))
             successful_count = sum(event == ("wrapper", verb) for event in self.events)
@@ -508,6 +583,10 @@ class _OwnedExecutor:
                         self.stack = "running"
                     self.events.append(("guard-log", str(code), reason, before, self.stack))
                     return finish(self._result(code, "", reason))
+                if self.ships_db_roles() and not self.db_secrets_ready:
+                    reason = "selfhost-db-roles: the database secret files are missing"
+                    self.events.append(("guard-db-roles", "1", reason, self.stack, self.stack))
+                    return finish(self._result(1, "", reason + "\n"))
                 if not self.tls_ready:
                     self.guard_count["tls"] += 1
                     before = self.stack
@@ -579,6 +658,13 @@ class _OwnedExecutor:
                 raise AssertionError(f"fixture sent an unmodeled wrapper action: {argv!r}")
             self.events.append(("wrapper", verb))
             return finish(self._result(stdout=f"{verb} completed"))
+        if "psql" in command and "pg_roles" in operation:
+            self.events.append(("role-attributes", self.role_attributes))
+            return finish(self._result(stdout=self.role_attributes + "\n"))
+        if "selfhost_acceptance_ddl_probe" in operation:
+            self.ddl_probes.append((captured_argv, input_text))
+            self.events.append(("ddl-probe", self.ddl_probe_result.returncode))
+            return finish(self.ddl_probe_result)
         if "psql" in command and "INSERT" in operation.upper():
             self.row_present = True
             self.events.append(("db", "insert"))
@@ -608,8 +694,7 @@ class _OwnedExecutor:
                 if ("--resolve" not in argv or
                         argv[argv.index("--resolve") + 1] != f"{host}:443:127.0.0.1" or
                         "--cacert" not in argv or
-                        argv[argv.index("--cacert") + 1] !=
-                        "/etc/letsencrypt/live/ci-selfhost.example.test/fullchain.pem"):
+                        not self._uses_owned_trust_cert(argv[argv.index("--cacert") + 1])):
                     raise AssertionError(f"HTTPS route is not pinned to the local trust anchor: {argv!r}")
             routes = {
                 "http://127.0.0.1:8080/health":
@@ -619,7 +704,8 @@ class _OwnedExecutor:
                 "http://127.0.0.1:3000/health":
                     ("media-local", '{"status":"healthy","service":"media-plane","workers":1,"activeRooms":0,"totalParticipants":0,"totalProducers":0,"totalConsumers":0,"metrics":{}}'),
                 "http://127.0.0.1:3000/readyz":
-                    ("media-ready", '{"ready":true,"voiceEnforcementProtocol":3}'),
+                    ("media-ready", json.dumps(self.attested_media_ready if self.attested else
+                                               {"ready": True, "voiceEnforcementProtocol": 3})),
                 "https://api.ci-selfhost.example.test/health":
                     ("nginx-api", '{"status":"healthy","service":"control-plane"}'),
                 "https://api.ci-selfhost.example.test/nginx-health": ("nginx-owned", "ok"),
@@ -638,6 +724,12 @@ class _OwnedExecutor:
             self.events.append(("route", route, url))
             return finish(self._result(stdout="HTTP/1.1 200 OK\n" + body + "\n"))
         if argv and argv[0] == "sudo" and argv[1:] and argv[1] == "-n":
+            if argv[2:4] == ["openssl", "x509"]:
+                expected = ["openssl", "x509", "-in", self.LOCAL_CERT_SOURCE, "-outform", "PEM"]
+                if not self.attested or not self.tls_ready or argv[2:] != expected:
+                    raise AssertionError(f"public certificate read crossed its owned boundary: {argv!r}")
+                self.events.append(("public-cert-read", tuple(argv)))
+                return finish(self._result(stdout=self.local_cert_pem))
             if len(argv) == 11 and argv[2:7] == ["install", "-o", "root", "-g", "root"]:
                 source = Path(argv[9])
                 if (argv[7:9] != ["-m", "0644"]
@@ -655,8 +747,8 @@ class _OwnedExecutor:
                     return finish(self._result(1, "", "owned installation failure"))
                 return finish(self._result())
             if argv[2:3] == ["nginx"]:
-                if argv[2:] != ["nginx", "-t", "-c", "/etc/nginx/concord-selfhost-ci.conf"]:
-                    raise AssertionError("nginx syntax must use isolated /etc/nginx/concord-selfhost-ci.conf")
+                if argv[2:] != self.nginx_test:
+                    raise AssertionError("nginx syntax did not use the expected configuration")
                 self.events.append(("nginx-config-test", tuple(argv)))
                 if self.nginx_failure == "nginx_config":
                     return finish(self._result(1, "", "owned configuration failure"))
@@ -691,7 +783,7 @@ class _OwnedExecutor:
                               "-verify_hostname" in argv and
                               argv[argv.index("-verify_hostname") + 1] == "turn.ci-selfhost.example.test" and
                               "-CAfile" in argv and
-                              argv[argv.index("-CAfile") + 1] == "/etc/letsencrypt/live/ci-selfhost.example.test/fullchain.pem")
+                              self._uses_owned_trust_cert(argv[argv.index("-CAfile") + 1]))
             if not required_probe:
                 raise AssertionError(f"TLS probe did not target the owned local TURN endpoint: {argv!r}")
             self.events.append(("served-leaf-probe", tuple(argv)))
@@ -700,8 +792,7 @@ class _OwnedExecutor:
             is_served = input_text == "SYNTHETIC_SERVED_CERTIFICATE_2505\n"
             if is_served:
                 target = "served"
-            elif ("-in" in argv and argv[argv.index("-in") + 1] ==
-                  "/etc/letsencrypt/live/ci-selfhost.example.test/fullchain.pem"):
+            elif "-in" in argv and self._uses_owned_trust_cert(argv[argv.index("-in") + 1]):
                 target = "source"
             else:
                 raise AssertionError(f"x509 fingerprint must identify the selected local source or probe input: {argv!r}")
@@ -756,7 +847,7 @@ class AcceptanceRunnerTests(unittest.TestCase):
               "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "pull_request",
               "GITHUB_SHA": "a" * 40, "GITHUB_RUN_ID": "run-2505"}
 
-    def setUp(self):
+    def setUp(self, *, public_only=False):
         # Runner fixtures model hosted Ubuntu, independently of the test host.
         host_platform_patch = mock.patch.object(acceptance.platform, "system", return_value="Linux")
         host_platform_patch.start()
@@ -782,6 +873,8 @@ class AcceptanceRunnerTests(unittest.TestCase):
                          "infrastructure/deploy/selfhost-tls.sh",
                          "infrastructure/deploy/selfhost-tls.py",
                          "services/media-plane/Dockerfile"):
+            if public_only and relative == "infrastructure/deploy/provision-production.sh":
+                continue
             destination = self.workspace / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes((ROOT / relative).read_bytes())
@@ -795,6 +888,23 @@ class AcceptanceRunnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stdout), {"input": "owned input", "compose": None,
                                                     "cwd": str(self.workspace)})
+
+    def test_subprocess_executor_renames_workspace_from_stable_parent(self):
+        # The archive switch and the rollback move the workspace away and
+        # another tree into its place: the second rename must still start.
+        executor = acceptance.SubprocessExecutor(self.workspace)
+        staged = self.workspace.parent / "staged-tree"
+        prior = self.workspace.parent / "prior-tree"
+        staged.mkdir()
+        (staged / "marker").write_text("candidate")
+        for argv in (["mv", "-T", "--", str(self.workspace), str(prior)],
+                     ["mv", "-T", "--", str(staged), str(self.workspace)],
+                     ["mv", "-T", "--", str(self.workspace), str(staged)],
+                     ["mv", "-T", "--", str(prior), str(self.workspace)]):
+            self.assertEqual(executor.run(argv, timeout=5).returncode, 0, argv)
+        self.assertEqual((staged / "marker").read_text(), "candidate")
+        self.assertFalse((self.workspace / "marker").exists())
+        self.assertFalse(prior.exists())
 
     def test_real_docker_version_subprocess_preserves_invalid_bytes_and_runner_refuses(self):
         stub_bin = self.root / "docker-version-bin"
@@ -1526,6 +1636,9 @@ verb_logs "$@"
         cases.append((markers[2][0] + "\n" + "\n".join(decoys), "startup_cp_ready", 37))
         media_liveness = markers[5][0]
         media_protocol = markers[6][0]
+        media_protocol_v4 = "voice-enforcement-rollout: waiting for media-plane protocol 4 transport capability"
+        cases += [(media_liveness + "\n" + media_protocol_v4, "startup_mp_protocol", 37),
+                  (media_protocol_v4 + " altered", "selected_stack", 37)]
         # Exact observations distinguish Compose liveness from the controller's
         # subsequent protocol gate, while legacy output keeps its old context.
         media_decoys = ["prefix " + media_liveness, media_liveness + " altered",
@@ -2779,8 +2892,11 @@ verb_logs "$@"
                     self.assertEqual(caught.exception.returncode, code)
                     record = self.assert_failure_evidence("COMMAND_FAILED")
                     expected = "stopped_health" if verb == "stop" else "plain_down_preserves_volumes"
+                    cause = "timeout" if code == 124 else "other"
                     self.assertEqual([check for check in record["checks"] if check["status"] == "FAIL"],
-                                     [{"stage": "lifecycle", "assertion": expected,
+                                     [{"stage": "lifecycle", "assertion": f"wrapper_{verb}_{cause}",
+                                       "status": "FAIL", "code": "COMMAND_FAILED"},
+                                      {"stage": "lifecycle", "assertion": expected,
                                        "status": "FAIL", "code": "COMMAND_FAILED"}])
                     self.assertFalse(any(check["assertion"] == "plain_down_preserves_volumes" and
                                          check["status"] == "PASS" for check in record["checks"]))
@@ -2846,11 +2962,14 @@ class InstallerFailureEvidenceTests(unittest.TestCase):
     """
 
     HOSTED = AcceptanceRunnerTests.HOSTED
-    setUp = AcceptanceRunnerTests.setUp
     runner = AcceptanceRunnerTests.runner
     run_admitted = AcceptanceRunnerTests.run_admitted
     reset_install_state = AcceptanceRunnerTests.reset_install_state
     assert_failure_evidence = AcceptanceRunnerTests.assert_failure_evidence
+
+    def setUp(self):
+        # Every case stops at the installer, before any managed provisioner.
+        AcceptanceRunnerTests.setUp(self, public_only=True)
 
     PRIVATE = "PRIVATE_INSTALLER_FAILURE_CANARY"
     GUARDS = (
@@ -2908,6 +3027,9 @@ class InstallerFailureEvidenceTests(unittest.TestCase):
                 with self.subTest(assertion=expected, returncode=returncode):
                     self.assert_failed_installer(self.PRIVATE, diagnostic, expected,
                                                  returncode=returncode)
+
+    def test_legacy_unclassified_timeout_keeps_generic_evidence(self):
+        self.assert_failed_installer(self.PRIVATE, self.PRIVATE, "port_posture", returncode=124)
 
     def test_whole_stderr_lines_allow_one_unique_category_without_exporting_surroundings(self):
         for diagnostic, expected in self.GUARDS:
@@ -3210,14 +3332,17 @@ class MediaLaunchFailureEvidenceTests(unittest.TestCase):
 
 
 
-class PublicBundleAcceptanceTests(unittest.TestCase):
+class _PublicBundleAcceptanceFixture:
     """Real owned archive/manifest bytes; host effects remain at the existing fake seam.
 
     Removing bundle admission, digest binding, or the shared lifecycle must break
     these tests. No fixture establishes staging provenance or public-host proof.
     """
 
-    setUp = AcceptanceRunnerTests.setUp
+    attested = False
+    # Attested bundles ship the database-role helper unless a test models an
+    # earlier release without it.
+    ships_db_roles = True
     assert_no_mutations = AcceptanceRunnerTests.assert_no_mutations
     REQUIRED = Counter({
         ("host", "host_floors"): 2, ("tools", "tool_versions"): 1,
@@ -3233,20 +3358,31 @@ class PublicBundleAcceptanceTests(unittest.TestCase):
         ("privacy", "evidence_safety"): 2,
     })
 
-    def make_bundle(self):
-        destination = self.root / "concord-selfhost-1.2.3"
+    def setUp(self):
+        AcceptanceRunnerTests.setUp(self, public_only=self.attested)
+
+    def make_bundle(self, version="1.2.3"):
+        attested = self.attested
+        destination = self.root / f"concord-selfhost-{version}"
         self.workspace.rename(destination)
         self.workspace = destination
-        (self.workspace / "docker-compose.production.yml").write_bytes(
-            (ROOT / "scripts/public-mirror/public-overlay/docker-compose.production.yml").read_bytes())
-        (self.workspace / "infrastructure/deploy/provision-production.sh").unlink()
+        if not attested:
+            (self.workspace / "docker-compose.production.yml").write_bytes(
+                (ROOT / "scripts/public-mirror/public-overlay/docker-compose.production.yml").read_bytes())
+            (self.workspace / "infrastructure/deploy/provision-production.sh").unlink()
         helper = "infrastructure/deploy/selfhost-security-event-logging.sh"
         (self.workspace / helper).write_bytes((ROOT / helper).read_bytes())
+        if attested and self.ships_db_roles:
+            roles = "infrastructure/deploy/selfhost-db-roles.sh"
+            (self.workspace / roles).write_bytes((ROOT / roles).read_bytes())
         files = {str(path.relative_to(self.workspace)): hashlib.sha256(path.read_bytes()).hexdigest()
                  for path in sorted(self.workspace.rglob("*")) if path.is_file()}
-        manifest = {"schema": "selfhost-bundle/v1", "tag": "selfhost-v1.2.3",
-                    "version": "1.2.3", "alpha_sha": "a" * 40, "public_sha": "b" * 40,
-                    "root": self.workspace.name, "profile": "services", "files": files}
+        manifest = {"version": version, "root": self.workspace.name, "profile": "services", "files": files}
+        if attested:
+            manifest.update(schema="selfhost-bundle/v2", tag=f"v{version}", source_sha="b" * 40)
+        else:
+            manifest.update(schema="selfhost-bundle/v1", tag=f"selfhost-v{version}",
+                            alpha_sha="a" * 40, public_sha="b" * 40)
         inside = self.workspace / "selfhost-manifest.json"
         inside.write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8")
         # Model the public producer's canonical archive modes independently of
@@ -3269,21 +3405,42 @@ class PublicBundleAcceptanceTests(unittest.TestCase):
                 path.chmod(0o755 if str(path.relative_to(self.workspace)) in executable_paths else 0o644)
         self.manifest_path = self.root / "selfhost-manifest.json"
         self.manifest_path.write_bytes(inside.read_bytes())
-        self.archive = self.root / "concord-selfhost-1.2.3.tar.gz"
+        self.archive = self.root / f"{self.workspace.name}.tar.gz"
         with tarfile.open(self.archive, "w:gz") as archive:
-            archive.add(self.workspace, arcname=self.workspace.name)
+            if attested:
+                for relative in sorted(set(files) | {"selfhost-manifest.json"}):
+                    archive.add(self.workspace / relative, arcname=f"{self.workspace.name}/{relative}")
+            else:
+                archive.add(self.workspace, arcname=self.workspace.name)
         self.identity = {
-            "schema": "selfhost-bundle-identity/v1", "alpha_sha": manifest["alpha_sha"],
-            "public_sha": manifest["public_sha"],
             "bundle_sha256": hashlib.sha256(self.archive.read_bytes()).hexdigest(),
-            "staging": {"run_id": 701, "parent_sha": "c" * 40, "artifact_sha256": "d" * 64},
-            "run_id": 702, "archive_path": str(self.archive),
-            "manifest_path": str(self.manifest_path),
+            "archive_path": str(self.archive), "manifest_path": str(self.manifest_path),
         }
+        if attested:
+            self.sums = self.root / "SHA256SUMS"
+            self.sbom = self.root / f"concord-selfhost-v{version}.cdx.json"
+            manifest_sha = hashlib.sha256(self.manifest_path.read_bytes()).hexdigest()
+            self.sums.write_bytes((f"{self.identity['bundle_sha256']}  {self.archive.name}\n"
+                                   f"{manifest_sha}  {self.manifest_path.name}\n").encode("ascii"))
+            self.sbom.write_text('{"bomFormat":"CycloneDX"}\n', encoding="utf-8")
+            self.identity.update(
+                schema="selfhost-bundle-identity/v2", tag=manifest["tag"], version=manifest["version"],
+                source_sha=manifest["source_sha"], manifest_sha256=manifest_sha,
+                sums_path=str(self.sums), sums_sha256=hashlib.sha256(self.sums.read_bytes()).hexdigest(),
+                sbom_path=str(self.sbom), sbom_sha256=hashlib.sha256(self.sbom.read_bytes()).hexdigest(),
+                build_run_id=701, build_run_attempt=1, artifact_id=703, acceptance_sha="e" * 40,
+                acceptance_run_id=702, acceptance_run_attempt=2)
+        else:
+            self.identity.update(
+                schema="selfhost-bundle-identity/v1", alpha_sha=manifest["alpha_sha"], public_sha=manifest["public_sha"],
+                staging={"run_id": 701, "parent_sha": "c" * 40, "artifact_sha256": "d" * 64}, run_id=702)
         self.identity_path = self.root / "bundle-identity.json"
         self.save_identity()
         self.executor = _OwnedExecutor(self.workspace)
         self.executor.public_bundle = True
+        self.executor.attested = attested
+        if attested:
+            self.executor.nginx_test = ["nginx", "-t"]
 
     def save_identity(self):
         self.identity_path.write_text(json.dumps(self.identity), encoding="utf-8")
@@ -3292,6 +3449,9 @@ class PublicBundleAcceptanceTests(unittest.TestCase):
         env = dict(AcceptanceRunnerTests.HOSTED, GITHUB_EVENT_NAME="workflow_dispatch",
                    GITHUB_REF="refs/heads/main", GITHUB_REF_NAME="main",
                    GITHUB_SHA="e" * 40, GITHUB_RUN_ID="702", RUNNER_TEMP=str(self.root))
+        if self.identity["schema"] == "selfhost-bundle-identity/v2":
+            env.update(GITHUB_REPOSITORY="Concord-Voice/Self-Hosted", GITHUB_REF_PROTECTED="true",
+                       GITHUB_RUN_ATTEMPT="2")
         env.update(env_changes or {})
         argv = (["--blocked-prerequisite", "host-packages"] if blocked else ["--fresh-host"])
         argv += ["--evidence-dir", str(self.evidence)]
@@ -3306,6 +3466,14 @@ class PublicBundleAcceptanceTests(unittest.TestCase):
     def record(self):
         return json.loads((self.evidence / "evidence.json").read_text(encoding="utf-8"))
 
+    def assert_before_preparation(self):
+        self.assert_no_mutations()
+        self.assertFalse(any("selfhost-security-event-logging.sh" in " ".join(call)
+                             for call in self.executor.calls))
+        self.assertFalse((self.workspace / ".env").exists())
+
+
+class PublicBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.TestCase):
     def assert_bundle_record(self, record):
         self.assertEqual(set(record), {"schema", "alpha_sha", "public_sha", "bundle_sha256",
                                       "staging", "run_id", "runner_os", "tool_versions",
@@ -3318,12 +3486,6 @@ class PublicBundleAcceptanceTests(unittest.TestCase):
         self.assertEqual(record["public_checks"], "UNVERIFIED")
         self.assertEqual({entry.name for entry in self.evidence.iterdir()}, {"evidence.json"})
         self.assertFalse((self.evidence / "evidence.json").is_symlink())
-
-    def assert_before_preparation(self):
-        self.assert_no_mutations()
-        self.assertFalse(any("selfhost-security-event-logging.sh" in " ".join(call)
-                             for call in self.executor.calls))
-        self.assertFalse((self.workspace / ".env").exists())
 
     def test_public_bundle_emits_exact_schema2_and_all_original_28_checks(self):
         self.make_bundle()
@@ -3625,6 +3787,1700 @@ class PublicBundleAcceptanceTests(unittest.TestCase):
         self.assert_before_preparation()
         self.assertFalse(any(call and call[0] == "git" for call in self.executor.calls))
 
+
+class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.TestCase):
+    attested = True
+    REQUIRED = _PublicBundleAcceptanceFixture.REQUIRED + Counter({
+        ("render", "db_role_secrets"): 1,
+        ("observe", "runtime_role_attributes"): 1,
+        ("observe", "runtime_role_ddl_refused"): 1,
+    })
+
+    def fresh_bundle(self):
+        # Each case gets its own owned workspace; make_bundle renames it.
+        _PublicBundleAcceptanceFixture.setUp(self)
+        self.make_bundle()
+
+    def test_fresh_install_prepares_database_secrets_before_the_tls_guard(self):
+        self.make_bundle()
+        self.assertEqual(self.invoke_bundle(), 0)
+        names = [event[0] for event in self.executor.events]
+        guard = names.index("guard-db-roles")
+        prepared = names.index("db-secrets")
+        self.assertLess(names.index("provision-log"), guard)
+        self.assertLess(guard, prepared)
+        self.assertLess(prepared, names.index("provision-tls"))
+        self.assertEqual(names.count("guard-db-roles"), 1)
+        self.assertEqual(self.executor.events[guard][2],
+                         "selfhost-db-roles: the database secret files are missing")
+        init, = [call for call in self.executor.calls if "init-secrets" in call]
+        self.assertEqual(init[:2], ["sudo", "-n"])
+        self.assertEqual(init[-2:], [str(self.workspace / "infrastructure/deploy/selfhost-db-roles.sh"),
+                                     "init-secrets"])
+        self.assertEqual(Counter((row["stage"], row["assertion"]) for row in self.record()["checks"]),
+                         self.REQUIRED)
+
+    def test_fresh_install_runtime_role_has_no_elevated_attribute_and_no_ddl(self):
+        self.make_bundle()
+        self.assertEqual(self.invoke_bundle(), 0)
+        query, = [call for call in self.executor.calls if any("pg_roles" in part for part in call)]
+        sql = query[-1]
+        for attribute in ("rolsuper", "rolcreaterole", "rolcreatedb", "rolreplication",
+                          "rolbypassrls", "rolcanlogin"):
+            self.assertIn(attribute, sql)
+        self.assertIn(acceptance._RUNTIME_LOGIN_ROLE, sql)
+        self.assertEqual(query[query.index("-U") + 1], "concord")
+        (argv, stdin), = self.executor.ddl_probes
+        self.assertEqual(stdin, _OwnedExecutor.APP_PASSWORD + "\n")
+        self.assertFalse(any(_OwnedExecutor.APP_PASSWORD in part for part in argv))
+        self.assertEqual(argv[argv.index("exec"):argv.index("exec") + 3], ["exec", "-T", "postgres"])
+        self.assertEqual(argv[-1], acceptance._RUNTIME_LOGIN_ROLE)
+        self.assertIn("VERBOSITY=verbose", " ".join(argv))
+        receipt = (self.evidence / "evidence.json").read_text(encoding="utf-8")
+        self.assertNotIn(_OwnedExecutor.APP_PASSWORD, receipt)
+
+    def test_fresh_install_refuses_an_elevated_runtime_role(self):
+        for attributes in ("t|f|f|f|f|t", "f|t|f|f|f|t", "f|f|t|f|f|t", "f|f|f|t|f|t",
+                           "f|f|f|f|t|t", "f|f|f|f|f|f", "", "f|f|f|f|f|t\nf|f|f|f|f|t"):
+            with self.subTest(attributes=attributes):
+                self.fresh_bundle()
+                self.executor.role_attributes = attributes
+                self.assertEqual(self.invoke_bundle(), 1)
+                self.assertEqual(self.record()["checks"][-1],
+                                 {"stage": "observe", "assertion": "runtime_role_attributes",
+                                  "status": "FAIL", "code": "DB_ROLES_INVALID"})
+                self.assertEqual(self.executor.ddl_probes, [])
+
+    def test_fresh_install_refuses_ddl_that_is_not_an_insufficient_privilege_error(self):
+        cases = (
+            _OwnedExecutor._result(0, "CREATE TABLE\n", ""),
+            _OwnedExecutor._result(1, "", "ERROR:  42P07: relation already exists\n"),
+            _OwnedExecutor._result(124, "", "ERROR:  42501: permission denied\n"),
+            _OwnedExecutor._result(2, "", "psql: error: connection refused\n"),
+        )
+        for result in cases:
+            with self.subTest(result=result):
+                self.fresh_bundle()
+                self.executor.ddl_probe_result = result
+                self.assertEqual(self.invoke_bundle(), 1)
+                self.assertEqual(self.record()["checks"][-1],
+                                 {"stage": "observe", "assertion": "runtime_role_ddl_refused",
+                                  "status": "FAIL", "code": "DB_ROLES_INVALID"})
+
+    def test_fresh_install_refuses_a_missing_or_malformed_runtime_password(self):
+        for lines in ("POSTGRES_PASSWORD=owner-password-in-secret-file\nPOSTGRES_APP_PASSWORD=short\n",
+                      "POSTGRES_PASSWORD=owner-password-in-secret-file\n",
+                      "POSTGRES_PASSWORD=owner-password-in-secret-file\n"
+                      f"POSTGRES_APP_PASSWORD={'5' * 64}\nPOSTGRES_APP_PASSWORD={'6' * 64}\n",
+                      f"POSTGRES_PASSWORD=owner-password-in-secret-file\nexport POSTGRES_APP_PASSWORD={'5' * 64}\n"):
+            with self.subTest(lines=lines):
+                self.fresh_bundle()
+                self.executor.env_db_lines = lines
+                self.assertEqual(self.invoke_bundle(), 1)
+                self.assertEqual(self.record()["checks"][-1],
+                                 {"stage": "observe", "assertion": "runtime_role_ddl_refused",
+                                  "status": "FAIL", "code": "DB_ROLES_INVALID"})
+                self.assertEqual(self.executor.ddl_probes, [])
+
+    def test_release_without_the_database_role_helper_skips_the_role_checks(self):
+        self.ships_db_roles = False
+        self.make_bundle()
+        self.assertEqual(self.invoke_bundle(), 0)
+        names = [event[0] for event in self.executor.events]
+        for name in ("guard-db-roles", "db-secrets", "role-attributes"):
+            self.assertNotIn(name, names)
+        self.assertEqual(self.executor.ddl_probes, [])
+        self.assertEqual(Counter((row["stage"], row["assertion"]) for row in self.record()["checks"]),
+                         _PublicBundleAcceptanceFixture.REQUIRED)
+    DEPENDENCY_MARKER = "rebuild: starting the voice services' dependencies: postgres redis nats"
+
+    def test_media_build_progress_accepts_only_complete_owned_build_lines(self):
+        marker = "voice-enforcement-rollout: building the new media-plane image\n"
+        cases = (
+            ("#6 [builder 5/8] RUN npm ci\n", "startup_mp_progress_npm_ci"),
+            ("media-plane #7 [builder 6/8] RUN npm run build\n", "startup_mp_progress_typescript"),
+            ("#8 [builder 7/8] RUN npm prune --omit=dev\n", "startup_mp_progress_prune"),
+            ("#9 exporting to image\n", "startup_mp_progress_export"),
+            ("#9 exporting to image\n#9 DONE 4.2s\n", "startup_mp_progress_export_done"),
+            ("#9 exporting to image\n#10 DONE 4.2s\n", "startup_mp_progress_export"),
+        )
+        for lines, expected in cases:
+            with self.subTest(lines=lines):
+                self.assertEqual(acceptance._media_build_progress(marker + lines), expected)
+        rejected = (
+            "voice-enforcement-rollout: building the new control-plane image\n#6 [builder 5/8] RUN npm ci\n",
+            marker + "control-plane #6 [builder 5/8] RUN npm ci\n",
+            marker + "#6 1.24 package RUN npm ci\n",
+            marker + "#6 [builder 9/8] RUN npm ci\n",
+            marker + marker + "#6 [builder 5/8] RUN npm ci\n",
+            marker + "#6 [builder 5/8] RUN npm ci",
+            marker + "X" * 65537 + "\n#6 [builder 5/8] RUN npm ci\n",
+            marker + "#6 [builder 5/8] RUN npm ci\nvoice-enforcement-rollout: waiting for media-plane liveness\n",
+        )
+        for output in rejected:
+            with self.subTest(output=output[:140]):
+                self.assertIsNone(acceptance._media_build_progress(output))
+
+    def test_attested_media_build_timeout_keeps_progress_and_original_failure(self):
+        self.make_bundle()
+        self.executor.fail_startup = True
+        self.executor.startup_returncode = 124
+        self.executor.startup_stdout = ("voice-enforcement-rollout: building the new media-plane image\n"
+                                        "#6 [builder 5/8] RUN npm ci\nPRIVATE_STARTUP_OUTPUT\n")
+        errors = []
+        run = acceptance.AcceptanceRunner.run
+
+        def observe_failure(runner):
+            try:
+                return run(runner)
+            except acceptance.AcceptanceError as error:
+                errors.append((error.code, error.returncode))
+                raise
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(acceptance.AcceptanceRunner, "run", observe_failure), \
+             mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            self.assertEqual(self.invoke_bundle(), 1)
+        self.assertEqual(errors, [("COMMAND_FAILED", 124)])
+        record = self.record()
+        self.assertEqual([row["assertion"] for row in record["checks"] if row["status"] == "FAIL"],
+                         ["startup_mp_build", "startup_mp_progress_npm_ci", "startup_timeout"])
+        self.assertNotIn("PRIVATE_STARTUP_OUTPUT", json.dumps(record) + stdout.getvalue() + stderr.getvalue())
+        self.assertNotIn(self.executor.failure_sentinel, json.dumps(record) + stdout.getvalue() + stderr.getvalue())
+
+    def test_real_subprocess_timeout_projects_build_progress_before_return(self):
+        program = ("import sys,time; print('voice-enforcement-rollout: building the new media-plane image'); "
+                   "print('#6 [builder 5/8] RUN npm ci'); print('PRIVATE_BUILD_OUTPUT'); "
+                   "sys.stdout.flush(); time.sleep(30)")
+        result = acceptance.SubprocessExecutor(self.workspace).run([sys.executable, "-c", program], timeout=0.5)
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(result.startup_phase, "startup_mp_build")
+        self.assertEqual(result.media_build_progress, "startup_mp_progress_npm_ci")
+        executor = mock.Mock()
+        executor.run.return_value = result
+        runner = acceptance.AcceptanceRunner(executor, self.workspace, self.evidence)
+        runner.bundle_identity = {"schema": "selfhost-bundle-identity/v2"}
+        runner.stage = "observe"
+        with self.assertRaises(acceptance.AcceptanceError) as caught:
+            runner._wrapper("up", timeout=acceptance._START_TIMEOUT)
+        self.assertEqual(caught.exception.returncode, 124)
+        self.assertEqual([row["assertion"] for row in runner.checks],
+                         ["startup_mp_build", "startup_mp_progress_npm_ci"],
+                         "validated real executor projection must survive the wrapper boundary")
+        self.assertEqual(runner.assertion, "startup_timeout")
+
+    def test_expired_deadline_preserves_validated_media_build_progress(self):
+        result = acceptance.CommandResult(124, "PRIVATE_BUILD_OUTPUT", "PRIVATE_ERROR_OUTPUT",
+                                          "startup_mp_build", "startup_mp_progress_npm_ci")
+        clock = 10.0
+        executor = mock.Mock()
+
+        def consume_deadline(*_args, **_kwargs):
+            nonlocal clock
+            clock = 100.0
+            return result
+
+        executor.run.side_effect = consume_deadline
+        runner = acceptance.AcceptanceRunner(executor, self.workspace, self.evidence)
+        runner.bundle_identity = {"schema": "selfhost-bundle-identity/v2"}
+        runner.stage = "observe"
+        runner.deadline = 100.0
+        with mock.patch.object(acceptance.time, "monotonic", side_effect=lambda: clock), \
+             self.assertRaises(acceptance.AcceptanceError) as caught:
+            runner._wrapper("up", timeout=acceptance._START_TIMEOUT)
+        self.assertEqual(caught.exception.returncode, 124)
+        self.assertEqual(caught.exception.media_build_progress, "startup_mp_progress_npm_ci",
+                         "expired deadline must carry the validated progress projection")
+        self.assertEqual([row["assertion"] for row in runner.checks],
+                         ["startup_mp_build", "startup_mp_progress_npm_ci"])
+        self.assertEqual(runner.assertion, "startup_timeout")
+        self.assertEqual(executor.run.call_count, 1, "deadline expiry must not start another command")
+        self.assertNotIn("PRIVATE_BUILD_OUTPUT", json.dumps(runner.checks))
+
+    def test_oversized_timeout_output_cannot_be_reclassified_after_truncation(self):
+        program = ("import sys,time; print('voice-enforcement-rollout: building the new media-plane image'); "
+                   "print('#6 [builder 5/8] RUN npm ci'); print('X'*66000); "
+                   "sys.stdout.flush(); time.sleep(30)")
+        result = acceptance.SubprocessExecutor(self.workspace).run([sys.executable, "-c", program], timeout=0.5)
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(result.startup_phase, "startup_mp_build")
+        self.assertIsNone(result.media_build_progress,
+                          "oversized full output must not supply a progress projection")
+        executor = mock.Mock()
+        executor.run.return_value = result
+        runner = acceptance.AcceptanceRunner(executor, self.workspace, self.evidence)
+        runner.bundle_identity = {"schema": "selfhost-bundle-identity/v2"}
+        runner.stage = "observe"
+        with self.assertRaises(acceptance.AcceptanceError) as caught:
+            runner._wrapper("up", timeout=acceptance._START_TIMEOUT)
+        self.assertEqual(caught.exception.returncode, 124)
+        self.assertEqual([row["assertion"] for row in runner.checks], ["startup_mp_build"],
+                         "a missing full-output projection cannot be rebuilt from truncated text")
+
+    def test_media_build_progress_is_limited_to_attested_initial_observe(self):
+        output = ("voice-enforcement-rollout: building the new media-plane image\n"
+                  "#6 [builder 5/8] RUN npm ci\n")
+        for stage, identity in (("observe", None),
+                                ("observe", {"schema": "selfhost-bundle-identity/v1"}),
+                                ("lifecycle", {"schema": "selfhost-bundle-identity/v2"})):
+            with self.subTest(stage=stage, identity=identity):
+                executor = mock.Mock()
+                executor.run.return_value = acceptance.CommandResult(124, output, "PRIVATE_MEDIA_OUTPUT")
+                runner = acceptance.AcceptanceRunner(executor, self.workspace, self.evidence)
+                runner.bundle_identity = identity
+                runner.stage = stage
+                with self.assertRaises(acceptance.AcceptanceError) as caught:
+                    runner._wrapper("up", timeout=acceptance._START_TIMEOUT)
+                self.assertEqual(caught.exception.returncode, 124)
+                self.assertEqual([row["assertion"] for row in runner.checks], ["startup_mp_build"])
+                self.assertEqual(runner.assertion, "startup_timeout")
+
+    def test_attested_local_tls_gets_bounded_180_second_phase(self):
+        self.make_bundle()
+        child_run = self.executor.run
+        observed = []
+
+        def delayed_tls(argv, *, timeout, input_text=None):
+            if any(Path(part).name == "provision-cert.sh" for part in argv):
+                observed.append((argv, timeout))
+                if timeout < 31:
+                    return acceptance.CommandResult(124, "", "PRIVATE_TLS_OUTPUT")
+            return child_run(argv, timeout=timeout, input_text=input_text)
+
+        with mock.patch.object(acceptance.time, "monotonic", return_value=10.0), \
+             mock.patch.object(self.executor, "run", side_effect=delayed_tls):
+            result = self.invoke_bundle()
+        self.assertEqual([timeout for _argv, timeout in observed], [180],
+                         "attested local TLS provisioning must receive a 180-second phase budget")
+        self.assertEqual(observed[0][0][:6],
+                         ["sudo", "-n", "/usr/bin/python3", "-I", "-c",
+                          acceptance._PRIVILEGED_SUPERVISOR])
+        self.assertEqual(float(observed[0][0][6]), 190.0)
+        self.assertEqual(result, 0)
+
+    def test_attested_local_tls_timeout_and_command_failure_keep_fixed_private_evidence(self):
+        self.make_bundle()
+        for failure, assertion in ((acceptance.CommandResult(124, "PRIVATE_TLS_OUTPUT", "PRIVATE_TLS_OUTPUT"),
+                                    "tls_provision_timeout"),
+                                   (acceptance.AcceptanceError("COMMAND_FAILED", 124),
+                                    "tls_provision_timeout"),
+                                   (acceptance.CommandResult(37, "PRIVATE_TLS_OUTPUT", "PRIVATE_TLS_OUTPUT"),
+                                    "tls_provision_command")):
+            with self.subTest(failure=failure, assertion=assertion):
+                AcceptanceRunnerTests.reset_install_state(self)
+                (self.workspace / "infrastructure/deploy/nginx/concordvoice.rendered.conf").unlink(missing_ok=True)
+                self.executor = _OwnedExecutor(self.workspace)
+                self.executor.public_bundle = self.executor.attested = True
+                self.executor.nginx_test = ["nginx", "-t"]
+                child_run = self.executor.run
+                errors = []
+                original_runner = acceptance.AcceptanceRunner.run
+
+                def fail_tls(argv, *, timeout, input_text=None):
+                    if any(Path(part).name == "provision-cert.sh" for part in argv):
+                        if isinstance(failure, acceptance.AcceptanceError):
+                            raise failure
+                        return failure
+                    return child_run(argv, timeout=timeout, input_text=input_text)
+
+                def observe(runner):
+                    try:
+                        return original_runner(runner)
+                    except acceptance.AcceptanceError as error:
+                        errors.append((error.code, error.returncode))
+                        raise
+
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch.object(self.executor, "run", side_effect=fail_tls), \
+                     mock.patch.object(acceptance.AcceptanceRunner, "run", observe), \
+                     mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+                    self.assertEqual(self.invoke_bundle(), 1)
+                self.assertEqual(errors, [("COMMAND_FAILED", failure.returncode)])
+                record = self.record()
+                self.assertEqual(record["checks"][-1],
+                                 {"stage": "render", "assertion": assertion,
+                                  "status": "FAIL", "code": "COMMAND_FAILED"})
+                self.assertNotIn("PRIVATE_TLS_OUTPUT", json.dumps(record) + stdout.getvalue() + stderr.getvalue())
+                self.assertNotIn(str(self.workspace), json.dumps(record))
+                self.assertFalse(any(event[0] in {"provision-tls", "route", "wrapper"}
+                                     for event in self.executor.events),
+                                 "failed TLS provisioning must stop before runtime checks")
+                for change in ({"stage": "observe"}, {"status": "PASS"}, {"code": "OK"}):
+                    with self.subTest(change=change), self.assertRaisesRegex(acceptance.AcceptanceError, "EVIDENCE_INVALID"):
+                        acceptance._validate_evidence(record | {"checks": [record["checks"][-1] | change]})
+                legacy = {"schema": 1, "candidate_sha": "a" * 40, "run_id": "702",
+                          "runner_os": "ubuntu-24.04", "tool_versions": record["tool_versions"],
+                          "local_only": True, "checks": [record["checks"][-1]],
+                          "public_checks": "UNVERIFIED"}
+                with self.assertRaisesRegex(acceptance.AcceptanceError, "EVIDENCE_INVALID"):
+                    acceptance._validate_evidence(legacy)
+
+    def test_attested_local_tls_budget_is_clipped_to_remaining_deadline(self):
+        self.make_bundle()
+        clock = 10.0
+        child_run = self.executor.run
+        observed = []
+
+        def consume_budget(argv, *, timeout, input_text=None):
+            nonlocal clock
+            result = child_run(argv, timeout=timeout, input_text=input_text)
+            if any(Path(part).name == "selfhost-security-event-logging.sh" for part in argv):
+                clock += 9000 - 45
+            if any(Path(part).name == "provision-cert.sh" for part in argv):
+                observed.append(timeout)
+            return result
+
+        with mock.patch.object(acceptance.time, "monotonic", side_effect=lambda: clock), \
+             mock.patch.object(self.executor, "run", side_effect=consume_budget):
+            self.invoke_bundle()
+        self.assertEqual(observed, [45], "local TLS phase must respect the shared deadline")
+
+    def test_legacy_local_tls_keeps_existing_budget_and_failure_assertion(self):
+        for identity in (None, {"schema": "selfhost-bundle-identity/v1"}):
+            with self.subTest(profile=identity):
+                self.executor = _OwnedExecutor(self.workspace)
+                runner = acceptance.AcceptanceRunner(self.executor, self.workspace, self.evidence)
+                runner.bundle_identity = identity
+                child_run = self.executor.run
+                observed = []
+
+                def fail_tls(argv, *, timeout, input_text=None):
+                    if any(Path(part).name == "provision-cert.sh" for part in argv):
+                        observed.append(timeout)
+                        return acceptance.CommandResult(37, "PRIVATE_TLS_OUTPUT", "PRIVATE_TLS_OUTPUT")
+                    return child_run(argv, timeout=timeout, input_text=input_text)
+
+                def refuse(_argv, _diagnostic, _code, stage, assertion, **_kwargs):
+                    runner.stage, runner.assertion = stage, assertion
+
+                with mock.patch.object(runner, "_expect_refusal", side_effect=refuse), \
+                     mock.patch.object(self.executor, "run", side_effect=fail_tls), \
+                     self.assertRaises(acceptance.AcceptanceError) as caught:
+                    runner._guarded_preparation()
+                self.assertEqual(observed, [30])
+                self.assertEqual(caught.exception.returncode, 37)
+                self.assertEqual(runner.assertion, "coturn_mount")
+
+    def assert_dependency_snapshot(self, snapshot, expected, *, returncode=37):
+        AcceptanceRunnerTests.reset_install_state(self)
+        (self.workspace / "infrastructure/deploy/nginx/concordvoice.rendered.conf").unlink(missing_ok=True)
+        self.executor = _OwnedExecutor(self.workspace)
+        self.executor.public_bundle = self.executor.attested = True
+        self.executor.nginx_test = ["nginx", "-t"]
+        self.executor.fail_startup = True
+        self.executor.startup_stdout = self.DEPENDENCY_MARKER + "\nPRIVATE_DEPENDENCY_OUTPUT"
+        self.executor.startup_returncode = returncode
+        self.executor.dependency_snapshot_result = snapshot
+
+        errors = []
+        run = acceptance.AcceptanceRunner.run
+
+        def observe_failure(runner):
+            try:
+                return run(runner)
+            except acceptance.AcceptanceError as error:
+                errors.append((error.code, error.returncode))
+                raise
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(acceptance.AcceptanceRunner, "run", observe_failure), \
+             mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            self.assertEqual(self.invoke_bundle(), 1)
+        self.assertEqual(errors, [("COMMAND_FAILED", returncode)])
+        primary = "startup_dependencies" if returncode != 124 else "startup_timeout"
+        failed = [expected, primary] if expected is not None else [primary]
+        record = self.record()
+        checks = [{"stage": "observe", "assertion": assertion,
+                   "status": "FAIL", "code": "COMMAND_FAILED"} for assertion in failed]
+        self.assertEqual([row for row in record["checks"] if row["status"] == "FAIL"], checks)
+        self.assertEqual(record["checks"][-len(checks):], checks)
+        self.assertEqual([event for event in self.executor.events if event[0] == "startup-diagnostic"],
+                         [("startup-diagnostic", "dependencies", 8)] if snapshot is not None else [])
+        serialized = json.dumps(record) + stdout.getvalue() + stderr.getvalue()
+        for value in (self.executor.failure_sentinel, "PRIVATE_DEPENDENCY_OUTPUT",
+                      self.executor.identity_project, "concordvoice-postgres", "1" * 64, "192.0.2.76"):
+            self.assertNotIn(value, serialized)
+        return record
+
+    @staticmethod
+    def dependency_row(service, index, *, state="running", health="healthy"):
+        return {"id": str(index) * 64, "name": f"concordvoice-{service}", "project": PROJECT,
+                "service": service, "state": state, "health": health}
+
+    def test_attested_dependency_failure_retains_one_fixed_owned_snapshot(self):
+        self.make_bundle()
+        postgres = self.dependency_row("postgres", 1)
+        redis = self.dependency_row("redis", 2)
+        nats = self.dependency_row("nats", 3)
+        minio = self.dependency_row("minio", 4, health="none")
+        cases = (
+            ([], "startup_dependencies_absent"),
+            ([minio], "startup_dependencies_absent"),
+            ([postgres, minio], "startup_dependencies_partial"),
+            ([redis, nats, postgres, minio], None),
+            ([postgres | {"health": "unhealthy"}, redis, nats], "startup_dependencies_postgres_not_ready"),
+            ([postgres, redis | {"state": "exited", "health": ""}], "startup_dependencies_redis_not_ready"),
+            ([postgres, redis, nats | {"health": "starting"}], "startup_dependencies_nats_not_ready"),
+            ([postgres | {"state": "created", "health": ""}, redis | {"health": "starting"}],
+             "startup_dependencies_multiple_not_ready"),
+        )
+        for rows, expected in cases:
+            with self.subTest(expected=expected, rows=len(rows)):
+                self.assert_dependency_snapshot(
+                    acceptance.CommandResult(0, "".join(json.dumps(row) + "\n" for row in rows), ""), expected)
+
+    def test_attested_dependency_snapshot_rejects_unavailable_or_unowned_evidence(self):
+        self.make_bundle()
+        postgres = self.dependency_row("postgres", 1)
+        row = json.dumps(postgres)
+        malformed = {
+            "malformed line": row + "\nPRIVATE_DEPENDENCY_OUTPUT",
+            "unexpected field": json.dumps(postgres | {"address": "192.0.2.76"}),
+            "duplicate field": '{"state":"running",' + row[1:],
+            "duplicate service": row + "\n" + json.dumps(postgres | {"id": "2" * 64}),
+            "duplicate ID": row + "\n" + json.dumps(self.dependency_row("redis", 1)),
+            "foreign project": json.dumps(postgres | {"project": "foreign"}),
+            "foreign name": json.dumps(postgres | {"name": "foreign-postgres"}),
+            "foreign service": json.dumps(self.dependency_row("foreign", 1)),
+            "short ID": json.dumps(postgres | {"id": "1" * 12}),
+            "unknown state": json.dumps(postgres | {"state": "unknown"}),
+            "missing running health": json.dumps(postgres | {"health": ""}),
+            "dependency with no healthcheck": json.dumps(postgres | {"health": "none"}),
+            "unknown health": json.dumps(postgres | {"health": "unknown"}),
+            "array": json.dumps([postgres]),
+            "too many rows": "\n".join([row] * 8),
+            "excess bytes": "é" * 4097 + "\n" + row,
+        }
+        cases = {name: acceptance.CommandResult(0, body, "") for name, body in malformed.items()}
+        cases.update({
+            "stderr on success": acceptance.CommandResult(0, row, "PRIVATE_DEPENDENCY_OUTPUT"),
+            "command failure": acceptance.CommandResult(1, row, "PRIVATE_DEPENDENCY_OUTPUT"),
+            "returned timeout": acceptance.CommandResult(124, row, ""),
+            "raised timeout": acceptance.AcceptanceError("COMMAND_FAILED", 124),
+        })
+        for label, snapshot in cases.items():
+            with self.subTest(label=label):
+                self.assert_dependency_snapshot(snapshot, "startup_dependencies_diag_unavailable")
+
+    def test_attested_dependency_startup_timeout_keeps_existing_evidence_without_probe(self):
+        self.make_bundle()
+        self.assert_dependency_snapshot(None, "startup_dependencies", returncode=124)
+
+    def test_dependency_snapshot_is_attested_observe_failure_evidence_only(self):
+        self.make_bundle()
+        record = self.assert_dependency_snapshot(acceptance.CommandResult(0, "", ""),
+                                                 "startup_dependencies_absent")
+        row = record["checks"][-2]
+        for change in ({"stage": "lifecycle"}, {"status": "PASS"}, {"code": "OK"}):
+            with self.subTest(change=change), self.assertRaisesRegex(acceptance.AcceptanceError, "EVIDENCE_INVALID"):
+                acceptance._validate_evidence(record | {"checks": [row | change]})
+        legacy = {
+            "schema": 1, "candidate_sha": "a" * 40, "run_id": "702", "runner_os": "ubuntu-24.04",
+            "tool_versions": record["tool_versions"], "local_only": True, "checks": [row],
+            "public_checks": "UNVERIFIED",
+        }
+        with self.assertRaisesRegex(acceptance.AcceptanceError, "EVIDENCE_INVALID"):
+            acceptance._validate_evidence(legacy)
+
+    def assert_installer_diagnostic(self, install, assertion, *, preflight=None):
+        AcceptanceRunnerTests.reset_install_state(self)
+        self.executor = _OwnedExecutor(self.workspace)
+        self.executor.public_bundle = True
+        self.executor.valid_installer_result = install
+        self.executor.installer_preflight_result = preflight
+        errors = []
+        run = acceptance.AcceptanceRunner.run
+
+        def observe_failure(runner):
+            try:
+                return run(runner)
+            except acceptance.AcceptanceError as error:
+                errors.append((error.code, error.returncode))
+                raise
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(acceptance.AcceptanceRunner, "run", observe_failure), \
+             mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            self.assertEqual(self.invoke_bundle(), 1)
+        self.assertEqual(errors, [("COMMAND_FAILED", install.returncode)])
+        record = self.record()
+        self.assertEqual(record["schema"], "selfhost-bundle-acceptance/v3")
+        self.assertEqual([check for check in record["checks"] if check["status"] == "FAIL"],
+                         [{"stage": "render", "assertion": assertion,
+                           "status": "FAIL", "code": "COMMAND_FAILED"}])
+        self.assertIn({"stage": "render", "assertion": "evidence_safety",
+                       "status": "PASS", "code": "OK"}, record["checks"])
+        serialized = json.dumps(record) + stdout.getvalue() + stderr.getvalue()
+        self.assertNotIn("PRIVATE_INSTALLER_FAILURE_CANARY", serialized)
+        self.assertNotIn(str(self.workspace), serialized)
+        self.assertFalse((self.workspace / ".env").exists())
+        self.assertFalse(any(event[0] in {"installer-valid", "installer-rerun", "wrapper",
+                                         "provision-log", "provision-tls"}
+                             for event in self.executor.events))
+        installer_calls = [call[2:] for call in self.executor.calls
+                           if len(call) > 1 and call[0] == "bash" and Path(call[1]).name == "install-selfhost.sh"]
+        self.assertEqual(len(installer_calls), 2 + (preflight is not None))
+        self.assertEqual(installer_calls[1][0], "--env-file")
+        self.assertEqual(Path(installer_calls[1][1]).name, "literal-private.answers")
+        if preflight is not None:
+            self.assertEqual(installer_calls[-1], ["--preflight-only", "--json"])
+            observed = [event[1] for event in self.executor.events if event[0] == "installer-preflight"]
+            self.assertEqual(observed, [30])
+
+    @staticmethod
+    def installer_preflight_report(*failed):
+        names = ("os", "docker", "resources", "logrotate", "ports")
+        return {"schema": 1, "ok": not failed,
+                "checks": [{"name": name, "ok": name not in failed} for name in names]}
+
+    def test_attested_installer_reports_returned_and_raised_timeouts_without_probe(self):
+        self.make_bundle()
+        result = acceptance.CommandResult(124, "PRIVATE_INSTALLER_FAILURE_CANARY",
+                                          InstallerFailureEvidenceTests.GUARDS[0][0])
+        self.assert_installer_diagnostic(result, "installer_timeout")
+        self.assert_installer_diagnostic(acceptance.AcceptanceError("COMMAND_FAILED", 124),
+                                         "installer_timeout")
+
+    def test_attested_installer_preserves_each_exact_guard_without_probe(self):
+        self.make_bundle()
+        for diagnostic, assertion in InstallerFailureEvidenceTests.GUARDS:
+            with self.subTest(assertion=assertion):
+                result = acceptance.CommandResult(2, "PRIVATE_INSTALLER_FAILURE_CANARY", diagnostic)
+                self.assert_installer_diagnostic(result, assertion)
+
+    def test_attested_installer_classifies_only_a_single_preflight_failure(self):
+        self.make_bundle()
+        raw = "PRIVATE_INSTALLER_FAILURE_CANARY"
+        result = acceptance.CommandResult(37, raw, raw)
+        for name in ("os", "docker", "resources", "logrotate", "ports"):
+            with self.subTest(name=name):
+                doctor = acceptance.CommandResult(2, json.dumps(self.installer_preflight_report(name)), raw)
+                self.assert_installer_diagnostic(result, f"installer_preflight_{name}", preflight=doctor)
+
+    def test_attested_installer_preserves_generic_failure_when_preflight_has_no_valid_signal(self):
+        self.make_bundle()
+        raw = "PRIVATE_INSTALLER_FAILURE_CANARY"
+        result = acceptance.CommandResult(37, raw, raw)
+        report = self.installer_preflight_report("docker")
+        ports_report = self.installer_preflight_report("ports")
+        valid = json.dumps(report)
+        invalid = (
+            ("unknown name", json.dumps(ports_report | {
+                "checks": [*ports_report["checks"][:-1], {"name": raw, "ok": False}]})),
+            ("missing check", json.dumps(report | {"checks": report["checks"][:-1]})),
+            ("duplicate name", json.dumps(report | {"checks": [*report["checks"][:-1], report["checks"][0]]})),
+            ("reordered checks", json.dumps(report | {"checks": list(reversed(report["checks"]))})),
+            ("non-boolean check", json.dumps(report | {
+                "checks": [*report["checks"][:4], {"name": "ports", "ok": 0}]})),
+            ("extra detail", json.dumps(report | {"detail": raw})),
+            ("bad schema", json.dumps(report | {"schema": True})),
+            ("duplicate field", '{"schema":1,' + valid[1:]),
+            ("inconsistent status", json.dumps(report | {"ok": True})),
+            ("multiple failures", json.dumps(self.installer_preflight_report("docker", "ports"))),
+            ("all checks passed", json.dumps(self.installer_preflight_report() | {"ok": False})),
+            ("too long", " " * 513 + valid),
+            ("malformed", raw),
+        )
+        for label, body in invalid:
+            with self.subTest(label=label):
+                self.assert_installer_diagnostic(result, "port_posture",
+                                                 preflight=acceptance.CommandResult(2, body, raw))
+        for failure in (acceptance.CommandResult(124, valid, raw), acceptance.CommandResult(0, valid, raw),
+                        acceptance.AcceptanceError("COMMAND_FAILED", 124)):
+            with self.subTest(preflight_code=failure.returncode):
+                self.assert_installer_diagnostic(result, "port_posture", preflight=failure)
+
+    def test_installer_diagnostic_rows_are_attested_failures_only(self):
+        self.make_bundle()
+        self.assert_installer_diagnostic(acceptance.CommandResult(124, "", ""), "installer_timeout")
+        record = self.record()
+        row = record["checks"][-1]
+        for change in ({"stage": "observe"}, {"status": "PASS"}, {"code": "OK"}):
+            with self.subTest(change=change), self.assertRaisesRegex(acceptance.AcceptanceError, "EVIDENCE_INVALID"):
+                acceptance._validate_evidence(record | {"checks": [row | change]})
+        legacy = {
+            "schema": 1, "candidate_sha": "a" * 40, "run_id": "702", "runner_os": "ubuntu-24.04",
+            "tool_versions": record["tool_versions"], "local_only": True, "checks": [row],
+            "public_checks": "UNVERIFIED",
+        }
+        with self.assertRaisesRegex(acceptance.AcceptanceError, "EVIDENCE_INVALID"):
+            acceptance._validate_evidence(legacy)
+
+    def test_attested_initial_media_timeout_retains_owned_state_within_deadline(self):
+        self.make_bundle()
+        self.executor.fail_startup = True
+        self.executor.startup_returncode = 124
+        self.executor.startup_stdout = "voice-enforcement-rollout: waiting for media-plane liveness\nPRIVATE_STARTUP_OUTPUT"
+        self.executor.startup_phase = "startup_mp_liveness"
+        self.executor.startup_inspect_result = acceptance.CommandResult(
+            0, json.dumps(MediaLaunchFailureEvidenceTests.projection()), "")
+        self.executor.startup_logs_result = acceptance.CommandResult(0, "PRIVATE_MEDIA_LOG", "")
+        clock = 10.0
+        original_run = self.executor.run
+        observed = []
+        errors = []
+        original_runner = acceptance.AcceptanceRunner.run
+
+        def timed_run(argv, *, timeout, input_text=None):
+            nonlocal clock
+            self.assertLess(clock, 9010, "no command may start after the shared deadline")
+            self.assertLessEqual(timeout, 9010 - clock, "no command may extend the shared deadline")
+            result = original_run(argv, timeout=timeout, input_text=input_text)
+            if argv[0] == "bash" and argv[-1] == "up" and timeout > 180:
+                observed.append(("startup", timeout))
+                clock += timeout
+            elif argv[:3] == ["docker", "inspect", "--type"] and argv[-1] == "concordvoice-media-plane":
+                observed.append(("inspect", timeout))
+                clock += timeout
+            elif argv[:2] == ["docker", "logs"]:
+                observed.append(("logs", timeout))
+                clock += timeout
+            return result
+
+        def observe_failure(runner):
+            try:
+                return original_runner(runner)
+            except acceptance.AcceptanceError as error:
+                errors.append((error.code, error.returncode))
+                raise
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(acceptance.time, "monotonic", side_effect=lambda: clock), \
+             mock.patch.object(self.executor, "run", side_effect=timed_run), \
+             mock.patch.object(acceptance.AcceptanceRunner, "run", observe_failure), \
+             mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            self.assertEqual(self.invoke_bundle(), 1)
+        self.assertEqual(observed, [("startup", 8980), ("inspect", 8), ("logs", 8)],
+                         "attested initial startup must reserve 20 seconds for owned media diagnostics")
+        self.assertEqual(errors, [("COMMAND_FAILED", 124)])
+        record = self.record()
+        self.assertEqual([check["assertion"] for check in record["checks"] if check["status"] == "FAIL"],
+                         ["startup_mp_liveness", "startup_mp_created", "startup_timeout"])
+        self.assertEqual(record["checks"][-1]["code"], "COMMAND_FAILED")
+        self.assertEqual([event for event in self.executor.events if event[0] == "startup-diagnostic"],
+                         [("startup-diagnostic", "inspect"), ("startup-diagnostic", "logs")])
+        inspect = [call for call in self.executor.calls
+                   if call[:3] == ["docker", "inspect", "--type"]
+                   and call[-1] == "concordvoice-media-plane"]
+        self.assertEqual(len(inspect), 1)
+        self.assertEqual(inspect[0][-1], "concordvoice-media-plane")
+        for private in ("PRIVATE_STARTUP_OUTPUT", "PRIVATE_MEDIA_LOG", self.executor.failure_sentinel):
+            self.assertNotIn(private, json.dumps(record) + stdout.getvalue() + stderr.getvalue())
+        self.assertLessEqual(clock, 9010)
+
+    def test_attested_startups_share_the_longer_budget(self):
+        self.make_bundle()
+        clock = 10.0
+        startup_budgets = []
+        original_run = self.executor.run
+
+        def timed_run(argv, *, timeout, input_text=None):
+            nonlocal clock
+            result = original_run(argv, timeout=timeout, input_text=input_text)
+            if argv[0] == "bash" and argv[-1] == "up" and timeout > 180:
+                startup_budgets.append(timeout)
+                clock += 3600
+            return result
+
+        with mock.patch.object(acceptance.time, "monotonic", side_effect=lambda: clock), \
+             mock.patch.object(self.executor, "run", side_effect=timed_run):
+            self.assertNotEqual(self.invoke_bundle(), 0)
+        self.assertEqual(startup_budgets, [8980, 5400, 1800])
+        self.assertTrue(any(row["assertion"] == "startup_timeout" and row["status"] == "FAIL"
+                            for row in self.record()["checks"]))
+        self.assertEqual([timeout for verb, timeout in self.executor.wrapper_timeouts
+                          if verb in {"stop", "down"}], [180, 180])
+
+    def test_attested_valid_install_clips_its_timeout_to_the_shared_remaining_budget(self):
+        self.make_bundle()
+        clock = 10.0
+        run = self.executor.run
+
+        def consume_budget(argv, *, timeout, input_text=None):
+            nonlocal clock
+            result = run(argv, timeout=timeout, input_text=input_text)
+            if Path(argv[-1]).name == "invalid.answers":
+                clock += 9000 - 45
+            return result
+
+        with mock.patch.object(acceptance.time, "monotonic", side_effect=lambda: clock), \
+             mock.patch.object(self.executor, "run", side_effect=consume_budget):
+            self.assertEqual(self.invoke_bundle(), 0)
+        self.assertEqual(self.executor.installer_timeouts, [
+            ("invalid.answers", 30), ("literal-private.answers", 45), ("literal-private.answers", 30),
+        ])
+
+    def test_legacy_source_and_mirror_keep_the_default_installer_timeout(self):
+        for identity in (None, {"schema": "selfhost-bundle-identity/v1"}):
+            with self.subTest(profile=identity):
+                AcceptanceRunnerTests.reset_install_state(self)
+                self.executor = _OwnedExecutor(self.workspace)
+                runner = acceptance.AcceptanceRunner(self.executor, self.workspace, self.evidence)
+                runner.bundle_identity = identity
+                with tempfile.TemporaryDirectory(dir=self.workspace) as scratch:
+                    runner.scratch = SimpleNamespace(name=scratch)
+                    runner._installer()
+                self.assertEqual(self.executor.installer_timeouts, [
+                    ("invalid.answers", 30), ("literal-private.answers", 30), ("literal-private.answers", 30),
+                ])
+
+    def test_attested_bundle_runs_lifecycle_and_emits_distinct_run_identities(self):
+        self.make_bundle()
+        self.assertEqual(self.invoke_bundle(), 0)
+        self.assertEqual(self.executor.installer_timeouts, [
+            ("invalid.answers", 30), ("literal-private.answers", 180), ("literal-private.answers", 30),
+        ])
+        record = self.record()
+        claims = {key: value for key, value in self.identity.items()
+                  if key != "schema" and not key.endswith("_path")}
+        self.assertEqual(record, {
+            **claims, "schema": "selfhost-bundle-acceptance/v3", "runner_os": "ubuntu-24.04",
+            "tool_versions": {"docker": "29.8.2", "compose": "2.33.1"}, "local_only": True,
+            "checks": record["checks"], "public_checks": "UNVERIFIED",
+        })
+        self.assertEqual(Counter((row["stage"], row["assertion"]) for row in record["checks"]), self.REQUIRED)
+        self.assertTrue(all(row["status"] == "PASS" and row["code"] == "OK" for row in record["checks"]))
+        self.assertFalse(any(call and call[0] == "git" for call in self.executor.calls))
+        self.assertEqual([event[1] for event in self.executor.events if event[0] == "nginx-config-test"],
+                         [("sudo", "-n", "nginx", "-t")])
+        self.assertEqual([event[1] for event in self.executor.events if event[0] == "public-cert-read"],
+                         [("sudo", "-n", "openssl", "x509", "-in", _OwnedExecutor.LOCAL_CERT_SOURCE,
+                           "-outform", "PEM")])
+        trust_copy = self.executor.trust_copy
+        self.assertIsNotNone(trust_copy)
+        trust_path = str(trust_copy)
+        https_probes = [call for call in self.executor.calls if "--cacert" in call]
+        self.assertEqual(len(https_probes), 3)
+        for call in https_probes:
+            self.assertEqual(call[0], "curl")
+            self.assertEqual(call[call.index("--cacert") + 1], trust_path)
+        self.assertIn(["openssl", "x509", "-in", trust_path, "-noout", "-fingerprint", "-sha256"],
+                      self.executor.calls)
+        turn_probe, = [call for call in self.executor.calls if "s_client" in call]
+        self.assertEqual(turn_probe[0], "openssl")
+        self.assertEqual(turn_probe[turn_probe.index("-CAfile") + 1], trust_path)
+        self.assertFalse(trust_copy.exists())
+        receipt = json.dumps(record)
+        self.assertNotIn(trust_path, receipt)
+        self.assertNotIn("BEGIN CERTIFICATE", receipt)
+        self.assertNotIn(_OwnedExecutor.ATTESTED_MEDIA_READY["nodeBootId"], receipt)
+
+    def test_attested_bundle_refuses_a_nonproductive_or_unexpected_media_ready_response(self):
+        valid = _OwnedExecutor.ATTESTED_MEDIA_READY
+        cases = (
+            {"ready": True, "voiceEnforcementProtocol": 3},
+            valid | {"voiceEnforcementProtocol": 3},
+            valid | {"voiceEnforcementProtocol": 4.0},
+            valid | {"ready": False},
+            valid | {"voiceEnforcementTransportOK": False},
+            valid | {"voiceEnforcementAdmissionGranted": False},
+            valid | {"nodeBootId": 7},
+            {key: value for key, value in valid.items() if key != "nodeBootId"},
+            valid | {"colour": "blue"},
+        )
+        for index, payload in enumerate(cases):
+            with self.subTest(case=index):
+                self.setUp()
+                self.make_bundle(version="0.4.1-beta.1")
+                self.executor.attested_media_ready = payload
+                output = io.StringIO()
+                with mock.patch("sys.stdout", output):
+                    self.assertEqual(self.invoke_bundle(), 1)
+                record = self.record()
+                self.assertEqual(record["checks"][-1], {"stage": "observe", "assertion": "local_only",
+                                                       "status": "FAIL", "code": "ROUTE_INVALID"})
+                self.assertEqual([event[1] for event in self.executor.events if event[0] == "route"],
+                                 ["control-local", "control-ready", "media-local", "media-ready"])
+                self.assertNotIn(valid["nodeBootId"], output.getvalue() + json.dumps(record))
+
+    def test_attested_bundle_requires_one_bounded_certificate_before_https(self):
+        oversized = "-----BEGIN CERTIFICATE-----\n" + ("A" * 64 + "\n") * 260 + "-----END CERTIFICATE-----\n"
+        for output in ("UNEXPECTED_PRIVATE_CERT_READ_OUTPUT", _OwnedExecutor.LOCAL_CERT_PEM * 2, oversized):
+            with self.subTest(size=len(output)):
+                self.setUp()
+                self.make_bundle()
+                self.executor.local_cert_pem = output
+                stdout = io.StringIO()
+                with mock.patch("sys.stdout", stdout):
+                    self.assertEqual(self.invoke_bundle(), 1)
+                record = self.record()
+                self.assertEqual(record["checks"][-1], {"stage": "observe", "assertion": "served_tls_leaf",
+                                                       "status": "FAIL", "code": "TLS_LEAF_INVALID"})
+                self.assertFalse(any("--cacert" in call or "s_client" in call for call in self.executor.calls))
+                self.assertNotIn(output, stdout.getvalue() + json.dumps(record))
+
+    def test_attested_bundle_requires_the_served_turn_leaf_to_match_the_trust_copy(self):
+        self.make_bundle()
+        self.executor.served_leaf_mismatch = True
+        self.assertEqual(self.invoke_bundle(), 1)
+        self.assertEqual(self.record()["checks"][-1], {"stage": "observe", "assertion": "served_tls_leaf",
+                                                      "status": "FAIL", "code": "TLS_LEAF_INVALID"})
+        fingerprints = [event[1] for event in self.executor.events if event[0] == "leaf-fingerprint"]
+        self.assertEqual(fingerprints, ["source", "served"])
+
+    def test_attested_bundle_preserves_receipt_for_blocked_host_packages(self):
+        self.make_bundle()
+        self.assertEqual(self.invoke_bundle(blocked=True), 0)
+        record = self.record()
+        self.assertEqual(record["schema"], "selfhost-bundle-acceptance/v3")
+        self.assertEqual(record["acceptance_run_attempt"], 2)
+        self.assertEqual(record["checks"], [{"stage": "host", "assertion": "host_floors",
+                                            "status": "BLOCKED", "code": "HOST_PREREQUISITES_FAILED"}])
+        self.assertEqual(self.executor.calls, [])
+
+    def test_beta_bundle_preserves_full_identity_in_success_receipt(self):
+        self.make_bundle(version="0.4.1-beta.1")
+        self.assertEqual(self.invoke_bundle(), 0)
+        record = acceptance.validate_attested_success(self.record())
+        self.assertEqual((record["version"], record["tag"]), ("0.4.1-beta.1", "v0.4.1-beta.1"))
+
+    def test_attested_success_requires_complete_lifecycle_evidence(self):
+        self.make_bundle()
+        self.assertEqual(self.invoke_bundle(), 0)
+        record = self.record()
+        self.assertEqual(acceptance.validate_attested_success(record), record)
+
+        for stage, assertion in (("observe", "served_tls_leaf"),
+                                 ("lifecycle", "data_survives_restart"),
+                                 ("privacy", "evidence_safety")):
+            with self.subTest(stage=stage, assertion=assertion):
+                checks = list(record["checks"])
+                index = next(index for index, row in enumerate(checks)
+                             if (row["stage"], row["assertion"]) == (stage, assertion))
+                checks.pop(index)
+                incomplete = {**record, "checks": checks}
+                self.assertEqual(acceptance._validate_evidence(incomplete), incomplete)
+                with self.assertRaises(acceptance.AcceptanceError) as rejected:
+                    acceptance.validate_attested_success(incomplete)
+                self.assertEqual(rejected.exception.code, "EVIDENCE_INVALID")
+
+    def test_attested_bundle_refuses_each_detached_artifact_digest_drift(self):
+        for key in ("archive_path", "manifest_path", "sums_path", "sbom_path"):
+            with self.subTest(artifact=key):
+                self.setUp()
+                self.make_bundle()
+                artifact = Path(self.identity[key])
+                artifact.write_bytes(artifact.read_bytes() + b"\n")
+                self.assert_attested_admission_failure("BUNDLE_IDENTITY_INVALID")
+
+    def test_attested_bundle_refuses_inconsistent_identity_and_payload(self):
+        for case in ("wrong-source", "wrong-tag", "wrong-asset-name", "wrong-sums", "changed-payload", "bool-attempt"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.make_bundle()
+                if case == "wrong-source":
+                    self.identity["source_sha"] = "c" * 40
+                elif case == "wrong-tag":
+                    self.identity["tag"] = "v1.2.4"
+                elif case == "wrong-asset-name":
+                    renamed = self.root / "renamed.cdx.json"
+                    self.sbom.rename(renamed)
+                    self.identity["sbom_path"] = str(renamed)
+                elif case == "wrong-sums":
+                    replacement = self.sums.read_bytes().replace(self.archive.name.encode(), b"another-archive")
+                    self.sums.write_bytes(replacement)
+                    self.identity["sums_sha256"] = hashlib.sha256(replacement).hexdigest()
+                elif case == "changed-payload":
+                    (self.workspace / "services/media-plane/Dockerfile").write_text("changed fixture\n")
+                elif case == "bool-attempt":
+                    self.identity["build_run_attempt"] = True
+                self.save_identity()
+                self.assert_attested_admission_failure("BUNDLE_IDENTITY_INVALID")
+
+    def test_attested_bundle_refuses_mismatched_protected_hosted_context(self):
+        for changes in ({"GITHUB_REPOSITORY": "untrusted/fixture"}, {"GITHUB_REF_PROTECTED": "false"},
+                        {"GITHUB_REF": "refs/heads/feature"}, {"GITHUB_REF_NAME": "feature"},
+                        {"GITHUB_SHA": "b" * 40}, {"GITHUB_RUN_ID": "701"}, {"GITHUB_RUN_ATTEMPT": "1"},
+                        AcceptanceRunnerTests.BLACKSMITH_PROFILE):
+            with self.subTest(changes=changes):
+                self.setUp()
+                self.make_bundle()
+                self.assert_attested_admission_failure("HOST_FLOOR_INVALID", changes)
+
+    def assert_attested_admission_failure(self, code, changes=None):
+        self.assertEqual(self.invoke_bundle(env_changes=changes), 1)
+        record = self.record()
+        self.assertNotEqual(record["schema"], "selfhost-bundle-acceptance/v3")
+        self.assertEqual(record["checks"], [{"stage": "host", "assertion": "host_floors",
+                                            "status": "FAIL", "code": code}])
+        self.assertEqual(self.executor.calls, [])
+        self.assert_before_preparation()
+
+
+
+class _UpgradeTranscriptExecutor:
+    """Answers the upgrade lane's commands and records one key per call (#220)."""
+
+    COUNTS = "2|1|5|1"
+    MARKER = "owner-password-in-secret-file"
+    OWNER = "9" * 64
+    APP = "7" * 64
+
+    def __init__(self, test):
+        self.test = test
+        self.calls: list[list[str]] = []
+        self.inputs: list[str | None] = []
+        self.keys: list[tuple] = []
+        self.switched = False
+        self.rolled_back = False
+        self.secrets_ready = False
+        self.ups_after_switch = 0
+        self.migration_reads = 0
+        self.variant: str | None = None
+
+    @staticmethod
+    def _result(returncode=0, stdout="", stderr=""):
+        return acceptance.CommandResult(returncode, stdout, stderr)
+
+    def key(self, argv, input_text):
+        text = " ".join(argv) + " " + (input_text or "")
+        wrapper = [i for i, part in enumerate(argv) if part.endswith("/infrastructure/deploy/concord-selfhost")]
+        if wrapper:
+            rest = ["<backup>" if part == str(self.test.backup_root)
+                    else "<archive>" if part == str(self.test.backup_root / self.test.ARCHIVE) else part
+                    for part in argv[wrapper[0] + 1:]]
+            return ("sudo-wrapper" if argv[0] == "sudo" else "wrapper", *rest)
+        if "init-secrets" in argv:
+            return ("init-secrets", argv[0])
+        if argv[0] == "install":
+            return ("copy-env",)
+        if argv[0] == "mv":
+            return ("mv", Path(argv[3]).name, Path(argv[4]).name)
+        if argv[:3] == ["sudo", "-n", "stat"]:
+            return ("secret-stat",)
+        if argv[0] == "mkdir":
+            return ("mkdir",)
+        if argv[0] == "stat":
+            return ("nats-stat",)
+        if argv[:3] == ["docker", "volume", "ls"]:
+            return ("volume-ls",)
+        if argv[:2] == ["docker", "start"]:
+            return ("docker-start", argv[2])
+        if argv[:2] == ["docker", "run"]:
+            return ("nats-save",) if argv[-1] == acceptance._UPGRADE_NATS_SAVE else ("nats-load",)
+        for marker, name in (("selfhost_acceptance_ddl_probe", "ddl-probe"), ("rolname ~", "runtime-roles"),
+                             ("pg_roles", "role-attributes"),
+                             ("schema_migrations", "migrations"), ("count(*)", "counts"),
+                             ("INSERT INTO users", "seed")):
+            if marker in text:
+                return (name,)
+        raise AssertionError(f"upgrade transcript sent an unmodeled command: {argv!r}")
+
+    def run(self, argv, timeout, input_text=None):
+        argv = list(argv)
+        if argv[:3] == ["sudo", "-n", "/usr/bin/python3"]:
+            argv = ["sudo", "-n", *argv[7:]]
+        self.calls.append(argv)
+        self.inputs.append(input_text)
+        key = self.key(argv, input_text)
+        self.keys.append(key)
+        install = self.test.install_root
+        if (self.variant in ("switch-stop-refused", "switch-stop-timeout") and key == ("wrapper", "stop")
+                and self.keys.count(("wrapper", "stop")) == 2):
+            if self.variant == "switch-stop-timeout":
+                return self._result(124, "", "PRIVATE_SWITCH_SENTINEL\n")
+            return self._result(1, "", "PRIVATE_SWITCH_SENTINEL\nvoice-enforcement-rollout: refused\n")
+        if self.variant == "switch-stop-undecodable" and key == ("wrapper", "stop") \
+                and self.keys.count(("wrapper", "stop")) == 2:
+            raise acceptance.AcceptanceError("COMMAND_FAILED", 127) from UnicodeDecodeError(
+                "utf-8", b"PRIVATE_SWITCH_SENTINEL\xff", 23, 24, "invalid start byte")
+        if self.variant == "switch-copy-launch-denied" and key == ("copy-env",):
+            raise acceptance.AcceptanceError("COMMAND_FAILED", 127) from PermissionError(
+                13, "Permission denied", "PRIVATE_SWITCH_SENTINEL")
+        if self.variant == "switch-copy-denied" and key == ("copy-env",):
+            return self._result(1, "", "install: cannot open 'PRIVATE_SWITCH_SENTINEL/.env' for reading: "
+                                       "Permission denied\n")
+        if key[0] == "mv" and self.variant in ("switch-move-prior-busy", "switch-move-candidate-timeout"):
+            moves = sum(1 for seen in self.keys if seen[0] == "mv")
+            if self.variant == "switch-move-prior-busy" and moves == 1:
+                return self._result(1, "", "mv: cannot move 'PRIVATE_SWITCH_SENTINEL' to 'prior': "
+                                           "Device or resource busy\n")
+            if self.variant == "switch-move-candidate-timeout" and moves == 2:
+                return self._result(124, "", "PRIVATE_SWITCH_SENTINEL\n")
+        if key == ("wrapper", "up"):
+            if not self.switched:
+                return self._result(stdout="up completed")
+            if not self.secrets_ready:
+                return self._result(1, "", "selfhost-db-roles: the database owner password has not been "
+                                           "moved to its secret files\n")
+            self.ups_after_switch += 1
+            state = "updated" if self.ups_after_switch == 1 or self.variant == "rerun-updated" else "unchanged"
+            return self._result(0, "up completed\n", f"selfhost-db-roles: login {state}\n")
+        if key == ("wrapper", "backup", "--out", "<backup>", "--json"):
+            self.test.backup_root.mkdir(mode=0o700)
+            (self.test.backup_root / self.test.ARCHIVE).write_bytes(b"owned backup fixture")
+            return self._result(stdout=json.dumps({"schema": 1, "ok": True, "archive": self.test.ARCHIVE}) + "\n")
+        if key == ("copy-env",):
+            if argv != ["install", "-m", "0600", "--", str(install / ".env"), str(self.test.candidate_tree / ".env")]:
+                raise AssertionError("environment copy is not the runbook form")
+            (self.test.candidate_tree / ".env").write_bytes((install / ".env").read_bytes())
+            (self.test.candidate_tree / ".env").chmod(0o600)
+            return self._result()
+        if key[0] == "mv":
+            if argv[1:3] != ["-T", "--"]:
+                raise AssertionError("tree moves must use mv -T --")
+            os.rename(argv[3], argv[4])
+            if argv[4] == str(install):
+                self.rolled_back = self.switched
+                self.switched = True
+            return self._result()
+        if key == ("mkdir",):
+            if argv != ["mkdir", "-m", "0700", "--", str(self.test.rollback_root)]:
+                raise AssertionError("rollback directory is not created 0700")
+            self.test.rollback_root.mkdir(mode=0o700)
+            return self._result()
+        if key == ("volume-ls",):
+            listed = {"volume-none": "", "volume-two": "concord-selfhost-100_nats-data\nother_nats-data\n"}
+            return self._result(stdout=listed.get(self.variant, "concord-selfhost-100_nats-data\n"))
+        if key == ("nats-stat",):
+            return self._result(stdout="600\n")
+        if key == ("wrapper", "db-roles-rollback", "--confirm"):
+            line = "rollback refused" if self.variant == "rollback-refused" else acceptance._UPGRADE_ROLLBACK_LINE
+            (install / ".env").write_bytes((install / ".env.pre-db-roles").read_bytes())
+            return self._result(0, "", line + "\n")
+        if key == ("runtime-roles",):
+            return self._result(stdout=("1" if self.variant == "roles-left" else "0") + "\n")
+        if key[0] == "init-secrets":
+            env = install / ".env"
+            original = env.read_bytes()
+            # As the helper: only a `.env` that still holds the owner password is kept.
+            if f"POSTGRES_PASSWORD={acceptance._DB_ROLES_MARKER}\n" not in original.decode():
+                (install / ".env.pre-db-roles").write_bytes(original)
+                (install / ".env.pre-db-roles").chmod(0o600)
+            lines = [line for line in original.decode().splitlines() if not line.startswith(("POSTGRES_PASSWORD=", "POSTGRES_APP_PASSWORD="))]
+            marker = "WRONG" if self.variant == "env-no-marker" else self.MARKER
+            env.write_text("\n".join(lines + [f"POSTGRES_PASSWORD={marker}", f"POSTGRES_APP_PASSWORD={self.APP}"])
+                           + "\n", encoding="utf-8")
+            self.secrets_ready = True
+            return self._result(0, "", "selfhost-db-roles: owner-password and owner-pgpass ready\n")
+        if key == ("counts",):
+            drift = self.variant == "counts-drift" and self.switched
+            if self.variant == "seed-missing" and not self.switched:
+                return self._result(stdout="2|1|5|0\n")
+            return self._result(stdout=("2|1|4|1" if drift else self.COUNTS) + "\n")
+        if key == ("migrations",):
+            if not self.switched or self.rolled_back:
+                return self._result(stdout="219|f\n")
+            self.migration_reads += 1
+            changed = self.variant == "migrations-change" and self.migration_reads > 1
+            return self._result(stdout=("222|f" if changed else "221|f") + "\n")
+        if key == ("role-attributes",):
+            return self._result(stdout="f|f|f|f|f|t\n")
+        if key == ("ddl-probe",):
+            return self._result(1, "", "ERROR:  42501: permission denied for schema public\n")
+        if key == ("secret-stat",):
+            mode = "440" if self.variant == "secret-mode" else "400"
+            return self._result(stdout=f"/etc/concord-db/secrets/owner-password {mode} 70 1\n"
+                                       "/etc/concord-db/secrets/owner-pgpass 400 10006 1\n")
+        if key == ("wrapper", "restore", "<archive>", "--confirm") and self.variant == "restore-failed":
+            return self._result(2, "", "restore refused\n")
+        return self._result(stdout="ok\n")
+
+
+class WrapperDiagnosticTests(unittest.TestCase):
+    def test_wrapper_refusal_class_uses_only_known_prefixes_of_the_last_line(self):
+        cases = (
+            ("", "other"),
+            ("\n  \n", "other"),
+            ("voice-enforcement-rollout: retire refused\n", "voice_enforcement_rollout"),
+            ("starting\nmanaged-egress: lock held", "managed_egress"),
+            ("selfhost-storage: stale MinIO refused\nPRIVATE_LAST_LINE", "other"),
+            ("Error response from daemon: conflict", "docker_daemon"),
+            ("Error: no such service: media-plane", "compose"),
+            ("unknown-tool: refused", "other"),
+            ("voice-enforcement-rollout refused without colon", "other"),
+        )
+        for stderr, expected in cases:
+            with self.subTest(stderr=stderr):
+                cause = acceptance._wrapper_refusal_class(stderr)
+                self.assertEqual(cause, expected)
+                self.assertIn(cause, acceptance._WRAPPER_REFUSAL_CAUSES)
+
+    def test_unstarted_failure_class_reads_only_the_exception_chain(self):
+        def chained(cause):
+            try:
+                raise acceptance.AcceptanceError("COMMAND_FAILED", 127) from cause
+            except acceptance.AcceptanceError as exc:
+                return exc
+
+        cases = (
+            (acceptance.AcceptanceError("COMMAND_FAILED", 124), "timeout"),
+            (chained(FileNotFoundError(2, "PRIVATE", "/private/path")), "launch_missing"),
+            (chained(PermissionError(13, "PRIVATE")), "launch_denied"),
+            (chained(OSError(1, "PRIVATE")), "launch_denied"),
+            (chained(NotADirectoryError(20, "PRIVATE")), "launch_notdir"),
+            (chained(OSError(24, "PRIVATE")), "launch_oserror"),
+            (chained(UnicodeDecodeError("utf-8", b"\xff", 0, 1, "PRIVATE")), "output_undecodable"),
+            (chained(ValueError("PRIVATE")), "unstarted_other"),
+            (acceptance.AcceptanceError("COMMAND_FAILED", 1), "run_deadline"),
+            (acceptance.AcceptanceError("COMMAND_FAILED", None), "unstarted_other"),
+        )
+        for exc, expected in cases:
+            with self.subTest(expected=expected):
+                cause = acceptance._unstarted_failure_class(exc)
+                self.assertEqual(cause, expected)
+                self.assertIn(cause, acceptance._WRAPPER_REFUSAL_CAUSES)
+                self.assertIn(cause, acceptance._SWITCH_FAILURE_CAUSES)
+
+    def test_switch_failure_class_uses_only_known_endings_of_the_last_line(self):
+        cases = (
+            ("", "other"),
+            ("install: cannot open '/home/x/.env' for reading: Permission denied\n", "permission_denied"),
+            ("mv: cannot move 'a' to 'b': Directory not empty", "exists"),
+            ("mv: cannot move 'a' to 'b': Invalid cross-device link\n", "cross_device"),
+            ("Permission denied\nmv: something else entirely", "other"),
+            ("mv: Permission denied here", "other"),
+        )
+        for stderr, expected in cases:
+            with self.subTest(stderr=stderr):
+                cause = acceptance._switch_failure_class(stderr)
+                self.assertEqual(cause, expected)
+                self.assertIn(cause, acceptance._SWITCH_FAILURE_CAUSES)
+
+
+class UpgradeAcceptanceTests(unittest.TestCase):
+    """The upgrade lane, step by step, against a recorded transcript (#220)."""
+
+    ARCHIVE = "concord-backup-20261213T000000Z.tar.gz"
+    PREVIOUS_ONLY = ("render", "local_only")
+    TRANSCRIPT = [
+        ("wrapper", "up"), ("wrapper", "health"), ("seed",), ("counts",), ("migrations",),
+        ("volume-ls",), ("mkdir",), ("wrapper", "stop"), ("nats-save",), ("nats-stat",),
+        ("docker-start", "concordvoice-postgres"),
+        ("wrapper", "backup", "--out", "<backup>", "--json"), ("copy-env",),
+        ("wrapper", "stop"), ("wrapper", "down"), ("wrapper", "status", "--json"),
+        ("mv", "concord-selfhost-1.0.0", "prior-concord-selfhost-1.0.0"),
+        ("mv", "concord-selfhost-1.1.0", "concord-selfhost-1.0.0"),
+        ("wrapper", "up"), ("init-secrets", "sudo"), ("wrapper", "up"), ("wrapper", "status", "--json"),
+        ("wrapper", "health"), ("counts",), ("role-attributes",), ("ddl-probe",), ("secret-stat",),
+        ("migrations",), ("wrapper", "up"), ("migrations",),
+        ("wrapper", "down"), ("wrapper", "db-roles-rollback", "--confirm"),
+        ("mv", "concord-selfhost-1.0.0", "concord-selfhost-1.1.0"),
+        ("mv", "prior-concord-selfhost-1.0.0", "concord-selfhost-1.0.0"),
+        ("nats-load",), ("wrapper", "restore", "<archive>", "--confirm"), ("wrapper", "health"),
+        ("migrations",), ("counts",), ("runtime-roles",),
+    ]
+    RENDERED = {
+        "services": {"postgres": {"image": "concordvoice-postgres:16-alpine",
+                                  "container_name": "concordvoice-postgres"},
+                     "nats": {"volumes": [{"type": "volume", "source": "nats-data", "target": "/data"}]}},
+        "volumes": {"nats-data": {"name": "concord-selfhost-100_nats-data"}},
+    }
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.install_root = self.root / "concord-selfhost-1.0.0"
+        (self.install_root / "infrastructure/deploy").mkdir(parents=True)
+        self.candidate_tree = self.root / "stage" / "concord-selfhost-1.1.0"
+        (self.candidate_tree / "infrastructure/deploy").mkdir(parents=True)
+        self.run_temp = self.root / "run-temp"
+        self.evidence = self.run_temp / "evidence"
+        self.evidence.mkdir(parents=True, mode=0o700)
+        self.backup_root = self.run_temp / "upgrade-backup"
+        self.rollback_root = self.run_temp / "upgrade-rollback"
+        common = {"schema": "selfhost-bundle-identity/v2", "acceptance_sha": "e" * 40,
+                  "acceptance_run_id": 702, "acceptance_run_attempt": 2, "build_run_attempt": 1,
+                  "manifest_sha256": "1" * 64, "sums_sha256": "2" * 64, "sbom_sha256": "3" * 64,
+                  "manifest_path": "/home/qa/x/selfhost-manifest.json", "sums_path": "/home/qa/x/SHA256SUMS"}
+        self.previous = dict(common, tag="v1.0.0", version="1.0.0", source_sha="a" * 40, bundle_sha256="4" * 64,
+                             build_run_id=601, artifact_id=603,
+                             archive_path="/home/qa/previous-assets/concord-selfhost-1.0.0.tar.gz",
+                             sbom_path="/home/qa/previous-assets/concord-selfhost-v1.0.0.cdx.json")
+        self.candidate = dict(common, tag="v1.1.0", version="1.1.0", source_sha="b" * 40, bundle_sha256="5" * 64,
+                              build_run_id=701, artifact_id=703,
+                              archive_path="/home/qa/release-assets/concord-selfhost-1.1.0.tar.gz",
+                              sbom_path="/home/qa/release-assets/concord-selfhost-v1.1.0.cdx.json")
+        self.previous_path = self.root / "previous-identity.json"
+        self.candidate_path = self.root / "identity.json"
+        self.previous_paths = {"docker-compose.yml", "infrastructure/deploy/concord-selfhost"}
+        self.executor = _UpgradeTranscriptExecutor(self)
+
+    def verified(self, path, workspace):
+        if path == self.previous_path and workspace == self.install_root:
+            return dict(self.previous), set(self.previous_paths)
+        if path == self.candidate_path and workspace == self.candidate_tree:
+            return dict(self.candidate), {"docker-compose.yml", acceptance._DB_ROLES_HELPER}
+        raise AcceptanceErrorForTest
+
+    def previous_install(self):
+        """Stand-ins for the shared fresh-install steps, which their own tests cover."""
+        def host_facts(runner):
+            runner._record("host", "host_floors", "PASS")
+            runner._record("tools", "tool_versions", "PASS")
+
+        def project_identity(runner):
+            runner.project = "concord-selfhost-100"
+
+        def project_is_empty(runner):
+            runner._record("host", "host_floors", "PASS")
+
+        def installer(runner):
+            # A release that ships the helper writes the marker at install.
+            owner = (f"{acceptance._DB_ROLES_MARKER}\nPOSTGRES_APP_PASSWORD={self.executor.APP}"
+                     if acceptance._DB_ROLES_HELPER in runner.bundle_paths else self.executor.OWNER)
+            (runner.workspace / ".env").write_text(f"DOMAIN=ci.example.test\nPOSTGRES_PASSWORD={owner}\n",
+                                                   encoding="utf-8")
+            (runner.workspace / ".env").chmod(0o600)
+            runner._record("render", "evidence_safety", "PASS")
+
+        def compose_model(runner):
+            for assertion in ("port_posture", "coturn_mount", "host_capacity"):
+                runner._record("render", assertion, "PASS")
+            return json.loads(json.dumps(self.RENDERED))
+
+        def guarded(runner):
+            runner._record("render", "local_only", "PASS")
+            runner._record("render", "coturn_mount", "PASS")
+            if acceptance._DB_ROLES_HELPER in runner.bundle_paths:
+                runner._record("render", "db_role_secrets", "PASS")
+
+        def nginx(runner):
+            runner._record("render", "local_only", "PASS")
+
+        return mock.patch.multiple(acceptance.AcceptanceRunner, _host_facts=host_facts,
+                                   _project_identity=project_identity, _project_is_empty=project_is_empty,
+                                   _installer=installer, _compose_model=compose_model,
+                                   _guarded_preparation=guarded, _activate_nginx=nginx)
+
+    def environment(self):
+        return dict(AcceptanceRunnerTests.HOSTED, GITHUB_EVENT_NAME="workflow_dispatch",
+                    GITHUB_REF="refs/heads/main", GITHUB_REF_NAME="main", GITHUB_SHA="e" * 40,
+                    GITHUB_RUN_ID="702", GITHUB_RUN_ATTEMPT="2", GITHUB_REPOSITORY="Concord-Voice/Self-Hosted",
+                    GITHUB_REF_PROTECTED="true", RUNNER_TEMP=str(self.run_temp))
+
+    def run_upgrade(self):
+        runner = acceptance.UpgradeRunner(self.executor, self.install_root, self.evidence,
+                                          self.candidate_path, self.previous_path, self.candidate_tree)
+        with mock.patch.dict(os.environ, self.environment(), clear=True), \
+             mock.patch.object(acceptance.platform, "system", return_value="Linux"), \
+             mock.patch.object(acceptance.os, "getuid", return_value=1000), \
+             mock.patch.object(acceptance, "verify_bundle_identity", side_effect=self.verified), \
+             self.previous_install():
+            return runner.run()
+
+    def record(self):
+        return json.loads((self.evidence / "evidence.json").read_text(encoding="utf-8"))
+
+    def assert_failed_at(self, assertion, code="UPGRADE_INVALID"):
+        with self.assertRaises(acceptance.AcceptanceError) as caught:
+            self.run_upgrade()
+        self.assertEqual(caught.exception.code, code)
+        self.assertEqual(self.record()["checks"][-1],
+                         {"stage": "upgrade", "assertion": assertion, "status": "FAIL", "code": code})
+
+    def test_upgrade_follows_the_archive_procedure_and_proves_the_runtime_role(self):
+        report = self.run_upgrade()
+        self.assertEqual(self.executor.keys, self.TRANSCRIPT)
+        self.assertEqual(report, acceptance.validate_upgrade_success(self.record()))
+        self.assertEqual(report["schema"], "selfhost-upgrade-acceptance/v1")
+        self.assertEqual((report["tag"], report["previous_tag"]), ("v1.1.0", "v1.0.0"))
+        self.assertEqual(report["previous_build_run_id"], 601)
+        self.assertEqual(report["checks"][-1], {"stage": "privacy", "assertion": "evidence_safety",
+                                                "status": "PASS", "code": "OK"})
+        # The rollback puts the previous tree back at the original path and
+        # keeps the candidate tree where it was staged.
+        self.assertFalse((self.root / "stage" / "prior-concord-selfhost-1.0.0").exists())
+        self.assertTrue(self.candidate_tree.is_dir())
+        self.assertTrue((self.install_root / "infrastructure/deploy").is_dir())
+        self.assertEqual(report["checks"][-2], {"stage": "upgrade", "assertion": "rollback",
+                                                "status": "PASS", "code": "OK"})
+        init = self.executor.calls[self.TRANSCRIPT.index(("init-secrets", "sudo"))]
+        self.assertEqual(init, ["sudo", "-n", "bash",
+                                str(self.install_root / "infrastructure/deploy/selfhost-db-roles.sh"), "init-secrets"])
+        probe = self.TRANSCRIPT.index(("ddl-probe",))
+        self.assertEqual(self.executor.inputs[probe], self.executor.APP + "\n")
+        evidence = (self.evidence / "evidence.json").read_text(encoding="utf-8")
+        for secret in (self.executor.OWNER, self.executor.APP):
+            self.assertFalse(any(secret in part for call in self.executor.calls for part in call))
+            self.assertNotIn(secret, evidence)
+
+    def test_upgrade_refuses_a_seed_that_left_no_application_records(self):
+        self.executor.variant = "seed-missing"
+        self.assert_failed_at("previous_seeded")
+
+    def test_env_marker_in_the_prepared_lane_expects_no_backfill_snapshot(self):
+        runner = acceptance.UpgradeRunner(self.executor, self.install_root, self.evidence,
+                                          self.candidate_path, self.previous_path, self.candidate_tree)
+        (self.install_root / ".env").write_text(f"POSTGRES_PASSWORD={acceptance._DB_ROLES_MARKER}\n",
+                                                encoding="utf-8")
+        with mock.patch.object(runner, "_runtime_password"), mock.patch.object(runner, "_record") as record:
+            runner._env_marker(True)
+            record.assert_called_once_with("upgrade", "env_marker", "PASS")
+            with self.assertRaises(acceptance.AcceptanceError) as caught:
+                runner._env_marker(False)
+            self.assertEqual(caught.exception.code, "UPGRADE_INVALID")
+            (self.install_root / ".env.pre-db-roles").write_text("old\n", encoding="utf-8")
+            with self.assertRaises(acceptance.AcceptanceError) as caught:
+                runner._env_marker(True)
+            self.assertEqual(caught.exception.code, "UPGRADE_INVALID")
+
+    def test_upgrade_refuses_a_rerun_that_changes_the_login_or_the_schema(self):
+        self.executor.variant = "rerun-updated"
+        self.assert_failed_at("rerun_unchanged")
+        self.setUp()
+        self.executor.variant = "migrations-change"
+        self.assert_failed_at("rerun_unchanged")
+
+    def test_upgrade_refuses_lost_rows_a_missing_marker_and_loose_secret_files(self):
+        for variant, assertion, code in (("counts-drift", "data_preserved", "UPGRADE_INVALID"),
+                                         ("env-no-marker", "env_marker", "UPGRADE_INVALID"),
+                                         ("secret-mode", "secret_files", "UPGRADE_INVALID"),
+                                         ("restore-failed", "rollback", "COMMAND_FAILED"),
+                                         ("rollback-refused", "rollback", "UPGRADE_INVALID"),
+                                         ("roles-left", "rollback", "UPGRADE_INVALID")):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.executor.variant = variant
+                self.assert_failed_at(assertion, code)
+
+    def test_rollback_point_and_rollback_follow_the_runbook(self):
+        self.run_upgrade()
+        calls = dict(zip(self.executor.keys, self.executor.calls))
+        rollback = str(self.rollback_root)
+        self.assertEqual(calls[("volume-ls",)],
+                         ["docker", "volume", "ls", "--quiet",
+                          "--filter", "label=com.docker.compose.project=concord-selfhost-100",
+                          "--filter", "label=com.docker.compose.volume=nats-data"])
+        self.assertEqual(calls[("nats-save",)],
+                         ["docker", "run", "--rm", "--entrypoint", "sh",
+                          "-v", "concord-selfhost-100_nats-data:/data:ro", "-v", f"{rollback}:/out",
+                          "concordvoice-postgres:16-alpine", "-c",
+                          "tar -C /data -cpf /out/nats-data.tar . && chmod 600 /out/nats-data.tar"])
+        self.assertEqual(calls[("nats-stat",)], ["stat", "-c", "%a", "--", f"{rollback}/nats-data.tar"])
+        self.assertEqual(calls[("docker-start", "concordvoice-postgres")],
+                         ["docker", "start", "concordvoice-postgres"])
+        self.assertEqual(calls[("nats-load",)],
+                         ["docker", "run", "--rm", "--entrypoint", "sh",
+                          "-v", "concord-selfhost-100_nats-data:/data", "-v", f"{rollback}:/in:ro",
+                          "concordvoice-postgres:16-alpine", "-c",
+                          "find /data -mindepth 1 -delete && tar -C /data -xpf /in/nats-data.tar"])
+        wrapper = str(self.install_root / "infrastructure/deploy/concord-selfhost")
+        # The operator runs both; the previous release's restore is not root.
+        self.assertEqual(calls[("wrapper", "db-roles-rollback", "--confirm")],
+                         ["bash", wrapper, "db-roles-rollback", "--confirm"])
+        self.assertEqual(calls[("wrapper", "restore", "<archive>", "--confirm")],
+                         ["bash", wrapper, "restore", str(self.backup_root / self.ARCHIVE), "--confirm"])
+        self.assertNotIn("sudo-wrapper", {key[0] for key in self.executor.keys})
+        # The previous release's tree and `.env` are back at the install path.
+        self.assertFalse((self.install_root / ".env.pre-db-roles").exists())
+        self.assertIn(f"POSTGRES_PASSWORD={self.executor.OWNER}",
+                      (self.install_root / ".env").read_text(encoding="utf-8"))
+
+    def test_failed_switch_stop_names_its_cause_without_its_output(self):
+        for variant, cause, returncode in (("switch-stop-refused", "voice_enforcement_rollout", 1),
+                                           ("switch-stop-timeout", "timeout", 124)):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.executor.variant = variant
+                with self.assertRaises(acceptance.AcceptanceError) as caught:
+                    self.run_upgrade()
+                self.assertEqual((caught.exception.code, caught.exception.returncode),
+                                 ("COMMAND_FAILED", returncode))
+                record = self.record()
+                self.assertEqual(record["checks"][-2:], [
+                    {"stage": "upgrade", "assertion": f"wrapper_stop_{cause}", "status": "FAIL",
+                     "code": "COMMAND_FAILED"},
+                    {"stage": "upgrade", "assertion": "archive_switch", "status": "FAIL", "code": "COMMAND_FAILED"}])
+                self.assertNotIn("PRIVATE_SWITCH_SENTINEL", json.dumps(record))
+                acceptance._validate_evidence(record)
+                self.assertNotIn(("wrapper", "down"), self.executor.keys)
+        # A diagnostic row is valid only as a lifecycle or upgrade COMMAND_FAILED row.
+        for stage, status, code in (("observe", "FAIL", "COMMAND_FAILED"), ("upgrade", "PASS", "OK"),
+                                    ("upgrade", "FAIL", "UPGRADE_INVALID")):
+            with self.subTest(stage=stage, status=status, code=code):
+                forged = json.loads(json.dumps(record))
+                forged["checks"].insert(0, {"stage": stage, "assertion": "wrapper_stop_other",
+                                            "status": status, "code": code})
+                with self.assertRaises(acceptance.AcceptanceError):
+                    acceptance._validate_evidence(forged)
+
+    def test_failed_switch_file_step_names_the_step_and_cause_without_paths(self):
+        for variant, row, returncode, last_key in (
+                ("switch-copy-denied", "switch_env_copy_permission_denied", 1, ("copy-env",)),
+                ("switch-move-prior-busy", "switch_move_prior_busy", 1, None),
+                ("switch-move-candidate-timeout", "switch_move_candidate_timeout", 124, None)):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.executor.variant = variant
+                with self.assertRaises(acceptance.AcceptanceError) as caught:
+                    self.run_upgrade()
+                self.assertEqual((caught.exception.code, caught.exception.returncode),
+                                 ("COMMAND_FAILED", returncode))
+                record = self.record()
+                self.assertEqual(record["checks"][-2:], [
+                    {"stage": "upgrade", "assertion": row, "status": "FAIL", "code": "COMMAND_FAILED"},
+                    {"stage": "upgrade", "assertion": "archive_switch", "status": "FAIL", "code": "COMMAND_FAILED"}])
+                self.assertNotIn("PRIVATE_SWITCH_SENTINEL", json.dumps(record))
+                acceptance._validate_evidence(record)
+                if last_key is not None:
+                    self.assertEqual(self.executor.keys[-1], last_key)
+        for stage, status, code in (("lifecycle", "FAIL", "COMMAND_FAILED"), ("upgrade", "PASS", "OK"),
+                                    ("upgrade", "FAIL", "UPGRADE_INVALID")):
+            with self.subTest(stage=stage, status=status, code=code):
+                forged = json.loads(json.dumps(record))
+                forged["checks"].insert(0, {"stage": stage, "assertion": "switch_env_copy_other",
+                                            "status": status, "code": code})
+                with self.assertRaises(acceptance.AcceptanceError):
+                    acceptance._validate_evidence(forged)
+
+    def test_switch_command_that_never_exits_names_why_without_its_text(self):
+        for variant, row in (("switch-stop-undecodable", "wrapper_stop_output_undecodable"),
+                             ("switch-copy-launch-denied", "switch_env_copy_launch_denied")):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.executor.variant = variant
+                with self.assertRaises(acceptance.AcceptanceError) as caught:
+                    self.run_upgrade()
+                self.assertEqual((caught.exception.code, caught.exception.returncode), ("COMMAND_FAILED", 127))
+                record = self.record()
+                self.assertEqual(record["checks"][-2:], [
+                    {"stage": "upgrade", "assertion": row, "status": "FAIL", "code": "COMMAND_FAILED"},
+                    {"stage": "upgrade", "assertion": "archive_switch", "status": "FAIL", "code": "COMMAND_FAILED"}])
+                self.assertNotIn("PRIVATE_SWITCH_SENTINEL", json.dumps(record))
+                acceptance._validate_evidence(record)
+
+    def test_rollback_point_fails_closed_without_exactly_one_nats_volume(self):
+        for variant in ("volume-none", "volume-two"):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.executor.variant = variant
+                self.assert_failed_at("pre_upgrade_backup")
+                self.assertNotIn(("mkdir",), self.executor.keys)
+                self.assertNotIn(("wrapper", "stop"), self.executor.keys)
+        for change in (lambda m: m["volumes"]["nats-data"].update(name="other_nats-data"),
+                       lambda m: m["services"]["nats"].update(volumes=[]),
+                       lambda m: m["services"].pop("postgres")):
+            with self.subTest(change=change):
+                self.setUp()
+                self.RENDERED = json.loads(json.dumps(type(self).RENDERED))
+                change(self.RENDERED)
+                self.assert_failed_at("pre_upgrade_backup")
+                self.assertNotIn(("mkdir",), self.executor.keys)
+
+    def test_previous_release_with_db_roles_has_no_rollback_row(self):
+        self.previous_paths.add(acceptance._DB_ROLES_HELPER)
+        self.executor.secrets_ready = True
+        self.executor.ups_after_switch = 1
+        report = self.run_upgrade()
+        self.assertNotIn(("wrapper", "db-roles-rollback", "--confirm"), self.executor.keys)
+        self.assertEqual(self.executor.keys[-1], ("migrations",))
+        self.assertNotIn(("upgrade", "rollback"), {(r["stage"], r["assertion"]) for r in report["checks"]})
+        self.assertFalse((self.install_root / ".env.pre-db-roles").exists())
+        self.assertEqual(report, acceptance.validate_upgrade_success(self.record()))
+        # A rollback row in a prepared lane, or none in an unprepared one, is incomplete.
+        extra = json.loads(json.dumps(self.record()))
+        extra["checks"].insert(-1, {"stage": "upgrade", "assertion": "rollback", "status": "PASS", "code": "OK"})
+        with self.assertRaises(acceptance.AcceptanceError):
+            acceptance.validate_upgrade_success(extra)
+
+    def test_upgrade_refuses_a_previous_release_that_does_not_sort_below_the_candidate(self):
+        for tag in ("v1.1.0", "v1.2.0", "v1.1.1-beta.1", "v2.0.0-beta.1"):
+            with self.subTest(tag=tag):
+                self.setUp()
+                self.previous.update(tag=tag, version=tag[1:])
+                with self.assertRaises(acceptance.AcceptanceError) as caught:
+                    self.run_upgrade()
+                self.assertEqual(caught.exception.code, "BUNDLE_IDENTITY_INVALID")
+                self.assertEqual(self.executor.calls, [])
+        self.setUp()
+        self.previous.update(tag="v1.1.0-beta.3", version="1.1.0-beta.3")
+        self.run_upgrade()
+
+    def test_upgrade_refuses_mismatched_acceptance_identities_and_reused_builds(self):
+        # The previous identity is bound to the protected run first; the
+        # candidate must then name the same run and a different build.
+        for change in ({"acceptance_run_id": 9}, {"acceptance_sha": "f" * 40}, {"build_run_id": 601},
+                       {"artifact_id": 603},
+                       {"archive_path": "/home/qa/previous-assets/concord-selfhost-1.1.0.tar.gz"}):
+            with self.subTest(change=change):
+                self.setUp()
+                self.candidate.update(change)
+                with self.assertRaises(acceptance.AcceptanceError) as caught:
+                    self.run_upgrade()
+                self.assertEqual(caught.exception.code, "BUNDLE_IDENTITY_INVALID")
+                self.assertEqual(self.executor.calls, [])
+
+    def test_upgrade_evidence_validation_requires_the_complete_lane(self):
+        self.run_upgrade()
+        record = self.record()
+        acceptance.validate_upgrade_success(record)
+        for mutate in (lambda r: r["checks"].pop(3), lambda r: r["checks"].pop(-2),
+                       lambda r: r["checks"].insert(-1, {"stage": "render", "assertion": "db_role_secrets",
+                                                         "status": "PASS", "code": "OK"}),
+                       lambda r: r.update(previous_tag="v1.1.0"),
+                       lambda r: r.update(previous_bundle_sha256="x"), lambda r: r.pop("previous_source_sha")):
+            broken = json.loads(json.dumps(record))
+            mutate(broken)
+            with self.assertRaises(acceptance.AcceptanceError):
+                acceptance.validate_upgrade_success(broken)
+
+    def test_cli_requires_both_identities_and_the_candidate_tree_for_upgrade_mode(self):
+        env = self.environment()
+        cases = (
+            ["--upgrade-host", "--evidence-dir", str(self.evidence), "--bundle-identity", str(self.candidate_path)],
+            ["--upgrade-host", "--evidence-dir", str(self.evidence), "--bundle-identity", str(self.candidate_path),
+             "--previous-identity", str(self.previous_path)],
+            ["--fresh-host", "--evidence-dir", str(self.evidence), "--bundle-identity", str(self.candidate_path),
+             "--previous-identity", str(self.previous_path), "--candidate-tree", str(self.candidate_tree)],
+        )
+        for argv in cases:
+            with self.subTest(argv=argv), mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(acceptance, "SubprocessExecutor", side_effect=AssertionError("ran")), \
+                 io.StringIO() as out, mock.patch("sys.stdout", out):
+                self.assertEqual(acceptance.main(argv), 1)
+                self.assertEqual(out.getvalue(), "selfhost-acceptance: FAIL BUNDLE_IDENTITY_INVALID\n")
+
+
+class AcceptanceErrorForTest(Exception):
+    pass
+
+
+class ReleaseUpgradeLaneTests(unittest.TestCase):
+    """Admission of the previous build and the guest runner's upgrade arguments (#220)."""
+
+    ADMITTER = ROOT / "scripts/release/admit-selfhost-acceptance.py"
+    LAUNCHER = ROOT / "scripts/release/run-selfhost-acceptance-guest.sh"
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("upgrade_lane_admission", cls.ADMITTER)
+        cls.admission = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.admission)
+
+    def launcher_functions(self, *names):
+        text = self.LAUNCHER.read_text(encoding="utf-8")
+        bodies = []
+        for name in names:
+            match = re.search(rf"(?ms)^{re.escape(name)}\(\) \{{\n.*?^\}}", text)
+            if match is None:
+                raise AssertionError(f"launcher function missing: {name}")
+            bodies.append(match.group())
+        return "\n".join(bodies)
+
+    def shell(self, body, *args):
+        script = ("set -euo pipefail\nfail() { printf 'acceptance guest refused: %s\\n' \"$1\" >&2; exit 1; }\n"
+                  + self.launcher_functions("release_key", "version_sorts_below", "parse_runner_arguments",
+                                            "check_upgrade_receipts") + "\n" + body)
+        return subprocess.run(["bash", "-c", script, "launcher", *args], text=True, capture_output=True,
+                              timeout=10, check=False)
+
+    def test_release_order_puts_betas_below_their_release(self):
+        ordered = ["v0.9.9", "v1.0.0-beta.1", "v1.0.0-beta.2", "v1.0.0-beta.10", "v1.0.0", "v1.0.1", "v1.10.0"]
+        keys = [self.admission.release_key(tag) for tag in ordered]
+        self.assertEqual(keys, sorted(keys))
+        self.assertEqual(len(set(keys)), len(keys))
+        for previous, candidate in zip(ordered, ordered[1:]):
+            result = self.shell('version_sorts_below "$1" "$2" && echo below', previous[1:], candidate[1:])
+            self.assertEqual(result.stdout, "below\n", (previous, candidate, result.stderr))
+            result = self.shell('version_sorts_below "$1" "$2" || echo not-below', candidate[1:], previous[1:])
+            self.assertEqual(result.stdout, "not-below\n")
+        result = self.shell('version_sorts_below "$1" "$1" || echo not-below', "1.0.0")
+        self.assertEqual(result.stdout, "not-below\n")
+        for bad in ("1.0", "01.0.0", "1.0.0-rc.1", "1.0.0-beta.0", "1234567890.0.0"):
+            result = self.shell('release_key "$1" || echo refused', bad)
+            self.assertEqual(result.stdout, "refused\n", bad)
+
+    def test_admitter_refuses_a_previous_build_that_does_not_sort_below_the_candidate(self):
+        identity = ("v1.1.0", "a" * 40, 1)
+        for candidate in ("v1.1.0", "v1.0.0", "v1.1.0-beta.2"):
+            with self.subTest(candidate=candidate), \
+                 mock.patch.object(self.admission, "github", return_value={}), \
+                 mock.patch.object(self.admission, "build_identity", return_value=identity), \
+                 mock.patch.object(self.admission, "verify_source", side_effect=AssertionError("fetched")):
+                with self.assertRaisesRegex(ValueError, "^previous release does not sort below the candidate$"):
+                    self.admission.admit(45, Path("/nonexistent"), previous_of=candidate)
+
+    def test_admitter_places_the_previous_build_in_its_own_guest_directory(self):
+        self.assertEqual(self.admission.guest_assets(None), Path("/home/qa/release-assets"))
+        self.assertEqual(self.admission.guest_assets("v1.2.0"), Path("/home/qa/previous-assets"))
+
+    def test_admitter_refuses_an_invalid_candidate_tag_before_any_lookup(self):
+        for value in ("1.2.0", "v1.2", "v1.2.0-rc.1", "v1.2.0\n"):
+            stderr = io.StringIO()
+            with self.subTest(value=value), \
+                 mock.patch.object(sys, "argv", ["admit", "--build-run-id", "45", "--output", "/nonexistent/x",
+                                                 "--previous-of", value]), \
+                 mock.patch.object(self.admission, "acceptance_identity", side_effect=AssertionError("looked up")), \
+                 mock.patch("sys.stderr", stderr):
+                self.assertEqual(self.admission.main(), 1)
+                self.assertEqual(stderr.getvalue(), "selfhost release admission refused: invalid candidate tag\n")
+
+    def test_runner_arguments_select_fresh_or_upgrade_mode(self):
+        result = self.shell('parse_runner_arguments "$@"; printf "%s|%s|%s|%s\\n" "$upgrade" "$assets_arg" '
+                            '"${previous_assets_arg-}" "$evidence_arg"', "a", "r", "h", "i", "e")
+        self.assertEqual(result.stdout, "0|a||e\n")
+        result = self.shell('parse_runner_arguments "$@"; printf "%s|%s|%s|%s|%s\\n" "$upgrade" '
+                            '"$previous_assets_arg" "$previous_receipt_arg" "$assets_arg" "$evidence_arg"',
+                            "--upgrade", "pa", "pr", "a", "r", "h", "i", "e")
+        self.assertEqual(result.stdout, "1|pa|pr|a|e\n")
+
+    def test_runner_refuses_a_missing_bundle_in_either_mode(self):
+        cases = ((("a", "r", "h", "i"), "expected assets, receipt, harness, cloud image, and evidence paths"),
+                 (("--upgrade", "pa", "pr", "a", "r", "h", "i"),
+                  "upgrade mode expects previous assets, previous receipt, assets, receipt, harness, "
+                  "cloud image, and evidence paths"),
+                 (("--upgrade", "a", "r", "h", "i", "e"),
+                  "upgrade mode expects previous assets, previous receipt, assets, receipt, harness, "
+                  "cloud image, and evidence paths"))
+        for args, message in cases:
+            with self.subTest(args=args):
+                result = self.shell('parse_runner_arguments "$@"; echo accepted', *args)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, f"acceptance guest refused: {message}\n")
+
+    def receipt(self, directory, version, **changes):
+        value = {"schema": "selfhost-bundle-identity/v2", "version": version, "tag": f"v{version}",
+                 "acceptance_sha": "e" * 40, "acceptance_run_id": 702, "acceptance_run_attempt": 2,
+                 "build_run_id": 601 if version == "1.0.0" else 701}
+        value.update(changes)
+        path = Path(directory) / f"receipt-{len(list(Path(directory).iterdir()))}.json"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return str(path)
+
+    def test_runner_refuses_swapped_or_unrelated_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            previous = self.receipt(directory, "1.0.0")
+            candidate = self.receipt(directory, "1.1.0")
+            ok = self.shell('check_upgrade_receipts "$1" "$2"; echo accepted', previous, candidate)
+            self.assertEqual((ok.returncode, ok.stdout, ok.stderr), (0, "accepted\n", ""))
+            cases = (
+                ((candidate, previous), "previous release does not sort below the candidate"),
+                ((previous, previous), "previous release does not sort below the candidate"),
+                ((previous, self.receipt(directory, "1.1.0", acceptance_run_id=9)),
+                 "previous and candidate receipts disagree on the acceptance run"),
+                ((previous, self.receipt(directory, "1.1.0", build_run_id=601)),
+                 "previous and candidate receipts name the same build"),
+                ((previous, self.receipt(directory, "1.1.0", schema="v1")), "invalid upgrade receipts"),
+            )
+            for args, message in cases:
+                with self.subTest(message=message, args=args):
+                    result = self.shell('check_upgrade_receipts "$1" "$2"; echo accepted', *args)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stderr, f"acceptance guest refused: {message}\n")
+
+    def test_workflow_adds_an_upgrade_job_and_keeps_fresh_host(self):
+        workflow = (ROOT / ".github/workflows/selfhost-release-acceptance.yml").read_text(encoding="utf-8")
+        head, _, upgrade = workflow.partition("\n  upgrade-host:\n")
+        self.assertTrue(upgrade, "upgrade-host job missing")
+        self.assertIn("      previous_build_run_id:\n", head)
+        self.assertRegex(head, r"previous_build_run_id:\n(?:        .*\n)*?        required: true\n")
+        self.assertNotIn("pull_request", workflow.split("\njobs:\n")[0])
+        fresh = head.split("\n  fresh-host:\n", 1)[1]
+        self.assertNotIn("PREVIOUS", fresh)
+        for line in ("    if: >-\n      github.repository == 'Concord-Voice/Self-Hosted' &&\n"
+                     "      github.ref == 'refs/heads/main' &&\n      github.ref_protected\n",
+                     "    permissions:\n      actions: read\n      attestations: read\n      contents: read\n"):
+            self.assertIn(line, fresh)
+            self.assertIn(line, upgrade)
+        self.assertIn("--previous-of", upgrade)
+        self.assertIn("run-selfhost-acceptance-guest.sh --upgrade", upgrade)
+        self.assertIn("name: selfhost-release-upgrade-acceptance-${{ github.run_id }}", upgrade)
+        prepare = fresh.split("- name: Prepare the disposable Ubuntu guest\n", 1)[1].split("      - name:", 1)[0]
+        self.assertIn(prepare, upgrade)
 
 
 if __name__ == "__main__":

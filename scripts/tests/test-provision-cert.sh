@@ -452,6 +452,9 @@ print(json.dumps(records, sort_keys=True))
       local path
       for path in "$@"; do [[ $path == "$LE_LIVE_ROOT" || $path == "$LE_LIVE_ROOT/"* ]] || return 97; done
     }
+    # This unit covers upload authority. The replacement fixture holds the
+    # protected renewal hook lock file when exercising both provisioner modes.
+    acquire_renewal_hook_lock() { [[ $# -eq 1 && $1 == create && -d "$HOOK_DIR" ]]; }
     require_copy_hook() { printf '%s\n' required-hook-check >>"$UNIT_BOUNDARY_EVENTS"; }
     install_required_renewal_hook() { printf '%s\n' required-hook-install >>"$UNIT_BOUNDARY_EVENTS"; }
     certbot() {
@@ -637,7 +640,13 @@ if [[ "${SELFHOST_CERT_TEST_INNER:-}" != 1 ]]; then
     cat >"$tooling_build/Dockerfile" <<'DOCKERFILE'
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends bash coreutils openssl util-linux findutils gawk grep sed python3 \
+RUN ok=0 && for attempt in 1 2 3; do \
+      apt-get -o Acquire::Retries=5 update \
+      && apt-get -o Acquire::Retries=5 install -y --no-install-recommends bash coreutils openssl util-linux findutils gawk grep sed python3 \
+      && { ok=1; break; }; \
+      echo "apt attempt ${attempt}/3 failed; retrying after a fresh update" >&2; sleep 20; \
+    done \
+    && [ "$ok" = 1 ] \
     && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
     docker build --network default -t "$image" "$tooling_build" >/dev/null || {
@@ -728,7 +737,7 @@ case "${1:-}" in
     ;;
   inspect)
     [[ "${!#}" == 2504c0ffee11 ]] || exit 94
-    printf '%s\n' '{"Name":"/concordvoice-coturn","Image":"coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e","Project":"concordvoice","Service":"coturn","Status":"running","Running":true,"Paused":false,"Restarting":false}'
+    printf '%s\n' '{"Name":"/concordvoice-coturn","Image":"coturn/coturn:4.19.2-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01","Project":"concordvoice","Service":"coturn","Status":"running","Running":true,"Paused":false,"Restarting":false}'
     ;;
   restart)
     [[ "${2:-}" == concordvoice-coturn || "${2:-}" == 2504c0ffee11 ]] || exit 95

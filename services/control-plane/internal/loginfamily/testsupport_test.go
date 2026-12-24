@@ -21,7 +21,7 @@ func database(t *testing.T) *sql.DB {
 	// New retained evidence is deliberately outside the baseline fixture's list.
 	// This cleanup runs before SetupTestDB's cleanup, in this isolated test DB.
 	t.Cleanup(func() {
-		_, err := testdb.ExecReplica(db, `TRUNCATE login_family_revocation_targets, login_family_sids, login_families, login_family_revocations CASCADE`)
+		_, err := testdb.ExecReplica(testdb.AdminDB(t), `TRUNCATE login_family_revocation_targets, login_family_sids, login_families, login_family_revocations CASCADE`)
 		require.NoError(t, err)
 	})
 	return db

@@ -166,6 +166,7 @@ func isValidEmoji(s string) bool {
 type messageContext struct {
 	channelID      string // server-channel messages
 	serverID       string // server-channel messages
+	isNSFW         bool   // server-channel messages
 	conversationID string // DM messages
 	isDM           bool
 }
@@ -181,11 +182,11 @@ func (h *Handler) lookupMessageContext(c *gin.Context, messageID, userID string)
 
 	// Try server-channel messages first.
 	err := h.db.QueryRow(`
-		SELECT m.channel_id, c.server_id
+		SELECT m.channel_id, c.server_id, c.is_nsfw
 		FROM messages m
 		INNER JOIN channels c ON m.channel_id = c.id
 		WHERE m.id = $1
-	`, messageID).Scan(&ctx.channelID, &ctx.serverID)
+	`, messageID).Scan(&ctx.channelID, &ctx.serverID, &ctx.isNSFW)
 	if err == nil {
 		// Check server membership.
 		var exists bool
@@ -291,6 +292,9 @@ func (h *Handler) ToggleReaction(c *gin.Context) {
 	}
 	if !hasPerm {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		return
+	}
+	if !h.enforceChannelNSFWAccess(c, h.db, userID, mctx.isNSFW, errMsgReactionFailed) {
 		return
 	}
 
@@ -602,6 +606,9 @@ func (h *Handler) GetReactions(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return
 	}
+	if !h.enforceChannelNSFWAccess(c, h.db, userID, mctx.isNSFW, errMsgFetchReactions) {
+		return
+	}
 
 	h.writeReactionsResponse(c, messageReactionsByMessageSQL, messageID, userID)
 
@@ -739,7 +746,7 @@ func loadRepliedToForMessages(db *sql.DB, messages []models.MessageWithUser) (ma
 	}
 
 	rows, err := db.Query(`
-		SELECT m.id, m.user_id, u.username, u.display_name, m.content, m.key_version
+		SELECT m.id, m.user_id, u.username, u.display_name, m.content, m.key_version, m.e2ee_format
 		FROM messages m
 		INNER JOIN users u ON m.user_id = u.id
 		WHERE m.id = ANY($1::uuid[])
@@ -752,7 +759,7 @@ func loadRepliedToForMessages(db *sql.DB, messages []models.MessageWithUser) (ma
 	summaries := make(map[string]*models.RepliedToSummary)
 	for rows.Next() {
 		var s models.RepliedToSummary
-		if err := rows.Scan(&s.ID, &s.UserID, &s.Username, &s.DisplayName, &s.Content, &s.KeyVersion); err != nil {
+		if err := rows.Scan(&s.ID, &s.UserID, &s.Username, &s.DisplayName, &s.Content, &s.KeyVersion, &s.E2EEFormat); err != nil {
 			log.Printf("Failed to scan replied-to summary row: %v", err)
 			continue
 		}

@@ -123,7 +123,7 @@ func newDeleteRouterFixture(t *testing.T) *deleteRouterFixture {
 			ControlPlaneReplicaCountExplicit: true,
 		},
 		nil, logger.NewWithWriter(io.Discard),
-		api.RouterDependencies{PresenceHistory: presencehistory.NewService(
+		api.RouterDependencies{DisableAdministratorOverrideCleanup: true, PresenceHistory: presencehistory.NewService(
 			db, presencehistory.BuildDisclosure(presencehistory.DisclosureOptions{InstanceType: "saas"}), true,
 		)},
 	)

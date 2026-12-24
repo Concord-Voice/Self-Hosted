@@ -2,10 +2,10 @@ name: PR CI
 
 # PR-time CI orchestrator (#919 §5.2). Calls build.yml via workflow_call to
 # run the PR-time suite. The live org baseline ruleset (17153062) requires
-# Gitar and SonarCloud Code Analysis; the live Alpha ruleset (17541948)
+# Gitar and SonarCloud Code Analysis; the default-branch ruleset
 # requires per-tool code-scanning analyses. The trusted required build
-# workflow is sourced from protected main by an Alpha-only organization
-# ruleset (24957423), which also requires `Required PR build result` to be
+# workflow is sourced from protected main by an organization
+# ruleset, which also requires `Required PR build result` to be
 # current once [internal]alpha-ruleset-hardening.md has been applied.
 # The Go lint, static-guards, and workflow-lint jobs remain advisory; the West
 # deployment-access lab is required when deployment inputs change. It also
@@ -40,6 +40,12 @@ on:
       coverage-uploads:
         description: "Actual build coverage upload flags"
         value: ${{ jobs.report.outputs.coverage-uploads }}
+      sarif-ids:
+        description: "Code Scanning upload IDs by category, as reported by the scanner jobs"
+        value: ${{ jobs.report.outputs.sarif-ids }}
+      install-script-warnings-id:
+        description: "Artifact ID of the install-script warnings, as reported by the IOC scan job"
+        value: ${{ jobs.ioc.outputs.install-script-warnings-id }}
   pull_request:
     types: [opened, synchronize, reopened, edited]
     branches: [main]
@@ -100,10 +106,14 @@ jobs:
       desktop-changed: ${{ needs.detect-changes.outputs.desktop }}
       control-plane-changed: ${{ needs.detect-changes.outputs.control-plane }}
       media-plane-changed: ${{ needs.detect-changes.outputs.media-plane }}
-      media-plane-tests-changed: ${{ needs.detect-changes.outputs.media-plane-tests }}
+      # Media-plane coverage is also required for paths outside the test filter
+      # (the Docker Engine lock and installer), so run its producer for those too.
+      media-plane-tests-changed: ${{ (needs.detect-changes.result == 'success' && needs.detect-changes.outputs.scan-known == 'true' && fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.media_plane) && 'true' || needs.detect-changes.outputs.media-plane-tests }}
       admin-changed: ${{ needs.detect-changes.outputs.admin }}
       production-docker-changed: ${{ needs.detect-changes.outputs.production-docker }}
-      force-coverage: ${{ inputs.trusted-source == true && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.scan-known == 'true' && (fromJSON(needs.detect-changes.outputs.scan-selection).selected.sonar_force_all || (fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.desktop && fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.control_plane && fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.media_plane && fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.admin)) }}
+      # Unknown or failed change detection forces every coverage suite; the
+      # `||` short-circuits before fromJSON reads a missing selection.
+      force-coverage: ${{ inputs.trusted-source == true && (needs.detect-changes.result != 'success' || needs.detect-changes.outputs.scan-known != 'true' || fromJSON(needs.detect-changes.outputs.scan-selection).selected.sonar_force_all || (fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.desktop && fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.control_plane && fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.media_plane && fromJSON(needs.detect-changes.outputs.scan-selection).coverage_required.admin)) }}
 
   # ─── concord-dev unit/smoke suite + buildtools age (#1475) ───────────
   # Orchestrated (not standalone): the native smoke installs repo
@@ -273,10 +283,10 @@ jobs:
     name: golangci-lint
     needs: [ioc, detect-changes]
     if: ${{ !inputs.enforcement-only && needs.detect-changes.outputs.go-lint == 'true' }}
-    # Codesmith measured a CPU-bound whole-module lint: 4 vCPU improves p50
-    # feedback from 1m53s to 1m04s. GitHub's public-repo runner has 4 vCPU.
+    # The job limit leaves room for tool installation on top of the 15m lint
+    # timeout below.
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -284,10 +294,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: services/control-plane/go.mod
           cache-dependency-path: services/control-plane/go.sum
+
+      # The cache main's nightly saves for this job (build.yml,
+      # golangci-lint-cache), from the same runner type. Restore only.
+      # Without it golangci-lint compiles the whole module before it lints,
+      # which took about 10 minutes.
+      - name: Restore golangci-lint cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/golangci-lint
+          key: golangci-lint-${{ runner.os }}-${{ hashFiles('services/control-plane/go.sum') }}
+          restore-keys: |
+            golangci-lint-${{ runner.os }}-${{ hashFiles('services/control-plane/go.sum') }}-
+            golangci-lint-${{ runner.os }}-
 
       - name: Install golangci-lint (rev from .pre-commit-config.yaml)
         run: |
@@ -306,7 +331,17 @@ jobs:
 
       - name: Lint (whole module)
         working-directory: services/control-plane
-        run: golangci-lint run ./...
+        # Loading packages, not linting, is most of this job: golangci-lint
+        # reads type data from `go list -export -test`, which compiles about
+        # 500 test variants of the module, and a change to a shared package
+        # recompiles most of them even with a warm cache. That object code is
+        # never run, so build it without optimization, inlining or DWARF
+        # (cold load 632s -> 239s on 4 vCPU). Keep GOFLAGS identical to
+        # build.yml's golangci-lint-cache job: the flags are part of the Go
+        # build cache key, so a mismatch makes the restored cache useless.
+        env:
+          GOFLAGS: "'-gcflags=all=-N -l -dwarf=false'"
+        run: golangci-lint run --timeout=15m ./...
 
   # Trivy CVE scan of the built service images (container-image-scan.yml).
   # `needs: ioc` is load-bearing for the same reason as native-audiocap: the
@@ -331,10 +366,10 @@ jobs:
   # paying a 2 vCPU x 1-min minimum ~1,000x/month. Most steps are hermetic
   # static checks; deploy regression loops also include Docker-backed fixtures
   # that install tools from public Ubuntu packages and run checkout code. None
-  # is a required status check: the org baseline ruleset (17153062) requires
-  # Gitar and SonarCloud Code Analysis. The Alpha-only required build workflow
+  # is a required status check: the default-branch ruleset requires
+  # Gitar and SonarCloud Code Analysis. The required build workflow
   # and its `Required PR build result` check belong to a separate organization
-  # ruleset (24957423).
+  # ruleset.
   # So consolidating job names is merge-safe. A single fetch-depth: 0 checkout
   # serves the steps that need full history.
   static-guards:
@@ -374,7 +409,7 @@ jobs:
       # provides the live TLS SNI/Host proof without touching a deployment host.
       - name: Install nginx for deployment proxy tests
         if: ${{ !cancelled() && (needs.detect-changes.result != 'success' || needs.detect-changes.outputs.scan-known != 'true' || fromJSON(needs.detect-changes.outputs.scan-selection).hotfix || fromJSON(needs.detect-changes.outputs.scan-selection).advisory.deployment || fromJSON(needs.detect-changes.outputs.scan-selection).hotfix || fromJSON(needs.detect-changes.outputs.scan-selection).advisory.selfhost) }}
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y nginx
+        run: bash scripts/ci/drop-unused-apt-sources.sh && sudo apt-get update && sudo apt-get install --no-install-recommends -y nginx
 
       # Both the license-workflow guard and provision-secrets drift-lock parse
       # YAML. Provision their pinned dependency before either guard runs.
@@ -438,9 +473,9 @@ jobs:
       # `pre-commit`, so a hook alone is invisible to a --no-verify commit, an
       # uninstalled hook, or a fork PR.
       #
-      # Reach: `static-guards` is not a required status check. The org baseline
-      # ruleset (17153062) requires Gitar and SonarCloud Code Analysis, and the
-      # Alpha-only 24957423 adds Required PR build result.
+      # Reach: `static-guards` is not a required status check. The default-branch
+      # ruleset requires Gitar and SonarCloud Code Analysis, and an organization
+      # ruleset adds Required PR build result.
       # A red run here is visible, not merge-blocking.
       #
       # Whole-tree, not changed-files: pre-commit's `files:` filter cannot see a
@@ -996,6 +1031,12 @@ jobs:
           bash scripts/tests/test-check-oci-tag.sh
           bash scripts/tests/test-publish-minio-image.sh --require-compose
 
+      - name: Test local BuildKit admission
+        run: python3 scripts/tests/test-require-local-buildkit.py
+
+      - name: Test runner Docker Engine installers
+        run: python3 scripts/tests/test-runner-docker-engine.py
+
       - name: Image publisher Docker Engine pins
         run: python3 scripts/tests/test-publish-minio-engine-pins.py
 
@@ -1212,6 +1253,7 @@ jobs:
       selection: ${{ steps.report.outputs.selection }}
       jobs: ${{ steps.report.outputs.jobs }}
       coverage-uploads: ${{ steps.report.outputs.coverage-uploads }}
+      sarif-ids: ${{ steps.report.outputs.sarif-ids }}
     steps:
       - name: Check out immutable workflow source
         if: ${{ inputs.trusted-source }}
@@ -1248,6 +1290,10 @@ jobs:
           SEMGREP_RESULT: ${{ needs.semgrep.result }}
           ESLINT_RESULT: ${{ needs.eslint.result }}
           GOVULNCHECK_RESULT: ${{ needs.govulncheck.result }}
+          SEMGREP_CUSTOM_SARIF_ID: ${{ needs.semgrep.outputs.custom-sarif-id }}
+          SEMGREP_COMMUNITY_SARIF_ID: ${{ needs.semgrep.outputs.community-sarif-id }}
+          ESLINT_SARIF_ID: ${{ needs.eslint.outputs.sarif-id }}
+          GOVULNCHECK_SARIF_ID: ${{ needs.govulncheck.outputs.sarif-id }}
           DESKTOP_COVERAGE: ${{ needs.build.outputs.desktop-coverage == 'true' }}
           CONTROL_PLANE_COVERAGE: ${{ needs.build.outputs.control-plane-coverage == 'true' }}
           MEDIA_PLANE_COVERAGE: ${{ needs.build.outputs.media-plane-coverage == 'true' }}
@@ -1271,6 +1317,12 @@ jobs:
               'media_plane': os.environ['MEDIA_PLANE_COVERAGE'] == 'true',
               'admin': os.environ['ADMIN_COVERAGE'] == 'true',
           }
+          sarif_ids = {
+              'semgrep-custom': os.environ['SEMGREP_CUSTOM_SARIF_ID'],
+              'semgrep-community': os.environ['SEMGREP_COMMUNITY_SARIF_ID'],
+              'eslint': os.environ['ESLINT_SARIF_ID'],
+              'govulncheck': os.environ['GOVULNCHECK_SARIF_ID'],
+          }
           try:
               selection = json.loads(os.environ['SELECTION'])
               if not isinstance(selection, dict):
@@ -1279,6 +1331,7 @@ jobs:
               selection = {}
           output = Path(os.environ['GITHUB_OUTPUT'])
           with output.open('a', encoding='utf-8') as stream:
-              for name, value in (('selection', selection), ('jobs', jobs), ('coverage-uploads', coverage)):
+              for name, value in (('selection', selection), ('jobs', jobs), ('coverage-uploads', coverage),
+                                  ('sarif-ids', sarif_ids)):
                   stream.write(f'{name}={json.dumps(value, separators=(",", ":"))}\n')
           PY

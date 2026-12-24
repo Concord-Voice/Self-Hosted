@@ -83,6 +83,9 @@ govulncheck:
 osv:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
+  - 'scripts/ci/verify-osv-inventory.py'
+  - 'scripts/ci/test_verify_osv_inventory.py'
   - '.github/scripts/verify-pr-scan-results.py'
   - '.github/workflows/required-pr-build.yml'
   - '**/{conan.lock,pubspec.lock,mix.lock,go.mod,go.sum,cabal.project.freeze,stack.yaml.lock,buildscript-gradle.lockfile,gradle.lockfile,gradle/verification-metadata.xml,pom.xml,bun.lock,package.json,package-lock.json,pnpm-lock.yaml,yarn.lock,deps.json,packages.config,packages.lock.json,composer.lock,Pipfile.lock,poetry.lock,requirements.txt,pdm.lock,pylock.toml,uv.lock,renv.lock,Gemfile.lock,gems.locked,Cargo.lock,osv-scanner-custom.json}'
@@ -184,6 +187,7 @@ sonar_desktop:
 sonar_control_plane:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'scripts/ci/start-control-plane-services.sh'
   - 'services/control-plane/**'
   - 'scripts/test-tools/nats-server.sh'
@@ -196,6 +200,7 @@ sonar_control_plane:
 sonar_media_plane:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'services/media-plane/**'
   - 'scripts/test-tools/nats-server.sh'
   - 'services/control-plane/internal/voicecommand/testdata/**'
@@ -218,6 +223,7 @@ sonar_admin:
 selfhost_guard:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - '.github/ci/scan-relevance.yml'
   - '.github/scripts/ci-scan-relevance.mjs'
   # Shared application paths run in their SaaS build/test lanes. Keep this
@@ -225,6 +231,8 @@ selfhost_guard:
   - 'infrastructure/deploy/**'
   - 'infrastructure/docker/**'
   - 'infrastructure/ingress/**'
+  - 'scripts/release/admit-selfhost-acceptance.py'
+  - 'scripts/release/run-selfhost-acceptance-guest.sh'
   - 'docker-compose*.yml'
   - '.env.example'
   - '.dockerignore'
@@ -236,10 +244,12 @@ selfhost_guard:
   - '.github/requirements-pyyaml.txt'
   - '.github/workflows/pr-ci.yml'
   - '.github/workflows/selfhost-acceptance.yml'
+  - '.github/workflows/selfhost-release-acceptance.yml'
   - '.github/workflows/selfhost-release-guards.yml'
 services:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'scripts/ci/start-control-plane-services.sh'
   - 'services/**'
   - 'client/admin/**'
@@ -266,6 +276,7 @@ desktop:
 control_plane:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'scripts/ci/start-control-plane-services.sh'
   - 'services/control-plane/**'
   - 'scripts/authority-vectors/**'
@@ -275,6 +286,7 @@ control_plane:
 media_plane:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'services/media-plane/**'
 media_plane_tests:
   - 'services/media-plane/**'
@@ -290,6 +302,7 @@ admin:
 production_docker:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'services/**'
   - 'client/admin/**'
   - 'infrastructure/docker/**'
@@ -310,6 +323,7 @@ go_lint:
 dev_stack:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'services/**'
   - 'docker-compose.yml'
   - 'docker-compose.dev.yml'
@@ -372,6 +386,7 @@ deployment:
 selfhost:
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - '.github/ci/scan-relevance.yml'
   - '.github/scripts/ci-scan-relevance.mjs'
   # Application code is exercised by the shared SaaS build/test lanes. Reserve
@@ -379,7 +394,9 @@ selfhost:
   - 'infrastructure/deploy/**'
   - 'infrastructure/docker/**'
   - 'infrastructure/host-agent/**'
+  - 'scripts/release/admit-selfhost-acceptance.py'
   - 'scripts/release/build-selfhost-deb.sh'
+  - 'scripts/release/run-selfhost-acceptance-guest.sh'
   - 'scripts/release/selfhost-bundle.py'
   - 'infrastructure/ingress/**'
   - 'docker-compose*.yml'
@@ -393,6 +410,7 @@ selfhost:
   - '.github/requirements-pyyaml.txt'
   - '.github/workflows/pr-ci.yml'
   - '.github/workflows/selfhost-acceptance.yml'
+  - '.github/workflows/selfhost-release-acceptance.yml'
   - '.github/workflows/selfhost-release-guards.yml'
 feature_wiring:
   - '.github/ci/scan-relevance.yml'
@@ -504,6 +522,15 @@ workflow_lint:
   - 'scripts/security/audit-dependabot-coverage.sh'
   - 'scripts/security/test-audit-dependabot-coverage.sh'
   - 'scripts/security/check-pin-exceptions.mjs'
+  # CI Pip pin guard (runs in workflow-lint through sonar-required-gate.test.sh):
+  # the SBOM export, its tests and the requirement files whose pins they compare
+  # with the pre-commit hooks and SEMGREP_VERSION. Dependabot changes only these
+  # files, so without them its bumps skip the check. workflow-lint is advisory,
+  # so a failure is a red check to clear before merge, not a merge gate.
+  - '.github/requirements-pyyaml.txt'
+  - '.github/requirements-squawk.txt'
+  - '.github/semgrep/requirements.txt'
+  - 'scripts/sonar/**'
   # vitest pair guard (#270, runs in workflow-lint): the three npm roots whose
   # lockfiles it reads, the check, its regression test and fixtures.
   - 'package.json'
@@ -519,6 +546,7 @@ workflow_lint:
   - '**/*[Dd][Oo][Cc][Kk][Ee][Rr][Ff][Ii][Ll][Ee]*/**'
   - '.github/ci/docker-engine-packages.lock'
   - 'scripts/ci/install-docker-engine.sh'
+  - 'scripts/ci/drop-unused-apt-sources.sh'
   - 'scripts/ci/start-control-plane-services.sh'
   - 'scripts/tests/test-runner-docker-engine.py'
   - 'scripts/test-tools/nats-server.sh'
@@ -554,6 +582,8 @@ workflow_lint:
   - 'scripts/tests/test-check-selfhost-sbom.py'
   - 'scripts/ci/require-docker-engine.sh'
   - 'scripts/ci/require-remote-buildkit.py'
+  - 'scripts/ci/require-local-buildkit.py'
+  - 'scripts/tests/test-require-local-buildkit.py'
   - 'scripts/test-check-*.sh'
   - '.github/base-images.json'
   # Lockfile registry guard (#271, runs in workflow-lint): every npm lockfile,

@@ -1,5 +1,6 @@
 import type { ConnectionHandle, VoiceAuthConnections } from './voiceAuthConnection.js';
 import type { VoiceEnforcementSession } from './voiceEnforcementSession.js';
+import type { VoiceDisconnectKind } from './disconnectClassification.js';
 import type {
   Router,
   WebRtcTransport,
@@ -332,6 +333,14 @@ export interface Participant {
   producerCopies: Map<string, number>;
   /** Subset of `pendingConsumeKeys` reserved as duplicates of a held producer. */
   pendingDuplicateKeys: Set<string>;
+  /**
+   * Committed duplicates whose server-recorded source is not eligible for the
+   * expanded Frames PiP allowance (`mic` / `camera`). Kept separately so screen
+   * copies cannot spend capacity reserved for Frames PiP.
+   */
+  nonFramesDuplicateConsumers: number;
+  /** Non-Frames subset of `pendingDuplicateKeys`, with the same lifecycle. */
+  pendingNonFramesDuplicateKeys: Set<string>;
   // ── Per-user media entitlement (#1300) ─────────────────────────────────
   /**
    * Subscription tier label — server-authoritative (#1300, never
@@ -685,6 +694,10 @@ const PARTICIPANT_PRODUCER_LIMITS: Partial<Record<MediaSource, number>> = {
  */
 export const MAX_RECV_TRANSPORTS_PER_PARTICIPANT = 4;
 
+// A cap can change while a native write awaits. Bound reapplication so an
+// entitlement-update churn cannot hold a transport creation open forever.
+const MAX_INCOMING_BITRATE_CAP_WRITES = 3;
+
 /**
  * Per-producer copy allowance. The Desktop main window holds one copy of each
  * producer (audio and video on separate receive transports) and a live PiP
@@ -709,6 +722,19 @@ export const MAX_DUPLICATE_CONSUMERS_PER_PARTICIPANT =
   MAX_SERVER_VOICE_PARTICIPANTS +
   ABSOLUTE_VIDEO_PUBLISHER_CEILING +
   (PIP_RECV_TRANSPORTS_PER_PARTICIPANT - 1);
+
+/**
+ * Duplicate budget for sources that Frames PiP does not copy. This preserves
+ * the original bounded allowance for screen PiP replacement overlap without
+ * letting screen or screen-audio copies spend the population-sized Frames
+ * budget above.
+ */
+export const MAX_NON_FRAMES_DUPLICATE_CONSUMERS_PER_PARTICIPANT =
+  MAX_RECV_TRANSPORTS_PER_PARTICIPANT - 1;
+
+function usesFramesPipDuplicateBudget(source: unknown): boolean {
+  return source === 'mic' || source === 'camera';
+}
 
 /**
  * Absolute participant consumer ceiling. A maximally populated channel can
@@ -1181,6 +1207,7 @@ export type RoomEvent =
       socketId: string;
       e2eeEpoch: number;
       callId?: string;
+      disconnectKind: VoiceDisconnectKind;
     }
   | {
       type: 'room-empty';
@@ -1688,11 +1715,16 @@ export class RoomManager {
     const owner = this.voiceAuthConnections;
     if (!owner) throw new Error('Voice connection ownership unavailable');
     const native: OwnedVoiceNativeRoom = { session: { ...session } };
-    owner.reserveRoom(handle, session, () => this.closeOwnedVoiceNativeRoom(native));
+    owner.reserveRoom(handle, session, (disconnectKind) =>
+      this.closeOwnedVoiceNativeRoom(native, disconnectKind)
+    );
     this.ownedVoiceNativeRooms.set(session.sessionGeneration, native);
   }
 
-  private async closeOwnedVoiceNativeRoom(native: OwnedVoiceNativeRoom): Promise<void> {
+  private async closeOwnedVoiceNativeRoom(
+    native: OwnedVoiceNativeRoom,
+    disconnectKind: VoiceDisconnectKind = 'explicit'
+  ): Promise<void> {
     const { session, room, participant } = native;
     // A zero-resource witness comes from this retained reservation's complete
     // creation history, not from a lookup that happened to miss a participant.
@@ -1722,8 +1754,13 @@ export class RoomManager {
     }
     await this.removeProvisionalParticipantForEnforcement(session.roomId, session.userId,
       session.socketId, session.sessionGeneration);
-    await this.leaveRoomIfSocketOwned(session.roomId, session.userId,
-      session.socketId, session.sessionGeneration);
+    await this.leaveRoomIfSocketOwned(
+      session.roomId,
+      session.userId,
+      session.socketId,
+      session.sessionGeneration,
+      disconnectKind
+    );
     if (room && this.rooms.get(session.roomId) === room && room.participants.size === 0 &&
         room.pendingDMParticipants.size === 0 && room.pendingChannelParticipants.size === 0)
       await this.closeRoom(session.roomId, room, false);
@@ -2529,6 +2566,8 @@ export class RoomManager {
       pendingConsumeKeys: new Set(),
       producerCopies: new Map(),
       pendingDuplicateKeys: new Set(),
+      nonFramesDuplicateConsumers: 0,
+      pendingNonFramesDuplicateKeys: new Set(),
       rtpCapabilities: rtpCapabilities ?? null,
       joinedAt: new Date(),
       serverMuted: false,
@@ -2825,14 +2864,18 @@ export class RoomManager {
   }
 
   /** Remove a participant from a room. Cleans up all their transports, producers, consumers. */
-  async leaveRoom(roomId: string, userId: string): Promise<void> {
+  async leaveRoom(
+    roomId: string,
+    userId: string,
+    disconnectKind: VoiceDisconnectKind = 'explicit'
+  ): Promise<void> {
     const room = this.rooms.get(roomId);
     const participant = room?.participants.get(userId);
     if (!room || !participant) {
       await this.awaitNativeTermination(roomId, userId);
       return;
     }
-    if (!this.removeParticipantSession(room, roomId, userId)) return;
+    if (!this.removeParticipantSession(room, roomId, userId, disconnectKind)) return;
 
     // Tear down room if empty
     if (
@@ -2937,11 +2980,16 @@ export class RoomManager {
   }
 
   /** Remove only the participant session still owned by one exact socket. */
-  removeParticipantIfSocketOwned(roomId: string, userId: string, socketId: string): boolean {
+  removeParticipantIfSocketOwned(
+    roomId: string,
+    userId: string,
+    socketId: string,
+    disconnectKind: VoiceDisconnectKind = 'explicit'
+  ): boolean {
     const room = this.rooms.get(roomId);
     const participant = room?.participants.get(userId);
     if (!room || participant?.socketId !== socketId) return false;
-    return this.removeParticipantSession(room, roomId, userId);
+    return this.removeParticipantSession(room, roomId, userId, disconnectKind);
   }
 
   /** Exact-socket rollback for a staged channel candidate or admitted session. */
@@ -2949,7 +2997,8 @@ export class RoomManager {
     roomId: string,
     userId: string,
     socketId: string,
-    sessionGeneration?: string
+    sessionGeneration?: string,
+    disconnectKind: VoiceDisconnectKind = 'explicit'
   ): Promise<boolean> {
     const room = this.rooms.get(roomId);
     const pending = room?.pendingChannelParticipants.get(userId);
@@ -2966,7 +3015,7 @@ export class RoomManager {
     if (participant === pending) {
       this.retainNativeTermination(room, participant);
       room.pendingChannelParticipants.delete(userId);
-    } else if (!this.removeParticipantSession(room, roomId, userId)) return false;
+    } else if (!this.removeParticipantSession(room, roomId, userId, disconnectKind)) return false;
     if (
       room.participants.size === 0 &&
       room.pendingDMParticipants.size === 0 &&
@@ -3008,7 +3057,12 @@ export class RoomManager {
    * use this seam to atomically replace a stale socket while preserving the
    * active DM call; explicit leaves close an empty room after this returns.
    */
-  private removeParticipantSession(room: Room, roomId: string, userId: string): boolean {
+  private removeParticipantSession(
+    room: Room,
+    roomId: string,
+    userId: string,
+    disconnectKind: VoiceDisconnectKind = 'explicit'
+  ): boolean {
     const participant = room.participants.get(userId);
     if (!participant) return false;
 
@@ -3037,6 +3091,7 @@ export class RoomManager {
       socketId: participant.socketId,
       e2eeEpoch: room.e2eeEpoch,
       callId: room.callId,
+      disconnectKind,
     });
 
     return true;
@@ -3085,6 +3140,7 @@ export class RoomManager {
     }
     participant.consumers.clear();
     participant.producerCopies.clear();
+    participant.nonFramesDuplicateConsumers = 0;
     // Fourth consumer-removal convergence point (#2032): every consumer just
     // went away, so the whole dedupe index goes with them.
     participant.consumersByKey.clear();
@@ -3224,9 +3280,6 @@ export class RoomManager {
         throw err;
       }
 
-      // Capture and close a late orphan before starting another worker request.
-      this.assertTransportParticipantCurrent(room, participant, userId, transport, direction);
-
       // The send transport may carry camera, screen, mic, and screen audio at
       // once. `maxManualBitrateBps` is a single-source ceiling, so using it as a
       // transport-wide REMB advisory would throttle a legitimate Free user's
@@ -3240,29 +3293,12 @@ export class RoomManager {
       // patched client can ignore REMB; the observed-ingress policer (#2153)
       // enforces the producer limits separately. If the advisory cannot be
       // installed, refuse the send transport before admission.
-      const incomingBitrateCap = this.incomingBitrateCapForParticipant(participant, direction);
       try {
-        await this.applyIncomingBitrateCap(transport, incomingBitrateCap, {
-          roomId,
-          userId,
-          direction,
-        });
+        await this.configureIncomingBitrateCapAndCommit(room, participant, userId, transport, direction);
       } catch (error) {
-        this.retainNativeTermination(room, participant, [transport.id]);
-        transport.close();
-        if (direction === 'recv') this.releaseRecvTransportReservation(participant);
+        this.discardUncommittedTransport(room, participant, transport, direction);
         throw error;
       }
-
-      // The participant may have left — or reconnected onto a FRESH Participant
-      // object — while bitrate configuration was in flight. Storing here would attach
-      // the transport to a detached object that nothing ever closes and that the
-      // recv cap cannot see. Close the orphan and fail closed (#2032).
-      this.assertTransportParticipantCurrent(room, participant, userId, transport, direction);
-
-      this.assertTransportReadyForCommit(room, participant, transport, direction);
-
-      this.commitTransportToParticipant(room, participant, transport, direction);
 
       this.attachTransportDiagnostics(transport, roomId, userId, direction);
 
@@ -3295,38 +3331,70 @@ export class RoomManager {
     return Math.ceil(deriveLimits(RoomManager.participantCaps(participant)).aggregateBps);
   }
 
-  private assertTransportParticipantCurrent(
+  /**
+   * Writes a stable incoming-bitrate advisory and commits without an await
+   * between its last liveness check and the authoritative participant update.
+   */
+  private async configureIncomingBitrateCapAndCommit(
     room: Room,
     participant: Participant,
     userId: string,
     transport: WebRtcTransport,
     direction: 'send' | 'recv'
+  ): Promise<void> {
+    let incomingBitrateCap = this.incomingBitrateCapForParticipant(participant, direction);
+    this.assertTransportParticipantCurrent(room, participant, userId);
+    this.assertTransportReadyForCommit(room, transport);
+    for (let write = 0; write < MAX_INCOMING_BITRATE_CAP_WRITES; write += 1) {
+      await this.applyIncomingBitrateCap(transport, incomingBitrateCap, {
+        roomId: room.id,
+        userId,
+        direction,
+      });
+      this.assertTransportParticipantCurrent(room, participant, userId);
+      this.assertTransportReadyForCommit(room, transport);
+
+      const currentCap = this.incomingBitrateCapForParticipant(participant, direction);
+      if (currentCap === incomingBitrateCap) {
+        this.commitTransportToParticipant(participant, transport, direction);
+        return;
+      }
+      incomingBitrateCap = currentCap;
+    }
+    throw new Error('Transport bitrate cap changed repeatedly during creation');
+  }
+
+  private assertTransportParticipantCurrent(
+    room: Room,
+    participant: Participant,
+    userId: string
   ): void {
-    if (room.participants.get(userId) === participant && this.voiceParticipantProductive(participant)) return;
+    if (
+      this.rooms.get(room.id) === room &&
+      room.participants.get(userId) === participant &&
+      this.voiceParticipantProductive(participant)
+    )
+      return;
     this.counterHooks.onIceTerminalWithoutConnect?.();
-    this.retainNativeTermination(room, participant, [transport.id]);
-    if (!transport.closed) transport.close();
-    if (direction === 'recv') this.releaseRecvTransportReservation(participant);
     throw new Error('Participant left during transport creation');
   }
 
-  private assertTransportReadyForCommit(
+  private assertTransportReadyForCommit(room: Room, transport: WebRtcTransport): void {
+    // Either native await can complete after the shared listener closes.
+    this.mediasoup.getWebRtcServer(room.router);
+    if (transport.closed) throw new Error('Transport closed during creation');
+  }
+
+  /** Close one uncommitted native transport and release its reservation once. */
+  private discardUncommittedTransport(
     room: Room,
     participant: Participant,
     transport: WebRtcTransport,
     direction: 'send' | 'recv'
   ): void {
-    try {
-      // Either native await can complete after the shared listener closes.
-      // Revalidate before the synchronous participant commit and reply.
-      this.mediasoup.getWebRtcServer(room.router);
-      if (transport.closed) throw new Error('Transport closed during creation');
-    } catch (error) {
-      this.retainNativeTermination(room, participant, [transport.id]);
-      if (!transport.closed) transport.close();
-      if (direction === 'recv') this.releaseRecvTransportReservation(participant);
-      throw error;
-    }
+    this.retainNativeTermination(room, participant, [transport.id]);
+    if (!transport.closed) transport.close();
+    if (direction === 'recv') this.releaseRecvTransportReservation(participant);
   }
 
   private attachTransportDiagnostics(
@@ -4571,6 +4639,7 @@ export class RoomManager {
     producerId: string
   ): void {
     const wasPendingDuplicate = participant.pendingDuplicateKeys.delete(key);
+    participant.pendingNonFramesDuplicateKeys.delete(key);
     participant.pendingConsumeKeys.delete(key);
     if (!wasPendingDuplicate && !participant.producerCopies.has(producerId)) {
       this.promotePendingConsumerToPrimary(participant, producerId);
@@ -4649,7 +4718,7 @@ export class RoomManager {
       return describeConsumer(alreadyConsuming, producerId, producerUserId, producerEntry.source);
     }
 
-    this.reserveConsumerSlot(consumer, key, producerId);
+    this.reserveConsumerSlot(consumer, key, producerId, producerEntry.source);
 
     // Create consumer on the specified (or default) recv transport
     let newConsumer: Consumer;
@@ -4683,8 +4752,7 @@ export class RoomManager {
       this.ensureProducerOpenDuringConsume(producerEntry.producer, newConsumer);
       consumer.consumers.set(newConsumer.id, newConsumer);
       consumer.consumersByKey.set(key, newConsumer.id);
-      consumer.producerCopies.set(producerId, (consumer.producerCopies.get(producerId) ?? 0) + 1);
-      this.markPendingConsumersDuplicate(consumer, producerId);
+      this.commitConsumerCopy(consumer, producerId, producerEntry.source);
       // Register cleanup before the awaits below so a close during priority or
       // layer setup also releases the per-producer copy reservation.
       newConsumer.on('transportclose', () => {
@@ -5548,6 +5616,113 @@ export class RoomManager {
     return sessions;
   }
 
+  /** Snapshots all admitted room memberships for userId with their current MediaEntitlement. */
+  getUserRooms(userId: string): Array<{
+    roomId: string;
+    socketId: string;
+    entitlement: MediaEntitlement;
+    sessionGeneration?: string;
+  }> {
+    const out: Array<{
+      roomId: string;
+      socketId: string;
+      entitlement: MediaEntitlement;
+      sessionGeneration?: string;
+    }> = [];
+    for (const [roomId, room] of this.rooms) {
+      const participant = room.participants.get(userId);
+      if (!participant) continue;
+      out.push({
+        roomId,
+        socketId: participant.socketId,
+        entitlement: {
+          tier: participant.tier,
+          allowedAudioTiers: [...participant.allowedAudioTiers],
+          minPtimeMs: participant.minPtimeMs,
+          maxManualBitrateBps: participant.maxManualBitrateBps,
+          cameraMaxBitrateBps: participant.cameraMaxBitrateBps,
+          screenMaxBitrateBps: participant.screenMaxBitrateBps,
+        },
+        sessionGeneration: participant.voiceEnforcementSessionGeneration,
+      });
+    }
+    return out;
+  }
+
+  /** Snapshots all provisional (DM or channel A1) memberships for userId. */
+  getUserProvisionalRooms(userId: string): Array<{
+    roomId: string;
+    socketId: string;
+    sessionGeneration?: string;
+  }> {
+    const out: Array<{ roomId: string; socketId: string; sessionGeneration?: string }> = [];
+    for (const [roomId, room] of this.rooms) {
+      const dm = room.pendingDMParticipants.get(userId)?.participant;
+      if (dm) {
+        out.push({
+          roomId,
+          socketId: dm.socketId,
+          sessionGeneration: dm.voiceEnforcementSessionGeneration,
+        });
+      }
+      const ch = room.pendingChannelParticipants.get(userId);
+      if (ch) {
+        out.push({
+          roomId,
+          socketId: ch.socketId,
+          sessionGeneration: ch.voiceEnforcementSessionGeneration,
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Returns all unique userIds currently holding an admitted or provisional room slot. */
+  getAllActiveUserIds(): string[] {
+    const users = new Set<string>();
+    for (const room of this.rooms.values()) {
+      for (const userId of room.participants.keys()) users.add(userId);
+      for (const userId of room.pendingDMParticipants.keys()) users.add(userId);
+      for (const userId of room.pendingChannelParticipants.keys()) users.add(userId);
+    }
+    return [...users];
+  }
+
+  /** Updates an admitted participant's MediaEntitlement in-place (for upgrades) and reapplies send transport bitrate cap. */
+  async updateParticipantEntitlement(
+    roomId: string,
+    userId: string,
+    next: MediaEntitlement
+  ): Promise<boolean> {
+    const participant = this.rooms.get(roomId)?.participants.get(userId);
+    if (!participant) return false;
+    participant.tier = next.tier;
+    participant.allowedAudioTiers = [...next.allowedAudioTiers];
+    participant.minPtimeMs = next.minPtimeMs;
+    participant.maxManualBitrateBps = next.maxManualBitrateBps;
+    participant.cameraMaxBitrateBps = next.cameraMaxBitrateBps;
+    participant.screenMaxBitrateBps = next.screenMaxBitrateBps;
+    if (participant.sendTransport && !participant.sendTransport.closed) {
+      const cap = this.incomingBitrateCapForParticipant(participant, 'send');
+      try {
+        await this.applyIncomingBitrateCap(participant.sendTransport, cap, {
+          roomId,
+          userId,
+          direction: 'send',
+        });
+      } catch (error) {
+        if (
+          this.rooms.get(roomId)?.participants.get(userId) !== participant ||
+          participant.sendTransport.closed
+        ) {
+          return false;
+        }
+        throw error;
+      }
+    }
+    return true;
+  }
+
   /** Find which room a user is in (by socketId) */
   findRoomBySocketId(socketId: string): { roomId: string; userId: string } | null {
     for (const [roomId, room] of this.rooms) {
@@ -6216,21 +6391,18 @@ export class RoomManager {
    * transport. `createTransport`'s pre-check can be passed by two concurrent
    * creates before either reaches `await createWebRtcTransport`, so this is
    * the real, synchronous TOCTOU-safe boundary — re-check here and refuse the
-   * SECOND writer to arrive: close the transport THIS call just created and
-   * throw, never the transport already committed. This replaces the old
+   * SECOND writer to arrive. `createTransportOwned` owns its single discard
+   * path, which closes the transport this call just created. This replaces the old
    * #2032 replace-in-place contract, which let a race silently evict a live
    * send transport (and its producers) out from under its own owner.
    */
   private commitTransportToParticipant(
-    room: Room,
     participant: Participant,
     transport: WebRtcTransport,
     direction: 'send' | 'recv'
   ): void {
     if (direction === 'send') {
       if (participant.sendTransport && !participant.sendTransport.closed) {
-        this.retainNativeTermination(room, participant, [transport.id]);
-        if (!transport.closed) transport.close();
         throw new Error('Participant already has an active send transport');
       }
       participant.sendTransport = transport;
@@ -6310,7 +6482,8 @@ export class RoomManager {
   private reserveConsumerSlot(
     participant: Participant,
     key: string,
-    producerId: string
+    producerId: string,
+    source: MediaSource
   ): void {
     if (participant.pendingConsumeKeys.has(key)) {
       throw new Error('consume_in_progress');
@@ -6352,14 +6525,39 @@ export class RoomManager {
       );
     }
 
+    if (
+      isDuplicate &&
+      !usesFramesPipDuplicateBudget(source) &&
+      participant.nonFramesDuplicateConsumers + participant.pendingNonFramesDuplicateKeys.size >=
+        MAX_NON_FRAMES_DUPLICATE_CONSUMERS_PER_PARTICIPANT
+    ) {
+      throw new Error(
+        `Non-Frames duplicate consumer limit reached (max ${MAX_NON_FRAMES_DUPLICATE_CONSUMERS_PER_PARTICIPANT})`
+      );
+    }
+
     participant.pendingConsumeKeys.add(key);
-    if (isDuplicate) participant.pendingDuplicateKeys.add(key);
+    if (isDuplicate) {
+      participant.pendingDuplicateKeys.add(key);
+      if (!usesFramesPipDuplicateBudget(source)) {
+        participant.pendingNonFramesDuplicateKeys.add(key);
+      }
+    }
   }
 
   /** Remove one committed consumer and its `producerCopies` count, once. */
   private releaseConsumerEntry(participant: Participant, consumerId: string, producerId: string): void {
-    if (!participant.consumers.delete(consumerId)) return;
+    const consumer = participant.consumers.get(consumerId);
+    if (!consumer || !participant.consumers.delete(consumerId)) return;
     const copies = participant.producerCopies.get(producerId) ?? 0;
+    if (copies > 1 && !usesFramesPipDuplicateBudget(consumer.appData.source)) {
+      if (participant.nonFramesDuplicateConsumers > 0) {
+        participant.nonFramesDuplicateConsumers -= 1;
+      } else {
+        // An unpaired release means some path skipped the increment; surface it.
+        logger.warn('Non-Frames duplicate counter underflow', { producerId });
+      }
+    }
     if (copies <= 1) {
       participant.producerCopies.delete(producerId);
       this.promotePendingConsumerToPrimary(participant, producerId);
@@ -6367,11 +6565,30 @@ export class RoomManager {
     else participant.producerCopies.set(producerId, copies - 1);
   }
 
+  /** Count one committed copy of `producerId`, including its non-Frames duplicate share. */
+  private commitConsumerCopy(participant: Participant, producerId: string, source: MediaSource): void {
+    const committedCopies = participant.producerCopies.get(producerId) ?? 0;
+    participant.producerCopies.set(producerId, committedCopies + 1);
+    if (committedCopies > 0 && !usesFramesPipDuplicateBudget(source)) {
+      participant.nonFramesDuplicateConsumers += 1;
+    }
+    this.markPendingConsumersDuplicate(participant, producerId, source);
+  }
+
   /** A committed copy makes every still-pending copy of that producer a duplicate. */
-  private markPendingConsumersDuplicate(participant: Participant, producerId: string): void {
+  private markPendingConsumersDuplicate(
+    participant: Participant,
+    producerId: string,
+    source: MediaSource
+  ): void {
     for (const transportId of participant.recvTransports.keys()) {
       const key = consumerKey(producerId, transportId);
-      if (participant.pendingConsumeKeys.has(key)) participant.pendingDuplicateKeys.add(key);
+      if (participant.pendingConsumeKeys.has(key)) {
+        participant.pendingDuplicateKeys.add(key);
+        if (!usesFramesPipDuplicateBudget(source)) {
+          participant.pendingNonFramesDuplicateKeys.add(key);
+        }
+      }
     }
   }
 
@@ -6380,7 +6597,10 @@ export class RoomManager {
     if (participant.producerCopies.has(producerId)) return;
     for (const transportId of participant.recvTransports.keys()) {
       const key = consumerKey(producerId, transportId);
-      if (participant.pendingDuplicateKeys.delete(key)) return;
+      if (participant.pendingDuplicateKeys.delete(key)) {
+        participant.pendingNonFramesDuplicateKeys.delete(key);
+        return;
+      }
     }
   }
 

@@ -2,8 +2,10 @@ package billing
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -29,6 +31,12 @@ const (
 
 	checkoutErrPurchase = "purchase_unavailable"
 	checkoutErrManage   = "manage_existing"
+	// checkoutErrInvoiceDue: an ended subscription left an invoice open; it
+	// is paid before a new subscription starts (spec §7).
+	checkoutErrInvoiceDue = "invoice_due"
+
+	pendingGraceByCustomerSQL = `SELECT stripe_subscription_id FROM billing_grace_settlements
+WHERE stripe_customer_id = $1 AND completed_at IS NULL`
 
 	// stripeMsgNoSuchCustomer starts Stripe's message for an unknown Customer.
 	stripeMsgNoSuchCustomer = "No such customer"
@@ -101,21 +109,7 @@ func (s *Service) CheckoutSession(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	price, err := s.resolvePrice(ctx, req.Plan, req.Interval)
-	if err != nil {
-		s.logCatalogFailure(err)
-		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
-		return
-	}
-	// Uncached, like the price: the coupon is what the session applies.
-	if s.foundersActive() {
-		if err := s.verifyFoundersCoupon(ctx); err != nil {
-			s.logCatalogFailure(err)
-			abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
-			return
-		}
-	}
-	eligible, ok := s.checkoutPreconditions(c, userID)
+	price, trialDays, ok := s.resolveCheckoutInputs(c, userID, req)
 	if !ok {
 		return
 	}
@@ -155,7 +149,10 @@ func (s *Service) CheckoutSession(c *gin.Context) {
 		abortWebhook(c, http.StatusConflict, checkoutErrManage)
 		return
 	}
-	session, err := s.openSession(ctx, userID, cus, price, req.Plan, eligible)
+	if !s.invoiceSettled(c, cus) {
+		return
+	}
+	session, err := s.openSession(ctx, userID, cus, price, req.Plan, trialDays)
 	if err != nil {
 		s.logCheckoutFailure(err, cus)
 		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
@@ -165,6 +162,34 @@ func (s *Service) CheckoutSession(c *gin.Context) {
 		"url":        session.URL,
 		"expires_at": time.Unix(session.ExpiresAt, 0).UTC().Format(time.RFC3339),
 	})
+}
+
+func (s *Service) resolveCheckoutInputs(c *gin.Context, userID uuid.UUID, req checkoutRequest) (*stripe.Price, int64, bool) {
+	ctx := c.Request.Context()
+	price, err := s.resolvePrice(ctx, req.Plan, req.Interval)
+	if err != nil {
+		s.logCatalogFailure(err)
+		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+		return nil, 0, false
+	}
+	if s.foundersActive() {
+		if err := s.verifyFoundersCoupon(ctx); err != nil {
+			s.logCatalogFailure(err)
+			abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+			return nil, 0, false
+		}
+	}
+	eligible, ok := s.checkoutPreconditions(c, userID)
+	if !ok {
+		return nil, 0, false
+	}
+	trialDays, err := s.checkoutTrialDays(ctx, userID, req.Plan, eligible)
+	if err != nil {
+		s.logCheckoutFailure(err, "")
+		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+		return nil, 0, false
+	}
+	return price, trialDays, true
 }
 
 // checkoutPreconditions writes the advisory 409s (spec §8 step 3): a caller
@@ -205,6 +230,9 @@ func (s *Service) customerHasLiveSubscription(ctx context.Context, cus string) (
 		if err != nil {
 			return false, withStage("list_subscriptions", fmt.Errorf("billing: checkout: list subscriptions: %w", err))
 		}
+		if isAfterburnerSubscription(sub) || isServerSubscription(sub) {
+			continue
+		}
 		if sub.Status != stripe.SubscriptionStatusIncompleteExpired && sub.Status != stripe.SubscriptionStatusCanceled {
 			return true, nil
 		}
@@ -215,8 +243,8 @@ func (s *Service) customerHasLiveSubscription(ctx context.Context, cus string) (
 // openSession expires the Customer's open sessions and creates the new one.
 // If Stripe says the Customer is missing and a retrieve confirms it was
 // deleted, the mapping is replaced and the create retried once (F18).
-func (s *Service) openSession(ctx context.Context, userID uuid.UUID, cus string, price *stripe.Price, plan string, trialEligible bool) (*stripe.CheckoutSession, error) {
-	session, err := s.createSession(ctx, userID, cus, price, plan, trialEligible)
+func (s *Service) openSession(ctx context.Context, userID uuid.UUID, cus string, price *stripe.Price, plan string, trialDays int64) (*stripe.CheckoutSession, error) {
+	session, err := s.createSession(ctx, userID, cus, price, plan, trialDays)
 	if err == nil || !isCustomerMissing(err) {
 		return session, err
 	}
@@ -227,16 +255,16 @@ func (s *Service) openSession(ctx context.Context, userID uuid.UUID, cus string,
 	if err != nil {
 		return nil, err
 	}
-	return s.createSession(ctx, userID, fresh, price, plan, trialEligible)
+	return s.createSession(ctx, userID, fresh, price, plan, trialDays)
 }
 
-func (s *Service) createSession(ctx context.Context, userID uuid.UUID, cus string, price *stripe.Price, plan string, trialEligible bool) (*stripe.CheckoutSession, error) {
+func (s *Service) createSession(ctx context.Context, userID uuid.UUID, cus string, price *stripe.Price, plan string, trialDays int64) (*stripe.CheckoutSession, error) {
 	// Kept: S9 (2026-10-24) showed Stripe's one-subscription limit does not
 	// block concurrent completions (spec §8 step 5, R43).
-	if err := s.expireOpenSessions(ctx, cus); err != nil {
+	if err := s.expireOpenPersonalSessions(ctx, cus); err != nil {
 		return nil, err
 	}
-	session, err := s.Stripe.V1CheckoutSessions.Create(ctx, s.sessionParams(userID, cus, price, plan, trialEligible))
+	session, err := s.Stripe.V1CheckoutSessions.Create(ctx, s.sessionParams(userID, cus, price, plan, trialDays))
 	if err != nil {
 		return nil, withStage("create_checkout_session", fmt.Errorf("billing: checkout: create session: %w", err))
 	}
@@ -263,9 +291,41 @@ func (s *Service) expireUnheldSession(ctx context.Context, sessionID, cus string
 	}
 }
 
+// checkoutTrialDays resolves the trial_period_days for Checkout: Supersonic
+// grants 30 days if trial-eligible, or max(30, remaining grace days) if
+// trial-eligible with live grace, or remaining grace days if trial-ineligible.
+func (s *Service) checkoutTrialDays(ctx context.Context, userID uuid.UUID, plan string, trialEligible bool) (int64, error) {
+	if plan != PlanSupersonic {
+		return 0, nil
+	}
+	var trialDays int64
+	if trialEligible {
+		trialDays = checkoutTrialDays
+	}
+	var graceUntil time.Time
+	err := s.DB.QueryRowContext(ctx, liveConversionGraceSQL, userID).Scan(&graceUntil)
+	if errors.Is(err, sql.ErrNoRows) {
+		return trialDays, nil
+	}
+	if err != nil {
+		return 0, withStage("checkout_grace_check", fmt.Errorf("billing: checkout: read conversion grace: %w", err))
+	}
+	rem := int64(math.Ceil(graceUntil.Truncate(time.Second).Sub(s.now().Truncate(time.Second)).Hours() / 24))
+	maxGraceDays := int64(squadronGraceDuration / (24 * time.Hour))
+	if rem < 1 {
+		rem = 1
+	} else if rem > maxGraceDays {
+		rem = maxGraceDays
+	}
+	if rem > trialDays {
+		trialDays = rem
+	}
+	return trialDays, nil
+}
+
 // sessionParams builds the session create (spec §8 step 6). It never sets
 // allow_promotion_codes.
-func (s *Service) sessionParams(userID uuid.UUID, cus string, price *stripe.Price, plan string, trialEligible bool) *stripe.CheckoutSessionCreateParams {
+func (s *Service) sessionParams(userID uuid.UUID, cus string, price *stripe.Price, plan string, trialDays int64) *stripe.CheckoutSessionCreateParams {
 	params := &stripe.CheckoutSessionCreateParams{
 		Mode:                      stripe.String(string(stripe.CheckoutSessionModeSubscription)),
 		Customer:                  stripe.String(cus),
@@ -283,8 +343,8 @@ func (s *Service) sessionParams(userID uuid.UUID, cus string, price *stripe.Pric
 		SuccessURL: stripe.String(ReturnURLCheckoutSuccess),
 		CancelURL:  stripe.String(ReturnURLCheckoutCancel),
 	}
-	if trialEligible && plan == PlanSupersonic {
-		params.SubscriptionData.TrialPeriodDays = stripe.Int64(checkoutTrialDays)
+	if trialDays > 0 && plan == PlanSupersonic {
+		params.SubscriptionData.TrialPeriodDays = stripe.Int64(trialDays)
 	}
 	if s.foundersActive() {
 		params.Discounts = []*stripe.CheckoutSessionCreateDiscountParams{{Coupon: stripe.String(CouponFoundersID)}}
@@ -335,4 +395,79 @@ func (s *Service) logCheckoutFailure(err error, cus string) {
 		attrs = append(attrs, "param", boundString(se.Param, portalMaxParamLog))
 	}
 	s.Log.Error("billing: checkout failed", attrs...)
+}
+
+// invoiceSettled runs any pending grace settlement inline, then refuses while
+// an invoice is open (spec §7). A settlement still pending answers 503: its
+// void would change which invoice is owed, so no pay link is given yet.
+func (s *Service) invoiceSettled(c *gin.Context, cus string) bool {
+	ctx := c.Request.Context()
+	subs, err := s.pendingGraceSubscriptions(ctx, cus)
+	if err != nil {
+		s.logCheckoutFailure(err, cus)
+		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+		return false
+	}
+	for _, sub := range subs {
+		if s.settleSubscriptionNow(ctx, sub, cus).state == gracePending {
+			s.Log.Warn("billing: checkout refused while a grace settlement is pending",
+				logKeyCustomerID, cus, logKeySubID, sub)
+			abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+			return false
+		}
+	}
+	inv, err := s.oldestOpenInvoice(ctx, cus)
+	if err != nil {
+		s.logCheckoutFailure(err, cus)
+		abortWebhook(c, http.StatusServiceUnavailable, portalErrUnavailable)
+		return false
+	}
+	if inv == nil {
+		return true
+	}
+	s.Log.Info("billing: checkout refused while an invoice is open",
+		logKeyCustomerID, cus, logKeyInvoiceID, inv.ID)
+	body := gin.H{"error": checkoutErrInvoiceDue, "amount_remaining": inv.AmountRemaining, "currency": string(inv.Currency)}
+	if u, ok := payableInvoiceURL(inv.HostedInvoiceURL); ok {
+		body["invoice_url"] = u
+	}
+	c.AbortWithStatusJSON(http.StatusConflict, body)
+	return false
+}
+
+func (s *Service) pendingGraceSubscriptions(ctx context.Context, cus string) ([]string, error) {
+	rows, err := s.DB.QueryContext(ctx, pendingGraceByCustomerSQL, cus)
+	if err != nil {
+		return nil, withStage(stageGraceDB, fmt.Errorf("billing: checkout: pending settlements: %w", err))
+	}
+	defer func() { _ = rows.Close() }()
+	var subs []string
+	for rows.Next() {
+		var sub string
+		if err := rows.Scan(&sub); err != nil {
+			return nil, withStage(stageGraceDB, fmt.Errorf("billing: checkout: pending settlements: %w", err))
+		}
+		subs = append(subs, sub)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, withStage(stageGraceDB, fmt.Errorf("billing: checkout: pending settlements: %w", err))
+	}
+	return subs, nil
+}
+
+// oldestOpenInvoice is the Customer's earliest-finalized open invoice, or nil.
+// Uncollectible invoices do not block: Stripe stopped collecting them.
+func (s *Service) oldestOpenInvoice(ctx context.Context, cus string) (*stripe.Invoice, error) {
+	params := &stripe.InvoiceListParams{Customer: stripe.String(cus), Status: stripe.String(string(stripe.InvoiceStatusOpen))}
+	var oldest *stripe.Invoice
+	for inv, err := range s.Stripe.V1Invoices.List(ctx, params).All(ctx) {
+		if err != nil {
+			return nil, withStage("list_invoices", fmt.Errorf("billing: checkout: list invoices: %w", err))
+		}
+		if oldest == nil || invoiceFinalizedAt(inv) < invoiceFinalizedAt(oldest) ||
+			(invoiceFinalizedAt(inv) == invoiceFinalizedAt(oldest) && inv.ID < oldest.ID) {
+			oldest = inv
+		}
+	}
+	return oldest, nil
 }

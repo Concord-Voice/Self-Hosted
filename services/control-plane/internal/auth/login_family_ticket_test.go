@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -138,10 +139,10 @@ func TestLoginFamilyTicketUnavailableRecheckPublishesNothing(t *testing.T) {
 	access, _, _, err := rig.h.IssueAccessAndRefresh(t.Context(), rig.user)
 	require.NoError(t, err)
 	w := ticketFamilyRequest(t, rig, access, func(c *gin.Context) {
-		_, err := rig.db.Exec(`ALTER TABLE login_family_sids RENAME TO ticket_family_fixture_unavailable`)
+		_, err := dbtest.AdminDB(t).Exec(`ALTER TABLE login_family_sids RENAME TO ticket_family_fixture_unavailable`)
 		require.NoError(t, err)
 		defer func() {
-			_, err := rig.db.Exec(`ALTER TABLE ticket_family_fixture_unavailable RENAME TO login_family_sids`)
+			_, err := dbtest.AdminDB(t).Exec(`ALTER TABLE ticket_family_fixture_unavailable RENAME TO login_family_sids`)
 			require.NoError(t, err)
 		}()
 		c.Next()

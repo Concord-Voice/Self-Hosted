@@ -28,6 +28,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/purge"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/roomplacement"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voicecommand"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
@@ -70,6 +71,7 @@ const (
 	errMsgVoiceCallNoLongerActive    = "Voice call is no longer active"
 	errMsgVoiceCallAlreadyActive     = "voice call already active"
 	errMsgCannotTargetSelf           = "Cannot mute yourself"
+	errMsgCannotEnforceOnSelf        = "Cannot target yourself"
 	errMsgTargetNotInVoice           = "Target user is not in this voice call"
 	errMsgFailedCheckParticipation   = "Failed to check DM participation"
 	errMsgFailedAuthorize            = "Failed to authorize"
@@ -131,9 +133,10 @@ type Handler struct {
 	redis         *redis.Client
 	roomPlacement *roomplacement.Selector
 	entCache      *entitlements.Cache
-	purgeEngine   *purge.Engine      // bulk message purge (#1352)
-	mfaVerifier   stepup.MFAVerifier // step-up auth for DM/group purge and history clear
-	activePlans   ActivePlanRail     // durable active-category reconciliation (#2448)
+	serverTiers   entitlements.ServerTierResolver // server-axis tier resolver for participant/sender server tags (#2477)
+	purgeEngine   *purge.Engine                   // bulk message purge (#1352)
+	mfaVerifier   stepup.MFAVerifier              // step-up auth for DM/group purge and history clear
+	activePlans   ActivePlanRail                  // durable active-category reconciliation (#2448)
 	// pinnedExpirer deletes already-due pinned messages when a conversation's
 	// policy stops keeping pins (#3459 §8). Wired via SetPinnedExpirer.
 	pinnedExpirer *expiration.ContextExpirer
@@ -225,6 +228,15 @@ func (h *Handler) SetActivePlanRail(rail ActivePlanRail) {
 	h.activePlans = rail
 }
 
+// SetServerTierResolver wires the server-axis tier resolver used to filter
+// worn server tags on DM participants and DM message history (#2477).
+func (h *Handler) SetServerTierResolver(r entitlements.ServerTierResolver) {
+	if h == nil {
+		return
+	}
+	h.serverTiers = r
+}
+
 // HasActivePlanRail reports whether the rail is wired. The boot guard asks the
 // HANDLER, never the constructed rail: activepresence.NewRail never returns
 // nil, so a nil check on the rail value is a tautology that still boots with
@@ -255,16 +267,19 @@ type dmMessageResponse struct {
 	// (migration 000137). omitempty keeps every ordinary message's wire shape
 	// byte-identical to before, exactly as call_event_payload does — this field is
 	// nil on an ordinary message, so it genuinely is omitted.
-	ExpirationEventPayload json.RawMessage            `json:"expiration_event_payload,omitempty"`
-	KeyVersion             int                        `json:"key_version"`
-	EditedAt               *string                    `json:"edited_at,omitempty"`
-	ExpiresAt              *string                    `json:"expires_at"`
-	CreatedAt              string                     `json:"created_at"`
-	Username               string                     `json:"username"`
-	DisplayName            *string                    `json:"display_name,omitempty"`
-	AvatarURL              *string                    `json:"avatar_url,omitempty"`
-	Attachments            []models.AttachmentSummary `json:"attachments,omitempty"`
-	Reactions              []models.ReactionSummary   `json:"reactions,omitempty"`
+	ExpirationEventPayload json.RawMessage `json:"expiration_event_payload,omitempty"`
+	KeyVersion             int             `json:"key_version"`
+	// Passive S1 metadata. The handler never accepts or writes this field.
+	E2EEFormat  *string                    `json:"e2ee_format,omitempty"`
+	EditedAt    *string                    `json:"edited_at,omitempty"`
+	ExpiresAt   *string                    `json:"expires_at"`
+	CreatedAt   string                     `json:"created_at"`
+	Username    string                     `json:"username"`
+	DisplayName *string                    `json:"display_name,omitempty"`
+	AvatarURL   *string                    `json:"avatar_url,omitempty"`
+	ServerTag   *models.ServerTag          `json:"server_tag,omitempty"`
+	Attachments []models.AttachmentSummary `json:"attachments,omitempty"`
+	Reactions   []models.ReactionSummary   `json:"reactions,omitempty"`
 }
 
 func (h *Handler) enrichDMReactions(messages []dmMessageResponse, userID string) {
@@ -331,12 +346,13 @@ type conversationResponse struct {
 }
 
 type participantResponse struct {
-	UserID      string  `json:"user_id"`
-	Username    string  `json:"username"`
-	DisplayName *string `json:"display_name,omitempty"`
-	AvatarURL   *string `json:"avatar_url,omitempty"`
-	ColorScheme *string `json:"color_scheme,omitempty"`
-	Role        string  `json:"role"`
+	UserID      string            `json:"user_id"`
+	Username    string            `json:"username"`
+	DisplayName *string           `json:"display_name,omitempty"`
+	AvatarURL   *string           `json:"avatar_url,omitempty"`
+	ColorScheme *string           `json:"color_scheme,omitempty"`
+	ServerTag   *models.ServerTag `json:"server_tag,omitempty"`
+	Role        string            `json:"role"`
 }
 
 type lastMessageResponse struct {
@@ -350,6 +366,9 @@ type lastMessageResponse struct {
 	// client can only try the current key, which cannot open a pre-rotation
 	// preview once a group member has left.
 	KeyVersion int64 `json:"key_version,omitempty"`
+	// Passive stored-format metadata for the preview ciphertext; omitted for
+	// legacy rows.
+	E2EEFormat *string `json:"e2ee_format,omitempty"`
 	// Attachment metadata for the conversation-list preview (#2364). Both are
 	// display-only: mime_type is sender-asserted (spec §3.3) and must never gate
 	// rendering, download, or any authorization decision. Two scalars only — no
@@ -371,7 +390,7 @@ func (h *Handler) ListConversations(c *gin.Context) {
 	}
 
 	if len(convIDs) > 0 {
-		h.attachParticipants(conversations, convIDs)
+		h.attachParticipants(c.Request.Context(), conversations, convIDs)
 	}
 
 	c.JSON(http.StatusOK, gin.H{"conversations": conversations})
@@ -389,7 +408,7 @@ func (h *Handler) queryConversations(userID string) ([]conversationResponse, []s
 		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by,
 		       dc.expiration_window_seconds, dc.expiration_updated_at, dc.expiration_revision, dc.expiration_backfill_mode IS NOT NULL,
 		       dc.expiration_window_seconds IS NOT NULL AND dc.expiration_include_pinned, dc.created_at,
-		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.type, dm.call_event_payload, dm.key_version,
+		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.type, dm.call_event_payload, dm.key_version, dm.e2ee_format,
 		       att.file_type, att.mime_type,
 		       (SELECT COUNT(*) FROM dm_messages m
 		        WHERE m.conversation_id = dc.id
@@ -401,7 +420,7 @@ func (h *Handler) queryConversations(userID string) ([]conversationResponse, []s
 		JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $1 AND dp.hidden_at IS NULL
 		LEFT JOIN dm_read_states drs ON drs.conversation_id = dc.id AND drs.user_id = $1
 		LEFT JOIN LATERAL (
-		    SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version FROM dm_messages m
+		    SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version, m.e2ee_format FROM dm_messages m
 		    WHERE m.conversation_id = dc.id ` + hiddenRangeFilter(1) + `
 		    ORDER BY m.created_at DESC LIMIT 1
 		) dm ON TRUE
@@ -445,7 +464,7 @@ func (h *Handler) scanConversationRow(rows *sql.Rows) (conversationResponse, err
 	if err := rows.Scan(
 		&conv.ID, &conv.IsGroup, &conv.IsPersonal, &conv.Name, &conv.IconURL, &conv.CreatedBy,
 		&conv.ExpirationWindowSeconds, &conv.ExpirationUpdatedAt, &conv.ExpirationRevision, &conv.ExpirationBackfillPending, &conv.ExpirationIncludePinned, &conv.CreatedAt,
-		&lm.content, &lm.expiresAt, &lm.createdAt, &lm.userID, &lm.msgType, &lm.callEventPayload, &lm.keyVersion,
+		&lm.content, &lm.expiresAt, &lm.createdAt, &lm.userID, &lm.msgType, &lm.callEventPayload, &lm.keyVersion, &lm.e2eeFormat,
 		&lm.attachmentType, &lm.attachmentMime,
 		&conv.UnreadCount,
 	); err != nil {
@@ -479,6 +498,7 @@ type lastMessageRow struct {
 	msgType          sql.NullString
 	callEventPayload []byte
 	keyVersion       sql.NullInt64
+	e2eeFormat       sql.NullString
 	attachmentType   sql.NullString
 	attachmentMime   sql.NullString
 }
@@ -500,17 +520,29 @@ func newLastMessageResponse(row lastMessageRow) *lastMessageResponse {
 		Type:             row.msgType.String,
 		CallEventPayload: json.RawMessage(row.callEventPayload),
 		KeyVersion:       row.keyVersion.Int64,
+		E2EEFormat:       nullStringPointer(row.e2eeFormat),
 		AttachmentType:   row.attachmentType.String,
 		AttachmentMime:   row.attachmentMime.String,
 	}
 }
 
-func (h *Handler) attachParticipants(conversations []conversationResponse, convIDs []string) {
+func (h *Handler) attachParticipants(ctx context.Context, conversations []conversationResponse, convIDs []string) {
+	type participantEntry struct {
+		convID string
+		idx    int
+	}
 	participantMap := make(map[string][]participantResponse)
+	var entries []participantEntry
+	var rawTags []servertag.RawTag
 	pQuery := `
-		SELECT dp.conversation_id, u.id, u.username, u.display_name, u.avatar_url, u.color_scheme, dp.role
+		SELECT dp.conversation_id, u.id, u.username, u.display_name, u.avatar_url, u.color_scheme, dp.role,
+		       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 		FROM dm_participants dp
 		INNER JOIN users u ON u.id = dp.user_id
+		LEFT JOIN server_members sm_badge
+			ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		LEFT JOIN servers s_badge
+			ON s_badge.id = sm_badge.server_id
 		WHERE dp.conversation_id = ANY($1::uuid[])
 	`
 	uuidArray := "{"
@@ -522,7 +554,7 @@ func (h *Handler) attachParticipants(conversations []conversationResponse, convI
 	}
 	uuidArray += "}"
 
-	pRows, err := h.db.Query(pQuery, uuidArray)
+	pRows, err := h.db.QueryContext(ctx, pQuery, uuidArray)
 	if err != nil {
 		h.log.Error("Failed to query DM participants", "error", err)
 	} else {
@@ -530,11 +562,31 @@ func (h *Handler) attachParticipants(conversations []conversationResponse, convI
 		for pRows.Next() {
 			var convID string
 			var p participantResponse
-			if err := pRows.Scan(&convID, &p.UserID, &p.Username, &p.DisplayName, &p.AvatarURL, &p.ColorScheme, &p.Role); err != nil {
+			var badgeServerID, tagText, tagIcon, tagColor sql.NullString
+			if err := pRows.Scan(
+				&convID, &p.UserID, &p.Username, &p.DisplayName, &p.AvatarURL, &p.ColorScheme, &p.Role,
+				&badgeServerID, &tagText, &tagIcon, &tagColor,
+			); err != nil {
 				continue
 			}
+			idx := len(participantMap[convID])
 			participantMap[convID] = append(participantMap[convID], p)
+			entries = append(entries, participantEntry{convID: convID, idx: idx})
+			rawTags = append(rawTags, servertag.RawTag{
+				ServerID: badgeServerID.String,
+				Text:     tagText,
+				Icon:     tagIcon,
+				Color:    tagColor,
+			})
 		}
+		if rowsErr := pRows.Err(); rowsErr != nil {
+			h.log.Error("Error iterating DM participants", "error", rowsErr)
+		}
+	}
+
+	filteredTags := servertag.BatchFilterForDisplay(ctx, h.serverTiers, rawTags)
+	for i, entry := range entries {
+		participantMap[entry.convID][entry.idx].ServerTag = filteredTags[i]
 	}
 
 	for i := range conversations {
@@ -1642,11 +1694,10 @@ func (h *Handler) addMemberTx(ctx context.Context, convID, targetUserID, callerU
 	}
 
 	// The current epoch is read for the key_revocation CUE broadcast after
-	// commit; the ledger row itself is written by the successor claim that
-	// cue produces (channels.distributeDMKeysTx), in the same transaction as
-	// the successor wraps. Writing it here — as this path did until the
-	// 2026-09-17 lockout — revoked the only epoch anyone held before any
-	// successor existed, and left the conversation unreadable until one did.
+	// commit. An add only cues: its ledger row is written by the successor
+	// claim that cue produces (channels.distributeDMKeysTx), together with the
+	// successor wraps. A departure is different and writes the ledger row in
+	// its own transaction (removeMemberRowsTx), ahead of the successor.
 	var maxVersion int
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(key_version), 0) FROM dm_channel_keys WHERE conversation_id = $1`, convID).Scan(&maxVersion); err != nil {
 		return 0, err
@@ -1700,11 +1751,11 @@ func (h *Handler) broadcastMemberAdded(convID, targetUserID, callerUserID string
 
 // dmKeyRevocationEvent is the DM shape of the server-channel rotator's
 // key_revocation broadcast: the conversation id rides in channel_id, which is
-// the field the client's handler reads for either kind. It is a CUE, not a
-// ledger fact: at the time it is sent no dm_key_revocations row exists for
-// revoked_epoch. The rotation coordinator it wakes claims new_epoch through the
-// unified route, and that claim writes the row together with the successor
-// wraps — so the epoch is never revoked ahead of its replacement.
+// the field the client's handler reads for either kind. After an add it is a
+// CUE: no dm_key_revocations row exists yet, and the claim of new_epoch writes
+// it with the successor wraps. After a departure the row was committed with
+// the departure, so the cue follows a fence the old epoch is already refused
+// by; the claim of new_epoch completes that fenced successor.
 func dmKeyRevocationEvent(convID string, revokedEpoch int, reason string) websocket.OutgoingMessage {
 	return websocket.OutgoingMessage{
 		Type: "key_revocation",
@@ -2110,6 +2161,15 @@ func (h *Handler) removeMemberRowsTx(
 	if err != nil {
 		return "", 0, nil, err
 	}
+	// A departure revokes the current epoch in this transaction, ahead of its
+	// successor, so a send at the old epoch is refused from the commit on.
+	reason := "member_removed"
+	if targetID.String() == callerUserID {
+		reason = "member_left"
+	}
+	if _, _, err := keyrotation.RecordDMFenceTx(ctx, tx, convID, []string{targetID.String()}, reason, callerUserID); err != nil {
+		return "", 0, nil, err
+	}
 	if err := dmblock.ValidateConversationResolvedTx(ctx, tx, convID); err != nil {
 		return "", 0, nil, err
 	}
@@ -2178,8 +2238,8 @@ func (h *Handler) transferMemberRemovalCreator(
 }
 
 // removeMemberRows deletes the member's participant and voice rows and returns
-// the conversation's current epoch for the key_revocation cue. It records no
-// ledger row: see addMemberTx for why the successor claim writes it.
+// the conversation's current epoch for the key_revocation cue. Its caller
+// records the departure's ledger row in the same transaction.
 func removeMemberRows(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -2380,11 +2440,16 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		//nolint:gosec // G202: concatenated fragment is a compile-time constant; all values parameterized
 		// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query,concord-go-sql-sprintf
 		rows, err = h.db.Query(`
-			SELECT m.id, m.conversation_id, m.user_id, m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version,
+			SELECT m.id, m.conversation_id, m.user_id, m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version, m.e2ee_format,
 			       m.edited_at, m.expires_at, m.created_at,
-			       u.username, u.display_name, u.avatar_url
+			       u.username, u.display_name, u.avatar_url,
+			       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 			FROM dm_messages m
 			INNER JOIN users u ON u.id = m.user_id
+			LEFT JOIN server_members sm_badge
+			    ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+			LEFT JOIN servers s_badge
+			    ON s_badge.id = sm_badge.server_id
 			WHERE m.conversation_id = $1
 			  AND EXISTS (SELECT 1 FROM dm_participants dp WHERE dp.conversation_id = m.conversation_id AND dp.user_id = $4)
 			  AND (m.created_at, m.id) < (SELECT cursor_m.created_at, cursor_m.id FROM dm_messages cursor_m WHERE cursor_m.id = $2 AND cursor_m.conversation_id = $1
@@ -2397,11 +2462,16 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		//nolint:gosec // G202: concatenated fragment is a compile-time constant; all values parameterized
 		// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query,concord-go-sql-sprintf
 		rows, err = h.db.Query(`
-			SELECT m.id, m.conversation_id, m.user_id, m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version,
+			SELECT m.id, m.conversation_id, m.user_id, m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version, m.e2ee_format,
 			       m.edited_at, m.expires_at, m.created_at,
-			       u.username, u.display_name, u.avatar_url
+			       u.username, u.display_name, u.avatar_url,
+			       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 			FROM dm_messages m
 			INNER JOIN users u ON u.id = m.user_id
+			LEFT JOIN server_members sm_badge
+			    ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+			LEFT JOIN servers s_badge
+			    ON s_badge.id = sm_badge.server_id
 			WHERE m.conversation_id = $1
 			  AND EXISTS (SELECT 1 FROM dm_participants dp WHERE dp.conversation_id = m.conversation_id AND dp.user_id = $3)
 			`+hiddenRangeFilter(3)+`
@@ -2419,14 +2489,17 @@ func (h *Handler) GetMessages(c *gin.Context) {
 	type messageResponse = dmMessageResponse
 
 	messages := []messageResponse{}
+	var rawTags []servertag.RawTag
 	for rows.Next() {
 		var m messageResponse
 		var callEventRaw []byte
 		var expirationEventRaw []byte
+		var badgeServerID, tagText, tagIcon, tagColor sql.NullString
 		if err := rows.Scan(
-			&m.ID, &m.ConversationID, &m.UserID, &m.Content, &m.Type, &callEventRaw, &expirationEventRaw, &m.KeyVersion,
+			&m.ID, &m.ConversationID, &m.UserID, &m.Content, &m.Type, &callEventRaw, &expirationEventRaw, &m.KeyVersion, &m.E2EEFormat,
 			&m.EditedAt, &m.ExpiresAt, &m.CreatedAt,
 			&m.Username, &m.DisplayName, &m.AvatarURL,
+			&badgeServerID, &tagText, &tagIcon, &tagColor,
 		); err != nil {
 			h.log.Error("Failed to scan DM message", "error", err)
 			continue
@@ -2438,11 +2511,22 @@ func (h *Handler) GetMessages(c *gin.Context) {
 			m.ExpirationEventPayload = json.RawMessage(expirationEventRaw)
 		}
 		messages = append(messages, m)
+		rawTags = append(rawTags, servertag.RawTag{
+			ServerID: badgeServerID.String,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		})
 	}
 	if err := rows.Err(); err != nil {
 		h.log.Error("Error iterating DM messages", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch messages"})
 		return
+	}
+
+	filteredTags := servertag.BatchFilterForDisplay(c.Request.Context(), h.serverTiers, rawTags)
+	for i := range messages {
+		messages[i].ServerTag = filteredTags[i]
 	}
 
 	// Enrich messages with reaction and attachment metadata (non-fatal on failure)
@@ -3203,6 +3287,45 @@ func (h *Handler) AuthorizeVoiceJoin(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
+type dmVoiceParticipant struct {
+	UserID              string     `json:"user_id"`
+	Username            string     `json:"username"`
+	DisplayName         string     `json:"display_name,omitempty"`
+	AvatarURL           string     `json:"avatar_url,omitempty"`
+	IsMuted             bool       `json:"is_muted"`
+	IsDeafened          bool       `json:"is_deafened"`
+	IsVideoOn           bool       `json:"is_video_on"`
+	IsScreenSharing     bool       `json:"is_screen_sharing"`
+	JoinedAt            string     `json:"joined_at"`
+	ConnectionState     string     `json:"connection_state"`
+	DisconnectedAt      *time.Time `json:"disconnected_at,omitempty"`
+	DisconnectExpiresAt *time.Time `json:"disconnect_expires_at,omitempty"`
+	EventTsUs           int64      `json:"event_ts_us"`
+}
+
+func applyDMVoiceSoftPresenceMetadata(
+	p *dmVoiceParticipant,
+	disconnectedAt, disconnectExpiresAt sql.NullTime,
+	lifecycleEventAt time.Time,
+) {
+	if disconnectedAt.Valid {
+		p.ConnectionState = "soft_disconnected"
+		disc := disconnectedAt.Time.UTC()
+		p.DisconnectedAt = &disc
+		if disconnectExpiresAt.Valid {
+			exp := disconnectExpiresAt.Time.UTC()
+			p.DisconnectExpiresAt = &exp
+		}
+	} else {
+		p.ConnectionState = "connected"
+		p.DisconnectedAt = nil
+		p.DisconnectExpiresAt = nil
+	}
+	if !lifecycleEventAt.IsZero() {
+		p.EventTsUs = lifecycleEventAt.UTC().UnixMicro()
+	}
+}
+
 // GetVoiceParticipants returns users currently in a DM voice call.
 // GET /dm/conversations/:id/voice/participants
 func (h *Handler) GetVoiceParticipants(c *gin.Context) {
@@ -3219,42 +3342,53 @@ func (h *Handler) GetVoiceParticipants(c *gin.Context) {
 
 	rows, err := h.db.Query(`
 		SELECT vp.user_id, u.username, COALESCE(u.display_name, ''), COALESCE(u.avatar_url, ''),
-		       vp.is_muted, vp.is_deafened, vp.is_video_on, vp.is_screen_sharing, vp.joined_at
+		       vp.is_muted, vp.is_deafened, vp.is_video_on, vp.is_screen_sharing, vp.joined_at,
+		       vp.disconnected_at, vp.disconnect_expires_at, vp.lifecycle_event_at
 		FROM dm_voice_participants vp
+		INNER JOIN dm_participants dp_p
+		        ON dp_p.conversation_id = vp.conversation_id
+		       AND dp_p.user_id = vp.user_id
 		INNER JOIN users u ON u.id = vp.user_id
 		WHERE vp.conversation_id = $1
+		  AND (vp.disconnected_at IS NULL OR vp.disconnect_expires_at > clock_timestamp())
 		ORDER BY vp.joined_at ASC
 	`, convID)
+	const errMsgFailedFetchDMParticipants = "Failed to fetch participants"
 	if err != nil {
 		h.log.Error("Failed to query DM voice participants", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch participants"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchDMParticipants})
 		return
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			h.log.Warn("Failed to close DM voice participant rows", "error", closeErr)
+		}
+	}()
 
-	type voiceParticipant struct {
-		UserID          string `json:"user_id"`
-		Username        string `json:"username"`
-		DisplayName     string `json:"display_name,omitempty"`
-		AvatarURL       string `json:"avatar_url,omitempty"`
-		IsMuted         bool   `json:"is_muted"`
-		IsDeafened      bool   `json:"is_deafened"`
-		IsVideoOn       bool   `json:"is_video_on"`
-		IsScreenSharing bool   `json:"is_screen_sharing"`
-		JoinedAt        string `json:"joined_at"`
-	}
-
-	participants := []voiceParticipant{}
+	participants := []dmVoiceParticipant{}
 	for rows.Next() {
-		var p voiceParticipant
+		var (
+			p                   dmVoiceParticipant
+			disconnectedAt      sql.NullTime
+			disconnectExpiresAt sql.NullTime
+			lifecycleEventAt    time.Time
+		)
 		if err := rows.Scan(
 			&p.UserID, &p.Username, &p.DisplayName, &p.AvatarURL,
 			&p.IsMuted, &p.IsDeafened, &p.IsVideoOn, &p.IsScreenSharing, &p.JoinedAt,
+			&disconnectedAt, &disconnectExpiresAt, &lifecycleEventAt,
 		); err != nil {
 			h.log.Error("Failed to scan DM voice participant", "error", err)
-			continue
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchDMParticipants})
+			return
 		}
+		applyDMVoiceSoftPresenceMetadata(&p, disconnectedAt, disconnectExpiresAt, lifecycleEventAt)
 		participants = append(participants, p)
+	}
+	if err := rows.Err(); err != nil {
+		h.log.Error("Error iterating DM voice participants", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchDMParticipants})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"participants": participants})
@@ -3355,11 +3489,11 @@ func (h *Handler) fetchConversationResponse(convID, viewerID string) *conversati
 		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by,
 		       dc.expiration_window_seconds, dc.expiration_updated_at, dc.expiration_revision, dc.expiration_backfill_mode IS NOT NULL,
 		       dc.expiration_window_seconds IS NOT NULL AND dc.expiration_include_pinned, dc.created_at,
-		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.type, dm.call_event_payload, dm.key_version,
+		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.type, dm.call_event_payload, dm.key_version, dm.e2ee_format,
 		       att.file_type, att.mime_type
 		FROM dm_conversations dc
 		LEFT JOIN LATERAL (
-		    SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version FROM dm_messages m
+		    SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version, m.e2ee_format FROM dm_messages m
 		    WHERE m.conversation_id = dc.id `+hiddenRangeFilter(2)+`
 		    ORDER BY m.created_at DESC LIMIT 1
 		) dm ON TRUE
@@ -3375,7 +3509,7 @@ func (h *Handler) fetchConversationResponse(convID, viewerID string) *conversati
 	`, convID, viewerID).Scan(
 		&conv.ID, &conv.IsGroup, &conv.IsPersonal, &conv.Name, &conv.IconURL, &conv.CreatedBy,
 		&conv.ExpirationWindowSeconds, &conv.ExpirationUpdatedAt, &conv.ExpirationRevision, &conv.ExpirationBackfillPending, &conv.ExpirationIncludePinned, &conv.CreatedAt,
-		&lm.content, &lm.expiresAt, &lm.createdAt, &lm.userID, &lm.msgType, &lm.callEventPayload, &lm.keyVersion,
+		&lm.content, &lm.expiresAt, &lm.createdAt, &lm.userID, &lm.msgType, &lm.callEventPayload, &lm.keyVersion, &lm.e2eeFormat,
 		&lm.attachmentType, &lm.attachmentMime,
 	)
 	if err != nil {
@@ -3385,9 +3519,14 @@ func (h *Handler) fetchConversationResponse(convID, viewerID string) *conversati
 
 	// Fetch participants
 	pRows, err := h.db.Query(`
-		SELECT u.id, u.username, u.display_name, u.avatar_url, u.color_scheme, dp.role
+		SELECT u.id, u.username, u.display_name, u.avatar_url, u.color_scheme, dp.role,
+		       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 		FROM dm_participants dp
 		INNER JOIN users u ON u.id = dp.user_id
+		LEFT JOIN server_members sm_badge
+			ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		LEFT JOIN servers s_badge
+			ON s_badge.id = sm_badge.server_id
 		WHERE dp.conversation_id = $1
 	`, convID)
 	if err != nil {
@@ -3396,12 +3535,32 @@ func (h *Handler) fetchConversationResponse(convID, viewerID string) *conversati
 	defer func() { _ = pRows.Close() }()
 
 	conv.Participants = []participantResponse{}
+	var rawTags []servertag.RawTag
 	for pRows.Next() {
 		var p participantResponse
-		if err := pRows.Scan(&p.UserID, &p.Username, &p.DisplayName, &p.AvatarURL, &p.ColorScheme, &p.Role); err != nil {
+		var badgeServerID, tagText, tagIcon, tagColor sql.NullString
+		if err := pRows.Scan(
+			&p.UserID, &p.Username, &p.DisplayName, &p.AvatarURL, &p.ColorScheme, &p.Role,
+			&badgeServerID, &tagText, &tagIcon, &tagColor,
+		); err != nil {
 			continue
 		}
 		conv.Participants = append(conv.Participants, p)
+		rawTags = append(rawTags, servertag.RawTag{
+			ServerID: badgeServerID.String,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		})
+	}
+	if err := pRows.Err(); err != nil {
+		return nil
+	}
+	tagCtx, cancelTag := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelTag()
+	filteredTags := servertag.BatchFilterForDisplay(tagCtx, h.serverTiers, rawTags)
+	for i := range conv.Participants {
+		conv.Participants[i].ServerTag = filteredTags[i]
 	}
 
 	return &conv
@@ -3465,6 +3624,7 @@ type updateDMMessageRequest struct {
 type updateDMMessageResult struct {
 	Content    string  `json:"content"`
 	KeyVersion int     `json:"key_version"`
+	E2EEFormat *string `json:"e2ee_format,omitempty"`
 	EditedAt   *string `json:"edited_at"`
 	ExpiresAt  *string `json:"expires_at"`
 	CreatedAt  string  `json:"created_at"`
@@ -3549,12 +3709,12 @@ func (h *Handler) prepareDMMessageCiphertextAttempt(c *gin.Context, tx *sql.Tx, 
 }
 
 func (h *Handler) lockDMMessageForCiphertextUpdate(c *gin.Context, tx *sql.Tx, convID, messageID, userID string) bool {
-	var authorID string
+	var authorID, messageType string
 	//nolint:gosec // G202: the filter is a compile-time constant; all values are parameterized.
 	if err := tx.QueryRowContext(c.Request.Context(),
-		`SELECT m.user_id FROM dm_messages m WHERE m.id = $1 AND m.conversation_id = $2`+hiddenRangeFilter(3)+` FOR UPDATE`,
+		`SELECT m.user_id, m.type FROM dm_messages m WHERE m.id = $1 AND m.conversation_id = $2`+hiddenRangeFilter(3)+` FOR UPDATE`,
 		messageID, convID, userID,
-	).Scan(&authorID); errors.Is(err, sql.ErrNoRows) {
+	).Scan(&authorID, &messageType); errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgMessageNotFound})
 		return false
 	} else if err != nil {
@@ -3562,7 +3722,9 @@ func (h *Handler) lockDMMessageForCiphertextUpdate(c *gin.Context, tx *sql.Tx, c
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
 		return false
 	}
-	if authorID != userID {
+	// System rows (type != 'user') are server-authored and never user-editable,
+	// even when they record the acting user as user_id.
+	if authorID != userID || messageType != "user" {
 		c.JSON(http.StatusForbidden, gin.H{"error": "You can only edit your own messages"})
 		return false
 	}
@@ -3580,8 +3742,8 @@ func (h *Handler) writeDMMessageCiphertext(c *gin.Context, tx *sql.Tx, convID, m
 		      SELECT 1 FROM dm_key_revocations
 		      WHERE conversation_id = $4 AND revoked_epoch = $2
 		  )`+hiddenRangeFilter(5)+`
-		RETURNING key_version, edited_at, expires_at, created_at
-	`, req.Content, req.KeyVersion, messageID, convID, userID).Scan(&result.KeyVersion, &result.EditedAt, &result.ExpiresAt, &result.CreatedAt)
+		RETURNING key_version, e2ee_format, edited_at, expires_at, created_at
+	`, req.Content, req.KeyVersion, messageID, convID, userID).Scan(&result.KeyVersion, &result.E2EEFormat, &result.EditedAt, &result.ExpiresAt, &result.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		if !h.enforceDMMessageEpoch(c, tx, convID, req.KeyVersion) {
 			return updateDMMessageResult{}, false
@@ -3709,17 +3871,18 @@ func (h *Handler) UpdateMessage(c *gin.Context) {
 		return
 	}
 
-	msg := websocket.OutgoingMessage{
-		Type: "dm_message_update",
-		Data: map[string]interface{}{
-			"id":              messageID,
-			"conversation_id": convID,
-			"content":         req.Content,
-			"key_version":     result.KeyVersion,
-			"edited_at":       result.EditedAt,
-			"expires_at":      result.ExpiresAt,
-		},
+	update := map[string]interface{}{
+		"id":              messageID,
+		"conversation_id": convID,
+		"content":         req.Content,
+		"key_version":     result.KeyVersion,
+		"edited_at":       result.EditedAt,
+		"expires_at":      result.ExpiresAt,
 	}
+	if result.E2EEFormat != nil {
+		update["e2ee_format"] = *result.E2EEFormat
+	}
+	msg := websocket.OutgoingMessage{Type: "dm_message_update", Data: update}
 	if h.hub != nil {
 		h.hub.BroadcastToDMMessageAllParticipants(
 			conversationUUID,
@@ -3863,6 +4026,11 @@ func (h *Handler) loadDMAttachments(messageIDs []string) (map[string][]models.At
 // Returns the canonical conversation ID, canonical target ID, and true if
 // authorization succeeds, so callers query and emit one spelling.
 // Returns empty strings and false (with HTTP error already sent) on failure.
+//
+// After the admin check it refuses an admin who targets themselves (400); a
+// non-admin keeps the 403 above. A hard mute or deafen is one the user cannot
+// undo, and an admin may hold one: another admin set it, or succession
+// promoted a sanctioned member.
 func (h *Handler) authorizeDMGroupAdmin(c *gin.Context, errMsgNotAdmin string) (convID, targetID string, ok bool) {
 	actorID := c.GetString("user_id")
 	convID, err := requestid.Param(c, "id")
@@ -3896,6 +4064,10 @@ func (h *Handler) authorizeDMGroupAdmin(c *gin.Context, errMsgNotAdmin string) (
 	}
 	if actorRole != "admin" {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotAdmin})
+		return "", "", false
+	}
+	if actorID == targetID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgCannotEnforceOnSelf})
 		return "", "", false
 	}
 
@@ -4854,8 +5026,7 @@ func (h *Handler) onRingTimeout(convUUID uuid.UUID, ring *PendingCall) {
 	// Insert missed-call event row (best-effort per spec §6.1 edge cases;
 	// failure logged but doesn't block the ring-timeout cleanup).
 	if err := h.insertCallEvent(context.Background(), convUUID, callEventMissed(ring)); err != nil {
-		h.log.Error("Failed to insert missed call_event row",
-			"error", err,
+		h.logCallEventFailure("Failed to insert missed call_event row", err,
 			"conversation_id", convUUID.String(),
 			"ring_id", ring.RingID.String(),
 		)
@@ -4985,8 +5156,7 @@ func (h *Handler) DeclineDMCall(c *gin.Context) {
 		defer ring.finalizeTerminal()
 		// Insert declined-call event row (best-effort).
 		if err := h.insertCallEvent(c.Request.Context(), convUUID, callEventDeclined(ring)); err != nil {
-			h.log.Error("Failed to insert declined call_event row",
-				"error", err,
+			h.logCallEventFailure("Failed to insert declined call_event row", err,
 				"conversation_id", convUUID.String(),
 				"ring_id", ring.RingID.String(),
 			)
@@ -5050,8 +5220,7 @@ func (h *Handler) CancelDMCall(c *gin.Context) {
 	defer ring.finalizeTerminal()
 
 	if err := h.insertCallEvent(c.Request.Context(), convUUID, callEventCanceled(ring)); err != nil {
-		h.log.Error("Failed to insert canceled call_event row",
-			"error", err,
+		h.logCallEventFailure("Failed to insert canceled call_event row", err,
 			"conversation_id", convUUID.String(),
 			"ring_id", ring.RingID.String(),
 		)
@@ -5520,8 +5689,7 @@ func (h *Handler) HandleUserDisconnect(userID uuid.UUID) {
 		}
 		defer ring.finalizeTerminal()
 		if err := h.insertCallEvent(context.Background(), convUUID, callEventCanceled(ring)); err != nil {
-			h.log.Error("Failed to insert canceled call_event row on WS disconnect",
-				"error", err,
+			h.logCallEventFailure("Failed to insert canceled call_event row on WS disconnect", err,
 				"conversation_id", convUUID.String(),
 				"ring_id", ring.RingID.String(),
 				"user_id", userID.String(),

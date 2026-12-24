@@ -21,11 +21,15 @@
 # A caller that already loaded the default branch's helper (see SKILL.md § Execution) keeps it.
 if ! declare -F rc_get >/dev/null 2>&1; then
   _rc_helper="$(git rev-parse --show-toplevel 2>/dev/null || pwd)/scripts/repo-config.sh"
-  [ -f "$_rc_helper" ] || _rc_helper="$(dirname "${BASH_SOURCE[0]}")/../../../../scripts/repo-config.sh"
+  [[ -f "$_rc_helper" ]] || _rc_helper="$(dirname "${BASH_SOURCE[0]}")/../../../../scripts/repo-config.sh"
   # shellcheck disable=SC1090,SC1091 # path resolved at runtime
   source "$_rc_helper" 2>/dev/null || true
   unset _rc_helper
 fi
+
+# GraphQL reports failures in an `errors` array beside `data`, with HTTP 200.
+has_graphql_errors() { local response="$1"; printf '%s' "$response" | jq -e '.errors' >/dev/null 2>&1; }
+graphql_errors() { local response="$1"; printf '%s' "$response" | jq -c '.errors'; }
 
 # Default the board env vars from config when the caller hasn't exported them.
 # When config is ALSO absent/empty, rc_get returns "" so these stay empty — and
@@ -53,29 +57,29 @@ _RESOLVED_REPO=""
 # those values are used directly on every call (no gh needed).
 # Empty (with a stderr WARN) if gh can't answer — callers decide.
 _resolve_owner() {
-    if [ -n "${OWNER:-}" ]; then
+    if [[ -n "${OWNER:-}" ]]; then
         printf '%s' "$OWNER"
         return 0
     fi
-    if [ -n "$_RESOLVED_OWNER" ]; then
+    if [[ -n "$_RESOLVED_OWNER" ]]; then
         printf '%s' "$_RESOLVED_OWNER"
         return 0
     fi
     _RESOLVED_OWNER=$(gh repo view --json owner -q .owner.login 2>/dev/null) || _RESOLVED_OWNER=""
-    [ -z "$_RESOLVED_OWNER" ] && echo "  WARN: could not derive OWNER from 'gh repo view'; export OWNER explicitly." >&2
+    [[ -z "$_RESOLVED_OWNER" ]] && echo "  WARN: could not derive OWNER from 'gh repo view'; export OWNER explicitly." >&2
     printf '%s' "${_RESOLVED_OWNER:-}"
 }
 _resolve_repo() {
-    if [ -n "${REPO_NAME:-}" ]; then
+    if [[ -n "${REPO_NAME:-}" ]]; then
         printf '%s' "$REPO_NAME"
         return 0
     fi
-    if [ -n "$_RESOLVED_REPO" ]; then
+    if [[ -n "$_RESOLVED_REPO" ]]; then
         printf '%s' "$_RESOLVED_REPO"
         return 0
     fi
     _RESOLVED_REPO=$(gh repo view --json name -q .name 2>/dev/null) || _RESOLVED_REPO=""
-    [ -z "$_RESOLVED_REPO" ] && echo "  WARN: could not derive REPO_NAME from 'gh repo view'; export REPO_NAME explicitly." >&2
+    [[ -z "$_RESOLVED_REPO" ]] && echo "  WARN: could not derive REPO_NAME from 'gh repo view'; export REPO_NAME explicitly." >&2
     printf '%s' "${_RESOLVED_REPO:-}"
 }
 
@@ -87,7 +91,7 @@ _resolve_repo() {
 _build_active_label_regex() {
     local ns alt=""
     for ns in ${LABEL_NAMESPACES}; do
-        if [ -n "$alt" ]; then alt="$alt|$ns"; else alt="$ns"; fi
+        if [[ -n "$alt" ]]; then alt="$alt|$ns"; else alt="$ns"; fi
     done
     # Return empty string when no namespaces configured — callers handle the
     # no-op case rather than constructing a broken regex like `()`.
@@ -212,8 +216,10 @@ parse_pr_closes() {
 # pre-merge advisory, not a hard gate.
 validate_pr_invariants() {
     local has_label=true has_milestone=true has_assignee=true has_closes=true
-    while [ $# -gt 0 ]; do
-        case "$1" in
+    local flag
+    while [[ $# -gt 0 ]]; do
+        flag="$1"
+        case "$flag" in
             --has-label) has_label=true ;;
             --no-label) has_label=false ;;
             --has-milestone) has_milestone=true ;;
@@ -222,23 +228,23 @@ validate_pr_invariants() {
             --no-assignee) has_assignee=false ;;
             --has-closes) has_closes=true ;;
             --no-closes) has_closes=false ;;
-            *) echo "validate_pr_invariants: unknown flag '$1'" >&2; return 1 ;;
+            *) echo "validate_pr_invariants: unknown flag '$flag'" >&2; return 1 ;;
         esac
         shift
     done
 
-    if [ "$has_label" = false ]; then
+    if [[ "$has_label" = false ]]; then
         echo "WARN: PR has no labels. Apply labels manually via 'gh pr edit \$PR --add-label \"...\"'." >&2
     fi
-    if [ "$has_milestone" = false ]; then
+    if [[ "$has_milestone" = false ]]; then
         # Do NOT hardcode a title here — milestone titles drift and closed ones are
         # not assignable (see /issue-creation Phase 4 Step 2).
         echo "WARN: PR has no milestone. Set via 'gh pr edit \$PR --milestone \"<title>\"' — list open titles with: gh api --paginate 'repos/{owner}/{repo}/milestones?state=open' --jq '.[].title'" >&2
     fi
-    if [ "$has_assignee" = false ]; then
+    if [[ "$has_assignee" = false ]]; then
         echo "WARN: PR has no assignee. Assign via 'gh pr edit \$PR --add-assignee @me'." >&2
     fi
-    if [ "$has_closes" = false ]; then
+    if [[ "$has_closes" = false ]]; then
         echo "WARN: PR body has no 'Closes #N' reference — issue will not auto-close on merge." >&2
     fi
 }
@@ -312,8 +318,8 @@ move_to_status() {
         echo "  ERROR: move_to_status: gh api failed: $response" >&2
         return 1
     }
-    if printf '%s' "$response" | jq -e '.errors' >/dev/null 2>&1; then
-        echo "  ERROR: move_to_status: GraphQL errors in response: $(printf '%s' "$response" | jq -c '.errors')" >&2
+    if has_graphql_errors "$response"; then
+        echo "  ERROR: move_to_status: GraphQL errors in response: $(graphql_errors "$response")" >&2
         return 1
     fi
 }
@@ -339,7 +345,7 @@ find_project_item_id() {
     local project_id="${PROJECT_ID:-}"
 
     # No project board configured → nothing to resolve (skip the gh lookups).
-    [ -z "$project_id" ] && return 0
+    [[ -z "$project_id" ]] && return 0
 
     # Cloud session: this lookup is a Projects v2 query and is blocked here, so
     # emit a sentinel for move_to_status/set_priority to route on.
@@ -397,8 +403,8 @@ find_project_item_id() {
     }
 
     # Check for GraphQL errors envelope before jq-parsing the data path
-    if printf '%s' "$response" | jq -e '.errors' >/dev/null 2>&1; then
-        echo "  WARN: find_project_item_id: GraphQL errors for #$issue_number: $(printf '%s' "$response" | jq -c '.errors')" >&2
+    if has_graphql_errors "$response"; then
+        echo "  WARN: find_project_item_id: GraphQL errors for #$issue_number: $(graphql_errors "$response")" >&2
         return 1
     fi
 
@@ -428,7 +434,7 @@ find_project_item_id() {
 # repo-config `.labels.namespaces`).
 validate_against_active_labels() {
     local labels_file="${LABELS_FILE:-}" explicit=1
-    if [ -z "$labels_file" ]; then
+    if [[ -z "$labels_file" ]]; then
         local root configured
         root="${REPO_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null)}"
         # Without the helper (a --user or plugin-only install) read the key directly,
@@ -445,7 +451,7 @@ validate_against_active_labels() {
     # Source file absent: a repo that never named one degrades to a passthrough.
     # A source that was named (LABELS_FILE or .labels.source) and is missing fails
     # closed, because passing labels through would skip the taxonomy check.
-    if [ ! -f "$labels_file" ]; then
+    if [[ ! -f "$labels_file" ]]; then
         if [[ "$explicit" == 1 ]]; then
             echo "ERROR: labels source '${labels_file}' not found; refusing to pass labels through unchecked." >&2
             return 1
@@ -460,7 +466,7 @@ validate_against_active_labels() {
     # degrade to a no-op passthrough (same graceful path as absent labels file).
     local ns_regex
     ns_regex="$(_build_active_label_regex)"
-    if [ -z "$ns_regex" ]; then
+    if [[ -z "$ns_regex" ]]; then
         echo "INFO: LABEL_NAMESPACES is empty; skipping Active-labels validation (passthrough)." >&2
         cat
         return 0
@@ -476,14 +482,14 @@ validate_against_active_labels() {
         | sed 's/^`//; s/`$//' \
         | sort -u) || true
 
-    if [ -z "$allowlist" ]; then
+    if [[ -z "$allowlist" ]]; then
         echo "ERROR: no active labels parsed from ${labels_file} (malformed Active section?). /pr-creation cannot validate without the allowlist; refusing to passthrough deprecated labels." >&2
         cat >/dev/null
         return 1
     fi
 
     while IFS= read -r label; do
-        [ -z "$label" ] && continue
+        [[ -z "$label" ]] && continue
         if printf '%s\n' "$allowlist" | grep -qxF "$label"; then
             printf '%s\n' "$label"
         else
@@ -645,8 +651,8 @@ ensure_pr_on_project() {
         return 1
     }
 
-    if printf '%s' "$response" | jq -e '.errors' >/dev/null 2>&1; then
-        echo "  WARN: ensure_pr_on_project: GraphQL errors for PR #${pr_number}: $(printf '%s' "$response" | jq -c '.errors')" >&2
+    if has_graphql_errors "$response"; then
+        echo "  WARN: ensure_pr_on_project: GraphQL errors for PR #${pr_number}: $(graphql_errors "$response")" >&2
         return 1
     fi
 
@@ -669,7 +675,7 @@ get_issue_priority_option_id() {
     local project_id="${PROJECT_ID:-}"
 
     # No project board configured → nothing to look up (skip the gh lookups).
-    [ -z "$project_id" ] && return 0
+    [[ -z "$project_id" ]] && return 0
 
     # Cloud session: reading the source issue's Priority is a Projects v2 query,
     # blocked here. Defer the whole inheritance to the runner by emitting
@@ -723,8 +729,8 @@ get_issue_priority_option_id() {
         return 1
     }
 
-    if printf '%s' "$response" | jq -e '.errors' >/dev/null 2>&1; then
-        echo "  WARN: get_issue_priority_option_id: GraphQL errors for #${issue_number}: $(printf '%s' "$response" | jq -c '.errors')" >&2
+    if has_graphql_errors "$response"; then
+        echo "  WARN: get_issue_priority_option_id: GraphQL errors for #${issue_number}: $(graphql_errors "$response")" >&2
         return 1
     fi
 
@@ -783,8 +789,8 @@ set_priority() {
         echo "  ERROR: set_priority: gh api failed: $response" >&2
         return 1
     }
-    if printf '%s' "$response" | jq -e '.errors' >/dev/null 2>&1; then
-        echo "  ERROR: set_priority: GraphQL errors in response: $(printf '%s' "$response" | jq -c '.errors')" >&2
+    if has_graphql_errors "$response"; then
+        echo "  ERROR: set_priority: GraphQL errors in response: $(graphql_errors "$response")" >&2
         return 1
     fi
 }

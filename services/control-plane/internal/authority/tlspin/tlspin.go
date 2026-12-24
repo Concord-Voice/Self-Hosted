@@ -1,8 +1,8 @@
-// Package tlspin is the account authority's mTLS (#3587 PR-B2, DoR §3.3,
-// D-204, LD-19): certificates minted in memory from a P-384 key, pins in
-// place of a CA, and the anchor-from-key root that lets a stock crypto/tls
-// client verify a pinned, self-signed leaf. PR #2627's client imports it, so
-// one regression suite covers both ends.
+// Package tlspin is the account authority's mTLS (D-204, LD-19):
+// certificates minted in memory from a P-384 key, pins in place of a CA, and
+// the anchor-from-key root that lets a stock crypto/tls client verify a
+// pinned, self-signed leaf. The control plane's authority client imports it,
+// so one regression suite covers both ends.
 package tlspin
 
 import (
@@ -15,20 +15,23 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"math/big"
+	"slices"
 	"time"
 
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
 )
 
 // ServerName is every minted leaf's CN and the authority leaf's only DNS SAN
-// (B2-D19). #2627's ACCOUNT_AUTHORITY_SERVER_NAME must equal it.
+// (B2-D19). The control plane's client always verifies this name; it is not
+// configurable.
 const ServerName = "concord-account-authority"
 
 var (
 	notBefore = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	notAfter  = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
-	groups    = []tls.CurveID{tls.SecP384r1MLKEM1024, tls.CurveP384}
+	groups    = []tls.CurveID{tls.SecP384r1MLKEM1024} // hybrid only: no classical fallback
 	alpn      = []string{"http/1.1"}
 )
 
@@ -124,7 +127,7 @@ func Pin(c *x509.Certificate) []byte {
 }
 
 func base(cert tls.Certificate) *tls.Config {
-	return &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: groups,
+	return &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: slices.Clone(groups),
 		Certificates: []tls.Certificate{cert}, NextProtos: alpn}
 }
 
@@ -142,6 +145,9 @@ func ServerConfig(cert tls.Certificate) *tls.Config {
 	c.ClientAuth = tls.RequireAnyClientCert // no chain building on this side; CertificateVerify proves possession
 	c.SessionTicketsDisabled = true
 	c.VerifyConnection = func(cs tls.ConnectionState) error {
+		if err := hybridGroup(cs); err != nil {
+			return err
+		}
 		_, err := shape(cs, x509.ExtKeyUsageClientAuth)
 		return err
 	}
@@ -160,6 +166,9 @@ func ClientConfig(cert tls.Certificate, authorityPoints [][]byte) (*tls.Config, 
 	c := base(cert)
 	c.RootCAs, c.ServerName = roots, ServerName
 	c.VerifyConnection = func(cs tls.ConnectionState) error {
+		if err := hybridGroup(cs); err != nil {
+			return err
+		}
 		leaf, err := shape(cs, x509.ExtKeyUsageServerAuth)
 		if err != nil {
 			return err
@@ -176,6 +185,20 @@ func ClientConfig(cert tls.Certificate, authorityPoints [][]byte) (*tls.Config, 
 		return ReasonUnpinned
 	}
 	return c, nil
+}
+
+// hybridGroup refuses a handshake whose key exchange did not use the one
+// group both configs offer. CurvePreferences already leaves no other group to
+// agree on; this re-checks what was negotiated, so a library default or a
+// config edited after it was built cannot complete classically. It runs first
+// in both VerifyConnection closures. Its error is deliberately not a Reason:
+// the listener logs it under its handshake code, as any other handshake
+// failure.
+func hybridGroup(cs tls.ConnectionState) error {
+	if cs.CurveID != tls.SecP384r1MLKEM1024 {
+		return fmt.Errorf("tlspin: negotiated key exchange group %v, want %v", cs.CurveID, tls.SecP384r1MLKEM1024)
+	}
+	return nil
 }
 
 // shape is the checks both ends share: one certificate, P-384, exactly the
