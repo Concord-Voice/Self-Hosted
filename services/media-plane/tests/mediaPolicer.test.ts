@@ -793,6 +793,23 @@ describe('MediaPolicer — padding-only bandwidth probes', () => {
     expect(sim.drive(POLICER_INTERVAL_MS / 2, [stockMic])).toEqual([]);
   });
 
+  it('credits probes when the client closes its mic and leaves before the next tick', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    sim.advance(POLICER_INTERVAL_MS, [stockMic]);
+    sim.probe('mic-1', 1_500, 275);
+    sim.closeFromClient('mic-1');
+    expect(sim.tickAbsent().trips).toEqual([]);
+  });
+
+  it('still trips a packet flood whose client closes its mic and leaves', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    sim.advance(POLICER_INTERVAL_MS, [{ id: 'mic-1', bps: 88_000, pps: 900 }]);
+    sim.closeFromClient('mic-1');
+    expect(sim.tickAbsent().trips).toMatchObject([{ check: 'audio_pps', producerId: null }]);
+  });
+
   it('credits one packet per full-size probe and no more', () => {
     const sim = new Sim();
     sim.add('mic-1', 'audio', 'mic');

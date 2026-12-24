@@ -1174,7 +1174,10 @@ export class MediaPolicer {
       if (evaluatedSlots.has(key)) continue;
       const { roomId, userId } = bucket;
       if (failedKeys.has(participantKey(roomId, userId))) continue;
-      const verdict = settleSlot(bucket, 0, 0, nowMs);
+      // No reading shows how many pending packets were probes, so allow the full
+      // credit. A client that leaves without a final sample is charged nothing at all.
+      const dtS = Math.max(0, nowMs - bucket.lastEvalAtMs) / 1000;
+      const verdict = settleSlot(bucket, 0, 0, nowMs, MAX_PROBE_CREDIT_PPS * dtS);
       if (bucket.debtBits === 0 && bucket.debtPkts === 0) this.slots.delete(key);
       if (verdict) trips.push({ roomId, userId, ...verdict, producerId: null });
     }

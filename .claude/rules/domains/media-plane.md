@@ -1204,7 +1204,9 @@ applies them (latch, pause, evict, emit, log).
     trip an ordinary mic. RTX bytes give no credit, and a video packet repaired by RTX takes its
     bytes off the credit. For one interval, a producer closed without a final sample adds its last
     bytes to the credit, and a producer closed on a transport that was then replaced takes its last
-    bytes off the new transport's credit. A modified client can buy credit by uploading junk RTP.
+    bytes off the new transport's credit. A client that closed its audio and left before the tick
+    has no reading to measure probes from, so its pending packets get the full capped credit.
+    A modified client can buy credit by uploading junk RTP.
     `MAX_PROBE_CREDIT_PPS` caps the credit at 600 packets a second, and one credit serves both
     audio slots, so each can reach its tier's packet limit plus 600. The audio byte limit takes no
     credit. Do not remove the credit or raise `TAU_PPS` instead: without the credit
