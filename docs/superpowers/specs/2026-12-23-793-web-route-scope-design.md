@@ -27,11 +27,11 @@ The server is getting a browser client. A page may read an answer only when CORS
 ## Limits
 
 - The list sees only requests that carry the web client's `Origin`. A same-origin `GET`, a cross-origin `no-cors` `GET` or `HEAD`, and a request with `Origin: null` do not, so they reach the route. CORS keeps the last two unreadable. Serve the web client from a different host than the API and the admin console, so that the first cannot happen.
-- For the same reason, a `GET` on a refused route must have no side effect.
+- For the same reason, a `GET` on a refused route must have no side effect that a plain request can cause. The pilot download uses up its ticket, but the ticket travels only in `X-Pilot-Update-Ticket`. A `no-cors` request cannot send that header, and CORS does not allow it.
 - A new route inside an allowed group is allowed without a new row. Review has to catch a route added there that no page should call.
 - The test enables every group that registers only when configured. A new optional group behind a new setting must be enabled in the same fixture. Until then it is refused at run time, because it is unlisted.
 - The security event is the same as the one for a refused admin console request, and equal events within one second are merged. The log line tells the two apart.
-- A refused route that needs a credential still checks it. `/readyz`, `/voice-join-pause` and the updater files need none, so for them this list only stops a web client page.
+- A refused route that needs a credential still checks it. `/readyz`, `/voice-join-pause` and the public updater files need none, so for them this list only stops a web client page.
 
 ## What later PRs need to know
 

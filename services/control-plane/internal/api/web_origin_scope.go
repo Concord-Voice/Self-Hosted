@@ -69,7 +69,7 @@ var webRouteGroups = map[string]bool{
 // Origin is compared exactly as CORS compares it. A request that does not carry
 // the web client's Origin passes: a same-origin GET, a no-cors GET from any page,
 // or a request with "Origin: null". So a refused route still needs its own checks,
-// and a GET there must have no side effect.
+// and a GET there must have no side effect that a plain request can cause.
 func webOriginScope(webOrigins []string, log *slog.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Method == http.MethodOptions ||
