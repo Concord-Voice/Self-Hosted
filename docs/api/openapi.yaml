@@ -4373,7 +4373,9 @@ paths:
 
         newest pin first. For DM conversations the items carry `conversation_id` and `type` instead of
 
-        `channel_id`, and the top-level `conversation_id` is set.
+        `channel_id`, and the top-level `conversation_id` is set. Items of either kind carry
+
+        `attachments` when the message has files.
 
         Rate limit: 30 requests per minute.
 
@@ -4400,7 +4402,15 @@ paths:
                   pinned_messages:
                     type: array
                     items:
-                      $ref: '#/components/schemas/MessageWithUser'
+                      allOf:
+                      - $ref: '#/components/schemas/MessageWithUser'
+                      - type: object
+                        properties:
+                          attachments:
+                            type: array
+                            description: Present only when the message has file attachments
+                            items:
+                              $ref: '#/components/schemas/AttachmentSummary'
                   count:
                     type: integer
                   conversation_id:
@@ -28211,39 +28221,42 @@ components:
             type: array
             description: Present only when the message has file attachments.
             items:
-              type: object
-              properties:
-                id:
-                  type: string
-                  format: uuid
-                file_type:
-                  type: string
-                mime_type:
-                  type: string
-                file_size:
-                  type: integer
-                uploader_id:
-                  type: string
-                  format: uuid
-                key_version:
-                  type: integer
-                  minimum: 1
-                  description: Stored key epoch when the attachment row carries one; omitted for legacy rows.
-                channel_id:
-                  type: string
-                  format: uuid
-                  description: Candidate channel scope. Exactly one of channel_id and conversation_id is present.
-                conversation_id:
-                  type: string
-                  format: uuid
-                  description: Candidate DM scope. Exactly one of channel_id and conversation_id is present.
-                e2ee_format:
-                  type: string
-                  enum: [attachment-v4]
-                  description: >-
-                    Omitted for legacy rows.
-                    Stored attachment envelope format. Descriptive only: attachment
-                    decryption still requires verified enclosing-message context.
+              $ref: '#/components/schemas/AttachmentSummary'
+    AttachmentSummary:
+      type: object
+      description: A file attached to a message. The file itself is fetched through the media endpoints.
+      properties:
+        id:
+          type: string
+          format: uuid
+        file_type:
+          type: string
+        mime_type:
+          type: string
+        file_size:
+          type: integer
+        uploader_id:
+          type: string
+          format: uuid
+        key_version:
+          type: integer
+          minimum: 1
+          description: Stored key epoch when the attachment row carries one; omitted for legacy rows.
+        channel_id:
+          type: string
+          format: uuid
+          description: Candidate channel scope. Exactly one of channel_id and conversation_id is present.
+        conversation_id:
+          type: string
+          format: uuid
+          description: Candidate DM scope. Exactly one of channel_id and conversation_id is present.
+        e2ee_format:
+          type: string
+          enum: [attachment-v4]
+          description: >-
+            Omitted for legacy rows.
+            Stored attachment envelope format. Descriptive only: attachment
+            decryption still requires verified enclosing-message context.
     ServerMember:
       type: object
       properties:
@@ -29062,39 +29075,7 @@ components:
           type: array
           description: Present only when the message has file attachments
           items:
-            type: object
-            properties:
-              id:
-                type: string
-                format: uuid
-              file_type:
-                type: string
-              mime_type:
-                type: string
-              file_size:
-                type: integer
-              uploader_id:
-                type: string
-                format: uuid
-              key_version:
-                type: integer
-                minimum: 1
-                description: Stored key epoch when the attachment row carries one; omitted for legacy rows.
-              channel_id:
-                type: string
-                format: uuid
-                description: Candidate channel scope. Exactly one of channel_id and conversation_id is present.
-              conversation_id:
-                type: string
-                format: uuid
-                description: Candidate DM scope. Exactly one of channel_id and conversation_id is present.
-              e2ee_format:
-                type: string
-                enum: [attachment-v4]
-                description: >-
-                  Omitted for legacy rows.
-                  Stored attachment envelope format. Descriptive only: attachment
-                  decryption still requires verified enclosing-message context.
+            $ref: '#/components/schemas/AttachmentSummary'
         reactions:
           type: array
           description: Present only when the message has reactions
