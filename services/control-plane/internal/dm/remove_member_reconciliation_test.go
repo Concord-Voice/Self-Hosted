@@ -62,6 +62,34 @@ func seedMemberRemovalFixture(t *testing.T, voice bool) (*sql.DB, string, uuid.U
 	return db, convID, uuid.MustParse(creatorID), target, h, deliverer
 }
 
+// Clients read a 403 as "not a participant", so a failed read answers 500.
+func TestGetConversationReadFailureIsNotADenial(t *testing.T) {
+	db, convID, creator, _, h, _ := seedMemberRemovalFixture(t, false)
+	admin := dbtest.AdminDB(t) // DDL needs the owner
+	get := func() int {
+		r := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(r)
+		c.Set("user_id", creator.String())
+		c.Params = gin.Params{{Key: "id", Value: convID}}
+		c.Request = httptest.NewRequest("GET", "/", nil)
+		withActor(t, db, c, creator.String())
+		h.GetConversation(c)
+		return r.Code
+	}
+	require.Equal(t, 200, get())
+	for _, table := range []string{"dm_participants", "dm_message_attachments"} {
+		t.Run(table, func(t *testing.T) {
+			_, err := admin.Exec("ALTER TABLE " + table + " RENAME TO " + table + "_hidden_for_test")
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := admin.Exec("ALTER TABLE " + table + "_hidden_for_test RENAME TO " + table)
+				require.NoError(t, err)
+			})
+			require.Equal(t, 500, get())
+		})
+	}
+}
+
 func TestRemoveMemberCapturesPlanAndDeletesVoiceEvidence(t *testing.T) {
 	db, convID, creator, target, h, deliverer := seedMemberRemovalFixture(t, true)
 	r := invokeRemoveMember(t, h, convID, creator.String(), target.String())

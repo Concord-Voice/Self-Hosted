@@ -5890,8 +5890,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '404':
-          description: Conversation not found
+        '500':
+          description: The conversation could not be read. Not a statement about membership
           content:
             application/json:
               schema:
@@ -6234,7 +6234,7 @@ paths:
         - Direct Messages
       summary: Remove a member from a group DM (or leave when targeting yourself)
       description: >-
-        Group conversations only. Admins may remove other members; any participant may leave. The creator can only be removed by self-leave. Membership removal and exact-session disconnect obligations commit in one transaction. HTTP 200 confirms removal and durable queue acceptance with enforcement_status queued; live transport closure is asynchronous. Existing presence reconciliation and DM heartbeat ejection remain active. Rate limit: 10 requests per minute per user.
+        Group conversations only. Admins may remove other members; any participant may leave. The creator can only be removed by self-leave. Membership removal and exact-session disconnect obligations commit in one transaction, which also deletes the member's pending key request for the conversation. HTTP 200 confirms removal and durable queue acceptance with enforcement_status queued; live transport closure is asynchronous. Existing presence reconciliation and DM heartbeat ejection remain active. Rate limit: 10 requests per minute per user.
       operationId: removeDMGroupMember
       security:
         - BearerAuth: []
@@ -8279,8 +8279,9 @@ paths:
         before DM), then ID. Follow `next_cursor` until it is null. A page can hold
         fewer than `limit` rows, or none, while `next_cursor` is still set: one
         request examines a bounded number of rows, and only rows the caller may
-        see are returned. A full page always has a `next_cursor`, so the last
-        page can be empty.
+        see are returned. A DM request is returned only while its requester is
+        a participant in the conversation. A full page always has a
+        `next_cursor`, so the last page can be empty.
 
         Rate limit: 30 requests per minute.
 

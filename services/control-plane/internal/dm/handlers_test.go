@@ -3403,6 +3403,9 @@ func TestRemoveMemberSelfLeave(t *testing.T) {
 	leaver := ts.CreateTestUser(t, "rmself3")
 
 	convID := createTestGroup(t, ts, admin, member, leaver)
+	otherConvID := ts.CreateDMConversation(t, admin.ID, leaver.ID)
+	_, err := ts.DB.Exec(`INSERT INTO dm_pending_key_requests (conversation_id, user_id) VALUES ($1, $2), ($1, $3), ($4, $3)`, convID, member.ID, leaver.ID, otherConvID)
+	require.NoError(t, err)
 
 	// leaver removes themselves
 	w := ts.DoRequest("DELETE", pathDMConversationsPrefix+convID+pathMembersSlash+leaver.ID, nil, testhelpers.AuthHeaders(leaver.AccessToken))
@@ -3410,9 +3413,15 @@ func TestRemoveMemberSelfLeave(t *testing.T) {
 
 	// Verify leaver is removed
 	var exists bool
-	err := ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM dm_participants WHERE conversation_id = $1 AND user_id = $2)`, convID, leaver.ID).Scan(&exists)
+	err = ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM dm_participants WHERE conversation_id = $1 AND user_id = $2)`, convID, leaver.ID).Scan(&exists)
 	require.NoError(t, err)
 	assert.False(t, exists, "self-leave user should be removed")
+
+	var pending string
+	require.NoError(t, ts.DB.QueryRow(`SELECT string_agg(user_id::text, ',') FROM dm_pending_key_requests WHERE conversation_id = $1`, convID).Scan(&pending))
+	assert.Equal(t, member.ID, pending, "only the leaver's key request is deleted")
+	require.NoError(t, ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM dm_pending_key_requests WHERE conversation_id = $1 AND user_id = $2)`, otherConvID, leaver.ID).Scan(&exists))
+	assert.True(t, exists, "the leaver's request in another DM stays")
 }
 
 func TestRemoveMemberRejectsStaleCredentialEpoch(t *testing.T) {

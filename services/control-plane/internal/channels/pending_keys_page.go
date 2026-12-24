@@ -156,10 +156,10 @@ func parsePendingKeysPage(c *gin.Context, cursors pendingCursorCodec) (limit int
 // arm returns a request only to a holder of the channel's active epoch: an
 // active initial-distribution marker pins its successor epoch and stays
 // creator-only; otherwise the active epoch is the newer of the surviving
-// wrapped-key rows and the revocation ledger. The DM arm returns another
-// participant's request only to a holder of the conversation's current epoch,
-// because a fulfiller wraps the key it holds and the server stamps the row at
-// the current epoch.
+// wrapped-key rows and the revocation ledger. The DM arm returns a current
+// participant's request only to another holder of the conversation's current
+// epoch, because a fulfiller wraps the key it holds and the server stamps the
+// row at the current epoch.
 const pendingCandidatesQuery = `
 	SELECT u.source, u.id, u.context_id, u.user_id, u.key_version, u.created_at
 	FROM (
@@ -188,6 +188,10 @@ const pendingCandidatesQuery = `
 		WHERE dpkr.user_id != $1
 		  AND dck.key_version = (
 			SELECT MAX(key_version) FROM dm_channel_keys WHERE conversation_id = dpkr.conversation_id
+		  )
+		  AND EXISTS (
+			SELECT 1 FROM dm_participants dp
+			WHERE dp.conversation_id = dpkr.conversation_id AND dp.user_id = dpkr.user_id
 		  )
 	) u
 	WHERE $2::timestamptz IS NULL
@@ -280,10 +284,12 @@ func (h *Handler) pendingKeyRequestsPage(ctx context.Context, callerID string, a
 }
 
 // pendingVisibility applies the visibility rule of the unpaged reader it
-// replaced (kept as the test oracle legacyPendingKeyRequests). A channel request is visible
-// when both the caller and the requester can VIEW the channel (CV-CAN-005); a
-// DM request is visible when the conversation is still available to the
-// caller. Results are memoized for the request.
+// replaced (kept as the test oracle legacyPendingKeyRequests). A channel
+// request is visible when both the caller and the requester can VIEW the
+// channel; a DM request is visible when the conversation is still available
+// to the caller. pendingCandidatesQuery has already dropped a DM request whose
+// requester is not a participant, which the unpaged reader did not do.
+// Results are memoized for the request.
 type pendingVisibility struct {
 	h          *Handler
 	callerID   string
