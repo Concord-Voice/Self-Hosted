@@ -13583,7 +13583,9 @@ paths:
 
         503 `recovery_circle_paused` and stores nothing. The rest of this
 
-        description applies when setup reopens.
+        description, the request body and the 200, 400, 423, 429 and 500
+
+        responses apply when setup reopens.
 
 
         Upserts the user''s social recovery circle with client-side-generated
@@ -13671,15 +13673,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '401':
+          description: Unchanged parent authentication refusal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Step-up required or rejected. The body sets `password_required` when
+          description: While setup is paused, only a parent gate's refusal. When setup reopens, step-up required or rejected. The body sets `password_required` when
             a password is still needed, or `mfa_required` together with `methods` when a
             code is still needed; a supplied-but-wrong factor returns "Invalid password" or
             "Invalid MFA code" instead.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StepUpError'
+                anyOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/StepUpError'
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
           content:

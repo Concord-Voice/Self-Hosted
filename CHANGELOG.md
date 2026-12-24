@@ -39,7 +39,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Changed
 
-- **Recovery:** Setting up a new Recovery Circle, or changing a saved one, is now paused, as Recovery Circle recovery already was. You can still see and delete a saved one. API: `PUT /api/v1/mfa/recovery-circle` answers `503` `recovery_circle_paused` and stores nothing.
+- **Recovery:** Setting up a new Recovery Circle, or changing a saved one, is now paused, as Recovery Circle recovery already was. A saved one is kept and still shown, and the API can still delete it. API: `PUT /api/v1/mfa/recovery-circle` answers `503` `recovery_circle_paused` and stores nothing.
 - **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 
 ### Fixed

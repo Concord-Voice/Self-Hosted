@@ -185,7 +185,8 @@ func TestRecoveryCirclePauseRoutesExhaustedLimiters(t *testing.T) {
 func TestRecoveryCirclePausePreservesParents(t *testing.T) {
 	f := setupPauseFixture(t)
 	unverified := f.ts.CreateTestUserUnverified(t, "pauseunverified")
-	for _, c := range pauseCalls(f) {
+	setup := pauseCall{name: "setup", method: "PUT", path: "/api/v1/mfa/recovery-circle", body: "{}", userLimited: true}
+	for _, c := range append(pauseCalls(f), setup) {
 		if !c.userLimited {
 			continue
 		}
@@ -285,11 +286,15 @@ func TestRecoveryCirclePausePreservesParentsClientVersion(t *testing.T) {
 	t.Setenv("TEST_CLIENT_MIN_VERSION", "1.2.3")
 	ts := testhelpers.SetupTestServer(t)
 	contact := ts.CreateTestUser(t, "pauseversion")
-	for _, path := range []string{"/api/v1/mfa/recovery-circle/shares", "/api/v1/mfa/recovery-requests/social", "/api/v1/mfa/recovery-requests/social/invalid/respond"} {
+	for _, path := range []string{"/api/v1/mfa/recovery-circle/shares", "/api/v1/mfa/recovery-requests/social", "/api/v1/mfa/recovery-requests/social/invalid/respond", "/api/v1/mfa/recovery-circle"} {
 		t.Run(path, func(t *testing.T) {
 			method := http.MethodGet
 			if strings.HasSuffix(path, "/respond") {
 				method = http.MethodPost
+			}
+			paused := pauseJSON
+			if strings.HasSuffix(path, "/recovery-circle") {
+				method, paused = http.MethodPut, setupPauseJSON
 			}
 			for _, proof := range []string{"", "forged-service-proof"} {
 				req := httptest.NewRequest(method, path, strings.NewReader("{malformed"))
@@ -306,7 +311,9 @@ func TestRecoveryCirclePausePreservesParentsClientVersion(t *testing.T) {
 			req.Header.Set("X-Concord-Client-Version", "1.2.3")
 			w := httptest.NewRecorder()
 			ts.Router.ServeHTTP(w, req)
-			assertPaused(t, w)
+			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+			assert.JSONEq(t, paused, w.Body.String())
+			assert.Empty(t, w.Header().Get("Retry-After"))
 		})
 	}
 }

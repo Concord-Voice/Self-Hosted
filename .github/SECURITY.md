@@ -95,7 +95,7 @@ Concord Voice is engineered for defense in depth.
 - **Password hashing:** Argon2id, OWASP-recommended parameters.
 - **Credential protection:** OS-keychain-backed storage on desktop.
 - **Strong authentication:** TOTP multi-factor with backup codes, and WebAuthn/FIDO2 security keys and passkeys.
-- **Recovery circles:** social recovery for account access.
+- **Recovery circles:** social recovery for account access. Setup and recovery are temporarily paused.
 - **Token theft detection:** device binding with machine-ID verification.
 - **Session security:** short-lived JWT access tokens (15 minutes) and HttpOnly refresh cookies (30 days, rolling when Remember Me is enabled; otherwise a session cookie fixed to its original expiry).
 - **Access control:** role-based and scope-based permissions.
