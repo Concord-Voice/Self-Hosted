@@ -2,9 +2,12 @@
 package config
 
 import (
+	"crypto/rsa"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
@@ -17,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/clientversion"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/joho/godotenv"
 )
 
@@ -144,24 +148,43 @@ func (a AppleSSOConfig) String() string {
 }
 
 // GitHubFeedbackConfig holds the feedback handler's GitHub REST credentials
-// (#158). Bundled so the Token field can be redacted via String().
+// (#158): either a PAT or a GitHub App, never both. Bundled so the secrets can
+// be redacted via String().
 type GitHubFeedbackConfig struct {
 	// Token is a fine-scoped PAT with `issues:write` on the feedback-only
 	// repo. Never logged — redacted by String() below. #nosec G101 -- type field name, not a secret.
-	Token string
-	// Repo is the `owner/repo` slug (e.g. "Concord-Voice/Concord-Voice-Feedback").
+	Token string `json:"-"`
+	// Repo is the `owner/repo` slug (e.g. "Concord-Voice/Feedback").
 	Repo string
+
+	// The GitHub App alternative to Token, so that reports are filed by a bot
+	// and no person's token is on the server. All three are set, or none is.
+	AppClientID       string
+	AppInstallationID int64
+	AppKey            *rsa.PrivateKey `json:"-"` // the App's private key
 }
 
-// String redacts the PAT. Mirrors the AppleSSO / CloudflareKVBridge
-// pattern: any `%+v` dump of Config in a log line, error wrap, or debug
-// pass-through prints the byte length of the token, never the token bytes.
+// String redacts the PAT and the App key. Mirrors the AppleSSO /
+// CloudflareKVBridge pattern: any `%+v` dump of Config in a log line, error
+// wrap, or debug pass-through never prints secret bytes.
 func (c GitHubFeedbackConfig) String() string {
-	if c.Token == "" {
-		return fmt.Sprintf("GitHubFeedbackConfig{Token:[unset] Repo:%q}", c.Repo)
+	token, key := "[unset]", "[unset]"
+	if c.Token != "" {
+		token = fmt.Sprintf("[REDACTED %d bytes]", len(c.Token))
 	}
-	return fmt.Sprintf("GitHubFeedbackConfig{Token:[REDACTED %d bytes] Repo:%q}", len(c.Token), c.Repo)
+	if c.AppKey != nil {
+		key = "[REDACTED]"
+	}
+	return fmt.Sprintf("GitHubFeedbackConfig{Token:%s Repo:%q AppClientID:%q AppInstallationID:%d AppKey:%s}",
+		token, c.Repo, c.AppClientID, c.AppInstallationID, key)
 }
+
+// GoString and LogValue extend the redaction to %#v and to slog, whose JSON
+// handler ignores String() (the BillingConfig pattern).
+func (c GitHubFeedbackConfig) GoString() string { return c.String() }
+
+// LogValue makes slog render the redacted form.
+func (c GitHubFeedbackConfig) LogValue() slog.Value { return slog.StringValue(c.String()) }
 
 // CloudflareKVBridgeConfig holds the Workers KV write credentials for the
 // apple-sso-bridge state→port mapping (#973). Disabled by default; the
@@ -478,12 +501,12 @@ type Config struct {
 	CloudflareKVBridge CloudflareKVBridgeConfig
 
 	// GitHubFeedback holds the feedback handler's GitHub REST credentials
-	// (#158). Token is a fine-scoped PAT with `issues:write` on the
+	// (#158): a fine-scoped PAT or a GitHub App, with `issues:write` on the
 	// feedback-only repo named by Repo. Empty fields disable the GitHub
 	// call — handlers.go falls back to a log-only stub (dev / self-hosted
-	// convenience). validate() rejects empty either field in production.
+	// convenience). validate() rejects a missing repo or credential in production.
 	// Bundled as a struct (mirroring AppleSSO / CloudflareKVBridge) so the
-	// String() method below redacts the PAT — preventing accidental
+	// String() method below redacts the secrets — preventing accidental
 	// leakage via %+v dumps anywhere in the codebase. Per the security
 	// review on PR #1547.
 	GitHubFeedback GitHubFeedbackConfig
@@ -766,6 +789,10 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	if err := loadGitHubFeedbackAppConfig(cfg); err != nil {
+		return nil, err
+	}
+
 	if err := cfg.validate(); err != nil {
 		log.Fatal(err)
 	}
@@ -971,6 +998,63 @@ func loadCloudflareKVBridgeConfig(cfg *Config) error {
 	if len(missing) > 0 {
 		return fmt.Errorf("CLOUDFLARE_KV_BRIDGE_ENABLED=true but %s unset", strings.Join(missing, ", "))
 	}
+	return nil
+}
+
+// loadGitHubFeedbackAppConfig populates the GitHub App half of
+// cfg.GitHubFeedback. The key is parsed here, so a bad key stops startup instead
+// of failing every report. It is base64-encoded in the environment because
+// multiline values do not survive every secret store and dotenv file. Errors
+// name the variable and never quote its value.
+func loadGitHubFeedbackAppConfig(cfg *Config) error {
+	clientID := strings.TrimSpace(os.Getenv("FEEDBACK_APP_CLIENT_ID"))
+	installationID := strings.TrimSpace(os.Getenv("FEEDBACK_APP_INSTALLATION_ID"))
+	encodedKey := strings.TrimSpace(os.Getenv("FEEDBACK_APP_PRIVATE_KEY_B64"))
+	if clientID == "" && installationID == "" && encodedKey == "" {
+		return nil
+	}
+
+	var missing []string
+	if clientID == "" {
+		missing = append(missing, "FEEDBACK_APP_CLIENT_ID")
+	}
+	if installationID == "" {
+		missing = append(missing, "FEEDBACK_APP_INSTALLATION_ID")
+	}
+	if encodedKey == "" {
+		missing = append(missing, "FEEDBACK_APP_PRIVATE_KEY_B64")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("feedback GitHub App is partly configured but %s unset", strings.Join(missing, ", "))
+	}
+	if cfg.GitHubFeedback.Token != "" {
+		return errors.New("FEEDBACK_PAT and FEEDBACK_APP_* are both set: remove FEEDBACK_PAT to file feedback as the GitHub App")
+	}
+	// In every environment: the slug also names the repository that each token is
+	// narrowed to, and an empty one silently selects the log-only stub.
+	if !feedbackRepoHasValidShape(cfg.GitHubFeedback.Repo) {
+		return errors.New("the feedback GitHub App needs FEEDBACK_REPO as a valid 'owner/repo' slug")
+	}
+
+	id, err := strconv.ParseInt(installationID, 10, 64)
+	if err != nil || id <= 0 {
+		return errors.New("FEEDBACK_APP_INSTALLATION_ID must be a positive number")
+	}
+	pemBytes, err := base64.StdEncoding.DecodeString(encodedKey)
+	if err != nil {
+		return errors.New("FEEDBACK_APP_PRIVATE_KEY_B64 is not valid base64")
+	}
+	key, err := jwt.ParseRSAPrivateKeyFromPEM(pemBytes)
+	if err != nil {
+		return errors.New("FEEDBACK_APP_PRIVATE_KEY_B64 does not hold an RSA private key in PEM form")
+	}
+	if key.N.BitLen() < 2048 {
+		return errors.New("FEEDBACK_APP_PRIVATE_KEY_B64 holds an RSA key shorter than 2048 bits")
+	}
+
+	cfg.GitHubFeedback.AppClientID = clientID
+	cfg.GitHubFeedback.AppInstallationID = id
+	cfg.GitHubFeedback.AppKey = key
 	return nil
 }
 
@@ -1540,14 +1624,14 @@ func (c *Config) validateProduction() error {
 			"MEDIA_PLANE_URL must be set to a production value. The dev default http://localhost:3000 is not allowed."},
 		{mediaPlaneURLIsRoot(c.MediaPlaneURL),
 			"MEDIA_PLANE_URL must point to a dedicated media subdomain (e.g. https://media.example.com), not the bare apex domain. This guard catches variants including trailing slash, explicit port, path suffix, uppercase, and wss://."},
-		// #158 — feedback handler. The dev-stub path (empty token) is fine
-		// for self-hosted / dev. In production we require BOTH the token
+		// #158 — feedback handler. The dev-stub path (no credential) is fine
+		// for self-hosted / dev. In production we require BOTH a credential
 		// AND the repo slug; either alone is a misconfiguration that
 		// silently degrades to the log-only stub.
-		{c.GitHubFeedback.Token == "",
-			"FEEDBACK_PAT must be set in production. Without it the feedback handler falls back to a log-only stub and no GitHub issues are filed. Generate a fine-scoped PAT with `issues:write` on the feedback repo only."},
+		{c.GitHubFeedback.Token == "" && c.GitHubFeedback.AppKey == nil,
+			"FEEDBACK_PAT or the FEEDBACK_APP_* variables must be set in production. Without them the feedback handler falls back to a log-only stub and no GitHub issues are filed. Use a GitHub App, or a fine-scoped PAT, with `issues:write` on the feedback repo only."},
 		{c.GitHubFeedback.Repo == "",
-			"FEEDBACK_REPO must be set in production. Format: 'owner/repo' (e.g. 'Concord-Voice/Concord-Voice-Feedback')."},
+			"FEEDBACK_REPO must be set in production. Format: 'owner/repo' (e.g. 'Concord-Voice/Feedback')."},
 		// Shape-validate the slug — a malformed FEEDBACK_REPO (missing slash,
 		// empty segment, embedded whitespace, extra path component) builds a
 		// bad GitHub issues URL and yields per-request 502s rather than a
@@ -1556,7 +1640,7 @@ func (c *Config) validateProduction() error {
 		// (#158 review, PR #1547.) The empty case is caught by the row above,
 		// so this only fires for non-empty-but-malformed values.
 		{c.GitHubFeedback.Repo != "" && !feedbackRepoHasValidShape(c.GitHubFeedback.Repo),
-			"FEEDBACK_REPO must be a valid 'owner/repo' slug (exactly one '/', both segments non-empty, no whitespace). Example: 'Concord-Voice/Concord-Voice-Feedback'."},
+			"FEEDBACK_REPO must be a valid 'owner/repo' slug (exactly one '/', both segments non-empty, no whitespace). Example: 'Concord-Voice/Feedback'."},
 		// #1688 — admin WebAuthn relying party. Guarded ONLY when the admin console
 		// is enabled (ADMIN_CONSOLE_ENABLED=true): #1688 ships the surface dormant,
 		// so an un-enabled console requires no admin config (avoids breaking prod

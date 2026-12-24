@@ -39,7 +39,7 @@ const (
 // Redis INCR+EXPIRE token bucket.
 //
 // Failure posture is FAIL CLOSED — consistent with the fail-closed per-user
-// limiter wired on this route: the feedback endpoint is a privileged-PAT
+// limiter wired on this route: the feedback endpoint is a privileged-credential
 // public-repo write where a rate limiter is the SOLE velocity control, so a
 // Redis blip must NOT remove the flood cap. A nil client (feature not wired)
 // or a Redis error responds 503 rather than allowing the request through.
