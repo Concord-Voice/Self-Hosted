@@ -7,10 +7,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stripe/stripe-go/v87"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
@@ -26,6 +29,12 @@ type TierChanger interface {
 	OnTierChange(ctx context.Context, userID uuid.UUID, oldTier, newTier string) error
 }
 
+// VersionedTierChanger is an optional extension of TierChanger that forwards
+// the committed monotonic entitlement version for cross-replica NATS fan-out.
+type VersionedTierChanger interface {
+	OnTierChangeVersioned(ctx context.Context, userID uuid.UUID, oldTier, newTier string, changeVersion int64) error
+}
+
 // tierChangeAdapter binds TierChanger to entitlements.OnTierChange, as the
 // subscriptions package does for its expiry sweep.
 type tierChangeAdapter struct {
@@ -37,23 +46,54 @@ func (a tierChangeAdapter) OnTierChange(ctx context.Context, userID uuid.UUID, o
 	return entitlements.OnTierChange(ctx, a.cache, a.notifier, userID, oldTier, newTier)
 }
 
+func (a tierChangeAdapter) OnTierChangeVersioned(ctx context.Context, userID uuid.UUID, oldTier, newTier string, changeVersion int64) error {
+	return entitlements.OnTierChangeVersioned(ctx, a.cache, a.notifier, userID, oldTier, newTier, changeVersion)
+}
+
 // NewTierChanger returns the production TierChanger over the shared cache and
 // WebSocket notifier.
 func NewTierChanger(cache *entitlements.Cache, notifier entitlements.SessionNotifier) TierChanger {
 	return tierChangeAdapter{cache: cache, notifier: notifier}
 }
 
-// Deps is what NewService needs; a struct because the list would otherwise be
-// eight parameters.
+// ServerTierChanger is the convergence point a server subscription change calls
+// once its row is committed: it invalidates the server tier cache and pushes
+// server_tier_changed to subscribed clients.
+type ServerTierChanger interface {
+	OnServerTierChange(ctx context.Context, serverID uuid.UUID, oldTier, newTier string) error
+}
+
+type serverTierChangeAdapter struct {
+	cache    *entitlements.ServerCache
+	notifier entitlements.ServerTierNotifier
+}
+
+func (a serverTierChangeAdapter) OnServerTierChange(ctx context.Context, serverID uuid.UUID, oldTier, newTier string) error {
+	return entitlements.OnServerTierChange(ctx, a.cache, a.notifier, serverID, oldTier, newTier)
+}
+
+// NewServerTierChanger returns the production ServerTierChanger over the shared
+// server tier cache and WebSocket notifier.
+func NewServerTierChanger(cache *entitlements.ServerCache, notifier entitlements.ServerTierNotifier) ServerTierChanger {
+	return serverTierChangeAdapter{cache: cache, notifier: notifier}
+}
+
+// Deps groups the billing service's database, Stripe, RBAC, MFA, and
+// notification dependencies.
 type Deps struct {
-	DB          *sql.DB
-	Stripe      *stripe.Client
-	Billing     config.BillingConfig
-	Environment string // cfg.Environment; compared with a subscription's metadata concord_env
-	Changer     TierChanger
-	Counters    *opsmetrics.Counters // nil-safe
-	Seats       SeatNotifier         // nil: seat events are not pushed (PR-5)
-	Log         *logger.Logger
+	DB            *sql.DB
+	Stripe        *stripe.Client
+	Billing       config.BillingConfig
+	Environment   string // cfg.Environment; compared with a subscription's metadata concord_env
+	Changer       TierChanger
+	ServerChanger ServerTierChanger
+	RBAC          *rbac.Resolver
+	Redis         *redis.Client
+	MFAVerifier   stepup.MFATxCodeVerifier
+	Counters      *opsmetrics.Counters // nil-safe
+	Seats         SeatNotifier         // nil: seat events are not pushed (PR-5)
+	Afterburner   AfterburnerNotifier  // nil: afterburner pool events are not pushed
+	Log           *logger.Logger
 }
 
 // Service reconciles Stripe subscriptions into Concord's entitlement rows and
@@ -68,8 +108,14 @@ type Service struct {
 	// portalConfig caches the resolved Customer Portal configuration id (Task 6).
 	portalConfig portalConfigCache
 
+	afterburnerProductsMu sync.Mutex
+	afterburnerProducts   map[string]string
+
 	// catalogCache holds the last successful /plans catalog (PR-3).
 	catalogCache catalogCache
+
+	// serverCatalogCache holds the last successful /billing/server-plans catalog.
+	serverCatalogCache catalogCache
 
 	// discovery remembers when the drift worker last checked each Stripe
 	// customer for subscriptions it holds no row for, so every candidate gets a

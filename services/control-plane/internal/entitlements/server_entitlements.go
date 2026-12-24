@@ -4,13 +4,12 @@ package entitlements
 // Entitlement: the user axis (TierFree/TierPremium) is resolved from the
 // acting user's subscription; the server axis (Groundspeed/Mach 1–3) gates
 // server-scoped features (custom emoji, stickers, soundboards, shared storage,
-// server-wide quality caps/floors) and will be resolved from a server's
-// subscription once #1556 ships. The two are kept structurally distinct so
-// neither can leak privilege into the other.
+// server-wide quality caps/floors) and is resolved from server_subscriptions.
+// The two are kept structurally distinct so neither can leak privilege into the
+// other.
 //
-// ForServer(tier) is pure (no DB, no I/O) — the tier->values table only. The
-// server-subscription source of truth does not exist yet; ResolveServerTier
-// (server_resolver.go) is the single seam where it will land.
+// ForServer(tier) is pure (no DB, no I/O) — the tier->values table only.
+// ResolveServerTier (server_resolver.go) queries server_subscriptions.
 //
 // Values are the pricing ground truth (concordvoice-com teams.astro/compare.astro,
 // finalized 2026-06-18) — see ADR-0028. Do not change a row without checking the
@@ -18,9 +17,8 @@ package entitlements
 // (client/desktop/src/renderer/utils/policy/serverEntitlements.ts) must change in lockstep.
 
 // Server-tier identifiers (ADR-0028 ladder). Stored as VARCHAR for
-// extensibility. The pre-ladder binary "mach" string is RETIRED — it was never
-// persisted (no server-subscription table exists), and ForServer fails it
-// closed to Groundspeed like any unknown tier.
+// extensibility. The pre-ladder binary "mach" string is RETIRED, and ForServer
+// fails it closed to Groundspeed like any unknown tier.
 const (
 	TierGroundspeed = "groundspeed" // free default
 	TierMach1       = "mach1"       // $4.99 boost
@@ -57,10 +55,10 @@ type ServerEntitlement struct {
 	MaxServerIconBytes   int64
 	MaxServerBannerBytes int64
 
-	// Animation-preserving GIF server BANNER (#1302 — matrix §1a "animated GIF
-	// server banner" from Mach 1). Server ICONS stay static at every tier; the
-	// user-axis avatar/banner analogue is Entitlement.AllowAnimatedProfile.
+	// Animation-preserving GIF server BANNER and ICON (Mach 1+ / self-host).
+	// The user-axis avatar/banner analogue is Entitlement.AllowAnimatedProfile.
 	AllowAnimatedServerBanner bool
+	AllowAnimatedServerIcon   bool
 
 	// Per-file upload cap, server-wide (composes with the user axis via
 	// EffectiveAttachmentBytes; handler wiring deferred to #1556 — see spec S3).
@@ -79,13 +77,19 @@ type ServerEntitlement struct {
 	ServerVideoFloorHeight    int
 	ServerVideoFloorFps       int
 	ServerVideoFloorPixelRate int64 // width(16:9) * height * fps
+
+	// Server tag badge (Mach 2+ / selfhost — #2477).
+	AllowServerTag bool
+
+	// Custom vanity invite links (Mach 2+ / selfhost).
+	AllowVanityInvite bool
 }
 
 // The tier rows are the ONE definition of the server-axis limits.
 var (
 	groundspeedServerEntitlement = ServerEntitlement{
 		Tier:                 TierGroundspeed,
-		MaxServerCustomEmoji: 75,
+		MaxServerCustomEmoji: 100,
 		MaxServerStickers:    10,
 		// Groundspeed soundboard baseline 15 per the founder entitlement matrix
 		// (docs/design/entitlements/entitlement-matrix.md §1/§2), the SoT the
@@ -98,6 +102,9 @@ var (
 		MaxServerStoragePoolBytes:    ServerStoragePoolUnset,
 		UnlockServerAudioQualityCaps: false,
 		AllowAnimatedServerBanner:    false, // animated GIF server banner is Mach 1+ (#1302)
+		AllowAnimatedServerIcon:      false, // animated GIF server icon is Mach 1+
+		AllowServerTag:               false,
+		AllowVanityInvite:            false,
 	}
 
 	mach1ServerEntitlement = ServerEntitlement{
@@ -107,13 +114,16 @@ var (
 		MaxServerSoundboards:         30,
 		MaxServerIconBytes:           8_388_608,
 		MaxServerBannerBytes:         8_388_608,
-		MaxServerUploadBytes:         134_217_728,            // 128 MiB
+		MaxServerUploadBytes:         268_435_456,            // 256 MiB (256 MB per ADR-0028)
 		MaxServerStoragePoolBytes:    ServerStoragePoolUnset, // 250 GB pending #1523
 		UnlockServerAudioQualityCaps: true,
 		AllowAnimatedServerBanner:    true,
+		AllowAnimatedServerIcon:      true,
 		ServerVideoFloorHeight:       1080,
 		ServerVideoFloorFps:          60,
 		ServerVideoFloorPixelRate:    124_416_000, // 1920*1080*60
+		AllowServerTag:               false,
+		AllowVanityInvite:            false,
 	}
 
 	mach2ServerEntitlement = ServerEntitlement{
@@ -123,13 +133,16 @@ var (
 		MaxServerSoundboards:         40,
 		MaxServerIconBytes:           8_388_608,
 		MaxServerBannerBytes:         8_388_608,
-		MaxServerUploadBytes:         268_435_456,            // 256 MiB
+		MaxServerUploadBytes:         536_870_912,            // 512 MiB (512 MB per ADR-0028)
 		MaxServerStoragePoolBytes:    ServerStoragePoolUnset, // 1 TB pending #1523
 		UnlockServerAudioQualityCaps: true,
 		AllowAnimatedServerBanner:    true,
+		AllowAnimatedServerIcon:      true,
 		ServerVideoFloorHeight:       1440,
 		ServerVideoFloorFps:          60,
 		ServerVideoFloorPixelRate:    221_184_000, // 2560*1440*60
+		AllowServerTag:               true,
+		AllowVanityInvite:            true,
 	}
 
 	mach3ServerEntitlement = ServerEntitlement{
@@ -139,13 +152,16 @@ var (
 		MaxServerSoundboards:         55,
 		MaxServerIconBytes:           8_388_608,
 		MaxServerBannerBytes:         8_388_608,
-		MaxServerUploadBytes:         536_870_912,            // 512 MiB
+		MaxServerUploadBytes:         1_073_741_824,          // 1 GiB (ADR-0028)
 		MaxServerStoragePoolBytes:    ServerStoragePoolUnset, // 2.5 TB pending #1523
 		UnlockServerAudioQualityCaps: true,
 		AllowAnimatedServerBanner:    true,
+		AllowAnimatedServerIcon:      true,
 		ServerVideoFloorHeight:       2160,
 		ServerVideoFloorFps:          60,
 		ServerVideoFloorPixelRate:    497_664_000, // 3840*2160*60
+		AllowServerTag:               true,
+		AllowVanityInvite:            true,
 	}
 
 	selfhostServerEntitlement = ServerEntitlement{
@@ -159,12 +175,15 @@ var (
 		MaxServerStoragePoolBytes:    ServerLimitUnlimited, // "unlimited server file storage"
 		UnlockServerAudioQualityCaps: true,
 		AllowAnimatedServerBanner:    true,
+		AllowAnimatedServerIcon:      true,
 		// Floor = top ladder floor: floors are GRANTS (minimum quality), and
 		// "uncapped" applies to caps — this is what #1542/#1602 read as the
 		// server-granted minimum.
 		ServerVideoFloorHeight:    2160,
 		ServerVideoFloorFps:       60,
 		ServerVideoFloorPixelRate: 497_664_000,
+		AllowServerTag:            true,
+		AllowVanityInvite:         true,
 	}
 )
 

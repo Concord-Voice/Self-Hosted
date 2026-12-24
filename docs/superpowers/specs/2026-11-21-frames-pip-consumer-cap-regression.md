@@ -13,6 +13,9 @@ so the fourth active producer is refused with `Secondary consumer limit reached
 - Retain an atomic participant-wide duplicate budget and a maximum of three
   consumers for one producer, including in-flight reservations.
 - Decrement committed copy accounting on every consumer close path.
+- Keep screen and screen-audio duplicates within a separate budget of
+  `MAX_RECV_TRANSPORTS_PER_PARTICIPANT - 1` (3), so they cannot spend the
+  Frames PiP allowance reserved for mic and camera (#551).
 
 ## Out of scope
 

@@ -282,6 +282,12 @@ type fakeAuthAdapter struct {
 	DefaultMethod        string
 	DefaultMethodOffered []string
 	DefaultMethodVia     *auth.Handler
+	PhoneOffer           *auth.PhoneMFAOffer
+	PhoneOfferErr        error
+	// OnIssueMFAChallenge runs when the handler asks whether MFA is owed.
+	// MintVia, when set, performs the no-MFA mint with the production handler.
+	OnIssueMFAChallenge func()
+	MintVia             *auth.Handler
 }
 
 func (f *fakeAuthAdapter) ChallengeDefaultMethod(ctx context.Context, userID string, offered []string) string {
@@ -299,6 +305,14 @@ func (f *fakeAuthAdapter) IssueAccessAndRefresh(_ context.Context, userID string
 	}
 	return "fake-access-" + userID, "fake-refresh-" + userID, "fake-session-" + userID, nil
 }
+
+func (f *fakeAuthAdapter) IssueAccessAndRefreshWithoutMFA(ctx context.Context, userID string, mfaSeen sql.NullTime) (string, string, string, error) {
+	if f.MintVia != nil {
+		return f.MintVia.IssueAccessAndRefreshWithoutMFA(ctx, userID, mfaSeen)
+	}
+	return f.IssueAccessAndRefresh(ctx, userID)
+}
+
 func (f *fakeAuthAdapter) IssueAccessAndRefreshBound(ctx context.Context, userID, expectedEpoch string, identity auth.SSOIdentityLink) (string, string, string, error) {
 	f.IssueAccessAndRefreshBoundCalls++
 	if f.CredentialEpoch != expectedEpoch {
@@ -313,20 +327,28 @@ func (f *fakeAuthAdapter) IssueAccessAndRefreshBound(ctx context.Context, userID
 func (f *fakeAuthAdapter) PrepareSSOLink(_ context.Context, _, _ string, _ auth.SSOIdentityLink) (*auth.SSOLinkChallenge, error) {
 	return f.PrepareSSOLinkResult, f.PrepareSSOLinkErr
 }
-func (f *fakeAuthAdapter) IssueMFAChallenge(_ context.Context, userID string) (string, []string, []string, interface{}, bool, error) {
+func (f *fakeAuthAdapter) IssueMFAChallenge(_ context.Context, userID string) (string, []string, []string, interface{}, *auth.PhoneMFAOffer, bool, error) {
 	if f.IssueMFAFail {
-		return "", nil, nil, nil, false, fmt.Errorf("mfa unavailable")
+		return "", nil, nil, nil, nil, false, fmt.Errorf("mfa unavailable")
+	}
+	if f.OnIssueMFAChallenge != nil {
+		f.OnIssueMFAChallenge()
+	}
+	if f.PhoneOfferErr != nil {
+		return "", nil, nil, nil, nil, false, f.PhoneOfferErr
 	}
 	if f.MFANotEnabled {
 		// User has trust_sso_security=FALSE but no MFA enrolled — caller
 		// must fall through to direct token issuance.
-		return "", nil, nil, nil, false, nil
+		return "", nil, nil, nil, nil, false, nil
 	}
-	// Deterministic happy-path stub: TOTP-only, no recovery-only methods,
-	// no WebAuthn options. Tests that want to drive the recovery_only or
-	// webauthn_options branches should extend this stub or use the real
-	// adapter via internal/auth/oauth_adapter_test.go.
-	return "fake-mfa-" + userID, []string{"totp"}, nil, nil, true, nil
+	// Deterministic happy-path stub: TOTP-only unless a phone display offer
+	// is present, in which case sms is itself part of the offered challenge.
+	methods := []string{"totp"}
+	if f.PhoneOffer != nil {
+		methods = append(methods, "sms")
+	}
+	return "fake-mfa-" + userID, methods, nil, nil, f.PhoneOffer, true, nil
 }
 func (f *fakeAuthAdapter) VerifyPassword(_ context.Context, _, password string) (string, error) {
 	if f.VerifyPasswordLocked {
@@ -1161,6 +1183,42 @@ func TestCompleteLink_HappyPath(t *testing.T) {
 	_, err = rig.Redis.Get(context.Background(), "sso_token:"+ssoToken).Bytes()
 	require.Error(t, err, "sso_token must be deleted after consumption")
 	assert.Equal(t, 1, rig.Adapter.IssueAccessAndRefreshBoundCalls)
+}
+
+func TestCompleteLinkMFAChallengeCarriesPhoneMFAOffer(t *testing.T) {
+	rig := newSSOCallbackTestRig(t, "http://unused")
+	rig.Engine.POST("/api/v1/auth/sso/:provider/complete-link", rig.Handler.CompleteLink)
+	userID := insertSSOTestUser(t, rig.DB, "link-phone@example.test", "linkphone")
+	rig.Adapter.PrepareSSOLinkResult = &auth.SSOLinkChallenge{
+		Token:   "signed-phone-link-challenge",
+		Methods: []string{"totp", "sms"},
+		Phone: &auth.PhoneMFAOffer{
+			MaskedDestination: "+*******0123",
+			Routes:            []string{"text"},
+		},
+	}
+	payload, err := json.Marshal(map[string]any{
+		"provider": "google", "provider_user_id": "google-sub-link-phone", "provider_email": "link-phone@example.test",
+		"target_user_id": userID, "branch": "account_link", "created_at": time.Now().UTC().Format(time.RFC3339),
+	})
+	require.NoError(t, err)
+	require.NoError(t, rig.Redis.Set(context.Background(), "sso_token:link-phone-token", payload, 15*time.Minute).Err())
+	body, err := json.Marshal(map[string]string{"sso_token": "link-phone-token", "password": "correct-password"}) //nolint:gosec // test-only credential fixture
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/sso/google/complete-link", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	rig.Engine.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	var response map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&response))
+	phone, ok := response["phone_mfa"].(map[string]any)
+	require.True(t, ok, "an SSO-link challenge offering sms must carry its phone presentation data")
+	assert.Equal(t, "+*******0123", phone["masked_destination"])
+	assert.Equal(t, []any{"text"}, phone["routes"])
+	assert.Len(t, phone, 2, "the SSO response must not disclose provider or factor identifiers")
+	assert.Empty(t, response["access_token"])
+	assert.Empty(t, response["refresh_token"])
 }
 
 func TestCompleteLink_MFAChallengeHasNoSessionOrIdentity(t *testing.T) {

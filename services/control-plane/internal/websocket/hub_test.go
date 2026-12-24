@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -922,7 +924,7 @@ func TestClientHasChannelPermissionUsesCheckerResult(t *testing.T) {
 func TestDeliveryAuthForChannelNilDBKeepsLegacyBroadcasts(t *testing.T) {
 	hub := newMinimalHub()
 
-	serverID, viewPerm, ok := hub.deliveryAuthForChannel(uuid.New())
+	serverID, viewPerm, _, ok := hub.deliveryAuthForChannel(uuid.New())
 
 	assert.True(t, ok)
 	assert.Equal(t, uuid.Nil, serverID)
@@ -952,7 +954,7 @@ func TestPruneUnauthorizedChannelSubscribersRemovesDeniedAndMissingClients(t *te
 		{serverID: serverID.String(), userID: allowedUserID.String(), channelID: channelID.String(), permBit: permViewTextChannels}: true,
 	})
 
-	hub.pruneUnauthorizedChannelSubscribers(serverID, channelID, permViewTextChannels)
+	hub.pruneUnauthorizedChannelSubscribers(serverID, channelID, permViewTextChannels, false)
 	applyAsyncChannelDelivery(t, hub)
 
 	assert.True(t, hub.channelSubscriptions[channelID][allowed.ID], "allowed subscriber should remain")
@@ -971,7 +973,7 @@ func TestPruneUnauthorizedChannelSubscribersPermissionErrorKeepsSubscription(t *
 	hub.channelSubscriptions[channelID] = map[uuid.UUID]bool{client.ID: true}
 	hub.SetChannelPermissionChecker(staticChannelPermissionChecker{err: errors.New("checker unavailable")})
 
-	hub.pruneUnauthorizedChannelSubscribers(uuid.New(), channelID, permViewTextChannels)
+	hub.pruneUnauthorizedChannelSubscribers(uuid.New(), channelID, permViewTextChannels, false)
 	applyAsyncChannelDelivery(t, hub)
 
 	assert.True(t, hub.channelSubscriptions[channelID][client.ID], "permission errors should not prune durable subscription state")
@@ -990,7 +992,7 @@ func TestPruneUnauthorizedChannelSubscribersChecksPermissionOffRunGoroutine(t *t
 
 	done := make(chan struct{})
 	go func() {
-		hub.pruneUnauthorizedChannelSubscribers(uuid.New(), channelID, permViewTextChannels)
+		hub.pruneUnauthorizedChannelSubscribers(uuid.New(), channelID, permViewTextChannels, false)
 		close(done)
 	}()
 
@@ -1006,7 +1008,7 @@ func TestPruneUnauthorizedChannelSubscribersEmptyMapIsNoop(t *testing.T) {
 	hub := newMinimalHub()
 
 	require.NotPanics(t, func() {
-		hub.pruneUnauthorizedChannelSubscribers(uuid.New(), uuid.New(), permViewTextChannels)
+		hub.pruneUnauthorizedChannelSubscribers(uuid.New(), uuid.New(), permViewTextChannels, false)
 	})
 }
 
@@ -1840,8 +1842,8 @@ func TestChannelDeliveryServerBroadcastBoundsSameKeyBacklog(t *testing.T) {
 	serverID := uuid.New()
 	channelID := uuid.New()
 	db := openScriptedRowsDB(t,
-		[]string{"allow_embedded_content", "server_id", "type"},
-		[][]driver.Value{{false, serverID.String(), "voice"}},
+		[]string{"allow_embedded_content", "server_id", "type", "is_nsfw"},
+		[][]driver.Value{{false, serverID.String(), "voice", false}},
 		nil,
 	)
 	hub := NewHub(db, nil)
@@ -2259,7 +2261,7 @@ func TestRespondPersistMessageError(t *testing.T) {
 		hub.clients[client.ID] = client
 		deadline := time.Now().UTC().Add(time.Hour)
 
-		assert.True(t, hub.respondPersistMessageError(IncomingMessage{ClientID: client.ID}, "", &deadline))
+		assert.True(t, hub.respondPersistMessageError(IncomingMessage{ClientID: client.ID}, uuid.New(), "", &deadline))
 		response := readClientMsg(t, client)
 		data := response["data"].(map[string]interface{})
 		assert.Equal(t, "member_timed_out", data["code"])
@@ -2272,15 +2274,57 @@ func TestRespondPersistMessageError(t *testing.T) {
 		client := newTestClient(hub, uuid.New())
 		hub.clients[client.ID] = client
 
-		assert.True(t, hub.respondPersistMessageError(IncomingMessage{ClientID: client.ID}, errMsgFailedSaveMessage, nil))
+		assert.True(t, hub.respondPersistMessageError(IncomingMessage{ClientID: client.ID}, uuid.New(), errMsgFailedSaveMessage, nil))
 		response := readClientMsg(t, client)
 		data := response["data"].(map[string]interface{})
 		assert.Equal(t, errMsgFailedSaveMessage, data[keyMessage])
 	})
 
-	t.Run("empty result continues", func(t *testing.T) {
-		assert.False(t, newMinimalHub().respondPersistMessageError(IncomingMessage{}, "", nil))
+	t.Run("reservation quota gets a structured capacity error", func(t *testing.T) {
+		hub := newMinimalHub()
+		client := newTestClient(hub, uuid.New())
+		hub.clients[client.ID] = client
+
+		assert.True(t, hub.respondPersistMessageError(IncomingMessage{ClientID: client.ID}, uuid.New(), reservationquota.Code, nil))
+		response := readClientMsg(t, client)
+		data := response["data"].(map[string]interface{})
+		assert.Equal(t, reservationquota.Code, data["code"])
+		assert.Equal(t, reservationquota.Message, data[keyMessage])
 	})
+
+	t.Run("empty result continues", func(t *testing.T) {
+		assert.False(t, newMinimalHub().respondPersistMessageError(IncomingMessage{}, uuid.Nil, "", nil))
+	})
+}
+
+func TestCapacityErrorData(t *testing.T) {
+	scopeID := uuid.New()
+
+	for _, test := range []struct {
+		name     string
+		nonce    string
+		scopeKey string
+		valid    bool
+	}{
+		{name: "channel valid nonce", nonce: "channel-nonce", scopeKey: keyChannelID, valid: true},
+		{name: "conversation valid nonce", nonce: "conversation-nonce", scopeKey: keyConversationID, valid: true},
+		{name: "missing nonce", scopeKey: keyChannelID},
+		{name: "oversized nonce", nonce: strings.Repeat("n", 129), scopeKey: keyConversationID},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			data := capacityErrorData(test.nonce, test.scopeKey, scopeID)
+
+			assert.Equal(t, reservationquota.Message, data[keyMessage])
+			if test.valid {
+				assert.Equal(t, test.nonce, data[keyNonce])
+				assert.Equal(t, scopeID.String(), data[test.scopeKey])
+				return
+			}
+			assert.NotContains(t, data, keyNonce)
+			assert.NotContains(t, data, keyChannelID)
+			assert.NotContains(t, data, keyConversationID)
+		})
+	}
 }
 
 // --- sendErrorWithData tests ---
@@ -2671,7 +2715,7 @@ func TestSendUnreadNotifySendsToServerSubscribers(t *testing.T) {
 		sender.ID: true,
 	}
 
-	hub.sendUnreadNotify(serverID, channelID, senderID, 0)
+	hub.sendUnreadNotify(serverID, channelID, senderID, 0, false)
 
 	assert.Len(t, sender.Send, 0, "sender should not receive unread notify")
 	assert.Len(t, receiver.Send, 1, "receiver should get unread notify")
@@ -2704,7 +2748,7 @@ func TestSendUnreadNotifySkipsChannelSubscribers(t *testing.T) {
 		subscribedUser.ID: true,
 	}
 
-	hub.sendUnreadNotify(serverID, channelID, senderID, 0)
+	hub.sendUnreadNotify(serverID, channelID, senderID, 0, false)
 
 	assert.Len(t, subscribedUser.Send, 0, "channel subscriber should not get unread notify")
 	assert.Len(t, sender.Send, 0, "sender should not get unread notify")
@@ -2734,7 +2778,7 @@ func TestSendUnreadNotifySkipsViewerDeniedByChannelPermission(t *testing.T) {
 		{serverID: serverID.String(), userID: allowedUserID.String(), channelID: channelID.String(), permBit: permViewTextChannels}: true,
 	})
 
-	hub.sendUnreadNotify(serverID, channelID, senderID, permViewTextChannels)
+	hub.sendUnreadNotify(serverID, channelID, senderID, permViewTextChannels, false)
 	applyAsyncChannelDelivery(t, hub)
 
 	assert.Len(t, sender.Send, 0, "sender should not receive unread notify")
@@ -2756,7 +2800,7 @@ func TestSendUnreadNotifyChecksPermissionOffRunGoroutine(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		hub.sendUnreadNotify(serverID, channelID, senderID, permViewTextChannels)
+		hub.sendUnreadNotify(serverID, channelID, senderID, permViewTextChannels, false)
 		close(done)
 	}()
 
@@ -2771,7 +2815,7 @@ func TestSendUnreadNotifyChecksPermissionOffRunGoroutine(t *testing.T) {
 func TestSendUnreadNotifyNoServerSubscribers(_ *testing.T) {
 	hub := newMinimalHub()
 	// Should not panic
-	hub.sendUnreadNotify(uuid.New(), uuid.New(), uuid.New(), 0)
+	hub.sendUnreadNotify(uuid.New(), uuid.New(), uuid.New(), 0, false)
 }
 
 // --- handleTyping tests ---

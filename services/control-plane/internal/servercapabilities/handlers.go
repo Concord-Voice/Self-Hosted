@@ -7,6 +7,7 @@ package servercapabilities
 import (
 	"net/http"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/clientversion"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/gin-gonic/gin"
@@ -17,6 +18,8 @@ const (
 	defaultServerVersion  = "dev"
 	policyVersion         = "2026-10-01"
 	maxMembersPerServer   = 500
+
+	settingAttachmentMaxBytes = "attachmentMaxBytes"
 )
 
 // Handler serves GET /api/v1/server/capabilities.
@@ -77,12 +80,26 @@ type ServerInfo struct {
 
 // AuthInfo advertises auth options so the client renders the right login form.
 type AuthInfo struct {
-	EmailVerificationRequired bool     `json:"emailVerificationRequired"`
-	MFAEnabled                bool     `json:"mfaEnabled"`
-	MFAMethods                []string `json:"mfaMethods"`
-	OAuthProviders            []string `json:"oauthProviders"`
-	LDAPEnabled               bool     `json:"ldapEnabled"`
-	SAMLEnabled               bool     `json:"samlEnabled"`
+	EmailVerificationRequired bool          `json:"emailVerificationRequired"`
+	MFAEnabled                bool          `json:"mfaEnabled"`
+	MFAMethods                []string      `json:"mfaMethods"`
+	OAuthProviders            []string      `json:"oauthProviders"`
+	LDAPEnabled               bool          `json:"ldapEnabled"`
+	SAMLEnabled               bool          `json:"samlEnabled"`
+	PhoneMFA                  *PhoneMFAInfo `json:"phoneMfa,omitempty"`
+}
+
+// PhoneMFAInfo exposes only delivery choices and legal disclosure material.
+// Provider identities and credentials remain server-only.
+type PhoneMFAInfo struct {
+	Enabled                 bool     `json:"enabled"`
+	Routes                  []string `json:"routes"`
+	ConsentVersion          string   `json:"consentVersion"`
+	ConsentRetentionDays    int      `json:"consentRetentionDays"`
+	TermsURL                string   `json:"termsUrl"`
+	PrivacyURL              string   `json:"privacyUrl"`
+	RecoverySupported       bool     `json:"recoverySupported"`
+	EnrollmentPolicyVersion int      `json:"enrollmentPolicyVersion"`
 }
 
 // FeaturesInfo advertises the feature surface the client clamps to.
@@ -115,6 +132,19 @@ type FeaturesInfo struct {
 	// ChunkedAttachmentUpload gives: a server without the gates says false
 	// rather than leaving the client to infer it from a missing key.
 	MFAEnforcedDangerousActions bool `json:"mfaEnforcedDangerousActions"`
+	// Whether server tags (#2477) are supported on this build. Always true;
+	// NOT omitempty, matching sibling feature capability booleans.
+	ServerTagsSupported bool `json:"serverTagsSupported"`
+	// LinkPreviewPolicySync means this server supports the independent policy
+	// record and password-rotation guard as one complete contract.
+	LinkPreviewPolicySync bool `json:"linkPreviewPolicySync"`
+	// Whether custom vanity invite links (Mach 2+) are supported on this build.
+	// Always true; NOT omitempty, matching sibling feature capability booleans.
+	VanityInvitesSupported bool `json:"vanityInvitesSupported"`
+	// Whether the Airspace public server directory (/api/v1/directory/servers)
+	// is reachable on this build. Always true; NOT omitempty, so a client reads
+	// its absence as an older server without the directory and hides Airspace.
+	AirspaceSupported bool `json:"airspaceSupported"`
 }
 
 // Response is the payload for GET /api/v1/server/capabilities. The schema is
@@ -125,6 +155,29 @@ type Response struct {
 	Auth          AuthInfo     `json:"auth"`
 	Features      FeaturesInfo `json:"features"`
 	PolicyVersion string       `json:"policyVersion"`
+	// CustomizedSettings lists the user-visible settings this self-hosted
+	// operator changed from their defaults, so clients can apply them and tell
+	// people. Omitted when there are none, and always on a hosted instance.
+	CustomizedSettings []CustomizedSetting `json:"customizedSettings,omitempty"`
+}
+
+// CustomizedSetting is one operator-changed setting. Value and Default share the
+// unit that the setting's name states.
+type CustomizedSetting struct {
+	Setting string `json:"setting"`
+	Value   int64  `json:"value"`
+	Default int64  `json:"default"`
+}
+
+// customizedSettings lists each setting whose effective value differs from what
+// an instance without that setting would use.
+func customizedSettings(cfg *config.Config) []CustomizedSetting {
+	var out []CustomizedSetting
+	planCap := entitlements.For(entitlements.TierPremium).MaxAttachmentBytes // every self-hosted user's tier
+	if limit := cfg.InstanceUploadLimit(); limit > 0 && limit != planCap {
+		out = append(out, CustomizedSetting{Setting: settingAttachmentMaxBytes, Value: limit, Default: planCap})
+	}
+	return out
 }
 
 // GetCapabilities returns the capability descriptor. Public — no auth.
@@ -187,8 +240,25 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			PurgeKeepsPinned:                true,
 			ExpirationPinnedPolicySupported: true,
 			MFAEnforcedDangerousActions:     h.mfaEnforcedDangerousActions,
+			ServerTagsSupported:             true,
+			LinkPreviewPolicySync:           true,
+			VanityInvitesSupported:          true,
+			AirspaceSupported:               true,
 		},
-		PolicyVersion: policyVersion,
+		PolicyVersion:      policyVersion,
+		CustomizedSettings: customizedSettings(h.cfg),
+	}
+	if h.cfg.PhoneMFA.Available() {
+		resp.Auth.PhoneMFA = &PhoneMFAInfo{
+			Enabled:                 true,
+			Routes:                  phoneMFARoutes(h.cfg.PhoneMFA.PublicRoutes()),
+			ConsentVersion:          h.cfg.PhoneMFA.ConsentVersion,
+			ConsentRetentionDays:    h.cfg.PhoneMFA.ConsentRetentionDays,
+			TermsURL:                h.cfg.PhoneMFA.TermsURL,
+			PrivacyURL:              h.cfg.PhoneMFA.PrivacyURL,
+			RecoverySupported:       true,
+			EnrollmentPolicyVersion: 1,
+		}
 	}
 	if h.chunkedAttachmentUpload {
 		// Route reachability is the outer gate. v3 additionally requires the

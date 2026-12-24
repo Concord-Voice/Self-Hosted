@@ -5,7 +5,7 @@
 # Code Scanning under two categories — `semgrep-custom` (in-repo .semgrep/
 # rules, blocking in-job on ERROR) and `semgrep-community` (p/security-audit +
 # p/owasp-top-ten). "Advisory" describes only the community STEP's exit code:
-# its findings DO block merges, via the Alpha Code Scanning Gate, which gates
+# its findings DO block merges, via the Code Scanning Gate, which gates
 # tool `Semgrep OSS` at errors_and_warnings. The ruleset blocks, the job does
 # not — see [internal]rules/electron.md § Supply-chain hardening.
 # Deliberately NOT the semgrep.dev SaaS model (no SEMGREP_APP_TOKEN);
@@ -63,6 +63,13 @@ on:
       selected-merge-sha:
         type: string
         required: false
+    outputs:
+      custom-sarif-id:
+        description: "Code Scanning upload ID of the custom-rules scan"
+        value: ${{ jobs.semgrep.outputs.custom-sarif-id }}
+      community-sarif-id:
+        description: "Code Scanning upload ID of the community-rules scan"
+        value: ${{ jobs.semgrep.outputs.community-sarif-id }}
 
 # Least-privilege default; the semgrep job elevates to the writes it needs.
 permissions:
@@ -74,6 +81,9 @@ jobs:
     if: inputs.run-custom || inputs.run-community || inputs.run-canary
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      custom-sarif-id: ${{ steps.upload-custom.outputs.sarif-id }}
+      community-sarif-id: ${{ steps.upload-community.outputs.sarif-id }}
     permissions:
       contents: read
       # PR summary comment (ported surface — enhanced-pr-review keys on its marker)
@@ -90,7 +100,7 @@ jobs:
       # Protected scan version and registry-cache key. The ordinary fallback
       # derives its scanner version from the trusted event-base lock instead
       # of comparing that lock with this PR-controlled value.
-      SEMGREP_VERSION: '1.186.0'
+      SEMGREP_VERSION: '1.189.0'
       EXTERNAL_VERDICT: ${{ inputs.external-verdict }}
       # Python runs in the PR checkout (pip, the report parsers): keep the
       # working directory off sys.path so a PR-root pip/ or json.py cannot
@@ -162,6 +172,25 @@ jobs:
           # baseline commit may be missing and semgrep falls back to
           # full-scan, voiding the speedup.
           fetch-depth: 0
+
+      # Every file this job writes in the checkout has a fixed name. A PR that
+      # commits one of them (a symlink above all) redirects that write: semgrep's
+      # --sarif-output into the other category's report, or a report file onto
+      # the semgrep launcher on PATH. Refuse such a checkout before any scan.
+      - name: Refuse PR-planted scan output paths
+        id: output-guard
+        run: |
+          set -euo pipefail
+          planted=0
+          for p in semgrep-custom.json semgrep-custom.sarif semgrep-community.json \
+                   semgrep-community.sarif semgrep-errors.txt semgrep-warnings.txt \
+                   semgrep-info.txt semgrep-community-text.txt semgrep-canary.json; do
+            if [ -e "$p" ] || [ -L "$p" ]; then
+              echo "::error::The checkout already contains $p; scan output is never written through a PR-controlled path."
+              planted=1
+            fi
+          done
+          exit "$planted"
 
       - name: Confirm protected scan checkout
         if: inputs.external-verdict
@@ -395,16 +424,120 @@ jobs:
                   f.write('\n')
           PY
 
+      - name: Strip in-source-suppressed results from SARIF
+        if: (inputs.run-custom || inputs.run-community) && (inputs.external-verdict || github.event_name != 'pull_request')
+        # Semgrep marks a `// nosemgrep:` match with a `suppressions` array, which
+        # GitHub Code Scanning ignores, so a suppressed match opens an alert. Under
+        # --baseline-commit that happens whenever a PR edits the text of an already
+        # annotated match, and the protected verifier then blocks on the open alert
+        # (PR 399, alert 517). Same fix as eslint-sarif.yml: drop results carrying
+        # a suppression before upload; unsuppressed results are untouched. Falls
+        # back to the unfiltered upload with a warning. A suppression the PR
+        # itself adds is NOT dropped: a suppressed result is dropped only when an
+        # annotation sits on its lines, the diff against the base added none there,
+        # and the file is a regular file at HEAD; anything else (a new, moved or
+        # edited annotation, a symlink, no base) is kept, so a PR cannot silence
+        # its own finding. Inline on purpose: the protected run
+        # checks out the PR merge SHA, so a script file in the checkout would be
+        # PR-controlled; this workflow comes from main. Every dropped or kept
+        # result is listed in the log. The self-test runs the block between the
+        # BEGIN/END markers.
+        run: |
+          # BEGIN strip-suppressed-sarif
+          # Reads `git diff -U0 BASE HEAD -- file` of a file that CHANGED; exits 1 when
+          # a line in the window [s,e] (HEAD numbering) carries an annotation that is
+          # not the same text on the removed line at the SAME position in its hunk (the
+          # k-th removed line pairs with the k-th added line), or when the diff has no
+          # hunk at all. Case-insensitive, and the whole text after `nosem` is
+          # compared, so `NOSEMGREP`, `nosem=rule` and an edited rule id all count as
+          # added; an annotation that moves, even within one hunk, counts as added; an
+          # annotation that rides along unchanged on an edited line does not.
+          # shellcheck disable=SC2016  # $0 and $3 are awk fields, not shell variables
+          added_annotation='
+            /^@@/ { inh = 1; hunks++; nr = 0; na = 0; delete rt; split($3, p, ","); ln = substr(p[1], 2) + 0; next }
+            !inh { next }
+            /^-/ { nr++; l = tolower(substr($0, 2)); i = index(l, "nosem"); rt[nr] = i ? substr(l, i) : ""; next }
+            /^\+/ { na++; l = tolower(substr($0, 2)); i = index(l, "nosem")
+                    if (i && ln >= s && ln <= e && substr(l, i) != rt[na]) bad = 1
+                    ln++; next }
+            END { exit (bad || !hunks) }'
+          base_ok=false
+          if [[ "${BASELINE_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${BASELINE_COMMIT}^{commit}" 2>/dev/null; then base_ok=true; fi
+          for f in semgrep-custom.sarif semgrep-community.sarif; do
+            [ -f "$f" ] || continue
+            before=$(jq '[.runs[]?.results[]?] | length' "$f" 2>/dev/null) || before='?'
+            # [uri, startLine, endLine] of every suppressed result the PR must still
+            # answer for. A result is DROPPED only if all of these hold, so every
+            # other case fails closed: a base exists; the path is a regular file at
+            # HEAD (not a symlink); an annotation really sits on the match or the
+            # line above it; and the diff added no annotation on those lines.
+            gained='[]'
+            if jq -e . "$f" >/dev/null 2>&1; then
+              while IFS= read -r t; do
+                uri=$(printf '%s' "$t" | jq -r '.[0]')
+                s=$(printf '%s' "$t" | jq -r '.[1]')
+                e=$(printf '%s' "$t" | jq -r '.[2]')
+                lo=$((s - 1))
+                [ "$lo" -ge 1 ] || lo=1
+                entry=$(git ls-tree HEAD -- "$uri" 2>/dev/null | head -n1)
+                if [ "$base_ok" = true ] && [ -n "$uri" ] && [ "$s" -gt 0 ] && [ "$e" -ge "$s" ] \
+                   && [[ "$entry" =~ ^100(644|755)\ blob\  ]] && [ "${entry#*$'\t'}" = "$uri" ] \
+                   && git show "HEAD:$uri" | awk -v s="$lo" -v e="$e" 'NR >= s && NR <= e && index(tolower($0), "nosem") { f = 1 } END { exit !f }' \
+                   && { git diff --quiet --no-ext-diff --no-renames "$BASELINE_COMMIT" HEAD -- "$uri" \
+                        || GIT_ATTR_NOSYSTEM=1 git -c core.attributesFile=/dev/null diff -U0 --text --no-textconv --no-ext-diff --no-renames --no-color "$BASELINE_COMMIT" HEAD -- "$uri" \
+                           | awk -v s="$lo" -v e="$e" "$added_annotation"; }; then
+                  continue
+                fi
+                gained=$(printf '%s' "$gained" | jq -c --argjson t "$t" '. + [$t]')
+              done < <(jq -c '[.runs[]?.results[]? | select((.suppressions | length // 0) > 0)
+                | [(.locations[0].physicalLocation.artifactLocation.uri // ""),
+                   (.locations[0].physicalLocation.region.startLine // 0),
+                   (.locations[0].physicalLocation.region.endLine // .locations[0].physicalLocation.region.startLine // 0)]] | unique[]' "$f")
+            fi
+            # Match on PRESENCE of a suppression, not suppressions[].state: raw
+            # scanner output sets no state. `. // []` tolerates a run without results.
+            # Allocate the output outside the PR checkout. A predictable `$f.filtered`
+            # there could be a PR-controlled symlink to the other scanner's report.
+            filtered=$(mktemp "$RUNNER_TEMP/semgrep-sarif.XXXXXX")
+            if jq --argjson g "$gained" '(.runs[]?.results) |= ((. // []) | map(select(((.suppressions | length // 0) == 0) or ([(.locations[0].physicalLocation.artifactLocation.uri // ""), (.locations[0].physicalLocation.region.startLine // 0), (.locations[0].physicalLocation.region.endLine // .locations[0].physicalLocation.region.startLine // 0)] as $k | $g | any(. == $k)))))' \
+                 "$f" > "$filtered"; then
+              # @json escapes control characters: the file URI is a PR-controlled
+              # filename, and a raw newline plus `::` would forge a workflow command.
+              jq -r --argjson g "$gained" '.runs[]?.results[]? | select((.suppressions | length // 0) > 0)
+                | [(.locations[0].physicalLocation.artifactLocation.uri // ""), (.locations[0].physicalLocation.region.startLine // 0), (.locations[0].physicalLocation.region.endLine // .locations[0].physicalLocation.region.startLine // 0)] as $k
+                | ([.ruleId, (if $k[0] == "" then "?" else $k[0] end), $k[1]] | @json) as $w
+                | if ($g | any(. == $k)) then "::warning::nosemgrep added by this PR or not verifiable against the base, result kept: " + $w
+                  else "  dropped suppressed: " + $w end' "$f" || true
+              after=$(jq '[.runs[]?.results[]?] | length' "$filtered")
+              mv -- "$filtered" "$f"
+              echo "SARIF results in $f: ${before} -> ${after} (dropped in-source-suppressed)"
+            else
+              echo "::warning::SARIF suppression filter failed for $f; uploading unfiltered SARIF"
+              rm -f -- "$filtered"
+            fi
+          done
+          # END strip-suppressed-sarif
+
+      - name: Restore the merge SHA for SARIF uploads
+        if: inputs.external-verdict && (inputs.run-custom || inputs.run-community)
+        env:
+          MERGE_SHA: ${{ inputs.selected-merge-sha }}
+        run: |
+          set -euo pipefail
+          # upload-sarif reads git HEAD before its sha input. Keep the scanned files and reports in place.
+          test "$(git rev-parse HEAD^)" = "$MERGE_SHA"
+          git reset --soft "$MERGE_SHA"
+
       - name: Upload custom-rules SARIF to Code Scanning
         if: inputs.run-custom && (inputs.external-verdict || github.event_name != 'pull_request')
         # Ordinary PR runs scan but do not upload: the protected run owns these
         # categories on the PR merge ref, and the verifier requires its upload to
         # be the latest one there. A later ordinary upload would fail the verdict.
-        # first-party, SHA-pinned for Alpha Code Scanning Gate (#1431).
+        # first-party, SHA-pinned for the Code Scanning Gate (#1431).
         # Keep the trailing version comment bare: dependabot only rewrites that
         # exact shape, so an annotated one silently rots on every bump (#2309).
         id: upload-custom
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: semgrep-custom.sarif
           category: semgrep-custom
@@ -413,11 +546,11 @@ jobs:
 
       - name: Upload community SARIF to Code Scanning
         if: inputs.run-community && (inputs.external-verdict || github.event_name != 'pull_request')
-        # first-party, SHA-pinned for Alpha Code Scanning Gate (#1431).
+        # first-party, SHA-pinned for the Code Scanning Gate (#1431).
         # Keep the trailing version comment bare: dependabot only rewrites that
         # exact shape, so an annotated one silently rots on every bump (#2309).
         id: upload-community
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: semgrep-community.sarif
           category: semgrep-community
@@ -465,7 +598,7 @@ jobs:
         # gate with no repo-side signal. This step fails closed instead.
         #
         # Runs AFTER both SARIF uploads on purpose: a canary failure must not
-        # suppress the scan results, which would leave the Alpha Code Scanning
+        # suppress the scan results, which would leave the Code Scanning
         # Gate PENDING and block merges far less legibly than a named red step.
         #
         # The fixture is passed as an EXPLICIT path because .semgrepignore
@@ -561,7 +694,7 @@ jobs:
           # Inverse assertion: the fixture must stay OUT of the enforcing repo-wide
           # scan. `.semgrepignore` carrying `.semgrep/tests/` is what keeps the
           # deliberately-mutable refs above from entering semgrep-community.sarif and
-          # blocking every PR through the Alpha gate — the #2399 failure mode. That
+          # blocking every PR through the gate — the #2399 failure mode. That
           # exclusion is load-bearing in both directions and nothing else locks it.
           try:
               community = json.load(open('semgrep-community.json'))
@@ -611,7 +744,7 @@ jobs:
           severities = {r.get('extra', {}).get('severity', '').upper() for r in hits}
           if hits and not (severities & BLOCKING_SEVERITIES):
               failures.append(
-                  f'severity downgraded to {sorted(severities)}, below the Alpha '
+                  f'severity downgraded to {sorted(severities)}, below the '
                   'Code Scanning Gate errors_and_warnings threshold — findings '
                   'would no longer block a merge.'
               )
@@ -627,13 +760,16 @@ jobs:
         # even when the scan step exited non-zero. Without it, a failing
         # scan would silently skip the PR-summary step and reviewers
         # would have to dig into the raw Actions log for findings.
-        if: always() && (!inputs.external-verdict || steps.revision.outcome == 'success')
+        # A refused checkout still publishes, so an earlier head's verdict does
+        # not stand, but reads no report file: those names are PR-planted paths.
+        if: always() && steps.output-guard.outcome != 'skipped' && (!inputs.external-verdict || steps.revision.outcome == 'success')
         # Fork and dependency-bot tokens can be read-only. The protected verdict
         # checks scanner results and SARIF evidence; a comment permission error
         # must not turn a clean protected scan into a failed required result.
         continue-on-error: ${{ inputs.external-verdict == true }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          OUTPUT_GUARD: ${{ steps.output-guard.outcome }}
           RUN_CUSTOM: ${{ inputs.run-custom }}
           RUN_COMMUNITY: ${{ inputs.run-community }}
           CUSTOM_ERRORS: ${{ steps.custom.outputs.error_count }}
@@ -644,6 +780,29 @@ jobs:
           script: |
             const fs = require('fs');
             const marker = '<!-- semgrep-results -->';
+            async function upsert(body) {
+              const comments = await github.paginate(
+                github.rest.issues.listComments,
+                { owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, per_page: 100 }
+              );
+              const existing = comments.find(c => typeof c.body === 'string' && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  comment_id: existing.id, body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: context.issue.number, body,
+                });
+              }
+            }
+            if (process.env.OUTPUT_GUARD !== 'success') {
+              await upsert([marker,
+                '### 🚨 Semgrep SAST — CHECKOUT REFUSED — the PR commits a scan output path; see workflow logs'].join('\n'));
+              return;
+            }
             const errors = parseInt(process.env.CUSTOM_ERRORS || '0', 10);
             const warnings = parseInt(process.env.CUSTOM_WARNINGS || '0', 10);
             const info = parseInt(process.env.CUSTOM_INFO || '0', 10);
@@ -719,25 +878,7 @@ jobs:
               body.push('', '</details>');
             }
 
-            body = body.join('\n');
-
-            const comments = await github.paginate(
-              github.rest.issues.listComments,
-              { owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, per_page: 100 }
-            );
-            const existing = comments.find(c => typeof c.body === 'string' && c.body.includes(marker));
-
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner, repo: context.repo.repo,
-                comment_id: existing.id, body,
-              });
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo,
-                issue_number: context.issue.number, body,
-              });
-            }
+            await upsert(body.join('\n'));
 
       - name: Fail if blocking findings
         if: inputs.run-custom && steps.custom.outputs.error_count != '0' && !inputs.external-verdict

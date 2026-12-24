@@ -1,0 +1,14 @@
+{
+  "verified": true,
+  "purpose": "recovery_challenge",
+  "mfa_required": true,
+  "methods": [
+    "sms"
+  ],
+  "phone_mfa": {
+    "masked_destination": "+*******0123",
+    "routes": [
+      "text"
+    ]
+  }
+}

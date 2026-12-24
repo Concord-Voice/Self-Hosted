@@ -17,7 +17,7 @@ import time
 from typing import NoReturn
 
 
-IMAGE = "coturn/coturn:4.19.0-alpine@sha256:136cbd65085981300ce8dda9f917f377d84f4512497041aecd5d0a42ac5fd04e"
+IMAGE = "coturn/coturn:4.19.2-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01"
 CERT_ROOT = "/opt/concord/certs/coturn"
 CERT_TARGET = "/etc/coturn/certs"
 CERT_PATH = CERT_TARGET + "/cert.pem"
@@ -30,10 +30,37 @@ CERT_FILE_LIMIT = 4 * 1024 * 1024
 HANDSHAKE_REFUSAL = "self-host TLS handshake refused"
 LEAF_MISMATCH_REFUSAL = "self-host TLS leaf mismatch refused"
 DEADLINE_REFUSAL = "self-host TLS deadline exceeded"
-CONFIG_SOURCE_SUFFIX = "infrastructure/docker/coturn/turnserver.conf"
+TLS_VERSION_REQUIRED = "TLSv1.3"
+PQC_HYBRID = "hybrid"
+PQC_CLASSICAL = "classical"
+PQC_UNKNOWN = "unknown"
+PQC_UNAVAILABLE = "unavailable"
+# Closed casefolded mapping of OpenSSL/IANA TLS 1.3 group names to sanitized
+# (canonical_key_exchange, pqc_status) pairs. Raw group strings are never echoed.
+TLS_GROUP_CATALOG: dict[str, tuple[str, str]] = {
+    "x25519mlkem768": ("X25519MLKEM768", PQC_HYBRID),
+    "secp256r1mlkem768": ("SecP256r1MLKEM768", PQC_HYBRID),
+    "secp384r1mlkem1024": ("SecP384r1MLKEM1024", PQC_HYBRID),
+    "x25519": ("X25519", PQC_CLASSICAL),
+    "x448": ("X448", PQC_CLASSICAL),
+    "secp256r1": ("secp256r1", PQC_CLASSICAL),
+    "prime256v1": ("secp256r1", PQC_CLASSICAL),
+    "p-256": ("secp256r1", PQC_CLASSICAL),
+    "secp384r1": ("secp384r1", PQC_CLASSICAL),
+    "p-384": ("secp384r1", PQC_CLASSICAL),
+    "secp521r1": ("secp521r1", PQC_CLASSICAL),
+    "p-521": ("secp521r1", PQC_CLASSICAL),
+}
 CONFIG_TARGET = "/etc/coturn/turnserver.conf"
+WRAPPER_TARGET = "/usr/local/bin/coturn-entrypoint.sh"
+ENTRYPOINT = ["/bin/sh", WRAPPER_TARGET]
+REPOSITORY_MOUNTS = {
+    CONFIG_TARGET: "infrastructure/docker/coturn/turnserver.conf",
+    WRAPPER_TARGET: "infrastructure/docker/coturn/coturn-entrypoint.sh",
+}
 INSPECT_TEMPLATE = (
     '{"Config":{"Image":{{json .Config.Image}},"User":{{json .Config.User}},'
+    '"Entrypoint":{{json .Config.Entrypoint}},'
     '"Labels":{"com.docker.compose.project":{{json (index .Config.Labels "com.docker.compose.project")}},'
     '"com.docker.compose.service":{{json (index .Config.Labels "com.docker.compose.service")}}},'
     '"Cmd":{{json .Config.Cmd}}},"State":{"Status":{{json .State.Status}},'
@@ -89,7 +116,7 @@ def validate_model(model):
         service = _required(services, "coturn", "self-host TLS model refused")
         _need(_required(service, "image", "self-host TLS model refused") == IMAGE,
               "self-host TLS model refused")
-        _need(service.get("user") in (None, "") and service.get("entrypoint") in (None, []),
+        _need(service.get("user") in (None, "") and service.get("entrypoint") == ENTRYPOINT,
               "self-host TLS model refused")
         command = _required(service, "command", "self-host TLS model refused")
         _need(isinstance(command, list) and all(isinstance(arg, str) for arg in command),
@@ -109,13 +136,14 @@ def validate_model(model):
         _need(mount.get("target") == CERT_TARGET and mount.get("type") == "bind"
               and mount.get("source") == CERT_ROOT
               and mount.get("read_only") is True, "self-host TLS model refused")
-        config_mounts = _mounts_beneath(volumes, "target", CONFIG_TARGET)
-        _need(len(config_mounts) == 1, "self-host TLS model refused")
-        config_mount = config_mounts[0]
-        _need(config_mount.get("target") == CONFIG_TARGET and config_mount.get("type") == "bind"
-              and config_mount.get("read_only") is True
-              and isinstance(config_mount.get("source"), str)
-              and posixpath.isabs(config_mount["source"]), "self-host TLS model refused")
+        for target in REPOSITORY_MOUNTS:
+            repository_mounts = _mounts_beneath(volumes, "target", target)
+            _need(len(repository_mounts) == 1, "self-host TLS model refused")
+            repository_mount = repository_mounts[0]
+            _need(repository_mount.get("target") == target and repository_mount.get("type") == "bind"
+                  and repository_mount.get("read_only") is True
+                  and isinstance(repository_mount.get("source"), str)
+                  and posixpath.isabs(repository_mount["source"]), "self-host TLS model refused")
         ports = _required(service, "ports", "self-host TLS model refused")
         _need(isinstance(ports, list), "self-host TLS model refused")
         tls_ports = [port for port in ports if isinstance(port, dict)
@@ -197,6 +225,7 @@ def validate_container(container, project):
               "self-host TLS consumer refused")
         _need(_required(config, "User", "self-host TLS consumer refused") in
               ("nobody:nogroup", "65534:65533"), "self-host TLS consumer refused")
+        _need(config.get("Entrypoint") == ENTRYPOINT, "self-host TLS consumer refused")
         command = _required(config, "Cmd", "self-host TLS consumer refused")
         _need(isinstance(command, list) and all(isinstance(arg, str) for arg in command)
               and command and command[0] == "turnserver"
@@ -218,13 +247,14 @@ def validate_container(container, project):
         _need(mount.get("Destination") == CERT_TARGET and mount.get("Type") == "bind"
               and mount.get("Source") == CERT_ROOT
               and mount.get("RW") is False, "self-host TLS consumer refused")
-        config_mounts = _mounts_beneath(mounts, "Destination", CONFIG_TARGET)
-        _need(len(config_mounts) == 1, "self-host TLS consumer refused")
-        config_mount = config_mounts[0]
-        _need(config_mount.get("Destination") == CONFIG_TARGET
-              and config_mount.get("Type") == "bind" and config_mount.get("RW") is False
-              and isinstance(config_mount.get("Source"), str)
-              and posixpath.isabs(config_mount["Source"]), "self-host TLS consumer refused")
+        for target in REPOSITORY_MOUNTS:
+            repository_mounts = _mounts_beneath(mounts, "Destination", target)
+            _need(len(repository_mounts) == 1, "self-host TLS consumer refused")
+            repository_mount = repository_mounts[0]
+            _need(repository_mount.get("Destination") == target
+                  and repository_mount.get("Type") == "bind" and repository_mount.get("RW") is False
+                  and isinstance(repository_mount.get("Source"), str)
+                  and posixpath.isabs(repository_mount["Source"]), "self-host TLS consumer refused")
         network = _required(container, "NetworkSettings", "self-host TLS consumer refused")
         published = _required(network, "Ports", "self-host TLS consumer refused")
         _need(isinstance(published, dict), "self-host TLS consumer refused")
@@ -275,13 +305,35 @@ def _read_public_leaf(path: str) -> tuple[bytes, str]:
         return None  # not reached: _refuse always raises
 
 
+def _classify_key_exchange(raw_group: object) -> tuple[str, str]:
+    """Map an OpenSSL/IANA group name through the closed allowlist."""
+    if not isinstance(raw_group, str) or not raw_group:
+        return (PQC_UNAVAILABLE, PQC_UNAVAILABLE)
+    return TLS_GROUP_CATALOG.get(raw_group.casefold(), (PQC_UNKNOWN, PQC_UNKNOWN))
+
+
+def _observe_key_exchange(tls_socket: ssl.SSLSocket) -> tuple[str, str]:
+    """Inspect negotiated TLS 1.3 key-exchange group when Python/OpenSSL exposes it."""
+    group_fn = getattr(tls_socket, "group", None)
+    if not callable(group_fn):
+        return (PQC_UNAVAILABLE, PQC_UNAVAILABLE)
+    try:
+        raw_group = group_fn()
+    except (AttributeError, NotImplementedError, OSError, ssl.SSLError, RuntimeError, TypeError, ValueError):
+        return (PQC_UNAVAILABLE, PQC_UNAVAILABLE)
+    return _classify_key_exchange(raw_group)
+
+
 def _tls_context(first_leaf_pem: str) -> ssl.SSLContext:
     try:
         _need(hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN")
-              and hasattr(ssl.SSLContext, "hostname_checks_common_name"),
+              and hasattr(ssl.SSLContext, "hostname_checks_common_name")
+              and bool(getattr(ssl, "HAS_TLSv1_3", False))
+              and hasattr(ssl, "TLSVersion")
+              and hasattr(ssl.TLSVersion, "TLSv1_3"),
               "self-host TLS prerequisite unavailable")
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_mode = ssl.CERT_REQUIRED
         context.check_hostname = True
         context.hostname_checks_common_name = False
@@ -302,7 +354,7 @@ def _remaining(deadline: float, reason: str = "self-host TLS deadline exceeded")
     return remaining
 
 
-def _observe_tls_until(cert_path: str, domain: str, port: int, deadline: float) -> None:
+def _observe_tls_until(cert_path: str, domain: str, port: int, deadline: float) -> dict[str, str]:
     _need(_valid_domain(domain) and isinstance(port, int) and 1 <= port <= 65535,
           "self-host TLS handshake refused")
     _remaining(deadline)
@@ -337,13 +389,20 @@ def _observe_tls_until(cert_path: str, domain: str, port: int, deadline: float) 
             peer_der = tls_socket.getpeercert(binary_form=True)
             _need(isinstance(peer_der, bytes) and len(peer_der) > 0,
                   "self-host TLS handshake refused")
+            _need(tls_socket.version() == TLS_VERSION_REQUIRED,
+                  HANDSHAKE_REFUSAL)
+            key_exchange, pqc_status = _observe_key_exchange(tls_socket)
             current_der, _current_pem = _read_public_leaf(cert_path)
             if peer_der != expected_der or current_der != expected_der:
                 failure_class = LEAF_MISMATCH_REFUSAL
             _remaining(deadline)
             if time.monotonic() < attempt_deadline \
                     and peer_der == expected_der and current_der == expected_der:
-                return None
+                return {
+                    "tls_version": TLS_VERSION_REQUIRED,
+                    "key_exchange": key_exchange,
+                    "pqc_status": pqc_status,
+                }
             retry = True
         except socket.timeout:
             if time.monotonic() >= deadline:
@@ -506,11 +565,10 @@ def _compose_model(root: str, project: str, compose_args: list[str], deadline: f
               "self-host TLS model refused")
         validate_model(model)
         service = model["services"]["coturn"]
-        config_mounts = [mount for mount in service["volumes"]
-                         if isinstance(mount, dict) and mount.get("target") == CONFIG_TARGET]
-        expected_source = os.path.join(root, CONFIG_SOURCE_SUFFIX)
-        _need(len(config_mounts) == 1 and config_mounts[0].get("source") == expected_source,
-              "self-host TLS model refused")
+        for target, suffix in REPOSITORY_MOUNTS.items():
+            repository_mount = _mounts_beneath(service["volumes"], "target", target)[0]
+            _need(repository_mount.get("source") == os.path.join(root, suffix),
+                  "self-host TLS model refused")
         return model
     except TLSRefusalError:
         raise
@@ -537,11 +595,10 @@ def _selected_container(root: str, project: str, compose_args: list[str], deadli
         _refuse("self-host TLS consumer unavailable")
     validate_container(container, project)
     mounts = container["Mounts"]
-    config_mounts = [mount for mount in mounts
-                     if isinstance(mount, dict) and mount.get("Destination") == CONFIG_TARGET]
-    expected_source = os.path.join(root, CONFIG_SOURCE_SUFFIX)
-    _need(len(config_mounts) == 1 and config_mounts[0].get("Source") == expected_source,
-          "self-host TLS consumer refused")
+    for target, suffix in REPOSITORY_MOUNTS.items():
+        repository_mount = _mounts_beneath(mounts, "Destination", target)[0]
+        _need(repository_mount.get("Source") == os.path.join(root, suffix),
+              "self-host TLS consumer refused")
     return container
 
 
@@ -578,9 +635,14 @@ def _main(argv: list[str]) -> int:
             print("self-host TLS admission ready")
             return 0
         _selected_container(root, project, compose_args, deadline, env)
-        _observe_tls_until(str(Path(cert_root) / "cert.pem"), domain, TLS_PORT, deadline)
+        observation = _observe_tls_until(str(Path(cert_root) / "cert.pem"), domain, TLS_PORT, deadline)
         _remaining(deadline)
-        print("self-host coturn TLS ready")
+        print(
+            f"self-host coturn TLS ready "
+            f"(tls={observation['tls_version']} "
+            f"key_exchange={observation['key_exchange']} "
+            f"pqc={observation['pqc_status']})"
+        )
         return 0
     except TLSRefusalError as error:
         print(str(error), file=sys.stderr)

@@ -53,6 +53,7 @@ func TestRekey_ConvergesAllRowsToActive(t *testing.T) {
 	res, err := mfa.Rekey(context.Background(), ts.DB, ring, 1 /* batchSize=1 exercises pagination */, false)
 	require.NoError(t, err)
 	assert.Equal(t, 2, res.Rekeyed)
+	assert.Zero(t, res.Pending)
 	assert.Empty(t, res.Failed)
 
 	for _, uid := range []string{u1, u2} {
@@ -207,6 +208,80 @@ func TestRekey_CASGuardSkipsConcurrentlyRewrittenRow(t *testing.T) {
 	assert.Equal(t, newCT, enc, "concurrent rewrite must win")
 }
 
+// A CAS loss that leaves the row under the retired key (a confirmation keeps
+// key_version) must not read as convergence: the run reports it as Skipped and
+// the final count reports it as Pending, with no Failed row. A test trigger that
+// cancels the UPDATE for this one user gives the CAS loss deterministically.
+func TestRekey_SkippedRowStillUnderRetiredKeyIsPending(t *testing.T) {
+	ts := setupTS(t)
+	ring := rotatedRing(t)
+	uid := seedSealedRow(t, ts, v1OnlyRing(t), "rekeyskippending", "JBSWY3DPEHPK3PXP")
+
+	dropAll := func() {
+		for _, stmt := range []string{
+			`DROP TRIGGER IF EXISTS zz_rekey_cancel_update ON user_mfa_totp`,
+			`DROP FUNCTION IF EXISTS rekey_cancel_update()`,
+			`DROP TABLE IF EXISTS rekey_cancel_target`,
+		} {
+			_, dropErr := testdb.AdminDB(t).Exec(stmt)
+			assert.NoError(t, dropErr)
+		}
+	}
+	dropAll()
+	t.Cleanup(dropAll)
+	_, err := testdb.AdminDB(t).Exec(`CREATE TABLE rekey_cancel_target (user_id uuid PRIMARY KEY)`)
+	require.NoError(t, err)
+	_, err = testdb.AdminDB(t).Exec(`INSERT INTO rekey_cancel_target (user_id) VALUES ($1)`, uid)
+	require.NoError(t, err)
+	_, err = testdb.AdminDB(t).Exec(`CREATE FUNCTION rekey_cancel_update() RETURNS trigger
+		LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN
+			IF EXISTS (SELECT 1 FROM rekey_cancel_target WHERE user_id = OLD.user_id) THEN RETURN NULL; END IF;
+			RETURN NEW;
+		END $$`)
+	require.NoError(t, err)
+	_, err = testdb.AdminDB(t).Exec(`CREATE TRIGGER zz_rekey_cancel_update BEFORE UPDATE ON user_mfa_totp
+		FOR EACH ROW EXECUTE FUNCTION rekey_cancel_update()`)
+	require.NoError(t, err)
+
+	res, err := mfa.Rekey(context.Background(), ts.DB, ring, 100, false)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, res.Skipped, 1, "the cancelled write must count as a CAS loss")
+	assert.GreaterOrEqual(t, res.Pending, 1, "the skipped row still needs the retired key")
+	for _, f := range res.Failed {
+		assert.NotEqual(t, uid, f.UserID, "a CAS loss is not a failed row")
+	}
+
+	var ver int
+	require.NoError(t, ts.DB.QueryRow(`SELECT key_version FROM user_mfa_totp WHERE user_id = $1`, uid).Scan(&ver))
+	assert.Equal(t, 1, ver)
+}
+
+// The first page has no cursor predicate, so a row keyed by the nil uuid is
+// rekeyed like any other.
+func TestRekey_NilUUIDRowConverges(t *testing.T) {
+	ts := setupTS(t)
+	ring := rotatedRing(t)
+	const nilID = "00000000-0000-0000-0000-000000000000"
+	_, err := ts.DB.Exec(`INSERT INTO users (id, email, username, password_hash) VALUES ($1, 'rekey-nil@example.test', 'rekeynil', 'x')`, nilID)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, delErr := ts.DB.Exec(`DELETE FROM users WHERE id = $1`, nilID)
+		assert.NoError(t, delErr)
+	})
+	ct, nonce, ver, err := v1OnlyRing(t).Seal([]byte("JBSWY3DPEHPK3PXP"))
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`INSERT INTO user_mfa_totp (user_id, totp_secret_enc, totp_secret_nonce, key_version, enabled, confirmed)
+		VALUES ($1, $2, $3, $4, TRUE, TRUE)`, nilID, ct, nonce, ver)
+	require.NoError(t, err)
+
+	_, err = mfa.Rekey(context.Background(), ts.DB, ring, 100, false)
+	require.NoError(t, err)
+
+	var got int
+	require.NoError(t, ts.DB.QueryRow(`SELECT key_version FROM user_mfa_totp WHERE user_id = $1`, nilID).Scan(&got))
+	assert.Equal(t, 2, got, "the nil-uuid row must not be skipped by the first page")
+}
+
 // --- #3680 PR1: Rekey under migration 000189's material trigger ---
 
 // rekeyLegacyProvenance marks the seeded row as a legacy credential with known
@@ -319,11 +394,13 @@ func TestRekey_CommitFailureAbortsRun(t *testing.T) {
 	// Seed first: the trigger would otherwise fire on the fixture's own writes.
 	uid := seedSealedRow(t, ts, v1OnlyRing(t), "rekeycommit", "JBSWY3DPEHPK3PXP")
 
-	dropRekeyTestTrigger(t, ts.DB, "rekey_fail_commit_update", "rekey_fail_commit_update()")
-	t.Cleanup(func() { dropRekeyTestTrigger(t, ts.DB, "rekey_fail_commit_update", "rekey_fail_commit_update()") })
-	_, err := ts.DB.Exec(rekeyFailCommitFunc)
+	dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_commit_update", "rekey_fail_commit_update()")
+	t.Cleanup(func() {
+		dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_commit_update", "rekey_fail_commit_update()")
+	})
+	_, err := testdb.AdminDB(t).Exec(rekeyFailCommitFunc)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(rekeyFailCommitTrigger)
+	_, err = testdb.AdminDB(t).Exec(rekeyFailCommitTrigger)
 	require.NoError(t, err)
 
 	_, err = mfa.Rekey(context.Background(), ts.DB, ring, 100, false)
@@ -363,11 +440,13 @@ func TestRekey_UpdateFailureAbortsRun(t *testing.T) {
 	).Scan(&beforeEnc, &beforeVersion))
 	require.Equal(t, 1, beforeVersion)
 
-	dropRekeyTestTrigger(t, ts.DB, "rekey_fail_update_stmt", "rekey_fail_update_stmt()")
-	t.Cleanup(func() { dropRekeyTestTrigger(t, ts.DB, "rekey_fail_update_stmt", "rekey_fail_update_stmt()") })
-	_, err := ts.DB.Exec(rekeyFailUpdateFunc)
+	dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_update_stmt", "rekey_fail_update_stmt()")
+	t.Cleanup(func() {
+		dropRekeyTestTrigger(t, testdb.AdminDB(t), "rekey_fail_update_stmt", "rekey_fail_update_stmt()")
+	})
+	_, err := testdb.AdminDB(t).Exec(rekeyFailUpdateFunc)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(rekeyFailUpdateTrigger)
+	_, err = testdb.AdminDB(t).Exec(rekeyFailUpdateTrigger)
 	require.NoError(t, err)
 
 	_, err = mfa.Rekey(context.Background(), ts.DB, ring, 100, false)
@@ -415,13 +494,13 @@ func TestRekey_ExemptionNotAppliedAbortsWithPartialResult(t *testing.T) {
 	var abortVersionBefore int64
 	require.NoError(t, ts.DB.QueryRow(`SELECT material_version FROM user_mfa_totp WHERE user_id = $1`, abortID).Scan(&abortVersionBefore))
 
-	dropRekeyTestTrigger(t, ts.DB, "zz_rekey_force_version_change", "rekey_force_version_change()")
+	dropRekeyTestTrigger(t, testdb.AdminDB(t), "zz_rekey_force_version_change", "rekey_force_version_change()")
 	t.Cleanup(func() {
-		dropRekeyTestTrigger(t, ts.DB, "zz_rekey_force_version_change", "rekey_force_version_change()")
+		dropRekeyTestTrigger(t, testdb.AdminDB(t), "zz_rekey_force_version_change", "rekey_force_version_change()")
 	})
-	_, err = ts.DB.Exec(rekeyForceVersionFunc)
+	_, err = testdb.AdminDB(t).Exec(rekeyForceVersionFunc)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(rekeyForceVersionTrigger)
+	_, err = testdb.AdminDB(t).Exec(rekeyForceVersionTrigger)
 	require.NoError(t, err)
 
 	res, err := mfa.Rekey(context.Background(), ts.DB, ring, 100, false)

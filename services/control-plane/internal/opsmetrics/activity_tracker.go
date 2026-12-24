@@ -197,8 +197,7 @@ func (tracker *ActivityTracker) advanceLocked(
 func (tracker *ActivityTracker) recordQualifiedActivityLocked(
 	userID uuid.UUID,
 	state *userActivityState,
-	segmentEnd time.Time,
-	dayEnd time.Time,
+	segmentEnd, dayEnd time.Time,
 	segmentDuration time.Duration,
 	suppressRequeue bool,
 ) {

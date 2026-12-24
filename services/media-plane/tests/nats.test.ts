@@ -204,6 +204,7 @@ describe('NatsService', () => {
         userId: 'u-1',
         socketId: 'sock-1',
         e2eeEpoch: 3,
+        disconnectKind: 'explicit',
       });
 
       expect(mockEncode.mock.calls.at(-1)?.[0]).toMatchObject({
@@ -245,7 +246,7 @@ describe('NatsService', () => {
       });
     });
 
-    it('maps user-left to voice.left', () => {
+    it('maps user-left to voice.left with disconnectKind', () => {
       const handler = service.createRoomEventHandler();
 
       handler({
@@ -255,11 +256,15 @@ describe('NatsService', () => {
         socketId: 'sock-1',
         e2eeEpoch: 3,
         callId: 'call-1',
+        disconnectKind: 'unclean',
       });
 
       const subject = mockNc.publish.mock.calls.at(-1)?.[0];
       expect(subject).toBe('voice.left');
-      expect(mockEncode.mock.calls.at(-1)?.[0]).toMatchObject({ callId: 'call-1' });
+      expect(mockEncode.mock.calls.at(-1)?.[0]).toMatchObject({
+        callId: 'call-1',
+        disconnectKind: 'unclean',
+      });
     });
 
     it('maps room-empty to voice.room_empty', () => {
@@ -297,6 +302,7 @@ describe('NatsService', () => {
         userId: 'u-1',
         socketId: 'sock-1',
         e2eeEpoch: 3,
+        disconnectKind: 'explicit',
       });
       const leftTimestamp = mockEncode.mock.calls.at(-1)?.[0].timestamp as string;
 

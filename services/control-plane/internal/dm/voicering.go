@@ -175,7 +175,7 @@ func forgetAcceptedDMCall(convID, ringID uuid.UUID) {
 // separately once the timeout callback is ready (typically right
 // after the ring is published to NATS so that the timer-vs-broadcast
 // ordering is well-defined).
-func newPendingCall(convID uuid.UUID, caller uuid.UUID, callees []uuid.UUID, _ time.Duration) *PendingCall {
+func newPendingCall(convID, caller uuid.UUID, callees []uuid.UUID, _ time.Duration) *PendingCall {
 	ringingSet := make(map[uuid.UUID]struct{}, len(callees))
 	for _, u := range callees {
 		ringingSet[u] = struct{}{}

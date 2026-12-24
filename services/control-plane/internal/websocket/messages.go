@@ -70,6 +70,7 @@ type BroadcastMessage struct {
 	// Zero values keep legacy internal broadcasts unchanged.
 	ServerID       uuid.UUID
 	ViewPermission int64
+	IsNSFW         bool
 
 	// Message to send
 	Data OutgoingMessage
@@ -97,6 +98,10 @@ type UserBroadcastMessage struct {
 
 	// Optional: exclude the client that triggered the broadcast
 	ExcludeClientID *uuid.UUID
+
+	// RequireVoiceRosterV2 gates delivery exclusively to clients that negotiated
+	// ?voice_roster_v2=1 during WebSocket upgrade.
+	RequireVoiceRosterV2 bool
 }
 
 // ServerBroadcastMessage represents a message to be sent to all clients subscribed to a server
@@ -131,6 +136,10 @@ type ServerBroadcastMessage struct {
 	// is unresolved: the target must stop receiving server fanout, but the server
 	// must not be told that an unproven removal definitely happened.
 	PruneOnly bool
+
+	// RequireVoiceRosterV2 gates delivery exclusively to clients that negotiated
+	// ?voice_roster_v2=1 during WebSocket upgrade.
+	RequireVoiceRosterV2 bool
 }
 
 // PresenceUpdate represents a user presence change
@@ -200,6 +209,10 @@ type DMBroadcastMessage struct {
 
 	// Optional: exclude this user from receiving the message
 	ExcludeUser *uuid.UUID
+
+	// RequireVoiceRosterV2 gates delivery exclusively to clients that negotiated
+	// ?voice_roster_v2=1 during WebSocket upgrade.
+	RequireVoiceRosterV2 bool
 }
 
 // TypingIndicator represents a typing indicator event

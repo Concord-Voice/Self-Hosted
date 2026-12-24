@@ -20,6 +20,20 @@ trap 'rm -rf "$STUB" 2>/dev/null || true' EXIT
 # every existing `up` case at a real temp dir so they keep exercising delegation.
 export CONCORD_SECURITY_LOG_ROOT_OVERRIDE="$STUB/security-log-root"
 mkdir "$STUB/security-log-root"
+# #220: `up` refuses until root's init-secrets has run. Every fixture root gets
+# the database-roles helper, and its .env the marker and a runtime password,
+# beside synthetic secret files, so existing `up` cases keep exercising delegation.
+export CONCORD_DB_DIR="$STUB/concord-db"
+mkdir -p "$CONCORD_DB_DIR" && mkdir -m 0700 "$CONCORD_DB_DIR/secrets"
+printf 'synthetic-owner' >"$CONCORD_DB_DIR/secrets/owner-password"
+printf 'postgres:5432:concord:concord:synthetic-owner\n' >"$CONCORD_DB_DIR/secrets/owner-pgpass"
+chmod 0400 "$CONCORD_DB_DIR/secrets/owner-password" "$CONCORD_DB_DIR/secrets/owner-pgpass"
+DB_ROLES_ENV_LINES="$(printf '%s=owner-password-in-secret-file\n%s=%s' POSTGRES_PASSWORD \
+  POSTGRES_APP_PASSWORD "$(printf 'c%.0s' {1..64})")"
+copy_db_roles_helper() { # $1 = fixture root
+  cp "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$ROOT/infrastructure/deploy/selfhost-scram-verifier.py" \
+    "$1/infrastructure/deploy/"
+}
 
 fails=0
 pass() { echo "PASS: $1"; }
@@ -47,12 +61,13 @@ if [[ ! -f "$STORAGE_HELPER" ]]; then
 fi
 cp "$STORAGE_HELPER" "$SIMPLE_ROOT/infrastructure/deploy/selfhost-storage.sh"
 cp "$AUTHORITY_HELPER" "$SIMPLE_ROOT/infrastructure/deploy/selfhost-authority.sh"
+copy_db_roles_helper "$SIMPLE_ROOT"
 if ( source "$STORAGE_HELPER"; TRUSTED_PROXIES=198.51.100.0/24; export TRUSTED_PROXIES; selfhost_storage_scrub_environment; [[ ! -v TRUSTED_PROXIES ]] ); then
   pass "self-host Compose ignores ambient trusted media proxy override"
 else
   fail "self-host Compose can inherit ambient TRUSTED_PROXIES"
 fi
-printf 'INSTANCE_TYPE=self-hosted\nAUTHORITY_DIR=%s/no-authority\n' "$SIMPLE_ROOT" >"$SIMPLE_ROOT/.env"
+printf 'INSTANCE_TYPE=self-hosted\nAUTHORITY_DIR=%s/no-authority\n%s\n' "$SIMPLE_ROOT" "$DB_ROLES_ENV_LINES" >"$SIMPLE_ROOT/.env"
 touch "$SIMPLE_ROOT/docker-compose.yml" "$SIMPLE_ROOT/docker-compose.production.yml" \
   "$SIMPLE_ROOT/docker-compose.selfhost.yml"
 export SELFHOST_STUB_REJECT_LOG="$STUB/docker-reject.log"
@@ -239,6 +254,7 @@ mkdir -p "$CLONE/infrastructure/deploy"
 cp "$TARGET" "$CLONE/infrastructure/deploy/concord-selfhost"
 cp "$STORAGE_HELPER" "$CLONE/infrastructure/deploy/selfhost-storage.sh"
 cp "$AUTHORITY_HELPER" "$CLONE/infrastructure/deploy/selfhost-authority.sh"
+copy_db_roles_helper "$CLONE"
 : >"$STUB/ctl.log"
 up_err=$( PATH="$STUB:$PATH" SELFHOST_CTL_LOG="$STUB/ctl.log" \
   CONCORD_CTL_OVERRIDE="$STUB/concord-ctl" \
@@ -268,13 +284,16 @@ else
   fail "down argv wrong: $(cat "$STUB/docker.log")"
 fi
 
-# ── Test 3: 'stop' uses 'compose stop' (pause), NOT 'compose down' (teardown) ─
+# ── Test 3: 'stop' delegates to the controller in self-host production mode ─
+: >"$STUB/ctl.log"
 : >"$STUB/docker.log"
-( PATH="$STUB:$PATH" bash "$TARGET" stop )
-if grep -q -- '--profile.*services.*stop' "$STUB/docker.log" && ! grep -qw 'down' "$STUB/docker.log"; then
-  pass "stop uses compose stop (not down)"
+( PATH="$STUB:$PATH" SELFHOST_CTL_LOG="$STUB/ctl.log" \
+  CONCORD_CTL_OVERRIDE="$STUB/concord-ctl" bash "$TARGET" stop )
+if grep -qx 'mode=selfhost override=docker-compose.production.yml profiles=services argv=stop' "$STUB/ctl.log" \
+  && [[ ! -s "$STUB/docker.log" ]]; then
+  pass "stop delegates to guarded ctl before any wrapper Compose action"
 else
-  fail "stop should call compose stop, not down: $(cat "$STUB/docker.log")"
+  fail "stop bypassed guarded ctl: $(cat "$STUB/docker.log")"
 fi
 
 # ── Test 3b: up, stop and down hand the authority its turn after the stack's ─
@@ -290,11 +309,12 @@ lifecycle_log="$( bash -c '
   main down || echo "down failed"
   guarded_ctl() { echo "ctl $*"; return 1; }
   main up || echo "up failed"
+  main stop || echo "stop failed"
   guarded_ctl() { echo "ctl $*"; }
   _authority_lifecycle() { echo "authority $1"; return 1; }
   main up && echo "up ok"
 ' lifecycle "$TARGET" 2>&1 )"
-expected=$'ctl rebuild\nauthority up\ncompose stop\nauthority stop\ncompose down\nauthority down\ncompose down\ndown failed\nctl rebuild\nup failed'
+expected=$'ctl rebuild\nauthority up\nctl stop\nauthority stop\ncompose down\nauthority down\ncompose down\ndown failed\nctl rebuild\nup failed\nctl stop\nstop failed'
 expected+=$'\nctl rebuild\nauthority up\nWARNING: the stack\'s up finished, but the account-key authority\'s did not (see above)\nup ok'
 if [[ "$lifecycle_log" == "$expected" ]]; then
   pass "up, stop and down run the authority's step after the stack's, not after a failure, and only warn when it fails"
@@ -515,6 +535,7 @@ mkdir -p "$BEHAVIOR_ROOT/infrastructure/deploy" "$BEHAVIOR_STUB"
 cp "$SOURCE_TARGET" "$BEHAVIOR_ROOT/infrastructure/deploy/concord-selfhost"
 cp "$STORAGE_HELPER" "$BEHAVIOR_ROOT/infrastructure/deploy/selfhost-storage.sh"
 cp "$AUTHORITY_HELPER" "$BEHAVIOR_ROOT/infrastructure/deploy/selfhost-authority.sh"
+copy_db_roles_helper "$BEHAVIOR_ROOT"
 # This legacy wrapper/controller suite stubs the dedicated proxy boundary;
 # test-selfhost-proxy-gateway.sh exercises the real Docker provenance helper.
 cat >"$BEHAVIOR_ROOT/infrastructure/deploy/selfhost-proxy.sh" <<'PROXY_FIXTURE'
@@ -580,7 +601,7 @@ TLS_FIXTURE
 # one ordering invariant callers depend on: a media slot may be mutated only
 # after its running boot was retired and its stopped association published.
 cat >"$BEHAVIOR_ROOT/infrastructure/deploy/voice-boot-containment.py" <<'VOICE_FIXTURE'
-import json, os, sys
+import json, os, sys, time
 state = os.environ["SELFHOST_VOICE_STATE"]
 op, args = sys.argv[1], sys.argv[2:]
 with open(os.environ["SELFHOST_DOCKER_LOG"], "a") as log:
@@ -607,12 +628,21 @@ elif op == "association-invalidate":
     if os.path.exists(record): os.unlink(record)
 elif op == "association-read":
     if not os.path.exists(record): sys.exit(1)
-    print(open(record).read())
+    value = json.load(open(record))
+    if value["slot"] != opt("--slot") or value["containerId"] != opt("--container-id"): sys.exit(1)
+    print(json.dumps(value))
 elif op == "association-consume":
     if not os.path.exists(record) or json.loads(sys.stdin.read()) != json.load(open(record)): sys.exit(1)
     os.unlink(record)
 elif op == "hold-container":
     print(BOOT, flush=True)
+    if os.environ.get("STUB_STOP_OWNER_LOST") == "1":
+        deadline = time.monotonic() + 10
+        while not os.path.exists(os.path.join(state, "media-stopped")):
+            if time.monotonic() >= deadline:
+                sys.exit(2)
+            time.sleep(0.01)
+        sys.exit(1)
     for line in sys.stdin:
         if line == "verify-stopped\n":
             print("\n".join(["--node-boot-id", BOOT] + ["fixture"] * 10), flush=True)
@@ -803,8 +833,20 @@ if [[ "${1:-}" == inspect && "$*" == *'--format {{.Image}} '* ]]; then
   printf 'sha256:%s\n' "$(printf 'd%.0s' {1..64})"
   exit 0
 fi
+if [[ "${STUB_TRACK_SELFHOST_STOP:-}" == 1 && "$*" == \
+  'ps -a --no-trunc --filter label=com.docker.compose.project=concord-selfhost --format {{.ID}}' ]]; then
+  printf '%064d\n' 2
+  [[ ! -e "$SELFHOST_VOICE_STATE/media-created" ]] || printf '%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  exit 0
+fi
 if [[ "${1:-}" == inspect && "$*" == *'--type container --format {{.State.Status}} '* ]]; then
-  printf '%s\n' running
+  if [[ "${STUB_TRACK_SELFHOST_STOP:-}" == 1 && ( -e "$SELFHOST_VOICE_STATE/stack-stopped" \
+    || ( "${*: -1}" == aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+      && -e "$SELFHOST_VOICE_STATE/media-stopped" ) ) ]]; then
+    printf '%s\n' exited
+  else
+    printf '%s\n' running
+  fi
   exit 0
 fi
 # Media admission is a separate daemon-wide read, not an Activity History
@@ -1018,6 +1060,11 @@ if [[ "$*" == *"voice-enforcement-rollout activate --confirm-drained"* ]]; then
   printf 'active\n' >"$SELFHOST_VOICE_STATE/activation"
   exit 0
 fi
+if [[ "${STUB_TRACK_SELFHOST_STOP:-}" == 1 && "$*" == *"voice-enforcement-rollout verify-retired-boot "* ]]; then
+  # A complete stop takes the database offline until the dependency stage of up.
+  [[ ! -e "$SELFHOST_VOICE_STATE/stack-stopped" ]]
+  exit $?
+fi
 if [[ "${1:-}" == compose ]]; then
   args=("${@:2}"); i=0
   while (( i < ${#args[@]} )); do
@@ -1027,6 +1074,14 @@ if [[ "${1:-}" == compose ]]; then
     esac
   done
   case "${args[i]:-}" in
+    exec)
+      # #220 migrate-and-ensure: postgres readiness, then the login ensure,
+      # which reads the stored login state and sends ALTER ROLE on stdin.
+      case " ${args[*]:i} " in
+        ' exec -T postgres pg_isready '*) exit 0 ;;
+        ' exec -T postgres psql '*' -At ') cat >/dev/null; printf 'false \n'; exit 0 ;;
+        ' exec -T postgres psql '*) cat >/dev/null; exit 0 ;;
+      esac ;;
     build|up|start|create|stop|down|restart|logs|config|pull|ps|run)
       # These are existing controller/wrapper dispatches. rm/volume/system
       # calls and unknown verbs never inherit a successful wildcard.
@@ -1045,7 +1100,21 @@ with open(p,"w") as out: json.dump(state,out)
 PYSTALE
         fi
       fi
-      if [[ "${args[i]}" == up && ( " $* " == *' media-plane '* || " $* " != *' --no-deps '* ) ]]; then
+      if [[ "${STUB_TRACK_SELFHOST_STOP:-}" == 1 ]]; then
+        case " ${args[*]:i} " in
+          ' stop --timeout 45 media-plane ') : >"$SELFHOST_VOICE_STATE/media-stopped" ;;
+          ' stop ')
+            : >"$SELFHOST_VOICE_STATE/stack-stopped"
+            : >"$SELFHOST_VOICE_STATE/media-stopped"
+            ;;
+          ' up '*' -- postgres '|' up --detach postgres ') rm -f "$SELFHOST_VOICE_STATE/stack-stopped" ;;
+          ' up '*' media-plane ') rm -f "$SELFHOST_VOICE_STATE/media-stopped" ;;
+        esac
+      fi
+      # #220: the migrate step's `up --detach postgres` starts postgres alone
+      # (it has no dependencies); it never creates the media-plane container.
+      if [[ "${args[i]}" == up && " ${args[*]:i} " != ' up --detach postgres ' \
+        && ( " $* " == *' media-plane '* || " $* " != *' --no-deps '* ) ]]; then
         : >"$SELFHOST_VOICE_STATE/media-created"
       fi
       exit 0 ;;
@@ -1131,6 +1200,7 @@ write_selfhost_contract() {
     printf 'CONTROL_PLANE_REPLICA_COUNT=%s\n' "$replicas"
     printf 'ACTIVITY_HISTORY_OPERATOR_NAME=\n'
     printf 'ACTIVITY_HISTORY_PRIVACY_POLICY_URL=\n'
+    printf '%s\n' "$DB_ROLES_ENV_LINES"
   } >"$BEHAVIOR_ROOT/.env"
 }
 
@@ -1554,21 +1624,82 @@ else
   fail "failed activation persisted a receipt or exited 0 (rc=$selfhost_rc)"
 fi
 
-# stop → up restarts a previously activated stack via the receipt.
+# stop → stop → up models a complete Compose stop including an offline database.
 write_selfhost_contract true
 reset_selfhost_behavior true 1 '' 'cp-true\n'
-export STUB_PS_LATER=''
+export STUB_PS_LATER='' STUB_TRACK_SELFHOST_STOP=1
+export STUB_RENDER_EXTRA=',"postgres":{},"media-plane":{"depends_on":{"postgres":{"condition":"service_healthy"}}}'
 run_selfhost activity-history-activate --confirm-drained
+if [[ $selfhost_rc -ne 0 ]]; then
+  fail "stop/up fixture could not activate Activity History: $selfhost_output"
+fi
+: >"$SELFHOST_VOICE_STATE/media-created"
+: >"$SELFHOST_DOCKER_LOG"
 run_selfhost stop
+if [[ $selfhost_rc -eq 0 && -e "$SELFHOST_VOICE_STATE/association.media-plane.json" ]] \
+  && awk '/voice-boot-containment hold-container .*--slot media-plane .*--timeout-seconds 105 / { held = NR }
+    held && /compose .* stop --timeout 45 media-plane$/ { media = NR }
+    media && /voice-boot-containment association-read .*--slot media-plane/ { retired = NR }
+    retired && /compose .* stop$/ { stopped = NR }
+    /compose .* down( |$)/ { removed = 1 }
+    END { exit !stopped || removed }' "$SELFHOST_DOCKER_LOG"; then
+  pass "stop allows Docker cleanup while preserving the 45-second media signal grace and exact association"
+else
+  fail "stop did not preserve a retired media association before stopping the stack (rc=$selfhost_rc): $selfhost_output"
+fi
+
+: >"$SELFHOST_DOCKER_LOG"
+run_selfhost stop
+if [[ $selfhost_rc -eq 0 && -e "$SELFHOST_VOICE_STATE/association.media-plane.json" ]] \
+  && grep -qE 'voice-boot-containment association-read .*--slot media-plane' "$SELFHOST_DOCKER_LOG" \
+  && ! grep -qE 'compose .* (stop|down|run)( |$)' "$SELFHOST_DOCKER_LOG"; then
+  pass "repeated stop validates the already-retired media and leaves the offline stack alone"
+else
+  fail "repeated stop touched the offline stack or lost its retirement association (rc=$selfhost_rc): $selfhost_output"
+fi
+
+mv "$SELFHOST_VOICE_STATE/association.media-plane.json" "$SELFHOST_VOICE_STATE/saved-association"
+: >"$SELFHOST_DOCKER_LOG"
+run_selfhost stop
+if [[ $selfhost_rc -ne 0 ]] \
+  && grep -qF 'lacks its exact retired association' <<<"$selfhost_output" \
+  && grep -qF "/concord-selfhost down' and then '" <<<"$selfhost_output" \
+  && grep -qF "/concord-selfhost up'" <<<"$selfhost_output" \
+  && ! grep -qE 'compose .* (stop|down|run)( |$)' "$SELFHOST_DOCKER_LOG"; then
+  pass "stop refuses a stopped media container without its exact retirement association and names the recovery"
+else
+  fail "stop accepted a stopped media container without its retirement association, or did not name the recovery (rc=$selfhost_rc): $selfhost_output"
+fi
+mv "$SELFHOST_VOICE_STATE/saved-association" "$SELFHOST_VOICE_STATE/association.media-plane.json"
+
 : >"$SELFHOST_DOCKER_LOG"
 run_selfhost up
 if [[ $selfhost_rc -eq 0 ]] \
   && grep -qE 'compose .* build control-plane' "$SELFHOST_DOCKER_LOG" \
-  && grep -qE 'compose .* build media-plane' "$SELFHOST_DOCKER_LOG"; then
-  pass "stop → up restarts an activated gate-true stack via the durable receipt"
+  && grep -qE 'compose .* build media-plane' "$SELFHOST_DOCKER_LOG" \
+  && grep -qE 'voice-boot-containment association-consume .*--slot media-plane' "$SELFHOST_DOCKER_LOG"; then
+  pass "stop → up restarts an activated stack via its receipts after bringing PostgreSQL back"
 else
   fail "stop → up refused a previously activated deployment (rc=$selfhost_rc): $selfhost_output"
 fi
+unset STUB_TRACK_SELFHOST_STOP STUB_RENDER_EXTRA
+
+# Lose the owner after the targeted stop but before it can publish an association.
+write_selfhost_contract false
+reset_selfhost_behavior false 1 '' ''
+export STUB_TRACK_SELFHOST_STOP=1 STUB_STOP_OWNER_LOST=1
+: >"$SELFHOST_VOICE_STATE/media-created"
+run_selfhost stop
+if [[ $selfhost_rc -ne 0 && ! -e "$SELFHOST_VOICE_STATE/association.media-plane.json" ]] \
+  && grep -qxF 'voice-enforcement-rollout: media-plane stopped-media observation owner did not confirm receipt publication' <<<"$selfhost_output" \
+  && ! grep -qiE 'bad file descriptor|broken pipe' <<<"$selfhost_output" \
+  && grep -qE 'compose .* stop --timeout 45 media-plane$' "$SELFHOST_DOCKER_LOG" \
+  && ! grep -qE 'compose .* (stop$|down( |$))' "$SELFHOST_DOCKER_LOG"; then
+  pass "stop diagnoses the lost receipt acknowledgement and refuses the rest of the stack stop"
+else
+  fail "stop lost its receipt owner without the publication diagnostic (rc=$selfhost_rc): $selfhost_output"
+fi
+unset STUB_TRACK_SELFHOST_STOP STUB_STOP_OWNER_LOST
 
 # down → up restarts a previously activated stack via the receipt.
 write_selfhost_contract true
@@ -1718,18 +1849,25 @@ for path in paths:
     for row in map(json.loads, Path(path).read_text().splitlines()):
         args = row['argv']
         if args[:1] != ['compose']: continue
-        options, actual_files, i = {}, [], 1
+        options, actual_files, profiles, i = {}, [], [], 1
         while i < len(args) and args[i] in ('--env-file', '--project-directory', '--project-name', '--profile', '-f'):
             key, value = args[i:i+2]
             if key == '-f': actual_files.append(value)
+            elif key == '--profile': profiles.append(value)
             else:
                 assert key not in options
                 options[key] = value
             i += 2
         if actual_files == ['-']:
-            assert options == {'--project-directory': root, '--env-file': '/dev/null'}
+            assert options == {'--project-directory': root, '--env-file': '/dev/null'} and not profiles
             assert args[i:] == ['config', '--format', 'json']
             continue
+        # #220: only the one-shot migrate run adds its own profile.
+        if args[i:] == ['run', '--rm', '--no-deps', 'control-plane-migrate']:
+            assert profiles == ['services', 'cp-migrate']
+        else:
+            assert profiles == ['services']
+        options['--profile'] = profiles[0]
         assert actual_files == files and options == expected and row['cwd'] == root
         if args[i:] == ['config', '--format', 'json']: seen = True
     assert seen
@@ -2785,6 +2923,9 @@ for r in records:
         expected_profiles=["services","*"] if target else ["services"]
         if profiles != expected_profiles: sys.exit(1)
         all_profile_read = target
+    elif tail == ["run","--rm","--no-deps","control-plane-migrate"]:
+        # #220: only the one-shot migrate run adds its own profile.
+        if profiles != ["services","cp-migrate"]: sys.exit(1)
     elif profiles != ["services"]: sys.exit(1)
     models+=1
     expected_command="config" if wanted == "logs-model" else wanted
@@ -3231,7 +3372,11 @@ for record in map(json.loads, open(path)):
     assert authority["files"] == files and record["cwd"] == root
     assert authority["options"] == {"--env-file": root + "/.env",
         "--project-directory": root, "--project-name": "concord-selfhost"}
-    assert authority["profiles"] == ["services"]
+    # #220: only the one-shot migrate run adds its own profile.
+    if command == ["run", "--rm", "--no-deps", "control-plane-migrate"]:
+        assert authority["profiles"] == ["services", "cp-migrate"]
+    else:
+        assert authority["profiles"] == ["services"]
     selected = record["durable_selected"]
     assert set(selected) == keys and all(selected.values()), "durable value lost: " + ",".join(k for k in keys if not selected.get(k))
     assert record["image"] in ("", trusted), "untrusted image override survived"
@@ -3268,6 +3413,9 @@ run_installer_authority_matrix() { # bundled|byo-s3
     if [[ "$mode" == byo-s3 ]]; then write_byo_storage_block
     else printf 'SELFHOST_STORAGE_MODE=bundled\n' >>"$BEHAVIOR_ROOT/.env"; fi
     for key in $SELFHOST_INSTALLER_KEYS; do
+      # #220: write_selfhost_contract already wrote the durable POSTGRES_PASSWORD
+      # (the init-secrets marker); a second line is a duplicate key.
+      [[ "$key" != POSTGRES_PASSWORD ]] || continue
       value="fixture-durable-$key"
       case "$key" in
         ENVIRONMENT) value=production ;;
@@ -3468,6 +3616,36 @@ if (( BASE_ONLY )); then
 else
   run_byo_integration_matrix
   run_installer_authority_matrix byo-s3
+fi
+
+
+# ── Unretired-slot recovery hint (preflight path, managed no-op) ──────
+# The stop-guard refusal is driven end to end above. This drives the
+# preflight refusal directly, and checks the hint is self-host only.
+hint_fns="$(awk '/^voice_enforcement_rollout_(unretired_hint|preflight_slot)\(\) \{/{p=1} p{print} p && /^}/{p=0}' \
+  "$ROOT/infrastructure/deploy/concord-ctl.sh")"
+run_preflight_refusal() {
+  ( SCRIPT_DIR=/opt/concord/infrastructure/deploy
+    ACTIVITY_HISTORY_CONTRACT_MODE="$1"
+    docker() { echo exited; }
+    voice_enforcement_rollout_read_retired() { return 1; }
+    eval "$hint_fns"
+    voice_enforcement_rollout_preflight_slot proj media-plane "$(printf '%064d' 0)" ) 2>&1
+}
+hint_out="$(run_preflight_refusal selfhost)"; hint_rc=$?
+if [[ $hint_rc -ne 0 ]] \
+  && grep -qF 'refusing before any media stop' <<<"$hint_out" \
+  && grep -qF "run '/opt/concord/infrastructure/deploy/concord-selfhost down' and then '/opt/concord/infrastructure/deploy/concord-selfhost up'" <<<"$hint_out"; then
+  pass "preflight refusal of an unretired slot names the wrapper's own path for recovery"
+else
+  fail "preflight refusal did not name the recovery by path (rc=$hint_rc): $hint_out"
+fi
+hint_out="$(run_preflight_refusal managed)"; hint_rc=$?
+if [[ $hint_rc -ne 0 ]] && grep -qF 'refusing before any media stop' <<<"$hint_out" \
+  && ! grep -qF 'concord-selfhost' <<<"$hint_out"; then
+  pass "a managed host refuses the unretired slot without any concord-selfhost hint"
+else
+  fail "managed refusal printed a concord-selfhost hint or did not refuse (rc=$hint_rc): $hint_out"
 fi
 
 # ── Summary ───────────────────────────────────────────────────────────

@@ -426,7 +426,9 @@ describe('media policer tick ordering (#2153 latch-before-await)', () => {
     expect(h.ownerEmit.mock.calls).toStrictEqual([
       ['force-disconnect', { channelId: ROOM, reason: 'media_policy', retryAfterSec: 900 }],
     ]);
-    expect(h.leaveRoomIfSocketOwned.mock.calls).toStrictEqual([[ROOM, USER, SOCKET, undefined]]);
+    expect(h.leaveRoomIfSocketOwned.mock.calls).toStrictEqual([
+      [ROOM, USER, SOCKET, undefined, 'forced'],
+    ]);
     expect(h.securityEmit.mock.calls).toStrictEqual([[EVICT_EVENT]]);
     expect(vi.mocked(logger.warn).mock.calls).toStrictEqual([
       [
@@ -461,7 +463,9 @@ describe('media policer tick ordering (#2153 latch-before-await)', () => {
     await h.tick.runOnce();
 
     expect(h.ownerEmit).not.toHaveBeenCalled();
-    expect(h.leaveRoomIfSocketOwned.mock.calls).toStrictEqual([[ROOM_2, USER, SOCKET_2, undefined]]);
+    expect(h.leaveRoomIfSocketOwned.mock.calls).toStrictEqual([
+      [ROOM_2, USER, SOCKET_2, undefined, 'forced'],
+    ]);
     expect(h.ownerEmit2.mock.calls).toStrictEqual([
       ['force-disconnect', { channelId: ROOM_2, reason: 'media_policy', retryAfterSec: 900 }],
     ]);
@@ -487,8 +491,8 @@ describe('media policer tick ordering (#2153 latch-before-await)', () => {
     await h.tick.runOnce();
 
     expect(h.leaveRoomIfSocketOwned.mock.calls).toStrictEqual([
-      [ROOM, USER, SOCKET, undefined],
-      [ROOM_2, USER, SOCKET_2, undefined],
+      [ROOM, USER, SOCKET, undefined, 'forced'],
+      [ROOM_2, USER, SOCKET_2, undefined, 'forced'],
     ]);
   });
 
@@ -879,7 +883,7 @@ describe('media policer tick outcomes', () => {
 
     await h.tick.runOnce();
     expect(h.leaveRoomIfSocketOwned).toHaveBeenCalledTimes(1);
-    expect(h.leaveRoomIfSocketOwned).toHaveBeenCalledWith(ROOM, USER, SOCKET, undefined);
+    expect(h.leaveRoomIfSocketOwned).toHaveBeenCalledWith(ROOM, USER, SOCKET, undefined, 'forced');
     expect(h.ownerEmit).toHaveBeenCalledWith('force-disconnect', {
       channelId: ROOM,
       reason: 'stats_unavailable',

@@ -53,7 +53,7 @@
       "package": "postgres",
       "pinned": "16.16-alpine",
       "available": "18-alpine",
-      "reason": "A PostgreSQL major is a data migration, not an image-tag bump, and the one-line diff hides all of it. PGDATA initialised by 16 refuses to start under 18 (\"database files are incompatible with server\"), so every developer volume and production's — behind 133 applied migrations — needs pg_upgrade or dump/restore, and there is no upgrade runbook in docs/runbooks/. docker-compose.failover.yml:68 pins postgres:16-alpine DIRECTLY and runs pg_basebackup into continuous streaming replication, which requires identical majors and refuses rather than degrading. build.yml:293 tests against 16 and :943 names the 16 tag in the canary. Both docker-compose.yml:4 and docker-compose.production.yml:33 declare image: concordvoice-postgres:16-alpine, so bumping only the Dockerfile FROM ships an image whose tag says 16 and whose contents do not. PR #3210 was closed for exactly this; the ignore stops it regenerating every Tuesday. Lift when the upgrade is scheduled as its own piece of work — moving the compose tags, the failover replica, the CI service, the canary and a runbook in lockstep. PostgreSQL 16 is supported upstream until November 2028, so nothing forces the date.",
+      "reason": "A PostgreSQL major is a data migration, not an image-tag bump, and the one-line diff hides all of it. PGDATA initialised by 16 refuses to start under 18 (\"database files are incompatible with server\"), so every developer volume and production's — behind 133 applied migrations — needs pg_upgrade or dump/restore, and there is no upgrade runbook in docs/runbooks/. docker-compose.failover.yml:68 pins postgres:16-alpine DIRECTLY and runs pg_basebackup into continuous streaming replication, which requires identical majors and refuses rather than degrading. build.yml:293 tests against 16 and :943 names the 16 tag in the canary. Both docker-compose.yml:4 and docker-compose.production.yml:33 declare image: concordvoice-postgres:16-alpine, so bumping only the Dockerfile FROM ships an image whose tag says 16 and whose contents do not. PR #3210 was closed for exactly this; the ignore stops it regenerating every month. Lift when the upgrade is scheduled as its own piece of work — moving the compose tags, the failover replica, the CI service, the canary and a runbook in lockstep. PostgreSQL 16 is supported upstream until November 2028, so nothing forces the date.",
       "authority": "#3210; [internal]rules/deployment.md § The pin-exception register",
       "recorded": "2026-09-09",
       "review_by": "2027-06-30"
@@ -69,6 +69,125 @@
       "authority": "#3879; #3842; [internal]rules/deployment.md § The pin-exception register",
       "recorded": "2026-10-15",
       "review_by": "2027-09-30"
+    },
+    {
+      "kind": "held-back",
+      "ecosystem": "pip",
+      "workspace": ".github/semgrep",
+      "package": "boltons",
+      "pinned": "21.0.0",
+      "available": "26.2.0",
+      "reason": "semgrep 1.189.0 declares boltons~=21.0, and the lock does not override it, so 26.2.0 is outside what semgrep accepts and the install would run a combination semgrep does not support (the lock installs with --no-deps, so pip would not catch it). The ignore covers only the update types that the pin forbids, so bumps inside the range still arrive. Re-check when SEMGREP_VERSION moves: drop or widen the rule if the new semgrep accepts 26.2.0.",
+      "authority": "#415; #416",
+      "recorded": "2026-11-27",
+      "review_by": "2027-05-31"
+    },
+    {
+      "kind": "held-back",
+      "ecosystem": "pip",
+      "workspace": ".github/semgrep",
+      "package": "peewee",
+      "pinned": "3.19.0",
+      "available": "4.5.3",
+      "reason": "semgrep 1.189.0 declares peewee~=3.14, and the lock does not override it, so 4.5.3 is outside what semgrep accepts and the install would run a combination semgrep does not support (the lock installs with --no-deps, so pip would not catch it). The ignore covers only the update types that the pin forbids, so bumps inside the range still arrive. Re-check when SEMGREP_VERSION moves: drop or widen the rule if the new semgrep accepts 4.5.3.",
+      "authority": "#415; #416",
+      "recorded": "2026-11-27",
+      "review_by": "2027-05-31"
+    },
+    {
+      "kind": "held-back",
+      "ecosystem": "pip",
+      "workspace": ".github/semgrep",
+      "package": "click",
+      "pinned": "8.4.2",
+      "available": "8.5.1",
+      "reason": "semgrep 1.189.0 declares click~=8.4.2, and the lock does not override it, so 8.5.1 is outside what semgrep accepts and the install would run a combination semgrep does not support (the lock installs with --no-deps, so pip would not catch it). The ignore covers only the update types that the pin forbids, so bumps inside the range still arrive. Re-check when SEMGREP_VERSION moves: drop or widen the rule if the new semgrep accepts 8.5.1.",
+      "authority": "#415; #416",
+      "recorded": "2026-11-27",
+      "review_by": "2027-05-31"
+    },
+    {
+      "kind": "held-back",
+      "ecosystem": "pip",
+      "workspace": ".github/semgrep",
+      "package": "exceptiongroup",
+      "pinned": "1.2.2",
+      "available": "1.3.2",
+      "reason": "semgrep 1.189.0 declares exceptiongroup~=1.2.0, and the lock does not override it, so 1.3.2 is outside what semgrep accepts and the install would run a combination semgrep does not support (the lock installs with --no-deps, so pip would not catch it). The ignore covers only the update types that the pin forbids, so bumps inside the range still arrive. Re-check when SEMGREP_VERSION moves: drop or widen the rule if the new semgrep accepts 1.3.2.",
+      "authority": "#415; #416",
+      "recorded": "2026-11-27",
+      "review_by": "2027-05-31"
+    },
+    {
+      "kind": "held-back",
+      "ecosystem": "pip",
+      "workspace": ".github/semgrep",
+      "package": "jsonschema",
+      "pinned": "4.25.1",
+      "available": "4.26.0",
+      "reason": "semgrep 1.189.0 declares jsonschema~=4.25.1, and the lock does not override it, so 4.26.0 is outside what semgrep accepts and the install would run a combination semgrep does not support (the lock installs with --no-deps, so pip would not catch it). The ignore covers only the update types that the pin forbids, so bumps inside the range still arrive. Re-check when SEMGREP_VERSION moves: drop or widen the rule if the new semgrep accepts 4.26.0.",
+      "authority": "#415; #416",
+      "recorded": "2026-11-27",
+      "review_by": "2027-05-31"
+    },
+    {
+      "kind": "held-back",
+      "ecosystem": "pip",
+      "workspace": ".github/semgrep",
+      "package": "tomli",
+      "pinned": "2.4.1",
+      "available": "2.5.0",
+      "reason": "semgrep 1.189.0 declares tomli~=2.4.0, and the lock does not override it, so 2.5.0 is outside what semgrep accepts and the install would run a combination semgrep does not support (the lock installs with --no-deps, so pip would not catch it). The ignore covers only the update types that the pin forbids, so bumps inside the range still arrive. Re-check when SEMGREP_VERSION moves: drop or widen the rule if the new semgrep accepts 2.5.0.",
+      "authority": "#415; #416",
+      "recorded": "2026-11-27",
+      "review_by": "2027-05-31"
+    },
+    {
+      "kind": "held-back",
+      "ecosystem": "pip",
+      "workspace": ".github/semgrep",
+      "package": "opentelemetry-*",
+      "pinned": "1.45.3",
+      "available": "1.46.1",
+      "reason": "semgrep 1.189.0 declares opentelemetry-api, -sdk and -exporter-otlp-proto-http ~=1.45.2 and the instrumentation packages ~=0.66b2, and the lock does not override them. Each sdk release and its 0.x packages pin their matching 0.x siblings exactly, so the 0.67b1 releases that go with 1.46.1 are held too. The ignore covers only major and minor version updates, so patches inside the range and security updates still arrive. Re-check when SEMGREP_VERSION moves: drop or widen the rule if the new semgrep accepts 1.46.1.",
+      "authority": "#782",
+      "recorded": "2026-12-22",
+      "review_by": "2027-05-31"
+    },
+    {
+      "kind": "held-back",
+      "ecosystem": "pip",
+      "workspace": ".github/semgrep",
+      "package": "mcp",
+      "pinned": "1.30.0",
+      "available": "2.3.0",
+      "reason": "mcp 2.x imports mcp_types, which the Semgrep lock does not carry, so Semgrep fails at import (seen on the 2.3.0 Dependabot PRs). The lock overrides Semgrep's own mcp pin to 1.30.0 for its advisory fixes and caps it below 2. The ignore covers only semver-major version updates, so 1.x releases and security updates still arrive. Re-check when SEMGREP_VERSION moves or when Semgrep supports mcp 2.",
+      "authority": ".github/dependabot.yml pip entry; .github/semgrep/requirements.txt",
+      "recorded": "2026-12-15",
+      "review_by": "2027-03-15"
+    },
+    {
+      "kind": "exact-pin",
+      "ecosystem": "npm",
+      "workspace": "services/media-plane",
+      "package": "ipaddr.js",
+      "pinned": "2.5.0",
+      "reason": "The media admission gate parses client addresses with ipaddr.js to build pre-auth IPv6 prefix budgets, and guards them with ipaddr.isValid so forms that node:net accepts but ipaddr.js rejects cannot throw inside allowRequest. A change in what the parser accepts changes who is budgeted together, so every bump arrives as a reviewable PR. Dependabot may propose updates; this is not a hold against newer versions.",
+      "authority": "#294; #441",
+      "recorded": "2026-12-15",
+      "review_by": "2027-03-15"
+    },
+    {
+      "kind": "held-back",
+      "ecosystem": "github-actions",
+      "workspace": ".",
+      "package": "Concord-Voice/Self-Hosted/.github/workflows/*",
+      "pinned": "the main commit chosen by the latest pin-bump PR",
+      "available": "every later main commit",
+      "reason": "required-pr-build.yml pins this repository's own reusable workflows to one reviewed main commit, and test_sonar_ioc_conditions.py asserts the same commit. A bump must move every pin and both test copies together and pass verify-required-build-pins.py, so it arrives as a deliberate pin-bump PR. Dependabot instead proposed one pin per PR after every merge to main, without the test copies, and those PRs failed workflow-lint. Third-party actions are not covered and still update.",
+      "authority": "#691; #702",
+      "recorded": "2026-12-17",
+      "review_by": "2027-06-30"
     }
   ]
 }

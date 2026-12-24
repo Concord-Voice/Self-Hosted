@@ -53,17 +53,42 @@ func migration000188Seat(q migrationExecer, f migration000188Fixture, state stri
 }
 
 func TestMigration000188_UpDownUpRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
+
+	// 000252-000254 added CONCURRENTLY indexes; drop outside tx and restore after.
+	for _, path := range []string{
+		"../../migrations/000254_idx_subscription_seats_holder_activated.down.sql",
+		"../../migrations/000253_idx_subscription_seats_active_leaving.down.sql",
+		"../../migrations/000252_idx_subscription_seats_open_holder.down.sql",
+	} {
+		_, err := db.Exec(migrationReadFile(t, path))
+		require.NoError(t, err)
+	}
+	t.Cleanup(func() {
+		for _, path := range []string{
+			"../../migrations/000252_idx_subscription_seats_open_holder.up.sql",
+			"../../migrations/000253_idx_subscription_seats_active_leaving.up.sql",
+			"../../migrations/000254_idx_subscription_seats_holder_activated.up.sql",
+		} {
+			_, _ = db.Exec(migrationReadFile(t, path))
+		}
+	})
 
 	tx, err := db.Begin()
 	require.NoError(t, err)
 	defer migrationRollback(t, tx)
 
-	// 000193 widened end_reason after this file; step back over it so the
-	// round trip compares 000188's own shape.
-	_, err = tx.Exec(migration000193DownSQL(t))
-	require.NoError(t, err)
+	// 000250-000251 and 000193 altered subscription_seats after 000188; step back
+	// over them so the round trip compares 000188's own shape.
+	for _, sqlText := range []string{
+		migrationReadFile(t, "../../migrations/000251_validate_drop_wing_open_seat_idx.down.sql"),
+		migrationReadFile(t, "../../migrations/000250_squadron_seats_lifecycle.down.sql"),
+		migration000193DownSQL(t),
+	} {
+		_, err = tx.Exec(sqlText)
+		require.NoError(t, err)
+	}
 
 	applied := migrationSchemaSnapshot(t, tx, "subscription_seats")
 	for _, line := range []string{
@@ -86,7 +111,7 @@ func TestMigration000188_UpDownUpRoundTrip(t *testing.T) {
 }
 
 func TestMigration000188_DownRefusesUnderLock(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	down := migration000188DownSQL(t)
 
@@ -119,21 +144,20 @@ func TestMigration000188_DownRefusesUnderLock(t *testing.T) {
 }
 
 func TestMigration000188_Constraints(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
-	t.Run("one open seat per subscription", func(t *testing.T) {
+	t.Run("one open seat per subscription per holder", func(t *testing.T) {
 		f := migration000188Parties(t, db)
 		require.NoError(t, migration000188Seat(db, f, "pending"))
-		f.holder = testhelpers.CreateUser(t, db)
-		migrationRequirePQError(t, migration000188Seat(db, f, "active"), "23505", "idx_subscription_seats_open_per_subscription")
+		migrationRequirePQError(t, migration000188Seat(db, f, "active"), "23505", "idx_subscription_seats_open_holder")
 	})
 
 	t.Run("one active seat per holder", func(t *testing.T) {
 		a, b := migration000188Parties(t, db), migration000188Parties(t, db)
 		b.holder = a.holder
 		require.NoError(t, migration000188Seat(db, a, "active"))
-		migrationRequirePQError(t, migration000188Seat(db, b, "active"), "23505", "idx_subscription_seats_active_holder")
+		migrationRequirePQError(t, migration000188Seat(db, b, "active"), "23505", "idx_subscription_seats_active_leaving")
 	})
 
 	t.Run("payer and holder differ", func(t *testing.T) {

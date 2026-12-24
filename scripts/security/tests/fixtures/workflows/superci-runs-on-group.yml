@@ -1,0 +1,9 @@
+name: Static runner group mapping
+on: pull_request
+jobs:
+  build:
+    runs-on:
+      group: example-pool
+      labels: [example-label]
+    steps:
+      - run: echo ok

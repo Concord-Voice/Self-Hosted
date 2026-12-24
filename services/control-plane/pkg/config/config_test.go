@@ -631,6 +631,28 @@ func TestValidateRedemptionAdminToken(t *testing.T) {
 	})
 }
 
+func TestValidateDirectoryAdminToken(t *testing.T) {
+	t.Run("unset is allowed (HTTP admin directory endpoints disabled)", func(t *testing.T) {
+		cfg := validProductionConfig()
+		cfg.DirectoryAdminToken = ""
+		assert.NoError(t, cfg.validate())
+	})
+
+	t.Run("valid 32+ char token allowed", func(t *testing.T) {
+		cfg := validProductionConfig()
+		cfg.DirectoryAdminToken = "0123456789abcdef0123456789abcdef" //nolint:gosec // 32-char test fixture // pragma: allowlist secret
+		assert.NoError(t, cfg.validate())
+	})
+
+	t.Run("short token is fatal", func(t *testing.T) {
+		cfg := validProductionConfig()
+		cfg.DirectoryAdminToken = "too-short"
+		err := cfg.validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "DIRECTORY_ADMIN_TOKEN")
+	})
+}
+
 func TestParseTrustedProxyCIDRs(t *testing.T) {
 	t.Run("empty input returns empty slice", func(t *testing.T) {
 		cidrs, err := parseTrustedProxyCIDRs("")
@@ -1991,4 +2013,35 @@ func TestRecoveryLegacyCodeParsing(t *testing.T) {
 	t.Setenv("RECOVERY_LEGACY_CODE", "no")
 	_, err := Load()
 	require.ErrorContains(t, err, "RECOVERY_LEGACY_CODE")
+}
+
+// UPLOAD_MAX_SIZE belongs to self-hosted operators. A value that cannot be
+// honoured stops startup instead of falling back to a cap nobody chose.
+func TestUploadMaxSize(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+	load := func(instance, raw string) (int64, error) {
+		t.Setenv("INSTANCE_TYPE", instance)
+		t.Setenv("UPLOAD_MAX_SIZE", raw)
+		cfg, err := Load()
+		if err != nil {
+			return 0, err
+		}
+		return cfg.InstanceUploadLimit(), nil
+	}
+	for raw, want := range map[string]int64{"": 0, "1048576": 1 << 20, " 52428800 ": 50 << 20, "4294967296": 4 << 30} {
+		got, err := load("self-hosted", raw)
+		require.NoError(t, err, raw)
+		assert.Equal(t, want, got, raw)
+	}
+	for _, raw := range []string{"0", "-1", "1048575", "4294967297", "500MB", "1e9", "99999999999999999999"} {
+		_, err := load("self-hosted", raw)
+		require.ErrorContains(t, err, "UPLOAD_MAX_SIZE", raw)
+	}
+	for _, raw := range []string{"52428800", "500MB"} {
+		got, err := load("saas", raw)
+		require.NoError(t, err, raw)
+		assert.Zero(t, got, "a hosted instance ignores UPLOAD_MAX_SIZE")
+	}
+	assert.Zero(t, (&Config{UploadMaxSize: 1 << 20}).InstanceUploadLimit())
+	assert.Zero(t, (*Config)(nil).InstanceUploadLimit())
 }

@@ -81,16 +81,18 @@ except ImportError:
 # Redis healthcheck and managed runtime, TURN relay bind and public-address mapping,
 # NATS port closure, the dedicated feedback screenshot R2 destination,
 # control-plane GID 10002 secret-file group_add, Redis noeviction for
-# persistent deny state, and the coturn credential-source entrypoint with
-# softened TURN_SECRET guards, the BuildKit v0.34.1-rootless image pin, and
+# persistent deny state, the coturn 4.19.2 image and credential-source
+# entrypoint with softened TURN_SECRET guards, the BuildKit v0.34.1-rootless pin, and
 # the dormant iOS App Attest env mapping (ADR-0010 D17), and the production
 # media-plane restatement of CONTROL_PLANE_URL/JWT_SECRET/PORT for the colours,
-# and the control-plane 8080 loopback-only publication (#275).
+# the control-plane 8080 loopback-only publication (#275), the ten
+# optional control-plane phone MFA environment mappings (#616), and the
+# UPLOAD_MAX_SIZE mapping without a default (#797).
 # Keep explicit digests so source
 # changes require baseline review. Snapshot all inputs to detect test-side mutations.
 SOURCE_HASHES = {
-    "docker-compose.yml": "".join(('e3b5c5f1', '50374c40', 'fd09a3bd', '4320258b', 'ae2a9733', '33587cf5', 'b05966c4', '871f5800')),
-    "docker-compose.production.yml": "".join(('d2752890', '91362580', '437ada7a', '65d6f9bc', '3d841829', '8ff5a7c4', 'be2ab616', 'ca06a7ef')),
+    "docker-compose.yml": "".join(('f3bebb8e', '930ed701', 'f25ff582', 'd0382ba9', '2d768f96', 'e83cb18b', 'f6cff3fe', 'b94d7ee8')),
+    "docker-compose.production.yml": "".join(('328d11b9', '42ad21b4', '0f6e5f7a', 'eca20c67', '111093d6', 'a7c0f362', 'e8d385c1', '4f50392f')),
 }
 SOURCE_FILES = tuple(SOURCE_HASHES) + ("docker-compose.selfhost.yml",)
 if not check("all shared Compose source inputs are available",
@@ -120,6 +122,7 @@ SYNTHETIC = {
     "TRUSTED_PROXY_CIDRS": "10.0.0.0/8",
     "TRUSTED_PROXIES": "10.0.0.0/8",
     "POSTGRES_PASSWORD": "-".join(('synthetic', 'postgres', 'password')),
+    "POSTGRES_APP_PASSWORD": "-".join(('synthetic', 'app', 'password')),
     "REDIS_PASSWORD": "-".join(('synthetic', 'redis', 'password')),
     "JWT_SECRET": "-".join(('synthetic', 'jwt', 'secret')),
     "TURN_SECRET": "-".join(('synthetic', 'turn', 'secret')),
@@ -212,6 +215,7 @@ def packaging():
               "infrastructure/deploy/tests/test-selfhost-cert-delivery.sh",
               "infrastructure/deploy/tests/test-selfhost-tls-readiness.sh",
               "infrastructure/deploy/tests/test-selfhost-tls-callers.sh",
+              "infrastructure/deploy/tests/test-selfhost-tls-defaults.sh",
               "infrastructure/deploy/tests/test-copy-certs.sh",
               "infrastructure/deploy/tests/test-selfhost-tls-selected-consumer.sh")
     inputs = ("docker-compose.byo-s3.yml", "infrastructure/deploy/selfhost-storage.sh",
@@ -236,9 +240,12 @@ def packaging():
         "infrastructure/deploy/copy-certs.sh",
         "infrastructure/deploy/selfhost-tls.sh",
         "infrastructure/deploy/selfhost-tls.py",
+        "infrastructure/deploy/nginx/concordvoice.conf",
+        "infrastructure/deploy/nginx/admin-console.conf.template",
         "infrastructure/deploy/tests/test-selfhost-cert-delivery.sh",
         "infrastructure/deploy/tests/test-selfhost-tls-readiness.sh",
         "infrastructure/deploy/tests/test-selfhost-tls-callers.sh",
+        "infrastructure/deploy/tests/test-selfhost-tls-defaults.sh",
         "infrastructure/deploy/tests/test-copy-certs.sh",
         "infrastructure/deploy/tests/test-selfhost-tls-selected-consumer.sh",
         "infrastructure/deploy/tests/test-selfhost-tls-selected-consumer.py",

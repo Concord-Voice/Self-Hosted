@@ -58,6 +58,11 @@ import { createExpressErrorHandler } from './lib/expressErrorHandler.js';
 import { createOriginGate } from './lib/originGate.js';
 import { createAdmissionGate } from './lib/admissionGate.js';
 import { SecurityEventWriter } from './lib/securityEvent.js';
+import {
+  classifySocketDisconnectReason,
+  isForcedDisconnectForSocketData,
+} from './lib/disconnectClassification.js';
+import type { VoiceDisconnectKind } from './lib/disconnectClassification.js';
 import type { EmitSecurityEvent } from './lib/securityEvent.js';
 import {
   createCredentialEpochEjectionAckHandler,
@@ -88,6 +93,13 @@ import {
 } from './lib/enforcementCommand.js';
 import { getIdentityAuthorityReasonCode } from './lib/identityAuthority.js';
 import { enqueueServerEnforcement } from './lib/serverEnforcement.js';
+import { UserSocketIndex } from './lib/userSocketIndex.js';
+import { ControlPlaneEntitlementResolver } from './lib/entitlementResolver.js';
+import {
+  ENTITLEMENT_TIER_CHANGED_MAX_BYTES,
+  ENTITLEMENT_TIER_CHANGED_SUBJECT,
+  TierChangeEnforcer,
+} from './lib/tierChangeEnforcer.js';
 import { handleSetDeafen } from './lib/setDeafen.js';
 import {
   acknowledgeCloseRecvTransport,
@@ -453,6 +465,7 @@ function registerJoinRoomHandler(
     dmJoinFence,
     channelAdmissionFence,
     voiceAuthConnections,
+    tierChangeEnforcer,
     emitSecurityEvent,
     // Required: the per-connection wrapper carries this socket's security-event
     // reporter. A module-level default existed and was unreachable -- the sole
@@ -464,6 +477,7 @@ function registerJoinRoomHandler(
     dmJoinFence: KeyedJoinFence;
     channelAdmissionFence: KeyedJoinFence;
     voiceAuthConnections: VoiceAuthConnections;
+    tierChangeEnforcer?: TierChangeEnforcer;
     emitSecurityEvent: EmitSecurityEvent | undefined;
     withRateLimit: <H extends SocketListener>(
       socket: RateLimitedSocket,
@@ -902,6 +916,7 @@ function registerJoinRoomHandler(
         }
       };
 
+      const joinFence = tierChangeEnforcer?.beginJoin(data.userId);
       try {
         const exactSession: VoiceEnforcementSession = {
           connectionGeneration: voiceAuthConnections.snapshot(connection).target.connectionGeneration,
@@ -932,6 +947,7 @@ function registerJoinRoomHandler(
       } catch (error) {
         emitJoinError(socket, roomId, data.userId, error, callback);
       } finally {
+        joinFence?.finish(admissionCommitted);
         try {
           if (enforcementSession && !admissionCommitted) {
             await voiceAuthConnections.releaseRoom(enforcementSession);
@@ -1127,6 +1143,7 @@ async function main() {
 
   const socketAdmissionGate = createAdmissionGate({
     trustedProxies: config.trustedProxies,
+    required: config.environment === 'production',
     onReject: () => {
       mediaMetrics.incrementAdmissionRejected();
       securityEvents.emit({
@@ -1176,6 +1193,9 @@ async function main() {
     // Down from the 45 s default: this is the window a client holds a socket
     // with zero authentication.
     connectTimeout: 10_000,
+    // Tuned heartbeat bounds dead-peer detection to 10-20s (down from 45s default).
+    pingInterval: 10_000,
+    pingTimeout: 10_000,
     // perMessageDeflate is left at its `false` default DELIBERATELY.
     // Compression on attacker-controlled inbound payloads is a
     // decompression-amplification vector. Do not enable it for "performance".
@@ -1606,6 +1626,49 @@ async function main() {
     { required: true }
   );
 
+  const userSocketIndex = new UserSocketIndex();
+  const entitlementResolver = new ControlPlaneEntitlementResolver({
+    controlPlaneUrl: config.controlPlaneUrl,
+    jwtSecret: config.jwtSecret,
+    nodeBootId: voiceEnforcementNodeBootId,
+  });
+  const tierChangeEnforcer = new TierChangeEnforcer({
+    jwtSecret: config.jwtSecret,
+    roomManager,
+    io,
+    userSocketIndex,
+    resolver: entitlementResolver,
+    emitSecurityEvent: (event) => securityEvents.emit(event),
+  });
+
+  let sawInitialRequiredReady = false;
+  let wasRequiredReady = false;
+  natsService.observeRequiredSubscriptions((ready) => {
+    if (ready) {
+      if (sawInitialRequiredReady && !wasRequiredReady) {
+        void tierChangeEnforcer.reconcileActiveUsers().catch((err) => {
+          logger.error('Failed to reconcile active user entitlements after NATS recovery', {
+            error: err,
+          });
+        });
+      }
+      sawInitialRequiredReady = true;
+    }
+    wasRequiredReady = ready;
+  });
+
+  natsService.subscribe(
+    ENTITLEMENT_TIER_CHANGED_SUBJECT,
+    async (natsData) => {
+      try {
+        await tierChangeEnforcer.handleEnvelope(natsData);
+      } catch (err) {
+        logger.error('Failed to handle entitlements.tier_changed', { error: err });
+      }
+    },
+    { required: true, maxBytes: ENTITLEMENT_TIER_CHANGED_MAX_BYTES }
+  );
+
   // ─── Socket.IO connection handling ───────────────────────────────────
 
   // ponytail: process-local serialization matches single-node room ownership;
@@ -1615,6 +1678,7 @@ async function main() {
 
   io.on('connection', (socket) => {
     const data = socket.data as AuthenticatedSocketData;
+    userSocketIndex.add(data.userId, socket.id);
     let correlationRef = 'correlation_ref_missing';
     try {
       correlationRef = randomUUID().replaceAll('-', '');
@@ -1691,6 +1755,7 @@ async function main() {
       dmJoinFence,
       channelAdmissionFence,
       voiceAuthConnections,
+      tierChangeEnforcer,
       emitSecurityEvent: emitSocketSecurityEvent,
       withRateLimit,
       isShuttingDown: () =>
@@ -2203,7 +2268,7 @@ async function main() {
     // ── leave-room ───────────────────────────────────────────────────
     withRateLimit(socket, 'leave-room', async (_, callback?) => {
       try {
-        await handleLeaveRoom(socket);
+        await handleLeaveRoom(socket, 'explicit');
         if (callback) callback({ success: true });
       } catch (error) {
         logger.error('Error leaving room', { error, userId: data.userId });
@@ -2213,14 +2278,20 @@ async function main() {
 
     // ── disconnect ───────────────────────────────────────────────────
     socket.on('disconnect', async (reason) => {
+      userSocketIndex.remove(data.userId, socket.id);
+      const disconnectKind = classifySocketDisconnectReason(
+        reason,
+        isForcedDisconnectForSocketData(data)
+      );
       logger.info('Client disconnected', {
         socketId: socket.id,
         userId: data.userId,
         reason,
+        disconnectKind,
       });
 
       try {
-        await handleLeaveRoom(socket);
+        await handleLeaveRoom(socket, disconnectKind);
       } catch (error) {
         logger.error('Error during disconnect cleanup', {
           error,
@@ -2231,7 +2302,10 @@ async function main() {
   });
 
   /** Shared cleanup for leave-room and disconnect */
-  async function handleLeaveRoom(socket: Socket) {
+  async function handleLeaveRoom(
+    socket: Socket,
+    disconnectKind: VoiceDisconnectKind = 'explicit'
+  ) {
     const socketData = socket.data as AuthenticatedSocketData;
     const roomId = socketData.roomId;
     const userId = socketData.userId;
@@ -2241,7 +2315,8 @@ async function main() {
     // Start the retained family-aware task once, fencing before any cleanup
     // await. Its native callback owns exact RoomManager teardown.
     const familyRelease = enforcementSession?.connectionGeneration
-      ? voiceAuthConnections.releaseRoom(enforcementSession) : undefined;
+      ? voiceAuthConnections.releaseRoom(enforcementSession, disconnectKind)
+      : undefined;
 
     const releaseEnforcementSession = async () => {
       const session = enforcementSession;
@@ -2287,7 +2362,11 @@ async function main() {
     if (familyRelease) await familyRelease;
     else {
       await roomManager.leaveRoomIfSocketOwned(
-        roomId, userId, socket.id, enforcementSession?.sessionGeneration
+        roomId,
+        userId,
+        socket.id,
+        enforcementSession?.sessionGeneration,
+        disconnectKind
       );
     }
     try {
@@ -2329,6 +2408,7 @@ async function main() {
       io.to(event.roomId).except(event.socketId).emit('user-left', {
         userId: event.userId,
         e2eeEpoch: event.e2eeEpoch,
+        disconnectKind: event.disconnectKind,
       });
     }
 
@@ -2486,7 +2566,7 @@ async function main() {
     await finalPoll;
     if (!shutdownTerminalWork) throw new Error('Shutdown terminal owner unavailable');
     await shutdownTerminalWork;
-    await voiceAuthConnections.terminateAll();
+    await voiceAuthConnections.terminateAll('unclean');
     if (voiceEnforcementReleaseQueue.outstandingCount() !== 0)
       throw new Error('Shutdown retains voice identities');
     // Keep exact subscribers alive through registry release and actual child exit.
@@ -2500,6 +2580,7 @@ async function main() {
     if (shutdownTerminalDeadline) clearTimeout(shutdownTerminalDeadline);
 
     // Close inter-service connections
+    tierChangeEnforcer.close();
     await natsService.close();
     await redisService.close();
 
@@ -2547,7 +2628,7 @@ async function main() {
       // Before the drain: terminateAll() clears `draining` when it settles, and a live
       // sweep would then start new terminal work during the rest of shutdown.
       clearInterval(voiceAuthIdleInterval);
-      shutdownTerminalWork = voiceAuthConnections.terminateAll();
+      shutdownTerminalWork = voiceAuthConnections.terminateAll('unclean');
       enforcementAvailability.stop();
       stopObservingRequiredSubscriptions();
       natsService.stopRequiredSubscriptionRecovery();

@@ -29,6 +29,7 @@ type GrantResult struct {
 	// the engine runs entitlements.OnTierChange AFTER the transaction commits.
 	TierChanged      bool
 	OldTier, NewTier string
+	ChangeVersion    int64
 	// creditQueued is set when the grant became a billing_credit_outbox row
 	// (#2033 D1), for the engine to apply after the commit.
 	creditQueued bool
@@ -226,6 +227,10 @@ func grantPremiumSubscription(ctx context.Context, tx *sql.Tx, userID uuid.UUID,
 	if hasExisting {
 		oldTier = entitlements.TierPremium
 	}
+	changeVersion, err := entitlements.BumpUserEntitlementVersionTx(ctx, tx, userID)
+	if err != nil {
+		return GrantResult{}, fmt.Errorf("redemption: bump entitlement version: %w", err)
+	}
 
 	plural := "month"
 	if months != 1 {
@@ -237,6 +242,7 @@ func grantPremiumSubscription(ctx context.Context, tx *sql.Tx, userID uuid.UUID,
 		TierChanged:    true,
 		OldTier:        oldTier,
 		NewTier:        entitlements.TierPremium,
+		ChangeVersion:  changeVersion,
 	}, nil
 }
 

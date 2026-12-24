@@ -1,6 +1,6 @@
 # SonarQube False Positive Register
 
-> **Split from the Concord-Voice-Alpha register at the repo split (Alpha @771eb3c).** The Legacy section keeps the 26 entries that concern code now in this repo, as decided in Alpha. New decisions for this repo go under Post-migration.
+> **Split from the pre-split repository's register at the repo split (@771eb3c).** The Legacy section keeps the 26 entries that concern code now in this repo, as decided in Alpha. New decisions for this repo go under Post-migration.
 
 | Field          | Value      |
 |----------------|------------|
@@ -62,7 +62,7 @@ across a few hundred PRs rather than audited as a batch. Treat the pre-2026-04-1
 markings as resolved by that incremental work — this register simply does not carry
 their reasoning.
 
-## Legacy (Concord-Voice-Alpha, before the repo split)
+## Legacy (before the repo split)
 
 ### Section 1 — Rule-Calibration Notes
 
@@ -477,6 +477,20 @@ in `Dockerfile.redis-auth-controller` now requires Go 1.27.4. The Go toolchain
 alignment guard passes, and it now also checks that build-time version
 assertion. This records the new pin's evidence; no SonarCloud finding status or
 historical decision was changed.
+
+### Container-image findings (no Sonar status available)
+
+The container scan in `.github/workflows/sonar-container-scan.yml` uploads image
+findings that SonarQube Cloud does not show in this organization's UI or API, so
+they cannot be marked `FALSE_POSITIVE` there and have no issue key. This table
+records the decision instead. Numbering is separate from the rows above.
+
+| # | Date | Finding | Image (exact digest) | Location | Marker | Justification |
+|---|---|---|---|---|---|---|
+| C1 | 2026-12-18 | CVE-2026-123158, `openssh-client 1:9.2p1-2+deb12u10` (Blocker) | `golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f` | `infrastructure/docker/buildkit/Dockerfile:3` (`buildkit-compile` stage) | Claude (owner-approved) | The flaw is in `sshd` built against musl without PAM. Debian's security tracker rates it "unimportant" and says Debian-built binaries are not affected. The package is the latest bookworm build, and the stage only compiles with `--network=none` and never runs `sshd`. The shipped stages are `alpine:3.24`, which do not carry this package. Marked with Mark's explicit approval. Carried over from the Go 1.27.4 image on 2026-12-22 with Mark's approval: same package version, same Debian rating. |
+| C2 | 2026-12-18 | CVE-2026-123158, `openssh-client 1:9.2p1-2+deb12u10` (Blocker) | `golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52` | `infrastructure/docker/minio/Dockerfile:1` (`builder` stage) | Claude (owner-approved) | Same Debian "not affected" reason as C1. The stage only runs `go build`; the shipped image is `ubi9/ubi-micro`, which does not carry this package. Marked with Mark's explicit approval. |
+
+Revisit a row when its digest changes or when Debian changes its rating.
 
 ## Recreation-recovery / drift-guard (retired 2026-11-15)
 

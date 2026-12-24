@@ -37,6 +37,14 @@ type FakeFamilyGuard struct {
 	settings map[string]string
 }
 
+// Reset forgets the transaction-local settings. A driver whose tests run more
+// than one guarded transaction calls it when a transaction begins.
+func (g *FakeFamilyGuard) Reset() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.settings = nil
+}
+
 // Query answers a guard statement; ok is false for any other statement.
 func (g *FakeFamilyGuard) Query(query string, args []driver.NamedValue) (rows driver.Rows, ok bool) {
 	g.mu.Lock()

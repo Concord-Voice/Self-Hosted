@@ -23,6 +23,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
@@ -84,6 +85,7 @@ func fullyWiredErasureService() *users.AccountService {
 	service.SetErasureClearKey(erasureclear.DeriveKey("synthetic-test-secret"))
 	service.SetActivePlanRail(deliverableActivePlanRail())
 	service.SetAudienceFence(websocket.NewHub(nil, nil))
+	service.SetChannelKeyFencer(&rbac.Handler{})
 	return service
 }
 
@@ -184,6 +186,13 @@ func TestGraphPresenceGuardDetectsEachUnwiredConsumer(t *testing.T) {
 		// dispatchQueueDepth times dispatchTimeout rather than by the write, which
 		// is precisely the residual #2992 exists to close. Silent, which is why it
 		// is guarded rather than warned about.
+		// Unwired, an erasure of an account in a server it does not own is
+		// refused, because its channel keys could not be fenced.
+		"erasure channel key fencer": func(c *graphPresenceConsumers) {
+			fresh := fullyWiredErasureService()
+			fresh.SetChannelKeyFencer(nil)
+			c.erasure = fresh
+		},
 		"erasure audience fence": func(c *graphPresenceConsumers) {
 			fresh := fullyWiredErasureService()
 			fresh.SetAudienceFence(nil)

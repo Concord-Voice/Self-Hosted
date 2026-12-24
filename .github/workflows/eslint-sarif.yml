@@ -42,22 +42,27 @@ on:
       selected-merge-sha:
         type: string
         required: false
+    outputs:
+      sarif-id:
+        description: "Code Scanning upload ID"
+        value: ${{ jobs.eslint.outputs.sarif-id }}
 
-# Least-privilege default; the eslint job elevates to the writes it needs.
+# Least-privilege default; only the upload job elevates.
 permissions:
   contents: read
 
 jobs:
-  eslint:
-    name: ESLint SARIF
+  # Installs and runs code from the scanned revision, so it stays read-only.
+  scan:
+    name: ESLint scan
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
-      # SARIF upload to Code Scanning
-      security-events: write
-      # required by upload-sarif in private repos to read the Actions run status
-      actions: read
+    outputs:
+      # The upload job reads this name: a re-run of that job alone has a higher
+      # run_attempt than the scan that made the artifact.
+      sarif-artifact: eslint-sarif-${{ github.run_id }}-${{ github.run_attempt }}
     defaults:
       run:
         working-directory: .
@@ -128,7 +133,7 @@ jobs:
           EXPECTED_SHA: ${{ inputs.selected-merge-sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: 'npm'
@@ -158,7 +163,7 @@ jobs:
           exit "$scan_exit"
 
       - name: Strip in-source-suppressed results from SARIF
-        # always() mirrors the upload step below: ESLint exits non-zero on
+        # always() matches the hand-off step below: ESLint exits non-zero on
         # ERROR-level findings, and the SARIF written just before that exit
         # must still be FILTERED (not raw) before it reaches the upload step,
         # so the filter has to run even when the ESLint step "failed".
@@ -196,22 +201,82 @@ jobs:
             fi
           fi
 
+      - name: Hand the SARIF to the upload job
+        # always(): ESLint exits non-zero exactly when the SARIF holds findings.
+        if: always() && (!inputs.external-verdict || steps.revision.outcome == 'success')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eslint-sarif-${{ github.run_id }}-${{ github.run_attempt }}
+          path: eslint-results.sarif
+          if-no-files-found: error
+          retention-days: 1
+
+  # Holds the Code Scanning write token. It must never install or run code from
+  # the scanned revision; the checkout only lets upload-sarif read source lines.
+  eslint:
+    name: ESLint SARIF
+    needs: scan
+    # A failed ordinary scan still uploads its findings. A protected scan reports
+    # findings without failing, so there a failure means no trustworthy result.
+    if: ${{ !cancelled() && (!inputs.external-verdict || needs.scan.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sarif-id: ${{ steps.upload-sarif.outputs.sarif-id }}
+    permissions:
+      contents: read
+      # SARIF upload to Code Scanning
+      security-events: write
+      # required by upload-sarif in private repos to read the Actions run status
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.external-verdict && inputs.selected-merge-sha || '' }}
+          persist-credentials: false
+
+      - name: Confirm protected scan checkout
+        if: inputs.external-verdict
+        env:
+          EXPECTED_SHA: ${{ inputs.selected-merge-sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Download the SARIF
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.scan.outputs.sarif-artifact }}
+          path: ${{ runner.temp }}/eslint-sarif
+
+      - name: Accept only ESLint results
+        # The scanned revision can shape this file. Require one JSON document with
+        # one ESLint run, then rebuild it from known keys: upload-sarif keeps a
+        # run's own automationDetails.id over the category input, so the file
+        # could otherwise stand in for another scanner.
+        run: |
+          set -euo pipefail
+          raw="$RUNNER_TEMP/eslint-sarif/eslint-results.sarif"
+          if [ ! -f "$raw" ] || [ -L "$raw" ]; then echo '::error::ESLint SARIF is not a regular file'; exit 1; fi
+          jq -se 'length == 1 and (.[0].runs | type == "array" and length == 1) and .[0].version == "2.1.0" and
+            .[0].runs[0].tool.driver.name == "ESLint" and (.[0].runs[0].results | type == "array")' "$raw" >/dev/null \
+            || { echo '::error::SARIF does not hold exactly one ESLint run'; exit 1; }
+          jq 'def keep($keys): with_entries(select(.key | IN($keys[])));
+            keep(["$schema", "version", "runs"])
+            | .runs[0] |= (keep(["tool", "artifacts", "invocations", "results"])
+                | .tool = {driver: (.tool.driver | keep(["name", "version", "informationUri", "rules"]))})' \
+            "$raw" > "$RUNNER_TEMP/eslint-upload.sarif"
+
       - name: Upload SARIF to Code Scanning
-        # always() is load-bearing: ESLint exits non-zero when ERROR-level
-        # findings exist, and exactly then the SARIF carrying those findings
-        # must still reach Code Scanning so the failure is inspectable in
-        # the Security tab rather than only in the Actions log.
-        if: always() && (!inputs.external-verdict || steps.revision.outcome == 'success') && (inputs.external-verdict || github.event_name != 'pull_request')
+        if: inputs.external-verdict || github.event_name != 'pull_request'
         # Ordinary PR runs scan but do not upload: the protected run owns these
         # categories on the PR merge ref, and the verifier requires its upload to
         # be the latest one there. A later ordinary upload would fail the verdict.
-        # first-party, SHA-pinned for Alpha Code Scanning Gate (#1431).
+        # first-party, SHA-pinned for the Code Scanning Gate (#1431).
         # Keep the trailing version comment bare: dependabot only rewrites that
         # exact shape, so an annotated one silently rots on every bump (#2309).
         id: upload-sarif
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
-          sarif_file: eslint-results.sarif
+          sarif_file: ${{ runner.temp }}/eslint-upload.sarif
           category: eslint
           ref: ${{ inputs.external-verdict && format('refs/pull/{0}/merge', inputs.selected-pr-number) || github.ref }}
           sha: ${{ inputs.external-verdict && inputs.selected-merge-sha || github.sha }}
@@ -236,3 +301,7 @@ jobs:
           path: ${{ runner.temp }}/scan-evidence-eslint.json
           if-no-files-found: error
           retention-days: 1
+
+      - name: Report a failed scan
+        if: needs.scan.result != 'success'
+        run: exit 1

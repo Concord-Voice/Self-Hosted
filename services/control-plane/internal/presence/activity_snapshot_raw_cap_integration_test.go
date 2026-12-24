@@ -14,7 +14,7 @@ import (
 func TestActivitySnapshotCandidateLimitCountsRawRowsBeforeDeduplication(t *testing.T) {
 	db, cleanup := testdb.SetupTestDB(t)
 	defer cleanup()
-	require.NoError(t, testdb.TruncateAllTables(db))
+	require.NoError(t, testdb.TruncateAllTables(testdb.AdminDB(t)))
 	ctx := context.Background()
 	viewerID := testdb.CreateUser(t, db)
 	senderID := testdb.CreateUser(t, db)
@@ -49,7 +49,9 @@ func TestActivitySnapshotCandidateLimitCountsRawRowsBeforeDeduplication(t *testi
 	// the one legitimate viewer membership without weakening shared constraints.
 	// DISTINCT-before-LIMIT collapses these 513 raw candidate rows to one; the
 	// required raw-row guard must observe all 513 before any grouping/dedup.
-	conn, err := db.Conn(ctx)
+	// The runtime role intentionally has no TEMP privilege, so this one
+	// fixture runs on an owner connection that owns the temp table.
+	conn, err := ownerPool(t).Conn(ctx)
 	require.NoError(t, err)
 	defer func() {
 		_, _ = conn.ExecContext(context.Background(), `DROP TABLE IF EXISTS pg_temp.server_members`)

@@ -2,6 +2,7 @@ package servercapabilities_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -112,6 +113,35 @@ func TestGetCapabilities_PartialOAuth_GoogleOnly(t *testing.T) {
 	var resp servercapabilities.Response
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, []string{"google"}, resp.Auth.OAuthProviders)
+}
+
+func TestGetCapabilities_CustomizedSettings(t *testing.T) {
+	const gib = int64(1) << 30
+	limit := func(value int64) string {
+		return fmt.Sprintf(`[{"setting":"attachmentMaxBytes","value":%d,"default":%d}]`, value, gib)
+	}
+	for name, tc := range map[string]struct {
+		cfg  config.Config
+		want string // empty: the key is omitted
+	}{
+		"unset":          {config.Config{InstanceType: "self-hosted"}, ""},
+		"set to default": {config.Config{InstanceType: "self-hosted", UploadMaxSize: gib}, ""},
+		"lowered":        {config.Config{InstanceType: "self-hosted", UploadMaxSize: 50 << 20}, limit(50 << 20)},
+		"raised":         {config.Config{InstanceType: "self-hosted", UploadMaxSize: 2 * gib}, limit(2 * gib)},
+		"hosted":         {config.Config{InstanceType: "saas", UploadMaxSize: 50 << 20}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, c := newTestContext()
+			servercapabilities.NewHandler(&tc.cfg).GetCapabilities(c)
+			var raw map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &raw))
+			got, present := raw["customizedSettings"]
+			require.Equal(t, tc.want != "", present)
+			if present {
+				assert.JSONEq(t, tc.want, string(got))
+			}
+		})
+	}
 }
 
 func TestGetCapabilities_EmptyArraysMarshalNotNull(t *testing.T) {
@@ -482,4 +512,76 @@ func TestGetCapabilities_ExpirationPinnedPolicySupported(t *testing.T) {
 			assert.Equal(t, true, features["expirationPinnedPolicySupported"])
 		})
 	}
+}
+
+func TestGetCapabilities_ServerTagsSupported(t *testing.T) {
+	for _, instance := range []string{"saas", "self-hosted"} {
+		t.Run(instance, func(t *testing.T) {
+			w, c := newTestContext()
+			servercapabilities.NewHandler(&config.Config{InstanceType: instance}).GetCapabilities(c)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			features, ok := body["features"].(map[string]any)
+			require.True(t, ok, "features object missing")
+
+			rawVal, present := features["serverTagsSupported"]
+			require.True(t, present, "serverTagsSupported key must be explicitly present (non-omitempty)")
+			supported, isBool := rawVal.(bool)
+			require.True(t, isBool, "serverTagsSupported must serialize as a JSON boolean")
+			assert.True(t, supported)
+		})
+	}
+}
+
+// Clients gate the Airspace entry point on this key: a server without the
+// directory routes must not be offered a page that only answers 404.
+func TestGetCapabilities_AirspaceSupported(t *testing.T) {
+	for _, instance := range []string{"saas", "self-hosted"} {
+		t.Run(instance, func(t *testing.T) {
+			w, c := newTestContext()
+			servercapabilities.NewHandler(&config.Config{InstanceType: instance}).GetCapabilities(c)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			features, ok := body["features"].(map[string]any)
+			require.True(t, ok, "features object missing")
+
+			rawVal, present := features["airspaceSupported"]
+			require.True(t, present, "airspaceSupported key must be explicitly present (non-omitempty)")
+			supported, isBool := rawVal.(bool)
+			require.True(t, isBool, "airspaceSupported must serialize as a JSON boolean")
+			assert.True(t, supported)
+		})
+	}
+}
+
+func TestServerCapabilitiesEndpoint_ServerTagsSupported(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+
+	w := ts.DoRequest("GET", "/api/v1/server/capabilities", nil, nil)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var body map[string]any
+	testhelpers.ParseJSON(t, w, &body)
+	features, ok := body["features"].(map[string]any)
+	require.True(t, ok, "features object missing")
+
+	rawVal, present := features["serverTagsSupported"]
+	require.True(t, present, "serverTagsSupported key must be explicitly present")
+	supported, isBool := rawVal.(bool)
+	require.True(t, isBool, "serverTagsSupported must serialize as a JSON boolean")
+	assert.True(t, supported)
+}
+
+func TestGetCapabilities_AdvertisesLinkPreviewPolicySync(t *testing.T) {
+	w, c := newTestContext()
+	servercapabilities.NewHandler(&config.Config{InstanceType: "self-hosted"}).GetCapabilities(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var response servercapabilities.Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.True(t, response.Features.LinkPreviewPolicySync)
 }

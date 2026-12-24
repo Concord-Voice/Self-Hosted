@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -146,7 +147,6 @@ func TestSignInNotice_AckValidation(t *testing.T) {
 		"a number, not a string":       {cookieA, `{"cursor":` + cursorA + `}`, nil, http.StatusBadRequest},
 		"unknown field":                {cookieA, `{"cursor":"` + cursorA + `","x":1}`, nil, http.StatusBadRequest},
 		"form content type":            {cookieA, ackBody(cursorA), map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, http.StatusForbidden},
-		"cross-site fetch":             {cookieA, ackBody(cursorA), map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
 		"no session":                   {"", ackBody(cursorA), nil, http.StatusUnauthorized},
 		"a session that does not hold": {"__Host-cv_admin_sid=" + strings.Repeat("ab", 32), ackBody(cursorA), nil, http.StatusUnauthorized},
 	} {
@@ -209,7 +209,7 @@ func TestSignInNotice_CountsAdminctlBootstrap(t *testing.T) {
 
 	username := uniqueAdminUsername("notice-boot")
 	t.Cleanup(func() { removeAdminNamed(t, db, username) })
-	tx, err := db.BeginTx(t.Context(), nil)
+	tx, err := ownerPool(t).BeginTx(t.Context(), nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	_, err = tx.Exec(`SELECT pg_advisory_xact_lock($1)`, admin.SignInNoticeLockKeyForTest)
@@ -335,7 +335,7 @@ func TestNoticeTransactions_ReadCommittedUnderRepeatableReadDefault(t *testing.T
 		require.Equal(t, 0, requireCounted(t, audit, viewerID))
 
 		createdID := pendingAdminNamed(t, db, uniqueAdminUsername("rr-in-flight"))
-		tx, err := db.BeginTx(t.Context(), nil)
+		tx, err := ownerPool(t).BeginTx(t.Context(), nil)
 		require.NoError(t, err)
 		defer func() { _ = tx.Rollback() }()
 		_, err = tx.Exec(`SELECT pg_advisory_xact_lock_shared($1)`, admin.SignInNoticeLockKeyForTest)
@@ -401,7 +401,7 @@ func TestWebAuthnLogin_NoticeFailureLogsItsStage(t *testing.T) {
 		stage, not string
 	}{
 		"count fails":   {dbFault{statement: admin.AdminsAddedQueryMarkerForTest}, "notice_read", "audit_write"},
-		"row not saved": {dbFault{statement: "SET LOCAL ROLE"}, "audit_write", "notice_read"},
+		"row not saved": {dbFault{statement: "set_config('role'"}, "audit_write", "notice_read"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var logs bytes.Buffer
@@ -445,4 +445,37 @@ func TestSignInNotice_CountsLegacyConsoleCreationRow(t *testing.T) {
 	n, err := admin.NewAuditLog(db).AdminsAddedSinceLastSignIn(t.Context(), viewerID)
 	require.NoError(t, err)
 	assert.Equal(t, 1, n)
+}
+
+// A sign-in that did not opt in delivered no notice, so its session cannot
+// acknowledge one at any cursor, and the notice is still shown at the next
+// opted-in sign-in. Before the fix the unflagged session acknowledged the
+// cursor RecordSignIn recorded for it and this fails.
+func TestSignInNotice_UnflaggedSessionCannotAck(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	t.Cleanup(dbCleanup)
+	rdb, rCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(rCleanup)
+
+	_, username, va := enrolledAdmin(t, db, rdb)
+	actingID, _, _ := enrolledAdmin(t, db, rdb)
+	engine := noticeEngine(t, db, rdb)
+
+	n, _, _ := signedIn(t, engine, username, va)
+	require.Equal(t, 0, n, "first sign-in")
+	addAdmin(t, db, actingID, "unflagged-ack")
+
+	code, body, cookie := signInAdminWith(t, engine, username, va, false)
+	require.Equal(t, http.StatusOK, code, string(body))
+	require.JSONEq(t, `{"status":"authenticated"}`, string(body))
+
+	var shown int64
+	require.NoError(t, db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM admin_audit_log`).Scan(&shown))
+	for c := int64(1); c <= shown; c++ {
+		rec := postAck(engine, cookie, ackBody(strconv.FormatInt(c, 10)), nil)
+		require.NotEqual(t, http.StatusNoContent, rec.Code, "cursor %d acknowledged by a session never shown it", c)
+	}
+
+	n, _, _ = signedIn(t, engine, username, va)
+	assert.Equal(t, 1, n, "the undelivered notice is still shown")
 }

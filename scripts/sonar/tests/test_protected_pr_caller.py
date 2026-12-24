@@ -421,6 +421,33 @@ class CallerTests(unittest.TestCase):
         self.assertEqual(self.opener.call_count, 3)  # DONE was never polled.
         self.sleep.assert_called_once_with(10)  # Only the sleep after RUNNING.
 
+    def test_poll_accepts_a_run_whose_head_commit_message_is_large(self):
+        # A run response embeds main's head commit, message included. A long squash
+        # message on main made every poll larger than 64 KiB and failed every PR.
+        big = Response(200, {**RUN, "status": "completed", "conclusion": "success",
+                             "head_commit": {"message": "x" * 100_000}})
+        opener, _ = self._watch([DISPATCHED, big])
+        self.assertEqual(opener.call_count, 2)
+
+    @staticmethod
+    def _run_of_size(size):
+        """A completed run response whose encoded body is exactly size bytes."""
+        def body(pad):
+            return json.dumps({**RUN, "status": "completed", "conclusion": "success",
+                               "head_commit": {"message": "x" * pad}}).encode()
+        raw = body(size - len(body(0)))
+        assert len(raw) == size
+        return Response(200, raw)
+
+    def test_poll_accepts_a_run_response_of_exactly_the_cap(self):
+        opener, _ = self._watch([DISPATCHED, self._run_of_size(CALLER.MAX_RUN_RESPONSE)])
+        self.assertEqual(opener.call_count, 2)
+
+    def test_poll_rejects_a_run_response_one_byte_over_the_cap(self):
+        with self.assertRaisesRegex(CALLER.Invalid, "size invalid"):
+            self._watch([DISPATCHED, self._run_of_size(CALLER.MAX_RUN_RESPONSE + 1)])
+        self.assertEqual(self.opener.call_count, 2)
+
     def test_poll_malformed_response_fails_without_retry(self):
         for response in (Response(202, RUN), Response(200, b""), Response(200, b"[]")):
             with self.subTest(status=response.status, raw=response.raw), \

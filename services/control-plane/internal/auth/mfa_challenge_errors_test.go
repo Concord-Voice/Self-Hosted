@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,6 +53,9 @@ type mfaMethodsStub struct {
 	upgradeCalls    int
 	upgradeErr      error
 	upgradeSession  string
+	phoneOffer      *PhoneMFAOffer
+	phoneOfferErr   error
+	phoneOfferCalls int
 }
 
 func (s *mfaMethodsStub) IsEnabled(context.Context, string) bool { return true }
@@ -75,6 +80,11 @@ func (s *mfaMethodsStub) GenerateLoginChallenge(_ context.Context, _ string, _ b
 	}
 	return s.challengeTok, "stub-jti", nil
 }
+func (s *mfaMethodsStub) PhoneChallengeOffer(_ context.Context, _ string, _ string, _ bool) (*PhoneMFAOffer, error) {
+	s.phoneOfferCalls++
+	return s.phoneOffer, s.phoneOfferErr
+}
+
 func (s *mfaMethodsStub) GenerateSSOLinkChallenge(context.Context, string, string) (string, string, error) {
 	return "", "", nil
 }
@@ -89,13 +99,13 @@ func (s *mfaMethodsStub) GenerateUpgradeChallenge(_ context.Context, _, refreshS
 func (s *mfaMethodsStub) BeginWebAuthnLogin(context.Context, string, string) (interface{}, error) {
 	return nil, nil
 }
-func (s *mfaMethodsStub) GenerateRecoveryToken(string, string) (string, string, error) {
+func (s *mfaMethodsStub) IssueRecoveryTokenTx(context.Context, *sql.Tx, string, string) (string, string, error) {
 	return "", "", nil
 }
 func (*mfaMethodsStub) GetRecoveryMethods(context.Context, string) ([]string, error) {
 	return nil, nil
 }
-func (*mfaMethodsStub) GenerateRecoveryChallenge(context.Context, string) (string, string, error) {
+func (*mfaMethodsStub) GenerateRecoveryChallenge(context.Context, string, string) (string, string, error) {
 	return "", "", nil
 }
 func (s *mfaMethodsStub) ValidateRecoveryToken(context.Context, string) (*RecoveryClaims, error) {
@@ -220,6 +230,120 @@ func TestHandleMFAChallengeGetEnabledMethodsErrorDegradesHint(t *testing.T) {
 	require.Contains(t, body, "totp", "the selectable method list must still be present")
 	require.NotContains(t, body, "recovery_only_methods",
 		"the recovery-only hint degrades to absent when the superset read fails")
+}
+
+func TestPhoneChallengeOfferUnavailableCases(t *testing.T) {
+	projectionFailure := errors.New("projection unavailable")
+	for _, tc := range []struct {
+		name        string
+		offered     []string
+		recovery    bool
+		offerErr    error
+		wantMethods []string
+		wantErr     string
+		wantCalls   int
+	}{
+		{
+			name:        "no phone method retains ordinary offer without projection",
+			offered:     []string{"totp"},
+			wantMethods: []string{"totp"},
+			wantCalls:   0,
+		},
+		{
+			name:        "nil phone offer retains independent factor",
+			offered:     []string{"totp", "sms"},
+			wantMethods: []string{"totp"},
+			wantCalls:   1,
+		},
+		{
+			name:      "nil phone offer rejects phone-only sign-in",
+			offered:   []string{"sms"},
+			wantErr:   "phone MFA offer unavailable",
+			wantCalls: 1,
+		},
+		{
+			name:      "nil phone offer rejects recovery even with inline factor",
+			offered:   []string{"totp", "sms"},
+			recovery:  true,
+			wantErr:   "phone MFA offer unavailable",
+			wantCalls: 1,
+		},
+		{
+			name:      "projection reader error fails closed",
+			offered:   []string{"totp", "sms"},
+			offerErr:  projectionFailure,
+			wantErr:   "read phone MFA challenge offer",
+			wantCalls: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &mfaMethodsStub{phoneOfferErr: tc.offerErr}
+			h := &Handler{mfaChecker: stub, log: logger.NewWithWriter(io.Discard)}
+
+			offer, methods, err := h.phoneChallengeOffer(context.Background(), "user-1", "jti-1", tc.offered, tc.recovery)
+
+			assert.Nil(t, offer)
+			assert.Equal(t, tc.wantCalls, stub.phoneOfferCalls)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.ErrorContains(t, err, tc.wantErr)
+				assert.Nil(t, methods)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMethods, methods)
+		})
+	}
+}
+
+func TestHandleMFAChallengeCarriesPhoneMFAOffer(t *testing.T) {
+	stub := &mfaMethodsStub{
+		loginMethods:   []string{"totp", "sms"},
+		enabledMethods: []string{"totp", "sms"},
+		challengeTok:   "challenge-token-phone",
+		phoneOffer: &PhoneMFAOffer{
+			MaskedDestination: "+*******0123",
+			Routes:            []string{"text"},
+		},
+	}
+	h := &Handler{mfaChecker: stub, log: logger.NewWithWriter(io.Discard)}
+	c, rec := newMFAChallengeRecorder()
+
+	h.handleMFAChallenge(c.Request.Context(), c, "phone-user", false, "epoch-1", securityevent.AuthPassword)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Equal(t, "challenge-token-phone", body["mfa_challenge_token"])
+	require.Equal(t, []any{"totp", "sms"}, body["methods"])
+	phone, ok := body["phone_mfa"].(map[string]any)
+	require.True(t, ok, "an offered phone factor must carry only its display offer")
+	assert.Equal(t, "+*******0123", phone["masked_destination"])
+	assert.Equal(t, []any{"text"}, phone["routes"])
+	assert.Len(t, phone, 2, "phone_mfa must not disclose factor, operation, provider, or consent identifiers")
+	assert.Equal(t, 1, stub.phoneOfferCalls)
+}
+
+func TestHandleMFAChallengeOmitsPhoneMFAOfferWhenNoPhoneMethodIsOffered(t *testing.T) {
+	stub := &mfaMethodsStub{
+		loginMethods:   []string{"totp"},
+		enabledMethods: []string{"totp"},
+		challengeTok:   "challenge-token-no-phone",
+		phoneOffer: &PhoneMFAOffer{
+			MaskedDestination: "+*******0123",
+			Routes:            []string{"text"},
+		},
+	}
+	h := &Handler{mfaChecker: stub, log: logger.NewWithWriter(io.Discard)}
+	c, rec := newMFAChallengeRecorder()
+
+	h.handleMFAChallenge(c.Request.Context(), c, "totp-user", false, "epoch-1", securityevent.AuthPassword)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.NotContains(t, body, "phone_mfa")
+	assert.Zero(t, stub.phoneOfferCalls, "the factor projection must not run when sms is absent")
 }
 
 func TestHandleMFAChallengeEmitsChallengeRequiredOnlyAfterIssuance(t *testing.T) {
@@ -352,12 +476,42 @@ func TestSuspiciousMachineChallengeEmitsSuccessEvent(t *testing.T) {
 	require.True(t, middleware.NightwatchHandled(c))
 }
 
+func TestPreMFASessionPairedOnlyRefresh(t *testing.T) {
+	enabledAt := time.Now().UTC()
+	db := sql.OpenDB(mfaEnabledAtConnector{enabledAt: enabledAt})
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	// A paired method is usable at primary sign-in but cannot answer an upgrade.
+	stub := &mfaMethodsStub{loginErr: ErrMFAProofUnavailable}
+	h := &Handler{db: db, mfaChecker: stub, log: logger.NewWithWriter(io.Discard)}
+	fresh := models.RefreshToken{UserID: "user-fixture", CreatedAt: enabledAt.Add(time.Second)}
+	c, resp := newMFAChallengeRecorder()
+	require.False(t, preMFABlocked(h, c, fresh))
+	require.Empty(t, resp.Body.String())
+	require.Zero(t, stub.loginCalls)
+	older := fresh
+	older.CreatedAt = enabledAt.Add(-time.Second)
+	c, resp = newMFAChallengeRecorder()
+	require.True(t, preMFABlocked(h, c, older))
+	require.Equal(t, http.StatusInternalServerError, resp.Code)
+	c, resp = newMFAChallengeRecorder()
+	require.True(t, h.handleSuspiciousMachineID(c, fresh))
+	require.Equal(t, http.StatusInternalServerError, resp.Code)
+	require.Equal(t, 2, stub.loginCalls)
+}
+
+func preMFABlocked(h *Handler, c *gin.Context, token models.RefreshToken) bool {
+	_, blocked := h.checkPreMFASessionLock(c, token)
+	return blocked
+}
+
 func TestPreMFASessionRecoveryOnlyMethodsNeedNoUpgrade(t *testing.T) {
 	stub := &mfaMethodsStub{enabledMethods: []string{"backup_code"}}
-	h := &Handler{mfaChecker: stub, log: logger.NewWithWriter(io.Discard)}
+	db := sql.OpenDB(mfaEnabledAtConnector{enabledAt: time.Now().UTC()})
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	h := &Handler{db: db, mfaChecker: stub, log: logger.NewWithWriter(io.Discard)}
 	c, rec := newMFAChallengeRecorder()
 
-	blocked := h.checkPreMFASessionLock(c, models.RefreshToken{UserID: "user-fixture"})
+	_, blocked := h.checkPreMFASessionLock(c, models.RefreshToken{UserID: "user-fixture"})
 
 	require.False(t, blocked, "a pre-MFA session cannot complete an upgrade challenge without a login MFA method")
 	require.Empty(t, rec.Body.String())
@@ -382,7 +536,7 @@ func TestPreMFASessionDependencyFailuresBlockRefresh(t *testing.T) {
 		db      *sql.DB
 		checker *mfaMethodsStub
 	}{
-		{name: "login method lookup", checker: &mfaMethodsStub{loginErr: errors.New("method store unavailable")}},
+		{name: "login method lookup", db: enabledDB, checker: &mfaMethodsStub{loginErr: errors.New("method store unavailable")}},
 		{name: "enablement timestamp lookup", db: missingDB, checker: &mfaMethodsStub{loginMethods: []string{"totp"}}},
 		{name: "challenge issuance", db: enabledDB, checker: &mfaMethodsStub{loginMethods: []string{"totp"}, upgradeErr: errors.New("challenge store unavailable")}},
 		{name: "challenge response", db: enabledDB, checker: &mfaMethodsStub{loginMethods: []string{"totp"}, loginErr: errors.New("method store unavailable"), loginErrAfter: 1, challengeTok: "challenge-token"}},
@@ -393,7 +547,7 @@ func TestPreMFASessionDependencyFailuresBlockRefresh(t *testing.T) {
 			h.SetSecurityEvents(recorder)
 			c, response := newMFAChallengeRecorder()
 
-			blocked := h.checkPreMFASessionLock(c, models.RefreshToken{UserID: "user-fixture", CreatedAt: enabledAt.Add(-time.Hour)})
+			_, blocked := h.checkPreMFASessionLock(c, models.RefreshToken{UserID: "user-fixture", CreatedAt: enabledAt.Add(-time.Hour)})
 
 			require.True(t, blocked, "dependency failures must prevent refresh-token rotation")
 			require.Equal(t, http.StatusInternalServerError, response.Code)
@@ -412,9 +566,9 @@ func TestPreMFASessionBypassIsSessionBoundAndConsumedOnce(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: mini.Addr()})
 	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
 	const sessionID = "session-fixture"
-	require.NoError(t, rdb.Set(context.Background(), MFAUpgradeBypassKey("user-fixture", sessionID), "1", time.Minute).Err())
-
 	enabledAt := time.Now().UTC()
+	require.NoError(t, rdb.Set(context.Background(), MFAUpgradeBypassKey("user-fixture", sessionID), MFAUpgradeBypassValue(enabledAt), time.Minute).Err())
+
 	db := sql.OpenDB(mfaEnabledAtConnector{enabledAt: enabledAt})
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	stub := &mfaMethodsStub{loginMethods: []string{"totp"}, enabledMethods: []string{"totp"}, challengeTok: "challenge-token"}
@@ -424,17 +578,17 @@ func TestPreMFASessionBypassIsSessionBoundAndConsumedOnce(t *testing.T) {
 	attacker, attackerResponse := newMFAChallengeRecorder()
 	attackerToken := token
 	attackerToken.ID = "other-session"
-	require.True(t, h.checkPreMFASessionLock(attacker, attackerToken))
+	require.True(t, preMFABlocked(h, attacker, attackerToken))
 	require.Equal(t, http.StatusForbidden, attackerResponse.Code)
 
 	first, firstResponse := newMFAChallengeRecorder()
-	require.False(t, h.checkPreMFASessionLock(first, token))
+	require.False(t, preMFABlocked(h, first, token))
 	require.Empty(t, firstResponse.Body.String())
 
 	second, secondResponse := newMFAChallengeRecorder()
 	secondRecorder := &securityEventRecorder{}
 	h.SetSecurityEvents(secondRecorder)
-	require.True(t, h.checkPreMFASessionLock(second, token))
+	require.True(t, preMFABlocked(h, second, token))
 	require.Equal(t, http.StatusForbidden, secondResponse.Code)
 	require.Equal(t, []securityevent.Event{{
 		EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess,
@@ -521,4 +675,29 @@ func (r *suspiciousEpochRows) Next(dest []driver.Value) error {
 
 func (*mfaMethodsStub) ValidateRecoveryClaimsTx(context.Context, *sql.Tx, *RecoveryClaims) error {
 	return nil
+}
+
+func TestPhoneChallengeProjectionFailureWithholdsPasswordAndRecoveryChallenges(t *testing.T) {
+	mini := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
+	stub := &mfaMethodsStub{
+		loginMethods: []string{"sms"}, enabledMethods: []string{"sms"},
+		challengeTok: "unsent-challenge", phoneOfferErr: errors.New("offer unavailable"),
+	}
+	h := &Handler{mfaChecker: stub, redis: rdb, log: logger.NewWithWriter(io.Discard)}
+	key := MFAChallengeRememberMeKey("stub-jti")
+	require.NoError(t, mini.Set(key, "true"))
+	c, rec := newMFAChallengeRecorder()
+	require.True(t, h.handleMFAChallenge(t.Context(), c, "user-1", true, "epoch-1", securityevent.AuthPassword))
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	require.NotContains(t, rec.Body.String(), "mfa_challenge_token")
+	require.False(t, mini.Exists(key))
+
+	c, rec = newMFAChallengeRecorder()
+	h.issueRecoveryChallenge(t.Context(), c, "user-1", []string{"totp", "sms"}, "verified@example.test")
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	require.NotContains(t, rec.Body.String(), "mfa_challenge_token")
+	require.NotContains(t, rec.Body.String(), "recovery_token")
+	require.Equal(t, 2, stub.phoneOfferCalls)
 }

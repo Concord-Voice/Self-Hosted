@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -23,7 +22,7 @@ import (
 // duplicate-by-case INSERT is rejected (the same protection, enforced continuously
 // rather than only at migrate time).
 func TestMigration000079_UsernameLowerUniqueIndex(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 
 	t.Run("the LOWER(username) unique index exists", func(t *testing.T) {

@@ -23,6 +23,8 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/api"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/attestation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/startup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
@@ -32,6 +34,8 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/managedredis"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/members"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/migrationrunner"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
@@ -44,6 +48,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage/probe"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/subscriptions"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/updates"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -68,6 +73,7 @@ type controlPlaneSubcommandRunners struct {
 	voiceEnforcementRollout func([]string) int
 	voiceCommandOwner       func([]string) int
 	migrations              func([]string) int
+	phoneMFA                func([]string) int
 }
 
 func dispatchControlPlaneSubcommand(args []string) (int, bool) {
@@ -80,6 +86,7 @@ func dispatchControlPlaneSubcommand(args []string) (int, bool) {
 		migrations: func(a []string) int {
 			return runMigrationsCtl(a, os.Getenv, os.Stdout, os.Stderr)
 		},
+		phoneMFA: runPhoneMFAControl,
 	})
 }
 
@@ -103,13 +110,15 @@ func dispatchControlPlaneSubcommandWithRunners(
 		return runners.voiceCommandOwner(args[2:]), true
 	case "migrations":
 		return runners.migrations(args[2:]), true
+	case "phone-mfa":
+		return runners.phoneMFA(args[2:]), true
 	case "serve":
 		return 0, false
 	default:
 		if args[1] == "" {
 			return 0, false
 		}
-		fmt.Fprintln(os.Stderr, "usage: control-plane [admin|activity-history|storage-probe|voice-enforcement-rollout|voice-command-owner|migrations] ...")
+		fmt.Fprintln(os.Stderr, "usage: control-plane [admin|activity-history|storage-probe|voice-enforcement-rollout|voice-command-owner|migrations|phone-mfa] ...")
 		return 64, true
 	}
 }
@@ -137,6 +146,14 @@ func runControlPlane() (runErr error) {
 	migrationsVerify, err := parseMigrationsMode(os.Getenv("MIGRATIONS_MODE"))
 	if err != nil {
 		return fmt.Errorf("configure migrations: %w", err)
+	}
+	// Loaded before the database opens too: an operator who set
+	// ACCOUNT_AUTHORITY_URLS gets a refusal naming the variable, never a
+	// server running without the client. Unset, this is nil and nothing
+	// below starts.
+	authorityConfig, err := authorityclient.LoadConfig(os.LookupEnv)
+	if err != nil {
+		return fmt.Errorf("configure account authority client: %w", err)
 	}
 
 	// Initialize logger
@@ -170,8 +187,19 @@ func runControlPlane() (runErr error) {
 	defer closeDatabase(db, log)
 
 	// Run migrations, or in verify mode refuse to start unless the schema is
-	// already current for this binary, writing nothing.
-	if err := runStartupMigrations(migrationsVerify,
+	// already current for this binary, writing nothing. In the default mode the
+	// role's rights decide: a role that cannot run migrations (the self-host
+	// runtime role) verifies and then serves as a live control plane, so the
+	// reader and metrics duties below still key on migrationsVerify.
+	startupVerifyOnly, err := resolveStartupMigrations(migrationsVerify, func() (bool, error) {
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), migrationsProbeBudget)
+		defer probeCancel()
+		return database.CanRunMigrations(probeCtx, db)
+	})
+	if err != nil {
+		return fmt.Errorf("run migrations: %w", err)
+	}
+	if err := runStartupMigrations(startupVerifyOnly,
 		func() error { return database.RunMigrations(db) },
 		func() error {
 			verifyCtx, verifyCancel := context.WithTimeout(context.Background(), migrationsStatusBudget)
@@ -260,6 +288,14 @@ func runControlPlane() (runErr error) {
 	// aborts boot: a non-legacy backend that will not construct registers as
 	// unavailable and fails closed only for the rows that name it.
 	storageRegistry := storage.NewRegistry(cfg, storageClient, log)
+	var pilotStorageClient *storage.Client
+	if pilotBackend, ok := cfg.PilotReleasesBackend(); ok {
+		var pilotErr error
+		pilotStorageClient, pilotErr = storage.NewVendorClient(pilotBackend, log)
+		if pilotErr != nil {
+			log.Warn("Pilot releases R2 client disabled due to configuration error", "error", pilotErr)
+		}
+	}
 	purgeReaper := purge.NewReaper(
 		db, log,
 		media.NewDeleterResolver(media.NewRegistryStoreResolver(storageRegistry), mediaStore),
@@ -328,6 +364,8 @@ func runControlPlane() (runErr error) {
 	// nil-checks its receiver and returns ErrReconcilerNotWired — and the worker
 	// never starts, because a failed startup pass aborts before startWorkers.
 	var activePlanReconciler *activepresence.Reconciler
+	var voiceSub *voice.NATSSubscriber
+	entitlementWatermark := api.NewEntitlementWatermark()
 	runtime, startupErr := startActivityHistoryRuntime(activityHistoryRuntimeDependencies{
 		startupContext:      context.Background(),
 		workerContext:       cleanupCtx,
@@ -343,6 +381,7 @@ func runControlPlane() (runErr error) {
 				log,
 				api.RouterDependencies{
 					Store:                mediaStore,
+					PilotStore:           pilotObjectStore(pilotStorageClient),
 					RoomPlacementEnabled: cfg.RoomPlacementEnabled,
 					OpsMetricsReader:     adminMetricsRouterReader,
 					PresenceHistory:      presenceHistoryService,
@@ -355,6 +394,10 @@ func runControlPlane() (runErr error) {
 					RedisRuntime:         redisRuntime,
 					RedisTLSConfig:       redisTLSConfig,
 					WSEventAdmitter:      wsEventAdmitter,
+					EntitlementWatermark: entitlementWatermark,
+					OnVoiceSubscriber: func(sub *voice.NATSSubscriber) {
+						voiceSub = sub
+					},
 				},
 			)
 			if routerErr != nil {
@@ -386,26 +429,41 @@ func runControlPlane() (runErr error) {
 	natsClient := runtime.natsClient
 	waitVoiceCommandTransport := startVoiceCommandTransportWorker(cleanupCtx, db, cfg.NATSUrl, log)
 	waitVoiceCommandOutbox := startVoiceCommandOutboxWorker(cleanupCtx, db, cfg.NATSUrl, log)
+	waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger)
+	if err != nil {
+		cleanupCancel()
+		waitVoiceCommandOutbox()
+		waitVoiceCommandTransport()
+		return fmt.Errorf("start account authority client: %w", err)
+	}
 	defer func() {
 		cleanupCancel()
+		waitAuthorityClient()
 		waitVoiceCommandOutbox()
 		waitVoiceCommandTransport()
 	}()
 	var expirySweeper *expiration.Sweeper
 	var expirationWorkers sync.WaitGroup
+	var bgWG sync.WaitGroup
 	waitActivityHistoryWorkers := runtime.waitWorkers
 	waitTier1ErasureReclaimer := func() {}
 	waitFeedbackScreenshots := func() {}
 	waitBackgroundWorkers := func() {
+		bgWG.Wait()
 		expirationWorkers.Wait()
 		waitActivityHistoryWorkers()
 		waitTier1ErasureReclaimer()
 		waitFeedbackScreenshots()
+		waitAuthorityClient()
 		waitVoiceCommandOutbox()
 		waitVoiceCommandTransport()
 		if voicePermissionEnforcer != nil {
 			voicePermissionEnforcer.Close()
 		}
+	}
+
+	if voiceSub != nil {
+		voiceSub.StartSoftPresenceReaper(cleanupCtx, &bgWG)
 	}
 
 	go runCleanupJob(cleanupCtx, db, redisClient, log, completeExpiredOwnershipTransfers)
@@ -448,7 +506,7 @@ func runControlPlane() (runErr error) {
 	// entitlement Cache is Redis-backed and stateless, so a second instance is
 	// equivalent to the router's).
 	expiryEntCache := entitlements.NewCacheForInstance(redisClient, db, cfg.InstanceType)
-	expiryNotifier := api.NewEntitlementNotifier(hub, log)
+	expiryNotifier := api.NewEntitlementNotifierWithNATS(hub, natsClient, cfg.JWTSecret, entitlementWatermark, log)
 	subscriptions.StartExpirySweepWorker(cleanupCtx, db, log, expiryEntCache, expiryNotifier, subscriptions.DefaultExpirySweepInterval)
 
 	// Reclaims object-store bytes staged by chunked attachment upload sessions
@@ -1099,6 +1157,13 @@ func mediaObjectStore(client *storage.Client) media.ObjectStore {
 	return client
 }
 
+func pilotObjectStore(client *storage.Client) updates.PilotObjectStore {
+	if client == nil {
+		return nil
+	}
+	return client
+}
+
 func initStorageClient(cfg *config.Config, log *logger.Logger) (*storage.Client, error) {
 	if cfg.StorageEndpoint == "" {
 		log.Info("Object storage not configured (STORAGE_ENDPOINT/MINIO_ENDPOINT empty) — media endpoints disabled")
@@ -1153,12 +1218,21 @@ func runCleanupJob(ctx context.Context, db *sql.DB, redisClient *redis.Client, l
 // runCleanup's 30 s: what it has not drained by then waits for the next hour.
 const stepUpSweepBudget = 10 * time.Second
 
+// keptTimeoutSweepBudget is the lapsed kept-timeout sweep's share of
+// runCleanup's 30 s: what it has not removed by then waits for the next hour.
+const keptTimeoutSweepBudget = 5 * time.Second
+
 // loginFamilySweepBudget is the retired login-family evidence sweep's own
 // budget. It is derived from the caller's context rather than runCleanup's
 // 30 s task context, so the tasks before it cannot exhaust it, while parent
 // cancellation and a shorter parent deadline still bind it. What it has not
 // retired by then waits for the next hour.
 const loginFamilySweepBudget = 10 * time.Second
+
+// phoneMFACleanupBudget bounds durable cleanup independently from the earlier
+// hourly jobs. A backlog waits for the next pass rather than extending startup
+// or starving the login-family sweep.
+const phoneMFACleanupBudget = 5 * time.Second
 
 func runCleanup(ctx context.Context, db *sql.DB, redisClient *redis.Client, log *logger.Logger, ownershipCleanup func(context.Context)) {
 	runCleanupWithLoginFamilySweep(ctx, db, redisClient, log, ownershipCleanup, loginfamily.SweepRetiredEvidence)
@@ -1206,16 +1280,41 @@ func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient
 		log.Info("Cleanup: purged expired step-up tokens", logKeyCount, n)
 	}
 
-	// Task 4: Clean stale Redis presence keys
+	// Task 4: Remove kept server timeouts that have passed (migration 000213).
+	// A departed member who never rejoins never reaches restore, the only
+	// other place that drops one. The sweep locks only kept rows, skips a row
+	// a request holds, and runs on its own budget inside taskCtx.
+	keptCtx, keptCancel := context.WithTimeout(taskCtx, keptTimeoutSweepBudget)
+	n, err = members.SweepLapsedKeptTimeouts(keptCtx, db)
+	keptCancel()
+	if err != nil {
+		log.Error("Cleanup: failed to sweep lapsed kept timeouts", "error", err, logKeyCount, n)
+	} else if n > 0 {
+		log.Info("Cleanup: swept lapsed kept timeouts", logKeyCount, n)
+	}
+
+	// Task 5: Clean stale Redis presence keys
 	cleanupStalePresence(taskCtx, redisClient, log)
 
-	// Task 5: Auto-complete expired ownership transfers through the ownership
+	// Task 6: Auto-complete expired ownership transfers through the ownership
 	// handler, which owns its capture-bound authority transaction.
 	if ownershipCleanup != nil {
 		ownershipCleanup(taskCtx)
 	}
 
-	// Task 6: Retire eligible login-family evidence on its own bounded budget.
+	// Task 7: Purge expired durable phone MFA artifacts. This remains active
+	// while phone MFA is disabled so stale enrollment data cannot accumulate;
+	// CleanupExpiredPhoneMFA retains active factors and any unexpired fence.
+	phoneCtx, phoneCancel := context.WithTimeout(taskCtx, phoneMFACleanupBudget)
+	phoneResult, phoneErr := mfa.CleanupExpiredPhoneMFA(phoneCtx, db, mfa.PhoneMFACleanupBatch)
+	phoneCancel()
+	if phoneErr != nil {
+		log.Error("Cleanup: failed to purge expired phone MFA artifacts", "error", phoneErr)
+	} else if phoneResult.Total() > 0 {
+		log.Info("Cleanup: purged expired phone MFA artifacts", logKeyCount, phoneResult.Total())
+	}
+
+	// Task 8: Retire eligible login-family evidence on its own bounded budget.
 	// The adapter owns bounded pages and complete-unit commits.
 	familyCtx, familyCancel := context.WithTimeout(ctx, loginFamilySweepBudget)
 	result, sweepErr := sweep(familyCtx, db, 100)
@@ -1431,12 +1530,45 @@ func cleanupStalePresence(ctx context.Context, redisClient stalePresenceStore, l
 }
 
 const (
-	migrationsCtlUsage       = "usage: control-plane migrations status"
+	migrationsCtlUsage       = "usage: control-plane migrations status|apply"
 	migrationsCtlUnavailable = "migrations status: unavailable"
+	unavailableApplyLine     = "migrations apply: unavailable"
+	schemaAheadApplyLine     = "migrations apply: schema ahead of this image"
 	migrationsStatusBudget   = 15 * time.Second
+	migrationsProbeBudget    = 15 * time.Second
 	migrationsExitNotCurrent = 3
 	migrationsExitUsage      = 64
 )
+
+// errSchemaAheadOfImage marks a database whose recorded version is newer than
+// the newest migration this image carries. Applying would change nothing the
+// image understands, so `migrations apply` refuses it.
+var errSchemaAheadOfImage = errors.New("schema ahead of this image")
+
+// errMigrationsProbe is the fixed startup refusal when the migration rights
+// probe fails. It never wraps the driver error, which can echo the DSN.
+var errMigrationsProbe = errors.New("probe migration rights: unavailable")
+
+// resolveStartupMigrations turns the configured mode into the startup action.
+// Verify mode (the blue/green standby) verifies without probing. Otherwise the
+// role's rights decide: one that can run migrations applies them, one that
+// cannot (the self-host runtime role) only verifies and then serves.
+func resolveStartupMigrations(standbyVerify bool, canRun func() (bool, error)) (verifyOnly bool, err error) {
+	if standbyVerify {
+		return true, nil
+	}
+	ok, err := canRun()
+	if err != nil {
+		return false, errMigrationsProbe
+	}
+	return !ok, nil
+}
+
+// migrationsCtlOps holds the database calls behind `control-plane migrations`.
+type migrationsCtlOps struct {
+	status func(ctx context.Context, dsn string) (migrationrunner.Status, error)
+	apply  func(ctx context.Context, dsn string) (migrationrunner.Status, error)
+}
 
 // parseMigrationsMode reports whether MIGRATIONS_MODE selects verify mode. It
 // accepts exactly "", "apply" or "verify". Anything else, including a case or
@@ -1461,41 +1593,100 @@ func runStartupMigrations(verifyOnly bool, apply func() error, verify func() err
 	return apply()
 }
 
-// runMigrationsCtl serves `control-plane migrations status`. It reads
-// DATABASE_URL directly rather than loading the full configuration.
+// runMigrationsCtl serves `control-plane migrations status|apply`. It reads
+// DATABASE_URL directly rather than loading the full configuration or a
+// dotenv file.
 func runMigrationsCtl(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
-	return runMigrationsCtlWith(args, getenv, stdout, stderr, readMigrationStatus)
+	return runMigrationsCtlWith(args, getenv, stdout, stderr,
+		migrationsCtlOps{status: readMigrationStatus, apply: applyMigrations})
 }
 
-// runMigrationsCtlWith prints the status line and exits 0 when the schema is
-// current and 3 otherwise. Any failure prints one fixed stderr line and exits
-// 1: connection and driver errors can echo the DSN's host, user or password.
+// runMigrationsCtlWith runs one verb. `status` prints the status line and
+// exits 0 when the schema is current and 3 otherwise. `apply` refuses a schema
+// ahead of this image, applies pending migrations, then prints the status line.
+// Any failure prints one fixed stderr line and exits 1: connection and driver
+// errors can echo the DSN's host, user or password.
 func runMigrationsCtlWith(
 	args []string,
 	getenv func(string) string,
 	stdout, stderr io.Writer,
-	status func(ctx context.Context, dsn string) (migrationrunner.Status, error),
+	ops migrationsCtlOps,
 ) int {
-	if len(args) != 1 || args[0] != "status" {
+	if len(args) != 1 || (args[0] != "status" && args[0] != "apply") {
 		return migrationsCtlRefuse(stderr, migrationsCtlUsage, migrationsExitUsage)
+	}
+	unavailable := migrationsCtlUnavailable
+	if args[0] == "apply" {
+		unavailable = unavailableApplyLine
 	}
 	dsn := getenv("DATABASE_URL")
 	if dsn == "" {
-		return migrationsCtlRefuse(stderr, migrationsCtlUnavailable, 1)
+		return migrationsCtlRefuse(stderr, unavailable, 1)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), migrationsStatusBudget)
 	defer cancel()
-	st, err := status(ctx, dsn)
+	st, err := ops.status(ctx, dsn)
 	if err != nil {
-		return migrationsCtlRefuse(stderr, migrationsCtlUnavailable, 1)
+		return migrationsCtlRefuse(stderr, unavailable, 1)
+	}
+	if args[0] == "apply" {
+		if schemaAheadOfImage(st) {
+			return migrationsCtlRefuse(stderr, schemaAheadApplyLine, 1)
+		}
+		st, err = ops.apply(context.Background(), dsn)
+		if errors.Is(err, errSchemaAheadOfImage) {
+			return migrationsCtlRefuse(stderr, schemaAheadApplyLine, 1)
+		}
+		if err != nil {
+			return migrationsCtlRefuse(stderr, unavailable, 1)
+		}
 	}
 	if _, err := fmt.Fprintln(stdout, st.Line()); err != nil {
-		return migrationsCtlRefuse(stderr, migrationsCtlUnavailable, 1)
+		return migrationsCtlRefuse(stderr, unavailable, 1)
 	}
 	if !st.Current() {
 		return migrationsExitNotCurrent
 	}
 	return 0
+}
+
+// schemaAheadOfImage reports a clean recorded version newer than the latest
+// migration this image carries. A dirty schema is left to the runner, which
+// refuses it without touching it.
+func schemaAheadOfImage(st migrationrunner.Status) bool {
+	return st.Initialised && !st.Dirty && st.Version > st.Latest
+}
+
+// applyMigrations opens dsn, re-checks for an ahead schema, applies pending
+// migrations as the connecting role and returns the resulting status.
+func applyMigrations(ctx context.Context, dsn string) (st migrationrunner.Status, err error) {
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		return migrationrunner.Status{}, fmt.Errorf("open database: %w", err)
+	}
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			st = migrationrunner.Status{}
+			err = errors.Join(err, fmt.Errorf("close database: %w", closeErr))
+		}
+	}()
+	beforeCtx, beforeCancel := context.WithTimeout(ctx, migrationsStatusBudget)
+	defer beforeCancel()
+	before, err := database.MigrationStatus(beforeCtx, db)
+	if err != nil {
+		return migrationrunner.Status{}, err
+	}
+	if schemaAheadOfImage(before) {
+		return migrationrunner.Status{}, errSchemaAheadOfImage
+	}
+	// The runner takes no context: a long migration is bounded by the
+	// caller's container timeout, not by the status budget.
+	if err := database.RunMigrations(db); err != nil {
+		return migrationrunner.Status{}, fmt.Errorf("apply migrations: %w", err)
+	}
+	afterCtx, afterCancel := context.WithTimeout(ctx, migrationsStatusBudget)
+	defer afterCancel()
+	return database.MigrationStatus(afterCtx, db)
 }
 
 // migrationsCtlRefuse writes one fixed line to stderr and returns code. A

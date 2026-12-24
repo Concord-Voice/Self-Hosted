@@ -22,6 +22,8 @@ type User struct {
 	CreatedAt         time.Time       `json:"created_at" db:"created_at"`
 	UpdatedAt         time.Time       `json:"updated_at" db:"updated_at"`
 	UsernameChangedAt *time.Time      `json:"username_changed_at,omitempty" db:"username_changed_at"`
+	BadgeServerID     *string         `json:"badge_server_id,omitempty" db:"badge_server_id"`
+	ServerTag         *ServerTag      `json:"server_tag,omitempty" db:"-"`
 
 	// PasswordLoginDisabled stores the account's SSO-only login preference.
 	// SSO registration initializes it; passphrase-confirmed security settings
@@ -64,12 +66,14 @@ func (u *User) addOptionalProfileFields(result map[string]interface{}) {
 // eligibility date uses the acting user's calendar-month entitlement.
 func (u *User) PublicUser(usernameChangeIntervalMonths int) map[string]interface{} {
 	result := map[string]interface{}{
-		"id":             u.ID,
-		"email":          u.Email,
-		"username":       u.Username,
-		"email_verified": u.EmailVerified,
-		"created_at":     u.CreatedAt,
-		"links":          json.RawMessage("[]"),
+		"id":              u.ID,
+		"email":           u.Email,
+		"username":        u.Username,
+		"email_verified":  u.EmailVerified,
+		"created_at":      u.CreatedAt,
+		"links":           json.RawMessage("[]"),
+		"badge_server_id": u.BadgeServerID,
+		"server_tag":      u.ServerTag,
 	}
 	u.addOptionalProfileFields(result)
 	if u.UsernameChangedAt != nil {
@@ -104,6 +108,9 @@ func (u *User) ProfileForOthers() map[string]interface{} {
 		"links":      json.RawMessage("[]"),
 	}
 	u.addOptionalProfileFields(result)
+	if u.ServerTag != nil {
+		result["server_tag"] = u.ServerTag
+	}
 	return result
 }
 

@@ -5,8 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"log"
-	"os"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -19,9 +18,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// testLogOutput is where the standard logger writes by default.
-var testLogOutput = os.Stderr
 
 func TestCache_GetTier_MissReadsThroughAndPopulates(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
@@ -201,15 +197,18 @@ func TestCache_GetTier_DBErrorReturnsFreeAndIsNotCached(t *testing.T) {
 	assert.Empty(t, tier)
 }
 
-// failSetHook fails every SET on the one client it is attached to, leaving
-// reads and every other client alone.
+// failSetHook fails every write (SET, or the generation-checked fill script) on
+// the one client it is attached to, leaving reads and every other client alone.
+// The generation read is a script too, so it fails as well; either failure
+// leaves the fill unwritten.
 type failSetHook struct{ err error }
 
 func (failSetHook) DialHook(next redis.DialHook) redis.DialHook { return next }
 
 func (h failSetHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if cmd.Name() == "set" {
+		switch cmd.Name() {
+		case "set", "eval", "evalsha":
 			return h.err
 		}
 		return next(ctx, cmd)
@@ -234,14 +233,15 @@ func TestCache_GetTierChecked_FailedCacheFillStillReturnsTheLiveTier(t *testing.
 	cache := entitlements.NewCache(client, ts.DB)
 
 	var logged bytes.Buffer
-	log.SetOutput(&logged)
-	t.Cleanup(func() { log.SetOutput(testLogOutput) })
+	prevSlog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(prevSlog) })
 
 	tier, err := cache.GetTierChecked(context.Background(), uid)
 
 	require.NoError(t, err, "a failed cache fill does not fail a successful read")
 	assert.Equal(t, "premium", tier)
-	assert.True(t, strings.Contains(logged.String(), "cache SetTier failed"), "the failed fill is logged: %q", logged.String())
+	assert.True(t, strings.Contains(logged.String(), "failure_class=user_tier_cache_fill"), "the failed fill is logged: %q", logged.String())
 	exists, existsErr := ts.Redis.Exists(context.Background(), "ent:"+uid).Result()
 	require.NoError(t, existsErr)
 	assert.Zero(t, exists, "and nothing was cached")

@@ -142,7 +142,7 @@ jobs:
 
       # No npm cache: a cache entry is state shared between runs, and this job
       # resolves third-party packages.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
 
@@ -330,6 +330,7 @@ jobs:
       - name: Apply the refreshed lockfiles
         run: |
           set -euo pipefail
+          test -z "$(find "$RUNNER_TEMP/flush" ! -type f ! -type d -print -quit)" || { echo "::error::flush artifact holds a non-regular file"; exit 1; }
           cp "$RUNNER_TEMP/flush/package-lock.json" package-lock.json
           cp "$RUNNER_TEMP/flush/client/admin/package-lock.json" client/admin/package-lock.json
           cp "$RUNNER_TEMP/flush/services/media-plane/package-lock.json" services/media-plane/package-lock.json
@@ -337,7 +338,7 @@ jobs:
       # Same App and same pinned action as go-transitive-flush.yml.
       - name: Mint flush App token
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.PUBLIC_MIRROR_APP_CLIENT_ID }}
           private-key: ${{ secrets.PUBLIC_MIRROR_APP_PRIVATE_KEY }}
@@ -346,7 +347,7 @@ jobs:
 
       - name: Open PR
         # Same SHA as go-transitive-flush.yml and refresh-ioc-list.yml.
-        uses: peter-evans/create-pull-request@15733dbdfeedb4f7fdb73d13c6f5ac83b710fab8 # v8.1.2
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           token: ${{ steps.app-token.outputs.token }}
           # Pin BOTH identities, as go-transitive-flush.yml does: the default

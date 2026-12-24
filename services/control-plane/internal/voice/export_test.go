@@ -229,6 +229,7 @@ func (s *NATSSubscriber) RunVoiceLifecycleMutationForTest(
 }
 
 // UpsertServerVoiceParticipantForTest exposes the atomic move for integration tests.
+// It intentionally takes no server ID, so it skips broadcast metadata hydration.
 func (s *NATSSubscriber) UpsertServerVoiceParticipantForTest(
 	ctx context.Context,
 	channelID, senderID uuid.UUID,
@@ -482,7 +483,7 @@ func (s *NATSSubscriber) UseTierViolationQueueForTest(queue string) {
 
 // BroadcastPrivateVoiceLeft exposes the DM "left" broadcaster (#4179).
 func (s *NATSSubscriber) BroadcastPrivateVoiceLeft(conversationID, senderID, callID uuid.UUID) {
-	s.broadcastPrivateVoiceLeft(conversationID, senderID, callID)
+	s.broadcastPrivateVoiceLeft(conversationID, senderID, callID, time.Now())
 }
 
 // BroadcastPrivateVoiceRoomEmpty exposes the DM "room_empty" broadcaster (#4179).
@@ -525,4 +526,68 @@ func (t *TestTempGrantManager) RevokeWithAuthorizationForTest(
 ) (bool, error) {
 	return t.m.revokeTemporaryChannelAccessWithCredential(ctx, serverID, channelID, userID,
 		temporaryGrantAuthorization{guardCredential: guardCredential, authority: authority})
+}
+
+// OrphanTemporaryGrantEligibleForTest evaluates orphanTemporaryGrantEligibleTx
+// inside a short transaction for integration tests verifying temp-SBAC holds.
+func OrphanTemporaryGrantEligibleForTest(ctx context.Context, db *sql.DB, channelID, userID string) (bool, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+	eligible, err := orphanTemporaryGrantEligibleTx(ctx, tx, channelID, userID)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return eligible, nil
+}
+
+// FinalizeOtherScopeSoftDisconnectsForTest exposes cross-scope soft-disconnect
+// cleanup for focused timestamp-fencing integration tests.
+func (s *NATSSubscriber) FinalizeOtherScopeSoftDisconnectsForTest(
+	ctx context.Context,
+	userID, excludeServerChannelID, excludeDMConversationID uuid.UUID,
+	triggerEventAt time.Time,
+) {
+	s.finalizeOtherScopeSoftDisconnects(ctx, userID, excludeServerChannelID, excludeDMConversationID, triggerEventAt)
+}
+
+// FinalizeServerVoiceSoftDisconnectBeforeForTest exposes the timestamp-fenced
+// server soft-disconnect finalizer for integration tests.
+func (s *NATSSubscriber) FinalizeServerVoiceSoftDisconnectBeforeForTest(
+	ctx context.Context,
+	serverID, channelID, userID uuid.UUID,
+	maxLifecycleEventAt time.Time,
+) (bool, error) {
+	return s.finalizeServerVoiceSoftDisconnectWithOptions(ctx, serverID, channelID, userID, softDisconnectFinalizeOptions{
+		maxLifecycleEventAt: maxLifecycleEventAt,
+	})
+}
+
+// FinalizePrivateVoiceSoftDisconnectBeforeForTest exposes the timestamp-fenced
+// DM soft-disconnect finalizer for integration tests.
+func (s *NATSSubscriber) FinalizePrivateVoiceSoftDisconnectBeforeForTest(
+	ctx context.Context,
+	conversationID, userID uuid.UUID,
+	maxLifecycleEventAt time.Time,
+) (bool, error) {
+	return s.finalizePrivateVoiceSoftDisconnectWithOptions(ctx, conversationID, userID, softDisconnectFinalizeOptions{
+		maxLifecycleEventAt: maxLifecycleEventAt,
+	})
+}
+
+// AuditVoiceAnyRankForTest writes one voice_moderation_any_rank row through the production writer.
+func (h *Handler) AuditVoiceAnyRankForTest(ctx context.Context, serverID, actorID, targetID, action string, channelIDs []string, permission rbac.Permission) {
+	h.auditVoiceAnyRank(ctx, voiceAnyRankAudit{serverID: serverID, actorID: actorID, targetID: targetID, action: action, channelIDs: channelIDs, permission: permission})
+}
+
+// AuditVoiceMoveForTest writes one crossed voice_member_moved row through the production writer.
+func (h *Handler) AuditVoiceMoveForTest(ctx context.Context, serverID, actorID, targetID, fromChannelID, toChannelID string) {
+	h.auditVoiceMove(ctx, voiceMoveAudit{serverID: serverID, actorID: actorID, targetID: targetID, fromChannelID: fromChannelID, toChannelID: toChannelID, crossed: true, anyRankUsed: true})
 }

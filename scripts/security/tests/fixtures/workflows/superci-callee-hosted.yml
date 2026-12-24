@@ -1,0 +1,13 @@
+name: Local callee on GitHub-hosted runners
+on:
+  workflow_call:
+    secrets:
+      SIGNING_KEY:
+        required: true
+jobs:
+  sign:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "$KEY" | wc -c
+        env:
+          KEY: ${{ secrets.SIGNING_KEY }}

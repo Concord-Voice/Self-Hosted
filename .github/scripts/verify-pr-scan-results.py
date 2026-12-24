@@ -54,6 +54,9 @@ ANALYSIS_KEYS = frozenset(("codeql_actions", "codeql_go", "codeql_js", "eslint",
 LEGACY_SELECTION_POLICY_SHA = "5fa007d8e1979c3368181dc6f79e3fb1c8235beb"  # pragma: allowlist secret -- public immutable Git commit, not credential
 MAX_REQUESTS = 120
 MAX_BYTES = 12 * 1024 * 1024
+# Local git diff output only: regenerated test fixtures can exceed the HTTP bound.
+# Past it the verdict is still Unknown (fail closed).
+MAX_DIFF_BYTES = 32 * 1024 * 1024
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -462,7 +465,7 @@ def _git_text(args):
                     selector.unregister(key.fileobj)
                     continue
                 size += len(chunk)
-                if size > MAX_BYTES:
+                if size > MAX_DIFF_BYTES:
                     raise Unknown("diff size bound exceeded")
                 if key.fileobj is process.stdout:
                     chunks.append(chunk)
@@ -720,6 +723,13 @@ def _report_ids(reports, selected, run_id, attempt):
     return ids
 
 
+def _confirm_upload_ids(report_ids, jobs):
+    """Each report must name the upload that its own scanner job returned as a job output."""
+    produced = jobs.get("sarif_ids", {})
+    if not isinstance(produced, dict) or any(produced.get(category) != sid for category, sid in report_ids.items()):
+        raise Unknown("upload report differs from the scanner job's upload ID")
+
+
 def _tool_name(analysis):
     tool = analysis.get("tool")
     return tool.get("name") if isinstance(tool, dict) else tool
@@ -816,6 +826,7 @@ def _collect(api, selection, jobs, number, run_id):
         if _time(report["artifact"].get("created_at")) <= attempt_started:
             raise Unknown("current-attempt artifact not after run start")
     report_ids = _report_ids(reports, selected, run_id, attempt)
+    _confirm_upload_ids(report_ids, jobs)
     merge = selection.get("merge_sha")
     merge_base = _base_parent(selection.get("head_sha"), merge)
     merge_base_verified = False

@@ -315,6 +315,8 @@ func submitPatternHolds(d DeviceSubmit) bool {
 		rb, err := DecodeRecoveryBind(d.RecoveryBind)
 		return err == nil && !prior && rb.RequestID == di.RequestID && rb.ExpiresAtMs == di.ExpiresAtMs &&
 			got == submitShape{root: true, actor: true, bind: true}
+	case OpRotateDKX: // reserved (§4.7): admitted here so step 6 refuses it, never 400 malformed
+		return !prior && got == submitShape{root: true, actor: true}
 	}
 	return false
 }

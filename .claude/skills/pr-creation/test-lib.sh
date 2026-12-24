@@ -23,7 +23,7 @@ parse_pr_refs 'Refs #99' | grep -qx "99" || fail "parse_pr_refs missed 99"
 # No hardcoded project-ID default leaks: with PROJECT_ID unset, the project-id resolver must be empty, not PVT_….
 unset PROJECT_ID STATUS_FIELD_ID PRIORITY_FIELD_ID OWNER REPO_NAME
 resolved="$(printf '%s' "${PROJECT_ID:-}")"
-[ -z "$resolved" ] || fail "PROJECT_ID should have no value when unset"
+[[ -z "$resolved" ]] || fail "PROJECT_ID should have no value when unset"
 grep -qE 'PROJECT_ID:-.?PVT_' "$HERE/lib.sh" && fail "hardcoded PROJECT_ID default still present in lib.sh" || true
 
 # Fence bypass: a 4-backtick outer fence wrapping a 3-backtick inner block must NOT leak inner Closes.
@@ -66,11 +66,11 @@ echo "$out5" | grep -qx "555" && fail "parse_pr_closes leaked an indented-fence 
 
 # The bundled taxonomy (namespace headings, no "## Active labels") still yields an allowlist.
 # Source layout (plugins/*/skills/pr-creation) or installed layout (.claude/skills/pr-creation).
-bundled="$HERE/../../../../docs/rules/labels.md"; [ -f "$bundled" ] || bundled="$HERE/../../rules/labels.md"
+bundled="$HERE/../../../../docs/rules/labels.md"; [[ -f "$bundled" ]] || bundled="$HERE/../../rules/labels.md"
 ( out="$(LABELS_FILE="$bundled" LABEL_NAMESPACES="type area" bash -c '
     source "'"$HERE"'/lib.sh"
     printf "type: bug\ntype: nope\n" | validate_against_active_labels 2>/dev/null')" || fail "bundled labels.md should validate"
-  [ "$out" = "type: bug" ] || fail "bundled labels.md allowlist wrong: got '$out'" )
+  [[ "$out" = "type: bug" ]] || fail "bundled labels.md allowlist wrong: got '$out'" )
 
 # Fail-loud: a mutating helper with no project config aborts non-zero.
 ( unset PROJECT_ID STATUS_FIELD_ID

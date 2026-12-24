@@ -79,10 +79,10 @@ Run `ls src/lib/` for the current set. The modules group as follows.
 
 ### Setup
 
-1. **Install dependencies**
+1. **Install dependencies** (compiles the mediasoup worker from source)
 
    ```bash
-   npm install
+   MEDIASOUP_SKIP_WORKER_PREBUILT_DOWNLOAD=true npm install
    ```
 
 2. **Set up environment variables**
@@ -106,6 +106,10 @@ ENVIRONMENT=development
 PORT=3000
 REDIS_URL=redis://:concord_dev_redis@localhost:6379
 CONTROL_PLANE_URL=http://localhost:8080
+
+# The handshake admission budget keys on the client source, so production
+# refuses startup without a valid exact trusted-proxy host route.
+# TRUSTED_PROXIES=127.0.0.1/32
 
 # WebRTC settings. ANNOUNCED_IP is what mediasoup ADVERTISES in ICE
 # candidates -- the sockets bind 0.0.0.0 either way. 127.0.0.1 is correct only

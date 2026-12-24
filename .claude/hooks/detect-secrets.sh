@@ -15,7 +15,7 @@ if ! PROMPT=$(printf '%s' "$INPUT" | jq -r '.prompt // ""'); then
     exit 2
 fi
 
-[ -z "$PROMPT" ] && exit 0
+[[ -z "$PROMPT" ]] && exit 0
 
 # High-confidence secret patterns (specific formats, not just keywords)
 # These match actual secret values, not prose about passwords

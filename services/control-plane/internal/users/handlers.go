@@ -2,6 +2,7 @@
 package users
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
@@ -24,6 +26,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -83,6 +86,12 @@ type ActivitySettingsSuppressor interface {
 	SuppressAllActivityAlreadyGated(context.Context, uuid.UUID) error
 }
 
+// VoiceNSFWEnforcer re-evaluates a user's live voice presence in NSFW channels
+// after their NSFW access preference changes (#718).
+type VoiceNSFWEnforcer interface {
+	RecheckUserNSFW(userID string)
+}
+
 type activityCleanupPhaseContextFactory func(
 	context.Context,
 ) (context.Context, context.CancelFunc)
@@ -105,7 +114,8 @@ type Handler struct {
 	activityCleanupPhaseContextFactory activityCleanupPhaseContextFactory
 	sessionDisconnector                sessionDisconnector
 	mfaVerifier                        MFAVerifier
-	tiers                              entitlements.TierResolver // resolves the acting user's subscription tier (#1298)
+	tiers                              entitlements.TierResolver       // resolves the acting user's subscription tier (#1298)
+	serverTiers                        entitlements.ServerTierResolver // resolves server-axis tiers for worn server tags (#2477)
 	tier1ErasureWake                   func()
 	credFence                          *credepoch.Fence // per-user credential-epoch fence (#2201)
 	tokenPairs                         TokenPairIssuer  // continuation pair for ChangePassword/ReplaceMyKeys (#2201)
@@ -113,7 +123,8 @@ type Handler struct {
 	// graphPresence reconciles already-delivered Rich Presence with the
 	// audience a settings write destroys (#2446). Nil leaves every handler at
 	// its pre-#2446 behaviour.
-	graphPresence presencecapture.GraphPresenceCapture
+	graphPresence     presencecapture.GraphPresenceCapture
+	voiceNSFWEnforcer VoiceNSFWEnforcer
 }
 
 // NewHandler creates a new user handler.
@@ -195,9 +206,71 @@ func (h *Handler) SetActivitySettingsSuppressor(suppressor ActivitySettingsSuppr
 	h.activitySuppressor = suppressor
 }
 
+// SetVoiceNSFWEnforcer injects the enforcer used to evict ineligible live voice
+// sessions when a user disables NSFW access (#718).
+func (h *Handler) SetVoiceNSFWEnforcer(e VoiceNSFWEnforcer) {
+	h.voiceNSFWEnforcer = e
+}
+
+func (h *Handler) enforceNSFWOptOut(ctx context.Context, userID string, requested *bool) {
+	if requested == nil || *requested {
+		return
+	}
+	if h.voiceNSFWEnforcer != nil {
+		h.voiceNSFWEnforcer.RecheckUserNSFW(userID)
+	}
+	if h.hub == nil {
+		return
+	}
+	uid, err := uuid.Parse(userID)
+	if err != nil {
+		return
+	}
+	disconnectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := h.hub.DisconnectRichPresenceClients(disconnectCtx, map[uuid.UUID]bool{uid: true}); err != nil {
+		h.log.Warn("Failed to clear rich-presence projections on NSFW opt-out", "error", err, "user_id", userID)
+	}
+}
+
 // SetTier1ErasureWake requests prompt processing of durable tier-1 cleanup work.
 func (h *Handler) SetTier1ErasureWake(wake func()) {
 	h.tier1ErasureWake = wake
+}
+
+// SetServerTierResolver wires the server-axis tier resolver used to filter
+// user-worn server tags on profile reads and opt-in updates (#2477).
+func (h *Handler) SetServerTierResolver(r entitlements.ServerTierResolver) {
+	h.serverTiers = r
+}
+
+func (h *Handler) getServerTier(ctx context.Context, serverID string) string {
+	if h.serverTiers == nil {
+		return entitlements.TierGroundspeed
+	}
+	return h.serverTiers.GetServerTier(ctx, serverID)
+}
+
+func (h *Handler) loadUserWornServerTag(ctx context.Context, userID string) *models.ServerTag {
+	var badgeMemberServerID, tagText, tagIcon, tagColor sql.NullString
+	err := h.db.QueryRowContext(ctx, `
+		SELECT sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
+		FROM users u
+		LEFT JOIN server_members sm_badge
+			ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		LEFT JOIN servers s_badge
+			ON s_badge.id = sm_badge.server_id
+		WHERE u.id = $1
+	`, userID).Scan(&badgeMemberServerID, &tagText, &tagIcon, &tagColor)
+	if err != nil || !badgeMemberServerID.Valid {
+		return nil
+	}
+	return servertag.FilterForDisplay(ctx, h.serverTiers, servertag.RawTag{
+		ServerID: badgeMemberServerID.String,
+		Text:     tagText,
+		Icon:     tagIcon,
+		Color:    tagColor,
+	})
 }
 
 // GetMe returns the current user's profile
@@ -211,12 +284,19 @@ func (h *Handler) GetMe(c *gin.Context) {
 
 	// Fetch user from database
 	var user models.User
-	err := h.db.QueryRow(
-		`SELECT id, email, username, display_name, bio, avatar_url, header_image_url, color_scheme,
-		        COALESCE(links, '[]'::jsonb),
-		        email_verified, age_verified, created_at, updated_at,
-		        username_changed_at
-		 FROM users WHERE id = $1`,
+	var badgeMemberServerID, tagText, tagIcon, tagColor sql.NullString
+	err := h.db.QueryRowContext(c.Request.Context(),
+		`SELECT u.id, u.email, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
+		        COALESCE(u.links, '[]'::jsonb),
+		        u.email_verified, u.age_verified, u.created_at, u.updated_at,
+		        u.username_changed_at, u.badge_server_id,
+		        sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
+		 FROM users u
+		 LEFT JOIN server_members sm_badge
+		     ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		 LEFT JOIN servers s_badge
+		     ON s_badge.id = sm_badge.server_id
+		 WHERE u.id = $1`,
 		userID,
 	).Scan(
 		&user.ID,
@@ -233,6 +313,11 @@ func (h *Handler) GetMe(c *gin.Context) {
 		&user.CreatedAt,
 		&user.UpdatedAt,
 		&user.UsernameChangedAt,
+		&user.BadgeServerID,
+		&badgeMemberServerID,
+		&tagText,
+		&tagIcon,
+		&tagColor,
 	)
 
 	if err != nil {
@@ -243,6 +328,15 @@ func (h *Handler) GetMe(c *gin.Context) {
 		h.log.Error("Failed to fetch user", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch user"})
 		return
+	}
+
+	if badgeMemberServerID.Valid {
+		user.ServerTag = servertag.FilterForDisplay(c.Request.Context(), h.serverTiers, servertag.RawTag{
+			ServerID: badgeMemberServerID.String,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		})
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -266,12 +360,18 @@ func (h *Handler) GetPublicProfile(c *gin.Context) {
 	}
 
 	var user models.User
+	var badgeMemberServerID, tagText, tagIcon, tagColor sql.NullString
 	err = h.db.QueryRowContext(c.Request.Context(),
 		`SELECT u.id, u.email, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
 		        COALESCE(u.links, '[]'::jsonb),
-		        u.email_verified, u.age_verified, u.created_at, u.updated_at
+		        u.email_verified, u.age_verified, u.created_at, u.updated_at,
+		        sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 		 FROM users u
 		 LEFT JOIN privacy_settings ps ON ps.user_id = u.id
+		 LEFT JOIN server_members sm_badge
+		     ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
+		 LEFT JOIN servers s_badge
+		     ON s_badge.id = sm_badge.server_id
 		 WHERE u.id = $1
 		   AND (
 		     u.id = $2
@@ -302,6 +402,10 @@ func (h *Handler) GetPublicProfile(c *gin.Context) {
 		&user.AgeVerified,
 		&user.CreatedAt,
 		&user.UpdatedAt,
+		&badgeMemberServerID,
+		&tagText,
+		&tagIcon,
+		&tagColor,
 	)
 
 	if err != nil {
@@ -312,6 +416,15 @@ func (h *Handler) GetPublicProfile(c *gin.Context) {
 		h.log.Error("Failed to fetch user profile", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch user profile"})
 		return
+	}
+
+	if badgeMemberServerID.Valid {
+		user.ServerTag = servertag.FilterForDisplay(c.Request.Context(), h.serverTiers, servertag.RawTag{
+			ServerID: badgeMemberServerID.String,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		})
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -431,8 +544,9 @@ func (h *Handler) RevealMyKeys(c *gin.Context) {
 			Severity: securityevent.SeverityMedium, Reason: securityevent.ReasonInvalidCredentials,
 			AuthMethod: securityevent.AuthPassword,
 		})
-		outcome := middleware.RecordAuthFailure(c.Request.Context(), h.redis, c.ClientIP(), middleware.DefaultAuthBanConfig())
-		middleware.MarkAuthFailureOutcome(c, outcome) // a ban it created supersedes the denial
+		if !middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig()) {
+			return
+		}
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCurrentPasswordIncorrect, "code": errCodeInvalidCurrentPassword})
 	default:
 		// err is deliberately not logged: a hash decode failure can embed the
@@ -552,7 +666,8 @@ func (h *Handler) replaceMyKeysCoordinated(
 		c.JSON(status, gin.H{"error": msg})
 		return
 	}
-	mfaCharged, ok := h.chargeDangerousMFA(c, senderID.String(), req.MFACode)
+	charge, ok := h.chargeDangerousMFA(c, senderID.String(), req.MFACode)
+	mfaCharged := charge.Made()
 	if !ok {
 		return
 	}
@@ -586,6 +701,13 @@ func (h *Handler) replaceMyKeysCoordinated(
 	)
 	if err != nil {
 		fenceOp.Rollback(c.Request.Context())
+		if stepup.IsBusy(err) {
+			// End the transaction before the refund's Redis call; the
+			// deferred rollbacks then find it done.
+			h.rollbackKeyReplacement(tx)
+			h.answerBusyStepUp(c, err, charge)
+			return
+		}
 		h.respondKeyReplacementReauthenticationFailure(c, err)
 		return
 	}
@@ -768,14 +890,39 @@ type UpdateProfileRequest struct {
 	HeaderImageURL *string          `json:"header_image_url"`
 	ColorScheme    *string          `json:"color_scheme"`
 	Links          *json.RawMessage `json:"links"`
+	BadgeServerID  json.RawMessage  `json:"badge_server_id"`
 }
 
-// profileUpdateBuilder accumulates SET clauses, arguments, and media keys for
-// the dynamic UPDATE query in UpdateMe. Extracted to reduce cognitive complexity.
+type badgeServerAction int
+
+const (
+	badgeServerAbsent badgeServerAction = iota
+	badgeServerClear
+	badgeServerSet
+)
+
+// profileUpdateBuilder accumulates validated field updates and media keys for
+// the static parameterized UPDATE query in UpdateMe.
 type profileUpdateBuilder struct {
-	setClauses           []string
-	args                 []interface{}
-	argIdx               int
+	setUsername       bool
+	username          string
+	setDisplayName    bool
+	displayName       interface{}
+	setBio            bool
+	bio               interface{}
+	setAvatarURL      bool
+	avatarURL         interface{}
+	setHeaderImageURL bool
+	headerImageURL    interface{}
+	setColorScheme    bool
+	colorScheme       interface{}
+	setLinks          bool
+	links             interface{}
+
+	badgeAction     badgeServerAction
+	badgeServerID   string
+	badgeServerTier string
+
 	profileSlotsToDelete []string
 	usernameChanged      bool
 	// usernameChangeIntervalMonths is the tier-resolved cadence. Set in
@@ -805,14 +952,13 @@ type inlineProfileResend struct {
 }
 
 func newProfileUpdateBuilder() *profileUpdateBuilder {
-	return &profileUpdateBuilder{argIdx: 1}
+	return &profileUpdateBuilder{}
 }
 
-// addClause appends a parameterized SET clause and its argument.
-func (b *profileUpdateBuilder) addClause(column string, val interface{}) {
-	b.setClauses = append(b.setClauses, fmt.Sprintf("%s = $%d", column, b.argIdx))
-	b.args = append(b.args, val)
-	b.argIdx++
+func (b *profileUpdateBuilder) hasChanges() bool {
+	return b.setUsername || b.setDisplayName || b.setBio ||
+		b.setAvatarURL || b.setHeaderImageURL || b.setColorScheme ||
+		b.setLinks || b.badgeAction != badgeServerAbsent
 }
 
 // usernameCadenceMsg renders the tier-aware username cooldown message (#1298).
@@ -873,15 +1019,15 @@ func (h *Handler) validateUsername(b *profileUpdateBuilder, username string, use
 		return http.StatusBadRequest, "Username is already taken"
 	}
 
-	b.addClause("username", normalized)
-	b.setClauses = append(b.setClauses, "username_changed_at = NOW()")
+	b.setUsername = true
+	b.username = normalized
 	b.previousUsername = currentUsername
 	b.usernameChangeIntervalMonths = ent.UsernameChangeIntervalMonths // SQL double-enforcement reuses this value
 	b.usernameChanged = true
 	return 0, ""
 }
 
-// validateDisplayName validates and appends the display_name clause.
+// validateDisplayName validates and records the display_name update.
 func validateDisplayName(b *profileUpdateBuilder, displayName string) (int, string) {
 	if len(displayName) > 100 {
 		return http.StatusBadRequest, "Display name must be at most 100 characters"
@@ -891,11 +1037,12 @@ func validateDisplayName(b *profileUpdateBuilder, displayName string) (int, stri
 	if trimmed == "" {
 		val = nil
 	}
-	b.addClause("display_name", val)
+	b.setDisplayName = true
+	b.displayName = val
 	return 0, ""
 }
 
-// validateBio validates and appends the bio clause.
+// validateBio validates and records the bio update.
 func validateBio(b *profileUpdateBuilder, bio string) (int, string) {
 	if len(bio) > 500 {
 		return http.StatusBadRequest, "Bio must be at most 500 characters"
@@ -905,7 +1052,8 @@ func validateBio(b *profileUpdateBuilder, bio string) (int, string) {
 	if trimmed == "" {
 		val = nil
 	}
-	b.addClause("bio", val)
+	b.setBio = true
+	b.bio = val
 	return 0, ""
 }
 
@@ -962,7 +1110,8 @@ func queueInlineResend(b *profileUpdateBuilder, matchQuery, value, uploadHint st
 // of the stored value, which executeProfileUpdateTransaction decides.
 func validateAvatarURL(b *profileUpdateBuilder, avatarURL string, userID interface{}) (int, string) {
 	if avatarURL == "" {
-		b.addClause("avatar_url", nil)
+		b.setAvatarURL = true
+		b.avatarURL = nil
 		b.profileSlotsToDelete = append(b.profileSlotsToDelete, media.ProfileSlotAvatar)
 		return 0, ""
 	}
@@ -972,15 +1121,17 @@ func validateAvatarURL(b *profileUpdateBuilder, avatarURL string, userID interfa
 	if avatarURL != fmt.Sprintf("/api/v1/media/avatars/%s", userID) {
 		return http.StatusBadRequest, errMsgAvatarURL
 	}
-	b.addClause("avatar_url", avatarURL)
+	b.setAvatarURL = true
+	b.avatarURL = avatarURL
 	return 0, ""
 }
 
-// validateHeaderImageURL validates and appends the header_image_url clause. An
+// validateHeaderImageURL validates and records the header_image_url update. An
 // inline data:image/ value is handled as in validateAvatarURL.
 func validateHeaderImageURL(b *profileUpdateBuilder, headerImageURL string, userID interface{}) (int, string) {
 	if headerImageURL == "" {
-		b.addClause("header_image_url", nil)
+		b.setHeaderImageURL = true
+		b.headerImageURL = nil
 		b.profileSlotsToDelete = append(b.profileSlotsToDelete, media.ProfileSlotBanner)
 		return 0, ""
 	}
@@ -990,7 +1141,8 @@ func validateHeaderImageURL(b *profileUpdateBuilder, headerImageURL string, user
 	if headerImageURL != fmt.Sprintf("/api/v1/media/banners/%s", userID) {
 		return http.StatusBadRequest, errMsgHeaderImageURL
 	}
-	b.addClause("header_image_url", headerImageURL)
+	b.setHeaderImageURL = true
+	b.headerImageURL = headerImageURL
 	return 0, ""
 }
 
@@ -1032,15 +1184,17 @@ func validateLinks(b *profileUpdateBuilder, raw json.RawMessage) (int, string) {
 			return http.StatusBadRequest, "Each link must be at most 500 characters"
 		}
 	}
-	b.addClause("links", string(raw))
+	b.setLinks = true
+	b.links = string(raw)
 	return 0, ""
 }
 
-// validateColorScheme validates and appends the color_scheme clause.
+// validateColorScheme validates and records the color_scheme update.
 func validateColorScheme(b *profileUpdateBuilder, colorScheme string) (int, string) {
 	trimmed := strings.TrimSpace(colorScheme)
 	if trimmed == "" {
-		b.addClause("color_scheme", nil)
+		b.setColorScheme = true
+		b.colorScheme = nil
 		return 0, ""
 	}
 	if len(trimmed) > 200 {
@@ -1050,7 +1204,51 @@ func validateColorScheme(b *profileUpdateBuilder, colorScheme string) (int, stri
 	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
 		return http.StatusBadRequest, "color_scheme must be valid JSON"
 	}
-	b.addClause("color_scheme", trimmed)
+	b.setColorScheme = true
+	b.colorScheme = trimmed
+	return 0, ""
+}
+
+// validateBadgeServerID parses tri-state badge_server_id, verifies membership
+// before touching the entitlement cache (preventing cache pollution and
+// server-existence timing oracles), and resolves the target server's tier
+// BEFORE opening the SQL transaction (no Redis inside tx).
+func (h *Handler) validateBadgeServerID(ctx context.Context, b *profileUpdateBuilder, raw json.RawMessage, userID interface{}) (int, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, ""
+	}
+	if string(trimmed) == "null" {
+		b.badgeAction = badgeServerClear
+		return 0, ""
+	}
+	var serverID string
+	if err := json.Unmarshal(trimmed, &serverID); err != nil || serverID == "" {
+		b.extraResponse = map[string]interface{}{"code": "invalid_badge_server_id"}
+		return http.StatusBadRequest, "Invalid badge_server_id"
+	}
+	parsed, err := uuid.Parse(serverID)
+	if err != nil {
+		b.extraResponse = map[string]interface{}{"code": "invalid_badge_server_id"}
+		return http.StatusBadRequest, "Invalid badge_server_id"
+	}
+	canonicalID := parsed.String()
+	var isMember bool
+	if err := h.db.QueryRowContext(
+		ctx,
+		`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
+		canonicalID, userID,
+	).Scan(&isMember); err != nil {
+		h.log.Error("Failed to pre-check badge server membership", "error", err)
+		return http.StatusInternalServerError, errMsgFailedUpdateProfile
+	}
+	if !isMember {
+		b.extraResponse = map[string]interface{}{"code": "not_server_member"}
+		return http.StatusForbidden, "Not a member of this server"
+	}
+	b.badgeAction = badgeServerSet
+	b.badgeServerID = canonicalID
+	b.badgeServerTier = h.getServerTier(ctx, canonicalID)
 	return 0, ""
 }
 
@@ -1060,8 +1258,8 @@ type profileFieldValidator func(b *profileUpdateBuilder) (int, string)
 
 // buildProfileFields validates all provided profile fields and populates the builder.
 // Returns an HTTP status + error message on the first validation failure, or 0/"" on success.
-func (h *Handler) buildProfileFields(b *profileUpdateBuilder, req *UpdateProfileRequest, userID interface{}, ent entitlements.Entitlement) (int, string) {
-	validators := h.collectProfileValidators(req, userID, ent)
+func (h *Handler) buildProfileFields(ctx context.Context, b *profileUpdateBuilder, req *UpdateProfileRequest, userID interface{}, ent entitlements.Entitlement) (int, string) {
+	validators := h.collectProfileValidators(ctx, req, userID, ent)
 	for _, v := range validators {
 		if status, msg := v(b); status != 0 {
 			return status, msg
@@ -1071,7 +1269,7 @@ func (h *Handler) buildProfileFields(b *profileUpdateBuilder, req *UpdateProfile
 }
 
 // collectProfileValidators returns a validator for each non-nil field in the request.
-func (h *Handler) collectProfileValidators(req *UpdateProfileRequest, userID interface{}, ent entitlements.Entitlement) []profileFieldValidator {
+func (h *Handler) collectProfileValidators(ctx context.Context, req *UpdateProfileRequest, userID interface{}, ent entitlements.Entitlement) []profileFieldValidator {
 	var validators []profileFieldValidator
 	if req.Username != nil {
 		val := *req.Username
@@ -1115,44 +1313,130 @@ func (h *Handler) collectProfileValidators(req *UpdateProfileRequest, userID int
 			return validateColorScheme(b, val)
 		})
 	}
+	if len(bytes.TrimSpace(req.BadgeServerID)) > 0 {
+		raw := req.BadgeServerID
+		validators = append(validators, func(b *profileUpdateBuilder) (int, string) {
+			return h.validateBadgeServerID(ctx, b, raw, userID)
+		})
+	}
 	return validators
 }
 
-// executeProfileUpdate runs the UPDATE query and scans the result into a User model.
-func (h *Handler) executeProfileUpdate(ctx context.Context, db *sql.Tx, b *profileUpdateBuilder, userID string) (*models.User, int, string) {
-	b.setClauses = append(b.setClauses, "updated_at = NOW()")
+const (
+	updateProfileSQL = `
+		UPDATE users SET
+			username = CASE WHEN $1 THEN $2::text ELSE username END,
+			username_changed_at = CASE WHEN $1 THEN NOW() ELSE username_changed_at END,
+			display_name = CASE WHEN $3 THEN $4::text ELSE display_name END,
+			bio = CASE WHEN $5 THEN $6::text ELSE bio END,
+			avatar_url = CASE WHEN $7 THEN $8::text ELSE avatar_url END,
+			header_image_url = CASE WHEN $9 THEN $10::text ELSE header_image_url END,
+			color_scheme = CASE WHEN $11 THEN $12::text ELSE color_scheme END,
+			links = CASE WHEN $13 THEN $14::jsonb ELSE links END,
+			badge_server_id = CASE WHEN $15 THEN $16::uuid ELSE badge_server_id END,
+			updated_at = NOW()
+		WHERE id = $17
+		RETURNING id, email, username, display_name, bio, avatar_url, header_image_url, color_scheme,
+		          COALESCE(links, '[]'::jsonb),
+		          email_verified, age_verified, created_at, updated_at,
+		          username_changed_at, badge_server_id`
 
-	whereClause := fmt.Sprintf("WHERE id = $%d", b.argIdx)
-	if b.usernameChanged {
-		// Tier double-enforcement: add calendar months to the stored UTC wall
-		// timestamp. PostgreSQL clamps month-end dates, matching
-		// models.UsernameChangeEligibleAt. Explicit UTC avoids session timezone
-		// and daylight-saving differences.
-		whereClause = fmt.Sprintf(
-			"WHERE id = $%d AND (((username_changed_at AT TIME ZONE 'UTC') + make_interval(months => $%d::int)) AT TIME ZONE 'UTC') <= NOW()",
-			b.argIdx, b.argIdx+1,
-		)
+	// Tier double-enforcement: add calendar months to the stored UTC wall
+	// timestamp. PostgreSQL clamps month-end dates, matching
+	// models.UsernameChangeEligibleAt. Explicit UTC avoids session timezone
+	// and daylight-saving differences.
+	updateProfileWithCooldownSQL = `
+		UPDATE users SET
+			username = CASE WHEN $1 THEN $2::text ELSE username END,
+			username_changed_at = CASE WHEN $1 THEN NOW() ELSE username_changed_at END,
+			display_name = CASE WHEN $3 THEN $4::text ELSE display_name END,
+			bio = CASE WHEN $5 THEN $6::text ELSE bio END,
+			avatar_url = CASE WHEN $7 THEN $8::text ELSE avatar_url END,
+			header_image_url = CASE WHEN $9 THEN $10::text ELSE header_image_url END,
+			color_scheme = CASE WHEN $11 THEN $12::text ELSE color_scheme END,
+			links = CASE WHEN $13 THEN $14::jsonb ELSE links END,
+			badge_server_id = CASE WHEN $15 THEN $16::uuid ELSE badge_server_id END,
+			updated_at = NOW()
+		WHERE id = $17
+		  AND (((username_changed_at AT TIME ZONE 'UTC') + make_interval(months => $18::int)) AT TIME ZONE 'UTC') <= NOW()
+		RETURNING id, email, username, display_name, bio, avatar_url, header_image_url, color_scheme,
+		          COALESCE(links, '[]'::jsonb),
+		          email_verified, age_verified, created_at, updated_at,
+		          username_changed_at, badge_server_id`
+)
+
+// validateBadgeServerTx verifies membership, server entitlement, and configured
+// tag tuple under the canonical users -> servers lock order (users row is
+// already locked FOR NO KEY UPDATE by executeProfileUpdateTransaction).
+func (h *Handler) validateBadgeServerTx(ctx context.Context, tx *sql.Tx, b *profileUpdateBuilder, userID string) (servertag.RawTag, int, string) {
+	if b.badgeAction != badgeServerSet {
+		return servertag.RawTag{}, 0, ""
 	}
-	query := fmt.Sprintf( // #nosec G201 -- Safe: setClauses are parameterized, whereClause uses $N placeholders // nosemgrep:concord-go-sql-sprintf
-		`UPDATE users SET %s %s
-		 RETURNING id, email, username, display_name, bio, avatar_url, header_image_url, color_scheme,
-		           COALESCE(links, '[]'::jsonb),
-		           email_verified, age_verified, created_at, updated_at,
-		           username_changed_at`,
-		strings.Join(b.setClauses, ", "), whereClause,
-	)
-	b.args = append(b.args, userID)
+	var tagText, tagIcon, tagColor sql.NullString
+	err := tx.QueryRowContext(ctx, `
+		SELECT s.tag_text, s.tag_icon, s.tag_color
+		FROM server_members sm
+		JOIN servers s ON s.id = sm.server_id
+		WHERE sm.server_id = $1 AND sm.user_id = $2
+		FOR SHARE OF s
+	`, b.badgeServerID, userID).Scan(&tagText, &tagIcon, &tagColor)
+	if errors.Is(err, sql.ErrNoRows) {
+		b.extraResponse = map[string]interface{}{"code": "not_server_member"}
+		return servertag.RawTag{}, http.StatusForbidden, "Not a member of this server"
+	}
+	if err != nil {
+		h.log.Error("Failed to verify badge server membership", "error", err)
+		return servertag.RawTag{}, http.StatusInternalServerError, errMsgFailedUpdateProfile
+	}
+	if !entitlements.ForServer(b.badgeServerTier).AllowServerTag {
+		b.extraResponse = map[string]interface{}{"code": "server_tag_unavailable"}
+		return servertag.RawTag{}, http.StatusForbidden, "This server does not have server tags enabled"
+	}
+	raw := servertag.RawTag{
+		ServerID: b.badgeServerID,
+		Text:     tagText,
+		Icon:     tagIcon,
+		Color:    tagColor,
+	}
+	if !raw.HasCompleteTuple() {
+		b.extraResponse = map[string]interface{}{"code": "server_has_no_tag"}
+		return servertag.RawTag{}, http.StatusBadRequest, "This server has not configured a server tag"
+	}
+	return raw, 0, ""
+}
+
+// executeProfileUpdate runs the static parameterized UPDATE query and scans the result into a User model.
+func (h *Handler) executeProfileUpdate(ctx context.Context, db *sql.Tx, b *profileUpdateBuilder, userID string) (*models.User, int, string) {
+	setBadge := b.badgeAction != badgeServerAbsent
+	var badgeVal interface{}
+	if b.badgeAction == badgeServerSet {
+		badgeVal = b.badgeServerID
+	}
+
+	args := []interface{}{
+		b.setUsername, b.username,
+		b.setDisplayName, b.displayName,
+		b.setBio, b.bio,
+		b.setAvatarURL, b.avatarURL,
+		b.setHeaderImageURL, b.headerImageURL,
+		b.setColorScheme, b.colorScheme,
+		b.setLinks, b.links,
+		setBadge, badgeVal,
+		userID,
+	}
+	query := updateProfileSQL
 	if b.usernameChanged {
-		// $argIdx+1: tier cadence in calendar months, matching the precheck.
-		b.args = append(b.args, b.usernameChangeIntervalMonths)
+		query = updateProfileWithCooldownSQL
+		args = append(args, b.usernameChangeIntervalMonths)
 	}
 
 	var user models.User
-	err := db.QueryRowContext(ctx, query, b.args...).Scan(
+	err := db.QueryRowContext(ctx, query, args...).Scan(
 		&user.ID, &user.Email, &user.Username, &user.DisplayName,
 		&user.Bio, &user.AvatarURL, &user.HeaderImageURL, &user.ColorScheme,
 		&user.Links, &user.EmailVerified, &user.AgeVerified,
 		&user.CreatedAt, &user.UpdatedAt, &user.UsernameChangedAt,
+		&user.BadgeServerID,
 	)
 	if err == nil {
 		return &user, 0, ""
@@ -1172,11 +1456,11 @@ func (h *Handler) executeProfileUpdate(ctx context.Context, db *sql.Tx, b *profi
 
 // executeProfileUpdateTransaction runs the authoritative profile update and
 // atomically records retry evidence for each retired profile-media object.
-func (h *Handler) executeProfileUpdateTransaction(ctx context.Context, req *UpdateProfileRequest, b *profileUpdateBuilder, userID string) (*models.User, int, string) {
+func (h *Handler) executeProfileUpdateTransaction(ctx context.Context, req *UpdateProfileRequest, b *profileUpdateBuilder, userID string) (*models.User, servertag.RawTag, int, string) {
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		h.log.Error("Failed to begin profile update transaction", "error", err)
-		return nil, http.StatusInternalServerError, errMsgFailedUpdateProfile
+		return nil, servertag.RawTag{}, http.StatusInternalServerError, errMsgFailedUpdateProfile
 	}
 	committed := false
 	defer func() {
@@ -1192,39 +1476,44 @@ func (h *Handler) executeProfileUpdateTransaction(ctx context.Context, req *Upda
 		`SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE`, userID,
 	).Scan(&lockedUserID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, http.StatusNotFound, errMsgUserNotFound
+		return nil, servertag.RawTag{}, http.StatusNotFound, errMsgUserNotFound
 	}
 	if err != nil {
 		h.log.Error("Failed to lock profile user", "error", err)
-		return nil, http.StatusInternalServerError, errMsgFailedUpdateProfile
+		return nil, servertag.RawTag{}, http.StatusInternalServerError, errMsgFailedUpdateProfile
 	}
 
 	if status, msg := h.resolveInlineProfileResends(ctx, tx, b, userID); status != 0 {
-		return nil, status, msg
+		return nil, servertag.RawTag{}, status, msg
 	}
 
 	if status, msg := h.validateCanonicalProfileMediaURLs(ctx, req, userID, tx); status != 0 {
-		return nil, status, msg
+		return nil, servertag.RawTag{}, status, msg
+	}
+
+	resolvedBadgeTag, status, msg := h.validateBadgeServerTx(ctx, tx, b, userID)
+	if status != 0 {
+		return nil, servertag.RawTag{}, status, msg
 	}
 
 	for _, profileSlot := range b.profileSlotsToDelete {
 		if err := media.TerminalizeProfileSlot(ctx, tx, userID, profileSlot); err != nil {
 			h.log.Warn("Profile media terminalization failed", "failure_class", "database")
-			return nil, http.StatusInternalServerError, errMsgFailedUpdateProfile
+			return nil, servertag.RawTag{}, http.StatusInternalServerError, errMsgFailedUpdateProfile
 		}
 	}
 
 	user, status, msg := h.executeProfileUpdate(ctx, tx, b, userID)
 	if status != 0 {
-		return nil, status, msg
+		return nil, servertag.RawTag{}, status, msg
 	}
 
 	if err := tx.Commit(); err != nil {
 		h.log.Error("Failed to commit profile update transaction", "error", err)
-		return nil, http.StatusInternalServerError, errMsgFailedUpdateProfile
+		return nil, servertag.RawTag{}, http.StatusInternalServerError, errMsgFailedUpdateProfile
 	}
 	committed = true
-	return user, 0, ""
+	return user, resolvedBadgeTag, 0, ""
 }
 
 // respondProfileError writes a failed profile update, merging the builder's extra
@@ -1258,7 +1547,7 @@ func (h *Handler) UpdateMe(c *gin.Context) {
 	// Resolve the acting user's entitlement set once (server-authoritative, fail-closed
 	// to free on any cache/DB error) and thread it through the field validators (#1298).
 	ent := entitlements.For(h.tiers.GetTier(c.Request.Context(), c.GetString("user_id")))
-	if status, msg := h.buildProfileFields(b, &req, userID, ent); status != 0 {
+	if status, msg := h.buildProfileFields(c.Request.Context(), b, &req, userID, ent); status != 0 {
 		respondProfileError(c, b, status, msg)
 		return
 	}
@@ -1270,18 +1559,19 @@ func (h *Handler) UpdateMe(c *gin.Context) {
 	}
 	// A pending inline re-send is not an empty update: it still has to be checked
 	// against the stored value, and a lone matching re-send is a 200 no-op.
-	if len(b.setClauses) == 0 && len(b.pendingInlineResends) == 0 {
+	if !b.hasChanges() && len(b.pendingInlineResends) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "No fields to update"})
 		return
 	}
 
-	// Captured before the transaction, which appends updated_at to setClauses.
-	changesProfile := len(b.setClauses) > 0
-	user, status, msg := h.executeProfileUpdateTransaction(c.Request.Context(), &req, b, userIDString)
+	changesProfile := b.hasChanges()
+	user, resolvedBadgeTag, status, msg := h.executeProfileUpdateTransaction(c.Request.Context(), &req, b, userIDString)
 	if status != 0 {
 		respondProfileError(c, b, status, msg)
 		return
 	}
+
+	user.ServerTag = h.resolveUpdatedServerTag(c.Request.Context(), user, b, resolvedBadgeTag)
 
 	if len(b.profileSlotsToDelete) != 0 && h.tier1ErasureWake != nil {
 		h.tier1ErasureWake()
@@ -1303,6 +1593,28 @@ func (h *Handler) UpdateMe(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"user": user.PublicUser(ent.UsernameChangeIntervalMonths),
 	})
+}
+
+// resolveUpdatedServerTag populates the current tier-filtered worn server tag
+// after commit so both the HTTP response and profile_updated preserve it even
+// when badge_server_id was omitted.
+func (h *Handler) resolveUpdatedServerTag(
+	ctx context.Context,
+	user *models.User,
+	b *profileUpdateBuilder,
+	resolvedBadgeTag servertag.RawTag,
+) *models.ServerTag {
+	switch b.badgeAction {
+	case badgeServerSet:
+		return servertag.FilterForTier(b.badgeServerTier, resolvedBadgeTag)
+	case badgeServerClear:
+		return nil
+	default:
+		if user.BadgeServerID != nil && *user.BadgeServerID != "" {
+			return h.loadUserWornServerTag(ctx, user.ID)
+		}
+		return nil
+	}
 }
 
 // recordUsernameHistory logs a username change for audit and abuse tracking.
@@ -1403,18 +1715,58 @@ type changePasswordDomainRotation struct {
 	ExpectedVersion int    `json:"expected_version"`
 }
 
-// changePasswordSyncDomains carries the three non-presence password-derived
-// domains. When present, ALL sub-fields are required (all-or-nothing
-// accounting); nil as a whole is the legacy pre-#2200 client path.
+// The original three domains remain required as a group. Older clients omit
+// link_preview_policy, which is safe only if no policy exists under the user lock.
 type changePasswordSyncDomains struct {
 	Preferences        *changePasswordDomainRotation `json:"preferences"`
 	SavedGifs          *changePasswordDomainRotation `json:"saved_gifs"`
 	FriendOrganization *changePasswordDomainRotation `json:"friend_organization"`
+	LinkPreviewPolicy  *changePasswordDomainRotation `json:"link_preview_policy,omitempty"`
+}
+
+// UnmarshalJSON distinguishes legacy omission from null or a missing version.
+// Zero is a deliberate assertion of absence, never the default for a missing field.
+func (d *changePasswordSyncDomains) UnmarshalJSON(data []byte) error {
+	type legacy changePasswordSyncDomains
+	var wire struct {
+		legacy
+		Policy json.RawMessage `json:"link_preview_policy"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*d = changePasswordSyncDomains(wire.legacy)
+	if wire.Policy == nil {
+		return nil
+	}
+	var policy struct {
+		ExpectedVersion *int            `json:"expected_version"`
+		EncryptedData   json.RawMessage `json:"encrypted_data"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(wire.Policy))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&policy); err != nil {
+		return err
+	}
+	if policy.ExpectedVersion == nil {
+		return errors.New("link preview policy version required")
+	}
+	rotation := &changePasswordDomainRotation{ExpectedVersion: *policy.ExpectedVersion}
+	if policy.EncryptedData != nil {
+		if err := json.Unmarshal(policy.EncryptedData, &rotation.EncryptedData); err != nil || rotation.EncryptedData == "" {
+			return errors.New("invalid link preview policy ciphertext")
+		}
+	}
+	d.LinkPreviewPolicy = rotation
+	return nil
 }
 
 func validateChangePasswordDomainRotation(name string, rotation *changePasswordDomainRotation) error {
 	if rotation == nil {
 		return fmt.Errorf("sync_domains.%s is required when sync_domains is present", name)
+	}
+	if name == "link_preview_policy" && (rotation.ExpectedVersion > linkPreviewPolicyMaxVersion || strings.ContainsAny(rotation.EncryptedData, "\r\n")) {
+		return errors.New("invalid link preview policy rotation")
 	}
 	if rotation.ExpectedVersion < 0 {
 		return fmt.Errorf("sync_domains.%s.expected_version must be nonnegative", name)
@@ -1423,7 +1775,11 @@ func validateChangePasswordDomainRotation(name string, rotation *changePasswordD
 		return fmt.Errorf("sync_domains.%s cannot assert absence with encrypted_data", name)
 	}
 	if rotation.EncryptedData != "" {
-		if len(rotation.EncryptedData) > presenceOverrideMaxEncryptedDataBytes {
+		limit := presenceOverrideMaxEncryptedDataBytes
+		if name == "link_preview_policy" {
+			limit = linkPreviewPolicyMaxEncryptedDataBytes
+		}
+		if len(rotation.EncryptedData) > limit {
 			return fmt.Errorf("sync_domains.%s.encrypted_data exceeds size limit", name)
 		}
 		if _, err := base64.StdEncoding.DecodeString(rotation.EncryptedData); err != nil {
@@ -1448,6 +1804,9 @@ func validateChangePasswordSyncDomains(domains *changePasswordSyncDomains) error
 		if err := validateChangePasswordDomainRotation(d.name, d.rotation); err != nil {
 			return err
 		}
+	}
+	if domains.LinkPreviewPolicy != nil {
+		return validateChangePasswordDomainRotation("link_preview_policy", domains.LinkPreviewPolicy)
 	}
 	return nil
 }
@@ -1522,7 +1881,9 @@ func mfaRequiredMessage(purpose stepup.Purpose) string {
 // mfaCharged reports whether chargeDangerousMFA charged this code: a code it
 // did not charge (its probe found no inline factor) is refused for a retry if
 // an inline factor is present under the lock, rather than judged for free.
-// Returns an HTTP status + body on failure.
+// Returns an HTTP status + body on failure. A busy backup-code check also
+// returns its cause, so the caller can refund the charge once the
+// transaction has ended (stepup.RefundIfBusy) and answer 503.
 func (h *Handler) verifyMFAWithLockedUser(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -1530,7 +1891,7 @@ func (h *Handler) verifyMFAWithLockedUser(
 	purpose stepup.Purpose,
 	mfaCode string,
 	mfaCharged bool,
-) (bool, int, gin.H) {
+) (bool, int, gin.H, error) {
 	var enabled bool
 	var methods []string
 	if err := tx.QueryRowContext(ctx,
@@ -1538,36 +1899,40 @@ func (h *Handler) verifyMFAWithLockedUser(
 		uid,
 	).Scan(&enabled, pq.Array(&methods)); err != nil {
 		h.log.Error("MFA state query failed during reauthentication", "error", err)
-		return false, http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}
+		return false, http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
 	}
 	if !enabled {
-		return false, 0, nil
+		return false, 0, nil, nil
 	}
 	if mfaCode == "" {
 		return false, http.StatusForbidden, gin.H{
 			"error":   "mfa_required",
 			"message": mfaRequiredMessage(purpose),
 			"methods": methods,
-		}
+		}, nil
 	}
 	if !mfaCharged {
 		if status, body := h.refuseUnchargedInlineFactorTx(ctx, tx, uid); status != 0 {
-			return false, status, body
+			return false, status, body, nil
 		}
 	}
 	if h.mfaVerifier == nil {
 		h.log.Error("MFA verifier is not configured for MFA-enabled user")
-		return false, http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}
+		return false, http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
 	}
 	valid, mfaErr := h.mfaVerifier.VerifyCodeTx(ctx, tx, uid, purpose, mfaCode)
 	if mfaErr != nil {
+		if stepup.IsBusy(mfaErr) {
+			busy := stepup.BusyError(mfaErr)
+			return false, busy.Status, busy.Body, mfaErr
+		}
 		h.log.Error("MFA verification error during reauthentication", "error", mfaErr)
-		return false, http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}
+		return false, http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed}, nil
 	}
 	if !valid {
-		return false, http.StatusForbidden, gin.H{"error": "Invalid MFA code"}
+		return false, http.StatusForbidden, gin.H{"error": "Invalid MFA code"}, nil
 	}
-	return true, 0, nil
+	return true, 0, nil, nil
 }
 
 // errMsgMFAEnrollmentChanged is the 409 for a code whose pre-transaction
@@ -1595,10 +1960,33 @@ func (h *Handler) refuseUnchargedInlineFactorTx(ctx context.Context, tx *sql.Tx,
 type stepUpReauthenticationError struct {
 	status int
 	body   gin.H
+	// cause is set for a busy backup-code check (stepup.IsBusy), so the
+	// route can refund its charge after the transaction ends.
+	cause error
 }
 
 func (e *stepUpReauthenticationError) Error() string {
 	return fmt.Sprintf("step-up reauthentication failed with status %d", e.status)
+}
+
+func (e *stepUpReauthenticationError) Unwrap() error { return e.cause }
+
+// answerBusyStepUp answers a busy backup-code check: it refunds the shared
+// MFA budget when this request charged it, then writes the retryable 503
+// with Retry-After. It returns false, writing nothing, for any other error.
+// Call it only after the request's transaction has ended: the refund is a
+// Redis call.
+func (h *Handler) answerBusyStepUp(c *gin.Context, err error, charged stepup.Charged) bool {
+	if !stepup.IsBusy(err) {
+		return false
+	}
+	if charged.Made() {
+		if rErr := stepup.RefundIfBusy(c.Request.Context(), err, charged); rErr != nil {
+			h.log.Warn("Could not refund a busy MFA attempt", "error", rErr)
+		}
+	}
+	stepup.BusyError(err).Write(c)
+	return true
 }
 
 // verifyStepUpWithLockedUser is the authoritative reauthentication checkpoint
@@ -1645,9 +2033,9 @@ func (h *Handler) verifyStepUpWithLockedUser(
 		}
 	}
 
-	mfaVerified, status, body := h.verifyMFAWithLockedUser(ctx, tx, userID.String(), purpose, mfaCode, mfaCharged)
+	mfaVerified, status, body, cause := h.verifyMFAWithLockedUser(ctx, tx, userID.String(), purpose, mfaCode, mfaCharged)
 	if status != 0 {
-		return false, &stepUpReauthenticationError{status: status, body: body}
+		return false, &stepUpReauthenticationError{status: status, body: body, cause: cause}
 	}
 	return mfaVerified, nil
 }
@@ -1764,7 +2152,7 @@ func rotatePasswordSyncDomain(
 	return newVersion, nil
 }
 
-// rotateAllPasswordSyncDomains applies each submitted domain rotation in
+// rotateAllPasswordSyncDomains applies the three original sync domains in
 // migration-age lock order (spec #2200 §5), returning resulting versions.
 // A nil domains is the legacy client path.
 //
@@ -1800,6 +2188,29 @@ func rotateAllPasswordSyncDomains(
 		versions[d.name] = version
 	}
 	return versions, nil
+}
+
+var errPolicyClientUpdate = errors.New("password change requires link preview policy support")
+
+// The user lock prevents a concurrent create even when there is no row to lock.
+// Take this domain after presence overrides to preserve migration-age ordering.
+func rotateLinkPreviewPolicy(ctx context.Context, tx *sql.Tx, userID uuid.UUID, domains *changePasswordSyncDomains, versions map[string]int) error {
+	if domains == nil || domains.LinkPreviewPolicy == nil {
+		var present bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM link_preview_policies WHERE user_id = $1)`, userID).Scan(&present); err != nil {
+			return fmt.Errorf("check link preview policy: %w", err)
+		}
+		if present {
+			return errPolicyClientUpdate
+		}
+		return nil
+	}
+	version, err := rotatePasswordSyncDomain(ctx, tx, userID, linkPreviewPolicyBlobConfig, "link_preview_policy", domains.LinkPreviewPolicy)
+	if err != nil {
+		return err
+	}
+	versions["link_preview_policy"] = version
+	return nil
 }
 
 type passwordChangeExecution struct {
@@ -1884,8 +2295,8 @@ func rotateCredentialFamiliesTx(ctx context.Context, tx *sql.Tx, userID uuid.UUI
 // any existing presence-override ciphertext before revoking refresh tokens.
 // Lock order is users first (step-up lock + epoch rotation), then the domain
 // tables by migration age (user_preferences 000016 → saved_gifs 000055 →
-// friend_organization 000075 → presence_override_preferences 000084); any
-// future multi-domain writer must follow the same order (spec #2200 §5).
+// friend_organization 000075 → presence_override_preferences 000084
+// → link_preview_policies 000233). Future writers follow this order (#2200 §5).
 func (h *Handler) executePasswordChange(ctx context.Context, change passwordChangeExecution, fenceOp *credepoch.Op) (passwordChangeOutcome, error) {
 	var outcome passwordChangeOutcome
 	tx, err := h.db.BeginTx(ctx, nil)
@@ -1930,6 +2341,9 @@ func (h *Handler) executePasswordChange(ctx context.Context, change passwordChan
 		return passwordChangeOutcome{}, err
 	}
 	outcome.presenceOverrideVersion = presenceOverrideVersion
+	if err := rotateLinkPreviewPolicy(ctx, tx, change.userID, change.domains, domainVersions); err != nil {
+		return passwordChangeOutcome{}, err
+	}
 	if _, err := tx.ExecContext(
 		ctx,
 		`UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2`,
@@ -1971,6 +2385,13 @@ func (h *Handler) respondChangePasswordError(c *gin.Context, err error) {
 		c.JSON(http.StatusConflict, gin.H{
 			"code":            "presence_override_version_conflict",
 			"current_version": conflict.CurrentVersion,
+		})
+		return
+	}
+	if errors.Is(err, errPolicyClientUpdate) {
+		c.JSON(http.StatusConflict, gin.H{
+			"code":  "client_update_required",
+			"error": "Update your app before changing your password to keep your encrypted link preview settings.",
 		})
 		return
 	}
@@ -2041,7 +2462,8 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 		c.JSON(status, gin.H{"error": msg})
 		return
 	}
-	mfaCharged, ok := h.chargeDangerousMFA(c, parsedUID.String(), req.MFACode)
+	charge, ok := h.chargeDangerousMFA(c, parsedUID.String(), req.MFACode)
+	mfaCharged := charge.Made()
 	if !ok {
 		return
 	}
@@ -2080,6 +2502,10 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 		h.closeCredentialFamilies(c.Request.Context(), outcome.owners)
 	}
 	if err != nil {
+		// executePasswordChange has rolled its transaction back by now.
+		if h.answerBusyStepUp(c, err, charge) {
+			return
+		}
 		h.respondChangePasswordError(c, err)
 		return
 	}
@@ -2115,28 +2541,29 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 // a no-MFA request spend the budget. A factor committed after the probe is
 // refused under the lock (refuseUnchargedInlineFactorTx). It returns whether
 // it charged, and ok=false once it has written a refusal.
-func (h *Handler) chargeDangerousMFA(c *gin.Context, userID, mfaCode string) (charged, ok bool) {
+func (h *Handler) chargeDangerousMFA(c *gin.Context, userID, mfaCode string) (stepup.Charged, bool) {
 	if mfaCode == "" {
-		return false, true
+		return stepup.Charged{}, true
 	}
 	ctx := c.Request.Context()
 	methods, err := stepup.InlineMFAMethods(ctx, h.db, userID)
 	if err != nil {
 		h.log.Error("Failed to read MFA factors before the step-up budget", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationFailed})
-		return false, false
+		return stepup.Charged{}, false
 	}
 	if len(methods) == 0 {
-		return false, true
+		return stepup.Charged{}, true
 	}
-	if e := stepup.Charge(ctx, stepup.DangerousActionBudget(h.redis), userID, mfaCode); e != nil {
+	charged, e := stepup.ChargeAttempt(ctx, stepup.DangerousActionBudget(h.redis), userID, mfaCode)
+	if e != nil {
 		if e.Cause != nil {
 			h.log.Error("MFA budget unavailable", "error", e.Cause)
 		}
 		e.Write(c)
-		return false, false
+		return stepup.Charged{}, false
 	}
-	return true, true
+	return charged, true
 }
 
 // clearDangerousMFA resets the budget after a committed change. It runs on a
@@ -2528,6 +2955,7 @@ type privacySettingsResponse struct {
 	EnableKlipyProxy                    bool   `json:"enable_klipy_proxy"`
 	SharePersonalizationWithGifProvider bool   `json:"share_personalization_with_gif_provider"`
 	RequireAuthBeforePurge              bool   `json:"require_auth_before_purge"`
+	NSFWAccessEnabled                   bool   `json:"nsfw_access_enabled"`
 	AllowFriendRequestsFrom             string `json:"allow_friend_requests_from"`
 	UpdatedAt                           string `json:"updated_at,omitempty"`
 }
@@ -2543,7 +2971,7 @@ func (h *Handler) GetPrivacySettings(c *gin.Context) {
 		SELECT messages_friends_only, messages_server_members, dm_privacy_level, dm_friends_of_friends,
 		       auto_accept_friend_codes, searchable_by_username, searchable_by_email, searchable_by_phone,
 		       allow_embedded_content, load_gifs_automatically, enable_klipy_proxy,
-		       share_personalization_with_gif_provider, require_auth_before_purge,
+		       share_personalization_with_gif_provider, require_auth_before_purge, nsfw_access_enabled,
 		       allow_friend_requests_from, updated_at
 		FROM privacy_settings
 		WHERE user_id = $1
@@ -2551,7 +2979,7 @@ func (h *Handler) GetPrivacySettings(c *gin.Context) {
 		&ps.MessagesFriendsOnly, &ps.MessagesServerMembers, &ps.DMPrivacyLevel, &ps.DMFriendsOfFriends,
 		&ps.AutoAcceptFriendCodes, &ps.SearchableByUsername, &ps.SearchableByEmail, &ps.SearchableByPhone,
 		&ps.AllowEmbeddedContent, &ps.LoadGifsAutomatically, &ps.EnableKlipyProxy,
-		&ps.SharePersonalizationWithGifProvider, &ps.RequireAuthBeforePurge,
+		&ps.SharePersonalizationWithGifProvider, &ps.RequireAuthBeforePurge, &ps.NSFWAccessEnabled,
 		&ps.AllowFriendRequestsFrom, &ps.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -2576,6 +3004,7 @@ func (h *Handler) GetPrivacySettings(c *gin.Context) {
 				// the toggle OFF for every user who has never PATCHed their settings while
 				// their purges kept 403-ing.
 				RequireAuthBeforePurge:  true,
+				NSFWAccessEnabled:       false,
 				AllowFriendRequestsFrom: "mutual_servers",
 			},
 		})
@@ -2610,6 +3039,7 @@ type updatePrivacyRequest struct {
 	EnableKlipyProxy                    *bool `json:"enable_klipy_proxy"`
 	SharePersonalizationWithGifProvider *bool `json:"share_personalization_with_gif_provider"`
 	RequireAuthBeforePurge              *bool `json:"require_auth_before_purge"`
+	NSFWAccessEnabled                   *bool `json:"nsfw_access_enabled"`
 	// #1240. Deliberately *friendRequestMode and NOT *string. The #2765
 	// structural guard bans a bare *string on this struct because that shape is
 	// how a credential would reach buildPrivacyClauses; a named domain type
@@ -2687,6 +3117,7 @@ func buildPrivacyClauses(req *updatePrivacyRequest) ([]string, []interface{}, in
 	addBoolClause("enable_klipy_proxy", req.EnableKlipyProxy)
 	addBoolClause("share_personalization_with_gif_provider", req.SharePersonalizationWithGifProvider)
 	addBoolClause("require_auth_before_purge", req.RequireAuthBeforePurge)
+	addBoolClause("nsfw_access_enabled", req.NSFWAccessEnabled)
 
 	// Validate-then-append, copying dm_privacy_level's SHAPE only. There is no
 	// analogue of its dmPrivacyLegacySync tail here — that is a legacy
@@ -2800,6 +3231,8 @@ type purgeFenceAdmission struct {
 	attempt *stepup.PasswordAttempt
 	// mfaCharged: the shared budget was charged for this request's code.
 	mfaCharged bool
+	// fenceCharge and mfaCharge are the two budget charges, for a busy refund.
+	fenceCharge, mfaCharge stepup.Charged
 	// mfaVerified: the gate verified that code under the lock.
 	mfaVerified bool
 }
@@ -2818,41 +3251,42 @@ func (a *purgeFenceAdmission) settle(ctx context.Context) error {
 // other dangerous gates use). It returns whether it charged, and ok=false once
 // it has written a refusal. A factor committed after the probe is refused
 // under the lock (gatePurgeFenceDisable), so the race buys no free guess.
-func (h *Handler) chargePurgeFenceMFA(ctx context.Context, c *gin.Context, userID, mfaCode string) (charged, ok bool) {
+func (h *Handler) chargePurgeFenceMFA(ctx context.Context, c *gin.Context, userID, mfaCode string) (stepup.Charged, bool) {
 	if mfaCode == "" {
-		return false, true
+		return stepup.Charged{}, true
 	}
 	methods, err := stepup.InlineMFAMethods(ctx, h.db, userID)
 	if err != nil {
 		e := &stepup.Error{Status: http.StatusInternalServerError, Body: gin.H{"error": stepup.ErrMsgVerificationFailed}, Cause: err}
 		h.logPurgeFenceStepUpFailure(e)
 		e.Write(c)
-		return false, false
+		return stepup.Charged{}, false
 	}
 	if len(methods) == 0 {
-		return false, true
+		return stepup.Charged{}, true
 	}
-	if e := stepup.Charge(ctx, stepup.DangerousActionBudget(h.redis), userID, mfaCode); e != nil {
+	charged, e := stepup.ChargeAttempt(ctx, stepup.DangerousActionBudget(h.redis), userID, mfaCode)
+	if e != nil {
 		h.logPurgeFenceStepUpFailure(e)
 		e.Write(c)
-		return false, false
+		return stepup.Charged{}, false
 	}
-	return true, true
+	return charged, true
 }
 
 // allowPurgeFenceStepUp consumes the fail-closed attempt budget before the
 // transaction begins. It writes the budget's 429 (exhausted) or 503 (cannot
 // be evaluated) and returns false when the budget does not admit the request.
-func (h *Handler) allowPurgeFenceStepUp(ctx context.Context, c *gin.Context, userID string) bool {
-	e := h.purgeFenceStepUpBudget().Consume(ctx, userID)
+func (h *Handler) allowPurgeFenceStepUp(ctx context.Context, c *gin.Context, userID string) (stepup.Charged, bool) {
+	charged, e := h.purgeFenceStepUpBudget().ConsumeAttempt(ctx, userID)
 	if e == nil {
-		return true
+		return charged, true
 	}
 	if e.Cause != nil {
 		h.log.Error("Purge-fence step-up budget unavailable", "error", e.Cause)
 	}
 	e.Write(c)
-	return false
+	return stepup.Charged{}, false
 }
 
 // reservePurgeFencePassword counts a supplied purge-fence password against the
@@ -2904,6 +3338,16 @@ func (h *Handler) clearPurgeFenceStepUpAttempts(ctx context.Context, userID stri
 	if err := stepup.DangerousActionBudget(h.redis).Clear(ctx, userID); err != nil {
 		h.log.Warn("Could not reset the shared MFA budget after a successful purge-fence disable",
 			"user_id", userID, "error", err)
+	}
+}
+
+// refundBusyPurgeFence returns the attempts a busy backup-code check charged:
+// the purge fence's own budget, charged on every disable request, and the
+// shared budget only when this request charged it. Call it after the
+// transaction has ended, and only for an IsBusy error.
+func (h *Handler) refundBusyPurgeFence(ctx context.Context, err error, adm *purgeFenceAdmission) {
+	if rErr := stepup.RefundIfBusy(ctx, err, adm.fenceCharge, adm.mfaCharge); rErr != nil {
+		h.log.Warn("Could not refund a busy purge-fence attempt", "error", rErr)
 	}
 }
 
@@ -2997,6 +3441,8 @@ func (h *Handler) logPurgeFenceStepUpFailure(e *stepup.Error) {
 // shape and must not change with the classification.
 const msgFailedUpdatePrivacySettings = "Failed to update privacy settings"
 
+var errNSFWAgeVerificationRequired = errors.New("nsfw age verification required")
+
 // respondPresenceTerminal writes the HTTP shape #2446 §3.6 assigns to a hooked
 // transaction's error. It mirrors internal/friends' copy: same classification,
 // same Retry-After header, the same body message as before, the classification
@@ -3030,15 +3476,30 @@ func (h *Handler) beginPurgeFenceStepUp(
 	if req.RequireAuthBeforePurge == nil || *req.RequireAuthBeforePurge {
 		return false, nil, true
 	}
-	if !h.allowPurgeFenceStepUp(ctx, c, userID) {
+	fenceCharge, admitted := h.allowPurgeFenceStepUp(ctx, c, userID)
+	if !admitted {
 		return true, nil, false
 	}
-	mfaCharged, ok := h.chargePurgeFenceMFA(ctx, c, userID, req.MFACode)
+	mfaCharge, ok := h.chargePurgeFenceMFA(ctx, c, userID, req.MFACode)
 	if !ok {
 		return true, nil, false
 	}
 	attempt, ok := h.reservePurgeFencePassword(ctx, c, userID, req.CurrentPassword)
-	return true, &purgeFenceAdmission{attempt: attempt, mfaCharged: mfaCharged}, ok
+	return true, &purgeFenceAdmission{attempt: attempt, mfaCharged: mfaCharge.Made(), fenceCharge: fenceCharge, mfaCharge: mfaCharge}, ok
+}
+
+func gateNSFWAccessEnableTx(ctx context.Context, tx *sql.Tx, userID string, enabled *bool) error {
+	if enabled == nil || !*enabled {
+		return nil
+	}
+	eligible, err := age.HasNSFWEligibility(ctx, tx, userID)
+	if err != nil {
+		return fmt.Errorf("check nsfw eligibility: %w", err)
+	}
+	if !eligible {
+		return errNSFWAgeVerificationRequired
+	}
+	return nil
 }
 
 // UpdatePrivacySettings updates the current user's privacy settings.
@@ -3131,13 +3592,8 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 	}
 
 	txErr := presencehook.WithGatedTx(ctx, gatedCapture, h.db, h.log, spec, func(tx *sql.Tx) error {
-		if gatedCapture != nil {
-			var lockedUserID string
-			if err := tx.QueryRowContext(ctx,
-				`SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE`, userID,
-			).Scan(&lockedUserID); err != nil {
-				return fmt.Errorf("lock privacy settings actor: %w", err)
-			}
+		if err := lockPrivacyActor(ctx, tx, gatedCapture != nil, userID); err != nil {
+			return err
 		}
 
 		// #2765: disabling require_auth_before_purge requires the same step-up
@@ -3154,6 +3610,12 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 			if err := h.gatePurgeFenceDisable(ctx, c, tx, userID, req.updatePrivacyStepUp, fenceAdmission); err != nil {
 				return err
 			}
+		}
+
+		// Fail closed before ensuring privacy_settings so an ineligible user
+		// requesting nsfw_access_enabled=true receives 403 without writing a row.
+		if err := gateNSFWAccessEnableTx(ctx, tx, userID, req.NSFWAccessEnabled); err != nil {
+			return err
 		}
 
 		// The row-ensuring INSERT runs BEFORE the prior-value read, and that
@@ -3217,7 +3679,7 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 			RETURNING messages_friends_only, messages_server_members, dm_privacy_level, dm_friends_of_friends,
 			          auto_accept_friend_codes, searchable_by_username, searchable_by_email, searchable_by_phone,
 			          allow_embedded_content, load_gifs_automatically, enable_klipy_proxy,
-			          share_personalization_with_gif_provider, require_auth_before_purge,
+			          share_personalization_with_gif_provider, require_auth_before_purge, nsfw_access_enabled,
 			          allow_friend_requests_from, updated_at
 		`, strings.Join(setClauses, ", "))
 
@@ -3225,7 +3687,7 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 			&ps.MessagesFriendsOnly, &ps.MessagesServerMembers, &ps.DMPrivacyLevel, &ps.DMFriendsOfFriends,
 			&ps.AutoAcceptFriendCodes, &ps.SearchableByUsername, &ps.SearchableByEmail, &ps.SearchableByPhone,
 			&ps.AllowEmbeddedContent, &ps.LoadGifsAutomatically, &ps.EnableKlipyProxy,
-			&ps.SharePersonalizationWithGifProvider, &ps.RequireAuthBeforePurge,
+			&ps.SharePersonalizationWithGifProvider, &ps.RequireAuthBeforePurge, &ps.NSFWAccessEnabled,
 			&ps.AllowFriendRequestsFrom, &ps.UpdatedAt,
 		); err != nil {
 			presencehook.Abandon(gatedCapture, plan, presencecapture.CauseWriteFailed)
@@ -3243,16 +3705,7 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 		h.log.Warn("Could not settle a purge-fence password against the lockout", "error", err)
 	}
 	if txErr != nil {
-		// A step-up rejection carries its own status and body and is NOT a
-		// presence-capture failure, so it is classified first and never reaches
-		// respondPresenceTerminal, which replaces the blanket 500 only (#2765).
-		var suErr *stepup.Error
-		if errors.As(txErr, &suErr) {
-			h.logPurgeFenceStepUpFailure(suErr)
-			suErr.Write(c)
-			return
-		}
-		h.respondPresenceTerminal(c, msgFailedUpdatePrivacySettings, txErr)
+		h.respondPrivacyUpdateError(ctx, c, txErr, fenceAdmission)
 		return
 	}
 
@@ -3264,9 +3717,53 @@ func (h *Handler) UpdatePrivacySettings(c *gin.Context) {
 	if disablingPurgeFence {
 		h.clearPurgeFenceStepUpAttempts(ctx, userID, fenceAdmission)
 	}
+	h.enforceNSFWOptOut(ctx, userID, req.NSFWAccessEnabled)
 
 	h.log.Info("Privacy settings updated", "user_id", userID)
 	c.JSON(http.StatusOK, gin.H{"privacy": ps})
+}
+
+// respondPrivacyUpdateError answers UpdatePrivacySettings' transaction error,
+// once the transaction has ended. A step-up rejection carries its own status
+// and body and is NOT a presence-capture failure, so it is classified first
+// and never reaches respondPresenceTerminal, which replaces the blanket 500
+// only (#2765).
+func (h *Handler) respondPrivacyUpdateError(ctx context.Context, c *gin.Context, txErr error, fenceAdmission *purgeFenceAdmission) {
+	if errors.Is(txErr, errNSFWAgeVerificationRequired) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "Age verification (18+) is required to enable NSFW content access",
+			"code":  "nsfw_age_verification_required",
+		})
+		return
+	}
+	var suErr *stepup.Error
+	if !errors.As(txErr, &suErr) {
+		h.respondPresenceTerminal(c, msgFailedUpdatePrivacySettings, txErr)
+		return
+	}
+	// A busy backup-code check judged nothing, and is reached only after the
+	// password verified: give back both attempts this request charged.
+	if fenceAdmission != nil && stepup.IsBusy(suErr) {
+		h.refundBusyPurgeFence(ctx, suErr, fenceAdmission)
+	}
+	h.logPurgeFenceStepUpFailure(suErr)
+	suErr.Write(c)
+}
+
+// lockPrivacyActor takes the actor's users-row lock that a FoF capture needs
+// before its locked read of privacy_settings (users -> privacy_settings ->
+// presence). Without a capture (gated false) it takes nothing.
+func lockPrivacyActor(ctx context.Context, tx *sql.Tx, gated bool, userID string) error {
+	if !gated {
+		return nil
+	}
+	var lockedUserID string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE`, userID,
+	).Scan(&lockedUserID); err != nil {
+		return fmt.Errorf("lock privacy settings actor: %w", err)
+	}
+	return nil
 }
 
 // --- SSO settings endpoints (issue #270) ---
@@ -3344,6 +3841,95 @@ type patchSecurityRequest struct {
 	PasswordLoginDisabled *bool  `json:"password_login_disabled"`
 	TrustSSOSecurity      *bool  `json:"trust_sso_security"`
 	CurrentPassphrase     string `json:"current_passphrase"`
+	MFACode               string `json:"mfa_code"`
+	StepUpToken           string `json:"step_up_token"`
+}
+
+type ssoStepUpRequest struct {
+	Password    string `json:"password"`
+	MFACode     string `json:"mfa_code"`
+	StepUpToken string `json:"step_up_token"`
+}
+
+var ssoStepUpCopy = stepup.Copy{
+	NoFactors:          "No authentication factor is available",
+	CredentialRequired: "Current passphrase is required",
+}
+
+// ssoStepUp carries one request's SSO step-up admission into its locked
+// transaction. mfaCharge is the receipt of chargeDangerousMFA's charge, if any;
+// mfaVerified is set only once the transaction has verified an MFA code, and
+// it alone allows the post-commit budget clear.
+type ssoStepUp struct {
+	attempt     *stepup.PasswordAttempt
+	mfaCharge   stepup.Charged
+	mfaVerified bool
+	password    string
+	mfaCode     string
+}
+
+func (h *Handler) reserveSSOStepUp(c *gin.Context, userID, password string) (*stepup.PasswordAttempt, bool) {
+	attempt, e := stepup.ReserveUserPasswordAttempt(c.Request.Context(), h.db, h.redis, userID, password)
+	if e == nil {
+		return attempt, true
+	}
+	if e.Status == http.StatusLocked {
+		stepup.MarkAccountLocked(c)
+	}
+	e.Write(c)
+	return nil, false
+}
+
+func (h *Handler) verifySSOStepUpTx(
+	ctx context.Context, tx *sql.Tx, userID string, proof *ssoStepUp,
+	purpose stepup.Purpose, epoch string,
+) *stepup.Error {
+	subj, e := stepup.LockSubjectTx(ctx, tx, userID, stepup.LockForNoKeyUpdate, epoch)
+	if e != nil {
+		return e
+	}
+	e = h.verifySSOStepUpLockedTx(ctx, tx, userID, subj, proof, purpose)
+	if stepup.IsBusy(e) {
+		// A busy backup-code check judged nothing. End the transaction first
+		// so the refund's Redis call runs under no lock; the caller's deferred
+		// rollback is then a no-op.
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			h.log.Error("Failed to roll back a busy SSO step-up", "error_class", "rollback")
+		}
+		if err := stepup.RefundIfBusy(ctx, e, proof.mfaCharge); err != nil {
+			h.log.Warn("Could not refund a busy SSO step-up attempt", "error", err)
+		}
+	}
+	return e
+}
+
+func (h *Handler) verifySSOStepUpLockedTx(
+	ctx context.Context, tx *sql.Tx, userID string, subj stepup.Subject, proof *ssoStepUp,
+	purpose stepup.Purpose,
+) *stepup.Error {
+	if e := stepup.VerifyPasswordFactor(proof.attempt, subj, proof.password, ssoStepUpCopy); e != nil {
+		return e
+	}
+	if !subj.MFAEnabled {
+		return nil
+	}
+	// A code the probe found no factor to charge for, against a factor the lock
+	// now shows, would be a free guess: refuse it for a retry, which charges.
+	if proof.mfaCode != "" && !proof.mfaCharge.Made() {
+		return &stepup.Error{Status: http.StatusConflict, Body: gin.H{"error": errMsgMFAEnrollmentChanged}}
+	}
+	if h.mfaVerifier == nil {
+		return &stepup.Error{
+			Status: http.StatusInternalServerError,
+			Body:   gin.H{"error": stepup.ErrMsgVerificationFailed},
+			Cause:  errors.New("SSO step-up MFA verifier is not configured"),
+		}
+	}
+	if e := stepup.VerifyMFAFactorTx(ctx, tx, h.mfaVerifier, userID, purpose, proof.mfaCode, subj.MFAMethods); e != nil {
+		return e
+	}
+	proof.mfaVerified = true
+	return nil
 }
 
 // verifyCurrentPassphrase loads the user's password hash and confirms the
@@ -3392,9 +3978,10 @@ func (h *Handler) verifyCurrentPassphrase(c *gin.Context, userID, plaintext stri
 	return false
 }
 
-// PatchSecurity flips the two SSO-related security flags. Any change requires
-// passphrase confirmation to defend against session-token-replay-driven
-// settings hijack.
+// PatchSecurity flips the two SSO-related security flags. Weakening SSO trust
+// (false -> true) takes a transaction-bound fresh proof; turning it off is an
+// ungated strengthening. The password-login setting retains its passphrase
+// confirmation.
 // PATCH /api/v1/users/me/security
 func (h *Handler) PatchSecurity(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -3403,20 +3990,19 @@ func (h *Handler) PatchSecurity(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
 		return
 	}
-	if req.CurrentPassphrase == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "passphrase_required"})
+	if req.StepUpToken != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
 		return
 	}
-	if !h.verifyCurrentPassphrase(c, userID, req.CurrentPassphrase) {
+	proof, ok := h.admitSecurityPatch(c, userID, req)
+	if !ok {
 		return
 	}
 
 	// Refuse self-hosted disablement before any transaction or identity read.
-	if req.PasswordLoginDisabled != nil && *req.PasswordLoginDisabled { // pragma: allowlist secret
-		if config.IsSelfHostedInstance(h.instanceType) {
-			c.JSON(http.StatusForbidden, gin.H{"error_code": "password_login_required_self_hosted"})
-			return
-		}
+	if req.PasswordLoginDisabled != nil && *req.PasswordLoginDisabled && config.IsSelfHostedInstance(h.instanceType) { // pragma: allowlist secret
+		c.JSON(http.StatusForbidden, gin.H{"error_code": "password_login_required_self_hosted"})
+		return
 	}
 
 	query, args := securityPatchUpdate(userID, req)
@@ -3424,10 +4010,54 @@ func (h *Handler) PatchSecurity(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error_code": "no_fields"})
 		return
 	}
-	if !h.applySecurityPatch(c, userID, req, query, args) {
+	applied := h.applySecurityPatch(c, userID, req, query, args, proof)
+	h.settleSecurityPatchProof(c, userID, proof, applied)
+	if applied {
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	}
+}
+
+// admitSecurityPatch checks the request's credentials before any transaction.
+// Enabling SSO trust charges the MFA budget and reserves a password attempt for
+// the in-transaction fresh proof it returns. Turning trust off alone is an
+// ungated strengthening. Any other change needs the current passphrase.
+func (h *Handler) admitSecurityPatch(c *gin.Context, userID string, req patchSecurityRequest) (*ssoStepUp, bool) {
+	trustMayEnable := req.TrustSSOSecurity != nil && *req.TrustSSOSecurity
+	onlyTrustDisable := req.TrustSSOSecurity != nil && !*req.TrustSSOSecurity && req.PasswordLoginDisabled == nil
+	if onlyTrustDisable {
+		return nil, true
+	}
+	if !trustMayEnable {
+		if req.CurrentPassphrase == "" {
+			c.JSON(http.StatusUnauthorized, gin.H{"error_code": "passphrase_required"})
+			return nil, false
+		}
+		return nil, h.verifyCurrentPassphrase(c, userID, req.CurrentPassphrase)
+	}
+	mfaCharged, ok := h.chargeDangerousMFA(c, userID, req.MFACode)
+	if !ok {
+		return nil, false
+	}
+	attempt, ok := h.reserveSSOStepUp(c, userID, req.CurrentPassphrase)
+	if !ok {
+		return nil, false
+	}
+	return &ssoStepUp{attempt: attempt, mfaCharge: mfaCharged, password: req.CurrentPassphrase, mfaCode: req.MFACode}, true
+}
+
+// settleSecurityPatchProof settles a trust-enabling request's reserved
+// password attempt, and clears the shared MFA budget only after an applied
+// change whose code was verified.
+func (h *Handler) settleSecurityPatchProof(c *gin.Context, userID string, proof *ssoStepUp, applied bool) {
+	if proof == nil {
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"ok": true})
+	if err := proof.attempt.Settle(c.Request.Context()); err != nil {
+		h.log.Warn("Could not settle SSO trust password attempt", "error", err)
+	}
+	if applied && proof.mfaVerified {
+		h.clearDangerousMFA(c, userID)
+	}
 }
 
 // securityPatchUpdate builds only the supplied security flags; proof is never
@@ -3463,7 +4093,11 @@ func securityPatchUpdate(userID string, req patchSecurityRequest) (string, []any
 
 // applySecurityPatch serializes fallback checks and writes with unlink. READ
 // COMMITTED gives the count its own snapshot after the standalone users lock.
-func (h *Handler) applySecurityPatch(c *gin.Context, userID string, req patchSecurityRequest, query string, args []any) bool {
+//
+// A trust-enabling request is verified under the lock even when trust is
+// already on: the same request can carry password_login_disabled, and its
+// passphrase is judged only here.
+func (h *Handler) applySecurityPatch(c *gin.Context, userID string, req patchSecurityRequest, query string, args []any, proof *ssoStepUp) bool {
 	ctx := c.Request.Context()
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -3477,18 +4111,22 @@ func (h *Handler) applySecurityPatch(c *gin.Context, userID string, req patchSec
 		}
 	}()
 
-	var lockedUserID string
-	err = tx.QueryRowContext(ctx,
-		`SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE`, userID,
-	).Scan(&lockedUserID)
-	if err == sql.ErrNoRows {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_credentials"})
-		return false
-	}
-	if err != nil {
-		h.log.Error("Failed to lock user for security settings", "error_class", "lookup")
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "lookup_failed"})
-		return false
+	if proof != nil {
+		if e := h.verifySSOStepUpTx(ctx, tx, userID, proof, stepup.PurposeSSOTrustEnable, middleware.TokenCredentialEpoch(c)); e != nil {
+			e.Write(c)
+			return false
+		}
+	} else {
+		var currentTrust bool
+		if err := tx.QueryRowContext(ctx, `SELECT trust_sso_security FROM users WHERE id = $1 FOR NO KEY UPDATE`, userID).Scan(&currentTrust); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_credentials"})
+			} else {
+				h.log.Error("Failed to lock user for security settings", "error_class", "lookup")
+				c.JSON(http.StatusInternalServerError, gin.H{"error_code": "lookup_failed"})
+			}
+			return false
+		}
 	}
 
 	if req.PasswordLoginDisabled != nil && *req.PasswordLoginDisabled { // pragma: allowlist secret
@@ -3534,6 +4172,29 @@ func (h *Handler) applySecurityPatch(c *gin.Context, userID string, req patchSec
 func (h *Handler) DeleteSSOIdentity(c *gin.Context) {
 	userID := c.GetString("user_id")
 	provider := c.Param("provider")
+	var req ssoStepUpRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+		return
+	}
+	if req.StepUpToken != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+		return
+	}
+	mfaCharged, ok := h.chargeDangerousMFA(c, userID, req.MFACode)
+	if !ok {
+		return
+	}
+	attempt, ok := h.reserveSSOStepUp(c, userID, req.Password)
+	if !ok {
+		return
+	}
+	proof := &ssoStepUp{attempt: attempt, mfaCharge: mfaCharged, password: req.Password, mfaCode: req.MFACode}
+	defer func() {
+		if err := attempt.Settle(c.Request.Context()); err != nil {
+			h.log.Warn("Could not settle SSO unlink password attempt", "error", err)
+		}
+	}()
 
 	ctx := c.Request.Context()
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -3548,16 +4209,14 @@ func (h *Handler) DeleteSSOIdentity(c *gin.Context) {
 		}
 	}()
 
-	// Acquire the account lock before the child count takes its snapshot.
-	var pld bool
-	err = tx.QueryRowContext(ctx,
-		`SELECT password_login_disabled FROM users WHERE id = $1 FOR UPDATE`, userID,
-	).Scan(&pld)
-	if err == sql.ErrNoRows {
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "user_not_found"})
+	// The factor proof and the authority check share this transaction's actor
+	// lock, so credentials superseded while it waited cannot unlink an identity.
+	if e := h.verifySSOStepUpTx(ctx, tx, userID, proof, stepup.PurposeSSOUnlink, middleware.TokenCredentialEpoch(c)); e != nil {
+		e.Write(c)
 		return
 	}
-	if err != nil {
+	var pld bool
+	if err = tx.QueryRowContext(ctx, `SELECT password_login_disabled FROM users WHERE id = $1`, userID).Scan(&pld); err != nil {
 		h.log.Error("Failed to evaluate lockout check for SSO identity delete", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "lookup_failed"})
 		return
@@ -3606,6 +4265,9 @@ func (h *Handler) DeleteSSOIdentity(c *gin.Context) {
 		h.log.Error("Failed to commit SSO identity delete", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "delete_failed"})
 		return
+	}
+	if proof.mfaVerified {
+		h.clearDangerousMFA(c, userID)
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }

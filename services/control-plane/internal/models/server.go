@@ -6,22 +6,35 @@ import (
 	"time"
 )
 
+// ServerTag is the public/peer-safe display representation of a server's
+// configured tag. It intentionally omits server_id so peer-visible worn tags
+// never expose private server identifiers.
+type ServerTag struct {
+	Text  string `json:"text"`
+	Icon  string `json:"icon"`
+	Color string `json:"color"`
+}
+
 // Server represents a Concord server (a community with channels and roles)
 type Server struct {
-	ID        string  `json:"id" db:"id"`
-	Name      string  `json:"name" db:"name"`
-	IconURL   *string `json:"icon_url,omitempty" db:"icon_url"`
-	BannerURL *string `json:"banner_url,omitempty" db:"banner_url"`
-	OwnerID   string  `json:"owner_id" db:"owner_id"`
+	ID          string  `json:"id" db:"id"`
+	Name        string  `json:"name" db:"name"`
+	Description *string `json:"description,omitempty" db:"description"`
+	IconURL     *string `json:"icon_url,omitempty" db:"icon_url"`
+	BannerURL   *string `json:"banner_url,omitempty" db:"banner_url"`
+	OwnerID     string  `json:"owner_id" db:"owner_id"`
 	// ServerTier is the server-axis subscription tier — the ADR-0028 ladder
 	// ("groundspeed"|"mach1"|"mach2"|"mach3"|"selfhost"),
 	// RESOLVED (not a DB column) via entitlements.ResolveServerTier — db:"-" so
 	// struct scanners skip it. Client gates server-scoped UX (e.g. the #179
 	// channel audio slider ceiling, #1522 cosmetics) on it.
-	ServerTier           string    `json:"server_tier" db:"-"`
-	AllowEmbeddedContent bool      `json:"allow_embedded_content" db:"allow_embedded_content"`
-	CreatedAt            time.Time `json:"created_at" db:"created_at"`
-	UpdatedAt            time.Time `json:"updated_at" db:"updated_at"`
+	ServerTier                      string     `json:"server_tier" db:"-"`
+	ServerTag                       *ServerTag `json:"server_tag" db:"-"`
+	AllowEmbeddedContent            bool       `json:"allow_embedded_content" db:"allow_embedded_content"`
+	AllowRoleSubscriptionManagement bool       `json:"allow_role_subscription_management" db:"allow_role_subscription_management"`
+	AllowAfterburner                bool       `json:"allow_afterburner" db:"allow_afterburner"`
+	CreatedAt                       time.Time  `json:"created_at" db:"created_at"`
+	UpdatedAt                       time.Time  `json:"updated_at" db:"updated_at"`
 }
 
 // ServerMember represents a user's membership in a server
@@ -75,6 +88,7 @@ type Channel struct {
 	Name                      string     `json:"name" db:"name"`
 	Description               *string    `json:"description,omitempty" db:"description"`
 	Type                      string     `json:"type" db:"type"`                                                 // voice, text, bulletin
+	IsNSFW                    bool       `json:"is_nsfw" db:"is_nsfw"`                                           // #718: 18+ NSFW channel gate
 	Emoji                     *string    `json:"emoji,omitempty" db:"emoji"`                                     // Optional custom emoji
 	AudioQualityTier          *string    `json:"audio_quality_tier,omitempty" db:"audio_quality_tier"`           // voice/standard/high/hifi/studio or nil (personal)
 	GroupID                   *string    `json:"group_id,omitempty" db:"group_id"`                               // FK to channel_groups; nil = uncategorized
@@ -105,11 +119,14 @@ type ChannelKey struct {
 
 // Message represents a chat message in a channel
 type Message struct {
-	ID               string     `json:"id" db:"id"`
-	ChannelID        string     `json:"channel_id" db:"channel_id"`
-	UserID           string     `json:"user_id" db:"user_id"`
-	Content          string     `json:"content" db:"content"`
-	KeyVersion       int        `json:"key_version" db:"key_version"`
+	ID         string `json:"id" db:"id"`
+	ChannelID  string `json:"channel_id" db:"channel_id"`
+	UserID     string `json:"user_id" db:"user_id"`
+	Content    string `json:"content" db:"content"`
+	KeyVersion int    `json:"key_version" db:"key_version"`
+	// E2EEFormat is passive read metadata. S1 writers remain disabled;
+	// a nil format selects the legacy reader family.
+	E2EEFormat       *string    `json:"e2ee_format,omitempty" db:"e2ee_format"`
 	EmbedsSuppressed bool       `json:"embeds_suppressed" db:"embeds_suppressed"`
 	GifSlug          *string    `json:"gif_slug,omitempty" db:"gif_slug"`
 	ReplyToID        *string    `json:"reply_to_id,omitempty" db:"reply_to_id"`
@@ -142,6 +159,7 @@ type MessageWithUser struct {
 	Username    string              `json:"username" db:"username"`
 	DisplayName *string             `json:"display_name,omitempty" db:"display_name"`
 	AvatarURL   *string             `json:"avatar_url,omitempty" db:"avatar_url"`
+	ServerTag   *ServerTag          `json:"server_tag,omitempty" db:"-"`
 	Reactions   []ReactionSummary   `json:"reactions,omitempty"`
 	RepliedTo   *RepliedToSummary   `json:"replied_to,omitempty"`
 	Attachments []AttachmentSummary `json:"attachments,omitempty"`
@@ -149,21 +167,22 @@ type MessageWithUser struct {
 
 // ServerInvite represents an invite code for joining a server
 type ServerInvite struct {
-	ID        string     `json:"id" db:"id"`
-	ServerID  string     `json:"server_id" db:"server_id"`
-	Code      string     `json:"code" db:"code"`
-	CreatedBy string     `json:"created_by" db:"created_by"`
-	MaxUses   *int       `json:"max_uses" db:"max_uses"`
-	UseCount  int        `json:"use_count" db:"use_count"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty" db:"expires_at"`
-	IsRevoked bool       `json:"is_revoked" db:"is_revoked"`
-	CreatedAt time.Time  `json:"created_at" db:"created_at"`
+	ID                string     `json:"id" db:"id"`
+	ServerID          string     `json:"server_id" db:"server_id"`
+	Code              string     `json:"code" db:"code"`
+	CreatedBy         *string    `json:"created_by" db:"created_by"`
+	IsDirectoryInvite bool       `json:"is_directory_invite" db:"is_directory_invite"`
+	MaxUses           *int       `json:"max_uses" db:"max_uses"`
+	UseCount          int        `json:"use_count" db:"use_count"`
+	ExpiresAt         *time.Time `json:"expires_at,omitempty" db:"expires_at"`
+	IsRevoked         bool       `json:"is_revoked" db:"is_revoked"`
+	CreatedAt         time.Time  `json:"created_at" db:"created_at"`
 }
 
 // ServerInviteWithCreator combines invite info with creator's username
 type ServerInviteWithCreator struct {
 	ServerInvite
-	CreatorUsername string `json:"creator_username" db:"creator_username"`
+	CreatorUsername *string `json:"creator_username" db:"creator_username"`
 }
 
 // ChannelUnreadCount represents the unread message count for a channel

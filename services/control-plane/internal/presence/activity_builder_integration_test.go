@@ -66,7 +66,7 @@ func TestActivityBuilder_PostgresAuthoritativeState(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("server voice uses current membership names and stable start", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		senderID, serverID, channelID := createServerVoiceBuilderFixture(t, db, "Concord", "General")
 		joinedAt := time.Date(2026, 7, 14, 18, 30, 0, 0, time.UTC)
 		lifecycleAt := joinedAt.Add(5*time.Minute + 321*time.Microsecond)
@@ -102,7 +102,7 @@ func TestActivityBuilder_PostgresAuthoritativeState(t *testing.T) {
 	})
 
 	t.Run("server voice rejects join timestamps above the exact JSON Lua second ceiling", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		senderID, _, channelID := createServerVoiceBuilderFixture(
 			t, db, "Safe Seconds", "Too Far Future",
 		)
@@ -124,7 +124,7 @@ func TestActivityBuilder_PostgresAuthoritativeState(t *testing.T) {
 	})
 
 	t.Run("server voice rejects missing membership and ambiguous active scope", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		senderID, firstServerID, channelID := createServerVoiceBuilderFixture(t, db, "Concord", "General")
 		lifecycleAt := time.Date(2026, 7, 14, 19, 0, 0, 0, time.UTC)
 		_, err := db.Exec(`
@@ -165,7 +165,7 @@ func TestActivityBuilder_PostgresAuthoritativeState(t *testing.T) {
 		{name: "group", isGroup: true, callType: "group"},
 	} {
 		t.Run("private call "+test.name+" uses exact lease and complete participants", func(t *testing.T) {
-			require.NoError(t, testhelpers.TruncateAllTables(db))
+			require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 			senderID := testhelpers.CreateUser(t, db)
 			peerID := testhelpers.CreateUser(t, db)
 			conversationID := uuid.New()
@@ -219,7 +219,7 @@ func TestActivityBuilder_PostgresAuthoritativeState(t *testing.T) {
 	}
 
 	t.Run("private call rejects stale lease membership and ambiguous active scope", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		senderID := testhelpers.CreateUser(t, db)
 		peerID := testhelpers.CreateUser(t, db)
 		conversationID := uuid.New()
@@ -275,7 +275,7 @@ func TestActivityBuilder_PostgresAuthoritativeState(t *testing.T) {
 	})
 
 	t.Run("private call rejects lease rotation during authoritative read", func(t *testing.T) {
-		require.NoError(t, testhelpers.TruncateAllTables(db))
+		require.NoError(t, testhelpers.TruncateAllTables(testhelpers.AdminDB(t)))
 		senderID := testhelpers.CreateUser(t, db)
 		peerID := testhelpers.CreateUser(t, db)
 		conversationID := uuid.New()

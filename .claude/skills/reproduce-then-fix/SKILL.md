@@ -328,7 +328,7 @@ Phase 4 is not optional bookkeeping — it is four gates this skill does not imp
 
 1. `verification-before-completion` and the repo's quality gate
 2. The repo's new-code coverage gate (`.quality_gate.coverage_min`, when `.quality_gate.enabled`) — a repro test plus a fix is rarely enough on its own
-3. The docs / count-drift probe, which is non-deferrable and lands in the same PR
+3. The docs / count-drift probe, whose fix lands in the same PR
 4. The pre-PR adversarial security pass on security-sensitive surfaces
 
 An earlier revision of this skill opened its own draft PR and handed back at Phase 6, which skipped all four for every bug fix that used it. Stopping one phase earlier costs nothing and closes them. **Do not re-add PR creation here.**

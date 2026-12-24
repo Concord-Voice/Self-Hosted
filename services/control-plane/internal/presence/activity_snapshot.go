@@ -850,6 +850,7 @@ func (s *ActivitySnapshotService) loadCandidates(
 			  ON viewer_member.server_id = c.server_id
 			 AND viewer_member.user_id = $1
 			WHERE vp.user_id <> $1
+			  AND vp.disconnected_at IS NULL
 
 			UNION ALL
 
@@ -859,12 +860,14 @@ func (s *ActivitySnapshotService) loadCandidates(
 			       call_sender.lifecycle_event_at
 			FROM dm_voice_participants call_sender
 			WHERE call_sender.user_id <> $1
+			  AND call_sender.disconnected_at IS NULL
 			  AND (
 				EXISTS (
 					SELECT 1
 					FROM dm_voice_participants call_viewer
 					WHERE call_viewer.conversation_id = call_sender.conversation_id
 					  AND call_viewer.user_id = $1
+					  AND call_viewer.disconnected_at IS NULL
 				)
 				OR EXISTS (
 					SELECT 1

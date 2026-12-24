@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
@@ -17,7 +16,7 @@ import (
 )
 
 func TestMigration000089_DefaultsConstraintsAndStructure(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 	user := ts.CreateTestUser(t, "presence_category_defaults")
 
@@ -89,7 +88,7 @@ func TestMigration000089_DefaultsConstraintsAndStructure(t *testing.T) {
 }
 
 func TestMigration000089_DownUpPreservesExistingState(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 	downSQL := migration000089SQL(t, "down")
 	upSQL := migration000089SQL(t, "up")

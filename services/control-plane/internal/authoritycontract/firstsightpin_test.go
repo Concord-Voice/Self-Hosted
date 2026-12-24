@@ -42,7 +42,7 @@ func TestVerifyStatusRefusesAPinOtherThanFirstSight(t *testing.T) {
 	// Control: VerifyChain holds the seq-0 pin and refuses row 1.
 	_, _, _, r = VerifyChain(c.tr, HighWater{}, genesis, ChainInput{Bundles: [][]byte{b1}, Status: s1},
 		mem, nowOf(t, asOf), UseNewSecret)
-	require.Equal(t, ReasonTransitionInvalid, r, "control: VerifyChain refuses row 1 for a pinned account")
+	require.Equal(t, ReasonPinChanged, r, "control: VerifyChain refuses row 1 for a pinned account as a changed pin")
 
 	// The same bundle through VerifyBundle, which has no AccountMemory, then
 	// the status through VerifyStatus with the member's memory.
@@ -111,4 +111,39 @@ func TestHeldAbsentStatusStillReportsAChangedPin(t *testing.T) {
 	require.Equal(t, ReasonHeld,
 		stateVerdict(eff, Status{Held: 1, LegacyEKDigest: pin}, mem, Delegation{}, UseNewSecret, &vs), "control")
 	require.False(t, vs.AcceptedPin, "the held arm's probe leaves vs untouched")
+}
+
+// A chain pin that differs from the admitted one is pin_changed (with its
+// notice), checked once before R3 forms the hypotheses.
+func TestPinnedRowOneIsPinChanged(t *testing.T) {
+	c := newForgeChain(t)
+	genesis := GenesisHead(c.realm, c.account)
+	pin := Digest(forgedEK(t))
+	issued := testT0 + 60_000
+	b1, _, _, s1 := c.enrollNew(testKey(t), forgedEK(t), issued)
+	for _, mem := range []AccountMemory{{Pin: pin}, {Pin: pin, AcceptedPin: Digest(forgedEK(t))}} {
+		_, vs, _, r := VerifyChain(c.tr, HighWater{}, genesis, ChainInput{Bundles: [][]byte{b1}, Status: s1},
+			mem, nowOf(t, issued+1_000), UseNewSecret)
+		require.Equal(t, ReasonPinChanged, r)
+		require.True(t, vs.Reason.Notice())
+	}
+}
+
+// An accepted pin carries into enrolment (LD-28): past the absent state a head
+// whose pin is the accepted one is ok_accepted_pin for a new secret, flagged
+// unverified, and pin_changed for history; any other pin is pin_changed.
+func TestAcceptedPinCarriesPastAbsent(t *testing.T) {
+	old, accepted, third := digestOf("old"), digestOf("accepted"), digestOf("third")
+	mem := AccountMemory{Pin: old, AcceptedPin: accepted}
+	var vs VerifiedStatus
+	r := stateVerdict(pub{State: StateActive, Pin: accepted}, Status{}, mem, Delegation{}, UseNewSecret, &vs)
+	require.Equal(t, ReasonOKAcceptedPin, r)
+	require.True(t, vs.AcceptedPin)
+	vs = VerifiedStatus{}
+	require.Equal(t, ReasonPinChanged, stateVerdict(pub{State: StateActive, Pin: accepted}, Status{}, mem, Delegation{},
+		UseHistory, &vs))
+	require.Equal(t, ReasonPinChanged, stateVerdict(pub{State: StateActive, Pin: third}, Status{}, mem, Delegation{},
+		UseNewSecret, &vs))
+	require.Equal(t, ReasonHeld, stateVerdict(pub{State: StateActive, Pin: accepted}, Status{Held: 1}, mem, Delegation{},
+		UseNewSecret, &vs), "every other state keeps its own Reason")
 }

@@ -48,7 +48,7 @@ func TestAuditLog_Write_InsertsExactlyOneRow(t *testing.T) {
 	// Unique event_type marker so the count is isolated from leftover rows.
 	marker := uniqueAdminUsername("evt")
 	t.Cleanup(func() {
-		_, err := db.Exec(`DELETE FROM admin_audit_log WHERE event_type = $1`, marker)
+		_, err := ownerPool(t).Exec(`DELETE FROM admin_audit_log WHERE event_type = $1`, marker)
 		assert.NoError(t, err)
 	})
 
@@ -157,7 +157,7 @@ func TestAuditLog_Write_NeverStoresSecretValues(t *testing.T) {
 
 	marker := uniqueAdminUsername("evt-secret")
 	t.Cleanup(func() {
-		_, err := db.Exec(`DELETE FROM admin_audit_log WHERE event_type = $1`, marker)
+		_, err := ownerPool(t).Exec(`DELETE FROM admin_audit_log WHERE event_type = $1`, marker)
 		assert.NoError(t, err)
 	})
 
@@ -196,7 +196,7 @@ func TestAuditLog_Write_SanitizesActor(t *testing.T) {
 
 	marker := uniqueAdminUsername("evt-sanitize")
 	t.Cleanup(func() {
-		_, err := db.Exec(`DELETE FROM admin_audit_log WHERE event_type = $1`, marker)
+		_, err := ownerPool(t).Exec(`DELETE FROM admin_audit_log WHERE event_type = $1`, marker)
 		assert.NoError(t, err)
 	})
 
@@ -232,7 +232,7 @@ func TestAuditLog_AppendOnly_EnforcedByRole(t *testing.T) {
 
 	marker := uniqueAdminUsername("evt-append")
 	t.Cleanup(func() {
-		_, err := db.Exec(`DELETE FROM admin_audit_log WHERE event_type = $1`, marker)
+		_, err := ownerPool(t).Exec(`DELETE FROM admin_audit_log WHERE event_type = $1`, marker)
 		assert.NoError(t, err)
 	})
 
@@ -242,7 +242,7 @@ func TestAuditLog_AppendOnly_EnforcedByRole(t *testing.T) {
 	}))
 
 	// Under the restricted role, UPDATE is denied.
-	updTx, err := db.BeginTx(ctx, nil)
+	updTx, err := ownerPool(t).BeginTx(ctx, nil)
 	require.NoError(t, err)
 	_, err = updTx.ExecContext(ctx, `SET LOCAL ROLE concord_admin_rt`)
 	require.NoError(t, err)
@@ -252,7 +252,7 @@ func TestAuditLog_AppendOnly_EnforcedByRole(t *testing.T) {
 	require.NoError(t, updTx.Rollback())
 
 	// Under the restricted role, DELETE is denied.
-	delTx, err := db.BeginTx(ctx, nil)
+	delTx, err := ownerPool(t).BeginTx(ctx, nil)
 	require.NoError(t, err)
 	_, err = delTx.ExecContext(ctx, `SET LOCAL ROLE concord_admin_rt`)
 	require.NoError(t, err)

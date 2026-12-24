@@ -34,7 +34,9 @@ const CODEQL = {
 const sha = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
 
 export function resolveScanMode(value, runId, runAttempt, now = Date.now()) {
-  if (typeof value !== 'string' || !value.startsWith('required-relevant')) return value;
+  // The durable mode limits component work. Timed scanner trials retain
+  // their original run, attempt and expiry restrictions.
+  if (value === 'required-relevant' || typeof value !== 'string' || !value.startsWith('required-relevant')) return value;
   const match = /^required-relevant:([1-9]\d*):([1-9]\d*):([1-9]\d*)$/.exec(value);
   if (!match) return 'required-full';
   const expiry = Number(match[3]);
@@ -78,11 +80,15 @@ export function composeSelection(filters, metadata, options) {
   const forceCoverage = selected.sonar_force_all || (mode !== 'legacy' && full);
   const coverage_required = Object.fromEntries(
     ['desktop', 'control_plane', 'media_plane', 'admin'].map(key => [key,
-      forceCoverage || selected[`sonar_${key}`] || filters[key] === 'true']),
+      forceCoverage || selected[`sonar_${key}`] || filters[key] === 'true' ||
+        (key === 'media_plane' && filters.media_plane_tests === 'true')]),
   );
   selected.sonar ||= Object.values(coverage_required).some(Boolean);
 
-  if (full) {
+  // The required rulesets need analyses on this merge revision. Sonar's reuse
+  // of identical source does not replace the required App check. Keep these
+  // verdicts independent of the affected coverage producers above.
+  if (full || (validPR && options.requiredChecks === true)) {
     for (const key of Object.keys(CODEQL).concat([
       'eslint', 'govulncheck', 'osv', 'semgrep_custom', 'semgrep_community', 'semgrep_canary', 'sonar',
     ])) selected[key] = true;
@@ -147,6 +153,7 @@ async function main() {
     validInput ? input.metadata : undefined, {
       mode,
       policySha: validInput ? input.policy_sha : undefined,
+      requiredChecks: rawMode === 'required-relevant',
     });
   await writeOutput(process.env.GITHUB_OUTPUT, 'known', String(selection.known));
   await writeOutput(process.env.GITHUB_OUTPUT, 'selection', JSON.stringify(selection));

@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"testing"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -34,12 +33,21 @@ func migration000193EndedSeat(q migrationExecer, f migration000188Fixture, reaso
 }
 
 func TestMigration000193_UpDownUpRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()
 	require.NoError(t, err)
 	defer migrationRollback(t, tx)
+
+	// 000250-000251 widened end_reason after 000193; step back over them first.
+	for _, path := range []string{
+		"../../migrations/000251_validate_drop_wing_open_seat_idx.down.sql",
+		"../../migrations/000250_squadron_seats_lifecycle.down.sql",
+	} {
+		_, err = tx.Exec(migrationReadFile(t, path))
+		require.NoError(t, err)
+	}
 
 	applied := migrationSchemaSnapshot(t, tx, "subscription_seats")
 	assert.Contains(t, migrationSnapshotLine(applied, "constraint subscription_seats_end_reason_check "), "pair_ineligible")
@@ -56,7 +64,7 @@ func TestMigration000193_UpDownUpRoundTrip(t *testing.T) {
 }
 
 func TestMigration000193_AdmitsOnlyTheNewReason(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	require.NoError(t, migration000193EndedSeat(db, migration000188Parties(t, db), "pair_ineligible"))
@@ -65,7 +73,7 @@ func TestMigration000193_AdmitsOnlyTheNewReason(t *testing.T) {
 }
 
 func TestMigration000193_DownRefusesUnderLock(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	down := migration000193DownSQL(t)
 

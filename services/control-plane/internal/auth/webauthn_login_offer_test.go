@@ -172,18 +172,19 @@ func TestIssueMFAChallengeNeverOffersAKeyWithoutItsOptions(t *testing.T) {
 	recorder := &securityEventRecorder{}
 	h.SetSecurityEvents(recorder)
 
-	token, methods, _, options, mfaEnabled, err := h.IssueMFAChallenge(context.Background(), userID)
+	token, methods, _, options, phone, mfaEnabled, err := h.IssueMFAChallenge(context.Background(), userID)
 
 	require.NoError(t, err)
 	require.True(t, mfaEnabled)
 	require.Equal(t, "sso-challenge", token)
 	require.Equal(t, []string{"totp"}, methods)
 	require.Nil(t, options)
+	require.Nil(t, phone)
 	require.Equal(t, 1, challengesRecorded(recorder))
 	require.True(t, rememberMeStored(t, rdb), "a sent challenge keeps its remember-me state")
 
 	stub.loginMethods = []string{"webauthn"}
-	_, _, _, _, _, err = h.IssueMFAChallenge(context.Background(), userID)
+	_, _, _, _, _, _, err = h.IssueMFAChallenge(context.Background(), userID)
 
 	require.ErrorIs(t, err, errNoAnswerableMFAMethod)
 	require.Equal(t, 1, challengesRecorded(recorder), "a challenge that was not sent must not be recorded")

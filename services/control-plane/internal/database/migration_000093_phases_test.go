@@ -6,14 +6,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMigration000093_PhasedUpgradeFromBase92(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 	suspendMigration000132ForLifecycleRollback(t, ts.DB)
 	ups := []string{

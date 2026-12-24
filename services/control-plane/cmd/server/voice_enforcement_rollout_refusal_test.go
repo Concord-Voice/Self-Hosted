@@ -225,7 +225,7 @@ func TestDecodeFamilyActivationReceiptRefusals(t *testing.T) {
 func restorePreparedRollout(t *testing.T, db *sql.DB) {
 	t.Helper()
 	t.Cleanup(func() {
-		_, err := dbtest.ExecReplica(db, `TRUNCATE login_family_rollout`)
+		_, err := dbtest.ExecReplica(dbtest.AdminDB(t), `TRUNCATE login_family_rollout`)
 		require.NoError(t, err)
 		_, err = db.Exec(`INSERT INTO login_family_rollout(id) VALUES(TRUE)`)
 		require.NoError(t, err)

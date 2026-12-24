@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,7 +23,7 @@ func requireMigration109RevokedEpochError(t *testing.T, err error) {
 
 // Regression for #2534.
 func TestMigration000109_RejectsAlreadyRevokedRotationEpochs(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 	owner := ts.CreateTestUser(t, "migration109owner")
 	epochOneTarget := ts.CreateTestUser(t, "migration109epochone")
@@ -89,7 +88,7 @@ func TestMigration000109_RejectsAlreadyRevokedRotationEpochs(t *testing.T) {
 }
 
 func TestMigration000109_SerializesConcurrentRevocationAndDistribution(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	owner := ts.CreateTestUser(t, "migration109raceowner")

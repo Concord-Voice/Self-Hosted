@@ -69,26 +69,27 @@ const (
 // Failure stages, the logKeyStage values Reconcile tags its errors with. Each
 // names the statement or call that failed; none carries error text.
 const (
-	stageConnAcquire     = "conn_acquire"
-	stageAdvisoryLock    = "advisory_lock"
-	stageAdvisoryUnlock  = "advisory_unlock"
-	stageConnClose       = "conn_close"
-	stageFetchSub        = "fetch_subscription"
-	stageBegin           = "begin"
-	stageReadMapping     = "read_mapping"
-	stageLockPayer       = "lock_payer"
-	stageSelfHeal        = "self_heal"
-	stageTierBefore      = "tier_before"
-	stageReadStoredRow   = "read_stored_row"
-	stageOwnerTierBefore = "owner_tier_before"
-	stageUpsert          = "upsert_subscription"
-	stageDedupeInsert    = "dedupe_insert"
-	stageTierAfter       = "tier_after"
-	stageOwnerTierAfter  = "owner_tier_after"
-	stageCountLiveRows   = "count_live_rows"
-	stageCommit          = "commit"
-	stageRollback        = "rollback"
-	stageTierPush        = "tier_push"
+	stageConnAcquire       = "conn_acquire"
+	stageAdvisoryLock      = "advisory_lock"
+	stageAdvisoryUnlock    = "advisory_unlock"
+	stageConnClose         = "conn_close"
+	stageFetchSub          = "fetch_subscription"
+	stageBegin             = "begin"
+	stageReadMapping       = "read_mapping"
+	stageLockPayer         = "lock_payer"
+	stageSelfHeal          = "self_heal"
+	stageTierBefore        = "tier_before"
+	stageReadStoredRow     = "read_stored_row"
+	stageOwnerTierBefore   = "owner_tier_before"
+	stageUpsert            = "upsert_subscription"
+	stageDedupeInsert      = "dedupe_insert"
+	stageEnqueueSettlement = "enqueue_settlement"
+	stageTierAfter         = "tier_after"
+	stageOwnerTierAfter    = "owner_tier_after"
+	stageCountLiveRows     = "count_live_rows"
+	stageCommit            = "commit"
+	stageRollback          = "rollback"
+	stageTierPush          = "tier_push"
 )
 
 const (
@@ -154,6 +155,7 @@ type reconcileOutcome struct {
 	payer        uuid.UUID
 	before       string
 	after        string
+	payerVersion int64
 	changed      bool
 	statusBefore string
 	statusAfter  string
@@ -161,12 +163,19 @@ type reconcileOutcome struct {
 	// owner is the stored row's user when that is not the payer (the upsert
 	// never moves a row), else uuid.Nil. The row's write moves the owner's
 	// tier, not the payer's, so the owner is pushed too.
-	owner       uuid.UUID
-	ownerBefore string
-	ownerAfter  string
+	owner        uuid.UUID
+	ownerBefore  string
+	ownerAfter   string
+	ownerVersion int64
 
 	// seats is what the seat transitions owe after the commit (PR-5).
 	seats seatOutcome
+
+	// Server-axis fields when Reconcile handled a server_subscriptions row.
+	isServer     bool
+	serverID     uuid.UUID
+	serverBefore string
+	serverAfter  string
 }
 
 // Reconcile fetches subID from Stripe under its advisory lock and writes the
@@ -188,6 +197,20 @@ func (s *Service) Reconcile(ctx context.Context, subID, eventID, eventType strin
 	if err != nil {
 		return false, err
 	}
+	if out.isServer {
+		s.Log.Info("billing: server subscription reconciled",
+			logKeySubID, subID,
+			"server_id", out.serverID.String(),
+			"status_before", out.statusBefore,
+			"status_after", out.statusAfter,
+			"tier_before", out.serverBefore,
+			"tier_after", out.serverAfter,
+			"changed", out.changed)
+		if out.serverID != uuid.Nil && (out.changed || out.serverBefore != out.serverAfter) {
+			s.pushServerTier(ctx, subID, out.serverID, out.serverBefore, out.serverAfter)
+		}
+		return out.changed, nil
+	}
 	s.Log.Info("billing: subscription reconciled",
 		logKeySubID, subID,
 		"status_before", out.statusBefore,
@@ -196,10 +219,13 @@ func (s *Service) Reconcile(ctx context.Context, subID, eventID, eventType strin
 		"tier_after", out.after,
 		"changed", out.changed)
 	if out.changed || out.before != out.after {
-		s.pushTier(ctx, subID, out.payer, out.before, out.after)
+		s.pushTierVersioned(ctx, subID, out.payer, out.before, out.after, out.payerVersion)
 	}
 	if out.owner != uuid.Nil && (out.changed || out.ownerBefore != out.ownerAfter) {
-		s.pushTier(ctx, subID, out.owner, out.ownerBefore, out.ownerAfter)
+		s.pushTierVersioned(ctx, subID, out.owner, out.ownerBefore, out.ownerAfter, out.ownerVersion)
+	}
+	if out.serverID != uuid.Nil && (out.changed || out.serverBefore != out.serverAfter) {
+		s.pushServerTier(ctx, subID, out.serverID, out.serverBefore, out.serverAfter)
 	}
 	s.afterSeatCommit(ctx, out.seats)
 	return out.changed, nil
@@ -208,9 +234,19 @@ func (s *Service) Reconcile(ctx context.Context, subID, eventID, eventType strin
 // pushTier tells the TierChanger that userID's tier moved. The row is already
 // committed, so a failure is logged and not returned.
 func (s *Service) pushTier(ctx context.Context, subID string, userID uuid.UUID, before, after string) {
+	s.pushTierVersioned(ctx, subID, userID, before, after, 0)
+}
+
+func (s *Service) pushTierVersioned(ctx context.Context, subID string, userID uuid.UUID, before, after string, version int64) {
 	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tierNotificationTimeout)
 	defer cancel()
-	if err := s.Changer.OnTierChange(notifyCtx, userID, before, after); err != nil {
+	var err error
+	if vc, ok := s.Changer.(VersionedTierChanger); ok && version > 0 {
+		err = vc.OnTierChangeVersioned(notifyCtx, userID, before, after, version)
+	} else {
+		err = s.Changer.OnTierChange(notifyCtx, userID, before, after)
+	}
+	if err != nil {
 		s.Log.Error("billing: tier change push failed after reconcile",
 			logKeySubID, subID, logKeyErrorClass, errorClass(err), logKeyStage, stageTierPush)
 	}
@@ -219,7 +255,24 @@ func (s *Service) pushTier(ctx context.Context, subID string, userID uuid.UUID, 
 // reconcileLocked fetches and commits under the advisory key Reconcile holds
 // through the subsequent tier notifications.
 func (s *Service) reconcileLocked(ctx context.Context, conn *sql.Conn, subID, eventID, eventType string) (reconcileOutcome, error) {
-	fields, metadata, err := s.fetchSubscription(ctx, subID)
+	params := &stripe.SubscriptionRetrieveParams{}
+	params.AddExpand("items.data.price")
+	params.AddExpand("discounts")
+	sub, err := s.Stripe.V1Subscriptions.Retrieve(ctx, subID, params)
+	if err != nil {
+		if isResourceMissing(err) {
+			s.Log.Error("billing: subscription is missing in Stripe; nothing written", logKeySubID, subID)
+			return reconcileOutcome{}, fmt.Errorf("%w: subscription missing in Stripe", ErrUnactionable)
+		}
+		return reconcileOutcome{}, withStage(stageFetchSub, fmt.Errorf("billing: reconcile: retrieve subscription: %w", err))
+	}
+	if isAfterburnerSubscription(sub) {
+		return s.writeAfterburnerSubscription(ctx, conn, sub, eventID, eventType)
+	}
+	if isServerSubscription(sub) {
+		return s.writeServerSubscription(ctx, conn, sub, eventID, eventType)
+	}
+	fields, metadata, err := s.classifyFetchedSubscription(ctx, subID, params, sub)
 	if err != nil {
 		return reconcileOutcome{}, err
 	}
@@ -307,6 +360,10 @@ func (s *Service) fetchSubscription(ctx context.Context, subID string) (rowField
 		}
 		return rowFields{}, nil, withStage(stageFetchSub, fmt.Errorf("billing: reconcile: retrieve subscription: %w", err))
 	}
+	return s.classifyFetchedSubscription(ctx, subID, params, sub)
+}
+
+func (s *Service) classifyFetchedSubscription(ctx context.Context, subID string, params *stripe.SubscriptionRetrieveParams, sub *stripe.Subscription) (rowFields, map[string]string, error) {
 	fields, err := classify(sub)
 	if err != nil {
 		s.Log.Error("billing: subscription has no current period end; nothing written", logKeySubID, subID)
@@ -356,11 +413,27 @@ func (s *Service) writeSubscription(ctx context.Context, conn *sql.Conn, in reco
 	if err != nil {
 		return reconcileOutcome{}, err
 	}
+	// Canonical lock order: users (locked above) -> servers (FOR SHARE if a
+	// bundle boost slot is currently assigned to a server).
+	var assignedServer uuid.NullUUID
+	if err := tx.QueryRowContext(ctx, `
+		SELECT b.assigned_server_id
+		FROM bundle_boost_slots b
+		JOIN subscriptions s ON s.id = b.subscription_id
+		WHERE s.stripe_subscription_id = $1 AND b.assigned_server_id IS NOT NULL
+	`, in.subID).Scan(&assignedServer); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return reconcileOutcome{}, withStage(stageReadStoredRow, fmt.Errorf("billing: reconcile: read boost slot server: %w", err))
+	}
+	if assignedServer.Valid {
+		if _, err := lockBoostSlotServers(ctx, tx, assignedServer.UUID); err != nil {
+			return reconcileOutcome{}, withStage(stageReadStoredRow, err)
+		}
+	}
 	out := reconcileOutcome{payer: payer, statusAfter: in.fields.Status}
 	if out.before, err = resolveTier(ctx, tx, payer, stageTierBefore); err != nil {
 		return reconcileOutcome{}, err
 	}
-	holder, err := seatHolderBefore(ctx, tx, in.subID)
+	holders, err := seatHoldersBefore(ctx, tx, in.subID)
 	if err != nil {
 		return reconcileOutcome{}, err
 	}
@@ -377,8 +450,23 @@ func (s *Service) writeSubscription(ctx context.Context, conn *sql.Conn, in reco
 	if out.changed, out.statusBefore, err = s.upsertRow(ctx, tx, payer, in, old, found); err != nil {
 		return reconcileOutcome{}, err
 	}
-	if out.seats, err = s.reconcileSeats(ctx, tx, in, payer, locked, holder, out.changed); err != nil {
+	if in.fields.Status == string(stripe.SubscriptionStatusActive) || in.fields.Status == string(stripe.SubscriptionStatusTrialing) {
+		if _, err := tx.ExecContext(ctx, consumeConversionGraceSQL, payer); err != nil {
+			return reconcileOutcome{}, withStage(stageUpsert, fmt.Errorf("billing: reconcile: consume conversion grace: %w", err))
+		}
+	}
+	if out.seats, err = s.reconcileSeats(ctx, tx, reconcileSeatsParams{
+		in: in, payer: payer, locked: locked, old: old, found: found, holders: holders, rowChanged: out.changed,
+	}); err != nil {
 		return reconcileOutcome{}, err
+	}
+	if err := s.reconcileBoostSlot(ctx, tx, in, &out); err != nil {
+		return reconcileOutcome{}, err
+	}
+	if in.fields.SettlementDue {
+		if err := enqueueSettlement(ctx, tx, in.subID, in.fields.CustomerID); err != nil {
+			return reconcileOutcome{}, err
+		}
 	}
 	if err := s.finishWrite(ctx, tx, in, &out); err != nil {
 		return reconcileOutcome{}, err
@@ -401,9 +489,19 @@ func (s *Service) finishWrite(ctx context.Context, tx *sql.Tx, in reconcileInput
 	if out.after, err = resolveTier(ctx, tx, out.payer, stageTierAfter); err != nil {
 		return err
 	}
+	if out.changed || out.before != out.after {
+		if out.payerVersion, err = entitlements.BumpUserEntitlementVersionTx(ctx, tx, out.payer); err != nil {
+			return withStage(stageTierAfter, err)
+		}
+	}
 	if out.owner != uuid.Nil {
 		if out.ownerAfter, err = resolveTier(ctx, tx, out.owner, stageOwnerTierAfter); err != nil {
 			return err
+		}
+		if out.changed || out.ownerBefore != out.ownerAfter {
+			if out.ownerVersion, err = entitlements.BumpUserEntitlementVersionTx(ctx, tx, out.owner); err != nil {
+				return withStage(stageOwnerTierAfter, err)
+			}
 		}
 	}
 	return s.checkLiveStripeRows(ctx, tx, out.payer, in.subID)

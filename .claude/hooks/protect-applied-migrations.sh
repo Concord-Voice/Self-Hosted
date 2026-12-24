@@ -27,22 +27,37 @@ if ! command -v jq >/dev/null 2>&1 || ! command -v realpath >/dev/null 2>&1; the
 fi
 
 REPO_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null)}"
-if [ -z "$REPO_ROOT" ] || [ ! -d "$REPO_ROOT" ]; then
+if [[ -z "$REPO_ROOT" ]] || [[ ! -d "$REPO_ROOT" ]]; then
     echo "BLOCKED: Failed to resolve the repository root. Failing closed." >&2
     exit 2
 fi
 # Read the config with jq rather than sourcing scripts/repo-config.sh: this hook runs on
 # every Edit, and sourcing would execute whatever that checked-out file contains.
+# Protect the directory named by the working tree AND the one named by the default branch:
+# a pull request can point .migrations.dir elsewhere in its own checkout, but the shipped
+# migrations stay protected where the default branch says they are.
+# shellcheck source=default-branch-config.sh
+. "$(dirname "$0")/default-branch-config.sh" 2>/dev/null
 MIGRATIONS_REL=$(jq -r '.migrations.dir // empty' "$REPO_ROOT/.claude/repo-config.json" 2>/dev/null || true)
 MIGRATIONS_REL="${MIGRATIONS_REL:-migrations/}"
+CANDIDATE_RELS=("$MIGRATIONS_REL")
+if declare -F rc_default_config >/dev/null && RC_DEFAULT=$(rc_default_config "$REPO_ROOT"); then
+    DEFAULT_REL=$(jq -r '.migrations.dir // empty' <<<"$RC_DEFAULT" 2>/dev/null || true)
+    CANDIDATE_RELS+=("${DEFAULT_REL:-migrations/}")
+fi
 # No migrations directory in this repo => nothing to protect. Without this,
 # a repo that simply doesn't have one (or hasn't created it yet) would fail
 # closed on the realpath below and block EVERY Edit, not just migrations.
-[ -d "$REPO_ROOT/${MIGRATIONS_REL%/}" ] || exit 0
-MIGRATIONS_DIR=$(realpath "$REPO_ROOT/${MIGRATIONS_REL%/}") || {
-    echo "BLOCKED: Failed to resolve the migrations directory. Failing closed." >&2
-    exit 2
-}
+MIGRATIONS_DIRS=()
+for REL in "${CANDIDATE_RELS[@]}"; do
+    [[ -d "$REPO_ROOT/${REL%/}" ]] || continue
+    DIR=$(realpath "$REPO_ROOT/${REL%/}") || {
+        echo "BLOCKED: Failed to resolve the migrations directory. Failing closed." >&2
+        exit 2
+    }
+    MIGRATIONS_DIRS+=("$DIR")
+done
+[[ "${#MIGRATIONS_DIRS[@]}" -gt 0 ]] || exit 0
 
 TAB=$'\t'
 
@@ -84,7 +99,7 @@ ENTRIES=$(printf '%s' "$INPUT" | jq -r --arg m "$FIELD_MODE" '
     | $m + "\t" + .
 ')
 
-if [ -n "$PATCH_COMMAND" ]; then
+if [[ -n "$PATCH_COMMAND" ]]; then
     if [[ "$PATCH_COMMAND" != '*** Begin Patch'* || "$PATCH_COMMAND" != *'*** End Patch' ]]; then
         fail_parse
     fi
@@ -177,9 +192,11 @@ canonicalize_path() {
 # Same file (device + inode) as a shipped migration, whatever the spelling:
 # covers MIGRATIONS/ vs migrations/ and other case-folded names.
 is_existing_migration() {
-    local target=$1 m
-    for m in "$MIGRATIONS_DIR"/[0-9][0-9][0-9][0-9][0-9][0-9]_*.up.sql "$MIGRATIONS_DIR"/[0-9][0-9][0-9][0-9][0-9][0-9]_*.down.sql; do
-        [[ -e "$m" && "$target" -ef "$m" ]] && return 0
+    local target=$1 m d
+    for d in "${MIGRATIONS_DIRS[@]}"; do
+        for m in "$d"/[0-9][0-9][0-9][0-9][0-9][0-9]_*.up.sql "$d"/[0-9][0-9][0-9][0-9][0-9][0-9]_*.down.sql; do
+            [[ -e "$m" && "$target" -ef "$m" ]] && return 0
+        done
     done
     return 1
 }
@@ -190,8 +207,8 @@ BLOCKED: Cannot ${TOOL_NAME:-Edit} an existing migration file:
     $FILE_PATH
 
 Migrations are immutable once written (.claude/rules/migrations.md). To change
-schema behavior, add a NEW migration with the next sequential number using the
-Write tool, e.g.:
+schema behavior, add a NEW migration with the next id the repo's migration
+rules allow (by default the next after the highest), using the Write tool, e.g.:
     ${MIGRATIONS_REL%/}/000058_fix_something.up.sql
     ${MIGRATIONS_REL%/}/000058_fix_something.down.sql
 
@@ -216,9 +233,11 @@ while IFS= read -r ENTRY; do
     if [[ -e "$CANONICAL_PATH" ]] && is_existing_migration "$CANONICAL_PATH"; then
         block
     fi
-    if [[ "$(dirname "$CANONICAL_PATH")" == "$MIGRATIONS_DIR" && "$(basename "$CANONICAL_PATH")" =~ ^[0-9]{6}_.*\.(up|down)\.sql$ ]]; then
-        block
-    fi
+    for d in "${MIGRATIONS_DIRS[@]}"; do
+        if [[ "$(dirname "$CANONICAL_PATH")" == "$d" && "$(basename "$CANONICAL_PATH")" =~ ^[0-9]{6}_.*\.(up|down)\.sql$ ]]; then
+            block
+        fi
+    done
 done <<< "$ENTRIES"
 
 exit 0

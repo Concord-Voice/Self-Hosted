@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
@@ -99,6 +100,7 @@ const (
 	// middleware's own rejection (#2201).
 	errMsgAuthRequired            = "Authentication required"
 	errMsgInvalidContextID        = "Invalid context ID"
+	errMsgValidateEpochsFailed    = "Failed to validate epochs"
 	errMsgFailedProcessRewrap     = "Failed to process rewrap request"
 	errMsgFailedEnrollRewrap      = "Failed to enroll rewrap request"
 	errMsgContextNotFound         = "Context not found"
@@ -123,6 +125,10 @@ var (
 	errChannelAuthorityUnavailable           = errors.New("channel authority coordinator unavailable")
 	errChannelAuthoritySetChanged            = errors.New("channel authority set changed")
 	errChannelDeletedDuringAuthorityRotation = errors.New("channel deleted during authority rotation")
+	// errChannelTypeChangeRefused is the update's refusal of any type change
+	// (#452, decision of 2026-11-29): a channel keeps the type it was created
+	// with, and a different type is deleted and recreated instead.
+	errChannelTypeChangeRefused = errors.New("channel type cannot be changed")
 )
 
 // Handler handles channel-related requests
@@ -145,6 +151,18 @@ type Handler struct {
 	responseBudget time.Duration
 	// pendingCursors seals the pending-keys next_cursor (pending_keys_page.go).
 	pendingCursors pendingCursorCodec
+	// afterDMSuccessorAdmitHook runs inside the DM distribution transaction
+	// right after a successor claim is admitted. Nil in production.
+	afterDMSuccessorAdmitHook func(*sql.Tx)
+	// afterWrappedKeyMapsAdmitted runs on a wrap route right after its request
+	// maps pass validateWrappedKeyVersions, before any transaction opens. Nil
+	// in production.
+	afterWrappedKeyMapsAdmitted func()
+	// nsfwRatioHook runs inside channel create/update/delete transactions when
+	// a server's top-level NSFW channel ratio may have changed (#718).
+	nsfwRatioHook NSFWRatioChangeHook
+	// voiceEnforcer rechecks live voice sessions when a voice channel becomes NSFW.
+	voiceEnforcer rbac.VoiceEnforcer
 }
 
 // SetAuthorityHandler wires the RBAC authority coordinator used only for
@@ -190,13 +208,15 @@ type CreateChannelRequest struct {
 	ServerID    string            `json:"server_id" binding:"required,uuid"`
 	Name        string            `json:"name" binding:"required,min=3,max=100"`
 	Type        string            `json:"type" binding:"required,oneof=text voice bulletin"`
+	IsNSFW      bool              `json:"is_nsfw"`
 	Emoji       *string           `json:"emoji,omitempty"`        // Optional custom emoji
 	GroupID     *string           `json:"group_id,omitempty"`     // Channel group (category); nil = uncategorized
 	WrappedKeys map[string]string `json:"wrapped_keys,omitempty"` // user_id → wrapped CSK (required for all channels)
 	// WrappedKeyVersions carries the public_keys.key_version each initial-member
-	// CSK was wrapped against (#2420; optional, fail-open when absent). Guards the
-	// creator's initial wrap against a concurrent recipient key reset, same as the
-	// distribution path.
+	// CSK was wrapped against (#2420). Required: it must name exactly the
+	// WrappedKeys recipients, each at version 1 or higher
+	// (validateWrappedKeyVersions). Guards the creator's initial wrap against a
+	// concurrent recipient key reset, same as the distribution path.
 	WrappedKeyVersions map[string]int `json:"wrapped_key_versions,omitempty"`
 }
 
@@ -206,6 +226,7 @@ const maxChannelsPerServer = 500
 type UpdateChannelRequest struct {
 	Name             string  `json:"name" binding:"required,min=3,max=100"`
 	Type             string  `json:"type" binding:"required,oneof=text voice bulletin"`
+	IsNSFW           *bool   `json:"is_nsfw,omitempty"`
 	Emoji            *string `json:"emoji,omitempty"`
 	AudioQualityTier *string `json:"audio_quality_tier,omitempty"`
 	GroupID          *string `json:"group_id"` // pointer: nil=unchanged, ""=uncategorized, "uuid"=set group
@@ -270,7 +291,7 @@ func (h *Handler) ListChannels(c *gin.Context) {
 
 func (h *Handler) queryVisibleChannels(serverID string, visibleSet map[string]bool) ([]models.Channel, error) {
 	rows, err := h.db.Query(
-		`SELECT id, server_id, name, type, description, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
+		`SELECT id, server_id, name, type, is_nsfw, description, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
 		        expiration_window_seconds, expiration_updated_at, expiration_revision, expiration_backfill_mode IS NOT NULL,
 		          expiration_window_seconds IS NOT NULL AND expiration_include_pinned, created_at, updated_at
 		FROM channels
@@ -308,7 +329,7 @@ func (h *Handler) queryVisibleChannels(serverID string, visibleSet map[string]bo
 func scanChannel(rows *sql.Rows) (models.Channel, error) {
 	var ch models.Channel
 	err := rows.Scan(
-		&ch.ID, &ch.ServerID, &ch.Name, &ch.Type, &ch.Description,
+		&ch.ID, &ch.ServerID, &ch.Name, &ch.Type, &ch.IsNSFW, &ch.Description,
 		&ch.Emoji, &ch.AudioQualityTier, &ch.GroupID,
 		&ch.LinkedVoiceChannelID, &ch.SyncPermissions, &ch.Position,
 		&ch.ExpirationWindowSeconds, &ch.ExpirationUpdatedAt, &ch.ExpirationRevision, &ch.ExpirationBackfillPending, &ch.ExpirationIncludePinned,
@@ -471,9 +492,12 @@ func (h *Handler) storeInitialChannelKeys(c *gin.Context, tx *sql.Tx, req Create
 	}
 	recipients[userID] = struct{}{}
 	if err := h.storeWrappedKeys(c.Request.Context(), tx, channelID, req.WrappedKeys, req.WrappedKeyVersions, recipients); err != nil {
-		if linked {
-			h.log.Error("Failed to store linked text channel encryption keys", "error", err)
+		if status, body, known := wrappedKeyVersionsResponse(err); known {
+			c.JSON(status, body)
+			return false
 		}
+		h.log.Error("Failed to store initial channel encryption keys",
+			"failure_class", "initial_channel_key_store", "linked", linked, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStoreEncryptionKeys})
 		return false
 	}
@@ -582,6 +606,11 @@ func (h *Handler) createChannelTx(c *gin.Context, tx *sql.Tx, req CreateChannelR
 
 	initialPending, linkedPending, ok := h.startCreatedChannelKeyDistributions(c, tx, req, channelID, userID, linkedTextChannel)
 	if !ok {
+		return result, false
+	}
+	if err := h.notifyNSFWRatioTx(c.Request.Context(), tx, req.ServerID); err != nil {
+		h.log.Error("Failed to notify NSFW ratio on channel create", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateChannel})
 		return result, false
 	}
 	result.channel = channel
@@ -700,6 +729,13 @@ func (h *Handler) CreateChannel(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTooManyWrappedKeys})
 		return
 	}
+	// The map check reads only the body, so answering it ahead of the
+	// authorization checks discloses nothing about the server.
+	wrappedKeys, wrappedKeyVersions, ok := h.admitWrappedKeyMaps(c, req.WrappedKeys, req.WrappedKeyVersions)
+	if !ok {
+		return
+	}
+	req.WrappedKeys, req.WrappedKeyVersions = wrappedKeys, wrappedKeyVersions
 
 	if !h.admitCreateChannelRequest(c, req, userID) {
 		return
@@ -805,8 +841,8 @@ func (h *Handler) computeNextPosition(tx *sql.Tx, serverID string, groupID *stri
 // insertChannel creates the primary channel row within a transaction.
 func (h *Handler) insertChannel(tx *sql.Tx, channelID string, req CreateChannelRequest, position int) (models.Channel, error) {
 	insertQuery := `
-		INSERT INTO channels (id, server_id, name, type, emoji, group_id, position, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
+		INSERT INTO channels (id, server_id, name, type, is_nsfw, emoji, group_id, position, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
 		RETURNING created_at, updated_at
 	`
 
@@ -815,11 +851,12 @@ func (h *Handler) insertChannel(tx *sql.Tx, channelID string, req CreateChannelR
 	channel.ServerID = req.ServerID
 	channel.Name = req.Name
 	channel.Type = req.Type
+	channel.IsNSFW = req.IsNSFW
 	channel.Emoji = req.Emoji
 	channel.GroupID = req.GroupID
 	channel.Position = position
 
-	err := tx.QueryRow(insertQuery, channelID, req.ServerID, req.Name, req.Type, req.Emoji, req.GroupID, position).Scan(
+	err := tx.QueryRow(insertQuery, channelID, req.ServerID, req.Name, req.Type, req.IsNSFW, req.Emoji, req.GroupID, position).Scan(
 		&channel.CreatedAt,
 		&channel.UpdatedAt,
 	)
@@ -830,52 +867,34 @@ func (h *Handler) insertChannel(tx *sql.Tx, channelID string, req CreateChannelR
 	return channel, nil
 }
 
-// storeWrappedKeys inserts wrapped E2EE keys for a channel within a transaction.
-// wrappedKeyRecipientStale runs the #2420 recipient-freshness guard for one
-// initial-member wrap (channel creation). When the creator supplied the
-// wrapped-against public-key version, it verifies (FOR SHARE, serializing
-// against a concurrent ReplaceMyKeys/RecoveryResetAccount) that the recipient
-// has not rotated it; a stale recipient is skipped (stale=true) after an
-// idempotent self-heal enqueue so the servicer re-wraps to the new key. Absent
-// version → fail-open (stale=false), preserving old-client behavior.
-func wrappedKeyRecipientStale(ctx context.Context, tx *sql.Tx, channelID, memberUserID string, wrappedKeyVersions map[string]int) (bool, error) {
-	wrappedVersion, ok := wrappedKeyVersions[memberUserID]
-	if !ok {
-		return false, nil
-	}
-	fresh, err := recipientKeyFresh(ctx, tx, memberUserID, wrappedVersion)
-	if err != nil {
-		return false, err
-	}
-	if fresh {
-		return false, nil
-	}
-	if eErr := enqueueChannelKeyRequest(ctx, tx, channelID, memberUserID); eErr != nil {
-		return false, fmt.Errorf("enqueue self-heal: %w", eErr)
-	}
-	return true, nil
-}
-
+// storeWrappedKeys inserts a new channel's initial (version 1) wrapped keys for
+// the supplied recipients that are current viewers, inside the creation
+// transaction. It runs the #2420 recipient-freshness guard on the whole set in
+// one statement (splitStaleChannelKeyTargetsTx, FOR SHARE in user_id order,
+// serializing against a concurrent ReplaceMyKeys/RecoveryResetAccount): a
+// recipient wrapped against a public-key version that is no longer current,
+// or with no public key, is skipped and gets an idempotent self-heal request
+// so the servicer re-wraps to the new key. Every wrap carries a version; the
+// route has already refused a map without one.
 func (h *Handler) storeWrappedKeys(ctx context.Context, tx *sql.Tx, channelID string, wrappedKeys map[string]string, wrappedKeyVersions map[string]int, recipients map[string]struct{}) error {
-	keyInsert := `
-		INSERT INTO channel_keys (channel_id, user_id, wrapped_key, key_version)
-		VALUES ($1, $2, $3, 1)
-	`
-	for memberUserID, wrappedKey := range wrappedKeys {
-		if _, eligible := recipients[memberUserID]; !eligible {
-			continue
+	eligible := make([]string, 0, len(wrappedKeys))
+	for memberUserID := range wrappedKeys {
+		if _, ok := recipients[memberUserID]; ok {
+			eligible = append(eligible, memberUserID)
 		}
-		stale, sErr := wrappedKeyRecipientStale(ctx, tx, channelID, memberUserID, wrappedKeyVersions)
-		if sErr != nil {
-			return sErr
-		}
-		if stale {
-			continue // skip the stale wrap; the enqueued self-heal re-wraps it
-		}
-		if _, err := tx.ExecContext(ctx, keyInsert, channelID, memberUserID, wrappedKey); err != nil {
-			h.log.Error("Failed to store channel key", "error", err, "user_id", memberUserID)
-			return err
-		}
+	}
+	slices.Sort(eligible)
+	insert, stale, err := splitStaleChannelKeyTargetsTx(ctx, tx, eligible, wrappedKeyVersions)
+	if err != nil {
+		return err
+	}
+	if err := enqueueChannelKeyRequestsTx(ctx, tx, channelID, stale); err != nil {
+		return fmt.Errorf("enqueue self-heal: %w", err)
+	}
+	// The channel is new, so no row can conflict.
+	if _, err := insertWrappedChannelKeysTx(ctx, tx, channelID, 1, insert, wrappedKeys); err != nil {
+		h.log.Error("Failed to store channel keys", "error", err)
+		return err
 	}
 	return nil
 }
@@ -909,6 +928,10 @@ func (h *Handler) initialKeyRecipients(ctx context.Context, tx *sql.Tx, serverID
 			return nil, fmt.Errorf("filter initial key recipients: %w", err)
 		}
 		candidates = viewers
+	}
+	candidates, err = filterNSFWKeyRecipientsTx(ctx, tx, channelID, candidates)
+	if err != nil {
+		return nil, fmt.Errorf("filter initial nsfw key recipients: %w", err)
 	}
 	recipients := make(map[string]struct{}, len(candidates))
 	for _, userID := range candidates {
@@ -1028,8 +1051,8 @@ func (h *Handler) maybeCreateLinkedTextChannel(ctx context.Context, tx *sql.Tx, 
 func (h *Handler) createLinkedTextChannel(_ context.Context, tx *sql.Tx, req CreateChannelRequest, voiceChannelID string, position int) (*models.Channel, error) {
 	linkedTextID := uuid.New().String()
 	linkedInsert := `
-		INSERT INTO channels (id, server_id, name, type, group_id, linked_voice_channel_id, position, created_at, updated_at)
-		VALUES ($1, $2, $3, 'text', $4, $5, $6, NOW(), NOW())
+		INSERT INTO channels (id, server_id, name, type, is_nsfw, group_id, linked_voice_channel_id, position, created_at, updated_at)
+		VALUES ($1, $2, $3, 'text', $4, $5, $6, $7, NOW(), NOW())
 		RETURNING created_at, updated_at
 	`
 	var ltc models.Channel
@@ -1037,11 +1060,12 @@ func (h *Handler) createLinkedTextChannel(_ context.Context, tx *sql.Tx, req Cre
 	ltc.ServerID = req.ServerID
 	ltc.Name = req.Name
 	ltc.Type = "text"
+	ltc.IsNSFW = req.IsNSFW
 	ltc.GroupID = req.GroupID
 	ltc.LinkedVoiceChannelID = &voiceChannelID
 	ltc.Position = position
 
-	err := tx.QueryRow(linkedInsert, linkedTextID, req.ServerID, req.Name, req.GroupID, voiceChannelID, position).Scan(
+	err := tx.QueryRow(linkedInsert, linkedTextID, req.ServerID, req.Name, req.IsNSFW, req.GroupID, voiceChannelID, position).Scan(
 		&ltc.CreatedAt,
 		&ltc.UpdatedAt,
 	)
@@ -1087,6 +1111,7 @@ func channelToMap(ch models.Channel) map[string]interface{} {
 		"server_id":                   ch.ServerID,
 		"name":                        ch.Name,
 		"type":                        ch.Type,
+		"is_nsfw":                     ch.IsNSFW,
 		"emoji":                       ch.Emoji,
 		"group_id":                    ch.GroupID,
 		"position":                    ch.Position,
@@ -1129,7 +1154,7 @@ func (h *Handler) GetChannel(c *gin.Context) {
 
 	// Get channel and check if user is a member of the server
 	query := `
-		SELECT c.id, c.server_id, c.name, c.type, c.description, c.emoji, c.audio_quality_tier, c.group_id, c.linked_voice_channel_id, c.sync_permissions, c.position,
+		SELECT c.id, c.server_id, c.name, c.type, c.is_nsfw, c.description, c.emoji, c.audio_quality_tier, c.group_id, c.linked_voice_channel_id, c.sync_permissions, c.position,
 		       c.expiration_window_seconds, c.expiration_updated_at, c.expiration_revision, c.expiration_backfill_mode IS NOT NULL,
 		       c.expiration_window_seconds IS NOT NULL AND c.expiration_include_pinned, c.created_at, c.updated_at
 		FROM channels c
@@ -1143,6 +1168,7 @@ func (h *Handler) GetChannel(c *gin.Context) {
 		&channel.ServerID,
 		&channel.Name,
 		&channel.Type,
+		&channel.IsNSFW,
 		&channel.Description,
 		&channel.Emoji,
 		&channel.AudioQualityTier,
@@ -1223,7 +1249,7 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 	}
 	normalizeUpdateChannelGroupID(&req)
 
-	serverID, ok := h.admitUpdateChannel(c, userID, channelID, req)
+	serverID, state, ok := h.admitUpdateChannel(c, userID, channelID, req)
 	if !ok {
 		return
 	}
@@ -1232,39 +1258,108 @@ func (h *Handler) UpdateChannel(c *gin.Context) {
 		return
 	}
 
-	channel, err := h.executeChannelUpdate(c.Request.Context(), serverID, userID, middleware.TokenCredentialEpoch(c), channelID, req)
-	if errors.Is(err, errChannelDeletedDuringAuthorityRotation) {
-		c.JSON(http.StatusGone, gin.H{"error": "Channel was deleted during authority reconciliation"})
-		return
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
-		return
-	}
-	if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthRequired})
-		return
-	}
-	if errors.Is(err, errManageChannelsDenied) || errors.Is(err, rbac.ErrNotMember) {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
-		return
-	}
-	if errors.Is(err, rbac.ErrTemporaryChannelOverrideManaged) {
-		c.JSON(http.StatusConflict, gin.H{"error": "Temporary move access is system-managed"})
-		return
-	}
-	if errors.Is(err, errChannelAuthoritySetChanged) {
-		c.JSON(http.StatusConflict, gin.H{"error": "Channel authority changed; retry"})
-		return
-	}
+	channel, prior, err := h.executeChannelUpdate(c.Request.Context(), serverID, userID, middleware.TokenCredentialEpoch(c), channelID, req, state)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
+		h.writeUpdateChannelError(c, err)
 		return
 	}
 
 	h.log.Info("Channel updated", "channel_id", channelID, "user_id", userID)
+	h.auditChannelChange(c.Request.Context(), serverID, userID, channelID, "channel_updated",
+		map[string]interface{}{"changed_fields": channelChangedFields(prior, channel)})
 	h.broadcastChannelUpdated(channel)
+	if channel.IsNSFW && !prior.IsNSFW {
+		h.revalidateNSFWChannelSubscriptions(serverID, channelID)
+		h.recheckNSFWVoiceChannel(serverID, channelID, prior.isVoice())
+	}
+	if prior.isVoice() && prior.IsNSFW != channel.IsNSFW {
+		h.broadcastLinkedChannelNSFWUpdates(serverID, channelID)
+	}
 	c.JSON(http.StatusOK, gin.H{"channel": channel})
+}
+
+func (h *Handler) writeUpdateChannelError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, errChannelTypeChangeRefused):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Channel type cannot be changed"})
+	case errors.Is(err, errLinkedChannelNSFWManaged):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Linked voice text channel NSFW setting is managed by its voice channel"})
+	case errors.Is(err, errChannelDeletedDuringAuthorityRotation):
+		c.JSON(http.StatusGone, gin.H{"error": "Channel was deleted during authority reconciliation"})
+	case errors.Is(err, sql.ErrNoRows):
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
+	case errors.Is(err, credepoch.ErrEpochMismatch), errors.Is(err, credepoch.ErrBlocked):
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthRequired})
+	case errors.Is(err, errManageChannelsDenied), errors.Is(err, rbac.ErrNotMember):
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+	case mfaenforce.IsGateError(err):
+		// RS5 at channel scope, decided on the transaction.
+		mfaenforce.WriteError(c, h.log, err, writeChannelNotFound)
+	case errors.Is(err, rbac.ErrTemporaryChannelOverrideManaged):
+		c.JSON(http.StatusConflict, gin.H{"error": "Temporary move access is system-managed"})
+	case errors.Is(err, errChannelAuthoritySetChanged):
+		c.JSON(http.StatusConflict, gin.H{"error": "Channel authority changed; retry"})
+	default:
+		h.log.Error(errMsgFailedUpdateChannel, "failure_class", "channel_update_failed", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
+	}
+}
+
+// channelChangedFields is the channel_updated audit's changed_fields: the
+// sorted names of the fields whose value differs between prior, the row locked
+// in the write transaction, and channel, the row the UPDATE returned. Names
+// only, never values: the audit log is readable with View Audit Log alone, so a
+// value would show a private channel's contents to a member who cannot see
+// that channel. The type is not compared: it cannot change.
+func channelChangedFields(prior channelAuthorityState, channel models.Channel) []string {
+	changed := []string{}
+	for field, same := range map[string]bool{
+		"name":               prior.Name == channel.Name,
+		"is_nsfw":            prior.IsNSFW == channel.IsNSFW,
+		"emoji":              sameOptionalString(prior.Emoji, channel.Emoji),
+		"audio_quality_tier": sameOptionalString(prior.AudioQualityTier, channel.AudioQualityTier),
+		"group_id":           sameOptionalString(prior.GroupID, channel.GroupID),
+	} {
+		if !same {
+			changed = append(changed, field)
+		}
+	}
+	sort.Strings(changed)
+	return changed
+}
+
+func sameOptionalString(left, right *string) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return *left == *right
+}
+
+// auditChannelChange writes a channel PATCH, DELETE or expiration audit row
+// after a confirmed commit (#477), through the rbac audit writer, best-effort.
+// authority is one of the rbac audit authorities: server when the actor's
+// server-scope permissions hold Manage Channels or Administrator,
+// channel_delegate when they do not, and unknown when they cannot be read,
+// which is logged with its failure_class.
+// ponytail: authority is read after the commit, so a demotion in between can
+// label a server-authorized change channel_delegate; return the transaction's
+// own decision from authorizeManageChannelsTx if the audit needs to be exact.
+func (h *Handler) auditChannelChange(ctx context.Context, serverID, userID, channelID, action string, metadata map[string]interface{}) {
+	if h.authority == nil {
+		return
+	}
+	perms, err := h.resolver.GetEffectivePermissions(ctx, serverID, userID, "")
+	switch {
+	case err != nil:
+		h.log.Warn("Failed to read channel audit authority", "failure_class", "channel_audit_authority_read",
+			"action", action, "server_id", serverID, "channel_id", channelID, "error", err)
+		metadata["authority"] = rbac.AuthorityUnknown
+	case perms&(rbac.PermAdministrator|rbac.PermManageChannels) != 0:
+		metadata["authority"] = rbac.AuthorityServer
+	default:
+		metadata["authority"] = rbac.AuthorityChannelDelegate
+	}
+	h.authority.AuditChannelChange(ctx, serverID, userID, channelID, action, metadata)
 }
 
 // normalizeUpdateChannelGroupID makes all UUID spellings accepted by the
@@ -1283,30 +1378,45 @@ func normalizeUpdateChannelGroupID(req *UpdateChannelRequest) {
 	req.GroupID = &canonicalGroupID
 }
 
-func (h *Handler) admitUpdateChannel(c *gin.Context, userID, channelID string, req UpdateChannelRequest) (string, bool) {
+// admitUpdateChannel is UpdateChannel's pooled admission: the channel's server
+// and its unlocked authority state, then authorizeChannelUpdateTx's predicate
+// on that unlocked read, then the group binding. The returned state is the
+// preflight executeChannelUpdate starts from. The pool only refuses: RS5 at
+// channel scope, on the pool, where the denial came from.
+func (h *Handler) admitUpdateChannel(c *gin.Context, userID, channelID string, req UpdateChannelRequest) (string, channelAuthorityState, bool) {
 	serverID, err := h.lookupChannelServerID(channelID)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
-		return "", false
+		return "", channelAuthorityState{}, false
 	}
 	if err != nil {
+		h.log.Error("Failed to look up channel server", "failure_class", "channel_server_lookup", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
-		return "", false
+		return "", channelAuthorityState{}, false
 	}
-	hasPerm, err := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", rbac.PermManageChannels)
+	ctx := c.Request.Context()
+	state, err := h.channelAuthorityState(ctx, channelID)
+	if errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
+		return "", channelAuthorityState{}, false
+	}
 	if err != nil {
-		h.log.Error(logMsgFailedCheckPermissions, "error", err)
+		h.log.Error("Failed to read channel authority state", "failure_class", "channel_authority_state_read", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateChannel})
-		return "", false
+		return "", channelAuthorityState{}, false
 	}
-	if !hasPerm {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
-		return "", false
+	if err := h.refuseManageChannelsOnPool(ctx, serverID, userID, isServerScopedChannelUpdate(state, req), []string{channelID}); err != nil {
+		if mfaenforce.IsGateError(err) {
+			mfaenforce.WriteError(c, h.log, err, writeChannelNotFound)
+		} else {
+			c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		}
+		return "", channelAuthorityState{}, false
 	}
 	if !h.validateUpdateChannelGroupOwnership(c, req, serverID) {
-		return "", false
+		return "", channelAuthorityState{}, false
 	}
-	return serverID, true
+	return serverID, state, true
 }
 
 func (h *Handler) validateUpdateChannelAudioTier(c *gin.Context, req UpdateChannelRequest, serverID string) bool {
@@ -1381,7 +1491,19 @@ func resolveGroupIDParam(groupID *string) interface{} {
 type channelAuthorityState struct {
 	GroupID         *string
 	SyncPermissions bool
-	IsVoice         bool
+	Type            string
+	// Name, Emoji and AudioQualityTier are read only by
+	// lockChannelAuthorityStateTx, for the channel_updated audit.
+	Name                 string
+	IsNSFW               bool
+	LinkedVoiceChannelID *string
+	Emoji                *string
+	AudioQualityTier     *string
+}
+
+// isVoice reports whether the stored channel type is voice.
+func (s channelAuthorityState) isVoice() bool {
+	return s.Type == "voice"
 }
 
 func sameOptionalGroupID(left, right *string) bool {
@@ -1391,48 +1513,55 @@ func sameOptionalGroupID(left, right *string) bool {
 func (h *Handler) channelAuthorityState(ctx context.Context, channelID string) (channelAuthorityState, error) {
 	var state channelAuthorityState
 	err := h.db.QueryRowContext(ctx, `
-		SELECT group_id, sync_permissions, type = 'voice'
+		SELECT group_id, sync_permissions, type
 		FROM channels WHERE id = $1`, channelID,
-	).Scan(&state.GroupID, &state.SyncPermissions, &state.IsVoice)
+	).Scan(&state.GroupID, &state.SyncPermissions, &state.Type)
 	if err != nil {
 		return state, fmt.Errorf("read channel authority state: %w", err)
 	}
 	return state, nil
 }
 
-func (h *Handler) executeChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, error) {
-	state, err := h.channelAuthorityState(ctx, channelID)
-	if err != nil {
-		return models.Channel{}, err
+// executeChannelUpdate runs the update from state, admitUpdateChannel's
+// unlocked preflight read of the channel. It returns the updated channel and
+// the row as the write transaction locked it, before the UPDATE.
+func (h *Handler) executeChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest, state channelAuthorityState) (models.Channel, channelAuthorityState, error) {
+	// Any type change is refused, text<->bulletin included. Each write
+	// transaction re-checks the type against its locked row, so a request
+	// that raced past this read still gets the refusal and writes nothing.
+	if state.Type != req.Type {
+		return models.Channel{}, channelAuthorityState{}, errChannelTypeChangeRefused
 	}
-	if req.GroupID != nil || state.IsVoice != (req.Type == "voice") {
+	if req.GroupID != nil {
 		return h.moveSyncedChannel(ctx, serverID, userID, tokenEpoch, channelID, req, state)
 	}
-
-	channel, err := h.executeOrdinaryChannelUpdate(ctx, serverID, userID, tokenEpoch, channelID, req)
-	if !errors.Is(err, errChannelAuthoritySetChanged) {
-		return channel, err
-	}
-
-	// The type changed after the preflight, so the ordinary transaction rolled
-	// back before writing. Re-enter through the authority path, which captures
-	// and reconciles the live voice-to-text (or text-to-voice) transition.
-	state, err = h.channelAuthorityState(ctx, channelID)
-	if err != nil {
-		return models.Channel{}, err
-	}
-	return h.moveSyncedChannel(ctx, serverID, userID, tokenEpoch, channelID, req, state)
+	return h.executeOrdinaryChannelUpdate(ctx, serverID, userID, tokenEpoch, channelID, req)
 }
 
-func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, error) {
-	var channel models.Channel
-	channel.ID = channelID
-	channel.Name = req.Name
-	channel.Type = req.Type
+func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, channelAuthorityState, error) {
+	if h.authority != nil && req.Type == "voice" && req.IsNSFW != nil && *req.IsNSFW {
+		var (
+			channel models.Channel
+			locked  channelAuthorityState
+		)
+		plan, err := h.authority.RunChannelAuthorityMutation(ctx, serverID, []string{channelID},
+			func(txCtx context.Context, tx *sql.Tx) error {
+				var txErr error
+				channel, locked, txErr = h.executeOrdinaryChannelUpdateTx(txCtx, tx, serverID, userID, tokenEpoch, channelID, req)
+				return txErr
+			}, userID,
+		)
+		if err != nil {
+			return models.Channel{}, channelAuthorityState{}, err
+		}
+		h.authority.CompleteChannelAuthorityMutation(ctx, serverID, []string{channelID}, plan)
+		return channel, locked, nil
+	}
 
+	var none channelAuthorityState
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
-		return channel, fmt.Errorf("begin channel update transaction: %w", err)
+		return models.Channel{}, none, fmt.Errorf("begin channel update transaction: %w", err)
 	}
 	defer func() {
 		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
@@ -1440,52 +1569,71 @@ func (h *Handler) executeOrdinaryChannelUpdate(ctx context.Context, serverID, us
 		}
 	}()
 	if err := rbac.LockServerVisibilityCapture(ctx, tx, serverID); err != nil {
-		return channel, err
+		return models.Channel{}, none, err
 	}
-	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
-		return channel, err
-	}
-	actorPerms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, serverID, userID)
+	channel, locked, err := h.executeOrdinaryChannelUpdateTx(ctx, tx, serverID, userID, tokenEpoch, channelID, req)
 	if err != nil {
-		return channel, fmt.Errorf("resolve current channel update actor permissions: %w", err)
+		return channel, none, err
 	}
-	if !actorPerms.Has(rbac.PermManageChannels) {
-		return channel, errManageChannelsDenied
+	if err := tx.Commit(); err != nil {
+		return channel, none, fmt.Errorf("commit channel update transaction: %w", err)
 	}
-	var lockedVoice bool
-	if err := tx.QueryRowContext(ctx,
-		`SELECT type = 'voice' FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE`, channelID, serverID,
-	).Scan(&lockedVoice); err != nil {
-		return channel, fmt.Errorf("lock channel update authority state: %w", err)
+	return channel, locked, nil
+}
+
+func (h *Handler) executeOrdinaryChannelUpdateTx(ctx context.Context, tx *sql.Tx, serverID, userID, tokenEpoch, channelID string, req UpdateChannelRequest) (models.Channel, channelAuthorityState, error) {
+	var channel models.Channel
+	channel.ID = channelID
+	channel.Name = req.Name
+	channel.Type = req.Type
+	var none channelAuthorityState
+
+	if err := credepoch.GuardFamilyTx(ctx, tx, userID, tokenEpoch); err != nil {
+		return channel, none, err
 	}
-	if lockedVoice != (req.Type == "voice") {
-		return channel, errChannelAuthoritySetChanged
+	// The row is locked, with its type and group_id, before the permission
+	// check that reads them (spec §7.2). The check still precedes the type
+	// re-check here, as it did before the lock moved.
+	locked, err := lockChannelAuthorityStateTx(ctx, tx, serverID, channelID)
+	if err != nil {
+		return channel, none, err
+	}
+	if err := h.authorizeChannelUpdateTx(ctx, tx, serverID, userID, channelID, locked, req); err != nil {
+		return channel, none, err
+	}
+	if locked.Type != req.Type {
+		return channel, none, errChannelTypeChangeRefused
+	}
+
+	nextNSFW, err := validateChannelNSFWUpdate(locked, req.IsNSFW)
+	if err != nil {
+		return channel, none, err
 	}
 
 	err = tx.QueryRowContext(ctx,
 		`UPDATE channels
-		SET name = $1, type = $2, emoji = $3, audio_quality_tier = $4, updated_at = NOW()
-		WHERE id = $5 AND server_id = $6
-		RETURNING server_id, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
+		SET name = $1, type = $2, is_nsfw = $3, emoji = $4, audio_quality_tier = $5, updated_at = NOW()
+		WHERE id = $6 AND server_id = $7
+		RETURNING server_id, is_nsfw, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
 		          expiration_window_seconds, expiration_updated_at, expiration_revision, expiration_backfill_mode IS NOT NULL,
 		          expiration_window_seconds IS NOT NULL AND expiration_include_pinned, created_at, updated_at`,
-		req.Name, req.Type, req.Emoji, req.AudioQualityTier, channelID, serverID,
+		req.Name, req.Type, nextNSFW, req.Emoji, req.AudioQualityTier, channelID, serverID,
 	).Scan(
-		&channel.ServerID, &channel.Emoji, &channel.AudioQualityTier,
+		&channel.ServerID, &channel.IsNSFW, &channel.Emoji, &channel.AudioQualityTier,
 		&channel.GroupID, &channel.LinkedVoiceChannelID, &channel.SyncPermissions,
 		&channel.Position, &channel.ExpirationWindowSeconds, &channel.ExpirationUpdatedAt,
 		&channel.ExpirationRevision, &channel.ExpirationBackfillPending, &channel.ExpirationIncludePinned, &channel.CreatedAt, &channel.UpdatedAt,
 	)
 	if err != nil {
 		if err != sql.ErrNoRows {
-			h.log.Error("Failed to update channel", "error", err)
+			h.log.Error(errMsgFailedUpdateChannel, "error", err)
 		}
-		return channel, err
+		return channel, none, err
 	}
-	if err := tx.Commit(); err != nil {
-		return channel, fmt.Errorf("commit channel update transaction: %w", err)
+	if err := h.syncChannelNSFWUpdateTx(ctx, tx, serverID, channelID, locked, channel.IsNSFW); err != nil {
+		return channel, none, err
 	}
-	return channel, nil
+	return channel, locked, nil
 }
 
 // moveSyncedChannel changes a materialized category authority source. A synced
@@ -1496,9 +1644,10 @@ func (h *Handler) moveSyncedChannel(
 	serverID, userID, tokenEpoch, channelID string,
 	req UpdateChannelRequest,
 	preflight channelAuthorityState,
-) (models.Channel, error) {
+) (models.Channel, channelAuthorityState, error) {
+	var none channelAuthorityState
 	if h.authority == nil {
-		return models.Channel{}, errChannelAuthorityUnavailable
+		return models.Channel{}, none, errChannelAuthorityUnavailable
 	}
 	move := syncedChannelMoveRequest{
 		serverID: serverID, userID: userID, tokenEpoch: tokenEpoch, channelID: channelID,
@@ -1506,11 +1655,11 @@ func (h *Handler) moveSyncedChannel(
 	}
 	move.target = newSyncedChannelMoveTarget(move.preflight, move.channelID, move.update)
 	for attempt := 0; attempt < 2; attempt++ {
-		channel, rotations, err := h.runSyncedChannelMoveAttempt(ctx, move)
+		out, err := h.runSyncedChannelMoveAttempt(ctx, move)
 		if errors.Is(err, errChannelAuthoritySetChanged) {
 			state, stateErr := h.channelAuthorityState(ctx, channelID)
 			if stateErr != nil {
-				return models.Channel{}, stateErr
+				return models.Channel{}, none, stateErr
 			}
 			move.preflight = state
 			move.target = newSyncedChannelMoveTarget(move.preflight, move.channelID, move.update)
@@ -1520,14 +1669,14 @@ func (h *Handler) moveSyncedChannel(
 			if rbac.IsAmbiguousAuthorityCommit(err) {
 				h.authority.FailClosedChannelAuthorityMutation(ctx, serverID, move.target.affectedIDs)
 			}
-			return models.Channel{}, err
+			return models.Channel{}, none, err
 		}
-		if _, wasDeleted := authorityRotationDeletedChannelIDs(rotations)[channelID]; wasDeleted {
-			return models.Channel{}, errChannelDeletedDuringAuthorityRotation
+		if _, wasDeleted := authorityRotationDeletedChannelIDs(out.rotations)[channelID]; wasDeleted {
+			return models.Channel{}, none, errChannelDeletedDuringAuthorityRotation
 		}
-		return channel, nil
+		return out.channel, out.prior, nil
 	}
-	return models.Channel{}, errChannelAuthoritySetChanged
+	return models.Channel{}, none, errChannelAuthoritySetChanged
 }
 
 // syncedChannelMoveTarget is derived from the authoritative preflight and is
@@ -1551,57 +1700,106 @@ func newSyncedChannelMoveTarget(preflight channelAuthorityState, channelID strin
 	if req.GroupID != nil {
 		target.groupID = req.GroupID
 	}
-	changed := (preflight.SyncPermissions && !sameOptionalGroupID(preflight.GroupID, target.groupID)) || preflight.IsVoice != (req.Type == "voice")
-	if !changed {
+	// Capture before a possible NSFW transition even if no permissions move.
+	// The old NSFW flag can change between preflight and the locked update.
+	if preflight.isVoice() && req.IsNSFW != nil && *req.IsNSFW {
+		target.voiceIDs = []string{channelID}
+	}
+	if !preflight.SyncPermissions || sameOptionalGroupID(preflight.GroupID, target.groupID) {
 		return target
 	}
 	target.affectedIDs = []string{channelID}
-	if preflight.IsVoice {
+	if preflight.isVoice() {
 		target.voiceIDs = []string{channelID}
 	}
 	return target
 }
 
-func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request syncedChannelMoveRequest) (models.Channel, []keyrotation.Rotation, error) {
-	channel := models.Channel{ID: request.channelID, Name: request.update.Name, Type: request.update.Type}
-	var rotations []keyrotation.Rotation
-	var deniedByChannel map[string][]string
+// syncedChannelMoveOutput is what one move attempt's transaction produced. Each
+// attempt starts from a fresh value, so a retried attempt never carries the
+// strips or rotations of a rolled-back one.
+type syncedChannelMoveOutput struct {
+	channel         models.Channel
+	rotations       []keyrotation.Rotation
+	deniedByChannel map[string][]string
+	// strips is the bit-62 rows a sync move deleted (cause
+	// synced_channel_move). They are audited with the acting user after a
+	// confirmed commit only.
+	strips     rbac.AdministratorOverrideStrips
+	stripCause rbac.AdministratorStripCause
+	// prior is the channel row as the transaction locked it, for the
+	// channel_updated audit.
+	prior channelAuthorityState
+}
+
+func (h *Handler) runSyncedChannelMoveAttempt(ctx context.Context, request syncedChannelMoveRequest) (syncedChannelMoveOutput, error) {
+	out := syncedChannelMoveOutput{channel: models.Channel{ID: request.channelID, Name: request.update.Name, Type: request.update.Type}}
 	plan, err := h.authority.RunChannelAuthorityMutation(ctx, request.serverID, request.target.voiceIDs,
 		func(ctx context.Context, tx *sql.Tx) error {
-			return h.moveSyncedChannelTx(ctx, tx, request, &channel, &rotations, &deniedByChannel)
+			// The callback can run again on a retry inside the coordinator;
+			// start each run from nothing.
+			out = syncedChannelMoveOutput{channel: models.Channel{ID: request.channelID, Name: request.update.Name, Type: request.update.Type}}
+			return h.moveSyncedChannelTx(ctx, tx, request, &out)
 		}, request.userID,
 	)
 	if err != nil {
-		return models.Channel{}, nil, err
+		if rbac.IsAmbiguousAuthorityCommit(err) {
+			// No audit row for an unconfirmed commit; this line is the trace.
+			h.authority.LogUnconfirmedAdministratorOverrideStrips(request.serverID, out.stripCause, out.strips)
+		}
+		return syncedChannelMoveOutput{}, err
 	}
-	h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, request.serverID, request.target.affectedIDs, plan, rotations, deniedByChannel)
-	return channel, rotations, nil
+	h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, request.serverID, request.target.affectedIDs, plan, out.rotations, out.deniedByChannel)
+	h.authority.LogAdministratorOverrideStrips(ctx, request.serverID, request.userID, out.stripCause, out.strips, out.rotations)
+	return out, nil
 }
 
 type syncedChannelMoveState struct {
-	syncMove    bool
-	typeChanged bool
-	candidates  rbac.ChannelKeyCandidates
+	// syncMove is a synced channel moving to another category, or out of
+	// every category: its rows are deleted and its new category is copied,
+	// masked to its type.
+	syncMove bool
+	// deleted is the bit-62 rows a sync move's DELETE removed, collected just
+	// before it (Phase 4 M4).
+	deleted    rbac.AdministratorOverrideStrips
+	candidates rbac.ChannelKeyCandidates
+	// locked is the channel row as this transaction locked it.
+	locked channelAuthorityState
+	// fenceIDs is the moved channel and, for a voice channel, its linked
+	// chat, locked together: the set the key fence captures and revokes
+	// (#467, D6).
+	fenceIDs []string
 }
 
-func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, channel *models.Channel, rotations *[]keyrotation.Rotation, deniedByChannel *map[string][]string) error {
+func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, out *syncedChannelMoveOutput) error {
 	state, err := h.prepareSyncedChannelMoveTx(ctx, tx, request)
 	if err != nil {
 		return err
 	}
-	if err := updateSyncedChannelTx(ctx, tx, request, state.syncMove, channel); err != nil {
+	out.prior = state.locked
+	if state.locked.LinkedVoiceChannelID != nil && request.update.IsNSFW != nil && *request.update.IsNSFW != state.locked.IsNSFW {
+		return errLinkedChannelNSFWManaged
+	}
+	if err := updateSyncedChannelTx(ctx, tx, request, state.syncMove, state.locked.IsNSFW, &out.channel); err != nil {
 		return err
 	}
-	if !state.syncMove && !state.typeChanged {
+	if err := h.syncChannelNSFWUpdateTx(ctx, tx, request.serverID, request.channelID, state.locked, out.channel.IsNSFW); err != nil {
+		return err
+	}
+	if !state.syncMove {
 		return nil
 	}
-	if state.syncMove && channel.GroupID != nil {
-		if err := rbac.ReplaceCategoryOverridesForChannelsTx(ctx, tx, *channel.GroupID, []string{request.channelID}); err != nil {
+	out.stripCause = rbac.StripCauseSyncedChannelMove
+	out.strips = state.deleted
+	// A synced move out of every category (group_id now NULL) deleted the
+	// rows and copies nothing.
+	if out.channel.GroupID != nil {
+		if err := rbac.ReplaceCategoryOverridesForChannelsTx(ctx, tx, *out.channel.GroupID, []string{request.channelID}); err != nil {
 			return err
 		}
 	}
-	*rotations, *deniedByChannel, err = h.authority.RevokeDeniedChannelKeyCandidatesTx(
-		ctx, tx, request.serverID, request.userID, []string{request.channelID}, state.candidates,
+	out.rotations, out.deniedByChannel, err = h.authority.RevokeDeniedChannelKeyCandidatesTx(
+		ctx, tx, request.serverID, request.userID, state.fenceIDs, state.candidates,
 	)
 	return err
 }
@@ -1620,17 +1818,22 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 	if err != nil {
 		return syncedChannelMoveState{}, err
 	}
-	if locked.SyncPermissions != request.preflight.SyncPermissions || locked.IsVoice != request.preflight.IsVoice || !sameOptionalGroupID(locked.GroupID, request.preflight.GroupID) {
+	// The type is re-checked against the locked row, so a type change can
+	// never race past the preflight refusal in executeChannelUpdate.
+	if locked.Type != request.update.Type {
+		return syncedChannelMoveState{}, errChannelTypeChangeRefused
+	}
+	if locked.SyncPermissions != request.preflight.SyncPermissions || !sameOptionalGroupID(locked.GroupID, request.preflight.GroupID) {
 		return syncedChannelMoveState{}, errChannelAuthoritySetChanged
 	}
-	if err := h.requireManageChannelsTx(ctx, tx, request.serverID, request.userID, "resolve current channel move actor permissions"); err != nil {
+	if err := h.authorizeChannelUpdateTx(ctx, tx, request.serverID, request.userID, request.channelID, locked, request.update); err != nil {
 		return syncedChannelMoveState{}, err
 	}
 	state := syncedChannelMoveState{
-		syncMove:    locked.SyncPermissions && !sameOptionalGroupID(locked.GroupID, request.target.groupID),
-		typeChanged: locked.IsVoice != (request.update.Type == "voice"),
+		syncMove: locked.SyncPermissions && !sameOptionalGroupID(locked.GroupID, request.target.groupID),
+		locked:   locked,
 	}
-	if !state.syncMove && !state.typeChanged {
+	if !state.syncMove {
 		return state, nil
 	}
 	protected, err := rbac.HasTemporaryMoveGrantForChannelsTx(ctx, tx, []string{request.channelID})
@@ -1640,14 +1843,24 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 	if protected {
 		return syncedChannelMoveState{}, rbac.ErrTemporaryChannelOverrideManaged
 	}
-	state.candidates, err = rbac.CaptureChannelKeyCandidatesTx(ctx, tx, []string{request.channelID}, maxChannelWrappedKeys)
+	state.fenceIDs, err = rbac.LockLinkedChatsTx(ctx, tx, request.serverID, []string{request.channelID})
 	if err != nil {
 		return syncedChannelMoveState{}, err
 	}
-	if state.syncMove {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM channel_permission_overrides WHERE channel_id = $1`, request.channelID); err != nil {
-			return syncedChannelMoveState{}, fmt.Errorf("clear old synchronized channel overrides: %w", err)
-		}
+	state.candidates, err = rbac.CaptureChannelKeyCandidatesTx(ctx, tx, state.fenceIDs, maxChannelWrappedKeys)
+	if err != nil {
+		return syncedChannelMoveState{}, err
+	}
+	// Every row goes together, so no bit-62 pair is split (I7); the category
+	// copy in moveSyncedChannelTx rewrites them for the channel's type, and
+	// the capture above records any VIEW the move removes (I3). The bit-62
+	// rows are collected first, after the protected-row check above, for the
+	// post-commit audit (Phase 4 M4).
+	if state.deleted, err = rbac.CollectAdministratorOverrideRowsForDeleteTx(ctx, tx, []string{request.channelID}); err != nil {
+		return syncedChannelMoveState{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM channel_permission_overrides WHERE channel_id = $1`, request.channelID); err != nil {
+		return syncedChannelMoveState{}, fmt.Errorf("clear old synchronized channel overrides: %w", err)
 	}
 	return state, nil
 }
@@ -1667,48 +1880,231 @@ func moveChannelGroupIDs(current, target *string) []string {
 func lockChannelAuthorityStateTx(ctx context.Context, tx *sql.Tx, serverID, channelID string) (channelAuthorityState, error) {
 	var state channelAuthorityState
 	err := tx.QueryRowContext(ctx, `
-		SELECT group_id, sync_permissions, type = 'voice'
+		SELECT group_id, sync_permissions, type, is_nsfw, linked_voice_channel_id, name, emoji, audio_quality_tier
 		FROM channels WHERE id = $1 AND server_id = $2 FOR UPDATE`, channelID, serverID,
-	).Scan(&state.GroupID, &state.SyncPermissions, &state.IsVoice)
+	).Scan(&state.GroupID, &state.SyncPermissions, &state.Type, &state.IsNSFW, &state.LinkedVoiceChannelID, &state.Name, &state.Emoji, &state.AudioQualityTier)
 	if err != nil {
 		return state, fmt.Errorf("lock channel authority state: %w", err)
 	}
 	return state, nil
 }
 
-func (h *Handler) requireManageChannelsTx(ctx context.Context, tx *sql.Tx, serverID, userID, operation string) error {
-	perms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, serverID, userID)
+// isServerScopedChannelUpdate reports whether an update needs server-scope
+// Manage Channels on top of channel scope (spec §7.2): only a group move. A
+// request that resends the current group_id is not one. A type change is
+// refused with the PR 1 400 instead (D-P25), so it is not judged here.
+func isServerScopedChannelUpdate(current channelAuthorityState, req UpdateChannelRequest) bool {
+	return req.GroupID != nil && !sameOptionalGroupID(current.GroupID, req.GroupID)
+}
+
+// authorizeChannelUpdateTx is UpdateChannel's Manage Channels check on the
+// locked row (spec §7.2, D-M1): channel-scope bit 3 for every change, and
+// server-scope bit 3 as well for a group move, so a channel deny blocks a
+// server manager too. RS5 is at channel scope, on tx.
+func (h *Handler) authorizeChannelUpdateTx(
+	ctx context.Context, tx *sql.Tx, serverID, userID, channelID string,
+	locked channelAuthorityState, req UpdateChannelRequest,
+) error {
+	return h.authorizeManageChannelsTx(ctx, tx, serverID, userID, isServerScopedChannelUpdate(locked, req), []string{channelID})
+}
+
+// authorizeManageChannelsTx resolves Manage Channels on tx, bypassing the
+// cache, on every channel in channelIDs, and at server scope as well when
+// serverScoped. A denial is answered by manageChannelsRefusal on tx.
+func (h *Handler) authorizeManageChannelsTx(ctx context.Context, tx *sql.Tx, serverID, userID string, serverScoped bool, channelIDs []string) error {
+	serverPerms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, serverID, userID)
 	if err != nil {
-		return fmt.Errorf("%s: %w", operation, err)
+		return fmt.Errorf("resolve server-scope manage channels: %w", err)
 	}
-	if !perms.Has(rbac.PermManageChannels) {
-		return errManageChannelsDenied
+	for _, channelID := range channelIDs {
+		channelPerms, err := h.resolver.ResolveChannelPermissionsTx(ctx, tx, serverID, userID, channelID)
+		if err != nil {
+			return fmt.Errorf("resolve channel-scope manage channels: %w", err)
+		}
+		if !holdsManageChannels(serverPerms, channelPerms, serverScoped) {
+			return h.manageChannelsRefusal(ctx, tx, serverID, userID, channelID, serverPerms, serverScoped)
+		}
 	}
 	return nil
 }
 
-func updateSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, syncMove bool, channel *models.Channel) error {
+// refuseManageChannelsOnPool is authorizeManageChannelsTx's predicate on the
+// cached permissions, before any transaction. It only refuses: a read it
+// cannot make returns nil and leaves the verdict to the transaction. A
+// refusal is answered by manageChannelsRefusal on the pool, where it was
+// decided.
+func (h *Handler) refuseManageChannelsOnPool(ctx context.Context, serverID, userID string, serverScoped bool, channelIDs []string) error {
+	serverPerms, ok := h.cachedPermissions(ctx, serverID, userID, "")
+	if !ok {
+		return nil
+	}
+	for _, channelID := range channelIDs {
+		channelPerms, ok := h.cachedPermissions(ctx, serverID, userID, channelID)
+		if !ok {
+			return nil
+		}
+		if !holdsManageChannels(serverPerms, channelPerms, serverScoped) {
+			err := h.manageChannelsRefusal(ctx, h.db, serverID, userID, channelID, serverPerms, serverScoped)
+			if isRefusalReadFailure(err) {
+				// Ruling 5: a refusal probe that cannot read only fails to
+				// choose a refusal; the transaction decides and answers.
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// isRefusalReadFailure reports whether err is the 500 *stepup.Error a
+// refusal probe returns when it cannot read.
+func isRefusalReadFailure(err error) bool {
+	var stepErr *stepup.Error
+	return errors.As(err, &stepErr) && stepErr.Status == http.StatusInternalServerError
+}
+
+// cachedPermissions is a pooled pre-check's read of the cached, masked
+// permissions. A non-member holds nothing, as in HasPermission. Any other
+// failure is logged and reported as undecided (false).
+func (h *Handler) cachedPermissions(ctx context.Context, serverID, userID, channelID string) (rbac.Permission, bool) {
+	perms, err := h.resolver.GetEffectivePermissions(ctx, serverID, userID, channelID)
+	if errors.Is(err, rbac.ErrNotMember) {
+		return 0, true
+	}
+	if err != nil {
+		h.log.Warn(logMsgFailedCheckPermissions, "failure_class", "manage_channels_precheck_read", "error", err)
+		return 0, false
+	}
+	return perms, true
+}
+
+// holdsManageChannels is the Manage Channels predicate of UpdateChannel and
+// DeleteChannel: channel-scope bit 3, plus server-scope bit 3 when
+// serverScoped. Every test is bitwise on purpose. Permission.Has reads bit 62
+// as every permission, so a legacy channel-override allow of bit 62, which
+// folds into the channel value as a plain bit, would count as bit 3. The
+// Administrator bypass is read at server scope instead, where bit 62 comes
+// only from a role and the resolver applies no channel override, so the
+// bypass does not change. The owner's value carries bit 3 itself.
+func holdsManageChannels(serverPerms, channelPerms rbac.Permission, serverScoped bool) bool {
+	if serverPerms&rbac.PermAdministrator != 0 {
+		return true
+	}
+	if serverScoped && serverPerms&rbac.PermManageChannels == 0 {
+		return false
+	}
+	return channelPerms&rbac.PermManageChannels != 0
+}
+
+// permissionQuerier is the pool or the caller's transaction, whichever a
+// Manage Channels denial was decided on. *sql.DB and *sql.Tx both satisfy it.
+type permissionQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// manageChannelsRefusal answers a denial holdsManageChannels made, on q, the
+// querier it was decided on. It names enrollment only when an inline factor
+// would lift every half that failed. A group move refused at server scope is
+// judged at server scope first: a member whose bit 3 exists only on the
+// channel cannot gain it there by enrolling, so they get the generic 403.
+// The channel half is then channelManageChannelsDenial's. When the server
+// half is judged, the channel half runs too whatever the server half answered,
+// and the answer is chosen afterwards: the statements a refusal makes must not
+// depend on whether the server enforces MFA (#1240 equal work).
+func (h *Handler) manageChannelsRefusal(
+	ctx context.Context, q permissionQuerier, serverID, userID, channelID string,
+	serverPerms rbac.Permission, serverScoped bool,
+) error {
+	if serverScoped && serverPerms&rbac.PermManageChannels == 0 {
+		serverErr := manageChannelsDenial(ctx, q, serverID, "", userID)
+		channelErr := h.channelManageChannelsDenial(ctx, q, serverID, channelID, userID)
+		if !isEnrollmentRefusal(serverErr) {
+			return serverErr
+		}
+		return channelErr
+	}
+	return h.channelManageChannelsDenial(ctx, q, serverID, channelID, userID)
+}
+
+// isEnrollmentRefusal reports whether err is manageChannelsDenial's
+// enrollment refusal, the 403 *stepup.Error. EnrollmentDenial's only other
+// *stepup.Error is the 500 for a failed read.
+func isEnrollmentRefusal(err error) bool {
+	var stepErr *stepup.Error
+	return errors.As(err, &stepErr) && stepErr.Status == http.StatusForbidden
+}
+
+// channelManageChannelsDenial is manageChannelsDenial at channelID's scope,
+// limited to a denial that an inline factor would lift under
+// holdsManageChannels' own rule. EnrollmentDenial reads raw bit 62 as every
+// permission, so a legacy channel-override allow of bit 62 would otherwise
+// earn the enrollment refusal, and the member would still get 403 after
+// enrolling. A read failure is the 500 *stepup.Error, as EnrollmentDenial's.
+func (h *Handler) channelManageChannelsDenial(ctx context.Context, q permissionQuerier, serverID, channelID, userID string) error {
+	lifts, err := h.enrollmentCouldGrantManageChannels(ctx, q, serverID, channelID, userID)
+	if err != nil {
+		return stepup.VerificationFailed(fmt.Errorf("resolve manage channels enrollment: %w", err))
+	}
+	if !lifts {
+		return errManageChannelsDenied
+	}
+	return manageChannelsDenial(ctx, q, serverID, channelID, userID)
+}
+
+// enrollmentCouldGrantManageChannels reports whether the actor would hold
+// bit 3 on channelID under holdsManageChannels once the MFA mask is lifted:
+// as the owner (whose raw value carries bit 3), through a role base that
+// holds bit 62 (the Administrator bypass), or through a raw channel value
+// that holds bit 3 without counting bit 62. raw is the stored state before
+// the mask, from RawChannelPermissions, which reads no enrollment, so this
+// probe issues the same statements whether or not the server enforces MFA.
+// Raw-only is sound here because the probe only chooses between two refusals
+// after the masked check has denied. It runs only on a denial.
+func (h *Handler) enrollmentCouldGrantManageChannels(ctx context.Context, q permissionQuerier, serverID, channelID, userID string) (bool, error) {
+	raw, err := h.resolver.RawChannelPermissions(ctx, q, serverID, userID, channelID)
+	if errors.Is(err, rbac.ErrNotMember) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if (raw&^rbac.PermAdministrator)&rbac.PermManageChannels != 0 {
+		return true, nil
+	}
+	if raw&rbac.PermAdministrator == 0 {
+		return false, nil
+	}
+	base, err := rbac.RawRolePermissions(ctx, q, serverID, userID)
+	if err != nil {
+		return false, err
+	}
+	return base&rbac.PermAdministrator != 0, nil
+}
+
+func updateSyncedChannelTx(ctx context.Context, tx *sql.Tx, request syncedChannelMoveRequest, syncMove, priorIsNSFW bool, channel *models.Channel) error {
+	nextNSFW := resolveNextNSFW(priorIsNSFW, request.update.IsNSFW)
 	if request.update.GroupID != nil && resolveGroupIDParam(request.target.groupID) == nil && syncMove {
 		return tx.QueryRowContext(ctx, `
-			UPDATE channels SET name = $1, type = $2, emoji = $3, audio_quality_tier = $4, group_id = NULL,
+			UPDATE channels SET name = $1, type = $2, is_nsfw = $3, emoji = $4, audio_quality_tier = $5, group_id = NULL,
 				sync_permissions = FALSE, updated_at = NOW()
-			WHERE id = $5 AND server_id = $6
-			RETURNING server_id, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
+			WHERE id = $6 AND server_id = $7
+			RETURNING server_id, is_nsfw, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
 			          expiration_window_seconds, expiration_updated_at, expiration_revision, expiration_backfill_mode IS NOT NULL,
 		          expiration_window_seconds IS NOT NULL AND expiration_include_pinned, created_at, updated_at`,
-			request.update.Name, request.update.Type, request.update.Emoji, request.update.AudioQualityTier, request.channelID, request.serverID,
-		).Scan(&channel.ServerID, &channel.Emoji, &channel.AudioQualityTier, &channel.GroupID,
+			request.update.Name, request.update.Type, nextNSFW, request.update.Emoji, request.update.AudioQualityTier, request.channelID, request.serverID,
+		).Scan(&channel.ServerID, &channel.IsNSFW, &channel.Emoji, &channel.AudioQualityTier, &channel.GroupID,
 			&channel.LinkedVoiceChannelID, &channel.SyncPermissions, &channel.Position, &channel.ExpirationWindowSeconds,
 			&channel.ExpirationUpdatedAt, &channel.ExpirationRevision, &channel.ExpirationBackfillPending, &channel.ExpirationIncludePinned, &channel.CreatedAt, &channel.UpdatedAt)
 	}
 	return tx.QueryRowContext(ctx, `
-		UPDATE channels SET name = $1, type = $2, emoji = $3, audio_quality_tier = $4, group_id = $5, updated_at = NOW()
-		WHERE id = $6 AND server_id = $7
-		RETURNING server_id, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
+		UPDATE channels SET name = $1, type = $2, is_nsfw = $3, emoji = $4, audio_quality_tier = $5, group_id = $6, updated_at = NOW()
+		WHERE id = $7 AND server_id = $8
+		RETURNING server_id, is_nsfw, emoji, audio_quality_tier, group_id, linked_voice_channel_id, sync_permissions, position,
 		          expiration_window_seconds, expiration_updated_at, expiration_revision, expiration_backfill_mode IS NOT NULL,
 		          expiration_window_seconds IS NOT NULL AND expiration_include_pinned, created_at, updated_at`,
-		request.update.Name, request.update.Type, request.update.Emoji, request.update.AudioQualityTier, resolveGroupIDParam(request.target.groupID), request.channelID, request.serverID,
-	).Scan(&channel.ServerID, &channel.Emoji, &channel.AudioQualityTier, &channel.GroupID,
+		request.update.Name, request.update.Type, nextNSFW, request.update.Emoji, request.update.AudioQualityTier, resolveGroupIDParam(request.target.groupID), request.channelID, request.serverID,
+	).Scan(&channel.ServerID, &channel.IsNSFW, &channel.Emoji, &channel.AudioQualityTier, &channel.GroupID,
 		&channel.LinkedVoiceChannelID, &channel.SyncPermissions, &channel.Position, &channel.ExpirationWindowSeconds,
 		&channel.ExpirationUpdatedAt, &channel.ExpirationRevision, &channel.ExpirationBackfillPending, &channel.ExpirationIncludePinned, &channel.CreatedAt, &channel.UpdatedAt)
 }
@@ -1728,6 +2124,7 @@ func (h *Handler) broadcastChannelUpdated(channel models.Channel) {
 			"server_id":          channel.ServerID,
 			"name":               channel.Name,
 			"type":               channel.Type,
+			"is_nsfw":            channel.IsNSFW,
 			"emoji":              channel.Emoji,
 			"audio_quality_tier": channel.AudioQualityTier,
 			"group_id":           channel.GroupID,
@@ -1735,7 +2132,8 @@ func (h *Handler) broadcastChannelUpdated(channel models.Channel) {
 	})
 }
 
-// DeleteChannel deletes a channel (owner/admin only)
+// DeleteChannel deletes a channel. The actor needs Manage Channels on it and
+// on every linked text channel its row cascades to.
 func (h *Handler) DeleteChannel(c *gin.Context) {
 	userID := c.GetString("user_id")
 	channelID := c.Param("id")
@@ -1766,17 +2164,13 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 		return
 	}
 
-	// Check permission to manage channels
+	// Manage Channels at channel scope on the channel and on every linked
+	// text channel its DELETE cascades to, from unlocked reads. RS5 at the
+	// denied channel's scope, on the pool, where the denial came from: no
+	// transaction is open.
 	ctx := c.Request.Context()
-	hasPerm, err := h.resolver.HasPermission(ctx, serverID, userID, "", rbac.PermManageChannels)
-	if err != nil {
-		h.log.Error(logMsgFailedCheckPermissions, "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeleteChannel})
-		return
-	}
-	if !hasPerm {
-		// RS5 on the pool, where the denial came from: no transaction is open.
-		h.respondDeleteChannelError(c, serverID, channelID, manageChannelsDenial(ctx, h.db, serverID, "", userID))
+	if err := h.refuseManageChannelsOnPool(ctx, serverID, userID, false, h.deleteChannelScopeOnPool(ctx, channelID)); err != nil {
+		h.respondDeleteChannelError(c, serverID, channelID, err)
 		return
 	}
 
@@ -1803,6 +2197,7 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 	}
 	tokenEpoch := middleware.TokenCredentialEpoch(c)
 	var outcome mfaenforce.Outcome
+	var deleted deletedChannel
 	in := deleteChannelInput{
 		serverID: serverID, userID: userID, tokenEpoch: tokenEpoch, channelID: channelID,
 		preflightVoice: preflightVoice, confirm: confirm,
@@ -1810,11 +2205,12 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 	plan, err := h.authority.RunChannelAuthorityMutation(ctx, serverID, voiceIDs,
 		func(ctx context.Context, tx *sql.Tx) error {
 			var writeErr error
-			outcome, writeErr = h.deleteChannelTx(ctx, tx, in)
+			outcome, writeErr = h.deleteChannelTx(ctx, tx, in, &deleted)
 			return writeErr
 		}, userID,
 	)
 	if err != nil {
+		h.refundChannelGateIfBusy(ctx, err, confirm) // the transaction has ended
 		h.respondDeleteChannelError(c, serverID, channelID, err)
 		return
 	}
@@ -1822,6 +2218,8 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 	h.authority.CompleteChannelAuthorityMutation(ctx, serverID, []string{channelID}, plan)
 
 	h.log.Info("Channel deleted", "channel_id", channelID, "user_id", userID)
+	h.auditChannelChange(ctx, serverID, userID, channelID, "channel_deleted",
+		map[string]interface{}{"cascaded_channel_ids": deleted.cascadedChannelIDs})
 
 	h.broadcastChannelDeleted(serverID, channelID)
 
@@ -1875,12 +2273,20 @@ type deleteChannelInput struct {
 	confirm                                 channelGateConfirm
 }
 
+// deletedChannel is what deleteChannelTx read under lock for the
+// channel_deleted audit: the linked text channels its DELETE cascaded to, in
+// id order. IDs only, like every channel-targeted audit row.
+type deletedChannel struct {
+	cascadedChannelIDs []string
+}
+
 // deleteChannelTx is DeleteChannel's write inside withAuthorityCapture, which
 // has already taken the advisory lock, the actor's users row FOR NO KEY UPDATE
 // and the servers row FOR UPDATE. The dangerous-action gate (#3454 A-7) goes
 // right after GuardTx and re-takes both rows at the strength the capture
-// holds, so it adds no lock edge; the channel lock, the membership read and
-// the ManageChannels check (I7) follow, then Require, then the DELETE.
+// holds, so it adds no lock edge; the channel lock, the lock on its linked
+// text channels, the membership read and the channel-scope ManageChannels
+// check (I7) follow, then Require, then the DELETE.
 //
 // I-RETRY: RunChannelAuthorityMutation runs this exactly once and never
 // retries. errChannelAuthoritySetChanged is the route's terminal 409, and
@@ -1888,7 +2294,7 @@ type deleteChannelInput struct {
 // verifying may return it. A rollback restores any factor Require spent
 // (A-1), so a client's own retry after a 409 re-verifies rather than finding
 // its code consumed.
-func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChannelInput) (mfaenforce.Outcome, error) {
+func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChannelInput, deleted *deletedChannel) (mfaenforce.Outcome, error) {
 	if err := credepoch.GuardFamilyTx(ctx, tx, in.userID, in.tokenEpoch); err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
@@ -1908,7 +2314,11 @@ func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChan
 	if lockedServerID != in.serverID || lockedVoice != in.preflightVoice {
 		return mfaenforce.Unconfirmed, errChannelAuthoritySetChanged
 	}
-	if err := h.authorizeDeleteChannelTx(ctx, tx, in.serverID, in.userID); err != nil {
+	linked, err := lockLinkedTextChannelsTx(ctx, tx, in.channelID)
+	if err != nil {
+		return mfaenforce.Unconfirmed, err
+	}
+	if err := h.authorizeDeleteChannelTx(ctx, tx, in.serverID, in.userID, append([]string{in.channelID}, linked...)); err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
 	outcome, err := h.requireChannelGate(ctx, tx, g, in.userID, stepup.PurposeChannelDelete, in.confirm, true)
@@ -1918,27 +2328,69 @@ func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChan
 	if _, err := tx.ExecContext(ctx, `DELETE FROM channels WHERE id = $1 AND server_id = $2`, in.channelID, in.serverID); err != nil {
 		return mfaenforce.Unconfirmed, fmt.Errorf("delete channel: %w", err)
 	}
+	if err := h.notifyNSFWRatioTx(ctx, tx, in.serverID); err != nil {
+		return mfaenforce.Unconfirmed, err
+	}
+	*deleted = deletedChannel{cascadedChannelIDs: append([]string{}, linked...)}
 	return outcome, nil
 }
 
 // authorizeDeleteChannelTx is DeleteChannel's ManageChannels check under the
-// capture's locks, at server scope like the pooled check it re-verifies. A
-// member who lost the bit since that check gets manageChannelsDenial on tx.
-func (h *Handler) authorizeDeleteChannelTx(ctx context.Context, tx *sql.Tx, serverID, userID string) error {
+// capture's locks, at channel scope on every channel the DELETE removes (the
+// channel, then the linked text channels it cascades to), like the pooled
+// check it re-verifies. A member who lost the bit since that check gets
+// manageChannelsDenial on tx at the denied channel's scope.
+func (h *Handler) authorizeDeleteChannelTx(ctx context.Context, tx *sql.Tx, serverID, userID string, channelIDs []string) error {
 	if err := tx.QueryRowContext(ctx, `SELECT user_id FROM server_members WHERE server_id = $1 AND user_id = $2 FOR SHARE`, serverID, userID).Scan(new(string)); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return rbac.ErrNotMember
 		}
 		return err
 	}
-	perms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, serverID, userID)
+	return h.authorizeManageChannelsTx(ctx, tx, serverID, userID, false, channelIDs)
+}
+
+// linkedTextChannelsQuery lists the channels a DELETE of $1 cascades to
+// through linked_voice_channel_id (migration 000023). The cascade follows the
+// column whatever the parent's type, so it is not filtered by type. The lock
+// uses the one channel lock order (#467, D16); every row it locks is a chat,
+// so that is id order.
+const (
+	linkedTextChannelsQuery       = `SELECT id FROM channels WHERE linked_voice_channel_id = $1 ORDER BY id`
+	lockLinkedTextChannelsTxQuery = `SELECT id FROM channels WHERE linked_voice_channel_id = $1 ORDER BY (linked_voice_channel_id IS NOT NULL), id FOR UPDATE`
+)
+
+// deleteChannelScopeOnPool is channelID and, from an unlocked read, every
+// linked text channel its DELETE cascades to. A failed read leaves the
+// children out: the pool only refuses, and deleteChannelTx reads them again
+// under lock.
+func (h *Handler) deleteChannelScopeOnPool(ctx context.Context, channelID string) []string {
+	var linked []string
+	rows, err := h.db.QueryContext(ctx, linkedTextChannelsQuery, channelID)
+	if err == nil {
+		linked, err = scanChannelIDs(rows, "linked text channels")
+	}
 	if err != nil {
-		return err
+		h.log.Warn("Failed to read linked text channels", "failure_class", "delete_channel_linked_read", "error", err)
 	}
-	if !perms.Has(rbac.PermManageChannels) {
-		return manageChannelsDenial(ctx, tx, serverID, "", userID)
+	return append([]string{channelID}, linked...)
+}
+
+// lockLinkedTextChannelsTx locks FOR UPDATE, in id order, every linked text
+// channel the DELETE of channelID cascades to. The caller has already locked
+// channelID itself, so the order is the voice row, then its children.
+func lockLinkedTextChannelsTx(ctx context.Context, tx *sql.Tx, channelID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, lockLinkedTextChannelsTxQuery, channelID)
+	if err != nil {
+		return nil, fmt.Errorf("lock linked text channels: %w", err)
 	}
-	return nil
+	return scanChannelIDs(rows, "linked text channels")
+}
+
+// scanChannelIDs reads a one-column channel id result and closes rows. It
+// reuses the key-distribution scan, which reads any one-column id result.
+func scanChannelIDs(rows *sql.Rows, what string) ([]string, error) {
+	return scanKeyDistributionUserIDs(rows, what)
 }
 
 // GetUnreadCounts returns per-channel unread message counts for the channels the
@@ -1986,6 +2438,12 @@ func (h *Handler) GetUnreadCounts(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"unreads": unreads})
 		return
 	}
+	canNSFW, nsfwErr := age.CanAccessNSFW(c.Request.Context(), h.db, userID)
+	if nsfwErr != nil {
+		h.log.Error("Failed to verify NSFW access for unread counts", "error", nsfwErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchUnreadCounts})
+		return
+	}
 
 	// For each readable channel in the server, count messages newer than
 	// last_read_at. If no read state exists, fall back to the user's join date so
@@ -2009,22 +2467,28 @@ func (h *Handler) GetUnreadCounts(c *gin.Context) {
 			AND m.created_at > COALESCE(crs.last_read_at, sm.joined_at)
 		WHERE ch.server_id = $1
 		  AND ch.id = ANY($3::uuid[])
+		  AND ($4::boolean OR NOT ch.is_nsfw)
 		GROUP BY ch.id
 	`
 
-	rows, err := h.db.Query(query, serverID, userID, pq.Array(readableIDs))
+	rows, err := h.db.Query(query, serverID, userID, pq.Array(readableIDs), canNSFW)
 	if err != nil {
 		h.log.Error("Failed to query unread counts", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchUnreadCounts})
 		return
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			h.log.Warn("Failed to close unread count rows", "error", closeErr)
+		}
+	}()
 
 	for rows.Next() {
 		var entry unreadEntry
 		if err := rows.Scan(&entry.ChannelID, &entry.UnreadCount); err != nil {
 			h.log.Error("Failed to scan unread count", "error", err)
-			continue
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchUnreadCounts})
+			return
 		}
 		unreads = append(unreads, entry)
 	}
@@ -2059,6 +2523,12 @@ func (h *Handler) GetServerUnreadStatus(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"server_ids": []string{}, "channels": []channelUnread{}})
 		return
 	}
+	canNSFW, nsfwErr := age.CanAccessNSFW(c.Request.Context(), h.db, userID)
+	if nsfwErr != nil {
+		h.log.Error("Failed to verify NSFW access for server unread status", "error", nsfwErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchServerUnread})
+		return
+	}
 
 	// Group per channel so clients can apply their own mute resolution while the
 	// server_ids projection stays derived from exactly the same rows.
@@ -2074,16 +2544,21 @@ func (h *Handler) GetServerUnreadStatus(c *gin.Context) {
 			AND m.user_id != $1
 			AND m.created_at > COALESCE(crs.last_read_at, sm.joined_at)
 		WHERE ch.id = ANY($2::uuid[])
+		  AND ($3::boolean OR NOT ch.is_nsfw)
 		GROUP BY ch.id, ch.server_id
 	`
 
-	rows, err := h.db.Query(query, userID, pq.Array(readableIDs))
+	rows, err := h.db.Query(query, userID, pq.Array(readableIDs), canNSFW)
 	if err != nil {
 		h.log.Error("Failed to query server unread status", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchServerUnread})
 		return
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			h.log.Warn("Failed to close server unread status rows", "error", closeErr)
+		}
+	}()
 
 	channels := []channelUnread{}
 	seenServers := map[string]struct{}{}
@@ -2092,7 +2567,8 @@ func (h *Handler) GetServerUnreadStatus(c *gin.Context) {
 		var row channelUnread
 		if err := rows.Scan(&row.ChannelID, &row.ServerID, &row.UnreadCount); err != nil {
 			h.log.Error("Failed to scan channel unread row", "error", err)
-			continue
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchServerUnread})
+			return
 		}
 		channels = append(channels, row)
 		if _, ok := seenServers[row.ServerID]; !ok {
@@ -2259,14 +2735,23 @@ func (h *Handler) channelKeyAccess(ctx context.Context, channelID, userID string
 	if err != nil || !isMember {
 		return false, false, err
 	}
-	if h.resolver == nil {
-		return true, true, nil
+	if h.resolver != nil {
+		perms, permErr := h.resolver.ResolveEffectivePermissionsUncached(ctx, target.serverID, target.userID, target.channelID)
+		if permErr != nil {
+			return true, false, permErr
+		}
+		canView = perms.Has(target.viewPerm)
+	} else {
+		canView = true
 	}
-	perms, permErr := h.resolver.ResolveEffectivePermissionsUncached(ctx, target.serverID, target.userID, target.channelID)
-	if permErr != nil {
-		return true, false, permErr
+	if !canView || !target.isNSFW {
+		return true, canView, nil
 	}
-	return true, perms.Has(target.viewPerm), nil
+	nsfwOK, nsfwErr := age.CanAccessNSFW(ctx, h.db, target.userID)
+	if nsfwErr != nil {
+		return true, false, nsfwErr
+	}
+	return true, nsfwOK, nil
 }
 
 // channelKeyTarget is one (channel, user) pair after canonicalization, with the
@@ -2274,6 +2759,7 @@ func (h *Handler) channelKeyAccess(ctx context.Context, channelID, userID string
 type channelKeyTarget struct {
 	channelID, userID, serverID string
 	viewPerm                    rbac.Permission
+	isNSFW                      bool
 }
 
 // readChannelKeyTarget canonicalizes the pair and reads the channel's server and
@@ -2289,10 +2775,10 @@ func readChannelKeyTarget(ctx context.Context, q dmKeyVersionQueryRower, channel
 	}
 	var channelType string
 	qErr := q.QueryRowContext(ctx, `
-		SELECT c.server_id, c.type FROM channels c
+		SELECT c.server_id, c.type, c.is_nsfw FROM channels c
 		INNER JOIN server_members sm ON c.server_id = sm.server_id AND sm.user_id = $2
 		WHERE c.id = $1
-	`, target.channelID, target.userID).Scan(&target.serverID, &channelType)
+	`, target.channelID, target.userID).Scan(&target.serverID, &channelType, &target.isNSFW)
 	if qErr == sql.ErrNoRows {
 		return target, false, nil
 	}
@@ -2371,9 +2857,10 @@ type DistributeChannelKeysRequest struct {
 	KeyVersion     *int              `json:"key_version,omitempty"`           // Explicit epoch for rotation (must be > current max)
 	KeyFingerprint string            `json:"key_fingerprint,omitempty"`       // SHA-256(CSK), required when claiming a rotation epoch
 	// WrappedKeyVersions carries the public_keys.key_version each CSK was wrapped
-	// against (#2420). Optional and fail-open: a recipient with no entry keeps the
-	// legacy bare insert. Shared by the channel and DM distribution paths (the DM
-	// handler binds this same struct). Serves the recipient-freshness guard.
+	// against (#2420). Required: it must name exactly the WrappedKeys
+	// recipients, each at version 1 or higher (validateWrappedKeyVersions).
+	// Shared by the channel and DM distribution paths (the DM handlers bind this
+	// same struct). Serves the recipient-freshness guard.
 	WrappedKeyVersions map[string]int `json:"wrapped_key_versions,omitempty"`
 }
 
@@ -2412,6 +2899,10 @@ func (h *Handler) distributeChannelKeysWithin(ctx context.Context, c *gin.Contex
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTooManyWrappedKeys})
 		return
 	}
+	wrappedKeys, wrappedKeyVersions, ok := h.admitWrappedKeyMaps(c, req.WrappedKeys, req.WrappedKeyVersions)
+	if !ok {
+		return
+	}
 	if err := h.verifyChannelKeyDistributor(ctx, channelID, userID); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// A pre-check that ran out of time is not a denial.
@@ -2431,8 +2922,8 @@ func (h *Handler) distributeChannelKeysWithin(ctx context.Context, c *gin.Contex
 		actorID:                userID,
 		tokenEpoch:             middleware.TokenCredentialEpoch(c),
 		channelID:              channelID,
-		wrappedKeys:            req.WrappedKeys,
-		wrappedKeyVersions:     req.WrappedKeyVersions,
+		wrappedKeys:            wrappedKeys,
+		wrappedKeyVersions:     wrappedKeyVersions,
 		requestedKeyVersion:    req.KeyVersion,
 		rotationKeyFingerprint: rotationKeyFingerprint,
 	})
@@ -2566,6 +3057,13 @@ func (h *Handler) verifyChannelKeyDistributorTx(ctx context.Context, tx *sql.Tx,
 		if !canDistribute {
 			return errChannelKeyDistributorAccess
 		}
+	}
+	nsfwOK, nsfwErr := canAccessChannelKeyNSFW(ctx, tx, channelID, actorID)
+	if nsfwErr != nil {
+		return fmt.Errorf("recheck channel distributor nsfw access: %w", nsfwErr)
+	}
+	if !nsfwOK {
+		return errChannelKeyDistributorAccess
 	}
 
 	var keyHolderID string
@@ -2706,14 +3204,17 @@ func (h *Handler) admitChannelKeyTargetsTx(ctx context.Context, tx *sql.Tx, serv
 	if len(candidates) == 0 {
 		return []string{}, nil
 	}
+	var viewers []string
+	var err error
 	if h.resolver == nil {
-		return channelKeyMembersTx(ctx, tx, serverID, candidates)
+		viewers, err = channelKeyMembersTx(ctx, tx, serverID, candidates)
+	} else {
+		viewers, err = h.resolver.FilterVisibleUserIDsForChannelTx(ctx, tx, serverID, channelID, candidates)
 	}
-	viewers, err := h.resolver.FilterVisibleUserIDsForChannelTx(ctx, tx, serverID, channelID, candidates)
 	if err != nil {
 		return nil, fmt.Errorf("filter key distribution targets: %w", err)
 	}
-	return viewers, nil
+	return filterNSFWKeyRecipientsTx(ctx, tx, channelID, viewers)
 }
 
 // channelKeyMembersTx returns the candidates that are members of serverID.
@@ -2858,8 +3359,10 @@ func userIDSet(ids []string) map[string]struct{} {
 	return set
 }
 
-// enqueueChannelKeyRequestsTx is enqueueChannelKeyRequest for a set: one
-// self-heal re-request per user (#2420), idempotent against the retry loop.
+// enqueueChannelKeyRequestsTx re-requests distribution for the recipients
+// skipped as stale: one self-heal request per user (#2420), in one statement.
+// Idempotent against the existing retry loop; ON CONFLICT DO NOTHING never
+// raises a statement error, so it cannot poison the batch transaction.
 func enqueueChannelKeyRequestsTx(ctx context.Context, tx *sql.Tx, channelID string, userIDs []string) error {
 	if len(userIDs) == 0 {
 		return nil
@@ -2869,18 +3372,6 @@ func enqueueChannelKeyRequestsTx(ctx context.Context, tx *sql.Tx, channelID stri
 		 SELECT $1, target.user_id FROM unnest($2::uuid[]) AS target(user_id)
 		 ON CONFLICT (channel_id, user_id) DO NOTHING`,
 		channelID, pq.Array(userIDs))
-	return err
-}
-
-// enqueueChannelKeyRequest re-requests distribution for a recipient skipped as
-// stale (#2420 self-heal). Idempotent against the existing retry loop; ON
-// CONFLICT DO NOTHING never raises a statement error, so it cannot poison the
-// batch transaction.
-func enqueueChannelKeyRequest(ctx context.Context, tx *sql.Tx, channelID, userID string) error {
-	_, err := tx.ExecContext(ctx,
-		`INSERT INTO pending_key_requests (channel_id, user_id)
-		 VALUES ($1, $2) ON CONFLICT (channel_id, user_id) DO NOTHING`,
-		channelID, userID)
 	return err
 }
 
@@ -2900,25 +3391,25 @@ func wellFormedChannelKeyTargets(wrappedKeys map[string]string) []string {
 
 // splitStaleChannelKeyTargetsTx separates the admitted targets the #2420
 // freshness guard refuses, because the distributor wrapped against a public-key
-// version that is no longer current, from the targets to insert. The guard
-// applies only to a target with a wrapped_key_versions entry; one without keeps
-// the legacy bare insert (fail-open for old clients).
+// version that is no longer current or the target has no public key, from the
+// targets to insert. Every target is guarded. A target with no
+// wrapped_key_versions entry fails the batch: the wrap routes refuse such a map
+// before they get here, so only a direct caller can reach this, and skipping
+// the guard for it would be the fail-open this check replaced.
 func splitStaleChannelKeyTargetsTx(ctx context.Context, tx *sql.Tx, admitted []string, wrappedKeyVersions map[string]int) (insert, stale []string, err error) {
-	versioned := make([]string, 0, len(admitted))
 	for _, memberUserID := range admitted {
-		if _, ok := wrappedKeyVersions[memberUserID]; ok {
-			versioned = append(versioned, memberUserID)
+		if _, ok := wrappedKeyVersions[memberUserID]; !ok {
+			return nil, nil, &wrappedKeyVersionsError{reason: wrappedKeyVersionsMissing}
 		}
 	}
-	current, err := currentPublicKeyVersionsTx(ctx, tx, versioned)
+	current, err := currentPublicKeyVersionsTx(ctx, tx, admitted)
 	if err != nil {
 		return nil, nil, err
 	}
 	insert = make([]string, 0, len(admitted))
 	for _, memberUserID := range admitted {
-		wrappedVersion, guarded := wrappedKeyVersions[memberUserID]
 		currentVersion, hasKey := current[memberUserID]
-		if guarded && (!hasKey || currentVersion != wrappedVersion) {
+		if !hasKey || currentVersion != wrappedKeyVersions[memberUserID] {
 			stale = append(stale, memberUserID)
 			continue
 		}
@@ -3142,8 +3633,14 @@ func keyDistributionErrorResponse(distErr error) (int, interface{}, bool) {
 	if errors.Is(distErr, errDMEpochClaimNotHolder) {
 		return http.StatusForbidden, gin.H{"error": errMsgRotationNotHolder}, true
 	}
-	if errors.Is(distErr, errDuplicateWrappedRecipient) {
-		return http.StatusBadRequest, gin.H{"error": "Duplicate wrapped-key recipient"}, true
+	if errors.Is(distErr, errDMRotationNotAuthorized) {
+		return http.StatusForbidden, gin.H{"error": errMsgRotationGroupAdminOnly}, true
+	}
+	if errors.Is(distErr, errDMRotationBudgetUnavailable) {
+		return http.StatusServiceUnavailable, gin.H{"error": errMsgRotationTemporarilyUnavailable}, true
+	}
+	if status, body, known := wrappedKeyVersionsResponse(distErr); known {
+		return status, body, true
 	}
 	var incomplete *dmEpochClaimIncompleteError
 	if errors.As(distErr, &incomplete) {
@@ -3234,8 +3731,9 @@ func (h *Handler) resolveChannelKeyDistributionVersion(ctx context.Context, tx *
 }
 
 // distributeChannelKeyBatch classifies and writes a whole batch in a fixed
-// number of statements on tx: admission, the #2420 freshness read for targets
-// with a wrapped-against version, the held check for stale ones, the self-heal
+// number of statements on tx: admission, the #2420 freshness read for every
+// admitted target (each carries a wrapped-against version), the held check for
+// stale ones, the self-heal
 // enqueue, the key insert, and the pending cleanup. Each target's outcome is the
 // one the per-target loop gave for the same state: not admitted is skipped;
 // stale and already holding the key is a duplicate; stale otherwise is
@@ -3680,19 +4178,18 @@ func (h *Handler) GetUnifiedKeys(c *gin.Context) {
 // kind argument — no fmt.Sprintf, no string concatenation. Per
 // [internal]rules/backend.md, SQL statements must be parameterized with
 // $1, $2; this helper preserves that rule while still presenting a single
-// call shape to enrollChannelRewrap / enrollDMRewrap and the
-// getChannelKeyResponse / getDMKeyResponse auto-enroll paths.
+// call shape to enrollChannelRewrap and enrollDMRewrap.
 //
-// Used by RequestRewrap (explicit POST /rewrap path) and by
-// getChannelKeyResponse / getDMKeyResponse (auto-enroll on 404 path).
+// Used by RequestRewrap (explicit POST /rewrap path). The channel kind runs
+// enrollPendingChannel, the same locked insert the auto-enroll path uses.
 // Logging is delegated to callers — they have different log contexts.
-func (h *Handler) enrollPending(kind, contextID, userID string) (inserted bool, err error) {
+func (h *Handler) enrollPending(ctx context.Context, kind, contextID, userID string) (inserted bool, err error) {
 	var query string
 	switch kind {
 	case "channel":
-		query = `INSERT INTO pending_key_requests (channel_id, user_id)
-		         VALUES ($1, $2)
-		         ON CONFLICT (channel_id, user_id) DO NOTHING`
+		// The row is inserted only under the server visibility lock, after a
+		// fresh VIEW re-check, so a concurrent VIEW removal cannot leave it behind.
+		return h.enrollPendingChannel(ctx, contextID, userID)
 	case "dm":
 		query = `INSERT INTO dm_pending_key_requests (conversation_id, user_id)
 		         VALUES ($1, $2)
@@ -3704,7 +4201,95 @@ func (h *Handler) enrollPending(kind, contextID, userID string) (inserted bool, 
 	if execErr != nil {
 		return false, execErr
 	}
-	rows, _ := result.RowsAffected()
+	rows, rowsErr := result.RowsAffected()
+	if rowsErr != nil {
+		return false, fmt.Errorf("enrollPending: rows affected: %w", rowsErr)
+	}
+	return rows > 0, nil
+}
+
+// errEnrollResolverUnavailable fails auto-enroll closed when the handler has no
+// resolver to re-check the caller's VIEW under the visibility lock.
+var errEnrollResolverUnavailable = errors.New("enroll pending channel: resolver unavailable")
+
+// enrollPendingTimeout bounds the enroll, including its wait on the per-server
+// visibility lock. The RBAC role-mutation transactions use the same 3 s, as a
+// lock_timeout on their row-lock waits after they take that lock.
+const enrollPendingTimeout = 3 * time.Second
+
+// enrollPendingChannel auto-enrolls userID into pending_key_requests for
+// channelID only while userID can still view it. The insert runs in a
+// transaction whose first statement is the server visibility lock, and the
+// viewer check is repeated under it, so a concurrent VIEW removal either
+// commits first (and the check refuses) or waits for this commit (and its
+// capture purges the row).
+func (h *Handler) enrollPendingChannel(ctx context.Context, channelID, userID string) (inserted bool, err error) {
+	if h.resolver == nil {
+		return false, errEnrollResolverUnavailable
+	}
+	var serverID string
+	var alreadyPending bool
+	if err := h.db.QueryRowContext(ctx, `SELECT c.server_id, EXISTS (
+			SELECT 1 FROM pending_key_requests p WHERE p.channel_id = c.id AND p.user_id = $2)
+		FROM channels c WHERE c.id = $1`, channelID, userID).Scan(&serverID, &alreadyPending); err != nil {
+		return false, fmt.Errorf("enroll pending channel: read server: %w", err)
+	}
+	if alreadyPending {
+		// A repeated fetch while the request waits for a key needs no lock.
+		return false, nil
+	}
+
+	// The bound caps how long a member-triggered enroll holds a pool
+	// connection while it waits on the server-wide lock. A timed-out enroll is
+	// retried by the caller's next key fetch or rewrap request.
+	txCtx, cancel := context.WithTimeout(ctx, enrollPendingTimeout)
+	defer cancel()
+	// READ COMMITTED is pinned so the VIEW re-check below sees a removal that
+	// committed while this transaction waited on the lock.
+	tx, err := h.db.BeginTx(txCtx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: begin: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, fmt.Errorf("enroll pending channel: rollback: %w", rbErr))
+		}
+	}()
+	if err := rbac.LockServerVisibilityCapture(txCtx, tx, serverID); err != nil {
+		return false, fmt.Errorf("enroll pending channel: %w", err)
+	}
+	// The visibility lock is held to commit, so the insert's foreign-key row
+	// locks must give up fast instead of holding every RBAC writer behind it.
+	if _, err := tx.ExecContext(txCtx, `SET LOCAL lock_timeout = '500ms'`); err != nil {
+		return false, fmt.Errorf("enroll pending channel: lock timeout: %w", err)
+	}
+	viewers, err := h.resolver.FilterVisibleUserIDsForChannelTx(txCtx, tx, serverID, channelID, []string{userID})
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: check viewer: %w", err)
+	}
+	if len(viewers) != 1 {
+		return false, nil
+	}
+	eligible, err := filterNSFWKeyRecipientsTx(txCtx, tx, channelID, viewers)
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: check nsfw: %w", err)
+	}
+	if len(eligible) != 1 {
+		return false, nil
+	}
+	result, err := tx.ExecContext(txCtx, `INSERT INTO pending_key_requests (channel_id, user_id)
+		VALUES ($1, $2)
+		ON CONFLICT (channel_id, user_id) DO NOTHING`, channelID, userID)
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: insert: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("enroll pending channel: rows affected: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("enroll pending channel: commit: %w", err)
+	}
 	return rows > 0, nil
 }
 
@@ -3817,13 +4402,14 @@ func (h *Handler) RequestRewrap(c *gin.Context) {
 }
 
 // enrollChannelRewrap handles the channel half of RequestRewrap: inserts a row
-// into pending_key_requests (idempotent via ON CONFLICT DO NOTHING) and emits
-// the structured log + 202 response.
+// into pending_key_requests only if the caller still has VIEW under the server
+// visibility lock (idempotent via ON CONFLICT DO NOTHING), and answers 202
+// either way. An enroll error, including the 3 s lock bound, answers 500.
 //
 // Extracted from RequestRewrap to keep cognitive complexity under the SonarQube
 // S3776 threshold of 15 and eliminate code duplication with enrollDMRewrap.
 func (h *Handler) enrollChannelRewrap(c *gin.Context, contextID, userID string) {
-	inserted, enrollErr := h.enrollPending("channel", contextID, userID)
+	inserted, enrollErr := h.enrollPending(c.Request.Context(), "channel", contextID, userID)
 	if enrollErr != nil {
 		h.log.Error("re_wrap_request: channel enrollment insert failed",
 			"kind", "re_wrap_insert_db_error",
@@ -3954,8 +4540,9 @@ func (h *Handler) getChannelKeyResponse(c *gin.Context, contextID, userID string
 		// Auto-enroll caller into pending_key_requests (#1023 — missing-wrap recovery).
 		// Idempotent via ON CONFLICT DO NOTHING. Complement to POST /rewrap
 		// (RequestRewrap): gives immediate enrollment without requiring a second
-		// round-trip from the client.
-		inserted, enrollErr := h.enrollPending("channel", contextID, userID)
+		// round-trip from the client. The insert re-checks VIEW under the server
+		// visibility lock, so a concurrent VIEW removal cannot leave a row behind.
+		inserted, enrollErr := h.enrollPendingChannel(c.Request.Context(), contextID, userID)
 		if enrollErr != nil {
 			// Log but don't fail the request — the 404+pending response is the
 			// contract; auto-enroll is a defense-in-depth side effect.
@@ -4436,6 +5023,14 @@ func (h *Handler) DistributeUnifiedKeys(c *gin.Context) {
 		return
 	}
 
+	h.distributeDMKeysFromRequest(c, userID, contextID)
+}
+
+// distributeDMKeysFromRequest binds the DM distribution body, reserves the
+// rotation budget slot an explicit key_version needs, runs the distribution
+// and writes the response. The caller has already admitted the participant
+// and the per-conversation rate limit.
+func (h *Handler) distributeDMKeysFromRequest(c *gin.Context, userID, contextID string) {
 	var req DistributeChannelKeysRequest
 	if !bindStrictJSONBody(c, &req, maxDMWrappedKeysRequestBytes) {
 		return
@@ -4448,13 +5043,37 @@ func (h *Handler) DistributeUnifiedKeys(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTooManyWrappedKeys})
 		return
 	}
+	// Refused before the budget reservation below, so a malformed map spends
+	// no rotation budget.
+	wrappedKeys, wrappedKeyVersions, ok := h.admitWrappedKeyMaps(c, req.WrappedKeys, req.WrappedKeyVersions)
+	if !ok {
+		return
+	}
 
-	distributed, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, req.WrappedKeys, req.WrappedKeyVersions, req.KeyVersion)
+	// Only an explicit key_version can claim a successor, so only such a
+	// request reserves a rotation budget slot. The reservation is made before
+	// the transaction (no Redis call runs inside it) and is consulted only if
+	// the claim turns out to be an unfenced rotation; any other outcome
+	// returns the slot. Without key_version the zero value is passed, which
+	// fails an unfenced claim closed.
+	var budget dmRotationBudgetReservation
+	if req.KeyVersion != nil {
+		budget = h.reserveDMRotateBudget(c.Request.Context(), dmRotateBudgetKey(contextID))
+	}
+	outcome, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, wrappedKeys, wrappedKeyVersions, dmRotationRequest{explicitVersion: req.KeyVersion, budget: budget})
+	if distErr != nil || !outcome.unfencedRotation {
+		h.releaseDMRotateBudget(budget)
+	}
 	if distErr != nil {
+		var exhausted *dmRotationBudgetExhaustedError
+		if errors.As(distErr, &exhausted) {
+			middleware.RespondRateLimited(c, exhausted.retryAfter, dmRotateLimit)
+			return
+		}
 		h.respondKeyDistributionError(c, distErr, contextID)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"distributed": distributed, "context_type": "dm"})
+	c.JSON(http.StatusOK, gin.H{"distributed": len(outcome.delivered), "context_type": "dm"})
 }
 
 type dmKeyVersionQueryRower interface {
@@ -4543,10 +5162,12 @@ func enqueueDMKeyRequest(ctx context.Context, tx *sql.Tx, conversationID, userID
 
 // distributeOneDMKey processes one DM distribution target inside the caller's
 // epoch-guarded transaction: the current-participant and #2420 recipient-
-// freshness guards (fail-open when the distributor supplied no version), then
-// the idempotent insert. A stale or removed recipient is skipped (inserted=false);
-// a stale recipient additionally gets a self-heal enqueue. Any statement error
-// fails the batch (25P02). Its sole caller holds the participant-set lock.
+// freshness guards, then the idempotent insert. A stale or removed recipient is
+// skipped (inserted=false); a stale recipient additionally gets a self-heal
+// enqueue. A target with no wrapped_key_versions entry fails the batch: the
+// wrap routes refuse such a map before they get here, so only a direct caller
+// can reach this. Any statement error fails the batch (25P02). Its sole caller
+// holds the participant-set lock.
 func distributeOneDMKey(ctx context.Context, tx *sql.Tx, conversationID, memberUserID, wrappedKey string, wrappedKeyVersions map[string]int, keyVersion int) (dmRecipientOutcome, error) {
 	var current bool
 	if err := tx.QueryRowContext(ctx, `
@@ -4560,26 +5181,28 @@ func distributeOneDMKey(ctx context.Context, tx *sql.Tx, conversationID, memberU
 	if !current {
 		return dmRecipientSkippedNotParticipant, nil
 	}
-	if wrappedVersion, ok := wrappedKeyVersions[memberUserID]; ok {
-		fresh, fErr := recipientKeyFresh(ctx, tx, memberUserID, wrappedVersion)
-		if fErr != nil {
-			return dmRecipientSkippedStaleKey, fErr
+	wrappedVersion, ok := wrappedKeyVersions[memberUserID]
+	if !ok {
+		return dmRecipientSkippedStaleKey, &wrappedKeyVersionsError{reason: wrappedKeyVersionsMissing}
+	}
+	fresh, fErr := recipientKeyFresh(ctx, tx, memberUserID, wrappedVersion)
+	if fErr != nil {
+		return dmRecipientSkippedStaleKey, fErr
+	}
+	if !fresh {
+		// keyVersion is the batch's epoch-validated version, never a
+		// caller-supplied one (VULN-207).
+		held, hErr := dmActorHoldsEpochTx(ctx, tx, conversationID, memberUserID, keyVersion)
+		if hErr != nil {
+			return dmRecipientSkippedStaleKey, hErr
 		}
-		if !fresh {
-			// keyVersion is the batch's epoch-validated version, never a
-			// caller-supplied one (VULN-207).
-			held, hErr := dmActorHoldsEpochTx(ctx, tx, conversationID, memberUserID, keyVersion)
-			if hErr != nil {
-				return dmRecipientSkippedStaleKey, hErr
-			}
-			if held {
-				return dmRecipientAlreadyHeld, nil
-			}
-			if eErr := enqueueDMKeyRequest(ctx, tx, conversationID, memberUserID); eErr != nil {
-				return dmRecipientSkippedStaleKey, fmt.Errorf("enqueue dm self-heal: %w", eErr)
-			}
-			return dmRecipientSkippedStaleKey, nil
+		if held {
+			return dmRecipientAlreadyHeld, nil
 		}
+		if eErr := enqueueDMKeyRequest(ctx, tx, conversationID, memberUserID); eErr != nil {
+			return dmRecipientSkippedStaleKey, fmt.Errorf("enqueue dm self-heal: %w", eErr)
+		}
+		return dmRecipientSkippedStaleKey, nil
 	}
 	inserted, err := insertWrappedDMKeyTx(ctx, tx, conversationID, memberUserID, wrappedKey, keyVersion)
 	if err != nil {
@@ -4621,26 +5244,39 @@ func lockDMKeyDistributionUsers(ctx context.Context, tx *sql.Tx, conversationID,
 	return subjects, nil
 }
 
-func (h *Handler) distributeDMKeys(ctx context.Context, actorID, tokenEpoch, conversationID string, wrappedKeys map[string]string, wrappedKeyVersions map[string]int, explicitVersion *int) (int, error) {
+// dmRotationRequest carries the explicit key_version a caller claims and the
+// rotation budget reservation made for it.
+type dmRotationRequest struct {
+	explicitVersion *int
+	budget          dmRotationBudgetReservation
+}
+
+// distributeDMKeys runs one DM distribution transaction. budget is the
+// rotation budget reservation the caller made before it; the zero value
+// refuses an unfenced rotation. The caller releases the reservation unless
+// the outcome is a committed unfenced rotation.
+func (h *Handler) distributeDMKeys(ctx context.Context, actorID, tokenEpoch, conversationID string, wrappedKeys map[string]string, wrappedKeyVersions map[string]int, rotation dmRotationRequest) (dmDistributionOutcome, error) {
 	batch := dmDistributionBatch{
-		actorID:            actorID,
-		tokenEpoch:         tokenEpoch,
-		conversationID:     conversationID,
-		wrappedKeys:        wrappedKeys,
-		wrappedKeyVersions: wrappedKeyVersions,
-		explicitVersion:    explicitVersion,
+		actorID:             actorID,
+		tokenEpoch:          tokenEpoch,
+		conversationID:      conversationID,
+		wrappedKeys:         wrappedKeys,
+		wrappedKeyVersions:  wrappedKeyVersions,
+		explicitVersion:     rotation.explicitVersion,
+		budget:              rotation.budget,
+		afterSuccessorAdmit: h.afterDMSuccessorAdmitHook,
 	}
 	for attempt := 0; attempt < dmDistributionTopologyAttempts; attempt++ {
 		// #2201 review: request context, same rationale as distributeChannelKeysToMembers.
 		tx, err := h.db.BeginTx(ctx, nil)
 		if err != nil {
-			return 0, fmt.Errorf("begin dm distribution tx: %w", err)
+			return dmDistributionOutcome{}, fmt.Errorf("begin dm distribution tx: %w", err)
 		}
 		if err := setDistributionTimeouts(ctx, tx); err != nil {
 			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
 				h.log.Error(msgDMDistributionRollbackFailed, "error", rbErr)
 			}
-			return 0, err
+			return dmDistributionOutcome{}, err
 		}
 		outcome, err := distributeDMKeysTx(ctx, tx, batch)
 		if err != nil {
@@ -4650,18 +5286,18 @@ func (h *Handler) distributeDMKeys(ctx context.Context, actorID, tokenEpoch, con
 			if errors.Is(err, dmblock.ErrMembershipChanged) && attempt+1 < dmDistributionTopologyAttempts {
 				continue
 			}
-			return 0, err
+			return dmDistributionOutcome{}, err
 		}
 		if err := tx.Commit(); err != nil {
 			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
 				h.log.Error(msgDMDistributionRollbackFailed, "error", rbErr)
 			}
-			return 0, fmt.Errorf("commit dm distribution tx: %w", err)
+			return dmDistributionOutcome{}, fmt.Errorf("commit dm distribution tx: %w", err)
 		}
 		h.notifyDMKeyDistribution(conversationID, outcome.delivered)
-		return len(outcome.delivered), nil
+		return outcome, nil
 	}
-	return 0, fmt.Errorf("retry dm distribution topology: %w", dmblock.ErrMembershipChanged)
+	return dmDistributionOutcome{}, fmt.Errorf("retry dm distribution topology: %w", dmblock.ErrMembershipChanged)
 }
 
 // dmDistributionOutcome is what one DM distribution transaction body wrote:
@@ -4671,6 +5307,9 @@ type dmDistributionOutcome struct {
 	keyVersion      int
 	previousVersion int
 	delivered       []string
+	// unfencedRotation is true when the batch established a successor that
+	// no fence named: a discretionary rotation that spent a budget slot.
+	unfencedRotation bool
 }
 
 // dmDistributionBatch is one caller's distribution request: who is posting
@@ -4687,6 +5326,12 @@ type dmDistributionBatch struct {
 	// reason is recorded in dm_key_revocations when this batch establishes a
 	// successor epoch; empty means dmSuccessorClaimReason.
 	reason string
+	// budget is the rotation budget reservation made before the transaction.
+	// Only an unfenced successor claim reads it; its zero value refuses one.
+	budget dmRotationBudgetReservation
+	// afterSuccessorAdmit is a test seam run right after a successor claim is
+	// admitted. Nil in production.
+	afterSuccessorAdmit func(*sql.Tx)
 }
 
 // dmSuccessorClaimReason is the ledger reason for a successor epoch that a
@@ -4763,10 +5408,21 @@ func distributeDMKeysTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBat
 		return dmDistributionOutcome{}, err
 	}
 	successorClaim := keyVersion > previousVersion
+	unfencedRotation := false
 	switch {
 	case successorClaim:
 		if err := admitDMSuccessorClaimTx(ctx, tx, conversationID, actorID, previousVersion, keyVersion, wrappedKeys); err != nil {
 			return dmDistributionOutcome{}, err
+		}
+		if batch.afterSuccessorAdmit != nil {
+			batch.afterSuccessorAdmit(tx)
+		}
+		if previousVersion > 0 {
+			unfenced, err := admitDMUnfencedRotationTx(ctx, tx, batch, previousVersion, keyVersion)
+			if err != nil {
+				return dmDistributionOutcome{}, err
+			}
+			unfencedRotation = unfenced
 		}
 	case previousVersion > 0:
 		if err := admitDMCurrentEpochWriteTx(ctx, tx, conversationID, actorID, previousVersion, keyVersion); err != nil {
@@ -4774,7 +5430,7 @@ func distributeDMKeysTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBat
 		}
 	}
 
-	outcome := dmDistributionOutcome{keyVersion: keyVersion, previousVersion: previousVersion}
+	outcome := dmDistributionOutcome{keyVersion: keyVersion, previousVersion: previousVersion, unfencedRotation: unfencedRotation}
 	delivered, alreadyHeld, stale, err := applyDMKeyBatchTx(ctx, tx, batch, keyVersion)
 	if err != nil {
 		return dmDistributionOutcome{}, err
@@ -4788,6 +5444,41 @@ func distributeDMKeysTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBat
 		return dmDistributionOutcome{}, err
 	}
 	return outcome, nil
+}
+
+// admitDMUnfencedRotationTx classifies an admitted successor claim of an
+// established epoch. A fenced successor is one a dm_key_revocations row
+// already names (revoked_epoch = previous, successor_epoch = claimed): a
+// departure or any other fence wrote it ahead of the mint, so any holder of
+// the previous epoch may complete it and no budget is read or spent,
+// whatever the row's reason. Any other successor is an unfenced, manual
+// rotation: in a group it needs the creator or an admin, and it needs the
+// budget slot reserved before the transaction. It reports whether the claim
+// is unfenced.
+func admitDMUnfencedRotationTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBatch, previousVersion, keyVersion int) (bool, error) {
+	var fenced bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM dm_key_revocations
+			WHERE conversation_id = $1 AND revoked_epoch = $2 AND successor_epoch = $3
+		)`, batch.conversationID, previousVersion, keyVersion).Scan(&fenced); err != nil {
+		return false, fmt.Errorf("classify dm successor claim: %w", err)
+	}
+	if fenced {
+		return false, nil
+	}
+	// Read on tx, against the rows the distribution transaction holds locked.
+	allowed, err := dmRotationAuthorityQuery(ctx, tx, batch.conversationID, batch.actorID)
+	if err != nil {
+		return false, err
+	}
+	if !allowed {
+		return false, errDMRotationNotAuthorized
+	}
+	if err := batch.budget.unfencedRotationErr(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Pending rows are per recipient rather than per epoch. Clear one only while
@@ -4850,10 +5541,11 @@ func applyDMKeyBatchTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBatc
 // pending queue heals — but here the epoch it would have joined is about to be
 // revoked, and a participant holding only the revoked one cannot claim its way
 // out (they are not a holder). A stale recipient therefore refuses the whole
-// claim; the client refetches public keys and posts again. The ledger row
-// commits WITH the successor wraps, never ahead of them: membership changes
-// only cue a rotation (key_revocation), and the epoch is revoked here once its
-// successor exists for every participant.
+// claim; the client refetches public keys and posts again. For an unfenced
+// rotation the ledger row commits WITH the successor wraps. A fence may have
+// written the row ahead of the successor (a departure, for example); the claim
+// was then admitted as fenced (admitDMUnfencedRotationTx) and ON CONFLICT
+// keeps that earlier row.
 func recordDMSuccessorRevocationTx(ctx context.Context, tx *sql.Tx, batch dmDistributionBatch, previousVersion, keyVersion, stale int) error {
 	if previousVersion == 0 || keyVersion <= previousVersion {
 		return nil
@@ -4945,8 +5637,13 @@ func admitDMSuccessorClaimTx(ctx context.Context, tx *sql.Tx, conversationID, ac
 	if !holder {
 		return errDMEpochClaimNotHolder
 	}
-	rows, err := tx.QueryContext(ctx,
-		`SELECT user_id FROM dm_participants WHERE conversation_id = $1`, conversationID)
+	// Only participants with an encryption key can receive a wrap, so only
+	// they count toward completeness, as for the initial epoch. A keyless
+	// participant reaches the successor later through the pending queue.
+	rows, err := tx.QueryContext(ctx, `
+		SELECT dp.user_id FROM dm_participants dp
+		WHERE dp.conversation_id = $1
+		  AND EXISTS (SELECT 1 FROM public_keys pk WHERE pk.user_id = dp.user_id)`, conversationID)
 	if err != nil {
 		return fmt.Errorf("read dm epoch claim participants: %w", err)
 	}
@@ -5035,9 +5732,13 @@ func wrappedKeysContainUser(wrappedKeys map[string]string, userID string) bool {
 }
 
 // canonicalizeWrappedKeyMaps gives every parseable recipient one UUID key
-// before completeness and public-key freshness checks. Invalid entries retain
-// the legacy skip behavior; aliases with conflicting values are refused rather
-// than choosing arbitrary key material for one recipient.
+// before completeness and public-key freshness checks. Two spellings of one
+// recipient inside one map are refused, equal values or not: choosing either
+// entry would make the request nondeterministic, and a well-formed client
+// names each recipient once. A recipient spelled differently in the two maps
+// is one recipient. Unparseable entries are kept as they are for direct
+// callers, which skip them; the wrap routes refuse them first
+// (validateWrappedKeyVersions).
 func canonicalizeWrappedKeyMaps(wrappedKeys map[string]string, wrappedKeyVersions map[string]int) (map[string]string, map[string]int, error) {
 	keys := make(map[string]string, len(wrappedKeys))
 	for recipientID, wrappedKey := range wrappedKeys {
@@ -5047,7 +5748,7 @@ func canonicalizeWrappedKeyMaps(wrappedKeys map[string]string, wrappedKeyVersion
 			continue
 		}
 		canonicalID := parsedID.String()
-		if existing, ok := keys[canonicalID]; ok && existing != wrappedKey {
+		if _, ok := keys[canonicalID]; ok {
 			return nil, nil, errDuplicateWrappedRecipient
 		}
 		keys[canonicalID] = wrappedKey
@@ -5060,7 +5761,7 @@ func canonicalizeWrappedKeyMaps(wrappedKeys map[string]string, wrappedKeyVersion
 			continue
 		}
 		canonicalID := parsedID.String()
-		if existing, ok := versions[canonicalID]; ok && existing != version {
+		if _, ok := versions[canonicalID]; ok {
 			return nil, nil, errDuplicateWrappedRecipient
 		}
 		versions[canonicalID] = version
@@ -5167,33 +5868,29 @@ func (h *Handler) RotateKey(c *gin.Context) {
 }
 
 // ValidateEpochs checks if any of the client's cached key epochs have been revoked.
-// Called on reconnect to catch missed key_revocation WebSocket events. It reads
-// key_revocations only, so it covers server channels, not DM conversations.
+// Called on reconnect to catch missed key_revocation WebSocket events. epochs
+// holds server channels (key_revocations) and dm_epochs holds DM
+// conversations (dm_key_revocations); at least one of the two must be sent.
 // POST /api/v1/e2ee/validate-epochs
 func (h *Handler) ValidateEpochs(c *gin.Context) {
 	userID := c.GetString("user_id")
 
 	var req struct {
-		Epochs map[string]int `json:"epochs" binding:"required"` // channel_id → current cached epoch
+		Epochs   map[string]int `json:"epochs"`    // channel_id → current cached epoch
+		DMEpochs map[string]int `json:"dm_epochs"` // conversation_id → current cached epoch
 	}
 	if !bindStrictJSONBody(c, &req, maxEpochValidationRequestBytes) {
 		return
 	}
-	if len(req.Epochs) > maxEpochValidationEntries {
+	if req.Epochs == nil && req.DMEpochs == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
+		return
+	}
+	if len(req.Epochs) > maxEpochValidationEntries || len(req.DMEpochs) > maxEpochValidationEntries {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTooManyEpochs})
 		return
 	}
-	canonicalEpochs := make(map[string]int, len(req.Epochs))
-	for channelID, clientEpoch := range req.Epochs {
-		canonicalChannelID, err := requestid.Canonical(channelID)
-		if err != nil || clientEpoch <= 0 {
-			continue // A stale cache key must not block validation of valid channels.
-		}
-		// Check the oldest positive epoch so an alias cannot hide a missed revocation.
-		if previous, exists := canonicalEpochs[canonicalChannelID]; !exists || clientEpoch < previous {
-			canonicalEpochs[canonicalChannelID] = clientEpoch
-		}
-	}
+	canonicalEpochs := canonicalValidationEpochs(req.Epochs)
 
 	var revocations []epochRevocationInfo
 	accessLost := []string{}
@@ -5204,7 +5901,7 @@ func (h *Handler) ValidateEpochs(c *gin.Context) {
 		isMember, canView, accessErr := h.channelKeyAccess(c.Request.Context(), canonicalChannelID, userID)
 		if accessErr != nil {
 			h.log.Error("Failed to check channel access for epoch validation", "error", accessErr)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to validate epochs"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgValidateEpochsFailed})
 			return
 		}
 		if !isMember || !canView {
@@ -5217,7 +5914,7 @@ func (h *Handler) ValidateEpochs(c *gin.Context) {
 
 		if err := h.appendEpochRevocation(&revocations, canonicalChannelID, clientEpoch); err != nil {
 			h.log.Error("Failed to check epoch revocation", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to validate epochs"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgValidateEpochsFailed})
 			return
 		}
 	}
@@ -5226,7 +5923,71 @@ func (h *Handler) ValidateEpochs(c *gin.Context) {
 		revocations = []epochRevocationInfo{}
 	}
 
-	c.JSON(http.StatusOK, gin.H{"revocations": revocations, "access_lost": accessLost})
+	dmRevocations := []epochRevocationInfo{}
+	for conversationID, clientEpoch := range canonicalValidationEpochs(req.DMEpochs) {
+		if err := h.appendDMEpochRevocation(c.Request.Context(), &dmRevocations, conversationID, userID, clientEpoch); err != nil {
+			h.log.Error("Failed to check DM epoch revocation", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgValidateEpochsFailed})
+			return
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{"revocations": revocations, "access_lost": accessLost, "dm_revocations": dmRevocations})
+}
+
+// canonicalValidationEpochs canonicalizes the IDs of one epochs map. A
+// malformed ID or a non-positive epoch is skipped, so a stale cache key cannot
+// block validation of valid entries. Aliases keep their oldest positive
+// epoch, so an alias cannot hide a missed revocation.
+func canonicalValidationEpochs(epochs map[string]int) map[string]int {
+	canonical := make(map[string]int, len(epochs))
+	for id, clientEpoch := range epochs {
+		canonicalID, err := requestid.Canonical(id)
+		if err != nil || clientEpoch <= 0 {
+			continue
+		}
+		if previous, exists := canonical[canonicalID]; !exists || clientEpoch < previous {
+			canonical[canonicalID] = clientEpoch
+		}
+	}
+	return canonical
+}
+
+// appendDMEpochRevocation reports a revoked DM epoch to a participant. A
+// non-participant or unknown conversation is omitted silently: it is never
+// reported as access_lost, which purges server channels on the client, and
+// its existence is not revealed. The successor named is the newest issued
+// epoch, so a fence whose successor is not minted yet still names it.
+func (h *Handler) appendDMEpochRevocation(ctx context.Context, revocations *[]epochRevocationInfo, conversationID, userID string, clientEpoch int) error {
+	var participant bool
+	if err := h.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM dm_participants WHERE conversation_id = $1 AND user_id = $2)`,
+		conversationID, userID).Scan(&participant); err != nil {
+		return err
+	}
+	if !participant {
+		return nil
+	}
+	revocation := epochRevocationInfo{ChannelID: conversationID}
+	err := h.db.QueryRowContext(ctx, `
+		SELECT revoked_epoch, successor_epoch, reason
+		FROM dm_key_revocations
+		WHERE conversation_id = $1 AND revoked_epoch = $2`,
+		conversationID, clientEpoch,
+	).Scan(&revocation.RevokedEpoch, &revocation.SuccessorEpoch, &revocation.Reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	issued, err := keyrotation.IssuedDMEpoch(ctx, h.db, conversationID)
+	if err != nil {
+		return err
+	}
+	revocation.SuccessorEpoch = max(revocation.SuccessorEpoch, issued)
+	*revocations = append(*revocations, revocation)
+	return nil
 }
 
 type epochRevocationInfo struct {

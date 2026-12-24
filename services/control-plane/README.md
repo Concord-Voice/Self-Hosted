@@ -36,7 +36,7 @@ The control plane handles authentication, authorization, server/channel manageme
 
 ## Tech Stack
 
-- **Go** 1.27.4 (the supported toolchain, recorded in `go.mod`)
+- **Go** 1.27.5 (the supported toolchain, recorded in `go.mod`)
 - **Gin** - HTTP web framework
 - **PostgreSQL** 16
 - **Redis** 7 - Caching, rate limiting, ephemeral state
@@ -87,19 +87,19 @@ Run `ls internal/` for the current package set. The packages group as follows.
 
 - **HTTP surface** — `api` (router setup), `middleware` (auth, rate limiting, CORS), `models` (data models), `database` (connections and migrations), `clientconfig`, `servercapabilities` (pre-auth capability descriptor)
 - **Identity and access** — `auth` (Argon2id, JWT, sessions), `mfa` (TOTP, WebAuthn), `oauth` (SSO providers), `sessions` (device tracking), `stepup` (password/MFA step-up), `rbac`, `requestid` (canonical request UUIDs before authorization), `credepoch` (per-user credential-epoch fence), `devicerecovery` (trusted-device recovery), `mfaenforce` (server MFA-enforcement gate), `permgen` (permission-cache generations), `age` (identity-blind age verification), `attestation` (client attestation)
-- **Servers and membership** — `servers`, `members`, `channels`, `invites`, `ownership`, `friends`
+- **Servers and membership** — `servers`, `servertag` (server-tag validation and tier filtering), `members`, `channels`, `invites`, `vanityinvite` (custom vanity invite slug validation, profanity/anti-squatting filtering), `ownership`, `friends`
 - **Messaging** — `messages` (CRUD with E2EE enforcement), `dm`, `dmblock` (durable blocked-pair reconciliation), `dmvisibility` (DM hidden ranges), `expiration` (message expiry), `websocket` (hub: messaging, presence, DMs), `purge` (message-purge engine), `keyrotation` (channel session key rotation), `klipy` (GIF integration)
 - **Presence** — `presence` (audience authority), `activepresence`, `graphpresence`, `presencecapture`, `presencehistory` (Activity History), `presencehook`, `voicepresence`
 - **Media and storage** — `media` (file handling), `storage` (object storage abstraction), `voice` (NATS coordination with the media-plane), `voicecommand` (voice-enforcement wire contract), `roomplacement` (media room ownership fence)
 - **Accounts and commerce** — `users`, `privacy` (GDPR erasure), `notifications` (mute preferences), `subscriptions`, `entitlements`, `redemption` (redemption codes), `feedback`, `feedbackscreenshots` (feedback screenshot lifecycle)
 - **Operations** — `admin` (Admin/Operations console identity), `opsmetrics` (aggregate metric boundary), `updates` (client update management), `email`, `cfkv` (Cloudflare Workers KV client for SSO), `ingressbudget` (unauthenticated ingress admission control), `health` (readiness), `securityevent` (security-event stream), `migrationrunner` (boot-time migrations), `testhelpers`
-- **Account-key authority** — `authority` (the authority's `server`, `store`, `tlspin`, `policy` and `signer`, and its test fixtures), `authoritycontract` (the frozen protocol v1 codec)
+- **Account-key authority** — `authority` (the authority's `server`, `store`, `tlspin`, `policy` and `signer`, and its test fixtures), `authoritycontract` (the frozen protocol v1 codec), `authoritycredential` (passive credential-proof v2 codec; no eligibility or persistence API), `authorityclient` (the control plane's client for the authority: its configuration, the poll that follows the authority's signer and trust file and decides when signing is open, `send` transport, `outbox`, `sign`, and `startup`, which `cmd/server` runs when `ACCOUNT_AUTHORITY_URLS` is set)
 
 ## Development
 
 ### Prerequisites
 
-- Go 1.27.4 (the supported toolchain, recorded in `go.mod`)
+- Go 1.27.5 (the supported toolchain, recorded in `go.mod`)
 - PostgreSQL 16
 - Redis 7+
 - NATS 2.x
@@ -333,7 +333,7 @@ This service uses [golang-migrate](https://github.com/golang-migrate/migrate) fo
 # Apply all pending migrations
 make migrate-up
 
-# Rollback last migration
+# Rollback last migration, only when its down guard permits
 make migrate-down
 
 # Check current version
@@ -342,6 +342,13 @@ make migrate-version
 # Create new migration
 make migrate-create NAME=add_user_status
 ```
+
+Migration 000208 deliberately refuses rollback after any message or permanent
+message-ID reservation exists. Do not use `make migrate-down` to remove that
+security bound from a used installation. Keep the migration and use a compatible
+server binary; see the [message-ID reservation operator procedure](../../docs/design/message-id-reservation-baseline.md#prospective-issuance-quota-migration-000208).
+Migration 000215 installs dormant isolated capacity pools. Its down refuses
+after activation or staged configuration; see the [pool activation procedure](../../docs/design/message-id-reservation-baseline.md#isolated-issuance-pools-migration-000215).
 
 ### How Migrations Work
 
@@ -370,7 +377,7 @@ make migrate-create NAME=add_user_status
 ### Migration Best Practices
 
 - Always create both UP and DOWN migrations
-- Test rollbacks to confirm they properly reverse changes
+- Test unused rollbacks and any guard that refuses an unsafe rollback
 - One logical change per migration
 - Never modify committed migrations (create new ones instead)
 - Migrations run in transactions automatically
@@ -437,7 +444,7 @@ See `migrations/` for the full schema. Use `make migrate-version` to inspect the
 - [x] Username validation with profanity filtering and leetspeak detection
 - [x] E2EE key management (RSA-OAEP 4096-bit)
 - [x] Session management (list/revoke, device tracking, machine-ID dedup)
-- [x] Rate limiting (Redis-based, per-IP and per-user)
+- [x] Rate limiting (Redis-based, per-IP and per-user; the IP is an IPv4 address or a native IPv6 /64)
 - [x] Password strength validation
 - [x] Ticket-based WebSocket authentication (30s single-use)
 

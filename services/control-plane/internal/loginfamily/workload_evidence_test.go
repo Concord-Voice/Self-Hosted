@@ -179,15 +179,16 @@ func TestWorkloadEvidenceDisplacement207AndRetention205(t *testing.T) {
 	require.NoError(t, err)
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
-	var tempRows, tempHeap, tempIndexes int64
-	require.NoError(t, tx.QueryRow(`SELECT count(*),pg_relation_size('pg_temp.loginfamily_targets'),pg_indexes_size('pg_temp.loginfamily_targets') FROM pg_temp.loginfamily_targets`).Scan(&tempRows, &tempHeap, &tempIndexes))
-	require.EqualValues(t, 414, tempRows) // frozen matched set and independently owned captured set
-	t.Logf("task8-frontier families=207 sids=621 rows=%d heap_bytes=%d index_bytes=%d elapsed=%s allocated_bytes=%d mallocs=%d TEMP_privilege=usable", tempRows, tempHeap, tempIndexes, time.Since(started), after.TotalAlloc-before.TotalAlloc, after.Mallocs-before.Mallocs)
+	// The frontier is held in memory: the capture creates no temporary relation.
+	var tempRelations int64
+	require.NoError(t, tx.QueryRow(`SELECT count(*) FROM pg_class WHERE relpersistence = 't'`).Scan(&tempRelations))
+	require.Zero(t, tempRelations)
+	t.Logf("task8-frontier families=207 sids=621 temporary_relations=%d elapsed=%s allocated_bytes=%d mallocs=%d", tempRelations, time.Since(started), after.TotalAlloc-before.TotalAlloc, after.Mallocs-before.Mallocs)
 	workloadPlan(t, tx, "SID-binding-live207", workloadQuery(t, "authority.go", "SELECT family_id, access_expires_at FROM login_family_sids", false), user, first.SID)
 	var family uuid.UUID
 	require.NoError(t, tx.QueryRow(`SELECT family_id FROM login_family_sids WHERE sid=$1`, first.SID).Scan(&family))
 	workloadPlan(t, tx, "family-live207", workloadQuery(t, "authority.go", "SELECT user_id, family_id, credential_epoch, terminal_at, auth_operation_id, epoch_generation FROM login_families WHERE user_id=$1 AND family_id=$2", false), user, family)
-	workloadPlan(t, tx, "sorted-user-frontier207", workloadQuery(t, "targets.go", "SELECT f.family_id FROM login_families f\n WHERE f.user_id=$1", false), user, uuid.Nil, "user", uuid.Nil, "", pq.Array([]string{}), uuid.Nil)
+	workloadPlan(t, tx, "sorted-user-frontier207", workloadQuery(t, "targets.go", "SELECT f.family_id FROM login_families f\n WHERE f.user_id=$1", false), user, uuid.Nil, "user", uuid.Nil, "", pq.Array([]string{}), pq.Array([]string{}))
 	result := displacementRevoke(t, tx, targets)
 	require.EqualValues(t, 207, result.NewlyTerminalFamilies)
 	require.NoError(t, tx.Commit())

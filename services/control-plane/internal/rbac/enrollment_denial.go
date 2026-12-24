@@ -113,23 +113,34 @@ func readServerOwnership(ctx context.Context, q rowQuerier, serverID, actorID st
 
 // rawChannelPermissions is the channel half of ResolveChannelPermissionsTx
 // before its mask: the overrides apply to base unless raw Administrator
-// bypasses them. Both statements run whatever base holds and whether or not
-// the channel is in the server.
+// bypasses them. A linked chat reads its voice channel's overrides, and the
+// result is T-mapped (#467). Both statements run whatever base holds and
+// whether or not the channel is in the server.
 func rawChannelPermissions(
 	ctx context.Context, q rowQuerier, serverID, channelID, actorID string, base Permission,
 ) (Permission, bool, error) {
 	inScope := true
-	if err := requireChannelsInServer(ctx, q, serverID, []string{channelID}); errors.Is(err, ErrChannelNotInServer) {
+	authority := channelAuthority{authorityID: channelID}
+	authorities, err := resolveChannelAuthority(ctx, q, serverID, []string{channelID})
+	switch {
+	case errors.Is(err, ErrChannelNotInServer):
 		inScope = false
-	} else if err != nil {
+	case err != nil:
 		return 0, false, err
+	default:
+		// One requested ID yields one entry, keyed by its canonical spelling,
+		// which channelID need not be.
+		for _, a := range authorities {
+			authority = a
+		}
 	}
-	overrides, err := readChannelOverrides(ctx, q, serverID, actorID, channelID)
+	overrides, err := readChannelOverrides(ctx, q, serverID, actorID, authority.authorityID)
 	if err != nil {
 		return 0, false, err
 	}
-	if base.Has(PermAdministrator) {
-		return base, inScope, nil
+	raw := base
+	if !base.Has(PermAdministrator) {
+		raw = overrides.apply(base)
 	}
-	return overrides.apply(base), inScope, nil
+	return authority.exitPermissions(raw), inScope, nil
 }

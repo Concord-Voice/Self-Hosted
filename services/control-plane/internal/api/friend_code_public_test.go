@@ -263,12 +263,12 @@ func TestPublicFriendCodeAvatar(t *testing.T) {
 // SetupTestServer's cleanup truncates through, so closing it would turn this
 // test's teardown into an unrelated failure. The restore is registered as a
 // t.Cleanup from the test body, so LIFO runs it before that truncation.
-func breakFriendCodesTable(t *testing.T, ts *testhelpers.TestServer) {
+func breakFriendCodesTable(t *testing.T, _ *testhelpers.TestServer) {
 	t.Helper()
-	_, err := ts.DB.Exec(`ALTER TABLE friend_codes RENAME TO friend_codes_945_broken`)
+	_, err := ownerPool(t).Exec(`ALTER TABLE friend_codes RENAME TO friend_codes_945_broken`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, err := ts.DB.Exec(`ALTER TABLE friend_codes_945_broken RENAME TO friend_codes`); err != nil {
+		if _, err := ownerPool(t).Exec(`ALTER TABLE friend_codes_945_broken RENAME TO friend_codes`); err != nil {
 			t.Errorf("failed to restore friend_codes: %v", err)
 		}
 	})

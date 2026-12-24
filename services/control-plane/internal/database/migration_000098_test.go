@@ -8,14 +8,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMigration000098_SchemaGuardedDownAndReUp(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 	require.True(t, migration000098TableExists(t, ts.DB))
 	upSQL := migration000098SQL(t, "up")
@@ -74,7 +73,7 @@ func TestMigration000098_SchemaGuardedDownAndReUp(t *testing.T) {
 }
 
 func TestMigration000098_DownCannotRaceCommittedCleanupEvidence(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	upSQL := migration000098SQL(t, "up")
@@ -156,7 +155,7 @@ func TestMigration000098_DownCannotRaceCommittedCleanupEvidence(t *testing.T) {
 }
 
 func TestMigration000098_UserDeleteRetainsPendingCleanup(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	upSQL := migration000098SQL(t, "up")
 	migrationApplied := true
 	t.Cleanup(func() {

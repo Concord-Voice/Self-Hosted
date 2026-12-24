@@ -348,26 +348,27 @@ func judgedIn(state *mfaEventDB) int {
 // right code and a wrong one get the same 500, so an outage tells a guesser
 // nothing, and the right factor is not spent.
 func TestVerifyJudgesNoCodeItCannotCount(t *testing.T) {
-	// The count is INCR followed by EXPIRE NX; either failing leaves it unset.
-	for _, command := range []string{"incr", "expire"} {
-		for _, which := range []string{"right", "wrong"} {
-			t.Run(command+"/"+which, func(t *testing.T) {
-				f := newVerifyFixture(t)
-				f.redis.AddHook(failCommandHook{name: command})
-				code := f.right
-				if which == "wrong" {
-					code = f.wrong
-				}
+	// The count, its EXPIRE NX window and its window ID are one script
+	// (stepup.ChargeKey); a fault on it leaves the attempt uncounted.
+	for _, which := range []string{"right", "wrong"} {
+		t.Run("charge/"+which, func(t *testing.T) {
+			f := newVerifyFixture(t)
+			hook, hits := sfFault("evalsha|eval", "mfa_verify_attempts:")
+			f.redis.AddHook(hook)
+			code := f.right
+			if which == "wrong" {
+				code = f.wrong
+			}
 
-				response := f.verify(code)
+			response := f.verify(code)
 
-				require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
-				require.Contains(t, response.Body.String(), errMsgMFAVerificationUnavailable)
-				require.False(t, f.completer.called)
-				require.Zero(t, f.judged(), "an uncounted request must not have its code judged")
-				require.False(t, f.exists(t, "auth_failures:ip:192.0.2.1"), "a code that was never judged is not a failed attempt")
-			})
-		}
+			sfRequireFired(t, hits)
+			require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+			require.Contains(t, response.Body.String(), errMsgMFAVerificationUnavailable)
+			require.False(t, f.completer.called)
+			require.Zero(t, f.judged(), "an uncounted request must not have its code judged")
+			require.False(t, f.exists(t, "auth_failures:ip:192.0.2.1"), "a code that was never judged is not a failed attempt")
+		})
 	}
 }
 
@@ -420,8 +421,9 @@ func TestVerifyCountsAWrongCode(t *testing.T) {
 }
 
 // When the lockout write after the last allowed wrong code fails, that attempt
-// fails closed, and the count still refuses the next attempt, even one with
-// the right code.
+// fails closed. The next attempt, even one with the right code, is past the
+// limit: it gives its charge back and is refused with 429, and its code is
+// never judged.
 func TestVerifyRefusesPastTheLimitWhenTheLockoutWriteFails(t *testing.T) {
 	f := newVerifyFixture(t)
 	require.NoError(t, f.redis.Set(context.Background(), "mfa_verify_attempts:"+enrollUser, failedAttemptLimit-1, time.Minute).Err())
@@ -438,6 +440,9 @@ func TestVerifyRefusesPastTheLimitWhenTheLockoutWriteFails(t *testing.T) {
 
 	require.Equal(t, http.StatusTooManyRequests, next.Code, next.Body.String())
 	require.False(t, f.completer.called, "a right code must not sign in past the limit")
+	attempts, err := f.redis.Get(context.Background(), "mfa_verify_attempts:"+enrollUser).Int()
+	require.NoError(t, err)
+	require.Equal(t, failedAttemptLimit, attempts, "the refused attempt gave its charge back")
 	require.Equal(t, judgedBefore, f.judged(), "a refused attempt must not have its code judged")
 }
 
@@ -486,9 +491,9 @@ func TestGetLoginMethodsNeverLeavesAnMFAAccountWithNoMethod(t *testing.T) {
 		{name: "restriction would leave nothing", methods: "{webauthn}", recoveryOnly: "{webauthn}", want: []string{"webauthn"}},
 		{name: "every method restricted", methods: "{webauthn,email}", recoveryOnly: "{email,webauthn}", want: []string{"webauthn", "email"}},
 		{name: "no restriction", methods: "{totp}", recoveryOnly: "{}", want: []string{"totp"}},
-		// Sign-in cannot answer SMS, so a remainder of SMS alone lapses the
-		// restriction like an empty one.
-		{name: "only SMS would remain", methods: "{totp,sms}", recoveryOnly: "{totp}", want: []string{"totp", "sms"}},
+		// Raw users.mfa_methods SMS is legacy metadata, never a generic sign-in
+		// method. The recovery-only restriction therefore lapses onto TOTP.
+		{name: "only SMS would remain", methods: "{totp,sms}", recoveryOnly: "{totp}", want: []string{"totp"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := NewHandler(fakeMFADB(t, &mfaEventDB{mfaMethods: tc.methods, recoveryOnly: tc.recoveryOnly}), nil, logger.New("test"), nil, "test", nil, "test")
@@ -1098,8 +1103,8 @@ func TestSetRecoveryOnlyReportsTheValueItsWriteLeft(t *testing.T) {
 	h, _ := scriptedHandler(t, &mfaEventDB{passwordHash: correctPasswordHash(t)}, "test",
 		scriptedAnswer{match: "SELECT mfa_enabled FROM users", values: []driver.Value{false}},
 		scriptedAnswer{match: "SELECT mfa_methods FROM users", values: []driver.Value{[]byte("{totp,email}")}},
-		scriptedAnswer{match: "RETURNING recovery_hardened", values: []driver.Value{true}},
-		scriptedAnswer{match: "SELECT recovery_hardened FROM users", err: errReadFailed},
+		scriptedAnswer{match: "RETURNING (recovery_hardened OR email_phone_hardened)", values: []driver.Value{true}},
+		scriptedAnswer{match: "SELECT (recovery_hardened OR email_phone_hardened) FROM users", err: errReadFailed},
 	)
 	c, response := enrollRequest("/api/v1/auth/mfa/recovery-only", `{"methods":["email"],"password":"correct"}`, "session-a")
 
@@ -1683,7 +1688,7 @@ func TestTOTPVerifySetupFailsWhenTheFailedAttemptCannotBeCounted(t *testing.T) {
 
 func TestTOTPConfirmSetupFailsOnAGenericReadError(t *testing.T) {
 	h, _ := scriptedHandler(t, &mfaEventDB{}, "test",
-		scriptedAnswer{match: "SELECT enabled, confirmed FROM user_mfa_totp", err: errReadFailed})
+		scriptedAnswer{match: "SELECT enabled, confirmed, EXISTS", err: errReadFailed})
 	c, response := enrollRequest("/api/v1/auth/mfa/totp/confirm-setup", "", "session-a")
 
 	h.TOTPConfirmSetup(c)
@@ -1700,7 +1705,7 @@ func TestTOTPConfirmSetupLogsWhenTheProvingSessionCannotBeRead(t *testing.T) {
 	var buf bytes.Buffer
 	db := sql.OpenDB(scriptedConnector{conn: scriptedConn{
 		mfaEventConn: mfaEventConn{state: &mfaEventDB{}, id: 1},
-		answers:      []scriptedAnswer{{match: "SELECT enabled, confirmed FROM user_mfa_totp", values: []driver.Value{true, false}}},
+		answers:      []scriptedAnswer{{match: "SELECT enabled, confirmed, EXISTS", values: []driver.Value{true, false, false}}},
 	}})
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	_, redisClient := newEnrollmentRedis(t)

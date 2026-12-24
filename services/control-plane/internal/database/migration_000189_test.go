@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -26,7 +25,7 @@ import (
 // under test is the file, never whatever the shared database was migrated with.
 // That is what lets the AC6 mutations in the plan bite.
 //
-// Ordering rule for every caller: call testhelpers.SetupTestDB(t) BEFORE
+// Ordering rule for every caller: call setupOwnerDB(t) BEFORE
 // migration000189Fresh. SetupTestDB registers a t.Cleanup that TRUNCATEs, and
 // t.Cleanup runs last-in first-out, so the rollback registered afterwards runs
 // first and releases the ACCESS EXCLUSIVE locks the down took. Registered the
@@ -311,7 +310,7 @@ func agMaterialVersion(t *testing.T, c agCred, got int64, prior ...int64) bool {
 // and fire no trigger.
 func migration000189Seeded(t *testing.T) agFixture {
 	t.Helper()
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000189Fresh(t, db)
 	f := agFixture{
 		Tx:    tx,
@@ -388,7 +387,7 @@ func agSnapshot(t *testing.T, tx *sql.Tx) agSchemaState {
 }
 
 func TestMigration000189_UpDownUpRoundTrip(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	up, down := migration000189UpSQL(t), migration000189DownSQL(t)
 
 	tx, err := db.Begin()
@@ -457,7 +456,7 @@ func TestMigration000189_UpDownUpRoundTrip(t *testing.T) {
 }
 
 func TestMigration000189_LegacyRowsReadMature(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	up, down := migration000189UpSQL(t), migration000189DownSQL(t)
 
 	tx, err := db.Begin()
@@ -487,7 +486,7 @@ func TestMigration000189_LegacyRowsReadMature(t *testing.T) {
 
 // Review Focus 1: the up is catalog-only on users and the factor tables.
 func TestMigration000189_UpDoesNotRewriteUsers(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	up, down := migration000189UpSQL(t), migration000189DownSQL(t)
 
 	tx, err := db.Begin()
@@ -512,7 +511,7 @@ func TestMigration000189_UpDoesNotRewriteUsers(t *testing.T) {
 }
 
 func TestMigration000189_NewRowsStampDeltaCP(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000189Fresh(t, db)
 	userID := migration000189SeedUser(t, tx)
 	migration000189SeedFactors(t, tx, userID)
@@ -528,7 +527,7 @@ func TestMigration000189_NewRowsStampDeltaCP(t *testing.T) {
 }
 
 func TestMigration000189_StampFunctionMatchesDeltaCP(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000189Fresh(t, db)
 
 	var seconds int64
@@ -603,7 +602,7 @@ func TestMigration000189_EnrolClassRange(t *testing.T) {
 }
 
 func TestMigration000189_ActivationMarkerIsSingleton(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000189Fresh(t, db)
 
 	var count int
@@ -623,7 +622,7 @@ func TestMigration000189_ActivationMarkerIsSingleton(t *testing.T) {
 }
 
 func TestMigration000189_DownRefusesWhileActivated(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	down := migration000189DownSQL(t)
 	tx := migration000189Fresh(t, db)
 
@@ -661,7 +660,7 @@ func TestMigration000189_DownRefusesWhileContested(t *testing.T) {
 }
 
 func TestMigration000189_DownGuardRunsUnderLock(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	down := migration000189DownSQL(t)
 
 	userID := uuid.New()
@@ -687,7 +686,7 @@ func TestMigration000189_DownGuardRunsUnderLock(t *testing.T) {
 // SET LOCAL inside a multi-statement simple query (how golang-migrate sends a
 // file, an implicit transaction block) governs the statements after it.
 func TestMigration000189_SetLocalLockTimeoutAppliesInImplicitBlock(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
 	require.NoError(t, err)
@@ -816,7 +815,7 @@ func TestMigration000189_NonMaterialChangeKeepsProvenance(t *testing.T) {
 // After a transaction-local set_config commits, the same session reads ” and
 // not NULL, which is why every reader wraps the GUC in NULLIF(..., ”).
 func TestMigration000189_GUCReadsEmptyAfterLocalSetCommits(t *testing.T) {
-	testhelpers.SetupTestDB(t)
+	setupOwnerDB(t)
 	ctx := context.Background()
 
 	// A dedicated one-connection pool: a never-used session, so the first read
@@ -862,7 +861,7 @@ func TestMigration000189_GUCReadsEmptyAfterLocalSetCommits(t *testing.T) {
 }
 
 func TestMigration000189_IsRewrapRequiresExactValue(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000189Fresh(t, db)
 
 	isRewrap := func() bool {
@@ -1309,7 +1308,7 @@ func requireBoundedLockTimeout(t *testing.T, start time.Time, err error) {
 // creates. Without it the shared database would keep 000189's body at version
 // 191 for every later test.
 func TestMigration000189_UpFailsWithinLockTimeoutBehindAHeldLock(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	up, down := migration000189UpSQL(t), migration000189DownSQL(t)
 
 	_, err := db.Exec(down)
@@ -1342,7 +1341,7 @@ func TestMigration000189_UpFailsWithinLockTimeoutBehindAHeldLock(t *testing.T) {
 // first LOCK TABLE target, so the down must fail within its own 3s lock_timeout,
 // and a failed down changes nothing.
 func TestMigration000189_DownFailsWithinLockTimeoutBehindAHeldLock(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	down := migration000189DownSQL(t)
 
 	blocker := holdAccessShare(t, db)
@@ -1363,7 +1362,7 @@ func TestMigration000189_DownFailsWithinLockTimeoutBehindAHeldLock(t *testing.T)
 // 2 (every draw stays apart from the legacy 1), and bigint (a 32-bit sequence
 // would wrap into an error long before a version became ambiguous).
 func TestMigration000189_VersionSequenceShape(t *testing.T) {
-	db, _ := testhelpers.SetupTestDB(t)
+	db, _ := setupOwnerDB(t)
 	tx := migration000189Fresh(t, db)
 
 	var dataType string

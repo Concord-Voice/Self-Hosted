@@ -250,7 +250,7 @@ func TestHandleLeft_LateGrantCommitsAfterTerminal(t *testing.T) {
 		_, unlockErr := barrierConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, lateGrantTerminalCommitBarrierLockKey)
 		return unlockErr
 	}
-	_, err = ts.DB.Exec(`
+	_, err = testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_hold_late_grant_terminal_commit() RETURNS trigger AS $$
 		BEGIN
 			PERFORM pg_advisory_xact_lock(-2907001::bigint);
@@ -266,7 +266,7 @@ func TestHandleLeft_LateGrantCommitsAfterTerminal(t *testing.T) {
 		if unlockErr := releaseBarrier(); unlockErr != nil {
 			t.Errorf("release late-grant terminal commit barrier: %v", unlockErr)
 		}
-		if _, cleanupErr := ts.DB.Exec(`DROP TRIGGER IF EXISTS test_hold_late_grant_terminal_commit ON voice_participants; DROP FUNCTION IF EXISTS test_hold_late_grant_terminal_commit();`); cleanupErr != nil {
+		if _, cleanupErr := testhelpers.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS test_hold_late_grant_terminal_commit ON voice_participants; DROP FUNCTION IF EXISTS test_hold_late_grant_terminal_commit();`); cleanupErr != nil {
 			t.Errorf("drop late-grant terminal commit barrier: %v", cleanupErr)
 		}
 	})
@@ -320,7 +320,7 @@ func TestHandleLeft_AmbiguousCommitFailsClosed(t *testing.T) {
 	insertVoiceParticipant(t, ts.DB, channelID, mover.ID)
 	tgSeedChannelKey(t, ts.DB, channelID, mover.ID)
 
-	_, err := ts.DB.Exec(`
+	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_fail_terminal_commit() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'simulated terminal commit failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -330,7 +330,7 @@ func TestHandleLeft_AmbiguousCommitFailsClosed(t *testing.T) {
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, err := ts.DB.Exec(`DROP TRIGGER IF EXISTS test_fail_terminal_commit ON voice_participants; DROP FUNCTION IF EXISTS test_fail_terminal_commit();`); err != nil {
+		if _, err := testhelpers.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS test_fail_terminal_commit ON voice_participants; DROP FUNCTION IF EXISTS test_fail_terminal_commit();`); err != nil {
 			t.Errorf("drop terminal fault-injection trigger: %v", err)
 		}
 	})
@@ -478,7 +478,7 @@ func TestHandleHeartbeat_AmbiguousCommitEmitsNoRosterOrCountRemoval(t *testing.T
 	cacheKey := "perm:" + o.serverID + ":" + o.staleID + ":" + o.channelID
 	require.NoError(t, ts.Redis.Set(context.Background(), cacheKey, int64(rbac.PermJoinVoice), time.Minute).Err())
 
-	_, err := ts.DB.Exec(`
+	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_fail_heartbeat_terminal_commit() RETURNS trigger AS $$
 			BEGIN RAISE EXCEPTION 'simulated heartbeat terminal commit failure'; END;
 		$$ LANGUAGE plpgsql;
@@ -488,7 +488,7 @@ func TestHandleHeartbeat_AmbiguousCommitEmitsNoRosterOrCountRemoval(t *testing.T
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, err := ts.DB.Exec(`DROP TRIGGER IF EXISTS test_fail_heartbeat_terminal_commit ON voice_participants; DROP FUNCTION IF EXISTS test_fail_heartbeat_terminal_commit();`); err != nil {
+		if _, err := testhelpers.AdminDB(t).Exec(`DROP TRIGGER IF EXISTS test_fail_heartbeat_terminal_commit ON voice_participants; DROP FUNCTION IF EXISTS test_fail_heartbeat_terminal_commit();`); err != nil {
 			t.Errorf("drop heartbeat fault-injection trigger: %v", err)
 		}
 	})

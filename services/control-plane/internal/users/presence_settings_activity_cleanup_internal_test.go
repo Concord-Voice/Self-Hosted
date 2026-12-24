@@ -207,7 +207,7 @@ func TestResumePendingActivitySettingsCleanupReplaysFinalizationWithoutSuppressi
 		) VALUES ($1, $2, $3)
 	`, userID, uuid.New(), string(evidence))
 	require.NoError(t, err)
-	require.NoError(t, execInternalActivityCleanupSQL(db, `
+	require.NoError(t, execInternalActivityCleanupSQL(testdb.AdminDB(t), `
 		CREATE OR REPLACE FUNCTION reject_internal_activity_cleanup_delete_for_test()
 		RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
@@ -215,17 +215,17 @@ func TestResumePendingActivitySettingsCleanupReplaysFinalizationWithoutSuppressi
 		END
 		$$
 	`))
-	require.NoError(t, execInternalActivityCleanupSQL(db, `
+	require.NoError(t, execInternalActivityCleanupSQL(testdb.AdminDB(t), `
 		CREATE TRIGGER reject_internal_activity_cleanup_delete_for_test
 		BEFORE DELETE ON activity_settings_pending_cleanups
 		FOR EACH ROW EXECUTE FUNCTION reject_internal_activity_cleanup_delete_for_test()
 	`))
 	t.Cleanup(func() {
-		assert.NoError(t, execInternalActivityCleanupSQL(db, `
+		assert.NoError(t, execInternalActivityCleanupSQL(testdb.AdminDB(t), `
 			DROP TRIGGER IF EXISTS reject_internal_activity_cleanup_delete_for_test
 			ON activity_settings_pending_cleanups
 		`))
-		assert.NoError(t, execInternalActivityCleanupSQL(db,
+		assert.NoError(t, execInternalActivityCleanupSQL(testdb.AdminDB(t),
 			`DROP FUNCTION IF EXISTS reject_internal_activity_cleanup_delete_for_test()`))
 	})
 
@@ -246,7 +246,7 @@ func TestResumePendingActivitySettingsCleanupReplaysFinalizationWithoutSuppressi
 	`, userID).Scan(&suppressionCompleted))
 	assert.True(t, suppressionCompleted)
 
-	require.NoError(t, execInternalActivityCleanupSQL(db, `
+	require.NoError(t, execInternalActivityCleanupSQL(testdb.AdminDB(t), `
 		DROP TRIGGER reject_internal_activity_cleanup_delete_for_test
 		ON activity_settings_pending_cleanups
 	`))

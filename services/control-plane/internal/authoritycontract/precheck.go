@@ -63,6 +63,8 @@ func (t *Trust) PrecheckDelegation(msg []byte) error {
 		return refusePrecheck("outside the §2.5 bounds (min_valid_serial, lifetime, tau_ms, delta_ms, g_ms, accepted_versions)")
 	case !t.keySeparationOK(d):
 		return refusePrecheck("breaks §2.4 key separation (a point repeated, an anchor or succession key, or a point whose pin is in cp_tls_pins)")
+	case len(d.RequiredCaps) > 0:
+		return refusePrecheck("required_caps %v: a v1 delegation lists no capability", d.RequiredCaps)
 	}
 	if err := t.precheckHeld(d, msg); err != nil {
 		return err

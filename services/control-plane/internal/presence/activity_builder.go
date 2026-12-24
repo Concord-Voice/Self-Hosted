@@ -211,6 +211,7 @@ func (b *ActivityBuilder) buildServerVoice(
 		LEFT JOIN server_members sm
 		  ON sm.server_id = c.server_id AND sm.user_id = vp.user_id
 		WHERE vp.user_id = $1
+		  AND vp.disconnected_at IS NULL
 		ORDER BY vp.channel_id
 		LIMIT 2
 	`, senderID)
@@ -362,8 +363,7 @@ func (c *activityBuildCache) loadPrivateCall(
 func (b *ActivityBuilder) loadPrivateCallBuildSnapshot(
 	ctx context.Context,
 	key privateCallBuildCacheKey,
-	queryLimit int,
-	participantBudget int,
+	queryLimit, participantBudget int,
 ) (*privateCallBuildSnapshot, int, error) {
 	if queryLimit < 1 || queryLimit > maxPrivateCallParticipants+1 {
 		return nil, 0, ErrActivityBuildWorkLimit
@@ -380,6 +380,7 @@ func (b *ActivityBuilder) loadPrivateCallBuildSnapshot(
 		           FROM dm_voice_participants other_scope
 		           WHERE other_scope.user_id = participant.user_id
 		             AND other_scope.conversation_id <> participant.conversation_id
+		             AND other_scope.disconnected_at IS NULL
 		       )
 		FROM dm_conversations dc
 		JOIN dm_voice_participants participant
@@ -388,6 +389,7 @@ func (b *ActivityBuilder) loadPrivateCallBuildSnapshot(
 		  ON member.conversation_id = participant.conversation_id
 		 AND member.user_id = participant.user_id
 		WHERE dc.id = $1
+		  AND participant.disconnected_at IS NULL
 		ORDER BY participant.user_id
 		LIMIT $2
 	`, key.conversationID, queryLimit)

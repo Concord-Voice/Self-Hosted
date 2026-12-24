@@ -113,10 +113,10 @@ func TestBlockUser_ReconciliationRecordFailureLeavesFriendship(t *testing.T) {
 	user1 := ts.CreateTestUser(t, "blocker_obl_fail")
 	user2 := ts.CreateTestUser(t, "blocked_obl_fail")
 	ts.CreateFriendship(t, user1.ID, user2.ID, statusAccepted)
-	_, err := ts.DB.Exec(`ALTER TABLE dm_block_reconciliations ADD CONSTRAINT block_obligation_fixture_refuse CHECK(false) NOT VALID`)
+	_, err := ownerPool(t).Exec(`ALTER TABLE dm_block_reconciliations ADD CONSTRAINT block_obligation_fixture_refuse CHECK(false) NOT VALID`)
 	require.NoError(t, err)
 	defer func() {
-		_, err := ts.DB.Exec(`ALTER TABLE dm_block_reconciliations DROP CONSTRAINT block_obligation_fixture_refuse`)
+		_, err := ownerPool(t).Exec(`ALTER TABLE dm_block_reconciliations DROP CONSTRAINT block_obligation_fixture_refuse`)
 		require.NoError(t, err)
 	}()
 

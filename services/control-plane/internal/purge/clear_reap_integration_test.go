@@ -427,7 +427,7 @@ func TestRunClearReapBatchCommitFailureRollsBackAndDoesNotEnqueue(t *testing.T) 
 	messageID, fileID, _ := f.seedAttachedMessage(t, f.members[0], f.at(1), content)
 	f.clear(t, f.members[0], f.between(1))
 	f.clear(t, f.members[1], f.between(1))
-	_, err := f.db.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_clear_reap_commit() RETURNS trigger AS $$
 		BEGIN
 			IF OLD.content = 'clear-reap-commit-failure' THEN RAISE EXCEPTION 'forced clear reap commit failure'; END IF;
@@ -440,7 +440,7 @@ func TestRunClearReapBatchCommitFailureRollsBackAndDoesNotEnqueue(t *testing.T) 
 		FOR EACH ROW EXECUTE FUNCTION test_reject_clear_reap_commit()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, cleanupErr := f.db.Exec(`DROP TRIGGER IF EXISTS test_reject_clear_reap_commit ON dm_messages; DROP FUNCTION IF EXISTS test_reject_clear_reap_commit()`); cleanupErr != nil {
+		if _, cleanupErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS test_reject_clear_reap_commit ON dm_messages; DROP FUNCTION IF EXISTS test_reject_clear_reap_commit()`); cleanupErr != nil {
 			t.Errorf("cleanup clear reap commit failure trigger: %v", cleanupErr)
 		}
 	})
@@ -469,7 +469,7 @@ func TestRunClearReapBatchAuditFailureRollsBackTheDeletion(t *testing.T) {
 	messageID, fileID, _ := f.seedAttachedMessage(t, f.members[0], f.at(1), "clear-reap-audit-failure")
 	f.clear(t, f.members[0], f.between(1))
 	f.clear(t, f.members[1], f.between(1))
-	_, err := f.db.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE FUNCTION test_reject_clear_reap_audit() RETURNS trigger AS $$
 		BEGIN
 			IF NEW.reason = 'clear' THEN RAISE EXCEPTION 'forced clear reap audit failure'; END IF;
@@ -481,7 +481,7 @@ func TestRunClearReapBatchAuditFailureRollsBackTheDeletion(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_reject_clear_reap_audit()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, cleanupErr := f.db.Exec(`DROP TRIGGER IF EXISTS test_reject_clear_reap_audit ON message_purges; DROP FUNCTION IF EXISTS test_reject_clear_reap_audit()`); cleanupErr != nil {
+		if _, cleanupErr := ownerPool(t).Exec(`DROP TRIGGER IF EXISTS test_reject_clear_reap_audit ON message_purges; DROP FUNCTION IF EXISTS test_reject_clear_reap_audit()`); cleanupErr != nil {
 			t.Errorf("cleanup clear reap audit failure trigger: %v", cleanupErr)
 		}
 	})

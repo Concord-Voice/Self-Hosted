@@ -5,13 +5,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMigration000152_RefreshesExistingVoiceParticipantLease(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 	up := migrationReadFile(t, "../../migrations/000152_extend_voice_lifecycle_rollout_grace.up.sql")
 	owner := ts.CreateTestUser(t, "migration-136-owner")

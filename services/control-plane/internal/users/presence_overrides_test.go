@@ -334,7 +334,7 @@ func TestReplacePresenceOverrides_InsertFailureRollsBack(t *testing.T) {
 	oldTargetID := testhelpers.CreateUser(t, db)
 	newTargetID := testhelpers.CreateUser(t, db)
 	seedOverridePreference(t, db, senderID, "b2xk", 1, oldTargetID)
-	_, err := db.Exec(`
+	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_fail_presence_override_insert_1234()
 		RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'forced'; END; $$ LANGUAGE plpgsql;
 		CREATE TRIGGER test_fail_presence_override_insert_1234
@@ -342,7 +342,7 @@ func TestReplacePresenceOverrides_InsertFailureRollsBack(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION test_fail_presence_override_insert_1234()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, cleanupErr := db.Exec(`
+		if _, cleanupErr := testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_presence_override_insert_1234 ON user_presence_overrides;
 			DROP FUNCTION IF EXISTS test_fail_presence_override_insert_1234()`); cleanupErr != nil {
 			t.Errorf("cleanup insert failure trigger: %v", cleanupErr)
@@ -366,7 +366,7 @@ func TestReplacePresenceOverrides_OldAudienceFailureDoesNotWrite(t *testing.T) {
 	oldTargetID := testhelpers.CreateUser(t, db)
 	newTargetID := testhelpers.CreateUser(t, db)
 	seedOverridePreference(t, db, senderID, "b2xk", 1, oldTargetID)
-	_, err := db.Exec(`ALTER TABLE user_presence_settings RENAME TO test_presence_settings_hidden_1234`)
+	_, err := testhelpers.AdminDB(t).Exec(`ALTER TABLE user_presence_settings RENAME TO test_presence_settings_hidden_1234`)
 	require.NoError(t, err)
 	restored := false
 	t.Cleanup(func() {
@@ -383,7 +383,7 @@ func TestReplacePresenceOverrides_OldAudienceFailureDoesNotWrite(t *testing.T) {
 	w := invokePresenceOverridePUT(t, directPresenceOverrideHandler(db), senderID, presenceOverridePUTBody{
 		EncryptedData: "bmV3", ExpectedVersion: 1, ExcludedUserIDs: []string{newTargetID.String()},
 	})
-	_, err = db.Exec(`ALTER TABLE test_presence_settings_hidden_1234 RENAME TO user_presence_settings`)
+	_, err = testhelpers.AdminDB(t).Exec(`ALTER TABLE test_presence_settings_hidden_1234 RENAME TO user_presence_settings`)
 	require.NoError(t, err)
 	restored = true
 
@@ -451,10 +451,10 @@ func TestReplacePresenceOverrides_PreparationFailureRollsBack(t *testing.T) {
 				 VALUES ($1, 1, 'focused')`, senderID,
 			)
 			require.NoError(t, err)
-			_, err = db.Exec(tt.triggerSQL)
+			_, err = testhelpers.AdminDB(t).Exec(tt.triggerSQL)
 			require.NoError(t, err)
 			t.Cleanup(func() {
-				if _, cleanupErr := db.Exec(tt.cleanupSQL); cleanupErr != nil {
+				if _, cleanupErr := testhelpers.AdminDB(t).Exec(tt.cleanupSQL); cleanupErr != nil {
 					t.Errorf("cleanup preparation trigger: %v", cleanupErr)
 				}
 			})
@@ -571,7 +571,7 @@ func TestPutPresenceOverrides_LogsOnlyStableMetadataOnDatabaseFailure(t *testing
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "overridelogs")
 	target := ts.CreateTestUser(t, "overridelogtarget")
-	_, err := ts.DB.Exec(`
+	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_fail_presence_override_log_1234()
 		RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'sensitive-constraint-detail'; END; $$ LANGUAGE plpgsql;
 		CREATE TRIGGER test_fail_presence_override_log_1234
@@ -579,7 +579,7 @@ func TestPutPresenceOverrides_LogsOnlyStableMetadataOnDatabaseFailure(t *testing
 		FOR EACH ROW EXECUTE FUNCTION test_fail_presence_override_log_1234()`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		if _, cleanupErr := ts.DB.Exec(`
+		if _, cleanupErr := testhelpers.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS test_fail_presence_override_log_1234 ON user_presence_overrides;
 			DROP FUNCTION IF EXISTS test_fail_presence_override_log_1234()`); cleanupErr != nil {
 			t.Errorf("cleanup log failure trigger: %v", cleanupErr)

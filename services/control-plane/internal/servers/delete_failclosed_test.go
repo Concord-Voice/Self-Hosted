@@ -22,7 +22,7 @@ func TestDeleteServerFailsClosedWhenTheDeleteFails(t *testing.T) {
 	insertVoiceParticipant(t, ts, channelID, sender.ID,
 		time.Date(2026, time.January, 16, 10, 0, 0, 0, time.UTC))
 
-	_, err := ts.DB.Exec(`
+	_, err := ownerPool(t).Exec(`
 		CREATE OR REPLACE FUNCTION concord_test_fail_server_delete() RETURNS TRIGGER AS $$
 		BEGIN
 			RAISE EXCEPTION 'concord test: forced servers delete failure';
@@ -30,15 +30,15 @@ func TestDeleteServerFailsClosedWhenTheDeleteFails(t *testing.T) {
 		$$ LANGUAGE plpgsql;
 	`)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`
+	_, err = ownerPool(t).Exec(`
 		CREATE TRIGGER concord_test_fail_server_delete_trg
 		BEFORE DELETE ON servers
 		FOR EACH ROW EXECUTE FUNCTION concord_test_fail_server_delete();
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = ts.DB.Exec(`DROP TRIGGER IF EXISTS concord_test_fail_server_delete_trg ON servers`)
-		_, _ = ts.DB.Exec(`DROP FUNCTION IF EXISTS concord_test_fail_server_delete()`)
+		_, _ = ownerPool(t).Exec(`DROP TRIGGER IF EXISTS concord_test_fail_server_delete_trg ON servers`)
+		_, _ = ownerPool(t).Exec(`DROP FUNCTION IF EXISTS concord_test_fail_server_delete()`)
 	})
 
 	w := ts.DoRequest("DELETE", "/api/v1/servers/"+serverID, nil,

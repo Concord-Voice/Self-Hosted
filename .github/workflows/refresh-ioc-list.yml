@@ -39,7 +39,7 @@ jobs:
       # required checks would never run. Same org App as sync-tooling.yml.
       - name: Mint refresh App token
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.PUBLIC_MIRROR_APP_CLIENT_ID }}
           private-key: ${{ secrets.PUBLIC_MIRROR_APP_PRIVATE_KEY }}
@@ -54,6 +54,9 @@ jobs:
 
       - name: Fetch Datadog IOC CSV at path-pinned commit
         id: source
+        # Authenticated so the API call does not share the runner's anonymous rate limit.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 <<'PY'
@@ -69,7 +72,11 @@ jobs:
           )
           request = urllib.request.Request(
               commits_url,
-              headers={"Accept": "application/vnd.github+json", "User-Agent": "Concord-Voice-IOC-refresh"},
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+                  "User-Agent": "Concord-Voice-IOC-refresh",
+              },
           )
           with urllib.request.urlopen(request, timeout=30) as response:
               commits = json.load(response)
@@ -128,13 +135,13 @@ jobs:
             cat /tmp/ioc-refresh-guard.md
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
-          cat /tmp/ioc-refresh-guard.md >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' '```text' "$(cat /tmp/ioc-refresh-guard.md)" '```' >> "$GITHUB_STEP_SUMMARY"
           exit 0
 
       - name: Open PR if changed
         id: cpr
         if: steps.changed.outputs.changed == 'true' && steps.guard.outputs.exit_code != '2'
-        uses: peter-evans/create-pull-request@15733dbdfeedb4f7fdb73d13c6f5ac83b710fab8 # v8.1.2
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           token: ${{ steps.app-token.outputs.token }}
           branch: chore/refresh-ioc-list
@@ -151,7 +158,9 @@ jobs:
 
             ## IOC refresh guard
 
+            ```text
             ${{ steps.guard.outputs.report }}
+            ```
 
             Clean guard result requests auto-merge after PR CI is green. Guard
             failures leave this PR for `@Concord-Voice/security` review.
@@ -181,15 +190,17 @@ jobs:
             echo "$marker"
             echo "@Concord-Voice/security IOC refresh guard failed; leaving this PR for human review."
             echo
+            printf '%s\n' '```text'
             cat /tmp/ioc-refresh-guard.md
+            printf '%s\n' '```'
           } > "$body_file"
           # shellcheck disable=SC2016
           existing=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-            --jq '[.[][] | select(.body | contains("<!-- ioc-refresh-guard -->"))] | first | .id // empty')
+            | jq -r '[.[][] | select(.body | contains("<!-- ioc-refresh-guard -->"))] | first | .id // empty')
           if [[ -n "$existing" ]]; then
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" --field "body=$(cat "$body_file")"
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" --field "body=@$body_file"
           else
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --field "body=$(cat "$body_file")"
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --field "body=@$body_file"
           fi
           exit 1
 
@@ -232,13 +243,13 @@ jobs:
           set +e
           bash scripts/security/check-ioc-refresh-pr.sh --base-ref "$BASE_SHA" > /tmp/ioc-refresh-guard.md 2>&1
           rc=$?
-          set -e
+          set -eo pipefail
           cat /tmp/ioc-refresh-guard.md
-          cat /tmp/ioc-refresh-guard.md >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' '```text' "$(cat /tmp/ioc-refresh-guard.md)" '```' >> "$GITHUB_STEP_SUMMARY"
           marker='<!-- ioc-refresh-guard -->'
           # shellcheck disable=SC2016
           existing=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-            --jq '[.[][] | select(.body | contains("<!-- ioc-refresh-guard -->"))] | first | .id // empty')
+            | jq -r '[.[][] | select(.body | contains("<!-- ioc-refresh-guard -->"))] | first | .id // empty')
           if [[ $rc -eq 0 ]]; then
             if [[ -n "$existing" ]]; then
               gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}"
@@ -250,11 +261,13 @@ jobs:
             echo "$marker"
             echo "@Concord-Voice/security IOC refresh guard failed; this PR must stay under human review."
             echo
+            printf '%s\n' '```text'
             cat /tmp/ioc-refresh-guard.md
+            printf '%s\n' '```'
           } > "$body_file"
           if [[ -n "$existing" ]]; then
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" --field "body=$(cat "$body_file")"
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" --field "body=@$body_file"
           else
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --field "body=$(cat "$body_file")"
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --field "body=@$body_file"
           fi
           exit "$rc"

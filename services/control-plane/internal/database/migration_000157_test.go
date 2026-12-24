@@ -51,7 +51,7 @@ func migration000157ColumnPresent(t *testing.T, tx *sql.Tx) bool {
 // already exists via SetupTestDB) then down then up again inside one
 // transaction, and confirms the column is present at every step it should be.
 func TestMigration000157_UpDownUpRoundTrip(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	up := migration000157UpSQL(t)
@@ -83,7 +83,7 @@ func TestMigration000157_UpDownUpRoundTrip(t *testing.T) {
 // and leave the column (and the row) intact. Resetting every row to FALSE
 // must then let the identical down succeed.
 func TestMigration000157_DownRefusesWhileAnyServerEnforces(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	down := migration000157DownSQL(t)
 

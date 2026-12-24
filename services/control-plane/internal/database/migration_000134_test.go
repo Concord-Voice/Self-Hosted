@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -31,7 +30,7 @@ import (
 // Runs inside a rolled-back transaction, as the 000133 test does, so it leaves
 // no state behind on a shared database.
 func TestMigration000134_ClampsFutureDMStampsIdempotently(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
+	ts := setupOwnerServer(t)
 	ctx := context.Background()
 	up := migrationReadFile(t, "../../migrations/000134_clamp_future_dm_voice_lifecycle_stamps.up.sql")
 

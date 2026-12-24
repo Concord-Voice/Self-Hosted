@@ -23,3 +23,9 @@ func (h *Handler) LegacyPendingKeyRequestIDsForTest(ctx context.Context, callerI
 	}
 	return ids, nil
 }
+
+// EnrollPendingChannelForTest runs the auto-enroll insert on its own, so a
+// test can race it against a concurrent visibility write.
+func (h *Handler) EnrollPendingChannelForTest(ctx context.Context, channelID, userID string) (bool, error) {
+	return h.enrollPendingChannel(ctx, channelID, userID)
+}

@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -104,7 +103,7 @@ func TestMigration000183_FilesAndSchemaLock(t *testing.T) {
 // TestMigration000183_UpDownReUp proves the constraints gate the keys in both
 // directions, in both metric tables, against a real database.
 func TestMigration000183_UpDownReUp(t *testing.T) {
-	db, cleanup := testhelpers.SetupTestDB(t)
+	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 
 	tx, err := db.Begin()

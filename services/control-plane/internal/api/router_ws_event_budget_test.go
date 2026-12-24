@@ -89,7 +89,7 @@ func TestRouterBudgetAdmissionErrorsPrecedePresenceInitialization(t *testing.T) 
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := &config.Config{Environment: "test", WSEventBudget: test.policy}
-			deps := RouterDependencies{}
+			deps := RouterDependencies{DisableAdministratorOverrideCleanup: true}
 			// Avoid assigning a typed-nil pointer to the interface: the missing
 			// engine case must actually cross the production nil boundary.
 			if test.engine != nil {

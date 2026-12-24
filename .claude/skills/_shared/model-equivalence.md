@@ -29,7 +29,7 @@ column you actually need:
 | Sonnet | Terra | `gpt-6.1-terra`* |
 | Haiku | Luna | `gpt-6-luna`* |
 
-`*` - Denotes that this is the formal API pin as of writing, but the actual pin may differ for a later/newer version. Unless a specific version is called out or pinned in a `SKILL.md` or `AGENT.md` file, always find the latest version of `gpt-<VERSION>-<MODEL>`. 
+`*` — the family; `scripts/render-agent-profiles.py` writes the version from its reviewed Codex catalog snapshot (`LATEST_CODEX_FAMILY`). Do not look up a newer version at run time.
 
 ### Codex-only role overrides
 
@@ -39,7 +39,7 @@ After the general pin translation above, Codex applies role-specific assignments
 |---|---|---|
 | `red-team` | Opus | `gpt-6-sol` |
 
-GPT-6 Sol is an explicitly pinned security baseline that replaces the phased-out `gpt-daybreak-blue-latest` assignment. It is not a new capability equivalence, and it is never passed as a dispatch-time override. The translator applies these assignments only while generating `.codex/agents/*.toml`; the `.claude/agents/*.md` source pins stay untouched.
+GPT-6 Sol is an explicitly pinned security baseline. It is not a new capability equivalence, and it is never passed as a dispatch-time override. The translator applies these assignments only while generating `.codex/agents/*.toml`; the `.claude/agents/*.md` source pins stay untouched.
 
 Other Opus-pinned agents, including `security-reviewer`, follow the Opus row of the translation table above.
 
@@ -53,8 +53,8 @@ The Codex column supplies the literal `model_reasoning_effort` wire strings. Use
 
 | Claude | OpenAI / Codex | Notes |
 |---|---|---|
-| *ultracode* | `ultra` | Ultracode is no longer an `effort` value, it is a session posture. Codex still features it as an effort level that is for above-max reasoning + automated multi-agent parallelization. As such, this should govern orchestration breadth, not one agent's depth. **Never emitted into an agent profile**. The skill `/dev-lifecycle` recommends `Ultracode` to be toggled *on* when `Dynamic` or `Subagent-Driven` mode are selected during initialization. |
-| `max` | `max` | Codex now emits a `Max` effort setting just below `Ultra` |
+| *ultracode* | `ultra` | A session posture, not an `effort` value; Codex exposes it as an effort level above max. It governs orchestration breadth, not one agent's depth. **Never emitted into an agent profile**. The skill `/dev-lifecycle` recommends `Ultracode` to be toggled *on* when `Dynamic` or `Subagent-Driven` mode are selected during initialization. |
+| `max` | `max` | Codex's `max` sits just below `ultra` |
 | `xhigh` | `xhigh` | |
 | `high` | `high` | |
 | `medium` | `medium` | |

@@ -690,6 +690,12 @@ func mergeCustomTextSnapshotRollback(tx *sql.Tx, returnErr *error) {
 	}
 }
 
+// readCustomTextSnapshotCandidate refuses a sender whose account erasure is
+// queued. The erasure clears reach only the audience stored when it was
+// queued and the audience left at the final delete. A viewer who joins a
+// shared server in between is in neither, so it must never receive the status.
+// The job row and the membership are read in one snapshot: a snapshot that
+// sees a membership committed after the erasure request also sees its job.
 func (h *Hub) readCustomTextSnapshotCandidate(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -709,6 +715,11 @@ func (h *Hub) readCustomTextSnapshotCandidate(
 		      SELECT 1
 		      FROM presence_settings_pending_operations AS pending
 		      WHERE pending.user_id = settings.user_id
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1
+		      FROM account_erasure_jobs AS erasure
+		      WHERE erasure.user_id = settings.user_id
 		  )
 		FOR SHARE OF settings
 	`, senderID).Scan(&masterEnabled, &tier, &text, &emoji)
@@ -860,6 +871,11 @@ func (h *Hub) customTextCandidates(
 		      SELECT 1
 		      FROM presence_settings_pending_operations AS pending
 		      WHERE pending.user_id = settings.user_id
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1
+		      FROM account_erasure_jobs AS erasure
+		      WHERE erasure.user_id = settings.user_id
 		  )
 		  AND NOT EXISTS (
 		      SELECT 1

@@ -85,6 +85,12 @@ func TestClassify_PlanFromPriceMetadata(t *testing.T) {
 		{"wing yearly", PlanWing, stripe.PriceRecurringIntervalYear, LookupKeyWingYearly, "year"},
 		{"supersonic monthly", PlanSupersonic, stripe.PriceRecurringIntervalMonth, LookupKeySupersonicMonthly, "month"},
 		{"supersonic yearly", PlanSupersonic, stripe.PriceRecurringIntervalYear, LookupKeySupersonicYearly, "year"},
+		{"hypersonic mach1 monthly", PlanHypersonicMach1, stripe.PriceRecurringIntervalMonth, LookupKeyHypersonicMach1Monthly, "month"},
+		{"hypersonic mach2 yearly", PlanHypersonicMach2, stripe.PriceRecurringIntervalYear, LookupKeyHypersonicMach2Yearly, "year"},
+		{"hypersonic mach3 monthly", PlanHypersonicMach3, stripe.PriceRecurringIntervalMonth, LookupKeyHypersonicMach3Monthly, "month"},
+		{"wing mach1 monthly", PlanWingMach1, stripe.PriceRecurringIntervalMonth, LookupKeyWingMach1Monthly, "month"},
+		{"wing mach2 yearly", PlanWingMach2, stripe.PriceRecurringIntervalYear, LookupKeyWingMach2Yearly, "year"},
+		{"wing mach3 monthly", PlanWingMach3, stripe.PriceRecurringIntervalMonth, LookupKeyWingMach3Monthly, "month"},
 		{"lookup key transferred away", PlanWing, stripe.PriceRecurringIntervalYear, "", "year"},
 		{"lookup key from another price", PlanSupersonic, stripe.PriceRecurringIntervalMonth, LookupKeyWingYearly, "month"},
 	}

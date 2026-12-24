@@ -39,7 +39,7 @@ func TestDeleteAccountDrainsDMBlockMarkerForThirdPartyGroup(t *testing.T) {
 	insertErasureBlockMarker(t, db, erased, survivor)
 
 	service := NewAccountService(db, logger.New("test"))
-	require.NoError(t, service.DeleteAccount(testdb.ActorContext(context.Background(), t, db, erased.String()), erased.String()))
+	require.NoError(t, service.DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, erased.String()), erased.String()))
 
 	assert.Zero(t, countUsers(t, db, erased))
 	assert.Zero(t, countErasureBlockMarkers(t, db, erased))
@@ -58,10 +58,10 @@ func TestDeleteAccountRollbackRestoresDMBlockMarkerAndParticipant(t *testing.T) 
 	survivor := testdb.CreateUser(t, db)
 	conversationID := seedErasureThirdPartyGroup(t, db, owner, erased, survivor)
 	insertErasureBlockMarker(t, db, erased, survivor)
-	installErasureAuditFailure(t, db)
+	installErasureAuditFailure(t, testdb.AdminDB(t))
 
 	service := NewAccountService(db, logger.New("test"))
-	err := service.DeleteAccount(testdb.ActorContext(context.Background(), t, db, erased.String()), erased.String())
+	err := service.DeleteAccountForTest(testdb.ActorContext(context.Background(), t, db, erased.String()), erased.String())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "erasure marker rollback sentinel")
 	assert.Equal(t, 1, countUsers(t, db, erased))
@@ -77,13 +77,13 @@ func TestConcurrentBlockCannotRecreateMarkerAcrossAccountErasure(t *testing.T) {
 	erased := testdb.CreateUser(t, db)
 	peer := testdb.CreateUser(t, db)
 	seedErasureThirdPartyGroup(t, db, owner, erased, peer)
-	installErasureDeletePause(t, db)
+	installErasureDeletePause(t, testdb.AdminDB(t))
 	releaseErasure := holdErasureBlockBarrier(t)
 
 	service := NewAccountService(db, logger.New("test"))
 	erasureDone := make(chan error, 1)
 	actor := testdb.ActorContext(context.Background(), t, db, erased.String())
-	go func() { erasureDone <- service.DeleteAccount(actor, erased.String()) }()
+	go func() { erasureDone <- service.DeleteAccountForTest(actor, erased.String()) }()
 	assertErasureIsBlockedAtDelete(t, db)
 
 	router := gin.New()
@@ -183,9 +183,9 @@ func countErasureParticipants(t *testing.T, db *sql.DB, conversationID, userID u
 	return count
 }
 
-func installErasureAuditFailure(t *testing.T, db *sql.DB) {
+func installErasureAuditFailure(t *testing.T, _ *sql.DB) {
 	t.Helper()
-	_, err := db.Exec(`
+	_, err := testdb.AdminDB(t).Exec(`
 		CREATE FUNCTION account_erasure_marker_rollback_test() RETURNS trigger AS $$
 		BEGIN
 			RAISE EXCEPTION 'erasure marker rollback sentinel';
@@ -197,7 +197,7 @@ func installErasureAuditFailure(t *testing.T, db *sql.DB) {
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropErr := db.Exec(`
+		_, dropErr := testdb.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS account_erasure_marker_rollback_test ON account_deletions;
 			DROP FUNCTION IF EXISTS account_erasure_marker_rollback_test();
 		`)
@@ -209,14 +209,14 @@ func installErasureDeletePause(t *testing.T, db *sql.DB) {
 	t.Helper()
 	_, err := db.Exec(erasureBlockBarrierFunction)
 	require.NoError(t, err)
-	_, err = db.Exec(`
+	_, err = testdb.AdminDB(t).Exec(`
 		CREATE TRIGGER account_erasure_marker_pause_test
 		BEFORE DELETE ON users
 		FOR EACH ROW EXECUTE FUNCTION account_erasure_marker_pause_test();
 	`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, dropErr := db.Exec(`
+		_, dropErr := testdb.AdminDB(t).Exec(`
 			DROP TRIGGER IF EXISTS account_erasure_marker_pause_test ON users;
 			DROP FUNCTION IF EXISTS account_erasure_marker_pause_test();
 		`)
