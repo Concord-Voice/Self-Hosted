@@ -284,10 +284,11 @@ Verbs:
   authority init --export-dir DIR
                as root, once: create the account-key authority's keys, first
                delegation and database, export the encrypted recovery keys to
-               DIR, then start it (dormant until the client integration ships)
+               DIR, then start it (dormant: no deployment template turns on
+               the control plane's authority client)
   authority upgrade --export-dir DIR
                as init, for an install that already has accounts; it never
-               seals: sealing them comes with the client integration
+               seals: sealing them comes with a later release of the client
   authority upgrade-contract
                as root, after updating from 0.4.x: archive the authority's
                anchors, trust and delegation records, convert them to
@@ -301,6 +302,9 @@ Verbs:
                --rotate-tls also gives the authority a new TLS key, listed
                beside the old one, which the next renew drops. It also drops
                any scope value this release no longer grants, and adds none.
+               A control plane that runs the authority client follows the new
+               delegation by itself. Run no authority end-drain until it logs
+               "account authority delegation adopted" with the new serial.
   admin reset-enrollment --username HANDLE [--admin-id UUID]
                as root: resolve the admin ID, revoke its Host Agent authorizer,
                then reset its enrollment in the control plane; any failure

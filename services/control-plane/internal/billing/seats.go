@@ -289,11 +289,11 @@ type graceGrant struct {
 
 // seatOutcome is what a committed seat transaction owes its parties.
 type seatOutcome struct {
-	subRowID  uuid.UUID
-	changes   []seatChange
-	tiers     []tierMove
-	graces    []graceGrant
-	invite    *seatInvite
+	subRowID uuid.UUID
+	changes  []seatChange
+	tiers    []tierMove
+	graces   []graceGrant
+	invite   *seatInvite
 	// expiresAt is the accepted seat's invite expiry, for the response only.
 	expiresAt time.Time
 	// leavingAt is set when a Squadron member enters the leaving state.

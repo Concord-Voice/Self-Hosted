@@ -93,6 +93,13 @@ func (h *Handler) IssueAccessAndRefresh(ctx context.Context, userID string) (acc
 	return h.issueAccessAndRefresh(ctx, userID, nil, nil, nil, nil)
 }
 
+// IssueAccessAndRefreshWithoutMFA mints a session for a sign-in that owed no MFA
+// when users.mfa_enabled_at read mfaSeen. It returns ErrMFARequired if MFA was
+// turned on since.
+func (h *Handler) IssueAccessAndRefreshWithoutMFA(ctx context.Context, userID string, mfaSeen sql.NullTime) (accessToken, refreshToken, sessionID string, err error) {
+	return h.issueAccessAndRefresh(ctx, userID, nil, nil, nil, h.noMFAEnabledSince(userID, mfaSeen))
+}
+
 // IssueAccessAndRefreshBound mints a session only when the credential epoch
 // remains the one under which the caller authorized the request.
 func (h *Handler) IssueAccessAndRefreshBound(ctx context.Context, userID, expectedEpoch string, identity SSOIdentityLink) (accessToken, refreshToken, sessionID string, err error) {

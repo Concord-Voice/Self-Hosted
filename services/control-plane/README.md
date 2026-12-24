@@ -93,7 +93,7 @@ Run `ls internal/` for the current package set. The packages group as follows.
 - **Media and storage** — `media` (file handling), `storage` (object storage abstraction), `voice` (NATS coordination with the media-plane), `voicecommand` (voice-enforcement wire contract), `roomplacement` (media room ownership fence)
 - **Accounts and commerce** — `users`, `privacy` (GDPR erasure), `notifications` (mute preferences), `subscriptions`, `entitlements`, `redemption` (redemption codes), `feedback`, `feedbackscreenshots` (feedback screenshot lifecycle)
 - **Operations** — `admin` (Admin/Operations console identity), `opsmetrics` (aggregate metric boundary), `updates` (client update management), `email`, `cfkv` (Cloudflare Workers KV client for SSO), `ingressbudget` (unauthenticated ingress admission control), `health` (readiness), `securityevent` (security-event stream), `migrationrunner` (boot-time migrations), `testhelpers`
-- **Account-key authority** — `authority` (the authority's `server`, `store`, `tlspin`, `policy` and `signer`, and its test fixtures), `authoritycontract` (the frozen protocol v1 codec), `authoritycredential` (passive credential-proof v2 codec; no eligibility or persistence API)
+- **Account-key authority** — `authority` (the authority's `server`, `store`, `tlspin`, `policy` and `signer`, and its test fixtures), `authoritycontract` (the frozen protocol v1 codec), `authoritycredential` (passive credential-proof v2 codec; no eligibility or persistence API), `authorityclient` (the control plane's client for the authority: its configuration, the poll that follows the authority's signer and trust file and decides when signing is open, `send` transport (the outbox's requests, the relay's cancels, and the reads of the authority's signer, of an account's head and history, and of the list of pending heads), `outbox`, `sign`, `enroll` (the key enrollment route's backend and its challenge, the receipt that verifies the authority's answer before it marks a key binding active, the sweep that verifies an inconclusive receipt again, and the sweep that clears a receipt that a delegation renewal overtook), `monitor` (the accounts whose head is pending or disputed, in memory, each head verified; `startup` runs a pass after each poll, and the relay asks for one live read at a time for an account), and `startup`, which `cmd/server` runs when `ACCOUNT_AUTHORITY_URLS` is set), `authorityrelay` (the open route that forwards an owner's cancel of a pending root key change; it reaches no database), `keystatus` (a standard-library-only leaf: the key binding status vocabulary, the registration marker, and the refuse and supersede checks the key writers call)
 
 ## Development
 
@@ -151,6 +151,12 @@ MEDIA_PLANE_URL=http://localhost:3000
 # fall back to 172.16.0.0/12 when unset; other environments trust no peer.
 # IPv4-mapped IPv6 entries are rejected; use canonical IPv4 or IPv6.
 TRUSTED_PROXY_CIDRS=172.19.0.0/16
+
+# STORAGE_DISK_PATH — Optional. A directory, visible to the control plane, on the
+# disk MinIO writes to. The disk check for files written to MinIO reads it. Empty
+# (default) means the root disk. Only the hosted service refuses writes on disk
+# usage. The bundled Compose files do not pass this setting through.
+STORAGE_DISK_PATH=
 ```
 
 ### Remote SPA discovery

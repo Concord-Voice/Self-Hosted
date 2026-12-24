@@ -23,7 +23,7 @@
   ".claude/hooks/issue-creation-nudge.sh": "826353897 16",
   ".claude/hooks/protect-applied-migrations.sh": "1395894616 17",
   ".claude/hooks/protect-env-files.sh": "3114458584 16",
-  ".claude/hooks/protect-sensitive.sh": "556466321 18",
+  ".claude/hooks/protect-sensitive.sh": "821439278 18",
   ".claude/hooks/test-detect-secrets.sh": "3199191491 16",
   ".claude/hooks/test-reminder.sh": "3513004714 16",
   ".claude/skills/feedback-triage": "2054981090 337",

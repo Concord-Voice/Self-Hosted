@@ -53,13 +53,13 @@ func TestUploadFeedbackScreenshot_DiskWatermarkGate(t *testing.T) {
 			wantStatus: http.StatusInsufficientStorage,
 		},
 		{
-			name:       "SaaS refuses at 75 percent boundary",
+			name:       "SaaS allows at the 75 percent attachment threshold",
 			watermark:  newDiskWatermark("/", false, fixedDiskStatFS(100, 25), logger.NewWithWriter(&bytes.Buffer{})),
-			wantStatus: http.StatusInsufficientStorage,
+			wantStatus: http.StatusCreated,
 		},
 		{
-			name:       "SaaS refuses at 80 percent",
-			watermark:  newDiskWatermark("/", false, fixedDiskStatFS(100, 20), logger.NewWithWriter(&bytes.Buffer{})),
+			name:       "SaaS refuses at 90 percent boundary",
+			watermark:  newDiskWatermark("/", false, fixedDiskStatFS(100, 10), logger.NewWithWriter(&bytes.Buffer{})),
 			wantStatus: http.StatusInsufficientStorage,
 		},
 		{
@@ -69,7 +69,7 @@ func TestUploadFeedbackScreenshot_DiskWatermarkGate(t *testing.T) {
 		},
 		{
 			name:       "SaaS allows below refusal threshold",
-			watermark:  newDiskWatermark("/", false, fixedDiskStatFS(100, 26), logger.NewWithWriter(&bytes.Buffer{})),
+			watermark:  newDiskWatermark("/", false, fixedDiskStatFS(100, 11), logger.NewWithWriter(&bytes.Buffer{})),
 			wantStatus: http.StatusCreated,
 		},
 		{

@@ -121,7 +121,7 @@ func connectVoiceWireClientAtURL(
 	require.Equal(t, http.StatusSwitchingProtocols, response.StatusCode)
 	require.Eventually(t, func() bool {
 		return hub.GetUserClientCount(uuid.MustParse(user.ID)) == 1
-	}, time.Second, 10*time.Millisecond)
+	}, voiceWireWait, 10*time.Millisecond)
 
 	// Replay only after the intended admission, without creating another client.
 	replay, replayResponse, replayErr := gorillaWS.DefaultDialer.Dial(wsURL, nil)
@@ -173,13 +173,18 @@ func newVoiceReplicaHub(
 	return hub, server.URL
 }
 
+// voiceWireWait bounds waits for a frame or close that must arrive. A loaded
+// runner can take seconds to deliver one; the size changes only how long a real
+// failure takes to report.
+const voiceWireWait = 15 * time.Second
+
 func waitForVoiceWireType(
 	t *testing.T,
 	conn *gorillaWS.Conn,
 	wantType string,
 ) voiceWireEnvelope {
 	t.Helper()
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	for {
 		var envelope voiceWireEnvelope
 		require.NoError(t, conn.ReadJSON(&envelope))
@@ -195,7 +200,7 @@ func waitForPrivateVoiceWireSender(
 	wantType, senderID string,
 ) voiceWireEnvelope {
 	t.Helper()
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	for {
 		var envelope voiceWireEnvelope
 		require.NoError(t, conn.ReadJSON(&envelope))
@@ -367,6 +372,13 @@ func TestPrivateCallCrossScopeMoveRefreshesOldScopeImmediately(t *testing.T) {
 			oldViewerConn := connectVoiceWireClient(t, ts, oldViewer)
 			synchronizeVoiceWireClient(t, moverConn)
 			synchronizeVoiceWireClient(t, oldViewerConn)
+			// The mover was in the call, so its client shows the old peer's badge.
+			require.NoError(t, ts.Hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
+				SenderID: oldPeerID, Category: presence.CategoryPrivateCall,
+				Payload:          json.RawMessage(`{"call_type":"dm","participant_count":2}`),
+				UpdatedAt:        oldAt.Unix(),
+				UpdateRecipients: map[uuid.UUID]bool{moverID: true},
+			}))
 
 			if eventKind == "join" {
 				sub.HandleJoined(mustJSON(t, map[string]interface{}{
@@ -999,12 +1011,18 @@ func TestVoiceLifecycle_TwoReplicaHubsConvergePrivateRoomTerminal(t *testing.T) 
 	})
 	winner.HandleRoomEmpty(roomEmpty)
 	loser.HandleRoomEmpty(roomEmpty)
-	require.Eventually(t, func() bool {
-		return replicaHub.GetUserClientCount(uuid.MustParse(caller.ID)) == 0 &&
-			replicaHub.GetUserClientCount(uuid.MustParse(peer.ID)) == 0
-	}, time.Second, 10*time.Millisecond,
-		"the replica that finds terminal rows already removed must reconnect local clients")
+	// The replica that finds the terminal rows already removed clears its own
+	// clients and keeps them connected.
+	waitForPrivateVoiceWireSender(t, peerConn, "rich_presence_clear", caller.ID)
+	waitForPrivateVoiceWireSender(t, callerConn, "rich_presence_clear", peer.ID)
+	for _, conn := range []*gorillaWS.Conn{callerConn, peerConn} {
+		synchronizeVoiceWireClient(t, conn)
+	}
 	require.Equal(t, 0, countDMVoiceParticipants(t, ts.DB, conversationID))
+	require.NoError(t, peerConn.Close())
+	require.Eventually(t, func() bool {
+		return replicaHub.GetUserClientCount(uuid.MustParse(peer.ID)) == 0
+	}, voiceWireWait, 10*time.Millisecond)
 
 	reconnectedPeer := connectVoiceWireClientAtURL(
 		t, ts, replicaHub, replicaURL, peer,
@@ -3390,7 +3408,7 @@ func testServerJoinedBroadcast(t *testing.T, heartbeat, alreadyConnected, duplic
 		sub.HandleJoined(mustJSON(t, event))
 	}
 
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	gotJoined := false
 	gotCount := false
 	for !gotJoined || !gotCount {
@@ -3416,7 +3434,7 @@ func testServerJoinedBroadcast(t *testing.T, heartbeat, alreadyConnected, duplic
 	}
 
 	sub.HandleJoined(mustJSON(t, event))
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	for {
 		var envelope voiceWireEnvelope
 		require.NoError(t, conn.ReadJSON(&envelope))
@@ -3452,17 +3470,17 @@ func assertServerJoinedBroadcast(
 }
 
 // requireVoiceWireClosedWithoutBroadcast reads conn until the fail-closed
-// disconnect ends it, and fails on any frame that is not another user's base
-// presence status. The hub computes a new client's presence audience
+// disconnect ends it, and fails on any frame except two that say nothing about
+// the voice join. The hub computes a new client's presence audience
 // asynchronously, so the viewer's own "online" frame can arrive after
-// subscribeVoiceWireServer returns and before the disconnect. That frame says
-// nothing about the voice join and is skipped. Every other frame, including a
-// voice_state_update or server_voice_counts for the join, fails the test. The
-// window ends only on the abnormal close: a read timeout or any other error
-// fails.
+// subscribeVoiceWireServer returns and before the disconnect. The debounced
+// server_online_counts frame that follows a presence change can too. Every other
+// frame, including a voice_state_update or server_voice_counts for the join,
+// fails the test. The window ends only on the abnormal close: a read timeout or
+// any other error fails.
 func requireVoiceWireClosedWithoutBroadcast(t *testing.T, conn *gorillaWS.Conn, senderID string) {
 	t.Helper()
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(voiceWireWait)))
 	for {
 		var envelope voiceWireEnvelope
 		err := conn.ReadJSON(&envelope)
@@ -3472,7 +3490,8 @@ func requireVoiceWireClosedWithoutBroadcast(t *testing.T, conn *gorillaWS.Conn, 
 			require.Equal(t, gorillaWS.CloseAbnormalClosure, closeErr.Code)
 			return
 		}
-		if envelope.Type == "presence" && envelope.Data["user_id"] != senderID {
+		if envelope.Type == "server_online_counts" ||
+			(envelope.Type == "presence" && envelope.Data["user_id"] != senderID) {
 			continue
 		}
 		require.Failf(t, "unexpected frame before fail-closed disconnect",

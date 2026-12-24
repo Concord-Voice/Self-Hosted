@@ -19,7 +19,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/publish-minio-image.yml"
 BUILDTOOLS = ROOT / ".github/workflows/publish-buildtools-base.yml"
-FINGERPRINT = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+FINGERPRINT = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"  # pragma: allowlist secret (public key fingerprint)
 PACKAGES = (
     "docker-ce=5:29.9.2-1~ubuntu.24.04~noble",
     "docker-ce-cli=5:29.9.2-1~ubuntu.24.04~noble",
@@ -51,7 +51,7 @@ elif kind == "curl":
         sys.exit(42)
     pathlib.Path(args[args.index("-o") + 1]).write_text("fixture-public-key")
 elif kind == "gpg":
-    good = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+    good = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"  # pragma: allowlist secret
     def key(fingerprint):
         print("pub:::::::::")
         print("fpr:::::::::" + fingerprint + ":")
@@ -205,12 +205,12 @@ class MinioEnginePins(unittest.TestCase):
                     if package_calls:
                         self.assertEqual(package_calls[0][-len(PACKAGES):], list(PACKAGES))
                         self.assertEqual(package_calls[0][:-len(PACKAGES)],
-                                         ["apt-get", "install", "-y", "-q", "--no-install-recommends", "--no-remove"])
+                                         ["apt-get", "install", "-y", "-q", "--no-install-recommends", "--no-remove", "--allow-downgrades"])
                     prereq = ["apt-get", "install", "-y", "-q", "--no-install-recommends", "--no-remove",
                               "ca-certificates", "curl", "gnupg"]
                     reviewed_calls = (
                         ["apt-get", "update", "-q"], prereq,
-                        ["apt-get", "install", "-y", "-q", "--no-install-recommends", "--no-remove", *PACKAGES],
+                        ["apt-get", "install", "-y", "-q", "--no-install-recommends", "--no-remove", "--allow-downgrades", *PACKAGES],
                         ["install", "-m", "0755", "-d", "/etc/apt/keyrings"],
                         ["tee", "/etc/apt/sources.list.d/docker.sources"])
                     for kind, args in calls:  # every privileged call in the step must be a reviewed one

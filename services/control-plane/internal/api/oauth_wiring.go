@@ -51,6 +51,7 @@ func buildOAuthHandler(
 	redisClient *redis.Client,
 	cfg *config.Config,
 	authHandler *auth.Handler,
+	authorityConfigured bool,
 	log *logger.Logger,
 ) *oauth.Handler {
 	registry := oauth.NewRegistry()
@@ -125,5 +126,7 @@ func buildOAuthHandler(
 		CFKV:        kvBridge,
 		Log:         log,
 		AuditIPKey:  auditIPKey,
+
+		AuthorityConfigured: authorityConfigured,
 	})
 }

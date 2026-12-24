@@ -20,6 +20,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -48,6 +49,10 @@ type HandlerDeps struct {
 	// AuditIPKey keys the HMAC that pseudonymizes client IPs in audit events.
 	// HKDF-derived from JWTSecret at wiring time — see buildOAuthHandler.
 	AuditIPKey []byte
+	// AuthorityConfigured makes SSO sign-up write the registration marker, so
+	// the new account may later enroll its key with the account authority.
+	// True only while the authority client is configured.
+	AuthorityConfigured bool
 }
 
 // AuthAdapter is the subset of internal/auth.Handler methods this package needs.
@@ -64,6 +69,10 @@ type AuthAdapter interface {
 	// IssueAccessAndRefresh mints the access token, refresh token, and refresh-row
 	// session ID for the given userID. The caller owns the response cookie/body.
 	IssueAccessAndRefresh(ctx context.Context, userID string) (accessToken, refreshToken, sessionID string, err error)
+	// IssueAccessAndRefreshWithoutMFA is IssueAccessAndRefresh for a sign-in that
+	// owed no MFA when users.mfa_enabled_at read mfaSeen; it returns
+	// auth.ErrMFARequired if MFA was turned on since.
+	IssueAccessAndRefreshWithoutMFA(ctx context.Context, userID string, mfaSeen sql.NullTime) (accessToken, refreshToken, sessionID string, err error)
 	// IssueAccessAndRefreshBound refuses a changed credential epoch, effective
 	// password disable, or newly enrolled login MFA at the locked final read.
 	IssueAccessAndRefreshBound(ctx context.Context, userID, expectedEpoch string, identity auth.SSOIdentityLink) (accessToken, refreshToken, sessionID string, err error)
@@ -304,6 +313,7 @@ type createSSOUserParams struct {
 //   - "user_create_failed"          → 500
 //   - "key_insert_failed"           → 500
 //   - "pubkey_insert_failed"        → 500
+//   - "binding_insert_failed"       → 500
 //   - "sso_identity_insert_failed"  → 500
 func (h *Handler) createSSOUser(ctx context.Context, tx *sql.Tx, p *createSSOUserParams) (userID, errCode string, err error) {
 	err = tx.QueryRowContext(ctx,
@@ -350,6 +360,13 @@ func (h *Handler) createSSOUser(ctx context.Context, tx *sql.Tx, p *createSSOUse
 		userID, p.PubKey,
 	); err != nil {
 		return "", "pubkey_insert_failed", err
+	}
+	// The registration marker, after the key row. A failed marker fails the
+	// sign-up, so no account exists half-marked.
+	if h.deps.AuthorityConfigured {
+		if err := keystatus.MarkRegisteredTx(ctx, tx, userID); err != nil {
+			return "", "binding_insert_failed", err
+		}
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO user_sso_identities (user_id, provider, provider_user_id, provider_email, is_relay_email)
@@ -741,13 +758,14 @@ func (h *Handler) respondExistingSSO(c *gin.Context, info *UserInfo) {
 	ctx := c.Request.Context()
 	var userID string
 	var trustSSO bool
+	var mfaSeen sql.NullTime
 	err := h.deps.DB.QueryRowContext(ctx,
-		`SELECT u.id::text, u.trust_sso_security
+		`SELECT u.id::text, u.trust_sso_security, u.mfa_enabled_at
 		 FROM users u
 		 JOIN user_sso_identities s ON s.user_id = u.id
 		 WHERE s.provider = $1 AND s.provider_user_id = $2`,
 		info.Provider, info.ProviderUserID,
-	).Scan(&userID, &trustSSO)
+	).Scan(&userID, &trustSSO, &mfaSeen)
 	if err != nil {
 		// Race: the row was present at classify time but vanished by now.
 		// Generic error — do not echo SQL detail to the response.
@@ -777,8 +795,9 @@ func (h *Handler) respondExistingSSO(c *gin.Context, info *UserInfo) {
 			return
 		}
 		if !mfaEnabled {
-			// Same trust posture as the trustSSO branch below — fall through.
-			access, refresh, sessionID, err := h.deps.AuthHandler.IssueAccessAndRefresh(ctx, userID)
+			// Same trust posture as the trustSSO branch below — fall through,
+			// unless MFA was turned on since it was read.
+			access, refresh, sessionID, err := h.deps.AuthHandler.IssueAccessAndRefreshWithoutMFA(ctx, userID, mfaSeen)
 			if handleSSOIssueError(c, err) {
 				return
 			}

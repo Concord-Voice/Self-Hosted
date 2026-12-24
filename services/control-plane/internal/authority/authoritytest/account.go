@@ -103,6 +103,9 @@ type Account struct {
 	Actor    *Device
 	Recovery *ecdsa.PrivateKey
 	Head     HeadView
+	Bundles  [][]byte // the chain Publish made
+
+	published ac.PublishedHead
 }
 
 // NewAccount adds an account with a fresh ID and no keys to the realm.

@@ -7,18 +7,21 @@ name: PR cache cleanup
 # pull_request_target runs this base-branch file, never the PR's code: there is
 # no checkout, and the only input used is the PR number GitHub supplies. That
 # also covers fork PRs, whose pull_request token cannot delete caches.
+# The workflow token holds nothing; the job alone gets the actions: write that
+# gh cache delete needs.
 on:
   pull_request_target:
     types: [closed]
 
-permissions:
-  actions: write
+permissions: {}
 
 jobs:
   delete:
     name: Delete PR caches
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      actions: write
     steps:
       - name: Delete caches for this PR's refs
         env:

@@ -149,7 +149,7 @@ Optional phone MFA uses Twilio Verify and stays off until its provider, destinat
 
 ## Administration, backup and recovery
 
-The Admin Console uses separate administrator identities and WebAuthn. When the optional host agent is present, the control plane reaches it over a Unix socket. The agent runs fixed commands for status, health and service logs.
+The Admin Console uses separate administrator identities and WebAuthn. Its `/admin` paths accept browser requests only from the origins in `ADMIN_WEBAUTHN_RP_ORIGINS`. The user-facing `ALLOWED_ORIGINS` list does not apply to them. A link or a typed address can still open the console's two pages, `/admin/` and `/admin/enroll`. When the optional host agent is present, the control plane reaches it over a Unix socket. The agent runs fixed commands for status, health and service logs.
 
 An agent-local WebAuthn approval and a configured alert destination guard write actions. Actions include start, stop, restart, backup, restore and update. The agent serializes writes. Its setup wizard runs separately from the installed console. [Host agent runbook](runbooks/selfhost-host-agent.md)
 
@@ -167,7 +167,7 @@ An archive update needs a verified prior and target release pair. The archive pr
 
 A stored backup contains encrypted messages, encrypted attachments and wrapped private keys. The server still sees membership, network addresses, event times and voice participation. A server administrator can read profile images and other server-readable data. Protect the database, object store, logs and backups accordingly.
 
-Users also trust the running server during password sign-in and recipient key lookup. The current password flow uses the account password to derive the key that unwraps the private identity key. A modified server changes the security assumptions of this design. The optional [account authority overlay](../docker-compose.authority.yml) has a separate process and database. Its presence alone does not activate client verification. [Threat model](threat-model.md) · [Credential separation proposal](adr/0051-nonmedia-e2ee-context-and-credential-domains.md)
+Users also trust the running server during password sign-in and recipient key lookup. The current password flow uses the account password to derive the key that unwraps the private identity key. A modified server changes the security assumptions of this design. The optional [account authority overlay](../docker-compose.authority.yml) has a separate process and database. Its presence alone does not activate client verification. The control plane starts its client for the authority only when `ACCOUNT_AUTHORITY_URLS` is set, and refuses to start when that client's configuration is invalid. With the client on, `POST /api/v1/authority/relay` takes an owner's cancel of a pending root key change without a session and without the database, so a thief who ends the owner's sessions cannot stop it. No key change can be pending yet, so it forwards nothing today. [Threat model](threat-model.md) · [Credential separation proposal](adr/0051-nonmedia-e2ee-context-and-credential-domains.md)
 
 For a walkthrough from the operator's perspective, see [How it works](https://github.com/Concord-Voice/Self-Hosted/wiki/How-It-Works). For routes and response fields, see the [HTTP API reference](api/README.md).
 

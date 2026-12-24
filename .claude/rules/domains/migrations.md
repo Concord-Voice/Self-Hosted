@@ -1176,6 +1176,67 @@ TRUNCATE and REFERENCES from the runtime's reach and pins every function's
   `verify`. `control-plane migrations apply` applies as the owner, refuses a schema
   ahead of the image and prints the status line.
 
+## Account key bindings (migration 000260)
+
+000260 creates `account_key_bindings`, one row per account, and two triggers. It is the
+control plane's record of an account's E2EE key enrollment with the account authority
+(design: `docs/superpowers/specs/2026-12-22-authority-enroll-new-design.md` § 4 and § 15).
+
+- **The row.** Sign-up writes an `unenrolled` row with `registered_at` set (the
+  registration marker) while the authority client is configured. There is no backfill: an
+  account with no row reads `unenrolled` and has no marker, so it cannot enroll. The status
+  CHECK admits `unenrolled`, `pending`, `active`, `blocked`, `superseded` and `suspended`;
+  `suspended` is reserved and never written. The bound set is `pending`, `active` and
+  `blocked`. Shape CHECKs tie the request fields, the receipt, `activated_at` and
+  `blocked_reason` to the status.
+- **The challenge columns.** `challenge_digest` (SHA-384 of the EK challenge nonce, 48
+  bytes) and `challenge_expires_at` are both NULL or both set (a CHECK). The challenge
+  route writes them on an `unenrolled` row, and the move to `pending` clears them, so a
+  challenge is used once.
+- **The fence, `account_key_binding_fence` on `public_keys`.** `BEFORE INSERT OR UPDATE
+  OR DELETE`, `ENABLE ALWAYS`. It reads the user's binding `FOR SHARE` under its own 3 s
+  `lock_timeout`. While the binding is bound it refuses a change of `public_key`,
+  `key_version` or `user_id`, any inserted row and any delete, with `restrict_violation`
+  and the fixed message `account_key_binding_fence`. The one delete it passes is the
+  cascade from deleting the `users` row.
+- **The transition guard, `account_key_binding_transition` on `account_key_bindings`.**
+  `BEFORE INSERT OR UPDATE`, `ENABLE ALWAYS`. An INSERT must be `unenrolled`. The allowed
+  moves are `unenrolled` to `pending`, `pending` to `active` or `blocked`, and `pending`,
+  `active` or `blocked` to `superseded`. `pending` to `unenrolled` passes only when the
+  `authority_outbox` row for that account, request id and `enroll_new` holds a stored
+  `refused` or `rejected` outcome. That read takes no lock (see backend.md § Account key
+  binding lock order). An UPDATE that keeps the status passes, except that a pending
+  binding's receipt never returns from `unverified` or `superseded` to `none`. While a
+  binding stays bound, its request fields are frozen. A non-`unenrolled` row must hold
+  NULL challenge columns. Every other change raises
+  `restrict_violation` with the fixed message `account_key_binding_transition`.
+- **Grants.** The runtime holds SELECT, INSERT of `user_id`, `status` and
+  `registered_at` only, and UPDATE of every column but `user_id`, `registered_at` and
+  `created_at`. It holds no DELETE: a binding leaves only by the cascade from `users`.
+  The up asserts this for the runtime group, the login role and the audit role, in the
+  000258 shape.
+- **Apply before the binary.** Sign-up writes the marker. The up sets
+  `lock_timeout = '3s'`. Its inline foreign key takes SHARE ROW EXCLUSIVE on `users`, then
+  `CREATE TRIGGER` takes the same on `public_keys`, so `users` is locked first.
+- **The guarded down.** It sets `lock_timeout = '3s'`, takes ACCESS EXCLUSIVE on
+  `users`, then `public_keys` (the up's order: `DROP TRIGGER` needs `public_keys`, and
+  `DROP TABLE` removes the foreign key's trigger on `users`), then on
+  `account_key_bindings` before its check, and raises `restrict_violation` while any
+  binding is `pending`, `active` or `blocked`. Otherwise it drops both triggers, both
+  functions and the table. Those locks block every read of `users` and of the keys, so
+  stop the control plane before you run the down. The
+  down loses every registration marker: those accounts can no longer enroll after a
+  later up.
+- **Recovery.** A failed up (usually `55P03` from the 3 s lock timeout) rolls back whole
+  and leaves 260 dirty. Fix the cause, run `migrate -command=force -force-version=259`,
+  then migrate again. A refused or failed down leaves **259 dirty** with the schema still
+  at 260 (golang-migrate stamps the down's target). Confirm that `account_key_bindings`
+  exists, then `migrate -command=force -force-version=260`, never 259: forcing 259 marks
+  the down done on a schema that still has the table and both triggers, so a later up
+  fails on `CREATE TABLE`.
+- **Accepted boundary.** A table owner can still `DISABLE TRIGGER`. The writers scan
+  (`TestOnlyFourWritersTouchPublicKeys`) and the route checks are the second line.
+
 ## Migration linting (squawk)
 
 SonarCloud has no PostgreSQL analyzer, so every `.sql` file is excluded from
@@ -1290,3 +1351,4 @@ Never add a rule to `excluded_rules` to quiet one migration.
 - `billing_erasure_outbox` (migration 000182) — pending Stripe Customer erasures, written with `ON CONFLICT (stripe_customer_id) DO NOTHING`; no user id and no FK, so an obligation outlives its user; guarded down.
 - `billing_grace_settlements` (migration 000214) — one settlement per Stripe subscription that ended with an unpaid invoice; Stripe ids only, no FK; guarded down. See "Stripe billing" above.
 - `accountguard_state` (migration 000189) — singleton activation marker for the account guard: one row, `activated_at` NULL until PR7b sets it; first reader is PR3's runner, which treats a missing row as an error. Guarded down; see "Account-guard maturity" above.
+- `account_key_bindings` (migration 000260) — one row per account: the registration marker, the key's enrollment status with the account authority, the submitted request's digests and the EK challenge. Cascades with the user; no runtime DELETE. Its fence trigger on `public_keys` refuses a key change while the binding is `pending`, `active` or `blocked`, and its transition trigger admits only the application's status moves. Guarded down; see "Account key bindings" above.

@@ -49,11 +49,7 @@ func totalViolationCalls(sinks ...*countingViolationSink) int {
 // replica also holds receives the same report and must add nothing.
 func TestTierViolationReportIsCountedByExactlyOneReplica(t *testing.T) {
 	natsURL := natsTestURL()
-	connect := func() *natsclient.Client {
-		c := natstest.Connect(t, natsURL)
-		t.Cleanup(func() { _ = c.Close() })
-		return c
-	}
+	connect := func() *natsclient.Client { return natstest.Connect(t, natsURL) }
 	replicaClientA, replicaClientB, publisher := connect(), connect(), connect()
 
 	// The UNIQUE QUEUE GROUP below is what makes the count hold: every other

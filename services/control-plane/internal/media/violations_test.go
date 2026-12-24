@@ -194,3 +194,11 @@ func TestRecordAttachmentOverTierWithoutASinkOrAValidUserRecordsNothing(t *testi
 	(&Handler{violations: sink}).recordAttachmentOverTier(violationTestContext(), "not-a-uuid")
 	assert.Empty(t, sink.snapshot())
 }
+
+// Older clients do not know an operator's limit, so passing it is not a tier violation.
+func TestRecordAttachmentOverTierIgnoresAnOperatorLimit(t *testing.T) {
+	sink := &recordingViolationSink{}
+	cfg := &config.Config{InstanceType: config.InstanceTypeSelfHosted, UploadMaxSize: 50 << 20}
+	(&Handler{violations: sink, cfg: cfg}).recordAttachmentOverTier(violationTestContext(), uuid.New().String())
+	assert.Empty(t, sink.snapshot())
+}

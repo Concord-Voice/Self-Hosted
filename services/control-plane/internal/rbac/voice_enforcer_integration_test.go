@@ -34,7 +34,6 @@ func rbacNATSTestURL() string {
 func subscribeVoicePermissions(t *testing.T) chan map[string]interface{} {
 	t.Helper()
 	obsClient := natstest.Connect(t, rbacNATSTestURL())
-	t.Cleanup(func() { _ = obsClient.Close() })
 
 	msgs := make(chan map[string]interface{}, 8)
 	sub, err := obsClient.Subscribe("voice.enforce.permissions", func(data []byte) {

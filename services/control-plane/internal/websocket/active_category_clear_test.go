@@ -3,6 +3,7 @@ package websocket
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -177,6 +178,148 @@ func TestClearSenderActiveCategoryDropsRatherThanClosing(t *testing.T) {
 	// frame outranks the new one.
 	require.Len(t, victim.Send, cap(victim.Send), "the clear must be dropped, never queued")
 	assert.Equal(t, activeClearProbeFrame, <-victim.Send, "the queued frame must be untouched")
+}
+
+// A dropped clear must spend the receipt. Otherwise a later clear for a call
+// the victim never saw (only the witness was primed for it) still reaches the
+// victim and discloses that the sender was in a call and when it ended.
+func TestClearSenderActiveCategoryDroppedClearSpendsReceipt(t *testing.T) {
+	hub := newTestHubWithRichPresenceClient(t)
+	victim := soleRichPresenceClient(t, hub)
+	witness := connectClient(hub, uuid.New())
+	witness.activityRichPresenceCapable = true
+	senderID := uuid.New()
+	primeActiveCategoryState(
+		t, hub, senderID, presence.CategoryPrivateCall, victim, witness,
+	)
+	saturateOutboundQueue(t, victim)
+	hub.customTextClientDisconnect = func(*Client) error { return nil }
+
+	hub.ClearSenderActiveCategory(senderID, presence.CategoryPrivateCall)
+	require.Len(t, witness.Send, 1, "the first clear reached the witness")
+	<-witness.Send
+	for len(victim.Send) > 0 {
+		<-victim.Send
+	}
+
+	// A second call that only the witness is shown.
+	primeActiveCategoryState(t, hub, senderID, presence.CategoryPrivateCall, witness)
+	hub.ClearSenderActiveCategory(senderID, presence.CategoryPrivateCall)
+
+	assert.Len(t, witness.Send, 1, "the witness proves the second fan-out ran")
+	assert.Empty(t, victim.Send, "a clear for state the victim never received must not reach it")
+}
+
+// An ordinary clear dropped by a full queue leaves the badge on screen, so a later
+// hide must still disconnect that viewer, unless a newer update replaced the badge
+// and its clear got through.
+func TestClearHiddenSenderBadgeDisconnectsHolderOfDroppedClear(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		hub := newTestHubWithRichPresenceClient(t)
+		victim := soleRichPresenceClient(t, hub)
+		senderID := uuid.New()
+		primeActiveCategoryState(t, hub, senderID, presence.CategoryPrivateCall, victim)
+		saturateOutboundQueue(t, victim)
+		disconnects := 0
+		hub.customTextClientDisconnect = func(*Client) error {
+			disconnects++
+			return nil
+		}
+
+		hub.ClearSenderActiveCategory(senderID, presence.CategoryPrivateCall)
+		require.Zero(t, disconnects, "an ordinary clear never disconnects")
+		for len(victim.Send) > 0 {
+			<-victim.Send
+		}
+		want := 1
+		if replaced {
+			primeActiveCategoryState(t, hub, senderID, presence.CategoryPrivateCall, victim)
+			hub.ClearSenderActiveCategory(senderID, presence.CategoryPrivateCall)
+			require.Len(t, victim.Send, 1, "the newer badge's clear got through")
+			want = 0
+		}
+		require.NoError(t, hub.ClearEndedSenderBadge(senderID, presence.CategoryPrivateCall))
+		require.Zero(t, disconnects, "a later end must not reveal itself to this viewer")
+
+		require.NoError(t, hub.ClearHiddenSenderBadge(senderID, presence.CategoryPrivateCall))
+		assert.Equal(t, want, disconnects, "replaced=%t", replaced)
+	}
+}
+
+// The first snapshot can give a badge to an app that cannot take a live clear, so
+// hiding must disconnect it, and report it when that fails.
+func TestClearHiddenSenderBadgeDisconnectsLegacySnapshotHolder(t *testing.T) {
+	hub := newTestHubWithRichPresenceClient(t)
+	legacy := connectClient(hub, uuid.New())
+	senderID := uuid.New()
+	hub.activitySnapshot = func(context.Context, uuid.UUID) (presence.ActivitySnapshot, error) {
+		return presence.ActivitySnapshot{senderID: {presence.CategoryPrivateCall: {
+			Payload: json.RawMessage(`{"kind":"test"}`), UpdatedAt: 1,
+		}}}, nil
+	}
+	legacy.beginBootstrap()
+	hub.runClientBootstrap(context.Background(), legacy, presenceSnapshotSeed{
+		viewerID: legacy.UserID, connectedIDs: []uuid.UUID{legacy.UserID},
+	})
+	disconnectFailed := errors.New("disconnect failed")
+	var disconnected []uuid.UUID
+	hub.customTextClientDisconnect = func(client *Client) error {
+		disconnected = append(disconnected, client.ID)
+		return disconnectFailed
+	}
+
+	err := hub.ClearHiddenSenderBadge(senderID, presence.CategoryPrivateCall)
+
+	require.ErrorIs(t, err, disconnectFailed)
+	assert.Equal(t, []uuid.UUID{legacy.ID}, disconnected)
+}
+
+// A hidden sender's badge must not outlive the hide, so a holder that cannot take
+// the clear is disconnected. Nobody else is.
+func TestClearHiddenSenderBadgeDisconnectsOnlyUnreachableHolders(t *testing.T) {
+	hub := newTestHubWithRichPresenceClient(t)
+	senderID := uuid.New()
+	key := richPresenceDeliveryKey{senderID: senderID, category: presence.CategoryPrivateCall}
+	connect := func(capable bool) *Client {
+		client := connectClient(hub, uuid.New())
+		client.activityRichPresenceCapable = capable
+		return client
+	}
+	saturated := soleRichPresenceClient(t, hub)
+	reachable := connect(true)
+	primeActiveCategoryState(t, hub, senderID, presence.CategoryPrivateCall, saturated, reachable)
+	saturateOutboundQueue(t, saturated)
+
+	legacy := connect(false)
+	legacy.richPresenceDelivered = map[richPresenceDeliveryKey]struct{}{key: {}}
+	loadingSnapshot := connect(true)
+	loadingSnapshot.beginBootstrap()
+	loadingSnapshot.setRichPresenceSnapshot(map[richPresenceDeliveryKey]struct{}{key: {}})
+	loadingUpdate := connect(true)
+	loadingUpdate.beginBootstrap()
+	loadingUpdate.enqueueRichPresence([]byte("{}"), richPresenceDeliveryTransition{key: key, present: true})
+
+	saturateOutboundQueue(t, connect(true))
+	connect(false)
+	closing := connect(true)
+	closing.richPresenceDelivered = map[richPresenceDeliveryKey]struct{}{key: {}}
+	closing.sendClosed = true
+	connect(true).beginBootstrap()
+	alreadyCleared := connect(true)
+	alreadyCleared.beginBootstrap()
+	alreadyCleared.setRichPresenceSnapshot(map[richPresenceDeliveryKey]struct{}{key: {}})
+	alreadyCleared.enqueueRichPresence([]byte("{}"), richPresenceDeliveryTransition{key: key})
+
+	var disconnected []*Client
+	hub.customTextClientDisconnect = func(client *Client) error {
+		disconnected = append(disconnected, client)
+		return nil
+	}
+
+	require.NoError(t, hub.ClearHiddenSenderBadge(senderID, presence.CategoryPrivateCall))
+
+	assert.ElementsMatch(t, []*Client{saturated, legacy, loadingSnapshot, loadingUpdate}, disconnected)
+	assert.Len(t, reachable.Send, 1, "a holder with room gets the clear and stays connected")
 }
 
 func TestClearSenderActiveCategoryIsNilSafe(t *testing.T) {

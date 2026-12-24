@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -170,6 +171,26 @@ func TestUploadServerIconSuccess(t *testing.T) {
 	resp := parseBody(t, w)
 	assert.True(t, ts.store.hasObject(fmt.Sprintf("server-icons/%s", serverID)))
 	assert.NotEmpty(t, resp[keyFileID])
+}
+
+// The object is named after the server or conversation, so every spelling of
+// the id must store, serve and later delete the same key.
+func TestUploadTier1ImageStoresOneKeyForAnyIDSpelling(t *testing.T) {
+	ts := setupMediaTest(t)
+	owner := ts.createTestUser(t, "iconspelling")
+	member := ts.createTestUser(t, "iconspellmember")
+	serverID := ts.createTestServer(t, owner, "Icon Spelling Server")
+	conversationID := ts.createTestGroupDM(t, owner, member)
+
+	body, ct := multipartBody(t, "file", fileIconPng, makePNG(t, 100, 100), map[string]string{keyServerID: strings.ToUpper(serverID)})
+	w := ts.doMultipart(ts.handler.UploadServerIcon, "POST", pathUploadServerIcon, owner, body, ct)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	assert.True(t, ts.store.hasObject("server-icons/"+serverID))
+
+	body, ct = multipartBody(t, "file", fileIconPng, makePNG(t, 100, 100), map[string]string{keyConversationID: strings.ToUpper(conversationID)})
+	w = ts.doMultipart(ts.handler.UploadDMIcon, "POST", pathUploadDMIcon, owner, body, ct)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	assert.True(t, ts.store.hasObject("dm-icons/"+conversationID))
 }
 
 // =====================================================================

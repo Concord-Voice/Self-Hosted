@@ -108,7 +108,8 @@ for dir in "$@"; do
   esac
 
   echo -e "${YELLOW}📦 $lockfile changed — running \`npm ci\` in $dir...${NC}"
-  if ! (cd "$dir" && npm ci --no-audit --no-fund); then
+  # mediasoup compiles its worker here too, as in services/media-plane/Dockerfile.
+  if ! (cd "$dir" && MEDIASOUP_SKIP_WORKER_PREBUILT_DOWNLOAD=true npm ci --no-audit --no-fund); then
     echo -e "${RED}✗ npm ci failed in $dir.${NC}" >&2
     exit 1
   fi

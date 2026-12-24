@@ -16,14 +16,14 @@ RUN --network=none --mount=type=bind,source=source/buildkit,target=/src \
     && go build -p 2 -mod=vendor -trimpath -buildvcs=true -tags grpcnotrace \
     -ldflags "$ldflags" -o /out/buildctl ./cmd/buildctl
 
-FROM docker.io/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS helpers-compile
+FROM docker.io/library/golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS helpers-compile
 ARG BUILDPLATFORM
 ARG TARGETPLATFORM
 ARG TARGETARCH
 ENV GOTOOLCHAIN=local GOPROXY=off
 RUN --network=none --mount=type=bind,source=apk,target=/lock \
     test "$BUILDPLATFORM" = "$TARGETPLATFORM" \
-    && test "$(go env GOVERSION)" = go1.27.4 \
+    && test "$(go env GOVERSION)" = go1.27.5 \
     && sh /lock/install-apks.sh build "$TARGETARCH" \
     && test "$(pkg-config --modversion libseccomp)" = 2.6.2
 
@@ -41,14 +41,14 @@ RUN --network=none --mount=type=bind,source=source/cni,target=/src \
             -o "/out/buildkit-cni-${plugin##*/}" "./plugins/$plugin"; \
     done
 
-FROM docker.io/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS rootlesskit-compile
+FROM docker.io/library/golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS rootlesskit-compile
 ARG BUILDPLATFORM
 ARG TARGETPLATFORM
 ARG TARGETARCH
 ENV GOTOOLCHAIN=local GOPROXY=off
 RUN --network=none --mount=type=bind,source=apk,target=/lock \
     test "$BUILDPLATFORM" = "$TARGETPLATFORM" \
-    && test "$(go env GOVERSION)" = go1.27.4 \
+    && test "$(go env GOVERSION)" = go1.27.5 \
     && sh /lock/install-apks.sh build "$TARGETARCH" \
     && test "$(pkg-config --modversion libseccomp)" = 2.6.2
 WORKDIR /src

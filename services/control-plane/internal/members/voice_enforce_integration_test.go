@@ -34,7 +34,6 @@ func membersNATSTestURL() string {
 func subscribeVoiceDisconnect(t *testing.T) chan map[string]interface{} {
 	t.Helper()
 	obsClient := natstest.Connect(t, membersNATSTestURL())
-	t.Cleanup(func() { _ = obsClient.Close() })
 
 	msgs := make(chan map[string]interface{}, 8)
 	sub, err := obsClient.Subscribe("voice.enforce.disconnect", func(data []byte) {

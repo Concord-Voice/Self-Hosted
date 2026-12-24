@@ -54,7 +54,7 @@ func TestBuildOAuthHandler_GoogleSSODisabled(t *testing.T) {
 	// dereference them at construction time, only stores them on HandlerDeps.
 	// Behavioral assertions about the registry's empty state happen via the
 	// public Registry surface in handler.go's Initiate handler tests.
-	h := buildOAuthHandler(nil, nil, cfg, nil, log)
+	h := buildOAuthHandler(nil, nil, cfg, nil, false, log)
 	require.NotNil(t, h, "buildOAuthHandler must return a non-nil handler when SSO is disabled")
 }
 
@@ -80,7 +80,7 @@ func TestBuildOAuthHandler_GoogleSSOEnabled(t *testing.T) {
 	}
 
 	require.NotPanics(t, func() {
-		h := buildOAuthHandler(nil, nil, cfg, nil, log)
+		h := buildOAuthHandler(nil, nil, cfg, nil, false, log)
 		assert.NotNil(t, h, "enabled SSO must yield a non-nil handler")
 	})
 }
@@ -104,7 +104,7 @@ func TestBuildOAuthHandler_Disabled_DoesNotPanic(t *testing.T) {
 	}
 
 	require.NotPanics(t, func() {
-		_ = buildOAuthHandler(nil, nil, cfg, nil, logger.New("test"))
+		_ = buildOAuthHandler(nil, nil, cfg, nil, false, logger.New("test"))
 	})
 }
 
@@ -122,7 +122,7 @@ func TestBuildOAuthHandler_AppleSSODisabled(t *testing.T) {
 		AppleSSO:    config.AppleSSOConfig{Enabled: false},
 	}
 
-	h := buildOAuthHandler(nil, nil, cfg, nil, log)
+	h := buildOAuthHandler(nil, nil, cfg, nil, false, log)
 	require.NotNil(t, h, "buildOAuthHandler must return a non-nil handler when Apple SSO is disabled")
 }
 
@@ -149,7 +149,7 @@ func TestBuildOAuthHandler_AppleSSOEnabled(t *testing.T) {
 	}
 
 	require.NotPanics(t, func() {
-		h := buildOAuthHandler(nil, nil, cfg, nil, log)
+		h := buildOAuthHandler(nil, nil, cfg, nil, false, log)
 		assert.NotNil(t, h, "Apple SSO enabled with valid creds must yield a non-nil handler")
 	})
 }
@@ -179,7 +179,7 @@ func TestBuildOAuthHandler_BothProvidersEnabled(t *testing.T) {
 	}
 
 	require.NotPanics(t, func() {
-		h := buildOAuthHandler(nil, nil, cfg, nil, log)
+		h := buildOAuthHandler(nil, nil, cfg, nil, false, log)
 		assert.NotNil(t, h, "both providers enabled must yield a non-nil handler")
 	})
 }
@@ -203,7 +203,7 @@ func TestBuildOAuthHandler_CloudflareKVBridgeEnabled(t *testing.T) {
 		},
 	}
 
-	h := buildOAuthHandler(nil, nil, cfg, nil, log)
+	h := buildOAuthHandler(nil, nil, cfg, nil, false, log)
 	require.NotNil(t, h, "buildOAuthHandler must construct with the KV bridge enabled")
 }
 
@@ -219,7 +219,7 @@ func TestBuildOAuthHandler_CloudflareKVBridgeDisabled(t *testing.T) {
 		CloudflareKVBridge: config.CloudflareKVBridgeConfig{Enabled: false},
 	}
 
-	h := buildOAuthHandler(nil, nil, cfg, nil, log)
+	h := buildOAuthHandler(nil, nil, cfg, nil, false, log)
 	require.NotNil(t, h)
 }
 
@@ -253,7 +253,7 @@ func TestBuildOAuthHandler_DeploymentProviderAvailability(t *testing.T) {
 					AppleSSO: config.AppleSSOConfig{Enabled: flag.apple, ClientID: "chat.test.signin",
 						TeamID: "TEAM123ABC", KeyID: "KEYID12345", PrivateKey: key},
 				}
-				h := buildOAuthHandler(nil, nil, cfg, nil, logger.NewWithWriter(io.Discard))
+				h := buildOAuthHandler(nil, nil, cfg, nil, false, logger.NewWithWriter(io.Discard))
 				router := gin.New()
 				router.GET("/sso/:provider", h.Initiate)
 				for _, provider := range []struct {

@@ -34,6 +34,32 @@ type clearThenDisconnectDeliverer interface {
 	DeliverRichPresenceClearsThenDisconnect(context.Context, []DeliveryPlan, map[uuid.UUID]bool) error
 }
 
+// badgeHolderClearer is the hub's record of which connections were given a
+// badge. It reaches viewers the database no longer names, and badges whose
+// stored row is already gone.
+type badgeHolderClearer interface {
+	ClearHiddenSenderBadge(uuid.UUID, Category) error
+	ClearEndedSenderBadge(uuid.UUID, Category) error
+}
+
+// clearBadgeHolders clears a suppressed sender's badge from every local connection
+// that still holds it. Call it under the sender gate, after the named clears.
+func (s *ActivityService) clearBadgeHolders(senderID uuid.UUID, category Category) error {
+	if holders, ok := s.delivery.(badgeHolderClearer); ok {
+		return holders.ClearHiddenSenderBadge(senderID, category)
+	}
+	return nil
+}
+
+// clearEndedBadgeHolders is clearBadgeHolders for a visible sender whose activity
+// ended or moved.
+func (s *ActivityService) clearEndedBadgeHolders(senderID uuid.UUID, category Category) error {
+	if holders, ok := s.delivery.(badgeHolderClearer); ok {
+		return holders.ClearEndedSenderBadge(senderID, category)
+	}
+	return nil
+}
+
 type activityBuilder interface {
 	Build(context.Context, uuid.UUID, Scope) (BuiltActivity, error)
 }
@@ -161,7 +187,8 @@ func NewActivityService(
 	}
 	// Hidden-sender cleanup can encounter an absent sibling category while the
 	// other category has a stored, published generation. Absence is authoritative
-	// for that sibling only; unreadable or stale stored evidence still fails closed.
+	// for that sibling only. A badge overtaken in its own channel or call is still
+	// named; unreadable or otherwise stale stored evidence fails closed.
 	service.hiddenSettingsRecipients = func(
 		ctx context.Context,
 		userID uuid.UUID,
@@ -174,7 +201,7 @@ func NewActivityService(
 	service.absentRecipients = func(
 		ctx context.Context, userID uuid.UUID, input PolicyInput,
 	) (map[uuid.UUID]bool, error) {
-		return absentServerVoiceRecipients(ctx, dependencies, delivery, userID, input)
+		return absentActivityRecipients(ctx, dependencies, delivery, userID, input)
 	}
 	service.absentClears = store
 	return service
@@ -464,9 +491,19 @@ func (s *ActivityService) suppressRefreshedActivity(
 		)
 	}
 	if decision.SuppressedBySenderPresence {
-		return s.suppressHiddenSenderGeneration(
+		err := s.suppressHiddenSenderGeneration(
 			ctx, request.senderID, request.category, built,
 		)
+		if request.category != CategoryPrivateCall || len(request.recheckViewers) == 0 {
+			return err
+		}
+		// A participant removed from the call can no longer be named from the
+		// database, so the suppression above may have missed them. They were in
+		// the call with this sender, so naming the sender tells them nothing new.
+		return errors.Join(err, s.deliverHiddenSenderClears(
+			ctx, request.senderID,
+			activitySettingsRecipients{CategoryPrivateCall: includedActivityRecipients(request.recheckViewers)},
+		))
 	}
 	// A removed participant signals a leave: its mutation may already have
 	// deleted the survivor's published generation and lost the old audience.
@@ -722,7 +759,7 @@ func (s *ActivityService) deleteAndDeliverActivityClear(
 	ctx context.Context,
 	request clearActivityRequest,
 	prepared preparedOldActivity,
-) error {
+) (err error) {
 	audience := unionActivityRecipients(
 		includedActivityRecipients(prepared.decision.Audience), request.additionalClearRecipients,
 	)
@@ -739,12 +776,26 @@ func (s *ActivityService) deleteAndDeliverActivityClear(
 		)
 	}
 	if !deleted {
-		return s.disconnectAfterGenerationMiss(
-			ctx, request.senderID, request.category,
-			prepared.built.SourceVersion,
-			audience,
-		)
+		inspectCtx, cancelInspect := boundedActivityCleanupContext(ctx)
+		_, found, inspectErr := s.store.Get(inspectCtx, request.senderID, request.category)
+		cancelInspect()
+		if inspectErr != nil {
+			return errors.Join(
+				fmt.Errorf("inspect current rich-presence activity: %w", inspectErr), s.disconnectAll(ctx),
+			)
+		}
+		if found {
+			return s.disconnectAfterGenerationMiss(
+				ctx, request.senderID, request.category,
+				prepared.built.SourceVersion,
+				audience,
+			)
+		}
+		// Nothing is stored, for example because the sender was briefly
+		// invisible. The audience above still names who could show the badge.
 	}
+	// Someone who lost access while the badge was up is not in the audience.
+	defer func() { err = errors.Join(err, s.clearEndedBadgeHolders(request.senderID, request.category)) }()
 	if len(audience) == 0 {
 		return nil
 	}
@@ -767,6 +818,80 @@ func (s *ActivityService) deleteAndDeliverActivityClear(
 		)
 	}
 	return nil
+}
+
+// ClearPrivateCallBadge clears a sender's badge from every local connection that
+// holds it. Call it before publishing the call the sender moved to: the people
+// left behind in the old call are not in the new call's audience. The caller owns
+// the sender gate; without it, use ClearPrivateCallBadgeGated.
+func (s *ActivityService) ClearPrivateCallBadge(senderID uuid.UUID) error {
+	return s.clearEndedBadgeHolders(senderID, CategoryPrivateCall)
+}
+
+// ClearPrivateCallBadgeGated is ClearPrivateCallBadge under the sender gate, so a
+// viewer whose snapshot of the old call is being published is cleared after it.
+func (s *ActivityService) ClearPrivateCallBadgeGated(ctx context.Context, senderID uuid.UUID) error {
+	if s == nil || s.coordinator == nil {
+		return errors.New("rich-presence activity service unavailable")
+	}
+	return s.coordinator.WithSender(ctx, senderID, func() error {
+		return s.ClearPrivateCallBadge(senderID)
+	})
+}
+
+// ClearEndedPrivateCall clears the badges of a finished call's participants from
+// this replica's clients. The participant rows are already gone, perhaps because
+// another replica removed them, so the event's participant list names them. A
+// participant whose stored badge belongs to another call keeps it.
+func (s *ActivityService) ClearEndedPrivateCall(
+	ctx context.Context,
+	conversationID, callID uuid.UUID,
+	participantIDs []uuid.UUID,
+) error {
+	if s == nil || s.coordinator == nil || s.store == nil || s.delivery == nil {
+		return errors.New("rich-presence activity service unavailable")
+	}
+	participants := make(map[uuid.UUID]bool, len(participantIDs))
+	for _, participantID := range participantIDs {
+		participants[participantID] = true
+	}
+	var errs []error
+	for senderID := range participants {
+		errs = append(errs, s.coordinator.WithSender(ctx, senderID, func() error {
+			return s.clearEndedPrivateCallSender(ctx, senderID, conversationID, callID, participants)
+		}))
+	}
+	return errors.Join(errs...)
+}
+
+// clearEndedPrivateCallSender runs under the sender's gate.
+func (s *ActivityService) clearEndedPrivateCallSender(
+	ctx context.Context,
+	senderID, conversationID, callID uuid.UUID,
+	participants map[uuid.UUID]bool,
+) error {
+	state, found, err := s.store.Get(ctx, senderID, CategoryPrivateCall)
+	if err != nil {
+		return err
+	}
+	if found && state.SourceToken != callID {
+		return nil
+	}
+	if found {
+		deleted, err := s.store.CompareAndDelete(
+			ctx, senderID, CategoryPrivateCall, callID, state.SourceVersion,
+		)
+		if err != nil || !deleted {
+			return errors.Join(err, errors.New("ended private call activity not deleted"))
+		}
+	}
+	return s.clearAbsentGeneration(ctx, senderID, CategoryPrivateCall, BuiltActivity{
+		Input: PolicyInput{
+			SenderID: senderID, Category: CategoryPrivateCall,
+			PrivateCall: &PrivateCallPolicyInput{Context: PrivateCallContext{ConversationID: conversationID}},
+		},
+		SourceToken: callID,
+	}, participants)
 }
 
 func validateActivityServiceCall(
@@ -829,6 +954,10 @@ func (s *ActivityService) suppressGeneration(
 		}
 		return errors.Join(inspectErr, disconnectErr)
 	}
+	if deleted && category == CategoryPrivateCall {
+		// The call goes on without anyone who may see the sender.
+		return s.clearAbsentGeneration(ctx, senderID, category, built, recheckViewers)
+	}
 	disconnectErr = s.disconnectAll(ctx)
 	return errors.Join(
 		wrapActivityError("delete suppressed rich-presence activity", deleteErr),
@@ -843,11 +972,14 @@ func (s *ActivityService) suppressGeneration(
 // its row expired or was evicted, and the desktop never expires a badge itself,
 // so the two cannot be told apart and a clear is still owed.
 //
-// Clear the possible audience once per voice channel instead of disconnecting
-// the whole replica on every heartbeat. A clear for a client that never held the
+// Clear the possible audience once per voice channel or call instead of
+// disconnecting the whole replica on every heartbeat. A clear for a client that never held the
 // badge is a client-side no-op. Publication forgets the marker, so a generation
 // published and then lost is cleared again. An unnameable audience still fails
 // closed.
+//
+// The sender here is always visible: a hidden one is suppressed elsewhere, so a
+// stale badge is left alone.
 func (s *ActivityService) clearAbsentGeneration(
 	ctx context.Context,
 	senderID uuid.UUID,
@@ -885,8 +1017,9 @@ func (s *ActivityService) clearAbsentGeneration(
 		)
 	}
 	recipients = unionActivityRecipients(recipients, owed)
-	if err := s.deliverHiddenSenderClears(
-		ctx, senderID, activitySettingsRecipients{category: recipients},
+	if err := errors.Join(
+		s.deliverHiddenSenderClears(ctx, senderID, activitySettingsRecipients{category: recipients}),
+		s.clearEndedBadgeHolders(senderID, category),
 	); err != nil {
 		return errors.Join(markerErr, err)
 	}
@@ -932,7 +1065,8 @@ func (s *ActivityService) warnAbsentMarker(operation string) {
 // full-replica disconnect every heartbeat, indefinitely (#2444). And it cannot
 // leave a stale badge, because the edge arm already cleared any audience that
 // existed at the transition, or failed loudly and disconnected. This function's
-// job is preventing RE-publication, not cleanup.
+// job is preventing RE-publication, not cleanup. The exception is an older badge
+// that this event overtook before the edge arm ran: it is deleted and cleared here.
 //
 // Every other outcome keeps the conservative posture unchanged.
 func (s *ActivityService) suppressHiddenSenderGeneration(
@@ -973,7 +1107,8 @@ func (s *ActivityService) suppressHiddenSenderGenerationWithRecipients(
 	recipients activitySettingsRecipients,
 	resolveErr error,
 	writerOrdered bool,
-) error {
+) (err error) {
+	defer func() { err = errors.Join(err, s.clearBadgeHolders(senderID, category)) }()
 	// Resolve the audience BEFORE deleting, mirroring the edge arm's ordering.
 	//
 	// The resolver reconstructs each category's scope from the STORED generation
@@ -1001,36 +1136,71 @@ func (s *ActivityService) suppressHiddenSenderGenerationWithRecipients(
 		)
 	}
 
-	if deleted {
-		// We removed a live generation, so a prior audience may hold a badge.
-		// Clear it precisely rather than disconnecting (#2444 spec 3.2.1). An
-		// unusable audience is the one case that must still fail closed.
-		if s.settingsRecipients == nil {
-			return s.disconnectAll(ctx)
+	if !deleted {
+		// Not stored under this generation. Distinguish "already gone" (benign)
+		// from an older badge this event overtook, and from a newer generation
+		// that we must not silently ignore.
+		successor, inspectErr := s.hasGenerationSuccessor(ctx, senderID, category, built.SourceVersion)
+		if errors.Is(inspectErr, errActivityNotSuccessor) {
+			// A sender who rejoins while hidden reaches here before the queued
+			// edge suppression has run. The audience was resolved from this
+			// stored badge, so it can be cleared exactly.
+			inspectErr = s.deleteSupersededGeneration(ctx, senderID, category, built.SourceVersion)
+		} else if inspectErr == nil && !successor {
+			return nil // benign terminal — the steady state for an invisible sender
 		}
-		if resolveErr != nil {
-			return errors.Join(
-				wrapActivityError("resolve hidden-sender activity recipients", resolveErr),
-				s.disconnectAllWithinBudget(ctx),
-			)
+		if inspectErr != nil || successor {
+			return errors.Join(inspectErr, s.disconnectAll(ctx))
 		}
-		recipients = recipients.only(category)
-		if writerOrdered {
-			return s.deliverHiddenSenderTerminalClears(ctx, senderID, recipients)
-		}
-		return s.deliverHiddenSenderClears(ctx, senderID, recipients)
 	}
 
-	// Nothing stored. Distinguish "already gone" (benign) from "a newer
-	// generation exists that we must not silently ignore".
-	successor, inspectErr := s.hasGenerationSuccessor(ctx, senderID, category, built.SourceVersion)
-	if inspectErr != nil {
-		return errors.Join(inspectErr, s.disconnectAll(ctx))
-	}
-	if successor {
+	// We removed a live generation, so a prior audience may hold a badge.
+	// Clear it precisely rather than disconnecting (#2444 spec 3.2.1). An
+	// unusable audience is the one case that must still fail closed.
+	if s.settingsRecipients == nil {
 		return s.disconnectAll(ctx)
 	}
-	return nil // benign terminal — the steady state for an invisible sender
+	if resolveErr != nil {
+		return errors.Join(
+			wrapActivityError("resolve hidden-sender activity recipients", resolveErr),
+			s.disconnectAllWithinBudget(ctx),
+		)
+	}
+	if _, named := recipients[category]; !named {
+		// Stored after the audience was read, so nobody has been named yet.
+		return s.disconnectAll(ctx)
+	}
+	recipients = recipients.only(category)
+	if writerOrdered {
+		return s.deliverHiddenSenderTerminalClears(ctx, senderID, recipients)
+	}
+	return s.deliverHiddenSenderClears(ctx, senderID, recipients)
+}
+
+// deleteSupersededGeneration removes the badge a hidden sender published before
+// the current event. Any change under it is an error, so the caller fails closed.
+func (s *ActivityService) deleteSupersededGeneration(
+	ctx context.Context,
+	senderID uuid.UUID,
+	category Category,
+	currentVersion int64,
+) error {
+	deleteCtx, cancelDelete := boundedActivityCleanupContext(ctx)
+	defer cancelDelete()
+	state, found, err := s.store.Get(deleteCtx, senderID, category)
+	if err != nil {
+		return fmt.Errorf("inspect superseded rich-presence activity: %w", err)
+	}
+	if !found || state.SourceVersion > currentVersion {
+		return errors.New("superseded rich-presence activity changed")
+	}
+	deleted, err := s.store.CompareAndDelete(
+		deleteCtx, senderID, category, state.SourceToken, state.SourceVersion,
+	)
+	if err == nil && !deleted {
+		err = errors.New("superseded rich-presence activity changed")
+	}
+	return wrapActivityError("delete superseded rich-presence activity", err)
 }
 
 func (s *ActivityService) deliverHiddenSenderTerminalClears(
@@ -1064,7 +1234,10 @@ func (s *ActivityService) suppressMovedGeneration(
 	prior BuiltActivity,
 	priorAudience map[uuid.UUID]bool,
 	hiddenSender bool,
-) error {
+) (err error) {
+	if hiddenSender {
+		defer func() { err = errors.Join(err, s.clearBadgeHolders(senderID, category)) }()
+	}
 	priorSourceToken, priorSourceVersion := prior.SourceToken, prior.SourceVersion
 	deleteCtx, cancelDelete := boundedActivityCleanupContext(ctx)
 	deleted, deleteErr := s.store.CompareAndDelete(
@@ -1197,6 +1370,10 @@ func (s *ActivityService) disconnectAfterGenerationMiss(
 	return s.disconnectKnown(ctx, knownRecipients)
 }
 
+// errActivityNotSuccessor reports a stored generation no newer than the one the
+// caller tried to delete.
+var errActivityNotSuccessor = errors.New("inspect current rich-presence activity: state is not a successor")
+
 func (s *ActivityService) hasGenerationSuccessor(
 	ctx context.Context,
 	senderID uuid.UUID,
@@ -1213,7 +1390,7 @@ func (s *ActivityService) hasGenerationSuccessor(
 		return false, nil
 	}
 	if state.SourceVersion <= sourceVersion {
-		return false, errors.New("inspect current rich-presence activity: state is not a successor")
+		return false, errActivityNotSuccessor
 	}
 	active, err := s.store.IsActiveGeneration(
 		inspectCtx, senderID, category, state.SourceToken, state.SourceVersion,

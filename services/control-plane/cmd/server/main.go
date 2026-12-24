@@ -23,6 +23,8 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/api"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/attestation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authorityclient/startup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
@@ -46,6 +48,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage/probe"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/subscriptions"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/updates"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -143,6 +146,14 @@ func runControlPlane() (runErr error) {
 	migrationsVerify, err := parseMigrationsMode(os.Getenv("MIGRATIONS_MODE"))
 	if err != nil {
 		return fmt.Errorf("configure migrations: %w", err)
+	}
+	// Loaded before the database opens too: an operator who set
+	// ACCOUNT_AUTHORITY_URLS gets a refusal naming the variable, never a
+	// server running without the client. Unset, this is nil and nothing
+	// below starts.
+	authorityConfig, err := authorityclient.LoadConfig(os.LookupEnv)
+	if err != nil {
+		return fmt.Errorf("configure account authority client: %w", err)
 	}
 
 	// Initialize logger
@@ -277,6 +288,14 @@ func runControlPlane() (runErr error) {
 	// aborts boot: a non-legacy backend that will not construct registers as
 	// unavailable and fails closed only for the rows that name it.
 	storageRegistry := storage.NewRegistry(cfg, storageClient, log)
+	var pilotStorageClient *storage.Client
+	if pilotBackend, ok := cfg.PilotReleasesBackend(); ok {
+		var pilotErr error
+		pilotStorageClient, pilotErr = storage.NewVendorClient(pilotBackend, log)
+		if pilotErr != nil {
+			log.Warn("Pilot releases R2 client disabled due to configuration error", "error", pilotErr)
+		}
+	}
 	purgeReaper := purge.NewReaper(
 		db, log,
 		media.NewDeleterResolver(media.NewRegistryStoreResolver(storageRegistry), mediaStore),
@@ -317,6 +336,10 @@ func runControlPlane() (runErr error) {
 	retentionWorker := presencehistory.NewRetentionWorker(db, log)
 	var deferredAdminMetricsReader *deferredAdminOpsMetricsReader
 	var adminMetricsRouterReader opsmetrics.Reader
+	// The enrollment and cancel relay routes are built before the authority
+	// client starts; startup.Start binds them below, before the listener starts.
+	authorityEnroller := &deferredAuthorityEnroller{}
+	authorityRelay := &deferredAuthorityRelay{}
 	if cfg.AdminConsoleEnabled && cfg.OpsMetrics.Enabled {
 		deferredAdminMetricsReader = &deferredAdminOpsMetricsReader{}
 		adminMetricsRouterReader = deferredAdminMetricsReader
@@ -362,6 +385,7 @@ func runControlPlane() (runErr error) {
 				log,
 				api.RouterDependencies{
 					Store:                mediaStore,
+					PilotStore:           pilotObjectStore(pilotStorageClient),
 					RoomPlacementEnabled: cfg.RoomPlacementEnabled,
 					OpsMetricsReader:     adminMetricsRouterReader,
 					PresenceHistory:      presenceHistoryService,
@@ -375,6 +399,9 @@ func runControlPlane() (runErr error) {
 					RedisTLSConfig:       redisTLSConfig,
 					WSEventAdmitter:      wsEventAdmitter,
 					EntitlementWatermark: entitlementWatermark,
+					AuthorityConfigured:  authorityConfig != nil,
+					AuthorityEnroller:    authorityEnroller,
+					AuthorityRelay:       authorityRelay,
 					OnVoiceSubscriber: func(sub *voice.NATSSubscriber) {
 						voiceSub = sub
 					},
@@ -409,8 +436,19 @@ func runControlPlane() (runErr error) {
 	natsClient := runtime.natsClient
 	waitVoiceCommandTransport := startVoiceCommandTransportWorker(cleanupCtx, db, cfg.NATSUrl, log)
 	waitVoiceCommandOutbox := startVoiceCommandOutboxWorker(cleanupCtx, db, cfg.NATSUrl, log)
+	// The factory binds the key enroller and the cancel relay for their routes.
+	// With the client unset Start never calls it, and the routes keep answering
+	// 404.
+	waitAuthorityClient, err := startup.Start(cleanupCtx, authorityConfig, db, securityEvents, log.Logger, bindAuthorityRoutes(authorityEnroller, authorityRelay, db, redisClient))
+	if err != nil {
+		cleanupCancel()
+		waitVoiceCommandOutbox()
+		waitVoiceCommandTransport()
+		return fmt.Errorf("start account authority client: %w", err)
+	}
 	defer func() {
 		cleanupCancel()
+		waitAuthorityClient()
 		waitVoiceCommandOutbox()
 		waitVoiceCommandTransport()
 	}()
@@ -426,6 +464,7 @@ func runControlPlane() (runErr error) {
 		waitActivityHistoryWorkers()
 		waitTier1ErasureReclaimer()
 		waitFeedbackScreenshots()
+		waitAuthorityClient()
 		waitVoiceCommandOutbox()
 		waitVoiceCommandTransport()
 		if voicePermissionEnforcer != nil {
@@ -508,7 +547,7 @@ func runControlPlane() (runErr error) {
 	waitTier1ErasureReclaimer = tier1ErasureReclaimer.Start(cleanupCtx)
 	// The worker checks the shared-disk watermark before legacy-store PUTs.
 	// Pending uploads are staged in PostgreSQL and can expire without object I/O.
-	screenshotWatermark := media.NewDiskWatermark(config.IsSelfHostedInstance(cfg.InstanceType), log)
+	screenshots, screenshotWatermark := newScreenshotWorker(db, cfg, log)
 	screenshotWatermark.SetSecurityEvents(securityEvents)
 	resolveScreenshotStore := func(backend *string) (feedbackscreenshots.ObjectPutter, error) {
 		store, err := storageRegistry.ResolveRow(backend)
@@ -520,7 +559,7 @@ func runControlPlane() (runErr error) {
 		}
 		return store, nil
 	}
-	waitFeedbackScreenshots = feedbackscreenshots.New(db).Start(cleanupCtx, resolveScreenshotStore, screenshotWatermark, log)
+	waitFeedbackScreenshots = screenshots.Start(cleanupCtx, resolveScreenshotStore, screenshotWatermark, log)
 
 	// Tier-2 orphan reclamation (#2759 follow-on). A SIBLING of the sweeper
 	// above, not a duplicate: that one aborts INCOMPLETE multipart uploads,
@@ -1122,6 +1161,13 @@ func closeRedisClient(redisClient *redis.Client, log *logger.Logger) {
 // asserts `got == nil` fails the moment someone "simplifies" this back to a
 // direct assignment.
 func mediaObjectStore(client *storage.Client) media.ObjectStore {
+	if client == nil {
+		return nil
+	}
+	return client
+}
+
+func pilotObjectStore(client *storage.Client) updates.PilotObjectStore {
 	if client == nil {
 		return nil
 	}

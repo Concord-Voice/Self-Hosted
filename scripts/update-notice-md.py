@@ -143,8 +143,8 @@ GO_HEADING = "Go Control-Plane Runtime Dependencies"
 GO_DIR = "services/control-plane"
 
 # EVERY binary the control-plane image ships, not just the server. The Dockerfile
-# builds three (services/control-plane/Dockerfile:39-41) and copies all three into
-# the runtime image (:57-59), so a module reachable from any of them is
+# builds three (services/control-plane/Dockerfile) and copies all three into
+# the runtime image, so a module reachable from any of them is
 # distributed and owes an attribution row. Enumerating only ./cmd/server would
 # both miss such a module and — worse — actively delete a hand-added row for one,
 # because the guard would see it in the table and not in the dependency graph.

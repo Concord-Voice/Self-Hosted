@@ -58,7 +58,15 @@ const (
 const (
 	OpClaim  = "claim"
 	OpRecord = "record"
+	OpSend   = "send"
 )
+
+// RetryError is what onError receives with OpSend: a send whose answer left
+// the row pending. Class is one of the worker's fixed error classes, the value
+// stored in last_error_class, and never text from the answer or the error.
+type RetryError struct{ Class string }
+
+func (e *RetryError) Error() string { return "outbox: send left the row pending: " + e.Class }
 
 // Poster sends stored bytes to the authority. *send.Client is the one
 // implementation; tests use a fake.
@@ -76,22 +84,33 @@ type Worker struct {
 	poster          Poster
 	onSecurityEvent func(Key, State)
 	onError         func(op string, err error)
+	receipts        Receipts
 
 	now     func() time.Time
 	randN   func(n int64) int64 // uniform in [0, n)
 	timeout time.Duration
 }
 
-// NewWorker builds a Worker. onSecurityEvent is called once for each row this
-// Worker resolves as rejected or conflict, after the record; onError is
-// called with OpClaim or OpRecord for each database failure. Neither may be
-// nil, so neither kind of event can be dropped.
-func NewWorker(db *sql.DB, p Poster, onSecurityEvent func(Key, State), onError func(op string, err error)) (*Worker, error) {
+// NewWorker builds a Worker. onSecurityEvent is called at least once for each
+// row this Worker resolves as rejected or conflict, after the record: when
+// the record's commit result is unknown the event is raised anyway, and a
+// commit that did not land sends and reports the row again. A process that
+// stops after the commit and before the hook runs raises no event; the row
+// keeps the refusal. onError is called with OpClaim or OpRecord for each
+// database failure, and with OpSend and a *RetryError for each send that
+// leaves the row pending. Neither may be nil, so neither kind of event can be
+// dropped. receipts runs an op's Receipt in the record transaction of each of
+// its rows; a non-empty ByOp needs OnSignal and no nil Receipt.
+func NewWorker(db *sql.DB, p Poster, onSecurityEvent func(Key, State), onError func(op string, err error),
+	receipts Receipts) (*Worker, error) {
 	if db == nil || p == nil || onSecurityEvent == nil || onError == nil {
 		return nil, errors.New("outbox: NewWorker needs a database, a poster and both hooks")
 	}
+	if err := receipts.check(); err != nil {
+		return nil, err
+	}
 	return &Worker{
-		db: db, poster: p, onSecurityEvent: onSecurityEvent, onError: onError,
+		db: db, poster: p, onSecurityEvent: onSecurityEvent, onError: onError, receipts: receipts,
 		now:     time.Now,
 		randN:   cryptoInt64N,
 		timeout: requestTimeout,
@@ -99,7 +118,7 @@ func NewWorker(db *sql.DB, p Poster, onSecurityEvent func(Key, State), onError f
 }
 
 // Run sends due rows one at a time until ctx is done. It waits idlePoll when
-// no row is due or the database fails. Nothing starts it yet.
+// no row is due or the database fails. Package startup runs it.
 func (w *Worker) Run(ctx context.Context) {
 	for ctx.Err() == nil {
 		worked, err := w.step(ctx)
@@ -166,14 +185,16 @@ type claim struct {
 // claimDue leases the earliest due pending row that no other sender holds,
 // or returns nil. It is one statement, so its transaction is as short as it
 // can be; SKIP LOCKED passes over a row another claim is taking, and
-// claimTimeout bounds the waits it does not cover. presencehook's pooled-lock
+// claimTimeout bounds the waits it does not cover. The count saturates at the
+// column's maximum: an overflow would fail the statement on the same row at
+// every poll and stop the worker for every row. presencehook's pooled-lock
 // guard pins this function's exact source: change it only with that guard.
 func (w *Worker) claimDue(ctx context.Context) (*claim, error) {
 	cctx, cancel := context.WithTimeout(ctx, claimTimeout)
 	defer cancel()
 	now := w.now()
 	return scanClaim(w.db.QueryRowContext(cctx, `UPDATE authority_outbox o
-		SET claimed_until = $2, attempts = o.attempts + 1
+		SET claimed_until = $2, attempts = LEAST(o.attempts, 2147483646) + 1
 		FROM (SELECT account_id, request_id FROM authority_outbox
 			WHERE state = 'pending' AND next_attempt_at <= $1
 			AND (claimed_until IS NULL OR claimed_until <= $1)
@@ -189,7 +210,7 @@ func (w *Worker) claimKey(ctx context.Context, key Key) (*claim, error) {
 	cctx, cancel := context.WithTimeout(ctx, claimTimeout)
 	defer cancel()
 	c, err := scanClaim(w.db.QueryRowContext(cctx, `UPDATE authority_outbox
-		SET claimed_until = $3, attempts = attempts + 1
+		SET claimed_until = $3, attempts = LEAST(attempts, 2147483646) + 1
 		WHERE account_id = $1 AND request_id = $2 AND state = 'pending'
 		RETURNING account_id, request_id, endpoint, lane, body, attempts`,
 		key.AccountID, key.RequestID, w.now().Add(leaseDuration)))
@@ -229,6 +250,12 @@ func (w *Worker) attemptAndSettle(ctx context.Context, c claim) error {
 	status, body, err := w.poster.Post(sctx, c.lane, c.endpoint, c.body)
 	cancel()
 	v := classify(c.key, c.endpoint, status, body, err)
+	// A retry is reported, so a client that can deliver nothing (a wrong URL,
+	// a pin that does not match) is visible. A send cut off by shutdown is not
+	// a failure, as on the claim and the record.
+	if v.state == StatePending && ctx.Err() == nil {
+		w.onError(OpSend, &RetryError{Class: v.class})
+	}
 	rctx, rcancel := context.WithTimeout(ctx, recordTimeout)
 	defer rcancel()
 	if err := w.settle(rctx, c, v); err != nil {
@@ -250,7 +277,8 @@ func (w *Worker) settle(ctx context.Context, c claim, v verdict) error {
 		applied, err := w.recordFinal(ctx, c.key, Outcome{State: v.state, Body: v.body})
 		// An update that applied raises the event even when the commit
 		// reported an error: the commit may have landed, and a duplicate
-		// event is better than a lost one.
+		// event is better than a lost one. recordFinal reports a commit that
+		// certainly rolled back as not applied.
 		if applied && (v.state == StateRejected || v.state == StateConflict) {
 			w.onSecurityEvent(c.key, v.state)
 		}
@@ -267,7 +295,15 @@ func (w *Worker) settle(ctx context.Context, c claim, v verdict) error {
 	return nil
 }
 
-// recordFinal is RecordOutcomeTx in its own short transaction.
+// recordFinal is RecordOutcomeTx in its own short transaction, with the
+// receipt of the row's op around it: Prepare, the record, then Apply when the
+// record applied and Prepare returned proceed. An error from either method
+// rolls the whole transaction back, so the row stays pending and is sent
+// again. A non-empty signal goes to OnSignal once the record applied, even
+// when the commit result is unknown; a commit that certainly rolled back
+// (rolledBack) raises no signal and reports the record as not applied, so
+// settle raises no security event for it either. A row whose op has no
+// receipt records as RecordOutcomeTx alone.
 func (w *Worker) recordFinal(ctx context.Context, key Key, o Outcome) (applied bool, err error) {
 	tx, err := w.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -278,14 +314,46 @@ func (w *Worker) recordFinal(ctx context.Context, key Key, o Outcome) (applied b
 			err = errors.Join(err, fmt.Errorf("outbox: roll back record: %w", rbErr))
 		}
 	}()
+	rc, op, body, err := w.receiptFor(ctx, tx, key)
+	if err != nil {
+		return false, err
+	}
+	proceed := false
+	if rc != nil {
+		if proceed, err = rc.Prepare(ctx, tx, body); err != nil {
+			return false, fmt.Errorf("outbox: prepare the %s receipt: %w", op, err)
+		}
+	}
 	applied, err = RecordOutcomeTx(ctx, tx, key, o)
 	if err != nil {
 		return false, err
 	}
-	if err := tx.Commit(); err != nil {
-		return applied, fmt.Errorf("outbox: commit record: %w", err)
+	var signal string
+	if applied && proceed {
+		if signal, err = rc.Apply(ctx, tx, body, string(o.State), o.Body); err != nil {
+			return false, fmt.Errorf("outbox: apply the %s receipt: %w", op, err)
+		}
+	}
+	commitErr := tx.Commit()
+	if commitErr != nil && rolledBack(commitErr) {
+		return false, fmt.Errorf("outbox: commit record: %w", commitErr)
+	}
+	if signal != "" {
+		w.receipts.OnSignal(key, signal)
+	}
+	if commitErr != nil {
+		return applied, fmt.Errorf("outbox: commit record: %w", commitErr)
 	}
 	return applied, nil
+}
+
+// rolledBack reports whether a commit error means the transaction certainly
+// did not commit: database/sql answers ErrTxDone for a transaction its
+// context already rolled back, and the context's error when that context
+// ended before COMMIT was sent. Any other commit error is ambiguous.
+func rolledBack(err error) bool {
+	return errors.Is(err, sql.ErrTxDone) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 // recorded reads key's row: its outcome when resolved, ErrPending while
@@ -305,21 +373,7 @@ func (w *Worker) recorded(ctx context.Context, key Key) (Outcome, error) {
 	if err != nil {
 		return Outcome{}, fmt.Errorf("outbox: read outcome: %w", err)
 	}
-	s := State(state)
-	switch {
-	case s == StatePending:
-		return Outcome{}, ErrPending
-	case !s.Final() || len(body) == 0:
-		return Outcome{}, errors.New("outbox: a stored row has an unknown state")
-	}
-	ep, err := parseEndpoint(endpoint)
-	if err != nil {
-		return Outcome{}, fmt.Errorf("outbox: read outcome: %w", err)
-	}
-	if !storedOutcomeHolds(key, ep, s, body) {
-		return Outcome{}, ErrUnverifiedOutcome
-	}
-	return Outcome{State: s, Body: body}, nil
+	return storedOutcome(key, state, endpoint, body)
 }
 
 // ErrUnverifiedOutcome is a resolved row whose stored outcome is not one

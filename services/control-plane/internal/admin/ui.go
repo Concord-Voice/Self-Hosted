@@ -77,6 +77,9 @@ func (ui *UI) Asset(c *gin.Context) {
 
 func (ui *UI) setCommonHeaders(c *gin.Context) {
 	c.Header("X-Content-Type-Options", "nosniff")
+	// Assets are cached for a year. A cache hit never reaches
+	// middleware.AdminSameOrigin, so the browser has to refuse other origins.
+	c.Header("Cross-Origin-Resource-Policy", "same-origin")
 }
 
 func (ui *UI) readRegularFile(name string) ([]byte, bool) {

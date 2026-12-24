@@ -50,6 +50,7 @@ func TestUIAssetServesHashedAssetWithImmutableCache(t *testing.T) {
 	assert.Equal(t, "text/javascript; charset=utf-8", rec.Header().Get("Content-Type"))
 	assert.Equal(t, "private, max-age=31536000, immutable", rec.Header().Get("Cache-Control"))
 	assert.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
+	assert.Equal(t, "same-origin", rec.Header().Get("Cross-Origin-Resource-Policy"))
 	assert.Equal(t, "console.log('ok')", rec.Body.String())
 }
 

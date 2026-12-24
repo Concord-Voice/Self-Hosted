@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authority/authoritytest"
 	ac "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/authoritycontract"
@@ -91,6 +92,39 @@ func TestStatusRefusedWhileUnreconciledOrOnAStaleTick(t *testing.T) {
 	if out := e.s.Head(context.Background(), a.ID); out.Code != string(ac.ErrorNotReady) {
 		t.Fatalf("unreconciled head read = %+v, want 503 not_ready", out)
 	}
+}
+
+// What a client reads from the store verifies: a whole chain, one more entry on
+// a head it holds, and an account that never enrolled.
+func TestReadsVerifyAsAClientsChain(t *testing.T) {
+	e := newEnv(t)
+	a, _ := e.enrolledWith()
+	trust := e.r.Trust(t, e.r.Current)
+	verify := func(from ac.ChainHead, bundles [][]byte, status []byte, want string) ac.ChainHead {
+		t.Helper()
+		head, vs, _, reason := ac.VerifyChain(trust, trust.HighWater(), from, ac.ChainInput{Bundles: bundles, Status: status},
+			ac.AccountMemory{}, time.UnixMilli(int64(e.now.Load())), ac.UseHistory) // #nosec G115 -- a pinned millisecond time
+		if !vs.Verified() || vs.Status.State != want {
+			t.Fatalf("verified = %v, state %q, want %q: %s", vs.Verified(), vs.Status.State, want, reason)
+		}
+		return head
+	}
+	_, _, hd := readHead(t, e, a.ID)
+	first := verify(ac.GenesisHead(e.r.ID, a.ID), [][]byte{hd.LatestBundle}, hd.Status, ac.StateActive)
+
+	e.commitOK(a, a.ReplaceRoot(t, ac.FactorEmail, ac.FactorPassword).Bytes)
+	_, _, hd = readHead(t, e, a.ID)
+	verify(first, [][]byte{hd.LatestBundle}, hd.Status, ac.StatePending)
+	out := e.s.History(context.Background(), a.ID, 0)
+	h, err := ac.DecodeHistory(out.Body)
+	if err != nil {
+		t.Fatalf("History = %+v: %v", out, err)
+	}
+	verify(ac.GenesisHead(e.r.ID, a.ID), h.Bundles, hd.Status, ac.StatePending)
+
+	unknown := e.r.NewAccount(t).ID
+	_, _, hd = readHead(t, e, unknown)
+	verify(ac.GenesisHead(e.r.ID, unknown), nil, hd.Status, ac.StateAbsent)
 }
 
 // Review Focus 5.
