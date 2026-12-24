@@ -5607,6 +5607,22 @@ func dmActorHoldsEpochTx(ctx context.Context, tx *sql.Tx, conversationID, actorI
 	return holder, nil
 }
 
+// dmEpochOrphanedTx reports whether no current participant has a wrapped key at
+// version.
+func dmEpochOrphanedTx(ctx context.Context, tx *sql.Tx, conversationID string, version int) (bool, error) {
+	var orphaned bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT NOT EXISTS(
+			SELECT 1 FROM dm_channel_keys k
+			JOIN dm_participants dp ON dp.conversation_id = k.conversation_id AND dp.user_id = k.user_id
+			WHERE k.conversation_id = $1 AND k.key_version = $2
+		)
+	`, conversationID, version).Scan(&orphaned); err != nil {
+		return false, fmt.Errorf("read dm epoch holders: %w", err)
+	}
+	return orphaned, nil
+}
+
 // admitDMSuccessorClaimTx fences a batch that would establish a new DM epoch.
 // Three things can go wrong with a claim, and each has locked a conversation
 // or can: an epoch that is not the next one leaves a gap, or means another
@@ -5635,7 +5651,15 @@ func admitDMSuccessorClaimTx(ctx context.Context, tx *sql.Tx, conversationID, ac
 		return err
 	}
 	if !holder {
-		return errDMEpochClaimNotHolder
+		// When the last holder left, no participant can ever pass the holder
+		// check, so any of them may claim, with a wrap for everyone.
+		orphaned, err := dmEpochOrphanedTx(ctx, tx, conversationID, previousVersion)
+		if err != nil {
+			return err
+		}
+		if !orphaned {
+			return errDMEpochClaimNotHolder
+		}
 	}
 	// Only participants with an encryption key can receive a wrap, so only
 	// they count toward completeness, as for the initial epoch. A keyless

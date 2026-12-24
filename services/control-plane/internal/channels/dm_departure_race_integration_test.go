@@ -261,3 +261,26 @@ func insertGroupMessage(t *testing.T, g fenceGroup, author testhelpers.TestUser)
 		VALUES ($1, $2, $3, 'user', 1) RETURNING id`, g.convID, author.ID, testhelpers.ValidCiphertext()).Scan(&id))
 	return id
 }
+
+// When the only holder of the newest epoch leaves, a remaining member can claim
+// the next one, and only with a wrap for everyone.
+func TestDMEpochWithoutHolderCanBeClaimed(t *testing.T) {
+	g := adminGroup(t, "dm-orphan")
+	_, err := g.ts.DB.Exec(`DELETE FROM dm_channel_keys WHERE conversation_id = $1 AND user_id <> $2`,
+		g.convID, g.removed.ID)
+	require.NoError(t, err)
+
+	code, body := g.claim(g.member, 2, g.owner.ID, g.member.ID, g.removed.ID)
+	require.Equal(t, http.StatusForbidden, code, "a holder is still in the group: %s", body)
+
+	left := receive(t, g.removeAsync(g.removed, g.removed))
+	require.Equal(t, http.StatusOK, left.code, left.body)
+	g.clearUserLimits()
+
+	code, body = g.claim(g.member, 1, g.owner.ID, g.member.ID)
+	assert.Equal(t, http.StatusForbidden, code, "the lost epoch itself stays closed: %s", body)
+	code, body = g.claim(g.member, 2, g.member.ID)
+	assert.NotEqual(t, http.StatusOK, code, "a batch that omits the owner: %s", body)
+	code, body = g.claim(g.member, 2, g.owner.ID, g.member.ID)
+	assert.Equal(t, http.StatusOK, code, body)
+}

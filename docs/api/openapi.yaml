@@ -6980,7 +6980,8 @@ paths:
         revoke the only epoch anyone held.
 
         The claimed key_version must be exactly the current epoch plus one. For a rotation — a
-        conversation that already has an epoch — the caller must also hold the current epoch,
+        conversation that already has an epoch — the caller must also hold the current epoch (unless
+        no participant holds it any more),
         wrapped_keys must cover every participant, and every wrapped_key_versions entry must still
         match that participant''s identity key (a mismatch refuses the whole batch rather than
         committing a successor that strands them). On every request wrapped_key_versions is
@@ -8066,7 +8067,8 @@ paths:
         DM successor claims: a `key_version` one above the conversation''s current
         epoch claims its successor. A fenced successor (one a `dm_key_revocations`
         row already names, such as after a member departure) may be completed by any
-        participant holding the current epoch, with no rotation budget. Any other
+        participant holding the current epoch, or by any participant when none holds it,
+        with no rotation budget. Any other
         successor of an established epoch is an unfenced rotation: in a group only
         the creator or an admin may claim it (403 otherwise), and it spends the
         per-conversation rotation budget shared with

@@ -41,6 +41,7 @@ var (
 	// errDMEpochClaimNotHolder mirrors the channel rotator's admission: only a
 	// holder of the current epoch may establish its successor, so a participant
 	// who never received the key cannot re-key the conversation onto their own.
+	// An epoch that no participant holds any more is the exception.
 	errDMEpochClaimNotHolder = errors.New("dm epoch claim requires the current key")
 	// errDMEpochClaimIncomplete: a successor batch that omits a participant
 	// strands them at a revoked epoch the moment the claim commits — the prod
