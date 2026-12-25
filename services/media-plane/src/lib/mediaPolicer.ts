@@ -722,8 +722,9 @@ function sumUnlatched(
  * Leaky bucket: debt grows by what arrived and drains at the limit over the
  * real elapsed time since the last GOOD evaluation, so a read after a gap
  * averages over the whole gap. Debt resets on a trip. `paddingPkts` is the
- * probe credit: the result of `paddingOnlyPackets`, or the full cap when no
- * reading covers the slot's last packets. It reduces the packet count only.
+ * probe credit: the result of `paddingOnlyPackets`, plus the packets a rejoin
+ * left in the slot, or the full cap when the participant has no reading. It
+ * reduces the packet count only.
  */
 function settleSlot(
   bucket: SlotBucketState,
@@ -1029,12 +1030,14 @@ export class MediaPolicer {
     }
     bucket.limits = limits;
     const { bits, pkts, offender, pktOffender } = sumUnlatched(inSlot, deltas);
-    // A rejoin inside one interval can leave packets from the old transport in the slot,
-    // and the new transport's counters cannot show how many were probes.
-    const rejoined =
-      bucket.pendingPkts > 0 && bucket.lastEvalAtMs < reading.sendTransportCreatedAtMs;
+    // A rejoin inside one interval can leave packets from the old transport in the slot.
+    // The new transport's counters cannot show how many were probes, so all of them earn
+    // credit, up to the cap. The new transport's packets earn only what its counters show.
+    const rejoined = bucket.lastEvalAtMs < reading.sendTransportCreatedAtMs;
     const dtS = Math.max(0, nowMs - bucket.lastEvalAtMs) / 1000;
-    const credit = rejoined ? MAX_PROBE_CREDIT_PPS * dtS : paddingPkts;
+    const credit = rejoined
+      ? Math.min(bucket.pendingPkts + paddingPkts, MAX_PROBE_CREDIT_PPS * dtS)
+      : paddingPkts;
     const verdict = settleSlot(bucket, bits, pkts, nowMs, credit);
     if (inSlot.length === 0 && bucket.debtBits === 0 && bucket.debtPkts === 0) {
       this.slots.delete(key);

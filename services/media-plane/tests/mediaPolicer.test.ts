@@ -866,20 +866,6 @@ describe('MediaPolicer — padding-only bandwidth probes', () => {
     expect(trips.map((trip) => trip.check)).toEqual(Array(6).fill('audio_pps'));
   });
 
-  it('gives a rejoin no credit when no audio was left on the transport before it', () => {
-    const sim = new Sim();
-    sim.add('mic-1', 'audio', 'mic');
-    // The debt keeps the slot alive, and no close hands over a final sample.
-    sim.drive(POLICER_INTERVAL_MS, [shortFrames]);
-    const before = packetDebt(sim, 'mic');
-    sim.producers.delete('mic-1');
-    sim.rejoin();
-    sim.add('mic-2', 'audio', 'mic', { ssrcs: [2] });
-    sim.advance(POLICER_INTERVAL_MS, [{ ...shortFrames, id: 'mic-2' }]);
-    sim.tick();
-    expect(packetDebt(sim, 'mic')).toBeCloseTo(before + (110 - 75) * 5);
-  });
-
   it('caps the credit of a client that rejoined at the probe ceiling', () => {
     const sim = new Sim();
     sim.add('mic-1', 'audio', 'mic');
@@ -887,9 +873,22 @@ describe('MediaPolicer — padding-only bandwidth probes', () => {
     sim.closeFromClient('mic-1');
     sim.rejoin();
     sim.add('mic-2', 'audio', 'mic', { ssrcs: [2] });
-    sim.advance(4_000, [{ id: 'mic-2', bps: 88_000, pps: 700 }]);
+    sim.probe('mic-2', 650 * 4, 283);
+    sim.advance(4_000, [{ ...stockMic, id: 'mic-2' }]);
     expect(sim.tick().trips).toEqual([]);
     expect(packetDebt(sim, 'mic')).toBeCloseTo((700 - 600 - 75) * 5);
+  });
+
+  it('gives a rejoin no credit for a transport that left without a final sample', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    expect(sim.drive(POLICER_INTERVAL_MS, [stockMic])).toEqual([]);
+    sim.advance(3_000, [stockMic]);
+    sim.producers.clear();
+    sim.rejoin();
+    sim.add('mic-2', 'audio', 'mic', { ssrcs: [2] });
+    sim.advance(2_000, [{ id: 'mic-2', bps: 480_000, pps: 1_500 }]);
+    expect(sim.tick().trips.map((trip) => trip.check)).toEqual(['audio_pps']);
   });
 
   it('still trips a packet flood whose client closes its mic and leaves', () => {
