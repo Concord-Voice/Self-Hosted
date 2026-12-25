@@ -84,6 +84,9 @@ type temporaryGrantAuthorization struct {
 	expectedSourceChannelID string
 	guardCredential         bool
 	authority               temporaryGrantAuthorityTx
+	// afterInsert, when set, runs inside the grant transaction after the
+	// override INSERT/UPDATE returns a row and before commit.
+	afterInsert func(txCtx context.Context, tx *sql.Tx) error
 }
 
 var errTemporaryGrantSourceChanged = errors.New("temporary grant source participant changed")
@@ -198,6 +201,11 @@ func (m *tempGrantManager) grantTemporaryChannelAccessWithCredential(
 	}
 	if err != nil {
 		return false, fmt.Errorf("temp grant insert: %w", err)
+	}
+	if authorization.afterInsert != nil {
+		if err := authorization.afterInsert(ctx, tx); err != nil {
+			return false, err
+		}
 	}
 	if err := m.grantCommit(tx); err != nil {
 		// A failed COMMIT acknowledgement is ambiguous, but a locally rejected

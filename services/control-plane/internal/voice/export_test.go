@@ -589,5 +589,7 @@ func (h *Handler) AuditVoiceAnyRankForTest(ctx context.Context, serverID, actorI
 
 // AuditVoiceMoveForTest writes one crossed voice_member_moved row through the production writer.
 func (h *Handler) AuditVoiceMoveForTest(ctx context.Context, serverID, actorID, targetID, fromChannelID, toChannelID string) {
-	h.auditVoiceMove(ctx, voiceMoveAudit{serverID: serverID, actorID: actorID, targetID: targetID, fromChannelID: fromChannelID, toChannelID: toChannelID, crossed: true, anyRankUsed: true})
+	if err := h.auditVoiceMoveInNewTx(ctx, voiceMoveAudit{serverID: serverID, actorID: actorID, targetID: targetID, fromChannelID: fromChannelID, toChannelID: toChannelID, crossed: true, anyRankUsed: true}); err != nil {
+		h.log.Error("move: audit log", "error", err, "server_id", serverID, "target_id", targetID)
+	}
 }
