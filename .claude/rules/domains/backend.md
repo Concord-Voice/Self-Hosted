@@ -1368,6 +1368,14 @@ Applies to every `/servers/:id/voice/:userId/*` handler and to `internal/voice/m
 - User ID: `c.GetString("user_id")` from auth middleware
 - Always return after sending a response
 
+## Atomic Moderation Audit (`LogTx`)
+
+- **A1–A7 contract (`internal/rbac/audit.go`):** Member moderation (`UpdateMember`, `TimeoutMember`, `RemoveTimeout`, `UnbanMember`, `BanMember`, `RemoveMember`), ownership transfers (`initiate`, `cancel`, `reverse`, `execute`), persistent voice enforcement (`member_server_muted`, `member_server_unmuted`, `member_server_deafened`, `member_server_undeafened`), and audited voice moves (`voice_member_moved`) write their audit row inside the action's committing transaction via `AuditWriter.LogTx(ctx, tx, ...)` and call `receipt.Confirm(ctx)` only after `tx.Commit()` succeeds. `LogTx` fails closed on nil writer (`ErrNilAuditWriter`) or nil transaction (`ErrNilAuditTx`), deep-scrubs U+0000 via `UseNumber` round-trip while preserving `Permission` decimal strings and JSON numbers, and leaves a zero-value `AuditReceipt` inert.
+- **Lock prefix:** Member moderation transactions enter through `beginModerationTx`, taking the per-server visibility lock before modifying member or audit state so concurrent kicks and timeouts serialize without deadlocks.
+- **Best-effort exception:** `auditVoiceAnyRank` in `internal/voice/handlers.go` retains its intentional post-commit best-effort contract (`voice_moderation_any_rank`, `failure_class=voice_any_rank_audit_write`).
+- **Sanction retention:** Migration `000213` retains `server_muted`, `server_deafened`, and live `timed_out_until` across departure and rejoin in `departed_server_member_sanctions` via PostgreSQL triggers. Invite and vanity joins broadcast restored timeouts post-commit via `broadcastRestoredTimeout`.
+- **Guard tests:** `TestRouterRefusesNilAuditWriter` (`internal/api/audit_writer_wiring_test.go`), `TestOnlyRBACCallsAuditLog` and `TestAuditActionAndTargetLengths` (`internal/rbac/audit_callers_guard_test.go`), and `TestOnlyKnownMemberInserts` (`internal/members/restriction_literals_guard_test.go`).
+
 ## Linting
 - golangci-lint v2: errcheck, gosec, staticcheck, govet, revive
 - If golangci-lint would flag it, fix it before committing

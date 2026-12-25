@@ -136,7 +136,7 @@ When a voice transport drops unexpectedly, the media plane tears down the partic
 
 The control plane checks the moderator’s rank and permissions in the transaction that commits the action. The base permission reaches members of equal or lower rank. Moderating a higher-ranked member also requires the action’s any-rank grant. A self-move requires ordinary destination access.
 
-Move, Disconnect and Revoke Temporary Access check Move Members at channel scope. Session mute and deafen also use channel permissions. Persistent server mute and deafen require server authority and respect denials in the affected visible channels. The media plane enforces the result on the active room and its transports. [Voice moderation](../services/control-plane/internal/voice) · [Media enforcement](../services/media-plane/src/lib/enforcePermissions.ts)
+Move, Disconnect and Revoke Temporary Access check Move Members at channel scope. Session mute and deafen also use channel permissions. Persistent server mute and deafen require server authority and respect denials in the affected visible channels. The media plane enforces the result on the active room and its transports. Moderation, ownership-transfer, and persistent voice-moderation audit rows (server mute/unmute, server deafen/undeafen, and voice moves) commit atomically inside the mutating database transaction; a failed audit write rolls back the mutation. [Voice moderation](../services/control-plane/internal/voice) · [Media enforcement](../services/media-plane/src/lib/enforcePermissions.ts)
 
 ## Operator configuration and secrets
 

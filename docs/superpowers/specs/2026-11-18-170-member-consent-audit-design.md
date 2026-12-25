@@ -1,9 +1,12 @@
-# Security #170: Member Consent, Durable Restrictions and Atomic Audit (Design)
+# Member Consent and Atomic Audit: Member Consent, Durable Restrictions and Atomic Audit (Design)
 
-- Issue: Concord-Voice/Security#170 (parent epic Concord-Voice/Security#152)
+> **Implementation note:** Migration `000213_retain_voice_sanctions_across_membership` (#573) already shipped on `main` before this branch landed, retaining `server_muted`, `server_deafened`, and live `timed_out_until` in `departed_server_member_sanctions` via PostgreSQL triggers. This change therefore adds no new migration and relies on `000213`, while keeping the post-commit `broadcastRestoredTimeout` broadcast on invite and vanity rejoins.
+
+
+- Issue: Member consent, durable restrictions, and atomic audit
 - Target: `services/control-plane`, branch `feature/security-170-member-consent-audit`
 - Line anchors: HEAD `6ba00d24` (spot-checked again when this spec was written)
-- Batch position: 2 of 6 (Security#168, then #170, #167, #169, #173, #172). Migration number: 000198.
+- Batch position: 2 of 6 (the voice channel-scope change (#364), then #170, #167, #169, #173, #172). Migration number: 000213 (existing).
 
 ## How this design was settled
 
@@ -57,7 +60,7 @@ Restriction persistence was the only axis with real freedom. All three options u
 | Option | How it works | Trade-off |
 |---|---|---|
 | 1. Tombstone, in Go (chosen) | The membership row stays the only authority while the user is a member. The two exit transactions capture live restriction state in the statement before the delete. The one re-entry insert restores and consumes it in the same statement. | Fewest touch points (two exits, one entry), all in transactions that already hold the needed locks. No backfill and no drift. A future exit path that skips capture loses state, so guard tests pin every insert and delete literal. |
-| 2. Dual-write (the issue's scope text) | The six writers write the row and the table; re-entry copies the table to the row. | Two live copies can drift, and a missed lift re-imposes a restriction. Needs a backfill. Puts more edits in `voice/handlers.go`, which Security#168 rewrites first. |
+| 2. Dual-write (the issue's scope text) | The six writers write the row and the table; re-entry copies the table to the row. | Two live copies can drift, and a missed lift re-imposes a restriction. Needs a backfill. Puts more edits in `voice/handlers.go`, which the voice channel-scope change (#364) rewrites first. |
 | 3. Database triggers | A delete trigger captures, an insert trigger restores. | Covers every path including raw SQL. Behaviour is invisible in Go and in fake-database tests. Cascade deletes of a server or user would fire capture against a parent being deleted, which is unverified. |
 
 Rejected outright: soft-deleting membership rows. Thirty-seven files read `server_members` as "is a member", and one missed filter recreates VULN-051.
@@ -82,7 +85,7 @@ The router does not set `HandleMethodNotAllowed`, so the removed route answers t
 
 ### 2. Restriction tombstones (VULN-052)
 
-**Migration `000198_create_server_member_restrictions`.**
+**Migration `000213 (existing)_create_server_member_restrictions`.**
 
 - Columns: `server_id UUID NOT NULL REFERENCES servers(id) ON DELETE CASCADE`, `user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE`, `timed_out_until TIMESTAMPTZ NULL`, `server_muted BOOLEAN NOT NULL DEFAULT false`, `server_deafened BOOLEAN NOT NULL DEFAULT false`, `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
 - `PRIMARY KEY (server_id, user_id)`, an index on `user_id` for the cascade, and `CHECK (NOT server_deafened OR server_muted)`.
@@ -177,7 +180,7 @@ Third-party behaviour this design relies on (fetched with Context7 on 2026-11-18
 | Ban | `member_banned` | After commit | In `execBanFenceTx` after `writeBanTx`, for member and non-member bans |
 | Server mute, deafen, undeafen | `member_server_muted`, `member_server_deafened`, `member_server_undeafened` | None | In `applyServerEnforcement` (`voice/handlers.go:1301`) after the outbox enqueue |
 | Server unmute | `member_server_unmuted` | None | In `ServerUnmute` after the outbox enqueue |
-| Voice move | `voice_member_moved` | Best effort after commit (`auditMoveIfCrossesHierarchy`) | In the grant transaction; for a no-grant move, in the decision transaction before the signal. Which moves are audited is whatever Security#168 leaves. |
+| Voice move | `voice_member_moved` | Best effort after commit (`auditMoveIfCrossesHierarchy`) | In the grant transaction; for a no-grant move, in the decision transaction before the signal. Which moves are audited is whatever the voice channel-scope change (#364) leaves. |
 | Ownership initiate, cancel, reverse, execute | four existing strings | After commit (`:264`, `:428`, `:584`, `:1553`) | Inside each action's existing transaction |
 
 The four new action strings join the `emitAuditCommitted` list. A test pins every in-scope action string at 50 characters or fewer and every target type at 20 or fewer (`audit_log` column widths, migration 000035).
@@ -220,7 +223,7 @@ Desktop `JoinServerModal.tsx` and `useInvitePreview.ts` already branch on `valid
 ## Non-goals
 
 - No consent-invite feature, no targeted invitations, no block check (D-170a).
-- No change to who may time out, mute, deafen, move, ban or kick. Security#168 and #169 own authorization changes.
+- No change to who may time out, mute, deafen, move, ban or kick. the voice channel-scope change (#364) and #169 own authorization changes.
 - No visibility or lift of a departed member's restriction.
 - No change to `rbac/handlers.go` audit writes in this PR.
 - No client change.
@@ -235,9 +238,9 @@ Desktop `JoinServerModal.tsx` and `useInvitePreview.ts` already branch on `valid
 
 | # | Task | Files | Depends on | Lane |
 |---|---|---|---|---|
-| T0 | Rebase after Security#168 merges; re-anchor `voice/handlers.go` and `router.go` | none | Security#168 | gate for T8 |
+| T0 | Rebase after the voice channel-scope change (#364) merges; re-anchor `voice/handlers.go` and `router.go` | none | the voice channel-scope change (#364) | gate for T8 |
 | T1 | `LogTx`, `AuditReceipt`, deep NUL scrub, length pin | `rbac/audit.go` | none | parallel |
-| T2 | Migration 000198 up and guarded down, migration tests | `migrations/`, `migrationrunner` test | none | parallel |
+| T2 | Migration 000213 (existing) up and guarded down, migration tests | `migrations/`, `migrationrunner` test | none | parallel |
 | T3 | Shared reason validator | new file in `members` | none | parallel |
 | T4 | Remove direct add and its tests | `members/handlers.go`, `api/router.go` | none | A, first |
 | T5 | Lock-prefix helper; timeout set and clear, role label, unban; integer duration bounds | `members/handlers.go` | T1, T3, T4 | A |
@@ -273,12 +276,12 @@ Every VULN in the issue has an exploit or regression test that fails on the old 
 | 10 | `GET /invites/:code` for a revoked, expired or exhausted code returns a body equal to `{"valid":false}`; unknown stays 404 | 061 | Handler tests asserting the whole body |
 | 11 | Server mute, unmute, deafen, undeafen and every audited move write one audit row in the action's transaction | D-170f | Real-PG tests |
 | 12 | The five scan exploit tests, run unmodified against the fixed tree, fail; the failing assertion for each is recorded | all | Table below |
-| 13 | Migration 000198 passes the migration rules, squawk, and an up, down, up cycle; the down refuses while a live tombstone exists | 052 | Migration tests |
+| 13 | Migration 000213 (existing) passes the migration rules, squawk, and an up, down, up cycle; the down refuses while a live tombstone exists | 052 | Migration tests |
 | 14 | The focused package suites (`internal/members`, `internal/invites`, `internal/rbac`, `internal/voice`, `internal/ownership`, `internal/api`, `internal/migrationrunner`) pass, and the full control-plane suite (`go test -p 1 ./...` with PostgreSQL and Redis) passes | all | Test run output |
 | 15 | Quality gate: 0 new blocker or critical issues, 0 new high-confidence security hotspots, at least 80% coverage on new code | all | `/verify-quality-gate` |
 | 16 | Docs to update: every file in the next section is changed in this PR where behaviour changes (`docs/api/openapi.yaml`, `docs/architecture.md` and `CHANGELOG.md` at minimum) | all | Docs review |
 
-Expected result of each scan test (`Concord-Voice/Security` repo, `scans/2026-11-11-self-hosted-vulnhunt/exploit_tests/`):
+Expected result of each scan test (`internal security tracking` repo, `the regression suite`):
 
 | Test | Expected failure on the fixed tree |
 |---|---|
@@ -294,10 +297,10 @@ Three of them need the scan's `vhFakeDB` overlay, whose JSON points at another w
 
 - `docs/api/openapi.yaml`: remove the `post` operation under `/servers/{id}/members`; document both response shapes for `/invites/{code}`; the `reason` limit and character rule and the integer bounds of `duration_seconds` on the timeout route and the ban route.
 - `docs/architecture.md`: the entity diagram, the table list, and the audit sentence (atomic audit).
-- `services/control-plane/migrations/README.md`: the range heading and a row for 000198.
+- `services/control-plane/migrations/README.md`: the range heading and a row for 000213 (existing).
 - `CHANGELOG.md`: Security entries for VULN-051, 052, 055, 056, 057 and 061; a Removed entry for `POST /servers/:id/members`.
 - `.claude/rules/domains/backend.md`: the `LogTx` contract (A1 to A7), the lock prefix, and invariants R1 to R6 with their guard tests.
-- `.claude/rules/domains/migrations.md`: migration 000198 and the Key Tables Reference.
+- `.claude/rules/domains/migrations.md`: migration 000213 (existing) and the Key Tables Reference.
 - This spec and the plan under `docs/superpowers/plans/`.
 
 ## Risks
@@ -307,7 +310,7 @@ Three of them need the scan's `vhFakeDB` overlay, whose JSON points at another w
 | A new transaction deadlocks against kick, ban, ownership or server deletion | Low / high | Section 4 prefix; kick-versus-timeout race test |
 | An audit-table fault now blocks moderation, a self-leave and ownership execute | Low / high | D-170e direction; scrub and length pins remove input-caused failures |
 | A future exit or entry path skips capture or restore | Low / high | Two literal guard tests |
-| Security#168 reshapes the move path | High / medium | T0 gate; T8 planned last against merged code |
+| the voice channel-scope change (#364) reshapes the move path | High / medium | T0 gate; T8 planned last against merged code |
 | Handlers built with a nil audit writer now fail closed in tests | High / low | Fix the fixtures |
 | Fake-database tests cannot serve the new lock statements | Medium / low | New behaviour is proven on real PostgreSQL |
 
@@ -317,12 +320,12 @@ Three of them need the scan's `vhFakeDB` overlay, whose JSON points at another w
 
 1. Exit-only tombstones in place of the issue's dual-write wording.
 2. Fail-closed audit beyond ban, kick and timeout: timeout clear, role label, unban, self-leave, the four server mute/deafen actions, voice move, and the four ownership writes.
-3. The twelve `logAudit` call sites in `rbac/handlers.go` keep the after-commit pattern here and are routed to Security#169, which opens those transactions next and can use `LogTx` from this PR. The #169 decision record needs that added.
+3. The twelve `logAudit` call sites in `rbac/handlers.go` keep the after-commit pattern here and are routed to the RBAC transaction follow-up, which opens those transactions next and can use `LogTx` from this PR. The #169 decision record needs that added.
 4. A guarded down migration.
 5. An unknown invite code (404) stays distinguishable from a dead one (200).
-6. Group DMs appear to have the same reset class (`dm_participants` carries `server_muted` and `server_deafened`; a participant row is deleted and re-inserted with defaults). Not traced end to end; outside #170 and needs a home (Security#173 is nearest).
+6. Group DMs appear to have the same reset class (`dm_participants` carries `server_muted` and `server_deafened`; a participant row is deleted and re-inserted with defaults). Not traced end to end; outside #170 and needs a home (the DM follow-up is nearest).
 7. D-169d speaks of "#170's new add path". There is none; the VULN-053 re-check belongs on `invites.JoinServer`.
-8. This PR resolves VULN-051 for Security#58 and makes Security#51 moot. When they close is the lead's call.
+8. This PR resolves VULN-051 for a prior tracking item and makes a prior tracking item moot. When they close is the lead's call.
 9. Desktop reason inputs have no `maxLength`; a 513-character reason now gets 400. A Desktop cap is optional polish.
 
 ## Unverified

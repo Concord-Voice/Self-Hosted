@@ -1,10 +1,13 @@
-# Security #170 Member Consent, Durable Restrictions and Atomic Audit: Implementation Plan
+# Member Consent and Atomic Audit Member Consent, Durable Restrictions and Atomic Audit: Implementation Plan
+
+> **Implementation note:** Migration `000213_retain_voice_sanctions_across_membership` (#573) already shipped on `main` before this branch landed, retaining `server_muted`, `server_deafened`, and live `timed_out_until` in `departed_server_member_sanctions` via PostgreSQL triggers. This change therefore adds no new migration and relies on `000213`, while keeping the post-commit `broadcastRestoredTimeout` broadcast on invite and vanity rejoins.
+
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Close VULN-051, 052, 055, 056, 057 and 061 in the Self-Hosted control plane: remove direct member add, keep restrictions across exit and re-entry, write every in-scope audit row inside its action's transaction, validate `reason` and `duration_seconds`, and stop dead-invite lookups leaking server identity.
 
-**Architecture:** One new primitive, `rbac.AuditWriter.LogTx`, writes the audit row in the caller's `*sql.Tx` and returns a receipt confirmed after commit. Restrictions use a tombstone table (`server_member_restrictions`, migration 000198): the two exit transactions capture live state immediately before `DELETE FROM server_members`, and the one admission insert (`invites.addMemberToServer`) restores and consumes it in the same statement. Four autocommit moderation routes move into transactions that take the I-ORDER lock prefix.
+**Architecture:** One new primitive, `rbac.AuditWriter.LogTx`, writes the audit row in the caller's `*sql.Tx` and returns a receipt confirmed after commit. Restrictions use a tombstone table (`server_member_restrictions`, migration 000213 (existing)): the two exit transactions capture live state immediately before `DELETE FROM server_members`, and the one admission insert (`invites.addMemberToServer`) restores and consumes it in the same statement. Four autocommit moderation routes move into transactions that take the I-ORDER lock prefix.
 
 **Tech Stack:** Go, gin, `database/sql` with lib/pq, PostgreSQL 16, go-redis v9, golang-migrate SQL files, testify.
 
@@ -14,7 +17,7 @@ All paths below are relative to `services/control-plane/` unless they start with
 
 ## Global Constraints
 
-- Migration number is `000198` (latest on main is 000197). Paired `.up.sql` and `.down.sql`, `TIMESTAMPTZ`, explicit `ON DELETE`, squawk-clean.
+- Migration number is `000213 (existing)` (latest on main is 000197). Paired `.up.sql` and `.down.sql`, `TIMESTAMPTZ`, explicit `ON DELETE`, squawk-clean.
 - `reason` cap: `binding:"max=512"` (code points). Rejected characters: U+0000 to U+001F except U+0009, U+000A, U+000D.
 - `duration_seconds` bounds: integer, `60 <= d <= 604800`, checked before any `time.Duration` conversion. 400 message unchanged.
 - Dead invite body is exactly `{"valid":false}` with status 200. Unknown code stays 404, malformed stays 400.
@@ -64,10 +67,10 @@ All paths below are relative to `services/control-plane/` unless they start with
 - [ ] **Step 5: Run** the same command. Expected: PASS. Then `go test -p 1 ./internal/rbac/`. Expected: PASS.
 - [ ] **Step 6: Commit** `feat: add a transactional audit writer with a post-commit receipt`.
 
-### Task 2: Migration 000198 `server_member_restrictions`
+### Task 2: Migration 000213 (existing) `server_member_restrictions`
 
 **Files:**
-- Create: `migrations/000198_create_server_member_restrictions.up.sql`, `migrations/000198_create_server_member_restrictions.down.sql`
+- Create: `migrations/000213 (existing)_create_server_member_restrictions.up.sql`, `migrations/000213 (existing)_create_server_member_restrictions.down.sql`
 - Test: `internal/migrationrunner/member_restrictions_schema_test.go` (new; pattern: `internal/migrationrunner/voice_transport_rollback_schema_test.go`)
 
 **Interfaces:**
@@ -78,8 +81,8 @@ All paths below are relative to `services/control-plane/` unless they start with
   - `TestMemberRestrictionsCascade`: deleting the user or the server removes the row.
   - `TestMemberRestrictionsDownRefusesLiveTombstone`: with a row `server_muted=true`, running the down file fails with SQLSTATE 23514 and the table still exists; with only an expired-timeout row, down succeeds; up then succeeds again (up, down, up).
 - [ ] **Step 2: Run** `go test -p 1 ./internal/migrationrunner/ -run MemberRestrictions -v`. Expected: FAIL (relation does not exist).
-- [ ] **Step 3: Write the up file** per spec section 2. **Write the down file** following `migrations/000197_add_admin_session_generation.down.sql`: `SET LOCAL lock_timeout = '3s'`, `LOCK TABLE server_member_restrictions IN ACCESS EXCLUSIVE MODE`, a `DO` block that raises `'cannot roll back 000198 while a departed member still has a live restriction'` with `ERRCODE = 'check_violation'` when any row has `server_muted OR server_deafened OR timed_out_until > NOW()`, then `DROP TABLE server_member_restrictions`. A leading comment says that a rollback discards departed members' restrictions.
-- [ ] **Step 4: Run** the test command, then `squawk migrations/000198_*.sql`. Expected: PASS and no squawk findings.
+- [ ] **Step 3: Write the up file** per spec section 2. **Write the down file** following `migrations/000197_add_admin_session_generation.down.sql`: `SET LOCAL lock_timeout = '3s'`, `LOCK TABLE server_member_restrictions IN ACCESS EXCLUSIVE MODE`, a `DO` block that raises `'cannot roll back 000213 (existing) while a departed member still has a live restriction'` with `ERRCODE = 'check_violation'` when any row has `server_muted OR server_deafened OR timed_out_until > NOW()`, then `DROP TABLE server_member_restrictions`. A leading comment says that a rollback discards departed members' restrictions.
+- [ ] **Step 4: Run** the test command, then `squawk migrations/000213 (existing)_*.sql`. Expected: PASS and no squawk findings.
 - [ ] **Step 5: Commit** `feat: add the server member restrictions table`.
 
 ### Task 3: Shared reason validator and duration bound
@@ -206,7 +209,7 @@ All paths below are relative to `services/control-plane/` unless they start with
 - [ ] **Step 5: Run** the command, then `go test -p 1 ./internal/ownership/`. Expected: PASS.
 - [ ] **Step 6: Commit** `fix: write ownership audit rows inside their transactions`.
 
-### Task 9: Voice mute, deafen and move audit (after Security#168 merges)
+### Task 9: Voice mute, deafen and move audit (after the voice channel-scope change (#364) merges)
 
 **Files:**
 - Modify: `internal/voice/handlers.go` (`applyServerEnforcement` `:1301`, `ServerUnmute` `:1424`, move path calling `auditMoveIfCrossesHierarchy` at `:1794`, `:1817`, `:1964`)
@@ -215,7 +218,7 @@ All paths below are relative to `services/control-plane/` unless they start with
 **Interfaces:**
 - Consumes: Task 1.
 
-- [ ] **Step 1: Gate.** Confirm Security#168 has merged to main. Rebase the branch on main and re-read the anchors above; they will have moved. If #168 has not merged, stop this task.
+- [ ] **Step 1: Gate.** Confirm the voice channel-scope change (#364) has merged to main. Rebase the branch on main and re-read the anchors above; they will have moved. If #168 has not merged, stop this task.
 - [ ] **Step 2: Write the failing tests:** `TestServerEnforcementWritesAudit`: mute, unmute, deafen and undeafen each write exactly one audit row with `member_server_muted`, `member_server_unmuted`, `member_server_deafened`, `member_server_undeafened`; `FailAuditInserts` for each makes the route 500 and leaves the `server_members` flags and the outbox unchanged. `TestVoiceMoveAuditInTransaction`: every move the merged code audits writes one `voice_member_moved` row, and an audit fault leaves the grant (or decision) uncommitted and sends no move signal.
 - [ ] **Step 3: Run** `go test -p 1 ./internal/voice/ -run 'ServerEnforcementWritesAudit|VoiceMoveAudit' -v`. Expected: FAIL.
 - [ ] **Step 4: Implement:** `LogTx` after the outbox enqueue in `applyServerEnforcement` and `ServerUnmute`; for moves, `LogTx` in the grant transaction, or for a no-grant move in the decision transaction before the signal. Remove the best-effort helper.
@@ -243,7 +246,7 @@ All paths below are relative to `services/control-plane/` unless they start with
 - [ ] **Step 2: Write** `TestKickRacingTimeoutDoesNotDeadlock`: 50 iterations of a kick and a timeout on the same member in parallel; every request answers 200, 404 or the existing conflict status; none answers 500; no `40P01` in logs.
 - [ ] **Step 3: Port the scan tests as real-PostgreSQL regressions:** `TestRejoinKeepsTimeoutVULN052` and `TestSelfLeaveKeepsServerMuteVULN052` (leave, rejoin by invite, still restricted); `TestTimeoutNULReasonVULN056` (NUL answers 400, nothing written). VULN-051 is covered by Task 4's test.
 - [ ] **Step 4: Run** `go test -p 1 ./internal/members/ -run 'EveryMemberDelete|OnlyKnownMemberInserts|KickRacingTimeout|VULN05' -v`. Expected: PASS on this branch. Then prove each port fails on old code: `git stash` is not usable across these commits, so check out `origin/main` in a scratch worktree, copy the three port files in, run them, and record the failures. Expected: each fails on its restriction or status assertion, not on compilation (adapt only setup calls if a helper is new).
-- [ ] **Step 5: Run the five original scan tests** from `Concord-Voice/Security` `scans/2026-11-11-self-hosted-vulnhunt/exploit_tests/` against this branch, unmodified, re-pathing the `vhFakeDB` overlay JSON to this worktree. Expected: each fails with the assertion in the spec's table. Record result and reason per test in the PR body.
+- [ ] **Step 5: Run the five original scan tests** from `internal security tracking` `the regression suite` against this branch, unmodified, re-pathing the `vhFakeDB` overlay JSON to this worktree. Expected: each fails with the assertion in the spec's table. Record result and reason per test in the PR body.
 - [ ] **Step 6: Commit** `test: pin member restriction paths and port the scan regressions`.
 
 ### Task 12: Docs
@@ -256,7 +259,7 @@ All paths below are relative to `services/control-plane/` unless they start with
 
 - [ ] **Step 1: Edit** OpenAPI: remove the `post` operation; add the `200 {"valid":false}` response schema for dead invites alongside the existing 200, 400 and 404; add `maxLength: 512` and the character rule to both `reason` fields; add `minimum: 60`, `maximum: 604800`, `type: integer` to `duration_seconds`.
 - [ ] **Step 2: Edit** `docs/architecture.md`: add `server_member_restrictions` to the entity diagram and the table list; state that moderation audit rows commit in the action's transaction. Re-read the table list first; the line anchor is unverified.
-- [ ] **Step 3: Edit** the migrations README, `CHANGELOG.md` (Security entries for VULN-051, 052, 055, 056, 057, 061; Removed: `POST /servers/:id/members`), `backend.md` (a section with `LogTx` rules A1 to A7, the lock prefix, R1 to R6 and the guard test names), and `migrations.md` (000198 and the Key Tables Reference).
+- [ ] **Step 3: Edit** the migrations README, `CHANGELOG.md` (Security entries for VULN-051, 052, 055, 056, 057, 061; Removed: `POST /servers/:id/members`), `backend.md` (a section with `LogTx` rules A1 to A7, the lock prefix, R1 to R6 and the guard test names), and `migrations.md` (000213 (existing) and the Key Tables Reference).
 - [ ] **Step 4: Validate:** `npx @redocly/cli@latest lint docs/api/openapi.yaml` (or the repo's configured OpenAPI lint) and the repo's markdown lint. Expected: no new errors.
 - [ ] **Step 5: Commit** `docs: document member restrictions, atomic audit and invite lookup`.
 
