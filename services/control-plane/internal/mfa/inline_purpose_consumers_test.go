@@ -257,6 +257,9 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 		{stepup.PurposeServerDirectoryRotateInvite, "mfaenforce.ConfirmTx (directory.RotateDirectoryInvite, via mfaenforce.Require)", confirm},
 		{stepup.PurposeServerAfterburnerPoolCreate, "mfaenforce.ConfirmTx (billing.CreateAfterburnerPool, via mfaenforce.Require)", confirm},
 		{stepup.PurposeServerAfterburnerPoolCancel, "mfaenforce.ConfirmTx (billing.CancelAfterburnerPool, via mfaenforce.Require)", confirm},
+		{stepup.PurposeServerEmojiCreate, "mfaenforce.ConfirmTx (emojis.CreateEmoji, via mfaenforce.Require)", confirm},
+		{stepup.PurposeServerEmojiUpdate, "mfaenforce.ConfirmTx (emojis.UpdateEmoji, via mfaenforce.Require)", confirm},
+		{stepup.PurposeServerEmojiDelete, "mfaenforce.ConfirmTx (emojis.DeleteEmoji, via mfaenforce.Require)", confirm},
 	} {
 		t.Run(string(c.purpose), func(t *testing.T) {
 			userID := iuCreateUser(t, db, iuPassword)
@@ -279,7 +282,7 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 // route passing another route's purpose: that is pinned at the handler, as in
 // internal/users/key_reset_inline_purpose_test.go.
 func TestInlinePurpose_TablesCoverTheClosedSet(t *testing.T) {
-	require.Len(t, stepup.Purposes(), 17+41)
+	require.Len(t, stepup.Purposes(), 17+44)
 }
 
 // TestInlinePurpose_ProductionVerifierCallerCensus makes a new verifier caller
@@ -321,6 +324,9 @@ func TestInlinePurpose_ProductionVerifierCallerCensus(t *testing.T) {
 		"dm/message_delete_softlock.go:confirmDMDeleteTx:VerifyOwnRuleTx":             {owners: []string{"confirmDMMessageDelete"}},
 		"dm/purge.go:verifyPurgeStepUpWithMFA:VerifyMFAFactor":                        {owners: []string{"verifyPurgeStepUpWithMFA"}},
 		"dm/visibility.go:verifyClearStepUp:VerifyOwnRuleTx":                          {owners: []string{"ClearConversation"}},
+		"emojis/mutations.go:createEmojiTx:Require":                                   {owners: []string{"CreateEmoji"}},
+		"emojis/mutations.go:updateEmojiTx:Require":                                   {owners: []string{"UpdateEmoji"}},
+		"emojis/mutations.go:deleteEmojiTx:Require":                                   {owners: []string{"DeleteEmoji"}},
 		"messages/softlock.go:confirmServerRuleTx:ConfirmTx":                          {owners: []string{"DeleteMessage", "PurgeChannel", "PurgeServer"}},
 		"messages/softlock.go:verifyOwnRuleTx:VerifyOwnRuleTx":                        {owners: []string{"DeleteMessage", "PurgeChannel", "PurgeServer"}},
 		"mfa/factor_removal_stepup.go:requireFactorRemovalStepUpTx:VerifyMFAFactorTx": {owners: []string{"TOTPDisable", "WebAuthnDeleteCredential"}},

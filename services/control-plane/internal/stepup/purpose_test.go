@@ -12,7 +12,7 @@ import (
 // routes shared would let a token minted for one be spent on the other.
 func TestPurposes_ClosedSet(t *testing.T) {
 	all := Purposes()
-	require.Len(t, all, 58, "one purpose per consumer route; update the table and this count together")
+	require.Len(t, all, 61, "one purpose per consumer route; update the table and this count together")
 
 	seen := map[Purpose]bool{}
 	for _, p := range all {
@@ -67,8 +67,11 @@ func TestPurposes_ClosedSet(t *testing.T) {
 		PurposeServerDirectoryRotateInvite: "servers.directory_rotate_invite",
 		PurposeServerAfterburnerPoolCreate: "servers.afterburner_pool_create",
 		PurposeServerAfterburnerPoolCancel: "servers.afterburner_pool_cancel",
+		PurposeServerEmojiCreate:           "servers.emoji_create",
+		PurposeServerEmojiUpdate:           "servers.emoji_update",
+		PurposeServerEmojiDelete:           "servers.emoji_delete",
 	}
-	require.Len(t, dangerous, 22, "A-5 + server billing + vanity invites + airspace directory + Afterburner adds 22 dangerous purposes")
+	require.Len(t, dangerous, 25, "A-5 + server billing + vanity invites + airspace directory + Afterburner + server emojis adds 25 dangerous purposes")
 	for p, wire := range dangerous {
 		require.Equal(t, Purpose(wire), p)
 		require.True(t, seen[p], "%q must be in the closed set", p)
@@ -90,6 +93,7 @@ func TestGraceEligiblePurposes_ClosedSet(t *testing.T) {
 		PurposeMemberBan, PurposeMemberKickPurge, PurposeRoleDelete, PurposeChannelExpirationShorten,
 		PurposeServerVanityInviteSet, PurposeServerVanityInviteDelete,
 		PurposeServerDirectoryUpdate, PurposeServerDirectoryDelete, PurposeServerDirectoryRotateInvite,
+		PurposeServerEmojiCreate, PurposeServerEmojiUpdate, PurposeServerEmojiDelete,
 	}
 	require.ElementsMatch(t, want, GraceEligiblePurposes())
 

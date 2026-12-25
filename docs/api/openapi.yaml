@@ -11206,6 +11206,72 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /media/emojis/{server_id}/{emoji_id}:
+    get:
+      tags:
+      - Media
+      summary: Get a custom server emoji image
+      operationId: mediaProxyServerEmoji
+      description: 'Public Tier 1 image proxy — custom emojis are surfaced across servers via PermUseExternalEmoji; the unguessable UUID gates discovery.
+
+        Rate limit: 300 requests per minute (IP-based).
+
+        '
+      security: []
+      parameters:
+      - name: server_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Server UUID
+      - name: emoji_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Custom emoji UUID
+      responses:
+        '200':
+          description: Custom emoji image stream (image/png or image/gif)
+          headers:
+            Cache-Control:
+              description: public, max-age=86400, immutable
+              schema:
+                type: string
+            X-Content-Type-Options:
+              description: nosniff
+              schema:
+                type: string
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/gif:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid server ID or emoji ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Emoji not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Object storage not configured or unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /media/server-icons/{server_id}:
     get:
       tags:
@@ -12677,8 +12743,8 @@ paths:
               properties:
                 emoji:
                   type: string
-                  maxLength: 32
-                  description: Emoji sequence (max 32 bytes; must contain a non-ASCII rune, no letters/digits/whitespace)
+                  maxLength: 64
+                  description: Unicode emoji sequence (max 32 bytes) or canonical custom:<uuid> token (43 bytes)
       responses:
         '200':
           description: Reaction toggled
@@ -12700,20 +12766,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '401':
-          description: Missing, invalid, or stale bearer token
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
         '403':
-          description: Not a member of the channel's server or insufficient permissions
+          description: Not a member of the channel's server, insufficient permissions, timed out, emoji unavailable due to tier downgrade, or external emoji forbidden
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: Message not found, or DM message not visible to the caller
+          description: Message or custom emoji not found, or DM message not visible to the caller
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing, invalid, or stale bearer token
           content:
             application/json:
               schema:
@@ -15435,6 +15501,9 @@ paths:
                   - servers.directory_rotate_invite
                   - servers.afterburner_pool_create
                   - servers.afterburner_pool_cancel
+                  - servers.emoji_create
+                  - servers.emoji_update
+                  - servers.emoji_delete
       responses:
         '200':
           description: WebAuthn assertion options (CredentialAssertion)
@@ -18907,6 +18976,233 @@ paths:
                 $ref: '#/components/schemas/SuccessMessage'
         '400':
           $ref: '#/components/responses/BadRequest'
+  /servers/{id}/emojis:
+    get:
+      tags:
+      - Servers
+      summary: List custom emojis for a server
+      operationId: listServerEmojis
+      description: 'List all custom emojis for a server ordered by creation time, with live tier availability.
+
+        Rate limit: 60 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Server custom emojis
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerEmojiListResponse'
+        '400':
+          description: Invalid server ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Not a server member
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      tags:
+      - Servers
+      summary: Upload a custom server emoji
+      operationId: createServerEmoji
+      description: 'Upload and process a custom server emoji (PNG/JPEG/WebP/GIF, resized to fit 128x128). Requires PermManageServer and inline MFA confirmation when enabled.
+
+        Rate limit: 10 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+              - file
+              - name
+              properties:
+                file:
+                  type: string
+                  format: binary
+                name:
+                  type: string
+                  pattern: '^[a-z0-9_]{2,32}$'
+                mfa_code:
+                  type: string
+      responses:
+        '201':
+          description: Created custom emoji
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  emoji:
+                    $ref: '#/components/schemas/ServerEmoji'
+                required:
+                - emoji
+        '400':
+          description: Invalid input or unsupported image
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions, tier cap reached, or MFA required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Emoji name already taken in this server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Upload or processed image exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Object storage unavailable or GIF processing busy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /servers/{id}/emojis/{emoji_id}:
+    patch:
+      tags:
+      - Servers
+      summary: Rename a custom server emoji
+      operationId: updateServerEmoji
+      description: 'Rename a custom server emoji. Requires PermManageServer and inline MFA confirmation when enabled.
+
+        Rate limit: 10 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      - name: emoji_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Emoji UUID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateServerEmojiRequest'
+      responses:
+        '200':
+          description: Updated custom emoji
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  emoji:
+                    $ref: '#/components/schemas/ServerEmoji'
+                required:
+                - emoji
+        '400':
+          description: Invalid IDs, request body, or emoji name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions or MFA required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Server or emoji not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Emoji name already taken in this server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags:
+      - Servers
+      summary: Delete a custom server emoji
+      operationId: deleteServerEmoji
+      description: 'Delete a custom server emoji. Requires PermManageServer and inline MFA confirmation when enabled.
+
+        Rate limit: 10 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      - name: emoji_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Emoji UUID
+      responses:
+        '200':
+          description: Deleted custom emoji
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted:
+                    type: boolean
+                  emoji_id:
+                    type: string
+                    format: uuid
+                required:
+                - deleted
+                - emoji_id
+        '400':
+          description: Invalid IDs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions or MFA required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Server or emoji not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /servers/{id}/vanity-invite:
     get:
       tags:
@@ -21774,6 +22070,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /users/me/emojis:
+    get:
+      tags:
+      - Users
+      summary: List custom emojis across all joined servers
+      operationId: listMyServerEmojis
+      description: 'Returns custom emojis grouped by server for all joined servers that have at least one emoji, with live availability.
+
+        Rate limit: 30 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Custom emojis grouped by server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEmojiListResponse'
   /users/me/keys:
     get:
       tags:
@@ -30131,6 +30447,129 @@ components:
       required:
       - user_id
       - username
+    CustomEmojiSummary:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        server_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        url:
+          type: string
+        is_animated:
+          type: boolean
+      required:
+      - id
+      - server_id
+      - name
+      - url
+      - is_animated
+    ServerEmoji:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        server_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        url:
+          type: string
+        mime_type:
+          type: string
+          enum:
+          - image/png
+          - image/gif
+        file_size:
+          type: integer
+        width:
+          type: integer
+        height:
+          type: integer
+        is_animated:
+          type: boolean
+        available:
+          type: boolean
+        uploader_id:
+          type: string
+          format: uuid
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - server_id
+      - name
+      - url
+      - mime_type
+      - file_size
+      - width
+      - height
+      - is_animated
+      - available
+      - created_at
+      - updated_at
+    ServerEmojiListResponse:
+      type: object
+      properties:
+        emojis:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServerEmoji'
+        count:
+          type: integer
+        limit:
+          type: integer
+      required:
+      - emojis
+      - count
+      - limit
+    UserEmojiListResponse:
+      type: object
+      properties:
+        servers:
+          type: array
+          items:
+            type: object
+            properties:
+              server_id:
+                type: string
+                format: uuid
+              limit:
+                type: integer
+              count:
+                type: integer
+              emojis:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ServerEmoji'
+            required:
+            - server_id
+            - limit
+            - count
+            - emojis
+      required:
+      - servers
+    UpdateServerEmojiRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          pattern: '^[a-z0-9_]{2,32}$'
+        mfa_code:
+          type: string
+      required:
+      - name
     ReactionSummary:
       type: object
       properties:
@@ -30145,6 +30584,8 @@ components:
         me:
           type: boolean
           description: True when the requesting user has this reaction
+        custom_emoji:
+          $ref: '#/components/schemas/CustomEmojiSummary'
       required:
       - emoji
       - count

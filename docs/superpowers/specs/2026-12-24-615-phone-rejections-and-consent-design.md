@@ -1,6 +1,6 @@
 # Phone MFA: provider rejections and consent records (#615)
 
-**Status:** built. PR A (rejections), then PR B (consent record, migration 000262).
+**Status:** built. PR A (rejections), then PR B (consent record, migration 000263).
 Section 1 and the code references in section 5 describe the code before #832.
 Paths are relative to `services/control-plane/` unless they start with `docs/`.
 
@@ -123,9 +123,9 @@ is accepted too. A refused attempt also stops locking someone else's number.
 
 ## 6. PR B: consent record
 
-### 6.1 Migration `000262_phone_consent_evidence`
+### 6.1 Migration `000263_phone_consent_evidence`
 
-Take the next free number at build time (000262 at the last update). All columns are nullable, on
+Take the next free number at build time (000263 at the last update). All columns are nullable, on
 `phone_mfa_consent_events`:
 
 | Column | Type | Rule |

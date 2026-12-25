@@ -88,15 +88,16 @@ func isValidCiphertext(content string) bool {
 
 // Handler handles message-related requests
 type Handler struct {
-	db          *sql.DB
-	log         *logger.Logger
-	hub         *websocket.Hub
-	resolver    *rbac.Resolver
-	purgeEngine *purge.Engine // bulk message purge (#1352)
-	ops         OpsCounter
-	redis       *redis.Client                   // delete-rate soft-lock counter + its MFA confirmation's attempt budget (#3455)
-	mfaVerifier stepup.MFATxCodeVerifier        // step-up auth for the delete-rate soft-lock's MFA confirmation (#3455)
-	serverTiers entitlements.ServerTierResolver // server-axis tier resolver for sender server tags (#2477)
+	db           *sql.DB
+	log          *logger.Logger
+	hub          *websocket.Hub
+	resolver     *rbac.Resolver
+	purgeEngine  *purge.Engine // bulk message purge (#1352)
+	ops          OpsCounter
+	redis        *redis.Client                   // delete-rate soft-lock counter + its MFA confirmation's attempt budget (#3455)
+	mfaVerifier  stepup.MFATxCodeVerifier        // step-up auth for the delete-rate soft-lock's MFA confirmation (#3455)
+	serverTiers  entitlements.ServerTierResolver // server-axis tier resolver for sender server tags (#2477)
+	instanceType string                          // deployment instance type (e.g. "selfhost", "hosted")
 
 	// beforeSoftLockConfirmHook is a test-only ordering seam (the dm
 	// afterCandidateReadHook precedent): it runs after the soft-lock's
@@ -166,6 +167,12 @@ func (h *Handler) HasRedis() bool { return h.redis != nil }
 // sender-worn server tags on channel messages (#2477).
 func (h *Handler) SetServerTierResolver(r entitlements.ServerTierResolver) {
 	h.serverTiers = r
+}
+
+// SetInstanceType sets the deployment instance type (e.g. "selfhost", "hosted")
+// used for tier-gated custom emoji reaction checks.
+func (h *Handler) SetInstanceType(instanceType string) {
+	h.instanceType = instanceType
 }
 
 // SendMessageRequest represents a request to send a message.

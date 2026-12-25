@@ -22,6 +22,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/emojis"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasureclear"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/feedback"
@@ -882,6 +883,33 @@ func selectDMIconReadHandler(
 	return dmIconReadHandler
 }
 
+type emojisHandlerDeps struct {
+	db           *sql.DB
+	store        media.ObjectStore
+	log          *logger.Logger
+	hub          *websocket.Hub
+	resolver     *rbac.Resolver
+	serverTiers  entitlements.ServerTierResolver
+	mfaVerifier  stepup.MFATxCodeVerifier
+	redis        *redis.Client
+	cfg          *config.Config
+	dependencies RouterDependencies
+}
+
+func newEmojisHandler(d emojisHandlerDeps) *emojis.Handler {
+	handler := emojis.NewHandler(d.db, d.store, d.log, d.hub, d.resolver, d.serverTiers)
+	handler.SetMFAVerifier(d.mfaVerifier)
+	handler.SetRedis(d.redis)
+	handler.SetInstanceType(d.cfg.InstanceType)
+	if d.dependencies.MediaStoreResolver != nil {
+		handler.SetStoreResolver(d.dependencies.MediaStoreResolver)
+	}
+	if d.dependencies.MediaWriteRouter != nil {
+		handler.SetWriteRouter(d.dependencies.MediaWriteRouter)
+	}
+	return handler
+}
+
 func newHubWithSecurityEvents(db *sql.DB, redis *redis.Client, counters *opsmetrics.Counters, events securityevent.Emitter, cfg config.WSEventBudgetConfig, admitter websocket.EventAdmitter) (*websocket.Hub, error) {
 	policy := websocket.EventBudgetConfig{Enabled: cfg.Enabled, ScalePercent: cfg.ScalePercent}
 	hub, err := websocket.NewHubWithEventAdmission(db, redis, counters, policy, admitter)
@@ -1277,6 +1305,7 @@ func NewRouter(
 	// this and the dmHandler side once dmHandler exists.
 	messagesHandler.SetMFAVerifier(mfaHandler)
 	messagesHandler.SetRedis(redis)
+	messagesHandler.SetInstanceType(cfg.InstanceType)
 	// #1353: give the members handler the purge capability for optional purge-on-ban/kick,
 	// sharing the standalone purge endpoint's fail-closed rate-limit config (Codex P2 review).
 	membersHandler.SetServerMessagePurger(messagesHandler, purgeRateLimit, purgeRateWindow)
@@ -1439,7 +1468,19 @@ func NewRouter(
 	invitesHandler.SetMFAVerifier(mfaHandler)
 	invitesHandler.SetRedis(redis)
 	invitesHandler.SetInstanceType(cfg.InstanceType)
-	requireDangerousActionGatesWired(log, channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler)
+	emojisHandler := newEmojisHandler(emojisHandlerDeps{
+		db:           db,
+		store:        store,
+		log:          log,
+		hub:          hub,
+		resolver:     rbacResolver,
+		serverTiers:  serverEntCache,
+		mfaVerifier:  mfaHandler,
+		redis:        redis,
+		cfg:          cfg,
+		dependencies: dependencies,
+	})
+	requireDangerousActionGatesWired(log, channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler)
 	wsHandler := websocket.NewHandler(hub, db, redis, cfg.JWTSecret, cfg.AllowedOrigins,
 		credFence, middleware.SecurityHeaderSet(cfg.Environment, cfg.HSTSHeaderValue))
 	wsHandler.SetAttestation(cfg.RequireClientAttestation, log)
@@ -1461,7 +1502,7 @@ func NewRouter(
 	// #3454: the same predicate the boot guard above enforced, so the
 	// capability can never advertise a gate the guard would not have admitted.
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
-		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler) == "")
+		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "")
 	updatesHandler := updates.NewHandler(cfg, log)
 	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
@@ -2447,6 +2488,12 @@ func NewRouter(
 					usersHandler.ChangePassword,
 				)
 
+				// Custom emojis across all joined servers (single-round-trip picker hydrate)
+				userRoutes.GET("/me/emojis",
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					emojisHandler.ListMyEmojis,
+				)
+
 				// Get user's public key (for E2EE key wrapping)
 				userRoutes.GET("/:user_id/public-key",
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
@@ -2774,6 +2821,24 @@ func NewRouter(
 				serverRoutes.DELETE("/:id/vanity-invite",
 					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
 					invitesHandler.DeleteVanityInvite,
+				)
+
+				// Custom server emojis (Self-Hosted#42)
+				serverRoutes.GET("/:id/emojis",
+					middleware.RateLimitByUser(redis, 60, 1*time.Minute),
+					emojisHandler.ListEmojis,
+				)
+				serverRoutes.POST("/:id/emojis",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					emojisHandler.CreateEmoji,
+				)
+				serverRoutes.PATCH("/:id/emojis/:emoji_id",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					emojisHandler.UpdateEmoji,
+				)
+				serverRoutes.DELETE("/:id/emojis/:emoji_id",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					emojisHandler.DeleteEmoji,
 				)
 
 				// Airspace server directory listing management (#719)
@@ -3658,6 +3723,10 @@ func registerPublicTier1MediaRoutes(v1 *gin.RouterGroup, mediaHandler *media.Han
 			middleware.RateLimitByIP(redis, 120, 1*time.Minute),
 			mediaHandler.ProxyServerBanner,
 		)
+		v1.GET("/media/emojis/:server_id/:emoji_id",
+			middleware.RateLimitByIP(redis, 300, 1*time.Minute),
+			mediaHandler.ProxyServerEmoji,
+		)
 		// Public so GitHub's camo image proxy can fetch screenshots embedded
 		// in filed bug-report issues without an Authorization header (#1747).
 		v1.GET("/media/feedback-screenshots/:id",
@@ -3676,6 +3745,7 @@ func registerPublicTier1MediaRoutes(v1 *gin.RouterGroup, mediaHandler *media.Han
 		v1.GET("/media/banners/:user_id", mediaUnavailable)
 		v1.GET("/media/server-icons/:server_id", mediaUnavailable)
 		v1.GET("/media/server-banners/:server_id", mediaUnavailable)
+		v1.GET("/media/emojis/:server_id/:emoji_id", mediaUnavailable)
 		v1.GET("/media/feedback-screenshots/:id", feedbackHandler.RequireEnabled, mediaUnavailable)
 	}
 }
