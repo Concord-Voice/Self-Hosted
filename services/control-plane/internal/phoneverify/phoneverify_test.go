@@ -316,3 +316,76 @@ func TestStartRejectsInvalidRequestBeforeTransport(t *testing.T) {
 	assert.ErrorIs(t, err, ErrRejected)
 	assert.False(t, called)
 }
+
+func refusal(status int, contentType, body string) *http.Response {
+	response := testHTTPResponse(status, body)
+	response.Header.Set(contentTypeHeader, contentType)
+	return response
+}
+
+func TestStartClassifiesDefiniteRefusals(t *testing.T) {
+	for code, reason := range startRejections {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			status := http.StatusForbidden
+			if code == 20429 {
+				status = http.StatusTooManyRequests
+			}
+			body := fmt.Sprintf(`{"code":%d,"message":"refused %s","more_info":"https://example.test","status":%d,"added_later":{"a":1}}`, code, testNumber, status)
+			provider := testProvider(t, func(*http.Request) (*http.Response, error) {
+				return refusal(status, "application/json; charset=utf-8", body), nil
+			})
+			_, err := provider.Start(t.Context(), StartRequest{To: testNumber, Channel: ChannelText})
+			var rejection *Rejection
+			require.ErrorAs(t, err, &rejection)
+			assert.Equal(t, Rejection{Reason: reason, Code: code}, *rejection)
+			require.ErrorIs(t, err, ErrRejected)
+			assert.NotContains(t, err.Error(), testNumber)
+		})
+	}
+}
+
+func TestStartKeepsUnprovenFailuresUncertain(t *testing.T) {
+	const jsonType = "application/json"
+	repeated := refusal(http.StatusBadRequest, jsonType, `{"code":60200,"status":400}`)
+	repeated.Header.Add(contentTypeHeader, jsonType)
+	for _, tc := range []struct {
+		name     string
+		response *http.Response
+		want     error
+	}{
+		{"max send attempts", refusal(429, jsonType, `{"code":60203,"status":429}`), ErrRateLimited},
+		{"concurrent requests", refusal(429, jsonType, `{"code":60212,"status":429}`), ErrRateLimited},
+		{"unlisted code", refusal(400, jsonType, `{"code":60299,"status":400}`), ErrRejected},
+		{"status mismatch", refusal(403, jsonType, `{"code":60200,"status":400}`), ErrRejected},
+		{"missing status", refusal(400, jsonType, `{"code":60200}`), ErrRejected},
+		{"wrong content type", refusal(400, "text/html", `{"code":60200,"status":400}`), ErrRejected},
+		{"repeated content type", repeated, ErrRejected},
+		{"duplicate name", refusal(400, jsonType, `{"code":1,"code":60200,"status":400}`), ErrRejected},
+		{"trailing value", refusal(400, jsonType, `{"code":60200,"status":400}{}`), ErrRejected},
+		{"oversized", refusal(400, jsonType, `{"code":60200,"status":400}`+strings.Repeat(" ", verifyResponseMaxBytes)), ErrRejected},
+		{"empty", refusal(400, jsonType, ""), ErrRejected},
+		{"generic not found", refusal(404, jsonType, `{"code":20404,"status":404}`), ErrTerminal},
+		{"server error with a listed code", refusal(500, jsonType, `{"code":60200,"status":500}`), ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := testProvider(t, func(*http.Request) (*http.Response, error) { return tc.response, nil })
+			_, err := provider.Start(t.Context(), StartRequest{To: testNumber, Channel: ChannelText})
+			require.ErrorIs(t, err, tc.want)
+			var rejection *Rejection
+			assert.NotErrorAs(t, err, &rejection)
+		})
+	}
+}
+
+func TestOnlyStartReturnsRejection(t *testing.T) {
+	provider := testProvider(t, func(*http.Request) (*http.Response, error) {
+		return refusal(400, "application/json", `{"code":60200,"status":400}`), nil
+	})
+	_, checkErr := provider.Check(t.Context(), CheckRequest{VerificationSID: testVerifySID, To: testNumber, Code: "123456", AllowedChannels: []Channel{ChannelText}})
+	cancelErr := provider.Cancel(t.Context(), CancelRequest{VerificationSID: testVerifySID, To: testNumber, AllowedChannels: []Channel{ChannelText}})
+	for _, err := range []error{checkErr, cancelErr} {
+		var rejection *Rejection
+		require.ErrorIs(t, err, ErrRejected)
+		assert.NotErrorAs(t, err, &rejection)
+	}
+}

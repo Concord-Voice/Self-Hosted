@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strconv"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 )
@@ -16,9 +17,9 @@ type phoneSourceKey struct{}
 
 // PhoneRequestSource uses Gin's configured trusted proxy rules. Handlers never
 // accept an account, destination, or source identifier from the JSON body for
-// purposes of accounting.
+// purposes of accounting. One IPv6 /64 is one source, as in the request limits.
 func PhoneRequestSource(c *gin.Context) {
-	ctx := context.WithValue(c.Request.Context(), phoneSourceKey{}, c.ClientIP())
+	ctx := context.WithValue(c.Request.Context(), phoneSourceKey{}, middleware.ClientIPBucket(c))
 	c.Request = c.Request.WithContext(ctx)
 	c.Next()
 }

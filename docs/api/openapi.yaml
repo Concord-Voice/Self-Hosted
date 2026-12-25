@@ -736,8 +736,10 @@ paths:
                 $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
         '429':
-          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After. A rate-limit response never extends the accepted delivery operation or authorizes an immediate retry.
+          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After. `code` is `phone_rate_limited` when the provider itself refused the send. A rate-limit response never extends the accepted delivery operation or authorizes an immediate retry.
           headers:
             Retry-After:
               description: Seconds from receipt. Wait until the later of this delay and the retry_after deadline from the last accepted send.
@@ -747,7 +749,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneSendError'
         '503':
           description: Durable phone state or the provider is unavailable. No phone proof or session authority is granted.
           content:
@@ -7393,7 +7395,9 @@ paths:
       summary: Cancel a DM voice call ring
       description: 'Cancel a pending ring before any callee accepts. Only the ring initiator may
 
-        cancel; broadcasts dm_voice_call_canceled to the conversation.
+        cancel; broadcasts dm_voice_call_canceled to the conversation, and a
+
+        dm_call_event when the history row is stored.
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -7616,6 +7620,51 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/VoiceParticipant'
+                  call_event:
+                    description: >-
+                      The conversation's rung call while it is live. `null` confirms that
+                      no rung call is live. The field is absent when the server cannot say,
+                      and the client then keeps what it has.
+                    type: object
+                    nullable: true
+                    required: [message_id, created_at, call_event_payload]
+                    properties:
+                      message_id:
+                        type: string
+                        format: uuid
+                        description: The call ID. The stored row uses the same ID when the call ends.
+                      created_at:
+                        type: string
+                        format: date-time
+                      call_event_payload:
+                        type: object
+                        required: [ring_id, caller_user_id, participant_user_ids, started_at, status, duration_seconds]
+                        properties:
+                          ring_id:
+                            type: string
+                            format: uuid
+                          caller_user_id:
+                            type: string
+                            format: uuid
+                          participant_user_ids:
+                            type: array
+                            description: Only the caller while the call is live.
+                            items:
+                              type: string
+                              format: uuid
+                          started_at:
+                            type: string
+                            format: date-time
+                          answered_at:
+                            type: string
+                            format: date-time
+                            description: Present once the call is answered.
+                          status:
+                            type: string
+                            enum: [started, answered]
+                          duration_seconds:
+                            type: integer
+                            description: Always 0 while the call is live.
         '400':
           description: Invalid conversation ID
           content:
@@ -7643,6 +7692,8 @@ paths:
         Invisible, missing, unknown, or unavailable presence is treated as offline and
 
         receives no invitation. Only one ring may be pending per conversation at a time.
+
+        Also sends dm_call_event with status started to every participant.
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -8542,7 +8593,13 @@ paths:
         enable submission by configuring their feedback repository and FEEDBACK_PAT.
 
 
-        Development configurations with an empty repository or FEEDBACK_PAT use
+        The server files issues either with FEEDBACK_PAT or as a GitHub App with
+        FEEDBACK_APP_CLIENT_ID, FEEDBACK_APP_INSTALLATION_ID and
+        FEEDBACK_APP_PRIVATE_KEY_B64 (the base64-encoded PEM key). Setting both,
+        only some of the App values, or App values without a valid FEEDBACK_REPO, stops startup. The self-host bundle passes only FEEDBACK_PAT.
+
+
+        Development configurations with an empty repository or credential use
         the dev stub, which logs the assembled issue body and returns `{dev: true}`
         without filing a real issue. Production credential validation still applies.
 
@@ -8648,12 +8705,13 @@ paths:
                     Publication outcomes remain recordable after account deletion.
                     Confirmed published images
                     remain retained. On SaaS, every submitted screenshot, including a
-                    permanently retained one, is deleted 180 days after upload. Unresolved publication pins become permanently retained
+                    permanently retained one, is deleted 72 hours after upload once the feedback repository holds a copy, and after 180 days without one. Unresolved publication pins become permanently retained
                     and eligible for offload at a separate retained_at deadline, 72 hours
                     from the first unresolved pending-to-pinned transition, without
                     claiming publication success. Later pins do not extend this deadline.
                     Before permanent retention, a definitive
-                    provider rejection releases only that submission''s pin and restores
+                    provider rejection, or a failure to get a GitHub App token before the
+                    issue request is sent, releases only that submission''s pin and restores
                     pending state when no other attempt protects the image, clearing
                     retained_at so a later independent pin starts a new retention window. Original pending
                     expiry remains 72 hours after staging, so a late rejection can make an
@@ -8688,7 +8746,7 @@ paths:
                   dev:
                     type: boolean
                     description: True when a development configuration logged the
-                      issue body instead of filing it (repository or FEEDBACK_PAT unset).
+                      issue body instead of filing it (repository or credential unset).
         '400':
           description: Invalid request body or screenshot attachment (including ownership, expiry, and upload state)
         '401':
@@ -11027,7 +11085,7 @@ paths:
         Pending images are read from PostgreSQL. Abandoned uploads expire after
         72 hours. Published or retained images remain readable from PostgreSQL
         until offload is confirmed. On SaaS, a submitted image returns 404 once
-        it is deleted, 180 days after upload. Remote reads use the row''s storage_backend,
+        it is deleted, 72 hours after upload once the feedback repository holds a copy (180 days without one). Remote reads use the row''s storage_backend,
         which selects the private bucket; unavailable backends return 503.
         Responses use Cache-Control: no-store, though external issue image caches
         may retain copies.
@@ -11782,6 +11840,8 @@ paths:
         It is plaintext. The returned unguessable media path (`/api/v1/media/feedback-screenshots/<uuid>`)
         is public immediately after upload, including before issue submission. Anyone with that media URL can
         fetch the image; the client passes it to POST /feedback as attachments[].url for public issue embeds.
+        On SaaS, the feedback repository then keeps its own copy, which is public and permanent
+        and outlives the account.
 
         On SaaS, uploads are refused before staging the image (HTTP 507) when the
         disk that holds PostgreSQL is 90% full or more. Before it offloads to the
@@ -11810,7 +11870,8 @@ paths:
         charged in PostgreSQL pending operator reconciliation. The storage SDK
         may retry internally, so this is not a physical object-version limit.
         Submitted screenshots remain available and count toward retained storage
-        after offload. On SaaS they are deleted 180 days after upload: the URL then
+        after offload. On SaaS they are deleted 72 hours after upload once the feedback
+        repository holds a copy, and after 180 days without one: the URL then
         answers 404, and the stored object is removed by the next daily sweep.
         A self-hosted instance keeps them until the account is erased. The returned public URL remains the same throughout.
 
@@ -11860,7 +11921,8 @@ paths:
             when abandoned screenshots expire after 72 hours; staged-byte allowance
             can also recover after confirmed offload. Retained published images
             continue to count toward retained object and byte allowances until they
-            are deleted (on SaaS, 180 days after upload).
+            are deleted (on SaaS, 72 hours after upload once copied to the feedback
+            repository, and after 180 days otherwise).
           headers:
             Retry-After:
               description: Seconds until the route rate-limit window resets, when rate-limited
@@ -13177,12 +13239,20 @@ paths:
                 $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
         '429':
-          description: Local settings, send, or route budget refused the request
+          description: Local settings, send, or route budget refused the request. `code` is `phone_rate_limited` when the provider itself refused the send.
+          headers:
+            Retry-After:
+              description: Seconds to wait before another send.
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneSendError'
         '503':
           description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
           content:
@@ -13255,12 +13325,20 @@ paths:
                 $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
         '429':
-          description: The cooldown or cumulative send budget refused the retry
+          description: The cooldown or cumulative send budget refused the retry. `code` is `phone_rate_limited` when the provider itself refused the send.
+          headers:
+            Retry-After:
+              description: Seconds to wait before another send.
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneSendError'
         '503':
           description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
           content:
@@ -23950,6 +24028,8 @@ paths:
 
         | `dm_voice_state_update` | `conversation_id`, `action`, `user_id`, `username`, `display_name`, `call_id`, optional v2 fields (`avatar_url`, mute/video/screen flags, `joined_at`, `connection_state`, `disconnected_at`, `disconnect_expires_at`, `reclaimed`, `event_ts_us`) | DM voice call state delta; `action: "soft_disconnected"` is delivered only to `?voice_roster_v2=1` connections |
 
+        | `dm_call_event` | `conversation_id`, `message_id`, `created_at`, `call_event_payload` | One DM call''s timeline entry. `message_id` is the call ID and stays the same for the whole call. `call_event_payload.status` is `started` or `answered` while a rung call is live; all participants receive these states, and they are never stored. A terminal status (`completed`, `missed`, `declined`, `canceled`, `failed`) is sent only after that row is stored, and only to participants who can see it. Clients that do not know this event ignore it |
+
         | `unread_notify` | `channel_id`, `server_id` | Unread notification |
 
         | `profile_updated` | `user_id`, `username`, `display_name`, `avatar_url`, `header_image_url`, `color_scheme`, `server_tag`, `badge_server_id` (self-only) | Profile changed (including server-tag badge updates, clears, revocations, or edits); delivered to the owner and accepted friends, shared-server peers and current DM co-participants unless either account blocked the other. `badge_server_id` (UUID or `null`) is included only on self-targeted frames and is never emitted to peers |
@@ -24391,6 +24471,17 @@ components:
               error_code:
                 type: string
                 enum: [voice_command_queue_full]
+    PhoneSendRefused:
+      description: >-
+        The provider refused the send, and no code was sent. A refused first
+        send frees the number. A refused retry keeps the earlier code and its
+        reservation. The attempt counts against the send budget. `code` names what the caller
+        can do next: use another number, use another route, try later, or
+        reply START to the sender after an opt-out.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PhoneSendError'
     PhoneRequestTooLarge:
       description: The request body exceeds 16 KiB.
       content:
@@ -30420,6 +30511,16 @@ components:
             type: string
             enum: [text, whatsapp]
           description: Current consented routes that the server will recheck before delivery.
+    PhoneSendError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          enum: [phone_number_unsupported, phone_route_unavailable, phone_temporarily_blocked, phone_opted_out, phone_rate_limited]
+          description: Present when the provider refused the send. `phone_rate_limited` is returned only with 429, and the others only with 422.
     PhoneMFAEnrollmentUnavailable:
       allOf:
       - $ref: '#/components/schemas/Error'

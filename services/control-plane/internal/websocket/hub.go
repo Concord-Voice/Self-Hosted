@@ -6831,10 +6831,35 @@ func (h *Hub) BroadcastToDMMessageAllParticipants(
 	}
 }
 
+// BroadcastToDMMessageViewersContext sends a stored message row to every
+// connected participant who can currently view it, so a repeated event cannot
+// bring back a row from history the participant cleared. It reports false when
+// the frame was not queued before the caller's cancellation.
+func (h *Hub) BroadcastToDMMessageViewersContext(
+	ctx context.Context,
+	conversationID, messageID uuid.UUID,
+	msg OutgoingMessage,
+) bool {
+	source := NewDMMessageVisibilitySource(messageID)
+	select {
+	case h.dmBroadcast <- DMBroadcastMessage{
+		ConversationID:   conversationID,
+		VisibilitySource: &source,
+		VisibilityMode:   dmVisibilityDeliveryAllConnected,
+		Data:             msg,
+	}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-h.done:
+		return false
+	}
+}
+
 // BroadcastToDMParticipants sends to every connected client owned by a current
-// participant, regardless of which DM that client has selected. Terminal call
-// events use this path so background conversations update their previews and
-// ringing state. If participant resolution is unavailable, retain the legacy
+// participant, regardless of which DM that client has selected. Live and
+// terminal call events use this path so background conversations update their
+// call state, previews and ringing state. If participant resolution is unavailable, retain the legacy
 // subscription-scoped broadcast as a graceful fallback.
 func (h *Hub) BroadcastToDMParticipants(conversationID uuid.UUID, msg OutgoingMessage) {
 	h.BroadcastToDMParticipantsContext(context.Background(), conversationID, msg)
@@ -6877,7 +6902,7 @@ func (h *Hub) BroadcastToDMParticipantsExceptContext(
 	return true
 }
 
-// BroadcastToDMParticipantsContext sends a terminal frame to every current DM
+// BroadcastToDMParticipantsContext sends a frame to every current DM
 // participant without allowing a stopped hub, blocked lookup, or full queue to
 // outlive the caller's cancellation. An ordinary lookup fault retains the
 // legacy subscription-scoped fallback.
