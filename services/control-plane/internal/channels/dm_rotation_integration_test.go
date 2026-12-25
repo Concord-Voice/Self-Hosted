@@ -256,9 +256,13 @@ func TestUnifiedDistributeDM_SuccessorClaimFences(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 
 	// A rewrap at the CURRENT epoch is not a claim and stays allowed: a peer
-	// fulfilling a pending request posts exactly this shape.
+	// fulfilling a pending request posts exactly this shape. It takes no
+	// rotation budget slot, even for a moment: a reservation leaves its key.
+	budgetKey := fmt.Sprintf(fmtRateLimitDMRotateKey, convID)
+	require.NoError(t, ts.Redis.Del(context.Background(), budgetKey).Err())
 	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(t, ts, 1, user2.ID), headers)
 	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Zero(t, ts.Redis.Exists(context.Background(), budgetKey).Val())
 
 	// The next epoch, every participant wrapped → the claim lands, and the
 	// ledger row commits WITH it: the successor claim is the only writer of

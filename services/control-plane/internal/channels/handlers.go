@@ -5095,14 +5095,15 @@ func (h *Handler) distributeDMKeysFromRequest(c *gin.Context, userID, contextID 
 		return
 	}
 
-	// Only an explicit key_version can claim a successor, so only such a
-	// request reserves a rotation budget slot. The reservation is made before
-	// the transaction (no Redis call runs inside it) and is consulted only if
-	// the claim turns out to be an unfenced rotation; any other outcome
-	// returns the slot. Without key_version the zero value is passed, which
-	// fails an unfenced claim closed.
+	// Only a key_version above every stored epoch can claim a successor, so only
+	// such a request reserves a rotation budget slot: many holders can rewrap the
+	// current key at once, and must not crowd out a rotation. The reservation is
+	// made before the transaction (no Redis call runs inside it) and is consulted
+	// only if the claim turns out to be an unfenced rotation; any other outcome
+	// returns the slot. Every other request passes the zero value, which fails an
+	// unfenced claim closed.
 	var budget dmRotationBudgetReservation
-	if req.KeyVersion != nil {
+	if req.KeyVersion != nil && !h.dmEpochStored(c.Request.Context(), contextID, *req.KeyVersion) {
 		budget = h.reserveDMRotateBudget(c.Request.Context(), dmRotateBudgetKey(contextID))
 	}
 	outcome, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, wrappedKeys, wrappedKeyVersions, dmRotationRequest{explicitVersion: req.KeyVersion, budget: budget})
@@ -5119,6 +5120,20 @@ func (h *Handler) distributeDMKeysFromRequest(c *gin.Context, userID, contextID 
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"distributed": len(outcome.delivered), "context_type": "dm"})
+}
+
+// dmEpochStored reports whether the conversation already holds keys at version
+// or later. A failed read reports false, so the caller still reserves a slot.
+func (h *Handler) dmEpochStored(ctx context.Context, conversationID string, version int) bool {
+	var stored bool
+	if err := h.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM dm_channel_keys WHERE conversation_id = $1 AND key_version >= $2)`,
+		conversationID, version,
+	).Scan(&stored); err != nil {
+		h.log.Warn("dm stored epoch read failed", "error", err)
+		return false
+	}
+	return stored
 }
 
 type dmKeyVersionQueryRower interface {
