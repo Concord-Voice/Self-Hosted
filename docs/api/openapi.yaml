@@ -10811,6 +10811,12 @@ paths:
           type: string
           format: uuid
         description: User UUID
+      - name: If-None-Match
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional opaque ETag from a prior response for conditional revalidation (returns 304 when matched after admission checks)
       responses:
         '200':
           description: Avatar image stream (content type from storage)
@@ -10819,11 +10825,26 @@ paths:
               description: no-store
               schema:
                 type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
           content:
             image/*:
               schema:
                 type: string
                 format: binary
+        '304':
+          description: Avatar unchanged (matches If-None-Match after admission checks)
+          headers:
+            Cache-Control:
+              description: no-store
+              schema:
+                type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
         '400':
           description: Invalid user ID (not a UUID)
           content:
@@ -10871,6 +10892,12 @@ paths:
           type: string
           format: uuid
         description: User UUID
+      - name: If-None-Match
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional opaque ETag from a prior response for conditional revalidation (returns 304 when matched after admission checks)
       responses:
         '200':
           description: Banner image stream (content type from storage)
@@ -10879,11 +10906,26 @@ paths:
               description: no-store
               schema:
                 type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
           content:
             image/*:
               schema:
                 type: string
                 format: binary
+        '304':
+          description: Banner unchanged (matches If-None-Match after admission checks)
+          headers:
+            Cache-Control:
+              description: no-store
+              schema:
+                type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
         '400':
           description: Invalid user ID (not a UUID)
           content:
@@ -10945,6 +10987,12 @@ paths:
           type: string
           format: uuid
         description: DM conversation UUID
+      - name: If-None-Match
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional opaque ETag from a prior response for conditional revalidation (returns 304 when matched after participant lock and transaction commit)
       responses:
         '200':
           description: 'Complete group DM icon bytes (content type from storage)'
@@ -10955,11 +11003,28 @@ paths:
                 type: string
                 enum:
                 - private, no-store
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
           content:
             image/*:
               schema:
                 type: string
                 format: binary
+        '304':
+          description: 'Group DM icon unchanged (matches If-None-Match after participant lock and transaction commit)'
+          headers:
+            Cache-Control:
+              description: Applies to every matched DM-icon GET response
+              schema:
+                type: string
+                enum:
+                - private, no-store
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
         '400':
           description: 'Invalid conversation ID or an existing global request-header rejection'
           headers:
@@ -11173,6 +11238,12 @@ paths:
           type: string
           format: uuid
         description: Server UUID
+      - name: If-None-Match
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional opaque ETag from a prior response for conditional revalidation (returns 304 when matched)
       responses:
         '200':
           description: Server banner image stream (content type from storage)
@@ -11181,11 +11252,26 @@ paths:
               description: public, max-age=3600, must-revalidate
               schema:
                 type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
           content:
             image/*:
               schema:
                 type: string
                 format: binary
+        '304':
+          description: Server banner unchanged (matches If-None-Match)
+          headers:
+            Cache-Control:
+              description: public, max-age=3600, must-revalidate
+              schema:
+                type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
         '400':
           description: Invalid server ID (not a UUID)
           content:
@@ -11293,6 +11379,12 @@ paths:
           type: string
           format: uuid
         description: Server UUID
+      - name: If-None-Match
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional opaque ETag from a prior response for conditional revalidation (returns 304 when matched)
       responses:
         '200':
           description: Server icon image stream (content type from storage)
@@ -11301,11 +11393,26 @@ paths:
               description: public, max-age=3600, must-revalidate
               schema:
                 type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
           content:
             image/*:
               schema:
                 type: string
                 format: binary
+        '304':
+          description: Server icon unchanged (matches If-None-Match)
+          headers:
+            Cache-Control:
+              description: public, max-age=3600, must-revalidate
+              schema:
+                type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
         '400':
           description: Invalid server ID (not a UUID)
           content:
@@ -24385,6 +24492,9 @@ paths:
 
         | `server_updated` | `server_id`, `name`, `icon_url`, `banner_url`, `allow_embedded_content`,
         `allow_role_subscription_management`, `allow_afterburner`, `server_tag` | Server modified |
+
+        | `dm_conversation_updated` | `conversation_id`, `name`, `icon_url` | Group DM name or icon
+        updated (sent fail-closed to current participants after commit) |
 
         | `afterburner_pool_updated` | `server_id`, `pool_id`, `state` | Sent to clients subscribed to
         the server when an Afterburner pool is created, activated, updated, or canceled (IDs and state only) |
