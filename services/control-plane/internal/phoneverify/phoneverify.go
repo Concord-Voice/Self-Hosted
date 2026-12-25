@@ -42,6 +42,62 @@ var (
 	ErrInvalidResponse = errors.New("phone verification response is invalid")
 )
 
+// Reason is why the provider refused to start a verification, named by what the
+// account owner can do about it. Its value is the public API error code.
+type Reason string
+
+const (
+	// ReasonNumberUnsupported means this number cannot receive codes.
+	ReasonNumberUnsupported Reason = "phone_number_unsupported"
+	// ReasonRouteUnavailable means the chosen route cannot deliver codes.
+	ReasonRouteUnavailable Reason = "phone_route_unavailable"
+	// ReasonTemporarilyBlocked means a provider fraud control blocked the send.
+	ReasonTemporarilyBlocked Reason = "phone_temporarily_blocked"
+	// ReasonOptedOut means the number's owner replied STOP to the sender.
+	ReasonOptedOut Reason = "phone_opted_out"
+	// ReasonRateLimited means the provider did not process the request.
+	ReasonRateLimited Reason = "phone_rate_limited"
+	// ReasonCredentials means the provider refused this deployment's API key.
+	ReasonCredentials Reason = "phone_provider_credentials"
+)
+
+// startRejections lists the codes that, in the 4xx reply to Start itself, mean
+// that no verification was created. A later delivery failure or fallback
+// belongs to a verification that Start already returned. 60203 and 60212 are absent on purpose: they report other activity
+// on the number, so a verification we do not know about may be live.
+var startRejections = map[int]Reason{
+	20003: ReasonCredentials,
+	20429: ReasonRateLimited,
+	21211: ReasonNumberUnsupported,
+	21408: ReasonNumberUnsupported,
+	21610: ReasonOptedOut,
+	21614: ReasonNumberUnsupported,
+	30630: ReasonOptedOut,
+	60200: ReasonNumberUnsupported,
+	60205: ReasonNumberUnsupported,
+	60223: ReasonRouteUnavailable,
+	60238: ReasonTemporarilyBlocked,
+	60242: ReasonRouteUnavailable,
+	60410: ReasonTemporarilyBlocked,
+	60412: ReasonTemporarilyBlocked,
+	60413: ReasonTemporarilyBlocked,
+	60428: ReasonRouteUnavailable,
+	60605: ReasonNumberUnsupported,
+	68008: ReasonRouteUnavailable,
+}
+
+// Rejection is a definite refusal of Start: no verification exists and no code
+// was sent. It carries no provider text, which can contain the number.
+type Rejection struct {
+	Reason Reason
+	Code   int
+}
+
+func (*Rejection) Error() string { return ErrRejected.Error() }
+
+// Unwrap keeps errors.Is(err, ErrRejected) true.
+func (*Rejection) Unwrap() error { return ErrRejected }
+
 // Channel is the user-visible delivery route. Text is represented as Verify SMS;
 // Twilio may deliver it as RCS under its configured automatic upgrade.
 type Channel string
@@ -301,6 +357,9 @@ func (c *Client) post(ctx context.Context, path string, form url.Values) (verify
 	if response.StatusCode == http.StatusNotFound && form.Get("Status") == string(StatusCanceled) {
 		return verifyResponse{}, cancellationNotFound(response, path)
 	}
+	if form.Has("Channel") && response.StatusCode >= 400 && response.StatusCode < 500 {
+		return verifyResponse{}, startRefusal(response)
+	}
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusCreated {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64*1024))
 		return verifyResponse{}, providerStatus(response.StatusCode)
@@ -322,19 +381,49 @@ func (c *Client) post(ctx context.Context, path string, form url.Values) (verify
 	return decoded, nil
 }
 
-// A 404 can also indicate a bad route. Only cancellation of the pinned
-// resource can use this result, never a start or a code check.
-func cancellationNotFound(response *http.Response, path string) error {
+// startRefusal returns a Rejection only for a well-formed provider error whose
+// code proves that Start sent nothing. Every other 4xx stays uncertain.
+func startRefusal(response *http.Response) error {
+	uncertain := providerStatus(response.StatusCode)
+	body, ok := providerErrorBody(response)
+	if !ok {
+		return uncertain
+	}
+	var detail struct {
+		Status int `json:"status"`
+		Code   int `json:"code"`
+	}
+	// Duplicate names and trailing values fail. Unknown members are allowed, so
+	// a field the provider adds later does not make every refusal uncertain.
+	if err := jsonv2.Unmarshal(body, &detail); err != nil || detail.Status != response.StatusCode {
+		return uncertain
+	}
+	reason, known := startRejections[detail.Code]
+	if !known {
+		return uncertain
+	}
+	return &Rejection{Reason: reason, Code: detail.Code}
+}
+
+// providerErrorBody reads a bounded JSON error body with one content type.
+func providerErrorBody(response *http.Response) ([]byte, bool) {
 	values := response.Header.Values(contentTypeHeader)
 	if len(values) != 1 {
-		return ErrTerminal
+		return nil, false
 	}
 	mediaType, _, err := mime.ParseMediaType(values[0])
 	if err != nil || mediaType != "application/json" {
-		return ErrTerminal
+		return nil, false
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, verifyResponseMaxBytes+1))
-	if err != nil || len(body) > verifyResponseMaxBytes {
+	return body, err == nil && len(body) <= verifyResponseMaxBytes
+}
+
+// A 404 can also indicate a bad route. Only cancellation of the pinned
+// resource can use this result, never a start or a code check.
+func cancellationNotFound(response *http.Response, path string) error {
+	body, ok := providerErrorBody(response)
+	if !ok {
 		return ErrTerminal
 	}
 	var detail struct {

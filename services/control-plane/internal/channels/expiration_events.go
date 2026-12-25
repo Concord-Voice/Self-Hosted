@@ -19,11 +19,8 @@ import (
 const expirationEventMessagesType = "expiration_event"
 
 // wsExpirationEvent is the WebSocket event type broadcast for a channel
-// expiration-policy change. There is no pre-existing live delivery for any
-// system-message row to mirror (dm_messages call_event rows are written by
-// internal/dm/call_events.go with no WS broadcast at all — a call event
-// reaches clients only on next fetch), so this is a new, purpose-built event
-// rather than a reuse of the generic "message" broadcast: the REST handler
+// expiration-policy change. Like dm_call_event for DM call rows, it is a
+// purpose-built event rather than a reuse of the generic "message" broadcast: the REST handler
 // that produces it has no *websocket.Client to build a message-shaped
 // payload from, and a minimal envelope avoids dragging in message-create
 // fields (attachments, gif_slug, reply_to_id, …) that do not apply here.

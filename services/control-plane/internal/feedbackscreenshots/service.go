@@ -269,7 +269,7 @@ func (s *Service) ConfirmPublished(ctx context.Context, receipt string, paths []
 }
 
 // ReleaseRejected releases only this submission's pins after an explicit
-// provider rejection. Concurrent submissions keep their own attempts, and a
+// provider rejection, or when the issue request was never sent. Concurrent submissions keep their own attempts, and a
 // screenshot already confirmed in another report remains pinned.
 func (s *Service) ReleaseRejected(ctx context.Context, receipt string, paths []string) error {
 	return s.finishPin(ctx, receipt, paths, false)

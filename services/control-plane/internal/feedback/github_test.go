@@ -21,7 +21,7 @@ func TestCreateIssue_Success(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodPost, r.Method)
-		assert.Equal(t, "/repos/Concord-Voice/Concord-Voice-Feedback/issues", r.URL.Path)
+		assert.Equal(t, "/repos/Concord-Voice/Feedback/issues", r.URL.Path)
 		capturedAuth = r.Header.Get("Authorization")
 		capturedAPIVersion = r.Header.Get("X-GitHub-Api-Version")
 		capturedAccept = r.Header.Get("Accept")
@@ -33,7 +33,7 @@ func TestCreateIssue_Success(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewClient("test-pat", "Concord-Voice/Concord-Voice-Feedback")
+	client := NewClient("test-pat", "Concord-Voice/Feedback")
 	client.baseURL = srv.URL
 
 	issue, err := client.CreateIssue(context.Background(), IssueRequest{

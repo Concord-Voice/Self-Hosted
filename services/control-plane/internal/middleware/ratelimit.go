@@ -159,7 +159,7 @@ func RateLimitGlobal(redis *redis.Client, key string, requests int, window time.
 // ONLY for privileged-write routes where the limiter is the single velocity
 // control and an open floodgate is worse than a brief outage — e.g.
 // POST /api/v1/feedback, which creates issues in a PUBLIC repo via a privileged
-// PAT (#158). All other routes keep the fail-open RateLimitByUser to favor
+// credential, a GitHub App or a PAT (#158). All other routes keep the fail-open RateLimitByUser to favor
 // availability.
 func RateLimitByUserFailClosed(redis *redis.Client, requests int, window time.Duration) gin.HandlerFunc {
 	config := RateLimitConfig{

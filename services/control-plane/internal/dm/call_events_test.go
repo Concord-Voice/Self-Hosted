@@ -227,15 +227,15 @@ func TestInsertCompletedCallEventForDMRoom_ForgetsAcceptedCorrelationOnFallbackF
 // The validation guards return before any database work, so a nil *sql.DB is
 // safe here and proves nothing was written or respawned.
 func TestInsertCompletedCallEvent_RejectsAnIncompleteSummary(t *testing.T) {
-	respawned, err := InsertCompletedCallEvent(context.Background(), nil, uuid.New(), CompletedCallSummary{})
+	row, err := InsertCompletedCallEvent(context.Background(), nil, uuid.New(), CompletedCallSummary{})
 	require.Error(t, err)
-	assert.Nil(t, respawned)
+	assert.Nil(t, row)
 }
 
 func TestInsertCompletedCallEventForDMHeartbeat_RejectsAMissingIdentity(t *testing.T) {
-	respawned, err := InsertCompletedCallEventForDMHeartbeat(
+	row, err := InsertCompletedCallEventForDMHeartbeat(
 		context.Background(), nil, uuid.New(), uuid.Nil, uuid.Nil, uuid.Nil, time.Time{},
 	)
 	require.Error(t, err)
-	assert.Nil(t, respawned)
+	assert.Nil(t, row)
 }

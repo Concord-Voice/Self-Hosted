@@ -4,6 +4,8 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -37,7 +39,7 @@ import (
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
 )
 
-// TestBuildFeedbackHandler_DevStub verifies that an empty PAT / repo lands the
+// TestBuildFeedbackHandler_DevStub verifies that an empty credential / repo lands the
 // handler on the log-only dev-stub path (handlers.go's `nil` GitHubIssueCreator
 // branch). Production guard at config.go fatal-exits before we reach this with
 // empty values in `ENVIRONMENT=production`, so the dev-stub is a
@@ -59,7 +61,7 @@ func TestBuildFeedbackHandler_GitHubWired(t *testing.T) {
 	cfg := &config.Config{
 		GitHubFeedback: config.GitHubFeedbackConfig{ //nolint:gosec // G101: test fixture with fake PAT
 			Token: "ghp_fake_test_pat", // #nosec G101 -- test fixture
-			Repo:  "Concord-Voice/Concord-Voice-Feedback",
+			Repo:  "Concord-Voice/Feedback",
 		},
 	}
 	h := buildFeedbackHandler(cfg, logger.New("test"))
@@ -90,6 +92,25 @@ func TestBuildFeedbackHandler_OnlyRepoStillDevStub(t *testing.T) {
 	}
 	h := buildFeedbackHandler(cfg, logger.New("test"))
 	require.NotNil(t, h)
+}
+
+// TestBuildFeedbackHandler_AppFailureReturns502 pins the App wiring: the report
+// goes to the token endpoint first, and without a token it ends in the existing
+// 502 with no issue request. (The boundary transport answers without a token.)
+func TestBuildFeedbackHandler_AppFailureReturns502(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	cfg := &config.Config{
+		JWTSecret: "owned-feedback-correlation-input", // #nosec G101 -- synthetic correlation input
+		GitHubFeedback: config.GitHubFeedbackConfig{
+			Repo: "owned/feedback", AppClientID: "Iv-owned", AppInstallationID: 77, AppKey: key,
+		},
+	}
+	response, _, transport, logs := feedbackBoundarySubmit(t, cfg, feedbackBoundaryBody, "owned-feedback-reporter")
+	assert.Equal(t, http.StatusBadGateway, response.Code)
+	require.Equal(t, 1, transport.calls)
+	assert.Equal(t, "/app/installations/77/access_tokens", transport.requests[0].URL.Path)
+	assert.Contains(t, logs, "github: app token")
 }
 
 const feedbackBoundaryBody = `{"type":"bug","title":"owned-feedback-title-canary","description":"owned-feedback-description-canary","diagnostics":{"appVersion":"owned","platform":"owned","logs":"owned-feedback-diagnostic-canary"}}`
