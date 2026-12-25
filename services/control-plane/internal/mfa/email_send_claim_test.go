@@ -392,6 +392,21 @@ func TestSendEmailMFACodeConcurrentClaimsOnce(t *testing.T) {
 	require.True(t, f.completer.called)
 }
 
+func TestSendEmailMFACodeOwnerTokenRNGFailureFailsClosed(t *testing.T) {
+	f := newEmailClaimFixture(t)
+	orig := newEmailSendOwnerToken
+	newEmailSendOwnerToken = func() (string, error) {
+		return "", errors.New("simulated rng failure")
+	}
+	t.Cleanup(func() { newEmailSendOwnerToken = orig })
+
+	resp := f.send()
+	require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+	require.Equal(t, int32(0), f.smtp.deliveryCount())
+	require.False(t, f.exists(t, "mfa_email_sent:"+f.jti))
+	require.False(t, f.exists(t, "mfa_email_login:"+f.jti))
+}
+
 func TestSendEmailMFACodeRedisClaimFailureSendsNothing(t *testing.T) {
 	f := newEmailClaimFixture(t)
 	hook, hits := sfFault("set", "mfa_email_sent:")

@@ -3163,6 +3163,17 @@ func (h *Handler) SendEmailMFACode(c *gin.Context) {
 	})
 }
 
+// newEmailSendOwnerToken mints a per-attempt CSPRNG owner token for
+// mfa_email_sent:<jti>. Package-level variable so tests can exercise the
+// fail-closed RNG error path.
+var newEmailSendOwnerToken = func() (string, error) {
+	u, err := uuid.NewRandom()
+	if err != nil {
+		return "", err
+	}
+	return u.String(), nil
+}
+
 // sendEmailCodeOnce sends at most one code per challenge and stores it for
 // verification. It claims the challenge's send slot atomically with a random
 // owner token before sending, so an unreadable limit or two concurrent requests
@@ -3170,13 +3181,12 @@ func (h *Handler) SendEmailMFACode(c *gin.Context) {
 // that owner token still matches when the send or store fails. It reports
 // whether it succeeded; on failure it has answered c.
 func (h *Handler) sendEmailCodeOnce(ctx context.Context, c *gin.Context, claims *ChallengeClaims, userEmail, code string) bool {
-	ownerUUID, err := uuid.NewRandom()
+	ownerToken, err := newEmailSendOwnerToken()
 	if err != nil {
 		h.log.Error("Failed to generate MFA email send owner token", "user_id", claims.UserID, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendCode})
 		return false
 	}
-	ownerToken := ownerUUID.String()
 
 	sentKey := fmt.Sprintf("mfa_email_sent:%s", claims.ID)
 	claimed, err := h.redis.SetNX(ctx, sentKey, ownerToken, emailCodeTTL).Result()
