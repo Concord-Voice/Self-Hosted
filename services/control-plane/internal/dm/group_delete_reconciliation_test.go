@@ -485,10 +485,9 @@ func TestDeleteGroupDataFailsClosedAboveTheSubjectBound(t *testing.T) {
 }
 
 // The bound is checked BEFORE the unwired-rail branch, and only this test can
-// see that. On the WIRED path the rail enforces its own identical bound, so a
-// test there passes with the handler's check deleted; on an UNWIRED replica
-// nothing else is looking, and without the handler's check an oversized call is
-// deleted with every obligation dropped on the floor.
+// see that. On an UNWIRED replica nothing else is looking: the rail, whose own
+// bound is higher, does not run, and without the handler's check an oversized
+// call is deleted with every obligation dropped on the floor.
 func TestDeleteGroupDataFailsClosedAboveTheBoundWithNoRail(t *testing.T) {
 	db, _ := dbtest.SetupTestDB(t)
 	convID, _ := seedGroupCallWithParticipants(t, db, maxGroupVoiceCandidates+1)

@@ -55,6 +55,7 @@ before allocation; it does not change existing rows or reads.
 | `features.voiceTiersSupported` | boolean | `true` on SaaS; `false` on self-hosted (all features unlocked, tiers moot). |
 | `features.e2eeEnforcedEverywhere` | boolean | Always `true` (E2EE-everywhere, #201). |
 | `features.maxMembersPerServer` | integer | Advisory ceiling. |
+| `features.maxGroupDMMembers` | integer | Most participants one group DM may hold, the creator included (`25`; not `omitempty`). A server that predates the field omits it and holds 10, so a client reads its absence as `10`. The server enforces the limit on create and add. |
 | `features.entitlementMode` | string | `"saas"` or `"self-hosted-unlocked"` (derived from `instanceType`). On self-hosted, the control-plane entitlement resolver returns the maximal current entitlement set for every user. |
 | `features.activityHistorySupported` | boolean, optional | Emitted as `true` only when the cluster gate is enabled and the replica count was explicitly set to one. Otherwise omitted; the backend does not emit `false`. |
 | `features.linkPreviewPolicySync` | boolean, optional | Emitted as `true` only when the independent encrypted link-preview-policy endpoint and its password-rotation contract are both available. Missing or `false` means confirmed unsupported; a request, status, or schema failure is not confirmation and clients must fail closed to no automatic previews. |
@@ -154,6 +155,7 @@ GET /api/v1/server/capabilities
     "voiceTiersSupported": true,
     "e2eeEnforcedEverywhere": true,
     "maxMembersPerServer": 500,
+    "maxGroupDMMembers": 25,
     "entitlementMode": "saas",
     "activityHistorySupported": true,
     "linkPreviewPolicySync": true,
@@ -181,6 +183,7 @@ GET /api/v1/server/capabilities
     "voiceTiersSupported": false,
     "e2eeEnforcedEverywhere": true,
     "maxMembersPerServer": 500,
+    "maxGroupDMMembers": 25,
     "entitlementMode": "self-hosted-unlocked",
     "linkPreviewPolicySync": true,
     "chunkedAttachmentUpload": false,

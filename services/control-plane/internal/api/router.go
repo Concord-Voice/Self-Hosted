@@ -21,6 +21,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/directory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasureclear"
@@ -2446,9 +2447,11 @@ func NewRouter(
 					usersHandler.ChangePassword,
 				)
 
-				// Get user's public key (for E2EE key wrapping)
+				// Get user's public key (for E2EE key wrapping). Re-keying a DM
+				// reads one key per participant, so the limit is three full
+				// groups: a member change must not exhaust it for the next one.
 				userRoutes.GET("/:user_id/public-key",
-					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					middleware.RateLimitByUser(redis, 3*dmlimits.MaxGroupParticipants, 1*time.Minute),
 					usersHandler.GetPublicKey,
 				)
 
@@ -2476,14 +2479,12 @@ func NewRouter(
 				// Servers the caller and this user are BOTH in, for the invite
 				// picker's already-a-member greying (#2372).
 				//
-				// 30/min rather than the 10/min above because one picker open
-				// fans out over the conversation's recipients, and a group DM
-				// holds up to 10 participants — so a single open can legitimately
-				// cost 9 requests, which 10/min would exhaust immediately. The
-				// client caches per user for 5 minutes and dedupes in flight, so
-				// repeat opens cost nothing.
+				// One picker open reads this for every other person in the
+				// conversation, so the limit is three full groups, as for
+				// public keys. The client caches per user for 5 minutes and
+				// dedupes in flight, so repeat opens cost nothing.
 				userRoutes.GET("/:user_id/mutual-servers",
-					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					middleware.RateLimitByUser(redis, 3*dmlimits.MaxGroupParticipants, 1*time.Minute),
 					serversHandler.GetMutualServers,
 				)
 
@@ -3439,7 +3440,7 @@ func NewRouter(
 				// Manual seal & rotate DM encryption key — atomic: the successor
 				// wraps for every participant and the revocation commit together
 				// (channels.RotateDMKey, which shares the unified distribution
-				// transaction). 10 per 24h per conversation, enforced in the
+				// transaction). 25 per 24h per conversation, enforced in the
 				// handler; 5 requests/min per user, enforced here.
 				dmRoutes.POST("/:id/rotate-key",
 					wrappedKeyVersionsFloor,

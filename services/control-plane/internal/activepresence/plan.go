@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 )
 
@@ -23,13 +24,12 @@ import (
 // value has a design problem, and a config surface would invite raising the
 // bound instead of fixing the derivation.
 const (
-	// maxActiveSubjects bounds the subjects one capture may name. A group DM
-	// caps at 10 participants; 16 tolerates the non-transactional TOCTOU in
-	// AddMember, which counts with a bare SELECT COUNT(*) and inserts with no
-	// row lock, so concurrency can produce an 11-member group. A bound of
-	// exactly 10 would make such a group permanently undeletable. Exceeding 16
-	// is a derivation bug and fails CLOSED.
-	maxActiveSubjects = 16
+	// maxActiveSubjects bounds the subjects one capture may name. Most captures
+	// name one group DM's participants, or fewer from a server's voice
+	// channels. Account erasure names everyone in a
+	// call of any conversation the account created, so the bound holds two full
+	// groups. A larger set fails CLOSED.
+	maxActiveSubjects = 2 * dmlimits.MaxGroupParticipants
 
 	// maxPlanBatch matches presencehistory's maxReconcileBatch.
 	maxPlanBatch = 1000

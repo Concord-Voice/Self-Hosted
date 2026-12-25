@@ -213,6 +213,7 @@ timestamp. These events are invalidation signals; clients refetch current data.
 | --- | --- |
 | Auth endpoints | 5–30 requests / 15 min |
 | Read operations | 30 requests / min |
+| `GET /users/{id}/public-key` and `GET /users/{id}/mutual-servers` | 75 requests / min per user, each |
 | DM-icon reads | 60 requests / min per IP, method, and route template (all conversation IDs share the bucket) |
 | Write operations | 10 requests / min |
 | Destructive operations | 5 requests / min |

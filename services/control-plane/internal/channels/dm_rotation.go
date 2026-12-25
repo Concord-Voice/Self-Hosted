@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/gin-gonic/gin"
@@ -17,7 +18,9 @@ import (
 )
 
 const (
-	dmRotateLimit  = 10
+	// Each person added to a group asks for one unfenced rotation, so the budget
+	// lets a group fill up in one window.
+	dmRotateLimit  = dmlimits.MaxGroupParticipants
 	dmRotateWindow = 24 * time.Hour
 
 	errMsgInvalidConversationID    = "Invalid conversation ID"
@@ -128,8 +131,8 @@ func (h *Handler) RotateDMKey(c *gin.Context) {
 		return
 	}
 	// The renderer offers the action to a group's creator only; the server
-	// used to admit any participant, so a direct POST from any of the ten
-	// members could re-key the group for everyone (CWE-602). Group authority
+	// used to admit any participant, so a direct POST from any
+	// member could re-key the group for everyone (CWE-602). Group authority
 	// is the creator or an admin role — the same set that can change
 	// membership. A 1:1 conversation has no hierarchy and either party may.
 	allowed, err := h.dmRotationAuthority(convID, userID)
@@ -164,7 +167,7 @@ func (h *Handler) RotateDMKey(c *gin.Context) {
 	}
 	req.WrappedKeys, req.WrappedKeyVersions = wrappedKeys, wrappedKeyVersions
 
-	// The per-conversation budget (10 per 24 h) is shared with the unified
+	// The per-conversation budget (dmRotateLimit per 24 h) is shared with the unified
 	// route and counts committed unfenced rotations only. A slot is reserved
 	// atomically here, before the transaction, and returned unless an unfenced
 	// rotation commits: a refusal, a rollback, or a fenced successor (one a

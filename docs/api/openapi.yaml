@@ -5608,6 +5608,7 @@ paths:
                     - voiceTiersSupported
                     - e2eeEnforcedEverywhere
                     - maxMembersPerServer
+                    - maxGroupDMMembers
                     - entitlementMode
                     - chunkedAttachmentUpload
                     - purgeKeepsPinned
@@ -5623,6 +5624,10 @@ paths:
                         type: boolean
                       maxMembersPerServer:
                         type: integer
+                      maxGroupDMMembers:
+                        type: integer
+                        description: Most participants one group DM may hold, the creator included. Absent on
+                          servers that predate it, which hold 10.
                       entitlementMode:
                         type: string
                         enum:
@@ -5836,7 +5841,7 @@ paths:
       tags:
       - DM
       summary: Create a group DM
-      description: 'Create a group DM conversation with 2-10 participants (including yourself).
+      description: 'Create a group DM conversation with 2-25 participants (including yourself).
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -5859,7 +5864,7 @@ paths:
                     type: string
                     format: uuid
                   minItems: 1
-                  maxItems: 9
+                  maxItems: 24
                 name:
                   type: string
                   nullable: true
@@ -5874,7 +5879,7 @@ paths:
                   conversation:
                     $ref: '#/components/schemas/DMConversation'
         '400':
-          description: Missing/empty user_ids, more than 9 other participants, a non-UUID user ID, or
+          description: Missing/empty user_ids, more than 24 other participants, a non-UUID user ID, or
             including yourself in user_ids
           content:
             application/json:
@@ -6208,7 +6213,7 @@ paths:
       tags:
       - DM
       summary: Add a member to a group DM
-      description: 'Add a user to a group DM conversation (admin only, groups only, 10-member cap).
+      description: 'Add a user to a group DM conversation (admin only, groups only, 25-member cap).
 
         The target''s DM privacy settings are enforced before adding. If the conversation
 
@@ -6261,7 +6266,7 @@ paths:
                     $ref: '#/components/schemas/DMConversation'
         '400':
           description: Invalid conversation ID, request body, or user_id; target user not found; conversation
-            is not a group; or the group is at its 10-member limit
+            is not a group; or the group is at its 25-member limit
           content:
             application/json:
               schema:
@@ -7058,7 +7063,7 @@ paths:
         conversation only the creator or an admin-role participant may rotate. key_fingerprint is
         accepted and ignored for DM contexts.
 
-        Rate limit: 10 committed unfenced rotations per 24 hours per conversation, shared with
+        Rate limit: 25 committed unfenced rotations per 24 hours per conversation, shared with
         successor claims through `POST /e2ee/keys/{context_id}` (a refused request does not spend
         the budget), and 5 requests per minute per user. A fenced successor (one a
         `dm_key_revocations` row already names, such as after a member departure) is exempt and
@@ -7089,7 +7094,7 @@ paths:
               properties:
                 wrapped_keys:
                   type: object
-                  maxProperties: 10
+                  maxProperties: 25
                   description: Successor key wrapped for every participant, keyed by user id (RSA-OAEP, base64).
                   additionalProperties:
                     type: string
@@ -7103,7 +7108,7 @@ paths:
                 wrapped_key_versions:
                   type: object
                   minProperties: 1
-                  maxProperties: 10
+                  maxProperties: 25
                   description: Required. Map of user_id → the recipient public-key version the CSK was wrapped against.
                     It must name exactly the `wrapped_keys` recipients, compared on canonical UUID spelling,
                     each at version 1 or higher; otherwise the request is refused with 400
@@ -8168,8 +8173,8 @@ paths:
       summary: Distribute keys for a context
       description: 'Distribute wrapped E2EE keys to members of a channel or DM conversation.
         Channel contexts accept at most 500 entries in each wrapped-key map and a
-        512 KiB request body. DM contexts accept at most 10 entries in each map and
-        a 16 KiB request body. For an issued channel rotation, the client must provide
+        512 KiB request body. DM contexts accept at most 25 entries in each map and
+        a 29 KiB request body. For an issued channel rotation, the client must provide
         the same `key_fingerprint` (base64 SHA-256 of its CSK) on every batch or later
         rewrap; DM contexts ignore this field. `wrapped_key_versions` is required on both
         context types and must name exactly the `wrapped_keys` recipients; a map that does
@@ -8218,7 +8223,7 @@ paths:
                   additionalProperties:
                     type: string
                   description: Map of user_id → base64-encoded wrapped key; limited to 500 entries
-                    for channels and 10 for DMs
+                    for channels and 25 for DMs
                 wrapped_key_versions:
                   type: object
                   minProperties: 1
@@ -8231,7 +8236,7 @@ paths:
                     each at version 1 or higher; otherwise the request is refused with 400
                     `wrapped_key_versions_invalid` before anything is written. A value that is not a JSON
                     integer is refused with the generic `Invalid request body`. Limited to 500 entries
-                    for channels and 10 for DMs.
+                    for channels and 25 for DMs.
                 key_version:
                   type: integer
                   nullable: true
@@ -8280,7 +8285,7 @@ paths:
                 - $ref: '#/components/schemas/Error'
                 - $ref: '#/components/schemas/AttestationError'
         '413':
-          description: Request body exceeds 512 KiB for a channel context or 16 KiB for a DM context
+          description: Request body exceeds 512 KiB for a channel context or 29 KiB for a DM context
           content:
             application/json:
               schema:
@@ -23665,9 +23670,9 @@ paths:
         authoritative and answers 409 for an existing member regardless.
 
 
-        Rate limit: 30 requests per minute. One picker open fans out over the
-        conversation's recipients and a group DM holds up to ten participants,
-        so a single open can legitimately cost nine requests.
+        Rate limit: 75 requests per minute. One picker open fans out over the
+        conversation's recipients and a group DM holds up to 25 participants,
+        so a single open can legitimately cost 24 requests.
       security:
       - BearerAuth: []
       parameters:
@@ -23699,7 +23704,7 @@ paths:
         '429':
           description: >-
             Rate limit exceeded. Reachable in ordinary use, not only under
-            abuse: the 30/min budget above is consumed nine at a time by one
+            abuse: the 75/min budget above is consumed up to 24 at a time by one
             group-DM picker open, so roughly three cold opens a minute reach
             it. Clients degrade open — grey nothing and retry on the next open
             — rather than treating it as "no shared servers".
@@ -23834,7 +23839,9 @@ paths:
       summary: Get user's public key
       description: 'Retrieve a user''s RSA public key for E2EE key wrapping.
 
-        Rate limit: 30 requests per minute.
+        Rate limit: 75 requests per minute (user-based), which covers three full group
+
+        DMs: re-keying one reads one key per participant.
 
         '
       security:

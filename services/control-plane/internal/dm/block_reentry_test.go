@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
@@ -192,7 +193,7 @@ func TestBlockFenceUnblockReaddBothSidesShareEpoch(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, "M's fenced claim: %s", body)
 
 	g.unblockForTest(t, false)
-	g.setBudget(t, 10)
+	g.setBudget(t, dmlimits.MaxGroupParticipants)
 	g.readd(t)
 
 	code, body = g.claim(t, g.o, 3, g.o, g.m, g.b)
@@ -205,7 +206,7 @@ func TestBlockFenceUnblockReaddBothSidesShareEpoch(t *testing.T) {
 
 	code, body = g.claim(t, g.m, 2, g.b)
 	require.Equal(t, http.StatusOK, code, "a non-admin holder rewraps the current epoch for B: %s", body)
-	assert.Equal(t, 10, g.budget(t), "a rewrap spends no budget")
+	assert.Equal(t, dmlimits.MaxGroupParticipants, g.budget(t), "a rewrap spends no budget")
 
 	code, key = g.currentKey(t, g.b)
 	require.Equal(t, http.StatusOK, code)
@@ -224,7 +225,7 @@ func TestReaddWhileFenceUnmintedCompletesFencedSuccessor(t *testing.T) {
 	g := newReentryGroup(t, "reentry_unminted")
 	g.blockAndReconcile(t)
 	g.unblockForTest(t, false)
-	g.setBudget(t, 10)
+	g.setBudget(t, dmlimits.MaxGroupParticipants)
 	g.readd(t)
 
 	code, body := g.claim(t, g.m, 1, g.b)
@@ -236,7 +237,7 @@ func TestReaddWhileFenceUnmintedCompletesFencedSuccessor(t *testing.T) {
 
 	code, body = g.claim(t, g.b, 2, g.o, g.m, g.b)
 	require.Equal(t, http.StatusOK, code, "B (non-admin) completes the fenced successor: %s", body)
-	assert.Equal(t, 10, g.budget(t), "a fenced claim spends no budget")
+	assert.Equal(t, dmlimits.MaxGroupParticipants, g.budget(t), "a fenced claim spends no budget")
 
 	bConn := connectVisibilityWS(t, g.ts, g.b.AccessToken, g.convID, true)
 	mConn := connectVisibilityWS(t, g.ts, g.m.AccessToken, g.convID, true)

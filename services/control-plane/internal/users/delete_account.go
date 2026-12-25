@@ -17,6 +17,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasureclear"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
@@ -84,7 +85,10 @@ type EmailErasureConfirmation struct {
 	OwnedServerIDs  []string
 }
 
-const maxErasurePrivateCallSubjects = 16
+// maxErasurePrivateCallSubjects bounds the other people in active calls of the
+// conversations an erased account created, all of them together. It holds two
+// full group DMs, and activepresence.maxActiveSubjects must not be lower.
+const maxErasurePrivateCallSubjects = 2 * dmlimits.MaxGroupParticipants
 
 type erasureCandidateQuerier interface {
 	QueryContext(context.Context, string, ...interface{}) (*sql.Rows, error)

@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 )
 
@@ -80,7 +81,7 @@ func TestParseHelpersRejectUnknownValues(t *testing.T) {
 // failure instead of a silent relaxation, and keeps the package honest about
 // which bounds it actually owns.
 func TestBoundsArePinned(t *testing.T) {
-	require.Equal(t, 16, maxActiveSubjects)
+	require.Equal(t, 2*dmlimits.MaxGroupParticipants, maxActiveSubjects)
 	require.Equal(t, 1000, maxPlanBatch)
 	require.Equal(t, 5, maxPlanAttempts)
 	require.Equal(t, 5*time.Second, reconcileInterval)

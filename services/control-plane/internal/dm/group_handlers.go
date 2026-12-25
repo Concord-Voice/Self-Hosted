@@ -14,6 +14,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
@@ -29,15 +30,14 @@ const (
 )
 
 // maxGroupVoiceCandidates bounds the participants one group deletion may name
-// as active-call subjects. It mirrors activepresence's own maxActiveSubjects
-// (unexported there) and exists for the same reason: a group DM caps at 10
-// members (AddMember's `count >= 10` check in handlers.go), but that check
-// counts with a bare SELECT COUNT(*) and inserts with no row lock, so its
-// TOCTOU can produce an 11-member group. A bound of exactly 10 would make such
-// a group permanently undeletable. Exceeding this one is a derivation bug and
-// fails CLOSED — including on a replica with no rail, so an oversized set can
-// never be deleted with its obligation silently dropped.
-const maxGroupVoiceCandidates = 16
+// as active-call subjects. It equals the group cap: addMemberTx recounts
+// participants under the conversation lock, so no group exceeds the cap.
+// activepresence's own maxActiveSubjects (unexported there) is twice this,
+// because account erasure can name two full groups. Exceeding this one
+// is a derivation bug and fails CLOSED — including on a replica with no rail,
+// so an oversized set can never be deleted with its obligation silently
+// dropped.
+const maxGroupVoiceCandidates = dmlimits.MaxGroupParticipants
 
 // errCandidateSetDrifted reports that the active-call participant set changed
 // between the pre-transaction candidate read and the conversation lock. It is a

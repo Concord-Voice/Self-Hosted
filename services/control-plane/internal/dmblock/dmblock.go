@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -43,11 +44,10 @@ const (
 )
 
 const (
-	// maxDMSubjects is the reconciliation/lock bound, not the product cap.
-	// Group DMs cap at 10 participants, but the legacy AddMember count/insert
-	// race could produce 11-member conversations. Keep the operational bound at
-	// 16 so those conversations remain removable; larger sets fail closed.
-	maxDMSubjects                = 16
+	// maxDMSubjects is the reconciliation/lock bound. It equals the group cap:
+	// AddMember recounts participants under the conversation lock, so no group
+	// exceeds the cap. Larger sets fail closed.
+	maxDMSubjects                = dmlimits.MaxGroupParticipants
 	maxReconcileBatch            = 100
 	maxPairConversations         = 16
 	securityEjectionDrainTimeout = 10 * time.Second

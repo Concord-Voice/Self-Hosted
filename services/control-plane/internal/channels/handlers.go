@@ -19,6 +19,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/expiration"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
@@ -40,19 +41,26 @@ import (
 const (
 	maxChannelWrappedKeys             = 500
 	maxChannelWrappedKeysRequestBytes = 512 * 1_024
-	maxDMWrappedKeys                  = 10
-	maxDMWrappedKeysRequestBytes      = 16 * 1_024
+	maxDMWrappedKeys                  = dmlimits.MaxGroupParticipants
+	// One recipient costs about 770 bytes: a 684-character RSA-4096 wrap and
+	// its id in both maps.
+	maxDMWrappedKeysRequestBytes = maxDMWrappedKeys*1_024 + 4_096
 	// A changed participant snapshot restarts the complete lock prefix; further
 	// churn fails closed rather than admitting stale topology.
 	dmDistributionTopologyAttempts = 2
 	// Per-conversation ceiling on DM key distribution (#1218). Sized by
 	// legitimate peer-fulfillment fan-out, not by attacker modelling:
 	// the pending-keys reader shows every key holder every non-self DM pending
-	// row, so an N-participant conversation emits up to (N/2)^2 POSTs per
-	// sweep — 25 at the 10-participant group cap (dm/handlers.go). 40 is
-	// 1.6x that. The window matches the client's own retry cadence
-	// (PENDING_KEY_RETRY_DELAY_MS = 60s) so a false trip self-heals on the
-	// next natural attempt rather than stranding key delivery.
+	// row, and a holder answers all of a conversation's rows with ONE POST per
+	// sweep. A full group (dmlimits.MaxGroupParticipants = 25) therefore emits
+	// at most 24 POSTs per sweep, one from each holder. 40 is about 1.6x that.
+	// A Desktop released before that batching sends one POST per recipient, so
+	// a large group it serves recovers over several windows instead of one.
+	// Rotation claims spend from the same bucket, so Desktop spreads a full
+	// group's claims over five seconds and most see the winner first. The
+	// window matches the client's own retry cadence (PENDING_KEY_RETRY_DELAY_MS
+	// = 60s) so a false trip self-heals on the next natural attempt rather than
+	// stranding key delivery.
 	//
 	// This bounds the MULTI-ACCOUNT aggregate, not a single actor: the route
 	// already caps one user at 10/min, so 40 is deliberately above any one
@@ -5087,14 +5095,15 @@ func (h *Handler) distributeDMKeysFromRequest(c *gin.Context, userID, contextID 
 		return
 	}
 
-	// Only an explicit key_version can claim a successor, so only such a
-	// request reserves a rotation budget slot. The reservation is made before
-	// the transaction (no Redis call runs inside it) and is consulted only if
-	// the claim turns out to be an unfenced rotation; any other outcome
-	// returns the slot. Without key_version the zero value is passed, which
-	// fails an unfenced claim closed.
+	// Only a key_version above every stored epoch can claim a successor, so only
+	// such a request reserves a rotation budget slot: many holders can rewrap the
+	// current key at once, and must not crowd out a rotation. The reservation is
+	// made before the transaction (no Redis call runs inside it) and is consulted
+	// only if the claim turns out to be an unfenced rotation; any other outcome
+	// returns the slot. Every other request passes the zero value, which fails an
+	// unfenced claim closed.
 	var budget dmRotationBudgetReservation
-	if req.KeyVersion != nil {
+	if req.KeyVersion != nil && !h.dmEpochStored(c.Request.Context(), contextID, *req.KeyVersion) {
 		budget = h.reserveDMRotateBudget(c.Request.Context(), dmRotateBudgetKey(contextID))
 	}
 	outcome, distErr := h.distributeDMKeys(c.Request.Context(), userID, middleware.TokenCredentialEpoch(c), contextID, wrappedKeys, wrappedKeyVersions, dmRotationRequest{explicitVersion: req.KeyVersion, budget: budget})
@@ -5111,6 +5120,20 @@ func (h *Handler) distributeDMKeysFromRequest(c *gin.Context, userID, contextID 
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"distributed": len(outcome.delivered), "context_type": "dm"})
+}
+
+// dmEpochStored reports whether the conversation already holds keys at version
+// or later. A failed read reports false, so the caller still reserves a slot.
+func (h *Handler) dmEpochStored(ctx context.Context, conversationID string, version int) bool {
+	var stored bool
+	if err := h.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM dm_channel_keys WHERE conversation_id = $1 AND key_version >= $2)`,
+		conversationID, version,
+	).Scan(&stored); err != nil {
+		h.log.Warn("dm stored epoch read failed", "error", err)
+		return false
+	}
+	return stored
 }
 
 type dmKeyVersionQueryRower interface {
@@ -5745,8 +5768,9 @@ func requireDMWrapsTx(ctx context.Context, tx *sql.Tx, conversationID, exceptID 
 }
 
 // wrappedKeysContainUser compares wrapped-key map entries as UUIDs. PostgreSQL
-// canonicalizes UUID spellings, while a Go map does not. DM batches are capped
-// at ten recipients, so the scan stays bounded at the trust boundary.
+// canonicalizes UUID spellings, while a Go map does not. A DM batch
+// holds at most maxDMWrappedKeys recipients, so the scan stays bounded at the
+// trust boundary.
 func wrappedKeysContainUser(wrappedKeys map[string]string, userID string) bool {
 	target, err := uuid.Parse(userID)
 	if err != nil {

@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/e2eekeys"
 	"github.com/google/uuid"
@@ -254,9 +256,13 @@ func TestUnifiedDistributeDM_SuccessorClaimFences(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 
 	// A rewrap at the CURRENT epoch is not a claim and stays allowed: a peer
-	// fulfilling a pending request posts exactly this shape.
+	// fulfilling a pending request posts exactly this shape. It takes no
+	// rotation budget slot, even for a moment: a reservation leaves its key.
+	budgetKey := fmt.Sprintf(fmtRateLimitDMRotateKey, convID)
+	require.NoError(t, ts.Redis.Del(context.Background(), budgetKey).Err())
 	w = ts.DoRequest(http.MethodPost, pathE2EEKeys+convID, dmRotationBody(t, ts, 1, user2.ID), headers)
 	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Zero(t, ts.Redis.Exists(context.Background(), budgetKey).Val())
 
 	// The next epoch, every participant wrapped → the claim lands, and the
 	// ledger row commits WITH it: the successor claim is the only writer of
@@ -356,7 +362,7 @@ func TestPendingDMRequests_OnlyCurrentEpochHolderIsOffered(t *testing.T) {
 
 // --- Rate limit (moved from the dm package with the handler) ---
 
-func TestDMRotateKeyRateLimitBlocks11th(t *testing.T) {
+func TestDMRotateKeyRateLimitBlocksOverBudget(t *testing.T) {
 	ts := setupTS(t)
 	user1 := ts.CreateTestUser(t, "dmrl-user1")
 	user2 := ts.CreateTestUser(t, "dmrl-user2")
@@ -368,8 +374,8 @@ func TestDMRotateKeyRateLimitBlocks11th(t *testing.T) {
 	endpoint := pathDMConversationsPrefix + convID + pathRotateKey
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtRateLimitDMRotateKey, convID))
 
-	// Ten rotations succeed, each claiming the next epoch.
-	for i := 1; i <= 10; i++ {
+	// The whole budget of rotations succeeds, each claiming the next epoch.
+	for i := 1; i <= dmlimits.MaxGroupParticipants; i++ {
 		if i%4 == 0 {
 			ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
 		}
@@ -378,8 +384,8 @@ func TestDMRotateKeyRateLimitBlocks11th(t *testing.T) {
 	}
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
 
-	// The 11th is refused by the per-conversation budget the ten commits spent.
-	w := ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(t, ts, 12, user1.ID, user2.ID), headers)
+	// The next one is refused by the per-conversation budget the commits spent.
+	w := ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(t, ts, dmlimits.MaxGroupParticipants+2, user1.ID, user2.ID), headers)
 	assert.Equal(t, http.StatusTooManyRequests, w.Code)
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
@@ -402,7 +408,7 @@ func TestDMRotateKeyRateLimitIndependentConversations(t *testing.T) {
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtRateLimitDMRotateKey, convA))
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtRateLimitDMRotateKey, convB))
 
-	for i := 1; i <= 10; i++ {
+	for i := 1; i <= dmlimits.MaxGroupParticipants; i++ {
 		if i%4 == 0 {
 			ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
 		}
@@ -412,7 +418,7 @@ func TestDMRotateKeyRateLimitIndependentConversations(t *testing.T) {
 	}
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convA+pathRotateKey,
-		dmRotationBody(t, ts, 12, user1.ID, user2.ID), headers)
+		dmRotationBody(t, ts, dmlimits.MaxGroupParticipants+2, user1.ID, user2.ID), headers)
 	assert.Equal(t, http.StatusTooManyRequests, w.Code)
 
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
@@ -421,7 +427,7 @@ func TestDMRotateKeyRateLimitIndependentConversations(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code, "conv B should still work: %s", w.Body.String())
 }
 
-// The per-conversation rotation limiter (10/24h) was keyed on the raw path
+// The per-conversation rotation limiter was keyed on the raw path
 // parameter, so re-spelling the conversation UUID minted a fresh counter with a
 // full budget (#1218 red-team, same class as the DM key-distribution limiter).
 // uuid.Parse accepts upper-case, hyphen-less and braced forms and PostgreSQL's
@@ -438,17 +444,17 @@ func TestRotateDMKey_LimitSurvivesUUIDRespelling(t *testing.T) {
 	ts.Redis.Del(ctx, fmt.Sprintf(fmtRateLimitDMRotateKey, convID))
 
 	// Spend the whole per-conversation rotation budget.
-	for i := 0; i < 10; i++ {
+	for i := range dmlimits.MaxGroupParticipants {
 		w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
 			dmRotationBody(t, ts, i+2, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
-		require.Equal(t, http.StatusOK, w.Code, "rotation %d of 10 should be within budget: %s", i+1, w.Body.String())
+		require.Equal(t, http.StatusOK, w.Code, "rotation %d should be within budget: %s", i+1, w.Body.String())
 		// The route also caps 5/min per user; clear it so only the per-conversation
 		// limiter can answer, or this test proves the wrong limiter.
 		ts.Redis.Del(ctx, fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
 	}
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
-		dmRotationBody(t, ts, 12, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
-	require.Equal(t, http.StatusTooManyRequests, w.Code, "the 11th rotation must be blocked")
+		dmRotationBody(t, ts, dmlimits.MaxGroupParticipants+2, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
+	require.Equal(t, http.StatusTooManyRequests, w.Code, "the rotation over the budget must be blocked")
 
 	upper := strings.ToUpper(convID)
 	require.NotEqual(t, convID, upper, "fixture UUID must contain hex letters to re-spell")
@@ -464,10 +470,10 @@ func TestRotateDMKey_LimitSurvivesUUIDRespelling(t *testing.T) {
 			// spend it), so the request carries a valid successor batch: the
 			// only thing left to refuse it is the canonical conversation key.
 			got := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+spelling+pathRotateKey,
-				dmRotationBody(t, ts, 12, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
+				dmRotationBody(t, ts, dmlimits.MaxGroupParticipants+2, user1.ID, user2.ID), testhelpers.AuthHeaders(user1.AccessToken))
 			assert.Equal(t, http.StatusTooManyRequests, got.Code,
 				"re-spelling the conversation id must not mint a second rotation budget")
-			assert.Equal(t, "10", got.Header().Get("X-RateLimit-Limit"),
+			assert.Equal(t, strconv.Itoa(dmlimits.MaxGroupParticipants), got.Header().Get("X-RateLimit-Limit"),
 				"the 429 must come from the per-conversation limiter")
 		})
 	}
@@ -762,7 +768,7 @@ func TestRotateDMKey_RefusalsDoNotSpendTheConversationBudget(t *testing.T) {
 	assert.Equal(t, 1, count)
 
 	// An exhausted budget refuses before the transaction.
-	require.NoError(t, ts.Redis.Set(context.Background(), budgetKey, 10, 24*time.Hour).Err())
+	require.NoError(t, ts.Redis.Set(context.Background(), budgetKey, dmlimits.MaxGroupParticipants, 24*time.Hour).Err())
 	ts.Redis.Del(context.Background(), fmt.Sprintf(fmtUserRLKeyDMRotate, user1.ID))
 	w := ts.DoRequest(http.MethodPost, endpoint, dmRotationBody(t, ts, 3, user1.ID, user2.ID), headers)
 	assert.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
@@ -851,8 +857,8 @@ func TestRotateDMKey_RefusesMoreThanMaxWrappedKeys(t *testing.T) {
 	ts.SeedDMKey(t, convID, user1.ID, 1)
 	ts.SeedDMKey(t, convID, user2.ID, 1)
 
-	ids := make([]string, 0, 11)
-	for i := 0; i < 11; i++ {
+	ids := make([]string, 0, dmlimits.MaxGroupParticipants+1)
+	for range dmlimits.MaxGroupParticipants + 1 {
 		ids = append(ids, uuid.NewString())
 	}
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathRotateKey,
