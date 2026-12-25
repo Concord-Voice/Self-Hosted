@@ -1682,6 +1682,29 @@ grep -q 'concordvoice\.chat' "$rendered" \
   && fail "rendered still has concordvoice.chat" \
   || pass "domain fully substituted"
 
+real_rendered="$STUB/real-rendered.conf"
+( source "$TARGET"
+  NGINX_SRC="$ROOT/infrastructure/deploy/nginx/concordvoice.conf"
+  NGINX_OUT="$real_rendered"
+  CFG_DOMAIN=example.com
+  render_nginx )
+
+grep -q 'concordvoice\.chat' "$real_rendered" \
+  && fail "real concordvoice.conf render still has concordvoice.chat" \
+  || pass "real concordvoice.conf domain fully substituted"
+
+for expected_origin in \
+  '"https://api.example.com"  "https://api.example.com";' \
+  '"https://example.com"      "https://example.com";' \
+  '"https://spa.example.com"  "https://spa.example.com";' \
+  '"app://concord"                  "app://concord";' \
+  '"app://concord-mobile"           "app://concord-mobile";' \
+  '"spa-cache://concord"            "spa-cache://concord";'; do
+  grep -Fq "$expected_origin" "$real_rendered" \
+    && pass "real render contains CORS allowlist entry: $expected_origin" \
+    || fail "real render missing CORS allowlist entry: $expected_origin"
+done
+
 grep -q 'server_name example.com api.example.com;' "$rendered" \
   && pass "server_name templated" \
   || fail "server_name not templated"
