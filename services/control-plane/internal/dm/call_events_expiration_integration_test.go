@@ -174,17 +174,17 @@ func TestCompletedCallEvent_NoOpDoesNotRespawn(t *testing.T) {
 		StartedAt: hiddenAt, EndedAt: hiddenAt.Add(time.Second), Status: CallEventCompleted,
 	}
 	callID := uuid.New()
-	respawned, err := insertCompletedCallEvent(context.Background(), db, convUUID, callID, payload, false)
+	row, err := insertCompletedCallEvent(context.Background(), db, convUUID, callID, payload, false)
 	require.NoError(t, err)
-	assert.Len(t, respawned, 2, "the first insert reveals both hidden participants")
+	assert.Len(t, row.Respawned, 2, "the first insert reveals both hidden participants")
 	var version int
 	require.NoError(t, db.QueryRow(`SELECT key_version FROM dm_messages WHERE id = $1`, callID).Scan(&version))
 	assert.Equal(t, 1, version)
 	_, err = db.Exec(`UPDATE dm_participants SET hidden_at = $1 WHERE conversation_id = $2`, hiddenAt, convID)
 	require.NoError(t, err)
-	respawned, err = insertCompletedCallEvent(context.Background(), db, convUUID, callID, payload, false)
+	row, err = insertCompletedCallEvent(context.Background(), db, convUUID, callID, payload, false)
 	require.NoError(t, err)
-	assert.Empty(t, respawned, "a DO NOTHING conflict must not report a respawn")
+	assert.Nil(t, row, "a DO NOTHING conflict must not report a row to publish")
 
 	var remaining int
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM dm_participants WHERE conversation_id = $1 AND hidden_at IS NOT NULL`, convID).Scan(&remaining))
@@ -206,18 +206,44 @@ func TestCompletedCallEvent_EndedAtBeforeHideKeepsParticipantsHidden(t *testing.
 		RingID: uuid.New(), CallerUserID: callerUUID, ParticipantUserIDs: []uuid.UUID{callerUUID},
 		StartedAt: endedAt.Add(-time.Minute), EndedAt: endedAt, Status: CallEventCompleted,
 	}
-	respawned, err := insertCompletedCallEvent(context.Background(), db, convUUID, uuid.New(), first, false)
+	row, err := insertCompletedCallEvent(context.Background(), db, convUUID, uuid.New(), first, false)
 	require.NoError(t, err)
-	assert.Empty(t, respawned)
+	assert.Empty(t, row.Respawned)
 	var remaining int
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM dm_participants WHERE conversation_id = $1 AND hidden_at IS NOT NULL`, convID).Scan(&remaining))
 	assert.Equal(t, 2, remaining, "an event timestamped before the hide must not reveal participants")
 
 	later := first
 	later.EndedAt = now.Add(time.Second)
-	respawned, err = insertCompletedCallEvent(context.Background(), db, convUUID, uuid.New(), later, false)
+	row, err = insertCompletedCallEvent(context.Background(), db, convUUID, uuid.New(), later, false)
 	require.NoError(t, err)
-	assert.Len(t, respawned, 2)
+	assert.Len(t, row.Respawned, 2)
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM dm_participants WHERE conversation_id = $1 AND hidden_at IS NOT NULL`, convID).Scan(&remaining))
 	assert.Zero(t, remaining, "a truly later event may reveal participants")
+}
+
+// The ring ID is the row ID (#98): a repeated terminal write for one ring keeps
+// the first row instead of adding a second.
+func TestInsertCallEvent_RepeatedRingKeepsOneRow(t *testing.T) {
+	db, _ := dbtest.SetupTestDB(t)
+	convID, caller, _ := seedHiddenConv(t, db)
+	h := &Handler{db: db}
+	now := time.Now().UTC()
+	payload := CallEventPayload{
+		RingID: uuid.New(), CallerUserID: uuid.MustParse(caller), ParticipantUserIDs: []uuid.UUID{uuid.MustParse(caller)},
+		StartedAt: now.Add(-time.Minute), EndedAt: now, Status: CallEventMissed,
+	}
+	require.NoError(t, h.insertCallEvent(context.Background(), uuid.MustParse(convID), payload))
+	late := payload
+	late.Status = CallEventCanceled
+	require.NoError(t, h.insertCallEvent(context.Background(), uuid.MustParse(convID), late))
+
+	var count int
+	var id, status string
+	require.NoError(t, db.QueryRow(`
+		SELECT count(*) OVER (), id, call_event_payload->>'status' FROM dm_messages WHERE conversation_id = $1
+	`, convID).Scan(&count, &id, &status))
+	assert.Equal(t, 1, count)
+	assert.Equal(t, payload.RingID.String(), id)
+	assert.Equal(t, string(CallEventMissed), status)
 }
