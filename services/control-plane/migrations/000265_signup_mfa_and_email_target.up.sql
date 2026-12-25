@@ -22,9 +22,6 @@ ALTER TABLE users
         REFERENCES user_backup_emails (id, user_id)
         ON DELETE SET NULL (email_mfa_target_id) NOT VALID;
 
-ALTER TABLE users
-    VALIDATE CONSTRAINT users_email_mfa_target_fkey;
-
 ALTER TABLE pending_registrations
     ADD COLUMN IF NOT EXISTS terms_accepted   BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN IF NOT EXISTS privacy_accepted BOOLEAN NOT NULL DEFAULT FALSE;

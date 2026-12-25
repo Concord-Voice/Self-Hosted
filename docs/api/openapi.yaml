@@ -15057,7 +15057,9 @@ paths:
 
         Does NOT activate MFA yet — call /mfa/totp/confirm-setup afterwards.
 
-        5 failed attempts trigger a 15-minute lockout.
+        5 attempts are allowed per 5-minute fixed window; 5 failed attempts trigger a 15-minute lockout.
+
+        Redis and database dependency checks fail closed before evaluating any code. Once the verified state commits, post-commit attempt-counter cleanup and setup-session recording are best-effort and still return `200` with the issued backup codes; if setup-session recording fails, `/mfa/totp/confirm-setup` keeps the pre-MFA refresh challenge.
 
         Once the change commits, every connected client of the account receives
         a `permissions_changed` WebSocket event (`data` is `{}`). It is the same
@@ -15109,13 +15111,31 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: TOTP is already verified
+          description: TOTP is already verified, or setup was restarted with a newer secret after the code was checked
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '429':
-          description: Too many failed attempts — setup is locked for 15 minutes
+          description: Too many failed attempts — setup is locked for 15 minutes, the 5-minute attempt window is exhausted, or the 5/minute user rate limit was exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Dependency failure (fail-closed) — lockout check, attempt reservation, threshold lockout write, secret read/decryption, backup-code generation, or verified-state persistence failed. No code is evaluated when the lockout or attempt counter is unreachable; if a threshold lockout write fails, the attempt counter remains at the limit for its window.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Backup-code hashing is temporarily busy; no state was persisted and the attempt charge was refunded. Retry after Retry-After.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              schema:
+                type: integer
+                example: 1
           content:
             application/json:
               schema:

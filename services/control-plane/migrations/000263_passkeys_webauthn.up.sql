@@ -13,6 +13,3 @@ ALTER TABLE user_mfa_webauthn
 ALTER TABLE user_mfa_webauthn
     ADD CONSTRAINT user_mfa_webauthn_backup_flags_check
         CHECK (backup_eligible OR NOT backup_state) NOT VALID;
-
-ALTER TABLE user_mfa_webauthn
-    VALIDATE CONSTRAINT user_mfa_webauthn_backup_flags_check;
