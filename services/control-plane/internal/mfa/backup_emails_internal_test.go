@@ -49,6 +49,7 @@ func newBackupEmailInternalRouter(h *Handler, userID, credEpoch string) *gin.Eng
 	r.POST("/backup-emails/remove/begin", h.SelfRemoveBackupEmailBegin)
 	r.POST("/backup-emails/remove/confirm", h.SelfRemoveBackupEmailConfirm)
 	r.PUT("/email-target", h.SetEmailMFATarget)
+	r.GET("/email-sms-status", h.EmailSmsStatus)
 	r.POST("/email/begin", h.ChangePrimaryEmailBegin)
 	r.POST("/email/confirm", h.ChangePrimaryEmailConfirm)
 	return r
@@ -213,4 +214,99 @@ func TestBackupEmailsInternalRedisAndValidationEdges(t *testing.T) {
 	var bodyMap map[string]any
 	_ = json.Unmarshal(wOK.Body.Bytes(), &bodyMap)
 	assert.Equal(t, newPrimary, bodyMap["email"])
+}
+
+func TestEmailMFATargetResolutionAndStatus(t *testing.T) {
+	db, cleanup := dbtest.SetupTestDB(t)
+	defer cleanup()
+	userID := dbtest.CreateUser(t, db).String()
+	hashedPw, err := auth.HashPassword(testInternalPassword)
+	require.NoError(t, err)
+	_, err = db.Exec(`UPDATE users SET password_hash = $1 WHERE id = $2`, hashedPw, userID)
+	require.NoError(t, err)
+	mintLiveFamily(t, db, userID)
+
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer func() { _ = rdb.Close() }()
+
+	backupAddr := "mature-" + uuid.NewString()[:6] + "@example.test"
+	var backupID string
+	err = db.QueryRow(`
+		INSERT INTO user_backup_emails (user_id, email, normalized_email, mailbox_key, verified_at, matures_at)
+		VALUES ($1, $2, $2, $2, NOW(), NOW() - interval '1 hour')
+		RETURNING id::text
+	`, userID, backupAddr).Scan(&backupID)
+	require.NoError(t, err)
+	_, err = db.Exec(`UPDATE users SET email_mfa_enabled = TRUE, email_mfa_target_id = $1 WHERE id = $2`, backupID, userID)
+	require.NoError(t, err)
+
+	unreachable := email.NewService(&config.Config{SMTPHost: "127.0.0.1", SMTPPort: 1}, logger.New("error"))
+	h := &Handler{db: db, redis: rdb, emailSvc: unreachable, log: logger.New("error")}
+	r := newBackupEmailInternalRouter(h, userID, "")
+
+	// 1. resolveEmailMFATarget delivers to verified mature email_mfa_target_id backup email.
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+	resolved, ok := h.resolveEmailMFATarget(ctx, c, &ChallengeClaims{UserID: userID})
+	assert.True(t, ok)
+	assert.Equal(t, backupAddr, resolved)
+
+	// 2. EmailSmsStatus returns 200 with email_target_id populated.
+	wStatus := doInternalReq(r, http.MethodGet, "/email-sms-status", "")
+	require.Equal(t, http.StatusOK, wStatus.Code)
+	var statusBody map[string]any
+	require.NoError(t, json.Unmarshal(wStatus.Body.Bytes(), &statusBody))
+	assert.Equal(t, backupID, statusBody["email_target_id"])
+
+	// 3. Additional validation & error paths in backup_emails.go.
+	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/backup-emails", `{"email":"not-an-email","password":"`+testInternalPassword+`"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/backup-emails/not-a-uuid/verify", `{"code":"123456"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/backup-emails/"+uuid.NewString()+"/verify", `{"code":"abc"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodDelete, "/backup-emails/not-a-uuid", `{"password":"`+testInternalPassword+`"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/backup-emails/remove/confirm", `{"email":"a@b.test","code":"abc"}`).Code)
+	assert.Equal(t, http.StatusUnauthorized, doInternalReq(r, http.MethodPost, "/backup-emails/remove/confirm", `{"email":"a@b.test","code":"123456"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPut, "/email-target", `{"target_id":"not-a-uuid","password":"`+testInternalPassword+`"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/email/begin", `{"new_email":"not-an-email","password":"`+testInternalPassword+`"}`).Code)
+	assert.Equal(t, http.StatusServiceUnavailable, doInternalReq(r, http.MethodPost, "/email/begin", `{"new_email":"fresh-smtp@example.test","password":"`+testInternalPassword+`"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"not-a-uuid","code":"123456"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+uuid.NewString()+`","code":"abc"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+uuid.NewString()+`","code":"123456"}`).Code)
+
+	cidWrong := uuid.NewString()
+	require.NoError(t, rdb.Set(ctx, redisKeyPrimaryEmailChangePfx+cidWrong, userID+":wrong@example.test:"+hashCodeSHA256("123456"), time.Minute).Err())
+	assert.Equal(t, http.StatusUnauthorized, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cidWrong+`","code":"000000"}`).Code)
+
+	// 4. resolveEmailMFATarget when pgEmailEnabled == false and Redis key absent -> 400.
+	_, err = db.Exec(`UPDATE users SET email_mfa_enabled = FALSE WHERE id = $1`, userID)
+	require.NoError(t, err)
+	wNoEmail := httptest.NewRecorder()
+	cNoEmail, _ := gin.CreateTestContext(wNoEmail)
+	cNoEmail.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+	_, ok = h.resolveEmailMFATarget(ctx, cNoEmail, &ChallengeClaims{UserID: userID})
+	assert.False(t, ok)
+	assert.Equal(t, http.StatusBadRequest, wNoEmail.Code)
+
+	// 5. resolveEmailMFATarget with stopped Redis -> 500.
+	mr.Close()
+	wRedisErr := httptest.NewRecorder()
+	cRedisErr, _ := gin.CreateTestContext(wRedisErr)
+	cRedisErr.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+	_, ok = h.resolveEmailMFATarget(ctx, cRedisErr, &ChallengeClaims{UserID: userID})
+	assert.False(t, ok)
+	assert.Equal(t, http.StatusInternalServerError, wRedisErr.Code)
+
+	// 6. resolveEmailMFATarget & EmailSmsStatus with closed DB -> 500.
+	require.NoError(t, db.Close())
+	wDBErr := httptest.NewRecorder()
+	cDBErr, _ := gin.CreateTestContext(wDBErr)
+	cDBErr.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+	_, ok = h.resolveEmailMFATarget(ctx, cDBErr, &ChallengeClaims{UserID: userID})
+	assert.False(t, ok)
+	assert.Equal(t, http.StatusInternalServerError, wDBErr.Code)
+
+	assert.Equal(t, http.StatusInternalServerError, doInternalReq(r, http.MethodGet, "/email-sms-status", "").Code)
 }

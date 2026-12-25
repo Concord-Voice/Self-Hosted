@@ -1,6 +1,7 @@
 package middleware_test
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -96,5 +97,45 @@ func TestRequireSetupCompleted(t *testing.T) {
 		r.ServeHTTP(w, req)
 
 		assert.Equal(t, http.StatusOK, w.Code)
+	})
+
+	t.Run("returns 503 when db is nil", func(t *testing.T) {
+		r := gin.New()
+		r.Use(func(c *gin.Context) {
+			c.Set("user_id", uuid.NewString())
+			c.Next()
+		})
+		r.Use(middleware.RequireSetupCompleted(nil))
+		r.GET("/protected", func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	})
+
+	t.Run("returns 503 when db query fails", func(t *testing.T) {
+		closedDB, err := sql.Open("postgres", "postgres://invalid:invalid@127.0.0.1:1/none?sslmode=disable")
+		require.NoError(t, err)
+		require.NoError(t, closedDB.Close())
+
+		r := gin.New()
+		r.Use(func(c *gin.Context) {
+			c.Set("user_id", uuid.NewString())
+			c.Next()
+		})
+		r.Use(middleware.RequireSetupCompleted(closedDB))
+		r.GET("/protected", func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 	})
 }
