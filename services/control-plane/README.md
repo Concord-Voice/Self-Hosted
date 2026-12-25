@@ -155,7 +155,7 @@ TRUSTED_PROXY_CIDRS=172.19.0.0/16
 # STORAGE_DISK_PATH — Optional. A directory, visible to the control plane, on the
 # disk MinIO writes to. The disk check for files written to MinIO reads it. Empty
 # (default) means the root disk. Only the hosted service refuses writes on disk
-# usage. The bundled Compose files do not pass this setting through.
+# usage. The self-host bundle does not pass this setting through.
 STORAGE_DISK_PATH=
 ```
 

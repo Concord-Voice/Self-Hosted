@@ -1237,6 +1237,52 @@ control plane's record of an account's E2EE key enrollment with the account auth
 - **Accepted boundary.** A table owner can still `DISABLE TRIGGER`. The writers scan
   (`TestOnlyFourWritersTouchPublicKeys`) and the route checks are the second line.
 
+## Split credential storage (migration 000261)
+
+000261 adds the storage for the split login credential of ADR-0051 (design:
+`docs/superpowers/specs/2026-12-24-split-credential-server-design.md` § 2). No route reads
+or writes the account columns yet.
+
+- **The `users` columns.** `credential_protocol` (`legacy` or `split-auth-wrap-v1`),
+  `credential_descriptor` and `credential_generation`. A legacy account has no descriptor
+  and generation 0; a split account has a descriptor and a generation from 1. The defaults
+  are constant and the two CHECKs are `NOT VALID`, so the up rewrites and
+  scans no `users` row. Its small scan of `pending_registrations` checks the new column there.
+- **Lock order.** `pending_registrations`, then `users`, in the up and the down. An email
+  sign-up takes them in that order. An SSO sign-up takes `users` first and reads
+  `pending_registrations` in the insert guard, so the down can deadlock with it: stop the
+  control plane first.
+- **The guard, `account_credential_guard` on `users`.** `BEFORE UPDATE OF` the three columns
+  and `password_hash`, `ENABLE ALWAYS`. If any of the four changes and the old or the new
+  row is split, the new row must be split, exactly one generation later, with another hash
+  and another descriptor. Otherwise it raises `restrict_violation` with the fixed message
+  `account_credential_guard`. So a password writer that forgets the descriptor fails instead
+  of locking the user out, and an upgrade is one-way. Its name sorts before
+  `accountguard_material`.
+- **`account_credential_insert_guard` on `users`.** `BEFORE INSERT`, `ENABLE ALWAYS`. It
+  refuses a legacy row whose email and hash are those of a pending sign-up with a
+  descriptor, with the same error. A server that knows no descriptor would otherwise turn
+  that sign-up into an account that nobody can sign in to.
+- **`server_identity`.** One row: `credential_realm`, the server id that descriptors carry,
+  and `synthetic_key`, which makes the settings of unknown email addresses.
+  `database.EnsureServerIdentity` inserts it on the first start, with the configured account
+  authority's realm or a random one, and refuses a random one while an account key binding
+  is `pending`, `active` or `blocked`. The runtime role set holds SELECT and INSERT only. **Never replace the row:**
+  every descriptor is tied to its realm.
+- **`credential_upgrade_tickets`.** Digests of single-use upgrade tickets with the account
+  state they were issued for. A row with a `replay_marker` is consumed.
+- **The guarded down.** It sets `lock_timeout = '3s'`, takes ACCESS EXCLUSIVE on
+  `pending_registrations`, then `users`, and raises `restrict_violation` while an account or a pending
+  sign-up has a split credential, because an older server could never sign it in. Stop the
+  control plane before you run it. An expired sign-up blocks it too: delete the rows whose
+  `expires_at` has passed, then retry. The down drops the identity, so the made-up settings
+  of unknown addresses change, and comparing the answers from before and after tells them
+  from real ones.
+- **Recovery.** A failed up leaves 261 dirty with the schema at 260: fix the cause, run
+  `migrate -command=force -force-version=260`, then migrate again. A refused or failed down
+  leaves **260 dirty** with the schema still at 261: confirm that `server_identity` exists,
+  then `migrate -command=force -force-version=261`, never 260.
+
 ## Migration linting (squawk)
 
 SonarCloud has no PostgreSQL analyzer, so every `.sql` file is excluded from
@@ -1352,3 +1398,5 @@ Never add a rule to `excluded_rules` to quiet one migration.
 - `billing_grace_settlements` (migration 000214) — one settlement per Stripe subscription that ended with an unpaid invoice; Stripe ids only, no FK; guarded down. See "Stripe billing" above.
 - `accountguard_state` (migration 000189) — singleton activation marker for the account guard: one row, `activated_at` NULL until PR7b sets it; first reader is PR3's runner, which treats a missing row as an error. Guarded down; see "Account-guard maturity" above.
 - `account_key_bindings` (migration 000260) — one row per account: the registration marker, the key's enrollment status with the account authority, the submitted request's digests and the EK challenge. Cascades with the user; no runtime DELETE. Its fence trigger on `public_keys` refuses a key change while the binding is `pending`, `active` or `blocked`, and its transition trigger admits only the application's status moves. Guarded down; see "Account key bindings" above.
+- `server_identity` (migration 000261) — singleton: the server id that split credentials are tied to and the key for made-up credential settings. Inserted on the first start, never changed; the runtime has no UPDATE or DELETE. Guarded down; see "Split credential storage" above.
+- `credential_upgrade_tickets` (migration 000261) — digests of single-use credential upgrade tickets. Cascades with the user; same guarded down.

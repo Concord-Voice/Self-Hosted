@@ -44,7 +44,9 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Changed
 
-- **Feedback:** The hosted service now deletes a bug report's screenshot 180 days after upload, including screenshots it already holds. The image in the report then stops loading. Self-hosted servers keep theirs.
+- **Account authority:** the server now has a permanent server id, which it makes on its first start after this update. That start stops when accounts are still bound to an account authority but `ACCOUNT_AUTHORITY_URLS` is not set: set the four `ACCOUNT_AUTHORITY_*` variables again and restart.
+- **Phone verification:** All addresses in one IPv6 /64 network now share one limit for sending and checking codes.
+- **Feedback:** The hosted service now deletes a bug report's screenshot 72 hours after upload, once the feedback repository holds its own copy. The report then shows the copy, which is public and permanent, so it also outlives the account. A screenshot that never got a copy is deleted after 180 days. This includes screenshots it already holds. Self-hosted servers keep theirs.
 - **Recovery:** Setting up a new Recovery Circle, or changing a saved one, is now paused, as Recovery Circle recovery already was. A saved one is kept and still shown, and the API can still delete it. API: `PUT /api/v1/mfa/recovery-circle` answers `503` `recovery_circle_paused` and stores nothing.
 - **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 
@@ -54,6 +56,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
+- **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
 - **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.
 - **Storage:** The hosted service's disk space check for files written to MinIO can now read MinIO's own volume instead of the main disk (`STORAGE_DISK_PATH`).
 - **Encryption:** A pending key request in a group DM is now deleted when its requester leaves or is removed, and the pending list no longer offers a request from someone who is not in the DM.

@@ -736,8 +736,10 @@ paths:
                 $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
         '429':
-          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After. A rate-limit response never extends the accepted delivery operation or authorizes an immediate retry.
+          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After. `code` is `phone_rate_limited` when the provider itself refused the send. A rate-limit response never extends the accepted delivery operation or authorizes an immediate retry.
           headers:
             Retry-After:
               description: Seconds from receipt. Wait until the later of this delay and the retry_after deadline from the last accepted send.
@@ -747,7 +749,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneSendError'
         '503':
           description: Durable phone state or the provider is unavailable. No phone proof or session authority is granted.
           content:
@@ -8703,7 +8705,7 @@ paths:
                     Publication outcomes remain recordable after account deletion.
                     Confirmed published images
                     remain retained. On SaaS, every submitted screenshot, including a
-                    permanently retained one, is deleted 180 days after upload. Unresolved publication pins become permanently retained
+                    permanently retained one, is deleted 72 hours after upload once the feedback repository holds a copy, and after 180 days without one. Unresolved publication pins become permanently retained
                     and eligible for offload at a separate retained_at deadline, 72 hours
                     from the first unresolved pending-to-pinned transition, without
                     claiming publication success. Later pins do not extend this deadline.
@@ -11083,7 +11085,7 @@ paths:
         Pending images are read from PostgreSQL. Abandoned uploads expire after
         72 hours. Published or retained images remain readable from PostgreSQL
         until offload is confirmed. On SaaS, a submitted image returns 404 once
-        it is deleted, 180 days after upload. Remote reads use the row''s storage_backend,
+        it is deleted, 72 hours after upload once the feedback repository holds a copy (180 days without one). Remote reads use the row''s storage_backend,
         which selects the private bucket; unavailable backends return 503.
         Responses use Cache-Control: no-store, though external issue image caches
         may retain copies.
@@ -11838,6 +11840,8 @@ paths:
         It is plaintext. The returned unguessable media path (`/api/v1/media/feedback-screenshots/<uuid>`)
         is public immediately after upload, including before issue submission. Anyone with that media URL can
         fetch the image; the client passes it to POST /feedback as attachments[].url for public issue embeds.
+        On SaaS, the feedback repository then keeps its own copy, which is public and permanent
+        and outlives the account.
 
         On SaaS, uploads are refused before staging the image (HTTP 507) when the
         disk that holds PostgreSQL is 90% full or more. Before it offloads to the
@@ -11866,7 +11870,8 @@ paths:
         charged in PostgreSQL pending operator reconciliation. The storage SDK
         may retry internally, so this is not a physical object-version limit.
         Submitted screenshots remain available and count toward retained storage
-        after offload. On SaaS they are deleted 180 days after upload: the URL then
+        after offload. On SaaS they are deleted 72 hours after upload once the feedback
+        repository holds a copy, and after 180 days without one: the URL then
         answers 404, and the stored object is removed by the next daily sweep.
         A self-hosted instance keeps them until the account is erased. The returned public URL remains the same throughout.
 
@@ -11916,7 +11921,8 @@ paths:
             when abandoned screenshots expire after 72 hours; staged-byte allowance
             can also recover after confirmed offload. Retained published images
             continue to count toward retained object and byte allowances until they
-            are deleted (on SaaS, 180 days after upload).
+            are deleted (on SaaS, 72 hours after upload once copied to the feedback
+            repository, and after 180 days otherwise).
           headers:
             Retry-After:
               description: Seconds until the route rate-limit window resets, when rate-limited
@@ -13233,12 +13239,20 @@ paths:
                 $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
         '429':
-          description: Local settings, send, or route budget refused the request
+          description: Local settings, send, or route budget refused the request. `code` is `phone_rate_limited` when the provider itself refused the send.
+          headers:
+            Retry-After:
+              description: Seconds to wait before another send.
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneSendError'
         '503':
           description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
           content:
@@ -13311,12 +13325,20 @@ paths:
                 $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
         '429':
-          description: The cooldown or cumulative send budget refused the retry
+          description: The cooldown or cumulative send budget refused the retry. `code` is `phone_rate_limited` when the provider itself refused the send.
+          headers:
+            Retry-After:
+              description: Seconds to wait before another send.
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneSendError'
         '503':
           description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
           content:
@@ -24429,6 +24451,17 @@ components:
               error_code:
                 type: string
                 enum: [voice_command_queue_full]
+    PhoneSendRefused:
+      description: >-
+        The provider refused the send, and no code was sent. A refused first
+        send frees the number. A refused retry keeps the earlier code and its
+        reservation. The attempt counts against the send budget. `code` names what the caller
+        can do next: use another number, use another route, try later, or
+        reply START to the sender after an opt-out.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PhoneSendError'
     PhoneRequestTooLarge:
       description: The request body exceeds 16 KiB.
       content:
@@ -30458,6 +30491,16 @@ components:
             type: string
             enum: [text, whatsapp]
           description: Current consented routes that the server will recheck before delivery.
+    PhoneSendError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          enum: [phone_number_unsupported, phone_route_unavailable, phone_temporarily_blocked, phone_opted_out, phone_rate_limited]
+          description: Present when the provider refused the send. `phone_rate_limited` is returned only with 429, and the others only with 422.
     PhoneMFAEnrollmentUnavailable:
       allOf:
       - $ref: '#/components/schemas/Error'

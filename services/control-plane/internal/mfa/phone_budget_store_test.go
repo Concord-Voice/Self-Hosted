@@ -3,6 +3,8 @@ package mfa
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -25,6 +27,26 @@ func TestPhoneBudgetStoreRefusalDoesNotChargeOtherKeys(t *testing.T) {
 	require.ErrorIs(t, err, ErrPhoneMFACooldown)
 	_, err = rdb.Get(ctx, prefix+"destination:destination-a").Result()
 	require.ErrorIs(t, err, redis.Nil)
+}
+
+func TestPhoneBudgetCountsOneIPv6NetworkAsOneSource(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
+	operations := &PhoneOperations{limits: rdb}
+	send := func(ip, id string) error {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+		c.Request.RemoteAddr = net.JoinHostPort(ip, "4000")
+		PhoneRequestSource(c)
+		return operations.charge(c.Request.Context(), "send", "user-"+id, "destination-"+id)
+	}
+	for _, id := range []string{"1", "2", "3"} {
+		require.NoError(t, send("2001:db8:5:6::"+id, id))
+	}
+	require.ErrorIs(t, send("2001:db8:5:6::4", "4"), ErrPhoneMFACooldown)
+	require.NoError(t, send("2001:db8:5:7::4", "4"), "another network has its own budget")
 }
 
 func TestPhoneBudgetStoreFailuresFailClosed(t *testing.T) {
