@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
@@ -19,6 +20,8 @@ import (
 func TestWebAuthnCloneWarningRejectsInlineProof(t *testing.T) {
 	db := iuNewTestDB(t)
 	h, clean, auth, userID := sfInlineFixture(t, db)
+	rec := &securityEventRecorder{}
+	h.SetSecurityEvents(rec)
 	_, err := db.Exec(`UPDATE user_mfa_webauthn SET sign_count = 2 WHERE user_id = $1`, userID)
 	require.NoError(t, err)
 
@@ -28,6 +31,12 @@ func TestWebAuthnCloneWarningRejectsInlineProof(t *testing.T) {
 	var count int
 	require.NoError(t, db.QueryRow(`SELECT sign_count FROM user_mfa_webauthn WHERE user_id = $1`, userID).Scan(&count))
 	require.Equal(t, 2, count, "a cloned assertion must not lower the stored counter")
+	require.Len(t, rec.events, 1)
+	require.Equal(t, securityevent.EventMFA, rec.events[0].EventType)
+	require.Equal(t, securityevent.OutcomeDenied, rec.events[0].Outcome)
+	require.Equal(t, securityevent.SeverityHigh, rec.events[0].Severity)
+	require.Equal(t, securityevent.ReasonChallengeInvalid, rec.events[0].ReasonCode)
+	require.Equal(t, securityevent.AuthWebAuthn, rec.events[0].AuthMethod)
 }
 
 func TestWebAuthnCloneWarningRejectsLoginProof(t *testing.T) {
