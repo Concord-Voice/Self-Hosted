@@ -302,7 +302,7 @@ func newEmailClaimFixture(t *testing.T) *emailClaimFixture {
 		t,
 		&mfaEventDB{},
 		"test",
-		scriptedAnswer{match: "SELECT email FROM users", values: []driver.Value{"email-fixture@example.test"}},
+		scriptedAnswer{match: "SELECT email_mfa_enabled, email_mfa_target_id::text, email FROM users", values: []driver.Value{false, nil, "email-fixture@example.test"}},
 	)
 	opts := *redisClient.Options()
 	cleanRedis := redis.NewClient(&opts)
