@@ -161,3 +161,28 @@ func TestCompleteSSOLinkConcurrentPendingHasOneWinner(t *testing.T) {
 		require.Equal(t, 1, count, table)
 	}
 }
+
+func TestPrepareSSOLinkAndBoundMintRejectPasswordLoginDisabled(t *testing.T) {
+	rig := newAdapterRig(t)
+	rig.Handler.SetMFAChecker(&stubMFAChecker{})
+	userID := insertAdapterUser(t, rig, "disabled-pw-link@example.test", "disabledpwlink", "Password!1234") // pragma: allowlist secret
+	_, err := rig.DB.Exec(`UPDATE users SET password_login_disabled = TRUE WHERE id = $1`, userID)
+	require.NoError(t, err)
+
+	identity := auth.SSOIdentityLink{Provider: "google", ProviderUserID: "disabled-pw-subject", ProviderEmail: "disabled-pw-link@example.test"}
+	challenge, err := rig.Handler.PrepareSSOLink(context.Background(), userID, "", identity)
+	require.ErrorIs(t, err, auth.ErrSSOPasswordDisabled)
+	require.Nil(t, challenge)
+
+	access, refresh, sid, err := rig.Handler.IssueAccessAndRefreshBound(context.Background(), userID, "", identity)
+	require.ErrorIs(t, err, auth.ErrSSOPasswordDisabled)
+	require.Empty(t, access)
+	require.Empty(t, refresh)
+	require.Empty(t, sid)
+
+	for _, table := range []string{"user_sso_identities", "login_families", "refresh_tokens"} {
+		var count int
+		require.NoError(t, rig.DB.QueryRow(`SELECT COUNT(*) FROM `+table+` WHERE user_id = $1`, userID).Scan(&count))
+		require.Zero(t, count, table)
+	}
+}

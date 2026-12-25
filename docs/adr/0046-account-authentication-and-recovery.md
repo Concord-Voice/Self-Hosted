@@ -124,8 +124,10 @@ Redis holds only a domain-separated SHA-256 digest. A missing or mismatched
 binding consumes state and fails before provider token validation. Six public
 cookie-establishing auth POST routes require JSON, reject cross-site Fetch
 Metadata and enforce an exact configured Origin when one is supplied; native
-clients may omit Origin. Provider initiation also has a fail-closed per-provider
-600/minute cap alongside the existing per-IP cap. Registration bounds encoded
+clients may omit Origin. Provider initiation also enforces a fail-closed
+10/15-minute cap per provider and client IP bucket (IPv6 /64) alongside the
+route limiter; a provider-wide counter is deliberately avoided so anonymous
+callers cannot deny SSO initiation to others. Registration bounds encoded
 and decoded E2EE envelopes and salts. A valid JWKS fetch replaces the provider
 snapshot so withdrawn keys disappear; unknown-key refresh attempts are bounded
 to one per provider per minute, which can briefly delay a new provider key.

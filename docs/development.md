@@ -850,7 +850,7 @@ go test -race -p 1 ./internal/oauth ./internal/auth ./internal/mfa -run 'Test.*(
 ```
 
 SSO initiation keeps the per-IP 10/15-minute cap and a fail-closed
-600/minute budget per provider and trusted client IP before state or Apple bridge allocation.
+10/15-minute budget per provider and client IP bucket (IPv6 /64) before state or Apple bridge allocation.
 Password and SSO registration reject encoded wrapped keys above 43,692 characters
 or salts above 88 characters, and decoded values above 32 KiB or 64 bytes,
 respectively.

@@ -433,8 +433,10 @@ func (h *Handler) Initiate(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
 		return
 	}
+	// Keep the fail-closed initiation budget per caller bucket: a provider-wide key
+	// would let distributed anonymous callers deny SSO to everyone.
 	allowed, err := middleware.AllowUserAction(c.Request.Context(), h.deps.Redis,
-		"ratelimit:sso:initiate:"+providerName+":"+c.ClientIP(), 600, time.Minute)
+		"ratelimit:sso:initiate:"+providerName+":"+middleware.ClientIPBucket(c), 10, 15*time.Minute)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error_code": "redis_unavailable"})
 		return
