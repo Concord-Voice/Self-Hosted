@@ -1643,30 +1643,13 @@ func (c *Config) validateProduction() error {
 		// for self-hosted / dev. In production we require BOTH a credential
 		// AND the repo slug; either alone is a misconfiguration that
 		// silently degrades to the log-only stub.
-		{c.GitHubFeedback.Token == "" && c.GitHubFeedback.AppKey == nil,
+		{c.feedbackCredentialMissing(),
 			"FEEDBACK_PAT or the FEEDBACK_APP_* variables must be set in production. Without them the feedback handler falls back to a log-only stub and no GitHub issues are filed. Use a GitHub App, or a fine-scoped PAT, with `issues:write` on the feedback repo only."},
 		{c.GitHubFeedback.Repo == "",
 			"FEEDBACK_REPO must be set in production. Format: 'owner/repo' (e.g. 'Concord-Voice/Feedback')."},
-		// Shape-validate the slug — a malformed FEEDBACK_REPO (missing slash,
-		// empty segment, embedded whitespace, extra path component) builds a
-		// bad GitHub issues URL and yields per-request 502s rather than a
-		// fatal-exit at startup. Mirrors the rigor of the MEDIA_PLANE_URL
-		// guard above (parse-then-validate, not just an empty check).
-		// (#158 review, PR #1547.) The empty case is caught by the row above,
-		// so this only fires for non-empty-but-malformed values.
-		{c.GitHubFeedback.Repo != "" && !feedbackRepoHasValidShape(c.GitHubFeedback.Repo),
+		{c.feedbackRepoMalformed(),
 			"FEEDBACK_REPO must be a valid 'owner/repo' slug (exactly one '/', both segments non-empty, no whitespace). Example: 'Concord-Voice/Feedback'."},
-		// #1688 — admin WebAuthn relying party. Guarded ONLY when the admin console
-		// is enabled (ADMIN_CONSOLE_ENABLED=true): #1688 ships the surface dormant,
-		// so an un-enabled console requires no admin config (avoids breaking prod
-		// deploys with a not-yet-needed var). When enabled, the console is a browser
-		// RP; an empty OR still-default-"localhost" RP ID, or an empty origin set,
-		// silently mis-scopes every admin ceremony — so both are required and the
-		// dev default must be overridden. ADMIN_WEBAUTHN_ALLOWED_AAGUIDS is ALSO
-		// required when enabled: checkAAGUID is fail-closed (an empty list rejects
-		// every authenticator), so an enabled console with no AAGUIDs would silently
-		// brick enrollment — guard it loudly at startup instead (Gitar #1703).
-		{c.AdminConsoleEnabled && (c.AdminWebAuthnRPID == "" || c.AdminWebAuthnRPID == "localhost"),
+		{c.adminWebAuthnRPIDInvalid(),
 			"ADMIN_WEBAUTHN_RP_ID must be set to a real admin host in production when ADMIN_CONSOLE_ENABLED=true (not the 'localhost' dev default). The admin console's WebAuthn relying party must not share the user-facing WEBAUTHN_RP_ID."},
 		// #2306 — Apple SSO authorization uses the fixed Worker-bridge
 		// callback (the registered Apple Services ID Return URL). Without
@@ -1721,6 +1704,18 @@ func (c *Config) validateProduction() error {
 	}
 
 	return nil
+}
+
+func (c *Config) feedbackCredentialMissing() bool {
+	return c.GitHubFeedback.Token == "" && c.GitHubFeedback.AppKey == nil
+}
+
+func (c *Config) feedbackRepoMalformed() bool {
+	return c.GitHubFeedback.Repo != "" && !feedbackRepoHasValidShape(c.GitHubFeedback.Repo)
+}
+
+func (c *Config) adminWebAuthnRPIDInvalid() bool {
+	return c.AdminConsoleEnabled && (c.AdminWebAuthnRPID == "" || c.AdminWebAuthnRPID == "localhost")
 }
 
 // validateAttestation checks attestation-specific production guards.

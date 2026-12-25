@@ -26,10 +26,21 @@ import (
 )
 
 const (
-	maxVerifiedBackupEmails       = 2
-	backupEmailVerifyTTL          = 10 * time.Minute
-	redisKeyBackupEmailVerifyCode = "backup_email_verify:%s"
-	redisKeyBackupEmailSelfRemove = "backup_email_self_remove:%s"
+	maxVerifiedBackupEmails        = 2
+	backupEmailVerifyTTL           = 10 * time.Minute
+	redisKeyBackupEmailVerifyCode  = "backup_email_verify:%s"
+	redisKeyBackupEmailSelfRemove  = "backup_email_self_remove:%s"
+	redisKeyPrimaryEmailChangePfx  = "primary_email_change:"
+	errMsgFailedLoadBackupEmails   = "Failed to load backup emails"
+	errMsgFailedAddBackupEmail     = "Failed to add backup email"
+	errMsgEmailAlreadyInUse        = "Email address is already in use"
+	errMsgCodeMustBe6Digits        = "Verification code must be 6 digits"
+	errMsgVerificationUnavailable  = "Verification service unavailable"
+	errMsgFailedVerifyBackupEmail  = "Failed to verify backup email"
+	errMsgFailedRemoveBackupEmail  = "Failed to remove backup email"
+	errMsgFailedUpdateEmailTarget  = "Failed to update email MFA target"
+	errMsgFailedStartEmailChange   = "Failed to start email change"
+	errMsgFailedUpdateEmail        = "Failed to update email"
 )
 
 type backupEmailItem struct {
@@ -69,7 +80,7 @@ func (h *Handler) ListBackupEmails(c *gin.Context) {
 	`, userID)
 	if err != nil {
 		h.log.Error("Failed to list backup emails", "error", err, "user_id", userID)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load backup emails"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedLoadBackupEmails})
 		return
 	}
 	defer rows.Close() //nolint:errcheck
@@ -79,14 +90,14 @@ func (h *Handler) ListBackupEmails(c *gin.Context) {
 		var item backupEmailItem
 		if err := rows.Scan(&item.ID, &item.Email, &item.Verified, &item.Mature, &item.CreatedAt); err != nil {
 			h.log.Error("Failed to scan backup email", "error", err, "user_id", userID)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load backup emails"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedLoadBackupEmails})
 			return
 		}
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
 		h.log.Error("Failed iterating backup emails", "error", err, "user_id", userID)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load backup emails"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedLoadBackupEmails})
 		return
 	}
 
@@ -126,14 +137,14 @@ func (h *Handler) AddBackupEmail(c *gin.Context) {
 
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to add backup email"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAddBackupEmail})
 		return
 	}
 	defer h.endMFASettingsTx(tx, attempt)
 
 	// Global lock order: advisory address lock -> users -> user_backup_emails.
 	if err := auth.AcquireEmailAddressLockTx(ctx, tx, normalized); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to add backup email"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAddBackupEmail})
 		return
 	}
 	subj, e := stepup.LockSubjectTx(ctx, tx, userID, stepup.LockForShare, middleware.TokenCredentialEpoch(c))
@@ -146,24 +157,8 @@ func (h *Handler) AddBackupEmail(c *gin.Context) {
 		return
 	}
 
-	var verifiedCount int
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM user_backup_emails WHERE user_id = $1 AND verified_at IS NOT NULL
-	`, userID).Scan(&verifiedCount); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to add backup email"})
-		return
-	}
-	if verifiedCount >= maxVerifiedBackupEmails {
-		c.JSON(http.StatusConflict, gin.H{"error": "Maximum of 2 verified backup email addresses reached"})
-		return
-	}
-
-	if err := auth.CheckAddressAvailableTx(ctx, tx, normalized, "", ""); err != nil {
-		if errors.Is(err, auth.ErrEmailAddressTaken) {
-			c.JSON(http.StatusConflict, gin.H{"error": "Email address is already in use"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to add backup email"})
+	if status, msg := checkBackupEmailQuotaAndAvailabilityTx(ctx, tx, userID, normalized, errMsgFailedAddBackupEmail); status != 0 {
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 
@@ -176,12 +171,12 @@ func (h *Handler) AddBackupEmail(c *gin.Context) {
 	}
 	backupID, err := accountguard.InsertBackupEmailTx(ctx, tx, userID, strings.TrimSpace(req.Email), normalized, auth.MailboxKey(normalized), enrolClass)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to add backup email"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAddBackupEmail})
 		return
 	}
 
 	if err := tx.Commit(); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to add backup email"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAddBackupEmail})
 		return
 	}
 	h.clearTxStepUpAfterCommit(c, userID)
@@ -236,12 +231,12 @@ func (h *Handler) VerifyBackupEmail(c *gin.Context) {
 	}
 	code := strings.TrimSpace(req.Code)
 	if !isValidEmailCode(code) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Verification code must be 6 digits"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgCodeMustBe6Digits})
 		return
 	}
 
 	if h.redis == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Verification service unavailable"})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgVerificationUnavailable})
 		return
 	}
 	stored, err := h.redis.Get(ctx, fmt.Sprintf(redisKeyBackupEmailVerifyCode, backupID)).Result()
@@ -250,7 +245,7 @@ func (h *Handler) VerifyBackupEmail(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Verification service unavailable"})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgVerificationUnavailable})
 		return
 	}
 
@@ -270,13 +265,13 @@ func (h *Handler) VerifyBackupEmail(c *gin.Context) {
 
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify backup email"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyBackupEmail})
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	if err := auth.AcquireEmailAddressLockTx(ctx, tx, normalized); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify backup email"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyBackupEmail})
 		return
 	}
 	if _, err := stepup.LockSubjectTx(ctx, tx, userID, stepup.LockForShare, middleware.TokenCredentialEpoch(c)); err != nil {
@@ -284,29 +279,14 @@ func (h *Handler) VerifyBackupEmail(c *gin.Context) {
 		return
 	}
 
-	var verifiedCount int
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM user_backup_emails WHERE user_id = $1 AND verified_at IS NOT NULL
-	`, userID).Scan(&verifiedCount); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify backup email"})
-		return
-	}
-	if verifiedCount >= maxVerifiedBackupEmails {
-		c.JSON(http.StatusConflict, gin.H{"error": "Maximum of 2 verified backup email addresses reached"})
-		return
-	}
-	if err := auth.CheckAddressAvailableTx(ctx, tx, normalized, "", ""); err != nil {
-		if errors.Is(err, auth.ErrEmailAddressTaken) {
-			c.JSON(http.StatusConflict, gin.H{"error": "Email address is already in use"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify backup email"})
+	if status, msg := checkBackupEmailQuotaAndAvailabilityTx(ctx, tx, userID, normalized, errMsgFailedVerifyBackupEmail); status != 0 {
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 
 	affected, err := accountguard.VerifyBackupEmailTx(ctx, tx, backupID, userID, normalized)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify backup email"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyBackupEmail})
 		return
 	}
 	if affected == 0 {
@@ -314,7 +294,7 @@ func (h *Handler) VerifyBackupEmail(c *gin.Context) {
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify backup email"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyBackupEmail})
 		return
 	}
 
@@ -358,7 +338,7 @@ func (h *Handler) DeleteBackupEmail(c *gin.Context) {
 
 	res, err := tx.ExecContext(ctx, `DELETE FROM user_backup_emails WHERE id = $1 AND user_id = $2`, backupID, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to remove backup email"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRemoveBackupEmail})
 		return
 	}
 	affected, _ := res.RowsAffected()
@@ -367,7 +347,7 @@ func (h *Handler) DeleteBackupEmail(c *gin.Context) {
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to remove backup email"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRemoveBackupEmail})
 		return
 	}
 	h.clearTxStepUpAfterCommit(c, userID)
@@ -415,7 +395,7 @@ func (h *Handler) SelfRemoveBackupEmailConfirm(c *gin.Context) {
 	norm := auth.NormalizeEmail(req.Email)
 	code := strings.TrimSpace(req.Code)
 	if !isValidEmailCode(code) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Verification code must be 6 digits"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgCodeMustBe6Digits})
 		return
 	}
 	ctx := c.Request.Context()
@@ -425,8 +405,8 @@ func (h *Handler) SelfRemoveBackupEmailConfirm(c *gin.Context) {
 		return
 	}
 	if _, err := h.db.ExecContext(ctx, `DELETE FROM user_backup_emails WHERE normalized_email = $1 AND verified_at IS NOT NULL`, norm); err != nil {
-		h.log.Error("Failed to remove backup email", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to remove backup email"})
+		h.log.Error(errMsgFailedRemoveBackupEmail, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRemoveBackupEmail})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "Backup email removed"})
@@ -482,33 +462,19 @@ func (h *Handler) SetEmailMFATarget(c *gin.Context) {
 
 	var targetVal any
 	if req.TargetID != nil && *req.TargetID != "" {
-		var mature bool
-		err := tx.QueryRowContext(ctx, `
-			SELECT (verified_at IS NOT NULL AND maturity_contested_at IS NULL AND matures_at <= NOW())
-			FROM user_backup_emails
-			WHERE id = $1 AND user_id = $2
-		`, *req.TargetID, userID).Scan(&mature)
-		if errors.Is(err, sql.ErrNoRows) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Backup email not found"})
-			return
-		}
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email MFA target"})
-			return
-		}
-		if !mature {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Backup email must be verified and ready before it can receive MFA codes"})
+		if status, msg := validateMatureBackupTargetTx(ctx, tx, userID, *req.TargetID); status != 0 {
+			c.JSON(status, gin.H{"error": msg})
 			return
 		}
 		targetVal = *req.TargetID
 	}
 
 	if _, err := tx.ExecContext(ctx, `UPDATE users SET email_mfa_target_id = $1 WHERE id = $2`, targetVal, userID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email MFA target"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateEmailTarget})
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email MFA target"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateEmailTarget})
 		return
 	}
 	h.clearTxStepUpAfterCommit(c, userID)
@@ -548,27 +514,27 @@ func (h *Handler) ChangePrimaryEmailBegin(c *gin.Context) {
 	}
 	if err := auth.CheckAddressAvailableTx(ctx, tx, norm, "", ""); err != nil {
 		if errors.Is(err, auth.ErrEmailAddressTaken) {
-			c.JSON(http.StatusConflict, gin.H{"error": "Email address is already in use"})
+			c.JSON(http.StatusConflict, gin.H{"error": errMsgEmailAlreadyInUse})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start email change"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartEmailChange})
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start email change"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartEmailChange})
 		return
 	}
 	h.clearTxStepUpAfterCommit(c, userID)
 
 	code, err := generateSixDigitCode()
 	if err != nil || h.redis == nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start email change"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartEmailChange})
 		return
 	}
 	changeID := uuid.NewString()
 	val := fmt.Sprintf("%s:%s:%s", userID, norm, hashCodeSHA256(code))
-	if err := h.redis.Set(ctx, "primary_email_change:"+changeID, val, backupEmailVerifyTTL).Err(); err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Failed to start email change"})
+	if err := h.redis.Set(ctx, redisKeyPrimaryEmailChangePfx+changeID, val, backupEmailVerifyTTL).Err(); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgFailedStartEmailChange})
 		return
 	}
 	if h.emailCodesAllowed() && h.emailSvc != nil {
@@ -600,35 +566,20 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 	}
 	code := strings.TrimSpace(req.Code)
 	if !isValidEmailCode(code) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Verification code must be 6 digits"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgCodeMustBe6Digits})
 		return
 	}
 
-	stored, err := h.redis.Get(ctx, "primary_email_change:"+req.ChangeID).Result()
-	if errors.Is(err, redis.Nil) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Email change request expired or not found"})
+	newEmail, status, msg := h.consumePrimaryEmailChangeCode(ctx, userID, req.ChangeID, code)
+	if status != 0 {
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Verification service unavailable"})
-		return
-	}
-	parts := strings.SplitN(stored, ":", 3)
-	if len(parts) != 3 || parts[0] != userID || subtle.ConstantTimeCompare([]byte(parts[2]), []byte(hashCodeSHA256(code))) != 1 {
-		h.recordWrongOTPAttempt(ctx, "primary_email_change:"+req.ChangeID)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Incorrect verification code"})
-		return
-	}
-	newEmail := parts[1]
 
-	var fenceOp *credepoch.Op
-	if h.credFence != nil {
-		var fenceErr error
-		fenceOp, fenceErr = h.credFence.Begin(ctx, userID)
-		if fenceErr != nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Email change temporarily unavailable"})
-			return
-		}
+	fenceOp, status, msg := h.beginEmailChangeFence(ctx, userID)
+	if status != 0 {
+		c.JSON(status, gin.H{"error": msg})
+		return
 	}
 
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -636,7 +587,7 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 		if fenceOp != nil {
 			fenceOp.Rollback(ctx)
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateEmail})
 		return
 	}
 	committed := false
@@ -649,57 +600,16 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 		}
 	}()
 
-	if err := auth.AcquireEmailAddressLockTx(ctx, tx, newEmail); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email"})
-		return
-	}
-	if _, err := stepup.LockSubjectTx(ctx, tx, userID, stepup.LockForNoKeyUpdate, middleware.TokenCredentialEpoch(c)); err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": stepup.ErrMsgAuthenticationRequired})
-		return
-	}
-	if err := auth.CheckAddressAvailableTx(ctx, tx, newEmail, "", ""); err != nil {
-		if errors.Is(err, auth.ErrEmailAddressTaken) {
-			c.JSON(http.StatusConflict, gin.H{"error": "Email address is already in use"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email"})
+	if status, msg := applyPrimaryEmailChangeTx(ctx, tx, userID, newEmail, middleware.TokenCredentialEpoch(c), fenceOp); status != 0 {
+		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 
-	var oldEmail string
-	if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&oldEmail); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email"})
-		return
-	}
-	oldNorm := auth.NormalizeEmail(oldEmail)
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO user_email_reservations (user_id, normalized_email, reason, reserved_until)
-		VALUES ($1, $2, 'displaced_primary', NOW() + interval '72 hours')
-	`, userID, oldNorm); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email"})
-		return
-	}
-
-	if _, err := tx.ExecContext(ctx, `UPDATE users SET email = $1, email_verified = TRUE WHERE id = $2`, newEmail, userID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email"})
-		return
-	}
-	if fenceOp != nil {
-		if _, err := fenceOp.RotateTx(ctx, tx); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email"})
-			return
-		}
-	} else {
-		if _, err := tx.ExecContext(ctx, `UPDATE users SET credential_epoch = gen_random_uuid()::text WHERE id = $1`, userID); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email"})
-			return
-		}
-	}
 	// Once Commit is called, do not roll back fenceOp on an ambiguous error.
 	fenced := fenceOp
 	fenceOp = nil
 	if err := tx.Commit(); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update email"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateEmail})
 		return
 	}
 	committed = true
@@ -707,6 +617,109 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 		fenced.Commit(ctx)
 	}
 
-	_ = h.redis.Del(ctx, "primary_email_change:"+req.ChangeID).Err()
+	_ = h.redis.Del(ctx, redisKeyPrimaryEmailChangePfx+req.ChangeID).Err()
 	c.JSON(http.StatusOK, gin.H{"message": "Primary email updated", "email": newEmail})
+}
+
+func checkBackupEmailQuotaAndAvailabilityTx(ctx context.Context, tx *sql.Tx, userID, normalized, fallbackErr string) (int, string) {
+	var verifiedCount int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM user_backup_emails WHERE user_id = $1 AND verified_at IS NOT NULL
+	`, userID).Scan(&verifiedCount); err != nil {
+		return http.StatusInternalServerError, fallbackErr
+	}
+	if verifiedCount >= maxVerifiedBackupEmails {
+		return http.StatusConflict, "Maximum of 2 verified backup email addresses reached"
+	}
+	if err := auth.CheckAddressAvailableTx(ctx, tx, normalized, "", ""); err != nil {
+		if errors.Is(err, auth.ErrEmailAddressTaken) {
+			return http.StatusConflict, errMsgEmailAlreadyInUse
+		}
+		return http.StatusInternalServerError, fallbackErr
+	}
+	return 0, ""
+}
+
+func validateMatureBackupTargetTx(ctx context.Context, tx *sql.Tx, userID, targetID string) (int, string) {
+	var mature bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT (verified_at IS NOT NULL AND maturity_contested_at IS NULL AND matures_at <= NOW())
+		FROM user_backup_emails
+		WHERE id = $1 AND user_id = $2
+	`, targetID, userID).Scan(&mature)
+	if errors.Is(err, sql.ErrNoRows) {
+		return http.StatusNotFound, "Backup email not found"
+	}
+	if err != nil {
+		return http.StatusInternalServerError, errMsgFailedUpdateEmailTarget
+	}
+	if !mature {
+		return http.StatusBadRequest, "Backup email must be verified and ready before it can receive MFA codes"
+	}
+	return 0, ""
+}
+
+func (h *Handler) consumePrimaryEmailChangeCode(ctx context.Context, userID, changeID, code string) (string, int, string) {
+	key := redisKeyPrimaryEmailChangePfx + changeID
+	stored, err := h.redis.Get(ctx, key).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", http.StatusBadRequest, "Email change request expired or not found"
+	}
+	if err != nil {
+		return "", http.StatusServiceUnavailable, errMsgVerificationUnavailable
+	}
+	parts := strings.SplitN(stored, ":", 3)
+	if len(parts) != 3 || parts[0] != userID || subtle.ConstantTimeCompare([]byte(parts[2]), []byte(hashCodeSHA256(code))) != 1 {
+		h.recordWrongOTPAttempt(ctx, key)
+		return "", http.StatusUnauthorized, "Incorrect verification code"
+	}
+	return parts[1], 0, ""
+}
+
+func (h *Handler) beginEmailChangeFence(ctx context.Context, userID string) (*credepoch.Op, int, string) {
+	if h.credFence == nil {
+		return nil, 0, ""
+	}
+	op, err := h.credFence.Begin(ctx, userID)
+	if err != nil {
+		return nil, http.StatusServiceUnavailable, "Email change temporarily unavailable"
+	}
+	return op, 0, ""
+}
+
+func applyPrimaryEmailChangeTx(ctx context.Context, tx *sql.Tx, userID, newEmail, credEpoch string, fenceOp *credepoch.Op) (int, string) {
+	if err := auth.AcquireEmailAddressLockTx(ctx, tx, newEmail); err != nil {
+		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+	}
+	if _, err := stepup.LockSubjectTx(ctx, tx, userID, stepup.LockForNoKeyUpdate, credEpoch); err != nil {
+		return http.StatusUnauthorized, stepup.ErrMsgAuthenticationRequired
+	}
+	if err := auth.CheckAddressAvailableTx(ctx, tx, newEmail, "", ""); err != nil {
+		if errors.Is(err, auth.ErrEmailAddressTaken) {
+			return http.StatusConflict, errMsgEmailAlreadyInUse
+		}
+		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+	}
+
+	var oldEmail string
+	if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&oldEmail); err != nil {
+		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO user_email_reservations (user_id, normalized_email, reason, reserved_until)
+		VALUES ($1, $2, 'displaced_primary', NOW() + interval '72 hours')
+	`, userID, auth.NormalizeEmail(oldEmail)); err != nil {
+		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET email = $1, email_verified = TRUE WHERE id = $2`, newEmail, userID); err != nil {
+		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+	}
+	if fenceOp != nil {
+		if _, err := fenceOp.RotateTx(ctx, tx); err != nil {
+			return http.StatusInternalServerError, errMsgFailedUpdateEmail
+		}
+	} else if _, err := tx.ExecContext(ctx, `UPDATE users SET credential_epoch = gen_random_uuid()::text WHERE id = $1`, userID); err != nil {
+		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+	}
+	return 0, ""
 }

@@ -2032,6 +2032,22 @@ func resolveRememberMe(req *LoginRequest) bool {
 	return true
 }
 
+func (h *Handler) handlePasswordLoginDisabled(ctx context.Context, c *gin.Context, userID string) {
+	providers, perr := h.listSSOProviders(ctx, userID)
+	if perr != nil {
+		h.log.Error("Failed to list SSO providers", "error", perr, "user_id", userID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "sso_provider_lookup_failed"})
+		return
+	}
+	if len(providers) == 0 {
+		h.log.Error("Login dead-end: password disabled but no SSO identities linked",
+			"user_id", userID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "sso_account_misconfigured"})
+		return
+	}
+	c.JSON(http.StatusForbidden, gin.H{"error_code": "account_uses_sso", "providers": providers})
+}
+
 // Login authenticates a user and issues access and refresh tokens.
 func (h *Handler) Login(c *gin.Context) {
 	var req LoginRequest
@@ -2071,35 +2087,7 @@ func (h *Handler) Login(c *gin.Context) {
 	// password form for the SSO button. Does NOT engage the lockout counter —
 	// lockout is for password-credential-bruteforce, not user-error.
 	if EffectivePasswordLoginDisabled(h.instanceType, user.PasswordLoginDisabled) {
-		providers, perr := h.listSSOProviders(ctx, user.ID)
-		if perr != nil {
-			// Differentiate from "no providers linked" (an impossible-state
-			// data integrity issue) so the renderer can render an actionable
-			// "could not load options" message rather than an empty SSO
-			// button list. Returning an empty providers array on transient DB
-			// failure would dead-end the user with no recoverable UX.
-			h.log.Error("Failed to list SSO providers", "error", perr, "user_id", user.ID)
-			c.JSON(http.StatusInternalServerError, gin.H{"error_code": "sso_provider_lookup_failed"})
-			return
-		}
-		if len(providers) == 0 {
-			// Data-integrity violation: password_login_disabled = true with no // pragma: allowlist secret
-			// SSO identities means the user has no working authentication path.
-			// The API surface (PatchSecurity, DeleteSSOIdentity) refuses
-			// transitions that would create this state, so reaching here implies
-			// direct DB mutation, a buggy migration, or a race that bypassed the
-			// row-lock. Surface as 500 with a distinct error_code so observability
-			// captures it and the renderer can render an actionable "contact
-			// support" message (the renderer's defensive isEmpty branch shows
-			// "try again in a moment" wording, which is misleading for a
-			// persistent fault — this branch routes around it via a distinct
-			// error_code that the renderer maps to a contact-support message).
-			h.log.Error("Login dead-end: password disabled but no SSO identities linked",
-				"user_id", user.ID)
-			c.JSON(http.StatusInternalServerError, gin.H{"error_code": "sso_account_misconfigured"})
-			return
-		}
-		c.JSON(http.StatusForbidden, gin.H{"error_code": "account_uses_sso", "providers": providers})
+		h.handlePasswordLoginDisabled(ctx, c, user.ID)
 		return
 	}
 

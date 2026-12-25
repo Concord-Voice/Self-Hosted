@@ -2,7 +2,10 @@ package mfa_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,20 +14,34 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountguard"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func sha256HexTest(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func doAuthedJSONReq(t *testing.T, ts *testhelpers.TestServer, method, path, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	w := httptest.NewRecorder()
+	ts.Router.ServeHTTP(w, req)
+	return w
+}
 
 func TestBackupEmailsAndMaturity(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "backupemail")
 
 	t.Run("list returns empty slice initially", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/mfa/backup-emails", nil)
-		req.Header.Set("Authorization", "Bearer "+user.AccessToken)
-		w := httptest.NewRecorder()
-		ts.Router.ServeHTTP(w, req)
-
+		w := doAuthedJSONReq(t, ts, http.MethodGet, "/api/v1/mfa/backup-emails", user.AccessToken, "")
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		var body struct {
 			BackupEmails []interface{} `json:"backup_emails"`
@@ -33,8 +50,8 @@ func TestBackupEmailsAndMaturity(t *testing.T) {
 		assert.Empty(t, body.BackupEmails)
 	})
 
-	t.Run("verified backup email matures via MatureSetupCredentialsTx and sets email MFA target", func(t *testing.T) {
-		email := "backup-" + user.ID[:8] + "@test.concord.chat"
+	t.Run("immature verified backup email is rejected as MFA target, matures via MatureSetupCredentialsTx, then accepted", func(t *testing.T) {
+		email := "backup1-" + uuid.NewString()[:8] + "@example.test"
 		var backupID string
 		err := ts.DB.QueryRow(`
 			INSERT INTO user_backup_emails (user_id, email, normalized_email, mailbox_key, verified_at)
@@ -42,6 +59,11 @@ func TestBackupEmailsAndMaturity(t *testing.T) {
 			RETURNING id
 		`, user.ID, email, email).Scan(&backupID)
 		require.NoError(t, err)
+
+		// Immature target returns 400.
+		immaturePayload := `{"target_id":"` + backupID + `","password":"` + testhelpers.TestAuthPlaintext + `"}`
+		immatureW := doAuthedJSONReq(t, ts, http.MethodPut, "/api/v1/mfa/email-target", user.AccessToken, immaturePayload)
+		assert.Equal(t, http.StatusBadRequest, immatureW.Code, immatureW.Body.String())
 
 		tx, err := ts.DB.BeginTx(context.Background(), nil)
 		require.NoError(t, err)
@@ -56,20 +78,11 @@ func TestBackupEmailsAndMaturity(t *testing.T) {
 		assert.False(t, maturesAt.After(time.Now().Add(time.Second)), "matures_at should be <= NOW() after MatureSetupCredentialsTx")
 
 		// Missing password is rejected by step-up gate (403).
-		noPassReq := httptest.NewRequest(http.MethodPut, "/api/v1/mfa/email-target", strings.NewReader(`{"target_id":"`+backupID+`"}`))
-		noPassReq.Header.Set("Content-Type", "application/json")
-		noPassReq.Header.Set("Authorization", "Bearer "+user.AccessToken)
-		noPassW := httptest.NewRecorder()
-		ts.Router.ServeHTTP(noPassW, noPassReq)
+		noPassW := doAuthedJSONReq(t, ts, http.MethodPut, "/api/v1/mfa/email-target", user.AccessToken, `{"target_id":"`+backupID+`"}`)
 		assert.Equal(t, http.StatusForbidden, noPassW.Code, noPassW.Body.String())
 
 		// Valid password updates users.email_mfa_target_id.
-		payload := `{"target_id":"` + backupID + `","password":"` + testhelpers.TestAuthPlaintext + `"}`
-		req := httptest.NewRequest(http.MethodPut, "/api/v1/mfa/email-target", strings.NewReader(payload))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+user.AccessToken)
-		w := httptest.NewRecorder()
-		ts.Router.ServeHTTP(w, req)
+		w := doAuthedJSONReq(t, ts, http.MethodPut, "/api/v1/mfa/email-target", user.AccessToken, immaturePayload)
 		assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
 		var gotTarget *string
@@ -77,5 +90,112 @@ func TestBackupEmailsAndMaturity(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, gotTarget)
 		assert.Equal(t, backupID, *gotTarget)
+
+		// Passing null target_id clears email_mfa_target_id back to primary.
+		clearW := doAuthedJSONReq(t, ts, http.MethodPut, "/api/v1/mfa/email-target", user.AccessToken, `{"target_id":null,"password":"`+testhelpers.TestAuthPlaintext+`"}`)
+		assert.Equal(t, http.StatusOK, clearW.Code, clearW.Body.String())
 	})
+}
+
+func TestBackupEmailsLifecycleAndPrimaryChange(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "backuplife")
+	other := ts.CreateTestUser(t, "backupother")
+	ctx := context.Background()
+
+	// AddBackupEmail validation errors.
+	badW := doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails", user.AccessToken, `{"email":"not-an-email","password":"`+testhelpers.TestAuthPlaintext+`"}`)
+	assert.Equal(t, http.StatusBadRequest, badW.Code)
+
+	takenW := doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails", user.AccessToken, `{"email":"`+other.Email+`","password":"`+testhelpers.TestAuthPlaintext+`"}`)
+	assert.Equal(t, http.StatusConflict, takenW.Code)
+
+	// Add + Verify backup email #1.
+	b1 := "b1-" + uuid.NewString()[:8] + "@example.test"
+	addW := doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails", user.AccessToken, `{"email":"`+b1+`","password":"`+testhelpers.TestAuthPlaintext+`"}`)
+	require.Equal(t, http.StatusCreated, addW.Code, addW.Body.String())
+	var addBody struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(addW.Body.Bytes(), &addBody))
+	require.NotEmpty(t, addBody.ID)
+
+	// VerifyBackupEmail error paths.
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails/not-a-uuid/verify", user.AccessToken, `{"code":"123456"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails/"+addBody.ID+"/verify", user.AccessToken, `{"code":"12"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails/"+uuid.NewString()+"/verify", user.AccessToken, `{"code":"123456"}`).Code)
+
+	// Seed deterministic code for b1 and test wrong code + valid verify.
+	verifyKey := "backup_email_verify:" + addBody.ID
+	require.NoError(t, ts.Redis.Set(ctx, verifyKey, fmt.Sprintf("%s:%s:%s", user.ID, b1, sha256HexTest("654321")), 10*time.Minute).Err())
+	assert.Equal(t, http.StatusUnauthorized, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails/"+addBody.ID+"/verify", user.AccessToken, `{"code":"000000"}`).Code)
+	assert.Equal(t, http.StatusOK, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails/"+addBody.ID+"/verify", user.AccessToken, `{"code":"654321"}`).Code)
+
+	// Verify list returns the verified backup email.
+	listW := doAuthedJSONReq(t, ts, http.MethodGet, "/api/v1/mfa/backup-emails", user.AccessToken, "")
+	require.Equal(t, http.StatusOK, listW.Code)
+	assert.Contains(t, listW.Body.String(), b1)
+
+	// SetEmailMFATarget validation errors.
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPut, "/api/v1/mfa/email-target", user.AccessToken, `{"target_id":"bad-uuid","password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
+	assert.Equal(t, http.StatusNotFound, doAuthedJSONReq(t, ts, http.MethodPut, "/api/v1/mfa/email-target", user.AccessToken, `{"target_id":"`+uuid.NewString()+`","password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
+
+	// Add + verify backup email #2, then confirm 3rd is rejected by max-2 limit.
+	b2 := "b2-" + uuid.NewString()[:8] + "@example.test"
+	add2W := doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails", user.AccessToken, `{"email":"`+b2+`","password":"`+testhelpers.TestAuthPlaintext+`"}`)
+	require.Equal(t, http.StatusCreated, add2W.Code)
+	var add2Body struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(add2W.Body.Bytes(), &add2Body))
+	require.NoError(t, ts.Redis.Set(ctx, "backup_email_verify:"+add2Body.ID, fmt.Sprintf("%s:%s:%s", user.ID, b2, sha256HexTest("111222")), 10*time.Minute).Err())
+	require.Equal(t, http.StatusOK, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails/"+add2Body.ID+"/verify", user.AccessToken, `{"code":"111222"}`).Code)
+
+	b3 := "b3-" + uuid.NewString()[:8] + "@example.test"
+	assert.Equal(t, http.StatusConflict, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/mfa/backup-emails", user.AccessToken, `{"email":"`+b3+`","password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
+
+	// Sessionless self-remove begin & confirm for b2.
+	assert.Equal(t, http.StatusAccepted, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/auth/backup-email/remove/begin", "", `{"email":"unknown@example.test"}`).Code)
+	assert.Equal(t, http.StatusAccepted, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/auth/backup-email/remove/begin", "", `{"email":"`+b2+`"}`).Code)
+	require.NoError(t, ts.Redis.Set(ctx, "backup_email_self_remove:"+b2, sha256HexTest("777888"), 10*time.Minute).Err())
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/auth/backup-email/remove/confirm", "", `{"email":"`+b2+`","code":"abc"}`).Code)
+	assert.Equal(t, http.StatusUnauthorized, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/auth/backup-email/remove/confirm", "", `{"email":"`+b2+`","code":"000000"}`).Code)
+	require.NoError(t, ts.Redis.Set(ctx, "backup_email_self_remove:"+b2, sha256HexTest("777888"), 10*time.Minute).Err())
+	assert.Equal(t, http.StatusOK, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/auth/backup-email/remove/confirm", "", `{"email":"`+b2+`","code":"777888"}`).Code)
+
+	// Authenticated DeleteBackupEmail for b1 (plus bad UUID and 404).
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodDelete, "/api/v1/mfa/backup-emails/bad-id", user.AccessToken, `{"password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
+	assert.Equal(t, http.StatusNotFound, doAuthedJSONReq(t, ts, http.MethodDelete, "/api/v1/mfa/backup-emails/"+uuid.NewString(), user.AccessToken, `{"password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
+	assert.Equal(t, http.StatusOK, doAuthedJSONReq(t, ts, http.MethodDelete, "/api/v1/mfa/backup-emails/"+addBody.ID, user.AccessToken, `{"password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
+
+	// Primary email change begin & confirm.
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/begin", user.AccessToken, `{"new_email":"bad","password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
+	assert.Equal(t, http.StatusConflict, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/begin", user.AccessToken, `{"new_email":"`+other.Email+`","password":"`+testhelpers.TestAuthPlaintext+`"}`).Code)
+
+	newPrimary := "newprimary-" + uuid.NewString()[:8] + "@example.test"
+	beginW := doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/begin", user.AccessToken, `{"new_email":"`+newPrimary+`","password":"`+testhelpers.TestAuthPlaintext+`"}`)
+	require.Equal(t, http.StatusOK, beginW.Code, beginW.Body.String())
+	var beginBody struct {
+		ChangeID string `json:"change_id"`
+	}
+	require.NoError(t, json.Unmarshal(beginW.Body.Bytes(), &beginBody))
+	require.NotEmpty(t, beginBody.ChangeID)
+
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken, `{"change_id":"bad","code":"123456"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken, `{"change_id":"`+beginBody.ChangeID+`","code":"12"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken, `{"change_id":"`+uuid.NewString()+`","code":"123456"}`).Code)
+
+	require.NoError(t, ts.Redis.Set(ctx, "primary_email_change:"+beginBody.ChangeID, fmt.Sprintf("%s:%s:%s", user.ID, newPrimary, sha256HexTest("246810")), 10*time.Minute).Err())
+	assert.Equal(t, http.StatusUnauthorized, doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken, `{"change_id":"`+beginBody.ChangeID+`","code":"999999"}`).Code)
+
+	confirmW := doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken, `{"change_id":"`+beginBody.ChangeID+`","code":"246810"}`)
+	require.Equal(t, http.StatusOK, confirmW.Code, confirmW.Body.String())
+
+	var updatedEmail string
+	require.NoError(t, ts.DB.QueryRow(`SELECT email FROM users WHERE id = $1`, user.ID).Scan(&updatedEmail))
+	assert.Equal(t, newPrimary, updatedEmail)
+
+	var resCount int
+	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM user_email_reservations WHERE user_id = $1 AND reason = 'displaced_primary'`, user.ID).Scan(&resCount))
+	assert.Equal(t, 1, resCount)
 }
