@@ -340,6 +340,8 @@ class Sim {
   nowMs = T0;
   rtpBytes = 0;
   rtxBytes = 0;
+  transportId = TRANSPORT;
+  transportCreatedAtMs = T0;
   readonly producers = new Map<string, SimProducer>();
 
   constructor(readonly caps: ParticipantCaps = FREE_CAPS) {}
@@ -405,8 +407,8 @@ class Sim {
       roomId: ROOM,
       userId: USER,
       caps: this.caps,
-      sendTransportId: TRANSPORT,
-      sendTransportCreatedAtMs: T0,
+      sendTransportId: this.transportId,
+      sendTransportCreatedAtMs: this.transportCreatedAtMs,
       rtpBytesReceived: this.rtpBytes,
       rtxBytesReceived: this.rtxBytes,
       producers: [...this.producers.values()].map((p) => ({
@@ -442,6 +444,14 @@ class Sim {
   /** The participant is in no room this tick (left, or between leave and rejoin). */
   tickAbsent(): ObserveResult {
     return this.policer.observe({ nowMs: this.nowMs, readings: [], failed: [] });
+  }
+
+  /** Leave and rejoin: a new send transport, whose counters start from zero. */
+  rejoin(): void {
+    this.transportId = `${this.transportId}-next`;
+    this.transportCreatedAtMs = this.nowMs;
+    this.rtpBytes = 0;
+    this.rtxBytes = 0;
   }
 
   /** Client-initiated close: RoomManager.closeProducerFromClient hands over the last counters. */
@@ -800,6 +810,32 @@ describe('MediaPolicer — padding-only bandwidth probes', () => {
     sim.probe('mic-1', 1_500, 275);
     sim.closeFromClient('mic-1');
     expect(sim.tickAbsent().trips).toEqual([]);
+  });
+
+  it('credits probes when the client closes its mic, leaves and rejoins before the next tick', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    expect(sim.drive(POLICER_INTERVAL_MS, [stockMic])).toEqual([]);
+    sim.probe('mic-1', 1_500, 275);
+    sim.advance(4_000, [stockMic]);
+    sim.closeFromClient('mic-1');
+    sim.rejoin();
+    sim.add('mic-2', 'audio', 'mic', { ssrcs: [2] });
+    sim.advance(1_000, [{ ...stockMic, id: 'mic-2' }]);
+    expect(sim.tick().trips).toEqual([]);
+  });
+
+  it('still trips a packet flood whose client rejoins in every interval', () => {
+    const sim = new Sim();
+    const trips: PolicerTrip[] = [];
+    for (let i = 0; i < 6; i++) {
+      sim.rejoin();
+      sim.add(`mic-${i}`, 'audio', 'mic', { ssrcs: [i + 1] });
+      sim.advance(POLICER_INTERVAL_MS, [{ id: `mic-${i}`, bps: 200_000, pps: 2_000 }]);
+      trips.push(...sim.tick().trips);
+      sim.closeFromClient(`mic-${i}`);
+    }
+    expect(trips[0]).toMatchObject({ check: 'audio_pps' });
   });
 
   it('still trips a packet flood whose client closes its mic and leaves', () => {

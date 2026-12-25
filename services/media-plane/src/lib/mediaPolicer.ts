@@ -1025,7 +1025,12 @@ export class MediaPolicer {
     }
     bucket.limits = limits;
     const { bits, pkts, offender, pktOffender } = sumUnlatched(inSlot, deltas);
-    const verdict = settleSlot(bucket, bits, pkts, nowMs, paddingPkts);
+    // A rejoin inside one interval leaves packets from the old transport in the slot,
+    // and the new transport's counters cannot show how many were probes.
+    const rejoined = bucket.lastEvalAtMs < reading.sendTransportCreatedAtMs;
+    const dtS = Math.max(0, nowMs - bucket.lastEvalAtMs) / 1000;
+    const credit = rejoined ? MAX_PROBE_CREDIT_PPS * dtS : paddingPkts;
+    const verdict = settleSlot(bucket, bits, pkts, nowMs, credit);
     if (inSlot.length === 0 && bucket.debtBits === 0 && bucket.debtPkts === 0) {
       this.slots.delete(key);
     }
