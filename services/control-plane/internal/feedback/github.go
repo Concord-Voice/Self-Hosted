@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -101,7 +102,7 @@ func sameOriginOnly(req *http.Request, via []*http.Request) error {
 //
 // Errors fall into three categories:
 //  1. Transport errors (network unreachable, DNS fail, TLS error) — returned
-//     as-is wrapped with `github: transport: %w`. The caller's handler
+//     wrapped with `github: transport: %w`. The caller's handler
 //     surfaces HTTP 502 to the client and logs the underlying.
 //  2. GitHub non-2xx — returned as `github: API status %d: %s` with the
 //     response body (truncated to 200 bytes). The caller surfaces HTTP 502;
@@ -109,6 +110,8 @@ func sameOriginOnly(req *http.Request, via []*http.Request) error {
 //     repo-internal info on a misconfig).
 //  3. No GitHub App token — returned as `github: app token: %w` before any issue
 //     request is sent. There is no fallback to another credential.
+//
+// The text of every error has credentials redacted, because the caller logs it.
 func (c *Client) CreateIssue(ctx context.Context, req IssueRequest) (*IssueResponse, error) {
 	token, err := c.bearer(ctx)
 	if err != nil {
@@ -135,13 +138,29 @@ type redactedError struct {
 func (e *redactedError) Error() string { return e.text }
 func (e *redactedError) Unwrap() error { return e.err }
 
-// redactCredential removes the credential from the text of err. net/http and
-// net/textproto quote what they cannot parse, and a response can echo the request.
+// credentialShape matches GitHub tokens and JWTs. The token that a mint response
+// carries is not the bearer of that request, so its value is not known here.
+var credentialShape = regexp.MustCompile(`gh[a-z]_[\w.-]+|github_pat_\w+|eyJ[\w.-]+`)
+
+// redact removes the credential, and anything shaped like one, from text.
+func redact(text, credential string) string {
+	if credential != "" {
+		text = strings.ReplaceAll(text, credential, "[REDACTED]")
+	}
+	return credentialShape.ReplaceAllString(text, "[REDACTED]")
+}
+
+// redactCredential applies redact to the text of err. net/http and net/textproto
+// quote what they cannot parse, and a response can hold a credential.
 func redactCredential(err error, credential string) error {
-	if err == nil || credential == "" || !strings.Contains(err.Error(), credential) {
+	if err == nil {
+		return nil
+	}
+	text := redact(err.Error(), credential)
+	if text == err.Error() {
 		return err
 	}
-	return &redactedError{text: strings.ReplaceAll(err.Error(), credential, "[REDACTED]"), err: err}
+	return &redactedError{text: text, err: err}
 }
 
 // post sends one JSON request to the GitHub REST API and decodes the response.
@@ -181,10 +200,7 @@ func (c *Client) post(ctx context.Context, path, bearer string, in, out any) (er
 		// it is logged for the operator, so remove the credential first in case
 		// the upstream echoes the request.
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		excerpt := string(raw)
-		if bearer != "" {
-			excerpt = strings.ReplaceAll(excerpt, bearer, "[REDACTED]")
-		}
+		excerpt := redact(string(raw), bearer)
 		return &issueAPIStatusError{status: resp.StatusCode, body: excerpt[:min(len(excerpt), 200)]}
 	}
 
