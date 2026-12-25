@@ -36,12 +36,12 @@ func m261Applied(t *testing.T, tx *sql.Tx) bool {
 		        ('users', 'credential_generation'), ('pending_registrations', 'credential_descriptor'))),
 		(SELECT count(*) FROM information_schema.tables
 		  WHERE table_schema = current_schema() AND table_name IN ('server_identity', 'credential_upgrade_tickets')),
-		(SELECT count(*) FROM pg_proc WHERE proname = 'account_credential_guard')`,
+		(SELECT count(*) FROM pg_proc WHERE proname IN ('account_credential_guard', 'account_credential_insert_guard'))`,
 	).Scan(&columns, &tables, &functions))
 	if columns+tables+functions == 0 {
 		return false
 	}
-	require.Equal(t, []int{4, 2, 1}, []int{columns, tables, functions}, "the storage must be there whole or not at all")
+	require.Equal(t, []int{4, 2, 2}, []int{columns, tables, functions}, "the storage must be there whole or not at all")
 	return true
 }
 
@@ -144,6 +144,45 @@ func TestMigration000261GuardAndShape(t *testing.T) {
 					return
 				}
 				migrationRequirePQError(t, err, tc.code, "")
+			})
+		})
+	}
+}
+
+// An older server knows no descriptor. It must not turn a pending split sign-up
+// into a legacy account.
+func TestMigration000261InsertGuard(t *testing.T) {
+	db, cleanup := setupOwnerDB(t)
+	defer cleanup()
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	defer migrationRollback(t, tx)
+
+	const promote = `INSERT INTO users (email, username, password_hash) VALUES ('M261@example.test', 'm261', $1)`
+	const split = `INSERT INTO users (email, username, password_hash, credential_protocol, credential_descriptor, credential_generation)
+		VALUES ('m261@example.test', 'm261', $1, 'split-auth-wrap-v1', 'd1', 1)`
+	for _, tc := range []struct {
+		name, insert, hash string
+		descriptor         any
+		refused            bool
+	}{
+		{"legacy account from a split sign-up", promote, "h", "d1", true},
+		{"split account from a split sign-up", split, "h", "d1", false},
+		{"legacy account from a legacy sign-up", promote, "h", nil, false},
+		{"another credential for the address", promote, "other", "d1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agSavepoint(t, tx, func() {
+				_, err := tx.Exec(`SET LOCAL session_replication_role = replica`)
+				require.NoError(t, err)
+				_, err = tx.Exec(m261Pending, tc.descriptor)
+				require.NoError(t, err)
+				_, err = tx.Exec(tc.insert, tc.hash)
+				if tc.refused {
+					migrationRequirePQError(t, err, "23001", "")
+					return
+				}
+				require.NoError(t, err)
 			})
 		})
 	}

@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/google/uuid"
@@ -79,12 +80,9 @@ func ParseDescriptor(raw, realm string, generation int64) (Descriptor, error) {
 }
 
 func decodeExact(dst []byte, field any) bool {
-	s, ok := field.(string)
-	if !ok {
-		return false
-	}
+	s, _ := field.(string)
 	b, err := base64.StdEncoding.Strict().DecodeString(s)
-	return err == nil && copy(dst, b) == len(dst) && len(b) == len(dst)
+	return err == nil && len(b) == len(dst) && copy(dst, b) == len(dst)
 }
 
 // ValidAuth reports whether auth is the canonical unpadded base64url text of 32
@@ -118,21 +116,9 @@ func NewKeys(serverSecret string, syntheticKey []byte) (Keys, error) {
 	if len(syntheticKey) != 32 || serverSecret == "" {
 		return Keys{}, ErrInvalid
 	}
-	k := Keys{synthetic: syntheticKey}
-	for _, key := range []struct {
-		dst   *[]byte
-		label string
-	}{
-		{&k.upgrade, "concord/credential-upgrade-secret/v1"},
-		{&k.replay, "concord/credential-upgrade-replay/v1"},
-	} {
-		b, err := hkdf.Key(sha256.New, []byte(serverSecret), nil, key.label, 32)
-		if err != nil {
-			return Keys{}, fmt.Errorf("derive %s: %w", key.label, err)
-		}
-		*key.dst = b
-	}
-	return k, nil
+	upgrade, err1 := hkdf.Key(sha256.New, []byte(serverSecret), nil, "concord/credential-upgrade-secret/v1", 32)
+	replay, err2 := hkdf.Key(sha256.New, []byte(serverSecret), nil, "concord/credential-upgrade-replay/v1", 32)
+	return Keys{synthetic: syntheticKey, upgrade: upgrade, replay: replay}, errors.Join(err1, err2)
 }
 
 // SyntheticDescriptor is the stable made-up descriptor for an email address
@@ -157,8 +143,11 @@ func TicketDigest(ticket []byte) [32]byte { return sha256.Sum256(ticket) }
 
 // Challenge encrypts the ticket's upgrade secret to the account's public key.
 func (k Keys) Challenge(pub *rsa.PublicKey, ticketDigest [32]byte) ([]byte, error) {
-	plain := append([]byte("concord-upgrade-challenge-v1\x00"), ticketDigest[:]...)
-	return rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, append(plain, k.upgradeSecret(ticketDigest)...), nil)
+	return rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, challengePlaintext(ticketDigest, k.upgradeSecret(ticketDigest)), nil)
+}
+
+func challengePlaintext(ticketDigest [32]byte, secret []byte) []byte {
+	return slices.Concat([]byte("concord-upgrade-challenge-v1\x00"), ticketDigest[:], secret)
 }
 
 func (k Keys) upgradeSecret(ticketDigest [32]byte) []byte {

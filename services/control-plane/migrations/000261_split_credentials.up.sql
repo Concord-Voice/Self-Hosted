@@ -15,6 +15,10 @@
 -- another descriptor. So a split account never returns to legacy, and a hash
 -- never changes without the descriptor that its owner needs to sign in.
 --
+-- A second trigger covers sign-up. An older server knows no descriptor, so it
+-- would turn a pending split sign-up into a legacy account that nobody can sign
+-- in to. The insert fails instead, and the sign-up stays pending.
+--
 -- server_identity is one row that never changes: the id that credentials are
 -- tied to, and the key for the made-up settings of unknown email addresses.
 -- The key is no secret from a reader of this database, who sees the accounts
@@ -79,14 +83,37 @@ ALTER TABLE pending_registrations
         CONSTRAINT pending_registrations_credential_descriptor_check
         CHECK (octet_length(credential_descriptor) BETWEEN 1 AND 256);
 
+CREATE FUNCTION account_credential_insert_guard()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+    -- lower(email) uses idx_pending_registrations_email_lower. The salted hash
+    -- names the exact sign-up, so another account for the address may go in.
+    IF NEW.credential_protocol = 'legacy' AND EXISTS (
+        SELECT 1 FROM pending_registrations
+         WHERE lower(email) = lower(NEW.email)
+           AND password_hash = NEW.password_hash
+           AND credential_descriptor IS NOT NULL) THEN
+        RAISE EXCEPTION 'account_credential_guard' USING ERRCODE = 'restrict_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER account_credential_insert_guard
+    BEFORE INSERT ON users
+    FOR EACH ROW EXECUTE FUNCTION account_credential_insert_guard();
+ALTER TABLE users ENABLE ALWAYS TRIGGER account_credential_insert_guard;
+
 CREATE TABLE server_identity (
     singleton        BOOLEAN     PRIMARY KEY DEFAULT TRUE
                          CONSTRAINT server_identity_singleton_check CHECK (singleton),
     credential_realm UUID        NOT NULL,
     synthetic_key    BYTEA       NOT NULL
                          CONSTRAINT server_identity_synthetic_key_check
-                         CHECK (octet_length(synthetic_key) = 32),
-    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                         CHECK (octet_length(synthetic_key) = 32)
 );
 
 CREATE TABLE credential_upgrade_tickets (
@@ -102,13 +129,11 @@ CREATE TABLE credential_upgrade_tickets (
     expires_at             TIMESTAMPTZ NOT NULL,
     replay_marker          BYTEA
                                CONSTRAINT credential_upgrade_tickets_replay_marker_check
-                               CHECK (octet_length(replay_marker) = 32),
-    created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                               CHECK (octet_length(replay_marker) = 32)
 );
 
 -- Plain CREATE INDEX: the table is new and empty.
 CREATE INDEX idx_credential_upgrade_tickets_user ON credential_upgrade_tickets (user_id);
-CREATE INDEX idx_credential_upgrade_tickets_expires ON credential_upgrade_tickets (expires_at);
 
 -- 000229's default privileges give the runtime every right on a new table. The
 -- server identity must never change, so only SELECT and INSERT stay.

@@ -1148,6 +1148,10 @@ func ensureServerIdentity(db *sql.DB, authority *authorityclient.Config, log *sl
 		return err
 	}
 	log.Info("server identity ready", "credential_realm", id.CredentialRealm)
+	if realm != "" && !strings.EqualFold(realm, id.CredentialRealm.String()) {
+		log.Warn("the account authority's realm is not the credential realm; this is normal after a second authority setup",
+			"credential_realm", id.CredentialRealm, "authority_realm", realm)
+	}
 	return nil
 }
 

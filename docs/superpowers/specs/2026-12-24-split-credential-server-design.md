@@ -25,6 +25,8 @@ The account-key generation is the existing `public_keys.key_version`. It moves e
 
 **Trigger `account_credential_guard`** (sorts before `accountguard_material`): `BEFORE UPDATE OF` the three columns and `password_hash`, `ENABLE ALWAYS`, `search_path = pg_catalog, public, pg_temp`. One rule: if any of the four columns changes and the old or the new row is split, then the new row is split, its generation is the old one plus 1, and both the hash and the descriptor differ from the old ones.
 
+**Trigger `account_credential_insert_guard`**: `BEFORE INSERT`, `ENABLE ALWAYS`. It refuses a legacy account whose email and hash are those of a pending sign-up with a descriptor.
+
 **`pending_registrations`** gets a nullable `credential_descriptor` with the same limit. Promotion copies it.
 
 **`server_identity`**
@@ -146,6 +148,10 @@ func WriteTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID, c Credential) er
 | C | settings, sign-in, ticket, upgrade, new registrations and recoveries with a descriptor, race tests, OpenAPI | it comes last, after every test of B |
 
 An upgrade is one-way, so nothing before C can make an account split.
+
+A and A2 ship in the same release. With only A, a first authority setup would take another realm than the credential realm. That is safe, but the two ids then never match, so startup logs a warning about it.
+
+C carries its own migration, even if it changes little. An older server then refuses to start on that schema and cannot serve split accounts.
 
 ## 6. Tests that must exist
 

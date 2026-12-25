@@ -1248,8 +1248,10 @@ or writes the account columns yet.
   and generation 0; a split account has a descriptor and a generation from 1. The defaults
   are constant and the two CHECKs are `NOT VALID`, so the up rewrites and
   scans no `users` row. Its small scan of `pending_registrations` checks the new column there.
-- **Lock order.** `pending_registrations`, then `users`, in the up and the down. Sign-up
-  takes them in that order, so the reverse could deadlock with it.
+- **Lock order.** `pending_registrations`, then `users`, in the up and the down. An email
+  sign-up takes them in that order. An SSO sign-up takes `users` first and reads
+  `pending_registrations` in the insert guard, so the down can deadlock with it: stop the
+  control plane first.
 - **The guard, `account_credential_guard` on `users`.** `BEFORE UPDATE OF` the three columns
   and `password_hash`, `ENABLE ALWAYS`. If any of the four changes and the old or the new
   row is split, the new row must be split, exactly one generation later, with another hash
@@ -1257,6 +1259,10 @@ or writes the account columns yet.
   `account_credential_guard`. So a password writer that forgets the descriptor fails instead
   of locking the user out, and an upgrade is one-way. Its name sorts before
   `accountguard_material`.
+- **`account_credential_insert_guard` on `users`.** `BEFORE INSERT`, `ENABLE ALWAYS`. It
+  refuses a legacy row whose email and hash are those of a pending sign-up with a
+  descriptor, with the same error. A server that knows no descriptor would otherwise turn
+  that sign-up into an account that nobody can sign in to.
 - **`server_identity`.** One row: `credential_realm`, the server id that descriptors carry,
   and `synthetic_key`, which makes the settings of unknown email addresses.
   `database.EnsureServerIdentity` inserts it on the first start, with the configured account

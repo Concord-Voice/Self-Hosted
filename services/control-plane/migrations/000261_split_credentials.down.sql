@@ -28,7 +28,8 @@ BEGIN
     -- Lock before the check, so no split credential can commit in between. Same
     -- order as the up.
     EXECUTE format('LOCK TABLE %I.pending_registrations, %I.users IN ACCESS EXCLUSIVE MODE', s, s);
-    IF to_regclass(format('%I.server_identity', s)) IS NOT NULL THEN
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+                WHERE table_schema = s AND table_name = 'users' AND column_name = 'credential_protocol') THEN
         EXECUTE format(
             'SELECT EXISTS (SELECT 1 FROM %I.users WHERE credential_protocol <> %L)
                  OR EXISTS (SELECT 1 FROM %I.pending_registrations WHERE credential_descriptor IS NOT NULL)',
@@ -42,6 +43,8 @@ BEGIN
 
     EXECUTE format('DROP TABLE IF EXISTS %I.credential_upgrade_tickets', s);
     EXECUTE format('DROP TABLE IF EXISTS %I.server_identity', s);
+    EXECUTE format('DROP TRIGGER IF EXISTS account_credential_insert_guard ON %I.users', s);
+    EXECUTE format('DROP FUNCTION IF EXISTS %I.account_credential_insert_guard()', s);
     EXECUTE format('ALTER TABLE %I.pending_registrations DROP COLUMN IF EXISTS credential_descriptor', s);
     EXECUTE format('DROP TRIGGER IF EXISTS account_credential_guard ON %I.users', s);
     EXECUTE format('DROP FUNCTION IF EXISTS %I.account_credential_guard()', s);
