@@ -7974,7 +7974,7 @@ else:
         rm -f "$tmp"
         return 1
       fi
-      if (( owner_markers != 1 || scoped_replacements != 3 || provenance_markers != 1 || provenance_bad )); then
+      if (( owner_markers != 1 || scoped_replacements != 4 || provenance_markers != 1 || provenance_bad )); then
         rm -f "$tmp"
         return 1
       fi
