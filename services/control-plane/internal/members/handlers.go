@@ -1037,9 +1037,6 @@ func (h *Handler) checkMembership(ctx context.Context, serverID, userID string) 
 // unchanged and stays a fault: an outage must never read as a denial.
 var errServerGone = errors.New("members: server no longer exists")
 
-// serverMembersServerFKConstraint is server_members.server_id's foreign key.
-const serverMembersServerFKConstraint = "server_members_server_id_fkey"
-
 func (h *Handler) getServerOwnerID(ctx context.Context, serverID string) (string, error) {
 	var ownerID string
 	err := h.db.QueryRowContext(ctx, `SELECT owner_id FROM servers WHERE id = $1`, serverID).Scan(&ownerID)
