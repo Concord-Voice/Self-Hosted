@@ -8,12 +8,47 @@ import (
 	"errors"
 	"io"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
 )
+
+var (
+	// ErrNilAuditWriter is returned when LogTx is called on a nil AuditWriter.
+	ErrNilAuditWriter = errors.New("rbac: audit writer is nil")
+	// ErrNilAuditTx is returned when LogTx is called with a nil transaction.
+	ErrNilAuditTx = errors.New("rbac: audit transaction is nil")
+)
+
+const insertAuditLogQuery = `
+	INSERT INTO audit_log (id, server_id, actor_id, action, target_type, target_id, metadata, created_at)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+`
+
+// AuditReceipt represents a staged audit_log row inserted inside a caller's
+// transaction. Call Confirm only after the transaction has committed; the zero
+// value is inert.
+type AuditReceipt struct {
+	writer      *AuditWriter
+	serverID    string
+	actorID     *string
+	action      string
+	targetType  string
+	evidenceRef string
+}
+
+// Confirm emits the post-commit security event and info log for the audit row.
+// It must only be called after the enclosing transaction commits cleanly.
+func (r AuditReceipt) Confirm(ctx context.Context) {
+	if r.writer == nil {
+		return
+	}
+	r.writer.emitAuditCommitted(ctx, r.action, r.evidenceRef)
+	r.writer.log.Info("Audit log entry created", "action", r.action, "server_id", r.serverID, "actor_id", r.actorID, "target_type", r.targetType)
+}
 
 // AuditWriter logs permission-related administrative actions to the audit_log table
 type AuditWriter struct {
@@ -58,20 +93,13 @@ func (a *AuditWriter) securityEventEmitter() securityevent.Emitter {
 // - targetID: the ID of the affected resource (nil if not applicable)
 // - metadata: additional context as key-value pairs (marshaled to JSONB)
 func (a *AuditWriter) Log(ctx context.Context, serverID string, actorID *string, action, targetType string, targetID *string, metadata map[string]interface{}) error {
-	metadataJSON, err := json.Marshal(auditMetadataForStorage(metadata))
+	metadataJSON, err := a.marshalMetadata(ctx, metadata)
 	if err != nil {
-		a.log.Error("Failed to marshal audit metadata", "error", err)
-		a.emitAuditWriteFailure(ctx)
 		return err
 	}
 
-	query := `
-		INSERT INTO audit_log (id, server_id, actor_id, action, target_type, target_id, metadata, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-	`
-
 	id := uuid.New().String()
-	_, err = a.db.ExecContext(ctx, query, id, serverID, actorID, action, targetType, targetID, metadataJSON)
+	_, err = a.db.ExecContext(ctx, insertAuditLogQuery, id, serverID, actorID, action, targetType, targetID, metadataJSON)
 	if err != nil {
 		a.log.Error("Failed to write audit log", "error", err, "action", action, "server_id", serverID)
 		a.emitAuditWriteFailure(ctx)
@@ -83,6 +111,49 @@ func (a *AuditWriter) Log(ctx context.Context, serverID string, actorID *string,
 	return nil
 }
 
+// LogTx inserts an audit_log entry inside tx and returns an AuditReceipt to
+// confirm after tx.Commit succeeds. It never emits ReasonAuditCommitted itself;
+// on failure it emits ReasonAuditWriteFailed immediately and returns the error.
+func (a *AuditWriter) LogTx(ctx context.Context, tx *sql.Tx, serverID string, actorID *string, action, targetType string, targetID *string, metadata map[string]interface{}) (AuditReceipt, error) {
+	if a == nil {
+		return AuditReceipt{}, ErrNilAuditWriter
+	}
+	if tx == nil {
+		return AuditReceipt{}, ErrNilAuditTx
+	}
+
+	metadataJSON, err := a.marshalMetadata(ctx, metadata)
+	if err != nil {
+		return AuditReceipt{}, err
+	}
+
+	id := uuid.New().String()
+	if _, err := tx.ExecContext(ctx, insertAuditLogQuery, id, serverID, actorID, action, targetType, targetID, metadataJSON); err != nil {
+		a.log.Error("Failed to write audit log", "error", err, "action", action, "server_id", serverID)
+		a.emitAuditWriteFailure(ctx)
+		return AuditReceipt{}, err
+	}
+
+	return AuditReceipt{
+		writer:      a,
+		serverID:    serverID,
+		actorID:     actorID,
+		action:      action,
+		targetType:  targetType,
+		evidenceRef: id,
+	}, nil
+}
+
+func (a *AuditWriter) marshalMetadata(ctx context.Context, metadata map[string]interface{}) ([]byte, error) {
+	metadataJSON, err := marshalAuditMetadata(metadata)
+	if err != nil {
+		a.log.Error("Failed to marshal audit metadata", "error", err)
+		a.emitAuditWriteFailure(ctx)
+		return nil, err
+	}
+	return metadataJSON, nil
+}
+
 func (a *AuditWriter) emitAuditCommitted(ctx context.Context, action, evidenceRef string) {
 	switch action {
 	case "role_created", "role_updated", "role_deleted", "roles_reordered", "role_assigned", "role_unassigned",
@@ -90,6 +161,7 @@ func (a *AuditWriter) emitAuditCommitted(ctx context.Context, action, evidenceRe
 		"category_override_created", "category_override_updated", "category_override_deleted", "channel_sync_updated",
 		"channel_updated", "channel_deleted", "channel_expiration_updated",
 		"member_timed_out", "member_timeout_removed", "member_banned", "member_updated", "member_removed", "member_left", "member_unbanned",
+		"member_server_muted", "member_server_unmuted", "member_server_deafened", "member_server_undeafened",
 		"ownership_transfer_initiated", "ownership_transfer_cancelled", "ownership_transfer_reversed", "ownership_transferred", "voice_member_moved",
 		"voice_moderation_any_rank":
 		a.securityEventEmitter().Emit(ctx, securityevent.Event{
@@ -176,13 +248,59 @@ func auditMetadataForStorage(metadata map[string]interface{}) map[string]interfa
 	}
 	out := make(map[string]interface{}, len(metadata))
 	for k, v := range metadata {
+		cleanKey := stripNUL(k)
 		if p, ok := v.(Permission); ok {
-			out[k] = strconv.FormatInt(int64(p), 10)
+			out[cleanKey] = strconv.FormatInt(int64(p), 10)
 			continue
 		}
-		out[k] = v
+		out[cleanKey] = v
 	}
 	return out
+}
+
+func marshalAuditMetadata(metadata map[string]interface{}) ([]byte, error) {
+	raw, err := json.Marshal(auditMetadataForStorage(metadata))
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Contains(raw, []byte(`\u0000`)) {
+		return raw, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var decoded interface{}
+	if err := dec.Decode(&decoded); err != nil {
+		return nil, err
+	}
+	return json.Marshal(stripNULValue(decoded))
+}
+
+func stripNUL(s string) string {
+	if !strings.ContainsRune(s, 0) {
+		return s
+	}
+	return strings.ReplaceAll(s, "\x00", "")
+}
+
+func stripNULValue(v interface{}) interface{} {
+	switch tv := v.(type) {
+	case string:
+		return stripNUL(tv)
+	case []interface{}:
+		out := make([]interface{}, len(tv))
+		for i, elem := range tv {
+			out[i] = stripNULValue(elem)
+		}
+		return out
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(tv))
+		for k, val := range tv {
+			out[stripNUL(k)] = stripNULValue(val)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 // auditBitfieldKeys names, per audit action, the metadata keys that carry a
