@@ -67,9 +67,15 @@ func (h *Handler) CreateEmoji(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	emoji, outcome, err := h.createEmojiTx(
-		ctx, store, serverID, userID, middleware.TokenCredentialEpoch(c), name, processed, confirm,
-	)
+	emoji, outcome, err := h.createEmojiTx(ctx, createEmojiParams{
+		store:      store,
+		serverID:   serverID,
+		userID:     userID,
+		tokenEpoch: middleware.TokenCredentialEpoch(c),
+		name:       name,
+		processed:  processed,
+		confirm:    confirm,
+	})
 	if err != nil {
 		if rErr := stepup.RefundIfBusy(ctx, err, confirm.charged); rErr != nil {
 			h.log.Warn("Could not refund busy emoji create gate attempt", jsonKeyError, rErr)
@@ -203,48 +209,77 @@ func (h *Handler) processEmojiUpload(c *gin.Context, raw []byte) (*media.Process
 	return nil, false
 }
 
-func (h *Handler) createEmojiTx(
-	ctx context.Context,
-	store media.ObjectStore,
-	serverID, userID, tokenEpoch, name string,
-	processed *media.ProcessedEmoji,
-	confirm emojiGateConfirm,
-) (models.ServerEmoji, mfaenforce.Outcome, error) {
-	tx, g, err := h.beginEmojiMutationTx(ctx, serverID, userID, tokenEpoch)
+type createEmojiParams struct {
+	store      media.ObjectStore
+	serverID   string
+	userID     string
+	tokenEpoch string
+	name       string
+	processed  *media.ProcessedEmoji
+	confirm    emojiGateConfirm
+}
+
+type insertEmojiAuditParams struct {
+	emojiID    string
+	serverID   string
+	userID     string
+	name       string
+	storageKey string
+	processed  *media.ProcessedEmoji
+}
+
+func (h *Handler) createEmojiTx(ctx context.Context, p createEmojiParams) (models.ServerEmoji, mfaenforce.Outcome, error) {
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return models.ServerEmoji{}, mfaenforce.Unconfirmed, err
 	}
-	defer h.rollbackTx(tx)
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && h.log != nil {
+			h.log.Warn("Failed to roll back emoji transaction", jsonKeyError, rbErr)
+		}
+	}()
 
-	if err := h.checkEmojiCapAndNameTx(ctx, tx, serverID, name); err != nil {
+	g, err := h.lockEmojiMutationTx(ctx, tx, p.serverID, p.userID, p.tokenEpoch)
+	if err != nil {
+		return models.ServerEmoji{}, mfaenforce.Unconfirmed, err
+	}
+
+	if err := h.checkEmojiCapAndNameTx(ctx, tx, p.serverID, p.name); err != nil {
 		return models.ServerEmoji{}, mfaenforce.Unconfirmed, err
 	}
 
 	outcome, stepErr := mfaenforce.Require(ctx, tx, g, mfaenforce.Confirm{
 		Verifier: h.mfaVerifier,
-		ActorID:  userID,
+		ActorID:  p.userID,
 		Purpose:  stepup.PurposeServerEmojiCreate,
-		Code:     confirm.code,
-		Grace:    confirm.grace,
+		Code:     p.confirm.code,
+		Grace:    p.confirm.grace,
 	}, true)
 	if stepErr != nil {
 		return models.ServerEmoji{}, mfaenforce.Unconfirmed, stepErr
 	}
 
 	emojiID := uuid.New().String()
-	storageKey := models.EmojiStorageKey(serverID, emojiID)
+	storageKey := models.EmojiStorageKey(p.serverID, emojiID)
 
 	putCtx, cancel := context.WithTimeout(ctx, emojiPutObjectTimeout)
-	putErr := store.PutObject(putCtx, storageKey, bytes.NewReader(processed.Data), int64(len(processed.Data)), processed.ContentType)
+	putErr := p.store.PutObject(putCtx, storageKey, bytes.NewReader(p.processed.Data), int64(len(p.processed.Data)), p.processed.ContentType)
 	cancel()
 	if putErr != nil {
 		return models.ServerEmoji{}, mfaenforce.Unconfirmed, putErr
 	}
 
-	emoji, err := insertEmojiAndAuditTx(ctx, tx, emojiID, serverID, userID, name, storageKey, processed)
+	emoji, err := insertEmojiAndAuditTx(ctx, tx, insertEmojiAuditParams{
+		emojiID:    emojiID,
+		serverID:   p.serverID,
+		userID:     p.userID,
+		name:       p.name,
+		storageKey: storageKey,
+		processed:  p.processed,
+	})
 	if err != nil {
 		h.rollbackTx(tx)
-		h.cleanupOrphanEmojiPut(ctx, store, storageKey)
+		h.cleanupOrphanEmojiPut(ctx, p.store, storageKey)
 		return models.ServerEmoji{}, mfaenforce.Unconfirmed, err
 	}
 
@@ -254,7 +289,7 @@ func (h *Handler) createEmojiTx(
 		return models.ServerEmoji{}, mfaenforce.Unconfirmed, err
 	}
 
-	emoji.URL = models.EmojiMediaURL(serverID, emojiID)
+	emoji.URL = models.EmojiMediaURL(p.serverID, emojiID)
 	emoji.Available = true
 	return emoji, outcome, nil
 }
@@ -289,22 +324,17 @@ func (h *Handler) checkEmojiCapAndNameTx(ctx context.Context, tx *sql.Tx, server
 	return nil
 }
 
-func insertEmojiAndAuditTx(
-	ctx context.Context,
-	tx *sql.Tx,
-	emojiID, serverID, userID, name, storageKey string,
-	processed *media.ProcessedEmoji,
-) (models.ServerEmoji, error) {
-	uploaderID := userID
+func insertEmojiAndAuditTx(ctx context.Context, tx *sql.Tx, p insertEmojiAuditParams) (models.ServerEmoji, error) {
+	uploaderID := p.userID
 	emoji := models.ServerEmoji{
-		ID:         emojiID,
-		ServerID:   serverID,
-		Name:       name,
-		MimeType:   processed.ContentType,
-		FileSize:   len(processed.Data),
-		Width:      processed.Width,
-		Height:     processed.Height,
-		IsAnimated: processed.IsAnimated,
+		ID:         p.emojiID,
+		ServerID:   p.serverID,
+		Name:       p.name,
+		MimeType:   p.processed.ContentType,
+		FileSize:   len(p.processed.Data),
+		Width:      p.processed.Width,
+		Height:     p.processed.Height,
+		IsAnimated: p.processed.IsAnimated,
 		UploaderID: &uploaderID,
 	}
 
@@ -315,15 +345,15 @@ func insertEmojiAndAuditTx(
 		)
 		VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, $8, $9, $10)
 		RETURNING created_at, updated_at
-	`, emoji.ID, emoji.ServerID, emoji.Name, storageKey,
-		emoji.MimeType, emoji.FileSize, emoji.Width, emoji.Height, emoji.IsAnimated, userID,
+	`, emoji.ID, emoji.ServerID, emoji.Name, p.storageKey,
+		emoji.MimeType, emoji.FileSize, emoji.Width, emoji.Height, emoji.IsAnimated, p.userID,
 	).Scan(&emoji.CreatedAt, &emoji.UpdatedAt); err != nil {
 		return models.ServerEmoji{}, err
 	}
 
 	meta, err := json.Marshal(map[string]any{
-		"name":        name,
-		"is_animated": processed.IsAnimated,
+		"name":        p.name,
+		"is_animated": p.processed.IsAnimated,
 	})
 	if err != nil {
 		return models.ServerEmoji{}, err
@@ -331,7 +361,7 @@ func insertEmojiAndAuditTx(
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO audit_log (server_id, actor_id, action, target_type, target_id, metadata)
 		VALUES ($1, $2, 'emoji_created', 'emoji', $3, $4)
-	`, serverID, userID, emojiID, string(meta)); err != nil {
+	`, p.serverID, p.userID, p.emojiID, string(meta)); err != nil {
 		return models.ServerEmoji{}, err
 	}
 	return emoji, nil
@@ -441,11 +471,20 @@ func (h *Handler) updateEmojiTx(
 	serverID, emojiID, userID, tokenEpoch, newName string,
 	confirm emojiGateConfirm,
 ) (models.ServerEmoji, mfaenforce.Outcome, error) {
-	tx, g, err := h.beginEmojiMutationTx(ctx, serverID, userID, tokenEpoch)
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return models.ServerEmoji{}, mfaenforce.Unconfirmed, err
 	}
-	defer h.rollbackTx(tx)
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && h.log != nil {
+			h.log.Warn("Failed to roll back emoji transaction", jsonKeyError, rbErr)
+		}
+	}()
+
+	g, err := h.lockEmojiMutationTx(ctx, tx, serverID, userID, tokenEpoch)
+	if err != nil {
+		return models.ServerEmoji{}, mfaenforce.Unconfirmed, err
+	}
 
 	var emoji models.ServerEmoji
 	err = tx.QueryRowContext(ctx, `
@@ -614,11 +653,20 @@ func (h *Handler) deleteEmojiTx(
 	serverID, emojiID, userID, tokenEpoch string,
 	confirm emojiGateConfirm,
 ) (deletedEmojiRow, mfaenforce.Outcome, error) {
-	tx, g, err := h.beginEmojiMutationTx(ctx, serverID, userID, tokenEpoch)
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return deletedEmojiRow{}, mfaenforce.Unconfirmed, err
 	}
-	defer h.rollbackTx(tx)
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && h.log != nil {
+			h.log.Warn("Failed to roll back emoji transaction", jsonKeyError, rbErr)
+		}
+	}()
+
+	g, err := h.lockEmojiMutationTx(ctx, tx, serverID, userID, tokenEpoch)
+	if err != nil {
+		return deletedEmojiRow{}, mfaenforce.Unconfirmed, err
+	}
 
 	var row deletedEmojiRow
 	err = tx.QueryRowContext(ctx, `

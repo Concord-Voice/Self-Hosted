@@ -341,7 +341,15 @@ func (h *Handler) ToggleReaction(c *gin.Context) {
 		return
 	}
 	channelID = lockedChannelID
-	action, err := h.toggleReactionRemoveFirstTx(c.Request.Context(), tx, messageReactionInsertSQL, messageReactionDeleteSQL, messageID, userID, lockedServerID, req.Emoji, false)
+	action, err := h.toggleReactionRemoveFirstTx(c.Request.Context(), tx, toggleReactionTxParams{
+		insertSQL:      messageReactionInsertSQL,
+		deleteSQL:      messageReactionDeleteSQL,
+		messageID:      messageID,
+		userID:         userID,
+		targetServerID: lockedServerID,
+		emoji:          req.Emoji,
+		isDM:           false,
+	})
 	if err != nil {
 		var httpErr *reactionHTTPError
 		if errors.As(err, &httpErr) {
@@ -364,8 +372,18 @@ func (h *Handler) ToggleReaction(c *gin.Context) {
 
 }
 
-func (h *Handler) toggleReactionRemoveFirstTx(ctx context.Context, tx *sql.Tx, insertSQL, deleteSQL, messageID, userID, targetServerID, emoji string, isDM bool) (string, error) {
-	result, err := tx.ExecContext(ctx, deleteSQL, messageID, userID, emoji)
+type toggleReactionTxParams struct {
+	insertSQL      string
+	deleteSQL      string
+	messageID      string
+	userID         string
+	targetServerID string
+	emoji          string
+	isDM           bool
+}
+
+func (h *Handler) toggleReactionRemoveFirstTx(ctx context.Context, tx *sql.Tx, p toggleReactionTxParams) (string, error) {
+	result, err := tx.ExecContext(ctx, p.deleteSQL, p.messageID, p.userID, p.emoji)
 	if err != nil {
 		return "", err
 	}
@@ -377,14 +395,14 @@ func (h *Handler) toggleReactionRemoveFirstTx(ctx context.Context, tx *sql.Tx, i
 		return "removed", nil
 	}
 
-	if customID, ok := models.ParseCustomEmojiToken(emoji); ok {
-		if err := h.authorizeCustomEmojiReactionAddTx(ctx, tx, customID, userID, targetServerID, isDM); err != nil {
+	if customID, ok := models.ParseCustomEmojiToken(p.emoji); ok {
+		if err := h.authorizeCustomEmojiReactionAddTx(ctx, tx, customID, p.userID, p.targetServerID, p.isDM); err != nil {
 			return "", err
 		}
 	}
 
 	reactionID := uuid.New().String()
-	if _, err := tx.ExecContext(ctx, insertSQL, reactionID, messageID, userID, emoji); err != nil {
+	if _, err := tx.ExecContext(ctx, p.insertSQL, reactionID, p.messageID, p.userID, p.emoji); err != nil {
 		return "", err
 	}
 	return "added", nil
@@ -477,7 +495,14 @@ func (h *Handler) toggleDMReactionInConversation(ctx context.Context, messageID,
 			return err
 		}
 		var mutationErr error
-		action, mutationErr = h.toggleReactionRemoveFirstTx(ctx, tx, dmMessageReactionInsertSQL, dmMessageReactionDeleteSQL, messageID, userID, "", emoji, true)
+		action, mutationErr = h.toggleReactionRemoveFirstTx(ctx, tx, toggleReactionTxParams{
+			insertSQL: dmMessageReactionInsertSQL,
+			deleteSQL: dmMessageReactionDeleteSQL,
+			messageID: messageID,
+			userID:    userID,
+			emoji:     emoji,
+			isDM:      true,
+		})
 		return mutationErr
 	})
 	if errors.Is(err, errDMMessageMutationNotParticipant) || errors.Is(err, errDMReactionNotParticipant) {

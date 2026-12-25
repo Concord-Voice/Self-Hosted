@@ -28,6 +28,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -772,7 +773,86 @@ func TestUpdateAndDeleteEmoji_LockedPromotionAuditAndWS(t *testing.T) {
 	assert.Equal(t, r2EmojiID, listResp.Emojis[100].ID)
 	assert.False(t, listResp.Emojis[100].Available, "101st emoji must be locked before delete")
 
-	wDelLocked := env.doJSON(http.MethodDelete, "/api/v1/servers/"+serverID+"/emojis/"+r2EmojiID, owner.AccessToken, nil)
+	wDelLocked := env.doJSON(http.MethodDelete, testServersRoutePrefix+serverID+testEmojisRouteSuffix+"/"+r2EmojiID, owner.AccessToken, nil)
 	require.Equal(t, http.StatusOK, wDelLocked.Code)
 	assert.False(t, r2Store.hasObject(r2Key))
+}
+
+func TestEmojiCRUD_CoveragePathsPermissionsSelfHostedAndMFA(t *testing.T) {
+	env := newEmojiTestEnv(t)
+	owner := env.ts.CreateTestUser(t, "cov_own")
+	member := env.ts.CreateTestUser(t, "cov_mem")
+	loner := env.ts.CreateTestUser(t, "cov_loner")
+	serverID := env.ts.CreateTestServer(t, owner.ID, "Coverage Emoji Server")
+	env.ts.AddMemberToServer(t, serverID, member.ID, "member")
+
+	// ListMyEmojis with 0 servers returns empty servers slice.
+	wEmpty := env.doJSON(http.MethodGet, testMyEmojisRoute, loner.AccessToken, nil)
+	require.Equal(t, http.StatusOK, wEmpty.Code)
+	assert.Contains(t, wEmpty.Body.String(), `"servers":[]`)
+
+	// ListEmojis on self-hosted tier returns limit -1 and available: true.
+	emojiID := seedEmojiDirect(t, env.ts.DB, serverID, owner.ID, "cov_one", time.Now().UTC(), nil)
+	env.tiers.setTier(serverID, entitlements.TierSelfHost)
+	wSHList := env.doJSON(http.MethodGet, testServersRoutePrefix+serverID+testEmojisRouteSuffix, member.AccessToken, nil)
+	require.Equal(t, http.StatusOK, wSHList.Code)
+	var shList struct {
+		Limit  int                  `json:"limit"`
+		Emojis []models.ServerEmoji `json:"emojis"`
+	}
+	testhelpers.ParseJSON(t, wSHList, &shList)
+	assert.Equal(t, -1, shList.Limit)
+	require.Len(t, shList.Emojis, 1)
+	assert.True(t, shList.Emojis[0].Available)
+
+	// Non-manager cannot CreateEmoji, UpdateEmoji, or DeleteEmoji.
+	wMemCreate := env.doUpload(t, serverID, member.AccessToken, "mem_try", "", testEmojiSampleFileName, makeEmojiPNGBytes(t, 16, 16))
+	assert.Equal(t, http.StatusForbidden, wMemCreate.Code)
+	wMemUpd := env.doJSON(http.MethodPatch, testServersRoutePrefix+serverID+testEmojisRouteSuffix+"/"+emojiID, member.AccessToken, map[string]any{"name": "mem_upd"})
+	assert.Equal(t, http.StatusForbidden, wMemUpd.Code)
+	wMemDel := env.doJSON(http.MethodDelete, testServersRoutePrefix+serverID+testEmojisRouteSuffix+"/"+emojiID, member.AccessToken, nil)
+	assert.Equal(t, http.StatusForbidden, wMemDel.Code)
+
+	// UpdateEmoji no-op same-name rename + self-hosted availability branch.
+	env.handler.SetInstanceType(config.InstanceTypeSelfHosted)
+	wSameName := env.doJSON(http.MethodPatch, testServersRoutePrefix+serverID+testEmojisRouteSuffix+"/"+emojiID, owner.AccessToken, map[string]any{"name": "cov_one"})
+	require.Equal(t, http.StatusOK, wSameName.Code, wSameName.Body.String())
+	env.handler.SetInstanceType(config.InstanceTypeSaaS)
+
+	// DeleteEmoji nonexistent returns 404.
+	wDelNF := env.doJSON(http.MethodDelete, testServersRoutePrefix+serverID+testEmojisRouteSuffix+"/"+uuid.NewString(), owner.AccessToken, nil)
+	assert.Equal(t, http.StatusNotFound, wDelNF.Code)
+
+	// MFA-enforced UpdateEmoji and DeleteEmoji with grace reuse.
+	_, err := testdb.AdminDB(t).Exec(`UPDATE servers SET enforce_mfa_dangerous_actions = TRUE WHERE id = $1`, serverID)
+	require.NoError(t, err)
+	_, err = testdb.AdminDB(t).Exec(`UPDATE users SET mfa_enabled = TRUE, mfa_methods = ARRAY['totp'] WHERE id = $1`, owner.ID)
+	require.NoError(t, err)
+	_, err = testdb.AdminDB(t).Exec(`
+		INSERT INTO user_mfa_totp (user_id, totp_secret_enc, totp_secret_nonce, key_version, enabled, confirmed, backup_codes_hash, backup_codes_used)
+		VALUES ($1, '\x00', '\x00', 1, TRUE, TRUE, ARRAY['stub']::text[], ARRAY[false]::boolean[])
+	`, owner.ID)
+	require.NoError(t, err)
+
+	wUpdNoMFA := env.doJSON(http.MethodPatch, testServersRoutePrefix+serverID+testEmojisRouteSuffix+"/"+emojiID, owner.AccessToken, map[string]any{"name": "cov_two"})
+	assert.Equal(t, http.StatusForbidden, wUpdNoMFA.Code)
+	assert.Contains(t, wUpdNoMFA.Body.String(), "mfa_required")
+
+	wUpdMFA := env.doJSON(http.MethodPatch, testServersRoutePrefix+serverID+testEmojisRouteSuffix+"/"+emojiID, owner.AccessToken, map[string]any{
+		"name":     "cov_two",
+		"mfa_code": "222222",
+	})
+	require.Equal(t, http.StatusOK, wUpdMFA.Code, wUpdMFA.Body.String())
+
+	// DeleteEmoji succeeds within grace window without mfa_code.
+	wDelGrace := env.doJSON(http.MethodDelete, testServersRoutePrefix+serverID+testEmojisRouteSuffix+"/"+emojiID, owner.AccessToken, nil)
+	require.Equal(t, http.StatusOK, wDelGrace.Code, wDelGrace.Body.String())
+
+	// Seed another emoji and test DeleteEmoji after clearing Redis grace.
+	require.NoError(t, redistest.Reset(t.Context(), env.ts.Redis))
+	emojiID2 := seedEmojiDirect(t, env.ts.DB, serverID, owner.ID, "cov_three", time.Now().UTC(), nil)
+	wDelNoMFA := env.doJSON(http.MethodDelete, testServersRoutePrefix+serverID+testEmojisRouteSuffix+"/"+emojiID2, owner.AccessToken, nil)
+	assert.Equal(t, http.StatusForbidden, wDelNoMFA.Code)
+	wDelMFA := env.doJSON(http.MethodDelete, testServersRoutePrefix+serverID+testEmojisRouteSuffix+"/"+emojiID2, owner.AccessToken, map[string]any{"mfa_code": "333333"})
+	require.Equal(t, http.StatusOK, wDelMFA.Code, wDelMFA.Body.String())
 }

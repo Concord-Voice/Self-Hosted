@@ -883,27 +883,29 @@ func selectDMIconReadHandler(
 	return dmIconReadHandler
 }
 
-func newEmojisHandler(
-	db *sql.DB,
-	store media.ObjectStore,
-	log *logger.Logger,
-	hub *websocket.Hub,
-	resolver *rbac.Resolver,
-	serverTiers entitlements.ServerTierResolver,
-	mfaVerifier stepup.MFATxCodeVerifier,
-	redis *redis.Client,
-	cfg *config.Config,
-	dependencies RouterDependencies,
-) *emojis.Handler {
-	handler := emojis.NewHandler(db, store, log, hub, resolver, serverTiers)
-	handler.SetMFAVerifier(mfaVerifier)
-	handler.SetRedis(redis)
-	handler.SetInstanceType(cfg.InstanceType)
-	if dependencies.MediaStoreResolver != nil {
-		handler.SetStoreResolver(dependencies.MediaStoreResolver)
+type emojisHandlerDeps struct {
+	db           *sql.DB
+	store        media.ObjectStore
+	log          *logger.Logger
+	hub          *websocket.Hub
+	resolver     *rbac.Resolver
+	serverTiers  entitlements.ServerTierResolver
+	mfaVerifier  stepup.MFATxCodeVerifier
+	redis        *redis.Client
+	cfg          *config.Config
+	dependencies RouterDependencies
+}
+
+func newEmojisHandler(d emojisHandlerDeps) *emojis.Handler {
+	handler := emojis.NewHandler(d.db, d.store, d.log, d.hub, d.resolver, d.serverTiers)
+	handler.SetMFAVerifier(d.mfaVerifier)
+	handler.SetRedis(d.redis)
+	handler.SetInstanceType(d.cfg.InstanceType)
+	if d.dependencies.MediaStoreResolver != nil {
+		handler.SetStoreResolver(d.dependencies.MediaStoreResolver)
 	}
-	if dependencies.MediaWriteRouter != nil {
-		handler.SetWriteRouter(dependencies.MediaWriteRouter)
+	if d.dependencies.MediaWriteRouter != nil {
+		handler.SetWriteRouter(d.dependencies.MediaWriteRouter)
 	}
 	return handler
 }
@@ -1466,7 +1468,18 @@ func NewRouter(
 	invitesHandler.SetMFAVerifier(mfaHandler)
 	invitesHandler.SetRedis(redis)
 	invitesHandler.SetInstanceType(cfg.InstanceType)
-	emojisHandler := newEmojisHandler(db, store, log, hub, rbacResolver, serverEntCache, mfaHandler, redis, cfg, dependencies)
+	emojisHandler := newEmojisHandler(emojisHandlerDeps{
+		db:           db,
+		store:        store,
+		log:          log,
+		hub:          hub,
+		resolver:     rbacResolver,
+		serverTiers:  serverEntCache,
+		mfaVerifier:  mfaHandler,
+		redis:        redis,
+		cfg:          cfg,
+		dependencies: dependencies,
+	})
 	requireDangerousActionGatesWired(log, channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler)
 	wsHandler := websocket.NewHandler(hub, db, redis, cfg.JWTSecret, cfg.AllowedOrigins,
 		credFence, middleware.SecurityHeaderSet(cfg.Environment, cfg.HSTSHeaderValue))

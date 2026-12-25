@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"image"
+	"image/color/palette"
+	"image/gif"
 	"image/png"
 	"io"
 	"mime/multipart"
@@ -466,5 +468,115 @@ func TestWriteEmojiMutationError(t *testing.T) {
 		c, _ := gin.CreateTestContext(w)
 		h.writeEmojiMutationError(c, mfaenforce.ErrServerNotFound)
 		assert.Equal(t, http.StatusNotFound, w.Code)
+	})
+}
+
+type failingDeleteStore struct {
+	unitObjectStore
+	delErr error
+}
+
+func (s failingDeleteStore) DeleteObject(context.Context, string) error {
+	return s.delErr
+}
+
+func makeOversizedGIFBytes(t *testing.T) []byte {
+	t.Helper()
+	const (
+		w      = 128
+		h      = 128
+		frames = 60
+	)
+	pal := palette.Plan9
+	imgs := make([]*image.Paletted, frames)
+	delays := make([]int, frames)
+	disposal := make([]byte, frames)
+	for f := 0; f < frames; f++ {
+		fr := image.NewPaletted(image.Rect(0, 0, w, h), pal)
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				fr.Pix[y*fr.Stride+x] = uint8(((x*73 + y*151 + f*37) ^ ((x+1)*(y+1) + f*13)) & 0xff)
+			}
+		}
+		imgs[f] = fr
+		delays[f] = 5
+		disposal[f] = gif.DisposalNone
+	}
+	var buf bytes.Buffer
+	require.NoError(t, gif.EncodeAll(&buf, &gif.GIF{
+		Image:     imgs,
+		Delay:     delays,
+		Disposal:  disposal,
+		LoopCount: 0,
+		Config:    image.Config{Width: w, Height: h},
+	}))
+	require.LessOrEqual(t, int64(buf.Len()), media.EmojiMaxUploadBytes)
+	return buf.Bytes()
+}
+
+func TestEmojiHandler_EdgeCasesAndBestEffortCleanup(t *testing.T) {
+	log := logger.New("test")
+	sid := uuid.NewString()
+	eid := uuid.NewString()
+
+	t.Run("requireManageServerPrecheck fails closed when resolver is nil", func(t *testing.T) {
+		h := NewHandler(nil, unitObjectStore{}, log, nil, nil, nil)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		assert.False(t, h.requireManageServerPrecheck(c, sid, uuid.NewString()))
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+	})
+
+	t.Run("parseEmojiUploadForm rejects non-multipart body and MaxBytesError body", func(t *testing.T) {
+		h := NewHandler(nil, unitObjectStore{}, log, nil, nil, nil)
+		w1 := httptest.NewRecorder()
+		c1, _ := gin.CreateTestContext(w1)
+		c1.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader("not-multipart"))
+		c1.Request.Header.Set("Content-Type", "text/plain")
+		_, _, _, ok := h.parseEmojiUploadForm(c1)
+		assert.False(t, ok)
+		assert.Equal(t, http.StatusBadRequest, w1.Code)
+
+		w2 := httptest.NewRecorder()
+		c2, _ := gin.CreateTestContext(w2)
+		bigBody, bigCT := makeUnitEmojiMultipart(t, map[string]string{"name": unitTestEmojiName}, "big.png", make([]byte, int(media.EmojiMaxUploadBytes)+emojiMultipartOverhead+64))
+		c2.Request = httptest.NewRequest(http.MethodPost, "/", bigBody)
+		c2.Request.Header.Set("Content-Type", bigCT)
+		_, _, _, ok = h.parseEmojiUploadForm(c2)
+		assert.False(t, ok)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, w2.Code)
+		assert.Contains(t, w2.Body.String(), "emoji_file_too_large")
+	})
+
+	t.Run("processEmojiUpload returns 413 for oversized processed GIF", func(t *testing.T) {
+		h := NewHandler(nil, unitObjectStore{}, log, nil, nil, nil)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		_, ok := h.processEmojiUpload(c, makeOversizedGIFBytes(t))
+		assert.False(t, ok)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+		assert.Contains(t, w.Body.String(), "emoji_processed_too_large")
+	})
+
+	t.Run("DeleteEmoji rejects malformed optional step-up JSON", func(t *testing.T) {
+		h := NewHandler(nil, unitObjectStore{}, log, nil, nil, nil)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodDelete, "/", strings.NewReader(`{bad-json`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Params = gin.Params{{Key: paramServerID, Value: sid}, {Key: paramEmojiID, Value: eid}}
+		h.DeleteEmoji(c)
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	})
+
+	t.Run("best-effort cleanup, broadcast, rollback, and closeRows tolerate errors and nil", func(_ *testing.T) {
+		h := NewHandler(nil, failingDeleteStore{delErr: errors.New("delete failed")}, log, nil, nil, nil)
+		h.cleanupOrphanEmojiPut(context.Background(), failingDeleteStore{delErr: errors.New("cleanup failed")}, "emojis/a/b")
+		h.deleteEmojiBlobBestEffort(context.Background(), "emojis/a/b", nil)
+		badBackend := "r2-missing"
+		h.deleteEmojiBlobBestEffort(context.Background(), "emojis/a/b", &badBackend)
+		h.broadcastEmojiEvent(uuid.New(), "server_emoji_created", gin.H{jsonKeyServerID: sid})
+		h.rollbackTx(nil)
+		h.closeRows(nil)
 	})
 }

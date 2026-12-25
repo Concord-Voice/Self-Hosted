@@ -447,3 +447,64 @@ func TestCustomEmojiReaction_BatchHydrationPinsDMsAndBroadcasts(t *testing.T) {
 
 	assertHydrated(false)
 }
+
+func TestCustomEmojiReaction_SameServerWithoutExternalPermAndSelfHostedUncapped(t *testing.T) {
+	t.Setenv("INSTANCE_TYPE", "saas")
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "csame_own")
+	member := ts.CreateTestUser(t, "csame_mem")
+
+	serverID := ts.CreateTestServer(t, owner.ID, "Same Server")
+	channelID := ts.CreateTestChannel(t, serverID, "general")
+	ts.AddMemberToServer(t, serverID, member.ID, "member")
+	msgID := ts.CreateTestMessage(t, channelID, owner, testContent)
+
+	// Deny PermUseExternalEmoji on @all; same-server custom emoji reaction must still succeed.
+	_, err := ts.DB.Exec(`
+		UPDATE roles
+		SET permissions = permissions & ~$1::bigint
+		WHERE server_id = $2 AND is_default = TRUE
+	`, int64(rbac.PermUseExternalEmoji), serverID)
+	require.NoError(t, err)
+	require.NoError(t, redistest.Reset(t.Context(), ts.Redis))
+
+	base := time.Now().UTC().Add(-200 * time.Minute)
+	for i := 0; i < 100; i++ {
+		seedCustomEmoji(t, ts, serverID, owner.ID, fmt.Sprintf("same_%03d", i), false, base.Add(time.Duration(i)*time.Minute))
+	}
+	sameFirstQuery, err := ts.DB.Query(`SELECT id FROM server_emojis WHERE server_id = $1 ORDER BY created_at ASC LIMIT 1`, serverID)
+	require.NoError(t, err)
+	var firstEmojiID string
+	require.True(t, sameFirstQuery.Next())
+	require.NoError(t, sameFirstQuery.Scan(&firstEmojiID))
+	require.NoError(t, sameFirstQuery.Close())
+
+	wSame := ts.DoRequest(http.MethodPut, reactURL(msgID), emojiBody(models.FormatCustomEmojiToken(firstEmojiID)), testhelpers.AuthHeaders(member.AccessToken))
+	require.Equal(t, http.StatusOK, wSame.Code, wSame.Body.String())
+
+	// Also add a standard unicode reaction to verify mixed hydration omits CustomEmoji on unicode.
+	wUni := ts.DoRequest(http.MethodPut, reactURL(msgID), emojiBody("👍"), testhelpers.AuthHeaders(member.AccessToken))
+	require.Equal(t, http.StatusOK, wUni.Code, wUni.Body.String())
+
+	wGet := ts.DoRequest(http.MethodGet, reactURL(msgID), nil, testhelpers.AuthHeaders(member.AccessToken))
+	require.Equal(t, http.StatusOK, wGet.Code)
+	var getResp struct {
+		Reactions []models.ReactionSummary `json:"reactions"`
+	}
+	testhelpers.ParseJSON(t, wGet, &getResp)
+	require.Len(t, getResp.Reactions, 2)
+	for _, r := range getResp.Reactions {
+		if r.Emoji == "👍" {
+			assert.Nil(t, r.CustomEmoji)
+		} else {
+			require.NotNil(t, r.CustomEmoji)
+		}
+	}
+
+	// Self-hosted instance allows reacting with 101st emoji without cap lock.
+	extraEmojiID := seedCustomEmoji(t, ts, serverID, owner.ID, "selfhost_extra", false, base.Add(150*time.Minute))
+	t.Setenv("INSTANCE_TYPE", "self-hosted")
+	tsSH := setupTS(t)
+	wSH := tsSH.DoRequest(http.MethodPut, reactURL(msgID), emojiBody(models.FormatCustomEmojiToken(extraEmojiID)), testhelpers.AuthHeaders(member.AccessToken))
+	require.Equal(t, http.StatusOK, wSH.Code, wSH.Body.String())
+}

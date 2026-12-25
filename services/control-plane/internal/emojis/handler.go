@@ -244,35 +244,28 @@ func (h *Handler) settleEmojiGate(ctx context.Context, outcome mfaenforce.Outcom
 	)
 }
 
-func (h *Handler) beginEmojiMutationTx(
+func (h *Handler) lockEmojiMutationTx(
 	ctx context.Context,
+	tx *sql.Tx,
 	serverID, userID, tokenEpoch string,
-) (*sql.Tx, mfaenforce.Gate, error) {
-	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return nil, mfaenforce.Gate{}, err
-	}
+) (mfaenforce.Gate, error) {
 	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '3s'`); err != nil {
-		h.rollbackTx(tx)
-		return nil, mfaenforce.Gate{}, err
+		return mfaenforce.Gate{}, err
 	}
 	if _, err := tx.ExecContext(ctx,
 		`SELECT pg_advisory_xact_lock(hashtextextended('concord.server_emoji.server:' || $1, 0))`,
 		serverID,
 	); err != nil {
-		h.rollbackTx(tx)
-		return nil, mfaenforce.Gate{}, err
+		return mfaenforce.Gate{}, err
 	}
 	g, err := mfaenforce.LockGateTx(ctx, tx, serverID, userID, stepup.LockForShare, mfaenforce.ServerForShare, tokenEpoch)
 	if err != nil {
-		h.rollbackTx(tx)
-		return nil, mfaenforce.Gate{}, err
+		return mfaenforce.Gate{}, err
 	}
 	if err := h.requireManageServerTx(ctx, tx, serverID, userID); err != nil {
-		h.rollbackTx(tx)
-		return nil, mfaenforce.Gate{}, err
+		return mfaenforce.Gate{}, err
 	}
-	return tx, g, nil
+	return g, nil
 }
 
 func (h *Handler) requireManageServerTx(ctx context.Context, tx *sql.Tx, serverID, userID string) error {
