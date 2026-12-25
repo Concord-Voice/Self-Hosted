@@ -32,7 +32,6 @@ import (
 const (
 	transferPendingDuration = 24 * time.Hour
 	reversalWindowDuration  = 24 * time.Hour
-	ownershipAuditTimeout   = 5 * time.Second
 
 	errMsgInvalidServerID        = "Invalid server ID"
 	errMsgInvalidRequestBody     = "Invalid request body"
@@ -251,9 +250,11 @@ func (h *Handler) InitiateTransfer(c *gin.Context) {
 		expiresAt:     time.Now().Add(transferPendingDuration),
 	}
 
-	if err := h.insertTransferRecord(ctx, c, rec, middleware.TokenCredentialEpoch(c)); err != nil {
+	receipt, err := h.insertTransferRecord(ctx, c, rec, middleware.TokenCredentialEpoch(c))
+	if err != nil {
 		return
 	}
+	receipt.Confirm(ctx)
 	if mfaVerified {
 		h.clearOwnershipMFABudget(c, userID)
 	}
@@ -272,13 +273,6 @@ func (h *Handler) InitiateTransfer(c *gin.Context) {
 		}
 		h.hub.BroadcastToUser(sourceUserID, message)
 		h.hub.BroadcastToUser(targetUserID, message)
-	}
-
-	if err := h.audit.Log(ctx, serverID, &userID, "ownership_transfer_initiated", keyServer, &serverID, map[string]interface{}{
-		keyToUserID:  req.TargetUserID,
-		keyExpiresAt: rec.expiresAt.Format(time.RFC3339),
-	}); err != nil {
-		h.log.Error("Failed to write audit log for ownership_transfer_initiated", "error", err, "server_id", serverID)
 	}
 
 	c.JSON(http.StatusCreated, gin.H{
@@ -421,11 +415,17 @@ func (h *Handler) CancelTransfer(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "No pending transfer to cancel"})
 		return
 	}
+	receipt, err := h.audit.LogTx(ctx, tx, serverID, &userID, "ownership_transfer_cancelled", keyServer, &serverID, nil)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCancelTransfer})
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		h.log.Error("Failed to commit transfer cancellation", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCancelTransfer})
 		return
 	}
+	receipt.Confirm(ctx)
 
 	// Broadcast
 	if serverUUID, err := uuid.Parse(serverID); err == nil {
@@ -435,11 +435,6 @@ func (h *Handler) CancelTransfer(c *gin.Context) {
 				keyServerID: serverID,
 			},
 		})
-	}
-
-	// Audit log
-	if err := h.audit.Log(ctx, serverID, &userID, "ownership_transfer_cancelled", keyServer, &serverID, nil); err != nil {
-		h.log.Error("Failed to write audit log for ownership_transfer_cancelled", "error", err, "server_id", serverID)
 	}
 
 	c.JSON(http.StatusOK, gin.H{keyMessage: "Transfer cancelled"})
@@ -633,13 +628,6 @@ func (h *Handler) ReverseTransfer(c *gin.Context) {
 		})
 	}
 
-	if err := h.audit.Log(ctx, rec.serverID, &userID, "ownership_transfer_reversed", keyServer, &rec.serverID, map[string]interface{}{
-		keyTransferID:   rec.transferID,
-		"reversed_from": rec.toUserID,
-	}); err != nil {
-		h.log.Error("Failed to write audit log for ownership_transfer_reversed", "error", err, "server_id", rec.serverID)
-	}
-
 	c.JSON(http.StatusOK, gin.H{
 		keyMessage: "Ownership transfer reversed",
 		"owner_id": rec.fromUserID,
@@ -714,7 +702,7 @@ type transferRecord struct {
 	expiresAt     time.Time
 }
 
-func (h *Handler) insertTransferRecord(ctx context.Context, c *gin.Context, rec *transferRecord, tokenEpoch ...string) error {
+func (h *Handler) insertTransferRecord(ctx context.Context, c *gin.Context, rec *transferRecord, tokenEpoch ...string) (rbac.AuditReceipt, error) {
 	claimEpoch := ""
 	if len(tokenEpoch) > 0 {
 		claimEpoch = tokenEpoch[0]
@@ -722,7 +710,7 @@ func (h *Handler) insertTransferRecord(ctx context.Context, c *gin.Context, rec 
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
 		h.internalError(c, "Failed to begin transfer creation", errMsgFailedInitiateTransfer, err)
-		return fmt.Errorf("begin transfer creation transaction: %w", err)
+		return rbac.AuditReceipt{}, fmt.Errorf("begin transfer creation transaction: %w", err)
 	}
 	defer func() {
 		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
@@ -731,34 +719,34 @@ func (h *Handler) insertTransferRecord(ctx context.Context, c *gin.Context, rec 
 	}()
 	if err := lockOwnershipUsersTx(ctx, tx, rec.fromUserID, rec.toUserID); err != nil {
 		h.internalError(c, "Failed to lock transfer users", errMsgFailedInitiateTransfer, err)
-		return fmt.Errorf("lock transfer users: %w", err)
+		return rbac.AuditReceipt{}, fmt.Errorf("lock transfer users: %w", err)
 	}
 	if err := credepoch.GuardFamilyTx(ctx, tx, rec.fromUserID, claimEpoch); err != nil {
 		h.respondCredentialEpochGuardError(c, err, errMsgFailedInitiateTransfer)
-		return fmt.Errorf("guard transfer credential epoch: %w", err)
+		return rbac.AuditReceipt{}, fmt.Errorf("guard transfer credential epoch: %w", err)
 	}
 
 	var ownerID string
 	if err := tx.QueryRowContext(ctx, `SELECT owner_id FROM servers WHERE id = $1 FOR UPDATE`, rec.serverID).Scan(&ownerID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return h.transferOwnershipChanged(c)
+			return rbac.AuditReceipt{}, h.transferOwnershipChanged(c)
 		}
 		h.internalError(c, "Failed to lock transfer server", errMsgFailedInitiateTransfer, err)
-		return fmt.Errorf("lock transfer server: %w", err)
+		return rbac.AuditReceipt{}, fmt.Errorf("lock transfer server: %w", err)
 	}
 	if ownerID != rec.fromUserID {
-		return h.transferOwnershipChanged(c)
+		return rbac.AuditReceipt{}, h.transferOwnershipChanged(c)
 	}
 	// An erasure queued since the check before this transaction gets the
 	// answer for a member who left in that window. Completion checks again.
 	targetEligible, err := transferRecipientEligible(ctx, tx, rec.serverID, rec.toUserID)
 	if err != nil {
 		h.internalError(c, "Failed to revalidate transfer target membership", errMsgFailedInitiateTransfer, err)
-		return err
+		return rbac.AuditReceipt{}, err
 	}
 	if !targetEligible {
 		c.JSON(http.StatusConflict, gin.H{"error": "Target user is no longer a member of this server"})
-		return errToUserNotMember
+		return rbac.AuditReceipt{}, errToUserNotMember
 	}
 
 	var pending bool
@@ -766,11 +754,11 @@ func (h *Handler) insertTransferRecord(ctx context.Context, c *gin.Context, rec 
 		SELECT EXISTS(SELECT 1 FROM ownership_transfers WHERE server_id = $1 AND status = 'pending')
 	`, rec.serverID).Scan(&pending); err != nil {
 		h.internalError(c, "Failed to check pending transfers", "Failed to check transfer status", err)
-		return fmt.Errorf("check pending transfer: %w", err)
+		return rbac.AuditReceipt{}, fmt.Errorf("check pending transfer: %w", err)
 	}
 	if pending {
 		c.JSON(http.StatusConflict, gin.H{"error": errMsgTransferAlreadyPending})
-		return errTransferAlreadyPending
+		return rbac.AuditReceipt{}, errTransferAlreadyPending
 	}
 
 	if _, err := tx.ExecContext(ctx, `
@@ -779,16 +767,24 @@ func (h *Handler) insertTransferRecord(ctx context.Context, c *gin.Context, rec 
 	`, rec.id, rec.serverID, rec.fromUserID, rec.toUserID, rec.reversalToken, rec.requestedAt, rec.expiresAt); err != nil {
 		if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "23505" {
 			c.JSON(http.StatusConflict, gin.H{"error": errMsgTransferAlreadyPending})
-			return errTransferAlreadyPending
+			return rbac.AuditReceipt{}, errTransferAlreadyPending
 		}
 		h.internalError(c, "Failed to create transfer record", errMsgFailedInitiateTransfer, err)
-		return fmt.Errorf("insert transfer record: %w", err)
+		return rbac.AuditReceipt{}, fmt.Errorf("insert transfer record: %w", err)
+	}
+	receipt, err := h.audit.LogTx(ctx, tx, rec.serverID, &rec.fromUserID, "ownership_transfer_initiated", keyServer, &rec.serverID, map[string]interface{}{
+		keyToUserID:  rec.toUserID,
+		keyExpiresAt: rec.expiresAt.Format(time.RFC3339),
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedInitiateTransfer})
+		return rbac.AuditReceipt{}, fmt.Errorf("write transfer initiation audit: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		h.internalError(c, "Failed to commit transfer creation", errMsgFailedInitiateTransfer, err)
-		return fmt.Errorf("commit transfer creation transaction: %w", err)
+		return rbac.AuditReceipt{}, fmt.Errorf("commit transfer creation transaction: %w", err)
 	}
-	return nil
+	return receipt, nil
 }
 
 func (h *Handler) transferOwnershipChanged(c *gin.Context) error {
@@ -852,6 +848,7 @@ func (h *Handler) executeReversal(ctx context.Context, rec *reversalRecord, toke
 	if outcome != ownershipWriteChanged {
 		return nil, errReversalOwnershipChanged
 	}
+	mutation.auditReceipt.Confirm(ctx)
 	h.reconcileOwnershipPostCommit(rec.serverID, rec.fromUserID, rec.toUserID, plan)
 	h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, rec.serverID, mutation.channelIDs, nil, mutation.rotations, mutation.deniedByChannel)
 	return plan, nil
@@ -861,6 +858,7 @@ type ownershipAuthorityMutation struct {
 	channelIDs      []string
 	rotations       []keyrotation.Rotation
 	deniedByChannel map[string][]string
+	auditReceipt    rbac.AuditReceipt
 }
 
 func (h *Handler) preflightReversalOwnership(ctx context.Context, rec *reversalRecord) error {
@@ -904,7 +902,14 @@ func (h *Handler) executeReversalWriteTx(
 	if err != nil {
 		return ownershipAuthorityMutation{channelIDs: channelIDs}, fmt.Errorf("fence reversal channel authority: %w", err)
 	}
-	return ownershipAuthorityMutation{channelIDs: channelIDs, rotations: rotations, deniedByChannel: deniedByChannel}, nil
+	receipt, err := h.audit.LogTx(ctx, tx, rec.serverID, &rec.fromUserID, "ownership_transfer_reversed", keyServer, &rec.serverID, map[string]interface{}{
+		keyTransferID:   rec.transferID,
+		"reversed_from": rec.toUserID,
+	})
+	if err != nil {
+		return ownershipAuthorityMutation{channelIDs: channelIDs}, fmt.Errorf("write reversal audit: %w", err)
+	}
+	return ownershipAuthorityMutation{channelIDs: channelIDs, rotations: rotations, deniedByChannel: deniedByChannel, auditReceipt: receipt}, nil
 }
 
 func lockCompletedReversalTx(ctx context.Context, tx *sql.Tx, rec *reversalRecord) (string, error) {
@@ -1433,6 +1438,14 @@ func (h *Handler) completePreparedOwnershipTransferTx(
 	if !changed {
 		return mutation, ownershipWriteUnchanged, nil
 	}
+	receipt, err := h.audit.LogTx(ctx, tx, transfer.serverID, nil, "ownership_transferred", keyServer, &transfer.serverID, map[string]interface{}{
+		keyFromUserID: transfer.fromUserID,
+		keyToUserID:   transfer.toUserID,
+	})
+	if err != nil {
+		return mutation, ownershipWriteUnchanged, fmt.Errorf("write ownership transfer audit: %w", err)
+	}
+	mutation.auditReceipt = receipt
 	return mutation, ownershipWriteChanged, nil
 }
 
@@ -1602,6 +1615,7 @@ func (h *Handler) completeExpiredTransfer(ctx context.Context, transfer expiredT
 	if outcome != ownershipWriteChanged {
 		return false, nil
 	}
+	mutation.auditReceipt.Confirm(ctx)
 
 	h.reconcileOwnershipPostCommit(transfer.serverID, transfer.fromUserID, transfer.toUserID, plan)
 	h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, transfer.serverID, mutation.channelIDs, nil, mutation.rotations, mutation.deniedByChannel)
@@ -1653,6 +1667,7 @@ func (h *Handler) finishOwnershipTransfer(
 	if outcome != ownershipWriteChanged {
 		return errTransferAlreadyCompleted
 	}
+	mutation.auditReceipt.Confirm(ctx)
 
 	h.reconcileOwnershipPostCommit(serverID, fromUserID, toUserID, plan)
 	h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, serverID, mutation.channelIDs, nil, mutation.rotations, mutation.deniedByChannel)
@@ -1667,17 +1682,6 @@ func (h *Handler) finishOwnershipTransfer(
 				"new_owner_id": toUserID,
 			},
 		})
-	}
-
-	// The transfer has committed; cancellation from the requester must not suppress
-	// its durable audit record.
-	auditCtx, cancelAudit := context.WithTimeout(context.WithoutCancel(ctx), ownershipAuditTimeout)
-	defer cancelAudit()
-	if err := h.audit.Log(auditCtx, serverID, nil, "ownership_transferred", keyServer, &serverID, map[string]interface{}{
-		keyFromUserID: fromUserID,
-		keyToUserID:   toUserID,
-	}); err != nil {
-		h.log.Error("Failed to write audit log for ownership_transferred", "error", err, "server_id", serverID)
 	}
 
 	return nil
