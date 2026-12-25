@@ -20,6 +20,8 @@ import (
 	"github.com/google/uuid"
 )
 
+const errMsgRollbackEmojiTx = "Failed to roll back emoji transaction"
+
 type updateEmojiRequest struct {
 	Name    string `json:"name"`
 	MFACode string `json:"mfa_code"`
@@ -235,7 +237,7 @@ func (h *Handler) createEmojiTx(ctx context.Context, p createEmojiParams) (model
 	}
 	defer func() {
 		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && h.log != nil {
-			h.log.Warn("Failed to roll back emoji transaction", jsonKeyError, rbErr)
+			h.log.Warn(errMsgRollbackEmojiTx, jsonKeyError, rbErr)
 		}
 	}()
 
@@ -477,7 +479,7 @@ func (h *Handler) updateEmojiTx(
 	}
 	defer func() {
 		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && h.log != nil {
-			h.log.Warn("Failed to roll back emoji transaction", jsonKeyError, rbErr)
+			h.log.Warn(errMsgRollbackEmojiTx, jsonKeyError, rbErr)
 		}
 	}()
 
@@ -659,7 +661,7 @@ func (h *Handler) deleteEmojiTx(
 	}
 	defer func() {
 		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && h.log != nil {
-			h.log.Warn("Failed to roll back emoji transaction", jsonKeyError, rbErr)
+			h.log.Warn(errMsgRollbackEmojiTx, jsonKeyError, rbErr)
 		}
 	}()
 
