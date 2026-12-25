@@ -14,6 +14,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phonedispatch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
 	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
@@ -24,10 +25,14 @@ import (
 type refusingPhoneDelivery struct {
 	scriptedPhoneDelivery
 	refusal error
+	during  func() // runs while the provider holds the send
 }
 
 func (p *refusingPhoneDelivery) Start(ctx context.Context, r phoneverify.StartRequest) (phoneverify.Verification, error) {
 	result, err := p.scriptedPhoneDelivery.Start(ctx, r)
+	if p.during != nil {
+		p.during()
+	}
 	if p.refusal != nil {
 		return phoneverify.Verification{}, p.refusal
 	}
@@ -64,6 +69,7 @@ func TestPhoneRefusedFirstSendFreesTheNumber(t *testing.T) {
 	assert.Equal(t, "canceled", state)
 	assert.True(t, cleared, "the refused candidate number must not stay")
 	assert.False(t, fenced, "a refused send must not reserve the number")
+	assert.Empty(t, consentRecords(t, ts), "a number that got no message leaves no consent record")
 
 	provider.refusal = nil
 	other := ts.CreateTestUser(t, "phonerefusedother")
@@ -73,6 +79,64 @@ func TestPhoneRefusedFirstSendFreesTheNumber(t *testing.T) {
 	next.CredentialEpoch = fixturePhoneEpoch(t, ts, other.ID)
 	_, err = engine.StartEnrollment(testhelpers.WithAccessIdentity(t.Context(), t, other), next)
 	require.NoError(t, err, "another account can use the number at once")
+}
+
+// mfa-rekey queues for its table lock behind an open write. It must give up
+// before the refused send does, or the number would stay for years.
+func TestPhoneRefusedSendDeletesTheNumberBehindAQueuedRekey(t *testing.T) {
+	provider := &refusingPhoneDelivery{refusal: landline}
+	ts, engine, request, ctx := newDispatchContractFixture(t, provider)
+	ring, err := mfa.ParseKeyring(strings.Repeat("02", 32), 2, "1:"+ts.Config.MFAEncryptionKey)
+	require.NoError(t, err)
+	writer, err := ts.DB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = writer.Rollback() }()
+	rekeyed := make(chan error, 1)
+	provider.during = func() {
+		_, lockErr := writer.Exec(`UPDATE phone_mfa_consent_events SET retention_days=retention_days WHERE FALSE`)
+		assert.NoError(t, lockErr)
+		go func() {
+			_, rekeyErr := mfa.RekeyPhoneFactors(t.Context(), ts.DB, ring, 10, false)
+			rekeyed <- rekeyErr
+		}()
+		testdb.WaitForRelationLockWaiter(t, ts.DB, "phone_mfa_consent_events", "ShareLock")
+	}
+	_, err = engine.StartEnrollment(ctx, request)
+	require.ErrorIs(t, err, phoneverify.ErrRejected)
+	assert.Empty(t, consentRecords(t, ts))
+	assert.Error(t, <-rekeyed, "the operator reruns the rekey")
+}
+
+// An erasure holds the user and the consent record while the provider refuses.
+// The release must wait for it, not deadlock with it.
+func TestPhoneRefusedSendDuringAccountErasureLeavesNoNumber(t *testing.T) {
+	provider := &refusingPhoneDelivery{refusal: landline}
+	ts, engine, request, ctx := newDispatchContractFixture(t, provider)
+	erasure, err := ts.DB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = erasure.Rollback() }()
+	var txID int64
+	require.NoError(t, erasure.QueryRow(`SELECT txid_current()`).Scan(&txID))
+	provider.during = func() {
+		for _, lock := range []string{
+			`SELECT 1 FROM users WHERE id=$1 FOR UPDATE`,
+			`SELECT 1 FROM phone_mfa_consent_events WHERE user_id=$1 FOR UPDATE`,
+		} {
+			_, lockErr := erasure.Exec(lock, request.UserID)
+			assert.NoError(t, lockErr)
+		}
+	}
+	sent := make(chan error, 1)
+	go func() {
+		_, sendErr := engine.StartEnrollment(ctx, request)
+		sent <- sendErr
+	}()
+	testdb.WaitForRowLockWaiter(t, ts.DB, testdb.TransactionIDForLockProbe(txID))
+	_, err = erasure.Exec(`DELETE FROM users WHERE id=$1`, request.UserID)
+	require.NoError(t, err, "the erasure must not deadlock with the release")
+	require.NoError(t, erasure.Commit())
+	require.Error(t, <-sent)
+	assert.Empty(t, consentRecords(t, ts))
 }
 
 func TestPhoneRefusedSendsStayWithinTheSendBudget(t *testing.T) {
@@ -105,6 +169,7 @@ func TestPhoneRefusedRetryKeepsTheEarlierCode(t *testing.T) {
 	_, err = engine.RetryEnrollment(ctx, request.UserID, request.SessionID, op.ID, request.Route)
 	require.ErrorIs(t, err, phoneverify.ErrRejected)
 	assert.Equal(t, prior, fence(), "the earlier code keeps its exact fence")
+	require.Len(t, consentRecords(t, ts), 1, "the delivered code keeps its consent record")
 	var state string
 	var attempts int
 	var cooling bool

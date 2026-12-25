@@ -1269,12 +1269,15 @@ const loginFamilySweepBudget = 10 * time.Second
 // or starving the login-family sweep.
 const phoneMFACleanupBudget = 5 * time.Second
 
+// cleanupTaskBudget is the time that runCleanup's first six tasks share.
+const cleanupTaskBudget = 30 * time.Second
+
 func runCleanup(ctx context.Context, db *sql.DB, redisClient *redis.Client, log *logger.Logger, ownershipCleanup func(context.Context)) {
-	runCleanupWithLoginFamilySweep(ctx, db, redisClient, log, ownershipCleanup, loginfamily.SweepRetiredEvidence)
+	runCleanupWithLoginFamilySweep(ctx, db, redisClient, log, ownershipCleanup, cleanupTaskBudget, loginfamily.SweepRetiredEvidence)
 }
 
-func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient *redis.Client, log *logger.Logger, ownershipCleanup func(context.Context), sweep func(context.Context, *sql.DB, int) (loginfamily.GCResult, error)) {
-	taskCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient *redis.Client, log *logger.Logger, ownershipCleanup func(context.Context), taskBudget time.Duration, sweep func(context.Context, *sql.DB, int) (loginfamily.GCResult, error)) {
+	taskCtx, cancel := context.WithTimeout(ctx, taskBudget)
 	defer cancel()
 
 	// Task 1: Purge naturally expired refresh tokens that were never cleaned up
@@ -1340,11 +1343,11 @@ func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient
 	// Task 7: Purge expired durable phone MFA artifacts. This remains active
 	// while phone MFA is disabled so stale enrollment data cannot accumulate;
 	// CleanupExpiredPhoneMFA retains active factors and any unexpired fence.
-	phoneCtx, phoneCancel := context.WithTimeout(taskCtx, phoneMFACleanupBudget)
+	phoneCtx, phoneCancel := context.WithTimeout(ctx, phoneMFACleanupBudget)
 	phoneResult, phoneErr := mfa.CleanupExpiredPhoneMFA(phoneCtx, db, mfa.PhoneMFACleanupBatch)
 	phoneCancel()
 	if phoneErr != nil {
-		log.Error("Cleanup: failed to purge expired phone MFA artifacts", "error", phoneErr)
+		log.Error("Cleanup: failed to purge expired phone MFA artifacts", "error", phoneErr, logKeyCount, phoneResult.Total())
 	} else if phoneResult.Total() > 0 {
 		log.Info("Cleanup: purged expired phone MFA artifacts", logKeyCount, phoneResult.Total())
 	}

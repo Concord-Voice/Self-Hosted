@@ -67,7 +67,7 @@ control-plane/
 │   ├── account-authority/  # Account-key authority: serve, migrate, keygen
 │   ├── migrate/            # Migration CLI (also reaches a dirty database)
 │   ├── issue-codes/        # Redemption-code issuer (operator CLI)
-│   ├── mfa-rekey/          # Re-encrypts TOTP seeds to the active key version
+│   ├── mfa-rekey/          # Re-encrypts TOTP seeds, phone factors and phone consent records to the active key version
 │   ├── migrate-media/      # One-time move of image assets to object storage
 │   └── ops-agent/          # Aggregate host and container metrics
 ├── internal/               # see the groups below

@@ -12767,31 +12767,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Insufficient permissions, timed out, emoji unavailable due to tier downgrade, or external emoji forbidden
+          description: Not a member of the channel's server, insufficient permissions, timed out, emoji unavailable due to tier downgrade, or external emoji forbidden
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: Message or custom emoji not found
+          description: Message or custom emoji not found, or DM message not visible to the caller
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '401':
           description: Missing, invalid, or stale bearer token
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '403':
-          description: Not a member of the channel's server or insufficient permissions
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '404':
-          description: Message not found, or DM message not visible to the caller
           content:
             application/json:
               schema:
@@ -13091,7 +13079,9 @@ paths:
         While paired sign-in is active, turn off Hardened Mode before removing either factor.
         Omitting method removes both email and SMS MFA methods and clears them from
 
-        recovery-only settings. Idempotent. Step-up auth: requires `password` (plus
+        recovery-only settings. It also withdraws phone consent. The withdrawal and original
+        consent records, which hold the encrypted number and the IP address, stay for the
+        configured retention period, without a link to the account. Idempotent. Step-up auth: requires `password` (plus
         `mfa_code` for an account with an inline-verifiable factor — TOTP or WebAuthn),
         verified inside the write transaction under a first-statement `FOR NO KEY UPDATE`
         lock on the user row. A missing or empty body is treated as no credentials sent,
@@ -13344,8 +13334,9 @@ paths:
       summary: Retry phone MFA enrollment delivery
       description: >-
         Retries the caller's current enrollment ceremony after its cooldown.
-        A retry keeps the original destination, account, consent record, and
-        cumulative send budget. It does not create a second enrollment.
+        A retry keeps the original destination, account and cumulative send
+        budget. A retry on a newly consented route adds a consent record for
+        that route. It does not create a second enrollment.
       operationId: mfaPhoneRetry
       security:
       - BearerAuth: []
@@ -13502,9 +13493,11 @@ paths:
       summary: Remove the authenticated caller's phone MFA factor
       description: >-
         Requires the ordinary factor-removal settings step-up. It revokes pending
-        phone operations and recovery proofs, removes the routable number, and
-        retains only the configured pseudonymous consent receipt. The endpoint
-        remains available when phone delivery is disabled.
+        phone operations and recovery proofs and removes the factor and its
+        number. A withdrawal record and the original consent record, which holds
+        the encrypted number, stay for the operator's configured retention
+        period, without a link to the account. The endpoint remains available
+        when phone delivery is disabled.
       operationId: mfaPhoneDisable
       security:
       - BearerAuth: []
@@ -15846,6 +15839,9 @@ paths:
         server it belongs to but does not own, and each such server's channel
         key epochs advance; the request is refused with 500, and nothing is
         erased, when the server cannot fence those keys.
+        Phone consent records, which hold the encrypted number and the IP
+        address, stay for the operator's configured retention period, without
+        a link to the account.
         Rate limit: 3 requests per 24 hours (user-based).
       security:
       - BearerAuth: []
@@ -24574,7 +24570,7 @@ components:
         type: string
         maxLength: 32
         pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-      description: Untrusted compatibility declaration. Exact stable ASCII X.Y.Z; never signed attestation or auth evidence.
+      description: Untrusted compatibility declaration. Exact stable ASCII X.Y.Z; never signed attestation or auth evidence. Phone consent and withdrawal records also store this claim.
     ClientVersionQuery:
       name: client_version
       in: query
@@ -24593,7 +24589,7 @@ components:
         enum:
         - ios
         - android
-      description: Selects the mobile version floor (CLIENT_MIN_VERSION_IOS / CLIENT_MIN_VERSION_ANDROID). Absent means desktop; any other value is refused with 400.
+      description: Selects the mobile version floor (CLIENT_MIN_VERSION_IOS / CLIENT_MIN_VERSION_ANDROID). Absent means desktop; any other value is refused with 400. Phone consent and withdrawal records also store this claim.
     ClientPlatformQuery:
       name: client_platform
       in: query

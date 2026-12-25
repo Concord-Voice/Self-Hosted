@@ -88,14 +88,14 @@ func isValidCiphertext(content string) bool {
 
 // Handler handles message-related requests
 type Handler struct {
-	db          *sql.DB
-	log         *logger.Logger
-	hub         *websocket.Hub
-	resolver    *rbac.Resolver
-	purgeEngine *purge.Engine // bulk message purge (#1352)
-	ops         OpsCounter
-	redis       *redis.Client                   // delete-rate soft-lock counter + its MFA confirmation's attempt budget (#3455)
-	mfaVerifier stepup.MFATxCodeVerifier        // step-up auth for the delete-rate soft-lock's MFA confirmation (#3455)
+	db           *sql.DB
+	log          *logger.Logger
+	hub          *websocket.Hub
+	resolver     *rbac.Resolver
+	purgeEngine  *purge.Engine // bulk message purge (#1352)
+	ops          OpsCounter
+	redis        *redis.Client                   // delete-rate soft-lock counter + its MFA confirmation's attempt budget (#3455)
+	mfaVerifier  stepup.MFATxCodeVerifier        // step-up auth for the delete-rate soft-lock's MFA confirmation (#3455)
 	serverTiers  entitlements.ServerTierResolver // server-axis tier resolver for sender server tags (#2477)
 	instanceType string                          // deployment instance type (e.g. "selfhost", "hosted")
 

@@ -87,7 +87,7 @@ func TestLoginFamilyCleanupRunsLastWithOwnBudget(t *testing.T) {
 		// Exercise the real adapter as well as inspecting its invocation contract.
 		return loginfamily.SweepRetiredEvidence(ctx, gotDB, limit)
 	}
-	runCleanupWithLoginFamilySweep(context.Background(), db, rdb, logger.NewWithWriter(&logs), ownership, sweep)
+	runCleanupWithLoginFamilySweep(context.Background(), db, rdb, logger.NewWithWriter(&logs), ownership, cleanupTaskBudget, sweep)
 	assert.Equal(t, 1, sweepCalls)
 	assert.Contains(t, logs.String(), "incomplete=false")
 	assert.Contains(t, logs.String(), "failed=false")
@@ -113,7 +113,7 @@ func TestLoginFamilyCleanupReportsCommittedCountsAndIncompleteHonestly(t *testin
 				return loginfamily.GCResult{DeletedSIDs: 2, DeletedFamilies: 3, DeletedOperations: 5,
 					DeletedConnectionClosures: 7, DeletedRoomClosures: 11, Incomplete: tc.incomplete}, tc.err
 			}
-			runCleanupWithLoginFamilySweep(context.Background(), db, rdb, logger.NewWithWriter(&logs), nil, sweep)
+			runCleanupWithLoginFamilySweep(context.Background(), db, rdb, logger.NewWithWriter(&logs), nil, cleanupTaskBudget, sweep)
 			assert.Equal(t, 1, calls)
 			var aggregate string
 			for _, line := range strings.Split(logs.String(), "\n") {
@@ -165,7 +165,7 @@ func TestLoginFamilyCleanupCannotRenewExhaustedBudget(t *testing.T) {
 				assert.ErrorIs(t, got.Err(), context.Canceled)
 				return loginfamily.SweepRetiredEvidence(got, gotDB, limit)
 			}
-			runCleanupWithLoginFamilySweep(ctx, db, rdb, logger.NewWithWriter(&logs), ownership, sweep)
+			runCleanupWithLoginFamilySweep(ctx, db, rdb, logger.NewWithWriter(&logs), ownership, cleanupTaskBudget, sweep)
 			assert.Contains(t, logs.String(), "incomplete=true")
 			assert.Contains(t, logs.String(), "failed=true")
 			assert.NotContains(t, logs.String(), "Cleanup completed")
@@ -205,7 +205,7 @@ func TestLoginFamilyCleanupPreservesShorterParentDeadline(t *testing.T) {
 	deadline, _ := ctx.Deadline()
 	var logs bytes.Buffer
 	calls := 0
-	runCleanupWithLoginFamilySweep(ctx, db, rdb, logger.NewWithWriter(&logs), nil,
+	runCleanupWithLoginFamilySweep(ctx, db, rdb, logger.NewWithWriter(&logs), nil, cleanupTaskBudget,
 		func(got context.Context, _ *sql.DB, _ int) (loginfamily.GCResult, error) {
 			calls++
 			actual, ok := got.Deadline()
@@ -220,4 +220,21 @@ func TestLoginFamilyCleanupPreservesShorterParentDeadline(t *testing.T) {
 	assert.Contains(t, logs.String(), "incomplete=true")
 	assert.Contains(t, logs.String(), "failed=true")
 	assert.Contains(t, logs.String(), "failure_class=canceled")
+}
+
+// Expired consent records hold sealed numbers and IP addresses, so an earlier
+// task that uses the whole shared task budget must not stop their purge.
+func TestPhoneCleanupRunsAfterTheTaskBudgetIsSpent(t *testing.T) {
+	db, rdb := loginFamilyCleanupStores(t)
+	_, err := db.Exec(`INSERT INTO phone_mfa_consent_events (consent_id, destination_digest, action, route, consent_version,
+			terms_url, privacy_url, captured_at, retained_until, retention_days)
+		VALUES (gen_random_uuid(), repeat('a',64), 'grant', 'text', '1.0', 'https://example.test/terms', 'https://example.test/privacy',
+			NOW() - INTERVAL '2 days', NOW() - INTERVAL '1 day', 1)`)
+	require.NoError(t, err)
+	var logs bytes.Buffer
+	runCleanupWithLoginFamilySweep(context.Background(), db, rdb, logger.NewWithWriter(&logs),
+		func(ctx context.Context) { <-ctx.Done() }, time.Millisecond, loginfamily.SweepRetiredEvidence)
+	var remaining int
+	require.NoError(t, db.QueryRow(`SELECT count(*) FROM phone_mfa_consent_events`).Scan(&remaining))
+	assert.Zero(t, remaining, logs.String())
 }

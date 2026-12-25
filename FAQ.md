@@ -339,6 +339,7 @@ See [.github/SECURITY.md](./.github/SECURITY.md) for full policy.
 - ✅ Encrypted password (Argon2id hash)
 - ✅ E2EE public key
 - ✅ Session metadata (IP, user agent, last used)
+- ✅ If you turn on phone verification: your phone number (encrypted), and a consent record with the encrypted number, IP address, app and app version. The record is kept for a limited time after you remove the phone or delete your account
 - ❌ **Not collected:** Biometric data, location, message content (E2EE), call recordings
 
 **Self-Hosted:**
