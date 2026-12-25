@@ -24572,8 +24572,6 @@ paths:
 
         - `?ticket=<ticket>` — Preferred. Get a ticket from `POST /auth/ws-ticket`.
 
-        - `?token=<jwt>` — JWT access token as query parameter.
-
         - `Authorization: Bearer <jwt>` — JWT in header (before upgrade).
 
         When `REQUIRE_CLIENT_ATTESTATION` is enabled, JWT fallback upgrades

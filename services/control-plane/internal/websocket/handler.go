@@ -464,7 +464,7 @@ func extractBearerToken(c *gin.Context) string {
 			return authHeader[7:]
 		}
 	}
-	return c.Query("token")
+	return ""
 }
 
 func (h *Handler) authenticateViaJWT(c *gin.Context, tokenString string) (uuid.UUID, string, error) {
