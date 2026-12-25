@@ -1048,11 +1048,10 @@ type dmIconAcquisitionErrorStore struct {
 }
 
 func (s *dmIconAcquisitionErrorStore) GetObjectWithMeta(ctx context.Context, key string) (io.ReadCloser, storage.ObjectMeta, error) {
+	// Preserve any non-nil reader returned alongside an acquisition error so
+	// TestProxyDMIconAcquisitionErrorReaderCleanup exercises cleanup semantics.
 	r, typ, err := s.GetObject(ctx, key)
-	if err != nil {
-		return nil, storage.ObjectMeta{}, err
-	}
-	return r, storage.ObjectMeta{ContentType: typ}, nil
+	return r, storage.ObjectMeta{ContentType: typ}, err
 }
 
 func (s *dmIconAcquisitionErrorStore) GetObject(ctx context.Context, key string) (io.ReadCloser, string, error) {

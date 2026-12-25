@@ -13,6 +13,7 @@ import (
 
 type recordingDMConversationBroadcaster struct {
 	called         bool
+	returnValue    bool
 	conversationID uuid.UUID
 	excludeUser    *uuid.UUID
 	message        websocket.OutgoingMessage
@@ -28,13 +29,13 @@ func (r *recordingDMConversationBroadcaster) BroadcastToDMParticipantsExceptCont
 	r.conversationID = conversationID
 	r.excludeUser = excludeUser
 	r.message = msg
-	return true
+	return r.returnValue
 }
 
 func TestNewDMConversationNotifier(t *testing.T) {
 	assert.Nil(t, newDMConversationNotifier(nil))
 
-	rec := &recordingDMConversationBroadcaster{}
+	rec := &recordingDMConversationBroadcaster{returnValue: true}
 	notifier := newDMConversationNotifier(rec)
 	require.NotNil(t, notifier)
 
@@ -52,4 +53,11 @@ func TestNewDMConversationNotifier(t *testing.T) {
 	assert.Equal(t, convID.String(), data["conversation_id"])
 	assert.Equal(t, &name, data["name"])
 	assert.Equal(t, &iconURL, data["icon_url"])
+
+	// When BroadcastToDMParticipantsExceptContext returns false, notifier logs
+	// and returns without panicking.
+	failedRec := &recordingDMConversationBroadcaster{returnValue: false}
+	failedNotifier := newDMConversationNotifier(failedRec)
+	failedNotifier.BroadcastDMConversationUpdated(context.Background(), convID, &name, &iconURL)
+	assert.True(t, failedRec.called)
 }

@@ -22,7 +22,7 @@ func getObjectWithOptionalMeta(ctx context.Context, store ObjectStore, key strin
 	}
 	reader, contentType, err := store.GetObject(ctx, key)
 	if err != nil {
-		return nil, storage.ObjectMeta{}, err
+		return reader, storage.ObjectMeta{ContentType: contentType}, err
 	}
 	return reader, storage.ObjectMeta{ContentType: contentType}, nil
 }
@@ -74,27 +74,19 @@ func ifNoneMatchMatches(headers []string, currentETag string) bool {
 }
 
 func headerMatchesETag(header, targetOpaque string) bool {
-	for _, candidate := range splitIfNoneMatchList(header) {
-		trimmed := strings.TrimSpace(candidate)
-		if trimmed == "*" {
-			return true
-		}
-		tag, ok := stripEntityTag(trimmed)
-		if ok && tag == targetOpaque {
-			return true
-		}
-	}
-	return false
-}
-
-// splitIfNoneMatchList splits a comma-separated If-None-Match value while
-// ignoring commas inside quoted entity tags.
-func splitIfNoneMatchList(header string) []string {
-	var parts []string
+	// Stream-scan comma-separated candidates inline without allocating a slice
+	// so large comma-stuffed If-None-Match headers cannot trigger slice growth.
 	start := 0
 	inQuotes := false
 	escaped := false
-	for i := 0; i < len(header); i++ {
+	for i := 0; i <= len(header); i++ {
+		if i == len(header) || (!inQuotes && header[i] == ',') {
+			if candidateMatchesETag(header[start:i], targetOpaque) {
+				return true
+			}
+			start = i + 1
+			continue
+		}
 		ch := header[i]
 		if escaped {
 			escaped = false
@@ -106,15 +98,18 @@ func splitIfNoneMatchList(header string) []string {
 		}
 		if ch == '"' {
 			inQuotes = !inQuotes
-			continue
-		}
-		if !inQuotes && ch == ',' {
-			parts = append(parts, header[start:i])
-			start = i + 1
 		}
 	}
-	parts = append(parts, header[start:])
-	return parts
+	return false
+}
+
+func candidateMatchesETag(candidate, targetOpaque string) bool {
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "*" {
+		return true
+	}
+	tag, ok := stripEntityTag(trimmed)
+	return ok && tag == targetOpaque
 }
 
 func stripEntityTag(raw string) (string, bool) {

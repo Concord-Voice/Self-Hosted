@@ -172,3 +172,17 @@ func TestGetObjectWithOptionalMeta_FallbackStore(t *testing.T) {
 	_, _, err = getObjectWithOptionalMeta(context.Background(), basicStore{ms}, "k")
 	require.Error(t, err)
 }
+
+type readerWithErrStore struct{ ObjectStore }
+
+func (readerWithErrStore) GetObject(_ context.Context, _ string) (io.ReadCloser, string, error) {
+	return &trackingUnreadReader{data: []byte("partial")}, "image/png", errors.New("acquire err")
+}
+
+func TestGetObjectWithOptionalMeta_PreservesReaderOnError(t *testing.T) {
+	r, meta, err := getObjectWithOptionalMeta(context.Background(), readerWithErrStore{}, "k")
+	require.Error(t, err)
+	require.NotNil(t, r)
+	assert.Equal(t, "image/png", meta.ContentType)
+	_ = r.Close()
+}

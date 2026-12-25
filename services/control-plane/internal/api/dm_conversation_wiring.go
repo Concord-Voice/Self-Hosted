@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"log"
 
 	"github.com/google/uuid"
 
@@ -30,12 +31,14 @@ func (n *hubDMConversationNotifier) BroadcastDMConversationUpdated(ctx context.C
 	if n == nil || n.hub == nil {
 		return
 	}
-	n.hub.BroadcastToDMParticipantsExceptContext(ctx, conversationID, nil, websocket.OutgoingMessage{
+	if !n.hub.BroadcastToDMParticipantsExceptContext(ctx, conversationID, nil, websocket.OutgoingMessage{
 		Type: "dm_conversation_updated",
 		Data: map[string]interface{}{
 			"conversation_id": conversationID.String(),
 			"name":            name,
 			"icon_url":        iconURL,
 		},
-	})
+	}) {
+		log.Printf("Failed to broadcast dm_conversation_updated for conversation %s", conversationID)
+	}
 }

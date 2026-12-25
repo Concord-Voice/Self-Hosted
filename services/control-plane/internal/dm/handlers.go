@@ -1447,14 +1447,16 @@ func (h *Handler) broadcastDMConversationUpdated(ctx context.Context, convID str
 	}
 	broadcastCtx, cancelBroadcast := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancelBroadcast()
-	h.hub.BroadcastToDMParticipantsExceptContext(broadcastCtx, convUUID, nil, websocket.OutgoingMessage{
+	if !h.hub.BroadcastToDMParticipantsExceptContext(broadcastCtx, convUUID, nil, websocket.OutgoingMessage{
 		Type: "dm_conversation_updated",
 		Data: map[string]interface{}{
-			"conversation_id": convID,
+			"conversation_id": convUUID.String(),
 			"name":            name,
 			"icon_url":        iconURL,
 		},
-	})
+	}) {
+		h.log.Warn("Failed to broadcast dm_conversation_updated", "conversation_id", convUUID.String())
+	}
 }
 
 // updateConversationTx repeats the preflight authority check under the
