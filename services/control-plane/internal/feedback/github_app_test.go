@@ -282,3 +282,101 @@ func TestClient_ErrorExcerptNeverHoldsTheCredential(t *testing.T) {
 		assert.NotContains(t, err.Error(), "installation-", "padding %d", padding)
 	}
 }
+
+// net/http, net/textproto and time quote what they cannot parse.
+func TestClient_UnparsableResponseNeverPutsTheCredentialInTheError(t *testing.T) {
+	raw := func(format string) func(http.ResponseWriter, *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_, _ = fmt.Fprintf(conn, format, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		}
+	}
+	responses := map[string]string{
+		"location":   "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://%%zz/%s\r\nContent-Length: 0\r\n\r\n",
+		"status":     "HTTP/1.1 %s\r\n\r\n",
+		"header":     "HTTP/1.1 201 Created\r\n%s\r\n\r\n",
+		"first line": "%s\r\n\r\n",
+		"trailer":    "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\nTrailer: X\r\n\r\n0\r\n%s\r\n\r\n",
+	}
+	for name, response := range responses {
+		t.Run(name, func(t *testing.T) {
+			var assertion string
+			answer := raw(response)
+			mint := &fakeGitHubAPI{mint: func(w http.ResponseWriter, r *http.Request) {
+				assertion = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+				answer(w, r)
+			}}
+			client, _, _ := newFakeGitHubApp(t, mint)
+			err := fileTestIssue(client)
+			require.ErrorIs(t, err, errAppToken)
+			require.NotEmpty(t, assertion)
+			assert.NotContains(t, err.Error(), assertion)
+			assert.Zero(t, mint.issues.Load())
+			assert.Contains(t, err.Error(), "[REDACTED]", "the response no longer produces a quoting error")
+			client, _, _ = newFakeGitHubApp(t, &fakeGitHubAPI{issue: answer})
+			err = fileTestIssue(client)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "installation-1")
+			assert.Contains(t, err.Error(), "[REDACTED]")
+			assert.False(t, isDefinitiveIssueRejection(err), "the issue may exist, so its screenshots stay pinned")
+		})
+	}
+}
+
+func TestAppClient_UnparsableExpiryNeverPutsTheNewTokenInTheError(t *testing.T) {
+	gh := &fakeGitHubAPI{mint: func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"token":"new-token","expires_at":"new-token"}`)
+	}}
+	client, _, _ := newFakeGitHubApp(t, gh)
+	err := fileTestIssue(client)
+	require.ErrorIs(t, err, errAppToken)
+	assert.NotContains(t, err.Error(), "new-token")
+	assert.Zero(t, gh.issues.Load())
+}
+
+// The minted token is not the bearer of the mint request, so only its shape
+// identifies it.
+func TestAppClient_MalformedMintNeverPutsTheNewTokenInTheError(t *testing.T) {
+	const token = "ghs_newToken123" // #nosec G101 -- test value
+	body := `{"token":"` + token + `","expires_at":"2026-12-24T13:00:00Z"}`
+	for name, response := range map[string]string{
+		"error status":   "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n" + body,
+		"no status line": body + "\r\n\r\n",
+		"no blank line":  "HTTP/1.1 201 Created\r\n" + body + "\r\n\r\n",
+		"location":       "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://%zz/" + token + "\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			gh := &fakeGitHubAPI{mint: func(w http.ResponseWriter, _ *http.Request) {
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if !assert.NoError(t, err) {
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_, _ = io.WriteString(conn, response)
+			}}
+			client, _, _ := newFakeGitHubApp(t, gh)
+			for range 2 { // the second report gets the remembered error
+				err := fileTestIssue(client)
+				require.ErrorIs(t, err, errAppToken)
+				assert.NotContains(t, err.Error(), "newToken")
+				assert.Contains(t, err.Error(), "[REDACTED]")
+			}
+		})
+	}
+}
+
+func TestRedactCredentialKeepsTheErrorChain(t *testing.T) {
+	cause := fmt.Errorf("Bearer secret: %w", context.DeadlineExceeded)
+	err := redactCredential(cause, "secret")
+	assert.Equal(t, "Bearer [REDACTED]: context deadline exceeded", err.Error())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoError(t, redactCredential(nil, "secret"))
+	assert.Equal(t, cause, redactCredential(cause, ""))
+	for _, token := range []string{"ghs_abc", "ghs_1_eyJhbGci.eyJpc3Mi.a-b_c", "github_pat_11ABC_def", "eyJhbGci.eyJpc3Mi.a-b_c"} {
+		assert.Equal(t, `"[REDACTED]"`, redact(`"`+token+`"`, ""))
+	}
+}

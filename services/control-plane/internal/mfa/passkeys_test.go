@@ -16,12 +16,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testPasskeyJWTSecret = "test-passkey-jwt-secret-at-least-32-bytes"
+const testPasskeyJWTSecret = "test-passkey-jwt-secret-at-least-32-bytes" // #nosec G101 -- test fixture
 
 func TestPasskeyLoginTokenSingleUseAndBinding(t *testing.T) {
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 
 	h := &Handler{
 		redis:     rdb,
@@ -57,7 +57,7 @@ func TestPasskeyLoginBeginRequiresWebAuthn(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 
 	h := &Handler{
 		redis: rdb,
@@ -80,7 +80,7 @@ func TestPasskeyLoginBeginIssuesChallengeWhenConfigured(t *testing.T) {
 	defer cleanup()
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 
 	wa, err := NewWebAuthnService("localhost", "ConcordVoice", []string{"http://localhost:3000"})
 	require.NoError(t, err)

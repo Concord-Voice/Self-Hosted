@@ -49,6 +49,8 @@ const (
 	// orphanClaimBatch bounds how many keys are checked against media_files per
 	// round trip.
 	orphanClaimBatch = 500
+
+	emojiKeyPrefix = "emojis/"
 )
 
 // orphanStore is the object-store surface the orphan reaper needs. Narrow on
@@ -76,6 +78,10 @@ type orphanStore interface {
 // NULL is the permanent value of every pre-cutover object and `= NULL` never
 // matches.
 const claimedKeysQuery = `SELECT storage_key FROM media_files
+	         WHERE storage_key = ANY($1::text[])
+	           AND storage_backend IS NOT DISTINCT FROM $2::text
+	         UNION
+	         SELECT storage_key FROM server_emojis
 	         WHERE storage_key = ANY($1::text[])
 	           AND storage_backend IS NOT DISTINCT FROM $2::text`
 
@@ -187,16 +193,24 @@ func (r *OrphanReaper) SweepOrphans(ctx context.Context) (OrphanSweepResult, err
 	return res, nil
 }
 
+func isRecognizedEmojiKey(key string) bool {
+	if !strings.HasPrefix(key, emojiKeyPrefix) {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(key, emojiKeyPrefix), "/")
+	return len(parts) == 2 && isCanonicalUUID(parts[0]) && isCanonicalUUID(parts[1])
+}
+
 func (r *OrphanReaper) listCandidates(ctx context.Context) ([]string, error) {
 	var candidates []string
 	cutoff := time.Now().Add(-r.minAge)
-	for _, prefix := range []string{attachmentKeyPrefix, "feedback-screenshots/"} {
+	for _, prefix := range []string{attachmentKeyPrefix, "feedback-screenshots/", emojiKeyPrefix} {
 		objects, err := r.store.ListObjects(ctx, prefix, cutoff)
 		if err != nil {
 			return nil, err
 		}
 		for _, obj := range objects {
-			if !isRecognizedAttachmentKey(obj.Key) && !strings.HasPrefix(obj.Key, "feedback-screenshots/") {
+			if !isRecognizedAttachmentKey(obj.Key) && !strings.HasPrefix(obj.Key, "feedback-screenshots/") && !isRecognizedEmojiKey(obj.Key) {
 				continue
 			}
 			candidates = append(candidates, obj.Key)
@@ -213,7 +227,11 @@ func (r *OrphanReaper) claimedKeys(ctx context.Context, keys []string) (map[stri
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && r.log != nil {
+			r.log.Warn("Failed to close claimed keys rows", "error", closeErr)
+		}
+	}()
 	for rows.Next() {
 		var key string
 		if err := rows.Scan(&key); err != nil {

@@ -7,9 +7,10 @@
 // so it stores plaintext — defense-in-depth at the DB layer is
 // delegated to Postgres data-at-rest encryption.
 //
-// All call_event_payload INSERTs MUST go through insertCallEvent —
-// no raw INSERTs against the column from other call sites. This is
-// enforced by convention (Go has no compile-time invariant for it).
+// All call_event_payload INSERTs MUST go through insertCallEvent or
+// insertCompletedCallEvent — no raw INSERTs against the column from other
+// call sites. This is enforced by convention (Go has no compile-time
+// invariant for it).
 package dm
 
 import (
@@ -22,24 +23,36 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmvisibility"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/google/uuid"
 )
 
-// CallEventStatus is the terminal-state classification persisted in
-// call_event_payload.status. Values are matched 1:1 with the spec's
-// status enum + the renderer's CallEventMessage rendering branch.
+// CallEventStatus classifies a DM voice call. The terminal values are persisted
+// in call_event_payload.status; CallEventStarted and CallEventAnswered are live
+// states that exist only on the wire (#98). Values are matched 1:1 with the
+// renderer's CallEventMessage rendering branch.
 type CallEventStatus string
 
-// Call event status constants — discrete terminal-state values that
-// classify how a DM voice call ended. Renderer's CallEventMessage
-// component branches on these to choose the display string ("Voice
-// call — 5:23" for completed, "Missed voice call" for missed, etc.).
+// Call event status constants. The first group classifies how a DM voice
+// call ended; the live states below it describe a call in progress.
+// Renderer's CallEventMessage component branches on these to choose the
+// display string ("Voice call — 5:23" for completed, "Missed voice call"
+// for missed, etc.).
 const (
 	CallEventCompleted CallEventStatus = "completed"
 	CallEventMissed    CallEventStatus = "missed"
 	CallEventDeclined  CallEventStatus = "declined"
 	CallEventCanceled  CallEventStatus = "canceled"
 	CallEventFailed    CallEventStatus = "failed"
+
+	// Live states. Never persist these: released clients accept only the
+	// terminal values above in a stored row.
+	CallEventStarted  CallEventStatus = "started"
+	CallEventAnswered CallEventStatus = "answered"
+
+	// dmCallEventType is the WebSocket frame that carries a call's live state
+	// or its stored terminal row.
+	dmCallEventType = "dm_call_event"
 
 	// dmMessagesCallEventType is the dm_messages.type discriminator value
 	// for call-event rows. Matches the partial index in migration 000065
@@ -56,9 +69,56 @@ type CallEventPayload struct {
 	CallerUserID       uuid.UUID       `json:"caller_user_id"`
 	ParticipantUserIDs []uuid.UUID     `json:"participant_user_ids"`
 	StartedAt          time.Time       `json:"started_at"`
-	EndedAt            time.Time       `json:"ended_at"`
+	AnsweredAt         time.Time       `json:"answered_at,omitzero"`
+	EndedAt            time.Time       `json:"ended_at,omitzero"`
 	Status             CallEventStatus `json:"status"`
 	DurationSeconds    int             `json:"duration_seconds"`
+}
+
+// CallEventRow is one timeline entry for a DM voice call. MessageID is the call
+// ID, so the live states and the stored terminal row share one identity.
+type CallEventRow struct {
+	MessageID uuid.UUID        `json:"message_id"`
+	CreatedAt time.Time        `json:"created_at"`
+	Payload   CallEventPayload `json:"call_event_payload"`
+	// Respawned lists the participants whose hidden conversation this row
+	// revealed. The caller publishes them.
+	Respawned []uuid.UUID `json:"-"`
+}
+
+// Message builds the dm_call_event frame for a conversation's participants.
+func (r *CallEventRow) Message(convID uuid.UUID) websocket.OutgoingMessage {
+	return websocket.OutgoingMessage{
+		Type: dmCallEventType,
+		Data: map[string]any{
+			"conversation_id":    convID.String(),
+			"message_id":         r.MessageID.String(),
+			"created_at":         r.CreatedAt.UTC(),
+			"call_event_payload": r.Payload,
+		},
+	}
+}
+
+// liveCallEvent builds the wire-only entry for a ring that is pending (zero
+// answeredAt) or answered. It names only the caller: listing who was rung would
+// reveal which group members appear online.
+func liveCallEvent(callID, callerID uuid.UUID, startedAt, answeredAt time.Time) *CallEventRow {
+	status := CallEventStarted
+	if !answeredAt.IsZero() {
+		status = CallEventAnswered
+	}
+	return &CallEventRow{
+		MessageID: callID,
+		CreatedAt: startedAt.UTC(),
+		Payload: CallEventPayload{
+			RingID:             callID,
+			CallerUserID:       callerID,
+			ParticipantUserIDs: []uuid.UUID{callerID},
+			StartedAt:          startedAt.UTC(),
+			AnsweredAt:         answeredAt.UTC(),
+			Status:             status,
+		},
+	}
 }
 
 // CompletedCallSummary is the authoritative media-room snapshot emitted with
@@ -95,37 +155,50 @@ func (h *Handler) logCallEventFailure(message string, err error, attrs ...any) {
 // §6.1 edge case "Call-event insert on hang-up failure": if the DB insert
 // fails the caller logs and proceeds — the call has already ended; missing
 // a single history row is best-effort persistence, not a critical failure.
+//
+// The ring ID is the row ID, so a repeated terminal write is a no-op. The stored
+// row is published to participants after it commits.
 func (h *Handler) insertCallEvent(ctx context.Context, convID uuid.UUID, payload CallEventPayload) (err error) {
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal call event payload: %w", err)
 	}
 
-	var respawned []uuid.UUID
+	row := &CallEventRow{MessageID: payload.RingID, Payload: payload}
 	if err := withCallEventTransaction(ctx, h.db, "dm call event transaction", func(tx *sql.Tx) error {
 		windowSeconds, err := prepareCallEventInsert(ctx, tx, convID, payload.CallerUserID)
 		if err != nil {
 			return err
 		}
 		// Call-event metadata has no ciphertext epoch; 1 is only its schema placeholder.
-		var createdAt time.Time
-		if err := tx.QueryRowContext(ctx, `
+		err = tx.QueryRowContext(ctx, `
 			WITH timestamps AS (SELECT clock_timestamp() AS created_at)
 			INSERT INTO dm_messages
 			  (id, conversation_id, user_id, content, type, key_version, call_event_payload, created_at, expires_at)
 			SELECT $1, $2, $3, '', $4, 1, $5, timestamps.created_at,
 			       CASE WHEN $6::integer IS NULL THEN NULL ELSE timestamps.created_at + make_interval(secs => $6) END
 			FROM timestamps
+			ON CONFLICT (id) DO NOTHING
 			RETURNING created_at
-		`, uuid.New(), convID, payload.CallerUserID, dmMessagesCallEventType, payloadJSON, windowSeconds).Scan(&createdAt); err != nil {
+		`, row.MessageID, convID, payload.CallerUserID, dmMessagesCallEventType, payloadJSON, windowSeconds).Scan(&row.CreatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			row = nil
+			return nil
+		}
+		if err != nil {
 			return fmt.Errorf("insert dm_messages call_event row: %w", err)
 		}
-		respawned, err = dmvisibility.Respawn(ctx, tx, convID, createdAt)
+		row.Respawned, err = dmvisibility.Respawn(ctx, tx, convID, row.CreatedAt)
 		return err
 	}); err != nil {
 		return err
 	}
-	h.hub.PublishDMRespawn(convID, respawned)
+	if row == nil || h.hub == nil {
+		return nil
+	}
+	h.hub.PublishDMRespawn(convID, row.Respawned)
+	// Queued even if the request that ended the call is gone: the row is committed.
+	h.hub.BroadcastToDMMessageViewersContext(context.WithoutCancel(ctx), convID, row.MessageID, row.Message(convID))
 	return nil
 }
 
@@ -260,12 +333,13 @@ func insertCompletedCallEvent(
 	convID, messageID uuid.UUID,
 	payload CallEventPayload,
 	replaceExisting bool,
-) (respawned []uuid.UUID, err error) {
+) (*CallEventRow, error) {
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal completed call event payload: %w", err)
 	}
 
+	row := &CallEventRow{MessageID: messageID, Payload: payload}
 	err = withCallEventTransaction(ctx, db, "completed dm call event transaction", func(tx *sql.Tx) error {
 		windowSeconds, err := prepareCallEventInsert(ctx, tx, convID, payload.CallerUserID)
 		if err != nil {
@@ -301,36 +375,37 @@ func insertCompletedCallEvent(
 				RETURNING created_at
 			`
 		}
-		var createdAt time.Time
 		err = tx.QueryRowContext(
 			ctx, query, messageID, convID, payload.CallerUserID,
 			dmMessagesCallEventType, payloadJSON, payload.EndedAt, windowSeconds,
-		).Scan(&createdAt)
+		).Scan(&row.CreatedAt)
 		if errors.Is(err, sql.ErrNoRows) {
+			row = nil
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("insert completed call event row: %w", err)
 		}
-		respawned, err = dmvisibility.Respawn(ctx, tx, convID, createdAt)
+		row.Respawned, err = dmvisibility.Respawn(ctx, tx, convID, row.CreatedAt)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return respawned, nil
+	return row, nil
 }
 
 // InsertCompletedCallEvent persists one idempotent completed-call row from the
 // media plane's terminal room snapshot. The server-authoritative call ID doubles
 // as the message ID, so duplicate NATS delivery cannot create duplicate history.
-// It returns the participants the row respawned; the caller publishes them.
+// It returns the stored row for the caller to publish, or nil when nothing was
+// written.
 func InsertCompletedCallEvent(
 	ctx context.Context,
 	db *sql.DB,
 	convID uuid.UUID,
 	summary CompletedCallSummary,
-) ([]uuid.UUID, error) {
+) (*CallEventRow, error) {
 	// room_empty is authoritative even when best-effort history persistence
 	// fails. Never let an insert error retain the short-lived local handoff and
 	// block a later call until its timer expires.
@@ -369,7 +444,7 @@ func InsertCompletedCallEventForDMHeartbeat(
 	db *sql.DB,
 	convID, callID, ringID, callerUserID uuid.UUID,
 	endedAt time.Time,
-) ([]uuid.UUID, error) {
+) (*CallEventRow, error) {
 	if callID == uuid.Nil || callerUserID == uuid.Nil || endedAt.IsZero() {
 		return nil, fmt.Errorf("invalid completed heartbeat call identity")
 	}
@@ -408,7 +483,7 @@ func InsertCompletedCallEventForDMHeartbeat(
 // recover history only when live presence still exists and no exact shared call
 // owns the conversation. New callers must prefer InsertCompletedCallEvent
 // because voice.left may already have erased those rows.
-func InsertCompletedCallEventForDMRoom(ctx context.Context, db *sql.DB, convID uuid.UUID) ([]uuid.UUID, error) {
+func InsertCompletedCallEventForDMRoom(ctx context.Context, db *sql.DB, convID uuid.UUID) (*CallEventRow, error) {
 	accepted, hasAccepted := lookupAcceptedDMCallForConversation(convID)
 	if hasAccepted {
 		// A terminal event must release short-lived caller correlation even when
@@ -445,7 +520,11 @@ func InsertCompletedCallEventForDMRoom(ctx context.Context, db *sql.DB, convID u
 		Status:             CallEventCompleted,
 		DurationSeconds:    int(endedAt.Sub(startedAt).Seconds()),
 	}
-	return insertCompletedCallEvent(ctx, db, convID, uuid.New(), payload, false)
+	messageID := ringID
+	if messageID == uuid.Nil {
+		messageID = uuid.New()
+	}
+	return insertCompletedCallEvent(ctx, db, convID, messageID, payload, false)
 }
 
 // callEventCanceled constructs a CallEventPayload for the caller-canceled

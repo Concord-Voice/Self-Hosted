@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	redisKeyPasskeyLoginSession = "passkey_login:%s"
+	redisKeyPasskeyLoginSession = "passkey_login:%s" // #nosec G101 -- Redis key prefix, not a credential
 	redisKeyPasskeyTokenUsed    = "passkey_login_token_used:%s"
 	passkeyLoginSessionTTL      = 2 * time.Minute
 	passkeyLoginTokenTTL        = 5 * time.Minute

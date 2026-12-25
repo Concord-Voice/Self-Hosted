@@ -45,7 +45,7 @@ func TestBackupEmailsAndMaturity(t *testing.T) {
 
 		tx, err := ts.DB.BeginTx(context.Background(), nil)
 		require.NoError(t, err)
-		defer tx.Rollback()
+		defer func() { _ = tx.Rollback() }()
 
 		require.NoError(t, accountguard.MatureSetupCredentialsTx(context.Background(), tx, user.ID, time.Now()))
 		require.NoError(t, tx.Commit())

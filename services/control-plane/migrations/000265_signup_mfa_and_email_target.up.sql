@@ -1,4 +1,4 @@
--- 000261_signup_mfa_and_email_target.up.sql
+-- 000265_signup_mfa_and_email_target.up.sql
 -- Mandatory MFA at sign-up gate (setup_completed_at), Postgres email-MFA
 -- state/target, and explicit Terms/Privacy acceptance timestamps (#110).
 
@@ -17,11 +17,13 @@ SET setup_completed_at = COALESCE(created_at, '1970-01-01Z')
 WHERE setup_completed_at IS NULL;
 
 ALTER TABLE users
-    DROP CONSTRAINT IF EXISTS users_email_mfa_target_fkey,
     ADD CONSTRAINT users_email_mfa_target_fkey
         FOREIGN KEY (email_mfa_target_id, id)
         REFERENCES user_backup_emails (id, user_id)
-        ON DELETE SET NULL (email_mfa_target_id);
+        ON DELETE SET NULL (email_mfa_target_id) NOT VALID;
+
+ALTER TABLE users
+    VALIDATE CONSTRAINT users_email_mfa_target_fkey;
 
 ALTER TABLE pending_registrations
     ADD COLUMN IF NOT EXISTS terms_accepted   BOOLEAN NOT NULL DEFAULT FALSE,

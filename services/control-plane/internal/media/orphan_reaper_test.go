@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -213,7 +214,7 @@ func TestOrphanSweepScopePreservesFixedKeyAssets(t *testing.T) {
 	res, err := reaper.SweepOrphans(context.Background())
 	require.NoError(t, err)
 
-	assert.Equal(t, []string{"attachments/", "feedback-screenshots/"}, store.listPrefixes,
+	assert.Equal(t, []string{"attachments/", "feedback-screenshots/", "emojis/"}, store.listPrefixes,
 		"the listing itself must be scoped; filtering afterwards is not the same guarantee")
 	assert.Equal(t, 0, res.Listed)
 	assert.Empty(t, store.deleted, "tier-1 profile media is never an orphan-reaper candidate")
@@ -265,4 +266,78 @@ func TestOrphanSweepFailsClosedOnListError(t *testing.T) {
 	_, err := reaper.SweepOrphans(context.Background())
 	require.Error(t, err)
 	assert.Empty(t, store.deleted)
+}
+
+func seedEmojiRow(t *testing.T, ts *testhelpers.TestServer, serverID, emojiID, name string, backend *string) string {
+	t.Helper()
+	key := "emojis/" + serverID + "/" + emojiID
+	_, err := ts.DB.Exec(`
+		INSERT INTO server_emojis (
+			id, server_id, name, storage_key, storage_backend,
+			mime_type, file_size, width, height, is_animated
+		)
+		VALUES ($1, $2, $3, $4, $5, 'image/png', 100, 64, 64, FALSE)
+	`, emojiID, serverID, name, key, backend)
+	require.NoError(t, err)
+	return key
+}
+
+func TestOrphanSweepEmojis_ReapsUnclaimedAndFiltersMalformedKeys(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	owner := ts.CreateTestUser(t, "orphanemoji1")
+	serverID := ts.CreateTestServer(t, owner.ID, "Orphan Emoji Server")
+
+	claimedID := uuid.NewString()
+	orphanID := uuid.NewString()
+	claimedKey := seedEmojiRow(t, ts, serverID, claimedID, "claimed", nil)
+	orphanKey := "emojis/" + serverID + "/" + orphanID
+
+	malformed := []string{
+		"emojis/",
+		"emojis/" + serverID,
+		"emojis/" + strings.ToUpper(serverID) + "/" + uuid.NewString(),
+		"emojis/" + serverID + "/" + strings.ToUpper(uuid.NewString()),
+		"emojis/" + serverID + "/" + uuid.NewString() + "/extra",
+		"emojis/not-a-uuid/" + uuid.NewString(),
+	}
+
+	all := append([]string{claimedKey, orphanKey}, malformed...)
+	store := &fakeOrphanStore{objects: objectsFor(all...)}
+	reaper := media.NewOrphanReaper(ts.DB, store, string(storage.LegacyBackendID), logger.New("test"))
+
+	res, err := reaper.SweepOrphans(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 2, res.Listed, "only valid canonical emojis/<uuid>/<uuid> keys should be candidates")
+	assert.Equal(t, 1, res.Orphaned)
+	assert.Equal(t, 1, res.Reaped)
+	assert.Equal(t, 0, res.Failed)
+	assert.Equal(t, []string{orphanKey}, store.deleted)
+	assert.False(t, store.listCutoff.IsZero())
+}
+
+func TestOrphanSweepEmojis_IsPairKeyedByBackend(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	owner := ts.CreateTestUser(t, "orphanemoji2")
+	serverID := ts.CreateTestServer(t, owner.ID, "Orphan Emoji Backend Server")
+
+	const r2Backend = "r2-emojis"
+	backend := r2Backend
+	emojiID := uuid.NewString()
+	key := seedEmojiRow(t, ts, serverID, emojiID, "r2only", &backend)
+
+	// Legacy sweep sees no matching claim on NULL backend -> reaps.
+	legacyStore := &fakeOrphanStore{objects: objectsFor(key)}
+	legacyReaper := media.NewOrphanReaper(ts.DB, legacyStore, string(storage.LegacyBackendID), logger.New("test"))
+	res, err := legacyReaper.SweepOrphans(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Reaped)
+	assert.Equal(t, []string{key}, legacyStore.deleted)
+
+	// Matching backend sweep spares the claimed key.
+	r2Store := &fakeOrphanStore{objects: objectsFor(key)}
+	r2Reaper := media.NewOrphanReaper(ts.DB, r2Store, r2Backend, logger.New("test"))
+	res2, err := r2Reaper.SweepOrphans(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 0, res2.Orphaned)
+	assert.Empty(t, r2Store.deleted)
 }

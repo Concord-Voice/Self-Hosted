@@ -40,11 +40,15 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Account authority:** the control plane reads the authority's list of accounts whose key change is pending or disputed, and verifies each account's head. A new security event, `authority_head_refused`, reports a head that does not verify. It is raised at most once a minute, and it holds no account id.
 - **Account authority:** `POST /api/v1/authority/relay` accepts a cancel of a pending root key change from a client that may be signed out, and forwards it to the authority when the account's current root signed it. The route has no session and answers every body the same way, so it does not show which accounts have a pending change. Without the account authority client it answers `404`. No key change can be pending yet, so the route forwards nothing in this release.
 - **Updates:** Added gated SaaS Pilot update ticket issuance (`POST /api/v1/updates/pilot/ticket`) and single-use presigned asset delivery (`GET /api/v1/updates/pilot/{filename}`) backed by a dedicated private R2 bucket (fails closed on self-hosted and free accounts).
+- **Direct messages:** the server reports when a direct message call starts and when it is answered, so an app can show one history line that follows the call. The new `dm_call_event` WebSocket event and the `call_event` field of the voice participants route carry these states. They are not stored, and older apps ignore them. Missed, declined and canceled calls now use the call's own ID as the history row ID, so a repeated end cannot add a second row.
 - **Feedback:** The server can file feedback issues as a GitHub App instead of with a personal access token. Set `FEEDBACK_APP_CLIENT_ID`, `FEEDBACK_APP_INSTALLATION_ID` and `FEEDBACK_APP_PRIVATE_KEY_B64`, and remove `FEEDBACK_PAT`; setting both, only some of the App values, or App values without `FEEDBACK_REPO`, stops startup. The self-host bundle still uses `FEEDBACK_PAT`.
+- **Servers:** Added custom server emojis (PNG, JPEG, WebP, and animated GIF across all tiers, up to 100/250/350/500 on Groundspeed/Mach 1/Mach 2/Mach 3 and uncapped on self-hosted) with downgrade disable-excess enforcement, step-up MFA on emoji mutations, and `custom:<uuid>` message reactions across channels and DMs.
 
 ### Changed
 
-- **Feedback:** The hosted service now deletes a bug report's screenshot 180 days after upload, including screenshots it already holds. The image in the report then stops loading. Self-hosted servers keep theirs.
+- **Account authority:** the server now has a permanent server id, which it makes on its first start after this update. That start stops when accounts are still bound to an account authority but `ACCOUNT_AUTHORITY_URLS` is not set: set the four `ACCOUNT_AUTHORITY_*` variables again and restart.
+- **Phone verification:** All addresses in one IPv6 /64 network now share one limit for sending and checking codes.
+- **Feedback:** The hosted service now deletes a bug report's screenshot 72 hours after upload, once the feedback repository holds its own copy. The report then shows the copy, which is public and permanent, so it also outlives the account. A screenshot that never got a copy is deleted after 180 days. This includes screenshots it already holds. Self-hosted servers keep theirs.
 - **Recovery:** Setting up a new Recovery Circle, or changing a saved one, is now paused, as Recovery Circle recovery already was. A saved one is kept and still shown, and the API can still delete it. API: `PUT /api/v1/mfa/recovery-circle` answers `503` `recovery_circle_paused` and stores nothing.
 - **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 
@@ -54,6 +58,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
+- **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
 - **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.
 - **Storage:** The hosted service's disk space check for files written to MinIO can now read MinIO's own volume instead of the main disk (`STORAGE_DISK_PATH`).
 - **Encryption:** A pending key request in a group DM is now deleted when its requester leaves or is removed, and the pending list no longer offers a request from someone who is not in the DM.
@@ -71,6 +76,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Security
 
+- **Feedback:** When GitHub's answer to a feedback report cannot be parsed, the server's log line no longer includes a GitHub credential that the answer repeats.
 - **Server:** The control plane and the ops agent no longer write the password or token from `NATS_URL` into their logs when they reconnect to NATS. The reconnect line now names only the server's host and port. A default install has no credentials in `NATS_URL` and was not affected. If yours had them, treat earlier control-plane and ops-agent logs as holding them, and rotate the credential.
 - **Server:** A NATS server can no longer write lines of its own into the control plane's log. The disconnect, reconnect and error lines now quote the text and the address that the server supplied, on the voice command connection too.
 

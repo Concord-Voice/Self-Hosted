@@ -736,8 +736,10 @@ paths:
                 $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
         '429':
-          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After. A rate-limit response never extends the accepted delivery operation or authorizes an immediate retry.
+          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After. `code` is `phone_rate_limited` when the provider itself refused the send. A rate-limit response never extends the accepted delivery operation or authorizes an immediate retry.
           headers:
             Retry-After:
               description: Seconds from receipt. Wait until the later of this delay and the retry_after deadline from the last accepted send.
@@ -747,7 +749,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneSendError'
         '503':
           description: Durable phone state or the provider is unavailable. No phone proof or session authority is granted.
           content:
@@ -7406,7 +7408,9 @@ paths:
       summary: Cancel a DM voice call ring
       description: 'Cancel a pending ring before any callee accepts. Only the ring initiator may
 
-        cancel; broadcasts dm_voice_call_canceled to the conversation.
+        cancel; broadcasts dm_voice_call_canceled to the conversation, and a
+
+        dm_call_event when the history row is stored.
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -7629,6 +7633,51 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/VoiceParticipant'
+                  call_event:
+                    description: >-
+                      The conversation's rung call while it is live. `null` confirms that
+                      no rung call is live. The field is absent when the server cannot say,
+                      and the client then keeps what it has.
+                    type: object
+                    nullable: true
+                    required: [message_id, created_at, call_event_payload]
+                    properties:
+                      message_id:
+                        type: string
+                        format: uuid
+                        description: The call ID. The stored row uses the same ID when the call ends.
+                      created_at:
+                        type: string
+                        format: date-time
+                      call_event_payload:
+                        type: object
+                        required: [ring_id, caller_user_id, participant_user_ids, started_at, status, duration_seconds]
+                        properties:
+                          ring_id:
+                            type: string
+                            format: uuid
+                          caller_user_id:
+                            type: string
+                            format: uuid
+                          participant_user_ids:
+                            type: array
+                            description: Only the caller while the call is live.
+                            items:
+                              type: string
+                              format: uuid
+                          started_at:
+                            type: string
+                            format: date-time
+                          answered_at:
+                            type: string
+                            format: date-time
+                            description: Present once the call is answered.
+                          status:
+                            type: string
+                            enum: [started, answered]
+                          duration_seconds:
+                            type: integer
+                            description: Always 0 while the call is live.
         '400':
           description: Invalid conversation ID
           content:
@@ -7656,6 +7705,8 @@ paths:
         Invisible, missing, unknown, or unavailable presence is treated as offline and
 
         receives no invitation. Only one ring may be pending per conversation at a time.
+
+        Also sends dm_call_event with status started to every participant.
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -8667,7 +8718,7 @@ paths:
                     Publication outcomes remain recordable after account deletion.
                     Confirmed published images
                     remain retained. On SaaS, every submitted screenshot, including a
-                    permanently retained one, is deleted 180 days after upload. Unresolved publication pins become permanently retained
+                    permanently retained one, is deleted 72 hours after upload once the feedback repository holds a copy, and after 180 days without one. Unresolved publication pins become permanently retained
                     and eligible for offload at a separate retained_at deadline, 72 hours
                     from the first unresolved pending-to-pinned transition, without
                     claiming publication success. Later pins do not extend this deadline.
@@ -11047,7 +11098,7 @@ paths:
         Pending images are read from PostgreSQL. Abandoned uploads expire after
         72 hours. Published or retained images remain readable from PostgreSQL
         until offload is confirmed. On SaaS, a submitted image returns 404 once
-        it is deleted, 180 days after upload. Remote reads use the row''s storage_backend,
+        it is deleted, 72 hours after upload once the feedback repository holds a copy (180 days without one). Remote reads use the row''s storage_backend,
         which selects the private bucket; unavailable backends return 503.
         Responses use Cache-Control: no-store, though external issue image caches
         may retain copies.
@@ -11164,6 +11215,72 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '503':
           description: Media storage not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /media/emojis/{server_id}/{emoji_id}:
+    get:
+      tags:
+      - Media
+      summary: Get a custom server emoji image
+      operationId: mediaProxyServerEmoji
+      description: 'Public Tier 1 image proxy — custom emojis are surfaced across servers via PermUseExternalEmoji; the unguessable UUID gates discovery.
+
+        Rate limit: 300 requests per minute (IP-based).
+
+        '
+      security: []
+      parameters:
+      - name: server_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Server UUID
+      - name: emoji_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Custom emoji UUID
+      responses:
+        '200':
+          description: Custom emoji image stream (image/png or image/gif)
+          headers:
+            Cache-Control:
+              description: public, max-age=86400, immutable
+              schema:
+                type: string
+            X-Content-Type-Options:
+              description: nosniff
+              schema:
+                type: string
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/gif:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid server ID or emoji ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Emoji not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Object storage not configured or unavailable
           content:
             application/json:
               schema:
@@ -11802,6 +11919,8 @@ paths:
         It is plaintext. The returned unguessable media path (`/api/v1/media/feedback-screenshots/<uuid>`)
         is public immediately after upload, including before issue submission. Anyone with that media URL can
         fetch the image; the client passes it to POST /feedback as attachments[].url for public issue embeds.
+        On SaaS, the feedback repository then keeps its own copy, which is public and permanent
+        and outlives the account.
 
         On SaaS, uploads are refused before staging the image (HTTP 507) when the
         disk that holds PostgreSQL is 90% full or more. Before it offloads to the
@@ -11830,7 +11949,8 @@ paths:
         charged in PostgreSQL pending operator reconciliation. The storage SDK
         may retry internally, so this is not a physical object-version limit.
         Submitted screenshots remain available and count toward retained storage
-        after offload. On SaaS they are deleted 180 days after upload: the URL then
+        after offload. On SaaS they are deleted 72 hours after upload once the feedback
+        repository holds a copy, and after 180 days without one: the URL then
         answers 404, and the stored object is removed by the next daily sweep.
         A self-hosted instance keeps them until the account is erased. The returned public URL remains the same throughout.
 
@@ -11880,7 +12000,8 @@ paths:
             when abandoned screenshots expire after 72 hours; staged-byte allowance
             can also recover after confirmed offload. Retained published images
             continue to count toward retained object and byte allowances until they
-            are deleted (on SaaS, 180 days after upload).
+            are deleted (on SaaS, 72 hours after upload once copied to the feedback
+            repository, and after 180 days otherwise).
           headers:
             Retry-After:
               description: Seconds until the route rate-limit window resets, when rate-limited
@@ -12635,8 +12756,8 @@ paths:
               properties:
                 emoji:
                   type: string
-                  maxLength: 32
-                  description: Emoji sequence (max 32 bytes; must contain a non-ASCII rune, no letters/digits/whitespace)
+                  maxLength: 64
+                  description: Unicode emoji sequence (max 32 bytes) or canonical custom:<uuid> token (43 bytes)
       responses:
         '200':
           description: Reaction toggled
@@ -12654,6 +12775,18 @@ paths:
                     $ref: '#/components/schemas/ReactionSummary'
         '400':
           description: Invalid message ID, request body, or emoji
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions, timed out, emoji unavailable due to tier downgrade, or external emoji forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Message or custom emoji not found
           content:
             application/json:
               schema:
@@ -13316,12 +13449,20 @@ paths:
                 $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
         '429':
-          description: Local settings, send, or route budget refused the request
+          description: Local settings, send, or route budget refused the request. `code` is `phone_rate_limited` when the provider itself refused the send.
+          headers:
+            Retry-After:
+              description: Seconds to wait before another send.
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneSendError'
         '503':
           description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
           content:
@@ -13394,12 +13535,20 @@ paths:
                 $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
         '429':
-          description: The cooldown or cumulative send budget refused the retry
+          description: The cooldown or cumulative send budget refused the retry. `code` is `phone_rate_limited` when the provider itself refused the send.
+          headers:
+            Retry-After:
+              description: Seconds to wait before another send.
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneSendError'
         '503':
           description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
           content:
@@ -15492,6 +15641,9 @@ paths:
                   - servers.directory_rotate_invite
                   - servers.afterburner_pool_create
                   - servers.afterburner_pool_cancel
+                  - servers.emoji_create
+                  - servers.emoji_update
+                  - servers.emoji_delete
       responses:
         '200':
           description: WebAuthn assertion options (CredentialAssertion)
@@ -18961,6 +19113,233 @@ paths:
                 $ref: '#/components/schemas/SuccessMessage'
         '400':
           $ref: '#/components/responses/BadRequest'
+  /servers/{id}/emojis:
+    get:
+      tags:
+      - Servers
+      summary: List custom emojis for a server
+      operationId: listServerEmojis
+      description: 'List all custom emojis for a server ordered by creation time, with live tier availability.
+
+        Rate limit: 60 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Server custom emojis
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerEmojiListResponse'
+        '400':
+          description: Invalid server ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Not a server member
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      tags:
+      - Servers
+      summary: Upload a custom server emoji
+      operationId: createServerEmoji
+      description: 'Upload and process a custom server emoji (PNG/JPEG/WebP/GIF, resized to fit 128x128). Requires PermManageServer and inline MFA confirmation when enabled.
+
+        Rate limit: 10 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+              - file
+              - name
+              properties:
+                file:
+                  type: string
+                  format: binary
+                name:
+                  type: string
+                  pattern: '^[a-z0-9_]{2,32}$'
+                mfa_code:
+                  type: string
+      responses:
+        '201':
+          description: Created custom emoji
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  emoji:
+                    $ref: '#/components/schemas/ServerEmoji'
+                required:
+                - emoji
+        '400':
+          description: Invalid input or unsupported image
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions, tier cap reached, or MFA required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Emoji name already taken in this server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Upload or processed image exceeds size limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Object storage unavailable or GIF processing busy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /servers/{id}/emojis/{emoji_id}:
+    patch:
+      tags:
+      - Servers
+      summary: Rename a custom server emoji
+      operationId: updateServerEmoji
+      description: 'Rename a custom server emoji. Requires PermManageServer and inline MFA confirmation when enabled.
+
+        Rate limit: 10 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      - name: emoji_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Emoji UUID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateServerEmojiRequest'
+      responses:
+        '200':
+          description: Updated custom emoji
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  emoji:
+                    $ref: '#/components/schemas/ServerEmoji'
+                required:
+                - emoji
+        '400':
+          description: Invalid IDs, request body, or emoji name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions or MFA required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Server or emoji not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Emoji name already taken in this server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags:
+      - Servers
+      summary: Delete a custom server emoji
+      operationId: deleteServerEmoji
+      description: 'Delete a custom server emoji. Requires PermManageServer and inline MFA confirmation when enabled.
+
+        Rate limit: 10 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      - name: emoji_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Emoji UUID
+      responses:
+        '200':
+          description: Deleted custom emoji
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted:
+                    type: boolean
+                  emoji_id:
+                    type: string
+                    format: uuid
+                required:
+                - deleted
+                - emoji_id
+        '400':
+          description: Invalid IDs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient permissions or MFA required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Server or emoji not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /servers/{id}/vanity-invite:
     get:
       tags:
@@ -21828,6 +22207,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /users/me/emojis:
+    get:
+      tags:
+      - Users
+      summary: List custom emojis across all joined servers
+      operationId: listMyServerEmojis
+      description: 'Returns custom emojis grouped by server for all joined servers that have at least one emoji, with live availability.
+
+        Rate limit: 30 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Custom emojis grouped by server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEmojiListResponse'
   /users/me/keys:
     get:
       tags:
@@ -24070,6 +24469,8 @@ paths:
 
         | `dm_voice_state_update` | `conversation_id`, `action`, `user_id`, `username`, `display_name`, `call_id`, optional v2 fields (`avatar_url`, mute/video/screen flags, `joined_at`, `connection_state`, `disconnected_at`, `disconnect_expires_at`, `reclaimed`, `event_ts_us`) | DM voice call state delta; `action: "soft_disconnected"` is delivered only to `?voice_roster_v2=1` connections |
 
+        | `dm_call_event` | `conversation_id`, `message_id`, `created_at`, `call_event_payload` | One DM call''s timeline entry. `message_id` is the call ID and stays the same for the whole call. `call_event_payload.status` is `started` or `answered` while a rung call is live; all participants receive these states, and they are never stored. A terminal status (`completed`, `missed`, `declined`, `canceled`, `failed`) is sent only after that row is stored, and only to participants who can see it. Clients that do not know this event ignore it |
+
         | `unread_notify` | `channel_id`, `server_id` | Unread notification |
 
         | `profile_updated` | `user_id`, `username`, `display_name`, `avatar_url`, `header_image_url`, `color_scheme`, `server_tag`, `badge_server_id` (self-only) | Profile changed (including server-tag badge updates, clears, revocations, or edits); delivered to the owner and accepted friends, shared-server peers and current DM co-participants unless either account blocked the other. `badge_server_id` (UUID or `null`) is included only on self-targeted frames and is never emitted to peers |
@@ -24511,6 +24912,17 @@ components:
               error_code:
                 type: string
                 enum: [voice_command_queue_full]
+    PhoneSendRefused:
+      description: >-
+        The provider refused the send, and no code was sent. A refused first
+        send frees the number. A refused retry keeps the earlier code and its
+        reservation. The attempt counts against the send budget. `code` names what the caller
+        can do next: use another number, use another route, try later, or
+        reply START to the sender after an opt-out.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PhoneSendError'
     PhoneRequestTooLarge:
       description: The request body exceeds 16 KiB.
       content:
@@ -30191,6 +30603,129 @@ components:
       required:
       - user_id
       - username
+    CustomEmojiSummary:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        server_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        url:
+          type: string
+        is_animated:
+          type: boolean
+      required:
+      - id
+      - server_id
+      - name
+      - url
+      - is_animated
+    ServerEmoji:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        server_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        url:
+          type: string
+        mime_type:
+          type: string
+          enum:
+          - image/png
+          - image/gif
+        file_size:
+          type: integer
+        width:
+          type: integer
+        height:
+          type: integer
+        is_animated:
+          type: boolean
+        available:
+          type: boolean
+        uploader_id:
+          type: string
+          format: uuid
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - server_id
+      - name
+      - url
+      - mime_type
+      - file_size
+      - width
+      - height
+      - is_animated
+      - available
+      - created_at
+      - updated_at
+    ServerEmojiListResponse:
+      type: object
+      properties:
+        emojis:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServerEmoji'
+        count:
+          type: integer
+        limit:
+          type: integer
+      required:
+      - emojis
+      - count
+      - limit
+    UserEmojiListResponse:
+      type: object
+      properties:
+        servers:
+          type: array
+          items:
+            type: object
+            properties:
+              server_id:
+                type: string
+                format: uuid
+              limit:
+                type: integer
+              count:
+                type: integer
+              emojis:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ServerEmoji'
+            required:
+            - server_id
+            - limit
+            - count
+            - emojis
+      required:
+      - servers
+    UpdateServerEmojiRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          pattern: '^[a-z0-9_]{2,32}$'
+        mfa_code:
+          type: string
+      required:
+      - name
     ReactionSummary:
       type: object
       properties:
@@ -30205,6 +30740,8 @@ components:
         me:
           type: boolean
           description: True when the requesting user has this reaction
+        custom_emoji:
+          $ref: '#/components/schemas/CustomEmojiSummary'
       required:
       - emoji
       - count
@@ -30559,6 +31096,16 @@ components:
             type: string
             enum: [text, whatsapp]
           description: Current consented routes that the server will recheck before delivery.
+    PhoneSendError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          enum: [phone_number_unsupported, phone_route_unavailable, phone_temporarily_blocked, phone_opted_out, phone_rate_limited]
+          description: Present when the provider refused the send. `phone_rate_limited` is returned only with 429, and the others only with 422.
     PhoneMFAEnrollmentUnavailable:
       allOf:
       - $ref: '#/components/schemas/Error'

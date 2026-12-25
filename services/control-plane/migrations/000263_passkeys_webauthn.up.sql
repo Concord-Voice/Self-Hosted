@@ -1,4 +1,4 @@
--- 000259_passkeys_webauthn.up.sql
+-- 000263_passkeys_webauthn.up.sql
 -- Add passkey metadata and WebAuthn backup flags to user_mfa_webauthn (#109, C7).
 -- UserVerified is never latched in storage; it is evaluated per live assertion.
 
@@ -11,6 +11,8 @@ ALTER TABLE user_mfa_webauthn
     ADD COLUMN IF NOT EXISTS credential_algorithm INTEGER;
 
 ALTER TABLE user_mfa_webauthn
-    DROP CONSTRAINT IF EXISTS user_mfa_webauthn_backup_flags_check,
     ADD CONSTRAINT user_mfa_webauthn_backup_flags_check
-        CHECK (backup_eligible OR NOT backup_state);
+        CHECK (backup_eligible OR NOT backup_state) NOT VALID;
+
+ALTER TABLE user_mfa_webauthn
+    VALIDATE CONSTRAINT user_mfa_webauthn_backup_flags_check;
