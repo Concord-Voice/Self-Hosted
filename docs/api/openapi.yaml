@@ -550,7 +550,7 @@ paths:
       description: 'Revoke the selected logical login family, including all its refresh and access tokens. Before HTTP 200 the server synchronously fences and closes the family''s control WebSockets; a failed close does not fail the committed logout and is retried by the durable owner, which also carries voice-disconnect obligations. HTTP 200 does not assert native media closure. Only a bearer in the selected family is locally blacklisted.
 
         Explicit X-Refresh-Token and X-Session-ID credentials take precedence over the
-        refresh-token cookie, in that order. With none of those, a valid bearer selects its own family. An invalid explicit target never falls through. X-Session-ID needs either a valid same-user bearer or an exact ambient refresh-cookie hash match for that SID.
+        refresh-token cookie, in that order. With none of those, a valid bearer selects its own family. An invalid explicit target never falls through. X-Session-ID needs either a valid bearer in that same logical login family or an exact ambient refresh-cookie hash match for that SID; a bearer from a different login family is refused with 403 (`invalid_logout_target`).
         Explicit refresh/bearer cleanup never expires an ambient cookie; cookie-authorized
         cleanup expires it only when the database row matched.
 
@@ -570,7 +570,7 @@ paths:
       - name: X-Session-ID
         in: header
         required: false
-        description: SID selecting its whole logical login family when X-Refresh-Token is absent. Requires a valid same-user bearer or an ambient refresh cookie matching this exact SID.
+        description: SID selecting its whole logical login family when X-Refresh-Token is absent. Requires a valid bearer in that same logical login family or an ambient refresh cookie matching this exact SID.
         schema:
           type: string
           format: uuid
@@ -587,6 +587,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '403':
+          description: The supplied bearer belongs to a different logical login family than `X-Session-ID` (`invalid_logout_target`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorCode'
         '500':
           description: Internal family-authority contract failure.
           content:
@@ -15441,7 +15447,8 @@ paths:
       tags:
       - MFA
       summary: Delete a WebAuthn credential
-      description: 'Removes a registered security key. Requires password confirmation.
+      description: 'Removes a registered security key. Requires fresh password confirmation
+        and a valid enrolled MFA proof when MFA is enabled.
 
         Returns the remaining credential IDs so the client can update the authenticator.
 
@@ -15475,6 +15482,9 @@ paths:
               properties:
                 password:
                   type: string
+                mfa_code:
+                  type: string
+                  description: Current enrolled MFA factor proof (TOTP, backup code, or inline WebAuthn token), required when MFA is enabled.
       responses:
         '200':
           description: Credential deleted
@@ -15497,12 +15507,14 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '403':
           description: >-
-            Wrong password. The body is the step-up seam's exact refusal,
-            `Invalid password`, which clients match to mark the password field.
+            Fresh step-up refused: wrong password (`Invalid password`), missing
+            or invalid MFA proof (`mfa_required` / `Invalid MFA code`), or
+            step-up required. The body follows the step-up seam's refusal shape
+            so clients know which factor to prompt for.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/StepUpError'
         '404':
           description: Credential not found
           content:
@@ -15531,6 +15543,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/StepUpAttemptsExhausted'
+        '503':
+          $ref: '#/components/responses/StepUpBudgetUnavailable'
         '500':
           description: The credential could not be deleted, or the account MFA flags could not be updated. The delete and the flags write are one transaction, so nothing changed; it is safe to retry.
           content:
@@ -21049,6 +21065,8 @@ paths:
       - Servers
       summary: Confirm a pending ownership transfer
       description: 'Complete a pending ownership transfer early. Owner only.
+        Requires fresh password proof and the current enrolled MFA factor when
+        MFA is enabled, verified inside the transfer coordinator transaction.
 
         Rate limit: 3 requests per minute.
 
@@ -21058,6 +21076,21 @@ paths:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - password
+              properties:
+                password:
+                  type: string
+                  format: password
+                mfa_code:
+                  type: string
+                  description: Current enrolled MFA factor proof (TOTP, backup code, or inline WebAuthn token), required when MFA is enabled.
       responses:
         '200':
           description: Ownership transferred
@@ -21081,11 +21114,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Only the server owner can confirm the transfer
+          description: Only the server owner can confirm the transfer, or fresh step-up proof was refused (wrong password, missing or invalid MFA code).
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/StepUpError'
         '404':
           description: Server not found or no pending transfer to confirm
           content:
@@ -21098,6 +21131,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '423':
+          description: The account is locked after repeated wrong passwords (`error_code` `account_locked`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/StepUpAttemptsExhausted'
+        '503':
+          $ref: '#/components/responses/StepUpBudgetUnavailable'
   /servers/{id}/unread:
     get:
       tags:
@@ -23992,11 +24035,13 @@ paths:
       - Users
       summary: Update SSO security flags
       operationId: patchSecuritySettings
-      description: 'Flip the SSO-related security flags. Any change requires passphrase
-
-        confirmation. Disabling password login is refused (`would_lock_out`)
-
-        when no SSO identity is linked.
+      description: 'Flip the SSO-related security flags. Turning `trust_sso_security`
+        off alone is an ungated strengthening and requires no passphrase.
+        Setting `trust_sso_security: true` requires fresh `current_passphrase`
+        confirmation and `mfa_code` when MFA is enabled, verified under the user
+        row lock. Any other change requires `current_passphrase`. Supplying
+        `step_up_token` is refused (`invalid_request`). Disabling password login
+        is refused (`would_lock_out`) when no SSO identity is linked.
 
         Self-hosted instances require password login and refuse true with
         password_login_required_self_hosted, even when an SSO identity is linked.
@@ -24017,8 +24062,6 @@ paths:
           application/json:
             schema:
               type: object
-              required:
-              - current_passphrase
               properties:
                 password_login_disabled:
                   type: boolean
@@ -24026,7 +24069,10 @@ paths:
                   type: boolean
                 current_passphrase:
                   type: string
-                  description: Current account passphrase (always required)
+                  description: Current account passphrase. Required for all changes except disabling `trust_sso_security` alone.
+                mfa_code:
+                  type: string
+                  description: Current enrolled MFA factor proof (TOTP, backup code, or inline WebAuthn token), required when `trust_sso_security` is set to `true` and MFA is enabled.
       responses:
         '200':
           description: Flags updated
@@ -24038,7 +24084,7 @@ paths:
                   ok:
                     type: boolean
         '400':
-          description: Malformed body (`invalid_request`), no fields supplied (`no_fields`), or disabling
+          description: Malformed body or forbidden `step_up_token` (`invalid_request`), no fields supplied (`no_fields`), or disabling
             password would lock the user out (`would_lock_out`)
           content:
             application/json:
@@ -24051,11 +24097,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorCode'
         '403':
-          description: Self-hosted instances require password login (`password_login_required_self_hosted`)
+          description: Self-hosted instances require password login (`password_login_required_self_hosted`), or fresh step-up proof was refused when enabling `trust_sso_security`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErrorCode'
+                oneOf:
+                - $ref: '#/components/schemas/ErrorCode'
+                - $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: MFA enrollment changed between the pre-transaction probe and the locked verification; retry so the factor is charged.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '423':
           description: The account is locked after repeated wrong passwords (`account_locked`). Wrong passphrases here count toward the same lockout as `/auth/login`.
           content:
@@ -24069,7 +24123,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorCode'
         '429':
-          $ref: '#/components/responses/RateLimited'
+          $ref: '#/components/responses/StepUpAttemptsExhausted'
+        '503':
+          $ref: '#/components/responses/StepUpBudgetUnavailable'
   /users/me/sso-identities:
     get:
       tags:
@@ -24117,7 +24173,10 @@ paths:
       - Users
       summary: Unlink an SSO identity
       operationId: deleteSSOIdentity
-      description: 'Unlink a provider from the authenticated user. Refuses (`would_lock_out`)
+      description: 'Unlink a provider from the authenticated user. Requires fresh
+        password proof and the current enrolled MFA factor when MFA is enabled,
+        verified under the user row lock inside the delete transaction.
+        Supplying `step_up_token` is refused (`invalid_request`). Refuses (`would_lock_out`)
 
         if removing it would leave the account with no authentication method
 
@@ -24147,6 +24206,21 @@ paths:
         schema:
           type: string
         description: SSO provider name (e.g. google, apple)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - password
+              properties:
+                password:
+                  type: string
+                  format: password
+                mfa_code:
+                  type: string
+                  description: Current enrolled MFA factor proof (TOTP, backup code, or inline WebAuthn token), required when MFA is enabled.
       responses:
         '200':
           description: Identity unlinked
@@ -24158,17 +24232,41 @@ paths:
                   ok:
                     type: boolean
         '400':
-          description: Unlinking would lock the user out (`would_lock_out`)
+          description: Malformed body or forbidden `step_up_token` (`invalid_request`), or unlinking would lock the user out (`would_lock_out`)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorCode'
+        '401':
+          description: Missing, invalid, or stale bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Fresh step-up proof was refused (wrong password, missing or invalid MFA code).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StepUpError'
         '404':
           description: User not found (`user_not_found`) or provider not linked (`not_linked`)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorCode'
+        '409':
+          description: MFA enrollment changed between the pre-transaction probe and the locked verification; retry so the factor is charged.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '423':
+          description: The account is locked after repeated wrong passwords (`error_code` `account_locked`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           description: User/identity lookup failed (`lookup_failed`), or transaction begin, identity deletion, final password-policy update or commit failed (`delete_failed`)
           content:
@@ -24176,7 +24274,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorCode'
         '429':
-          $ref: '#/components/responses/RateLimited'
+          $ref: '#/components/responses/StepUpAttemptsExhausted'
+        '503':
+          $ref: '#/components/responses/StepUpBudgetUnavailable'
   /users/search:
     get:
       tags:

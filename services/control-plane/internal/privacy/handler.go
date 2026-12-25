@@ -219,24 +219,13 @@ func (h *Handler) EraseAccount(c *gin.Context) {
 		MFACharge:               mfaCharge,
 		ConfirmedOwnedServerIDs: request.ConfirmedOwnedServerIDs,
 	}
-	verifiedEmail, err := h.account.EmailVerified(c.Request.Context(), userID)
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "email confirmation status unavailable"})
+	claim, ok := h.admitEmailErasure(c, erasure, request.EmailConfirmation)
+	if !ok {
 		return
 	}
-	if !verifiedEmail {
-		if request.EmailConfirmation == nil {
-			h.issueEmailErasureConfirmation(c, erasure)
-			return
-		}
-		claim, ok := h.claimEmailErasureConfirmation(c, erasure, request.EmailConfirmation)
-		if !ok {
-			return
-		}
-		defer h.settleEmailErasureConfirmation(claim, &err)
-	} else if request.EmailConfirmation != nil {
-		h.writeErasurePreparationError(c, users.ErrErasureEmailAlreadyVerified)
-		return
+	var erasureErr error
+	if claim != nil {
+		defer h.settleEmailErasureConfirmation(claim, &erasureErr)
 	}
 
 	// deliveryFailed marks a DURABLE erasure whose presence delivery did not
@@ -245,11 +234,14 @@ func (h *Handler) EraseAccount(c *gin.Context) {
 	// queued marks an erasure whose job committed and disabled the account but
 	// had not finished when DeleteAccount returned; the worker resumes it.
 	var queued bool
-	if err = h.account.DeleteAccount(c.Request.Context(), erasure); errors.Is(err, users.ErrErasureQueued) {
+	if erasureErr = h.account.DeleteAccount(c.Request.Context(), erasure); errors.Is(erasureErr, users.ErrErasureQueued) {
 		queued = true
 		h.logErasureQueued()
-	} else if err != nil {
-		if h.writeDeleteAccountFailure(c, err) {
+		// The job is committed, so the email confirmation is consumed: settle
+		// it as a committed erasure rather than releasing it for reuse.
+		erasureErr = nil
+	} else if erasureErr != nil {
+		if h.writeDeleteAccountFailure(c, erasureErr) {
 			return
 		}
 		// Returning here would be two separate failures. First it would answer
@@ -312,6 +304,30 @@ func (h *Handler) finishErasureResponse(c *gin.Context, userID string, queued, d
 	}
 
 	c.Status(http.StatusNoContent)
+}
+
+// admitEmailErasure decides whether erasure can run and returns a claim to
+// settle if the account needed an email confirmation.
+func (h *Handler) admitEmailErasure(
+	c *gin.Context, request users.AccountErasureRequest, confirmation *eraseEmailConfirmationRequest,
+) (*EmailConfirmationClaim, bool) {
+	verifiedEmail, err := h.account.EmailVerified(c.Request.Context(), request.Actor.UserID.String())
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "email confirmation status unavailable"})
+		return nil, false
+	}
+	if verifiedEmail {
+		if confirmation != nil {
+			h.writeErasurePreparationError(c, users.ErrErasureEmailAlreadyVerified)
+			return nil, false
+		}
+		return nil, true
+	}
+	if confirmation == nil {
+		h.issueEmailErasureConfirmation(c, request)
+		return nil, false
+	}
+	return h.claimEmailErasureConfirmation(c, request, confirmation)
 }
 
 func (h *Handler) issueEmailErasureConfirmation(c *gin.Context, request users.AccountErasureRequest) {

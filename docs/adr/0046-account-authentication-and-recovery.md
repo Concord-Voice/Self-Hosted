@@ -25,6 +25,21 @@ control plane stores opaque ciphertext, and if every decryptable copy is gone,
 the owner must make a new policy choice. Keep the migration and a compatible
 server binary during rollback until the stored rows are safely preserved.
 
+**Implementation note (2026-12-25, sensitive-action step-up and session isolation):**
+destructive and security-sensitive account actions require fresh password proof
+plus the account's enrolled inline MFA factor, charged pre-transaction to the
+shared Redis step-up budget and verified under the `users` row lock: account
+erasure (which also requires explicit confirmation of the protected
+owned-server ID set and, for unverified email addresses, a bound one-use email
+confirmation link consumed on both completed and queued erasure jobs), WebAuthn
+credential deletion, SSO identity unlink, enabling `trust_sso_security`
+(disabling trust alone remains ungated), and ownership transfer confirmation.
+Logout requests that supply `X-Session-ID` with a bearer token require the
+bearer to belong to the same logical login family (`403 invalid_logout_target`
+otherwise). Free session-revocation allowance evaluation and updates run
+atomically under the user lock, and simple-mode revocation authorization windows
+are keyed per logical login family and versioned by `session_revoke_auth_gen`.
+
 **Recovery attempt policy (revised 2026-11-18, #344):** email recovery now
 sends a single-use recovery key with 256 random bits. Guessing one is
 infeasible, so the key path has no attempt limit and wrong keys never count
