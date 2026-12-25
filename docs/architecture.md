@@ -76,6 +76,10 @@ The control plane checks permissions again for the requested server, channel or 
 
 Pre-auth rate limits, authentication-failure bans, admin lockouts, nginx limit zones and media-plane handshake counters key callers by IPv4 `/32` (unmapping IPv4-mapped IPv6 addresses), IPv6 `/64`, or a shared `unattributed` fallback for missing or malformed addresses. When Redis is unavailable or exceeds the two-second backend timeout, authentication and admin gates fail closed without reaching the handler: `AuthBanCheck` and `RecordAuthFailure` return HTTP `503` with a jittered `2–4`-second `Retry-After` header; `RateLimitByIPFailClosed` (used on `/api/v1/auth/*`, `/admin/api/v1/auth/*`, and `/admin/api/v1/enroll/*`) returns HTTP `503` with `Retry-After: 1`; gated `/admin/api/v1/*` limiters (`/credentials/*`, `/signin-notice/ack`, `/server/*`) and admin lockout checks return HTTP `500` without `Retry-After`; general non-authentication routes remain availability-first.
 
+### Backup-code storage
+
+Newly generated backup codes are stored with per-code 16-byte random salts using Argon2id (`v2$argon2id$v=19$m=19456,t=2,p=1$...`, 32-byte digest) via `internal/backuphash`. Legacy SHA-256 hashes (prefixed with `v1$` by migration `000207`, or bare SHA-256) remain readable for one-time verification until regenerated. Malformed hashes and out-of-policy Argon2id parameters fail closed before deriving. Derivations share a 4-slot process-wide semaphore (`backuphash.MaxConcurrentDerivations`, 5-second wait); saturation returns `503` with `Retry-After: 1` and `"verification_busy": true` and refunds any charged attempt window after transaction rollback. Every serving replica must read bare, `v1$`, and `v2$` before running migration `000207` and enabling the `v2` writer.
+
 ## Database schema
 
 The diagram shows the records on a channel message's path. The application uses separate tables for direct messages and their conversation members. Each wrapped channel key belongs to one recipient and one key version.

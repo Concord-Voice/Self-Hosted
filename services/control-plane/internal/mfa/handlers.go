@@ -3489,6 +3489,13 @@ func (h *Handler) WebAuthnVerifyInlineFinish(c *gin.Context) {
 	}
 	if credential.Authenticator.CloneWarning {
 		h.log.Warn("WebAuthn clone warning", "user_id", userID)
+		h.emitHTTPEvent(c, securityevent.Event{
+			EventType:  securityevent.EventMFA,
+			Outcome:    securityevent.OutcomeDenied,
+			Severity:   securityevent.SeverityHigh,
+			ReasonCode: securityevent.ReasonChallengeInvalid,
+			AuthMethod: securityevent.AuthWebAuthn,
+		})
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInlineVerificationFailed})
 		return
 	}
