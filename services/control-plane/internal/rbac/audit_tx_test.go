@@ -21,8 +21,15 @@ func TestLogTxRowCommitsWithTransaction(t *testing.T) {
 
 	tx, err := ts.DB.BeginTx(ctx, nil)
 	require.NoError(t, err)
-	receipt, err := audit.LogTx(ctx, tx, serverID, &owner.ID, "member_timed_out", "member", &owner.ID, map[string]interface{}{
-		"duration_seconds": 600,
+	receipt, err := audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   serverID,
+		ActorID:    &owner.ID,
+		Action:     "member_timed_out",
+		TargetType: "member",
+		TargetID:   &owner.ID,
+		Metadata: map[string]interface{}{
+			"duration_seconds": 600,
+		},
 	})
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
@@ -42,7 +49,13 @@ func TestLogTxRowRollsBackWithTransaction(t *testing.T) {
 
 	tx, err := ts.DB.BeginTx(ctx, nil)
 	require.NoError(t, err)
-	_, err = audit.LogTx(ctx, tx, serverID, &owner.ID, "member_timed_out", "member", &owner.ID, nil)
+	_, err = audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   serverID,
+		ActorID:    &owner.ID,
+		Action:     "member_timed_out",
+		TargetType: "member",
+		TargetID:   &owner.ID,
+	})
 	require.NoError(t, err)
 	require.NoError(t, tx.Rollback())
 
@@ -56,10 +69,10 @@ func TestLogTxNilWriterAndNilTx(t *testing.T) {
 	ctx := context.Background()
 
 	var nilWriter *rbac.AuditWriter
-	_, err := nilWriter.LogTx(ctx, nil, "srv", nil, "act", "member", nil, nil)
+	_, err := nilWriter.LogTx(ctx, nil, rbac.AuditLogEntry{ServerID: "srv", Action: "act", TargetType: "member"})
 	assert.ErrorIs(t, err, rbac.ErrNilAuditWriter)
 
-	_, err = audit.LogTx(ctx, nil, "srv", nil, "act", "member", nil, nil)
+	_, err = audit.LogTx(ctx, nil, rbac.AuditLogEntry{ServerID: "srv", Action: "act", TargetType: "member"})
 	assert.ErrorIs(t, err, rbac.ErrNilAuditTx)
 }
 
@@ -73,7 +86,13 @@ func TestLogTxDoesNotEmitCommittedUntilConfirm(t *testing.T) {
 
 	tx, err := ts.DB.BeginTx(ctx, nil)
 	require.NoError(t, err)
-	receipt, err := audit.LogTx(ctx, tx, serverID, &owner.ID, "member_server_muted", "member", &owner.ID, nil)
+	receipt, err := audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   serverID,
+		ActorID:    &owner.ID,
+		Action:     "member_server_muted",
+		TargetType: "member",
+		TargetID:   &owner.ID,
+	})
 	require.NoError(t, err)
 	assert.Empty(t, recorder.events, "LogTx must not emit ReasonAuditCommitted before commit")
 
@@ -97,11 +116,18 @@ func TestLogTxStripsNULAtEveryDepth(t *testing.T) {
 
 	tx, err := ts.DB.BeginTx(ctx, nil)
 	require.NoError(t, err)
-	_, err = audit.LogTx(ctx, tx, serverID, &owner.ID, "member_timed_out", "member", &owner.ID, map[string]interface{}{
-		"reason":           "a\x00b",
-		"nested":           map[string]interface{}{"k\x00": "v\x00"},
-		"list":             []interface{}{"x\x00"},
-		"duration_seconds": 600,
+	_, err = audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   serverID,
+		ActorID:    &owner.ID,
+		Action:     "member_timed_out",
+		TargetType: "member",
+		TargetID:   &owner.ID,
+		Metadata: map[string]interface{}{
+			"reason":           "a\x00b",
+			"nested":           map[string]interface{}{"k\x00": "v\x00"},
+			"list":             []interface{}{"x\x00"},
+			"duration_seconds": 600,
+		},
 	})
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
@@ -111,6 +137,31 @@ func TestLogTxStripsNULAtEveryDepth(t *testing.T) {
 		`SELECT metadata::text FROM audit_log WHERE server_id = $1`, serverID,
 	).Scan(&raw))
 	assert.JSONEq(t, `{"reason":"ab","nested":{"k":"v"},"list":["x"],"duration_seconds":600}`, raw)
+}
+
+func TestLogTxUnmarshalableMetadataEmitsWriteFailure(t *testing.T) {
+	audit, ts := setupAudit(t)
+	recorder := &securityEventRecorder{}
+	audit.SetSecurityEvents(recorder)
+	ctx := context.Background()
+	owner := ts.CreateTestUser(t, "logtxbadmeta")
+	serverID := ts.CreateTestServer(t, owner.ID, "LogTx BadMeta")
+
+	tx, err := ts.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   serverID,
+		ActorID:    &owner.ID,
+		Action:     "member_timed_out",
+		TargetType: "member",
+		TargetID:   &owner.ID,
+		Metadata:   map[string]interface{}{"bad": make(chan int)},
+	})
+	require.Error(t, err)
+	require.Len(t, recorder.events, 1)
+	assert.Equal(t, securityevent.ReasonAuditWriteFailed, recorder.events[0].ReasonCode)
 }
 
 func TestLogTxFailedInsertAbortsTransaction(t *testing.T) {
@@ -125,7 +176,13 @@ func TestLogTxFailedInsertAbortsTransaction(t *testing.T) {
 
 	tx, err := ts.DB.BeginTx(ctx, nil)
 	require.NoError(t, err)
-	_, err = audit.LogTx(ctx, tx, serverID, &owner.ID, "x_fail", "member", &owner.ID, nil)
+	_, err = audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   serverID,
+		ActorID:    &owner.ID,
+		Action:     "x_fail",
+		TargetType: "member",
+		TargetID:   &owner.ID,
+	})
 	require.Error(t, err)
 	require.Len(t, recorder.events, 1)
 	assert.Equal(t, securityevent.ReasonAuditWriteFailed, recorder.events[0].ReasonCode)

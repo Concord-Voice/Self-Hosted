@@ -111,10 +111,20 @@ func (a *AuditWriter) Log(ctx context.Context, serverID string, actorID *string,
 	return nil
 }
 
+// AuditLogEntry holds the fields for an audit_log row written inside a transaction.
+type AuditLogEntry struct {
+	ServerID   string
+	ActorID    *string
+	Action     string
+	TargetType string
+	TargetID   *string
+	Metadata   map[string]interface{}
+}
+
 // LogTx inserts an audit_log entry inside tx and returns an AuditReceipt to
 // confirm after tx.Commit succeeds. It never emits ReasonAuditCommitted itself;
 // on failure it emits ReasonAuditWriteFailed immediately and returns the error.
-func (a *AuditWriter) LogTx(ctx context.Context, tx *sql.Tx, serverID string, actorID *string, action, targetType string, targetID *string, metadata map[string]interface{}) (AuditReceipt, error) {
+func (a *AuditWriter) LogTx(ctx context.Context, tx *sql.Tx, entry AuditLogEntry) (AuditReceipt, error) {
 	if a == nil {
 		return AuditReceipt{}, ErrNilAuditWriter
 	}
@@ -122,24 +132,24 @@ func (a *AuditWriter) LogTx(ctx context.Context, tx *sql.Tx, serverID string, ac
 		return AuditReceipt{}, ErrNilAuditTx
 	}
 
-	metadataJSON, err := a.marshalMetadata(ctx, metadata)
+	metadataJSON, err := a.marshalMetadata(ctx, entry.Metadata)
 	if err != nil {
 		return AuditReceipt{}, err
 	}
 
 	id := uuid.New().String()
-	if _, err := tx.ExecContext(ctx, insertAuditLogQuery, id, serverID, actorID, action, targetType, targetID, metadataJSON); err != nil {
-		a.log.Error("Failed to write audit log", "error", err, "action", action, "server_id", serverID)
+	if _, err := tx.ExecContext(ctx, insertAuditLogQuery, id, entry.ServerID, entry.ActorID, entry.Action, entry.TargetType, entry.TargetID, metadataJSON); err != nil {
+		a.log.Error("Failed to write audit log", "error", err, "action", entry.Action, "server_id", entry.ServerID)
 		a.emitAuditWriteFailure(ctx)
 		return AuditReceipt{}, err
 	}
 
 	return AuditReceipt{
 		writer:      a,
-		serverID:    serverID,
-		actorID:     actorID,
-		action:      action,
-		targetType:  targetType,
+		serverID:    entry.ServerID,
+		actorID:     entry.ActorID,
+		action:      entry.Action,
+		targetType:  entry.TargetType,
 		evidenceRef: id,
 	}, nil
 }

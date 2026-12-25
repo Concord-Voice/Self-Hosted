@@ -420,7 +420,13 @@ func (h *Handler) CancelTransfer(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "No pending transfer to cancel"})
 		return
 	}
-	receipt, err := h.audit.LogTx(ctx, tx, serverID, &userID, "ownership_transfer_cancelled", keyServer, &serverID, nil)
+	receipt, err := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   serverID,
+		ActorID:    &userID,
+		Action:     "ownership_transfer_cancelled",
+		TargetType: keyServer,
+		TargetID:   &serverID,
+	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCancelTransfer})
 		return
@@ -777,9 +783,16 @@ func (h *Handler) insertTransferRecord(ctx context.Context, c *gin.Context, rec 
 		h.internalError(c, "Failed to create transfer record", errMsgFailedInitiateTransfer, err)
 		return rbac.AuditReceipt{}, fmt.Errorf("insert transfer record: %w", err)
 	}
-	receipt, err := h.audit.LogTx(ctx, tx, rec.serverID, &rec.fromUserID, "ownership_transfer_initiated", keyServer, &rec.serverID, map[string]interface{}{
-		keyToUserID:  rec.toUserID,
-		keyExpiresAt: rec.expiresAt.Format(time.RFC3339),
+	receipt, err := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   rec.serverID,
+		ActorID:    &rec.fromUserID,
+		Action:     "ownership_transfer_initiated",
+		TargetType: keyServer,
+		TargetID:   &rec.serverID,
+		Metadata: map[string]interface{}{
+			keyToUserID:  rec.toUserID,
+			keyExpiresAt: rec.expiresAt.Format(time.RFC3339),
+		},
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedInitiateTransfer})
@@ -907,9 +920,16 @@ func (h *Handler) executeReversalWriteTx(
 	if err != nil {
 		return ownershipAuthorityMutation{channelIDs: channelIDs}, fmt.Errorf("fence reversal channel authority: %w", err)
 	}
-	receipt, err := h.audit.LogTx(ctx, tx, rec.serverID, &rec.fromUserID, "ownership_transfer_reversed", keyServer, &rec.serverID, map[string]interface{}{
-		keyTransferID:   rec.transferID,
-		"reversed_from": rec.toUserID,
+	receipt, err := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   rec.serverID,
+		ActorID:    &rec.fromUserID,
+		Action:     "ownership_transfer_reversed",
+		TargetType: keyServer,
+		TargetID:   &rec.serverID,
+		Metadata: map[string]interface{}{
+			keyTransferID:   rec.transferID,
+			"reversed_from": rec.toUserID,
+		},
 	})
 	if err != nil {
 		return ownershipAuthorityMutation{channelIDs: channelIDs}, fmt.Errorf("write reversal audit: %w", err)
@@ -1443,9 +1463,15 @@ func (h *Handler) completePreparedOwnershipTransferTx(
 	if !changed {
 		return mutation, ownershipWriteUnchanged, nil
 	}
-	receipt, err := h.audit.LogTx(ctx, tx, transfer.serverID, nil, "ownership_transferred", keyServer, &transfer.serverID, map[string]interface{}{
-		keyFromUserID: transfer.fromUserID,
-		keyToUserID:   transfer.toUserID,
+	receipt, err := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   transfer.serverID,
+		Action:     "ownership_transferred",
+		TargetType: keyServer,
+		TargetID:   &transfer.serverID,
+		Metadata: map[string]interface{}{
+			keyFromUserID: transfer.fromUserID,
+			keyToUserID:   transfer.toUserID,
+		},
 	})
 	if err != nil {
 		return mutation, ownershipWriteUnchanged, fmt.Errorf("write ownership transfer audit: %w", err)

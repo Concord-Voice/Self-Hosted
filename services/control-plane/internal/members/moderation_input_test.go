@@ -30,6 +30,8 @@ func TestValidateModerationReason(t *testing.T) {
 		{"soh", "\x01", true},
 		{"us", "\x1f", true},
 		{"esc", "\x1b[31m", true},
+		{"del", "a\x7fb", true},
+		{"c1_nel", "a\u0085b", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -3,6 +3,7 @@ package members
 import (
 	"errors"
 	"time"
+	"unicode"
 )
 
 const (
@@ -12,11 +13,11 @@ const (
 
 var errInvalidReason = errors.New("reason contains invalid characters")
 
-// validateModerationReason rejects NUL and C0 control characters other than
-// horizontal tab, line feed, and carriage return.
+// validateModerationReason rejects NUL, DEL, and C0/C1 control characters
+// other than horizontal tab, line feed, and carriage return.
 func validateModerationReason(reason string) error {
 	for _, r := range reason {
-		if r >= 0x00 && r <= 0x1F && r != '\t' && r != '\n' && r != '\r' {
+		if unicode.IsControl(r) && r != '\t' && r != '\n' && r != '\r' {
 			return errInvalidReason
 		}
 	}

@@ -1569,7 +1569,13 @@ func (h *Handler) applyServerEnforcement(c *gin.Context, ctx *voiceModContext, p
 		c.JSON(http.StatusInternalServerError, gin.H{"error": p.failMsg})
 		return
 	}
-	receipt, err := h.audit.LogTx(c.Request.Context(), tx, ctx.serverID, &actorID, p.memberAuditAction, "member", &ctx.targetID, nil)
+	receipt, err := h.audit.LogTx(c.Request.Context(), tx, rbac.AuditLogEntry{
+		ServerID:   ctx.serverID,
+		ActorID:    &actorID,
+		Action:     p.memberAuditAction,
+		TargetType: "member",
+		TargetID:   &ctx.targetID,
+	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": p.failMsg})
 		return
@@ -1732,7 +1738,13 @@ func (h *Handler) ServerUnmute(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUnmuteMember})
 		return
 	}
-	receipt, err := h.audit.LogTx(c.Request.Context(), tx, ctx.serverID, &actorID, "member_server_unmuted", "member", &ctx.targetID, nil)
+	receipt, err := h.audit.LogTx(c.Request.Context(), tx, rbac.AuditLogEntry{
+		ServerID:   ctx.serverID,
+		ActorID:    &actorID,
+		Action:     "member_server_unmuted",
+		TargetType: "member",
+		TargetID:   &ctx.targetID,
+	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUnmuteMember})
 		return
@@ -2536,27 +2548,7 @@ func (h *Handler) ServerMove(c *gin.Context) {
 	}
 
 	if !decision.needsGrant {
-		var receipt rbac.AuditReceipt
-		if !mod.self && decision.crossed {
-			var auditErr error
-			receipt, auditErr = h.auditVoiceMoveTx(c.Request.Context(), tx, voiceMoveAudit{
-				serverID: serverID, actorID: actorID, targetID: targetID,
-				fromChannelID: decision.fromChannelID, toChannelID: req.TargetChannelID,
-				crossed: decision.crossed, temporaryGrant: false, anyRankUsed: decision.anyRankUsed,
-			})
-			if auditErr != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMovePrep})
-				return
-			}
-		}
-		if err := h.commitVoiceEffectTx(tx); err != nil {
-			h.log.Error("move: commit credential transaction", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMovePrep})
-			return
-		}
-		receipt.Confirm(c.Request.Context())
-		h.signalMove(serverID, targetID, decision.fromChannelID, req.TargetChannelID)
-		c.JSON(http.StatusOK, gin.H{"moved": true})
+		h.finishNoGrantMove(c, tx, mod, actorID, req.TargetChannelID, decision)
 		return
 	}
 
@@ -2577,21 +2569,60 @@ func (h *Handler) ServerMove(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if grant.granted {
-		grant.auditReceipt.Confirm(c.Request.Context())
-	} else if decision.crossed {
-		if err := h.auditVoiceMoveInNewTx(c.Request.Context(), voiceMoveAudit{
+	if !h.confirmOrFallbackMoveAudit(c, serverID, actorID, targetID, req.TargetChannelID, decision, grant) {
+		return
+	}
+	h.signalMove(serverID, targetID, decision.fromChannelID, req.TargetChannelID)
+	c.JSON(http.StatusOK, gin.H{"moved": true})
+}
+
+func (h *Handler) finishNoGrantMove(
+	c *gin.Context, tx *sql.Tx, mod *voiceModContext, actorID, targetChannelID string, decision serverMoveDecision,
+) {
+	serverID, targetID := mod.serverID, mod.targetID
+	var receipt rbac.AuditReceipt
+	if !mod.self && decision.crossed {
+		var auditErr error
+		receipt, auditErr = h.auditVoiceMoveTx(c.Request.Context(), tx, voiceMoveAudit{
 			serverID: serverID, actorID: actorID, targetID: targetID,
-			fromChannelID: decision.fromChannelID, toChannelID: req.TargetChannelID,
+			fromChannelID: decision.fromChannelID, toChannelID: targetChannelID,
 			crossed: decision.crossed, temporaryGrant: false, anyRankUsed: decision.anyRankUsed,
-		}); err != nil {
-			h.log.Error("move: fallback audit failed", "error", err, "server_id", sanitizeLogValue(serverID), "target_id", sanitizeLogValue(targetID))
+		})
+		if auditErr != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMovePrep})
 			return
 		}
 	}
-	h.signalMove(serverID, targetID, decision.fromChannelID, req.TargetChannelID)
+	if err := h.commitVoiceEffectTx(tx); err != nil {
+		h.log.Error("move: commit credential transaction", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMovePrep})
+		return
+	}
+	receipt.Confirm(c.Request.Context())
+	h.signalMove(serverID, targetID, decision.fromChannelID, targetChannelID)
 	c.JSON(http.StatusOK, gin.H{"moved": true})
+}
+
+func (h *Handler) confirmOrFallbackMoveAudit(
+	c *gin.Context, serverID, actorID, targetID, targetChannelID string, decision serverMoveDecision, grant moveGrantResult,
+) bool {
+	if grant.granted {
+		grant.auditReceipt.Confirm(c.Request.Context())
+		return true
+	}
+	if !decision.crossed {
+		return true
+	}
+	if err := h.auditVoiceMoveInNewTx(c.Request.Context(), voiceMoveAudit{
+		serverID: serverID, actorID: actorID, targetID: targetID,
+		fromChannelID: decision.fromChannelID, toChannelID: targetChannelID,
+		crossed: decision.crossed, temporaryGrant: false, anyRankUsed: decision.anyRankUsed,
+	}); err != nil {
+		h.log.Error("move: fallback audit failed", "error", err, "server_id", sanitizeLogValue(serverID), "target_id", sanitizeLogValue(targetID))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMovePrep})
+		return false
+	}
+	return true
 }
 
 // lockServerMoveTx takes the server visibility lock and checks the actor's
@@ -2928,12 +2959,19 @@ func (h *Handler) auditVoiceMoveTx(ctx context.Context, tx *sql.Tx, m voiceMoveA
 	}
 	actor := m.actorID
 	target := m.targetID
-	return h.audit.LogTx(ctx, tx, m.serverID, &actor, auditActionVoiceMoved, "member", &target, map[string]interface{}{
-		"from_channel_id":   m.fromChannelID,
-		"to_channel_id":     m.toChannelID,
-		"hierarchy_crossed": m.crossed,
-		"temporary_grant":   m.temporaryGrant,
-		"any_rank_used":     m.anyRankUsed,
+	return h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   m.serverID,
+		ActorID:    &actor,
+		Action:     auditActionVoiceMoved,
+		TargetType: "member",
+		TargetID:   &target,
+		Metadata: map[string]interface{}{
+			"from_channel_id":   m.fromChannelID,
+			"to_channel_id":     m.toChannelID,
+			"hierarchy_crossed": m.crossed,
+			"temporary_grant":   m.temporaryGrant,
+			"any_rank_used":     m.anyRankUsed,
+		},
 	})
 }
 

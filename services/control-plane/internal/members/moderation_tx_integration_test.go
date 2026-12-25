@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -211,4 +212,40 @@ func TestModerationCancelledContextLeavesBothOrNeither(t *testing.T) {
 	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE server_id = $1 AND action = 'member_timed_out'`, serverID).Scan(&audits))
 	// Atomicity: either both landed or neither did.
 	assert.Equal(t, until != nil, audits == 1, "timeout present=%v audits=%d", until != nil, audits)
+}
+
+func TestBanMemberAuditFailureRollsBack(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "banfailowner")
+	target := ts.CreateTestUser(t, "banfailtarget")
+	serverID := ts.CreateTestServer(t, owner.ID, "Ban Audit Fail")
+	ts.AddMemberToServer(t, serverID, target.ID, "member")
+
+	testhelpers.FailAuditInserts(t, testdb.AdminDB(t), "member_banned")
+
+	w := ts.DoRequest(http.MethodPost, banPath(serverID, target.ID), map[string]any{"reason": "rule"}, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+
+	var banCount, memberCount int
+	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM server_bans WHERE server_id = $1 AND user_id = $2`, serverID, target.ID).Scan(&banCount))
+	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM server_members WHERE server_id = $1 AND user_id = $2`, serverID, target.ID).Scan(&memberCount))
+	assert.Zero(t, banCount, "failed audit must roll back ban")
+	assert.Equal(t, 1, memberCount, "failed audit must keep member row")
+}
+
+func TestModerationTargetGoneAndUnbanNotFound(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "notfoundowner")
+	stranger := ts.CreateTestUser(t, "notfoundstranger")
+	serverID := ts.CreateTestServer(t, owner.ID, "Mod Not Found")
+	auth := testhelpers.AuthHeaders(owner.AccessToken)
+
+	wUpdate := ts.DoRequest(http.MethodPatch, memberPath(serverID, stranger.ID), map[string]any{"role": "admin"}, auth)
+	assert.Equal(t, http.StatusNotFound, wUpdate.Code, wUpdate.Body.String())
+
+	wTimeout := ts.DoRequest(http.MethodPost, timeoutPath(serverID, stranger.ID), map[string]any{"duration_seconds": 600}, auth)
+	assert.Equal(t, http.StatusNotFound, wTimeout.Code, wTimeout.Body.String())
+
+	wUnban := ts.DoRequest(http.MethodDelete, banPath(serverID, stranger.ID), nil, auth)
+	assert.Equal(t, http.StatusNotFound, wUnban.Code, wUnban.Body.String())
 }

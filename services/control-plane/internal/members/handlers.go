@@ -712,59 +712,32 @@ func (h *Handler) UpdateMember(c *gin.Context) {
 	}
 
 	// Update role inside the canonical lock-prefix transaction with atomic audit.
-	ctx := c.Request.Context()
-	tx, err := h.beginModerationTx(ctx, serverID, userID, targetUserID)
-	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errModerationTargetGone) {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgUserNotMember})
-		return
-	}
-	if err != nil {
-		h.log.Error("Failed to start member update transaction", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMember})
-		return
-	}
-	defer func() {
-		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			h.log.Error("Failed to roll back member update transaction", "error", rbErr)
-		}
-	}()
-
-	updateQuery := `
-		UPDATE server_members
-		SET role = $1
-		WHERE server_id = $2 AND user_id = $3
-		RETURNING joined_at
-	`
-
 	var member models.ServerMember
 	member.ServerID = serverID
 	member.UserID = targetUserID
 	member.Role = req.Role
 
-	err = tx.QueryRowContext(ctx, updateQuery, req.Role, serverID, targetUserID).Scan(&member.JoinedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		// The row is gone since the owner read: the server was deleted (its
-		// cascade removes the row) or the target left. Either way the target is
-		// no longer a member. Any other error is a fault.
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgUserNotMember})
+	if !h.runModerationTx(c, serverID, userID, targetUserID, errMsgUserNotMember, errMsgFailedUpdateMember,
+		func(ctx context.Context, tx *sql.Tx) (rbac.AuditReceipt, bool, error) {
+			if err := tx.QueryRowContext(ctx, `
+				UPDATE server_members
+				SET role = $1
+				WHERE server_id = $2 AND user_id = $3
+				RETURNING joined_at
+			`, req.Role, serverID, targetUserID).Scan(&member.JoinedAt); err != nil {
+				return rbac.AuditReceipt{}, false, err
+			}
+			receipt, err := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+				ServerID:   serverID,
+				ActorID:    &userID,
+				Action:     "member_updated",
+				TargetType: "member",
+				TargetID:   &targetUserID,
+			})
+			return receipt, err == nil, err
+		}) {
 		return
 	}
-	if err != nil {
-		h.log.Error("Failed to update member role", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMember})
-		return
-	}
-	receipt, err := h.audit.LogTx(ctx, tx, serverID, &userID, "member_updated", "member", &targetUserID, nil)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMember})
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		h.log.Error("Failed to commit member role update", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMember})
-		return
-	}
-	receipt.Confirm(ctx)
 
 	h.log.Info("Member role updated", "server_id", serverID, "target_user", targetUserID, "new_role", req.Role, "updated_by", userID)
 
@@ -867,55 +840,32 @@ func (h *Handler) TimeoutMember(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
-	tx, err := h.beginModerationTx(ctx, serverID, userID, targetUserID)
-	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errModerationTargetGone) {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgUserNotMember})
-		return
-	}
-	if err != nil {
-		h.log.Error("Failed to start timeout transaction", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
-		return
-	}
-	defer func() {
-		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			h.log.Error("Failed to roll back timeout transaction", "error", rbErr)
-		}
-	}()
-
-	timedOutUntil := time.Now().UTC().Add(duration)
 	var storedUntil time.Time
-	err = tx.QueryRowContext(ctx,
-		"UPDATE server_members SET timed_out_until = $1 WHERE server_id = $2 AND user_id = $3 RETURNING timed_out_until",
-		timedOutUntil, serverID, targetUserID,
-	).Scan(&storedUntil)
-	if errors.Is(err, sql.ErrNoRows) {
-		// Gone since the owner read, as in UpdateMember: not a member any more.
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgUserNotMember})
+	if !h.runModerationTx(c, serverID, userID, targetUserID, errMsgUserNotMember, errMsgFailedTimeoutMember,
+		func(ctx context.Context, tx *sql.Tx) (rbac.AuditReceipt, bool, error) {
+			timedOutUntil := time.Now().UTC().Add(duration)
+			if err := tx.QueryRowContext(ctx,
+				"UPDATE server_members SET timed_out_until = $1 WHERE server_id = $2 AND user_id = $3 RETURNING timed_out_until",
+				timedOutUntil, serverID, targetUserID,
+			).Scan(&storedUntil); err != nil {
+				return rbac.AuditReceipt{}, false, err
+			}
+			metadata := map[string]interface{}{"duration_seconds": int64(duration / time.Second)}
+			if req.Reason != "" {
+				metadata["reason"] = req.Reason
+			}
+			receipt, err := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+				ServerID:   serverID,
+				ActorID:    &userID,
+				Action:     "member_timed_out",
+				TargetType: "member",
+				TargetID:   &targetUserID,
+				Metadata:   metadata,
+			})
+			return receipt, err == nil, err
+		}) {
 		return
 	}
-	if err != nil {
-		h.log.Error("Failed to timeout member", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
-		return
-	}
-
-	metadata := map[string]interface{}{"duration_seconds": int64(duration / time.Second)}
-	if req.Reason != "" {
-		metadata["reason"] = req.Reason
-	}
-	receipt, err := h.audit.LogTx(ctx, tx, serverID, &userID, "member_timed_out", "member", &targetUserID, metadata)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		h.log.Error("Failed to commit member timeout", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
-		return
-	}
-	receipt.Confirm(ctx)
 
 	h.broadcastTimeout(serverID, targetUserID, &storedUntil)
 
@@ -947,54 +897,33 @@ func (h *Handler) RemoveTimeout(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
-	tx, err := h.beginModerationTx(ctx, serverID, userID, targetUserID)
-	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errModerationTargetGone) {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgUserNotMember})
+	if !h.runModerationTx(c, serverID, userID, targetUserID, errMsgUserNotMember, errMsgFailedTimeoutMember,
+		func(ctx context.Context, tx *sql.Tx) (rbac.AuditReceipt, bool, error) {
+			result, err := tx.ExecContext(ctx,
+				"UPDATE server_members SET timed_out_until = NULL WHERE server_id = $1 AND user_id = $2",
+				serverID, targetUserID,
+			)
+			if err != nil {
+				return rbac.AuditReceipt{}, false, err
+			}
+			rows, err := result.RowsAffected()
+			if err != nil {
+				return rbac.AuditReceipt{}, false, err
+			}
+			if rows == 0 {
+				return rbac.AuditReceipt{}, false, sql.ErrNoRows
+			}
+			receipt, err := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+				ServerID:   serverID,
+				ActorID:    &userID,
+				Action:     "member_timeout_removed",
+				TargetType: "member",
+				TargetID:   &targetUserID,
+			})
+			return receipt, err == nil, err
+		}) {
 		return
 	}
-	if err != nil {
-		h.log.Error("Failed to start remove-timeout transaction", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
-		return
-	}
-	defer func() {
-		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			h.log.Error("Failed to roll back remove-timeout transaction", "error", rbErr)
-		}
-	}()
-
-	result, err := tx.ExecContext(ctx,
-		"UPDATE server_members SET timed_out_until = NULL WHERE server_id = $1 AND user_id = $2",
-		serverID, targetUserID,
-	)
-	if err != nil {
-		h.log.Error("Failed to remove member timeout", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
-		return
-	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		h.log.Error("Failed to inspect remove-timeout rows", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
-		return
-	}
-	if rows == 0 {
-		c.JSON(http.StatusNotFound, gin.H{"error": errMsgUserNotMember})
-		return
-	}
-
-	receipt, err := h.audit.LogTx(ctx, tx, serverID, &userID, "member_timeout_removed", "member", &targetUserID, nil)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		h.log.Error("Failed to commit timeout removal", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
-		return
-	}
-	receipt.Confirm(ctx)
 
 	h.broadcastTimeout(serverID, targetUserID, nil)
 
@@ -1293,7 +1222,13 @@ func (h *Handler) execRemovalFenceTx(ctx context.Context, req removalFenceReques
 		if actorID == targetUserID {
 			auditAction = "member_left"
 		}
-		receipt, auditErr := h.audit.LogTx(ctx, tx, serverID, &actorID, auditAction, "member", &targetUserID, nil)
+		receipt, auditErr := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+			ServerID:   serverID,
+			ActorID:    &actorID,
+			Action:     auditAction,
+			TargetType: "member",
+			TargetID:   &targetUserID,
+		})
 		if auditErr != nil {
 			return abandon(auditErr, "write member removal audit")
 		}
@@ -2031,8 +1966,14 @@ func (h *Handler) writeBanTx(
 	if req.reason != nil {
 		reasonVal = *req.reason
 	}
-	receipt, err := h.audit.LogTx(ctx, tx, req.serverID, &req.actorID, "member_banned", "member", &req.targetUserID,
-		map[string]interface{}{"reason": reasonVal})
+	receipt, err := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   req.serverID,
+		ActorID:    &req.actorID,
+		Action:     "member_banned",
+		TargetType: "member",
+		TargetID:   &req.targetUserID,
+		Metadata:   map[string]interface{}{"reason": reasonVal},
+	})
 	if err != nil {
 		return abandon(err, "write member ban audit")
 	}
@@ -2225,6 +2166,8 @@ func (h *Handler) BanMember(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+const errMsgFailedUnbanMember = "Failed to unban member"
+
 // UnbanMember removes a ban from a server
 func (h *Handler) UnbanMember(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -2239,48 +2182,30 @@ func (h *Handler) UnbanMember(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
-	tx, err := h.beginModerationTx(ctx, serverID, userID, targetUserID)
-	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errModerationTargetGone) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "User is not banned"})
+	if !h.runModerationTx(c, serverID, userID, targetUserID, "User is not banned", errMsgFailedUnbanMember,
+		func(ctx context.Context, tx *sql.Tx) (rbac.AuditReceipt, bool, error) {
+			result, err := tx.ExecContext(ctx, `DELETE FROM server_bans WHERE server_id = $1 AND user_id = $2`, serverID, targetUserID)
+			if err != nil {
+				return rbac.AuditReceipt{}, false, err
+			}
+			rows, err := result.RowsAffected()
+			if err != nil {
+				return rbac.AuditReceipt{}, false, err
+			}
+			if rows == 0 {
+				return rbac.AuditReceipt{}, false, sql.ErrNoRows
+			}
+			receipt, err := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+				ServerID:   serverID,
+				ActorID:    &userID,
+				Action:     "member_unbanned",
+				TargetType: "member",
+				TargetID:   &targetUserID,
+			})
+			return receipt, err == nil, err
+		}) {
 		return
 	}
-	if err != nil {
-		h.log.Error("Failed to start unban transaction", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to unban member"})
-		return
-	}
-	defer func() {
-		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			h.log.Error("Failed to roll back unban transaction", "error", rbErr)
-		}
-	}()
-
-	result, err := tx.ExecContext(ctx, `DELETE FROM server_bans WHERE server_id = $1 AND user_id = $2`, serverID, targetUserID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to unban member"})
-		return
-	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to unban member"})
-		return
-	}
-	if rows == 0 {
-		c.JSON(http.StatusNotFound, gin.H{"error": "User is not banned"})
-		return
-	}
-	receipt, err := h.audit.LogTx(ctx, tx, serverID, &userID, "member_unbanned", "member", &targetUserID, nil)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to unban member"})
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		h.log.Error("Failed to commit unban", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to unban member"})
-		return
-	}
-	receipt.Confirm(ctx)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Member unbanned"})
 }

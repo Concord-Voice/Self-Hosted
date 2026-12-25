@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
@@ -149,6 +148,5 @@ func TestOwnershipAuditFailureRollsBack(t *testing.T) {
 			`SELECT COUNT(*) FROM audit_log WHERE server_id = $1 AND action = 'ownership_transferred'`, serverID,
 		).Scan(&audits))
 		assert.Equal(t, 1, audits)
-		_ = time.Second
 	})
 }

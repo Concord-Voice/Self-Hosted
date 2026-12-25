@@ -156,12 +156,31 @@ func TestAuditActionAndTargetLengths(t *testing.T) {
 			}
 			switch sel.Sel.Name {
 			case "LogTx":
-				if len(call.Args) >= 6 && isAuditSelector(sel.X) {
-					pos := fset.Position(call.Pos())
-					calls = append(calls, callSite{
-						relPath: relPath, line: pos.Line, method: "LogTx",
-						action: call.Args[4], target: call.Args[5],
-					})
+				if len(call.Args) >= 3 && isAuditSelector(sel.X) {
+					if comp, ok := call.Args[2].(*ast.CompositeLit); ok {
+						var actionExpr, targetExpr ast.Expr
+						for _, elt := range comp.Elts {
+							kv, ok := elt.(*ast.KeyValueExpr)
+							if !ok {
+								continue
+							}
+							key, ok := kv.Key.(*ast.Ident)
+							if !ok {
+								continue
+							}
+							switch key.Name {
+							case "Action":
+								actionExpr = kv.Value
+							case "TargetType":
+								targetExpr = kv.Value
+							}
+						}
+						pos := fset.Position(call.Pos())
+						calls = append(calls, callSite{
+							relPath: relPath, line: pos.Line, method: "LogTx",
+							action: actionExpr, target: targetExpr,
+						})
+					}
 				}
 			case "Log":
 				if len(call.Args) >= 5 && isAuditSelector(sel.X) {
