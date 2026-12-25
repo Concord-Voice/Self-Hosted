@@ -736,8 +736,10 @@ paths:
                 $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
         '429':
-          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After. A rate-limit response never extends the accepted delivery operation or authorizes an immediate retry.
+          description: The delivery cooldown or account, route, IP, or operation send budget refused the request. Retry only after Retry-After. `code` is `phone_rate_limited` when the provider itself refused the send. A rate-limit response never extends the accepted delivery operation or authorizes an immediate retry.
           headers:
             Retry-After:
               description: Seconds from receipt. Wait until the later of this delay and the retry_after deadline from the last accepted send.
@@ -747,7 +749,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneSendError'
         '503':
           description: Durable phone state or the provider is unavailable. No phone proof or session authority is granted.
           content:
@@ -13233,12 +13235,20 @@ paths:
                 $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
         '429':
-          description: Local settings, send, or route budget refused the request
+          description: Local settings, send, or route budget refused the request. `code` is `phone_rate_limited` when the provider itself refused the send.
+          headers:
+            Retry-After:
+              description: Seconds to wait before another send.
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneSendError'
         '503':
           description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
           content:
@@ -13311,12 +13321,20 @@ paths:
                 $ref: '#/components/schemas/Error'
         '413':
           $ref: '#/components/responses/PhoneRequestTooLarge'
+        '422':
+          $ref: '#/components/responses/PhoneSendRefused'
         '429':
-          description: The cooldown or cumulative send budget refused the retry
+          description: The cooldown or cumulative send budget refused the retry. `code` is `phone_rate_limited` when the provider itself refused the send.
+          headers:
+            Retry-After:
+              description: Seconds to wait before another send.
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/PhoneSendError'
         '503':
           description: Verification is temporarily unavailable. If phone delivery succeeded before the required email proof failed, the owner receives the pending enrollment ID and its retry and expiry times.
           content:
@@ -24429,6 +24447,17 @@ components:
               error_code:
                 type: string
                 enum: [voice_command_queue_full]
+    PhoneSendRefused:
+      description: >-
+        The provider refused the send, and no code was sent. A refused first
+        send frees the number. A refused retry keeps the earlier code and its
+        reservation. The attempt counts against the send budget. `code` names what the caller
+        can do next: use another number, use another route, try later, or
+        reply START to the sender after an opt-out.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PhoneSendError'
     PhoneRequestTooLarge:
       description: The request body exceeds 16 KiB.
       content:
@@ -30458,6 +30487,16 @@ components:
             type: string
             enum: [text, whatsapp]
           description: Current consented routes that the server will recheck before delivery.
+    PhoneSendError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          enum: [phone_number_unsupported, phone_route_unavailable, phone_temporarily_blocked, phone_opted_out, phone_rate_limited]
+          description: Present when the provider refused the send. `phone_rate_limited` is returned only with 429, and the others only with 422.
     PhoneMFAEnrollmentUnavailable:
       allOf:
       - $ref: '#/components/schemas/Error'
