@@ -1422,17 +1422,10 @@ func (h *Handler) TOTPVerifySetup(c *gin.Context) {
 		return
 	}
 
-	// Rate limit: check for MFA setup lockout. An unreadable lockout fails
-	// closed — reading it as "not locked" lets codes be guessed during an outage.
+	// Rate limit: check for MFA setup lockout. An unreadable or unwired lockout
+	// fails closed — reading it as "not locked" lets codes be guessed during an outage.
 	lockoutKey := fmt.Sprintf(redisKeyMFASetupLockout, userID)
-	locked, err := h.redis.Exists(ctx, lockoutKey).Result()
-	if err != nil {
-		h.log.Error("Failed to read the MFA setup lockout", "user_id", userID, "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationUnavailable})
-		return
-	}
-	if locked > 0 {
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": errMsgTooManyAttempts})
+	if !h.checkSetupLockout(ctx, c, userID, lockoutKey) {
 		return
 	}
 
@@ -1499,6 +1492,27 @@ func (h *Handler) TOTPVerifySetup(c *gin.Context) {
 		"backup_codes": codes,
 		"message":      "TOTP verified. Save your backup codes, then call /mfa/totp/confirm-setup to activate MFA.",
 	})
+}
+
+// checkSetupLockout fails closed if Redis is unwired or unreadable, and
+// returns 429 when the setup lockout key is present.
+func (h *Handler) checkSetupLockout(ctx context.Context, c *gin.Context, userID, lockoutKey string) bool {
+	if h.redis == nil {
+		h.log.Error("Failed to read the MFA setup lockout", "user_id", userID, "error", "no Redis client")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationUnavailable})
+		return false
+	}
+	locked, err := h.redis.Exists(ctx, lockoutKey).Result()
+	if err != nil {
+		h.log.Error("Failed to read the MFA setup lockout", "user_id", userID, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMFAVerificationUnavailable})
+		return false
+	}
+	if locked > 0 {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": errMsgTooManyAttempts})
+		return false
+	}
+	return true
 }
 
 // loadPendingTOTPSecret fetches and decrypts the user's unverified TOTP secret.
@@ -2686,6 +2700,10 @@ func (h *Handler) storeRegistrationSession(ctx context.Context, userID string, s
 // locked out, and reports whether it did. Both checks fail closed: reading past
 // an unreadable lockout would let a guesser try codes past it.
 func (h *Handler) challengeRefused(ctx context.Context, c *gin.Context, claims *ChallengeClaims, lockoutKey string) bool {
+	if h.redis == nil {
+		h.verifyDependencyFailed(c, claims.UserID, errors.New("MFA challenge store has no Redis client"))
+		return true
+	}
 	used, err := h.redis.Exists(ctx, fmt.Sprintf(redisKeyMFAChallengeUsed, claims.ID)).Result()
 	if err != nil {
 		h.verifyDependencyFailed(c, claims.UserID, err)

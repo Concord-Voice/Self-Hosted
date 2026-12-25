@@ -933,8 +933,11 @@ func (s *mfaEventDB) recoveryOnlyArray() string {
 type mfaEventConnector struct{ state *mfaEventDB }
 
 func (c mfaEventConnector) Connect(context.Context) (driver.Conn, error) {
+	c.state.mu.Lock()
 	c.state.connsOpened++
-	return mfaEventConn{state: c.state, id: c.state.connsOpened}, nil
+	id := c.state.connsOpened
+	c.state.mu.Unlock()
+	return mfaEventConn{state: c.state, id: id}, nil
 }
 func (mfaEventConnector) Driver() driver.Driver { return mfaEventDriver{} }
 
@@ -976,8 +979,12 @@ func (c mfaEventConn) ExecContext(_ context.Context, query string, args []driver
 		return driver.RowsAffected(1), nil
 	}
 	c.state.record(c.id, query)
+	c.state.mu.Lock()
 	c.state.execCalls++
-	if (c.state.failFirstExec && c.state.execCalls == 1) || c.state.failExecAt == c.state.execCalls {
+	execNum := c.state.execCalls
+	failExec := (c.state.failFirstExec && execNum == 1) || c.state.failExecAt == execNum
+	c.state.mu.Unlock()
+	if failExec {
 		return nil, errors.New("activation write failed")
 	}
 	if c.state.deleteMatchesNothing && strings.HasPrefix(strings.TrimSpace(query), "DELETE") {

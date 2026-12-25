@@ -1936,11 +1936,19 @@ func TestTOTPVerifySetupJudgesAtMostTheLimitOfConcurrentGuesses(t *testing.T) {
 	fx := newRealTOTPFixture(t)
 	wrong := fx.wrongCode(t)
 	state := &mfaEventDB{}
-	h, _ := scriptedHandlerFull(t, state, "test", fx.keyring,
+	h, redisClient := scriptedHandlerFull(t, state, "test", fx.keyring,
 		[]scriptedAnswer{{match: "key_version, enabled FROM user_mfa_totp", values: []driver.Value{fx.secretEnc, fx.secretNonce, int64(fx.keyVersion), false}}},
 		nil)
 
 	const guesses = 4 * failedAttemptLimit
+	// Force all goroutines past the mfa_setup_lockout EXISTS precheck together
+	// so they contend on reserveSetupAttempt rather than exiting early at Exists.
+	existsBarrier := newCmdBarrierHook("exists", "mfa_setup_lockout:", int32(guesses), 5*time.Second)
+	var chargeHits atomic.Int32
+	chargeCounter := newEvalKeyCounterHook("mfa_setup_attempts:", &chargeHits)
+	redisClient.AddHook(existsBarrier)
+	redisClient.AddHook(chargeCounter)
+
 	codes := make([]int, guesses)
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -1965,6 +1973,8 @@ func TestTOTPVerifySetupJudgesAtMostTheLimitOfConcurrentGuesses(t *testing.T) {
 		http.StatusForbidden:       failedAttemptLimit,
 		http.StatusTooManyRequests: guesses - failedAttemptLimit,
 	}, statuses)
+	require.Equal(t, int32(guesses), existsBarrier.arrived.Load(), "all concurrent requests must pass Exists together")
+	require.GreaterOrEqual(t, chargeHits.Load(), int32(guesses), "every concurrent request must contend on reserveSetupAttempt")
 	require.Zero(t, state.execCalls)
 }
 
@@ -2363,4 +2373,100 @@ func TestCompleteVerifyPurposeLogsWhenTheRememberKeyCannotBeCleared(t *testing.T
 	require.True(t, completer.called)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.Contains(t, buf.String(), "Failed to clear MFA challenge remember-me state")
+}
+
+type cmdBarrierHook struct {
+	cmdName string
+	prefix  string
+	n       int32
+	timeout time.Duration
+	arrived atomic.Int32
+	once    sync.Once
+	ready   chan struct{}
+}
+
+func newCmdBarrierHook(cmdName, prefix string, n int32, timeout time.Duration) *cmdBarrierHook {
+	return &cmdBarrierHook{
+		cmdName: cmdName,
+		prefix:  prefix,
+		n:       n,
+		timeout: timeout,
+		ready:   make(chan struct{}),
+	}
+}
+
+func (*cmdBarrierHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (*cmdBarrierHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *cmdBarrierHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if args := cmd.Args(); cmd.Name() == h.cmdName && len(args) > 1 {
+			if key, ok := args[1].(string); ok && strings.HasPrefix(key, h.prefix) {
+				if h.arrived.Add(1) >= h.n {
+					h.once.Do(func() { close(h.ready) })
+				}
+				timer := time.NewTimer(h.timeout)
+				defer timer.Stop()
+				select {
+				case <-h.ready:
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-timer.C:
+					err := fmt.Errorf("barrier timeout waiting for %d goroutines on %s %s", h.n, h.cmdName, key)
+					cmd.SetErr(err)
+					return err
+				}
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+type evalKeyCounterHook struct {
+	prefix string
+	hits   *atomic.Int32
+}
+
+func newEvalKeyCounterHook(prefix string, hits *atomic.Int32) *evalKeyCounterHook {
+	return &evalKeyCounterHook{prefix: prefix, hits: hits}
+}
+
+func (*evalKeyCounterHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (*evalKeyCounterHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *evalKeyCounterHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if args := cmd.Args(); (cmd.Name() == "evalsha" || cmd.Name() == "eval") && len(args) > 3 {
+			if key, ok := args[3].(string); ok && strings.HasPrefix(key, h.prefix) {
+				h.hits.Add(1)
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func TestMFANilRedisFailsClosed(t *testing.T) {
+	h := NewHandler(nil, nil, logger.New("test"), nil, "test", nil, "test")
+
+	t.Run("TOTPVerifySetup", func(t *testing.T) {
+		c, resp := enrollRequest("/api/v1/auth/mfa/totp/verify-setup", `{"code":"123456"}`, "session-a")
+		h.TOTPVerifySetup(c)
+		require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+		require.Contains(t, resp.Body.String(), errMsgMFAVerificationUnavailable)
+	})
+
+	t.Run("Verify_challengeRefused", func(t *testing.T) {
+		token, _, err := GenerateChallengeToken(enrollUser, PurposeSuspiciousRefresh, JWTSecret("test"), "")
+		require.NoError(t, err)
+		resp := verifyWith(h, `{"mfa_challenge_token":"`+token+`","method":"totp","code":"123456"}`)
+		require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+		require.Contains(t, resp.Body.String(), errMsgMFAVerificationUnavailable)
+	})
+
+	t.Run("reserveCodeAttempt", func(t *testing.T) {
+		_, _, _, err := h.reserveCodeAttempt(context.Background(), "mfa_setup_attempts:"+enrollUser, "mfa_setup_lockout:"+enrollUser)
+		require.ErrorContains(t, err, "no Redis client")
+	})
 }
