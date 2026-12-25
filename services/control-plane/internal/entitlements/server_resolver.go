@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"log/slog"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 )
@@ -59,6 +60,16 @@ func ResolveServerTier(ctx context.Context, db *sql.DB, serverID string) string 
 // errors.
 func ResolveServerTierChecked(ctx context.Context, db *sql.DB, serverID string) (string, error) {
 	return ResolveServerTierCheckedTx(ctx, db, serverID)
+}
+
+// ResolveServerTierForInstanceTx resolves a server's current tier inside an
+// existing transaction, short-circuiting self-hosted deployments to TierSelfHost
+// before querying server_subscriptions (matching ServerCache.GetServerTier).
+func ResolveServerTierForInstanceTx(ctx context.Context, q Querier, serverID, instanceType string) (string, error) {
+	if config.IsSelfHostedInstance(instanceType) {
+		return TierSelfHost, nil
+	}
+	return ResolveServerTierCheckedTx(ctx, q, serverID)
 }
 
 // ResolveServerTierCheckedTx resolves a server's current tier using an

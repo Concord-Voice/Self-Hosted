@@ -2,6 +2,7 @@ package api
 
 import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/emojis"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/invites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/members"
@@ -23,7 +24,7 @@ import (
 // never claim gating the boot guard would not have admitted. It interrogates
 // the HANDLERS, never the values the router holds, for the reason
 // requirePermissionInvalidatorWired gives.
-func dangerousActionGateGap(ch *channels.Handler, mem *members.Handler, rb *rbac.Handler, med *media.Handler, inv *invites.Handler) string {
+func dangerousActionGateGap(ch *channels.Handler, mem *members.Handler, rb *rbac.Handler, med *media.Handler, inv *invites.Handler, em *emojis.Handler) string {
 	switch {
 	case ch == nil || !ch.HasMFAVerifier():
 		return "channels handler has no MFA verifier: deleting a channel or shortening its message expiration would fail on every enforcing server"
@@ -47,6 +48,12 @@ func dangerousActionGateGap(ch *channels.Handler, mem *members.Handler, rb *rbac
 		return "invites handler has no MFA verifier: vanity invite mutations would fail on every enforcing server"
 	case !inv.HasRedis():
 		return "invites handler has no Redis client: the step-up attempt budget would deny every gated vanity invite mutation"
+	case em == nil || !em.HasMFAVerifier():
+		return "emojis handler has no MFA verifier: server emoji mutations would fail on every enforcing server"
+	case !em.HasRedis():
+		return "emojis handler has no Redis client: the step-up attempt budget would deny every gated server emoji mutation"
+	case !em.HasResolver():
+		return "emojis handler has no permission resolver: server emoji mutations would be authorized by membership alone"
 	}
 	return ""
 }
@@ -60,9 +67,9 @@ func dangerousActionGateGap(ch *channels.Handler, mem *members.Handler, rb *rbac
 // carries a code with a 503. Boot is where that should surface. Extracted from
 // NewRouter, which sits at the go:S3776 limit.
 func requireDangerousActionGatesWired(
-	log *logger.Logger, ch *channels.Handler, mem *members.Handler, rb *rbac.Handler, med *media.Handler, inv *invites.Handler,
+	log *logger.Logger, ch *channels.Handler, mem *members.Handler, rb *rbac.Handler, med *media.Handler, inv *invites.Handler, em *emojis.Handler,
 ) {
-	if gap := dangerousActionGateGap(ch, mem, rb, med, inv); gap != "" {
+	if gap := dangerousActionGateGap(ch, mem, rb, med, inv, em); gap != "" {
 		log.Fatal(gap)
 	}
 }
