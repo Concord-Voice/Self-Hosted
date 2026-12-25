@@ -1201,6 +1201,27 @@ func TestUpdateConversation_RenameGroup(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 }
 
+func TestUpdateConversationBroadcastsDMConversationUpdated(t *testing.T) {
+	ts := setupTS(t)
+	admin := ts.CreateTestUser(t, "upconvbcastadmin")
+	member := ts.CreateTestUser(t, "upconvbcastmem")
+	convID := createTestGroup(t, ts, admin, member)
+	expectedIconURL := "/api/v1/media/dm-icons/" + convID
+	_, err := ts.DB.Exec(`UPDATE dm_conversations SET icon_url = $1 WHERE id = $2`, expectedIconURL, convID)
+	require.NoError(t, err)
+	observer := dialDMObserver(t, ts, member.ID, convID)
+
+	w := ts.DoRequest(http.MethodPatch, pathDMConversationsPrefix+convID, map[string]interface{}{
+		"name": "Renamed Squad",
+	}, testhelpers.AuthHeaders(admin.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	event := readUntilDMEvent(t, observer, "dm_conversation_updated")
+	assert.Equal(t, convID, event["conversation_id"])
+	assert.Equal(t, "Renamed Squad", event["name"])
+	assert.Equal(t, expectedIconURL, event["icon_url"])
+}
+
 func TestUpdateConversationRejectsStaleCredentialEpoch(t *testing.T) {
 	ts, boundary := testhelpers.SetupStaleBoundaryServer(t)
 	admin := ts.CreateTestUser(t, "rename_stale_epoch_admin")

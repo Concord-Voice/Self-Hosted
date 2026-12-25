@@ -73,12 +73,13 @@ func TestCORSAllowedOriginSetsHeaders(t *testing.T) {
 	assert.Equal(t, "true", w.Header().Get("Access-Control-Allow-Credentials"))
 	assert.Contains(t, w.Header().Get("Access-Control-Allow-Headers"), "X-Machine-Id")
 	assert.Contains(t, w.Header().Get("Access-Control-Allow-Headers"), "X-Attestation-Token")
+	assert.Contains(t, w.Header().Get("Access-Control-Allow-Headers"), "If-None-Match")
 	assert.Equal(t,
 		middleware.SessionIssuedHeader+", "+middleware.SessionIDHeader+", "+
 			middleware.RateLimitResetHeader+", "+middleware.RateLimitLimitHeader+", "+
 			middleware.RetryAfterHeader+", "+middleware.FileMimeTypeHeader+", "+
 			middleware.FileKeyVersionHeader+", "+middleware.FileE2EEFormatHeader+", "+
-			middleware.FileUploaderIDHeader+", "+middleware.FileScopeHeader+", "+middleware.FileScopeIDHeader,
+			middleware.FileUploaderIDHeader+", "+middleware.FileScopeHeader+", "+middleware.FileScopeIDHeader+", ETag",
 		w.Header().Get("Access-Control-Expose-Headers"),
 	)
 
