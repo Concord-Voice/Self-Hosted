@@ -897,31 +897,15 @@ func (h *Handler) RemoveTimeout(c *gin.Context) {
 		return
 	}
 
-	if !h.runModerationTx(c, serverID, userID, targetUserID, errMsgUserNotMember, errMsgFailedTimeoutMember,
-		func(ctx context.Context, tx *sql.Tx) (rbac.AuditReceipt, bool, error) {
-			result, err := tx.ExecContext(ctx,
-				"UPDATE server_members SET timed_out_until = NULL WHERE server_id = $1 AND user_id = $2",
-				serverID, targetUserID,
-			)
-			if err != nil {
-				return rbac.AuditReceipt{}, false, err
-			}
-			rows, err := result.RowsAffected()
-			if err != nil {
-				return rbac.AuditReceipt{}, false, err
-			}
-			if rows == 0 {
-				return rbac.AuditReceipt{}, false, sql.ErrNoRows
-			}
-			receipt, err := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
-				ServerID:   serverID,
-				ActorID:    &userID,
-				Action:     "member_timeout_removed",
-				TargetType: "member",
-				TargetID:   &targetUserID,
-			})
-			return receipt, err == nil, err
-		}) {
+	if !h.runModerationExecAudit(c, moderationExecAudit{
+		serverID:     serverID,
+		actorID:      userID,
+		targetUserID: targetUserID,
+		query:        "UPDATE server_members SET timed_out_until = NULL WHERE server_id = $1 AND user_id = $2",
+		action:       "member_timeout_removed",
+		notFoundMsg:  errMsgUserNotMember,
+		failMsg:      errMsgFailedTimeoutMember,
+	}) {
 		return
 	}
 
@@ -2182,28 +2166,15 @@ func (h *Handler) UnbanMember(c *gin.Context) {
 		return
 	}
 
-	if !h.runModerationTx(c, serverID, userID, targetUserID, "User is not banned", errMsgFailedUnbanMember,
-		func(ctx context.Context, tx *sql.Tx) (rbac.AuditReceipt, bool, error) {
-			result, err := tx.ExecContext(ctx, `DELETE FROM server_bans WHERE server_id = $1 AND user_id = $2`, serverID, targetUserID)
-			if err != nil {
-				return rbac.AuditReceipt{}, false, err
-			}
-			rows, err := result.RowsAffected()
-			if err != nil {
-				return rbac.AuditReceipt{}, false, err
-			}
-			if rows == 0 {
-				return rbac.AuditReceipt{}, false, sql.ErrNoRows
-			}
-			receipt, err := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
-				ServerID:   serverID,
-				ActorID:    &userID,
-				Action:     "member_unbanned",
-				TargetType: "member",
-				TargetID:   &targetUserID,
-			})
-			return receipt, err == nil, err
-		}) {
+	if !h.runModerationExecAudit(c, moderationExecAudit{
+		serverID:     serverID,
+		actorID:      userID,
+		targetUserID: targetUserID,
+		query:        `DELETE FROM server_bans WHERE server_id = $1 AND user_id = $2`,
+		action:       "member_unbanned",
+		notFoundMsg:  "User is not banned",
+		failMsg:      errMsgFailedUnbanMember,
+	}) {
 		return
 	}
 

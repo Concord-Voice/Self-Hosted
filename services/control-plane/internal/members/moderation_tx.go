@@ -95,3 +95,41 @@ func (h *Handler) runModerationTx(
 	receipt.Confirm(ctx)
 	return true
 }
+
+type moderationExecAudit struct {
+	serverID     string
+	actorID      string
+	targetUserID string
+	query        string
+	action       string
+	notFoundMsg  string
+	failMsg      string
+}
+
+// runModerationExecAudit runs a single-row ExecContext inside runModerationTx,
+// maps zero affected rows to sql.ErrNoRows (404 notFoundMsg), and records the
+// corresponding member audit row in the same transaction.
+func (h *Handler) runModerationExecAudit(c *gin.Context, req moderationExecAudit) bool {
+	return h.runModerationTx(c, req.serverID, req.actorID, req.targetUserID, req.notFoundMsg, req.failMsg,
+		func(ctx context.Context, tx *sql.Tx) (rbac.AuditReceipt, bool, error) {
+			result, err := tx.ExecContext(ctx, req.query, req.serverID, req.targetUserID)
+			if err != nil {
+				return rbac.AuditReceipt{}, false, err
+			}
+			rows, err := result.RowsAffected()
+			if err != nil {
+				return rbac.AuditReceipt{}, false, err
+			}
+			if rows == 0 {
+				return rbac.AuditReceipt{}, false, sql.ErrNoRows
+			}
+			receipt, err := h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+				ServerID:   req.serverID,
+				ActorID:    &req.actorID,
+				Action:     req.action,
+				TargetType: "member",
+				TargetID:   &req.targetUserID,
+			})
+			return receipt, err == nil, err
+		})
+}
