@@ -237,3 +237,43 @@ func TestCompleteLink_PasswordAloneNeverMintsSessionForMFAUser(t *testing.T) {
 	_, err = rdb.Get(context.Background(), "sso_token:tok-attacker").Result()
 	require.Error(t, err)
 }
+
+func TestCompleteLink_PasswordLoginDisabledRefusesWithoutMintingOrLinking(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const victim = "33333333-3333-4333-8333-333333333333"
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	adapter := &fakeAuthAdapter{
+		PrepareSSOLinkErr: auth.ErrSSOPasswordDisabled,
+	}
+	h := oauth.NewHandler(oauth.HandlerDeps{Redis: rdb, AuthHandler: adapter})
+	r := gin.New()
+	r.POST("/api/v1/auth/sso/:provider/complete-link", h.CompleteLink)
+
+	payload, err := json.Marshal(map[string]any{
+		"provider": "google", "provider_user_id": "attacker-google-sub", "provider_email": "victim@example.test",
+		"target_user_id": victim, "branch": "account_link", "created_at": time.Now().UTC().Format(time.RFC3339),
+	})
+	require.NoError(t, err)
+	require.NoError(t, rdb.Set(context.Background(), "sso_token:tok-disabled", payload, 15*time.Minute).Err())
+
+	body, err := json.Marshal(map[string]string{"sso_token": "tok-disabled", "password": "correct-password"}) //nolint:gosec // test-only credential fixture
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/sso/google/complete-link", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	var resp map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, "account_uses_sso", resp["error_code"])
+	require.Empty(t, w.Header().Values("Set-Cookie"))
+	require.Zero(t, adapter.IssueAccessAndRefreshBoundCalls)
+	require.Nil(t, adapter.LinkedIdentity)
+
+	// The sso_token is single use even when password login is disabled.
+	_, err = rdb.Get(context.Background(), "sso_token:tok-disabled").Result()
+	require.Error(t, err)
+}
