@@ -124,12 +124,16 @@ type recordingPhoneProvider struct {
 	mu     sync.Mutex
 	starts []phoneverify.StartRequest
 	checks []phoneverify.CheckRequest
+	refuse *phoneverify.Rejection
 }
 
 func (p *recordingPhoneProvider) Start(_ context.Context, req phoneverify.StartRequest) (phoneverify.Verification, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.starts = append(p.starts, req)
+	if p.refuse != nil {
+		return phoneverify.Verification{}, p.refuse
+	}
 	return phoneverify.Verification{SID: "VE0123456789abcdef0123456789abcdef", Status: phoneverify.StatusPending, Channel: req.Channel}, nil
 }
 
