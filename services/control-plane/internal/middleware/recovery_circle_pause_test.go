@@ -23,11 +23,19 @@ func (unreadPauseBody) Close() error { return nil }
 
 func TestRecoveryCirclePauseMiddleware(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
+	for _, tc := range []struct {
+		method, message string
+		pause           gin.HandlerFunc
+	}{
+		{http.MethodGet, "Recovery Circle recovery is temporarily paused. Use another recovery method.", middleware.RecoveryCirclePaused},
+		{http.MethodPost, "Recovery Circle recovery is temporarily paused. Use another recovery method.", middleware.RecoveryCirclePaused},
+		{http.MethodPut, "Recovery Circle setup is temporarily paused. A saved Recovery Circle is not changed.", middleware.RecoveryCircleSetupPaused},
+	} {
+		method := tc.method
 		t.Run(method, func(t *testing.T) {
 			router := gin.New()
 			called := false
-			router.Handle(method, "/paused", middleware.RecoveryCirclePaused, func(c *gin.Context) {
+			router.Handle(method, "/paused", tc.pause, func(c *gin.Context) {
 				called = true
 				c.JSON(http.StatusOK, gin.H{"encrypted_share": "must-not-escape"})
 			})
@@ -37,7 +45,7 @@ func TestRecoveryCirclePauseMiddleware(t *testing.T) {
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, request)
 			assert.Equal(t, http.StatusServiceUnavailable, w.Code, "pause must return 503 without reading even a malformed request body")
-			assert.JSONEq(t, `{"error":"Recovery Circle recovery is temporarily paused. Use another recovery method.","error_code":"recovery_circle_paused"}`, w.Body.String(), "pause must return exactly the stable two-field error contract")
+			assert.JSONEq(t, `{"error":"`+tc.message+`","error_code":"recovery_circle_paused"}`, w.Body.String(), "pause must return exactly the stable two-field error contract")
 			assert.Empty(t, w.Header().Get("Retry-After"), "pause must not promise a reopening time")
 			assert.False(t, called, "pause must abort downstream handlers and limiters")
 		})

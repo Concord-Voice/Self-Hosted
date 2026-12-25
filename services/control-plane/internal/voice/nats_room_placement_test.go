@@ -11,7 +11,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/roomplacement"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
-	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
@@ -233,10 +232,7 @@ func TestRefreshOnlyJoinSpendsIntentAfterDatabaseRollback(t *testing.T) {
 		url = "nats://localhost:4222"
 	}
 	publisher := natstest.Connect(t, url)
-	t.Cleanup(func() { _ = publisher.Close() })
-	observer, err := natsclient.Connect(url)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = observer.Close() })
+	observer := natstest.Connect(t, url)
 	disconnects := make(chan map[string]string, 1)
 	subscription, err := observer.Subscribe(natsSubjectEnforceDisconnect, func(data []byte) {
 		var payload map[string]string
@@ -328,10 +324,7 @@ func TestRefreshOnlyJoinRejectsMismatchedAdmissionAtExactSocket(t *testing.T) {
 		url = "nats://localhost:4222"
 	}
 	publisher := natstest.Connect(t, url)
-	t.Cleanup(func() { _ = publisher.Close() })
-	observer, err := natsclient.Connect(url)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = observer.Close() })
+	observer := natstest.Connect(t, url)
 	disconnects := make(chan map[string]string, 1)
 	subscription, err := observer.Subscribe(natsSubjectEnforceDisconnect, func(data []byte) {
 		var payload map[string]string

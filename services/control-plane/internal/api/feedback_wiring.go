@@ -14,8 +14,9 @@ import (
 
 // buildFeedbackHandler constructs the #158 feedback handler. The reserved
 // self-host disabled repository selects a handler that refuses reports before
-// reading them. Other configurations wire the GitHub REST client when both
-// credentials are set, or retain the development stub when either is empty.
+// reading them. Other configurations wire the GitHub REST client when the
+// repository and a credential (GitHub App or PAT) are set, or retain the
+// development stub when either is empty.
 // Config's production credential guard remains mandatory.
 //
 // Mirrors the `buildPrivacyHandler` / `buildOAuthHandler` / `build*Handler`
@@ -27,8 +28,13 @@ func buildFeedbackHandler(cfg *config.Config, log *logger.Logger) *feedback.Hand
 		return feedback.NewDisabledHandler()
 	}
 	var github feedback.GitHubIssueCreator
-	if cfg.GitHubFeedback.Token != "" && cfg.GitHubFeedback.Repo != "" {
-		github = feedback.NewClient(cfg.GitHubFeedback.Token, cfg.GitHubFeedback.Repo)
+	gh := cfg.GitHubFeedback
+	switch {
+	case gh.Repo == "":
+	case gh.AppKey != nil:
+		github = feedback.NewAppClient(gh.AppClientID, gh.AppInstallationID, gh.AppKey, gh.Repo)
+	case gh.Token != "":
+		github = feedback.NewClient(gh.Token, gh.Repo)
 	}
 	// Derive a dedicated correlation key from JWTSecret via HKDF (never reuse
 	// the raw signing key) so the reporter-token purpose is cryptographically

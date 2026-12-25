@@ -324,6 +324,14 @@ func TestClientVersionValidationRejectsMalformedValuesInEveryEnvironment(t *test
 // public-mirror leak-prevention requirement — the leak-check guard
 // (scripts/check-public-mirror-leaks.sh) regression-locks the source side;
 // this test regression-locks the runtime default.
+func TestLoad_StorageDiskPath(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development") // skip production guards
+	t.Setenv("STORAGE_DISK_PATH", "/srv/object-disk")
+	cfg, err := Load()
+	require.NoError(t, err)
+	assert.Equal(t, "/srv/object-disk", cfg.StorageDiskPath)
+}
+
 func TestLoad_AllowedOriginsDefault_OmitsHostedSpaOrigin(t *testing.T) {
 	t.Setenv("ENVIRONMENT", "development") // skip production guards
 	t.Setenv("ALLOWED_ORIGINS", "")        // force default
@@ -461,7 +469,7 @@ func validProductionConfig() *Config { // #nosec G101 -- test fixture with fake 
 		// either is a fatal-exit per the guards added on this branch.
 		GitHubFeedback: GitHubFeedbackConfig{ //nolint:gosec // G101: test fixture with fake PAT, not a real credential
 			Token: "ghp_real_production_pat", // #nosec G101 -- test fixture, not a real PAT
-			Repo:  "Concord-Voice/Concord-Voice-Feedback",
+			Repo:  "Concord-Voice/Feedback",
 		},
 		// #1688 — admin WebAuthn relying party. When the console is enabled,
 		// production requires RP_ID, ≥1 origin, AND a non-empty AAGUID allow-list
@@ -834,13 +842,13 @@ func TestMediaPlaneURLIsRoot(t *testing.T) {
 func TestLoad_FeedbackFieldsAreTrimmed(t *testing.T) {
 	t.Setenv("ENVIRONMENT", "development")
 	t.Setenv("FEEDBACK_PAT", "  ghp_trim_me\n") //nolint:gosec // test fixture, not a real PAT
-	t.Setenv("FEEDBACK_REPO", "\tConcord-Voice/Concord-Voice-Feedback \n")
+	t.Setenv("FEEDBACK_REPO", "\tConcord-Voice/Feedback \n")
 
 	cfg, err := Load()
 	require.NoError(t, err)
 	assert.Equal(t, "ghp_trim_me", cfg.GitHubFeedback.Token,
 		"FEEDBACK_PAT must be TrimSpace'd at Load")
-	assert.Equal(t, "Concord-Voice/Concord-Voice-Feedback", cfg.GitHubFeedback.Repo,
+	assert.Equal(t, "Concord-Voice/Feedback", cfg.GitHubFeedback.Repo,
 		"FEEDBACK_REPO must be TrimSpace'd at Load")
 }
 
@@ -876,7 +884,7 @@ func TestValidateProductionRejectsMalformedFeedbackRepo(t *testing.T) {
 // the shape check doesn't reject legitimate values).
 func TestValidateProductionAcceptsValidFeedbackRepo(t *testing.T) {
 	accepts := []string{
-		"Concord-Voice/Concord-Voice-Feedback",
+		"Concord-Voice/Feedback",
 		"owner/repo",
 		"a/b",
 		"org.with.dots/repo_with-mix.123",
@@ -898,7 +906,7 @@ func TestFeedbackRepoHasValidShape(t *testing.T) {
 	}{
 		// Valid:
 		{"owner/repo", true},
-		{"Concord-Voice/Concord-Voice-Feedback", true},
+		{"Concord-Voice/Feedback", true},
 		{"a/b", true},
 		{"org.with.dots/repo_with-mix.123", true},
 		// Invalid:
@@ -1581,13 +1589,13 @@ func TestValidateAttestation_AcceptsFullyQualifiedSubjectPrefix(t *testing.T) {
 func TestGitHubFeedbackConfig_String_Redacts_Token(t *testing.T) {
 	cfg := GitHubFeedbackConfig{ //nolint:gosec // G101: test fixture with fake PAT
 		Token: "ghp_1234567890abcdef1234567890abcdef12345678", // #nosec G101 -- test fixture, not a real PAT // pragma: allowlist secret
-		Repo:  "Concord-Voice/Concord-Voice-Feedback",
+		Repo:  "Concord-Voice/Feedback",
 	}
 	s := cfg.String()
 	assert.NotContains(t, s, "ghp_1234567890abcdef1234567890abcdef12345678", // pragma: allowlist secret
 		"PAT must NEVER appear in String() output")
 	assert.Contains(t, s, "[REDACTED")
-	assert.Contains(t, s, "Concord-Voice/Concord-Voice-Feedback",
+	assert.Contains(t, s, "Concord-Voice/Feedback",
 		"Repo slug is non-sensitive and SHOULD appear in String() for diagnostics")
 }
 
@@ -2014,4 +2022,35 @@ func TestRecoveryLegacyCodeParsing(t *testing.T) {
 	t.Setenv("RECOVERY_LEGACY_CODE", "no")
 	_, err := Load()
 	require.ErrorContains(t, err, "RECOVERY_LEGACY_CODE")
+}
+
+// UPLOAD_MAX_SIZE belongs to self-hosted operators. A value that cannot be
+// honoured stops startup instead of falling back to a cap nobody chose.
+func TestUploadMaxSize(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+	load := func(instance, raw string) (int64, error) {
+		t.Setenv("INSTANCE_TYPE", instance)
+		t.Setenv("UPLOAD_MAX_SIZE", raw)
+		cfg, err := Load()
+		if err != nil {
+			return 0, err
+		}
+		return cfg.InstanceUploadLimit(), nil
+	}
+	for raw, want := range map[string]int64{"": 0, "1048576": 1 << 20, " 52428800 ": 50 << 20, "4294967296": 4 << 30} {
+		got, err := load("self-hosted", raw)
+		require.NoError(t, err, raw)
+		assert.Equal(t, want, got, raw)
+	}
+	for _, raw := range []string{"0", "-1", "1048575", "4294967297", "500MB", "1e9", "99999999999999999999"} {
+		_, err := load("self-hosted", raw)
+		require.ErrorContains(t, err, "UPLOAD_MAX_SIZE", raw)
+	}
+	for _, raw := range []string{"52428800", "500MB"} {
+		got, err := load("saas", raw)
+		require.NoError(t, err, raw)
+		assert.Zero(t, got, "a hosted instance ignores UPLOAD_MAX_SIZE")
+	}
+	assert.Zero(t, (&Config{UploadMaxSize: 1 << 20}).InstanceUploadLimit())
+	assert.Zero(t, (*Config)(nil).InstanceUploadLimit())
 }

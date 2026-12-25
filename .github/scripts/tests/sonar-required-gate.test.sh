@@ -542,7 +542,8 @@ assert publisher["permissions"] == {"actions": "read", "pull-requests": "write"}
 assert [s["name"] for s in publisher["steps"]] == [
     "Download install-script warnings", "Publish install-script warnings to PR",
 ]
-assert publisher["steps"][0]["with"]["name"] == "ioc-install-script-warnings"
+assert publisher["steps"][0]["with"]["artifact-ids"] == "${{ needs.pr-ci.outputs.install-script-warnings-id || '0' }}"
+assert "name" not in publisher["steps"][0]["with"]
 assert "download-artifact@" in publisher["steps"][0]["uses"]
 assert "github-script@" in publisher["steps"][1]["uses"]
 assert all("run" not in s and "checkout@" not in s["uses"] for s in publisher["steps"])
@@ -641,6 +642,7 @@ with tempfile.TemporaryDirectory() as temporary:
     publish_case({"count": 2, "warnings": [warning]}, [attacker, bot], None)
     publish_case({"count": 1, "warnings": ["untrusted text"]}, [attacker, bot], None)
     publish_case({"count": 1, "warnings": [warning + "x" * 1000]}, [attacker, bot], None)
+    publish_case({"count": 1, "warnings": [warning + "\n# heading"]}, [attacker, bot], None)
 result = jobs["result"]
 assert result["needs"] == ["pr-ci", "protected-sonar", "osv", "publish-install-script-warnings", "migration-lint"]
 assert result["if"] == "${{ always() }}"
@@ -656,6 +658,8 @@ assert verifier["env"]["JOBS_JSON"] == "${{ needs.pr-ci.outputs.report-jobs || '
 assert verifier["env"]["COVERAGE_JSON"] == "${{ needs.pr-ci.outputs.coverage-uploads || '{}' }}"
 assert verifier["env"]["GITHUB_RUN_ATTEMPT"] == "${{ github.run_attempt }}"
 assert "verify-pr-scan-results.py" in verifier["run"]
+assert verifier["env"]["SARIF_IDS_JSON"] == "${{ needs.pr-ci.outputs.sarif-ids || '{}' }}"
+assert verifier["env"]["OSV_SARIF_ID"] == "${{ needs.osv.outputs.sarif-id }}"
 pins = next(step for step in result["steps"] if step.get("id") == "pins")
 assert pins["if"] == "${{ always() }}"
 assert pins["env"] == {"HEAD_SHA": "${{ github.event.pull_request.head.sha }}"}

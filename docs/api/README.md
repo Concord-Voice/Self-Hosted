@@ -81,6 +81,16 @@ The response bodies, security alternatives, header requirements, and error
 shapes are canonical in [openapi.yaml](./openapi.yaml). Keep client integrations
 bound to those operation definitions rather than duplicating them here.
 
+### Email and phone verification
+
+A boolean `email_phone_hardened` in `GET /mfa/status` signals support for independent settings. Use `POST /mfa/email-sms/disable` with `method` set to `email` to keep the verified phone. Older servers can remove both. Use `PUT /mfa/recovery-hardened` with `scope` set to `email_phone` and the desired `enabled` value to pair or separate the factors. Both changes require the usual settings verification. Enabling pairing requires both factors to be eligible for sign-in, plus an authenticator app or security key that is not reserved for recovery, so that the user can still sign in when phone delivery is unavailable. Recovery also requires both while paired. Turning off pairing restores the independent recovery preference, even if delivery is unavailable. The `recovery_hardened` response reports the effective recovery requirement. It never implies paired sign-in.
+
+While paired, the server returns `409 Conflict` if you try to remove either method, reserve either for recovery only, lower the recovery requirement, or reserve or remove the last authenticator app or security key available for sign-in. Turn off pairing before making those changes.
+
+When the server offers `email_phone`, present one choice alongside the other offered methods. Request an email code at `POST /auth/mfa/email/send` and verify it at `POST /auth/mfa/verify` with method `email_phone`. The response `{"mfa_required":true,"next_method":"sms"}` means the challenge is still open. Keep its token, choose an offered route from `phone_mfa` and call `POST /auth/mfa/phone/send`. Verify the phone code with method `sms` and the same token. A different eligible method can still complete the challenge. Use `default_method` only when offered.
+
+Self-Hosted administrators can leave phone verification disabled. Text may arrive as RCS or SMS from the first attempt.
+
 ### Private DM Icon Reads
 
 `GET /media/dm-icons/{conversationId}` requires Bearer authentication and current
@@ -118,7 +128,7 @@ the counts below can count the same operation twice.
 | --- | ---: | --- | --- |
 | Auth | 31 | `/auth/{register,login,refresh,logout,ws-ticket}`, `/auth/register/*`, `/auth/recovery/*`, `/auth/sso/{provider}/*`, `/auth/mfa/{verify,email/send}`, `/auth/passkey/{begin,finish}`, `/auth/backup-email/remove/*` | Mixed — public (rate-limited), refresh cookie or `X-Refresh-Token`, MFA challenge token, Bearer for `ws-ticket` |
 | MFA | 45 | `/mfa/{status,totp/*,webauthn/*,backup-codes/*,trusted-devices/*,recovery-*,backup-email,backup-emails*,email-target,email-sms/*}` | Bearer |
-| Users | 25 | `/users/me`, `/users/me/{keys,password,preferences,link-preview-policy,security,saved-gifs,sso-identities,friend-organization,email/*}`, `/users/search`, `/users/{user_id}/{profile,public-key,friend-request-eligibility}` | Bearer |
+| Users | 27 | `/users/me`, `/users/me/{keys,password,preferences,link-preview-policy,security,saved-gifs,sso-identities,friend-organization,email/*}`, `/users/me/keys/enrollment`, `/users/me/keys/enrollment/challenge`, `/users/search`, `/users/{user_id}/{profile,public-key,friend-request-eligibility}` | Bearer |
 | Sessions | 4 | `/sessions`, `/sessions/{id}`, `/sessions/{revoke-all,revocation-mode}` | Bearer |
 | Servers | 26 | `/servers`, `/servers/{id}`, `/servers/unread-status`, `/servers/{id}/{roles,roles/{role_id},roles/reorder,permissions,audit-log,entitlements,mute-states,transfer-ownership}`, `/ownership/reverse/{token}` | Bearer |
 | Directory | 7 | `/directory/servers`, `/servers/{id}/directory`, `/servers/{id}/directory/rotate-invite`, `/admin/directory/servers/*` | Mixed — public directory search, Bearer (`Manage Server` + MFA) for listing management, Admin token for moderation |
@@ -142,7 +152,7 @@ the counts below can count the same operation twice.
 | Attestation | 4 | `/attestation/verify`, `/internal/attestation/publish/{binary,spa}` | Bearer |
 | Redemption | 2 | `/redeem`, `/admin/redemption/codes` | Bearer; the admin path additionally requires an admin token |
 | Feedback | 1 | `/feedback` | Bearer |
-| Platform | 21 | `/client/config`, `/server/capabilities`, `/entitlements`, `/subscriptions/me`, `/updates/{filename}` | Mixed — `client/config` and `server/capabilities` public (rate-limited), the rest Bearer |
+| Platform | 25 | `/client/config`, `/server/capabilities`, `/authority/relay`, `/entitlements`, `/subscriptions/me`, `/updates/{filename}` | Mixed — `client/config`, `server/capabilities`, `authority/relay` and the update downloads need no bearer token, the billing webhook is signed, the rest Bearer |
 | WebSocket | 1 | `/ws` | Ticket or Bearer |
 | Admin Metrics | 4 | `/admin/api/v1/*` — see [admin-metrics.openapi.yaml](./admin-metrics.openapi.yaml) | Admin token |
 

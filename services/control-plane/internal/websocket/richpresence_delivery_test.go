@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -190,6 +191,7 @@ func TestDeliverRichPresenceClearsThenDisconnectWritesClearBeforeClosing(t *test
 	hub.userClients[client.UserID] = map[uuid.UUID]bool{client.ID: true}
 	client.Send <- []byte(`{"type":"stale_pre_tier_down_projection"}`)
 	senderID := uuid.New()
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, client)
 
 	require.NoError(t, hub.DeliverRichPresenceClearsThenDisconnect(
 		context.Background(),
@@ -268,6 +270,8 @@ func TestDeliverRichPresenceClearsThenDisconnectClosesBlockedWriter(t *testing.T
 	client.activityRichPresenceCapable = true
 	hub.clients[client.ID] = client
 	hub.userClients[client.UserID] = map[uuid.UUID]bool{client.ID: true}
+	senderID := uuid.New()
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, client)
 	writeDone := make(chan bool, 1)
 	go func() {
 		writeDone <- client.writePumpMessage([]byte(`{"type":"stale_pre_revocation_projection"}`), true)
@@ -297,7 +301,7 @@ func TestDeliverRichPresenceClearsThenDisconnectClosesBlockedWriter(t *testing.T
 		delivered <- hub.DeliverRichPresenceClearsThenDisconnect(
 			context.Background(),
 			[]presence.DeliveryPlan{{
-				SenderID: uuid.New(), Category: presence.CategoryServerVoice,
+				SenderID: senderID, Category: presence.CategoryServerVoice,
 				ClearRecipients: map[uuid.UUID]bool{client.UserID: true},
 			}},
 			map[uuid.UUID]bool{client.UserID: true},
@@ -333,6 +337,8 @@ func TestDeliverRichPresenceClearsThenDisconnectClosesBlockedKeepalive(t *testin
 	client.activityRichPresenceCapable = true
 	hub.clients[client.ID] = client
 	hub.userClients[client.UserID] = map[uuid.UUID]bool{client.ID: true}
+	senderID := uuid.New()
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, client)
 	tickDone := make(chan bool, 1)
 	go func() { tickDone <- client.writePumpTick(true) }()
 	select {
@@ -352,7 +358,7 @@ func TestDeliverRichPresenceClearsThenDisconnectClosesBlockedKeepalive(t *testin
 		delivered <- hub.DeliverRichPresenceClearsThenDisconnect(
 			context.Background(),
 			[]presence.DeliveryPlan{{
-				SenderID: uuid.New(), Category: presence.CategoryServerVoice,
+				SenderID: senderID, Category: presence.CategoryServerVoice,
 				ClearRecipients: map[uuid.UUID]bool{client.UserID: true},
 			}},
 			map[uuid.UUID]bool{client.UserID: true},
@@ -515,6 +521,9 @@ func TestDeliverRichPresence_ClearsBeforeUpdatesOnEveryConnectedDevice(t *testin
 	}
 	unrelated := customTextDeliveryClient(hub, unrelatedID, 1)
 
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, clearDevices...)
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, bothDevices...)
+
 	err := hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
 		SenderID:         senderID,
 		Category:         presence.CategoryServerVoice,
@@ -539,6 +548,116 @@ func TestDeliverRichPresence_ClearsBeforeUpdatesOnEveryConnectedDevice(t *testin
 	assertNoMessage(t, unrelated)
 }
 
+// giveRichPresenceBadge records that each client was already sent the badge.
+func giveRichPresenceBadge(senderID uuid.UUID, category presence.Category, clients ...*Client) {
+	for _, client := range clients {
+		client.applyRichPresenceTransitionLocked(richPresenceDeliveryTransition{
+			key: richPresenceDeliveryKey{senderID: senderID, category: category}, present: true,
+		})
+	}
+}
+
+// A clear names the sender and the category, so a client that never had the
+// badge must not get one. It must not be disconnected for a full queue either.
+func TestDeliverRichPresence_ClearSkipsClientsThatNeverHadTheBadge(t *testing.T) {
+	for _, category := range []presence.Category{presence.CategoryServerVoice, presence.CategoryPrivateCall} {
+		t.Run(string(category), func(t *testing.T) {
+			hub := newCustomTextDeliveryHub()
+			senderID, recipientID := uuid.New(), uuid.New()
+			holder := activityRichPresenceDeliveryClient(hub, recipientID, 2)
+			stranger := activityRichPresenceDeliveryClient(hub, recipientID, 0)
+			giveRichPresenceBadge(senderID, category, holder)
+			hub.customTextClientDisconnect = func(*Client) error {
+				return errors.New("nobody should be disconnected")
+			}
+			plan := presence.DeliveryPlan{
+				SenderID: senderID, Category: category, ClearRecipients: map[uuid.UUID]bool{recipientID: true},
+			}
+
+			require.NoError(t, hub.DeliverRichPresence(context.Background(), plan))
+			require.NoError(t, hub.DeliverRichPresence(context.Background(), plan))
+
+			assertRichPresenceClear(t, readClientMsg(t, holder), senderID, category)
+			assert.Empty(t, holder.Send, "a delivered clear is not repeated")
+			assert.Empty(t, stranger.Send)
+		})
+	}
+}
+
+// The clear-then-reconnect path must leave a client alone when it never had the
+// badge, and must close one that is still loading without naming the sender.
+func TestDeliverRichPresenceClearsThenDisconnectSkipsClientsThatNeverHadTheBadge(t *testing.T) {
+	hub := newCustomTextDeliveryHub()
+	senderID, recipientID := uuid.New(), uuid.New()
+	stranger := activityRichPresenceDeliveryClient(hub, recipientID, 2)
+	loading := activityRichPresenceDeliveryClient(hub, recipientID, 2)
+	loading.beginBootstrap()
+	legacyStranger := customTextDeliveryClient(hub, recipientID, 2)
+	legacyHolder := customTextDeliveryClient(hub, recipientID, 2)
+	giveRichPresenceBadge(senderID, presence.CategoryPrivateCall, legacyHolder)
+	var disconnected []*Client
+	hub.customTextClientDisconnect = func(client *Client) error {
+		disconnected = append(disconnected, client)
+		return nil
+	}
+
+	require.NoError(t, hub.DeliverRichPresenceClearsThenDisconnect(
+		context.Background(),
+		[]presence.DeliveryPlan{{
+			SenderID: senderID, Category: presence.CategoryPrivateCall,
+			ClearRecipients: map[uuid.UUID]bool{recipientID: true},
+		}},
+		map[uuid.UUID]bool{recipientID: true},
+	))
+
+	assert.ElementsMatch(t, []*Client{loading, legacyHolder}, disconnected)
+	assert.Empty(t, stranger.Send)
+	assert.Empty(t, legacyStranger.Send)
+	assert.Empty(t, loading.Send)
+	assert.Empty(t, loading.bootstrapLive)
+}
+
+// A clear buffered behind a loading snapshot is sent only when that snapshot, or
+// an update buffered before it, shows the badge.
+func TestBootstrapLeavesOutClearsForABadgeItDoesNotShow(t *testing.T) {
+	senderID := uuid.New()
+	key := richPresenceDeliveryKey{senderID: senderID, category: presence.CategoryPrivateCall}
+	for _, test := range []struct {
+		name     string
+		snapshot map[richPresenceDeliveryKey]struct{}
+		present  []bool
+		want     []string
+	}{
+		{name: "never shown", present: []bool{false, false}},
+		{name: "in the snapshot", snapshot: map[richPresenceDeliveryKey]struct{}{key: {}},
+			present: []bool{false, false}, want: []string{"0"}},
+		{name: "in a buffered update", present: []bool{false, true, false}, want: []string{"1", "2"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hub := newCustomTextDeliveryHub()
+			client := activityRichPresenceDeliveryClient(hub, uuid.New(), 8)
+			client.beginBootstrap()
+			require.Equal(t, bootstrapBufferEnqueued, client.bufferBootstrapLive([]byte("other")))
+			for index, present := range test.present {
+				_, buffered := client.enqueueRichPresence(
+					[]byte(strconv.Itoa(index)), richPresenceDeliveryTransition{key: key, present: present},
+				)
+				require.True(t, buffered)
+			}
+			client.setRichPresenceSnapshot(test.snapshot)
+
+			require.True(t, hub.completeClientBootstrap(client, []byte("snapshot")))
+
+			close(client.Send)
+			var got []string
+			for frame := range client.Send {
+				got = append(got, string(frame))
+			}
+			assert.Equal(t, append([]string{"snapshot", "other"}, test.want...), got)
+		})
+	}
+}
+
 func TestDeliverRichPresence_RequiresUpgradeActivityCapabilityForLiveFrames(t *testing.T) {
 	hub := newCustomTextDeliveryHub()
 	senderID := uuid.New()
@@ -551,6 +670,8 @@ func TestDeliverRichPresence_RequiresUpgradeActivityCapabilityForLiveFrames(t *t
 		disconnected[client.ID]++
 		return nil
 	}
+
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, capable, legacy)
 
 	err := hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
 		SenderID:         senderID,
@@ -583,13 +704,17 @@ func TestDeliverRichPresence_LegacySnapshotHolderReconnectsOnlyForClear(t *testi
 			legacy := customTextDeliveryClient(hub, recipientID, 2)
 			secondLegacy := customTextDeliveryClient(hub, recipientID, 2)
 			legacyOnly := customTextDeliveryClient(hub, legacyOnlyID, 2)
+			neverHeld := customTextDeliveryClient(hub, recipientID, 2)
 			unrelatedLegacy := customTextDeliveryClient(hub, uuid.New(), 2)
+			loading := customTextDeliveryClient(hub, recipientID, 2)
+			loading.beginBootstrap()
 			unrelatedCapable := activityRichPresenceDeliveryClient(hub, uuid.New(), 2)
 			disconnected := make(map[uuid.UUID]int)
 			hub.customTextClientDisconnect = func(client *Client) error {
 				disconnected[client.ID]++
 				return nil
 			}
+			giveRichPresenceBadge(senderID, presence.CategoryServerVoice, capable, legacy, secondLegacy, legacyOnly)
 			plan := presence.DeliveryPlan{SenderID: senderID, Category: presence.CategoryServerVoice}
 			if clear {
 				plan.ClearRecipients = map[uuid.UUID]bool{recipientID: true, legacyOnlyID: true}
@@ -603,14 +728,14 @@ func TestDeliverRichPresence_LegacySnapshotHolderReconnectsOnlyForClear(t *testi
 			require.NoError(t, hub.DeliverRichPresence(context.Background(), plan))
 
 			if clear {
-				assert.Equal(t, map[uuid.UUID]int{legacy.ID: 1, secondLegacy.ID: 1, legacyOnly.ID: 1}, disconnected,
-					"every targeted legacy device must refresh its bootstrap snapshot")
+				assert.Equal(t, map[uuid.UUID]int{legacy.ID: 1, secondLegacy.ID: 1, legacyOnly.ID: 1, loading.ID: 1}, disconnected,
+					"every targeted legacy device that shows the badge, or may once loaded, must refresh its bootstrap snapshot")
 				assertRichPresenceClear(t, readClientMsg(t, capable), senderID, presence.CategoryServerVoice)
 			} else {
 				assert.Empty(t, disconnected, "an update does not revoke a legacy bootstrap projection")
 				assertServerVoiceUpdate(t, readClientMsg(t, capable), senderID)
 			}
-			for _, client := range []*Client{legacy, secondLegacy, legacyOnly, unrelatedLegacy, unrelatedCapable} {
+			for _, client := range []*Client{legacy, secondLegacy, legacyOnly, neverHeld, unrelatedLegacy, unrelatedCapable} {
 				assert.Empty(t, client.Send, "only targeted capable devices accept live activity frames")
 			}
 		})
@@ -629,8 +754,11 @@ func TestDeliverRichPresence_LegacyClearDisconnectFailurePropagates(t *testing.T
 		return disconnectErr
 	}
 
+	senderID := uuid.New()
+	giveRichPresenceBadge(senderID, presence.CategoryPrivateCall, legacy)
+
 	err := hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
-		SenderID: uuid.New(), Category: presence.CategoryPrivateCall,
+		SenderID: senderID, Category: presence.CategoryPrivateCall,
 		ClearRecipients: map[uuid.UUID]bool{recipientID: true},
 	})
 
@@ -728,8 +856,11 @@ func TestDeliverRichPresence_FullQueueDisconnectsWithoutDroppingQueuedFrame(t *t
 		return nil
 	}
 
+	senderID := uuid.New()
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, recipient)
+
 	err := hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
-		SenderID:        uuid.New(),
+		SenderID:        senderID,
 		Category:        presence.CategoryServerVoice,
 		ClearRecipients: map[uuid.UUID]bool{recipientID: true},
 	})
@@ -752,8 +883,11 @@ func TestDeliverRichPresence_DisconnectedClearRecipientIsNotRetargetedByUpdate(t
 		return nil
 	}
 
+	senderID := uuid.New()
+	giveRichPresenceBadge(senderID, presence.CategoryServerVoice, recipient)
+
 	err := hub.DeliverRichPresence(context.Background(), presence.DeliveryPlan{
-		SenderID:         uuid.New(),
+		SenderID:         senderID,
 		Category:         presence.CategoryServerVoice,
 		ClearRecipients:  map[uuid.UUID]bool{recipientID: true},
 		UpdateRecipients: map[uuid.UUID]bool{recipientID: true},

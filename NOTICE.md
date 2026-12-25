@@ -1,10 +1,9 @@
 # NOTICE — Third-Party Software Used by Concord Voice
 
-**Generated:** 2026-12-10
+**Generated:** 2026-12-23
 **MinIO distribution addendum updated:** 2026-09-27
 **Admin portal family added:** 2026-08-28
 **Concord Voice License:** [Concord Voice Source License 1.1 (CVSL 1.1)](./LICENSE) → AGPL-3.0-or-later on 2030-02-15
-**Audit reference:** [docs/legal/dependency-license-audit.md](docs/legal/dependency-license-audit.md)
 
 This NOTICE file lists the third-party open-source software used by Concord
 Voice and acknowledges the copyright holders of that software, as required by
@@ -18,17 +17,17 @@ CVSL application artifact families:
 
 - **61** Go modules linked into the control-plane runtime binaries. The image
   ships **three** Go binaries — `main` (`./cmd/server`), `migrate-media` and
-  `mfa-rekey` (`services/control-plane/Dockerfile:39-41,57-59`) — and the table
+  `mfa-rekey` (`services/control-plane/Dockerfile`) — and the table
   is the union of what all three link. The image also carries the admin portal
   bundle below, so it is not Go-only.
 - **142** npm packages in the media-plane production bundle
 - **6** npm packages in the admin portal production bundle (`client/admin`),
   compiled by the `admin-ui-builder` stage and copied into the control-plane
-  runtime image at `/admin-ui` (`services/control-plane/Dockerfile:8,66`)
+  runtime image at `/admin-ui` (`services/control-plane/Dockerfile`)
 
 (Counts exclude Concord Voice's own private packages — `@concordvoice/media-plane`
 and `@concordvoice/admin` — and the local stub override
-`node-domexception-stub`, and `@concordvoice/mediasoup-tar-compat`. Those are first-party components, not third-party
+`node-domexception-stub`. Those are first-party components, not third-party
 attributions. The separately distributed MinIO server image described below is
 also excluded from this linked/bundled application dependency count.)
 
@@ -53,9 +52,10 @@ Application-dependency license distribution:
 
 Shares are exact counts over the 209 components tabulated below, not estimates.
 The final two rows cover build-time and build-data dependencies, which are not
-part of that 209 and therefore carry no share of it; see
-[docs/legal/dependency-license-audit.md](docs/legal/dependency-license-audit.md)
-for their treatment.
+part of that 209 and therefore carry no share of it.
+
+A check mark means the license is on `LICENSE_ALLOWLIST` in
+[license-check.yml](.github/workflows/license-check.yml).
 
 No GPL, AGPL, SSPL, BUSL, Elastic License, Commons Clause, or other strong
 copyleft / non-commercial dependency is linked into or bundled with the three
@@ -93,7 +93,7 @@ or Go module cache and is not duplicated here.
 **Exception — the admin portal bundle.** Only the compiled `dist` output is
 copied out of the `admin-ui-builder` stage, so that family's `node_modules`
 (and the license texts inside it) stay in the builder stage and never reach the
-runtime image. Attribution for those four packages therefore rests on the
+runtime image. Attribution for those six packages therefore rests on the
 Admin Portal table in this file and the canonical SPDX URLs above, not on
 shipped `node_modules`.
 
@@ -145,19 +145,19 @@ current tree rather than a guarantee.
 
 | Module | Version | License |
 |---|---|---|
-| github.com/boombuler/barcode | v1.1.1 | MIT |
+| github.com/boombuler/barcode | v1.2.0 | MIT |
 | github.com/cespare/xxhash/v2 | v2.3.0 | MIT |
-| github.com/coreos/go-oidc/v3 | v3.21.0 | Apache-2.0 |
+| github.com/coreos/go-oidc/v3 | v3.22.0 | Apache-2.0 |
 | github.com/dustin/go-humanize | v1.1.0 | MIT |
 | github.com/fxamacker/cbor/v2 | v2.10.0 | MIT |
-| github.com/gabriel-vasile/mimetype | v1.4.16 | MIT |
+| github.com/gabriel-vasile/mimetype | v1.4.17 | MIT |
 | github.com/gin-contrib/sse | v1.2.1 | MIT |
 | github.com/gin-gonic/gin | v1.12.0 | MIT |
 | github.com/go-jose/go-jose/v4 | v4.1.9 | Apache-2.0 |
 | github.com/go-playground/locales | v0.14.2 | MIT |
 | github.com/go-playground/universal-translator | v0.18.2 | MIT |
 | github.com/go-playground/validator/v10 | v10.30.6 | MIT |
-| github.com/go-viper/mapstructure/v2 | v2.5.0 | MIT |
+| github.com/go-viper/mapstructure/v2 | v2.6.0 | MIT |
 | github.com/go-webauthn/webauthn | v0.18.2 | BSD-3-Clause |
 | github.com/go-webauthn/x | v0.4.1 | BSD-3-Clause |
 | github.com/goccy/go-yaml | v1.19.2 | MIT |
@@ -167,7 +167,7 @@ current tree rather than a guarantee.
 | github.com/google/uuid | v1.6.0 | BSD-3-Clause |
 | github.com/gorilla/websocket | v1.5.4-0.20240701034025-d67f41855da4 | BSD-2-Clause |
 | github.com/joho/godotenv | v1.5.1 | MIT |
-| github.com/klauspost/compress | v1.20.5 | MIT |
+| github.com/klauspost/compress | v1.21.0 | MIT |
 | github.com/klauspost/cpuid/v2 | v2.4.2 | MIT |
 | github.com/klauspost/crc32 | v1.3.0 | BSD-3-Clause |
 | github.com/leodido/go-urn | v1.5.0 | MIT |
@@ -177,33 +177,33 @@ current tree rather than a guarantee.
 | github.com/minio/md5-simd | v1.1.2 | Apache-2.0 |
 | github.com/minio/minio-go/v7 | v7.4.1 | Apache-2.0 |
 | github.com/nats-io/nats.go | v1.56.0 | Apache-2.0 |
-| github.com/nats-io/nkeys | v0.4.17 | Apache-2.0 |
+| github.com/nats-io/nkeys | v0.5.1 | Apache-2.0 |
 | github.com/nats-io/nuid | v1.0.1 | Apache-2.0 |
 | github.com/pelletier/go-toml/v2 | v2.4.3 | MIT |
 | github.com/philhofer/fwd | v1.2.1 | MIT |
 | github.com/pquerna/otp | v1.5.0 | Apache-2.0 |
 | github.com/quic-go/qpack | v0.6.0 | MIT |
-| github.com/quic-go/quic-go | v0.66.0 | MIT |
+| github.com/quic-go/quic-go | v0.67.0 | MIT |
 | github.com/redis/go-redis/v9 | v9.24.1 | BSD-2-Clause |
 | github.com/rs/xid | v1.6.0 | MIT |
 | github.com/shopspring/decimal | v1.6.0 | MIT |
-| github.com/stripe/stripe-go/v87 | v87.2.0 | MIT |
+| github.com/stripe/stripe-go/v87 | v87.3.0 | MIT |
 | github.com/tinylib/msgp | v1.6.5 | MIT |
 | github.com/ugorji/go/codec | v1.3.2 | MIT |
 | github.com/vmihailenco/msgpack/v5 | v5.4.1 | BSD-2-Clause |
 | github.com/vmihailenco/tagparser/v2 | v2.0.0 | BSD-2-Clause |
 | github.com/x448/float16 | v0.8.4 | MIT |
-| github.com/zeebo/xxh3 | v1.1.0 | BSD-2-Clause |
-| go.mongodb.org/mongo-driver/v2 | v2.10.1 | Apache-2.0 |
+| github.com/zeebo/xxh3 | v1.2.1 | BSD-2-Clause |
+| go.mongodb.org/mongo-driver/v2 | v2.11.0 | Apache-2.0 |
 | go.uber.org/atomic | v1.12.0 | MIT |
 | go.yaml.in/yaml/v3 | v3.0.6 | MIT |
-| golang.org/x/crypto | v0.60.0 | BSD-3-Clause |
-| golang.org/x/image | v0.48.0 | BSD-3-Clause |
-| golang.org/x/net | v0.64.0 | BSD-3-Clause |
+| golang.org/x/crypto | v0.62.0 | BSD-3-Clause |
+| golang.org/x/image | v0.49.0 | BSD-3-Clause |
+| golang.org/x/net | v0.65.0 | BSD-3-Clause |
 | golang.org/x/oauth2 | v0.38.0 | BSD-3-Clause |
 | golang.org/x/sync | v0.25.0 | BSD-3-Clause |
-| golang.org/x/sys | v0.50.0 | BSD-3-Clause |
-| golang.org/x/text | v0.44.0 | BSD-3-Clause |
+| golang.org/x/sys | v0.51.0 | BSD-3-Clause |
+| golang.org/x/text | v0.45.0 | BSD-3-Clause |
 | google.golang.org/protobuf | v1.36.12 | BSD-3-Clause |
 | gopkg.in/ini.v1 | v1.68.0 | Apache-2.0 |
 
@@ -227,7 +227,7 @@ bundle (services/media-plane):
 | @so-ric/colorspace | 1.1.6 | MIT | https://github.com/so-ric/colorspace |
 | @socket.io/component-emitter | 3.1.2 | MIT | https://github.com/socketio/emitter |
 | @types/cors | 2.8.19 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
-| @types/node | 26.6.11 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
+| @types/node | 26.6.12 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | @types/triple-beam | 1.3.5 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | @types/ws | 8.18.2 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | accepts | 1.3.8 | MIT | https://github.com/jshttp/accepts |
@@ -299,7 +299,7 @@ bundle (services/media-plane):
 | logform | 2.7.0 | MIT | https://github.com/winstonjs/logform |
 | math-intrinsics | 1.1.0 | MIT | https://github.com/es-shims/math-intrinsics |
 | media-typer | 1.1.1 | MIT | https://github.com/jshttp/media-typer |
-| mediasoup | 3.32.2 | ISC | https://github.com/versatica/mediasoup |
+| mediasoup | 3.34.1 | ISC | https://github.com/versatica/mediasoup |
 | merge-descriptors | 2.0.0 | MIT | https://github.com/sindresorhus/merge-descriptors |
 | mime-db | 1.52.0 | MIT | https://github.com/jshttp/mime-db |
 | mime-db | 1.54.0 | MIT | https://github.com/jshttp/mime-db |
@@ -343,7 +343,7 @@ bundle (services/media-plane):
 | statuses | 2.0.2 | MIT | https://github.com/jshttp/statuses |
 | string_decoder | 1.3.0 | MIT | https://github.com/nodejs/string_decoder |
 | supports-color | 11.0.0 | MIT | https://github.com/chalk/supports-color |
-| tar | 8.0.5 | BlueOak-1.0.0 | https://github.com/isaacs/node-tar |
+| tar | 8.1.9 | BlueOak-1.0.0 | https://github.com/isaacs/node-tar |
 | text-hex | 1.0.0 | MIT | https://github.com/3rd-Eden/text-hex |
 | toidentifier | 1.0.1 | MIT | https://github.com/component/toidentifier |
 | triple-beam | 1.4.1 | MIT | https://github.com/winstonjs/triple-beam |
@@ -366,7 +366,7 @@ bundle (services/media-plane):
 The following npm packages are included in the admin portal production bundle
 (client/admin). The `admin-ui-builder` stage compiles them and the resulting
 `dist` is copied into the control-plane runtime image at `/admin-ui`
-(`services/control-plane/Dockerfile:8,66`), so they are distributed with that
+(`services/control-plane/Dockerfile`), so they are distributed with that
 image even though the image's Go table above lists only linked Go modules.
 
 Versions here are resolved from `client/admin/package-lock.json` and are
@@ -376,9 +376,9 @@ covering the other.
 
 | Package | Version | License | Repository |
 |---|---|---|---|
-| @types/react | 19.3.3 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
+| @types/react | 19.3.4 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | csstype | 3.2.3 | MIT | https://github.com/frenic/csstype |
-| lucide-react | 1.81.0 | ISC | https://github.com/lucide-icons/lucide |
+| lucide-react | 1.92.0 | ISC | https://github.com/lucide-icons/lucide |
 | react-dom | 19.3.1 | MIT | https://github.com/react/react |
 | react | 19.3.1 | MIT | https://github.com/react/react |
 | scheduler | 0.28.0 | MIT | https://github.com/react/react |
@@ -499,13 +499,10 @@ Each table below is sorted the way `license-checker` sorts its CSV: by the full
 `name@version` key, which is why `@types/estree-jsx` precedes `@types/estree`
 (`-` sorts before `@`). Preserve that order so regenerated output diffs cleanly.
 
-See [docs/legal/dependency-license-audit.md](docs/legal/dependency-license-audit.md)
-for the full audit methodology and license-compatibility framework.
-
 ## Contact
 
 For licensing questions about Concord Voice's use of these dependencies,
 contact: [contact-us@concordvoice.com](mailto:contact-us@concordvoice.com).
 
 For licensing questions about Concord Voice itself, see [LICENSE](./LICENSE)
-and [docs/legal/commercial-license.md](docs/legal/commercial-license.md).
+and [Commercial Licensing](https://concordvoice.com/commercial-license).

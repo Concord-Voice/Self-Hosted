@@ -237,7 +237,6 @@ func TestUpdateChannel_CanonicalizesRouteIDBeforePermissionRecheck(t *testing.T)
 	}
 	t.Setenv("NATS_URL", natsURL)
 	observer := natstest.Connect(t, natsURL)
-	t.Cleanup(func() { _ = observer.Close() })
 	msgs := make(chan map[string]interface{}, 8)
 	sub, err := observer.Subscribe("voice.enforce.permissions", func(data []byte) {
 		var payload map[string]interface{}

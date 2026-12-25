@@ -51,6 +51,7 @@ func buildOAuthHandler(
 	redisClient *redis.Client,
 	cfg *config.Config,
 	authHandler *auth.Handler,
+	authorityConfigured bool,
 	log *logger.Logger,
 ) *oauth.Handler {
 	registry := oauth.NewRegistry()
@@ -118,13 +119,14 @@ func buildOAuthHandler(
 	}
 
 	return oauth.NewHandler(oauth.HandlerDeps{
-		Registry:           registry,
-		Redis:              redisClient,
-		DB:                 db,
-		AuthHandler:        authHandler,
-		CFKV:               kvBridge,
-		Log:                log,
-		AuditIPKey:         auditIPKey,
-		RequireMFAAtSignup: cfg.RequireMFAAtSignup,
+		Registry:            registry,
+		Redis:               redisClient,
+		DB:                  db,
+		AuthHandler:         authHandler,
+		CFKV:                kvBridge,
+		Log:                 log,
+		AuditIPKey:          auditIPKey,
+		RequireMFAAtSignup:  cfg.RequireMFAAtSignup,
+		AuthorityConfigured: authorityConfigured,
 	})
 }

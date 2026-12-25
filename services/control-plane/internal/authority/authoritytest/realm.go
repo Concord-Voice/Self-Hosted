@@ -200,5 +200,19 @@ func (r *Realm) Trust(t testing.TB, ds ...SignedDelegation) *ac.Trust {
 	return tr
 }
 
+// SignStatus is st signed by the realm's RSK, as the authority serves it.
+func (r *Realm) SignStatus(t testing.TB, st ac.Status) []byte {
+	t.Helper()
+	msg := st.Encode()
+	if msg == nil {
+		t.Fatalf("authoritytest: the status does not encode: %+v", st)
+	}
+	sig, err := r.RSK.Sign(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ac.Signed{Type: ac.ScopeStatus, Msg: msg, SigA: sig}.Encode()
+}
+
 // SignRaw signs msg with k (P1363 over SHA-384), for tests that rebuild an envelope.
 func SignRaw(t testing.TB, k *ecdsa.PrivateKey, msg []byte) []byte { return p1363(t, k, msg) }

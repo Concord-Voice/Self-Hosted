@@ -1,12 +1,11 @@
-# Admin Portal build stage. This is the reviewed node:26-alpine multi-platform
-# index at sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94;
-# the named admin_ui context keeps the primary Go context narrow.
+# Admin Portal build stage. The base is the reviewed node:26-alpine multi-platform
+# index; the named admin_ui context keeps the primary Go context narrow.
 # The `node:26-alpine` tag component is load-bearing, not decorative: a bare
 # `FROM node@sha256:` gives Dependabot no variant to anchor on, so it resolves
 # the default tag (`node:latest`, currently Debian-based `node:26`). PR #2800
 # did exactly that -- swapping this stage to a 443 MB Debian image with nothing
 # in the diff to show it. Keep tag+digest together on every bump.
-FROM node:26-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS admin-ui-builder
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS admin-ui-builder
 
 WORKDIR /src
 COPY --from=admin_ui package.json package-lock.json ./

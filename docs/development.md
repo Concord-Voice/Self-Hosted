@@ -103,8 +103,8 @@ In a new terminal:
 ```bash
 cd services/media-plane
 
-# Install dependencies
-npm install
+# Install dependencies (compiles the mediasoup worker from source)
+MEDIASOUP_SKIP_WORKER_PREBUILT_DOWNLOAD=true npm install
 
 # Create .env file (optional)
 cat > .env << EOF
@@ -639,6 +639,10 @@ directory belong to the intended service.
 | `CONTROL_PLANE_REPLICA_COUNT` | unset (Compose: `1`) | Explicit control-plane replica contract. Since #2178 it is enforced **unconditionally at startup**, not only under the Activity History gate: any explicitly set value other than `1` fails `Load()` with a fatal error, on every environment. The WebSocket hub holds per-connection session state and channel interest maps in process memory, so a second replica silently drops cross-replica fanout. Horizontal scaling is tracked in #2757. Leaving it unset is fine — the guard only fires on an explicit value |
 | `ACTIVITY_HISTORY_OPERATOR_NAME` | empty | Self-host disclosure operator. Required before new Activity History opt-in becomes available (SaaS uses `Concord Voice LLC`) |
 | `ACTIVITY_HISTORY_PRIVACY_POLICY_URL` | empty | Self-host disclosure URL. Absolute HTTPS applies outside loopback development and test |
+| `ACCOUNT_AUTHORITY_URLS` | unset (client off) | 1 to 3 comma-separated `https://host[:port]` URLs of the account-key authority. Set, even to the empty string, it turns the client on: the other three `ACCOUNT_AUTHORITY_*` variables are then required, and an invalid configuration stops startup before the database opens. Any of the other three set while this one is unset also stops startup, so a misspelt name is never a client that is silently off. Leave all four out of a template rather than passing them through empty |
+| `ACCOUNT_AUTHORITY_TRUST_PATH` | unset | Clean absolute path to the realm's trust file. Startup stops when its current delegation is not valid, or still grants `enroll_existing` (run the authority's `renew` first). While it runs, the client reads this file again every 25-35 s: point it at the trust file `authority renew` replaces (the realm's `public/trust`), or a renewal is not followed |
+| `ACCOUNT_AUTHORITY_ANCHORS_PATH` | unset | Clean absolute path to the realm's anchors |
+| `ACCOUNT_AUTHORITY_CREDENTIALS_DIR` | unset | Directory holding `cak` and `cp-tls-key` (P-384 PKCS#8, the files `concord-selfhost authority init` writes into the realm's `cp/` directory; read on Linux only). The current delegation must list the CAK and pin the TLS key, or startup stops. The client reads `cak` again when the trust's current delegation changes; `cp-tls-key` is read only at startup |
 | `MIGRATIONS_MODE` | empty (`apply`) | What startup does with migrations. Empty or `apply` runs them as before. `verify` refuses to start unless the schema is current and writes nothing. Any other value fails startup before the database is opened. Only the deploy controller's transient green container sets it, to `verify`; it is not in `.env.example` |
 
 On managed hosts, `concord-ctl.sh nginx-reload` reads the canonical Compose-quoted value from `/opt/concord/.env`. It validates that value before sudo. It then renders nginx as the public HSTS owner. The nginx config hides Go's upstream STS field and emits one server-level policy. It repeats that policy in the three locations whose own `add_header` directives suppress inheritance.

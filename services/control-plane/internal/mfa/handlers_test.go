@@ -688,7 +688,7 @@ func TestUpsertRecoveryCircleSelfReference(t *testing.T) {
 	user := ts.CreateTestUser(t, "recircleself")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -708,7 +708,7 @@ func TestUpsertRecoveryCircleBadThreshold(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "recirclebad")
 
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    1,
 		"total_shares_n": 2,
@@ -723,7 +723,7 @@ func TestUpsertRecoveryCircleShareCountMismatch(t *testing.T) {
 	user := ts.CreateTestUser(t, "recirclemis")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 3,
@@ -741,7 +741,7 @@ func TestUpsertRecoveryCircleNonFriend(t *testing.T) {
 	other := ts.CreateTestUser(t, "recirclenf2")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -768,7 +768,7 @@ func TestUpsertRecoveryCircleWithFriends(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte("share-data-encrypted"))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -1391,6 +1391,8 @@ func TestVerifyWithEmailCode(t *testing.T) {
 	user := ts.CreateTestUser(t, "verifyemail")
 	enrollTOTP(t, ts, user)
 
+	_, syncErr := ts.DB.Exec(`UPDATE users SET mfa_methods='{totp,email}' WHERE id=$1`, user.ID)
+	require.NoError(t, syncErr)
 	// Enable email MFA via Redis
 	ctx := context.Background()
 	ts.Redis.Set(ctx, fmt.Sprintf(redisEmailSMSEnabled, user.ID), "1", 0)
@@ -1530,7 +1532,7 @@ func TestGetRecoveryCircleAfterSetup(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte("encrypted-share"))
-	ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -1708,7 +1710,7 @@ func TestDeleteRecoveryCircleAfterCreate(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte("share-for-delete"))
-	ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -1741,7 +1743,7 @@ func TestGetMyRecoverySharesAsContact(t *testing.T) {
 	ts.CreateFriendship(t, owner.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte("my-share-data"))
-	ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -2355,29 +2357,30 @@ func TestEmailSmsVerifyNoPendingCode(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
 
-// --- Email/SMS Verify: Hardened mode missing SMS code ---
+// A historical recovery default must not prevent independent email enrollment.
 
-func TestEmailSmsVerifyHardenedMissingSms(t *testing.T) {
+func TestEmailSmsVerifyLegacyRecoveryAllowsEmailEnrollment(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "hardsms")
 	enrollTOTP(t, ts, user)
 
-	// Enable hardened mode
+	// Retain the historical recovery setting without opting into sign-in pairing.
 	_, err := ts.DB.Exec(`UPDATE users SET recovery_hardened = TRUE WHERE id = $1`, user.ID)
 	require.NoError(t, err)
 
 	ctx := context.Background()
 	ts.Redis.Set(ctx, fmt.Sprintf(redisEmailSmsSetup, user.ID), "123456", 10*time.Minute)
 
-	// Provide only email, missing sms
+	// Verify the email factor alone.
 	w := ts.DoRequest("POST", urlEmailSmsVerify, map[string]interface{}{
 		"codes": map[string]string{"email": "123456"},
 	}, testhelpers.AuthHeaders(user.AccessToken))
 
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var body map[string]interface{}
-	testhelpers.ParseJSON(t, w, &body)
-	assert.Contains(t, body["error"], "Hardened mode")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var paired, legacy bool
+	require.NoError(t, ts.DB.QueryRow(`SELECT email_phone_hardened,recovery_hardened FROM users WHERE id=$1`, user.ID).Scan(&paired, &legacy))
+	assert.False(t, paired)
+	assert.True(t, legacy)
 }
 
 // --- Email/SMS Verify: Hardened mode missing email code ---
@@ -2630,7 +2633,7 @@ func TestUpsertRecoveryCircleDuplicateContacts(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -2657,7 +2660,7 @@ func TestUpsertRecoveryCircleDuplicateIndexes(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -2684,7 +2687,7 @@ func TestUpsertRecoveryCircleShareIndexOutOfRange(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -2707,7 +2710,7 @@ func TestUpsertRecoveryCircleTooManyShares(t *testing.T) {
 	user := ts.CreateTestUser(t, "circletoomany")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    3,
 		"total_shares_n": 8,
@@ -2724,7 +2727,7 @@ func TestUpsertRecoveryCircleThresholdExceedsTotal(t *testing.T) {
 	user := ts.CreateTestUser(t, "circlebadthresh")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    5,
 		"total_shares_n": 3,
@@ -3177,7 +3180,7 @@ func TestUpsertRecoveryCircleBadBase64Share(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend1.ID, "accepted")
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -3202,7 +3205,7 @@ func TestDeleteRecoveryCircleWrongPassword(t *testing.T) {
 	ts.CreateFriendship(t, user.ID, friend2.ID, "accepted")
 
 	encShare := base64.StdEncoding.EncodeToString([]byte("share"))
-	ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -3588,7 +3591,7 @@ func TestUpsertRecoveryCircleUpdate(t *testing.T) {
 	encShare := base64.StdEncoding.EncodeToString([]byte(testShareData))
 
 	// Create initial circle with 2 contacts
-	w := ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w := doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 2,
@@ -3603,7 +3606,7 @@ func TestUpsertRecoveryCircleUpdate(t *testing.T) {
 	version1 := body1["share_version"].(float64)
 
 	// Update circle with 3 contacts
-	w = ts.DoRequest("PUT", urlRecoveryCircle, map[string]interface{}{
+	w = doDormantCircleRequest(t, ts, "PUT", urlRecoveryCircle, map[string]interface{}{
 		"password":       testPassword,
 		"threshold_k":    2,
 		"total_shares_n": 3,
@@ -3965,6 +3968,7 @@ func TestEmailSmsVerifyEmptyCodes(t *testing.T) {
 func TestEmailSmsVerifySuccess(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "emsmsok")
+	enrollTOTP(t, ts, user) // email joins an inline factor (D1)
 
 	ctx := context.Background()
 	// Ensure recovery_hardened is false for this test
@@ -3984,9 +3988,9 @@ func TestEmailSmsVerifySuccess(t *testing.T) {
 	assert.Contains(t, verified, "email")
 }
 
-// --- EmailSmsVerify: Hardened mode requires both ---
+// Legacy recovery does not substitute for a valid enrollment code.
 
-func TestEmailSmsVerifyHardenedRequiresBoth(t *testing.T) {
+func TestEmailSmsVerifyLegacyRecoveryRequiresPendingEmail(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "emsmshardreq")
 
@@ -3999,11 +4003,11 @@ func TestEmailSmsVerifyHardenedRequiresBoth(t *testing.T) {
 	}, testhelpers.AuthHeaders(user.AccessToken))
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
-	// Pin the hardened-mode branch: the invalid-method 400 would also pass the
+	// Pin the missing-code branch: the invalid-method 400 would also pass the
 	// status check alone.
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
-	assert.Contains(t, body["error"], "Hardened mode requires both")
+	assert.Contains(t, body["error"], "No pending email code")
 }
 
 // --- WebAuthn Register Finish: No body ---
@@ -4245,6 +4249,7 @@ func TestTOTPSetup_StampsNonDefaultActiveVersion(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, urlTOTPSetup, bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Set("user_id", user.ID)
+	testhelpers.AttachUserIdentity(t, c, user.ID)
 
 	handler.TOTPSetup(c)
 	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
@@ -4401,6 +4406,7 @@ func invokeEmailSmsVerify(t *testing.T, h *mfa.Handler, userID, jsonBody string)
 	c.Request = httptest.NewRequest(http.MethodPost, urlEmailSmsVerify, bytes.NewBufferString(jsonBody))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Set("user_id", userID)
+	testhelpers.AttachUserIdentity(t, c, userID)
 
 	h.EmailSmsVerify(c)
 	return w
@@ -4665,6 +4671,7 @@ func TestEmailSmsVerifyUndoLeavesAMethodARetryTurnedOn(t *testing.T) {
 func TestEmailSmsVerifyLeavesANewerSetupCode(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "emsmsnewer")
+	enrollTOTP(t, ts, user) // email joins an inline factor (D1)
 	_, err := ts.DB.Exec(`UPDATE users SET recovery_hardened = FALSE WHERE id = $1`, user.ID)
 	require.NoError(t, err)
 	ctx := context.Background()
@@ -4709,14 +4716,17 @@ func (*beforeScriptHook) ProcessPipelineHook(next redis.ProcessPipelineHook) red
 	return next
 }
 
-// doDormantCircleRequest keeps handler-specific share and approval assertions
+// doDormantCircleRequest keeps handler-specific setup, share and approval assertions
 // effective behind the public pause, with real authenticated identity/epoch state.
 func doDormantCircleRequest(t *testing.T, ts *testhelpers.TestServer, method, path string, body interface{}, headers http.Header) *httptest.ResponseRecorder {
 	t.Helper()
 	log := logger.NewWithWriter(io.Discard)
-	h := mfa.NewHandler(ts.DB, ts.Redis, log, nil, testhelpers.TestJWTSecret, nil, "test")
+	keyring, err := mfa.ParseKeyring(ts.Config.MFAEncryptionKey, ts.Config.MFAEncryptionKeyVersion, "")
+	require.NoError(t, err)
+	h := mfa.NewHandler(ts.DB, ts.Redis, log, keyring, testhelpers.TestJWTSecret, nil, "test")
 	router := gin.New()
 	router.Use(middleware.AuthRequired(testhelpers.TestJWTSecret, ts.Redis, ts.DB, credepoch.New(ts.DB, ts.Redis, log)))
+	router.PUT(urlRecoveryCircle, h.UpsertRecoveryCircle)
 	router.GET(urlRecoveryCircleShares, h.GetMyRecoveryShares)
 	router.GET(urlSocialRecoveryReqs, h.ListSocialRecoveryRequests)
 	router.POST(urlSocialRecoveryReqs+"/:id/respond", h.RespondToSocialRecovery)

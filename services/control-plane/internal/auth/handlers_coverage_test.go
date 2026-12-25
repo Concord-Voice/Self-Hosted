@@ -1924,7 +1924,9 @@ func TestCompleteLoginViaRefreshAfterMFABypass(t *testing.T) {
 
 	// Set the MFA upgrade bypass key (simulates MFA verification completing)
 	bypassKey := auth.MFAUpgradeBypassKey(user.ID, refreshSessionID)
-	ts.Redis.Set(context.Background(), bypassKey, "1", 5*time.Minute)
+	var enabledAt time.Time
+	require.NoError(t, ts.DB.QueryRow(`SELECT mfa_enabled_at FROM users WHERE id = $1`, user.ID).Scan(&enabledAt))
+	ts.Redis.Set(context.Background(), bypassKey, auth.MFAUpgradeBypassValue(enabledAt), 5*time.Minute)
 
 	// Refresh should succeed — bypass key is consumed
 	w = doRefreshWithMachineID(ts, refreshToken, "", "")

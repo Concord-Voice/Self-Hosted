@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/google/uuid"
 )
 
@@ -59,6 +60,10 @@ type PendingRegistration struct {
 type PendingRepo struct {
 	db                 *sql.DB
 	requireMFAAtSignup bool
+	// authorityConfigured makes Promote write the registration marker, so the
+	// new account may later enroll its key with the account authority. It is
+	// set only while the authority client is configured.
+	authorityConfigured bool
 }
 
 // NewPendingRepo constructs a PendingRepo backed by the given database.
@@ -650,6 +655,14 @@ func (r *PendingRepo) Promote(ctx context.Context, id, expectedEmail string, ver
 		newUserID, p.PublicKey,
 	); err != nil {
 		return "", err
+	}
+
+	// Step 4b: the registration marker, after the key row. A failed marker
+	// fails the sign-up, so no account exists half-marked.
+	if r.authorityConfigured {
+		if err = keystatus.MarkRegisteredTx(ctx, tx, newUserID); err != nil {
+			return "", err
+		}
 	}
 
 	// Step 5: delete the pending row

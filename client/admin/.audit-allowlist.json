@@ -5,7 +5,7 @@
       "id": "GHSA-fc5q-39xc-vjpf",
       "package": "picomatch",
       "reason": "ReDoS via repeated extglobs; no fixed release (all <= 4.0.7). Dev/build-time only: absent from the production audit. https://github.com/advisories/GHSA-fc5q-39xc-vjpf",
-      "review_by": "2026-12-18",
+      "review_by": "2027-01-20",
       "scope": "dev"
     }
   ]

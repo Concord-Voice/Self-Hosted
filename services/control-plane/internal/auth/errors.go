@@ -44,7 +44,8 @@ var ErrAccountDisabled = errors.New("account_disabled: account is terminally dis
 var ErrSSOIdentityInsert = errors.New("sso identity insert failed")
 
 // ErrMFARequired refuses an SSO account-link mint without verifier proof when
-// a login-eligible factor is enrolled at the final locked policy read.
+// a login-eligible factor is enrolled at the final locked policy read, and a
+// password or SSO sign-in during which MFA was turned on.
 var ErrMFARequired = errors.New("mfa_required")
 
 // ErrSSOPasswordDisabled refuses password-authorized SSO linking when the

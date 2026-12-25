@@ -67,6 +67,10 @@ func (h *Handler) ServeUpdateAsset(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid filename"})
 		return
 	}
+	if safeName == "pilot" {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Asset not found"})
+		return
+	}
 
 	// Reject filenames with path separators (defense in depth)
 	if strings.ContainsAny(safeName, `/\`) {

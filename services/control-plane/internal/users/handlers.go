@@ -17,6 +17,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
@@ -125,6 +126,9 @@ type Handler struct {
 	// its pre-#2446 behaviour.
 	graphPresence     presencecapture.GraphPresenceCapture
 	voiceNSFWEnforcer VoiceNSFWEnforcer
+
+	// authorityEnroller backs the key enrollment routes. Nil answers 404.
+	authorityEnroller AuthorityEnroller
 }
 
 // NewHandler creates a new user handler.
@@ -654,6 +658,16 @@ func (h *Handler) ReplaceMyKeys(c *gin.Context) {
 	}
 }
 
+// errCodeAuthorityKeyBound marks ReplaceMyKeys' refusal while the key is bound
+// to an authority enrollment (pending, active or blocked).
+const errCodeAuthorityKeyBound = "authority_key_bound"
+
+const errMsgAuthorityKeyBound = "Your key is enrolled with the account authority and cannot be replaced yet"
+
+// preCheckBinding is the pool pre-check ReplaceMyKeys runs before it spends a
+// factor. A test replaces it to reach the transaction's own check.
+var preCheckBinding = keystatus.RefuseIfBound
+
 func (h *Handler) replaceMyKeysCoordinated(
 	c *gin.Context,
 	userID interface{},
@@ -661,6 +675,13 @@ func (h *Handler) replaceMyKeysCoordinated(
 	req ReplaceKeysRequest,
 	wrappedKeyBytes, saltBytes, publicKeyBytes []byte,
 ) {
+	// A bound key cannot be replaced (spec § 5.5). Refuse before the password
+	// check and the MFA charge, so a certain refusal spends no factor. Only
+	// ErrBound refuses; a failed read falls through to the transaction's check.
+	if errors.Is(preCheckBinding(c.Request.Context(), h.db, senderID.String()), keystatus.ErrBound) {
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgAuthorityKeyBound, "code": errCodeAuthorityKeyBound})
+		return
+	}
 	// Check the password through the shared lockout first, so this route
 	// cannot keep guessing once the account is locked. The locked re-check
 	// inside the transaction still guards against a concurrent recovery.
@@ -695,6 +716,18 @@ func (h *Handler) replaceMyKeysCoordinated(
 	if err != nil {
 		fenceOp.Rollback(c.Request.Context())
 		h.respondKeyReplacementReauthenticationFailure(c, err)
+		return
+	}
+	// The authoritative binding check, under the users lock and before step-up
+	// and any write. The public_keys fence trigger refuses the same write.
+	if err := keystatus.RefuseIfBoundTx(c.Request.Context(), tx, senderID.String()); err != nil {
+		fenceOp.Rollback(c.Request.Context())
+		if errors.Is(err, keystatus.ErrBound) {
+			c.JSON(http.StatusConflict, gin.H{"error": errMsgAuthorityKeyBound, "code": errCodeAuthorityKeyBound})
+			return
+		}
+		h.log.Error("Failed to read the key binding before key replacement", "error_class", "key_binding")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedReplaceKeys})
 		return
 	}
 	// Factor consumption is a users-serialized prerequisite to family capture.
@@ -2697,17 +2730,23 @@ func (h *Handler) SearchUsers(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"users": results})
 }
 
+// publicKeyWithStatusSQL reads a user's latest key and its binding status.
+// The status column is keystatus.Select written out, so the query is one
+// literal; a unit test pins the two together.
+const publicKeyWithStatusSQL = `SELECT pk.public_key, pk.key_version, COALESCE(b.status, 'unenrolled') FROM public_keys pk
+	 LEFT JOIN account_key_bindings b ON b.user_id = pk.user_id
+	 WHERE pk.user_id = $1 ORDER BY pk.key_version DESC LIMIT 1`
+
 // GetPublicKey returns a user's latest public key (for E2EE key wrapping).
 func (h *Handler) GetPublicKey(c *gin.Context) {
 	targetUserID := c.Param("user_id")
 
+	// key_status is additive (spec decision 4): the key bytes are returned in
+	// every status, and the binding is read without a lock.
 	var publicKey []byte
 	var keyVersion int
-	err := h.db.QueryRow(
-		`SELECT public_key, key_version FROM public_keys
-		 WHERE user_id = $1 ORDER BY key_version DESC LIMIT 1`,
-		targetUserID,
-	).Scan(&publicKey, &keyVersion)
+	var keyStatus string
+	err := h.db.QueryRow(publicKeyWithStatusSQL, targetUserID).Scan(&publicKey, &keyVersion, &keyStatus)
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -2723,6 +2762,7 @@ func (h *Handler) GetPublicKey(c *gin.Context) {
 		"user_id":     targetUserID,
 		"public_key":  base64.StdEncoding.EncodeToString(publicKey),
 		"key_version": keyVersion,
+		"key_status":  keyStatus,
 	})
 }
 

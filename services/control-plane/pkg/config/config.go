@@ -2,9 +2,12 @@
 package config
 
 import (
+	"crypto/rsa"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
@@ -17,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/clientversion"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/joho/godotenv"
 )
 
@@ -47,6 +51,40 @@ func NormalizeInstanceType(raw string) string {
 // IsSelfHostedInstance reports whether raw selects the self-hosted deployment mode.
 func IsSelfHostedInstance(raw string) bool {
 	return NormalizeInstanceType(raw) == InstanceTypeSelfHosted
+}
+
+// Bounds for UPLOAD_MAX_SIZE. The maximum is the largest attachment a desktop
+// client opens (MAX_STREAMED_ATTACHMENT_BYTES in the Desktop repository). Raise
+// the two together, clients first.
+const (
+	MinUploadMaxSize int64 = 1 << 20 // 1 MiB
+	MaxUploadMaxSize int64 = 4 << 30 // 4 GiB
+)
+
+// loadUploadMaxSize reads UPLOAD_MAX_SIZE on a self-hosted instance. Hosted
+// plans own their caps, so the variable is ignored there. A value that cannot be
+// honoured refuses startup: a silent fallback would leave the operator, and the
+// users who are shown the limit, believing in a cap that is not enforced.
+func loadUploadMaxSize() (int64, error) {
+	raw := strings.TrimSpace(os.Getenv("UPLOAD_MAX_SIZE"))
+	if raw == "" || !IsSelfHostedInstance(os.Getenv("INSTANCE_TYPE")) {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < MinUploadMaxSize || n > MaxUploadMaxSize {
+		return 0, fmt.Errorf("UPLOAD_MAX_SIZE must be a whole number of bytes from %d (1 MiB) to %d (4 GiB), got %q",
+			MinUploadMaxSize, MaxUploadMaxSize, raw)
+	}
+	return n, nil
+}
+
+// InstanceUploadLimit is the per-file attachment cap this self-hosted instance
+// sets for every user in place of the plan caps, or 0 when it sets none.
+func (c *Config) InstanceUploadLimit() int64 {
+	if c == nil || !IsSelfHostedInstance(c.InstanceType) {
+		return 0
+	}
+	return c.UploadMaxSize
 }
 
 // Development-only connection values. NOT secrets — match docker-compose.yml.
@@ -110,24 +148,43 @@ func (a AppleSSOConfig) String() string {
 }
 
 // GitHubFeedbackConfig holds the feedback handler's GitHub REST credentials
-// (#158). Bundled so the Token field can be redacted via String().
+// (#158): either a PAT or a GitHub App, never both. Bundled so the secrets can
+// be redacted via String().
 type GitHubFeedbackConfig struct {
 	// Token is a fine-scoped PAT with `issues:write` on the feedback-only
 	// repo. Never logged — redacted by String() below. #nosec G101 -- type field name, not a secret.
-	Token string
-	// Repo is the `owner/repo` slug (e.g. "Concord-Voice/Concord-Voice-Feedback").
+	Token string `json:"-"`
+	// Repo is the `owner/repo` slug (e.g. "Concord-Voice/Feedback").
 	Repo string
+
+	// The GitHub App alternative to Token, so that reports are filed by a bot
+	// and no person's token is on the server. All three are set, or none is.
+	AppClientID       string
+	AppInstallationID int64
+	AppKey            *rsa.PrivateKey `json:"-"` // the App's private key
 }
 
-// String redacts the PAT. Mirrors the AppleSSO / CloudflareKVBridge
-// pattern: any `%+v` dump of Config in a log line, error wrap, or debug
-// pass-through prints the byte length of the token, never the token bytes.
+// String redacts the PAT and the App key. Mirrors the AppleSSO /
+// CloudflareKVBridge pattern: any `%+v` dump of Config in a log line, error
+// wrap, or debug pass-through never prints secret bytes.
 func (c GitHubFeedbackConfig) String() string {
-	if c.Token == "" {
-		return fmt.Sprintf("GitHubFeedbackConfig{Token:[unset] Repo:%q}", c.Repo)
+	token, key := "[unset]", "[unset]"
+	if c.Token != "" {
+		token = fmt.Sprintf("[REDACTED %d bytes]", len(c.Token))
 	}
-	return fmt.Sprintf("GitHubFeedbackConfig{Token:[REDACTED %d bytes] Repo:%q}", len(c.Token), c.Repo)
+	if c.AppKey != nil {
+		key = "[REDACTED]"
+	}
+	return fmt.Sprintf("GitHubFeedbackConfig{Token:%s Repo:%q AppClientID:%q AppInstallationID:%d AppKey:%s}",
+		token, c.Repo, c.AppClientID, c.AppInstallationID, key)
 }
+
+// GoString and LogValue extend the redaction to %#v and to slog, whose JSON
+// handler ignores String() (the BillingConfig pattern).
+func (c GitHubFeedbackConfig) GoString() string { return c.String() }
+
+// LogValue makes slog render the redacted form.
+func (c GitHubFeedbackConfig) LogValue() slog.Value { return slog.StringValue(c.String()) }
 
 // CloudflareKVBridgeConfig holds the Workers KV write credentials for the
 // apple-sso-bridge state→port mapping (#973). Disabled by default; the
@@ -232,6 +289,10 @@ type Config struct {
 
 	// CORS settings
 	AllowedOrigins []string
+	// WebClientOrigins are the exact page origins of the web client. The router
+	// holds them to a route list. No setting fills this yet, so no deployment
+	// has a web client.
+	WebClientOrigins []string
 
 	// Media plane
 	MediaPlaneURL        string
@@ -327,7 +388,7 @@ type Config struct {
 	// enabled with an unset/localhost RP_ID, empty origins, OR an empty AAGUID
 	// allow-list — checkAAGUID is fail-closed, so empty would brick enrollment).
 	AdminWebAuthnRPID           string   // Admin Relying Party ID (e.g. "admin.concordvoice.chat")
-	AdminWebAuthnRPOrigins      []string // Allowed origins for the admin RP
+	AdminWebAuthnRPOrigins      []string // Allowed origins for the admin RP and for browser requests to /admin; unset means https://localhost:8443
 	AdminWebAuthnAllowedAAGUIDs []string // Allow-listed authenticator AAGUIDs (e.g. approved YubiKey models)
 	CFAccessAUD                 string   // Cloudflare Access audience tag verified by the origin
 	CFAccessTeamDomain          string   // Cloudflare Access team domain (issuer + JWKS base URL)
@@ -341,7 +402,12 @@ type Config struct {
 	StorageSecretKey string // Secret key // #nosec G101 -- config field, loaded from env
 	StorageUseSSL    bool   // Use TLS for the storage connection
 	StorageBucket    string // Bucket name for media storage (e.g. "concord-media")
-	UploadMaxSize    int64  // Global max upload size in bytes (default 25 MB)
+	// StorageDiskPath is a directory on the disk MinIO writes to, for the disk
+	// occupancy gate. Empty means MinIO shares the host's root disk.
+	StorageDiskPath string
+	// UploadMaxSize is UPLOAD_MAX_SIZE: a self-hosted instance's own per-file
+	// attachment cap in bytes, 0 when unset. Read it through InstanceUploadLimit.
+	UploadMaxSize int64
 
 	// CloudflareR2 holds the Cloudflare R2 attachment-bucket destination and
 	// credential (ADR-0038).
@@ -367,6 +433,9 @@ type Config struct {
 	// FeedbackScreenshotWriteBackend selects the destination for new screenshots.
 	// Legacy remains the default until the dedicated bucket cutover.
 	FeedbackScreenshotWriteBackend string
+	// PilotReleasesR2 holds the private Cloudflare R2 bucket and read-only
+	// credential for serving gated Pilot desktop builds.
+	PilotReleasesR2 CloudflareR2Config
 
 	// Message-purge engine (#1352). Lightweight compose-only tunables — NOT in
 	// validate()/provision-secrets.yml (won't fatal-exit, won't trip Class-1 drift).
@@ -435,12 +504,12 @@ type Config struct {
 	CloudflareKVBridge CloudflareKVBridgeConfig
 
 	// GitHubFeedback holds the feedback handler's GitHub REST credentials
-	// (#158). Token is a fine-scoped PAT with `issues:write` on the
+	// (#158): a fine-scoped PAT or a GitHub App, with `issues:write` on the
 	// feedback-only repo named by Repo. Empty fields disable the GitHub
 	// call — handlers.go falls back to a log-only stub (dev / self-hosted
-	// convenience). validate() rejects empty either field in production.
+	// convenience). validate() rejects a missing repo or credential in production.
 	// Bundled as a struct (mirroring AppleSSO / CloudflareKVBridge) so the
-	// String() method below redacts the PAT — preventing accidental
+	// String() method below redacts the secrets — preventing accidental
 	// leakage via %+v dumps anywhere in the codebase. Per the security
 	// review on PR #1547.
 	GitHubFeedback GitHubFeedbackConfig
@@ -497,6 +566,10 @@ func Load() (*Config, error) {
 			return nil, fmt.Errorf("MFA_ENCRYPTION_KEY_VERSION must be an integer: %w", err)
 		}
 		mfaEncryptionKeyVersion = parsed
+	}
+	uploadMaxSize, err := loadUploadMaxSize()
+	if err != nil {
+		return nil, err
 	}
 	opsMetrics, err := LoadOpsMetricsConfig()
 	if err != nil {
@@ -595,7 +668,8 @@ func Load() (*Config, error) {
 		StorageSecretKey:            getEnvAlias("STORAGE_SECRET_KEY", "MINIO_SECRET_KEY", devMinIOSecretKey), // #nosec G101 -- env var name, not a secret
 		StorageUseSSL:               getEnvAlias("STORAGE_USE_SSL", "MINIO_USE_SSL", "false") == "true",
 		StorageBucket:               getEnvAlias("STORAGE_BUCKET", "MINIO_BUCKET", "concord-media"),
-		UploadMaxSize:               getEnvInt64("UPLOAD_MAX_SIZE", 25*1024*1024), // 25 MB default
+		StorageDiskPath:             getEnv("STORAGE_DISK_PATH", ""),
+		UploadMaxSize:               uploadMaxSize,
 		// Cloudflare R2 attachment-bucket credential (ADR-0038). Managed SaaS
 		// production requires the pair for every provision and restart, regardless
 		// of the write selector; only self-hosted leaves it empty. See
@@ -628,11 +702,18 @@ func Load() (*Config, error) {
 			SecretAccessKey: getEnv("CLOUDFLARE_R2_FEEDBACK_ID_KEY", ""), // #nosec G101 -- env var name, not a secret
 		},
 		FeedbackScreenshotWriteBackend: normalizeAttachmentWriteBackend(getEnv("FEEDBACK_SCREENSHOT_WRITE_BACKEND", "")),
-		PurgeMaxBatch:                  getEnvInt("PURGE_MAX_BATCH", 5000),
-		PurgeRateLimit:                 getEnvInt("PURGE_RATE_LIMIT", 5),
-		PurgeRateWindowSec:             getEnvInt("PURGE_RATE_WINDOW_SEC", 3600),
-		KlipyAPIKey:                    getEnv("KLIPY_API_KEY", ""),
-		KlipyCustomerIDKey:             getEnv("KLIPY_CUSTOMER_ID_KEY", ""),
+		PilotReleasesR2: CloudflareR2Config{
+			Endpoint:        getEnv("CLOUDFLARE_R2_PILOT_ENDPOINT", ""),
+			Region:          getEnv("CLOUDFLARE_R2_PILOT_REGION", "auto"),
+			Bucket:          getEnv("CLOUDFLARE_R2_PILOT_BUCKET", ""),
+			AccessKeyID:     getEnv("CLOUDFLARE_R2_PILOT_ID", ""),
+			SecretAccessKey: getEnv("CLOUDFLARE_R2_PILOT_ID_KEY", ""), // #nosec G101 -- env var name, not a secret
+		},
+		PurgeMaxBatch:      getEnvInt("PURGE_MAX_BATCH", 5000),
+		PurgeRateLimit:     getEnvInt("PURGE_RATE_LIMIT", 5),
+		PurgeRateWindowSec: getEnvInt("PURGE_RATE_WINDOW_SEC", 3600),
+		KlipyAPIKey:        getEnv("KLIPY_API_KEY", ""),
+		KlipyCustomerIDKey: getEnv("KLIPY_CUSTOMER_ID_KEY", ""),
 		GitHubFeedback: GitHubFeedbackConfig{
 			// TrimSpace both fields: a trailing newline on the PAT (the common
 			// copy-paste / secret-store artifact) corrupts the
@@ -720,6 +801,10 @@ func Load() (*Config, error) {
 	// three credential fields must be set; the error lists every missing
 	// field at once (mirrors the AppleSSO gate).
 	if err := loadCloudflareKVBridgeConfig(cfg); err != nil {
+		return nil, err
+	}
+
+	if err := loadGitHubFeedbackAppConfig(cfg); err != nil {
 		return nil, err
 	}
 
@@ -931,6 +1016,63 @@ func loadCloudflareKVBridgeConfig(cfg *Config) error {
 	return nil
 }
 
+// loadGitHubFeedbackAppConfig populates the GitHub App half of
+// cfg.GitHubFeedback. The key is parsed here, so a bad key stops startup instead
+// of failing every report. It is base64-encoded in the environment because
+// multiline values do not survive every secret store and dotenv file. Errors
+// name the variable and never quote its value.
+func loadGitHubFeedbackAppConfig(cfg *Config) error {
+	clientID := strings.TrimSpace(os.Getenv("FEEDBACK_APP_CLIENT_ID"))
+	installationID := strings.TrimSpace(os.Getenv("FEEDBACK_APP_INSTALLATION_ID"))
+	encodedKey := strings.TrimSpace(os.Getenv("FEEDBACK_APP_PRIVATE_KEY_B64"))
+	if clientID == "" && installationID == "" && encodedKey == "" {
+		return nil
+	}
+
+	var missing []string
+	if clientID == "" {
+		missing = append(missing, "FEEDBACK_APP_CLIENT_ID")
+	}
+	if installationID == "" {
+		missing = append(missing, "FEEDBACK_APP_INSTALLATION_ID")
+	}
+	if encodedKey == "" {
+		missing = append(missing, "FEEDBACK_APP_PRIVATE_KEY_B64")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("feedback GitHub App is partly configured but %s unset", strings.Join(missing, ", "))
+	}
+	if cfg.GitHubFeedback.Token != "" {
+		return errors.New("FEEDBACK_PAT and FEEDBACK_APP_* are both set: remove FEEDBACK_PAT to file feedback as the GitHub App")
+	}
+	// In every environment: the slug also names the repository that each token is
+	// narrowed to, and an empty one silently selects the log-only stub.
+	if !feedbackRepoHasValidShape(cfg.GitHubFeedback.Repo) {
+		return errors.New("the feedback GitHub App needs FEEDBACK_REPO as a valid 'owner/repo' slug")
+	}
+
+	id, err := strconv.ParseInt(installationID, 10, 64)
+	if err != nil || id <= 0 {
+		return errors.New("FEEDBACK_APP_INSTALLATION_ID must be a positive number")
+	}
+	pemBytes, err := base64.StdEncoding.DecodeString(encodedKey)
+	if err != nil {
+		return errors.New("FEEDBACK_APP_PRIVATE_KEY_B64 is not valid base64")
+	}
+	key, err := jwt.ParseRSAPrivateKeyFromPEM(pemBytes)
+	if err != nil {
+		return errors.New("FEEDBACK_APP_PRIVATE_KEY_B64 does not hold an RSA private key in PEM form")
+	}
+	if key.N.BitLen() < 2048 {
+		return errors.New("FEEDBACK_APP_PRIVATE_KEY_B64 holds an RSA key shorter than 2048 bits")
+	}
+
+	cfg.GitHubFeedback.AppClientID = clientID
+	cfg.GitHubFeedback.AppInstallationID = id
+	cfg.GitHubFeedback.AppKey = key
+	return nil
+}
+
 // validate checks for dangerous configuration in production environments.
 // Returns an error if required secrets are missing or still set to dev defaults.
 func (c *Config) validate() error {
@@ -956,6 +1098,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	if err := c.validateFeedbackScreenshotWriteBackend(); err != nil {
+		return err
+	}
+	if err := c.validatePilotReleasesR2(); err != nil {
 		return err
 	}
 	if err := c.validateSiteID(); err != nil {
@@ -1122,6 +1267,29 @@ func (c *Config) validateFeedbackScreenshotWriteBackend() error {
 		if r2.AccessKeyID == c.CloudflareR2.AccessKeyID {
 			return errors.New("FEEDBACK_SCREENSHOT_WRITE_BACKEND requires a credential separate from attachments")
 		}
+	}
+	return nil
+}
+
+func (c *Config) validatePilotReleasesR2() error {
+	r2 := c.PilotReleasesR2
+	if (r2.AccessKeyID == "") != (r2.SecretAccessKey == "") {
+		return errors.New("CLOUDFLARE_R2_PILOT_ID and CLOUDFLARE_R2_PILOT_ID_KEY must be set together")
+	}
+	if r2.AccessKeyID == "" {
+		return nil
+	}
+	if IsSelfHostedInstance(c.InstanceType) {
+		return errors.New("CLOUDFLARE_R2_PILOT_* credentials are not supported on self-hosted deployments")
+	}
+	if r2.Bucket == "" || !strings.HasPrefix(r2.Endpoint, httpsPrefix) {
+		return errors.New("CLOUDFLARE_R2_PILOT_* requires a complete private HTTPS R2 bucket configuration")
+	}
+	if r2.Bucket == c.CloudflareR2.Bucket || (c.FeedbackScreenshotR2.Bucket != "" && r2.Bucket == c.FeedbackScreenshotR2.Bucket) {
+		return errors.New("CLOUDFLARE_R2_PILOT_BUCKET must be separate from attachment and feedback buckets")
+	}
+	if r2.AccessKeyID == c.CloudflareR2.AccessKeyID || (c.FeedbackScreenshotR2.AccessKeyID != "" && r2.AccessKeyID == c.FeedbackScreenshotR2.AccessKeyID) {
+		return errors.New("CLOUDFLARE_R2_PILOT_ID must be separate from attachment and feedback credentials")
 	}
 	return nil
 }
@@ -1471,14 +1639,14 @@ func (c *Config) validateProduction() error {
 			"MEDIA_PLANE_URL must be set to a production value. The dev default http://localhost:3000 is not allowed."},
 		{mediaPlaneURLIsRoot(c.MediaPlaneURL),
 			"MEDIA_PLANE_URL must point to a dedicated media subdomain (e.g. https://media.example.com), not the bare apex domain. This guard catches variants including trailing slash, explicit port, path suffix, uppercase, and wss://."},
-		// #158 — feedback handler. The dev-stub path (empty token) is fine
-		// for self-hosted / dev. In production we require BOTH the token
+		// #158 — feedback handler. The dev-stub path (no credential) is fine
+		// for self-hosted / dev. In production we require BOTH a credential
 		// AND the repo slug; either alone is a misconfiguration that
 		// silently degrades to the log-only stub.
-		{c.GitHubFeedback.Token == "",
-			"FEEDBACK_PAT must be set in production. Without it the feedback handler falls back to a log-only stub and no GitHub issues are filed. Generate a fine-scoped PAT with `issues:write` on the feedback repo only."},
+		{c.GitHubFeedback.Token == "" && c.GitHubFeedback.AppKey == nil,
+			"FEEDBACK_PAT or the FEEDBACK_APP_* variables must be set in production. Without them the feedback handler falls back to a log-only stub and no GitHub issues are filed. Use a GitHub App, or a fine-scoped PAT, with `issues:write` on the feedback repo only."},
 		{c.GitHubFeedback.Repo == "",
-			"FEEDBACK_REPO must be set in production. Format: 'owner/repo' (e.g. 'Concord-Voice/Concord-Voice-Feedback')."},
+			"FEEDBACK_REPO must be set in production. Format: 'owner/repo' (e.g. 'Concord-Voice/Feedback')."},
 		// Shape-validate the slug — a malformed FEEDBACK_REPO (missing slash,
 		// empty segment, embedded whitespace, extra path component) builds a
 		// bad GitHub issues URL and yields per-request 502s rather than a
@@ -1487,7 +1655,7 @@ func (c *Config) validateProduction() error {
 		// (#158 review, PR #1547.) The empty case is caught by the row above,
 		// so this only fires for non-empty-but-malformed values.
 		{c.GitHubFeedback.Repo != "" && !feedbackRepoHasValidShape(c.GitHubFeedback.Repo),
-			"FEEDBACK_REPO must be a valid 'owner/repo' slug (exactly one '/', both segments non-empty, no whitespace). Example: 'Concord-Voice/Concord-Voice-Feedback'."},
+			"FEEDBACK_REPO must be a valid 'owner/repo' slug (exactly one '/', both segments non-empty, no whitespace). Example: 'Concord-Voice/Feedback'."},
 		// #1688 — admin WebAuthn relying party. Guarded ONLY when the admin console
 		// is enabled (ADMIN_CONSOLE_ENABLED=true): #1688 ships the surface dormant,
 		// so an un-enabled console requires no admin config (avoids breaking prod
@@ -1510,7 +1678,7 @@ func (c *Config) validateProduction() error {
 		{c.appleSSOWithoutBridge(),
 			"APPLE_SSO_ENABLED=true requires CLOUDFLARE_KV_BRIDGE_ENABLED=true in production. Apple SSO authorization uses the Worker bridge callback; without the KV bridge every Apple login dead-ends at the Worker."},
 		{c.AdminConsoleEnabled && len(c.AdminWebAuthnRPOrigins) == 0,
-			"ADMIN_WEBAUTHN_RP_ORIGINS must be set in production when ADMIN_CONSOLE_ENABLED=true. Without it the admin WebAuthn ceremony rejects every origin. Example: 'https://admin.concordvoice.chat'."},
+			"ADMIN_WEBAUTHN_RP_ORIGINS must be set in production when ADMIN_CONSOLE_ENABLED=true. With an empty list the server refuses every console request that carries an Origin header, sign-in included, and the admin WebAuthn ceremony rejects every origin. Example: 'https://admin.concordvoice.chat'."},
 		{c.AdminConsoleEnabled && len(c.AdminWebAuthnAllowedAAGUIDs) == 0,
 			"ADMIN_WEBAUTHN_ALLOWED_AAGUIDS must list at least one authenticator AAGUID in production when ADMIN_CONSOLE_ENABLED=true. checkAAGUID is fail-closed — an empty list rejects every enrollment, bricking the console. Configure the approved YubiKey AAGUIDs (coordinate with #558)."},
 		{c.AdminConsoleEnabled && c.CFAccessAUD == "",
@@ -1731,15 +1899,6 @@ func getEnvAlias(primary, alias, defaultValue string) string {
 func getEnvInt(key string, defaultValue int) int {
 	if value := os.Getenv(key); value != "" {
 		if n, err := strconv.Atoi(value); err == nil {
-			return n
-		}
-	}
-	return defaultValue
-}
-
-func getEnvInt64(key string, defaultValue int64) int64 {
-	if value := os.Getenv(key); value != "" {
-		if n, err := strconv.ParseInt(value, 10, 64); err == nil {
 			return n
 		}
 	}

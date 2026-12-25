@@ -115,6 +115,44 @@ func createSettingsServerMembers(t *testing.T, db *sql.DB, serverID uuid.UUID, c
 	return userIDs
 }
 
+// A finished call names its possible viewers, and nobody else on the replica.
+func TestActivityService_EndedPrivateCallClearsOnlyConnectedPossibleViewers(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	redisClient, redisCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(dbCleanup)
+	t.Cleanup(redisCleanup)
+	senderID := testhelpers.CreateUser(t, db)
+	_, serverID, _ := createServerVoiceBuilderFixtureForUser(t, db, senderID, "Ended call peers", "Voice")
+	peers := createSettingsServerMembers(t, db, serverID, 2)
+	viewerID, offlineID := peers[0], peers[1]
+	unrelatedID := testhelpers.CreateUser(t, db)
+	participantID := testhelpers.CreateUser(t, db)
+	conversationID := uuid.New()
+	lifecycleAt := time.Date(2026, 10, 20, 11, 0, 0, 0, time.UTC)
+	createPrivateCallBuilderFixture(t, db, conversationID, false, map[uuid.UUID]time.Time{
+		senderID: lifecycleAt, participantID: lifecycleAt,
+	})
+	store := presence.NewActivityStore(redisClient)
+	delivery := &connectedSettingsActivityDelivery{
+		connectedUserIDs: []uuid.UUID{senderID, participantID, unrelatedID, viewerID},
+	}
+	service := presence.NewActivityService(
+		presencehistory.NewService(nil, presencehistory.DisclosureState{}, false),
+		presence.NewActivityBuilder(db, &activityLeaseVerifier{match: true}, store), store, db,
+		activitySnapshotVisibility{allow: true}, delivery, permitAllPresence{},
+	)
+
+	require.NoError(t, service.ClearEndedPrivateCall(
+		context.Background(), conversationID, uuid.New(), []uuid.UUID{senderID},
+	))
+
+	assert.Zero(t, delivery.all)
+	require.Len(t, delivery.plans, 1)
+	assert.Contains(t, delivery.plans[0].ClearRecipients, viewerID)
+	assert.NotContains(t, delivery.plans[0].ClearRecipients, unrelatedID)
+	assert.NotContains(t, delivery.plans[0].ClearRecipients, offlineID)
+}
+
 func TestActivitySettingsResolver_PrivateCallFiltersConnectedServerPeersBeforeLimit(t *testing.T) {
 	db, dbCleanup := testhelpers.SetupTestDB(t)
 	redisClient, redisCleanup := testhelpers.SetupTestRedis(t)
@@ -522,6 +560,94 @@ func TestHiddenSenderSuppression_ServerVoiceWithAbsentPrivateCallTargetsServerAu
 		assert.Equal(t, presence.CategoryServerVoice, plan.Category)
 		assert.NotContains(t, plan.ClearRecipients, senderID)
 		assert.Contains(t, plan.ClearRecipients, viewerID)
+	}
+}
+
+// A newer event in the same channel or call overtakes the stored badge before the
+// sender is republished. Hiding in that window clears the badge's own audience.
+// A lifecycle for a different scope, or no usable scope, still fails closed and
+// keeps the stored evidence.
+func TestHiddenSenderSuppression_SupersededGeneration(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		category   presence.Category
+		otherScope bool
+		noCallRow  bool
+		wantClear  bool
+	}{
+		{name: "server voice in the same channel", category: presence.CategoryServerVoice, wantClear: true},
+		{name: "server voice moved channel", category: presence.CategoryServerVoice, otherScope: true},
+		{name: "private call in the same call", category: presence.CategoryPrivateCall, wantClear: true},
+		{name: "private call moved call", category: presence.CategoryPrivateCall, otherScope: true},
+		{name: "private call without a participant row", category: presence.CategoryPrivateCall, noCallRow: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db, dbCleanup := testhelpers.SetupTestDB(t)
+			redisClient, redisCleanup := testhelpers.SetupTestRedis(t)
+			t.Cleanup(dbCleanup)
+			t.Cleanup(redisCleanup)
+			ctx := context.Background()
+			senderID := testhelpers.CreateUser(t, db)
+			viewerID := testhelpers.CreateUser(t, db)
+			storedAt := time.Date(2026, 12, 22, 13, 0, 0, 0, time.UTC)
+			currentAt := storedAt.Add(time.Second)
+			sourceToken := uuid.New()
+			if test.category == presence.CategoryServerVoice {
+				_, serverID, channelID := createServerVoiceBuilderFixtureForUser(t, db, senderID, "Race", "Voice")
+				testhelpers.AddServerMember(t, db, serverID, viewerID)
+				sourceToken = channelID
+				_, err := db.Exec(`
+					INSERT INTO voice_participants (channel_id, user_id, joined_at, lifecycle_event_at)
+					VALUES ($1, $2, $3, $3)
+				`, channelID, senderID, currentAt)
+				require.NoError(t, err)
+			} else {
+				// The viewer is a member who already left the call.
+				conversationID := uuid.New()
+				createPrivateCallBuilderFixture(t, db, conversationID, true, map[uuid.UUID]time.Time{
+					senderID: currentAt, viewerID: currentAt,
+				})
+				_, err := db.Exec(`DELETE FROM dm_voice_participants WHERE user_id = $1 OR $2`, viewerID, test.noCallRow)
+				require.NoError(t, err)
+			}
+			store := presence.NewActivityStore(redisClient)
+			state := presence.ActivityState{
+				SourceToken: sourceToken, SourceVersion: storedAt.UnixMicro(),
+				Payload: json.RawMessage(`{"stored":"badge"}`), UpdatedAt: storedAt.Unix(),
+			}
+			stored, err := store.CompareAndSet(ctx, senderID, test.category, state)
+			require.NoError(t, err)
+			require.True(t, stored)
+			current := presence.ActivityState{SourceToken: sourceToken, SourceVersion: currentAt.UnixMicro()}
+			if test.otherScope {
+				current.SourceToken = uuid.New()
+			}
+			seedActivitySnapshotLifecycle(t, redisClient, senderID, test.category, current)
+			delivery := &settingsActivityDelivery{}
+			service := presence.NewActivityService(
+				presencehistory.NewService(nil, presencehistory.DisclosureState{}, false),
+				presence.NewActivityBuilder(db, &activityLeaseVerifier{match: true}, store), store, db,
+				activitySnapshotVisibility{allow: true}, delivery, permitAllPresence{},
+			)
+
+			err = service.ForceSuppressHiddenSenderActivityAlreadyGated(ctx, senderID)
+
+			_, found, getErr := store.Get(ctx, senderID, test.category)
+			require.NoError(t, getErr)
+			if !test.wantClear {
+				require.Error(t, err)
+				assert.Equal(t, 1, delivery.all, "an unnameable audience still fails closed")
+				assert.Empty(t, delivery.plans)
+				assert.True(t, found, "failed resolution must preserve the stored evidence")
+				return
+			}
+			require.NoError(t, err)
+			assert.Zero(t, delivery.all)
+			require.Len(t, delivery.plans, 1)
+			assert.Equal(t, test.category, delivery.plans[0].Category)
+			assert.Equal(t, map[uuid.UUID]bool{viewerID: true}, delivery.plans[0].ClearRecipients)
+			assert.False(t, found)
+		})
 	}
 }
 

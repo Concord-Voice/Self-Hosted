@@ -7,6 +7,7 @@ package servercapabilities
 import (
 	"net/http"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/clientversion"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/gin-gonic/gin"
@@ -17,6 +18,8 @@ const (
 	defaultServerVersion  = "dev"
 	policyVersion         = "2026-10-01"
 	maxMembersPerServer   = 500
+
+	settingAttachmentMaxBytes = "attachmentMaxBytes"
 )
 
 // Handler serves GET /api/v1/server/capabilities.
@@ -157,6 +160,29 @@ type Response struct {
 	Auth          AuthInfo     `json:"auth"`
 	Features      FeaturesInfo `json:"features"`
 	PolicyVersion string       `json:"policyVersion"`
+	// CustomizedSettings lists the user-visible settings this self-hosted
+	// operator changed from their defaults, so clients can apply them and tell
+	// people. Omitted when there are none, and always on a hosted instance.
+	CustomizedSettings []CustomizedSetting `json:"customizedSettings,omitempty"`
+}
+
+// CustomizedSetting is one operator-changed setting. Value and Default share the
+// unit that the setting's name states.
+type CustomizedSetting struct {
+	Setting string `json:"setting"`
+	Value   int64  `json:"value"`
+	Default int64  `json:"default"`
+}
+
+// customizedSettings lists each setting whose effective value differs from what
+// an instance without that setting would use.
+func customizedSettings(cfg *config.Config) []CustomizedSetting {
+	var out []CustomizedSetting
+	planCap := entitlements.For(entitlements.TierPremium).MaxAttachmentBytes // every self-hosted user's tier
+	if limit := cfg.InstanceUploadLimit(); limit > 0 && limit != planCap {
+		out = append(out, CustomizedSetting{Setting: settingAttachmentMaxBytes, Value: limit, Default: planCap})
+	}
+	return out
 }
 
 // GetCapabilities returns the capability descriptor. Public — no auth.
@@ -228,7 +254,8 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			VanityInvitesSupported:          true,
 			AirspaceSupported:               true,
 		},
-		PolicyVersion: policyVersion,
+		PolicyVersion:      policyVersion,
+		CustomizedSettings: customizedSettings(h.cfg),
 	}
 	if h.cfg.PhoneMFA.Available() {
 		resp.Auth.PhoneMFA = &PhoneMFAInfo{

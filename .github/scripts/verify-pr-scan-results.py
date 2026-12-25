@@ -723,6 +723,13 @@ def _report_ids(reports, selected, run_id, attempt):
     return ids
 
 
+def _confirm_upload_ids(report_ids, jobs):
+    """Each report must name the upload that its own scanner job returned as a job output."""
+    produced = jobs.get("sarif_ids", {})
+    if not isinstance(produced, dict) or any(produced.get(category) != sid for category, sid in report_ids.items()):
+        raise Unknown("upload report differs from the scanner job's upload ID")
+
+
 def _tool_name(analysis):
     tool = analysis.get("tool")
     return tool.get("name") if isinstance(tool, dict) else tool
@@ -819,6 +826,7 @@ def _collect(api, selection, jobs, number, run_id):
         if _time(report["artifact"].get("created_at")) <= attempt_started:
             raise Unknown("current-attempt artifact not after run start")
     report_ids = _report_ids(reports, selected, run_id, attempt)
+    _confirm_upload_ids(report_ids, jobs)
     merge = selection.get("merge_sha")
     merge_base = _base_parent(selection.get("head_sha"), merge)
     merge_base_verified = False

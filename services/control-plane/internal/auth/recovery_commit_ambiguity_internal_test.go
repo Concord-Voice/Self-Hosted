@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
@@ -1081,4 +1082,110 @@ func assertRecoveryFamilyFrontier(t *testing.T, db *sql.DB, userID uuid.UUID, fr
 	var duplicateOwners int
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM login_family_revocations WHERE user_id=$1`, userID).Scan(&duplicateOwners))
 	assert.Zero(t, duplicateOwners, "epoch recovery must never allocate a separate auth operation")
+}
+
+// seedRecoveryActiveBinding writes userID's binding as active through the
+// owner pool, walking the transitions the application makes (the trigger
+// admits only an unenrolled INSERT). It returns the binding's request id.
+func seedRecoveryActiveBinding(t *testing.T, userID uuid.UUID) string {
+	t.Helper()
+	owner := dbtest.AdminDB(t)
+	requestID := uuid.NewString()
+	digest := bytes.Repeat([]byte{0x2a}, 48)
+	for _, step := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO account_key_bindings (user_id, status, registered_at) VALUES ($1, 'unenrolled', NOW())`, nil},
+		{`UPDATE account_key_bindings
+			SET status = 'pending', realm_id = $2, request_id = $3, intent_digest = $4, root_digest = $4,
+			    ek_binding_digest = $4, key_version = 1, credential_epoch_digest = $5, updated_at = NOW()
+			WHERE user_id = $1`, []any{uuid.New(), requestID, digest, []byte{}}},
+		{`UPDATE account_key_bindings
+			SET status = 'active', receipt = 'verified', activated_at = NOW(), updated_at = NOW()
+			WHERE user_id = $1`, nil},
+	} {
+		_, err := owner.Exec(step.query, append([]any{userID}, step.args...)...)
+		require.NoError(t, err)
+	}
+	return requestID
+}
+
+// An ambiguous account-reset commit may have superseded the binding, but the
+// handler cannot know it did, so it raises no superseded event. The definite
+// commit of the same fixture is the control: it raises exactly one, so the
+// ambiguous case cannot pass because the recorder or the binding never engaged.
+func TestRecoveryResetAccountAmbiguousCommitRaisesNoSupersededEvent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var flow recoveryForcedFlow
+	for _, candidate := range recoveryForcedFlows() {
+		if candidate.name == "account recovery" {
+			flow = candidate
+		}
+	}
+	require.NotNil(t, flow.handler, "the account recovery flow must exist")
+
+	for _, test := range []struct {
+		name      string
+		ambiguous bool
+	}{
+		{name: "definite commit raises one", ambiguous: false},
+		{name: "ambiguous commit raises none", ambiguous: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db, _ := dbtest.SetupTestDB(t)
+			senderID := dbtest.CreateUser(t, db)
+			seedRecoveryCredentialEpoch(t, db, senderID, recoveryPredecessorCredentialEpoch)
+			seedRecoveryCommitKeyRows(t, db, senderID)
+			requestID := seedRecoveryActiveBinding(t, senderID)
+			rdb := setupAuthAttemptRedis(t)
+			claims := &RecoveryClaims{UserID: senderID.String(), JTI: uuid.NewString()}
+			service := newRecoveryForcedService(t, db, &recoveryCommitDelivery{})
+			forced := false
+			restore := service.SetTransactionTestHooks(presencehistory.TransactionTestHooks{
+				Commit: func(tx *sql.Tx) error {
+					if test.ambiguous && !forced {
+						forced = true
+						require.NoError(t, tx.Commit())
+						return errForcedAmbiguousRecoveryCommit
+					}
+					return tx.Commit()
+				},
+			})
+			t.Cleanup(restore)
+			handler := newRecoveryForcedHandler(db, rdb, &recoveryForcedEventRecorder{}, service, claims)
+			events := &securityEventRecorder{}
+			handler.SetSecurityEvents(events)
+
+			response := invokeRecoveryForcedFlow(flow, handler)
+
+			// Either way the reset committed, so the supersede landed.
+			var status string
+			require.NoError(t, dbtest.AdminDB(t).QueryRow(
+				`SELECT status FROM account_key_bindings WHERE user_id = $1`, senderID,
+			).Scan(&status))
+			assert.Equal(t, string(keystatus.Superseded), status, "the reset commit must supersede the bound binding")
+
+			var superseded []securityevent.Event
+			for _, event := range events.events {
+				if event.ReasonCode == securityevent.ReasonAuthorityKeyBindingSuperseded {
+					superseded = append(superseded, event)
+				}
+			}
+			if test.ambiguous {
+				require.True(t, forced, "the commit hook must force the ambiguous outcome")
+				assert.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+				// Mutation: raise the event before checking the commit outcome
+				// and keep the result on error (runRecoveryTransaction zeroes it).
+				assert.Empty(t, superseded, "an ambiguous commit raises no superseded event")
+				return
+			}
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			assert.Equal(t, []securityevent.Event{{
+				EventType: securityevent.EventSecurityControl, Outcome: securityevent.OutcomeSuccess,
+				Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonAuthorityKeyBindingSuperseded,
+				EvidenceRef: requestID,
+			}}, superseded)
+		})
+	}
 }

@@ -52,9 +52,9 @@ func TestFor_Premium(t *testing.T) {
 	assert.Equal(t, 25, e.MaxWebcamPublishers)
 	assert.Equal(t, 16, e.MaxScreensharePublishers)
 	assert.Equal(t, 10240, e.MaxMessageChars)
-	assert.Equal(t, int64(268_435_456), e.MaxAttachmentBytes)
+	assert.Equal(t, int64(1_073_741_824), e.MaxAttachmentBytes)
 	assert.Equal(t, int64(8_388_608), e.MaxAvatarBytes)
-	assert.Equal(t, int64(8_388_608), e.MaxBannerBytes)
+	assert.Equal(t, int64(10_485_760), e.MaxBannerBytes)
 	assert.True(t, e.AllowAnimatedProfile)
 	assert.Equal(t, 3, e.UsernameChangeIntervalMonths)
 }
@@ -104,12 +104,11 @@ func TestFor_Deterministic(t *testing.T) {
 	assert.Equal(t, entitlements.For(entitlements.TierPremium), entitlements.For(entitlements.TierPremium))
 }
 
-// Upload values are pricing-pinned (2026-07-03 directive): Sonic baseline mirrors
-// the public Groundspeed 32 MB per-file limit; Supersonic sells 256 MB (512 MB
-// belongs to Mach 3 server-wide, NOT the personal axis).
+// Upload values are pricing-pinned: Sonic baseline mirrors the public
+// Groundspeed 32 MiB per-file limit; Supersonic matches the 1 GiB cap.
 func TestUploadValues_PricingConformance(t *testing.T) {
 	assert.Equal(t, int64(33_554_432), entitlements.For(entitlements.TierFree).MaxAttachmentBytes)
-	assert.Equal(t, int64(268_435_456), entitlements.For(entitlements.TierPremium).MaxAttachmentBytes)
+	assert.Equal(t, int64(1_073_741_824), entitlements.For(entitlements.TierPremium).MaxAttachmentBytes)
 }
 
 func TestEffectiveAttachmentBytes(t *testing.T) {
@@ -124,8 +123,8 @@ func TestEffectiveAttachmentBytes(t *testing.T) {
 	}{
 		{"free in groundspeed = server baseline", free, entitlements.ForServer(entitlements.TierGroundspeed), 33_554_432},
 		{"free in mach3 = server-wide grant", free, entitlements.ForServer(entitlements.TierMach3), 1_073_741_824},
-		{"premium in groundspeed = personal cap travels", premium, entitlements.ForServer(entitlements.TierGroundspeed), 268_435_456},
-		{"premium in mach3 = server grant wins", premium, entitlements.ForServer(entitlements.TierMach3), 1_073_741_824},
+		{"premium in groundspeed = personal cap travels", premium, entitlements.ForServer(entitlements.TierGroundspeed), 1_073_741_824},
+		{"premium in mach3 = server and personal parity", premium, entitlements.ForServer(entitlements.TierMach3), 1_073_741_824},
 		{"selfhost unlimited", free, entitlements.ForServer(entitlements.TierSelfHost), entitlements.ServerLimitUnlimited},
 	}
 	for _, tc := range cases {

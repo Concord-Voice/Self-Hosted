@@ -15,3 +15,6 @@ var errNotLinux = errors.New("the account authority runs only on Linux")
 // ACLOnlyOwner refuses every file off Linux: an ACL that cannot be read
 // cannot be judged, so no credential is read there.
 func ACLOnlyOwner(*os.File, uint32) error { return errNotLinux }
+
+// readACL refuses off Linux for the same reason.
+func readACL(*os.File) ([]byte, error) { return nil, errNotLinux }

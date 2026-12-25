@@ -37,7 +37,6 @@ import (
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -1329,15 +1328,25 @@ func (h *Handler) GetConversation(c *gin.Context) {
 		return
 	}
 
-	// Verify participation
-	if !h.isParticipant(convID, userID) {
+	// Verify participation. Clients read a 403 as "not a participant", so a
+	// failed query must not answer one.
+	var participant bool
+	if err := h.db.QueryRowContext(c.Request.Context(), `
+		SELECT EXISTS(SELECT 1 FROM dm_participants WHERE conversation_id = $1 AND user_id = $2)
+	`, convID, userID).Scan(&participant); err != nil {
+		h.log.Error("Failed to check DM participation", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckConversation})
+		return
+	}
+	if !participant {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotParticipant})
 		return
 	}
 
 	conv := h.fetchConversationResponse(convID, userID)
-	if conv == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Conversation not found"})
+	if conv == nil { // the caller is a participant, so a read failed
+		h.log.Error("Failed to load DM conversation", "conversation_id", convID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckConversation})
 		return
 	}
 
@@ -2238,9 +2247,10 @@ func (h *Handler) transferMemberRemovalCreator(
 	return newCreatorID, nil
 }
 
-// removeMemberRows deletes the member's participant and voice rows and returns
-// the conversation's current epoch for the key_revocation cue. Its caller
-// records the departure's ledger row in the same transaction.
+// removeMemberRows deletes the member's participant, voice and pending key
+// request rows and returns the conversation's current epoch for the
+// key_revocation cue. Its caller records the departure's ledger row in the
+// same transaction.
 func removeMemberRows(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -2250,6 +2260,10 @@ func removeMemberRows(
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM dm_voice_participants WHERE conversation_id = $1 AND user_id = $2`, convID, targetID.String()); err != nil {
 		return 0, fmt.Errorf("delete voice participant: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM dm_pending_key_requests WHERE conversation_id = $1 AND user_id = $2`, convID, targetID.String()); err != nil {
+		return 0, fmt.Errorf("delete pending key request: %w", err)
 	}
 	result, err := tx.ExecContext(ctx,
 		`DELETE FROM dm_participants WHERE conversation_id = $1 AND user_id = $2`, convID, targetID.String())
@@ -4016,23 +4030,7 @@ func (h *Handler) broadcastToDMParticipants(convID, excludeUserID string, msg we
 
 // loadDMAttachments batch-loads attachment summaries for a set of DM message IDs.
 func (h *Handler) loadDMAttachments(messageIDs []string) (map[string][]models.AttachmentSummary, error) {
-	if len(messageIDs) == 0 {
-		return nil, nil
-	}
-
-	rows, err := h.db.Query(`
-		SELECT ma.message_id, mf.id, mf.file_type, mf.mime_type, mf.file_size,
-		       mf.uploader_id, mf.key_version, mf.channel_id, mf.conversation_id, mf.e2ee_format
-		FROM dm_message_attachments ma
-		INNER JOIN media_files mf ON ma.file_id = mf.id
-		WHERE ma.message_id = ANY($1::uuid[])
-		  AND mf.deleted_at IS NULL
-		ORDER BY ma.message_id, ma.position
-	`, pq.Array(messageIDs))
-	if err != nil {
-		return nil, err
-	}
-	return messagehandlers.ScanAttachmentSummaries(rows)
+	return messagehandlers.LoadDMAttachmentsForMessages(h.db, messageIDs)
 }
 
 // ---------------------------------------------------------------------------

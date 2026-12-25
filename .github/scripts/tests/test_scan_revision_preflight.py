@@ -8,6 +8,8 @@ from scan_revision_fixture import WorkflowConsumer, twin_merges, workflow
 from test_ci_scan_verdict import commit_files, run_git, selection
 
 SCANNERS = ('semgrep', 'eslint', 'govulncheck')
+# ESLint checks out twice: the read-only scan job, then the upload job that needs it.
+CHECKOUTS = {'semgrep': 1, 'eslint': 2, 'govulncheck': 1}
 PRIVATE = 'synthetic-private-http-detail'
 
 
@@ -51,7 +53,7 @@ class ScanRevisionPreflightTests(unittest.TestCase):
                     ['api', 'repos/Concord-Voice/Self-Hosted/git/ref/heads/main'],
                     ['api', 'repos/Concord-Voice/Self-Hosted/compare/' + self.selection['merge_base_sha'] + '...' + self.selection['merge_base_sha']],
                 ], outcome.calls)
-                self.assertEqual([(scanner, self.selected)], consumer.checkouts)
+                self.assertEqual([(scanner, self.selected)] * CHECKOUTS[scanner], consumer.checkouts)
                 self.assertTrue(consumer.execution_boundaries, 'positive control reaches actual declared scan/install boundaries')
                 self.assertTrue(all(upload['commit_sha'] == self.selected for upload in consumer.uploads))
 
@@ -92,7 +94,7 @@ class ScanRevisionPreflightTests(unittest.TestCase):
                         ['api', 'repos/Concord-Voice/Self-Hosted/git/ref/heads/main'],
                         ['api', 'repos/Concord-Voice/Self-Hosted/compare/' + merge_base + '...' + merge_base],
                     ], outcome.calls)
-                    self.assertEqual([(scanner, synthetic_merge)], consumer.checkouts)
+                    self.assertEqual([(scanner, synthetic_merge)] * CHECKOUTS[scanner], consumer.checkouts)
 
     def test_nonprotected_merge_parent_and_missing_main_proof_refuse_before_checkout(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -199,6 +201,11 @@ class ScanRevisionPreflightTests(unittest.TestCase):
             for job in callee['jobs'].values():
                 steps = job.get('steps', [])
                 revision = next((index for index, step in enumerate(steps) if step.get('id') == 'revision'), None)
+                if revision is None and 'needs' in job:
+                    # A dependent job starts only once the job with the preflight succeeded.
+                    self.assertIn("!inputs.external-verdict || needs.%s.result == 'success'" % job['needs'], job['if'])
+                    self.assertTrue(any(step.get('id') == 'revision' for step in callee['jobs'][job['needs']]['steps']))
+                    continue
                 self.assertIsNotNone(revision, 'actual external preflight is missing')
                 first_checkout = next(index for index, step in enumerate(steps) if step.get('uses', '').startswith('actions/checkout@'))
                 self.assertLess(revision, first_checkout)
@@ -213,7 +220,7 @@ class ScanRevisionPreflightTests(unittest.TestCase):
             consumer.run_scanner(scanner)
             with self.subTest(scanner=scanner):
                 self.assertEqual([], consumer.preflights)
-                self.assertEqual([(scanner, self.event)], consumer.checkouts)
+                self.assertEqual([(scanner, self.event)] * CHECKOUTS[scanner], consumer.checkouts)
                 self.assertTrue(consumer.execution_boundaries)
                 if scanner == 'govulncheck':
                     # Baseline govulncheck uploads unconditionally; unlike the
@@ -245,7 +252,7 @@ class ScanRevisionPreflightTests(unittest.TestCase):
                         ['api', 'repos/Concord-Voice/Self-Hosted/compare/' + self.selection['merge_base_sha'] +
                          '...' + self.selection['merge_base_sha']],
                     ], outcome.calls)
-                    self.assertEqual([(scanner, self.selected)], consumer.checkouts)
+                    self.assertEqual([(scanner, self.selected)] * CHECKOUTS[scanner], consumer.checkouts)
                     self.assertTrue(consumer.execution_boundaries)
                     # The pinned upstream upload action ignores ref/sha overrides
                     # for forks. Our adapter models that documented limitation;

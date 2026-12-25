@@ -1157,7 +1157,7 @@ applies them (latch, pause, evict, emit, log).
    cooldown on the automatic reconnect path (`resumeAfterReconnect`) tears down through
    `emergencyCleanup()` with no dialog; only `handleJoinFailure` opens it.
 9. **Aggregate-trip attribution is by producer-level bytes.** The aggregate check reads the
-   transport's own counters, which include ingress no producer counter sees (padding-only packets,
+   transport's own counters, which include bytes no producer byte counter sees (padding-only packets,
    unsolicited RTX), but a trip is attributed to the producer with the most producer-level bytes. So
    the producer that gets latched may not be the source of the excess, and the excess itself keeps
    arriving. A video-attributed aggregate trip closes current video and arms its cooldown; an
@@ -1194,6 +1194,23 @@ applies them (latch, pause, evict, emit, log).
     if stats IPC remains unavailable, that join will be disconnected after its own three
     failed ticks. A worker-wide IPC backlog can disconnect legitimate calls. The ordinary
     rate policer still does not shape individual ingress packets between samples.
+12. **The audio packet limit credits padding-only probes.** On an audio-only transport a stock
+    client sends bandwidth probes as padding on the audio SSRC. On a lossy link they reach
+    hundreds of packets a second. mediasoup counts them in the producer's `packetCount`, but
+    counts their bytes only in the transport's `rtpBytesReceived`. `paddingOnlyPackets` divides
+    the RTP bytes that no producer accounts for by the largest padding packet (283 bytes) and
+    subtracts the result from both audio slots. The credit is a lower bound: a probe smaller
+    than 283 bytes earns less than one packet, so a sustained stream of small probes can still
+    trip an ordinary mic. RTX bytes give no credit, and a video packet repaired by RTX takes its
+    bytes off the credit. For one interval, a producer closed without a final sample adds its last
+    bytes to the credit, and a producer closed on a transport that was then replaced takes its last
+    bytes off the new transport's credit. A client that closed its audio and left before the tick
+    has no reading to measure probes from, so its pending packets get the full capped credit.
+    A modified client can buy credit by uploading junk RTP.
+    `MAX_PROBE_CREDIT_PPS` caps the credit at 600 packets a second, and one credit serves both
+    audio slots, so each can reach its tier's packet limit plus 600. The audio byte limit takes no
+    credit. Do not remove the credit or raise `TAU_PPS` instead: without the credit
+    an ordinary call on a poor connection is paused and then evicted.
 
 **Reset-detection residual.** Baselines are keyed per SSRC, so a new SSRC is always counted from zero. A
 stream recreated on the SAME SSRC is detected only while its new counter is still below the old

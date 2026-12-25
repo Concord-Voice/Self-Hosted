@@ -1,28 +1,37 @@
 package servers_test
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
 // Regression suite for #3856 Part B: CreateServer and UpdateServer accepted an
 // inline data:image/ icon or banner and stored the bytes verbatim, so an
 // animated image rendered animated in <img> without passing the upload route's
-// gates (no animated icon at any tier; animated banner needs a Mach server).
-// Static inline images keep working — the desktop CreateServerModal sends them
-// inline at create time.
+// gates (animated icon and animated banner both require a Mach server or
+// self-hosted instance). Static inline images keep working — the desktop
+// CreateServerModal sends them inline at create time.
 
 const (
-	codeAnimatedNotSupported = "animated_not_supported"
-	codeAnimatedBannerMach   = "animated_server_banner_mach"
+	codeAnimatedIconMach   = "animated_server_icon_mach"
+	codeAnimatedBannerMach = "animated_server_banner_mach"
 )
 
 // animatedInlineImages are inline images every refusal path must catch,
@@ -127,7 +136,7 @@ func TestCreateServerStaticInlineImagesStillWork(t *testing.T) {
 	}
 }
 
-func TestCreateServerRefusesAnimatedInlineIcon(t *testing.T) {
+func TestCreateServerRefusesAnimatedInlineIconBelowMach(t *testing.T) {
 	ts := setupTS(t)
 
 	for label, dataURL := range animatedInlineImages(t) {
@@ -141,8 +150,8 @@ func TestCreateServerRefusesAnimatedInlineIcon(t *testing.T) {
 
 			var body map[string]interface{}
 			testhelpers.ParseJSON(t, w, &body)
-			assert.Equal(t, codeAnimatedNotSupported, body["code"])
-			assert.Equal(t, "Animated images are not supported for this upload type", body["error"])
+			assert.Equal(t, codeAnimatedIconMach, body["code"])
+			assert.Equal(t, "Animated server icons require a Mach server boost", body["error"])
 			assert.Zero(t, serverCountOwnedBy(t, ts, user.ID), "a refused create must not create a server")
 		})
 	}
@@ -190,32 +199,67 @@ func TestCreateServerRefusesMalformedInlineImage(t *testing.T) {
 
 // --- UpdateServer ---
 
-func TestUpdateServerRefusesAnimatedInlineIconAtEveryTier(t *testing.T) {
-	// Self-hosted resolves to a tier whose banner allowance is on; the icon
-	// still has no animated allowance anywhere (no upload route allows one).
-	for _, tc := range []struct{ name, instanceType string }{
-		{"managed", ""},
-		{"self-hosted", "self-hosted"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.instanceType != "" {
-				t.Setenv("INSTANCE_TYPE", tc.instanceType)
-			}
+func TestUpdateServerRefusesAnimatedInlineIconBelowMach(t *testing.T) {
+	ts := setupTS(t)
+
+	for label, dataURL := range animatedInlineImages(t) {
+		user := newInlineOwner(t, ts)
+		serverID := ts.CreateTestServer(t, user.ID, "Icon Server")
+		w := ts.DoRequest("PATCH", pathServersSlash+serverID, map[string]interface{}{
+			"name":     "Icon Server",
+			"icon_url": dataURL,
+		}, testhelpers.AuthHeaders(user.AccessToken))
+		require.Equal(t, http.StatusForbidden, w.Code, label+": "+w.Body.String())
+
+		var body map[string]interface{}
+		testhelpers.ParseJSON(t, w, &body)
+		assert.Equal(t, codeAnimatedIconMach, body["code"], label)
+		assert.Equal(t, "Animated server icons require a Mach server boost", body["error"], label)
+		assert.Nil(t, storedServerImage(t, ts, serverID, "icon_url"), label)
+	}
+}
+
+func TestUpdateServerAcceptsAnimatedInlineIconOnATierThatAllowsIt(t *testing.T) {
+	t.Run("self-hosted", func(t *testing.T) {
+		t.Setenv("INSTANCE_TYPE", "self-hosted")
+		ts := setupTS(t)
+		user := ts.CreateTestUser(t, "updmachanimicon")
+		serverID := ts.CreateTestServer(t, user.ID, "SelfHost Icon Server")
+
+		images := animatedInlineImages(t)
+		for _, label := range []string{"animated gif", "animated apng", "animated webp"} {
+			dataURL := images[label]
+			w := ts.DoRequest("PATCH", pathServersSlash+serverID, map[string]interface{}{
+				"name":     "SelfHost Icon Server",
+				"icon_url": dataURL,
+			}, testhelpers.AuthHeaders(user.AccessToken))
+			require.Equal(t, http.StatusOK, w.Code, label+": "+w.Body.String())
+
+			stored := storedServerImage(t, ts, serverID, "icon_url")
+			require.NotNil(t, stored, label)
+			assert.Equal(t, dataURL, *stored, label+": the allowed animated icon is stored verbatim")
+		}
+	})
+
+	for _, tier := range []string{entitlements.TierMach1, entitlements.TierMach2, entitlements.TierMach3} {
+		t.Run(tier, func(t *testing.T) {
 			ts := setupTS(t)
+			router := setupInlineTierRouter(t, ts, tier)
+			user := newInlineOwner(t, ts)
+			serverID := ts.CreateTestServer(t, user.ID, "Mach Icon Server "+tier)
 
-			for label, dataURL := range animatedInlineImages(t) {
-				user := newInlineOwner(t, ts)
-				serverID := ts.CreateTestServer(t, user.ID, "Icon Server")
-				w := ts.DoRequest("PATCH", pathServersSlash+serverID, map[string]interface{}{
-					"name":     "Icon Server",
+			images := animatedInlineImages(t)
+			for _, label := range []string{"animated gif", "animated apng", "animated webp"} {
+				dataURL := images[label]
+				w := doTagReq(t, router, http.MethodPatch, pathServersSlash+serverID, map[string]interface{}{
+					"name":     "Mach Icon Server " + tier,
 					"icon_url": dataURL,
-				}, testhelpers.AuthHeaders(user.AccessToken))
-				require.Equal(t, http.StatusForbidden, w.Code, label+": "+w.Body.String())
+				}, user.AccessToken)
+				require.Equal(t, http.StatusOK, w.Code, label+": "+w.Body.String())
 
-				var body map[string]interface{}
-				testhelpers.ParseJSON(t, w, &body)
-				assert.Equal(t, codeAnimatedNotSupported, body["code"], label)
-				assert.Nil(t, storedServerImage(t, ts, serverID, "icon_url"), label)
+				stored := storedServerImage(t, ts, serverID, "icon_url")
+				require.NotNil(t, stored, label)
+				assert.Equal(t, dataURL, *stored, label+": the allowed animated icon is stored verbatim")
 			}
 		})
 	}
@@ -354,6 +398,80 @@ func TestCreateServerAcceptsAnimatedInlineBannerOnSelfHosted(t *testing.T) {
 	var stored string
 	require.NoError(t, ts.DB.QueryRow(`SELECT banner_url FROM servers WHERE owner_id = $1`, user.ID).Scan(&stored))
 	assert.Equal(t, banner, stored)
+}
+
+// On a self-hosted instance or a Mach 1+ tier a new server starts with
+// animated icon allowance, so create must accept what update would.
+func TestCreateServerAcceptsAnimatedInlineIconOnAllowedTiers(t *testing.T) {
+	t.Run("self-hosted", func(t *testing.T) {
+		t.Setenv("INSTANCE_TYPE", "self-hosted")
+		ts := setupTS(t)
+		user := newInlineOwner(t, ts)
+		icon := testhelpers.DataURL("image/gif", testhelpers.GIFBytes(t, 3))
+
+		w := ts.DoRequest("POST", pathServers, map[string]interface{}{
+			"name":     "Self Hosted Icon",
+			"icon_url": icon,
+		}, testhelpers.AuthHeaders(user.AccessToken))
+		require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+
+		var stored string
+		require.NoError(t, ts.DB.QueryRow(`SELECT icon_url FROM servers WHERE owner_id = $1`, user.ID).Scan(&stored))
+		assert.Equal(t, icon, stored)
+	})
+
+	for _, tier := range []string{entitlements.TierMach1, entitlements.TierMach2, entitlements.TierMach3} {
+		t.Run(tier, func(t *testing.T) {
+			ts := setupTS(t)
+			router := setupInlineTierRouter(t, ts, tier)
+			user := newInlineOwner(t, ts)
+			icon := testhelpers.DataURL("image/gif", testhelpers.GIFBytes(t, 3))
+
+			w := doTagReq(t, router, http.MethodPost, pathServers, map[string]interface{}{
+				"name":     "Mach Icon " + tier,
+				"icon_url": icon,
+			}, user.AccessToken)
+			require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+
+			var stored string
+			require.NoError(t, ts.DB.QueryRow(`SELECT icon_url FROM servers WHERE owner_id = $1`, user.ID).Scan(&stored))
+			assert.Equal(t, icon, stored)
+		})
+	}
+}
+
+type fixedServerTierResolver struct{ tier string }
+
+func (f fixedServerTierResolver) GetServerTier(context.Context, string) string { return f.tier }
+
+func (f fixedServerTierResolver) GetServerTiers(_ context.Context, ids []string) map[string]string {
+	out := make(map[string]string, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			out[id] = f.tier
+		}
+	}
+	return out
+}
+
+func setupInlineTierRouter(t *testing.T, ts *testhelpers.TestServer, tier string) *gin.Engine {
+	t.Helper()
+	log := logger.New("test")
+	rbacResolver := rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), log)
+	h := servers.NewHandler(ts.DB, log, ts.Hub, rbacResolver, fixedServerTierResolver{tier: tier})
+	h.SetRedis(ts.Redis)
+	ring, err := mfa.ParseKeyring(strings.Repeat("00", 32), 1, "")
+	require.NoError(t, err)
+	h.SetMFAVerifier(mfa.NewHandler(ts.DB, ts.Redis, log, ring, testhelpers.TestJWTSecret, nil, "test"))
+
+	r := gin.New()
+	protected := r.Group("/api/v1")
+	protected.Use(middleware.AuthRequired(testhelpers.TestJWTSecret, ts.Redis, ts.DB, nil))
+	{
+		protected.POST("/servers", h.CreateServer)
+		protected.PATCH("/servers/:id", h.UpdateServer)
+	}
+	return r
 }
 
 func seedServerImage(t *testing.T, ts *testhelpers.TestServer, serverID, column, value string) {

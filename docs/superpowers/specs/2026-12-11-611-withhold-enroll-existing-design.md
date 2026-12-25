@@ -252,7 +252,7 @@ CI: `pr-ci.yml` runs every `infrastructure/deploy/tests/test-selfhost-*.sh`
 
 1. The public issue is filed with neutral wording, labels `type: chore`, `area: ops`, `release: 1.0`.
 2. ACs 2 and 3 (renew drops a withheld op and never widens the scope) are kept.
-3. No `health` or `up` warning in this change. The later client-integration release refuses to turn on its authority client while the live delegation lists `enroll_existing`.
+3. No `health` or `up` warning in this change. The later client-integration release refuses to turn on its authority client while the live delegation lists `enroll_existing`. (Done in the client wiring slice, 2026-12-20: `authorityclient` refuses such a delegation at load.)
 4. No build-time switch in `policy.Admit`. The gate stays in the delegation scope (D-168).
 
 ## Review notes

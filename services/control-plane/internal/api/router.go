@@ -47,6 +47,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/purge"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servercapabilities"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
@@ -375,9 +376,20 @@ type RouterDependencies struct {
 	// rows another test seeded on purpose; a test that needs the runner starts
 	// it itself or drives a pass directly.
 	DisableAdministratorOverrideCleanup bool
+	// AuthorityConfigured is true while the account-authority client is
+	// configured. Sign-up then writes the registration marker, so a new account
+	// may enroll its key with the authority after sign-in.
+	AuthorityConfigured bool
+	// AuthorityEnroller backs POST /users/me/keys/enrollment and its challenge
+	// route. Nil answers both 404 authority_not_configured.
+	AuthorityEnroller users.AuthorityEnroller
+	// AuthorityRelay backs POST /authority/relay. Nil answers 404
+	// authority_not_configured.
+	AuthorityRelay http.Handler
 	// Store is the process-wide legacy object store. Per-object and per-purpose
 	// routing below can override it where a storage registry is available.
 	Store                media.ObjectStore
+	PilotStore           updates.PilotObjectStore
 	OpsMetricsReader     opsmetrics.Reader
 	PresenceHistory      *presencehistory.Service
 	SecurityEvents       securityevent.Emitter
@@ -791,6 +803,16 @@ func requireMessageDeleteGuardWired(log *logger.Logger, messagesH *messages.Hand
 	}
 }
 
+// authorityRelayHandler serves the cancel relay, or 404 when there is none.
+func authorityRelayHandler(relay http.Handler) gin.HandlerFunc {
+	if relay == nil {
+		return func(c *gin.Context) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Account authority is not configured", "code": "authority_not_configured"})
+		}
+	}
+	return gin.WrapH(relay)
+}
+
 // wireMediaHandler injects the media handler's optional dependencies.
 //
 // Extracted from NewRouter rather than inlined, and the reason is mechanical:
@@ -823,6 +845,7 @@ func wireMediaHandler(
 	watermark := dependencies.MediaDiskWatermark
 	if watermark == nil {
 		watermark = media.NewDiskWatermark(config.IsSelfHostedInstance(cfg.InstanceType), log)
+		watermark.SetStorePath(cfg.StorageDiskPath)
 	}
 	watermark.SetSecurityEvents(dependencies.SecurityEvents)
 	handler.SetDiskWatermark(watermark)
@@ -994,6 +1017,9 @@ func NewRouter(
 	router.Use(nightwatchSecurityObserver(securityEvents))
 	router.Use(middleware.Logger(log))
 	router.Use(middleware.SecurityHeaders(cfg.Environment, cfg.HSTSHeaderValue))
+	router.Use(middleware.AdminSameOrigin(cfg.AdminWebAuthnRPOrigins, log.Logger)) // before CORS, which answers preflights
+	// Also before CORS, so a refusal carries no CORS header.
+	router.Use(webOriginScope(cfg.WebClientOrigins, log.Logger))
 	router.Use(middleware.CORS(cfg.AllowedOrigins))
 	router.Use(middleware.ValidateCustomHeaders())
 
@@ -1178,6 +1204,7 @@ func NewRouter(
 	authHandler.SetRecoveryLegacyCode(!cfg.RecoveryLegacyCodeDisabled)
 	authHandler.SetCredentialFence(credFence)
 	authHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)
+	authHandler.SetAuthorityConfigured(dependencies.AuthorityConfigured)
 	mfaHandler.SetCredFence(credFence)
 	mfaHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)
 	authHandler.SetKeyRevocationBroadcaster(websocket.KeyRevocationBroadcaster(hub))
@@ -1207,6 +1234,7 @@ func NewRouter(
 	usersHandler.SetRedis(redis)
 	usersHandler.SetPasswordVerifier(authHandler)
 	usersHandler.SetTier1ErasureWake(dependencies.Tier1ErasureWake)
+	usersHandler.SetAuthorityEnroller(dependencies.AuthorityEnroller)
 	requireStepUpBudgetWired(log, usersHandler)
 	usersHandler.SetPresenceHistory(presenceHistoryService)
 	usersHandler.SetActivitySettingsSuppressor(activityService)
@@ -1438,6 +1466,7 @@ func NewRouter(
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
 		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler) == "")
 	updatesHandler := updates.NewHandler(cfg, log)
+	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
 		db, redis, log, usersHandler, hub,
 		erasureStepUpWiring{mfaVerifier: mfaHandler, emailSender: emailSvc},
@@ -1469,7 +1498,7 @@ func NewRouter(
 			dm:      dmHandler,
 			erasure: accountService,
 		})
-	oauthHandler := buildOAuthHandler(db, redis, cfg, authHandler, log)
+	oauthHandler := buildOAuthHandler(db, redis, cfg, authHandler, dependencies.AuthorityConfigured, log)
 
 	// Client attestation (#677, ADR-0010). When REQUIRE_CLIENT_ATTESTATION=false
 	// (self-hosted default), we still wire the surface so the verify endpoint
@@ -1803,10 +1832,29 @@ func NewRouter(
 			serverCapabilitiesHandler.GetCapabilities,
 		)
 
+		// Cancel relay (public: the owner may be signed out). Every body gets
+		// the same answer, so no handler or middleware here may look at it.
+		v1.POST("/authority/relay",
+			middleware.RateLimitByIP(redis, 60, 1*time.Minute),
+			authorityRelayHandler(dependencies.AuthorityRelay),
+		)
+
 		// Desktop update assets (public — electron-updater needs this pre-auth)
-		v1.GET("/updates/*filename",
+		v1.GET("/updates/:filename",
 			middleware.RateLimitByIP(redis, 30, 1*time.Minute),
 			updatesHandler.ServeUpdateAsset,
+		)
+
+		// Private Pilot update channel (SaaS-only, TierPremium, single-use ticket).
+		// Enforces AuthRequired, RequireVerifiedEmail, RequireSessionHeaderMatchesToken,
+		// and RequireAttestation, while staying outside RequireClientVersion so
+		// attested Pilot clients can still self-update.
+		v1.POST("/updates/pilot/ticket",
+			pilotTicketHandlers(cfg, redis, db, credFence, log, pilotUpdatesHandler)...,
+		)
+		v1.GET("/updates/pilot/:filename",
+			middleware.RateLimitByIPFailClosed(redis, 60, 1*time.Minute),
+			pilotUpdatesHandler.ServePilotUpdateAsset,
 		)
 
 		// Public invite preview/card routes for invite.concordvoice.chat. The
@@ -2114,7 +2162,7 @@ func NewRouter(
 			)
 
 			// Feedback (#158): bug report / feature request submission. This
-			// is the one privileged-PAT write to a PUBLIC GitHub repo, so the
+			// is the one privileged-credential write to a PUBLIC GitHub repo, so the
 			// rate limiters are the SOLE velocity controls — they fail CLOSED
 			// (a Redis blip must not remove the flood cap). Two layers:
 			//   1. RateLimitByUserFailClosed — per-user 10/hour. Fail-closed
@@ -2186,6 +2234,7 @@ func NewRouter(
 			adminDirectory.Use(
 				middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
 				directoryHandler.AdminGate(),
+				requestid.CanonicalServerParams(),
 			)
 			{
 				adminDirectory.POST("/servers/:id/delist", directoryHandler.AdminDelistServer)
@@ -2373,6 +2422,7 @@ func NewRouter(
 					mfaHandler.GetRecoveryCircle,
 				)
 				mfaRoutes.PUT(routeRecoveryCircle,
+					middleware.RecoveryCircleSetupPaused,
 					middleware.RateLimitByUser(redis, 3, 1*time.Minute),
 					mfaHandler.UpsertRecoveryCircle,
 				)
@@ -2436,6 +2486,17 @@ func NewRouter(
 				userRoutes.PUT("/me/keys",
 					middleware.RateLimitByUser(redis, 3, 1*time.Minute),
 					usersHandler.ReplaceMyKeys,
+				)
+
+				// Enroll the E2EE key with the account authority, after the
+				// challenge that proves the private key is held
+				userRoutes.POST("/me/keys/enrollment/challenge",
+					middleware.RateLimitByUser(redis, 3, 1*time.Minute),
+					usersHandler.EnrollMyKeyChallenge,
+				)
+				userRoutes.POST("/me/keys/enrollment",
+					middleware.RateLimitByUser(redis, 3, 1*time.Minute),
+					usersHandler.EnrollMyKey,
 				)
 
 				// Change password (5 requests per minute - sensitive)
@@ -2613,6 +2674,7 @@ func NewRouter(
 
 			// Server routes
 			serverRoutes := protected.Group("/servers")
+			serverRoutes.Use(requestid.CanonicalServerParams())
 			{
 				// List user's servers (30 requests per minute)
 				serverRoutes.GET("",
@@ -3947,4 +4009,29 @@ func wireServerTierResolver(resolver entitlements.ServerTierResolver, consumers 
 	for _, consumer := range consumers {
 		consumer.SetServerTierResolver(resolver)
 	}
+}
+
+// pilotTicketHandlers builds the middleware chain for POST /updates/pilot/ticket.
+func pilotTicketHandlers(
+	cfg *config.Config,
+	redisClient *redis.Client,
+	db *sql.DB,
+	credFence *credepoch.Fence,
+	log *logger.Logger,
+	pilotUpdatesHandler *updates.PilotHandler,
+) []gin.HandlerFunc {
+	handlers := []gin.HandlerFunc{
+		middleware.AuthRequired(cfg.JWTSecret, redisClient, db, credFence),
+		middleware.RequireVerifiedEmail(),
+	}
+	if cfg.RequireClientAttestation {
+		handlers = append(handlers, middleware.RequireSessionHeaderMatchesToken())
+	}
+	handlers = append(handlers,
+		middleware.RequireAttestation(cfg.RequireClientAttestation, redisClient, log),
+		middleware.RateLimitByUserFailClosed(redisClient, 20, 1*time.Minute),
+		middleware.RateLimitByIPFailClosed(redisClient, 60, 1*time.Minute),
+		pilotUpdatesHandler.IssueTicket,
+	)
+	return handlers
 }

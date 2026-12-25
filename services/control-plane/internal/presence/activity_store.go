@@ -410,6 +410,30 @@ func (s *ActivityStore) IsActiveGeneration(
 	return result == 1, nil
 }
 
+// isSupersededGeneration reports whether the lifecycle envelope names the same
+// voice channel or call as state, at a newer version. A missing envelope, or one
+// for another channel or call, is not proof of succession and returns false.
+func (s *ActivityStore) isSupersededGeneration(
+	ctx context.Context,
+	userID uuid.UUID,
+	category Category,
+	state ActivityState,
+) (bool, error) {
+	lifecycleKey, err := VoiceLifecycleKey(userID, category)
+	if err != nil {
+		return false, err
+	}
+	var lifecycle struct {
+		Token   string `redis:"token"`
+		Version int64  `redis:"version"`
+	}
+	if err := s.redis.HMGet(ctx, lifecycleKey, "token", "version").Scan(&lifecycle); err != nil {
+		return false, fmt.Errorf("read rich-presence lifecycle generation: %w", err)
+	}
+	return lifecycle.Token == state.SourceToken.String() &&
+		lifecycle.Version > state.SourceVersion, nil
+}
+
 // VerifyActiveGenerations verifies exact lifecycle envelopes in one Redis
 // pipeline and preserves input order. Any poisoned envelope is delete-healed
 // by its atomic script and fails the whole batch closed.

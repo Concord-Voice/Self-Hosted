@@ -30,11 +30,62 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-Servers can now mark individual channels as NSFW, enforcing an age-verified account opt-in gate across channel messages, reactions, pins, media attachments, and voice joins.
+A new account can enroll its E2EE key with the account authority, and the server then refuses to change an enrolled key except through account reset; nothing changes unless the account authority client is configured. This release also simplifies how the media plane gets its voice and video worker and fixes server icons, banners and server ids.
 
 ### Added
 
 - **Auth & MFA (Passkeys, Backup Emails, Signup Enforcement, Legal Consent):** Added discoverable user-verified passkey sign-in (`POST /api/v1/auth/passkey/{begin,finish}` with single-use `passkey_token`, `migrations 000261`), verified backup emails, sessionless self-removal, Email MFA delivery target selection, and primary email change with 72-hour displaced-primary reservation (`migrations 000262`), configurable `REQUIRE_MFA_AT_SIGNUP` enforcement (`setup_completed_at` gate, `migrations 000263`, `false` default for self-hosted and `true` for hosted), and explicit `terms_accepted` / `privacy_accepted` enforcement on registration and SSO completion plus `PHONE_MFA_MOBILE_POLICY_URL` capability advertisement ([#108](https://github.com/Concord-Voice/Self-Hosted/issues/108), [#109](https://github.com/Concord-Voice/Self-Hosted/issues/109), [#110](https://github.com/Concord-Voice/Self-Hosted/issues/110)).
+- **Account authority:** an account created while the authority client is configured can enroll its E2EE key with the authority after sign-in. Key reads now report `key_status`, and a key replacement is refused while the key is enrolled. To enroll, the client first decrypts a challenge sent to that key, which proves that it holds the private key.
+- **Account authority:** a key enrollment that a delegation renewal overtook completes on its own, usually within 5 minutes once the control plane can read the authority. A new security event, `authority_head_rollback`, reports an authority that no longer holds an enrollment, or another key change, that it signed.
+- **Account authority:** the control plane reads the authority's list of accounts whose key change is pending or disputed, and verifies each account's head. A new security event, `authority_head_refused`, reports a head that does not verify. It is raised at most once a minute, and it holds no account id.
+- **Account authority:** `POST /api/v1/authority/relay` accepts a cancel of a pending root key change from a client that may be signed out, and forwards it to the authority when the account's current root signed it. The route has no session and answers every body the same way, so it does not show which accounts have a pending change. Without the account authority client it answers `404`. No key change can be pending yet, so the route forwards nothing in this release.
+- **Updates:** Added gated SaaS Pilot update ticket issuance (`POST /api/v1/updates/pilot/ticket`) and single-use presigned asset delivery (`GET /api/v1/updates/pilot/{filename}`) backed by a dedicated private R2 bucket (fails closed on self-hosted and free accounts).
+- **Feedback:** The server can file feedback issues as a GitHub App instead of with a personal access token. Set `FEEDBACK_APP_CLIENT_ID`, `FEEDBACK_APP_INSTALLATION_ID` and `FEEDBACK_APP_PRIVATE_KEY_B64`, and remove `FEEDBACK_PAT`; setting both, only some of the App values, or App values without `FEEDBACK_REPO`, stops startup. The self-host bundle still uses `FEEDBACK_PAT`.
+
+### Changed
+
+- **Feedback:** The hosted service now deletes a bug report's screenshot 180 days after upload, including screenshots it already holds. The image in the report then stops loading. Self-hosted servers keep theirs.
+- **Recovery:** Setting up a new Recovery Circle, or changing a saved one, is now paused, as Recovery Circle recovery already was. A saved one is kept and still shown, and the API can still delete it. API: `PUT /api/v1/mfa/recovery-circle` answers `503` `recovery_circle_paused` and stores nothing.
+- **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
+
+### Removed
+
+- **Authentication:** Removed the unused credential-authority v2 codec and its test vectors. The proposal in ADR-0051 no longer lets an app send its raw password in any case, so the proof that the codec described is not needed.
+
+### Fixed
+
+- **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.
+- **Storage:** The hosted service's disk space check for files written to MinIO can now read MinIO's own volume instead of the main disk (`STORAGE_DISK_PATH`).
+- **Encryption:** A pending key request in a group DM is now deleted when its requester leaves or is removed, and the pending list no longer offers a request from someone who is not in the DM.
+- **Encryption:** When the last participant who holds a DM's newest key leaves, a remaining participant can now set up the next key. Before, the DM could not get a new key.
+- **Encryption:** The server now checks that an account's public key has exactly the form the apps create.
+- **Encryption:** The server now checks group DM key setup more strictly.
+- **DMs:** Reading a DM conversation now answers `500` when the database fails. Before, it answered `403` or `404`, as if the caller were not in the conversation.
+- **Billing:** Rolling back migration 000236 with the Concord migration tool (`cmd/migrate`) now keeps the check that stops a code-redeemed server subscription from carrying Stripe ids. Before, the rollback removed it.
+- **Servers:** A server icon or banner sent inline is now refused with `400` when it is over 10,000 px per side or 50 megapixels, the same per-side and pixel limits as an uploaded one, or when its size cannot be read. Before, a small file could declare a very large picture that every member's app then had to open.
+- **Servers:** Reading, changing or deleting a server with an id the database cannot read, such as `urn:uuid:<id>`, now answers `400` "Invalid server ID" instead of `500`.
+- **Servers:** Other routes under a server, such as members, roles, invites and bans, now also answer `400` for any id the database cannot read. Before, most answered `500` and a few accepted it. Billing and Afterburner routes are unchanged.
+- **Servers:** Removing a server icon or banner now deletes the stored image however the request writes the server id, and an upload always stores it under the same name. Before, a request that wrote the id in capitals or without hyphens cleared the setting but left the image in storage.
+- **Messages:** Pinned messages in a DM now come with their attachments. The DM pin list returned each message without them, so a pinned picture, attached GIF or video showed as an empty pin in the app ([Desktop#14](https://github.com/Concord-Voice/Desktop/issues/14)). API: on `GET /api/v1/channels/{id}/pins`, a DM conversation's items now carry `attachments`, as a channel's items do.
+- **Voice:** on a poor connection, an ordinary voice call no longer has its microphone paused, or is removed and blocked for 15 minutes, for sending too much data. The media plane counted the empty packets that the app sends to probe the network as audio packets ([#827](https://github.com/Concord-Voice/Self-Hosted/issues/827)).
+
+### Security
+
+- **Server:** The control plane and the ops agent no longer write the password or token from `NATS_URL` into their logs when they reconnect to NATS. The reconnect line now names only the server's host and port. A default install has no credentials in `NATS_URL` and was not affected. If yours had them, treat earlier control-plane and ops-agent logs as holding them, and rotate the credential.
+- **Server:** A NATS server can no longer write lines of its own into the control plane's log. The disconnect, reconnect and error lines now quote the text and the address that the server supplied, on the voice command connection too.
+
+## [0.6.0] - 2026-12-23
+
+Server owners can now mark channels as NSFW, list a server in the public directory and set a custom invite link, and self-hosted servers can set their own file size limit. Before you upgrade, check `UPLOAD_MAX_SIZE` if you set it, because it is now enforced as written, and update `docker-compose.yml` together with the images. Also read the breaking change below: Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys, and people who use it are asked to update.
+
+### Added
+
+- **Self-host:** `GET /api/v1/server/capabilities` lists the settings an operator changed from their defaults in `customizedSettings`, so apps can tell people. The first is `attachmentMaxBytes`.
+- **MFA:** Email and phone verification can be managed separately. Hardened Mode offers them together as one email-first sign-in method and leaves other eligible methods available.
+
+- **Account authority:** When `ACCOUNT_AUTHORITY_URLS` is set, the control plane starts its account authority client, which sends stored requests to the authority. It refuses to start when the client's configuration is invalid, when another `ACCOUNT_AUTHORITY_*` variable is set without `ACCOUNT_AUTHORITY_URLS`, or when the realm's delegation still grants `enroll_existing` (run the authority's `renew` first). It logs each send that must be retried by its class, and it reports a request the authority rejects (`authority_request_rejected`) or answers with a conflict (`authority_request_conflict`) as a security event. After the first 8 refusals in a second, the rest of that second's refusals are reported as one counted event per reason, so a burst cannot crowd out other security events. Unset, nothing changes.
+- **Account authority:** The control plane's account authority client follows an authority renewal while it runs. It switches to the new CAK once the authority runs the new delegation, re-pins the authority's TLS keys from the trust file, and reports a refused delegation (`authority_delegation_refused`) or a halted trust (`authority_trust_halted`) as a security event. It stops signing when the trust file fails three reads in a row (`authority_trust_unreadable`), halts when two reads show different delegations at one serial, and does not follow a trust file rolled back to an older delegation.
+- **Media & Entitlements:** Enabled animated GIF server icons on Mach 1+ and self-hosted servers (`AllowAnimatedServerIcon`, `animated_server_icon_mach`), raised Supersonic personal file upload limits to 1 GiB and profile banner limits to 10 MiB, and aligned the Groundspeed custom emoji cap to 100.
 - **Afterburner Crowd-Funded Boosts (Phase 2):** Added the leased `afterburner_stripe_outbox` worker (`ProcessAfterburnerOutbox` in `RunOutboxWorker`) creating off-session `price_data` subscriptions with cohort-synced `billing_cycle_anchor` and cycle-aligned `trial_end` for mid-cycle joins, partial-cohort failure refund/revert (`refund_and_cancel` via `V1Refunds.Create` + `V1Subscriptions.Cancel`), the 5-minute `RunAfterburnerWorker` (`EvaluateAfterburnerCycles`) handling funded renewals and underfunded/scheduled cycle-end dissolutions with vanity-invite grace, and Afterburner pool/pledge dissolution in `DeleteServer` and `deleteAccountTx`.
 - **Afterburner Crowd-Funded Boosts (Phase 1):** Added `PermInitiateAfterburnerBoost` (`1 << 37`), `servers.allow_afterburner` owner-only opt-in toggle, Afterburner schema (`afterburner_pools`, `afterburner_pledges`, `afterburner_stripe_outbox`, `server_subscriptions.afterburner_pool_id`, `migrations 000255`–`000257`), Stripe catalog products (`afterburner_mach2`, `afterburner_mach3`) with strict personal/server subscription isolation, server-wide pool status (`GET /api/v1/servers/:id/afterburner`), inline-MFA pool creation/cancellation (`POST /api/v1/servers/:id/afterburner/pools`, `DELETE /api/v1/servers/:id/afterburner/pools/:pool_id`), fee-inclusive integer-cent pledge math (`GrossChargeCents`), `mode=setup` Checkout pledge creation/withdrawal (`POST /api/v1/servers/:id/afterburner/pools/:pool_id/pledges`, `DELETE /api/v1/servers/:id/afterburner/pools/:pool_id/pledges/me`), `checkout.session.{completed,expired}` and `invoice.{paid,payment_failed}` webhook routing, and `afterburner_pool_updated` WebSocket events.
 - **Squadron Group Billing & Multi-Seat Lifecycle:** Added Squadron-4/-8/-12 bundled subscriptions (`squadron4_mach1`–`squadron12_mach3`, 18 fixed prices), multi-seat roster management (`DELETE /api/v1/billing/seats/:seat_id`, `seats[]` and `grace` on `GET /api/v1/subscriptions/me`), period-end `leaving` seat state, 30-day rejoin cooldown and 3-joins/30-day anti-abuse guards, downgrade capacity guard (`409 seats_exceed_target_capacity`) with deterministic FILO trim, 7-day conversion grace (`user_conversion_graces`, `subscription_grace_started` WebSocket event) on tenure revocation, Captain cancellation, or Captain account erasure, and Supersonic grace conversion (`migrations 000250`–`000254`).
@@ -49,12 +100,24 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 ### Changed
 
+- **Self-host:** `UPLOAD_MAX_SIZE` now sets the largest file each user can send, from 1 MiB to 4 GiB, in channels and direct messages. Before, it had an effect only above 1 GiB and only in channels. Unset, the limit stays 1 GiB. If you already set it, check the value before you upgrade: it is now enforced as written, and a value outside that range stops the control plane from starting. Update `docker-compose.yml` together with the image: the old file always passed 25 MB. The 10-minute upload budget grows with a larger limit.
+- **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 - **Encryption:** **BREAKING** `POST /channels`, `POST /channels/{id}/keys`, `POST /e2ee/keys/{context_id}` and `POST /dm/conversations/{id}/rotate-key` now require `wrapped_key_versions` to name exactly the `wrapped_keys` recipients, each at version 1 or higher, and answer `400` (`wrapped_key_versions_invalid`) before writing anything or spending the rotation budget. Desktop older than 0.4.4 gets `403` `CLIENT_VERSION_TOO_OLD` on these routes and is prompted to update.
 
 ### Fixed
 
+- **Media:** A 1 GiB file no longer fails with `429` "Upload byte budget exhausted" when another chunked upload came first. Each user can now start 4 GiB of chunked uploads per 10 minutes instead of 1 GiB, so one window again holds four files of the largest plan size.
+- **Media:** A large attachment download is no longer cut off after 15 seconds when the reader is slower than the server.
+- **Presence:** When a slow connection misses the end of someone's activity, that viewer is no longer sent the end of a later activity they were never shown.
+- **Presence:** Turning activity sharing off now also removes the old badge for people who still show it after a slow connection.
+- **Presence:** A user who goes offline or invisible while a call or voice channel is reconnecting no longer disconnects every connected app on that server instance. Only the people who could see that user's activity are updated, including anyone who has since lost access to it. Someone who never saw it is no longer told or disconnected when it ends.
+- **Presence:** Private calls no longer disconnect every connected app on that server instance when they end, when someone hangs up, or when a participant has activity sharing turned off. Only the people who could see the call are updated, including anyone who has since lost access to it.
+- **MFA:** Pairing email and phone now needs an authenticator app or security key that is not reserved for recovery, and the last one cannot be reserved or removed while they stay paired. Before, a paired account with none left could not sign in while phone delivery was unavailable. Starting authenticator setup again also no longer resets an app that was confirmed at the same moment.
+- **Credential files:** A key file written by systemd's `LoadCredential=` (root-owned, mode 0400 or 0440, with a read ACL entry for the service user) now loads, where it was refused as not owned by the service user. A credential with a long ACL is now read and judged, where it was refused once the ACL passed 1024 bytes.
+- **Afterburner:** A pledge that joins a server boost at a cycle rollover is now charged for the cycle it funds. Before, its first cycle was free while the pledge counted as active. A database error while loading a boost for its cycle check is now logged, where the boost was skipped without a trace.
 - **Billing & Entitlements:** Applied the Founders-50 discount to Mach 2 and Mach 3 server boosts in addition to Mach 1 while founders pricing is active.
 - **Invites:** Vanity invite downgrade grace windows now update only on actual Mach 2 entitlement transitions instead of resetting on replayed billing reconciles, and vanity invite updates bind through Gin's bounded JSON validator.
+- **Directory:** If the database fails while a directory invite is being rotated, the server now logs the error and returns a server error. It used to say that the server was not listed.
 - **Directory:** Operators now see a warning if the audit log cannot record a denied moderation request. The request still returns 403.
 - **Voice:** If bandwidth limits keep changing during connection setup, the server stops retrying and closes the pending transport. It also stops applying limits when the caller leaves.
 - **Voice:** Enabling NSFW on a channel during a category update now refreshes who can see existing voice activity. A plan upgrade during connection setup applies the new bandwidth limit to the pending transport.
@@ -64,6 +127,10 @@ Servers can now mark individual channels as NSFW, enforcing an age-verified acco
 
 ### Security
 
+- **Admin console:** The server now accepts browser requests to `/admin` only from the console's own address, as listed in `ADMIN_WEBAUTHN_RP_ORIGINS`. Requests from the origins in `ALLOWED_ORIGINS` get a 403. Links and bookmarks to the console still open it.
+- **MFA:** A sign-in or session refresh that happens while you turn on MFA now asks for the new factor.
+- **MFA:** An authenticator app or security key whose setup began before you turned on MFA now needs your existing factor before it is added, and a session that was signed out can no longer finish an MFA setup.
+- **Container images:** The media plane and the admin portal build now use Node.js 26.15.1, which fixes a critical memory corruption flaw in `JSON.parse` that a remote client can trigger ([CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability)). Update every server that runs the media plane.
 - **Phone MFA:** Installations with an account policy can now block the use of a code or saved approval after the original permission expires or is withdrawn ([#700](https://github.com/Concord-Voice/Self-Hosted/issues/700)).
 
 ## [0.5.0] - 2026-12-17
