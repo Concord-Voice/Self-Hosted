@@ -34,6 +34,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -95,6 +96,10 @@ type TestServer struct {
 	// readers of `go test -v` still see log lines. Tests that need to assert
 	// on log contents should use CaptureLogs.
 	logBuf *SyncBuffer
+
+	// PeerAddr, when non-empty, is the RemoteAddr (host:port) DoRequest gives
+	// every request. It defaults to empty, which keeps httptest's TestPeerIP.
+	PeerAddr string
 }
 
 // SetupTestServer creates a test server backed by a real database and Redis.
@@ -614,9 +619,22 @@ func (ts *TestServer) DoRequest(method, path string, body interface{}, headers h
 		req.Header.Set(headerContentType, "application/json")
 	}
 
+	if ts.PeerAddr != "" {
+		req.RemoteAddr = ts.PeerAddr
+	}
+
 	w := httptest.NewRecorder()
 	ts.Router.ServeHTTP(w, req)
 	return w
+}
+
+// UseExactTrustedProxy makes every DoRequest arrive from peerIP and replaces
+// the router's trusted-proxy allowlist with the single address proxyCIDR, the
+// shape production pins (an exact proxy peer, not a broad private range).
+func (ts *TestServer) UseExactTrustedProxy(t *testing.T, peerIP, proxyCIDR string) {
+	t.Helper()
+	require.NoError(t, ts.Router.SetTrustedProxies([]string{proxyCIDR}))
+	ts.PeerAddr = peerIP + ":4321"
 }
 
 // ParseJSON parses the response body into the given target.
