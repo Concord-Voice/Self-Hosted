@@ -2971,6 +2971,8 @@ func (h *Handler) activateAcceptedDMVoiceLease(ctx context.Context, convID, call
 
 func (h *Handler) announceAcceptedDMVoiceCall(convUUID uuid.UUID, ring *PendingCall) {
 	rememberAcceptedDMCall(ring, acceptedDMCallCorrelationTTL)
+	h.hub.BroadcastToDMParticipants(convUUID,
+		liveCallEvent(ring.RingID, ring.CallerUserID, ring.RingStartedAt, time.Now()).Message(convUUID))
 	h.hub.BroadcastToDMParticipants(convUUID, websocket.OutgoingMessage{
 		Type: "dm_voice_call_canceled",
 		Data: map[string]interface{}{
@@ -3440,7 +3442,53 @@ func (h *Handler) GetVoiceParticipants(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"participants": participants})
+	response := gin.H{"participants": participants}
+	if callEvent, known := h.liveDMCallEvent(c.Request.Context(), convID, participants); known {
+		response["call_event"] = callEvent
+	}
+	c.JSON(http.StatusOK, response)
+}
+
+// liveDMCallEvent returns the conversation's rung call while it is pending or
+// answered. A nil event with known=true confirms that none is live. known=false
+// means the server cannot say, and the client must keep what it has.
+func (h *Handler) liveDMCallEvent(
+	ctx context.Context, convID string, participants []dmVoiceParticipant,
+) (event *CallEventRow, known bool) {
+	convUUID, err := uuid.Parse(convID)
+	if err != nil {
+		return nil, false
+	}
+	if stored, loaded := pendingDMCalls.Load(convUUID); loaded {
+		ring, ok := stored.(*PendingCall)
+		if !ok {
+			return nil, false
+		}
+		return liveCallEvent(ring.RingID, ring.CallerUserID, ring.RingStartedAt, time.Time{}), true
+	}
+	lease, found, err := LookupDMVoiceCallLease(ctx, h.redis, convUUID)
+	if err != nil {
+		h.log.Warn("Failed to look up the live DM call", "error", err)
+		return nil, false
+	}
+	if !found {
+		// Recent participants without a lease mean the lease was lost, not that the
+		// call ended. Rows past the lease window are left over from a lost terminal
+		// event, as in expireStaleDMVoiceParticipants.
+		oldest := time.Now().Add(-DMVoiceCallLeaseTTL).UnixMicro()
+		return nil, !slices.ContainsFunc(participants, func(p dmVoiceParticipant) bool { return p.EventTsUs >= oldest })
+	}
+	if lease.RingID == uuid.Nil {
+		return nil, true
+	}
+	if !lease.Promoted || len(participants) == 0 {
+		return nil, false
+	}
+	joinedAt, err := time.Parse(time.RFC3339Nano, participants[0].JoinedAt)
+	if err != nil {
+		return nil, false
+	}
+	return liveCallEvent(lease.CallID, lease.CallerUserID, joinedAt, joinedAt), true
 }
 
 // --- Personal Thread ---
@@ -5041,6 +5089,11 @@ func (h *Handler) RingDMCall(c *gin.Context) {
 		return
 	}
 
+	// The broadcast reads participants from the pool, so give this connection back
+	// first. A fast terminal event may now overtake it; clients fence by call ID.
+	rollbackDMVoiceMembershipTx(announcementTx, h.log)
+	h.hub.BroadcastToDMParticipants(convUUID,
+		liveCallEvent(ring.RingID, ring.CallerUserID, ring.RingStartedAt, time.Time{}).Message(convUUID))
 	h.log.Info("DM voice call ring initiated",
 		"conversation_id", convIDStr,
 		"caller_user_id", callerIDStr,

@@ -5889,9 +5889,9 @@ func TestInsertCompletedCallEventForDMRoom_NoParticipants_NoOp(t *testing.T) {
 
 	// No dm_voice_participants rows — graceful no-op
 	convUUID := uuid.MustParse(convID)
-	respawned, err := dm.InsertCompletedCallEventForDMRoom(context.Background(), ts.DB, convUUID)
+	row, err := dm.InsertCompletedCallEventForDMRoom(context.Background(), ts.DB, convUUID)
 	assert.NoError(t, err, "no participants is a graceful no-op, not an error")
-	assert.Empty(t, respawned)
+	assert.Nil(t, row)
 
 	_, _, found := fetchLatestCallEvent(t, ts, convID)
 	assert.False(t, found, "no call_event row inserted when no participants")
