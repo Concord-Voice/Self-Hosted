@@ -19,6 +19,9 @@ func newScreenshotWorker(db *sql.DB, cfg *config.Config, log *logger.Logger) (*f
 	screenshots := feedbackscreenshots.New(db)
 	if !selfHosted {
 		screenshots.Retention = feedbackscreenshots.HostedRetention
+		if cfg.GitHubFeedback.Repo != "" {
+			screenshots.Copied = feedbackscreenshots.RepositoryCopies(cfg.GitHubFeedback.Repo)
+		}
 	}
 	return screenshots, watermark
 }
