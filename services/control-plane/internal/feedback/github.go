@@ -125,8 +125,29 @@ func (c *Client) CreateIssue(ctx context.Context, req IssueRequest) (*IssueRespo
 	return &issue, nil
 }
 
+// redactedError is an error whose text held the credential. Unwrap keeps the
+// chain for errors.Is and errors.As; log Error(), never the unwrapped cause.
+type redactedError struct {
+	text string
+	err  error
+}
+
+func (e *redactedError) Error() string { return e.text }
+func (e *redactedError) Unwrap() error { return e.err }
+
+// redactCredential removes the credential from the text of err. net/http and
+// net/textproto quote what they cannot parse, and a response can echo the request.
+func redactCredential(err error, credential string) error {
+	if err == nil || credential == "" || !strings.Contains(err.Error(), credential) {
+		return err
+	}
+	return &redactedError{text: strings.ReplaceAll(err.Error(), credential, "[REDACTED]"), err: err}
+}
+
 // post sends one JSON request to the GitHub REST API and decodes the response.
-func (c *Client) post(ctx context.Context, path, bearer string, in, out any) error {
+func (c *Client) post(ctx context.Context, path, bearer string, in, out any) (err error) {
+	defer func() { err = redactCredential(err, bearer) }()
+
 	body, err := json.Marshal(in)
 	if err != nil {
 		return fmt.Errorf("github: marshal request: %w", err)
