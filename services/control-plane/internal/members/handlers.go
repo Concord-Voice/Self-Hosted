@@ -172,7 +172,7 @@ type UpdateMemberRequest struct {
 // TimeoutMemberRequest represents a request to temporarily restrict a server member.
 type TimeoutMemberRequest struct {
 	DurationSeconds int64  `json:"duration_seconds" binding:"required"`
-	Reason          string `json:"reason"`
+	Reason          string `json:"reason" binding:"max=512"`
 }
 
 // MemberRoleInfo represents a lightweight role reference for display
@@ -1926,7 +1926,7 @@ func (h *Handler) classifyBanFenceError(
 
 // BanRequest represents a request to ban a member
 type BanRequest struct {
-	Reason        string `json:"reason"`
+	Reason        string `json:"reason" binding:"max=512"`
 	PurgeMessages bool   `json:"purge_messages"` // #1353 additive purge-on-ban (optional; default false)
 	// IncludePinned lets the purge delete the member's pinned messages too
 	// (#3458). Absent, null and false keep them; ignored without purge_messages.
