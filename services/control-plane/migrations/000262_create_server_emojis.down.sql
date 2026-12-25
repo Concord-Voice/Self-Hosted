@@ -40,7 +40,7 @@ BEGIN
 
     IF has_emojis OR has_reactions OR has_dm_reactions THEN
         RAISE EXCEPTION
-            'cannot roll back 000261_create_server_emojis while server_emojis rows or custom/wide reactions remain'
+            'cannot roll back 000262_create_server_emojis while server_emojis rows or custom/wide reactions remain'
             USING ERRCODE = 'restrict_violation';
     END IF;
 END

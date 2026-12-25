@@ -43,7 +43,7 @@ Server emojis are ordered deterministically by `(created_at ASC, id ASC)`. Avail
 
 ---
 
-## 3. Data Model & Migration (`000261_create_server_emojis`)
+## 3. Data Model & Migration (`000262_create_server_emojis`)
 
 - **Dedicated `server_emojis` table** (bypasses `media_files` to eliminate `media_files.uploader_id ON DELETE CASCADE` GDPR account-erasure hazard):
   - `id UUID PRIMARY KEY DEFAULT gen_random_uuid()`
