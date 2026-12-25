@@ -319,6 +319,21 @@ type Handler struct {
 	// telemetry. Wired via SetViolationRecorder (violations.go); nil records
 	// nothing and changes no response.
 	violations entitlements.Recorder
+	// dmNotifier emits fail-closed dm_conversation_updated events after a group
+	// DM icon upload commits. Wired via SetDMConversationNotifier; nil emits
+	// nothing (used by unit tests without a WebSocket hub).
+	dmNotifier DMConversationNotifier
+}
+
+// DMConversationNotifier notifies current DM participants after a committed
+// group DM metadata update (such as icon upload).
+type DMConversationNotifier interface {
+	BroadcastDMConversationUpdated(ctx context.Context, conversationID uuid.UUID, name, iconURL *string)
+}
+
+// SetDMConversationNotifier wires the post-commit group DM update broadcaster.
+func (h *Handler) SetDMConversationNotifier(notifier DMConversationNotifier) {
+	h.dmNotifier = notifier
 }
 
 // SetOpsCounter enables aggregate successful-upload counting.
@@ -1124,7 +1139,7 @@ func (h *Handler) ProxyDMIcon(c *gin.Context) {
 		return
 	}
 
-	image, err := h.loadDMIcon(ctx, viewerID, conversationID)
+	image, err := h.loadDMIcon(ctx, viewerID, conversationID, c.Request.Header.Values("If-None-Match"))
 	if err != nil {
 		switch {
 		case errors.Is(err, errDMIconNotFound):
@@ -1134,6 +1149,14 @@ func (h *Handler) ProxyDMIcon(c *gin.Context) {
 		default:
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalServer})
 		}
+		return
+	}
+	if image.etag != "" {
+		c.Header("ETag", image.etag)
+	}
+	if image.notModified {
+		c.Status(http.StatusNotModified)
+		c.Writer.WriteHeaderNow()
 		return
 	}
 	c.Data(http.StatusOK, image.contentType, image.body)
@@ -1601,7 +1624,8 @@ func (h *Handler) storeDMIcon(c *gin.Context, store ObjectStore, userID, convers
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRecordMediaMetadata})
 		return
 	}
-	if err := updateDMIconURL(h, c, tx, conversationID); err != nil {
+	name, iconURL, err := updateDMIconURL(h, c, tx, conversationID)
+	if err != nil {
 		return
 	}
 	if err := tx.Commit(); err != nil {
@@ -1610,7 +1634,22 @@ func (h *Handler) storeDMIcon(c *gin.Context, store ObjectStore, userID, convers
 		return
 	}
 
+	h.notifyDMConversationUpdated(c.Request.Context(), conversationID, name, iconURL)
+
 	h.respondTier1Upload(c, purposeDMIcon, userID, storageKey, fileID, originalSize, processed)
+}
+
+func (h *Handler) notifyDMConversationUpdated(ctx context.Context, conversationID string, name, iconURL *string) {
+	if h.dmNotifier == nil {
+		return
+	}
+	convUUID, parseErr := uuid.Parse(conversationID)
+	if parseErr != nil {
+		return
+	}
+	broadcastCtx, cancelBroadcast := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancelBroadcast()
+	h.dmNotifier.BroadcastDMConversationUpdated(broadcastCtx, convUUID, name, iconURL)
 }
 
 func (h *Handler) respondTier1Upload(c *gin.Context, purpose, userID, storageKey, fileID string, originalSize int64, processed *ProcessedImage) {
@@ -2224,17 +2263,26 @@ func insertTier1Row(ctx context.Context, q RowQuerier, userID, storageKey, backe
 	return fileID, nil
 }
 
-func updateDMIconURL(h *Handler, c *gin.Context, tx *sql.Tx, conversationID string) error {
+func updateDMIconURL(h *Handler, c *gin.Context, tx *sql.Tx, conversationID string) (*string, *string, error) {
 	proxyURL := fmt.Sprintf("/api/v1/media/dm-icons/%s", conversationID)
-	if _, dbErr := tx.ExecContext(c.Request.Context(),
-		`UPDATE dm_conversations SET icon_url = $1, updated_at = NOW() WHERE id = $2`,
+	var name, iconURL sql.NullString
+	if dbErr := tx.QueryRowContext(c.Request.Context(),
+		`UPDATE dm_conversations SET icon_url = $1, updated_at = NOW() WHERE id = $2 RETURNING name, icon_url`,
 		proxyURL, conversationID,
-	); dbErr != nil {
+	).Scan(&name, &iconURL); dbErr != nil {
 		h.log.Error("Failed to update DM icon URL", "error", dbErr, "conversation_id", conversationID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update group icon"})
-		return dbErr
+		return nil, nil, dbErr
 	}
-	return nil
+	return nullStringPtr(name), nullStringPtr(iconURL), nil
+}
+
+func nullStringPtr(ns sql.NullString) *string {
+	if !ns.Valid {
+		return nil
+	}
+	v := ns.String
+	return &v
 }
 
 // --- Extracted helpers for UploadAttachment ---
@@ -2455,7 +2503,7 @@ func (h *Handler) proxyTier1MediaWithCache(c *gin.Context, key, cachePolicy stri
 	if !ok {
 		return
 	}
-	obj, contentType, err := store.GetObject(c.Request.Context(), key)
+	obj, meta, err := getObjectWithOptionalMeta(c.Request.Context(), store, key)
 	if err != nil {
 		if errors.Is(err, storage.ErrObjectNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": errMsgNotFound})
@@ -2478,7 +2526,16 @@ func (h *Handler) proxyTier1MediaWithCache(c *gin.Context, key, cachePolicy stri
 	} else {
 		c.Header(headerCacheControl, cachePolicy)
 	}
-	c.Header(headerContentType, contentType)
+	etag := opaqueTier1ETag(key, meta.ETag)
+	if etag != "" {
+		c.Header("ETag", etag)
+	}
+	if ifNoneMatchMatches(c.Request.Header.Values("If-None-Match"), etag) {
+		c.Status(http.StatusNotModified)
+		c.Writer.WriteHeaderNow()
+		return
+	}
+	c.Header(headerContentType, meta.ContentType)
 	c.Status(http.StatusOK)
 
 	if _, err := io.Copy(c.Writer, obj); err != nil {

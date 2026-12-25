@@ -255,22 +255,42 @@ func (c *Client) PutObject(ctx context.Context, key string, reader io.Reader, si
 	return nil
 }
 
+// ObjectMeta carries metadata returned alongside an object stream from Stat.
+type ObjectMeta struct {
+	ContentType string
+	ETag        string
+}
+
 // GetObject retrieves an object from the configured bucket.
 // The caller is responsible for closing the returned reader.
 func (c *Client) GetObject(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	obj, meta, err := c.GetObjectWithMeta(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	return obj, meta.ContentType, nil
+}
+
+// GetObjectWithMeta retrieves an object and its metadata from the configured
+// bucket without an extra round trip beyond GetObject's existing Stat call.
+// The caller is responsible for closing the returned reader.
+func (c *Client) GetObjectWithMeta(ctx context.Context, key string) (io.ReadCloser, ObjectMeta, error) {
 	obj, err := c.minio.Client.GetObject(ctx, c.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, "", fmt.Errorf("storage: failed to get object %q: %w", key, mapNotFound(err))
+		return nil, ObjectMeta{}, fmt.Errorf("storage: failed to get object %q: %w", key, mapNotFound(err))
 	}
 
 	// minio-go's GetObject is lazy — a missing object surfaces NoSuchKey at Stat().
 	info, err := obj.Stat()
 	if err != nil {
 		_ = obj.Close()
-		return nil, "", fmt.Errorf("storage: failed to stat object %q: %w", key, mapNotFound(err))
+		return nil, ObjectMeta{}, fmt.Errorf("storage: failed to stat object %q: %w", key, mapNotFound(err))
 	}
 
-	return obj, info.ContentType, nil
+	return obj, ObjectMeta{
+		ContentType: info.ContentType,
+		ETag:        info.ETag,
+	}, nil
 }
 
 // PresignedGetURL generates a time-limited download URL for an object.

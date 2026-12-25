@@ -26,9 +26,11 @@ var (
 type dmIconImage struct {
 	body        []byte
 	contentType string
+	etag        string
+	notModified bool
 }
 
-func (h *Handler) loadDMIcon(ctx context.Context, viewerID, conversationID uuid.UUID) (image dmIconImage, err error) {
+func (h *Handler) loadDMIcon(ctx context.Context, viewerID, conversationID uuid.UUID, ifNoneMatch []string) (image dmIconImage, err error) {
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: false})
 	if err != nil {
 		return dmIconImage{}, h.dmIconReadFailure(ctx, "database", err)
@@ -59,7 +61,7 @@ func (h *Handler) loadDMIcon(ctx context.Context, viewerID, conversationID uuid.
 		return dmIconImage{}, errDMIconStorageUnavailable
 	}
 
-	image, err = h.readDMIconObject(ctx, "dm-icons/"+conversationID.String())
+	image, err = h.readDMIconObject(ctx, "dm-icons/"+conversationID.String(), ifNoneMatch)
 	if err != nil {
 		return dmIconImage{}, err
 	}
@@ -86,8 +88,8 @@ func (h *Handler) finishDMIconRead(ctx context.Context, cleanupErr, err error) e
 	return err
 }
 
-func (h *Handler) readDMIconObject(ctx context.Context, key string) (image dmIconImage, err error) {
-	reader, contentType, getErr := h.store.GetObject(ctx, key)
+func (h *Handler) readDMIconObject(ctx context.Context, key string, ifNoneMatch []string) (image dmIconImage, err error) {
+	reader, meta, getErr := getObjectWithOptionalMeta(ctx, h.store, key)
 	closed := false
 	// A store may supply an opened reader alongside an acquisition error.
 	// Keep ownership until it has been closed, including cancellation paths.
@@ -105,6 +107,12 @@ func (h *Handler) readDMIconObject(ctx context.Context, key string) (image dmIco
 	}
 	if reader == nil {
 		return dmIconImage{}, h.dmIconReadFailure(ctx, "storage", errors.New("DM icon reader unavailable"))
+	}
+
+	etag := opaqueTier1ETag(key, meta.ETag)
+	if etag != "" && ifNoneMatchMatches(ifNoneMatch, etag) {
+		closed = true
+		return h.closeMatchedDMIconReader(ctx, reader, etag)
 	}
 
 	body, readErr := io.ReadAll(io.LimitReader(reader, dmIconMaxBytes+1))
@@ -130,7 +138,23 @@ func (h *Handler) readDMIconObject(ctx context.Context, key string) (image dmIco
 	if len(body) > dmIconMaxBytes {
 		return dmIconImage{}, h.dmIconReadFailure(ctx, "size", errors.New("DM icon exceeds size limit"))
 	}
-	return dmIconImage{body: body, contentType: contentType}, nil
+	if etag == "" {
+		etag = opaqueTier1ETagFromBytes(key, body)
+		if ifNoneMatchMatches(ifNoneMatch, etag) {
+			return dmIconImage{etag: etag, notModified: true}, nil
+		}
+	}
+	return dmIconImage{body: body, contentType: meta.ContentType, etag: etag}, nil
+}
+
+func (h *Handler) closeMatchedDMIconReader(ctx context.Context, reader io.ReadCloser, etag string) (dmIconImage, error) {
+	if closeErr := reader.Close(); closeErr != nil {
+		return dmIconImage{}, h.dmIconReadFailure(ctx, "close", closeErr)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return dmIconImage{}, h.dmIconReadFailure(ctx, "canceled", ctxErr)
+	}
+	return dmIconImage{etag: etag, notModified: true}, nil
 }
 
 func (h *Handler) closeUnfinishedDMIconRead(ctx context.Context, reader io.ReadCloser, closed bool, err error) error {

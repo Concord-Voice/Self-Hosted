@@ -43,6 +43,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Direct messages:** the server reports when a direct message call starts and when it is answered, so an app can show one history line that follows the call. The new `dm_call_event` WebSocket event and the `call_event` field of the voice participants route carry these states. They are not stored, and older apps ignore them. Missed, declined and canceled calls now use the call's own ID as the history row ID, so a repeated end cannot add a second row.
 - **Feedback:** The server can file feedback issues as a GitHub App instead of with a personal access token. Set `FEEDBACK_APP_CLIENT_ID`, `FEEDBACK_APP_INSTALLATION_ID` and `FEEDBACK_APP_PRIVATE_KEY_B64`, and remove `FEEDBACK_PAT`; setting both, only some of the App values, or App values without `FEEDBACK_REPO`, stops startup. The self-host bundle still uses `FEEDBACK_PAT`.
 - **Servers:** Added custom server emojis (PNG, JPEG, WebP, and animated GIF across all tiers, up to 100/250/350/500 on Groundspeed/Mach 1/Mach 2/Mach 3 and uncapped on self-hosted) with downgrade disable-excess enforcement, step-up MFA on emoji mutations, and `custom:<uuid>` message reactions across channels and DMs.
+- **Media:** Added opaque `ETag` and `If-None-Match` (`304 Not Modified`) conditional revalidation on avatars, banners, server icons, server banners, and group DM icons while keeping existing `Cache-Control`, erasure, and membership-check guarantees, and added the fail-closed `dm_conversation_updated` WebSocket event when a group DM's name or icon changes.
 
 ### Changed
 
@@ -76,6 +77,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Security
 
+- **MFA:** Email MFA send claims now store a per-attempt random owner token and release the claim and stored code only when that owner token still matches, so stale failure cleanup cannot delete a newer owner's claim or code.
 - **MFA:** TOTP setup verification now reserves attempt budget before judging a code and keeps the counter at the threshold if a lockout write fails, blocking subsequent valid-code retries for the attempt window; added barrier-controlled concurrency tests for single-use MFA challenge consumption.
 - **Feedback:** When GitHub's answer to a feedback report cannot be parsed, the server's log line no longer includes a GitHub credential that the answer repeats.
 - **Server:** The control plane and the ops agent no longer write the password or token from `NATS_URL` into their logs when they reconnect to NATS. The reconnect line now names only the server's host and port. A default install has no credentials in `NATS_URL` and was not affected. If yours had them, treat earlier control-plane and ops-agent logs as holding them, and rotate the credential.

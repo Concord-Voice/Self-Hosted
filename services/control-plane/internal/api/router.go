@@ -1465,6 +1465,7 @@ func NewRouter(
 	if store != nil {
 		mediaHandler = media.NewHandler(db, store, log, cfg, rbacResolver, entCache, serverEntCache)
 		wireMediaHandler(mediaHandler, redis, mfaHandler, cfg, log, opsCounters, dependencies)
+		mediaHandler.SetDMConversationNotifier(newDMConversationNotifier(hub))
 		mediaHandler.SetViolationRecorder(violationRecorder)
 		serversHandler.SetMediaStore(store)
 	}

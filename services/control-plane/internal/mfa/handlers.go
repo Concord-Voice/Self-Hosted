@@ -2678,6 +2678,21 @@ end
 return n
 `)
 
+// releaseEmailSendScript deletes KEYS[1] (the send claim) and any associated
+// keys (the stored login code) only while KEYS[1] still holds ARGV[1] (this
+// request's owner token). Stale failure cleanup cannot clear a newer owner's
+// claim or code.
+var releaseEmailSendScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+	return 0
+end
+local n = 0
+for i = 1, #KEYS do
+	n = n + redis.call('DEL', KEYS[i])
+end
+return n
+`)
+
 // refuseWrongCode answers a code that did not verify. At the last allowed
 // attempt it arms the lockout first, and a lockout it cannot write fails the
 // request closed. The per-IP failure counter is independent state: a wrong
@@ -3225,14 +3240,33 @@ func (h *Handler) resolveEmailMFATarget(ctx context.Context, c *gin.Context, cla
 	return userEmail, true
 }
 
+// newEmailSendOwnerToken mints a per-attempt CSPRNG owner token for
+// mfa_email_sent:<jti>. Package-level variable so tests can exercise the
+// fail-closed RNG error path.
+var newEmailSendOwnerToken = func() (string, error) {
+	u, err := uuid.NewRandom()
+	if err != nil {
+		return "", err
+	}
+	return u.String(), nil
+}
+
 // sendEmailCodeOnce sends at most one code per challenge and stores it for
-// verification. It claims the challenge's send slot atomically before sending,
-// so an unreadable limit or two concurrent requests cannot send twice, and it
-// gives the slot back when the send or the store fails so the user can ask
-// again. It reports whether it succeeded; on failure it has answered c.
+// verification. It claims the challenge's send slot atomically with a random
+// owner token before sending, so an unreadable limit or two concurrent requests
+// cannot send twice, and it releases the slot (and any stored code) only while
+// that owner token still matches when the send or store fails. It reports
+// whether it succeeded; on failure it has answered c.
 func (h *Handler) sendEmailCodeOnce(ctx context.Context, c *gin.Context, claims *ChallengeClaims, userEmail, code string) bool {
+	ownerToken, err := newEmailSendOwnerToken()
+	if err != nil {
+		h.log.Error("Failed to generate MFA email send owner token", "user_id", claims.UserID, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendCode})
+		return false
+	}
+
 	sentKey := fmt.Sprintf("mfa_email_sent:%s", claims.ID)
-	claimed, err := h.redis.SetNX(ctx, sentKey, "1", emailCodeTTL).Result()
+	claimed, err := h.redis.SetNX(ctx, sentKey, ownerToken, emailCodeTTL).Result()
 	if err != nil {
 		h.log.Error("Failed to claim the MFA email send limit", "user_id", claims.UserID, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendCode})
@@ -3247,7 +3281,7 @@ func (h *Handler) sendEmailCodeOnce(ctx context.Context, c *gin.Context, claims 
 	codeKey := fmt.Sprintf("mfa_email_login:%s", claims.ID)
 	if err := h.redis.Set(ctx, codeKey, code, emailCodeTTL).Err(); err != nil {
 		h.log.Error("Failed to store MFA email code in Redis", "user_id", claims.UserID, "error", err)
-		h.releaseEmailSend(ctx, claims.UserID, sentKey)
+		h.releaseEmailSend(ctx, claims.UserID, ownerToken, sentKey, codeKey)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendCode})
 		return false
 	}
@@ -3259,7 +3293,7 @@ func (h *Handler) sendEmailCodeOnce(ctx context.Context, c *gin.Context, claims 
 	}
 	if err := h.emailSvc.SendVerificationCode(userEmail, code); err != nil {
 		h.log.Error("Failed to send MFA email code", "error", err, "user_id", claims.UserID)
-		h.releaseEmailSend(ctx, claims.UserID, sentKey, codeKey)
+		h.releaseEmailSend(ctx, claims.UserID, ownerToken, sentKey, codeKey)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to send verification email"})
 		return false
 	}
@@ -3267,11 +3301,11 @@ func (h *Handler) sendEmailCodeOnce(ctx context.Context, c *gin.Context, claims 
 }
 
 // releaseEmailSend gives back a challenge's send slot, and discards a code
-// that was never sent, so the user can ask again.
-func (h *Handler) releaseEmailSend(ctx context.Context, userID string, keys ...string) {
+// that was never sent, only while sentKey still belongs to ownerToken.
+func (h *Handler) releaseEmailSend(ctx context.Context, userID, ownerToken, sentKey, codeKey string) {
 	ctx, cancel := cleanupContext(ctx)
 	defer cancel()
-	if err := h.redis.Del(ctx, keys...).Err(); err != nil {
+	if err := releaseEmailSendScript.Run(ctx, h.redis, []string{sentKey, codeKey}, ownerToken).Err(); err != nil {
 		h.log.Error("Failed to release the MFA email send limit", "user_id", userID, "error", err)
 	}
 }

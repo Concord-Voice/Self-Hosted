@@ -1410,8 +1410,9 @@ func (h *Handler) UpdateConversation(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "dm_unavailable"})
 		return
 	}
+	var updatedName, updatedIconURL *string
 	for attempt := 0; attempt < 2; attempt++ {
-		err = h.updateConversationTx(c.Request.Context(), convID, userID, actor, middleware.TokenCredentialEpoch(c), req.Name)
+		updatedName, updatedIconURL, err = h.updateConversationTx(c.Request.Context(), convID, userID, actor, middleware.TokenCredentialEpoch(c), req.Name)
 		if errors.Is(err, dmblock.ErrMembershipChanged) && attempt == 0 {
 			continue
 		}
@@ -1431,16 +1432,40 @@ func (h *Handler) UpdateConversation(c *gin.Context) {
 		return
 	}
 
+	h.broadcastDMConversationUpdated(c.Request.Context(), convID, updatedName, updatedIconURL)
+
 	c.JSON(http.StatusOK, gin.H{"message": "Conversation updated"})
+}
+
+func (h *Handler) broadcastDMConversationUpdated(ctx context.Context, convID string, name, iconURL *string) {
+	if h.hub == nil {
+		return
+	}
+	convUUID, parseErr := uuid.Parse(convID)
+	if parseErr != nil {
+		return
+	}
+	broadcastCtx, cancelBroadcast := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancelBroadcast()
+	if !h.hub.BroadcastToDMParticipantsExceptContext(broadcastCtx, convUUID, nil, websocket.OutgoingMessage{
+		Type: "dm_conversation_updated",
+		Data: map[string]interface{}{
+			"conversation_id": convUUID.String(),
+			"name":            name,
+			"icon_url":        iconURL,
+		},
+	}) {
+		h.log.Warn("Failed to broadcast dm_conversation_updated", "conversation_id", convUUID.String())
+	}
 }
 
 // updateConversationTx repeats the preflight authority check under the
 // topology and credential fence. A caller who was removed or demoted between
 // the preflight and write therefore cannot rename the group.
-func (h *Handler) updateConversationTx(ctx context.Context, convID, userID string, actor uuid.UUID, credentialEpoch string, name *string) error {
+func (h *Handler) updateConversationTx(ctx context.Context, convID, userID string, actor uuid.UUID, credentialEpoch string, name *string) (*string, *string, error) {
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	defer func() {
 		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
@@ -1448,10 +1473,10 @@ func (h *Handler) updateConversationTx(ctx context.Context, convID, userID strin
 		}
 	}()
 	if _, err := dmblock.PrepareConversationTx(ctx, tx, convID, []uuid.UUID{actor}, dmblock.LockShare, dmblock.LockNoKeyUpdate); err != nil {
-		return err
+		return nil, nil, err
 	}
 	if err := credepoch.GuardFamilyTx(ctx, tx, userID, credentialEpoch); err != nil {
-		return err
+		return nil, nil, err
 	}
 	var isGroup bool
 	var role string
@@ -1461,17 +1486,32 @@ func (h *Handler) updateConversationTx(ctx context.Context, convID, userID strin
 		WHERE dc.id = $1 FOR SHARE OF dc, dp
 	`, convID, userID).Scan(&isGroup, &role); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return dmblock.ErrUnavailable
+			return nil, nil, dmblock.ErrUnavailable
 		}
-		return err
+		return nil, nil, err
 	}
 	if !isGroup || role != "admin" {
-		return dmblock.ErrUnavailable
+		return nil, nil, dmblock.ErrUnavailable
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE dm_conversations SET name = $1, updated_at = NOW() WHERE id = $2`, name, convID); err != nil {
-		return err
+	var updatedName, updatedIconURL sql.NullString
+	if err := tx.QueryRowContext(ctx,
+		`UPDATE dm_conversations SET name = $1, updated_at = NOW() WHERE id = $2 RETURNING name, icon_url`,
+		name, convID,
+	).Scan(&updatedName, &updatedIconURL); err != nil {
+		return nil, nil, err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return nullStringPtr(updatedName), nullStringPtr(updatedIconURL), nil
+}
+
+func nullStringPtr(ns sql.NullString) *string {
+	if !ns.Valid {
+		return nil
+	}
+	v := ns.String
+	return &v
 }
 
 // --- Member Management Endpoints ---

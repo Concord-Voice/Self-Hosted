@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -170,6 +171,20 @@ type dmIconProbeStore struct {
 	closeRelease            <-chan struct{}
 	closeErr                error
 	cancelRead, cancelClose context.CancelFunc
+}
+
+func (s *dmIconProbeStore) GetObjectWithMeta(ctx context.Context, key string) (io.ReadCloser, storage.ObjectMeta, error) {
+	r, typ, err := s.GetObject(ctx, key)
+	if err != nil {
+		return nil, storage.ObjectMeta{}, err
+	}
+	s.mockStore.mu.Lock()
+	var etag string
+	if obj, ok := s.objects[key]; ok {
+		etag = obj.etag
+	}
+	s.mockStore.mu.Unlock()
+	return r, storage.ObjectMeta{ContentType: typ, ETag: etag}, nil
 }
 
 func (s *dmIconProbeStore) GetObject(ctx context.Context, key string) (io.ReadCloser, string, error) {
@@ -586,6 +601,14 @@ type dmIconPanicStore struct {
 	value   error
 }
 
+func (s *dmIconPanicStore) GetObjectWithMeta(ctx context.Context, key string) (io.ReadCloser, storage.ObjectMeta, error) {
+	r, typ, err := s.GetObject(ctx, key)
+	if err != nil {
+		return nil, storage.ObjectMeta{}, err
+	}
+	return r, storage.ObjectMeta{ContentType: typ}, nil
+}
+
 func (s *dmIconPanicStore) GetObject(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	s.key = key
 	close(s.started)
@@ -611,7 +634,7 @@ func TestLoadDMIconRollsBackOnStoragePanic(t *testing.T) {
 	defer cancelDelete()
 
 	viewer, conversation := uuid.MustParse(f.member), uuid.MustParse(f.conversation)
-	image, err := f.ts.handler.loadDMIcon(callerCtx, viewer, conversation)
+	image, err := f.ts.handler.loadDMIcon(callerCtx, viewer, conversation, nil)
 	require.NoError(t, err, "seeded member and stored icon must permit a normal loader read")
 	require.Equal(t, f.body, image.body)
 	require.Equal(t, mimeImagePNG, image.contentType)
@@ -659,7 +682,7 @@ func TestLoadDMIconRollsBackOnStoragePanic(t *testing.T) {
 			}{recover(), loadErr}
 			close(getDone)
 		}()
-		_, loadErr = f.ts.handler.loadDMIcon(callerCtx, viewer, conversation)
+		_, loadErr = f.ts.handler.loadDMIcon(callerCtx, viewer, conversation, nil)
 	}()
 	require.True(t, awaitDMIconSignal(callerCtx, t, s.started, "storage acquisition reached after admission"))
 	require.Equal(t, f.key, s.key)
@@ -1024,6 +1047,13 @@ type dmIconAcquisitionErrorStore struct {
 	key      string
 }
 
+func (s *dmIconAcquisitionErrorStore) GetObjectWithMeta(ctx context.Context, key string) (io.ReadCloser, storage.ObjectMeta, error) {
+	// Preserve any non-nil reader returned alongside an acquisition error so
+	// TestProxyDMIconAcquisitionErrorReaderCleanup exercises cleanup semantics.
+	r, typ, err := s.GetObject(ctx, key)
+	return r, storage.ObjectMeta{ContentType: typ}, err
+}
+
 func (s *dmIconAcquisitionErrorStore) GetObject(ctx context.Context, key string) (io.ReadCloser, string, error) {
 	source, contentType, err := s.mockStore.GetObject(ctx, key)
 	if err != nil {
@@ -1204,4 +1234,83 @@ func TestProxyDMIconAcquisitionErrorReaderCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (f dmIconFixture) requestWithIfNoneMatch(identity any, conversation, ifNoneMatch string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/media/dm-icons/"+conversation, nil)
+	if ifNoneMatch != "" {
+		c.Request.Header.Set("If-None-Match", ifNoneMatch)
+	}
+	if identity != nil {
+		c.Set("user_id", identity)
+	}
+	c.Params = gin.Params{{Key: "conversationId", Value: conversation}}
+	f.ts.handler.ProxyDMIcon(c)
+	return w
+}
+
+func TestProxyDMIconETagAnd304(t *testing.T) {
+	f := newDMIconFixture(t)
+	outsider := f.ts.createTestUser(t, "iconoutsideretag")
+	removed := f.ts.createTestUser(t, "iconremovedetag")
+	_, err := f.ts.db.Exec(`INSERT INTO dm_participants (conversation_id,user_id) VALUES ($1,$2)`, f.conversation, removed)
+	require.NoError(t, err)
+	_, err = f.ts.db.Exec(`DELETE FROM dm_participants WHERE conversation_id=$1 AND user_id=$2`, f.conversation, removed)
+	require.NoError(t, err)
+
+	// Member 200 emits opaque quoted ETag and private, no-store.
+	w1 := f.requestWithIfNoneMatch(f.member, f.conversation, "")
+	require.Equal(t, http.StatusOK, w1.Code)
+	assert.Equal(t, "private, no-store", w1.Header().Get("Cache-Control"))
+	etag1 := w1.Header().Get("ETag")
+	require.NotEmpty(t, etag1)
+	assert.True(t, strings.HasPrefix(etag1, `"`))
+	assert.True(t, strings.HasSuffix(etag1, `"`))
+	assert.Equal(t, f.body, w1.Body.Bytes())
+
+	// Strong and weak matching If-None-Match return 304 with empty body and preserved headers.
+	for _, headerVal := range []string{etag1, "W/" + etag1} {
+		w := f.requestWithIfNoneMatch(f.member, f.conversation, headerVal)
+		require.Equal(t, http.StatusNotModified, w.Code)
+		assert.Equal(t, "private, no-store", w.Header().Get("Cache-Control"))
+		assert.Equal(t, etag1, w.Header().Get("ETag"))
+		assert.Empty(t, w.Body.Bytes())
+	}
+
+	// Non-member and removed member sending valid ETag or wildcard still receive byte-identical 404.
+	baseline404 := f.requestWithIfNoneMatch(outsider, f.conversation, "")
+	require.Equal(t, http.StatusNotFound, baseline404.Code)
+	for _, actor := range []string{outsider, removed} {
+		for _, headerVal := range []string{etag1, "*"} {
+			w := f.requestWithIfNoneMatch(actor, f.conversation, headerVal)
+			require.Equal(t, http.StatusNotFound, w.Code)
+			assert.Equal(t, "private, no-store", w.Header().Get("Cache-Control"))
+			assert.Equal(t, baseline404.Body.String(), w.Body.String())
+			assert.Empty(t, w.Header().Get("ETag"))
+		}
+	}
+
+	// Re-uploading new bytes rotates ETag so stale If-None-Match returns 200.
+	newBody := makePNG(t, 48, 48)
+	require.NoError(t, f.ts.store.PutObject(context.Background(), f.key, bytes.NewReader(newBody), int64(len(newBody)), mimeImagePNG))
+	wUpdated := f.requestWithIfNoneMatch(f.member, f.conversation, etag1)
+	require.Equal(t, http.StatusOK, wUpdated.Code)
+	etag2 := wUpdated.Header().Get("ETag")
+	require.NotEmpty(t, etag2)
+	assert.NotEqual(t, etag1, etag2)
+	assert.Equal(t, newBody, wUpdated.Body.Bytes())
+
+	// Store implementing ObjectStore only (no ObjectMetaStore) derives ETag from bytes and returns 304.
+	type basicStore struct{ ObjectStore }
+	f.ts.handler.store = basicStore{f.ts.store}
+	wBasic1 := f.requestWithIfNoneMatch(f.member, f.conversation, "")
+	require.Equal(t, http.StatusOK, wBasic1.Code)
+	basicETag := wBasic1.Header().Get("ETag")
+	require.NotEmpty(t, basicETag)
+	wBasic2 := f.requestWithIfNoneMatch(f.member, f.conversation, basicETag)
+	require.Equal(t, http.StatusNotModified, wBasic2.Code)
+	assert.Equal(t, basicETag, wBasic2.Header().Get("ETag"))
+	assert.Empty(t, wBasic2.Body.Bytes())
 }
