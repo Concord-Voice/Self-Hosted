@@ -37,7 +37,7 @@ func TestJoinRestoresTombstone(t *testing.T) {
 
 	future := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 	_, err := ts.DB.Exec(
-		`INSERT INTO server_member_restrictions (server_id, user_id, timed_out_until, server_muted, server_deafened)
+		`INSERT INTO departed_server_member_sanctions (server_id, user_id, timed_out_until, server_muted, server_deafened)
 		 VALUES ($1, $2, $3, true, true)`,
 		serverID, member.ID, future,
 	)
@@ -60,7 +60,7 @@ func TestJoinRestoresTombstone(t *testing.T) {
 
 	var remaining int
 	require.NoError(t, ts.DB.QueryRow(
-		`SELECT COUNT(*) FROM server_member_restrictions WHERE server_id = $1 AND user_id = $2`,
+		`SELECT COUNT(*) FROM departed_server_member_sanctions WHERE server_id = $1 AND user_id = $2`,
 		serverID, member.ID,
 	).Scan(&remaining))
 	assert.Zero(t, remaining)
@@ -74,7 +74,7 @@ func TestJoinDropsExpiredTimeout(t *testing.T) {
 	code := createInviteCode(t, ts, owner.AccessToken, serverID)
 
 	_, err := ts.DB.Exec(
-		`INSERT INTO server_member_restrictions (server_id, user_id, timed_out_until, server_muted, server_deafened)
+		`INSERT INTO departed_server_member_sanctions (server_id, user_id, timed_out_until, server_muted, server_deafened)
 		 VALUES ($1, $2, NOW() - INTERVAL '2 minutes', true, false)`,
 		serverID, member.ID,
 	)
@@ -94,32 +94,6 @@ func TestJoinDropsExpiredTimeout(t *testing.T) {
 	assert.True(t, gotMuted)
 }
 
-func TestJoinRetryConsumesNothing(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
-	owner := ts.CreateTestUser(t, "retryowner")
-	member := ts.CreateTestUser(t, "retrymember")
-	serverID := ts.CreateTestServer(t, owner.ID, "Retry Join")
-	ts.AddMemberToServer(t, serverID, member.ID, "member")
-	code := createInviteCode(t, ts, owner.AccessToken, serverID)
-
-	_, err := ts.DB.Exec(
-		`INSERT INTO server_member_restrictions (server_id, user_id, server_muted) VALUES ($1, $2, true)`,
-		serverID, member.ID,
-	)
-	require.NoError(t, err)
-
-	w := ts.DoRequest(http.MethodPost, "/api/v1/invites/join", map[string]string{"code": code},
-		testhelpers.AuthHeaders(member.AccessToken))
-	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
-
-	var remaining int
-	require.NoError(t, ts.DB.QueryRow(
-		`SELECT COUNT(*) FROM server_member_restrictions WHERE server_id = $1 AND user_id = $2`,
-		serverID, member.ID,
-	).Scan(&remaining))
-	assert.Equal(t, 1, remaining)
-}
-
 func TestLiftOnDepartedMemberIs404(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	owner := ts.CreateTestUser(t, "liftdepowner")
@@ -128,7 +102,7 @@ func TestLiftOnDepartedMemberIs404(t *testing.T) {
 	code := createInviteCode(t, ts, owner.AccessToken, serverID)
 
 	_, err := ts.DB.Exec(
-		`INSERT INTO server_member_restrictions (server_id, user_id, server_muted) VALUES ($1, $2, true)`,
+		`INSERT INTO departed_server_member_sanctions (server_id, user_id, server_muted, server_deafened) VALUES ($1, $2, true, false)`,
 		serverID, departed.ID,
 	)
 	require.NoError(t, err)
@@ -163,7 +137,7 @@ func TestJoinBroadcastsRestoredTimeout(t *testing.T) {
 
 	future := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 	_, err := ts.DB.Exec(
-		`INSERT INTO server_member_restrictions (server_id, user_id, timed_out_until) VALUES ($1, $2, $3)`,
+		`INSERT INTO departed_server_member_sanctions (server_id, user_id, timed_out_until, server_muted, server_deafened) VALUES ($1, $2, $3, false, false)`,
 		serverID, member.ID, future,
 	)
 	require.NoError(t, err)

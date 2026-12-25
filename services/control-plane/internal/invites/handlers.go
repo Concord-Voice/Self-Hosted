@@ -222,18 +222,11 @@ func checkBanAndMembership(tx txQuerier, serverID, userID string) (int, string, 
 // legitimately retry the join, and without ON CONFLICT that retry would 500 on a
 // duplicate key.
 func addMemberToServer(tx txQuerier, serverID, userID, inviteID string) error {
+	// Migration 000213's BEFORE INSERT trigger restores any retained server mute,
+	// server deafen, or unexpired timeout from departed_server_member_sanctions.
 	_, err := tx.Exec(`
-		WITH restored AS (
-			DELETE FROM server_member_restrictions
-			WHERE server_id = $1 AND user_id = $2
-			  AND NOT EXISTS (SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)
-			RETURNING timed_out_until, server_muted, server_deafened
-		)
-		INSERT INTO server_members (server_id, user_id, role, joined_at, timed_out_until, server_muted, server_deafened)
-		SELECT $1, $2, 'member', NOW(),
-		       (SELECT CASE WHEN timed_out_until > NOW() THEN timed_out_until END FROM restored),
-		       COALESCE((SELECT server_muted FROM restored), false),
-		       COALESCE((SELECT server_deafened FROM restored), false)
+		INSERT INTO server_members (server_id, user_id, role, joined_at)
+		VALUES ($1, $2, 'member', NOW())
 		ON CONFLICT (server_id, user_id) DO NOTHING
 	`, serverID, userID)
 	if err != nil {

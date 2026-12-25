@@ -1273,9 +1273,6 @@ func (h *Handler) execRemovalFenceTx(ctx context.Context, req removalFenceReques
 		}
 
 		queries := []string{
-			// Capture live restrictions before deleting the membership row so
-			// leaving or being kicked never clears a timeout, mute, or deafen.
-			captureRestrictionsQuery,
 			// FIRST audience-destroying write after capture.
 			`DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`,
 			`DELETE FROM channel_read_states WHERE user_id = $2 AND channel_id IN (SELECT id FROM channels WHERE server_id = $1)`,
@@ -2013,9 +2010,6 @@ func (h *Handler) writeBanTx(
 			created_at = NOW()
 	`, req.serverID, req.targetUserID, req.actorID, req.reason); err != nil {
 		return abandon(err, "record server ban")
-	}
-	if _, err := tx.ExecContext(ctx, captureRestrictionsQuery, req.serverID, req.targetUserID); err != nil {
-		return abandon(err, "capture member restrictions")
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, req.serverID, req.targetUserID); err != nil {
 		return abandon(err, "delete server member")
