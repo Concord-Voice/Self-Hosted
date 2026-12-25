@@ -209,6 +209,9 @@ func runControlPlane() (runErr error) {
 	); err != nil {
 		return fmt.Errorf("run migrations: %w", err)
 	}
+	if err := ensureServerIdentity(db, authorityConfig, log.Logger); err != nil {
+		return fmt.Errorf("prepare the server identity: %w", err)
+	}
 	presenceHistoryService := presencehistory.NewService(
 		db,
 		buildActivityHistoryDisclosure(cfg),
@@ -1128,6 +1131,28 @@ func startActivityHistoryWorkers(
 		}(worker)
 	}
 	return group.Wait
+}
+
+// ensureServerIdentity creates the server's credential identity on the first
+// start. Verify mode runs it too: the process serves later, and a repeat
+// changes nothing.
+func ensureServerIdentity(db *sql.DB, authority *authorityclient.Config, log *slog.Logger) error {
+	ctx, cancel := context.WithTimeout(context.Background(), migrationsStatusBudget)
+	defer cancel()
+	realm := ""
+	if authority != nil {
+		realm = authority.RealmID
+	}
+	id, err := database.EnsureServerIdentity(ctx, db, realm)
+	if err != nil {
+		return err
+	}
+	log.Info("server identity ready", "credential_realm", id.CredentialRealm)
+	if realm != "" && !strings.EqualFold(realm, id.CredentialRealm.String()) {
+		log.Warn("the account authority's realm is not the credential realm; this is normal after a second authority setup",
+			"credential_realm", id.CredentialRealm, "authority_realm", realm)
+	}
+	return nil
 }
 
 func closeDatabase(db *sql.DB, log *logger.Logger) {
