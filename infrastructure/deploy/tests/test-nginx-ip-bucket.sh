@@ -30,10 +30,30 @@ for file in "$VHOST" "$BLUEGREEN"; do
   [ "$mapped_line" -lt "$prefix_line" ] || fail "mapped-IPv4 arm must precede the /64 arm in ${file##*/}"
 done
 
-for zone in api auth ws_handshake; do
-  grep -qE "^limit_req_zone \\\$source_addr_bucket zone=${zone}:" "$VHOST" \
-    || fail "request zone ${zone} does not use source bucket"
+# Verify the method-split limit_req keys preserve $source_addr_bucket.
+grep -qF 'map $request_method $api_limit_key {' "$VHOST" || fail 'api_limit_key map missing'
+grep -qF 'map $request_method $preflight_limit_key {' "$VHOST" || fail 'preflight_limit_key map missing'
+# shellcheck disable=SC2016 # literal nginx variable names
+awk '/^map \$request_method \$api_limit_key \{/,/^\}/' "$VHOST" | grep -qF 'OPTIONS "";' \
+  || fail 'api_limit_key does not exclude OPTIONS'
+# shellcheck disable=SC2016 # literal nginx variable names
+awk '/^map \$request_method \$api_limit_key \{/,/^\}/' "$VHOST" | grep -qF 'default $source_addr_bucket;' \
+  || fail 'api_limit_key does not default to source bucket'
+# shellcheck disable=SC2016 # literal nginx variable names
+awk '/^map \$request_method \$preflight_limit_key \{/,/^\}/' "$VHOST" | grep -qF 'OPTIONS $source_addr_bucket;' \
+  || fail 'preflight_limit_key does not map OPTIONS to source bucket'
+# shellcheck disable=SC2016 # literal nginx variable names
+awk '/^map \$request_method \$preflight_limit_key \{/,/^\}/' "$VHOST" | grep -qF 'default "";' \
+  || fail 'preflight_limit_key does not exclude non-OPTIONS'
+
+for zone in api auth; do
+  grep -qE "^limit_req_zone \\\$api_limit_key zone=${zone}:" "$VHOST" \
+    || fail "request zone ${zone} does not use api_limit_key"
 done
+grep -qE "^limit_req_zone \\\$preflight_limit_key zone=api_preflight:" "$VHOST" \
+  || fail 'request zone api_preflight does not use preflight_limit_key'
+grep -qE "^limit_req_zone \\\$source_addr_bucket zone=ws_handshake:" "$VHOST" \
+  || fail 'request zone ws_handshake does not use source bucket'
 for zone in addr turn_addr; do
   grep -qE "^limit_conn_zone \\\$source_addr_bucket zone=${zone}:" "$VHOST" \
     || fail "connection zone ${zone} does not use source bucket"

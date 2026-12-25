@@ -42,14 +42,17 @@ TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/concord-nginx-cors.XXXXXX")"
 NGINX_PID=""
 MOCK_PID=""
 cleanup() {
-  if [[ -n "$NGINX_PID" ]]; then
-    kill "$NGINX_PID" 2>/dev/null || true
-    wait "$NGINX_PID" 2>/dev/null || true
-  fi
-  if [[ -n "$MOCK_PID" ]]; then
-    kill "$MOCK_PID" 2>/dev/null || true
-    wait "$MOCK_PID" 2>/dev/null || true
-  fi
+  for pid in "$NGINX_PID" "$MOCK_PID"; do
+    if [[ -n "$pid" ]]; then
+      kill -TERM "$pid" 2>/dev/null || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -KILL "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
   rm -rf "$TMPDIR_WORK"
 }
 trap cleanup EXIT
@@ -144,7 +147,7 @@ server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
 server.serve_forever()
 PY
 
-python3 "$TMPDIR_WORK/mock_upstream.py" "$CP_PORT" &
+python3 "$TMPDIR_WORK/mock_upstream.py" "$CP_PORT" >/dev/null 2>&1 &
 MOCK_PID=$!
 
 # Render real concordvoice.conf for unprivileged loopback execution.
@@ -163,8 +166,8 @@ text = re.sub(r'listen\s+\[::\]:443\s+ssl\s+http2;', '', text)
 text = text.replace('/etc/letsencrypt/live/concordvoice.chat/fullchain.pem', f'{workdir}/fullchain.pem')
 text = text.replace('/etc/letsencrypt/live/concordvoice.chat/privkey.pem', f'{workdir}/privkey.pem')
 text = text.replace('127.0.0.1:8080', f'127.0.0.1:{cp_p}')
-text = text.replace('127.0.0.1:3000', f'127.0.0.1:{mp_p}')
-text = text.replace('127.0.0.1:3001', f'127.0.0.1:{mp_p}')
+text = text.replace('127.0.0.1:3000', f'127.0.0.1:{cp_p}')
+text = text.replace('127.0.0.1:3001', f'127.0.0.1:{cp_p}')
 text = text.replace('/var/log/nginx/', f'{workdir}/logs/')
 # Simulate concord-ctl.sh managed HSTS injection at the owner marker.
 text = text.replace(
@@ -209,7 +212,7 @@ if ! "$NGINX_BIN" -t -p "$TMPDIR_WORK" -c "$TMPDIR_WORK/nginx.conf" >"$TMPDIR_WO
 fi
 pass "nginx -t passed on concordvoice.conf"
 
-"$NGINX_BIN" -p "$TMPDIR_WORK" -c "$TMPDIR_WORK/nginx.conf" -g "daemon off;" &
+"$NGINX_BIN" -p "$TMPDIR_WORK" -c "$TMPDIR_WORK/nginx.conf" -g "daemon off;" >/dev/null 2>&1 &
 NGINX_PID=$!
 
 # Wait for both ports to accept TCP connections.
@@ -232,6 +235,7 @@ python3 - "$HTTPS_PORT" "$VHOST_SRC" "$TMPDIR_WORK/logs/error.log" <<'PY'
 import concurrent.futures
 import http.client
 import json
+import socket
 import ssl
 import sys
 import time
@@ -260,8 +264,16 @@ DISALLOWED_ORIGINS = [
     None,
 ]
 
+class SNIHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, port, sni_host, context, timeout=5):
+        super().__init__("127.0.0.1", port, context=context, timeout=timeout)
+        self._sni_host = sni_host
+    def connect(self):
+        sock = socket.create_connection(("127.0.0.1", self.port), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
+
 def req(method, path, host="api.concordvoice.chat", origin="https://spa.concordvoice.chat"):
-    conn = http.client.HTTPSConnection("127.0.0.1", https_port, context=ctx, timeout=5)
+    conn = SNIHTTPSConnection(https_port, host, context=ctx, timeout=5)
     headers = {"Host": host}
     if origin is not None:
         headers["Origin"] = origin
@@ -348,7 +360,7 @@ check(st == 200, f"Case 3: immediate GET after 60 OPTIONS is 200 (got {st})")
 
 # Case 4 & 5: Excess GET -> 429 across all allowed and disallowed origins
 time.sleep(1.2)
-get_results = burst("GET", "/api/v1/ping", 75, workers=20)
+get_results = burst("GET", "/api/v1/ping", 75, workers=16)
 throttled = [r for r in get_results if r[0] == 429]
 check(len(throttled) > 0, f"Case 4: burst of 75 GETs produced 429s (count={len(throttled)})")
 check(all(r[0] in (200, 429) for r in get_results), f"Case 4: no 503s in GET burst (statuses={set(r[0] for r in get_results)})")
@@ -376,7 +388,7 @@ for orig in DISALLOWED_ORIGINS:
 
 # Case 6: Excess OPTIONS (>120 burst) is bounded and returns 429
 time.sleep(2.2)
-opt_flood = burst("OPTIONS", "/api/v1/ping", 160, origin="https://spa.concordvoice.chat", workers=24)
+opt_flood = burst("OPTIONS", "/api/v1/ping", 160, origin="https://spa.concordvoice.chat", workers=16)
 opt_429 = [r for r in opt_flood if r[0] == 429]
 check(len(opt_429) > 0, f"Case 6: OPTIONS flood >120 produced 429s (count={len(opt_429)})")
 if opt_429:
@@ -400,7 +412,7 @@ if auth_429:
 
 # Case 8: Media vhost /socket.io/ 429 + CORS + HSTS + XCTO
 time.sleep(2.0)
-media_res = burst("GET", "/socket.io/", 75, host="media.concordvoice.chat", origin="https://spa.concordvoice.chat", workers=20)
+media_res = burst("GET", "/socket.io/", 75, host="media.concordvoice.chat", origin="https://spa.concordvoice.chat", workers=16)
 media_429 = [r for r in media_res if r[0] == 429]
 check(len(media_429) > 0, f"Case 8: media /socket.io/ burst triggered 429 (count={len(media_429)})")
 if media_429:
