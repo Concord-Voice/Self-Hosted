@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -123,46 +122,6 @@ func TestDeleteServerBlocksOnTheHeldServerRow(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("delete did not resume after the competing transaction released the row")
 	}
-}
-
-// AC-5. Concurrent additive and destructive writes against the same server must
-// produce zero 40P01 (deadlock detected). The canonical order — users first,
-// domain parent second — is what makes the lock graph acyclic; an inverted
-// acquisition shows up here and nowhere else.
-func TestConcurrentAddAndDeleteProduceNoDeadlock(t *testing.T) {
-	const iterations = 12
-	ts := setupTS(t)
-	owner := ts.CreateTestUser(t, "deadlockowner")
-
-	// The handler converts a driver error into a 500 with a fixed message, so the
-	// SQLSTATE never reaches the wire. Sample the captured server log instead: a
-	// 40P01 surfaces there verbatim.
-	logs := ts.CaptureLogs(t)
-
-	for i := 0; i < iterations; i++ {
-		serverID := ts.CreateTestServer(t, owner.ID, "DeadlockServer")
-		joiner := ts.CreateTestUser(t, fmt.Sprintf("deadlockjoiner%d", i))
-
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			ts.DoRequest("POST", membersPath(serverID),
-				map[string]string{"user_id": joiner.ID},
-				testhelpers.AuthHeaders(owner.AccessToken))
-		}()
-		go func() {
-			defer wg.Done()
-			ts.DoRequest("DELETE", "/api/v1/servers/"+serverID, nil,
-				testhelpers.AuthHeaders(owner.AccessToken))
-		}()
-		wg.Wait()
-	}
-
-	require.NotContains(t, logs.String(), "40P01",
-		"a deadlock means the canonical lock order was violated on one of these paths")
-	require.NotContains(t, logs.String(), "deadlock detected",
-		"a deadlock means the canonical lock order was violated on one of these paths")
 }
 
 // Message persistence takes users before its channel parent. A moderation

@@ -1113,15 +1113,12 @@ func (h *Handler) GetInviteInfo(c *gin.Context) {
 		return
 	}
 
-	var serverTag *models.ServerTag
-	if info.valid {
-		serverTag = servertag.FilterForDisplay(c.Request.Context(), h.serverTiers, servertag.RawTag{
-			ServerID: info.serverID,
-			Text:     info.tagText,
-			Icon:     info.tagIcon,
-			Color:    info.tagColor,
-		})
-	}
+	serverTag := servertag.FilterForDisplay(c.Request.Context(), h.serverTiers, servertag.RawTag{
+		ServerID: info.serverID,
+		Text:     info.tagText,
+		Icon:     info.tagIcon,
+		Color:    info.tagColor,
+	})
 
 	body := gin.H{
 		"server_id":     info.serverID,

@@ -56,8 +56,10 @@ func newMidGrantFixture(t *testing.T) midGrantFixture {
 	require.NoError(t, err)
 
 	var effects atomic.Int32
+	h := newCommitFailureVoiceEffectHandler(t, db, redisClient, &effects)
+	h.audit = rbac.NewAuditWriter(db, logger.New("test"))
 	return midGrantFixture{
-		h: newCommitFailureVoiceEffectHandler(t, db, redisClient, &effects), db: db,
+		h: h, db: db,
 		serverID: serverID, from: fromChannelID, to: toChannelID, moverID: moverID, targetID: targetID,
 		moverRoleID: moverRoleID,
 	}

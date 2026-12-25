@@ -593,10 +593,10 @@ func (h *Handler) HasAuditWriter() bool {
 
 // HandlerDeps groups the dependencies required to construct a Handler.
 //
-// Audit may be nil. Lightweight test constructions leave it nil, and the move
-// and any-rank audit entries are then skipped. Production wiring passes the
-// shared rbac.AuditWriter, so hierarchy-crossing moves (#487 §6.1) and actions
-// that needed an any-rank bit (voice any-rank D-P21) are recorded. EntCache is the shared
+// Production wiring passes the shared rbac.AuditWriter (enforced at startup by
+// requireAuditWriterWired in internal/api/router.go). Persistent server
+// mute/deafen and audited voice moves write audit rows atomically via LogTx
+// and fail closed when Audit is nil. EntCache is the shared
 // entitlement-tier cache (#1296) used to resolve the joining user's media
 // entitlements (#1300); production wiring passes the same instance the auth
 // handler receives.
@@ -2585,6 +2585,7 @@ func (h *Handler) ServerMove(c *gin.Context) {
 			fromChannelID: decision.fromChannelID, toChannelID: req.TargetChannelID,
 			crossed: decision.crossed, temporaryGrant: false, anyRankUsed: decision.anyRankUsed,
 		}); err != nil {
+			h.log.Error("move: fallback audit failed", "error", err, "server_id", sanitizeLogValue(serverID), "target_id", sanitizeLogValue(targetID))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMovePrep})
 			return
 		}

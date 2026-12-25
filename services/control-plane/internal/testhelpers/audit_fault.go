@@ -13,11 +13,12 @@ import (
 // dropped in t.Cleanup.
 func FailAuditInserts(t *testing.T, db *sql.DB, action string) {
 	t.Helper()
-	// Unique trigger/function names avoid collisions if a test installs faults
-	// for multiple actions on the same database connection.
+	// Fixed trigger/function names replace any previous fault installed by this
+	// helper on the same database connection.
 	const fnName = "concord_test_fail_audit_insert"
 	const trgName = "concord_test_fail_audit_insert_trg"
 
+	// #nosec G201 -- test-only helper; fnName is a constant and action is SQL-escaped.
 	stmtFn := fmt.Sprintf(`
 		CREATE OR REPLACE FUNCTION %s() RETURNS TRIGGER AS $$
 		BEGIN

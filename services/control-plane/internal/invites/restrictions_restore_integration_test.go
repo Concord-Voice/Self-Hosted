@@ -148,7 +148,7 @@ func TestJoinBroadcastsRestoredTimeout(t *testing.T) {
 	headers.Set("Authorization", "Bearer "+owner.AccessToken)
 	conn, _, dialErr := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(wsServer.URL, "http")+"/api/v1/ws", headers)
 	require.NoError(t, dialErr)
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
 	require.NoError(t, conn.WriteJSON(map[string]any{
 		"type": "subscribe_server",
