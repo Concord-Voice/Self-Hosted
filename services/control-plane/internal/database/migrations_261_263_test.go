@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMigrations259To261Schema(t *testing.T) {
+func TestMigrations261To263Schema(t *testing.T) {
 	db, cleanup := testdb.SetupTestDB(t)
 	defer cleanup()
 
