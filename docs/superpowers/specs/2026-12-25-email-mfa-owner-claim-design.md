@@ -9,7 +9,7 @@
 
 `sendEmailCodeOnce` already claims `mfa_email_sent:<jti>` via `SetNX` before storing `mfa_email_login:<jti>` and calling `emailSvc.SendVerificationCode`. However:
 - `mfa_email_sent:<jti>` stores a constant `"1"`.
-- `releaseEmailSend` issues an unconditional `DEL` on `mfa_email_sent:<jti>` and `mfa_email_login:<jti>`.
+- `releaseEmailSend` issues an unconditional `DEL` on `mfa_email_sent:<jti>` (and `mfa_email_login:<jti>` on delivery failure).
 
 If an earlier owner's failure cleanup runs after its claim expired or was replaced by a newer owner, unconditional `DEL` can remove the newer owner's send claim **and** live login code.
 
@@ -17,7 +17,7 @@ If an earlier owner's failure cleanup runs after its claim expired or was replac
 
 ## Design Decisions
 
-1. **Per-attempt CSPRNG owner token:** Generate `ownerUUID, err := uuid.NewRandom()` at the top of `sendEmailCodeOnce` (failing closed with `500 errMsgFailedSendCode` on RNG error) and claim `mfa_email_sent:<jti>` via `SetNX(ctx, sentKey, ownerUUID.String(), emailCodeTTL)`.
+1. **Per-attempt CSPRNG owner token:** Generate `ownerToken, err := newEmailSendOwnerToken()` (a package-level test seam wrapping `uuid.NewRandom()`) at the top of `sendEmailCodeOnce` (failing closed with `500 errMsgFailedSendCode` on RNG error) and claim `mfa_email_sent:<jti>` via `SetNX(ctx, sentKey, ownerToken, emailCodeTTL)`.
 2. **Atomic ownership-safe rollback (`releaseEmailSendScript`):**
    - `KEYS[1]` is `mfa_email_sent:<jti>`, `KEYS[2]` is `mfa_email_login:<jti>`, `ARGV[1]` is `ownerToken`.
    - The script checks `redis.call('GET', KEYS[1]) == ARGV[1]` before deleting all `KEYS` in one atomic Lua execution.
