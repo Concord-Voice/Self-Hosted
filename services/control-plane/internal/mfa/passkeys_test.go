@@ -32,6 +32,113 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPasskeyAdditionalErrorPathsAndHelpers(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, cleanup := dbtest.SetupTestDB(t)
+	defer cleanup()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer func() { _ = rdb.Close() }()
+
+	wa, err := NewWebAuthnService("localhost", "ConcordVoice", []string{"http://localhost:3000"})
+	require.NoError(t, err)
+
+	h := &Handler{
+		db:        db,
+		redis:     rdb,
+		log:       logger.New("error"),
+		webauthn:  wa,
+		jwtSecret: testPasskeyJWTSecret,
+	}
+
+	// VerifyPasskeyLoginToken edge cases: nil redis, missing jti, expired, stopped redis.
+	hNilRedis := &Handler{log: logger.New("error"), jwtSecret: testPasskeyJWTSecret}
+	assert.Error(t, hNilRedis.VerifyPasskeyLoginToken(context.Background(), "tok", "u", "e"))
+
+	noJtiTok, signErr := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"user_id": "u1", "purpose": passkeyTokenPurpose, "cred_epoch": "e1", "exp": time.Now().Add(time.Minute).Unix(),
+	}).SignedString([]byte(testPasskeyJWTSecret))
+	require.NoError(t, signErr)
+	assert.Error(t, h.VerifyPasskeyLoginToken(context.Background(), noJtiTok, "u1", "e1"))
+
+	expiredTok, signErr := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"jti": uuid.NewString(), "user_id": "u1", "purpose": passkeyTokenPurpose, "cred_epoch": "e1", "exp": time.Now().Add(-time.Minute).Unix(),
+	}).SignedString([]byte(testPasskeyJWTSecret))
+	require.NoError(t, signErr)
+	assert.Error(t, h.VerifyPasskeyLoginToken(context.Background(), expiredTok, "u1", "e1"))
+
+	// checkPasskeyLiveUV across non-passkey, passkey+UV, passkey-no-UV, and missing row.
+	userID := dbtest.CreateUser(t, db)
+	credPK := []byte("pk-uv-" + uuid.NewString()[:6])
+	credSK := []byte("sk-uv-" + uuid.NewString()[:6])
+	_, err = db.Exec(`INSERT INTO user_mfa_webauthn (user_id, credential_id, public_key, is_passkey) VALUES ($1, $2, $3, TRUE)`, userID, credPK, []byte("pub1"))
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO user_mfa_webauthn (user_id, credential_id, public_key, is_passkey) VALUES ($1, $2, $3, FALSE)`, userID, credSK, []byte("pub2"))
+	require.NoError(t, err)
+
+	parsedUV := &protocol.ParsedCredentialAssertionData{}
+	parsedUV.Response.AuthenticatorData.Flags = protocol.FlagUserPresent | protocol.FlagUserVerified
+	parsedNoUV := &protocol.ParsedCredentialAssertionData{}
+	parsedNoUV.Response.AuthenticatorData.Flags = protocol.FlagUserPresent
+
+	assert.True(t, h.checkPasskeyLiveUV(context.Background(), userID.String(), credPK, parsedUV))
+	assert.False(t, h.checkPasskeyLiveUV(context.Background(), userID.String(), credPK, parsedNoUV))
+	assert.True(t, h.checkPasskeyLiveUV(context.Background(), userID.String(), credSK, parsedNoUV))
+	assert.False(t, h.checkPasskeyLiveUV(context.Background(), userID.String(), []byte("missing"), parsedUV))
+
+	// buildPasskeyDiscoverableHandler: non-UUID userHandle and unknown rawID.
+	var resolved passkeyResolvedUser
+	disc := h.buildPasskeyDiscoverableHandler(context.Background(), &resolved)
+	_, err = disc([]byte("raw"), []byte("not-a-uuid"))
+	assert.Error(t, err)
+	_, err = disc([]byte("unknown-cred"), []byte(userID.String()))
+	assert.Error(t, err)
+
+	// loadPasskeyLoginSession: invalid JSON stored in Redis -> 500.
+	cidBadJSON := uuid.NewString()
+	require.NoError(t, rdb.Set(context.Background(), fmt.Sprintf(redisKeyPasskeyLoginSession, cidBadJSON), "{not-json", time.Minute).Err())
+	r := gin.New()
+	r.POST("/begin", h.PasskeyLoginBegin)
+	r.POST("/finish", h.PasskeyLoginFinish)
+	wBadSess := httptest.NewRecorder()
+	r.ServeHTTP(wBadSess, httptest.NewRequest(http.MethodPost, "/finish", strings.NewReader(`{"challenge_id":"`+cidBadJSON+`","credential":{}}`)))
+	assert.Equal(t, http.StatusInternalServerError, wBadSess.Code)
+
+	// emailSmsDisableRedisKeys helper.
+	assert.Len(t, emailSmsDisableRedisKeys("u1", ""), 4)
+	assert.Len(t, emailSmsDisableRedisKeys("u1", "email"), 2)
+
+	// clearEmailMFAFlagTx with method="sms" skips DB write.
+	tx, err := db.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	assert.NoError(t, h.clearEmailMFAFlagTx(context.Background(), tx, userID.String(), "sms"))
+	_ = tx.Rollback()
+
+	// Stopped miniredis: PasskeyLoginBegin -> 503, PasskeyLoginFinish -> 503, VerifyPasskeyLoginToken -> error.
+	mr.Close()
+	wBeg := httptest.NewRecorder()
+	r.ServeHTTP(wBeg, httptest.NewRequest(http.MethodPost, "/begin", nil))
+	assert.Equal(t, http.StatusServiceUnavailable, wBeg.Code)
+
+	wFin := httptest.NewRecorder()
+	r.ServeHTTP(wFin, httptest.NewRequest(http.MethodPost, "/finish", strings.NewReader(`{"challenge_id":"`+uuid.NewString()+`","credential":{}}`)))
+	assert.Equal(t, http.StatusServiceUnavailable, wFin.Code)
+
+	validTok, signErr := h.mintPasskeyLoginToken("u1", "e1")
+	require.NoError(t, signErr)
+	assert.Error(t, h.VerifyPasskeyLoginToken(context.Background(), validTok, "u1", "e1"))
+
+	// Closed DB: completePasskeyAssertion -> 500.
+	require.NoError(t, db.Close())
+	wClosed := httptest.NewRecorder()
+	cClosed, _ := gin.CreateTestContext(wClosed)
+	h.completePasskeyAssertion(context.Background(), cClosed, &passkeyResolvedUser{
+		userID:  userID.String(),
+		webUser: &WebAuthnUser{ID: []byte(userID.String())},
+	}, &webauthn.Credential{ID: credPK}, parsedUV)
+	assert.Equal(t, http.StatusInternalServerError, wClosed.Code)
+}
+
 const testPasskeyJWTSecret = "test-passkey-jwt-secret-at-least-32-bytes" // #nosec G101 -- test fixture
 
 func TestPasskeyLoginTokenSingleUseAndBinding(t *testing.T) {
