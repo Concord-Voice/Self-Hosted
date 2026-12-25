@@ -45,6 +45,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 ### Changed
 
 - **DMs:** A group DM can now hold up to 25 people, the creator included. Before, the limit was 10. An app needs a version that knows the new limit to offer more than 10. API: `GET /api/v1/server/capabilities` now reports `features.maxGroupDMMembers`. `GET /api/v1/users/{id}/public-key` and `GET /api/v1/users/{id}/mutual-servers` now allow 75 requests a minute instead of 30, because an app reads them once per person in a group. A DM's key can now be rotated 25 times in 24 hours instead of 10, because each person who is added needs a new key. One DM key upload now takes up to 25 wrapped keys instead of 10. A person listed twice when a group DM is created now counts once; before, the request failed ([#118](https://github.com/Concord-Voice/Self-Hosted/issues/118)).
+- **Phone verification:** All addresses in one IPv6 /64 network now share one limit for sending and checking codes.
 - **Feedback:** The hosted service now deletes a bug report's screenshot 180 days after upload, including screenshots it already holds. The image in the report then stops loading. Self-hosted servers keep theirs.
 - **Recovery:** Setting up a new Recovery Circle, or changing a saved one, is now paused, as Recovery Circle recovery already was. A saved one is kept and still shown, and the API can still delete it. API: `PUT /api/v1/mfa/recovery-circle` answers `503` `recovery_circle_paused` and stores nothing.
 - **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
@@ -55,6 +56,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
+- **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
 - **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.
 - **Storage:** The hosted service's disk space check for files written to MinIO can now read MinIO's own volume instead of the main disk (`STORAGE_DISK_PATH`).
 - **Encryption:** A pending key request in a group DM is now deleted when its requester leaves or is removed, and the pending list no longer offers a request from someone who is not in the DM.

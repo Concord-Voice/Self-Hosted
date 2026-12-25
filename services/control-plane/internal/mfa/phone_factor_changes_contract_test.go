@@ -9,10 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/alicebob/miniredis/v2"
+	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -76,6 +78,31 @@ func TestPhoneFactorChangesContractOperationErrorsKeepPublicClassification(t *te
 			assert.Contains(t, w.Body.String(), tc.body)
 			assert.Equal(t, tc.wait, w.Header().Get("Retry-After"))
 		})
+	}
+}
+
+func TestPhoneErrorWritersReportProviderRefusals(t *testing.T) {
+	h := &Handler{log: logger.New("test")}
+	for name, write := range map[string]func(*gin.Context, error){
+		"settings":  func(c *gin.Context, err error) { h.writePhoneOperationError(c, err) },
+		"challenge": h.writePhoneChallengeStartError,
+	} {
+		for _, tc := range []struct {
+			reason phoneverify.Reason
+			status int
+			wait   string
+		}{
+			{phoneverify.ReasonOptedOut, http.StatusUnprocessableEntity, ""},
+			{phoneverify.ReasonRateLimited, http.StatusTooManyRequests, "30"},
+		} {
+			t.Run(name+" "+string(tc.reason), func(t *testing.T) {
+				c, w := iuGinContext(http.MethodPost, "/mfa/phone", "", "user", "")
+				write(c, &phoneverify.Rejection{Reason: tc.reason, Code: 1})
+				assert.Equal(t, tc.status, w.Code)
+				assert.JSONEq(t, `{"error":"The verification code could not be sent","code":"`+string(tc.reason)+`"}`, w.Body.String())
+				assert.Equal(t, tc.wait, w.Header().Get("Retry-After"))
+			})
+		}
 	}
 }
 
