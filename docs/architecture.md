@@ -74,6 +74,8 @@ An authenticated owner can enroll optional phone MFA only after recording consen
 
 The control plane checks permissions again for the requested server, channel or conversation. A valid connection alone grants no channel access. [Authentication implementation](../services/control-plane/internal/auth) · [WebSocket hub](../services/control-plane/internal/websocket) · [Role and permission checks](../services/control-plane/internal/rbac)
 
+Pre-auth rate limits, authentication-failure bans, admin lockouts, nginx limit zones and media-plane handshake counters key callers by IPv4 `/32` (unmapping IPv4-mapped IPv6 addresses), IPv6 `/64`, or a shared `unattributed` fallback for missing or malformed addresses. When Redis is unavailable or exceeds the two-second backend timeout, authentication and admin gates fail closed without reaching the handler: `AuthBanCheck` and `RecordAuthFailure` return HTTP `503` with a jittered `2–4`-second `Retry-After` header; `RateLimitByIPFailClosed` (used on `/api/v1/auth/*`, `/admin/api/v1/auth/*`, and `/admin/api/v1/enroll/*`) returns HTTP `503` with `Retry-After: 1`; gated `/admin/api/v1/*` limiters (`/credentials/*`, `/signin-notice/ack`, `/server/*`) and admin lockout checks return HTTP `500` without `Retry-After`; general non-authentication routes remain availability-first.
+
 ## Database schema
 
 The diagram shows the records on a channel message's path. The application uses separate tables for direct messages and their conversation members. Each wrapped channel key belongs to one recipient and one key version.
