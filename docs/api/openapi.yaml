@@ -11782,6 +11782,8 @@ paths:
         It is plaintext. The returned unguessable media path (`/api/v1/media/feedback-screenshots/<uuid>`)
         is public immediately after upload, including before issue submission. Anyone with that media URL can
         fetch the image; the client passes it to POST /feedback as attachments[].url for public issue embeds.
+        On SaaS, the feedback repository then keeps its own copy, which is public and permanent
+        and outlives the account.
 
         On SaaS, uploads are refused before staging the image (HTTP 507) when the
         disk that holds PostgreSQL is 90% full or more. Before it offloads to the

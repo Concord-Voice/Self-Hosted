@@ -20,8 +20,14 @@ func TestNewScreenshotWorkerExpiresOnlyOnTheHostedService(t *testing.T) {
 	require.NotNil(t, hosted.Copied)
 	require.Equal(t, feedbackscreenshots.HostedRetention, hosted.Retention)
 	require.Equal(t, storePath, reflect.ValueOf(watermark).Elem().FieldByName("storePath").String())
+	require.False(t, reflect.ValueOf(watermark).Elem().FieldByName("selfHosted").Bool(), "the hosted service refuses writes on a full disk")
 
-	selfHosted, _ := newScreenshotWorker(nil, &config.Config{InstanceType: "self-hosted"}, logger.New("test"))
+	withoutRepository, _ := newScreenshotWorker(nil, &config.Config{InstanceType: "saas"}, logger.New("test"))
+	require.Equal(t, feedbackscreenshots.HostedRetention, withoutRepository.Retention)
+	require.Nil(t, withoutRepository.Copied)
+
+	selfHosted, watermark := newScreenshotWorker(nil, &config.Config{InstanceType: "self-hosted"}, logger.New("test"))
 	require.Zero(t, selfHosted.Retention)
 	require.Nil(t, selfHosted.Copied)
+	require.True(t, reflect.ValueOf(watermark).Elem().FieldByName("selfHosted").Bool())
 }

@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,19 +43,21 @@ func repositoryCopies(host, repo string) CopyChecker {
 	}
 }
 
-func headCopy(ctx context.Context, client *http.Client, url string) (found bool, retErr error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
+func headCopy(ctx context.Context, client *http.Client, address string) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, address, nil)
 	if err != nil {
 		return false, fmt.Errorf("build screenshot copy check: %w", err)
 	}
 	resp, err := client.Do(req) // #nosec G704 -- the host is a constant, the repository is operator configuration and the name is a parsed UUID.
 	if err != nil {
+		// The address holds the UUID that opens the original, so it stays out of the log.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		return false, fmt.Errorf("check screenshot copy: %w", err)
 	}
-	defer func() {
-		_, drainErr := io.Copy(io.Discard, resp.Body)
-		retErr = errors.Join(retErr, drainErr, resp.Body.Close())
-	}()
+	defer func() { _ = resp.Body.Close() }()
 	switch resp.StatusCode {
 	case http.StatusOK:
 		return true, nil

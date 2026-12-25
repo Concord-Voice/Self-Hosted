@@ -44,5 +44,6 @@ func TestRepositoryCopies(t *testing.T) {
 	server.Close()
 	_, err := copied(context.Background(), missing)
 	require.Error(t, err)
+	require.NotContains(t, err.Error(), missing.String(), "the UUID opens the original")
 	require.NotNil(t, RepositoryCopies("example/feedback"))
 }

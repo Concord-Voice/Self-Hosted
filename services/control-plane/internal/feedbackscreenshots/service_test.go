@@ -430,7 +430,7 @@ func TestSweepPurgesSubmittedScreenshotsPastRetention(t *testing.T) {
 	db, userID := setup(t)
 	svc := New(db)
 	ctx := context.Background()
-	submit := func(ledgerDays, mediaDays int) string {
+	submitStaged := func(ledgerDays, mediaDays int) string {
 		id := uuid.NewString()
 		stageForTest(t, svc, userID, id, []byte("submitted"))
 		paths := []string{publicPathForTest(id)}
@@ -441,20 +441,31 @@ func TestSweepPurgesSubmittedScreenshotsPastRetention(t *testing.T) {
 		require.NoError(t, err)
 		return id
 	}
+	submit := func(ledgerDays, mediaDays int) string {
+		id := submitStaged(ledgerDays, mediaDays)
+		markOffloadedForTest(t, db, id)
+		return id
+	}
 	recent := submit(2, 2)
 	expired := submit(4, 4)
-	backfilled := submit(1, 4) // Migration 000177 stamped the migration time.
-	offloaded := submit(4, 4)
+	backfilled := submit(1, 4)   // Migration 000177 stamped the migration time.
+	staged := submitStaged(4, 4) // Offload must move its bytes first.
 	uncopied := submit(179, 179)
 	uncopiedTooLong := submit(181, 181)
-	_, err := db.Exec(`UPDATE feedback_screenshot_uploads SET staged_data=NULL,content_type=NULL,put_completed=TRUE WHERE object_key=$1`, offloaded)
-	require.NoError(t, err)
+	uncopiedBackfilled := submit(1, 181)
+	stagedTooLong := submitStaged(181, 181)
 
 	count, err := svc.Sweep(ctx)
 	require.NoError(t, err)
 	require.Zero(t, count, "without a retention, submitted screenshots stay")
 
 	svc.Retention = HostedRetention
+	count, err = svc.Sweep(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 3, count, "without a checker, nothing counts as copied")
+	_, err = db.Exec(`UPDATE feedback_screenshot_uploads SET retry_at=NULL`)
+	require.NoError(t, err)
+
 	var checked []string
 	svc.Copied = func(_ context.Context, id uuid.UUID) (bool, error) {
 		checked = append(checked, id.String())
@@ -462,10 +473,10 @@ func TestSweepPurgesSubmittedScreenshotsPastRetention(t *testing.T) {
 	}
 	count, err = svc.Sweep(ctx)
 	require.NoError(t, err)
-	require.Equal(t, 4, count)
-	require.ElementsMatch(t, []string{expired, backfilled, offloaded, uncopied}, checked)
+	require.Equal(t, 2, count)
+	require.ElementsMatch(t, []string{expired, backfilled, uncopied}, checked)
 
-	for _, id := range []string{expired, backfilled, offloaded, uncopiedTooLong} {
+	for _, id := range []string{expired, backfilled, uncopiedTooLong, uncopiedBackfilled, stagedTooLong} {
 		_, _, _, allowed, readErr := svc.Read(ctx, storageKeyForTest(id))
 		require.NoError(t, readErr)
 		require.False(t, allowed)
@@ -473,11 +484,33 @@ func TestSweepPurgesSubmittedScreenshotsPastRetention(t *testing.T) {
 		require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM media_files WHERE storage_key=$1`, storageKeyForTest(id)).Scan(&metadata))
 		require.Zero(t, metadata, "the orphan reaper deletes only objects without metadata")
 	}
-	for _, id := range []string{recent, uncopied} {
+	for _, id := range []string{recent, uncopied, staged} {
 		_, _, _, allowed, readErr := svc.Read(ctx, storageKeyForTest(id))
 		require.NoError(t, readErr)
 		require.True(t, allowed)
 	}
+}
+
+func markOffloadedForTest(t *testing.T, db *sql.DB, id string) {
+	t.Helper()
+	_, err := db.Exec(`UPDATE feedback_screenshot_uploads SET staged_data=NULL,content_type=NULL,put_completed=TRUE WHERE object_key=$1`, id)
+	require.NoError(t, err)
+}
+
+func TestPassOffloadsAnUncopiedScreenshotPastRetention(t *testing.T) {
+	db, userID := setup(t)
+	svc := New(db)
+	svc.Retention = HostedRetention
+	svc.Copied = func(context.Context, uuid.UUID) (bool, error) { return false, nil }
+	id := uuid.NewString()
+	stageForTest(t, svc, userID, id, []byte("report without a known outcome"))
+	pinForTest(t, svc, userID, []string{publicPathForTest(id)})
+	_, err := db.Exec(`UPDATE feedback_screenshot_uploads
+		SET created_at=NOW()-INTERVAL '73 hours',retained_at=NOW()-INTERVAL '1 hour' WHERE object_key=$1`, id)
+	require.NoError(t, err)
+	putter := &fakePutter{}
+	svc.runPass(context.Background(), resolveFakePutter(putter), &allowChecker{}, nil)
+	require.Equal(t, []string{storageKeyForTest(id)}, putter.keys, "copy checks must not hold the offload lease")
 }
 
 func TestSweepKeepsScreenshotsWhenTheCopyCheckFails(t *testing.T) {
@@ -495,6 +528,7 @@ func TestSweepKeepsScreenshotsWhenTheCopyCheckFails(t *testing.T) {
 		require.NoError(t, svc.ConfirmPublished(ctx, pinForTest(t, svc, userID, paths), paths))
 		_, err = db.Exec(`UPDATE feedback_screenshot_uploads SET created_at=NOW()-INTERVAL '4 days' WHERE object_key=$1`, id)
 		require.NoError(t, err)
+		markOffloadedForTest(t, db, id)
 	}
 	svc.Retention = HostedRetention
 	calls := 0
@@ -505,11 +539,32 @@ func TestSweepKeepsScreenshotsWhenTheCopyCheckFails(t *testing.T) {
 	require.ErrorIs(t, err, outage)
 	require.Equal(t, 1, count, "an outage must not stop cleanup of abandoned uploads")
 	require.Equal(t, 1, calls, "one failed check ends the checks for the pass")
+	var waiting int
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM feedback_screenshot_uploads WHERE state='pinned' AND retry_at IS NOT NULL`).Scan(&waiting))
+	require.Equal(t, 1, waiting, "a screenshot that was not checked goes first in the next pass")
 	for _, id := range submitted {
 		_, _, _, allowed, readErr := svc.Read(ctx, storageKeyForTest(id))
 		require.NoError(t, readErr)
 		require.True(t, allowed)
 	}
+}
+
+func TestSweepClaimsAbandonedUploadsBeforeAnUncopiedBacklog(t *testing.T) {
+	db, userID := setup(t)
+	svc := New(db)
+	svc.Retention = HostedRetention
+	svc.Copied = func(context.Context, uuid.UUID) (bool, error) { return false, nil }
+	_, err := db.Exec(`INSERT INTO feedback_screenshot_uploads
+			(object_key,user_id,state,published,put_completed,size_bytes,expires_at,created_at)
+		SELECT gen_random_uuid(),$1,'pinned',TRUE,TRUE,1,NOW()-INTERVAL '5 days',NOW()-INTERVAL '8 days'
+		FROM generate_series(1,$2)`, userID, maxSweepBatch+1)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO feedback_screenshot_uploads (object_key,user_id,state,size_bytes,staged_data,content_type,expires_at)
+		VALUES (gen_random_uuid(),$1,'pending',1,'x','image/png',NOW()-INTERVAL '1 second')`, userID)
+	require.NoError(t, err)
+	count, err := svc.Sweep(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
 }
 
 func TestReportUncopiedWarnsOnlyOnTheHostedService(t *testing.T) {
@@ -520,13 +575,20 @@ func TestReportUncopiedWarnsOnlyOnTheHostedService(t *testing.T) {
 	stageForTest(t, svc, userID, id, []byte("submitted"))
 	paths := []string{publicPathForTest(id)}
 	require.NoError(t, svc.ConfirmPublished(ctx, pinForTest(t, svc, userID, paths), paths))
-	_, err := db.Exec(`UPDATE feedback_screenshot_uploads SET created_at=NOW()-INTERVAL '5 days' WHERE object_key=$1`, id)
-	require.NoError(t, err)
+	setAge := func(age string) {
+		_, err := db.Exec(`UPDATE feedback_screenshot_uploads SET created_at=NOW()-$2::interval WHERE object_key=$1`, id, age)
+		require.NoError(t, err)
+	}
+	setAge("5 days")
 	var out bytes.Buffer
 	log := logger.NewWithWriter(&out)
 	svc.reportUncopied(ctx, log)
 	require.Empty(t, out.String())
 	svc.Retention = HostedRetention
+	setAge("84 hours")
+	svc.reportUncopied(ctx, log)
+	require.Empty(t, out.String(), "the retry lease needs a day")
+	setAge("5 days")
 	svc.reportUncopied(ctx, log)
 	require.Contains(t, out.String(), "uncopied_count")
 }
@@ -585,9 +647,11 @@ func TestCleanupCannotDeleteImagePinnedAfterExpiryClaim(t *testing.T) {
 	stageForTest(t, svc, userID, id, data)
 	path := publicPathForTest(id)
 	pinForTest(t, svc, userID, []string{path})
+	_, err := db.Exec(`UPDATE feedback_screenshot_uploads SET created_at=NOW()-INTERVAL '73 hours' WHERE object_key=$1`, id)
+	require.NoError(t, err)
 	for _, retention := range []time.Duration{0, HostedRetention} {
 		svc.Retention = retention
-		require.ErrorIs(t, svc.reclaimOne(context.Background(), uuid.MustParse(id)), ErrInvalid)
+		require.ErrorIs(t, svc.reclaimOne(context.Background(), uuid.MustParse(id), false), ErrInvalid)
 	}
 	got, _, remote, allowed, err := svc.Read(context.Background(), storageKeyForTest(id))
 	require.NoError(t, err)

@@ -23,6 +23,8 @@ const (
 	HostedRetention = 72 * time.Hour
 	// uncopiedRetention bounds a screenshot that never got a copy.
 	uncopiedRetention = 180 * 24 * time.Hour
+	// copyChecksTimeout leaves most of a pass to deletion and offload.
+	copyChecksTimeout = 10 * time.Second
 )
 
 const (
@@ -386,7 +388,12 @@ func (s *Service) Read(ctx context.Context, key string) (data []byte, contentTyp
 // repeats the same age test under its row lock.
 //
 // A submitted image without a copy in the feedback repository stays, up to
-// uncopiedRetention, and is checked again when its retry lease ends.
+// uncopiedRetention, and is checked again when its retry lease ends. Until then
+// Sweep leaves it alone while its bytes are staged: Offload shares the lease,
+// and hourly checks would keep the bytes in PostgreSQL.
+//
+// Rows that need no copy are claimed first, then those waiting longest, so a
+// backlog without copies cannot hold up the rest.
 //
 // Failed rows keep a retry lease so one bad deletion cannot block every later
 // abandoned upload.
@@ -402,13 +409,13 @@ func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
         WHERE ((state='pending' AND (expires_at<=NOW() OR user_id IS NULL))
             OR (state='pinned' AND (user_id IS NULL OR ($2::float8>0 AND LEAST(fs.created_at,
                 (SELECT min(mf.created_at) FROM media_files mf WHERE mf.storage_key=$4||fs.object_key::text)
-                )<=NOW()-make_interval(secs=>$2::float8)))))
+                )<=NOW()-make_interval(secs=>CASE WHEN staged_data IS NULL THEN $2::float8 ELSE $5::float8 END)))))
           AND (retry_at IS NULL OR retry_at<=NOW())
-        ORDER BY expires_at,object_key FOR UPDATE SKIP LOCKED LIMIT $1
+        ORDER BY (state='pinned' AND user_id IS NOT NULL),retry_at NULLS FIRST,expires_at,object_key FOR UPDATE SKIP LOCKED LIMIT $1
     ) UPDATE feedback_screenshot_uploads fs
       SET retry_at=NOW()+$3::interval,updated_at=NOW()
       FROM expired WHERE fs.object_key=expired.object_key RETURNING fs.object_key`,
-		maxSweepBatch, s.Retention.Seconds(), failedRetry.String(), storagePrefix)
+		maxSweepBatch, s.Retention.Seconds(), failedRetry.String(), storagePrefix, uncopiedRetention.Seconds())
 	if err != nil {
 		return 0, fmt.Errorf("claim expired screenshots: %w", err)
 	}
@@ -420,7 +427,10 @@ func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
 		return 0, fmt.Errorf("commit screenshot sweep claims: %w", err)
 	}
 	var failures []error
-	copyCheckFailed := false
+	checkCopy := s.Copied
+	var unchecked []uuid.UUID
+	checkCtx, cancel := context.WithTimeout(ctx, copyChecksTimeout)
+	defer cancel()
 	for _, id := range ids {
 		needsCopy, err := s.needsCopy(ctx, id)
 		if err != nil {
@@ -428,24 +438,31 @@ func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
 			continue
 		}
 		if needsCopy {
-			// One failed check ends the checks for this pass, so an outage
-			// cannot spend the whole pass on timeouts.
-			if copyCheckFailed || s.Copied == nil {
+			if checkCopy == nil {
+				unchecked = append(unchecked, id)
 				continue
 			}
-			copied, err := s.Copied(ctx, id)
+			copied, err := checkCopy(checkCtx, id)
 			if err != nil {
-				copyCheckFailed = true
+				checkCopy = nil // One failed check ends the checks for this pass.
 				failures = append(failures, err)
 			}
 			if !copied {
 				continue
 			}
 		}
-		if err = s.reclaimOne(ctx, id); err != nil {
+		if err = s.reclaimOne(ctx, id, needsCopy); err != nil {
 			failures = append(failures, err)
 		} else {
 			deletedCount++
+		}
+	}
+	if s.Copied != nil { // Rows this pass never asked about go first in the next one.
+		for _, id := range unchecked {
+			if _, releaseErr := s.db.ExecContext(ctx, `UPDATE feedback_screenshot_uploads SET retry_at=NULL WHERE object_key=$1 AND state='pinned'`, id); releaseErr != nil {
+				failures = append(failures, fmt.Errorf("release unchecked screenshot: %w", releaseErr))
+				break
+			}
 		}
 	}
 	return deletedCount, errors.Join(failures...)
@@ -465,7 +482,10 @@ func (s *Service) needsCopy(ctx context.Context, id uuid.UUID) (needsCopy bool, 
 	return needsCopy, nil
 }
 
-func (s *Service) reclaimOne(ctx context.Context, id uuid.UUID) (retErr error) {
+// reclaimOne deletes one claimed row. copied says that the feedback repository
+// has it; without that, a live user's submitted screenshot must be past
+// uncopiedRetention, even when the row was still pending at the claim.
+func (s *Service) reclaimOne(ctx context.Context, id uuid.UUID, copied bool) (retErr error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin expired screenshot cleanup: %w", err)
@@ -475,11 +495,15 @@ func (s *Service) reclaimOne(ctx context.Context, id uuid.UUID) (retErr error) {
 	var state string
 	var owner sql.NullString
 	var pastRetention bool
+	retention := s.Retention
+	if retention > 0 && !copied {
+		retention = uncopiedRetention
+	}
 	if err = tx.QueryRowContext(ctx, `SELECT state,user_id,
             ($2::float8>0 AND LEAST(fs.created_at,
                 (SELECT min(mf.created_at) FROM media_files mf WHERE mf.storage_key=$3||fs.object_key::text)
                 )<=NOW()-make_interval(secs=>$2::float8))
-		FROM feedback_screenshot_uploads fs WHERE object_key=$1 FOR UPDATE`, id, s.Retention.Seconds(), storagePrefix).Scan(&state, &owner, &pastRetention); err != nil {
+		FROM feedback_screenshot_uploads fs WHERE object_key=$1 FOR UPDATE`, id, retention.Seconds(), storagePrefix).Scan(&state, &owner, &pastRetention); err != nil {
 		return fmt.Errorf("lock expired screenshot cleanup: %w", err)
 	}
 	if state != "pending" && (state != "pinned" || (owner.Valid && !pastRetention)) {
@@ -786,8 +810,8 @@ func (s *Service) reportCappedOffloads(ctx context.Context, log *logger.Logger) 
 	}
 }
 
-// reportUncopied warns about screenshots kept past Retention because the
-// feedback repository has no copy. The extra day leaves room for the retry lease.
+// reportUncopied warns about screenshots kept past Retention, because the
+// feedback repository has no copy or the check fails. The extra day leaves room for the retry lease.
 func (s *Service) reportUncopied(ctx context.Context, log *logger.Logger) {
 	if s.Retention <= 0 {
 		return
@@ -795,12 +819,14 @@ func (s *Service) reportUncopied(ctx context.Context, log *logger.Logger) {
 	statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var uncopied int
-	err := s.db.QueryRowContext(statusCtx, `SELECT COUNT(*) FROM feedback_screenshot_uploads
+	err := s.db.QueryRowContext(statusCtx, `SELECT COUNT(*) FROM feedback_screenshot_uploads fs
 		WHERE state='pinned' AND user_id IS NOT NULL
-		  AND created_at<=NOW()-make_interval(secs=>$1::float8)`, (s.Retention + 24*time.Hour).Seconds()).Scan(&uncopied)
+		  AND LEAST(fs.created_at,
+		      (SELECT min(mf.created_at) FROM media_files mf WHERE mf.storage_key=$2||fs.object_key::text)
+		      )<=NOW()-make_interval(secs=>$1::float8)`, (s.Retention + 24*time.Hour).Seconds(), storagePrefix).Scan(&uncopied)
 	if err != nil {
 		log.Error("feedback screenshot copy report failed", "error", err)
 	} else if uncopied > 0 {
-		log.Warn("feedback screenshots are kept because the feedback repository has no copy", "uncopied_count", uncopied)
+		log.Warn("feedback screenshots are kept because no copy in the feedback repository is confirmed", "uncopied_count", uncopied)
 	}
 }
