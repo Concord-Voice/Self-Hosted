@@ -12,6 +12,7 @@ import (
 	"net/http"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -588,9 +589,28 @@ func (h *Handler) writePhoneEnrollmentEmailRequirementError(c *gin.Context, err 
 	c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to prepare phone enrollment"})
 }
 
+// writePhoneRejection reports a send the provider definitely refused. The code
+// tells the client what the owner can do next.
+func writePhoneRejection(c *gin.Context, err error) bool {
+	var rejection *phoneverify.Rejection
+	if !errors.As(err, &rejection) {
+		return false
+	}
+	status := http.StatusUnprocessableEntity
+	if rejection.Reason == phoneverify.ReasonRateLimited {
+		status = http.StatusTooManyRequests
+		setPhoneRetryAfter(c, err)
+	}
+	c.JSON(status, gin.H{"error": "The verification code could not be sent", "code": rejection.Reason})
+	return true
+}
+
 func (h *Handler) writePhoneOperationError(c *gin.Context, err error) bool {
 	if err == nil {
 		return false
+	}
+	if writePhoneRejection(c, err) {
+		return true
 	}
 	switch {
 	case errors.Is(err, ErrPhoneMFAUnavailable), errors.Is(err, ErrPhoneMFAUncertain):
