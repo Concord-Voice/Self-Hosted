@@ -959,13 +959,16 @@ export class MediaPolicer {
     let unattributed = counterDelta(reading.rtpBytesReceived, aggregate.baseRtpBytes);
     aggregate.baseRtpBytes = reading.rtpBytesReceived;
     for (const delta of deltas.values()) unattributed -= delta.bytes;
+    // A bucket older than this transport can hold bytes the old transport received.
+    const subtractPending = (bucket?: { lastEvalAtMs: number; pendingBits: number }): void => {
+      if (!bucket || bucket.lastEvalAtMs < reading.sendTransportCreatedAtMs) return;
+      unattributed -= bucket.pendingBits / 8;
+    };
     for (const slot of POLICED_SLOTS) {
-      const bucket = this.slots.get(slotKey(reading.roomId, reading.userId, slot));
-      unattributed -= (bucket?.pendingBits ?? 0) / 8;
+      subtractPending(this.slots.get(slotKey(reading.roomId, reading.userId, slot)));
     }
     for (const slot of VIDEO_SLOTS) {
-      const bucket = this.videoSlots.get(slotKey(reading.roomId, reading.userId, slot));
-      unattributed -= (bucket?.pendingBits ?? 0) / 8;
+      subtractPending(this.videoSlots.get(slotKey(reading.roomId, reading.userId, slot)));
     }
     const dtS = Math.max(0, nowMs - aggregate.lastEvalAtMs) / 1000;
     return Math.min(

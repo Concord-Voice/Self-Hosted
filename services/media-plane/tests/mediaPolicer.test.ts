@@ -825,17 +825,44 @@ describe('MediaPolicer — padding-only bandwidth probes', () => {
     expect(sim.tick().trips).toEqual([]);
   });
 
-  it('still trips a packet flood whose client rejoins in every interval', () => {
+  it('credits probes on a first mic when a camera closed on the transport before it', () => {
+    const sim = new Sim();
+    sim.add('cam-1', 'video', 'camera', { ssrcs: [2] });
+    sim.advance(2_000, [{ id: 'cam-1', bps: 2_000_000, pps: 250 }]);
+    sim.closeFromClient('cam-1');
+    sim.rejoin();
+    sim.add('mic-1', 'audio', 'mic');
+    sim.probe('mic-1', 1_500, 275);
+    sim.advance(3_000, [stockMic]);
+    expect(sim.tick().trips).toEqual([]);
+  });
+
+  it('still trips a packet flood whose client rejoins inside every interval', () => {
     const sim = new Sim();
     const trips: PolicerTrip[] = [];
     for (let i = 0; i < 6; i++) {
+      sim.add(`a-${i}`, 'audio', 'mic', { ssrcs: [1] });
+      sim.advance(1_000, [{ id: `a-${i}`, bps: 200_000, pps: 2_000 }]);
+      sim.closeFromClient(`a-${i}`);
       sim.rejoin();
-      sim.add(`mic-${i}`, 'audio', 'mic', { ssrcs: [i + 1] });
-      sim.advance(POLICER_INTERVAL_MS, [{ id: `mic-${i}`, bps: 200_000, pps: 2_000 }]);
+      sim.add(`b-${i}`, 'audio', 'mic', { ssrcs: [2] });
+      sim.advance(4_000, [{ id: `b-${i}`, bps: 200_000, pps: 2_000 }]);
       trips.push(...sim.tick().trips);
-      sim.closeFromClient(`mic-${i}`);
+      sim.closeFromClient(`b-${i}`);
     }
-    expect(trips[0]).toMatchObject({ check: 'audio_pps' });
+    expect(trips.map((trip) => trip.check)).toEqual(Array(6).fill('audio_pps'));
+  });
+
+  it('caps the credit of a client that rejoined at the probe ceiling', () => {
+    const sim = new Sim();
+    sim.add('mic-1', 'audio', 'mic');
+    sim.advance(1_000, [{ id: 'mic-1', bps: 88_000, pps: 700 }]);
+    sim.closeFromClient('mic-1');
+    sim.rejoin();
+    sim.add('mic-2', 'audio', 'mic', { ssrcs: [2] });
+    sim.advance(4_000, [{ id: 'mic-2', bps: 88_000, pps: 700 }]);
+    expect(sim.tick().trips).toEqual([]);
+    expect(packetDebt(sim, 'mic')).toBeCloseTo((700 - 600 - 75) * 5);
   });
 
   it('still trips a packet flood whose client closes its mic and leaves', () => {

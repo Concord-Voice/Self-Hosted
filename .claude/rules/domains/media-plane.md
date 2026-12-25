@@ -1205,6 +1205,7 @@ applies them (latch, pause, evict, emit, log).
     bytes off the credit. For one interval, a producer closed without a final sample adds its last
     bytes to the credit. A client that closed its audio and left, or left and rejoined, before the
     tick has no reading that covers its last packets, so that interval gets the full capped credit.
+    Bytes left by producers from before a rejoin do not reduce the new transport's credit.
     A modified client can buy credit by uploading junk RTP.
     `MAX_PROBE_CREDIT_PPS` caps the credit at 600 packets a second, and one credit serves both
     audio slots, so each can reach its tier's packet limit plus 600. The audio byte limit takes no
