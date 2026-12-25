@@ -6,6 +6,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
@@ -22,7 +23,8 @@ func TestPreemptiveBanRecordsDurableBanWithoutMembershipFence(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM servers WHERE id = $1`, serverID) })
 
-	h := &Handler{db: db, log: logger.New("coverage-preemptive-ban")}
+	log := logger.New("coverage-preemptive-ban")
+	h := &Handler{db: db, log: log, audit: rbac.NewAuditWriter(db, log)}
 	require.NoError(t, h.execBanTx(dbtest.ActorContext(context.Background(), t, db, owner.String()), serverID, target.String(), owner.String(), nil, false))
 
 	var count int
