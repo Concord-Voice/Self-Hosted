@@ -62,6 +62,9 @@ import {
   MemberTimeoutSchema,
   ServerUpdatedSchema,
   ServerDeletedSchema,
+  ServerEmojiCreatedSchema,
+  ServerEmojiUpdatedSchema,
+  ServerEmojiDeletedSchema,
   ChannelUpdatedSchema,
   ChannelCreatedSchema,
   ChannelDeletedSchema,
@@ -101,6 +104,8 @@ import {
   // Control-socket token renewal (1)
   AuthRenewResultSchema,
   // Union + scrubber
+  CustomEmojiSummarySchema,
+  ServerEmojiPayloadSchema,
   WebSocketEventSchema,
   EntitlementsChangedSchema,
   scrubZodIssues,
@@ -2819,10 +2824,10 @@ describe('Server role events (#2359)', () => {
     }
   });
 
-  it('WebSocketEventSchema has exactly 86 members', () => {
+  it('WebSocketEventSchema has exactly 89 members', () => {
     // Pins the count quoted in [internal]rules/frontend.md and in the ws-events.ts
     // header, so a future addition cannot silently drift the docs.
-    expect(WebSocketEventSchema.options).toHaveLength(86);
+    expect(WebSocketEventSchema.options).toHaveLength(89);
   });
 });
 
@@ -3309,5 +3314,250 @@ describe('VoiceRosterSnapshotSchema', () => {
       },
     });
     expect(tooManyParticipants.success).toBe(false);
+  });
+});
+
+// ════════════════════════════════════════════════════════════════════════
+// Custom server emojis & reaction summaries (Self-Hosted#42)
+// ════════════════════════════════════════════════════════════════════════
+
+describe('Custom server emojis & reaction summaries (Self-Hosted#42)', () => {
+  const CUSTOM_EMOJI_SUMMARY = {
+    id: UUID_A,
+    server_id: UUID_B,
+    name: 'party_parrot',
+    url: `/api/v1/media/emojis/${UUID_B}/${UUID_A}`,
+    is_animated: true,
+  };
+
+  const SERVER_EMOJI_PAYLOAD = {
+    id: UUID_A,
+    server_id: UUID_B,
+    name: 'party_parrot',
+    url: `/api/v1/media/emojis/${UUID_B}/${UUID_A}`,
+    is_animated: true,
+    available: true,
+    uploader_id: UUID_C,
+    created_at: ISO_NOW,
+    updated_at: ISO_NOW,
+  };
+
+  const REACTION_USERS = [{ user_id: UUID_C, username: 'alice', display_name: 'Alice' }];
+
+  it('MessageReactionAddedSchema and MessageReactionRemovedSchema accept reaction_summary without custom_emoji', () => {
+    const summaryWithoutCustom = {
+      emoji: '👍',
+      count: 1,
+      users: REACTION_USERS,
+      me: true,
+    };
+
+    const added = MessageReactionAddedSchema.safeParse({
+      type: 'message_reaction_added',
+      data: {
+        message_id: UUID_A,
+        channel_id: UUID_B,
+        emoji: '👍',
+        user_id: UUID_C,
+        reaction_summary: summaryWithoutCustom,
+      },
+    });
+    expect(added.success).toBe(true);
+    if (added.success) {
+      expect(added.data.data.reaction_summary).toEqual(summaryWithoutCustom);
+      expect(added.data.data.reaction_summary?.custom_emoji).toBeUndefined();
+    }
+
+    const removed = MessageReactionRemovedSchema.safeParse({
+      type: 'message_reaction_removed',
+      data: {
+        message_id: UUID_A,
+        channel_id: UUID_B,
+        emoji: '👍',
+        user_id: UUID_C,
+        reaction_summary: {
+          emoji: '👍',
+          count: 0,
+          users: [],
+          me: false,
+        },
+      },
+    });
+    expect(removed.success).toBe(true);
+  });
+
+  it('MessageReactionAddedSchema and MessageReactionRemovedSchema accept reaction_summary with custom_emoji', () => {
+    const token = `custom:${UUID_A}`;
+    const summaryWithCustom = {
+      emoji: token,
+      count: 2,
+      users: REACTION_USERS,
+      me: false,
+      custom_emoji: CUSTOM_EMOJI_SUMMARY,
+    };
+
+    for (const [schema, type] of [
+      [MessageReactionAddedSchema, 'message_reaction_added'],
+      [MessageReactionRemovedSchema, 'message_reaction_removed'],
+      [WebSocketEventSchema, 'message_reaction_added'],
+      [WebSocketEventSchema, 'message_reaction_removed'],
+    ] as const) {
+      const parsed = schema.safeParse({
+        type,
+        data: {
+          message_id: UUID_A,
+          channel_id: UUID_B,
+          emoji: token,
+          user_id: UUID_C,
+          reaction_summary: summaryWithCustom,
+        },
+      });
+      expect(parsed.success, `${type} with custom_emoji`).toBe(true);
+    }
+  });
+
+  it('rejects reaction_summary custom_emoji with invalid UUID or disallowed MediaURL', () => {
+    expect(CustomEmojiSummarySchema.safeParse(CUSTOM_EMOJI_SUMMARY).success).toBe(true);
+
+    for (const badCustomEmoji of [
+      { ...CUSTOM_EMOJI_SUMMARY, id: 'not-a-uuid' },
+      { ...CUSTOM_EMOJI_SUMMARY, server_id: 'not-a-uuid' },
+      { ...CUSTOM_EMOJI_SUMMARY, url: 'javascript:alert(1)' },
+      { ...CUSTOM_EMOJI_SUMMARY, url: '/other/path/emoji.png' },
+      { ...CUSTOM_EMOJI_SUMMARY, url: '' },
+    ]) {
+      for (const type of ['message_reaction_added', 'message_reaction_removed'] as const) {
+        const result = WebSocketEventSchema.safeParse({
+          type,
+          data: {
+            message_id: UUID_A,
+            channel_id: UUID_B,
+            emoji: `custom:${UUID_A}`,
+            user_id: UUID_C,
+            reaction_summary: {
+              emoji: `custom:${UUID_A}`,
+              count: 1,
+              users: REACTION_USERS,
+              me: true,
+              custom_emoji: badCustomEmoji,
+            },
+          },
+        });
+        expect(result.success, `${type} ${JSON.stringify(badCustomEmoji)}`).toBe(false);
+      }
+    }
+  });
+
+  it('ServerEmojiCreatedSchema and ServerEmojiUpdatedSchema accept valid payloads including nullable/omitted uploader_id', () => {
+    expect(ServerEmojiPayloadSchema.safeParse(SERVER_EMOJI_PAYLOAD).success).toBe(true);
+
+    const { uploader_id: _omitted, ...withoutUploader } = SERVER_EMOJI_PAYLOAD;
+    const uploaderVariants = [
+      SERVER_EMOJI_PAYLOAD,
+      { ...SERVER_EMOJI_PAYLOAD, uploader_id: null, available: false },
+      { ...withoutUploader, url: `https://cdn.example.com/emojis/${UUID_A}.png` },
+    ];
+
+    for (const emoji of uploaderVariants) {
+      expect(
+        ServerEmojiCreatedSchema.safeParse({
+          type: 'server_emoji_created',
+          data: { server_id: UUID_B, emoji },
+        }).success
+      ).toBe(true);
+      expect(
+        ServerEmojiUpdatedSchema.safeParse({
+          type: 'server_emoji_updated',
+          data: { server_id: UUID_B, emoji },
+        }).success
+      ).toBe(true);
+    }
+  });
+
+  it('ServerEmojiCreatedSchema and ServerEmojiUpdatedSchema reject invalid UUID, URL, or timestamp', () => {
+    const invalidCases = [
+      { server_id: 'not-a-uuid', emoji: SERVER_EMOJI_PAYLOAD },
+      { server_id: UUID_B, emoji: { ...SERVER_EMOJI_PAYLOAD, id: 'not-a-uuid' } },
+      { server_id: UUID_B, emoji: { ...SERVER_EMOJI_PAYLOAD, server_id: 'bad' } },
+      { server_id: UUID_B, emoji: { ...SERVER_EMOJI_PAYLOAD, uploader_id: 'bad-uploader' } },
+      { server_id: UUID_B, emoji: { ...SERVER_EMOJI_PAYLOAD, url: 'ftp://example.com/a.png' } },
+      { server_id: UUID_B, emoji: { ...SERVER_EMOJI_PAYLOAD, url: '/emojis/raw' } },
+      { server_id: UUID_B, emoji: { ...SERVER_EMOJI_PAYLOAD, created_at: 'not-iso' } },
+      { server_id: UUID_B, emoji: { ...SERVER_EMOJI_PAYLOAD, updated_at: '2026-05-23' } },
+    ];
+
+    for (const data of invalidCases) {
+      expect(
+        ServerEmojiCreatedSchema.safeParse({ type: 'server_emoji_created', data }).success
+      ).toBe(false);
+      expect(
+        ServerEmojiUpdatedSchema.safeParse({ type: 'server_emoji_updated', data }).success
+      ).toBe(false);
+    }
+  });
+
+  it('ServerEmojiDeletedSchema accepts valid payload and rejects invalid or missing UUIDs', () => {
+    expect(
+      ServerEmojiDeletedSchema.safeParse({
+        type: 'server_emoji_deleted',
+        data: { server_id: UUID_B, emoji_id: UUID_A },
+      }).success
+    ).toBe(true);
+
+    for (const data of [
+      { server_id: 'not-a-uuid', emoji_id: UUID_A },
+      { server_id: UUID_B, emoji_id: 'not-a-uuid' },
+      { server_id: UUID_B },
+      { emoji_id: UUID_A },
+    ]) {
+      expect(
+        ServerEmojiDeletedSchema.safeParse({ type: 'server_emoji_deleted', data }).success
+      ).toBe(false);
+    }
+  });
+
+  it('WebSocketEventSchema routes server_emoji_* events and rejects invalid UUIDs/URLs', () => {
+    const validEvents = [
+      {
+        type: 'server_emoji_created',
+        data: { server_id: UUID_B, emoji: SERVER_EMOJI_PAYLOAD },
+      },
+      {
+        type: 'server_emoji_updated',
+        data: {
+          server_id: UUID_B,
+          emoji: { ...SERVER_EMOJI_PAYLOAD, name: 'renamed_parrot', available: false },
+        },
+      },
+      {
+        type: 'server_emoji_deleted',
+        data: { server_id: UUID_B, emoji_id: UUID_A },
+      },
+    ];
+
+    for (const event of validEvents) {
+      const parsed = WebSocketEventSchema.safeParse(event);
+      expect(parsed.success, `${event.type} must parse`).toBe(true);
+      if (parsed.success) expect(parsed.data.type).toBe(event.type);
+    }
+
+    const invalidUnionEvents = [
+      {
+        type: 'server_emoji_created',
+        data: { server_id: 'invalid-uuid', emoji: SERVER_EMOJI_PAYLOAD },
+      },
+      {
+        type: 'server_emoji_updated',
+        data: { server_id: UUID_B, emoji: { ...SERVER_EMOJI_PAYLOAD, url: 'javascript:alert(1)' } },
+      },
+      {
+        type: 'server_emoji_deleted',
+        data: { server_id: UUID_B, emoji_id: 'invalid-uuid' },
+      },
+    ];
+
+    for (const event of invalidUnionEvents) {
+      expect(WebSocketEventSchema.safeParse(event).success).toBe(false);
+    }
   });
 });

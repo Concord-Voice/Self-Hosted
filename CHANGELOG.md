@@ -41,6 +41,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Updates:** Added gated SaaS Pilot update ticket issuance (`POST /api/v1/updates/pilot/ticket`) and single-use presigned asset delivery (`GET /api/v1/updates/pilot/{filename}`) backed by a dedicated private R2 bucket (fails closed on self-hosted and free accounts).
 - **Direct messages:** the server reports when a direct message call starts and when it is answered, so an app can show one history line that follows the call. The new `dm_call_event` WebSocket event and the `call_event` field of the voice participants route carry these states. They are not stored, and older apps ignore them. Missed, declined and canceled calls now use the call's own ID as the history row ID, so a repeated end cannot add a second row.
 - **Feedback:** The server can file feedback issues as a GitHub App instead of with a personal access token. Set `FEEDBACK_APP_CLIENT_ID`, `FEEDBACK_APP_INSTALLATION_ID` and `FEEDBACK_APP_PRIVATE_KEY_B64`, and remove `FEEDBACK_PAT`; setting both, only some of the App values, or App values without `FEEDBACK_REPO`, stops startup. The self-host bundle still uses `FEEDBACK_PAT`.
+- **Servers:** Added custom server emojis (PNG, JPEG, WebP, and animated GIF across all tiers, up to 100/250/350/500 on Groundspeed/Mach 1/Mach 2/Mach 3 and uncapped on self-hosted) with downgrade disable-excess enforcement, step-up MFA on emoji mutations, and `custom:<uuid>` message reactions across channels and DMs.
 
 ### Changed
 
@@ -75,6 +76,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Security
 
+- **Feedback:** When GitHub's answer to a feedback report cannot be parsed, the server's log line no longer includes a GitHub credential that the answer repeats.
 - **Server:** The control plane and the ops agent no longer write the password or token from `NATS_URL` into their logs when they reconnect to NATS. The reconnect line now names only the server's host and port. A default install has no credentials in `NATS_URL` and was not affected. If yours had them, treat earlier control-plane and ops-agent logs as holding them, and rotate the credential.
 - **Server:** A NATS server can no longer write lines of its own into the control plane's log. The disconnect, reconnect and error lines now quote the text and the address that the server supplied, on the voice command connection too.
 

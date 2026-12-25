@@ -92,12 +92,35 @@ const ReactionUserSchema = z.object({
   display_name: z.string().optional(),
 });
 
+/** CustomEmojiSummary — metadata for a custom emoji reaction. */
+export const CustomEmojiSummarySchema = z.object({
+  id: UUID,
+  server_id: UUID,
+  name: z.string(),
+  url: MediaURL,
+  is_animated: z.boolean(),
+});
+
+/** ServerEmojiPayload — server custom emoji record. */
+export const ServerEmojiPayloadSchema = z.object({
+  id: UUID,
+  server_id: UUID,
+  name: z.string(),
+  url: MediaURL,
+  is_animated: z.boolean(),
+  available: z.boolean(),
+  uploader_id: UUID.nullable().optional(),
+  created_at: ISOTimestamp,
+  updated_at: ISOTimestamp,
+});
+
 /** ReactionSummary — grouped reaction state for one emoji on one message. */
 const ReactionSummarySchema = z.object({
   emoji: z.string(),
   count: z.number().int().nonnegative(),
   users: z.array(ReactionUserSchema),
   me: z.boolean(),
+  custom_emoji: CustomEmojiSummarySchema.optional(),
 });
 
 /** RepliedToSummary — preview of a parent message attached to a reply. */
@@ -1318,6 +1341,42 @@ export const ServerDeletedSchema = z.object({
 });
 
 /**
+ * `server_emoji_created` — custom emoji uploaded to a server.
+ * Server emitter: `services/control-plane/internal/emojis/mutations.go`
+ */
+export const ServerEmojiCreatedSchema = z.object({
+  type: z.literal('server_emoji_created'),
+  data: z.object({
+    server_id: UUID,
+    emoji: ServerEmojiPayloadSchema,
+  }),
+});
+
+/**
+ * `server_emoji_updated` — custom emoji renamed in a server.
+ * Server emitter: `services/control-plane/internal/emojis/mutations.go`
+ */
+export const ServerEmojiUpdatedSchema = z.object({
+  type: z.literal('server_emoji_updated'),
+  data: z.object({
+    server_id: UUID,
+    emoji: ServerEmojiPayloadSchema,
+  }),
+});
+
+/**
+ * `server_emoji_deleted` — custom emoji deleted from a server.
+ * Server emitter: `services/control-plane/internal/emojis/mutations.go`
+ */
+export const ServerEmojiDeletedSchema = z.object({
+  type: z.literal('server_emoji_deleted'),
+  data: z.object({
+    server_id: UUID,
+    emoji_id: UUID,
+  }),
+});
+
+/**
  * `channel_updated` — channel metadata edited.
  * Server emitter: `services/control-plane/internal/channels/handlers.go:638`
  * (`OutgoingMessage{Type: "channel_updated", ...}`).
@@ -2133,6 +2192,9 @@ export const WebSocketEventSchema = z.discriminatedUnion('type', [
   MemberTimeoutSchema,
   ServerUpdatedSchema,
   ServerDeletedSchema,
+  ServerEmojiCreatedSchema,
+  ServerEmojiUpdatedSchema,
+  ServerEmojiDeletedSchema,
   ChannelUpdatedSchema,
   ChannelCreatedSchema,
   ChannelDeletedSchema,
@@ -2186,11 +2248,12 @@ export const WebSocketEventSchema = z.discriminatedUnion('type', [
   HeartbeatAckSchema,
   AuthRenewResultSchema,
 ]);
-// TOTAL: 86 schemas (82 subscriber + 4 envelope-only;
+// TOTAL: 89 schemas (85 subscriber + 4 envelope-only;
 // +channel_purged/dm_purged/server_purged #1352; +heartbeat_ack CF keepalive;
 // +6 server-role events #2359; +server_permissions_changed/permissions_changed
 // #3456; +auth_renew_result control-socket token renewal;
-// +voice_roster_snapshot voice roster v2).
+// +voice_roster_snapshot voice roster v2;
+// +server_emoji_created/updated/deleted Self-Hosted#42).
 // The count is asserted in tests/unit/types/ws-events.test.ts so an addition
 // cannot silently drift the number quoted in [internal]rules/frontend.md.
 
@@ -2275,6 +2338,11 @@ export type MemberRemovedPayload = z.infer<typeof MemberRemovedSchema>['data'];
 export type MemberTimeoutPayload = z.infer<typeof MemberTimeoutSchema>['data'];
 export type ServerUpdatedPayload = z.infer<typeof ServerUpdatedSchema>['data'];
 export type ServerDeletedPayload = z.infer<typeof ServerDeletedSchema>['data'];
+export type CustomEmojiSummary = z.infer<typeof CustomEmojiSummarySchema>;
+export type ServerEmojiPayload = z.infer<typeof ServerEmojiPayloadSchema>;
+export type ServerEmojiCreatedPayload = z.infer<typeof ServerEmojiCreatedSchema>['data'];
+export type ServerEmojiUpdatedPayload = z.infer<typeof ServerEmojiUpdatedSchema>['data'];
+export type ServerEmojiDeletedPayload = z.infer<typeof ServerEmojiDeletedSchema>['data'];
 export type ChannelUpdatedPayload = z.infer<typeof ChannelUpdatedSchema>['data'];
 export type ChannelCreatedPayload = z.infer<typeof ChannelCreatedSchema>['data'];
 export type ChannelDeletedPayload = z.infer<typeof ChannelDeletedSchema>['data'];

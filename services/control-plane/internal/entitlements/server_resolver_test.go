@@ -2,12 +2,15 @@ package entitlements_test
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -150,4 +153,97 @@ func TestResolveServerTierCheckedTx_SixHourRenewalBuffer(t *testing.T) {
 	tier, err = entitlements.ResolveServerTierCheckedTx(ctx, ts.DB, sCode)
 	require.NoError(t, err)
 	assert.Equal(t, entitlements.TierGroundspeed, tier)
+}
+
+func TestResolveServerTierForInstanceTx_SelfHostedShortCircuits(t *testing.T) {
+	ctx := context.Background()
+
+	closedDB, err := sql.Open("postgres", testdb.DatabaseURL())
+	require.NoError(t, err)
+	require.NoError(t, closedDB.Close())
+
+	for _, tc := range []struct {
+		name         string
+		q            entitlements.Querier
+		serverID     string
+		instanceType string
+	}{
+		{
+			name:         "nil querier",
+			q:            nil,
+			serverID:     uuid.NewString(),
+			instanceType: config.InstanceTypeSelfHosted,
+		},
+		{
+			name:         "typed nil db",
+			q:            (*sql.DB)(nil),
+			serverID:     "",
+			instanceType: config.InstanceTypeSelfHosted,
+		},
+		{
+			name:         "closed db is never queried",
+			q:            closedDB,
+			serverID:     "not-a-uuid",
+			instanceType: "  SELF-HOSTED  ",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tier, resolveErr := entitlements.ResolveServerTierForInstanceTx(ctx, tc.q, tc.serverID, tc.instanceType)
+			require.NoError(t, resolveErr)
+			assert.Equal(t, entitlements.TierSelfHost, tier)
+		})
+	}
+}
+
+func TestResolveServerTierForInstanceTx_SaaSFailsClosedWithoutDB(t *testing.T) {
+	ctx := context.Background()
+
+	for _, instanceType := range []string{config.InstanceTypeSaaS, "", "unknown-instance"} {
+		tier, err := entitlements.ResolveServerTierForInstanceTx(ctx, nil, uuid.NewString(), instanceType)
+		require.NoError(t, err)
+		assert.Equal(t, entitlements.TierGroundspeed, tier)
+	}
+
+	closedDB, err := sql.Open("postgres", testdb.DatabaseURL())
+	require.NoError(t, err)
+	require.NoError(t, closedDB.Close())
+
+	tier, err := entitlements.ResolveServerTierForInstanceTx(ctx, closedDB, uuid.NewString(), config.InstanceTypeSaaS)
+	require.Error(t, err)
+	assert.Equal(t, entitlements.TierGroundspeed, tier)
+}
+
+func TestResolveServerTierForInstanceTx_DatabaseAndTx(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	ctx := context.Background()
+
+	sNone := insertServer(t, ts)
+	sMach2 := insertServer(t, ts)
+	future := time.Now().Add(24 * time.Hour)
+	insertServerSub(t, ts, &sMach2, entitlements.TierMach2, "active", &future)
+
+	tx, err := ts.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+
+	// Self-hosted still resolves to TierSelfHost inside a transaction even with no subscription row.
+	tier, err := entitlements.ResolveServerTierForInstanceTx(ctx, tx, sNone, config.InstanceTypeSelfHosted)
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierSelfHost, tier)
+
+	// SaaS resolves live subscription row inside tx and fails closed to Groundspeed when absent.
+	tier, err = entitlements.ResolveServerTierForInstanceTx(ctx, tx, sMach2, config.InstanceTypeSaaS)
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierMach2, tier)
+
+	tier, err = entitlements.ResolveServerTierForInstanceTx(ctx, tx, sNone, config.InstanceTypeSaaS)
+	require.NoError(t, err)
+	assert.Equal(t, entitlements.TierGroundspeed, tier)
+
+	// Invalid or empty server IDs fail closed to Groundspeed under SaaS.
+	for _, badID := range []string{"", "not-a-uuid"} {
+		tier, err = entitlements.ResolveServerTierForInstanceTx(ctx, tx, badID, config.InstanceTypeSaaS)
+		require.NoError(t, err)
+		assert.Equal(t, entitlements.TierGroundspeed, tier)
+	}
 }

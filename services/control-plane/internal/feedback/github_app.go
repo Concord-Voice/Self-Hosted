@@ -140,15 +140,17 @@ func (c *Client) mintAppToken(ctx context.Context, now time.Time) (string, time.
 		Permissions  map[string]string `json:"permissions"`
 	}{[]string{repo}, map[string]string{"issues": "write"}}
 	var response struct {
-		Token     string    `json:"token"`
-		ExpiresAt time.Time `json:"expires_at"`
+		Token     string `json:"token"`
+		ExpiresAt string `json:"expires_at"`
 	}
 	path := fmt.Sprintf("/app/installations/%d/access_tokens", a.installationID)
 	if err := c.post(ctx, path, assertion, request, &response); err != nil {
 		return "", time.Time{}, err
 	}
-	if response.Token == "" || response.ExpiresAt.IsZero() {
-		return "", time.Time{}, errors.New("response has no token or expiry")
+	// The parse error is dropped: it quotes the value, which could be the token.
+	expires, err := time.Parse(time.RFC3339, response.ExpiresAt)
+	if response.Token == "" || err != nil || expires.IsZero() {
+		return "", time.Time{}, errors.New("response has no token or valid expiry")
 	}
-	return response.Token, response.ExpiresAt, nil
+	return response.Token, expires, nil
 }
