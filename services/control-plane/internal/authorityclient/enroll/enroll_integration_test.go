@@ -975,6 +975,7 @@ func signUp(t *testing.T, ts *testhelpers.TestServer, spki []byte) (user, token 
 	_, wrapped, salt := testhelpers.E2EETestKeys()
 	w := serve(ts, http.MethodPost, "/api/v1/auth/register", jsonBody(t, map[string]any{
 		"email": email, "username": "e2e" + s, "password": e2ePassword, "age_confirmation": true,
+		"terms_accepted": true, "privacy_accepted": true,
 		"public_key": base64.StdEncoding.EncodeToString(spki), "wrapped_private_key": wrapped, "key_derivation_salt": salt,
 	}), "", "")
 	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
@@ -1005,6 +1006,7 @@ func ssoSignUp(t *testing.T, ts *testhelpers.TestServer, spki []byte) (user, tok
 	_, wrapped, salt := testhelpers.E2EETestKeys()
 	w := serve(ts, http.MethodPost, "/api/v1/auth/sso/google/complete-registration", jsonBody(t, map[string]any{
 		"sso_token": ssoToken, "username": "e2esso" + s, "password": "TestPassphrase!12345", // pragma: allowlist secret
+		"terms_accepted": true, "privacy_accepted": true,
 		"wrapped_private_key": wrapped, "key_derivation_salt": salt, "public_key": base64.StdEncoding.EncodeToString(spki),
 	}), "", "")
 	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())

@@ -33,12 +33,11 @@ const (
 )
 
 type backupEmailItem struct {
-	ID        string     `json:"id"`
-	Email     string     `json:"email"`
-	Verified  bool       `json:"verified"`
-	Mature    bool       `json:"mature"`
-	MaturesAt *time.Time `json:"matures_at,omitempty"`
-	CreatedAt time.Time  `json:"created_at"`
+	ID        string    `json:"id"`
+	Email     string    `json:"email"`
+	Verified  bool      `json:"verified"`
+	Mature    bool      `json:"mature"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 func generateSixDigitCode() (string, error) {
@@ -63,7 +62,7 @@ func (h *Handler) ListBackupEmails(c *gin.Context) {
 	rows, err := h.db.QueryContext(ctx, `
 		SELECT id::text, email, verified_at IS NOT NULL,
 		       (verified_at IS NOT NULL AND maturity_contested_at IS NULL AND matures_at <= NOW()),
-		       matures_at, created_at
+		       created_at
 		FROM user_backup_emails
 		WHERE user_id = $1
 		ORDER BY created_at ASC
@@ -78,14 +77,10 @@ func (h *Handler) ListBackupEmails(c *gin.Context) {
 	items := make([]backupEmailItem, 0, maxVerifiedBackupEmails)
 	for rows.Next() {
 		var item backupEmailItem
-		var maturesAt time.Time
-		if err := rows.Scan(&item.ID, &item.Email, &item.Verified, &item.Mature, &maturesAt, &item.CreatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Email, &item.Verified, &item.Mature, &item.CreatedAt); err != nil {
 			h.log.Error("Failed to scan backup email", "error", err, "user_id", userID)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load backup emails"})
 			return
-		}
-		if item.Verified {
-			item.MaturesAt = &maturesAt
 		}
 		items = append(items, item)
 	}

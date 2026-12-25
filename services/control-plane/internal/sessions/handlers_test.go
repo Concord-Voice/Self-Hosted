@@ -32,6 +32,8 @@ func registerAndGetTokens(t *testing.T, ts *testhelpers.TestServer, email, usern
 		"username":            username,
 		"password":            "TestPassword123!",
 		"age_confirmation":    true,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 		"public_key":          pub,
 		"wrapped_private_key": priv,
 		"key_derivation_salt": salt,

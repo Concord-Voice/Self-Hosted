@@ -1,11 +1,11 @@
--- 000260_verified_backup_emails.up.sql
+-- 000264_verified_backup_emails.up.sql
 -- Add verified backup addresses and primary email reservations (#108, C5).
 -- Legacy unverified users.backup_email is preserved untouched and never used as a
 -- verified recovery or MFA target.
 
 SET LOCAL lock_timeout = '3s';
 
-CREATE OR REPLACE FUNCTION accountguard_material_user_backup_emails() RETURNS trigger
+CREATE OR REPLACE FUNCTION user_backup_emails_material_guard() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS user_backup_emails (
     normalized_email      VARCHAR(255) NOT NULL,
     mailbox_key           VARCHAR(255) NOT NULL,
     verified_at           TIMESTAMPTZ,
-    matures_at            TIMESTAMPTZ  NOT NULL DEFAULT accountguard_maturity_stamp(),
+    matures_at            TIMESTAMPTZ  NOT NULL DEFAULT (now() + interval '72 hours'),
     maturity_contested_at TIMESTAMPTZ,
     enrolled_at           TIMESTAMPTZ  NOT NULL DEFAULT now(),
     enrol_class           SMALLINT     DEFAULT 2,
@@ -61,12 +61,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_user_backup_emails_verified_norm_email
     ON user_backup_emails (normalized_email)
     WHERE verified_at IS NOT NULL;
 
-CREATE TRIGGER accountguard_material
+CREATE TRIGGER user_backup_emails_material_trigger
     BEFORE INSERT OR UPDATE OF id, user_id, normalized_email, material_version ON user_backup_emails
-    FOR EACH ROW EXECUTE FUNCTION accountguard_material_user_backup_emails();
+    FOR EACH ROW EXECUTE FUNCTION user_backup_emails_material_guard();
 
 ALTER TABLE user_backup_emails
-    ENABLE ALWAYS TRIGGER accountguard_material;
+    ENABLE ALWAYS TRIGGER user_backup_emails_material_trigger;
 
 CREATE TABLE IF NOT EXISTS user_email_reservations (
     id               UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
