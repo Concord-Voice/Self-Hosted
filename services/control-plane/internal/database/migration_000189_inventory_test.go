@@ -21,6 +21,9 @@ const (
 	agMaterial agColumnClass = iota
 	agNonMaterial
 	agVersion
+	// agCoupled is not material, and no write can change it without its sibling
+	// columns: TestMigration000261GuardAndShape covers it.
+	agCoupled
 )
 
 // agColumn classifies one column. Change is a SQL expression for a value that
@@ -112,6 +115,9 @@ var agInventory = map[string]map[string]agColumn{
 		"email_enrol_class":          {Class: agNonMaterial, Change: `3`},
 		"badge_server_id":            {Class: agNonMaterial, Change: `gen_random_uuid()`},
 		"entitlement_version":        {Class: agNonMaterial, Change: `7`},
+		"credential_protocol":        {Class: agCoupled},
+		"credential_descriptor":      {Class: agCoupled},
+		"credential_generation":      {Class: agCoupled},
 	},
 	"user_mfa_totp": agMerge(agFactorCommon(), map[string]agColumn{
 		"user_id":           {Class: agMaterial, Change: `$2`},
@@ -238,6 +244,9 @@ func TestMigration000189_MaterialClassificationMatchesTrigger(t *testing.T) {
 		}
 		for _, col := range agSortedKeys(agInventory[table]) {
 			spec := agInventory[table][col]
+			if spec.Class == agCoupled {
+				continue
+			}
 			t.Run(table+"."+col, func(t *testing.T) {
 				agSavepoint(t, f.Tx, func() {
 					// RETURNING sees the new row, so a column that moves the key
