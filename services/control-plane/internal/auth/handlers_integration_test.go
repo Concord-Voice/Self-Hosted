@@ -51,6 +51,8 @@ func registerPayload() map[string]interface{} {
 		"username":            "newuser",
 		"password":            testPassword,
 		"age_confirmation":    true,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 		"public_key":          pub,
 		"wrapped_private_key": priv,
 		"key_derivation_salt": salt,
@@ -387,6 +389,8 @@ func TestRegisterMissingE2EEKeys(t *testing.T) {
 		"username":         "nokeysuser",
 		"password":         testPassword,
 		"age_confirmation": true,
+		"terms_accepted":   true,
+		"privacy_accepted": true,
 	}
 	w := ts.DoRequest("POST", pathRegister, payload, nil)
 
@@ -1514,6 +1518,8 @@ func TestChangeRegistrationEmail_EmailAlreadyRegistered(t *testing.T) {
 		"username":            "pendingreguser",
 		"password":            testPassword,
 		"age_confirmation":    true,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 		"public_key":          pub,
 		"wrapped_private_key": priv,
 		"key_derivation_salt": salt,

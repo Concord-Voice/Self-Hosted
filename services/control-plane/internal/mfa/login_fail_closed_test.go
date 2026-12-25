@@ -627,7 +627,7 @@ type emailSend struct {
 
 func newEmailSend(t *testing.T, environment string, extra ...scriptedAnswer) *emailSend {
 	t.Helper()
-	answers := append(extra, scriptedAnswer{match: "SELECT email FROM users", values: []driver.Value{"email-fixture@example.test"}})
+	answers := append(extra, scriptedAnswer{match: "SELECT email_mfa_enabled, email_mfa_target_id::text, email FROM users", values: []driver.Value{false, nil, "email-fixture@example.test"}})
 	h, redisClient := scriptedHandler(t, &mfaEventDB{}, environment, answers...)
 	token, jti := loginChallenge(t, h)
 	require.NoError(t, redisClient.Set(context.Background(), fmt.Sprintf(redisKeyEmailSmsEnabledEmail, enrollUser), "1", 0).Err())
@@ -1476,7 +1476,7 @@ func TestWebAuthnVerifyInlineBeginFailsWhenItCannotBuildTheUser(t *testing.T) {
 func TestWebAuthnVerifyInlineBeginFailsWhenItCannotStoreTheSession(t *testing.T) {
 	h, redisClient := scriptedHandler(t, &mfaEventDB{}, "test",
 		scriptedAnswer{match: "SELECT credential_id, public_key", values: []driver.Value{
-			[]byte("cred-id"), []byte("pub-key"), []byte("aaguid"), int64(0), []byte("{usb}"),
+			[]byte("cred-id"), []byte("pub-key"), []byte("aaguid"), int64(0), []byte("{usb}"), false, false,
 		}})
 	h.webauthn, _ = NewWebAuthnService("webauthn.io", "test", []string{"https://webauthn.io"})
 	redisClient.AddHook(failKeyHook{name: "set", prefix: "mfa_inline_purpose_session:"})
@@ -1530,7 +1530,7 @@ func TestWebAuthnVerifyInlineFinishRefusesAMalformedAssertion(t *testing.T) {
 func TestBeginWebAuthnLoginFailsWhenItCannotStoreTheSession(t *testing.T) {
 	h, redisClient := scriptedHandler(t, &mfaEventDB{}, "test",
 		scriptedAnswer{match: "SELECT credential_id, public_key", values: []driver.Value{
-			[]byte("cred-id"), []byte("pub-key"), []byte("aaguid"), int64(0), []byte("{usb}"),
+			[]byte("cred-id"), []byte("pub-key"), []byte("aaguid"), int64(0), []byte("{usb}"), false, false,
 		}})
 	h.webauthn, _ = NewWebAuthnService("webauthn.io", "test", []string{"https://webauthn.io"})
 	redisClient.AddHook(failKeyHook{name: "set", prefix: "mfa_webauthn_session:"})

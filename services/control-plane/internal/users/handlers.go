@@ -292,7 +292,7 @@ func (h *Handler) GetMe(c *gin.Context) {
 	err := h.db.QueryRowContext(c.Request.Context(),
 		`SELECT u.id, u.email, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
 		        COALESCE(u.links, '[]'::jsonb),
-		        u.email_verified, u.age_verified, u.created_at, u.updated_at,
+		        u.email_verified, u.age_verified, u.setup_completed_at IS NULL, u.created_at, u.updated_at,
 		        u.username_changed_at, u.badge_server_id,
 		        sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 		 FROM users u
@@ -314,6 +314,7 @@ func (h *Handler) GetMe(c *gin.Context) {
 		&user.Links,
 		&user.EmailVerified,
 		&user.AgeVerified,
+		&user.MFASetupRequired,
 		&user.CreatedAt,
 		&user.UpdatedAt,
 		&user.UsernameChangedAt,
@@ -368,7 +369,7 @@ func (h *Handler) GetPublicProfile(c *gin.Context) {
 	err = h.db.QueryRowContext(c.Request.Context(),
 		`SELECT u.id, u.email, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
 		        COALESCE(u.links, '[]'::jsonb),
-		        u.email_verified, u.age_verified, u.created_at, u.updated_at,
+		        u.email_verified, u.age_verified, (u.id = $2 AND u.setup_completed_at IS NULL), u.created_at, u.updated_at,
 		        sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 		 FROM users u
 		 LEFT JOIN privacy_settings ps ON ps.user_id = u.id
@@ -404,6 +405,7 @@ func (h *Handler) GetPublicProfile(c *gin.Context) {
 		&user.Links,
 		&user.EmailVerified,
 		&user.AgeVerified,
+		&user.MFASetupRequired,
 		&user.CreatedAt,
 		&user.UpdatedAt,
 		&badgeMemberServerID,

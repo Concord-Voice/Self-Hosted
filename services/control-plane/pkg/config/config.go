@@ -364,6 +364,9 @@ type Config struct {
 	MFAEncryptionKeysRetired string   // Retired decrypt-only keys during a rotation window: "1:<hex64>,2:<hex64>" (normally empty)
 	WebAuthnRPID             string   // Relying Party ID (domain, e.g. "concordvoice.chat")
 	WebAuthnRPOrigins        []string // Allowed origins for WebAuthn (e.g. "https://concordvoice.chat")
+	RequireMFAAtSignup       bool     // REQUIRE_MFA_AT_SIGNUP: true by default on saas, false by default on self-hosted
+	TermsURL                 string   // TERMS_URL: public HTTPS Terms of Service URL
+	PrivacyPolicyURL         string   // PRIVACY_POLICY_URL: public HTTPS Privacy Policy URL
 	PhoneMFA                 PhoneMFAConfig
 
 	// Admin console (#1688). AdminConsoleEnabled gates the entire platform-admin
@@ -580,6 +583,15 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	instanceType := getEnv("INSTANCE_TYPE", "saas")
+	requireMFAAtSignup, err := loadRequireMFAAtSignup(os.LookupEnv, instanceType)
+	if err != nil {
+		return nil, err
+	}
+	termsURL, privacyPolicyURL, err := loadLegalPolicyURLs(os.LookupEnv, instanceType)
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
 		WSEventBudget: wsEventBudget,
@@ -623,7 +635,7 @@ func Load() (*Config, error) {
 		SpaPrereleaseVersion:      getEnv("SPA_PRERELEASE_VERSION", ""),
 		SpaConfigFile:             getEnv("SPA_CONFIG_FILE", ""),
 		PublicMediaBaseURL:        strings.TrimRight(getEnv("PUBLIC_MEDIA_BASE_URL", ""), "/"),
-		InstanceType:              getEnv("INSTANCE_TYPE", "saas"),
+		InstanceType:              instanceType,
 		ServerVersion:             getEnv("SERVER_VERSION", "dev"),
 		ReleasesDir:               getEnv("RELEASES_DIR", ""),
 		SMTPHost:                  getEnv("SMTP_HOST", ""),
@@ -636,6 +648,9 @@ func Load() (*Config, error) {
 		MFAEncryptionKeysRetired:  getEnv("MFA_ENCRYPTION_KEYS_RETIRED", ""),
 		WebAuthnRPID:              getEnv("WEBAUTHN_RP_ID", "localhost"),
 		WebAuthnRPOrigins:         parseOrigins(getEnv("WEBAUTHN_RP_ORIGINS", "http://localhost:3001")),
+		RequireMFAAtSignup:        requireMFAAtSignup,
+		TermsURL:                  termsURL,
+		PrivacyPolicyURL:          privacyPolicyURL,
 		PhoneMFA:                  phoneMFA,
 		// Admin console (#1688) — dormant by default; the dev RP defaults point at
 		// https-localhost (the console requires Secure for the __Host- session
@@ -1628,30 +1643,13 @@ func (c *Config) validateProduction() error {
 		// for self-hosted / dev. In production we require BOTH a credential
 		// AND the repo slug; either alone is a misconfiguration that
 		// silently degrades to the log-only stub.
-		{c.GitHubFeedback.Token == "" && c.GitHubFeedback.AppKey == nil,
+		{c.feedbackCredentialMissing(),
 			"FEEDBACK_PAT or the FEEDBACK_APP_* variables must be set in production. Without them the feedback handler falls back to a log-only stub and no GitHub issues are filed. Use a GitHub App, or a fine-scoped PAT, with `issues:write` on the feedback repo only."},
 		{c.GitHubFeedback.Repo == "",
 			"FEEDBACK_REPO must be set in production. Format: 'owner/repo' (e.g. 'Concord-Voice/Feedback')."},
-		// Shape-validate the slug — a malformed FEEDBACK_REPO (missing slash,
-		// empty segment, embedded whitespace, extra path component) builds a
-		// bad GitHub issues URL and yields per-request 502s rather than a
-		// fatal-exit at startup. Mirrors the rigor of the MEDIA_PLANE_URL
-		// guard above (parse-then-validate, not just an empty check).
-		// (#158 review, PR #1547.) The empty case is caught by the row above,
-		// so this only fires for non-empty-but-malformed values.
-		{c.GitHubFeedback.Repo != "" && !feedbackRepoHasValidShape(c.GitHubFeedback.Repo),
+		{c.feedbackRepoMalformed(),
 			"FEEDBACK_REPO must be a valid 'owner/repo' slug (exactly one '/', both segments non-empty, no whitespace). Example: 'Concord-Voice/Feedback'."},
-		// #1688 — admin WebAuthn relying party. Guarded ONLY when the admin console
-		// is enabled (ADMIN_CONSOLE_ENABLED=true): #1688 ships the surface dormant,
-		// so an un-enabled console requires no admin config (avoids breaking prod
-		// deploys with a not-yet-needed var). When enabled, the console is a browser
-		// RP; an empty OR still-default-"localhost" RP ID, or an empty origin set,
-		// silently mis-scopes every admin ceremony — so both are required and the
-		// dev default must be overridden. ADMIN_WEBAUTHN_ALLOWED_AAGUIDS is ALSO
-		// required when enabled: checkAAGUID is fail-closed (an empty list rejects
-		// every authenticator), so an enabled console with no AAGUIDs would silently
-		// brick enrollment — guard it loudly at startup instead (Gitar #1703).
-		{c.AdminConsoleEnabled && (c.AdminWebAuthnRPID == "" || c.AdminWebAuthnRPID == "localhost"),
+		{c.adminWebAuthnRPIDInvalid(),
 			"ADMIN_WEBAUTHN_RP_ID must be set to a real admin host in production when ADMIN_CONSOLE_ENABLED=true (not the 'localhost' dev default). The admin console's WebAuthn relying party must not share the user-facing WEBAUTHN_RP_ID."},
 		// #2306 — Apple SSO authorization uses the fixed Worker-bridge
 		// callback (the registered Apple Services ID Return URL). Without
@@ -1670,6 +1668,8 @@ func (c *Config) validateProduction() error {
 			"CF_ACCESS_AUD must be set when ADMIN_CONSOLE_ENABLED=true — it is the Cloudflare Access audience tag the origin verifies; an empty AUD would accept any Access token (CWE-287)."},
 		{c.AdminConsoleEnabled && !strings.HasPrefix(c.CFAccessTeamDomain, httpsPrefix),
 			"CF_ACCESS_TEAM_DOMAIN must be the https Cloudflare Access team domain (JWKS + issuer source) when ADMIN_CONSOLE_ENABLED=true."},
+		{!IsSelfHostedInstance(c.InstanceType) && !c.RequireMFAAtSignup,
+			"REQUIRE_MFA_AT_SIGNUP must be true in production on SaaS deployments."},
 		// #1303 — redemption admin token. An UNSET token is allowed in
 		// production (it simply disables the HTTP code-generation endpoint;
 		// codes can still be issued via the CLI). But a SET-yet-weak token is a
@@ -1704,6 +1704,18 @@ func (c *Config) validateProduction() error {
 	}
 
 	return nil
+}
+
+func (c *Config) feedbackCredentialMissing() bool {
+	return c.GitHubFeedback.Token == "" && c.GitHubFeedback.AppKey == nil
+}
+
+func (c *Config) feedbackRepoMalformed() bool {
+	return c.GitHubFeedback.Repo != "" && !feedbackRepoHasValidShape(c.GitHubFeedback.Repo)
+}
+
+func (c *Config) adminWebAuthnRPIDInvalid() bool {
+	return c.AdminConsoleEnabled && (c.AdminWebAuthnRPID == "" || c.AdminWebAuthnRPID == "localhost")
 }
 
 // validateAttestation checks attestation-specific production guards.

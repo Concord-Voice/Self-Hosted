@@ -448,7 +448,8 @@ func validProductionConfig() *Config { // #nosec G101 -- test fixture with fake 
 		JWTSecret:        "real-production-jwt-secret", //nolint:gosec // G101 false positive: test fixture, not a real secret
 		DatabaseURL:      dbURL,
 		RedisURL:         redisURL,
-		MFAEncryptionKey: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		MFAEncryptionKey:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		RequireMFAAtSignup: true,
 		StorageSecretKey: "real-minio-secret",
 		StorageAccessKey: "real-minio-access",
 		StorageEndpoint:  "minio:9000",

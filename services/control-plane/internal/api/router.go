@@ -1231,7 +1231,10 @@ func NewRouter(
 	authHandler.SetEmailService(emailSvc)
 	authHandler.SetRecoveryLegacyCode(!cfg.RecoveryLegacyCodeDisabled)
 	authHandler.SetCredentialFence(credFence)
+	authHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)
 	authHandler.SetAuthorityConfigured(dependencies.AuthorityConfigured)
+	mfaHandler.SetCredFence(credFence)
+	mfaHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)
 	authHandler.SetKeyRevocationBroadcaster(websocket.KeyRevocationBroadcaster(hub))
 	authHandler.SetInitialDistributorChecker(rbacResolver.CanDistributeChannelKeyTx)
 	// Wire cross-references (breaks circular init dependency)
@@ -1733,6 +1736,26 @@ func NewRouter(
 				mfaHandler.SendEmailMFACode,
 			)
 
+			// Passkey discoverable UV login (#109)
+			authRoutes.POST("/passkey/begin",
+				middleware.RateLimitByIPFailClosed(redis, 20, 1*time.Minute),
+				mfaHandler.PasskeyLoginBegin,
+			)
+			authRoutes.POST("/passkey/finish",
+				middleware.RateLimitByIPFailClosed(redis, 20, 1*time.Minute),
+				mfaHandler.PasskeyLoginFinish,
+			)
+
+			// Sessionless backup email self-removal (T2b, #108)
+			authRoutes.POST("/backup-email/remove/begin",
+				middleware.RateLimitByIPFailClosed(redis, 5, 15*time.Minute),
+				mfaHandler.SelfRemoveBackupEmailBegin,
+			)
+			authRoutes.POST("/backup-email/remove/confirm",
+				middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
+				mfaHandler.SelfRemoveBackupEmailConfirm,
+			)
+
 			authRoutes.POST("/mfa/phone/send",
 				middleware.RateLimitByIPFailClosed(redis, 3, 15*time.Minute),
 				mfa.PhoneRequestSource,
@@ -2050,8 +2073,12 @@ func NewRouter(
 		}
 
 		// ── Verified routes (email must be verified) ──────────────────
-		protected := authRequired.Group("/")
-		protected.Use(middleware.RequireVerifiedEmail())
+		verified := authRequired.Group("/")
+		verified.Use(middleware.RequireVerifiedEmail())
+		protected := verified.Group("/")
+		if cfg.RequireMFAAtSignup {
+			protected.Use(middleware.RequireSetupCompleted(db))
+		}
 		{
 			// The media plane records an exact A1 candidate before its A2
 			// promotion. The handler itself requires the service-hop proof;
@@ -2256,8 +2283,8 @@ func NewRouter(
 				adminDirectory.POST("/servers/:id/reinstate", directoryHandler.AdminReinstateServer)
 			}
 
-			// MFA management routes (authenticated)
-			mfaRoutes := protected.Group("/mfa")
+			// MFA management routes (authenticated; accessible while setup_completed_at IS NULL)
+			mfaRoutes := verified.Group("/mfa")
 			{
 				mfaRoutes.GET("/status",
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
@@ -2371,6 +2398,28 @@ func NewRouter(
 					mfaHandler.SetBackupEmail,
 				)
 
+				// Verified backup emails (#108) and Postgres email-MFA target (#110)
+				mfaRoutes.GET("/backup-emails",
+					middleware.RateLimitByUser(redis, 20, 1*time.Minute),
+					mfaHandler.ListBackupEmails,
+				)
+				mfaRoutes.POST("/backup-emails",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					mfaHandler.AddBackupEmail,
+				)
+				mfaRoutes.POST("/backup-emails/:id/verify",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					mfaHandler.VerifyBackupEmail,
+				)
+				mfaRoutes.DELETE("/backup-emails/:id",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					mfaHandler.DeleteBackupEmail,
+				)
+				mfaRoutes.PUT("/email-target",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					mfaHandler.SetEmailMFATarget,
+				)
+
 				// Recovery key management
 				mfaRoutes.PUT(routeRecoveryKey,
 					middleware.RateLimitByUser(redis, 3, 1*time.Minute),
@@ -2449,6 +2498,16 @@ func NewRouter(
 				userRoutes.PATCH("/me",
 					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
 					usersHandler.UpdateMe,
+				)
+
+				// Primary email change (#108)
+				userRoutes.POST("/me/email/begin",
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					mfaHandler.ChangePrimaryEmailBegin,
+				)
+				userRoutes.POST("/me/email/confirm",
+					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
+					mfaHandler.ChangePrimaryEmailConfirm,
 				)
 
 				// Get E2EE keys (for password change re-wrapping)

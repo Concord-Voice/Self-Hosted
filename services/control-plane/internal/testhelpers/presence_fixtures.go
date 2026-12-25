@@ -19,8 +19,8 @@ func CreateUser(t *testing.T, db *sql.DB) uuid.UUID {
 	t.Helper()
 	id := uuid.New()
 	_, err := db.Exec(
-		`INSERT INTO users (id, email, username, password_hash, age_verified, email_verified)
-		 VALUES ($1, $2 || '@test.local', 'u_' || left($2, 8), 'x', true, true)`,
+		`INSERT INTO users (id, email, username, password_hash, age_verified, email_verified, setup_completed_at)
+		 VALUES ($1, $2 || '@test.local', 'u_' || left($2, 8), 'x', true, true, NOW())`,
 		id, id.String(),
 	)
 	require.NoError(t, err)

@@ -316,6 +316,7 @@ type Handler struct {
 	keyBroadcaster            keyrotation.Broadcaster
 	initialDistributorChecker keyrotation.InitialDistributorChecker
 	securityEvents            securityevent.Emitter
+	requireMFAAtSignup        bool
 	theftRetryMu              sync.Mutex
 	theftRetries              map[string][]*tokenTheftRetryTask
 	recoveryQueue             chan recoveryJob
@@ -531,6 +532,19 @@ func (h *Handler) SetMFAChecker(checker MFAChecker) {
 	h.mfaChecker = checker
 }
 
+type passkeyLoginTokenVerifier interface {
+	VerifyPasskeyLoginToken(ctx context.Context, rawToken, expectedUserID, expectedEpoch string) error
+}
+
+// SetRequireMFAAtSignup configures whether newly promoted accounts start with
+// setup_completed_at = NULL (#110).
+func (h *Handler) SetRequireMFAAtSignup(required bool) {
+	h.requireMFAAtSignup = required
+	if h.pending != nil {
+		h.pending.SetRequireMFAAtSignup(required)
+	}
+}
+
 // DefaultMethodReader returns the advisory default_method for an MFA challenge
 // that offers these methods, or "" for none. Production wires
 // stepup.DefaultMethodReader in router.go; internal/auth cannot import
@@ -567,6 +581,8 @@ type RegisterRequest struct {
 	Username          string `json:"username" binding:"required,min=3,max=50"`
 	Password          string `json:"password" binding:"required"` // #nosec G117 -- False positive: request field, not stored secret
 	AgeConfirmation   bool   `json:"age_confirmation" binding:"required"`
+	TermsAccepted     bool   `json:"terms_accepted"`
+	PrivacyAccepted   bool   `json:"privacy_accepted"`
 	PublicKey         string `json:"public_key" binding:"required"`          // base64 encoded SPKI
 	WrappedPrivateKey string `json:"wrapped_private_key" binding:"required"` // base64 encoded
 	KeyDerivationSalt string `json:"key_derivation_salt" binding:"required"` // base64 encoded
@@ -601,14 +617,18 @@ func bindRegisterRequest(c *gin.Context, req *RegisterRequest) error {
 
 // LoginRequest represents login payload
 type LoginRequest struct {
-	Email      string `json:"email" binding:"required,email"`
-	Password   string `json:"password" binding:"required"` // #nosec G117 -- False positive: request field, not stored secret
-	RememberMe *bool  `json:"remember_me"`                 // nil defaults to true for backward compat
+	Email        string `json:"email" binding:"required,email"`
+	Password     string `json:"password" binding:"required"` // #nosec G117 -- False positive: request field, not stored secret
+	RememberMe   *bool  `json:"remember_me"`                 // nil defaults to true for backward compat
+	PasskeyToken string `json:"passkey_token"`               // #nosec G101 -- short-lived single-use passkey assertion proof
 }
 
 func (h *Handler) validateRegistration(req *RegisterRequest) error {
 	if !req.AgeConfirmation {
 		return fmt.Errorf("You must be at least 16 years old to create an account") //nolint:staticcheck // ST1005: user-facing message rendered directly in UI
+	}
+	if !req.TermsAccepted || !req.PrivacyAccepted {
+		return fmt.Errorf("You must accept the Terms of Service and Privacy Policy to create an account") //nolint:staticcheck // ST1005: user-facing message rendered directly in UI
 	}
 	if err := ValidateUsername(req.Username); err != nil {
 		return err
@@ -786,6 +806,8 @@ func (h *Handler) Register(c *gin.Context) {
 			KeyDerivationSalt: salt,
 			KeyDerivationAlg:  req.KeyDerivationAlg,
 			PublicKey:         publicKey,
+			TermsAccepted:     req.TermsAccepted,
+			PrivacyAccepted:   req.PrivacyAccepted,
 		},
 		req.Password,
 	)
@@ -1510,10 +1532,11 @@ func (h *Handler) writeConfirmSuccess(c *gin.Context, access, refresh, sessionID
 		"expires_in":    900,
 		"remember_me":   true,
 		"user": gin.H{
-			"id":             u.id,
-			"username":       u.username,
-			"email":          u.email,
-			"email_verified": true,
+			"id":                 u.id,
+			"username":           u.username,
+			"email":              u.email,
+			"email_verified":     true,
+			"mfa_setup_required": h.requireMFAAtSignup,
 		},
 	})
 }
@@ -2009,6 +2032,22 @@ func resolveRememberMe(req *LoginRequest) bool {
 	return true
 }
 
+func (h *Handler) handlePasswordLoginDisabled(ctx context.Context, c *gin.Context, userID string) {
+	providers, perr := h.listSSOProviders(ctx, userID)
+	if perr != nil {
+		h.log.Error("Failed to list SSO providers", "error", perr, "user_id", userID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "sso_provider_lookup_failed"})
+		return
+	}
+	if len(providers) == 0 {
+		h.log.Error("Login dead-end: password disabled but no SSO identities linked",
+			"user_id", userID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "sso_account_misconfigured"})
+		return
+	}
+	c.JSON(http.StatusForbidden, gin.H{"error_code": "account_uses_sso", "providers": providers})
+}
+
 // Login authenticates a user and issues access and refresh tokens.
 func (h *Handler) Login(c *gin.Context) {
 	var req LoginRequest
@@ -2048,35 +2087,7 @@ func (h *Handler) Login(c *gin.Context) {
 	// password form for the SSO button. Does NOT engage the lockout counter —
 	// lockout is for password-credential-bruteforce, not user-error.
 	if EffectivePasswordLoginDisabled(h.instanceType, user.PasswordLoginDisabled) {
-		providers, perr := h.listSSOProviders(ctx, user.ID)
-		if perr != nil {
-			// Differentiate from "no providers linked" (an impossible-state
-			// data integrity issue) so the renderer can render an actionable
-			// "could not load options" message rather than an empty SSO
-			// button list. Returning an empty providers array on transient DB
-			// failure would dead-end the user with no recoverable UX.
-			h.log.Error("Failed to list SSO providers", "error", perr, "user_id", user.ID)
-			c.JSON(http.StatusInternalServerError, gin.H{"error_code": "sso_provider_lookup_failed"})
-			return
-		}
-		if len(providers) == 0 {
-			// Data-integrity violation: password_login_disabled = true with no // pragma: allowlist secret
-			// SSO identities means the user has no working authentication path.
-			// The API surface (PatchSecurity, DeleteSSOIdentity) refuses
-			// transitions that would create this state, so reaching here implies
-			// direct DB mutation, a buggy migration, or a race that bypassed the
-			// row-lock. Surface as 500 with a distinct error_code so observability
-			// captures it and the renderer can render an actionable "contact
-			// support" message (the renderer's defensive isEmpty branch shows
-			// "try again in a moment" wording, which is misleading for a
-			// persistent fault — this branch routes around it via a distinct
-			// error_code that the renderer maps to a contact-support message).
-			h.log.Error("Login dead-end: password disabled but no SSO identities linked",
-				"user_id", user.ID)
-			c.JSON(http.StatusInternalServerError, gin.H{"error_code": "sso_account_misconfigured"})
-			return
-		}
-		c.JSON(http.StatusForbidden, gin.H{"error_code": "account_uses_sso", "providers": providers})
+		h.handlePasswordLoginDisabled(ctx, c, user.ID)
 		return
 	}
 
@@ -2097,7 +2108,16 @@ func (h *Handler) Login(c *gin.Context) {
 	h.clearLoginAttempts(ctx, req.Email)
 	rememberMe := resolveRememberMe(&req)
 
-	if h.mfaChecker != nil && h.handleMFAChallenge(ctx, c, user.ID, rememberMe, loginEpoch, securityevent.AuthPassword) {
+	passkeyVerified := false
+	if req.PasskeyToken != "" {
+		if pv, ok := h.mfaChecker.(passkeyLoginTokenVerifier); ok {
+			if err := pv.VerifyPasskeyLoginToken(ctx, req.PasskeyToken, user.ID, loginEpoch); err == nil {
+				passkeyVerified = true
+			}
+		}
+	}
+
+	if !passkeyVerified && h.mfaChecker != nil && h.handleMFAChallenge(ctx, c, user.ID, rememberMe, loginEpoch, securityevent.AuthPassword) {
 		return
 	}
 
@@ -2167,12 +2187,12 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 	var credEpoch sql.NullString
 	if err := tx.QueryRowContext(ctx,
 		`SELECT id, email, username, password_hash, display_name, bio, avatar_url, COALESCE(links, '[]'::jsonb),
-		        email_verified, age_verified, created_at, updated_at, password_login_disabled, disabled, credential_epoch
+		        email_verified, age_verified, setup_completed_at IS NULL, created_at, updated_at, password_login_disabled, disabled, credential_epoch
 		 FROM users WHERE id = $1`, userID,
 	).Scan(
 		&user.ID, &user.Email, &user.Username, &user.PasswordHash,
 		&user.DisplayName, &user.Bio, &user.AvatarURL, &user.Links,
-		&user.EmailVerified, &user.AgeVerified,
+		&user.EmailVerified, &user.AgeVerified, &user.MFASetupRequired,
 		&user.CreatedAt, &user.UpdatedAt, &user.PasswordLoginDisabled, &user.Disabled, &credEpoch,
 	); err != nil {
 		h.log.Error("Failed to lock user for login mint", "error", err)
@@ -4023,6 +4043,15 @@ func (h *Handler) processRecoveryBegin(job recoveryJob) {
 	err := h.db.QueryRowContext(ctx,
 		`SELECT id FROM users WHERE LOWER(email) = LOWER($1)`, job.addr,
 	).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = h.db.QueryRowContext(ctx,
+			`SELECT user_id FROM user_backup_emails
+			 WHERE normalized_email = LOWER(TRIM($1))
+			   AND verified_at IS NOT NULL
+			   AND maturity_contested_at IS NULL
+			   AND matures_at <= NOW()`, job.addr,
+		).Scan(&userID)
+	}
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return

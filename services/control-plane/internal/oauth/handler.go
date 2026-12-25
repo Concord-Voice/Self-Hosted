@@ -48,7 +48,8 @@ type HandlerDeps struct {
 	Log *logger.Logger
 	// AuditIPKey keys the HMAC that pseudonymizes client IPs in audit events.
 	// HKDF-derived from JWTSecret at wiring time — see buildOAuthHandler.
-	AuditIPKey []byte
+	AuditIPKey         []byte
+	RequireMFAAtSignup bool
 	// AuthorityConfigured makes SSO sign-up write the registration marker, so
 	// the new account may later enroll its key with the account authority.
 	// True only while the authority client is configured.
@@ -316,12 +317,27 @@ type createSSOUserParams struct {
 //   - "binding_insert_failed"       → 500
 //   - "sso_identity_insert_failed"  → 500
 func (h *Handler) createSSOUser(ctx context.Context, tx *sql.Tx, p *createSSOUserParams) (userID, errCode string, err error) {
+	if err = auth.AcquireEmailAddressLockTx(ctx, tx, p.Info.ProviderEmail); err != nil {
+		return "", "user_create_failed", err
+	}
+	if err = auth.CheckAddressAvailableTx(ctx, tx, p.Info.ProviderEmail, "", ""); err != nil {
+		if errors.Is(err, auth.ErrEmailAddressTaken) {
+			return "", "email_taken", err
+		}
+		return "", "user_create_failed", err
+	}
+	var setupCompletedAt any
+	if !h.deps.RequireMFAAtSignup {
+		setupCompletedAt = time.Now().UTC()
+	}
+	now := time.Now().UTC()
 	err = tx.QueryRowContext(ctx,
 		`INSERT INTO users (email, username, password_hash, email_verified,
-		                    password_login_disabled, trust_sso_security)
-		 VALUES ($1, $2, $3, TRUE, TRUE, FALSE)
+		                    password_login_disabled, trust_sso_security,
+		                    setup_completed_at, terms_accepted_at, privacy_accepted_at)
+		 VALUES ($1, $2, $3, TRUE, TRUE, FALSE, $4, $5, $5)
 		 RETURNING id::text`,
-		p.Info.ProviderEmail, p.Username, p.Hash,
+		p.Info.ProviderEmail, p.Username, p.Hash, setupCompletedAt, now,
 	).Scan(&userID)
 	if err != nil {
 		// Translate UNIQUE violations to a stable error_code so the caller can
@@ -938,6 +954,8 @@ type completeRegistrationRequest struct {
 	WrappedPrivateKey string `json:"wrapped_private_key" binding:"required"`     // base64
 	KeyDerivationSalt string `json:"key_derivation_salt" binding:"required"`     // base64
 	PublicKey         string `json:"public_key" binding:"required"`              // base64
+	TermsAccepted     bool   `json:"terms_accepted"`
+	PrivacyAccepted   bool   `json:"privacy_accepted"`
 }
 
 // CompleteRegistration finalizes a new SSO-registered user.
@@ -965,6 +983,14 @@ func (h *Handler) CompleteRegistration(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+		return
+	}
+
+	if !req.TermsAccepted || !req.PrivacyAccepted {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error_code": "terms_required",
+			"detail":     "You must accept the Terms of Service and Privacy Policy to create an account.",
+		})
 		return
 	}
 
@@ -1063,10 +1089,11 @@ func (h *Handler) CompleteRegistration(c *gin.Context) {
 	auth.SetRefreshCookie(c, refresh, 60*60*24*30)
 	c.Header(middleware.SessionIDHeader, sessionID)
 	c.JSON(http.StatusCreated, gin.H{
-		"access_token":  access,
-		"refresh_token": refresh,
-		"session_id":    sessionID,
-		"remember_me":   true,
+		"access_token":       access,
+		"refresh_token":      refresh,
+		"session_id":         sessionID,
+		"remember_me":        true,
+		"mfa_setup_required": h.deps.RequireMFAAtSignup,
 	})
 }
 

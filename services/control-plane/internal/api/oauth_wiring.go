@@ -119,14 +119,14 @@ func buildOAuthHandler(
 	}
 
 	return oauth.NewHandler(oauth.HandlerDeps{
-		Registry:    registry,
-		Redis:       redisClient,
-		DB:          db,
-		AuthHandler: authHandler,
-		CFKV:        kvBridge,
-		Log:         log,
-		AuditIPKey:  auditIPKey,
-
+		Registry:            registry,
+		Redis:               redisClient,
+		DB:                  db,
+		AuthHandler:         authHandler,
+		CFKV:                kvBridge,
+		Log:                 log,
+		AuditIPKey:          auditIPKey,
+		RequireMFAAtSignup:  cfg.RequireMFAAtSignup,
 		AuthorityConfigured: authorityConfigured,
 	})
 }

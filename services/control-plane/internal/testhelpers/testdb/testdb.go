@@ -180,6 +180,21 @@ func CreateUser(t *testing.T, db *sql.DB) uuid.UUID {
 	if err != nil {
 		t.Fatalf("testdb: failed to create user: %v", err)
 	}
+	var hasSetupCompleted bool
+	if err := db.QueryRow(`
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = current_schema()
+			  AND table_name = 'users'
+			  AND column_name = 'setup_completed_at'
+		)`).Scan(&hasSetupCompleted); err != nil {
+		t.Fatalf("testdb: check setup_completed_at column: %v", err)
+	}
+	if hasSetupCompleted {
+		if _, err := db.Exec(`UPDATE users SET setup_completed_at = NOW() WHERE id = $1`, id); err != nil {
+			t.Fatalf("testdb: set setup_completed_at: %v", err)
+		}
+	}
 	return id
 }
 

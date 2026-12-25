@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountguard"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/backuphash"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
@@ -185,9 +186,11 @@ type Handler struct {
 	recoveryCompleter RecoveryCompleter
 	emailSvc          *email.Service
 	environment       string // "development", "staging", "production"
-	securityEvents    securityevent.Emitter
-	permissions       PermissionInvalidator
-	permNotifier      PermissionChangeNotifier
+	securityEvents     securityevent.Emitter
+	permissions        PermissionInvalidator
+	permNotifier       PermissionChangeNotifier
+	credFence          *credepoch.Fence
+	requireMFAAtSignup bool
 }
 
 // Ensure Handler implements Verifier at compile time.
@@ -240,6 +243,17 @@ func (h *Handler) SetPhoneOperations(phone *PhoneOperations) {
 // SetEmailService sets the email service for email-based MFA delivery.
 func (h *Handler) SetEmailService(svc *email.Service) {
 	h.emailSvc = svc
+}
+
+// SetCredFence sets the credential epoch fence used by primary email changes.
+func (h *Handler) SetCredFence(fence *credepoch.Fence) {
+	h.credFence = fence
+}
+
+// SetRequireMFAAtSignup configures whether removing the last possession factor
+// clears users.setup_completed_at.
+func (h *Handler) SetRequireMFAAtSignup(required bool) {
+	h.requireMFAAtSignup = required
 }
 
 // SetPermissionInvalidator injects the permission-cache invalidator the factor
@@ -934,7 +948,30 @@ func (h *Handler) syncMFAFlagsTx(ctx context.Context, tx *sql.Tx, userID string,
 	if err != nil {
 		return err
 	}
-	return h.writeMFAFlagsTx(ctx, tx, userID, inline, es)
+	if err := h.writeMFAFlagsTx(ctx, tx, userID, inline, es); err != nil {
+		return err
+	}
+	if len(inline) > 0 {
+		var wasIncomplete bool
+		if err := tx.QueryRowContext(ctx,
+			`SELECT setup_completed_at IS NULL FROM users WHERE id = $1`, userID,
+		).Scan(&wasIncomplete); err != nil {
+			return fmt.Errorf("read setup_completed_at: %w", err)
+		}
+		if wasIncomplete {
+			now := time.Now().UTC()
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE users SET setup_completed_at = $1 WHERE id = $2 AND setup_completed_at IS NULL`,
+				now, userID,
+			); err != nil {
+				return fmt.Errorf("complete mfa setup: %w", err)
+			}
+			if err := accountguard.MatureSetupCredentialsTx(ctx, tx, userID, now); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // withMFAFactorWriteTx runs write (nil for a flags-only resync) and the flag
@@ -1963,7 +2000,7 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 
 	// Enforce credential limit: 10 total WebAuthn credentials per user
 	credType := req.CredentialType
-	if credType != "platform" {
+	if credType != "platform" && credType != "passkey" {
 		credType = "hardware"
 	}
 	var totalCount int
@@ -1990,14 +2027,21 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 
 	// Set authenticator selection based on credential type
 	var regOpts []webauthn.RegistrationOption
-	if credType == "platform" {
+	switch credType {
+	case "passkey":
+		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
+			RequireResidentKey: protocol.ResidentKeyRequired(),
+			ResidentKey:        protocol.ResidentKeyRequirementRequired,
+			UserVerification:   protocol.VerificationRequired,
+		}))
+	case "platform":
 		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
 			AuthenticatorAttachment: protocol.Platform,
 			RequireResidentKey:      protocol.ResidentKeyRequired(),
 			ResidentKey:             protocol.ResidentKeyRequirementRequired,
 			UserVerification:        protocol.VerificationRequired,
 		}))
-	} else {
+	default:
 		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
 			AuthenticatorAttachment: protocol.CrossPlatform,
 			UserVerification:        protocol.VerificationPreferred,
@@ -2042,10 +2086,11 @@ func storeWebAuthnCredentialTx(ctx context.Context, tx *sql.Tx, userID string, c
 		transports = append(transports, string(t))
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO user_mfa_webauthn (user_id, credential_id, public_key, aaguid, sign_count, credential_name, credential_type, transports, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp())
+		INSERT INTO user_mfa_webauthn (user_id, credential_id, public_key, aaguid, sign_count, credential_name, credential_type, transports, is_passkey, backup_eligible, backup_state, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp())
 	`, userID, credential.ID, credential.PublicKey, credential.Authenticator.AAGUID,
-		credential.Authenticator.SignCount, name, credType, pq.Array(transports)); err != nil {
+		credential.Authenticator.SignCount, name, credType, pq.Array(transports),
+		credType == "passkey", credential.Flags.BackupEligible, credential.Flags.BackupState); err != nil {
 		return fmt.Errorf("store WebAuthn credential: %w", err)
 	}
 	return nil
@@ -2143,7 +2188,7 @@ func (h *Handler) WebAuthnListCredentials(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	rows, err := h.db.QueryContext(ctx, `
-		SELECT id, credential_name, credential_type, created_at, last_used_at
+		SELECT id, credential_name, credential_type, is_passkey, backup_eligible, backup_state, created_at, last_used_at
 		FROM user_mfa_webauthn WHERE user_id = $1 ORDER BY created_at
 	`, userID)
 	if err != nil {
@@ -2157,6 +2202,9 @@ func (h *Handler) WebAuthnListCredentials(c *gin.Context) {
 		ID             string  `json:"id"`
 		CredentialName string  `json:"credential_name"`
 		CredentialType string  `json:"credential_type"`
+		IsPasskey      bool    `json:"is_passkey"`
+		BackupEligible bool    `json:"backup_eligible"`
+		BackupState    bool    `json:"backup_state"`
 		CreatedAt      string  `json:"created_at"`
 		LastUsedAt     *string `json:"last_used_at"`
 	}
@@ -2168,7 +2216,7 @@ func (h *Handler) WebAuthnListCredentials(c *gin.Context) {
 		var ci credInfo
 		var lastUsed sql.NullTime
 		var createdAt time.Time
-		if err := rows.Scan(&ci.ID, &ci.CredentialName, &ci.CredentialType, &createdAt, &lastUsed); err != nil {
+		if err := rows.Scan(&ci.ID, &ci.CredentialName, &ci.CredentialType, &ci.IsPasskey, &ci.BackupEligible, &ci.BackupState, &createdAt, &lastUsed); err != nil {
 			h.log.Error("Failed to read a WebAuthn credential", "user_id", userID, "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedListKeys})
 			return
@@ -2937,9 +2985,13 @@ func (h *Handler) verifyWebAuthnChallenge(ctx context.Context, c *gin.Context, a
 		return false, true
 	}
 
-	credential, err := h.webauthn.FinishLoginWithBytes(user, session, assertion)
+	credential, parsed, err := h.webauthn.FinishLoginWithBytesParsed(user, session, assertion)
 	if err != nil {
 		h.log.Warn("WebAuthn login verification failed", "error", err, "user_id", claims.UserID)
+		return false, false
+	}
+	if !h.checkPasskeyLiveUV(ctx, claims.UserID, credential.ID, parsed) {
+		h.log.Warn("WebAuthn passkey lacked user verification", "user_id", claims.UserID)
 		return false, false
 	}
 	if credential.Authenticator.CloneWarning {
@@ -3117,31 +3169,8 @@ func (h *Handler) SendEmailMFACode(c *gin.Context) {
 		return
 	}
 
-	// Verify user has email MFA enabled
-	enabled, err := h.redis.Exists(ctx, fmt.Sprintf(redisKeyEmailSmsEnabledEmail, claims.UserID)).Result()
-	if err != nil {
-		h.log.Error("Failed to read whether email MFA is enabled", "user_id", claims.UserID, "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendCode})
-		return
-	}
-	if enabled == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Email MFA is not enabled for this account"})
-		return
-	}
-	if !h.emailCodesAllowed() {
-		h.log.Error("Email MFA code requested with no email delivery configured", "user_id", claims.UserID)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgEmailNotConfigured})
-		return
-	}
-
-	if !h.allowDelivery(c, claims, claims.EmailPhoneHardened, false) {
-		return
-	}
-	// Look up user's email
-	var userEmail string
-	if err := h.db.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, claims.UserID).Scan(&userEmail); err != nil {
-		h.log.Error("Failed to read the account email for an MFA code", "user_id", claims.UserID, "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendCode})
+	userEmail, ok := h.resolveEmailMFATarget(ctx, c, claims)
+	if !ok {
 		return
 	}
 
@@ -3161,6 +3190,54 @@ func (h *Handler) SendEmailMFACode(c *gin.Context) {
 		"message":    "Verification code sent to your email",
 		"expires_in": int(emailCodeTTL.Seconds()),
 	})
+}
+
+func (h *Handler) resolveEmailMFATarget(ctx context.Context, c *gin.Context, claims *ChallengeClaims) (string, bool) {
+	// Verify user has email MFA enabled (Postgres primary source; Redis fallback
+	// for legacy rows/tests that predate 000265).
+	var pgEmailEnabled bool
+	var targetID sql.NullString
+	var userEmail string
+	if err := h.db.QueryRowContext(ctx,
+		`SELECT email_mfa_enabled, email_mfa_target_id::text, email FROM users WHERE id = $1`, claims.UserID,
+	).Scan(&pgEmailEnabled, &targetID, &userEmail); err != nil {
+		h.log.Error("Failed to read the account email for an MFA code", "user_id", claims.UserID, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendCode})
+		return "", false
+	}
+	if !pgEmailEnabled {
+		enabled, err := h.redis.Exists(ctx, fmt.Sprintf(redisKeyEmailSmsEnabledEmail, claims.UserID)).Result()
+		if err != nil {
+			h.log.Error("Failed to read whether email MFA is enabled", "user_id", claims.UserID, "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendCode})
+			return "", false
+		}
+		if enabled == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Email MFA is not enabled for this account"})
+			return "", false
+		}
+	}
+	if !h.emailCodesAllowed() {
+		h.log.Error("Email MFA code requested with no email delivery configured", "user_id", claims.UserID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgEmailNotConfigured})
+		return "", false
+	}
+	if !h.allowDelivery(c, claims, claims.EmailPhoneHardened, false) {
+		return "", false
+	}
+	if targetID.Valid && targetID.String != "" {
+		var backupEmail string
+		if err := h.db.QueryRowContext(ctx, `
+			SELECT email FROM user_backup_emails
+			WHERE id = $1 AND user_id = $2
+			  AND verified_at IS NOT NULL
+			  AND maturity_contested_at IS NULL
+			  AND matures_at <= NOW()
+		`, targetID.String, claims.UserID).Scan(&backupEmail); err == nil && backupEmail != "" {
+			userEmail = backupEmail
+		}
+	}
+	return userEmail, true
 }
 
 // newEmailSendOwnerToken mints a per-attempt CSPRNG owner token for
@@ -3399,9 +3476,14 @@ func (h *Handler) WebAuthnVerifyInlineFinish(c *gin.Context) {
 		return
 	}
 
-	credential, err := h.webauthn.FinishLogin(user, session.SessionData, c.Request)
+	credential, parsed, err := h.webauthn.FinishLoginParsed(user, session.SessionData, c.Request)
 	if err != nil {
 		h.log.Warn("WebAuthn inline verify assertion failed", "error", err, "user_id", userID)
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInlineVerificationFailed})
+		return
+	}
+	if !h.checkPasskeyLiveUV(ctx, userID, credential.ID, parsed) {
+		h.log.Warn("WebAuthn inline passkey lacked user verification", "user_id", userID)
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInlineVerificationFailed})
 		return
 	}
@@ -3454,41 +3536,9 @@ func (h *Handler) buildWebAuthnUser(ctx context.Context, userID string) (*WebAut
 	}
 
 	// Load existing credentials for exclusion during registration
-	rows, err := h.db.QueryContext(ctx, `
-		SELECT credential_id, public_key, aaguid, sign_count, transports
-		FROM user_mfa_webauthn WHERE user_id = $1
-	`, userID)
+	creds, err := loadWebAuthnCredentials(ctx, h.db, userID, false)
 	if err != nil {
-		return nil, fmt.Errorf("fetch credentials: %w", err)
-	}
-	defer rows.Close() //nolint:errcheck
-
-	// A row it cannot read is an error, not an omission: the list is the
-	// login allow-list and the registration exclusion list, and a key missing
-	// from the second can be registered twice.
-	var creds []webauthn.Credential
-	for rows.Next() {
-		var credID, pubKey, aaguid []byte
-		var signCount int64
-		var transports []string
-		if err := rows.Scan(&credID, &pubKey, &aaguid, &signCount, pq.Array(&transports)); err != nil {
-			return nil, fmt.Errorf("read credential: %w", err)
-		}
-		cred := webauthn.Credential{
-			ID:        credID,
-			PublicKey: pubKey,
-			Authenticator: webauthn.Authenticator{
-				AAGUID:    aaguid,
-				SignCount: uint32(signCount), //nolint:gosec // sign count won't overflow uint32
-			},
-		}
-		for _, t := range transports {
-			cred.Transport = append(cred.Transport, protocol.AuthenticatorTransport(t))
-		}
-		creds = append(creds, cred)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list credentials: %w", err)
+		return nil, err
 	}
 
 	return &WebAuthnUser{
@@ -4166,16 +4216,8 @@ func (h *Handler) activateEmailSmsMethods(ctx context.Context, userID, tokenEpoc
 	}
 
 	es := h.readEmailSmsForSync(ctx, userID).withKnownOn(verified)
-	if err := h.withMFAFactorWriteTx(ctx, userID, es, func(tx *sql.Tx) error {
-		if _, err := guardEnrollmentTx(ctx, tx, userID, tokenEpoch); err != nil {
-			return err
-		}
-		inline, err := stepup.InlineMFAMethods(ctx, tx, userID)
-		if err == nil && len(inline) == 0 {
-			err = errNoInlineFactor
-		}
-		return err
-	}); err != nil {
+	if err := h.commitEmailSmsActivationTx(ctx, userID, tokenEpoch, verified, es); err != nil {
+		h.log.Error("Failed to update MFA flags after email/sms enable", "error", err)
 		h.withdrawEmailSmsMethods(ctx, userID, owner, added)
 		return err
 	}
@@ -4335,16 +4377,12 @@ func (h *Handler) EmailSmsDisable(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "MFA service temporarily unavailable"})
 		return
 	}
-	keys := []string{
-		fmt.Sprintf(redisKeyEmailSmsEnabled, userID, "email"),
-		fmt.Sprintf(redisKeyEmailSmsSetup, userID, "email"),
+	if err := h.clearEmailMFAFlagTx(ctx, tx, userID, req.Method); err != nil {
+		h.log.Error("Failed to clear email MFA flag", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableEmailSms})
+		return
 	}
-	if req.Method == "" {
-		keys = append(keys,
-			fmt.Sprintf(redisKeyEmailSmsEnabled, userID, "sms"),
-			fmt.Sprintf(redisKeyEmailSmsSetup, userID, "sms"),
-		)
-	}
+	keys := emailSmsDisableRedisKeys(userID, req.Method)
 	if err := h.redis.Del(ctx, keys...).Err(); err != nil {
 		h.log.Error("Failed to disable email/SMS MFA methods in Redis", "error", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "MFA service temporarily unavailable"})
@@ -4362,6 +4400,49 @@ func (h *Handler) EmailSmsDisable(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "Email/SMS MFA methods disabled"})
+}
+
+func (h *Handler) commitEmailSmsActivationTx(ctx context.Context, userID, tokenEpoch string, verified []string, es emailSmsState) error {
+	return h.withMFAFactorWriteTx(ctx, userID, es, func(tx *sql.Tx) error {
+		if _, err := guardEnrollmentTx(ctx, tx, userID, tokenEpoch); err != nil {
+			return err
+		}
+		inline, err := stepup.InlineMFAMethods(ctx, tx, userID)
+		if err == nil && len(inline) == 0 {
+			err = errNoInlineFactor
+		}
+		if err != nil {
+			return err
+		}
+		if containsStr(verified, "email") {
+			if _, err := tx.ExecContext(ctx, `UPDATE users SET email_mfa_enabled = TRUE WHERE id = $1`, userID); err != nil {
+				return fmt.Errorf("persist email MFA flag: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+func (h *Handler) clearEmailMFAFlagTx(ctx context.Context, tx *sql.Tx, userID, method string) error {
+	if method != "" && method != "email" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE users SET email_mfa_enabled = FALSE WHERE id = $1`, userID)
+	return err
+}
+
+func emailSmsDisableRedisKeys(userID, method string) []string {
+	keys := []string{
+		fmt.Sprintf(redisKeyEmailSmsEnabled, userID, "email"),
+		fmt.Sprintf(redisKeyEmailSmsSetup, userID, "email"),
+	}
+	if method == "" {
+		keys = append(keys,
+			fmt.Sprintf(redisKeyEmailSmsEnabled, userID, "sms"),
+			fmt.Sprintf(redisKeyEmailSmsSetup, userID, "sms"),
+		)
+	}
+	return keys
 }
 
 func (h *Handler) remainingDeliveryMethods(c *gin.Context, userID, method string) (emailSmsState, bool) {
@@ -4405,30 +4486,52 @@ func (h *Handler) readEmailSmsEnabled(ctx context.Context, userID string) (email
 	if h.redis == nil {
 		return false, false, errors.New("MFA state store is not configured")
 	}
-	emailCount, err := h.redis.Exists(ctx, fmt.Sprintf(redisKeyEmailSmsEnabledEmail, userID)).Result()
-	if err != nil {
-		return false, false, fmt.Errorf("read email MFA state: %w", err)
+	if err := h.db.QueryRowContext(ctx, `SELECT email_mfa_enabled FROM users WHERE id = $1`, userID).Scan(&emailEnabled); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, false, fmt.Errorf("read email MFA state from db: %w", err)
+	}
+	if !emailEnabled {
+		emailCount, err := h.redis.Exists(ctx, fmt.Sprintf(redisKeyEmailSmsEnabledEmail, userID)).Result()
+		if err != nil {
+			return false, false, fmt.Errorf("read email MFA state: %w", err)
+		}
+		emailEnabled = emailCount > 0
 	}
 	smsCount, err := h.redis.Exists(ctx, fmt.Sprintf(redisKeyEmailSmsEnabled, userID, "sms")).Result()
 	if err != nil {
 		return false, false, fmt.Errorf("read SMS MFA state: %w", err)
 	}
-	return emailCount > 0, smsCount > 0, nil
+	return emailEnabled, smsCount > 0, nil
 }
 
-// EmailSmsStatus returns whether email/sms methods are enabled.
+// EmailSmsStatus returns whether email/sms methods are enabled and the Postgres email-MFA target.
 func (h *Handler) EmailSmsStatus(c *gin.Context) {
 	userID := c.GetString("user_id")
+	ctx := c.Request.Context()
 
-	emailEnabled, smsEnabled, err := h.readEmailSmsEnabled(c.Request.Context(), userID)
+	emailEnabled, smsEnabled, err := h.readEmailSmsEnabled(ctx, userID)
 	if err != nil {
 		h.failMFAStatus(c, "email_sms", err)
 		return
 	}
 
+	var targetID sql.NullString
+	var primaryEmail string
+	if err := h.db.QueryRowContext(ctx, `SELECT email_mfa_target_id::text, email FROM users WHERE id = $1`, userID).Scan(&targetID, &primaryEmail); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		h.log.Error("Failed to read email MFA target", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load email MFA status"})
+		return
+	}
+
+	var emailTargetID *string
+	if targetID.Valid && targetID.String != "" {
+		s := targetID.String
+		emailTargetID = &s
+	}
+
 	c.JSON(http.StatusOK, gin.H{
-		"email_enabled": emailEnabled,
-		"sms_enabled":   smsEnabled,
+		"email_enabled":   emailEnabled,
+		"sms_enabled":     smsEnabled,
+		"email_target_id": emailTargetID,
 	})
 }
 

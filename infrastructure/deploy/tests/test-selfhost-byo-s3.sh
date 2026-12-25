@@ -86,13 +86,14 @@ except ImportError:
 # the dormant iOS App Attest env mapping (ADR-0010 D17), and the production
 # media-plane restatement of CONTROL_PLANE_URL/JWT_SECRET/PORT for the colours,
 # the control-plane 8080 loopback-only publication (#275), the ten
-# optional control-plane phone MFA environment mappings (#616), and the
-# UPLOAD_MAX_SIZE mapping without a default (#797).
+# optional control-plane phone MFA environment mappings (#616), the
+# UPLOAD_MAX_SIZE mapping without a default (#797), and the signup MFA gate and
+# legal/mobile policy URL environment mappings (#110).
 # Keep explicit digests so source
 # changes require baseline review. Snapshot all inputs to detect test-side mutations.
 SOURCE_HASHES = {
-    "docker-compose.yml": "".join(('f3bebb8e', '930ed701', 'f25ff582', 'd0382ba9', '2d768f96', 'e83cb18b', 'f6cff3fe', 'b94d7ee8')),
-    "docker-compose.production.yml": "".join(('328d11b9', '42ad21b4', '0f6e5f7a', 'eca20c67', '111093d6', 'a7c0f362', 'e8d385c1', '4f50392f')),
+    "docker-compose.yml": "".join(('11cd31f0', 'b547ba9e', '623aea78', '4f35caed', 'c83315dc', '90a58b10', 'f9d2a68a', 'a52a4c36')),
+    "docker-compose.production.yml": "".join(('deac421e', '74107857', '846c5227', '019fd475', '84a8e12f', 'b1dcb1dd', 'b465ba75', 'e9805709')),
 }
 SOURCE_FILES = tuple(SOURCE_HASHES) + ("docker-compose.selfhost.yml",)
 if not check("all shared Compose source inputs are available",

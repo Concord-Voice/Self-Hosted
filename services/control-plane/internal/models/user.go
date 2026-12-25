@@ -38,6 +38,9 @@ type User struct {
 	// into the Redis user_disabled:<id> denylist for immediate mid-session effect.
 	// Never serialized to clients (json:"-").
 	Disabled bool `json:"-" db:"disabled"`
+
+	// MFASetupRequired is true when setup_completed_at IS NULL (#110).
+	MFASetupRequired bool `json:"mfa_setup_required" db:"-"`
 }
 
 // addOptionalProfileFields adds the shared optional fields to a profile map.
@@ -66,14 +69,15 @@ func (u *User) addOptionalProfileFields(result map[string]interface{}) {
 // eligibility date uses the acting user's calendar-month entitlement.
 func (u *User) PublicUser(usernameChangeIntervalMonths int) map[string]interface{} {
 	result := map[string]interface{}{
-		"id":              u.ID,
-		"email":           u.Email,
-		"username":        u.Username,
-		"email_verified":  u.EmailVerified,
-		"created_at":      u.CreatedAt,
-		"links":           json.RawMessage("[]"),
-		"badge_server_id": u.BadgeServerID,
-		"server_tag":      u.ServerTag,
+		"id":                 u.ID,
+		"email":              u.Email,
+		"username":           u.Username,
+		"email_verified":     u.EmailVerified,
+		"mfa_setup_required": u.MFASetupRequired,
+		"created_at":         u.CreatedAt,
+		"links":              json.RawMessage("[]"),
+		"badge_server_id":    u.BadgeServerID,
+		"server_tag":         u.ServerTag,
 	}
 	u.addOptionalProfileFields(result)
 	if u.UsernameChangedAt != nil {

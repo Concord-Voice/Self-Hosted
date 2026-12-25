@@ -58,7 +58,8 @@ type PendingRegistration struct {
 
 // PendingRepo provides database operations for pending registrations.
 type PendingRepo struct {
-	db *sql.DB
+	db                 *sql.DB
+	requireMFAAtSignup bool
 	// authorityConfigured makes Promote write the registration marker, so the
 	// new account may later enroll its key with the account authority. It is
 	// set only while the authority client is configured.
@@ -67,6 +68,12 @@ type PendingRepo struct {
 
 // NewPendingRepo constructs a PendingRepo backed by the given database.
 func NewPendingRepo(db *sql.DB) *PendingRepo { return &PendingRepo{db: db} }
+
+// SetRequireMFAAtSignup configures whether newly promoted accounts start with
+// setup_completed_at = NULL (#110).
+func (r *PendingRepo) SetRequireMFAAtSignup(required bool) {
+	r.requireMFAAtSignup = required
+}
 
 // InsertParams holds the fields needed to create a new pending registration.
 type InsertParams struct {
@@ -77,6 +84,8 @@ type InsertParams struct {
 	KeyDerivationSalt []byte
 	KeyDerivationAlg  string
 	PublicKey         []byte
+	TermsAccepted     bool
+	PrivacyAccepted   bool
 }
 
 // locateEmailTakeover checks if a pending row exists for the given email. If found,
@@ -214,6 +223,10 @@ func (r *PendingRepo) InsertOrTakeover(
 	lowerEmail := strings.ToLower(params.Email)
 	lowerUsername := strings.ToLower(params.Username)
 
+	if err := AcquireEmailAddressLockTx(ctx, tx, lowerEmail); err != nil {
+		return "", time.Time{}, "", err
+	}
+
 	// --- Phase 1: locate takeover candidate (read + lock, do NOT delete yet) ---
 	// We must perform all collision checks before any destructive operation so that
 	// a later collision rejection cannot leave the user's previous pending row deleted.
@@ -233,6 +246,12 @@ func (r *PendingRepo) InsertOrTakeover(
 
 	// --- Phase 2: cross-table uniqueness checks ---
 	if err = checkUsersUniqueness(ctx, tx, lowerEmail, lowerUsername); err != nil {
+		return "", time.Time{}, "", err
+	}
+	if err = CheckAddressAvailableTx(ctx, tx, lowerEmail, "", takeoverID); err != nil {
+		if errors.Is(err, ErrEmailAddressTaken) {
+			return "", time.Time{}, "", ErrEmailAlreadyRegister
+		}
 		return "", time.Time{}, "", err
 	}
 
@@ -266,8 +285,8 @@ func (r *PendingRepo) InsertOrTakeover(
 	if err = tx.QueryRowContext(ctx,
 		`INSERT INTO pending_registrations
 			(id, email, username, password_hash, wrapped_private_key, key_derivation_salt,
-			 key_derivation_alg, public_key, age_verified, resend_count, last_resend_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9, $10, $11)
+			 key_derivation_alg, public_key, age_verified, terms_accepted, privacy_accepted, resend_count, last_resend_at, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9, $10, $11, $12, $13)
 		RETURNING expires_at`,
 		newID,
 		params.Email,
@@ -277,6 +296,8 @@ func (r *PendingRepo) InsertOrTakeover(
 		params.KeyDerivationSalt,
 		kdAlg,
 		params.PublicKey,
+		params.TermsAccepted,
+		params.PrivacyAccepted,
 		resendCount,
 		lastResendAt,
 		time.Now().Add(PendingRegistrationTTL),
@@ -441,12 +462,15 @@ func (r *PendingRepo) updateEmail(ctx context.Context, id, newEmail string, publ
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	lowerEmail := strings.ToLower(strings.TrimSpace(newEmail))
+	if err = AcquireEmailAddressLockTx(ctx, tx, lowerEmail); err != nil {
+		return 0, time.Time{}, err
+	}
+
 	count, err := pendingResendCount(ctx, tx, id)
 	if err != nil {
 		return 0, time.Time{}, err
 	}
-
-	lowerEmail := strings.ToLower(strings.TrimSpace(newEmail))
 
 	// Uniqueness check: pending table (excluding self)
 	var pendingExists bool
@@ -470,6 +494,12 @@ func (r *PendingRepo) updateEmail(ctx context.Context, id, newEmail string, publ
 	}
 	if userExists {
 		return 0, time.Time{}, ErrEmailAlreadyRegister
+	}
+	if err = CheckAddressAvailableTx(ctx, tx, lowerEmail, "", id); err != nil {
+		if errors.Is(err, ErrEmailAddressTaken) {
+			return 0, time.Time{}, ErrEmailAlreadyRegister
+		}
+		return 0, time.Time{}, err
 	}
 	var reservedAt time.Time
 	if err = tx.QueryRowContext(ctx,
@@ -543,12 +573,17 @@ func (r *PendingRepo) Promote(ctx context.Context, id, expectedEmail string, ver
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := AcquireEmailAddressLockTx(ctx, tx, expectedEmail); err != nil {
+		return "", err
+	}
+
 	// Step 1: lock the pending row
 	p := &PendingRegistration{}
 	var lastResendAt sql.NullTime
+	var termsAccepted, privacyAccepted bool
 	if err = tx.QueryRowContext(ctx,
 		`SELECT id, email, username, password_hash, wrapped_private_key, key_derivation_salt,
-		        key_derivation_alg, public_key, age_verified,
+		        key_derivation_alg, public_key, age_verified, terms_accepted, privacy_accepted,
 		        resend_count, last_resend_at, expires_at, created_at
 		   FROM pending_registrations
 		  WHERE id = $1
@@ -557,7 +592,7 @@ func (r *PendingRepo) Promote(ctx context.Context, id, expectedEmail string, ver
 	).Scan(
 		&p.ID, &p.Email, &p.Username, &p.PasswordHash,
 		&p.WrappedPrivateKey, &p.KeyDerivationSalt, &p.KeyDerivationAlg, &p.PublicKey,
-		&p.AgeVerified,
+		&p.AgeVerified, &termsAccepted, &privacyAccepted,
 		&p.ResendCount, &lastResendAt, &p.ExpiresAt, &p.CreatedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -575,13 +610,27 @@ func (r *PendingRepo) Promote(ctx context.Context, id, expectedEmail string, ver
 	if err = verifyCodeCurrent(); err != nil {
 		return "", err
 	}
+	if err = CheckAddressAvailableTx(ctx, tx, p.Email, "", id); err != nil {
+		return "", err
+	}
 
 	// Step 2: insert into users
 	newUserID := uuid.New().String()
+	var setupCompletedAt any
+	if !r.requireMFAAtSignup {
+		setupCompletedAt = time.Now().UTC()
+	}
+	var termsAt, privacyAt any
+	if termsAccepted {
+		termsAt = time.Now().UTC()
+	}
+	if privacyAccepted {
+		privacyAt = time.Now().UTC()
+	}
 	if _, err = tx.ExecContext(ctx,
-		`INSERT INTO users (id, email, username, password_hash, email_verified, age_verified)
-		 VALUES ($1, $2, $3, $4, TRUE, TRUE)`,
-		newUserID, p.Email, p.Username, p.PasswordHash,
+		`INSERT INTO users (id, email, username, password_hash, email_verified, age_verified, setup_completed_at, terms_accepted_at, privacy_accepted_at)
+		 VALUES ($1, $2, $3, $4, TRUE, TRUE, $5, $6, $7)`,
+		newUserID, p.Email, p.Username, p.PasswordHash, setupCompletedAt, termsAt, privacyAt,
 	); err != nil {
 		return "", err
 	}

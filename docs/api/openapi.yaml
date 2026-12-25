@@ -5544,6 +5544,16 @@ paths:
                         type: array
                         items:
                           type: string
+                      mfaRequiredAtSignup:
+                        type: boolean
+                      passkeysSupported:
+                        type: boolean
+                      termsUrl:
+                        type: string
+                        format: uri
+                      privacyPolicyUrl:
+                        type: string
+                        format: uri
                       phoneMfa:
                         type: object
                         description: >-
@@ -5582,6 +5592,9 @@ paths:
                             type: string
                             format: uri
                           privacyUrl:
+                            type: string
+                            format: uri
+                          mobilePolicyUrl:
                             type: string
                             format: uri
                           recoverySupported:
@@ -13079,6 +13092,125 @@ paths:
           $ref: '#/components/responses/StepUpAttemptsExhausted'
         '503':
           $ref: '#/components/responses/StepUpBudgetUnavailable'
+  /auth/passkey/begin:
+    post:
+      tags:
+      - Auth
+      summary: Begin discoverable passkey login
+      security: []
+      responses:
+        '200':
+          description: WebAuthn request options and challenge_id
+  /auth/passkey/finish:
+    post:
+      tags:
+      - Auth
+      summary: Finish discoverable passkey login and mint passkey_token
+      security: []
+      responses:
+        '200':
+          description: Single-use passkey_token and resolved user email/username
+  /auth/backup-email/remove/begin:
+    post:
+      tags:
+      - Auth
+      summary: Request sessionless removal of a verified backup email
+      security: []
+      responses:
+        '200':
+          description: Removal request accepted (generic response)
+  /auth/backup-email/remove/confirm:
+    post:
+      tags:
+      - Auth
+      summary: Confirm sessionless removal of a verified backup email
+      security: []
+      responses:
+        '200':
+          description: Backup email removed
+  /users/me/email/begin:
+    post:
+      tags:
+      - Users
+      summary: Begin primary email change (requires step-up)
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Verification code sent to new primary email
+  /users/me/email/confirm:
+    post:
+      tags:
+      - Users
+      summary: Confirm primary email change and rotate credential epoch
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Primary email updated
+  /mfa/backup-emails:
+    get:
+      tags:
+      - MFA
+      summary: List verified and pending backup emails
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: List of backup email records
+    post:
+      tags:
+      - MFA
+      summary: Add a backup email and send verification code
+      security:
+      - BearerAuth: []
+      responses:
+        '201':
+          description: Pending backup email created
+  /mfa/backup-emails/{id}/verify:
+    post:
+      tags:
+      - MFA
+      summary: Verify a backup email with its 6-digit code
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Backup email verified
+  /mfa/backup-emails/{id}:
+    delete:
+      tags:
+      - MFA
+      summary: Delete a backup email
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Backup email deleted
+  /mfa/email-target:
+    put:
+      tags:
+      - MFA
+      summary: Select primary or verified backup email as Email MFA target
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Email MFA target updated
   /mfa/backup-email:
     get:
       tags:
@@ -15444,7 +15576,8 @@ paths:
                   enum:
                   - hardware
                   - platform
-                  description: 'Authenticator attachment (default: hardware)'
+                  - passkey
+                  description: 'Authenticator attachment or passkey role (default: hardware)'
       responses:
         '200':
           description: WebAuthn credential creation options (CredentialCreation)
@@ -27549,6 +27682,8 @@ components:
       - username
       - password
       - age_confirmation
+      - terms_accepted
+      - privacy_accepted
       - public_key
       - wrapped_private_key
       - key_derivation_salt
@@ -27567,6 +27702,12 @@ components:
         age_confirmation:
           type: boolean
           description: Must be true (user confirms they are 16+)
+        terms_accepted:
+          type: boolean
+          description: Must be true (user accepts Terms of Service)
+        privacy_accepted:
+          type: boolean
+          description: Must be true (user accepts Privacy Policy)
         public_key:
           type: string
           description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537; at most 1 KiB decoded
@@ -27589,6 +27730,9 @@ components:
           format: email
         password:
           type: string
+        passkey_token:
+          type: string
+          description: Single-use token from /auth/passkey/finish acting as possession factor
         remember_me:
           type: boolean
           description: 'Default: true. When false, session uses browser-session cookie.'
@@ -28568,6 +28712,8 @@ components:
         email_verified:
           type: boolean
         age_verified:
+          type: boolean
+        mfa_setup_required:
           type: boolean
         created_at:
           type: string
@@ -30531,6 +30677,8 @@ components:
       - wrapped_private_key
       - key_derivation_salt
       - public_key
+      - terms_accepted
+      - privacy_accepted
       properties:
         sso_token:
           type: string
@@ -30555,6 +30703,10 @@ components:
           type: string
           format: byte
           description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537
+        terms_accepted:
+          type: boolean
+        privacy_accepted:
+          type: boolean
     SSOCompleteLinkRequest:
       type: object
       required:

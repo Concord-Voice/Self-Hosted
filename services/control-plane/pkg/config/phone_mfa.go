@@ -32,6 +32,7 @@ type PhoneMFAConfig struct {
 	ConsentRetentionDays int
 	TermsURL             string
 	PrivacyURL           string
+	MobilePolicyURL      string
 	Routes               []PhoneMFARoute
 }
 
@@ -114,8 +115,8 @@ func (c PhoneMFAConfig) PublicRoutes() []PhoneMFARoute {
 
 // String redacts all provider and lookup credentials.
 func (c PhoneMFAConfig) String() string {
-	return fmt.Sprintf("PhoneMFAConfig{Enabled:%t APIKeySID:[REDACTED %d bytes] APIKeySecret:[REDACTED %d bytes] ServiceSID:[REDACTED %d bytes] DestinationHMACKey:[REDACTED %d bytes] ConsentVersion:%q ConsentRetentionDays:%d TermsURL:%q PrivacyURL:%q Routes:%q}",
-		c.Enabled, len(c.APIKeySID), len(c.APIKeySecret), len(c.ServiceSID), len(c.DestinationHMACKey), c.ConsentVersion, c.ConsentRetentionDays, c.TermsURL, c.PrivacyURL, c.Routes)
+	return fmt.Sprintf("PhoneMFAConfig{Enabled:%t APIKeySID:[REDACTED %d bytes] APIKeySecret:[REDACTED %d bytes] ServiceSID:[REDACTED %d bytes] DestinationHMACKey:[REDACTED %d bytes] ConsentVersion:%q ConsentRetentionDays:%d TermsURL:%q PrivacyURL:%q MobilePolicyURL:%q Routes:%q}",
+		c.Enabled, len(c.APIKeySID), len(c.APIKeySecret), len(c.ServiceSID), len(c.DestinationHMACKey), c.ConsentVersion, c.ConsentRetentionDays, c.TermsURL, c.PrivacyURL, c.MobilePolicyURL, c.Routes)
 }
 
 // LoadPhoneMFAConfig reads the dormant-by-default Twilio Verify settings.
@@ -143,6 +144,10 @@ func LoadPhoneMFAConfig(lookup func(string) (string, bool)) (PhoneMFAConfig, err
 		ConsentVersion:     read("PHONE_MFA_CONSENT_VERSION"),
 		TermsURL:           read("PHONE_MFA_TERMS_URL"),
 		PrivacyURL:         read("PHONE_MFA_PRIVACY_URL"),
+		MobilePolicyURL:    read("PHONE_MFA_MOBILE_POLICY_URL"),
+	}
+	if cfg.MobilePolicyURL == "" {
+		cfg.MobilePolicyURL = "https://concordvoice.com/mobile-terms"
 	}
 
 	missing := make([]string, 0, 8)
@@ -179,6 +184,9 @@ func LoadPhoneMFAConfig(lookup func(string) (string, bool)) (PhoneMFAConfig, err
 		return PhoneMFAConfig{}, err
 	}
 	if err := validatePublicHTTPSURL("PHONE_MFA_PRIVACY_URL", cfg.PrivacyURL); err != nil {
+		return PhoneMFAConfig{}, err
+	}
+	if err := validatePublicHTTPSURL("PHONE_MFA_MOBILE_POLICY_URL", cfg.MobilePolicyURL); err != nil {
 		return PhoneMFAConfig{}, err
 	}
 	retention, err := parsePhoneMFAConsentRetentionDays(read("PHONE_MFA_CONSENT_RETENTION_DAYS"))

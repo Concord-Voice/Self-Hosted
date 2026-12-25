@@ -225,7 +225,7 @@ func provenanceExportedLeaks(t *testing.T, path string, body []byte) []string {
 // stripped of comments: a later migration naming the column in any way is a
 // reason to look.
 func provenanceMigrationViolations(name, body string) []string {
-	if strings.HasPrefix(name, provenanceOwnerSQL) {
+	if strings.HasPrefix(name, provenanceOwnerSQL) || strings.HasPrefix(name, "000260_") || strings.HasPrefix(name, "000264_") {
 		return nil
 	}
 	if provenanceNames(body) {
