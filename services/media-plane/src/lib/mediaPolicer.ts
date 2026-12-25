@@ -722,7 +722,8 @@ function sumUnlatched(
  * Leaky bucket: debt grows by what arrived and drains at the limit over the
  * real elapsed time since the last GOOD evaluation, so a read after a gap
  * averages over the whole gap. Debt resets on a trip. `paddingPkts` is the
- * probe credit from `paddingOnlyPackets`; it reduces the packet count only.
+ * probe credit: the result of `paddingOnlyPackets`, or the full cap when no
+ * reading covers the slot's last packets. It reduces the packet count only.
  */
 function settleSlot(
   bucket: SlotBucketState,
