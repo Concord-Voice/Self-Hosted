@@ -159,3 +159,35 @@ func TestCleanupExpiredPhoneMFAUnlinksOnlyExpiredEnrollmentCandidateReceipts(t *
 		assert.True(t, linked, "only expired enrollment receipts are unlinked")
 	}
 }
+
+func TestCleanupExpiredPhoneMFASkipsAnAccountThatIsBeingErased(t *testing.T) {
+	db, _ := testdb.SetupTestDB(t)
+	ctx := t.Context()
+	userID := testdb.CreateUser(t, db).String()
+	generationID := uuid.NewString()
+	_, err := db.ExecContext(ctx, `INSERT INTO phone_mfa_provider_generations
+		(generation_id, service_namespace, provider_service_sid, state, activated_at)
+		VALUES ($1, 'phone-erasure-cleanup', 'VAerasure', 'active', clock_timestamp())`, generationID)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO phone_mfa_operations
+		(operation_id, user_id, purpose, factor_revision, destination_digest, provider_generation, credential_epoch,
+		 state, expires_at, created_at)
+		VALUES ($1, $2, 'enrollment', $3, $4, $5, 'erasure-epoch', 'expired',
+		 clock_timestamp()-interval '1 minute', clock_timestamp()-interval '2 minutes')`,
+		uuid.NewString(), userID, uuid.NewString(), strings.Repeat("k", 64), generationID)
+	require.NoError(t, err)
+
+	erasure, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = erasure.Rollback() }()
+	_, err = erasure.ExecContext(ctx, `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, userID)
+	require.NoError(t, err)
+	result, err := CleanupExpiredPhoneMFA(ctx, db, 10)
+	require.NoError(t, err)
+	assert.Zero(t, result.Operations, "the erasure owns these rows")
+	require.NoError(t, erasure.Rollback())
+
+	result, err = CleanupExpiredPhoneMFA(ctx, db, 10)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, result.Operations)
+}

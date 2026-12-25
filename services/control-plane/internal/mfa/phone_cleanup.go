@@ -66,6 +66,7 @@ func cleanupExpiredPhoneOperations(ctx context.Context, db *sql.DB, limit int) (
 	rows, err := tx.QueryContext(ctx, `
 		SELECT operation_id::text, purpose
 		FROM phone_mfa_operations o
+		JOIN users u ON u.id = o.user_id
 		WHERE expires_at <= clock_timestamp()
 		  -- Retain the evidence for cancellation or a confirmed login
 		  -- approval only until its claim ends. This never extends authorization.
@@ -79,7 +80,10 @@ func cleanupExpiredPhoneOperations(ctx context.Context, db *sql.DB, limit int) (
 		        AND d.safe_reuse_after>clock_timestamp()))
 		ORDER BY expires_at, operation_id
 		LIMIT $1
-		FOR UPDATE SKIP LOCKED`, limit, phoneServiceNamespace)
+		-- Skip an account that is being erased: its cascade takes these rows in
+		-- the other order, and it deletes them anyway.
+		FOR KEY SHARE OF u SKIP LOCKED
+		FOR UPDATE OF o SKIP LOCKED`, limit, phoneServiceNamespace)
 	if err != nil {
 		return 0, 0, fmt.Errorf("select expired phone operations: %w", err)
 	}
