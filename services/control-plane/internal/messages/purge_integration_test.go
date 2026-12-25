@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -662,7 +661,8 @@ func dialPurgeObserver(t *testing.T, ts *testhelpers.TestServer, user testhelper
 	t.Cleanup(wsServer.Close)
 
 	conn, _, err := gorillaWS.DefaultDialer.Dial(
-		"ws"+strings.TrimPrefix(wsServer.URL, "http")+"/api/v1/ws?token="+url.QueryEscape(user.AccessToken), nil)
+		"ws"+strings.TrimPrefix(wsServer.URL, "http")+"/api/v1/ws",
+		http.Header{"Authorization": []string{"Bearer " + user.AccessToken}})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	require.Eventually(t, func() bool {

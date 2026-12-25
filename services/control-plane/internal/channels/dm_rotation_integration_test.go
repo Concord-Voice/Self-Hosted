@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -488,7 +487,8 @@ func TestGetDMKey_FirstEnrollmentPagesHolders(t *testing.T) {
 	wsServer := httptest.NewServer(ts.Router)
 	t.Cleanup(wsServer.Close)
 	conn, _, err := gorillaWS.DefaultDialer.Dial(
-		"ws"+strings.TrimPrefix(wsServer.URL, "http")+"/api/v1/ws?token="+url.QueryEscape(holder.AccessToken), nil,
+		"ws"+strings.TrimPrefix(wsServer.URL, "http")+"/api/v1/ws",
+		http.Header{"Authorization": []string{"Bearer " + holder.AccessToken}},
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })

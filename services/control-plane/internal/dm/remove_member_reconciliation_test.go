@@ -345,8 +345,10 @@ func TestRemoveMemberDeliveryFailureStillQueuesEnforcementAndBroadcasts(t *testi
 				AND f.terminal_at IS NULL
 		)`, sid, successor, claims.ExpiresAt.Time, claims.CredentialEpoch).Scan(&exactAuthority))
 	require.True(t, exactAuthority, "the actual signed token must match committed live family authority")
-	wsURL := "ws" + server.URL[len("http"):] + "/ws?token=" + wsToken
-	conn, response, err := gorillaWS.DefaultDialer.Dial(wsURL, nil)
+	wsURL := "ws" + server.URL[len("http"):] + "/ws"
+	conn, response, err := gorillaWS.DefaultDialer.Dial(wsURL, http.Header{
+		"Authorization": []string{"Bearer " + wsToken},
+	})
 	require.NoError(t, err)
 	require.Equal(t, http.StatusSwitchingProtocols, response.StatusCode)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
