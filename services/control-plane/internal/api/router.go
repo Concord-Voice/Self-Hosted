@@ -2808,12 +2808,6 @@ func NewRouter(
 					membersHandler.ListMemberPublicKeys,
 				)
 
-				// Add member to server (10 requests per minute)
-				serverRoutes.POST(pathIDMembers,
-					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
-					membersHandler.AddMember,
-				)
-
 				// Update member role (5 requests per minute - sensitive operation)
 				serverRoutes.PATCH(pathIDMembersUserID,
 					middleware.RateLimitByUser(redis, 5, 1*time.Minute),

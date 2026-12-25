@@ -367,7 +367,7 @@ func TestModerationGate_PurgeProvenance(t *testing.T) {
 	recorder := &provenanceRecorder{}
 	log := logger.NewWithWriter(&bytes.Buffer{})
 	resolver := rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), log)
-	handler := members.NewHandler(ts.DB, log, ts.Redis, ts.Hub, resolver, nil)
+	handler := members.NewHandler(ts.DB, log, ts.Redis, ts.Hub, resolver, rbac.NewAuditWriter(ts.DB, log))
 	handler.SetAuthorityHandler(rbac.NewHandler(ts.DB, log, nil, nil, resolver, nil, nil))
 	handler.SetMFAVerifier(verifier)
 	handler.SetServerMessagePurger(recorder, 0, 0)
@@ -453,7 +453,7 @@ func TestModerationGate_BusyVerificationRefundsTheAttempt(t *testing.T) {
 			verifier := &testhelpers.FakeMFAVerifier{Err: fmt.Errorf("verify: %w", backuphash.ErrBusy)}
 			log := logger.NewWithWriter(&bytes.Buffer{})
 			resolver := rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), log)
-			handler := members.NewHandler(ts.DB, log, ts.Redis, ts.Hub, resolver, nil)
+			handler := members.NewHandler(ts.DB, log, ts.Redis, ts.Hub, resolver, rbac.NewAuditWriter(ts.DB, log))
 			handler.SetAuthorityHandler(rbac.NewHandler(ts.DB, log, nil, nil, resolver, nil, nil))
 			handler.SetMFAVerifier(verifier)
 			handler.SetServerMessagePurger(&provenanceRecorder{}, 0, 0)

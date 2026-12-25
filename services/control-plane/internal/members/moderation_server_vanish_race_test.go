@@ -131,13 +131,13 @@ func moderationSites() []moderationSite {
 			faultBody: `{"error":"Failed to timeout member"}`,
 		},
 		{
-			name: "UpdateMember final write", sequence: []string{pooledOwnerRead, updateRoleWrite},
+			name: "UpdateMember final write", sequence: []string{pooledOwnerRead, "SELECT 1 FROM servers WHERE id = $1 FOR SHARE"},
 			method: http.MethodPatch, path: member, body: map[string]string{"role": "admin"},
 			denyStatus: http.StatusNotFound, denyBody: bodyUserNotMember,
 			faultBody: `{"error":"Failed to update member"}`,
 		},
 		{
-			name: "TimeoutMember final write", sequence: []string{pooledOwnerRead, timeoutWrite},
+			name: "TimeoutMember final write", sequence: []string{pooledOwnerRead, "SELECT 1 FROM servers WHERE id = $1 FOR SHARE"},
 			method: http.MethodPost, path: func(f moderationFixture) string { return member(f) + "/timeout" },
 			body:       map[string]int64{"duration_seconds": 600},
 			denyStatus: http.StatusNotFound, denyBody: bodyUserNotMember,

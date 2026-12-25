@@ -14,7 +14,6 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurefence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
@@ -41,7 +40,6 @@ const (
 	errMsgInsufficientPerms           = "insufficient permissions"
 	errMsgFailedFetchMembers          = "Failed to fetch members"
 	errMsgMissingMemberPublicKey      = "Every server member needs a public key for secure channel creation"
-	errMsgFailedAddMember             = "Failed to add member"
 	errMsgFailedUpdateMember          = "Failed to update member"
 	errMsgFailedRemoveMember          = "Failed to remove member"
 	errMsgFailedBanMember             = "Failed to ban member"
@@ -53,8 +51,6 @@ const (
 	errMsgFailedCheckTargetMembership = "Failed to check target membership"
 	errMsgFailedCheckHierarchy        = "Failed to check role hierarchy"
 
-	minTimeoutDuration = time.Minute
-	maxTimeoutDuration = 7 * 24 * time.Hour
 	// permissionCacheInvalidationTimeout bounds post-commit Redis cleanup without
 	// tying it to a client connection that may have already been cancelled.
 	permissionCacheInvalidationTimeout = 3 * time.Second
@@ -157,11 +153,6 @@ func NewHandler(db *sql.DB, log *logger.Logger, redisClient *redis.Client, hub *
 		audit:    audit,
 		rotator:  keyrotation.NewRotator(db, log, resolver.CanDistributeChannelKeyTx, websocket.KeyRevocationBroadcaster(hub)),
 	}
-}
-
-// AddMemberRequest represents a request to add a member to a server
-type AddMemberRequest struct {
-	UserID string `json:"user_id" binding:"required,uuid"`
 }
 
 // UpdateMemberRequest represents a request to update a member's role
@@ -509,113 +500,6 @@ func (h *Handler) maskOwnerRole(viewerUserID string, members []MemberWithUser) {
 	}
 }
 
-// AddMember adds a user to a server
-func (h *Handler) AddMember(c *gin.Context) {
-	userID := c.GetString("user_id")
-	serverID := c.Param("id")
-
-	// Validate server ID
-	if _, err := uuid.Parse(serverID); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
-		return
-	}
-
-	var req AddMemberRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
-		return
-	}
-
-	// Check permission to invite members
-	hasPerm, err := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", rbac.PermInvite)
-	if err != nil {
-		h.log.Error(errMsgFailedCheckPerms, "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAddMember})
-		return
-	}
-	if !hasPerm {
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
-		return
-	}
-
-	// Check if user to add exists
-	var userExists bool
-	userQuery := `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)`
-	err = h.db.QueryRow(userQuery, req.UserID).Scan(&userExists)
-	if err != nil {
-		h.log.Error("Failed to check user existence", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAddMember})
-		return
-	}
-
-	if !userExists {
-		c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
-		return
-	}
-
-	var member models.ServerMember
-	member.ServerID = serverID
-	member.UserID = req.UserID
-	member.Role = "member"
-
-	ctx := c.Request.Context()
-
-	// Probe-then-gate (#2854 stage C, finding C). Adding a user who is already
-	// a member is a proven no-op, and entering WithGatedTx for it holds one of
-	// 64 shared sender stripes on a user who is not party to this request.
-	//
-	// Placed AFTER the permission and user-exists checks on purpose: earlier,
-	// the 409-vs-fallthrough distinction would be a membership oracle for a
-	// server the caller cannot see.
-	//
-	// MEMBERSHIP ONLY. The ban read stays inside the transaction -- hoisting it
-	// lost a race once already, and the ON CONFLICT insert re-established
-	// membership for a banned user.
-	//
-	// Non-authoritative: the in-transaction alreadyMember read below remains the
-	// authority and is unchanged. FAILS OPEN -- a probe error falls through to
-	// today's gated path, because an unreadable probe proves nothing.
-	//
-	// Accepted delta: a target removed between this read and the response yields
-	// a retryable 409 where today it would 201.
-	if alreadyMember, probeErr := h.checkMembership(ctx, serverID, req.UserID); probeErr == nil && alreadyMember {
-		c.JSON(http.StatusConflict, gin.H{"error": "User is already a member"})
-		return
-	}
-
-	// ONE spec for the gates, the capture and the focal set, so the three cannot
-	// drift apart. Direct add is ADDITIVE: FamilyMemberAdd is registered with
-	// CanRevokeVisibility false, because true would seed plan.viewers and tear
-	// down every device of the user who was just added.
-	spec := presencehook.Spec{
-		Family:      presencecapture.FamilyMemberAdd,
-		Posture:     presencecapture.FailClosedBlockWrite,
-		PrincipalID: req.UserID,
-	}
-
-	// WithGatedTx acquires the sender gates BEFORE opening the transaction and
-	// owns the deferred rollback. Both writes now share that transaction: the
-	// default-role insert used to be a blank-discarded h.db.Exec, so a failure
-	// left a member with no roles and still returned 201.
-	err = presencehook.WithGatedTx(ctx, h.graphPresence, h.db, h.log, spec, func(tx *sql.Tx) error {
-		return h.addMemberTx(ctx, tx, spec, &member)
-	})
-	if err != nil {
-		h.respondAddMemberError(c, err)
-		return
-	}
-
-	// Post-commit and deliberately fail-OPEN: hydration has no minuend, so a
-	// missed hydrate shows the joiner LESS than they are entitled to and
-	// self-corrects. Returning 5xx on a committed membership row would instead
-	// drive duplicate-add retries.
-	h.hydrateJoinerPresence(ctx, req.UserID)
-
-	h.log.Info("Member added", "server_id", serverID, "new_member", req.UserID, "added_by", userID)
-
-	c.JSON(http.StatusCreated, gin.H{"member": member})
-}
-
 // classifyMutationOutcome splits a hooked-mutation error into the two outcomes
 // the handlers must treat differently, so neither has to re-derive the
 // distinction inline.
@@ -686,136 +570,6 @@ func (h *Handler) respondDurableDeliveryFailure(
 	}
 	c.JSON(failure.Status, body)
 }
-
-// addMemberInsertQuery inserts the added member. ON CONFLICT DO NOTHING makes a
-// concurrent add a no-op that returns no row.
-const addMemberInsertQuery = `
-		INSERT INTO server_members (server_id, user_id, role, joined_at)
-		VALUES ($1, $2, 'member', NOW())
-		ON CONFLICT (server_id, user_id) DO NOTHING
-		RETURNING joined_at
-	`
-
-// addMemberTx is AddMember's transaction, run inside WithGatedTx's sender
-// gates. It sets member.JoinedAt when the member is added.
-func (h *Handler) addMemberTx(ctx context.Context, tx *sql.Tx, spec presencehook.Spec, member *models.ServerMember) error {
-	serverID, targetUserID := member.ServerID, member.UserID
-
-	// The ban and existing-membership reads run INSIDE the transaction and
-	// BEFORE the capture, for two separate reasons.
-	//
-	// Ban: this read used to be an autocommit h.db.QueryRow before the
-	// transaction opened, so a ban committing in that window still lost the
-	// race — the ON CONFLICT insert below would re-establish membership for a
-	// user who is banned. invites.JoinServer already reads it in-transaction;
-	// this is the same shape (rbac review, PR #2840).
-	//
-	// Membership: capturing first would take the TARGET's sender gate and
-	// write topology markers (users / user_presence_settings /
-	// presence_settings_pending_operations FOR UPDATE on them) before
-	// discovering the add is a no-op. Since AddMember needs no consent from
-	// the target, that let an actor repeatedly re-add an existing member and
-	// hold a stranger's presence locks, surfacing to them as 503s on their own
-	// presence writes (security review, PR #2840).
-	if err := rbac.LockAuthorityPrincipalsTx(ctx, tx, []string{targetUserID}); err != nil {
-		return fmt.Errorf("lock added member: %w", err)
-	}
-	var isBanned bool
-	if err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM server_bans WHERE server_id = $1 AND user_id = $2)`,
-		serverID, targetUserID,
-	).Scan(&isBanned); err != nil {
-		return fmt.Errorf("check ban status: %w", err)
-	}
-	if isBanned {
-		return errMemberBanned
-	}
-
-	var alreadyMember bool
-	if err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
-		serverID, targetUserID,
-	).Scan(&alreadyMember); err != nil {
-		return fmt.Errorf("check existing membership: %w", err)
-	}
-	if alreadyMember {
-		return errMemberAlreadyPresent
-	}
-
-	plan, captureErr := presencehook.Capture(ctx, h.graphPresence, tx, spec)
-	if captureErr != nil {
-		return fmt.Errorf("capture member add presence: %w", captureErr)
-	}
-
-	scanErr := tx.QueryRowContext(ctx, addMemberInsertQuery, serverID, targetUserID).Scan(&member.JoinedAt)
-	if errors.Is(scanErr, sql.ErrNoRows) {
-		// Nothing was written, so drop the plan WITHOUT disconnecting anyone:
-		// the rollback also discards the topology markers, which is what keeps
-		// a no-op add from suppressing a Custom Status snapshot for the whole
-		// grace window.
-		return errMemberAlreadyPresent
-	}
-	if scanErr != nil {
-		presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
-		if rbac.IsServerFKViolation(scanErr, serverMembersServerFKConstraint) {
-			// Nothing here holds the servers row, so the server can be
-			// deleted after the permission check; see errServerGone.
-			return errServerGone
-		}
-		return fmt.Errorf("insert server member: %w", scanErr)
-	}
-	// A server whose owner is being erased is deleted with the account.
-	if queued, fenceErr := erasurefence.OwnerErasureQueuedTx(ctx, tx, serverID); fenceErr != nil || queued {
-		presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
-		if fenceErr != nil {
-			return fmt.Errorf("check owner erasure: %w", fenceErr)
-		}
-		return errServerGone
-	}
-
-	// Assign all default roles (including @all) to the new member.
-	if _, roleErr := tx.ExecContext(ctx, `
-		INSERT INTO member_roles (server_id, user_id, role_id)
-		SELECT $1, $2, id FROM roles
-		WHERE server_id = $1 AND is_default = TRUE
-		ON CONFLICT DO NOTHING
-	`, serverID, targetUserID); roleErr != nil {
-		presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
-		return fmt.Errorf("assign default roles: %w", roleErr)
-	}
-
-	return presencehook.Complete(ctx, h.graphPresence, tx, plan)
-}
-
-// respondAddMemberError writes AddMember's response for a transaction that did
-// not commit.
-func (h *Handler) respondAddMemberError(c *gin.Context, err error) {
-	switch {
-	case errors.Is(err, errMemberBanned):
-		c.JSON(http.StatusForbidden, gin.H{"error": "User is banned from this server"})
-	case errors.Is(err, errMemberAlreadyPresent):
-		c.JSON(http.StatusConflict, gin.H{"error": "User is already a member"})
-	case errors.Is(err, errServerGone):
-		// AddMember's permission check is this route's membership check.
-		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
-	default:
-		failure := presencehook.Classify(err)
-		if retryAfter, ok := failure.RetryAfterHeader(); ok {
-			c.Header(presencehook.HeaderRetryAfter, retryAfter)
-		}
-		h.log.Error("Failed to add member", "failure_class", failure.Code, "error", err)
-		c.JSON(failure.Status, gin.H{"error": failure.Body(errMsgFailedAddMember)})
-	}
-}
-
-// errMemberAlreadyPresent is the in-transaction signal for a no-op add. It never
-// reaches the client as an error string; AddMember maps it to 409.
-var errMemberAlreadyPresent = errors.New("members: user is already a member")
-
-// errMemberBanned is the in-transaction signal for a banned target. Like
-// errMemberAlreadyPresent it never reaches the client as a string; AddMember
-// maps it to 403.
-var errMemberBanned = errors.New("members: user is banned from this server")
 
 // These authoritative in-transaction denials keep the pooled preflight from
 // granting a moderation action after its mutable facts have changed.
@@ -895,33 +649,6 @@ func lockModerationUsersTx(ctx context.Context, tx *sql.Tx, actorID, targetUserI
 	return nil
 }
 
-// hydrateJoinerPresence pushes the newly authorized viewer their current
-// snapshot. It runs AFTER the commit and NEVER changes the response: hydration
-// has no minuend, so a missed hydrate shows the joiner less than they are
-// entitled to and self-corrects on the next presence event.
-//
-// Duplicated in members and invites, and it stays that way — the #2840 scope
-// review proposed hoisting it, and BOTH obvious homes are blocked by a real
-// constraint. internal/presence cannot host it: that package forbids importing
-// pkg/logger at all, enforced by TestActivityProductionEmitsNoPayloadOrIdentityLogs,
-// so a helper that logs cannot live there. internal/presencehook cannot host it
-// either: it deliberately imports only the zero-internal-dependency
-// presencecapture leaf, and giving it a dependency on presence to host a helper
-// would invert that layering. Twelve duplicated lines is the cheaper defect.
-func (h *Handler) hydrateJoinerPresence(ctx context.Context, viewerID string) {
-	if h.snapshots == nil {
-		return
-	}
-	parsed, parseErr := uuid.Parse(viewerID)
-	if parseErr != nil {
-		h.log.Error("Presence hydrate skipped", "failure_class", "invalid_viewer")
-		return
-	}
-	if _, err := h.snapshots.Snapshot(ctx, parsed); err != nil {
-		h.log.Error("Presence hydrate failed", "failure_class", "delivery")
-	}
-}
-
 // UpdateMember updates a member's role
 func (h *Handler) UpdateMember(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -979,7 +706,24 @@ func (h *Handler) UpdateMember(c *gin.Context) {
 		return
 	}
 
-	// Update role
+	// Update role inside the canonical lock-prefix transaction with atomic audit.
+	ctx := c.Request.Context()
+	tx, err := h.beginModerationTx(ctx, serverID, userID, targetUserID)
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errModerationTargetGone) {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgUserNotMember})
+		return
+	}
+	if err != nil {
+		h.log.Error("Failed to start member update transaction", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMember})
+		return
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			h.log.Error("Failed to roll back member update transaction", "error", rbErr)
+		}
+	}()
+
 	updateQuery := `
 		UPDATE server_members
 		SET role = $1
@@ -992,7 +736,7 @@ func (h *Handler) UpdateMember(c *gin.Context) {
 	member.UserID = targetUserID
 	member.Role = req.Role
 
-	err = h.db.QueryRow(updateQuery, req.Role, serverID, targetUserID).Scan(&member.JoinedAt)
+	err = tx.QueryRowContext(ctx, updateQuery, req.Role, serverID, targetUserID).Scan(&member.JoinedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		// The row is gone since the owner read: the server was deleted (its
 		// cascade removes the row) or the target left. Either way the target is
@@ -1005,11 +749,17 @@ func (h *Handler) UpdateMember(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMember})
 		return
 	}
-	if h.audit != nil {
-		if err := h.audit.Log(c.Request.Context(), serverID, &userID, "member_updated", "member", &targetUserID, nil); err != nil {
-			h.log.Warn("Member update audit write failed", "error", err)
-		}
+	receipt, err := h.audit.LogTx(ctx, tx, serverID, &userID, "member_updated", "member", &targetUserID, nil)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMember})
+		return
 	}
+	if err := tx.Commit(); err != nil {
+		h.log.Error("Failed to commit member role update", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMember})
+		return
+	}
+	receipt.Confirm(ctx)
 
 	h.log.Info("Member role updated", "server_id", serverID, "target_user", targetUserID, "new_role", req.Role, "updated_by", userID)
 
@@ -1097,8 +847,12 @@ func (h *Handler) TimeoutMember(c *gin.Context) {
 		return
 	}
 
-	duration := time.Duration(req.DurationSeconds) * time.Second
-	if duration < minTimeoutDuration || duration > maxTimeoutDuration {
+	if err := validateModerationReason(req.Reason); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	duration, ok := timeoutDuration(req.DurationSeconds)
+	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "duration_seconds must be between 60 and 604800"})
 		return
 	}
@@ -1108,9 +862,26 @@ func (h *Handler) TimeoutMember(c *gin.Context) {
 		return
 	}
 
+	ctx := c.Request.Context()
+	tx, err := h.beginModerationTx(ctx, serverID, userID, targetUserID)
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errModerationTargetGone) {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgUserNotMember})
+		return
+	}
+	if err != nil {
+		h.log.Error("Failed to start timeout transaction", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
+		return
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			h.log.Error("Failed to roll back timeout transaction", "error", rbErr)
+		}
+	}()
+
 	timedOutUntil := time.Now().UTC().Add(duration)
 	var storedUntil time.Time
-	err := h.db.QueryRowContext(c.Request.Context(),
+	err = tx.QueryRowContext(ctx,
 		"UPDATE server_members SET timed_out_until = $1 WHERE server_id = $2 AND user_id = $3 RETURNING timed_out_until",
 		timedOutUntil, serverID, targetUserID,
 	).Scan(&storedUntil)
@@ -1125,13 +896,21 @@ func (h *Handler) TimeoutMember(c *gin.Context) {
 		return
 	}
 
-	if h.audit != nil {
-		metadata := map[string]interface{}{"duration_seconds": req.DurationSeconds}
-		if req.Reason != "" {
-			metadata["reason"] = req.Reason
-		}
-		_ = h.audit.Log(c.Request.Context(), serverID, &userID, "member_timed_out", "member", &targetUserID, metadata) //nolint:errcheck
+	metadata := map[string]interface{}{"duration_seconds": int64(duration / time.Second)}
+	if req.Reason != "" {
+		metadata["reason"] = req.Reason
 	}
+	receipt, err := h.audit.LogTx(ctx, tx, serverID, &userID, "member_timed_out", "member", &targetUserID, metadata)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		h.log.Error("Failed to commit member timeout", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
+		return
+	}
+	receipt.Confirm(ctx)
 
 	h.broadcastTimeout(serverID, targetUserID, &storedUntil)
 
@@ -1163,7 +942,24 @@ func (h *Handler) RemoveTimeout(c *gin.Context) {
 		return
 	}
 
-	result, err := h.db.ExecContext(c.Request.Context(),
+	ctx := c.Request.Context()
+	tx, err := h.beginModerationTx(ctx, serverID, userID, targetUserID)
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errModerationTargetGone) {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgUserNotMember})
+		return
+	}
+	if err != nil {
+		h.log.Error("Failed to start remove-timeout transaction", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
+		return
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			h.log.Error("Failed to roll back remove-timeout transaction", "error", rbErr)
+		}
+	}()
+
+	result, err := tx.ExecContext(ctx,
 		"UPDATE server_members SET timed_out_until = NULL WHERE server_id = $1 AND user_id = $2",
 		serverID, targetUserID,
 	)
@@ -1172,15 +968,28 @@ func (h *Handler) RemoveTimeout(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
 		return
 	}
-	rows, _ := result.RowsAffected()
+	rows, err := result.RowsAffected()
+	if err != nil {
+		h.log.Error("Failed to inspect remove-timeout rows", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
+		return
+	}
 	if rows == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgUserNotMember})
 		return
 	}
 
-	if h.audit != nil {
-		_ = h.audit.Log(c.Request.Context(), serverID, &userID, "member_timeout_removed", "member", &targetUserID, nil) //nolint:errcheck
+	receipt, err := h.audit.LogTx(ctx, tx, serverID, &userID, "member_timeout_removed", "member", &targetUserID, nil)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
+		return
 	}
+	if err := tx.Commit(); err != nil {
+		h.log.Error("Failed to commit timeout removal", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedTimeoutMember})
+		return
+	}
+	receipt.Confirm(ctx)
 
 	h.broadcastTimeout(serverID, targetUserID, nil)
 
@@ -1382,6 +1191,8 @@ type memberAuthorityFence struct {
 	// users.badge_server_id for this server, triggering a post-commit
 	// profile_updated broadcast with server_tag: null (#2477).
 	clearedBadgeUser *models.User
+	// auditReceipt is confirmed only after the removal/ban transaction commits.
+	auditReceipt rbac.AuditReceipt
 }
 
 const badgeRevocationBroadcastTimeout = 2 * time.Second
@@ -1457,7 +1268,10 @@ func (h *Handler) execRemovalFenceTx(ctx context.Context, req removalFenceReques
 		}
 
 		queries := []string{
-			// FIRST, and deliberately: this is the audience-destroying write.
+			// Capture live restrictions before deleting the membership row so
+			// leaving or being kicked never clears a timeout, mute, or deafen.
+			captureRestrictionsQuery,
+			// FIRST audience-destroying write after capture.
 			`DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`,
 			`DELETE FROM channel_read_states WHERE user_id = $2 AND channel_id IN (SELECT id FROM channels WHERE server_id = $1)`,
 		}
@@ -1476,6 +1290,15 @@ func (h *Handler) execRemovalFenceTx(ctx context.Context, req removalFenceReques
 		if fenceErr != nil {
 			return abandon(fenceErr, "fence removed member channel authority")
 		}
+		auditAction := "member_removed"
+		if actorID == targetUserID {
+			auditAction = "member_left"
+		}
+		receipt, auditErr := h.audit.LogTx(ctx, tx, serverID, &actorID, auditAction, "member", &targetUserID, nil)
+		if auditErr != nil {
+			return abandon(auditErr, "write member removal audit")
+		}
+		fence.auditReceipt = receipt
 
 		return presencehook.Complete(ctx, h.graphPresence, tx, plan)
 	})
@@ -1767,17 +1590,6 @@ func (h *Handler) removalFenceRequest(
 	return req, ok
 }
 
-// auditMemberRemoval records a committed removal. Best-effort: the member is
-// already removed, so a failed write is logged and changes no response.
-func (h *Handler) auditMemberRemoval(ctx context.Context, serverID, actorID, targetUserID, auditAction string) {
-	if h.audit == nil {
-		return
-	}
-	if err := h.audit.Log(ctx, serverID, &actorID, auditAction, "member", &targetUserID, nil); err != nil {
-		h.log.Warn("Member removal audit write failed", "error", err)
-	}
-}
-
 // RemoveMember removes a member from a server (kick or leave)
 func (h *Handler) RemoveMember(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -1841,15 +1653,13 @@ func (h *Handler) RemoveMember(c *gin.Context) {
 			return
 		}
 	}
-	// Committed, so the gate settles now (a no-op unless it verified).
+	// Committed, so the gate settles and the audit receipt confirms now.
 	h.settleModerationGate(c.Request.Context(), fence.gateOutcome, fenceReq.confirm, userID)
+	fence.auditReceipt.Confirm(c.Request.Context())
 	action := "removed"
-	auditAction := "member_removed"
 	if auth.isSelfRemoval {
 		action = "left"
-		auditAction = "member_left"
 	}
-	h.auditMemberRemoval(c.Request.Context(), serverID, userID, targetUserID, auditAction)
 
 	memberRemoved := websocket.OutgoingMessage{
 		Type: "member_removed",
@@ -2199,6 +2009,9 @@ func (h *Handler) writeBanTx(
 	`, req.serverID, req.targetUserID, req.actorID, req.reason); err != nil {
 		return abandon(err, "record server ban")
 	}
+	if _, err := tx.ExecContext(ctx, captureRestrictionsQuery, req.serverID, req.targetUserID); err != nil {
+		return abandon(err, "capture member restrictions")
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`, req.serverID, req.targetUserID); err != nil {
 		return abandon(err, "delete server member")
 	}
@@ -2210,15 +2023,24 @@ func (h *Handler) writeBanTx(
 		return abandon(badgeErr, "clear banned member badge")
 	}
 	fence.clearedBadgeUser = clearedBadgeUser
-	if !isMember {
-		return nil
+	if isMember {
+		rotations, deniedByChannel, err := h.authority.FenceKnownLossTx(ctx, tx, req.serverID, req.actorID, req.targetUserID, fence.channelIDs)
+		if err != nil {
+			return abandon(err, "fence banned member channel authority")
+		}
+		fence.rotations = rotations
+		fence.deniedByChannel = deniedByChannel
 	}
-	rotations, deniedByChannel, err := h.authority.FenceKnownLossTx(ctx, tx, req.serverID, req.actorID, req.targetUserID, fence.channelIDs)
+	reasonVal := ""
+	if req.reason != nil {
+		reasonVal = *req.reason
+	}
+	receipt, err := h.audit.LogTx(ctx, tx, req.serverID, &req.actorID, "member_banned", "member", &req.targetUserID,
+		map[string]interface{}{"reason": reasonVal})
 	if err != nil {
-		return abandon(err, "fence banned member channel authority")
+		return abandon(err, "write member ban audit")
 	}
-	fence.rotations = rotations
-	fence.deniedByChannel = deniedByChannel
+	fence.auditReceipt = receipt
 	return nil
 }
 
@@ -2322,6 +2144,10 @@ func (h *Handler) BanMember(c *gin.Context) {
 	if !bindOptionalBody(c, &req) { // #1353 optional body; empty OK, malformed rejected
 		return
 	}
+	if err := validateModerationReason(req.Reason); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	fenceReq, ok := h.banFenceRequest(c, serverID, targetUserID, userID, req)
 	if !ok {
 		return
@@ -2348,12 +2174,9 @@ func (h *Handler) BanMember(c *gin.Context) {
 			return
 		}
 	}
-	// Committed, so the gate settles now (a no-op unless it verified).
+	// Committed, so the gate settles and the audit receipt confirms now.
 	h.settleModerationGate(c.Request.Context(), fence.gateOutcome, fenceReq.confirm, userID)
-	if h.audit != nil {
-		_ = h.audit.Log(c.Request.Context(), serverID, &userID, "member_banned", "member", &targetUserID, //nolint:errcheck
-			map[string]interface{}{"reason": req.Reason})
-	}
+	fence.auditReceipt.Confirm(c.Request.Context())
 
 	serverUUID, _ := uuid.Parse(serverID)
 	memberRemoved := websocket.OutgoingMessage{
@@ -2420,7 +2243,24 @@ func (h *Handler) UnbanMember(c *gin.Context) {
 		return
 	}
 
-	result, err := h.db.Exec(`DELETE FROM server_bans WHERE server_id = $1 AND user_id = $2`, serverID, targetUserID)
+	ctx := c.Request.Context()
+	tx, err := h.beginModerationTx(ctx, serverID, userID, targetUserID)
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errModerationTargetGone) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "User is not banned"})
+		return
+	}
+	if err != nil {
+		h.log.Error("Failed to start unban transaction", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to unban member"})
+		return
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			h.log.Error("Failed to roll back unban transaction", "error", rbErr)
+		}
+	}()
+
+	result, err := tx.ExecContext(ctx, `DELETE FROM server_bans WHERE server_id = $1 AND user_id = $2`, serverID, targetUserID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to unban member"})
 		return
@@ -2434,11 +2274,17 @@ func (h *Handler) UnbanMember(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "User is not banned"})
 		return
 	}
-	if h.audit != nil {
-		if err := h.audit.Log(c.Request.Context(), serverID, &userID, "member_unbanned", "member", &targetUserID, nil); err != nil {
-			h.log.Warn("Member unban audit write failed", "error", err)
-		}
+	receipt, err := h.audit.LogTx(ctx, tx, serverID, &userID, "member_unbanned", "member", &targetUserID, nil)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to unban member"})
+		return
 	}
+	if err := tx.Commit(); err != nil {
+		h.log.Error("Failed to commit unban", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to unban member"})
+		return
+	}
+	receipt.Confirm(ctx)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Member unbanned"})
 }
