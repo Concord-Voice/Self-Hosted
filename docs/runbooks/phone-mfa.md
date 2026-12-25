@@ -236,7 +236,7 @@ cannot confirm this, the record stays for the retention period. Each record
 keeps the retention period it was written with, so a new value applies to new
 records only.
 
-A consent recorded before migration 261 has none of the new fields, and they are
+A consent recorded before migration 262 has none of the new fields, and they are
 not filled in later. A withdrawal of it still records its own request.
 
 There is no command that reads a consent record. Reading one needs database
@@ -471,7 +471,7 @@ consent receipts, or an unexpired destination-fence quarantine; drain those
 states before retrying it. Keep the additive schema while compatible readers
 are still serving.
 
-Apply migration 261 before the binary that writes consent evidence.
+Apply migration 262 before the binary that writes consent evidence.
 
 The steps below need `cmd/migrate` from a source checkout and a `DATABASE_URL`
 that reaches the database (`./migrate -command=down -steps=1`,
@@ -479,16 +479,16 @@ that reaches the database (`./migrate -command=down -steps=1`,
 neither. There, recover the previous release from its pre-update captures, as in
 [Backup and restore](selfhost-backup-restore.md).
 
-- **To roll back before the first consent:** stop the control plane, run the 261
+- **To roll back before the first consent:** stop the control plane, run the 262
   down from this release's source, then start the older image. An older image
-  cannot start while 261 is recorded.
+  cannot start while 262 is recorded.
 - **After the first consent:** recover by rolling forward. The down refuses while
   any record holds a number, address, application, version or grant link.
 - **A failed up** (usually the 3-second lock timeout, `55P03`) rolls back whole and
-  leaves 261 dirty. If `phone_mfa_consent_events.phone_ciphertext` does not exist,
-  fix the cause, force **260**, and migrate again.
-- **A refused or timed-out down** leaves 260 dirty with the schema still at 261. If
-  the column exists, force **261**.
+  leaves 262 dirty. If `phone_mfa_consent_events.phone_ciphertext` does not exist,
+  fix the cause, force **261**, and migrate again.
+- **A refused or timed-out down** leaves 261 dirty with the schema still at 262. If
+  the column exists, force **262**.
 
 ## Policy-aware rollout
 

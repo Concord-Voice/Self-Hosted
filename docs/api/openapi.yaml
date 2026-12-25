@@ -13009,7 +13009,9 @@ paths:
         While paired sign-in is active, turn off Hardened Mode before removing either factor.
         Omitting method removes both email and SMS MFA methods and clears them from
 
-        recovery-only settings. Idempotent. Step-up auth: requires `password` (plus
+        recovery-only settings. It also withdraws phone consent. The withdrawal and original
+        consent records, which hold the encrypted number and the IP address, stay for the
+        configured retention period, without a link to the account. Idempotent. Step-up auth: requires `password` (plus
         `mfa_code` for an account with an inline-verifiable factor — TOTP or WebAuthn),
         verified inside the write transaction under a first-statement `FOR NO KEY UPDATE`
         lock on the user row. A missing or empty body is treated as no credentials sent,
@@ -15764,6 +15766,9 @@ paths:
         server it belongs to but does not own, and each such server's channel
         key epochs advance; the request is refused with 500, and nothing is
         erased, when the server cannot fence those keys.
+        Phone consent records, which hold the encrypted number and the IP
+        address, stay for the operator's configured retention period, without
+        a link to the account.
         Rate limit: 3 requests per 24 hours (user-based).
       security:
       - BearerAuth: []

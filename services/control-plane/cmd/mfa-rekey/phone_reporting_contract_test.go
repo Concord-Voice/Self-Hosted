@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,17 @@ func TestReportPhoneContract(t *testing.T) {
 		assert.Contains(t, out.String(), "2 active factor(s) need re-encryption to version 7")
 		assert.Contains(t, out.String(), "3 live enrollment/replacement candidate(s)")
 		assert.Empty(t, errOut.String())
+	})
+
+	t.Run("a consent record on an older key blocks retirement", func(t *testing.T) {
+		consentID := uuid.NewString()
+		var out, errOut bytes.Buffer
+		code := reportPhone(mfa.PhoneRekeyResult{SchemaAvailable: true, Scanned: 1, ConsentPending: 1, Pending: 1,
+			Failed: []mfa.PhoneRekeyFailure{{ConsentID: consentID, SealedVersion: 1, Err: errors.New("no key")}}}, false, 2, &out, &errOut)
+
+		assert.Equal(t, 1, code)
+		assert.Contains(t, errOut.String(), "FAILED phone_consent="+consentID+" sealed_version=1")
+		assert.Contains(t, errOut.String(), "PENDING: 0 active factor(s), 0 live enrollment/replacement candidate(s) and 1 consent record(s)")
 	})
 }
 

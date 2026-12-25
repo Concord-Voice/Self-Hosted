@@ -300,9 +300,10 @@ func inPhoneRekeyCheck(ctx context.Context, db *sql.DB, check func(*sql.Tx) erro
 			err = errors.Join(err, fmt.Errorf("rollback phone rekey convergence check: %w", rollbackErr))
 		}
 	}()
-	// Shorter than the 3 s settle limit of a send, so a queued table lock cannot
-	// stop a refused send from deleting its consent record.
-	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
+	// A check takes at most two table locks and this limit applies to each, so
+	// both waits fit in the 3 s settle limit of a send. A queued table lock then
+	// cannot stop a refused send from deleting its consent record.
+	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout = '1s'`); err != nil {
 		return fmt.Errorf("set phone rekey convergence lock timeout: %w", err)
 	}
 	if err = check(tx); err != nil {

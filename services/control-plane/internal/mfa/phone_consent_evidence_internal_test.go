@@ -2,12 +2,15 @@ package mfa
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -136,4 +139,49 @@ func TestRekeyRewrapsConsentRecords(t *testing.T) {
 	require.Len(t, result.Failed, 1)
 	assert.Equal(t, lost, result.Failed[0].ConsentID)
 	assert.Empty(t, result.Failed[0].FactorID)
+}
+
+// The rekey command runs before the consent migration during an upgrade.
+func TestRekeyPhoneFactorsWorksBeforeTheConsentColumnsExist(t *testing.T) {
+	_, _, factorID, _ := seedPhoneRekeyFactor(t, true)
+	_, activeRing := phoneRekeyRings(t)
+	owner := testdb.AdminDB(t)
+	const schema = "phone_rekey_before_consent"
+	drop := func() {
+		_, err := owner.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`)
+		require.NoError(t, err)
+	}
+	drop()
+	t.Cleanup(drop)
+	for _, statement := range []string{
+		`CREATE SCHEMA ` + schema,
+		`CREATE TABLE ` + schema + `.user_mfa_phone_factors (LIKE public.user_mfa_phone_factors INCLUDING ALL)`,
+		`CREATE TABLE ` + schema + `.phone_mfa_operations (LIKE public.phone_mfa_operations INCLUDING ALL)`,
+		`CREATE TABLE ` + schema + `.phone_mfa_consent_events (LIKE public.phone_mfa_consent_events)`,
+		`ALTER TABLE ` + schema + `.phone_mfa_consent_events
+			DROP COLUMN phone_ciphertext, DROP COLUMN phone_nonce, DROP COLUMN encryption_key_version`,
+		`INSERT INTO ` + schema + `.user_mfa_phone_factors SELECT * FROM public.user_mfa_phone_factors`,
+	} {
+		_, err := owner.Exec(statement)
+		require.NoError(t, err)
+	}
+	address, err := url.Parse(testdb.DatabaseURL())
+	require.NoError(t, err)
+	query := address.Query()
+	query.Set("search_path", schema)
+	address.RawQuery = query.Encode()
+	old, err := sql.Open("postgres", address.String())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, old.Close()) })
+
+	dry, err := RekeyPhoneFactors(t.Context(), old, activeRing, 10, true)
+	require.NoError(t, err)
+	assert.Equal(t, 1, dry.Pending)
+	live, err := RekeyPhoneFactors(t.Context(), old, activeRing, 10, false)
+	require.NoError(t, err)
+	assert.Equal(t, 1, live.Rekeyed)
+	assert.Zero(t, live.Pending)
+	var version int
+	require.NoError(t, old.QueryRow(`SELECT encryption_key_version FROM user_mfa_phone_factors WHERE factor_id=$1`, factorID).Scan(&version))
+	assert.Equal(t, activeRing.ActiveVersion(), version)
 }

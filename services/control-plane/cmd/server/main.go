@@ -1244,12 +1244,15 @@ const loginFamilySweepBudget = 10 * time.Second
 // or starving the login-family sweep.
 const phoneMFACleanupBudget = 5 * time.Second
 
+// cleanupTaskBudget is the time that runCleanup's first six tasks share.
+const cleanupTaskBudget = 30 * time.Second
+
 func runCleanup(ctx context.Context, db *sql.DB, redisClient *redis.Client, log *logger.Logger, ownershipCleanup func(context.Context)) {
-	runCleanupWithLoginFamilySweep(ctx, db, redisClient, log, ownershipCleanup, loginfamily.SweepRetiredEvidence)
+	runCleanupWithLoginFamilySweep(ctx, db, redisClient, log, ownershipCleanup, cleanupTaskBudget, loginfamily.SweepRetiredEvidence)
 }
 
-func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient *redis.Client, log *logger.Logger, ownershipCleanup func(context.Context), sweep func(context.Context, *sql.DB, int) (loginfamily.GCResult, error)) {
-	taskCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+func runCleanupWithLoginFamilySweep(ctx context.Context, db *sql.DB, redisClient *redis.Client, log *logger.Logger, ownershipCleanup func(context.Context), taskBudget time.Duration, sweep func(context.Context, *sql.DB, int) (loginfamily.GCResult, error)) {
+	taskCtx, cancel := context.WithTimeout(ctx, taskBudget)
 	defer cancel()
 
 	// Task 1: Purge naturally expired refresh tokens that were never cleaned up

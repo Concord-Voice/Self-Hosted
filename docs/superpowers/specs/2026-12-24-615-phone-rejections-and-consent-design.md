@@ -1,6 +1,6 @@
 # Phone MFA: provider rejections and consent records (#615)
 
-**Status:** built. PR A (rejections), then PR B (consent record, migration 000261).
+**Status:** built. PR A (rejections), then PR B (consent record, migration 000262).
 Section 1 and the code references in section 5 describe the code before #832.
 Paths are relative to `services/control-plane/` unless they start with `docs/`.
 
@@ -123,9 +123,9 @@ is accepted too. A refused attempt also stops locking someone else's number.
 
 ## 6. PR B: consent record
 
-### 6.1 Migration `000261_phone_consent_evidence`
+### 6.1 Migration `000262_phone_consent_evidence`
 
-Take the next free number at build time (highest today: 000260). All columns are nullable, on
+Take the next free number at build time (000262 at the last update). All columns are nullable, on
 `phone_mfa_consent_events`:
 
 | Column | Type | Rule |
@@ -144,7 +144,7 @@ Take the next free number at build time (highest today: 000260). All columns are
 - **Down:** guarded in the 000178 shape. It takes `ACCESS EXCLUSIVE`, then refuses with `restrict_violation`
   while any row holds a new column. After a refusal, force this migration's own number, never the one below.
   Once a consent is recorded, recovery is roll-forward only.
-- **Downstream numbering:** the Hosted mirror already uses 000261 and 000262, so this file becomes 000263 there and its
+- **Downstream numbering:** the Hosted mirror already uses numbers up to 000262, so this file gets a later number there and its
   import opens as a draft. Keep the version number out of the SQL, and renumber the test file with it.
 
 ### 6.2 The number

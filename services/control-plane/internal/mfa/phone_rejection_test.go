@@ -14,6 +14,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phonedispatch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
 	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
@@ -98,16 +99,44 @@ func TestPhoneRefusedSendDeletesTheNumberBehindAQueuedRekey(t *testing.T) {
 			_, rekeyErr := mfa.RekeyPhoneFactors(t.Context(), ts.DB, ring, 10, false)
 			rekeyed <- rekeyErr
 		}()
-		assert.Eventually(t, func() bool {
-			var waiting bool
-			scanErr := ts.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock')`).Scan(&waiting)
-			return scanErr == nil && waiting
-		}, 5*time.Second, 5*time.Millisecond)
+		testdb.WaitForRelationLockWaiter(t, ts.DB, "phone_mfa_consent_events", "ShareLock")
 	}
 	_, err = engine.StartEnrollment(ctx, request)
 	require.ErrorIs(t, err, phoneverify.ErrRejected)
 	assert.Empty(t, consentRecords(t, ts))
 	assert.Error(t, <-rekeyed, "the operator reruns the rekey")
+}
+
+// An erasure holds the user and the consent record while the provider refuses.
+// The release must wait for it, not deadlock with it.
+func TestPhoneRefusedSendDuringAccountErasureLeavesNoNumber(t *testing.T) {
+	provider := &refusingPhoneDelivery{refusal: landline}
+	ts, engine, request, ctx := newDispatchContractFixture(t, provider)
+	erasure, err := ts.DB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = erasure.Rollback() }()
+	var txID int64
+	require.NoError(t, erasure.QueryRow(`SELECT txid_current()`).Scan(&txID))
+	provider.during = func() {
+		for _, lock := range []string{
+			`SELECT 1 FROM users WHERE id=$1 FOR UPDATE`,
+			`SELECT 1 FROM phone_mfa_consent_events WHERE user_id=$1 FOR UPDATE`,
+		} {
+			_, lockErr := erasure.Exec(lock, request.UserID)
+			assert.NoError(t, lockErr)
+		}
+	}
+	sent := make(chan error, 1)
+	go func() {
+		_, sendErr := engine.StartEnrollment(ctx, request)
+		sent <- sendErr
+	}()
+	testdb.WaitForRowLockWaiter(t, ts.DB, testdb.TransactionIDForLockProbe(txID))
+	_, err = erasure.Exec(`DELETE FROM users WHERE id=$1`, request.UserID)
+	require.NoError(t, err, "the erasure must not deadlock with the release")
+	require.NoError(t, erasure.Commit())
+	require.Error(t, <-sent)
+	assert.Empty(t, consentRecords(t, ts))
 }
 
 func TestPhoneRefusedSendsStayWithinTheSendBudget(t *testing.T) {

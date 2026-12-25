@@ -12,20 +12,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Migration 000261 (#615): consent evidence columns on phone_mfa_consent_events.
+// Migration 000262 (#615): consent evidence columns on phone_mfa_consent_events.
 // Every round trip and refusal runs in a transaction that is rolled back.
 
-const m261Table = "phone_mfa_consent_events"
+const m262Table = "phone_mfa_consent_events"
 
-func m261SQL(t *testing.T, direction string) string {
+func m262SQL(t *testing.T, direction string) string {
 	t.Helper()
-	contents, err := os.ReadFile(filepath.Clean("../../migrations/000261_phone_consent_evidence." + direction + ".sql"))
+	contents, err := os.ReadFile(filepath.Clean("../../migrations/000262_phone_consent_evidence." + direction + ".sql"))
 	require.NoError(t, err)
 	return string(contents)
 }
 
-// m261Insert writes one consent event with one extra column list and its values.
-func m261Insert(q migrationExecer, action, columns, values string) error {
+// m262Insert writes one consent event with one extra column list and its values.
+func m262Insert(q migrationExecer, action, columns, values string) error {
 	statement := `INSERT INTO phone_mfa_consent_events
 		(consent_id, destination_digest, action, route, consent_version, terms_url, privacy_url`
 	tail := `) VALUES ($1, $2, $3, 'text', 'v1', 'https://terms.test', 'https://privacy.test'`
@@ -36,7 +36,7 @@ func m261Insert(q migrationExecer, action, columns, values string) error {
 	return err
 }
 
-func TestMigration000261_RoundTripAndChecks(t *testing.T) {
+func TestMigration000262_RoundTripAndChecks(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	tx, err := db.Begin()
@@ -49,23 +49,23 @@ func TestMigration000261_RoundTripAndChecks(t *testing.T) {
 				'phone_mfa_stamp_termination_retention()'::regprocedure)`).Scan(&out))
 		return out
 	}
-	applied, appliedComments := migrationSchemaSnapshot(t, tx, m261Table), comments()
+	applied, appliedComments := migrationSchemaSnapshot(t, tx, m262Table), comments()
 	for _, application := range []string{"desktop", "ios", "android", "web"} {
-		require.NoError(t, m261Insert(tx, "grant", "client_application, client_version", "'"+application+"', repeat('1', 32)"))
+		require.NoError(t, m262Insert(tx, "grant", "client_application, client_version", "'"+application+"', repeat('1', 32)"))
 	}
 	_, err = tx.Exec("DELETE FROM phone_mfa_consent_events")
 	require.NoError(t, err)
 	// A record from before this change has no evidence and does not block the down.
-	require.NoError(t, m261Insert(tx, "grant", "", ""))
-	_, err = tx.Exec(m261SQL(t, "down"))
+	require.NoError(t, m262Insert(tx, "grant", "", ""))
+	_, err = tx.Exec(m262SQL(t, "down"))
 	require.NoError(t, err)
-	assert.NotEqual(t, applied, migrationSchemaSnapshot(t, tx, m261Table))
+	assert.NotEqual(t, applied, migrationSchemaSnapshot(t, tx, m262Table))
 	assert.Contains(t, comments(), "Consent and withdrawal receipts without OTPs or plaintext phone numbers.")
 	assert.Contains(t, comments(), "Keyed destination digest; routable number is intentionally absent.")
 	assert.Contains(t, comments(), "Operator-configured retention deadline for this pseudonymous receipt.")
-	_, err = tx.Exec(m261SQL(t, "up"))
+	_, err = tx.Exec(m262SQL(t, "up"))
 	require.NoError(t, err)
-	assert.Equal(t, applied, migrationSchemaSnapshot(t, tx, m261Table))
+	assert.Equal(t, applied, migrationSchemaSnapshot(t, tx, m262Table))
 	assert.Equal(t, appliedComments, comments())
 
 	for name, tc := range map[string]struct{ action, columns, values, constraint string }{
@@ -79,14 +79,14 @@ func TestMigration000261_RoundTripAndChecks(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, err := tx.Exec("SAVEPOINT refused")
 			require.NoError(t, err)
-			migrationRequirePQError(t, m261Insert(tx, tc.action, tc.columns, tc.values), "23514", tc.constraint)
+			migrationRequirePQError(t, m262Insert(tx, tc.action, tc.columns, tc.values), "23514", tc.constraint)
 			_, err = tx.Exec("ROLLBACK TO SAVEPOINT refused")
 			require.NoError(t, err)
 		})
 	}
 }
 
-func TestMigration000261_DownRefusesWhileEvidenceExists(t *testing.T) {
+func TestMigration000262_DownRefusesWhileEvidenceExists(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
 	const message = "cannot roll back phone consent evidence while a record holds it"
@@ -102,15 +102,15 @@ func TestMigration000261_DownRefusesWhileEvidenceExists(t *testing.T) {
 			tx, err := db.Begin()
 			require.NoError(t, err)
 			defer migrationRollback(t, tx)
-			require.NoError(t, m261Insert(tx, tc.action, tc.columns, tc.values))
-			_, err = tx.Exec(m261SQL(t, "down"))
+			require.NoError(t, m262Insert(tx, tc.action, tc.columns, tc.values))
+			_, err = tx.Exec(m262SQL(t, "down"))
 			migrationRequirePQError(t, err, "23001", "")
 			assert.Contains(t, err.Error(), message)
 		})
 	}
 
 	t.Run("checks only after it holds the lock", func(t *testing.T) {
-		migrationRequireGuardRunsUnderLock(t, db, m261SQL(t, "down"), m261Table, message,
-			func(tx *sql.Tx) error { return m261Insert(tx, "grant", "client_version", `'1.2.3'`) })
+		migrationRequireGuardRunsUnderLock(t, db, m262SQL(t, "down"), m262Table, message,
+			func(tx *sql.Tx) error { return m262Insert(tx, "grant", "client_version", `'1.2.3'`) })
 	})
 }

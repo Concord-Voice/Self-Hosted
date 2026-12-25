@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
@@ -112,6 +113,72 @@ func TestPhoneWithdrawalRecordsItsOwnRequestAndNamesTheGrant(t *testing.T) {
 			assert.Equal(t, "+14155550123", grant.Number, "the number stays readable after withdrawal")
 			assert.False(t, grant.Linked)
 			assert.False(t, grant.Deadline.Time.Before(withdrawal.Deadline.Time), "the number must outlive the link to it")
+		})
+	}
+}
+
+func TestPhoneReplacementRecordsItsOwnRequestAndNamesTheOldGrant(t *testing.T) {
+	ts, _, _, user, secret := phoneHandlerFaultFixture(t)
+	enroll := func(phone, code string, headers http.Header) {
+		t.Helper()
+		start := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/setup", map[string]any{"password": testPassword, "mfa_code": code,
+			"phone": phone, "route": "text", "consent_version": ts.Config.PhoneMFA.ConsentVersion, "consented": true}, headers)
+		require.Equal(t, http.StatusCreated, start.Code, start.Body.String())
+		var operation struct {
+			ID string `json:"enrollment_id"`
+		}
+		testhelpers.ParseJSON(t, start, &operation)
+		verified := ts.DoRequest(http.MethodPost, "/api/v1/mfa/phone/verify",
+			map[string]any{"enrollment_id": operation.ID, "code": "123456"}, headers)
+		require.Equal(t, http.StatusOK, verified.Code, verified.Body.String())
+	}
+	enroll("+14155550188", phoneHandlerFaultCode(t, secret, false), consentHeaders(user.AccessToken, "", "1.2.3"))
+	enroll("+14155550189", phoneHandlerFaultCode(t, secret, true), consentHeaders(user.AccessToken, "android", "2.0.1"))
+
+	records := consentRecords(t, ts)
+	require.Len(t, records, 3)
+	old, replacement, withdrawal := records[0], records[1], records[2]
+	assert.Equal(t, "+14155550188", old.Number)
+	assert.Equal(t, "+14155550189", replacement.Number)
+	require.Equal(t, "withdraw", withdrawal.Action)
+	assert.Equal(t, old.ID, withdrawal.Grant)
+	assert.Equal(t, "android", withdrawal.Application)
+	assert.Equal(t, "2.0.1", withdrawal.Version)
+	assert.NotEmpty(t, withdrawal.IP)
+	assert.False(t, old.Linked)
+	assert.True(t, replacement.Linked)
+}
+
+func TestPhoneConsentNumberStaysReadableForTheConfiguredRetention(t *testing.T) {
+	for name, end := range map[string]func(*testing.T, *testhelpers.TestServer){
+		"the enrollment expires": func(t *testing.T, ts *testhelpers.TestServer) {
+			_, err := ts.DB.Exec(`UPDATE phone_mfa_operations SET created_at=clock_timestamp()-interval '2 minutes',
+				expires_at=clock_timestamp()-interval '1 minute'`)
+			require.NoError(t, err)
+			_, err = mfa.CleanupExpiredPhoneMFA(t.Context(), ts.DB, 10)
+			require.NoError(t, err)
+		},
+		"the operator turns phone MFA off": func(t *testing.T, ts *testhelpers.TestServer) {
+			_, err := mfa.InitializePhoneGeneration(t.Context(), ts.DB, config.PhoneMFAConfig{})
+			require.NoError(t, err)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			provider := &scriptedPhoneDelivery{sid: "VE0123456789abcdef0123456789abcdef"}
+			ts, _, request, ctx := newDispatchContractFixture(t, provider)
+			// A new retention period needs a new generation.
+			_, err := mfa.InitializePhoneGeneration(t.Context(), ts.DB, config.PhoneMFAConfig{})
+			require.NoError(t, err)
+			ts.Config.PhoneMFA.ConsentRetentionDays = 1461
+			_, err = phoneReplica(t, ts, provider).StartEnrollment(ctx, request)
+			require.NoError(t, err)
+			end(t, ts)
+
+			records := consentRecords(t, ts)
+			require.Len(t, records, 1)
+			assert.False(t, records[0].Linked)
+			assert.Equal(t, request.Phone, records[0].Number)
+			assert.WithinDuration(t, time.Now().Add(1461*24*time.Hour), records[0].Deadline.Time, time.Hour)
 		})
 	}
 }

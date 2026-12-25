@@ -524,6 +524,12 @@ func (p *PhoneOperations) releaseSend(ctx context.Context, d phoneDispatch, reje
 		return unrecorded(err)
 	}
 	defer rollbackPhone(tx)
+	// Take the user row before the operation and its consent record, like
+	// withdrawal, so an account erasure cannot deadlock with this release. An
+	// account that is already gone has no row to lock.
+	if _, err = tx.ExecContext(ctx, `SELECT 1 FROM users WHERE id=$1 FOR KEY SHARE`, d.userID); err != nil {
+		return unrecorded(err)
+	}
 	retry := d.priorReuse != nil
 	result, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations SET
 		state=CASE WHEN $4 THEN 'pending' ELSE 'canceled' END,
