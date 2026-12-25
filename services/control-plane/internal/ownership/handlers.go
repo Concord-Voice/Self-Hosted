@@ -111,6 +111,11 @@ func (h *Handler) HasPresenceRecheck() bool {
 	return h.presenceRecheck != nil
 }
 
+// HasAuditWriter reports whether an audit writer was wired.
+func (h *Handler) HasAuditWriter() bool {
+	return h != nil && h.audit != nil
+}
+
 // recheckVoiceBothParties re-pushes permissions for the two sides of an
 // ownership change who may be sitting in a voice channel right now.
 func (h *Handler) recheckVoiceBothParties(serverID, fromUserID, toUserID string) {

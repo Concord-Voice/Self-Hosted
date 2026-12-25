@@ -142,6 +142,11 @@ func (h *Handler) disconnectVoiceUser(serverID, userID string) {
 	h.voiceEnforcer.DisconnectUser(serverID, userID)
 }
 
+// HasAuditWriter reports whether an audit writer was wired.
+func (h *Handler) HasAuditWriter() bool {
+	return h != nil && h.audit != nil
+}
+
 // NewHandler creates a new member handler
 func NewHandler(db *sql.DB, log *logger.Logger, redisClient *redis.Client, hub *websocket.Hub, resolver *rbac.Resolver, audit *rbac.AuditWriter) *Handler {
 	return &Handler{

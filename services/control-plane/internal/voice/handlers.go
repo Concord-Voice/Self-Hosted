@@ -586,6 +586,11 @@ type Handler struct {
 	beforeVoiceEffectForTest          func()
 }
 
+// HasAuditWriter reports whether an audit writer was wired.
+func (h *Handler) HasAuditWriter() bool {
+	return h != nil && h.audit != nil
+}
+
 // HandlerDeps groups the dependencies required to construct a Handler.
 //
 // Audit may be nil. Lightweight test constructions leave it nil, and the move
