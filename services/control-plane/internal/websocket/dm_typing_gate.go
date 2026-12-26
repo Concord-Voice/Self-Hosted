@@ -28,12 +28,16 @@ func (h *Hub) dispatchDMTyping(broadcastMsg DMBroadcastMessage, conversationID, 
 		// Pool saturated; drop transient typing indicator instead of blocking Run.
 		return
 	}
+	parentCtx := h.ingressCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	go func() {
 		defer func() { <-slots }()
-		ctx, cancel := context.WithTimeout(context.Background(), channelAuthCtxTimeout)
+		ctx, cancel := context.WithTimeout(parentCtx, channelAuthCtxTimeout)
 		defer cancel()
 		if err := h.dmTypingAllowed(ctx, conversationID, userID); err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil && parentCtx.Err() == nil {
 				log.Printf("dm_typing sender gate timed out for conversation %s", sanitizeLogValue(conversationID))
 			}
 			return

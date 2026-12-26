@@ -1679,12 +1679,7 @@ func snapshotErasedChannelViewersBestEffort(
 	for i, cid := range channelIDs {
 		ids, err := channelperm.AllViewers(ctx, tx, serverIDs[i], cid)
 		if err != nil {
-			if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT channel_viewer_snapshot`); rbErr != nil && log != nil {
-				log.Warn("delete account: rollback viewer snapshot savepoint failed", "error", rbErr)
-			}
-			if _, relErr := tx.ExecContext(ctx, `RELEASE SAVEPOINT channel_viewer_snapshot`); relErr != nil && log != nil {
-				log.Warn("delete account: release viewer snapshot savepoint failed", "error", relErr)
-			}
+			rollbackViewerSnapshotSavepoint(ctx, tx, log)
 			if log != nil {
 				log.Warn("delete account: channel viewer snapshot failed; continuing erasure", "channel_id", cid, "error", err)
 			}
@@ -1692,10 +1687,21 @@ func snapshotErasedChannelViewersBestEffort(
 		}
 		viewers[cid] = ids
 	}
+	releaseViewerSnapshotSavepoint(ctx, tx, log)
+	return viewers
+}
+
+func rollbackViewerSnapshotSavepoint(ctx context.Context, tx *sql.Tx, log *logger.Logger) {
+	if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT channel_viewer_snapshot`); rbErr != nil && log != nil {
+		log.Warn("delete account: rollback viewer snapshot savepoint failed", "error", rbErr)
+	}
+	releaseViewerSnapshotSavepoint(ctx, tx, log)
+}
+
+func releaseViewerSnapshotSavepoint(ctx context.Context, tx *sql.Tx, log *logger.Logger) {
 	if _, relErr := tx.ExecContext(ctx, `RELEASE SAVEPOINT channel_viewer_snapshot`); relErr != nil && log != nil {
 		log.Warn("delete account: release viewer snapshot savepoint failed", "error", relErr)
 	}
-	return viewers
 }
 
 // lockIncompleteChannelsQuery locks the channels deleteIncompleteChannelsTx

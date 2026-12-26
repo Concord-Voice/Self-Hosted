@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/google/uuid"
@@ -19,7 +20,9 @@ func KeyRevocationBroadcaster(hub *Hub) keyrotation.Broadcaster {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), channelAuthCtxTimeout)
 		defer cancel()
-		_ = dispatchKeyRotationBroadcast(ctx, hub, rotation)
+		if err := dispatchKeyRotationBroadcast(ctx, hub, rotation); err != nil {
+			log.Printf("key rotation broadcast failed for server %s: %v", sanitizeLogValue(rotation.ServerID), err)
+		}
 	}
 }
 
@@ -39,38 +42,39 @@ func dispatchKeyRotationBroadcast(ctx context.Context, hub *Hub, rotation keyrot
 		return fmt.Errorf("parse key revocation server id: %w", err)
 	}
 	if len(rotation.DeletedChannelIDs) > 0 {
-		for _, channelID := range rotation.DeletedChannelIDs {
-			channelUUID, parseErr := uuid.Parse(channelID)
-			if parseErr != nil {
-				continue
-			}
-			viewers := parseUUIDStrings(rotation.DeletedChannelViewers[channelID])
-			if len(viewers) == 0 {
-				continue
-			}
-			msg := OutgoingMessage{
-				Type: "channel_deleted",
-				Data: map[string]interface{}{"channel_id": channelID, "server_id": rotation.ServerID},
-			}
-			if !hub.BroadcastChannelEventToSnapshot(ctx, serverUUID, channelUUID, viewers, msg) {
-				return errKeyRevocationBroadcastUnavailable
-			}
-		}
-		return nil
+		return dispatchDeletedChannelSnapshots(ctx, hub, serverUUID, rotation)
 	}
-
 	channelUUID, err := uuid.Parse(rotation.ChannelID)
 	if err != nil {
 		return fmt.Errorf("parse key revocation channel id: %w", err)
 	}
 	var exempt []uuid.UUID
-	if rotation.RemovedUserID != "" {
-		if removedUUID, parseErr := uuid.Parse(rotation.RemovedUserID); parseErr == nil && removedUUID != uuid.Nil {
-			exempt = []uuid.UUID{removedUUID}
-		}
+	if removedUUID, parseErr := uuid.Parse(rotation.RemovedUserID); rotation.RemovedUserID != "" && parseErr == nil && removedUUID != uuid.Nil {
+		exempt = []uuid.UUID{removedUUID}
 	}
 	for _, message := range keyRevocationMessages(rotation) {
 		if !hub.BroadcastChannelEventToViewers(ctx, serverUUID, channelUUID, message, exempt...) {
+			return errKeyRevocationBroadcastUnavailable
+		}
+	}
+	return nil
+}
+
+func dispatchDeletedChannelSnapshots(ctx context.Context, hub *Hub, serverUUID uuid.UUID, rotation keyrotation.Rotation) error {
+	for _, channelID := range rotation.DeletedChannelIDs {
+		channelUUID, parseErr := uuid.Parse(channelID)
+		if parseErr != nil {
+			continue
+		}
+		viewers := parseUUIDStrings(rotation.DeletedChannelViewers[channelID])
+		if len(viewers) == 0 {
+			continue
+		}
+		msg := OutgoingMessage{
+			Type: "channel_deleted",
+			Data: map[string]interface{}{"channel_id": channelID, "server_id": rotation.ServerID},
+		}
+		if !hub.BroadcastChannelEventToSnapshot(ctx, serverUUID, channelUUID, viewers, msg) {
 			return errKeyRevocationBroadcastUnavailable
 		}
 	}

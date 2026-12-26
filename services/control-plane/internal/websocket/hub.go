@@ -621,7 +621,6 @@ type channelDeliveryRequest struct {
 	isVoiceEvent                     bool
 	serverVoiceParticipantID         uuid.UUID
 	senderGateUserID                 uuid.UUID
-	recipientAlsoRequired            int64
 	retryOnAuthorizationInvalidation bool
 	serverVoiceTerminalReceipt       chan ServerVoiceTerminalDeliveryOutcome
 }
@@ -2973,12 +2972,11 @@ func (h *Hub) checkChannelDeliveryPermissionsContext(
 	result.authzState = authzState
 	decisions, hadFailure := h.checkChannelDeliveryRecipients(ctx, req, checker)
 	if !req.serverSubscribersOnly {
-		decisions, nsfwFailure := h.applyNSFWDeliveryFilter(ctx, req, decisions)
+		var nsfwFailure bool
+		decisions, nsfwFailure = h.applyNSFWDeliveryFilter(ctx, req, decisions)
 		hadFailure = hadFailure || nsfwFailure
-		result.decisions = decisions
-	} else {
-		result.decisions = decisions
 	}
+	result.decisions = decisions
 	if hadFailure {
 		result.retryableDependency = true
 		h.completeSecurityEventProbeFailure(permissionProbe)
@@ -3065,14 +3063,7 @@ func (h *Hub) checkChannelDeliveryRecipients(ctx context.Context, req channelDel
 func (h *Hub) checkPurgeDeliveryRecipients(
 	ctx context.Context, req channelDeliveryRequest, checker ChannelAudiencePermissionChecker,
 ) ([]channelDeliveryDecision, bool) {
-	userIDs := make([]string, 0, len(req.recipients))
-	seen := make(map[uuid.UUID]struct{}, len(req.recipients))
-	for _, recipient := range req.recipients {
-		if _, exists := seen[recipient.userID]; !exists {
-			seen[recipient.userID] = struct{}{}
-			userIDs = append(userIDs, recipient.userID.String())
-		}
-	}
+	userIDs := uniqueRecipientUserIDs(req.recipients)
 	queryCtx, cancel := context.WithTimeout(ctx, channelAuthCtxTimeout)
 	viewerIDs, err := checker.FilterVisibleUserIDsForChannelFresh(
 		queryCtx, req.serverID.String(), req.channelID.String(), userIDs,
@@ -4711,13 +4702,12 @@ func (h *Hub) handleTyping(msg IncomingMessage) {
 
 	// Broadcast typing indicator to all subscribers except sender
 	broadcastMsg := BroadcastMessage{
-		ChannelID:             channelUUID,
-		ServerID:              serverID,
-		ViewPermission:        viewPerm,
-		IsNSFW:                isNSFW,
-		ExcludeUser:           &msg.UserID,
-		SenderGateUserID:      msg.UserID,
-		RecipientAlsoRequired: channelperm.ReadMessageHistory,
+		ChannelID:        channelUUID,
+		ServerID:         serverID,
+		ViewPermission:   viewPerm,
+		IsNSFW:           isNSFW,
+		ExcludeUser:      &msg.UserID,
+		SenderGateUserID: msg.UserID,
 		Data: OutgoingMessage{
 			Type: "typing",
 			Data: map[string]interface{}{
@@ -5021,15 +5011,14 @@ func (h *Hub) handleBroadcast(msg BroadcastMessage) {
 		recipients = append(recipients, channelDeliveryRecipient{clientID: clientID, userID: client.UserID})
 	}
 	h.dispatchChannelDelivery(channelDeliveryRequest{
-		kind:                  channelDeliveryBroadcast,
-		serverID:              msg.ServerID,
-		channelID:             msg.ChannelID,
-		viewPerm:              msg.ViewPermission,
-		isNSFW:                msg.IsNSFW,
-		data:                  messageData,
-		recipients:            recipients,
-		senderGateUserID:      msg.SenderGateUserID,
-		recipientAlsoRequired: msg.RecipientAlsoRequired,
+		kind:             channelDeliveryBroadcast,
+		serverID:         msg.ServerID,
+		channelID:        msg.ChannelID,
+		viewPerm:         msg.ViewPermission,
+		isNSFW:           msg.IsNSFW,
+		data:             messageData,
+		recipients:       recipients,
+		senderGateUserID: msg.SenderGateUserID,
 	})
 }
 

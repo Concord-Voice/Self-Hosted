@@ -18,43 +18,15 @@ func (h *Hub) checkTypingDeliveryPermissions(
 	req channelDeliveryRequest,
 	checker ChannelPermissionChecker,
 ) ([]channelDeliveryDecision, bool) {
-	if h.db == nil || req.serverID == uuid.Nil || req.viewPerm == 0 {
+	if !h.verifyTypingSender(ctx, req, checker) {
 		return nil, false
 	}
-
-	// Sender gate: member exists, not timed out, holds VIEW and SEND uncached.
-	memberExists, timedOut, _, _, err := h.decideActiveMemberTimeout(ctx, req.serverID, req.senderGateUserID)
-	if err != nil || !memberExists || timedOut {
-		if err != nil && ctx.Err() == nil {
-			log.Printf("Failed to check typing sender timeout status: %v", err)
-		}
-		return nil, false
-	}
-	canSend, err := h.decideChannelPermissions(
-		ctx, checker, req.serverID, req.channelID, req.senderGateUserID,
-		[]int64{req.viewPerm, channelperm.SendMessages}, true,
-	)
-	if err != nil || !canSend {
-		if err != nil && ctx.Err() == nil {
-			log.Printf("Failed to check typing sender permissions: %v", err)
-		}
-		return nil, false
-	}
-
 	readersChecker, ok := checker.(ChannelReadersChecker)
 	if !ok || readersChecker == nil {
 		log.Printf("Channel readers permission checker not configured")
 		return nil, false
 	}
-
-	userIDs := make([]string, 0, len(req.recipients))
-	seen := make(map[uuid.UUID]struct{}, len(req.recipients))
-	for _, r := range req.recipients {
-		if _, exists := seen[r.userID]; !exists {
-			seen[r.userID] = struct{}{}
-			userIDs = append(userIDs, r.userID.String())
-		}
-	}
+	userIDs := uniqueRecipientUserIDs(req.recipients)
 	queryCtx, cancel := context.WithTimeout(ctx, channelAuthCtxTimeout)
 	readerIDs, err := readersChecker.FilterReadableUserIDsForChannelFresh(
 		queryCtx, req.serverID.String(), req.channelID.String(), userIDs,
@@ -66,13 +38,40 @@ func (h *Hub) checkTypingDeliveryPermissions(
 		}
 		return nil, false
 	}
+	return buildTypingDecisions(req.recipients, readerIDs), false
+}
 
+func (h *Hub) verifyTypingSender(ctx context.Context, req channelDeliveryRequest, checker ChannelPermissionChecker) bool {
+	if h.db == nil || req.serverID == uuid.Nil || req.viewPerm == 0 {
+		return false
+	}
+	memberExists, timedOut, _, _, err := h.decideActiveMemberTimeout(ctx, req.serverID, req.senderGateUserID)
+	if err != nil || !memberExists || timedOut {
+		if err != nil && ctx.Err() == nil {
+			log.Printf("Failed to check typing sender timeout status: %v", err)
+		}
+		return false
+	}
+	canSend, err := h.decideChannelPermissions(
+		ctx, checker, req.serverID, req.channelID, req.senderGateUserID,
+		[]int64{req.viewPerm, channelperm.SendMessages}, true,
+	)
+	if err != nil || !canSend {
+		if err != nil && ctx.Err() == nil {
+			log.Printf("Failed to check typing sender permissions: %v", err)
+		}
+		return false
+	}
+	return true
+}
+
+func buildTypingDecisions(recipients []channelDeliveryRecipient, readerIDs []string) []channelDeliveryDecision {
 	allowed := make(map[string]struct{}, len(readerIDs))
 	for _, id := range readerIDs {
 		allowed[id] = struct{}{}
 	}
-	decisions := make([]channelDeliveryDecision, 0, len(req.recipients))
-	for _, r := range req.recipients {
+	decisions := make([]channelDeliveryDecision, 0, len(recipients))
+	for _, r := range recipients {
 		_, hasRead := allowed[r.userID.String()]
 		decisions = append(decisions, channelDeliveryDecision{
 			clientID:   r.clientID,
@@ -81,7 +80,7 @@ func (h *Hub) checkTypingDeliveryPermissions(
 			definitive: false,
 		})
 	}
-	return decisions, false
+	return decisions
 }
 
 // markDecisionsNonDefinitive prevents typing-frame denials (including NSFW)

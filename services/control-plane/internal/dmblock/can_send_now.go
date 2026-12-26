@@ -3,6 +3,7 @@ package dmblock
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 )
 
@@ -10,7 +11,7 @@ import (
 // (current participant and conversation passes guardBlockedConversationTx).
 // Runs in a read-only transaction with no row locks and fails closed on nil db,
 // non-membership, blocked pair, pending reconciliation, or any DB error.
-func CanSendNow(ctx context.Context, db *sql.DB, conversationID, userID string) error {
+func CanSendNow(ctx context.Context, db *sql.DB, conversationID, userID string) (err error) {
 	if db == nil {
 		return ErrUnavailable
 	}
@@ -19,7 +20,9 @@ func CanSendNow(ctx context.Context, db *sql.DB, conversationID, userID string) 
 		return fmt.Errorf("dm can send now begin tx: %w", err)
 	}
 	defer func() {
-		_ = tx.Rollback()
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			err = errors.Join(err, fmt.Errorf("dm can send now rollback tx: %w", rbErr))
+		}
 	}()
 
 	var isParticipant bool

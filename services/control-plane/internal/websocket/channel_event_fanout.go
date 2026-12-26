@@ -185,23 +185,8 @@ func (h *Hub) checkChannelListDeliveryRecipients(
 		return []channelDeliveryDecision{}, false
 	}
 
-	userIDs := make([]string, 0, len(req.recipients))
-	seenUsers := make(map[uuid.UUID]struct{}, len(req.recipients))
-	for _, r := range req.recipients {
-		if _, exists := seenUsers[r.userID]; !exists {
-			seenUsers[r.userID] = struct{}{}
-			userIDs = append(userIDs, r.userID.String())
-		}
-	}
-	channelIDs := make([]string, 0, len(event.Entries))
-	seenChannels := make(map[uuid.UUID]struct{}, len(event.Entries))
-	for _, entry := range event.Entries {
-		if _, exists := seenChannels[entry.ChannelID]; !exists {
-			seenChannels[entry.ChannelID] = struct{}{}
-			channelIDs = append(channelIDs, entry.ChannelID.String())
-		}
-	}
-
+	userIDs := uniqueRecipientUserIDs(req.recipients)
+	channelIDs := uniqueEntryChannelIDs(event.Entries)
 	queryCtx, cancel := context.WithTimeout(ctx, channelAuthCtxTimeout)
 	visibleByUser, err := listChecker.VisibleChannelIDsForUsersFresh(queryCtx, req.serverID.String(), userIDs, channelIDs)
 	cancel()
@@ -211,39 +196,7 @@ func (h *Hub) checkChannelListDeliveryRecipients(
 		}
 		return nil, ctx.Err() == nil
 	}
-
-	payloadByUser := make(map[uuid.UUID][]byte, len(seenUsers))
-	for userID := range seenUsers {
-		visibleIDs := visibleByUser[userID.String()]
-		if len(visibleIDs) == 0 {
-			continue
-		}
-		visibleSet := make(map[string]struct{}, len(visibleIDs))
-		for _, cid := range visibleIDs {
-			visibleSet[cid] = struct{}{}
-		}
-		projected := make([]interface{}, 0, len(visibleSet))
-		for _, entry := range event.Entries {
-			if _, canView := visibleSet[entry.ChannelID.String()]; canView {
-				projected = append(projected, entry.Value)
-			}
-		}
-		if len(projected) == 0 {
-			continue
-		}
-		data := make(map[string]interface{}, len(event.Data)+1)
-		for k, v := range event.Data {
-			data[k] = v
-		}
-		data[event.ListKey] = projected
-		raw, marshalErr := json.Marshal(OutgoingMessage{Type: event.Type, Data: data})
-		if marshalErr != nil {
-			log.Printf("Failed to marshal projected channel list event: %v", marshalErr)
-			continue
-		}
-		payloadByUser[userID] = raw
-	}
-
+	payloadByUser := projectChannelListPayloads(event, req.recipients, visibleByUser)
 	decisions := make([]channelDeliveryDecision, 0, len(req.recipients))
 	for _, r := range req.recipients {
 		payload, hasPayload := payloadByUser[r.userID]
@@ -256,6 +209,80 @@ func (h *Hub) checkChannelListDeliveryRecipients(
 		})
 	}
 	return decisions, false
+}
+
+func uniqueRecipientUserIDs(recipients []channelDeliveryRecipient) []string {
+	userIDs := make([]string, 0, len(recipients))
+	seen := make(map[uuid.UUID]struct{}, len(recipients))
+	for _, r := range recipients {
+		if _, exists := seen[r.userID]; !exists {
+			seen[r.userID] = struct{}{}
+			userIDs = append(userIDs, r.userID.String())
+		}
+	}
+	return userIDs
+}
+
+func uniqueEntryChannelIDs(entries []ChannelListEntry) []string {
+	channelIDs := make([]string, 0, len(entries))
+	seen := make(map[uuid.UUID]struct{}, len(entries))
+	for _, entry := range entries {
+		if _, exists := seen[entry.ChannelID]; !exists {
+			seen[entry.ChannelID] = struct{}{}
+			channelIDs = append(channelIDs, entry.ChannelID.String())
+		}
+	}
+	return channelIDs
+}
+
+func projectChannelListPayloads(
+	event *ChannelListEvent,
+	recipients []channelDeliveryRecipient,
+	visibleByUser map[string][]string,
+) map[uuid.UUID][]byte {
+	payloadByUser := make(map[uuid.UUID][]byte, len(recipients))
+	seen := make(map[uuid.UUID]struct{}, len(recipients))
+	for _, r := range recipients {
+		if _, done := seen[r.userID]; done {
+			continue
+		}
+		seen[r.userID] = struct{}{}
+		raw, ok := marshalProjectedChannelList(event, visibleByUser[r.userID.String()])
+		if ok {
+			payloadByUser[r.userID] = raw
+		}
+	}
+	return payloadByUser
+}
+
+func marshalProjectedChannelList(event *ChannelListEvent, visibleIDs []string) ([]byte, bool) {
+	if len(visibleIDs) == 0 {
+		return nil, false
+	}
+	visibleSet := make(map[string]struct{}, len(visibleIDs))
+	for _, cid := range visibleIDs {
+		visibleSet[cid] = struct{}{}
+	}
+	projected := make([]interface{}, 0, len(visibleSet))
+	for _, entry := range event.Entries {
+		if _, canView := visibleSet[entry.ChannelID.String()]; canView {
+			projected = append(projected, entry.Value)
+		}
+	}
+	if len(projected) == 0 {
+		return nil, false
+	}
+	data := make(map[string]interface{}, len(event.Data)+1)
+	for k, v := range event.Data {
+		data[k] = v
+	}
+	data[event.ListKey] = projected
+	raw, err := json.Marshal(OutgoingMessage{Type: event.Type, Data: data})
+	if err != nil {
+		log.Printf("Failed to marshal projected channel list event: %v", err)
+		return nil, false
+	}
+	return raw, true
 }
 
 func (h *Hub) checkViewDeliveryWithExempt(

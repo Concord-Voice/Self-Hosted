@@ -15,6 +15,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
@@ -303,6 +304,7 @@ func snapshotChannelViewersBestEffort(ctx context.Context, tx *sql.Tx, serverID 
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT channel_viewer_snapshot`); err != nil {
+		log.Printf("keyrotation: create viewer snapshot savepoint failed: %v", err)
 		return nil
 	}
 	viewers := make(map[string][]string, len(channelIDs))
@@ -310,17 +312,18 @@ func snapshotChannelViewersBestEffort(ctx context.Context, tx *sql.Tx, serverID 
 		ids, err := channelperm.AllViewers(ctx, tx, serverID, cid)
 		if err != nil {
 			if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT channel_viewer_snapshot`); rbErr != nil {
-				return nil
+				log.Printf("keyrotation: rollback viewer snapshot savepoint failed: %v", rbErr)
 			}
 			if _, relErr := tx.ExecContext(ctx, `RELEASE SAVEPOINT channel_viewer_snapshot`); relErr != nil {
-				return nil
+				log.Printf("keyrotation: release viewer snapshot savepoint failed: %v", relErr)
 			}
+			log.Printf("keyrotation: channel viewer snapshot failed for %s: %v", cid, err)
 			return nil
 		}
 		viewers[cid] = ids
 	}
 	if _, relErr := tx.ExecContext(ctx, `RELEASE SAVEPOINT channel_viewer_snapshot`); relErr != nil {
-		return viewers
+		log.Printf("keyrotation: release viewer snapshot savepoint failed: %v", relErr)
 	}
 	return viewers
 }
