@@ -89,6 +89,7 @@ func TestPrivateLeaveAdvancesMissingPeerLifecycleThenRoomEmptyClearsIt(t *testin
 			ConversationID: conversationID, CallID: callID, CallerUserID: senderID,
 		}, dm.DMVoiceCallLeaseTTL, true,
 	))
+	authorizeDMCallHistory(t, ts, conversationID.String(), sender.ID, callID.String(), uuid.Nil.String())
 	_, err := ts.DB.Exec(`
 		INSERT INTO dm_voice_participants
 			(conversation_id, user_id, joined_at, lifecycle_event_at)

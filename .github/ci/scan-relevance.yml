@@ -307,6 +307,7 @@ media_plane:
   - 'services/media-plane/**'
 media_plane_tests:
   - 'services/media-plane/**'
+  - 'scripts/test-tools/nats-server.sh'
   - 'infrastructure/docker/nats/**'
   - 'docker-compose*.yml'
   - 'services/control-plane/pkg/busmac/testdata/**'
@@ -314,7 +315,6 @@ media_plane_tests:
   - 'services/control-plane/cmd/natstest-gen/**'
   - 'services/control-plane/go.mod'
   - 'services/control-plane/go.sum'
-  - 'scripts/test-tools/nats-server.sh'
   - 'services/control-plane/internal/voicecommand/testdata/**'
   - 'packages/protocol/src/renderer/services/voice/remoteVideoLayerPolicy.ts'
   - 'packages/protocol/src/renderer/stores/voice/audioQualityTiers.ts'

@@ -17,6 +17,24 @@ import (
 const dmCallHistoryEvidencePrefix = "dm_voice_call_history:"
 
 func TestHandleRoomEmpty_DMHistoryRequiresTerminalCallEvidence(t *testing.T) {
+	t.Run("invalid current roster leaves the admitted call intact", func(t *testing.T) {
+		ts := testhelpers.SetupTestServer(t)
+		caller := ts.CreateTestUser(t, "history_current_caller")
+		peer := ts.CreateTestUser(t, "history_current_peer")
+		conversation := ts.CreateDMConversation(t, caller.ID, peer.ID)
+		call := uuid.NewString()
+		authorizeDMCallHistory(t, ts, conversation, caller.ID, call, call)
+		insertDMVoiceParticipant(t, ts.DB, conversation, peer.ID)
+		summary := dmRoomEmptySummary(t, conversation, call, caller.ID, []string{caller.ID, uuid.NewString()})
+		newTestSubscriber(ts).HandleRoomEmptyAt(summary, time.Now().UTC())
+		lease, found, err := dm.LookupDMVoiceCallLease(context.Background(), ts.Redis, uuid.MustParse(conversation))
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, uuid.MustParse(call), lease.CallID)
+		assert.True(t, dmVoiceParticipantExists(t, ts.DB, conversation, peer.ID))
+		assert.Zero(t, dmCallEventCount(t, ts, call))
+	})
+
 	t.Run("persists an eligible prior call without changing its replacement", func(t *testing.T) {
 		ts, sub, conversationID, caller, callee, priorCallID, replacementCallID := setupTerminalDMCallWithReplacement(t)
 

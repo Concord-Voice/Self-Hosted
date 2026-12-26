@@ -20,7 +20,7 @@ import (
 // heartbeat whose membership and CONNECT resolve passed in the writing
 // transaction. It is removed only by an event from Y, or once its database
 // lease (lifecycle_observed_at) has expired against the event's NATS receipt
-// time. An unstamped row (written before migration 000268) is removable by any
+// time. An unstamped row (written before migration 000271) is removable by any
 // boot.
 //
 // What breaks it: a writer that inserts or refreshes voice_participants without
@@ -82,7 +82,7 @@ func serverVoiceClaimAuthorized(ctx context.Context) bool {
 // serverVoiceRowRemovable is the removal rule for an event from origin. A row is
 // removable when it is unstamped, stamped by origin, or its lease expired before
 // receivedAt - presence.ActivityStateTTL. A zero receivedAt never expires a row,
-// and a nil origin matches no stamp (migration 000268 refuses the nil UUID).
+// and a nil origin matches no stamp (migration 000271 refuses the nil UUID).
 func serverVoiceRowRemovable(
 	stamp uuid.NullUUID,
 	observedAt, receivedAt time.Time,

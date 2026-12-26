@@ -7545,8 +7545,9 @@ func (s *NATSSubscriber) handleServerVoiceLeft(
 // separate live-state ownership check. An admitted previous call may finish
 // its own history but can never authorize cleanup of a conversation.
 func (s *NATSSubscriber) persistDMRoomEmptySummary(
-	ctx context.Context, event voiceRoomEmptyEvent, conversationID uuid.UUID, eventAt time.Time,
+	ctx context.Context, guard *dmRoomEmptyCleanupGuard, eventAt time.Time,
 ) (hasSummary, mayContinue bool) {
+	event, conversationID := guard.event, guard.conversationID
 	summary, hasSummary, err := completedCallSummaryFromRoomEmpty(event, eventAt)
 	if !hasSummary {
 		return false, true
@@ -7564,6 +7565,19 @@ func (s *NATSSubscriber) persistDMRoomEmptySummary(
 	if eligibility == dm.HistoryUnavailable {
 		s.log.Warn("Ignored uncorrelated DM call history", "failure_class", "stale_event")
 		return true, false
+	}
+	// A heartbeat can hold the caller row while waiting to commit its claim.
+	// Fence that exact live call before the history transaction takes user locks.
+	// Previous-call evidence is history-only and must never acquire this guard.
+	if eligibility == dm.HistoryCurrent {
+		if err := dm.CheckCompletedCallParticipants(ctx, s.db, conversationID, summary); err != nil {
+			s.log.Warn("Could not confirm terminal call membership", "failure_class", "participant_check")
+			return true, false
+		}
+		guard.callID = summary.CallID
+		if err := guard.begin(ctx); err != nil {
+			return true, false
+		}
 	}
 	row, err := dm.InsertCompletedCallEvent(ctx, s.db, conversationID, summary)
 	if errors.Is(err, dm.ErrCallParticipantMismatch) {
@@ -7681,7 +7695,9 @@ func (s *NATSSubscriber) handleDMRoomEmpty(
 	defer cancelCleanup()
 	cleanupCtx = s.withLifecycleGeneration(cleanupCtx, event.ChannelID, event.Colour, event.InstanceID)
 	cleanupCtx = presence.WithActivityBuildCache(cleanupCtx)
-	hasSummary, mayContinue := s.persistDMRoomEmptySummary(cleanupCtx, event, conversationID, eventAt)
+	guard := dmRoomEmptyCleanupGuard{subscriber: s, event: event, conversationID: conversationID}
+	defer guard.release()
+	hasSummary, mayContinue := s.persistDMRoomEmptySummary(cleanupCtx, &guard, eventAt)
 	if !mayContinue {
 		return false
 	}
@@ -7709,7 +7725,7 @@ func (s *NATSSubscriber) handleDMRoomEmpty(
 		return false
 	}
 	return s.finishDMRoomEmptyLiveState(
-		cleanupCtx, event, conversationID, eventAt, !hasSummary,
+		cleanupCtx, &guard, eventAt, !hasSummary,
 	)
 }
 
@@ -7746,11 +7762,11 @@ func (s *NATSSubscriber) clearAllDMRoomEmptyParticipants(
 
 func (s *NATSSubscriber) finishDMRoomEmptyLiveState(
 	ctx context.Context,
-	event voiceRoomEmptyEvent,
-	conversationID uuid.UUID,
+	guard *dmRoomEmptyCleanupGuard,
 	eventAt time.Time,
 	persistFallback bool,
 ) bool {
+	event, conversationID, callID := guard.event, guard.conversationID, guard.callID
 	if s.activity == nil {
 		s.log.Error(logPrivateBridgeUnavailable)
 		return false
@@ -7772,23 +7788,13 @@ func (s *NATSSubscriber) finishDMRoomEmptyLiveState(
 		// clear them before emitting the idempotent local room-empty base frame.
 		s.clearEndedPrivateCall(ctx, event, conversationID)
 	}
-	callID, err := parseOptionalDMRoomEmptyCallID(event.CallID)
-	if err != nil {
-		s.log.Error("Rejected malformed Private Call Rich Presence terminal event")
-		return false
-	}
-	cleanupGuard := dmRoomEmptyCleanupGuard{
-		subscriber: s, event: event,
-		conversationID: conversationID, callID: callID,
-	}
-	defer cleanupGuard.release()
 	removedCount, legacyCleared := s.clearAllDMRoomEmptyParticipants(
-		ctx, participantRecords, conversationID, callID, eventAt, &cleanupGuard,
+		ctx, participantRecords, conversationID, callID, eventAt, guard,
 	)
 	if legacyCleared {
 		s.disconnectAllRichPresenceClients()
 	}
-	if err := cleanupGuard.begin(ctx); err != nil {
+	if err := guard.begin(ctx); err != nil {
 		s.log.Error("Private Call terminal cleanup guard unavailable",
 			"failure_class", "dependency")
 		return false
@@ -7910,13 +7916,6 @@ func (guard *dmRoomEmptyCleanupGuard) release() {
 	if guard.releaseCleanup != nil {
 		guard.releaseCleanup()
 	}
-}
-
-func parseOptionalDMRoomEmptyCallID(rawCallID string) (uuid.UUID, error) {
-	if rawCallID == "" {
-		return uuid.Nil, nil
-	}
-	return parseDMRoomEmptyCallID(rawCallID)
 }
 
 func privateVoiceParticipantSet(
@@ -8244,9 +8243,11 @@ func (s *NATSSubscriber) handleEmptyDMHeartbeat(
 		return false
 	}
 
-	return s.finishDMRoomEmptyLiveState(
-		cleanupCtx, terminal, conversationID, eventAt, true,
-	)
+	guard := dmRoomEmptyCleanupGuard{
+		subscriber: s, event: terminal, conversationID: conversationID, callID: callID,
+	}
+	defer guard.release()
+	return s.finishDMRoomEmptyLiveState(cleanupCtx, &guard, eventAt, true)
 }
 
 func (s *NATSSubscriber) handleRoomEmpty(data []byte, receivedAt time.Time) {

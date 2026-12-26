@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer as httpServer, type IncomingMessage } from 'node:http';
 import { createServer as tcpServer, type Socket as NetworkSocket } from 'node:net';
@@ -7,13 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
-import { promisify } from 'node:util';
 import jwt from 'jsonwebtoken';
 import * as protocol from '../src/lib/voiceAuthProtocol.js';
 import {
   natsServerAcquisitionTimeoutMs,
   resolveNatsServerBinary,
 } from './helpers/natsServerBinary.js';
+import { prepareNatsCredentials } from './helpers/natsTestCredentials.js';
 import {
   AckPolicy,
   DeliverPolicy,
@@ -31,7 +31,7 @@ import {
 const serviceRoot = fileURLToPath(new URL('..', import.meta.url));
 const repositoryRoot = join(serviceRoot, '..', '..');
 const natsConfig = join(repositoryRoot, 'infrastructure', 'docker', 'nats', 'nats-cluster.conf');
-const execFileAsync = promisify(execFile);
+let credentialDirectory: string;
 const codec = JSONCodec();
 const fixtureSigner = randomBytes(32).toString('hex');
 const generation = '11111111-1111-4111-8111-111111111111';
@@ -107,12 +107,6 @@ async function unusedPort() {
 async function isolatedBroker(deniedSubject?: string) {
   const port = await unusedPort();
   const directory = await mkdtemp(join(tmpdir(), 'concord-startup-broker-'));
-  const credentialDirectory = process.env.NATS_TEST_FIXTURE_DIR ?? join(directory, 'credentials');
-  if (!process.env.NATS_TEST_FIXTURE_DIR) {
-    await execFileAsync('go', ['run', './cmd/natstest-gen', '--output', credentialDirectory], {
-      cwd: join(repositoryRoot, 'services', 'control-plane'),
-    });
-  }
   const [controlPlane, media, ops] = await Promise.all([
     credentials(credentialDirectory, 'control-plane'),
     credentials(credentialDirectory, 'media-plane'),
@@ -131,7 +125,8 @@ async function isolatedBroker(deniedSubject?: string) {
   async function writeConfig(subject?: string) {
     let config = (await readFile(natsConfig, 'utf8'))
       .replace('store_dir: "/data/jetstream"', 'store_dir: "' + directory + '"')
-      .replace('log_file: "/dev/stdout"', 'log_file: "/dev/stderr"')
+      // Use NATS's default stderr writer. Linux cannot reopen a Node pipe by path.
+      .replace('log_file: "/dev/stdout"', '')
       .replace('http: "127.0.0.1:8222"', 'http: "127.0.0.1:-1"');
     const operatorUser =
       '    { nkey: "' + operator.publicKey + '", permissions: { publish: ">", subscribe: ">" } }';
@@ -877,6 +872,11 @@ async function runtime(deniedSubject?: string, placement = false) {
 describe('actual index voice-command runtime boundaries', () => {
   beforeAll(async () => {
     brokerBinary = await resolveNatsServerBinary();
+  }, natsServerAcquisitionTimeoutMs);
+  beforeAll(async () => {
+    const fixture = await prepareNatsCredentials();
+    credentialDirectory = fixture.directory;
+    return fixture.cleanup;
   }, natsServerAcquisitionTimeoutMs);
 
   it('fails first broker connection before binding HTTP', async () => {

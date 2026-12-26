@@ -41,6 +41,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 )
 
 // enforcerWorker names the goroutines voice.PermissionEnforcer runs its
@@ -97,10 +98,13 @@ func subscribeVoiceEnforcement(t *testing.T, env *mfaEnv, ids ...string) *voiceE
 	for _, id := range ids {
 		spy.ids[id] = true
 	}
-	sub, err := env.nats.SubscribeWithSubject("voice.enforce.>", spy.record)
+	// The router publishes enforcement events. Only the media identity subscribes.
+	address, fixture := natstest.Integration(t)
+	observer := natstest.ConnectRole(t, address, fixture, natstest.ServiceMediaPlane)
+	sub, err := observer.SubscribeWithSubject("voice.enforce.>", spy.record)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
-	require.NoError(t, env.nats.Flush(), "the subscription must be live before anything publishes")
+	require.NoError(t, observer.Flush(), "the subscription must be live before anything publishes")
 	return spy
 }
 

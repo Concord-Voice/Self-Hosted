@@ -5,6 +5,20 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly REPO_ROOT
 readonly SOURCE_DIR="$REPO_ROOT/infrastructure/deploy"
+
+# Static guards invoke every deployment test as the runner user. This one
+# asserts service-specific key ownership, so re-enter only this read-only source slice
+# in an ephemeral root container rather than requiring host privileges.
+if [[ "$(id -u)" != 0 ]]; then
+  image=concord-selfhost-hook:ubuntu24-v2
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+    docker build --tag "$image" --file "$SOURCE_DIR/tests/Dockerfile.selfhost-hook" "$SOURCE_DIR/tests"
+  fi
+  exec docker run --rm --network none --security-opt no-new-privileges --user 0:0 \
+    --mount "type=bind,source=$SOURCE_DIR,target=/repo/infrastructure/deploy,readonly" \
+    --workdir /repo/infrastructure/deploy "$image" bash tests/test-selfhost-nats-credentials.sh
+fi
+
 case_root="$(mktemp -d)"
 trap 'rm -rf -- "$case_root"' EXIT
 chmod 711 "$case_root"

@@ -203,10 +203,11 @@ func TestServerVoiceCrossServerMoveFencesTheRemovedChannelTerminalDelivery(t *te
 	hub, baseURL := newVoiceReplicaHub(t, ts)
 	sub := newTestSubscriberWithHubAndNATS(ts, hub, publisher)
 	joinedAt := time.Now().Add(-time.Minute).UTC().Truncate(time.Microsecond)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	oldJoin := map[string]interface{}{
 		"channelId": oldChannelID, "userId": participant.ID, "username": participant.Username,
 		"timestamp": joinedAt.Format(time.RFC3339Nano),
-	}))
+	}
+	handleAdmittedServerJoin(t, ts, sub, oldJoin)
 	require.True(t, voiceParticipantExists(t, ts.DB, oldChannelID, participant.ID))
 	admissionID := uuid.New()
 	const socketID = "cross-server-move-a1-socket"

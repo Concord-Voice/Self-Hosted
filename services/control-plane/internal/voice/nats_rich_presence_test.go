@@ -2838,10 +2838,10 @@ func TestServerLifecycleWatermarkRejectsEqualTokenConflictAndOldRoomTerminal(t *
 		{channelID: currentChannelID, eventAt: currentAt},
 		{channelID: conflictChannelID, eventAt: currentAt},
 	} {
-		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 			"channelId": event.channelID, "userId": sender.ID,
 			"username": sender.Username, "timestamp": event.eventAt.Format(time.RFC3339Nano),
-		}))
+		})
 	}
 	// A later terminal from the old room must not tombstone the current token.
 	sub.HandleLeft(mustJSON(t, map[string]interface{}{

@@ -123,11 +123,12 @@ check "the green standby calls no migrate step" '[[ -n "$green" && "$green" != *
 set +e
 require_security_log_boundary() { log boundary; }
 selfhost_db_roles_require() { log "require $1"; return "${REQUIRE_RC:-0}"; }
+require_nats_credentials() { log nats-verify; return "${NATS_RC:-0}"; }
 guarded_ctl() { log "ctl $*"; }
 authority_lifecycle() { log "authority $1"; }
 : >"$LOG"; main up >/dev/null 2>&1; rc=$?
-check "concord-selfhost up: boundary, secrets check, then the guarded rebuild" \
-  '[[ $rc == 0 && "$(calls)" == "boundary require $PROJECT_ROOT/.env ctl rebuild authority up " ]]'
+check "concord-selfhost up: boundary, secrets, NATS, then the guarded rebuild" \
+  '[[ $rc == 0 && "$(calls)" == "boundary require $PROJECT_ROOT/.env nats-verify ctl rebuild authority up " ]]'
 : >"$LOG"; REQUIRE_RC=1 main up >/dev/null 2>&1; rc=$?
 check "concord-selfhost up: a failed secrets check stops before the rebuild" \
   '[[ $rc != 0 ]] && ! grep -q "^ctl" "$LOG"'

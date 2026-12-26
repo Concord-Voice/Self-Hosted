@@ -100,10 +100,10 @@ func TestVoiceJoinedPublishesCompleteRevisionedEnforcementSnapshot(t *testing.T)
 		channelID := ts.CreateVoiceChannel(t, serverID, "joined-snapshot")
 		received := subscribeForEnforcementSnapshot(t, obsClient, channelID, user.ID)
 		sub := newTestSubscriberWithHubAndNATS(ts, ts.Hub, pubClient)
-		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 			"channelId": channelID, "userId": user.ID, "username": user.Username,
 			"timestamp": "2026-03-30T00:00:00Z",
-		}))
+		})
 		assertCompleteEnforcementSnapshot(t, received, channelID, user.ID)
 	})
 

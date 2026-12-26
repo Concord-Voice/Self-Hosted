@@ -77,7 +77,8 @@ try:
 except ImportError:
     prerequisite("PyYAML is required for packaging checks")
 
-# Reviewed managed/base bytes include the shared-listener opt-out, authenticated
+# Reviewed managed/base bytes include the NATS mTLS/NKey service identities and
+# file-backed certificate mounts, the shared-listener opt-out, authenticated
 # Redis healthcheck and managed runtime, TURN relay bind and public-address mapping,
 # NATS port closure, the dedicated feedback screenshot R2 destination,
 # control-plane GID 10002 secret-file group_add, Redis noeviction for
@@ -92,7 +93,7 @@ except ImportError:
 # Keep explicit digests so source
 # changes require baseline review. Snapshot all inputs to detect test-side mutations.
 SOURCE_HASHES = {
-    "docker-compose.yml": "".join(('11cd31f0', 'b547ba9e', '623aea78', '4f35caed', 'c83315dc', '90a58b10', 'f9d2a68a', 'a52a4c36')),
+    "docker-compose.yml": "".join(('f12f24ca', '91371493', 'a6951b54', 'edc7e03a', '413a675b', 'ec29f2b5', 'ce97b416', 'f6ac670a')),
     "docker-compose.production.yml": "".join(('deac421e', '74107857', '846c5227', '019fd475', '84a8e12f', 'b1dcb1dd', 'b465ba75', 'e9805709')),
 }
 SOURCE_FILES = tuple(SOURCE_HASHES) + ("docker-compose.selfhost.yml",)
@@ -141,6 +142,14 @@ SYNTHETIC = {
     "CONTROL_PLANE_REPLICA_COUNT": "1",
     "ACTIVITY_HISTORY_OPERATOR_NAME": "",
     "ACTIVITY_HISTORY_PRIVACY_POLICY_URL": "",
+    "NATS_CERTS_DIR": "/synthetic/nats-certs",
+    "NATS_CONTROL_PLANE_NKEY_PUBLIC": "synthetic-control-plane-public-nkey",
+    "NATS_CONTROL_PLANE_NKEY_SEED": "synthetic-control-plane-nkey-seed",
+    "NATS_MEDIA_PLANE_NKEY_PUBLIC": "synthetic-media-plane-public-nkey",
+    "NATS_MEDIA_PLANE_NKEY_SEED": "synthetic-media-plane-nkey-seed",
+    "NATS_OPS_AGENT_NKEY_PUBLIC": "synthetic-ops-agent-public-nkey",
+    "NATS_OPS_AGENT_NKEY_SEED": "synthetic-ops-agent-nkey-seed",
+    "BUS_MAC_KEYRING": "synthetic:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 }
 
 

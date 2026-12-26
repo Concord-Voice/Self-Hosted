@@ -1,15 +1,15 @@
 import { describe, expect, it, vi, beforeAll, beforeEach, afterEach } from 'vitest';
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import { createServer } from 'node:net';
 import './mocks/logger.js';
 import {
   natsServerAcquisitionTimeoutMs,
   resolveNatsServerBinary,
 } from './helpers/natsServerBinary.js';
+import { prepareNatsCredentials } from './helpers/natsTestCredentials.js';
 import {
   AckPolicy,
   DeliverPolicy,
@@ -72,7 +72,7 @@ const nodeBootId = '55555555-5555-4555-8555-555555555555';
 const stream = 'VOICE_COMMANDS_V1';
 const durable = 'voice-enforcement-v1';
 const codec = JSONCodec();
-const execFileAsync = promisify(execFile);
+let credentialDirectory: string;
 const repositoryRoot = join(process.cwd(), '..', '..');
 const natsConfig = join(repositoryRoot, 'infrastructure', 'docker', 'nats', 'nats-cluster.conf');
 const description = `concord.voice-enforcement generation=${generation}`;
@@ -1321,12 +1321,6 @@ async function broker(binary: string) {
     listener.close((error) => (error ? reject(error) : resolve()))
   );
   const directory = await mkdtemp(join(tmpdir(), 'concord-voice-consumer-'));
-  const credentialDirectory = process.env.NATS_TEST_FIXTURE_DIR ?? join(directory, 'credentials');
-  if (!process.env.NATS_TEST_FIXTURE_DIR) {
-    await execFileAsync('go', ['run', './cmd/natstest-gen', '--output', credentialDirectory], {
-      cwd: join(repositoryRoot, 'services', 'control-plane'),
-    });
-  }
   const [controlPlane, media, ops] = await Promise.all([
     credentials(credentialDirectory, 'control-plane'),
     credentials(credentialDirectory, 'media-plane'),
@@ -1536,6 +1530,11 @@ describe('voice command consumer with real JetStream', () => {
   let binary: string;
   beforeAll(async () => {
     binary = await resolveNatsServerBinary();
+  }, natsServerAcquisitionTimeoutMs);
+  beforeAll(async () => {
+    const fixture = await prepareNatsCredentials();
+    credentialDirectory = fixture.directory;
+    return fixture.cleanup;
   }, natsServerAcquisitionTimeoutMs);
 
   it('redelivers an unacked command serially and preserves the stable durable after service restart', async () => {

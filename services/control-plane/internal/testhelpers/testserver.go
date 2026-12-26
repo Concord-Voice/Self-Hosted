@@ -171,6 +171,19 @@ func SetupTestServerWithPhoneVerificationProviderAndSMTP(t *testing.T, provider 
 	return setupTestServerWithSMTP(t, nil, provider, host, port, roots, authorityDeps{})
 }
 
+// RouterBus supplies the test broker address and its matching signing keyring.
+// A local test without a broker still constructs a fully configured router.
+func RouterBus(t *testing.T) (string, *busmac.Keyring) {
+	t.Helper()
+	natsURL := os.Getenv("NATS_URL")
+	if natsURL == "" || natsURL == "tls://127.0.0.1:1" {
+		natsURL = natstest.Disconnected(t)
+	}
+	busKeys, keyErr := busmac.ParseKeyring(os.Getenv("BUS_MAC_KEYRING"))
+	require.NoError(t, keyErr)
+	return natsURL, busKeys
+}
+
 func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phoneverify.Provider, smtpHost string, smtpPort int, roots *x509.CertPool, authority authorityDeps) *TestServer {
 	t.Helper()
 
@@ -181,12 +194,7 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 	db, dbCleanup := SetupTestDB(t)
 	redisClient, redisCleanup := SetupTestRedis(t)
 
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" || natsURL == "tls://127.0.0.1:1" {
-		natsURL = natstest.Disconnected(t)
-	}
-	busKeys, keyErr := busmac.ParseKeyring(os.Getenv("BUS_MAC_KEYRING"))
-	require.NoError(t, keyErr)
+	natsURL, busKeys := RouterBus(t)
 	cfg := &config.Config{
 		BusMAC:                           busKeys,
 		WSEventBudget:                    config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},

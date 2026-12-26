@@ -333,18 +333,21 @@ func loadLiveDMCallParticipants(
 // Nothing is written.
 var ErrCallParticipantMismatch = errors.New("dm: completed call names a non-participant")
 
-// requireCallParticipantsTx checks, in the call-event transaction and after
-// prepareCallEventInsert has locked the participant rows, that the caller and
-// every listed participant are dm_participants of convID.
-func requireCallParticipantsTx(
+// CheckCompletedCallParticipants checks a terminal roster without waiting for
+// heartbeat row locks. The history write repeats the check under its own locks.
+func CheckCompletedCallParticipants(ctx context.Context, db *sql.DB, convID uuid.UUID, summary CompletedCallSummary) error {
+	return requireCallParticipants(ctx, db, convID, summary.CallerUserID, summary.ParticipantUserIDs)
+}
+
+func requireCallParticipants(
 	ctx context.Context,
-	tx *sql.Tx,
-	convID uuid.UUID,
-	payload CallEventPayload,
+	q dmRowQuerier,
+	convID, callerID uuid.UUID,
+	participants []uuid.UUID,
 ) error {
-	named := make(map[uuid.UUID]struct{}, len(payload.ParticipantUserIDs)+1)
-	named[payload.CallerUserID] = struct{}{}
-	for _, participantID := range payload.ParticipantUserIDs {
+	named := make(map[uuid.UUID]struct{}, len(participants)+1)
+	named[callerID] = struct{}{}
+	for _, participantID := range participants {
 		named[participantID] = struct{}{}
 	}
 	ids := make([]string, 0, len(named))
@@ -352,7 +355,7 @@ func requireCallParticipantsTx(
 		ids = append(ids, participantID.String())
 	}
 	var matched int
-	if err := tx.QueryRowContext(ctx, `
+	if err := q.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM dm_participants
 		WHERE conversation_id = $1 AND user_id = ANY($2::uuid[])
 	`, convID, pq.Array(ids)).Scan(&matched); err != nil {
@@ -382,7 +385,7 @@ func insertCompletedCallEvent(
 		if err != nil {
 			return err
 		}
-		if err := requireCallParticipantsTx(ctx, tx, convID, payload); err != nil {
+		if err := requireCallParticipants(ctx, tx, convID, payload.CallerUserID, payload.ParticipantUserIDs); err != nil {
 			return err
 		}
 		// Call-event metadata has no ciphertext epoch; 1 is only its schema placeholder.
