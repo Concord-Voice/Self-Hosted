@@ -1,29 +1,36 @@
 # Collection limits and cursor pagination
 
-Proposed for design review on 26 December 2026 · Server baseline `f6f160277` · [Implementation plan](../plans/2026-12-26-181-collection-pagination.md)
+Revision 2 for review · 26 December 2026 · Server baseline `f6f160277` · [Implementation plan](../plans/2026-12-26-181-collection-pagination.md)
 
 ## Decision
 
-Enforce **growth limits in the transaction that authorizes each write**. Add cursor pagination to the existing HTTP routes. Introduce it as an explicit client capability, then retire complete-list responses once all supported clients can traverse pages. Limit reaction names separately from the exact count and the viewer's own reaction state.
+Enforce each approved **growth limit inside the transaction that authorizes the write**. Add negotiated cursor pagination on the existing routes. Preserve complete legacy responses until all supported clients can traverse pages. Bound the size of each negotiated page and keep reaction counts and viewer state independent of displayed names.
 
 This keeps authorization, membership, audit receipts and synchronization in one place. A read limit alone leaves storage growth unchecked. Database checks work well for individual values. Cross-row quotas still need a common lock, and triggers alone cannot implement viewer-specific pages.
 
 ## Proposed policy
 
-These are resource limits shared by all plans. Keep any stricter entitlement or authorization rule. Evaluate the final state of each affected parent independently. At or above a cap, permit an otherwise valid update that leaves usage unchanged or reduces it. Preserve all existing records. Never evict another record to make room.
+These are proposed defaults across plans. Keep stricter entitlements and authorization checks. Preserve existing records and allow authorized neutral edits and reductions. Evaluate each parent separately. Never evict a record to make room. Product choices below need approval before enforcement. The capacity tests in the plan determine whether they can ship.
 
-| Collection | Proposed limit | What counts |
+| Collection | Proposed limit | Basis and counting rule |
 | --- | ---: | --- |
-| Bans | 10,000 per server | Distinct active banned users. Replacing a ban uses the same slot. This limit needs explicit approval because it can prevent a new moderation action. |
+| Active bans | No new hard stop, pending approval | Keep moderation available. Bound list reads, preserve replacements and unbans. Require an explicit exception to the collection quota policy or an agreed ceiling and moderator recovery procedure before acceptance. |
 | Ban and timeout reasons | 512 Unicode code points | Reuse both request bindings and `validateModerationReason`, including its whitespace exceptions. Check the stored ban reason too. |
-| Permission overrides | 250 per category and 250 per channel | All user and role rows, including temporary grants. Updating the same target consumes no extra slot. |
-| Reactions | 20 distinct emoji per message | One identity per exact accepted emoji string, including canonical custom tokens. Additional people may use an existing emoji. |
-| Reaction names | 5 per emoji | A deterministic sample, ordered by creation time then reaction ID. Preserve exact count, viewer state and custom metadata. |
-| Group DM memberships | 100 per person | Include hidden memberships. Exclude one-to-one and personal conversations. Keep the separate ten-participant group limit. |
-| Channel groups | 500 per server | Stored groups only. Positions are integers from 0 through 499. Equal positions retain a deterministic order. |
-| General list pages | 50 by default, 100 maximum | Count only eligible results. Reaction emoji pages default to 20 and allow 1–20. |
+| Permission overrides | 100 per category and 100 per channel | One maximum page of targets by count for each editor. Count role, user and temporary rows together. A replacement of the same target uses the same slot. Validate voice admission and synchronization separately. |
+| Reactions | 20 distinct emoji per message | A product limit for channels and DMs. Count exact accepted strings, including canonical custom tokens. Additional people can use existing identities. No separate per-person quota. |
+| Reaction names | 1 per emoji inline | The smallest nonempty sample. Order by creation time then reaction ID. Keep exact count, viewer state and custom metadata. Allow a paged, authorized lookup on demand. |
+| Group DM memberships | 50 per person | One default page by count in a dedicated membership view. Include hidden memberships. Exclude personal and one-to-one conversations. Retain the existing ten participants per group. |
+| Channel groups | 500 per server | Separate from the existing channel quota. Validate moves against the actual ordered list, with a storage range of 0–499. Require a single atomic move before rollout. |
+| General pages | 50 default, 100 maximum | Follow the audit convention. Return only eligible results. Emoji identity pages default to 20 and allow 1–20. The on-demand people list uses general pages. |
+| Negotiated response | 256 KiB of serialized JSON per collection response | A proposed byte budget including metadata, cursors and embedded lists, before compression. Apply it alongside row bounds. Verify with real handlers and supported clients. |
 
-The ban ceiling is a proposed product decision. Before enabling it, compare aggregate usage with the proposed limit and confirm how moderators will handle a full list. Do not silently substitute a smaller value. This proposal leaves individual DM creation policy, mute preferences, role ordering, permission-bit definitions and audit retention with their respective owners.
+### Why these defaults
+
+The count limits express product choices. A row limit alone cannot guarantee one response. The editor and membership targets each fit one page by count so that users can normally review the whole collection. Channel groups retain the existing sibling policy of 500 as an independent ceiling. A reorder must use a single request regardless of the number of groups.
+
+Use 256 KiB (262,144 bytes) as a testable starting budget. Example synthetic encodings of 100 bans with 512 four-byte characters per reason and 100 ten-person conversations with 256-byte previews used 233,429 and 203,538 bytes respectively. A 50-conversation example with 64 KiB previews used 3,365,788 bytes. Optional fields, escaping and additional metadata change these results. In a 50-message fixture with 20 emoji per message, one name per emoji used 160,801 bytes for reaction-bearing objects versus 604,801 with five. This measures summary cost only. Message bodies and their existing history pagination have a separate contract.
+
+Keep individual DM creation, mute preferences, role ordering, permission-bit definitions and audit retention with their respective owners.
 
 ## Write contract
 
@@ -34,12 +41,18 @@ The ban ceiling is a proposed product decision. Before enabling it, compare aggr
 
 | Area | Serialization and side effects |
 | --- | --- |
-| Moderation | Use the server visibility and ban authority transaction in `members/handlers.go`. Verify the common server lock covers all ban upserts. Check capacity before `writeBanTx` changes membership. Keep the audit write in that transaction and preserve confirm, refund, purge and ambiguous-commit handling. Unban stays available. |
-| Overrides | Reuse `LockServerVisibilityCapture` and existing authority locks. Resolve user targets against the parent's server membership and role targets against that server's roles. Re-read the exact synchronized child IDs under lock, retain the existing retry once on mismatch, then return the existing retryable conflict. Check every destination before changing flags or rows, including both copy paths, group moves and bulk reorder. Reject new copies from an over-limit source until reduced. |
+| Moderation | Use the server visibility and ban authority transaction in `members/handlers.go`. Keep `writeBanTx`, membership changes and the audit receipt atomic. Preserve confirm, refund, purge and ambiguous-commit handling. Do not introduce a count-based refusal without a separate policy decision. |
+| Overrides | Reuse `LockServerVisibilityCapture` and existing authority locks. Resolve user targets against the parent's server membership and role targets against that server's roles. Re-read the exact synchronized child IDs under lock, retain the existing retry once on mismatch, then return the existing retryable conflict. Check every destination before changing flags or rows, including both copy paths, group moves and bulk reorder. Reject new copies from an over-limit source until reduced. Preserve authorized removals. |
 | Voice and departure | Include `voice/temp_grants.go` in channel capacity admission, retaining visibility → lifecycle → override order. Preserve the temporary user `move_granted` conflict on generic sync and deletion. Only the dedicated revoke or permanent replacement path may consume that row. In kick, leave and ban transactions, revoke temporary grants through their lifecycle logic and remove the departing user's ordinary category and channel targets in this server. Preserve key revocation, cache invalidation, presence and voice rechecks. |
-| Reactions | Retain `lockChannelMessageMutationTx`. Inside `withDMMessageMutation`, lock the eligible DM message row before toggling, keeping participant, block and hidden-range rules. In `toggleReactionRemoveFirstTx`, removal always remains possible. For adds, authorize custom emoji before checking distinct usage. Count physical emoji identities under the message lock, independent of the read sample. |
-| Group DMs | Both `insertGroupConversation` and `addMemberTx` take `LockPrivateVoiceScopesTx` in sorted UUID order. Verify the locked set includes each newly charged person. Recheck topology and membership, then check every new member's group count before the first insert. A single refusal rolls back the group or invitation, keys and notifications together. Leaving releases capacity. |
-| Channel groups | Use the creation and update authority helpers, which take visibility and server locks. Check count on create and validate every position writer. When the next position would exceed 499 and fewer than 500 groups exist, assign dense ranks in existing display order under the same lock, then append. Compute ranks with wide integers. Publish the full ordering change through the existing refresh flow after commit. |
+| Reactions | Retain `lockChannelMessageMutationTx`. Inside `withDMMessageMutation`, lock the eligible DM message row before toggling, keeping participant, block and hidden-range rules. In `toggleReactionRemoveFirstTx`, removal always remains possible. For adds, authorize custom emoji before checking distinct usage. Count physical emoji identities under the message lock, independent of the name sample. |
+| Group DMs | Both `insertGroupConversation` and `addMemberTx` take `LockPrivateVoiceScopesTx` in sorted UUID order. Verify the locked set includes each newly charged person. Recheck topology and membership, then check every new member's group count before the first insert. A single refusal rolls back the group or invitation, keys and notifications together. Hiding never releases capacity. Leaving does. Require a way for every charged person to find and leave hidden groups before enabling enforcement. |
+| Channel groups | Hold the existing visibility and server locks. Count before create. Derive dense ranks from position, creation time and ID using wide arithmetic. Append at the old count. Validate a requested destination against 0 through min(count − 1, 499) before applying it. Reject invalid positions without writes. Preserve name-only edits and removals on grandfathered groups. |
+
+### Bound synchronization and reorder work
+
+Use a single target change per synchronized child for ordinary override edits where it gives the same result as a full sync. Prove equivalence for filtering, protected grants and stale copies. Otherwise use full replacement. Preflight distinct eligible children, rows removed and rows inserted under lock, across the entire operation. For in-policy data, at most 500 distinct channel destinations × 100 targets yields 50,000 copied rows and up to 50,000 old rows removed. Do not process a destination twice. This arithmetic bounds the fixture size. It cannot establish acceptable transaction time. Require the full scenario to pass the agreed lock and latency budgets before enabling it. If it fails, lower the tested ceiling or change the algorithm and repeat review. Never split an authorized change into partially committed copies. Keep departure, revocation and reduction available on older, larger sets.
+
+Negotiate a single move through the existing group PATCH with a destination rank and an expected order revision. Compare the revision to the locked order, reject a stale move with a retryable conflict, shift the affected ranks and return the new revision. Refresh authoritative order after commit. Normalize sparse or tied ranks in stable display order on a structural write within the cap. Do not renumber oversized collections until reduced. Preserve legacy validated position edits during transition. Never derive a new position by incrementing the largest stored integer.
 
 ## Read contract
 
@@ -52,24 +65,32 @@ Return the existing object and its metadata plus `next_cursor`. The final page h
 | `/servers/{id}/bans` | `bans` | Creation time descending, ban ID descending |
 | `/servers/{id}/audit-log` | `entries` | Creation time descending, entry ID descending. Preserve the existing maximum of 100. |
 | `/channels/{id}/overrides`, `/categories/{id}/overrides` | `overrides` | Target type, creation time, override ID, all ascending. Return all capability and permission metadata on each page. |
-| `/servers/{id}/channel-groups` | `channel_groups` | Position, creation time, group ID, all ascending |
-| `/servers/{id}/channels` | `channels`, `channel_groups` | Page visible channels by position, creation time and channel ID ascending. Include the first bounded group page on the first request and a separate `channel_groups_next_cursor` for the group route. Later channel pages omit group fields. |
-| `/dm/conversations` | `conversations` | Latest visible message time or conversation creation time, then conversation ID, both descending. Resolve equal message times by descending message ID. |
-| `/messages/{id}/reactions` | `reactions` | Stored emoji ascending in the same database order used by the history summary. Page distinct identities, including historical overflow. |
+| `/servers/{id}/channel-groups` | `channel_groups` | Position, creation time, group ID, all ascending. Include the order revision for moves |
+| `/servers/{id}/channels` | `channels`, `channel_groups` | Page visible channels by position, creation time and channel ID ascending. Include the first bounded group page and its order revision on the first request and a separate `channel_groups_next_cursor` for the group route. Later channel pages omit group fields. |
+| `/dm/conversations` | `conversations` | Latest visible message time or conversation creation time, then conversation ID, both descending. Resolve equal message times by descending message ID. For `view=group_memberships`, return only the caller’s current groups, including hidden ones, in conversation ID order with minimal management fields and no previews. |
+| `/messages/{id}/reactions` | `reactions` or `users` | Page stored emoji ascending in history order, including older overflow. With `view=users` and one exact `emoji`, page eligible people by creation time then reaction ID ascending. Bind the view and emoji to the cursor. |
 
 Apply scope and visibility before selecting a page. Use the same comparison, collation, precision and direction in the query and cursor. Preserve PostgreSQL's existing null order explicitly, descending nulls first and ascending nulls last. Encode a null bucket and compare within it without comparing a nullable tuple directly. See [row comparisons](https://www.postgresql.org/docs/16/functions-comparisons.html#ROW-WISE-COMPARISON).
 
 Read one look-ahead row and encode the last returned key. When filtering requires a bounded candidate scan, advance over the last examined candidate without skipping any unreturned visible row. In that case an empty page may carry a continuation. Follow it. Never use a whole-list total to decide completion.
 
-Use the established opaque cursor approach in `channels/pending_keys_page.go` with a distinct purpose. Bind version, collection, principal, parent, filters and ordered key. Cap encoded input at 512 bytes before decoding. Reject mismatches and restart invalidated traversals from the first page. Reauthorize every request. A cursor grants no access. Preserve token validity across the supported serving topology or require a tested restart on instance change. Do not log cursors or private values.
+Use the established opaque cursor approach in `channels/pending_keys_page.go` with a distinct purpose. Bind version, collection, principal, parent, filters and ordered key. Exclude page size from filter binding. Reauthorize every request. Reject mismatches and restart invalidated traversals from the first page. Preserve token validity across supported serving instances or test restart on instance change. Do not log cursors or private values.
+
+For the proposed binary v1 format, allocate 4 bytes for version, route, flags and key kind, 32 for principal and parent UUIDs and 32 for the canonical filter digest. Use a tagged key of at most 258 bytes. The largest case is a two-byte length and 64 stored emoji characters at up to four UTF-8 bytes each, per migration `000262`. Other keys use fixed-width rank, discriminator, timestamp and UUID fields. With the existing codec's 28 bytes of sealing overhead, the maximum is 354 bytes or **472 unpadded Base64url characters**. Enforce it before decoding. Recompute and test the bound if the format changes.
+
+### Page size and progress
+
+Measure the final JSON including the envelope and continuations. Build it incrementally with bounded buffers and bounded hydration batches. Reserve space for required metadata and continuations. Stop before a row would exceed either budget and resume at that row next time. Never advance over a deferred result. On the combined channel response reserve independent progress for both streams. If the first group cannot fit beside channels, return an empty group array with a continuation for the start of the dedicated group route.
+
+For an item too large even on an empty page, use a documented, bounded representation with stable identity, ordering and an explicit deferred-field marker. For a DM, defer the whole preview and retrieve it through authorized message history. Never slice ciphertext. For historical text use the inspection rule below. Prove that required metadata and a minimal item fit on each route before advertising support. A size invariant failure must fail the request visibly, never loop on the same cursor or silently drop a row.
 
 ### Bounded enrichment
 
 For message responses that embed summaries, use `reaction_summary=v1` independently of the message history cursor. Reuse the same capability. Apply it to channel and DM history, pins and toggle responses wherever a summary is present. Keep complete legacy summaries until the compatibility transition, including events sent to mixed recipients.
 
 - In `dm/handlers.go`, select eligible conversation IDs and resolved sort keys first. Fetch preview bodies, unread counts, attachment metadata and participants only for returned IDs. Pass the request context through every query and bind UUIDs with [lib/pq v1.12.3 Array](https://pkg.go.dev/github.com/lib/pq@v1.12.3#Array) and `ANY($1::uuid[])`. Propagate failed hydration instead of presenting a partial success. Measure the latest-visible-message query separately. A page limit alone gives no bound on database work to sort candidates.
-- Aggregate reactions in SQL before returning names. Calculate `count` and viewer-specific `me` over the full eligible group, then join at most five sampled users. Apply the contract to single and batched channel and DM history, reaction lookup, toggle responses and compatible events. Preserve DM hidden ranges and per-recipient visibility. A shared event cannot assert the sender's `me` for another person. Retain action and actor semantics for client reconciliation.
-- For messages with more than 20 historical identities, negotiated history includes the first 20 and a per-message `reactions_next_cursor` for the reaction route. Keep name samples distinct from emoji pagination. A tooltip may show the sampled names and “and N more” using the exact count. No new list of all reactors is required.
+- In SQL, group eligible reactions before fetching at most one eligible name per identity. Compute `count` and viewer-specific `me` over the whole eligible set. Apply this to channel and DM reads, compatible events and toggle responses. Preserve hidden ranges and actor semantics. A shared event cannot assert the sender's `me` for another person. Bound the per-message sample in history independently of the collection page byte budget.
+- For more than 20 historical identities, negotiated history includes the first 20 and a per-message `reactions_next_cursor`. Show the sample and remaining count. Request further names only on explicit interest, with the same visibility checks. Never infer totals or viewer state from the sample.
 
 ## Stored data and rollout
 
@@ -77,14 +98,14 @@ Preserve records above a new limit. Do not delete, truncate or silently reorder 
 
 Add reversible checks for nullable `server_bans.reason` using `char_length(reason) <= 512` and `channel_groups.position` in 0–499. Stage application validation first. Preflight both tables and report counts only. If historical rows conflict, keep the affected constraint out of automatic startup migrations until an approved repair preserves the original data and makes ordinary updates safe. Preserve valid updates to old rows in the interim. Enforce the text check on the stored reason and the position check on the stored integer. Use separate add and validation migrations. [PostgreSQL's NOT VALID](https://www.postgresql.org/docs/16/sql-altertable.html) still checks later updates, including unrelated edits. Validate only after compatibility and data checks. Use separate concurrent index migrations only where representative query plans justify them.
 
-1. Ship write enforcement and opt-in reads with capability discovery. Keep compatibility behavior while older clients remain supported. Never serve only the first page as a complete legacy response.
+1. Ship opt-in reads with capability discovery. Keep complete legacy responses during transition. Enable each approved write limit only after preflight, workload checks and its client prerequisites pass. Require atomic moves for groups and hidden membership management for group DMs. Never present a partial list as complete.
 2. Deliver companion clients. Keep the last good snapshot while loading, reconcile incoming events by identity, cancel superseded requests and retry failed pages. Resolve every continuation before treating an override list as editable or replacing authoritative channel groups. A moving list is a live view. On order changes, reconcile by ID and refresh from the beginning. A static traversal must return each eligible identity exactly once.
 3. Verify Stable, previous minor and active Pilot independently against old and new servers. Switch shared WebSocket summaries only after all recipients can consume samples, unless delivery is negotiated per recipient. Require release approval and evidence that all supported consumers page correctly before retiring legacy behavior. After cutover, require the paged contract on covered routes and return `400` with `code=page_version_required` for missing negotiation. Retain the existing version gate for unsupported client versions. Hold acceptance while any complete-list path remains.
-4. Roll back by withdrawing advertisement and reverting compatible clients to the prior complete contract while available. Preserve write limits. After legacy retirement, roll back only to a version with the paged contract. Reverse schema changes in dependency order without touching stored data.
+4. Roll back by withdrawing advertisement and reverting compatible clients to the prior complete contract while available. Keep enforcement only where its recovery controls remain available. Preserve access to leave, revoke and reduce throughout rollback. After legacy retirement, roll back only to a version with the paged contract. Reverse schema changes in dependency order without touching stored data.
 
 ## Mandatory acceptance criteria
 
-- Every growing writer has a common serialization test. A refusal leaves parent, child, audit and outbound effects consistent. Over-limit fixtures remain readable and reducible.
-- All eight reads above have bounded results, scoped continuations and deterministic traversal tests. Enrichment and event samples meet their own bounds.
+- Every capped writer has a common serialization test. A refusal leaves parent, child, audit and outbound effects consistent. Over-limit fixtures remain readable and reducible. Record the ban policy decision explicitly.
+- All eight reads above have bounded results, scoped continuations and deterministic traversal tests. Verify both additional views, byte-boundary progress, synchronization cost, atomic moves and sample sizes.
 - Existing rows, mixed clients, reversible migrations and the independent server distributions pass the [verification matrix](../plans/2026-12-26-181-collection-pagination.md#verification-and-release). No new blocker or critical issues, no new high-confidence security hotspots and at least 80% new-code coverage where the configured gate requires it.
 - Publish the API contract, backend conventions and threat-model changes with the corresponding code. Keep the release decision separate from passing local tests.
