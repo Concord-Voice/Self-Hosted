@@ -1329,7 +1329,7 @@ func (h *Handler) execRemovalTx(ctx context.Context, serverID, targetUserID, act
 func (h *Handler) invalidateMemberPermissions(serverID, userID, action string) {
 	ctx, cancel := context.WithTimeout(context.Background(), permissionCacheInvalidationTimeout)
 	defer cancel()
-	if err := h.resolver.InvalidateUser(ctx, serverID, userID); err != nil {
+	if err := h.resolver.PublishPermissionInputChange(ctx, rbac.UserPermissionChange(serverID, userID)); err != nil {
 		h.log.Error("Failed to invalidate member permissions", "error", err, "server_id", serverID, "user_id", userID, "action", action)
 	}
 }
@@ -2170,6 +2170,7 @@ func (h *Handler) UnbanMember(c *gin.Context) {
 		serverID:     serverID,
 		actorID:      userID,
 		targetUserID: targetUserID,
+		requiredPerm: rbac.PermBan,
 		query:        `DELETE FROM server_bans WHERE server_id = $1 AND user_id = $2`,
 		action:       "member_unbanned",
 		notFoundMsg:  "User is not banned",

@@ -187,9 +187,9 @@ func (g GraceStore) Read(ctx context.Context, a GraceActor, s GraceScope) GraceR
 	if g.rdb == nil || s.tail == "" || err != nil {
 		return GraceRead{}
 	}
-	keys := []string{graceKey(a.UserID, sid, s), permgen.UserKey(a.UserID.String())}
+	keys := []string{graceKey(a.UserID, sid, s), permgen.MFAUserKey(a.UserID.String())}
 	if s.hasServer {
-		keys = append(keys, permgen.ServerKey(s.serverID.String()))
+		keys = append(keys, permgen.MFAServerKey(s.serverID.String()))
 	}
 	vals, err := g.rdb.MGet(ctx, keys...).Result()
 	if err != nil || len(vals) != len(keys) {
@@ -249,6 +249,15 @@ func (g GraceStore) GrantRead(ctx context.Context, r GraceRead, strength GraceSt
 	}
 	if err := g.rdb.Set(ctx, r.key, value, GraceTTL).Err(); err != nil {
 		return GraceRead{}, fmt.Errorf("grant step-up grace: %w", err)
+	}
+	if _, err := g.rdb.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.Expire(ctx, r.userGenKey, permgen.TTL)
+		if r.hasServer && r.serverGenKey != "" {
+			pipe.Expire(ctx, r.serverGenKey, permgen.TTL)
+		}
+		return nil
+	}); err != nil {
+		return GraceRead{}, fmt.Errorf("refresh step-up grace generation ttl: %w", err)
 	}
 	return r, nil
 }

@@ -208,6 +208,73 @@ func FilterUsers(
 	)
 }
 
+// ChannelCandidates pairs one channel with the candidate users whose
+// visibility in that channel should be checked.
+type ChannelCandidates struct {
+	ChannelID string
+	UserIDs   []string
+}
+
+// FilterUsersByChannels returns, for each ChannelCandidates entry, the subset
+// of its UserIDs who are members of serverID and can view that ChannelID.
+// It delegates to VisibleChannels so the SQL predicate stays single-sourced.
+func FilterUsersByChannels(
+	ctx context.Context,
+	q Queryer,
+	serverID string,
+	in []ChannelCandidates,
+) (map[string][]string, error) {
+	result := make(map[string][]string, len(in))
+	if len(in) == 0 {
+		return result, nil
+	}
+	channelIDs, userIDs, wanted := collectCandidateSets(in)
+	if len(channelIDs) == 0 || len(userIDs) == 0 {
+		return result, nil
+	}
+	visibleByUser, err := VisibleChannels(ctx, q, serverID, userIDs, channelIDs)
+	if err != nil {
+		return nil, err
+	}
+	for uid, chs := range visibleByUser {
+		for _, chID := range chs {
+			if _, ok := wanted[chID][uid]; ok {
+				result[chID] = append(result[chID], uid)
+			}
+		}
+	}
+	return result, nil
+}
+
+func collectCandidateSets(in []ChannelCandidates) (channelIDs, userIDs []string, wanted map[string]map[string]struct{}) {
+	userSet := make(map[string]struct{})
+	channelSet := make(map[string]struct{}, len(in))
+	wanted = make(map[string]map[string]struct{}, len(in))
+	for _, entry := range in {
+		if entry.ChannelID == "" || len(entry.UserIDs) == 0 {
+			continue
+		}
+		if _, seen := channelSet[entry.ChannelID]; !seen {
+			channelSet[entry.ChannelID] = struct{}{}
+			channelIDs = append(channelIDs, entry.ChannelID)
+		}
+		candSet := wanted[entry.ChannelID]
+		if candSet == nil {
+			candSet = make(map[string]struct{}, len(entry.UserIDs))
+			wanted[entry.ChannelID] = candSet
+		}
+		for _, uid := range entry.UserIDs {
+			candSet[uid] = struct{}{}
+			userSet[uid] = struct{}{}
+		}
+	}
+	userIDs = make([]string, 0, len(userSet))
+	for uid := range userSet {
+		userIDs = append(userIDs, uid)
+	}
+	return channelIDs, userIDs, wanted
+}
+
 // AllViewers returns every server member who can currently view channelID.
 // Intended for capturing delete-time viewer snapshots inside the deleting
 // transaction.

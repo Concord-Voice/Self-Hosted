@@ -13,15 +13,19 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 const (
 	// presenceRecheckTimeout bounds one sender's post-commit recheck, mirroring
 	// the enforcer's recheckTimeout.
 	presenceRecheckTimeout = 10 * time.Second
-	// presenceCaptureMaxChannels bounds category-cascade fan-out. Exceeding it
-	// fails the capture CLOSED (rollback) — it is a safety bound, not a tunable.
+	// presenceCaptureMaxChannels is the per-chunk channel limit for both
+	// capture phases. Up to presenceCaptureMaxChunks chunks run in one capture
+	// (covering the 500-channel per-server cap with a 512 ceiling).
 	presenceCaptureMaxChannels = 64
+	presenceCaptureMaxChunks   = (rbac.MaxChannelAuthorityChannels + presenceCaptureMaxChannels - 1) / presenceCaptureMaxChannels
+	presenceCaptureMaxTotal    = presenceCaptureMaxChannels * presenceCaptureMaxChunks
 	// presenceDispatchQueue is the executor's bounded hand-off. A full queue is
 	// an unreachable dispatch and fails closed via Abandon (failure class 5).
 	presenceDispatchQueue = 256
@@ -53,6 +57,16 @@ type ChannelVisibilityFilterer interface {
 		ctx context.Context, tx *sql.Tx, serverID, channelID string,
 		candidateUserIDs []string,
 	) ([]string, error)
+}
+
+// BatchedChannelVisibilityFilterer is optionally implemented by
+// ChannelVisibilityFilterer values (such as *rbac.Resolver) that can filter a
+// chunk of channels in a single SQL statement inside the transaction.
+type BatchedChannelVisibilityFilterer interface {
+	FilterVisibleUserIDsForChannelsTx(
+		ctx context.Context, tx *sql.Tx, serverID string,
+		in []rbac.ChannelCandidates,
+	) (map[string][]string, error)
 }
 
 // Disconnector is the fail-closed sink (implemented by *websocket.Hub).
@@ -155,7 +169,7 @@ func (e *Executor) prepareCapture(
 		}
 		channelIDs = enumerated
 	}
-	if len(channelIDs) > presenceCaptureMaxChannels {
+	if len(channelIDs) > presenceCaptureMaxTotal {
 		return nil, fmt.Errorf("%w: %d channels", ErrCaptureChannelLimit, len(channelIDs))
 	}
 	// ONE server_members read for this whole capture (#2681). Every sender on
@@ -172,22 +186,39 @@ func (e *Executor) prepareCapture(
 		captureCandidates = presence.CaptureServerVoiceCandidatesWithMembersStrict
 	}
 	builder := newPlanBuilder(serverID, onlyUserID)
-	for _, channelID := range channelIDs {
-		senders, sendersErr := e.activeSenders(ctx, channelID)
+	for _, chunk := range chunkStrings(channelIDs, presenceCaptureMaxChannels) {
+		sendersByChannel, sendersErr := e.activeSendersForChannels(ctx, chunk)
 		if sendersErr != nil {
 			return nil, sendersErr
 		}
-		for _, sender := range senders {
-			candidates, candidateErr := captureCandidates(
-				ctx, e.db, e.senderPresence, sender.SenderID, serverUUID, memberLoader,
-			)
-			if candidateErr != nil {
-				return nil, fmt.Errorf("resolve rich-presence capture candidates: %w", candidateErr)
+		for _, channelID := range chunk {
+			for _, sender := range sendersByChannel[channelID] {
+				candidates, candidateErr := captureCandidates(
+					ctx, e.db, e.senderPresence, sender.SenderID, serverUUID, memberLoader,
+				)
+				if candidateErr != nil {
+					return nil, fmt.Errorf("resolve rich-presence capture candidates: %w", candidateErr)
+				}
+				builder.add(sender.SenderID, channelID, sender.Scope, candidates)
 			}
-			builder.add(sender.SenderID, channelID, sender.Scope, candidates)
 		}
 	}
 	return builder.build(), nil
+}
+
+func chunkStrings(items []string, size int) [][]string {
+	if len(items) == 0 || size <= 0 {
+		return nil
+	}
+	chunks := make([][]string, 0, (len(items)+size-1)/size)
+	for start := 0; start < len(items); start += size {
+		end := start + size
+		if end > len(items) {
+			end = len(items)
+		}
+		chunks = append(chunks, items[start:end])
+	}
+	return chunks
 }
 
 // CaptureVisibility is PHASE 2 — in-transaction, after the per-server advisory
@@ -211,12 +242,50 @@ func (e *Executor) CaptureVisibility(
 		return nil
 	}
 	byChannel := candidateSendersByChannel(typed)
-	for _, channelID := range sortedChannelIDs(byChannel) {
+	channelIDs := sortedChannelIDs(byChannel)
+	if batched, ok := e.visibility.(BatchedChannelVisibilityFilterer); ok {
+		for _, chunk := range chunkStrings(channelIDs, presenceCaptureMaxChannels) {
+			if err := e.captureChunkVisibility(ctx, tx, typed, batched, chunk, byChannel); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, channelID := range channelIDs {
 		if err := e.captureChannelVisibility(
 			ctx, tx, typed, channelID, byChannel[channelID],
 		); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (e *Executor) captureChunkVisibility(
+	ctx context.Context,
+	tx *sql.Tx,
+	plan *Plan,
+	batched BatchedChannelVisibilityFilterer,
+	chunk []string,
+	byChannel map[string][]int,
+) error {
+	batch := make([]rbac.ChannelCandidates, 0, len(chunk))
+	for _, channelID := range chunk {
+		filterInput := candidateIDStrings(unionCandidates(plan, byChannel[channelID]), plan.OnlyUserID)
+		if len(filterInput) == 0 {
+			continue
+		}
+		batch = append(batch, rbac.ChannelCandidates{ChannelID: channelID, UserIDs: filterInput})
+	}
+	if len(batch) == 0 {
+		return nil
+	}
+	visibleByChannel, err := batched.FilterVisibleUserIDsForChannelsTx(ctx, tx, plan.ServerID, batch)
+	if err != nil {
+		return fmt.Errorf("capture rich-presence channel visibility batch: %w", err)
+	}
+	for _, entry := range batch {
+		intersectIntoOldAudience(plan, byChannel[entry.ChannelID], parseVisibleIDs(visibleByChannel[entry.ChannelID]))
 	}
 	return nil
 }
@@ -339,23 +408,26 @@ type activeSender struct {
 // activeSenders is PHASE 1 work: it runs on e.db, outside the transaction and
 // outside the advisory lock. Consequence, accepted: a sender who joins between
 // PrepareCapture and the write is not captured — see the deviations note.
-func (e *Executor) activeSenders(
+func (e *Executor) activeSendersForChannels(
 	ctx context.Context,
-	channelID string,
-) ([]activeSender, error) {
+	channelIDs []string,
+) (map[string][]activeSender, error) {
+	out := make(map[string][]activeSender, len(channelIDs))
+	if len(channelIDs) == 0 {
+		return out, nil
+	}
 	rows, err := e.db.QueryContext(ctx, `
 		SELECT vp.user_id, vp.channel_id, vp.lifecycle_event_at
 		FROM voice_participants vp
 		JOIN channels c ON c.id = vp.channel_id
-		WHERE vp.channel_id = $1 AND c.type = 'voice' AND vp.disconnected_at IS NULL
-		ORDER BY vp.user_id
-	`, channelID)
+		WHERE vp.channel_id = ANY($1::uuid[]) AND c.type = 'voice' AND vp.disconnected_at IS NULL
+		ORDER BY vp.channel_id, vp.user_id
+	`, pq.Array(channelIDs))
 	if err != nil {
 		return nil, fmt.Errorf("enumerate active voice senders: %w", err)
 	}
 	defer rows.Close() //nolint:errcheck // read-only scan; Err() is checked below
 
-	var senders []activeSender
 	for rows.Next() {
 		var (
 			senderID    uuid.UUID
@@ -365,7 +437,8 @@ func (e *Executor) activeSenders(
 		if scanErr := rows.Scan(&senderID, &roomID, &lifecycleAt); scanErr != nil {
 			return nil, fmt.Errorf("scan active voice sender: %w", scanErr)
 		}
-		senders = append(senders, activeSender{
+		chID := roomID.String()
+		out[chID] = append(out[chID], activeSender{
 			SenderID: senderID,
 			Scope: presence.Scope{
 				Category:    presence.CategoryServerVoice,
@@ -378,7 +451,7 @@ func (e *Executor) activeSenders(
 	if rowsErr := rows.Err(); rowsErr != nil {
 		return nil, fmt.Errorf("iterate active voice senders: %w", rowsErr)
 	}
-	return senders, nil
+	return out, nil
 }
 
 // activeVoiceChannelsForServer is PHASE 1 work: it runs on e.db, outside the

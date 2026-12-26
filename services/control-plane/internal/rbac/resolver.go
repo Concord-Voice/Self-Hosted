@@ -43,6 +43,10 @@ type Resolver struct {
 	// without a SQL read (#467, D4). A nil memo finds nothing.
 	links *channelLinkMemo
 
+	// bypass remembers scopes whose generation bump, retry, and fallback all
+	// failed in Redis so this instance serves database truth until TTL+30s.
+	bypass *cacheBypass
+
 	// afterCompute, when set, runs immediately after a cache-publishing
 	// compute returns, before anything else reads Redis or calls cache.Set. It
 	// is a test seam for the in-flight race (#3453 I-3), set only through
@@ -83,10 +87,11 @@ func canonicalPermissionIDs(serverID, userID, channelID string) (string, string,
 // NewResolver creates a new RBAC resolver
 func NewResolver(db *sql.DB, cache *PermissionCache, log *logger.Logger) *Resolver {
 	return &Resolver{
-		db:    db,
-		cache: cache,
-		log:   log,
-		links: newChannelLinkMemo(channelLinkMemoMax),
+		db:     db,
+		cache:  cache,
+		log:    log,
+		links:  newChannelLinkMemo(channelLinkMemoMax),
+		bypass: newCacheBypass(),
 	}
 }
 
@@ -133,6 +138,9 @@ func (a channelAuthority) exitPermissions(authorityPerms Permission) Permission 
 // that compute began (see PermissionCache). A failed write costs only a
 // recompute on the next read, so it is logged rather than returned.
 func (r *Resolver) cacheSet(ctx context.Context, serverID, userID, channelID string, perm Permission, tags GenTags) {
+	if r.isBypassed(serverID, userID) {
+		return
+	}
 	if err := r.cache.Set(ctx, serverID, userID, channelID, perm, tags); err != nil && r.log != nil {
 		r.log.Warn("Failed to cache permissions", "error", err)
 	}
@@ -181,9 +189,14 @@ func (r *Resolver) GetEffectivePermissions(ctx context.Context, serverID, userID
 			return r.computeUncachedRefusal(ctx, serverID, userID, channelID)
 		}
 	}
-	cached, ok, tags := r.cache.Get(ctx, serverID, userID, authority.authorityID)
-	if ok {
-		return authority.exitPermissions(cached), nil
+	var cached Permission
+	var ok bool
+	var tags GenTags
+	if !r.isBypassed(serverID, userID) {
+		cached, ok, tags = r.cache.Get(ctx, serverID, userID, authority.authorityID)
+		if ok {
+			return authority.exitPermissions(cached), nil
+		}
 	}
 
 	effectivePerm, computed, err := r.computeEffectivePermissions(ctx, serverID, userID, channelID)
@@ -224,7 +237,7 @@ func (r *Resolver) ResolveEffectivePermissionsFresh(ctx context.Context, serverI
 		return 0, err
 	}
 	var tags GenTags
-	if r.cache != nil {
+	if r.cache != nil && !r.isBypassed(serverID, userID) {
 		tags = r.cache.Generations(ctx, serverID, userID)
 	}
 	if channelID != "" {
@@ -1093,49 +1106,32 @@ func withCandidateOverride(
 	return proposed, nil
 }
 
-// InvalidateChannel clears cached permission entries for every user in a channel.
-// It is a thin public passthrough to the cache's InvalidateChannel (cache.go), used by
-// the voice package after a temporary-SBAC grant/revoke so that the next permission
-// resolution reflects the changed override (#487).
-func (r *Resolver) InvalidateChannel(ctx context.Context, serverID, channelID string) error {
-	return r.cache.InvalidateChannel(ctx, serverID, channelID)
-}
-
-// InvalidateUser clears cached server and channel permissions for one user.
-func (r *Resolver) InvalidateUser(ctx context.Context, serverID, userID string) error {
-	return r.cache.Invalidate(ctx, serverID, userID)
-}
-
-// BumpUserPermissionGeneration makes every cached permission of userID, on
-// every server, miss on its next read. Call it AFTER the commit that changed
-// one of the user's permission inputs (an MFA factor, #3453): bumping before
-// the commit lets a compute that reads the pre-commit state publish under the
-// new generation.
-//
-// It retries the bump once, then falls back to deleting the user's generation
-// and entries (DropUserGeneration). It returns an error only when all three
-// fail; the caller logs it. The fallback must delete the generation, not only
-// the entries: a step-up grace is stamped with the generation, so leaving it
-// would let a grace taken before the change keep matching (Codex review of
-// #3454). With the generation gone, a compute already in flight cannot publish
-// a value anything will serve either, which narrows #3453's RS2 to a bump and
-// fallback that both fail, or a Redis crash that loses the write.
-func (r *Resolver) BumpUserPermissionGeneration(ctx context.Context, userID string) error {
+// PublishUserMFAChange makes every cached permission and MFA-only step-up
+// grace of userID miss on its next read. Call it AFTER the commit that changed
+// an MFA factor.
+func (r *Resolver) PublishUserMFAChange(ctx context.Context, userID string) error {
 	if r.cache == nil {
 		return nil // nothing is cached, so nothing can be stale
 	}
-	return bumpWithFallback(ctx, userID, r.cache.BumpUser, r.cache.DropUserGeneration)
+	err := bumpWithFallback(ctx, userID, r.cache.BumpUserWithMFA, r.cache.DropUserGeneration)
+	if err != nil {
+		r.engageUserBypass(userID, err)
+	}
+	return err
 }
 
-// BumpServerPermissionGeneration makes every cached permission on serverID
-// miss on its next read. Call it AFTER the commit that changed a server-wide
-// input (the MFA enforcement flag, #3453). Same retry, fallback and error
-// contract as BumpUserPermissionGeneration.
-func (r *Resolver) BumpServerPermissionGeneration(ctx context.Context, serverID string) error {
+// PublishServerMFAChange makes every cached permission and MFA-only step-up
+// grace on serverID miss on its next read. Call it AFTER the commit that
+// changed the MFA enforcement flag.
+func (r *Resolver) PublishServerMFAChange(ctx context.Context, serverID string) error {
 	if r.cache == nil {
 		return nil // nothing is cached, so nothing can be stale
 	}
-	return bumpWithFallback(ctx, serverID, r.cache.BumpServer, r.cache.DropServerGeneration)
+	err := bumpWithFallback(ctx, serverID, r.cache.BumpServerWithMFA, r.cache.DropServerGeneration)
+	if err != nil {
+		r.engageServerBypass(serverID, err)
+	}
+	return err
 }
 
 // permissionBumpTimeout bounds one bump with its retry and fallback.

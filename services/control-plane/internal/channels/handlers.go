@@ -1300,6 +1300,8 @@ func (h *Handler) writeUpdateChannelError(c *gin.Context, err error) {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFound})
 	case errors.Is(err, credepoch.ErrEpochMismatch), errors.Is(err, credepoch.ErrBlocked):
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthRequired})
+	case errors.Is(err, rbac.ErrOverrideCopyExceedsActor):
+		c.JSON(http.StatusForbidden, gin.H{"error": "Cannot grant permissions you do not have"})
 	case errors.Is(err, errManageChannelsDenied), errors.Is(err, rbac.ErrNotMember):
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 	case mfaenforce.IsGateError(err):
@@ -1804,7 +1806,11 @@ func (h *Handler) moveSyncedChannelTx(ctx context.Context, tx *sql.Tx, request s
 	// A synced move out of every category (group_id now NULL) deleted the
 	// rows and copies nothing.
 	if out.channel.GroupID != nil {
-		if err := rbac.ReplaceCategoryOverridesForChannelsTx(ctx, tx, *out.channel.GroupID, []string{request.channelID}); err != nil {
+		actorPerms, permErr := h.resolver.ResolveServerPermissionsTx(ctx, tx, request.serverID, request.userID)
+		if permErr != nil {
+			return permErr
+		}
+		if err := rbac.ReplaceCategoryOverridesForChannelsTx(ctx, tx, *out.channel.GroupID, []string{request.channelID}, actorPerms); err != nil {
 			return err
 		}
 	}

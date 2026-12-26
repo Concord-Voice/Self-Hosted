@@ -88,6 +88,25 @@ func LockServerVisibilityCapture(ctx context.Context, tx *sql.Tx, serverID strin
 	return nil
 }
 
+// LockServerVisibilityCaptureShared takes the per-server advisory transaction
+// lock in SHARED mode. It conflicts only with exclusive LockServerVisibilityCapture
+// holders, so concurrent membership writes do not block each other while still
+// serializing against exclusive-lock revokers. Never upgrade to exclusive in
+// the same transaction.
+func LockServerVisibilityCaptureShared(ctx context.Context, tx *sql.Tx, serverID string) error {
+	if tx == nil {
+		return errors.New("visibility capture transaction unavailable")
+	}
+	lockKey, err := ServerVisibilityCaptureAdvisoryKey(serverID)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, lockKey); err != nil {
+		return fmt.Errorf("lock server visibility capture shared: %w", err)
+	}
+	return nil
+}
+
 // ServerVoiceLifecycleAdvisoryKey derives the Server Voice participant
 // lifecycle key. It is defined here because RBAC permanent overrides must
 // serialize with temporary voice-grant lifecycle mutations without importing
@@ -439,7 +458,11 @@ func (h *Handler) RunChannelAuthorityMutation(
 // bounded transaction.
 var ErrChannelAuthorityChannelLimit = errors.New("channel authority channel limit exceeded")
 
-const maxChannelAuthorityChannels = 500
+// MaxChannelAuthorityChannels is the maximum number of channels a server
+// authority mutation may span (aligned with the per-server channel cap).
+const MaxChannelAuthorityChannels = 500
+
+const maxChannelAuthorityChannels = MaxChannelAuthorityChannels
 
 // ChannelAuthorityMutation is the confirmed transaction result used by every
 // VIEW-capable writer. The IDs are the exact rows locked under the server

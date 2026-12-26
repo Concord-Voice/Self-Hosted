@@ -223,7 +223,7 @@ func TestRequirePermissionChannelDeny(t *testing.T) {
 
 	// Invalidate cache
 	cache := rbac.NewPermissionCache(ts.Redis)
-	_ = cache.Invalidate(ctx, serverID, member.ID)
+	_ = cache.BumpUser(ctx, member.ID)
 
 	handler := rbac.RequirePermission(resolver, rbac.PermSendMessages, "channel_id")
 

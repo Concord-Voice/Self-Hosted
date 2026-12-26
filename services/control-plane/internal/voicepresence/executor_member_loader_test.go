@@ -114,19 +114,23 @@ func (c *memberLoaderConn) QueryContext(
 		return &memberLoaderIDRows{ids: []uuid.UUID{uuid.New()}}, nil
 
 	case strings.Contains(query, "voice_participants"):
-		// activeSenders, one call per channel. Fresh sender UUIDs each call so
-		// the capture resolves several distinct senders per channel.
-		channelID := memberLoaderChannelA
+		// activeSendersForChannels receives a pq.Array string like "{id1,id2}".
+		channels := []string{memberLoaderChannelA}
 		if len(args) > 0 {
 			if s, ok := args[0].Value.(string); ok {
-				channelID = s
+				trimmed := strings.Trim(s, "{}")
+				if trimmed != "" {
+					channels = strings.Split(trimmed, ",")
+				}
 			}
 		}
-		rows := make([][]driver.Value, 0, c.state.sendersPer)
-		for i := 0; i < c.state.sendersPer; i++ {
-			rows = append(rows, []driver.Value{
-				uuid.New().String(), channelID, memberLoaderEventAt,
-			})
+		rows := make([][]driver.Value, 0, len(channels)*c.state.sendersPer)
+		for _, ch := range channels {
+			for i := 0; i < c.state.sendersPer; i++ {
+				rows = append(rows, []driver.Value{
+					uuid.New().String(), ch, memberLoaderEventAt,
+				})
+			}
 		}
 		return &scriptedRows{
 			columns: []string{"user_id", "channel_id", "lifecycle_event_at"},

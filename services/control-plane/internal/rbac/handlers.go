@@ -278,12 +278,11 @@ func (h *Handler) withStableSyncedCategoryAuthority(
 func (h *Handler) completeAmbiguousCategoryOverrideCommit(ctx context.Context, serverID string, channelIDs []string) {
 	safeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	h.logIfErr("ambiguous category override generation bump",
+		h.resolver.PublishPermissionInputChange(safeCtx, ServerPermissionChange(serverID)))
 	for _, id := range channelIDs {
 		if id == "" {
 			continue
-		}
-		if err := h.resolver.InvalidateChannel(safeCtx, serverID, id); err != nil {
-			h.log.Error("ambiguous category override cache invalidate", "error", err, "server_id", serverID, "channel_id", id)
 		}
 		h.recheckVoiceChannel(serverID, id)
 		h.revalidateChannelSubscribers(serverID, id)
@@ -318,14 +317,14 @@ func (h *Handler) FailClosedChannelAuthorityMutation(ctx context.Context, server
 func (h *Handler) invalidateAmbiguousRolePermissionCache(ctx context.Context, serverID string, userID *string) {
 	safeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	var err error
+	var ch PermissionInputChange
 	if userID == nil {
-		err = h.cache.InvalidateServer(safeCtx, serverID)
+		ch = ServerPermissionChange(serverID)
 	} else {
-		err = h.cache.Invalidate(safeCtx, serverID, *userID)
+		ch = UserPermissionChange(serverID, *userID)
 	}
-	if err != nil {
-		h.log.Error("ambiguous role permission cache invalidate", "error", err, "server_id", serverID)
+	if err := h.resolver.PublishPermissionInputChange(safeCtx, ch); err != nil {
+		h.log.Error("ambiguous role permission generation bump", "error", err, "server_id", serverID)
 	}
 }
 
@@ -1041,7 +1040,7 @@ func roleInsertError(err error) error {
 func (h *Handler) announceRoleCreated(
 	c *gin.Context, serverID, userID, roleID string, req CreateRoleRequest, role Role, shifted bool,
 ) {
-	h.logIfErr(logMsgCacheInvalidateFailed, h.cache.InvalidateServer(c.Request.Context(), serverID))
+	h.logIfErr(logMsgCacheInvalidateFailed, h.resolver.PublishPermissionInputChange(c.Request.Context(), ServerPermissionChange(serverID)))
 
 	if h.audit != nil {
 		h.logAudit(c.Request.Context(), serverID, &userID, "role_created", "role", &roleID,
@@ -1204,7 +1203,7 @@ func (h *Handler) runRoleUpdate(
 func (h *Handler) completeRoleUpdate(
 	ctx context.Context, serverID string, wrotePermissions bool, plan PresenceRecheckPlan, mutation ChannelAuthorityMutation,
 ) {
-	h.logIfErr(logMsgCacheInvalidateFailed, h.cache.InvalidateServer(ctx, serverID))
+	h.logIfErr(logMsgCacheInvalidateFailed, h.resolver.PublishPermissionInputChange(ctx, ServerPermissionChange(serverID)))
 	if wrotePermissions {
 		h.CompleteChannelAuthorityMutationWithRotations(ctx, serverID, mutation.ChannelIDs, plan, mutation.Rotations, mutation.DeniedByChannel)
 		return
@@ -1517,8 +1516,13 @@ func (h *Handler) DeleteRole(c *gin.Context) {
 	if _, ok := h.loadDeletableRole(c, roleID, serverID); !ok {
 		return
 	}
+	const errMsgDeleteRoleHierarchy = "Cannot delete a role at or above your own position"
 	if preErr := h.preCheckRoleMutation(c.Request.Context(), serverID, userID, roleID, confersNothing, 0); preErr != nil {
-		h.mapGuardError(c, preErr, "Cannot delete a role at or above your own position", errMsgFailedDeleteRole)
+		h.mapGuardError(c, preErr, errMsgDeleteRoleHierarchy, errMsgFailedDeleteRole)
+		return
+	}
+	if preErr := h.preCheckRoleDenyLift(c.Request.Context(), serverID, userID, roleID, false); preErr != nil {
+		h.mapGuardError(c, preErr, errMsgDeleteRoleHierarchy, errMsgFailedDeleteRole)
 		return
 	}
 	confirm, ok := h.chargeRoleGate(c, serverID, userID, stepup.PurposeRoleDelete, stepUp.MFACode)
@@ -1548,12 +1552,12 @@ func (h *Handler) DeleteRole(c *gin.Context) {
 		h.logUnconfirmedAdministratorStrips(serverID, StripCauseRoleDelete, administratorStrips)
 	}
 	if h.respondCredentialEpochError(c, err) || respondRoleMutationPermissionError(c, err) || h.mapGuardError(c, err,
-		"Cannot delete a role at or above your own position", errMsgFailedDeleteRole) {
+		errMsgDeleteRoleHierarchy, errMsgFailedDeleteRole) {
 		return
 	}
 	h.settleRoleGate(c.Request.Context(), outcome, confirm, userID)
 	// Invalidate cache
-	h.logIfErr(logMsgCacheInvalidateFailed, h.cache.InvalidateServer(c.Request.Context(), serverID))
+	h.logIfErr(logMsgCacheInvalidateFailed, h.resolver.PublishPermissionInputChange(c.Request.Context(), ServerPermissionChange(serverID)))
 	h.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, mutation.ChannelIDs, mutation.Plan, mutation.Rotations, mutation.DeniedByChannel)
 
 	// Audit log
@@ -1599,12 +1603,16 @@ func (h *Handler) deleteRoleTx(
 	if err := h.requireRoleMutationPermissionTx(ctx, tx, serverID, userID, PermManageRoles); err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
-	// confersNothing: a delete grants no bits.
+	// Position/hierarchy guard first; lifted DENY overrides checked at channel
+	// scope (and category DENYs at server scope) before any DML.
 	res, err := h.authorizeRoleMutationTx(ctx, tx, serverID, userID, roleID, confersNothing, 0)
 	if err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
 	if err := rejectRoleFlags(res, "Cannot delete managed roles", "Cannot delete default roles"); err != nil {
+		return mfaenforce.Unconfirmed, err
+	}
+	if err := h.requireRoleDenyLiftHeldTx(ctx, tx, serverID, userID, roleID, res, false); err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
 	outcome, err := h.requireRoleGate(ctx, tx, g, userID, confirm, true)
@@ -1876,7 +1884,7 @@ func (h *Handler) ReorderRoles(c *gin.Context) {
 		return
 	}
 
-	h.logIfErr(logMsgCacheInvalidateFailed, h.cache.InvalidateServer(c.Request.Context(), serverID))
+	h.logIfErr(logMsgCacheInvalidateFailed, h.resolver.PublishPermissionInputChange(c.Request.Context(), ServerPermissionChange(serverID)))
 
 	if h.audit != nil {
 		h.logAudit(c.Request.Context(), serverID, &userID, "roles_reordered", "role", nil,
@@ -2240,9 +2248,10 @@ func (h *Handler) AssignRole(c *gin.Context) {
 			"Cannot assign a role with equal or higher position than your own", errMsgFailedAssignRole)
 		return
 	}
-	// The channel half gets the same pooled refusal (#477). Its only refusal is
-	// errEscalationDenied, so the answer is the escalation 403 body.
-	if h.preCheckRoleChannelConferrals(c.Request.Context(), serverID, actorID, req.RoleID) != nil {
+	// The channel and category ALLOW halves get the same pooled refusal. Their
+	// only refusal is errEscalationDenied, so the answer is the escalation 403 body.
+	if h.preCheckRoleChannelConferrals(c.Request.Context(), serverID, actorID, req.RoleID) != nil ||
+		h.preCheckRoleCategoryAllows(c.Request.Context(), serverID, actorID, req.RoleID) != nil {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 		return
 	}
@@ -2276,15 +2285,19 @@ func (h *Handler) AssignRole(c *gin.Context) {
 			// carries, so the subset check must use the bitfield the guard re-read
 			// under FOR SHARE — the same value this INSERT commits against.
 			// AssignRole rejects neither flag, matching its pre-#2721 behaviour.
-			if _, guardErr := h.authorizeRoleMutationTx(
+			guardRes, guardErr := h.authorizeRoleMutationTx(
 				ctx, tx, serverID, actorID, req.RoleID, confersTargetRole, 0,
-			); guardErr != nil {
+			)
+			if guardErr != nil {
 				return guardErr
 			}
 			// The subset check above reads only roles.permissions; the role's
-			// channel override allows confer bits too (#2723, #477).
+			// channel and category override allows confer bits too.
 			if heldErr := h.requireRoleChannelConferralsHeldTx(ctx, tx, serverID, actorID, req.RoleID); heldErr != nil {
 				return heldErr
+			}
+			if catErr := h.requireRoleCategoryAllowsHeldTx(ctx, tx, serverID, actorID, req.RoleID, guardRes.IsOwner); catErr != nil {
+				return catErr
 			}
 			// After every verdict, before the role DML (#452 §7.1 "Role
 			// writers"): the role's bit-62 allow would otherwise confer 62.
@@ -2327,7 +2340,7 @@ func (h *Handler) AssignRole(c *gin.Context) {
 	}
 
 	// Invalidate cache
-	h.logIfErr(logMsgCacheInvalidateFailed, h.cache.Invalidate(c.Request.Context(), serverID, targetUserID))
+	h.logIfErr(logMsgCacheInvalidateFailed, h.resolver.PublishPermissionInputChange(c.Request.Context(), UserPermissionChange(serverID, targetUserID)))
 	h.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, mutation.ChannelIDs, mutation.Plan, mutation.Rotations, mutation.DeniedByChannel)
 
 	// Audit log
@@ -2402,9 +2415,15 @@ func (h *Handler) UnassignRole(c *gin.Context) {
 	if _, ok := h.loadUnassignableRole(c, roleID, serverID); !ok {
 		return
 	}
+	const errMsgUnassignRoleHierarchy = "Cannot unassign a role with equal or higher position than your own"
 	if preErr := h.preCheckRoleMutation(c.Request.Context(), serverID, actorID, roleID, confersNothing, 0); preErr != nil {
 		h.mapGuardError(c, preErr,
-			"Cannot unassign a role with equal or higher position than your own", errMsgFailedUnassignRole)
+			errMsgUnassignRoleHierarchy, errMsgFailedUnassignRole)
+		return
+	}
+	if preErr := h.preCheckRoleDenyLift(c.Request.Context(), serverID, actorID, roleID, true); preErr != nil {
+		h.mapGuardError(c, preErr,
+			errMsgUnassignRoleHierarchy, errMsgFailedUnassignRole)
 		return
 	}
 
@@ -2438,13 +2457,13 @@ func (h *Handler) UnassignRole(c *gin.Context) {
 		return
 	}
 	if h.respondCredentialEpochError(c, err) || respondRoleMutationPermissionError(c, err) || h.mapGuardError(c, err,
-		"Cannot unassign a role with equal or higher position than your own",
+		errMsgUnassignRoleHierarchy,
 		errMsgFailedUnassignRole) {
 		return
 	}
 
 	// Invalidate cache
-	h.logIfErr(logMsgCacheInvalidateFailed, h.cache.Invalidate(c.Request.Context(), serverID, targetUserID))
+	h.logIfErr(logMsgCacheInvalidateFailed, h.resolver.PublishPermissionInputChange(c.Request.Context(), UserPermissionChange(serverID, targetUserID)))
 	h.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, mutation.ChannelIDs, mutation.Plan, mutation.Rotations, mutation.DeniedByChannel)
 
 	// Audit log
@@ -2480,13 +2499,16 @@ func (h *Handler) unassignRoleTx(
 	if err := h.requireRoleMutationPermissionTx(ctx, tx, serverID, actorID, PermManageRolesAssign); err != nil {
 		return err
 	}
-	// confersNothing: removal grants no bits at server scope. The channel-scope
-	// deny-subtraction exception remains intentionally outside this route.
+	// Position/hierarchy guard first; lifted DENY overrides checked at channel
+	// scope (and category DENYs at server scope), plus RS4 for unenrolled owners.
 	result, err := h.authorizeRoleMutationTx(ctx, tx, serverID, actorID, roleID, confersNothing, 0)
 	if err != nil {
 		return err
 	}
 	if err := rejectRoleFlags(result, "", "Cannot unassign default roles"); err != nil {
+		return err
+	}
+	if err := h.requireRoleDenyLiftHeldTx(ctx, tx, serverID, actorID, roleID, result, true); err != nil {
 		return err
 	}
 	// After every verdict, before the role DML (#452 §7.1 "Role writers"): an
@@ -2908,7 +2930,7 @@ func (h *Handler) completeChannelOverrideWrite(ctx context.Context, req channelO
 		h.CompleteChannelAuthorityMutationWithRotations(ctx, req.serverID, []string{req.channelID}, plan, state.ordinaryRotations, state.ordinaryDeniedByChannel)
 		return
 	}
-	if err := h.cache.InvalidateChannel(ctx, req.serverID, req.channelID); err != nil {
+	if err := h.resolver.PublishPermissionInputChange(ctx, ServerPermissionChange(req.serverID)); err != nil {
 		h.log.Error("Failed to invalidate channel permissions", "error", err, "server_id", req.serverID, "channel_id", req.channelID)
 	}
 	h.recheckVoiceChannel(req.serverID, req.channelID)
@@ -3766,7 +3788,7 @@ func (h *Handler) completeSupersededTemporaryGrant(
 ) {
 	safeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := h.resolver.InvalidateChannel(safeCtx, serverID, channelID); err != nil {
+	if err := h.resolver.PublishPermissionInputChange(safeCtx, ServerPermissionChange(serverID)); err != nil {
 		h.log.Error("superseded temporary grant cache invalidate", "error", err, "server_id", serverID, "channel_id", channelID)
 	}
 	h.recheckVoiceChannel(serverID, channelID)
@@ -3822,7 +3844,7 @@ func (h *Handler) completeSupersededTemporaryGrant(
 func (h *Handler) completeAmbiguousSupersededTemporaryGrant(ctx context.Context, serverID, channelID string) {
 	safeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := h.resolver.InvalidateChannel(safeCtx, serverID, channelID); err != nil {
+	if err := h.resolver.PublishPermissionInputChange(safeCtx, ServerPermissionChange(serverID)); err != nil {
 		h.log.Error("ambiguous superseded temporary grant cache invalidate", "error", err, "server_id", serverID, "channel_id", channelID)
 	}
 	h.recheckVoiceChannel(serverID, channelID)
@@ -4417,6 +4439,10 @@ func (h *Handler) respondChannelPermissionSyncError(c *gin.Context, req channelS
 	if h.respondCredentialEpochError(c, err) {
 		return
 	}
+	if errors.Is(err, ErrOverrideCopyExceedsActor) {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
+		return
+	}
 	if errors.Is(err, errManageChannelsDenied) || errors.Is(err, ErrNotMember) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
 		return
@@ -4450,12 +4476,34 @@ func (h *Handler) respondChannelPermissionSyncError(c *gin.Context, req channelS
 	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateSync})
 }
 
+func (h *Handler) preCheckChannelPermissionSyncCopy(c *gin.Context, serverID, userID, channelID string, categoryID *string, syncPermissions bool) bool {
+	if !syncPermissions || categoryID == nil {
+		return true
+	}
+	actorPerms, pErr := h.resolver.GetEffectivePermissions(c.Request.Context(), serverID, userID, "")
+	if pErr != nil {
+		return true
+	}
+	copied, cErr := readCategoryCopiedAllowTx(c.Request.Context(), h.db, *categoryID, []string{channelID})
+	if cErr != nil {
+		return true
+	}
+	if authorizeOverrideCopy(actorPerms, copied) != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
+		return false
+	}
+	return true
+}
+
 // SetChannelPermissionSync enables or disables category permission sync for a channel.
 // When sync is enabled, the channel's overrides are replaced with the parent category's overrides
 // and kept in sync when the category changes.
 func (h *Handler) SetChannelPermissionSync(c *gin.Context) {
 	req, ok := h.loadAuthorizedChannelSyncRequest(c)
 	if !ok {
+		return
+	}
+	if !h.preCheckChannelPermissionSyncCopy(c, req.serverID, req.userID, req.channelID, req.categoryID, req.syncPermissions) {
 		return
 	}
 	var administratorStrips []administratorOverrideStrip
@@ -4566,6 +4614,13 @@ func (h *Handler) enableChannelPermissionSyncTx(
 		return nil, nil, err
 	}
 	if err := requireAnyRankChangeTx(ctx, tx, req.serverID, req.userID, actorPerms, ownAnyRank); err != nil {
+		return nil, nil, err
+	}
+	copiedAllow, err := readCategoryCopiedAllowTx(ctx, tx, *req.categoryID, []string{req.channelID})
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := authorizeOverrideCopy(actorPerms, copiedAllow); err != nil {
 		return nil, nil, err
 	}
 	return h.FencePostStateLossTx(ctx, tx, req.serverID, req.userID, []string{req.channelID}, func() error {
@@ -4940,7 +4995,14 @@ var ErrUnauditedAdministratorOverrideDelete = errors.New("category copy would de
 // deletes none. It fails closed rather than delete a bit-62 row that no one
 // collected, which would leave the grant's end unaudited (Phase 4 M4). The
 // refusal comes before any DML, so it never relies on the caller's rollback.
-func ReplaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, categoryID string, channelIDs []string) error {
+func ReplaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, categoryID string, channelIDs []string, actorPerms Permission) error {
+	copiedAllow, err := readCategoryCopiedAllowTx(ctx, tx, categoryID, channelIDs)
+	if err != nil {
+		return err
+	}
+	if err := authorizeOverrideCopy(actorPerms, copiedAllow); err != nil {
+		return err
+	}
 	strips, err := collectAdministratorOverrideRowsTx(ctx, tx, channelIDs)
 	if err != nil {
 		return err
@@ -4958,10 +5020,10 @@ func ReplaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, cate
 // set captured under the visibility lock. Re-querying group membership here can
 // miss a child that moved out after commit but received the permission rewrite.
 func (h *Handler) invalidateSyncedChannelCaches(ctx context.Context, serverID string, channelIDs []string) {
+	if err := h.resolver.PublishPermissionInputChange(ctx, ServerPermissionChange(serverID)); err != nil {
+		h.log.Error("bump synced channel permission generation", "error", err, "server_id", serverID)
+	}
 	for _, channelID := range channelIDs {
-		if err := h.cache.InvalidateChannel(ctx, serverID, channelID); err != nil {
-			h.log.Error("invalidate synced channel cache", "error", err, "server_id", serverID, "channel_id", channelID)
-		}
 		h.recheckVoiceChannel(serverID, channelID)
 		h.revalidateChannelSubscribers(serverID, channelID)
 	}

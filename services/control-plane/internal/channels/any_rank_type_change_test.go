@@ -37,8 +37,11 @@ type arTCFixture struct {
 }
 
 // newARTCFixture builds a server with an owner, a Manage Channels (not admin)
-// member and a target role R. With enforcing set, the server requires MFA and
-// mgr is enrolled, so any code prompt would show as a 403.
+// member and a target role R. The manager also holds the category's copied
+// voice bits so these tests isolate the any-rank Administrator exemption and
+// per-type mask copy under synced-copy conferral checks. With enforcing set,
+// the server requires MFA and mgr is enrolled, so any code prompt would show
+// as a 403.
 func newARTCFixture(t *testing.T, enforcing bool) arTCFixture {
 	t.Helper()
 	ts := setupTS(t)
@@ -48,7 +51,7 @@ func newARTCFixture(t *testing.T, enforcing bool) arTCFixture {
 	f.mgr = ts.CreateTestUser(t, "atcm"+s)
 	f.serverID = ts.CreateTestServer(t, f.owner.ID, "Any rank type change")
 	ts.AddMemberToServer(t, f.serverID, f.mgr.ID, roleMember)
-	mgrRole := ts.CreateTestRole(t, f.serverID, "atc manager", 10, int64(rbac.PermManageChannels))
+	mgrRole := ts.CreateTestRole(t, f.serverID, "atc manager", 10, int64(rbac.PermManageChannels)|arTCFlagAndBase)
 	ts.AssignRoleToUser(t, f.serverID, f.mgr.ID, mgrRole)
 	f.roleR = ts.CreateTestRole(t, f.serverID, "atc target", 5, 0)
 	f.mgrToken, f.ownerToken = f.mgr.AccessToken, f.owner.AccessToken

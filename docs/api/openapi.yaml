@@ -4308,8 +4308,10 @@ paths:
             own overrides; when their merged allow carries an "any rank" flag (bits 33-35, live or
             inactive) and the caller is neither the owner nor an Administrator, the enable is refused
             with `any_rank_requires_administrator: true` and the channel stays unsynced.
-            The rows copied in from the category are not checked. Disabling sync keeps the copied rows,
-            flags included, as the channel's own. When they carry an "any rank" flag, live or inactive,
+            The rows copied in from the category are checked against the caller's effective server
+            permissions: if any copied ALLOW bit exceeds what the caller holds, the enable is refused
+            with 403 `{"error": "Cannot grant permissions you do not have"}`. Disabling sync keeps the
+            copied rows, flags included, as the channel's own. When they carry an "any rank" flag, live or inactive,
             and the caller is neither the owner nor an Administrator, the disable is refused with
             `any_rank_requires_administrator: true` and the channel stays synced. Disabling sync on a
             channel that is already unsynced is not checked.
@@ -18903,8 +18905,14 @@ paths:
                 $ref: '#/components/schemas/SuccessMessage'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Session credential epoch revoked or mismatched during the in-transaction re-check
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Insufficient permissions
+          description: Insufficient permissions (including revocation observed under the transaction lock)
           content:
             application/json:
               schema:
@@ -19223,8 +19231,14 @@ paths:
                     $ref: '#/components/schemas/ServerInvite'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Session credential epoch revoked or mismatched during the in-transaction re-check
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Insufficient permissions
+          description: Insufficient permissions (including revocation observed under the transaction lock)
           content:
             application/json:
               schema:
@@ -19854,11 +19868,9 @@ paths:
 
         their own highest position, and only roles whose permissions are a subset of their own.
 
-        The role''s channel overrides count too: on every channel where one of the role''s overrides
-
-        allows bits, the actor must hold those bits on that channel, or the request gets the same
-
-        403 `{"error": "Cannot grant permissions you do not have"}`. An Administrator is exempt from
+        The role''s channel and category overrides count too: on every channel or category where one
+        of the role''s overrides allows bits, the actor must hold those bits, or the request gets
+        the same 403 `{"error": "Cannot grant permissions you do not have"}`. An Administrator is exempt from
 
         both subset checks only while their MFA-masked permissions still carry Administrator.
 
@@ -19905,7 +19917,7 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: Insufficient permissions, role position at/above the actor's own, or permission
-            escalation at server level or on any channel the role's overrides allow bits on
+            escalation at server level or on any channel or category override the role allows bits on
           content:
             application/json:
               schema:
@@ -19923,7 +19935,9 @@ paths:
       summary: Unassign a role from a member
       description: 'Remove a role assignment from a member. Requires the Manage Role Assignments permission;
 
-        default roles cannot be unassigned, hierarchy checks apply for non-owners.
+        default roles cannot be unassigned, hierarchy checks apply for non-owners, and removing a role
+        that lifts channel or category DENY overrides whose bits the caller lacks returns 403.
+        On MFA-enforcing servers, dangerous-action step-up/enrollment checks apply as on role deletion.
 
         Rate limit: 5 requests per minute.
 
@@ -19955,7 +19969,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Insufficient permissions, default role, or hierarchy violation
+          description: Insufficient permissions, default role, hierarchy violation, lifted channel/category DENY escalation, or MFA step-up/enrollment requirement
           content:
             application/json:
               schema:
@@ -20712,7 +20726,8 @@ paths:
       description: >-
         Delete a role (cascades member assignments). Requires the Manage Roles permission;
 
-        managed and default roles cannot be deleted, hierarchy checks apply for non-owners.
+        managed and default roles cannot be deleted, hierarchy checks apply for non-owners, and
+        deleting a role that lifts channel or category DENY overrides whose bits the caller lacks returns 403.
 
         Rate limit: 5 requests per minute.
 

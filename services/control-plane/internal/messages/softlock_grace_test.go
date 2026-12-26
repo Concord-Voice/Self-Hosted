@@ -268,10 +268,10 @@ func TestSoftLockGrace_StampMismatchVoids(t *testing.T) {
 		field string
 	}{
 		{name: "user generation bumped", bump: func(f *graceFixture, t *testing.T) {
-			require.NoError(t, f.mr.Set(permgen.UserKey(f.w.author.ID), "gen-user-2"))
+			require.NoError(t, f.mr.Set(permgen.MFAUserKey(f.w.author.ID), "gen-user-2"))
 		}},
 		{name: "server generation bumped", bump: func(f *graceFixture, t *testing.T) {
-			require.NoError(t, f.mr.Set(permgen.ServerKey(f.w.serverID), "gen-server-2"))
+			require.NoError(t, f.mr.Set(permgen.MFAServerKey(f.w.serverID), "gen-server-2"))
 		}},
 		{name: "credential epoch differs", bump: func(f *graceFixture, t *testing.T) {
 			f.rewriteStamp(t, "cred_epoch", "epoch-other")

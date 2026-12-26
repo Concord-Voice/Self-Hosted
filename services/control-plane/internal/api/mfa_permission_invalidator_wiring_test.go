@@ -19,7 +19,7 @@ import (
 // guard cares only that SetPermissionInvalidator ran, never what it stored.
 type stubPermissionInvalidator struct{}
 
-func (stubPermissionInvalidator) BumpUserPermissionGeneration(context.Context, string) error {
+func (stubPermissionInvalidator) PublishUserMFAChange(context.Context, string) error {
 	return nil
 }
 

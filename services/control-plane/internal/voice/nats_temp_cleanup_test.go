@@ -475,8 +475,7 @@ func (o heartbeatObserver) observe(t *testing.T) heartbeatFrames {
 func TestHandleHeartbeat_AmbiguousCommitEmitsNoRosterOrCountRemoval(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	o := newHeartbeatObserver(t, ts)
-	cacheKey := "perm:" + o.serverID + ":" + o.staleID + ":" + o.channelID
-	require.NoError(t, ts.Redis.Set(context.Background(), cacheKey, int64(rbac.PermJoinVoice), time.Minute).Err())
+	testhelpers.PublishPermissionCache(t, ts.Redis, o.serverID, o.staleID, o.channelID, rbac.PermJoinVoice)
 
 	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_fail_heartbeat_terminal_commit() RETURNS trigger AS $$
@@ -497,9 +496,8 @@ func TestHandleHeartbeat_AmbiguousCommitEmitsNoRosterOrCountRemoval(t *testing.T
 
 	require.True(t, voiceParticipantExists(t, ts.DB, o.channelID, o.staleID),
 		"ambiguous commit must leave the participant durable")
-	cacheExists, err := ts.Redis.Exists(context.Background(), cacheKey).Result()
-	require.NoError(t, err)
-	assert.Zero(t, cacheExists, "ambiguous participant deletion must invalidate cached channel authority")
+	_, ok, _ := rbac.NewPermissionCache(ts.Redis).Get(context.Background(), o.serverID, o.staleID, o.channelID)
+	assert.False(t, ok, "ambiguous participant deletion must invalidate cached channel authority")
 	assert.Positive(t, o.delivery.disconnectAll.Load(),
 		"ambiguous commit must take the fail-closed fleet disconnect")
 	seen := o.observe(t)

@@ -283,8 +283,7 @@ func TestGrantTemporaryChannelAccess_RollbackErrorInvalidatesAuthority(t *testin
 	ts.AddMemberToServer(t, serverID, mover.ID, roleMember)
 	channelID := ts.CreateVoiceChannel(t, serverID, "voice-tg-rollback-error")
 
-	cacheKey := "perm:" + serverID + ":" + mover.ID + ":" + channelID
-	require.NoError(t, ts.Redis.Set(context.Background(), cacheKey, int64(rbac.PermJoinVoice), time.Minute).Err())
+	testhelpers.PublishPermissionCache(t, ts.Redis, serverID, mover.ID, channelID, rbac.PermJoinVoice)
 	commitErr := errors.New("temporary grant commit acknowledgement lost")
 	rollbackErr := errors.New("temporary grant rollback outcome unresolved")
 	mgr.SetGrantCommitForTest(func(*sql.Tx) error { return commitErr })
@@ -299,7 +298,8 @@ func TestGrantTemporaryChannelAccess_RollbackErrorInvalidatesAuthority(t *testin
 	require.ErrorIs(t, err, commitErr)
 	require.ErrorIs(t, err, rollbackErr)
 	assert.False(t, tempOverrideExists(t, ts.DB, channelID, mover.ID))
-	assert.Zero(t, ts.Redis.Exists(context.Background(), cacheKey).Val(), "unresolved rollback must fail closed by invalidating cached authority")
+	_, ok, _ := rbac.NewPermissionCache(ts.Redis).Get(context.Background(), serverID, mover.ID, channelID)
+	assert.False(t, ok, "unresolved rollback must fail closed by invalidating cached authority")
 }
 
 func TestGrantTemporaryChannelAccess_ConfirmedCommitSurvivesCallerCancellation(t *testing.T) {

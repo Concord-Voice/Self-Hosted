@@ -241,7 +241,12 @@ func TestAnyRankVerdict_SyncEnable(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := build(t, c.own, c.category)
-			arRequireBody(t, orSetSync(ts, s.channelID, f.mgr.AccessToken, true), http.StatusForbidden, arAnyRankBody(arBit33))
+			if c.category == 0 {
+				arRequireBody(t, orSetSync(ts, s.channelID, f.mgr.AccessToken, true), http.StatusForbidden, arAnyRankBody(arBit33))
+			} else {
+				w := orSetSync(ts, s.channelID, f.mgr.AccessToken, true)
+				assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+			}
 			assert.False(t, orSynced(t, ts, s.channelID))
 			assert.Equal(t, arRow{allow: c.own.allow, inactive: c.own.inactive, ok: true}, arChannelRow(t, ts, s.channelID, "role", s.target))
 
@@ -252,7 +257,7 @@ func TestAnyRankVerdict_SyncEnable(t *testing.T) {
 	}
 
 	t.Run("the copy-in adds nothing", func(t *testing.T) {
-		for _, actor := range []testhelpers.TestUser{f.mgr, f.owner} {
+		for _, actor := range []testhelpers.TestUser{f.owner} {
 			s := build(t, arRow{allow: arBit18}, arMutePair)
 			w := orSetSync(ts, s.channelID, actor.AccessToken, true)
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -333,7 +338,7 @@ func TestAnyRankSyncDisable_EnableDisableChainRefused(t *testing.T) {
 	arRequireBody(t, w, http.StatusForbidden, arAnyRankBody(arBit35))
 	assert.False(t, arChannelRow(t, ts, channelID, "role", target).ok, "the refused write stored nothing")
 
-	w = orSetSync(ts, channelID, f.mgr.AccessToken, true)
+	w = orSetSync(ts, channelID, f.owner.AccessToken, true)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.Equal(t, copied, arChannelRow(t, ts, channelID, "role", target), "the enable copies the flag in")
 
@@ -453,7 +458,7 @@ func TestAnyRankCopy_InactiveFollowsPerTypeMask(t *testing.T) {
 	textSync := ts.CreateTestChannel(t, f.serverID, "or-sync-text")
 	assignChannelToCategory(t, ts, textSync, categoryID, false)
 	for _, id := range []string{voiceSync, textSync} {
-		w = orSetSync(ts, id, f.mgr.AccessToken, true)
+		w = orSetSync(ts, id, f.owner.AccessToken, true)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	}
 	assert.Equal(t, arRow{deny: arBit18, inactive: arBit33, ok: true}, arChannelRow(t, ts, voiceSync, "role", target), "sync enable copies the inactive column")
@@ -664,7 +669,7 @@ func TestAnyRankCopy_PerTypeMaskCoversEveryBit(t *testing.T) {
 	w := arPut(ts, categoryOverridesPath(categoryID), f.owner.AccessToken, "role", trigger, arBit18, 0)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	for _, id := range []string{voiceSync, textSync} {
-		w = orSetSync(ts, id, f.mgr.AccessToken, true)
+		w = orSetSync(ts, id, f.owner.AccessToken, true)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	}
 
