@@ -54,7 +54,7 @@ func RegisterRoutes(rg *gin.RouterGroup, h *Handler, metrics *opsmetrics.AdminHa
 	grp := rg.Group("/admin")
 
 	grp.GET("/", ui.Index)
-	grp.GET("/enroll", ui.Index)
+	grp.GET("/enroll", ui.EnrollIndex)
 	grp.GET("/assets/*filepath", ui.Asset)
 
 	// --- Pre-auth API routes (rate-limited; the token/password/key IS the auth) ---
@@ -69,6 +69,10 @@ func RegisterRoutes(rg *gin.RouterGroup, h *Handler, metrics *opsmetrics.AdminHa
 		}
 
 		enrollRoutes := api.Group("/enroll")
+		enrollRoutes.Use(func(c *gin.Context) {
+			c.Header(cacheControlHeader, cacheControlNoStore)
+			c.Next()
+		})
 		enrollRoutes.Use(middleware.RateLimitByIPFailClosed(rdb, adminEnrollRateLimit, adminAuthRateWindow))
 		{
 			enrollRoutes.POST("/begin", h.EnrollBegin)

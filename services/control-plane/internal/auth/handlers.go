@@ -5510,13 +5510,13 @@ func (h *Handler) deviceBearerClaims(c *gin.Context) *RecoveryClaims {
 	return h.validateDeviceRecoveryToken(c, strings.TrimSpace(strings.TrimPrefix(header, bearerPrefix)))
 }
 
-// extractRecoveryTokenParam extracts a recovery token from the Authorization: Bearer header
-// or the recovery_token query parameter. Returns empty string if not found.
+// extractRecoveryTokenParam extracts a recovery token from the Authorization: Bearer header.
+// Returns empty string if not found.
 func extractRecoveryTokenParam(c *gin.Context) string {
 	if authHeader := c.GetHeader("Authorization"); strings.HasPrefix(authHeader, bearerPrefix) {
 		return strings.TrimSpace(strings.TrimPrefix(authHeader, bearerPrefix))
 	}
-	return c.Query("recovery_token")
+	return ""
 }
 
 // validateRecoveryTokenParam extracts, validates, and returns recovery claims.
@@ -5524,7 +5524,7 @@ func extractRecoveryTokenParam(c *gin.Context) string {
 func (h *Handler) validateRecoveryTokenParam(c *gin.Context) *RecoveryClaims {
 	recoveryToken := extractRecoveryTokenParam(c)
 	if recoveryToken == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Recovery token is required (Authorization: Bearer header or recovery_token query parameter)"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Recovery token is required in Authorization: Bearer header"})
 		return nil
 	}
 	if h.mfaChecker == nil {
