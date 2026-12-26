@@ -425,6 +425,107 @@ func checkExistingFriendship(querier interface {
 	return existingStatus, err
 }
 
+func checkExistingFriendshipCtx(ctx context.Context, querier rowQuerier, userID, targetUserID string) (string, error) {
+	var existingStatus string
+	err := querier.QueryRowContext(ctx, `
+		SELECT status FROM friendships
+		WHERE (requester_id = $1 AND addressee_id = $2)
+		   OR (requester_id = $2 AND addressee_id = $1)
+	`, userID, targetUserID).Scan(&existingStatus)
+	return existingStatus, err
+}
+
+type sendRequestResult struct {
+	friendshipID string
+	createdAt    string
+	statusCode   int
+	errMsg       string
+}
+
+func (h *Handler) sendFriendRequestTx(ctx context.Context, userID, targetUserID string) sendRequestResult {
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		h.log.Error("Failed to start friend request transaction", "error", err)
+		return sendRequestResult{statusCode: http.StatusInternalServerError, errMsg: errMsgFailedSendFriendRequest}
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			h.log.Error("Failed to rollback friend request transaction", "error", rbErr)
+		}
+	}()
+
+	// #1240: the eligibility read REPLACES the bare users-EXISTS probe. It is
+	// unconditional and its result is discarded on every conflict path, so a
+	// user-blocked rejection and a privacy-blocked rejection perform identical
+	// database work. Do NOT move it below the friendship check, and do NOT
+	// re-add a separate existence query — either change reopens the timing
+	// channel by making one rejection cost a query the other does not.
+	eligible, err := h.canReceiveFriendRequestFromQ(ctx, tx, targetUserID, userID, false)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sendRequestResult{statusCode: http.StatusNotFound, errMsg: "User not found"}
+	}
+	if err != nil {
+		h.log.Error(errMsgFailedEligibility, "error", err)
+		return sendRequestResult{statusCode: http.StatusInternalServerError, errMsg: errMsgFailedSendFriendRequest}
+	}
+
+	existingStatus, err := checkExistingFriendshipCtx(ctx, tx, userID, targetUserID)
+	if err == nil {
+		code, msg := friendshipConflictResponse(existingStatus)
+		if code != 0 {
+			return sendRequestResult{statusCode: code, errMsg: msg}
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		h.log.Error("Failed to check existing friendship", "error", err)
+		return sendRequestResult{statusCode: http.StatusInternalServerError, errMsg: errMsgFailedSendFriendRequest}
+	}
+
+	if !eligible {
+		// Byte-identical to the user-blocked rejection by CONSTRUCTION: the same
+		// function produces both, so the two cannot drift apart. No log line, no
+		// metric, no error code, no header distinguishes this path.
+		code, msg := friendshipConflictResponse("blocked")
+		return sendRequestResult{statusCode: code, errMsg: msg}
+	}
+
+	var friendshipID string
+	var createdAt string
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO friendships (requester_id, addressee_id, status)
+		VALUES ($1, $2, 'pending')
+		ON CONFLICT DO NOTHING
+		RETURNING id, created_at
+	`, userID, targetUserID).Scan(&friendshipID, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return h.resolveSendRequestConflict(ctx, tx, userID, targetUserID)
+	}
+	if err != nil {
+		h.log.Error("Failed to create friend request", "error", err)
+		return sendRequestResult{statusCode: http.StatusInternalServerError, errMsg: errMsgFailedSendFriendRequest}
+	}
+
+	if err := tx.Commit(); err != nil {
+		h.log.Error("Failed to commit friend request", "error", err)
+		return sendRequestResult{statusCode: http.StatusInternalServerError, errMsg: errMsgFailedSendFriendRequest}
+	}
+	return sendRequestResult{friendshipID: friendshipID, createdAt: createdAt}
+}
+
+func (h *Handler) resolveSendRequestConflict(ctx context.Context, tx *sql.Tx, userID, targetUserID string) sendRequestResult {
+	existingStatus, reErr := checkExistingFriendshipCtx(ctx, tx, userID, targetUserID)
+	if reErr == nil {
+		if code, msg := friendshipConflictResponse(existingStatus); code != 0 {
+			return sendRequestResult{statusCode: code, errMsg: msg}
+		}
+		return sendRequestResult{statusCode: http.StatusConflict, errMsg: "Friend request already pending"}
+	}
+	if errors.Is(reErr, sql.ErrNoRows) {
+		return sendRequestResult{statusCode: http.StatusConflict, errMsg: "Friend request already pending"}
+	}
+	h.log.Error("Failed to re-check existing friendship after conflict", "error", reErr)
+	return sendRequestResult{statusCode: http.StatusInternalServerError, errMsg: errMsgFailedSendFriendRequest}
+}
+
 func friendshipConflictResponse(status string) (int, string) {
 	switch status {
 	case "accepted":
@@ -496,65 +597,19 @@ func (h *Handler) SendRequest(c *gin.Context) {
 		return
 	}
 
-	// #1240: the eligibility read REPLACES the bare users-EXISTS probe. It is
-	// unconditional and its result is discarded on every conflict path, so a
-	// user-blocked rejection and a privacy-blocked rejection perform identical
-	// database work. Do NOT move it below the friendship check, and do NOT
-	// re-add a separate existence query — either change reopens the timing
-	// channel by making one rejection cost a query the other does not.
-	eligible, err := h.canReceiveFriendRequestFrom(c.Request.Context(), targetUserID, userID)
-	if errors.Is(err, sql.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
-		return
-	}
-	if err != nil {
-		h.log.Error(errMsgFailedEligibility, "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendFriendRequest})
-		return
-	}
-
-	existingStatus, err := checkExistingFriendship(h.db, userID, targetUserID)
-	if err == nil {
-		code, msg := friendshipConflictResponse(existingStatus)
-		if code != 0 {
-			c.JSON(code, gin.H{"error": msg})
-			return
-		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		h.log.Error("Failed to check existing friendship", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendFriendRequest})
-		return
-	}
-
-	if !eligible {
-		// Byte-identical to the user-blocked rejection by CONSTRUCTION: the same
-		// function produces both, so the two cannot drift apart. No log line, no
-		// metric, no error code, no header distinguishes this path.
-		code, msg := friendshipConflictResponse("blocked")
-		c.JSON(code, gin.H{"error": msg})
-		return
-	}
-
-	var friendshipID string
-	var createdAt string
-	err = h.db.QueryRow(`
-		INSERT INTO friendships (requester_id, addressee_id, status)
-		VALUES ($1, $2, 'pending')
-		RETURNING id, created_at
-	`, userID, targetUserID).Scan(&friendshipID, &createdAt)
-	if err != nil {
-		h.log.Error("Failed to create friend request", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendFriendRequest})
+	res := h.sendFriendRequestTx(c.Request.Context(), userID, targetUserID)
+	if res.statusCode != 0 {
+		c.JSON(res.statusCode, gin.H{"error": res.errMsg})
 		return
 	}
 
 	h.log.Info("Friend request sent", "from", userID, "to", targetUserID)
-	h.notifyFriendRequestReceived(targetUserID, friendshipID, userID, createdAt)
+	h.notifyFriendRequestReceived(targetUserID, res.friendshipID, userID, res.createdAt)
 
 	c.JSON(http.StatusCreated, gin.H{
-		"id":         friendshipID,
+		"id":         res.friendshipID,
 		"status":     "pending",
-		"created_at": createdAt,
+		"created_at": res.createdAt,
 	})
 }
 
@@ -708,10 +763,23 @@ func (h *Handler) RespondRequest(c *gin.Context) {
 		return
 	}
 
-	_, err = h.db.Exec(`DELETE FROM friendships WHERE id = $1`, requestID)
+	res, err := h.db.ExecContext(c.Request.Context(), `
+		DELETE FROM friendships
+		WHERE id = $1 AND addressee_id = $2 AND status = 'pending'
+	`, requestID, userID)
 	if err != nil {
 		h.log.Error("Failed to decline friend request", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decline friend request"})
+		return
+	}
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		h.log.Error("Failed to read declined friend request rows", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decline friend request"})
+		return
+	}
+	if deleted == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Friend request not found"})
 		return
 	}
 
@@ -974,6 +1042,8 @@ func applyBlockRowTx(ctx context.Context, tx *sql.Tx, userID, targetUserID strin
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO friendships (requester_id, addressee_id, status)
 			VALUES ($1, $2, 'blocked')
+			ON CONFLICT ((LEAST(requester_id, addressee_id)), (GREATEST(requester_id, addressee_id)))
+			DO UPDATE SET status = 'blocked', updated_at = NOW()
 		`, userID, targetUserID)
 		if err != nil {
 			return fmt.Errorf("insert block row: %w", err)
@@ -1629,8 +1699,15 @@ func (h *Handler) executeFriendCodeClaim(
 	err := tx.QueryRowContext(ctx, `
 		INSERT INTO friendships (requester_id, addressee_id, status)
 		VALUES ($1, $2, $3)
+		ON CONFLICT DO NOTHING
 		RETURNING id, created_at
 	`, userID, ownerID, status).Scan(&friendshipID, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Nothing was written; matching acceptFriendRequest's accepted == 0
+		// branch, let the deferred rollback discard any topology markers
+		// cleanly without disconnecting anyone.
+		return claimResult{}, resolveClaimFriendshipConflict(ctx, tx, userID, ownerID)
+	}
 	if err != nil {
 		presencehook.Abandon(capture, plan, presencecapture.CauseWriteFailed)
 		return claimResult{}, fmt.Errorf("insert friendship from friend code: %w", err)
@@ -1751,6 +1828,20 @@ func (h *Handler) notifyFriendCodeClaimed(n claimNotification) {
 		Type: "friend_request_received",
 		Data: friendRequestReceivedData(n.friendshipID, n.userID, n.claimer, n.ownerID, n.owner, n.createdAt),
 	})
+}
+
+func resolveClaimFriendshipConflict(ctx context.Context, tx *sql.Tx, userID, ownerID string) error {
+	existingStatus, reErr := checkExistingFriendshipCtx(ctx, tx, userID, ownerID)
+	if reErr == nil {
+		if respCode, msg := claimFriendshipConflictResponse(existingStatus); respCode != 0 {
+			return &claimRejection{status: respCode, message: msg}
+		}
+		return &claimRejection{status: http.StatusConflict, message: "Friend request already pending with this user"}
+	}
+	if errors.Is(reErr, sql.ErrNoRows) {
+		return &claimRejection{status: http.StatusConflict, message: "Friend request already pending with this user"}
+	}
+	return fmt.Errorf("re-check existing friendship after conflict: %w", reErr)
 }
 
 // claimFriendCodeInTx is the locked half of ClaimFriendCode, extracted verbatim
