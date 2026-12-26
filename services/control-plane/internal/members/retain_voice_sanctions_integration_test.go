@@ -105,8 +105,8 @@ func TestMigration000213_KickedMutedMemberRejoinsByInviteMuted(t *testing.T) {
 	assert.False(t, found, "the rejoin must consume the kept row")
 }
 
-// A deafened member who leaves and is added back directly is still deafened.
-func TestMigration000213_SelfLeaveThenDirectAddRestoresDeafen(t *testing.T) {
+// A deafened member who leaves and rejoins by invite is still deafened.
+func TestMigration000213_SelfLeaveThenRejoinRestoresDeafen(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "rsLeaveOwner")
 	member := ts.CreateTestUser(t, "rsLeaveMember")
@@ -124,15 +124,13 @@ func TestMigration000213_SelfLeaveThenDirectAddRestoresDeafen(t *testing.T) {
 	assert.True(t, keptMuted)
 	assert.True(t, keptDeafened)
 
-	w = ts.DoRequest(http.MethodPost, membersPath(serverID),
-		map[string]string{"user_id": member.ID}, testhelpers.AuthHeaders(owner.AccessToken))
-	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	joinServerByInvite(t, ts, serverID, owner, member)
 
 	muted, deafened := liveSanction(t, ts, serverID, member.ID)
-	assert.True(t, muted, "a deafen implies a mute after the direct add")
-	assert.True(t, deafened, "the directly added member must still be server-deafened")
+	assert.True(t, muted, "a deafen implies a mute after rejoin")
+	assert.True(t, deafened, "the rejoined member must still be server-deafened")
 	_, _, found = keptSanction(t, ts, serverID, member.ID)
-	assert.False(t, found, "the direct add must consume the kept row")
+	assert.False(t, found, "the rejoin must consume the kept row")
 }
 
 // Ban, a second ban of the departed user, unban and invite join: the mute

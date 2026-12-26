@@ -804,6 +804,22 @@ func requireMessageDeleteGuardWired(log *logger.Logger, messagesH *messages.Hand
 	}
 }
 
+// requireAuditWriterWired fatal-exits when any moderation, voice, or ownership
+// handler lacks an audit writer. Those paths write audit rows inside their
+// committing transaction; a nil writer would fail every mutation closed at
+// runtime instead of at boot.
+func requireAuditWriterWired(log *logger.Logger, membersH *members.Handler, voiceH *voice.Handler, ownershipH *ownership.Handler) {
+	if membersH == nil || !membersH.HasAuditWriter() {
+		log.Fatal("members handler has no audit writer: moderation mutations require an atomic audit log")
+	}
+	if voiceH == nil || !voiceH.HasAuditWriter() {
+		log.Fatal("voice handler has no audit writer: voice moderation mutations require an atomic audit log")
+	}
+	if ownershipH == nil || !ownershipH.HasAuditWriter() {
+		log.Fatal("ownership handler has no audit writer: ownership transfer mutations require an atomic audit log")
+	}
+}
+
 // authorityRelayHandler serves the cancel relay, or 404 when there is none.
 func authorityRelayHandler(relay http.Handler) gin.HandlerFunc {
 	if relay == nil {
@@ -1461,6 +1477,7 @@ func NewRouter(
 	ownershipHandler.SetAuthorityHandler(rbacHandler)
 	ownershipHandler.SetPresenceRecheck(presenceRecheckExecutor)
 	requirePresenceRecheckWired(log, activityService, rbacHandler, ownershipHandler)
+	requireAuditWriterWired(log, membersHandler, voiceHandler, ownershipHandler)
 	var mediaHandler *media.Handler
 	if store != nil {
 		mediaHandler = media.NewHandler(db, store, log, cfg, rbacResolver, entCache, serverEntCache)
@@ -2806,12 +2823,6 @@ func NewRouter(
 				serverRoutes.GET("/:id/member-public-keys",
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
 					membersHandler.ListMemberPublicKeys,
-				)
-
-				// Add member to server (10 requests per minute)
-				serverRoutes.POST(pathIDMembers,
-					middleware.RateLimitByUser(redis, 10, 1*time.Minute),
-					membersHandler.AddMember,
 				)
 
 				// Update member role (5 requests per minute - sensitive operation)

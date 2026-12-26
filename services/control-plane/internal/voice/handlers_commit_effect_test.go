@@ -45,6 +45,7 @@ func newCommitFailureVoiceEffectHandler(
 		Hub:      websocket.NewHub(db, redisClient),
 		Log:      log,
 		Resolver: rbac.NewResolver(db, rbac.NewPermissionCache(redisClient), log),
+		Audit:    rbac.NewAuditWriter(db, log),
 	})
 	// Model a successful database commit whose acknowledgement is lost. The
 	// handler must treat this exactly like any other commit error and must not

@@ -121,7 +121,7 @@ func TestInsertTransferRecordReturnsServerLockError(t *testing.T) {
 
 	h := &Handler{db: db, log: logger.New("ownership-test")}
 	testContext, ctx, recorder := ownershipRaceContext()
-	err := h.insertTransferRecord(ctx, testContext, &transferRecord{
+	_, err := h.insertTransferRecord(ctx, testContext, &transferRecord{
 		id: uuid.NewString(), serverID: uuid.NewString(), fromUserID: uuid.NewString(),
 		toUserID: uuid.NewString(), reversalToken: uuid.NewString(),
 		requestedAt: time.Now(), expiresAt: time.Now().Add(time.Hour),
@@ -428,9 +428,9 @@ func TestExecuteTransfer_AuditsAfterCommitWhenRequestContextIsCanceled(t *testin
 
 	require.NoError(t, h.executeTransfer(dbtest.WithFakeFamily(ctx, fromUserID, credentialEpoch), serverID, transferID, fromUserID, toUserID, credentialEpoch))
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
-	require.True(t, auditCalled, "post-commit ownership audit must use a live context")
-	require.NoError(t, auditCtxErr, "post-commit ownership audit must not inherit the canceled request context")
-	require.WithinDuration(t, time.Now().Add(5*time.Second), auditDeadline, 500*time.Millisecond)
+	require.True(t, auditCalled, "ownership audit must execute inside the transfer transaction before commit")
+	require.NoError(t, auditCtxErr, "in-transaction ownership audit runs before commit while request context is live")
+	require.True(t, auditDeadline.IsZero(), "in-transaction ownership audit must not use a detached WithoutCancel deadline")
 }
 
 func TestWithOwnershipCapture_PrepareFailureDoesNotOpenOrWriteTransaction(t *testing.T) {

@@ -10049,7 +10049,9 @@ paths:
           type: string
       responses:
         '200':
-          description: Invite info
+          description: >-
+            Invite info. For revoked, expired, or exhausted invites the endpoint returns
+            `200 {"valid": false}` without server metadata (after any directory NSFW gate).
           content:
             application/json:
               schema:
@@ -19664,49 +19666,6 @@ paths:
                       $ref: '#/components/schemas/MemberWithUser'
         '400':
           $ref: '#/components/responses/BadRequest'
-    post:
-      tags:
-      - Members
-      summary: Add a member to a server
-      description: 'Add a user to the server. Requires owner or admin role.
-
-        Rate limit: 10 requests per minute.
-
-        '
-      security:
-      - BearerAuth: []
-      parameters:
-      - $ref: '#/components/parameters/ServerId'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/AddMemberRequest'
-      responses:
-        '201':
-          description: Member added
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  member:
-                    $ref: '#/components/schemas/ServerMember'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '403':
-          description: Insufficient permissions
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '409':
-          description: User is already a member
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
   /servers/{id}/member-public-keys:
     get:
       tags:
@@ -28689,14 +28648,6 @@ components:
           type: integer
           minimum: 1
           description: Key epoch used to encrypt content; revoked epochs are rejected
-    AddMemberRequest:
-      type: object
-      required:
-      - user_id
-      properties:
-        user_id:
-          type: string
-          format: uuid
     UpdateMemberRequest:
       type: object
       required:
@@ -28721,7 +28672,8 @@ components:
         reason:
           type: string
           nullable: true
-          description: Optional audit-log reason for the timeout
+          maxLength: 512
+          description: Optional audit-log reason for the timeout (at most 512 characters; control characters including NUL are rejected with 400)
     MemberTimeoutResponse:
       type: object
       properties:
@@ -31915,6 +31867,8 @@ components:
       properties:
         reason:
           type: string
+          maxLength: 512
+          description: Optional audit-log reason for the ban (at most 512 characters; control characters including NUL are rejected with 400)
         purge_messages:
           type: boolean
           default: false

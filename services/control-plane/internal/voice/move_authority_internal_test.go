@@ -56,8 +56,10 @@ func newMidGrantFixture(t *testing.T) midGrantFixture {
 	require.NoError(t, err)
 
 	var effects atomic.Int32
+	h := newCommitFailureVoiceEffectHandler(t, db, redisClient, &effects)
+	h.audit = rbac.NewAuditWriter(db, logger.New("test"))
 	return midGrantFixture{
-		h: newCommitFailureVoiceEffectHandler(t, db, redisClient, &effects), db: db,
+		h: h, db: db,
 		serverID: serverID, from: fromChannelID, to: toChannelID, moverID: moverID, targetID: targetID,
 		moverRoleID: moverRoleID,
 	}
@@ -116,6 +118,33 @@ func TestServerMove_MidGrantControl_Succeeds(t *testing.T) {
 	code, body := f.move(t)
 	require.Equal(t, http.StatusOK, code, body)
 	assert.True(t, f.grantExists(t), "positive control: the unmodified move writes the temporary grant")
+}
+
+func TestServerMove_AuditFailureRollsBackTempGrant(t *testing.T) {
+	f := newMidGrantFixture(t)
+	adminDB := dbtest.AdminDB(t)
+	_, err := adminDB.Exec(`
+		CREATE OR REPLACE FUNCTION concord_test_fail_move_audit() RETURNS TRIGGER AS $$
+		BEGIN
+			IF NEW.action = 'voice_member_moved' THEN
+				RAISE EXCEPTION 'forced voice_member_moved audit failure';
+			END IF;
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql;
+		DROP TRIGGER IF EXISTS concord_test_fail_move_audit_trg ON audit_log;
+		CREATE TRIGGER concord_test_fail_move_audit_trg
+		BEFORE INSERT ON audit_log
+		FOR EACH ROW EXECUTE FUNCTION concord_test_fail_move_audit();
+	`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = adminDB.Exec(`DROP TRIGGER IF EXISTS concord_test_fail_move_audit_trg ON audit_log; DROP FUNCTION IF EXISTS concord_test_fail_move_audit();`)
+	})
+
+	code, body := f.move(t)
+	require.Equal(t, http.StatusInternalServerError, code, body)
+	assert.False(t, f.grantExists(t), "failed move audit must roll back the temporary grant")
 }
 
 func TestServerMove_PermissionRevokedBeforeGrant_403NoGrant(t *testing.T) {

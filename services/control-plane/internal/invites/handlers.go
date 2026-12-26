@@ -140,17 +140,30 @@ type txQuerier interface {
 	Exec(stmt string, args ...interface{}) (sql.Result, error)
 }
 
+// inviteUsable reports whether an invite is not revoked, not expired at now,
+// and below its usage limit (if any).
+func inviteUsable(isRevoked bool, expiresAt *time.Time, maxUses *int, useCount int, now time.Time) bool {
+	if isRevoked {
+		return false
+	}
+	if expiresAt != nil && !expiresAt.After(now) {
+		return false
+	}
+	return maxUses == nil || *maxUses == 0 || useCount < *maxUses
+}
+
 func validateInvite(invite models.ServerInvite) (int, string) {
+	now := time.Now().UTC()
+	if inviteUsable(invite.IsRevoked, invite.ExpiresAt, invite.MaxUses, invite.UseCount, now) {
+		return 0, ""
+	}
 	if invite.IsRevoked {
 		return http.StatusGone, "This invite has been revoked"
 	}
-	if invite.ExpiresAt != nil && invite.ExpiresAt.Before(time.Now().UTC()) {
+	if invite.ExpiresAt != nil && !invite.ExpiresAt.After(now) {
 		return http.StatusGone, "This invite has expired"
 	}
-	if invite.MaxUses != nil && *invite.MaxUses > 0 && invite.UseCount >= *invite.MaxUses {
-		return http.StatusGone, "This invite has reached its maximum uses"
-	}
-	return 0, ""
+	return http.StatusGone, "This invite has reached its maximum uses"
 }
 
 type publicInvitePreview struct {
@@ -169,13 +182,7 @@ type publicInvitePreview struct {
 }
 
 func (p publicInvitePreview) valid(now time.Time) bool {
-	if p.isRevoked {
-		return false
-	}
-	if p.expiresAt != nil && !p.expiresAt.After(now) {
-		return false
-	}
-	return p.maxUses == nil || *p.maxUses == 0 || p.useCount < *p.maxUses
+	return inviteUsable(p.isRevoked, p.expiresAt, p.maxUses, p.useCount, now)
 }
 
 func checkBanAndMembership(tx txQuerier, serverID, userID string) (int, string, error) {
@@ -215,6 +222,8 @@ func checkBanAndMembership(tx txQuerier, serverID, userID string) (int, string, 
 // legitimately retry the join, and without ON CONFLICT that retry would 500 on a
 // duplicate key.
 func addMemberToServer(tx txQuerier, serverID, userID, inviteID string) error {
+	// Migration 000213's BEFORE INSERT trigger restores any retained server mute,
+	// server deafen, or unexpired timeout from departed_server_member_sanctions.
 	_, err := tx.Exec(`
 		INSERT INTO server_members (server_id, user_id, role, joined_at)
 		VALUES ($1, $2, 'member', NOW())
@@ -737,6 +746,9 @@ func (h *Handler) JoinServer(c *gin.Context) {
 
 	h.log.Info("User joined server", "user_id", userID, "server_id", serverID)
 	h.broadcastMemberJoined(ctx, serverID, userID)
+	if joined.timedOutUntil != nil && joined.timedOutUntil.After(time.Now().UTC()) {
+		h.broadcastRestoredTimeout(serverID, userID, joined.timedOutUntil)
+	}
 	h.createPendingKeyRequests(c.Request.Context(), serverID, userID)
 
 	// Post-commit and fail-OPEN, exactly as members.AddMember: a missed hydrate
@@ -757,9 +769,40 @@ func (h *Handler) JoinServer(c *gin.Context) {
 // joinResult is what joinServerTx resolved: the joined server as fetched inside
 // the transaction, and its ID.
 type joinResult struct {
-	server   models.Server
-	serverID string
-	rawTag   servertag.RawTag
+	server        models.Server
+	serverID      string
+	rawTag        servertag.RawTag
+	timedOutUntil *time.Time
+}
+
+func readMemberTimeoutTx(tx txQuerier, serverID, userID string) (*time.Time, error) {
+	var until sql.NullTime
+	if err := tx.QueryRow(`SELECT timed_out_until FROM server_members WHERE server_id = $1 AND user_id = $2`, serverID, userID).Scan(&until); err != nil {
+		return nil, err
+	}
+	if !until.Valid {
+		return nil, nil
+	}
+	t := until.Time
+	return &t, nil
+}
+
+func (h *Handler) broadcastRestoredTimeout(serverID, userID string, timedOutUntil *time.Time) {
+	if h.hub == nil || timedOutUntil == nil {
+		return
+	}
+	serverUUID, err := uuid.Parse(serverID)
+	if err != nil {
+		return
+	}
+	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
+		Type: "member_timeout",
+		Data: map[string]interface{}{
+			"server_id":       serverID,
+			"user_id":         userID,
+			"timed_out_until": timedOutUntil.UTC().Format(time.RFC3339),
+		},
+	})
 }
 
 // joinServerTx is JoinServer's WithGatedTx body.
@@ -834,13 +877,19 @@ func (h *Handler) completeInviteJoinTx(
 		return joinResult{}, &joinRejection{status: http.StatusNotFound, msg: errMsgInvalidInviteCode}
 	}
 
+	timedOutUntil, timeoutErr := readMemberTimeoutTx(tx, invite.ServerID, userID)
+	if timeoutErr != nil {
+		presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
+		return joinResult{}, fmt.Errorf("read restored timeout: %w", timeoutErr)
+	}
+
 	server, rawTag, fetchErr := h.fetchServer(tx, invite.ServerID)
 	if fetchErr != nil {
 		presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
 		return joinResult{}, fmt.Errorf("fetch server: %w", fetchErr)
 	}
 
-	return joinResult{server: server, serverID: invite.ServerID, rawTag: rawTag},
+	return joinResult{server: server, serverID: invite.ServerID, rawTag: rawTag, timedOutUntil: timedOutUntil},
 		presencehook.Complete(ctx, h.graphPresence, tx, plan)
 }
 
@@ -1059,15 +1108,17 @@ func (h *Handler) GetInviteInfo(c *gin.Context) {
 		}
 	}
 
-	var serverTag *models.ServerTag
-	if info.valid {
-		serverTag = servertag.FilterForDisplay(c.Request.Context(), h.serverTiers, servertag.RawTag{
-			ServerID: info.serverID,
-			Text:     info.tagText,
-			Icon:     info.tagIcon,
-			Color:    info.tagColor,
-		})
+	if !info.valid {
+		c.JSON(http.StatusOK, gin.H{"valid": false})
+		return
 	}
+
+	serverTag := servertag.FilterForDisplay(c.Request.Context(), h.serverTiers, servertag.RawTag{
+		ServerID: info.serverID,
+		Text:     info.tagText,
+		Icon:     info.tagIcon,
+		Color:    info.tagColor,
+	})
 
 	body := gin.H{
 		"server_id":     info.serverID,

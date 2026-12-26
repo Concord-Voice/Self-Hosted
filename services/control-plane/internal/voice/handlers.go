@@ -586,12 +586,17 @@ type Handler struct {
 	beforeVoiceEffectForTest          func()
 }
 
+// HasAuditWriter reports whether an audit writer was wired.
+func (h *Handler) HasAuditWriter() bool {
+	return h != nil && h.audit != nil
+}
+
 // HandlerDeps groups the dependencies required to construct a Handler.
 //
-// Audit may be nil. Lightweight test constructions leave it nil, and the move
-// and any-rank audit entries are then skipped. Production wiring passes the
-// shared rbac.AuditWriter, so hierarchy-crossing moves (#487 §6.1) and actions
-// that needed an any-rank bit (voice any-rank D-P21) are recorded. EntCache is the shared
+// Production wiring passes the shared rbac.AuditWriter (enforced at startup by
+// requireAuditWriterWired in internal/api/router.go). Persistent server
+// mute/deafen and audited voice moves write audit rows atomically via LogTx
+// and fail closed when Audit is nil. EntCache is the shared
 // entitlement-tier cache (#1296) used to resolve the joining user's media
 // entitlements (#1300); production wiring passes the same instance the auth
 // handler receives.
@@ -1504,6 +1509,8 @@ type enforcementParams struct {
 	failMsg    string // HTTP 500 / log message
 	// auditAction is the action field of the any-rank audit row.
 	auditAction string
+	// memberAuditAction is the atomic audit_log action recorded in the same transaction.
+	memberAuditAction string
 	// beforeWrite, when set, runs after guardServerEnforcementTx and before the
 	// UPDATE. It writes the response and returns false on a refusal.
 	beforeWrite func(c *gin.Context, tx *sql.Tx, mod *voiceModContext, failMsg string) bool
@@ -1553,11 +1560,23 @@ func (h *Handler) applyServerEnforcement(c *gin.Context, ctx *voiceModContext, p
 		c.JSON(http.StatusInternalServerError, gin.H{"error": p.failMsg})
 		return
 	}
-	if err := enqueueServerVoiceSnapshotTx(c.Request.Context(), tx, ctx.serverID, ctx.targetID, c.GetString("user_id"), p.action, snapshot); err != nil {
+	actorID := c.GetString("user_id")
+	if err := enqueueServerVoiceSnapshotTx(c.Request.Context(), tx, ctx.serverID, ctx.targetID, actorID, p.action, snapshot); err != nil {
 		if respondVoiceCommandQueueFull(c, err) {
 			return
 		}
 		h.log.Error(p.failMsg, "failure_class", "voice_command_enqueue_failed")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": p.failMsg})
+		return
+	}
+	receipt, err := h.audit.LogTx(c.Request.Context(), tx, rbac.AuditLogEntry{
+		ServerID:   ctx.serverID,
+		ActorID:    &actorID,
+		Action:     p.memberAuditAction,
+		TargetType: "member",
+		TargetID:   &ctx.targetID,
+	})
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": p.failMsg})
 		return
 	}
@@ -1566,8 +1585,9 @@ func (h *Handler) applyServerEnforcement(c *gin.Context, ctx *voiceModContext, p
 		c.JSON(http.StatusInternalServerError, gin.H{"error": p.failMsg})
 		return
 	}
+	receipt.Confirm(c.Request.Context())
 	h.broadcastVoiceStateUpdate(ctx.serverID, ctx.targetID, firstEnforcementChannel(snapshot), p.wsAction)
-	h.auditVoiceModAnyRank(c.Request.Context(), ctx, c.GetString("user_id"), p.auditAction, visible)
+	h.auditVoiceModAnyRank(c.Request.Context(), ctx, actorID, p.auditAction, visible)
 	c.JSON(http.StatusOK, gin.H{"message": p.successMsg, "enforcement_status": "queued"})
 }
 
@@ -1650,7 +1670,7 @@ func (h *Handler) ServerMute(c *gin.Context) {
 	}
 	h.applyServerEnforcement(c, ctx, enforcementParams{
 		query:  `UPDATE server_members SET server_muted = true WHERE server_id = $1 AND user_id = $2`,
-		action: "mute", wsAction: "server_muted", auditAction: "server_mute",
+		action: "mute", wsAction: "server_muted", auditAction: "server_mute", memberAuditAction: "member_server_muted",
 		successMsg: "Server mute policy saved; enforcement queued", failMsg: "Failed to mute member",
 	})
 }
@@ -1709,11 +1729,23 @@ func (h *Handler) ServerUnmute(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUnmuteMember})
 		return
 	}
-	if err := enqueueServerVoiceSnapshotTx(c.Request.Context(), tx, ctx.serverID, ctx.targetID, c.GetString("user_id"), "unmute", snapshot); err != nil {
+	actorID := c.GetString("user_id")
+	if err := enqueueServerVoiceSnapshotTx(c.Request.Context(), tx, ctx.serverID, ctx.targetID, actorID, "unmute", snapshot); err != nil {
 		if respondVoiceCommandQueueFull(c, err) {
 			return
 		}
 		h.log.Error(errMsgFailedUnmuteMember, "failure_class", "voice_command_enqueue_failed")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUnmuteMember})
+		return
+	}
+	receipt, err := h.audit.LogTx(c.Request.Context(), tx, rbac.AuditLogEntry{
+		ServerID:   ctx.serverID,
+		ActorID:    &actorID,
+		Action:     "member_server_unmuted",
+		TargetType: "member",
+		TargetID:   &ctx.targetID,
+	})
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUnmuteMember})
 		return
 	}
@@ -1722,8 +1754,9 @@ func (h *Handler) ServerUnmute(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUnmuteMember})
 		return
 	}
+	receipt.Confirm(c.Request.Context())
 	h.broadcastVoiceStateUpdate(ctx.serverID, ctx.targetID, firstEnforcementChannel(snapshot), "server_unmuted")
-	h.auditVoiceModAnyRank(c.Request.Context(), ctx, c.GetString("user_id"), "server_unmute", visible)
+	h.auditVoiceModAnyRank(c.Request.Context(), ctx, actorID, "server_unmute", visible)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Server unmute policy saved; enforcement queued", "enforcement_status": "queued"})
 }
@@ -1737,7 +1770,7 @@ func (h *Handler) ServerDeafen(c *gin.Context) {
 	}
 	h.applyServerEnforcement(c, ctx, enforcementParams{
 		query:  `UPDATE server_members SET server_muted = true, server_deafened = true WHERE server_id = $1 AND user_id = $2`,
-		action: "deafen", wsAction: "server_deafened", auditAction: "server_deafen",
+		action: "deafen", wsAction: "server_deafened", auditAction: "server_deafen", memberAuditAction: "member_server_deafened",
 		successMsg: "Server deafen policy saved; enforcement queued", failMsg: "Failed to deafen member",
 	})
 }
@@ -1751,7 +1784,7 @@ func (h *Handler) ServerUndeafen(c *gin.Context) {
 	}
 	h.applyServerEnforcement(c, ctx, enforcementParams{
 		query:  `UPDATE server_members SET server_deafened = false, server_muted = false WHERE server_id = $1 AND user_id = $2`,
-		action: "undeafen", wsAction: "server_undeafened", auditAction: "server_undeafen",
+		action: "undeafen", wsAction: "server_undeafened", auditAction: "server_undeafen", memberAuditAction: "member_server_undeafened",
 		successMsg: "Server undeafen policy saved; enforcement queued", failMsg: "Failed to undeafen member",
 		beforeWrite: h.guardUndeafenMuteTx,
 	})
@@ -2515,18 +2548,7 @@ func (h *Handler) ServerMove(c *gin.Context) {
 	}
 
 	if !decision.needsGrant {
-		if err := h.commitVoiceEffectTx(tx); err != nil {
-			h.log.Error("move: commit credential transaction", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMovePrep})
-			return
-		}
-		h.signalMove(serverID, targetID, decision.fromChannelID, req.TargetChannelID)
-		h.auditDirectMove(c.Request.Context(), mod, voiceMoveAudit{
-			serverID: serverID, actorID: actorID, targetID: targetID,
-			fromChannelID: decision.fromChannelID, toChannelID: req.TargetChannelID,
-			crossed: decision.crossed, temporaryGrant: false, anyRankUsed: decision.anyRankUsed,
-		})
-		c.JSON(http.StatusOK, gin.H{"moved": true})
+		h.finishNoGrantMove(c, tx, mod, actorID, req.TargetChannelID, decision)
 		return
 	}
 
@@ -2547,20 +2569,60 @@ func (h *Handler) ServerMove(c *gin.Context) {
 	if !ok {
 		return
 	}
-	// The transaction that committed the move decides hierarchy_crossed and
-	// any_rank_used: the grant transaction when it wrote a grant, else the
-	// decision transaction.
-	crossed, anyRankUsed := decision.crossed, decision.anyRankUsed
-	if grant.granted {
-		crossed, anyRankUsed = grant.crossed, grant.anyRankUsed
+	if !h.confirmOrFallbackMoveAudit(c, serverID, actorID, targetID, req.TargetChannelID, decision, grant) {
+		return
 	}
 	h.signalMove(serverID, targetID, decision.fromChannelID, req.TargetChannelID)
-	h.auditVoiceMove(c.Request.Context(), voiceMoveAudit{
-		serverID: serverID, actorID: actorID, targetID: targetID,
-		fromChannelID: decision.fromChannelID, toChannelID: req.TargetChannelID,
-		crossed: crossed, temporaryGrant: grant.granted, anyRankUsed: anyRankUsed,
-	})
 	c.JSON(http.StatusOK, gin.H{"moved": true})
+}
+
+func (h *Handler) finishNoGrantMove(
+	c *gin.Context, tx *sql.Tx, mod *voiceModContext, actorID, targetChannelID string, decision serverMoveDecision,
+) {
+	serverID, targetID := mod.serverID, mod.targetID
+	var receipt rbac.AuditReceipt
+	if !mod.self && decision.crossed {
+		var auditErr error
+		receipt, auditErr = h.auditVoiceMoveTx(c.Request.Context(), tx, voiceMoveAudit{
+			serverID: serverID, actorID: actorID, targetID: targetID,
+			fromChannelID: decision.fromChannelID, toChannelID: targetChannelID,
+			crossed: decision.crossed, temporaryGrant: false, anyRankUsed: decision.anyRankUsed,
+		})
+		if auditErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMovePrep})
+			return
+		}
+	}
+	if err := h.commitVoiceEffectTx(tx); err != nil {
+		h.log.Error("move: commit credential transaction", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMovePrep})
+		return
+	}
+	receipt.Confirm(c.Request.Context())
+	h.signalMove(serverID, targetID, decision.fromChannelID, targetChannelID)
+	c.JSON(http.StatusOK, gin.H{"moved": true})
+}
+
+func (h *Handler) confirmOrFallbackMoveAudit(
+	c *gin.Context, serverID, actorID, targetID, targetChannelID string, decision serverMoveDecision, grant moveGrantResult,
+) bool {
+	if grant.granted {
+		grant.auditReceipt.Confirm(c.Request.Context())
+		return true
+	}
+	if !decision.crossed {
+		return true
+	}
+	if err := h.auditVoiceMoveInNewTx(c.Request.Context(), voiceMoveAudit{
+		serverID: serverID, actorID: actorID, targetID: targetID,
+		fromChannelID: decision.fromChannelID, toChannelID: targetChannelID,
+		crossed: decision.crossed, temporaryGrant: false, anyRankUsed: decision.anyRankUsed,
+	}); err != nil {
+		h.log.Error("move: fallback audit failed", "error", err, "server_id", sanitizeLogValue(serverID), "target_id", sanitizeLogValue(targetID))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgMovePrep})
+		return false
+	}
+	return true
 }
 
 // lockServerMoveTx takes the server visibility lock and checks the actor's
@@ -2581,15 +2643,6 @@ func (h *Handler) lockServerMoveTx(c *gin.Context, tx *sql.Tx, serverID, actorID
 		return false
 	}
 	return true
-}
-
-// auditDirectMove audits a move that needed no temporary grant. A self-move is
-// never audited.
-func (h *Handler) auditDirectMove(ctx context.Context, mod *voiceModContext, m voiceMoveAudit) {
-	if mod.self {
-		return
-	}
-	h.auditVoiceMove(ctx, m)
 }
 
 // serverMoveDecision is what the ServerMove decision transaction established.
@@ -2759,6 +2812,7 @@ func (h *Handler) parseMoveRequest(c *gin.Context) (moveRequest, bool) {
 // (moveCrossesHierarchyTx).
 type moveGrantResult struct {
 	granted, anyRankUsed, crossed bool
+	auditReceipt                  rbac.AuditReceipt
 }
 
 // prepareModeratedMove prepares any temporary destination access before
@@ -2798,6 +2852,7 @@ func (h *Handler) prepareModeratedMove(c *gin.Context, serverID, actorID, target
 	// and they are read only after it commits.
 	var grantRank rbac.VoiceRank
 	var grantCrossed bool
+	var auditReceipt rbac.AuditReceipt
 	granted, grantErr := h.tempGrant.grantTemporaryChannelAccessWithCredential(
 		reqCtx, serverID, targetChannelID, targetID,
 		temporaryGrantAuthorization{
@@ -2812,6 +2867,18 @@ func (h *Handler) prepareModeratedMove(c *gin.Context, serverID, actorID, target
 				}
 				grantRank = rank
 				grantCrossed = moveCrossesHierarchyTx(txCtx, tx, h.resolver, serverID, actorID, targetID)
+				return nil
+			},
+			afterInsert: func(txCtx context.Context, tx *sql.Tx) error {
+				receipt, err := h.auditVoiceMoveTx(txCtx, tx, voiceMoveAudit{
+					serverID: serverID, actorID: actorID, targetID: targetID,
+					fromChannelID: sourceChannelID, toChannelID: targetChannelID,
+					crossed: grantCrossed, temporaryGrant: true, anyRankUsed: grantRank == rbac.RankBelow,
+				})
+				if err != nil {
+					return err
+				}
+				auditReceipt = receipt
 				return nil
 			},
 		},
@@ -2842,7 +2909,7 @@ func (h *Handler) prepareModeratedMove(c *gin.Context, serverID, actorID, target
 		return moveGrantResult{}, false
 	}
 
-	return moveGrantResult{granted: true, anyRankUsed: grantRank == rbac.RankBelow, crossed: grantCrossed}, true
+	return moveGrantResult{granted: true, anyRankUsed: grantRank == rbac.RankBelow, crossed: grantCrossed, auditReceipt: auditReceipt}, true
 }
 
 // signalMove directs the moved client to leave+rejoin (D2 client-cooperative).
@@ -2886,26 +2953,47 @@ type voiceMoveAudit struct {
 	anyRankUsed                 bool
 }
 
-func (h *Handler) auditVoiceMove(ctx context.Context, m voiceMoveAudit) {
+func (h *Handler) auditVoiceMoveTx(ctx context.Context, tx *sql.Tx, m voiceMoveAudit) (rbac.AuditReceipt, error) {
 	if !m.crossed && !m.temporaryGrant {
-		return // ordinary move into a channel the target could already join
+		return rbac.AuditReceipt{}, nil
 	}
-	if h.audit == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), voiceAuditWriteTimeout)
-	defer cancel()
 	actor := m.actorID
 	target := m.targetID
-	if err := h.audit.Log(ctx, m.serverID, &actor, auditActionVoiceMoved, "member", &target, map[string]interface{}{
-		"from_channel_id":   m.fromChannelID,
-		"to_channel_id":     m.toChannelID,
-		"hierarchy_crossed": m.crossed,
-		"temporary_grant":   m.temporaryGrant,
-		"any_rank_used":     m.anyRankUsed,
-	}); err != nil {
-		h.log.Error("move: audit log", "error", err, "server_id", m.serverID, "target_id", m.targetID)
+	return h.audit.LogTx(ctx, tx, rbac.AuditLogEntry{
+		ServerID:   m.serverID,
+		ActorID:    &actor,
+		Action:     auditActionVoiceMoved,
+		TargetType: "member",
+		TargetID:   &target,
+		Metadata: map[string]interface{}{
+			"from_channel_id":   m.fromChannelID,
+			"to_channel_id":     m.toChannelID,
+			"hierarchy_crossed": m.crossed,
+			"temporary_grant":   m.temporaryGrant,
+			"any_rank_used":     m.anyRankUsed,
+		},
+	})
+}
+
+func (h *Handler) auditVoiceMoveInNewTx(ctx context.Context, m voiceMoveAudit) error {
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			h.log.Error("move: audit tx rollback failed", "error", rbErr)
+		}
+	}()
+	receipt, err := h.auditVoiceMoveTx(ctx, tx, m)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	receipt.Confirm(ctx)
+	return nil
 }
 
 // voiceAnyRankAudit is one voice_moderation_any_rank row (voice any-rank L16,

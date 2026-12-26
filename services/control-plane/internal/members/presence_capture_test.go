@@ -178,7 +178,7 @@ func TestRemovalFailsClosedOnCaptureFailure(t *testing.T) {
 	capture := &recordingCapture{runWork: true, captureErr: forced, db: db}
 	log := logger.New("test")
 	resolver := rbac.NewResolver(db, nil, log)
-	h := &Handler{db: db, log: log, resolver: resolver}
+	h := &Handler{db: db, log: log, resolver: resolver, audit: rbac.NewAuditWriter(db, log)}
 	h.SetAuthorityHandler(rbac.NewHandler(db, log, nil, nil, resolver, nil, nil))
 	h.SetGraphPresenceCapture(capture)
 
@@ -320,7 +320,7 @@ func TestUnresolvedMemberCommitFailsClosedWithoutTrustingReadd(t *testing.T) {
 	authority.lockChannels = []string{channelID}
 	hub := websocket.NewHub(db, rdb)
 	h := NewHandler(db, logger.New("test"), rdb, hub,
-		rbac.NewResolver(db, rbac.NewPermissionCache(rdb), logger.New("test")), nil)
+		rbac.NewResolver(db, rbac.NewPermissionCache(rdb), logger.New("test")), rbac.NewAuditWriter(db, logger.New("test")))
 	h.authority = authority
 	h.SetVoiceEnforcer(voice)
 	h.SetGraphPresenceCapture(&unresolvedCommitCapture{
@@ -530,7 +530,7 @@ func TestBanSkipsCaptureWhenMemberProbeRacesWithLeave(t *testing.T) {
 	log := logger.New("test")
 	resolver := rbac.NewResolver(db, nil, log)
 	capture := &recordingCapture{runWork: true, db: db, captureErr: errCaptureDoubleReached}
-	h := &Handler{db: db, log: log, resolver: resolver}
+	h := &Handler{db: db, log: log, resolver: resolver, audit: rbac.NewAuditWriter(db, log)}
 	h.SetGraphPresenceCapture(capture)
 	h.SetAuthorityHandler(rbac.NewHandler(db, log, nil, nil, resolver, nil, nil))
 

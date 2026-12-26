@@ -92,15 +92,13 @@ func TestMemberAuditMirrorsFollowAuthoritativeMutation(t *testing.T) {
 			operation.seed(t, ts, serverID, target.ID)
 			auditFailureRecorder := &securityEventRecorder{}
 			beforeRows = memberAuditRows(t, ts.DB, serverID, operation.action)
-			auditFailureDB, err := sql.Open("postgres", "")
-			require.NoError(t, err)
-			require.NoError(t, auditFailureDB.Close())
+			testhelpers.FailAuditInserts(t, ownerPool(t), operation.action)
 			actorID = owner.ID
 			if operation.selfRemoval {
 				actorID = target.ID
 			}
-			response = runMemberAuditOperation(t, ts, actorID, operation, serverID, target.ID, auditFailureRecorder, auditFailureDB)
-			require.Equal(t, http.StatusOK, response.Code)
+			response = runMemberAuditOperation(t, ts, actorID, operation, serverID, target.ID, auditFailureRecorder, ts.DB)
+			require.Equal(t, http.StatusInternalServerError, response.Code)
 			require.Equal(t, beforeRows, memberAuditRows(t, ts.DB, serverID, operation.action))
 			require.Equal(t, []securityevent.Event{{EventType: securityevent.EventAudit, Outcome: securityevent.OutcomeFailure, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonAuditWriteFailed}}, auditFailureRecorder.events)
 		})

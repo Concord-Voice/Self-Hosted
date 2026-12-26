@@ -162,11 +162,6 @@ func TestJoinerHoldsWhatExistingAllMemberHolds(t *testing.T) {
 		testhelpers.AuthHeaders(inviteJoiner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
-	added := ts.CreateTestUser(t, "joinparityadded")
-	w = ts.DoRequest(http.MethodPost, "/api/v1/servers/"+serverID+"/members", map[string]interface{}{"user_id": added.ID},
-		testhelpers.AuthHeaders(owner.AccessToken))
-	require.Less(t, w.Code, 300, "AddMember: %d %s", w.Code, w.Body.String())
-
 	log := logger.NewJSON(&testhelpers.SyncBuffer{})
 	cache := rbac.NewPermissionCache(ts.Redis)
 	resolver := rbac.NewResolver(ts.DB, cache, log)
@@ -180,7 +175,6 @@ func TestJoinerHoldsWhatExistingAllMemberHolds(t *testing.T) {
 	want := resolve(existing.ID)
 	require.True(t, want.Has(rbac.PermAdministrator), "precondition: the @all bit-62 allow reaches the existing member")
 	assert.Equal(t, want, resolve(inviteJoiner.ID), "an invite joiner holds what an existing @all member holds")
-	assert.Equal(t, want, resolve(added.ID), "an added member holds what an existing @all member holds")
 
 	logs := &testhelpers.SyncBuffer{}
 	runnerLog := logger.NewJSON(logs)
@@ -197,5 +191,4 @@ func TestJoinerHoldsWhatExistingAllMemberHolds(t *testing.T) {
 	after := resolve(existing.ID)
 	assert.False(t, after.Has(rbac.PermAdministrator), "the existing member loses bit 62")
 	assert.Equal(t, after, resolve(inviteJoiner.ID), "and the invite joiner holds the same")
-	assert.Equal(t, after, resolve(added.ID), "and so does the added member")
 }

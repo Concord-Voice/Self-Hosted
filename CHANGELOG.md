@@ -55,6 +55,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Removed
 
+- **Servers:** **BREAKING** Removed `POST /api/v1/servers/{id}/members` (direct member add). Users join servers only by accepting an invite.
 - **Authentication:** Removed the unused credential-authority v2 codec and its test vectors. The proposal in ADR-0051 no longer lets an app send its raw password in any case, so the proof that the codec described is not needed.
 
 ### Fixed
@@ -78,6 +79,9 @@ A new account can enroll its E2EE key with the account authority, and the server
 ### Security
 
 - **WebSocket:** **BREAKING** Removed reusable access-JWT query parameter authentication (`?token=<jwt>`) from `GET /api/v1/ws`. Requests carrying only `?token=` now return `401 Unauthorized`; clients must authenticate with a single-use ticket from `POST /api/v1/auth/ws-ticket` (`?ticket=<ticket>`) or an `Authorization: Bearer <jwt>` upgrade header.
+- **Moderation & Audit:** Member moderation (`UpdateMember`, `TimeoutMember`, `RemoveTimeout`, `UnbanMember`, `BanMember`, `RemoveMember`), ownership transfers, persistent voice enforcement (`member_server_muted`, `member_server_unmuted`, `member_server_deafened`, `member_server_undeafened`), and audited voice moves (`voice_member_moved`) now commit their audit row atomically inside the mutating database transaction via `AuditWriter.LogTx`. Control-plane startup refuses to boot without an audit writer wired for those handlers.
+- **Moderation:** Timeout and ban `reason` fields are now bounded to 512 characters and reject control characters (including NUL) with `400`; timeout `duration_seconds` is validated as an integer within `60..604800` before computing the duration.
+- **Invites:** `GET /api/v1/invites/{code}` now returns `200 {"valid": false}` without server metadata for revoked, expired, or exhausted invites (after any directory NSFW gate), and invite/vanity joins broadcast any restored active timeout from migration `000213`.
 - **MFA:** Email MFA send claims now store a per-attempt random owner token and release the claim and stored code only when that owner token still matches, so stale failure cleanup cannot delete a newer owner's claim or code.
 - **MFA:** TOTP setup verification now reserves attempt budget before judging a code and keeps the counter at the threshold if a lockout write fails, blocking subsequent valid-code retries for the attempt window; added barrier-controlled concurrency tests for single-use MFA challenge consumption.
 - **Feedback:** When GitHub's answer to a feedback report cannot be parsed, the server's log line no longer includes a GitHub credential that the answer repeats.

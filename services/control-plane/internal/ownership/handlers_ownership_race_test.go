@@ -133,7 +133,7 @@ func TestInsertTransferRecordRejectsPreflightAfterProductionReversal(t *testing.
 		transferID, serverID, ownerB, ownerA, uuid.NewString())
 	require.NoError(t, err)
 
-	h := &Handler{db: db, log: logger.New("ownership-race"), authority: noOpOwnershipAuthority{}}
+	h := &Handler{db: db, log: logger.New("ownership-race"), audit: rbac.NewAuditWriter(db, logger.New("ownership-race")), authority: noOpOwnershipAuthority{}}
 	testContext, ctx, recorder := ownershipRaceContext()
 	// The initiation checks pass while A still owns the server.
 	require.NoError(t, h.requireServerOwner(ctx, nil, serverID.String(), ownerA.String(), "transfer ownership"))
@@ -151,7 +151,7 @@ func TestInsertTransferRecordRejectsPreflightAfterProductionReversal(t *testing.
 		toUserID: targetC.String(), reversalToken: uuid.NewString(),
 		requestedAt: time.Now(), expiresAt: time.Now().Add(time.Hour),
 	}
-	err = h.insertTransferRecord(dbtest.ActorContext(ctx, t, db, record.fromUserID), testContext, record)
+	_, err = h.insertTransferRecord(dbtest.ActorContext(ctx, t, db, record.fromUserID), testContext, record)
 	require.ErrorIs(t, err, errTransferOwnershipChanged, "stale initiation must be rejected after reversal")
 	require.Equal(t, 409, recorder.Code)
 	var pending int
@@ -349,7 +349,7 @@ func TestInsertTransferRecordRejectsExistingPendingTransfer(t *testing.T) {
 		toUserID: targetC.String(), reversalToken: uuid.NewString(),
 		requestedAt: time.Now(), expiresAt: time.Now().Add(time.Hour),
 	}
-	err = h.insertTransferRecord(dbtest.ActorContext(ctx, t, db, record.fromUserID), testContext, record)
+	_, err = h.insertTransferRecord(dbtest.ActorContext(ctx, t, db, record.fromUserID), testContext, record)
 	require.ErrorIs(t, err, errTransferAlreadyPending)
 	require.Equal(t, 409, recorder.Code)
 	var pending int
@@ -364,7 +364,7 @@ func TestInsertTransferRecordReturnsServerErrorWhenBeginFails(t *testing.T) {
 
 	h := &Handler{db: db, log: logger.New("ownership-race")}
 	testContext, ctx, recorder := ownershipRaceContext()
-	err = h.insertTransferRecord(ctx, testContext, &transferRecord{
+	_, err = h.insertTransferRecord(ctx, testContext, &transferRecord{
 		id: uuid.NewString(), serverID: uuid.NewString(), fromUserID: uuid.NewString(),
 		toUserID: uuid.NewString(), reversalToken: uuid.NewString(),
 		requestedAt: time.Now(), expiresAt: time.Now().Add(time.Hour),
@@ -388,7 +388,7 @@ func TestInsertTransferRecordRejectsMissingServer(t *testing.T) {
 		toUserID: toUserID.String(), reversalToken: uuid.NewString(),
 		requestedAt: time.Now(), expiresAt: time.Now().Add(time.Hour),
 	}
-	err := h.insertTransferRecord(dbtest.ActorContext(ctx, t, db, record.fromUserID), testContext, record)
+	_, err := h.insertTransferRecord(dbtest.ActorContext(ctx, t, db, record.fromUserID), testContext, record)
 
 	require.ErrorIs(t, err, errTransferOwnershipChanged)
 	require.Equal(t, 409, recorder.Code)
@@ -599,7 +599,7 @@ func TestExpiredPendingTransferCannotReviveAcrossOwnershipEpochs(t *testing.T) {
 		pendingAC, serverID, ownerA, targetC, uuid.NewString())
 	require.NoError(t, err)
 
-	h := &Handler{db: db, hub: websocket.NewHub(nil, nil), log: logger.New("ownership-race"), presenceRecheck: &captureLimitRecheck{}, authority: noOpOwnershipAuthority{}}
+	h := &Handler{db: db, hub: websocket.NewHub(nil, nil), log: logger.New("ownership-race"), audit: rbac.NewAuditWriter(db, logger.New("ownership-race")), presenceRecheck: &captureLimitRecheck{}, authority: noOpOwnershipAuthority{}}
 	changed, err := h.completeExpiredTransfer(context.Background(), expiredTransfer{
 		id: pendingAC.String(), serverID: serverID.String(), fromUserID: ownerA.String(), toUserID: targetC.String(),
 	})

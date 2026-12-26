@@ -227,85 +227,6 @@ func TestListMembersMultipleMembers(t *testing.T) {
 	assert.Len(t, members, 3) // owner + 2 members
 }
 
-// ── AddMember (extended) ─────────────────────────────────────────────────────
-
-func TestAddMemberUserNotFound(t *testing.T) {
-	ts := setupTS(t)
-	owner := ts.CreateTestUser(t, "addnotfound")
-
-	serverID := ts.CreateTestServer(t, owner.ID, "NotFoundServer")
-
-	payload := map[string]interface{}{
-		"user_id": fakeUUID99,
-	}
-	w := ts.DoRequest("POST", membersPath(serverID), payload, testhelpers.AuthHeaders(owner.AccessToken))
-	assert.Equal(t, http.StatusNotFound, w.Code)
-}
-
-func TestAddMemberInvalidBody(t *testing.T) {
-	ts := setupTS(t)
-	owner := ts.CreateTestUser(t, "addinvbody")
-
-	serverID := ts.CreateTestServer(t, owner.ID, "InvBodyServer")
-
-	w := ts.DoRequest("POST", membersPath(serverID), map[string]interface{}{"user_id": "not-uuid"}, testhelpers.AuthHeaders(owner.AccessToken))
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-}
-
-func TestAddMemberInvalidServerID(t *testing.T) {
-	ts := setupTS(t)
-	user := ts.CreateTestUser(t, "addinvsrv")
-
-	w := ts.DoRequest("POST", membersPath(notAUUID), map[string]interface{}{"user_id": user.ID}, testhelpers.AuthHeaders(user.AccessToken))
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-}
-
-func TestAddMemberBannedUser(t *testing.T) {
-	ts := setupTS(t)
-	owner := ts.CreateTestUser(t, "addbanown")
-	banned := ts.CreateTestUser(t, "addbanned")
-
-	serverID := ts.CreateTestServer(t, owner.ID, "BannedAddServer")
-
-	_, err := ts.DB.Exec(
-		`INSERT INTO server_bans (server_id, user_id, banned_by) VALUES ($1, $2, $3)`,
-		serverID, banned.ID, owner.ID,
-	)
-	require.NoError(t, err)
-
-	payload := map[string]interface{}{
-		"user_id": banned.ID,
-	}
-	w := ts.DoRequest("POST", membersPath(serverID), payload, testhelpers.AuthHeaders(owner.AccessToken))
-	assert.Equal(t, http.StatusForbidden, w.Code)
-}
-
-func TestAddMemberUnauthorized(t *testing.T) {
-	ts := setupTS(t)
-	w := ts.DoRequest("POST", membersPath(fakeUUID1), nil, nil)
-	assert.Equal(t, http.StatusUnauthorized, w.Code)
-}
-
-func TestAddMemberReturnsCorrectRole(t *testing.T) {
-	ts := setupTS(t)
-	owner := ts.CreateTestUser(t, "addrolown")
-	newUser := ts.CreateTestUser(t, "addrolnew")
-
-	serverID := ts.CreateTestServer(t, owner.ID, "AddRoleServer")
-
-	payload := map[string]interface{}{
-		"user_id": newUser.ID,
-	}
-	w := ts.DoRequest("POST", membersPath(serverID), payload, testhelpers.AuthHeaders(owner.AccessToken))
-	assert.Equal(t, http.StatusCreated, w.Code)
-
-	var body map[string]interface{}
-	testhelpers.ParseJSON(t, w, &body)
-	member := body["member"].(map[string]interface{})
-	assert.Equal(t, newUser.ID, member["user_id"])
-	assert.Equal(t, "member", member["role"])
-}
-
 // ── UpdateMember (extended) ──────────────────────────────────────────────────
 
 func TestUpdateMemberCannotChangeOwner(t *testing.T) {
@@ -1143,17 +1064,6 @@ func TestRemoveMemberRotatesKeyDuringInitialDistribution(t *testing.T) {
 	var count int
 	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM key_revocations WHERE channel_id = $1`, channelID).Scan(&count))
 	assert.Equal(t, 1, count)
-}
-
-// ── AddMember missing body ───────────────────────────────────────────────────
-
-func TestAddMemberMissingBody(t *testing.T) {
-	ts := setupTS(t)
-	owner := ts.CreateTestUser(t, "addmissbody")
-	serverID := ts.CreateTestServer(t, owner.ID, "MissBodyServer")
-
-	w := ts.DoRequest("POST", membersPath(serverID), nil, testhelpers.AuthHeaders(owner.AccessToken))
-	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
 
 // ── UpdateMember missing body ────────────────────────────────────────────────
