@@ -3094,6 +3094,33 @@ func TestHubActivityObserverDeduplicatesMultipleClients(t *testing.T) {
 	require.Equal(t, []uuid.UUID{userID}, observer.disconnected)
 }
 
+// A final disconnect has to clear this local moderation guard even when the
+// offline presence audience cannot be computed. The prior connection remains
+// protected while a replacement socket is still registered.
+func TestHandleUnregisterFinalDisconnectClearsLocalMemberVisibilityWithoutAudienceFanout(t *testing.T) {
+	hub := newMinimalHub()
+	userID := uuid.New()
+	first := newTestClient(hub, userID)
+	second := newTestClient(hub, userID)
+	hub.clients[first.ID] = first
+	hub.clients[second.ID] = second
+	hub.userClients[userID] = map[uuid.UUID]bool{first.ID: true, second.ID: true}
+	hub.notePublicMemberPresence(userID, true, time.Now())
+	require.True(t, hub.memberVisible[userID], "the public interval starts visible")
+
+	// This is not the final connection, so the remaining online session must
+	// continue to block a prune.
+	hub.handleUnregister(first)
+	assert.True(t, hub.memberVisible[userID], "a live replacement connection remains visible")
+
+	// newMinimalHub deliberately has no database: its offline audience is
+	// suppressed, but that must not retain local visibility after the final
+	// disconnect.
+	hub.handleUnregister(second)
+	assert.NotContains(t, hub.memberVisible, userID,
+		"the final disconnect clears local visibility independently of fanout")
+}
+
 func TestHubActivityObserverCountsPresenceHiddenUsers(t *testing.T) {
 	hub := newMinimalHub()
 	observer := &recordingUserActivityObserver{}

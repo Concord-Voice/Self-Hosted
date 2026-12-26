@@ -24,6 +24,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serveractivity"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
@@ -998,6 +999,11 @@ func (h *Handler) persistMessage(c *gin.Context, serverID string, membershipInca
 			return
 		}
 		h.log.Error("Failed to create message", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendMessage})
+		return
+	}
+	if err := serveractivity.RecordTx(ctx, tx, serverID, message.UserID, membershipIncarnation); err != nil {
+		h.log.Error("Failed to record server member activity")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendMessage})
 		return
 	}

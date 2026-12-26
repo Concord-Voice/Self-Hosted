@@ -64,8 +64,12 @@ const mach1556OwnerManageSubscription = rbac.PermManageSubscription
 
 // afterburnerOwnerInitiate is the fifth intended delta (Afterburner):
 // OwnerPermissions gains bit 37 (initiate_afterburner_boost), so the owner
-// golden is 0x3E7FFFFFFF. TestMFAMaskGolden_RS9DeltaIsOneNewBit pins it.
+// golden is 0x3E7FFFFFFF before the member-activity grant.
 const afterburnerOwnerInitiate = rbac.PermInitiateAfterburnerBoost
+
+// memberActivityOwnerView is the sixth intended owner delta: bit 38 grants
+// aggregate server activity without adding it to default staff roles.
+const memberActivityOwnerView = rbac.PermViewMemberActivity
 
 // goldenPersonaOrder is the fixed persona iteration order asserted below.
 var goldenPersonaOrder = []string{"owner", "admin", "adminDeny", "moderator", "member", "memberAllow", "memberDeny"}
@@ -252,15 +256,15 @@ var goldenPerms = map[string]map[string]rbac.Permission{
 		// short-circuit in resolveServerPermissions returns it before SBAC is
 		// ever consulted, so server and channel scope agree. The value is the
 		// baseline recorded at 3421022 plus the one named RS9 delta.
-		"GetEffectivePermissions/server":              goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
-		"GetEffectivePermissions/channel":             goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
-		"ResolveEffectivePermissionsFresh/server":     goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
-		"ResolveEffectivePermissionsFresh/channel":    goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
-		"ResolveEffectivePermissionsUncached/server":  goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
-		"ResolveEffectivePermissionsUncached/channel": goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
-		"ResolveServerPermissionsTx":                  goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
-		"ResolveChannelPermissionsTx":                 goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
-		"ResolveEffectivePermissionsForChannelsFresh": goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate,
+		"GetEffectivePermissions/server":              goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate | memberActivityOwnerView,
+		"GetEffectivePermissions/channel":             goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate | memberActivityOwnerView,
+		"ResolveEffectivePermissionsFresh/server":     goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate | memberActivityOwnerView,
+		"ResolveEffectivePermissionsFresh/channel":    goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate | memberActivityOwnerView,
+		"ResolveEffectivePermissionsUncached/server":  goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate | memberActivityOwnerView,
+		"ResolveEffectivePermissionsUncached/channel": goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate | memberActivityOwnerView,
+		"ResolveServerPermissionsTx":                  goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate | memberActivityOwnerView,
+		"ResolveChannelPermissionsTx":                 goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate | memberActivityOwnerView,
+		"ResolveEffectivePermissionsForChannelsFresh": goldenOwnerAt3421022 | rs9OwnerMentionEveryone | pr452OwnerManageChannelPermissions | s71OwnerAnyRank | mach1556OwnerManageSubscription | afterburnerOwnerInitiate | memberActivityOwnerView,
 	},
 	"admin": { // BasePermissions|PermAdministrator (0x400000001ce3be00): the
 		// RAW role bitfield (default @all role OR'd with the Admin role,
@@ -554,7 +558,11 @@ func TestMFAMaskGolden_RS9DeltaIsOneNewBit(t *testing.T) {
 		"the Afterburner delta must be a bit no earlier baseline had")
 	require.Equal(t, 1, bits.OnesCount64(uint64(afterburnerOwnerInitiate)),
 		"the Afterburner delta must be exactly bit 37")
+	require.Equal(t, rbac.Permission(0), (goldenOwnerAt3421022|rs9OwnerMentionEveryone|pr452OwnerManageChannelPermissions|s71OwnerAnyRank|mach1556OwnerManageSubscription|afterburnerOwnerInitiate)&memberActivityOwnerView,
+		"the member-activity delta must be a bit no earlier baseline had")
+	require.Equal(t, 1, bits.OnesCount64(uint64(memberActivityOwnerView)),
+		"the member-activity delta must be exactly bit 38")
 	require.Equal(t, rbac.OwnerPermissions,
-		goldenOwnerAt3421022|rs9OwnerMentionEveryone|pr452OwnerManageChannelPermissions|s71OwnerAnyRank|mach1556OwnerManageSubscription|afterburnerOwnerInitiate,
-		"OwnerPermissions must be the 3421022 baseline plus the RS9, #452, any-rank, #1556 and Afterburner deltas, and nothing else")
+		goldenOwnerAt3421022|rs9OwnerMentionEveryone|pr452OwnerManageChannelPermissions|s71OwnerAnyRank|mach1556OwnerManageSubscription|afterburnerOwnerInitiate|memberActivityOwnerView,
+		"OwnerPermissions must be the 3421022 baseline plus the RS9, #452, any-rank, #1556 and Afterburner and member-activity deltas, and nothing else")
 }

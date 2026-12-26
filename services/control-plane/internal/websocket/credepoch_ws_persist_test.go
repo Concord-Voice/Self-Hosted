@@ -12,6 +12,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/stmthook"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
@@ -174,6 +175,51 @@ func TestHandleMessage_RejoinedMemberDuringPermissionCheckRejected(t *testing.T)
 	var count int
 	require.NoError(t, setup.db.QueryRow(`SELECT count(*) FROM messages WHERE channel_id = $1`, setup.convID).Scan(&count))
 	assert.Zero(t, count, "a frame authorized before removal must not persist after rejoin")
+
+	var activityRecords int
+	require.NoError(t, setup.db.QueryRow(
+		`SELECT count(*) FROM server_member_activity WHERE server_id = $1 AND user_id = $2`,
+		setup.user2, setup.user1,
+	).Scan(&activityRecords))
+	assert.Zero(t, activityRecords,
+		"a rejected pre-removal frame must not become activity evidence for the replacement membership")
+}
+
+func TestPersistMessage_CommitRollbackLeavesNoServerActivity(t *testing.T) {
+	setup := setupMessageTest(t)
+	// setupMessageTest migrates as the fixture owner. Bootstrap the runtime
+	// login used by the hooked pool even when this test runs alone.
+	require.NoError(t, dbtest.RuntimeDB(t).Ping())
+	hook, wrappedDB := stmthook.Open(t)
+	hook.Arm([]string{"INSERT INTO server_member_activity"}, nil, nil)
+	hook.ArmCommit(false, stmthook.ErrInjected)
+	setup.hub.db = wrappedDB
+
+	_, _, _, _, errMsg, _ := setup.hub.persistMessage(persistMessageParams{
+		channelUUID:           uuid.MustParse(setup.convID),
+		userID:                setup.user1,
+		identity:              setup.identity(t, setup.user1),
+		membershipIncarnation: membershipIncarnation(t, setup.db, setup.user2, setup.user1),
+		content:               "Y2lwaGVydGV4dA==",
+		keyVersion:            1,
+	})
+	require.Equal(t, errMsgFailedSaveMessage, errMsg)
+	seen, err := hook.Report()
+	require.NoError(t, err)
+	require.Equal(t, 1, seen, "must reach the activity write")
+	// The one-shot fault must have fired at Commit, not an earlier refusal.
+	probe, err := wrappedDB.Begin()
+	require.NoError(t, err)
+	require.NoError(t, probe.Commit())
+
+	var messages, activityRecords int
+	require.NoError(t, setup.db.QueryRow(`SELECT count(*) FROM messages WHERE channel_id = $1`, setup.convID).Scan(&messages))
+	require.NoError(t, setup.db.QueryRow(
+		`SELECT count(*) FROM server_member_activity WHERE server_id = $1 AND user_id = $2`,
+		setup.user2, setup.user1,
+	).Scan(&activityRecords))
+	assert.Zero(t, messages, "the injected commit failure must roll back the message")
+	assert.Zero(t, activityRecords, "the attempted activity record must roll back with the message")
 }
 
 func TestHandleMessage_TimedOutDuringPermissionCheckRejected(t *testing.T) {
