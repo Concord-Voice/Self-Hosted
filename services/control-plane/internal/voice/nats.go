@@ -28,6 +28,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/roomplacement"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serveractivity"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -3975,7 +3976,7 @@ func (s *NATSSubscriber) upsertServerVoiceParticipant(
 	admission *voiceJoinedAdmission,
 ) (serverVoiceMutationResult, error) {
 	mutationResult, applied, claimStatus, err := s.mutateServerVoiceParticipant(
-		ctx, uuid.Nil, channelID, senderID, eventAt, admission, false,
+		ctx, uuid.Nil, channelID, senderID, eventAt, admission, false, false,
 	)
 	if err != nil || !applied {
 		return mutationResult, err
@@ -3991,6 +3992,7 @@ func (s *NATSSubscriber) mutateServerVoiceParticipant(
 	eventAt time.Time,
 	admission *voiceJoinedAdmission,
 	loadMetadata bool,
+	recordServerActivity bool,
 ) (serverVoiceMutationResult, bool, voiceLifecycleClaimStatus, error) {
 	var mutationResult serverVoiceMutationResult
 	applied, claimStatus, err := s.withVoiceLifecycleClaimStatus(
@@ -4011,6 +4013,12 @@ func (s *NATSSubscriber) mutateServerVoiceParticipant(
 			)
 			if mutationErr != nil {
 				return false, mutationErr
+			}
+			if mutationResult.applied && serverID != uuid.Nil && recordServerActivity &&
+				(mutationResult.added || mutationResult.reclaimed) {
+				if err := serveractivity.RecordCurrentTx(ctx, tx, serverID.String(), senderID.String()); err != nil {
+					return false, fmt.Errorf("record server member voice activity: %w", err)
+				}
 			}
 			if mutationResult.applied && serverID != uuid.Nil &&
 				(loadMetadata || admission != nil || mutationResult.added || mutationResult.reclaimed || claimStatus == voiceLifecycleDuplicate) {
@@ -6800,9 +6808,10 @@ func (s *NATSSubscriber) handleServerVoiceJoined(
 	result, activityErr := s.applyServerHeartbeatParticipant(
 		ctx, room.serverUUID, channelID, senderID, eventAt,
 		serverHeartbeatParticipantMutationConfig{
-			previous:     previousServerVoiceScope{scope: oldScope, serverID: oldServerID, exists: hasOldScope},
-			admission:    admission,
-			loadMetadata: true,
+			previous:             previousServerVoiceScope{scope: oldScope, serverID: oldServerID, exists: hasOldScope},
+			admission:            admission,
+			loadMetadata:         true,
+			recordServerActivity: true,
 		},
 	)
 	if errors.Is(activityErr, errServerVoiceParticipantLimit) {
@@ -8947,9 +8956,10 @@ type previousServerVoiceScope struct {
 }
 
 type serverHeartbeatParticipantMutationConfig struct {
-	previous     previousServerVoiceScope
-	admission    *voiceJoinedAdmission
-	loadMetadata bool
+	previous             previousServerVoiceScope
+	admission            *voiceJoinedAdmission
+	loadMetadata         bool
+	recordServerActivity bool
 }
 
 func (s *NATSSubscriber) applyServerHeartbeatParticipant(
@@ -8974,7 +8984,7 @@ func (s *NATSSubscriber) applyServerHeartbeatParticipant(
 		)
 		applyMutation := func() (bool, error) {
 			mutationResult, mutationApplied, claimStatus, mutationErr = s.mutateServerVoiceParticipant(
-				mutationCtx, serverID, channelID, participantID, eventAt, config.admission, config.loadMetadata,
+				mutationCtx, serverID, channelID, participantID, eventAt, config.admission, config.loadMetadata, config.recordServerActivity,
 			)
 			// A commit error can leave the database outcome indeterminate. Fence
 			// that result too so terminal delivery retries rather than crossing it.

@@ -58,13 +58,14 @@ const (
 
 // Handler handles member-related requests
 type Handler struct {
-	db       *sql.DB
-	log      *logger.Logger
-	redis    *redis.Client
-	hub      *websocket.Hub
-	resolver *rbac.Resolver
-	audit    *rbac.AuditWriter
-	rotator  *keyrotation.Rotator
+	db            *sql.DB
+	log           *logger.Logger
+	redis         *redis.Client
+	hub           *websocket.Hub
+	prunePresence prunePresenceGuard
+	resolver      *rbac.Resolver
+	audit         *rbac.AuditWriter
+	rotator       *keyrotation.Rotator
 	// authority is the shared RBAC channel-fence coordinator. It is injected
 	// from router construction so membership removal uses the same epoch rail
 	// and lock domain as category and role authority mutations.
@@ -150,13 +151,14 @@ func (h *Handler) HasAuditWriter() bool {
 // NewHandler creates a new member handler
 func NewHandler(db *sql.DB, log *logger.Logger, redisClient *redis.Client, hub *websocket.Hub, resolver *rbac.Resolver, audit *rbac.AuditWriter) *Handler {
 	return &Handler{
-		db:       db,
-		log:      log,
-		redis:    redisClient,
-		hub:      hub,
-		resolver: resolver,
-		audit:    audit,
-		rotator:  keyrotation.NewRotator(db, log, resolver.CanDistributeChannelKeyTx, websocket.KeyRevocationBroadcaster(hub)),
+		db:            db,
+		log:           log,
+		redis:         redisClient,
+		hub:           hub,
+		prunePresence: hub,
+		resolver:      resolver,
+		audit:         audit,
+		rotator:       keyrotation.NewRotator(db, log, resolver.CanDistributeChannelKeyTx, websocket.KeyRevocationBroadcaster(hub)),
 	}
 }
 
@@ -1148,6 +1150,8 @@ func (h *Handler) broadcastClearedMemberBadge(ctx context.Context, user *models.
 
 // removalFenceRequest is execRemovalFenceTx's input, mirroring banFenceRequest.
 type removalFenceRequest struct {
+	// Only set for a selected target of an already claimed, non-purging preview.
+	pruneID         string
 	serverID        string
 	targetUserID    string
 	actorID         string
@@ -1173,6 +1177,16 @@ func (h *Handler) execRemovalFenceTx(ctx context.Context, req removalFenceReques
 		if err := h.prepareRemovalFenceTx(ctx, tx, req, &fence); err != nil {
 			return err
 		}
+		var sealPrune func() bool
+		if req.pruneID != "" {
+			seal, release, err := h.guardPruneTx(ctx, tx, req)
+			sealPrune = seal
+			if err != nil {
+				return err
+			}
+			// Complete commits before this callback returns.
+			defer release()
+		}
 		plan, captureErr := presencehook.Capture(ctx, h.graphPresence, tx, spec)
 		if captureErr != nil {
 			return fmt.Errorf("capture member removal presence: %w", captureErr)
@@ -1182,6 +1196,11 @@ func (h *Handler) execRemovalFenceTx(ctx context.Context, req removalFenceReques
 			return fmt.Errorf("%s: %w", msg, err)
 		}
 
+		// Capture may wait. Check again at the mutation boundary in case a
+		// visible transition or writer failure was published while waiting.
+		if req.pruneID != "" && h.prunePresence.IsUserVisiblyOnline(uuid.MustParse(targetUserID)) {
+			return abandon(errPruneChanged, "member prune readiness changed")
+		}
 		queries := []string{
 			// FIRST audience-destroying write after capture.
 			`DELETE FROM server_members WHERE server_id = $1 AND user_id = $2`,
@@ -1217,7 +1236,16 @@ func (h *Handler) execRemovalFenceTx(ctx context.Context, req removalFenceReques
 			return abandon(auditErr, "write member removal audit")
 		}
 		fence.auditReceipt = receipt
-
+		if req.pruneID != "" {
+			if err := recordPruneRemovalTx(ctx, tx, req); err != nil {
+				return abandon(err, "record member prune receipt")
+			}
+			// Roll back all provisional writes if the member became visible
+			// while we were performing the removal, including a short session.
+			if sealPrune == nil || !sealPrune() {
+				return abandon(errPruneChanged, "member presence changed during removal")
+			}
+		}
 		return presencehook.Complete(ctx, h.graphPresence, tx, plan)
 	})
 	return fence, err
@@ -1508,6 +1536,50 @@ func (h *Handler) removalFenceRequest(
 	return req, ok
 }
 
+// completeMemberRemoval runs the same ordered post-commit deauthorization
+// for leave, kick and each individually authorized prune target.
+func (h *Handler) completeMemberRemoval(ctx context.Context, fenceReq removalFenceRequest, fence memberAuthorityFence) string {
+	serverID, targetUserID, userID := fenceReq.serverID, fenceReq.targetUserID, fenceReq.actorID
+	serverUUID, targetUUID := uuid.MustParse(serverID), uuid.MustParse(targetUserID)
+	// Committed, so the gate settles and the audit receipt confirms now.
+	h.settleModerationGate(ctx, fence.gateOutcome, fenceReq.confirm, userID)
+	fence.auditReceipt.Confirm(ctx)
+	action := "removed"
+	if userID == targetUserID {
+		action = "left"
+	}
+
+	memberRemoved := websocket.OutgoingMessage{
+		Type: "member_removed",
+		Data: map[string]interface{}{
+			"server_id": serverID,
+			"user_id":   targetUserID,
+		},
+	}
+
+	// CV-CAN-027: deliver member_removed and then evict the removed member from the
+	// server-level WS subscription set in the SAME serialized hub operation. This
+	// orders the eviction AFTER the member_removed delivery (so they still receive
+	// their own removal event) and BEFORE the key-revocation fanout below (a later
+	// broadcast on the same channel), so they no longer receive key_revocation or any
+	// later server broadcast. Membership is already deleted at this point.
+	h.hub.BroadcastToServerAndPrune(serverUUID, memberRemoved, targetUUID)
+	if len(fence.rotations) > 0 {
+		h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, serverID, fence.channelIDs, nil, fence.rotations, fence.deniedByChannel)
+	}
+
+	// CV-CAN-007 (review P1): membership is now deleted — recheck the removed
+	// member's voice presence so the media plane evicts them (the fresh resolve
+	// returns ErrNotMember -> voice.enforce.disconnect) instead of letting them
+	// publish on the stale join-time snapshot until they voluntarily leave.
+	h.recheckVoiceUser(serverID, targetUserID)
+	h.invalidateMemberPermissions(serverID, targetUserID, "removed")
+	h.broadcastClearedMemberBadge(ctx, fence.clearedBadgeUser)
+	h.log.Info("Member "+action, "server_id", serverID, "target_user", targetUserID, "by_user", userID)
+
+	return action
+}
+
 // RemoveMember removes a member from a server (kick or leave)
 func (h *Handler) RemoveMember(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -1517,10 +1589,6 @@ func (h *Handler) RemoveMember(c *gin.Context) {
 	}
 	purgeCtx, purgeCancel := context.WithTimeout(c.Request.Context(), purgeOnModerationTimeout)
 	defer purgeCancel()
-
-	// moderationTarget parsed and canonicalized both IDs above.
-	serverUUID := uuid.MustParse(serverID)
-	targetUUID := uuid.MustParse(targetUserID)
 
 	var req RemoveMemberRequest
 	if !bindOptionalBody(c, &req) { // #1353 optional body; empty OK, malformed rejected
@@ -1571,42 +1639,7 @@ func (h *Handler) RemoveMember(c *gin.Context) {
 			return
 		}
 	}
-	// Committed, so the gate settles and the audit receipt confirms now.
-	h.settleModerationGate(c.Request.Context(), fence.gateOutcome, fenceReq.confirm, userID)
-	fence.auditReceipt.Confirm(c.Request.Context())
-	action := "removed"
-	if auth.isSelfRemoval {
-		action = "left"
-	}
-
-	memberRemoved := websocket.OutgoingMessage{
-		Type: "member_removed",
-		Data: map[string]interface{}{
-			"server_id": serverID,
-			"user_id":   targetUserID,
-		},
-	}
-
-	// CV-CAN-027: deliver member_removed and then evict the removed member from the
-	// server-level WS subscription set in the SAME serialized hub operation. This
-	// orders the eviction AFTER the member_removed delivery (so they still receive
-	// their own removal event) and BEFORE the key-revocation fanout below (a later
-	// broadcast on the same channel), so they no longer receive key_revocation or any
-	// later server broadcast. Membership is already deleted at this point.
-	h.hub.BroadcastToServerAndPrune(serverUUID, memberRemoved, targetUUID)
-	if len(fence.rotations) > 0 {
-		h.authority.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, fence.channelIDs, nil, fence.rotations, fence.deniedByChannel)
-	}
-
-	// CV-CAN-007 (review P1): membership is now deleted — recheck the removed
-	// member's voice presence so the media plane evicts them (the fresh resolve
-	// returns ErrNotMember -> voice.enforce.disconnect) instead of letting them
-	// publish on the stale join-time snapshot until they voluntarily leave.
-	h.recheckVoiceUser(serverID, targetUserID)
-	h.invalidateMemberPermissions(serverID, targetUserID, "removed")
-	h.broadcastClearedMemberBadge(c.Request.Context(), fence.clearedBadgeUser)
-	h.log.Info("Member "+action, "server_id", serverID, "target_user", targetUserID, "by_user", userID)
-
+	action := h.completeMemberRemoval(c.Request.Context(), fenceReq, fence)
 	resp := gin.H{"message": "Member " + action + " successfully"}
 	// #1353: additive purge applies ONLY to a moderator removal, never a self-leave
 	// (no moderation intent — a user leaving must not bulk-wipe their own history).

@@ -22,6 +22,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/klipy"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/memberactivity"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
@@ -219,6 +220,14 @@ type Hub struct {
 	// Optional trusted-side activity observer. It receives only first-client and
 	// last-client transitions for each user and must not perform blocking I/O.
 	activityObserver UserActivityObserver
+
+	// memberActivity receives only public Online/DND observations. Its state is
+	// deliberately separate from hiddenPresence so moderation never consults a
+	// private/invisible status.
+	memberActivityMu sync.Mutex
+	memberActivity   *memberactivity.Service
+	memberVisible    map[uuid.UUID]bool
+	memberPruneGuard map[uuid.UUID]*memberPruneReservation
 
 	// Mutex protecting maps accessed from outside the Run goroutine
 	mu sync.RWMutex
@@ -821,6 +830,8 @@ func newHub(db *sql.DB, redisClient *redis.Client, opsCounters ...OpsCounter) *H
 		familySnapshotByUser:         make(map[uuid.UUID]map[uuid.UUID]uuid.UUID),
 		lastInboundAt:                make(map[uuid.UUID]time.Time),
 		hiddenPresence:               make(map[uuid.UUID]string),
+		memberVisible:                make(map[uuid.UUID]bool),
+		memberPruneGuard:             make(map[uuid.UUID]*memberPruneReservation),
 		presenceRecovery:             make(map[uuid.UUID]presenceRecoveryState),
 		channelSubscriptions:         make(map[uuid.UUID]map[uuid.UUID]bool),
 		usernames:                    make(map[uuid.UUID]string),
@@ -896,6 +907,108 @@ func (h *Hub) ConnectionCount() int {
 func (h *Hub) ConnectedUserCount() int {
 	_, users := h.ConnectionCounts()
 	return users
+}
+
+// SetMemberActivityService binds the optional moderation aggregate recorder.
+func (h *Hub) SetMemberActivityService(service *memberactivity.Service) {
+	if h == nil {
+		return
+	}
+	h.memberActivityMu.Lock()
+	h.memberActivity = service
+	h.memberActivityMu.Unlock()
+}
+
+// MemberPruningReady reports local lease and visible-online continuity readiness.
+func (h *Hub) MemberPruningReady() bool {
+	if h == nil {
+		return false
+	}
+	h.memberActivityMu.Lock()
+	service := h.memberActivity
+	h.memberActivityMu.Unlock()
+	return service != nil && service.PruningReady(memberactivity.BasisVisibleOnline)
+}
+
+// IsUserVisiblyOnline is a fail-closed moderation guard, never a peer presence read.
+func (h *Hub) IsUserVisiblyOnline(userID uuid.UUID) bool {
+	if h == nil {
+		return true
+	}
+	h.memberActivityMu.Lock()
+	service := h.memberActivity
+	visible := h.memberVisible[userID]
+	h.memberActivityMu.Unlock()
+	return service == nil || !service.PruningReady(memberactivity.BasisVisibleOnline) || visible || service.VisibleObservationPending(userID)
+}
+
+type memberPruneReservation struct {
+	changed bool
+	sealed  bool
+}
+
+// GuardMemberPrune reserves an offline user. Public transitions during the
+// removal transaction invalidate the reservation, even if a subsequent
+// disconnect has already been flushed. Seal is the ordering point immediately
+// before commit. A later transition is ordered after removal. Never make the
+// hub's Run goroutine wait on the database or post-commit delivery.
+func (h *Hub) GuardMemberPrune(userID uuid.UUID) (seal func() bool, release func(), ok bool) {
+	if h == nil {
+		return nil, nil, false
+	}
+	h.memberActivityMu.Lock()
+	defer h.memberActivityMu.Unlock()
+	service := h.memberActivity
+	if service == nil || h.memberPruneGuard[userID] != nil || !service.PruningReady(memberactivity.BasisVisibleOnline) || h.memberVisible[userID] || service.VisibleObservationPending(userID) {
+		return nil, nil, false
+	}
+	if h.memberPruneGuard == nil {
+		h.memberPruneGuard = make(map[uuid.UUID]*memberPruneReservation)
+	}
+	r := &memberPruneReservation{}
+	h.memberPruneGuard[userID] = r
+	seal = func() bool {
+		h.memberActivityMu.Lock()
+		defer h.memberActivityMu.Unlock()
+		if h.memberPruneGuard[userID] != r || r.changed || r.sealed || h.memberActivity != service || !service.PruningReady(memberactivity.BasisVisibleOnline) || service.VisibleObservationPending(userID) {
+			return false
+		}
+		r.sealed = true
+		return true
+	}
+	release = func() {
+		h.memberActivityMu.Lock()
+		defer h.memberActivityMu.Unlock()
+		if h.memberPruneGuard[userID] == r {
+			delete(h.memberPruneGuard, userID)
+		}
+	}
+	return seal, release, true
+}
+
+func (h *Hub) notePublicMemberPresence(userID uuid.UUID, visible bool, at time.Time) {
+	h.memberActivityMu.Lock()
+	if h.memberVisible == nil {
+		h.memberVisible = make(map[uuid.UUID]bool)
+	}
+	wasVisible := h.memberVisible[userID]
+	if r := h.memberPruneGuard[userID]; r != nil && !r.sealed && (visible || wasVisible) {
+		r.changed = true
+	}
+	if visible {
+		h.memberVisible[userID] = true
+	} else {
+		// Do not retain an ever-growing false-state map for departed users.
+		delete(h.memberVisible, userID)
+	}
+	service := h.memberActivity
+	// Keep state and its pending write inseparable to the prune guard.
+	defer h.memberActivityMu.Unlock()
+	// The final observation closes a public interval. A hidden-only interval has
+	// no prior visible state, so it never reaches the recorder.
+	if service != nil && (visible || wasVisible) {
+		service.RecordVisible(userID, at)
+	}
 }
 
 // SetActivityObserver installs the trusted-side distinct-user activity sink.
@@ -4803,6 +4916,9 @@ func (h *Hub) handleVisiblePresenceHeartbeat(ctx context.Context, key string, us
 		recovery := presenceRecoveryState{status: status}
 		recovery.pending = !h.refreshPresenceTTL(ctx, key, userID)
 		h.setPresenceRecovery(userID, recovery)
+		if !recovery.pending {
+			h.notePublicMemberPresence(userID, true, time.Now())
+		}
 		return
 	}
 	if selfStatus == statusInvisible {
@@ -8047,6 +8163,12 @@ func (h *Hub) presenceFanout(
 			return
 		}
 	}
+	visible := isVisibleStatus(status)
+	if _, hidden := h.hiddenPresence[userID]; hidden {
+		visible = false
+	}
+	// This is reached only after the audience computation and suppression gate.
+	h.notePublicMemberPresence(userID, visible, time.Unix(timestamp, 0))
 	h.enqueuePresenceForAudience(audience, userID, data, selfData, dispatchSeq)
 }
 

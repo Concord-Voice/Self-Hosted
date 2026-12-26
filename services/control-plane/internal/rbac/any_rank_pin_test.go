@@ -91,7 +91,7 @@ func TestAnyRankPermissions_ApplyCommentNamesNoNamedBit(t *testing.T) {
 
 	m := regexp.MustCompile(`Undefined bits (.+?) pass through`).FindStringSubmatch(doc)
 	require.Len(t, m, 2, "the Apply comment names its undefined bits: %q", doc)
-	assert.Equal(t, "31–32 and 38–61", m[1])
+	assert.Equal(t, "31–32 and 39–61", m[1])
 
 	undefined := map[int]bool{}
 	for _, part := range strings.Split(m[1], " and ") {

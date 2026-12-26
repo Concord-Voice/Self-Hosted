@@ -31,6 +31,11 @@ type Handler struct {
 	// Set by the router from the dangerous-action boot guard's own predicate.
 	// See SetMFAEnforcedDangerousActions.
 	mfaEnforcedDangerousActions bool
+	// memberManagement is the version of the member-management reader routes
+	// proven usable by the router. Zero omits the feature for an older or
+	// partially migrated deployment; pruning availability travels per basis in
+	// the management response.
+	memberManagement int
 }
 
 // NewHandler creates a capabilities handler. No logger: the handler is a pure
@@ -69,6 +74,13 @@ func (h *Handler) SetChunkedAttachmentUpload(v bool) {
 // believe the toggle protects anything, so it says nothing it has not proved.
 func (h *Handler) SetMFAEnforcedDangerousActions(v bool) {
 	h.mfaEnforcedDangerousActions = v
+}
+
+// SetMemberManagement records the version of the member-management surface
+// that this process can serve. Zero deliberately omits the capability; pruning
+// remains independently gated by the management response's prune_bases.
+func (h *Handler) SetMemberManagement(version int) {
+	h.memberManagement = version
 }
 
 // ServerInfo identifies the server and its deployment type.
@@ -114,6 +126,9 @@ type FeaturesInfo struct {
 	MaxMembersPerServer      int    `json:"maxMembersPerServer"`
 	EntitlementMode          string `json:"entitlementMode"`
 	ActivityHistorySupported *bool  `json:"activityHistorySupported,omitempty"`
+	// MemberManagement is the version of the server member-management API.
+	// Omission is reserved for older deployments that cannot serve its routes.
+	MemberManagement int `json:"memberManagement,omitempty"`
 	// Whether the chunked attachment upload session (#2157 PR 2) is reachable.
 	// NOT omitempty: an explicit false is the useful answer for a deployment
 	// without object storage, and a client that fails closed on a missing field
@@ -245,6 +260,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			MaxMembersPerServer:             maxMembersPerServer,
 			EntitlementMode:                 entitlementMode,
 			ActivityHistorySupported:        activityHistorySupported(h.cfg),
+			MemberManagement:                h.memberManagement,
 			ChunkedAttachmentUpload:         h.chunkedAttachmentUpload,
 			PurgeKeepsPinned:                true,
 			ExpirationPinnedPolicySupported: true,

@@ -89,9 +89,16 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000266)
+## Existing Migrations (000001–000267)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
+
+
+### Member management
+
+| # | Name | Tables/Changes |
+| --- | --- | --- |
+| 000267 | server_member_management | Adds membership-bound activity aggregates, coverage markers, and bounded prune preview and receipt tables. Its down migration refuses while any managed data remains. See [member activity and pruning rollout](../../../docs/runbooks/member-activity-pruning.md). |
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
