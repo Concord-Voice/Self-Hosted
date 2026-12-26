@@ -190,6 +190,7 @@ func isValidEmoji(s string) bool {
 type messageContext struct {
 	channelID      string // server-channel messages
 	serverID       string // server-channel messages
+	channelType    string // server-channel messages
 	isNSFW         bool   // server-channel messages
 	conversationID string // DM messages
 	isDM           bool
@@ -206,11 +207,11 @@ func (h *Handler) lookupMessageContext(c *gin.Context, messageID, userID string)
 
 	// Try server-channel messages first.
 	err := h.db.QueryRow(`
-		SELECT m.channel_id, c.server_id, c.is_nsfw
+		SELECT m.channel_id, c.server_id, c.type, c.is_nsfw
 		FROM messages m
 		INNER JOIN channels c ON m.channel_id = c.id
 		WHERE m.id = $1
-	`, messageID).Scan(&ctx.channelID, &ctx.serverID, &ctx.isNSFW)
+	`, messageID).Scan(&ctx.channelID, &ctx.serverID, &ctx.channelType, &ctx.isNSFW)
 	if err == nil {
 		// Check server membership.
 		var exists bool
@@ -709,14 +710,18 @@ func (h *Handler) GetReactions(c *gin.Context) {
 	}
 	channelID, serverID := mctx.channelID, mctx.serverID
 
-	// Check PermReadMessageHistory
-	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, channelID, rbac.PermReadMessageHistory)
+	// Require both the channel type's view bit and PermReadMessageHistory.
+	perms, permErr := h.resolver.GetEffectivePermissions(c.Request.Context(), serverID, userID, channelID)
 	if permErr != nil {
+		if errors.Is(permErr, rbac.ErrNotMember) {
+			c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+			return
+		}
 		h.log.Error(errMsgFailedCheckPerms, "error", permErr)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFetchReactions})
 		return
 	}
-	if !hasPerm {
+	if !rbac.CanReadChannelContent(perms, mctx.channelType) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return
 	}

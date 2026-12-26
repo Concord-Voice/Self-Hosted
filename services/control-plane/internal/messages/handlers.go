@@ -223,7 +223,8 @@ func (h *Handler) enforceChannelNSFWAccess(c *gin.Context, q age.QueryRower, use
 	return true
 }
 
-// checkChannelAccess validates channel ID, checks membership, and verifies PermReadMessageHistory.
+// checkChannelAccess validates channel ID, checks membership, and verifies both
+// the channel type's view bit and PermReadMessageHistory on one resolved value.
 // Returns (serverID, ok). On failure, writes the JSON error to c.
 func (h *Handler) checkChannelAccess(c *gin.Context, channelID, userID string) (string, bool) {
 	if _, err := uuid.Parse(channelID); err != nil {
@@ -231,13 +232,13 @@ func (h *Handler) checkChannelAccess(c *gin.Context, channelID, userID string) (
 		return "", false
 	}
 
-	var serverID string
+	var serverID, channelType string
 	var isNSFW bool
 	err := h.db.QueryRow(`
-		SELECT c.server_id, c.is_nsfw FROM channels c
+		SELECT c.server_id, c.type, c.is_nsfw FROM channels c
 		INNER JOIN server_members sm ON c.server_id = sm.server_id
 		WHERE c.id = $1 AND sm.user_id = $2
-	`, channelID, userID).Scan(&serverID, &isNSFW)
+	`, channelID, userID).Scan(&serverID, &channelType, &isNSFW)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotMember})
 		return "", false
@@ -248,13 +249,17 @@ func (h *Handler) checkChannelAccess(c *gin.Context, channelID, userID string) (
 		return "", false
 	}
 
-	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, channelID, rbac.PermReadMessageHistory)
+	perms, permErr := h.resolver.GetEffectivePermissions(c.Request.Context(), serverID, userID, channelID)
 	if permErr != nil {
+		if errors.Is(permErr, rbac.ErrNotMember) {
+			c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+			return "", false
+		}
 		h.log.Error(errMsgFailedCheckPerms, "error", permErr)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchMessages})
 		return "", false
 	}
-	if !hasPerm {
+	if !rbac.CanReadChannelContent(perms, channelType) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return "", false
 	}
