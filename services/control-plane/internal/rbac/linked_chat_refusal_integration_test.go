@@ -517,7 +517,7 @@ func TestReplaceCategoryOverridesForChannelsTx_SkipsLinkedChat(t *testing.T) {
 	tx, err := f.ts.DB.Begin()
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
-	require.NoError(t, rbac.ReplaceCategoryOverridesForChannelsTx(context.Background(), tx, f.categoryID, []string{f.voiceID, f.chatID}))
+	require.NoError(t, rbac.ReplaceCategoryOverridesForChannelsTx(context.Background(), tx, f.categoryID, []string{f.voiceID, f.chatID}, rbac.PermAdministrator))
 	require.NoError(t, tx.Commit())
 
 	assert.Equal(t, []string{sendMessagesDenyRow()}, f.overrideRows(t, f.voiceID), "CONTROL: the voice channel got the copy")
