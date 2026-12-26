@@ -246,13 +246,17 @@ func TestReplaceCategoryOverridesForChannelsTx_ReplacesChildRows(t *testing.T) {
 	_, ts := setupResolver(t)
 	owner := ts.CreateTestUser(t, "category-owner"+uuid.NewString()[:8])
 	target := ts.CreateTestUser(t, "category-target"+uuid.NewString()[:8])
+	outside := ts.CreateTestUser(t, "category-outside"+uuid.NewString()[:8])
 	serverID := ts.CreateTestServer(t, owner.ID, "category-replace")
+	ts.AddMemberToServer(t, serverID, target.ID, "member")
 	categoryID := uuid.NewString()
 	channelID := ts.CreateTestChannel(t, serverID, "category-channel")
 	roleID := uuid.NewString()
 	_, err := ts.DB.Exec(`INSERT INTO channel_groups (id, server_id, name, position) VALUES ($1, $2, 'category', 0)`, categoryID, serverID)
 	require.NoError(t, err)
 	_, err = ts.DB.Exec(`INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny) VALUES ($1, $2, 'user', $3, $4, 0)`, uuid.NewString(), categoryID, target.ID, int64(rbac.PermViewTextChannels))
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny) VALUES ($1, $2, 'user', $3, $4, 0)`, uuid.NewString(), categoryID, outside.ID, int64(rbac.PermViewTextChannels))
 	require.NoError(t, err)
 	_, err = ts.DB.Exec(`INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny) VALUES ($1, $2, 'role', $3, 0, $4)`, uuid.NewString(), channelID, roleID, int64(rbac.PermSendMessages))
 	require.NoError(t, err)
@@ -269,6 +273,10 @@ func TestReplaceCategoryOverridesForChannelsTx_ReplacesChildRows(t *testing.T) {
 	assert.Equal(t, target.ID, targetID)
 	assert.Equal(t, int64(rbac.PermViewTextChannels), allow)
 	assert.Zero(t, deny)
+
+	var outsideCopies int
+	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1 AND target_type = 'user' AND target_id = $2`, channelID, outside.ID).Scan(&outsideCopies))
+	assert.Zero(t, outsideCopies, "a category user target outside the parent server is never copied")
 }
 
 func TestHasPermissionAdministratorBypass(t *testing.T) {

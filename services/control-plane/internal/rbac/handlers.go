@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfaenforce"
@@ -79,6 +80,7 @@ var (
 	errManageChannelsDenied            = errors.New("current actor lacks manage channels")
 	errRolePermissionDenied            = errors.New("current actor lacks role mutation permission")
 	errForeignRoleTarget               = errors.New("override target role does not belong to server")
+	errInvalidOverrideTarget           = errors.New("override target user is not a server member")
 )
 
 // resolveManageChannelsTx revalidates a channel-configuration writer's actor
@@ -2546,6 +2548,9 @@ func (h *Handler) GetAuditLog(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidServerID})
 		return
 	}
+	if h.serveAuditPage(c, serverID) {
+		return
+	}
 
 	// Parse pagination params
 	limit := 50
@@ -2652,6 +2657,9 @@ func (h *Handler) ListChannelOverrides(c *gin.Context) {
 		return
 	}
 
+	if h.serveChannelOverridePage(c, serverID, channelID, userID) {
+		return
+	}
 	// One read-only REPEATABLE READ snapshot whose first statement re-reads
 	// the channel, so a channel deleted after the lookup above is a 404, not
 	// an empty list. The type it reads selects the catalog set the response
@@ -2877,6 +2885,10 @@ func (h *Handler) respondChannelOverrideWriteError(c *gin.Context, serverID, cha
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 	case errors.As(err, &anyRank):
 		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
+	case errors.Is(err, ErrOverrideTargetLimit):
+		collection.LimitError(c, "channel_overrides", OverrideTargetLimit)
+	case errors.Is(err, errInvalidOverrideTarget):
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidTarget})
 	case errors.Is(err, errForeignRoleTarget):
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgForeignRoleTarget})
 	case errors.Is(err, errLinkedVoiceChat):
@@ -3081,6 +3093,12 @@ func (h *Handler) channelOverrideAnyRankVerdictTx(
 // allow is written split.
 func writeChannelOverrideTx(ctx context.Context, tx *sql.Tx, req channelOverrideRequest, query string, state *channelOverrideWriteState) error {
 	live, inactive := splitAnyRank(req.request.Allow)
+	if err := validateOverrideTargetTx(ctx, tx, req.serverID, req.request.TargetType, req.request.TargetID); err != nil {
+		return err
+	}
+	if err := EnsureChannelOverrideCapacityTx(ctx, tx, req.channelID, req.request.TargetType, req.request.TargetID); err != nil {
+		return err
+	}
 	err := tx.QueryRowContext(ctx, query,
 		state.override.ID, req.channelID, req.request.TargetType, req.request.TargetID, live, req.request.Deny, req.serverID, inactive,
 	).Scan(&state.override.ID, &state.override.CreatedAt, &state.override.UpdatedAt, &state.isInsert)
@@ -3682,6 +3700,15 @@ func upsertCategoryOverrideRow(
 	state *categoryOverrideWriteState,
 ) error {
 	live, inactive := splitAnyRank(req.Allow)
+	if err := validateOverrideTargetTx(ctx, tx, serverID, req.TargetType, req.TargetID); err != nil {
+		return err
+	}
+	if err := EnsureCategoryOverrideCapacityTx(ctx, tx, categoryID, req.TargetType, req.TargetID); err != nil {
+		return err
+	}
+	if err := checkCategoryPropagationTx(ctx, tx, categoryID, lockedChannelIDs); err != nil {
+		return err
+	}
 	if err := tx.QueryRowContext(ctx, categoryOverrideUpsertQuery,
 		state.override.ID, categoryID, req.TargetType, req.TargetID, live, req.Deny, serverID, inactive,
 	).Scan(&state.override.ID, &state.override.CreatedAt, &state.override.UpdatedAt, &state.isInsert); err != nil {
@@ -3715,6 +3742,10 @@ func (h *Handler) respondCategoryOverrideWriteError(
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 	case errors.As(err, &anyRank):
 		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
+	case errors.Is(err, ErrOverrideTargetLimit):
+		collection.LimitError(c, "category_overrides", OverrideTargetLimit)
+	case errors.Is(err, errInvalidOverrideTarget):
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidTarget})
 	case errors.Is(err, errForeignRoleTarget):
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgForeignRoleTarget})
 	default:
@@ -3882,6 +3913,9 @@ func (h *Handler) ListCategoryOverrides(c *gin.Context) {
 	}
 
 	// allow on the wire is the flag state, the two columns merged
+	if h.serveCategoryOverridePage(c, serverID, categoryID, userID) {
+		return
+	}
 	// (D-P31).
 	query := `
 		SELECT id, category_id, target_type, target_id, allow, inactive_any_rank, deny, created_at, updated_at
@@ -4430,6 +4464,10 @@ func (h *Handler) respondChannelPermissionSyncError(c *gin.Context, req channelS
 		respondAnyRankRequiresAdministrator(c, anyRank.Invalid)
 		return
 	}
+	if req.syncPermissions && errors.Is(err, ErrOverrideTargetLimit) {
+		collection.LimitError(c, "channel_overrides", OverrideTargetLimit)
+		return
+	}
 	if req.syncPermissions && errors.Is(err, errTemporaryChannelOverrideManaged) {
 		c.JSON(http.StatusConflict, gin.H{"error": errMsgTemporaryOverrideManaged})
 		return
@@ -4608,6 +4646,9 @@ func revalidateChannelPermissionSyncTx(ctx context.Context, tx *sql.Tx, serverID
 // it deleted, for the post-commit audit (Phase 4 M4); the caller has already
 // refused with 409 while a move_granted row exists.
 func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID, categoryID string) ([]administratorOverrideStrip, error) {
+	if err := EnsureCategoryOverrideSyncCapacityTx(ctx, tx, categoryID); err != nil {
+		return nil, err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE channels SET sync_permissions = TRUE WHERE id = $1`, channelID); err != nil {
 		return nil, fmt.Errorf("enable channel permission sync: %w", err)
 	}
@@ -4631,6 +4672,11 @@ func replaceChannelOverridesForSyncTx(ctx context.Context, tx *sql.Tx, channelID
 			SELECT 1 FROM roles AS role
 			JOIN channel_groups AS category_group ON category_group.server_id = role.server_id
 			WHERE category_group.id = $2 AND role.id = category.target_id
+		  ))
+		  AND (category.target_type <> 'user' OR EXISTS (
+			SELECT 1 FROM server_members AS member
+			JOIN channel_groups AS category_group ON category_group.server_id = member.server_id
+			WHERE category_group.id = $2 AND member.user_id = category.target_id
 		  ))`, channelID, categoryID,
 		int64(VoiceChannelOverridablePermissions), int64(TextChannelOverridablePermissions)); err != nil {
 		return nil, fmt.Errorf("copy category overrides for sync: %w", err)
@@ -4896,6 +4942,9 @@ func replaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, cate
 	if len(channelIDs) == 0 {
 		return nil, nil
 	}
+	if err := validateCategoryOverrideCopyChildren(channelIDs); err != nil {
+		return nil, err
+	}
 	strips, err := collectAdministratorOverrideRowsTx(ctx, tx, channelIDs)
 	if err != nil {
 		return nil, err
@@ -4921,6 +4970,11 @@ func replaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, cate
 			JOIN channel_groups AS category_group ON category_group.server_id = role.server_id
 			WHERE category_group.id = $2 AND role.id = category.target_id
 		  ))
+		  AND (category.target_type <> 'user' OR EXISTS (
+			SELECT 1 FROM server_members AS member
+			JOIN channel_groups AS category_group ON category_group.server_id = member.server_id
+			WHERE category_group.id = $2 AND member.user_id = category.target_id
+		  ))
 	`, pq.Array(channelIDs), categoryID,
 		int64(VoiceChannelOverridablePermissions), int64(TextChannelOverridablePermissions)); err != nil {
 		return nil, fmt.Errorf("write synced category overrides: %w", err)
@@ -4941,6 +4995,9 @@ var ErrUnauditedAdministratorOverrideDelete = errors.New("category copy would de
 // collected, which would leave the grant's end unaudited (Phase 4 M4). The
 // refusal comes before any DML, so it never relies on the caller's rollback.
 func ReplaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, categoryID string, channelIDs []string) error {
+	if err := EnsureCategoryOverrideSyncCapacityTx(ctx, tx, categoryID); err != nil {
+		return err
+	}
 	strips, err := collectAdministratorOverrideRowsTx(ctx, tx, channelIDs)
 	if err != nil {
 		return err
@@ -4952,6 +5009,23 @@ func ReplaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, cate
 	// locked read on a path whose callers have already deleted every row.
 	_, err = replaceCategoryOverridesForChannelsTx(ctx, tx, categoryID, channelIDs)
 	return err
+}
+
+// validateCategoryOverrideCopyChildren makes each propagation attempt bounded
+// and destination-unique. Callers already hold the exact channel set; a
+// duplicate would otherwise let the unnest copy process one destination twice.
+func validateCategoryOverrideCopyChildren(channelIDs []string) error {
+	if len(channelIDs) > maxChannelAuthorityChannels {
+		return ErrChannelAuthorityChannelLimit
+	}
+	seen := make(map[string]struct{}, len(channelIDs))
+	for _, channelID := range channelIDs {
+		if _, exists := seen[channelID]; exists {
+			return errCategorySyncSetChanged
+		}
+		seen[channelID] = struct{}{}
+	}
+	return nil
 }
 
 // invalidateSyncedChannelCaches applies post-commit effects to the exact child

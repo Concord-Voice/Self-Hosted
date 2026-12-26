@@ -1,0 +1,210 @@
+package channels
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/lib/pq"
+)
+
+const maxChannelGroupsPerServer = 500
+
+var (
+	errGroupCapacity    = errors.New("channel group limit reached")
+	errGroupRevision    = errors.New("channel group order changed")
+	errGroupDestination = errors.New("invalid channel group destination")
+)
+
+// Read a sentinel beyond the movable set. Older, larger collections remain
+// pageable and reducible, but we never renumber only a prefix.
+type rankedGroup struct {
+	id       string
+	position int
+}
+type groupOrder []rankedGroup
+
+func (h *Handler) readGroupOrder(ctx context.Context, tx *sql.Tx, server string) (groupOrder, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,position FROM channel_groups WHERE server_id=$1
+ ORDER BY position,created_at,id LIMIT $2`, server, maxChannelGroupsPerServer+1)
+	if err != nil {
+		return nil, fmt.Errorf("read group ranks: %w", err)
+	}
+	defer h.closeRows(rows, "channel group ranks")
+	var order groupOrder
+	for rows.Next() {
+		var g rankedGroup
+		if err := rows.Scan(&g.id, &g.position); err != nil {
+			return nil, fmt.Errorf("scan group rank: %w", err)
+		}
+		order = append(order, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate group ranks: %w", err)
+	}
+	return order, nil
+}
+
+func (order groupOrder) revision() string {
+	if len(order) > maxChannelGroupsPerServer {
+		return "over-limit"
+	}
+	input := make([]byte, 0, 42*len(order))
+	for _, g := range order {
+		input = strconv.AppendInt(input, int64(g.position), 10)
+		input = append(input, ':')
+		input = append(input, g.id...)
+		input = append(input, ';')
+	}
+	digest := sha256.Sum256(input)
+	return hex.EncodeToString(digest[:])
+}
+
+// All writers hold the server visibility lock. Only rows whose ordinal
+// actually changed receive a fresh timestamp.
+func (order groupOrder) normalize(ctx context.Context, tx *sql.Tx, server string) error {
+	if len(order) > maxChannelGroupsPerServer {
+		return nil
+	}
+	changed := false
+	ids := make([]string, len(order))
+	for i, g := range order {
+		ids[i] = g.id
+		if i != g.position {
+			changed = true
+			order[i].position = i
+		}
+	}
+	if !changed {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE channel_groups AS g
+ SET position=(r.ord-1)::integer,updated_at=NOW()
+ FROM unnest($2::uuid[]) WITH ORDINALITY AS r(id,ord)
+ WHERE g.server_id=$1 AND g.id=r.id AND g.position IS DISTINCT FROM r.ord-1`, server, pq.Array(ids))
+	if err != nil {
+		return fmt.Errorf("normalize channel group ranks: %w", err)
+	}
+	return nil
+}
+
+func (h *Handler) nextGroupPosition(ctx context.Context, tx *sql.Tx, server string) (int, error) {
+	order, err := h.readGroupOrder(ctx, tx, server)
+	if err != nil {
+		return 0, err
+	}
+	if len(order) >= maxChannelGroupsPerServer {
+		if collection.Enforced(ctx) {
+			return 0, errGroupCapacity
+		}
+		// During transition, an older client can still create groups. Ties at
+		// the last representable rank are resolved by creation time and ID.
+		return maxChannelGroupsPerServer - 1, nil
+	}
+	return len(order), order.normalize(ctx, tx, server)
+}
+
+func (h *Handler) moveGroup(ctx context.Context, tx *sql.Tx, server, id string, req UpdateChannelGroupRequest) (string, error) {
+	rank := req.Position
+	if req.DestinationRank != nil || req.OrderRevision != nil {
+		if rank != nil || req.DestinationRank == nil || req.OrderRevision == nil || *req.OrderRevision == "" {
+			return "", errGroupDestination
+		}
+		rank = req.DestinationRank
+	}
+	if rank == nil {
+		return "", nil
+	}
+	// Legacy PATCH sends an absolute position, sometimes beyond the current
+	// list length. Keep the old interpretation until write enforcement starts.
+	if req.Position != nil && !collection.Enforced(ctx) {
+		if *rank < 0 || *rank >= maxChannelGroupsPerServer {
+			return "", errGroupDestination
+		}
+		return "", nil
+	}
+	order, err := h.readGroupOrder(ctx, tx, server)
+	if err != nil {
+		return "", err
+	}
+	if *rank < 0 || *rank >= len(order) || *rank >= maxChannelGroupsPerServer {
+		return "", errGroupDestination
+	}
+	if len(order) > maxChannelGroupsPerServer {
+		return "", errGroupCapacity
+	}
+	if req.OrderRevision != nil && *req.OrderRevision != order.revision() {
+		return "", errGroupRevision
+	}
+	canonical, err := uuid.Parse(id)
+	if err != nil {
+		return "", errGroupDestination
+	}
+	original := slices.IndexFunc(order, func(g rankedGroup) bool { return g.id == canonical.String() })
+	if original < 0 {
+		return "", sql.ErrNoRows
+	}
+	target := order[original]
+	order = slices.Delete(order, original, original+1)
+	order = slices.Insert(order, *rank, target)
+	if err := order.normalize(ctx, tx, server); err != nil {
+		return "", err
+	}
+	return order.revision(), nil
+}
+
+func (h *Handler) refuseGroupOrder(c *gin.Context, tx *sql.Tx, err error, fault string) {
+	if rb := tx.Rollback(); rb != nil && !errors.Is(rb, sql.ErrTxDone) {
+		h.log.Error(logMsgGroupRollbackFailed, "error", rb)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fault})
+		return
+	}
+	switch {
+	case errors.Is(err, errGroupCapacity):
+		collection.LimitError(c, "channel_groups", maxChannelGroupsPerServer)
+	case errors.Is(err, errGroupDestination):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid channel group rank or revision"})
+	case errors.Is(err, errGroupRevision):
+		c.JSON(http.StatusConflict, gin.H{"error": "Channel group order changed, retry", "code": "order_changed"})
+	case errors.Is(err, sql.ErrNoRows):
+		c.JSON(http.StatusNotFound, gin.H{"error": errChannelGroupNotFound})
+	default:
+		h.log.Error(fault, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fault})
+	}
+}
+
+// The revision and returned rows must describe the same snapshot, including
+// when a move commits between the two queries.
+func (h *Handler) groupSnapshot(ctx context.Context, page collection.Page, server string) ([]collection.Item, string, error) {
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, "", fmt.Errorf("begin group page: %w", err)
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			h.log.Error(logMsgGroupRollbackFailed, "error", err)
+		}
+	}()
+	items, err := h.channelGroupPage(ctx, tx, page, server)
+	if err != nil {
+		return nil, "", err
+	}
+	order, err := h.readGroupOrder(ctx, tx, server)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, "", fmt.Errorf("finish group page: %w", err)
+	}
+	return items, order.revision(), nil
+}

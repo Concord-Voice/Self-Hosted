@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
@@ -37,6 +38,7 @@ import (
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -270,36 +272,54 @@ type dmMessageResponse struct {
 	ExpirationEventPayload json.RawMessage `json:"expiration_event_payload,omitempty"`
 	KeyVersion             int             `json:"key_version"`
 	// Passive S1 metadata. The handler never accepts or writes this field.
-	E2EEFormat  *string                    `json:"e2ee_format,omitempty"`
-	EditedAt    *string                    `json:"edited_at,omitempty"`
-	ExpiresAt   *string                    `json:"expires_at"`
-	CreatedAt   string                     `json:"created_at"`
-	Username    string                     `json:"username"`
-	DisplayName *string                    `json:"display_name,omitempty"`
-	AvatarURL   *string                    `json:"avatar_url,omitempty"`
-	ServerTag   *models.ServerTag          `json:"server_tag,omitempty"`
-	Attachments []models.AttachmentSummary `json:"attachments,omitempty"`
-	Reactions   []models.ReactionSummary   `json:"reactions,omitempty"`
+	E2EEFormat          *string                    `json:"e2ee_format,omitempty"`
+	EditedAt            *string                    `json:"edited_at,omitempty"`
+	ExpiresAt           *string                    `json:"expires_at"`
+	CreatedAt           string                     `json:"created_at"`
+	Username            string                     `json:"username"`
+	DisplayName         *string                    `json:"display_name,omitempty"`
+	AvatarURL           *string                    `json:"avatar_url,omitempty"`
+	ServerTag           *models.ServerTag          `json:"server_tag,omitempty"`
+	Attachments         []models.AttachmentSummary `json:"attachments,omitempty"`
+	Reactions           []models.ReactionSummary   `json:"reactions,omitempty"`
+	ReactionsNextCursor *string                    `json:"reactions_next_cursor,omitempty"`
 }
 
-func (h *Handler) enrichDMReactions(messages []dmMessageResponse, userID string) {
+func (h *Handler) enrichDMReactions(ctx context.Context, messages []dmMessageResponse, userID string, negotiated bool) error {
 	if len(messages) == 0 {
-		return
+		return nil
 	}
 	msgIDs := make([]string, len(messages))
 	for i, m := range messages {
 		msgIDs[i] = m.ID
 	}
+	if negotiated {
+		reactionMap, cursors, err := messagehandlers.LoadNegotiatedDMReactionsForMessages(ctx, h.db, msgIDs, userID)
+		if err != nil {
+			return err
+		}
+		for i := range messages {
+			if reactions, ok := reactionMap[messages[i].ID]; ok {
+				messages[i].Reactions = reactions
+			}
+			if cursor, ok := cursors[messages[i].ID]; ok {
+
+				messages[i].ReactionsNextCursor = &cursor
+			}
+		}
+		return nil
+	}
 	reactionMap, err := messagehandlers.LoadDMReactionsForMessages(h.db, msgIDs, userID)
 	if err != nil {
 		h.log.Error("Failed to load DM reactions", "error", err)
-		return
+		return nil
 	}
 	for i := range messages {
 		if reactions, ok := reactionMap[messages[i].ID]; ok {
 			messages[i].Reactions = reactions
 		}
 	}
+	return nil
 }
 
 // enrichDMAttachments batch-loads and attaches file attachment summaries to DM messages.
@@ -327,19 +347,23 @@ func (h *Handler) enrichDMAttachments(messages []dmMessageResponse) {
 
 // conversationResponse represents a DM conversation in API responses.
 type conversationResponse struct {
-	ID                        string                `json:"id"`
-	IsGroup                   bool                  `json:"is_group"`
-	IsPersonal                bool                  `json:"is_personal"`
-	Name                      *string               `json:"name,omitempty"`
-	IconURL                   *string               `json:"icon_url,omitempty"`
-	CreatedBy                 string                `json:"created_by"`
-	Participants              []participantResponse `json:"participants"`
-	LastMessage               *lastMessageResponse  `json:"last_message,omitempty"`
-	UnreadCount               int                   `json:"unread_count"`
-	ExpirationWindowSeconds   *int                  `json:"expiration_window_seconds"`
-	ExpirationUpdatedAt       *string               `json:"expiration_updated_at"`
-	ExpirationRevision        int64                 `json:"expiration_revision"`
-	ExpirationBackfillPending bool                  `json:"expiration_backfill_pending"`
+	ID           string                `json:"id"`
+	IsGroup      bool                  `json:"is_group"`
+	IsPersonal   bool                  `json:"is_personal"`
+	Name         *string               `json:"name,omitempty"`
+	IconURL      *string               `json:"icon_url,omitempty"`
+	CreatedBy    string                `json:"created_by"`
+	Participants []participantResponse `json:"participants"`
+	LastMessage  *lastMessageResponse  `json:"last_message,omitempty"`
+	// LastMessageDeferred marks a negotiated page item whose preview cannot fit
+	// in the response budget. The complete preview remains available from the
+	// existing authorized message-history route; never slice ciphertext here.
+	LastMessageDeferred       bool    `json:"last_message_deferred,omitempty"`
+	UnreadCount               int     `json:"unread_count"`
+	ExpirationWindowSeconds   *int    `json:"expiration_window_seconds"`
+	ExpirationUpdatedAt       *string `json:"expiration_updated_at"`
+	ExpirationRevision        int64   `json:"expiration_revision"`
+	ExpirationBackfillPending bool    `json:"expiration_backfill_pending"`
 	// ExpirationIncludePinned is the effective include_pinned value E (#3459).
 	ExpirationIncludePinned bool   `json:"expiration_include_pinned"`
 	CreatedAt               string `json:"created_at"`
@@ -381,8 +405,17 @@ type lastMessageResponse struct {
 // GET /dm/conversations
 func (h *Handler) ListConversations(c *gin.Context) {
 	userID := c.GetString("user_id")
+	page, err := collection.Parse(c, collection.Conversations, userID, "", "")
+	if err != nil {
+		collection.BadRequest(c)
+		return
+	}
+	if page.Enabled {
+		h.listConversationsPage(c, userID, page)
+		return
+	}
 
-	conversations, convIDs, err := h.queryConversations(userID)
+	conversations, convIDs, err := h.queryConversations(c.Request.Context(), userID)
 	if err != nil {
 		h.log.Error("Failed to query DM conversations", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
@@ -390,13 +423,17 @@ func (h *Handler) ListConversations(c *gin.Context) {
 	}
 
 	if len(convIDs) > 0 {
-		h.attachParticipants(c.Request.Context(), conversations, convIDs)
+		if err := h.attachParticipants(c.Request.Context(), conversations, convIDs); err != nil {
+			h.log.Error("Failed to attach DM participants", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
+			return
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{"conversations": conversations})
 }
 
-func (h *Handler) queryConversations(userID string) ([]conversationResponse, []string, error) {
+func (h *Handler) queryConversations(ctx context.Context, userID string) ([]conversationResponse, []string, error) {
 	// Both dm_messages subqueries carry hiddenRangeFilter so a receiver-hidden
 	// message (#1352) neither surfaces as the list preview nor inflates the
 	// unread badge for the user who hid it. The concatenated fragment is a
@@ -435,7 +472,7 @@ func (h *Handler) queryConversations(userID string) ([]conversationResponse, []s
 		ORDER BY COALESCE(dm.created_at, dc.created_at) DESC
 	`
 
-	rows, err := h.db.Query(query, userID)
+	rows, err := h.db.QueryContext(ctx, query, userID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -456,6 +493,202 @@ func (h *Handler) queryConversations(userID string) ([]conversationResponse, []s
 		return nil, nil, err
 	}
 	return conversations, convIDs, nil
+}
+
+type conversationPageCandidate struct {
+	id       string
+	sortTime time.Time
+}
+
+// listConversationsPage selects only stable conversation keys before hydrating
+// the requested page. The legacy reader remains deliberately complete while
+// old clients transition to the negotiated collection contract.
+func (h *Handler) listConversationsPage(c *gin.Context, userID string, page collection.Page) {
+	ctx := c.Request.Context()
+	candidates, err := h.selectConversationPage(ctx, userID, page)
+	if err != nil {
+		h.log.Error("Failed to select DM conversation page", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
+		return
+	}
+
+	returned := min(len(candidates), page.Limit)
+	ids := make([]string, returned)
+	for i := range ids {
+		ids[i] = candidates[i].id
+	}
+
+	conversations, err := h.hydrateConversationPage(ctx, userID, ids)
+	if err != nil {
+		h.log.Error("Failed to hydrate DM conversation page", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
+		return
+	}
+	if len(conversations) != len(ids) {
+		h.log.Error("DM conversation visibility changed during page hydration")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
+		return
+	}
+	if len(ids) > 0 {
+		if err := h.attachParticipants(ctx, conversations, ids); err != nil {
+			h.log.Error("Failed to attach paged DM participants", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
+			return
+		}
+	}
+
+	items := make([]collection.Item, 0, len(candidates))
+	for i, conversation := range conversations {
+		sortTime := candidates[i].sortTime
+		items = append(items, collection.Item{
+			Key:   collection.Key{ID: conversation.ID, Time: &sortTime},
+			Value: conversation,
+			Small: conversationWithoutPreview(conversation),
+		})
+	}
+	if len(candidates) > returned {
+		sortTime := candidates[returned].sortTime
+		items = append(items, collection.Item{Key: collection.Key{ID: candidates[returned].id, Time: &sortTime}})
+	}
+
+	if err := page.Render(c, "conversations", nil, items); err != nil {
+		h.log.Error("Failed to render DM conversation page", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
+	}
+}
+
+func conversationWithoutPreview(conversation conversationResponse) conversationResponse {
+	conversation.LastMessage = nil
+	conversation.LastMessageDeferred = true
+	return conversation
+}
+
+func (h *Handler) selectConversationPage(ctx context.Context, userID string, page collection.Page) (candidates []conversationPageCandidate, err error) {
+	//nolint:gosec // G202: concatenated fragments are compile-time constants; all values parameterized.
+	// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query,concord-go-sql-sprintf
+	query := `
+		SELECT dc.id, COALESCE(dm.created_at, dc.created_at) AS sort_time
+		FROM dm_conversations dc
+		INNER JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $1 AND dp.hidden_at IS NULL
+		LEFT JOIN LATERAL (
+			SELECT m.id, m.created_at
+			FROM dm_messages m
+			WHERE m.conversation_id = dc.id ` + hiddenRangeFilter(1) + `
+			ORDER BY m.created_at DESC, m.id DESC
+			LIMIT 1
+		) dm ON TRUE`
+	args := []any{userID}
+	if page.After != nil {
+		if page.After.Time == nil {
+			return nil, errors.New("DM conversation cursor has no sort time")
+		}
+		query += `
+			WHERE (COALESCE(dm.created_at, dc.created_at), dc.id) < ($2, $3::uuid)
+			ORDER BY sort_time DESC, dc.id DESC
+			LIMIT $4`
+		args = append(args, *page.After.Time, page.After.ID, page.Limit+1)
+	} else {
+		query += `
+			ORDER BY sort_time DESC, dc.id DESC
+			LIMIT $2`
+		args = append(args, page.Limit+1)
+	}
+
+	rows, err := h.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("select DM conversation page: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close DM conversation page rows: %w", closeErr)
+		}
+	}()
+
+	candidates = make([]conversationPageCandidate, 0, page.Limit+1)
+	for rows.Next() {
+		var candidate conversationPageCandidate
+		if err := rows.Scan(&candidate.id, &candidate.sortTime); err != nil {
+			return nil, fmt.Errorf("scan DM conversation page row: %w", err)
+		}
+		candidates = append(candidates, candidate)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate DM conversation page rows: %w", err)
+	}
+	return candidates, nil
+}
+
+// hydrateConversationPage loads unbounded fields only for IDs selected by the
+// page query. It repeats current membership visibility so a newly hidden or
+// removed conversation never leaks through the interval between both queries.
+func (h *Handler) hydrateConversationPage(ctx context.Context, userID string, ids []string) (conversations []conversationResponse, err error) {
+	if len(ids) == 0 {
+		return []conversationResponse{}, nil
+	}
+	//nolint:gosec // G202: concatenated fragment is a compile-time constant (hardcoded alias + integer placeholder); all values parameterized.
+	// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query,concord-go-sql-sprintf
+	query := `
+		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by,
+		       dc.expiration_window_seconds, dc.expiration_updated_at, dc.expiration_revision, dc.expiration_backfill_mode IS NOT NULL,
+		       dc.expiration_window_seconds IS NOT NULL AND dc.expiration_include_pinned, dc.created_at,
+		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.type, dm.call_event_payload, dm.key_version, dm.e2ee_format,
+		       att.file_type, att.mime_type,
+		       (SELECT COUNT(*) FROM dm_messages m
+		        WHERE m.conversation_id = dc.id
+		          AND m.created_at > COALESCE(drs.last_read_at, '1970-01-01')
+		          AND m.user_id != $1
+		        ` + hiddenRangeFilter(1) + `
+		       ) AS unread_count
+		FROM dm_conversations dc
+		INNER JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $1 AND dp.hidden_at IS NULL
+		LEFT JOIN dm_read_states drs ON drs.conversation_id = dc.id AND drs.user_id = $1
+		LEFT JOIN LATERAL (
+			SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version, m.e2ee_format
+			FROM dm_messages m
+			WHERE m.conversation_id = dc.id ` + hiddenRangeFilter(1) + `
+			ORDER BY m.created_at DESC, m.id DESC
+			LIMIT 1
+		) dm ON TRUE
+		LEFT JOIN LATERAL (
+			SELECT mf.file_type, mf.mime_type
+			FROM dm_message_attachments ma
+			INNER JOIN media_files mf ON mf.id = ma.file_id
+			WHERE ma.message_id = dm.id AND mf.deleted_at IS NULL
+			ORDER BY ma.position
+			LIMIT 1
+		) att ON TRUE
+		WHERE dc.id = ANY($2::uuid[])`
+	rows, err := h.db.QueryContext(ctx, query, userID, pq.Array(ids))
+	if err != nil {
+		return nil, fmt.Errorf("hydrate DM conversation page: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close hydrated DM conversation rows: %w", closeErr)
+		}
+	}()
+
+	byID := make(map[string]conversationResponse, len(ids))
+	for rows.Next() {
+		conversation, err := h.scanConversationRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan hydrated DM conversation: %w", err)
+		}
+		byID[conversation.ID] = conversation
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate hydrated DM conversations: %w", err)
+	}
+
+	conversations = make([]conversationResponse, 0, len(ids))
+	for _, id := range ids {
+		conversation, ok := byID[id]
+		if !ok {
+			return nil, errors.New("DM conversation disappeared during page hydration")
+		}
+		conversations = append(conversations, conversation)
+	}
+	return conversations, nil
 }
 
 func (h *Handler) scanConversationRow(rows *sql.Rows) (conversationResponse, error) {
@@ -526,7 +759,7 @@ func newLastMessageResponse(row lastMessageRow) *lastMessageResponse {
 	}
 }
 
-func (h *Handler) attachParticipants(ctx context.Context, conversations []conversationResponse, convIDs []string) {
+func (h *Handler) attachParticipants(ctx context.Context, conversations []conversationResponse, convIDs []string) (err error) {
 	type participantEntry struct {
 		convID string
 		idx    int
@@ -545,46 +778,43 @@ func (h *Handler) attachParticipants(ctx context.Context, conversations []conver
 			ON s_badge.id = sm_badge.server_id
 		WHERE dp.conversation_id = ANY($1::uuid[])
 	`
-	uuidArray := "{"
-	for i, id := range convIDs {
-		if i > 0 {
-			uuidArray += ","
-		}
-		uuidArray += id
-	}
-	uuidArray += "}"
-
-	pRows, err := h.db.QueryContext(ctx, pQuery, uuidArray)
+	pRows, err := h.db.QueryContext(ctx, pQuery, pq.Array(convIDs))
 	if err != nil {
-		h.log.Error("Failed to query DM participants", "error", err)
-	} else {
-		defer func() { _ = pRows.Close() }()
-		for pRows.Next() {
-			var convID string
-			var p participantResponse
-			var badgeServerID, tagText, tagIcon, tagColor sql.NullString
-			if err := pRows.Scan(
-				&convID, &p.UserID, &p.Username, &p.DisplayName, &p.AvatarURL, &p.ColorScheme, &p.Role,
-				&badgeServerID, &tagText, &tagIcon, &tagColor,
-			); err != nil {
-				continue
-			}
-			idx := len(participantMap[convID])
-			participantMap[convID] = append(participantMap[convID], p)
-			entries = append(entries, participantEntry{convID: convID, idx: idx})
-			rawTags = append(rawTags, servertag.RawTag{
-				ServerID: badgeServerID.String,
-				Text:     tagText,
-				Icon:     tagIcon,
-				Color:    tagColor,
-			})
+		return fmt.Errorf("query DM participants: %w", err)
+	}
+	defer func() {
+		if closeErr := pRows.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close DM participant rows: %w", closeErr)
 		}
-		if rowsErr := pRows.Err(); rowsErr != nil {
-			h.log.Error("Error iterating DM participants", "error", rowsErr)
+	}()
+	for pRows.Next() {
+		var convID string
+		var participant participantResponse
+		var badgeServerID, tagText, tagIcon, tagColor sql.NullString
+		if err := pRows.Scan(
+			&convID, &participant.UserID, &participant.Username, &participant.DisplayName, &participant.AvatarURL, &participant.ColorScheme, &participant.Role,
+			&badgeServerID, &tagText, &tagIcon, &tagColor,
+		); err != nil {
+			return fmt.Errorf("scan DM participant: %w", err)
 		}
+		idx := len(participantMap[convID])
+		participantMap[convID] = append(participantMap[convID], participant)
+		entries = append(entries, participantEntry{convID: convID, idx: idx})
+		rawTags = append(rawTags, servertag.RawTag{
+			ServerID: badgeServerID.String,
+			Text:     tagText,
+			Icon:     tagIcon,
+			Color:    tagColor,
+		})
+	}
+	if err := pRows.Err(); err != nil {
+		return fmt.Errorf("iterate DM participants: %w", err)
 	}
 
 	filteredTags := servertag.BatchFilterForDisplay(ctx, h.serverTiers, rawTags)
+	if len(filteredTags) != len(entries) {
+		return errors.New("DM participant tag filtering returned an incomplete result")
+	}
 	for i, entry := range entries {
 		participantMap[entry.convID][entry.idx].ServerTag = filteredTags[i]
 	}
@@ -595,6 +825,7 @@ func (h *Handler) attachParticipants(ctx context.Context, conversations []conver
 			conversations[i].Participants = []participantResponse{}
 		}
 	}
+	return nil
 }
 
 // OpenConversationRequest represents a request to open a 1:1 DM.
@@ -2469,6 +2700,10 @@ func (h *Handler) GetMessages(c *gin.Context) {
 	if !validID {
 		return
 	}
+	reactionSummary, validReactionSummary := messagehandlers.ParseReactionSummary(c)
+	if !validReactionSummary {
+		return
+	}
 
 	// This check only shapes the 403. The gate is the participant EXISTS in
 	// each history query below: it is evaluated in the same snapshot as the
@@ -2584,8 +2819,13 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		messages[i].ServerTag = filteredTags[i]
 	}
 
-	// Enrich messages with reaction and attachment metadata (non-fatal on failure)
-	h.enrichDMReactions(messages, userID)
+	// Keep legacy enrichment best effort. A failed negotiated page must be retried.
+	// The negotiated reaction summary remains independent of history pagination.
+	if err := h.enrichDMReactions(c.Request.Context(), messages, userID, reactionSummary); err != nil {
+		h.log.Error("load DM reaction summaries", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch reactions"})
+		return
+	}
 	h.enrichDMAttachments(messages)
 
 	c.JSON(http.StatusOK, gin.H{"messages": messages})

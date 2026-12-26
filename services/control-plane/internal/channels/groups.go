@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sort"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keyrotation"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
@@ -35,7 +36,9 @@ const (
 	errChannelGroupTooLarge     = "Channel group has more than 500 children; ungroup or reorder children in batches of 500 or fewer before deleting"
 )
 
-var errChannelGroupChildLimit = errors.New("channel group child limit exceeded")
+var (
+	errChannelGroupChildLimit = errors.New("channel group child limit exceeded")
+)
 
 // CreateChannelGroupRequest represents a request to create a channel group
 type CreateChannelGroupRequest struct {
@@ -44,8 +47,10 @@ type CreateChannelGroupRequest struct {
 
 // UpdateChannelGroupRequest represents a request to update a channel group
 type UpdateChannelGroupRequest struct {
-	Name     *string `json:"name,omitempty"`
-	Position *int    `json:"position,omitempty"`
+	Name            *string `json:"name,omitempty"`
+	Position        *int    `json:"position,omitempty"`
+	DestinationRank *int    `json:"destination_rank,omitempty"`
+	OrderRevision   *string `json:"order_revision,omitempty"`
 }
 
 // ReorderChannelsRequest represents a bulk reorder/move of channels
@@ -331,9 +336,14 @@ func (h *Handler) ListChannelGroups(c *gin.Context) {
 		return
 	}
 
+	page, err := collection.Parse(c, collection.Groups, userID, serverID, "")
+	if err != nil {
+		collection.BadRequest(c)
+		return
+	}
 	// Check membership
 	var isMember bool
-	err := h.db.QueryRow(
+	err = h.db.QueryRow(
 		`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`,
 		serverID, userID,
 	).Scan(&isMember)
@@ -342,6 +352,10 @@ func (h *Handler) ListChannelGroups(c *gin.Context) {
 		return
 	}
 
+	if page.Enabled {
+		h.listChannelGroupsPage(c, page, serverID)
+		return
+	}
 	rows, err := h.db.Query(
 		`SELECT id, server_id, name, position, created_at, updated_at
 		 FROM channel_groups
@@ -407,16 +421,16 @@ func (h *Handler) CreateChannelGroup(c *gin.Context) {
 		h.refuseAfterRollback(c, tx, r, errFailedCreateGroup, "create")
 		return
 	}
-	var maxPos int
-	if err := tx.QueryRowContext(c.Request.Context(), `SELECT COALESCE(MAX(position), -1) FROM channel_groups WHERE server_id = $1`, serverID).Scan(&maxPos); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errFailedCreateGroup})
+	position, err := h.nextGroupPosition(c.Request.Context(), tx, serverID)
+	if err != nil {
+		h.refuseGroupOrder(c, tx, err, errFailedCreateGroup)
 		return
 	}
 	err = tx.QueryRowContext(c.Request.Context(),
 		`INSERT INTO channel_groups (id, server_id, name, position, created_at, updated_at)
 		 VALUES ($1, $2, $3, $4, NOW(), NOW())
 		 RETURNING id, server_id, name, position, created_at, updated_at`,
-		groupID, serverID, req.Name, maxPos+1,
+		groupID, serverID, req.Name, position,
 	).Scan(&group.ID, &group.ServerID, &group.Name, &group.Position, &group.CreatedAt, &group.UpdatedAt)
 	if err != nil {
 		h.log.Error(errFailedCreateGroup, "error", err)
@@ -480,10 +494,15 @@ func (h *Handler) UpdateChannelGroup(c *gin.Context) {
 		h.refuseAfterRollback(c, tx, r, errFailedUpdateGroup, "update")
 		return
 	}
+	revision, err := h.moveGroup(c.Request.Context(), tx, serverID, groupID, req)
+	if err != nil {
+		h.refuseGroupOrder(c, tx, err, errFailedUpdateGroup)
+		return
+	}
 	err = tx.QueryRowContext(c.Request.Context(),
 		`UPDATE channel_groups
 		 SET name = COALESCE($1, name),
-		     position = COALESCE($2, position),
+             position = COALESCE($2, position),
 		     updated_at = NOW()
 		 WHERE id = $3 AND server_id = $4
 		 RETURNING id, server_id, name, position, created_at, updated_at`,
@@ -504,7 +523,11 @@ func (h *Handler) UpdateChannelGroup(c *gin.Context) {
 
 	h.broadcastChannelGroupUpdated(serverID, group)
 
-	c.JSON(http.StatusOK, gin.H{"channel_group": group})
+	response := gin.H{"channel_group": group}
+	if req.DestinationRank != nil {
+		response["order_revision"] = revision
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 // DeleteChannelGroup deletes a channel group. Channels in this group get group_id = NULL.
@@ -661,6 +684,13 @@ func (h *Handler) deleteChannelGroupAuthorityTx(ctx context.Context, tx *sql.Tx,
 		return actualIDs, nil, nil, strips, err
 	}
 	if strips, err = deleteChannelGroupChildrenTx(ctx, tx, serverID, groupID, actualIDs); err != nil {
+		return actualIDs, nil, nil, strips, err
+	}
+	order, err := h.readGroupOrder(ctx, tx, serverID)
+	if err != nil {
+		return actualIDs, nil, nil, strips, err
+	}
+	if err = order.normalize(ctx, tx, serverID); err != nil {
 		return actualIDs, nil, nil, strips, err
 	}
 	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, userID, fenceIDs, candidates)
@@ -1119,6 +1149,10 @@ func (h *Handler) reorderSyncedChannels(c *gin.Context, serverID, userID string,
 // respondReorderSyncedError answers a failed synchronized reorder. An ambiguous
 // commit fails the affected channels closed before the 500, as it did inline.
 func (h *Handler) respondReorderSyncedError(c *gin.Context, serverID string, affected []string, strips rbac.AdministratorOverrideStrips, err error) {
+	if errors.Is(err, rbac.ErrOverrideTargetLimit) {
+		collection.LimitError(c, "channel_overrides", rbac.OverrideTargetLimit)
+		return
+	}
 	if errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthRequired})
 		return
@@ -1155,6 +1189,9 @@ func (h *Handler) reorderChannelAuthorityTx(ctx context.Context, tx *sql.Tx, req
 	}
 	if protected {
 		return affected, nil, nil, rbac.ErrTemporaryChannelOverrideManaged
+	}
+	if err := checkReorderCopies(ctx, tx, request.reorder, locked); err != nil {
+		return affected, nil, nil, err
 	}
 	// The fence covers the chats of the affected voice channels (#467, D6);
 	// the affected set itself is unchanged.
@@ -1214,6 +1251,23 @@ func sameChannelStates(expected, actual map[string]groupedChannelState) bool {
 		}
 	}
 	return len(expected) == len(actual)
+}
+
+// Check all distinct destinations before changing any channel. Both the
+// group rows and the original channel states are already locked.
+func checkReorderCopies(ctx context.Context, tx *sql.Tx, req ReorderChannelsRequest, states map[string]groupedChannelState) error {
+	checked := make(map[string]bool)
+	for _, change := range req.Channels {
+		state := states[change.ChannelID]
+		if !state.SyncPermissions || change.GroupID == nil || *change.GroupID == "" || sameOptionalGroupID(state.GroupID, change.GroupID) || checked[*change.GroupID] {
+			continue
+		}
+		if err := rbac.EnsureCategoryOverrideSyncCapacityTx(ctx, tx, *change.GroupID); err != nil {
+			return err
+		}
+		checked[*change.GroupID] = true
+	}
+	return nil
 }
 
 func applyReorderedChannelChangesTx(ctx context.Context, tx *sql.Tx, serverID string, req ReorderChannelsRequest, states map[string]groupedChannelState, strips *rbac.AdministratorOverrideStrips) error {
@@ -1301,4 +1355,48 @@ func (h *Handler) broadcastChannelsReordered(serverID string, channels []Channel
 	}) {
 		h.log.Warn("channels_reordered broadcast not queued", "server_id", serverID)
 	}
+}
+
+func (h *Handler) listChannelGroupsPage(c *gin.Context, page collection.Page, serverID string) {
+	items, revision, err := h.groupSnapshot(c.Request.Context(), page, serverID)
+	if err != nil {
+		h.log.Error("Failed to page channel groups", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch channel groups"})
+		return
+	}
+	if err := page.Render(c, "channel_groups", gin.H{"order_revision": revision}, items); err != nil {
+		h.log.Error("Render paged channel groups", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch channel groups"})
+	}
+}
+
+func (h *Handler) channelGroupPage(ctx context.Context, tx *sql.Tx, page collection.Page, serverID string) ([]collection.Item, error) {
+	var position, createdAt, id any
+	if page.After != nil {
+		position, createdAt, id = page.After.Position, page.After.Time, page.After.ID
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, server_id, name, position, created_at, updated_at
+		FROM channel_groups
+		WHERE server_id = $1
+		  AND ($2::integer IS NULL OR (position, created_at, id) > ($2::integer, $3::timestamptz, $4::uuid))
+		ORDER BY position ASC, created_at ASC, id ASC
+		LIMIT $5`, serverID, position, createdAt, id, page.Limit+1)
+	if err != nil {
+		return nil, fmt.Errorf("query channel group page: %w", err)
+	}
+	defer h.closeRows(rows, "channel group page")
+	items := make([]collection.Item, 0, page.Limit+1)
+	for rows.Next() {
+		var group models.ChannelGroup
+		if err := rows.Scan(&group.ID, &group.ServerID, &group.Name, &group.Position, &group.CreatedAt, &group.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan channel group page: %w", err)
+		}
+		createdAt := group.CreatedAt
+		items = append(items, collection.Item{Key: collection.Key{ID: group.ID, Position: group.Position, Time: &createdAt}, Value: group})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate channel group page: %w", err)
+	}
+	return items, nil
 }

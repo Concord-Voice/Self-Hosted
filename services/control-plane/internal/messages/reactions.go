@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
@@ -34,6 +35,7 @@ var (
 	errCustomEmojiNotFound      = &reactionHTTPError{status: http.StatusNotFound, body: gin.H{"error": "Custom emoji not found", "code": "emoji_not_found"}}
 	errCustomEmojiUnavailable   = &reactionHTTPError{status: http.StatusForbidden, body: gin.H{"error": "This custom emoji is currently unavailable due to server tier limits", "code": "emoji_unavailable"}}
 	errExternalEmojiForbidden   = &reactionHTTPError{status: http.StatusForbidden, body: gin.H{"error": "You don't have permission to use external emojis in this channel", "code": "external_emoji_forbidden"}}
+	errReactionLimit            = &reactionHTTPError{status: http.StatusConflict, body: gin.H{"error": "Collection limit reached", "code": "collection_limit", "collection": "reactions", "limit": collection.ReactionLimit}}
 )
 
 type reactionHTTPError struct {
@@ -79,6 +81,20 @@ const (
 		WHERE mr.message_id = ANY($1::uuid[])
 		ORDER BY mr.message_id, mr.emoji, mr.created_at ASC
 	`
+	messageReactionSummariesPageSQL = `
+		SELECT mr.emoji, COUNT(*), BOOL_OR(mr.user_id = $2)
+		FROM message_reactions mr
+		WHERE mr.message_id = $1 AND ($3 = '' OR mr.emoji > $3)
+		GROUP BY mr.emoji
+		ORDER BY mr.emoji ASC
+		LIMIT $4
+	`
+	messageReactionUsersPageSQL = `
+		SELECT mr.user_id, u.username, u.display_name, mr.created_at, mr.id
+		FROM message_reactions mr
+		INNER JOIN users u ON u.id = mr.user_id
+		WHERE mr.message_id = $1 AND mr.emoji = $2
+	`
 )
 
 var (
@@ -123,6 +139,7 @@ var (
 		FROM dm_messages dm
 		WHERE dm.id = $1 AND dm.conversation_id = $2
 		` + purge.HiddenRangeFilter("dm", 3) + `
+        FOR UPDATE OF dm
 	`
 	//nolint:gosec // HiddenRangeFilter has hardcoded alias and placeholder; values remain parameterized.
 	dmMessageReactionsByMessageSQL = `
@@ -143,6 +160,17 @@ var (
 		WHERE mr.message_id = ANY($1::uuid[])
 		` + purge.HiddenRangeFilter("dm", 2) + `
 		ORDER BY mr.message_id, mr.emoji, mr.created_at ASC
+	`
+	//nolint:gosec // HiddenRangeFilter has hardcoded alias and placeholder; values remain parameterized.
+	dmMessageReactionSummariesPageSQL = `
+		SELECT mr.emoji, COUNT(*), BOOL_OR(mr.user_id = $2)
+		FROM dm_message_reactions mr
+		INNER JOIN dm_messages dm ON dm.id = mr.message_id
+		WHERE mr.message_id = $1 AND ($3 = '' OR mr.emoji > $3)
+		` + purge.HiddenRangeFilter("dm", 2) + `
+		GROUP BY mr.emoji
+		ORDER BY mr.emoji ASC
+		LIMIT $4
 	`
 )
 
@@ -306,6 +334,10 @@ func (h *Handler) ToggleReaction(c *gin.Context) {
 		h.toggleDMReaction(c, messageID, userID, req.Emoji, mctx.conversationID)
 		return
 	}
+	negotiated, valid := ParseReactionSummary(c)
+	if !valid {
+		return
+	}
 	channelID, serverID := mctx.channelID, mctx.serverID
 
 	// Check PermSendMessages (reacting is a form of communication)
@@ -369,6 +401,11 @@ func (h *Handler) ToggleReaction(c *gin.Context) {
 
 	summary := h.buildReactionSummary(messageID, req.Emoji, userID)
 	h.broadcastReaction(channelID, messageID, req.Emoji, userID, action, summary)
+	// Mixed-version WebSocket recipients still need the legacy snapshot.
+	// Never mutate the summary that has already been queued for delivery.
+	if negotiated {
+		summary = negotiatedReactionSummary(summary)
+	}
 	writeToggleReactionResponse(c, action, summary)
 
 }
@@ -402,11 +439,38 @@ func (h *Handler) toggleReactionRemoveFirstTx(ctx context.Context, tx *sql.Tx, p
 		}
 	}
 
+	if collection.Enforced(ctx) {
+		if err := checkReactionCapacity(ctx, tx, p); err != nil {
+			return "", err
+		}
+	}
 	reactionID := uuid.New().String()
 	if _, err := tx.ExecContext(ctx, p.insertSQL, reactionID, p.messageID, p.userID, p.emoji); err != nil {
 		return "", err
 	}
 	return "added", nil
+}
+
+// The authorized message row is locked until commit. Check physical identities
+// across all users, even when a viewer sees only a subset. Check the requested
+// symbol independently so historical overflow can still receive reactions.
+func checkReactionCapacity(ctx context.Context, tx *sql.Tx, p toggleReactionTxParams) error {
+	const channelSQL = `SELECT EXISTS(SELECT 1 FROM message_reactions WHERE message_id=$1 AND emoji=$2)
+        OR (SELECT count(*) FROM (SELECT DISTINCT emoji FROM message_reactions WHERE message_id=$1 LIMIT $3) AS symbols)<$3`
+	const dmSQL = `SELECT EXISTS(SELECT 1 FROM dm_message_reactions WHERE message_id=$1 AND emoji=$2)
+        OR (SELECT count(*) FROM (SELECT DISTINCT emoji FROM dm_message_reactions WHERE message_id=$1 LIMIT $3) AS symbols)<$3`
+	query := channelSQL
+	if p.isDM {
+		query = dmSQL
+	}
+	var allowed bool
+	if err := tx.QueryRowContext(ctx, query, p.messageID, p.emoji, collection.ReactionLimit).Scan(&allowed); err != nil {
+		return fmt.Errorf("read reaction capacity: %w", err)
+	}
+	if !allowed {
+		return errReactionLimit
+	}
+	return nil
 }
 
 func (h *Handler) authorizeCustomEmojiReactionAddTx(ctx context.Context, tx *sql.Tx, customID, userID, targetServerID string, isDM bool) error {
@@ -456,6 +520,10 @@ func (h *Handler) authorizeCustomEmojiReactionAddTx(ctx context.Context, tx *sql
 }
 
 func (h *Handler) toggleDMReaction(c *gin.Context, messageID, userID, emoji, conversationID string) {
+	negotiated, valid := ParseReactionSummary(c)
+	if !valid {
+		return
+	}
 	action, err := h.toggleDMReactionInConversation(c.Request.Context(), messageID, userID, middleware.TokenCredentialEpoch(c), emoji, conversationID)
 	if err != nil {
 		var httpErr *reactionHTTPError
@@ -479,7 +547,12 @@ func (h *Handler) toggleDMReaction(c *gin.Context, messageID, userID, emoji, con
 		return
 	}
 
-	responseSummary := h.buildDMReactionSummary(messageID, emoji, userID)
+	var responseSummary *models.ReactionSummary
+	if negotiated {
+		responseSummary = h.buildNegotiatedDMReactionSummary(c.Request.Context(), messageID, emoji, userID)
+	} else {
+		responseSummary = h.buildDMReactionSummary(messageID, emoji, userID)
+	}
 	broadcastSummary := h.buildReactionSummaryWithQuery(dmMessageReactionBroadcastAggregateSQL, messageID, emoji, "")
 	h.broadcastDMReaction(conversationID, messageID, emoji, userID, action, broadcastSummary)
 	writeToggleReactionResponse(c, action, responseSummary)
@@ -704,7 +777,15 @@ func (h *Handler) GetReactions(c *gin.Context) {
 	if !ok {
 		return
 	}
+	page, usersView, valid := reactionPage(c, userID, messageID)
+	if !valid {
+		return
+	}
 	if mctx.isDM {
+		if page.Enabled {
+			h.writeNegotiatedReactionResponse(c, page, usersView, true, messageID, userID)
+			return
+		}
 		h.getDMReactions(c, messageID, userID)
 		return
 	}
@@ -726,6 +807,10 @@ func (h *Handler) GetReactions(c *gin.Context) {
 		return
 	}
 	if !h.enforceChannelNSFWAccess(c, h.db, userID, mctx.isNSFW, errMsgFetchReactions) {
+		return
+	}
+	if page.Enabled {
+		h.writeNegotiatedReactionResponse(c, page, usersView, false, messageID, userID)
 		return
 	}
 
