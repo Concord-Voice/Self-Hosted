@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +32,8 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 )
 
 const (
@@ -124,8 +125,9 @@ func newDMIconRouterFixture(t *testing.T, configured bool) *dmIconRouterFixture 
 			assert.NoError(t, rdb.Close())
 		}
 	})
-	natsURL := natstest.Disconnected(t)
+	natsURL, busKeys := natstest.DisconnectedBus(t)
 	cfg := &config.Config{
+		BusMAC:        busKeys,
 		WSEventBudget: config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		Environment:   "test", Port: "0", JWTSecret: testhelpers.TestJWTSecret,
 		NATSUrl: natsURL, AllowedOrigins: []string{"*"},
@@ -169,7 +171,11 @@ func newDMIconRouterFixture(t *testing.T, configured bool) *dmIconRouterFixture 
 			assert.NoError(t, ops.Stop(shutdownCtx))
 		}
 		if nc != nil {
-			assert.NoError(t, nc.Close())
+			// The refused endpoint leaves the client reconnecting with nothing to drain.
+			if err := nc.Close(); !errors.Is(err, natsclient.ErrDrainSkippedReconnecting) &&
+				!errors.Is(err, natsclient.ErrDrainNothingToDo) {
+				assert.NoError(t, err)
+			}
 		}
 	})
 	require.NoError(t, err, "actual NewRouter setup must succeed")

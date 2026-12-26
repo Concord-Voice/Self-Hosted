@@ -1511,7 +1511,7 @@ func TestReEnforceServer(t *testing.T) {
 			"channelId": channelID, "userId": user.ID, "username": "reenforce_joined_owner",
 			"displayName": "ReEnforce Owner", "timestamp": "2026-04-05T00:00:00Z",
 		}
-		sub.HandleJoined(mustJSON(t, event))
+		handleAdmittedServerJoin(t, ts, sub, event)
 		assert.True(t, voiceParticipantExists(t, ts.DB, channelID, user.ID))
 	})
 

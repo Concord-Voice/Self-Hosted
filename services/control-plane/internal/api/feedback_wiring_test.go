@@ -365,11 +365,13 @@ func newFeedbackScreenshotRouterFixtureWithGitHubToken(t *testing.T, instance, r
 		VALUES ($1,'photo',1,'image/jpeg',25,$2)`, feedbackScreenshotUserID, feedbackScreenshotObjectKey)
 	require.NoError(t, err)
 	store := &feedbackScreenshotStore{objects: map[string][]byte{feedbackScreenshotObjectKey: []byte("owned-previous-screenshot")}}
+	natsURL, busKeys := natstest.DisconnectedBus(t)
 	cfg := &config.Config{
+		BusMAC:        busKeys,
 		WSEventBudget: config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		Environment:   "test", InstanceType: instance,
 		JWTSecret:        "owned-feedback-screenshot-signing-input", // #nosec G101 -- synthetic fixture signing input
-		NATSUrl:          natstest.Disconnected(t),                  // Refused loopback port; no NATS daemon or DNS.
+		NATSUrl:          natsURL,                                   // Refused loopback port; no NATS daemon or DNS.
 		AllowedOrigins:   []string{"*"},
 		MFAEncryptionKey: strings.Repeat("0", 64), MFAEncryptionKeyVersion: 1,
 		WebAuthnRPID: "localhost", WebAuthnRPOrigins: []string{"http://localhost:3001"},

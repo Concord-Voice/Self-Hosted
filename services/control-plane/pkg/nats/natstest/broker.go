@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/busmac"
 	fixtureleaf "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest/fixture"
 	"github.com/nats-io/nats.go"
 )
@@ -115,4 +116,19 @@ func Disconnected(t interface {
 	}
 	SetControlPlaneEnv(t, fixture)
 	return "tls://127.0.0.1:1"
+}
+
+// DisconnectedBus pairs the refused endpoint with the signing keys from the
+// same fixture for tests that construct a router without loading its config.
+func DisconnectedBus(t interface {
+	environmentTest
+	TempDir() string
+}) (string, *busmac.Keyring) {
+	t.Helper()
+	address := Disconnected(t)
+	keys, err := busmac.ParseKeyring(os.Getenv("BUS_MAC_KEYRING"))
+	if err != nil {
+		t.Fatalf("parse test bus keyring: %v", err)
+	}
+	return address, keys
 }
