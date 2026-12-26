@@ -3502,54 +3502,59 @@ func (h *Handler) liveDMCallEvent(
 // GetOrCreatePersonalThread returns the user's personal thread (self-DM), creating it if needed.
 // POST /dm/conversations/personal
 func (h *Handler) GetOrCreatePersonalThread(c *gin.Context) {
+	ctx := c.Request.Context()
 	userID := c.GetString("user_id")
 
 	// Check for existing personal thread
-	var existingID string
-	err := h.db.QueryRow(`
-		SELECT dc.id FROM dm_conversations dc
-		JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $1
-		WHERE dc.is_personal = TRUE
-	`, userID).Scan(&existingID)
-
+	existingID, err := h.lookupPersonalThreadID(ctx, userID)
 	if err == nil {
 		conv := h.fetchConversationResponse(existingID, userID)
 		if conv != nil {
 			c.JSON(http.StatusOK, gin.H{"conversation": conv})
 			return
 		}
-	} else if err != sql.ErrNoRows {
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		h.log.Error("Failed to check personal thread", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get personal thread"})
 		return
 	}
 
 	// Create personal thread
-	tx, err := h.db.Begin()
+	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
 		h.log.Error(errMsgFailedStartTransaction, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreatePersonalThread})
 		return
 	}
 	defer func() {
-		if rbErr := tx.Rollback(); rbErr != nil && rbErr != sql.ErrTxDone {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
 			h.log.Error(errMsgFailedRollbackTransaction, "error", rbErr)
 		}
 	}()
 
 	convID := uuid.New().String()
 	name := "Personal Thread"
-	_, err = tx.Exec(`
+	var insertedID string
+	err = tx.QueryRowContext(ctx, `
 		INSERT INTO dm_conversations (id, is_group, is_personal, name, created_by)
 		VALUES ($1, FALSE, TRUE, $2, $3)
-	`, convID, name, userID)
+		ON CONFLICT (created_by) WHERE is_personal = TRUE DO NOTHING
+		RETURNING id
+	`, convID, name, userID).Scan(&insertedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			h.log.Error(errMsgFailedRollbackTransaction, "error", rbErr)
+		}
+		h.respondExistingPersonalThread(c, userID)
+		return
+	}
 	if err != nil {
 		h.log.Error("Failed to create personal thread", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreatePersonalThread})
 		return
 	}
 
-	_, err = tx.Exec(`INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2)`, convID, userID)
+	_, err = tx.ExecContext(ctx, `INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2)`, insertedID, userID)
 	if err != nil {
 		h.log.Error("Failed to add personal thread participant", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreatePersonalThread})
@@ -3562,10 +3567,36 @@ func (h *Handler) GetOrCreatePersonalThread(c *gin.Context) {
 		return
 	}
 
-	h.log.Info("Personal thread created", "conversation_id", convID, "user_id", userID)
+	h.log.Info("Personal thread created", "conversation_id", insertedID, "user_id", userID)
 
-	conv := h.fetchConversationResponse(convID, userID)
+	conv := h.fetchConversationResponse(insertedID, userID)
 	c.JSON(http.StatusCreated, gin.H{"conversation": conv})
+}
+
+func (h *Handler) lookupPersonalThreadID(ctx context.Context, userID string) (string, error) {
+	var existingID string
+	err := h.db.QueryRowContext(ctx, `
+		SELECT dc.id FROM dm_conversations dc
+		JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $1
+		WHERE dc.is_personal = TRUE AND dc.created_by = $1
+	`, userID).Scan(&existingID)
+	return existingID, err
+}
+
+func (h *Handler) respondExistingPersonalThread(c *gin.Context, userID string) {
+	existingID, err := h.lookupPersonalThreadID(c.Request.Context(), userID)
+	if err != nil {
+		h.log.Error("Failed to reload personal thread after conflict", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreatePersonalThread})
+		return
+	}
+	conv := h.fetchConversationResponse(existingID, userID)
+	if conv == nil {
+		h.log.Error("Failed to load personal thread response after conflict", "conversation_id", existingID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreatePersonalThread})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"conversation": conv})
 }
 
 // --- Helper methods ---

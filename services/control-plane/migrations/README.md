@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000266)
+## Existing Migrations (000001–000269)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
@@ -376,6 +376,9 @@ Migrations 000243–000244 add custom vanity invite links (`server_vanity_invite
 | 000264 | verified_backup_emails | Creates `user_backup_emails` (with account-guard maturity/provenance columns and `user_backup_emails_material_guard()` trigger) and `user_email_reservations`. |
 | 000265 | signup_mfa_and_email_target | Adds `setup_completed_at` (backfilling pre-existing users), `email_mfa_enabled`, `email_mfa_target_id`, `terms_accepted_at`, `privacy_accepted_at`, and `NOT VALID` `users_email_mfa_target_fkey` (validated in `000266`) to `users`, plus `terms_accepted` and `privacy_accepted` to `pending_registrations`. |
 | 000266 | validate_passkey_and_email_mfa_constraints | Validates `user_mfa_webauthn_backup_flags_check` (000263) and `users_email_mfa_target_fkey` (000265) in a separate transaction. |
+| 000267 | dedupe_friendships_and_personal_threads | Deduplicates duplicate `is_personal = TRUE` DM conversations (keeps oldest by `created_at ASC, id ASC`, clears `is_personal` on extras without deleting conversations or messages) and mirrored `friendships` pairs (`blocked` > `accepted` > `pending`, tie-break `created_at ASC, id ASC`, deleting only losing rows without firing INSERT/UPDATE triggers on surviving blocked rows). Irreversible no-op down migration. |
+| 000268 | idx_friendships_canonical_pair | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` unique index `idx_friendships_canonical_pair` on `friendships (LEAST(requester_id, addressee_id), GREATEST(requester_id, addressee_id))`. Down drops the index concurrently. If an up stops part way, drop the INVALID index before forcing the version and retrying. |
+| 000269 | idx_dm_conversations_one_personal_per_user | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` partial unique index `idx_dm_conversations_one_personal_per_user` on `dm_conversations (created_by) WHERE is_personal = TRUE`. Down drops the index concurrently. If an up stops part way, drop the INVALID index before forcing the version and retrying. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 

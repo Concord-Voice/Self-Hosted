@@ -5916,7 +5916,7 @@ paths:
       - BearerAuth: []
       responses:
         '200':
-          description: Existing personal conversation
+          description: Existing personal conversation (including when a concurrent request created it first)
           content:
             application/json:
               schema:
@@ -5925,7 +5925,7 @@ paths:
                   conversation:
                     $ref: '#/components/schemas/DMConversation'
         '201':
-          description: New personal conversation created
+          description: New personal conversation created (at most one per user)
           content:
             application/json:
               schema:
@@ -9718,7 +9718,19 @@ paths:
                     type: string
                     format: date-time
         '400':
-          description: Invalid request (cannot befriend self, already friends, etc.)
+          description: Invalid request (cannot befriend self, missing user_id/username, etc.)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Request rejected (blocked pair or privacy policy)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Already friends or a request is already pending for the user pair (including concurrent mirrored requests)
           content:
             application/json:
               schema:
@@ -9764,6 +9776,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+        '404':
+          description: Pending friend request not found for the authenticated addressee (including if it was withdrawn, already answered, or blocked concurrently)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /friends/requests:
     get:
       tags:
