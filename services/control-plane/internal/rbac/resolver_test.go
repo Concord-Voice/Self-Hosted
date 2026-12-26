@@ -259,7 +259,7 @@ func TestReplaceCategoryOverridesForChannelsTx_ReplacesChildRows(t *testing.T) {
 
 	tx, err := ts.DB.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
-	require.NoError(t, rbac.ReplaceCategoryOverridesForChannelsTx(context.Background(), tx, categoryID, []string{channelID}))
+	require.NoError(t, rbac.ReplaceCategoryOverridesForChannelsTx(context.Background(), tx, categoryID, []string{channelID}, rbac.PermAdministrator))
 	require.NoError(t, tx.Commit())
 
 	var targetType, targetID string

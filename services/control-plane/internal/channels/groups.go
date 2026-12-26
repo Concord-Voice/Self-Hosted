@@ -617,6 +617,10 @@ func (h *Handler) respondChannelGroupDeleteMutationError(c *gin.Context, serverI
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthRequired})
 		return
 	}
+	if errors.Is(err, rbac.ErrOverrideCopyExceedsActor) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Cannot grant permissions you do not have"})
+		return
+	}
 	if errors.Is(err, errManageChannelsDenied) || errors.Is(err, rbac.ErrNotMember) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errInsufficientPerms})
 		return
@@ -1123,6 +1127,10 @@ func (h *Handler) respondReorderSyncedError(c *gin.Context, serverID string, aff
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgAuthRequired})
 		return
 	}
+	if errors.Is(err, rbac.ErrOverrideCopyExceedsActor) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Cannot grant permissions you do not have"})
+		return
+	}
 	if errors.Is(err, errManageChannelsDenied) || errors.Is(err, rbac.ErrNotMember) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errInsufficientPerms})
 		return
@@ -1144,7 +1152,7 @@ func (h *Handler) respondReorderSyncedError(c *gin.Context, serverID string, aff
 }
 
 func (h *Handler) reorderChannelAuthorityTx(ctx context.Context, tx *sql.Tx, request reorderChannelAuthorityRequest, strips *rbac.AdministratorOverrideStrips) ([]string, []keyrotation.Rotation, map[string][]string, error) {
-	locked, err := h.lockAndAuthorizeChannelReorderTx(ctx, tx, request)
+	locked, actorPerms, err := h.lockAndAuthorizeChannelReorderTx(ctx, tx, request)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -1166,7 +1174,7 @@ func (h *Handler) reorderChannelAuthorityTx(ctx context.Context, tx *sql.Tx, req
 	if err != nil {
 		return affected, nil, nil, err
 	}
-	if err := applyReorderedChannelChangesTx(ctx, tx, request.serverID, request.reorder, locked, strips); err != nil {
+	if err := applyReorderedChannelChangesTx(ctx, tx, request.serverID, request.reorder, locked, strips, actorPerms); err != nil {
 		return affected, nil, nil, err
 	}
 	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, request.serverID, request.userID, fenceIDs, candidates)
@@ -1176,34 +1184,34 @@ func (h *Handler) reorderChannelAuthorityTx(ctx context.Context, tx *sql.Tx, req
 	return affected, rotations, deniedByChannel, nil
 }
 
-func (h *Handler) lockAndAuthorizeChannelReorderTx(ctx context.Context, tx *sql.Tx, request reorderChannelAuthorityRequest) (map[string]groupedChannelState, error) {
+func (h *Handler) lockAndAuthorizeChannelReorderTx(ctx context.Context, tx *sql.Tx, request reorderChannelAuthorityRequest) (map[string]groupedChannelState, rbac.Permission, error) {
 	if err := credepoch.GuardFamilyTx(ctx, tx, request.userID, request.tokenEpoch); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := lockChannelGroupsTx(ctx, tx, request.serverID, groupIDsForReorder(request.reorder, request.preflight)); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, errChannelAuthoritySetChanged
+			return nil, 0, errChannelAuthoritySetChanged
 		}
-		return nil, err
+		return nil, 0, err
 	}
 	locked, err := requestedChannelStatesTx(ctx, tx, request.serverID, request.channelIDs)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, errChannelAuthoritySetChanged
+			return nil, 0, errChannelAuthoritySetChanged
 		}
-		return nil, err
+		return nil, 0, err
 	}
 	if !sameChannelStates(request.preflight, locked) {
-		return nil, errChannelAuthoritySetChanged
+		return nil, 0, errChannelAuthoritySetChanged
 	}
 	actorPerms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, request.serverID, request.userID)
 	if err != nil {
-		return nil, fmt.Errorf("resolve current channel reorder actor permissions: %w", err)
+		return nil, 0, fmt.Errorf("resolve current channel reorder actor permissions: %w", err)
 	}
 	if !actorPerms.Has(rbac.PermManageChannels) {
-		return nil, errManageChannelsDenied
+		return nil, 0, errManageChannelsDenied
 	}
-	return locked, nil
+	return locked, actorPerms, nil
 }
 
 func sameChannelStates(expected, actual map[string]groupedChannelState) bool {
@@ -1216,18 +1224,18 @@ func sameChannelStates(expected, actual map[string]groupedChannelState) bool {
 	return len(expected) == len(actual)
 }
 
-func applyReorderedChannelChangesTx(ctx context.Context, tx *sql.Tx, serverID string, req ReorderChannelsRequest, states map[string]groupedChannelState, strips *rbac.AdministratorOverrideStrips) error {
+func applyReorderedChannelChangesTx(ctx context.Context, tx *sql.Tx, serverID string, req ReorderChannelsRequest, states map[string]groupedChannelState, strips *rbac.AdministratorOverrideStrips, actorPerms rbac.Permission) error {
 	for _, change := range req.Channels {
-		if err := applyReorderedChannelChangeTx(ctx, tx, serverID, change, states[change.ChannelID], strips); err != nil {
+		if err := applyReorderedChannelChangeTx(ctx, tx, serverID, change, states[change.ChannelID], strips, actorPerms); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func applyReorderedChannelChangeTx(ctx context.Context, tx *sql.Tx, serverID string, change ChannelPosition, state groupedChannelState, strips *rbac.AdministratorOverrideStrips) error {
+func applyReorderedChannelChangeTx(ctx context.Context, tx *sql.Tx, serverID string, change ChannelPosition, state groupedChannelState, strips *rbac.AdministratorOverrideStrips, actorPerms rbac.Permission) error {
 	if state.SyncPermissions && !sameOptionalGroupID(state.GroupID, change.GroupID) {
-		return applyReorderedSynchronizedChannelChangeTx(ctx, tx, serverID, change, strips)
+		return applyReorderedSynchronizedChannelChangeTx(ctx, tx, serverID, change, strips, actorPerms)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE channels SET group_id = $1, position = $2, updated_at = NOW()
@@ -1242,7 +1250,7 @@ func applyReorderedChannelChangeTx(ctx context.Context, tx *sql.Tx, serverID str
 // re-copied; the bit-62 rows the DELETE removes are collected just before it
 // into strips for the post-commit audit (Phase 4 M4). The caller has already
 // refused with 409 while a move_granted row exists.
-func applyReorderedSynchronizedChannelChangeTx(ctx context.Context, tx *sql.Tx, serverID string, change ChannelPosition, strips *rbac.AdministratorOverrideStrips) error {
+func applyReorderedSynchronizedChannelChangeTx(ctx context.Context, tx *sql.Tx, serverID string, change ChannelPosition, strips *rbac.AdministratorOverrideStrips, actorPerms rbac.Permission) error {
 	collected, err := rbac.CollectAdministratorOverrideRowsForDeleteTx(ctx, tx, []string{change.ChannelID})
 	if err != nil {
 		return err
@@ -1264,7 +1272,7 @@ func applyReorderedSynchronizedChannelChangeTx(ctx context.Context, tx *sql.Tx, 
 		WHERE id = $3 AND server_id = $4`, resolveGroupIDParam(change.GroupID), change.Position, change.ChannelID, serverID); err != nil {
 		return fmt.Errorf("move reordered synchronized channel: %w", err)
 	}
-	if err := rbac.ReplaceCategoryOverridesForChannelsTx(ctx, tx, *change.GroupID, []string{change.ChannelID}); err != nil {
+	if err := rbac.ReplaceCategoryOverridesForChannelsTx(ctx, tx, *change.GroupID, []string{change.ChannelID}, actorPerms); err != nil {
 		return fmt.Errorf("materialize reordered category overrides: %w", err)
 	}
 	return nil

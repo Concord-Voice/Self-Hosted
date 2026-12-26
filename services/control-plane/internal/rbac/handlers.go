@@ -1521,6 +1521,10 @@ func (h *Handler) DeleteRole(c *gin.Context) {
 		h.mapGuardError(c, preErr, "Cannot delete a role at or above your own position", errMsgFailedDeleteRole)
 		return
 	}
+	if preErr := h.preCheckRoleDenyLift(c.Request.Context(), serverID, userID, roleID, false); preErr != nil {
+		h.mapGuardError(c, preErr, "Cannot delete a role at or above your own position", errMsgFailedDeleteRole)
+		return
+	}
 	confirm, ok := h.chargeRoleGate(c, serverID, userID, stepup.PurposeRoleDelete, stepUp.MFACode)
 	if !ok {
 		return
@@ -1599,12 +1603,16 @@ func (h *Handler) deleteRoleTx(
 	if err := h.requireRoleMutationPermissionTx(ctx, tx, serverID, userID, PermManageRoles); err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
-	// confersNothing: a delete grants no bits.
+	// Position/hierarchy guard first; lifted DENY overrides checked at channel
+	// scope (and category DENYs at server scope) before any DML.
 	res, err := h.authorizeRoleMutationTx(ctx, tx, serverID, userID, roleID, confersNothing, 0)
 	if err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
 	if err := rejectRoleFlags(res, "Cannot delete managed roles", "Cannot delete default roles"); err != nil {
+		return mfaenforce.Unconfirmed, err
+	}
+	if err := h.requireRoleDenyLiftHeldTx(ctx, tx, serverID, userID, roleID, res, false); err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
 	outcome, err := h.requireRoleGate(ctx, tx, g, userID, confirm, true)
@@ -2240,9 +2248,10 @@ func (h *Handler) AssignRole(c *gin.Context) {
 			"Cannot assign a role with equal or higher position than your own", errMsgFailedAssignRole)
 		return
 	}
-	// The channel half gets the same pooled refusal (#477). Its only refusal is
-	// errEscalationDenied, so the answer is the escalation 403 body.
-	if h.preCheckRoleChannelConferrals(c.Request.Context(), serverID, actorID, req.RoleID) != nil {
+	// The channel and category ALLOW halves get the same pooled refusal. Their
+	// only refusal is errEscalationDenied, so the answer is the escalation 403 body.
+	if h.preCheckRoleChannelConferrals(c.Request.Context(), serverID, actorID, req.RoleID) != nil ||
+		h.preCheckRoleCategoryAllows(c.Request.Context(), serverID, actorID, req.RoleID) != nil {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
 		return
 	}
@@ -2276,15 +2285,19 @@ func (h *Handler) AssignRole(c *gin.Context) {
 			// carries, so the subset check must use the bitfield the guard re-read
 			// under FOR SHARE — the same value this INSERT commits against.
 			// AssignRole rejects neither flag, matching its pre-#2721 behaviour.
-			if _, guardErr := h.authorizeRoleMutationTx(
+			guardRes, guardErr := h.authorizeRoleMutationTx(
 				ctx, tx, serverID, actorID, req.RoleID, confersTargetRole, 0,
-			); guardErr != nil {
+			)
+			if guardErr != nil {
 				return guardErr
 			}
 			// The subset check above reads only roles.permissions; the role's
-			// channel override allows confer bits too (#2723, #477).
+			// channel and category override allows confer bits too.
 			if heldErr := h.requireRoleChannelConferralsHeldTx(ctx, tx, serverID, actorID, req.RoleID); heldErr != nil {
 				return heldErr
+			}
+			if catErr := h.requireRoleCategoryAllowsHeldTx(ctx, tx, serverID, actorID, req.RoleID, guardRes.IsOwner); catErr != nil {
+				return catErr
 			}
 			// After every verdict, before the role DML (#452 §7.1 "Role
 			// writers"): the role's bit-62 allow would otherwise confer 62.
@@ -2407,6 +2420,11 @@ func (h *Handler) UnassignRole(c *gin.Context) {
 			"Cannot unassign a role with equal or higher position than your own", errMsgFailedUnassignRole)
 		return
 	}
+	if preErr := h.preCheckRoleDenyLift(c.Request.Context(), serverID, actorID, roleID, true); preErr != nil {
+		h.mapGuardError(c, preErr,
+			"Cannot unassign a role with equal or higher position than your own", errMsgFailedUnassignRole)
+		return
+	}
 
 	// Remove role assignment
 	// nil channelIDs = server scope; the phase-2 visibility-filter input is
@@ -2480,13 +2498,16 @@ func (h *Handler) unassignRoleTx(
 	if err := h.requireRoleMutationPermissionTx(ctx, tx, serverID, actorID, PermManageRolesAssign); err != nil {
 		return err
 	}
-	// confersNothing: removal grants no bits at server scope. The channel-scope
-	// deny-subtraction exception remains intentionally outside this route.
+	// Position/hierarchy guard first; lifted DENY overrides checked at channel
+	// scope (and category DENYs at server scope), plus RS4 for unenrolled owners.
 	result, err := h.authorizeRoleMutationTx(ctx, tx, serverID, actorID, roleID, confersNothing, 0)
 	if err != nil {
 		return err
 	}
 	if err := rejectRoleFlags(result, "", "Cannot unassign default roles"); err != nil {
+		return err
+	}
+	if err := h.requireRoleDenyLiftHeldTx(ctx, tx, serverID, actorID, roleID, result, true); err != nil {
 		return err
 	}
 	// After every verdict, before the role DML (#452 §7.1 "Role writers"): an
@@ -4417,6 +4438,10 @@ func (h *Handler) respondChannelPermissionSyncError(c *gin.Context, req channelS
 	if h.respondCredentialEpochError(c, err) {
 		return
 	}
+	if errors.Is(err, ErrOverrideCopyExceedsActor) {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
+		return
+	}
 	if errors.Is(err, errManageChannelsDenied) || errors.Is(err, ErrNotMember) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermissions})
 		return
@@ -4457,6 +4482,16 @@ func (h *Handler) SetChannelPermissionSync(c *gin.Context) {
 	req, ok := h.loadAuthorizedChannelSyncRequest(c)
 	if !ok {
 		return
+	}
+	if req.syncPermissions && req.categoryID != nil {
+		if actorPerms, pErr := h.resolver.GetEffectivePermissions(c.Request.Context(), req.serverID, req.userID, ""); pErr == nil {
+			if copied, cErr := readCategoryCopiedAllowTx(c.Request.Context(), h.db, *req.categoryID, []string{req.channelID}); cErr == nil {
+				if authorizeOverrideCopy(actorPerms, copied) != nil {
+					c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
+					return
+				}
+			}
+		}
 	}
 	var administratorStrips []administratorOverrideStrip
 	req.administratorStrips = &administratorStrips
@@ -4566,6 +4601,13 @@ func (h *Handler) enableChannelPermissionSyncTx(
 		return nil, nil, err
 	}
 	if err := requireAnyRankChangeTx(ctx, tx, req.serverID, req.userID, actorPerms, ownAnyRank); err != nil {
+		return nil, nil, err
+	}
+	copiedAllow, err := readCategoryCopiedAllowTx(ctx, tx, *req.categoryID, []string{req.channelID})
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := authorizeOverrideCopy(actorPerms, copiedAllow); err != nil {
 		return nil, nil, err
 	}
 	return h.FencePostStateLossTx(ctx, tx, req.serverID, req.userID, []string{req.channelID}, func() error {
@@ -4940,7 +4982,14 @@ var ErrUnauditedAdministratorOverrideDelete = errors.New("category copy would de
 // deletes none. It fails closed rather than delete a bit-62 row that no one
 // collected, which would leave the grant's end unaudited (Phase 4 M4). The
 // refusal comes before any DML, so it never relies on the caller's rollback.
-func ReplaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, categoryID string, channelIDs []string) error {
+func ReplaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, categoryID string, channelIDs []string, actorPerms Permission) error {
+	copiedAllow, err := readCategoryCopiedAllowTx(ctx, tx, categoryID, channelIDs)
+	if err != nil {
+		return err
+	}
+	if err := authorizeOverrideCopy(actorPerms, copiedAllow); err != nil {
+		return err
+	}
 	strips, err := collectAdministratorOverrideRowsTx(ctx, tx, channelIDs)
 	if err != nil {
 		return err
