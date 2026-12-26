@@ -252,26 +252,33 @@ func TestMemberManagementProjectionAndPrunePermissionPairs(t *testing.T) {
 type eligiblePruneFixture struct {
 	ts       *testhelpers.TestServer
 	h        *members.Handler
+	ownerID  string
 	serverID string
 	targetID string
 	do       func(string, string, string) *httptest.ResponseRecorder
 	preview  string
 }
 
-func newEligibleServerActivityPreview(t *testing.T) eligiblePruneFixture {
+func addInactivePruneMember(t *testing.T, ts *testhelpers.TestServer, serverID string, joined time.Time) string {
 	t.Helper()
-	ts := testhelpers.SetupTestServer(t)
-	owner := ts.CreateTestUser(t, "changed-owner"+uuid.NewString()[:6])
 	target := ts.CreateTestUser(t, "changed-target"+uuid.NewString()[:6])
-	serverID := ts.CreateTestServer(t, owner.ID, "Changed prune target")
 	ts.AddMemberToServer(t, serverID, target.ID, "member")
-	joined := time.Now().UTC().Add(-70 * 24 * time.Hour).Truncate(time.Microsecond)
 	observed := joined.Add(time.Hour)
 	_, err := ts.DB.Exec(`UPDATE server_members SET joined_at=$3 WHERE server_id=$1 AND user_id=$2`, serverID, target.ID, joined)
 	require.NoError(t, err)
 	_, err = ts.DB.Exec(`INSERT INTO server_member_activity (server_id,user_id,joined_at,last_server_activity_at) VALUES ($1,$2,$3,$4)`, serverID, target.ID, joined, observed)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`INSERT INTO member_activity_coverage (basis,observed_since,fresh_until,generation) VALUES ('server_activity',$1,$2,1) ON CONFLICT (basis) DO UPDATE SET observed_since=EXCLUDED.observed_since,fresh_until=EXCLUDED.fresh_until,generation=EXCLUDED.generation`, joined, time.Now().UTC().Add(time.Hour))
+	return target.ID
+}
+
+func newEligibleServerActivityPreview(t *testing.T) eligiblePruneFixture {
+	t.Helper()
+	ts := testhelpers.SetupTestServer(t)
+	owner := ts.CreateTestUser(t, "changed-owner"+uuid.NewString()[:6])
+	serverID := ts.CreateTestServer(t, owner.ID, "Changed prune target")
+	joined := time.Now().UTC().Add(-70 * 24 * time.Hour).Truncate(time.Microsecond)
+	targetID := addInactivePruneMember(t, ts, serverID, joined)
+	_, err := ts.DB.Exec(`INSERT INTO member_activity_coverage (basis,observed_since,fresh_until,generation) VALUES ('server_activity',$1,$2,1) ON CONFLICT (basis) DO UPDATE SET observed_since=EXCLUDED.observed_since,fresh_until=EXCLUDED.fresh_until,generation=EXCLUDED.generation`, joined, time.Now().UTC().Add(time.Hour))
 	require.NoError(t, err)
 	h := newManagementHandler(t, ts)
 	_, do := managementRouter(t, ts, h, owner.ID)
@@ -281,14 +288,37 @@ func newEligibleServerActivityPreview(t *testing.T) eligiblePruneFixture {
 		ID string `json:"preview_id"`
 	}
 	testhelpers.ParseJSON(t, response, &preview)
-	return eligiblePruneFixture{ts: ts, h: h, serverID: serverID, targetID: target.ID, do: do, preview: preview.ID}
+	return eligiblePruneFixture{ts: ts, h: h, ownerID: owner.ID, serverID: serverID, targetID: targetID, do: do, preview: preview.ID}
 }
+
+type busyPrunePresence struct{ readyPrunePresence }
+
+func (busyPrunePresence) GuardMemberPrune(uuid.UUID) (func() bool, func(), bool) {
+	return nil, nil, false
+}
+
+type onlinePrunePresence struct{ readyPrunePresence }
+
+func (onlinePrunePresence) IsUserVisiblyOnline(uuid.UUID) bool { return true }
 
 func TestMemberPruneConfirmSkipsChangedEvidenceAndRejoin(t *testing.T) {
 	for _, mutate := range []struct {
 		name  string
 		apply func(t *testing.T, f eligiblePruneFixture)
 	}{
+		{"coverage restarted", func(t *testing.T, f eligiblePruneFixture) {
+			_, err := f.ts.DB.Exec(`UPDATE member_activity_coverage SET generation=generation+1 WHERE basis='server_activity'`)
+			require.NoError(t, err)
+		}},
+		{"presence guard unavailable", func(t *testing.T, f eligiblePruneFixture) {
+			f.h.SetPrunePresenceForTest(busyPrunePresence{})
+		}},
+		{"visible before removal", func(t *testing.T, f eligiblePruneFixture) {
+			f.h.SetPrunePresenceForTest(onlinePrunePresence{})
+		}},
+		{"readiness lost after claim", func(t *testing.T, f eligiblePruneFixture) {
+			f.h.SetGraphPresenceCapture(&pruneCapture{db: f.ts.DB, beforeRemoval: func() { f.h.SetPrunePresenceForTest(nil) }})
+		}},
 		{"new activity", func(t *testing.T, f eligiblePruneFixture) {
 			_, err := f.ts.DB.Exec(`UPDATE server_member_activity SET last_server_activity_at=clock_timestamp() WHERE server_id=$1 AND user_id=$2`, f.serverID, f.targetID)
 			require.NoError(t, err)
@@ -306,7 +336,7 @@ func TestMemberPruneConfirmSkipsChangedEvidenceAndRejoin(t *testing.T) {
 			require.Equal(t, http.StatusOK, confirmed.Code, confirmed.Body.String())
 			var remains bool
 			require.NoError(t, f.ts.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id=$1 AND user_id=$2)`, f.serverID, f.targetID).Scan(&remains))
-			assert.True(t, remains, "changed activity or membership incarnation after preview must prevent deletion")
+			assert.True(t, remains, "a change after preview must prevent deletion")
 			status := f.do(http.MethodGet, "/servers/"+f.serverID+"/member-prune/"+f.preview, "")
 			assert.Contains(t, status.Body.String(), `"outcome":"skipped"`)
 		})
@@ -356,4 +386,53 @@ func TestMemberPruneDeliveryPendingReceiptIsCompleted(t *testing.T) {
 	require.Equal(t, http.StatusOK, status.Code, status.Body.String())
 	assert.Contains(t, status.Body.String(), `"status":"completed"`, "delivery trouble after a committed removal is not an in-progress result")
 	assert.Contains(t, status.Body.String(), `"outcome":"delivery_pending"`)
+}
+
+func TestMemberPrunePreviewRequiresReadyPresenceAndSufficientHistory(t *testing.T) {
+	f := newEligibleServerActivityPreview(t)
+	preview := func(body string) *httptest.ResponseRecorder {
+		return f.do(http.MethodPost, "/servers/"+f.serverID+"/member-prune/preview", body)
+	}
+	const body = `{"basis":"server_activity","period":"30d"}`
+	require.Equal(t, http.StatusConflict, preview(`{"basis":"server_activity","period":"90d"}`).Code, "only 70 days are covered")
+	f.h.SetPrunePresenceForTest(nil)
+	require.Equal(t, http.StatusNotFound, preview(body).Code)
+	f.h.SetPrunePresenceForTest(readyPrunePresence{})
+
+	_, err := f.ts.DB.Exec(`UPDATE server_member_activity SET last_server_activity_at=clock_timestamp() WHERE server_id=$1 AND user_id=$2`, f.serverID, f.targetID)
+	require.NoError(t, err)
+	w := preview(body)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var result struct {
+		Excluded   map[string]int `json:"excluded"`
+		Candidates []struct{}     `json:"candidates"`
+	}
+	testhelpers.ParseJSON(t, w, &result)
+	assert.Equal(t, 1, result.Excluded["recent"])
+	assert.Empty(t, result.Candidates)
+}
+
+func TestMemberPruneRefusedConfirmationLeavesPreviewUnclaimed(t *testing.T) {
+	f := newEligibleServerActivityPreview(t)
+	path := "/servers/" + f.serverID + "/member-prune/"
+	confirm := func(preview, user string) *httptest.ResponseRecorder {
+		return f.do(http.MethodPost, path+"confirm", `{"preview_id":"`+preview+`","user_ids":["`+user+`"]}`)
+	}
+	require.Equal(t, http.StatusNotFound, confirm(uuid.NewString(), f.targetID).Code)
+	require.Equal(t, http.StatusBadRequest, confirm(f.preview, f.ownerID).Code, "the owner was excluded from the preview")
+	// Seed the same per-actor budget as a completed batch, without relying on a timer.
+	key := "ratelimit:user:" + f.ownerID + ":member-prune"
+	ctx := context.Background()
+	require.NoError(t, f.ts.Redis.Set(ctx, key, 25, time.Minute).Err())
+	require.Equal(t, http.StatusTooManyRequests, confirm(f.preview, f.targetID).Code)
+	require.NoError(t, f.ts.Redis.Set(ctx, key, "invalid-counter", time.Minute).Err())
+	require.Equal(t, http.StatusServiceUnavailable, confirm(f.preview, f.targetID).Code)
+
+	status := f.do(http.MethodGet, path+f.preview, "")
+	require.Equal(t, http.StatusOK, status.Code, status.Body.String())
+	assert.JSONEq(t, `{"preview_id":"`+f.preview+`","status":"preview","counts":{},"results":[]}`, status.Body.String())
+	require.NoError(t, f.ts.Redis.Del(ctx, key).Err())
+	retry := confirm(f.preview, f.targetID)
+	require.Equal(t, http.StatusOK, retry.Code, retry.Body.String())
+	assert.Contains(t, retry.Body.String(), `"outcome":"removed"`)
 }

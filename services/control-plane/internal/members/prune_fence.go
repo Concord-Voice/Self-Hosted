@@ -59,12 +59,13 @@ func (h *Handler) guardPruneTx(ctx context.Context, tx *sql.Tx, req removalFence
 	}
 
 	var eligible bool
-	err = tx.QueryRowContext(ctx, pruneRanks+`
- SELECT NOT `+pruneProtected+` AND COALESCE((`+pruneObserved+`)=t.observed_at,false)
+	const eligibleSQL = pruneRanks + `
+ SELECT NOT ` + pruneProtected + ` AND COALESCE((` + pruneObserved + `)=t.observed_at,false)
  AND sm.joined_at=t.joined_at AND sm.joined_at<=t.observed_at AND t.observed_at<p.cutoff
- `+pruneMemberFrom+` JOIN member_prune_targets t ON t.user_id=sm.user_id AND t.preview_id=$5
+ ` + pruneMemberFrom + ` JOIN member_prune_targets t ON t.user_id=sm.user_id AND t.preview_id=$5
  JOIN member_prune_previews p ON p.id=t.preview_id
- WHERE sm.server_id=$1 AND sm.user_id=$6`, req.serverID, req.actorID, int64(rbac.PermAdministrator), basis, req.pruneID, req.targetUserID).Scan(&eligible)
+ WHERE sm.server_id=$1 AND sm.user_id=$6`
+	err = tx.QueryRowContext(ctx, eligibleSQL, req.serverID, req.actorID, int64(rbac.PermAdministrator), basis, req.pruneID, req.targetUserID).Scan(&eligible)
 	if err != nil {
 		return nil, nil, err
 	}

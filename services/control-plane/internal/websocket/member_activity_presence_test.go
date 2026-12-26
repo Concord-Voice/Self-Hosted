@@ -13,6 +13,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMemberActivityPruneRequiresReadyRecorder(t *testing.T) {
+	memberID := uuid.New()
+	assertBlocked := func(hub *websocket.Hub) {
+		t.Helper()
+		assert.False(t, hub.MemberPruningReady())
+		assert.True(t, hub.IsUserVisiblyOnline(memberID), "unknown visibility must block removal")
+		seal, release, ok := hub.GuardMemberPrune(memberID)
+		assert.False(t, ok)
+		assert.Nil(t, seal)
+		assert.Nil(t, release)
+	}
+
+	var hub *websocket.Hub
+	service := memberactivity.NewService(nil)
+	hub.SetMemberActivityService(service)
+	assertBlocked(hub)
+	hub = &websocket.Hub{}
+	assertBlocked(hub)
+	hub.SetMemberActivityService(service)
+	assertBlocked(hub)
+}
+
 func TestMemberActivityPresenceRecordsOnlyPublicIntervals(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	owner := ts.CreateTestUser(t, "presence-owner")
@@ -102,5 +124,14 @@ func TestMemberActivityPruneGuardSealsVisibilityGeneration(t *testing.T) {
 	stableSeal, stableRelease, stableOK := hub.GuardMemberPrune(memberID)
 	require.True(t, stableOK, "releasing the first guard permits a new stable transaction")
 	assert.True(t, stableSeal(), "a stable offline member can pass the final visibility check")
+	assert.False(t, stableSeal(), "a reservation can only be sealed once")
 	stableRelease()
+
+	require.True(t, hub.MemberPruningReady())
+	detachedSeal, detachedRelease, ok := hub.GuardMemberPrune(memberID)
+	require.True(t, ok)
+	defer detachedRelease()
+	hub.SetMemberActivityService(nil)
+	assert.False(t, hub.MemberPruningReady())
+	assert.False(t, detachedSeal(), "losing the recorder invalidates an outstanding offline guard")
 }

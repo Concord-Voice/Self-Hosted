@@ -145,10 +145,11 @@ const pruneMemberFrom = ` FROM server_members sm
 const pruneObserved = `CASE WHEN $4='server_activity' THEN a.last_server_activity_at ELSE a.last_visible_online_at END`
 
 func (h *Handler) collectPruneCandidates(ctx context.Context, tx *sql.Tx, id managementIdentity, p *prunePreview) error {
-	rows, err := tx.QueryContext(ctx, pruneRanks+`
- SELECT sm.user_id,u.username,u.display_name,sm.joined_at,`+pruneProtected+`, `+pruneObserved+` AS observed
- `+pruneMemberFrom+` JOIN users u ON u.id=sm.user_id WHERE sm.server_id=$1
- ORDER BY observed ASC NULLS LAST,sm.user_id`, id.server, id.actor, int64(rbac.PermAdministrator), p.Basis)
+	const candidateSQL = pruneRanks + `
+ SELECT sm.user_id,u.username,u.display_name,sm.joined_at,` + pruneProtected + `, ` + pruneObserved + ` AS observed
+ ` + pruneMemberFrom + ` JOIN users u ON u.id=sm.user_id WHERE sm.server_id=$1
+ ORDER BY observed ASC NULLS LAST,sm.user_id`
+	rows, err := tx.QueryContext(ctx, candidateSQL, id.server, id.actor, int64(rbac.PermAdministrator), p.Basis)
 	if err != nil {
 		return err
 	}

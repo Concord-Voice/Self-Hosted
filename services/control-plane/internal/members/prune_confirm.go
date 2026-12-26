@@ -61,7 +61,8 @@ func (h *Handler) claimPrune(ctx context.Context, id managementIdentity, s prune
 	defer func() { _ = tx.Rollback() }()
 	var selection []byte
 	var active bool
-	err = tx.QueryRowContext(ctx, `SELECT selection,expires_at > clock_timestamp()`+previewForActor+` FOR UPDATE`, s.preview, id.server, id.actor, id.session).Scan(&selection, &active)
+	const claimSQL = `SELECT selection,expires_at > clock_timestamp()` + previewForActor + ` FOR UPDATE`
+	err = tx.QueryRowContext(ctx, claimSQL, s.preview, id.server, id.actor, id.session).Scan(&selection, &active)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, errPruneUnavailable
 	}
@@ -214,7 +215,8 @@ func (h *Handler) writePruneReceipt(c *gin.Context, id managementIdentity, previ
 	}
 	defer func() { _ = tx.Rollback() }()
 	var selection []byte
-	err = tx.QueryRowContext(ctx, `SELECT selection`+previewForActor+` AND (confirmed_at IS NOT NULL OR expires_at>clock_timestamp())`, preview, id.server, id.actor, id.session).Scan(&selection)
+	const receiptSQL = `SELECT selection` + previewForActor + ` AND (confirmed_at IS NOT NULL OR expires_at>clock_timestamp())`
+	err = tx.QueryRowContext(ctx, receiptSQL, preview, id.server, id.actor, id.session).Scan(&selection)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = errPruneUnavailable
 	}

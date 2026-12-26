@@ -1056,6 +1056,37 @@ func initPhoneOperations(ctx context.Context, db *sql.DB, limits *redis.Client, 
 	return mfa.NewPhoneOperationsWithPolicy(db, keyring, cfg, provider, generation, limits, policy)
 }
 
+// startMemberActivity begins a fresh observation interval on every start.
+// The ordinary roster remains available while a deployment is being migrated.
+// Reader readiness is independent of the optional single-writer pruning lease.
+func startMemberActivity(ctx context.Context, db *sql.DB, hub *websocket.Hub, log *logger.Logger) (bool, func()) {
+	service := memberactivity.NewService(db)
+	stop := func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := service.Stop(stopCtx); err != nil {
+			log.Warn("Member activity service did not stop cleanly", "failure_class", "member_activity_stop")
+		}
+	}
+	if err := service.Start(ctx); err != nil {
+		log.Warn("Member activity service unavailable", "failure_class", "member_activity_start")
+		return false, stop
+	}
+	if err := service.EnableBasis(ctx, memberactivity.BasisVisibleOnline); err != nil {
+		log.Warn("Member activity visible basis unavailable", "failure_class", "member_activity_visible_basis")
+		stop()
+		return false, stop
+	}
+	hub.SetMemberActivityService(service)
+	if err := service.EnableBasis(ctx, memberactivity.BasisServerActivity); err != nil {
+		log.Warn("Member activity server basis unavailable", "failure_class", "member_activity_server_basis")
+	}
+	if err := service.EnablePruning(ctx, memberactivity.ConfigFromEnv()); err != nil {
+		log.Warn("Member pruning unavailable", "failure_class", "member_activity_lease")
+	}
+	return true, stop
+}
+
 // NewRouter creates a new API router and returns its background runtime dependencies.
 func NewRouter(
 	lifecycleCtx context.Context,
@@ -1107,38 +1138,7 @@ func NewRouter(
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
 
-	// Member activity starts an intentionally new coverage interval on every
-	// process start. The service and its lease are optional at boot so an older
-	// or partially migrated deployment keeps its ordinary roster available; it
-	// must, however, fail closed by withholding activity and prune readiness.
-	memberActivityService := memberactivity.NewService(db)
-	memberActivityStarted := false
-	memberManagementReady := false
-	if err := memberActivityService.Start(lifecycleCtx); err == nil {
-		memberActivityStarted = true
-		if err := memberActivityService.EnableBasis(lifecycleCtx, memberactivity.BasisVisibleOnline); err == nil {
-			hub.SetMemberActivityService(memberActivityService)
-			// The read supplement (join/account dates and any active bases) is
-			// available independently of pruning. Per-basis prune availability is
-			// returned by the supplement rather than hidden behind this capability.
-			memberManagementReady = true
-			// Server activity is independently tracked. Its transactional writers
-			// are already constructed from the control-plane database, so a
-			// failure here leaves only that basis unavailable.
-			if err := memberActivityService.EnableBasis(lifecycleCtx, memberactivity.BasisServerActivity); err != nil {
-				log.Warn("Member activity server basis unavailable", "failure_class", "member_activity_server_basis")
-			}
-			// The optional single-writer lease affects only prune_bases. A failed
-			// or disabled lease must not suppress the reader capability.
-			if err := memberActivityService.EnablePruning(lifecycleCtx, memberactivity.ConfigFromEnv()); err != nil {
-				log.Warn("Member pruning unavailable", "failure_class", "member_activity_lease")
-			}
-		} else {
-			log.Warn("Member activity visible basis unavailable", "failure_class", "member_activity_visible_basis")
-		}
-	} else {
-		log.Warn("Member activity service unavailable", "failure_class", "member_activity_start")
-	}
+	memberManagementReady, stopMemberActivity := startMemberActivity(lifecycleCtx, db, hub, log)
 
 	// Fence the phone generation after admission validation and before opening
 	// NATS connections or starting the readiness prober.
@@ -3814,13 +3814,7 @@ func NewRouter(
 		readinessProber.Stop()
 		stopAdministratorOverrideCleanup()
 		rbac.AwaitAdministratorOverrideCleanupStop(waitAdministratorOverrideCleanup, rbac.AdministratorOverrideCleanupStopWait, log)
-		if memberActivityStarted {
-			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := memberActivityService.Stop(stopCtx); err != nil {
-				log.Warn("Member activity service did not stop cleanly", "failure_class", "member_activity_stop")
-			}
-		}
+		stopMemberActivity()
 		presenceCloser()
 		authHandler.CloseRecoveryJobs()
 	}

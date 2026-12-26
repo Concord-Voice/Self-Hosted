@@ -25,6 +25,37 @@ func activityFixture(t *testing.T) (*sql.DB, string, string, time.Time) {
 	return db, server.String(), member.String(), joined
 }
 
+func TestRecordCurrentTx_IgnoresEventBeforeMembership(t *testing.T) {
+	db, serverID, userID, joined := activityFixture(t)
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	require.NoError(t, serveractivity.RecordCurrentTx(ctx, tx, serverID, userID, joined.Add(-time.Microsecond)))
+	require.NoError(t, tx.Commit())
+	var n int
+	require.NoError(t, db.QueryRow(`SELECT count(*) FROM server_member_activity WHERE server_id=$1 AND user_id=$2`, serverID, userID).Scan(&n))
+	assert.Zero(t, n, "a late voice event must not create activity for a newer membership")
+}
+
+func TestRecordRequiresOpenTransactionAndMembership(t *testing.T) {
+	db, serverID, userID, joined := activityFixture(t)
+	ctx := context.Background()
+	require.Error(t, serveractivity.RecordCurrentTx(ctx, nil, serverID, userID, joined))
+	require.Error(t, serveractivity.RecordTx(ctx, nil, serverID, userID, joined))
+
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	require.ErrorContains(t, serveractivity.RecordTx(ctx, tx, serverID, userID, time.Time{}), "incarnation unavailable")
+	require.NoError(t, tx.Rollback())
+
+	// A failed lookup must not be mistaken for a late event with no membership.
+	require.ErrorIs(t, serveractivity.RecordCurrentTx(ctx, tx, serverID, userID, joined), sql.ErrTxDone)
+	require.ErrorIs(t, serveractivity.RecordTx(ctx, tx, serverID, userID, joined), sql.ErrTxDone)
+}
+
 // Records must be transaction-bound and tied to exactly the same membership
 // incarnation. The message and voice paths use this helper after admission.
 func TestRecordCurrentTx_CurrentMembershipOnly(t *testing.T) {

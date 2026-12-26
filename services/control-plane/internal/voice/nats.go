@@ -3976,7 +3976,7 @@ func (s *NATSSubscriber) upsertServerVoiceParticipant(
 	admission *voiceJoinedAdmission,
 ) (serverVoiceMutationResult, error) {
 	mutationResult, applied, claimStatus, err := s.mutateServerVoiceParticipant(
-		ctx, uuid.Nil, channelID, senderID, eventAt, admission, false, false,
+		ctx, uuid.Nil, channelID, senderID, eventAt, serverHeartbeatParticipantMutationConfig{admission: admission},
 	)
 	if err != nil || !applied {
 		return mutationResult, err
@@ -3990,9 +3990,7 @@ func (s *NATSSubscriber) mutateServerVoiceParticipant(
 	ctx context.Context,
 	serverID, channelID, senderID uuid.UUID,
 	eventAt time.Time,
-	admission *voiceJoinedAdmission,
-	loadMetadata bool,
-	recordServerActivity bool,
+	config serverHeartbeatParticipantMutationConfig,
 ) (serverVoiceMutationResult, bool, voiceLifecycleClaimStatus, error) {
 	var mutationResult serverVoiceMutationResult
 	applied, claimStatus, err := s.withVoiceLifecycleClaimStatus(
@@ -4009,19 +4007,19 @@ func (s *NATSSubscriber) mutateServerVoiceParticipant(
 		) (bool, error) {
 			var mutationErr error
 			mutationResult, mutationErr = moveServerVoiceParticipant(
-				ctx, tx, channelID, senderID, eventAt, admission,
+				ctx, tx, channelID, senderID, eventAt, config.admission,
 			)
 			if mutationErr != nil {
 				return false, mutationErr
 			}
-			if mutationResult.applied && serverID != uuid.Nil && recordServerActivity &&
+			if mutationResult.applied && serverID != uuid.Nil && config.recordServerActivity &&
 				(mutationResult.added || mutationResult.reclaimed) {
 				if err := serveractivity.RecordCurrentTx(ctx, tx, serverID.String(), senderID.String(), eventAt); err != nil {
 					return false, fmt.Errorf("record server member voice activity: %w", err)
 				}
 			}
 			if mutationResult.applied && serverID != uuid.Nil &&
-				(loadMetadata || admission != nil || mutationResult.added || mutationResult.reclaimed || claimStatus == voiceLifecycleDuplicate) {
+				(config.loadMetadata || config.admission != nil || mutationResult.added || mutationResult.reclaimed || claimStatus == voiceLifecycleDuplicate) {
 				meta, err := loadServerVoiceParticipantMetaTx(ctx, tx, serverID, channelID, senderID)
 				if err != nil {
 					mutationResult = serverVoiceMutationResult{}
@@ -8984,7 +8982,7 @@ func (s *NATSSubscriber) applyServerHeartbeatParticipant(
 		)
 		applyMutation := func() (bool, error) {
 			mutationResult, mutationApplied, claimStatus, mutationErr = s.mutateServerVoiceParticipant(
-				mutationCtx, serverID, channelID, participantID, eventAt, config.admission, config.loadMetadata, config.recordServerActivity,
+				mutationCtx, serverID, channelID, participantID, eventAt, config,
 			)
 			// A commit error can leave the database outcome indeterminate. Fence
 			// that result too so terminal delivery retries rather than crossing it.
