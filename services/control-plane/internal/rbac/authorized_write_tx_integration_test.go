@@ -37,7 +37,7 @@ func TestWithServerAuthorizedWriteTx_Runtime(t *testing.T) {
 			ActorID:    actor.ID,
 			TokenEpoch: tokenEpoch,
 			Perm:       rbac.PermInvite,
-		}, func(ctx context.Context, tx *sql.Tx) error {
+		}, func(_ context.Context, _ *sql.Tx) error {
 			called = true
 			return nil
 		})
@@ -60,7 +60,7 @@ func TestWithServerAuthorizedWriteTx_Runtime(t *testing.T) {
 					ActorID:    actor.ID,
 					TokenEpoch: tokenEpoch,
 					Perm:       rbac.PermInvite,
-				}, func(ctx context.Context, tx *sql.Tx) error {
+				}, func(_ context.Context, _ *sql.Tx) error {
 					mu.Lock()
 					entered++
 					if entered == 2 {
@@ -112,7 +112,7 @@ func TestWithServerAuthorizedWriteTx_Runtime(t *testing.T) {
 			ActorID:    actor.ID,
 			TokenEpoch: tokenEpoch,
 			Perm:       rbac.PermInvite,
-		}, func(ctx context.Context, tx *sql.Tx) error {
+		}, func(_ context.Context, _ *sql.Tx) error {
 			called = true
 			return nil
 		})
@@ -128,7 +128,7 @@ func TestWithServerAuthorizedWriteTx_Runtime(t *testing.T) {
 			ActorID:    actor.ID,
 			TokenEpoch: tokenEpoch,
 			Perm:       rbac.PermInvite,
-		}, func(ctx context.Context, tx *sql.Tx) error {
+		}, func(_ context.Context, _ *sql.Tx) error {
 			called = true
 			return nil
 		})

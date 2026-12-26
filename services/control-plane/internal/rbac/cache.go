@@ -170,19 +170,6 @@ func (c *PermissionCache) bump(ctx context.Context, key string) error {
 	return c.redis.Set(ctx, key, gen, permgen.TTL).Err()
 }
 
-// DropUserGeneration is BumpUser's fallback. It deletes the user's generation
-// key, then every cached value for userID (InvalidateUser).
-//
-// Deleting the generation is what invalidates. A cache read with a missing
-// generation is a miss, and Set reseeds a fresh one with SET NX; a step-up
-// grace read with one is not covered (stepup.GraceRead.gensComplete). So
-// nothing tagged or stamped before the drop can match again, including a value
-// a compute already in flight publishes afterwards. Deleting only the values,
-// as the fallback once did, left in place the generation every grace is
-// stamped against: a grace taken before an MFA factor change outlived it
-// (Codex review of #3454). The values are deleted too so they stop holding
-// memory; if that half fails they are already unreadable, and the error is
-// still returned for the caller to log.
 // BumpUserWithMFA replaces both the user's permission generation and MFA-only
 // grace generation atomically in one MULTI/EXEC transaction.
 func (c *PermissionCache) BumpUserWithMFA(ctx context.Context, userID string) error {
@@ -212,6 +199,19 @@ func (c *PermissionCache) bumpPair(ctx context.Context, keyA, keyB string) error
 	return err
 }
 
+// DropUserGeneration is BumpUser's fallback. It deletes the user's generation
+// key, then every cached value for userID (InvalidateUser).
+//
+// Deleting the generation is what invalidates. A cache read with a missing
+// generation is a miss, and Set reseeds a fresh one with SET NX; a step-up
+// grace read with one is not covered (stepup.GraceRead.gensComplete). So
+// nothing tagged or stamped before the drop can match again, including a value
+// a compute already in flight publishes afterwards. Deleting only the values,
+// as the fallback once did, left in place the generation every grace is
+// stamped against: a grace taken before an MFA factor change outlived it
+// (Codex review of #3454). The values are deleted too so they stop holding
+// memory; if that half fails they are already unreadable, and the error is
+// still returned for the caller to log.
 func (c *PermissionCache) DropUserGeneration(ctx context.Context, userID string) error {
 	if err := c.redis.Unlink(ctx, permgen.UserKey(userID), permgen.MFAUserKey(userID)).Err(); err != nil {
 		return err
