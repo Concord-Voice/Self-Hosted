@@ -1,0 +1,58 @@
+name: Publish wiki updates
+
+on: gollum
+
+permissions: {}
+
+concurrency:
+  group: wiki-portal
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Concord-Voice/Self-Hosted' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare public wiki with the deployed portal
+        id: wiki
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+        run: |
+          set -euo pipefail
+          # The stable Pages hostname serves main without a browser challenge.
+          live=$(curl -q --fail --silent --show-error --max-time 15 --retry 2 \
+            -H 'Cache-Control: no-cache' -A 'ConcordVoice-Wiki-Sync/1.0' \
+            https://concordvoice-preview.pages.dev/docs/manifest.json |
+            jq -er 'select(.schemaVersion == 1) | .wikis["self-hosted"] |
+              select(.repository == "Concord-Voice/Self-Hosted") | .commit')
+          head=$(git -c credential.helper= ls-remote --exit-code \
+            https://github.com/Concord-Voice/Self-Hosted.wiki.git HEAD | cut -f1)
+          if [[ ! "$live" =~ ^[0-9a-f]{40}$ || ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Cannot compare the deployed and current wiki revisions"
+            exit 1
+          fi
+          if [[ "$head" != "$live" ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Request documentation rebuild
+        if: steps.wiki.outputs.changed == 'true'
+        env:
+          HOOK: ${{ secrets.CF_PAGES_WIKI_DEPLOY_HOOK }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$HOOK" != https://api.cloudflare.com/client/v4/pages/webhooks/deploy_hooks/* ]]; then
+            echo "::error::Configure the dedicated Pages wiki deploy hook"
+            exit 1
+          fi
+          status=$(curl -q --silent --output /dev/null --write-out '%{http_code}' \
+            --max-time 20 --request POST "$HOOK") || {
+              echo "::error::The Pages request failed"
+              exit 1
+            }
+          [[ "$status" == 2?? ]] || { echo "::error::Pages returned HTTP $status"; exit 1; }
+          echo "Rebuild requested. Publication is confirmed by the deployed manifest."
