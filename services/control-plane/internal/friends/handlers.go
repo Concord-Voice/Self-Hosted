@@ -31,11 +31,15 @@ const (
 	// miss and the locked read's miss. Deliberately identical: a caller must not
 	// be able to tell the two apart, or the difference times how far a guessed
 	// code got through the claim.
-	errMsgInvalidFriendCode       = "Invalid friend code"
-	errMsgFailedSendFriendRequest = "Failed to send friend request"
-	errMsgFailedBlockUser         = "Failed to block user"
-	errMsgFailedAcceptRequest     = "Failed to accept friend request"
-	errMsgFailedRemoveFriend      = "Failed to remove friend"
+	errMsgInvalidFriendCode           = "Invalid friend code"
+	errMsgFailedSendFriendRequest     = "Failed to send friend request"
+	errMsgFailedBlockUser             = "Failed to block user"
+	errMsgFailedAcceptRequest         = "Failed to accept friend request"
+	errMsgFailedRemoveFriend          = "Failed to remove friend"
+	errMsgFriendRequestAlreadyPending = "Friend request already pending"
+	errMsgFriendRequestNotFound       = "Friend request not found"
+	errMsgFailedDeclineFriendRequest  = "Failed to decline friend request"
+	errMsgFriendRequestPendingUser    = "Friend request already pending with this user"
 )
 
 // Handler handles friend-related requests.
@@ -517,10 +521,10 @@ func (h *Handler) resolveSendRequestConflict(ctx context.Context, tx *sql.Tx, us
 		if code, msg := friendshipConflictResponse(existingStatus); code != 0 {
 			return sendRequestResult{statusCode: code, errMsg: msg}
 		}
-		return sendRequestResult{statusCode: http.StatusConflict, errMsg: "Friend request already pending"}
+		return sendRequestResult{statusCode: http.StatusConflict, errMsg: errMsgFriendRequestAlreadyPending}
 	}
 	if errors.Is(reErr, sql.ErrNoRows) {
-		return sendRequestResult{statusCode: http.StatusConflict, errMsg: "Friend request already pending"}
+		return sendRequestResult{statusCode: http.StatusConflict, errMsg: errMsgFriendRequestAlreadyPending}
 	}
 	h.log.Error("Failed to re-check existing friendship after conflict", "error", reErr)
 	return sendRequestResult{statusCode: http.StatusInternalServerError, errMsg: errMsgFailedSendFriendRequest}
@@ -531,7 +535,7 @@ func friendshipConflictResponse(status string) (int, string) {
 	case "accepted":
 		return http.StatusConflict, "Already friends"
 	case "pending":
-		return http.StatusConflict, "Friend request already pending"
+		return http.StatusConflict, errMsgFriendRequestAlreadyPending
 	case "blocked":
 		return http.StatusForbidden, "Cannot send friend request"
 	default:
@@ -680,7 +684,7 @@ func (h *Handler) acceptFriendRequest(c *gin.Context, requestID, userID, request
 		return presencehook.Complete(ctx, h.graphPresence, tx, plan)
 	})
 	if errors.Is(err, errFriendRequestNotAcceptable) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Friend request not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFriendRequestNotFound})
 		return
 	}
 	if err != nil {
@@ -749,7 +753,7 @@ func (h *Handler) RespondRequest(c *gin.Context) {
 		WHERE id = $1 AND addressee_id = $2 AND status = 'pending'
 	`, requestID, userID).Scan(&requesterID)
 	if err == sql.ErrNoRows {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Friend request not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFriendRequestNotFound})
 		return
 	}
 	if err != nil {
@@ -768,18 +772,18 @@ func (h *Handler) RespondRequest(c *gin.Context) {
 		WHERE id = $1 AND addressee_id = $2 AND status = 'pending'
 	`, requestID, userID)
 	if err != nil {
-		h.log.Error("Failed to decline friend request", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decline friend request"})
+		h.log.Error(errMsgFailedDeclineFriendRequest, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeclineFriendRequest})
 		return
 	}
 	deleted, err := res.RowsAffected()
 	if err != nil {
 		h.log.Error("Failed to read declined friend request rows", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decline friend request"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDeclineFriendRequest})
 		return
 	}
 	if deleted == 0 {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Friend request not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgFriendRequestNotFound})
 		return
 	}
 
@@ -1632,7 +1636,7 @@ func claimFriendshipConflictResponse(status string) (int, string) {
 	case "accepted":
 		return http.StatusConflict, "Already friends with this user"
 	case "pending":
-		return http.StatusConflict, "Friend request already pending with this user"
+		return http.StatusConflict, errMsgFriendRequestPendingUser
 	case "blocked":
 		return http.StatusForbidden, "Cannot add this user as a friend"
 	default:
@@ -1836,10 +1840,10 @@ func resolveClaimFriendshipConflict(ctx context.Context, tx *sql.Tx, userID, own
 		if respCode, msg := claimFriendshipConflictResponse(existingStatus); respCode != 0 {
 			return &claimRejection{status: respCode, message: msg}
 		}
-		return &claimRejection{status: http.StatusConflict, message: "Friend request already pending with this user"}
+		return &claimRejection{status: http.StatusConflict, message: errMsgFriendRequestPendingUser}
 	}
 	if errors.Is(reErr, sql.ErrNoRows) {
-		return &claimRejection{status: http.StatusConflict, message: "Friend request already pending with this user"}
+		return &claimRejection{status: http.StatusConflict, message: errMsgFriendRequestPendingUser}
 	}
 	return fmt.Errorf("re-check existing friendship after conflict: %w", reErr)
 }
