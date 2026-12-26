@@ -2,7 +2,7 @@
 
 [Self-Hosted #865](https://github.com/Concord-Voice/Self-Hosted/issues/865) · Child 01 of [#72](https://github.com/Concord-Voice/Self-Hosted/issues/72) · [Implementation plan](../plans/2026-12-26-865-minimize-control-plane-logs.md)
 
-## Decision for review
+## Approved design
 
 Operators need to see which routes fail and which ones are slow. Produce one small completion record for each request that reaches the Gin middleware. Group failures by route, status class and minute. Keep individual security decisions in their existing restricted channel. The proposed change removes the ability to search these records by address, person or request ID, including for failed sign-ins.
 
@@ -53,11 +53,15 @@ Remove duplicate login success, challenge, token storage and rotation messages. 
 
 Before removing a warning, match its decision to an asserted result. Verify authentication, challenge, replay, suspected theft, lockout, origin rejection and WebAuthn warnings in the restricted stream where applicable. Keep a dependency fault distinguishable from an ordinary refusal. In particular, use the existing closed dependency-unavailable observation for an admin authority read failure, preserving the 401. Do not emit a second copy of an existing verdict. If an essential distinction has no safe equivalent, hold that change for review. Never fall back to general output when the restricted writer is unavailable.
 
-### Development email MFA requires a decision
+### Email delivery and method availability
 
 When SMTP is missing, the [sign-in handler](../../../services/control-plane/internal/mfa/handlers.go) and the [shared mail service](../../../services/control-plane/internal/email/service.go) each have a path that logs the code. Suppressing one path would leave the other active. Suppressing delivery silently would tell developers to look for a message that never arrived.
 
-Require configured SMTP for development email sign-in, including a local test mailbox. Without it, use the existing delivery-unavailable response before claiming or storing a code. In the explicit `test` environment only, allow the existing isolated challenge fixture to store the code for verification with the same expiry and no log or external send. For configured SMTP preserve normal delivery, one-send ownership and rollback. Keep this check local to sign-in. Registration's [development verification helper](../../../scripts/concord-dev.sh), setup and account recovery remain separate.
+Require configured SMTP for development email sign-in, including a local test mailbox. Without it, use the existing delivery-unavailable response before claiming or storing a code. In the explicit `test` environment only, allow the existing isolated challenge fixture to store the code for verification with the same expiry and no log or external send. For configured SMTP preserve normal delivery, one-send ownership and rollback. Apply the same availability rule to the standalone email choice, paired `email_phone` choice, pairing eligibility and actual sign-in send. Recheck before sending if configuration changes. Preserve other eligible methods, including authenticator apps and security keys. If a required factor cannot be offered, fail closed. Never turn an empty method list into password-only access.
+
+Keep [paired sign-in](https://github.com/Concord-Voice/Self-Hosted/pull/763) on one challenge with email first, no session after the email step, unchanged expiry and attempt budgets, and a final policy check. Preserve [independent alternatives](https://github.com/Concord-Voice/Self-Hosted/pull/783), [verified backup targets](https://github.com/Concord-Voice/Self-Hosted/pull/839) and [send ownership and rollback](https://github.com/Concord-Voice/Self-Hosted/pull/843). Keep SMTP independent of the optional phone provider under [#615](https://github.com/Concord-Voice/Self-Hosted/issues/615). Provider migration, activation, configuration switches and issuer changes belong to [#617](https://github.com/Concord-Voice/Self-Hosted/issues/617).
+
+Registration's [development verification helper](../../../scripts/concord-dev.sh), setup and account recovery remain separate.
 
 ## Abuse controls, lifetime and rollout
 
