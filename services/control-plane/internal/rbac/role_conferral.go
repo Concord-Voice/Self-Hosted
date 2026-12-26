@@ -89,7 +89,7 @@ func denyOverrideChannelIDs(rows []roleDenyOverrideRow) []string {
 
 // roleCategoryAllowVerdict refuses when a role's category ALLOW bits exceed
 // actorServer (masked server-scope permissions). Administrator passes.
-func roleCategoryAllowVerdict(allow, inactive Permission, actorServer Permission, includeInactive bool) error {
+func roleCategoryAllowVerdict(allow, inactive, actorServer Permission, includeInactive bool) error {
 	if actorServer.Has(PermAdministrator) {
 		return nil
 	}

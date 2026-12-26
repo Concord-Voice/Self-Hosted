@@ -1516,12 +1516,13 @@ func (h *Handler) DeleteRole(c *gin.Context) {
 	if _, ok := h.loadDeletableRole(c, roleID, serverID); !ok {
 		return
 	}
+	const errMsgDeleteRoleHierarchy = "Cannot delete a role at or above your own position"
 	if preErr := h.preCheckRoleMutation(c.Request.Context(), serverID, userID, roleID, confersNothing, 0); preErr != nil {
-		h.mapGuardError(c, preErr, "Cannot delete a role at or above your own position", errMsgFailedDeleteRole)
+		h.mapGuardError(c, preErr, errMsgDeleteRoleHierarchy, errMsgFailedDeleteRole)
 		return
 	}
 	if preErr := h.preCheckRoleDenyLift(c.Request.Context(), serverID, userID, roleID, false); preErr != nil {
-		h.mapGuardError(c, preErr, "Cannot delete a role at or above your own position", errMsgFailedDeleteRole)
+		h.mapGuardError(c, preErr, errMsgDeleteRoleHierarchy, errMsgFailedDeleteRole)
 		return
 	}
 	confirm, ok := h.chargeRoleGate(c, serverID, userID, stepup.PurposeRoleDelete, stepUp.MFACode)
@@ -1551,7 +1552,7 @@ func (h *Handler) DeleteRole(c *gin.Context) {
 		h.logUnconfirmedAdministratorStrips(serverID, StripCauseRoleDelete, administratorStrips)
 	}
 	if h.respondCredentialEpochError(c, err) || respondRoleMutationPermissionError(c, err) || h.mapGuardError(c, err,
-		"Cannot delete a role at or above your own position", errMsgFailedDeleteRole) {
+		errMsgDeleteRoleHierarchy, errMsgFailedDeleteRole) {
 		return
 	}
 	h.settleRoleGate(c.Request.Context(), outcome, confirm, userID)
@@ -2414,14 +2415,15 @@ func (h *Handler) UnassignRole(c *gin.Context) {
 	if _, ok := h.loadUnassignableRole(c, roleID, serverID); !ok {
 		return
 	}
+	const errMsgUnassignRoleHierarchy = "Cannot unassign a role with equal or higher position than your own"
 	if preErr := h.preCheckRoleMutation(c.Request.Context(), serverID, actorID, roleID, confersNothing, 0); preErr != nil {
 		h.mapGuardError(c, preErr,
-			"Cannot unassign a role with equal or higher position than your own", errMsgFailedUnassignRole)
+			errMsgUnassignRoleHierarchy, errMsgFailedUnassignRole)
 		return
 	}
 	if preErr := h.preCheckRoleDenyLift(c.Request.Context(), serverID, actorID, roleID, true); preErr != nil {
 		h.mapGuardError(c, preErr,
-			"Cannot unassign a role with equal or higher position than your own", errMsgFailedUnassignRole)
+			errMsgUnassignRoleHierarchy, errMsgFailedUnassignRole)
 		return
 	}
 
@@ -2455,7 +2457,7 @@ func (h *Handler) UnassignRole(c *gin.Context) {
 		return
 	}
 	if h.respondCredentialEpochError(c, err) || respondRoleMutationPermissionError(c, err) || h.mapGuardError(c, err,
-		"Cannot unassign a role with equal or higher position than your own",
+		errMsgUnassignRoleHierarchy,
 		errMsgFailedUnassignRole) {
 		return
 	}
@@ -4474,9 +4476,6 @@ func (h *Handler) respondChannelPermissionSyncError(c *gin.Context, req channelS
 	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateSync})
 }
 
-// SetChannelPermissionSync enables or disables category permission sync for a channel.
-// When sync is enabled, the channel's overrides are replaced with the parent category's overrides
-// and kept in sync when the category changes.
 func (h *Handler) preCheckChannelPermissionSyncCopy(c *gin.Context, serverID, userID, channelID string, categoryID *string, syncPermissions bool) bool {
 	if !syncPermissions || categoryID == nil {
 		return true
@@ -4496,6 +4495,9 @@ func (h *Handler) preCheckChannelPermissionSyncCopy(c *gin.Context, serverID, us
 	return true
 }
 
+// SetChannelPermissionSync enables or disables category permission sync for a channel.
+// When sync is enabled, the channel's overrides are replaced with the parent category's overrides
+// and kept in sync when the category changes.
 func (h *Handler) SetChannelPermissionSync(c *gin.Context) {
 	req, ok := h.loadAuthorizedChannelSyncRequest(c)
 	if !ok {
