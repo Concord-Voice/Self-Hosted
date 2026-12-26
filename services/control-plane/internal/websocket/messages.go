@@ -116,6 +116,11 @@ type ServerBroadcastMessage struct {
 	RequireVoiceViewAuth bool
 	// RequireChannelViewAuth resolves the channel's text or voice view bit.
 	RequireChannelViewAuth                      bool
+	serverSubscribersOnly                       bool
+	exemptUserIDs                               map[uuid.UUID]struct{}
+	snapshotMode                                bool
+	snapshotViewerIDs                           map[uuid.UUID]struct{}
+	channelListEvent                            *ChannelListEvent
 	serverVoiceParticipantID                    uuid.UUID
 	serverVoiceRetryOnAuthorizationInvalidation bool
 	serverVoiceTerminalReceipt                  chan ServerVoiceTerminalDeliveryOutcome
