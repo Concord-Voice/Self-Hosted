@@ -958,13 +958,12 @@ func TestResolver_InvalidateChannel_DelegatesToCache(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), existsBefore, "channel-scoped permission should be cached after GetEffectivePermissions")
 
-	// Invalidate via the public passthrough.
+	// Invalidate via the public generation publisher.
 	require.NoError(t, resolver.PublishPermissionInputChange(ctx, rbac.ServerPermissionChange(serverID)))
 
-	// The channel-scoped key for this (server, *, channel) must be cleared.
-	existsAfter, err := ts.Redis.Exists(ctx, cacheKey).Result()
-	require.NoError(t, err)
-	assert.Equal(t, int64(0), existsAfter, "InvalidateChannel should clear the channel-scoped cache entry")
+	// The channel-scoped cache entry must miss via the bumped server generation.
+	_, ok, _ := rbac.NewPermissionCache(ts.Redis).Get(ctx, serverID, member.ID, channelID)
+	assert.False(t, ok, "PublishPermissionInputChange should invalidate the channel-scoped cache entry")
 }
 
 // Every channel-scoped entry point takes serverID and channelID separately and

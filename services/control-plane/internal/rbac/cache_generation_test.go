@@ -308,7 +308,29 @@ var errInjected = errors.New("injected redis failure")
 func (h *failingRedis) DialHook(next redis.DialHook) redis.DialHook { return next }
 
 func (h *failingRedis) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return next
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		hasPermGenSet := false
+		for _, cmd := range cmds {
+			args := cmd.Args()
+			if cmd.Name() == "set" && len(args) > 1 && strings.HasPrefix(fmt.Sprint(args[1]), "permgen:") {
+				hasPermGenSet = true
+				break
+			}
+		}
+		if hasPermGenSet {
+			h.mu.Lock()
+			h.setAttempts++
+			fail := h.setAttempts <= h.failSets
+			h.mu.Unlock()
+			if fail {
+				for _, cmd := range cmds {
+					cmd.SetErr(errInjected)
+				}
+				return errInjected
+			}
+		}
+		return next(ctx, cmds)
+	}
 }
 
 func (h *failingRedis) ProcessHook(next redis.ProcessHook) redis.ProcessHook {

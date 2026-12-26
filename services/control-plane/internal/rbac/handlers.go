@@ -4477,20 +4477,32 @@ func (h *Handler) respondChannelPermissionSyncError(c *gin.Context, req channelS
 // SetChannelPermissionSync enables or disables category permission sync for a channel.
 // When sync is enabled, the channel's overrides are replaced with the parent category's overrides
 // and kept in sync when the category changes.
+func (h *Handler) preCheckChannelPermissionSyncCopy(c *gin.Context, serverID, userID, channelID string, categoryID *string, syncPermissions bool) bool {
+	if !syncPermissions || categoryID == nil {
+		return true
+	}
+	actorPerms, pErr := h.resolver.GetEffectivePermissions(c.Request.Context(), serverID, userID, "")
+	if pErr != nil {
+		return true
+	}
+	copied, cErr := readCategoryCopiedAllowTx(c.Request.Context(), h.db, *categoryID, []string{channelID})
+	if cErr != nil {
+		return true
+	}
+	if authorizeOverrideCopy(actorPerms, copied) != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
+		return false
+	}
+	return true
+}
+
 func (h *Handler) SetChannelPermissionSync(c *gin.Context) {
 	req, ok := h.loadAuthorizedChannelSyncRequest(c)
 	if !ok {
 		return
 	}
-	if req.syncPermissions && req.categoryID != nil {
-		if actorPerms, pErr := h.resolver.GetEffectivePermissions(c.Request.Context(), req.serverID, req.userID, ""); pErr == nil {
-			if copied, cErr := readCategoryCopiedAllowTx(c.Request.Context(), h.db, *req.categoryID, []string{req.channelID}); cErr == nil {
-				if authorizeOverrideCopy(actorPerms, copied) != nil {
-					c.JSON(http.StatusForbidden, gin.H{"error": errMsgCannotGrantPerms})
-					return
-				}
-			}
-		}
+	if !h.preCheckChannelPermissionSyncCopy(c, req.serverID, req.userID, req.channelID, req.categoryID, req.syncPermissions) {
+		return
 	}
 	var administratorStrips []administratorOverrideStrip
 	req.administratorStrips = &administratorStrips
