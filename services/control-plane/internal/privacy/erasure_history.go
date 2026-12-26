@@ -34,6 +34,7 @@ func (h *Handler) SetErasureHistoryService(service erasureHistoryService) {
 	h.erasureHistory = service
 }
 
+// ErasureHistoryPreview returns the signed-in account’s current erasure options.
 func (h *Handler) ErasureHistoryPreview(c *gin.Context) {
 	actor, ok := erasureHistoryActor(c)
 	if !ok {
@@ -48,6 +49,7 @@ func (h *Handler) ErasureHistoryPreview(c *gin.Context) {
 	writeErasureHistoryJSON(c, http.StatusOK, preview)
 }
 
+// ErasureHistoryPrepare records an explicit choice for review and issues a status receipt.
 func (h *Handler) ErasureHistoryPrepare(c *gin.Context) {
 	actor, ok := erasureHistoryActor(c)
 	if !ok {
@@ -72,6 +74,7 @@ func (h *Handler) ErasureHistoryPrepare(c *gin.Context) {
 	writeErasureHistoryReview(c, review, true)
 }
 
+// ErasureHistoryReview retrieves a pending choice without reissuing the status secret.
 func (h *Handler) ErasureHistoryReview(c *gin.Context) {
 	actor, ok := erasureHistoryActor(c)
 	if !ok {
@@ -88,6 +91,7 @@ func (h *Handler) ErasureHistoryReview(c *gin.Context) {
 	writeErasureHistoryReview(c, review, false)
 }
 
+// ErasureHistoryCancel withdraws the caller’s pending operation.
 func (h *Handler) ErasureHistoryCancel(c *gin.Context) {
 	actor, ok := erasureHistoryActor(c)
 	if !ok {
@@ -107,6 +111,7 @@ func (h *Handler) ErasureHistoryCancel(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+// ErasureHistoryConfirm submits the reviewed choice and account proofs for admission.
 func (h *Handler) ErasureHistoryConfirm(c *gin.Context) {
 	actor, ok := erasureHistoryActor(c)
 	if !ok {

@@ -11,6 +11,7 @@ import (
 
 const workerGeneration = 2
 
+// Lease identifies the worker and fencing token for one operation.
 type Lease struct {
 	OperationID, Owner uuid.UUID
 	Token              int64
@@ -64,11 +65,12 @@ func (s *Service) Advance(ctx context.Context, l Lease, transition func(context.
 	if err != nil {
 		return false, ErrUnavailable
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var user, nonce uuid.UUID
 	var raw []byte
 	var action Action
-	args := []any{l.OperationID, l.Owner, l.Token, workerGeneration}
+	args := make([]any, 0, 5)
+	args = append(args, l.OperationID, l.Owner, l.Token, workerGeneration)
 	err = tx.QueryRowContext(ctx, `SELECT o.subject_id,o.manifest,o.action,o.nonce
   FROM erasure_history_jobs j JOIN erasure_history_operations o USING(operation_id)
   WHERE o.state='erasure_in_progress' AND `+leaseGuard+` FOR UPDATE OF j,o`, args...).Scan(&user, &raw, &action, &nonce)
@@ -183,7 +185,7 @@ func remaining(ctx context.Context, tx *sql.Tx, id uuid.UUID, m manifest) (*Cont
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	left := make(map[string]*Context, len(m.Snapshot.Contexts))
 	for i := range m.Snapshot.Contexts {
 		c := &m.Snapshot.Contexts[i]

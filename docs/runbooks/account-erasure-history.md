@@ -123,9 +123,11 @@ an identity, rewrite ciphertext or issue old keys to compensate.
 ## Limits of the local verification
 
 A local PostgreSQL 16 rehearsal used 10,000 synthetic conversations and
-50,000 messages. The migration CLI rolled back from 273 to 270 in 7.681 s
-and reapplied 271–273 in 1.627 s, one migration per invocation. These wall
-times include startup and connection setup under concurrent test load.
+50,000 messages. With the reader grants table, index and foreign key
+created together in 273, the migration CLI rolled back from 273 to 270 in
+0.206 s and reapplied 271–273 in 0.180 s. These wall times include startup
+and connection setup for one invocation per migration. An earlier rehearsal
+under concurrent test load took 7.681 s down and 1.627 s up.
 All conversations and messages remained present at every step. Downgrading
 to 271 restored the unvalidated creator constraint. Applying 272 validated
 it again. A concurrent writer forced the three-second lock timeout on

@@ -47,7 +47,7 @@ func (s *Service) preflight(ctx context.Context, a lf.AccessIdentity, x identity
 	if err != nil {
 		return "", ErrUnavailable
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if err = s.bind(ctx, tx, a, &x); err != nil {
 		return "", err
 	}
@@ -55,6 +55,7 @@ func (s *Service) preflight(ctx context.Context, a lf.AccessIdentity, x identity
 	return o.State, err
 }
 
+// Confirm revalidates the choice and account proofs before admitting an operation.
 func (s *Service) Confirm(ctx context.Context, a lf.AccessIdentity, p ConfirmRequest) (result Result, retErr error) {
 	if !validChoice(p.Action, p.OperationNonce, p.ContextDecisions) || p.OperationID == uuid.Nil || p.ReviewRevision == "" || p.Password == "" {
 		return Result{}, ErrInvalid
@@ -79,7 +80,7 @@ func (s *Service) Confirm(ctx context.Context, a lf.AccessIdentity, p ConfirmReq
 	if err != nil {
 		return Result{}, ErrUnavailable
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout='3s'`); err != nil {
 		return Result{}, ErrUnavailable
 	}

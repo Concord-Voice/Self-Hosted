@@ -15,10 +15,18 @@ CREATE TABLE erasure_history_items (
 CREATE INDEX erasure_history_item_lookup ON erasure_history_items(kind,item_id);
 CREATE INDEX erasure_history_item_context ON erasure_history_items(context_id);
 CREATE INDEX erasure_history_item_server ON erasure_history_items(server_id) WHERE server_id IS NOT NULL;
-ALTER TABLE erasure_history_reader_grants
-    ADD CONSTRAINT erasure_history_reader_item_fk
-    FOREIGN KEY (operation_id,kind,item_id) REFERENCES erasure_history_items(operation_id,kind,item_id)
-    ON DELETE CASCADE;
+
+CREATE TABLE erasure_history_reader_grants (
+    operation_id UUID NOT NULL REFERENCES erasure_history_operations(operation_id) ON DELETE RESTRICT,
+    kind TEXT NOT NULL,
+    item_id UUID NOT NULL,
+    viewer_id UUID NOT NULL,
+    PRIMARY KEY (operation_id, kind, item_id, viewer_id),
+    CONSTRAINT erasure_history_reader_item_fk
+        FOREIGN KEY (operation_id, kind, item_id)
+        REFERENCES erasure_history_items(operation_id, kind, item_id) ON DELETE CASCADE
+);
+COMMENT ON TABLE erasure_history_reader_grants IS 'Explicit historical reader grants for an erasure operation.';
 CREATE INDEX erasure_history_grant_viewer ON erasure_history_reader_grants(viewer_id);
 
 -- Remove historical eligibility on departure, including when a membership

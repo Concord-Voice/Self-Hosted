@@ -28,6 +28,7 @@ type historyAttempt struct {
 	proofErr   error
 }
 
+// Start checks the erasure prerequisites and reserves a proof attempt for the caller.
 func (h HistoryAuthority) Start(ctx context.Context, a lf.AccessIdentity, p eh.ConfirmRequest) (eh.Attempt, error) {
 	s := h.Account
 	if s == nil || !s.AudienceFenceWired() {

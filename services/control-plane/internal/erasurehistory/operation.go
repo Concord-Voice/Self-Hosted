@@ -83,7 +83,7 @@ func (s *Service) Prepare(ctx context.Context, a lf.AccessIdentity, p PrepareReq
 	if err != nil {
 		return Review{}, ErrUnavailable
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if err = s.bind(ctx, tx, a, &x); err != nil {
 		return Review{}, err
 	}
@@ -173,6 +173,7 @@ func (s *Service) recheck(ctx context.Context, tx *sql.Tx, x identity, o operati
 	return s.Qualify(ctx, tx, x.user, o.manifest.Snapshot)
 }
 
+// Review rechecks and returns the pending choice for the current login family.
 func (s *Service) Review(ctx context.Context, a lf.AccessIdentity) (Review, error) {
 	x, err := s.actor(ctx, a)
 	if err != nil {
@@ -182,7 +183,7 @@ func (s *Service) Review(ctx context.Context, a lf.AccessIdentity) (Review, erro
 	if err != nil {
 		return Review{}, ErrUnavailable
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if err = s.bind(ctx, tx, a, &x); err != nil {
 		return Review{}, err
 	}
@@ -202,6 +203,7 @@ func (s *Service) Review(ctx context.Context, a lf.AccessIdentity) (Review, erro
 	return o.Review, nil
 }
 
+// Cancel withdraws a pending choice and expires its status receipt.
 func (s *Service) Cancel(ctx context.Context, a lf.AccessIdentity, p CancelRequest) error {
 	if p.OperationID == uuid.Nil {
 		return ErrInvalid
@@ -214,7 +216,7 @@ func (s *Service) Cancel(ctx context.Context, a lf.AccessIdentity, p CancelReque
 	if err != nil {
 		return ErrUnavailable
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if err = s.bind(ctx, tx, a, &x); err != nil {
 		return err
 	}
@@ -259,6 +261,7 @@ func (s *Service) ExpirePending(ctx context.Context) (bool, error) {
 	return n == 1, nil
 }
 
+// Status returns limited progress to a valid receipt holder even after sign-out.
 func (s *Service) Status(ctx context.Context, p StatusRequest) (Result, error) {
 	// Status remains available when intake is closed. It never grants access
 	// to the review, actor, manifest, login or email continuation.

@@ -47,7 +47,7 @@ func transitionHistoryDM(t *testing.T, db *sql.DB, subject, id uuid.UUID, member
 	t.Helper()
 	tx, err := db.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	err = users.TransitionHistoryDM(context.Background(), tx, uuid.New(), subject, erasurehistory.Context{Kind: "dm", ID: id, Effect: "survive", Revision: "snapshot", Epoch: epoch, CreatorID: subject, Members: members})
 	if err != nil {
 		return err
@@ -145,7 +145,7 @@ func TestTransitionHistoryDM_CreatorlessGroupAllowsSecondDeparture(t *testing.T)
 
 	tx, err := db.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	snapshot, err := erasurehistory.ResolveContexts(t.Context(), tx, first)
 	require.NoError(t, err)
 	require.Empty(t, snapshot.Blockers)
@@ -175,7 +175,7 @@ func TestTransitionHistoryDM_CreatorlessGroupRejectsUnmintedSuccessorEpoch(t *te
 
 	tx, err := db.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	err = users.TransitionHistoryDM(context.Background(), tx, uuid.New(), first, erasurehistory.Context{
 		Kind: "dm", ID: id, Effect: "survive", Revision: "snapshot", Epoch: 2,
 		CreatorID: uuid.Nil, Members: []uuid.UUID{first, second},

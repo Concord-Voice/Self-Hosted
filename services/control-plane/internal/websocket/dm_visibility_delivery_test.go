@@ -146,7 +146,7 @@ func TestDMMessageDeliveryIntersectsHistoryGrants(t *testing.T) {
 	f := newDMVisibilityDeliveryFixture(t)
 	tx, err := f.db.BeginTx(t.Context(), nil)
 	require.NoError(t, err)
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	source := NewDMMessageVisibilitySource(f.messageID)
 	members := map[uuid.UUID]bool{f.actorID: true, f.peerID: true}

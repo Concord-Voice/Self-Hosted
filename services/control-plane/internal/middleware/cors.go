@@ -32,7 +32,8 @@ const (
 	FileE2EEFormatHeader = "X-File-E2EE-Format"
 	// FileUploaderIDHeader carries a candidate uploader UUID from media_files.
 	// It never authenticates a decrypt context on its own.
-	FileUploaderIDHeader      = "X-File-Uploader-ID"
+	FileUploaderIDHeader = "X-File-Uploader-ID"
+	// FileUploaderDisplayHeader describes how to display a departed uploader.
 	FileUploaderDisplayHeader = "X-File-Uploader-Display"
 	// FileScopeHeader carries a candidate channel or DM scope kind from media_files.
 	FileScopeHeader = "X-File-Scope"

@@ -23,6 +23,5 @@ DROP TRIGGER erasure_history_disconnect ON channel_keys;
 DROP TRIGGER erasure_history_disconnect ON dm_participants;
 DROP TRIGGER erasure_history_disconnect ON server_members;
 DROP FUNCTION erasure_history_disconnect_viewer();
-DROP INDEX erasure_history_grant_viewer;
-ALTER TABLE erasure_history_reader_grants DROP CONSTRAINT erasure_history_reader_item_fk;
+DROP TABLE IF EXISTS erasure_history_reader_grants;
 DROP TABLE erasure_history_items;

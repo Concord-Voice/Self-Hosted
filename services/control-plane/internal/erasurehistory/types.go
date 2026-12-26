@@ -12,10 +12,13 @@ import (
 	"github.com/google/uuid"
 )
 
+// MaxContexts bounds the inventory and decisions for a single operation.
 const MaxContexts = 128
 
+// Action is the account holder’s explicit choice for authored history.
 type Action string
 
+// The two history choices have no default. The remaining constants identify operation states.
 const (
 	KeepEligible  Action = "keep_eligible"
 	PurgeAuthored Action = "purge_authored"
@@ -28,6 +31,7 @@ const (
 	Cancelled            = "cancelled"
 )
 
+// These errors classify refusals without exposing the underlying account or database state.
 var (
 	ErrInvalid      = errors.New("invalid erasure request")
 	ErrUnauthorized = errors.New("erasure authorization failed")
@@ -36,12 +40,14 @@ var (
 	ErrLimited      = errors.New("erasure rate limited")
 )
 
+// Decision records consent to retire a particular revision of a context.
 type Decision struct {
 	ContextID         uuid.UUID `json:"context_id"`
 	Revision          string    `json:"revision"`
 	ApproveRetirement bool      `json:"approve_retirement"`
 }
 
+// Effect describes the proposed outcome for a context in a preview.
 type Effect struct {
 	ContextID uuid.UUID `json:"context_id"`
 	Kind      string    `json:"kind"`
@@ -49,6 +55,7 @@ type Effect struct {
 	Effect    string    `json:"effect"`
 }
 
+// Preview lists available choices, fixed losses and blockers for a bounded scope.
 type Preview struct {
 	PreviewID         string    `json:"preview_id"`
 	Revision          string    `json:"revision"`
@@ -63,6 +70,7 @@ type Preview struct {
 	FixedLosses       []string  `json:"fixed_losses"`
 }
 
+// PrepareRequest binds a choice and context decisions to a versioned preview.
 type PrepareRequest struct {
 	PreviewID         string     `json:"preview_id"`
 	Revision          string     `json:"revision"`
@@ -73,6 +81,7 @@ type PrepareRequest struct {
 	ContextDecisions  []Decision `json:"context_decisions"`
 }
 
+// Review describes the prepared operation that the account holder must confirm.
 type Review struct {
 	OperationID       uuid.UUID  `json:"operation_id"`
 	OperationNonce    uuid.UUID  `json:"operation_nonce"`
@@ -89,9 +98,12 @@ type Review struct {
 	FixedLosses       []string   `json:"fixed_losses"`
 }
 
+// CancelRequest identifies the pending operation to withdraw.
 type CancelRequest struct {
 	OperationID uuid.UUID `json:"operation_id"`
 }
+
+// ConfirmRequest repeats the reviewed choice and supplies the required account proofs.
 type ConfirmRequest struct {
 	OperationID      uuid.UUID  `json:"operation_id"`
 	OperationNonce   uuid.UUID  `json:"operation_nonce"`
@@ -102,10 +114,14 @@ type ConfirmRequest struct {
 	MFACode          string     `json:"mfa_code,omitempty"`
 	EmailToken       string     `json:"email_token,omitempty"`
 }
+
+// StatusRequest pairs an operation with the receipt issued at preparation.
 type StatusRequest struct {
 	OperationID  uuid.UUID `json:"operation_id"`
 	StatusSecret string    `json:"status_secret"`
 }
+
+// Result reports operation progress without exposing the underlying account or contexts.
 type Result struct {
 	State        string `json:"state"`
 	Action       Action `json:"history_action,omitempty"`
@@ -120,19 +136,27 @@ type Result struct {
 type Authority interface {
 	Start(context.Context, lf.AccessIdentity, ConfirmRequest) (Attempt, error)
 }
+
+// Attempt coordinates proof verification and revocation for one confirmation.
 type Attempt interface {
 	Lock(context.Context, *sql.Tx) error
 	Verify(context.Context, *sql.Tx) error
 	Disable(context.Context, *sql.Tx, uuid.UUID) error
 	Finish(context.Context, error)
 }
+
+// Mailer delivers the email challenge for an unverified address.
 type Mailer interface {
 	Send(context.Context, uuid.UUID, string, string) error
 }
+
+// Contract binds the operator disclosure and capability version to a deployment.
 type Contract struct {
 	Realm, Operator, PolicyURL, CapabilityVersion, DisclosureVersion string
 	Key                                                              []byte
 }
+
+// Service coordinates the scoped erasure workflow using the supplied deployment adapters.
 type Service struct {
 	DB        *sql.DB
 	Contract  Contract

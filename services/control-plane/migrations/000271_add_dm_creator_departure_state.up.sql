@@ -6,6 +6,9 @@ SET LOCAL lock_timeout = '3s';
 -- reference before relying on the departed state.
 
 ALTER TABLE dm_conversations
+    -- The departure check permits NULL only for departed creators. Writes
+    -- of that state stay gated until compatible readers are deployed.
+    -- squawk-ignore ban-drop-not-null
     ALTER COLUMN created_by DROP NOT NULL,
     ADD COLUMN creator_departed BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN history_read_only BOOLEAN NOT NULL DEFAULT FALSE;
@@ -119,12 +122,7 @@ CREATE TABLE erasure_history_outbox (
     event TEXT NOT NULL, event_key TEXT NOT NULL, payload JSONB NOT NULL DEFAULT '{}', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), delivered_at TIMESTAMPTZ,
     UNIQUE (operation_id, event, event_key)
 );
-CREATE TABLE erasure_history_reader_grants (
-    operation_id UUID NOT NULL REFERENCES erasure_history_operations(operation_id) ON DELETE RESTRICT, kind TEXT NOT NULL, item_id UUID NOT NULL, viewer_id UUID NOT NULL,
-    PRIMARY KEY (operation_id, kind, item_id, viewer_id)
-);
 COMMENT ON TABLE erasure_history_operations IS 'Durable account-erasure choices and lifecycle state.';
 COMMENT ON TABLE erasure_history_jobs IS 'Leases and retry state for erasure operations.';
 COMMENT ON TABLE erasure_history_contexts IS 'Per-context erasure effects and progress.';
 COMMENT ON TABLE erasure_history_outbox IS 'Durable event obligations for erasure operations.';
-COMMENT ON TABLE erasure_history_reader_grants IS 'Explicit historical reader grants for an erasure operation.';

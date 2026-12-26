@@ -102,7 +102,8 @@ func (s *Service) bind(ctx context.Context, tx *sql.Tx, a lf.AccessIdentity, x *
 }
 
 func domains(user uuid.UUID, snap Snapshot) []string {
-	ids := []string{uuid.Nil.String(), user.String()}
+	ids := make([]string, 0, 2+len(snap.Contexts))
+	ids = append(ids, uuid.Nil.String(), user.String())
 	for _, c := range snap.Contexts {
 		ids = append(ids, c.ID.String())
 	}
@@ -128,7 +129,7 @@ func vector(ctx context.Context, tx *sql.Tx, ids []string, lock bool) (uuid.UUID
 	if err != nil {
 		return generation, nil, ErrUnavailable
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	v := make(map[uuid.UUID]int64, len(ids))
 	for rows.Next() {
 		var id uuid.UUID
@@ -205,6 +206,7 @@ func (s *Service) fresh(p PrepareRequest) bool {
 	return ok && err == nil && expiry > time.Now().Unix() && hmac.Equal([]byte(p.PreviewID), []byte(s.previewID(p.Revision, expiry))) && p.CapabilityVersion == s.Contract.CapabilityVersion && p.DisclosureVersion == s.Contract.DisclosureVersion
 }
 
+// Preview reports the current scope and available choices without preparing an operation.
 func (s *Service) Preview(ctx context.Context, a lf.AccessIdentity) (Preview, error) {
 	x, err := s.actor(ctx, a)
 	if err != nil {
@@ -214,7 +216,7 @@ func (s *Service) Preview(ctx context.Context, a lf.AccessIdentity) (Preview, er
 	if err != nil {
 		return Preview{}, ErrUnavailable
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if err = s.bind(ctx, tx, a, &x); err != nil {
 		return Preview{}, err
 	}

@@ -4,8 +4,7 @@ LOCK TABLE dm_conversations,
     erasure_history_operations,
     erasure_history_jobs,
     erasure_history_contexts,
-    erasure_history_outbox,
-    erasure_history_reader_grants IN ACCESS EXCLUSIVE MODE;
+    erasure_history_outbox IN ACCESS EXCLUSIVE MODE;
 
 -- A rollback cannot restore the legacy NOT NULL creator contract after a
 -- departed creator has been recorded. Refuse rather than discard state.
@@ -35,7 +34,6 @@ ALTER TABLE dm_conversations
     DROP COLUMN IF EXISTS creator_departed,
     ALTER COLUMN created_by SET NOT NULL;
 
-DROP TABLE IF EXISTS erasure_history_reader_grants;
 DROP TABLE IF EXISTS erasure_history_outbox;
 DROP TABLE IF EXISTS erasure_history_contexts;
 DROP TABLE IF EXISTS erasure_history_jobs;
