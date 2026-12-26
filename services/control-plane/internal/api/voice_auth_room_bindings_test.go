@@ -37,7 +37,7 @@ func roomBindingFixture(t *testing.T, r *voiceAuthRig, kind string) protocol.Roo
 		peer := testdb.CreateUser(t, r.db)
 		_, err := r.db.Exec(`INSERT INTO friendships(requester_id,addressee_id,status) VALUES($1,$2,'accepted')`, r.userID, peer)
 		require.NoError(t, err)
-		_, err = r.db.Exec(`INSERT INTO dm_conversations(id,is_group,is_personal,created_by) VALUES($1,false,true,$2)`, resource, r.userID)
+		_, err = r.db.Exec(`INSERT INTO dm_conversations(id,is_group,is_personal,created_by) VALUES($1,false,false,$2)`, resource, r.userID)
 		require.NoError(t, err)
 		_, err = r.db.Exec(`INSERT INTO dm_participants(conversation_id,user_id) VALUES($1,$2),($1,$3)`, resource, r.userID, peer)
 		require.NoError(t, err)
