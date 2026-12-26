@@ -3701,6 +3701,7 @@ func (s *NATSSubscriber) deleteCapturedPrivateActivityGenerations(
 }
 
 type serverVoiceMutationResult struct {
+	freshJoin              bool
 	meta                   *voiceParticipantBroadcastMeta
 	applied                bool
 	added                  bool
@@ -4012,8 +4013,7 @@ func (s *NATSSubscriber) mutateServerVoiceParticipant(
 			if mutationErr != nil {
 				return false, mutationErr
 			}
-			if mutationResult.applied && serverID != uuid.Nil && config.recordServerActivity &&
-				(mutationResult.added || mutationResult.reclaimed) {
+			if mutationResult.freshJoin && serverID != uuid.Nil && config.recordServerActivity {
 				if err := serveractivity.RecordCurrentTx(ctx, tx, serverID.String(), senderID.String(), eventAt); err != nil {
 					return false, fmt.Errorf("record server member voice activity: %w", err)
 				}
@@ -4181,15 +4181,19 @@ func moveServerVoiceParticipant(
 	// priorAdmitted is sound only because every voice_participants deleter
 	// holds the per-user lifecycle lock this transaction holds; an unlocked
 	// deleter could remove the row between the snapshot and ON CONFLICT.
-	if upsertedCount == 1 && admission != nil {
-		if err := consumeServerVoiceAdmission(ctx, tx, channelID, senderID, admission, priorAdmitted); err != nil {
-			return serverVoiceMutationResult{}, err
-		}
-	}
 	result := serverVoiceMutationResult{
 		applied:   upsertedCount == 1,
 		added:     upsertedCount == 1 && !priorTarget,
 		reclaimed: upsertedCount == 1 && priorSoftDisconnected,
+	}
+	// Legacy joins have no reservation. For admitted joins only the actual
+	// consume counts, even if a heartbeat created the participant row first.
+	result.freshJoin = result.added || result.reclaimed
+	if result.applied && admission != nil {
+		result.freshJoin, err = consumeServerVoiceAdmission(ctx, tx, channelID, senderID, admission, priorAdmitted)
+		if err != nil {
+			return serverVoiceMutationResult{}, err
+		}
 	}
 	if committedEventAt.Valid {
 		result.lifecycleEventAt = committedEventAt.Time
@@ -4217,7 +4221,7 @@ func consumeServerVoiceAdmission(
 	channelID, senderID uuid.UUID,
 	admission *voiceJoinedAdmission,
 	priorAdmitted bool,
-) error {
+) (bool, error) {
 	result, err := tx.ExecContext(ctx, `
 		DELETE FROM voice_pending_admissions
 		WHERE channel_id = $1 AND user_id = $2
@@ -4225,16 +4229,16 @@ func consumeServerVoiceAdmission(
 		  AND expires_at > clock_timestamp()
 	`, channelID, senderID, admission.admissionID, admission.socketID)
 	if err != nil {
-		return fmt.Errorf("consume pending voice admission: %w", err)
+		return false, fmt.Errorf("consume pending voice admission: %w", err)
 	}
 	rowsAffected, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("read pending voice admission consume result: %w", err)
+		return false, fmt.Errorf("read pending voice admission consume result: %w", err)
 	}
 	if rowsAffected != 1 && !priorAdmitted {
-		return fmt.Errorf("%w: consume affected %d rows", errVoicePendingAdmissionMismatch, rowsAffected)
+		return false, fmt.Errorf("%w: consume affected %d rows", errVoicePendingAdmissionMismatch, rowsAffected)
 	}
-	return nil
+	return rowsAffected == 1, nil
 }
 
 func (s *NATSSubscriber) currentServerVoiceScope(

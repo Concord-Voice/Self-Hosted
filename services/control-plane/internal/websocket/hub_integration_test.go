@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/memberactivity"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -1514,6 +1515,146 @@ func TestHandleDMMessageAdmitsAllDeliveryJobsAtCapacityBoundary(t *testing.T) {
 }
 
 // --- handleSetStatus with valid statuses (requires Redis) ---
+
+// pruneVisibilityRig uses the production recorder readiness contract. It keeps
+// the user offline until the individual test drives a public transition.
+type pruneVisibilityRig struct {
+	hub    *Hub
+	db     *sql.DB
+	userID uuid.UUID
+	client *Client
+}
+
+func newPruneVisibilityRig(t *testing.T) pruneVisibilityRig {
+	t.Helper()
+	db := setupHubTestDB(t)
+	userID := presenceTestUser(t, db)
+	ownerID := presenceTestUser(t, db)
+	presenceTestServerWithMembers(t, db, ownerID, userID)
+
+	service := memberactivity.NewService(db)
+	require.NoError(t, service.Start(t.Context()))
+	require.NoError(t, service.EnableBasis(t.Context(), memberactivity.BasisVisibleOnline))
+	require.NoError(t, service.EnableBasis(t.Context(), memberactivity.BasisServerActivity))
+	require.NoError(t, service.EnablePruning(t.Context(), memberactivity.Config{SingleWriterPruningEnabled: true}))
+	t.Cleanup(func() { require.NoError(t, service.Stop(context.Background())) })
+
+	hub := NewHub(db, setupHubTestRedis(t))
+	hub.SetMemberActivityService(service)
+	client := newTestClient(hub, userID)
+	t.Cleanup(func() {
+		hub.handleUnregister(client)
+		hub.presenceAudienceWg.Wait()
+	})
+	return pruneVisibilityRig{hub: hub, db: db, userID: userID, client: client}
+}
+
+func (r pruneVisibilityRig) registerClient() {
+	r.hub.clients[r.client.ID] = r.client
+	r.hub.userClients[r.userID] = map[uuid.UUID]bool{r.client.ID: true}
+}
+
+func holdPresenceAudience(t *testing.T, hub *Hub) (<-chan struct{}, func()) {
+	t.Helper()
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	hub.presenceAudienceComputer = func(context.Context, uuid.UUID) (map[uuid.UUID]bool, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return map[uuid.UUID]bool{}, nil
+	}
+	var once sync.Once
+	return entered, func() { once.Do(func() { close(release) }) }
+}
+
+func TestHandleRegisterImmediatelyProtectsMemberPruneWhileAudiencePending(t *testing.T) {
+	rig := newPruneVisibilityRig(t)
+	seal, releaseGuard, ok := rig.hub.GuardMemberPrune(rig.userID)
+	require.True(t, ok, "an inactive member starts eligible for a guarded prune")
+	defer releaseGuard()
+
+	entered, releaseAudience := holdPresenceAudience(t, rig.hub)
+	defer releaseAudience()
+	rig.hub.handleRegister(rig.client)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("online audience query did not start")
+	}
+
+	assert.True(t, rig.hub.IsUserVisiblyOnline(rig.userID),
+		"a newly connected public member is protected before audience delivery")
+	assert.False(t, seal(), "the pending prune seal must be invalidated by registration")
+}
+
+func TestHandleSetStatusImmediatelyProtectsMemberPruneWhileAudiencePending(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		status         string
+		startInvisible bool
+	}{
+		{name: "online", status: statusOnline},
+		{name: "dnd", status: statusDND},
+		{name: "invisible to online", status: statusOnline, startInvisible: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newPruneVisibilityRig(t)
+			rig.registerClient()
+			if tc.startInvisible {
+				rig.hub.hiddenPresence[rig.userID] = statusInvisible
+				require.NoError(t, rig.hub.redis.Set(t.Context(), presence.StatusRedisKey(rig.userID), statusInvisible, time.Minute).Err())
+			}
+			seal, releaseGuard, ok := rig.hub.GuardMemberPrune(rig.userID)
+			require.True(t, ok)
+			defer releaseGuard()
+
+			entered, releaseAudience := holdPresenceAudience(t, rig.hub)
+			defer releaseAudience()
+			rig.hub.handleSetStatus(IncomingMessage{
+				ClientID: rig.client.ID,
+				UserID:   rig.userID,
+				Data:     map[string]interface{}{keyStatus: tc.status},
+			})
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("status audience query did not start")
+			}
+
+			assert.True(t, rig.hub.IsUserVisiblyOnline(rig.userID),
+				"a public status transition is immediately protected before audience delivery")
+			assert.False(t, seal(), "the pending prune seal must be invalidated by the public status transition")
+		})
+	}
+}
+
+func TestHandleSetStatusInvisibleDoesNotCreateMemberActivity(t *testing.T) {
+	rig := newPruneVisibilityRig(t)
+	rig.registerClient()
+	entered, releaseAudience := holdPresenceAudience(t, rig.hub)
+	defer releaseAudience()
+
+	rig.hub.handleSetStatus(IncomingMessage{
+		ClientID: rig.client.ID,
+		UserID:   rig.userID,
+		Data:     map[string]interface{}{keyStatus: statusInvisible},
+	})
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("invisible audience query did not start")
+	}
+
+	assert.False(t, rig.hub.IsUserVisiblyOnline(rig.userID), "an invisible-only session is not public activity")
+	var records int
+	require.NoError(t, rig.db.QueryRow(
+		`SELECT count(*) FROM server_member_activity WHERE user_id = $1`, rig.userID,
+	).Scan(&records))
+	assert.Zero(t, records, "an invisible-only session must not create member activity evidence")
+}
 
 func TestHandleSetStatusOnline(t *testing.T) {
 	db := setupHubTestDB(t)

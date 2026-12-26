@@ -1891,7 +1891,9 @@ func (h *Hub) handleRegister(client *Client) {
 			} else {
 				h.setPresenceRecovery(client.UserID, recovery)
 				h.clearHiddenPresence(client.UserID)
-				h.broadcastPresenceToAll(client.UserID, statusOnline, time.Now().Unix())
+				at := time.Now()
+				h.notePublicMemberPresence(client.UserID, true, at)
+				h.broadcastPresenceToAll(client.UserID, statusOnline, at.Unix())
 			}
 		}
 	}
@@ -4912,6 +4914,7 @@ func (h *Hub) handlePersistedPresenceHeartbeat(ctx context.Context, key string, 
 	case statusInvisible:
 		h.clearPresenceRecovery(userID)
 		h.setHiddenPresence(userID, statusInvisible)
+		h.notePublicMemberPresence(userID, false, time.Now())
 		h.refreshPresenceTTL(ctx, key, userID)
 	case statusOnline, statusDND:
 		h.handleVisiblePresenceHeartbeat(ctx, key, userID, status)
@@ -4952,8 +4955,10 @@ func (h *Hub) handleVisiblePresenceHeartbeat(ctx context.Context, key string, us
 		log.Printf("[hub] failed to clear offline presence fence for user %s: %v", sanitizeLogValue(userID.String()), err)
 		return
 	}
+	at := time.Now()
 	h.clearHiddenPresence(userID)
-	h.broadcastPresenceToAll(userID, status, time.Now().Unix())
+	h.notePublicMemberPresence(userID, true, at)
+	h.broadcastPresenceToAll(userID, status, at.Unix())
 }
 
 func (h *Hub) handleMissingPresenceHeartbeat(ctx context.Context, key string, userID uuid.UUID) {
@@ -5019,8 +5024,10 @@ func (h *Hub) handleMissingPresenceHeartbeat(ctx context.Context, key string, us
 		log.Printf("[hub] failed to clear offline presence fence for user %s: %v", sanitizeLogValue(userID.String()), err)
 		return
 	}
+	at := time.Now()
 	h.clearHiddenPresence(userID)
-	h.broadcastPresenceToAll(userID, recovery.status, time.Now().Unix())
+	h.notePublicMemberPresence(userID, true, at)
+	h.broadcastPresenceToAll(userID, recovery.status, at.Unix())
 }
 
 func (h *Hub) refreshPresenceTTL(ctx context.Context, key string, userID uuid.UUID) bool {
@@ -5047,6 +5054,10 @@ func (h *Hub) failClosedPresenceHeartbeat(userID uuid.UUID) {
 		h.hiddenPresence[userID] = statusOffline
 	}
 	h.mu.Unlock()
+
+	if newEdge {
+		h.notePublicMemberPresence(userID, false, time.Now())
+	}
 
 	fencePersisted := false
 	if err := h.persistOfflinePresenceFence(context.Background(), userID); err != nil {
@@ -5089,12 +5100,14 @@ func (h *Hub) handleSetStatus(msg IncomingMessage) {
 		h.handleSetStatusWriteFailure(msg, status, err)
 		return
 	}
+	at := time.Now()
 
 	// For invisible, broadcast as offline to other users (but store real status in Redis)
 	broadcastStatus := status
 	if status == statusInvisible {
 		h.clearPresenceRecovery(msg.UserID)
 		h.setHiddenPresence(msg.UserID, statusInvisible)
+		h.notePublicMemberPresence(msg.UserID, false, at)
 		broadcastStatus = statusOffline
 		if !wasHidden {
 			// Only here, after the Redis write succeeded, so the suppressor's own
@@ -5113,8 +5126,9 @@ func (h *Hub) handleSetStatus(msg IncomingMessage) {
 		}
 		h.setPresenceRecovery(msg.UserID, presenceRecoveryState{status: status})
 		h.clearHiddenPresence(msg.UserID)
+		h.notePublicMemberPresence(msg.UserID, true, at)
 	}
-	h.broadcastPresenceToAll(msg.UserID, broadcastStatus, time.Now().Unix())
+	h.broadcastPresenceToAll(msg.UserID, broadcastStatus, at.Unix())
 }
 
 func (h *Hub) handleSetStatusWriteFailure(msg IncomingMessage, status string, err error) {
@@ -8174,12 +8188,9 @@ func (h *Hub) presenceFanout(
 			return
 		}
 	}
-	visible := isVisibleStatus(status)
-	if _, hidden := h.hiddenPresence[userID]; hidden {
-		visible = false
-	}
-	// This is reached only after the audience computation and suppression gate.
-	h.notePublicMemberPresence(userID, visible, time.Unix(timestamp, 0))
+	// Local member visibility is updated at the accepted state transition, before
+	// audience work begins. Delivery can be delayed or suppressed, so it must not
+	// mutate the pruning guard or re-open an interval after a later disconnect.
 	h.enqueuePresenceForAudience(audience, userID, data, selfData, dispatchSeq)
 }
 
