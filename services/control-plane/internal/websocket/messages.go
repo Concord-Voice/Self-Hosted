@@ -86,6 +86,14 @@ type BroadcastMessage struct {
 	// subscription maps), so callers only set the flag — never ServerID /
 	// ViewPermission directly for this path.
 	RequireViewAuth bool
+
+	// SenderGateUserID, when non-nil, causes the delivery worker to re-verify
+	// the sender's membership, timeout, VIEW, and SEND permissions (uncached)
+	// before resolving recipients. Used for transient channel typing frames.
+	SenderGateUserID uuid.UUID
+	// RecipientAlsoRequired adds a permission bit that typing recipients must
+	// hold alongside VIEW (e.g. ReadMessageHistory).
+	RecipientAlsoRequired int64
 }
 
 // UserBroadcastMessage represents a message to be sent to all clients of a specific user

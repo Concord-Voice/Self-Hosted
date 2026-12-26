@@ -2928,6 +2928,8 @@ func TestHandleTypingClientNotFound(_ *testing.T) {
 
 func TestHandleDMTypingSubscribed(t *testing.T) {
 	hub := newMinimalHub()
+	hub.dmTypingSlots = make(chan struct{}, dmTypingGateConcurrency)
+	hub.dmTypingCheck = func(context.Context, string, string) error { return nil }
 	convID := uuid.New()
 	userID := uuid.New()
 	client := newTestClient(hub, userID)
