@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/gin-gonic/gin"
@@ -795,7 +796,7 @@ func TestAuthorizeChannelPermissionMissingCheckerFailsClosed(t *testing.T) {
 		userID,
 		&channelContext{serverUUID: uuid.New()},
 		uuid.New(),
-		[]int64{permSendMessages},
+		[]int64{channelperm.SendMessages},
 		"denied",
 		false,
 	)
@@ -817,7 +818,7 @@ func TestAuthorizeChannelPermissionCheckerErrorFailsClosed(t *testing.T) {
 		userID,
 		&channelContext{serverUUID: uuid.New()},
 		uuid.New(),
-		[]int64{permSendMessages},
+		[]int64{channelperm.SendMessages},
 		"denied",
 		false,
 	)
@@ -839,7 +840,7 @@ func TestAuthorizeChannelPermissionsUsesUncachedChecker(t *testing.T) {
 		userID,
 		&channelContext{serverUUID: uuid.New()},
 		uuid.New(),
-		[]int64{permSendMessages},
+		[]int64{channelperm.SendMessages},
 		"denied",
 		true,
 	)
@@ -856,9 +857,9 @@ func TestChannelContextViewPermission(t *testing.T) {
 		wantPerm    int64
 		wantOK      bool
 	}{
-		{name: "text", channelType: "text", wantPerm: permViewTextChannels, wantOK: true},
-		{name: "bulletin", channelType: "bulletin", wantPerm: permViewTextChannels, wantOK: true},
-		{name: "voice", channelType: "voice", wantPerm: permViewVoiceChannels, wantOK: true},
+		{name: "text", channelType: "text", wantPerm: channelperm.ViewTextChannels, wantOK: true},
+		{name: "bulletin", channelType: "bulletin", wantPerm: channelperm.ViewTextChannels, wantOK: true},
+		{name: "voice", channelType: "voice", wantPerm: channelperm.ViewVoiceChannels, wantOK: true},
 		{name: "unknown", channelType: "forum", wantPerm: 0, wantOK: false},
 	}
 
@@ -875,7 +876,7 @@ func TestClientHasChannelPermissionAllowsLegacyBroadcastMetadata(t *testing.T) {
 	hub := newMinimalHub()
 	client := newTestClient(hub, uuid.New())
 
-	allowed, definitive := hub.clientHasChannelPermission(context.Background(), uuid.Nil, uuid.New(), client, permViewTextChannels)
+	allowed, definitive := hub.clientHasChannelPermission(context.Background(), uuid.Nil, uuid.New(), client, channelperm.ViewTextChannels)
 	assert.True(t, allowed)
 	assert.True(t, definitive)
 
@@ -888,7 +889,7 @@ func TestClientHasChannelPermissionMissingCheckerFailsClosed(t *testing.T) {
 	hub := newMinimalHub()
 	client := newTestClient(hub, uuid.New())
 
-	allowed, definitive := hub.clientHasChannelPermission(context.Background(), uuid.New(), uuid.New(), client, permViewTextChannels)
+	allowed, definitive := hub.clientHasChannelPermission(context.Background(), uuid.New(), uuid.New(), client, channelperm.ViewTextChannels)
 
 	assert.False(t, allowed)
 	assert.False(t, definitive)
@@ -899,7 +900,7 @@ func TestClientHasChannelPermissionCheckerErrorFailsClosed(t *testing.T) {
 	hub.SetChannelPermissionChecker(staticChannelPermissionChecker{err: errors.New("checker unavailable")})
 	client := newTestClient(hub, uuid.New())
 
-	allowed, definitive := hub.clientHasChannelPermission(context.Background(), uuid.New(), uuid.New(), client, permViewTextChannels)
+	allowed, definitive := hub.clientHasChannelPermission(context.Background(), uuid.New(), uuid.New(), client, channelperm.ViewTextChannels)
 
 	assert.False(t, allowed)
 	assert.False(t, definitive)
@@ -912,10 +913,10 @@ func TestClientHasChannelPermissionUsesCheckerResult(t *testing.T) {
 	userID := uuid.New()
 	client := newTestClient(hub, userID)
 	hub.SetChannelPermissionChecker(keyedChannelPermissionChecker{
-		{serverID: serverID.String(), userID: userID.String(), channelID: channelID.String(), permBit: permViewTextChannels}: true,
+		{serverID: serverID.String(), userID: userID.String(), channelID: channelID.String(), permBit: channelperm.ViewTextChannels}: true,
 	})
 
-	allowed, definitive := hub.clientHasChannelPermission(context.Background(), serverID, channelID, client, permViewTextChannels)
+	allowed, definitive := hub.clientHasChannelPermission(context.Background(), serverID, channelID, client, channelperm.ViewTextChannels)
 
 	assert.True(t, allowed)
 	assert.True(t, definitive)
@@ -951,10 +952,10 @@ func TestPruneUnauthorizedChannelSubscribersRemovesDeniedAndMissingClients(t *te
 		missingClientID: true,
 	}
 	hub.SetChannelPermissionChecker(keyedChannelPermissionChecker{
-		{serverID: serverID.String(), userID: allowedUserID.String(), channelID: channelID.String(), permBit: permViewTextChannels}: true,
+		{serverID: serverID.String(), userID: allowedUserID.String(), channelID: channelID.String(), permBit: channelperm.ViewTextChannels}: true,
 	})
 
-	hub.pruneUnauthorizedChannelSubscribers(serverID, channelID, permViewTextChannels, false)
+	hub.pruneUnauthorizedChannelSubscribers(serverID, channelID, channelperm.ViewTextChannels, false)
 	applyAsyncChannelDelivery(t, hub)
 
 	assert.True(t, hub.channelSubscriptions[channelID][allowed.ID], "allowed subscriber should remain")
@@ -973,7 +974,7 @@ func TestPruneUnauthorizedChannelSubscribersPermissionErrorKeepsSubscription(t *
 	hub.channelSubscriptions[channelID] = map[uuid.UUID]bool{client.ID: true}
 	hub.SetChannelPermissionChecker(staticChannelPermissionChecker{err: errors.New("checker unavailable")})
 
-	hub.pruneUnauthorizedChannelSubscribers(uuid.New(), channelID, permViewTextChannels, false)
+	hub.pruneUnauthorizedChannelSubscribers(uuid.New(), channelID, channelperm.ViewTextChannels, false)
 	applyAsyncChannelDelivery(t, hub)
 
 	assert.True(t, hub.channelSubscriptions[channelID][client.ID], "permission errors should not prune durable subscription state")
@@ -992,7 +993,7 @@ func TestPruneUnauthorizedChannelSubscribersChecksPermissionOffRunGoroutine(t *t
 
 	done := make(chan struct{})
 	go func() {
-		hub.pruneUnauthorizedChannelSubscribers(uuid.New(), channelID, permViewTextChannels, false)
+		hub.pruneUnauthorizedChannelSubscribers(uuid.New(), channelID, channelperm.ViewTextChannels, false)
 		close(done)
 	}()
 
@@ -1008,7 +1009,7 @@ func TestPruneUnauthorizedChannelSubscribersEmptyMapIsNoop(t *testing.T) {
 	hub := newMinimalHub()
 
 	require.NotPanics(t, func() {
-		hub.pruneUnauthorizedChannelSubscribers(uuid.New(), uuid.New(), permViewTextChannels, false)
+		hub.pruneUnauthorizedChannelSubscribers(uuid.New(), uuid.New(), channelperm.ViewTextChannels, false)
 	})
 }
 
@@ -1320,13 +1321,13 @@ func TestHandleBroadcastSkipsViewerDeniedByChannelPermission(t *testing.T) {
 		denied.ID:  true,
 	}
 	hub.SetChannelPermissionChecker(keyedChannelPermissionChecker{
-		{serverID: serverID.String(), userID: allowedUserID.String(), channelID: channelID.String(), permBit: permViewTextChannels}: true,
+		{serverID: serverID.String(), userID: allowedUserID.String(), channelID: channelID.String(), permBit: channelperm.ViewTextChannels}: true,
 	})
 
 	msg := BroadcastMessage{
 		ChannelID:      channelID,
 		ServerID:       serverID,
-		ViewPermission: permViewTextChannels,
+		ViewPermission: channelperm.ViewTextChannels,
 		ExcludeUser:    &senderID,
 		Data: OutgoingMessage{
 			Type: "message",
@@ -1357,7 +1358,7 @@ func TestHandleBroadcastPermissionErrorSkipsWithoutPruning(t *testing.T) {
 	msg := BroadcastMessage{
 		ChannelID:      channelID,
 		ServerID:       serverID,
-		ViewPermission: permViewTextChannels,
+		ViewPermission: channelperm.ViewTextChannels,
 		Data: OutgoingMessage{
 			Type: "message",
 			Data: map[string]interface{}{"content": "hello"},
@@ -1387,7 +1388,7 @@ func TestHandleBroadcastChecksPermissionOffRunGoroutine(t *testing.T) {
 	msg := BroadcastMessage{
 		ChannelID:      channelID,
 		ServerID:       serverID,
-		ViewPermission: permViewTextChannels,
+		ViewPermission: channelperm.ViewTextChannels,
 		Data: OutgoingMessage{
 			Type: "message",
 			Data: map[string]interface{}{"content": "hello"},
@@ -1472,7 +1473,7 @@ func TestServerVoiceDeliveryWorkersJoinAndRejectAfterShutdown(t *testing.T) {
 			kind:       channelDeliveryServerBroadcast,
 			serverID:   uuid.New(),
 			channelID:  uuid.New(),
-			viewPerm:   permViewVoiceChannels,
+			viewPerm:   channelperm.ViewVoiceChannels,
 			recipients: []channelDeliveryRecipient{{clientID: client.ID, userID: client.UserID}},
 			data:       []byte(`{"type":"voice_state_update"}`),
 		}
@@ -1519,7 +1520,7 @@ func TestServerVoiceDeliveryWorkersJoinAndRejectAfterShutdown(t *testing.T) {
 			kind:       channelDeliveryServerBroadcast,
 			serverID:   uuid.New(),
 			channelID:  uuid.New(),
-			viewPerm:   permViewVoiceChannels,
+			viewPerm:   channelperm.ViewVoiceChannels,
 			recipients: []channelDeliveryRecipient{{clientID: uuid.New(), userID: uuid.New()}},
 			data:       []byte(`{"type":"voice_state_update"}`),
 		})
@@ -1538,7 +1539,7 @@ func TestServerVoiceDeliveryDirectStopCancelsAcknowledgementWaitAndRejectsLateAd
 			kind:       channelDeliveryServerBroadcast,
 			serverID:   serverID,
 			channelID:  channelID,
-			viewPerm:   permViewVoiceChannels,
+			viewPerm:   channelperm.ViewVoiceChannels,
 			recipients: []channelDeliveryRecipient{{clientID: clientID, userID: userID}},
 			data:       []byte(`{"type":"voice_state_update"}`),
 		}
@@ -1591,7 +1592,7 @@ func TestChannelDeliveryPermissionsGiveEachRecipientIndependentDeadline(t *testi
 	result := hub.checkChannelDeliveryPermissions(channelDeliveryRequest{
 		serverID:  uuid.New(),
 		channelID: uuid.New(),
-		viewPerm:  permViewTextChannels,
+		viewPerm:  channelperm.ViewTextChannels,
 		recipients: []channelDeliveryRecipient{
 			{clientID: uuid.New(), userID: first},
 			{clientID: uuid.New(), userID: second},
@@ -1609,7 +1610,7 @@ func TestChannelDeliveryServerBroadcastUsesUncachedPermissions(t *testing.T) {
 		kind:      channelDeliveryServerBroadcast,
 		serverID:  uuid.New(),
 		channelID: uuid.New(),
-		viewPerm:  permViewVoiceChannels,
+		viewPerm:  channelperm.ViewVoiceChannels,
 		recipients: []channelDeliveryRecipient{{
 			clientID: uuid.New(),
 			userID:   uuid.New(),
@@ -1643,7 +1644,7 @@ func TestChannelDeliveryServerBroadcastScopesAuthorizationInvalidation(t *testin
 				kind:       channelDeliveryServerBroadcast,
 				serverID:   serverID,
 				channelID:  channelID,
-				viewPerm:   permViewVoiceChannels,
+				viewPerm:   channelperm.ViewVoiceChannels,
 				data:       []byte(`{"type":"voice_state_update"}`),
 				recipients: []channelDeliveryRecipient{{clientID: client.ID, userID: client.UserID}},
 			})
@@ -1756,7 +1757,7 @@ func TestChannelDeliveryServerBroadcastRefreshesQueuedAuthorizationEpoch(t *test
 		kind:       channelDeliveryServerBroadcast,
 		serverID:   serverID,
 		channelID:  channelID,
-		viewPerm:   permViewVoiceChannels,
+		viewPerm:   channelperm.ViewVoiceChannels,
 		data:       []byte(`{"type":"voice_state_update","data":{"state":"joined"}}`),
 		recipients: []channelDeliveryRecipient{{clientID: client.ID, userID: client.UserID}},
 	}
@@ -1801,7 +1802,7 @@ func TestChannelDeliveryServerBroadcastPreservesAuthorizedOrder(t *testing.T) {
 		kind:       channelDeliveryServerBroadcast,
 		serverID:   serverID,
 		channelID:  channelID,
-		viewPerm:   permViewVoiceChannels,
+		viewPerm:   channelperm.ViewVoiceChannels,
 		data:       []byte(`{"type":"voice_state_update","data":{"state":"joined"}}`),
 		recipients: []channelDeliveryRecipient{{clientID: client.ID, userID: client.UserID}},
 	}
@@ -2775,10 +2776,10 @@ func TestSendUnreadNotifySkipsViewerDeniedByChannelPermission(t *testing.T) {
 		denied.ID:  true,
 	}
 	hub.SetChannelPermissionChecker(keyedChannelPermissionChecker{
-		{serverID: serverID.String(), userID: allowedUserID.String(), channelID: channelID.String(), permBit: permViewTextChannels}: true,
+		{serverID: serverID.String(), userID: allowedUserID.String(), channelID: channelID.String(), permBit: channelperm.ViewTextChannels}: true,
 	})
 
-	hub.sendUnreadNotify(serverID, channelID, senderID, permViewTextChannels, false)
+	hub.sendUnreadNotify(serverID, channelID, senderID, channelperm.ViewTextChannels, false)
 	applyAsyncChannelDelivery(t, hub)
 
 	assert.Len(t, sender.Send, 0, "sender should not receive unread notify")
@@ -2800,7 +2801,7 @@ func TestSendUnreadNotifyChecksPermissionOffRunGoroutine(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		hub.sendUnreadNotify(serverID, channelID, senderID, permViewTextChannels, false)
+		hub.sendUnreadNotify(serverID, channelID, senderID, channelperm.ViewTextChannels, false)
 		close(done)
 	}()
 
@@ -2927,6 +2928,8 @@ func TestHandleTypingClientNotFound(_ *testing.T) {
 
 func TestHandleDMTypingSubscribed(t *testing.T) {
 	hub := newMinimalHub()
+	hub.dmTypingSlots = make(chan struct{}, dmTypingGateConcurrency)
+	hub.dmTypingCheck = func(context.Context, string, string) error { return nil }
 	convID := uuid.New()
 	userID := uuid.New()
 	client := newTestClient(hub, userID)

@@ -1367,6 +1367,8 @@ func (r *Resolver) visibleChannelIDs(
 		 AND (c.linked_voice_channel_id IS NULL OR p.type = 'voice')
 		LEFT JOIN channel_overrides co ON co.channel_id = p.id
 		WHERE c.server_id = $1
+		  AND c.type IN ('text', 'bulletin', 'voice')
+		  AND p.type IN ('text', 'bulletin', 'voice')
 		  AND (
 		    -- Compute effective permissions via SBAC bitfield math
 		    (
@@ -1486,7 +1488,9 @@ func (r *Resolver) allVisibleChannelIDs(ctx context.Context, userID string, also
 		INNER JOIN servers s ON s.id = c.server_id
 		LEFT JOIN base_perms bp ON bp.server_id = c.server_id
 		LEFT JOIN channel_overrides co ON co.channel_id = p.id
-		WHERE
+		WHERE c.type IN ('text', 'bulletin', 'voice')
+		  AND p.type IN ('text', 'bulletin', 'voice')
+		  AND (
 			-- Owner fast path: owner sees every channel. As in visibleChannelIDs this
 			-- bypasses alsoRequired, because resolveServerPermissions grants an owner
 			-- OwnerPermissions before SBAC is consulted.
@@ -1507,6 +1511,7 @@ func (r *Resolver) allVisibleChannelIDs(ctx context.Context, userID string, also
 				CASE WHEN p.type = 'voice' THEN $4::bigint ELSE $3::bigint END
 				= CASE WHEN p.type = 'voice' THEN $4::bigint ELSE $3::bigint END
 			)
+		  )
 	`
 
 	return queryChannelIDs(ctx, r.db, "failed to query all visible channels", query,
@@ -1525,7 +1530,9 @@ func getAllChannelIDs(ctx context.Context, q rowsQuerier, serverID string) ([]st
 		  ON p.id = COALESCE(c.linked_voice_channel_id, c.id)
 		 AND p.server_id = c.server_id
 		 AND (c.linked_voice_channel_id IS NULL OR p.type = 'voice')
-		WHERE c.server_id = $1`, serverID)
+		WHERE c.server_id = $1
+		  AND c.type IN ('text', 'bulletin', 'voice')
+		  AND p.type IN ('text', 'bulletin', 'voice')`, serverID)
 }
 
 // queryChannelIDs runs a query whose rows each carry a single channel-id column and

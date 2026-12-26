@@ -87,6 +87,8 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Feedback:** When GitHub's answer to a feedback report cannot be parsed, the server's log line no longer includes a GitHub credential that the answer repeats.
 - **Server:** The control plane and the ops agent no longer write the password or token from `NATS_URL` into their logs when they reconnect to NATS. The reconnect line now names only the server's host and port. A default install has no credentials in `NATS_URL` and was not affected. If yours had them, treat earlier control-plane and ops-agent logs as holding them, and rotate the credential.
 - **Server:** A NATS server can no longer write lines of its own into the control plane's log. The disconnect, reconnect and error lines now quote the text and the address that the server supplied, on the voice command connection too.
+- **Channels:** History, bulk history, pinned messages, and reaction reads now require both the channel's view permission and Read Message History (and fail closed on unknown channel types, including for owners and administrators).
+- **WebSocket:** `channel_created`, `channel_updated`, `channels_reordered`, `channel_deleted`, and `key_revocation` are now filtered per recipient to channel viewers (using a delete-time viewer snapshot for `channel_deleted` and retaining `removed_user_id` for `key_revocation` while still subscribed). Channel `typing` now re-checks sender membership, timeout, view, and send permissions and delivers only to readers without unsubscribing view-only members; `dm_typing` now re-checks DM participation and block/reconciliation state off the hub loop.
 
 ## [0.6.0] - 2026-12-23
 

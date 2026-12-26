@@ -668,8 +668,9 @@ func (s *AccountService) notifyErasureDeletedChannels(fences []erasureServerFenc
 		return
 	}
 	deleted, servers := appendFenceDeletedChannels(nil, nil, fences)
+	viewers := mergeFenceDeletedChannelViewers(nil, fences)
 	for index, channelID := range deleted {
-		s.channelDeleted(servers[index], channelID)
+		s.channelDeleted(servers[index], channelID, viewers[channelID])
 	}
 }
 

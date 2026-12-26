@@ -15,6 +15,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 )
 
@@ -36,7 +37,9 @@ const (
 	PermKick   Permission = 1 << 7 // Remove members (temporary)
 	PermBan    Permission = 1 << 8 // Ban members (prevents rejoin)
 
-	// Channel permissions (can be overridden per-channel via SBAC)
+	// Channel permissions (can be overridden per-channel via SBAC).
+	// Literal shifts keep standalone AST checks working; channelperm_alias_test.go
+	// verifies parity with channelperm constants.
 	PermViewTextChannels   Permission = 1 << 10 // See text and bulletin channels in the channel list
 	PermViewVoiceChannels  Permission = 1 << 9  // See voice channels in the channel list
 	PermSendMessages       Permission = 1 << 11 // Send text messages in channels
@@ -87,6 +90,29 @@ const (
 	// Use bit 62 instead of 63 to avoid int64 overflow (bit 63 is sign bit)
 	PermAdministrator Permission = 1 << 62
 )
+
+// CanViewChannel reports whether perms allows viewing a channel of channelType.
+// Unknown channel types fail closed for owners and administrators as well.
+func CanViewChannel(perms Permission, channelType string) bool {
+	return channelperm.CanView(int64(perms), channelType)
+}
+
+// CanReadChannelContent reports whether perms allows reading content in a
+// channel of channelType. Both VIEW and ReadMessageHistory are required.
+func CanReadChannelContent(perms Permission, channelType string) bool {
+	return channelperm.CanReadContent(int64(perms), channelType)
+}
+
+// ViewPermissionForChannelType maps a known channel type to the view
+// permission bit that gates it. Unknown types return (0, false) and callers
+// must fail closed.
+func ViewPermissionForChannelType(channelType string) (Permission, bool) {
+	bit, ok := channelperm.ViewBit(channelType)
+	if !ok {
+		return 0, false
+	}
+	return Permission(bit), true
+}
 
 // AnyRankPermissions (S) is the three voice any-rank sub-permissions, bits
 // 33-35. S sits in ConcretePermissions, OwnerPermissions and

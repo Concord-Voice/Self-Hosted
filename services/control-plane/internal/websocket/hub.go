@@ -26,6 +26,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
@@ -255,6 +256,8 @@ type Hub struct {
 	// A large server purge can touch 500 channels. Limit its concurrent
 	// uncached permission walks so they cannot starve the database pool.
 	purgeDeliverySlots     chan struct{}
+	dmTypingSlots          chan struct{}
+	dmTypingCheck          func(ctx context.Context, conversationID, userID string) error
 	clientBootstrapTimeout time.Duration
 	// richPresenceHiddenSuppressor clears a sender's active Rich Presence when
 	// their base presence transitions to invisible or offline (#2444). Injected
@@ -610,8 +613,14 @@ type channelDeliveryRequest struct {
 	recipients                       []channelDeliveryRecipient
 	requireVoiceChannelAuth          bool
 	requireChannelViewAuth           bool
+	serverSubscribersOnly            bool
+	exemptUserIDs                    map[uuid.UUID]struct{}
+	snapshotMode                     bool
+	snapshotViewerIDs                map[uuid.UUID]struct{}
+	channelListEvent                 *ChannelListEvent
 	isVoiceEvent                     bool
 	serverVoiceParticipantID         uuid.UUID
+	senderGateUserID                 uuid.UUID
 	retryOnAuthorizationInvalidation bool
 	serverVoiceTerminalReceipt       chan ServerVoiceTerminalDeliveryOutcome
 }
@@ -621,6 +630,7 @@ type channelDeliveryDecision struct {
 	userID     uuid.UUID
 	allowed    bool
 	definitive bool
+	data       []byte
 }
 
 type channelDeliveryResult struct {
@@ -628,6 +638,8 @@ type channelDeliveryResult struct {
 	serverID                         uuid.UUID
 	channelID                        uuid.UUID
 	requireChannelViewAuth           bool
+	serverSubscribersOnly            bool
+	snapshotMode                     bool
 	isVoiceEvent                     bool
 	authzEpoch                       uint64
 	data                             []byte
@@ -847,6 +859,7 @@ func newHub(db *sql.DB, redisClient *redis.Client, opsCounters ...OpsCounter) *H
 		onlineCountPending:           make(map[uuid.UUID]bool),
 		clientBootstrapSlots:         make(chan struct{}, clientBootstrapConcurrency),
 		purgeDeliverySlots:           make(chan struct{}, 8),
+		dmTypingSlots:                make(chan struct{}, dmTypingGateConcurrency),
 		presenceGeneration:           make(map[uuid.UUID]uint64),
 		presenceDispatchPending:      make(map[uuid.UUID]pendingPresence),
 		presenceInFlight:             make(map[uuid.UUID]struct{}),
@@ -2244,41 +2257,51 @@ type VoiceVisibilityChecker interface {
 }
 
 const (
-	permViewVoiceChannels   int64 = 1 << 9
-	permViewTextChannels    int64 = 1 << 10
-	permSendMessages        int64 = 1 << 11
-	channelAuthCtxTimeout         = 3 * time.Second
-	errMsgNotMemberOfServer       = "Not a member of this server"
-	errMsgMemberTimedOut          = "Member is timed out"
+	channelAuthCtxTimeout   = 3 * time.Second
+	errMsgNotMemberOfServer = "Not a member of this server"
+	errMsgMemberTimedOut    = "Member is timed out"
 )
 
-func (h *Hub) rejectActiveMemberTimeout(msg IncomingMessage, serverID, userID uuid.UUID) (bool, time.Time) {
+// decideActiveMemberTimeout is the goroutine-safe timeout/membership check
+// shared by message send and the typing sender gate.
+func (h *Hub) decideActiveMemberTimeout(ctx context.Context, serverID, userID uuid.UUID) (memberExists, timedOut bool, until time.Time, incarnation time.Time, err error) {
 	if h.db == nil {
-		return false, time.Time{}
+		return true, false, time.Time{}, time.Time{}, nil
 	}
-
 	var timedOutUntil sql.NullTime
-	var membershipIncarnation time.Time
-	ctx, cancel := context.WithTimeout(context.Background(), channelAuthCtxTimeout)
+	queryCtx, cancel := context.WithTimeout(ctx, channelAuthCtxTimeout)
 	defer cancel()
-	err := h.db.QueryRowContext(ctx,
+	err = h.db.QueryRowContext(queryCtx,
 		"SELECT timed_out_until, joined_at FROM server_members WHERE server_id = $1 AND user_id = $2",
 		serverID, userID,
-	).Scan(&timedOutUntil, &membershipIncarnation)
+	).Scan(&timedOutUntil, &incarnation)
 	if errors.Is(err, sql.ErrNoRows) {
-		h.sendError(msg.ClientID, errMsgNotMemberOfServer)
-		return true, time.Time{}
+		return false, false, time.Time{}, time.Time{}, nil
 	}
+	if err != nil {
+		return false, false, time.Time{}, time.Time{}, err
+	}
+	if timedOutUntil.Valid && timedOutUntil.Time.After(time.Now().UTC()) {
+		return true, true, timedOutUntil.Time, time.Time{}, nil
+	}
+	return true, false, time.Time{}, incarnation, nil
+}
+
+func (h *Hub) rejectActiveMemberTimeout(msg IncomingMessage, serverID, userID uuid.UUID) (bool, time.Time) {
+	memberExists, timedOut, until, membershipIncarnation, err := h.decideActiveMemberTimeout(context.Background(), serverID, userID)
 	if err != nil {
 		log.Printf("Failed to check member timeout: %v", err)
 		h.sendError(msg.ClientID, "Failed to verify timeout status")
 		return true, time.Time{}
 	}
-	if !timedOutUntil.Valid || !timedOutUntil.Time.After(time.Now().UTC()) {
+	if !memberExists {
+		h.sendError(msg.ClientID, errMsgNotMemberOfServer)
+		return true, time.Time{}
+	}
+	if !timedOut {
 		return false, membershipIncarnation
 	}
-
-	h.sendMemberTimedOut(msg.ClientID, timedOutUntil.Time)
+	h.sendMemberTimedOut(msg.ClientID, until)
 	return true, time.Time{}
 }
 
@@ -2323,13 +2346,37 @@ func (h *Hub) authorizeMessageSend(msg IncomingMessage, userID uuid.UUID, chCtx 
 	if rejected {
 		return false, time.Time{}
 	}
-	if !h.authorizeChannelPermissions(msg, userID, chCtx, channelUUID, []int64{viewPerm, permSendMessages}, denied, true) {
+	if !h.authorizeChannelPermissions(msg, userID, chCtx, channelUUID, []int64{viewPerm, channelperm.SendMessages}, denied, true) {
 		return false, time.Time{}
 	}
 	if !h.authorizeChannelNSFWAccess(msg, userID, chCtx) {
 		return false, time.Time{}
 	}
 	return true, membershipIncarnation
+}
+
+// decideChannelPermissions is the goroutine-safe permission check shared by
+// authorizeChannelPermissions and the typing sender gate.
+func (h *Hub) decideChannelPermissions(
+	ctx context.Context,
+	checker ChannelPermissionChecker,
+	serverID, channelID, userID uuid.UUID,
+	permBits []int64,
+	uncached bool,
+) (bool, error) {
+	if checker == nil {
+		return false, errors.New("channel permission checker not configured")
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, channelAuthCtxTimeout)
+	defer cancel()
+	if uncached {
+		return checker.HasChannelPermissionsUncached(
+			queryCtx, serverID.String(), userID.String(), channelID.String(), permBits...,
+		)
+	}
+	return checker.HasChannelPermission(
+		queryCtx, serverID.String(), userID.String(), channelID.String(), permBits[0],
+	)
 }
 
 func (h *Hub) authorizeChannelPermissions(
@@ -2349,20 +2396,10 @@ func (h *Hub) authorizeChannelPermissions(
 		return false
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), channelAuthCtxTimeout)
-	defer cancel()
-
-	var hasPerm bool
-	var err error
-	if uncached {
-		hasPerm, err = h.channelPermissionChecker.HasChannelPermissionsUncached(
-			ctx, chCtx.serverUUID.String(), userID.String(), channelUUID.String(), permBits...,
-		)
-	} else {
-		hasPerm, err = h.channelPermissionChecker.HasChannelPermission(
-			ctx, chCtx.serverUUID.String(), userID.String(), channelUUID.String(), permBits[0],
-		)
-	}
+	hasPerm, err := h.decideChannelPermissions(
+		context.Background(), h.channelPermissionChecker,
+		chCtx.serverUUID, channelUUID, userID, permBits, uncached,
+	)
 	if err != nil {
 		h.completeSecurityEventProbeFailure(probe)
 		log.Printf("Failed to check channel permission: %v", err)
@@ -2411,13 +2448,16 @@ func (h *Hub) dispatchChannelDelivery(req channelDeliveryRequest) bool {
 		h.completeServerVoiceTerminalReceipt(req, ServerVoiceTerminalDeliveryApplied)
 		return true
 	}
-	if (req.viewPerm == 0 && !req.requireChannelViewAuth) || req.serverID == uuid.Nil {
+	if (req.viewPerm == 0 && !req.requireChannelViewAuth && !req.snapshotMode && req.channelListEvent == nil && req.senderGateUserID == uuid.Nil) || req.serverID == uuid.Nil {
+		if req.senderGateUserID != uuid.Nil {
+			return true
+		}
 		h.handleChannelDeliveryResult(allowAllChannelDelivery(req))
 		return true
 	}
 
 	checker := h.channelPermissionChecker
-	if checker == nil {
+	if checker == nil && !req.snapshotMode {
 		h.completeSecurityEventProbeFailure(h.beginSecurityEventProbe(securityEventSourcePermissionAuthority))
 		log.Printf("Channel permission checker not configured")
 		h.completeServerVoiceTerminalReceipt(req, ServerVoiceTerminalDeliveryRetryableDependency)
@@ -2874,6 +2914,8 @@ func (h *Hub) checkChannelDeliveryPermissionsContext(
 		serverID:                         req.serverID,
 		channelID:                        req.channelID,
 		requireChannelViewAuth:           req.requireChannelViewAuth,
+		serverSubscribersOnly:            req.serverSubscribersOnly,
+		snapshotMode:                     req.snapshotMode,
 		isVoiceEvent:                     req.isVoiceEvent,
 		data:                             req.data,
 		decisions:                        make([]channelDeliveryDecision, 0, len(req.recipients)),
@@ -2883,6 +2925,17 @@ func (h *Hub) checkChannelDeliveryPermissionsContext(
 		// The authorization result is only usable while no revocation overlaps
 		// its query and no revocation begins before delivery on Run.
 		authzState = h.presenceAuthzState.Load()
+	}
+	if req.snapshotMode {
+		result.authzState = authzState
+		result.decisions = h.checkSnapshotDeliveryRecipients(req)
+		return result
+	}
+	if req.channelListEvent != nil {
+		return h.finalizeChannelListDelivery(ctx, req, checker, permissionProbe, result, authzState)
+	}
+	if req.senderGateUserID != uuid.Nil {
+		return h.finalizeTypingDelivery(ctx, req, checker, permissionProbe, result, authzState)
 	}
 	viewPerm, channelNSFW, allowed, failed := h.authorizeServerChannelDelivery(ctx, req)
 	if !allowed {
@@ -2900,14 +2953,60 @@ func (h *Hub) checkChannelDeliveryPermissionsContext(
 
 	result.authzState = authzState
 	decisions, hadFailure := h.checkChannelDeliveryRecipients(ctx, req, checker)
-	decisions, nsfwFailure := h.applyNSFWDeliveryFilter(ctx, req, decisions)
-	hadFailure = hadFailure || nsfwFailure
+	decisions, nsfwFailure := h.maybeApplyNSFWDeliveryFilter(ctx, req, decisions)
+	result.decisions = decisions
+	if hadFailure || nsfwFailure {
+		result.retryableDependency = true
+		h.completeSecurityEventProbeFailure(permissionProbe)
+	}
+	return result
+}
+
+func (h *Hub) finalizeChannelListDelivery(
+	ctx context.Context,
+	req channelDeliveryRequest,
+	checker ChannelPermissionChecker,
+	permissionProbe securityEventProbe,
+	result channelDeliveryResult,
+	authzState uint64,
+) channelDeliveryResult {
+	result.authzState = authzState
+	decisions, hadFailure := h.checkChannelListDeliveryRecipients(ctx, req, checker)
 	result.decisions = decisions
 	if hadFailure {
 		result.retryableDependency = true
 		h.completeSecurityEventProbeFailure(permissionProbe)
 	}
 	return result
+}
+
+func (h *Hub) finalizeTypingDelivery(
+	ctx context.Context,
+	req channelDeliveryRequest,
+	checker ChannelPermissionChecker,
+	permissionProbe securityEventProbe,
+	result channelDeliveryResult,
+	authzState uint64,
+) channelDeliveryResult {
+	result.authzState = authzState
+	decisions, hadFailure := h.checkTypingDeliveryPermissions(ctx, req, checker)
+	decisions, nsfwFailure := h.maybeApplyNSFWDeliveryFilter(ctx, req, decisions)
+	result.decisions = markDecisionsNonDefinitive(decisions)
+	if hadFailure || nsfwFailure {
+		h.completeSecurityEventProbeFailure(permissionProbe)
+	}
+	return result
+}
+
+func (h *Hub) maybeApplyNSFWDeliveryFilter(
+	ctx context.Context,
+	req channelDeliveryRequest,
+	decisions []channelDeliveryDecision,
+) ([]channelDeliveryDecision, bool) {
+	if req.serverSubscribersOnly {
+		return decisions, false
+	}
+	return h.applyNSFWDeliveryFilter(ctx, req, decisions)
 }
 
 func (h *Hub) authorizeServerChannelDelivery(ctx context.Context, req channelDeliveryRequest) (viewPerm int64, isNSFW, allowed, failed bool) {
@@ -2927,7 +3026,7 @@ func (h *Hub) authorizeServerChannelDelivery(ctx context.Context, req channelDel
 		return 0, false, false, false
 	}
 	if req.requireVoiceChannelAuth {
-		return permViewVoiceChannels, channel.isNSFW, channel.channelType == "voice", false
+		return channelperm.ViewVoiceChannels, channel.isNSFW, channel.channelType == "voice", false
 	}
 	viewPerm, ok := channel.viewPermission()
 	return viewPerm, channel.isNSFW, ok, false
@@ -2936,7 +3035,11 @@ func (h *Hub) authorizeServerChannelDelivery(ctx context.Context, req channelDel
 func (h *Hub) checkChannelDeliveryRecipients(ctx context.Context, req channelDeliveryRequest, checker ChannelPermissionChecker) ([]channelDeliveryDecision, bool) {
 	if req.requireChannelViewAuth {
 		if audience, ok := checker.(ChannelAudiencePermissionChecker); ok {
-			return h.checkPurgeDeliveryRecipients(ctx, req, audience)
+			return h.checkViewDeliveryWithExempt(ctx, req, audience)
+		}
+		if req.serverSubscribersOnly {
+			log.Printf("Channel audience permission checker not configured")
+			return nil, false
 		}
 	}
 	decisions := make([]channelDeliveryDecision, 0, len(req.recipients))
@@ -2985,14 +3088,7 @@ func (h *Hub) checkChannelDeliveryRecipients(ctx context.Context, req channelDel
 func (h *Hub) checkPurgeDeliveryRecipients(
 	ctx context.Context, req channelDeliveryRequest, checker ChannelAudiencePermissionChecker,
 ) ([]channelDeliveryDecision, bool) {
-	userIDs := make([]string, 0, len(req.recipients))
-	seen := make(map[uuid.UUID]struct{}, len(req.recipients))
-	for _, recipient := range req.recipients {
-		if _, exists := seen[recipient.userID]; !exists {
-			seen[recipient.userID] = struct{}{}
-			userIDs = append(userIDs, recipient.userID.String())
-		}
-	}
+	userIDs := uniqueRecipientUserIDs(req.recipients)
 	queryCtx, cancel := context.WithTimeout(ctx, channelAuthCtxTimeout)
 	viewerIDs, err := checker.FilterVisibleUserIDsForChannelFresh(
 		queryCtx, req.serverID.String(), req.channelID.String(), userIDs,
@@ -3133,6 +3229,9 @@ func (h *Hub) serverVoiceDeliveryAdmissionOutcomeLocked(
 	if h.serverVoiceDeliveryStopped {
 		return serverVoiceDeliveryRetryOrSuppress(result, serverVoiceDeliveryRetry)
 	}
+	if result.snapshotMode {
+		return serverVoiceDeliveryApplied
+	}
 	if result.serverVoiceParticipantFence != nil &&
 		result.serverVoiceParticipantEpoch != result.serverVoiceParticipantFence.epoch {
 		return serverVoiceDeliveryRetry
@@ -3163,25 +3262,36 @@ func (h *Hub) enqueueServerBroadcastDeliveryLocked(result channelDeliveryResult)
 	var failedClients []*Client
 	for _, decision := range result.decisions {
 		client, ok := h.clients[decision.clientID]
-		if !ok || !decision.allowed {
+		if !ok || !decision.allowed || !isClientSubscribedForBroadcast(result, serverClients, channelClients, decision.clientID) {
 			continue
 		}
-		subscribed := serverClients[decision.clientID]
-		if result.requireChannelViewAuth {
-			subscribed = subscribed || channelClients[decision.clientID]
-		}
-		if !subscribed {
-			continue
-		}
-		if result.isVoiceEvent {
-			if !client.enqueueVoiceOutboundForServer(result.serverID, result.data) {
-				failedClients = append(failedClients, client)
-			}
-		} else if !client.enqueueOutbound(result.data) {
+		if !enqueueBroadcastDecision(client, result, decision) {
 			failedClients = append(failedClients, client)
 		}
 	}
 	return failedClients
+}
+
+func isClientSubscribedForBroadcast(
+	result channelDeliveryResult,
+	serverClients, channelClients map[uuid.UUID]bool,
+	clientID uuid.UUID,
+) bool {
+	if serverClients[clientID] {
+		return true
+	}
+	return result.requireChannelViewAuth && !result.serverSubscribersOnly && channelClients[clientID]
+}
+
+func enqueueBroadcastDecision(client *Client, result channelDeliveryResult, decision channelDeliveryDecision) bool {
+	payload := result.data
+	if len(decision.data) > 0 {
+		payload = decision.data
+	}
+	if result.isVoiceEvent {
+		return client.enqueueVoiceOutboundForServer(result.serverID, payload)
+	}
+	return client.enqueueOutbound(payload)
 }
 
 func (h *Hub) waitForServerVoiceAuthorizationClear(done <-chan struct{}) bool {
@@ -3268,14 +3378,7 @@ func (h *Hub) removeChannelSubscription(channelID uuid.UUID, client *Client) {
 }
 
 func (ctx *channelContext) viewPermission() (int64, bool) {
-	switch ctx.channelType {
-	case "text", "bulletin":
-		return permViewTextChannels, true
-	case "voice":
-		return permViewVoiceChannels, true
-	default:
-		return 0, false
-	}
+	return channelperm.ViewBit(ctx.channelType)
 }
 
 // handleSubscribe subscribes a client to a channel after verifying channel visibility.
@@ -4631,11 +4734,12 @@ func (h *Hub) handleTyping(msg IncomingMessage) {
 
 	// Broadcast typing indicator to all subscribers except sender
 	broadcastMsg := BroadcastMessage{
-		ChannelID:      channelUUID,
-		ServerID:       serverID,
-		ViewPermission: viewPerm,
-		IsNSFW:         isNSFW,
-		ExcludeUser:    &msg.UserID,
+		ChannelID:        channelUUID,
+		ServerID:         serverID,
+		ViewPermission:   viewPerm,
+		IsNSFW:           isNSFW,
+		ExcludeUser:      &msg.UserID,
+		SenderGateUserID: msg.UserID,
 		Data: OutgoingMessage{
 			Type: "typing",
 			Data: map[string]interface{}{
@@ -4939,13 +5043,14 @@ func (h *Hub) handleBroadcast(msg BroadcastMessage) {
 		recipients = append(recipients, channelDeliveryRecipient{clientID: clientID, userID: client.UserID})
 	}
 	h.dispatchChannelDelivery(channelDeliveryRequest{
-		kind:       channelDeliveryBroadcast,
-		serverID:   msg.ServerID,
-		channelID:  msg.ChannelID,
-		viewPerm:   msg.ViewPermission,
-		isNSFW:     msg.IsNSFW,
-		data:       messageData,
-		recipients: recipients,
+		kind:             channelDeliveryBroadcast,
+		serverID:         msg.ServerID,
+		channelID:        msg.ChannelID,
+		viewPerm:         msg.ViewPermission,
+		isNSFW:           msg.IsNSFW,
+		data:             messageData,
+		recipients:       recipients,
+		senderGateUserID: msg.SenderGateUserID,
 	})
 }
 
@@ -5118,7 +5223,7 @@ func (h *Hub) handleServerBroadcast(msg ServerBroadcastMessage) (admitted bool) 
 		notifyServerVoiceTerminalMarshalError(msg.serverVoiceTerminalReceipt)
 		return admitted
 	}
-	if msg.RequireVoiceViewAuth || msg.RequireChannelViewAuth {
+	if msg.RequireVoiceViewAuth || msg.RequireChannelViewAuth || msg.snapshotMode || msg.channelListEvent != nil {
 		return h.handleAuthorizedServerVoiceBroadcast(msg, data)
 	}
 
@@ -5187,7 +5292,7 @@ func (h *Hub) handleAuthorizedServerVoiceBroadcast(msg ServerBroadcastMessage, d
 	subscribers := h.serverSubscriptions[msg.ServerID]
 	recipients := make([]channelDeliveryRecipient, 0, len(subscribers))
 	recipients = h.appendAuthorizedBroadcastRecipients(recipients, subscribers, nil, msg.RequireVoiceRosterV2)
-	if msg.RequireChannelViewAuth {
+	if msg.RequireChannelViewAuth && !msg.serverSubscribersOnly {
 		// Channel-only subscribers still expect channel_purged. A client in
 		// both sets receives one event, and every recipient takes the same
 		// uncached permission check below.
@@ -5199,11 +5304,16 @@ func (h *Hub) handleAuthorizedServerVoiceBroadcast(msg ServerBroadcastMessage, d
 		kind:                             channelDeliveryServerBroadcast,
 		serverID:                         msg.ServerID,
 		channelID:                        msg.ChannelID,
-		viewPerm:                         permViewVoiceChannels,
+		viewPerm:                         channelperm.ViewVoiceChannels,
 		data:                             data,
 		recipients:                       recipients,
 		requireVoiceChannelAuth:          msg.RequireVoiceViewAuth,
 		requireChannelViewAuth:           msg.RequireChannelViewAuth,
+		serverSubscribersOnly:            msg.serverSubscribersOnly,
+		exemptUserIDs:                    msg.exemptUserIDs,
+		snapshotMode:                     msg.snapshotMode,
+		snapshotViewerIDs:                msg.snapshotViewerIDs,
+		channelListEvent:                 msg.channelListEvent,
 		isVoiceEvent:                     isVoiceBootstrapBufferedEventType(msg.Data.Type),
 		serverVoiceParticipantID:         msg.serverVoiceParticipantID,
 		retryOnAuthorizationInvalidation: msg.serverVoiceRetryOnAuthorizationInvalidation,
@@ -6720,10 +6830,7 @@ func (h *Hub) handleDMTyping(msg IncomingMessage) {
 			},
 		},
 	}
-	select {
-	case h.dmBroadcast <- broadcastMsg:
-	default:
-	}
+	h.dispatchDMTyping(broadcastMsg, convID, msg.UserID.String())
 }
 
 // handleDMBroadcast sends an ordinary event or synchronously delivers a

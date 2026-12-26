@@ -784,7 +784,7 @@ func (h *Handler) channelPermsAllow(ctx context.Context, serverID, userID, chann
 	if h.resolver == nil {
 		return true, nil
 	}
-	viewPerm, ok := channelViewPermission(channelType)
+	viewPerm, ok := rbac.ViewPermissionForChannelType(channelType)
 	if !ok {
 		return false, nil
 	}
@@ -2509,11 +2509,7 @@ func (h *Handler) proxyTier1MediaWithCache(c *gin.Context, key, cachePolicy stri
 			c.JSON(http.StatusNotFound, gin.H{"error": errMsgNotFound})
 			return
 		}
-		if profileMedia {
-			h.log.Error("Failed to fetch profile media from storage")
-		} else {
-			h.log.Error("Failed to fetch media from storage", "error", err, "key", key)
-		}
+		h.logTier1MediaError(profileMedia, key, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalServer})
 		return
 	}
@@ -2539,12 +2535,24 @@ func (h *Handler) proxyTier1MediaWithCache(c *gin.Context, key, cachePolicy stri
 	c.Status(http.StatusOK)
 
 	if _, err := io.Copy(c.Writer, obj); err != nil {
-		if profileMedia {
-			h.log.Warn("Failed to stream profile media to client")
-		} else {
-			h.log.Warn("Failed to stream media to client", "error", err, "key", key)
-		}
+		h.logTier1MediaStreamWarn(profileMedia, key, err)
 	}
+}
+
+func (h *Handler) logTier1MediaError(profileMedia bool, key string, err error) {
+	if profileMedia {
+		h.log.Error("Failed to fetch profile media from storage")
+		return
+	}
+	h.log.Error("Failed to fetch media from storage", "error", err, "key", key)
+}
+
+func (h *Handler) logTier1MediaStreamWarn(profileMedia bool, key string, err error) {
+	if profileMedia {
+		h.log.Warn("Failed to stream profile media to client")
+		return
+	}
+	h.log.Warn("Failed to stream media to client", "error", err, "key", key)
 }
 
 func (h *Handler) proxyProfileTier1Media(c *gin.Context, userID, profileSlot string) {
@@ -2652,22 +2660,6 @@ func (h *Handler) userHasChannelAccess(c *gin.Context, userID, channelID string)
 		return false
 	}
 	return true
-}
-
-// channelViewPermission maps a channel type to the RBAC "view" permission bit
-// that gates its visibility, mirroring the websocket channel auth path
-// (channelContext.viewPermission): text/bulletin use PermViewTextChannels,
-// voice uses PermViewVoiceChannels. Returns ok=false for types with no view
-// gate, which callers treat as not viewable.
-func channelViewPermission(channelType string) (rbac.Permission, bool) {
-	switch channelType {
-	case "text", "bulletin":
-		return rbac.PermViewTextChannels, true
-	case "voice":
-		return rbac.PermViewVoiceChannels, true
-	default:
-		return 0, false
-	}
 }
 
 // checkSendPermission requires the SEND_MESSAGES RBAC permission for a channel

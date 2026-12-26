@@ -159,7 +159,7 @@ func TestDeleteAccountCommitUnresolvedPreservesPrivacyOutputButGatesMedia(t *tes
 			service.SetNATS(publisher)
 			service.SetErasureClearKey(erasureclear.DeriveKey(unresolvedErasureClearTestSecret))
 			var broadcasts [][2]string
-			service.SetChannelDeletedBroadcaster(func(server, channel string) {
+			service.SetChannelDeletedBroadcaster(func(server, channel string, _ []string) {
 				broadcasts = append(broadcasts, [2]string{server, channel})
 			})
 			var reclaimed []media.BlobRef

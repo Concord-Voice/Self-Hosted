@@ -3,10 +3,8 @@ package rbac
 import (
 	"context"
 	"database/sql"
-	"errors"
-	"fmt"
 
-	"github.com/lib/pq"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 )
 
 // FilterVisibleUserIDsForChannelFresh returns the candidate users who can
@@ -18,7 +16,27 @@ func (r *Resolver) FilterVisibleUserIDsForChannelFresh(
 	serverID, channelID string,
 	candidateUserIDs []string,
 ) (viewerIDs []string, returnErr error) {
-	return filterVisibleUserIDsForChannel(ctx, r.db, serverID, channelID, candidateUserIDs)
+	return channelperm.FilterUsers(ctx, r.db, serverID, channelID, candidateUserIDs, 0)
+}
+
+// FilterReadableUserIDsForChannelFresh returns the candidate users who can
+// currently view one exact channel and hold PermReadMessageHistory.
+func (r *Resolver) FilterReadableUserIDsForChannelFresh(
+	ctx context.Context,
+	serverID, channelID string,
+	candidateUserIDs []string,
+) ([]string, error) {
+	return channelperm.FilterUsers(ctx, r.db, serverID, channelID, candidateUserIDs, channelperm.ReadMessageHistory)
+}
+
+// VisibleChannelIDsForUsersFresh returns, for each candidate user who is a
+// member of serverID, the subset of channelIDs that user can currently view.
+func (r *Resolver) VisibleChannelIDsForUsersFresh(
+	ctx context.Context,
+	serverID string,
+	userIDs, channelIDs []string,
+) (map[string][]string, error) {
+	return channelperm.VisibleChannels(ctx, r.db, serverID, userIDs, channelIDs)
 }
 
 // FilterVisibleUserIDsForChannelTx is the transaction-bound variant for a
@@ -29,7 +47,7 @@ func (r *Resolver) FilterVisibleUserIDsForChannelTx(
 	serverID, channelID string,
 	candidateUserIDs []string,
 ) (viewerIDs []string, returnErr error) {
-	return filterVisibleUserIDsForChannel(ctx, tx, serverID, channelID, candidateUserIDs)
+	return channelperm.FilterUsers(ctx, tx, serverID, channelID, candidateUserIDs, 0)
 }
 
 // CanDistributeChannelKeyTx reports whether one current channel viewer can
@@ -39,134 +57,13 @@ func (r *Resolver) CanDistributeChannelKeyTx(ctx context.Context, tx *sql.Tx, se
 	return len(viewers) == 1, err
 }
 
-type channelViewerQueryer interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}
+type channelViewerQueryer = channelperm.Queryer
 
 func filterVisibleUserIDsForChannel(
 	ctx context.Context,
 	queryer channelViewerQueryer,
 	serverID, channelID string,
 	candidateUserIDs []string,
-) (viewerIDs []string, returnErr error) {
-	if len(candidateUserIDs) == 0 {
-		return []string{}, nil
-	}
-
-	// target is the channel's authority: its voice channel for a linked chat,
-	// else the channel itself (#467). A link to anything but a voice channel of
-	// $1 yields no target, and so no viewers (D15).
-	const query = `
-		WITH target AS (
-			SELECT p.id, p.type
-			FROM channels c
-			JOIN channels p
-			  ON p.id = COALESCE(c.linked_voice_channel_id, c.id)
-			 AND p.server_id = $1
-			 AND (c.linked_voice_channel_id IS NULL OR p.type = 'voice')
-			WHERE c.id = $2 AND c.server_id = $1
-		),
-		candidates AS (
-			SELECT DISTINCT candidate_id AS user_id
-			FROM unnest($3::uuid[]) AS supplied(candidate_id)
-		),
-		members AS (
-			SELECT candidates.user_id
-			FROM candidates
-			JOIN server_members sm
-			  ON sm.server_id = $1 AND sm.user_id = candidates.user_id
-		),
-		base_permissions AS (
-			SELECT members.user_id,
-			       COALESCE(BIT_OR(roles.permissions), 0) AS permissions
-			FROM members
-			LEFT JOIN member_roles mr
-			  ON mr.server_id = $1 AND mr.user_id = members.user_id
-			LEFT JOIN roles
-			  ON roles.id = mr.role_id AND roles.server_id = $1
-			GROUP BY members.user_id
-		),
-		role_overrides AS (
-			SELECT members.user_id,
-			       COALESCE(BIT_OR(cpo.allow), 0) AS role_allow,
-			       COALESCE(BIT_OR(` + expandedChannelDenySQL + `), 0) AS role_deny
-			FROM members
-			LEFT JOIN member_roles mr
-			  ON mr.server_id = $1 AND mr.user_id = members.user_id
-			LEFT JOIN roles override_roles
-			  ON override_roles.id = mr.role_id AND override_roles.server_id = $1
-			LEFT JOIN channel_permission_overrides cpo
-			  ON cpo.channel_id = (SELECT target.id FROM target)
-			 AND cpo.target_type = 'role'
-			 AND cpo.target_id = override_roles.id
-			GROUP BY members.user_id
-		),
-		user_overrides AS (
-			SELECT members.user_id,
-			       COALESCE(BIT_OR(cpo.allow), 0) AS user_allow,
-			       COALESCE(BIT_OR(` + expandedChannelDenySQL + `), 0) AS user_deny
-			FROM members
-			LEFT JOIN channel_permission_overrides cpo
-			  ON cpo.channel_id = (SELECT target.id FROM target)
-			 AND cpo.target_type = 'user'
-			 AND cpo.target_id = members.user_id
-			GROUP BY members.user_id
-		)
-		SELECT members.user_id
-		FROM members
-		CROSS JOIN target
-		JOIN servers s ON s.id = $1
-		JOIN base_permissions bp ON bp.user_id = members.user_id
-		JOIN role_overrides ro ON ro.user_id = members.user_id
-		JOIN user_overrides uo ON uo.user_id = members.user_id
-		WHERE
-			s.owner_id = members.user_id
-			OR (bp.permissions & $4::bigint) != 0
-			OR (
-				(
-					(
-						(bp.permissions | ro.role_allow) & ~ro.role_deny
-						| uo.user_allow
-					) & ~uo.user_deny
-				) &
-				CASE WHEN target.type = 'voice' THEN $6::bigint ELSE $5::bigint END
-				!= 0
-			)
-		ORDER BY members.user_id
-	`
-
-	rows, err := queryer.QueryContext(
-		ctx,
-		query,
-		serverID,
-		channelID,
-		pq.Array(candidateUserIDs),
-		int64(PermAdministrator),
-		int64(PermViewTextChannels),
-		int64(PermViewVoiceChannels),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("query channel viewers: %w", err)
-	}
-	defer func() {
-		if closeErr := rows.Close(); closeErr != nil {
-			viewerIDs = nil
-			returnErr = errors.Join(returnErr, fmt.Errorf("close channel viewer rows: %w", closeErr))
-		}
-	}()
-
-	for rows.Next() {
-		var viewerID string
-		if err := rows.Scan(&viewerID); err != nil {
-			return nil, fmt.Errorf("scan channel viewer row: %w", err)
-		}
-		viewerIDs = append(viewerIDs, viewerID)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate channel viewer rows: %w", err)
-	}
-	if viewerIDs == nil {
-		viewerIDs = []string{}
-	}
-	return viewerIDs, nil
+) ([]string, error) {
+	return channelperm.FilterUsers(ctx, queryer, serverID, channelID, candidateUserIDs, 0)
 }

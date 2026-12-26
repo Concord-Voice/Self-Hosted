@@ -3815,6 +3815,12 @@ paths:
                       $ref: '#/components/schemas/MessageWithUser'
                   count:
                     type: integer
+        '403':
+          description: Not a member of the channel's server, or missing view permission or read-history permission on the channel
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /channels/{id}/messages/bulk:
     get:
       tags:
@@ -3823,11 +3829,11 @@ paths:
       description: 'Message history with a larger page size (up to 200) for client search.
 
         Cursor pagination, newest-first, optionally bounded below by `since`.
+        Requires both the channel''s view permission and Read Message History.
         The response carries no reaction, reply or attachment enrichment:
         search reads only id, author, time and ciphertext, so `reactions`,
         `replied_to` and `attachments` are omitted. Use `GET
-        /channels/{id}/messages` when the enrichment is needed. Requires Read
-        Message History.
+        /channels/{id}/messages` when the enrichment is needed.
 
         Rate limit: 20 requests per minute.
 
@@ -3873,7 +3879,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Not a member of the channel's server or insufficient permissions
+          description: Not a member of the channel's server, or missing view permission or read-history permission on the channel
           content:
             application/json:
               schema:
@@ -4428,7 +4434,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Not a member of the channel's server or insufficient permissions
+          description: Not a member of the channel's server, or missing view permission or read-history permission on the channel
           content:
             application/json:
               schema:
@@ -12931,7 +12937,7 @@ paths:
       - Messages
       summary: Get message reactions
       description: 'All reactions for a server-channel or DM message, grouped by emoji. Server-channel
-        messages require Read Message History; DM messages require the caller to be a current participant.
+        messages require both the channel''s view permission and Read Message History; DM messages require the caller to be a current participant.
 
         Rate limit: 30 requests per minute.
 
@@ -12962,7 +12968,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Not a member of the channel's server or insufficient permissions
+          description: Not a member of the channel's server, or missing view permission or read-history permission on the channel
           content:
             application/json:
               schema:

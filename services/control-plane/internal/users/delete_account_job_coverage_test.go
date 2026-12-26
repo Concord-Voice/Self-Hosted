@@ -291,7 +291,7 @@ func TestErasureFenceBatchAnnouncesDeletedChannelsOnce(t *testing.T) {
 	service.channelKeyFencer = undeliveredFencer{deletingFencer{service.channelKeyFencer, gone}}
 	type announcement struct{ server, channel string }
 	var announced []announcement
-	service.SetChannelDeletedBroadcaster(func(server, channel string) {
+	service.SetChannelDeletedBroadcaster(func(server, channel string, _ []string) {
 		announced = append(announced, announcement{server, channel})
 	})
 	ctx := testdb.ActorContext(context.Background(), t, db, erased.String())

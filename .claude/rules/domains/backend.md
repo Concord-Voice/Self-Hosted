@@ -1400,3 +1400,11 @@ The transitive Go module graph in `services/control-plane` is refreshed by a wee
 **Supply-chain IOC cadence:** `refresh-ioc-list.yml` runs DAILY (09:00 UTC) — threat-intel freshness is an active-defense posture decoupled from the weekly-deps window. The workflow is data-deterministic, opens no PR for unchanged CSV data, and requests auto-merge only after the IOC refresh guard verifies provenance, diff size, sorting/dedupe, and lockfile-clean additions. Guard failures ping `@Concord-Voice/security` and remain human-reviewed.
 
 Why the flush exists: without it, indirect Go modules in `services/control-plane` accumulate available updates between direct-dependency bumps.
+
+
+## Channel visibility: one predicate, filtered fan-out
+
+- `internal/rbac/channelperm` is the single source of truth for channel permission bits, the channel-type-to-view-bit mapping (`text`, `bulletin` → `ViewTextChannels`; `voice` → `ViewVoiceChannels`), `ExpandedChannelDenySQL`, and the SQL viewer queries (`FilterUsers`, `AllViewers`, `VisibleChannels`). It is a leaf package importing only stdlib and `github.com/lib/pq`.
+- Unknown channel types fail closed everywhere, including for server owners and administrators. Keep `c.type IN ('text', 'bulletin', 'voice') AND p.type IN ('text', 'bulletin', 'voice')` outside owner/admin/override disjunctions.
+- Always test permission bits individually (or require equality `(effective & mask) = mask` in SQL). Never pass an OR-ed mask to `Permission.Has`.
+- Never send channel-scoped events (`channel_created`, `channel_updated`, `channel_deleted`, `channels_reordered`, `key_revocation`, `key_needed`) through unfiltered `BroadcastToServer`, `BroadcastToServerContext`, or `BroadcastToServerAndPrune`. `internal/websocket/server_broadcast_allowlist_test.go` enforces this statically.

@@ -86,6 +86,11 @@ type BroadcastMessage struct {
 	// subscription maps), so callers only set the flag — never ServerID /
 	// ViewPermission directly for this path.
 	RequireViewAuth bool
+
+	// SenderGateUserID, when non-nil, causes the delivery worker to re-verify
+	// the sender's membership, timeout, VIEW, and SEND permissions (uncached)
+	// before resolving recipients. Used for transient channel typing frames.
+	SenderGateUserID uuid.UUID
 }
 
 // UserBroadcastMessage represents a message to be sent to all clients of a specific user
@@ -116,6 +121,11 @@ type ServerBroadcastMessage struct {
 	RequireVoiceViewAuth bool
 	// RequireChannelViewAuth resolves the channel's text or voice view bit.
 	RequireChannelViewAuth                      bool
+	serverSubscribersOnly                       bool
+	exemptUserIDs                               map[uuid.UUID]struct{}
+	snapshotMode                                bool
+	snapshotViewerIDs                           map[uuid.UUID]struct{}
+	channelListEvent                            *ChannelListEvent
 	serverVoiceParticipantID                    uuid.UUID
 	serverVoiceRetryOnAuthorizationInvalidation bool
 	serverVoiceTerminalReceipt                  chan ServerVoiceTerminalDeliveryOutcome

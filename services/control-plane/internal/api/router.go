@@ -183,6 +183,22 @@ func (a *permissionCheckerAdapter) FilterVisibleUserIDsForChannelFresh(
 	return a.resolver.FilterVisibleUserIDsForChannelFresh(ctx, serverID, channelID, candidateUserIDs)
 }
 
+func (a *permissionCheckerAdapter) FilterReadableUserIDsForChannelFresh(
+	ctx context.Context,
+	serverID, channelID string,
+	candidateUserIDs []string,
+) ([]string, error) {
+	return a.resolver.FilterReadableUserIDsForChannelFresh(ctx, serverID, channelID, candidateUserIDs)
+}
+
+func (a *permissionCheckerAdapter) VisibleChannelIDsForUsersFresh(
+	ctx context.Context,
+	serverID string,
+	userIDs, channelIDs []string,
+) (map[string][]string, error) {
+	return a.resolver.VisibleChannelIDsForUsersFresh(ctx, serverID, userIDs, channelIDs)
+}
+
 func (a *permissionCheckerAdapter) FilterVisibleChannelIDsForUser(
 	ctx context.Context,
 	userID string,

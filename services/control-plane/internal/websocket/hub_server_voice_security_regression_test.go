@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -159,7 +160,7 @@ func TestServerChannelPurgeRecoversAfterAuthorizationDependencyFailure(t *testin
 }
 
 func (c scopedPurgeChecker) HasChannelPermission(_ context.Context, _, userID, _ string, bit int64) (bool, error) {
-	return userID == c.allowedUser.String() && bit == permViewTextChannels, nil
+	return userID == c.allowedUser.String() && bit == channelperm.ViewTextChannels, nil
 }
 
 func (c scopedPurgeChecker) HasChannelPermissionsUncached(ctx context.Context, serverID, userID, channelID string, bits ...int64) (bool, error) {
@@ -793,7 +794,7 @@ func TestServerVoiceCanceledQueueCannotAdmitBufferedTerminalAfterSuccessor(t *te
 		kind:                             channelDeliveryServerBroadcast,
 		serverID:                         serverID,
 		channelID:                        channelID,
-		viewPerm:                         permViewVoiceChannels,
+		viewPerm:                         channelperm.ViewVoiceChannels,
 		data:                             []byte(`{"type":"voice_state_update","status":"left"}`),
 		recipients:                       []channelDeliveryRecipient{{clientID: client.ID, userID: client.UserID}},
 		serverVoiceParticipantID:         participantID,
@@ -844,7 +845,7 @@ func TestServerVoiceStoppedQueueDoesNotAcknowledgeBufferedTerminal(t *testing.T)
 		kind:                             channelDeliveryServerBroadcast,
 		serverID:                         serverID,
 		channelID:                        channelID,
-		viewPerm:                         permViewVoiceChannels,
+		viewPerm:                         channelperm.ViewVoiceChannels,
 		data:                             []byte(`{"type":"voice_state_update","status":"left"}`),
 		recipients:                       []channelDeliveryRecipient{{clientID: client.ID, userID: client.UserID}},
 		serverVoiceParticipantID:         participantID,
