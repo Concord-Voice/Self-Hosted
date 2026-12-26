@@ -23,9 +23,10 @@ jobs:
           GIT_CONFIG_GLOBAL: /dev/null
         run: |
           set -euo pipefail
+          # The stable Pages hostname serves main without a browser challenge.
           live=$(curl -q --fail --silent --show-error --max-time 15 --retry 2 \
             -H 'Cache-Control: no-cache' -A 'ConcordVoice-Wiki-Sync/1.0' \
-            https://concordvoice.com/docs/manifest.json |
+            https://concordvoice-preview.pages.dev/docs/manifest.json |
             jq -er 'select(.schemaVersion == 1) | .wikis["self-hosted"] |
               select(.repository == "Concord-Voice/Self-Hosted") | .commit')
           head=$(git -c credential.helper= ls-remote --exit-code \
