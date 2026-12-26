@@ -434,15 +434,8 @@ func (h *Handler) ListConversations(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"conversations": conversations})
 }
 
-const dmConversationHiddenRangeForViewerSQL = ` AND NOT EXISTS (
-  SELECT 1 FROM dm_message_hidden_ranges hr
-  WHERE hr.user_id = $1 AND hr.conversation_id = m.conversation_id
-    AND m.created_at >= hr.hidden_from AND m.created_at < hr.hidden_to
-    AND m.pinned_at IS NULL
-    AND (hr.includes_own OR m.user_id <> $1))`
-
-// Both queries use this fixed predicate so a receiver-hidden message neither
-// surfaces as a list preview nor inflates the viewer's unread badge.
+// Both queries apply hiddenRangeFilter(1) to previews and unread counts.
+// TestConversationQueriesMatchHiddenRangeFilter checks the literal predicates.
 const queryConversationsSQL = `
 		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by,
 		       dc.expiration_window_seconds, dc.expiration_updated_at, dc.expiration_revision, dc.expiration_backfill_mode IS NOT NULL,
@@ -453,14 +446,25 @@ const queryConversationsSQL = `
 		        WHERE m.conversation_id = dc.id
 		          AND m.created_at > COALESCE(drs.last_read_at, '1970-01-01')
 		          AND m.user_id != $1
-		        ` + dmConversationHiddenRangeForViewerSQL + `
+		          AND NOT EXISTS (
+		            SELECT 1 FROM dm_message_hidden_ranges hr
+		            WHERE hr.user_id = $1 AND hr.conversation_id = m.conversation_id
+		              AND m.created_at >= hr.hidden_from AND m.created_at < hr.hidden_to
+		              AND m.pinned_at IS NULL
+		              AND (hr.includes_own OR m.user_id <> $1))
 		       ) AS unread_count
 		FROM dm_conversations dc
 		JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $1 AND dp.hidden_at IS NULL
 		LEFT JOIN dm_read_states drs ON drs.conversation_id = dc.id AND drs.user_id = $1
 		LEFT JOIN LATERAL (
 		    SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version, m.e2ee_format FROM dm_messages m
-		    WHERE m.conversation_id = dc.id ` + dmConversationHiddenRangeForViewerSQL + `
+		    WHERE m.conversation_id = dc.id
+		      AND NOT EXISTS (
+		        SELECT 1 FROM dm_message_hidden_ranges hr
+		        WHERE hr.user_id = $1 AND hr.conversation_id = m.conversation_id
+		          AND m.created_at >= hr.hidden_from AND m.created_at < hr.hidden_to
+		          AND m.pinned_at IS NULL
+		          AND (hr.includes_own OR m.user_id <> $1))
 		    ORDER BY m.created_at DESC LIMIT 1
 		) dm ON TRUE
 		LEFT JOIN LATERAL (
@@ -484,7 +488,12 @@ const hydrateConversationPageSQL = `
 		        WHERE m.conversation_id = dc.id
 		          AND m.created_at > COALESCE(drs.last_read_at, '1970-01-01')
 		          AND m.user_id != $1
-		        ` + dmConversationHiddenRangeForViewerSQL + `
+		          AND NOT EXISTS (
+		            SELECT 1 FROM dm_message_hidden_ranges hr
+		            WHERE hr.user_id = $1 AND hr.conversation_id = m.conversation_id
+		              AND m.created_at >= hr.hidden_from AND m.created_at < hr.hidden_to
+		              AND m.pinned_at IS NULL
+		              AND (hr.includes_own OR m.user_id <> $1))
 		       ) AS unread_count
 		FROM dm_conversations dc
 		INNER JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $1 AND dp.hidden_at IS NULL
@@ -492,7 +501,13 @@ const hydrateConversationPageSQL = `
 		LEFT JOIN LATERAL (
 			SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version, m.e2ee_format
 			FROM dm_messages m
-			WHERE m.conversation_id = dc.id ` + dmConversationHiddenRangeForViewerSQL + `
+			WHERE m.conversation_id = dc.id
+			  AND NOT EXISTS (
+			    SELECT 1 FROM dm_message_hidden_ranges hr
+			    WHERE hr.user_id = $1 AND hr.conversation_id = m.conversation_id
+			      AND m.created_at >= hr.hidden_from AND m.created_at < hr.hidden_to
+			      AND m.pinned_at IS NULL
+			      AND (hr.includes_own OR m.user_id <> $1))
 			ORDER BY m.created_at DESC, m.id DESC
 			LIMIT 1
 		) dm ON TRUE
@@ -507,7 +522,6 @@ const hydrateConversationPageSQL = `
 		WHERE dc.id = ANY($2::uuid[])`
 
 func (h *Handler) queryConversations(ctx context.Context, userID string) ([]conversationResponse, []string, error) {
-
 	rows, err := h.db.QueryContext(ctx, queryConversationsSQL, userID)
 	if err != nil {
 		return nil, nil, err

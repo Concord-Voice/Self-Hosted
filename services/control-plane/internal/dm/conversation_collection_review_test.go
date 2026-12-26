@@ -7,12 +7,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCollectionReviewConversationHiddenRangeConstantMatchesSharedFilter(t *testing.T) {
+func TestConversationQueriesMatchHiddenRangeFilter(t *testing.T) {
 	normalize := func(value string) string {
 		return strings.Join(strings.Fields(value), " ")
 	}
 
-	require.Equal(t, normalize(hiddenRangeFilter(1)), normalize(dmConversationHiddenRangeForViewerSQL))
-	require.Equal(t, 2, strings.Count(queryConversationsSQL, dmConversationHiddenRangeForViewerSQL))
-	require.Equal(t, 2, strings.Count(hydrateConversationPageSQL, dmConversationHiddenRangeForViewerSQL))
+	predicate := normalize(hiddenRangeFilter(1))
+	require.Equal(t, 2, strings.Count(normalize(queryConversationsSQL), predicate), "legacy preview and unread count")
+	require.Equal(t, 2, strings.Count(normalize(hydrateConversationPageSQL), predicate), "paged preview and unread count")
 }
