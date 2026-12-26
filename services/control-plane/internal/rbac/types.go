@@ -37,11 +37,13 @@ const (
 	PermKick   Permission = 1 << 7 // Remove members (temporary)
 	PermBan    Permission = 1 << 8 // Ban members (prevents rejoin)
 
-	// Channel permissions (can be overridden per-channel via SBAC)
-	PermViewTextChannels   = Permission(channelperm.ViewTextChannels)   // See text and bulletin channels in the channel list
-	PermViewVoiceChannels  = Permission(channelperm.ViewVoiceChannels)  // See voice channels in the channel list
-	PermSendMessages       = Permission(channelperm.SendMessages)       // Send text messages in channels
-	PermReadMessageHistory = Permission(channelperm.ReadMessageHistory) // Read past messages (vs. only seeing new ones)
+	// Channel permissions (can be overridden per-channel via SBAC).
+	// Literal shifts keep standalone AST checks working; channelperm_alias_test.go
+	// verifies parity with channelperm constants.
+	PermViewTextChannels   Permission = 1 << 10 // See text and bulletin channels in the channel list
+	PermViewVoiceChannels  Permission = 1 << 9  // See voice channels in the channel list
+	PermSendMessages       Permission = 1 << 11 // Send text messages in channels
+	PermReadMessageHistory Permission = 1 << 12 // Read past messages (vs. only seeing new ones)
 	PermManageOwnMessages  Permission = 1 << 13 // Edit and delete own messages
 	PermManageAllMessages  Permission = 1 << 14 // Delete any message and suppress embeds (moderation)
 	PermPinMessages        Permission = 1 << 15 // Pin or unpin messages in channels
@@ -86,7 +88,7 @@ const (
 
 	// Administrator (superuser) - grants all permissions
 	// Use bit 62 instead of 63 to avoid int64 overflow (bit 63 is sign bit)
-	PermAdministrator = Permission(channelperm.Administrator)
+	PermAdministrator Permission = 1 << 62
 )
 
 // CanViewChannel reports whether perms allows viewing a channel of channelType.
