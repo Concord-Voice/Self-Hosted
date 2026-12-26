@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
@@ -738,12 +739,12 @@ func TestSendMentionNotify_SkipsViewerDeniedClients(t *testing.T) {
 	hub.userClients[deniedUserID] = map[uuid.UUID]bool{deniedClientID: true}
 	hub.channelSubscriptions[channelID] = map[uuid.UUID]bool{}
 	hub.SetChannelPermissionChecker(keyedChannelPermissionChecker{
-		{serverID: serverID.String(), userID: allowedUserID.String(), channelID: channelID.String(), permBit: permViewTextChannels}: true,
+		{serverID: serverID.String(), userID: allowedUserID.String(), channelID: channelID.String(), permBit: channelperm.ViewTextChannels}: true,
 	})
 
 	mentionedUsers := map[uuid.UUID]bool{allowedUserID: true, deniedUserID: true}
 
-	hub.sendMentionNotify(serverID, channelID, mentionedUsers, false, false, permViewTextChannels, false)
+	hub.sendMentionNotify(serverID, channelID, mentionedUsers, false, false, channelperm.ViewTextChannels, false)
 	applyAsyncChannelDelivery(t, hub)
 
 	assert.Len(t, allowedClient.Send, 1, "authorized mentioned user should receive mention notify")
@@ -766,7 +767,7 @@ func TestSendMentionNotify_ChecksPermissionOffRunGoroutine(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		hub.sendMentionNotify(serverID, channelID, map[uuid.UUID]bool{userID: true}, false, false, permViewTextChannels, false)
+		hub.sendMentionNotify(serverID, channelID, map[uuid.UUID]bool{userID: true}, false, false, channelperm.ViewTextChannels, false)
 		close(done)
 	}()
 

@@ -784,7 +784,7 @@ func (h *Handler) channelPermsAllow(ctx context.Context, serverID, userID, chann
 	if h.resolver == nil {
 		return true, nil
 	}
-	viewPerm, ok := channelViewPermission(channelType)
+	viewPerm, ok := rbac.ViewPermissionForChannelType(channelType)
 	if !ok {
 		return false, nil
 	}
@@ -2652,22 +2652,6 @@ func (h *Handler) userHasChannelAccess(c *gin.Context, userID, channelID string)
 		return false
 	}
 	return true
-}
-
-// channelViewPermission maps a channel type to the RBAC "view" permission bit
-// that gates its visibility, mirroring the websocket channel auth path
-// (channelContext.viewPermission): text/bulletin use PermViewTextChannels,
-// voice uses PermViewVoiceChannels. Returns ok=false for types with no view
-// gate, which callers treat as not viewable.
-func channelViewPermission(channelType string) (rbac.Permission, bool) {
-	switch channelType {
-	case "text", "bulletin":
-		return rbac.PermViewTextChannels, true
-	case "voice":
-		return rbac.PermViewVoiceChannels, true
-	default:
-		return 0, false
-	}
 }
 
 // checkSendPermission requires the SEND_MESSAGES RBAC permission for a channel

@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/gin-gonic/gin"
 	"github.com/lib/pq"
 )
@@ -58,7 +59,7 @@ func expandAnyRankDeny(deny Permission) Permission {
 }
 
 // SQL counterpart of expandAnyRankDeny, applied before aggregating override rows.
-const expandedChannelDenySQL = "(cpo.deny | (((cpo.deny >> 18) & 7) << 33))"
+const expandedChannelDenySQL = channelperm.ExpandedChannelDenySQL
 
 // anyRankChanged is the sub-bits a write changes. Both arguments are merged
 // values, so a base permission toggled on or off changes nothing here.

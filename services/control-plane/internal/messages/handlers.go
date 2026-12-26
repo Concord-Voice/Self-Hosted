@@ -600,23 +600,6 @@ func (h *Handler) validateReplyToID(c *gin.Context, replyToID *string, channelID
 	return replyToID, true
 }
 
-// channelViewPermission maps a channel type to the view bit that gates it,
-// mirroring the WebSocket send path (channelContext.viewPermission in
-// internal/websocket/hub.go) so REST and WebSocket send refuse the same members.
-// An unknown type returns ok=false, which callers treat as not viewable.
-// ponytail: this mapping now lives in hub.go, channels, media and here; the shared
-// home is internal/rbac, and consolidating the four is its own change.
-func channelViewPermission(channelType string) (rbac.Permission, bool) {
-	switch channelType {
-	case "text", "bulletin":
-		return rbac.PermViewTextChannels, true
-	case "voice":
-		return rbac.PermViewVoiceChannels, true
-	default:
-		return 0, false
-	}
-}
-
 // checkSendAccess validates membership, the channel's view bit, PermSendMessages, and fetches
 // the embed policy. Returns (serverID, membershipIncarnation, allowEmbeds, ok). On failure,
 // writes the JSON error to c.
@@ -654,8 +637,7 @@ func (h *Handler) checkSendAccess(c *gin.Context, channelID, userID string) (str
 	}
 	// Send alone is not enough: a channel is made private by denying its view bit while
 	// Send stays granted by the base role, so both are required, as on the WebSocket path.
-	viewPerm, viewable := channelViewPermission(channelType)
-	if !viewable || !effectivePerms.Has(viewPerm) || !effectivePerms.Has(rbac.PermSendMessages) {
+	if !rbac.CanViewChannel(effectivePerms, channelType) || !effectivePerms.Has(rbac.PermSendMessages) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return "", time.Time{}, false, false
 	}
@@ -841,8 +823,7 @@ func (h *Handler) authorizeMessageChannelTx(
 	if authorization.manageAllCoversOwn && authorization.required == rbac.PermManageOwnMessages {
 		hasRequired = hasRequired || perms.Has(rbac.PermManageAllMessages)
 	}
-	viewPerm, viewable := channelViewPermission(channelType)
-	if !viewable || !perms.Has(viewPerm) || !hasRequired {
+	if !rbac.CanViewChannel(perms, channelType) || !hasRequired {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermsLower})
 		return false
 	}

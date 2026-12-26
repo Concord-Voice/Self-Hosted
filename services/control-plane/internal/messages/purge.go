@@ -952,17 +952,13 @@ func purgeEnrollmentDenial(ctx context.Context, q stepup.RowQuerier, serverID, c
 // purgeViewAllowed is purge's visibility boundary: you cannot purge what you
 // cannot see.
 func purgeViewAllowed(perms rbac.Permission, channelType string) bool {
-	switch channelType {
-	case "":
+	if channelType == "" {
 		// A channel-less server has no text/voice scope to privilege. Requiring
 		// either view bit keeps the same visibility boundary without inventing a
 		// text-only scope that rejects a voice-only moderator.
 		return perms.Has(rbac.PermViewTextChannels) || perms.Has(rbac.PermViewVoiceChannels)
-	case "voice":
-		return perms.Has(rbac.PermViewVoiceChannels)
-	default:
-		return perms.Has(rbac.PermViewTextChannels)
 	}
+	return rbac.CanViewChannel(perms, channelType)
 }
 
 func purgeAuthorForPermissions(perms rbac.Permission, userID, channelType string, target *string) (*string, bool) {

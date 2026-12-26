@@ -26,6 +26,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
@@ -2244,12 +2245,9 @@ type VoiceVisibilityChecker interface {
 }
 
 const (
-	permViewVoiceChannels   int64 = 1 << 9
-	permViewTextChannels    int64 = 1 << 10
-	permSendMessages        int64 = 1 << 11
-	channelAuthCtxTimeout         = 3 * time.Second
-	errMsgNotMemberOfServer       = "Not a member of this server"
-	errMsgMemberTimedOut          = "Member is timed out"
+	channelAuthCtxTimeout   = 3 * time.Second
+	errMsgNotMemberOfServer = "Not a member of this server"
+	errMsgMemberTimedOut    = "Member is timed out"
 )
 
 func (h *Hub) rejectActiveMemberTimeout(msg IncomingMessage, serverID, userID uuid.UUID) (bool, time.Time) {
@@ -2323,7 +2321,7 @@ func (h *Hub) authorizeMessageSend(msg IncomingMessage, userID uuid.UUID, chCtx 
 	if rejected {
 		return false, time.Time{}
 	}
-	if !h.authorizeChannelPermissions(msg, userID, chCtx, channelUUID, []int64{viewPerm, permSendMessages}, denied, true) {
+	if !h.authorizeChannelPermissions(msg, userID, chCtx, channelUUID, []int64{viewPerm, channelperm.SendMessages}, denied, true) {
 		return false, time.Time{}
 	}
 	if !h.authorizeChannelNSFWAccess(msg, userID, chCtx) {
@@ -2927,7 +2925,7 @@ func (h *Hub) authorizeServerChannelDelivery(ctx context.Context, req channelDel
 		return 0, false, false, false
 	}
 	if req.requireVoiceChannelAuth {
-		return permViewVoiceChannels, channel.isNSFW, channel.channelType == "voice", false
+		return channelperm.ViewVoiceChannels, channel.isNSFW, channel.channelType == "voice", false
 	}
 	viewPerm, ok := channel.viewPermission()
 	return viewPerm, channel.isNSFW, ok, false
@@ -3268,14 +3266,7 @@ func (h *Hub) removeChannelSubscription(channelID uuid.UUID, client *Client) {
 }
 
 func (ctx *channelContext) viewPermission() (int64, bool) {
-	switch ctx.channelType {
-	case "text", "bulletin":
-		return permViewTextChannels, true
-	case "voice":
-		return permViewVoiceChannels, true
-	default:
-		return 0, false
-	}
+	return channelperm.ViewBit(ctx.channelType)
 }
 
 // handleSubscribe subscribes a client to a channel after verifying channel visibility.
@@ -5199,7 +5190,7 @@ func (h *Hub) handleAuthorizedServerVoiceBroadcast(msg ServerBroadcastMessage, d
 		kind:                             channelDeliveryServerBroadcast,
 		serverID:                         msg.ServerID,
 		channelID:                        msg.ChannelID,
-		viewPerm:                         permViewVoiceChannels,
+		viewPerm:                         channelperm.ViewVoiceChannels,
 		data:                             data,
 		recipients:                       recipients,
 		requireVoiceChannelAuth:          msg.RequireVoiceViewAuth,

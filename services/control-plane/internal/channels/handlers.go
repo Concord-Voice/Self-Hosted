@@ -390,7 +390,12 @@ func (h *Handler) admitCreateChannelRequest(c *gin.Context, req CreateChannelReq
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return false
 	}
-	viewPerms := []rbac.Permission{viewPermForType(req.Type)}
+	viewPerm, ok := rbac.ViewPermissionForChannelType(req.Type)
+	if !ok {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		return false
+	}
+	viewPerms := []rbac.Permission{viewPerm}
 	if req.Type == "voice" {
 		viewPerms = append(viewPerms, rbac.PermViewTextChannels)
 	}
@@ -679,7 +684,7 @@ func (h *Handler) authorizeCreateChannelTx(c *gin.Context, tx *sql.Tx, req Creat
 		}
 		return false
 	}
-	if !perms.Has(rbac.PermManageChannels) || !perms.Has(viewPermForType(req.Type)) || (req.Type == "voice" && !perms.Has(rbac.PermViewTextChannels)) {
+	if !perms.Has(rbac.PermManageChannels) || !rbac.CanViewChannel(perms, req.Type) || (req.Type == "voice" && !perms.Has(rbac.PermViewTextChannels)) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return false
 	}
@@ -1130,18 +1135,6 @@ func channelToMap(ch models.Channel) map[string]interface{} {
 	return m
 }
 
-// viewPermForType maps a channel type to the view permission bit that gates it.
-// It mirrors the CASE WHEN c.type = 'voice' logic in Resolver.GetVisibleChannelIDs /
-// GetAllVisibleChannelIDs, keeping the type→permission mapping in one place so the
-// per-channel gates in GetChannel and MarkChannelRead cannot silently drift from
-// each other (or from the resolver) if a new visible channel type is introduced.
-func viewPermForType(channelType string) rbac.Permission {
-	if channelType == "voice" {
-		return rbac.PermViewVoiceChannels
-	}
-	return rbac.PermViewTextChannels
-}
-
 // GetChannel returns a specific channel
 func (h *Handler) GetChannel(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -1199,7 +1192,11 @@ func (h *Handler) GetChannel(c *gin.Context) {
 	// the type-appropriate view permission (mirrors ListChannels' visibility);
 	// deny with the same not-found response as a non-member to avoid an
 	// existence oracle.
-	viewPerm := viewPermForType(channel.Type)
+	viewPerm, viewable := rbac.ViewPermissionForChannelType(channel.Type)
+	if !viewable {
+		c.JSON(http.StatusNotFound, gin.H{"error": errMsgChannelNotFoundOrDenied})
+		return
+	}
 	canView, permErr := h.resolver.HasPermission(c.Request.Context(), channel.ServerID, userID, channelID, viewPerm)
 	if permErr != nil {
 		h.log.Error("Failed to check channel view permission", "error", permErr)
@@ -2623,7 +2620,11 @@ func (h *Handler) MarkChannelRead(c *gin.Context) {
 	// read-state-write vector for the per-channel path). Require the
 	// type-appropriate view permission; deny with the same response a non-member
 	// receives so a hidden channel cannot be distinguished.
-	viewPerm := viewPermForType(channelType)
+	viewPerm, viewable := rbac.ViewPermissionForChannelType(channelType)
+	if !viewable {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotMemberOfServer})
+		return
+	}
 	canView, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, channelID, viewPerm)
 	if permErr != nil {
 		h.log.Error("Failed to check channel view permission", "error", permErr)
@@ -2741,7 +2742,7 @@ func (h *Handler) channelKeyAccess(ctx context.Context, channelID, userID string
 		if permErr != nil {
 			return true, false, permErr
 		}
-		canView = perms.Has(target.viewPerm)
+		canView = rbac.CanViewChannel(perms, target.channelType)
 	} else {
 		canView = true
 	}
@@ -2759,7 +2760,7 @@ func (h *Handler) channelKeyAccess(ctx context.Context, channelID, userID string
 // channel's server and the view permission its type requires.
 type channelKeyTarget struct {
 	channelID, userID, serverID string
-	viewPerm                    rbac.Permission
+	channelType                 string
 	isNSFW                      bool
 }
 
@@ -2786,7 +2787,7 @@ func readChannelKeyTarget(ctx context.Context, q dmKeyVersionQueryRower, channel
 	if qErr != nil {
 		return target, false, qErr
 	}
-	target.viewPerm = viewPermForType(channelType)
+	target.channelType = channelType
 	return target, true, nil
 }
 
