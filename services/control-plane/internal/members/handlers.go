@@ -1549,21 +1549,19 @@ func (h *Handler) completeMemberRemoval(ctx context.Context, fenceReq removalFen
 		action = "left"
 	}
 
-	memberRemoved := websocket.OutgoingMessage{
-		Type: "member_removed",
-		Data: map[string]interface{}{
-			"server_id": serverID,
-			"user_id":   targetUserID,
-		},
-	}
-
 	// CV-CAN-027: deliver member_removed and then evict the removed member from the
 	// server-level WS subscription set in the SAME serialized hub operation. This
 	// orders the eviction AFTER the member_removed delivery (so they still receive
 	// their own removal event) and BEFORE the key-revocation fanout below (a later
 	// broadcast on the same channel), so they no longer receive key_revocation or any
 	// later server broadcast. Membership is already deleted at this point.
-	h.hub.BroadcastToServerAndPrune(serverUUID, memberRemoved, targetUUID)
+	h.hub.BroadcastToServerAndPrune(serverUUID, websocket.OutgoingMessage{
+		Type: "member_removed",
+		Data: map[string]interface{}{
+			"server_id": serverID,
+			"user_id":   targetUserID,
+		},
+	}, targetUUID)
 	if len(fence.rotations) > 0 {
 		h.authority.CompleteChannelAuthorityMutationWithRotations(ctx, serverID, fence.channelIDs, nil, fence.rotations, fence.deniedByChannel)
 	}
