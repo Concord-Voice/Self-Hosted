@@ -49,12 +49,16 @@ func collectionOverridePut(t *testing.T, ts *testhelpers.TestServer, path, token
 	}, enforce)
 }
 
-func seedOverrideRoles(t *testing.T, ts *testhelpers.TestServer, serverID, parentID, table, parentColumn string, n int) []string {
+func seedOverrideRoles(t *testing.T, ts *testhelpers.TestServer, serverID, parentID string, category bool, n int) []string {
 	t.Helper()
+	query := `INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny) VALUES ($1, $2, 'role', $3, 0, 0)`
+	if category {
+		query = `INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny) VALUES ($1, $2, 'role', $3, 0, 0)`
+	}
 	ids := make([]string, 0, n)
 	for i := 0; i < n; i++ {
 		roleID := ts.CreateTestRole(t, serverID, "collection-"+uuid.NewString(), 1, 0)
-		_, err := ts.DB.Exec(`INSERT INTO `+table+` (id, `+parentColumn+`, target_type, target_id, allow, deny) VALUES ($1, $2, 'role', $3, 0, 0)`, uuid.NewString(), parentID, roleID)
+		_, err := ts.DB.Exec(query, uuid.NewString(), parentID, roleID)
 		require.NoError(t, err)
 		ids = append(ids, roleID)
 	}
@@ -67,13 +71,14 @@ func TestOverridePages_ChannelAndCategoryTraverseScopedRows(t *testing.T) {
 	categoryID := createTestCategory(t, ts, serverID, "override-page-category")
 
 	for _, fixture := range []struct {
-		name, path, table, parentColumn, parentID string
+		name, path, parentID string
+		category             bool
 	}{
-		{"channel", channelOverridesPath(channelID), "channel_permission_overrides", "channel_id", channelID},
-		{"category", categoryOverridesPath(categoryID), "category_permission_overrides", "category_id", categoryID},
+		{"channel", channelOverridesPath(channelID), channelID, false},
+		{"category", categoryOverridesPath(categoryID), categoryID, true},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
-			seedOverrideRoles(t, ts, serverID, fixture.parentID, fixture.table, fixture.parentColumn, 3)
+			seedOverrideRoles(t, ts, serverID, fixture.parentID, fixture.category, 3)
 			first := collectionOverrideRequest(t, ts, http.MethodGet, fixture.path+"?page=v1&limit=2", owner.AccessToken, nil, false)
 			require.Equal(t, http.StatusOK, first.Code, first.Body.String())
 			var one struct {
@@ -107,7 +112,7 @@ func TestOverridePages_ChannelAndCategoryTraverseScopedRows(t *testing.T) {
 func TestChannelOverrideCapacity_TargetScopeNeutralAndReduction(t *testing.T) {
 	ts, owner, member, serverID := setupOwnerAndMember(t)
 	channelID := ts.CreateTestChannel(t, serverID, "override-capacity")
-	roles := seedOverrideRoles(t, ts, serverID, channelID, "channel_permission_overrides", "channel_id", rbac.OverrideTargetLimit)
+	roles := seedOverrideRoles(t, ts, serverID, channelID, false, rbac.OverrideTargetLimit)
 	outsider := ts.CreateTestUser(t, "override-outsider")
 	foreignRole := ts.CreateTestRole(t, ts.CreateTestServer(t, outsider.ID, "foreign"), "foreign-role", 1, 0)
 
@@ -137,7 +142,7 @@ func TestChannelOverrideCapacity_TargetScopeNeutralAndReduction(t *testing.T) {
 func TestChannelOverrideCapacity_ConcurrentFinalSlot(t *testing.T) {
 	ts, owner, _, serverID := setupOwnerAndMember(t)
 	channelID := ts.CreateTestChannel(t, serverID, "override-concurrent-capacity")
-	seedOverrideRoles(t, ts, serverID, channelID, "channel_permission_overrides", "channel_id", rbac.OverrideTargetLimit-1)
+	seedOverrideRoles(t, ts, serverID, channelID, false, rbac.OverrideTargetLimit-1)
 	left := ts.CreateTestUser(t, "override-concurrent-left")
 	right := ts.CreateTestUser(t, "override-concurrent-right")
 	ts.AddMemberToServer(t, serverID, left.ID, "member")
@@ -175,7 +180,7 @@ func TestCategoryOverrideOverLimitSyncRefusesWithoutPartialChildRewrite(t *testi
 	categoryID := createTestCategory(t, ts, serverID, "over-limit-sync")
 	childID := ts.CreateTestChannel(t, serverID, "sync-child")
 	assignChannelToCategory(t, ts, childID, categoryID, true)
-	roles := seedOverrideRoles(t, ts, serverID, categoryID, "category_permission_overrides", "category_id", rbac.OverrideTargetLimit+1)
+	roles := seedOverrideRoles(t, ts, serverID, categoryID, true, rbac.OverrideTargetLimit+1)
 	ts.CreateChannelOverride(t, childID, "user", member.ID, int64(rbac.PermSendMessages), 0)
 
 	w := collectionOverridePut(t, ts, categoryOverridesPath(categoryID), owner.AccessToken, "role", roles[0], true)
@@ -190,7 +195,7 @@ func TestCategoryOverrideOverLimitSyncRefusesWithoutPartialChildRewrite(t *testi
 func TestChannelOverrideCapacity_DisabledPreservesLegacyGrowth(t *testing.T) {
 	ts, owner, member, serverID := setupOwnerAndMember(t)
 	channelID := ts.CreateTestChannel(t, serverID, "override-capacity-legacy")
-	seedOverrideRoles(t, ts, serverID, channelID, "channel_permission_overrides", "channel_id", rbac.OverrideTargetLimit)
+	seedOverrideRoles(t, ts, serverID, channelID, false, rbac.OverrideTargetLimit)
 
 	w := collectionOverridePut(t, ts, channelOverridesPath(channelID), owner.AccessToken, "user", member.ID, false)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -200,4 +205,39 @@ func TestChannelOverrideCapacity_DisabledPreservesLegacyGrowth(t *testing.T) {
 		`SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1`, channelID,
 	).Scan(&count))
 	assert.Equal(t, rbac.OverrideTargetLimit+1, count)
+}
+
+func TestCollectionReviewOverridePagesRejectInvalidNegotiation(t *testing.T) {
+	ts, owner, _, serverID := setupOwnerAndMember(t)
+	channelID := ts.CreateTestChannel(t, serverID, "override-page-invalid")
+	categoryID := createTestCategory(t, ts, serverID, "override-page-invalid-category")
+
+	for name, path := range map[string]string{
+		"channel":  channelOverridesPath(channelID),
+		"category": categoryOverridesPath(categoryID),
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := collectionOverrideRequest(t, ts, http.MethodGet, path+"?page=v2", owner.AccessToken, nil, false)
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			assert.JSONEq(t, `{"error":"Invalid collection page","code":"invalid_page"}`, w.Body.String())
+		})
+	}
+}
+
+func TestCollectionReviewCategoryCapacityHonorsEnforcement(t *testing.T) {
+	ts, owner, first, serverID := setupOwnerAndMember(t)
+	second := ts.CreateTestUser(t, "category-capacity-second")
+	ts.AddMemberToServer(t, serverID, second.ID, "member")
+	categoryID := createTestCategory(t, ts, serverID, "category-capacity")
+	roles := seedOverrideRoles(t, ts, serverID, categoryID, true, rbac.OverrideTargetLimit)
+
+	limited := collectionOverridePut(t, ts, categoryOverridesPath(categoryID), owner.AccessToken, "user", first.ID, true)
+	require.Equal(t, http.StatusConflict, limited.Code, limited.Body.String())
+	assert.JSONEq(t, `{"error":"Collection limit reached","code":"collection_limit","collection":"category_overrides","limit":100}`, limited.Body.String())
+
+	neutral := collectionOverridePut(t, ts, categoryOverridesPath(categoryID), owner.AccessToken, "role", roles[0], true)
+	require.Equal(t, http.StatusOK, neutral.Code, neutral.Body.String())
+
+	legacy := collectionOverridePut(t, ts, categoryOverridesPath(categoryID), owner.AccessToken, "user", first.ID, false)
+	require.Equal(t, http.StatusOK, legacy.Code, legacy.Body.String())
 }

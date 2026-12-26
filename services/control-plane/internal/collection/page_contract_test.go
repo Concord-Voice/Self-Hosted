@@ -63,17 +63,17 @@ func TestCollectionCursorRoundTripAndScope(t *testing.T) {
 	token, err := p.Cursor(collectionKey(id, at))
 	require.NoError(t, err)
 	for _, wrong := range []Page{
-		mustCollectionPage(t, collectionTestContext(), ChannelOverrides, viewer, parent, "other-filter"),
-		mustCollectionPage(t, collectionTestContext(), CategoryOverrides, viewer, parent, "view=members"),
-		mustCollectionPage(t, collectionTestContext(), ChannelOverrides, collectionID(), parent, "view=members"),
-		mustCollectionPage(t, collectionTestContext(), ChannelOverrides, viewer, collectionID(), "view=members"),
+		mustCollectionPage(collectionTestContext(), t, ChannelOverrides, viewer, parent, "other-filter"),
+		mustCollectionPage(collectionTestContext(), t, CategoryOverrides, viewer, parent, "view=members"),
+		mustCollectionPage(collectionTestContext(), t, ChannelOverrides, collectionID(), parent, "view=members"),
+		mustCollectionPage(collectionTestContext(), t, ChannelOverrides, viewer, collectionID(), "view=members"),
 	} {
 		_, err := wrong.open(token)
 		assert.Error(t, err, "cursor must be bound to its exact route and scope")
 	}
 }
 
-func mustCollectionPage(t *testing.T, ctx context.Context, route Route, viewer, parent, filter string) Page {
+func mustCollectionPage(ctx context.Context, t *testing.T, route Route, viewer, parent, filter string) Page {
 	t.Helper()
 	p, err := New(ctx, route, viewer, parent, filter)
 	require.NoError(t, err)
@@ -127,7 +127,7 @@ func TestCollectionParseNegotiationAndLegacy(t *testing.T) {
 
 func TestCollectionParseRejectsOversizedAndForeignCursor(t *testing.T) {
 	viewer, parent := collectionID(), collectionID()
-	p := mustCollectionPage(t, collectionTestContext(), Bans, viewer, parent, "")
+	p := mustCollectionPage(collectionTestContext(), t, Bans, viewer, parent, "")
 	token, err := p.Cursor(collectionKey(collectionID(), time.Now().UTC()))
 	require.NoError(t, err)
 

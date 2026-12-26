@@ -76,6 +76,7 @@ const (
 	errMsgCannotEnforceOnSelf        = "Cannot target yourself"
 	errMsgTargetNotInVoice           = "Target user is not in this voice call"
 	errMsgFailedCheckParticipation   = "Failed to check DM participation"
+	errMsgFailedFetchConversations   = "Failed to fetch conversations"
 	errMsgFailedAuthorize            = "Failed to authorize"
 	errMsgHardEnforcementGroupOnly   = "Hard enforcement is only available in group DMs"
 	errMsgOnlyAdminCanMute           = "Only group admins can server-mute"
@@ -418,14 +419,14 @@ func (h *Handler) ListConversations(c *gin.Context) {
 	conversations, convIDs, err := h.queryConversations(c.Request.Context(), userID)
 	if err != nil {
 		h.log.Error("Failed to query DM conversations", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchConversations})
 		return
 	}
 
 	if len(convIDs) > 0 {
 		if err := h.attachParticipants(c.Request.Context(), conversations, convIDs); err != nil {
 			h.log.Error("Failed to attach DM participants", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchConversations})
 			return
 		}
 	}
@@ -433,15 +434,16 @@ func (h *Handler) ListConversations(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"conversations": conversations})
 }
 
-func (h *Handler) queryConversations(ctx context.Context, userID string) ([]conversationResponse, []string, error) {
-	// Both dm_messages subqueries carry hiddenRangeFilter so a receiver-hidden
-	// message (#1352) neither surfaces as the list preview nor inflates the
-	// unread badge for the user who hid it. The concatenated fragment is a
-	// compile-time constant (hardcoded alias + integer placeholder position);
-	// all VALUES are parameterized.
-	//nolint:gosec // G202: concatenated fragment is a compile-time constant (hardcoded alias + integer placeholder); all values parameterized
-	// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query,concord-go-sql-sprintf
-	query := `
+const dmConversationHiddenRangeForViewerSQL = ` AND NOT EXISTS (
+  SELECT 1 FROM dm_message_hidden_ranges hr
+  WHERE hr.user_id = $1 AND hr.conversation_id = m.conversation_id
+    AND m.created_at >= hr.hidden_from AND m.created_at < hr.hidden_to
+    AND m.pinned_at IS NULL
+    AND (hr.includes_own OR m.user_id <> $1))`
+
+// Both queries use this fixed predicate so a receiver-hidden message neither
+// surfaces as a list preview nor inflates the viewer's unread badge.
+const queryConversationsSQL = `
 		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by,
 		       dc.expiration_window_seconds, dc.expiration_updated_at, dc.expiration_revision, dc.expiration_backfill_mode IS NOT NULL,
 		       dc.expiration_window_seconds IS NOT NULL AND dc.expiration_include_pinned, dc.created_at,
@@ -451,14 +453,14 @@ func (h *Handler) queryConversations(ctx context.Context, userID string) ([]conv
 		        WHERE m.conversation_id = dc.id
 		          AND m.created_at > COALESCE(drs.last_read_at, '1970-01-01')
 		          AND m.user_id != $1
-		        ` + hiddenRangeFilter(1) + `
+		        ` + dmConversationHiddenRangeForViewerSQL + `
 		       ) AS unread_count
 		FROM dm_conversations dc
 		JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $1 AND dp.hidden_at IS NULL
 		LEFT JOIN dm_read_states drs ON drs.conversation_id = dc.id AND drs.user_id = $1
 		LEFT JOIN LATERAL (
 		    SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version, m.e2ee_format FROM dm_messages m
-		    WHERE m.conversation_id = dc.id ` + hiddenRangeFilter(1) + `
+		    WHERE m.conversation_id = dc.id ` + dmConversationHiddenRangeForViewerSQL + `
 		    ORDER BY m.created_at DESC LIMIT 1
 		) dm ON TRUE
 		LEFT JOIN LATERAL (
@@ -472,7 +474,41 @@ func (h *Handler) queryConversations(ctx context.Context, userID string) ([]conv
 		ORDER BY COALESCE(dm.created_at, dc.created_at) DESC
 	`
 
-	rows, err := h.db.QueryContext(ctx, query, userID)
+const hydrateConversationPageSQL = `
+		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by,
+		       dc.expiration_window_seconds, dc.expiration_updated_at, dc.expiration_revision, dc.expiration_backfill_mode IS NOT NULL,
+		       dc.expiration_window_seconds IS NOT NULL AND dc.expiration_include_pinned, dc.created_at,
+		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.type, dm.call_event_payload, dm.key_version, dm.e2ee_format,
+		       att.file_type, att.mime_type,
+		       (SELECT COUNT(*) FROM dm_messages m
+		        WHERE m.conversation_id = dc.id
+		          AND m.created_at > COALESCE(drs.last_read_at, '1970-01-01')
+		          AND m.user_id != $1
+		        ` + dmConversationHiddenRangeForViewerSQL + `
+		       ) AS unread_count
+		FROM dm_conversations dc
+		INNER JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $1 AND dp.hidden_at IS NULL
+		LEFT JOIN dm_read_states drs ON drs.conversation_id = dc.id AND drs.user_id = $1
+		LEFT JOIN LATERAL (
+			SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version, m.e2ee_format
+			FROM dm_messages m
+			WHERE m.conversation_id = dc.id ` + dmConversationHiddenRangeForViewerSQL + `
+			ORDER BY m.created_at DESC, m.id DESC
+			LIMIT 1
+		) dm ON TRUE
+		LEFT JOIN LATERAL (
+			SELECT mf.file_type, mf.mime_type
+			FROM dm_message_attachments ma
+			INNER JOIN media_files mf ON mf.id = ma.file_id
+			WHERE ma.message_id = dm.id AND mf.deleted_at IS NULL
+			ORDER BY ma.position
+			LIMIT 1
+		) att ON TRUE
+		WHERE dc.id = ANY($2::uuid[])`
+
+func (h *Handler) queryConversations(ctx context.Context, userID string) ([]conversationResponse, []string, error) {
+
+	rows, err := h.db.QueryContext(ctx, queryConversationsSQL, userID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -508,31 +544,31 @@ func (h *Handler) listConversationsPage(c *gin.Context, userID string, page coll
 	candidates, err := h.selectConversationPage(ctx, userID, page)
 	if err != nil {
 		h.log.Error("Failed to select DM conversation page", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchConversations})
 		return
 	}
 
 	returned := min(len(candidates), page.Limit)
-	ids := make([]string, returned)
-	for i := range ids {
-		ids[i] = candidates[i].id
+	ids := make([]string, 0, collection.MaxLimit)
+	for _, candidate := range candidates[:returned] {
+		ids = append(ids, candidate.id)
 	}
 
 	conversations, err := h.hydrateConversationPage(ctx, userID, ids)
 	if err != nil {
 		h.log.Error("Failed to hydrate DM conversation page", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchConversations})
 		return
 	}
 	if len(conversations) != len(ids) {
 		h.log.Error("DM conversation visibility changed during page hydration")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchConversations})
 		return
 	}
 	if len(ids) > 0 {
 		if err := h.attachParticipants(ctx, conversations, ids); err != nil {
 			h.log.Error("Failed to attach paged DM participants", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchConversations})
 			return
 		}
 	}
@@ -553,7 +589,7 @@ func (h *Handler) listConversationsPage(c *gin.Context, userID string, page coll
 
 	if err := page.Render(c, "conversations", nil, items); err != nil {
 		h.log.Error("Failed to render DM conversation page", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch conversations"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchConversations})
 	}
 }
 
@@ -625,40 +661,7 @@ func (h *Handler) hydrateConversationPage(ctx context.Context, userID string, id
 	if len(ids) == 0 {
 		return []conversationResponse{}, nil
 	}
-	//nolint:gosec // G202: concatenated fragment is a compile-time constant (hardcoded alias + integer placeholder); all values parameterized.
-	// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query,concord-go-sql-sprintf
-	query := `
-		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by,
-		       dc.expiration_window_seconds, dc.expiration_updated_at, dc.expiration_revision, dc.expiration_backfill_mode IS NOT NULL,
-		       dc.expiration_window_seconds IS NOT NULL AND dc.expiration_include_pinned, dc.created_at,
-		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.type, dm.call_event_payload, dm.key_version, dm.e2ee_format,
-		       att.file_type, att.mime_type,
-		       (SELECT COUNT(*) FROM dm_messages m
-		        WHERE m.conversation_id = dc.id
-		          AND m.created_at > COALESCE(drs.last_read_at, '1970-01-01')
-		          AND m.user_id != $1
-		        ` + hiddenRangeFilter(1) + `
-		       ) AS unread_count
-		FROM dm_conversations dc
-		INNER JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $1 AND dp.hidden_at IS NULL
-		LEFT JOIN dm_read_states drs ON drs.conversation_id = dc.id AND drs.user_id = $1
-		LEFT JOIN LATERAL (
-			SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version, m.e2ee_format
-			FROM dm_messages m
-			WHERE m.conversation_id = dc.id ` + hiddenRangeFilter(1) + `
-			ORDER BY m.created_at DESC, m.id DESC
-			LIMIT 1
-		) dm ON TRUE
-		LEFT JOIN LATERAL (
-			SELECT mf.file_type, mf.mime_type
-			FROM dm_message_attachments ma
-			INNER JOIN media_files mf ON mf.id = ma.file_id
-			WHERE ma.message_id = dm.id AND mf.deleted_at IS NULL
-			ORDER BY ma.position
-			LIMIT 1
-		) att ON TRUE
-		WHERE dc.id = ANY($2::uuid[])`
-	rows, err := h.db.QueryContext(ctx, query, userID, pq.Array(ids))
+	rows, err := h.db.QueryContext(ctx, hydrateConversationPageSQL, userID, pq.Array(ids))
 	if err != nil {
 		return nil, fmt.Errorf("hydrate DM conversation page: %w", err)
 	}

@@ -114,48 +114,67 @@ func (h *Handler) nextGroupPosition(ctx context.Context, tx *sql.Tx, server stri
 }
 
 func (h *Handler) moveGroup(ctx context.Context, tx *sql.Tx, server, id string, req UpdateChannelGroupRequest) (string, error) {
-	rank := req.Position
-	if req.DestinationRank != nil || req.OrderRevision != nil {
-		if rank != nil || req.DestinationRank == nil || req.OrderRevision == nil || *req.OrderRevision == "" {
-			return "", errGroupDestination
-		}
-		rank = req.DestinationRank
+	rank, err := requestedGroupRank(ctx, req)
+	if err != nil {
+		return "", err
 	}
 	if rank == nil {
-		return "", nil
-	}
-	// Legacy PATCH sends an absolute position, sometimes beyond the current
-	// list length. Keep the old interpretation until write enforcement starts.
-	if req.Position != nil && !collection.Enforced(ctx) {
-		if *rank < 0 || *rank >= maxChannelGroupsPerServer {
-			return "", errGroupDestination
-		}
 		return "", nil
 	}
 	order, err := h.readGroupOrder(ctx, tx, server)
 	if err != nil {
 		return "", err
 	}
-	if *rank < 0 || *rank >= len(order) || *rank >= maxChannelGroupsPerServer {
-		return "", errGroupDestination
-	}
-	if len(order) > maxChannelGroupsPerServer {
-		return "", errGroupCapacity
-	}
-	if req.OrderRevision != nil && *req.OrderRevision != order.revision() {
-		return "", errGroupRevision
+	if err := validateGroupMove(order, *rank, req.OrderRevision); err != nil {
+		return "", err
 	}
 	canonical, err := uuid.Parse(id)
 	if err != nil {
 		return "", errGroupDestination
 	}
-	original := slices.IndexFunc(order, func(g rankedGroup) bool { return g.id == canonical.String() })
+	return order.move(ctx, tx, server, canonical.String(), *rank)
+}
+
+func requestedGroupRank(ctx context.Context, req UpdateChannelGroupRequest) (*int, error) {
+	rank := req.Position
+	if req.DestinationRank != nil || req.OrderRevision != nil {
+		if rank != nil || req.DestinationRank == nil || req.OrderRevision == nil || *req.OrderRevision == "" {
+			return nil, errGroupDestination
+		}
+		return req.DestinationRank, nil
+	}
+	if rank == nil || collection.Enforced(ctx) {
+		return rank, nil
+	}
+	// Legacy PATCH sends an absolute position, sometimes beyond the current
+	// list length. Keep the old interpretation until write enforcement starts.
+	if *rank < 0 || *rank >= maxChannelGroupsPerServer {
+		return nil, errGroupDestination
+	}
+	return nil, nil
+}
+
+func validateGroupMove(order groupOrder, rank int, revision *string) error {
+	if rank < 0 || rank >= len(order) || rank >= maxChannelGroupsPerServer {
+		return errGroupDestination
+	}
+	if len(order) > maxChannelGroupsPerServer {
+		return errGroupCapacity
+	}
+	if revision != nil && *revision != order.revision() {
+		return errGroupRevision
+	}
+	return nil
+}
+
+func (order groupOrder) move(ctx context.Context, tx *sql.Tx, server, id string, rank int) (string, error) {
+	original := slices.IndexFunc(order, func(g rankedGroup) bool { return g.id == id })
 	if original < 0 {
 		return "", sql.ErrNoRows
 	}
 	target := order[original]
 	order = slices.Delete(order, original, original+1)
-	order = slices.Insert(order, *rank, target)
+	order = slices.Insert(order, rank, target)
 	if err := order.normalize(ctx, tx, server); err != nil {
 		return "", err
 	}

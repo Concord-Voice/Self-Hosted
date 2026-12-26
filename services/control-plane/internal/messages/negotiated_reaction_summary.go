@@ -58,7 +58,7 @@ func negotiatedReactionSummary(summary *models.ReactionSummary) *models.Reaction
 	if summary == nil {
 		return nil
 	}
-	copy := *summary
-	copy.Users = nil
-	return &copy
+	summaryCopy := *summary
+	summaryCopy.Users = nil
+	return &summaryCopy
 }

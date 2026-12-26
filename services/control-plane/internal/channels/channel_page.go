@@ -120,7 +120,7 @@ type pagedChannel struct {
 	DescriptionDeferred bool       `json:"description_deferred,omitempty"`
 }
 
-func channelCandidates(ctx context.Context, tx *sql.Tx, server string, after *collection.Key) ([]collection.Item, error) {
+func channelCandidates(ctx context.Context, tx *sql.Tx, server string, after *collection.Key) (items []collection.Item, err error) {
 	var pos, created, id any
 	if after != nil {
 		pos, created, id = after.Position, after.Time, after.ID
@@ -141,8 +141,11 @@ func channelCandidates(ctx context.Context, tx *sql.Tx, server string, after *co
 	if err != nil {
 		return nil, fmt.Errorf("select channel page: %w", err)
 	}
-	defer rows.Close()
-	var items []collection.Item
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close channel page rows: %w", closeErr)
+		}
+	}()
 	for rows.Next() {
 		var ch pagedChannel
 		err := rows.Scan(&ch.ID, &ch.ServerID, &ch.Name, &ch.Type, &ch.IsNSFW, &ch.Description, &ch.DescriptionDeferred, &ch.Emoji, &ch.AudioQualityTier, &ch.GroupID,
@@ -156,5 +159,8 @@ func channelCandidates(ctx context.Context, tx *sql.Tx, server string, after *co
 		reduced.DescriptionDeferred = true
 		items = append(items, collection.Item{Key: collection.Key{ID: ch.ID, Time: ch.Created, Position: ch.Position}, Value: ch, Small: reduced})
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate channel page: %w", err)
+	}
+	return items, nil
 }

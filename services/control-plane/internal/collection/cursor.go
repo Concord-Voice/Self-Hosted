@@ -90,6 +90,7 @@ func bind(route Route, viewer, parent, filter string) (scope, error) {
 	return h, nil
 }
 
+// Cursor seals a continuation after the supplied key for this page's scope.
 func (p Page) Cursor(k Key) (string, error) {
 	if !p.Enabled || p.codec == nil {
 		return "", errPage

@@ -17,22 +17,35 @@ import (
 type Route byte
 
 const (
+	// Bans pages server ban records.
 	Bans Route = iota + 1
+	// Audit pages server audit records.
 	Audit
+	// ChannelOverrides pages channel permission overrides.
 	ChannelOverrides
+	// CategoryOverrides pages category permission overrides.
 	CategoryOverrides
+	// Groups pages channel groups.
 	Groups
+	// Channels pages server channels.
 	Channels
+	// Conversations pages direct-message conversations.
 	Conversations
+	// Reactions pages reaction summaries.
 	Reactions
+	// Reactors pages users for one reaction emoji.
 	Reactors
 )
 
 const (
-	DefaultLimit  = 50
-	MaxLimit      = 100
+	// DefaultLimit is the standard number of items returned by a page.
+	DefaultLimit = 50
+	// MaxLimit is the largest page size permitted for standard collections.
+	MaxLimit = 100
+	// ReactionLimit is the largest page size permitted for reaction collections.
 	ReactionLimit = 20
-	MaxBytes      = 256 * 1024
+	// MaxBytes is the largest serialized response body for a collection page.
+	MaxBytes = 256 * 1024
 )
 
 var errPage = errors.New("invalid collection page")
@@ -48,6 +61,7 @@ type Key struct {
 	Emoji        string
 }
 
+// Page carries the negotiated collection traversal state and response limits.
 type Page struct {
 	Enabled bool
 	Limit   int
@@ -83,37 +97,20 @@ func Parse(c *gin.Context, route Route, viewer, parent, filter string) (Page, er
 	if err != nil {
 		return Page{}, errPage
 	}
-	for _, name := range []string{"page", "limit", "cursor", "offset", "view", "emoji"} {
-		if len(q[name]) > 1 {
-			return Page{}, errPage
-		}
+	if err := validatePageQuery(q, route); err != nil {
+		return Page{}, err
 	}
 	if !q.Has("page") {
-		if q.Has("cursor") || q.Has("view") || q.Has("emoji") {
-			return Page{}, errPage
-		}
 		return Page{}, nil
-	}
-	if q.Get("page") != "v1" || q.Has("offset") {
-		return Page{}, errPage
-	}
-	if (q.Has("view") || q.Has("emoji")) && route != Reactors {
-		return Page{}, errPage
 	}
 	p, err := New(c.Request.Context(), route, viewer, parent, filter)
 	if err != nil {
 		return Page{}, err
 	}
-	if q.Has("limit") {
-		maxLimit := MaxLimit
-		if route == Reactions {
-			maxLimit = ReactionLimit
-		}
-		n, err := strconv.ParseUint(q.Get("limit"), 10, 8)
-		if err != nil || n == 0 || int(n) > maxLimit {
-			return Page{}, errPage
-		}
-		p.Limit = int(n)
+	if limit, err := parseLimit(q, route); err != nil {
+		return Page{}, err
+	} else if limit != 0 {
+		p.Limit = limit
 	}
 	if q.Has("cursor") {
 		p.After, err = p.open(q.Get("cursor"))
@@ -124,10 +121,45 @@ func Parse(c *gin.Context, route Route, viewer, parent, filter string) (Page, er
 	return p, nil
 }
 
+func validatePageQuery(q url.Values, route Route) error {
+	for _, name := range []string{"page", "limit", "cursor", "offset", "view", "emoji"} {
+		if len(q[name]) > 1 {
+			return errPage
+		}
+	}
+	if !q.Has("page") {
+		if q.Has("cursor") || q.Has("view") || q.Has("emoji") {
+			return errPage
+		}
+		return nil
+	}
+	if q.Get("page") != "v1" || q.Has("offset") || ((q.Has("view") || q.Has("emoji")) && route != Reactors) {
+		return errPage
+	}
+	return nil
+}
+
+func parseLimit(q url.Values, route Route) (int, error) {
+	if !q.Has("limit") {
+		return 0, nil
+	}
+	maxLimit := MaxLimit
+	if route == Reactions {
+		maxLimit = ReactionLimit
+	}
+	n, err := strconv.ParseUint(q.Get("limit"), 10, 8)
+	if err != nil || n == 0 || int(n) > maxLimit {
+		return 0, errPage
+	}
+	return int(n), nil
+}
+
+// BadRequest writes the fixed invalid-page response.
 func BadRequest(c *gin.Context) {
 	c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid collection page", "code": "invalid_page"})
 }
 
+// LimitError writes the fixed response for a refused collection growth.
 func LimitError(c *gin.Context, name string, limit int) {
 	c.JSON(http.StatusConflict, gin.H{"error": "Collection limit reached", "code": "collection_limit", "collection": name, "limit": limit})
 }
@@ -135,8 +167,13 @@ func LimitError(c *gin.Context, name string, limit int) {
 // Enforcement is a deployment decision. Never accept this flag from a client.
 type enforcementKey struct{}
 
+// WithEnforcement marks a request context as eligible for collection limits.
 func WithEnforcement(ctx context.Context) context.Context {
 	return context.WithValue(ctx, enforcementKey{}, true)
 }
+
+// Enforced reports whether collection limits apply to a request context.
 func Enforced(ctx context.Context) bool { return ctx.Value(enforcementKey{}) == true }
-func Enforce(c *gin.Context) bool       { return Enforced(c.Request.Context()) }
+
+// Enforce reports whether collection limits apply to a Gin request.
+func Enforce(c *gin.Context) bool { return Enforced(c.Request.Context()) }

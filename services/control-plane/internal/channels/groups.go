@@ -326,7 +326,9 @@ func authorityAffectedChannelIDs(req ReorderChannelsRequest, states map[string]g
 	return all, voice
 }
 
-// ListChannelGroups returns all channel groups in a server
+const errFetchChannelGroups = "Failed to fetch channel groups"
+
+// ListChannelGroups returns all channel groups in a server.
 func (h *Handler) ListChannelGroups(c *gin.Context) {
 	userID := c.GetString("user_id")
 	serverID := c.Param("id")
@@ -365,7 +367,7 @@ func (h *Handler) ListChannelGroups(c *gin.Context) {
 	)
 	if err != nil {
 		h.log.Error("Failed to query channel groups", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch channel groups"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errFetchChannelGroups})
 		return
 	}
 	defer func() { _ = rows.Close() }()
@@ -381,7 +383,7 @@ func (h *Handler) ListChannelGroups(c *gin.Context) {
 	}
 	if err := rows.Err(); err != nil {
 		h.log.Error("Error iterating channel groups", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch channel groups"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errFetchChannelGroups})
 		return
 	}
 
@@ -1369,12 +1371,12 @@ func (h *Handler) listChannelGroupsPage(c *gin.Context, page collection.Page, se
 	items, revision, err := h.groupSnapshot(c.Request.Context(), page, serverID)
 	if err != nil {
 		h.log.Error("Failed to page channel groups", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch channel groups"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errFetchChannelGroups})
 		return
 	}
 	if err := page.Render(c, "channel_groups", gin.H{"order_revision": revision}, items); err != nil {
 		h.log.Error("Render paged channel groups", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch channel groups"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errFetchChannelGroups})
 	}
 }
 

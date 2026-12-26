@@ -13,12 +13,22 @@ import (
 )
 
 const (
-	messageReactionUsersPageAfterSQL = messageReactionUsersPageSQL + `
-        AND (mr.created_at, mr.id) > ($3, $4::uuid)
+	// Keep both channel-user page queries static. Message ID, emoji, cursor,
+	// and limit are supplied only as bound query parameters.
+	messageReactionUsersPageAfterSQL = `
+        SELECT mr.user_id, u.username, u.display_name, mr.created_at, mr.id
+        FROM message_reactions mr
+        INNER JOIN users u ON u.id = mr.user_id
+        WHERE mr.message_id = $1 AND mr.emoji = $2
+          AND (mr.created_at, mr.id) > ($3, $4::uuid)
         ORDER BY mr.created_at ASC, mr.id ASC
         LIMIT $5
     `
-	messageReactionUsersPageFirstSQL = messageReactionUsersPageSQL + `
+	messageReactionUsersPageFirstSQL = `
+        SELECT mr.user_id, u.username, u.display_name, mr.created_at, mr.id
+        FROM message_reactions mr
+        INNER JOIN users u ON u.id = mr.user_id
+        WHERE mr.message_id = $1 AND mr.emoji = $2
         ORDER BY mr.created_at ASC, mr.id ASC
         LIMIT $3
     `

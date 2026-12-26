@@ -123,7 +123,7 @@ func queryCategoryOverridePage(ctx context.Context, tx *sql.Tx, categoryID strin
 	return queryOverridePage(ctx, tx, query, categoryID, page, true)
 }
 
-func queryOverridePage(ctx context.Context, tx *sql.Tx, query, parentID string, page collection.Page, category bool) ([]collection.Item, error) {
+func queryOverridePage(ctx context.Context, tx *sql.Tx, query, parentID string, page collection.Page, category bool) (items []collection.Item, err error) {
 	var target, created, id any
 	if after := page.After; after != nil {
 		target, created, id = after.Target, after.Time, after.ID
@@ -132,8 +132,12 @@ func queryOverridePage(ctx context.Context, tx *sql.Tx, query, parentID string, 
 	if err != nil {
 		return nil, fmt.Errorf("query override page: %w", err)
 	}
-	defer rows.Close()
-	items := make([]collection.Item, 0, page.Limit+1)
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close override page rows: %w", closeErr)
+		}
+	}()
+	items = make([]collection.Item, 0, page.Limit+1)
 	for rows.Next() {
 		var row ChannelOverride
 		var inactive int64
@@ -155,5 +159,8 @@ func queryOverridePage(ctx context.Context, tx *sql.Tx, query, parentID string, 
 		}
 		items = append(items, item)
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate override page: %w", err)
+	}
+	return items, nil
 }

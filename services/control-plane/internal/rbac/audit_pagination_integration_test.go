@@ -42,7 +42,11 @@ func TestGetAuditLogNegotiatedPageTraversalPreservesLegacyOffset(t *testing.T) {
 		entries, ok := body["entries"].([]interface{})
 		require.True(t, ok, "negotiated response must wrap audit entries: %v", body)
 		for _, raw := range entries {
-			seen = append(seen, raw.(map[string]interface{})["id"].(string))
+			entry, ok := raw.(map[string]interface{})
+			require.True(t, ok, "audit entry must be an object: %T", raw)
+			id, ok := entry["id"].(string)
+			require.True(t, ok, "audit entry id must be a string: %v", entry)
+			seen = append(seen, id)
 		}
 		next := body["next_cursor"]
 		if next == nil {
@@ -64,4 +68,11 @@ func auditUniqueStrings(values []string) map[string]struct{} {
 		unique[value] = struct{}{}
 	}
 	return unique
+}
+
+func TestCollectionReviewAuditPageRejectsNegotiatedOffset(t *testing.T) {
+	ts, owner, _, serverID := setupOwnerAndMember(t)
+	w := ts.DoRequest("GET", auditLogPath(serverID)+"?page=v1&offset=0", nil, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.JSONEq(t, `{"error":"Invalid collection page","code":"invalid_page"}`, w.Body.String())
 }

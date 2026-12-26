@@ -10,8 +10,10 @@ import (
 	"github.com/lib/pq"
 )
 
+// OverrideTargetLimit is the maximum combined override targets on one parent.
 const OverrideTargetLimit = 100
 
+// ErrOverrideTargetLimit reports an attempted override target growth past the limit.
 var ErrOverrideTargetLimit = errors.New("override target limit reached")
 
 func validateOverrideTargetTx(ctx context.Context, tx *sql.Tx, serverID, targetType, targetID string) error {

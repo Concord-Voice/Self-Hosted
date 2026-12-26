@@ -47,7 +47,7 @@ func clearDepartureOverridesTx(ctx context.Context, tx *sql.Tx, serverID, userID
 
 // A preemptive ban normally has no lost access to fence. A stale temporary
 // grant is the exception. The visibility and lifecycle locks stabilize this set.
-func (h *Handler) lockStaleGrantsTx(ctx context.Context, tx *sql.Tx, req banFenceRequest, fence *memberAuthorityFence) error {
+func (h *Handler) lockStaleGrantsTx(ctx context.Context, tx *sql.Tx, req banFenceRequest, fence *memberAuthorityFence) (err error) {
 	rows, err := tx.QueryContext(ctx, `
   SELECT o.channel_id FROM channel_permission_overrides o
   JOIN channels c ON c.id=o.channel_id
@@ -57,7 +57,11 @@ func (h *Handler) lockStaleGrantsTx(ctx context.Context, tx *sql.Tx, req banFenc
 	if err != nil {
 		return fmt.Errorf("read stale move grants: %w", err)
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close stale move grants: %w", closeErr)
+		}
+	}()
 	var ids []string
 	for rows.Next() {
 		var id string

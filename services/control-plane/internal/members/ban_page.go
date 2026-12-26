@@ -37,7 +37,7 @@ func (h *Handler) serveBanPage(c *gin.Context, viewer, server string) bool {
 	return true
 }
 
-func (h *Handler) banItems(ctx context.Context, server string, p collection.Page) ([]collection.Item, error) {
+func (h *Handler) banItems(ctx context.Context, server string, p collection.Page) (items []collection.Item, err error) {
 	var afterID, afterTime any
 	if p.After != nil {
 		afterID, afterTime = p.After.ID, p.After.Time
@@ -57,8 +57,12 @@ func (h *Handler) banItems(ctx context.Context, server string, p collection.Page
 	if err != nil {
 		return nil, fmt.Errorf("select ban page: %w", err)
 	}
-	defer rows.Close()
-	items := make([]collection.Item, 0, p.Limit+1)
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close ban page rows: %w", closeErr)
+		}
+	}()
+	items = make([]collection.Item, 0, p.Limit+1)
 	for rows.Next() {
 		var b banPageRow
 		var created *time.Time
@@ -70,5 +74,8 @@ func (h *Handler) banItems(ctx context.Context, server string, p collection.Page
 		}
 		items = append(items, collection.Item{Key: collection.Key{ID: b.ID, Time: created}, Value: b})
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate ban page: %w", err)
+	}
+	return items, nil
 }

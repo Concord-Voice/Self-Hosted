@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -55,7 +56,7 @@ func TestCreateChannelGroupEnforcedOneSlotAllowsExactlyOneConcurrentCreate(t *te
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			statuses <- enforcedGroupCreate(ts, owner.AccessToken, serverID, "race-group-"+string(rune('a'+i)))
+			statuses <- enforcedGroupCreate(ts, owner.AccessToken, serverID, fmt.Sprintf("race-group-%d", i))
 		}(i)
 	}
 	close(start)
@@ -108,7 +109,11 @@ func TestChannelGroupsNegotiatedTraversalPreservesLegacyShape(t *testing.T) {
 		require.True(t, ok, "negotiated groups response: %v", body)
 		require.NotEmpty(t, body["order_revision"])
 		for _, raw := range groups {
-			seen = append(seen, raw.(map[string]interface{})["id"].(string))
+			group, ok := raw.(map[string]interface{})
+			require.True(t, ok, "channel group must be an object: %T", raw)
+			id, ok := group["id"].(string)
+			require.True(t, ok, "channel group id must be a string: %v", group)
+			seen = append(seen, id)
 		}
 		next := body["next_cursor"]
 		if next == nil {
@@ -211,7 +216,8 @@ func TestChannelGroupNegotiatedMoveRejectsOutOfCurrentRangeAndNormalizesSparsePo
 	require.Equal(t, http.StatusOK, read.Code, read.Body.String())
 	var page map[string]interface{}
 	testhelpers.ParseJSON(t, read, &page)
-	revision := page["order_revision"].(string)
+	revision, ok := page["order_revision"].(string)
+	require.True(t, ok, "negotiated group page must include a string order_revision: %v", page)
 
 	outOfRange := ts.DoRequest(http.MethodPatch, groupPath(serverID, firstID), map[string]interface{}{
 		"destination_rank": 2, "order_revision": revision,
@@ -226,7 +232,7 @@ func TestChannelGroupNegotiatedMoveRejectsOutOfCurrentRangeAndNormalizesSparsePo
 	var positions []int
 	rows, err := ts.DB.Query(`SELECT id, position FROM channel_groups WHERE server_id = $1 ORDER BY position, created_at, id`, serverID)
 	require.NoError(t, err)
-	defer rows.Close()
+	defer func() { require.NoError(t, rows.Close()) }()
 	for rows.Next() {
 		var id string
 		var position int

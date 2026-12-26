@@ -288,3 +288,116 @@ func TestEnforcedReactionLimitAllowsSecondActorOnExistingEmoji(t *testing.T) {
 	testhelpers.ParseJSON(t, removed, &removeBody)
 	assert.Equal(t, "removed", removeBody["action"])
 }
+
+func TestCollectionReviewDMReactionOverflowPagingPinAndToggle(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "review_dm_reaction_owner")
+	peer := ts.CreateTestUser(t, "review_dm_reaction_peer")
+	conversationID := ts.CreateDMConversation(t, owner.ID, peer.ID)
+	var messageID string
+	err := ts.DB.QueryRow(`
+		INSERT INTO dm_messages (id, conversation_id, user_id, content, type, key_version)
+		VALUES (gen_random_uuid(), $1, $2, 'review overflow', 'user', 1)
+		RETURNING id`, conversationID, owner.ID).Scan(&messageID)
+	require.NoError(t, err)
+	emojis := []string{"😀", "😁", "😂", "😃", "😄", "😅", "😆", "😇", "😉", "😊", "🙂", "🙃", "😍", "😘", "😎", "🤓", "🤖", "🎉", "🔥", "👍", "❤️"}
+	for _, emoji := range emojis {
+		_, err := ts.DB.Exec(`INSERT INTO dm_message_reactions (id, message_id, user_id, emoji) VALUES (gen_random_uuid(), $1, $2, $3)`, messageID, owner.ID, emoji)
+		require.NoError(t, err)
+	}
+	_, err = ts.DB.Exec(`UPDATE dm_messages SET pinned_at = NOW(), pinned_by = $1 WHERE id = $2`, owner.ID, messageID)
+	require.NoError(t, err)
+
+	first := ts.DoRequest(http.MethodGet, reactURL(messageID)+"?page=v1&limit=20", nil, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+	var reactionPage struct {
+		Reactions  []map[string]any `json:"reactions"`
+		NextCursor *string          `json:"next_cursor"`
+	}
+	testhelpers.ParseJSON(t, first, &reactionPage)
+	require.Len(t, reactionPage.Reactions, 20)
+	require.NotNil(t, reactionPage.NextCursor)
+	for _, reaction := range reactionPage.Reactions {
+		assert.Equal(t, float64(1), reaction["count"])
+		assert.Equal(t, true, reaction["me"])
+		assert.NotContains(t, reaction, "users")
+	}
+
+	last := ts.DoRequest(http.MethodGet, reactURL(messageID)+"?page=v1&cursor="+url.QueryEscape(*reactionPage.NextCursor), nil, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusOK, last.Code, last.Body.String())
+	testhelpers.ParseJSON(t, last, &reactionPage)
+	assert.Len(t, reactionPage.Reactions, 1)
+	assert.Nil(t, reactionPage.NextCursor)
+
+	pins := ts.DoRequest(http.MethodGet, "/api/v1/channels/"+conversationID+"/pins?reaction_summary=v1", nil, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusOK, pins.Code, pins.Body.String())
+	var pinBody struct {
+		Pinned []map[string]any `json:"pinned_messages"`
+	}
+	testhelpers.ParseJSON(t, pins, &pinBody)
+	require.Len(t, pinBody.Pinned, 1)
+	assert.Len(t, testhelpers.JSONField[[]interface{}](t, pinBody.Pinned[0], "reactions"), 20)
+	assert.NotEmpty(t, pinBody.Pinned[0]["reactions_next_cursor"])
+
+	toggle := ts.DoRequest(http.MethodPut, reactURL(messageID)+"?reaction_summary=v1", emojiBody("🤯"), testhelpers.AuthHeaders(peer.AccessToken))
+	require.Equal(t, http.StatusOK, toggle.Code, toggle.Body.String())
+	var toggleBody map[string]any
+	testhelpers.ParseJSON(t, toggle, &toggleBody)
+	summary := testhelpers.JSONField[map[string]any](t, toggleBody, "reaction")
+	assert.Equal(t, "🤯", summary["emoji"])
+	assert.Equal(t, float64(1), summary["count"])
+	assert.Equal(t, true, summary["me"])
+	assert.NotContains(t, summary, "users")
+}
+
+func TestCollectionReviewDMReactorPageScopesCursorAndFailsClosed(t *testing.T) {
+	ts := setupTS(t)
+	owner := ts.CreateTestUser(t, "review_dm_reactors_owner")
+	peer := ts.CreateTestUser(t, "review_dm_reactors_peer")
+	outsider := ts.CreateTestUser(t, "review_dm_reactors_outsider")
+	conversationID := ts.CreateDMConversation(t, owner.ID, peer.ID)
+	var messageID string
+	err := ts.DB.QueryRow(`
+		INSERT INTO dm_messages (id, conversation_id, user_id, content, type, key_version)
+		VALUES (gen_random_uuid(), $1, $2, 'reactor page', 'user', 1)
+		RETURNING id`, conversationID, owner.ID).Scan(&messageID)
+	require.NoError(t, err)
+	for _, reactor := range []testhelpers.TestUser{owner, peer} {
+		response := ts.DoRequest(http.MethodPut, reactURL(messageID), emojiBody("👍"), testhelpers.AuthHeaders(reactor.AccessToken))
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	}
+
+	first := ts.DoRequest(http.MethodGet, reactURL(messageID)+"?page=v1&view=users&emoji="+url.QueryEscape("👍")+"&limit=1", nil, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+	var page struct {
+		Users []struct {
+			UserID string `json:"user_id"`
+		} `json:"users"`
+		NextCursor *string `json:"next_cursor"`
+	}
+	testhelpers.ParseJSON(t, first, &page)
+	require.Len(t, page.Users, 1)
+	require.NotNil(t, page.NextCursor)
+	assert.Contains(t, []string{owner.ID, peer.ID}, page.Users[0].UserID)
+	firstUserID := page.Users[0].UserID
+	cursor := *page.NextCursor
+
+	second := ts.DoRequest(http.MethodGet, reactURL(messageID)+"?page=v1&view=users&emoji="+url.QueryEscape("👍")+"&limit=1&cursor="+url.QueryEscape(cursor), nil, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusOK, second.Code, second.Body.String())
+	testhelpers.ParseJSON(t, second, &page)
+	require.Len(t, page.Users, 1)
+	assert.Contains(t, []string{owner.ID, peer.ID}, page.Users[0].UserID)
+	assert.NotEqual(t, firstUserID, page.Users[0].UserID)
+	assert.Nil(t, page.NextCursor)
+
+	for _, path := range []string{
+		reactURL(messageID) + "?page=v1&view=users&emoji=&limit=1",
+		reactURL(messageID) + "?page=v1&view=users&emoji=" + url.QueryEscape("❤️") + "&limit=1&cursor=" + url.QueryEscape(cursor),
+	} {
+		response := ts.DoRequest(http.MethodGet, path, nil, testhelpers.AuthHeaders(owner.AccessToken))
+		assert.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	}
+
+	unavailable := ts.DoRequest(http.MethodGet, reactURL(messageID)+"?page=v1&view=users&emoji="+url.QueryEscape("👍"), nil, testhelpers.AuthHeaders(outsider.AccessToken))
+	assert.Equal(t, http.StatusNotFound, unavailable.Code, unavailable.Body.String())
+}

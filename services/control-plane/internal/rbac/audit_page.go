@@ -37,7 +37,7 @@ func (h *Handler) serveAuditPage(c *gin.Context, server string) bool {
 	return true
 }
 
-func (a *AuditWriter) pageItems(ctx context.Context, server string, p collection.Page) ([]collection.Item, error) {
+func (a *AuditWriter) pageItems(ctx context.Context, server string, p collection.Page) (items []collection.Item, err error) {
 	var afterID, afterTime any
 	if p.After != nil {
 		afterID, afterTime = p.After.ID, p.After.Time
@@ -63,8 +63,12 @@ func (a *AuditWriter) pageItems(ctx context.Context, server string, p collection
 	if err != nil {
 		return nil, fmt.Errorf("select audit page: %w", err)
 	}
-	defer rows.Close()
-	items := make([]collection.Item, 0, p.Limit+1)
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close audit page rows: %w", closeErr)
+		}
+	}()
+	items = make([]collection.Item, 0, p.Limit+1)
 	for rows.Next() {
 		var e auditPageRow
 		var created *time.Time
@@ -85,5 +89,8 @@ func (a *AuditWriter) pageItems(ctx context.Context, server string, p collection
 		}
 		items = append(items, collection.Item{Key: collection.Key{ID: e.ID, Time: created}, Value: e, Small: small})
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate audit page: %w", err)
+	}
+	return items, nil
 }

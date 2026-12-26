@@ -47,8 +47,11 @@ func TestListBansNegotiatedPageTraversalPreservesLegacyShape(t *testing.T) {
 		rows, ok := body["bans"].([]interface{})
 		require.True(t, ok, "negotiated response must wrap bans: %v", body)
 		for _, raw := range rows {
-			row := raw.(map[string]interface{})
-			seen = append(seen, row["id"].(string))
+			row, ok := raw.(map[string]interface{})
+			require.True(t, ok, "ban row must be an object: %T", raw)
+			id, ok := row["id"].(string)
+			require.True(t, ok, "ban row id must be a string: %v", row)
+			seen = append(seen, id)
 		}
 		next, present := body["next_cursor"]
 		if !present || next == nil {
