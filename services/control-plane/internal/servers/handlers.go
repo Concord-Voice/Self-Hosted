@@ -656,6 +656,9 @@ func (h *Handler) CreateServer(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreate})
 		return
 	}
+	if h.resolver != nil {
+		_ = h.resolver.PublishPermissionInputChange(c.Request.Context(), rbac.ServerPermissionChange(serverID))
+	}
 
 	h.log.Info("Server created", "server_id", serverID, "user_id", userID)
 	server.ServerTier = h.getServerTier(c.Request.Context(), server.ID)
@@ -1167,6 +1170,9 @@ func (h *Handler) DeleteServer(c *gin.Context) {
 		)
 	})
 	if outcome.committed {
+		if h.resolver != nil {
+			_ = h.resolver.PublishPermissionInputChange(ctx, rbac.ServerPermissionChange(serverID))
+		}
 		mfaenforce.Settle(ctx, h.log, outcome.confirmation, budget, stepup.GraceStore{}, stepup.GraceRead{}, userID)
 		h.reconcileServerDeleteAudience(ctx, outcome.affected, outcome.oversized)
 		h.clearServerTagWearersPostCommit(ctx, serverID)

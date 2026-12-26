@@ -750,6 +750,9 @@ func (h *Handler) JoinServer(c *gin.Context) {
 	}
 
 	server, serverID := joined.server, joined.serverID
+	if h.resolver != nil {
+		_ = h.resolver.PublishPermissionInputChange(c.Request.Context(), rbac.UserPermissionChange(serverID, userID))
+	}
 	server.ServerTier = h.getServerTier(ctx, server.ID)
 	server.ServerTag = servertag.FilterForTier(server.ServerTier, joined.rawTag)
 

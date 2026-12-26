@@ -63,6 +63,7 @@ type Handler struct {
 	hub         *websocket.Hub
 	redis       *redis.Client
 	cache       *rbac.PermissionCache
+	resolver    *rbac.Resolver
 	audit       *rbac.AuditWriter
 	emailSvc    *email.Service
 	mfaVerifier mfa.Verifier
@@ -147,6 +148,7 @@ type HandlerDeps struct {
 	Hub         *websocket.Hub
 	Redis       *redis.Client
 	Cache       *rbac.PermissionCache
+	Resolver    *rbac.Resolver
 	Audit       *rbac.AuditWriter
 	EmailSvc    *email.Service
 	MFAVerifier mfa.Verifier
@@ -160,6 +162,7 @@ func NewHandler(deps HandlerDeps) *Handler {
 		hub:         deps.Hub,
 		redis:       deps.Redis,
 		cache:       deps.Cache,
+		resolver:    deps.Resolver,
 		audit:       deps.Audit,
 		emailSvc:    deps.EmailSvc,
 		mfaVerifier: deps.MFAVerifier,
@@ -1397,7 +1400,9 @@ func (h *Handler) reconcileOwnershipPostCommit(
 }
 
 func (h *Handler) reconcileOwnershipCacheAndVoice(serverID, fromUserID, toUserID string) {
-	if h.cache != nil {
+	if h.resolver != nil {
+		_ = h.resolver.PublishPermissionInputChange(context.Background(), rbac.ServerPermissionChange(serverID))
+	} else if h.cache != nil {
 		if err := h.cache.BumpServer(context.Background(), serverID); err != nil {
 			h.log.Error("ownership permission-cache generation bump failed", "failure_class", "ownership_cache_invalidation", "error", err)
 		}
