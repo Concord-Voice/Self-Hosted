@@ -228,10 +228,28 @@ func FilterUsersByChannels(
 	if len(in) == 0 {
 		return result, nil
 	}
+	channelIDs, userIDs, wanted := collectCandidateSets(in)
+	if len(channelIDs) == 0 || len(userIDs) == 0 {
+		return result, nil
+	}
+	visibleByUser, err := VisibleChannels(ctx, q, serverID, userIDs, channelIDs)
+	if err != nil {
+		return nil, err
+	}
+	for uid, chs := range visibleByUser {
+		for _, chID := range chs {
+			if _, ok := wanted[chID][uid]; ok {
+				result[chID] = append(result[chID], uid)
+			}
+		}
+	}
+	return result, nil
+}
+
+func collectCandidateSets(in []ChannelCandidates) (channelIDs, userIDs []string, wanted map[string]map[string]struct{}) {
 	userSet := make(map[string]struct{})
 	channelSet := make(map[string]struct{}, len(in))
-	wanted := make(map[string]map[string]struct{}, len(in))
-	var channelIDs []string
+	wanted = make(map[string]map[string]struct{}, len(in))
 	for _, entry := range in {
 		if entry.ChannelID == "" || len(entry.UserIDs) == 0 {
 			continue
@@ -250,25 +268,11 @@ func FilterUsersByChannels(
 			userSet[uid] = struct{}{}
 		}
 	}
-	if len(channelIDs) == 0 || len(userSet) == 0 {
-		return result, nil
-	}
-	userIDs := make([]string, 0, len(userSet))
+	userIDs = make([]string, 0, len(userSet))
 	for uid := range userSet {
 		userIDs = append(userIDs, uid)
 	}
-	visibleByUser, err := VisibleChannels(ctx, q, serverID, userIDs, channelIDs)
-	if err != nil {
-		return nil, err
-	}
-	for uid, chs := range visibleByUser {
-		for _, chID := range chs {
-			if _, ok := wanted[chID][uid]; ok {
-				result[chID] = append(result[chID], uid)
-			}
-		}
-	}
-	return result, nil
+	return channelIDs, userIDs, wanted
 }
 
 // AllViewers returns every server member who can currently view channelID.

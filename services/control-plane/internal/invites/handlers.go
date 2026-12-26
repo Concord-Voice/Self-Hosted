@@ -751,7 +751,9 @@ func (h *Handler) JoinServer(c *gin.Context) {
 
 	server, serverID := joined.server, joined.serverID
 	if h.resolver != nil {
-		_ = h.resolver.PublishPermissionInputChange(c.Request.Context(), rbac.UserPermissionChange(serverID, userID))
+		if bumpErr := h.resolver.PublishPermissionInputChange(c.Request.Context(), rbac.UserPermissionChange(serverID, userID)); bumpErr != nil {
+			h.log.Error("invite join permission-cache generation bump failed", "failure_class", "permission_generation_bump_failed", "server_id", serverID, "user_id", userID, "error", bumpErr)
+		}
 	}
 	server.ServerTier = h.getServerTier(ctx, server.ID)
 	server.ServerTag = servertag.FilterForTier(server.ServerTier, joined.rawTag)

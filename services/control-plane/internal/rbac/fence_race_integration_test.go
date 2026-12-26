@@ -2,10 +2,6 @@ package rbac_test
 
 import (
 	"context"
-	"database/sql"
-	"errors"
-	"fmt"
-	"net/http"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -14,9 +10,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
 func TestPermissionCache_InFlightRoleRevocationIsNotServed(t *testing.T) {
@@ -55,39 +51,20 @@ func TestPermissionCache_InFlightRoleRevocationIsNotServed(t *testing.T) {
 	assert.False(t, kickAfter, "stale permission must never be served after generation bump")
 }
 
-func TestPermissionCache_AmbiguousCommitBumpsGenerationOnCancelledContext(t *testing.T) {
+func TestPermissionCache_PublishBumpsGenerationOnCancelledContext(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	cache := rbac.NewPermissionCache(ts.Redis)
-	h := rbac.NewHandler(ts.DB, logger.New("test"), ts.Redis, nil, rbac.NewResolver(ts.DB, cache, logger.New("test")), cache, nil)
+	resolver := rbac.NewResolver(ts.DB, cache, logger.New("test"))
 
-	owner := ts.CreateTestUser(t, "fence_ambig_owner_"+uuid.NewString()[:8]+"@example.com")
-	serverID := ts.CreateTestServer(t, owner.ID, "fence-ambig-srv")
-	chID := ts.CreateTestChannel(t, serverID, "general")
-	catID := uuid.NewString()
-	_, err := ts.DB.Exec(`INSERT INTO channel_groups (id, server_id, name, position) VALUES ($1, $2, 'cat', 0)`, catID, serverID)
-	require.NoError(t, err)
-	_, err = ts.DB.Exec(`UPDATE channels SET group_id = $1 WHERE id = $2`, catID, chID)
-	require.NoError(t, err)
-
+	owner := ts.CreateTestUser(t, "fence_cancel_owner_"+uuid.NewString()[:8]+"@example.com")
+	serverID := ts.CreateTestServer(t, owner.ID, "fence-cancel-srv")
 	testhelpers.SeedPermissionGenerations(t, ts.Redis, serverID, owner.ID)
 	serverGenKey := "permgen:s:" + serverID
 	beforeGen, err := ts.Redis.Get(context.Background(), serverGenKey).Result()
 	require.NoError(t, err)
 
-	// Simulate an acknowledgement-lost commit whose tx actually committed.
-	rbac.SetAuthorityCommitForTest(h, func(tx *sql.Tx) error {
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		return errors.New("simulated lost commit acknowledgement")
-	})
-	t.Cleanup(func() { rbac.SetAuthorityCommitForTest(h, nil) })
-
-	// Drive category override upsert via router? Use a fresh test server with
-	// direct handler check or verify PublishPermissionInputChange with cancelled ctx.
 	cancelledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	resolver := rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), logger.New("test"))
 	require.NoError(t, resolver.PublishPermissionInputChange(cancelledCtx, rbac.ServerPermissionChange(serverID)))
 
 	afterGen, err := ts.Redis.Get(context.Background(), serverGenKey).Result()
@@ -138,7 +115,4 @@ func TestPermissionCache_TotalRedisFailureEngagesLocalBypass(t *testing.T) {
 	after, err := resolver.HasPermission(ctx, serverID, member.ID, "", rbac.PermKick)
 	require.NoError(t, err)
 	assert.False(t, after, "local bypass must serve DB truth when Redis bump, retry, and unlink all failed")
-
-	// Sanity check: server-level HTTP path returns 200/403 correctly even with unused import guard.
-	_ = fmt.Sprintf("%d", http.StatusOK)
 }

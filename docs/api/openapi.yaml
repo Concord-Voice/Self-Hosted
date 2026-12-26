@@ -19243,12 +19243,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '403':
-          description: Insufficient permissions
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
   /servers/{id}/invites/{invite_id}:
     delete:
       tags:

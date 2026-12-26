@@ -176,10 +176,22 @@ func (h *Handler) evaluateRoleCategoryAllows(ctx context.Context, q rowsQuerier,
 // unenrolled owner lifting dangerous DENY bits via UnassignRole receives
 // stepup.EnrollmentRequired (checkOwnerRS4 controls whether RS4 applies;
 // DeleteRole already runs requireRoleGate unconditionally).
+type roleDenyLiftRequest struct {
+	serverID      string
+	actorID       string
+	roleID        string
+	isOwner       bool
+	enforcing     bool
+	checkOwnerRS4 bool
+}
+
 func (h *Handler) requireRoleDenyLiftHeldTx(
 	ctx context.Context, tx *sql.Tx, serverID, actorID, roleID string, res roleGuardResult, checkOwnerRS4 bool,
 ) error {
-	return h.evaluateRoleDenyLift(ctx, tx, serverID, actorID, roleID, res.IsOwner, res.EnforceMFADangerousActions, checkOwnerRS4)
+	return h.evaluateRoleDenyLift(ctx, tx, roleDenyLiftRequest{
+		serverID: serverID, actorID: actorID, roleID: roleID,
+		isOwner: res.IsOwner, enforcing: res.EnforceMFADangerousActions, checkOwnerRS4: checkOwnerRS4,
+	})
 }
 
 // preCheckRoleDenyLift is the pooled, refuse-only twin of
@@ -195,7 +207,10 @@ func (h *Handler) preCheckRoleDenyLift(
 		//nolint:nilerr // deliberate: preCheckRoleMutation already handled hierarchy/gone; read faults fail open.
 		return nil
 	}
-	err = h.evaluateRoleDenyLift(ctx, h.db, serverID, actorID, roleID, res.IsOwner, res.EnforceMFADangerousActions, checkOwnerRS4)
+	err = h.evaluateRoleDenyLift(ctx, h.db, roleDenyLiftRequest{
+		serverID: serverID, actorID: actorID, roleID: roleID,
+		isOwner: res.IsOwner, enforcing: res.EnforceMFADangerousActions, checkOwnerRS4: checkOwnerRS4,
+	})
 	if errors.Is(err, errEscalationDenied) {
 		return err
 	}
@@ -207,21 +222,18 @@ func (h *Handler) preCheckRoleDenyLift(
 	return nil
 }
 
-func (h *Handler) evaluateRoleDenyLift(
-	ctx context.Context, q rowsQuerier, serverID, actorID, roleID string,
-	isOwner, enforcing, checkOwnerRS4 bool,
-) error {
-	rows, err := readRoleDenyOverrides(ctx, q, serverID, roleID)
+func (h *Handler) evaluateRoleDenyLift(ctx context.Context, q rowsQuerier, req roleDenyLiftRequest) error {
+	rows, err := readRoleDenyOverrides(ctx, q, req.serverID, req.roleID)
 	if err != nil || len(rows) == 0 {
 		return err
 	}
-	if isOwner {
-		if !checkOwnerRS4 || !enforcing {
+	if req.isOwner {
+		if !req.checkOwnerRS4 || !req.enforcing {
 			return nil
 		}
-		return unenrolledOwnerDenyLift(ctx, q, actorID, rows)
+		return unenrolledOwnerDenyLift(ctx, q, req.actorID, rows)
 	}
-	actorServer, err := h.resolver.ResolveServerPermissionsTx(ctx, q, serverID, actorID)
+	actorServer, err := h.resolver.ResolveServerPermissionsTx(ctx, q, req.serverID, req.actorID)
 	if err != nil {
 		return err
 	}
@@ -230,7 +242,7 @@ func (h *Handler) evaluateRoleDenyLift(
 	}
 	var actorByChannel map[string]Permission
 	if chIDs := denyOverrideChannelIDs(rows); len(chIDs) > 0 {
-		actorByChannel, _, err = h.resolver.conferrableChannelPermissions(ctx, q, serverID, actorID, chIDs)
+		actorByChannel, _, err = h.resolver.conferrableChannelPermissions(ctx, q, req.serverID, req.actorID, chIDs)
 		if err != nil {
 			return err
 		}

@@ -71,22 +71,28 @@ func (b *cacheBypass) markLocked(target map[string]time.Time, id string, until t
 		return
 	}
 	if len(b.servers)+len(b.users) >= cacheBypassMaxScopes {
-		if until.After(b.globalUntil) {
-			b.globalUntil = until
-		}
-		for _, exp := range b.servers {
-			if exp.After(b.globalUntil) {
-				b.globalUntil = exp
-			}
-		}
-		for _, exp := range b.users {
-			if exp.After(b.globalUntil) {
-				b.globalUntil = exp
-			}
-		}
+		b.extendGlobalBypassLocked(until)
 		return
 	}
 	target[id] = until
+}
+
+func (b *cacheBypass) extendGlobalBypassLocked(until time.Time) {
+	if until.After(b.globalUntil) {
+		b.globalUntil = until
+	}
+	for _, exp := range b.servers {
+		if exp.After(b.globalUntil) {
+			b.globalUntil = exp
+		}
+	}
+	for _, exp := range b.users {
+		if exp.After(b.globalUntil) {
+			b.globalUntil = exp
+		}
+	}
+	clear(b.servers)
+	clear(b.users)
 }
 
 func (b *cacheBypass) pruneLocked(now time.Time) {

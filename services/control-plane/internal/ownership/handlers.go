@@ -1401,7 +1401,9 @@ func (h *Handler) reconcileOwnershipPostCommit(
 
 func (h *Handler) reconcileOwnershipCacheAndVoice(serverID, fromUserID, toUserID string) {
 	if h.resolver != nil {
-		_ = h.resolver.PublishPermissionInputChange(context.Background(), rbac.ServerPermissionChange(serverID))
+		if err := h.resolver.PublishPermissionInputChange(context.Background(), rbac.ServerPermissionChange(serverID)); err != nil {
+			h.log.Error("ownership permission-cache generation bump failed", "failure_class", "permission_generation_bump_failed", "server_id", serverID, "error", err)
+		}
 	} else if h.cache != nil {
 		if err := h.cache.BumpServer(context.Background(), serverID); err != nil {
 			h.log.Error("ownership permission-cache generation bump failed", "failure_class", "ownership_cache_invalidation", "error", err)
