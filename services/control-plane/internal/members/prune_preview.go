@@ -9,9 +9,11 @@ import (
 	"slices"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 const pruneBatchSize = 25
@@ -130,6 +132,17 @@ func (h *Handler) previewPrune(ctx context.Context, id managementIdentity, crite
 // administrator assignments protect their holders even when MFA masks them.
 // Keep this projection consistent with the final check in guardPruneTx.
 func (h *Handler) collectPruneCandidates(ctx context.Context, tx *sql.Tx, id managementIdentity, p *prunePreview) error {
+	// Candidates and exclusion counts may only reflect voice occupancy the
+	// actor can see in this snapshot. Confirmation still checks every channel
+	// and returns a generic skip for any active call.
+	visible, err := h.resolver.GetVisibleChannelIDsTx(ctx, tx, id.server, id.actor)
+	if err != nil {
+		return err
+	}
+	canViewNSFW, err := age.CanAccessNSFW(ctx, tx, id.actor)
+	if err != nil {
+		return err
+	}
 	const candidateSQL = `WITH ranks AS (
  SELECT mr.user_id, MAX(r.position) AS pos, BOOL_OR((r.permissions & $3::bigint)<>0) AS admin
  FROM member_roles mr JOIN roles r ON (r.server_id,r.id)=(mr.server_id,mr.role_id)
@@ -138,14 +151,15 @@ func (h *Handler) collectPruneCandidates(ctx context.Context, tx *sql.Tx, id man
  SELECT sm.user_id,u.username,u.display_name,sm.joined_at, (sm.user_id=$2 OR sm.user_id=s.owner_id OR COALESCE(target.admin,false)
  OR (s.owner_id<>$2 AND COALESCE(target.pos,0)>=COALESCE(actor.pos,0))
  OR EXISTS (SELECT 1 FROM voice_participants vp JOIN channels c ON c.id=vp.channel_id
- WHERE c.server_id=sm.server_id AND vp.user_id=sm.user_id)), CASE WHEN $4='server_activity' THEN a.last_server_activity_at ELSE a.last_visible_online_at END AS observed
+ WHERE c.server_id=sm.server_id AND vp.user_id=sm.user_id
+ AND c.id=ANY($5::uuid[]) AND (NOT c.is_nsfw OR $6))), CASE WHEN $4='server_activity' THEN a.last_server_activity_at ELSE a.last_visible_online_at END AS observed
   FROM server_members sm
  JOIN servers s ON s.id=sm.server_id
  LEFT JOIN ranks target ON target.user_id=sm.user_id
  LEFT JOIN ranks actor ON actor.user_id=$2
  LEFT JOIN server_member_activity a ON (a.server_id,a.user_id,a.joined_at)=(sm.server_id,sm.user_id,sm.joined_at)  JOIN users u ON u.id=sm.user_id WHERE sm.server_id=$1
  ORDER BY observed ASC NULLS LAST,sm.user_id`
-	rows, err := tx.QueryContext(ctx, candidateSQL, id.server, id.actor, int64(rbac.PermAdministrator), p.Basis)
+	rows, err := tx.QueryContext(ctx, candidateSQL, id.server, id.actor, int64(rbac.PermAdministrator), p.Basis, pq.Array(visible), canViewNSFW)
 	if err != nil {
 		return err
 	}

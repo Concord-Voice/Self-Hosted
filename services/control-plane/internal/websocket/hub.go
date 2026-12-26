@@ -30,6 +30,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serveractivity"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -2111,6 +2112,11 @@ func (h *Hub) handleUnregister(client *Client) {
 
 func (h *Hub) transitionUserOffline(ctx context.Context, userID uuid.UUID, allowStopping bool) {
 	h.clearPresenceRecovery(userID)
+	// Local visibility is the conservative pruning guard and cannot wait for the
+	// audience query: a suppressed terminal offline frame must still clear the
+	// final connection's public interval. notePublicMemberPresence only records
+	// an observation if the user was already publicly visible.
+	h.notePublicMemberPresence(userID, false, time.Now())
 	fencePersisted := false
 	if err := h.persistOfflinePresenceFence(ctx, userID); err != nil {
 		log.Printf("[hub] failed to persist offline presence fence for user %s: %v", sanitizeLogValue(userID.String()), err)
@@ -4365,11 +4371,12 @@ func (h *Hub) persistMessageWithExpiry(p persistMessageParams) (uuid.UUID, time.
 	if guardError := messageCredentialGuardError(ctx, tx, p); guardError != "" {
 		return messageID, createdAt, updatedAt, expiresAt, nil, guardError, nil
 	}
+	var serverID uuid.UUID
 	var windowSeconds sql.NullInt64
 	var isNSFW bool
 	if err := tx.QueryRowContext(ctx,
-		`SELECT expiration_window_seconds, is_nsfw FROM channels WHERE id = $1 FOR SHARE`, p.channelUUID,
-	).Scan(&windowSeconds, &isNSFW); err != nil {
+		`SELECT server_id, expiration_window_seconds, is_nsfw FROM channels WHERE id = $1 FOR SHARE`, p.channelUUID,
+	).Scan(&serverID, &windowSeconds, &isNSFW); err != nil {
 		log.Printf("Failed to lock message channel: %v", err)
 		return messageID, createdAt, updatedAt, expiresAt, nil, errMsgFailedSaveMessage, nil
 	}
@@ -4435,6 +4442,10 @@ func (h *Hub) persistMessageWithExpiry(p persistMessageParams) (uuid.UUID, time.
 	attachmentSummaries, err = h.linkChannelAttachments(ctx, tx, messageID, p.userID.String(), p.attachmentIDs, p.channelUUID.String())
 	if err != nil {
 		log.Printf("Failed to link channel attachments: %v", err)
+		return messageID, createdAt, updatedAt, expiresAt, nil, errMsgFailedSaveMessage, nil
+	}
+	if err := serveractivity.RecordTx(ctx, tx, serverID.String(), p.userID.String(), p.membershipIncarnation); err != nil {
+		log.Printf("Failed to record server member activity: %v", err)
 		return messageID, createdAt, updatedAt, expiresAt, nil, errMsgFailedSaveMessage, nil
 	}
 	if err := tx.Commit(); err != nil {

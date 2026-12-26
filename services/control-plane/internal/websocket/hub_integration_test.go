@@ -420,6 +420,43 @@ func TestHandleMessagePlaintextSuccess(t *testing.T) {
 	assert.NotEmpty(t, data["id"])
 }
 
+// An accepted channel message is evidence only for the membership incarnation
+// that admitted it. This keeps a stale pre-removal frame from refreshing a
+// member selected by a prune preview after they have rejoined.
+func TestHandleMessageRecordsServerActivityForAcceptedMembership(t *testing.T) {
+	setup := setupMessageTest(t)
+
+	var joinedAt time.Time
+	require.NoError(t, setup.db.QueryRow(
+		`SELECT joined_at FROM server_members WHERE server_id = $1 AND user_id = $2`,
+		setup.user2, setup.user1,
+	).Scan(&joinedAt))
+
+	setup.hub.handleMessage(setup.live(t, IncomingMessage{
+		Type:     "message",
+		UserID:   setup.user1,
+		ClientID: setup.client.ID,
+		Data: map[string]interface{}{
+			keyChannelID:  setup.convID,
+			keyContent:    "accepted activity evidence",
+			keyKeyVersion: float64(1),
+		},
+	}))
+
+	response := readClientMsg(t, setup.client)
+	assert.Equal(t, "message_ack", response["type"])
+
+	var recordedJoinedAt, activityAt time.Time
+	require.NoError(t, setup.db.QueryRow(`
+		SELECT joined_at, last_server_activity_at
+		FROM server_member_activity
+		WHERE server_id = $1 AND user_id = $2
+	`, setup.user2, setup.user1).Scan(&recordedJoinedAt, &activityAt))
+	assert.Equal(t, joinedAt, recordedJoinedAt,
+		"activity must belong to the exact membership that accepted the message")
+	assert.False(t, activityAt.IsZero())
+}
+
 func TestHandleMessageUsesFreshChannelPermissions(t *testing.T) {
 	setup := setupMessageTest(t)
 	setup.hub.SetChannelPermissionChecker(staleChannelPermissionChecker{})

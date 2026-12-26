@@ -10,9 +10,9 @@ Every route below requires an authenticated current server member and returns `C
 
 | Authority | Access |
 | --- | --- |
-| Assign Roles, Kick Members, or View Member Activity | Enter the Members surface and read ordinary roster data |
+| Assign Roles, Kick Members, or View Member Activity | Enter the Members surface and read ordinary roster data, including account creation and server join dates |
 | Assign Roles | Add or remove assignments through the existing role routes |
-| View Member Activity | Read account creation, Last visibly online, and Last Server Activity data |
+| View Member Activity | Read Last visibly online and Last Server Activity data |
 | View Member Activity and Kick Members | Request a prune preview, confirm a selected subset, and read its receipt |
 
 `View Member Activity` is server-only permission bit 38. It is available to the owner and Administrators, or through an explicit role delegation. It is absent from automatic presets and channel or category overrides. It authorizes aggregate activity from all server channels. Responses never reveal a channel, message, call, device, content, private disconnect time, hidden status, or personal Activity History.
@@ -56,11 +56,11 @@ The client matches a metadata row by both `user_id` and `joined_at`. Timestamps 
 
 Allowed bases are `server_activity` and `visible_online`. Allowed periods are `7d`, `15d`, `30d`, `60d`, `90d`, `6mo`, and `1y`. The server calculates the UTC cutoff. Day periods are elapsed 24-hour periods. Calendar periods clamp to the last valid day. A preview changes no membership.
 
-A preview is bound to the actor, server, and authenticated session. It expires after five minutes. The server stores the coverage generation. It returns the frozen cutoff, total eligible count, exclusion counts, and at most 25 oldest candidates. Unknown evidence, insufficient coverage, current visible presence, server voice participation, self, owner, administrators, equal or higher ranked members, and members with recent qualifying activity are excluded.
+A preview is bound to the actor, server, and authenticated session. It expires after five minutes. The server stores the coverage generation. It returns the frozen cutoff, total eligible count, exclusion counts, and at most 25 oldest candidates. Unknown evidence, insufficient coverage, current visible presence, self, owner, administrators, equal or higher ranked members, and members with recent qualifying activity are excluded. Voice occupancy is omitted for channels the caller cannot view.
 
 `POST /api/v1/servers/:id/member-prune/confirm` accepts an unmodified preview ID with an explicit, nonempty, distinct subset of its returned candidates. The subset has at most 25 members. The first successful submission binds the selection. A repeated submission with the same selection reads the durable receipt and cannot start another removal.
 
-Each selected target is rechecked under the ordinary non-purging kick transaction. The check includes membership incarnation, effective permission, rank, current voice state, current public presence, coverage generation, and qualifying aggregate evidence. A confirmation removes membership only. It does not ban, delete an account, delete messages, or run automatically.
+Each selected target is rechecked under the ordinary non-purging kick transaction. The check includes membership incarnation, effective permission, rank, current voice state, current public presence, coverage generation, and qualifying aggregate evidence. A member who is currently participating in server voice is protected even when that occupancy was not visible to the caller. A confirmation removes membership only. It does not ban, delete an account, delete messages, or run automatically.
 
 Target work has its own limit of 25 members per actor per minute. This is independent of the optional message-purge budget.
 
