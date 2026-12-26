@@ -4,6 +4,7 @@ package api
 import (
 	"context"
 	"database/sql"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -101,10 +102,13 @@ func erasureDMKeyRevocationBroadcaster(hub *websocket.Hub, log *logger.Logger) u
 	}
 }
 
+const erasureChannelDeletedTimeout = 3 * time.Second
+
 // erasureChannelDeletedBroadcaster sends channel_deleted for an incomplete
-// channel an erasure deleted, to its server's subscribers.
+// channel an erasure deleted, only to members who could view the channel when
+// it was deleted.
 func erasureChannelDeletedBroadcaster(hub *websocket.Hub, log *logger.Logger) users.ChannelDeletedBroadcaster {
-	return func(serverID, channelID string) {
+	return func(serverID, channelID string, viewerIDs []string) {
 		serverUUID, err := uuid.Parse(serverID)
 		if err != nil {
 			if log != nil {
@@ -112,9 +116,29 @@ func erasureChannelDeletedBroadcaster(hub *websocket.Hub, log *logger.Logger) us
 			}
 			return
 		}
-		hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
+		channelUUID, err := uuid.Parse(channelID)
+		if err != nil {
+			if log != nil {
+				log.Error("erase-account: invalid deleted channel id", "error", err)
+			}
+			return
+		}
+		viewers := make([]uuid.UUID, 0, len(viewerIDs))
+		for _, raw := range viewerIDs {
+			if id, parseErr := uuid.Parse(raw); parseErr == nil && id != uuid.Nil {
+				viewers = append(viewers, id)
+			}
+		}
+		if len(viewers) == 0 {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), erasureChannelDeletedTimeout)
+		defer cancel()
+		if !hub.BroadcastChannelEventToSnapshot(ctx, serverUUID, channelUUID, viewers, websocket.OutgoingMessage{
 			Type: "channel_deleted",
 			Data: map[string]interface{}{"channel_id": channelID, "server_id": serverID},
-		})
+		}) && log != nil {
+			log.Error("erase-account: channel_deleted delivery failed", "failure_class", "channel_deleted_delivery")
+		}
 	}
 }

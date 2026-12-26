@@ -25,6 +25,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehook"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -101,9 +102,9 @@ type AccountDeleter interface {
 	DeleteAccount(ctx context.Context, request AccountErasureRequest) error
 }
 
-// ChannelDeletedBroadcaster notifies connected server members after account
-// erasure removes an incomplete channel.
-type ChannelDeletedBroadcaster func(serverID, channelID string)
+// ChannelDeletedBroadcaster notifies connected server members who could view
+// an incomplete channel when account erasure removed it.
+type ChannelDeletedBroadcaster func(serverID, channelID string, viewerIDs []string)
 
 // ErasedMediaReclaimer hands captured unique-key refs to the purge rail after
 // an erasure commits. Production passes no fixed-key Tier-1 refs here.
@@ -219,6 +220,7 @@ type committedAccountDeletion struct {
 	boostSlots       []ErasedBoostSlot
 	channelIDs       pq.StringArray
 	serverIDs        pq.StringArray
+	channelViewers   map[string][]string
 	drained          drainedObligation
 	stranded         erasedMedia
 	survivorSubjects []uuid.UUID
@@ -626,8 +628,7 @@ func (s *AccountService) finishCommittedErasure(
 		return
 	}
 	s.closeErasedFamilies(ctx, committed.familyOwners)
-	s.runPostCommitObligations(ctx, userID, committed.channelIDs,
-		committed.serverIDs, committed.drained, committed.stranded, committed.commitUnresolved)
+	s.runPostCommitObligations(ctx, userID, committed)
 	if committed.commitUnresolved {
 		return
 	}
@@ -886,6 +887,22 @@ func appendFenceDeletedChannels(channelIDs, serverIDs pq.StringArray, fences []e
 	return channelIDs, serverIDs
 }
 
+func mergeFenceDeletedChannelViewers(dst map[string][]string, fences []erasureServerFence) map[string][]string {
+	for _, fence := range fences {
+		for _, rotation := range fence.rotations {
+			for channelID, viewers := range rotation.DeletedChannelViewers {
+				if dst == nil {
+					dst = make(map[string][]string)
+				}
+				if _, exists := dst[channelID]; !exists && len(viewers) > 0 {
+					dst[channelID] = viewers
+				}
+			}
+		}
+	}
+	return dst
+}
+
 // deliverErasureServerFences sends each committed server fence's key
 // revocation cues, as member removal does after its commit. Best effort: the
 // ledger is authoritative.
@@ -913,22 +930,19 @@ func (s *AccountService) deliverErasureDMFences(ctx context.Context, fences []er
 func (s *AccountService) runPostCommitObligations(
 	ctx context.Context,
 	userID string,
-	channelIDs, serverIDs pq.StringArray,
-	drained drainedObligation,
-	stranded erasedMedia,
-	commitUnresolved bool,
+	committed *committedAccountDeletion,
 ) {
 	// Cross-replica Custom Status clear (#2447). It follows the commit terminal;
 	// an unresolved outcome clears fail-closed because stale disclosure is worse
 	// than a proportional reset for an account that may still exist.
-	s.publishErasureCleared(userID, drained.customTextAudience)
-	s.transferDrainedActivePlans(ctx, drained)
-	s.reclaimErasedMedia(ctx, userID, commitUnresolved, stranded)
+	s.publishErasureCleared(userID, committed.drained.customTextAudience)
+	s.transferDrainedActivePlans(ctx, committed.drained)
+	s.reclaimErasedMedia(ctx, userID, committed.commitUnresolved, committed.stranded)
 	if s.channelDeleted == nil {
 		return
 	}
-	for index, channelID := range channelIDs {
-		s.channelDeleted(serverIDs[index], channelID)
+	for index, channelID := range committed.channelIDs {
+		s.channelDeleted(committed.serverIDs[index], channelID, committed.channelViewers[channelID])
 	}
 }
 
@@ -1157,13 +1171,14 @@ func (s *AccountService) deleteAccountTx(
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
 
-	channelIDs, serverIDs, err := deleteIncompleteChannelsTx(ctx, tx, lockedUserID)
+	channelIDs, serverIDs, channelViewers, err := deleteIncompleteChannelsTx(ctx, tx, lockedUserID, s.log)
 	if err != nil {
 		return nil, nil, plan, drainedObligation{}, erasedMedia{}, err
 	}
 	// A fence rotation deletes a channel whose initial key distribution can no
 	// longer finish; announce it with the erasure's own deletions.
 	channelIDs, serverIDs = appendFenceDeletedChannels(channelIDs, serverIDs, out.serverFences)
+	out.channelViewers = mergeFenceDeletedChannelViewers(channelViewers, out.serverFences)
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM dm_block_reconciliations
 		WHERE user_a_id = $1 OR user_b_id = $1`, lockedUserID); err != nil {
@@ -1596,7 +1611,8 @@ func deleteIncompleteChannelsTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	lockedUserID string,
-) (pq.StringArray, pq.StringArray, error) {
+	log *logger.Logger,
+) (pq.StringArray, pq.StringArray, map[string][]string, error) {
 	var channelIDs, serverIDs pq.StringArray
 	if err := tx.QueryRowContext(ctx, `
 		WITH incomplete AS (
@@ -1610,25 +1626,26 @@ func deleteIncompleteChannelsTx(
 		WHERE c.id IN (SELECT channel_id FROM incomplete)
 		   OR c.linked_voice_channel_id IN (SELECT channel_id FROM incomplete)`, lockedUserID,
 	).Scan(&channelIDs, &serverIDs); err != nil {
-		return nil, nil, fmt.Errorf("delete account: list incomplete channels: %w", err)
+		return nil, nil, nil, fmt.Errorf("delete account: list incomplete channels: %w", err)
 	}
 	if len(channelIDs) == 0 {
-		return channelIDs, serverIDs, nil
+		return channelIDs, serverIDs, nil, nil
 	}
 	if err := lockIncompleteChannelsTx(ctx, tx, channelIDs); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
+	channelViewers := snapshotErasedChannelViewersBestEffort(ctx, tx, channelIDs, serverIDs, log)
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM channels WHERE id = ANY($1::uuid[])`, pq.Array(channelIDs),
 	); err != nil {
-		return nil, nil, fmt.Errorf("delete account: delete incomplete channels: %w", err)
+		return nil, nil, nil, fmt.Errorf("delete account: delete incomplete channels: %w", err)
 	}
 	if len(serverIDs) > 0 {
 		if _, err := tx.ExecContext(ctx, `
 			SELECT pg_advisory_xact_lock(hashtext('directory_nsfw_ratio:' || s::text))
 			FROM (SELECT DISTINCT unnest($1::uuid[]) AS s ORDER BY s) locked
 		`, pq.Array(serverIDs)); err != nil {
-			return nil, nil, fmt.Errorf("delete account: lock directory nsfw ratio: %w", err)
+			return nil, nil, nil, fmt.Errorf("delete account: lock directory nsfw ratio: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE server_directory_listings sdl
@@ -1640,10 +1657,45 @@ func deleteIncompleteChannelsTx(
 			updated_at = NOW()
 			WHERE sdl.server_id = ANY($1::uuid[])
 		`, pq.Array(serverIDs)); err != nil {
-			return nil, nil, fmt.Errorf("delete account: sync directory auto_nsfw: %w", err)
+			return nil, nil, nil, fmt.Errorf("delete account: sync directory auto_nsfw: %w", err)
 		}
 	}
-	return channelIDs, serverIDs, nil
+	return channelIDs, serverIDs, channelViewers, nil
+}
+
+func snapshotErasedChannelViewersBestEffort(
+	ctx context.Context,
+	tx *sql.Tx,
+	channelIDs, serverIDs pq.StringArray,
+	log *logger.Logger,
+) map[string][]string {
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT channel_viewer_snapshot`); err != nil {
+		if log != nil {
+			log.Warn("delete account: failed to create viewer snapshot savepoint", "error", err)
+		}
+		return nil
+	}
+	viewers := make(map[string][]string, len(channelIDs))
+	for i, cid := range channelIDs {
+		ids, err := channelperm.AllViewers(ctx, tx, serverIDs[i], cid)
+		if err != nil {
+			if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT channel_viewer_snapshot`); rbErr != nil && log != nil {
+				log.Warn("delete account: rollback viewer snapshot savepoint failed", "error", rbErr)
+			}
+			if _, relErr := tx.ExecContext(ctx, `RELEASE SAVEPOINT channel_viewer_snapshot`); relErr != nil && log != nil {
+				log.Warn("delete account: release viewer snapshot savepoint failed", "error", relErr)
+			}
+			if log != nil {
+				log.Warn("delete account: channel viewer snapshot failed; continuing erasure", "channel_id", cid, "error", err)
+			}
+			return nil
+		}
+		viewers[cid] = ids
+	}
+	if _, relErr := tx.ExecContext(ctx, `RELEASE SAVEPOINT channel_viewer_snapshot`); relErr != nil && log != nil {
+		log.Warn("delete account: release viewer snapshot savepoint failed", "error", relErr)
+	}
+	return viewers
 }
 
 // lockIncompleteChannelsQuery locks the channels deleteIncompleteChannelsTx

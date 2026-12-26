@@ -17,13 +17,9 @@ func KeyRevocationBroadcaster(hub *Hub) keyrotation.Broadcaster {
 		if hub == nil {
 			return
 		}
-		serverUUID, err := uuid.Parse(rotation.ServerID)
-		if err != nil {
-			return
-		}
-		for _, message := range keyRevocationMessages(rotation) {
-			hub.BroadcastToServer(serverUUID, message)
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), channelAuthCtxTimeout)
+		defer cancel()
+		_ = dispatchKeyRotationBroadcast(ctx, hub, rotation)
 	}
 }
 
@@ -33,17 +29,65 @@ func KeyRevocationContextBroadcaster(hub *Hub) keyrotation.ContextBroadcaster {
 		if hub == nil {
 			return errKeyRevocationBroadcastUnavailable
 		}
-		serverUUID, err := uuid.Parse(rotation.ServerID)
-		if err != nil {
-			return fmt.Errorf("parse key revocation server id: %w", err)
-		}
-		for _, message := range keyRevocationMessages(rotation) {
-			if !hub.BroadcastToServerContext(ctx, serverUUID, message) {
+		return dispatchKeyRotationBroadcast(ctx, hub, rotation)
+	}
+}
+
+func dispatchKeyRotationBroadcast(ctx context.Context, hub *Hub, rotation keyrotation.Rotation) error {
+	serverUUID, err := uuid.Parse(rotation.ServerID)
+	if err != nil {
+		return fmt.Errorf("parse key revocation server id: %w", err)
+	}
+	if len(rotation.DeletedChannelIDs) > 0 {
+		for _, channelID := range rotation.DeletedChannelIDs {
+			channelUUID, parseErr := uuid.Parse(channelID)
+			if parseErr != nil {
+				continue
+			}
+			viewers := parseUUIDStrings(rotation.DeletedChannelViewers[channelID])
+			if len(viewers) == 0 {
+				continue
+			}
+			msg := OutgoingMessage{
+				Type: "channel_deleted",
+				Data: map[string]interface{}{"channel_id": channelID, "server_id": rotation.ServerID},
+			}
+			if !hub.BroadcastChannelEventToSnapshot(ctx, serverUUID, channelUUID, viewers, msg) {
 				return errKeyRevocationBroadcastUnavailable
 			}
 		}
 		return nil
 	}
+
+	channelUUID, err := uuid.Parse(rotation.ChannelID)
+	if err != nil {
+		return fmt.Errorf("parse key revocation channel id: %w", err)
+	}
+	var exempt []uuid.UUID
+	if rotation.RemovedUserID != "" {
+		if removedUUID, parseErr := uuid.Parse(rotation.RemovedUserID); parseErr == nil && removedUUID != uuid.Nil {
+			exempt = []uuid.UUID{removedUUID}
+		}
+	}
+	for _, message := range keyRevocationMessages(rotation) {
+		if !hub.BroadcastChannelEventToViewers(ctx, serverUUID, channelUUID, message, exempt...) {
+			return errKeyRevocationBroadcastUnavailable
+		}
+	}
+	return nil
+}
+
+func parseUUIDStrings(raw []string) []uuid.UUID {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]uuid.UUID, 0, len(raw))
+	for _, item := range raw {
+		if parsed, err := uuid.Parse(item); err == nil && parsed != uuid.Nil {
+			out = append(out, parsed)
+		}
+	}
+	return out
 }
 
 func keyRevocationMessages(rotation keyrotation.Rotation) []OutgoingMessage {

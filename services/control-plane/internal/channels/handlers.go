@@ -26,6 +26,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
@@ -1083,7 +1084,12 @@ func (h *Handler) createLinkedTextChannel(_ context.Context, tx *sql.Tx, req Cre
 	return &ltc, nil
 }
 
-// broadcastChannelCreated sends channel_created events to server subscribers.
+// channelBroadcastTimeout bounds queue admission for detached channel-event
+// broadcasts.
+const channelBroadcastTimeout = 3 * time.Second
+
+// broadcastChannelCreated sends channel_created events only to current viewers
+// of each channel (voice and linked text filtered separately).
 func (h *Handler) broadcastChannelCreated(serverID string, channel models.Channel, linkedTextChannel *models.Channel) {
 	if h.hub == nil {
 		return
@@ -1092,21 +1098,27 @@ func (h *Handler) broadcastChannelCreated(serverID string, channel models.Channe
 	if err != nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), channelBroadcastTimeout)
+	defer cancel()
 
-	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
+	h.sendChannelCreated(ctx, serverUUID, channel)
+	if linkedTextChannel != nil {
+		h.sendChannelCreated(ctx, serverUUID, *linkedTextChannel)
+	}
+}
+
+func (h *Handler) sendChannelCreated(ctx context.Context, serverUUID uuid.UUID, ch models.Channel) {
+	channelUUID, err := uuid.Parse(ch.ID)
+	if err != nil {
+		return
+	}
+	if !h.hub.BroadcastChannelEventToViewers(ctx, serverUUID, channelUUID, websocket.OutgoingMessage{
 		Type: "channel_created",
 		Data: map[string]interface{}{
-			"channel": channelToMap(channel),
+			"channel": channelToMap(ch),
 		},
-	})
-
-	if linkedTextChannel != nil {
-		h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
-			Type: "channel_created",
-			Data: map[string]interface{}{
-				"channel": channelToMap(*linkedTextChannel),
-			},
-		})
+	}) {
+		h.log.Warn("channel_created broadcast not queued", "channel_id", ch.ID, "server_id", serverUUID.String())
 	}
 }
 
@@ -2115,7 +2127,13 @@ func (h *Handler) broadcastChannelUpdated(channel models.Channel) {
 	if err != nil {
 		return
 	}
-	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
+	channelUUID, err := uuid.Parse(channel.ID)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), channelBroadcastTimeout)
+	defer cancel()
+	if !h.hub.BroadcastChannelEventToViewers(ctx, serverUUID, channelUUID, websocket.OutgoingMessage{
 		Type: "channel_updated",
 		Data: map[string]interface{}{
 			"channel_id":         channel.ID,
@@ -2127,7 +2145,9 @@ func (h *Handler) broadcastChannelUpdated(channel models.Channel) {
 			"audio_quality_tier": channel.AudioQualityTier,
 			"group_id":           channel.GroupID,
 		},
-	})
+	}) {
+		h.log.Warn("channel_updated broadcast not queued", "channel_id", channel.ID, "server_id", channel.ServerID)
+	}
 }
 
 // DeleteChannel deletes a channel. The actor needs Manage Channels on it and
@@ -2219,7 +2239,7 @@ func (h *Handler) DeleteChannel(c *gin.Context) {
 	h.auditChannelChange(ctx, serverID, userID, channelID, "channel_deleted",
 		map[string]interface{}{"cascaded_channel_ids": deleted.cascadedChannelIDs})
 
-	h.broadcastChannelDeleted(serverID, channelID)
+	h.broadcastChannelDeleted(serverID, channelID, deleted.viewerIDs)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Channel deleted successfully"})
 }
@@ -2247,7 +2267,7 @@ func (h *Handler) respondDeleteChannelError(c *gin.Context, serverID, channelID 
 	}
 }
 
-func (h *Handler) broadcastChannelDeleted(serverID, channelID string) {
+func (h *Handler) broadcastChannelDeleted(serverID, channelID string, viewerIDs []string) {
 	if h.hub == nil {
 		return
 	}
@@ -2255,10 +2275,36 @@ func (h *Handler) broadcastChannelDeleted(serverID, channelID string) {
 	if err != nil {
 		return
 	}
-	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
+	channelUUID, err := uuid.Parse(channelID)
+	if err != nil {
+		return
+	}
+	viewers := parseViewerUUIDs(viewerIDs)
+	if len(viewers) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), channelBroadcastTimeout)
+	defer cancel()
+	if !h.hub.BroadcastChannelEventToSnapshot(ctx, serverUUID, channelUUID, viewers, websocket.OutgoingMessage{
 		Type: "channel_deleted",
 		Data: map[string]interface{}{"channel_id": channelID, "server_id": serverID},
-	})
+	}) {
+		h.log.Warn("channel_deleted broadcast not queued", "channel_id", channelID, "server_id", serverID)
+	}
+}
+
+func parseViewerUUIDs(viewerIDs []string) []uuid.UUID {
+	if len(viewerIDs) == 0 {
+		return nil
+	}
+	out := make([]uuid.UUID, 0, len(viewerIDs))
+	for _, raw := range viewerIDs {
+		id, err := uuid.Parse(raw)
+		if err == nil && id != uuid.Nil {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // deleteChannelInput is DeleteChannel's request scalars, bundled so
@@ -2276,6 +2322,7 @@ type deleteChannelInput struct {
 // id order. IDs only, like every channel-targeted audit row.
 type deletedChannel struct {
 	cascadedChannelIDs []string
+	viewerIDs          []string
 }
 
 // deleteChannelTx is DeleteChannel's write inside withAuthorityCapture, which
@@ -2323,13 +2370,17 @@ func (h *Handler) deleteChannelTx(ctx context.Context, tx *sql.Tx, in deleteChan
 	if err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
+	viewerIDs, err := channelperm.AllViewers(ctx, tx, in.serverID, in.channelID)
+	if err != nil {
+		return mfaenforce.Unconfirmed, fmt.Errorf("snapshot channel viewers before delete: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM channels WHERE id = $1 AND server_id = $2`, in.channelID, in.serverID); err != nil {
 		return mfaenforce.Unconfirmed, fmt.Errorf("delete channel: %w", err)
 	}
 	if err := h.notifyNSFWRatioTx(ctx, tx, in.serverID); err != nil {
 		return mfaenforce.Unconfirmed, err
 	}
-	*deleted = deletedChannel{cascadedChannelIDs: append([]string{}, linked...)}
+	*deleted = deletedChannel{cascadedChannelIDs: append([]string{}, linked...), viewerIDs: viewerIDs}
 	return outcome, nil
 }
 

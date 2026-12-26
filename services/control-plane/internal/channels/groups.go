@@ -1280,11 +1280,25 @@ func (h *Handler) broadcastChannelsReordered(serverID string, channels []Channel
 	if err != nil {
 		return
 	}
-	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
-		Type: "channels_reordered",
-		Data: map[string]interface{}{
-			"server_id": serverID,
-			"channels":  channels,
-		},
-	})
+	ctx, cancel := context.WithTimeout(context.Background(), channelBroadcastTimeout)
+	defer cancel()
+	entries := make([]websocket.ChannelListEntry, 0, len(channels))
+	for _, ch := range channels {
+		chUUID, parseErr := uuid.Parse(ch.ChannelID)
+		if parseErr != nil {
+			continue
+		}
+		entries = append(entries, websocket.ChannelListEntry{ChannelID: chUUID, Value: ch})
+	}
+	if len(entries) == 0 {
+		return
+	}
+	if !h.hub.BroadcastChannelListToViewers(ctx, serverUUID, websocket.ChannelListEvent{
+		Type:    "channels_reordered",
+		Data:    map[string]interface{}{"server_id": serverID},
+		ListKey: "channels",
+		Entries: entries,
+	}) {
+		h.log.Warn("channels_reordered broadcast not queued", "server_id", serverID)
+	}
 }

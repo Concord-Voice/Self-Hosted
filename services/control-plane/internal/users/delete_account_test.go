@@ -181,7 +181,7 @@ func TestDeleteAccount_BroadcastsIncompleteChannelDeletion(t *testing.T) {
 	var broadcasts [][2]string
 	svc := users.NewAccountService(ts.DB, logger.New("test"))
 	wireChannelKeyFencer(ts, svc)
-	svc.SetChannelDeletedBroadcaster(func(serverID, channelID string) {
+	svc.SetChannelDeletedBroadcaster(func(serverID, channelID string, _ []string) {
 		broadcasts = append(broadcasts, [2]string{serverID, channelID})
 	})
 	require.NoError(t, svc.DeleteAccountForTest(testhelpers.ActorContextForDB(context.Background(), t, ts.DB, creator.ID), creator.ID))
@@ -212,7 +212,7 @@ func TestDeleteAccount_BroadcastsCascadedIncompleteLinkedChannelDeletion(t *test
 	var broadcasts [][2]string
 	svc := users.NewAccountService(ts.DB, logger.New("test"))
 	wireChannelKeyFencer(ts, svc)
-	svc.SetChannelDeletedBroadcaster(func(serverID, channelID string) {
+	svc.SetChannelDeletedBroadcaster(func(serverID, channelID string, _ []string) {
 		broadcasts = append(broadcasts, [2]string{serverID, channelID})
 	})
 	require.NoError(t, svc.DeleteAccountForTest(testhelpers.ActorContextForDB(context.Background(), t, ts.DB, creator.ID), creator.ID))
