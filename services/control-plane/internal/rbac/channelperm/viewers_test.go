@@ -44,7 +44,7 @@ type viewerTestConnector struct {
 }
 
 func (c viewerTestConnector) Connect(context.Context) (driver.Conn, error) {
-	return viewerTestConn{name: c.name}, nil
+	return viewerTestConn(c), nil
 }
 
 func (c viewerTestConnector) Driver() driver.Driver { return viewerTestDriver{} }

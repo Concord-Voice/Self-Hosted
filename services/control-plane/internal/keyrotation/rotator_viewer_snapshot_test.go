@@ -29,7 +29,7 @@ var (
 
 type krConnector struct{ name string }
 
-func (c krConnector) Connect(context.Context) (driver.Conn, error) { return krConn{name: c.name}, nil }
+func (c krConnector) Connect(context.Context) (driver.Conn, error) { return krConn(c), nil }
 func (c krConnector) Driver() driver.Driver                        { return krDriver{} }
 
 type krDriver struct{}
