@@ -173,6 +173,7 @@ func managementRows(ctx context.Context, tx *sql.Tx, server string, view bool) (
 	return members, rows.Err()
 }
 
+// MemberManagement returns dates allowed by the requester's current server permissions.
 func (h *Handler) MemberManagement(c *gin.Context) {
 	id, ok := managementRequest(c, false)
 	if !ok {

@@ -122,6 +122,7 @@ func (h *Handler) claimPrune(ctx context.Context, id managementIdentity, s prune
 	return true, tx.Commit()
 }
 
+// ConfirmMemberPrune claims one explicit selection and returns its durable outcomes.
 func (h *Handler) ConfirmMemberPrune(c *gin.Context) {
 	id, ok := managementRequest(c, true)
 	if !ok {
@@ -185,6 +186,7 @@ func (h *Handler) pruneOne(ctx context.Context, req removalFenceRequest) bool {
 	return proceed && err == nil
 }
 
+// MemberPruneStatus reads an existing receipt without attempting any removals.
 func (h *Handler) MemberPruneStatus(c *gin.Context) {
 	id, ok := managementRequest(c, true)
 	if !ok {

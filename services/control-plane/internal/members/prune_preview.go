@@ -63,6 +63,7 @@ func bindPrune(c *gin.Context, fields map[string]any) bool {
 	return err == io.EOF
 }
 
+// PreviewMemberPrune records an expiring candidate set without changing membership.
 func (h *Handler) PreviewMemberPrune(c *gin.Context) {
 	id, ok := managementRequest(c, true)
 	if !ok {

@@ -15,8 +15,10 @@ import (
 	"github.com/lib/pq"
 )
 
+// Basis identifies the independent history used for an inactivity cutoff.
 type Basis string
 
+// The two bases retain aggregate instants only, without channel or session details.
 const (
 	BasisVisibleOnline  Basis = "visible_online"
 	BasisServerActivity Basis = "server_activity"
@@ -29,12 +31,15 @@ const (
 
 var errUnavailable = errors.New("member activity service unavailable")
 
+// Config describes the operator-approved deployment topology for pruning.
 type Config struct{ SingleWriterPruningEnabled bool }
 
+// ConfigFromEnv leaves pruning off unless a single serving writer is explicitly configured.
 func ConfigFromEnv() Config {
 	return Config{SingleWriterPruningEnabled: os.Getenv("CONCORD_MEMBER_ACTIVITY_SINGLE_WRITER_PRUNING_ENABLED") == "true"}
 }
 
+// Service batches public presence observations and maintains prune coverage.
 type Service struct {
 	db      *sql.DB
 	mu      sync.Mutex
@@ -53,6 +58,7 @@ type Service struct {
 	generation map[Basis]int64
 }
 
+// NewService prepares a stopped observer without taking a database connection.
 func NewService(db *sql.DB) *Service {
 	return &Service{db: db, enabled: make(map[Basis]bool), pending: make(map[uuid.UUID]time.Time), generation: make(map[Basis]int64)}
 }
@@ -66,6 +72,7 @@ func (s *Service) invalidate(ctx context.Context) error {
 	return err
 }
 
+// Start invalidates earlier coverage and launches the background observer.
 func (s *Service) Start(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return errUnavailable
@@ -87,6 +94,7 @@ func (s *Service) Start(ctx context.Context) error {
 	return nil
 }
 
+// EnableBasis registers a writer after its observation path has been installed.
 func (s *Service) EnableBasis(ctx context.Context, basis Basis) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -97,6 +105,7 @@ func (s *Service) EnableBasis(ctx context.Context, basis Basis) error {
 	return nil
 }
 
+// EnablePruning starts a new observation interval under the exclusive writer lease.
 func (s *Service) EnablePruning(ctx context.Context, cfg Config) error {
 	if !cfg.SingleWriterPruningEnabled {
 		return nil
@@ -152,12 +161,14 @@ func (s *Service) release() {
 	}
 }
 
+// PruningReady checks local writer health. Callers must also verify database coverage.
 func (s *Service) PruningReady(basis Basis) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.cancel != nil && s.enabled[basis] && s.gap == s.covered && time.Now().Before(s.readyUntil)
 }
 
+// VisibleObservationPending protects a user until their latest public observation is durable.
 func (s *Service) VisibleObservationPending(id uuid.UUID) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -165,6 +176,7 @@ func (s *Service) VisibleObservationPending(id uuid.UUID) bool {
 	return ok
 }
 
+// RecordVisible queues a public presence observation without blocking the hub on database I/O.
 func (s *Service) RecordVisible(id uuid.UUID, at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -181,6 +193,7 @@ func (s *Service) RecordVisible(id uuid.UUID, at time.Time) {
 	}
 }
 
+// Stop withdraws local readiness and waits for the worker to release its lease.
 func (s *Service) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	cancel, done := s.cancel, s.done

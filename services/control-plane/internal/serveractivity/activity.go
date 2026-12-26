@@ -10,6 +10,7 @@ import (
 	"time"
 )
 
+// ErrMembershipIncarnationChanged means the expected membership ended or was replaced.
 var ErrMembershipIncarnationChanged = errors.New("server membership incarnation changed")
 
 // RecordCurrentTx locks the current membership and advances its aggregate
