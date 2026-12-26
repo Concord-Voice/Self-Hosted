@@ -55,6 +55,17 @@ elif kind == 'sudo':
         active_checks = sum(1 for line in pathlib.Path(os.environ['ENGINE_TRACE']).read_text().splitlines()
                             if json.loads(line) == [kind, args])
         if mode == 'inactive' or (mode in ('inactive-before-restart', 'restart-fail') and active_checks == 1): sys.exit(42)
+elif kind == 'go':
+    if args[:3] != ['run', './cmd/natstest-gen', '--output'] or len(args) != 4:
+        sys.exit(42)
+    output = pathlib.Path(args[3])
+    if output.resolve() != pathlib.Path(os.environ['ENGINE_TRACE']).resolve().parent / '.dev/nats':
+        sys.exit(42)
+    for name in ('ca/ca.crt', 'server/cert.pem', 'server/key.pem', 'control-plane/nkey.seed',
+                 'control-plane/nkey.pub', 'media-plane/nkey.pub', 'ops-agent/nkey.pub', 'bus_mac_keyring'):
+        path = output / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('fixture-' + name.replace('/', '-'))
 elif kind == 'docker':
     if args == ['context', 'show']: print('remote' if mode == 'remote-context' else 'default')
     elif args[:1] == ['version']:
@@ -84,7 +95,7 @@ class RunnerEngine(unittest.TestCase):
             p = Path(temporary)
             trace = p / "trace"
             trace.touch()
-            for name in ("sudo", "curl", "gpg", "dpkg", "lsb_release", "docker", "sleep"):
+            for name in ("sudo", "curl", "gpg", "dpkg", "lsb_release", "docker", "sleep", "go"):
                 command = p / name
                 command.write_text(DOUBLE)
                 command.chmod(0o755)
@@ -93,6 +104,15 @@ class RunnerEngine(unittest.TestCase):
                    "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}
             for name in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"):
                 env.pop(name, None)
+            if script.name == "start-control-plane-services.sh":
+                # Run the real startup and admission scripts against isolated process doubles.
+                # Never overwrite a developer's .dev/nats or the enclosing job environment.
+                (p / "services/control-plane").mkdir(parents=True)
+                (p / "scripts/ci").mkdir(parents=True)
+                for source in (script, script.with_name("require-docker-engine.sh")):
+                    (p / "scripts/ci" / source.name).write_bytes(source.read_bytes())
+                script = p / "scripts/ci" / script.name
+                env["GITHUB_ENV"] = str(p / "job-env")
             env.update(environment or {})
             result = subprocess.run(["bash", str(script)], env=env, capture_output=True, cwd=ROOT)
             calls = [json.loads(line) for line in trace.read_text().splitlines()]
@@ -196,16 +216,26 @@ class RunnerEngine(unittest.TestCase):
         self.assertEqual(docker[0], ["version", "--format", "{{.Server.Version}}"])
         starts = [args for args in docker if args[:1] == ["run"]]
         self.assertEqual(len(starts), 3)
-        for args, name, image, port, health in zip(starts,
-                ("postgres", "redis", "nats"), ("postgres:16-alpine", "redis:8-alpine", "nats:2-alpine"),
-                (5432, 6379, 4222), ("pg_isready -U concord -d concord_test", "redis-cli ping", "nc -z 127.0.0.1 4222 || exit 1")):
+        services = (
+            ("postgres", "postgres:16-alpine", 5432, "pg_isready -U concord -d concord_test",
+             ["-c", "max_connections=250", "-c", "fsync=off"]),
+            ("redis", "redis:8-alpine", 6379, "redis-cli ping", []),
+            ("nats", "nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a",
+             4222, "wget -q --spider http://127.0.0.1:8222/healthz || exit 1",
+             ["-js", "-c", "/etc/nats/nats-server.conf"]),
+        )
+        for args, (name, image, port, health, command) in zip(starts, services):
             self.assertEqual(args[args.index("--name") + 1], "concord-ci-" + name)
-            # Postgres takes server flags after the image (start-control-plane-services.sh).
-            self.assertEqual(args[args.index(image) + 1:],
-                             ["-c", "max_connections=250", "-c", "fsync=off"] if name == "postgres" else [])
+            self.assertEqual(args[-len(command) - 1:], [image, *command])
             self.assertIn("127.0.0.1:" + str(port) + ":" + str(port), args)
             self.assertEqual(args[args.index("--health-cmd") + 1], health)
         self.assertIn("POSTGRES_DB=concord_test", starts[0])
+        mounts = [value.split(":", 1)[1] for flag, value in zip(starts[2], starts[2][1:]) if flag == "-v"]
+        self.assertCountEqual(mounts, ["/etc/nats/nats-server.conf:ro", "/etc/nats/tls/ca.crt:ro",
+                                      "/etc/nats/tls/server/cert.pem:ro", "/etc/nats/tls/server/key.pem:ro"])
+        for role in ("control-plane", "media-plane", "ops-agent"):
+            name = role.upper().replace("-", "_")
+            self.assertIn(f"NATS_{name}_NKEY_PUBLIC=fixture-{role}-nkey.pub", starts[2])
         self.assertEqual([args[-1] for args in docker if args[:1] == ["inspect"]],
                          ["concord-ci-postgres", "concord-ci-redis", "concord-ci-nats"])
         result, calls = self.execute("service-starting", script=script)
