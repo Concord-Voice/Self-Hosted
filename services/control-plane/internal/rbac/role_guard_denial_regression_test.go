@@ -269,7 +269,7 @@ func TestRoleMutationDenial_StatusDoesNotDiscloseVoiceOccupancy(t *testing.T) {
 	// A second, independent server on the same router, over the fan-out bound.
 	busy := newDenialServerOn(t, quiet.ts, quiet.probe)
 	busy.seedOccupiedVoiceChannels(t, presenceCaptureFanOutBound+1)
-	logs := quiet.ts.CaptureLogs(t)
+	_ = quiet.ts.CaptureLogs(t)
 
 	// SELF-VALIDATION, so "both are 403" can never be vacuously true. An
 	// AUTHORIZED mutation still sees the bound: the owner's edit succeeds on the
@@ -282,11 +282,9 @@ func TestRoleMutationDenial_StatusDoesNotDiscloseVoiceOccupancy(t *testing.T) {
 	require.Equal(t, http.StatusOK, quietOwner.Code, "body: %s", quietOwner.Body.String())
 	busyOwner := busy.ts.DoRequest("PATCH", rolePath(busy.serverID, busy.belowRole),
 		map[string]interface{}{"name": "owner-high"}, testhelpers.AuthHeaders(busy.owner.AccessToken))
-	require.Equal(t, http.StatusInternalServerError, busyOwner.Code,
-		"the fan-out bound must actually be crossed for this test to mean anything; body: %s",
+	require.Equal(t, http.StatusOK, busyOwner.Code,
+		"chunked capture must allow owner role updates past 64 occupied voice channels; body: %s",
 		busyOwner.Body.String())
-	require.Contains(t, logs.String(), "capture_channel_limit",
-		"and it must be the capture bound that refused it, not some other failure")
 
 	quietRec := quiet.actorRequest("PATCH", rolePath(quiet.serverID, quiet.aboveRole),
 		map[string]interface{}{"name": "probe-low"})
@@ -389,7 +387,7 @@ func TestRoleMutationDenial_MFAMaskAppliesInPreCheck(t *testing.T) {
 	// bound, which is what makes the denial's identical status load-bearing
 	// below rather than a coincidence of two requests that never reached
 	// PrepareCapture at all.
-	logs := quiet.ts.CaptureLogs(t)
+	_ = quiet.ts.CaptureLogs(t)
 	quietOwnerTarget := quiet.ts.CreateTestUser(t, "o1qo"+uuid.New().String()[:6])
 	quiet.ts.AddMemberToServer(t, quiet.serverID, quietOwnerTarget.ID, "member")
 	quietOwnerRole := quiet.ts.CreateTestRole(t, quiet.serverID, "o1qorole"+uuid.New().String()[:8],
@@ -404,15 +402,13 @@ func TestRoleMutationDenial_MFAMaskAppliesInPreCheck(t *testing.T) {
 		denialTargetBelow, 0)
 	busyOwnerRec := busy.ts.DoRequest("POST", assignRolePath(busy.serverID, busyOwnerTarget.ID),
 		map[string]interface{}{"role_id": busyOwnerRole}, testhelpers.AuthHeaders(busy.owner.AccessToken))
-	require.Equal(t, http.StatusInternalServerError, busyOwnerRec.Code,
-		"the fan-out bound must actually be crossed for this test to mean anything; body: %s",
+	require.Equal(t, http.StatusOK, busyOwnerRec.Code,
+		"chunked capture must allow owner role mutations past 64 occupied voice channels; body: %s",
 		busyOwnerRec.Body.String())
-	require.Contains(t, logs.String(), "capture_channel_limit",
-		"and it must be the capture bound that refused it, not some other failure")
 
 	// Reset the capture: only the two UNENROLLED actor requests below may
 	// appear in it. If PrepareCapture ran for either, this line proves it.
-	logs = quiet.ts.CaptureLogs(t)
+	logs := quiet.ts.CaptureLogs(t)
 
 	quietRec := quiet.actorRequest("POST", assignRolePath(quiet.serverID, quietTarget.ID),
 		map[string]interface{}{"role_id": quietBanRole})

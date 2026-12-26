@@ -356,7 +356,7 @@ func TestExecutor_PrepareCapture_ChannelLimitExceeded_FailsClosed(t *testing.T) 
 	)
 	defer executor.Close()
 
-	channelIDs := make([]string, presenceCaptureMaxChannels+1)
+	channelIDs := make([]string, presenceCaptureMaxTotal+1)
 	for i := range channelIDs {
 		channelIDs[i] = uuid.New().String()
 	}
