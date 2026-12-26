@@ -1398,10 +1398,8 @@ func (h *Handler) reconcileOwnershipPostCommit(
 
 func (h *Handler) reconcileOwnershipCacheAndVoice(serverID, fromUserID, toUserID string) {
 	if h.cache != nil {
-		for _, userID := range []string{fromUserID, toUserID} {
-			if err := h.cache.Invalidate(context.Background(), serverID, userID); err != nil {
-				h.log.Error("ownership permission-cache invalidation failed", "failure_class", "ownership_cache_invalidation")
-			}
+		if err := h.cache.BumpServer(context.Background(), serverID); err != nil {
+			h.log.Error("ownership permission-cache generation bump failed", "failure_class", "ownership_cache_invalidation", "error", err)
 		}
 	}
 	h.recheckVoiceBothParties(serverID, fromUserID, toUserID)

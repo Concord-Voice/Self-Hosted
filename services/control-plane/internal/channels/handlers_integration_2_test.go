@@ -1175,13 +1175,13 @@ func TestValidateEpochsAllPaths(t *testing.T) {
 		var allRoleID string
 		require.NoError(t, ts.DB.QueryRow(`SELECT id FROM roles WHERE server_id = $1 AND is_default = TRUE`, serverID).Scan(&allRoleID))
 		ts.CreateChannelOverride(t, channelID, "role", allRoleID, 0, int64(rbac.PermViewTextChannels))
-		require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
+		require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpServer(context.Background(), serverID))
 		t.Cleanup(func() {
 			_, cleanupErr := ts.DB.Exec(`DELETE FROM key_revocations WHERE channel_id = $1`, channelID)
 			require.NoError(t, cleanupErr)
 			_, cleanupErr = ts.DB.Exec(`DELETE FROM channel_permission_overrides WHERE channel_id = $1`, channelID)
 			require.NoError(t, cleanupErr)
-			require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
+			require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpServer(context.Background(), serverID))
 		})
 
 		w := ts.DoRequest("POST", pathValidateEpochs, map[string]interface{}{

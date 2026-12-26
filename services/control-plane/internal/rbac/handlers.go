@@ -278,12 +278,11 @@ func (h *Handler) withStableSyncedCategoryAuthority(
 func (h *Handler) completeAmbiguousCategoryOverrideCommit(ctx context.Context, serverID string, channelIDs []string) {
 	safeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	h.logIfErr("ambiguous category override generation bump",
+		h.resolver.PublishPermissionInputChange(safeCtx, ServerPermissionChange(serverID)))
 	for _, id := range channelIDs {
 		if id == "" {
 			continue
-		}
-		if err := h.resolver.InvalidateChannel(safeCtx, serverID, id); err != nil {
-			h.log.Error("ambiguous category override cache invalidate", "error", err, "server_id", serverID, "channel_id", id)
 		}
 		h.recheckVoiceChannel(serverID, id)
 		h.revalidateChannelSubscribers(serverID, id)
@@ -318,14 +317,14 @@ func (h *Handler) FailClosedChannelAuthorityMutation(ctx context.Context, server
 func (h *Handler) invalidateAmbiguousRolePermissionCache(ctx context.Context, serverID string, userID *string) {
 	safeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	var err error
+	var ch PermissionInputChange
 	if userID == nil {
-		err = h.cache.InvalidateServer(safeCtx, serverID)
+		ch = ServerPermissionChange(serverID)
 	} else {
-		err = h.cache.Invalidate(safeCtx, serverID, *userID)
+		ch = UserPermissionChange(serverID, *userID)
 	}
-	if err != nil {
-		h.log.Error("ambiguous role permission cache invalidate", "error", err, "server_id", serverID)
+	if err := h.resolver.PublishPermissionInputChange(safeCtx, ch); err != nil {
+		h.log.Error("ambiguous role permission generation bump", "error", err, "server_id", serverID)
 	}
 }
 
@@ -1041,7 +1040,7 @@ func roleInsertError(err error) error {
 func (h *Handler) announceRoleCreated(
 	c *gin.Context, serverID, userID, roleID string, req CreateRoleRequest, role Role, shifted bool,
 ) {
-	h.logIfErr(logMsgCacheInvalidateFailed, h.cache.InvalidateServer(c.Request.Context(), serverID))
+	h.logIfErr(logMsgCacheInvalidateFailed, h.resolver.PublishPermissionInputChange(c.Request.Context(), ServerPermissionChange(serverID)))
 
 	if h.audit != nil {
 		h.logAudit(c.Request.Context(), serverID, &userID, "role_created", "role", &roleID,
@@ -1204,7 +1203,7 @@ func (h *Handler) runRoleUpdate(
 func (h *Handler) completeRoleUpdate(
 	ctx context.Context, serverID string, wrotePermissions bool, plan PresenceRecheckPlan, mutation ChannelAuthorityMutation,
 ) {
-	h.logIfErr(logMsgCacheInvalidateFailed, h.cache.InvalidateServer(ctx, serverID))
+	h.logIfErr(logMsgCacheInvalidateFailed, h.resolver.PublishPermissionInputChange(ctx, ServerPermissionChange(serverID)))
 	if wrotePermissions {
 		h.CompleteChannelAuthorityMutationWithRotations(ctx, serverID, mutation.ChannelIDs, plan, mutation.Rotations, mutation.DeniedByChannel)
 		return
@@ -1557,7 +1556,7 @@ func (h *Handler) DeleteRole(c *gin.Context) {
 	}
 	h.settleRoleGate(c.Request.Context(), outcome, confirm, userID)
 	// Invalidate cache
-	h.logIfErr(logMsgCacheInvalidateFailed, h.cache.InvalidateServer(c.Request.Context(), serverID))
+	h.logIfErr(logMsgCacheInvalidateFailed, h.resolver.PublishPermissionInputChange(c.Request.Context(), ServerPermissionChange(serverID)))
 	h.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, mutation.ChannelIDs, mutation.Plan, mutation.Rotations, mutation.DeniedByChannel)
 
 	// Audit log
@@ -1884,7 +1883,7 @@ func (h *Handler) ReorderRoles(c *gin.Context) {
 		return
 	}
 
-	h.logIfErr(logMsgCacheInvalidateFailed, h.cache.InvalidateServer(c.Request.Context(), serverID))
+	h.logIfErr(logMsgCacheInvalidateFailed, h.resolver.PublishPermissionInputChange(c.Request.Context(), ServerPermissionChange(serverID)))
 
 	if h.audit != nil {
 		h.logAudit(c.Request.Context(), serverID, &userID, "roles_reordered", "role", nil,
@@ -2340,7 +2339,7 @@ func (h *Handler) AssignRole(c *gin.Context) {
 	}
 
 	// Invalidate cache
-	h.logIfErr(logMsgCacheInvalidateFailed, h.cache.Invalidate(c.Request.Context(), serverID, targetUserID))
+	h.logIfErr(logMsgCacheInvalidateFailed, h.resolver.PublishPermissionInputChange(c.Request.Context(), UserPermissionChange(serverID, targetUserID)))
 	h.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, mutation.ChannelIDs, mutation.Plan, mutation.Rotations, mutation.DeniedByChannel)
 
 	// Audit log
@@ -2462,7 +2461,7 @@ func (h *Handler) UnassignRole(c *gin.Context) {
 	}
 
 	// Invalidate cache
-	h.logIfErr(logMsgCacheInvalidateFailed, h.cache.Invalidate(c.Request.Context(), serverID, targetUserID))
+	h.logIfErr(logMsgCacheInvalidateFailed, h.resolver.PublishPermissionInputChange(c.Request.Context(), UserPermissionChange(serverID, targetUserID)))
 	h.CompleteChannelAuthorityMutationWithRotations(c.Request.Context(), serverID, mutation.ChannelIDs, mutation.Plan, mutation.Rotations, mutation.DeniedByChannel)
 
 	// Audit log
@@ -2929,7 +2928,7 @@ func (h *Handler) completeChannelOverrideWrite(ctx context.Context, req channelO
 		h.CompleteChannelAuthorityMutationWithRotations(ctx, req.serverID, []string{req.channelID}, plan, state.ordinaryRotations, state.ordinaryDeniedByChannel)
 		return
 	}
-	if err := h.cache.InvalidateChannel(ctx, req.serverID, req.channelID); err != nil {
+	if err := h.resolver.PublishPermissionInputChange(ctx, ServerPermissionChange(req.serverID)); err != nil {
 		h.log.Error("Failed to invalidate channel permissions", "error", err, "server_id", req.serverID, "channel_id", req.channelID)
 	}
 	h.recheckVoiceChannel(req.serverID, req.channelID)
@@ -3787,7 +3786,7 @@ func (h *Handler) completeSupersededTemporaryGrant(
 ) {
 	safeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := h.resolver.InvalidateChannel(safeCtx, serverID, channelID); err != nil {
+	if err := h.resolver.PublishPermissionInputChange(safeCtx, ServerPermissionChange(serverID)); err != nil {
 		h.log.Error("superseded temporary grant cache invalidate", "error", err, "server_id", serverID, "channel_id", channelID)
 	}
 	h.recheckVoiceChannel(serverID, channelID)
@@ -3843,7 +3842,7 @@ func (h *Handler) completeSupersededTemporaryGrant(
 func (h *Handler) completeAmbiguousSupersededTemporaryGrant(ctx context.Context, serverID, channelID string) {
 	safeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := h.resolver.InvalidateChannel(safeCtx, serverID, channelID); err != nil {
+	if err := h.resolver.PublishPermissionInputChange(safeCtx, ServerPermissionChange(serverID)); err != nil {
 		h.log.Error("ambiguous superseded temporary grant cache invalidate", "error", err, "server_id", serverID, "channel_id", channelID)
 	}
 	h.recheckVoiceChannel(serverID, channelID)
@@ -5007,10 +5006,10 @@ func ReplaceCategoryOverridesForChannelsTx(ctx context.Context, tx *sql.Tx, cate
 // set captured under the visibility lock. Re-querying group membership here can
 // miss a child that moved out after commit but received the permission rewrite.
 func (h *Handler) invalidateSyncedChannelCaches(ctx context.Context, serverID string, channelIDs []string) {
+	if err := h.resolver.PublishPermissionInputChange(ctx, ServerPermissionChange(serverID)); err != nil {
+		h.log.Error("bump synced channel permission generation", "error", err, "server_id", serverID)
+	}
 	for _, channelID := range channelIDs {
-		if err := h.cache.InvalidateChannel(ctx, serverID, channelID); err != nil {
-			h.log.Error("invalidate synced channel cache", "error", err, "server_id", serverID, "channel_id", channelID)
-		}
 		h.recheckVoiceChannel(serverID, channelID)
 		h.revalidateChannelSubscribers(serverID, channelID)
 	}

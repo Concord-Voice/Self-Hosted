@@ -280,7 +280,7 @@ func TestCreateChannelRequiresCreatorView(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, creator.ID, roleMember)
 	_, err := ts.DB.Exec(`UPDATE roles SET permissions = $2 WHERE server_id = $1 AND is_default = TRUE`, serverID, int64(rbac.PermManageChannels))
 	require.NoError(t, err)
-	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
+	require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpServer(context.Background(), serverID))
 
 	w := ts.DoRequest("POST", pathChannels, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyServerID: serverID,
@@ -652,7 +652,7 @@ func TestGetChannelKeys_HiddenChannelDeniedToMember(t *testing.T) {
 	// the RBAC permission cache the way the production override handler does
 	// (internal/rbac/handlers.go), so invalidate it here to reflect the deny —
 	// otherwise the stale cache entry masks the CV-CAN-005 gate.
-	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
+	require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpServer(context.Background(), serverID))
 
 	w := ts.DoRequest("GET", pathChannelsPrefix+channelID+pathKeys, nil, testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code, "view-denied member must not fetch channel keys")
@@ -673,7 +673,7 @@ func TestGetChannelKeys_HiddenChannelDeniedWithUppercaseID(t *testing.T) {
 	var allRoleID string
 	require.NoError(t, ts.DB.QueryRow(`SELECT id FROM roles WHERE server_id = $1 AND is_default = TRUE`, serverID).Scan(&allRoleID))
 	ts.CreateChannelOverride(t, channelID, "role", allRoleID, 0, int64(rbac.PermViewTextChannels))
-	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
+	require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpServer(context.Background(), serverID))
 
 	w := ts.DoRequest("GET", pathChannelsPrefix+strings.ToUpper(channelID)+pathKeys, nil, testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusForbidden, w.Code,
@@ -760,7 +760,7 @@ func TestDistributeChannelKeys_CallerDeniedViewForbidden(t *testing.T) {
 	var allRoleID string
 	require.NoError(t, ts.DB.QueryRow(`SELECT id FROM roles WHERE server_id = $1 AND is_default = TRUE`, serverID).Scan(&allRoleID))
 	ts.CreateChannelOverride(t, channelID, "role", allRoleID, 0, int64(rbac.PermViewTextChannels))
-	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
+	require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpServer(context.Background(), serverID))
 
 	w := ts.DoRequest("POST", pathChannelsPrefix+strings.ToUpper(channelID)+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
@@ -780,7 +780,7 @@ func TestRequestRewrap_HiddenChannelDeniedMemberNoOracle(t *testing.T) {
 	var allRoleID string
 	require.NoError(t, ts.DB.QueryRow(`SELECT id FROM roles WHERE server_id = $1 AND is_default = TRUE`, serverID).Scan(&allRoleID))
 	ts.CreateChannelOverride(t, channelID, "role", allRoleID, 0, int64(rbac.PermViewTextChannels))
-	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
+	require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpServer(context.Background(), serverID))
 
 	hidden := ts.DoRequest("POST", "/api/v1/e2ee/keys/"+strings.ToUpper(channelID)+"/rewrap", nil, testhelpers.AuthHeaders(member.AccessToken))
 	assert.Equal(t, http.StatusNotFound, hidden.Code, "hidden channel must not be distinguishable via 403")
@@ -816,7 +816,7 @@ func TestDistributeUnifiedKeys_HiddenChannelNoViewNoOracle(t *testing.T) {
 
 	// Deny view for the member via a user override, then invalidate RBAC cache.
 	ts.CreateChannelOverride(t, channelID, "user", member.ID, 0, int64(rbac.PermViewTextChannels))
-	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
+	require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpServer(context.Background(), serverID))
 
 	hidden := ts.DoRequest("POST", pathE2EEKeys+strings.ToUpper(channelID), ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},
@@ -875,7 +875,7 @@ func TestGetPendingKeyRequests_CallerDeniedViewHidesQueue(t *testing.T) {
 	// Deny view for the caller only (user override → priority over the default role),
 	// leaving the requester's view intact so this isolates the caller-side gate.
 	ts.CreateChannelOverride(t, channelID, "user", caller.ID, 0, int64(rbac.PermViewTextChannels))
-	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
+	require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpServer(context.Background(), serverID))
 
 	w := ts.DoRequest("GET", "/api/v1/e2ee/pending-keys", nil, testhelpers.AuthHeaders(caller.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
@@ -931,7 +931,7 @@ func TestDistributeChannelKeys_TransactionRecheckFailsClosedOnViewCheckError(t *
 	target := ts.CreateTestUser(t, "distskiperr")
 	ts.AddMemberToServer(t, serverID, target.ID, roleMember)
 
-	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
+	require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpServer(context.Background(), serverID))
 
 	withRenamedTable(t, ts, "roles", func() {
 		w := ts.DoRequest("POST", pathChannelsPrefix+channelID+pathKeys, ts.WithWrappedKeyVersions(t, map[string]interface{}{
@@ -1653,7 +1653,7 @@ func TestDistributeChannelKeys_ExplicitVersionDoesNotRevealHiddenChannel(t *test
 	var allRoleID string
 	require.NoError(t, ts.DB.QueryRow(`SELECT id FROM roles WHERE server_id = $1 AND is_default = TRUE`, serverID).Scan(&allRoleID))
 	ts.CreateChannelOverride(t, channelID, "role", allRoleID, 0, int64(rbac.PermViewTextChannels))
-	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
+	require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpServer(context.Background(), serverID))
 
 	body := ts.WithWrappedKeyVersions(t, map[string]interface{}{
 		keyWrappedKeys: map[string]string{owner.ID: testhelpers.ValidCiphertext()},

@@ -35,7 +35,7 @@ func TestAutoEnroll_DeniedMemberGetsNoPendingRow(t *testing.T) {
 	ts.AddMemberToServer(t, serverID, denied.ID, roleMember)
 	ts.AddMemberToServer(t, serverID, allowed.ID, roleMember)
 	ts.CreateChannelOverride(t, channelID, "user", denied.ID, 0, int64(rbac.PermViewTextChannels))
-	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
+	require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpServer(context.Background(), serverID))
 
 	deniedFetch := ts.DoRequest("GET", "/api/v1/e2ee/keys/"+channelID, nil, testhelpers.AuthHeaders(denied.AccessToken))
 	assert.Equal(t, http.StatusNotFound, deniedFetch.Code, "body: %s", deniedFetch.Body.String())

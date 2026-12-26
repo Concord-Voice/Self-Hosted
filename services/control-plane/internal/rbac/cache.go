@@ -16,29 +16,13 @@ import (
 // to avoid expensive database queries on every permission check.
 // Cache TTL: 5 minutes (balance between consistency and performance)
 //
-// Generation tags (#3453). Every cached value carries the user generation
+// Generation tags and fences. Every cached value carries the user generation
 // (permgen:u:{userID}) and the server generation (permgen:s:{serverID}) that
-// were current BEFORE the compute that produced it began. The invariant:
-//
-//   - a read serves a value only when both generations exist and equal the
-//     value's tags, all three keys read in ONE MGET;
-//   - a value is written only with tags read before its compute started;
-//   - a writer that bumps does so AFTER its commit.
-//
-// So a bump that lands after the tag read makes the value's tags stale and it
-// is never served, and a bump that lands before the tag read means the commit
-// preceded the compute, which therefore saw it. For a bumping writer every
-// interleaving ends in a miss or a correct value. What breaks it: reading the
-// tags after the compute, serving a value without comparing its tags, bumping
-// before commit, or making a generation predictable.
-//
-// Only two writers bump today: the MFA factor hooks (user generation) and the
-// server's MFA-enforcement toggle (server generation). Role, membership and
-// override writers still DELETE entries through Invalidate, InvalidateServer
-// and InvalidateChannel, and so keep the pre-#3453 residual: a compute already
-// in flight when they commit can republish the value they replaced, for up to
-// the 5-minute TTL. Moving them onto bumps closes that too, and is a separate
-// change.
+// were current BEFORE the compute that produced it began. Every role,
+// membership, override, and MFA writer bumps its generation AFTER commit via
+// Resolver.PublishPermissionInputChange / PublishUserMFAChange /
+// PublishServerMFAChange. Step-up graces use separate MFA-only generations
+// (permgen:mu / permgen:ms) so routine permission changes do not re-prompt.
 //
 // Generations are 64 random bits, NEVER a counter. A generation that
 // disappears (TTL, eviction, Redis loss) and is re-seeded must not equal the
@@ -199,28 +183,54 @@ func (c *PermissionCache) bump(ctx context.Context, key string) error {
 // (Codex review of #3454). The values are deleted too so they stop holding
 // memory; if that half fails they are already unreadable, and the error is
 // still returned for the caller to log.
-func (c *PermissionCache) DropUserGeneration(ctx context.Context, userID string) error {
-	if err := c.redis.Unlink(ctx, permgen.UserKey(userID)).Err(); err != nil {
+// BumpUserWithMFA replaces both the user's permission generation and MFA-only
+// grace generation atomically in one MULTI/EXEC transaction.
+func (c *PermissionCache) BumpUserWithMFA(ctx context.Context, userID string) error {
+	return c.bumpPair(ctx, permgen.UserKey(userID), permgen.MFAUserKey(userID))
+}
+
+// BumpServerWithMFA replaces both the server's permission generation and
+// MFA-only grace generation atomically in one MULTI/EXEC transaction.
+func (c *PermissionCache) BumpServerWithMFA(ctx context.Context, serverID string) error {
+	return c.bumpPair(ctx, permgen.ServerKey(serverID), permgen.MFAServerKey(serverID))
+}
+
+func (c *PermissionCache) bumpPair(ctx context.Context, keyA, keyB string) error {
+	genA, err := permgen.New()
+	if err != nil {
 		return err
 	}
-	return c.InvalidateUser(ctx, userID)
+	genB, err := permgen.New()
+	if err != nil {
+		return err
+	}
+	_, err = c.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.Set(ctx, keyA, genA, permgen.TTL)
+		pipe.Set(ctx, keyB, genB, permgen.TTL)
+		return nil
+	})
+	return err
+}
+
+func (c *PermissionCache) DropUserGeneration(ctx context.Context, userID string) error {
+	if err := c.redis.Unlink(ctx, permgen.UserKey(userID), permgen.MFAUserKey(userID)).Err(); err != nil {
+		return err
+	}
+	return c.invalidateUser(ctx, userID)
 }
 
 // DropServerGeneration is BumpServer's fallback, DropUserGeneration's
 // counterpart for the server generation and every value cached on serverID.
 func (c *PermissionCache) DropServerGeneration(ctx context.Context, serverID string) error {
-	if err := c.redis.Unlink(ctx, permgen.ServerKey(serverID)).Err(); err != nil {
+	if err := c.redis.Unlink(ctx, permgen.ServerKey(serverID), permgen.MFAServerKey(serverID)).Err(); err != nil {
 		return err
 	}
-	return c.InvalidateServer(ctx, serverID)
+	return c.invalidateServer(ctx, serverID)
 }
 
-// InvalidateUser deletes every cached value for userID across all servers:
-// perm:*:{userID} and perm:*:{userID}:*. DropUserGeneration, the fallback for a
-// failed BumpUser, runs it after deleting the generation. A pattern can
-// over-match only keys whose ids collide, which costs a recompute and nothing
-// else.
-func (c *PermissionCache) InvalidateUser(ctx context.Context, userID string) error {
+// invalidateUser deletes every cached value for userID across all servers
+// (fallback-only, called by DropUserGeneration after unlinking generations).
+func (c *PermissionCache) invalidateUser(ctx context.Context, userID string) error {
 	userID = permgen.CanonicalID(userID)
 	return c.scanAndUnlink(ctx, "perm:*:"+userID, "perm:*:"+userID+":*")
 }
@@ -264,35 +274,8 @@ func redisString(v any) string {
 	return s
 }
 
-// Invalidate removes cached permissions for a user (called after role changes)
-func (c *PermissionCache) Invalidate(ctx context.Context, serverID, userID string) error {
-	// Delete server-level key directly
-	serverKey := c.cacheKey(serverID, userID, "")
-
-	// SCAN for channel-level keys: perm:{serverID}:{userID}:{channelID}
-	pattern := fmt.Sprintf("perm:%s:%s:*", permgen.CanonicalID(serverID), permgen.CanonicalID(userID))
-	keys := []string{serverKey}
-	iter := c.redis.Scan(ctx, 0, pattern, 100).Iterator()
-	for key := range iter.Vals(ctx) {
-		keys = append(keys, key)
-	}
-	if err := iter.Err(); err != nil {
-		return err
-	}
-
-	// Batch delete all keys in one round-trip
-	if len(keys) > 0 {
-		return c.redis.Unlink(ctx, keys...).Err()
-	}
-	return nil
-}
-
-// InvalidateServer removes all cached permissions for a server (called after role/permission changes)
-func (c *PermissionCache) InvalidateServer(ctx context.Context, serverID string) error {
+// invalidateServer removes all cached permissions for a server (fallback-only,
+// called by DropServerGeneration after unlinking generations).
+func (c *PermissionCache) invalidateServer(ctx context.Context, serverID string) error {
 	return c.scanAndUnlink(ctx, fmt.Sprintf("perm:%s:*", permgen.CanonicalID(serverID)))
-}
-
-// InvalidateChannel removes cached permissions for a channel (called after channel permission overrides change)
-func (c *PermissionCache) InvalidateChannel(ctx context.Context, serverID, channelID string) error {
-	return c.scanAndUnlink(ctx, fmt.Sprintf("perm:%s:*:%s", permgen.CanonicalID(serverID), permgen.CanonicalID(channelID)))
 }

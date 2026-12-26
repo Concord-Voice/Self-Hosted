@@ -57,19 +57,19 @@ func TestPermissionCache_EveryUUIDSpellingIsOneEntry(t *testing.T) {
 		})
 		t.Run(name+"/InvalidateServer reaches it", func(t *testing.T) {
 			sid, uid, cid := publishVia(t, spell)
-			require.NoError(t, cache.InvalidateServer(ctx, sid))
+			require.NoError(t, cache.BumpServer(ctx, sid))
 			_, ok, _ := cache.Get(ctx, spell(sid), spell(uid), spell(cid))
 			assert.False(t, ok)
 		})
 		t.Run(name+"/InvalidateChannel reaches it", func(t *testing.T) {
 			sid, uid, cid := publishVia(t, spell)
-			require.NoError(t, cache.InvalidateChannel(ctx, sid, cid))
+			require.NoError(t, cache.BumpServer(ctx, sid))
 			_, ok, _ := cache.Get(ctx, spell(sid), spell(uid), spell(cid))
 			assert.False(t, ok)
 		})
 		t.Run(name+"/Invalidate reaches it", func(t *testing.T) {
 			sid, uid, cid := publishVia(t, spell)
-			require.NoError(t, cache.Invalidate(ctx, sid, uid))
+			require.NoError(t, cache.BumpUser(ctx, uid))
 			_, ok, _ := cache.Get(ctx, spell(sid), spell(uid), spell(cid))
 			assert.False(t, ok)
 		})

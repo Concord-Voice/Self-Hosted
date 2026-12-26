@@ -1329,7 +1329,7 @@ func (h *Handler) execRemovalTx(ctx context.Context, serverID, targetUserID, act
 func (h *Handler) invalidateMemberPermissions(serverID, userID, action string) {
 	ctx, cancel := context.WithTimeout(context.Background(), permissionCacheInvalidationTimeout)
 	defer cancel()
-	if err := h.resolver.InvalidateUser(ctx, serverID, userID); err != nil {
+	if err := h.resolver.PublishPermissionInputChange(ctx, rbac.UserPermissionChange(serverID, userID)); err != nil {
 		h.log.Error("Failed to invalidate member permissions", "error", err, "server_id", serverID, "user_id", userID, "action", action)
 	}
 }

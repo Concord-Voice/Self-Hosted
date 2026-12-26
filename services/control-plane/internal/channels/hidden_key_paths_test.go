@@ -23,7 +23,7 @@ import (
 func denyViewForUser(t *testing.T, ts *testhelpers.TestServer, serverID, channelID, userID string) {
 	t.Helper()
 	ts.CreateChannelOverride(t, channelID, "user", userID, 0, int64(rbac.PermViewTextChannels))
-	require.NoError(t, rbac.NewPermissionCache(ts.Redis).InvalidateServer(context.Background(), serverID))
+	require.NoError(t, rbac.NewPermissionCache(ts.Redis).BumpServer(context.Background(), serverID))
 }
 
 func TestGetUnifiedKeys_HiddenChannelMatchesUnknownContext(t *testing.T) {

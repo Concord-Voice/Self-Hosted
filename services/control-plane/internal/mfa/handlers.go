@@ -158,7 +158,7 @@ type ProofLoginCompleter interface {
 // rbac.PresenceRecheck / VoiceEnforcer precedent), so mfa does not import rbac;
 // *rbac.Resolver satisfies it.
 type PermissionInvalidator interface {
-	BumpUserPermissionGeneration(ctx context.Context, userID string) error
+	PublishUserMFAChange(ctx context.Context, userID string) error
 }
 
 // PermissionChangeNotifier tells a user's own connected clients that their
@@ -312,7 +312,7 @@ func (h *Handler) invalidatePermissionState(ctx context.Context, userID string) 
 		return
 	}
 	ctx = context.WithoutCancel(ctx)
-	if err := h.permissions.BumpUserPermissionGeneration(ctx, userID); err != nil {
+	if err := h.permissions.PublishUserMFAChange(ctx, userID); err != nil {
 		h.log.Error("Failed to invalidate cached permissions after an MFA factor change",
 			"failure_class", "perm_generation_bump", "error", err)
 	}
