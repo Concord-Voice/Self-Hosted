@@ -75,6 +75,10 @@ func (h *Handler) runModerationTx(
 	}()
 
 	receipt, ok, err := fn(ctx, tx)
+	if errors.Is(err, rbac.ErrAuthorizedWriteDenied) || errors.Is(err, rbac.ErrNotMember) {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		return false
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		c.JSON(http.StatusNotFound, gin.H{"error": notFoundMsg})
 		return false
@@ -100,6 +104,7 @@ type moderationExecAudit struct {
 	serverID     string
 	actorID      string
 	targetUserID string
+	requiredPerm rbac.Permission
 	query        string
 	action       string
 	notFoundMsg  string
@@ -107,11 +112,21 @@ type moderationExecAudit struct {
 }
 
 // runModerationExecAudit runs a single-row ExecContext inside runModerationTx,
-// maps zero affected rows to sql.ErrNoRows (404 notFoundMsg), and records the
-// corresponding member audit row in the same transaction.
+// optionally re-checking requiredPerm against the database inside the locked
+// transaction, maps zero affected rows to sql.ErrNoRows (404 notFoundMsg), and
+// records the corresponding member audit row in the same transaction.
 func (h *Handler) runModerationExecAudit(c *gin.Context, req moderationExecAudit) bool {
 	return h.runModerationTx(c, req.serverID, req.actorID, req.targetUserID, req.notFoundMsg, req.failMsg,
 		func(ctx context.Context, tx *sql.Tx) (rbac.AuditReceipt, bool, error) {
+			if req.requiredPerm != 0 {
+				actorPerms, err := h.resolver.ResolveServerPermissionsTx(ctx, tx, req.serverID, req.actorID)
+				if err != nil {
+					return rbac.AuditReceipt{}, false, err
+				}
+				if !actorPerms.Has(req.requiredPerm) {
+					return rbac.AuditReceipt{}, false, rbac.ErrAuthorizedWriteDenied
+				}
+			}
 			result, err := tx.ExecContext(ctx, req.query, req.serverID, req.targetUserID)
 			if err != nil {
 				return rbac.AuditReceipt{}, false, err

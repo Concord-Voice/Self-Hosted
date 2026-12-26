@@ -797,8 +797,6 @@ func TestTransferInvalidatesPermissionCache(t *testing.T) {
 	ctx := context.Background()
 
 	// Seed permission cache for both users
-	ownerCacheKey := "perm:" + serverID + ":" + owner.ID
-	memberCacheKey := "perm:" + serverID + ":" + member.ID
 	testhelpers.PublishPermissionCache(t, ts.Redis, serverID, owner.ID, "", 12345)
 	testhelpers.PublishPermissionCache(t, ts.Redis, serverID, member.ID, "", 12345)
 
@@ -812,9 +810,10 @@ func TestTransferInvalidatesPermissionCache(t *testing.T) {
 	w = ts.DoRequest("POST", pathServersPrefix+serverID+pathTransferOwnershipConfirm, map[string]interface{}{keyPassword: testhelpers.TestAuthPlaintext}, testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 
-	// Verify cache keys were invalidated
-	_, err := ts.Redis.Get(ctx, ownerCacheKey).Result()
-	assert.Error(t, err, "Owner's permission cache should be invalidated")
-	_, err = ts.Redis.Get(ctx, memberCacheKey).Result()
-	assert.Error(t, err, "Member's permission cache should be invalidated")
+	// Verify cache entries are invalidated via generation bump
+	cache := rbac.NewPermissionCache(ts.Redis)
+	_, ok, _ := cache.Get(ctx, serverID, owner.ID, "")
+	assert.False(t, ok, "Owner's permission cache should be invalidated")
+	_, ok, _ = cache.Get(ctx, serverID, member.ID, "")
+	assert.False(t, ok, "Member's permission cache should be invalidated")
 }

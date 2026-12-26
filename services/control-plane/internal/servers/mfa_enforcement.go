@@ -439,7 +439,7 @@ func (h *Handler) respondMFAEnforcementError(c *gin.Context, err error) {
 // already retried and fallen back inside the resolver, so the re-read is still
 // the best the member can do.
 func (h *Handler) refreshMFAEnforcementViews(ctx context.Context, serverID string) {
-	if err := h.resolver.BumpServerPermissionGeneration(context.WithoutCancel(ctx), serverID); err != nil {
+	if err := h.resolver.PublishServerMFAChange(context.WithoutCancel(ctx), serverID); err != nil {
 		h.log.Error("Failed to refresh cached permissions after an MFA enforcement change",
 			"failure_class", failureClassMFAPermBump, "error", err)
 	}

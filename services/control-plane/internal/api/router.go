@@ -1521,6 +1521,7 @@ func NewRouter(
 		Hub:         hub,
 		Redis:       redis,
 		Cache:       permCache,
+		Resolver:    rbacResolver,
 		Audit:       auditWriter,
 		EmailSvc:    emailSvc,
 		MFAVerifier: mfaHandler,

@@ -345,9 +345,11 @@ func TestUnresolvedMemberCommitFailsClosedWithoutTrustingReadd(t *testing.T) {
 	require.Len(t, authority.failClosedChannels, 1)
 	require.Equal(t, serverID, voice.recheckServerID)
 	require.Equal(t, target.String(), voice.recheckUserID)
-	keys, err = rdb.Keys(context.Background(), "perm:*").Result()
-	require.NoError(t, err)
-	require.Empty(t, keys, "permission cache must be invalidated despite a possible re-add")
+	cache := rbac.NewPermissionCache(rdb)
+	_, ok, _ := cache.Get(context.Background(), serverID, target.String(), "")
+	require.False(t, ok, "server-scope permission cache must be invalidated despite a possible re-add")
+	_, ok, _ = cache.Get(context.Background(), serverID, target.String(), channelID)
+	require.False(t, ok, "channel-scope permission cache must be invalidated despite a possible re-add")
 	var readded bool
 	require.NoError(t, db.QueryRow(
 		`SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2)`, serverID, target,

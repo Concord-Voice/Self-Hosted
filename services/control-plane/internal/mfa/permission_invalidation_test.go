@@ -64,7 +64,7 @@ type permissionBumpMarker struct{}
 // i5BodyFmt prints a handler's decoded response body beside a status mismatch.
 const i5BodyFmt = "body: %v"
 
-func (s *permissionBumpSpy) BumpUserPermissionGeneration(ctx context.Context, userID string) error {
+func (s *permissionBumpSpy) PublishUserMFAChange(ctx context.Context, userID string) error {
 	state, stateErr := queryP1Snapshot(s.observer, userID)
 	s.mu.Lock()
 	defer s.mu.Unlock()

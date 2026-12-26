@@ -68,15 +68,9 @@ func rejectRoleFlags(res roleGuardResult, managedMsg, defaultMsg string) error {
 type conferredMode uint8
 
 const (
-	// confersNothing — the mutation grants no bits AT SERVER SCOPE, so no subset
-	// check runs. DeleteRole and UnassignRole.
-	//
-	// For UnassignRole this is true at SERVER scope only. At CHANNEL scope the
-	// resolver SUBTRACTS role-attached DENY overrides (applyChannelOverrides:
-	// finalPerms &^= roleDeny), so removing a deny-bearing role is a monotonic
-	// WIDENING. That is #2724 — a separate defect with its own issue and its own
-	// PoC, deliberately not addressed here. Do not "fix" it by adding a subset
-	// check to the unassign path; the bits it would compare are the wrong ones.
+	// confersNothing — the mutation grants no bits AT SERVER SCOPE, so the
+	// server-bit subset check does not run. DeleteRole and UnassignRole still
+	// check lifted channel/category DENY overrides via requireRoleDenyLiftHeldTx.
 	confersNothing conferredMode = iota
 
 	// confersRequested — the caller supplies the bitfield being written.
