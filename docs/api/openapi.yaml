@@ -5708,6 +5708,31 @@ paths:
                           Whether the Airspace public server directory (GET /api/v1/directory/servers)
                           is reachable on this build. Always true and never omitted; clients treat a
                           missing key as an older server and hide Airspace.
+                      accountErasureHistory:
+                        type: object
+                        description: >-
+                          Optional descriptor for the versioned account-erasure-history
+                          contract. It is a deployment hint, never an eligibility decision.
+                          This release only advertises version 2 with enabled set to false.
+                          A future enabled descriptor must include both actions (keep_eligible
+                          and purge_authored), operator, disclosure_version and a supported
+                          reader_contract_version before a client may offer this flow.
+                          Intake stays closed. Clients must treat an absent, disabled, unknown, or incomplete
+                          descriptor as unavailable, offer verified help, and never fall back to
+                          the legacy endpoint to select an outcome.
+                        required:
+                        - version
+                        - enabled
+                        properties:
+                          version:
+                            type: integer
+                            enum: [2]
+                          enabled:
+                            type: boolean
+                            enum: [false]
+                            description: >-
+                              False until the deployment has separately qualified reader,
+                              worker, recovery, disclosure, and operator prerequisites.
                       activityHistorySupported:
                         type: boolean
                         description: >-
@@ -10783,10 +10808,15 @@ paths:
                 type: string
                 enum: [attachment-v4]
             X-File-Uploader-ID:
-              description: Candidate uploader UUID from media metadata; never authenticated AAD by itself.
+              description: Candidate uploader UUID. Omitted for a departed legacy uploader. Never authenticated AAD by itself.
               schema:
                 type: string
                 format: uuid
+            X-File-Uploader-Display:
+              description: Neutral attribution for a departed uploader. Never use it for verification.
+              schema:
+                type: string
+                enum: ["Deleted account"]
             X-File-Scope:
               description: Candidate scope kind from the tier-2 media row.
               schema:
@@ -16288,6 +16318,247 @@ paths:
               schema:
                 type: object
                 description: Rate-limit or step-up budget refusal; Retry-After may be set.
+  /privacy/erase-account/v2/preview:
+    get:
+      tags:
+      - Privacy
+      summary: Preview explicit account-erasure history choices
+      operationId: previewAccountErasureHistory
+      description: >-
+        Proposed v2 contract. Read-only and authenticated. This route is not
+        enabled in the current release; clients must require an explicit, complete
+        accountErasureHistory capability before calling it.
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Short-lived, privacy-safe impact preview
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryPreview'
+        '400':
+          $ref: '#/components/responses/ErasureHistoryInvalid'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/prepare:
+    post:
+      tags:
+      - Privacy
+      summary: Prepare an explicit account-erasure decision
+      operationId: prepareAccountErasureHistory
+      description: >-
+        Proposed v2 contract. Preparation validates a preview and creates no
+        destructive authority. The route remains disabled in this release.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ErasureHistoryPrepareRequest'
+            examples:
+              keep:
+                summary: Keep eligible history with no private retirements
+                value:
+                  preview_id: "from-preview"
+                  revision: "from-preview"
+                  capability_version: "2"
+                  disclosure_version: "from-preview"
+                  history_action: keep_eligible
+                  operation_nonce: "84c641ac-0662-4af9-9f52-49b014d77206"
+                  context_decisions: []
+              purge:
+                summary: Purge authored history with separate approval for a personal DM
+                value:
+                  preview_id: "from-preview"
+                  revision: "from-preview"
+                  capability_version: "2"
+                  disclosure_version: "from-preview"
+                  history_action: purge_authored
+                  operation_nonce: "f2d57e1c-7940-4f3b-9547-19e28be8d9b2"
+                  context_decisions:
+                  - context_id: "dfea1819-0e3a-4cd7-ac61-8cdd077a1c34"
+                    revision: "from-context-effect"
+                    approve_retirement: true
+      responses:
+        '200':
+          description: Review the exact choice and retain the first response receipt
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryReview'
+        '400':
+          $ref: '#/components/responses/ErasureHistoryInvalid'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/review:
+    get:
+      tags:
+      - Privacy
+      summary: Review a prepared account-erasure decision
+      operationId: reviewAccountErasureHistory
+      description: >-
+        Proposed v2 contract. Returns only the authenticated owner's immutable
+        recap and readiness; it has no confirmation side effect and is disabled now.
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Bound operation review
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryReview'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/cancel:
+    post:
+      tags:
+      - Privacy
+      summary: Cancel an unadmitted account-erasure decision
+      operationId: cancelAccountErasureHistory
+      description: >-
+        Proposed disabled v2 contract. Cancels only the matching authenticated
+        owner's unadmitted operation. A winning admission cannot be cancelled.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operation_id]
+              properties:
+                operation_id:
+                  type: string
+                  format: uuid
+            example: {operation_id: "00000000-0000-0000-0000-000000000001"}
+      responses:
+        '204':
+          description: Pending decision and continuation invalidated
+        '400':
+          $ref: '#/components/responses/ErasureHistoryInvalid'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/confirm:
+    post:
+      tags:
+      - Privacy
+      summary: Confirm an explicit account-erasure decision
+      operationId: confirmAccountErasureHistory
+      description: >-
+        Proposed disabled v2 contract. Requires a ready review, matching decision,
+        fresh password proof, and required MFA or email continuation proof.
+        An interrupted response or HTTP 503 can follow a committed change.
+        For example, email delivery can fail after the service records
+        email_confirmation_required. Check status with the original receipt
+        before any retry. Never switch actions or retry against the legacy route.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ErasureHistoryConfirmRequest'
+            example:
+              operation_id: "00000000-0000-0000-0000-000000000001"
+              operation_nonce: "fc5f2823-f504-42e0-b967-ba5761804105"
+              history_action: keep_eligible
+              review_revision: "review-v1"
+              context_decisions: []
+              password: "current-password"
+      responses:
+        '204':
+          description: Account and active content effects completed
+        '202':
+          description: Email continuation required or erasure has committed and is in progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryResult'
+        '400':
+          $ref: '#/components/responses/ErasureHistoryInvalid'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/status:
+    post:
+      tags:
+      - Privacy
+      summary: Read minimal account-erasure status with a receipt
+      operationId: statusAccountErasureHistory
+      description: >-
+        Proposed disabled v2 contract. This route has no bearer authentication:
+        the receipt is its sole authority and grants only minimal status after logout.
+        Invalid, missing, cancelled and expired receipts all return HTTP 401.
+        An unknown outcome after a transport error requires a status check.
+        The receipt grants no authority to cancel or confirm.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ErasureHistoryStatusRequest'
+            example:
+              operation_id: "00000000-0000-0000-0000-000000000001"
+              status_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      responses:
+        '200':
+          description: Minimal status with no identity, content, hold, or login data
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryResult'
+        '401':
+          description: Non-enumerating refusal (`status_receipt_invalid`)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error_code]
+                properties:
+                  error_code:
+                    type: string
+                    enum: [status_receipt_invalid]
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
   /servers:
     get:
       tags:
@@ -25362,6 +25633,30 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/AttestationError'
+    ErasureHistoryInvalid:
+      description: Invalid, absent, duplicate, stale-shape, or unauthorized decision input
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErasureHistoryError'
+    ErasureHistoryUnauthorized:
+      description: Authentication, matching ownership, or fresh proof was refused
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErasureHistoryError'
+    ErasureHistoryConflict:
+      description: Review, ownership, disclosure, capability, or decision state is stale or conflicts
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErasureHistoryError'
+    ErasureHistoryUnavailable:
+      description: The deployment cannot safely serve the v2 contract
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErasureHistoryError'
     RateLimited:
       description: Too many requests — rate limit exceeded
       headers:
@@ -26929,6 +27224,210 @@ components:
         error_code:
           type: string
           enum: [recovery_circle_paused]
+    ErasureHistoryAction:
+      type: string
+      enum:
+      - keep_eligible
+      - purge_authored
+    ErasureHistoryPreview:
+      type: object
+      additionalProperties: false
+      required: [preview_id, revision, operator, policy_url, capability_version, disclosure_version, expires_at, allowed_actions, blockers, context_effects, fixed_losses]
+      properties:
+        operator:
+          type: string
+        policy_url:
+          type: string
+          format: uri
+        preview_id:
+          type: string
+        revision:
+          type: string
+        capability_version:
+          type: string
+        disclosure_version:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        allowed_actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/ErasureHistoryAction'
+        blockers:
+          type: array
+          items:
+            type: string
+        fixed_losses:
+          type: array
+          items:
+            type: string
+        context_effects:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [context_id, kind, revision, effect]
+            properties:
+              context_id:
+                type: string
+                format: uuid
+              kind:
+                type: string
+              revision:
+                type: string
+              effect:
+                type: string
+    ErasureHistoryPrepareRequest:
+      type: object
+      additionalProperties: false
+      required: [preview_id, revision, capability_version, disclosure_version, history_action, operation_nonce, context_decisions]
+      properties:
+        preview_id:
+          type: string
+        revision:
+          type: string
+        capability_version:
+          type: string
+        disclosure_version:
+          type: string
+        history_action:
+          $ref: '#/components/schemas/ErasureHistoryAction'
+        operation_nonce:
+          type: string
+          format: uuid
+          description: Use a fresh canonical lowercase UUIDv4 and keep it unchanged across retries.
+        context_decisions:
+          type: array
+          description: Include each approved retirement once in ascending context ID order. Send [] when none apply.
+          maxItems: 128
+          items:
+            type: object
+            additionalProperties: false
+            required: [context_id, revision, approve_retirement]
+            properties:
+              context_id:
+                type: string
+                format: uuid
+              revision:
+                type: string
+              approve_retirement:
+                type: boolean
+                enum: [true]
+    ErasureHistoryReview:
+      type: object
+      additionalProperties: false
+      required: [operation_id, operation_nonce, review_revision, history_action, context_decisions, state, expires_at, operator, policy_url, disclosure_version, capability_version, fixed_losses]
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        operation_nonce:
+          type: string
+          format: uuid
+          description: Use a fresh canonical lowercase UUIDv4 and keep it unchanged across retries.
+        review_revision:
+          type: string
+        history_action:
+          $ref: '#/components/schemas/ErasureHistoryAction'
+        context_decisions:
+          type: array
+          description: Include each approved retirement once in ascending context ID order. Send [] when none apply.
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/ErasureHistoryPrepareRequest/properties/context_decisions/items'
+        state:
+          type: string
+          enum: [ready, email_confirmation_required]
+        status_secret:
+          type: string
+          minLength: 43
+          maxLength: 43
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          readOnly: true
+          description: Returned once at initial preparation. Never returned by review or status.
+        expires_at:
+          type: string
+          format: date-time
+        operator:
+          type: string
+        policy_url:
+          type: string
+          format: uri
+        disclosure_version:
+          type: string
+        capability_version:
+          type: string
+        fixed_losses:
+          type: array
+          items:
+            type: string
+    ErasureHistoryConfirmRequest:
+      type: object
+      additionalProperties: false
+      required: [operation_id, operation_nonce, history_action, review_revision, context_decisions, password]
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        operation_nonce:
+          type: string
+          format: uuid
+          description: Use a fresh canonical lowercase UUIDv4 and keep it unchanged across retries.
+        history_action:
+          $ref: '#/components/schemas/ErasureHistoryAction'
+        review_revision:
+          type: string
+        context_decisions:
+          type: array
+          description: Include each approved retirement once in ascending context ID order. Send [] when none apply.
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/ErasureHistoryPrepareRequest/properties/context_decisions/items'
+        password:
+          type: string
+          format: password
+        mfa_code:
+          type: string
+        email_token:
+          type: string
+    ErasureHistoryStatusRequest:
+      type: object
+      additionalProperties: false
+      required: [operation_id, status_secret]
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        status_secret:
+          type: string
+          minLength: 43
+          maxLength: 43
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          writeOnly: true
+    ErasureHistoryResult:
+      type: object
+      additionalProperties: false
+      required: [state, history_action, active_done, delivery_done, storage_done]
+      properties:
+        state:
+          type: string
+          enum: [ready, email_confirmation_required, erasure_in_progress, completed, restricted]
+        history_action:
+          $ref: '#/components/schemas/ErasureHistoryAction'
+        active_done:
+          type: boolean
+        delivery_done:
+          type: boolean
+        storage_done:
+          type: boolean
+    ErasureHistoryError:
+      type: object
+      required: [error_code]
+      properties:
+        error_code:
+          type: string
+          enum: [invalid_request, authentication_required, erasure_conflict, erasure_rate_limited, erasure_unavailable, status_receipt_invalid]
     Error:
       type: object
       properties:
@@ -29288,6 +29787,32 @@ components:
       - $ref: '#/components/schemas/Message'
       - type: object
         properties:
+          author_deleted:
+            type: boolean
+            description: >-
+              A retained message from a departed account. Show Deleted account
+              without a profile link, avatar, badge or identity lookup. A scoped
+              legacy message omits user_id. This flag never changes verification.
+          replied_to:
+            type: object
+            description: A reply preview is omitted if its target is no longer visible.
+            properties:
+              id:
+                type: string
+                format: uuid
+              author_deleted:
+                type: boolean
+                description: Use the same neutral attribution as the parent message.
+              user_id:
+                type: string
+                format: uuid
+              content:
+                type: string
+              key_version:
+                type: integer
+              e2ee_format:
+                type: string
+                enum: [message-v1]
           username:
             type: string
           display_name:
@@ -29317,6 +29842,12 @@ components:
           type: string
         file_size:
           type: integer
+        uploader_deleted:
+          type: boolean
+          description: >-
+            Show Deleted account without a profile. Legacy attachments from
+            departed uploaders omit uploader_id. Verify the enclosing message
+            and attachment according to the original format.
         uploader_id:
           type: string
           format: uuid
@@ -30136,6 +30667,12 @@ components:
         created_by:
           type: string
           format: uuid
+        creator_departed:
+          type: boolean
+          description: The original creator left. Omit created_by and preserve existing roles.
+        history_read_only:
+          type: boolean
+          description: One peer retains eligible history. Sending, joining and calls are unavailable.
         participants:
           type: array
           items:
@@ -30174,6 +30711,9 @@ components:
               format: date-time
               nullable: true
               description: Server-stamped expiry time; eligible rows are removed by the bounded five-minute expiry worker after startup preflight.
+            author_deleted:
+              type: boolean
+              description: Use neutral attribution and omit the departed legacy author ID.
             user_id:
               type: string
               format: uuid
@@ -30285,6 +30825,12 @@ components:
         user_id:
           type: string
           format: uuid
+        author_deleted:
+          type: boolean
+          description: >-
+            A retained message from a departed account. Show Deleted account
+            without a profile link, avatar, badge or identity lookup. A scoped
+            legacy message omits user_id. This flag never changes verification.
         content:
           type: string
         e2ee_format:

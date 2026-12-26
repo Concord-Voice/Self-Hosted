@@ -121,7 +121,7 @@ type ChannelKey struct {
 type Message struct {
 	ID         string `json:"id" db:"id"`
 	ChannelID  string `json:"channel_id" db:"channel_id"`
-	UserID     string `json:"user_id" db:"user_id"`
+	UserID     string `json:"user_id,omitempty" db:"user_id"`
 	Content    string `json:"content" db:"content"`
 	KeyVersion int    `json:"key_version" db:"key_version"`
 	// E2EEFormat is passive read metadata. S1 writers remain disabled;
@@ -156,13 +156,16 @@ type Message struct {
 // MessageWithUser combines message with user details
 type MessageWithUser struct {
 	Message
-	Username    string              `json:"username" db:"username"`
-	DisplayName *string             `json:"display_name,omitempty" db:"display_name"`
-	AvatarURL   *string             `json:"avatar_url,omitempty" db:"avatar_url"`
-	ServerTag   *ServerTag          `json:"server_tag,omitempty" db:"-"`
-	Reactions   []ReactionSummary   `json:"reactions,omitempty"`
-	RepliedTo   *RepliedToSummary   `json:"replied_to,omitempty"`
-	Attachments []AttachmentSummary `json:"attachments,omitempty"`
+	// AuthorDeleted distinguishes the neutral retained-history attribution from
+	// a profile-backed author. Scoped legacy rows omit UserID.
+	AuthorDeleted bool                `json:"author_deleted,omitempty" db:"-"`
+	Username      string              `json:"username" db:"username"`
+	DisplayName   *string             `json:"display_name,omitempty" db:"display_name"`
+	AvatarURL     *string             `json:"avatar_url,omitempty" db:"avatar_url"`
+	ServerTag     *ServerTag          `json:"server_tag,omitempty" db:"-"`
+	Reactions     []ReactionSummary   `json:"reactions,omitempty"`
+	RepliedTo     *RepliedToSummary   `json:"replied_to,omitempty"`
+	Attachments   []AttachmentSummary `json:"attachments,omitempty"`
 }
 
 // ServerInvite represents an invite code for joining a server

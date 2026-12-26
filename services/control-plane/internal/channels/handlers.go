@@ -2520,6 +2520,7 @@ func (h *Handler) GetUnreadCounts(c *gin.Context) {
 			ON m.channel_id = ch.id
 			AND m.user_id != $2
 			AND m.created_at > COALESCE(crs.last_read_at, sm.joined_at)
+			AND erasure_history_can_read('channel', m.id, $2)
 		WHERE ch.server_id = $1
 		  AND ch.id = ANY($3::uuid[])
 		  AND ($4::boolean OR NOT ch.is_nsfw)
@@ -2598,6 +2599,7 @@ func (h *Handler) GetServerUnreadStatus(c *gin.Context) {
 			ON m.channel_id = ch.id
 			AND m.user_id != $1
 			AND m.created_at > COALESCE(crs.last_read_at, sm.joined_at)
+			AND erasure_history_can_read('channel', m.id, $1)
 		WHERE ch.id = ANY($2::uuid[])
 		  AND ($3::boolean OR NOT ch.is_nsfw)
 		GROUP BY ch.id, ch.server_id

@@ -585,3 +585,16 @@ func TestGetCapabilities_AdvertisesLinkPreviewPolicySync(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
 	assert.True(t, response.Features.LinkPreviewPolicySync)
 }
+
+func TestGetCapabilities_AccountErasureHistoryRemainsExplicitlyDisabled(t *testing.T) {
+	w, c := newTestContext()
+	servercapabilities.NewHandler(&config.Config{InstanceType: "self-hosted"}).GetCapabilities(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var response servercapabilities.Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Equal(t, 2, response.Features.AccountErasureHistory.Version)
+	assert.False(t, response.Features.AccountErasureHistory.Enabled)
+	assert.Contains(t, w.Body.String(), `"accountErasureHistory":{"version":2,"enabled":false}`,
+		"the disabled capability must be explicit; omission could be mistaken for an old server")
+}

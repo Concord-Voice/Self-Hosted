@@ -165,6 +165,19 @@ type FeaturesInfo struct {
 	// is reachable on this build. Always true; NOT omitempty, so a client reads
 	// its absence as an older server without the directory and hides Airspace.
 	AirspaceSupported bool `json:"airspaceSupported"`
+	// AccountErasureHistory deliberately remains disabled until the complete
+	// reader, worker, recovery, and operator contract has been deployed and
+	// independently qualified. It is an explicit false rather than omission so
+	// a client never mistakes a partially upgraded server for a safe endpoint.
+	AccountErasureHistory AccountErasureHistoryInfo `json:"accountErasureHistory"`
+}
+
+// AccountErasureHistoryInfo is the public, deployment-wide V2 erasure hint.
+// It never contains per-account eligibility; only the authenticated preview
+// can decide whether a particular account may enter the workflow.
+type AccountErasureHistoryInfo struct {
+	Version int  `json:"version"`
+	Enabled bool `json:"enabled"`
 }
 
 // Response is the payload for GET /api/v1/server/capabilities. The schema is
@@ -269,6 +282,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			LinkPreviewPolicySync:           true,
 			VanityInvitesSupported:          true,
 			AirspaceSupported:               true,
+			AccountErasureHistory:           AccountErasureHistoryInfo{Version: 2, Enabled: false},
 		},
 		PolicyVersion:      policyVersion,
 		CustomizedSettings: customizedSettings(h.cfg),

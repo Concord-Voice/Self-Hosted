@@ -1406,7 +1406,7 @@ func readDMHistoryAcrossRemoval(t *testing.T, ts *testhelpers.TestServer, convID
 		queryErr := ts.DB.QueryRow(`SELECT EXISTS (
 			SELECT 1 FROM pg_stat_activity
 			WHERE datname = current_database() AND wait_event_type = 'Lock'
-			  AND query LIKE '%INNER JOIN users u ON u.id = m.user_id%'
+			  AND query LIKE '%LEFT JOIN users u ON u.id = m.user_id%'
 		)`).Scan(&waiting)
 		return queryErr == nil && waiting
 	}, 5*time.Second, 10*time.Millisecond, "the history query should be waiting, past the participant pre-check")

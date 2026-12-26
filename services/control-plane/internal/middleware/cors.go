@@ -32,7 +32,8 @@ const (
 	FileE2EEFormatHeader = "X-File-E2EE-Format"
 	// FileUploaderIDHeader carries a candidate uploader UUID from media_files.
 	// It never authenticates a decrypt context on its own.
-	FileUploaderIDHeader = "X-File-Uploader-ID"
+	FileUploaderIDHeader      = "X-File-Uploader-ID"
+	FileUploaderDisplayHeader = "X-File-Uploader-Display"
 	// FileScopeHeader carries a candidate channel or DM scope kind from media_files.
 	FileScopeHeader = "X-File-Scope"
 	// FileScopeIDHeader carries that candidate channel or DM scope UUID.
@@ -93,7 +94,7 @@ func setCORSHeaders(c *gin.Context, origin string) {
 	c.Writer.Header().Set("Access-Control-Expose-Headers",
 		SessionIssuedHeader+", "+SessionIDHeader+", "+RateLimitResetHeader+", "+
 			RateLimitLimitHeader+", "+RetryAfterHeader+", "+FileMimeTypeHeader+", "+
-			FileKeyVersionHeader+", "+FileE2EEFormatHeader+", "+FileUploaderIDHeader+", "+
+			FileKeyVersionHeader+", "+FileE2EEFormatHeader+", "+FileUploaderIDHeader+", "+FileUploaderDisplayHeader+", "+
 			FileScopeHeader+", "+FileScopeIDHeader+", ETag")
 	c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 	c.Writer.Header().Set("Access-Control-Max-Age", "86400")

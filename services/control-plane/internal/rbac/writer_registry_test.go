@@ -193,6 +193,10 @@ var knownPermissionInputWriters = map[writerSiteKey]writerEntry{
 		scope:  "exempt",
 		reason: "account erasure atomically deletes user and revokes all credential epochs",
 	},
+	{file: "internal/users/erasure_history_worker.go", fn: "leaveHistoryServer"}: {
+		scope:  "user",
+		reason: "AdvanceHistory publishes UserPermissionChange on commit or ambiguous outcome",
+	},
 	{file: "internal/users/delete_account_job.go", fn: "fenceErasureBatchServerTx"}: {
 		scope:  "exempt",
 		reason: "account erasure job operates on already-erased/locked account",

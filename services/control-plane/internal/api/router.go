@@ -1949,6 +1949,15 @@ func NewRouter(
 			serverCapabilitiesHandler.GetCapabilities,
 		)
 
+		// The receipt is a narrow, status-only capability. It deliberately sits
+		// outside AuthRequired: account disablement and logout must not strand a
+		// caller who has the preparation receipt. Its handler never returns the
+		// authenticated review or issues a login grant.
+		v1.POST("/privacy/erase-account/v2/status",
+			middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
+			privacyHandler.ErasureHistoryStatus,
+		)
+
 		// Cancel relay (public: the owner may be signed out). Every body gets
 		// the same answer, so no handler or middleware here may look at it.
 		v1.POST("/authority/relay",
@@ -2144,6 +2153,35 @@ func NewRouter(
 					middleware.RateLimitByUser(redis, 3, 24*time.Hour),
 					privacyHandler.EraseAccount,
 				)
+				// V2 deliberately remains in the pending-email tier. A pending-email
+				// person can prepare and review their erasure decision, while the
+				// handler preserves the separate continuation required before
+				// admission. Routes stay reachable while their service is nil so an
+				// upgraded client receives an explicit 503 instead of falling back to
+				// the legacy endpoint.
+				erasureHistoryRoutes := privacyRoutes.Group("/erase-account/v2")
+				{
+					erasureHistoryRoutes.GET("/preview",
+						middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+						privacyHandler.ErasureHistoryPreview,
+					)
+					erasureHistoryRoutes.POST("/prepare",
+						middleware.RateLimitByUserFailClosed(redis, 3, 24*time.Hour),
+						privacyHandler.ErasureHistoryPrepare,
+					)
+					erasureHistoryRoutes.GET("/review",
+						middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+						privacyHandler.ErasureHistoryReview,
+					)
+					erasureHistoryRoutes.POST("/cancel",
+						middleware.RateLimitByUserFailClosed(redis, 10, 1*time.Minute),
+						privacyHandler.ErasureHistoryCancel,
+					)
+					erasureHistoryRoutes.POST("/confirm",
+						middleware.RateLimitByUserFailClosed(redis, 3, 24*time.Hour),
+						privacyHandler.ErasureHistoryConfirm,
+					)
+				}
 			}
 		}
 

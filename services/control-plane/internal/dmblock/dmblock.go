@@ -669,9 +669,12 @@ func prepareWorkerConversationTx(ctx context.Context, tx *sql.Tx, conversationID
 }
 
 func guardBlockedConversationTx(ctx context.Context, tx *sql.Tx, conversationID string) error {
-	var blocked bool
+	var unavailable bool
 	if err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS (
+			SELECT 1 FROM dm_conversations
+			WHERE id = $1 AND history_read_only
+		) OR EXISTS (
 			SELECT 1 FROM dm_participants a JOIN dm_participants b
 			  ON a.conversation_id = b.conversation_id AND a.user_id < b.user_id
 			JOIN friendships f ON (f.requester_id = a.user_id AND f.addressee_id = b.user_id)
@@ -681,10 +684,10 @@ func guardBlockedConversationTx(ctx context.Context, tx *sql.Tx, conversationID 
 			SELECT 1 FROM dm_block_reconciliations r
 			JOIN dm_participants a ON a.user_id = r.user_a_id AND a.conversation_id = $1
 			JOIN dm_participants b ON b.user_id = r.user_b_id AND b.conversation_id = $1
-		)`, conversationID).Scan(&blocked); err != nil {
+		)`, conversationID).Scan(&unavailable); err != nil {
 		return fmt.Errorf("dm block guard conversation: %w", err)
 	}
-	if blocked {
+	if unavailable {
 		return ErrUnavailable
 	}
 	return nil
@@ -1123,7 +1126,7 @@ func (r *Reconciler) reconcileConversationTx(ctx context.Context, tx *sql.Tx, co
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(key_version), 0) FROM dm_channel_keys WHERE conversation_id = $1`, conversationID).Scan(&epoch); err != nil {
 		return fmt.Errorf("dm block read key epoch: %w", err)
 	}
-	var creator string
+	var creator sql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT created_by FROM dm_conversations WHERE id = $1 FOR NO KEY UPDATE`, conversationID).Scan(&creator); err != nil {
 		return err
 	}
@@ -1165,7 +1168,7 @@ func (r *Reconciler) reconcileConversationTx(ctx context.Context, tx *sql.Tx, co
 	case err != nil:
 		return fmt.Errorf("dm block select successor: %w", err)
 	}
-	creatorChanged := containsString(removed, creator)
+	creatorChanged := creator.Valid && containsString(removed, creator.String)
 	// A block removal is a departure: revoke the current epoch in this
 	// transaction, so the key_revocation cue after commit follows a fence. It
 	// runs before the removal purges the departing wraps, which may hold the

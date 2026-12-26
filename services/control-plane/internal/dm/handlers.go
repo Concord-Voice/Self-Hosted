@@ -259,7 +259,8 @@ func (h *Handler) HasRedis() bool { return h != nil && h.redis != nil }
 type dmMessageResponse struct {
 	ID               string          `json:"id"`
 	ConversationID   string          `json:"conversation_id"`
-	UserID           string          `json:"user_id"`
+	UserID           *string         `json:"user_id,omitempty"`
+	AuthorDeleted    bool            `json:"author_deleted,omitempty"`
 	Content          string          `json:"content"`
 	Type             string          `json:"type"`
 	CallEventPayload json.RawMessage `json:"call_event_payload,omitempty"`
@@ -274,7 +275,7 @@ type dmMessageResponse struct {
 	EditedAt    *string                    `json:"edited_at,omitempty"`
 	ExpiresAt   *string                    `json:"expires_at"`
 	CreatedAt   string                     `json:"created_at"`
-	Username    string                     `json:"username"`
+	Username    *string                    `json:"username,omitempty"`
 	DisplayName *string                    `json:"display_name,omitempty"`
 	AvatarURL   *string                    `json:"avatar_url,omitempty"`
 	ServerTag   *models.ServerTag          `json:"server_tag,omitempty"`
@@ -303,7 +304,7 @@ func (h *Handler) enrichDMReactions(messages []dmMessageResponse, userID string)
 }
 
 // enrichDMAttachments batch-loads and attaches file attachment summaries to DM messages.
-func (h *Handler) enrichDMAttachments(messages []dmMessageResponse) {
+func (h *Handler) enrichDMAttachments(messages []dmMessageResponse, viewerID string) {
 	if len(messages) == 0 {
 		return
 	}
@@ -311,7 +312,7 @@ func (h *Handler) enrichDMAttachments(messages []dmMessageResponse) {
 	for i, m := range messages {
 		msgIDs[i] = m.ID
 	}
-	attachmentMap, err := h.loadDMAttachments(msgIDs)
+	attachmentMap, err := messagehandlers.LoadDMAttachmentsForMessagesForViewer(h.db, msgIDs, viewerID)
 	if err != nil {
 		h.log.Error("Failed to load DM attachments", "error", err)
 		return
@@ -332,7 +333,9 @@ type conversationResponse struct {
 	IsPersonal                bool                  `json:"is_personal"`
 	Name                      *string               `json:"name,omitempty"`
 	IconURL                   *string               `json:"icon_url,omitempty"`
-	CreatedBy                 string                `json:"created_by"`
+	CreatedBy                 *string               `json:"created_by,omitempty"`
+	CreatorDeparted           bool                  `json:"creator_departed,omitempty"`
+	HistoryReadOnly           bool                  `json:"history_read_only,omitempty"`
 	Participants              []participantResponse `json:"participants"`
 	LastMessage               *lastMessageResponse  `json:"last_message,omitempty"`
 	UnreadCount               int                   `json:"unread_count"`
@@ -357,7 +360,8 @@ type participantResponse struct {
 
 type lastMessageResponse struct {
 	Content          string          `json:"content"`
-	UserID           string          `json:"user_id"`
+	UserID           *string         `json:"user_id,omitempty"`
+	AuthorDeleted    bool            `json:"author_deleted,omitempty"`
 	ExpiresAt        *string         `json:"expires_at"`
 	CreatedAt        string          `json:"created_at"`
 	Type             string          `json:"type,omitempty"`
@@ -405,23 +409,28 @@ func (h *Handler) queryConversations(userID string) ([]conversationResponse, []s
 	//nolint:gosec // G202: concatenated fragment is a compile-time constant (hardcoded alias + integer placeholder); all values parameterized
 	// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query,concord-go-sql-sprintf
 	query := `
-		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by,
+		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by, dc.creator_departed, dc.history_read_only,
 		       dc.expiration_window_seconds, dc.expiration_updated_at, dc.expiration_revision, dc.expiration_backfill_mode IS NOT NULL,
 		       dc.expiration_window_seconds IS NOT NULL AND dc.expiration_include_pinned, dc.created_at,
-		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.type, dm.call_event_payload, dm.key_version, dm.e2ee_format,
+		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.author_deleted, dm.type, dm.call_event_payload, dm.key_version, dm.e2ee_format,
 		       att.file_type, att.mime_type,
 		       (SELECT COUNT(*) FROM dm_messages m
 		        WHERE m.conversation_id = dc.id
+		          AND erasure_history_can_read('dm', m.id, $1)
 		          AND m.created_at > COALESCE(drs.last_read_at, '1970-01-01')
-		          AND m.user_id != $1
+		          AND m.user_id IS DISTINCT FROM $1
 		        ` + hiddenRangeFilter(1) + `
 		       ) AS unread_count
 		FROM dm_conversations dc
 		JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $1 AND dp.hidden_at IS NULL
 		LEFT JOIN dm_read_states drs ON drs.conversation_id = dc.id AND drs.user_id = $1
 		LEFT JOIN LATERAL (
-		    SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version, m.e2ee_format FROM dm_messages m
-		    WHERE m.conversation_id = dc.id ` + hiddenRangeFilter(1) + `
+		    SELECT m.id, m.content, m.expires_at, m.created_at,
+		           CASE WHEN erasure_history_departed('dm', m.id) THEN NULL ELSE m.user_id::text END AS user_id,
+		           erasure_history_departed('dm', m.id) AS author_deleted,
+		           m.type, m.call_event_payload, m.key_version, m.e2ee_format
+		    FROM dm_messages m
+		    WHERE m.conversation_id = dc.id AND erasure_history_can_read('dm', m.id, $1) ` + hiddenRangeFilter(1) + `
 		    ORDER BY m.created_at DESC LIMIT 1
 		) dm ON TRUE
 		LEFT JOIN LATERAL (
@@ -429,6 +438,7 @@ func (h *Handler) queryConversations(userID string) ([]conversationResponse, []s
 		    FROM dm_message_attachments ma
 		    INNER JOIN media_files mf ON mf.id = ma.file_id
 		    WHERE ma.message_id = dm.id AND mf.deleted_at IS NULL
+		      AND erasure_history_can_read('file', mf.id, $1)
 		    ORDER BY ma.position
 		    LIMIT 1
 		) att ON TRUE
@@ -460,16 +470,18 @@ func (h *Handler) queryConversations(userID string) ([]conversationResponse, []s
 
 func (h *Handler) scanConversationRow(rows *sql.Rows) (conversationResponse, error) {
 	var conv conversationResponse
+	var createdBy sql.NullString
 	var lm lastMessageRow
 	if err := rows.Scan(
-		&conv.ID, &conv.IsGroup, &conv.IsPersonal, &conv.Name, &conv.IconURL, &conv.CreatedBy,
+		&conv.ID, &conv.IsGroup, &conv.IsPersonal, &conv.Name, &conv.IconURL, &createdBy, &conv.CreatorDeparted, &conv.HistoryReadOnly,
 		&conv.ExpirationWindowSeconds, &conv.ExpirationUpdatedAt, &conv.ExpirationRevision, &conv.ExpirationBackfillPending, &conv.ExpirationIncludePinned, &conv.CreatedAt,
-		&lm.content, &lm.expiresAt, &lm.createdAt, &lm.userID, &lm.msgType, &lm.callEventPayload, &lm.keyVersion, &lm.e2eeFormat,
+		&lm.content, &lm.expiresAt, &lm.createdAt, &lm.userID, &lm.authorDeleted, &lm.msgType, &lm.callEventPayload, &lm.keyVersion, &lm.e2eeFormat,
 		&lm.attachmentType, &lm.attachmentMime,
 		&conv.UnreadCount,
 	); err != nil {
 		return conv, err
 	}
+	conv.CreatedBy = nullStringPointer(createdBy)
 	conv.LastMessage = newLastMessageResponse(lm)
 	return conv, nil
 }
@@ -495,6 +507,7 @@ type lastMessageRow struct {
 	expiresAt        sql.NullString
 	createdAt        sql.NullString
 	userID           sql.NullString
+	authorDeleted    sql.NullBool
 	msgType          sql.NullString
 	callEventPayload []byte
 	keyVersion       sql.NullInt64
@@ -515,7 +528,8 @@ func newLastMessageResponse(row lastMessageRow) *lastMessageResponse {
 	return &lastMessageResponse{
 		Content:          row.content.String,
 		ExpiresAt:        nullStringPointer(row.expiresAt),
-		UserID:           row.userID.String,
+		UserID:           nullStringPointer(row.userID),
+		AuthorDeleted:    row.authorDeleted.Bool,
 		CreatedAt:        row.createdAt.String,
 		Type:             row.msgType.String,
 		CallEventPayload: json.RawMessage(row.callEventPayload),
@@ -1838,7 +1852,8 @@ func (h *Handler) RemoveMember(c *gin.Context) {
 
 	// Verify caller is participant and get conversation info
 	var isGroup bool
-	var createdBy, role string
+	var createdBy sql.NullString
+	var role string
 	err = h.db.QueryRow(`
 		SELECT dc.is_group, dc.created_by, dp.role FROM dm_conversations dc
 		JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $2
@@ -1881,7 +1896,7 @@ func (h *Handler) RemoveMember(c *gin.Context) {
 	}
 
 	// Cannot remove the creator unless it's self-leave
-	if targetUserID == createdBy && !isSelfLeave {
+	if createdBy.Valid && targetUserID == createdBy.String && !isSelfLeave {
 		c.JSON(http.StatusForbidden, gin.H{"error": "Cannot remove the group creator"})
 		return
 	}
@@ -1974,10 +1989,14 @@ func (h *Handler) readMemberRemovalPreflight(
 	targetID uuid.UUID,
 ) (memberRemovalPreflight, error) {
 	var preflight memberRemovalPreflight
+	var creatorID sql.NullString
 	if err := h.db.QueryRowContext(ctx,
 		`SELECT created_by FROM dm_conversations WHERE id = $1`, convID,
-	).Scan(&preflight.creatorID); err != nil {
+	).Scan(&creatorID); err != nil {
 		return memberRemovalPreflight{}, fmt.Errorf("read member-removal creator: %w", err)
+	}
+	if creatorID.Valid {
+		preflight.creatorID = creatorID.String
 	}
 	participantIDs, err := h.fetchParticipantIDs(convID)
 	if err != nil {
@@ -2337,10 +2356,10 @@ func revalidateRemoveMemberAuthority(
 	targetID uuid.UUID,
 	callerUserID string,
 ) (string, error) {
-	var createdBy string
+	var creatorID sql.NullString
 	if err := tx.QueryRowContext(ctx,
 		`SELECT created_by FROM dm_conversations WHERE id = $1`, convID,
-	).Scan(&createdBy); err != nil {
+	).Scan(&creatorID); err != nil {
 		return "", fmt.Errorf("read current conversation creator: %w", err)
 	}
 
@@ -2361,10 +2380,10 @@ func revalidateRemoveMemberAuthority(
 	if !isSelfLeave && callerRole != "admin" {
 		return "", errMemberRemovalStateDrifted
 	}
-	if !isSelfLeave && targetID.String() == createdBy {
+	if !isSelfLeave && creatorID.Valid && targetID.String() == creatorID.String {
 		return "", errMemberRemovalStateDrifted
 	}
-	return createdBy, nil
+	return creatorID.String, nil
 }
 
 // selectReplacementCreator deterministically prefers the oldest remaining
@@ -2495,19 +2514,24 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		//nolint:gosec // G202: concatenated fragment is a compile-time constant; all values parameterized
 		// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query,concord-go-sql-sprintf
 		rows, err = h.db.Query(`
-			SELECT m.id, m.conversation_id, m.user_id, m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version, m.e2ee_format,
+			SELECT m.id, m.conversation_id,
+			       CASE WHEN erasure_history_departed('dm', m.id) THEN NULL ELSE m.user_id::text END AS user_id,
+			       erasure_history_departed('dm', m.id) AS author_deleted,
+			       m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version, m.e2ee_format,
 			       m.edited_at, m.expires_at, m.created_at,
 			       u.username, u.display_name, u.avatar_url,
 			       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 			FROM dm_messages m
-			INNER JOIN users u ON u.id = m.user_id
+			LEFT JOIN users u ON u.id = m.user_id AND NOT erasure_history_departed('dm', m.id)
 			LEFT JOIN server_members sm_badge
 			    ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
 			LEFT JOIN servers s_badge
 			    ON s_badge.id = sm_badge.server_id
 			WHERE m.conversation_id = $1
 			  AND EXISTS (SELECT 1 FROM dm_participants dp WHERE dp.conversation_id = m.conversation_id AND dp.user_id = $4)
+			  AND erasure_history_can_read('dm', m.id, $4)
 			  AND (m.created_at, m.id) < (SELECT cursor_m.created_at, cursor_m.id FROM dm_messages cursor_m WHERE cursor_m.id = $2 AND cursor_m.conversation_id = $1
+			  AND erasure_history_can_read('dm', cursor_m.id, $4)
 			  `+purge.HiddenRangeFilter("cursor_m", 4)+`)
 			`+hiddenRangeFilter(4)+`
 			ORDER BY m.created_at DESC, m.id DESC
@@ -2517,18 +2541,22 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		//nolint:gosec // G202: concatenated fragment is a compile-time constant; all values parameterized
 		// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query,concord-go-sql-sprintf
 		rows, err = h.db.Query(`
-			SELECT m.id, m.conversation_id, m.user_id, m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version, m.e2ee_format,
+			SELECT m.id, m.conversation_id,
+			       CASE WHEN erasure_history_departed('dm', m.id) THEN NULL ELSE m.user_id::text END AS user_id,
+			       erasure_history_departed('dm', m.id) AS author_deleted,
+			       m.content, m.type, m.call_event_payload, m.expiration_event_payload, m.key_version, m.e2ee_format,
 			       m.edited_at, m.expires_at, m.created_at,
 			       u.username, u.display_name, u.avatar_url,
 			       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 			FROM dm_messages m
-			INNER JOIN users u ON u.id = m.user_id
+			LEFT JOIN users u ON u.id = m.user_id AND NOT erasure_history_departed('dm', m.id)
 			LEFT JOIN server_members sm_badge
 			    ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
 			LEFT JOIN servers s_badge
 			    ON s_badge.id = sm_badge.server_id
 			WHERE m.conversation_id = $1
 			  AND EXISTS (SELECT 1 FROM dm_participants dp WHERE dp.conversation_id = m.conversation_id AND dp.user_id = $3)
+			  AND erasure_history_can_read('dm', m.id, $3)
 			`+hiddenRangeFilter(3)+`
 			ORDER BY m.created_at DESC, m.id DESC
 			LIMIT $2
@@ -2551,7 +2579,7 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		var expirationEventRaw []byte
 		var badgeServerID, tagText, tagIcon, tagColor sql.NullString
 		if err := rows.Scan(
-			&m.ID, &m.ConversationID, &m.UserID, &m.Content, &m.Type, &callEventRaw, &expirationEventRaw, &m.KeyVersion, &m.E2EEFormat,
+			&m.ID, &m.ConversationID, &m.UserID, &m.AuthorDeleted, &m.Content, &m.Type, &callEventRaw, &expirationEventRaw, &m.KeyVersion, &m.E2EEFormat,
 			&m.EditedAt, &m.ExpiresAt, &m.CreatedAt,
 			&m.Username, &m.DisplayName, &m.AvatarURL,
 			&badgeServerID, &tagText, &tagIcon, &tagColor,
@@ -2586,7 +2614,7 @@ func (h *Handler) GetMessages(c *gin.Context) {
 
 	// Enrich messages with reaction and attachment metadata (non-fatal on failure)
 	h.enrichDMReactions(messages, userID)
-	h.enrichDMAttachments(messages)
+	h.enrichDMAttachments(messages, userID)
 
 	c.JSON(http.StatusOK, gin.H{"messages": messages})
 }
@@ -3618,17 +3646,22 @@ func (h *Handler) isParticipant(convID, userID string) bool {
 // nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query,concord-go-sql-sprintf
 func (h *Handler) fetchConversationResponse(convID, viewerID string) *conversationResponse {
 	var conv conversationResponse
+	var createdBy sql.NullString
 	var lm lastMessageRow
 	err := h.db.QueryRow(`
-		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by,
+		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by, dc.creator_departed, dc.history_read_only,
 		       dc.expiration_window_seconds, dc.expiration_updated_at, dc.expiration_revision, dc.expiration_backfill_mode IS NOT NULL,
 		       dc.expiration_window_seconds IS NOT NULL AND dc.expiration_include_pinned, dc.created_at,
-		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.type, dm.call_event_payload, dm.key_version, dm.e2ee_format,
+		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.author_deleted, dm.type, dm.call_event_payload, dm.key_version, dm.e2ee_format,
 		       att.file_type, att.mime_type
 		FROM dm_conversations dc
 		LEFT JOIN LATERAL (
-		    SELECT m.id, m.content, m.expires_at, m.created_at, m.user_id, m.type, m.call_event_payload, m.key_version, m.e2ee_format FROM dm_messages m
-		    WHERE m.conversation_id = dc.id `+hiddenRangeFilter(2)+`
+		    SELECT m.id, m.content, m.expires_at, m.created_at,
+		           CASE WHEN erasure_history_departed('dm', m.id) THEN NULL ELSE m.user_id::text END AS user_id,
+		           erasure_history_departed('dm', m.id) AS author_deleted,
+		           m.type, m.call_event_payload, m.key_version, m.e2ee_format
+		    FROM dm_messages m
+		    WHERE m.conversation_id = dc.id AND erasure_history_can_read('dm', m.id, $2) `+hiddenRangeFilter(2)+`
 		    ORDER BY m.created_at DESC LIMIT 1
 		) dm ON TRUE
 		LEFT JOIN LATERAL (
@@ -3636,19 +3669,21 @@ func (h *Handler) fetchConversationResponse(convID, viewerID string) *conversati
 		    FROM dm_message_attachments ma
 		    INNER JOIN media_files mf ON mf.id = ma.file_id
 		    WHERE ma.message_id = dm.id AND mf.deleted_at IS NULL
+		      AND erasure_history_can_read('file', mf.id, $2)
 		    ORDER BY ma.position
 		    LIMIT 1
 		) att ON TRUE
 		WHERE dc.id = $1
 	`, convID, viewerID).Scan(
-		&conv.ID, &conv.IsGroup, &conv.IsPersonal, &conv.Name, &conv.IconURL, &conv.CreatedBy,
+		&conv.ID, &conv.IsGroup, &conv.IsPersonal, &conv.Name, &conv.IconURL, &createdBy, &conv.CreatorDeparted, &conv.HistoryReadOnly,
 		&conv.ExpirationWindowSeconds, &conv.ExpirationUpdatedAt, &conv.ExpirationRevision, &conv.ExpirationBackfillPending, &conv.ExpirationIncludePinned, &conv.CreatedAt,
-		&lm.content, &lm.expiresAt, &lm.createdAt, &lm.userID, &lm.msgType, &lm.callEventPayload, &lm.keyVersion, &lm.e2eeFormat,
+		&lm.content, &lm.expiresAt, &lm.createdAt, &lm.userID, &lm.authorDeleted, &lm.msgType, &lm.callEventPayload, &lm.keyVersion, &lm.e2eeFormat,
 		&lm.attachmentType, &lm.attachmentMime,
 	)
 	if err != nil {
 		return nil
 	}
+	conv.CreatedBy = nullStringPointer(createdBy)
 	conv.LastMessage = newLastMessageResponse(lm)
 
 	// Fetch participants
@@ -4145,11 +4180,6 @@ func (h *Handler) broadcastToDMParticipants(convID, excludeUserID string, msg we
 			h.hub.BroadcastToUser(parsed, msg)
 		}
 	}
-}
-
-// loadDMAttachments batch-loads attachment summaries for a set of DM message IDs.
-func (h *Handler) loadDMAttachments(messageIDs []string) (map[string][]models.AttachmentSummary, error) {
-	return messagehandlers.LoadDMAttachmentsForMessages(h.db, messageIDs)
 }
 
 // ---------------------------------------------------------------------------

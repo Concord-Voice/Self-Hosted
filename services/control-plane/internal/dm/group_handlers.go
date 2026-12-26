@@ -237,7 +237,7 @@ func (h *Handler) UpdateMemberRole(c *gin.Context) {
 func (h *Handler) preflightDMRoleChange(c *gin.Context, convID, userID, targetUserID, role string) (dmRoleChange, bool) {
 	// Verify caller is participant, admin, and conversation is a group.
 	var isGroup bool
-	var createdBy string
+	var createdBy sql.NullString
 	var callerRole string
 	err := h.db.QueryRow(`
 		SELECT dc.is_group, dc.created_by, dp.role FROM dm_conversations dc
@@ -276,7 +276,7 @@ func (h *Handler) preflightDMRoleChange(c *gin.Context, convID, userID, targetUs
 	}
 
 	// Cannot demote the group creator
-	if targetUserID == createdBy && role == "member" {
+	if createdBy.Valid && targetUserID == createdBy.String && role == "member" {
 		c.JSON(http.StatusForbidden, gin.H{"error": "Cannot demote the group creator"})
 		return dmRoleChange{}, false
 	}
@@ -318,7 +318,8 @@ func (h *Handler) updateDMRoleTx(ctx context.Context, change dmRoleChange, crede
 		return err
 	}
 	var isGroup bool
-	var creatorID, actorRole string
+	var creatorID sql.NullString
+	var actorRole string
 	if err := tx.QueryRowContext(ctx, `
 		SELECT dc.is_group, dc.created_by, dp.role FROM dm_conversations dc
 		JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $2
@@ -326,7 +327,7 @@ func (h *Handler) updateDMRoleTx(ctx context.Context, change dmRoleChange, crede
 	).Scan(&isGroup, &creatorID, &actorRole); err != nil {
 		return err
 	}
-	if !isGroup || actorRole != "admin" || (change.targetID == creatorID && change.role == "member") {
+	if !isGroup || actorRole != "admin" || (creatorID.Valid && change.targetID == creatorID.String && change.role == "member") {
 		return dmblock.ErrUnavailable
 	}
 	result, err := tx.ExecContext(ctx, `
