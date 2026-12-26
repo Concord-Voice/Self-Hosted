@@ -163,7 +163,9 @@ An agent-local WebAuthn approval and a configured alert destination guard write 
 
 The wrapper reports status and health in human-readable or JSON format. Status identifies the containers. Health checks the services and the selected network configuration. Test an external message and call to check client access through your ingress. A local health check alone cannot prove that TURN works from another network. [Machine output](runbooks/selfhost-machine-output.md) · [Release acceptance checks](runbooks/selfhost-public-acceptance.md)
 
-The control and media planes write security events to separate host directories. Host permissions restrict the writers. Host log rotation limits retention. The wrapper checks this boundary before it starts the stack. [Host logging controls](../infrastructure/deploy/selfhost-security-event-logging.sh)
+The control and media planes write security events to separate host directories. Host permissions restrict the writers. Host log rotation limits file size and count. The wrapper checks this boundary before it starts the stack. [Host logging controls](../infrastructure/deploy/selfhost-security-event-logging.sh)
+
+See [Data retention and minimal logging](policies/data-retention.md) for the retention policy, current cleanup behavior and gaps operators need to verify.
 
 A backup holds the database dump, root `.env`, manifest and bundled MinIO data. The archive contains the installation secrets. Store it encrypted off the host. With external object storage, protect the bucket separately.
 

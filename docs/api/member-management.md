@@ -56,7 +56,7 @@ The client matches a metadata row by both `user_id` and `joined_at`. Timestamps 
 
 Allowed bases are `server_activity` and `visible_online`. Allowed periods are `7d`, `15d`, `30d`, `60d`, `90d`, `6mo`, and `1y`. The server calculates the UTC cutoff. Day periods are elapsed 24-hour periods. Calendar periods clamp to the last valid day. A preview changes no membership.
 
-A preview is bound to the actor, server, and authenticated session. It expires after five minutes. It returns the frozen cutoff, coverage generation, total eligible count, exclusion counts, and at most 25 oldest candidates. Unknown evidence, insufficient coverage, current visible presence, server voice participation, self, owner, administrators, equal or higher ranked members, and members with recent qualifying activity are excluded.
+A preview is bound to the actor, server, and authenticated session. It expires after five minutes. The server stores the coverage generation. It returns the frozen cutoff, total eligible count, exclusion counts, and at most 25 oldest candidates. Unknown evidence, insufficient coverage, current visible presence, server voice participation, self, owner, administrators, equal or higher ranked members, and members with recent qualifying activity are excluded.
 
 `POST /api/v1/servers/:id/member-prune/confirm` accepts an unmodified preview ID with an explicit, nonempty, distinct subset of its returned candidates. The subset has at most 25 members. The first successful submission binds the selection. A repeated submission with the same selection reads the durable receipt and cannot start another removal.
 
