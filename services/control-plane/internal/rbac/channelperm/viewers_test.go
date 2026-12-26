@@ -234,6 +234,48 @@ func TestVisibleChannels_EmptyAndChunked(t *testing.T) {
 	})
 }
 
+func TestFilterUsersByChannels(t *testing.T) {
+	t.Run("empty input skips query", func(t *testing.T) {
+		db, drv := openScriptedQueryDB(t)
+		got, err := FilterUsersByChannels(context.Background(), db, "srv-1", nil)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+		got, err = FilterUsersByChannels(context.Background(), db, "srv-1", []ChannelCandidates{{ChannelID: "ch-1"}})
+		require.NoError(t, err)
+		assert.Empty(t, got)
+		assert.Empty(t, drv.calls)
+	})
+
+	t.Run("filters each channel to its own candidates", func(t *testing.T) {
+		db, drv := openScriptedQueryDB(t, scriptedQueryResult{
+			cols: []string{"user_id", "channel_id"},
+			rows: [][]driver.Value{
+				{"u-1", "ch-1"},
+				{"u-2", "ch-1"},
+				{"u-2", "ch-2"},
+			},
+		})
+		got, err := FilterUsersByChannels(context.Background(), db, "srv-1", []ChannelCandidates{
+			{ChannelID: "ch-1", UserIDs: []string{"u-1"}},
+			{ChannelID: "ch-2", UserIDs: []string{"u-2"}},
+		})
+		require.NoError(t, err)
+		assert.Len(t, drv.calls, 1)
+		assert.Equal(t, map[string][]string{
+			"ch-1": {"u-1"},
+			"ch-2": {"u-2"},
+		}, got)
+	})
+
+	t.Run("propagates query error", func(t *testing.T) {
+		db, _ := openScriptedQueryDB(t, scriptedQueryResult{queryErr: errors.New("boom")})
+		_, err := FilterUsersByChannels(context.Background(), db, "srv-1", []ChannelCandidates{
+			{ChannelID: "ch-1", UserIDs: []string{"u-1"}},
+		})
+		require.ErrorContains(t, err, "query visible channels")
+	})
+}
+
 func TestVisibleChannels_ErrorPaths(t *testing.T) {
 	t.Run("query error", func(t *testing.T) {
 		db, _ := openScriptedQueryDB(t, scriptedQueryResult{queryErr: errors.New("boom")})

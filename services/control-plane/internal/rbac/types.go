@@ -85,6 +85,11 @@ const (
 	// Server subscription management
 	PermManageSubscription       Permission = 1 << 36 // Manage server Mach-tier subscription setup
 	PermInitiateAfterburnerBoost Permission = 1 << 37 // Initiate and cancel Afterburner crowd-funded boost pools
+	// Member activity is aggregated at server scope and is never eligible for a
+	// channel or category override. It is deliberately absent from every
+	// automatic preset; owners and Administrators receive it, while other
+	// members need an explicit role delegation.
+	PermViewMemberActivity Permission = 1 << 38 // View aggregate visible-online and server activity dates
 
 	// Administrator (superuser) - grants all permissions
 	// Use bit 62 instead of 63 to avoid int64 overflow (bit 63 is sign bit)
@@ -139,7 +144,7 @@ var AdminPermissions = ModeratorPermissions | PermManageChannels | PermManageRol
 // Owner does NOT get PermAdministrator by default (explicit security decision).
 // It holds the voice any-rank sub-permissions, which no preset does.
 var OwnerPermissions = AdminPermissions | PermManageServer | PermManageCryptoRotation | PermMentionEveryone |
-	AnyRankPermissions | PermManageSubscription | PermInitiateAfterburnerBoost
+	AnyRankPermissions | PermManageSubscription | PermInitiateAfterburnerBoost | PermViewMemberActivity
 
 // DangerousPermissions is the set an enforcing server withholds from a member
 // with no inline MFA factor (#3453). Bits 0, 1, 3, 4, 7, 8, 14, 25, 30, 36 and 37.
@@ -174,7 +179,7 @@ const ConcretePermissions = PermManageServer | PermManageRoles | PermManageRoles
 	PermScreenShare | PermAttachFiles | PermUseExternalEmoji | PermMentionEveryone |
 	PermManageDevResources | PermMentionRoles | PermMentionUsers | PermVideo | PermTimeoutMembers |
 	PermManageChannelPermissions | PermMuteMembersAnyRank | PermDeafenMembersAnyRank | PermMoveMembersAnyRank |
-	PermManageSubscription | PermInitiateAfterburnerBoost
+	PermManageSubscription | PermInitiateAfterburnerBoost | PermViewMemberActivity
 
 // TextChannelOverridablePermissions (C_text) is the set a permission override
 // on a text or bulletin channel may carry (#452, D-M11): bits 3, 10-15, 22,
@@ -212,12 +217,12 @@ const VoiceOnlyChannelPermissions = VoiceChannelOverridablePermissions &^ TextCh
 
 // ServerOnlyPermissions is every concrete permission that only means something
 // at server scope, so no override may carry it (#452): bits 0, 1, 2, 4-8, 23,
-// 25, 29, 36 and 37. With ChannelOverridablePermissions it partitions
+// 25, 29, 36-38. With ChannelOverridablePermissions it partitions
 // ConcretePermissions.
 const ServerOnlyPermissions = PermManageServer | PermManageRoles | PermManageRolesAssign |
 	PermManageCryptoRotation | PermViewAuditLog | PermInvite | PermKick | PermBan |
 	PermUseExternalEmoji | PermManageDevResources | PermTimeoutMembers | PermManageSubscription |
-	PermInitiateAfterburnerBoost
+	PermInitiateAfterburnerBoost | PermViewMemberActivity
 
 // OverridablePermissionsForChannelType returns the catalog set for a channel of
 // the given type (#452, D-M11): C_voice for "voice" and C_text for every other
@@ -252,7 +257,7 @@ type MFAMask struct {
 // unchanged. Otherwise bit 62 is EXPANDED into ConcretePermissions — an
 // Administrator keeps every non-dangerous concrete bit, because Permission.Has
 // stops short-circuiting once bit 62 is cleared — and the dangerous bits are
-// removed. Undefined bits 31–32 and 38–61 pass through untouched, though no
+// removed. Undefined bits 31–32 and 39–61 pass through untouched, though no
 // stored role holds them: role writes refuse them and 000231/000236 cleared
 // them. Bit 63 is never set. Apply is idempotent.
 func (m MFAMask) Apply(p Permission) Permission {
@@ -351,6 +356,7 @@ var PermissionNames = map[Permission]string{
 	PermMoveMembersAnyRank:       "move_members_any_rank",
 	PermManageSubscription:       "manage_subscription",
 	PermInitiateAfterburnerBoost: "initiate_afterburner_boost",
+	PermViewMemberActivity:       "view_member_activity",
 	PermAdministrator:            "administrator",
 }
 

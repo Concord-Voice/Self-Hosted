@@ -71,7 +71,7 @@ func TestCategorySyncReplacement_Workload500By100(t *testing.T) {
 	// rollback; this workload deliberately makes a large uncommitted rewrite.
 	t.Cleanup(func() { _ = tx.Rollback() })
 	started := time.Now()
-	require.NoError(t, rbac.ReplaceCategoryOverridesForChannelsTx(ctx, tx, categoryID, childIDs))
+	require.NoError(t, rbac.ReplaceCategoryOverridesForChannelsTx(ctx, tx, categoryID, childIDs, rbac.PermSendMessages))
 	replacementDuration := time.Since(started)
 
 	var replaced, projected int

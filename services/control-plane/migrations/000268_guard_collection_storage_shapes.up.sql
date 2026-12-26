@@ -1,4 +1,4 @@
--- 000267_guard_collection_storage_shapes.up.sql
+-- 000268_guard_collection_storage_shapes.up.sql
 -- Add checks only when historical data is compatible; see operator preflight.
 -- SHARE permits concurrent reads while serializing writers for the scan/add.
 SET LOCAL lock_timeout = '3s';
@@ -14,7 +14,7 @@ BEGIN
            OR (conrelid = 'channel_groups'::regclass
                AND conname = 'channel_groups_position_range_check')
     ) THEN
-        RAISE EXCEPTION 'collection storage check name already exists; refusing 000267';
+        RAISE EXCEPTION 'collection storage check name already exists; refusing 000268';
     END IF;
 
     IF NOT EXISTS (
@@ -25,7 +25,7 @@ BEGIN
             ADD CONSTRAINT server_bans_reason_length_check
             CHECK (reason IS NULL OR char_length(reason) <= 512) NOT VALID;
         COMMENT ON CONSTRAINT server_bans_reason_length_check ON server_bans
-            IS 'Concord collection storage check (000267)';
+            IS 'Concord collection storage check (000268)';
     END IF;
 
     IF NOT EXISTS (
@@ -36,7 +36,7 @@ BEGIN
             ADD CONSTRAINT channel_groups_position_range_check
             CHECK (position >= 0 AND position < 500) NOT VALID;
         COMMENT ON CONSTRAINT channel_groups_position_range_check ON channel_groups
-            IS 'Concord collection storage check (000267)';
+            IS 'Concord collection storage check (000268)';
     END IF;
 END
 $$;

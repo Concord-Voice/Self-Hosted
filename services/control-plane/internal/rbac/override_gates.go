@@ -195,6 +195,50 @@ func lockOverrideUpsertGateTx(
 	return lockRoleGateTx(ctx, tx, serverID, userID, stepup.LockForNoKeyUpdate, mfaenforce.ServerForUpdate, confirm)
 }
 
+// ErrOverrideCopyExceedsActor is returned when copying category ALLOW
+// overrides onto a channel would confer bits the actor lacks at server scope.
+var ErrOverrideCopyExceedsActor = errors.New("copied overrides confer permissions the actor lacks")
+
+// authorizeOverrideCopy checks whether actorPerms (masked server scope) covers
+// copiedAllow. Administrator passes unconditionally.
+func authorizeOverrideCopy(actorPerms Permission, copiedAllow int64) error {
+	if actorPerms.Has(PermAdministrator) {
+		return nil
+	}
+	if Permission(copiedAllow)&^actorPerms != 0 {
+		return ErrOverrideCopyExceedsActor
+	}
+	return nil
+}
+
+// readCategoryCopiedAllowTx computes the BIT_OR of category ALLOW bits that
+// would actually land on channelIDs after child type-masking and server-role
+// validation (matching replaceChannelOverridesForSyncTx).
+func readCategoryCopiedAllowTx(ctx context.Context, q rowQuerier, categoryID string, channelIDs []string) (int64, error) {
+	if len(channelIDs) == 0 {
+		return 0, nil
+	}
+	var copied int64
+	if err := q.QueryRowContext(ctx, `
+		SELECT COALESCE(BIT_OR(
+			category.allow & CASE WHEN ch.type = 'voice' THEN $3::bigint ELSE $4::bigint END
+		), 0)
+		FROM category_permission_overrides AS category
+		JOIN channels AS ch ON ch.id = ANY($2::uuid[])
+		WHERE category.category_id = $1
+		  AND (category.target_type <> 'role' OR EXISTS (
+			SELECT 1 FROM roles AS role
+			JOIN channel_groups AS category_group ON category_group.server_id = role.server_id
+			WHERE category_group.id = $1 AND role.id = category.target_id
+		  ))`,
+		categoryID, pq.Array(channelIDs),
+		int64(VoiceChannelOverridablePermissions), int64(TextChannelOverridablePermissions),
+	).Scan(&copied); err != nil {
+		return 0, fmt.Errorf("read copied category allow overrides: %w", err)
+	}
+	return copied, nil
+}
+
 // overrideUpsertEscalationVerdict is the server-manager path's escalation
 // check on the requested allow: subsetEscalationVerdict, so an Administrator
 // is exempt and anyone else may allow only bits they hold at server scope.

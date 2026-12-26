@@ -50,6 +50,21 @@ func (r *Resolver) FilterVisibleUserIDsForChannelTx(
 	return channelperm.FilterUsers(ctx, tx, serverID, channelID, candidateUserIDs, 0)
 }
 
+// ChannelCandidates pairs one channel with the candidate users whose
+// visibility should be filtered in batch.
+type ChannelCandidates = channelperm.ChannelCandidates
+
+// FilterVisibleUserIDsForChannelsTx filters candidate visibility for a batch of
+// channels inside tx using one shared SQL predicate.
+func (r *Resolver) FilterVisibleUserIDsForChannelsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID string,
+	in []ChannelCandidates,
+) (map[string][]string, error) {
+	return channelperm.FilterUsersByChannels(ctx, tx, serverID, in)
+}
+
 // CanDistributeChannelKeyTx reports whether one current channel viewer can
 // serve as the sole writer for an incomplete initial key distribution.
 func (r *Resolver) CanDistributeChannelKeyTx(ctx context.Context, tx *sql.Tx, serverID, channelID, userID string) (bool, error) {

@@ -474,7 +474,7 @@ func TestAnyRankGate_CopyCascadesNeverPromptOrRefuse(t *testing.T) {
 		target := f.role(t, 0, 0)
 		orSeed(t, ts, ogChannelParent, channelID, target, arBit18, 0, 0)
 		orSeed(t, ts, ogCategoryParent, categoryID, target, arMutePair, 0, 0)
-		w := orSetSync(ts, channelID, f.mgr.AccessToken, true)
+		w := orSetSync(ts, channelID, f.owner.AccessToken, true)
 		require.Equal(t, rgOK, agClassify(http.StatusOK, w))
 		assert.True(t, orSynced(t, ts, channelID))
 		assert.Equal(t, arRow{allow: arMutePair, ok: true}, arChannelRow(t, ts, channelID, "role", target), "the channel holds the copy")

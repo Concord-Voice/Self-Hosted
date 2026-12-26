@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurefence"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
@@ -278,9 +280,17 @@ func (h *Handler) tryInsertInvite(c *gin.Context, serverID, userID string, maxUs
 			IsRevoked: false,
 		}
 
-		insertErr := h.tryInsertInviteAttemptTx(c.Request.Context(), &invite, maxUsesPtr, expiresAt)
+		insertErr := h.tryInsertInviteAttemptTx(c.Request.Context(), middleware.TokenCredentialEpoch(c), &invite, maxUsesPtr, expiresAt)
 
 		if insertErr != nil {
+			if errors.Is(insertErr, rbac.ErrAuthorizedWriteDenied) || errors.Is(insertErr, rbac.ErrNotMember) {
+				c.JSON(http.StatusForbidden, gin.H{"error": "You don't have permission to manage invites"})
+				return models.ServerInvite{}, false
+			}
+			if errors.Is(insertErr, credepoch.ErrEpochMismatch) || errors.Is(insertErr, credepoch.ErrBlocked) {
+				c.JSON(http.StatusUnauthorized, gin.H{"error": "Authentication required"})
+				return models.ServerInvite{}, false
+			}
 			if errors.Is(insertErr, sql.ErrNoRows) || isUniqueViolation(insertErr) {
 				continue
 			}
@@ -297,31 +307,30 @@ func (h *Handler) tryInsertInvite(c *gin.Context, serverID, userID string, maxUs
 }
 
 func (h *Handler) tryInsertInviteAttemptTx(
-	ctx context.Context, invite *models.ServerInvite, maxUsesPtr *int, expiresAt time.Time,
+	ctx context.Context, tokenEpoch string, invite *models.ServerInvite, maxUsesPtr *int, expiresAt time.Time,
 ) error {
-	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return err
+	req := rbac.AuthorizedWriteRequest{
+		ServerID:   invite.ServerID,
+		ActorID:    *invite.CreatedBy,
+		TokenEpoch: tokenEpoch,
+		Perm:       rbac.PermInvite,
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '3s'`); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('concord.vanity_invite.slug:' || LOWER($1::text), 0))`, invite.Code); err != nil {
-		return err
-	}
-	err = tx.QueryRowContext(ctx, `
-		INSERT INTO server_invites (id, server_id, code, created_by, max_uses, expires_at, created_at)
-		SELECT $1, $2, $3::text, $4, $5, $6, NOW()
-		WHERE NOT EXISTS (SELECT 1 FROM server_vanity_invites WHERE slug = LOWER($3::text))
-		  AND NOT EXISTS (SELECT 1 FROM server_vanity_invite_holdbacks WHERE slug = LOWER($3::text) AND held_until > NOW())
-		RETURNING created_at
-	`, invite.ID, invite.ServerID, invite.Code, invite.CreatedBy, maxUsesPtr, expiresAt).Scan(&invite.CreatedAt)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+	return rbac.WithServerAuthorizedWriteTx(ctx, h.db, h.resolver, req, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '3s'`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('concord.vanity_invite.slug:' || LOWER($1::text), 0))`, invite.Code); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `
+			INSERT INTO server_invites (id, server_id, code, created_by, max_uses, expires_at, created_at)
+			SELECT $1, $2, $3::text, $4, $5, $6, NOW()
+			WHERE NOT EXISTS (SELECT 1 FROM server_vanity_invites WHERE slug = LOWER($3::text))
+			  AND NOT EXISTS (SELECT 1 FROM server_vanity_invite_holdbacks WHERE slug = LOWER($3::text) AND held_until > NOW())
+			ON CONFLICT (code) DO NOTHING
+			RETURNING created_at
+		`, invite.ID, invite.ServerID, invite.Code, invite.CreatedBy, maxUsesPtr, expiresAt).Scan(&invite.CreatedAt)
+	})
 }
 
 func (h *Handler) broadcastMemberJoined(ctx context.Context, serverID, userID string) {
@@ -741,6 +750,11 @@ func (h *Handler) JoinServer(c *gin.Context) {
 	}
 
 	server, serverID := joined.server, joined.serverID
+	if h.resolver != nil {
+		if bumpErr := h.resolver.PublishPermissionInputChange(c.Request.Context(), rbac.UserPermissionChange(serverID, userID)); bumpErr != nil {
+			h.log.Error("invite join permission-cache generation bump failed", "failure_class", "permission_generation_bump_failed", "server_id", serverID, "user_id", userID, "error", bumpErr)
+		}
+	}
 	server.ServerTier = h.getServerTier(ctx, server.ID)
 	server.ServerTag = servertag.FilterForTier(server.ServerTier, joined.rawTag)
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -269,8 +270,6 @@ func TestConfirmTransferInvalidatesPermissionCache(t *testing.T) {
 	ctx := context.Background()
 
 	// Seed permission cache
-	ownerCacheKey := "perm:" + serverID + ":" + owner.ID
-	memberCacheKey := "perm:" + serverID + ":" + member.ID
 	testhelpers.PublishPermissionCache(t, ts.Redis, serverID, owner.ID, "", 99999)
 	testhelpers.PublishPermissionCache(t, ts.Redis, serverID, member.ID, "", 99999)
 
@@ -284,11 +283,12 @@ func TestConfirmTransferInvalidatesPermissionCache(t *testing.T) {
 	w = ts.DoRequest("POST", pathServersPrefix+serverID+pathTransferOwnershipConfirm, map[string]interface{}{keyPassword: testhelpers.TestAuthPlaintext}, testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 
-	// Verify cache invalidated
-	_, err := ts.Redis.Get(ctx, ownerCacheKey).Result()
-	assert.Error(t, err, "owner cache should be invalidated after confirm")
-	_, err = ts.Redis.Get(ctx, memberCacheKey).Result()
-	assert.Error(t, err, "member cache should be invalidated after confirm")
+	// Verify cache invalidated via generation bump
+	cache := rbac.NewPermissionCache(ts.Redis)
+	_, ok, _ := cache.Get(ctx, serverID, owner.ID, "")
+	assert.False(t, ok, "owner cache should be invalidated after confirm")
+	_, ok, _ = cache.Get(ctx, serverID, member.ID, "")
+	assert.False(t, ok, "member cache should be invalidated after confirm")
 }
 
 func TestConfirmTransferAuditLogWritten(t *testing.T) {
@@ -544,8 +544,6 @@ func TestReverseTransferCacheInvalidated(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 
 	// Seed cache again (after confirm invalidated it)
-	ownerCacheKey := "perm:" + serverID + ":" + owner.ID
-	memberCacheKey := "perm:" + serverID + ":" + member.ID
 	testhelpers.PublishPermissionCache(t, ts.Redis, serverID, owner.ID, "", 88888)
 	testhelpers.PublishPermissionCache(t, ts.Redis, serverID, member.ID, "", 88888)
 
@@ -559,11 +557,12 @@ func TestReverseTransferCacheInvalidated(t *testing.T) {
 	}, testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
 
-	// Verify cache invalidated
-	_, err = ts.Redis.Get(ctx, ownerCacheKey).Result()
-	assert.Error(t, err, "owner cache should be invalidated after reversal")
-	_, err = ts.Redis.Get(ctx, memberCacheKey).Result()
-	assert.Error(t, err, "member cache should be invalidated after reversal")
+	// Verify cache invalidated via generation bump
+	cache := rbac.NewPermissionCache(ts.Redis)
+	_, ok, _ := cache.Get(ctx, serverID, owner.ID, "")
+	assert.False(t, ok, "owner cache should be invalidated after reversal")
+	_, ok, _ = cache.Get(ctx, serverID, member.ID, "")
+	assert.False(t, ok, "member cache should be invalidated after reversal")
 }
 
 // =============================================================================

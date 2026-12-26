@@ -57,6 +57,7 @@ before allocation; it does not change existing rows or reads.
 | `features.maxMembersPerServer` | integer | Advisory ceiling. |
 | `features.entitlementMode` | string | `"saas"` or `"self-hosted-unlocked"` (derived from `instanceType`). On self-hosted, the control-plane entitlement resolver returns the maximal current entitlement set for every user. |
 | `features.activityHistorySupported` | boolean, optional | Emitted as `true` only when the cluster gate is enabled and the replica count was explicitly set to one. Otherwise omitted; the backend does not emit `false`. |
+| `features.memberManagement` | integer, optional | Version `1` advertises the additive member-management routes. Missing or a version the client does not understand leaves the extension unavailable. It does not promise pruning availability. The authenticated management read reports usable prune bases and their coverage. |
 | `features.linkPreviewPolicySync` | boolean, optional | Emitted as `true` only when the independent encrypted link-preview-policy endpoint and its password-rotation contract are both available. Missing or `false` means confirmed unsupported; a request, status, or schema failure is not confirmation and clients must fail closed to no automatic previews. |
 | `features.chunkedAttachmentUpload` | boolean | Whether the chunked upload session routes are reachable on this deployment (#2157). Always emitted — deliberately not `omitempty`, because an explicit `false` is the useful answer when object storage or the session Redis is absent. Mirrors the route-registration condition exactly (`internal/api/router.go:816`). A server that predates the field omits it; the client's zero value is `false`, so it fails closed to the single-shot path. |
 | `features.serverTagsSupported` | boolean | Whether this deployment supports server tags (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false` and hides server-tag controls. |
@@ -113,7 +114,9 @@ client reads absence as `false` and keeps the single-shot upload path) and
 `features.serverTagsSupported` (any older server omits it; a client reads
 absence as `false` and hides server-tag controls), and
 `features.linkPreviewPolicySync` (absence/`false` confirms that cross-device
-policy sync is unavailable), rather than calling the response malformed. Clients MUST validate
+policy sync is unavailable), and `features.memberManagement` (absence or an
+unknown version leaves the management extension unavailable), rather than calling
+the response malformed. Clients MUST validate
 at the boundary (zod per `[internal]rules/frontend.md`) and degrade gracefully rather
 than erroring on an unexpected shape. This is the single handshake that the
 self-hosted epic's SSO-suppression (#1619) and entitlement-unlock (#1620) children
@@ -203,4 +206,6 @@ GET /api/v1/server/capabilities
 These values are non-secret and flow through the deployment configuration.
 Other fields derive from existing server config (SMTP, SSO, WebAuthn presence).
 Activity History operator disclosure has its own settings-level availability
-contract and is not collapsed into this capability bit.
+contract and is not collapsed into this capability bit. Member-management
+metadata can be available while pruning remains withheld for missing coverage or
+the single-writer safety gate. See [member activity and pruning rollout](../runbooks/member-activity-pruning.md).

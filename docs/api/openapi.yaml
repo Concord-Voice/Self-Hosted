@@ -4337,8 +4337,10 @@ paths:
             own overrides; when their merged allow carries an "any rank" flag (bits 33-35, live or
             inactive) and the caller is neither the owner nor an Administrator, the enable is refused
             with `any_rank_requires_administrator: true` and the channel stays unsynced.
-            The rows copied in from the category are not checked. Disabling sync keeps the copied rows,
-            flags included, as the channel's own. When they carry an "any rank" flag, live or inactive,
+            The rows copied in from the category are checked against the caller's effective server
+            permissions: if any copied ALLOW bit exceeds what the caller holds, the enable is refused
+            with 403 `{"error": "Cannot grant permissions you do not have"}`. Disabling sync keeps the
+            copied rows, flags included, as the channel's own. When they carry an "any rank" flag, live or inactive,
             and the caller is neither the owner nor an Administrator, the disable is refused with
             `any_rank_requires_administrator: true` and the channel stays synced. Disabling sync on a
             channel that is already unsynced is not checked.
@@ -5755,6 +5757,14 @@ paths:
                           supported and missing/false as confirmed unsupported.
                           Fetch, non-2xx, or schema failures are errors and must
                           preserve the last confirmed support state.
+                      memberManagement:
+                        type: integer
+                        enum: [1]
+                        description: >-
+                          Optional member-management contract version. A present value of 1 enables
+                          private roster metadata and preview-first pruning. Missing or unknown
+                          values are unsupported. Request, status, or schema failures are errors and
+                          must preserve the last confirmed capability state.
                       linkPreviewPolicySync:
                         type: boolean
                         description: >-
@@ -19058,8 +19068,14 @@ paths:
                 $ref: '#/components/schemas/SuccessMessage'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Session credential epoch revoked or mismatched during the in-transaction re-check
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Insufficient permissions
+          description: Insufficient permissions (including revocation observed under the transaction lock)
           content:
             application/json:
               schema:
@@ -19464,8 +19480,14 @@ paths:
                     $ref: '#/components/schemas/ServerInvite'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Session credential epoch revoked or mismatched during the in-transaction re-check
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Insufficient permissions
+          description: Insufficient permissions (including revocation observed under the transaction lock)
           content:
             application/json:
               schema:
@@ -19907,6 +19929,193 @@ paths:
                       $ref: '#/components/schemas/MemberWithUser'
         '400':
           $ref: '#/components/responses/BadRequest'
+  /servers/{id}/member-management:
+    get:
+      tags:
+      - Members
+      summary: Read private member-management metadata
+      description: >-
+        Returns member lifecycle metadata for authorized server managers. The response is private
+        and must not be stored. Activity metadata remains available when pruning is unavailable.
+        Rate limit: 30 requests per minute.
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Private member-management metadata
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberManagementResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /servers/{id}/member-prune/preview:
+    post:
+      tags:
+      - Members
+      summary: Preview an inactive-member prune
+      description: >-
+        Creates a session-bound five-minute preview for one activity basis and period. Only the
+        listed candidates may be confirmed and each confirmation accepts at most 25 users.
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberPrunePreviewRequest'
+      responses:
+        '200':
+          description: Prune preview
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPrunePreview'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Preview service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Activity coverage changed or does not cover the selected period
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Member removal rate limit reached
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /servers/{id}/member-prune/confirm:
+    post:
+      tags:
+      - Members
+      summary: Confirm a previewed member prune
+      description: >-
+        Confirms up to 25 unique candidates from a live preview bound to the current session.
+        Read the receipt or its status endpoint until no result remains unconfirmed.
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberPruneConfirmRequest'
+      responses:
+        '200':
+          description: Prune receipt
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPruneReceipt'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Preview unavailable or expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Preview changed or activity coverage changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Member removal rate limit reached
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /servers/{id}/member-prune/{preview_id}:
+    get:
+      tags:
+      - Members
+      summary: Read a member-prune receipt
+      description: Returns a receipt for the caller and session that created the preview.
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      - name: preview_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Prune receipt
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPruneReceipt'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Preview unavailable or expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /servers/{id}/member-public-keys:
     get:
       tags:
@@ -20095,11 +20304,9 @@ paths:
 
         their own highest position, and only roles whose permissions are a subset of their own.
 
-        The role''s channel overrides count too: on every channel where one of the role''s overrides
-
-        allows bits, the actor must hold those bits on that channel, or the request gets the same
-
-        403 `{"error": "Cannot grant permissions you do not have"}`. An Administrator is exempt from
+        The role''s channel and category overrides count too: on every channel or category where one
+        of the role''s overrides allows bits, the actor must hold those bits, or the request gets
+        the same 403 `{"error": "Cannot grant permissions you do not have"}`. An Administrator is exempt from
 
         both subset checks only while their MFA-masked permissions still carry Administrator.
 
@@ -20146,7 +20353,7 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: Insufficient permissions, role position at/above the actor's own, or permission
-            escalation at server level or on any channel the role's overrides allow bits on
+            escalation at server level or on any channel or category override the role allows bits on
           content:
             application/json:
               schema:
@@ -20164,7 +20371,9 @@ paths:
       summary: Unassign a role from a member
       description: 'Remove a role assignment from a member. Requires the Manage Role Assignments permission;
 
-        default roles cannot be unassigned, hierarchy checks apply for non-owners.
+        default roles cannot be unassigned, hierarchy checks apply for non-owners, and removing a role
+        that lifts channel or category DENY overrides whose bits the caller lacks returns 403.
+        On MFA-enforcing servers, dangerous-action step-up/enrollment checks apply as on role deletion.
 
         Rate limit: 5 requests per minute.
 
@@ -20196,7 +20405,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Insufficient permissions, default role, or hierarchy violation
+          description: Insufficient permissions, default role, hierarchy violation, lifted channel/category DENY escalation, or MFA step-up/enrollment requirement
           content:
             application/json:
               schema:
@@ -20953,7 +21162,8 @@ paths:
       description: >-
         Delete a role (cascades member assignments). Requires the Manage Roles permission;
 
-        managed and default roles cannot be deleted, hierarchy checks apply for non-owners.
+        managed and default roles cannot be deleted, hierarchy checks apply for non-owners, and
+        deleting a role that lifts channel or category DENY overrides whose bits the caller lacks returns 403.
 
         Rate limit: 5 requests per minute.
 
@@ -29436,6 +29646,178 @@ components:
           format: date-time
           nullable: true
           description: UTC timestamp until this member may send messages, react, or join voice channels
+    MemberManagementResponse:
+      type: object
+      required: [server_time, can_view_activity, prune_bases, coverage, members]
+      properties:
+        server_time:
+          type: string
+          format: date-time
+        can_view_activity:
+          type: boolean
+        prune_bases:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPruneBasis'
+        coverage:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/MemberActivityCoverage'
+        members:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberManagementMember'
+    MemberActivityCoverage:
+      type: object
+      required: [observed_since, fresh_until, periods]
+      properties:
+        observed_since:
+          type: string
+          format: date-time
+        fresh_until:
+          type: string
+          format: date-time
+        periods:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPrunePeriod'
+    MemberManagementMember:
+      type: object
+      required: [user_id, joined_at, account_created_at]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        joined_at:
+          type: string
+          format: date-time
+        account_created_at:
+          type: string
+          format: date-time
+        last_visible_online_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_server_activity_at:
+          type: string
+          format: date-time
+          nullable: true
+    MemberPruneBasis:
+      type: string
+      enum: [visible_online, server_activity]
+    MemberPrunePeriod:
+      type: string
+      enum: [7d, 15d, 30d, 60d, 90d, 6mo, 1y]
+    MemberPrunePreviewRequest:
+      type: object
+      additionalProperties: false
+      required: [basis, period]
+      properties:
+        basis:
+          $ref: '#/components/schemas/MemberPruneBasis'
+        period:
+          $ref: '#/components/schemas/MemberPrunePeriod'
+    MemberPrunePreview:
+      type: object
+      required: [basis, period, preview_id, cutoff, expires_at, eligible_total, excluded, candidates]
+      properties:
+        basis:
+          $ref: '#/components/schemas/MemberPruneBasis'
+        period:
+          $ref: '#/components/schemas/MemberPrunePeriod'
+        preview_id:
+          type: string
+          format: uuid
+        cutoff:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        eligible_total:
+          type: integer
+          minimum: 0
+        excluded:
+          type: object
+          required: [protected, unknown, recent]
+          properties:
+            protected:
+              type: integer
+              minimum: 0
+            unknown:
+              type: integer
+              minimum: 0
+            recent:
+              type: integer
+              minimum: 0
+        candidates:
+          type: array
+          maxItems: 25
+          items:
+            $ref: '#/components/schemas/MemberPruneCandidate'
+    MemberPruneCandidate:
+      type: object
+      required: [user_id, username, joined_at, observed_at]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        username:
+          type: string
+        display_name:
+          type: string
+          nullable: true
+        joined_at:
+          type: string
+          format: date-time
+        observed_at:
+          type: string
+          format: date-time
+    MemberPruneConfirmRequest:
+      type: object
+      additionalProperties: false
+      required: [preview_id, user_ids]
+      properties:
+        preview_id:
+          type: string
+          format: uuid
+        user_ids:
+          type: array
+          minItems: 1
+          maxItems: 25
+          uniqueItems: true
+          items:
+            type: string
+            format: uuid
+    MemberPruneReceipt:
+      type: object
+      required: [preview_id, status, results, counts]
+      properties:
+        preview_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [preview, processing, completed]
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPruneResult'
+        counts:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+    MemberPruneResult:
+      type: object
+      required: [user_id, outcome]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        outcome:
+          type: string
+          enum: [removed, delivery_pending, skipped, failed, unconfirmed]
     MemberPublicKey:
       type: object
       properties:

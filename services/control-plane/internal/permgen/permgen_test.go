@@ -12,7 +12,11 @@ func TestKeys(t *testing.T) {
 	const id = "0f8fad5b-d9cb-469f-a165-70867728950e"
 	require.Equal(t, "permgen:u:"+id, UserKey(id))
 	require.Equal(t, "permgen:s:"+id, ServerKey(id))
+	require.Equal(t, "permgen:mu:"+id, MFAUserKey(id))
+	require.Equal(t, "permgen:ms:"+id, MFAServerKey(id))
 	require.Equal(t, "permgen:u:"+id, UserKey("{0F8FAD5BD9CB469FA16570867728950E}"), "every uuid spelling is one key")
+	require.Equal(t, "permgen:mu:"+id, MFAUserKey("{0F8FAD5BD9CB469FA16570867728950E}"))
+	require.Equal(t, "permgen:ms:"+id, MFAServerKey("{0F8FAD5BD9CB469FA16570867728950E}"))
 }
 
 // TestCanonicalID: every spelling PostgreSQL resolves to one uuid folds to its

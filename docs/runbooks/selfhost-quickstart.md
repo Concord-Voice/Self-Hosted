@@ -114,7 +114,7 @@ If `up` fails before the media plane finishes starting, the media plane can be l
 
 New installations and upgrades default to `COLLECTION_LIMITS_ENABLED=false`. The installer writes this setting to the installation’s root configuration file. Both Compose configurations pass it to the control plane. A missing value also defaults to false. The server can advertise `features.collectionPagesV1` and serve paged reads while the write limits are off.
 
-Before migrations 000267 and 000268, run the [read-only storage checks](collection-pagination-preflight.sql) against the target database. Retain only the counts. The migrations preserve existing data and can skip an incompatible check. Verify both constraints after the upgrade. Resolve any skipped check with a reviewed, data-preserving migration before enabling limits.
+Before migrations 000268 and 000269, run the [read-only storage checks](collection-pagination-preflight.sql) against the target database. Retain only the counts. The migrations preserve existing data and can skip an incompatible check. Verify both constraints after the upgrade. Resolve any skipped check with a reviewed, data-preserving migration before enabling limits.
 
 Leave the flag off until the operator has reviewed existing collection sizes, confirmed the workload and rollback budgets, and verified that all supported clients can page collections and move channel groups atomically. Enabling the flag on every control-plane instance limits growth to 20 distinct reactions per message, 100 permission targets per channel or category, and 500 channel groups per server. Active bans and the number of group conversations a person belongs to remain uncapped. The flag leaves group participant limits unchanged.
 
