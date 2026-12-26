@@ -78,6 +78,8 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Security
 
+- **RBAC:** Closed role-conferral gaps across category ALLOW overrides on role assignment, lifted channel/category DENY overrides on role unassignment and deletion, and copied category ALLOW overrides on channel permission sync and synced moves/reorders; added MFA enrollment parity on role unassignment.
+- **RBAC:** Fenced cached permission reads with `PublishPermissionInputChange` across all permission-input writers, isolated step-up MFA grace generations (`permgen:mu:`, `permgen:ms:`), added detached retry/unlink and bounded in-process cache bypass on Redis bump failure, enforced shared-lock in-transaction re-checks on unban and invite creation, and chunked voice presence capture in 64-channel batches.
 - **Admin Console:** Locked admin enrollment to the body-only single-use contract: `GET /admin/enroll` rejects URL query strings with `400`, `POST /admin/api/v1/enroll/{begin,finish}` rejects URL query strings with uniform `401` without consuming tokens or lockout budget, and all enrollment responses set `Cache-Control: private, no-store`.
 - **Admin Console:** Admin enrollment now opens at the clean `/admin/enroll` URL without username or token query parameters; `adminctl` prints them separately and the enrollment form accepts them only in memory-only inputs sent in the JSON begin request.
 - **Authentication:** Removed the `recovery_token` URL query-parameter fallback from recovery polling; recovery bearer tokens are now accepted only from the `Authorization: Bearer` header.
