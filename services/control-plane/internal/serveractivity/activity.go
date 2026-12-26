@@ -13,10 +13,10 @@ import (
 // ErrMembershipIncarnationChanged means the expected membership ended or was replaced.
 var ErrMembershipIncarnationChanged = errors.New("server membership incarnation changed")
 
-// RecordCurrentTx locks the current membership and advances its aggregate
-// activity timestamp using the database clock. The shared membership lock is
-// held through the caller's transaction, so a leave cannot race this write.
-func RecordCurrentTx(ctx context.Context, tx *sql.Tx, serverID, userID string) error {
+// RecordCurrentTx records an admitted voice join only if it belongs to the
+// current membership. The clamped event time excludes late events from a prior
+// membership. Only the database clock supplies the persisted observation.
+func RecordCurrentTx(ctx context.Context, tx *sql.Tx, serverID, userID string, eventAt time.Time) error {
 	if tx == nil {
 		return errors.New("server activity transaction unavailable")
 	}
@@ -25,11 +25,13 @@ func RecordCurrentTx(ctx context.Context, tx *sql.Tx, serverID, userID string) e
 	if err := tx.QueryRowContext(ctx, `
 		SELECT joined_at
 		FROM server_members
-		WHERE server_id = $1 AND user_id = $2
+		WHERE server_id = $1 AND user_id = $2 AND joined_at <= $3
 		FOR SHARE
-	`, serverID, userID).Scan(&joinedAt); err != nil {
+	`, serverID, userID, eventAt).Scan(&joinedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return ErrMembershipIncarnationChanged
+			// Voice owns its participant lifecycle. A late event with no
+			// corresponding membership has no activity row to advance.
+			return nil
 		}
 		return fmt.Errorf("lock current server membership for activity: %w", err)
 	}

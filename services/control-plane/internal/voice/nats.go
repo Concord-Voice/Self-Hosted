@@ -4016,7 +4016,7 @@ func (s *NATSSubscriber) mutateServerVoiceParticipant(
 			}
 			if mutationResult.applied && serverID != uuid.Nil && recordServerActivity &&
 				(mutationResult.added || mutationResult.reclaimed) {
-				if err := serveractivity.RecordCurrentTx(ctx, tx, serverID.String(), senderID.String()); err != nil {
+				if err := serveractivity.RecordCurrentTx(ctx, tx, serverID.String(), senderID.String(), eventAt); err != nil {
 					return false, fmt.Errorf("record server member voice activity: %w", err)
 				}
 			}

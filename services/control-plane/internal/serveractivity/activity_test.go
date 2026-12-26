@@ -35,7 +35,7 @@ func TestRecordCurrentTx_CurrentMembershipOnly(t *testing.T) {
 		tx, err := db.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer func() { _ = tx.Rollback() }()
-		require.NoError(t, serveractivity.RecordCurrentTx(ctx, tx, serverID, userID))
+		require.NoError(t, serveractivity.RecordCurrentTx(ctx, tx, serverID, userID, joined))
 		require.NoError(t, tx.Commit())
 		var first time.Time
 		require.NoError(t, db.QueryRow(`SELECT last_server_activity_at FROM server_member_activity WHERE server_id=$1 AND user_id=$2`, serverID, userID).Scan(&first))
@@ -43,7 +43,7 @@ func TestRecordCurrentTx_CurrentMembershipOnly(t *testing.T) {
 		tx, err = db.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer func() { _ = tx.Rollback() }()
-		require.NoError(t, serveractivity.RecordCurrentTx(ctx, tx, serverID, userID))
+		require.NoError(t, serveractivity.RecordCurrentTx(ctx, tx, serverID, userID, joined))
 		require.NoError(t, tx.Commit())
 		var second time.Time
 		require.NoError(t, db.QueryRow(`SELECT last_server_activity_at FROM server_member_activity WHERE server_id=$1 AND user_id=$2`, serverID, userID).Scan(&second))
@@ -58,7 +58,7 @@ func TestRecordCurrentTx_CurrentMembershipOnly(t *testing.T) {
 		tx, err := db.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer func() { _ = tx.Rollback() }()
-		require.NoError(t, serveractivity.RecordCurrentTx(ctx, tx, server.String(), member.String()))
+		require.NoError(t, serveractivity.RecordCurrentTx(ctx, tx, server.String(), member.String(), time.Now().Add(time.Second)))
 		require.NoError(t, tx.Rollback())
 		var n int
 		require.NoError(t, db.QueryRow(`SELECT count(*) FROM server_member_activity WHERE server_id=$1 AND user_id=$2`, server, member).Scan(&n))
