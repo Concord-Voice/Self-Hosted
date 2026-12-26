@@ -310,13 +310,13 @@ func TestMemberPruneConfirmSkipsChangedEvidenceAndRejoin(t *testing.T) {
 			_, err := f.ts.DB.Exec(`UPDATE member_activity_coverage SET generation=generation+1 WHERE basis='server_activity'`)
 			require.NoError(t, err)
 		}},
-		{"presence guard unavailable", func(t *testing.T, f eligiblePruneFixture) {
+		{"presence guard unavailable", func(_ *testing.T, f eligiblePruneFixture) {
 			f.h.SetPrunePresenceForTest(busyPrunePresence{})
 		}},
-		{"visible before removal", func(t *testing.T, f eligiblePruneFixture) {
+		{"visible before removal", func(_ *testing.T, f eligiblePruneFixture) {
 			f.h.SetPrunePresenceForTest(onlinePrunePresence{})
 		}},
-		{"readiness lost after claim", func(t *testing.T, f eligiblePruneFixture) {
+		{"readiness lost after claim", func(_ *testing.T, f eligiblePruneFixture) {
 			f.h.SetGraphPresenceCapture(&pruneCapture{db: f.ts.DB, beforeRemoval: func() { f.h.SetPrunePresenceForTest(nil) }})
 		}},
 		{"new activity", func(t *testing.T, f eligiblePruneFixture) {
