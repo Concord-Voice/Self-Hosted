@@ -641,7 +641,10 @@ func (h *Handler) ListRoles(c *gin.Context) {
 		return
 	}
 
-	resp := gin.H{"roles": roles, "capabilities": gin.H{"voice_any_rank": true}}
+	resp := gin.H{"roles": roles, "capabilities": gin.H{
+		"view_member_activity": true,
+		"voice_any_rank":       true,
+	}}
 
 	// Self-scoped: the CALLER's own ceiling only, never another member's. The
 	// route carries RequireMembership so user_id is present; the emptiness

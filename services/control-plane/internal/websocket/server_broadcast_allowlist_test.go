@@ -58,7 +58,6 @@ var allowedUnfilteredServerEvents = map[string]bool{
 var allowedDynamicServerBroadcastSites = map[string]bool{
 	"channels/groups.go:broadcastChannelGroup":       true,
 	"emojis/mutations.go:broadcastEmojiEvent":        true,
-	"members/handlers.go:RemoveMember":               true,
 	"members/handlers.go:BanMember":                  true,
 	"expiration/notifier.go:EmitServerPurged":        true,
 	"websocket/hub.go:BroadcastToServer":             true,

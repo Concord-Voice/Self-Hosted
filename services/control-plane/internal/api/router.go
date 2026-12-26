@@ -35,6 +35,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/klipy"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/managedredis"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/memberactivity"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/members"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/messages"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
@@ -83,6 +84,10 @@ const (
 	pathIDMembers            = "/:id/members"
 	pathIDMembersUserID      = "/:id/members/:user_id"
 	pathIDMembersTimeout     = "/:id/members/:user_id/timeout"
+	pathIDMemberManagement   = "/:id/member-management"
+	pathIDMemberPrunePreview = "/:id/member-prune/preview"
+	pathIDMemberPruneConfirm = "/:id/member-prune/confirm"
+	pathIDMemberPruneStatus  = "/:id/member-prune/:preview_id"
 	pathIDRead               = "/:id/read"
 	pathIDKeys               = "/:id/keys"
 	pathIDOverrides          = "/:id/overrides"
@@ -1051,6 +1056,37 @@ func initPhoneOperations(ctx context.Context, db *sql.DB, limits *redis.Client, 
 	return mfa.NewPhoneOperationsWithPolicy(db, keyring, cfg, provider, generation, limits, policy)
 }
 
+// startMemberActivity begins a fresh observation interval on every start.
+// The ordinary roster remains available while a deployment is being migrated.
+// Reader readiness is independent of the optional single-writer pruning lease.
+func startMemberActivity(ctx context.Context, db *sql.DB, hub *websocket.Hub, log *logger.Logger) (bool, func()) {
+	service := memberactivity.NewService(db)
+	stop := func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := service.Stop(stopCtx); err != nil {
+			log.Warn("Member activity service did not stop cleanly", "failure_class", "member_activity_stop")
+		}
+	}
+	if err := service.Start(ctx); err != nil {
+		log.Warn("Member activity service unavailable", "failure_class", "member_activity_start")
+		return false, stop
+	}
+	if err := service.EnableBasis(ctx, memberactivity.BasisVisibleOnline); err != nil {
+		log.Warn("Member activity visible basis unavailable", "failure_class", "member_activity_visible_basis")
+		stop()
+		return false, stop
+	}
+	hub.SetMemberActivityService(service)
+	if err := service.EnableBasis(ctx, memberactivity.BasisServerActivity); err != nil {
+		log.Warn("Member activity server basis unavailable", "failure_class", "member_activity_server_basis")
+	}
+	if err := service.EnablePruning(ctx, memberactivity.ConfigFromEnv()); err != nil {
+		log.Warn("Member pruning unavailable", "failure_class", "member_activity_lease")
+	}
+	return true, stop
+}
+
 // NewRouter creates a new API router and returns its background runtime dependencies.
 func NewRouter(
 	lifecycleCtx context.Context,
@@ -1101,6 +1137,8 @@ func NewRouter(
 	if err := bindPresenceHistoryRuntime(hub, presenceHistoryService); err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
+
+	memberManagementReady, stopMemberActivity := startMemberActivity(lifecycleCtx, db, hub, log)
 
 	// Fence the phone generation after admission validation and before opening
 	// NATS connections or starting the readiness prober.
@@ -1541,6 +1579,9 @@ func NewRouter(
 	// capability can never advertise a gate the guard would not have admitted.
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
 		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "")
+	if memberManagementReady {
+		serverCapabilitiesHandler.SetMemberManagement(1)
+	}
 	updatesHandler := updates.NewHandler(cfg, log)
 	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
@@ -2835,6 +2876,33 @@ func NewRouter(
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
 					membersHandler.ListMembers,
 				)
+				// The member-management supplement leaves the base roster's
+				// compatibility contract intact. Each handler resolves current
+				// server-scoped authority itself so a request cannot be authorized
+				// against stale middleware state.
+				serverRoutes.GET(pathIDMemberManagement,
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					rbac.RequireMembership(rbacResolver),
+					membersHandler.MemberManagement,
+				)
+				// Preview and confirmation have distinct route-scoped per-user
+				// counters. The confirmation handler additionally charges each
+				// selected target against the moderation budget before work begins.
+				serverRoutes.POST(pathIDMemberPrunePreview,
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					rbac.RequireMembership(rbacResolver),
+					membersHandler.PreviewMemberPrune,
+				)
+				serverRoutes.POST(pathIDMemberPruneConfirm,
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					rbac.RequireMembership(rbacResolver),
+					membersHandler.ConfirmMemberPrune,
+				)
+				serverRoutes.GET(pathIDMemberPruneStatus,
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					rbac.RequireMembership(rbacResolver),
+					membersHandler.MemberPruneStatus,
+				)
 
 				// List member public keys for E2EE channel wrapping (30 requests per minute)
 				serverRoutes.GET("/:id/member-public-keys",
@@ -3747,6 +3815,7 @@ func NewRouter(
 		readinessProber.Stop()
 		stopAdministratorOverrideCleanup()
 		rbac.AwaitAdministratorOverrideCleanupStop(waitAdministratorOverrideCleanup, rbac.AdministratorOverrideCleanupStopWait, log)
+		stopMemberActivity()
 		presenceCloser()
 		authHandler.CloseRecoveryJobs()
 	}
@@ -3988,6 +4057,8 @@ var nightwatchFallbackEvents = map[securityevent.RouteTemplate]securityevent.Eve
 	securityevent.RouteServerRoleDelete:          {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerRoleDelete},
 	securityevent.RouteServerMemberRoleCreate:    {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberRoleCreate},
 	securityevent.RouteServerMemberRoleDelete:    {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberRoleDelete},
+	securityevent.RouteServerMemberPrunePreview:  {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberPrunePreview},
+	securityevent.RouteServerMemberPruneConfirm:  {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberPruneConfirm},
 	securityevent.RouteServerTransferOwnership:   {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerTransferOwnership},
 	securityevent.RouteServerTransferOwnershipOK: {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerTransferOwnershipOK},
 	securityevent.RouteServerMFAEnforcement:      {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMFAEnforcement},
@@ -4005,6 +4076,10 @@ var nightwatchRoutes = map[string]securityevent.RouteTemplate{
 	"POST /api/v1/servers/:id/roles": securityevent.RouteServerRoleCreate, "PATCH /api/v1/servers/:id/roles/:role_id": securityevent.RouteServerRolePatch,
 	"DELETE /api/v1/servers/:id/roles/:role_id": securityevent.RouteServerRoleDelete, "POST /api/v1/servers/:id/members/:user_id/roles": securityevent.RouteServerMemberRoleCreate,
 	"DELETE /api/v1/servers/:id/members/:user_id/roles/:role_id": securityevent.RouteServerMemberRoleDelete, "POST /api/v1/servers/:id/transfer-ownership": securityevent.RouteServerTransferOwnership,
+	"GET /api/v1/servers/:id/member-management":           securityevent.RouteServerMemberManagementGet,
+	"GET /api/v1/servers/:id/member-prune/:preview_id":    securityevent.RouteServerMemberPruneStatus,
+	"POST /api/v1/servers/:id/member-prune/preview":       securityevent.RouteServerMemberPrunePreview,
+	"POST /api/v1/servers/:id/member-prune/confirm":       securityevent.RouteServerMemberPruneConfirm,
 	"POST /api/v1/servers/:id/transfer-ownership/confirm": securityevent.RouteServerTransferOwnershipOK,
 	"PUT /api/v1/servers/:id/mfa-enforcement":             securityevent.RouteServerMFAEnforcement,
 	"POST /api/v1/auth/step-up/password":                  securityevent.RouteStepUpPassword,

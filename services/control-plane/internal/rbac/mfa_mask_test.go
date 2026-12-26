@@ -27,10 +27,10 @@ var (
 	offMask        = rbac.MFAMask{}
 )
 
-// concreteMinusDangerous is 0xE7FFFFFFF &^ 0x4200419B: what an unenrolled
+// concreteMinusDangerous is 0x7E7FFFFFFF &^ 0x304200419B: what an unenrolled
 // Administrator (or owner) keeps on an enforcing server, the any-rank bits
 // 33-35 included.
-const concreteMinusDangerous = rbac.Permission(0xE3DFFBE64)
+const concreteMinusDangerous = rbac.Permission(0x4E3DFFBE64)
 
 // U1 (table). Kills: EXPAND removed (the Administrator rows lose every
 // concrete bit), Dangerous applied before EXPAND (EXPAND re-adds them), bit 62
@@ -95,7 +95,7 @@ func concreteBits() []rbac.Permission {
 // concrete bit.
 func TestMFAMaskApplyPreservesEveryNonDangerousBit(t *testing.T) {
 	bits := concreteBits()
-	require.Len(t, bits, 36)
+	require.Len(t, bits, 37)
 	for i := 0; i < 2000; i++ {
 		raw := derivedRaw("I1", i)
 		if i%2 == 0 {
@@ -130,7 +130,7 @@ func TestMFAMaskApplyIsIdempotent(t *testing.T) {
 // U3. Pins both constants and their bit lists.
 func TestMFAMaskConstantsArePinned(t *testing.T) {
 	assert.Equal(t, rbac.Permission(0x304200419B), rbac.DangerousPermissions)
-	assert.Equal(t, rbac.Permission(0x3E7FFFFFFF), rbac.ConcretePermissions)
+	assert.Equal(t, rbac.Permission(0x7E7FFFFFFF), rbac.ConcretePermissions)
 	var dangerousBits []int
 	for i := 0; i < 64; i++ {
 		if rbac.DangerousPermissions&(rbac.Permission(1)<<i) != 0 {

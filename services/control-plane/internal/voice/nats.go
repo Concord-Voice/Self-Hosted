@@ -28,6 +28,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/roomplacement"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serveractivity"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -3700,6 +3701,7 @@ func (s *NATSSubscriber) deleteCapturedPrivateActivityGenerations(
 }
 
 type serverVoiceMutationResult struct {
+	freshJoin              bool
 	meta                   *voiceParticipantBroadcastMeta
 	applied                bool
 	added                  bool
@@ -3975,7 +3977,7 @@ func (s *NATSSubscriber) upsertServerVoiceParticipant(
 	admission *voiceJoinedAdmission,
 ) (serverVoiceMutationResult, error) {
 	mutationResult, applied, claimStatus, err := s.mutateServerVoiceParticipant(
-		ctx, uuid.Nil, channelID, senderID, eventAt, admission, false,
+		ctx, uuid.Nil, channelID, senderID, eventAt, serverHeartbeatParticipantMutationConfig{admission: admission},
 	)
 	if err != nil || !applied {
 		return mutationResult, err
@@ -3989,8 +3991,7 @@ func (s *NATSSubscriber) mutateServerVoiceParticipant(
 	ctx context.Context,
 	serverID, channelID, senderID uuid.UUID,
 	eventAt time.Time,
-	admission *voiceJoinedAdmission,
-	loadMetadata bool,
+	config serverHeartbeatParticipantMutationConfig,
 ) (serverVoiceMutationResult, bool, voiceLifecycleClaimStatus, error) {
 	var mutationResult serverVoiceMutationResult
 	applied, claimStatus, err := s.withVoiceLifecycleClaimStatus(
@@ -4007,13 +4008,18 @@ func (s *NATSSubscriber) mutateServerVoiceParticipant(
 		) (bool, error) {
 			var mutationErr error
 			mutationResult, mutationErr = moveServerVoiceParticipant(
-				ctx, tx, channelID, senderID, eventAt, admission,
+				ctx, tx, channelID, senderID, eventAt, config.admission,
 			)
 			if mutationErr != nil {
 				return false, mutationErr
 			}
+			if mutationResult.freshJoin && serverID != uuid.Nil && config.recordServerActivity {
+				if err := serveractivity.RecordCurrentTx(ctx, tx, serverID.String(), senderID.String(), eventAt); err != nil {
+					return false, fmt.Errorf("record server member voice activity: %w", err)
+				}
+			}
 			if mutationResult.applied && serverID != uuid.Nil &&
-				(loadMetadata || admission != nil || mutationResult.added || mutationResult.reclaimed || claimStatus == voiceLifecycleDuplicate) {
+				(config.loadMetadata || config.admission != nil || mutationResult.added || mutationResult.reclaimed || claimStatus == voiceLifecycleDuplicate) {
 				meta, err := loadServerVoiceParticipantMetaTx(ctx, tx, serverID, channelID, senderID)
 				if err != nil {
 					mutationResult = serverVoiceMutationResult{}
@@ -4175,15 +4181,19 @@ func moveServerVoiceParticipant(
 	// priorAdmitted is sound only because every voice_participants deleter
 	// holds the per-user lifecycle lock this transaction holds; an unlocked
 	// deleter could remove the row between the snapshot and ON CONFLICT.
-	if upsertedCount == 1 && admission != nil {
-		if err := consumeServerVoiceAdmission(ctx, tx, channelID, senderID, admission, priorAdmitted); err != nil {
-			return serverVoiceMutationResult{}, err
-		}
-	}
 	result := serverVoiceMutationResult{
 		applied:   upsertedCount == 1,
 		added:     upsertedCount == 1 && !priorTarget,
 		reclaimed: upsertedCount == 1 && priorSoftDisconnected,
+	}
+	// Legacy joins have no reservation. For admitted joins only the actual
+	// consume counts, even if a heartbeat created the participant row first.
+	result.freshJoin = result.added || result.reclaimed
+	if result.applied && admission != nil {
+		result.freshJoin, err = consumeServerVoiceAdmission(ctx, tx, channelID, senderID, admission, priorAdmitted)
+		if err != nil {
+			return serverVoiceMutationResult{}, err
+		}
 	}
 	if committedEventAt.Valid {
 		result.lifecycleEventAt = committedEventAt.Time
@@ -4211,7 +4221,7 @@ func consumeServerVoiceAdmission(
 	channelID, senderID uuid.UUID,
 	admission *voiceJoinedAdmission,
 	priorAdmitted bool,
-) error {
+) (bool, error) {
 	result, err := tx.ExecContext(ctx, `
 		DELETE FROM voice_pending_admissions
 		WHERE channel_id = $1 AND user_id = $2
@@ -4219,16 +4229,16 @@ func consumeServerVoiceAdmission(
 		  AND expires_at > clock_timestamp()
 	`, channelID, senderID, admission.admissionID, admission.socketID)
 	if err != nil {
-		return fmt.Errorf("consume pending voice admission: %w", err)
+		return false, fmt.Errorf("consume pending voice admission: %w", err)
 	}
 	rowsAffected, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("read pending voice admission consume result: %w", err)
+		return false, fmt.Errorf("read pending voice admission consume result: %w", err)
 	}
 	if rowsAffected != 1 && !priorAdmitted {
-		return fmt.Errorf("%w: consume affected %d rows", errVoicePendingAdmissionMismatch, rowsAffected)
+		return false, fmt.Errorf("%w: consume affected %d rows", errVoicePendingAdmissionMismatch, rowsAffected)
 	}
-	return nil
+	return rowsAffected == 1, nil
 }
 
 func (s *NATSSubscriber) currentServerVoiceScope(
@@ -6800,9 +6810,10 @@ func (s *NATSSubscriber) handleServerVoiceJoined(
 	result, activityErr := s.applyServerHeartbeatParticipant(
 		ctx, room.serverUUID, channelID, senderID, eventAt,
 		serverHeartbeatParticipantMutationConfig{
-			previous:     previousServerVoiceScope{scope: oldScope, serverID: oldServerID, exists: hasOldScope},
-			admission:    admission,
-			loadMetadata: true,
+			previous:             previousServerVoiceScope{scope: oldScope, serverID: oldServerID, exists: hasOldScope},
+			admission:            admission,
+			loadMetadata:         true,
+			recordServerActivity: true,
 		},
 	)
 	if errors.Is(activityErr, errServerVoiceParticipantLimit) {
@@ -8947,9 +8958,10 @@ type previousServerVoiceScope struct {
 }
 
 type serverHeartbeatParticipantMutationConfig struct {
-	previous     previousServerVoiceScope
-	admission    *voiceJoinedAdmission
-	loadMetadata bool
+	previous             previousServerVoiceScope
+	admission            *voiceJoinedAdmission
+	loadMetadata         bool
+	recordServerActivity bool
 }
 
 func (s *NATSSubscriber) applyServerHeartbeatParticipant(
@@ -8974,7 +8986,7 @@ func (s *NATSSubscriber) applyServerHeartbeatParticipant(
 		)
 		applyMutation := func() (bool, error) {
 			mutationResult, mutationApplied, claimStatus, mutationErr = s.mutateServerVoiceParticipant(
-				mutationCtx, serverID, channelID, participantID, eventAt, config.admission, config.loadMetadata,
+				mutationCtx, serverID, channelID, participantID, eventAt, config,
 			)
 			// A commit error can leave the database outcome indeterminate. Fence
 			// that result too so terminal delivery retries rather than crossing it.

@@ -26,6 +26,7 @@ type duplicateJoinFixture struct {
 	ts          *testhelpers.TestServer
 	publisher   *natsclient.Client
 	disconnects chan map[string]interface{}
+	serverID    string
 	channelID   string
 	userID      string
 	admissionID uuid.UUID
@@ -58,7 +59,7 @@ func newDuplicateJoinFixture(t *testing.T) duplicateJoinFixture {
 	require.NoError(t, observer.Flush())
 	return duplicateJoinFixture{
 		ts: ts, publisher: publisher, disconnects: disconnects,
-		channelID: channelID, userID: user.ID, admissionID: uuid.New(),
+		serverID: serverID, channelID: channelID, userID: user.ID, admissionID: uuid.New(),
 	}
 }
 
@@ -204,6 +205,21 @@ func TestHandleJoined_StampCollisionStillConsumesValidAdmission(t *testing.T) {
 		f.channelID, f.userID,
 	).Scan(&pending))
 	assert.Zero(t, pending, "a stamp collision stranded a valid reservation")
+
+	activity := func() time.Time {
+		t.Helper()
+		var at time.Time
+		require.NoError(t, f.ts.DB.QueryRow(
+			`SELECT last_server_activity_at FROM server_member_activity WHERE server_id=$1 AND user_id=$2`,
+			f.serverID, f.userID,
+		).Scan(&at), "consuming a fresh admission counts even when a heartbeat created the participant")
+		return at
+	}
+	first := activity()
+	require.False(t, first.IsZero())
+	green := newTestSubscriberWithHubAndNATS(f.ts, f.ts.Hub, f.publisher)
+	green.HandleJoinedAt(f.joinedEvent(t, now), now.Add(2*time.Millisecond))
+	assert.Equal(t, first, activity(), "replaying a consumed admission must not advance activity")
 }
 
 // V3 in the #253 overlap analysis: a producer stamp ahead of receipt is clamped
