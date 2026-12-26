@@ -325,11 +325,17 @@ func TestChannelListToViewers_PerRecipientProjection(t *testing.T) {
 
 	frame, ok := waitForFrame(t, clientAB, 2*time.Second)
 	require.True(t, ok)
-	data := frame["data"].(map[string]any)
-	channels := data["channels"].([]any)
+	data, ok := frame["data"].(map[string]any)
+	require.True(t, ok)
+	channels, ok := data["channels"].([]any)
+	require.True(t, ok)
 	require.Len(t, channels, 2)
-	assert.Equal(t, chA.String(), channels[0].(map[string]any)["id"], "entry order must be preserved")
-	assert.Equal(t, chC.String(), channels[1].(map[string]any)["id"], "entry order must be preserved")
+	firstEntry, ok := channels[0].(map[string]any)
+	require.True(t, ok)
+	secondEntry, ok := channels[1].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, chA.String(), firstEntry["id"], "entry order must be preserved")
+	assert.Equal(t, chC.String(), secondEntry["id"], "entry order must be preserved")
 
 	_, gotNone := waitForFrame(t, clientNone, 100*time.Millisecond)
 	assert.False(t, gotNone, "recipient with empty projection must receive no frame")
@@ -354,7 +360,9 @@ func TestChannelListToViewers_PerServerOrder(t *testing.T) {
 	for _, wantSeq := range []float64{1, 2} {
 		frame, ok := waitForFrame(t, client, 2*time.Second)
 		require.True(t, ok)
-		assert.Equal(t, wantSeq, frame["data"].(map[string]any)["seq"])
+		frameData, ok := frame["data"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, wantSeq, frameData["seq"])
 	}
 }
 
