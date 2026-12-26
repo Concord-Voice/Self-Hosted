@@ -109,27 +109,8 @@ const erasureChannelDeletedTimeout = 3 * time.Second
 // it was deleted.
 func erasureChannelDeletedBroadcaster(hub *websocket.Hub, log *logger.Logger) users.ChannelDeletedBroadcaster {
 	return func(serverID, channelID string, viewerIDs []string) {
-		serverUUID, err := uuid.Parse(serverID)
-		if err != nil {
-			if log != nil {
-				log.Error("erase-account: invalid deleted channel server", "error", err)
-			}
-			return
-		}
-		channelUUID, err := uuid.Parse(channelID)
-		if err != nil {
-			if log != nil {
-				log.Error("erase-account: invalid deleted channel id", "error", err)
-			}
-			return
-		}
-		viewers := make([]uuid.UUID, 0, len(viewerIDs))
-		for _, raw := range viewerIDs {
-			if id, parseErr := uuid.Parse(raw); parseErr == nil && id != uuid.Nil {
-				viewers = append(viewers, id)
-			}
-		}
-		if len(viewers) == 0 {
+		serverUUID, channelUUID, viewers, ok := parseErasureChannelDeletedTarget(serverID, channelID, viewerIDs, log)
+		if !ok {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), erasureChannelDeletedTimeout)
@@ -141,4 +122,38 @@ func erasureChannelDeletedBroadcaster(hub *websocket.Hub, log *logger.Logger) us
 			log.Error("erase-account: channel_deleted delivery failed", "failure_class", "channel_deleted_delivery")
 		}
 	}
+}
+
+func parseErasureChannelDeletedTarget(serverID, channelID string, viewerIDs []string, log *logger.Logger) (uuid.UUID, uuid.UUID, []uuid.UUID, bool) {
+	serverUUID, err := uuid.Parse(serverID)
+	if err != nil {
+		logInvalidErasureChannelField(log, "erase-account: invalid deleted channel server", err)
+		return uuid.Nil, uuid.Nil, nil, false
+	}
+	channelUUID, err := uuid.Parse(channelID)
+	if err != nil {
+		logInvalidErasureChannelField(log, "erase-account: invalid deleted channel id", err)
+		return uuid.Nil, uuid.Nil, nil, false
+	}
+	viewers := parseNonNilUUIDs(viewerIDs)
+	if len(viewers) == 0 {
+		return uuid.Nil, uuid.Nil, nil, false
+	}
+	return serverUUID, channelUUID, viewers, true
+}
+
+func logInvalidErasureChannelField(log *logger.Logger, msg string, err error) {
+	if log != nil {
+		log.Error(msg, "error", err)
+	}
+}
+
+func parseNonNilUUIDs(rawIDs []string) []uuid.UUID {
+	parsed := make([]uuid.UUID, 0, len(rawIDs))
+	for _, raw := range rawIDs {
+		if id, err := uuid.Parse(raw); err == nil && id != uuid.Nil {
+			parsed = append(parsed, id)
+		}
+	}
+	return parsed
 }

@@ -2932,28 +2932,10 @@ func (h *Hub) checkChannelDeliveryPermissionsContext(
 		return result
 	}
 	if req.channelListEvent != nil {
-		result.authzState = authzState
-		decisions, hadFailure := h.checkChannelListDeliveryRecipients(ctx, req, checker)
-		result.decisions = decisions
-		if hadFailure {
-			result.retryableDependency = true
-			h.completeSecurityEventProbeFailure(permissionProbe)
-		}
-		return result
+		return h.finalizeChannelListDelivery(ctx, req, checker, permissionProbe, result, authzState)
 	}
 	if req.senderGateUserID != uuid.Nil {
-		result.authzState = authzState
-		decisions, hadFailure := h.checkTypingDeliveryPermissions(ctx, req, checker)
-		if !req.serverSubscribersOnly {
-			var nsfwFailure bool
-			decisions, nsfwFailure = h.applyNSFWDeliveryFilter(ctx, req, decisions)
-			hadFailure = hadFailure || nsfwFailure
-		}
-		result.decisions = markDecisionsNonDefinitive(decisions)
-		if hadFailure {
-			h.completeSecurityEventProbeFailure(permissionProbe)
-		}
-		return result
+		return h.finalizeTypingDelivery(ctx, req, checker, permissionProbe, result, authzState)
 	}
 	viewPerm, channelNSFW, allowed, failed := h.authorizeServerChannelDelivery(ctx, req)
 	if !allowed {
@@ -2971,17 +2953,60 @@ func (h *Hub) checkChannelDeliveryPermissionsContext(
 
 	result.authzState = authzState
 	decisions, hadFailure := h.checkChannelDeliveryRecipients(ctx, req, checker)
-	if !req.serverSubscribersOnly {
-		var nsfwFailure bool
-		decisions, nsfwFailure = h.applyNSFWDeliveryFilter(ctx, req, decisions)
-		hadFailure = hadFailure || nsfwFailure
+	decisions, nsfwFailure := h.maybeApplyNSFWDeliveryFilter(ctx, req, decisions)
+	result.decisions = decisions
+	if hadFailure || nsfwFailure {
+		result.retryableDependency = true
+		h.completeSecurityEventProbeFailure(permissionProbe)
 	}
+	return result
+}
+
+func (h *Hub) finalizeChannelListDelivery(
+	ctx context.Context,
+	req channelDeliveryRequest,
+	checker ChannelPermissionChecker,
+	permissionProbe securityEventProbe,
+	result channelDeliveryResult,
+	authzState uint64,
+) channelDeliveryResult {
+	result.authzState = authzState
+	decisions, hadFailure := h.checkChannelListDeliveryRecipients(ctx, req, checker)
 	result.decisions = decisions
 	if hadFailure {
 		result.retryableDependency = true
 		h.completeSecurityEventProbeFailure(permissionProbe)
 	}
 	return result
+}
+
+func (h *Hub) finalizeTypingDelivery(
+	ctx context.Context,
+	req channelDeliveryRequest,
+	checker ChannelPermissionChecker,
+	permissionProbe securityEventProbe,
+	result channelDeliveryResult,
+	authzState uint64,
+) channelDeliveryResult {
+	result.authzState = authzState
+	decisions, hadFailure := h.checkTypingDeliveryPermissions(ctx, req, checker)
+	decisions, nsfwFailure := h.maybeApplyNSFWDeliveryFilter(ctx, req, decisions)
+	result.decisions = markDecisionsNonDefinitive(decisions)
+	if hadFailure || nsfwFailure {
+		h.completeSecurityEventProbeFailure(permissionProbe)
+	}
+	return result
+}
+
+func (h *Hub) maybeApplyNSFWDeliveryFilter(
+	ctx context.Context,
+	req channelDeliveryRequest,
+	decisions []channelDeliveryDecision,
+) ([]channelDeliveryDecision, bool) {
+	if req.serverSubscribersOnly {
+		return decisions, false
+	}
+	return h.applyNSFWDeliveryFilter(ctx, req, decisions)
 }
 
 func (h *Hub) authorizeServerChannelDelivery(ctx context.Context, req channelDeliveryRequest) (viewPerm int64, isNSFW, allowed, failed bool) {
@@ -3237,29 +3262,36 @@ func (h *Hub) enqueueServerBroadcastDeliveryLocked(result channelDeliveryResult)
 	var failedClients []*Client
 	for _, decision := range result.decisions {
 		client, ok := h.clients[decision.clientID]
-		if !ok || !decision.allowed {
+		if !ok || !decision.allowed || !isClientSubscribedForBroadcast(result, serverClients, channelClients, decision.clientID) {
 			continue
 		}
-		subscribed := serverClients[decision.clientID]
-		if result.requireChannelViewAuth && !result.serverSubscribersOnly {
-			subscribed = subscribed || channelClients[decision.clientID]
-		}
-		if !subscribed {
-			continue
-		}
-		payload := result.data
-		if len(decision.data) > 0 {
-			payload = decision.data
-		}
-		if result.isVoiceEvent {
-			if !client.enqueueVoiceOutboundForServer(result.serverID, payload) {
-				failedClients = append(failedClients, client)
-			}
-		} else if !client.enqueueOutbound(payload) {
+		if !enqueueBroadcastDecision(client, result, decision) {
 			failedClients = append(failedClients, client)
 		}
 	}
 	return failedClients
+}
+
+func isClientSubscribedForBroadcast(
+	result channelDeliveryResult,
+	serverClients, channelClients map[uuid.UUID]bool,
+	clientID uuid.UUID,
+) bool {
+	if serverClients[clientID] {
+		return true
+	}
+	return result.requireChannelViewAuth && !result.serverSubscribersOnly && channelClients[clientID]
+}
+
+func enqueueBroadcastDecision(client *Client, result channelDeliveryResult, decision channelDeliveryDecision) bool {
+	payload := result.data
+	if len(decision.data) > 0 {
+		payload = decision.data
+	}
+	if result.isVoiceEvent {
+		return client.enqueueVoiceOutboundForServer(result.serverID, payload)
+	}
+	return client.enqueueOutbound(payload)
 }
 
 func (h *Hub) waitForServerVoiceAuthorizationClear(done <-chan struct{}) bool {

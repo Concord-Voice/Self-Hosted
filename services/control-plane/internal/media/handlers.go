@@ -2509,11 +2509,7 @@ func (h *Handler) proxyTier1MediaWithCache(c *gin.Context, key, cachePolicy stri
 			c.JSON(http.StatusNotFound, gin.H{"error": errMsgNotFound})
 			return
 		}
-		if profileMedia {
-			h.log.Error("Failed to fetch profile media from storage")
-		} else {
-			h.log.Error("Failed to fetch media from storage", "error", err, "key", key)
-		}
+		h.logTier1MediaError(profileMedia, key, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalServer})
 		return
 	}
@@ -2539,12 +2535,24 @@ func (h *Handler) proxyTier1MediaWithCache(c *gin.Context, key, cachePolicy stri
 	c.Status(http.StatusOK)
 
 	if _, err := io.Copy(c.Writer, obj); err != nil {
-		if profileMedia {
-			h.log.Warn("Failed to stream profile media to client")
-		} else {
-			h.log.Warn("Failed to stream media to client", "error", err, "key", key)
-		}
+		h.logTier1MediaStreamWarn(profileMedia, key, err)
 	}
+}
+
+func (h *Handler) logTier1MediaError(profileMedia bool, key string, err error) {
+	if profileMedia {
+		h.log.Error("Failed to fetch profile media from storage")
+		return
+	}
+	h.log.Error("Failed to fetch media from storage", "error", err, "key", key)
+}
+
+func (h *Handler) logTier1MediaStreamWarn(profileMedia bool, key string, err error) {
+	if profileMedia {
+		h.log.Warn("Failed to stream profile media to client")
+		return
+	}
+	h.log.Warn("Failed to stream media to client", "error", err, "key", key)
 }
 
 func (h *Handler) proxyProfileTier1Media(c *gin.Context, userID, profileSlot string) {
