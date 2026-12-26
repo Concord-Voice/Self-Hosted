@@ -3,6 +3,7 @@ package rbac_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -11,9 +12,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
 func TestWithServerAuthorizedWriteTx_Runtime(t *testing.T) {
@@ -135,4 +137,55 @@ func TestWithServerAuthorizedWriteTx_Runtime(t *testing.T) {
 		assert.ErrorIs(t, err, rbac.ErrAuthorizedWriteDenied)
 		assert.False(t, called)
 	})
+}
+
+func TestWithServerAuthorizedWriteTx_ErrorBranches(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	resolver := rbac.NewResolver(ts.DB, nil, logger.New("test"))
+	ctx := context.Background()
+
+	owner := ts.CreateTestUser(t, "authz_err_owner_"+uuid.NewString()[:8]+"@example.com")
+	serverID := ts.CreateTestServer(t, owner.ID, "authz-err-srv")
+
+	// Nil tx and invalid serverID on LockServerVisibilityCaptureShared.
+	require.Error(t, rbac.LockServerVisibilityCaptureShared(ctx, nil, serverID))
+	tx, err := ts.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	require.Error(t, rbac.LockServerVisibilityCaptureShared(ctx, tx, "not-a-uuid"))
+
+	// Missing access identity returns ErrEpochMismatch.
+	err = rbac.WithServerAuthorizedWriteTx(ctx, ts.DB, resolver, rbac.AuthorizedWriteRequest{
+		ServerID: serverID,
+		ActorID:  owner.ID,
+		Perm:     rbac.PermInvite,
+	}, func(_ context.Context, _ *sql.Tx) error {
+		return nil
+	})
+	assert.ErrorIs(t, err, credepoch.ErrEpochMismatch)
+
+	// Invalid serverID fails lock acquisition before calling write.
+	ownerCtx := testhelpers.WithAccessIdentity(ctx, t, owner)
+	epoch := testhelpers.AccessIdentityForToken(t, owner.AccessToken).CredentialEpoch
+	err = rbac.WithServerAuthorizedWriteTx(ownerCtx, ts.DB, resolver, rbac.AuthorizedWriteRequest{
+		ServerID:   "not-a-uuid",
+		ActorID:    owner.ID,
+		TokenEpoch: epoch,
+		Perm:       rbac.PermInvite,
+	}, func(_ context.Context, _ *sql.Tx) error {
+		return nil
+	})
+	require.Error(t, err)
+
+	// Error returned by write callback propagates without commit.
+	sentinel := errors.New("write failed")
+	err = rbac.WithServerAuthorizedWriteTx(ownerCtx, ts.DB, resolver, rbac.AuthorizedWriteRequest{
+		ServerID:   serverID,
+		ActorID:    owner.ID,
+		TokenEpoch: epoch,
+		Perm:       rbac.PermInvite,
+	}, func(_ context.Context, _ *sql.Tx) error {
+		return sentinel
+	})
+	assert.ErrorIs(t, err, sentinel)
 }
