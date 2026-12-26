@@ -2170,6 +2170,7 @@ func (h *Handler) UnbanMember(c *gin.Context) {
 		serverID:     serverID,
 		actorID:      userID,
 		targetUserID: targetUserID,
+		requiredPerm: rbac.PermBan,
 		query:        `DELETE FROM server_bans WHERE server_id = $1 AND user_id = $2`,
 		action:       "member_unbanned",
 		notFoundMsg:  "User is not banned",
