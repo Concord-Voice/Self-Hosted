@@ -15,6 +15,7 @@ const (
 	adminPortalUnavailable = "admin portal unavailable\n"
 	adminPortalNotFound    = "not found\n"
 	cacheControlHeader     = "Cache-Control"
+	cacheControlNoStore    = "private, no-store"
 )
 
 var adminAssetContentTypes = map[string]string{
@@ -40,7 +41,7 @@ func NewUI(dist fs.FS) *UI {
 func (ui *UI) Index(c *gin.Context) {
 	ui.setCommonHeaders(c)
 	c.Header("Content-Type", "text/html; charset=utf-8")
-	c.Header(cacheControlHeader, "private, no-store")
+	c.Header(cacheControlHeader, cacheControlNoStore)
 	c.Header("Content-Security-Policy", adminPortalCSP)
 	c.Header("Referrer-Policy", "no-referrer")
 
@@ -56,10 +57,24 @@ func (ui *UI) Index(c *gin.Context) {
 	c.Data(http.StatusOK, "text/html; charset=utf-8", body)
 }
 
+// EnrollIndex serves the admin SPA shell for /admin/enroll, refusing any URL
+// query string so enrollment credentials are never admitted via query parameters.
+func (ui *UI) EnrollIndex(c *gin.Context) {
+	if c.Request.URL.RawQuery != "" || c.Request.URL.ForceQuery {
+		ui.setCommonHeaders(c)
+		c.Header(cacheControlHeader, cacheControlNoStore)
+		c.Header("Content-Security-Policy", adminPortalCSP)
+		c.Header("Referrer-Policy", "no-referrer")
+		c.String(http.StatusBadRequest, "bad request\n")
+		return
+	}
+	ui.Index(c)
+}
+
 // Asset serves a validated regular file below the admin SPA assets directory.
 func (ui *UI) Asset(c *gin.Context) {
 	ui.setCommonHeaders(c)
-	c.Header(cacheControlHeader, "private, no-store")
+	c.Header(cacheControlHeader, cacheControlNoStore)
 
 	name, ok := adminAssetName(c.Param("filepath"))
 	if !ok || ui == nil || ui.dist == nil {

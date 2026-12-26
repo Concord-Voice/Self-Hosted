@@ -12,26 +12,9 @@ interface EnrollScreenProps {
   onContinue: () => void;
 }
 
-interface EnrollmentInvite {
-  username: string;
-  token: string;
-}
-
 interface Ceremony {
   handle: string;
   options: PublicKeyCredentialCreationOptions;
-}
-
-function readInvite(): EnrollmentInvite {
-  const params = new URLSearchParams(globalThis.location.search);
-  const invite = {
-    username: params.get("username") ?? "",
-    token: params.get("token") ?? "",
-  };
-  if (globalThis.location.search) {
-    globalThis.history.replaceState(null, "", "/admin/enroll");
-  }
-  return invite;
 }
 
 // Shown when the server answered but sent a shape this console rejects.
@@ -41,7 +24,8 @@ const UNREADABLE_RESPONSE =
   "The server's response was not recognized. This console may be out of date.";
 
 export function EnrollScreen({ onContinue }: Readonly<EnrollScreenProps>) {
-  const [invite] = useState(readInvite);
+  const [username, setUsername] = useState("");
+  const [token, setToken] = useState("");
   const [password, setPassword] = useState("");
   const [credentialName, setCredentialName] = useState("");
   const [error, setError] = useState("");
@@ -49,14 +33,26 @@ export function EnrollScreen({ onContinue }: Readonly<EnrollScreenProps>) {
   const [busy, setBusy] = useState(false);
   const [complete, setComplete] = useState(false);
   const [ceremony, setCeremony] = useState<Ceremony | null>(null);
+  const busyRef = useRef(false);
   const errorRef = useRef<HTMLParagraphElement>(null);
 
   useEffect(() => {
     if (error) errorRef.current?.focus();
   }, [error]);
 
+  const markBusy = (value: boolean) => {
+    busyRef.current = value;
+    setBusy(value);
+  };
+
+  const clearCredentials = () => {
+    setUsername("");
+    setToken("");
+    setPassword("");
+  };
+
   const createCredential = async (next: Ceremony) => {
-    setBusy(true);
+    markBusy(true);
     setStatus("Touch your security key");
     setError("");
     try {
@@ -72,7 +68,8 @@ export function EnrollScreen({ onContinue }: Readonly<EnrollScreenProps>) {
         encodeAttestation(credential as PublicKeyCredential),
         credentialName,
       );
-      setPassword("");
+      clearCredentials();
+      setCredentialName("");
       setStatus("");
       setComplete(true);
       setCeremony(null);
@@ -82,32 +79,44 @@ export function EnrollScreen({ onContinue }: Readonly<EnrollScreenProps>) {
         return;
       }
       if (cause instanceof ApiContractError) {
+        clearCredentials();
         setCeremony(null);
+        setStatus("");
         setError(UNREADABLE_RESPONSE);
         return;
       }
       if (cause instanceof ApiError) {
+        clearCredentials();
         setCeremony(null);
+        setStatus("");
         setError("Enrollment failed. Check the invitation and try again.");
         return;
       }
       setError("Security-key challenge could not be used. Start again.");
     } finally {
-      setBusy(false);
+      markBusy(false);
     }
   };
 
   const begin = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (busy) return;
-    setBusy(true);
+    if (busyRef.current) return;
+    markBusy(true);
     setError("");
+    // Keep username verbatim (legacy usernames may contain spaces). Trim only
+    // the 64-hex enrollment token to tolerate terminal copy-paste whitespace.
+    const submittedUsername = username;
+    const submittedToken = token.trim();
+    const submittedPassword = password;
     try {
       const response = await api.enrollBegin(
-        invite.username,
-        password,
-        invite.token,
+        submittedUsername,
+        submittedPassword,
+        submittedToken,
       );
+      // The single-use token is consumed at begin; clear credentials before
+      // starting WebAuthn so secrets leave state while ceremony supports retry.
+      clearCredentials();
       const next = {
         handle: response.handle,
         options: decodeCreationOptions(response.publicKey),
@@ -115,12 +124,17 @@ export function EnrollScreen({ onContinue }: Readonly<EnrollScreenProps>) {
       setCeremony(next);
       await createCredential(next);
     } catch (cause) {
-      setError(
-        cause instanceof ApiContractError
-          ? UNREADABLE_RESPONSE
-          : "Enrollment failed. Check the invitation and try again.",
-      );
-      setBusy(false);
+      clearCredentials();
+      setCeremony(null);
+      setStatus("");
+      if (cause instanceof ApiContractError) {
+        setError(UNREADABLE_RESPONSE);
+      } else if (cause instanceof ApiError) {
+        setError("Enrollment failed. Check the invitation and try again.");
+      } else {
+        setError("Security-key challenge could not be used. Start again.");
+      }
+      markBusy(false);
     }
   };
 
@@ -144,6 +158,25 @@ export function EnrollScreen({ onContinue }: Readonly<EnrollScreenProps>) {
           ) : null}
           {status ? <output className="form-status">{status}</output> : null}
           <form onSubmit={begin}>
+            <label htmlFor="enroll-username">Username</label>
+            <input
+              id="enroll-username"
+              autoComplete="off"
+              disabled={busy}
+              spellCheck={false}
+              value={username}
+              onChange={(event) => setUsername(event.currentTarget.value)}
+            />
+            <label htmlFor="enroll-token">Enrollment token</label>
+            <input
+              id="enroll-token"
+              autoComplete="off"
+              disabled={busy}
+              spellCheck={false}
+              type="password"
+              value={token}
+              onChange={(event) => setToken(event.currentTarget.value)}
+            />
             <label htmlFor="enroll-password">Password</label>
             <input
               id="enroll-password"
@@ -162,7 +195,13 @@ export function EnrollScreen({ onContinue }: Readonly<EnrollScreenProps>) {
               onChange={(event) => setCredentialName(event.currentTarget.value)}
             />
             <button
-              disabled={busy || !password || !credentialName}
+              disabled={
+                busy ||
+                !username ||
+                !token.trim() ||
+                !password ||
+                !credentialName
+              }
               type="submit"
             >
               {busy ? "Enrolling" : "Enroll security key"}
@@ -171,7 +210,10 @@ export function EnrollScreen({ onContinue }: Readonly<EnrollScreenProps>) {
           {ceremony && !busy ? (
             <button
               type="button"
-              onClick={() => void createCredential(ceremony)}
+              onClick={() => {
+                if (busyRef.current) return;
+                void createCredential(ceremony);
+              }}
             >
               Try again
             </button>

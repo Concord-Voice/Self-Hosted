@@ -615,9 +615,7 @@ test("enrollment creates a browser credential and continues to the Admin Portal"
   });
 
   try {
-    await page.goto(
-      `/admin/enroll?username=operator&token=${encodeURIComponent(invitationToken)}`,
-    );
+    await page.goto("/admin/enroll");
     await expect(page).toHaveURL(/\/admin\/enroll$/);
     await expect(
       page.getByRole("heading", { name: "Enroll administrator" }),
@@ -628,6 +626,8 @@ test("enrollment creates a browser credential and continues to the Admin Portal"
       expect(referrer).toBe("");
     }
 
+    await page.getByLabel("Username").fill("operator");
+    await page.getByLabel("Enrollment token").fill(invitationToken);
     await page.getByLabel("Password").fill(enrollmentPassword);
     await page.getByLabel("Credential name").fill("Primary security key");
     await page.getByRole("button", { name: "Enroll security key" }).click();

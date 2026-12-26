@@ -1446,12 +1446,6 @@ paths:
           type: string
           format: uuid
         description: Social recovery request UUID
-      - name: recovery_token
-        in: query
-        required: false
-        schema:
-          type: string
-        description: Recovery token (alternative to the Authorization Bearer header)
       responses:
         '429':
           $ref: '#/components/responses/RateLimited'

@@ -18,7 +18,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -561,17 +560,17 @@ func readPassword(stdin io.Reader, stdout io.Writer, promptSuppressed bool) (str
 	return strings.TrimRight(line, "\r\n"), nil
 }
 
-// printEnrollment writes the one-time enrollment URL + token to stdout (the
-// operator's terminal). This is the ONLY place the token surfaces; it is never
-// logged. The token is carried as a query parameter the enrollment page reads.
+// printEnrollment writes the clean enrollment URL plus the operator handle and
+// one-time enrollment token to stdout (the operator's terminal). Credentials
+// are never placed in the URL or written to any log sink; the operator enters
+// them on the enrollment page.
 func printEnrollment(stdout io.Writer, username, baseURL, token string) {
-	// Both values are query-escaped: a legacy username can hold a space, & or
-	// non-ASCII text, which would otherwise break or rewrite the query.
-	enrollURL := fmt.Sprintf("%s/admin/enroll?username=%s&token=%s", baseURL, url.QueryEscape(username), url.QueryEscape(token))
+	enrollURL := fmt.Sprintf("%s/admin/enroll", baseURL)
 	outf(stdout, "Admin created. Complete enrollment within 1 hour at the URL below.\n")
-	outf(stdout, "Copy this from your terminal — it is NOT written to any log:\n")
+	outf(stdout, "Copy these values from your terminal — they are NOT written to any log:\n")
 	outf(stdout, "  Username:   %s\n", username)
 	outf(stdout, "  Enroll URL: %s\n", enrollURL)
 	outf(stdout, "  Token:      %s\n", token)
+	outf(stdout, "Enter the username, enrollment token, and password on the enrollment page.\n")
 	outf(stdout, "Register a BACKUP hardware key immediately to avoid lockout.\n")
 }

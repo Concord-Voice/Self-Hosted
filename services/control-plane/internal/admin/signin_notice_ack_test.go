@@ -275,9 +275,10 @@ func TestAdminCtl_Bootstrap_ConfusableWritesNothing(t *testing.T) {
 	assert.Equal(t, 0, rows)
 }
 
-// The enrollment URL query-escapes the username and the token, so a legacy
-// name holding a space, & or non-ASCII text survives the round trip.
-func TestAdminCtl_ResetEnrollment_EscapesLegacyUsernameInURL(t *testing.T) {
+// The enrollment URL stays free of credentials while Username and Token print
+// separately, so a legacy name holding a space, &, = or non-ASCII text is
+// preserved verbatim without URL encoding.
+func TestAdminCtl_ResetEnrollment_PrintsCleanURLAndSeparateLegacyUsername(t *testing.T) {
 	db, dbCleanup := testhelpers.SetupTestDB(t)
 	t.Cleanup(dbCleanup)
 	rdb, rCleanup := testhelpers.SetupTestRedis(t)
@@ -290,16 +291,21 @@ func TestAdminCtl_ResetEnrollment_EscapesLegacyUsernameInURL(t *testing.T) {
 		testEnrollBaseURL, []string{"reset-enrollment", "--username", legacy})
 	require.Equal(t, 0, code, out.String())
 
-	m := regexp.MustCompile(`Enroll URL: (\S+)`).FindStringSubmatch(out.String())
+	m := regexp.MustCompile(`Enroll URL:\s+(\S+)`).FindStringSubmatch(out.String())
 	require.Len(t, m, 2, out.String())
+	assert.Equal(t, testEnrollBaseURL+"/admin/enroll", m[1])
 	u, err := url.Parse(m[1])
 	require.NoError(t, err)
-	q := u.Query()
-	assert.Len(t, q, 2, "no part of the username became its own parameter")
-	assert.Equal(t, legacy, q.Get("username"))
+	assert.Empty(t, u.RawQuery)
+	assert.Empty(t, u.Fragment)
+	assert.NotContains(t, m[1], "username")
+	assert.NotContains(t, m[1], "token")
+
+	assert.Equal(t, legacy, extractEnrollmentField(t, out.String(), "Username:"))
 	token := extractToken(t, out.String())
-	assert.Equal(t, token, q.Get("token"))
-	bound, _, err := admin.NewEnrollmentStore(rdb).ConsumeEnrollmentToken(t.Context(), q.Get("token"))
+	require.NotEmpty(t, token)
+	assert.NotContains(t, m[1], token)
+	bound, _, err := admin.NewEnrollmentStore(rdb).ConsumeEnrollmentToken(t.Context(), token)
 	require.NoError(t, err)
 	assert.Equal(t, adminID, bound)
 }

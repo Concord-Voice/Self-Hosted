@@ -764,7 +764,14 @@ func TestPollSocialRecoveryWithQueryParam(t *testing.T) {
 	recoveryToken := getRecoveryToken2(t, ts, user)
 
 	w := doDormantSocialRequest(t, ts, "GET", pathSocialReqPoll+uuid.New().String()+"?recovery_token="+recoveryToken, nil, nil)
-	assert.Equal(t, http.StatusNotFound, w.Code)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	var body struct {
+		Error string `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	assert.Contains(t, body.Error, "Authorization: Bearer")
+	assert.NotContains(t, body.Error, "query parameter")
 }
 
 // ── Create Device Recovery Request ─────────────────────────────────────────

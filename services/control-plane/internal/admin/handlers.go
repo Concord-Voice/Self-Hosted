@@ -669,6 +669,47 @@ type enrollChallenge struct {
 	Session webauthn.SessionData `json:"session"`
 }
 
+func rejectEnrollQuery(c *gin.Context) bool {
+	if c.Request.URL.RawQuery != "" || c.Request.URL.ForceQuery {
+		c.JSON(http.StatusUnauthorized, genericAuthError)
+		return true
+	}
+	return false
+}
+
+func bindEnrollBeginRequest(c *gin.Context) (enrollBeginRequest, bool) {
+	if rejectEnrollQuery(c) {
+		return enrollBeginRequest{}, false
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxCredentialBodyBytes)
+	var req enrollBeginRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msgInvalidRequestBody})
+		return enrollBeginRequest{}, false
+	}
+	return req, true
+}
+
+func (h *Handler) verifyPendingEnrollAdmin(c *gin.Context, username, password, ip string) (*AdminUser, bool) {
+	adminUser, lookupErr := h.repo.GetByUsername(c.Request.Context(), username)
+	if h.lookupFailed(c, lookupErr, EventEnrollComplete) {
+		return nil, false
+	}
+	verifyHash := h.dummyPasswordHash
+	if lookupErr == nil && adminUser != nil {
+		verifyHash = adminUser.PasswordHash
+	}
+	ok, verifyErr := auth.VerifyPassword(password, verifyHash)
+	h.logVerifyFault(verifyErr, EventEnrollComplete)
+	// A non-pending admin is refused AFTER the constant-time verify, never by an
+	// early return, so an active admin and an unknown user look the same.
+	if lookupErr != nil || adminUser == nil || verifyErr != nil || !ok || adminUser.Status != StatusPending {
+		h.failEnroll(c, username, ip)
+		return nil, false
+	}
+	return adminUser, true
+}
+
 // EnrollBegin verifies password + single-use token, then begins a hardware-key
 // registration ceremony bound to the pending admin. The token is consumed here
 // (single-use); a failed finish requires a fresh token via reset-enrollment.
@@ -678,34 +719,20 @@ type enrollChallenge struct {
 // password guessed here costs the same budget as one guessed at login and a
 // burst cannot get more than the threshold's worth of guesses verified.
 func (h *Handler) EnrollBegin(c *gin.Context) {
-	ctx := c.Request.Context()
-	ip := c.ClientIP()
-
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxCredentialBodyBytes)
-	var req enrollBeginRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": msgInvalidRequestBody})
+	c.Header(cacheControlHeader, cacheControlNoStore)
+	req, ok := bindEnrollBeginRequest(c)
+	if !ok {
 		return
 	}
+	ctx := c.Request.Context()
+	ip := c.ClientIP()
 
 	if h.reserveGuess(c, req.Username, ip, EventEnrollComplete) {
 		return
 	}
 
-	adminUser, lookupErr := h.repo.GetByUsername(ctx, req.Username)
-	if h.lookupFailed(c, lookupErr, EventEnrollComplete) {
-		return
-	}
-	verifyHash := h.dummyPasswordHash
-	if lookupErr == nil && adminUser != nil {
-		verifyHash = adminUser.PasswordHash
-	}
-	ok, verifyErr := auth.VerifyPassword(req.Password, verifyHash)
-	h.logVerifyFault(verifyErr, EventEnrollComplete)
-	// A non-pending admin is refused AFTER the constant-time verify, never by an
-	// early return, so an active admin and an unknown user look the same.
-	if lookupErr != nil || adminUser == nil || verifyErr != nil || !ok || adminUser.Status != StatusPending {
-		h.failEnroll(c, req.Username, ip)
+	adminUser, ok := h.verifyPendingEnrollAdmin(c, req.Username, req.Password, ip)
+	if !ok {
 		return
 	}
 
@@ -758,6 +785,10 @@ type enrollFinishRequest struct {
 // allow-list enforced inside FinishAdminRegistration), persists the credential,
 // and flips the admin to active. Audits enroll_complete.
 func (h *Handler) EnrollFinish(c *gin.Context) {
+	c.Header(cacheControlHeader, cacheControlNoStore)
+	if rejectEnrollQuery(c) {
+		return
+	}
 	ctx := c.Request.Context()
 
 	var req enrollFinishRequest

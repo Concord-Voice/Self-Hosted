@@ -50,16 +50,22 @@ func TestAdminCtl_Bootstrap_CreatesPendingAdminAndPrintsToken(t *testing.T) {
 	assert.NotEmpty(t, created.PasswordHash)
 	assert.NotEqual(t, "Str0ng-P@ssw0rd-123", created.PasswordHash, "password must be hashed, not stored plaintext")
 
-	// The enrollment URL + token print to STDOUT (the operator's terminal).
+	// The enrollment URL, username, and token print separately to STDOUT (the
+	// operator's terminal), with no credentials embedded in the URL.
 	out := stdout.String()
-	assert.Contains(t, out, "Enroll URL:")
-	assert.Contains(t, out, testEnrollBaseURL+"/admin/enroll")
-	assert.Contains(t, out, "Token:")
+	enrollURL := extractEnrollmentField(t, out, "Enroll URL:")
+	assert.Equal(t, testEnrollBaseURL+"/admin/enroll", enrollURL)
+	assert.NotContains(t, enrollURL, "?")
+	assert.NotContains(t, enrollURL, "username=")
+	assert.NotContains(t, enrollURL, "token=")
+	assert.NotContains(t, enrollURL, username)
+	assert.Equal(t, username, extractEnrollmentField(t, out, "Username:"))
 
 	// The printed token is consumable exactly once (proving it was minted +
 	// hashed in Redis, not just echoed).
 	token := extractToken(t, out)
 	require.NotEmpty(t, token)
+	assert.NotContains(t, enrollURL, token)
 	enroll := admin.NewEnrollmentStore(rdb)
 	gotAdminID, _, err := enroll.ConsumeEnrollmentToken(ctx, token)
 	require.NoError(t, err)
@@ -255,9 +261,17 @@ func TestAdminCtl_ResetEnrollment_RevokesKeysAndMintsToken(t *testing.T) {
 	engine.ServeHTTP(response, request)
 	assert.Equal(t, http.StatusUnauthorized, response.Code)
 
-	// A fresh enrollment token was minted and is consumable.
-	token := extractToken(t, stdout.String())
+	// A fresh enrollment token was minted and is consumable; the URL stays clean
+	// while Username and Token print on separate lines.
+	out := stdout.String()
+	enrollURL := extractEnrollmentField(t, out, "Enroll URL:")
+	assert.Equal(t, testEnrollBaseURL+"/admin/enroll", enrollURL)
+	assert.NotContains(t, enrollURL, "?")
+	assert.Equal(t, username, extractEnrollmentField(t, out, "Username:"))
+
+	token := extractToken(t, out)
 	require.NotEmpty(t, token)
+	assert.NotContains(t, enrollURL, token)
 	enroll := admin.NewEnrollmentStore(rdb)
 	gotAdminID, _, err := enroll.ConsumeEnrollmentToken(ctx, token)
 	require.NoError(t, err)
@@ -277,16 +291,22 @@ func TestAdminCtl_ResetEnrollment_UnknownAdmin(t *testing.T) {
 	require.Equal(t, 1, code)
 }
 
-// extractToken pulls the "Token:      <value>" line value out of stdout.
-func extractToken(t *testing.T, out string) string {
+// extractEnrollmentField pulls the value from a "<Label> <value>" line in stdout.
+func extractEnrollmentField(t *testing.T, out, label string) string {
 	t.Helper()
 	for _, line := range strings.Split(out, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "Token:") {
-			return strings.TrimSpace(strings.TrimPrefix(trimmed, "Token:"))
+		if strings.HasPrefix(trimmed, label) {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, label))
 		}
 	}
 	return ""
+}
+
+// extractToken pulls the "Token:      <value>" line value out of stdout.
+func extractToken(t *testing.T, out string) string {
+	t.Helper()
+	return extractEnrollmentField(t, out, "Token:")
 }
 
 func TestAdminCtl_Unlock_ClearsLockAttemptsAndLevel(t *testing.T) { // regression for #221
