@@ -3,7 +3,6 @@ package members_test
 import (
 	"encoding/json"
 	"net/http"
-	"os"
 	"testing"
 	"time"
 
@@ -22,18 +21,12 @@ import (
 // recomputed permissions push. They require a live NATS server (dev env / CI)
 // and skip otherwise, mirroring internal/rbac/voice_enforcer_integration_test.go.
 
-func membersNATSTestURL() string {
-	if u := os.Getenv("NATS_URL"); u != "" {
-		return u
-	}
-	return "nats://localhost:4222"
-}
-
 // subscribeVoiceDisconnect returns a channel of decoded voice.enforce.disconnect
 // payloads, skipping the test if NATS is down.
 func subscribeVoiceDisconnect(t *testing.T) chan map[string]interface{} {
 	t.Helper()
-	obsClient := natstest.Connect(t, membersNATSTestURL())
+	natsURL, fixture := natstest.Integration(t)
+	obsClient := natstest.ConnectRole(t, natsURL, fixture, natstest.ServiceMediaPlane)
 
 	msgs := make(chan map[string]interface{}, 8)
 	sub, err := obsClient.Subscribe("voice.enforce.disconnect", func(data []byte) {

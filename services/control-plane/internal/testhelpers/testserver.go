@@ -29,8 +29,10 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/busmac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -179,7 +181,14 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 	db, dbCleanup := SetupTestDB(t)
 	redisClient, redisCleanup := SetupTestRedis(t)
 
+	natsURL := os.Getenv("NATS_URL")
+	if natsURL == "" || natsURL == "tls://127.0.0.1:1" {
+		natsURL = natstest.Disconnected(t)
+	}
+	busKeys, keyErr := busmac.ParseKeyring(os.Getenv("BUS_MAC_KEYRING"))
+	require.NoError(t, keyErr)
 	cfg := &config.Config{
+		BusMAC:                           busKeys,
 		WSEventBudget:                    config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		Environment:                      "test",
 		Port:                             "0",
@@ -193,7 +202,7 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 		ActivityHistoryClusterEnabled:    true,
 		ControlPlaneReplicaCount:         1,
 		ControlPlaneReplicaCountExplicit: true,
-		NATSUrl:                          os.Getenv("NATS_URL"),
+		NATSUrl:                          natsURL,
 		// Empty by default, so the client-version gate is OFF for every suite
 		// that does not opt in — which is all of them but the one that exists to
 		// exercise it. That default is exactly why the 2026-09-02 outage was

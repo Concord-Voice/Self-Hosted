@@ -95,6 +95,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Server:** A NATS server can no longer write lines of its own into the control plane's log. The disconnect, reconnect and error lines now quote the text and the address that the server supplied, on the voice command connection too.
 - **Channels:** History, bulk history, pinned messages, and reaction reads now require both the channel's view permission and Read Message History (and fail closed on unknown channel types, including for owners and administrators).
 - **WebSocket:** `channel_created`, `channel_updated`, `channels_reordered`, `channel_deleted`, and `key_revocation` are now filtered per recipient to channel viewers (using a delete-time viewer snapshot for `channel_deleted` and retaining `removed_user_id` for `key_revocation` while still subscribed). Channel `typing` now re-checks sender membership, timeout, view, and send permissions and delivers only to readers without unsubscribing view-only members; `dm_typing` now re-checks DM participation and block/reconciliation state off the hub loop.
+- **Voice:** **BREAKING** The broker now requires mutual TLS and separate service identities. Run the root provisioning command printed by the installer or `concord-selfhost up`, then run `up` to upgrade the broker and voice services together. The control plane verifies signed voice events against call and room state before updating rosters or history.
 
 ## [0.6.0] - 2026-12-23
 

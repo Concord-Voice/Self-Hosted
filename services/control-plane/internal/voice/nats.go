@@ -31,6 +31,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serveractivity"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/busmac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
 	"github.com/google/uuid"
@@ -41,18 +42,27 @@ import (
 // NATSSubscriber listens for voice events from the media plane and
 // updates the database + broadcasts WebSocket messages to clients.
 type NATSSubscriber struct {
-	db                  *sql.DB
-	log                 *logger.Logger
-	hub                 *websocket.Hub
-	nats                *natsclient.Client
-	redis               *redis.Client
-	roomPlacement       *roomplacement.Selector
-	tempGrant           *tempGrantManager
-	activity            *presence.ActivityService
-	erasureClearKey     []byte
-	opsCounters         *opsmetrics.Counters
-	lifecycleDispatchMu sync.Mutex
-	lifecycleDispatcher *voiceLifecycleDispatcher
+	db              *sql.DB
+	log             *logger.Logger
+	hub             *websocket.Hub
+	nats            *natsclient.Client
+	redis           *redis.Client
+	roomPlacement   *roomplacement.Selector
+	tempGrant       *tempGrantManager
+	activity        *presence.ActivityService
+	busMAC          *busmac.Keyring
+	voiceJoinBudget *ingressbudget.KeyedBuckets
+	// resolver authorizes a heartbeat claim in its writer transaction.
+	// A nil resolver refuses admission-free claims.
+	resolver *rbac.Resolver
+	// replicaID identifies this process in room-empty terminal records.
+	replicaID uuid.UUID
+	// peerTombstoneReadContext is a focused test seam for peer-terminal reads.
+	peerTombstoneReadContext func(context.Context) context.Context
+	erasureClearKey          []byte
+	opsCounters              *opsmetrics.Counters
+	lifecycleDispatchMu      sync.Mutex
+	lifecycleDispatcher      *voiceLifecycleDispatcher
 
 	serverVoiceCleanupOnce    sync.Once
 	serverVoiceCleanupReadyAt time.Time
@@ -962,6 +972,22 @@ func LockServerVoiceLifecycleTx(ctx context.Context, tx *sql.Tx, senderID uuid.U
 	return rbac.LockServerVoiceLifecycleTx(ctx, tx, senderID)
 }
 
+var errVoiceParticipantUserMissing = presence.ErrActivityUserMissing
+
+type voiceParticipantUsersMissingError struct{ missing []uuid.UUID }
+
+func (e *voiceParticipantUsersMissingError) Error() string {
+	return "voice participant user disappeared during lock"
+}
+
+func (e *voiceParticipantUsersMissingError) Unwrap() error {
+	return errVoiceParticipantUserMissing
+}
+
+func (e *voiceParticipantUsersMissingError) Missing() []uuid.UUID {
+	return append([]uuid.UUID(nil), e.missing...)
+}
+
 // lockVoiceParticipantUsersTx takes the users-side of each participant FK
 // before locking a channel or Private Call scope. The bounded, sorted order
 // composes with credential/key writers which take users before their domain
@@ -1013,19 +1039,25 @@ func lockVoiceParticipantUsersTx(
 			returnErr = errors.Join(returnErr, fmt.Errorf("close voice participant user locks: %w", closeErr))
 		}
 	}()
-	locked := 0
+	locked := make(map[uuid.UUID]bool, len(unique))
 	for rows.Next() {
 		var userID uuid.UUID
 		if err := rows.Scan(&userID); err != nil {
 			return fmt.Errorf("scan locked voice participant user: %w", err)
 		}
-		locked++
+		locked[userID] = true
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("iterate locked voice participant users: %w", err)
 	}
-	if locked != len(unique) {
-		return errors.New("voice participant user disappeared during lock")
+	var missing []uuid.UUID
+	for _, userID := range unique {
+		if !locked[userID] {
+			missing = append(missing, userID)
+		}
+	}
+	if len(missing) != 0 {
+		return &voiceParticipantUsersMissingError{missing: missing}
 	}
 	return nil
 }
@@ -1265,6 +1297,8 @@ type voiceLifecycleClaimRequest struct {
 	eventAt        time.Time
 	active         bool
 	conversationID uuid.UUID
+	// Set only for broker heartbeat repairs and renewals without a pending admission.
+	heartbeatServerID uuid.UUID
 }
 
 func (s *NATSSubscriber) withVoiceLifecycleClaimInParticipantSet(
@@ -1286,24 +1320,6 @@ func (s *NATSSubscriber) withVoiceLifecycleClaimInParticipantSet(
 		applied = true
 	}
 	return applied, err
-}
-
-func (s *NATSSubscriber) withVoiceLifecycleClaimStatus(
-	ctx context.Context,
-	category presence.Category,
-	senderID, token uuid.UUID,
-	eventAt time.Time,
-	active bool,
-	mutation func(context.Context, *sql.Tx, voiceLifecycleClaimStatus) (bool, error),
-) (applied bool, status voiceLifecycleClaimStatus, returnErr error) {
-	return s.withVoiceLifecycleClaimStatusInParticipantSet(
-		ctx,
-		voiceLifecycleClaimRequest{
-			category: category, senderID: senderID, token: token,
-			eventAt: eventAt, active: active,
-		},
-		mutation,
-	)
 }
 
 func (s *NATSSubscriber) withVoiceLifecycleClaimStatusInParticipantSet(
@@ -1361,6 +1377,13 @@ func (s *NATSSubscriber) withServerVoiceLifecycleClaim(
 		rollbackErr := tx.Rollback()
 		returnErr = joinRollbackErr(returnErr, rollbackErr, "rollback voice lifecycle mutation")
 	}()
+	if request.heartbeatServerID != uuid.Nil {
+		// Permission writers take the exclusive server lock before any
+		// participant lock. Heartbeats can share it with other readers.
+		if err := lockHeartbeatVisibilityTx(ctx, tx, request.heartbeatServerID); err != nil {
+			return false, voiceLifecycleRejected, err
+		}
+	}
 	if err := LockServerVoiceLifecycleTx(ctx, tx, request.senderID); err != nil {
 		return false, voiceLifecycleRejected, err
 	}
@@ -3994,21 +4017,42 @@ func (s *NATSSubscriber) mutateServerVoiceParticipant(
 	config serverHeartbeatParticipantMutationConfig,
 ) (serverVoiceMutationResult, bool, voiceLifecycleClaimStatus, error) {
 	var mutationResult serverVoiceMutationResult
-	applied, claimStatus, err := s.withVoiceLifecycleClaimStatus(
-		ctx,
-		presence.CategoryServerVoice,
-		senderID,
-		channelID,
-		eventAt,
-		true,
+	origin, hasOrigin := lifecycleOrigin(ctx)
+	if !hasOrigin {
+		return mutationResult, false, voiceLifecycleRejected, nil
+	}
+	request := voiceLifecycleClaimRequest{
+		category: presence.CategoryServerVoice, senderID: senderID,
+		token: channelID, eventAt: eventAt, active: true,
+	}
+	if config.admission == nil {
+		request.heartbeatServerID = serverID
+		if request.heartbeatServerID == uuid.Nil {
+			// Direct upserts have no room metadata. Resolve the lock scope
+			// before starting the transaction, then check it under the lock.
+			err := s.db.QueryRowContext(ctx, `SELECT server_id FROM channels WHERE id = $1`, channelID).Scan(&request.heartbeatServerID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return mutationResult, false, voiceLifecycleRejected, nil
+			}
+			if err != nil {
+				return mutationResult, false, voiceLifecycleRejected, fmt.Errorf("read heartbeat server: %w", err)
+			}
+		}
+	}
+	applied, claimStatus, err := s.withVoiceLifecycleClaimStatusInParticipantSet(
+		ctx, request,
 		func(
 			ctx context.Context,
 			tx *sql.Tx,
 			claimStatus voiceLifecycleClaimStatus,
 		) (bool, error) {
+			moveCtx, allowed, claimErr := s.authorizeServerVoiceClaimTx(ctx, tx, request.heartbeatServerID, channelID, senderID, origin, config.admission)
+			if claimErr != nil || !allowed {
+				return false, claimErr
+			}
 			var mutationErr error
 			mutationResult, mutationErr = moveServerVoiceParticipant(
-				ctx, tx, channelID, senderID, eventAt, config.admission,
+				moveCtx, tx, channelID, senderID, eventAt, config.admission,
 			)
 			if mutationErr != nil {
 				return false, mutationErr
@@ -4031,6 +4075,91 @@ func (s *NATSSubscriber) mutateServerVoiceParticipant(
 		},
 	)
 	return mutationResult, applied, claimStatus, err
+}
+
+// lockHeartbeatVisibilityTx orders service-originated claims against role,
+// override and membership changes. A broker heartbeat has no user session
+// epoch. Its authority comes from the channel permission check in this tx.
+func lockHeartbeatVisibilityTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID) error {
+	key, err := rbac.ServerVisibilityCaptureAdvisoryKey(serverID.String())
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, key); err != nil {
+		return fmt.Errorf("lock heartbeat server visibility: %w", err)
+	}
+	return nil
+}
+
+// authorizeServerVoiceClaimTx requires a current CONNECT authorization for a
+// heartbeat claim unless this boot already owns the existing row. The resolver
+// and subsequent membership lock run in the mutation transaction.
+func (s *NATSSubscriber) authorizeServerVoiceClaimTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID, channelID, senderID, origin uuid.UUID,
+	admission *voiceJoinedAdmission,
+) (context.Context, bool, error) {
+	if admission != nil {
+		return ctx, true, nil
+	}
+	var stamp uuid.NullUUID
+	err := tx.QueryRowContext(ctx, `
+		SELECT media_boot_id FROM voice_participants
+		WHERE channel_id = $1 AND user_id = $2
+	`, channelID, senderID).Scan(&stamp)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return ctx, false, fmt.Errorf("read server voice row stamp: %w", err)
+	}
+	if err == nil && stamp.Valid && stamp.UUID == origin {
+		return ctx, true, nil
+	}
+	allowed, err := s.serverVoiceClaimConnectTx(ctx, tx, serverID, channelID, senderID)
+	if err != nil {
+		return ctx, false, err
+	}
+	if !allowed {
+		s.log.Warn("Refused server voice heartbeat claim", "failure_class", "claim_refused", "count", 1)
+		return ctx, false, nil
+	}
+	return withServerVoiceClaimAuthorized(ctx), true, nil
+}
+
+func (s *NATSSubscriber) serverVoiceClaimConnectTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	serverID, channelID, senderID uuid.UUID,
+) (bool, error) {
+	if s.resolver == nil || serverID == uuid.Nil {
+		return false, nil
+	}
+	permissions, err := s.resolver.ResolveChannelPermissionsTx(ctx, tx, serverID.String(), senderID.String(), channelID.String())
+	if errors.Is(err, rbac.ErrNotMember) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("resolve server voice claim permissions: %w", err)
+	}
+	return permissions.Has(rbac.PermViewVoiceChannels) && permissions.Has(rbac.PermJoinVoice), nil
+}
+
+func lockServerVoiceMembershipTx(ctx context.Context, tx *sql.Tx, serverID uuid.NullUUID, senderID uuid.UUID) (bool, error) {
+	if !serverID.Valid {
+		return false, nil
+	}
+	var member int
+	err := tx.QueryRowContext(ctx, `
+		SELECT 1 FROM server_members
+		WHERE server_id = $1 AND user_id = $2
+		FOR SHARE
+	`, serverID.UUID, senderID).Scan(&member)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock server voice membership: %w", err)
+	}
+	return true, nil
 }
 
 func (s *NATSSubscriber) finishServerVoiceParticipantUpsert(
@@ -4072,9 +4201,23 @@ func moveServerVoiceParticipant(
 	eventAt time.Time,
 	admission *voiceJoinedAdmission,
 ) (serverVoiceMutationResult, error) {
-	var lockedChannelID uuid.UUID
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM channels WHERE id = $1 FOR UPDATE`, channelID).Scan(&lockedChannelID); err != nil {
+	origin, hasOrigin := lifecycleOrigin(ctx)
+	if !hasOrigin {
+		return serverVoiceMutationResult{}, nil
+	}
+	claimAuthorized := admission != nil || serverVoiceClaimAuthorized(ctx)
+	var (
+		lockedChannelID uuid.UUID
+		lockedServerID  uuid.NullUUID
+	)
+	if err := tx.QueryRowContext(ctx, `SELECT id, server_id FROM channels WHERE id = $1 FOR UPDATE`, channelID).Scan(&lockedChannelID, &lockedServerID); err != nil {
 		return serverVoiceMutationResult{}, fmt.Errorf("lock server voice channel for capacity: %w", err)
+	}
+	if admission == nil {
+		member, err := lockServerVoiceMembershipTx(ctx, tx, lockedServerID, senderID)
+		if err != nil || !member {
+			return serverVoiceMutationResult{}, err
+		}
 	}
 	var (
 		participantCount int
@@ -4104,16 +4247,23 @@ func moveServerVoiceParticipant(
 	}
 	err := tx.QueryRowContext(ctx, `
 		WITH prior_target AS MATERIALIZED (
-			SELECT admission_id, admission_socket_id,
+			SELECT admission_id, admission_socket_id, media_boot_id,
 			       (disconnected_at IS NOT NULL AND disconnect_expires_at > clock_timestamp()) AS was_soft_disconnected
 			FROM voice_participants
 			WHERE channel_id = $1 AND user_id = $2
+		), authorized AS MATERIALIZED (
+			SELECT 1
+			WHERE $8::bool
+			   OR EXISTS (SELECT 1 FROM prior_target WHERE media_boot_id = $7::uuid)
 		), blocked AS MATERIALIZED (
 			SELECT 1
 			FROM voice_participants
 			WHERE user_id = $2 AND channel_id <> $1
 			  AND disconnected_at IS NULL
-			  AND lifecycle_event_at >= $3
+			  AND (lifecycle_event_at >= $3
+			       OR (NOT $9::bool AND media_boot_id IS NOT NULL
+			           AND media_boot_id <> $7::uuid
+			           AND ($10::timestamptz IS NULL OR lifecycle_observed_at >= $10::timestamptz)))
 			LIMIT 1
 		), removed AS (
 			DELETE FROM voice_participants
@@ -4121,13 +4271,15 @@ func moveServerVoiceParticipant(
 			  AND disconnected_at IS NULL
 			  AND lifecycle_event_at < $3
 			  AND NOT EXISTS (SELECT 1 FROM blocked)
+			  AND EXISTS (SELECT 1 FROM authorized)
 			RETURNING channel_id
 		), upserted AS (
 			INSERT INTO voice_participants AS participant
 				(channel_id, user_id, joined_at, lifecycle_event_at,
-				 admission_id, admission_socket_id)
-			SELECT $1, $2, $3, $3, $5::uuid, $6::text
+				 admission_id, admission_socket_id, media_boot_id)
+			SELECT $1, $2, $3, $3, $5::uuid, $6::text, $7::uuid
 			WHERE NOT EXISTS (SELECT 1 FROM blocked)
+			  AND EXISTS (SELECT 1 FROM authorized)
 			ON CONFLICT (channel_id, user_id) DO UPDATE
 			SET lifecycle_event_at = CASE
 					WHEN participant.disconnected_at IS NOT NULL
@@ -4138,9 +4290,11 @@ func moveServerVoiceParticipant(
 			    disconnect_expires_at = NULL,
 			    admission_id = COALESCE(EXCLUDED.admission_id, participant.admission_id),
 			    admission_socket_id = CASE WHEN EXCLUDED.admission_id IS NULL
-			        THEN participant.admission_socket_id ELSE EXCLUDED.admission_socket_id END
+			        THEN participant.admission_socket_id ELSE EXCLUDED.admission_socket_id END,
+			    media_boot_id = EXCLUDED.media_boot_id
 			WHERE participant.lifecycle_event_at <= EXCLUDED.lifecycle_event_at
 			  AND (participant.disconnected_at IS NULL OR participant.disconnect_expires_at > clock_timestamp())
+			  AND ($8::bool OR participant.media_boot_id = EXCLUDED.media_boot_id)
 			RETURNING lifecycle_event_at
 		)
 		SELECT
@@ -4156,7 +4310,9 @@ func moveServerVoiceParticipant(
 				ORDER BY channel_id
 				LIMIT $4
 			), ARRAY[]::text[])
-	`, channelID, senderID, eventAt, maxVoiceReplayRemovedRooms+1, admissionParam, socketParam).Scan(
+	`, channelID, senderID, eventAt, maxVoiceReplayRemovedRooms+1, admissionParam, socketParam,
+		origin, claimAuthorized, admission != nil, serverVoiceLeaseCutoff(ctx),
+	).Scan(
 		&upsertedCount, &priorTarget, &priorAdmitted, &priorSoftDisconnected, &committedEventAt, pq.Array(&removedRaw),
 	)
 	if err != nil {
@@ -4186,9 +4342,8 @@ func moveServerVoiceParticipant(
 		added:     upsertedCount == 1 && !priorTarget,
 		reclaimed: upsertedCount == 1 && priorSoftDisconnected,
 	}
-	// Legacy joins have no reservation. For admitted joins only the actual
-	// consume counts, even if a heartbeat created the participant row first.
-	result.freshJoin = result.added || result.reclaimed
+	// Only consuming a pending admission counts as a fresh join. Heartbeats
+	// may restore a participant but must never advance member activity.
 	if result.applied && admission != nil {
 		result.freshJoin, err = consumeServerVoiceAdmission(ctx, tx, channelID, senderID, admission, priorAdmitted)
 		if err != nil {
@@ -4317,6 +4472,8 @@ func NewNATSSubscriber(
 		roomPlacement: &roomplacement.Selector{Redis: redisClient},
 		tempGrant:     newTempGrantManager(db, log, hub, resolver, nats),
 		activity:      activity,
+		resolver:      resolver,
+		replicaID:     uuid.New(),
 		// #2854 B1. Wired here and only here; a nil gate is a silent no-op, so
 		// TestNewNATSSubscriberWiresTheIngressGates asserts all three are set.
 		// That test proves the gates EXIST. What proves the voice gate is
@@ -4324,6 +4481,7 @@ func NewNATSSubscriber(
 		erasureBudget:   newErasureBudget(),
 		erasureSeen:     newErasureSeen(),
 		voiceRoomBudget: newVoiceRoomBudget(),
+		voiceJoinBudget: newVoiceJoinBudget(),
 		// #1308: the tier-violation door's two budgets, pinned by the same
 		// wiring test.
 		tierViolationUserBudget: newTierViolationUserBudget(),
@@ -5227,16 +5385,17 @@ func (s *NATSSubscriber) handleDMVoiceDependencyFailure(_ string, err error) {
 
 // voiceJoinedEvent matches the media plane's voice.joined NATS payload.
 type voiceJoinedEvent struct {
-	ChannelID   string `json:"channelId"`
-	Colour      string `json:"colour"`
-	InstanceID  string `json:"instance_id"`
-	CallID      string `json:"callId"`
-	UserID      string `json:"userId"`
-	Username    string `json:"username"`
-	DisplayName string `json:"displayName,omitempty"`
-	AdmissionID string `json:"admissionId,omitempty"`
-	SocketID    string `json:"socketId,omitempty"`
-	Timestamp   string `json:"timestamp"`
+	ChannelID   string    `json:"channelId"`
+	Colour      string    `json:"colour"`
+	InstanceID  string    `json:"instance_id"`
+	CallID      string    `json:"callId"`
+	UserID      string    `json:"userId"`
+	Username    string    `json:"username"`
+	DisplayName string    `json:"displayName,omitempty"`
+	AdmissionID string    `json:"admissionId,omitempty"`
+	SocketID    string    `json:"socketId,omitempty"`
+	Timestamp   string    `json:"timestamp"`
+	NodeBootID  uuid.UUID `json:"nodeBootId"`
 }
 
 type voiceJoinedAdmission struct {
@@ -5286,39 +5445,42 @@ func normalizeDisconnectKind(raw string) string {
 
 // voiceLeftEvent matches the media plane's voice.left NATS payload.
 type voiceLeftEvent struct {
-	ChannelID      string `json:"channelId"`
-	Colour         string `json:"colour"`
-	InstanceID     string `json:"instance_id"`
-	CallID         string `json:"callId"`
-	UserID         string `json:"userId"`
-	Timestamp      string `json:"timestamp"`
-	DisconnectKind string `json:"disconnectKind,omitempty"`
+	ChannelID      string    `json:"channelId"`
+	Colour         string    `json:"colour"`
+	InstanceID     string    `json:"instance_id"`
+	CallID         string    `json:"callId"`
+	UserID         string    `json:"userId"`
+	Timestamp      string    `json:"timestamp"`
+	DisconnectKind string    `json:"disconnectKind,omitempty"`
+	NodeBootID     uuid.UUID `json:"nodeBootId"`
 }
 
 // voiceRoomEmptyEvent matches the media plane's voice.room_empty NATS payload.
 type voiceRoomEmptyEvent struct {
-	ChannelID          string   `json:"channelId"`
-	Colour             string   `json:"colour"`
-	InstanceID         string   `json:"instance_id"`
-	CallID             string   `json:"callId"`
-	RingID             string   `json:"ringId"`
-	CallerUserID       string   `json:"callerUserId"`
-	ParticipantUserIDs []string `json:"participantUserIds"`
-	StartedAt          string   `json:"startedAt"`
-	Timestamp          string   `json:"timestamp"`
+	ChannelID          string    `json:"channelId"`
+	Colour             string    `json:"colour"`
+	InstanceID         string    `json:"instance_id"`
+	CallID             string    `json:"callId"`
+	RingID             string    `json:"ringId"`
+	CallerUserID       string    `json:"callerUserId"`
+	ParticipantUserIDs []string  `json:"participantUserIds"`
+	StartedAt          string    `json:"startedAt"`
+	Timestamp          string    `json:"timestamp"`
+	NodeBootID         uuid.UUID `json:"nodeBootId"`
 }
 
 // voiceHeartbeatEvent is the per-room heartbeat from the media plane.
 type voiceHeartbeatEvent struct {
-	ChannelID                 string   `json:"channelId"`
-	Colour                    string   `json:"colour"`
-	InstanceID                string   `json:"instance_id"`
-	ParticipantsAuthoritative bool     `json:"participants_authoritative"`
-	CallID                    string   `json:"callId"`
-	RingID                    string   `json:"ringId"`
-	CallerUserID              string   `json:"callerUserId"`
-	UserIDs                   []string `json:"userIds"`
-	Timestamp                 string   `json:"timestamp"`
+	ChannelID                 string    `json:"channelId"`
+	Colour                    string    `json:"colour"`
+	InstanceID                string    `json:"instance_id"`
+	ParticipantsAuthoritative bool      `json:"participants_authoritative"`
+	CallID                    string    `json:"callId"`
+	RingID                    string    `json:"ringId"`
+	CallerUserID              string    `json:"callerUserId"`
+	UserIDs                   []string  `json:"userIds"`
+	Timestamp                 string    `json:"timestamp"`
+	NodeBootID                uuid.UUID `json:"nodeBootId"`
 }
 
 // parseVoiceEventTime validates a producer stamp and bounds it above by the
@@ -5574,6 +5736,9 @@ func (s *NATSSubscriber) resolveRoom(
 // and dispatches each event; bounded keyed lanes preserve order within a room
 // while preventing expensive work for one room from blocking unrelated rooms.
 func (s *NATSSubscriber) Subscribe() error {
+	if s.busMAC.ActiveKID() == "" {
+		return errors.New("voice lifecycle signing keyring is required")
+	}
 	s.lifecycleDispatchMu.Lock()
 	if s.lifecycleDispatcher != nil {
 		s.lifecycleDispatchMu.Unlock()
@@ -6101,6 +6266,7 @@ type refreshOnlyLifecycleFrame struct {
 	timestamp string
 	userIDs   []string
 	admission *voiceJoinedAdmission
+	bootID    uuid.UUID
 }
 
 func parseRefreshOnlyLifecycleFrame(subject string, data []byte) (refreshOnlyLifecycleFrame, bool) {
@@ -6115,17 +6281,17 @@ func parseRefreshOnlyLifecycleFrame(subject string, data []byte) (refreshOnlyLif
 		if err != nil {
 			return frame, false
 		}
-		frame = refreshOnlyLifecycleFrame{event.ChannelID, event.Timestamp, []string{event.UserID}, admission}
+		frame = refreshOnlyLifecycleFrame{event.ChannelID, event.Timestamp, []string{event.UserID}, admission, event.NodeBootID}
 	case natsSubjectVoiceHeartbeat:
 		var event voiceHeartbeatEvent
 		if json.Unmarshal(data, &event) != nil || len(event.UserIDs) > maxServerVoiceParticipantIDs {
 			return frame, false
 		}
-		frame = refreshOnlyLifecycleFrame{event.ChannelID, event.Timestamp, event.UserIDs, nil}
+		frame = refreshOnlyLifecycleFrame{event.ChannelID, event.Timestamp, event.UserIDs, nil, event.NodeBootID}
 	default:
 		return frame, false
 	}
-	return frame, true
+	return frame, frame.bootID != uuid.Nil
 }
 
 func (s *NATSSubscriber) handleRefreshOnlyLifecycleEvent(
@@ -6138,11 +6304,8 @@ func (s *NATSSubscriber) handleRefreshOnlyLifecycleEvent(
 	ctx, cancel := context.WithTimeout(context.Background(), richPresenceLifecycleTimeout)
 	defer cancel()
 	eventAt, err := s.clampVoiceEventTime(frame.timestamp, receivedAt)
+	ctx = withLifecycleReceivedAt(withLifecycleOrigin(ctx, frame.bootID), receivedAt)
 	if err != nil {
-		return
-	}
-	room, err := s.resolveRoom(ctx, frame.roomID)
-	if err != nil || room.isDM {
 		return
 	}
 	participantIDs, err := parseSortedVoiceParticipantIDs(frame.userIDs, maxServerVoiceParticipantIDs)
@@ -6155,6 +6318,10 @@ func (s *NATSSubscriber) handleRefreshOnlyLifecycleEvent(
 	}
 	if subject == natsSubjectVoiceJoined {
 		if len(participantIDs) != 1 {
+			return
+		}
+		room, errRoom := s.resolveRoom(ctx, frame.roomID)
+		if errRoom != nil || room.isDM {
 			return
 		}
 		err = s.refreshOnlyJoined(ctx, channelID, participantIDs[0], eventAt, frame.admission)
@@ -6176,6 +6343,10 @@ func (s *NATSSubscriber) handleRefreshOnlyLifecycleEvent(
 func (s *NATSSubscriber) refreshOnlyHeartbeat(
 	ctx context.Context, channelID uuid.UUID, participantIDs []uuid.UUID, eventAt time.Time,
 ) (returnErr error) {
+	origin, known := lifecycleOrigin(ctx)
+	if !known {
+		return nil
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin refresh-only heartbeat: %w", err)
@@ -6183,12 +6354,52 @@ func (s *NATSSubscriber) refreshOnlyHeartbeat(
 	defer func() {
 		returnErr = joinRollbackErr(returnErr, tx.Rollback(), "rollback refresh-only heartbeat")
 	}()
+	// Refresh-only frames skip the full heartbeat's permission sweep. Order
+	// this renewal against permission writers before taking lifecycle locks.
+	var serverID uuid.UUID
+	err = tx.QueryRowContext(ctx, `SELECT server_id FROM channels WHERE id = $1`, channelID).Scan(&serverID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // No server channel (including DM rooms).
+	}
+	if err != nil {
+		return fmt.Errorf("read refresh-only heartbeat server: %w", err)
+	}
+	if err := lockHeartbeatVisibilityTx(ctx, tx, serverID); err != nil {
+		return err
+	}
 	ids := make([]string, 0, len(participantIDs))
 	for _, participantID := range participantIDs {
 		if err := LockServerVoiceLifecycleTx(ctx, tx, participantID); err != nil {
 			return err
 		}
 		ids = append(ids, participantID.String())
+	}
+	// Limit permission resolution to existing rows in this room. Keep
+	// membership stable until the update and lock in participant order.
+	var candidates []uuid.UUID
+	if err := tx.QueryRowContext(ctx, `
+		SELECT ARRAY(
+			SELECT p.user_id FROM voice_participants p
+			JOIN server_members m ON m.user_id = p.user_id AND m.server_id = $1
+			WHERE p.channel_id = $2 AND p.user_id = ANY($3::uuid[])
+			  AND (p.media_boot_id IS NULL OR p.media_boot_id = $4)
+			ORDER BY p.user_id FOR SHARE OF m
+		)
+	`, serverID, channelID, pq.Array(ids), origin).Scan(pq.Array(&candidates)); err != nil {
+		return fmt.Errorf("lock refresh-only heartbeat members: %w", err)
+	}
+	ids = ids[:0]
+	for _, id := range candidates {
+		allowed, err := s.serverVoiceClaimConnectTx(ctx, tx, serverID, channelID, id)
+		if err != nil {
+			return err
+		}
+		if allowed {
+			ids = append(ids, id.String())
+		}
+	}
+	if len(ids) == 0 {
+		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE voice_participants
@@ -6201,7 +6412,8 @@ func (s *NATSSubscriber) refreshOnlyHeartbeat(
 		    disconnect_expires_at = NULL
 		WHERE channel_id = $1 AND user_id = ANY($2::uuid[])
 		  AND lifecycle_event_at <= $3
-	`, channelID, pq.Array(ids), eventAt); err != nil {
+		  AND (media_boot_id IS NULL OR media_boot_id = $4::uuid)
+	`, channelID, pq.Array(ids), eventAt, origin); err != nil {
 		return fmt.Errorf("refresh-only voice heartbeat: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -6214,6 +6426,10 @@ func (s *NATSSubscriber) refreshOnlyJoined(
 	ctx context.Context, channelID, senderID uuid.UUID, eventAt time.Time,
 	admission *voiceJoinedAdmission,
 ) (returnErr error) {
+	origin, known := lifecycleOrigin(ctx)
+	if !known || admission == nil {
+		return nil
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin refresh-only join: %w", err)
@@ -6229,7 +6445,7 @@ func (s *NATSSubscriber) refreshOnlyJoined(
 	}
 	result, err := tx.ExecContext(ctx, `
 		UPDATE voice_participants
-		SET lifecycle_event_at = CASE
+		SET media_boot_id = $4::uuid, lifecycle_event_at = CASE
 				WHEN disconnected_at IS NOT NULL
 				THEN GREATEST($3, lifecycle_event_at + INTERVAL '1 microsecond')
 				ELSE $3
@@ -6238,8 +6454,9 @@ func (s *NATSSubscriber) refreshOnlyJoined(
 		    disconnect_expires_at = NULL
 		WHERE channel_id = $1 AND user_id = $2
 		  AND lifecycle_event_at <= $3
+          AND (media_boot_id IS NULL OR media_boot_id = $4::uuid)
 		  AND (disconnected_at IS NULL OR disconnect_expires_at > clock_timestamp())
-	`, channelID, senderID, eventAt)
+	`, channelID, senderID, eventAt, origin)
 	if err != nil {
 		return fmt.Errorf("refresh existing voice participant: %w", err)
 	}
@@ -6253,11 +6470,8 @@ func (s *NATSSubscriber) refreshOnlyJoined(
 		if err != nil {
 			return err
 		}
-		if !applied && admission == nil {
-			return nil
-		}
 	}
-	if applied && admission != nil {
+	if applied {
 		removed, err := tx.ExecContext(ctx, `
 			DELETE FROM voice_pending_admissions
 			WHERE channel_id = $1 AND user_id = $2
@@ -6285,6 +6499,10 @@ func (s *NATSSubscriber) insertRefreshOnlyJoined(
 	ctx context.Context, tx *sql.Tx, channelID, senderID uuid.UUID, eventAt time.Time,
 	admission *voiceJoinedAdmission,
 ) (bool, error) {
+	origin, known := lifecycleOrigin(ctx)
+	if !known {
+		return false, nil
+	}
 	var exists bool
 	if err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS(SELECT 1 FROM voice_participants
@@ -6327,8 +6545,8 @@ func (s *NATSSubscriber) insertRefreshOnlyJoined(
 			SELECT id, server_id FROM channels WHERE id = $1
 		)
 		INSERT INTO voice_participants
-			(channel_id, user_id, joined_at, lifecycle_event_at)
-		SELECT target.id, $2, $3, $3 FROM target
+			(channel_id, user_id, joined_at, lifecycle_event_at, media_boot_id)
+		SELECT target.id, $2, $3, $3, $5::uuid FROM target
 		JOIN server_members AS member
 		  ON member.server_id = target.server_id AND member.user_id = $2
 		WHERE NOT EXISTS (
@@ -6337,7 +6555,7 @@ func (s *NATSSubscriber) insertRefreshOnlyJoined(
 		)
 		  AND (SELECT COUNT(*) FROM voice_participants WHERE channel_id = $1) < $4
 		ON CONFLICT (channel_id, user_id) DO NOTHING
-	`, channelID, senderID, eventAt, maxServerVoiceParticipantIDs)
+	`, channelID, senderID, eventAt, maxServerVoiceParticipantIDs, origin)
 	if err != nil {
 		return false, fmt.Errorf("insert refresh-only voice participant: %w", err)
 	}
@@ -6461,6 +6679,7 @@ func (s *NATSSubscriber) handleJoined(data []byte, receivedAt time.Time) {
 	defer cancelActivity()
 	activityCtx = s.withLifecycleGeneration(activityCtx, event.ChannelID, event.Colour, event.InstanceID)
 	activityCtx = presence.WithActivityBuildCache(activityCtx)
+	activityCtx = withLifecycleReceivedAt(withLifecycleOrigin(activityCtx, event.NodeBootID), receivedAt)
 	ctx, err := s.resolveRoom(activityCtx, event.ChannelID)
 	if err != nil {
 		s.log.Error("Failed to resolve room for voice.joined", "failure_class", "state_read")
@@ -6599,6 +6818,10 @@ func (s *NATSSubscriber) handlePrivateVoiceJoined(
 		s.finalizeOtherScopeSoftDisconnects(ctx, mutation.senderID, uuid.Nil, conversationID, broadcastAt)
 	}
 	if activityErr != nil {
+		if errors.Is(activityErr, errVoiceParticipantUserMissing) {
+			s.log.Warn("Dropped private voice.joined for a missing user", "failure_class", "user_missing", "count", 1)
+			return false
+		}
 		if !mutation.durablyApplied {
 			s.disconnectRejectedDMHeartbeatParticipants(conversationID, []uuid.UUID{mutation.senderID})
 		}
@@ -6788,6 +7011,10 @@ func (s *NATSSubscriber) handleServerVoiceJoined(
 		s.log.Error("Rejected voice.joined with invalid admission")
 		return false
 	}
+	if admission == nil {
+		s.log.Warn("Rejected voice.joined without admission", "failure_class", "admission")
+		return false
+	}
 	s.convergeServerVoiceParticipant(ctx, room, channelID, senderID)
 	if _, reapErr := s.reapExpiredSoftDisconnectedServerVoiceForUser(ctx, senderID); reapErr != nil {
 		s.log.Warn("Expired server soft-presence pre-join cleanup deferred", "failure_class", "state_write")
@@ -6818,6 +7045,10 @@ func (s *NATSSubscriber) handleServerVoiceJoined(
 	)
 	if errors.Is(activityErr, errServerVoiceParticipantLimit) {
 		s.log.Warn("Deferred server voice join at participant limit", "failure_class", "capacity")
+		return false
+	}
+	if errors.Is(activityErr, errVoiceParticipantUserMissing) {
+		s.log.Warn("Dropped voice.joined for a missing user", "failure_class", "user_missing", "count", 1)
 		return false
 	}
 	if errors.Is(activityErr, errVoicePendingAdmissionMismatch) {
@@ -6881,6 +7112,7 @@ func (s *NATSSubscriber) handleLeft(data []byte, receivedAt time.Time) {
 	defer cancelActivity()
 	activityCtx = s.withLifecycleGeneration(activityCtx, event.ChannelID, event.Colour, event.InstanceID)
 	activityCtx = presence.WithActivityBuildCache(activityCtx)
+	activityCtx = withLifecycleReceivedAt(withLifecycleOrigin(activityCtx, event.NodeBootID), receivedAt)
 	ctx, err := s.resolveRoom(activityCtx, event.ChannelID)
 	if err != nil {
 		s.log.Error("Failed to resolve room for voice.left", "failure_class", "state_read")
@@ -6906,6 +7138,10 @@ func (s *NATSSubscriber) handleResolvedLeft(
 		unlockLifecycle := dm.LockDMCallLifecycle(room.convUUID)
 		defer unlockLifecycle()
 		return s.handlePrivateVoiceLeft(ctx, event, room.convUUID, eventAt)
+	}
+	if _, known := lifecycleOrigin(ctx); !known {
+		s.log.Warn("Rejected server voice.left without origin", "failure_class", "origin")
+		return false
 	}
 	return s.handleServerVoiceLeft(ctx, event, room, eventAt)
 }
@@ -7100,6 +7336,10 @@ func (s *NATSSubscriber) handlePrivateVoiceLeft(
 		)
 	}
 	if activityErr != nil {
+		if errors.Is(activityErr, errVoiceParticipantUserMissing) {
+			s.log.Warn("Dropped private voice.left for a missing user", "failure_class", "user_missing", "count", 1)
+			return false
+		}
 		s.log.Error("Private Call Rich Presence clear failed",
 			"failure_class", presence.PolicyErrorClass(activityErr))
 		s.disconnectAllRichPresenceClients()
@@ -7175,6 +7415,28 @@ func (mutation *serverVoiceLeaveMutation) deleteRow(
 	ctx context.Context,
 	tx *sql.Tx,
 ) (bool, error) {
+	origin, known := lifecycleOrigin(ctx)
+	if !known {
+		return false, nil
+	}
+	var stamp uuid.NullUUID
+	var observedAt time.Time
+	err := tx.QueryRowContext(ctx, `
+   SELECT media_boot_id, lifecycle_observed_at FROM voice_participants
+   WHERE channel_id=$1 AND user_id=$2 AND lifecycle_event_at <= $3
+     AND (disconnected_at IS NULL OR disconnect_expires_at > clock_timestamp())
+   FOR UPDATE
+ `, mutation.channelID, mutation.senderID, mutation.eventAt).Scan(&stamp, &observedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read leaving server voice participant: %w", err)
+	}
+	if !serverVoiceRowRemovable(stamp, observedAt, lifecycleReceivedAt(ctx), origin) {
+		mutation.subscriber.log.Info(logVoiceLifecycleApplied, "action", "foreign_boot", "count", 1)
+		return false, nil
+	}
 	result, err := tx.ExecContext(ctx, `
 		DELETE FROM voice_participants
 		WHERE channel_id = $1 AND user_id = $2
@@ -7253,6 +7515,10 @@ func (s *NATSSubscriber) handleServerVoiceLeft(
 		mutation.apply,
 	)
 	if activityErr != nil {
+		if errors.Is(activityErr, errVoiceParticipantUserMissing) {
+			s.log.Warn("Dropped voice.left for a missing user", "failure_class", "user_missing", "count", 1)
+			return false
+		}
 		s.log.Error("Server voice Rich Presence clear failed",
 			"failure_class", presence.PolicyErrorClass(activityErr))
 		s.disconnectAllRichPresenceClients()
@@ -7275,35 +7541,69 @@ func (s *NATSSubscriber) handleServerVoiceLeft(
 	return true
 }
 
+// persistDMRoomEmptySummary returns whether the event may proceed to a
+// separate live-state ownership check. An admitted previous call may finish
+// its own history but can never authorize cleanup of a conversation.
 func (s *NATSSubscriber) persistDMRoomEmptySummary(
-	ctx context.Context,
-	event voiceRoomEmptyEvent,
-	conversationID uuid.UUID,
-	eventAt time.Time,
-) (bool, error) {
+	ctx context.Context, event voiceRoomEmptyEvent, conversationID uuid.UUID, eventAt time.Time,
+) (hasSummary, mayContinue bool) {
 	summary, hasSummary, err := completedCallSummaryFromRoomEmpty(event, eventAt)
-	switch {
-	case err != nil:
-		s.log.Error("Rejected malformed DM room-empty call summary",
-			"failure_class", "invalid_event")
-	case hasSummary:
-		// Persist an exact old-call summary even when a newer call now owns
-		// live presence. The call ID makes this insert idempotent and distinct
-		// from the replacement lifecycle.
-		row, insertErr := dm.InsertCompletedCallEvent(ctx, s.db, conversationID, summary)
-		if insertErr != nil {
-			s.logDMCallEventFailure(insertErr)
-		}
-		s.publishDMCallEvent(ctx, conversationID, row)
-	default:
-		// Best-effort legacy fallback only. ID-less media events cannot renew or
-		// terminate an exact shared lease and therefore do not provide complete
-		// rolling-version compatibility. We run the live-presence fallback below
-		// only when no exact call currently owns the conversation.
-		s.log.Warn("Legacy DM room-empty event lacks terminal call summary",
-			"failure_class", "legacy_event")
+	if !hasSummary {
+		return false, true
 	}
-	return hasSummary, err
+	if err != nil {
+		s.log.Error("Rejected malformed DM room-empty call summary", "failure_class", "invalid_event")
+		return true, false
+	}
+	eligibility, err := dm.CheckCallHistoryEligibility(ctx, s.redis, conversationID,
+		summary.CallID, summary.CallerUserID, summary.RingID)
+	if err != nil {
+		s.log.Error("Could not verify DM call history", "failure_class", "dependency")
+		return true, false
+	}
+	if eligibility == dm.HistoryUnavailable {
+		s.log.Warn("Ignored uncorrelated DM call history", "failure_class", "stale_event")
+		return true, false
+	}
+	row, err := dm.InsertCompletedCallEvent(ctx, s.db, conversationID, summary)
+	if errors.Is(err, dm.ErrCallParticipantMismatch) {
+		s.log.Warn("Ignored DM call history for non-member", "action", "participant_mismatch")
+		return true, false
+	}
+	if err != nil {
+		s.logDMCallEventFailure(err)
+	}
+	s.publishDMCallEvent(ctx, conversationID, row)
+	if eligibility == dm.HistoryPrevious && err == nil && row == nil {
+		s.replayEndedDMCallClear(ctx, event, conversationID, summary.CallID)
+	}
+	return true, eligibility == dm.HistoryCurrent
+}
+
+// A duplicate summary can arrive after another replica removed the shared
+// roster. Deliver the absent badge to this replica only when no replacement
+// exists. Never run lease cleanup or broadcast a live room transition here.
+func (s *NATSSubscriber) replayEndedDMCallClear(
+	ctx context.Context, event voiceRoomEmptyEvent, conversationID, callID uuid.UUID,
+) {
+	if s.activity == nil || dm.HasLocalPendingDMCall(conversationID) {
+		return
+	}
+	if _, live, err := dm.LookupDMVoiceCallLease(ctx, s.redis, conversationID); err != nil || live {
+		return
+	}
+	records, err := s.collectVoiceParticipantRecords(ctx, conversationID, true)
+	if err != nil || len(records) != 0 {
+		return
+	}
+	participants, err := parseCompletedCallParticipants(event.ParticipantUserIDs)
+	if err != nil || len(participants) == 0 {
+		return
+	}
+	if err := s.activity.ReplayEndedPrivateCall(ctx, conversationID, callID, participants); err != nil {
+		s.log.Error("Private call replica clear failed", "failure_class", presence.PolicyErrorClass(err))
+		s.disconnectAllRichPresenceClients()
+	}
 }
 
 func (s *NATSSubscriber) logDMCallEventFailure(err error) {
@@ -7381,18 +7681,10 @@ func (s *NATSSubscriber) handleDMRoomEmpty(
 	defer cancelCleanup()
 	cleanupCtx = s.withLifecycleGeneration(cleanupCtx, event.ChannelID, event.Colour, event.InstanceID)
 	cleanupCtx = presence.WithActivityBuildCache(cleanupCtx)
-	if _, participantErr := s.collectVoiceParticipantRecords(
-		cleanupCtx, conversationID, true,
-	); participantErr != nil {
-		s.log.Error(logPrivatePreMutationReadFailure,
-			"failure_class", "state_read")
-		s.disconnectAllRichPresenceClients()
+	hasSummary, mayContinue := s.persistDMRoomEmptySummary(cleanupCtx, event, conversationID, eventAt)
+	if !mayContinue {
 		return false
 	}
-	hasSummary, summaryErr := s.persistDMRoomEmptySummary(
-		cleanupCtx, event, conversationID, eventAt,
-	)
-
 	mayMutate, err := s.dmCallEventMayMutateLiveState(
 		cleanupCtx, conversationID, event.CallID,
 	)
@@ -7408,8 +7700,16 @@ func (s *NATSSubscriber) handleDMRoomEmpty(
 		return false
 	}
 
+	if _, participantErr := s.collectVoiceParticipantRecords(
+		cleanupCtx, conversationID, true,
+	); participantErr != nil {
+		s.log.Error(logPrivatePreMutationReadFailure,
+			"failure_class", "state_read")
+		s.disconnectAllRichPresenceClients()
+		return false
+	}
 	return s.finishDMRoomEmptyLiveState(
-		cleanupCtx, event, conversationID, eventAt, !hasSummary && summaryErr == nil,
+		cleanupCtx, event, conversationID, eventAt, !hasSummary,
 	)
 }
 
@@ -7681,6 +7981,11 @@ func (s *NATSSubscriber) clearDMRoomEmptyParticipant(
 		deleteParticipant,
 	)
 	if clearErr != nil {
+		if errors.Is(clearErr, errVoiceParticipantUserMissing) {
+			s.log.Warn("Skipped private terminal clear for a missing user", "failure_class", "user_missing", "count", 1)
+			s.observeDMTerminalDelete(participant.userID, applied, clearErr)
+			return applied
+		}
 		s.log.Error("Private Call Rich Presence terminal participant clear failed",
 			"failure_class", presence.PolicyErrorClass(clearErr))
 		s.disconnectAllRichPresenceClients()
@@ -7838,12 +8143,8 @@ func (s *NATSSubscriber) persistDMRoomEmptyFallback(
 	conversationID uuid.UUID,
 	endedAt time.Time,
 ) {
+	// The roster alone cannot establish which call ended.
 	if event.CallID == "" {
-		row, err := dm.InsertCompletedCallEventForDMRoom(ctx, s.db, conversationID)
-		if err != nil {
-			s.logDMCallEventFailure(err)
-		}
-		s.publishDMCallEvent(ctx, conversationID, row)
 		return
 	}
 
@@ -7863,6 +8164,10 @@ func (s *NATSSubscriber) persistDMRoomEmptyFallback(
 	if err != nil {
 		s.log.Error("Failed to parse heartbeat fallback ring ID",
 			"failure_class", "invalid_event")
+		return
+	}
+	eligibility, err := dm.CheckCallHistoryEligibility(ctx, s.redis, conversationID, callID, callerUserID, ringID)
+	if err != nil || eligibility != dm.HistoryCurrent {
 		return
 	}
 	row, err := dm.InsertCompletedCallEventForDMHeartbeat(
@@ -7967,6 +8272,7 @@ func (s *NATSSubscriber) handleRoomEmpty(data []byte, receivedAt time.Time) {
 	defer cancelActivity()
 	activityCtx = s.withLifecycleGeneration(activityCtx, event.ChannelID, event.Colour, event.InstanceID)
 	activityCtx = presence.WithActivityBuildCache(activityCtx)
+	activityCtx = withLifecycleReceivedAt(withLifecycleOrigin(activityCtx, event.NodeBootID), receivedAt)
 	ctx, err := s.resolveRoom(activityCtx, event.ChannelID)
 	if err != nil {
 		s.log.Error("Failed to resolve room for voice.room_empty", "failure_class", "state_read")
@@ -7992,6 +8298,10 @@ func (s *NATSSubscriber) handleResolvedRoomEmpty(
 		defer unlockLifecycle()
 		return s.handleDMRoomEmpty(event, room.convUUID, eventAt)
 	}
+	if _, known := lifecycleOrigin(ctx); !known {
+		s.log.Warn("Rejected server voice.room_empty without origin", "failure_class", "origin")
+		return false
+	}
 	if s.activity == nil {
 		s.log.Error(logServerBridgeUnavailable)
 		return false
@@ -8002,8 +8312,20 @@ func (s *NATSSubscriber) handleResolvedRoomEmpty(
 		return false
 	}
 	removedAny, databaseEmpty, reconcileErr := s.reconcileServerHeartbeat(
-		ctx, channelID, nil, eventAt, room,
+		withRoomEmptyTombstone(ctx, s.replicaID), channelID, nil, eventAt, room,
 	)
+	if databaseEmpty && !removedAny && reconcileErr == nil {
+		// A peer may have committed the removal while this replica's clients
+		// still have the old roster. A known no-op requires no invalidation.
+		peerRemoved, readErr := s.peerTombstoneRecent(ctx, channelID, lifecycleReceivedAt(ctx))
+		if readErr == nil && !peerRemoved {
+			s.log.Info(logVoiceLifecycleApplied, "action", "noop_room_empty")
+			return false
+		}
+		if readErr != nil {
+			s.log.Error("Server voice terminal state unavailable", "failure_class", "state_read")
+		}
+	}
 	if databaseEmpty {
 		if !removedAny {
 			s.disconnectAllRichPresenceClients()
@@ -8174,6 +8496,10 @@ func (s *NATSSubscriber) runDMHeartbeatBulkRefresh(
 		},
 	)
 	if bulkRefreshErr != nil {
+		if errors.Is(bulkRefreshErr, errVoiceParticipantUserMissing) {
+			s.log.Warn("Dropped private voice.heartbeat with a missing user", "failure_class", "user_missing", "count", 1)
+			return dmHeartbeatRefreshResult{}, false
+		}
 		s.disconnectRejectedDMHeartbeatParticipants(conversationID, participantIDs)
 		if isPrivateVoiceGuardRejection(bulkRefreshErr) {
 			s.log.Warn("Private Call Rich Presence heartbeat unavailable", "failure_class", "unavailable")
@@ -8481,6 +8807,7 @@ func (s *NATSSubscriber) handleHeartbeat(data []byte, receivedAt time.Time) {
 	defer cancelActivity()
 	activityCtx = s.withLifecycleGeneration(activityCtx, event.ChannelID, event.Colour, event.InstanceID)
 	activityCtx = presence.WithActivityBuildCache(activityCtx)
+	activityCtx = withLifecycleReceivedAt(withLifecycleOrigin(activityCtx, event.NodeBootID), receivedAt)
 	ctx, err := s.resolveRoom(activityCtx, event.ChannelID)
 	if err != nil {
 		s.log.Error("Failed to resolve room for voice.heartbeat", "failure_class", "state_read")
@@ -8538,6 +8865,10 @@ func (s *NATSSubscriber) handleServerHeartbeat(
 		return
 	}
 	// Immediately after the channel id is validated, and before every fallible
+	if _, known := lifecycleOrigin(ctx); !known {
+		s.log.Warn("Rejected server voice.heartbeat without origin", "failure_class", "origin")
+		return
+	}
 	// step. Each later stage can return early -- a nil activity bridge, the
 	// pre-mutation read, the stale-reconciliation loop
 	// exhausting the shared 10 s budget -- and on each of those paths a live
@@ -8823,6 +9154,10 @@ func (s *NATSSubscriber) renewObservedLeaseForFutureStampedRows(
 	if len(participantIDs) == 0 || !s.lifecycleStillFull(ctx) {
 		return
 	}
+	origin, known := lifecycleOrigin(ctx)
+	if !known {
+		return
+	}
 	ids := make([]string, 0, len(participantIDs))
 	for _, participantID := range participantIDs {
 		ids = append(ids, participantID.String())
@@ -8861,7 +9196,8 @@ func (s *NATSSubscriber) renewObservedLeaseForFutureStampedRows(
 		  AND lifecycle_event_at > statement_timestamp()
 		  AND lifecycle_event_at <=
 		      statement_timestamp() + ($3::bigint * INTERVAL '1 second')
-	`, channelID, pq.Array(ids), skewSeconds); err != nil {
+		  AND media_boot_id = $4::uuid
+	`, channelID, pq.Array(ids), skewSeconds, origin); err != nil {
 		// A cancelled or expired context is convergent -- the next heartbeat is
 		// 30 s away against a 90 s lease, so two consecutive misses are free and
 		// nobody should be woken. Any other fault does not self-repair.
@@ -8901,6 +9237,10 @@ func (s *NATSSubscriber) refreshServerHeartbeatParticipant(
 	)
 	if errors.Is(activityErr, errServerVoiceParticipantLimit) {
 		s.log.Warn("Deferred server voice heartbeat at participant limit", "failure_class", "capacity")
+		return false, false
+	}
+	if errors.Is(activityErr, errVoiceParticipantUserMissing) {
+		s.log.Warn("Dropped voice.heartbeat participant for a missing user", "failure_class", "user_missing", "count", 1)
 		return false, false
 	}
 	if activityErr != nil {
@@ -9246,6 +9586,10 @@ func (s *NATSSubscriber) clearStaleServerHeartbeatParticipant(
 			return mutationApplied, mutationErr
 		},
 	)
+	if errors.Is(activityErr, errVoiceParticipantUserMissing) {
+		s.log.Warn("Skipped stale voice.heartbeat clear for a missing user", "failure_class", "user_missing", "count", 1)
+		return false, nil
+	}
 	if terminal.committed && terminal.temporaryRemoved {
 		s.tempGrant.completeTemporaryGrantRevocation(
 			ctx, serverID.String(), channelID.String(), participantID.String(), terminal.plan, terminal.rotations,
@@ -9260,12 +9604,18 @@ func execDeleteStaleServerHeartbeatRowTx(
 	channelID, participantID uuid.UUID,
 	eventAt time.Time,
 ) (bool, error) {
+	origin, known := lifecycleOrigin(ctx)
+	if !known {
+		return false, nil
+	}
 	result, execErr := tx.ExecContext(ctx, `
 		DELETE FROM voice_participants
 		WHERE channel_id = $1 AND user_id = $2
 		  AND lifecycle_event_at <= $3
 		  AND (disconnected_at IS NULL OR disconnect_expires_at <= clock_timestamp())
-	`, channelID, participantID, eventAt)
+		  AND (media_boot_id IS NULL OR media_boot_id = $4::uuid
+		       OR lifecycle_observed_at < $5::timestamptz)
+	`, channelID, participantID, eventAt, origin, serverVoiceLeaseCutoff(ctx))
 	if execErr != nil {
 		return false, fmt.Errorf("delete stale server voice participant: %w", execErr)
 	}
@@ -9276,7 +9626,13 @@ func execDeleteStaleServerHeartbeatRowTx(
 	if rowsAffected > 1 {
 		return false, fmt.Errorf("server heartbeat delete affected %d rows", rowsAffected)
 	}
-	return rowsAffected == 1, nil
+	removed := rowsAffected == 1
+	if removed {
+		if err := recordRoomEmptyTombstoneTx(ctx, tx, channelID); err != nil {
+			return false, err
+		}
+	}
+	return removed, nil
 }
 
 func (s *NATSSubscriber) deleteStaleServerHeartbeatParticipant(
@@ -10140,6 +10496,10 @@ func (s *NATSSubscriber) handleServerVoiceUncleanLeft(
 		},
 	)
 	if activityErr != nil {
+		if errors.Is(activityErr, errVoiceParticipantUserMissing) {
+			s.log.Warn("Dropped server soft-disconnect for a missing user", "failure_class", "user_missing", "count", 1)
+			return false
+		}
 		s.log.Error("Server voice Rich Presence clear failed",
 			"failure_class", presence.PolicyErrorClass(activityErr))
 		s.disconnectAllRichPresenceClients()
@@ -10157,17 +10517,22 @@ func loadMatchingServerVoiceSoftDisconnectTx(
 	serverID, channelID, userID uuid.UUID,
 	eventAt time.Time,
 ) (*voiceParticipantBroadcastMeta, bool, error) {
+	origin, known := lifecycleOrigin(ctx)
+	if !known {
+		return nil, false, nil
+	}
 	var disconnectedAt, disconnectExpiresAt, lifecycleEventAt time.Time
 	err := tx.QueryRowContext(ctx, `
 		SELECT disconnected_at, disconnect_expires_at, lifecycle_event_at
 		FROM voice_participants
 		WHERE channel_id = $1
 		  AND user_id = $2
-		  AND disconnected_at IS NOT NULL
+		  AND (media_boot_id IS NULL OR media_boot_id = $4::uuid)
+          AND disconnected_at IS NOT NULL
 		  AND disconnect_expires_at > clock_timestamp()
 		  AND lifecycle_event_at >= $3
 		  AND lifecycle_event_at <= $3 + INTERVAL '1 microsecond'
-	`, channelID, userID, eventAt).Scan(&disconnectedAt, &disconnectExpiresAt, &lifecycleEventAt)
+	`, channelID, userID, eventAt, origin).Scan(&disconnectedAt, &disconnectExpiresAt, &lifecycleEventAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -10186,6 +10551,10 @@ func (s *NATSSubscriber) markServerVoiceSoftDisconnected(
 	serverID, channelID, userID uuid.UUID,
 	eventAt time.Time,
 ) (result softDisconnectMarkResult, returnErr error) {
+	origin, known := lifecycleOrigin(ctx)
+	if !known {
+		return softDisconnectMarkResult{}, nil
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return softDisconnectMarkResult{}, fmt.Errorf("begin server voice soft-disconnect: %w", err)
@@ -10212,10 +10581,11 @@ func (s *NATSSubscriber) markServerVoiceSoftDisconnected(
 		  FROM disconnect_clock
 		 WHERE channel_id = $1
 		   AND user_id = $2
-		   AND disconnected_at IS NULL
+		   AND (media_boot_id IS NULL OR media_boot_id = $5::uuid)
+           AND disconnected_at IS NULL
 		   AND lifecycle_event_at <= $3
 		RETURNING disconnected_at, disconnect_expires_at, lifecycle_event_at
-	`, channelID, userID, eventAt, int64(softPresenceGraceTTL/time.Second)).Scan(
+	`, channelID, userID, eventAt, int64(softPresenceGraceTTL/time.Second), origin).Scan(
 		&disconnectedAt, &disconnectExpiresAt, &lifecycleEventAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -10346,6 +10716,10 @@ func (s *NATSSubscriber) handlePrivateVoiceUncleanLeftExact(
 		return false, false
 	}
 	if activityErr != nil {
+		if errors.Is(activityErr, errVoiceParticipantUserMissing) {
+			s.log.Warn("Dropped private soft-disconnect for a missing user", "failure_class", "user_missing", "count", 1)
+			return true, false
+		}
 		s.log.Error("Private Call Rich Presence clear failed",
 			"failure_class", presence.PolicyErrorClass(activityErr))
 		s.disconnectAllRichPresenceClients()

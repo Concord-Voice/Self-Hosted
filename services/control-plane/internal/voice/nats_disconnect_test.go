@@ -3,7 +3,6 @@ package voice_test
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -21,12 +20,23 @@ import (
 
 const natsSubjectEnforceDisconnectForTest = "voice.enforce.disconnect"
 
-// natsTestURL returns the NATS URL for integration tests (dev default: no auth).
-func natsTestURL() string {
-	if u := os.Getenv("NATS_URL"); u != "" {
-		return u
-	}
-	return "nats://localhost:4222"
+// authenticatedNATSFixture uses the harness-owned authenticated broker rather
+// than falling back to the legacy anonymous development endpoint.
+func authenticatedNATSFixture(t *testing.T) (string, natstest.Fixture) {
+	t.Helper()
+	return natstest.Integration(t)
+}
+
+func connectControlPlaneNATS(t *testing.T) *natsclient.Client {
+	t.Helper()
+	url, fixture := authenticatedNATSFixture(t)
+	return natstest.ConnectRole(t, url, fixture, natstest.ServiceControlPlane)
+}
+
+func connectMediaPlaneNATS(t *testing.T) *natsclient.Client {
+	t.Helper()
+	url, fixture := authenticatedNATSFixture(t)
+	return natstest.ConnectRole(t, url, fixture, natstest.ServiceMediaPlane)
 }
 
 // TestPublishForceDisconnect_PublishesPayload verifies the new voice.enforce.disconnect
@@ -34,10 +44,10 @@ func natsTestURL() string {
 // NATS server (dev env / CI); skips if NATS is unreachable.
 func TestPublishForceDisconnect_PublishesPayload(t *testing.T) {
 	// Control-side client passed into the subscriber (the publisher).
-	pubClient := natstest.Connect(t, natsTestURL())
+	pubClient := connectControlPlaneNATS(t)
 
 	// Observer client subscribes to capture the published message.
-	obsClient := natstest.Connect(t, natsTestURL())
+	obsClient := connectMediaPlaneNATS(t)
 
 	ts := testhelpers.SetupTestServer(t)
 	sub := voice.NewNATSSubscriber(ts.DB, logger.New("test"), ts.Hub, pubClient, ts.Redis, nil, nil)
@@ -80,8 +90,8 @@ func TestPublishForceDisconnect_NilNATSNoop(t *testing.T) {
 }
 
 func TestVoiceJoinedPublishesCompleteRevisionedEnforcementSnapshot(t *testing.T) {
-	pubClient := natstest.Connect(t, natsTestURL())
-	obsClient := natstest.Connect(t, natsTestURL())
+	pubClient := connectControlPlaneNATS(t)
+	obsClient := connectMediaPlaneNATS(t)
 
 	t.Run("server", func(t *testing.T) {
 		ts := testhelpers.SetupTestServer(t)

@@ -25,6 +25,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 // CallEventStatus classifies a DM voice call. The terminal values are persisted
@@ -327,6 +328,42 @@ func loadLiveDMCallParticipants(
 	return participants, startedAt, nil
 }
 
+// ErrCallParticipantMismatch reports a completed-call summary whose caller or
+// listed participants are not all participants of the conversation.
+// Nothing is written.
+var ErrCallParticipantMismatch = errors.New("dm: completed call names a non-participant")
+
+// requireCallParticipantsTx checks, in the call-event transaction and after
+// prepareCallEventInsert has locked the participant rows, that the caller and
+// every listed participant are dm_participants of convID.
+func requireCallParticipantsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	convID uuid.UUID,
+	payload CallEventPayload,
+) error {
+	named := make(map[uuid.UUID]struct{}, len(payload.ParticipantUserIDs)+1)
+	named[payload.CallerUserID] = struct{}{}
+	for _, participantID := range payload.ParticipantUserIDs {
+		named[participantID] = struct{}{}
+	}
+	ids := make([]string, 0, len(named))
+	for participantID := range named {
+		ids = append(ids, participantID.String())
+	}
+	var matched int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM dm_participants
+		WHERE conversation_id = $1 AND user_id = ANY($2::uuid[])
+	`, convID, pq.Array(ids)).Scan(&matched); err != nil {
+		return fmt.Errorf("check completed call participants: %w", err)
+	}
+	if matched != len(named) {
+		return ErrCallParticipantMismatch
+	}
+	return nil
+}
+
 func insertCompletedCallEvent(
 	ctx context.Context,
 	db *sql.DB,
@@ -343,6 +380,9 @@ func insertCompletedCallEvent(
 	err = withCallEventTransaction(ctx, db, "completed dm call event transaction", func(tx *sql.Tx) error {
 		windowSeconds, err := prepareCallEventInsert(ctx, tx, convID, payload.CallerUserID)
 		if err != nil {
+			return err
+		}
+		if err := requireCallParticipantsTx(ctx, tx, convID, payload); err != nil {
 			return err
 		}
 		// Call-event metadata has no ciphertext epoch; 1 is only its schema placeholder.
@@ -372,6 +412,8 @@ func insertCompletedCallEvent(
 				  call_event_payload = EXCLUDED.call_event_payload
 				WHERE dm_messages.conversation_id = EXCLUDED.conversation_id
 				  AND dm_messages.type = 'call_event'
+				  AND (dm_messages.user_id, dm_messages.call_event_payload)
+				      IS DISTINCT FROM (EXCLUDED.user_id, EXCLUDED.call_event_payload)
 				RETURNING created_at
 			`
 		}

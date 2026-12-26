@@ -117,20 +117,16 @@ Run `ls internal/` for the current package set. The packages group as follows.
    # Edit .env with your configuration
    ```
 
-3. **Start infrastructure** (using Docker Compose from project root)
+3. **Start infrastructure and both services** from the project root
    ```bash
    cd ../..
-   # Both -f flags are required — docker-compose.dev.yml carries the
-   # `name: concordvoice-dev` compose project key.
-   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
+   ./scripts/concord-dev.sh up --skip-client
    ```
 
-4. **Run the service**
-   ```bash
-   go run cmd/server/main.go
-   ```
-
-The service will start on port 8080 by default.
+The wrapper provisions the local NATS identities and starts the control plane on port 8080.
+For a standalone process, follow the [development guide](../../docs/development.md)
+to export the control-plane NKey, TLS paths and bus keyring before running
+`go run ./cmd/server` from this directory.
 
 ### Environment Variables
 
@@ -140,7 +136,8 @@ PORT=8080
 DATABASE_URL=postgres://concord:concord_dev_password@localhost:5432/concord?sslmode=disable
 REDIS_URL=redis://:concord_dev_redis@localhost:6379
 JWT_SECRET=your-secret-key
-NATS_URL=nats://localhost:4222
+# Use the wrapper or the control-plane exports from the development guide.
+NATS_URL=tls://127.0.0.1:4222
 MEDIA_PLANE_URL=http://localhost:3000
 
 # TRUSTED_PROXY_CIDRS — Comma-separated IPv4/IPv6 proxy peers whose

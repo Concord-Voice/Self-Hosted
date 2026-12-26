@@ -13,7 +13,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -33,9 +32,9 @@ type enforcerTestRig struct {
 
 func setupEnforcerRig(t *testing.T) *enforcerTestRig {
 	t.Helper()
-	pubClient := natstest.Connect(t, natsTestURL())
+	pubClient := connectControlPlaneNATS(t)
 
-	obsClient := natstest.Connect(t, natsTestURL())
+	obsClient := connectMediaPlaneNATS(t)
 
 	ts := testhelpers.SetupTestServer(t)
 	resolver := rbac.NewResolver(ts.DB, rbac.NewPermissionCache(ts.Redis), logger.New("test"))
@@ -477,7 +476,7 @@ func TestPermissionEnforcer_RecheckServer_CoversAllVoiceChannels(t *testing.T) {
 // poison a healthy transactional recheck.
 func TestPermissionEnforcer_TransactionalResolverIgnoresClosedStandaloneDB(t *testing.T) {
 	r := setupEnforcerRig(t)
-	pubClient := natstest.Connect(t, natsTestURL())
+	pubClient := connectControlPlaneNATS(t)
 	owner := r.ts.CreateTestUser(t, "peowner5")
 	member := r.ts.CreateTestUser(t, "pemember5")
 	serverID := r.ts.CreateTestServer(t, owner.ID, "PermEnforce Broken")

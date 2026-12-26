@@ -16,7 +16,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	concordws "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -178,8 +177,8 @@ func TestServerVoiceMoveFencesTheRemovedChannelTerminalDelivery(t *testing.T) {
 }
 
 func TestServerVoiceCrossServerMoveFencesTheRemovedChannelTerminalDelivery(t *testing.T) {
-	publisher := natstest.Connect(t, natsTestURL())
-	observer := natstest.Connect(t, natsTestURL())
+	publisher := connectControlPlaneNATS(t)
+	observer := connectMediaPlaneNATS(t)
 	disconnects := make(chan map[string]interface{}, 1)
 	subscription, err := observer.Subscribe(natsSubjectEnforceDisconnectForTest, func(data []byte) {
 		var payload map[string]interface{}

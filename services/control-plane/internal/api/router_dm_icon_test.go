@@ -6,10 +6,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -17,7 +17,6 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
-	rawnats "github.com/nats-io/nats.go"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -125,10 +124,7 @@ func newDMIconRouterFixture(t *testing.T, configured bool) *dmIconRouterFixture 
 			assert.NoError(t, rdb.Close())
 		}
 	})
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = rawnats.DefaultURL
-	}
+	natsURL := natstest.Disconnected(t)
 	cfg := &config.Config{
 		WSEventBudget: config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		Environment:   "test", Port: "0", JWTSecret: testhelpers.TestJWTSecret,

@@ -65,6 +65,12 @@ func dmVoiceCallClosedKey(callID uuid.UUID) string {
 	return dmVoiceCallClosedKeyPrefix + callID.String()
 }
 
+// Keep terminal eligibility separate from the closed-call fence. Cleanup also
+// closes unpromoted reservations, which must never authorize call history.
+func dmVoiceCallHistoryKey(conversationID, callID uuid.UUID) string {
+	return "dm_voice_call_history:" + conversationID.String() + ":" + callID.String()
+}
+
 func dmVoiceCallCleanupKey(conversationID uuid.UUID) string {
 	return dmVoiceCallCleanupKeyPrefix + conversationID.String()
 }
@@ -113,6 +119,8 @@ if redis.call('HGET', KEYS[1], 'call_id') ~= ARGV[1] then
   return 0
 end
 redis.call('HSET', KEYS[1], 'media_authorized', '1')
+redis.call('HSETNX', KEYS[1], 'history_identity',
+  redis.call('HGET', KEYS[1], 'caller_user_id') .. ':' .. redis.call('HGET', KEYS[1], 'ring_id'))
 return 1
 `)
 
@@ -136,6 +144,10 @@ if redis.call('EXISTS', KEYS[3]) == 1 then
 end
 redis.call('SET', KEYS[3], ARGV[1], 'PX', ARGV[3])
 if current == ARGV[1] then
+  local identity = redis.call('HGET', KEYS[1], 'history_identity')
+  if identity and redis.call('HGET', KEYS[1], 'promoted') == '1' then
+    redis.call('SET', KEYS[4], identity, 'NX', 'PX', ARGV[2])
+  end
   redis.call('DEL', KEYS[1])
 end
 return 1
@@ -204,7 +216,7 @@ if redis.call('EXISTS', KEYS[1]) == 1 or redis.call('EXISTS', KEYS[2]) == 0 then
   return 0
 end
 redis.call('DEL', KEYS[2])
-redis.call('HSET', KEYS[1], 'call_id', ARGV[1], 'ring_id', '', 'caller_user_id', ARGV[2], 'media_authorized', '1', 'promoted', '0')
+redis.call('HSET', KEYS[1], 'call_id', ARGV[1], 'ring_id', '', 'caller_user_id', ARGV[2], 'media_authorized', '1', 'promoted', '0', 'history_identity', ARGV[2] .. ':')
 redis.call('PEXPIRE', KEYS[1], ARGV[3])
 return 1
 `)
@@ -498,6 +510,56 @@ func LookupDMVoiceCallLease(
 	}, true, nil
 }
 
+// Read live and previous-call evidence in one Redis operation so a concurrent
+// cleanup cannot leave a gap. Only the server-side authorization step captures
+// the caller and ring. A lifecycle refresh cannot set or replace that identity.
+var dmHistoryEligibilityScript = redis.NewScript(`
+if redis.call('HGET', KEYS[1], 'call_id') == ARGV[1]
+   and redis.call('HGET', KEYS[1], 'promoted') == '1'
+   and redis.call('HGET', KEYS[1], 'history_identity') == ARGV[2] then
+  return 1
+end
+if redis.call('GET', KEYS[2]) == ARGV[2] then
+  return 2
+end
+return 0
+`)
+
+// CallHistoryEligibility is scoped to writing one summary. Only an exact
+// current call can also proceed to the separate live-state ownership check.
+type CallHistoryEligibility int
+
+// History eligibility distinguishes a current admission, a recently ended call and absent evidence.
+const (
+	HistoryUnavailable CallHistoryEligibility = iota
+	HistoryCurrent
+	HistoryPrevious
+)
+
+// CheckCallHistoryEligibility binds the conversation, call, caller, and ring
+// to a promoted media admission. Terminal evidence expires after 90 seconds.
+func CheckCallHistoryEligibility(ctx context.Context, client *redis.Client,
+	conversationID, callID, callerID, ringID uuid.UUID,
+) (CallHistoryEligibility, error) {
+	if client == nil {
+		return HistoryUnavailable, errors.New("DM voice call lease store unavailable")
+	}
+	if conversationID == uuid.Nil || callID == uuid.Nil || callerID == uuid.Nil {
+		return HistoryUnavailable, nil
+	}
+	identity := callerID.String() + ":"
+	if ringID != uuid.Nil {
+		identity += ringID.String()
+	}
+	eligibility, err := dmHistoryEligibilityScript.Run(ctx, client,
+		[]string{dmVoiceCallLeaseKey(conversationID), dmVoiceCallHistoryKey(conversationID, callID)},
+		callID.String(), identity).Int()
+	if err != nil {
+		return HistoryUnavailable, fmt.Errorf("check DM call history eligibility: %w", err)
+	}
+	return CallHistoryEligibility(eligibility), nil
+}
+
 // BeginDMVoiceCallCleanup atomically tombstones the terminal call, deletes only
 // its exact lease, and installs a short conversation guard. While the guard is
 // held, a replacement call cannot claim the Redis lease before conversation-
@@ -520,6 +582,7 @@ func BeginDMVoiceCallCleanup(
 			dmVoiceCallLeaseKey(conversationID),
 			dmVoiceCallClosedKey(callID),
 			dmVoiceCallCleanupKey(conversationID),
+			dmVoiceCallHistoryKey(conversationID, callID),
 		},
 		callID.String(),
 		DMVoiceCallLeaseTTL.Milliseconds(),

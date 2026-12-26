@@ -1692,6 +1692,7 @@ func NewRouter(
 
 	// Start NATS voice event subscriber
 	voiceSub := voice.NewNATSSubscriber(db, log, hub, natsClient, redis, rbacResolver, activityService)
+	voiceSub.SetBusMAC(cfg.BusMAC)
 	voiceSub.SetErasureClearKey(erasureclear.DeriveKey(cfg.MFAEncryptionKey))
 	voiceSub.SetLifecyclePlacementEnabled(roomPlacementEnabled)
 	voiceSub.SetOpsCounters(opsCounters)

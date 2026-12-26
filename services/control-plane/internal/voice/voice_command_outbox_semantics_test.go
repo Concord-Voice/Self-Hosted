@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -117,7 +118,7 @@ func assertServerSnapshotFields(t *testing.T, command serverOutboxCommand, actio
 
 func newServerOutboxFixture(t *testing.T) (*testhelpers.TestServer, testhelpers.TestUser, testhelpers.TestUser, string, string) {
 	t.Helper()
-	t.Setenv("NATS_URL", outboxUnavailableNATSURL)
+	t.Setenv("NATS_URL", natstest.Disconnected(t))
 	ts := setupTS(t)
 	return populateServerOutboxFixture(t, ts)
 }
@@ -201,7 +202,7 @@ func TestVoiceCommandOutbox_ServerRejectsUnregisteredPresence(t *testing.T) {
 func TestVoiceCommandOutbox_ServerDeniedActorCreatesNoCommand(t *testing.T) {
 	for _, mode := range []string{"unauthorized", "stale credential"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv("NATS_URL", outboxUnavailableNATSURL)
+			t.Setenv("NATS_URL", natstest.Disconnected(t))
 			ts, boundary := testhelpers.SetupStaleBoundaryServer(t)
 			ts, owner, target, serverID, channelID := populateServerOutboxFixture(t, ts)
 			seedOutboxVoiceSession(t, ts, channelID, target.ID)

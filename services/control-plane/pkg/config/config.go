@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/busmac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/clientversion"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/joho/godotenv"
@@ -259,6 +260,7 @@ func (c CloudflareR2Config) String() string {
 
 // Config holds all configuration for the application
 type Config struct {
+	BusMAC      *busmac.Keyring
 	Environment string
 	// SiteID is the regional identity consumed by the planned P6 director/registry.
 	SiteID string
@@ -616,7 +618,7 @@ func Load() (*Config, error) {
 		RedisInfisicalPath:        getEnv("REDIS_INFISICAL_PATH", ""),
 		RedisInfisicalClientID:    getEnv("REDIS_INFISICAL_CLIENT_ID", ""),
 		JWTSecret:                 getEnv("JWT_SECRET", devJWTSecret),
-		NATSUrl:                   getEnv("NATS_URL", "nats://localhost:4222"),
+		NATSUrl:                   os.Getenv("NATS_URL"),
 		OpsMetrics:                opsMetrics,
 		MediaPlaneURL:             getEnv("MEDIA_PLANE_URL", "http://localhost:3000"),
 		TURNServerHost:            getEnv("TURN_SERVER_HOST", ""),

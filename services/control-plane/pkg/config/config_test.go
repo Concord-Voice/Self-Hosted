@@ -219,7 +219,7 @@ func TestLoad(t *testing.T) {
 		assert.Contains(t, cfg.DatabaseURL, "postgres://")
 		assert.Contains(t, cfg.RedisURL, "redis://")
 		assert.NotEmpty(t, cfg.JWTSecret)
-		assert.Contains(t, cfg.NATSUrl, "nats://")
+		assert.Empty(t, cfg.NATSUrl, "there is no implicit NATS endpoint")
 		assert.NotEmpty(t, cfg.AllowedOrigins)
 		assert.Equal(t, []string{"172.16.0.0/12"}, cfg.TrustedProxyCIDRs)
 		// Empty default: the STS policy default lives ONLY in
@@ -443,17 +443,17 @@ func validProductionConfig() *Config { // #nosec G101 -- test fixture with fake 
 	dbURL := "postgres://concord:" + testVal + "@db:5432/concord?sslmode=disable" //nolint:gosec // test fixture
 	redisURL := "redis://:" + testVal + "@redis:6379"                             //nolint:gosec // test fixture
 	return &Config{                                                               //nolint:gosec // G101: test fixture with fake values, not real credentials
-		Environment:      "production",
-		SiteID:           "us-east",
-		JWTSecret:        "real-production-jwt-secret", //nolint:gosec // G101 false positive: test fixture, not a real secret
-		DatabaseURL:      dbURL,
-		RedisURL:         redisURL,
+		Environment:        "production",
+		SiteID:             "us-east",
+		JWTSecret:          "real-production-jwt-secret", //nolint:gosec // G101 false positive: test fixture, not a real secret
+		DatabaseURL:        dbURL,
+		RedisURL:           redisURL,
 		MFAEncryptionKey:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		RequireMFAAtSignup: true,
-		StorageSecretKey: "real-minio-secret",
-		StorageAccessKey: "real-minio-access",
-		StorageEndpoint:  "minio:9000",
-		StorageBucket:    "concord-media",
+		StorageSecretKey:   "real-minio-secret",
+		StorageAccessKey:   "real-minio-access",
+		StorageEndpoint:    "minio:9000",
+		StorageBucket:      "concord-media",
 		CloudflareR2: CloudflareR2Config{
 			AccessKeyID:     "test-r2-access-key-id",
 			SecretAccessKey: "test-r2-secret-access-key", // pragma: allowlist secret

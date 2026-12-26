@@ -54,6 +54,29 @@ else
   exit 1
 fi
 
+# Only inspection and teardown may interpolate without a fixture. Exercise
+# both fresh shells and the repeated --env-file flags used by down.
+(
+  unset NATS_CERTS_DIR NATS_CONTROL_PLANE_NKEY_SEED NATS_MEDIA_PLANE_NKEY_SEED NATS_OPS_AGENT_NKEY_SEED
+  unset NATS_CONTROL_PLANE_NKEY_PUBLIC NATS_MEDIA_PLANE_NKEY_PUBLIC NATS_OPS_AGENT_NKEY_PUBLIC BUS_MAC_KEYRING
+  docker() {
+    if [[ "${*: -1}" == up ]]; then
+      [[ -z "${NATS_CERTS_DIR:-}" && -z "${BUS_MAC_KEYRING:-}" && -z "${NATS_CONTROL_PLANE_NKEY_SEED:-}" ]]
+    else
+      [[ -n "${NATS_CERTS_DIR:-}" && "${BUS_MAC_KEYRING:-}" == unused &&
+         "${NATS_CONTROL_PLANE_NKEY_PUBLIC:-}" == unused && "${NATS_CONTROL_PLANE_NKEY_SEED:-}" == unused &&
+         "${NATS_MEDIA_PLANE_NKEY_PUBLIC:-}" == unused && "${NATS_MEDIA_PLANE_NKEY_SEED:-}" == unused &&
+         "${NATS_OPS_AGENT_NKEY_PUBLIC:-}" == unused && "${NATS_OPS_AGENT_NKEY_SEED:-}" == unused ]]
+    fi
+  }
+  compose ps
+  compose logs nats
+  compose down -v
+  compose --env-file first --env-file second down
+  compose up
+)
+echo "PASS: inspection and teardown can interpolate without giving startup placeholder credentials"
+
 # ── port_in_use() ─────────────────────────────────────────────────────
 # Use a port in the registered range (1024-49151) that is vanishingly
 # unlikely to be bound. Ports 1-1023 are privileged and won't be bound

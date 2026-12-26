@@ -37,6 +37,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 )
 
 // TestBuildFeedbackHandler_DevStub verifies that an empty credential / repo lands the
@@ -368,7 +369,7 @@ func newFeedbackScreenshotRouterFixtureWithGitHubToken(t *testing.T, instance, r
 		WSEventBudget: config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		Environment:   "test", InstanceType: instance,
 		JWTSecret:        "owned-feedback-screenshot-signing-input", // #nosec G101 -- synthetic fixture signing input
-		NATSUrl:          "nats://127.0.0.1:1",                      // Refused loopback port; no NATS daemon or DNS.
+		NATSUrl:          natstest.Disconnected(t),                  // Refused loopback port; no NATS daemon or DNS.
 		AllowedOrigins:   []string{"*"},
 		MFAEncryptionKey: strings.Repeat("0", 64), MFAEncryptionKeyVersion: 1,
 		WebAuthnRPID: "localhost", WebAuthnRPOrigins: []string{"http://localhost:3001"},
