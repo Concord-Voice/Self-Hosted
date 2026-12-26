@@ -59,10 +59,22 @@ func (h *Handler) guardPruneTx(ctx context.Context, tx *sql.Tx, req removalFence
 	}
 
 	var eligible bool
-	const eligibleSQL = pruneRanks + `
- SELECT NOT ` + pruneProtected + ` AND COALESCE((` + pruneObserved + `)=t.observed_at,false)
+	// Reapply the preview hierarchy and voice exclusions against current data.
+	const eligibleSQL = `WITH ranks AS (
+ SELECT mr.user_id, MAX(r.position) AS pos, BOOL_OR((r.permissions & $3::bigint)<>0) AS admin
+ FROM member_roles mr JOIN roles r ON (r.server_id,r.id)=(mr.server_id,mr.role_id)
+ WHERE mr.server_id=$1 GROUP BY mr.user_id
+)
+ SELECT NOT  (sm.user_id=$2 OR sm.user_id=s.owner_id OR COALESCE(target.admin,false)
+ OR (s.owner_id<>$2 AND COALESCE(target.pos,0)>=COALESCE(actor.pos,0))
+ OR EXISTS (SELECT 1 FROM voice_participants vp JOIN channels c ON c.id=vp.channel_id
+ WHERE c.server_id=sm.server_id AND vp.user_id=sm.user_id)) AND COALESCE((CASE WHEN $4='server_activity' THEN a.last_server_activity_at ELSE a.last_visible_online_at END)=t.observed_at,false)
  AND sm.joined_at=t.joined_at AND sm.joined_at<=t.observed_at AND t.observed_at<p.cutoff
- ` + pruneMemberFrom + ` JOIN member_prune_targets t ON t.user_id=sm.user_id AND t.preview_id=$5
+  FROM server_members sm
+ JOIN servers s ON s.id=sm.server_id
+ LEFT JOIN ranks target ON target.user_id=sm.user_id
+ LEFT JOIN ranks actor ON actor.user_id=$2
+ LEFT JOIN server_member_activity a ON (a.server_id,a.user_id,a.joined_at)=(sm.server_id,sm.user_id,sm.joined_at)  JOIN member_prune_targets t ON t.user_id=sm.user_id AND t.preview_id=$5
  JOIN member_prune_previews p ON p.id=t.preview_id
  WHERE sm.server_id=$1 AND sm.user_id=$6`
 	err = tx.QueryRowContext(ctx, eligibleSQL, req.serverID, req.actorID, int64(rbac.PermAdministrator), basis, req.pruneID, req.targetUserID).Scan(&eligible)

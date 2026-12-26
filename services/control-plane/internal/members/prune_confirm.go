@@ -47,10 +47,6 @@ func (s *pruneSelection) valid() bool {
 	return true
 }
 
-const previewForActor = ` FROM member_prune_previews
- WHERE id=$1 AND server_id=$2 AND actor_id=$3 AND session_id=$4
- AND (confirmed_at IS NULL OR confirmed_at > clock_timestamp()-INTERVAL '24 hours')`
-
 // Take ownership before doing any work. No other request, including a
 // replay after an interrupted response, may attempt any of these kicks.
 func (h *Handler) claimPrune(ctx context.Context, id managementIdentity, s pruneSelection) (bool, error) {
@@ -61,7 +57,9 @@ func (h *Handler) claimPrune(ctx context.Context, id managementIdentity, s prune
 	defer func() { _ = tx.Rollback() }()
 	var selection []byte
 	var active bool
-	const claimSQL = `SELECT selection,expires_at > clock_timestamp()` + previewForActor + ` FOR UPDATE`
+	const claimSQL = `SELECT selection,expires_at > clock_timestamp() FROM member_prune_previews
+ WHERE id=$1 AND server_id=$2 AND actor_id=$3 AND session_id=$4
+ AND (confirmed_at IS NULL OR confirmed_at > clock_timestamp()-INTERVAL '24 hours') FOR UPDATE`
 	err = tx.QueryRowContext(ctx, claimSQL, s.preview, id.server, id.actor, id.session).Scan(&selection, &active)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, errPruneUnavailable
@@ -215,7 +213,9 @@ func (h *Handler) writePruneReceipt(c *gin.Context, id managementIdentity, previ
 	}
 	defer func() { _ = tx.Rollback() }()
 	var selection []byte
-	const receiptSQL = `SELECT selection` + previewForActor + ` AND (confirmed_at IS NOT NULL OR expires_at>clock_timestamp())`
+	const receiptSQL = `SELECT selection FROM member_prune_previews
+ WHERE id=$1 AND server_id=$2 AND actor_id=$3 AND session_id=$4
+ AND (confirmed_at IS NULL OR confirmed_at > clock_timestamp()-INTERVAL '24 hours') AND (confirmed_at IS NOT NULL OR expires_at>clock_timestamp())`
 	err = tx.QueryRowContext(ctx, receiptSQL, preview, id.server, id.actor, id.session).Scan(&selection)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = errPruneUnavailable
