@@ -69,3 +69,33 @@ func TestFilterHistoryDeliveryKeepsOnlyCurrentGrantedReaders(t *testing.T) {
 	assert.False(t, out[1].definitive)
 	assert.False(t, out[2].definitive)
 }
+
+func TestBroadcastChannelMessageMutationCarriesHistorySource(t *testing.T) {
+	hub := &Hub{broadcast: make(chan BroadcastMessage, 1)}
+	channelID, messageID := uuid.New(), uuid.New()
+	payload := OutgoingMessage{Type: "MESSAGE_REACTION_ADD"}
+
+	hub.BroadcastChannelMessageMutation(channelID, messageID.String(), payload)
+	require.Len(t, hub.broadcast, 1)
+	got := <-hub.broadcast
+	assert.Equal(t, channelID, got.ChannelID)
+	assert.Equal(t, messageID, got.historyMessageID)
+	assert.True(t, got.RequireViewAuth)
+
+	hub.BroadcastChannelMessageMutation(uuid.Nil, messageID.String(), payload)
+	select {
+	case unexpected := <-hub.broadcast:
+		t.Fatalf("invalid history mutation was enqueued: %#v", unexpected)
+	default:
+	}
+}
+
+func TestFilterHistoryDeliveryRejectsMissingAuthority(t *testing.T) {
+	hub := &Hub{}
+	out, err := hub.filterHistoryDelivery(context.Background(), channelDeliveryRequest{
+		historyMessageID: uuid.New(),
+		recipients:       []channelDeliveryRecipient{{clientID: uuid.New(), userID: uuid.New()}},
+	}, []channelDeliveryDecision{{allowed: true}})
+	require.Error(t, err)
+	assert.Nil(t, out)
+}

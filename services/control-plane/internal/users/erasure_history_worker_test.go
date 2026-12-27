@@ -72,10 +72,18 @@ func reviewedWorkerAdapterOperation(t *testing.T, db *sql.DB, subject uuid.UUID,
 	require.True(t, ok)
 	preview, err := service.Preview(ctx, actor)
 	require.NoError(t, err)
+	decisions := make([]erasurehistory.Decision, 0)
+	for _, effect := range preview.ContextEffects {
+		if effect.Effect == "retire" {
+			decisions = append(decisions, erasurehistory.Decision{
+				ContextID: effect.ContextID, Revision: effect.Revision, ApproveRetirement: true,
+			})
+		}
+	}
 	review, err := service.Prepare(ctx, actor, erasurehistory.PrepareRequest{
 		PreviewID: preview.PreviewID, Revision: preview.Revision,
 		CapabilityVersion: preview.CapabilityVersion, DisclosureVersion: preview.DisclosureVersion,
-		Action: erasurehistory.KeepEligible, OperationNonce: uuid.New(), ContextDecisions: []erasurehistory.Decision{},
+		Action: erasurehistory.KeepEligible, OperationNonce: uuid.New(), ContextDecisions: decisions,
 	})
 	require.NoError(t, err)
 	_, err = service.Confirm(ctx, actor, erasurehistory.ConfirmRequest{

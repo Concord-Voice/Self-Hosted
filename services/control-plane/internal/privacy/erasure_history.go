@@ -13,7 +13,10 @@ import (
 	"github.com/google/uuid"
 )
 
-const erasureHistoryCacheControl = "no-store"
+const (
+	erasureHistoryCacheHeader  = "Cache-Control"
+	erasureHistoryCacheControl = "no-store"
+)
 
 // erasureHistoryService is deliberately the small HTTP-facing boundary of the
 // domain service. Keeping it private lets the request edge be tested without
@@ -107,7 +110,7 @@ func (h *Handler) ErasureHistoryCancel(c *gin.Context) {
 		writeErasureHistoryError(c, err)
 		return
 	}
-	c.Header("Cache-Control", erasureHistoryCacheControl)
+	c.Header(erasureHistoryCacheHeader, erasureHistoryCacheControl)
 	c.Status(http.StatusNoContent)
 }
 
@@ -138,7 +141,7 @@ func (h *Handler) ErasureHistoryConfirm(c *gin.Context) {
 			writeErasureHistoryError(c, erasurehistory.ErrUnavailable)
 			return
 		}
-		c.Header("Cache-Control", erasureHistoryCacheControl)
+		c.Header(erasureHistoryCacheHeader, erasureHistoryCacheControl)
 		c.Status(http.StatusNoContent)
 	case erasurehistory.EmailRequired, erasurehistory.InProgress:
 		writeErasureHistoryJSON(c, http.StatusAccepted, result)
@@ -250,7 +253,7 @@ func writeErasureHistoryReview(c *gin.Context, review erasurehistory.Review, inc
 }
 
 func writeErasureHistoryStatusRefusal(c *gin.Context) {
-	c.Header("Cache-Control", erasureHistoryCacheControl)
+	c.Header(erasureHistoryCacheHeader, erasureHistoryCacheControl)
 	c.JSON(http.StatusUnauthorized, gin.H{"error_code": "status_receipt_invalid"})
 }
 
@@ -268,11 +271,11 @@ func writeErasureHistoryError(c *gin.Context, err error) {
 	case errors.Is(err, erasurehistory.ErrUnavailable):
 		status, code = http.StatusServiceUnavailable, "erasure_unavailable"
 	}
-	c.Header("Cache-Control", erasureHistoryCacheControl)
+	c.Header(erasureHistoryCacheHeader, erasureHistoryCacheControl)
 	c.JSON(status, gin.H{"error_code": code})
 }
 
 func writeErasureHistoryJSON(c *gin.Context, status int, payload any) {
-	c.Header("Cache-Control", erasureHistoryCacheControl)
+	c.Header(erasureHistoryCacheHeader, erasureHistoryCacheControl)
 	c.JSON(status, payload)
 }

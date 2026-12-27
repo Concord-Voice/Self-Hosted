@@ -107,21 +107,26 @@ func TransitionHistoryDM(
 		return erasurehistory.ErrConflict
 	}
 
-	readOnly = len(actualMembers) == 2
+	return updateHistoryDMDeparture(ctx, tx, c.ID, subject, creator, len(actualMembers) == 2)
+}
+
+func updateHistoryDMDeparture(ctx context.Context, tx *sql.Tx, conversationID, subject uuid.UUID, creator sql.NullString, readOnly bool) error {
+	var result sql.Result
+	var err error
 	if creator.String == subject.String() {
 		result, err = tx.ExecContext(ctx, `
 			UPDATE dm_conversations
 			SET created_by = NULL, creator_departed = TRUE, history_read_only = $2
 			WHERE id = $1 AND created_by = $3
 			  AND creator_departed = FALSE AND history_read_only = FALSE`,
-			c.ID, readOnly, subject)
+			conversationID, readOnly, subject)
 	} else {
 		result, err = tx.ExecContext(ctx, `
 			UPDATE dm_conversations
 			SET history_read_only = $2
 			WHERE id = $1 AND created_by IS NOT DISTINCT FROM $3::uuid
 			  AND history_read_only = FALSE`,
-			c.ID, readOnly, creator)
+			conversationID, readOnly, creator)
 	}
 	if err != nil {
 		return fmt.Errorf("set history DM departed state: %w", err)

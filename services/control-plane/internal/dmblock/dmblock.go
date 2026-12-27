@@ -1118,6 +1118,21 @@ type reconciliationOutcome struct {
 	keyRevocationEpoch int
 }
 
+// removedParticipants returns the same removal set for voice plans and SQL.
+func (obligation claimedObligation) removedParticipants() ([]uuid.UUID, []string) {
+	removeIDs := make([]uuid.UUID, 0, 2)
+	removed := make([]string, 0, 2)
+	if obligation.removeA {
+		removed = append(removed, obligation.a.String())
+		removeIDs = append(removeIDs, obligation.a)
+	}
+	if obligation.removeB {
+		removed = append(removed, obligation.b.String())
+		removeIDs = append(removeIDs, obligation.b)
+	}
+	return removeIDs, removed
+}
+
 func (r *Reconciler) reconcileConversationTx(ctx context.Context, tx *sql.Tx, conversationID string, obligation claimedObligation, refsOut *[]AttachmentBlobRef, outcomeOut *reconciliationOutcome) error {
 	if _, err := prepareWorkerConversationTx(ctx, tx, conversationID, obligation); err != nil {
 		return err
@@ -1130,17 +1145,8 @@ func (r *Reconciler) reconcileConversationTx(ctx context.Context, tx *sql.Tx, co
 	if err := tx.QueryRowContext(ctx, `SELECT created_by FROM dm_conversations WHERE id = $1 FOR NO KEY UPDATE`, conversationID).Scan(&creator); err != nil {
 		return err
 	}
-	removeIDs := make([]uuid.UUID, 0, 2)
+	removeIDs, removed := obligation.removedParticipants()
 	var survivor string
-	removed := make([]string, 0, 2)
-	if obligation.removeA {
-		removed = append(removed, obligation.a.String())
-		removeIDs = append(removeIDs, obligation.a)
-	}
-	if obligation.removeB {
-		removed = append(removed, obligation.b.String())
-		removeIDs = append(removeIDs, obligation.b)
-	}
 	if err := captureRemovedVoicePlansTx(ctx, tx, conversationID, removeIDs); err != nil {
 		return err
 	}

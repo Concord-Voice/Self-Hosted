@@ -59,6 +59,7 @@ func TestErasureHistory_ProductionDisabledFailsClosed(t *testing.T) {
 
 type erasureHistoryServiceSpy struct {
 	prepareCalls int
+	prepare      erasurehistory.Review
 	review       erasurehistory.Review
 	confirm      erasurehistory.Result
 	confirmErr   error
@@ -71,7 +72,7 @@ func (s *erasureHistoryServiceSpy) Preview(context.Context, loginfamily.AccessId
 }
 func (s *erasureHistoryServiceSpy) Prepare(_ context.Context, _ loginfamily.AccessIdentity, _ erasurehistory.PrepareRequest) (erasurehistory.Review, error) {
 	s.prepareCalls++
-	return erasurehistory.Review{}, nil
+	return s.prepare, nil
 }
 func (s *erasureHistoryServiceSpy) Review(context.Context, loginfamily.AccessIdentity) (erasurehistory.Review, error) {
 	return s.review, nil

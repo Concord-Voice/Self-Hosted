@@ -980,6 +980,22 @@ func collectReplyToIDs(messages []models.MessageWithUser) []string {
 	return ids
 }
 
+func setReplyAuthor(s *models.RepliedToSummary, username, displayName sql.NullString, departed bool) {
+	if departed {
+		s.AuthorDeleted = true
+		if s.E2EEFormat == nil {
+			s.UserID = ""
+		}
+		s.Username = "Deleted account"
+		s.DisplayName = nil
+	} else {
+		s.Username = username.String
+		if displayName.Valid {
+			s.DisplayName = &displayName.String
+		}
+	}
+}
+
 // loadRepliedToForMessages batch-loads reply-to summaries for messages that have reply_to_id set.
 // Returns a map from the reply message's ID to its replied-to summary. Avoids N+1 queries.
 // Replies whose reply_to_id is nil are ignored. If a replied-to message cannot be found
@@ -1014,19 +1030,7 @@ func loadRepliedToForMessages(db *sql.DB, messages []models.MessageWithUser, vie
 			log.Printf("Failed to scan replied-to summary row: %v", err)
 			continue
 		}
-		if departed {
-			s.AuthorDeleted = true
-			if s.E2EEFormat == nil {
-				s.UserID = ""
-			}
-			s.Username = "Deleted account"
-			s.DisplayName = nil
-		} else {
-			s.Username = username.String
-			if displayName.Valid {
-				s.DisplayName = &displayName.String
-			}
-		}
+		setReplyAuthor(&s, username, displayName, departed)
 		summaries[s.ID] = &s
 	}
 	if err := rows.Err(); err != nil {

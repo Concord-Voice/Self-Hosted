@@ -32,30 +32,9 @@ func (s *AccountService) AdvanceHistory(ctx context.Context, service *eh.Service
 			change = &ch
 			return s.leaveHistoryServer(ctx, tx, op, subject, c)
 		case "channel":
-			if !c.SubjectMember {
-				return nil
-			}
-			// Membership and all sibling channels rotated in the server step.
-			// Never rotate one half of a linked voice/text pair in isolation.
-			var fenced bool
-			err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM erasure_history_contexts
-    WHERE operation_id=$1 AND kind='server' AND context_id=$2 AND completed_at IS NOT NULL)`, op, c.ServerID).Scan(&fenced)
-			if err != nil || !fenced {
-				return eh.ErrConflict
-			}
-			return nil
+			return checkHistoryChannelFence(ctx, tx, op, c)
 		case "dm":
-			if c.Effect == "retire" {
-				if !c.Personal || !c.SubjectMember || len(c.Members) != 1 || c.Members[0] != subject {
-					return eh.ErrConflict
-				}
-				_, err := tx.ExecContext(ctx, `INSERT INTO erasure_history_outbox(operation_id,event,event_key) VALUES($1,'private_retirement',$2)`, op, c.ID.String())
-				return err
-			}
-			if !c.SubjectMember && c.CreatorID != subject {
-				return nil
-			}
-			return TransitionHistoryDM(ctx, tx, op, subject, c)
+			return advanceHistoryDM(ctx, tx, op, subject, c)
 		}
 		return eh.ErrConflict
 	})
@@ -65,6 +44,35 @@ func (s *AccountService) AdvanceHistory(ctx context.Context, service *eh.Service
 		err = errors.Join(err, resolver.PublishPermissionInputChange(ctx, *change))
 	}
 	return done, err
+}
+
+func checkHistoryChannelFence(ctx context.Context, tx *sql.Tx, op uuid.UUID, c eh.Context) error {
+	if !c.SubjectMember {
+		return nil
+	}
+	// Membership and all sibling channels rotated in the server step.
+	// Never rotate one half of a linked voice/text pair in isolation.
+	var fenced bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM erasure_history_contexts
+	    WHERE operation_id=$1 AND kind='server' AND context_id=$2 AND completed_at IS NOT NULL)`, op, c.ServerID).Scan(&fenced)
+	if err != nil || !fenced {
+		return eh.ErrConflict
+	}
+	return nil
+}
+
+func advanceHistoryDM(ctx context.Context, tx *sql.Tx, op, subject uuid.UUID, c eh.Context) error {
+	if c.Effect == "retire" {
+		if !c.Personal || !c.SubjectMember || len(c.Members) != 1 || c.Members[0] != subject {
+			return eh.ErrConflict
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO erasure_history_outbox(operation_id,event,event_key) VALUES($1,'private_retirement',$2)`, op, c.ID.String())
+		return err
+	}
+	if !c.SubjectMember && c.CreatorID != subject {
+		return nil
+	}
+	return TransitionHistoryDM(ctx, tx, op, subject, c)
 }
 
 func (s *AccountService) leaveHistoryServer(ctx context.Context, tx *sql.Tx, op, subject uuid.UUID, c eh.Context) error {

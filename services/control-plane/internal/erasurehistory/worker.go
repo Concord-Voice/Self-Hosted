@@ -53,7 +53,16 @@ func (s *Service) Claim(ctx context.Context, owner uuid.UUID) (Lease, error) {
 	return l, nil
 }
 
-const leaseGuard = `j.operation_id=$1 AND j.lease_owner=$2 AND j.lease_token=$3 AND j.generation=$4 AND j.lease_until>clock_timestamp()`
+// The same lease must still be current when the step finishes. Both SQL
+// statements are constants. All operation and worker values are bound.
+const (
+	leaseGuard        = `j.operation_id=$1 AND j.lease_owner=$2 AND j.lease_token=$3 AND j.generation=$4 AND j.lease_until>clock_timestamp()`
+	lockHistoryJobSQL = `SELECT o.subject_id,o.manifest,o.action,o.nonce
+  FROM erasure_history_jobs j JOIN erasure_history_operations o USING(operation_id)
+  WHERE o.state='erasure_in_progress' AND ` + leaseGuard + ` FOR UPDATE OF j,o`
+	finishHistoryStepSQL = `UPDATE erasure_history_jobs AS j SET lease_until=CASE WHEN $5 THEN NULL ELSE lease_until END,
+  lease_owner=CASE WHEN $5 THEN NULL ELSE lease_owner END WHERE ` + leaseGuard
+)
 
 // Advance commits one transition with its notification and replay obligations.
 // The result signals handoff to the content stage, never final erasure.
@@ -71,9 +80,7 @@ func (s *Service) Advance(ctx context.Context, l Lease, transition func(context.
 	var action Action
 	args := make([]any, 0, 5)
 	args = append(args, l.OperationID, l.Owner, l.Token, workerGeneration)
-	err = tx.QueryRowContext(ctx, `SELECT o.subject_id,o.manifest,o.action,o.nonce
-  FROM erasure_history_jobs j JOIN erasure_history_operations o USING(operation_id)
-  WHERE o.state='erasure_in_progress' AND `+leaseGuard+` FOR UPDATE OF j,o`, args...).Scan(&user, &raw, &action, &nonce)
+	err = tx.QueryRowContext(ctx, lockHistoryJobSQL, args...).Scan(&user, &raw, &action, &nonce)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, ErrConflict
 	}
@@ -125,8 +132,7 @@ func (s *Service) Advance(ctx context.Context, l Lease, transition func(context.
 		}
 	}
 	// A worker losing its lease during the callback rolls back every effect.
-	if err = changeOne(ctx, tx, `UPDATE erasure_history_jobs AS j SET lease_until=CASE WHEN $5 THEN NULL ELSE lease_until END,
-  lease_owner=CASE WHEN $5 THEN NULL ELSE lease_owner END WHERE `+leaseGuard, append(args, done)...); err != nil {
+	if err = changeOne(ctx, tx, finishHistoryStepSQL, append(args, done)...); err != nil {
 		return false, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -143,7 +149,11 @@ func (m manifest) validForDrain(user uuid.UUID) bool {
 		len(snap.Contexts) > MaxContexts || len(snap.Blockers) != 0 || snap.Revision != snapshotFingerprint(snap) {
 		return false
 	}
-	ids := domains(user, snap)
+	return m.validRevisions(user) && validDrainContexts(snap) && m.validRetirements(user)
+}
+
+func (m manifest) validRevisions(user uuid.UUID) bool {
+	ids := domains(user, m.Snapshot)
 	if len(m.Revisions) != len(ids) {
 		return false
 	}
@@ -152,10 +162,11 @@ func (m manifest) validForDrain(user uuid.UUID) bool {
 			return false
 		}
 	}
-	remainingDecisions := make(map[uuid.UUID]string, len(m.Decisions))
-	for _, d := range m.Decisions {
-		remainingDecisions[d.ContextID] = d.Revision
-	}
+	return true
+}
+
+// A strict order also excludes duplicate context identities.
+func validDrainContexts(snap Snapshot) bool {
 	for i, c := range snap.Contexts {
 		if c.ID == uuid.Nil || c.Revision != contextFingerprint(c) || len(c.Members) > maxContextMembers {
 			return false
@@ -166,6 +177,16 @@ func (m manifest) validForDrain(user uuid.UUID) bool {
 				return false
 			}
 		}
+	}
+	return true
+}
+
+func (m manifest) validRetirements(user uuid.UUID) bool {
+	remainingDecisions := make(map[uuid.UUID]string, len(m.Decisions))
+	for _, d := range m.Decisions {
+		remainingDecisions[d.ContextID] = d.Revision
+	}
+	for _, c := range m.Snapshot.Contexts {
 		if c.Effect == effectRetire {
 			if c.Kind != contextKindDM || !provenPersonalDM(c, user) || remainingDecisions[c.ID] != c.Revision {
 				return false
