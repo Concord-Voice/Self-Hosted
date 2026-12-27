@@ -111,7 +111,15 @@ the client exits. Check the container state before you retry.
 On one Ubuntu 24.04 arm64 guest with four virtual CPUs and 8 GiB of RAM,
 Docker published the 2,000 UDP ports twice during one start. The container
 reached healthy status after 230 seconds with the userland proxy off.
-This observation does not establish minimum host resources or call capacity.
+With the proxy enabled on a guest of the same size, the full range used
+about 4,000 Docker proxy processes. The guest ran out of memory. Linux
+stopped several processes, including PostgreSQL, MinIO and Docker Compose.
+These tests do not establish minimum host resources or call capacity.
+
+If several services restart during startup, check the kernel log for
+out-of-memory events with `sudo journalctl -k -b`. Check available memory
+and the health of PostgreSQL and MinIO before you retry the operation.
+A longer timeout cannot resolve a memory shortage.
 
 - **Created** means Docker has yet to start the process. Check available
   memory, process limits, Docker logs and [port reservations](#reserve-the-media-and-turn-ports).
