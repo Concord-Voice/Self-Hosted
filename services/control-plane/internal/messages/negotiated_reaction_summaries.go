@@ -15,6 +15,7 @@ const negotiatedReactionsForMessagesSQL = `
         SELECT mr.message_id, mr.emoji, COUNT(*) AS reaction_count, BOOL_OR(mr.user_id = $2) AS me
         FROM message_reactions mr
         WHERE mr.message_id = ANY($1::uuid[])
+          AND erasure_history_can_read('channel', mr.message_id, $2::uuid)
         GROUP BY mr.message_id, mr.emoji
     ), ranked AS (
         SELECT message_id, emoji, reaction_count, me,

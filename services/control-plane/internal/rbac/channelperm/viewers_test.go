@@ -308,3 +308,18 @@ func TestVisibleChannels_ErrorPaths(t *testing.T) {
 		require.ErrorContains(t, err, "close failed")
 	})
 }
+
+func TestHistoryReaders_UsesViewAndHistoryBits(t *testing.T) {
+	db, drv := openScriptedQueryDB(t, scriptedQueryResult{
+		cols: []string{"user_id"},
+		rows: [][]driver.Value{{"reader-1"}, {"reader-2"}},
+	})
+
+	got, err := HistoryReaders(context.Background(), db, "server-history", "channel-history")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"reader-1", "reader-2"}, got)
+	require.Len(t, drv.calls, 1)
+	assert.Equal(t, true, drv.calls[0].args[2])
+	assert.Equal(t, ViewTextChannels|ReadMessageHistory, drv.calls[0].args[5])
+	assert.Equal(t, ViewVoiceChannels|ReadMessageHistory, drv.calls[0].args[6])
+}

@@ -343,6 +343,28 @@ func AllViewers(
 	)
 }
 
+// HistoryReaders resolves both the view and history bits against the same
+// transaction snapshot, including linked voice authority and overrides.
+func HistoryReaders(
+	ctx context.Context,
+	q Queryer,
+	serverID, channelID string,
+) ([]string, error) {
+	return queryUserIDList(
+		ctx,
+		q,
+		channelViewersQuery,
+		"query history readers",
+		serverID,
+		channelID,
+		true,
+		pq.Array([]string{}),
+		Administrator,
+		ViewTextChannels|ReadMessageHistory,
+		ViewVoiceChannels|ReadMessageHistory,
+	)
+}
+
 // VisibleChannels returns, for each userID in userIDs that is a member of
 // serverID, the subset of channelIDs that user can view. userIDs are queried in
 // chunks of 500 to keep large broadcasts bounded.

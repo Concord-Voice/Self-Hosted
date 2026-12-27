@@ -22,6 +22,7 @@ type conversationPageResponse struct {
 		ID                  string        `json:"id"`
 		Participants        []interface{} `json:"participants"`
 		LastMessage         interface{}   `json:"last_message"`
+		UnreadCount         int           `json:"unread_count"`
 		LastMessageDeferred bool          `json:"last_message_deferred"`
 	} `json:"conversations"`
 	NextCursor *string `json:"next_cursor"`

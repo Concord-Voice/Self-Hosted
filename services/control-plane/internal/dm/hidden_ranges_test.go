@@ -79,6 +79,6 @@ func TestMergeRanges_RepeatedClearRangesCoalesce(t *testing.T) {
 func TestHiddenRangeFilter_ReferencesParamTwice(t *testing.T) {
 	frag := hiddenRangeFilter(4)
 	assert.Contains(t, frag, "$4")
-	assert.Contains(t, frag, "m.user_id <> $4")
+	assert.Contains(t, frag, "m.user_id IS DISTINCT FROM $4")
 	assert.Contains(t, frag, "dm_message_hidden_ranges hr")
 }

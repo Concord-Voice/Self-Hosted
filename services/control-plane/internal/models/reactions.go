@@ -31,12 +31,13 @@ type MessageReaction struct {
 
 // RepliedToSummary is a truncated message preview for reply context.
 type RepliedToSummary struct {
-	ID          string  `json:"id"`
-	UserID      string  `json:"user_id"`
-	Username    string  `json:"username"`
-	DisplayName *string `json:"display_name,omitempty"`
-	Content     string  `json:"content"`
-	KeyVersion  int     `json:"key_version"`
+	ID            string  `json:"id"`
+	UserID        string  `json:"user_id,omitempty"`
+	AuthorDeleted bool    `json:"author_deleted,omitempty"`
+	Username      string  `json:"username"`
+	DisplayName   *string `json:"display_name,omitempty"`
+	Content       string  `json:"content"`
+	KeyVersion    int     `json:"key_version"`
 	// E2EEFormat is passive read metadata, omitted for legacy rows.
 	E2EEFormat *string `json:"e2ee_format,omitempty"`
 }

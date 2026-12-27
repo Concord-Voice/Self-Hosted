@@ -60,13 +60,13 @@ func TestReactionHelpersHandleDatabaseErrors(t *testing.T) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 
-		h.writeReactionsResponse(c, "SELECT $1::text AS emoji", uuid.NewString(), uuid.NewString())
+		h.writeReactionsResponse(c, "SELECT $1::text AS emoji WHERE $2::uuid IS NOT NULL", uuid.NewString(), uuid.NewString())
 
 		assert.Equal(t, http.StatusInternalServerError, w.Code)
 	})
 
 	t.Run("batch scan error", func(t *testing.T) {
-		loaded, err := loadReactionsForMessagesWithQuery(h.db, "SELECT $1::uuid AS message_id", []string{uuid.NewString()}, uuid.NewString())
+		loaded, err := loadReactionsForMessagesWithQuery(h.db, "SELECT $1::uuid AS message_id WHERE $2::uuid IS NOT NULL", []string{uuid.NewString()}, uuid.NewString())
 
 		assert.Nil(t, loaded)
 		require.Error(t, err)
