@@ -692,6 +692,7 @@ directory belong to the intended service.
 | `DATABASE_URL` | (see above) | PostgreSQL connection |
 | `REDIS_URL` | `redis://:concord_dev_redis@localhost:6379` | Redis connection. Compose starts Redis with `--requirepass "$REDIS_PASSWORD"`, so the URL must carry that password (repo-root `.env`); an uncredentialed URL fails every Redis call with `NOAUTH` |
 | `JWT_SECRET` | (dev secret) | JWT signing key |
+| `COLLECTION_LIMITS_ENABLED` | `false` | Enables server-side write limits for selected collections. Paged reads use explicit `page=v1` negotiation and work independently of this flag. Before enabling it, run the [collection preflight](runbooks/collection-pagination-preflight.sql) and verify that supported clients handle cursors and legacy fallback. |
 | `INSTANCE_TYPE` | `saas` | Deployment/entitlement mode (`saas` or `self-hosted`) |
 | `RECOVERY_LEGACY_CODE` | `true` | `false` stops issuing and accepting the deprecated 6-digit email recovery code; recovery emails then always carry a recovery key. Clients that cannot accept a key cannot recover by email while it is `false`. Turning it off needs no wait: the next key request replaces any live code. It takes any boolean spelling (`false`, `0`, `FALSE`, …); a value that is not a boolean stops the control plane at startup. |
 | `SERVER_VERSION` | `dev` | Advertised server version for capability discovery |
