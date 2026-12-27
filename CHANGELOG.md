@@ -61,6 +61,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
+- **Host Agent:** You can configure a deployment user for restore on a root-owned installation. Restore checks the account and startup files before it stops services.
 - **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
 - **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.
 - **Storage:** The hosted service's disk space check for files written to MinIO can now read MinIO's own volume instead of the main disk (`STORAGE_DISK_PATH`).

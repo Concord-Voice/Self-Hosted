@@ -522,6 +522,26 @@ place; purging it also forgets whether the agent was enabled. Because `/opt/conc
 `concord-selfhost update` cannot update it yet; that waits on signed
 releases.
 
+#### Configure restore after setup
+
+The package keeps `/opt/concord` root-owned. This lets the Host Agent trust its wrapper. Configure a separate local deployment user before you use restore. The user needs a home directory and Docker access.
+
+Do not run another Host Agent write or local `concord-selfhost` command. Then run:
+
+```bash
+sudo /opt/concord/infrastructure/deploy/concord-selfhost configure-restore-user USER
+```
+
+Run this command from `/opt/concord` when you use a relative wrapper path.
+
+Each host has one configured installation. The command stores the installation path, user name, and user ID in `/etc/concord-voice/restore-user`. It prepares the shared deployment lock and restart-association state in `/var/lib/concord`. It does not change ownership of `/opt/concord` or its release files.
+
+The command runs offline. It refuses an unsafe wrapper. It also refuses a user without Docker access or a busy deployment lock. Before stopping services, restore checks that Activity History is disabled and that root or the deployment user owns the installation environment file with mode 0600.
+
+After a package upgrade, apply matching release scripts to `/opt/concord` with the supported release procedure. Run `configure-restore-user` again before restore. The package updates the Host Agent and stores a release archive. It does not replace the existing install.
+
+During restore, root reads secrets and restores the archive. The wrapper runs `up` and `health` as the configured deployment user. A non-root-owned source checkout uses its checkout owner for these commands.
+
 To change a setting such as `CONCORD_AGENT_CLI`, use a drop-in
 (`sudo systemctl edit concord-agent`); edits to the packaged unit are lost on
 upgrade.

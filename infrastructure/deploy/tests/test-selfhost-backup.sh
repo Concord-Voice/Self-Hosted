@@ -21,6 +21,9 @@ fixture() {
   printf 'v9.9.9\n' >"$ROOT/VERSION"
   : >"$WORK/calls"
   STUB_MODE="$1"
+  # The wrapper consults the directory owner. Test the ordinary checkout
+  # contract even when this suite happens to run as root in a Linux container.
+  STUB_OWNER_UID="$(getent passwd | awk -F: '$3 != 0 { print $3; exit }')"
 }
 
 # run_fn FUNC ARGS... — run in a subshell with stubs, return its rc.
@@ -40,6 +43,16 @@ run_fn() {
     if [[ -n "${STUB_OWNER_UID+x}" ]]; then
       _backup_owner_uid() { [[ "$STUB_OWNER_UID" != fail ]] && printf '%s\n' "$STUB_OWNER_UID"; }
     fi
+    # Package installs obtain their startup identity from the root-owned helper.
+    # Keep that helper's filesystem contract outside this ordinary unit suite.
+    python3() {
+      if [[ "${1:-}" == -I && "${3:-}" == *selfhost-restore-user.py ]]; then
+        [[ -n "${STUB_CONFIGURED_OWNER:-}" ]] || return 1
+        printf '%s\n' "$STUB_CONFIGURED_OWNER"
+        return 0
+      fi
+      command python3 "$@"
+    }
     # Record the user switch, then run the verb in-process like main.
     # A git call runs git itself (as the suite's user); a verb runs main.
     runuser() {
@@ -139,14 +152,14 @@ else
 fi
 
 # The final up and health run as the deploy directory's owner, never as root.
-# A root-owned, unreadable or nameless owner is refused before any call.
+# A root-owned directory must name its deployment user through the root-only
+# provisioning helper. Invalid owner metadata is refused before any call.
 owner_refusal_case() { # LABEL STUB_OWNER_UID
   : >"$WORK/calls"
   STUB_OWNER_UID="$2" run_fn verb_restore "$WORK/x.tar.gz" --confirm >/dev/null 2>"$WORK/err"; rc=$?
   if [[ $rc -eq 1 && ! -s "$WORK/calls" ]] \
-    && grep -Fxq "selfhost-backup: restore starts the stack as the owner of $ROOT/infrastructure/deploy, and that owner is root or unknown" "$WORK/err" \
-    && grep -Fq 'owned by the user who runs concord-selfhost up' "$WORK/err"; then
-    pass "restore refuses $1 before any call and says how to fix it"
+    && grep -Fxq 'selfhost-backup: restore needs a named deployment user. Run concord-selfhost configure-restore-user USER for a root-owned installation' "$WORK/err"; then
+    pass "restore refuses $1 before any call and gives the root-owned installation remedy"
   else
     fail "restore with $1 rc=$rc err=$(cat "$WORK/err") calls=$(cat "$WORK/calls")"
   fi
@@ -154,6 +167,17 @@ owner_refusal_case() { # LABEL STUB_OWNER_UID
 owner_refusal_case 'a root-owned deploy directory' 0
 owner_refusal_case 'an unreadable deploy directory owner' fail
 owner_refusal_case 'a deploy directory owner without a passwd entry' 4242424
+
+# A root-owned package install takes its account only from the provisioned helper.
+# The helper's own fixed-path and ownership checks have a separate root-container proof.
+fixture bundled
+configured_owner="$(getent passwd | awk -F: '$3 != 0 {print $1 ":" $6; exit}')"
+configured_out="$(STUB_OWNER_UID=0 STUB_CONFIGURED_OWNER="$configured_owner" run_fn _restore_owner 2>"$WORK/configured.err")"; rc=$?
+if [[ $rc -eq 0 && -z "$configured_out" && ! -s "$WORK/configured.err" ]]; then
+  pass "a root-owned installation accepts the provisioned deployment user"
+else
+  fail "configured root owner rc=$rc out=$configured_out err=$(cat "$WORK/configured.err")"
+fi
 
 # ── backup admission refuses before staging or copies ─────────────────
 fixture bundled
@@ -249,7 +273,7 @@ if [[ $rc -eq 0 && "$order_ok" == true ]]; then
 else
   fail "restore rc=$rc calls=$(cat "$WORK/calls")"
 fi
-IFS=: read -r owner_name _ _ _ _ owner_home _ < <(getent passwd "$(id -u)")
+IFS=: read -r owner_name _ _ _ _ owner_home _ < <(getent passwd "$STUB_OWNER_UID")
 owner_cmd="-u $owner_name -- env HOME=$owner_home $ROOT/infrastructure/deploy/concord-selfhost"
 if [[ $rc -eq 0 && "$(grep -c '^runuser ' "$WORK/calls")" == 2 ]] \
   && [[ "$(grep -A1 -xF "runuser $owner_cmd up" "$WORK/calls" | tail -1)" == 'main up' ]] \
@@ -510,14 +534,14 @@ if [[ -n "$commit" && "$got" == "$commit" ]] && grep -qxF "runuser -u deployer -
 else
   fail "root release: got=$got want=$commit calls=$(cat "$WORK/calls")"
 fi
-# A root backup has no RESTORE_OWNER yet: _backup_git resolves the owner itself.
+# A root-owned package tree has no owner-derived account. Git runs directly,
+# and restore separately requires the configured deployment identity.
 : >"$WORK/calls"
-me="$(id -un)"
-got="$(STUB_OWNER_UID="$(id -u)" run_fn _backup_release 2>/dev/null)"
-if [[ -n "$commit" && "$got" == "$commit" ]] && grep -qxF "runuser -u $me -- git -C $ROOT rev-parse HEAD" "$WORK/calls"; then
-  pass "as root without a resolved owner, the commit is read as the deploy directory's owner"
+got="$(STUB_OWNER_UID=0 run_fn _backup_release 2>/dev/null)"
+if [[ -n "$commit" && "$got" == "$commit" && ! -s "$WORK/calls" ]]; then
+  pass "a root-owned package checkout does not infer an account for git"
 else
-  fail "root release, owner looked up: got=$got want=$commit calls=$(cat "$WORK/calls")"
+  fail "root-owned release got=$got want=$commit calls=$(cat "$WORK/calls")"
 fi
 
 # ── an unreadable checkout refuses instead of falling back to VERSION ─
@@ -683,6 +707,113 @@ elif [[ $rc -eq 2 && "${CI:-}" != true ]]; then
   echo "SKIP: root ownership proof (no root, passwordless sudo or Docker self image)"
 else
   fail "root ownership proof rc=$rc out=$proof_out"
+fi
+
+# The startup-user helper intentionally uses fixed /etc and /var/lib paths. Run
+# this proof only in a fresh, network-isolated Linux container. It never runs
+# on the host or in the normal hook suite without the explicit opt-in below.
+restore_user_root_proof() {
+  local image=concord-selfhost-hook:ubuntu24-v2
+  local proof="$WORK/restore-user-root-proof.sh"
+  cat >"$proof" <<'PROOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source_deploy="$1"
+fixture=/fixture
+user=restore-test
+uid=2001
+gid=2001
+mkdir -p "$fixture/infrastructure"
+cp -a "$source_deploy" "$fixture/infrastructure/deploy"
+chmod 0755 "$fixture" "$fixture/infrastructure" "$fixture/infrastructure/deploy"
+chown -R root:root "$fixture"
+useradd -m -u "$uid" -U "$user"
+# The helper sanitizes PATH with /usr/bin before /usr/local/bin. Replace the
+# container-only Docker client so its access probe has no host socket.
+mv /usr/bin/docker /usr/bin/docker.real
+cat >/usr/bin/docker <<'DOCKER'
+#!/bin/sh
+case "$1${2:+ $2}" in
+  info|'compose version') exit 0 ;;
+esac
+exit 1
+DOCKER
+chmod 0755 /usr/bin/docker
+helper="$fixture/infrastructure/deploy/selfhost-restore-user.py"
+# Refuse an untrusted executable tree before it creates configuration or state.
+chmod 0775 "$fixture/infrastructure/deploy"
+if python3 -I -B "$helper" "$fixture" "$user" >/tmp/untrusted.out 2>/tmp/untrusted.err; then
+  echo UNTRUSTED-TREE-ACCEPTED; exit 1
+fi
+[[ ! -e /etc/concord-voice/restore-user && ! -e /var/lib/concord/deploy-transaction.lock ]]
+chmod 0755 "$fixture/infrastructure/deploy"
+# A legacy fallback lock is root-owned and survives adoption on the same inode.
+: >"$fixture/infrastructure/deploy/.deploy-transaction.lock"
+chmod 0600 "$fixture/infrastructure/deploy/.deploy-transaction.lock"
+fallback_inode="$(stat -c %i "$fixture/infrastructure/deploy/.deploy-transaction.lock")"
+out="$(python3 -I -B "$helper" "$fixture" "$user")"
+[[ "$out" == "$user:/home/$user" ]]
+[[ "$(stat -c '%u:%g:%a' /var/lib/concord/deploy-transaction.lock)" == "$uid:$gid:600" ]]
+[[ "$(stat -c '%u:%g:%a' /var/lib/concord/voice-restart-associations)" == "$uid:$gid:700" ]]
+[[ "$(stat -c '%u:%a' /etc/concord-voice/restore-user)" == '0:600' ]]
+[[ "$(stat -c %i "$fixture/infrastructure/deploy/.deploy-transaction.lock")" == "$fallback_inode" ]]
+# Validation reads the rooted record and never needs a caller-selected user.
+[[ "$(python3 -I -B "$helper" "$fixture")" == "$user:/home/$user" ]]
+# A busy canonical lock refuses before the application can start.
+flock /var/lib/concord/deploy-transaction.lock sleep 3 &
+lock_pid=$!
+sleep 0.1
+if python3 -I -B "$helper" "$fixture" >/tmp/busy.out 2>/tmp/busy.err; then
+  echo BUSY-LOCK-ACCEPTED; kill "$lock_pid"; exit 1
+fi
+wait "$lock_pid"
+# Run the actual root staging and user switch with inert installation data.
+PROJECT_ROOT="$fixture"
+SCRIPT_DIR="$fixture/infrastructure/deploy"
+source "$SCRIPT_DIR/selfhost-backup.sh"
+source "$SCRIPT_DIR/selfhost-proxy.sh"
+"$SCRIPT_DIR/concord-selfhost" configure-restore-user "$user"
+_restore_owner
+[[ "$RESTORE_AGENT" == 1 && "$RESTORE_OWNER" == "$user" ]]
+umask 077
+printf '%s\n' JWT_SECRET=fixture TRUSTED_PROXY_CIDRS=127.0.0.1/32 ACTIVITY_HISTORY_CLUSTER_ENABLED=false >"$fixture/current"
+cp "$fixture/current" "$fixture/archive"
+touch "$fixture/staged"
+_restore_stage_jwt_secret "$fixture/archive" "$fixture/current" "$fixture/staged"
+[[ "$(stat -c '%u:%g:%a' "$fixture/staged")" == "$uid:$gid:600" ]]
+[[ "$(stat -c '%u:%a' "$fixture/current")" == '0:600' ]]
+sed -i 's/ENABLED=false/ENABLED=true/' "$fixture/current"
+if _restore_stage_jwt_secret "$fixture/current" "$fixture/current" "$fixture/staged"; then
+  echo ACTIVE-HISTORY-ACCEPTED; exit 1
+fi
+cat >"$SCRIPT_DIR/concord-selfhost" <<'CLI'
+#!/usr/bin/env bash
+set -eu
+test "$(id -u)" = 2001
+test -r /fixture/staged
+test ! -w /fixture/infrastructure/deploy
+flock -n /var/lib/concord/deploy-transaction.lock true
+echo "$1"
+CLI
+[[ "$(_restore_as_owner up)" == up && "$(_restore_as_owner health)" == health ]]
+_restore_owner
+echo RESTORE-USER-ROOT-PROOF-OK
+PROOF
+  chmod 0700 "$proof"
+  docker run --rm --network none --security-opt no-new-privileges --pids-limit 128 --user 0:0 \
+    --mount "type=bind,source=$DEPLOY,target=$DEPLOY,readonly" \
+    --mount "type=bind,source=$WORK,target=$WORK,readonly" \
+    --entrypoint bash "$image" "$proof" "$DEPLOY"
+}
+if [[ "${SELFHOST_RESTORE_USER_ROOT_PROOF:-}" == 1 ]]; then
+  proof_out="$(restore_user_root_proof 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$proof_out" == *RESTORE-USER-ROOT-PROOF-OK* ]]; then
+    pass "root-container provisioning validates a trusted deployment user, lock adoption and busy-lock refusal"
+  else
+    fail "restore-user root-container proof rc=$rc out=$proof_out"
+  fi
+else
+  echo "SKIP: restore-user root-container proof (set SELFHOST_RESTORE_USER_ROOT_PROOF=1)"
 fi
 
 echo

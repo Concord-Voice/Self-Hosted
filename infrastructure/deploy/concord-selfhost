@@ -273,6 +273,9 @@ Verbs:
   backup [--out DIR] [--json]
                write a 0600 archive (database dump, bundled MinIO data, .env,
                checksummed manifest) to DIR (default ./backups, mode 0700)
+  configure-restore-user USER
+               root only, offline. Prepare the non-root startup account for
+               restore on a root-owned Host Agent installation.
   restore ARCHIVE --confirm [--json]
                run as root (sudo); it reads the database owner secret itself.
                verify the archive matches this release, storage mode and .env,
@@ -615,6 +618,10 @@ main() {
     status)     shift; verb_status "$@" ;;
     logs)       shift; verb_logs "$@" ;;
     health)     shift; verb_health "$@" ;;
+    configure-restore-user)
+      [[ $# == 2 && -n "$2" ]] || { echo 'usage: configure-restore-user USER' >&2; return 1; }
+      python3 -I -B "$SCRIPT_DIR/selfhost-restore-user.py" "$PROJECT_ROOT" "$2" >/dev/null
+      ;;
     backup|restore|update)
       # shellcheck source=selfhost-backup.sh
       source "$SCRIPT_DIR/selfhost-backup.sh" || return 1
