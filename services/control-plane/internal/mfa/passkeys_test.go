@@ -422,7 +422,8 @@ func TestPasskeyLoginFinishValidationAndAssertion(t *testing.T) {
 	`, userID, credID, cosePub, pq.Array([]string{"internal"}))
 	require.NoError(t, err)
 
-	beginChallenge := func() (string, string) {
+	beginChallenge := func(t *testing.T) (string, string) {
+		t.Helper()
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/auth/passkey/begin", nil))
 		require.Equal(t, http.StatusOK, w.Code)
@@ -437,7 +438,7 @@ func TestPasskeyLoginFinishValidationAndAssertion(t *testing.T) {
 	}
 
 	// 1. Happy path: UP (0x01) + UV (0x04) + BE (0x08) + BS (0x10) = 0x1d, signCount=2.
-	cid1, ch1 := beginChallenge()
+	cid1, ch1 := beginChallenge(t)
 	credJSON1 := buildSignedAssertionJSON(t, priv, "localhost", "http://localhost:3000", ch1, credID, []byte(userID.String()), 0x1d, 2)
 	finBody1 := fmt.Sprintf(`{"challenge_id":%q,"credential":%s}`, cid1, credJSON1)
 	wFin1 := httptest.NewRecorder()
@@ -464,36 +465,62 @@ func TestPasskeyLoginFinishValidationAndAssertion(t *testing.T) {
 	assert.True(t, storedBS)
 
 	// 2. Rejects sign-count rollback (asserted=1 <= stored=2).
-	cid2, ch2 := beginChallenge()
+	cid2, ch2 := beginChallenge(t)
 	credJSON2 := buildSignedAssertionJSON(t, priv, "localhost", "http://localhost:3000", ch2, credID, []byte(userID.String()), 0x05, 1)
 	wFin2 := httptest.NewRecorder()
 	r.ServeHTTP(wFin2, httptest.NewRequest(http.MethodPost, "/api/v1/auth/passkey/finish", strings.NewReader(fmt.Sprintf(`{"challenge_id":%q,"credential":%s}`, cid2, credJSON2))))
 	assert.Equal(t, http.StatusUnauthorized, wFin2.Code)
 
 	// 3. Rejects UV=false (flags=0x01 only).
-	cid3, ch3 := beginChallenge()
+	cid3, ch3 := beginChallenge(t)
 	credJSON3 := buildSignedAssertionJSON(t, priv, "localhost", "http://localhost:3000", ch3, credID, []byte(userID.String()), 0x01, 3)
 	wFin3 := httptest.NewRecorder()
 	r.ServeHTTP(wFin3, httptest.NewRequest(http.MethodPost, "/api/v1/auth/passkey/finish", strings.NewReader(fmt.Sprintf(`{"challenge_id":%q,"credential":%s}`, cid3, credJSON3))))
 	assert.Equal(t, http.StatusUnauthorized, wFin3.Code)
 
-	// 4. Rejects non-passkey credential (is_passkey=false).
+	// A failed lookup must always look the same to the client. Only the
+	// restricted event distinguishes an ordinary denial from a storage fault.
+	denied := securityevent.Event{
+		EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeDenied,
+		Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonChallengeInvalid,
+		AuthMethod: securityevent.AuthWebAuthn,
+	}
+	degraded := securityevent.Event{
+		EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+		Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable,
+	}
+	checkLookup := func(name, handle string, presentedID []byte, want securityevent.Event) {
+		t.Run(name, func(t *testing.T) {
+			cid, challenge := beginChallenge(t)
+			events := &passkeyEventRecorder{}
+			h.SetSecurityEvents(events)
+			cred := buildSignedAssertionJSON(t, priv, "localhost", "http://localhost:3000", challenge, presentedID, []byte(handle), 0x05, 4)
+			body := fmt.Sprintf(`{"challenge_id":%q,"credential":%s}`, cid, cred)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/auth/passkey/finish", strings.NewReader(body)))
+			assert.Equal(t, http.StatusUnauthorized, w.Code)
+			assert.JSONEq(t, `{"error":"Passkey verification failed"}`, w.Body.String())
+			assert.Equal(t, []securityevent.Event{want}, events.events)
+		})
+	}
+
+	checkLookup("invalid handle", "invalid", credID, denied)
+	checkLookup("missing account", uuid.NewString(), credID, denied)
+	checkLookup("unknown credential", userID.String(), []byte("unregistered"), denied)
+
 	_, err = db.Exec(`UPDATE user_mfa_webauthn SET is_passkey = FALSE WHERE credential_id = $1`, credID)
 	require.NoError(t, err)
-	cid4, ch4 := beginChallenge()
-	credJSON4 := buildSignedAssertionJSON(t, priv, "localhost", "http://localhost:3000", ch4, credID, []byte(userID.String()), 0x05, 4)
-	wFin4 := httptest.NewRecorder()
-	r.ServeHTTP(wFin4, httptest.NewRequest(http.MethodPost, "/api/v1/auth/passkey/finish", strings.NewReader(fmt.Sprintf(`{"challenge_id":%q,"credential":%s}`, cid4, credJSON4))))
-	assert.Equal(t, http.StatusUnauthorized, wFin4.Code)
+	checkLookup("non-passkey credential", userID.String(), credID, denied)
 
-	// 5. Rejects disabled user.
-	_, err = db.Exec(`UPDATE user_mfa_webauthn SET is_passkey = TRUE WHERE credential_id = $1`, credID)
+	// PostgreSQL accepts a NULL array element but the []string scan cannot.
+	_, err = db.Exec(`UPDATE user_mfa_webauthn SET is_passkey = TRUE, transports = ARRAY[NULL]::text[] WHERE credential_id = $1`, credID)
 	require.NoError(t, err)
+	checkLookup("credential scan failure", userID.String(), credID, degraded)
+
 	_, err = db.Exec(`UPDATE users SET disabled = TRUE WHERE id = $1`, userID)
 	require.NoError(t, err)
-	cid5, ch5 := beginChallenge()
-	credJSON5 := buildSignedAssertionJSON(t, priv, "localhost", "http://localhost:3000", ch5, credID, []byte(userID.String()), 0x05, 5)
-	wFin5 := httptest.NewRecorder()
-	r.ServeHTTP(wFin5, httptest.NewRequest(http.MethodPost, "/api/v1/auth/passkey/finish", strings.NewReader(fmt.Sprintf(`{"challenge_id":%q,"credential":%s}`, cid5, credJSON5))))
-	assert.Equal(t, http.StatusUnauthorized, wFin5.Code)
+	checkLookup("disabled account", userID.String(), credID, denied)
+
+	require.NoError(t, db.Close())
+	checkLookup("account lookup failure", userID.String(), credID, degraded)
 }

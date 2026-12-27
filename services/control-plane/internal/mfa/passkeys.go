@@ -20,6 +20,10 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// WebAuthn wraps callback errors. Preserve the failure class without passing
+// database details into the assertion error.
+var errPasskeyLookupUnavailable = errors.New("passkey lookup unavailable")
+
 func (h *Handler) passkeyDependencyFailed(c *gin.Context) {
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable})
 }
@@ -122,7 +126,11 @@ func (h *Handler) PasskeyLoginFinish(c *gin.Context) {
 		req.Credential,
 	)
 	if err != nil || resolved.webUser == nil {
-		h.passkeyDenied(c)
+		if errors.Is(err, errPasskeyLookupUnavailable) {
+			h.passkeyDependencyFailed(c)
+		} else {
+			h.passkeyDenied(c)
+		}
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgPasskeyVerifyFailed})
 		return
 	}
@@ -174,13 +182,16 @@ func (h *Handler) buildPasskeyDiscoverableHandler(ctx context.Context, resolved 
 			SELECT email, username, COALESCE(display_name, username), COALESCE(credential_epoch::text, ''), disabled
 			FROM users WHERE id = $1
 		`, uID).Scan(&email, &username, &displayName, &epoch, &disabled)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, errPasskeyLookupUnavailable
+		}
 		if err != nil || disabled {
 			return nil, errors.New("account unavailable")
 		}
 
 		creds, err := loadWebAuthnCredentials(ctx, h.db, uID, true)
 		if err != nil {
-			return nil, err
+			return nil, errPasskeyLookupUnavailable
 		}
 		if len(creds) == 0 {
 			return nil, errors.New("no passkeys registered")
