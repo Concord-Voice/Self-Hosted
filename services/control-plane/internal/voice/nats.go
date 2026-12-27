@@ -7618,18 +7618,9 @@ func (s *NATSSubscriber) persistDMRoomEmptySummary(
 		s.log.Warn("Ignored uncorrelated DM call history", "failure_class", "stale_event")
 		return true, false
 	}
-	// A heartbeat can hold the caller row while waiting to commit its claim.
-	// Fence that exact live call before the history transaction takes user locks.
-	// Previous-call evidence is history-only and must never acquire this guard.
-	if eligibility == dm.HistoryCurrent {
-		if err := dm.CheckCompletedCallParticipants(ctx, s.db, conversationID, summary); err != nil {
-			s.log.Warn("Could not confirm terminal call membership", "failure_class", "participant_check")
-			return true, false
-		}
-		guard.callID = summary.CallID
-		if err := guard.begin(ctx); err != nil {
-			return true, false
-		}
+	eligibility = guard.claimSummary(ctx, &summary, eligibility)
+	if eligibility == dm.HistoryUnavailable {
+		return true, false
 	}
 	row, err := dm.InsertCompletedCallEvent(ctx, s.db, conversationID, summary)
 	if errors.Is(err, dm.ErrCallParticipantMismatch) {
@@ -7644,6 +7635,39 @@ func (s *NATSSubscriber) persistDMRoomEmptySummary(
 		s.replayEndedDMCall(ctx, event, conversationID, summary.CallID)
 	}
 	return true, eligibility == dm.HistoryCurrent
+}
+
+// Fence the exact current call before history takes user locks. A peer can
+// move the lease to history before our claim or before our initial lookup.
+// In either case wait for it without holding SQL locks, then verify the proof
+// again. Losing the claim can never grant live cleanup rights.
+func (guard *dmRoomEmptyCleanupGuard) claimSummary(
+	ctx context.Context, summary *dm.CompletedCallSummary, eligibility dm.CallHistoryEligibility,
+) dm.CallHistoryEligibility {
+	s := guard.subscriber
+	if eligibility == dm.HistoryCurrent {
+		if err := dm.CheckCompletedCallParticipants(ctx, s.db, guard.conversationID, *summary); err != nil {
+			s.log.Warn("Could not confirm terminal call membership", "failure_class", "participant_check")
+			return dm.HistoryUnavailable
+		}
+		guard.callID = summary.CallID
+		acquired, err := guard.acquire(ctx, true)
+		if err != nil {
+			return dm.HistoryUnavailable
+		}
+		if acquired {
+			return dm.HistoryCurrent
+		}
+	}
+	verified, err := summary.WaitForPeerCleanup(ctx, s.redis, guard.conversationID)
+	if err != nil {
+		s.log.Error("Could not verify peer DM voice cleanup", "failure_class", "dependency")
+		return dm.HistoryUnavailable
+	}
+	if verified != dm.HistoryPrevious {
+		return dm.HistoryUnavailable
+	}
+	return dm.HistoryPrevious
 }
 
 // A duplicate summary can arrive after another replica removed the shared
@@ -7693,51 +7717,6 @@ func parseDMRoomEmptyCallID(rawCallID string) (uuid.UUID, error) {
 		return uuid.Nil, fmt.Errorf("%w: zero call ID", errInvalidDMVoiceCallLifecycle)
 	}
 	return callID, nil
-}
-
-func (s *NATSSubscriber) beginDMRoomEmptyCleanup(
-	ctx context.Context,
-	event voiceRoomEmptyEvent,
-	conversationID uuid.UUID,
-) (func(), bool) {
-	if event.CallID == "" {
-		return func() {
-			// Legacy ID-less events do not acquire a distributed cleanup guard.
-		}, true
-	}
-	callID, err := parseDMRoomEmptyCallID(event.CallID)
-	if err != nil {
-		s.log.Error("Failed to begin malformed DM voice call cleanup",
-			"failure_class", "invalid_event")
-		return nil, false
-	}
-	acquired, err := dm.BeginDMVoiceCallCleanup(
-		ctx, s.redis, conversationID, callID,
-	)
-	if err != nil {
-		s.log.Error("Failed to begin terminal DM voice call cleanup",
-			"failure_class", "dependency")
-		return nil, false
-	}
-	if !acquired {
-		s.log.Warn("Ignored stale or concurrent DM voice call cleanup",
-			"failure_class", "stale_event")
-		return nil, false
-	}
-
-	release := func() {
-		releaseCtx, cancelRelease := context.WithTimeout(
-			context.Background(), richPresenceLifecycleTimeout,
-		)
-		defer cancelRelease()
-		if err := dm.EndDMVoiceCallCleanup(
-			releaseCtx, s.redis, conversationID, callID,
-		); err != nil {
-			s.log.Error("Failed to release terminal DM voice call cleanup guard",
-				"failure_class", "dependency")
-		}
-	}
-	return release, true
 }
 
 func (s *NATSSubscriber) handleDMRoomEmpty(
@@ -7957,15 +7936,39 @@ func (guard *dmRoomEmptyCleanupGuard) begin(ctx context.Context) error {
 	if guard.attempted {
 		return errors.New("terminal private voice call cleanup guard unavailable")
 	}
-	guard.attempted = true
-	release, acquired := guard.subscriber.beginDMRoomEmptyCleanup(
-		ctx, guard.event, guard.conversationID,
-	)
+	acquired, err := guard.acquire(ctx, false)
+	if err != nil {
+		return err
+	}
 	if !acquired {
 		return errors.New("terminal private voice call cleanup guard unavailable")
 	}
-	guard.releaseCleanup = release
 	return nil
+}
+
+func (guard *dmRoomEmptyCleanupGuard) acquire(ctx context.Context, requireCurrent bool) (bool, error) {
+	guard.attempted = true
+	s := guard.subscriber
+	begin := dm.BeginDMVoiceCallCleanup
+	if requireCurrent {
+		begin = dm.BeginCurrentDMVoiceCallCleanup
+	}
+	acquired, err := begin(ctx, s.redis, guard.conversationID, guard.callID)
+	if err != nil {
+		s.log.Error("Failed to begin terminal DM voice call cleanup", "failure_class", "dependency")
+		return false, err
+	}
+	if !acquired {
+		return false, nil
+	}
+	guard.releaseCleanup = func() {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), richPresenceLifecycleTimeout)
+		defer cancel()
+		if err := dm.EndDMVoiceCallCleanup(releaseCtx, s.redis, guard.conversationID, guard.callID); err != nil {
+			s.log.Error("Failed to release terminal DM voice call cleanup guard", "failure_class", "dependency")
+		}
+	}
+	return true, nil
 }
 
 func (guard *dmRoomEmptyCleanupGuard) release() {

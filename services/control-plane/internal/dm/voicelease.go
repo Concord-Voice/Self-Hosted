@@ -134,8 +134,13 @@ return 1
 `)
 
 var beginDMVoiceCallCleanupScript = redis.NewScript(`
-redis.call('SET', KEYS[2], '1', 'PX', ARGV[2])
 local current = redis.call('HGET', KEYS[1], 'call_id')
+-- A verified summary can lose its lease between verification and this
+-- claim, even if the other replica has already released its guard.
+if ARGV[4] == '1' and current ~= ARGV[1] then
+  return 0
+end
+redis.call('SET', KEYS[2], '1', 'PX', ARGV[2])
 if current and current ~= ARGV[1] then
   return 0
 end
@@ -637,6 +642,20 @@ func BeginDMVoiceCallCleanup(
 	client *redis.Client,
 	conversationID, callID uuid.UUID,
 ) (bool, error) {
+	return beginDMVoiceCallCleanup(ctx, client, conversationID, callID, false)
+}
+
+// BeginCurrentDMVoiceCallCleanup claims a verified terminal summary only while
+// the same lease is still current. Heartbeat cleanup can also run without a lease.
+func BeginCurrentDMVoiceCallCleanup(
+	ctx context.Context, client *redis.Client, conversationID, callID uuid.UUID,
+) (bool, error) {
+	return beginDMVoiceCallCleanup(ctx, client, conversationID, callID, true)
+}
+
+func beginDMVoiceCallCleanup(
+	ctx context.Context, client *redis.Client, conversationID, callID uuid.UUID, requireCurrent bool,
+) (bool, error) {
 	if client == nil {
 		return false, errors.New("DM voice call lease store unavailable")
 	}
@@ -655,11 +674,40 @@ func BeginDMVoiceCallCleanup(
 		callID.String(),
 		DMVoiceCallLeaseTTL.Milliseconds(),
 		dmVoiceCallCleanupTTL.Milliseconds(),
+		requireCurrent,
 	).Int()
 	if err != nil {
 		return false, fmt.Errorf("begin DM voice call cleanup: %w", err)
 	}
 	return result == 1, nil
+}
+
+// WaitForPeerCleanup waits only for the exact call that moved to history.
+// Never renew its evidence, claim the guard, or wait on a replacement.
+func (s *CompletedCallSummary) WaitForPeerCleanup(
+	ctx context.Context, client *redis.Client, conversationID uuid.UUID,
+) (CallHistoryEligibility, error) {
+	s.proof = callParticipation{}
+	if client == nil {
+		return HistoryUnavailable, errors.New("DM voice call lease store unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, dmVoiceCallCleanupTTL)
+	defer cancel()
+	key := dmVoiceCallCleanupKey(conversationID)
+	for {
+		owner, err := client.Get(ctx, key).Result()
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return HistoryUnavailable, fmt.Errorf("check DM voice cleanup owner: %w", err)
+		}
+		if owner != s.CallID.String() {
+			return s.VerifyHistory(ctx, client, conversationID)
+		}
+		select {
+		case <-ctx.Done():
+			return HistoryUnavailable, ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
 }
 
 // EndDMVoiceCallCleanup releases only the guard owned by this exact terminal

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -121,6 +124,111 @@ func TestRoomEmptyReplaysLocalRosterAfterPeerCleanup(t *testing.T) {
 	require.Equal(t, conversation, frame.Data["conversation_id"])
 	require.Equal(t, call, frame.Data["call_id"])
 	require.Equal(t, 1, dmCallEventCount(t, ts, call))
+}
+
+// Hold the first replica immediately after its history lookup. The other
+// replica can now claim the very same call before the first one resumes.
+type peerCleanupBarrier struct {
+	historyKey, guardKey     string
+	current, resume, waiting chan struct{}
+	paused                   atomic.Bool
+}
+
+func (*peerCleanupBarrier) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (*peerCleanupBarrier) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (b *peerCleanupBarrier) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if err := next(ctx, cmd); err != nil {
+			return err
+		}
+		args := cmd.Args()
+		switch cmd.Name() {
+		case "eval", "evalsha":
+			if len(args) > 4 && args[4] == b.historyKey && b.paused.CompareAndSwap(false, true) {
+				close(b.current)
+				select {
+				case <-b.resume:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		case "get":
+			if args[1] == b.guardKey {
+				select {
+				case b.waiting <- struct{}{}:
+				default:
+				}
+			}
+		}
+		return nil
+	}
+}
+
+func TestRoomEmptyConcurrentPeerCleanup(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	winner := newTestSubscriber(ts)
+	hub, url := newVoiceReplicaHub(t, ts)
+	peer := newTestSubscriberWithHub(ts, hub)
+	caller := ts.CreateTestUser(t, "overlap_caller")
+	member := ts.CreateTestUser(t, "overlap_member")
+	conversation := ts.CreateDMConversation(t, caller.ID, member.ID)
+	convID := uuid.MustParse(conversation)
+	call := uuid.NewString()
+	authorizeDMCallHistory(t, ts, conversation, caller.ID, call, call)
+	insertDMVoiceParticipant(t, ts.DB, conversation, member.ID)
+	summary := dmRoomEmptySummary(t, conversation, call, caller.ID, []string{caller.ID, member.ID})
+	conn := connectVoiceWireClientAtURL(t, ts, hub, url, member)
+	synchronizeVoiceWireClient(t, conn)
+
+	barrier := &peerCleanupBarrier{
+		historyKey: dmCallHistoryEvidenceKey(conversation, call),
+		guardKey:   "dm_voice_call_cleanup:" + conversation,
+		current:    make(chan struct{}), resume: make(chan struct{}), waiting: make(chan struct{}, 1),
+	}
+	ts.Redis.AddHook(barrier)
+	resume := sync.OnceFunc(func() { close(barrier.resume) })
+	defer resume()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		peer.HandleDMRoomEmptyReplicaForTest(summary, convID, time.Now())
+	}()
+	select {
+	case <-barrier.current:
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer did not observe the current call")
+	}
+	// The winner has removed the roster and still holds the cleanup guard.
+	// Let the peer contend before the winner releases it.
+	winner.SetDMRoomEmptyVerificationHookForTest(func() error {
+		resume()
+		select {
+		case <-barrier.waiting:
+		case <-done:
+			t.Error("peer dropped the current summary while cleanup was in progress")
+		case <-time.After(5 * time.Second):
+			t.Error("peer did not observe the held guard")
+		}
+		return nil
+	})
+	require.True(t, winner.HandleDMRoomEmptyReplicaForTest(summary, convID, time.Now()))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer did not finish after guard release")
+	}
+	if t.Failed() {
+		return
+	}
+	frame := waitForVoiceWireType(t, conn, "dm_voice_state_update")
+	require.Equal(t, "room_empty", frame.Data["action"])
+	require.Equal(t, call, frame.Data["call_id"])
+	require.Equal(t, conversation, frame.Data["conversation_id"])
+	require.Equal(t, 1, dmCallEventCount(t, ts, call))
+	require.Zero(t, countDMVoiceParticipants(t, ts.DB, conversation))
 }
 
 func setupTerminalDMCallWithReplacement(t *testing.T) (*testhelpers.TestServer, *voice.NATSSubscriber, string, testhelpers.TestUser, testhelpers.TestUser, string, string) {

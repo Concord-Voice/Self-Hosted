@@ -112,3 +112,60 @@ func TestCallParticipationFollowsExactAuthorizedLease(t *testing.T) {
 	server.FastForward(time.Second)
 	verify(HistoryUnavailable, false)
 }
+
+func TestPeerCleanupRequiresExactCurrentLease(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	ctx := context.Background()
+	convID, callID := uuid.New(), uuid.New()
+	lease := VoiceCallLease{ConversationID: convID, CallID: callID, CallerUserID: uuid.New()}
+	summary := CompletedCallSummary{CallID: callID, CallerUserID: lease.CallerUserID}
+	require.NoError(t, RefreshDMVoiceCallLease(ctx, client, lease, DMVoiceCallLeaseTTL, true))
+	require.NoError(t, MarkDMVoiceCallMediaAuthorized(ctx, client, convID, callID))
+	require.NoError(t, RefreshDMVoiceCallLease(ctx, client, lease, DMVoiceCallLeaseTTL, false))
+	require.NoError(t, RecordCallParticipants(ctx, client, convID, callID, []uuid.UUID{lease.CallerUserID}))
+	current, err := summary.VerifyHistory(ctx, client, convID)
+	require.NoError(t, err)
+	require.Equal(t, HistoryCurrent, current)
+	won, err := BeginCurrentDMVoiceCallCleanup(ctx, client, convID, callID)
+	require.NoError(t, err)
+	require.True(t, won)
+
+	// Waiting cannot outlive the handler or release the winner's guard.
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	state, err := summary.WaitForPeerCleanup(waitCtx, client, convID)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, HistoryUnavailable, state)
+	require.Equal(t, callID.String(), client.Get(ctx, dmVoiceCallCleanupKey(convID)).Val())
+	require.NoError(t, EndDMVoiceCallCleanup(ctx, client, convID, callID))
+
+	// The winner released before a late contender could claim. No one
+	// can reacquire cleanup or extend the previous call's lifetime.
+	server.FastForward(89 * time.Second)
+	won, err = BeginCurrentDMVoiceCallCleanup(ctx, client, convID, callID)
+	require.NoError(t, err)
+	require.False(t, won)
+	require.False(t, server.Exists(dmVoiceCallCleanupKey(convID)))
+	state, err = summary.WaitForPeerCleanup(ctx, client, convID)
+	require.NoError(t, err)
+	require.Equal(t, HistoryPrevious, state)
+	require.True(t, summary.proof.users[lease.CallerUserID])
+
+	replacement := lease
+	replacement.CallID = uuid.New()
+	require.NoError(t, RefreshDMVoiceCallLease(ctx, client, replacement, DMVoiceCallLeaseTTL, true))
+	won, err = BeginCurrentDMVoiceCallCleanup(ctx, client, convID, callID)
+	require.NoError(t, err)
+	require.False(t, won)
+	server.FastForward(time.Second)
+	state, err = summary.WaitForPeerCleanup(ctx, client, convID)
+	require.NoError(t, err)
+	require.Equal(t, HistoryUnavailable, state)
+	require.Empty(t, summary.proof.users)
+	live, found, err := LookupDMVoiceCallLease(ctx, client, convID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, replacement.CallID, live.CallID)
+}
