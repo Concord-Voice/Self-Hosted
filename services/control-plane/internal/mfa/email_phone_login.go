@@ -54,20 +54,21 @@ func (h *Handler) deliveryRevision(ctx context.Context, q stepup.RowQuerier, cla
 	if active != paired || claims.EmailPhoneRevision != revision {
 		return "", auth.ErrMFAProofInvalid
 	}
-	if paired {
-		if !h.signInEmailAvailable() {
-			return "", auth.ErrMFAProofUnavailable
-		}
-		if !hasEmail || emailRestricted || phoneRestricted || factor == "" || h.phone == nil {
-			return "", auth.ErrMFAProofInvalid
-		}
-		enabled, err := h.redis.Exists(ctx, fmt.Sprintf(redisKeyEmailSmsEnabledEmail, claims.UserID)).Result()
-		if err != nil {
-			return "", fmt.Errorf("%w: %w", auth.ErrMFAProofUnavailable, err)
-		}
-		if enabled == 0 {
-			return "", auth.ErrMFAProofInvalid
-		}
+	if !paired {
+		return factor, nil
+	}
+	if !h.signInEmailAvailable() {
+		return "", auth.ErrMFAProofUnavailable
+	}
+	if !hasEmail || emailRestricted || phoneRestricted || factor == "" || h.phone == nil {
+		return "", auth.ErrMFAProofInvalid
+	}
+	enabled, err := h.redis.Exists(ctx, fmt.Sprintf(redisKeyEmailSmsEnabledEmail, claims.UserID)).Result()
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", auth.ErrMFAProofUnavailable, err)
+	}
+	if enabled == 0 {
+		return "", auth.ErrMFAProofInvalid
 	}
 	return factor, nil
 }
