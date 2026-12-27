@@ -29,9 +29,11 @@ func TestHandleRoomEmpty_DMSummaryRespawnPublishesToHiddenParticipant(t *testing
 
 	endedAt := time.Now().UTC()
 	callID := uuid.NewString()
+	authorizeDMCallHistory(t, ts, convID, caller.ID, callID, callID)
 	sub.HandleRoomEmptyAt(mustJSON(t, map[string]interface{}{
 		"channelId":          convID,
 		"callId":             callID,
+		"ringId":             callID,
 		"callerUserId":       caller.ID,
 		"participantUserIds": []string{caller.ID, callee.ID},
 		"startedAt":          endedAt.Add(-time.Minute).Format(time.RFC3339),
@@ -68,9 +70,11 @@ func TestHandleRoomEmpty_DMSummarySkipsParticipantWhoClearedTheCall(t *testing.T
 
 	end := func(endedAt time.Time) string {
 		callID := uuid.NewString()
+		authorizeDMCallHistory(t, ts, convID, caller.ID, callID, callID)
 		message := mustJSON(t, map[string]interface{}{
 			"channelId":          convID,
 			"callId":             callID,
+			"ringId":             callID,
 			"callerUserId":       caller.ID,
 			"participantUserIds": []string{caller.ID, callee.ID},
 			"startedAt":          endedAt.Add(-time.Minute).Format(time.RFC3339),

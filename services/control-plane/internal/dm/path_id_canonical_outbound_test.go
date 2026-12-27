@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
-	"os"
 	"strings"
 	"testing"
 
@@ -34,11 +33,8 @@ func upperSpelling(t *testing.T, id string) string {
 
 func newCanonicalSpellingVoiceHandler(t *testing.T, ts *testhelpers.TestServer, placement bool) *dm.Handler {
 	t.Helper()
-	url := "nats://localhost:4222"
-	if configured := os.Getenv("NATS_URL"); configured != "" {
-		url = configured
-	}
-	bus := natstest.Connect(t, url)
+	url, fixture := natstest.Integration(t)
+	bus := natstest.ConnectRole(t, url, fixture, natstest.ServiceControlPlane)
 	t.Cleanup(func() { _ = bus.Close() })
 	return dm.NewHandler(dm.HandlerDeps{
 		DB:                   ts.DB,

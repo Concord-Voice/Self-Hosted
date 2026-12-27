@@ -411,6 +411,9 @@ func (s *ActivityService) runRefreshMutation(
 		return applied, nil
 	}
 	primary := fmt.Errorf("mutate %s rich-presence activity: %w", request.category, err)
+	if errors.Is(err, ErrActivityUserMissing) {
+		return false, userMissingMutationError(primary)
+	}
 	if previous.built == nil {
 		return false, errors.Join(primary, s.disconnectAll(ctx))
 	}
@@ -724,6 +727,9 @@ func (s *ActivityService) runClearMutation(
 		return applied, nil
 	}
 	primary := fmt.Errorf("mutate clear %s rich-presence activity: %w", request.category, err)
+	if errors.Is(err, ErrActivityUserMissing) {
+		return false, userMissingMutationError(primary)
+	}
 	if prepared.buildErr != nil {
 		return false, errors.Join(primary, s.disconnectAll(ctx))
 	}
@@ -848,6 +854,20 @@ func (s *ActivityService) ClearEndedPrivateCall(
 	conversationID, callID uuid.UUID,
 	participantIDs []uuid.UUID,
 ) error {
+	return s.deliverEndedPrivateCall(ctx, conversationID, callID, participantIDs, false)
+}
+
+// ReplayEndedPrivateCall only delivers missing local clears after another
+// replica completed cleanup. It never deletes a stored activity generation.
+func (s *ActivityService) ReplayEndedPrivateCall(
+	ctx context.Context, conversationID, callID uuid.UUID, participantIDs []uuid.UUID,
+) error {
+	return s.deliverEndedPrivateCall(ctx, conversationID, callID, participantIDs, true)
+}
+
+func (s *ActivityService) deliverEndedPrivateCall(
+	ctx context.Context, conversationID, callID uuid.UUID, participantIDs []uuid.UUID, replay bool,
+) error {
 	if s == nil || s.coordinator == nil || s.store == nil || s.delivery == nil {
 		return errors.New("rich-presence activity service unavailable")
 	}
@@ -858,7 +878,7 @@ func (s *ActivityService) ClearEndedPrivateCall(
 	var errs []error
 	for senderID := range participants {
 		errs = append(errs, s.coordinator.WithSender(ctx, senderID, func() error {
-			return s.clearEndedPrivateCallSender(ctx, senderID, conversationID, callID, participants)
+			return s.clearEndedPrivateCallSender(ctx, senderID, conversationID, callID, participants, replay)
 		}))
 	}
 	return errors.Join(errs...)
@@ -869,12 +889,13 @@ func (s *ActivityService) clearEndedPrivateCallSender(
 	ctx context.Context,
 	senderID, conversationID, callID uuid.UUID,
 	participants map[uuid.UUID]bool,
+	replay bool,
 ) error {
 	state, found, err := s.store.Get(ctx, senderID, CategoryPrivateCall)
 	if err != nil {
 		return err
 	}
-	if found && state.SourceToken != callID {
+	if found && (replay || state.SourceToken != callID) {
 		return nil
 	}
 	if found {
@@ -915,6 +936,10 @@ func validateActivityServiceCall(
 		return errors.New("rich-presence activity service unavailable")
 	}
 	return nil
+}
+
+func userMissingMutationError(primary error) error {
+	return &PolicyError{class: FailureUserMissing, cause: primary}
 }
 
 func runActivityMutation(ctx context.Context, mutation ActivityMutation) (bool, error) {

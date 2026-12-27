@@ -46,6 +46,8 @@ sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets
 
 `up` refuses to start anything until the files exist, and prints the same command. Keep `/etc/concord-db/secrets` in your host backup. If it is lost while the database volume is kept, the command writes a new owner password that the existing database does not accept, and the migration step fails to log in.
 
+The authenticated broker requires Python 3, `flock` and OpenSSL with Ed25519 and P-256 support. Run the installer’s broker command as root to provision the internal CA and the three service identities. Run it again when `up` requests renewal. [Internal NATS credentials](self-hosted-tls.md#internal-nats-credentials) describes the key files and recovery procedure.
+
 ```sh
 ./infrastructure/deploy/concord-selfhost up
 ./infrastructure/deploy/concord-selfhost health
@@ -147,6 +149,10 @@ If `up` fails before the media plane finishes starting, the media plane can be l
 `down` keeps your volumes, so no data is lost.
 
 ## Updating
+
+### Broker authentication
+
+When updating from a release that predates broker authentication, keep the pre-update backup and NATS volume copy. Use the **new release’s** printed root command to provision the credentials, then rerun `up`. The wrapper verifies the set before building. For rollback, use the previous release with its corresponding pre-update backup and volume copy. Rehearse the exact release pair on a disposable host.
 
 ### Collection pagination and write limits
 

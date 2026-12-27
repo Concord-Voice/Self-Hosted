@@ -557,7 +557,12 @@ export const config = {
   redisInfisicalClientId: process.env.REDIS_INFISICAL_CLIENT_ID || '',
 
   // NATS — inter-service messaging (control plane ↔ media plane)
-  natsUrl: process.env.NATS_URL || 'nats://localhost:4222',
+  natsUrl: process.env.NATS_URL ?? '',
+  natsNkeySeed: process.env.NATS_NKEY_SEED || '',
+  natsTlsCaFile: process.env.NATS_TLS_CA_FILE || '',
+  natsTlsCertFile: process.env.NATS_TLS_CERT_FILE || '',
+  natsTlsKeyFile: process.env.NATS_TLS_KEY_FILE || '',
+  busMacKeyring: process.env.BUS_MAC_KEYRING || '',
 
   // Aggregate-only operations snapshots (#1689). Dormant unless explicitly
   // enabled; publisher construction lives in index.ts.

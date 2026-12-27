@@ -26,14 +26,15 @@ func TestVoiceLifecycle_RecordsOnlyAcceptedServerJoins(t *testing.T) {
 		"timestamp": now.Format(time.RFC3339Nano),
 	}
 
-	sub.HandleJoined(mustJSON(t, join))
+	frame := admittedServerJoin(t, ts, join)
+	sub.HandleJoined(frame)
 	var first string
 	require.NoError(t, ts.DB.QueryRow(`SELECT last_server_activity_at::text FROM server_member_activity WHERE server_id=$1 AND user_id=$2`, serverID, member.ID).Scan(&first))
 	require.NotEmpty(t, first)
 
 	// The same join is a replay. It may refresh a voice lease but must not
 	// manufacture another qualifying activity write.
-	sub.HandleJoined(mustJSON(t, join))
+	sub.HandleJoined(frame)
 	var afterReplay string
 	require.NoError(t, ts.DB.QueryRow(`SELECT last_server_activity_at::text FROM server_member_activity WHERE server_id=$1 AND user_id=$2`, serverID, member.ID).Scan(&afterReplay))
 	assert.Equal(t, first, afterReplay)
@@ -73,12 +74,12 @@ func TestVoiceLifecycle_SkipsActivityForAbsentOrStaleMembership(t *testing.T) {
 		outsider := ts.CreateTestUser(t, "voice-activity-outsider")
 		serverID := ts.CreateTestServer(t, owner.ID, "Voice lifecycle bridge")
 		channelID := ts.CreateVoiceChannel(t, serverID, "voice")
-		sub.HandleJoined(mustJSON(t, map[string]any{
+		handleAdmittedServerJoin(t, ts, sub, map[string]any{
 			"channelId": channelID,
 			"userId":    outsider.ID,
 			"username":  outsider.Username,
 			"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
-		}))
+		})
 		assert.True(t, voiceParticipantExists(t, ts.DB, channelID, outsider.ID),
 			"a cross-server lifecycle participant must remain converged")
 		var observations int
@@ -92,12 +93,12 @@ func TestVoiceLifecycle_SkipsActivityForAbsentOrStaleMembership(t *testing.T) {
 		channelID := ts.CreateVoiceChannel(t, serverID, "voice")
 		var joinedAt time.Time
 		require.NoError(t, ts.DB.QueryRow(`SELECT joined_at FROM server_members WHERE server_id=$1 AND user_id=$2`, serverID, member.ID).Scan(&joinedAt))
-		sub.HandleJoined(mustJSON(t, map[string]any{
+		handleAdmittedServerJoin(t, ts, sub, map[string]any{
 			"channelId": channelID,
 			"userId":    member.ID,
 			"username":  member.Username,
 			"timestamp": joinedAt.Add(-time.Minute).Format(time.RFC3339Nano),
-		}))
+		})
 		assert.True(t, voiceParticipantExists(t, ts.DB, channelID, member.ID),
 			"the accepted lifecycle event must still converge the participant")
 		var observations int

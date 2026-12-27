@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -83,11 +82,8 @@ func subscribeDMVoiceDisconnect(t *testing.T) chan map[string]interface{} {
 
 func subscribeDMVoiceEnforcement(t *testing.T, subject string) chan map[string]interface{} {
 	t.Helper()
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = "nats://localhost:4222"
-	}
-	observer := natstest.Connect(t, natsURL)
+	natsURL, fixture := natstest.Integration(t)
+	observer := natstest.ConnectRole(t, natsURL, fixture, natstest.ServiceMediaPlane)
 	messages := make(chan map[string]interface{}, 8)
 	subscription, err := observer.Subscribe(subject, func(data []byte) {
 		var payload map[string]interface{}
