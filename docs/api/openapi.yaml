@@ -17586,6 +17586,9 @@ paths:
                     type: boolean
                   can_setup_subscription:
                     type: boolean
+                    description: >-
+                      False while a live subscription blocks checkout. A bundle boost assigned
+                      by a member other than the owner or the caller does not block it.
                   subscription:
                     type: object
                     nullable: true
@@ -17640,7 +17643,9 @@ paths:
         the server owner or a member with `manage_subscription` when
         `allow_role_subscription_management` is enabled (always-fresh dangerous-action MFA
         required when enforced). Rejects with `409 active_subscription_exists` if a live
-        subscription already exists. Mach 1 receives Founders-50 and a 30-day trial on the
+        subscription already exists. A bundle boost assigned by another member does not count,
+        unless that member owns the server: the boost ends, with no cooldown, once the paid
+        subscription is active. Mach 1 receives Founders-50 and a 30-day trial on the
         server's first Stripe subscription; Mach 2 and Mach 3 use standard pricing only.
         Rate limited to 5 requests per 10 minutes per user.
       operationId: createServerCheckoutSession

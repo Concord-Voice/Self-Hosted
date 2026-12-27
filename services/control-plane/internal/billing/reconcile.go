@@ -176,6 +176,8 @@ type reconcileOutcome struct {
 	serverID     uuid.UUID
 	serverBefore string
 	serverAfter  string
+	// displacedBoost is the member's bundle boost a paid subscription replaced.
+	displacedBoost *boostSlotRow
 }
 
 // Reconcile fetches subID from Stripe under its advisory lock and writes the
@@ -208,6 +210,11 @@ func (s *Service) Reconcile(ctx context.Context, subID, eventID, eventType strin
 			"changed", out.changed)
 		if out.serverID != uuid.Nil && (out.changed || out.serverBefore != out.serverAfter) {
 			s.pushServerTier(ctx, subID, out.serverID, out.serverBefore, out.serverAfter)
+		}
+		if out.displacedBoost != nil {
+			s.Log.Info("billing: paid server subscription displaced a member's bundle boost",
+				logKeySubID, subID, "server_id", out.serverID.String())
+			s.notifyBoostSlot(ctx, out.displacedBoost.ownerUserID, out.displacedBoost.dto())
 		}
 		return out.changed, nil
 	}
