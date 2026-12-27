@@ -6378,6 +6378,8 @@ func dmLastMessageJSON(t *testing.T, ts *testhelpers.TestServer, token, convID, 
 	switch endpoint {
 	case "list":
 		path = pathDMConversations
+	case "paged":
+		path = pathDMConversations + "?page=v1&limit=1"
 	case "single":
 		path = pathDMConversationsPrefix + convID
 	default:
@@ -6541,7 +6543,7 @@ func TestDMLastMessage_HiddenMessageAttachmentNeverSurfaces(t *testing.T) {
 	// refactor surfacing it under a different key still fails.
 	//
 	// The hidden message must be authored by the peer, not the viewer:
-	// hiddenRangeFilter's anti-join carries `m.user_id <> $viewer` by design
+	// hiddenRangeFilter's anti-join carries `m.user_id IS DISTINCT FROM $viewer` by design
 	// (#1352 — a participant can only hard-delete their own messages, so the
 	// receiver-hide range exists for messages they CANNOT delete-for-both).
 	// A viewer "hiding" their own message would leave the filter's NOT EXISTS

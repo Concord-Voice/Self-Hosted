@@ -11,7 +11,7 @@ LOCK TABLE dm_conversations,
 DO $$
 BEGIN
     IF EXISTS (SELECT FROM erasure_history_operations) THEN
-        RAISE EXCEPTION 'cannot roll back 000271 while erasure operations exist';
+        RAISE EXCEPTION 'cannot roll back 000273 while erasure operations exist';
     END IF;
     IF EXISTS (
         SELECT 1
@@ -21,7 +21,7 @@ BEGIN
            OR history_read_only
     ) THEN
         RAISE EXCEPTION
-            'cannot roll back 000271: dm_conversations contains departed or read-only state';
+            'cannot roll back 000273: dm_conversations contains departed or read-only state';
     END IF;
 END
 $$;

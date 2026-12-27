@@ -122,18 +122,16 @@ an identity, rewrite ciphertext or issue old keys to compensate.
 
 ## Limits of the local verification
 
-A local PostgreSQL 16 rehearsal used 10,000 synthetic conversations and
-50,000 messages. With the reader grants table, index and foreign key
-created together in 273, the migration CLI rolled back from 273 to 270 in
-0.206 s and reapplied 271–273 in 0.180 s. These wall times include startup
-and connection setup for one invocation per migration. An earlier rehearsal
-under concurrent test load took 7.681 s down and 1.627 s up.
-All conversations and messages remained present at every step. Downgrading
-to 271 restored the unvalidated creator constraint. Applying 272 validated
-it again. A concurrent writer forced the three-second lock timeout on
-downgrade without changing the schema. All three migrations refused
-downgrade with protected state. Recheck under deployment load before
-qualification.
+A PostgreSQL 16 rehearsal rolled back from 275 to 272 and reapplied
+273–275, one migration per step. Each step preserved 10,000 synthetic
+conversations and 50,000 messages. The creator constraint was unvalidated
+at 273 and validated at 274 in both directions. At 275 both collection
+constraints remained validated and the tracking table was empty.
+
+Before renumbering, a concurrent writer forced the three-second lock
+timeout on downgrade without changing the schema. All three migrations
+refused downgrade with protected state. Recheck lock waits and timings
+under deployment load before qualification.
 
 The checked-out group limit is ten people. [PR #838](https://github.com/Concord-Voice/Self-Hosted/pull/838)
 proposes 25. If that change lands, recheck the private-call subject bound,
@@ -142,7 +140,7 @@ Database voice rows alone cannot prove that a media connection has closed.
 
 ## Drain, rollback and recovery
 
-1. Apply migrations 271–273 before starting a binary that queries the new
+1. Apply migrations 273–275 before starting a binary that queries the new
    columns and functions. Verify the capability stays disabled and the
    tracking table is empty. Rehearse the upgrade and downgrade with synthetic
    populated data and measure lock waits under anticipated load.
@@ -167,7 +165,7 @@ Database voice rows alone cannot prove that a media connection has closed.
    provider release is implied by this work.
 
 Before any scoped state exists, quiesce new readers and writers and return
-to compatible binaries before reversing 273, 272 and 271 in that order.
+to compatible binaries before reversing 275, 274 and 273 in that order.
 If tracking, operations, departed creators or read-only conversations exist,
 keep compatible readers, jobs, schema and replay protection. Close intake,
 preserve obligations and repair forward. Never remove guards or evidence to

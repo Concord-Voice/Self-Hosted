@@ -37,6 +37,14 @@ flowchart LR
 
 Desktop and Mobile have their own client repositories. This repository owns the [shared wire schemas](../packages/protocol) and the [shared client encryption package](../packages/e2ee-client). For client behavior, see the [Desktop](https://github.com/Concord-Voice/Desktop/blob/main/docs/architecture.md) and [Mobile](https://github.com/Concord-Voice/Mobile/blob/main/docs/architecture.md) guides.
 
+## Collection pagination
+
+The control plane uses [the collection package](../services/control-plane/internal/collection) for opt-in `page=v1` reads. Each cursor binds the route, caller, parent and filters. Instances with the same deployment secret can resume a traversal. After secret rotation, clients must restart on the first page.
+
+The server applies channel visibility before it selects the page and its look-ahead row. It measures the complete response, including metadata and cursors, against a 256 KiB limit. Clients that omit negotiation keep the legacy response.
+
+Write limits are independent of paging. Leave `COLLECTION_LIMITS_ENABLED` at its default of `false` until the [collection preflight](runbooks/collection-pagination-preflight.sql) and client compatibility checks pass.
+
 ## Network and deployment
 
 The self-host wrapper selects the `services` profile. It loads [base](../docker-compose.yml), [production](../docker-compose.production.yml) and [self-host](../docker-compose.selfhost.yml) Compose files in that order. The [model selector](../infrastructure/deploy/selfhost-storage.sh) adds overlays for external storage or the host agent when configured.
@@ -101,7 +109,7 @@ Migrations 000229 and 000230 add per-database runtime roles: a login role with r
 
 The [SQL migrations](../services/control-plane/migrations) also define roles, channel overrides, attachment records, retention rules and indexes. The `link_preview_policies` table stores each account’s encrypted link preview policy separately from general preferences. Media records identify the storage backend for each object. Backups need both the database records and the referenced objects.
 
-Migrations 271–273 add the disabled account-erasure-history schema. `internal/erasurehistory` holds the version 2 decision, receipt, revision, reader-grant, and durable-work records. The capability remains disabled until a separately approved deployment wires the verification, mail, worker, and recovery adapters. [Account-erasure history runbook](runbooks/account-erasure-history.md) documents the activation and rollback boundary.
+Migrations 273–275 add the disabled account-erasure-history schema. `internal/erasurehistory` holds the version 2 decision, receipt, revision, reader-grant, and durable-work records. The capability remains disabled until a separately approved deployment wires the verification, mail, worker, and recovery adapters. [Account-erasure history runbook](runbooks/account-erasure-history.md) documents the activation and rollback boundary.
 
 ## Message delivery and key rotation
 

@@ -1211,6 +1211,9 @@ func (h *Handler) execRemovalFenceTx(ctx context.Context, req removalFenceReques
 				return abandon(execErr, "remove member rows")
 			}
 		}
+		if err := clearDepartureOverridesTx(ctx, tx, serverID, targetUserID); err != nil {
+			return abandon(err, "clear removed member overrides")
+		}
 		clearedBadgeUser, badgeErr := clearRemovedMemberBadgeTx(ctx, tx, targetUserID, serverID)
 		if badgeErr != nil {
 			return abandon(badgeErr, "clear removed member badge")
@@ -1259,6 +1262,10 @@ func (h *Handler) prepareRemovalFenceTx(
 ) error {
 	if err := rbac.LockServerVisibilityCapture(ctx, tx, req.serverID); err != nil {
 		return fmt.Errorf("lock member removal server: %w", err)
+	}
+	// Align with the temporary-grant writer before taking any users lock.
+	if err := lockDepartureVoiceTx(ctx, tx, req.targetUserID); err != nil {
+		return err
 	}
 	// #2272 lock contract amendment 7: the shared writer barrier precedes every
 	// users lock; GuardFamilyTx below reuses it.
@@ -1819,6 +1826,10 @@ func lockBanActorAndServerTx(ctx context.Context, tx *sql.Tx, req banFenceReques
 	if err := rbac.LockServerVisibilityCapture(ctx, tx, req.serverID); err != nil {
 		return mfaenforce.Gate{}, fmt.Errorf("lock member ban server: %w", err)
 	}
+	// Align with the temporary-grant writer before taking any users lock.
+	if err := lockDepartureVoiceTx(ctx, tx, req.targetUserID); err != nil {
+		return mfaenforce.Gate{}, err
+	}
 	// #2272 lock contract amendment 7: the shared writer barrier precedes every
 	// users lock; GuardFamilyTx below reuses it.
 	if _, err := loginfamily.AcquireWriterBarrierTx(ctx, tx); err != nil {
@@ -1853,7 +1864,7 @@ func (h *Handler) lockBanAuthorityTx(
 	ctx context.Context, tx *sql.Tx, req banFenceRequest, isMember bool, fence *memberAuthorityFence,
 ) (bool, error) {
 	if !isMember {
-		return false, nil
+		return false, h.lockStaleGrantsTx(ctx, tx, req, fence)
 	}
 	if h.authority == nil {
 		return false, errors.New("member authority coordinator unavailable")
@@ -1964,12 +1975,15 @@ func (h *Handler) writeBanTx(
 	if _, err := tx.ExecContext(ctx, `DELETE FROM channel_read_states WHERE user_id = $1 AND channel_id IN (SELECT id FROM channels WHERE server_id = $2)`, req.targetUserID, req.serverID); err != nil {
 		return abandon(err, "delete channel read states")
 	}
+	if err := clearDepartureOverridesTx(ctx, tx, req.serverID, req.targetUserID); err != nil {
+		return abandon(err, "clear banned member overrides")
+	}
 	clearedBadgeUser, badgeErr := clearRemovedMemberBadgeTx(ctx, tx, req.targetUserID, req.serverID)
 	if badgeErr != nil {
 		return abandon(badgeErr, "clear banned member badge")
 	}
 	fence.clearedBadgeUser = clearedBadgeUser
-	if isMember {
+	if isMember || len(fence.channelIDs) > 0 {
 		rotations, deniedByChannel, err := h.authority.FenceKnownLossTx(ctx, tx, req.serverID, req.actorID, req.targetUserID, fence.channelIDs)
 		if err != nil {
 			return abandon(err, "fence banned member channel authority")
@@ -2226,6 +2240,10 @@ func (h *Handler) ListBans(c *gin.Context) {
 	hasPerm, err := h.resolver.HasPermission(c.Request.Context(), serverID, userID, "", rbac.PermBan)
 	if err != nil || !hasPerm {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+		return
+	}
+
+	if h.serveBanPage(c, userID, serverID) {
 		return
 	}
 

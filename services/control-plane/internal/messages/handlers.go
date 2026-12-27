@@ -430,6 +430,10 @@ func (h *Handler) GetMessages(c *gin.Context) {
 	if _, ok := h.checkChannelAccess(c, channelID, userID); !ok {
 		return
 	}
+	reactionSummary, ok := ParseReactionSummary(c)
+	if !ok {
+		return
+	}
 
 	limit, before, ok := parsePagination(c)
 	if !ok {
@@ -443,7 +447,15 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		return
 	}
 
-	h.enrichMessages(messages, userID)
+	if reactionSummary {
+		if err := h.enrichNegotiatedMessages(c.Request.Context(), messages, userID); err != nil {
+			h.log.Error("load reaction summaries", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFetchReactions})
+			return
+		}
+	} else {
+		h.enrichMessages(messages, userID)
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"messages": messages,

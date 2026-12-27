@@ -24,7 +24,8 @@ const (
 
 // Handler serves GET /api/v1/server/capabilities.
 type Handler struct {
-	cfg *config.Config
+	cfg               *config.Config
+	collectionPagesV1 bool
 	// Set by the router to mirror the exact condition under which the chunked
 	// upload session routes are registered. See SetChunkedAttachmentUpload.
 	chunkedAttachmentUpload bool
@@ -43,6 +44,9 @@ type Handler struct {
 func NewHandler(cfg *config.Config) *Handler {
 	return &Handler{cfg: cfg}
 }
+
+// SetCollectionPagesV1 enables discovery only when this router can read and issue cursors.
+func (h *Handler) SetCollectionPagesV1(available bool) { h.collectionPagesV1 = available }
 
 // SetChunkedAttachmentUpload records whether the chunked upload session routes
 // are actually reachable on this deployment. It is a setter rather than a
@@ -121,6 +125,7 @@ type PhoneMFAInfo struct {
 
 // FeaturesInfo advertises the feature surface the client clamps to.
 type FeaturesInfo struct {
+	CollectionPagesV1        bool   `json:"collectionPagesV1"`
 	VoiceTiersSupported      bool   `json:"voiceTiersSupported"`
 	E2EEEnforcedEverywhere   bool   `json:"e2eeEnforcedEverywhere"`
 	MaxMembersPerServer      int    `json:"maxMembersPerServer"`
@@ -268,6 +273,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			SAMLEnabled:               false,
 		},
 		Features: FeaturesInfo{
+			CollectionPagesV1:               h.collectionPagesV1,
 			VoiceTiersSupported:             instanceType == config.InstanceTypeSaaS,
 			E2EEEnforcedEverywhere:          true,
 			MaxMembersPerServer:             maxMembersPerServer,

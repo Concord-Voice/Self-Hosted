@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/lib/pq"
 )
@@ -95,20 +96,7 @@ const channelViewersQuery = `
 	ORDER BY members.user_id
 `
 
-const visibleChannelsQuery = `
-	WITH targets AS (
-		SELECT c.id AS channel_id, p.id AS authority_id, p.type AS authority_type
-		FROM unnest($3::uuid[]) AS wanted(id)
-		JOIN channels c
-		  ON c.id = wanted.id
-		 AND c.server_id = $1
-		 AND c.type IN ('text', 'bulletin', 'voice')
-		JOIN channels p
-		  ON p.id = COALESCE(c.linked_voice_channel_id, c.id)
-		 AND p.server_id = $1
-		 AND (c.linked_voice_channel_id IS NULL OR p.type = 'voice')
-		 AND p.type IN ('text', 'bulletin', 'voice')
-	),
+const visibleChannelPermissionCTEs = `,
 	members AS (
 		SELECT DISTINCT candidate_id AS user_id
 		FROM unnest($2::uuid[]) AS supplied(candidate_id)
@@ -153,7 +141,9 @@ const visibleChannelsQuery = `
 		 AND cpo.channel_id IN (SELECT DISTINCT authority_id FROM targets)
 		GROUP BY members.user_id, cpo.channel_id
 	)
-	SELECT members.user_id, targets.channel_id
+`
+
+const visibleChannelPermissionFrom = `
 	FROM members
 	CROSS JOIN targets
 	JOIN servers s ON s.id = $1
@@ -162,6 +152,9 @@ const visibleChannelsQuery = `
 	  ON ro.user_id = members.user_id AND ro.authority_id = targets.authority_id
 	LEFT JOIN user_overrides uo
 	  ON uo.user_id = members.user_id AND uo.authority_id = targets.authority_id
+`
+
+const visibleChannelPermissionWhere = `
 	WHERE (
 		s.owner_id = members.user_id
 		OR (bp.permissions & $4::bigint) != 0
@@ -176,7 +169,59 @@ const visibleChannelsQuery = `
 			= CASE WHEN targets.authority_type = 'voice' THEN $6::bigint ELSE $5::bigint END
 		)
 	)
+`
+
+const visibleChannelsQuery = `
+	WITH targets AS (
+		SELECT c.id AS channel_id, p.id AS authority_id, p.type AS authority_type
+		FROM unnest($3::uuid[]) AS wanted(id)
+		JOIN channels c
+		  ON c.id = wanted.id
+		 AND c.server_id = $1
+		 AND c.type IN ('text', 'bulletin', 'voice')
+		JOIN channels p
+		  ON p.id = COALESCE(c.linked_voice_channel_id, c.id)
+		 AND p.server_id = $1
+		 AND (c.linked_voice_channel_id IS NULL OR p.type = 'voice')
+		 AND p.type IN ('text', 'bulletin', 'voice')
+	)
+` + visibleChannelPermissionCTEs + `
+	SELECT members.user_id, targets.channel_id
+` + visibleChannelPermissionFrom + `
+` + visibleChannelPermissionWhere + `
 	ORDER BY members.user_id, targets.channel_id
+`
+
+// ChannelPageCursor is the stable keyset position for one visible-channel
+// traversal. It deliberately carries no visibility decision.
+type ChannelPageCursor struct {
+	Position int
+	Created  *time.Time
+	ID       string
+}
+
+const visibleChannelPageQuery = `
+	WITH targets AS (
+		SELECT c.id AS channel_id, c.position, c.created_at,
+		       p.id AS authority_id, p.type AS authority_type
+		FROM channels c
+		JOIN channels p
+		  ON p.id = COALESCE(c.linked_voice_channel_id, c.id)
+		 AND p.server_id = $1
+		 AND (c.linked_voice_channel_id IS NULL OR p.type = 'voice')
+		WHERE c.server_id = $1
+		  AND c.type IN ('text', 'bulletin', 'voice')
+		  AND p.type IN ('text', 'bulletin', 'voice')
+		  AND ($3::integer IS NULL OR c.position > $3 OR
+		       (c.position = $3 AND ((c.created_at IS NULL AND ($7::timestamptz IS NOT NULL OR c.id > $8))
+		        OR (c.created_at, c.id) > ($7, $8))))
+	)
+` + visibleChannelPermissionCTEs + `
+	SELECT targets.channel_id
+` + visibleChannelPermissionFrom + `
+` + visibleChannelPermissionWhere + `
+	ORDER BY targets.position ASC, targets.created_at ASC NULLS LAST, targets.channel_id ASC
+	LIMIT $9
 `
 
 // FilterUsers returns the subset of candidateUserIDs who are members of
@@ -343,6 +388,41 @@ func VisibleChannels(
 		}
 	}
 	return result, nil
+}
+
+// VisibleChannelPage selects one keyset page from the authorized channel
+// stream. Filtering happens before the look-ahead row, so hidden channels do
+// not affect its cursor or response shape.
+func VisibleChannelPage(
+	ctx context.Context,
+	q Queryer,
+	serverID, userID string,
+	after *ChannelPageCursor,
+	limit int,
+) ([]string, error) {
+	if limit < 1 {
+		return nil, errors.New("visible channel page limit must be positive")
+	}
+
+	var position, created, id any
+	if after != nil {
+		position, created, id = after.Position, after.Created, after.ID
+	}
+	return queryUserIDList(
+		ctx,
+		q,
+		visibleChannelPageQuery,
+		"query visible channel page",
+		serverID,
+		pq.Array([]string{userID}),
+		position,
+		Administrator,
+		ViewTextChannels,
+		ViewVoiceChannels,
+		created,
+		id,
+		limit,
+	)
 }
 
 func queryVisibleChannelsChunk(

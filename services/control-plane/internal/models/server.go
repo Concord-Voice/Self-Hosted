@@ -158,14 +158,17 @@ type MessageWithUser struct {
 	Message
 	// AuthorDeleted distinguishes the neutral retained-history attribution from
 	// a profile-backed author. Scoped legacy rows omit UserID.
-	AuthorDeleted bool                `json:"author_deleted,omitempty" db:"-"`
-	Username      string              `json:"username" db:"username"`
-	DisplayName   *string             `json:"display_name,omitempty" db:"display_name"`
-	AvatarURL     *string             `json:"avatar_url,omitempty" db:"avatar_url"`
-	ServerTag     *ServerTag          `json:"server_tag,omitempty" db:"-"`
-	Reactions     []ReactionSummary   `json:"reactions,omitempty"`
-	RepliedTo     *RepliedToSummary   `json:"replied_to,omitempty"`
-	Attachments   []AttachmentSummary `json:"attachments,omitempty"`
+	AuthorDeleted bool              `json:"author_deleted,omitempty" db:"-"`
+	Username      string            `json:"username" db:"username"`
+	DisplayName   *string           `json:"display_name,omitempty" db:"display_name"`
+	AvatarURL     *string           `json:"avatar_url,omitempty" db:"avatar_url"`
+	ServerTag     *ServerTag        `json:"server_tag,omitempty" db:"-"`
+	Reactions     []ReactionSummary `json:"reactions,omitempty"`
+	// ReactionsNextCursor continues a negotiated, bounded reaction summary for
+	// this message. Legacy summaries remain complete and omit this field.
+	ReactionsNextCursor *string             `json:"reactions_next_cursor,omitempty"`
+	RepliedTo           *RepliedToSummary   `json:"replied_to,omitempty"`
+	Attachments         []AttachmentSummary `json:"attachments,omitempty"`
 }
 
 // ServerInvite represents an invite code for joining a server

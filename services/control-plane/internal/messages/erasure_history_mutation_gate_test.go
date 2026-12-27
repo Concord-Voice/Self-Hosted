@@ -34,6 +34,8 @@ func checkHistoricalMutationDenials(t *testing.T, ts *testhelpers.TestServer, la
 	}{
 		{"reaction write", http.MethodPut, reactURL(messageID), emojiBody("👍")},
 		{"reaction read", http.MethodGet, reactURL(messageID), nil},
+		{"reaction summaries", http.MethodGet, reactURL(messageID) + "?page=v1", nil},
+		{"reactor list", http.MethodGet, reactURL(messageID) + "?page=v1&view=users&emoji=ok", nil},
 		{"pin", http.MethodPost, pinAPIMsg + messageID + pinPath, nil},
 		{"unpin", http.MethodDelete, pinAPIMsg + pinnedID + pinPath, nil},
 	} {

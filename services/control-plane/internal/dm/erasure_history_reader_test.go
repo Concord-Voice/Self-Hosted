@@ -67,7 +67,15 @@ func TestGetMessages_ErasureHistoryKeepsCiphertextWithoutDeletedAuthorIdentity(t
 	assert.False(t, hasUsername, "a departed author has no profile affordance")
 
 	assert.Empty(t, historyMessages(t, ts, later.AccessToken, conversationID), "a later participant cannot manufacture historical entitlement")
-	for _, endpoint := range []string{"list", "single"} {
+	for _, tc := range []struct {
+		viewer testhelpers.TestUser
+		unread int
+	}{{peer, 1}, {later, 0}} {
+		page := getConversationPage(t, ts, tc.viewer, "?page=v1&limit=1")
+		require.Len(t, page.Conversations, 1)
+		assert.Equal(t, tc.unread, page.Conversations[0].UnreadCount)
+	}
+	for _, endpoint := range []string{"list", "paged", "single"} {
 		preview := dmLastMessageJSON(t, ts, peer.AccessToken, conversationID, endpoint)
 		require.NotNil(t, preview, endpoint)
 		assert.Equal(t, "original-ciphertext", preview["content"], endpoint)
@@ -87,7 +95,7 @@ func TestGetMessages_ErasureHistoryPurgeDeniesAuthoredCiphertext(t *testing.T) {
 	admitDMHistoryItem(t, ts, author.ID, conversationID, messageID, "purge_authored", peer.ID)
 
 	assert.Empty(t, historyMessages(t, ts, peer.AccessToken, conversationID), "purge action denies every viewer the authored item")
-	for _, endpoint := range []string{"list", "single"} {
+	for _, endpoint := range []string{"list", "paged", "single"} {
 		assert.Nil(t, dmLastMessageJSON(t, ts, peer.AccessToken, conversationID, endpoint), endpoint)
 	}
 }

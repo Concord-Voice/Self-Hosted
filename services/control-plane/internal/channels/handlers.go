@@ -16,6 +16,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
@@ -261,6 +262,10 @@ func (h *Handler) ListChannels(c *gin.Context) {
 	}
 	if !isMember {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotMemberOfServer})
+		return
+	}
+
+	if h.serveChannelPage(c, serverID, userID) {
 		return
 	}
 
@@ -1307,6 +1312,8 @@ func (h *Handler) writeUpdateChannelError(c *gin.Context, err error) {
 	case mfaenforce.IsGateError(err):
 		// RS5 at channel scope, decided on the transaction.
 		mfaenforce.WriteError(c, h.log, err, writeChannelNotFound)
+	case errors.Is(err, rbac.ErrOverrideTargetLimit):
+		collection.LimitError(c, "channel_overrides", rbac.OverrideTargetLimit)
 	case errors.Is(err, rbac.ErrTemporaryChannelOverrideManaged):
 		c.JSON(http.StatusConflict, gin.H{"error": "Temporary move access is system-managed"})
 	case errors.Is(err, errChannelAuthoritySetChanged):
@@ -1858,6 +1865,11 @@ func (h *Handler) prepareSyncedChannelMoveTx(ctx context.Context, tx *sql.Tx, re
 	}
 	if protected {
 		return syncedChannelMoveState{}, rbac.ErrTemporaryChannelOverrideManaged
+	}
+	if id := request.target.groupID; id != nil && *id != "" {
+		if err := rbac.EnsureCategoryOverrideSyncCapacityTx(ctx, tx, *id); err != nil {
+			return syncedChannelMoveState{}, err
+		}
 	}
 	state.fenceIDs, err = rbac.LockLinkedChatsTx(ctx, tx, request.serverID, []string{request.channelID})
 	if err != nil {

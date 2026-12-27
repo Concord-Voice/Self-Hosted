@@ -16,7 +16,7 @@ BEGIN
     END IF;
 END $$;
 
--- Restore 271's validation state without scanning existing conversations.
+-- Restore 273's validation state without scanning existing conversations.
 -- The table stays locked throughout, and new writes still satisfy the check.
 ALTER TABLE dm_conversations
     DROP CONSTRAINT dm_conversations_creator_departure_state_ck;

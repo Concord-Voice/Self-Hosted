@@ -2,7 +2,7 @@
 -- sentinel. Activation needs a drained writer pool and a fresh inventory.
 SET LOCAL lock_timeout = '3s';
 
--- Run the existing-row scan after the column DDL in 271 has committed.
+-- Run the existing-row scan after the column DDL in 273 has committed.
 ALTER TABLE dm_conversations VALIDATE CONSTRAINT dm_conversations_creator_departure_state_ck;
 
 CREATE TABLE erasure_history_tracking (
