@@ -65,6 +65,7 @@ const (
 		FROM message_reactions mr
 		INNER JOIN users u ON mr.user_id = u.id
 		WHERE mr.message_id = $1 AND mr.emoji = $2
+		  AND erasure_history_can_read('channel', mr.message_id, $3::uuid)
 		ORDER BY mr.created_at ASC
 	`
 	messageReactionsByMessageSQL = `
@@ -72,6 +73,7 @@ const (
 		FROM message_reactions mr
 		INNER JOIN users u ON mr.user_id = u.id
 		WHERE mr.message_id = $1
+		  AND erasure_history_can_read('channel', mr.message_id, $2::uuid)
 		ORDER BY mr.emoji, mr.created_at ASC
 	`
 	messageReactionsForMessagesSQL = `
@@ -79,12 +81,14 @@ const (
 		FROM message_reactions mr
 		INNER JOIN users u ON mr.user_id = u.id
 		WHERE mr.message_id = ANY($1::uuid[])
+		  AND erasure_history_can_read('channel', mr.message_id, $2::uuid)
 		ORDER BY mr.message_id, mr.emoji, mr.created_at ASC
 	`
 	messageReactionSummariesPageSQL = `
 		SELECT mr.emoji, COUNT(*), BOOL_OR(mr.user_id = $2)
 		FROM message_reactions mr
 		WHERE mr.message_id = $1 AND ($3 = '' OR mr.emoji > $3)
+		  AND erasure_history_can_read('channel', mr.message_id, $2::uuid)
 		GROUP BY mr.emoji
 		ORDER BY mr.emoji ASC
 		LIMIT $4
@@ -107,6 +111,7 @@ var (
 			FROM dm_messages dm
 			INNER JOIN dm_participants dp ON dp.conversation_id = dm.conversation_id AND dp.user_id = $3
 			WHERE dm.id = $2
+			  AND erasure_history_can_read('dm', dm.id, $3::uuid)
 			` + purge.HiddenRangeFilter("dm", 3) + `)
 		ON CONFLICT (message_id, user_id, emoji) DO NOTHING
 	`
@@ -118,6 +123,7 @@ var (
 			AND dm.id = mr.message_id
 			AND dp.conversation_id = dm.conversation_id
 			AND dp.user_id = $2
+			AND erasure_history_can_read('dm', dm.id, $2::uuid)
 			` + purge.HiddenRangeFilter("dm", 2) + `
 	`
 	// dmMessageReactionSummarySQL is mutable only to let the post-commit
@@ -130,6 +136,7 @@ var (
 		INNER JOIN users u ON mr.user_id = u.id
 		INNER JOIN dm_messages dm ON dm.id = mr.message_id
 		WHERE mr.message_id = $1 AND mr.emoji = $2
+		  AND erasure_history_can_read('dm', dm.id, $3::uuid)
 		` + purge.HiddenRangeFilter("dm", 3) + `
 		ORDER BY mr.created_at ASC
 	`
@@ -138,6 +145,7 @@ var (
 		SELECT dm.id
 		FROM dm_messages dm
 		WHERE dm.id = $1 AND dm.conversation_id = $2
+		  AND erasure_history_can_read('dm', dm.id, $3::uuid)
 		` + purge.HiddenRangeFilter("dm", 3) + `
         FOR UPDATE OF dm
 	`
@@ -148,6 +156,7 @@ var (
 		INNER JOIN users u ON mr.user_id = u.id
 		INNER JOIN dm_messages dm ON dm.id = mr.message_id
 		WHERE mr.message_id = $1
+		  AND erasure_history_can_read('dm', dm.id, $2::uuid)
 		` + purge.HiddenRangeFilter("dm", 2) + `
 		ORDER BY mr.emoji, mr.created_at ASC
 	`
@@ -158,6 +167,7 @@ var (
 		INNER JOIN users u ON mr.user_id = u.id
 		INNER JOIN dm_messages dm ON dm.id = mr.message_id
 		WHERE mr.message_id = ANY($1::uuid[])
+		  AND erasure_history_can_read('dm', dm.id, $2::uuid)
 		` + purge.HiddenRangeFilter("dm", 2) + `
 		ORDER BY mr.message_id, mr.emoji, mr.created_at ASC
 	`
@@ -167,6 +177,7 @@ var (
 		FROM dm_message_reactions mr
 		INNER JOIN dm_messages dm ON dm.id = mr.message_id
 		WHERE mr.message_id = $1 AND ($3 = '' OR mr.emoji > $3)
+		  AND erasure_history_can_read('dm', dm.id, $2::uuid)
 		` + purge.HiddenRangeFilter("dm", 2) + `
 		GROUP BY mr.emoji
 		ORDER BY mr.emoji ASC
@@ -239,7 +250,8 @@ func (h *Handler) lookupMessageContext(c *gin.Context, messageID, userID string)
 		FROM messages m
 		INNER JOIN channels c ON m.channel_id = c.id
 		WHERE m.id = $1
-	`, messageID).Scan(&ctx.channelID, &ctx.serverID, &ctx.channelType, &ctx.isNSFW)
+		  AND erasure_history_can_read('channel', m.id, $2::uuid)
+	`, messageID, userID).Scan(&ctx.channelID, &ctx.serverID, &ctx.channelType, &ctx.isNSFW)
 	if err == nil {
 		// Check server membership.
 		var exists bool
@@ -271,6 +283,7 @@ func (h *Handler) lookupMessageContext(c *gin.Context, messageID, userID string)
 		FROM dm_messages dm
 		INNER JOIN dm_participants dp ON dp.conversation_id = dm.conversation_id AND dp.user_id = $2
 		WHERE dm.id = $1
+		  AND erasure_history_can_read('dm', dm.id, $2::uuid)
 		`+purge.HiddenRangeFilter("dm", 2)+`
 	`, messageID, userID).Scan(&ctx.conversationID)
 	if dmErr == sql.ErrNoRows {
@@ -634,7 +647,13 @@ func (h *Handler) buildDMReactionSummary(messageID, emoji, currentUserID string)
 }
 
 func (h *Handler) buildReactionSummaryWithQuery(query, messageID, emoji, currentUserID string) *models.ReactionSummary {
-	rows, err := h.db.Query(query, messageID, emoji)
+	args := []any{messageID, emoji}
+	// The DM broadcast aggregate has no viewer. The hub filters each
+	// recipient against the persisted item before delivery.
+	if currentUserID != "" {
+		args = append(args, currentUserID)
+	}
+	rows, err := h.db.Query(query, args...)
 	if err != nil {
 		h.log.Error("Failed to query reaction summary", "error", err)
 		return nil
@@ -725,7 +744,7 @@ func orderedReactionSummaries(summaryMap map[string]*models.ReactionSummary, ord
 	return reactions
 }
 
-// broadcastReaction sends a reaction event to all channel subscribers.
+// broadcastReaction sends a reaction event to authorized channel readers.
 func (h *Handler) broadcastReaction(channelID, messageID, emoji, userID, action string, summary *models.ReactionSummary) {
 	channelUUID, err := uuid.Parse(channelID)
 	if err != nil {
@@ -733,7 +752,7 @@ func (h *Handler) broadcastReaction(channelID, messageID, emoji, userID, action 
 	}
 	eventType, eventData := reactionEvent(messageID, emoji, userID, action, summary)
 	eventData["channel_id"] = channelID
-	h.hub.BroadcastToChannelAuthorized(channelUUID, websocket.OutgoingMessage{Type: eventType, Data: eventData})
+	h.hub.BroadcastChannelMessageMutation(channelUUID, messageID, websocket.OutgoingMessage{Type: eventType, Data: eventData})
 }
 
 func (h *Handler) broadcastDMReaction(conversationID, messageID, emoji, userID, action string, summary *models.ReactionSummary) {
@@ -831,7 +850,7 @@ func (h *Handler) getDMReactions(c *gin.Context, messageID, userID string) {
 }
 
 func (h *Handler) writeReactionsResponse(c *gin.Context, query, messageID, userID string) {
-	rows, err := h.db.Query(query, messageID)
+	rows, err := h.db.Query(query, messageID, userID)
 	h.writeReactionRowsResponse(c, rows, err, userID, "Failed to query reactions", "Error iterating reaction rows")
 }
 
@@ -864,26 +883,14 @@ func loadReactionsForMessages(db *sql.DB, messageIDs []string, currentUserID str
 
 // LoadDMReactionsForMessages batch-loads reaction summaries for DM messages.
 func LoadDMReactionsForMessages(db *sql.DB, messageIDs []string, currentUserID string) (map[string][]models.ReactionSummary, error) {
-	if len(messageIDs) == 0 {
-		return nil, nil
-	}
-	rows, err := db.Query(dmMessageReactionsForMessagesSQL, pq.Array(messageIDs), currentUserID)
-	if err != nil {
-		return nil, err
-	}
-	result, err := scanReactionsForMessages(rows, currentUserID)
-	if err != nil {
-		return nil, err
-	}
-	hydrateReactionMap(db, result)
-	return result, nil
+	return loadReactionsForMessagesWithQuery(db, dmMessageReactionsForMessagesSQL, messageIDs, currentUserID)
 }
 
 func loadReactionsForMessagesWithQuery(db *sql.DB, query string, messageIDs []string, currentUserID string) (map[string][]models.ReactionSummary, error) {
 	if len(messageIDs) == 0 {
 		return nil, nil
 	}
-	rows, err := db.Query(query, pq.Array(messageIDs))
+	rows, err := db.Query(query, pq.Array(messageIDs), currentUserID)
 	if err != nil {
 		return nil, err
 	}
@@ -1060,23 +1067,42 @@ func collectReplyToIDs(messages []models.MessageWithUser) []string {
 	return ids
 }
 
+func setReplyAuthor(s *models.RepliedToSummary, username, displayName sql.NullString, departed bool) {
+	if departed {
+		s.AuthorDeleted = true
+		if s.E2EEFormat == nil {
+			s.UserID = ""
+		}
+		s.Username = "Deleted account"
+		s.DisplayName = nil
+	} else {
+		s.Username = username.String
+		if displayName.Valid {
+			s.DisplayName = &displayName.String
+		}
+	}
+}
+
 // loadRepliedToForMessages batch-loads reply-to summaries for messages that have reply_to_id set.
 // Returns a map from the reply message's ID to its replied-to summary. Avoids N+1 queries.
 // Replies whose reply_to_id is nil are ignored. If a replied-to message cannot be found
 // (e.g. it no longer exists or a load error occurred), that reply will not have an entry
 // in the returned map.
-func loadRepliedToForMessages(db *sql.DB, messages []models.MessageWithUser) (map[string]*models.RepliedToSummary, error) {
+func loadRepliedToForMessages(db *sql.DB, messages []models.MessageWithUser, viewerID string) (map[string]*models.RepliedToSummary, error) {
 	replyIDs := collectReplyToIDs(messages)
 	if len(replyIDs) == 0 {
 		return nil, nil
 	}
 
 	rows, err := db.Query(`
-		SELECT m.id, m.user_id, u.username, u.display_name, m.content, m.key_version, m.e2ee_format
+		SELECT m.id, COALESCE(m.user_id::text,''), u.username, u.display_name, m.content, m.key_version, m.e2ee_format,
+		       erasure_history_departed('channel', m.id)
 		FROM messages m
-		INNER JOIN users u ON m.user_id = u.id
+		LEFT JOIN users u ON m.user_id = u.id AND NOT erasure_history_departed('channel', m.id)
 		WHERE m.id = ANY($1::uuid[])
-	`, pq.Array(replyIDs))
+		  AND erasure_history_can_read('channel', m.id, $2::uuid)
+		  AND (u.id IS NOT NULL OR erasure_history_departed('channel', m.id))
+	`, pq.Array(replyIDs), viewerID)
 	if err != nil {
 		return nil, err
 	}
@@ -1085,10 +1111,13 @@ func loadRepliedToForMessages(db *sql.DB, messages []models.MessageWithUser) (ma
 	summaries := make(map[string]*models.RepliedToSummary)
 	for rows.Next() {
 		var s models.RepliedToSummary
-		if err := rows.Scan(&s.ID, &s.UserID, &s.Username, &s.DisplayName, &s.Content, &s.KeyVersion, &s.E2EEFormat); err != nil {
+		var username, displayName sql.NullString
+		var departed bool
+		if err := rows.Scan(&s.ID, &s.UserID, &username, &displayName, &s.Content, &s.KeyVersion, &s.E2EEFormat, &departed); err != nil {
 			log.Printf("Failed to scan replied-to summary row: %v", err)
 			continue
 		}
+		setReplyAuthor(&s, username, displayName, departed)
 		summaries[s.ID] = &s
 	}
 	if err := rows.Err(); err != nil {

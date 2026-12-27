@@ -614,6 +614,7 @@ type channelDeliveryRecipient struct {
 }
 
 type channelDeliveryRequest struct {
+	historyMessageID                 uuid.UUID
 	kind                             channelDeliveryKind
 	serverID                         uuid.UUID
 	channelID                        uuid.UUID
@@ -2570,7 +2571,7 @@ func (h *Hub) dispatchChannelDelivery(req channelDeliveryRequest) bool {
 		return true
 	}
 	if (req.viewPerm == 0 && !req.requireChannelViewAuth && !req.snapshotMode && req.channelListEvent == nil && req.senderGateUserID == uuid.Nil) || req.serverID == uuid.Nil {
-		if req.senderGateUserID != uuid.Nil {
+		if req.senderGateUserID != uuid.Nil || req.historyMessageID != uuid.Nil {
 			return true
 		}
 		h.handleChannelDeliveryResult(allowAllChannelDelivery(req))
@@ -3075,8 +3076,9 @@ func (h *Hub) checkChannelDeliveryPermissionsContext(
 	result.authzState = authzState
 	decisions, hadFailure := h.checkChannelDeliveryRecipients(ctx, req, checker)
 	decisions, nsfwFailure := h.maybeApplyNSFWDeliveryFilter(ctx, req, decisions)
+	decisions, historyErr := h.filterHistoryDelivery(ctx, req, decisions)
 	result.decisions = decisions
-	if hadFailure || nsfwFailure {
+	if hadFailure || nsfwFailure || historyErr != nil {
 		result.retryableDependency = true
 		h.completeSecurityEventProbeFailure(permissionProbe)
 	}
@@ -5192,6 +5194,7 @@ func (h *Hub) handleBroadcast(msg BroadcastMessage) {
 		data:             messageData,
 		recipients:       recipients,
 		senderGateUserID: msg.SenderGateUserID,
+		historyMessageID: msg.historyMessageID,
 	})
 }
 
@@ -6871,7 +6874,8 @@ func visibleDMMessageDeliveryRecipients(
 			SELECT dp.user_id
 			FROM dm_participants dp
 			JOIN dm_messages m ON m.id = $2 AND m.conversation_id = dp.conversation_id
-			WHERE dp.conversation_id = $1 AND dp.user_id = ANY($3::uuid[])`+
+			WHERE dp.conversation_id = $1 AND dp.user_id = ANY($3::uuid[])
+			  AND erasure_history_can_read('dm', m.id, dp.user_id)`+
 			dmvisibility.HiddenRangeFilterForViewerExpr("m", "dp.user_id"),
 			conversationID, source.messageID, uuidArrayParam(userIDs))
 	} else if source.isDeleted() {

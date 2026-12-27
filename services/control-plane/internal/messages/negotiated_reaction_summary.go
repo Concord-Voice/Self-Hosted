@@ -49,8 +49,8 @@ func (h *Handler) enrichNegotiatedMessages(ctx context.Context, messages []model
 			messages[i].ReactionsNextCursor = &cursor
 		}
 	}
-	h.attachRepliedTo(messages)
-	h.attachAttachments(messages)
+	h.attachRepliedTo(messages, userID)
+	h.attachAttachments(messages, userID)
 	return nil
 }
 

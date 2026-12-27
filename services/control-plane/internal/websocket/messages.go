@@ -86,6 +86,8 @@ type BroadcastMessage struct {
 	// subscription maps), so callers only set the flag — never ServerID /
 	// ViewPermission directly for this path.
 	RequireViewAuth bool
+	// Server-supplied source for a persisted pin or reaction event.
+	historyMessageID uuid.UUID
 
 	// SenderGateUserID, when non-nil, causes the delivery worker to re-verify
 	// the sender's membership, timeout, VIEW, and SEND permissions (uncached)

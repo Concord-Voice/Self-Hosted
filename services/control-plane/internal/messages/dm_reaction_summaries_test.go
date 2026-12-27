@@ -26,6 +26,6 @@ func TestNegotiatedDMReactionSummaryUsesFullSharedVisibilityPredicate(t *testing
 	require.True(t, found, "summary statement must group after its visibility predicate")
 
 	actual := normalizeReactionSummarySQL(predicate)
-	want := normalizeReactionSummarySQL(purge.HiddenRangeFilter("dm", 2))
+	want := normalizeReactionSummarySQL("AND erasure_history_can_read('dm', dm.id, $2::uuid)" + purge.HiddenRangeFilter("dm", 2))
 	assert.Equal(t, want, actual, "the negotiated static summary query must retain the full shared DM visibility predicate")
 }

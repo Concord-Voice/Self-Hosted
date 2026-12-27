@@ -178,7 +178,13 @@ func (h *Handler) lockChannelMessageMutationWithOptionsTx(c *gin.Context, tx *sq
 		return "", "", "", false
 	}
 	var lockedMessageID string
-	if err := tx.QueryRowContext(c.Request.Context(), `SELECT id FROM messages WHERE id = $1 AND channel_id = $2 FOR UPDATE`, messageID, channelID).Scan(&lockedMessageID); err != nil {
+	if err := tx.QueryRowContext(c.Request.Context(), `
+		SELECT id
+		FROM messages
+		WHERE id = $1 AND channel_id = $2
+		  AND erasure_history_can_read('channel', id, $3::uuid)
+		FOR UPDATE
+	`, messageID, channelID, userID).Scan(&lockedMessageID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			c.JSON(http.StatusNotFound, gin.H{"error": errMsgMessageNotFound})
 		} else {
@@ -339,6 +345,7 @@ func (h *Handler) pinDMMessage(c *gin.Context, messageID, userID, conversationID
 		SET pinned_at = NOW(), pinned_by = $1, updated_at = NOW(),
 		    `+expiration.ConversationPinHoldAssignments+`
 		WHERE dm.id = $2 AND dm.conversation_id = $3 AND dm.pinned_at IS NULL
+		  AND erasure_history_can_read('dm', dm.id, $1::uuid)
 		  AND EXISTS (
 			  SELECT 1 FROM dm_participants dp
 			  WHERE dp.conversation_id = dm.conversation_id AND dp.user_id = $1
@@ -363,6 +370,7 @@ func (h *Handler) pinDMMessage(c *gin.Context, messageID, userID, conversationID
 			SELECT dm.pinned_at, dm.pinned_by
 			FROM dm_messages dm
 			WHERE dm.id = $1 AND dm.conversation_id = $3
+			  AND erasure_history_can_read('dm', dm.id, $2::uuid)
 			  AND EXISTS (
 				  SELECT 1 FROM dm_participants dp
 				  WHERE dp.conversation_id = dm.conversation_id AND dp.user_id = $2
@@ -496,7 +504,7 @@ func (h *Handler) broadcastUnpin(channelID, messageID string) {
 		h.log.Warn("Skipped the unpin broadcast for an unparseable channel ID", "error", parseErr)
 		return
 	}
-	h.hub.BroadcastToChannelAuthorized(channelUUID, websocket.OutgoingMessage{
+	h.hub.BroadcastChannelMessageMutation(channelUUID, messageID, websocket.OutgoingMessage{
 		Type: "message_unpinned",
 		Data: map[string]interface{}{
 			"message_id": messageID,
@@ -517,6 +525,7 @@ func (h *Handler) unpinDMMessage(c *gin.Context, messageID, conversationID strin
 		UPDATE dm_messages dm SET pinned_at = NULL, pinned_by = NULL, updated_at = NOW(),
 		    `+expiration.UnpinReleaseAssignments+`
 		WHERE dm.id = $1 AND dm.conversation_id = $3 AND dm.pinned_at IS NOT NULL
+		  AND erasure_history_can_read('dm', dm.id, $2::uuid)
 		  AND EXISTS (
 			  SELECT 1 FROM dm_participants dp
 			  WHERE dp.conversation_id = dm.conversation_id AND dp.user_id = $2
@@ -543,6 +552,7 @@ func (h *Handler) unpinDMMessage(c *gin.Context, messageID, conversationID strin
 			SELECT dm.pinned_at
 			FROM dm_messages dm
 			WHERE dm.id = $1 AND dm.conversation_id = $3
+			  AND erasure_history_can_read('dm', dm.id, $2::uuid)
 			  AND EXISTS (
 				  SELECT 1 FROM dm_participants dp
 				  WHERE dp.conversation_id = dm.conversation_id AND dp.user_id = $2
@@ -628,14 +638,18 @@ func (h *Handler) GetChannelPins(c *gin.Context) {
 	}
 
 	rows, err := h.db.Query(`
-		SELECT m.id, m.channel_id, m.user_id, m.content, m.key_version, m.e2ee_format,
-		       m.embeds_suppressed, m.reply_to_id, m.pinned_at, m.pinned_by, m.edited_at, m.expires_at, m.created_at, m.updated_at,
-		       u.username, u.display_name, u.avatar_url
+		SELECT m.id, m.channel_id, COALESCE(m.user_id::text,''), m.content, m.key_version, m.e2ee_format,
+		       m.embeds_suppressed, CASE WHEN erasure_history_can_read('channel', m.reply_to_id, $2::uuid)
+                THEN m.reply_to_id END, m.pinned_at, m.pinned_by, m.edited_at, m.expires_at, m.created_at, m.updated_at,
+		       u.username, u.display_name, u.avatar_url,
+		       erasure_history_departed('channel', m.id)
 		FROM messages m
-		INNER JOIN users u ON m.user_id = u.id
+		LEFT JOIN users u ON m.user_id = u.id AND NOT erasure_history_departed('channel', m.id)
 		WHERE m.channel_id = $1 AND m.pinned_at IS NOT NULL
+		  AND erasure_history_can_read('channel', m.id, $2::uuid)
+		  AND (u.id IS NOT NULL OR erasure_history_departed('channel', m.id))
 		ORDER BY m.pinned_at DESC
-	`, channelID)
+	`, channelID, userID)
 	if err != nil {
 		h.log.Error(errMsgFetchPinsFailed, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFetchPinsFailed})
@@ -646,15 +660,18 @@ func (h *Handler) GetChannelPins(c *gin.Context) {
 	messages := []models.MessageWithUser{}
 	for rows.Next() {
 		var msg models.MessageWithUser
+		var username, displayName, avatarURL sql.NullString
+		var departed bool
 		scanErr := rows.Scan(
 			&msg.ID, &msg.ChannelID, &msg.UserID, &msg.Content, &msg.KeyVersion, &msg.E2EEFormat,
 			&msg.EmbedsSuppressed, &msg.ReplyToID, &msg.PinnedAt, &msg.PinnedBy, &msg.EditedAt,
-			&msg.ExpiresAt, &msg.CreatedAt, &msg.UpdatedAt, &msg.Username, &msg.DisplayName, &msg.AvatarURL,
+			&msg.ExpiresAt, &msg.CreatedAt, &msg.UpdatedAt, &username, &displayName, &avatarURL, &departed,
 		)
 		if scanErr != nil {
 			h.log.Error("Failed to scan pinned message row", "error", scanErr)
 			continue
 		}
+		applyMessageAuthorProjection(&msg, username, displayName, avatarURL, departed)
 		messages = append(messages, msg)
 	}
 	if err := rows.Err(); err != nil {
@@ -680,7 +697,7 @@ func (h *Handler) GetChannelPins(c *gin.Context) {
 type dmPinnedMessage struct {
 	ID             string     `json:"id"`
 	ConversationID string     `json:"conversation_id"`
-	UserID         string     `json:"user_id"`
+	UserID         string     `json:"user_id,omitempty"`
 	Content        string     `json:"content"`
 	Type           string     `json:"type"`
 	KeyVersion     int        `json:"key_version"`
@@ -699,13 +716,14 @@ type dmPinnedMessage struct {
 	Attachments         []models.AttachmentSummary `json:"attachments,omitempty"`
 	Reactions           []models.ReactionSummary   `json:"reactions,omitempty"`
 	ReactionsNextCursor *string                    `json:"reactions_next_cursor,omitempty"`
+	AuthorDeleted       bool                       `json:"author_deleted,omitempty"`
 }
 
 // attachDMPinAttachments batch-loads and attaches file attachment summaries to
 // pinned DM messages, as enrichMessages does for a channel's pins. A failed
 // load is logged and the pins are returned without attachments: the same
 // degrade as the channel branch and the DM message list.
-func (h *Handler) attachDMPinAttachments(pinned []dmPinnedMessage) {
+func (h *Handler) attachDMPinAttachments(pinned []dmPinnedMessage, viewerID string) {
 	if len(pinned) == 0 {
 		return
 	}
@@ -713,7 +731,7 @@ func (h *Handler) attachDMPinAttachments(pinned []dmPinnedMessage) {
 	for i, m := range pinned {
 		messageIDs[i] = m.ID
 	}
-	attachmentMap, err := LoadDMAttachmentsForMessages(h.db, messageIDs)
+	attachmentMap, err := LoadDMAttachmentsForMessagesForViewer(h.db, messageIDs, viewerID)
 	if err != nil {
 		h.log.Error("Failed to load pinned DM attachments", "error", err)
 		return
@@ -722,6 +740,25 @@ func (h *Handler) attachDMPinAttachments(pinned []dmPinnedMessage) {
 		if attachments, ok := attachmentMap[pinned[i].ID]; ok {
 			pinned[i].Attachments = attachments
 		}
+	}
+}
+
+// setAuthor keeps the authenticated sender ID only when the format needs it.
+func (m *dmPinnedMessage) setAuthor(username, displayName, avatarURL sql.NullString, departed bool) {
+	if departed {
+		m.AuthorDeleted = true
+		if m.E2EEFormat == nil {
+			m.UserID = ""
+		}
+		m.Username = "Deleted account"
+		return
+	}
+	m.Username = username.String
+	if displayName.Valid {
+		m.DisplayName = &displayName.String
+	}
+	if avatarURL.Valid {
+		m.AvatarURL = &avatarURL.String
 	}
 }
 
@@ -760,12 +797,15 @@ func (h *Handler) getDMConversationPins(c *gin.Context, conversationID, userID s
 	//nolint:gosec // G202: concatenated fragment is a compile-time constant; all values parameterized
 	// nosemgrep: go.lang.security.audit.database.string-formatted-query.string-formatted-query,concord-go-sql-sprintf
 	rows, err := h.db.Query(`
-		SELECT dm.id, dm.conversation_id, dm.user_id, dm.content, dm.type, dm.key_version, dm.e2ee_format,
+		SELECT dm.id, dm.conversation_id, COALESCE(dm.user_id::text,''), dm.content, dm.type, dm.key_version, dm.e2ee_format,
 		       dm.pinned_at, dm.pinned_by, dm.edited_at, dm.expires_at, dm.created_at, dm.updated_at,
-		       u.username, u.display_name, u.avatar_url
+		       u.username, u.display_name, u.avatar_url,
+		       erasure_history_departed('dm', dm.id)
 		FROM dm_messages dm
-		INNER JOIN users u ON dm.user_id = u.id
+		LEFT JOIN users u ON dm.user_id = u.id AND NOT erasure_history_departed('dm', dm.id)
 		WHERE dm.conversation_id = $1 AND dm.pinned_at IS NOT NULL
+		  AND erasure_history_can_read('dm', dm.id, $2::uuid)
+		  AND (u.id IS NOT NULL OR erasure_history_departed('dm', dm.id))
 		  AND EXISTS (SELECT 1 FROM dm_participants dp WHERE dp.conversation_id = dm.conversation_id AND dp.user_id = $2)
 		`+purge.HiddenRangeFilter("dm", 2)+`
 		ORDER BY dm.pinned_at DESC
@@ -780,16 +820,19 @@ func (h *Handler) getDMConversationPins(c *gin.Context, conversationID, userID s
 	pinned := []dmPinnedMessage{}
 	for rows.Next() {
 		var m dmPinnedMessage
+		var username, displayName, avatarURL sql.NullString
+		var departed bool
 		if scanErr := rows.Scan(
 			&m.ID, &m.ConversationID, &m.UserID, &m.Content, &m.Type, &m.KeyVersion, &m.E2EEFormat,
 			&m.PinnedAt, &m.PinnedBy, &m.EditedAt, &m.ExpiresAt, &m.CreatedAt, &m.UpdatedAt,
-			&m.Username, &m.DisplayName, &m.AvatarURL,
+			&username, &displayName, &avatarURL, &departed,
 		); scanErr != nil {
 			// A short list with a 200 would misreport the pin count.
 			h.log.Error("Failed to scan pinned DM message row", "error", scanErr)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFetchPinsFailed})
 			return
 		}
+		m.setAuthor(username, displayName, avatarURL, departed)
 		pinned = append(pinned, m)
 	}
 	if err := rows.Err(); err != nil {
@@ -798,7 +841,7 @@ func (h *Handler) getDMConversationPins(c *gin.Context, conversationID, userID s
 		return
 	}
 
-	h.attachDMPinAttachments(pinned)
+	h.attachDMPinAttachments(pinned, userID)
 	if reactionSummary {
 		if err := h.attachNegotiatedDMPinReactions(c.Request.Context(), pinned, userID); err != nil {
 			h.log.Error("load DM pin reaction summaries", "error", err)
@@ -830,7 +873,7 @@ func (h *Handler) broadcastPin(channelID, messageID string, pinnedAt time.Time, 
 		},
 	}
 	if authorized {
-		h.hub.BroadcastToChannelAuthorized(channelUUID, msg)
+		h.hub.BroadcastChannelMessageMutation(channelUUID, messageID, msg)
 	} else {
 		h.hub.BroadcastToChannel(channelUUID, msg)
 	}
