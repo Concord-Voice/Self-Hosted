@@ -171,7 +171,7 @@ func TestOpenHostAuditKeepsTrustedLegacyState(t *testing.T) {
 	restarted, err := openHostAudit(current, legacy, testOwnerUID(), root)
 	require.NoError(t, err)
 	require.Equal(t, legacy, restarted.path)
-	got, err := os.ReadFile(admission)
+	got, err := os.ReadFile(filepath.Clean(admission))
 	require.NoError(t, err)
 	require.Equal(t, "1798329600000000000\n", string(got))
 }
@@ -206,7 +206,7 @@ func TestOpenHostAuditRefusesUnsafeExistingLegacyBoundary(t *testing.T) {
 	current := trustedAuditPath(t, root, "var-lib")
 	legacy := trustedAuditPath(t, root, "var-log/concord-security")
 	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(legacy), "backup-last-admitted"), []byte("state"), 0o600))
-	require.NoError(t, os.Chmod(filepath.Dir(legacy), 0o770))
+	require.NoError(t, os.Chmod(filepath.Dir(legacy), 0o770)) //nolint:gosec // Deliberately group-writable test directory.
 
 	_, err := openHostAudit(current, legacy, testOwnerUID(), root)
 	require.ErrorContains(t, err, "unsafe host-agent audit directory")
