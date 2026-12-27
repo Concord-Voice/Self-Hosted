@@ -357,6 +357,9 @@ func TestServerStepUpBeginPassesAgentRefusalsThrough(t *testing.T) {
 		{http.StatusTooManyRequests, "backup_rate_limited", AuditFailure},
 		{http.StatusConflict, "update_downgrade_refused", AuditFailure},
 		{http.StatusConflict, "running_version_unknown", AuditFailure},
+		{http.StatusConflict, "update_requires_checkout", AuditFailure},
+		{http.StatusConflict, "update_requires_signers", AuditFailure},
+		{http.StatusConflict, "update_check_failed", AuditFailure},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			sock, calls := recordingAgent(t, tc.status, `{"error":"`+tc.code+`"}`)

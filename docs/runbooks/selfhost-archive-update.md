@@ -11,6 +11,14 @@ The migration-bearing v0.3.0 upgrade and its paired backup and restore remain un
 
 `concord-selfhost update --to TAG` is the separate
 [Git-checkout update command](selfhost-backup-restore.md#updating-to-a-release-tag).
+It works only from a trusted Git checkout with configured release keys. The
+Host Agent checks those local requirements before WebAuthn authorization or
+backup admission.
+
+A package or extracted archive has no supported automated `update` route.
+Use this runbook for a manually verified archive transition. It does not add
+an archive-update action to the Host Agent or the Admin Console.
+
 The archive procedure uses the official build attestations for both packages
 and keeps the installed Compose project at its original path.
 

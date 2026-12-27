@@ -36,6 +36,16 @@ and the caller polls the job:
 | `restore` | `{"archive":"concord-backup-<UTC>.tar.gz"}` | `restore <backups>/<archive> --confirm --json` |
 | `update` | `{"tag":"vX.Y.Z"}` | `update --to <tag> --confirm --json` (signed tags only) |
 
+#### Update eligibility
+
+Before the Host Agent starts authorization, it runs the wrapper's fixed local update check. The check does not use the requested tag. It checks that the installation is the root of a Git checkout and that `release-signers` contains a readable SSH key. Only signature verification at update time can authorize a tag.
+
+A package or archive installation has no supported Host Agent update. The Host Agent returns 409 `update_requires_checkout`. Use the verified archive procedure in [Self-host archive update and recovery](selfhost-archive-update.md) for that installation.
+
+A checkout with an empty or comment-only `release-signers` file returns 409 `update_requires_signers`. Obtain trusted release keys through the release-publisher process. Do not create trust from the requested tag, remote response, or downloaded archive.
+
+An unreadable, old, or failed local check returns 409 `update_check_failed`. Repair the local installation or use the documented archive procedure. An initial refusal prevents the WebAuthn prompt. The agent checks again before it consumes the proof and at job admission. A refusal at any of these checks does not create a job or consume the hourly backup interval. A later backup remains available unless an earlier backup or update already used that interval.
+
 - Only one write runs at a time; another gets 409 `write_in_progress`.
   Reads keep working while it runs. The lock covers only the agent: do not
   run `concord-selfhost` by hand while the console runs a write.
@@ -47,8 +57,9 @@ and the caller polls the job:
   takes only a tag shaped like `vX.Y.Z`; the CLI then refuses any tag that is
   not signed by a release key. Any other field, a body on an action that
   takes none, or a body over 1 KiB gets 400.
-- `update` never moves the host to an older release. The agent compares the
-  tag with the install's `VERSION` file and refuses an older tag with 409
+- `update` checks local eligibility before authorization and admission. It
+  never moves the host to an older release. The agent compares the tag with
+  the install's `VERSION` file and refuses an older tag with 409
   `update_downgrade_refused`. If it cannot read `VERSION`, it refuses with
   409 `running_version_unknown`. To roll back on purpose, run
   `concord-selfhost` as root on the host (see [Break-glass](#break-glass)).
@@ -122,7 +133,8 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
    credential; the control plane cannot substitute a credential from its
    database.
 2. The console sends the normalized action and, for update or restore, its
-   tag or archive to begin the ceremony. The agent returns a one-use handle
+   tag or archive to begin the ceremony. For an update, the Host Agent checks
+   eligibility before it issues the challenge. The agent returns a one-use handle
    and assertion options. The handle is bound to that administrator, action
    and exact arguments as the agent recorded them at begin time, expires after
    two minutes, and is spent before the assertion is checked. A retry always
@@ -145,8 +157,10 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
    the row says `"may_have_started": true`; check `/server/jobs`. Unlike
    reads, these rows also emit a privileged-action security event.
 5. Refusals: 403 `stepup_required`, `stepup_failed` or `stepup_unavailable`
-   (no enrolled key), 400 `invalid_request`, 404 `unknown_action`, 503
-   `audit_unavailable` or `agent_unavailable`, 500 `internal_error`. The
+   (no enrolled key), 400 `invalid_request`, 404 `unknown_action`, 409
+   `update_requires_checkout`, `update_requires_signers`, or
+   `update_check_failed`, 503 `audit_unavailable` or `agent_unavailable`,
+   500 `internal_error`. The
    agent's own refusals (for example 409 `write_in_progress`) pass through
    with its code; anything else from the agent becomes 502 `agent_error`. Job
    polls answer 400 `invalid_request`, 404 `unknown_job`, 502 `agent_error`

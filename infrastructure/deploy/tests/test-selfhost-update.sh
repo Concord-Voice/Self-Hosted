@@ -67,6 +67,32 @@ refuse() { # LABEL SIGNERS ARGS...
   fi
 }
 
+check_local() {
+  local expected="$1" signers="$2" actual
+  if actual="$(run_update "$signers" 0 --check)" && [[ "$actual" == "$expected" && ! -s "$WORK/calls" ]]; then
+    pass "local eligibility reports $expected without backup or startup"
+  else
+    fail "expected $expected, got $actual"
+  fi
+}
+
+fixture
+check_local ready "$WORK/signers"
+check_local update_requires_signers "$WORK/empty-signers"
+printf 'release@concord ssh-ed25519 invalid\n' >"$WORK/invalid-signers"
+check_local update_requires_signers "$WORK/invalid-signers"
+printf 'release@concord namespaces="git" %s\n' "$(cat "$WORK/release.pub")" >"$WORK/scoped-signers"
+check_local ready "$WORK/scoped-signers"
+refuse "a check mixed with write arguments" "$WORK/signers" --check --to v1.1.0 --confirm
+head_is v1.0.0 || fail "eligibility changed the installation"
+if g -C "$ROOT" show-ref --verify --quiet refs/concord-update/candidate; then fail "eligibility fetched a tag"; fi
+g -C "$ROOT" worktree add --quiet --detach "$WORK/linked" HEAD
+ROOT="$WORK/linked" check_local ready "$WORK/signers"
+mkdir "$ROOT/archive"
+ROOT="$ROOT/archive" check_local update_requires_checkout "$WORK/signers"
+mkdir "$WORK/package"
+ROOT="$WORK/package" check_local update_requires_checkout "$WORK/empty-signers"
+
 fixture
 refuse "a malformed tag" "$WORK/signers" --to 'v1.1.0;rm' --confirm
 refuse "without --confirm" "$WORK/signers" --to v1.1.0
