@@ -101,9 +101,9 @@ The acceptance run used bundled storage. If you choose your own S3-compatible st
 
 ### Check media startup
 
-On a fresh start and after a restore, the wrapper uses GNU Coreutils
+When you run `concord-selfhost up` or restore a backup, the wrapper uses GNU Coreutils
 `timeout` to limit the media-plane Compose start to 210 seconds. It allows
-10 seconds for termination and up to 12 seconds for two diagnostic queries.
+10 seconds for termination and up to 6 seconds for a status query.
 This limit applies to that start step. It excludes image builds, the rest
 of the restore and separate readiness checks. Docker can continue work after
 the client exits. Check the container state before you retry.
@@ -116,7 +116,7 @@ the client exits. Check the container state before you retry.
 - **Unavailable** means the wrapper could not confirm the state or UDP bindings.
   Check the Docker service and access to its socket.
 
-The reported UDP range comes from the container configuration. It does not
+The reported UDP range comes from the resolved Compose configuration. It does not
 prove that Docker finished binding the ports. Keep UDP 40000-41999 for media
 and UDP 49152-49252 for TURN. A test call with fewer ports does not establish
 capacity or a safe minimum for your host. Keep signaling on loopback and

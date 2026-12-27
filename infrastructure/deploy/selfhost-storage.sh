@@ -4,11 +4,12 @@
 unset SELFHOST_STORAGE_MODE_RESOLVED SELFHOST_STORAGE_PROJECT_ROOT \
   SELFHOST_STORAGE_PROJECT_NAME SELFHOST_STORAGE_COMPOSE_ARGS \
   SELFHOST_STORAGE_MINIO_IDS SELFHOST_STORAGE_TRUSTED_IMAGE SELFHOST_STORAGE_IMAGE \
-  SELFHOST_STORAGE_AGENT_GID
+  SELFHOST_STORAGE_AGENT_GID SELFHOST_MEDIA_UDP
 SELFHOST_STORAGE_MODE_RESOLVED=''
 SELFHOST_STORAGE_PROJECT_ROOT=''
 SELFHOST_STORAGE_PROJECT_NAME=''
 SELFHOST_STORAGE_COMPOSE_ARGS=()
+SELFHOST_MEDIA_UDP=''
 SELFHOST_STORAGE_MINIO_IDS=()
 SELFHOST_STORAGE_TRUSTED_IMAGE=''
 SELFHOST_STORAGE_AGENT_GID=''
@@ -23,11 +24,12 @@ _selfhost_storage_clear_resolution() {
   SELFHOST_STORAGE_PROJECT_ROOT=''
   SELFHOST_STORAGE_PROJECT_NAME=''
   SELFHOST_STORAGE_COMPOSE_ARGS=()
+  SELFHOST_MEDIA_UDP=''
   SELFHOST_STORAGE_MINIO_IDS=()
   SELFHOST_STORAGE_AGENT_GID=''
   export -n SELFHOST_STORAGE_MODE_RESOLVED SELFHOST_STORAGE_PROJECT_ROOT \
     SELFHOST_STORAGE_PROJECT_NAME SELFHOST_STORAGE_COMPOSE_ARGS SELFHOST_STORAGE_MINIO_IDS \
-    SELFHOST_STORAGE_AGENT_GID
+    SELFHOST_STORAGE_AGENT_GID SELFHOST_MEDIA_UDP
 }
 
 _selfhost_storage_root() {
@@ -35,7 +37,7 @@ _selfhost_storage_root() {
   (cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
 }
 
-# Only validated mode/identity/IDs/verdicts leave this data boundary. Credentials
+# Only validated mode/identity/IDs/port numbers/verdicts leave this data boundary. Credentials
 # enter through stdin (or the sanctioned file), never argv or exported variables.
 # Reader and installer validation share this single validator and endpoint parser.
 _selfhost_storage_data() {
@@ -222,6 +224,20 @@ try:
         model = json.load(sys.stdin)
         require(isinstance(model, dict))
         print(project_name(model.get("name")))
+    elif operation == "media-udp":
+        ports = set()
+        for item in json.load(sys.stdin)["services"]["media-plane"]["ports"]:
+            require(isinstance(item, dict))
+            if item.get("protocol") != "udp":
+                continue
+            published = str(item["published"])
+            require(re.fullmatch(r"[0-9]{1,5}(-[0-9]{1,5})?", published))
+            ends = published.split("-")
+            first, last = int(ends[0]), int(ends[-1])
+            require(0 < first <= last <= 65535)
+            ports.update(range(first, last + 1))
+        require(ports and len(ports) == max(ports) - min(ports) + 1)
+        print(f"{min(ports)}-{max(ports)}")
     elif operation in ("ids", "volumes"):
         values = sys.stdin.read().splitlines()
         pattern = r"[0-9a-f]{12,64}" if operation == "ids" else r"[A-Za-z0-9][A-Za-z0-9_.-]*"
@@ -405,6 +421,9 @@ selfhost_storage_resolve() {
     _selfhost_storage_refuse 'selfhost-storage: model resolution refused'
     return 1
   fi
+  # Docker inspect may block while the daemon publishes ports. Keep only the
+  # validated range from this project's resolved model for diagnostics.
+  SELFHOST_MEDIA_UDP="$(printf '%s' "$model" | _selfhost_storage_data media-udp)" || SELFHOST_MEDIA_UDP=''
 }
 
 selfhost_storage_select_image() {
@@ -445,43 +464,25 @@ except OSError:
 }
 
 # A Compose readiness timeout starts too late to bound Docker port publishing.
-# Request only state and port bindings. Never echo Docker or application output.
+# Read the state separately. Never echo Docker or application output.
 _selfhost_storage_media_failure() {
-  local result="$1" row state=unknown metadata='' reason='start failed'
+  local result="$1" state reason='start failed' phase
   case "$result" in
     124|137) reason='startup deadline reached (210s)' ;;
   esac
-  # Inspect can block during port publication while ps still reports Created.
-  if row="$(timeout --kill-after=1s 5s docker ps --all --no-trunc \
-      --filter "label=com.docker.compose.project=$SELFHOST_STORAGE_PROJECT_NAME" \
-      --filter label=com.docker.compose.service=media-plane \
-      --format '{{.ID}} {{.State}}' 2>/dev/null)" && [[ "$row" =~ ^[a-f0-9]{64}\ [a-z]+$ ]]; then
-    state="${row#* }"
-    metadata="$(timeout --kill-after=1s 5s docker inspect --format \
-      '{{json .HostConfig.PortBindings}}' "${row%% *}" 2>/dev/null)" || metadata=''
-  fi
-  python3 -c '
-import json, sys
-
-state, _, raw = sys.stdin.read().partition(" ")
-phases = {
-    "created": "Created. Check Docker port publication, free memory and process limits",
-    "running": "Running. Check media-plane health and application readiness",
-    "exited": "Exited. Check media-plane startup logs",
-    "restarting": "Restarting. Check media-plane startup logs",
-}
-published = "unavailable"
-try:
-    ports = sorted({int(entry["HostPort"])
-                    for key, mappings in json.loads(raw).items() if key.endswith("/udp")
-                    for entry in mappings or []})
-    if ports and 0 < ports[0] <= ports[-1] <= 65535 and len(ports) == ports[-1] - ports[0] + 1:
-        published = f"{ports[0]}-{ports[-1]}"
-except (ValueError, TypeError, AttributeError, KeyError):
-    pass
-phase = phases.get(state, "unavailable. Check Docker daemon and container status")
-print(f"selfhost-storage: media-plane {sys.argv[1]} (configured UDP {published}). State {phase}.")
-' "$reason" <<< "$state $metadata" >&2
+  state="$(timeout --kill-after=1s 5s docker ps --all \
+    --filter "label=com.docker.compose.project=$SELFHOST_STORAGE_PROJECT_NAME" \
+    --filter label=com.docker.compose.service=media-plane \
+    --format '{{.State}}' 2>/dev/null)" || state=''
+  case "$state" in
+    created) phase='Created. Check Docker port publication, free memory and process limits' ;;
+    running) phase='Running. Check media-plane health and application readiness' ;;
+    exited) phase='Exited. Check media-plane startup logs' ;;
+    restarting) phase='Restarting. Check media-plane startup logs' ;;
+    *) phase='unavailable. Check Docker daemon and container status' ;;
+  esac
+  printf 'selfhost-storage: media-plane %s (configured UDP %s). State %s.\n' \
+    "$reason" "${SELFHOST_MEDIA_UDP:-unavailable}" "$phase" >&2
 }
 
 selfhost_storage_compose() {
