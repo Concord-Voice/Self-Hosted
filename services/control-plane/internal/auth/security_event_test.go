@@ -57,6 +57,7 @@ func TestLoginUnknownUserAndWrongPasswordEmitIdenticalDomainEvents(t *testing.T)
 	unknownContext.Request.Header.Set("Content-Type", "application/json")
 	unknownHandler.Login(unknownContext)
 	require.Equal(t, http.StatusUnauthorized, unknownResponse.Code)
+	require.JSONEq(t, `{"error":"Invalid credentials"}`, unknownResponse.Body.String())
 	require.Len(t, unknownRecorder.events, 1)
 
 	passwordHash, err := HashPasswordWithParams("correct", &Argon2Params{Memory: 8, Iterations: 1, Parallelism: 1, SaltLength: 8, KeyLength: 16})
@@ -67,6 +68,7 @@ func TestLoginUnknownUserAndWrongPasswordEmitIdenticalDomainEvents(t *testing.T)
 	wrongContext, wrongResponse := requestContext()
 	require.False(t, wrongHandler.verifyCredentials(wrongContext.Request.Context(), wrongContext, "known@example.test", "wrong", passwordHash))
 	require.Equal(t, http.StatusUnauthorized, wrongResponse.Code)
+	require.JSONEq(t, `{"error":"Invalid credentials"}`, wrongResponse.Body.String())
 	require.Len(t, wrongRecorder.events, 1)
 
 	unknownSerialized, err := json.Marshal(unknownRecorder.events)
@@ -75,6 +77,37 @@ func TestLoginUnknownUserAndWrongPasswordEmitIdenticalDomainEvents(t *testing.T)
 	require.NoError(t, err)
 	require.Equal(t, unknownSerialized, wrongSerialized)
 	require.Equal(t, securityevent.Event{EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonInvalidCredentials, AuthMethod: securityevent.AuthPassword, RouteTemplate: securityevent.RouteAuthLogin}, unknownRecorder.events[0])
+}
+
+func TestLoginLookupFailureEmitsOnlyRestrictedDependencyEvent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	mini := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
+	db := sql.OpenDB(noRowsConnector{})
+	require.NoError(t, db.Close()) // Force a lookup error distinct from sql.ErrNoRows.
+
+	var routineOutput bytes.Buffer
+	handler := NewHandler(db, rdb, logger.NewWithWriter(&routineOutput), "test", nil)
+	recorder := &securityEventRecorder{}
+	handler.SetSecurityEvents(recorder)
+	response := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(response)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"email":"lookup@example.test","password":"fixture"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	handler.Login(c)
+
+	require.Equal(t, http.StatusInternalServerError, response.Code)
+	require.JSONEq(t, `{"error":"Login failed"}`, response.Body.String())
+	assert.Empty(t, routineOutput.String())
+	require.Equal(t, []securityevent.Event{{
+		EventType:     securityevent.EventDependency,
+		Outcome:       securityevent.OutcomeDegraded,
+		Severity:      securityevent.SeverityHigh,
+		ReasonCode:    securityevent.ReasonDependencyUnavailable,
+		RouteTemplate: securityevent.RouteAuthLogin,
+	}}, recorder.events)
 }
 
 func TestLoginLockoutEmitsClosedSecurityControlEvent(t *testing.T) {

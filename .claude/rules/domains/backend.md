@@ -391,6 +391,13 @@ The founders pricing terms say the price lock ends when an account is banned, or
 
 ## Auth & Security
 
+**Preserve sign-in diagnostics when removing logs.** Keep a failed dependency
+lookup distinguishable from an ordinary denial. For a login or passkey lookup
+fault, emit one restricted `dependency_unavailable` event with fixed fields.
+Keep missing accounts on the denial path. Verify both responses and event
+counts in tests. Keep raw errors and request data out of logs, even when the
+restricted writer is unavailable.
+
 **Password-login fallback integrity.** `users.PatchSecurity` and
 `users.DeleteSSOIdentity` serialize fallback decisions on the same users row.
 Use explicit `sql.LevelReadCommitted`, acquire the row lock in a standalone
