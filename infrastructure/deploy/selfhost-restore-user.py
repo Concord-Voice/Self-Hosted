@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Provision or validate the restart identity for a root-owned installation."""
 
+from contextlib import ExitStack
 import fcntl
 import json
 import os
@@ -72,12 +73,13 @@ def check_user(name, deploy):
     return user
 
 
-def lock_file(path, owners):
+def lock_file(locks, path, owners):
     # Keep this descriptor open through admission. Never unlink a lock.
     meta = regular(path)
     require(meta.st_uid in owners and stat.S_IMODE(meta.st_mode) == 0o600,
             f"unexpected lock owner or mode at {path}")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    handle = locks.enter_context(os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb"))
+    fd = handle.fileno()
     require(os.path.samestat(meta, os.fstat(fd)), "deployment lock changed")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -86,11 +88,11 @@ def lock_file(path, owners):
     return fd
 
 
-def prepare_state(deploy, user, configure):
+def prepare_state(locks, deploy, user, configure):
     uid, gid = user.pw_uid, user.pw_gid
     fallback = deploy / ".deploy-transaction.lock"
     if os.path.lexists(fallback):
-        lock_file(fallback, {0})
+        lock_file(locks, fallback, {0})
     old = deploy / ".voice-restart-associations"
     if os.path.lexists(old):
         trusted_directory(old)
@@ -104,7 +106,7 @@ def prepare_state(deploy, user, configure):
     require(STATE.stat().st_mode & stat.S_IXOTH, "deployment user must be able to traverse the state directory")
     if configure and not os.path.lexists(LOCK):
         os.close(os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    fd = lock_file(LOCK, {0, uid} if configure else {uid})
+    fd = lock_file(locks, LOCK, {0, uid} if configure else {uid})
     if configure and not os.path.lexists(ASSOCIATIONS):
         ASSOCIATIONS.mkdir(mode=0o700)
     meta = ASSOCIATIONS.lstat()
@@ -142,13 +144,14 @@ def main(root, name=None):
     user = check_user(name, deploy)
     record = {"project": str(root), "name": name, "uid": user.pw_uid, "gid": user.pw_gid, "home": user.pw_dir}
     require(existing is None or existing == record, "configuration does not match the installation or account")
-    prepare_state(deploy, user, configure)
-    if configure and existing is None:
-        with tempfile.NamedTemporaryFile(mode="w", dir=CONFIG.parent, delete=False) as tmp:
-            json.dump(record, tmp)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp.name, CONFIG)
+    with ExitStack() as locks:
+        prepare_state(locks, deploy, user, configure)
+        if configure and existing is None:
+            with tempfile.NamedTemporaryFile(mode="w", dir=CONFIG.parent, delete=False) as tmp:
+                json.dump(record, tmp)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp.name, CONFIG)
     print(f"{name}:{user.pw_dir}")
 
 
