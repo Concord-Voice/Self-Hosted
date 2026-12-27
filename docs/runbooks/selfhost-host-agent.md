@@ -152,10 +152,12 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
    the action, not to what the user sees: the authenticator shows the relying
    party, not the action. Login and host actions use the same keys and the
    same root-owned sign counter for each key.
-3. The console then submits only the handle and assertion. The agent executes
-   the normalized arguments stored at begin time after it verifies the
-   assertion, persists the authenticator counter, and durably records the
-   admission.
+3. The console sends the action arguments again, with the handle and
+   assertion in `stepup`. The control plane checks the administrator, action
+   and arguments against the one-use binding. It forwards only the handle and
+   assertion to the agent. The agent uses the arguments it stored at the start
+   of the ceremony. Before execution, it verifies the assertion, saves the
+   authenticator counter and records the admission.
 4. Every begin and action attempt writes a `server_write` audit
    row with the action, tag or archive, whether a step-up passed, the job id
    when one started, and the reason for a refusal. Step-up begins carry
@@ -166,13 +168,16 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
    agent did. When the agent may have started a job but its answer was lost,
    the row says `"may_have_started": true`; check `/server/jobs`. Unlike
    reads, these rows also emit a privileged-action security event.
-5. Refusals: 403 `stepup_required`, `stepup_failed` or `stepup_unavailable`
-   (no enrolled key), 400 `invalid_request`, 404 `unknown_action`, 409
-   `update_requires_checkout`, `update_requires_signers`, or
-   `update_check_failed`, 503 `audit_unavailable` or `agent_unavailable`,
-   500 `internal_error`. The
-   agent's own refusals (for example 409 `write_in_progress`) pass through
-   with its code; anything else from the agent becomes 502 `agent_error`. Job
+5. A missing proof returns 403 `stepup_required`. A mismatched binding
+   returns 400 `stepup_binding_mismatch`. An invalid request returns 400
+   `invalid_request`. An unknown write action returns 404 `unknown_action`.
+   Known agent refusals keep their HTTP status and code, including 409
+   `update_requires_checkout`, `update_requires_signers`, `update_check_failed`
+   and `write_in_progress`. If the agent returns no recognized code at
+   authorization begin, the control plane maps 403 to `stepup_failed` and
+   429 or 503 to `stepup_unavailable`. Other errors include 503
+   `audit_unavailable` or `agent_unavailable`, 500 `internal_error`
+   and 502 `agent_error`. Job
    polls answer 400 `invalid_request`, 404 `unknown_job`, 502 `agent_error`
    or 503 `agent_unavailable`. The console shows a plain message for each
    refusal code. On an appliance-managed host, jobs, job polls
