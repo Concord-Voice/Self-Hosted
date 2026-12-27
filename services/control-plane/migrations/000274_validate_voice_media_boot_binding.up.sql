@@ -1,4 +1,4 @@
--- A separate transaction releases 000271's exclusive lock before the scan.
+-- A separate transaction releases 000273's exclusive lock before the scan.
 SET LOCAL lock_timeout = '5s';
 
 ALTER TABLE voice_participants

@@ -12,58 +12,58 @@ import (
 
 // Run the reversible pair as the schema owner. The application role only
 // needs ordinary row privileges on the resulting tables.
-const migration000271Check = "23514" // check_violation
+const migration000273Check = "23514" // check_violation
 
-func migration000271SQL(t *testing.T, direction string) string {
+func migration000273SQL(t *testing.T, direction string) string {
 	t.Helper()
-	binding := migrationReadFile(t, "../../migrations/000271_add_voice_media_boot_binding."+direction+".sql")
-	validation := migrationReadFile(t, "../../migrations/000272_validate_voice_media_boot_binding."+direction+".sql")
+	binding := migrationReadFile(t, "../../migrations/000273_add_voice_media_boot_binding."+direction+".sql")
+	validation := migrationReadFile(t, "../../migrations/000274_validate_voice_media_boot_binding."+direction+".sql")
 	if direction == "down" {
 		return validation + "\n" + binding
 	}
 	return binding + "\n" + validation
 }
 
-func migration000271Fresh(t *testing.T, db *sql.DB) *sql.Tx {
+func migration000273Fresh(t *testing.T, db *sql.DB) *sql.Tx {
 	t.Helper()
 	tx, err := db.Begin()
 	require.NoError(t, err)
 	t.Cleanup(func() { migrationRollback(t, tx) })
-	_, err = tx.Exec(migration000271SQL(t, "down"))
+	_, err = tx.Exec(migration000273SQL(t, "down"))
 	require.NoError(t, err, "the down must run on the migrated schema")
-	_, err = tx.Exec(migration000271SQL(t, "up"))
+	_, err = tx.Exec(migration000273SQL(t, "up"))
 	require.NoError(t, err, "the up must run after the down")
 	return tx
 }
 
-// migration000271Seed returns a voice channel and a user that may join it.
-func migration000271Seed(t *testing.T, ts *testhelpers.TestServer) (channelID, userID string) {
+// migration000273Seed returns a voice channel and a user that may join it.
+func migration000273Seed(t *testing.T, ts *testhelpers.TestServer) (channelID, userID string) {
 	t.Helper()
 	user := ts.CreateTestUser(t, "m268_user")
 	serverID := ts.CreateTestServer(t, user.ID, "M268 Server")
 	return ts.CreateVoiceChannel(t, serverID, "voice-m268"), user.ID
 }
 
-func migration000271Exists(t *testing.T, tx *sql.Tx, query string, args ...any) bool {
+func migration000273Exists(t *testing.T, tx *sql.Tx, query string, args ...any) bool {
 	t.Helper()
 	var exists bool
 	require.NoError(t, tx.QueryRow(query, args...).Scan(&exists))
 	return exists
 }
 
-func migration000271ColumnExists(t *testing.T, tx *sql.Tx) bool {
+func migration000273ColumnExists(t *testing.T, tx *sql.Tx) bool {
 	t.Helper()
-	return migration000271Exists(t, tx, `SELECT EXISTS (
+	return migration000273Exists(t, tx, `SELECT EXISTS (
 		SELECT 1 FROM information_schema.columns
 		WHERE table_name = 'voice_participants' AND column_name = 'media_boot_id')`)
 }
 
-func migration000271TableExists(t *testing.T, tx *sql.Tx) bool {
+func migration000273TableExists(t *testing.T, tx *sql.Tx) bool {
 	t.Helper()
-	return migration000271Exists(t, tx, `SELECT to_regclass('server_voice_room_terminals') IS NOT NULL`)
+	return migration000273Exists(t, tx, `SELECT to_regclass('server_voice_room_terminals') IS NOT NULL`)
 }
 
-func migration000271ConstraintValidated(t *testing.T, tx *sql.Tx) (exists, validated bool) {
+func migration000273ConstraintValidated(t *testing.T, tx *sql.Tx) (exists, validated bool) {
 	t.Helper()
 	err := tx.QueryRow(`SELECT convalidated FROM pg_constraint
 		WHERE conname = 'voice_participants_media_boot_id_not_nil'`).Scan(&validated)
@@ -74,23 +74,23 @@ func migration000271ConstraintValidated(t *testing.T, tx *sql.Tx) (exists, valid
 	return true, validated
 }
 
-func migration000271ExpectCheck(t *testing.T, tx *sql.Tx, query string, args ...any) {
+func migration000273ExpectCheck(t *testing.T, tx *sql.Tx, query string, args ...any) {
 	t.Helper()
 	_, err := tx.Exec(`SAVEPOINT m268`)
 	require.NoError(t, err)
 	_, err = tx.Exec(query, args...)
-	migrationRequirePQError(t, err, migration000271Check, "")
+	migrationRequirePQError(t, err, migration000273Check, "")
 	_, err = tx.Exec(`ROLLBACK TO SAVEPOINT m268`)
 	require.NoError(t, err)
 }
 
-func TestMigration000271_UpDownUpRoundTrip(t *testing.T) {
+func TestMigration000273_UpDownUpRoundTrip(t *testing.T) {
 	testhelpers.SetupTestServer(t)
-	tx := migration000271Fresh(t, testhelpers.AdminDB(t))
+	tx := migration000273Fresh(t, testhelpers.AdminDB(t))
 
-	assert.True(t, migration000271ColumnExists(t, tx))
-	assert.True(t, migration000271TableExists(t, tx))
-	exists, validated := migration000271ConstraintValidated(t, tx)
+	assert.True(t, migration000273ColumnExists(t, tx))
+	assert.True(t, migration000273TableExists(t, tx))
+	exists, validated := migration000273ConstraintValidated(t, tx)
 	assert.True(t, exists)
 	assert.True(t, validated, "the CHECK is validated after the second migration")
 	var nullable, hasDefault string
@@ -100,32 +100,32 @@ func TestMigration000271_UpDownUpRoundTrip(t *testing.T) {
 	assert.Equal(t, "YES", nullable)
 	assert.Empty(t, hasDefault, "a default would stamp rows no boot wrote")
 
-	_, err := tx.Exec(migration000271SQL(t, "down"))
+	_, err := tx.Exec(migration000273SQL(t, "down"))
 	require.NoError(t, err)
-	assert.False(t, migration000271ColumnExists(t, tx))
-	assert.False(t, migration000271TableExists(t, tx))
-	exists, _ = migration000271ConstraintValidated(t, tx)
+	assert.False(t, migration000273ColumnExists(t, tx))
+	assert.False(t, migration000273TableExists(t, tx))
+	exists, _ = migration000273ConstraintValidated(t, tx)
 	assert.False(t, exists)
 
-	_, err = tx.Exec(migration000271SQL(t, "up"))
+	_, err = tx.Exec(migration000273SQL(t, "up"))
 	require.NoError(t, err, "the up must reapply after its own down")
-	assert.True(t, migration000271ColumnExists(t, tx))
-	assert.True(t, migration000271TableExists(t, tx))
+	assert.True(t, migration000273ColumnExists(t, tx))
+	assert.True(t, migration000273TableExists(t, tx))
 }
 
-func TestMigration000271_RefusesNilUUIDStamp(t *testing.T) {
+func TestMigration000273_RefusesNilUUIDStamp(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
-	channelID, userID := migration000271Seed(t, ts)
-	tx := migration000271Fresh(t, testhelpers.AdminDB(t))
+	channelID, userID := migration000273Seed(t, ts)
+	tx := migration000273Fresh(t, testhelpers.AdminDB(t))
 
-	migration000271ExpectCheck(t, tx, `INSERT INTO voice_participants
+	migration000273ExpectCheck(t, tx, `INSERT INTO voice_participants
 		(channel_id, user_id, lifecycle_event_at, media_boot_id)
 		VALUES ($1, $2, clock_timestamp(), '00000000-0000-0000-0000-000000000000')`, channelID, userID)
 
 	_, err := tx.Exec(`INSERT INTO voice_participants (channel_id, user_id, lifecycle_event_at)
 		VALUES ($1, $2, clock_timestamp())`, channelID, userID)
 	require.NoError(t, err, "an unstamped row stays legal")
-	migration000271ExpectCheck(t, tx, `UPDATE voice_participants
+	migration000273ExpectCheck(t, tx, `UPDATE voice_participants
 		SET media_boot_id = '00000000-0000-0000-0000-000000000000'
 		WHERE channel_id = $1 AND user_id = $2`, channelID, userID)
 	_, err = tx.Exec(`UPDATE voice_participants SET media_boot_id = $3
@@ -133,10 +133,10 @@ func TestMigration000271_RefusesNilUUIDStamp(t *testing.T) {
 	require.NoError(t, err, "a real boot stamp is accepted")
 }
 
-func TestMigration000271_TerminalCascadesWithChannel(t *testing.T) {
+func TestMigration000273_TerminalCascadesWithChannel(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
-	channelID, _ := migration000271Seed(t, ts)
-	tx := migration000271Fresh(t, testhelpers.AdminDB(t))
+	channelID, _ := migration000273Seed(t, ts)
+	tx := migration000273Fresh(t, testhelpers.AdminDB(t))
 
 	_, err := tx.Exec(`INSERT INTO server_voice_room_terminals
 		(channel_id, media_boot_id, recorded_by, removed_count) VALUES ($1, $2, $3, 1)`,
@@ -149,23 +149,23 @@ func TestMigration000271_TerminalCascadesWithChannel(t *testing.T) {
 
 	_, err = tx.Exec(`DELETE FROM channels WHERE id = $1`, channelID)
 	require.NoError(t, err)
-	assert.False(t, migration000271Exists(t, tx,
+	assert.False(t, migration000273Exists(t, tx,
 		`SELECT EXISTS (SELECT 1 FROM server_voice_room_terminals WHERE channel_id = $1)`, channelID))
 }
 
-func TestMigration000271_RemovedCountPositive(t *testing.T) {
+func TestMigration000273_RemovedCountPositive(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
-	channelID, _ := migration000271Seed(t, ts)
-	tx := migration000271Fresh(t, testhelpers.AdminDB(t))
+	channelID, _ := migration000273Seed(t, ts)
+	tx := migration000273Fresh(t, testhelpers.AdminDB(t))
 
 	for _, count := range []int{0, -1} {
-		migration000271ExpectCheck(t, tx, `INSERT INTO server_voice_room_terminals
+		migration000273ExpectCheck(t, tx, `INSERT INTO server_voice_room_terminals
 			(channel_id, media_boot_id, recorded_by, removed_count) VALUES ($1, $2, $3, $4)`,
 			channelID, uuid.New(), uuid.New(), count)
 	}
 }
 
-func TestMigration000271_RefusesRollbackWhileVoiceStateRemains(t *testing.T) {
+func TestMigration000273_RefusesRollbackWhileVoiceStateRemains(t *testing.T) {
 	for _, terminal := range []bool{false, true} {
 		name := "participant"
 		if terminal {
@@ -173,8 +173,8 @@ func TestMigration000271_RefusesRollbackWhileVoiceStateRemains(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			ts := testhelpers.SetupTestServer(t)
-			channelID, userID := migration000271Seed(t, ts)
-			tx := migration000271Fresh(t, testhelpers.AdminDB(t))
+			channelID, userID := migration000273Seed(t, ts)
+			tx := migration000273Fresh(t, testhelpers.AdminDB(t))
 			var err error
 			if terminal {
 				_, err = tx.Exec("INSERT INTO server_voice_room_terminals (channel_id,media_boot_id,recorded_by,removed_count) VALUES ($1,$2,$3,1)", channelID, uuid.New(), uuid.New())
@@ -182,7 +182,7 @@ func TestMigration000271_RefusesRollbackWhileVoiceStateRemains(t *testing.T) {
 				_, err = tx.Exec("INSERT INTO voice_participants (channel_id,user_id,lifecycle_event_at,media_boot_id) VALUES ($1,$2,clock_timestamp(),$3)", channelID, userID, uuid.New())
 			}
 			require.NoError(t, err)
-			_, err = tx.Exec(migration000271SQL(t, "down"))
+			_, err = tx.Exec(migration000273SQL(t, "down"))
 			require.ErrorContains(t, err, "refusing downgrade")
 		})
 	}

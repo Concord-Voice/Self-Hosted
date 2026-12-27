@@ -40,6 +40,7 @@ var wireMergeEmitters = map[string][]string{
 	"rbac.Handler.UpsertChannelOverride": {"PUT /channels/{id}/overrides"},
 	"rbac.writeChannelOverrideTx":        {"PUT /channels/{id}/overrides"},
 	"rbac.Handler.ListCategoryOverrides": {"GET /categories/{id}/overrides"},
+	"rbac.queryOverridePage":             {"GET /channels/{id}/overrides", "GET /categories/{id}/overrides"},
 	"rbac.newCategoryOverrideWriteState": {"PUT /categories/{id}/overrides"},
 	"rbac.upsertCategoryOverrideRow":     {"PUT /categories/{id}/overrides"},
 }

@@ -262,6 +262,8 @@ func (c CloudflareR2Config) String() string {
 type Config struct {
 	BusMAC      *busmac.Keyring
 	Environment string
+	// Enable only after preflight, workload and client checks.
+	CollectionLimitsEnabled bool
 	// SiteID is the regional identity consumed by the planned P6 director/registry.
 	SiteID string
 	// HSTSHeaderValue is the Strict-Transport-Security policy the security
@@ -596,7 +598,8 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		WSEventBudget: wsEventBudget,
+		CollectionLimitsEnabled: getEnv("COLLECTION_LIMITS_ENABLED", "false") == "true",
+		WSEventBudget:           wsEventBudget,
 		// Fail closed: an unset ENVIRONMENT means production, so a deploy path
 		// that forgets it meets the production guards below instead of silently
 		// running with development behaviour (codes logged or returned, SMS

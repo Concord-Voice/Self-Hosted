@@ -37,6 +37,14 @@ flowchart LR
 
 Desktop and Mobile have their own client repositories. This repository owns the [shared wire schemas](../packages/protocol) and the [shared client encryption package](../packages/e2ee-client). For client behavior, see the [Desktop](https://github.com/Concord-Voice/Desktop/blob/main/docs/architecture.md) and [Mobile](https://github.com/Concord-Voice/Mobile/blob/main/docs/architecture.md) guides.
 
+## Collection pagination
+
+The control plane uses [the collection package](../services/control-plane/internal/collection) for opt-in `page=v1` reads. Each cursor binds the route, caller, parent and filters. Instances with the same deployment secret can resume a traversal. After secret rotation, clients must restart on the first page.
+
+The server applies channel visibility before it selects the page and its look-ahead row. It measures the complete response, including metadata and cursors, against a 256 KiB limit. Clients that omit negotiation keep the legacy response.
+
+Write limits are independent of paging. Leave `COLLECTION_LIMITS_ENABLED` at its default of `false` until the [collection preflight](runbooks/collection-pagination-preflight.sql) and client compatibility checks pass.
+
 ## Network and deployment
 
 The self-host wrapper selects the `services` profile. It loads [base](../docker-compose.yml), [production](../docker-compose.production.yml) and [self-host](../docker-compose.selfhost.yml) Compose files in that order. The [model selector](../infrastructure/deploy/selfhost-storage.sh) adds overlays for external storage or the host agent when configured.
@@ -132,7 +140,7 @@ Frame encryption protects content across the media plane. DTLS-SRTP protects tra
 
 The control plane verifies lifecycle events and tier violations with a dedicated bus keyring before decoding the payload. It accepts timestamps up to 60 seconds old or 5 seconds ahead at receipt. Server joins require an exact pending admission. To recover a missing participant, the heartbeat transaction takes the shared server visibility lock before the participant locks. It checks membership and Connect permission after any pending permission change commits. A 90-second observed lease protects a row owned by another media boot.
 
-PostgreSQL keeps one [room cleanup record](../services/control-plane/migrations/000271_add_voice_media_boot_binding.up.sql) per affected channel. It stores the media boot, control-plane replica, removal count and timestamp without participant identifiers. Other replicas use the record for two minutes to reconcile an empty room. The row remains until a later cleanup replaces it or the channel is deleted.
+PostgreSQL keeps one [room cleanup record](../services/control-plane/migrations/000273_add_voice_media_boot_binding.up.sql) per affected channel. It stores the media boot, control-plane replica, removal count and timestamp without participant identifiers. Other replicas use the record for two minutes to reconcile an empty room. The row remains until a later cleanup replaces it or the channel is deleted.
 
 For a promoted direct call, Redis retains the [previous call’s admission evidence](../services/control-plane/internal/dm/voicelease.go) for up to 90 seconds after cleanup. Duplicate cleanup cannot extend the window. A terminal summary can use this evidence to complete that call’s history. The caller and every listed participant must still belong to the conversation. A delayed summary cannot change a replacement call’s lease, roster or status. The ordinary message freshness limits still apply.
 

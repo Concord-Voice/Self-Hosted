@@ -90,11 +90,12 @@ except ImportError:
 # optional control-plane phone MFA environment mappings (#616), the
 # UPLOAD_MAX_SIZE mapping without a default (#797), and the signup MFA gate and
 # legal/mobile policy URL environment mappings (#110).
+# The base includes broker credentials. Both files pass through the collection limit flag.
 # Keep explicit digests so source
 # changes require baseline review. Snapshot all inputs to detect test-side mutations.
 SOURCE_HASHES = {
-    "docker-compose.yml": "".join(('f12f24ca', '91371493', 'a6951b54', 'edc7e03a', '413a675b', 'ec29f2b5', 'ce97b416', 'f6ac670a')),
-    "docker-compose.production.yml": "".join(('deac421e', '74107857', '846c5227', '019fd475', '84a8e12f', 'b1dcb1dd', 'b465ba75', 'e9805709')),
+    "docker-compose.yml": "".join(('22f2b474', '24725e77', '74f8bc9e', 'b05d8e84', '0a651474', '6b30c5b7', 'a2a32ce6', '549ebe48')),
+    "docker-compose.production.yml": "".join(('d0fd8c91', '6d2ecda3', 'b92bf8b2', '6bffb792', 'b6dabecd', 'd3f41402', '1f6c00e0', '7ff2550c')),
 }
 SOURCE_FILES = tuple(SOURCE_HASHES) + ("docker-compose.selfhost.yml",)
 if not check("all shared Compose source inputs are available",
