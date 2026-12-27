@@ -13038,16 +13038,17 @@ paths:
       description: 'All reactions for a server-channel or DM message, grouped by emoji. Server-channel
         messages require both the channel''s view permission and Read Message History; DM messages require the caller to be a current participant.
 
-        A negotiated summary (`page=v1`) contains at most 20 deterministic emoji
+        A negotiated summary (`page=v1` without `view`) contains at most 20 deterministic emoji
         identities and only `emoji`, exact `count`, `me`, and custom-emoji metadata:
         it never embeds reactor names or IDs. The unchanged legacy summary may still
         include its existing inline `users`. To inspect reactors for one identity, negotiate
         `page=v1&view=users&emoji=...`; that reactor view accepts `limit` 1–100
-        and an opaque, scope-bound `cursor`, while the emoji-identity summary page
-        accepts 1–20. It returns `users` plus `next_cursor`. A stored emoji token may
+        and defaults to 50. The emoji-identity summary accepts `limit` 1–20 and
+        defaults to 20. Both use an opaque, scope-bound `cursor`. The people page returns
+        `users` plus `next_cursor`. A stored emoji token may
         contain up to 64 Unicode code points; the 20 limit is the number of distinct
-        identities emitted in a summary. The legacy request has no page or view
-        parameters and returns the bounded summary shape.
+        identities emitted in a summary. The legacy request has no `page` or `view`
+        parameters and preserves its existing response shape.
 
         Rate limit: 30 requests per minute.
 
@@ -13076,7 +13077,7 @@ paths:
           type: string
           maxLength: 64
         description: Exact stored reaction identity (up to 64 Unicode code points) for `view=users`; required only for that view.
-      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/ReactionLimit'
       - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
@@ -19344,7 +19345,9 @@ paths:
         Legacy requests include channels and groups. With page=v1, the initial response
         includes the first channel_groups page, channel_groups_next_cursor for the group
         route and channel_groups_order_revision. Follow next_cursor to page only channels.
-        Subsequent channel pages omit all group fields. Rate limit is 30 requests per minute.
+        Subsequent channel pages omit all group fields. Channel page boundaries and look-ahead
+        are determined only from channels the caller may view. Hidden channels do not create
+        an empty page or an additional continuation. Rate limit is 30 requests per minute.
       security:
       - BearerAuth: []
       parameters:
@@ -25445,6 +25448,15 @@ components:
         maximum: 100
         default: 50
       description: Negotiated collection page size.
+    ReactionLimit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+      description: With `page=v1&view=users`, use 1–100 and omit for the default 50. With `page=v1` and no `view`, use 1–20 and omit for the default 20. The legacy request does not use this parameter.
     CollectionCursor:
       name: cursor
       in: query

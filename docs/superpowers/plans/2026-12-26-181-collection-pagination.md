@@ -1,6 +1,6 @@
 # Implementation plan for collection limits and cursor pagination
 
-Revision 3 · implementation · 26 December 2026 · [Design and policy table](../specs/2026-12-26-181-collection-pagination-design.md)
+Revision 4 · implementation · 26 December 2026 · [Design and policy table](../specs/2026-12-26-181-collection-pagination-design.md)
 
 ## Server implementation checkpoint
 
@@ -46,8 +46,8 @@ The owner approved exceptions for active bans and per-person group DM membership
 - [ ] In `internal/members/handlers.go`, verify the shared server serialization in `execBanFenceTx`. Under the approved exception, preserve new bans, replacement, unban, timeout and moderation receipts even beyond many pages. Test incremental browsing and retry after throttling.
 - [ ] Page `ListBans` and the negotiated audit-log path in `internal/rbac/handlers.go` and `audit.go`. Preserve legacy shapes and audit offset semantics. Test nullable/tied creation times, re-bans, prior oversized reasons and no mutation of immutable audit entries.
 - [ ] In `internal/channels/groups.go`, serialize create, move and delete. Check concurrent creates at 499 of 500 groups and refuse growth at 500. Validate smaller lists against their actual length. Cover negative, tied, sparse and extreme positions, name-only changes, valid create after a refused edit, and grandfathered reduction.
-- [ ] Implement a negotiated destination rank and expected order revision on the existing PATCH. Return a consistent revision on both group readers, reject stale moves and refresh after commit. Test head-to-tail, tail-to-head, no-op, deletion during traversal and rollback. Verify a move of a group in a 500-group fixture takes one mutation request. Keep supported legacy position edits working during transition.
-- [ ] Share the group reader between `ListChannelGroups` and `ListChannels` in `internal/channels/handlers.go`. Page visible channels without first materializing the entire visible ID set. Reuse the canonical visibility predicate. Follow the separate group continuation using the group route. Test that channels on later pages resolve groups loaded earlier and vice versa.
+- [ ] Implement a negotiated destination rank and expected order revision on the existing PATCH. Return a consistent revision on both group readers, reject stale moves and publish every changed rank after commit. Verify that a subscriber receives updated neighbors on sparse creation with enforcement off and on moves in both directions. Assert no events on rollback. Test head-to-tail, tail-to-head, no-op, deletion during traversal and rollback. Verify a move of a group in a 500-group fixture takes one mutation request. Keep supported legacy position edits working during transition.
+- [ ] Share the group reader between `ListChannelGroups` and `ListChannels` in `internal/channels/handlers.go`. Page visible channels without first materializing the entire visible ID set. Apply the canonical visibility predicate before the page limit and visible look-ahead. Compare the visible rows and cursor presence with and without hidden prefixes, gaps and tails at the supported 500-channel ceiling. Check the all-hidden case, tied sort keys and byte splits. Measure the selection query separately from bounded hydration. Follow the separate group continuation using the group route. Test that channels on later pages resolve groups loaded earlier and vice versa.
 
 ### 3. Coordinate override, synchronization and membership writes
 

@@ -34,7 +34,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Added
 
-- **Collection reads** support opt-in cursor pagination. Clients can request reaction counts and whether you reacted to each emoji, then fetch the people who reacted on demand.
+- **Collection reads:** Clients can opt into cursor pagination. You can request reaction counts and whether you reacted to each emoji, then fetch the people who reacted on demand. [#892](https://github.com/Concord-Voice/Self-Hosted/pull/892)
 
 - **Member management** adds account dates and permission-controlled timestamps for visible presence, server messages and accepted voice joins. Operators can opt into preview-based inactivity pruning on a single serving instance after continuous observation.
 - **Auth & MFA (Passkeys, Backup Emails, Signup Enforcement, Legal Consent):** Added discoverable user-verified passkey sign-in (`POST /api/v1/auth/passkey/{begin,finish}` with single-use `passkey_token`, `migrations 000261`), verified backup emails, sessionless self-removal, Email MFA delivery target selection, and primary email change with 72-hour displaced-primary reservation (`migrations 000262`), configurable `REQUIRE_MFA_AT_SIGNUP` enforcement (`setup_completed_at` gate, `migrations 000263`, `false` default for self-hosted and `true` for hosted), and explicit `terms_accepted` / `privacy_accepted` enforcement on registration and SSO completion plus `PHONE_MFA_MOBILE_POLICY_URL` capability advertisement ([#108](https://github.com/Concord-Voice/Self-Hosted/issues/108), [#109](https://github.com/Concord-Voice/Self-Hosted/issues/109), [#110](https://github.com/Concord-Voice/Self-Hosted/issues/110)).
@@ -50,7 +50,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Changed
 
-- **Collection write limits** remain off by default. Operators can enable them separately with `COLLECTION_LIMITS_ENABLED`.
+- **Collection write limits:** Limits are off by default. Operators can enable them separately with `COLLECTION_LIMITS_ENABLED`. [#892](https://github.com/Concord-Voice/Self-Hosted/pull/892)
 
 - **Account authority:** the server now has a permanent server id, which it makes on its first start after this update. That start stops when accounts are still bound to an account authority but `ACCOUNT_AUTHORITY_URLS` is not set: set the four `ACCOUNT_AUTHORITY_*` variables again and restart.
 - **Phone verification:** All addresses in one IPv6 /64 network now share one limit for sending and checking codes.

@@ -423,7 +423,7 @@ func (h *Handler) CreateChannelGroup(c *gin.Context) {
 		h.refuseAfterRollback(c, tx, r, errFailedCreateGroup, "create")
 		return
 	}
-	position, err := h.nextGroupPosition(c.Request.Context(), tx, serverID)
+	position, normalized, err := h.nextGroupPosition(c.Request.Context(), tx, serverID)
 	if err != nil {
 		h.refuseGroupOrder(c, tx, err, errFailedCreateGroup)
 		return
@@ -447,6 +447,7 @@ func (h *Handler) CreateChannelGroup(c *gin.Context) {
 
 	h.log.Info("Channel group created", "group_id", groupID, "server_id", serverID, "user_id", userID)
 
+	h.broadcastNormalizedChannelGroups(serverID, normalized, "")
 	h.broadcastChannelGroupCreated(serverID, group)
 
 	c.JSON(http.StatusCreated, gin.H{"channel_group": group})
@@ -496,7 +497,7 @@ func (h *Handler) UpdateChannelGroup(c *gin.Context) {
 		h.refuseAfterRollback(c, tx, r, errFailedUpdateGroup, "update")
 		return
 	}
-	revision, err := h.moveGroup(c.Request.Context(), tx, serverID, groupID, req)
+	revision, normalized, err := h.moveGroup(c.Request.Context(), tx, serverID, groupID, req)
 	if err != nil {
 		h.refuseGroupOrder(c, tx, err, errFailedUpdateGroup)
 		return
@@ -523,6 +524,7 @@ func (h *Handler) UpdateChannelGroup(c *gin.Context) {
 
 	h.log.Info("Channel group updated", "group_id", groupID, "user_id", userID)
 
+	h.broadcastNormalizedChannelGroups(serverID, normalized, group.ID)
 	h.broadcastChannelGroupUpdated(serverID, group)
 
 	response := gin.H{"channel_group": group}
@@ -543,11 +545,13 @@ func (h *Handler) DeleteChannelGroup(c *gin.Context) {
 	var plan rbac.PresenceRecheckPlan
 	var rotations []keyrotation.Rotation
 	var deniedByChannel map[string][]string
+	var normalized []models.ChannelGroup
 	var strips rbac.AdministratorOverrideStrips
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
 		rotations = nil
 		deniedByChannel = nil
+		normalized = nil
 		preflight, preflightErr := h.groupedChannelStates(c.Request.Context(), groupID)
 		if preflightErr != nil {
 			if errors.Is(preflightErr, errChannelGroupChildLimit) {
@@ -565,7 +569,7 @@ func (h *Handler) DeleteChannelGroup(c *gin.Context) {
 				// Every run assigns strips from its own result, so a retry
 				// never carries the strips of a rolled-back one.
 				var mutationErr error
-				lockedChannelIDs, rotations, deniedByChannel, strips, mutationErr = h.deleteChannelGroupAuthorityTx(
+				lockedChannelIDs, normalized, rotations, deniedByChannel, strips, mutationErr = h.deleteChannelGroupAuthorityTx(
 					ctx, tx, serverID, groupID, userID, tokenEpoch, preflightSet,
 				)
 				return mutationErr
@@ -585,17 +589,8 @@ func (h *Handler) DeleteChannelGroup(c *gin.Context) {
 
 	h.log.Info("Channel group deleted", "group_id", groupID, "user_id", userID)
 
-	if h.hub != nil {
-		if serverUUID, err := uuid.Parse(serverID); err == nil {
-			h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
-				Type: "channel_group_deleted",
-				Data: map[string]interface{}{
-					"group_id":  groupID,
-					"server_id": serverID,
-				},
-			})
-		}
-	}
+	h.broadcastNormalizedChannelGroups(serverID, normalized, "")
+	h.broadcastChannelGroupDeleted(serverID, groupID)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Channel group deleted"})
 }
@@ -672,38 +667,39 @@ func (h *Handler) respondChannelGroupDeleteMutationError(c *gin.Context, serverI
 
 // deleteChannelGroupAuthorityTx also returns the bit-62 rows the delete
 // stripped, for the post-commit audit and the ambiguous-commit log.
-func (h *Handler) deleteChannelGroupAuthorityTx(ctx context.Context, tx *sql.Tx, serverID, groupID, userID, tokenEpoch string, preflight channelGroupDeletePreflight) ([]string, []keyrotation.Rotation, map[string][]string, rbac.AdministratorOverrideStrips, error) {
+func (h *Handler) deleteChannelGroupAuthorityTx(ctx context.Context, tx *sql.Tx, serverID, groupID, userID, tokenEpoch string, preflight channelGroupDeletePreflight) ([]string, []models.ChannelGroup, []keyrotation.Rotation, map[string][]string, rbac.AdministratorOverrideStrips, error) {
 	var strips rbac.AdministratorOverrideStrips
 	actualIDs, err := h.lockAndAuthorizeChannelGroupDeleteTx(ctx, tx, serverID, groupID, userID, tokenEpoch, preflight)
 	if err != nil {
-		return nil, nil, nil, strips, err
+		return nil, nil, nil, nil, strips, err
 	}
 	// A synced voice child's chat loses the members its voice channel loses,
 	// so the fence covers the chats too (#467, D6). Only the fence takes the
 	// union; the children stay the set the delete detaches.
 	fenceIDs, err := rbac.LockLinkedChatsTx(ctx, tx, serverID, actualIDs)
 	if err != nil {
-		return actualIDs, nil, nil, strips, err
+		return actualIDs, nil, nil, nil, strips, err
 	}
 	candidates, err := rbac.CaptureChannelKeyCandidatesTx(ctx, tx, fenceIDs, maxChannelWrappedKeys)
 	if err != nil {
-		return actualIDs, nil, nil, strips, err
+		return actualIDs, nil, nil, nil, strips, err
 	}
 	if strips, err = deleteChannelGroupChildrenTx(ctx, tx, serverID, groupID, actualIDs); err != nil {
-		return actualIDs, nil, nil, strips, err
+		return actualIDs, nil, nil, nil, strips, err
 	}
 	order, err := h.readGroupOrder(ctx, tx, serverID)
 	if err != nil {
-		return actualIDs, nil, nil, strips, err
+		return actualIDs, nil, nil, nil, strips, err
 	}
-	if err = order.normalize(ctx, tx, serverID); err != nil {
-		return actualIDs, nil, nil, strips, err
+	normalized, err := order.normalize(ctx, tx, serverID)
+	if err != nil {
+		return actualIDs, nil, nil, nil, strips, err
 	}
 	rotations, deniedByChannel, err := h.authority.RevokeDeniedChannelKeyCandidatesTx(ctx, tx, serverID, userID, fenceIDs, candidates)
 	if err != nil {
-		return actualIDs, nil, nil, strips, err
+		return actualIDs, nil, nil, nil, strips, err
 	}
-	return actualIDs, rotations, deniedByChannel, strips, nil
+	return actualIDs, normalized, rotations, deniedByChannel, strips, nil
 }
 
 func (h *Handler) lockAndAuthorizeChannelGroupDeleteTx(ctx context.Context, tx *sql.Tx, serverID, groupID, userID, tokenEpoch string, preflight channelGroupDeletePreflight) ([]string, error) {
@@ -928,6 +924,34 @@ func (h *Handler) broadcastChannelGroupUpdated(serverID string, group models.Cha
 		"id": group.ID, "server_id": group.ServerID, "name": group.Name, "position": group.Position,
 		"updated_at": group.UpdatedAt,
 	})
+}
+
+func (h *Handler) broadcastChannelGroupDeleted(serverID, groupID string) {
+	if h.hub == nil {
+		return
+	}
+	serverUUID, err := uuid.Parse(serverID)
+	if err != nil {
+		return
+	}
+	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
+		Type: "channel_group_deleted",
+		Data: map[string]interface{}{
+			"group_id":  groupID,
+			"server_id": serverID,
+		},
+	})
+}
+
+// broadcastNormalizedChannelGroups keeps cached group ranks aligned after a
+// structural write compacts sparse positions. The target write is emitted by
+// its caller exactly once using its authoritative response row.
+func (h *Handler) broadcastNormalizedChannelGroups(serverID string, groups []models.ChannelGroup, targetID string) {
+	for _, group := range groups {
+		if group.ID != targetID {
+			h.broadcastChannelGroupUpdated(serverID, group)
+		}
+	}
 }
 
 func (h *Handler) broadcastChannelGroup(serverID, event string, group map[string]interface{}) {

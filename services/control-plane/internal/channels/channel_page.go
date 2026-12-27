@@ -13,6 +13,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/gin-gonic/gin"
+	"github.com/lib/pq"
 )
 
 func (h *Handler) serveChannelPage(c *gin.Context, server, viewer string) bool {
@@ -66,9 +67,8 @@ func (h *Handler) embeddedChannelGroups(ctx context.Context, server, viewer stri
 	return gin.H{"channel_groups": embedded.Groups, "channel_groups_next_cursor": embedded.Next, "channel_groups_order_revision": revision}, nil
 }
 
-// A bounded candidate window can be entirely hidden. The sealed continuation
-// advances past the final examined candidate only when the visible rows fit.
-// Build uses the last emitted key when either a byte or a row limit cuts first.
+// Channel page boundaries and the look-ahead row come from the authorized
+// stream. Hidden rows therefore cannot change the response shape or cursor.
 func (h *Handler) visibleChannelPage(ctx context.Context, server, viewer string, page *collection.Page) (items []collection.Item, err error) {
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
@@ -79,33 +79,22 @@ func (h *Handler) visibleChannelPage(ctx context.Context, server, viewer string,
 			err = errors.Join(err, e)
 		}
 	}()
-	candidates, err := channelCandidates(ctx, tx, server, page.After)
+
+	var after *channelperm.ChannelPageCursor
+	if page.After != nil {
+		after = &channelperm.ChannelPageCursor{
+			Position: page.After.Position,
+			Created:  page.After.Time,
+			ID:       page.After.ID,
+		}
+	}
+	ids, err := channelperm.VisibleChannelPage(ctx, tx, server, viewer, after, page.Limit+1)
+	if err != nil {
+		return nil, fmt.Errorf("select visible channel page: %w", err)
+	}
+	items, err = channelPageItems(ctx, tx, server, ids)
 	if err != nil {
 		return nil, err
-	}
-	if len(candidates) > collection.MaxLimit {
-		candidates = candidates[:collection.MaxLimit]
-		page.More = &candidates[len(candidates)-1].Key
-	}
-	ids := make([]string, 0, len(candidates))
-	for _, it := range candidates {
-		ids = append(ids, it.Key.ID)
-	}
-	visible, err := channelperm.VisibleChannels(ctx, tx, server, []string{viewer}, ids)
-	if err != nil {
-		return nil, fmt.Errorf("resolve visible channel page: %w", err)
-	}
-	allowed := make(map[string]bool, len(visible[viewer]))
-	for _, id := range visible[viewer] {
-		allowed[id] = true
-	}
-	for _, it := range candidates {
-		if allowed[it.Key.ID] {
-			items = append(items, it)
-			if len(items) > page.Limit {
-				break
-			}
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("finish channel page: %w", err)
@@ -120,30 +109,27 @@ type pagedChannel struct {
 	DescriptionDeferred bool       `json:"description_deferred,omitempty"`
 }
 
-func channelCandidates(ctx context.Context, tx *sql.Tx, server string, after *collection.Key) (items []collection.Item, err error) {
-	var pos, created, id any
-	if after != nil {
-		pos, created, id = after.Position, after.Time, after.ID
+func channelPageItems(ctx context.Context, tx *sql.Tx, server string, ids []string) (items []collection.Item, err error) {
+	if len(ids) == 0 {
+		return []collection.Item{}, nil
 	}
 	rows, err := tx.QueryContext(ctx, `
  SELECT id,server_id,name,type,is_nsfw,
-        CASE WHEN octet_length(description)<=$6 THEN description END,
-        coalesce(octet_length(description)>$6,false),
+        CASE WHEN octet_length(description)<=$3 THEN description END,
+        coalesce(octet_length(description)>$3,false),
         emoji,audio_quality_tier,group_id,linked_voice_channel_id,sync_permissions,position,
         expiration_window_seconds,expiration_updated_at,expiration_revision,expiration_backfill_mode IS NOT NULL,
         expiration_window_seconds IS NOT NULL AND expiration_include_pinned,created_at,updated_at
  FROM channels
- WHERE server_id=$1 AND ($2::integer IS NULL OR position>$2 OR
-  (position=$2 AND ((created_at IS NULL AND ($3::timestamptz IS NOT NULL OR id>$4))
-   OR (created_at,id)>($3,$4))))
- ORDER BY position ASC,created_at ASC NULLS LAST,id ASC LIMIT $5`,
-		server, pos, created, id, collection.MaxLimit+1, collection.MaxBytes)
+ WHERE server_id=$1 AND id = ANY($2::uuid[])
+ ORDER BY position ASC,created_at ASC NULLS LAST,id ASC`,
+		server, pq.Array(ids), collection.MaxBytes)
 	if err != nil {
-		return nil, fmt.Errorf("select channel page: %w", err)
+		return nil, fmt.Errorf("hydrate visible channel page: %w", err)
 	}
 	defer func() {
 		if closeErr := rows.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("close channel page rows: %w", closeErr)
+			err = fmt.Errorf("close visible channel page: %w", closeErr)
 		}
 	}()
 	for rows.Next() {
@@ -152,7 +138,7 @@ func channelCandidates(ctx context.Context, tx *sql.Tx, server string, after *co
 			&ch.LinkedVoiceChannelID, &ch.SyncPermissions, &ch.Position, &ch.ExpirationWindowSeconds, &ch.ExpirationUpdatedAt, &ch.ExpirationRevision,
 			&ch.ExpirationBackfillPending, &ch.ExpirationIncludePinned, &ch.Created, &ch.Updated)
 		if err != nil {
-			return nil, fmt.Errorf("scan channel page: %w", err)
+			return nil, fmt.Errorf("scan visible channel page: %w", err)
 		}
 		reduced := ch
 		reduced.Description = nil
@@ -160,7 +146,7 @@ func channelCandidates(ctx context.Context, tx *sql.Tx, server string, after *co
 		items = append(items, collection.Item{Key: collection.Key{ID: ch.ID, Time: ch.Created, Position: ch.Position}, Value: ch, Small: reduced})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate channel page: %w", err)
+		return nil, fmt.Errorf("iterate visible channel page: %w", err)
 	}
 	return items, nil
 }

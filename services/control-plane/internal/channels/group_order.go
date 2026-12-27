@@ -12,6 +12,7 @@ import (
 	"strconv"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -70,10 +71,11 @@ func (order groupOrder) revision() string {
 }
 
 // All writers hold the server visibility lock. Only rows whose ordinal
-// actually changed receive a fresh timestamp.
-func (order groupOrder) normalize(ctx context.Context, tx *sql.Tx, server string) error {
+// actually changed receive a fresh timestamp. Returned rows carry compatible
+// post-commit updates for clients that have cached sparse ranks.
+func (order groupOrder) normalize(ctx context.Context, tx *sql.Tx, server string) (groups []models.ChannelGroup, err error) {
 	if len(order) > maxChannelGroupsPerServer {
-		return nil
+		return nil, nil
 	}
 	changed := false
 	ids := make([]string, len(order))
@@ -85,52 +87,71 @@ func (order groupOrder) normalize(ctx context.Context, tx *sql.Tx, server string
 		}
 	}
 	if !changed {
-		return nil
+		return nil, nil
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE channel_groups AS g
+	rows, err := tx.QueryContext(ctx, `UPDATE channel_groups AS g
  SET position=(r.ord-1)::integer,updated_at=NOW()
  FROM unnest($2::uuid[]) WITH ORDINALITY AS r(id,ord)
- WHERE g.server_id=$1 AND g.id=r.id AND g.position IS DISTINCT FROM r.ord-1`, server, pq.Array(ids))
+ WHERE g.server_id=$1 AND g.id=r.id AND g.position IS DISTINCT FROM r.ord-1
+ RETURNING g.id,g.server_id,g.name,g.position,g.created_at,g.updated_at`, server, pq.Array(ids))
 	if err != nil {
-		return fmt.Errorf("normalize channel group ranks: %w", err)
+		return nil, fmt.Errorf("normalize channel group ranks: %w", err)
 	}
-	return nil
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close normalized channel groups: %w", closeErr)
+		}
+	}()
+
+	groups = make([]models.ChannelGroup, 0, len(order))
+	for rows.Next() {
+		var group models.ChannelGroup
+		if err := rows.Scan(&group.ID, &group.ServerID, &group.Name, &group.Position, &group.CreatedAt, &group.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan normalized channel group: %w", err)
+		}
+		groups = append(groups, group)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate normalized channel groups: %w", err)
+	}
+	return groups, nil
 }
 
-func (h *Handler) nextGroupPosition(ctx context.Context, tx *sql.Tx, server string) (int, error) {
+func (h *Handler) nextGroupPosition(ctx context.Context, tx *sql.Tx, server string) (int, []models.ChannelGroup, error) {
 	order, err := h.readGroupOrder(ctx, tx, server)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if len(order) >= maxChannelGroupsPerServer {
 		if collection.Enforced(ctx) {
-			return 0, errGroupCapacity
+			return 0, nil, errGroupCapacity
 		}
 		// During transition, an older client can still create groups. Ties at
 		// the last representable rank are resolved by creation time and ID.
-		return maxChannelGroupsPerServer - 1, nil
+		return maxChannelGroupsPerServer - 1, nil, nil
 	}
-	return len(order), order.normalize(ctx, tx, server)
+	normalized, err := order.normalize(ctx, tx, server)
+	return len(order), normalized, err
 }
 
-func (h *Handler) moveGroup(ctx context.Context, tx *sql.Tx, server, id string, req UpdateChannelGroupRequest) (string, error) {
+func (h *Handler) moveGroup(ctx context.Context, tx *sql.Tx, server, id string, req UpdateChannelGroupRequest) (string, []models.ChannelGroup, error) {
 	rank, err := requestedGroupRank(ctx, req)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if rank == nil {
-		return "", nil
+		return "", nil, nil
 	}
 	order, err := h.readGroupOrder(ctx, tx, server)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := validateGroupMove(order, *rank, req.OrderRevision); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	canonical, err := uuid.Parse(id)
 	if err != nil {
-		return "", errGroupDestination
+		return "", nil, errGroupDestination
 	}
 	return order.move(ctx, tx, server, canonical.String(), *rank)
 }
@@ -167,18 +188,19 @@ func validateGroupMove(order groupOrder, rank int, revision *string) error {
 	return nil
 }
 
-func (order groupOrder) move(ctx context.Context, tx *sql.Tx, server, id string, rank int) (string, error) {
+func (order groupOrder) move(ctx context.Context, tx *sql.Tx, server, id string, rank int) (string, []models.ChannelGroup, error) {
 	original := slices.IndexFunc(order, func(g rankedGroup) bool { return g.id == id })
 	if original < 0 {
-		return "", sql.ErrNoRows
+		return "", nil, sql.ErrNoRows
 	}
 	target := order[original]
 	order = slices.Delete(order, original, original+1)
 	order = slices.Insert(order, rank, target)
-	if err := order.normalize(ctx, tx, server); err != nil {
-		return "", err
+	normalized, err := order.normalize(ctx, tx, server)
+	if err != nil {
+		return "", nil, err
 	}
-	return order.revision(), nil
+	return order.revision(), normalized, nil
 }
 
 func (h *Handler) refuseGroupOrder(c *gin.Context, tx *sql.Tx, err error, fault string) {

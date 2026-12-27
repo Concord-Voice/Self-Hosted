@@ -125,8 +125,9 @@ func TestCollectionReviewValidateAndMoveGroupOrder(t *testing.T) {
 	assert.ErrorIs(t, validateGroupMove(order, 1, ptr("stale")), errGroupRevision)
 	assert.ErrorIs(t, validateGroupMove(make(groupOrder, maxChannelGroupsPerServer+1), 1, &revision), errGroupCapacity)
 
-	_, err := order.move(context.Background(), nil, "server", "33333333-3333-3333-3333-333333333333", 0)
+	_, updates, err := order.move(context.Background(), nil, "server", "33333333-3333-3333-3333-333333333333", 0)
 	assert.ErrorIs(t, err, sql.ErrNoRows)
+	assert.Empty(t, updates)
 }
 
 func ptr[T any](value T) *T { return &value }
