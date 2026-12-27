@@ -58,7 +58,7 @@ func TestGetMessages_ErasureHistoryKeepsCiphertextWithoutDeletedAuthorIdentity(t
 
 	messages := historyMessages(t, ts, peer.AccessToken, conversationID)
 	require.Len(t, messages, 1)
-	message := messages[0].(map[string]interface{})
+	message := testhelpers.JSONElem[map[string]interface{}](t, messages, 0)
 	assert.Equal(t, "original-ciphertext", message["content"])
 	assert.Equal(t, true, message["author_deleted"])
 	_, hasUserID := message["user_id"]
