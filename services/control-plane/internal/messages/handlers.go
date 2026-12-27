@@ -89,14 +89,14 @@ func isValidCiphertext(content string) bool {
 
 // Handler handles message-related requests
 type Handler struct {
-	db          *sql.DB
-	log         *logger.Logger
-	hub         *websocket.Hub
-	resolver    *rbac.Resolver
-	purgeEngine *purge.Engine // bulk message purge (#1352)
-	ops         OpsCounter
-	redis       *redis.Client                   // delete-rate soft-lock counter + its MFA confirmation's attempt budget (#3455)
-	mfaVerifier stepup.MFATxCodeVerifier        // step-up auth for the delete-rate soft-lock's MFA confirmation (#3455)
+	db           *sql.DB
+	log          *logger.Logger
+	hub          *websocket.Hub
+	resolver     *rbac.Resolver
+	purgeEngine  *purge.Engine // bulk message purge (#1352)
+	ops          OpsCounter
+	redis        *redis.Client                   // delete-rate soft-lock counter + its MFA confirmation's attempt budget (#3455)
+	mfaVerifier  stepup.MFATxCodeVerifier        // step-up auth for the delete-rate soft-lock's MFA confirmation (#3455)
 	serverTiers  entitlements.ServerTierResolver // server-axis tier resolver for sender server tags (#2477)
 	instanceType string                          // deployment instance type (e.g. "selfhost", "hosted")
 
@@ -430,6 +430,10 @@ func (h *Handler) GetMessages(c *gin.Context) {
 	if _, ok := h.checkChannelAccess(c, channelID, userID); !ok {
 		return
 	}
+	reactionSummary, ok := ParseReactionSummary(c)
+	if !ok {
+		return
+	}
 
 	limit, before, ok := parsePagination(c)
 	if !ok {
@@ -443,7 +447,15 @@ func (h *Handler) GetMessages(c *gin.Context) {
 		return
 	}
 
-	h.enrichMessages(messages, userID)
+	if reactionSummary {
+		if err := h.enrichNegotiatedMessages(c.Request.Context(), messages, userID); err != nil {
+			h.log.Error("load reaction summaries", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFetchReactions})
+			return
+		}
+	} else {
+		h.enrichMessages(messages, userID)
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"messages": messages,

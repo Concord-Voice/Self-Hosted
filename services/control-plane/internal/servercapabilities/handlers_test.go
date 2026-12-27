@@ -271,6 +271,33 @@ func TestGetCapabilities_ChunkedAttachmentUpload_DefaultsFalse(t *testing.T) {
 	assert.Equal(t, false, got)
 }
 
+func TestGetCapabilities_AdvertisesCollectionPagesV1(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		wired bool
+	}{
+		{name: "unconfigured", wired: false},
+		{name: "configured", wired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := servercapabilities.NewHandler(&config.Config{InstanceType: "self-hosted"})
+			h.SetCollectionPagesV1(tc.wired)
+			w, c := newTestContext()
+			h.GetCapabilities(c)
+
+			var body struct {
+				Features map[string]json.RawMessage `json:"features"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			raw, present := body.Features["collectionPagesV1"]
+			require.True(t, present, "clients use this exact feature key to opt into bounded readers")
+			var enabled bool
+			require.NoError(t, json.Unmarshal(raw, &enabled))
+			assert.Equal(t, tc.wired, enabled)
+		})
+	}
+}
+
 func TestGetCapabilities_ChunkedAttachmentUpload_ReflectsWiring(t *testing.T) {
 	h := servercapabilities.NewHandler(&config.Config{InstanceType: "saas"})
 	h.SetChunkedAttachmentUpload(true)

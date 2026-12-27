@@ -23,8 +23,9 @@ type writerSiteKey struct {
 }
 
 type writerEntry struct {
-	scope  string // "server", "user", or "exempt"
-	reason string
+	scope         string // "server", "user", or "exempt"
+	reason        string
+	publisherFile string // optional post-commit publisher when the writer is a transaction helper
 }
 
 var (
@@ -83,6 +84,18 @@ var knownPermissionInputWriters = map[writerSiteKey]writerEntry{
 	{file: "internal/members/handlers.go", fn: "writeBanTx"}: {
 		scope:  "user",
 		reason: "BanMember calls PublishPermissionInputChange(UserPermissionChange)",
+	},
+	// Departure support writes run only inside execRemovalFenceTx or writeBanTx;
+	// their callers publish the departing user's generation after commit.
+	{file: "internal/members/departure_overrides.go", fn: "clearDepartureOverridesTx"}: {
+		scope:         "user",
+		reason:        "member removal and ban callers publish UserPermissionChange after their shared transaction commits",
+		publisherFile: "internal/members/handlers.go",
+	},
+	{file: "internal/voice/departure_grants.go", fn: "DeleteMemberTemporaryGrantsTx"}: {
+		scope:         "user",
+		reason:        "only called by clearDepartureOverridesTx under member removal or ban, whose callers publish UserPermissionChange",
+		publisherFile: "internal/members/handlers.go",
 	},
 	// Channels (server bump via invalidateSyncedChannelCaches / CompleteChannelAuthorityMutationWithRotations)
 	{file: "internal/channels/handlers.go", fn: "prepareSyncedChannelMoveTx"}: {
@@ -263,25 +276,34 @@ func TestPermissionInputWriters_Registry(t *testing.T) {
 	sort.Strings(stale)
 	assert.Empty(t, stale, "stale permission-input writer registry entries")
 
-	// Verify every non-exempt file actually references PublishPermissionInputChange
-	// (or is a known internal/rbac helper invoked by handlers that do).
+	// Verify every non-exempt writer has a file that actually references
+	// PublishPermissionInputChange (or a known RBAC completion publisher). A
+	// transaction helper may name its real post-commit publisher explicitly;
+	// any other writer in that helper's file remains independently checked.
 	checkedFiles := make(map[string]bool)
 	for key, entry := range knownPermissionInputWriters {
-		if entry.scope == "exempt" || checkedFiles[key.file] {
+		if entry.scope == "exempt" {
 			continue
 		}
-		checkedFiles[key.file] = true
-		if key.file == "internal/rbac/admin_override_cleanup.go" || key.file == "internal/rbac/linked_chat_cleanup.go" {
+		publisherFile := key.file
+		if entry.publisherFile != "" {
+			publisherFile = entry.publisherFile
+		}
+		if checkedFiles[publisherFile] {
 			continue
 		}
-		abs := filepath.Join(internalRoot, "..", filepath.FromSlash(key.file))
+		checkedFiles[publisherFile] = true
+		if publisherFile == "internal/rbac/admin_override_cleanup.go" || publisherFile == "internal/rbac/linked_chat_cleanup.go" {
+			continue
+		}
+		abs := filepath.Join(internalRoot, "..", filepath.FromSlash(publisherFile))
 		data, readErr := os.ReadFile(abs)
 		require.NoError(t, readErr)
 		src := string(data)
 		hasPublisher := strings.Contains(src, "PublishPermissionInputChange") ||
 			strings.Contains(src, "invalidateSyncedChannelCaches") ||
 			strings.Contains(src, "CompleteChannelAuthorityMutationWithRotations")
-		assert.True(t, hasPublisher, "%s must wire a permission generation publisher", key.file)
+		assert.True(t, hasPublisher, "%s must wire a permission generation publisher", publisherFile)
 	}
 }
 

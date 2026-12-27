@@ -2766,6 +2766,12 @@ paths:
         right of the caller. `capabilities.effective_permissions` is always `true` as well: this
         server version serves `GET /categories/{id}/overrides/effective`.
 
+        Add `page=v1` to negotiate the bounded collection form. It accepts
+        `limit` (1–100) and an opaque `cursor`; the response adds `next_cursor`
+        (a string or null). Cursors are bound to the caller, category and route.
+        The legacy request has no `page` parameter and retains its complete
+        response shape. A negotiated response is capped at 256 KiB.
+
         '
       operationId: listCategoryOverrides
       security:
@@ -2778,6 +2784,9 @@ paths:
           type: string
           format: uuid
         description: Category (channel group) UUID
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Permission overrides for the category
@@ -2810,6 +2819,8 @@ paths:
                         example: '61698210312'
                   capabilities:
                     $ref: '#/components/schemas/OverrideListCapabilities'
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
         '400':
           description: Invalid category ID
           content:
@@ -3789,6 +3800,13 @@ paths:
           minimum: 1
           maximum: 100
           default: 50
+      - name: reaction_summary
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [v1]
+        description: Optional bounded reaction summary. Omit for legacy inline reactors; `v1` emits identity summaries without `users` and may add `reactions_next_cursor` per message.
       - name: before
         in: query
         description: 'Message UUID for cursor pagination. Messages are ordered newest first by created_at, then by id, and a page holds the messages that follow this one in that order, so a message sharing its created_at is not skipped.'
@@ -3903,12 +3921,21 @@ paths:
         so is `capabilities.effective_permissions`: this server version serves
         `GET /channels/{id}/overrides/effective`.
 
+        Add `page=v1` to negotiate the bounded collection form. It accepts
+        `limit` (1–100) and an opaque `cursor`; the response adds `next_cursor`
+        (a string or null). Cursors are bound to the caller, channel and route.
+        The legacy request has no `page` parameter and retains its complete
+        response shape. A negotiated response is capped at 256 KiB.
+
         '
       operationId: listChannelOverrides
       security:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ChannelId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Permission overrides for the channel
@@ -3928,6 +3955,8 @@ paths:
                     example: '1296104456'
                   capabilities:
                     $ref: '#/components/schemas/OverrideListCapabilities'
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -4401,6 +4430,13 @@ paths:
           type: string
           format: uuid
         description: Channel UUID or DM conversation UUID
+      - name: reaction_summary
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [v1]
+        description: Optional bounded reaction summary; `v1` omits inline `users` and may add a per-message continuation.
       responses:
         '200':
           description: Pinned messages
@@ -5638,6 +5674,9 @@ paths:
                     - vanityInvitesSupported
                     - airspaceSupported
                     properties:
+                      collectionPagesV1:
+                        type: boolean
+                        description: Enables opt-in page=v1 reads and reaction_summary=v1. Treat an absent or false value as legacy. Write enforcement is independent.
                       voiceTiersSupported:
                         type: boolean
                       e2eeEnforcedEverywhere:
@@ -5779,12 +5818,26 @@ paths:
 
         last message preview and unread count.
 
+        Add `page=v1` to negotiate a cursor page (`limit` 1–100). Conversations
+        are ordered by latest visible message time, or conversation creation time
+        when there is no visible message, then conversation UUID, all descending.
+        The sealed cursor is bound to the caller and route. The negotiated response
+        includes `next_cursor`; a preview that cannot fit the 256 KiB response cap
+        is omitted and its item has `last_message_deferred: true`. Fetch the
+        existing authorized message history for the intact ciphertext; clients must
+        not infer a partial ciphertext preview. Without `page=v1`, the legacy
+        complete `{conversations: [...]}` response remains unchanged.
+
         Rate limit: 30 requests per minute (user-based).
 
         '
       operationId: listDMConversations
       security:
       - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Conversations list
@@ -5797,6 +5850,8 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/DMConversation'
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
     post:
       tags:
       - DM
@@ -6776,6 +6831,13 @@ paths:
         schema:
           type: string
           format: uuid
+      - name: reaction_summary
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [v1]
+        description: Optional bounded reaction summary. Omit for legacy inline reactors; `v1` emits identity summaries without `users` and may add `reactions_next_cursor` per message.
       - name: before
         in: query
         required: false
@@ -12888,6 +12950,13 @@ paths:
           type: string
           format: uuid
         description: Message UUID
+      - name: reaction_summary
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [v1]
+        description: '`v1` returns the bounded identity-only reaction summary; omit for the legacy summary.'
       requestBody:
         required: true
         content:
@@ -12915,7 +12984,15 @@ paths:
                     - added
                     - removed
                   reaction:
-                    $ref: '#/components/schemas/ReactionSummary'
+                    oneOf:
+                    - $ref: '#/components/schemas/ReactionSummary'
+                    - $ref: '#/components/schemas/ReactionSummaryV1'
+        '409':
+          description: Adding a different emoji would exceed the enabled 20-symbol limit. Reacting with an existing emoji or removing a reaction remains available.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionLimitError'
         '400':
           description: Invalid message ID, request body, or emoji
           content:
@@ -12961,6 +13038,18 @@ paths:
       description: 'All reactions for a server-channel or DM message, grouped by emoji. Server-channel
         messages require both the channel''s view permission and Read Message History; DM messages require the caller to be a current participant.
 
+        A negotiated summary (`page=v1` without `view`) contains at most 20 deterministic emoji
+        identities and only `emoji`, exact `count`, `me`, and custom-emoji metadata:
+        it never embeds reactor names or IDs. The unchanged legacy summary may still
+        include its existing inline `users`. To inspect reactors for one identity, negotiate
+        `page=v1&view=users&emoji=...`; that reactor view accepts `limit` 1–100
+        and defaults to 50. The emoji-identity summary accepts `limit` 1–20 and
+        defaults to 20. Both use an opaque, scope-bound `cursor`. The people page returns
+        `users` plus `next_cursor`. A stored emoji token may
+        contain up to 64 Unicode code points; the 20 limit is the number of distinct
+        identities emitted in a summary. The legacy request has no `page` or `view`
+        parameters and preserves its existing response shape.
+
         Rate limit: 30 requests per minute.
 
         '
@@ -12975,18 +13064,65 @@ paths:
           type: string
           format: uuid
         description: Message UUID
+      - $ref: '#/components/parameters/CollectionPage'
+      - name: view
+        in: query
+        schema:
+          type: string
+          enum: [users]
+        description: Required with `page=v1` when listing reactors for `emoji`.
+      - name: emoji
+        in: query
+        schema:
+          type: string
+          maxLength: 64
+        description: Exact stored reaction identity (up to 64 Unicode code points) for `view=users`; required only for that view.
+      - $ref: '#/components/parameters/ReactionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
-          description: Reactions grouped by emoji
+          description: Reactions grouped by emoji or negotiated reactors
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  reactions:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/ReactionSummary'
+                oneOf:
+                - type: object
+                  required: [reactions]
+                  not:
+                    required: [next_cursor]
+                  properties:
+                    reactions:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/ReactionSummary'
+                - type: object
+                  required: [reactions, next_cursor]
+                  properties:
+                    reactions:
+                      type: array
+                      maxItems: 20
+                      items:
+                        $ref: '#/components/schemas/ReactionSummaryV1'
+                    next_cursor:
+                      $ref: '#/components/schemas/CollectionNextCursor'
+                - type: object
+                  required: [users, next_cursor]
+                  properties:
+                    users:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/ReactionUser'
+                    next_cursor:
+                      $ref: '#/components/schemas/CollectionNextCursor'
+              examples:
+                negotiatedSummary:
+                  value:
+                    reactions: [{emoji: "👍", count: 3, me: true}]
+                    next_cursor: null
+                reactors:
+                  value:
+                    users: [{user_id: "00000000-0000-0000-0000-000000000000", username: "sam"}]
+                    next_cursor: null
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -18732,7 +18868,12 @@ paths:
       summary: Get server audit log
       description: 'Get paginated audit log entries for a server, newest first.
 
-        Requires the View Audit Log permission.
+        Requires the View Audit Log permission. `page=v1` opts into a sealed cursor
+        page (`limit` 1–100) bound to the caller, server and route. Its response adds
+        `next_cursor` and is capped at 256 KiB; a large metadata value is omitted as
+        `metadata_deferred: true`, while an overlong `metadata.reason` is shortened to
+        512 characters and marked `reason_truncated: true`. Existing `limit`/`offset`
+        requests without `page=v1` keep the legacy response.
 
         Rate limit: 30 requests per minute.
 
@@ -18742,6 +18883,8 @@ paths:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionCursor'
       - name: limit
         in: query
         required: false
@@ -18775,6 +18918,8 @@ paths:
                     type: integer
                   offset:
                     type: integer
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -18790,6 +18935,12 @@ paths:
       summary: List banned members
       description: 'List all banned users for a server. Requires the Ban Members permission.
 
+        `page=v1` opts into a cursor page with `limit` 1–100 and a sealed cursor
+        bound to the caller, server and route. The negotiated object is `{bans,
+        next_cursor}` and is capped at 256 KiB. A reason longer than 512 characters
+        is shortened and marked `reason_truncated: true`. No active-ban quota is
+        imposed. Without `page=v1`, the legacy bare array remains.
+
         Rate limit: 10 requests per minute.
 
         '
@@ -18798,15 +18949,20 @@ paths:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Ban list
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/BannedMember'
+                oneOf:
+                - type: array
+                  items:
+                    $ref: '#/components/schemas/BannedMember'
+                - $ref: '#/components/schemas/BannedMemberPage'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -18954,7 +19110,10 @@ paths:
       tags:
       - ChannelGroups
       summary: List channel groups
-      description: 'Get all channel groups for a server, ordered by position.
+      description: 'Get all channel groups for a server, ordered by position. `page=v1` negotiates
+        the bounded cursor response (`limit` 1–100); only that response includes `next_cursor`
+        and `order_revision`, the opaque current ordering revision required for an atomic reorder.
+        Without `page=v1`, the legacy `{channel_groups: [...]}` response remains unchanged.
 
         Rate limit: 30 requests per minute (user-based).
 
@@ -18963,18 +19122,37 @@ paths:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Channel groups list
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  groups:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/ChannelGroup'
+                oneOf:
+                - type: object
+                  required: [channel_groups]
+                  not:
+                    required: [next_cursor]
+                  properties:
+                    channel_groups:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/ChannelGroup'
+                - type: object
+                  required: [channel_groups, next_cursor, order_revision]
+                  properties:
+                    channel_groups:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/ChannelGroup'
+                    next_cursor:
+                      $ref: '#/components/schemas/CollectionNextCursor'
+                    order_revision:
+                      type: string
+                      description: Opaque revision for a subsequent group reorder.
         '400':
           $ref: '#/components/responses/BadRequest'
     post:
@@ -19001,7 +19179,7 @@ paths:
               properties:
                 name:
                   type: string
-                  minLength: 3
+                  minLength: 1
                   maxLength: 100
       responses:
         '201':
@@ -19009,7 +19187,17 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ChannelGroup'
+                type: object
+                required: [channel_group]
+                properties:
+                  channel_group:
+                    $ref: '#/components/schemas/ChannelGroup'
+        '409':
+          description: A new channel group would exceed the enabled 500-group limit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionLimitError'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -19029,7 +19217,10 @@ paths:
       tags:
       - ChannelGroups
       summary: Update a channel group
-      description: 'Rename a channel group. Requires owner or admin role.
+      description: 'Rename a channel group, or atomically move it when `destination_rank` and
+        `order_revision` are supplied. A reorder request requires both fields and must not
+        send legacy `position`; `order_revision` prevents a stale client from moving against
+        a changed order. Requires owner or admin role.
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -19050,20 +19241,53 @@ paths:
           application/json:
             schema:
               type: object
-              required:
-              - name
               properties:
                 name:
                   type: string
-                  minLength: 3
-                  maxLength: 100
+                position:
+                  type: integer
+                  minimum: 0
+                  maximum: 499
+                  description: Legacy absolute position. When enforcement is active it must also be a current rank.
+                destination_rank:
+                  type: integer
+                  minimum: 0
+                  maximum: 499
+                  description: Zero-based destination in the current ordered list.
+                order_revision:
+                  type: string
+                  minLength: 1
+                  description: Revision from the group list or first channel page.
+              oneOf:
+              - required: [destination_rank, order_revision]
+                not:
+                  required: [position]
+              - not:
+                  anyOf:
+                  - required: [destination_rank]
+                  - required: [order_revision]
       responses:
         '200':
-          description: Channel group updated
+          description: Updated channel group. An atomic move also returns the resulting order revision.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ChannelGroup'
+                type: object
+                required: [channel_group]
+                properties:
+                  channel_group:
+                    $ref: '#/components/schemas/ChannelGroup'
+                  order_revision:
+                    type: string
+                    description: Present only for destination_rank moves.
+        '409':
+          description: The order changed or the group list needs reduction before it can be moved. Refresh the order before retrying.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/CollectionLimitError'
+                - $ref: '#/components/schemas/Error'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -19117,11 +19341,20 @@ paths:
       tags:
       - Channels
       summary: List channels in a server
-      description: 'Rate limit: 30 requests per minute.'
+      description: >-
+        Legacy requests include channels and groups. With page=v1, the initial response
+        includes the first channel_groups page, channel_groups_next_cursor for the group
+        route and channel_groups_order_revision. Follow next_cursor to page only channels.
+        Subsequent channel pages omit all group fields. Channel page boundaries and look-ahead
+        are determined only from channels the caller may view. Hidden channels do not create
+        an empty page or an additional continuation. Rate limit is 30 requests per minute.
       security:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Channel list
@@ -19129,11 +19362,22 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [channels]
                 properties:
                   channels:
                     type: array
                     items:
                       $ref: '#/components/schemas/Channel'
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
+                  channel_groups:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ChannelGroup'
+                  channel_groups_next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
+                  channel_groups_order_revision:
+                    type: string
         '400':
           $ref: '#/components/responses/BadRequest'
   /servers/{id}/channels/reorder:
@@ -25186,6 +25430,42 @@ components:
         type: string
         format: uuid
       description: Channel UUID
+    CollectionPage:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [v1]
+      description: Explicitly opts into the bounded collection protocol; omit it for the legacy response.
+    CollectionLimit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+      description: Negotiated collection page size.
+    ReactionLimit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+      description: With `page=v1&view=users`, use 1–100 and omit for the default 50. With `page=v1` and no `view`, use 1–20 and omit for the default 20. The legacy request does not use this parameter.
+    CollectionCursor:
+      name: cursor
+      in: query
+      required: false
+      schema:
+        type: string
+        maxLength: 472
+        pattern: '^[A-Za-z0-9_-]+$'
+      description: Opaque sealed continuation from the prior negotiated response; it is route- and scope-bound.
     KlipyPage:
       name: page
       in: query
@@ -30247,6 +30527,9 @@ components:
                 `attachment_type` nowhere. Clients classify by exact-match
                 allowlist and must never render this string, nor use it to gate
                 rendering, download, or any authorization decision.
+        last_message_deferred:
+          type: boolean
+          description: Present only in a negotiated collection page when the intact last-message preview exceeds the response budget.
         unread_count:
           type: integer
         created_at:
@@ -30306,6 +30589,16 @@ components:
           type: string
           format: date-time
           nullable: true
+        reactions:
+          type: array
+          description: Legacy inline summaries, or bounded identity summaries when `reaction_summary=v1`.
+          items:
+            oneOf:
+            - $ref: '#/components/schemas/ReactionSummary'
+            - $ref: '#/components/schemas/ReactionSummaryV1'
+        reactions_next_cursor:
+          $ref: '#/components/schemas/CollectionNextCursor'
+          description: Present only for a `reaction_summary=v1` message whose reaction identities overflow the first 20.
         created_at:
           type: string
           format: date-time
@@ -30332,9 +30625,14 @@ components:
             $ref: '#/components/schemas/AttachmentSummary'
         reactions:
           type: array
-          description: Present only when the message has reactions
+          description: Legacy inline summaries, or bounded identity summaries when `reaction_summary=v1`.
           items:
-            $ref: '#/components/schemas/ReactionSummary'
+            oneOf:
+            - $ref: '#/components/schemas/ReactionSummary'
+            - $ref: '#/components/schemas/ReactionSummaryV1'
+        reactions_next_cursor:
+          $ref: '#/components/schemas/CollectionNextCursor'
+          description: Present only for a `reaction_summary=v1` message whose reaction identities overflow the first 20.
         call_event_payload:
           type: object
           nullable: true
@@ -31169,6 +31467,55 @@ components:
         password:
           type: string
           description: Existing account password (shares the /auth/login lockout counter)
+    CollectionLimitError:
+      type: object
+      required: [error, code, collection, limit]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          enum: [collection_limit]
+        collection:
+          type: string
+        limit:
+          type: integer
+    CollectionNextCursor:
+      type: string
+      nullable: true
+      maxLength: 472
+      pattern: '^[A-Za-z0-9_-]+$'
+      description: Opaque continuation cursor, or null after the final negotiated page.
+    BannedMemberPage:
+      type: object
+      required: [bans, next_cursor]
+      properties:
+        bans:
+          type: array
+          items:
+            $ref: '#/components/schemas/BannedMember'
+        next_cursor:
+          $ref: '#/components/schemas/CollectionNextCursor'
+      example:
+        bans: []
+        next_cursor: null
+    ReactionSummaryV1:
+      type: object
+      required: [emoji, count, me]
+      not:
+        required: [users]
+      properties:
+        emoji:
+          type: string
+        count:
+          type: integer
+          minimum: 1
+          description: Exact authorized reactor count for this emoji.
+        me:
+          type: boolean
+        custom_emoji:
+          $ref: '#/components/schemas/CustomEmojiSummary'
+      description: Negotiated reaction identity. It deliberately has no `users` field.
     ReactionUser:
       type: object
       properties:

@@ -622,6 +622,10 @@ func (h *Handler) GetChannelPins(c *gin.Context) {
 	if _, ok := h.checkChannelAccess(c, channelID, userID); !ok {
 		return
 	}
+	reactionSummary, ok := ParseReactionSummary(c)
+	if !ok {
+		return
+	}
 
 	rows, err := h.db.Query(`
 		SELECT m.id, m.channel_id, m.user_id, m.content, m.key_version, m.e2ee_format,
@@ -659,7 +663,15 @@ func (h *Handler) GetChannelPins(c *gin.Context) {
 		return
 	}
 
-	h.enrichMessages(messages, userID)
+	if reactionSummary {
+		if err := h.enrichNegotiatedMessages(c.Request.Context(), messages, userID); err != nil {
+			h.log.Error("load reaction summaries", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFetchReactions})
+			return
+		}
+	} else {
+		h.enrichMessages(messages, userID)
+	}
 
 	c.JSON(http.StatusOK, gin.H{"pinned_messages": messages, "count": len(messages)})
 }
@@ -684,7 +696,9 @@ type dmPinnedMessage struct {
 	AvatarURL      *string    `json:"avatar_url,omitempty"`
 	// Attachments mirrors the field a pinned channel message carries, so a
 	// client renders a pinned DM file as it renders a pinned channel file.
-	Attachments []models.AttachmentSummary `json:"attachments,omitempty"`
+	Attachments         []models.AttachmentSummary `json:"attachments,omitempty"`
+	Reactions           []models.ReactionSummary   `json:"reactions,omitempty"`
+	ReactionsNextCursor *string                    `json:"reactions_next_cursor,omitempty"`
 }
 
 // attachDMPinAttachments batch-loads and attaches file attachment summaries to
@@ -730,6 +744,10 @@ func (h *Handler) getDMConversationPins(c *gin.Context, conversationID, userID s
 		return
 	}
 
+	reactionSummary, ok := ParseReactionSummary(c)
+	if !ok {
+		return
+	}
 	// purge.HiddenRangeFilter is applied as on every dm_messages reader, but it
 	// matches nothing here: a hidden range never covers a pinned message
 	// (#3458 §18), so a pin stays in this list for a viewer who cleared or
@@ -781,7 +799,13 @@ func (h *Handler) getDMConversationPins(c *gin.Context, conversationID, userID s
 	}
 
 	h.attachDMPinAttachments(pinned)
-
+	if reactionSummary {
+		if err := h.attachNegotiatedDMPinReactions(c.Request.Context(), pinned, userID); err != nil {
+			h.log.Error("load DM pin reaction summaries", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFetchReactions})
+			return
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{"pinned_messages": pinned, "count": len(pinned), "conversation_id": conversationID})
 }
 

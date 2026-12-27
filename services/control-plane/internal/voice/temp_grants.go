@@ -181,6 +181,10 @@ func (m *tempGrantManager) grantTemporaryChannelAccessWithCredential(
 	// predicate makes a permanent row a committed no-op and never overwrites it.
 	// A refresh also clears inactive_any_rank, so a temporary row holds exactly
 	// tempGrantAllow, 0 and 0 (D-P19, I7).
+	if err := rbac.EnsureChannelOverrideCapacityTx(ctx, tx, channelID, "user", userID); err != nil {
+		return false, fmt.Errorf("temp grant channel override capacity: %w", err)
+	}
+
 	var grantXmin string
 	err = tx.QueryRowContext(ctx,
 		`INSERT INTO channel_permission_overrides

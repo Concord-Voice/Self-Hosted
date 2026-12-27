@@ -92,8 +92,8 @@ except ImportError:
 # Keep explicit digests so source
 # changes require baseline review. Snapshot all inputs to detect test-side mutations.
 SOURCE_HASHES = {
-    "docker-compose.yml": "".join(('11cd31f0', 'b547ba9e', '623aea78', '4f35caed', 'c83315dc', '90a58b10', 'f9d2a68a', 'a52a4c36')),
-    "docker-compose.production.yml": "".join(('deac421e', '74107857', '846c5227', '019fd475', '84a8e12f', 'b1dcb1dd', 'b465ba75', 'e9805709')),
+    "docker-compose.yml": "".join(('c688eb11', '9b26a367', '621198e0', '1251adf4', 'b81d2f73', '94d8b035', '816123d0', 'c6cf5a04')),
+    "docker-compose.production.yml": "".join(('d0fd8c91', '6d2ecda3', 'b92bf8b2', '6bffb792', 'b6dabecd', 'd3f41402', '1f6c00e0', '7ff2550c')),
 }
 SOURCE_FILES = tuple(SOURCE_HASHES) + ("docker-compose.selfhost.yml",)
 if not check("all shared Compose source inputs are available",

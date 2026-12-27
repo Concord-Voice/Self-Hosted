@@ -17,6 +17,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/clientconfig"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/directory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
@@ -1568,6 +1569,8 @@ func NewRouter(
 	stepUpPasswordHandler.SetSecurityEvents(securityEvents)
 	clientConfigHandler := clientconfig.NewHandler(cfg, liveSpa, log)
 	serverCapabilitiesHandler := servercapabilities.NewHandler(cfg)
+	pageCodec := collection.NewCodec(cfg.JWTSecret)
+	serverCapabilitiesHandler.SetCollectionPagesV1(pageCodec != nil)
 	// Mirrors the registration condition of the chunked upload session routes
 	// EXACTLY: they are registered only when mediaHandler is non-nil, and every
 	// one of them answers 503 when the session Redis is nil. Advertising the
@@ -2154,6 +2157,14 @@ func NewRouter(
 		if cfg.RequireMFAAtSignup {
 			protected.Use(middleware.RequireSetupCompleted(db))
 		}
+		protected.Use(func(c *gin.Context) {
+			ctx := collection.WithCodec(c.Request.Context(), pageCodec)
+			if cfg.CollectionLimitsEnabled {
+				ctx = collection.WithEnforcement(ctx)
+			}
+			c.Request = c.Request.WithContext(ctx)
+			c.Next()
+		})
 		{
 			// The media plane records an exact A1 candidate before its A2
 			// promotion. The handler itself requires the service-hop proof;
