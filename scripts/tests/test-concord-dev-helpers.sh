@@ -77,6 +77,41 @@ fi
 )
 echo "PASS: inspection and teardown can interpolate without giving startup placeholder credentials"
 
+# A restart retains Docker. The TLS revision must identify the public chain
+# that Compose should mount, even if every path and service NKey is unchanged.
+mkdir -p "$STUB_DIR/dev/scripts"
+cp "$CONCORD_DEV" "$STUB_DIR/dev/scripts/concord-dev.sh"
+bash -eu -o pipefail -s -- "$STUB_DIR/dev/scripts/concord-dev.sh" <<'NATS_REVISION_TEST'
+source "$1"
+fixture="$PROJECT_ROOT/.dev/nats"
+mkdir -p "$PROJECT_ROOT/services/control-plane" "$fixture/ca" "$fixture/server"
+go() { [[ "$*" == "run ./cmd/natstest-gen --output $fixture" ]]; }
+for role in control-plane media-plane ops-agent; do
+  mkdir -p "$fixture/$role"
+  for file in nkey.seed nkey.pub key.pem cert.pem; do
+    printf 'fixture\n' > "$fixture/$role/$file"
+  done
+done
+printf 'fixture\n' > "$fixture/bus_mac_keyring"
+printf 'first CA\n' > "$fixture/ca/ca.crt"
+printf 'first server\n' > "$fixture/server/cert.pem"
+unset NATS_SERVER_TLS_REVISION
+prepare_dev_nats
+first="${NATS_SERVER_TLS_REVISION:-}"
+[[ "$first" =~ ^[0-9a-f]{64}$ ]]
+prepare_dev_nats
+[[ "$NATS_SERVER_TLS_REVISION" == "$first" ]]
+printf 'renewed CA\n' > "$fixture/ca/ca.crt"
+prepare_dev_nats
+second="$NATS_SERVER_TLS_REVISION"
+[[ "$second" != "$first" ]]
+printf 'renewed server\n' > "$fixture/server/cert.pem"
+prepare_dev_nats
+[[ "$NATS_SERVER_TLS_REVISION" != "$second" ]]
+bash -c '[[ -n "$NATS_SERVER_TLS_REVISION" ]]'
+NATS_REVISION_TEST
+echo "PASS: stable NATS fixtures preserve the Compose revision and renewed certificates change it"
+
 # ── port_in_use() ─────────────────────────────────────────────────────
 # Use a port in the registered range (1024-49151) that is vanishingly
 # unlikely to be bound. Ports 1-1023 are privileged and won't be bound

@@ -7641,18 +7641,18 @@ func (s *NATSSubscriber) persistDMRoomEmptySummary(
 	}
 	s.publishDMCallEvent(ctx, conversationID, row)
 	if eligibility == dm.HistoryPrevious && err == nil && row == nil {
-		s.replayEndedDMCallClear(ctx, event, conversationID, summary.CallID)
+		s.replayEndedDMCall(ctx, event, conversationID, summary.CallID)
 	}
 	return true, eligibility == dm.HistoryCurrent
 }
 
 // A duplicate summary can arrive after another replica removed the shared
-// roster. Deliver the absent badge to this replica only when no replacement
-// exists. Never run lease cleanup or broadcast a live room transition here.
-func (s *NATSSubscriber) replayEndedDMCallClear(
+// roster. Replay the call-scoped roster and badge clears locally only when
+// no replacement exists. Previous-call evidence cannot authorize shared cleanup.
+func (s *NATSSubscriber) replayEndedDMCall(
 	ctx context.Context, event voiceRoomEmptyEvent, conversationID, callID uuid.UUID,
 ) {
-	if s.activity == nil || dm.HasLocalPendingDMCall(conversationID) {
+	if dm.HasLocalPendingDMCall(conversationID) {
 		return
 	}
 	if _, live, err := dm.LookupDMVoiceCallLease(ctx, s.redis, conversationID); err != nil || live {
@@ -7664,6 +7664,10 @@ func (s *NATSSubscriber) replayEndedDMCallClear(
 	}
 	participants, err := parseCompletedCallParticipants(event.ParticipantUserIDs)
 	if err != nil || len(participants) == 0 {
+		return
+	}
+	s.broadcastPrivateVoiceRoomEmpty(event, conversationID)
+	if s.activity == nil {
 		return
 	}
 	if err := s.activity.ReplayEndedPrivateCall(ctx, conversationID, callID, participants); err != nil {

@@ -42,11 +42,18 @@ func TestHandleRoomEmpty_DMHistoryRequiresTerminalCallEvidence(t *testing.T) {
 		evidenceKey := dmCallHistoryEvidenceKey(conversationID, priorCallID)
 		require.Equal(t, int64(1), ts.Redis.Exists(context.Background(), evidenceKey).Val())
 
+		frames := 0
+		sub.SetPrivateVoiceDurabilityHooksForTest(nil, nil, func(_, _ uuid.UUID, action string) {
+			if action == "room_empty" {
+				frames++
+			}
+		})
 		insertDMVoiceParticipant(t, ts.DB, conversationID, callee.ID)
 		summary := dmRoomEmptySummary(t, conversationID, priorCallID, caller.ID, []string{caller.ID, callee.ID})
 		sub.HandleRoomEmptyAt(summary, time.Now().UTC())
 		sub.HandleRoomEmptyAt(summary, time.Now().UTC())
 
+		assert.Zero(t, frames, "the old call must not broadcast over a replacement")
 		assert.Equal(t, 1, dmCallEventCount(t, ts, priorCallID))
 		assert.Equal(t, 0, dmCallEventCount(t, ts, replacementCallID))
 		lease, found, err := dm.LookupDMVoiceCallLease(context.Background(), ts.Redis, uuid.MustParse(conversationID))
@@ -86,6 +93,34 @@ func TestHandleRoomEmpty_DMHistoryRequiresTerminalCallEvidence(t *testing.T) {
 
 		assert.Zero(t, dmCallEventCount(t, ts, priorCallID))
 	})
+}
+
+func TestRoomEmptyReplaysLocalRosterAfterPeerCleanup(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	winner := newTestSubscriber(ts)
+	replicaHub, replicaURL := newVoiceReplicaHub(t, ts)
+	peer := newTestSubscriberWithHub(ts, replicaHub)
+	caller := ts.CreateTestUser(t, "ended_roster_caller")
+	member := ts.CreateTestUser(t, "ended_roster_peer")
+	conversation := ts.CreateDMConversation(t, caller.ID, member.ID)
+	call := uuid.NewString()
+	authorizeDMCallHistory(t, ts, conversation, caller.ID, call, call)
+	insertDMVoiceParticipant(t, ts.DB, conversation, member.ID)
+	summary := dmRoomEmptySummary(t, conversation, call, caller.ID, []string{caller.ID, member.ID})
+	winner.HandleRoomEmptyAt(summary, time.Now().UTC())
+	require.Zero(t, countDMVoiceParticipants(t, ts.DB, conversation))
+	require.Equal(t, 1, dmCallEventCount(t, ts, call))
+
+	// Connect to the other hub after cleanup so the winner cannot supply
+	// the frame. The peer must deliver it even for a duplicate history row.
+	conn := connectVoiceWireClientAtURL(t, ts, replicaHub, replicaURL, member)
+	synchronizeVoiceWireClient(t, conn)
+	peer.HandleRoomEmptyAt(summary, time.Now().UTC())
+	frame := waitForVoiceWireType(t, conn, "dm_voice_state_update")
+	require.Equal(t, "room_empty", frame.Data["action"])
+	require.Equal(t, conversation, frame.Data["conversation_id"])
+	require.Equal(t, call, frame.Data["call_id"])
+	require.Equal(t, 1, dmCallEventCount(t, ts, call))
 }
 
 func setupTerminalDMCallWithReplacement(t *testing.T) (*testhelpers.TestServer, *voice.NATSSubscriber, string, testhelpers.TestUser, testhelpers.TestUser, string, string) {

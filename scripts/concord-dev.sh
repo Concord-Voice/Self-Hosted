@@ -1314,7 +1314,7 @@ env_drift_warn() {
 # fixture never enters source control; values are deliberately not printed.
 prepare_dev_nats() {
   local fixture_dir="$PROJECT_ROOT/.dev/nats"
-  local value_file
+  local value_file server_cert="$fixture_dir/server/cert.pem"
 
   (
     cd "$PROJECT_ROOT/services/control-plane" || exit 1
@@ -1360,7 +1360,7 @@ prepare_dev_nats() {
   DEV_NATS_CONTROL_PLANE_KEY_FILE="$fixture_dir/control-plane/key.pem"
   DEV_NATS_MEDIA_PLANE_CERT_FILE="$fixture_dir/media-plane/cert.pem"
   DEV_NATS_MEDIA_PLANE_KEY_FILE="$fixture_dir/media-plane/key.pem"
-  for value_file in "$DEV_NATS_CA_FILE" "$DEV_NATS_CONTROL_PLANE_CERT_FILE" \
+  for value_file in "$DEV_NATS_CA_FILE" "$server_cert" "$DEV_NATS_CONTROL_PLANE_CERT_FILE" \
     "$DEV_NATS_CONTROL_PLANE_KEY_FILE" "$DEV_NATS_MEDIA_PLANE_CERT_FILE" \
     "$DEV_NATS_MEDIA_PLANE_KEY_FILE"; do
     [[ -f "$value_file" && ! -L "$value_file" ]] || {
@@ -1369,6 +1369,10 @@ prepare_dev_nats() {
     }
   done
 
+  # A restart keeps Docker running. Change the Compose label when the
+  # broker needs to load a renewed CA or server certificate.
+  NATS_SERVER_TLS_REVISION="$(_lock_sha256 "$DEV_NATS_CA_FILE" "$server_cert")" || return 1
+  export NATS_SERVER_TLS_REVISION
   export NATS_TEST_FIXTURE_DIR="$DEV_NATS_CERTS_DIR"
   export NATS_URL=tls://127.0.0.1:4222
   export NATS_NKEY_SEED="$DEV_NATS_CONTROL_PLANE_NKEY_SEED"
@@ -1568,7 +1572,7 @@ verb_up() {
   # Only Compose needs all three identities. Each native launch sets its own.
   unset NATS_CONTROL_PLANE_NKEY_SEED NATS_MEDIA_PLANE_NKEY_SEED NATS_OPS_AGENT_NKEY_SEED
   unset NATS_NKEY_SEED NATS_TLS_KEY_FILE NATS_TLS_CA_FILE NATS_TLS_CERT_FILE BUS_MAC_KEYRING
-  unset NATS_TEST_FIXTURE_DIR NATS_CERTS_DIR
+  unset NATS_TEST_FIXTURE_DIR NATS_CERTS_DIR NATS_SERVER_TLS_REVISION
   _up_control_plane "$no_rebuild" || return 1
   _up_media_plane "$no_rebuild" || return 1
   voice_native_activate || return 1
