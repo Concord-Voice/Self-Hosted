@@ -42,9 +42,19 @@ Before the Host Agent starts authorization, it runs the wrapper's fixed local up
 
 A package or archive installation has no supported Host Agent update. The Host Agent returns 409 `update_requires_checkout`. Use the verified archive procedure in [Self-host archive update and recovery](selfhost-archive-update.md) for that installation.
 
-A checkout with an empty or comment-only `release-signers` file returns 409 `update_requires_signers`. Obtain trusted release keys through the release-publisher process. Do not create trust from the requested tag, remote response, or downloaded archive.
+A checkout returns 409 `update_requires_signers` if the wrapper cannot read a public key from `release-signers`.
+Check for a missing or unreadable file, a symbolic link, or a file that is not a regular file.
+An empty file, comments alone or keys that fail SSH parsing also cause this refusal.
+Obtain verified release keys from the release publisher.
+Do not use the requested tag, remote response or downloaded archive to establish trust.
 
-An unreadable, old, or failed local check returns 409 `update_check_failed`. Repair the local installation or use the documented archive procedure. An initial refusal prevents the WebAuthn prompt. The agent checks again before it consumes the proof and at job admission. A refusal at any of these checks does not create a job or consume the hourly backup interval. A later backup remains available unless an earlier backup or update already used that interval.
+The agent returns 409 `update_check_failed` if the wrapper check fails, times out or returns oversized or unrecognized output.
+Check that the Host Agent and wrapper come from the same release.
+
+An initial refusal prevents the WebAuthn prompt.
+The agent checks again before it consumes the proof and at job admission.
+A refusal at any of these checks does not create a job or consume the hourly backup interval.
+A backup remains available unless an earlier backup or update already used that interval.
 
 - Only one write runs at a time; another gets 409 `write_in_progress`.
   Reads keep working while it runs. The lock covers only the agent: do not
@@ -123,15 +133,15 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
 | `GET /admin/api/v1/server/jobs` | `/v1/jobs` |
 | `GET /admin/api/v1/server/jobs/<id>` | `/v1/jobs/<id>` |
 | `GET /admin/api/v1/server/backups` | `/v1/backups` |
-| `POST /admin/api/v1/server/stepup` | none: starts a WebAuthn check |
+| `POST /admin/api/v1/server/stepup` | `/v1/authorizations` |
 | `POST /admin/api/v1/server/actions/<action>` | `/v1/actions/<action>` |
 
 ### Console write actions
 
-1. Every action starts a fresh, user-verified WebAuthn ceremony in the Host
-   Agent. Its root-owned authorizer store supplies the administrator's
-   credential; the control plane cannot substitute a credential from its
-   database.
+1. Each eligible write requires a new WebAuthn challenge and user verification.
+   The Host Agent reads the administrator's credential from its root-owned
+   authorizer store. The control plane cannot substitute a credential from
+   its database.
 2. The console sends the normalized action and, for update or restore, its
    tag or archive to begin the ceremony. For an update, the Host Agent checks
    eligibility before it issues the challenge. The agent returns a one-use handle
@@ -171,8 +181,8 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
 
 The Server page's Actions panel uses these routes. It has buttons for start,
 stop, restart and back up, a release-tag field for update and a backup picker
-for restore. It asks for the security key before all six write actions,
-follows the running job every 5 seconds, shows its output and lists recent
+for restore. It asks for the security key only after the agent issues a challenge.
+It follows the running job every 5 seconds, shows its output and lists recent
 jobs. While a job runs the buttons are disabled. The panel checks the jobs list
 every 30 seconds, so a job started in another tab or by another admin locks
 them too. A rate-limited or failed poll is retried; it does not drop the job. On an
@@ -230,7 +240,7 @@ sudo systemctl restart concord-agent
 Later imports, revocations and counter updates take effect without a restart,
 because the agent reads the file on every check.
 
-Then have the imported administrator begin a host write from the Admin Console.
+Then have the imported administrator begin an eligible host write from the Admin Console.
 It must reach the WebAuthn authorization prompt rather than report
 `authorizer_unavailable`; only complete the action if it is an intended host
 operation. While the Host Agent overlay is active, admin WebAuthn login also
