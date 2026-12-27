@@ -1,6 +1,6 @@
 # Account erasure with an explicit message choice
 
-**Joint design for [#860](https://github.com/Concord-Voice/Self-Hosted/issues/860) and [#859](https://github.com/Concord-Voice/Self-Hosted/issues/859) · 26 December 2026 · Proposed for review**
+**Joint design for [#860](https://github.com/Concord-Voice/Self-Hosted/issues/860) and [#859](https://github.com/Concord-Voice/Self-Hosted/issues/859) · 26 December 2026 · Approved for staged implementation**
 
 Parent [#858](https://github.com/Concord-Voice/Self-Hosted/issues/858) · [Implementation plan](../plans/2026-12-26-860-859-erasure-history.md) · [Operator policy](../../policies/data-retention.md#account-deletion)
 
