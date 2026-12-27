@@ -438,10 +438,9 @@ func (h *Handler) ListConversations(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"conversations": conversations})
 }
 
-// Both list modes share one projection and the same viewer predicates. Keep
-// the legacy preview order and use a stable tie-breaker for cursor pages.
-// TestConversationQueriesMatchHiddenRangeFilter checks both literal predicates.
-const conversationPreviewSQL = `
+// Keep both queries literal. TestConversationQueriesMatchHiddenRangeFilter
+// checks the viewer predicates and the common fields across both read modes.
+const queryConversationsSQL = `
 		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by, dc.creator_departed, dc.history_read_only,
 		       dc.expiration_window_seconds, dc.expiration_updated_at, dc.expiration_revision, dc.expiration_backfill_mode IS NOT NULL,
 		       dc.expiration_window_seconds IS NOT NULL AND dc.expiration_include_pinned, dc.created_at,
@@ -475,9 +474,8 @@ const conversationPreviewSQL = `
 		        WHERE hr.user_id = $1 AND hr.conversation_id = m.conversation_id
 		          AND m.created_at >= hr.hidden_from AND m.created_at < hr.hidden_to
 		          AND m.pinned_at IS NULL
-		          AND (hr.includes_own OR m.user_id IS DISTINCT FROM $1))`
-
-const conversationAttachmentSQL = `
+		          AND (hr.includes_own OR m.user_id IS DISTINCT FROM $1))
+		    ORDER BY m.created_at DESC LIMIT 1
 		) dm ON TRUE
 		LEFT JOIN LATERAL (
 		    SELECT mf.file_type, mf.mime_type
@@ -487,14 +485,55 @@ const conversationAttachmentSQL = `
 		      AND erasure_history_can_read('file', mf.id, $1)
 		    ORDER BY ma.position
 		    LIMIT 1
-		) att ON TRUE`
-
-const queryConversationsSQL = conversationPreviewSQL + `
-		    ORDER BY m.created_at DESC LIMIT 1` + conversationAttachmentSQL + `
+		) att ON TRUE
 		ORDER BY COALESCE(dm.created_at, dc.created_at) DESC`
 
-const hydrateConversationPageSQL = conversationPreviewSQL + `
-		    ORDER BY m.created_at DESC, m.id DESC LIMIT 1` + conversationAttachmentSQL + `
+const hydrateConversationPageSQL = `
+		SELECT dc.id, dc.is_group, dc.is_personal, dc.name, dc.icon_url, dc.created_by, dc.creator_departed, dc.history_read_only,
+		       dc.expiration_window_seconds, dc.expiration_updated_at, dc.expiration_revision, dc.expiration_backfill_mode IS NOT NULL,
+		       dc.expiration_window_seconds IS NOT NULL AND dc.expiration_include_pinned, dc.created_at,
+		       dm.content, dm.expires_at, dm.created_at, dm.user_id, dm.author_deleted, dm.type, dm.call_event_payload, dm.key_version, dm.e2ee_format,
+		       att.file_type, att.mime_type,
+		       (SELECT COUNT(*) FROM dm_messages m
+		        WHERE m.conversation_id = dc.id
+		          AND erasure_history_can_read('dm', m.id, $1)
+		          AND m.created_at > COALESCE(drs.last_read_at, '1970-01-01')
+		          AND m.user_id IS DISTINCT FROM $1
+		          AND NOT EXISTS (
+		            SELECT 1 FROM dm_message_hidden_ranges hr
+		            WHERE hr.user_id = $1 AND hr.conversation_id = m.conversation_id
+		              AND m.created_at >= hr.hidden_from AND m.created_at < hr.hidden_to
+		              AND m.pinned_at IS NULL
+		              AND (hr.includes_own OR m.user_id IS DISTINCT FROM $1))
+		       ) AS unread_count
+		FROM dm_conversations dc
+		JOIN dm_participants dp ON dp.conversation_id = dc.id AND dp.user_id = $1 AND dp.hidden_at IS NULL
+		LEFT JOIN dm_read_states drs ON drs.conversation_id = dc.id AND drs.user_id = $1
+		LEFT JOIN LATERAL (
+		    SELECT m.id, m.content, m.expires_at, m.created_at,
+		           CASE WHEN erasure_history_departed('dm', m.id) THEN NULL ELSE m.user_id::text END AS user_id,
+		           erasure_history_departed('dm', m.id) AS author_deleted,
+		           m.type, m.call_event_payload, m.key_version, m.e2ee_format
+		    FROM dm_messages m
+		    WHERE m.conversation_id = dc.id
+		      AND erasure_history_can_read('dm', m.id, $1)
+		      AND NOT EXISTS (
+		        SELECT 1 FROM dm_message_hidden_ranges hr
+		        WHERE hr.user_id = $1 AND hr.conversation_id = m.conversation_id
+		          AND m.created_at >= hr.hidden_from AND m.created_at < hr.hidden_to
+		          AND m.pinned_at IS NULL
+		          AND (hr.includes_own OR m.user_id IS DISTINCT FROM $1))
+		    ORDER BY m.created_at DESC, m.id DESC LIMIT 1
+		) dm ON TRUE
+		LEFT JOIN LATERAL (
+		    SELECT mf.file_type, mf.mime_type
+		    FROM dm_message_attachments ma
+		    INNER JOIN media_files mf ON mf.id = ma.file_id
+		    WHERE ma.message_id = dm.id AND mf.deleted_at IS NULL
+		      AND erasure_history_can_read('file', mf.id, $1)
+		    ORDER BY ma.position
+		    LIMIT 1
+		) att ON TRUE
 		WHERE dc.id = ANY($2::uuid[])`
 
 func (h *Handler) queryConversations(ctx context.Context, userID string) ([]conversationResponse, []string, error) {

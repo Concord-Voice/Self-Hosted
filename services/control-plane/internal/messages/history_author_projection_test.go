@@ -33,6 +33,14 @@ func TestHistoryMessageAndReplyAuthorProjection(t *testing.T) {
 			assert.Equal(t, tc.wantDisplay, message.DisplayName)
 			assert.Equal(t, tc.wantAvatar, message.AvatarURL)
 
+			pin := dmPinnedMessage{UserID: "author", E2EEFormat: tc.format}
+			pin.setAuthor(username, display, avatar, tc.departed)
+			assert.Equal(t, tc.wantID, pin.UserID)
+			assert.Equal(t, tc.wantUsername, pin.Username)
+			assert.Equal(t, tc.wantDisplay, pin.DisplayName)
+			assert.Equal(t, tc.wantAvatar, pin.AvatarURL)
+			assert.Equal(t, tc.departed, pin.AuthorDeleted)
+
 			reply := models.RepliedToSummary{UserID: "author", E2EEFormat: tc.format}
 			setReplyAuthor(&reply, username, display, tc.departed)
 			assert.Equal(t, tc.wantID, reply.UserID)

@@ -743,6 +743,25 @@ func (h *Handler) attachDMPinAttachments(pinned []dmPinnedMessage, viewerID stri
 	}
 }
 
+// setAuthor keeps the authenticated sender ID only when the format needs it.
+func (m *dmPinnedMessage) setAuthor(username, displayName, avatarURL sql.NullString, departed bool) {
+	if departed {
+		m.AuthorDeleted = true
+		if m.E2EEFormat == nil {
+			m.UserID = ""
+		}
+		m.Username = "Deleted account"
+		return
+	}
+	m.Username = username.String
+	if displayName.Valid {
+		m.DisplayName = &displayName.String
+	}
+	if avatarURL.Valid {
+		m.AvatarURL = &avatarURL.String
+	}
+}
+
 // getDMConversationPins returns all pinned messages for a DM conversation.
 // Authorization: the requester must be a participant of the conversation.
 func (h *Handler) getDMConversationPins(c *gin.Context, conversationID, userID string) {
@@ -813,21 +832,7 @@ func (h *Handler) getDMConversationPins(c *gin.Context, conversationID, userID s
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFetchPinsFailed})
 			return
 		}
-		if departed {
-			m.AuthorDeleted = true
-			if m.E2EEFormat == nil {
-				m.UserID = ""
-			}
-			m.Username = "Deleted account"
-		} else {
-			m.Username = username.String
-			if displayName.Valid {
-				m.DisplayName = &displayName.String
-			}
-			if avatarURL.Valid {
-				m.AvatarURL = &avatarURL.String
-			}
-		}
+		m.setAuthor(username, displayName, avatarURL, departed)
 		pinned = append(pinned, m)
 	}
 	if err := rows.Err(); err != nil {
