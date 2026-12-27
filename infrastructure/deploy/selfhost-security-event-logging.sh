@@ -218,7 +218,8 @@ ${prerotate_body}
 # The Host Agent writes this stream as root and refuses to append past 20 MiB, so
 # an unrotated file eventually disables every root write. It is root:root 0600
 # in a root-only directory (audit.go requires exactly that), never group-writable.
-${root}/host-agent/events.jsonl {
+# New installations use /var/lib. Existing trusted streams keep their location.
+/var/lib/concord-host-agent/events.jsonl ${root}/host-agent/events.jsonl {
     size 19M
     rotate 5
     compress

@@ -171,10 +171,33 @@ than every 5 seconds.
 
 The agent also writes its own bounded, fsynced JSONL security record for every
 denied, admitted, started, succeeded, or failed write at
-`/var/log/concord-security/host-agent/events.jsonl`. It records only the
+`/var/lib/concord-host-agent/events.jsonl` on new installations. It records only the
 action, outcome, fixed reason code, and opaque administrator or job IDs. A
 failed agent audit write refuses a new write before a job starts. This stream
 uses `host-agent-audit.v1`; Nightwatch ingestion is not yet verified.
+
+#### Audit storage and upgrades
+
+The agent creates a private directory under `/var/lib` after it verifies the
+parent directories. The directory belongs to root and has mode `0700`. The
+stream has mode `0600`. The agent keeps the last backup admission time beside
+the stream so that a restart preserves the backup interval.
+
+Existing installations with a trusted stream or backup admission file in
+`/var/log/concord-security/host-agent` keep that location. Keep the records
+and admission file together. If both locations contain a stream or an
+admission file, the agent refuses writes. Preserve both sets of files and
+reconcile the audit history and the last backup time before restarting.
+Run the updated security event logging setup
+when upgrading so that logrotate covers both locations. It rotates the stream
+at 19 MiB, before the agent stops appending at 20 MiB.
+
+If the agent reports that audit storage is unavailable, inspect
+`sudo journalctl -u concord-agent` and check the owner and permissions of
+each directory in the selected path. Leave the system permissions on
+`/var/log` intact. Preserve any existing files for review before changing
+locations. The agent refuses writes without working audit storage. A
+successful health read alone does not confirm write access.
 
 ### Agent authorizer administration
 
@@ -601,7 +624,7 @@ Without an imported store, admin WebAuthn login and Host Agent writes fail close
 5. From the verified staged release, run
    `sudo "$stage/infrastructure/deploy/selfhost-security-event-logging.sh" security-event-logging`.
    Confirm that `/etc/logrotate.d/concord-security` has a stanza for
-   `host-agent/events.jsonl` and that `systemctl is-active concord-security-logrotate.timer`
+   both `/var/lib/concord-host-agent/events.jsonl` and the legacy stream, and that `systemctl is-active concord-security-logrotate.timer`
    reports `active`. If the provisioner refuses the installed logging
    configuration, resolve it before enabling host writes. Create and test the
    [out-of-band action alert](#out-of-band-action-alert).
