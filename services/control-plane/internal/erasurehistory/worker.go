@@ -53,15 +53,22 @@ func (s *Service) Claim(ctx context.Context, owner uuid.UUID) (Lease, error) {
 	return l, nil
 }
 
-// The same lease must still be current when the step finishes. Both SQL
-// statements are constants. All operation and worker values are bound.
+// Both statements require the same live lease. Check again at the end
+// because a worker can run past its deadline during the transition.
 const (
-	leaseGuard        = `j.operation_id=$1 AND j.lease_owner=$2 AND j.lease_token=$3 AND j.generation=$4 AND j.lease_until>clock_timestamp()`
-	lockHistoryJobSQL = `SELECT o.subject_id,o.manifest,o.action,o.nonce
-  FROM erasure_history_jobs j JOIN erasure_history_operations o USING(operation_id)
-  WHERE o.state='erasure_in_progress' AND ` + leaseGuard + ` FOR UPDATE OF j,o`
-	finishHistoryStepSQL = `UPDATE erasure_history_jobs AS j SET lease_until=CASE WHEN $5 THEN NULL ELSE lease_until END,
-  lease_owner=CASE WHEN $5 THEN NULL ELSE lease_owner END WHERE ` + leaseGuard
+	lockHistoryJobSQL = `
+		SELECT o.subject_id, o.manifest, o.action, o.nonce
+		FROM erasure_history_jobs j JOIN erasure_history_operations o USING (operation_id)
+		WHERE o.state = 'erasure_in_progress'
+		  AND j.operation_id = $1 AND j.lease_owner = $2 AND j.lease_token = $3
+		  AND j.generation = $4 AND j.lease_until > clock_timestamp()
+		FOR UPDATE OF j, o`
+	finishHistoryStepSQL = `
+		UPDATE erasure_history_jobs AS j
+		SET lease_until = CASE WHEN $5 THEN NULL ELSE lease_until END,
+		    lease_owner = CASE WHEN $5 THEN NULL ELSE lease_owner END
+		WHERE j.operation_id = $1 AND j.lease_owner = $2 AND j.lease_token = $3
+		  AND j.generation = $4 AND j.lease_until > clock_timestamp()`
 )
 
 // Advance commits one transition with its notification and replay obligations.
@@ -78,9 +85,8 @@ func (s *Service) Advance(ctx context.Context, l Lease, transition func(context.
 	var user, nonce uuid.UUID
 	var raw []byte
 	var action Action
-	args := make([]any, 0, 5)
-	args = append(args, l.OperationID, l.Owner, l.Token, workerGeneration)
-	err = tx.QueryRowContext(ctx, lockHistoryJobSQL, args...).Scan(&user, &raw, &action, &nonce)
+	err = tx.QueryRowContext(ctx, lockHistoryJobSQL, l.OperationID, l.Owner, l.Token, workerGeneration).
+		Scan(&user, &raw, &action, &nonce)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, ErrConflict
 	}
@@ -132,7 +138,7 @@ func (s *Service) Advance(ctx context.Context, l Lease, transition func(context.
 		}
 	}
 	// A worker losing its lease during the callback rolls back every effect.
-	if err = changeOne(ctx, tx, finishHistoryStepSQL, append(args, done)...); err != nil {
+	if err = changeOne(ctx, tx, finishHistoryStepSQL, l.OperationID, l.Owner, l.Token, workerGeneration, done); err != nil {
 		return false, err
 	}
 	if err = tx.Commit(); err != nil {
