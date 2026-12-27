@@ -130,6 +130,90 @@ func TestAuditPublicSetupAndIdentityValidationFailClosed(t *testing.T) {
 	require.False(t, validAuditEvent(AuditEvent{Outcome: "denied", Reason: "client_reason"}))
 }
 
+func trustedAuditPath(t *testing.T, root, name string) string {
+	t.Helper()
+	path := filepath.Join(root, name, "host-agent", "events.jsonl")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	return path
+}
+
+func TestOpenHostAuditSelectsTrustedCurrentBoundary(t *testing.T) {
+	root := t.TempDir()
+	current := trustedAuditPath(t, root, "var-lib")
+	legacy := filepath.Join(root, "var-log", "concord-security", "host-agent", "events.jsonl")
+
+	audit, err := openHostAudit(current, legacy, testOwnerUID(), root)
+	require.NoError(t, err)
+	require.Equal(t, current, audit.path)
+	require.NoError(t, audit.Write(AuditEvent{Outcome: "denied", Reason: "peer_forbidden"}))
+
+	info, err := os.Stat(current)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+}
+
+func TestOpenHostAuditKeepsTrustedLegacyState(t *testing.T) {
+	root := t.TempDir()
+	current := trustedAuditPath(t, root, "var-lib")
+	legacy := trustedAuditPath(t, root, "var-log/concord-security")
+	legacyAudit, err := openAuditAt(legacy, testOwnerUID(), root)
+	require.NoError(t, err)
+	require.NoError(t, legacyAudit.Write(AuditEvent{Outcome: "denied", Reason: "peer_forbidden"}))
+	admission := filepath.Join(filepath.Dir(legacy), "backup-last-admitted")
+	require.NoError(t, os.WriteFile(admission, []byte("1798329600000000000\n"), 0o600))
+
+	audit, err := openHostAudit(current, legacy, testOwnerUID(), root)
+	require.NoError(t, err)
+	require.Equal(t, legacy, audit.path)
+	require.NoError(t, audit.Write(AuditEvent{Outcome: "denied", Reason: "peer_forbidden"}))
+
+	// A restart keeps the trusted legacy stream and the admission record intact.
+	restarted, err := openHostAudit(current, legacy, testOwnerUID(), root)
+	require.NoError(t, err)
+	require.Equal(t, legacy, restarted.path)
+	got, err := os.ReadFile(admission)
+	require.NoError(t, err)
+	require.Equal(t, "1798329600000000000\n", string(got))
+}
+
+func TestOpenHostAuditKeepsLegacyAdmissionStateAfterRotation(t *testing.T) {
+	root := t.TempDir()
+	current := trustedAuditPath(t, root, "var-lib")
+	legacy := trustedAuditPath(t, root, "var-log/concord-security")
+	admission := filepath.Join(filepath.Dir(legacy), "backup-last-admitted")
+	require.NoError(t, os.WriteFile(admission, []byte("1798329600000000000\n"), 0o600))
+
+	audit, err := openHostAudit(current, legacy, testOwnerUID(), root)
+	require.NoError(t, err)
+	require.Equal(t, legacy, audit.path)
+	require.NoError(t, audit.Write(AuditEvent{Outcome: "denied", Reason: "peer_forbidden"}))
+}
+
+func TestOpenHostAuditRefusesBothLocationsWithState(t *testing.T) {
+	root := t.TempDir()
+	current := trustedAuditPath(t, root, "var-lib")
+	legacy := trustedAuditPath(t, root, "var-log/concord-security")
+	_, err := openAuditAt(current, testOwnerUID(), root)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(legacy), "backup-last-admitted"), []byte("1798329600000000000\n"), 0o600))
+
+	_, err = openHostAudit(current, legacy, testOwnerUID(), root)
+	require.ErrorContains(t, err, "both audit locations")
+}
+
+func TestOpenHostAuditRefusesUnsafeExistingLegacyBoundary(t *testing.T) {
+	root := t.TempDir()
+	current := trustedAuditPath(t, root, "var-lib")
+	legacy := trustedAuditPath(t, root, "var-log/concord-security")
+	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(legacy), "backup-last-admitted"), []byte("state"), 0o600))
+	require.NoError(t, os.Chmod(filepath.Dir(legacy), 0o770))
+
+	_, err := openHostAudit(current, legacy, testOwnerUID(), root)
+	require.ErrorContains(t, err, "unsafe host-agent audit directory")
+	_, statErr := os.Stat(current)
+	require.ErrorIs(t, statErr, os.ErrNotExist, "unsafe legacy state must not be silently replaced")
+}
+
 func TestAuditUnavailableDisablesWritesBeforeProof(t *testing.T) {
 	runner := &fakeRunner{}
 	server := NewServer(&fakeRunner{})

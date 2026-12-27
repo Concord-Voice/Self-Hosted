@@ -116,7 +116,7 @@ func (s *Server) EnableWrites(r Runner, backups, marker string) {
 const backupAdmissionFile = "backup-last-admitted"
 
 // backupAdmissionPath keeps the backup admission state in the audit's own
-// root-only directory under /var/log, not beside the marker in /run: /run is
+// root-only directory, not beside the marker in /run: /run is
 // a tmpfs, so a reboot would hand out a fresh backup window. Failing closed on
 // a missing state file instead would refuse every backup and update for an
 // hour after each reboot and on a new install, which blocks recovery, so the
