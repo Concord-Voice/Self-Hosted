@@ -24,6 +24,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -407,7 +408,14 @@ func TestWebAuthnLogin_CloneWarningRejectsWithoutSessionOrCounterUpdate(t *testi
 	t.Cleanup(rCleanup)
 
 	adminID, username, va := enrolledAdmin(t, db, rdb)
-	engine := adminAuthEngine(t, db, rdb)
+	var logs bytes.Buffer
+	h, err := admin.NewHandler(db, rdb, logger.NewWithWriter(&logs), authHandlerCfg())
+	require.NoError(t, err)
+	events := &securityEventRecorder{}
+	h.SetSecurityEvents(events)
+	engine := gin.New()
+	engine.POST("/admin/api/v1/auth/password", h.PasswordLogin)
+	engine.POST("/admin/api/v1/auth/webauthn", h.WebAuthnLogin)
 
 	pwRec := postJSON(engine, "/admin/api/v1/auth/password", map[string]string{
 		"username": username,
@@ -434,6 +442,11 @@ func TestWebAuthnLogin_CloneWarningRejectsWithoutSessionOrCounterUpdate(t *testi
 	assert.Empty(t, waRec.Header().Get("Set-Cookie"))
 	assert.Equal(t, successesBefore, auditRows(t, db, username, admin.EventLoginSuccess, admin.AuditSuccess))
 	assert.Equal(t, failuresBefore+1, auditRows(t, db, username, admin.EventLoginFailure, admin.AuditFailure))
+	assert.Empty(t, logs.String(), "clone denials must not emit routine diagnostics")
+	assert.Equal(t, []securityevent.Event{
+		{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonChallengeInvalid, AuthMethod: securityevent.AuthWebAuthn},
+		{EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeFailure, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonInvalidCredentials},
+	}, events.events)
 
 	var storedCount int64
 	require.NoError(t, db.QueryRowContext(context.Background(),

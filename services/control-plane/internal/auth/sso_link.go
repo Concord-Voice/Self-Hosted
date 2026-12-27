@@ -76,7 +76,7 @@ func (h *Handler) PrepareSSOLink(ctx context.Context, userID, expectedEpoch stri
 	if err != nil {
 		return nil, fmt.Errorf("generate SSO link challenge: %w", err)
 	}
-	clean := func() { h.discardLoginChallenge(ctx, userID, jti) }
+	clean := func() { h.discardLoginChallenge(ctx, jti) }
 	offered, options, err := h.webAuthnLoginOffer(ctx, userID, jti, methods)
 	if err != nil {
 		clean()

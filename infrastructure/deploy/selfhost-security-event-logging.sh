@@ -157,6 +157,15 @@ _install_security_event_logging() {
     }
   done
 
+  for stream in "${root}/control-plane/phone-dispatch.jsonl" "${root}/control-plane/phone-refusal.jsonl"; do
+    [[ ! -L "$stream" ]] || { err "security event stream must not be a symlink: ${stream}"; return 1; }
+    [[ ! -e "$stream" || -f "$stream" ]] || { err "security event stream must be a regular file: ${stream}"; return 1; }
+    prepare_security_event_stream "$stream" "$gid" || {
+      err "could not safely prepare security event stream: ${stream}"
+      return 1
+    }
+  done
+
   _publish_security_event_controls "$root" "$rotate_file" "$systemd_dir" "$prerotate_body" "$group" || {
     err "could not publish security event logging controls"
     return 1
@@ -197,6 +206,34 @@ ${root}/control-plane/events.jsonl {
 ${prerotate_body}
     postrotate
         [ ! -e ${root}/control-plane/events.jsonl.1 ] || { chown root:root ${root}/control-plane/events.jsonl.1 && chmod 0600 ${root}/control-plane/events.jsonl.1; } || exit 1
+    endscript
+}
+
+${root}/control-plane/phone-dispatch.jsonl {
+    daily
+    maxsize 19M
+    rotate 5
+    maxage 6
+    missingok
+    ifempty
+    su root ${group}
+    create 0620 root ${group}
+    postrotate
+        [ ! -e ${root}/control-plane/phone-dispatch.jsonl.1 ] || { chown root:root ${root}/control-plane/phone-dispatch.jsonl.1 && chmod 0600 ${root}/control-plane/phone-dispatch.jsonl.1; } || exit 1
+    endscript
+}
+
+${root}/control-plane/phone-refusal.jsonl {
+    daily
+    maxsize 19M
+    rotate 5
+    maxage 6
+    missingok
+    ifempty
+    su root ${group}
+    create 0620 root ${group}
+    postrotate
+        [ ! -e ${root}/control-plane/phone-refusal.jsonl.1 ] || { chown root:root ${root}/control-plane/phone-refusal.jsonl.1 && chmod 0600 ${root}/control-plane/phone-refusal.jsonl.1; } || exit 1
     endscript
 }
 

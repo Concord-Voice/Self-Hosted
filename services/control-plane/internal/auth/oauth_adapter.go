@@ -357,12 +357,12 @@ func (h *Handler) IssueMFAChallenge(ctx context.Context, userID string) (
 	// options to answer it, and a challenge nothing can answer is an error.
 	offered, webauthnOptions, err := h.webAuthnLoginOffer(ctx, userID, jti, loginMethods)
 	if err != nil {
-		h.discardLoginChallenge(ctx, userID, jti)
+		h.discardLoginChallenge(ctx, jti)
 		return "", nil, nil, nil, nil, false, fmt.Errorf("offer SSO MFA methods: %w", err)
 	}
 	phoneOffer, offered, err = h.phoneChallengeOffer(ctx, userID, jti, offered, false)
 	if err != nil {
-		h.discardLoginChallenge(ctx, userID, jti)
+		h.discardLoginChallenge(ctx, jti)
 		return "", nil, nil, nil, nil, false, fmt.Errorf("offer SSO phone MFA: %w", err)
 	}
 	h.emitSecurityEvent(ctx, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonChallengeRequired, AuthMethod: securityevent.AuthSSO})
@@ -414,12 +414,26 @@ func (h *Handler) VerifyPassword(ctx context.Context, userID, password string) (
 		// The guess was counted above; lock if it reached the threshold. The
 		// threshold-reaching request still gets invalid credentials and the
 		// FOLLOWING request sees ErrAccountLocked, matching /auth/login.
-		h.recordCheckedFailure(ctx, email)
+		if err := h.recordCheckedFailure(ctx, email); err != nil {
+			h.emitSecurityEvent(ctx, securityevent.Event{
+				EventType:  securityevent.EventDependency,
+				Outcome:    securityevent.OutcomeDegraded,
+				Severity:   securityevent.SeverityMedium,
+				ReasonCode: securityevent.ReasonDependencyUnavailable,
+			})
+		}
 		return "", ErrInvalidCredentials
 	}
 
 	// Successful verify clears the counter — same posture as /auth/login.
-	h.clearLoginAttempts(ctx, email)
+	if err := h.clearLoginAttempts(ctx, email); err != nil {
+		h.emitSecurityEvent(ctx, securityevent.Event{
+			EventType:  securityevent.EventDependency,
+			Outcome:    securityevent.OutcomeDegraded,
+			Severity:   securityevent.SeverityMedium,
+			ReasonCode: securityevent.ReasonDependencyUnavailable,
+		})
+	}
 	return credentialEpoch.String, nil
 }
 

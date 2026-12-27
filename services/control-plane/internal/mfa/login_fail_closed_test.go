@@ -246,6 +246,41 @@ func TestVerifyFailsClosedWhenItCannotReadTheReuseOrLockoutGuard(t *testing.T) {
 			require.False(t, completer.called, "an unreadable guard must never let a login through")
 		})
 	}
+
+}
+
+func TestGetLoginMethodsRecoveryOnlyFallbackRespectsEmailAvailability(t *testing.T) {
+	for _, primary := range []bool{false, true} {
+		name := "non-primary"
+		if primary {
+			name = "primary"
+		}
+		t.Run(name+" recovery-only fallback respects email delivery", func(t *testing.T) {
+			read := func(methods, restricted string, configured bool) ([]string, error) {
+				t.Helper()
+				h := NewHandler(fakeMFADB(t, &mfaEventDB{mfaMethods: methods, recoveryOnly: restricted}), nil, logger.New("test"), nil, "test", nil, "development")
+				if configured {
+					h.SetEmailService(email.NewService(&config.Config{Environment: "development", SMTPHost: "127.0.0.1", SMTPPort: 1, SMTPFrom: "noreply@example.test"}, logger.New("test")))
+				}
+				if primary {
+					return h.GetPrimaryLoginMethods(context.Background(), enrollUser)
+				}
+				return h.GetLoginMethods(context.Background(), enrollUser)
+			}
+
+			methods, err := read("{email}", "{email}", false)
+			require.ErrorIs(t, err, auth.ErrMFAProofUnavailable)
+			require.Nil(t, methods)
+
+			methods, err = read("{email,totp}", "{email,totp}", false)
+			require.NoError(t, err)
+			require.Equal(t, []string{"totp"}, methods)
+
+			methods, err = read("{email}", "{email}", true)
+			require.NoError(t, err)
+			require.Equal(t, []string{"email"}, methods)
+		})
+	}
 }
 
 const (
@@ -679,17 +714,41 @@ func TestSendEmailMFACodeSendsNothingWhenTheSendLimitIsUnreachable(t *testing.T)
 	require.False(t, e.exists(t, "mfa_email_login:"+e.jti), "no code may be issued past an unreachable limit")
 }
 
-// Without email delivery the development fallback logs the code. Anything but
-// an explicit development or test environment must refuse instead, including
-// an unrecognised one.
-func TestSendEmailMFACodeRefusesOutsideDevelopmentWithoutEmailDelivery(t *testing.T) {
-	for _, environment := range []string{"production", "staging", ""} {
-		t.Run(fmt.Sprintf("%q", environment), func(t *testing.T) {
-			e := newEmailSend(t, environment)
+// Email login may use its isolated no-delivery fixture only in the explicit
+// test environment. A nil service and an unconfigured service are both unable
+// to deliver; neither may claim a send slot or store a code elsewhere.
+func TestSendEmailMFACodeRequiresSMTPOutsideTestFixture(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		environment string
+		service     bool
+		want        int
+	}{
+		{name: "test nil service", environment: "test", want: http.StatusOK},
+		{name: "test unconfigured service", environment: "test", service: true, want: http.StatusOK},
+		{name: "development nil service", environment: "development", want: http.StatusInternalServerError},
+		{name: "development unconfigured service", environment: "development", service: true, want: http.StatusInternalServerError},
+		{name: "staging nil service", environment: "staging", want: http.StatusInternalServerError},
+		{name: "staging unconfigured service", environment: "staging", service: true, want: http.StatusInternalServerError},
+		{name: "production nil service", environment: "production", want: http.StatusInternalServerError},
+		{name: "production unconfigured service", environment: "production", service: true, want: http.StatusInternalServerError},
+		{name: "unknown nil service", environment: "", want: http.StatusInternalServerError},
+		{name: "unknown unconfigured service", environment: "", service: true, want: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEmailSend(t, tc.environment)
+			if tc.service {
+				e.h.SetEmailService(loggingEmailService(tc.environment))
+			}
 
 			response := e.send()
 
-			require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+			require.Equal(t, tc.want, response.Code, response.Body.String())
+			if tc.want == http.StatusOK {
+				require.True(t, e.exists(t, "mfa_email_login:"+e.jti))
+				require.True(t, e.exists(t, "mfa_email_sent:"+e.jti))
+				return
+			}
 			require.Contains(t, response.Body.String(), errMsgEmailNotConfigured)
 			require.False(t, e.exists(t, "mfa_email_login:"+e.jti))
 			require.False(t, e.exists(t, "mfa_email_sent:"+e.jti))
@@ -783,37 +842,6 @@ func TestSendEmailSmsSetupEmailDiscardsOnlyItsOwnCode(t *testing.T) {
 
 			require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
 			require.Equal(t, tc.kept, mini.Exists(key))
-		})
-	}
-}
-
-// The email service logs codes whenever SMTP is unset, whatever the
-// environment. A service that exists is therefore not one that delivers, and
-// outside development a code must not go to it (security review, #3460).
-func TestSendEmailMFACodeRefusesAnEmailServiceThatOnlyLogs(t *testing.T) {
-	for _, tc := range []struct {
-		environment string
-		refused     bool
-	}{
-		{environment: "staging", refused: true},
-		{environment: "production", refused: true},
-		{environment: "", refused: true},
-		{environment: "development", refused: false},
-	} {
-		t.Run(fmt.Sprintf("%q", tc.environment), func(t *testing.T) {
-			e := newEmailSend(t, tc.environment)
-			e.h.SetEmailService(loggingEmailService(tc.environment))
-
-			response := e.send()
-
-			if !tc.refused {
-				require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-				return
-			}
-			require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
-			require.Contains(t, response.Body.String(), errMsgEmailNotConfigured)
-			require.False(t, e.exists(t, "mfa_email_login:"+e.jti), "no code may exist that only a log holds")
-			require.False(t, e.exists(t, "mfa_email_sent:"+e.jti))
 		})
 	}
 }
@@ -1808,17 +1836,23 @@ func TestReadEmailSmsEnabledFailsWhenTheSMSFlagCannotBeRead(t *testing.T) {
 
 // The attempt-count reset after a verified challenge is best-effort: a Redis
 // failure resetting it must not stop a login that already succeeded.
-func TestCompleteVerifiedChallengeLogsWhenTheAttemptCountCannotBeReset(t *testing.T) {
-	var buf bytes.Buffer
+func TestCompleteVerifiedChallengeEmitsDependencyEventWhenTheAttemptCountCannotBeReset(t *testing.T) {
 	f := newVerifyFixture(t)
-	f.h.log = logger.NewWithWriter(&buf)
+	recorder := &securityEventRecorder{}
+	f.h.SetSecurityEvents(recorder)
 	f.redis.AddHook(failKeyHook{name: "del", prefix: "mfa_verify_attempts:"})
 
 	response := f.verify(f.right)
 
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.True(t, f.completer.called, "the login must still complete despite the best-effort failure")
-	require.Contains(t, buf.String(), "Failed to clear MFA verification attempt counter")
+	require.Equal(t, []securityevent.Event{
+		{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+			Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthMFAVerify},
+		{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess,
+			Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonChallengeVerified, AuthMethod: securityevent.AuthTOTP, RouteTemplate: securityevent.RouteAuthMFAVerify},
+	}, recorder.events)
+	requireSerializedEventPrivacy(t, recorder.events)
 }
 
 func TestReadRememberMeFailsOnAGenericReadError(t *testing.T) {
@@ -1847,9 +1881,9 @@ func TestVerifyWebAuthnChallengeFailsOnUndecodableSession(t *testing.T) {
 // The keys are read before the ceremony is spent, so a database failure leaves
 // the ceremony for a retry (security review, PR #3460).
 func TestVerifyWebAuthnChallengeFailsWhenItCannotBuildTheUser(t *testing.T) {
-	var logs bytes.Buffer
 	h, redisClient := scriptedHandler(t, &mfaEventDB{}, "test", scriptedAnswer{match: "COALESCE(display_name", err: errReadFailed})
-	h.log = logger.NewWithWriter(&logs)
+	recorder := &securityEventRecorder{}
+	h.SetSecurityEvents(recorder)
 	token, jti := loginChallenge(t, h)
 	ceremony := "mfa_webauthn_session:" + jti
 	require.NoError(t, redisClient.Set(context.Background(), ceremony, "{}", time.Minute).Err())
@@ -1859,17 +1893,22 @@ func TestVerifyWebAuthnChallengeFailsWhenItCannotBuildTheUser(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
 	require.Contains(t, response.Body.String(), errMsgMFAVerificationUnavailable)
 	// Any earlier outage answers the same 500 without touching the ceremony.
-	require.Contains(t, logs.String(), "fetch user", "the failure must be the key read")
+	require.Equal(t, []securityevent.Event{{
+		EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+		Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable,
+		RouteTemplate: securityevent.RouteAuthMFAVerify,
+	}}, recorder.events)
+	requireSerializedEventPrivacy(t, recorder.events)
 	require.Equal(t, int64(1), redisClient.Exists(context.Background(), ceremony).Val(), "a failed database read must not spend the ceremony")
 }
 
 // Clearing a spent email code is best-effort: a Redis failure clearing it must
 // not undo a verification that already succeeded.
-func TestVerifyEmailCodeLogsWhenItCannotClearTheSpentCode(t *testing.T) {
-	var buf bytes.Buffer
+func TestVerifyEmailCodeEmitsDependencyEventWhenItCannotClearTheSpentCode(t *testing.T) {
 	h, redisClient := scriptedHandler(t, &mfaEventDB{}, "test")
 	h.SetLoginCompleter(&recordingLoginCompleter{})
-	h.log = logger.NewWithWriter(&buf)
+	recorder := &securityEventRecorder{}
+	h.SetSecurityEvents(recorder)
 	token, jti := loginChallenge(t, h)
 	require.NoError(t, redisClient.Set(context.Background(), "mfa_email_login:"+jti, "123456", time.Minute).Err())
 	redisClient.AddHook(failKeyHook{name: "del", prefix: "mfa_email_login:"})
@@ -1877,7 +1916,13 @@ func TestVerifyEmailCodeLogsWhenItCannotClearTheSpentCode(t *testing.T) {
 	response := verifyWith(h, `{"mfa_challenge_token":"`+token+`","method":"email","code":"123456"}`)
 
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-	require.Contains(t, buf.String(), "Failed to clear MFA email code")
+	require.Equal(t, []securityevent.Event{
+		{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+			Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthMFAVerify},
+		{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess,
+			Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonChallengeVerified, RouteTemplate: securityevent.RouteAuthMFAVerify},
+	}, recorder.events)
+	requireSerializedEventPrivacy(t, recorder.events)
 }
 
 // ── TOTPVerifySetup rate limit & concurrency ────────────────────────────────
@@ -2357,11 +2402,12 @@ func TestCompleteVerifyPurposeFailsWithNoLoginCompleterWired(t *testing.T) {
 // Clearing the remember-me key after login completes is best-effort: the
 // challenge is already claimed, so a Redis failure here must not undo a
 // completed login.
-func TestCompleteVerifyPurposeLogsWhenTheRememberKeyCannotBeCleared(t *testing.T) {
-	var buf bytes.Buffer
+func TestCompleteVerifyPurposeEmitsDependencyEventWhenTheRememberKeyCannotBeCleared(t *testing.T) {
 	_, redisClient := newEnrollmentRedis(t)
 	redisClient.AddHook(failKeyHook{name: "del", prefix: "mfa_challenge:"})
-	h := NewHandler(nil, redisClient, logger.NewWithWriter(&buf), nil, "test", nil, "test")
+	h := NewHandler(nil, redisClient, logger.New("test"), nil, "test", nil, "test")
+	recorder := &securityEventRecorder{}
+	h.SetSecurityEvents(recorder)
 	completer := &recordingLoginCompleter{}
 	h.SetLoginCompleter(completer)
 	claims := &ChallengeClaims{UserID: enrollUser, RegisteredClaims: jwt.RegisteredClaims{ID: "jti-fixture"}}
@@ -2372,7 +2418,9 @@ func TestCompleteVerifyPurposeLogsWhenTheRememberKeyCannotBeCleared(t *testing.T
 	require.True(t, ok)
 	require.True(t, completer.called)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-	require.Contains(t, buf.String(), "Failed to clear MFA challenge remember-me state")
+	require.Equal(t, []securityevent.Event{{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+		Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthMFAVerify}}, recorder.events)
+	requireSerializedEventPrivacy(t, recorder.events)
 }
 
 type cmdBarrierHook struct {

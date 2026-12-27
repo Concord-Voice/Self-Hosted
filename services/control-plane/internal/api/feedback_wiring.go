@@ -38,8 +38,7 @@ func buildFeedbackHandler(cfg *config.Config, log *logger.Logger) *feedback.Hand
 	}
 	// Derive a dedicated correlation key from JWTSecret via HKDF (never reuse
 	// the raw signing key) so the reporter-token purpose is cryptographically
-	// separated from JWT signing — mirrors auditIPKey in oauth_wiring.go. No
-	// new env/deploy surface.
+	// separated from JWT signing without a new deployment setting.
 	corrKey := make([]byte, 32)
 	if _, err := io.ReadFull(
 		hkdf.New(sha256.New, []byte(cfg.JWTSecret), nil, []byte("concord/feedback-correlation/v1")),

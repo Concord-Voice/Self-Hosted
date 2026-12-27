@@ -124,6 +124,12 @@ func dispatchControlPlaneSubcommandWithRunners(
 	}
 }
 
+// configureGinMode keeps Gin's framework diagnostics out of every launched
+// control plane. Application logging remains environment-specific in pkg/logger.
+func configureGinMode() {
+	gin.SetMode(gin.ReleaseMode)
+}
+
 func main() {
 	// Maintenance subcommands are dispatched before ordinary configuration or
 	// serving dependencies are initialized.
@@ -313,10 +319,7 @@ func runControlPlane() (runErr error) {
 	)
 	purgeEngine := purge.NewEngine(db, log, purgeReaper, cfg.PurgeMaxBatch)
 
-	// Set Gin mode
-	if cfg.Environment == "production" {
-		gin.SetMode(gin.ReleaseMode)
-	}
+	configureGinMode()
 
 	// Initialize hot-reloadable SPA config (reads mounted spa.env when SPA_CONFIG_FILE is set)
 	liveSpa := config.NewLiveSpaConfig(cfg, cfg.SpaConfigFile, 30*time.Second)
@@ -596,6 +599,7 @@ func runControlPlane() (runErr error) {
 		WriteTimeout:   15 * time.Second,
 		IdleTimeout:    60 * time.Second,
 		MaxHeaderBytes: 1 << 20, // 1 MB
+		ErrorLog:       newHTTPServerDiagnosticLogger(log),
 	}
 
 	var adminMetricsReaderRuntime *adminOpsMetricsReaderRuntime

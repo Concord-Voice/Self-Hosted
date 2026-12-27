@@ -2,10 +2,7 @@ package oauth
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -126,10 +123,7 @@ func (h *Handler) SignAppleClientSecret(c *gin.Context) {
 		// itself fails, the state stays burned until TTL: acceptable degraded
 		// mode, surfaced via the warn log rather than silently discarded.
 		if delErr := h.deps.Redis.Del(ctx, stateSecretIssuedKeyPrefix+req.State).Err(); delErr != nil && h.deps.Log != nil {
-			h.deps.Log.Warn("sso broker: one-shot guard rollback failed; state burned until TTL",
-				"state_digest", digestState(req.State),
-				"error", delErr.Error(),
-			)
+			h.deps.Log.LogSSOBrokerGuardRollback(time.Now())
 		}
 		// Never wrap the signing error into the response; key material and
 		// signer internals stay server-side.
@@ -137,42 +131,17 @@ func (h *Handler) SignAppleClientSecret(c *gin.Context) {
 		return
 	}
 
-	h.auditClientSecretMinted(req.State, c.ClientIP())
+	h.auditClientSecretMinted()
 	c.JSON(http.StatusOK, gin.H{
 		"client_secret": secret,
 		"expires_in":    int(brokerClientSecretTTL.Seconds()),
 	})
 }
 
-// auditClientSecretMinted emits the structured audit event for a successful
-// mint — exactly once per success, never on error paths (#972 AC). Identifiers
-// are digested per [internal]rules/observability.md: the state digest is unkeyed
-// (256-bit input entropy resists brute force); the IP digest is keyed because
-// IPs are low-entropy.
-func (h *Handler) auditClientSecretMinted(state, ip string) {
+// auditClientSecretMinted emits the existing one-shot success audit event.
+func (h *Handler) auditClientSecretMinted() {
 	if h.deps.Log == nil {
 		return // test rigs may omit the logger; production wiring always sets it
 	}
-	h.deps.Log.Info("sso audit",
-		"event", "apple_client_secret_minted",
-		"state_digest", digestState(state),
-		"ip_digest", digestIP(h.deps.AuditIPKey, ip),
-	)
-}
-
-// digestState returns the first 16 hex chars of SHA-256(state) — a stable
-// correlation handle that cannot be inverted (state carries 256 bits of
-// CSPRNG entropy).
-func digestState(state string) string {
-	sum := sha256.Sum256([]byte(state))
-	return hex.EncodeToString(sum[:])[:16]
-}
-
-// digestIP returns the first 16 hex chars of HMAC-SHA256(key, ip). Keyed
-// because the IPv4 space is trivially enumerable — an unkeyed hash would be
-// reversible by brute force. The key is HKDF-derived at wiring time.
-func digestIP(key []byte, ip string) string {
-	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(ip))
-	return hex.EncodeToString(mac.Sum(nil))[:16]
+	h.deps.Log.LogSSOBrokerMinted(time.Now())
 }
