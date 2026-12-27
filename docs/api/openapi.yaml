@@ -27506,6 +27506,10 @@ components:
           enum: [recovery_circle_paused]
     ErasureHistoryAction:
       type: string
+      description: >-
+        Staged choice names for the disabled v2 contract. Their presence in this
+        schema does not advertise availability, authorize a legacy request, or
+        establish an independent recovery witness.
       enum:
       - keep_eligible
       - purge_authored

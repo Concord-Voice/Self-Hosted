@@ -4248,6 +4248,7 @@ func (h *Hub) validateAndLinkAttachment(ctx context.Context, tx *sql.Tx, link at
 		// nothing in THIS query said so, and the filter is free.
 		`SELECT uploader_id, file_type, mime_type, file_size, key_version, channel_id, conversation_id, e2ee_format
 		 FROM media_files WHERE id = $1 AND deleted_at IS NULL AND media_tier = 2
+		   AND uploader_id IS NOT NULL AND NOT erasure_history_departed('file', id)
 		 FOR KEY SHARE`,
 		fileID,
 	).Scan(

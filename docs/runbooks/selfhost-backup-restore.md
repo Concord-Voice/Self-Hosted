@@ -60,6 +60,46 @@ persists admission before it creates the job. One admission is allowed per
 rolling hour, including when the prior backup later fails or the agent
 restarts. A second request receives 429 `backup_rate_limited`.
 
+### Staged #862 recovery boundary
+
+The wrapper checks PostgreSQL before capture, before replacing the database,
+after import and before control-plane startup. It checks for admissions even
+on releases that predate the journal. Scoped mutations, admitted operations,
+retained audience limits or media reclaim records stop the legacy path.
+An unknown schema or a failed query stops the check. The guarded controller
+uses its normal network, database and migration sequence. It checks the
+marker before migration and the live tables before starting the control
+plane. The standalone binary checks the tables before workers or listeners.
+It cannot see a marker outside its filesystem.
+
+Restore writes `.concord-erasure-recovery-quarantine` in the project root
+before stopping the stack. It blocks normal startup and backup. If a legacy
+restore is interrupted, keep traffic and workers stopped. Correct the failure
+and rerun restore with the **same archive**. The wrapper verifies the parts
+and compares the manifest digest with the pending marker. It repeats the
+database checks and authorization cleanup. Only a matching pending marker
+can be removed after successful teardown. Scoped history replaces it with
+a quarantine that no retry can clear. If the wrapper still refuses, preserve
+the artifacts and involve the operator. Never remove a marker by hand.
+An absent marker cannot prove that an older snapshot is complete.
+
+The staged replay verifier requires an independent journal, a sealed cutoff,
+a new writer generation, durable positions and verified consumer results.
+The wrapper has no production witness or release adapter. It cannot reopen a
+scoped restore. Do not use a successful legacy restore, local transaction
+receipt or archive manifest as a substitute for that evidence.
+
+Before a future recovery release may open traffic, the operator must establish
+lineage for every local, off-site, repacked and provider copy, including its
+capture position, component versions, retained object generations, earliest
+deadline and disposal result. A restore stays quarantined when an interior or
+final replay segment is missing, a reservation or outcome is unresolved, a
+hold has no scoped basis, a generation cannot be witnessed, or a legacy binary
+cannot enforce the restored restrictions. Keep inbound traffic, workers and
+external effects closed while reconciling. A failed cleanup remains an
+obligation with its original deadline. Moving or restoring a copy never renews
+that deadline.
+
 ## Restore
 
 Run restore in an exclusive maintenance window. Wait for it to finish before running another lifecycle or restore command against this project.
@@ -114,7 +154,7 @@ A restore on an existing host also needs the broker state that matches the datab
 
 ### When restore fails partway
 
-- **The stop or the signing-secret install fails:** nothing was restored and `.env` is unchanged. Fix the failure, then either re-run restore or run `concord-selfhost up` to resume the prior state.
+- **If stopping the stack or installing the signing secret fails**, the prior data remains in place. Correct the failure and repeat the restore with the same archive. Normal startup stays blocked.
 - **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The stack stays stopped. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore; do not run `concord-selfhost up` first.
 - **The MinIO step fails:** the archive is unpacked beside the live objects and swapped in only after it unpacks fully, so a bad stream leaves the old objects in place. The database has already been restored by then. Fix the failure and re-run the same restore before starting the stack.
 - **Compose teardown fails:** restore exits without starting the application. Backing services may still be running. Fix the teardown failure and re-run the same restore before starting the stack.

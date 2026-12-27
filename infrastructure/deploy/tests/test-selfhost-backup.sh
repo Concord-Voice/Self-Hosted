@@ -32,6 +32,7 @@ run_fn() {
     if [[ "${RUN_ERREXIT:-0}" == 1 ]]; then set -euo pipefail; fi
     PROJECT_ROOT="$ROOT"
     dependency_containers=0
+    erasure_scope="${STUB_ERASURE_SCOPE_BEFORE:-${STUB_ERASURE_SCOPE:-legacy}}"
     # shellcheck source=../selfhost-backup.sh
     source "$DEPLOY/selfhost-backup.sh"
     # The suite runs unprivileged; STUB_ROOT=0 exercises the non-root refusal.
@@ -58,8 +59,18 @@ run_fn() {
       printf 'compose %s\n' "$*" >>"$WORK/calls"
       case "$*" in
         'exec -T postgres pg_dump '*) printf 'PGDUMP-DATA' ;;
+        *'to_regclass('*erasure_media_reclaim_states*) printf '%s\n' "${STUB_ERASURE_RELATION-1111}" ;;
+        *'FROM public.erasure_history_operations'*)
+          if [[ "$erasure_scope" == reclaim ]]; then
+            if [[ "$*" == *'FROM public.erasure_media_reclaim_states'* ]]; then echo scoped; else echo legacy; fi
+          else
+            printf '%s\n' "$erasure_scope"
+          fi ;;
         *' psql '*pg_database_size*) printf '%s\n' "${STUB_PG_BYTES:-1}" ;;
-        'exec -T postgres pg_restore '*) cat >"$WORK/restored.dump" ;;
+        'exec -T postgres pg_restore '*)
+          erasure_scope="${STUB_ERASURE_SCOPE_AFTER:-$erasure_scope}"
+          cat >"$WORK/restored.dump"
+          ;;
         'exec -T postgres psql '*) return "${STUB_REFRESH_REVOKE_RC:-0}" ;;
         'up -d redis') dependency_containers=1; return "${STUB_REDIS_START_RC:-0}" ;;
         'down')
@@ -154,6 +165,78 @@ owner_refusal_case() { # LABEL STUB_OWNER_UID
 owner_refusal_case 'a root-owned deploy directory' 0
 owner_refusal_case 'an unreadable deploy directory owner' fail
 owner_refusal_case 'a deploy directory owner without a passwd entry' 4242424
+
+# ── erasure recovery gate ------------------------------------------------
+# The marker is only a one-way quarantine. A database with scoped mutations
+# must fail capture and leave it behind; no local receipt can make that state
+# safe to reopen.
+fixture bundled
+: >"$WORK/calls"
+err="$(STUB_ERASURE_SCOPE=reclaim run_fn verb_backup --out "$WORK/scoped-backup" 2>&1 >/dev/null)"; rc=$?
+if [[ $rc -ne 0 && -f "$ROOT/.concord-erasure-recovery-quarantine" ]] \
+  && ! grep -q 'pg_dump' "$WORK/calls" \
+  && [[ "$err" == *'scoped erasure history is unsupported'* ]]; then
+  pass "reclaim-only history blocks capture before the database dump and persists quarantine"
+else
+  fail "scoped capture gate rc=$rc err=$err calls=$(cat "$WORK/calls")"
+fi
+
+fixture bundled
+: >"$ROOT/.concord-erasure-recovery-quarantine"
+: >"$WORK/calls"
+err="$(run_fn verb_backup --out "$WORK/quarantined-backup" 2>&1 >/dev/null)"; rc=$?
+if [[ $rc -ne 0 && "$err" == *'quarantine is present'* ]] \
+  && ! grep -q 'pg_dump' "$WORK/calls"; then
+  pass "a retained recovery quarantine blocks capture before staging without treating absence as proof"
+else
+  fail "quarantined capture rc=$rc err=$err calls=$(cat "$WORK/calls")"
+fi
+
+fixture bundled
+: >"$WORK/calls"
+err="$(STUB_ERASURE_SCOPE=reclaim run_fn _erasure_recovery_require_legacy 2>&1 >/dev/null)"; rc=$?
+if [[ $rc -ne 0 && -f "$ROOT/.concord-erasure-recovery-quarantine" ]] \
+  && ! grep -q '^compose up ' "$WORK/calls" \
+  && [[ "$err" == *'deployment remains closed'* ]]; then
+  pass "reclaim-only state blocks opening without starting new containers"
+else
+  fail "startup recovery gate rc=$rc err=$err calls=$(cat "$WORK/calls")"
+fi
+
+for prefix in 1000 1100 1110 1111; do
+  fixture bundled
+  STUB_ERASURE_RELATION="$prefix" STUB_ERASURE_SCOPE=scoped run_fn _erasure_recovery_require_legacy >/dev/null 2>&1; rc=$?
+  if [[ $rc -ne 0 && -f "$ROOT/.concord-erasure-recovery-quarantine" ]] &&
+      grep -q 'admitted_at IS NOT NULL' "$WORK/calls"; then
+    pass "schema prefix $prefix checks admission even before journal support"
+  else
+    fail "admission skipped for schema prefix $prefix"
+  fi
+done
+fixture bundled
+for prefix in '' 0010 1101; do
+  STUB_ERASURE_RELATION="$prefix" run_fn _erasure_recovery_require_legacy >/dev/null 2>&1; rc=$?
+  if [[ $rc -ne 0 ]]; then pass "unknown schema [$prefix] fails closed"; else fail "accepted [$prefix]"; fi
+done
+STUB_ERASURE_RELATION=0000 run_fn _erasure_recovery_require_legacy >/dev/null 2>&1; rc=$?
+if [[ $rc -eq 0 ]]; then pass "pre-273 has no scoped tables"; else fail "pre-273 refused"; fi
+
+# Exercise the public `up` consumer as well as the helper: a closed gate must
+# run after existing prerequisites and before guarded_ctl can start services.
+: >"$WORK/calls"
+(
+  source "$DEPLOY/concord-selfhost"
+  require_security_log_boundary() { printf 'security\n' >>"$WORK/calls"; }
+  require_db_roles_secrets() { printf 'roles\n' >>"$WORK/calls"; }
+  require_erasure_recovery_gate() { printf 'erasure\n' >>"$WORK/calls"; return 1; }
+  guarded_ctl() { printf 'guarded %s\n' "$*" >>"$WORK/calls"; }
+  main up
+) >/dev/null 2>&1; rc=$?
+if [[ $rc -ne 0 && "$(cat "$WORK/calls")" == $'security\nroles\nerasure' ]]; then
+  pass "up consumes the recovery gate after existing prerequisites and before service startup"
+else
+  fail "up recovery gate ordering rc=$rc calls=$(cat "$WORK/calls")"
+fi
 
 # ── backup admission refuses before staging or copies ─────────────────
 fixture bundled
@@ -287,6 +370,16 @@ else
   fail "teardown failure rc=$rc out=$cleanup_output err=$(cat "$WORK/down-failure.err") calls=$(cat "$WORK/calls")"
 fi
 
+# The marker blocks ordinary startup and mismatched restore attempts. Only a
+# fresh verification of the original manifest allows a retry.
+if run_fn _erasure_recovery_refuse_quarantine >/dev/null 2>&1 ||
+    run_fn _erasure_recovery_quarantine "$(printf '%064d' 0)" >/dev/null 2>&1; then
+  fail "interrupted legacy restore allowed normal startup or another manifest"
+else
+  pass "interrupted legacy restore blocks normal startup and another manifest"
+fi
+
+
 : >"$WORK/calls"
 retry_output="$(run_fn verb_restore "$archive" --confirm 2>&1)"; rc=$?
 retry_jwt="$(awk -F= '$1 == "JWT_SECRET" { print $2 }' "$ROOT/.env")"
@@ -297,13 +390,52 @@ else
   fail "restore retry did not rotate JWT_SECRET safely rc=$rc"
 fi
 
+# A scoped current database is refused before pg_restore can replace it. The
+# quarantine intentionally survives; this test-only removal isolates following
+# legacy cases and is not a recovery release mechanism.
+: >"$WORK/calls"
+err="$(STUB_ERASURE_SCOPE_BEFORE=scoped run_fn verb_restore "$archive" --confirm 2>&1 >/dev/null)"; rc=$?
+if [[ $rc -ne 0 && -f "$ROOT/.concord-erasure-recovery-quarantine" ]] \
+  && ! grep -q '^compose exec -T postgres pg_restore ' "$WORK/calls" \
+  && ! grep -q '^main up$' "$WORK/calls" \
+  && [[ "$err" == *'deployment remains closed'* ]]; then
+  pass "current scoped history blocks restore before replacing the database"
+else
+  fail "current scoped restore gate rc=$rc err=$err calls=$(cat "$WORK/calls")"
+fi
+
+: >"$WORK/calls"
+if run_fn verb_restore "$archive" --confirm >/dev/null 2>&1 || grep -q '^compose stop$' "$WORK/calls"; then
+  fail "a matching archive bypassed scoped quarantine"
+else
+  pass "even a matching retry cannot clear scoped quarantine"
+fi
+rm -f -- "$ROOT/.concord-erasure-recovery-quarantine"
+
+# The restore creates quarantine before stopping the old state, verifies both
+# sides of the swap, and never reaches owner startup when the incoming dump has
+# scoped history. Remove the test fixture's quarantine afterwards; production
+# requires independently sealed recovery evidence, which this wrapper cannot
+# supply.
+: >"$WORK/calls"
+err="$(STUB_ERASURE_SCOPE_AFTER=scoped run_fn verb_restore "$archive" --confirm 2>&1 >/dev/null)"; rc=$?
+if [[ $rc -ne 0 && -f "$ROOT/.concord-erasure-recovery-quarantine" ]] \
+  && grep -q '^compose exec -T postgres pg_restore ' "$WORK/calls" \
+  && ! grep -q '^main up$' "$WORK/calls" \
+  && [[ "$err" == *'deployment remains closed'* ]]; then
+  pass "incoming scoped history leaves restore quarantined before guarded startup"
+else
+  fail "scoped restore gate rc=$rc err=$err calls=$(cat "$WORK/calls")"
+fi
+rm -f -- "$ROOT/.concord-erasure-recovery-quarantine"
+
 # A database restore can resurrect a refresh token that was revoked after the
 # backup. Revoke every restored active token before either application plane
 # restarts, and keep the stack stopped if that write fails.
 : >"$WORK/calls"
 run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
 restore_line="$(grep -n '^compose exec -T postgres pg_restore ' "$WORK/calls" | cut -d: -f1)"
-revoke_line="$(grep -n '^compose exec -T postgres psql ' "$WORK/calls" | cut -d: -f1)"
+revoke_line="$(grep -n -F "UPDATE refresh_tokens SET revoked_at = now() - interval '1 hour' WHERE revoked_at IS NULL" "$WORK/calls" | cut -d: -f1)"
 start_line="$(grep -n '^main up$' "$WORK/calls" | cut -d: -f1)"
 if [[ $rc -eq 0 && -n "$revoke_line" && "$restore_line" -lt "$revoke_line" && "$revoke_line" -lt "$start_line" ]] \
   && grep -Fq "UPDATE refresh_tokens SET revoked_at = now() - interval '1 hour' WHERE revoked_at IS NULL" "$WORK/calls"; then
@@ -320,9 +452,10 @@ else
   fail "refresh-token revocation failure rc=$rc err=$err calls=$(cat "$WORK/calls")"
 fi
 
+
 : >"$WORK/calls"
 run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
-revoke_calls="$(grep -c '^compose exec -T postgres psql ' "$WORK/calls")"
+revoke_calls="$(grep -c -F "UPDATE refresh_tokens SET revoked_at = now() - interval '1 hour' WHERE revoked_at IS NULL" "$WORK/calls")"
 start_calls="$(grep -c '^main up$' "$WORK/calls")"
 if [[ $rc -eq 0 && "$revoke_calls" -eq 1 && "$start_calls" -eq 1 ]]; then
   pass "restore retry revokes refresh tokens and starts the stack"
@@ -340,7 +473,7 @@ redis_prefixes=(
 )
 : >"$WORK/calls"
 run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
-postgres_revoke_line="$(grep -n '^compose exec -T postgres psql ' "$WORK/calls" | cut -d: -f1)"
+postgres_revoke_line="$(grep -n -F "UPDATE refresh_tokens SET revoked_at = now() - interval '1 hour' WHERE revoked_at IS NULL" "$WORK/calls" | cut -d: -f1)"
 redis_start_line="$(grep -n '^compose up -d redis$' "$WORK/calls" | cut -d: -f1)"
 redis_ping_line="$(grep -Ein 'redis-cli.* ping' "$WORK/calls" | head -1 | cut -d: -f1)"
 redis_eval_lines="$(grep -Ein 'redis-cli.* eval' "$WORK/calls" | cut -d: -f1)"
@@ -399,6 +532,14 @@ if [[ $rc -ne 0 && "$err" == *'nothing was restored'* && "$(cksum <"$ROOT/.env")
 else
   fail "stop failure rc=$rc err=$err calls=$(cat "$WORK/calls")"
 fi
+
+run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
+if [[ $rc == 0 && ! -e "$ROOT/.concord-erasure-recovery-quarantine" ]]; then
+  pass "stop failure can retry the same verified restore without marker removal"
+else
+  fail "stop failure retry rc=$rc"
+fi
+
 
 # ── restore refusals: nothing is stopped ──────────────────────────────
 refuse_case() { # LABEL ARCHIVE
@@ -614,7 +755,7 @@ stage_case() { # ARCHIVED-ENV CURRENT-ENV — rc of the staging step; staged fil
   : >"$WORK/staged"
   run_fn _restore_stage_jwt_secret "$WORK/archived.env" "$ROOT/.env" "$WORK/staged" 2>/dev/null
 }
-PG=POSTGRES_PASSWORD; AP=POSTGRES_APP_PASSWORD; MK=owner-password-in-secret-file
+PG=POSTGRES_PASSWORD; AP=POSTGRES_APP_PASSWORD; MK='owner-password-in-secret-file'
 pre="DOMAIN=t.test\n$PG=$OWNER\nJWT_SECRET=old\n"
 stage_case "$pre" "DOMAIN=t.test\n$PG=$MK\nJWT_SECRET=new\n$AP=$APPV\n"; rc=$?
 [[ $rc -ne 0 ]] && pass "a pre-upgrade archive is refused on an upgraded .env" \

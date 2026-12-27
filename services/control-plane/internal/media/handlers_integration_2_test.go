@@ -3,6 +3,7 @@ package media
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -17,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 )
 
 const (
@@ -448,6 +451,77 @@ func TestDownloadAttachmentDMSuccess(t *testing.T) {
 	assert.Equal(t, "dm-cipher", w.Body.String())
 	assert.Equal(t, "text/plain", w.Header().Get("X-File-Mime-Type"))
 	assert.Equal(t, "private, no-store", w.Header().Get(hdrCacheControl))
+}
+
+func execDetachedFixture(t *testing.T, ts *testSetup, query string, args ...any) {
+	t.Helper()
+	_, err := ts.db.Exec(query, args...)
+	require.NoError(t, err)
+}
+
+// admitDetachedFile makes the file's retained-reader grant explicit before
+// detaching its uploader. A participant added later must not receive access
+// merely because the file's DM scope still exists.
+func admitDetachedFile(t *testing.T, ts *testSetup, subjectID, fileID, conversationID string, viewers ...string) {
+	t.Helper()
+	operationID := uuid.New()
+	digest := sha256.Sum256([]byte(operationID.String()))
+	deadline := time.Now().Add(time.Hour)
+	execDetachedFixture(t, ts, `
+		INSERT INTO erasure_history_tracking (id) VALUES (TRUE) ON CONFLICT DO NOTHING`)
+	execDetachedFixture(t, ts, `INSERT INTO erasure_history_operations
+		(operation_id, subject_id, family_id, binding, nonce, action, review_revision, scope_revision, capability_version, disclosure_version, manifest, receipt_digest, state, expires_at, receipt_expires_at, admitted_at)
+		VALUES ($1, $2, $3, $4, $5, 'keep_eligible', 'review', 'scope', '2', 'test', '{}'::jsonb, $6, 'erasure_in_progress', $7, $7, NOW())`,
+		operationID, subjectID, uuid.New(), make([]byte, 32), uuid.New(), digest[:], deadline)
+	execDetachedFixture(t, ts, `INSERT INTO erasure_history_items
+		(operation_id, kind, item_id, context_id, authored) VALUES ($1, 'file', $2, $3, TRUE)`, operationID, fileID, conversationID)
+	for _, viewerID := range viewers {
+		execDetachedFixture(t, ts, `INSERT INTO erasure_history_reader_grants
+			(operation_id, kind, item_id, viewer_id) VALUES ($1, 'file', $2, $3)`, operationID, fileID, viewerID)
+	}
+}
+
+func TestDownloadAttachmentDMDetachedUploaderRequiresVisibleGrantedLink(t *testing.T) {
+	ts := setupMediaTest(t)
+	uploader := ts.createTestUser(t, "dldetacheduploader")
+	viewer := ts.createTestUser(t, "dldetachedviewer")
+	later := ts.createTestUser(t, "dldetachedlater")
+	convID := ts.createTestDMConversation(t, uploader, viewer)
+	execDetachedFixture(t, ts, `INSERT INTO dm_participants (conversation_id, user_id) VALUES ($1, $2)`, convID, later)
+
+	fileID := uuid.New().String()
+	storageKey := fmt.Sprintf(fmtAttachmentsKey, fileID)
+	require.NoError(t, ts.store.PutObject(context.TODO(), storageKey, bytes.NewReader([]byte("detached-dm-cipher")), 18, mimeOctetStream))
+	execDetachedFixture(t, ts, `INSERT INTO media_files
+		(id, uploader_id, file_type, media_tier, mime_type, file_size, storage_key, key_version, conversation_id)
+		VALUES ($1, $2, 'file', 2, 'application/octet-stream', 18, $3, 1, $4)`, fileID, uploader, storageKey, convID)
+	messageID := uuid.New().String()
+	execDetachedFixture(t, ts, `INSERT INTO dm_messages
+		(id, conversation_id, user_id, content, type, key_version) VALUES ($1, $2, $3, 'ciphertext', 'user', 1)`, messageID, convID, uploader)
+	execDetachedFixture(t, ts, `INSERT INTO dm_message_attachments (message_id, file_id, position) VALUES ($1, $2, 0)`, messageID, fileID)
+
+	admitDetachedFile(t, ts, uploader, fileID, convID, viewer)
+	execDetachedFixture(t, ts, `UPDATE media_files SET uploader_id = NULL, uploader_deleted = TRUE WHERE id = $1`, fileID)
+
+	granted := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, viewer, gin.Params{{Key: "file_id", Value: fileID}})
+	require.Equal(t, http.StatusOK, granted.Code, granted.Body.String())
+	assert.Equal(t, "detached-dm-cipher", granted.Body.String())
+	assert.Empty(t, granted.Header().Get(middleware.FileUploaderIDHeader))
+	assert.Equal(t, "Deleted account", granted.Header().Get(middleware.FileUploaderDisplayHeader))
+
+	denied := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+fileID, later, gin.Params{{Key: "file_id", Value: fileID}})
+	requireDeniedAsMissing(t, ts, later, denied)
+
+	other := ts.createTestUser(t, "dlunlinkedowner")
+	unlinkedID := uuid.New().String()
+	execDetachedFixture(t, ts, `INSERT INTO media_files
+		(id, uploader_id, file_type, media_tier, mime_type, file_size, storage_key, key_version, conversation_id)
+		VALUES ($1, $2, 'file', 2, 'application/octet-stream', 18, $3, 1, $4)`, unlinkedID, other, fmt.Sprintf(fmtAttachmentsKey, unlinkedID), convID)
+	admitDetachedFile(t, ts, other, unlinkedID, convID, viewer)
+	execDetachedFixture(t, ts, `UPDATE media_files SET uploader_id = NULL, uploader_deleted = TRUE WHERE id = $1`, unlinkedID)
+
+	unlinked := ts.doJSON(ts.handler.DownloadAttachment, "GET", pathAttachmentsPrefix+unlinkedID, viewer, gin.Params{{Key: "file_id", Value: unlinkedID}})
+	requireDeniedAsMissing(t, ts, viewer, unlinked)
 }
 
 func TestDownloadAttachmentDMNonParticipant(t *testing.T) {

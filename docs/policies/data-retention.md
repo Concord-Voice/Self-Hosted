@@ -53,6 +53,13 @@ For example, record **six failed sign-ins in a five-minute bucket** if that is e
 
 ### Account deletion
 
+**Staging boundary for #861 and #862.** The Keep and Purge design is approved
+for staged implementation only. This policy does not make either option
+available, provision a recovery witness, authorize a live cleanup, or alter
+the separate #72 policy work. An operator must not promise the outcome until a
+separate deployment and activation decision has verified the required service,
+worker, storage, recovery and client evidence.
+
 > **Warning — the current API cannot record a keep-or-purge choice.** The [request decoder](../../services/control-plane/internal/privacy/handler.go#L114-L150) rejects unknown fields. Deleting the user can cascade to [channel messages](../../services/control-plane/migrations/000006_create_messages_table.up.sql#L2-L5), [DMs](../../services/control-plane/migrations/000026_create_dm_system.up.sql#L40-L43) and [uploaded files](../../services/control-plane/migrations/000042_create_media_files.up.sql#L8-L12). The [erasure path](../../services/control-plane/internal/users/delete_account.go#L1124-L1266) captures media for removal and the [test](../../services/control-plane/internal/users/delete_account_media_test.go#L89-L125) expects attachment reclamation. Do not offer a guarantee of preserved history.
 
 **Policy target for the [account erasure design](../superpowers/specs/2026-12-26-860-859-erasure-history-design.md).** Present two equally prominent, mutually exclusive options. Start with neither selected. Require an explicit choice before continuing and repeat it at final confirmation. Both choices remove the account, its access and optional Activity History. Neither grants anyone new access.

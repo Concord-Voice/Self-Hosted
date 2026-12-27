@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurejournal"
 	lf "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/google/uuid"
 )
@@ -42,16 +43,16 @@ func (s *Service) checkConfirmation(ctx context.Context, tx *sql.Tx, x identity,
 
 // The first check avoids reserving a password or MFA attempt for an
 // unrelated operation. It grants no authority to the second transaction.
-func (s *Service) preflight(ctx context.Context, a lf.AccessIdentity, x identity, p ConfirmRequest) (string, error) {
+func (s *Service) preflight(ctx context.Context, a lf.AccessIdentity, x *identity, p ConfirmRequest) (string, error) {
 	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return "", ErrUnavailable
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err = s.bind(ctx, tx, a, &x); err != nil {
+	if err = s.bind(ctx, tx, a, x); err != nil {
 		return "", err
 	}
-	o, err := s.checkConfirmation(ctx, tx, x, p, false)
+	o, err := s.checkConfirmation(ctx, tx, *x, p, false)
 	return o.State, err
 }
 
@@ -64,23 +65,33 @@ func (s *Service) Confirm(ctx context.Context, a lf.AccessIdentity, p ConfirmReq
 	if err != nil {
 		return Result{}, err
 	}
-	pending, err := s.preflight(ctx, a, x, p)
+	pending, err := s.preflight(ctx, a, &x, p)
 	if err != nil {
 		return Result{}, err
 	}
 	if pending == InProgress || pending == EmailRequired && p.EmailToken == "" {
 		return Result{State: pending, Action: p.Action}, nil
 	}
+	if s.Journal == nil {
+		return Result{}, ErrUnavailable
+	}
 	attempt, err := s.Authority.Start(ctx, a, p)
 	if err != nil {
 		return Result{}, err
 	}
 	defer func() { attempt.Finish(ctx, retErr) }()
+	var reservation erasurejournal.Event
+	if x.verified || pending == EmailRequired {
+		reservation, err = s.Journal.Reserve(ctx, p.OperationID, "admission", string(p.Action), 0)
+		if err != nil {
+			return Result{}, ErrUnavailable
+		}
+	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Result{}, ErrUnavailable
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer s.Journal.Rollback(ctx, tx, reservation)
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout='3s'`); err != nil {
 		return Result{}, ErrUnavailable
 	}
@@ -129,6 +140,9 @@ func (s *Service) Confirm(ctx context.Context, a lf.AccessIdentity, p ConfirmReq
 		return Result{}, err
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO erasure_history_jobs(operation_id,generation) VALUES ($1,$2)`, o.OperationID, workerGeneration); err != nil {
+		return Result{}, ErrUnavailable
+	}
+	if reservation.Record(ctx, tx) != nil {
 		return Result{}, ErrUnavailable
 	}
 	if err = attempt.Disable(ctx, tx, o.OperationID); err != nil {

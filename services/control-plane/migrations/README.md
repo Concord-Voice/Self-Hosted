@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000275)
+## Existing Migrations (000001–000280)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
@@ -391,6 +391,11 @@ Migrations 000243–000244 add custom vanity invite links (`server_vanity_invite
 | 000273 | add_dm_creator_departure_state | Permits a coordinated DM creator departure without assigning a successor, adds `creator_departed` and `history_read_only`, and creates durable version 2 erasure operation, job, context, and outbox tables. The creator consistency check is added `NOT VALID`. Migration 000274 validates it. Guarded down refuses while operation evidence or departed/read-only conversations exist. |
 | 000274 | erasure_history_fences | Validates the creator-departure check, creates the inactive tracking sentinel and revision records, and installs legacy-queue exclusion, subject-deletion, writer-revision, and pending-context fences. Guarded down refuses while operations, tracking, revisions, or departed/read-only conversations exist. |
 | 000275 | erasure_history_readers | Adds historical item records and grants, the reader and departed-author predicates, and disconnect triggers that remove historical eligibility after membership or key loss. Guarded down refuses while protected erasure state remains. |
+| 000276 | detached_message_attribution | Admitted Keep operations may detach authors of eligible messages. Both choices can detach encrypted files from the uploader. New records require a live author. |
+| 000277 | erasure_item_audience_limits | Keeps item-level limits and viewer revocations independent of the operation. Empty audiences deny all readers. |
+| 000278 | erasure_holds_and_progress | Isolates held items from normal reads and records per-item progress. |
+| 000279 | erasure_history_mutations | Records the local transaction associated with each witnessed journal position, deployment and writer generation. |
+| 000280 | erasure_media_reclaim | Fences registered physical generations against new references and persists disposal work with leased retries. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 

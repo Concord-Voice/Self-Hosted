@@ -580,7 +580,11 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	}
 
 	// Fetch file metadata and verify access
-	var storageKey, mimeType, uploaderID string
+	var storageKey, mimeType string
+	// A detached survivor has no uploader identity. Keep the NULL through the
+	// authorization read: coercing it to an empty string would make it too easy
+	// for a later caller to mistake absent attribution for an owned file.
+	var uploaderID sql.NullString
 	var uploaderDeparted bool
 	var e2eeFormat *string
 	var fileSize int64
@@ -593,7 +597,7 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	// closed — it is the value every pre-cutover object carries forever.
 	var storageBackend *string
 
-	query := `SELECT storage_key, mime_type, file_size, channel_id, conversation_id, key_version, storage_backend, COALESCE(uploader_id::text,''), e2ee_format,
+	query := `SELECT storage_key, mime_type, file_size, channel_id, conversation_id, key_version, storage_backend, uploader_id::text, e2ee_format,
 	                 erasure_history_departed('file', media_files.id)
 	          FROM media_files
 	          WHERE id = $1 AND deleted_at IS NULL AND media_tier = 2
@@ -615,7 +619,15 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 		return
 	}
 
-	if !h.userCanDownloadAttachment(c, userID, uploaderID, fileID, channelID, conversationID) {
+	// An identity-bound attachment cannot be authenticated after its uploader
+	// has been detached. The supported detached form is legacy ciphertext with
+	// a visible, authorized enclosing link; fail closed for every other shape.
+	if !uploaderID.Valid && e2eeFormat != nil {
+		writeAttachmentNotFound(c)
+		return
+	}
+
+	if !h.userCanDownloadAttachment(c, userID, uploaderID.String, fileID, channelID, conversationID) {
 		return
 	}
 
@@ -665,8 +677,8 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	// check. The DB's tier-2 XOR constraint supplies exactly one scope, but the
 	// reader must authenticate agreement with its enclosing message before using
 	// any of these values as AAD.
-	if !uploaderDeparted || e2eeFormat != nil {
-		c.Header(middleware.FileUploaderIDHeader, uploaderID)
+	if uploaderID.Valid && (!uploaderDeparted || e2eeFormat != nil) {
+		c.Header(middleware.FileUploaderIDHeader, uploaderID.String)
 	}
 	if uploaderDeparted {
 		// Legacy rows require no verification identity after departure.
@@ -728,7 +740,9 @@ func (h *Handler) userCanDownloadAttachment(c *gin.Context, userID, uploaderID, 
 		return true
 	case conversationID != nil:
 		var hasAccess bool
-		if err := h.db.QueryRow(dmAttachmentDownloadAccessQuery, fileID, userID, *conversationID, uploaderID).Scan(&hasAccess); err != nil {
+		// SQL NULL disables the orphan-upload exception for detached files.
+		uploader := sql.NullString{String: uploaderID, Valid: uploaderID != ""}
+		if err := h.db.QueryRowContext(c.Request.Context(), dmAttachmentDownloadAccessQuery, fileID, userID, *conversationID, uploader).Scan(&hasAccess); err != nil {
 			h.log.Error("Failed to verify DM attachment access", "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyAccess})
 			return false

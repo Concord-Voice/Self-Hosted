@@ -1,12 +1,12 @@
 # Account erasure across messages, files and recovery copies
 
-**Phase 2 · 27 December 2026 · Proposed for review · Self-Hosted**
+**Phase 3 · 27 December 2026 · Approved for staged implementation · Self-Hosted**
 
 [#861 · Content and attachments](https://github.com/Concord-Voice/Self-Hosted/issues/861) · [#862 · Recovery and evidence](https://github.com/Concord-Voice/Self-Hosted/issues/862) · [#858 · Parent](https://github.com/Concord-Voice/Self-Hosted/issues/858) · [Plan and prerequisite audit](../plans/2026-12-27-861-862-erasure-content-replay.md)
 
-## Decision requested
+## Approved staging boundary
 
-Approve a staged backend design in which the service can prove **what the account holder authorized, which data survived and why an older copy is safe to reopen**. Build the independent recovery record and the restore gate before letting a worker apply the first real decision. Exercise both paths under isolation. Leave `accountErasureHistory.enabled=false`, tracking empty and the production scheduler unwired. No user interface, deployment, operator promise or activation is approved here.
+The approved staged backend design must prove **what the account holder authorized, which data survived and why an older copy is safe to reopen**. Build the independent recovery record and the restore gate before letting a worker apply the first real decision. Exercise both paths under isolation. Leave `accountErasureHistory.enabled=false`, tracking empty and the production scheduler unwired. No service, worker, operator witness, live-store proof, client proof, user interface, deployment, operator promise or activation is approved here.
 
 The [approved choice](2026-12-26-860-859-erasure-history-design.md) remains mandatory. Neither option starts selected. Require exactly one of `keep_eligible` and `purge_authored` at review and confirmation. A legacy request, omission, ownership acknowledgment, receipt, retry, restore or change of operator cannot choose for the person. A forced erasure or a later verified rights request needs its own authority. A prior Keep decision grants no permanent exemption from a later deletion.
 

@@ -329,6 +329,18 @@ and the matching pair provenance. The rehearsal covers this same-schema pair.
 Public-host recovery, client sign-in after recovery, and the migration-bearing
 upgrade from v0.3.0 remain open.
 
+## Future #861 and #862 release prerequisite
+
+The #861 and #862 work is approved only for staged implementation. No current
+tag may advertise account-history Keep or Purge, recovery replay or evidence
+retirement as available. Before a separate release and activation decision,
+require isolated proof of the independent journal and injected outcome witness,
+generation-specific file disposal, timer and cache invalidation, failed-cleanup
+handling, scoped holds, copy lineage, recovery quarantine and compatible legacy
+readers. Require actual service, worker, operator, live-store and client
+evidence. An archive, migration, API description, disabled capability or
+successful backup rehearsal does not satisfy any of those prerequisites.
+
 ## What the tag builds
 
 `.github/workflows/release.yml` runs on a `v*` tag push. It:

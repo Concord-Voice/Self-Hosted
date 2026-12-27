@@ -462,8 +462,18 @@ fi
 # runtime login role (#220). A failure must stop the start. No-op otherwise.
 selfhost_cp_db_step() {
   [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]] || return 0
-  (cd "$DEPLOY_DIR" && ACTIVITY_HISTORY_CONTRACT_MODE=selfhost \
-    selfhost_cp_migrate_and_ensure "${CONFIG_ROOT}/.env")
+  # Stay inside the guarded rollout. Starting postgres in the outer CLI
+  # would create containers before proxy network selection and admission.
+  (
+    cd "$DEPLOY_DIR" || exit 1
+    PROJECT_ROOT="$DEPLOY_DIR"
+    compose() { selfhost_storage_compose "$@"; }
+    # shellcheck source=selfhost-backup.sh
+    source "$SCRIPT_DIR/selfhost-backup.sh" || exit 1
+    _erasure_recovery_refuse_quarantine || exit 1
+    ACTIVITY_HISTORY_CONTRACT_MODE=selfhost selfhost_cp_migrate_and_ensure "${CONFIG_ROOT}/.env" || exit 1
+    _erasure_recovery_require_legacy
+  )
 }
 
 # A merged caller stays direct until a root operator has completed the separate

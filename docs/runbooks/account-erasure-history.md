@@ -2,9 +2,10 @@
 
 **Staged in Self-Hosted. Admission is disabled.** Discovery returns
 `features.accountErasureHistory = {"version":2,"enabled":false}`. The router
-registers the six routes but supplies no production decision service. There
-is no activation setting, scheduled scoped worker or mail sender. The tracking
-table starts empty. Do not insert a tracking row to enable this feature.
+registers the six version-2 routes, but they are unavailable unless a decision
+service is injected. There is no activation setting, scheduler, storage
+provider, or independent journal witness. The tracking table starts empty. Do
+not insert a tracking row to enable this feature.
 
 The legacy flow retains its existing behavior and cannot express a history
 choice. A client that understands this contract must never retry an unavailable
@@ -15,6 +16,40 @@ lose their receipt or need a later request. The operator owns the disclosure,
 retention rules, hold decisions, recovery procedures and support channel.
 [Retention policy](../policies/data-retention.md#account-deletion) work under
 #72 remains separate.
+
+## Staging limits for #861 and #862
+
+The internal workers run only in isolated tests. The account holder must
+choose Keep or Purge explicitly. Neither is preselected. Never infer a
+choice from a legacy request or a missing decision.
+
+- Keep detaches eligible legacy attribution while preserving ciphertext,
+  key version and existing expiry fields. Purge removes the reviewed author's
+  posts and links. A channel reply loses its target but keeps its own text.
+  A private conversation requires its own reviewed retirement decision.
+- The content worker processes one item per transaction. An unresolved hold
+  excludes that item from normal reads. Other eligible items continue. A
+  restricted job waits for release. Finalization requires all content receipts,
+  the original generation and no outstanding account blockers. The receipt
+  distinguishes active completion from delivery and physical disposal.
+- The journal records an explicit action and prior operation position. A
+  reservation alone authorizes no work. The journal persists an outcome
+  only after the witness confirms the same event. An explicit writer fence
+  is required to resolve an abort. Neither a rollback notification nor a
+  local outcome file proves the result. A missing outcome, stream gap or
+  conflicting identity blocks replay. The file checkpoint adapter assumes
+  one fenced writer with a private directory outside the restore set.
+- The media worker needs the independently verified staging event before
+  calling a provider. A lease alone cannot start disposal. The worker
+  journals the attempt, rechecks the exact generation, and records either
+  a retry or verified absence against the same obligation and lease token.
+  A new attempt needs a higher token. The backlog reports counts, the oldest
+  outstanding time and failure classes. No production upload path provisions that inventory.
+
+Keep the feature disabled until cross-version readers, provider receipts,
+complete writer coverage and an independently witnessed restore are proved.
+An interrupted restore can leave a persistent quarantine. See the
+[recovery procedure](selfhost-backup-restore.md#staged-862-recovery-boundary).
 
 ## Decision and email flow
 
@@ -122,7 +157,26 @@ an identity, rewrite ciphertext or issue old keys to compensate.
 
 ## Limits of the local verification
 
-A PostgreSQL 16 rehearsal rolled back from 275 to 272 and reapplied
+On 27 December 2026, an isolated PostgreSQL 16 rehearsal applied 276–280,
+reversed all five and applied them again. It retained 10,000 conversations
+and 50,000 DM messages after each pass. The 15 successful invocations on
+the reviewed schema took 26–47 ms each including client startup.
+A competing writer forced the three-second timeout on 276. The failed
+transaction left the schema unchanged. Each of the five down migrations
+refused to roll back protected state in a separate transaction.
+
+A second fixture concentrated 50,000 messages in one conversation. During
+the upgrade, 276 took `ACCESS EXCLUSIVE` locks on both message tables
+and the media table. Migration 280 took `SHARE ROW EXCLUSIVE` locks on
+both link tables and the media table when installing triggers. A concurrent
+writer completed 180 of 180 updates, averaging 1.58 ms per transaction.
+With 128 viewers for each of 1,000 items, `erasure_history_can_read`
+allowed all 1,000 for a sampled viewer and zero for an excluded account.
+PostgreSQL used the viewer index to look up that viewer’s 1,000 audience
+entries. These tests used synthetic rows and a single local writer.
+Measure lock waits on a representative copy before an operator rollout.
+
+An earlier PostgreSQL 16 rehearsal rolled back from 275 to 272 and reapplied
 273–275, one migration per step. Each step preserved 10,000 synthetic
 conversations and 50,000 messages. The creator constraint was unvalidated
 at 273 and validated at 274 in both directions. At 275 both collection
@@ -140,7 +194,7 @@ Database voice rows alone cannot prove that a media connection has closed.
 
 ## Drain, rollback and recovery
 
-1. Apply migrations 273–275 before starting a binary that queries the new
+1. Apply migrations 273–280 before starting a binary that queries the new
    columns and functions. Verify the capability stays disabled and the
    tracking table is empty. Rehearse the upgrade and downgrade with synthetic
    populated data and measure lock waits under anticipated load.
@@ -165,7 +219,7 @@ Database voice rows alone cannot prove that a media connection has closed.
    provider release is implied by this work.
 
 Before any scoped state exists, quiesce new readers and writers and return
-to compatible binaries before reversing 275, 274 and 273 in that order.
+to compatible binaries before reversing 280 through 273 in descending order.
 If tracking, operations, departed creators or read-only conversations exist,
 keep compatible readers, jobs, schema and replay protection. Close intake,
 preserve obligations and repair forward. Never remove guards or evidence to

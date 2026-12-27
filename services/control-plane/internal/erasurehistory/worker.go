@@ -77,11 +77,18 @@ func (s *Service) Advance(ctx context.Context, l Lease, transition func(context.
 	if s == nil || s.DB == nil {
 		return false, ErrUnavailable
 	}
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return false, ErrUnavailable
+	var done bool
+	apply := func(tx *sql.Tx) error {
+		var err error
+		done, err = advanceContext(ctx, tx, l, transition)
+		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	err := s.coveredMutation(ctx, l.OperationID, "context", apply)
+	return done && err == nil, err
+}
+
+func advanceContext(ctx context.Context, tx *sql.Tx, l Lease, transition func(context.Context, *sql.Tx, uuid.UUID, uuid.UUID, Context) error) (bool, error) {
+	var err error
 	var user, nonce uuid.UUID
 	var raw []byte
 	var action Action
@@ -140,9 +147,6 @@ func (s *Service) Advance(ctx context.Context, l Lease, transition func(context.
 	// A worker losing its lease during the callback rolls back every effect.
 	if err = changeOne(ctx, tx, finishHistoryStepSQL, l.OperationID, l.Owner, l.Token, workerGeneration, done); err != nil {
 		return false, err
-	}
-	if err = tx.Commit(); err != nil {
-		return false, ErrUnavailable
 	}
 	return done, nil
 }

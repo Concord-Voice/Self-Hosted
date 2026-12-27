@@ -1,9 +1,11 @@
 # Implementation plan for account erasure, content and recovery
 
-**Phase 2 · 27 December 2026 · Proposed for review**
+**Phase 4 · 27 December 2026 · Local validation complete, awaiting review**
 [Joint design](../specs/2026-12-27-861-862-erasure-content-replay-design.md) · [#861](https://github.com/Concord-Voice/Self-Hosted/issues/861) · [#862](https://github.com/Concord-Voice/Self-Hosted/issues/862) · [Parent #858](https://github.com/Concord-Voice/Self-Hosted/issues/858)
 
-This plan stops before implementation. Approval would authorize staged work only. The public capability stays disabled. Keep [#72](https://github.com/Concord-Voice/Self-Hosted/issues/72) separate.
+This plan authorizes staged implementation only. It does not authorize a service,
+worker, operator witness, live-store proof, client proof, deployment or production
+activation. The public capability stays disabled. Keep [#72](https://github.com/Concord-Voice/Self-Hosted/issues/72) separate.
 
 ## Acceptance review of the prerequisites
 
@@ -39,7 +41,7 @@ Keep the prior issues as owners of their missing proofs. Work here can proceed w
 
 ## Implementation sequence
 
-**Recommended order** — define the shared contract, prove recovery coverage, then build the content and restore consumers in parallel. Integrate only in a closed rehearsal. Keep reviewed migrations 273–275 intact. The steps below name proposed changes. No implementation is included in this plan.
+**Recommended order** — define the shared contract, prove recovery coverage, then build the content and restore consumers in parallel. Integrate only in a closed rehearsal. Keep reviewed migrations 273–275 intact. The unchecked steps remain required evidence, not completed work.
 
 ### 1. Freeze invariants and build a comparison fixture · #861 + #862
 
@@ -147,4 +149,55 @@ Run the repository's static analysis, migration checks, API contract checks and 
 
 Exercise fresh installation and upgrade from 275 on at least the previous 10,000-conversation and 50,000-message baseline, plus skewed high-fanout fixtures, large files and over-limit subjects. Record per-step row counts, lock type, wait and hold duration, writer latency, query plans and retry behavior. Force lock timeout and verify no partial mutation. Test up → down → up before scoped writes, then require guarded downgrade refusal with protected state. Drain legacy work only under original authority. After detached state or replay obligations exist, stop intake, retain compatible consumers and repair forward.
 
-**Review checkpoint** — approve the shared recovery contract, the treatment of active restrictions and the order of work before Phase 3. Choose an operator-specific witness and object-generation proof only after the feasibility tests. No service claim follows from this plan.
+**Phase 2 approved.** The implementation checkpoint below covers isolated work. Selection of a production witness and provider proof remains open.
+
+## Phase 3 review record · 27 December 2026
+
+The checkboxes above include deployment and client evidence. Leave them open until the entire row is proved. This review covers the isolated Self-Hosted worktree only. There is no production intake, scheduled worker, activation, policy change or cross-repository release.
+
+| Area | Evidence from this worktree | Still required before qualification |
+| --- | --- | --- |
+| C1–C4 | The [account journey](../../../services/control-plane/internal/users/erasure_history_content_test.go) consumes both explicit actions through real context transitions, two holds, a channel post, an independent reply, pinned DM content, account deletion and historical access loss. [Finalization tests](../../../services/control-plane/internal/users/erasure_history_finalize_test.go) check handoff refusal, account holds, Activity History and receipt state. | Complete voice and group coverage, private retirement with file records, unsupported formats and zero-viewer disposition. Exercise all client invalidations, profile and provider paths, and authorized hold changes under concurrent writes. |
+| C5–C6 | The [media fixtures](../../../services/control-plane/internal/erasuremedia/stage_integration_test.go) exercise both link tables, registration refusal, stale leases, missing witness, changed generation, late links, uncertain absence, restart and retry. An authorized DM download omits departed identity. | Integrate inventory from every upload and cleanup writer. Confirm actual provider generations, multipart cancellation, derivative disposal and direct access expiry. Unknown inventory stops progress. A personal DM with residual media cannot retire by cascade. |
+| R1–R2, R6 | The [journal](../../../services/control-plane/internal/erasurejournal/journal_test.go) and [verifier](../../../services/control-plane/internal/erasurerecovery/recovery_test.go) exercise missing records, ambiguous commit, generation mismatch, changed choice, conflicting checkpoints, retry and no-op abort. [Standalone startup](../../../services/control-plane/cmd/server/erasure_recovery_test.go) and [wrapper tests](../../../infrastructure/deploy/tests/test-selfhost-backup.sh) cover refusal. | Recovery consumers use fixture state. The positive SQL witness queries the disposable primary. It cannot establish outcomes after losing that primary. Require independent durable commit outcomes, resource-specific replay material, later writer coverage and a sealed full restore before opening a scoped deployment. |
+| R3–R5 | [Copy lifecycle tests](../../../services/control-plane/internal/erasurerecovery/evidence_test.go) exercise inherited deadlines, dependencies, holds, exceptions and disposal witnesses. Item limits operate alongside source grants and narrow on viewer loss. | Prove every stored copy, expiry and provider version. Do not retire the original evidence yet. Rehearse assisted later requests, reservation continuity and actual evidence retirement after the last dependency ends. |
+| Q1 | [Migration rehearsal](../../runbooks/account-erasure-history.md#limits-of-the-local-verification), focused race tests, OpenAPI coverage and Linux wrapper tests. | Run the full control-plane regression and remaining quality checks at validation. Test real clients and a complete isolated recovery deployment before release. |
+
+### Local verification scope
+
+- Ran race-enabled suites for the erasure packages, privacy and capability discovery. Reran focused cases after integration, including storage retries, both choices, account finalization, grants, downloads and startup. The DM and message handler suites also ran with history filters. A server test required the disposable database name to end in `_test`. Its rerun passed with a new database that met that rule.
+- Linux backup and restore stubs passed 68 checks. That offline runner skipped its optional isolated Redis Lua check and root ownership proof. No real stack was started by the wrapper tests.
+- The OpenAPI check matched all 376 covered operations. ShellCheck at warning level passed for the wrapper, CLI and test script with sourced files resolved. Formatting and whitespace checks include untracked additions.
+- PostgreSQL 16 retained the original fixture counts through both upgrades and the reversal. Each down migration then refused protected state. The timeout test failed at the intended lock and left the original schema intact.
+
+Review the staged work before publication. No approval for a push, PR, merge or activation follows from this checkpoint.
+
+## Phase 4 review record · 27 December 2026
+
+The review covers the disabled Self-Hosted implementation of [#861](https://github.com/Concord-Voice/Self-Hosted/issues/861) and [#862](https://github.com/Concord-Voice/Self-Hosted/issues/862). Discovery still returns version 2 with `enabled: false`. Neither Keep nor Purge is selected by default. No production witness, storage provider or worker is wired in. Policy work under #72 remains separate.
+
+### Corrections and regression evidence
+
+| Review area | Change | Evidence |
+| --- | --- | --- |
+| Admission | Refuse new work without a journal before consuming proof. Preserve status and idempotent responses. Require the recorded admission for later mutations. | [Confirmation tests](../../../services/control-plane/internal/erasurehistory/operations_integration_test.go) and [mutation tests](../../../services/control-plane/internal/erasurehistory/mutation_test.go) |
+| Outcomes and replay | Persist witnessed outcomes atomically. Require matching evidence after restart and an explicit fence to resolve an abort. Reject invalid event order, stale checkpoints, mismatched copy ownership and a changed stream before writer transfer. | [Journal](../../../services/control-plane/internal/erasurejournal/journal_test.go), [replay](../../../services/control-plane/internal/erasurerecovery/recovery_test.go) and [copy lifecycle](../../../services/control-plane/internal/erasurerecovery/evidence_test.go) tests |
+| Media disposal | Separate lease acquisition from a witnessed attempt. Record retries and verified absence against the same generation and token. Index expired leases separately from pending work. Check attachment links at statement end so a file inserted by the same statement is visible. | [Media tests](../../../services/control-plane/internal/erasuremedia/stage_integration_test.go) passed three times under the race detector. A committed link preserved the file. A competing link rolled back when staging committed first. The cleanup measurement with 10,000 messages and 2,000 attachments also passed. |
+| DM deletion | Preserve the existing 404 when the locked query finds a missing or cleared message. Retain the live-author and ownership checks. | Both the [grace](../../../services/control-plane/internal/dm/message_delete_softlock_grace_test.go) and [concurrent clear](../../../services/control-plane/internal/dm/visibility_concurrency_test.go) regressions passed in the full DM rerun. |
+| Startup and restore | Check scoped database state before serving and in the locked wrapper path. Include disposal state. Limit interrupted legacy restore retries to the same verified manifest. Preserve hard quarantine. | [Server](../../../services/control-plane/cmd/server/erasure_recovery_test.go) and [wrapper](../../../infrastructure/deploy/tests/test-selfhost-backup.sh) tests. See the [restore conditions](../../runbooks/selfhost-backup-restore.md#staged-862-recovery-boundary). |
+| Schema compatibility | Reverse the dependent 280 trigger before the [114 rollback test](../../../services/control-plane/internal/database/migration_000114_test.go) drops the storage column. Reapply both migrations inside the test transaction. | Full database package rerun and [populated PostgreSQL 16 rehearsals](../../runbooks/account-erasure-history.md#limits-of-the-local-verification). The lease selection plan used both partial indexes. |
+
+### Local validation
+
+- The control-plane run covered all 148 packages listed by `go list ./...` on macOS. Four isolated groups used `go test -race -count=1 -p 1 -timeout 45m`, each with its own PostgreSQL 16 database in UTC, Redis and NATS. Across the run and package reruns, 142 passed and six had no test files. This was not a single clean first pass.
+- The DM and database packages passed after the changes above. The host-agent and managed Redis packages passed after correcting the test harness. Both needed the standard `022` mask. The host-agent tests also expect a temporary directory under a writable ancestor, reproduced inside the private fixture using `GOTMPDIR`. Neither package required source changes.
+- All 112 tests selected from integration-tagged files passed, including the opt-in cleanup measurement. A separate final-schema run passed 39 focused checks for account, reader, admission, capability and startup behavior. Counts overlap across runs.
+- The prior Go source at `863e928e0` passed 12 compatibility checks with only migrations 276–280 added to its test schema. These exercised legacy messages, attachments, downloads and disabled discovery before any detached writes. They do not qualify a deployed older binary to read scoped state.
+- The Linux backup and restore suite passed 79 checks. Its optional 9,000-key Redis Lua and root-ownership probes passed separately. The database role rebuild suite passed 16 checks. No production stack or external provider was contacted.
+- OpenAPI coverage matched all 376 covered operations. `go vet ./...` passed. The pinned golangci-lint run reported zero issues with `gosec` excluded. ShellCheck at warning level returned the same 13 warnings in `concord-ctl.sh` as the branch baseline. Formatting and whitespace checks cover tracked changes and new files.
+
+### Remaining qualification
+
+Keep the Phase 3 matrix open. An independent commit witness must survive loss of the primary. A sealed restore still needs complete writer coverage and real recovery consumers. Provider generation, multipart, derivative and residual private-media disposal need independent evidence. Client compatibility, unsupported formats, large-file workloads, hold operations and retention decisions remain open. The local fixtures do not establish production recovery or authorize erasure intake.
+
+Stop for maintainer review before publishing the branch or opening a pull request.

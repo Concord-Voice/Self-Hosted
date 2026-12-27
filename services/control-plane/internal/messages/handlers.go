@@ -1099,7 +1099,8 @@ func (h *Handler) loadSenderServerTag(ctx context.Context, userID string) *model
 // authorizeMessageUpdate resolves the message's channel and verifies that the
 // caller may edit their own message. On failure it writes the HTTP response.
 func (h *Handler) authorizeMessageUpdate(c *gin.Context, messageID, userID string) (string, bool) {
-	var authorID, channelID, serverID string
+	var authorID sql.NullString
+	var channelID, serverID string
 	var isNSFW bool
 	authorQuery := `
 		SELECT m.user_id, m.channel_id, c.server_id, c.is_nsfw
@@ -1117,7 +1118,7 @@ func (h *Handler) authorizeMessageUpdate(c *gin.Context, messageID, userID strin
 		return "", false
 	}
 
-	if authorID != userID {
+	if !authorID.Valid || authorID.String != userID {
 		c.JSON(http.StatusForbidden, gin.H{"error": "You can only edit your own messages"})
 		return "", false
 	}
@@ -1147,7 +1148,8 @@ func (h *Handler) authorizeMessageUpdate(c *gin.Context, messageID, userID strin
 // else wrote it or the row is server-authored (type other than 'user'), 500
 // when the read fails.
 func (h *Handler) lockOwnMessageForEditTx(c *gin.Context, tx *sql.Tx, messageID, channelID, userID string) bool {
-	var authorID, messageType string
+	var authorID sql.NullString
+	var messageType string
 	err := tx.QueryRowContext(c.Request.Context(),
 		`SELECT user_id, type FROM messages WHERE id = $1 AND channel_id = $2 FOR SHARE`, messageID, channelID,
 	).Scan(&authorID, &messageType)
@@ -1161,7 +1163,7 @@ func (h *Handler) lockOwnMessageForEditTx(c *gin.Context, tx *sql.Tx, messageID,
 		return false
 	// System rows (type != 'user') are server-authored and never user-editable,
 	// even though an expiration_event row records the acting user as user_id.
-	case authorID != userID || messageType != "user":
+	case !authorID.Valid || authorID.String != userID || messageType != "user":
 		c.JSON(http.StatusForbidden, gin.H{"error": "You can only edit your own messages"})
 		return false
 	}
@@ -1412,7 +1414,7 @@ func (h *Handler) DeleteMessage(c *gin.Context) {
 	}
 	h.settleSoftLock(ctx, gate, confirmation, true)
 
-	h.log.Info("Message deleted", "message_id", messageID, "deleted_by", userID, "author", locked.authorID)
+	h.log.Info("Message deleted", "message_id", messageID, "deleted_by", userID, "author", locked.authorID.String)
 
 	// Broadcast deletion to channel subscribers via WebSocket
 	channelUUID, err := uuid.Parse(locked.channelID)
@@ -1452,7 +1454,7 @@ func (h *Handler) authorizeMessageDeleteTx(c *gin.Context, tx *sql.Tx, messageID
 		}
 		return false
 	}
-	return locked.authorID == userID || h.authorizeMessageChannelTx(ctx, c, tx, messageChannelAuthorization{
+	return (locked.authorID.Valid && locked.authorID.String == userID) || h.authorizeMessageChannelTx(ctx, c, tx, messageChannelAuthorization{
 		serverID: serverID, channelID: channelID, userID: userID,
 		required: rbac.PermManageAllMessages, genericMsg: errMsgFailedDeleteMessage,
 	}, channelType)
@@ -1463,7 +1465,7 @@ func (h *Handler) authorizeMessageDeleteTx(c *gin.Context, tx *sql.Tx, messageID
 // (#3455), read in the same statement so the population costs no round trip
 // (design spec §2.2).
 type messageDeletePreflight struct {
-	authorID  string
+	authorID  sql.NullString
 	channelID string
 	serverID  string
 	// enforcing is servers.enforce_mfa_dangerous_actions, read unlocked.
@@ -1480,7 +1482,7 @@ func (p messageDeletePreflight) softLockGate(userID string, input stepup.Input, 
 		userID:    userID,
 		serverID:  p.serverID,
 		enforcing: p.enforcing,
-		ownRule:   p.authorID == userID && p.actorOwnRule,
+		ownRule:   p.authorID.Valid && p.authorID.String == userID && p.actorOwnRule,
 		purpose:   stepup.PurposeMessageDelete,
 		input:     input,
 		epoch:     epoch,
@@ -1517,7 +1519,7 @@ func (h *Handler) preflightMessageDelete(c *gin.Context, messageID, userID strin
 	// Author can edit/delete own messages (if they have PermManageOwnMessages).
 	// Others need PermManageAllMessages to delete other people's messages or suppress embeds.
 	canDelete := false
-	if preflight.authorID == userID {
+	if preflight.authorID.Valid && preflight.authorID.String == userID {
 		has, permErr := h.resolver.HasPermission(c.Request.Context(), preflight.serverID, userID, preflight.channelID, rbac.PermManageOwnMessages)
 		if permErr != nil {
 			h.log.Error("Failed to check PermManageOwnMessages", "error", permErr)
