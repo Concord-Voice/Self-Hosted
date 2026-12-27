@@ -663,11 +663,51 @@ To install from a checkout instead:
    the wrapper's absolute path in your checkout.
 6. Run `systemctl daemon-reload && systemctl enable --now concord-agent`.
 
-Check it from the host:
+### Check Host Agent health from the host
+
+Run this check in Bash with `sudo`, `setpriv` (util-linux), curl and Python 3.
+The agent checks the caller’s numeric UID. A direct request from root returns
+HTTP 403 even when root can open the socket.
+
+The example uses the defaults. If you changed the service settings, replace
+`uid`, `group` and `socket` with the values of `CONCORD_AGENT_CONTROL_PLANE_UID`,
+`CONCORD_AGENT_GROUP` and `CONCORD_AGENT_SOCKET`. The UID does not need a
+local account. Keep the socket permissions unchanged.
 
 ```bash
-sudo curl --unix-socket /run/concord-agent/agent.sock http://agent/v1/health
+(
+  uid=10006
+  group=concord-agent
+  socket=/run/concord-agent/agent.sock
+
+  reply=$(sudo setpriv --reuid="$uid" --regid="$group" --clear-groups \
+    curl -q -sS --noproxy '*' --max-time 65 --unix-socket "$socket" \
+      --write-out '\n%{http_code}' http://agent/v1/health) || exit 1
+  status=${reply##*$'\n'}
+  if [[ $status != 200 ]]; then
+    echo "Host Agent returned HTTP $status. For 403, check the peer UID." >&2
+    exit 1
+  fi
+  python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit("Invalid health JSON")
+if not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] != 1:
+    sys.exit("Expected health schema 1")
+if data.get("ok") is not True:
+    sys.exit("A health check failed or the result is missing")
+print("HTTP 200, schema 1, ok true")
+' <<< "${reply%$'\n'*}"
+)
 ```
+
+The check prints `HTTP 200, schema 1, ok true` and exits with status 0 on
+success. A transport error, an HTTP error or an unexpected health response
+returns a nonzero status. If curl cannot connect, check the service, socket
+path and group. A healthy response does not establish permission to run
+a backup or restore.
 
 The socket is `/run/concord-agent/agent.sock`, mode `0660`, owner
 `root:concord-agent`, in a `0750` directory. The directory is kept across restarts so
@@ -682,6 +722,7 @@ is logged to the journal as `action=… outcome=…`, without parameters.
 | `CONCORD_AGENT_CLI` | required; absolute path of `concord-selfhost` |
 | `CONCORD_AGENT_SOCKET` | `/run/concord-agent/agent.sock` |
 | `CONCORD_AGENT_GROUP` | `concord-agent` |
+| `CONCORD_AGENT_CONTROL_PLANE_UID` | `10006` |
 
 ## Limits
 
