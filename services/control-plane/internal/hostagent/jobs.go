@@ -570,35 +570,13 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request, action stri
 	}
 	req, adminID, err := s.authorizations.consume(proof.Handle, name, proof.Assertion)
 	if err != nil {
-		reason := "assertion_denied"
-		switch {
-		case errors.Is(err, ErrAuthorizationReplay):
-			reason = "replay_denied"
-		case errors.Is(err, errCloneDetected):
-			reason = "clone_detected"
-		case errors.Is(err, errCounterStale):
-			reason = "counter_stale"
-		case errors.Is(err, errNoActionCredential):
-			reason = "no_action_credential"
-		case errors.Is(err, ErrAuthorizerUnavailable):
-			// Trusted verification could not run; the assertion was not judged.
-			reason = "authorizer_unavailable"
-		}
-		s.auditDenial(AuditEvent{Action: name, Outcome: "denied", Reason: reason, AdminID: adminID})
-		if errors.Is(err, ErrAuthorizerUnavailable) {
-			refuse(w, http.StatusServiceUnavailable, "authorizer_unavailable")
-			return
-		}
-		refuse(w, http.StatusForbidden, "authorization_denied")
-		log.Printf("concord-agent: action=%s outcome=refused reason=authorization_denied", name)
+		s.refuseAuthorization(w, name, adminID, err)
 		return
 	}
 	cmds, budget, no := s.writes.commands(name, req)
 	if no != nil {
 		// The assertion verified; the request itself no longer holds.
-		s.auditDenial(AuditEvent{Action: name, Outcome: "denied", Reason: "request_refused", AdminID: adminID})
-		refuse(w, no.code, no.reason)
-		log.Printf("concord-agent: action=%s outcome=refused reason=%s", name, no.reason)
+		s.refuseAdmission(w, name, adminID, no)
 		return
 	}
 	job, err := s.writes.start(name, adminID, req, cmds, budget)
@@ -614,6 +592,31 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request, action stri
 	w.Header().Set(contentType, "application/json")
 	w.WriteHeader(http.StatusAccepted)
 	_ = json.NewEncoder(w).Encode(snap)
+}
+
+// refuseAuthorization records why the proof failed without exposing the reason to the caller.
+func (s *Server) refuseAuthorization(w http.ResponseWriter, name, adminID string, err error) {
+	reason := "assertion_denied"
+	switch {
+	case errors.Is(err, ErrAuthorizationReplay):
+		reason = "replay_denied"
+	case errors.Is(err, errCloneDetected):
+		reason = "clone_detected"
+	case errors.Is(err, errCounterStale):
+		reason = "counter_stale"
+	case errors.Is(err, errNoActionCredential):
+		reason = "no_action_credential"
+	case errors.Is(err, ErrAuthorizerUnavailable):
+		// Trusted verification could not run; the assertion was not judged.
+		reason = "authorizer_unavailable"
+	}
+	s.auditDenial(AuditEvent{Action: name, Outcome: "denied", Reason: reason, AdminID: adminID})
+	if errors.Is(err, ErrAuthorizerUnavailable) {
+		refuse(w, http.StatusServiceUnavailable, "authorizer_unavailable")
+		return
+	}
+	refuse(w, http.StatusForbidden, "authorization_denied")
+	log.Printf("concord-agent: action=%s outcome=refused reason=authorization_denied", name)
 }
 
 // refuseAdmission answers a write that start, or the check before the proof
