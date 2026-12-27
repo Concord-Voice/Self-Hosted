@@ -152,6 +152,44 @@ func TestOpenHostAuditSelectsTrustedCurrentBoundary(t *testing.T) {
 	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 }
 
+func TestOpenHostAuditRefusesUnreadableStateLocation(t *testing.T) {
+	root := t.TempDir()
+	current := trustedAuditPath(t, root, "var-lib")
+	blocked := filepath.Join(root, "not-a-directory")
+	require.NoError(t, os.WriteFile(blocked, nil, 0o600))
+
+	_, err := openHostAudit(current, filepath.Join(blocked, "events.jsonl"), testOwnerUID(), root)
+	require.ErrorContains(t, err, "inspect host-agent audit state")
+	require.NoFileExists(t, current)
+}
+
+func TestOpenHostAuditRequiresPrivateDirectory(t *testing.T) {
+	root := t.TempDir()
+	current := trustedAuditPath(t, root, "var-lib")
+	legacy := trustedAuditPath(t, root, "var-log")
+	require.NoError(t, os.Chmod(filepath.Dir(current), 0o750)) //nolint:gosec // Deliberately group-readable test directory.
+
+	_, err := openHostAudit(current, legacy, testOwnerUID(), root)
+	require.ErrorContains(t, err, "unsafe host-agent audit directory")
+	require.NoFileExists(t, current)
+}
+
+func TestAuthorizationDenialReason(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{ErrAuthorizationReplay, "replay_denied"},
+		{errCloneDetected, "clone_detected"},
+		{errCounterStale, "counter_stale"},
+		{errNoActionCredential, "no_action_credential"},
+		{ErrAuthorizerUnavailable, "authorizer_unavailable"},
+		{errors.New("private verification detail"), "assertion_denied"},
+	} {
+		require.Equal(t, tc.want, authorizationDenialReason(tc.err))
+	}
+}
+
 func TestOpenHostAuditKeepsTrustedLegacyState(t *testing.T) {
 	root := t.TempDir()
 	current := trustedAuditPath(t, root, "var-lib")

@@ -535,21 +535,7 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request, action stri
 	}
 	req, adminID, err := s.authorizations.consume(proof.Handle, name, proof.Assertion)
 	if err != nil {
-		reason := "assertion_denied"
-		switch {
-		case errors.Is(err, ErrAuthorizationReplay):
-			reason = "replay_denied"
-		case errors.Is(err, errCloneDetected):
-			reason = "clone_detected"
-		case errors.Is(err, errCounterStale):
-			reason = "counter_stale"
-		case errors.Is(err, errNoActionCredential):
-			reason = "no_action_credential"
-		case errors.Is(err, ErrAuthorizerUnavailable):
-			// Trusted verification could not run; the assertion was not judged.
-			reason = "authorizer_unavailable"
-		}
-		s.auditDenial(AuditEvent{Action: name, Outcome: "denied", Reason: reason, AdminID: adminID})
+		s.auditDenial(AuditEvent{Action: name, Outcome: "denied", Reason: authorizationDenialReason(err), AdminID: adminID})
 		if errors.Is(err, ErrAuthorizerUnavailable) {
 			refuse(w, http.StatusServiceUnavailable, "authorizer_unavailable")
 			return

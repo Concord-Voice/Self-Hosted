@@ -171,6 +171,25 @@ func (a *Audit) checkFile(f *os.File) error {
 	return nil
 }
 
+// Only stable reason codes belong in the audit stream.
+func authorizationDenialReason(err error) string {
+	switch {
+	case errors.Is(err, ErrAuthorizationReplay):
+		return "replay_denied"
+	case errors.Is(err, errCloneDetected):
+		return "clone_detected"
+	case errors.Is(err, errCounterStale):
+		return "counter_stale"
+	case errors.Is(err, errNoActionCredential):
+		return "no_action_credential"
+	case errors.Is(err, ErrAuthorizerUnavailable):
+		// Trusted verification could not run. The assertion was not judged.
+		return "authorizer_unavailable"
+	default:
+		return "assertion_denied"
+	}
+}
+
 func validAuditEvent(e AuditEvent) bool {
 	if e.Action != "" && actionName(e.Action) != e.Action {
 		return false
