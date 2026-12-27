@@ -200,11 +200,11 @@ keep their existing relative order. Metrics observe the recovered status before
 the logger emits the completion record.
 
 The request-completion record contains the UTC completion minute, fixed
-`HTTP Request` label, registered route template or `<unmatched>`, status class
-and coarse latency bucket. It supports route-level failure and latency
-investigation. It includes no request IDs, client or account identifiers,
-addresses, methods, exact statuses, exact durations, headers, parameters or
-error text.
+`INFO` level and `HTTP Request` label, registered route template or
+`<unmatched>`, status class and coarse latency bucket. It supports route-level
+failure and latency investigation. It includes no request IDs, client or
+account identifiers, addresses, methods, exact statuses, exact durations,
+headers, parameters or error text.
 The [source contract](superpowers/specs/2026-12-26-865-minimize-control-plane-logs-design.md#output-contract)
 also caps HTTP-server diagnostics at one fixed warning per process per minute.
 The diagnostic carries no server error text.
@@ -217,8 +217,13 @@ the ordinary logger envelope. This adds no request-completion field and
 does not raise a replay alert. A mismatch or replay outside the window
 still produces the restricted replay event.
 
-Login
-limits, lockouts and origin or admin refusals use their purpose-specific state.
+The restricted correlation reference links events within one request.
+Operators cannot use it to reconstruct a client's activity across requests.
+Before rollout, verify that required alerts and ban controls still work
+without the removed fields. Block rollout if a required consumer loses
+coverage or changes an allow, deny or expiry decision.
+
+Login limits, lockouts and origin or admin refusals use their purpose-specific state.
 Origin troubleshooting uses `ADMIN_WEBAUTHN_RP_ORIGINS` for admin routes.
 `ALLOWED_ORIGINS` configures CORS for user-facing routes. The separate
 `WebClientOrigins` policy gate limits a configured web-client origin to its

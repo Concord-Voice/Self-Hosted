@@ -141,7 +141,7 @@ func TestSignClientSecret_HappyPath(t *testing.T) {
 	exp := int64(claims["exp"].(float64))
 	assert.Equal(t, int64(60), exp-iat)
 
-	// Audit: exactly one event; digests only — never the raw state, IP, or JWT.
+	// Emit one fixed mint event without state, IP, digests or the JWT.
 	logs := rig.LogBuf.String()
 	assert.Equal(t, 1, strings.Count(logs, "apple_client_secret_minted"))
 	assert.Contains(t, logs, "msg=\"sso audit\" event=apple_client_secret_minted")

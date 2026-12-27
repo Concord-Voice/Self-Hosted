@@ -43,11 +43,11 @@ func TestPhoneEvidenceStoreRotatesWithoutChangingOriginalTime(t *testing.T) {
 			for file, want := range map[string][]byte{name + ".1": oldLine, name: newLine} {
 				got, err := root.ReadFile(file)
 				require.NoError(t, err)
-				assert.Equal(t, want, got)
+				requirePhoneEvidenceLines(t, got, want)
 			}
 			file, err := root.OpenFile(name, os.O_WRONLY, 0)
 			require.NoError(t, err)
-			require.NoError(t, file.Truncate((20<<20)-int64(len(newLine))))
+			require.NoError(t, file.Truncate((20<<20)-512))
 			require.NoError(t, file.Close())
 			require.NoError(t, restarted.append(name, newLine))
 			assert.Error(t, restarted.append(name, newLine))
@@ -56,6 +56,62 @@ func TestPhoneEvidenceStoreRotatesWithoutChangingOriginalTime(t *testing.T) {
 			assert.EqualValues(t, 20<<20, info.Size())
 		})
 	}
+}
+
+func requirePhoneEvidenceLines(t *testing.T, got []byte, lines ...[]byte) {
+	t.Helper()
+	require.Len(t, got, 512*len(lines))
+	for _, line := range lines {
+		assert.Equal(t, byte('\n'), got[511])
+		assert.Equal(t, line[:len(line)-1], bytes.TrimRight(got[:511], " "))
+		got = got[512:]
+	}
+}
+
+func writePhoneEvidencePrefix(fd int, line []byte) (int, error) {
+	return unix.Write(fd, line[:5])
+}
+
+func TestPhoneEvidenceStoreShortWritePreservesRecordBoundaries(t *testing.T) {
+	for _, name := range []string{phoneDispatchFile, phoneRefusalFile} {
+		t.Run(name, func(t *testing.T) {
+			store, root := newPhoneEvidenceStore(t)
+			preparePhoneEvidence(t, root, name)
+			first := []byte("{\"n\":1}\n")
+			last := []byte("{\"n\":3}\n")
+			require.NoError(t, store.append(name, first))
+			err := store.appendWith(name, []byte("{\"n\":2}\n"), phoneEvidenceIO{write: writePhoneEvidencePrefix, truncate: unix.Ftruncate})
+			require.ErrorIs(t, err, errPhoneEvidenceUnavailable)
+			require.NoError(t, store.append(name, last))
+			got, err := root.ReadFile(name)
+			require.NoError(t, err)
+			requirePhoneEvidenceLines(t, got, first, last)
+		})
+	}
+}
+
+func TestPhoneEvidenceStoreFailedRepairIsolatesDamagedFile(t *testing.T) {
+	store, root := newPhoneEvidenceStore(t)
+	preparePhoneEvidence(t, root, phoneDispatchFile)
+	preparePhoneEvidence(t, root, phoneRefusalFile)
+	line := []byte("{\"n\":1}\n")
+	failTruncate := func(int, int64) error { return unix.EIO }
+	err := store.appendWith(phoneDispatchFile, line, phoneEvidenceIO{write: writePhoneEvidencePrefix, truncate: failTruncate})
+	require.ErrorIs(t, err, errPhoneEvidenceUnavailable)
+	require.ErrorIs(t, store.append(phoneDispatchFile, line), errPhoneEvidenceUnavailable)
+	restarted := phoneEvidenceStore{dir: store.dir, uid: store.uid, gid: store.gid}
+	require.ErrorIs(t, restarted.append(phoneDispatchFile, line), errPhoneEvidenceUnavailable)
+	got, err := root.ReadFile(phoneDispatchFile)
+	require.NoError(t, err)
+	assert.Equal(t, line[:5], got)
+	require.NoError(t, store.append(phoneRefusalFile, line))
+
+	require.NoError(t, root.Rename(phoneDispatchFile, phoneDispatchFile+".1"))
+	preparePhoneEvidence(t, root, phoneDispatchFile)
+	require.NoError(t, restarted.append(phoneDispatchFile, line))
+	got, err = root.ReadFile(phoneDispatchFile)
+	require.NoError(t, err)
+	requirePhoneEvidenceLines(t, got, line)
 }
 
 func TestPhoneEvidenceStoreRefusesUnsafeDestinations(t *testing.T) {

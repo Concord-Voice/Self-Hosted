@@ -2524,8 +2524,7 @@ func (h *Handler) attemptGracePeriodRecovery(c *gin.Context, tokenHash string) b
 
 	// LOUD REFUSE — a known signal was refuted, or the window has passed.
 	//
-	// same_ip and same_ua report actual known matches; an absent stored signal
-	// passes the gate but is not reported as a match.
+	// The restricted event records the denial without the comparison signals.
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventSession, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonRefreshReplay, AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh})
 	c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidRefreshToken})
 	return true

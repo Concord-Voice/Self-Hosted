@@ -153,6 +153,7 @@ func (h *Handler) loadPasskeyLoginSession(ctx context.Context, c *gin.Context, c
 		return session, false
 	}
 	if err := json.Unmarshal(sessionJSON, &session); err != nil {
+		h.passkeyDependencyFailed(c)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInvalidSessionData})
 		return session, false
 	}

@@ -602,11 +602,12 @@ docker exec -it concordvoice-redis redis-cli FLUSHALL
 ### Control-plane logging and email sign-in
 
 The #865 logging contract supports route-level failure and latency investigation.
-Its routine completion record has only a UTC minute, `HTTP Request`, a route
-template or `<unmatched>`, a status class and a latency bucket. Login, origin
-refusal and rate-limit investigation uses the authorized security-event and
-purpose-specific control paths. The routine record includes no address, user,
-request ID, exact status or raw server error.
+Its routine completion record has only a UTC minute, the fixed `INFO` level
+and `HTTP Request` label, a route template or `<unmatched>`, a status class
+and a latency bucket. Login, origin refusal and rate-limit investigation
+uses the authorized security-event and purpose-specific control paths.
+The routine record includes no address, user, request ID, exact status or
+raw server error.
 
 For a local email-sign-in exercise, configure a local SMTP test mailbox through
 `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD` and `SMTP_FROM`, then

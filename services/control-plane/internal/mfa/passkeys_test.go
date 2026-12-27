@@ -110,6 +110,8 @@ func TestPasskeyAdditionalErrorPathsAndHelpers(t *testing.T) {
 	assert.Error(t, err)
 
 	// loadPasskeyLoginSession: invalid JSON stored in Redis -> 500.
+	sessionEvents := &passkeyEventRecorder{}
+	h.SetSecurityEvents(sessionEvents)
 	cidBadJSON := uuid.NewString()
 	require.NoError(t, rdb.Set(context.Background(), fmt.Sprintf(redisKeyPasskeyLoginSession, cidBadJSON), "{not-json", time.Minute).Err())
 	r := gin.New()
@@ -118,6 +120,11 @@ func TestPasskeyAdditionalErrorPathsAndHelpers(t *testing.T) {
 	wBadSess := httptest.NewRecorder()
 	r.ServeHTTP(wBadSess, httptest.NewRequest(http.MethodPost, "/finish", strings.NewReader(`{"challenge_id":"`+cidBadJSON+`","credential":{}}`)))
 	assert.Equal(t, http.StatusInternalServerError, wBadSess.Code)
+	assert.JSONEq(t, `{"error":"`+errMsgInvalidSessionData+`"}`, wBadSess.Body.String())
+	assert.Equal(t, []securityevent.Event{{
+		EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+		Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable,
+	}}, sessionEvents.events)
 
 	// emailSmsDisableRedisKeys helper.
 	assert.Len(t, emailSmsDisableRedisKeys("u1", ""), 4)

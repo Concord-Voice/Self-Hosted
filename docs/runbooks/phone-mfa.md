@@ -340,6 +340,15 @@ ACLs, bind mounts and collector exclusions. Keep these files out of ordinary
 logs, forwarding, support exports and general backups. Check that existing
 alerts still receive the fixed failure classes.
 
+Each JSON line occupies 512 bytes, including spaces before the final newline.
+The writer checks the file size under an exclusive lock before each append.
+A short write fails even when the writer can remove its partial record.
+If the file ends between record boundaries, every writer refuses further
+appends, including after a restart. Keep dispatch closed and rotate the
+damaged file under the same access and expiry rules. Verify the replacement
+before resuming. Never pad a fragment or count it as terminal evidence.
+A size check alone cannot prove that a record is valid.
+
 The minute timer checks for daily rotation even when idle or at a 19 MiB
 size threshold. Check for five archives at most and `maxage 6`. The writer
 reopens on each event and refuses an append above 20 MiB. If validation,
