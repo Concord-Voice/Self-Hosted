@@ -99,6 +99,31 @@ The acceptance run used bundled storage. If you choose your own S3-compatible st
 
 ## If a start fails partway
 
+### Check media startup
+
+On a fresh start and after a restore, the wrapper uses GNU Coreutils
+`timeout` to limit the media-plane Compose start to 210 seconds. It allows
+10 seconds for termination and up to 12 seconds for two diagnostic queries.
+This limit applies to that start step. It excludes image builds, the rest
+of the restore and separate readiness checks. Docker can continue work after
+the client exits. Check the container state before you retry.
+
+- **Created** means Docker has yet to start the process. Check available
+  memory, process limits, Docker logs and [port reservations](#reserve-the-media-and-turn-ports).
+  With the userland proxy enabled, publishing many ports can start many processes.
+- **Running** means the process started. Check media-plane logs and readiness.
+- **Exited** or **Restarting** means you should check application startup errors.
+- **Unavailable** means the wrapper could not confirm the state or UDP bindings.
+  Check the Docker service and access to its socket.
+
+The reported UDP range comes from the container configuration. It does not
+prove that Docker finished binding the ports. Keep UDP 40000-41999 for media
+and UDP 49152-49252 for TURN. A test call with fewer ports does not establish
+capacity or a safe minimum for your host. Keep signaling on loopback and
+backing services private.
+
+### Recover from a partial start
+
 If `up` fails before the media plane finishes starting, the media plane can be left stopped or restarting. Then `stop` and a second `up` refuse with "media-plane lacks its exact retired association" or "media-plane has no retirement route". This guard protects voice enforcement, so do not work around it. Remove the containers, fix the cause (often the [port reservation](#reserve-the-media-and-turn-ports)), then start again:
 
 ```bash

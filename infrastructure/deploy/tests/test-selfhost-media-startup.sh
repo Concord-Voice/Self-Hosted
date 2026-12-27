@@ -17,68 +17,82 @@ cat >"$FIX/bin/timeout" <<'INNER'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$STATE/timeout-argv"
-while [[ $# -gt 0 && $1 == -* ]]; do shift; done
+[[ $1 == --kill-after=* && $2 == *s ]] || exit 2
+shift 2
 exec "$@"
-shift
 INNER
 
 cat >"$FIX/bin/docker" <<'INNER'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$STATE/docker-argv"
-if [[ $1 == compose ]]; then
-  shift
-  for arg in "$@"; do
-    if [[ $arg == up ]]; then
-      printf '%s\n' 'private-media-stall-sentinel' >&2
+case "$1" in
+  compose)
+    if [[ " $* " == *' up '* && ! -e "$STATE/healthy" ]]; then
+      echo private-media-stall-sentinel >&2
       exit 124
     fi
-  done
-  if [[ " $* " == *' ps '* ]]; then
-    printf '%064d\n' 7
-    exit 0
-  fi
-if [[ $1 == ps ]]; then
-  printf '%064d created\n' 7
-  exit 0
-fi
-if [[ $1 == inspect ]]; then
-  printf '{'
-  separator=''
-  for port in {40000..40031}; do
-    printf '%s"%s/udp":[{"HostPort":"%s"}]' "$separator" "$port" "$port"
-    separator=,
-  done
-  printf '}\n'
-  exit 0
-fi
-fi
-exit 2
+    ;;
+  ps)
+    [[ ! -e "$STATE/unknown" ]] || exit 124
+    printf '%064d created\n' 7
+    ;;
+  inspect)
+    [[ ! -e "$STATE/no-bindings" ]] || exit 124
+    printf '{'
+    separator=''
+    for port in {40000..40031}; do
+      printf '%s"%s/udp":[{"HostPort":"%s"}]' "$separator" "$port" "$port"
+      separator=,
+    done
+    printf '}\n'
+    ;;
+  *) exit 2 ;;
+esac
 INNER
 chmod +x "$FIX/bin/timeout" "$FIX/bin/docker"
 
 export PATH="$FIX/bin:$PATH"
 # shellcheck source=../selfhost-storage.sh
 source "$HELPER"
+# The sourced Compose wrapper reads these settings.
+# shellcheck disable=SC2034
 SELFHOST_STORAGE_PROJECT_ROOT="$FIX/project"
+# shellcheck disable=SC2034
 SELFHOST_STORAGE_PROJECT_NAME=mediafixture
+# shellcheck disable=SC2034
 SELFHOST_STORAGE_COMPOSE_ARGS=(--project-directory "$FIX/project" --project-name mediafixture)
 
 set +e
 selfhost_storage_compose up -d --wait --wait-timeout 180 media-plane >"$FIX/stdout" 2>"$FIX/stderr"
 rc=$?
 set -e
-[[ $rc -ne 0 ]] || fail 'stalled media startup unexpectedly succeeded'
+[[ $rc == 124 ]] || fail 'stalled media startup unexpectedly succeeded'
 [[ ! -s "$FIX/stdout" ]] || fail 'failure output reached stdout'
 grep -Fq 'media-plane' "$FIX/stderr" || fail 'media-plane was not identified'
 grep -Fq 'Created' "$FIX/stderr" || fail 'container phase was not reported'
 grep -Fq '40000-40031' "$FIX/stderr" || fail 'effective UDP range was not reported'
 grep -Fq 'private-media-stall-sentinel' "$FIX/stderr" && fail 'private Compose output leaked'
-grep -Fq -- '--kill-after=10s 210s docker compose' "$FIX/timeout-argv" \
+grep -Fq -- '--kill-after=10s 210s docker compose' "$STATE/timeout-argv" \
   || fail 'media start did not use the 210 second wall-clock guard'
 
-: >"$FIX/docker-argv"
-selfhost_storage_compose ps >"$FIX/normal-stdout" 2>"$FIX/normal-stderr"
-[[ ! -s "$FIX/normal-stderr" ]] || fail 'unrelated Compose command acquired a startup diagnostic'
-grep -Fq 'compose --project-directory' "$FIX/docker-argv" || fail 'normal Compose command did not execute'
+grep -Fq 'Check Docker' "$FIX/stderr" || fail 'missing corrective guidance'
+grep -Fq -- '--kill-after=1s 5s docker ps' "$STATE/timeout-argv" || fail 'unbounded status query'
+grep -Fq -- '--kill-after=1s 5s docker inspect' "$STATE/timeout-argv" || fail 'unbounded binding query'
+touch "$STATE/no-bindings"
+selfhost_storage_compose up --detach --no-deps --no-build --pull never media-plane 2>"$FIX/stderr" && fail 'inspect failure masked startup failure'
+grep -Fq 'Created' "$FIX/stderr" || fail 'lost observed state on inspect timeout'
+grep -Fq 'UDP unavailable' "$FIX/stderr" || fail 'invented missing bindings'
+touch "$STATE/unknown"
+selfhost_storage_compose up -d --wait --wait-timeout 180 media-plane 2>"$FIX/stderr" && fail 'status failure masked startup failure'
+grep -Fq 'State unavailable' "$FIX/stderr" || fail 'invented container state'
+touch "$STATE/healthy"
+: >"$STATE/timeout-argv"
+selfhost_storage_compose up -d --wait --wait-timeout 180 media-plane 2>"$FIX/stderr"
+[[ ! -s "$FIX/stderr" ]] || fail 'diagnostic for successful start'
+[[ $(wc -l <"$STATE/timeout-argv") -eq 1 ]] || fail 'unexpected probes on success'
+: >"$STATE/timeout-argv"
+selfhost_storage_compose up -d control-plane
+selfhost_storage_compose ps
+[[ ! -s "$STATE/timeout-argv" ]] || fail 'unrelated Compose command acquired a deadline'
 printf '%s\n' 'PASS'

@@ -444,6 +444,46 @@ except OSError:
 ' 2>/dev/null
 }
 
+# A Compose readiness timeout starts too late to bound Docker port publishing.
+# Request only state and port bindings. Never echo Docker or application output.
+_selfhost_storage_media_failure() {
+  local result="$1" row state=unknown metadata='' reason='start failed'
+  case "$result" in
+    124|137) reason='startup deadline reached (210s)' ;;
+  esac
+  # Inspect can block during port publication while ps still reports Created.
+  if row="$(timeout --kill-after=1s 5s docker ps --all --no-trunc \
+      --filter "label=com.docker.compose.project=$SELFHOST_STORAGE_PROJECT_NAME" \
+      --filter label=com.docker.compose.service=media-plane \
+      --format '{{.ID}} {{.State}}' 2>/dev/null)" && [[ "$row" =~ ^[a-f0-9]{64}\ [a-z]+$ ]]; then
+    state="${row#* }"
+    metadata="$(timeout --kill-after=1s 5s docker inspect --format \
+      '{{json .HostConfig.PortBindings}}' "${row%% *}" 2>/dev/null)" || metadata=''
+  fi
+  python3 -c '
+import json, sys
+
+state, _, raw = sys.stdin.read().partition(" ")
+phases = {
+    "created": "Created. Check Docker port publication, free memory and process limits",
+    "running": "Running. Check media-plane health and application readiness",
+    "exited": "Exited. Check media-plane startup logs",
+    "restarting": "Restarting. Check media-plane startup logs",
+}
+published = "unavailable"
+try:
+    ports = sorted({int(entry["HostPort"])
+                    for key, mappings in json.loads(raw).items() if key.endswith("/udp")
+                    for entry in mappings or []})
+    if ports and 0 < ports[0] <= ports[-1] <= 65535 and len(ports) == ports[-1] - ports[0] + 1:
+        published = f"{ports[0]}-{ports[-1]}"
+except (ValueError, TypeError, AttributeError, KeyError):
+    pass
+phase = phases.get(state, "unavailable. Check Docker daemon and container status")
+print(f"selfhost-storage: media-plane {sys.argv[1]} (configured UDP {published}). State {phase}.")
+' "$reason" <<< "$state $metadata" >&2
+}
+
 selfhost_storage_compose() {
   if [[ -z "$SELFHOST_STORAGE_PROJECT_ROOT" || -z "$SELFHOST_STORAGE_PROJECT_NAME" \
     || ${#SELFHOST_STORAGE_COMPOSE_ARGS[@]} -eq 0 ]]; then
@@ -471,15 +511,27 @@ selfhost_storage_compose() {
       export CONCORD_AGENT_GID
     fi
     local rc=0 diagnostic stdout_fd
+    local -a deadline=()
+    # Both normal and restore starts select media-plane as the final service.
+    # Managed egress performs its health wait separately and strips --wait.
+    if [[ "${1:-}" == up && "${*: -1}" == media-plane ]]; then
+      if ! command -v timeout >/dev/null; then
+        _selfhost_storage_refuse 'selfhost-storage: install GNU coreutils timeout before starting media-plane'
+        exit 1
+      fi
+      deadline=(timeout --kill-after=10s 210s)
+    fi
     exec {stdout_fd}>&1
     diagnostic="$(
-      docker compose "${SELFHOST_STORAGE_COMPOSE_ARGS[@]}" "$@" 2>&1 1>&"$stdout_fd" \
+      "${deadline[@]}" docker compose "${SELFHOST_STORAGE_COMPOSE_ARGS[@]}" "$@" 2>&1 1>&"$stdout_fd" \
         | _selfhost_storage_compose_diagnostic
       exit "${PIPESTATUS[0]}"
     )" || rc=$?
     exec {stdout_fd}>&-
     if [[ "$rc" -ne 0 ]]; then
-      if [[ "$diagnostic" == daemon ]]; then
+      if (( ${#deadline[@]} )); then
+        _selfhost_storage_media_failure "$rc"
+      elif [[ "$diagnostic" == daemon ]]; then
         printf '%s\n' 'selfhost-storage: Docker daemon unavailable or inaccessible; check Docker service and socket permissions' >&2
       else
         printf '%s\n' 'selfhost-storage: Compose command failed' >&2
