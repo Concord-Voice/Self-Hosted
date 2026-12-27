@@ -4,7 +4,7 @@ DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM erasure_history_item_audience_limits)
         OR EXISTS (SELECT 1 FROM erasure_history_item_audience_viewers) THEN
-        RAISE EXCEPTION 'cannot roll back 000277 while item audience restrictions are protected';
+        RAISE EXCEPTION 'cannot roll back 000279 while item audience restrictions are protected';
     END IF;
 END $$;
 
@@ -50,6 +50,7 @@ LANGUAGE sql STABLE STRICT AS $$
                 WHERE (g.operation_id,g.kind,g.item_id)=(i.operation_id,i.kind,i.item_id) AND g.viewer_id=$3))
     )
 $$;
+DROP FUNCTION erasure_history_reader_eligible(TEXT,UUID,UUID);
 
 DROP TABLE IF EXISTS erasure_history_item_audience_viewers;
 DROP TABLE IF EXISTS erasure_history_item_audience_limits;

@@ -19,8 +19,7 @@ COMMENT ON TABLE erasure_history_content_progress IS 'Idempotent per-item comple
 
 -- Keep current and historical holds out of ordinary reads. Release of one
 -- exception cannot restore access if another exception is still active.
-ALTER FUNCTION erasure_history_can_read(TEXT,UUID,UUID) RENAME TO erasure_history_reader_eligible;
-CREATE FUNCTION erasure_history_can_read(TEXT,UUID,UUID) RETURNS BOOLEAN
+CREATE OR REPLACE FUNCTION erasure_history_can_read(TEXT,UUID,UUID) RETURNS BOOLEAN
 LANGUAGE sql STABLE STRICT AS $$
     SELECT erasure_history_reader_eligible($1,$2,$3)
        AND NOT EXISTS (SELECT FROM erasure_history_holds

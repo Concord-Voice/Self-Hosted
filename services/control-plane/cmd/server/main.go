@@ -51,6 +51,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/updates"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/busmac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
@@ -140,6 +141,13 @@ func runControlPlane() (runErr error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
+	}
+	cfg.BusMAC, err = busmac.ParseKeyring(os.Getenv("BUS_MAC_KEYRING"))
+	if err != nil {
+		return fmt.Errorf("configure BUS_MAC_KEYRING: %w", err)
+	}
+	if err := natsclient.ValidateEnvironment(cfg.NATSUrl, natsclient.IdentityControlPlane); err != nil {
+		return fmt.Errorf("configure NATS identity: %w", err)
 	}
 	// Parsed before the database opens, so an invalid value stops startup
 	// without a connection.

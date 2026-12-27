@@ -195,6 +195,11 @@ run_resolver() {
     "NATS_BOOTSTRAP_TEST_COPY_RELEASE=${CASE_DIR}/copy-release"
   )
   # The case PATH's bash, as the resolver's `env bash` shebang picks it. macOS /bin/bash is 3.2.
+  if [[ "${1:-}" == --stage-fixture ]]; then
+    shift
+    "${command[@]}" "NATS_TEST_STAGE_DIR=$CASE_DIR/work" "$@" "${CASE_BIN}/bash" "$RESOLVER" --stage-fixture
+    return
+  fi
   if [[ "${1:-}" == --exec ]]; then
     shift
     exec "${command[@]}" "$@" "${CASE_BIN}/bash" "$RESOLVER"
@@ -253,6 +258,20 @@ expect_success NATS_SERVER_BINARY="${CASE_DIR}/fixture-server" \
   fail "explicit override did not receive the version probe"
 expect_no_docker
 printf 'PASS: explicit override takes precedence and validates the pinned version\n'
+
+setup_case staged
+# Keep the mock tool PATH separate from the fixture's newly created bin directory.
+mkdir "$CASE_DIR/work"
+run_resolver --stage-fixture NATS_SERVER_BINARY="$CASE_DIR/fixture-server" >"$CASE_DIR/stdout"
+staged="$CASE_DIR/work/bin/nats-server"
+[[ ! -s "$CASE_DIR/stdout" && -f "$staged" && -x "$staged" && ! -L "$staged" ]] ||
+  fail "fixture requires a private broker copy and no path output"
+[[ "$(tail -n 1 "$CASE_DIR/versions.log")" == "$staged" ]] || fail "staged broker was not checked"
+if run_resolver --stage-fixture NATS_SERVER_BINARY="$CASE_DIR/fixture-server" 2>"$CASE_DIR/staging-error"; then
+  fail "fixture staging reused an existing bin directory"
+fi
+expect_no_docker
+printf 'PASS: fixture staging checks the exact broker copy and refuses reuse\n'
 
 setup_case path
 cp "${CASE_DIR}/fixture-server" "${CASE_BIN}/nats-server"

@@ -4,6 +4,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
+source "$HERE/nats-fixture.sh"
 CHECKER="$ROOT/infrastructure/deploy/selfhost-port-posture.py"
 BASE_ONLY=0
 case "${1:-}" in
@@ -582,6 +583,7 @@ else
     envline TRUSTED_PROXIES 127.0.0.1/32
     envline WS_EVENT_BUDGET_ENABLED true
     envline WS_EVENT_BUDGET_SCALE_PERCENT 100
+    printf '%s\n' "${nats_render_env[@]}"
     for k in "POSTGRES_PASS""WORD" "POSTGRES_APP_PASS""WORD" "REDIS_PASS""WORD" "JWT_SEC""RET" "TURN_SEC""RET" \
              "MINIO_ROOT_USER" "MINIO_ROOT_PASS""WORD" "FEEDBACK_PAT" "MFA_ENCRYPTION_KEY"; do
       envline "$k" ph

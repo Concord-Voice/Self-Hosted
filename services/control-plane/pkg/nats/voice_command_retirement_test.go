@@ -29,7 +29,7 @@ func retirementConsumerConfig() jetstream.ConsumerConfig {
 
 func retirementConsumer(ctx context.Context, t *testing.T, client *Client, config jetstream.ConsumerConfig) (jetstream.JetStream, jetstream.Consumer) {
 	t.Helper()
-	manager, err := jetstream.New(client.conn)
+	manager, err := jetstream.New(voiceCommandOperator(t, client).connection)
 	require.NoError(t, err)
 	consumer, err := manager.CreateConsumer(ctx, testVoiceCommandStream, config)
 	require.NoError(t, err, "the negative profile must still be accepted by the real broker")
@@ -275,7 +275,7 @@ func TestVoiceCommandRetirementRealJetStreamRefusesUnrecordedLoss(t *testing.T) 
 		change func(*testing.T, *Client, natssdk.JetStreamContext, context.Context)
 	}{
 		{"unrecorded earlier prefix", func(t *testing.T, client *Client, _ natssdk.JetStreamContext, ctx context.Context) {
-			manager, err := jetstream.New(client.conn)
+			manager, err := jetstream.New(voiceCommandOperator(t, client).connection)
 			require.NoError(t, err)
 			stream, err := manager.Stream(ctx, testVoiceCommandStream)
 			require.NoError(t, err)

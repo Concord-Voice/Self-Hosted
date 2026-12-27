@@ -37,8 +37,8 @@ func (w *independentHistory) Outcome(_ context.Context, e Event) (Event, error) 
 func fixture(t *testing.T) (*Journal, *independentHistory) {
 	t.Helper()
 	w := &independentHistory{log: make(map[int64]Event)}
-	dir := t.TempDir()
-	require.NoError(t, os.Chmod(dir, 0700))
+	dir, err := os.MkdirTemp(t.TempDir(), "journal-")
+	require.NoError(t, err)
 	return &Journal{Directory: dir, Deployment: uuid.New(), Generation: uuid.New(), Witness: w}, w
 }
 

@@ -6,6 +6,7 @@ FIX="$(mktemp -d)"
 trap 'rm -rf "$FIX"' EXIT
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   # The protected cache-cold builder supplies only the control-plane stub.
+  source "$ROOT/infrastructure/deploy/tests/nats-fixture.sh"
   compose_proxy_routes() {
     env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
       POSTGRES_PASSWORD=ci-stub REDIS_PASSWORD=ci-stub JWT_SECRET=ci-stub \
@@ -14,7 +15,7 @@ if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; 
       SMTP_FROM=ci-stub@invalid.example PUBLIC_IP=127.0.0.1 \
       FEEDBACK_PAT=ci-stub FEEDBACK_REPO=ci-stub/repo \
       WS_EVENT_BUDGET_ENABLED=true WS_EVENT_BUDGET_SCALE_PERCENT=100 \
-      "$@" docker compose -p concord --env-file /dev/null \
+      "${nats_render_env[@]}" "$@" docker compose -p concord --env-file /dev/null \
       -f "$ROOT/docker-compose.yml" -f "$ROOT/docker-compose.production.yml" \
       --profile services config --format json \
       | python3 -c 'import json,sys; model=json.load(sys.stdin); print(model["services"]["control-plane"]["environment"]["TRUSTED_PROXY_CIDRS"], model["services"]["media-plane"]["environment"]["TRUSTED_PROXIES"])'

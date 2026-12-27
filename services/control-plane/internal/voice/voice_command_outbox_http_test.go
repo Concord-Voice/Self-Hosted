@@ -8,15 +8,15 @@ import (
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 const (
-	outboxSessionGeneration  = "26230000-0000-4000-8000-000000000001"
-	outboxNodeBootID         = "26230000-0000-4000-8000-000000000002"
-	outboxSocketID           = "outbox-test-socket"
-	outboxUnavailableNATSURL = "nats://127.0.0.1:1"
+	outboxSessionGeneration = "26230000-0000-4000-8000-000000000001"
+	outboxNodeBootID        = "26230000-0000-4000-8000-000000000002"
+	outboxSocketID          = "outbox-test-socket"
 )
 
 func seedOutboxVoiceSession(t *testing.T, ts *testhelpers.TestServer, channelID, userID string) {
@@ -63,7 +63,7 @@ func TestVoiceCommandOutbox_ServerSnapshotBrokerOutage(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			// The retrying client keeps router dependencies wired during an outage.
-			t.Setenv("NATS_URL", outboxUnavailableNATSURL)
+			t.Setenv("NATS_URL", natstest.Disconnected(t))
 			ts := setupTS(t)
 			owner := ts.CreateTestUser(t, "outbox-snapshot-owner")
 			target := ts.CreateTestUser(t, "outbox-snapshot-target")
@@ -106,7 +106,7 @@ func TestVoiceCommandOutbox_ServerTransientBrokerOutage(t *testing.T) {
 		{name: "disconnect", suffix: pathDisconnect},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			t.Setenv("NATS_URL", outboxUnavailableNATSURL)
+			t.Setenv("NATS_URL", natstest.Disconnected(t))
 			ts := setupTS(t)
 			owner := ts.CreateTestUser(t, "outbox-transient-owner")
 			target := ts.CreateTestUser(t, "outbox-transient-target")

@@ -45,7 +45,7 @@ func (f *FilePositions) load(ctx context.Context, b Binding) (Position, bool, er
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 2048 || info.Mode().Perm()&0077 != 0 {
 		return Position{}, false, ErrCoverage
 	}
-	in, err := os.Open(path)
+	in, err := os.OpenInRoot(f.Directory, filepath.Base(path))
 	if err != nil {
 		return Position{}, false, ErrCoverage
 	}

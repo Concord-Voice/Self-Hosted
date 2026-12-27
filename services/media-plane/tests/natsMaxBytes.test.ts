@@ -3,7 +3,12 @@ import './mocks/logger.js';
 
 vi.mock('@/config/index.js', () => ({
   config: {
-    natsUrl: 'nats://localhost:4222',
+    natsUrl: 'tls://localhost:4222',
+    natsNkeySeed: 'SUFAKESEED',
+    natsTlsCaFile: '/test/ca',
+    natsTlsCertFile: '/test/cert',
+    natsTlsKeyFile: '/test/key',
+    busMacKeyring: 'a:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
   },
 }));
 
@@ -13,9 +18,7 @@ const { mockNc, mockConnect, mockDecode } = vi.hoisted(() => {
     drain: vi.fn().mockResolvedValue(undefined),
     isClosed: vi.fn(() => false),
     status: vi.fn(() => ({
-      async *[Symbol.asyncIterator]() {
-        await new Promise<void>(() => {});
-      },
+      [Symbol.asyncIterator]: () => ({ next: () => new Promise<never>(() => {}) }),
     })),
     subscribe: vi.fn(),
   };
@@ -27,6 +30,7 @@ const { mockNc, mockConnect, mockDecode } = vi.hoisted(() => {
 vi.mock('nats', () => ({
   connect: (...args: unknown[]) => mockConnect(...args),
   JSONCodec: () => ({ encode: vi.fn(), decode: mockDecode }),
+  nkeyAuthenticator: vi.fn(() => vi.fn()),
 }));
 
 import { NatsService } from '../src/lib/nats.js';

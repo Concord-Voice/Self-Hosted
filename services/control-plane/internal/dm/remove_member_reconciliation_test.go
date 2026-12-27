@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"testing"
 	"time"
@@ -303,11 +302,8 @@ func TestRemoveMemberDeliveryFailureStillQueuesEnforcementAndBroadcasts(t *testi
 	`, sessionGeneration, nodeBootID, convID, target, socketID)
 	require.NoError(t, err)
 
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = "nats://localhost:4222"
-	}
-	bus := natstest.Connect(t, natsURL)
+	natsURL, fixture := natstest.Integration(t)
+	bus := natstest.ConnectRole(t, natsURL, fixture, natstest.ServiceControlPlane)
 
 	wsRedis := redistest.Client(t)
 	hub := websocket.NewHub(db, wsRedis)

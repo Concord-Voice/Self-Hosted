@@ -141,6 +141,7 @@ class _OwnedExecutor:
         # Database-role fixtures (#220): the shipped helper gates `up` until
         # root has prepared the owner secret files.
         self.db_secrets_ready = False
+        self.nats_credentials_ready = False
         self.env_db_lines = (f"POSTGRES_PASSWORD=owner-password-in-secret-file\n"
                              f"POSTGRES_APP_PASSWORD={self.APP_PASSWORD}\n")
         self.role_attributes = "f|f|f|f|f|t"
@@ -181,6 +182,11 @@ class _OwnedExecutor:
 
     def ships_db_roles(self) -> bool:
         return self.attested and (self.workspace / "infrastructure/deploy/selfhost-db-roles.sh").is_file()
+
+    def ships_nats_credentials(self) -> bool:
+        return (self.attested
+                and (self.workspace / acceptance._NATS_CREDENTIALS_HELPER).is_file()
+                and (self.workspace / acceptance._NATS_KEYS_HELPER).is_file())
 
     @staticmethod
     def _result(returncode: int = 0, stdout: str = "", stderr: str = ""):
@@ -392,6 +398,20 @@ class _OwnedExecutor:
             published_mode = (self.workspace / ".env").stat().st_mode & 0o777
             self.events.append(("installer-valid", published_bytes, published_mode))
             return finish(self._result(stdout="installer: configuration written"))
+        if "selfhost-nats-credentials.sh" in command:
+            helper = str(self.workspace / acceptance._NATS_CREDENTIALS_HELPER)
+            if argv[-2:] == ["ensure", str(self.workspace / acceptance._INSTALL_ENV_NAME)]:
+                if argv[:3] != ["sudo", "-n", "bash"] or argv[3] != helper or not self.ships_nats_credentials():
+                    raise AssertionError("NATS credentials must be provisioned as root from the shipped helper")
+                self.nats_credentials_ready = True
+                self.events.append(("nats-credentials", "ensure"))
+                return finish(self._result())
+            if argv[-2:] == ["verify", str(self.workspace / acceptance._INSTALL_ENV_NAME)]:
+                if argv[:1] != ["bash"] or argv[1] != helper or not self.nats_credentials_ready:
+                    raise AssertionError("NATS credentials must be verified unprivileged after provisioning")
+                self.events.append(("nats-credentials", "verify"))
+                return finish(self._result())
+            raise AssertionError("unexpected NATS credential helper invocation")
         if "selfhost-db-roles.sh" in command and "init-secrets" in argv:
             if argv[:2] != ["sudo", "-n"] or not self.ships_db_roles():
                 raise AssertionError("database secrets must be prepared as root from the shipped helper")
@@ -583,6 +603,10 @@ class _OwnedExecutor:
                         self.stack = "running"
                     self.events.append(("guard-log", str(code), reason, before, self.stack))
                     return finish(self._result(code, "", reason))
+                if self.ships_nats_credentials() and not self.nats_credentials_ready:
+                    reason = "concord-selfhost: broker credentials require provisioning or renewal"
+                    self.events.append(("guard-nats", "1", reason, self.stack, self.stack))
+                    return finish(self._result(1, "", reason + "\n"))
                 if self.ships_db_roles() and not self.db_secrets_ready:
                     reason = "selfhost-db-roles: the database secret files are missing"
                     self.events.append(("guard-db-roles", "1", reason, self.stack, self.stack))
@@ -3343,6 +3367,7 @@ class _PublicBundleAcceptanceFixture:
     # Attested bundles ship the database-role helper unless a test models an
     # earlier release without it.
     ships_db_roles = True
+    ships_nats_credentials = True
     assert_no_mutations = AcceptanceRunnerTests.assert_no_mutations
     REQUIRED = Counter({
         ("host", "host_floors"): 2, ("tools", "tool_versions"): 1,
@@ -3355,6 +3380,7 @@ class _PublicBundleAcceptanceFixture:
         ("lifecycle", "selected_stack"): 2, ("lifecycle", "evidence_safety"): 3,
         ("lifecycle", "stopped_health"): 1, ("lifecycle", "data_survives_restart"): 2,
         ("lifecycle", "plain_down_preserves_volumes"): 1,
+        ("render", "nats_credentials"): 1,
         ("privacy", "evidence_safety"): 2,
     })
 
@@ -3375,6 +3401,9 @@ class _PublicBundleAcceptanceFixture:
         if attested and self.ships_db_roles:
             roles = "infrastructure/deploy/selfhost-db-roles.sh"
             (self.workspace / roles).write_bytes((ROOT / roles).read_bytes())
+        if attested and self.ships_nats_credentials:
+            for helper in (acceptance._NATS_CREDENTIALS_HELPER, acceptance._NATS_KEYS_HELPER):
+                (self.workspace / helper).write_bytes((ROOT / helper).read_bytes())
         files = {str(path.relative_to(self.workspace)): hashlib.sha256(path.read_bytes()).hexdigest()
                  for path in sorted(self.workspace.rglob("*")) if path.is_file()}
         manifest = {"version": version, "root": self.workspace.name, "profile": "services", "files": files}
@@ -3396,6 +3425,8 @@ class _PublicBundleAcceptanceFixture:
             "infrastructure/deploy/selfhost-tls.sh",
             "infrastructure/deploy/selfhost-tls.py",
             "infrastructure/deploy/selfhost-security-event-logging.sh",
+            acceptance._NATS_CREDENTIALS_HELPER,
+            acceptance._NATS_KEYS_HELPER,
         }
         self.workspace.chmod(0o755)
         for path in self.workspace.rglob("*"):
@@ -4329,7 +4360,7 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
 
     @staticmethod
     def installer_preflight_report(*failed):
-        names = ("os", "docker", "resources", "logrotate", "ports")
+        names = ("os", "docker", "resources", "logrotate", "nats", "ports")
         return {"schema": 1, "ok": not failed,
                 "checks": [{"name": name, "ok": name not in failed} for name in names]}
 
@@ -4352,10 +4383,16 @@ class AttestedBundleAcceptanceTests(_PublicBundleAcceptanceFixture, unittest.Tes
         self.make_bundle()
         raw = "PRIVATE_INSTALLER_FAILURE_CANARY"
         result = acceptance.CommandResult(37, raw, raw)
-        for name in ("os", "docker", "resources", "logrotate", "ports"):
+        for name in ("os", "docker", "resources", "logrotate", "nats", "ports"):
             with self.subTest(name=name):
                 doctor = acceptance.CommandResult(2, json.dumps(self.installer_preflight_report(name)), raw)
                 self.assert_installer_diagnostic(result, f"installer_preflight_{name}", preflight=doctor)
+
+    def test_previous_installer_still_reports_its_five_preflight_checks(self):
+        report = self.installer_preflight_report("ports")
+        report["checks"] = [check for check in report["checks"] if check["name"] != "nats"]
+        result = acceptance.CommandResult(2, json.dumps(report), "")
+        self.assertEqual(acceptance._installer_preflight_failure_context(result), "installer_preflight_ports")
 
     def test_attested_installer_preserves_generic_failure_when_preflight_has_no_valid_signal(self):
         self.make_bundle()
@@ -4740,6 +4777,14 @@ class _UpgradeTranscriptExecutor:
                     else "<archive>" if part == str(self.test.backup_root / self.test.ARCHIVE) else part
                     for part in argv[wrapper[0] + 1:]]
             return ("sudo-wrapper" if argv[0] == "sudo" else "wrapper", *rest)
+        if any(part.endswith("/selfhost-nats-credentials.sh") for part in argv):
+            helper = str(self.test.install_root / acceptance._NATS_CREDENTIALS_HELPER)
+            env_file = str(self.test.install_root / acceptance._INSTALL_ENV_NAME)
+            if argv == ["sudo", "-n", "bash", helper, "ensure", env_file]:
+                return ("nats-ensure", "sudo")
+            if argv == ["bash", helper, "verify", env_file]:
+                return ("nats-verify",)
+            raise AssertionError("unexpected provisioning order, path or operator")
         if "init-secrets" in argv:
             return ("init-secrets", argv[0])
         if argv[0] == "install":
@@ -4797,6 +4842,10 @@ class _UpgradeTranscriptExecutor:
                                            "Device or resource busy\n")
             if self.variant == "switch-move-candidate-timeout" and moves == 2:
                 return self._result(124, "", "PRIVATE_SWITCH_SENTINEL\n")
+        if key[0] in ("nats-ensure", "nats-verify"):
+            if self.variant == key[0]:
+                return self._result(1, "", "PRIVATE_BROKER_SENTINEL")
+            return self._result()
         if key == ("wrapper", "up"):
             if not self.switched:
                 return self._result(stdout="up completed")
@@ -4951,6 +5000,7 @@ class UpgradeAcceptanceTests(unittest.TestCase):
         ("wrapper", "stop"), ("wrapper", "down"), ("wrapper", "status", "--json"),
         ("mv", "concord-selfhost-1.0.0", "prior-concord-selfhost-1.0.0"),
         ("mv", "concord-selfhost-1.1.0", "concord-selfhost-1.0.0"),
+        ("nats-ensure", "sudo"), ("nats-verify",),
         ("wrapper", "up"), ("init-secrets", "sudo"), ("wrapper", "up"), ("wrapper", "status", "--json"),
         ("wrapper", "health"), ("counts",), ("role-attributes",), ("ddl-probe",), ("secret-stat",),
         ("migrations",), ("wrapper", "up"), ("migrations",),
@@ -5001,7 +5051,10 @@ class UpgradeAcceptanceTests(unittest.TestCase):
         if path == self.previous_path and workspace == self.install_root:
             return dict(self.previous), set(self.previous_paths)
         if path == self.candidate_path and workspace == self.candidate_tree:
-            return dict(self.candidate), {"docker-compose.yml", acceptance._DB_ROLES_HELPER}
+            return dict(self.candidate), {
+                "docker-compose.yml", acceptance._DB_ROLES_HELPER,
+                acceptance._NATS_CREDENTIALS_HELPER, acceptance._NATS_KEYS_HELPER,
+            }
         raise AcceptanceErrorForTest
 
     def previous_install(self):
@@ -5258,6 +5311,27 @@ class UpgradeAcceptanceTests(unittest.TestCase):
                 change(self.RENDERED)
                 self.assert_failed_at("pre_upgrade_backup")
                 self.assertNotIn(("mkdir",), self.executor.keys)
+
+    def test_broker_failure_stops_before_candidate_start_and_omits_output(self):
+        for operation in ("nats-ensure", "nats-verify"):
+            with self.subTest(operation=operation):
+                self.setUp()
+                self.executor.variant = operation
+                self.assert_failed_at("nats_credentials", "COMMAND_FAILED")
+                self.assertEqual(self.executor.keys[-1][0], operation)
+                self.assertEqual(self.executor.ups_after_switch, 0)
+                self.assertNotIn("PRIVATE_BROKER_SENTINEL", json.dumps(self.record()))
+
+    def test_upgrade_prepares_both_archives_when_previous_also_ships_nats(self):
+        self.previous_paths.update({acceptance._DB_ROLES_HELPER, acceptance._NATS_CREDENTIALS_HELPER,
+                                    acceptance._NATS_KEYS_HELPER})
+        self.executor.secrets_ready = True
+        self.executor.ups_after_switch = 1
+        report = self.run_upgrade()
+        self.assertEqual(report, acceptance.validate_upgrade_success(self.record()))
+        self.assertEqual(self.executor.keys.count(("nats-ensure", "sudo")), 2)
+        self.assertEqual(self.executor.keys.count(("nats-verify",)), 2)
+        self.assertLess(self.executor.keys.index(("nats-verify",)), self.executor.keys.index(("wrapper", "up")))
 
     def test_previous_release_with_db_roles_has_no_rollback_row(self):
         self.previous_paths.add(acceptance._DB_ROLES_HELPER)

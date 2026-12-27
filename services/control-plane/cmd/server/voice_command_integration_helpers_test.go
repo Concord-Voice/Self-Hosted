@@ -1,24 +1,16 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
-	"io"
-	"net"
-	"os"
-	"os/exec"
-	"strconv"
-	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voicecommand"
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/google/uuid"
 	natssdk "github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
@@ -27,56 +19,13 @@ import (
 
 func mainVoiceCommandBroker(t *testing.T) (string, natssdk.JetStreamContext, context.Context) {
 	t.Helper()
-	acquisitionCtx, cancelAcquisition := context.WithTimeout(t.Context(), 115*time.Second)
-	resolver := exec.CommandContext(acquisitionCtx, "bash", "../../../../scripts/test-tools/nats-server.sh")
-	// Allow the owned resolver's cleanup traps to run before forced termination.
-	resolver.Cancel = func() error { return resolver.Process.Signal(syscall.SIGTERM) }
-	resolver.WaitDelay = 5 * time.Second
-	var resolverStderr bytes.Buffer
-	resolver.Stderr = &resolverStderr
-	resolved, err := resolver.Output()
-	cancelAcquisition()
-	require.NoError(t, err, "resolve real NATS test server: %s", strings.TrimSpace(resolverStderr.String()))
-	binary := strings.TrimSpace(string(resolved))
-	require.NotEmpty(t, binary, "NATS test server resolver must return an executable path")
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	address, ok := listener.Addr().(*net.TCPAddr)
-	require.True(t, ok)
-	port := address.Port
-	require.NoError(t, listener.Close())
-	args := []string{"-js", "-sd", t.TempDir(), "-a", "127.0.0.1", "-p", strconv.Itoa(port)}
-	// #nosec G204 G702 -- The executable is trusted test-harness configuration, with no production or wire input; arguments are fixture-owned and no shell is invoked.
-	command := exec.Command(binary, args...)
-	command.Stdout, command.Stderr = io.Discard, io.Discard
-	require.NoError(t, command.Start(), "real JetStream tests require an executable nats-server on PATH or NATS_SERVER_BINARY")
-	finished := make(chan error, 1)
-	go func() { finished <- command.Wait() }()
-	t.Cleanup(func() {
-		if signalErr := command.Process.Signal(os.Interrupt); signalErr != nil && !errors.Is(signalErr, os.ErrProcessDone) {
-			t.Errorf("stop isolated NATS server: %v", signalErr)
-		}
-		select {
-		case waitErr := <-finished:
-			assert.NoError(t, waitErr)
-		case <-time.After(3 * time.Second):
-			assert.NoError(t, command.Process.Kill())
-			<-finished
-			t.Error("isolated NATS server did not stop within its cleanup deadline")
-		}
-	})
-	var connection *natssdk.Conn
-	require.Eventually(t, func() bool {
-		connection, err = natssdk.Connect("nats://127.0.0.1:"+strconv.Itoa(port),
-			natssdk.Timeout(100*time.Millisecond), natssdk.NoReconnect())
-		return err == nil
-	}, 5*time.Second, 20*time.Millisecond, "isolated JetStream broker must start")
-	t.Cleanup(connection.Close)
+	url, fixture, connection := natstest.StartBrokerWithOperator(t)
+	natstest.SetControlPlaneEnv(t, fixture)
 	js, err := connection.JetStream(natssdk.MaxWait(time.Second))
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
-	return connection.ConnectedUrl(), js, ctx
+	return url, js, ctx
 }
 
 func mainVoiceReceiptDatabase(t *testing.T) (*sql.DB, uuid.UUID) {

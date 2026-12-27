@@ -25,8 +25,8 @@ type fixture struct {
 // witness. It is intentionally incapable of inferring abort from a missing row.
 func Journal(t testing.TB, db *sql.DB) *erasurejournal.Journal {
 	t.Helper()
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0700); err != nil {
+	dir, err := os.MkdirTemp(t.TempDir(), "journal-")
+	if err != nil {
 		t.Fatal(err)
 	}
 	return &erasurejournal.Journal{Directory: dir, Deployment: uuid.New(), Generation: uuid.New(), Witness: &fixture{db: db, registered: make(map[int64]erasurejournal.Event), outcomes: make(map[int64]erasurejournal.Event)}}

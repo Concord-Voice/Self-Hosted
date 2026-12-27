@@ -1,10 +1,7 @@
 package natstest_test
 
 import (
-	"bufio"
 	"fmt"
-	"net"
-	"strings"
 	"testing"
 	"time"
 
@@ -16,7 +13,7 @@ import (
 
 // Port 1 is privileged and never bound by this suite, so the dial is refused
 // at once. pkg/nats uses the same address for the same reason.
-const noServerURL = "nats://127.0.0.1:1"
+const noServerURL = "tls://127.0.0.1:1"
 
 // recorder stands in for *testing.T. Skipf and Fatalf return here, where the
 // real ones stop the goroutine, so a test can read what the helper decided.
@@ -53,6 +50,9 @@ func outsideCI(t *testing.T) {
 // see the outage, and see it without waiting for a timeout.
 func TestConnectSkipsWhenNoServerListens(t *testing.T) {
 	outsideCI(t)
+	fixture, err := natstest.Generate(t.TempDir())
+	require.NoError(t, err)
+	natstest.SetControlPlaneEnv(t, fixture)
 
 	// The premise: the old guard read this error, and it is nil.
 	dialing, err := natsclient.Connect(noServerURL)
@@ -79,6 +79,9 @@ func TestConnectSkipsWhenNoServerListens(t *testing.T) {
 // service, and a skip would report it as a pass.
 func TestConnectFailsInCIWhenNoServerListens(t *testing.T) {
 	t.Setenv("CI", "true")
+	fixture, err := natstest.Generate(t.TempDir())
+	require.NoError(t, err)
+	natstest.SetControlPlaneEnv(t, fixture)
 
 	rec := &recorder{}
 	client := natstest.Connect(rec, noServerURL)
@@ -94,9 +97,12 @@ func TestConnectFailsInCIWhenNoServerListens(t *testing.T) {
 // skip would hide a mistyped NATS_URL. The message never quotes the URL,
 // because a NATS URL can carry credentials.
 func TestConnectFailsOnARefusedURLWithoutQuotingIt(t *testing.T) {
-	const refused = "nats://[refused-marker"
+	const refused = "tls://[refused-marker"
+	fixture, err := natstest.Generate(t.TempDir())
+	require.NoError(t, err)
+	natstest.SetControlPlaneEnv(t, fixture)
 
-	_, err := natsclient.Connect(refused)
+	_, err = natsclient.Connect(refused)
 	require.Error(t, err, "the premise: this URL is refused as configuration")
 
 	for name, setEnv := range map[string]func(*testing.T){
@@ -122,7 +128,8 @@ func TestConnectFailsOnARefusedURLWithoutQuotingIt(t *testing.T) {
 // this, a helper that always skipped would pass every test above.
 func TestConnectReturnsAConnectedClientAndClosesItAtCleanup(t *testing.T) {
 	t.Setenv("CI", "true")
-	url := startProtocolStub(t)
+	url, fixture := natstest.StartBroker(t)
+	natstest.SetControlPlaneEnv(t, fixture)
 
 	rec := &recorder{}
 	client := natstest.Connect(rec, url)
@@ -169,44 +176,3 @@ func TestUnavailableSkipsOutsideCIAndFailsInIt(t *testing.T) {
 
 // A real *testing.T must satisfy the interface, or no caller compiles.
 var _ natstest.TB = (*testing.T)(nil)
-
-// startProtocolStub listens on a free local port and answers the two things a
-// NATS client needs to reach CONNECTED: the INFO greeting, and PONG for each
-// PING. It keeps this package's tests off the shared broker.
-func startProtocolStub(t *testing.T) string {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = listener.Close() })
-
-	go func() {
-		for {
-			conn, acceptErr := listener.Accept()
-			if acceptErr != nil {
-				return
-			}
-			go serveProtocolStub(conn)
-		}
-	}()
-	return "nats://" + listener.Addr().String()
-}
-
-func serveProtocolStub(conn net.Conn) {
-	defer func() { _ = conn.Close() }()
-	const info = `INFO {"server_id":"stub","version":"2.10.0","proto":1,"max_payload":1048576}` + "\r\n"
-	if _, err := conn.Write([]byte(info)); err != nil {
-		return
-	}
-	reader := bufio.NewReader(conn)
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			return
-		}
-		if strings.HasPrefix(line, "PING") {
-			if _, err := conn.Write([]byte("PONG\r\n")); err != nil {
-				return
-			}
-		}
-	}
-}

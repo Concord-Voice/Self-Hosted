@@ -17,7 +17,8 @@ import (
 const (
 	// HostAgentAuditPath is the root process's local security-event stream.
 	// Nightwatch ingestion of this independent schema requires separate review.
-	HostAgentAuditPath = "/var/log/concord-security/host-agent/events.jsonl"
+	HostAgentAuditPath = "/var/lib/concord-host-agent/events.jsonl"
+	legacyAuditPath    = "/var/log/concord-security/host-agent/events.jsonl"
 	maxAuditLineBytes  = 2048
 	maxAuditFileBytes  = 20 << 20
 	// maxAuditDenialBytes is where denial records stop. It sits below the
@@ -72,7 +73,34 @@ func OpenAudit(path string) (*Audit, error) {
 	if filepath.Clean(path) != HostAgentAuditPath {
 		return nil, errors.New("invalid host-agent audit path")
 	}
-	return openAuditAt(path, 0, string(filepath.Separator))
+	return openHostAudit(HostAgentAuditPath, legacyAuditPath, 0, string(filepath.Separator))
+}
+
+// Existing installations keep their stream and the admission file beside it.
+// A rotation can briefly leave only the admission record. Never switch paths
+// on an open or validation error, which could reset the backup interval.
+func openHostAudit(current, legacy string, ownerUID uint32, trustRoot string) (*Audit, error) {
+	var chosen string
+	for _, path := range []string{current, legacy} {
+		for _, record := range []string{path, filepath.Join(filepath.Dir(path), backupAdmissionFile)} {
+			_, err := os.Lstat(record)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("inspect host-agent audit state: %w", err)
+			}
+			if chosen != "" {
+				return nil, errors.New("host-agent state found in both audit locations")
+			}
+			chosen = path
+			break
+		}
+	}
+	if chosen == "" {
+		chosen = current
+	}
+	return openAuditAt(chosen, ownerUID, trustRoot)
 }
 
 func openAuditAt(path string, ownerUID uint32, trustRoot string) (*Audit, error) {
@@ -86,6 +114,9 @@ func openAuditAt(path string, ownerUID uint32, trustRoot string) (*Audit, error)
 	}
 	if err := a.checkDirectories(parent); err != nil {
 		return nil, err
+	}
+	if info, err := os.Lstat(parent); err != nil || info.Mode().Perm() != 0o700 {
+		return nil, errors.New("unsafe host-agent audit directory")
 	}
 	fd, err := syscall.Open(a.path, syscall.O_WRONLY|syscall.O_APPEND|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
@@ -138,6 +169,25 @@ func (a *Audit) checkFile(f *os.File) error {
 		return errors.New("unsafe host-agent audit file")
 	}
 	return nil
+}
+
+// Only stable reason codes belong in the audit stream.
+func authorizationDenialReason(err error) string {
+	switch {
+	case errors.Is(err, ErrAuthorizationReplay):
+		return "replay_denied"
+	case errors.Is(err, errCloneDetected):
+		return "clone_detected"
+	case errors.Is(err, errCounterStale):
+		return "counter_stale"
+	case errors.Is(err, errNoActionCredential):
+		return "no_action_credential"
+	case errors.Is(err, ErrAuthorizerUnavailable):
+		// Trusted verification could not run. The assertion was not judged.
+		return "authorizer_unavailable"
+	default:
+		return "assertion_denied"
+	}
 }
 
 func validAuditEvent(e AuditEvent) bool {

@@ -105,11 +105,11 @@ func TestStaleServerVoiceReapClearsViewerBadge(t *testing.T) {
 
 	viewerConn := connectVoiceWireClient(t, ts, viewer)
 	synchronizeVoiceWireClient(t, viewerConn)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": channelID, "userId": sender.ID,
 		"username": sender.Username, "displayName": "Reap Sender",
 		"timestamp": time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano),
-	}))
+	})
 	update := waitForVoiceWireType(t, viewerConn, "rich_presence_update")
 	require.Equal(t, sender.ID, update.Data["user_id"], "viewer holds the sender's badge")
 
@@ -140,11 +140,11 @@ func TestStaleServerVoiceReapRecordsPlanWhileAnotherRowIsLive(t *testing.T) {
 	serverID := ts.CreateTestServer(t, sender.ID, "Reap Live Server")
 	staleChannel := ts.CreateVoiceChannel(t, serverID, "reap-stale-voice")
 	liveChannel := ts.CreateVoiceChannel(t, serverID, "reap-live-voice")
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": staleChannel, "userId": sender.ID,
 		"username": sender.Username, "displayName": "Reap Sender",
 		"timestamp": time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano),
-	}))
+	})
 	_, err := ts.DB.Exec(`INSERT INTO voice_participants (channel_id, user_id) VALUES ($1, $2)`,
 		liveChannel, sender.ID)
 	require.NoError(t, err)
@@ -170,11 +170,11 @@ func TestStaleServerVoiceReapPlanFailureRollsBackTheReap(t *testing.T) {
 	sender := ts.CreateTestUser(t, "reap_fail_sender")
 	serverID := ts.CreateTestServer(t, sender.ID, "Reap Fail Server")
 	channelID := ts.CreateVoiceChannel(t, serverID, "reap-fail-voice")
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": channelID, "userId": sender.ID,
 		"username": sender.Username, "displayName": "Reap Sender",
 		"timestamp": time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano),
-	}))
+	})
 	_, err := testhelpers.AdminDB(t).Exec(`
 		CREATE FUNCTION test_reject_reap_plan_capture() RETURNS trigger AS $$
 		BEGIN RAISE EXCEPTION 'forced plan capture failure'; END;

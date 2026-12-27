@@ -157,17 +157,18 @@ an identity, rewrite ciphertext or issue old keys to compensate.
 
 ## Limits of the local verification
 
-On 27 December 2026, an isolated PostgreSQL 16 rehearsal applied 276–280,
+On 27 December 2026, an isolated PostgreSQL 16 rehearsal applied the five
+erasure migrations (then 276–280, now 278–282),
 reversed all five and applied them again. It retained 10,000 conversations
 and 50,000 DM messages after each pass. The 15 successful invocations on
 the reviewed schema took 26–47 ms each including client startup.
-A competing writer forced the three-second timeout on 276. The failed
+A competing writer forced the three-second timeout on the first migration. The failed
 transaction left the schema unchanged. Each of the five down migrations
 refused to roll back protected state in a separate transaction.
 
 A second fixture concentrated 50,000 messages in one conversation. During
-the upgrade, 276 took `ACCESS EXCLUSIVE` locks on both message tables
-and the media table. Migration 280 took `SHARE ROW EXCLUSIVE` locks on
+the upgrade, the attribution migration took `ACCESS EXCLUSIVE` locks on both message tables
+and the media table. The media reclamation migration took `SHARE ROW EXCLUSIVE` locks on
 both link tables and the media table when installing triggers. A concurrent
 writer completed 180 of 180 updates, averaging 1.58 ms per transaction.
 With 128 viewers for each of 1,000 items, `erasure_history_can_read`
@@ -194,7 +195,7 @@ Database voice rows alone cannot prove that a media connection has closed.
 
 ## Drain, rollback and recovery
 
-1. Apply migrations 273–280 before starting a binary that queries the new
+1. Apply migrations through 282 before starting a binary that queries the new
    columns and functions. Verify the capability stays disabled and the
    tracking table is empty. Rehearse the upgrade and downgrade with synthetic
    populated data and measure lock waits under anticipated load.
@@ -219,7 +220,9 @@ Database voice rows alone cannot prove that a media connection has closed.
    provider release is implied by this work.
 
 Before any scoped state exists, quiesce new readers and writers and return
-to compatible binaries before reversing 280 through 273 in descending order.
+to compatible binaries before reversing 282 through 278 in descending order.
+Migrations 276–277 belong to voice. Leave them in place when rolling back
+this change. An older target also requires the voice rollback checks.
 If tracking, operations, departed creators or read-only conversations exist,
 keep compatible readers, jobs, schema and replay protection. Close intake,
 preserve obligations and repair forward. Never remove guards or evidence to

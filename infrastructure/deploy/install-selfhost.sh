@@ -277,9 +277,13 @@ preflight_logrotate() {
   echo -e "${GREEN}✓ logrotate${NC}"
 }
 
+preflight_nats() {
+  "$SCRIPT_DIR/selfhost-nats-credentials.sh" preflight || return 2
+}
+
 run_preflight() {
   echo -e "${BLUE}Running preflight (no files written yet)...${NC}"
-  if ! preflight_os || ! preflight_docker || ! preflight_resources || ! preflight_logrotate || ! preflight_ports; then
+  if ! preflight_os || ! preflight_docker || ! preflight_resources || ! preflight_logrotate || ! preflight_nats || ! preflight_ports; then
     echo -e "${RED}Preflight failed — aborting before any change.${NC}" >&2
     exit 2
   fi
@@ -290,7 +294,7 @@ run_preflight() {
 # so --json never carries host text; human reasons stay on stderr.
 preflight_report() {
   local json=0 name rc=0 sep='' ok
-  local -a names=(os docker resources logrotate ports) results=()
+  local -a names=(os docker resources logrotate nats ports) results=()
   [[ "${1:-}" == --json ]] && json=1
   for name in "${names[@]}"; do
     if { if (( json )); then "preflight_$name" >&2; else "preflight_$name"; fi; }; then
@@ -1060,7 +1064,9 @@ print_summary() {
   # Paste-safe paths (#3561): shq output reaches the terminal byte-for-byte
   # through a heredoc. echo -e re-read it, so a backslash in the checkout path
   # vanished and the pasted command named a different file.
-  local nginx_q boundary_q db_secrets_cmd
+  local nginx_q boundary_q db_secrets_cmd nats_helper_q nats_env_q
+  nats_helper_q="$(shq "$SCRIPT_DIR/selfhost-nats-credentials.sh")"
+  nats_env_q="$(shq "$ENV_OUT")"
   nginx_q="$(shq "$NGINX_OUT")"
   boundary_q="$(shq "$SCRIPT_DIR/selfhost-security-event-logging.sh")"
   db_secrets_cmd="$(selfhost_db_roles_init_cmd)" || return 1
@@ -1094,8 +1100,11 @@ print_summary() {
        $db_secrets_cmd
      It writes the database owner password to 0400 files under /etc/concord-db/secrets.
      'up' refuses until they exist. .env holds only a marker for that password.
-  6. Start the stack:  ./infrastructure/deploy/concord-selfhost up
-  7. Check health:     ./infrastructure/deploy/concord-selfhost health
+  6. Provision the broker and its three service identities (root, safe to re-run):
+       sudo $nats_helper_q ensure $nats_env_q
+     Run the same command to renew expiring certificates before 'up'.
+  7. Start the stack:  ./infrastructure/deploy/concord-selfhost up
+  8. Check health:     ./infrastructure/deploy/concord-selfhost health
 EOF
 }
 

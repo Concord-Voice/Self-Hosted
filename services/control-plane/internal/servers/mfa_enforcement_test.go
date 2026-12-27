@@ -101,7 +101,9 @@ func setupMFAEnforcementEnvWithDB(t *testing.T, routerDB *sql.DB) *mfaEnv {
 	t.Setenv("CONCORD_ENV", "test")
 	db, dbCleanup := testhelpers.SetupTestDB(t)
 	rdb, redisCleanup := testhelpers.SetupTestRedis(t)
+	natsURL, busKeys := testhelpers.RouterBus(t)
 	cfg := &config.Config{
+		BusMAC:                           busKeys,
 		WSEventBudget:                    config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		Environment:                      "test",
 		Port:                             "0",
@@ -115,7 +117,7 @@ func setupMFAEnforcementEnvWithDB(t *testing.T, routerDB *sql.DB) *mfaEnv {
 		ActivityHistoryClusterEnabled:    true,
 		ControlPlaneReplicaCount:         1,
 		ControlPlaneReplicaCountExplicit: true,
-		NATSUrl:                          os.Getenv("NATS_URL"),
+		NATSUrl:                          natsURL,
 	}
 	logs := &testhelpers.SyncBuffer{}
 	recorder := &mfaEventRecorder{}

@@ -185,9 +185,16 @@ func startRaceCall(
 		context.Background(), ts.Redis,
 		dm.VoiceCallLease{
 			ConversationID: uuid.MustParse(conversation), CallID: callID,
+			RingID:       callID,
 			CallerUserID: uuid.MustParse(members[0].ID),
 		},
 		dm.DMVoiceCallLeaseTTL, true,
+	))
+	require.NoError(t, dm.MarkDMVoiceCallMediaAuthorized(
+		context.Background(), ts.Redis, uuid.MustParse(conversation), callID,
+	))
+	require.NoError(t, dm.ActivateAcceptedDMVoiceCallLease(
+		context.Background(), ts.Redis, uuid.MustParse(conversation), callID, dm.DMVoiceCallLeaseTTL,
 	))
 	start := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
 	return func(user testhelpers.TestUser, second int) {
@@ -319,10 +326,10 @@ func TestHiddenServerVoiceRejoinClearsOnlyItsViewers(t *testing.T) {
 	require.NoError(t, err)
 	joinedAt := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
 	join := func(at time.Time) {
-		f.sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		handleAdmittedServerJoin(t, ts, f.sub, map[string]interface{}{
 			"channelId": channelID, "userId": sender.ID, "username": sender.Username,
 			"timestamp": at.Format(time.RFC3339Nano),
-		}))
+		})
 	}
 	join(joinedAt)
 	require.Len(t, f.delivery.plans, 1, "the viewer must hold a badge first")
@@ -451,10 +458,10 @@ func TestHiddenSenderSuppressionClearsViewersWhoLostAccess(t *testing.T) {
 		require.NoError(t, err)
 		start := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
 		join := func(second int) {
-			f.sub.HandleJoined(mustJSON(t, map[string]interface{}{
+			handleAdmittedServerJoin(t, ts, f.sub, map[string]interface{}{
 				"channelId": channelID, "userId": sender.ID, "username": sender.Username,
 				"timestamp": start.Add(time.Duration(second) * time.Second).Format(time.RFC3339Nano),
-			}))
+			})
 		}
 		join(0)
 		require.True(t, f.delivery.shows(viewer, sender, presence.CategoryServerVoice))
@@ -576,6 +583,22 @@ func endPrivateCall(
 		"callerUserId": caller, "participantUserIds": ids,
 		"startedAt": time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano),
 		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+	}))
+}
+
+func endPrivateCallWithoutParticipants(
+	t *testing.T,
+	sub *voice.NATSSubscriber,
+	conversation string,
+	callID uuid.UUID,
+	caller testhelpers.TestUser,
+) {
+	t.Helper()
+	sub.HandleRoomEmpty(mustJSON(t, map[string]interface{}{
+		"channelId": conversation, "callId": callID.String(), "ringId": callID.String(),
+		"callerUserId": caller.ID,
+		"startedAt":    time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano),
+		"timestamp":    time.Now().UTC().Format(time.RFC3339Nano),
 	}))
 }
 
@@ -735,7 +758,7 @@ func TestPrivateCallEndWithoutParticipantsFailsClosed(t *testing.T) {
 	leavePrivateCall(t, ts, f.sub, other, callID, "clean")
 	require.Zero(t, f.replicaDisconnects)
 
-	endPrivateCall(t, f.sub, conversation, callID)
+	endPrivateCallWithoutParticipants(t, f.sub, conversation, callID, caller)
 
 	assert.Equal(t, 1, f.replicaDisconnects)
 }

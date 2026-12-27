@@ -11,12 +11,10 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/ingressbudget"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/busmac"
 )
 
-// Ingress admission bounds for the two NATS doors this package subscribes to
-// (#2854 stage B1). The bus carries no per-service authorization -- the
-// media-plane, which terminates untrusted WebRTC traffic, shares it. Erasure
-// events now authenticate their encrypted audience before reaching these gates.
+// Bound the bus callbacks independently of the broker permissions.
 //
 // These are security bounds and are therefore const, never configuration,
 // following the internal/presencecapture precedent recorded in
@@ -36,49 +34,11 @@ const (
 	erasureDedupCapacity = 8192
 	erasureDedupTTL      = 10 * time.Minute
 
-	// G2 -- per-room, and applied to voice.heartbeat ONLY.
-	//
-	// THE SUBJECT RESTRICTION IS THE POINT, not a narrowing for convenience.
-	// An earlier revision metered every voice.* subject with a burst derived from
-	// maxServerVoiceParticipantIDs -- a participant CEILING standing in for a
-	// RATE. Two consequences, both proven:
-	//
-	//   * A media-plane restart makes a whole room rejoin at once, so a large
-	//     room's honest rejoin exceeded the burst with NO attacker.
-	//   * Producer churn from an ORDINARY AUTHENTICATED PARTICIPANT (no bus
-	//     access at all -- media-plane's own limits allow ~2 producer publishes
-	//     per second per socket) drained the budget on subjects this subscriber
-	//     DISCARDS, starving the room's genuine events. Measured: 486 genuine
-	//     voice.left offered in 1.2s under churn, ZERO admitted.
-	//
-	// Shedding heartbeat is a DELAY: it is idempotent, self-repairing, and
-	// already coalesced by coalescePendingVoiceHeartbeat. Shedding a one-shot
-	// transition is not -- specifically a shed room_empty, which is TERMINAL because the room is
-	// already destroyed and no successor message exists. Metering a class whose
-	// loss is unrecoverable was the error.
-	//
-	// CORRECTED in #2868. This note used to add that voice_participants "has
-	// exactly one INSERT site (handleJoined) and heartbeat reconciliation is
-	// removal-only, so a shed joined leaves no row for the session". That was
-	// FALSE. There is exactly one INSERT STATEMENT -- in moveServerVoiceParticipant,
-	// running ON CONFLICT (channel_id, user_id) DO UPDATE -- but two paths reach
-	// it: handleServerVoiceJoined AND the heartbeat's
-	// refreshServerHeartbeatParticipant, both via applyServerHeartbeatParticipant
-	// -> upsertServerVoiceParticipant. bulkRefreshPrivateVoiceParticipants
-	// upserts dm_voice_participants the same way. Reconciliation is therefore
-	// BIDIRECTIONAL -- reconcileServerHeartbeatParticipants removes the rows the
-	// media list omits, the refresh adds the ones it names -- so a lost joined
-	// converges on the room's next tick.
-	//
-	// THE SUBJECT RESTRICTION IS UNAFFECTED BY THAT CORRECTION. It rests on the
-	// two independent facts stated above -- the measured starvation (486 genuine
-	// voice.left offered in 1.2s under producer churn, ZERO admitted) and
-	// room_empty's terminality -- and joined's convergence touches neither. Do
-	// not read the correction as licence to meter the one-shot subjects.
-	//
-	// Burst is now derived from ONE room's heartbeat behaviour alone, which does
-	// not tighten as the fleet grows, and being per-room is what makes it
-	// structurally incapable of starving another room.
+	// Give joins an independent two-room burst for mass rejoins. An admitted
+	// member can recover a missed join on a heartbeat. Left and room_empty
+	// are terminal and must never spend either budget.
+	voiceJoinBudgetBurst  = 2 * maxServerVoiceParticipantIDs
+	voiceJoinBudgetRefill = 10 * time.Second / maxServerVoiceParticipantIDs
 	voiceRoomBudgetRefill = time.Second / 4
 	voiceRoomBudgetBurst  = 64
 	// Above the dispatcher's own room ceiling (voiceLifecycleDispatchRoomCount),
@@ -480,109 +440,48 @@ var voiceIngressHandledSubjects = map[string]bool{
 	natsSubjectVoiceHeartbeat: true,
 }
 
-// voiceIngressMeteredSubjects is the subset G2 meters.
-//
-// ONLY voice.heartbeat. See the G2 constant block for why: shedding a heartbeat
-// is a delay, shedding a one-shot state transition is permanent divergence.
-//
-// WHAT THIS COSTS, stated rather than implied: B1 bounds forged HEARTBEAT
-// volume. It does NOT bound forged state-transition volume. A flood of forged
-// voice.joined on the unauthenticated bus is admitted to the dispatcher, which
-// is itself a bounded fair scheduler, and the residual volume class is owned by
-// #2868. That is a narrower claim than the original design made, and it is
-// narrower on purpose -- the protection given up was never sound, because it was
-// shedding honest traffic to provide it.
-var voiceIngressMeteredSubjects = map[string]bool{
-	natsSubjectVoiceHeartbeat: true,
+func newVoiceJoinBudget() *ingressbudget.KeyedBuckets {
+	return ingressbudget.NewKeyedBuckets(voiceJoinBudgetRefill, voiceJoinBudgetBurst, voiceRoomBudgetCapacity)
 }
 
-// gateVoiceLifecycle wraps the lifecycle handler with G1 and G2.
-//
-// It wraps at the SUBSCRIPTION REGISTRATION site rather than inside
-// dispatcher.enqueue, because enqueue copies the payload as its first statement
-// and computes a SHA-256 room key before taking its lock. A gate inside enqueue
-// would already have paid both on the reject path.
-//
-// WHAT THIS DOES NOT COVER, stated rather than implied:
-//
-//   - It bounds forged VOLUME per room. It does NOT bound the number of distinct
-//     rooms an attacker can introduce, because the only mechanism for that is a
-//     global new-key budget and such a budget starves honest rooms (see the
-//     removal note above).
-//   - It therefore does NOT prevent dispatcher room-map exhaustion, and does not
-//     prevent handleVoiceLifecycleDispatchOverflow from firing. That CONDITION
-//     is still uncovered, and bounding it is #2757's scope, not this gate's.
-//   - Nor could it. The condition is reachable by HONEST LOAD with no attacker:
-//     worst-case dispatcher drain is voiceLifecycleDispatchWorkerCount divided by
-//     richPresenceLifecycleTimeout, while an unpaced heartbeat tick from a large
-//     deployment far exceeds it. That is latency amplification, not volume
-//     amplification, and no ingress rate limit closes it.
-//   - What the overflow arm DOES on that condition changed in #2868: it no
-//     longer disconnects anything. Each dropped event is classified and counted
-//     (dispatch_drop_convergent, dispatch_drop_terminal,
-//     dispatch_drop_unresolvable) and reported per class on an interval by
-//     voiceDropShed above. The events are still dropped -- that cost is
-//     unchanged -- but crossing the ceiling is no longer destructive.
-//   - disconnectAllRichPresenceClients has 47 call sites in nats.go, down from
-//     48: the overflow arm was the one this gate could point at. The rest are
-//     fail-closed arms on deadline, state_read and dependency failures, and ALL
-//     are reachable by load. This gate raises the cost of DRIVING them. It does
-//     not remove any of them.
+// SetBusMAC installs the verified service keyring before Subscribe starts.
+func (s *NATSSubscriber) SetBusMAC(ring *busmac.Keyring) { s.busMAC = ring }
+
+// Authenticate before extracting an inner room key, charging a budget, or
+// handing a body to the dispatcher. Failure reports never contain wire data.
 func (s *NATSSubscriber) gateVoiceLifecycle(
 	next func(string, []byte),
 ) func(string, []byte) {
 	return func(subject string, data []byte) {
-		// G-T (#1308) -- voice.tier_violation is telemetry, not a lifecycle
-		// event, and this is not its door. The wildcard receives it on EVERY
-		// replica; admitTierViolation is reached through Subscribe's queue group,
-		// on one. Counting this copy would count one report once per replica
-		// into the fleet-shared window, so it is dropped on the SUBJECT alone,
-		// with no parse and no shed (it is not refused, only delivered twice).
-		// Every other subject continues below unchanged, so an unknown one still
-		// reaches unhandled_subject.
+		receivedAt := time.Now()
+		// The queue group processes exactly one copy of each telemetry report.
 		if subject == natsSubjectVoiceTierViolation {
 			return
 		}
-		// G-1 -- bound the bytes BEFORE any parse.
-		//
-		// json.Unmarshal runs on a raw NATS payload, and the transport's
-		// per-message ceiling (1MB by default) bounds ONE message, not aggregate
-		// parser work: an attacker publishing maximum-size documents buys
-		// megabytes of scanning per second on the subscription's callback
-		// goroutine, ahead of every gate below. Rejecting on length is O(1) and
-		// needs no parse.
-		//
-		// The bound is derived, not picked: the largest honest payload is a
-		// heartbeat carrying maxServerVoiceParticipantIDs UUID strings at ~40
-		// bytes each, so ~40KB plus envelope. 128KB leaves roughly 3x headroom
-		// over the largest honest message and still refuses a 1MB document.
-		// (CodeRabbit, PR #2871 -- CWE-400.)
-		if len(data) > voiceIngressMaxPayloadBytes {
-			s.voiceShed("oversized_payload")
-			return
-		}
-		// G1 -- no usable room key, no admission.
-		channelID := voiceIngressChannelID(data)
-		if channelID == "" {
-			s.voiceShed("invalid_event")
-			return
-		}
-		// G0 -- a subject this subscriber does not handle never enters the
-		// dispatcher at all. It was previously copied, keyed, queued, dispatched
-		// and dropped, AND it spent the room's budget on the way.
 		if !voiceIngressHandledSubjects[subject] {
 			s.voiceShed("unhandled_subject")
 			return
 		}
-		// G2 -- per-room, heartbeat ONLY. This call is also what makes the key
-		// resident; nothing may shed a metered message before reaching it, or the
-		// key never becomes known and is metered as new forever. That was the
-		// removed new-room gate's defect.
-		if voiceIngressMeteredSubjects[subject] && !s.voiceRoomBudget.Allow(channelID) {
+		if len(data) > voiceIngressMaxPayloadBytes {
+			s.voiceShed("oversized_payload")
+			return
+		}
+		body, err := s.busMAC.Open(busmac.FamilyLifecycle, subject, data, receivedAt)
+		if err != nil {
+			s.voiceShed("origin_proof")
+			return
+		}
+		channelID := voiceIngressChannelID(body)
+		if channelID == "" {
+			s.voiceShed("invalid_event")
+			return
+		}
+		if (subject == natsSubjectVoiceHeartbeat && !s.voiceRoomBudget.Allow(channelID)) ||
+			(subject == natsSubjectVoiceJoined && !s.voiceJoinBudget.Allow(channelID)) {
 			s.voiceShed("ingress_budget")
 			return
 		}
-		next(subject, data)
+		next(subject, body)
 	}
 }
 
@@ -640,7 +539,17 @@ type tierViolationReport struct {
 // second window; refusing it keeps the per-user budget key and the Redis key
 // the same string and makes a producer that ever stops emitting canonical ids
 // visible as invalid_user instead of silently tolerated.
-func (s *NATSSubscriber) admitTierViolation(data []byte) {
+func (s *NATSSubscriber) admitTierViolation(frame []byte) {
+	receivedAt := time.Now()
+	if len(frame) > 1024 {
+		s.tierViolationShed("oversized_payload")
+		return
+	}
+	data, openErr := s.busMAC.Open(busmac.FamilyTelemetry, natsSubjectVoiceTierViolation, frame, receivedAt)
+	if openErr != nil {
+		s.tierViolationShed("origin_proof")
+		return
+	}
 	if len(data) > tierViolationMaxPayloadBytes {
 		s.tierViolationShed("oversized_payload")
 		return

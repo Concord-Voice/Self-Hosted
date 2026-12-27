@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"net/http"
 	"os"
 	"strconv"
@@ -72,19 +73,9 @@ func runtimeRevoke(t *testing.T, r *voiceAuthRig) dmblock.AuthRevocation {
 
 func runtimeNATS(t *testing.T) (*natsclient.Client, *rawnats.Conn) {
 	t.Helper()
-	// CI runs a dedicated NATS service on the default port without exporting
-	// NATS_URL; fall back to it like the sibling runtime tests. A missing broker
-	// still fails here rather than skipping, so coverage cannot silently vanish.
-	address := os.Getenv("NATS_URL")
-	if address == "" {
-		address = rawnats.DefaultURL
-	}
-	client, err := natsclient.Connect(address)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	observer, err := rawnats.Connect(address, rawnats.NoReconnect())
-	require.NoError(t, err)
-	t.Cleanup(observer.Close)
+	address, fixture := natstest.Integration(t)
+	client := natstest.ConnectRole(t, address, fixture, natstest.ServiceControlPlane)
+	observer := natstest.SDK(t, address, fixture, natstest.ServiceMediaPlane)
 	return client, observer
 }
 

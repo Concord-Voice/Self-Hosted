@@ -106,8 +106,24 @@ before 000195) keeps the fail-closed eject. A replay whose clamped stamp is
 later than the row's still advances `lifecycle_event_at` and so renews the
 lease, exactly as a heartbeat does; that is accepted. The rule
 depends on every `voice_participants` deleter holding the per-user lifecycle
-lock. It does not cover the refresh-only path (`refreshOnlyJoined`), which
-still consumes and still ejects a duplicate.
+lock. On the refresh-only path (`refreshOnlyJoined`), store the admission
+and socket on both insert and update. A duplicate requires the previous
+row to match the media boot, admission and socket. A new join must still
+consume its own reservation in the same transaction.
+
+Each control-plane replica delivers terminal roster updates to its own
+clients. A shared row deletion by one replica cannot clear the other hubs.
+For server rooms, reconcile a final explicit leave only for the same media
+boot. For DM summaries, only the replica claiming the exact current lease
+may clean up shared state. A peer waits for that call's guard to clear
+within the handler deadline, then verifies the call and conversation again.
+Previous-call proof lasts at most 90 seconds. A departed member needs
+server-recorded participation in that exact call. Replay a local roster
+clear with the ended call ID only when no pending call, live lease or
+participants remain. Verify the roster before local delivery, independently
+of whether history already exists, succeeds on retry or hits the storage
+quota. Test both concurrent and sequential delivery and verify that a
+replacement call survives.
 
 `voice_participants.lifecycle_event_at` is producer ordering evidence. The
 PostgreSQL-assigned `lifecycle_observed_at` is lease evidence for reconciliation.

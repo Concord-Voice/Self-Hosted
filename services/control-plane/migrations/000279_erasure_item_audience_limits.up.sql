@@ -66,7 +66,7 @@ BEGIN
 END $$;
 
 -- During compaction a reader must pass both sets of restrictions.
-CREATE OR REPLACE FUNCTION erasure_history_can_read(TEXT,UUID,UUID) RETURNS BOOLEAN
+CREATE FUNCTION erasure_history_reader_eligible(TEXT,UUID,UUID) RETURNS BOOLEAN
 LANGUAGE sql STABLE STRICT AS $$
     SELECT NOT EXISTS (
         SELECT FROM erasure_history_items i
@@ -95,4 +95,10 @@ LANGUAGE sql STABLE STRICT AS $$
                   AND (m.expires_at IS NULL OR m.expires_at>statement_timestamp())))
         )
     )
+$$;
+
+-- Keep the reader function identity stable as holds are installed or removed.
+CREATE OR REPLACE FUNCTION erasure_history_can_read(TEXT,UUID,UUID) RETURNS BOOLEAN
+LANGUAGE sql STABLE STRICT AS $$
+    SELECT erasure_history_reader_eligible($1,$2,$3)
 $$;

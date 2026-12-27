@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -231,12 +230,8 @@ func TestUpdateChannel_CanonicalizesSameGroupAlias(t *testing.T) {
 }
 
 func TestUpdateChannel_CanonicalizesRouteIDBeforePermissionRecheck(t *testing.T) {
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = "nats://localhost:4222"
-	}
-	t.Setenv("NATS_URL", natsURL)
-	observer := natstest.Connect(t, natsURL)
+	natsURL, fixture := natstest.Integration(t)
+	observer := natstest.ConnectRole(t, natsURL, fixture, natstest.ServiceMediaPlane)
 	msgs := make(chan map[string]interface{}, 8)
 	sub, err := observer.Subscribe("voice.enforce.permissions", func(data []byte) {
 		var payload map[string]interface{}

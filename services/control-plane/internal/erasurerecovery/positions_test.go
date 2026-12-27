@@ -8,8 +8,8 @@ import (
 )
 
 func TestFilePositionsRestartAndBinding(t *testing.T) {
-	dir := t.TempDir()
-	require.NoError(t, os.Chmod(dir, 0700))
+	dir, err := os.MkdirTemp(t.TempDir(), "positions-")
+	require.NoError(t, err)
 	b := recoveryBinding()
 	positions := &FilePositions{Directory: dir}
 	p := Position{Revision: 1, EventID: uuid.New()}

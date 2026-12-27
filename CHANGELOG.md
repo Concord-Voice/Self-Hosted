@@ -50,6 +50,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Changed
 
+- **Media startup** now limits the Self-Hosted Compose start and reports container state and configured UDP ports when available. (#906)
 - **Collection write limits:** Limits are off by default. Operators can enable them separately with `COLLECTION_LIMITS_ENABLED`. [#892](https://github.com/Concord-Voice/Self-Hosted/pull/892)
 
 - **Account authority:** the server now has a permanent server id, which it makes on its first start after this update. That start stops when accounts are still bound to an account authority but `ACCOUNT_AUTHORITY_URLS` is not set: set the four `ACCOUNT_AUTHORITY_*` variables again and restart.
@@ -65,6 +66,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
+- **Host Agent** can start its audit log on Ubuntu systems where the syslog group can write to `/var/log`. Existing trusted audit records and the backup interval survive upgrades.
 - **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
 - **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.
 - **Storage:** The hosted service's disk space check for files written to MinIO can now read MinIO's own volume instead of the main disk (`STORAGE_DISK_PATH`).
@@ -100,6 +102,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Server:** A NATS server can no longer write lines of its own into the control plane's log. The disconnect, reconnect and error lines now quote the text and the address that the server supplied, on the voice command connection too.
 - **Channels:** History, bulk history, pinned messages, and reaction reads now require both the channel's view permission and Read Message History (and fail closed on unknown channel types, including for owners and administrators).
 - **WebSocket:** `channel_created`, `channel_updated`, `channels_reordered`, `channel_deleted`, and `key_revocation` are now filtered per recipient to channel viewers (using a delete-time viewer snapshot for `channel_deleted` and retaining `removed_user_id` for `key_revocation` while still subscribed). Channel `typing` now re-checks sender membership, timeout, view, and send permissions and delivers only to readers without unsubscribing view-only members; `dm_typing` now re-checks DM participation and block/reconciliation state off the hub loop.
+- **Voice:** **BREAKING** The broker now requires mutual TLS and separate service identities. Run the root provisioning command printed by the installer or `concord-selfhost up`, then run `up` to upgrade the broker and voice services together. The control plane verifies signed voice events against call and room state before updating rosters or history.
 
 ## [0.6.0] - 2026-12-23
 

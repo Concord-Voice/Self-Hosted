@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
-	"os"
 	"sync/atomic"
 	"testing"
 
@@ -22,11 +21,8 @@ import (
 
 func newCallScopedDMVoiceHandler(t *testing.T, ts *testhelpers.TestServer) *dm.Handler {
 	t.Helper()
-	url := "nats://localhost:4222"
-	if configured := os.Getenv("NATS_URL"); configured != "" {
-		url = configured
-	}
-	bus := natstest.Connect(t, url)
+	url, fixture := natstest.Integration(t)
+	bus := natstest.ConnectRole(t, url, fixture, natstest.ServiceControlPlane)
 	return dm.NewHandler(dm.HandlerDeps{
 		DB:       ts.DB,
 		Log:      logger.New("test"),

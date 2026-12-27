@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/google/uuid"
 )
@@ -62,7 +63,7 @@ func (j *Journal) recordOutcome(e Event) error {
 	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(data)) {
 		return ErrCoverage
 	}
-	f, err := os.Open(name)
+	f, err := os.OpenInRoot(j.Directory, filepath.Base(name))
 	if err != nil {
 		return ErrCoverage
 	}

@@ -75,6 +75,7 @@ if [[ -f "$ROOT/infrastructure/deploy/selfhost-storage.sh" ]]; then
 fi
 # #220: the installer sources the shared writer rules and the database-secrets check.
 cp -- "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$FIX/infrastructure/deploy/selfhost-db-roles.sh"
+cp -- "$ROOT/infrastructure/deploy/selfhost-nats-credentials.sh" "$ROOT/infrastructure/deploy/selfhost-nats-keys.py" "$FIX/infrastructure/deploy/"
 # The root-owned secrets directory the installer must neither find nor create.
 export CONCORD_DB_DIR="$STUB/concord-db"
 TARGET="$FIX/infrastructure/deploy/install-selfhost.sh"
@@ -84,6 +85,7 @@ fixture_repo() {
   cp -- "$SOURCE_TARGET" "$destination/infrastructure/deploy/install-selfhost.sh"
   cp -- "$ROOT/infrastructure/deploy/selfhost-storage.sh" "$destination/infrastructure/deploy/selfhost-storage.sh"
   cp -- "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$destination/infrastructure/deploy/selfhost-db-roles.sh"
+  cp -- "$ROOT/infrastructure/deploy/selfhost-nats-credentials.sh" "$ROOT/infrastructure/deploy/selfhost-nats-keys.py" "$destination/infrastructure/deploy/"
   cp -- "$ROOT/infrastructure/deploy/nginx/concordvoice.conf" "$destination/infrastructure/deploy/nginx/concordvoice.conf"
   cp -- "$ROOT/infrastructure/deploy/nginx/cloudflare-aop-client-ip.conf" "$destination/infrastructure/deploy/nginx/cloudflare-aop-client-ip.conf"
   for model in docker-compose.yml docker-compose.production.yml docker-compose.selfhost.yml docker-compose.byo-s3.yml; do
@@ -1177,6 +1179,10 @@ udp_compose_parity() {
   # The captured supported Compose binary renders configuration only. The
   # Docker fixture continues to own every freshness query; no socket is used.
   env -i PATH=/usr/bin:/bin HOME="$STATE/udp-home" DOCKER_CONFIG="$STATE/udp-docker-config" \
+    NATS_CERTS_DIR="$FIX" BUS_MAC_KEYRING=fixture-only \
+    NATS_CONTROL_PLANE_NKEY_PUBLIC=fixture-cp NATS_CONTROL_PLANE_NKEY_SEED=fixture-cp \
+    NATS_MEDIA_PLANE_NKEY_PUBLIC=fixture-mp NATS_MEDIA_PLANE_NKEY_SEED=fixture-mp \
+    NATS_OPS_AGENT_NKEY_PUBLIC=fixture-ops NATS_OPS_AGENT_NKEY_SEED=fixture-ops \
     CONTROL_PLANE_IMAGE=concord-fixture:inert \
     "${COMPOSE_ORACLE[@]}" --env-file "$FIX/.env" --project-directory "$FIX" \
     "${models[@]}" --profile services config --format json >"$STATE/udp-model.json" 2>"$STATE/udp-compose-errors" || status=$?
@@ -1620,6 +1626,10 @@ rt_env() { # $1 = variable; $2 = optional known synthetic writer output
   [[ ${#COMPOSE_ORACLE[@]} -gt 0 ]] || return 1
   local rendered status=0
   rendered="$( cd "$COMPOSE_ORACLE_ROOT" && env -i PATH=/usr/bin:/bin \
+    NATS_CERTS_DIR="$COMPOSE_ORACLE_ROOT" BUS_MAC_KEYRING=fixture-only \
+    NATS_CONTROL_PLANE_NKEY_PUBLIC=fixture-cp NATS_CONTROL_PLANE_NKEY_SEED=fixture-cp \
+    NATS_MEDIA_PLANE_NKEY_PUBLIC=fixture-mp NATS_MEDIA_PLANE_NKEY_SEED=fixture-mp \
+    NATS_OPS_AGENT_NKEY_PUBLIC=fixture-ops NATS_OPS_AGENT_NKEY_SEED=fixture-ops \
     HOME="$COMPOSE_ORACLE_ROOT/home" DOCKER_CONFIG="$COMPOSE_ORACLE_ROOT/docker-config" \
     "${COMPOSE_ORACLE[@]}" --env-file "${2:-$out_free}" --project-directory "$COMPOSE_ORACLE_ROOT" \
     -f "$COMPOSE_ORACLE_ROOT/docker-compose.yml" --profile services config --environment \
@@ -3278,19 +3288,20 @@ preflight_only_with() { # $@ = installer args; stdout = installer stdout; rc in 
     preflight_docker()    { printf 'docker '    >>"$PFO_LOG"; return 2; }
     preflight_resources() { printf 'resources ' >>"$PFO_LOG"; }
     preflight_logrotate() { printf 'logrotate ' >>"$PFO_LOG"; }
+    preflight_nats()      { printf 'nats '      >>"$PFO_LOG"; }
     preflight_ports()     { printf 'ports '     >>"$PFO_LOG"; }
     ENV_OUT="$STUB/pfo-env" main "$@" ) 2>/dev/null
   echo $? >"$STUB/pfo-rc"
 }
 pfo_out="$(preflight_only_with --preflight-only --json)"
-pfo_want='{"schema":1,"checks":[{"name":"os","ok":true},{"name":"docker","ok":false},{"name":"resources","ok":true},{"name":"logrotate","ok":true},{"name":"ports","ok":true}],"ok":false}'
+pfo_want='{"schema":1,"checks":[{"name":"os","ok":true},{"name":"docker","ok":false},{"name":"resources","ok":true},{"name":"logrotate","ok":true},{"name":"nats","ok":true},{"name":"ports","ok":true}],"ok":false}'
 [[ "$pfo_out" == "$pfo_want" ]] \
   && pass "--preflight-only --json prints the exact check object" \
   || fail "--preflight-only --json printed: $pfo_out"
 [[ "$(cat "$STUB/pfo-rc")" == 2 ]] \
   && pass "--preflight-only exits 2 when a check fails" \
   || fail "--preflight-only rc=$(cat "$STUB/pfo-rc"), want 2"
-[[ "$(cat "$PFO_LOG")" == 'os docker resources logrotate ports ' ]] \
+[[ "$(cat "$PFO_LOG")" == 'os docker resources logrotate nats ports ' ]] \
   && pass "--preflight-only runs every check after a failure (no short-circuit)" \
   || fail "--preflight-only ran: $(cat "$PFO_LOG")"
 [[ ! -e "$STUB/pfo-env" ]] \
