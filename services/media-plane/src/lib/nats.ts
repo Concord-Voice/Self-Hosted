@@ -701,9 +701,7 @@ export class NatsService {
   private busMacKeyring: BusMacKeyring | undefined;
 
   private lifecycleKeyring(): BusMacKeyring {
-    if (this.busMacKeyring === undefined) {
-      this.busMacKeyring = parseKeyring(config.busMacKeyring ?? '');
-    }
+    this.busMacKeyring ??= parseKeyring(config.busMacKeyring ?? '');
     return this.busMacKeyring;
   }
   private emitSecurityEvent: EmitSecurityEvent | undefined;
