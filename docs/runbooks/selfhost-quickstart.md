@@ -101,6 +101,44 @@ The acceptance run used bundled storage. If you choose your own S3-compatible st
 
 ## If a start fails partway
 
+### Check media startup
+
+When you run `concord-selfhost up` or restore a backup, the wrapper uses GNU Coreutils
+`timeout` to limit the media-plane Compose start to 300 seconds. It allows
+10 seconds for termination and up to 6 seconds for a status query.
+This limit applies to that start step. It excludes image builds, the rest
+of the restore and separate readiness checks. Docker can continue work after
+the client exits. Check the container state before you retry.
+
+On one Ubuntu 24.04 arm64 guest with four virtual CPUs and 8 GiB of RAM,
+Docker published the 2,000 UDP ports twice during one start. The container
+reached healthy status after 230 seconds with the userland proxy off.
+With the proxy enabled on a guest of the same size, the full range used
+about 4,000 Docker proxy processes. The guest ran out of memory. Linux
+stopped several processes, including PostgreSQL, MinIO and Docker Compose.
+These tests do not establish minimum host resources or call capacity.
+
+If several services restart during startup, check the kernel log for
+out-of-memory events with `sudo journalctl -k -b`. Check available memory
+and the health of PostgreSQL and MinIO before you retry the operation.
+A longer timeout cannot resolve a memory shortage.
+
+- **Created** means Docker has yet to start the process. Check available
+  memory, process limits, Docker logs and [port reservations](#reserve-the-media-and-turn-ports).
+  With the userland proxy enabled, publishing many ports can start many processes.
+- **Running** means the process started. Check media-plane logs and readiness.
+- **Exited** or **Restarting** means you should check application startup errors.
+- **Unavailable** means the wrapper could not confirm the state or UDP bindings.
+  Check the Docker service and access to its socket.
+
+The reported UDP range comes from the resolved Compose configuration. It does not
+prove that Docker finished binding the ports. Keep UDP 40000-41999 for media
+and UDP 49152-49252 for TURN. A test call with fewer ports does not establish
+capacity or a safe minimum for your host. Keep signaling on loopback and
+backing services private.
+
+### Recover from a partial start
+
 If `up` fails before the media plane finishes starting, the media plane can be left stopped or restarting. Then `stop` and a second `up` refuse with "media-plane lacks its exact retired association" or "media-plane has no retirement route". This guard protects voice enforcement, so do not work around it. Remove the containers, fix the cause (often the [port reservation](#reserve-the-media-and-turn-ports)), then start again:
 
 ```bash

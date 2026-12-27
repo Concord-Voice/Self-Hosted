@@ -50,6 +50,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Changed
 
+- **Media startup** now limits the Self-Hosted Compose start and reports container state and configured UDP ports when available. (#906)
 - **Collection write limits:** Limits are off by default. Operators can enable them separately with `COLLECTION_LIMITS_ENABLED`. [#892](https://github.com/Concord-Voice/Self-Hosted/pull/892)
 
 - **Account authority:** the server now has a permanent server id, which it makes on its first start after this update. That start stops when accounts are still bound to an account authority but `ACCOUNT_AUTHORITY_URLS` is not set: set the four `ACCOUNT_AUTHORITY_*` variables again and restart.
@@ -65,6 +66,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
+- **Host Agent** can start its audit log on Ubuntu systems where the syslog group can write to `/var/log`. Existing trusted audit records and the backup interval survive upgrades.
 - **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
 - **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.
 - **Storage:** The hosted service's disk space check for files written to MinIO can now read MinIO's own volume instead of the main disk (`STORAGE_DISK_PATH`).
