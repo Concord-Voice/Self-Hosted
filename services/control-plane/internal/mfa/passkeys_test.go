@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/alicebob/miniredis/v2"
@@ -31,6 +32,20 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type passkeyEventRecorder struct {
+	events      []securityevent.Event
+	hasContext  bool
+	correlation string
+}
+
+func (r *passkeyEventRecorder) Emit(ctx context.Context, event securityevent.Event) {
+	r.hasContext = ctx != nil
+	if r.hasContext {
+		r.correlation = securityevent.CorrelationFromContext(ctx)
+	}
+	r.events = append(r.events, event)
+}
 
 func TestPasskeyAdditionalErrorPathsAndHelpers(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -130,13 +145,22 @@ func TestPasskeyAdditionalErrorPathsAndHelpers(t *testing.T) {
 
 	// Closed DB: completePasskeyAssertion -> 500.
 	require.NoError(t, db.Close())
+	events := &passkeyEventRecorder{}
+	h.SetSecurityEvents(events)
 	wClosed := httptest.NewRecorder()
 	cClosed, _ := gin.CreateTestContext(wClosed)
+	require.Nil(t, cClosed.Request)
 	h.completePasskeyAssertion(context.Background(), cClosed, &passkeyResolvedUser{
 		userID:  userID.String(),
 		webUser: &WebAuthnUser{ID: []byte(userID.String())},
 	}, &webauthn.Credential{ID: credPK}, parsedUV)
 	assert.Equal(t, http.StatusInternalServerError, wClosed.Code)
+	assert.True(t, events.hasContext)
+	assert.Empty(t, events.correlation)
+	assert.Equal(t, []securityevent.Event{{
+		EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+		Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable,
+	}}, events.events)
 }
 
 const testPasskeyJWTSecret = "test-passkey-jwt-secret-at-least-32-bytes" // #nosec G101 -- test fixture
@@ -275,9 +299,9 @@ func encodeCOSEEC2P256PublicKey(t *testing.T, pub *ecdsa.PublicKey) []byte {
 	// Uncompressed SEC1 point: 0x04 || X(32) || Y(32)
 	require.Len(t, b, 65)
 	coseMap := map[int]any{
-		1:  2,   // kty: EC2
-		3:  -7,  // alg: ES256
-		-1: 1,   // crv: P-256
+		1:  2,  // kty: EC2
+		3:  -7, // alg: ES256
+		-1: 1,  // crv: P-256
 		-2: b[1:33],
 		-3: b[33:65],
 	}

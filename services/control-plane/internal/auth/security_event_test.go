@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -23,6 +24,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -82,7 +84,8 @@ func TestLoginLockoutEmitsClosedSecurityControlEvent(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
 	const email = "locked@example.test"
 	require.NoError(t, rdb.Set(context.Background(), fmt.Sprintf(redisKeyLoginLockout, email), "1", time.Minute).Err())
-	handler := NewHandler(nil, rdb, logger.New("test"), "test", nil)
+	var routineOutput bytes.Buffer
+	handler := NewHandler(nil, rdb, logger.NewWithWriter(&routineOutput), "test", nil)
 	recorder := &securityEventRecorder{}
 	handler.SetSecurityEvents(recorder)
 	response := httptest.NewRecorder()
@@ -94,6 +97,7 @@ func TestLoginLockoutEmitsClosedSecurityControlEvent(t *testing.T) {
 
 	require.Equal(t, http.StatusUnauthorized, response.Code)
 	require.Equal(t, []securityevent.Event{{EventType: securityevent.EventSecurityControl, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonAccountLocked, AuthMethod: securityevent.AuthPassword, RouteTemplate: securityevent.RouteAuthLogin}}, recorder.events)
+	assert.Empty(t, routineOutput.String(), "the restricted lockout event is the only sign-in disposition")
 }
 
 func TestRecoveryVerificationFailuresEmitClosedInvalidCredentialsEvent(t *testing.T) {
@@ -191,12 +195,15 @@ func TestCompleteLoginEmitsOnlyAfterSessionMintCommit(t *testing.T) {
 	require.Empty(t, failingRecorder.events, "a failed session-mint transaction must not emit authentication_succeeded")
 
 	successHandler, _, successUserID := newAdmitPathHandler(t)
+	var routineOutput bytes.Buffer
+	successHandler.log = logger.NewWithWriter(&routineOutput)
 	successRecorder := &securityEventRecorder{}
 	successHandler.SetSecurityEvents(successRecorder)
 	successContext, successResponse := newLoginContext()
 	require.True(t, successHandler.CompleteLogin(successContext, successUserID.String(), true, "", securityevent.AuthPassword))
 	require.Equal(t, http.StatusOK, successResponse.Code)
 	require.Equal(t, []securityevent.Event{{EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonAuthenticationSucceeded, AuthMethod: securityevent.AuthPassword, RouteTemplate: securityevent.RouteAuthLogin}}, successRecorder.events)
+	assert.Empty(t, routineOutput.String(), "the restricted success event replaces routine mint and login chatter")
 }
 
 func TestCompleteLoginPreservesSSOPrimaryMethod(t *testing.T) {
@@ -258,6 +265,8 @@ func TestRefreshBranchesEmitOnlyTheirAuthoritativeOutcomes(t *testing.T) {
 
 	t.Run("rotation failure then committed rotation", func(t *testing.T) {
 		failingHandler, _, failingUserID := newAdmitPathHandler(t)
+		var failedRotationOutput bytes.Buffer
+		failingHandler.log = logger.NewWithWriter(&failedRotationOutput)
 		failingRecorder := &securityEventRecorder{}
 		failingHandler.SetSecurityEvents(failingRecorder)
 		failingDB := sql.OpenDB(noRowsConnector{})
@@ -267,6 +276,7 @@ func TestRefreshBranchesEmitOnlyTheirAuthoritativeOutcomes(t *testing.T) {
 		failingHandler.rotateAndRespond(failingContext, models.RefreshToken{ID: uuid.NewString(), UserID: failingUserID.String(), ExpiresAt: time.Now().Add(time.Hour)}, "", sql.NullTime{})
 		require.Equal(t, http.StatusInternalServerError, failingResponse.Code)
 		require.Empty(t, failingRecorder.events, "a failed refresh transaction must not emit refresh_rotated")
+		assertRootRefreshOutputSafe(t, failedRotationOutput.String(), failingUserID.String())
 
 		rig := newFamilyTestRig(t)
 		access, _, sourceID, err := rig.h.IssueAccessAndRefresh(t.Context(), rig.user)
@@ -276,9 +286,11 @@ func TestRefreshBranchesEmitOnlyTheirAuthoritativeOutcomes(t *testing.T) {
 		require.NoError(t, rig.db.QueryRow(`SELECT expires_at FROM refresh_tokens WHERE id=$1`, sourceID).Scan(&expiry))
 		successRecorder := &securityEventRecorder{}
 		rig.h.SetSecurityEvents(successRecorder)
+		var rotationOutput bytes.Buffer
+		rig.h.log = logger.NewWithWriter(&rotationOutput)
 		successContext, successResponse := newContext()
 		rig.h.rotateAndRespond(successContext, models.RefreshToken{ID: sourceID, UserID: rig.user, ExpiresAt: expiry}, "", sql.NullTime{})
-		require.Equal(t, http.StatusOK, successResponse.Code, successResponse.Body.String())
+		require.Equal(t, http.StatusOK, successResponse.Code)
 		pair := familyResponse(t, successResponse)
 		successorFamily, successorID := assertFamilyAccess(t, rig, pair.Access)
 		require.Equal(t, family, successorFamily)
@@ -295,6 +307,7 @@ func TestRefreshBranchesEmitOnlyTheirAuthoritativeOutcomes(t *testing.T) {
 			Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonRefreshRotated,
 			AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh,
 		}}, successRecorder.events)
+		assert.True(t, rotationOutput.String() == "", "successful rotation has a restricted event, not routine output")
 	})
 
 	t.Run("stale replay", func(t *testing.T) {
@@ -304,6 +317,8 @@ func TestRefreshBranchesEmitOnlyTheirAuthoritativeOutcomes(t *testing.T) {
 		require.NoError(t, err)
 		recorder := &securityEventRecorder{}
 		handler.SetSecurityEvents(recorder)
+		var replayOutput bytes.Buffer
+		handler.log = logger.NewWithWriter(&replayOutput)
 		c, response := newContext()
 		c.Request.Header.Set(headerUserAgent, "different-agent")
 		require.True(t, handler.attemptGracePeriodRecovery(c, HashRefreshToken("replayed-refresh")))
@@ -313,6 +328,8 @@ func TestRefreshBranchesEmitOnlyTheirAuthoritativeOutcomes(t *testing.T) {
 			Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonRefreshReplay,
 			AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh,
 		}}, recorder.events)
+		assertRootRefreshOutputSafe(t, replayOutput.String(), userID.String(), replayedID,
+			"replayed-refresh", HashRefreshToken("replayed-refresh"), "198.51.100.20", "stored-agent", "different-agent")
 	})
 
 	t.Run("machine and network mismatch", func(t *testing.T) {
@@ -320,6 +337,8 @@ func TestRefreshBranchesEmitOnlyTheirAuthoritativeOutcomes(t *testing.T) {
 		handler.hub = tokenTheftTestDisconnector{}
 		recorder := &securityEventRecorder{}
 		handler.SetSecurityEvents(recorder)
+		var theftOutput bytes.Buffer
+		handler.log = logger.NewWithWriter(&theftOutput)
 		c, response := newContext()
 		require.True(t, handler.handleTokenTheft(c, models.RefreshToken{UserID: userID.String(), MachineID: "known-machine", IPAddress: "198.51.100.20"}))
 		require.Equal(t, http.StatusUnauthorized, response.Code)
@@ -328,7 +347,23 @@ func TestRefreshBranchesEmitOnlyTheirAuthoritativeOutcomes(t *testing.T) {
 			Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonTokenTheftSuspected,
 			AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh,
 		}}, recorder.events)
+		assertRootRefreshOutputSafe(t, theftOutput.String(), userID.String(), "known-machine", "198.51.100.20")
 	})
+}
+
+func assertRootRefreshOutputSafe(t *testing.T, output string, forbiddenValues ...string) {
+	t.Helper()
+	for _, forbidden := range append(forbiddenValues,
+		"user_id=", "request_id=", "remember_me=", "error=", "same_ip=", "same_ua=", "revoked_ago_ms=",
+	) {
+		assert.False(t, strings.Contains(output, forbidden))
+	}
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		if line == "" {
+			continue
+		}
+		assert.Equal(t, 3, strings.Count(line, "="), "root writer records use only time, level, and a fixed message")
+	}
 }
 
 func TestLogoutEmitsOnlyAfterCommittedRevoke(t *testing.T) {

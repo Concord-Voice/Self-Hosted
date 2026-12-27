@@ -352,7 +352,7 @@ func configureOpsMetricsAndRecovery(router *gin.Engine, enabled bool) *opsmetric
 	}
 	// Metrics must wrap Recovery so recovered panics are observed after the
 	// response status has been changed to 500.
-	router.Use(gin.Recovery())
+	router.Use(gin.RecoveryWithWriter(nil))
 	return counters
 }
 
@@ -1107,15 +1107,17 @@ func NewRouter(
 	configureTrustedProxies(router, cfg, log)
 
 	// Middleware
+	// The completion logger wraps metrics and silent panic recovery so a panic
+	// still produces the one final 5xx record after its status is settled.
+	router.Use(middleware.Logger(log))
 	opsCounters := configureOpsMetricsAndRecovery(router, cfg.OpsMetrics.Enabled)
 	router.Use(privateDMIconCacheControl)
 	router.Use(middleware.RequestID())
 	router.Use(nightwatchSecurityObserver(securityEvents))
-	router.Use(middleware.Logger(log))
 	router.Use(middleware.SecurityHeaders(cfg.Environment, cfg.HSTSHeaderValue))
-	router.Use(middleware.AdminSameOrigin(cfg.AdminWebAuthnRPOrigins, log.Logger)) // before CORS, which answers preflights
+	router.Use(middleware.AdminSameOrigin(cfg.AdminWebAuthnRPOrigins)) // before CORS, which answers preflights
 	// Also before CORS, so a refusal carries no CORS header.
-	router.Use(webOriginScope(cfg.WebClientOrigins, log.Logger))
+	router.Use(webOriginScope(cfg.WebClientOrigins))
 	router.Use(middleware.CORS(cfg.AllowedOrigins))
 	router.Use(middleware.ValidateCustomHeaders())
 

@@ -87,7 +87,7 @@ func (h *Handler) writePartialRecovery(ctx context.Context, c *gin.Context, clai
 	if includeRemaining {
 		methods, err := h.remainingRecoveryMethods(ctx, claims, outstanding)
 		if err != nil {
-			h.verifyDependencyFailed(c, claims.UserID, err)
+			h.verifyDependencyFailed(c, err)
 			return
 		}
 		body["methods"] = methods
@@ -97,7 +97,7 @@ func (h *Handler) writePartialRecovery(ctx context.Context, c *gin.Context, clai
 				err = auth.ErrRecoveryPolicyUnavailable
 			}
 			if err != nil {
-				h.verifyDependencyFailed(c, claims.UserID, err)
+				h.verifyDependencyFailed(c, err)
 				return
 			}
 			body["phone_mfa"] = offer

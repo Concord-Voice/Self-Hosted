@@ -14,8 +14,6 @@ import (
 const accessHeader = "Cf-Access-Jwt-Assertion"
 const ctxAccessEmail = "cf_access_email"
 
-var errAbsent = errors.New("absent")
-
 // RequireCloudflareAccess rejects admin requests without a valid Cloudflare Access JWT.
 func RequireCloudflareAccess(v *accessVerifier, log *slog.Logger) gin.HandlerFunc {
 	if log == nil {
@@ -25,19 +23,19 @@ func RequireCloudflareAccess(v *accessVerifier, log *slog.Logger) gin.HandlerFun
 	return func(c *gin.Context) {
 		raw := c.GetHeader(accessHeader)
 		if raw == "" {
-			denyAccess(c, log, errAbsent)
+			denyAccess(c)
 			return
 		}
 		claims, err := v.Verify(raw)
 		if errors.Is(err, errJWKSUnavailable) {
 			// An outage of the key source is not a rejected credential: report it
 			// as 503 so operators and clients can tell the two apart.
-			log.Warn("admin: cf-access keys unavailable", "reason", errJWKSUnavailable.Error())
+			MarkNightwatchObservation(c, NightwatchObservation{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeFailure, Severity: securityevent.SeverityMedium, Reason: securityevent.ReasonDependencyUnavailable})
 			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": errJWKSUnavailable.Error()})
 			return
 		}
 		if err != nil {
-			denyAccess(c, log, err)
+			denyAccess(c)
 			return
 		}
 		c.Set(ctxAccessEmail, claims.Email)
@@ -45,11 +43,9 @@ func RequireCloudflareAccess(v *accessVerifier, log *slog.Logger) gin.HandlerFun
 	}
 }
 
-func denyAccess(c *gin.Context, log *slog.Logger, reason error) {
-	// All verifier sentinels intentionally collapse to one client and event
-	// decision. Unknown errors are also denied, so malformed infrastructure
-	// details never become part of the application event schema.
-	log.Warn("admin: cf-access assertion rejected", "reason", cloudflareAccessFailure(reason))
+func denyAccess(c *gin.Context) {
+	// All verifier failures intentionally collapse to one client and event
+	// decision, so malformed infrastructure details never enter the schema.
 	MarkNightwatchVerdict(c, NightwatchVerdict{EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, Reason: securityevent.ReasonCloudflareAccessDenied})
 	c.AbortWithStatus(http.StatusForbidden)
 }

@@ -560,8 +560,9 @@ func (h *Handler) SetDefaultMethodReader(read DefaultMethodReader) {
 
 // ChallengeDefaultMethod is the advisory default_method for a login, refresh
 // or SSO challenge offering these methods, or "" to omit the field. It never
-// fails a challenge: like the recovery-only hint, a failed read is logged and
-// the field left off. The value itself is never logged, because it is derived
+// fails a challenge: like the recovery-only hint, a failed read emits a
+// restricted dependency observation and the field is left off. The value itself
+// is never logged, because it is derived
 // from how recently each factor was used.
 func (h *Handler) ChallengeDefaultMethod(ctx context.Context, userID string, offered []string) string {
 	if h.defaultMethodReader == nil {
@@ -569,7 +570,12 @@ func (h *Handler) ChallengeDefaultMethod(ctx context.Context, userID string, off
 	}
 	method, err := h.defaultMethodReader(ctx, userID, offered)
 	if err != nil {
-		h.log.Error("Failed to read step-up factors", "error", err, "user_id", userID)
+		h.emitSecurityEvent(ctx, securityevent.Event{
+			EventType:  securityevent.EventDependency,
+			Outcome:    securityevent.OutcomeDegraded,
+			Severity:   securityevent.SeverityMedium,
+			ReasonCode: securityevent.ReasonDependencyUnavailable,
+		})
 		return ""
 	}
 	return method
@@ -1772,18 +1778,16 @@ return 0
 func (h *Handler) reserveLoginAttempt(ctx context.Context, email string) (bool, error) {
 	ok, err := ReserveLoginAttempt(ctx, h.redis, email)
 	if err != nil {
-		h.log.Error("login lockout: reserve attempt failed", "error", err)
 		return false, err
 	}
 	return ok, nil
 }
 
-// recordCheckedFailure is RecordCheckedFailure on the handler's client. A
-// Redis failure is logged and dropped here: the guess was already counted.
-func (h *Handler) recordCheckedFailure(ctx context.Context, email string) {
-	if err := RecordCheckedFailure(ctx, h.redis, email); err != nil {
-		h.log.Error("login lockout: record failure failed", "error", err)
-	}
+// recordCheckedFailure is RecordCheckedFailure on the handler's client.
+// The guess was already counted. The caller records a restricted dependency
+// observation if this best-effort counter update cannot complete.
+func (h *Handler) recordCheckedFailure(ctx context.Context, email string) error {
+	return RecordCheckedFailure(ctx, h.redis, email)
 }
 
 // recordFailedLogin counts a failure that was not reserved (for example an
@@ -1792,7 +1796,6 @@ func (h *Handler) recordCheckedFailure(ctx context.Context, email string) {
 // reserve; otherwise an outage would tell unknown emails from known ones.
 func (h *Handler) recordFailedLogin(ctx context.Context, email string) error {
 	if _, err := runLoginAttemptScript(ctx, h.redis, email, loginAttemptFail); err != nil {
-		h.log.Error("login lockout: record failure failed", "error", err)
 		return err
 	}
 	return nil
@@ -1800,10 +1803,8 @@ func (h *Handler) recordFailedLogin(ctx context.Context, email string) error {
 
 // clearLoginAttempts is ClearLoginAttempts on the handler's client. It leaves
 // a lock that a concurrent burst set in place (see the script's clear mode).
-func (h *Handler) clearLoginAttempts(ctx context.Context, email string) {
-	if err := ClearLoginAttempts(ctx, h.redis, email); err != nil {
-		h.log.Error("login lockout: clear attempts failed", "error", err)
-	}
+func (h *Handler) clearLoginAttempts(ctx context.Context, email string) error {
+	return ClearLoginAttempts(ctx, h.redis, email)
 }
 
 // Login handles user authentication
@@ -1846,11 +1847,9 @@ func (h *Handler) noMFAEnabledSince(userID string, seen sql.NullTime) LoginProof
 	return func(ctx context.Context, tx *sql.Tx) error {
 		var current sql.NullTime
 		if err := tx.QueryRowContext(ctx, `SELECT mfa_enabled_at FROM users WHERE id = $1`, userID).Scan(&current); err != nil {
-			h.log.Error("Failed to read MFA enablement time for a sign-in mint", "error", err, "user_id", userID)
 			return ErrMFAProofUnavailable
 		}
 		if mfaEnabledSince(seen, current) {
-			h.log.Warn("Sign-in mint refused: MFA was turned on during the sign-in", "user_id", userID)
 			return ErrMFARequired
 		}
 		return nil
@@ -1879,6 +1878,7 @@ func (h *Handler) verifyCredentials(ctx context.Context, c *gin.Context, email, 
 	// past the lockout check at the top of Login.
 	allowed, err := h.reserveLoginAttempt(ctx, email)
 	if err != nil {
+		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 		return false
 	}
@@ -1891,12 +1891,14 @@ func (h *Handler) verifyCredentials(ctx context.Context, c *gin.Context, email, 
 	}
 	valid, err := VerifyPassword(password, passwordHash)
 	if err != nil {
-		h.log.Error("Failed to verify password", "error", err)
+		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 		return false
 	}
 	if !valid {
-		h.recordCheckedFailure(ctx, email)
+		if err := h.recordCheckedFailure(ctx, email); err != nil {
+			h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
+		}
 		if !middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig()) {
 			return false
 		}
@@ -1922,7 +1924,7 @@ func (h *Handler) handleMFAChallenge(ctx context.Context, c *gin.Context, userID
 	// to an empty hint rather than blocking a login that can still proceed.
 	loginMethods, err := h.primaryLoginMethods(ctx, userID)
 	if err != nil {
-		h.log.Error("Failed to read MFA login methods", "error", err, "user_id", userID)
+		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 		return true
 	}
@@ -1931,11 +1933,11 @@ func (h *Handler) handleMFAChallenge(ctx context.Context, c *gin.Context, userID
 	}
 	allMethods, err := h.mfaChecker.GetEnabledMethods(ctx, userID)
 	if err != nil {
-		h.log.Error("Failed to read enabled MFA methods", "error", err, "user_id", userID)
+		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
 	}
 	challengeToken, jti, mfaErr := h.mfaChecker.GenerateLoginChallenge(ctx, userID, rememberMe, credEpoch, primaryAuthMethod)
 	if mfaErr != nil {
-		h.log.Error("Failed to generate MFA challenge", "error", mfaErr)
+		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 		return true
 	}
@@ -1944,21 +1946,19 @@ func (h *Handler) handleMFAChallenge(ctx context.Context, c *gin.Context, userID
 
 	offered, webauthnOptions, err := h.webAuthnLoginOffer(ctx, userID, jti, loginMethods)
 	if err != nil {
-		h.discardLoginChallenge(ctx, userID, jti)
+		h.discardLoginChallenge(ctx, jti)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAUnavailable})
 		return true
 	}
 	phoneOffer, offered, err := h.phoneChallengeOffer(ctx, userID, jti, offered, false)
 	if err != nil {
-		h.discardLoginChallenge(ctx, userID, jti)
-		h.log.Error("Failed to read phone MFA challenge offer", "error", err, "user_id", userID)
+		h.discardLoginChallenge(ctx, jti)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAUnavailable})
 		return true
 	}
 	// Recorded only once the challenge can be answered and is being sent.
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonChallengeRequired, AuthMethod: primaryAuthMethod, RouteTemplate: securityevent.RouteAuthLogin})
 
-	h.log.Info("MFA required for login", "user_id", userID, "methods", offered)
 	resp := gin.H{
 		"mfa_required":        true,
 		"mfa_challenge_token": challengeToken,
@@ -1999,11 +1999,12 @@ func (h *Handler) webAuthnLoginOffer(ctx context.Context, userID, jti string, me
 	if err == nil && opts != nil {
 		return methods, opts, nil
 	}
-	if err != nil {
-		h.log.Error("Failed to begin WebAuthn login", "user_id", userID, "error", err)
-	} else {
-		h.log.Warn("WebAuthn is a login method but no key is registered", "user_id", userID)
-	}
+	h.emitSecurityEvent(ctx, securityevent.Event{
+		EventType:  securityevent.EventDependency,
+		Outcome:    securityevent.OutcomeDegraded,
+		Severity:   securityevent.SeverityMedium,
+		ReasonCode: securityevent.ReasonDependencyUnavailable,
+	})
 	offered := make([]string, 0, len(methods))
 	for _, m := range methods {
 		if m != "webauthn" {
@@ -2035,13 +2036,10 @@ func resolveRememberMe(req *LoginRequest) bool {
 func (h *Handler) handlePasswordLoginDisabled(ctx context.Context, c *gin.Context, userID string) {
 	providers, perr := h.listSSOProviders(ctx, userID)
 	if perr != nil {
-		h.log.Error("Failed to list SSO providers", "error", perr, "user_id", userID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "sso_provider_lookup_failed"})
 		return
 	}
 	if len(providers) == 0 {
-		h.log.Error("Login dead-end: password disabled but no SSO identities linked",
-			"user_id", userID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "sso_account_misconfigured"})
 		return
 	}
@@ -2067,6 +2065,7 @@ func (h *Handler) Login(c *gin.Context) {
 	user, loginEpoch, mfaSeen, err := h.lookupUserForLogin(req.Email)
 	if err == sql.ErrNoRows {
 		if h.recordFailedLogin(ctx, req.Email) != nil {
+			h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 			return
 		}
@@ -2078,7 +2077,6 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		h.log.Error("Failed to fetch user", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 		return
 	}
@@ -2105,7 +2103,9 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
-	h.clearLoginAttempts(ctx, req.Email)
+	if err := h.clearLoginAttempts(ctx, req.Email); err != nil {
+		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
+	}
 	rememberMe := resolveRememberMe(&req)
 
 	passkeyVerified := false
@@ -2146,7 +2146,6 @@ func (h *Handler) CompleteLoginWithProof(c *gin.Context, userID string, remember
 func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, expectedEpoch string, primaryAuthMethod securityevent.AuthMethod, proof LoginProofValidator) bool {
 	primaryAuthMethod, valid := loginPrimaryAuthMethod(primaryAuthMethod)
 	if !valid {
-		h.log.Warn("Login mint refused: invalid primary authentication method")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
 		return false
 	}
@@ -2169,7 +2168,6 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 	tier := h.entCache.GetTier(ctx, userID)
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		h.log.Error("Failed to begin login mint tx", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 		return false
 	}
@@ -2195,7 +2193,6 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 		&user.EmailVerified, &user.AgeVerified, &user.MFASetupRequired,
 		&user.CreatedAt, &user.UpdatedAt, &user.PasswordLoginDisabled, &user.Disabled, &credEpoch,
 	); err != nil {
-		h.log.Error("Failed to lock user for login mint", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 		return false
 	}
@@ -2209,7 +2206,6 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 	// under. A claimless (pre-#2418) challenge presents "" and is refused for any
 	// user who has rotated — fail closed. Log the outcome only, never epoch values.
 	if err := credepoch.MatchEpoch(credEpoch, expectedEpoch); err != nil {
-		h.log.Warn("Login mint refused: credential epoch superseded", "user_id", userID)
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventCredentialEpoch, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonCredentialEpochMismatch})
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
 		return false
@@ -2236,7 +2232,6 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 		`SELECT user_id, wrapped_private_key, key_derivation_salt, key_version, key_derivation_alg
 		 FROM user_keys WHERE user_id = $1`, userID,
 	).Scan(&keys.UserID, &keys.WrappedPrivateKey, &keys.KeyDerivationSalt, &keys.KeyVersion, &keys.KeyDerivationAlg); err != nil {
-		h.log.Error("Failed to fetch user keys", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 		return false
 	}
@@ -2265,7 +2260,6 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 	}
 	accessToken, err := prepared.Sign(h.jwtSecret)
 	if err != nil {
-		h.log.Error(errMsgFailedAccessToken, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 		return false
 	}
@@ -2273,7 +2267,6 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 	// Generate refresh token (random, 30 days)
 	refreshToken, err := GenerateRefreshToken()
 	if err != nil {
-		h.log.Error(errMsgFailedRefreshToken, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 		return false
 	}
@@ -2282,18 +2275,11 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 	tokenHash := HashRefreshToken(refreshToken)
 	expiresAt := time.Now().Add(30 * 24 * time.Hour)
 
-	h.log.Info("CompleteLogin: storing refresh token",
-		"request_id", c.GetString(middleware.RequestIDContextKey),
-		"remember_me", rememberMe,
-		"user_id", userID,
-	)
-
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO refresh_tokens (id, user_id, token_hash, device_name, ip_address, user_agent, expires_at, remember_me, machine_id)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 		tokenID, userID, tokenHash, deviceName, ipAddress, userAgent, expiresAt, rememberMe, nilIfEmpty(machineID),
 	); err != nil {
-		h.log.Error("Failed to store refresh token", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 		return false
 	}
@@ -2317,8 +2303,6 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 	// let any account holder there fail, sign in and repeat without a ban. It
 	// decays with its window.
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonAuthenticationSucceeded, AuthMethod: primaryAuthMethod, RouteTemplate: securityevent.RouteAuthLogin})
-
-	h.log.Info("User logged in (MFA verified)", "user_id", userID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"access_token":  accessToken,
@@ -2363,7 +2347,6 @@ func (h *Handler) Refresh(c *gin.Context) {
 	}
 
 	tokenHash := HashRefreshToken(refreshToken)
-	h.log.Info("Refresh attempt", "request_id", c.GetString(middleware.RequestIDContextKey))
 
 	token, err := h.fetchActiveRefreshToken(tokenHash)
 	if err != nil {
@@ -2445,7 +2428,7 @@ func (h *Handler) fetchActiveRefreshToken(tokenHash string) (models.RefreshToken
 // Includes replay detection and grace period recovery.
 func (h *Handler) handleRefreshTokenNotFound(c *gin.Context, err error, tokenHash string) {
 	if err != sql.ErrNoRows {
-		h.log.Error("Failed to fetch refresh token", "error", err)
+		h.log.Error("Refresh token lookup failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
 	}
@@ -2455,8 +2438,7 @@ func (h *Handler) handleRefreshTokenNotFound(c *gin.Context, err error, tokenHas
 		return
 	}
 
-	h.log.Warn("Refresh token not found in database (not active, not revoked)",
-		"request_id", c.GetString(middleware.RequestIDContextKey))
+	h.log.Warn("Refresh token not active")
 	c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidRefreshToken})
 }
 
@@ -2491,7 +2473,7 @@ func (h *Handler) attemptGracePeriodRecovery(c *gin.Context, tokenHash string) b
 		return false
 	}
 	if revokeErr != nil {
-		h.log.Error("Grace recovery lookup failed", "error", revokeErr)
+		h.log.Error("Refresh grace recovery lookup failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return true
 	}
@@ -2524,8 +2506,6 @@ func (h *Handler) attemptGracePeriodRecovery(c *gin.Context, tokenHash string) b
 		// handleGracePeriodRefresh's transaction. No separate SELECT-then-act
 		// pre-check here — that was the exact non-atomic pattern this work closes,
 		// and a disable committing before the tx's locked read yields a 403 there.
-		h.log.Info("Refresh token replay within grace period, recovering session",
-			"user_id", revokedUserID, "revoked_ago_ms", time.Since(revokedAt).Milliseconds())
 		h.handleGracePeriodRefresh(c, revokedUserID, revokedTokenID, graceReplayProof{})
 		return true
 	}
@@ -2537,11 +2517,7 @@ func (h *Handler) attemptGracePeriodRecovery(c *gin.Context, tokenHash string) b
 		// positive. Outside the window remains a loud refusal.
 		//
 		// Fields deliberately exclude IP and User-Agent (observability principle 2).
-		h.log.Info("Grace replay refused: no known signal to corroborate",
-			"request_id", c.GetString(middleware.RequestIDContextKey),
-			"user_id", revokedUserID,
-			"failure_class", "no_known_signal",
-			"revoked_ago_ms", time.Since(revokedAt).Milliseconds())
+		h.log.Info("Refresh grace replay refused without corroborating signal", "failure_class", "no_known_signal")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidRefreshToken})
 		return true
 	}
@@ -2550,11 +2526,6 @@ func (h *Handler) attemptGracePeriodRecovery(c *gin.Context, tokenHash string) b
 	//
 	// same_ip and same_ua report actual known matches; an absent stored signal
 	// passes the gate but is not reported as a match.
-	h.log.Warn("Refresh token replay detected, stale token replayed",
-		"request_id", c.GetString(middleware.RequestIDContextKey),
-		"user_id", revokedUserID,
-		"same_ip", ipKnown && ipOk, "same_ua", uaKnown && uaOk,
-		"revoked_ago_ms", time.Since(revokedAt).Milliseconds())
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventSession, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonRefreshReplay, AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh})
 	c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidRefreshToken})
 	return true
@@ -2619,14 +2590,13 @@ func (h *Handler) checkMachineIDTheft(c *gin.Context, token models.RefreshToken,
 // handleTokenTheft handles the case where both machine ID and IP differ — high risk token theft.
 // Always returns true (response is written).
 func (h *Handler) handleTokenTheft(c *gin.Context, token models.RefreshToken) bool {
-	h.log.Error("TOKEN THEFT DETECTED: machine and IP mismatch", "user_id", token.UserID)
 	releaseLocalDeny := middleware.HoldLocalTokenTheftPending(token.UserID)
 
 	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), tokenTheftEnqueueTimeout)
 	defer cancel()
 	queuedInDB, queueErr := queueTokenTheftRevocation(revokeCtx, h.db, h.redis, token.UserID, h.recoveryWatchClient)
 	if queueErr != nil {
-		h.log.Error("Failed to persist pending token theft revocation", "error", queueErr, "user_id", token.UserID)
+		h.log.Error("Token theft revocation persistence failed")
 	}
 	if queuedInDB || queueErr == nil {
 		releaseLocalDeny()
@@ -2636,13 +2606,13 @@ func (h *Handler) handleTokenTheft(c *gin.Context, token models.RefreshToken) bo
 		processCtx, cancelProcess := context.WithTimeout(revokeCtx, 2*time.Second)
 		defer cancelProcess()
 		if err := ProcessTokenTheftRevocation(processCtx, h.db, h.redis, token.UserID, h.recoveryWatchClient); err != nil {
-			h.log.Error("Failed to revoke refresh tokens after token theft", "error", err, "user_id", token.UserID)
+			h.log.Error("Token theft session revocation failed")
 			h.retryTokenTheftRecovery(token.UserID, false)
 		} else {
 			revocationComplete = true
 		}
 	} else if queueErr == nil {
-		h.log.Warn("Token theft revocation deferred to Redis fallback", "user_id", token.UserID)
+		h.log.Warn("Token theft revocation deferred")
 	} else {
 		h.retryTokenTheftRecovery(token.UserID, true, releaseLocalDeny)
 	}
@@ -2710,7 +2680,7 @@ func (h *Handler) runTokenTheftRecoveryRetries(userID string) {
 			h.theftRetryMu.Unlock()
 			continue
 		}
-		h.log.Error("Token theft recovery retry failed", "error", err, "user_id", userID)
+		h.log.Error("Token theft recovery retry failed")
 		time.Sleep(time.Second)
 	}
 }
@@ -2733,16 +2703,16 @@ func (h *Handler) retryTokenTheftRecoveryOnce(ctx context.Context, userID string
 
 func (h *Handler) rejectTheftBlockedRefresh(c *gin.Context, userID string) bool {
 	if h.redis == nil {
-		h.log.Error("Refresh rejected because token theft block is unavailable", "user_id", userID)
+		h.log.Error("Refresh token-theft block unavailable")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return true
 	}
 	if err := middleware.CheckTokenTheftBlocked(c.Request.Context(), h.redis, h.db, userID); err != nil {
 		if errors.Is(err, middleware.ErrTokenTheftRevocationPending) {
-			h.log.Warn("Refresh rejected by token theft block", "error", err, "user_id", userID)
+			h.log.Warn("Refresh rejected by token-theft block")
 			c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidRefreshToken})
 		} else {
-			h.log.Error("Refresh rejected because token theft recovery store failed", "error", err, "user_id", userID)
+			h.log.Error("Refresh token-theft recovery store failed")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		}
 		return true
@@ -2761,7 +2731,7 @@ func (h *Handler) rejectPendingTheftInRefreshTx(c *gin.Context, tx *sql.Tx, user
 	if err := tx.QueryRowContext(c.Request.Context(),
 		`SELECT EXISTS (SELECT 1 FROM token_theft_pending_revocations WHERE user_id = $1)`, userID,
 	).Scan(&pending); err != nil {
-		h.log.Error("Refresh pending theft check failed", "error", err, "user_id", userID)
+		h.log.Error("Refresh pending token-theft check failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return true
 	}
@@ -2777,7 +2747,7 @@ func (h *Handler) rejectPendingTheftInRefreshTx(c *gin.Context, tx *sql.Tx, user
 	defer cancel()
 	exists, err := h.redis.Exists(checkCtx, middleware.TokenTheftBlockedKey(userID)).Result()
 	if err != nil {
-		h.log.Error("Refresh theft marker check failed", "error", err, "user_id", userID)
+		h.log.Error("Refresh token-theft marker check failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return true
 	}
@@ -2792,26 +2762,24 @@ func (h *Handler) rejectPendingTheftInRefreshTx(c *gin.Context, tx *sql.Tx, user
 // Returns true if the response was written (MFA challenge sent), false to allow.
 func (h *Handler) handleSuspiciousMachineID(c *gin.Context, token models.RefreshToken) bool {
 	if h.mfaChecker == nil {
-		h.log.Warn("Refresh from different machine_id but same IP (no MFA: allowing)",
-			"user_id", token.UserID)
+		h.log.Warn("Suspicious refresh allowed without available MFA")
 		return false
 	}
 
 	ctx := c.Request.Context()
 	loginMethods, loginMethodsErr := h.nonPrimaryLoginMethods(ctx, token.UserID)
 	if loginMethodsErr != nil {
-		h.log.Error("Failed to read MFA login methods for suspicious refresh", "error", loginMethodsErr, "user_id", token.UserID)
+		h.log.Error("Suspicious refresh MFA login-method lookup failed")
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return true
 	}
 	if len(loginMethods) == 0 {
-		h.log.Warn("Refresh from different machine_id but same IP (no MFA: allowing)",
-			"user_id", token.UserID)
+		h.log.Warn("Suspicious refresh allowed without eligible MFA")
 		return false
 	}
 	if _, methodsErr := h.mfaChecker.GetEnabledMethods(ctx, token.UserID); methodsErr != nil {
-		h.log.Error("Failed to read MFA methods for suspicious refresh", "error", methodsErr, "user_id", token.UserID)
+		h.log.Error("Suspicious refresh MFA method lookup failed")
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return true
@@ -2824,26 +2792,24 @@ func (h *Handler) handleSuspiciousMachineID(c *gin.Context, token models.Refresh
 	// the read failure here is the honest, debuggable outcome.
 	suspiciousEpoch, epochErr := h.readCredentialEpoch(ctx, token.UserID)
 	if epochErr != nil {
-		h.log.Error("Failed to read credential epoch for suspicious-refresh challenge",
-			"error", epochErr, "user_id", token.UserID)
+		h.log.Error("Suspicious refresh credential-epoch lookup failed")
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return true
 	}
 	challengeToken, jti, mfaErr := h.mfaChecker.GenerateLoginChallenge(ctx, token.UserID, token.RememberMe, suspiciousEpoch, securityevent.AuthSession)
 	if mfaErr != nil {
-		h.log.Error("Failed to generate suspicious refresh MFA challenge", "error", mfaErr)
+		h.log.Error("Suspicious refresh MFA challenge generation failed")
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return true
 	}
 
-	h.log.Warn("Suspicious refresh: different machine_id, same IP — MFA required",
-		"user_id", token.UserID)
+	h.log.Warn("Suspicious refresh requires MFA")
 
 	resp, respErr := h.buildMFAChallengeResponse(ctx, "suspicious_session_mfa", "Session verification required", challengeToken, token.UserID, jti)
 	if respErr != nil {
-		h.log.Error("Failed to build suspicious refresh MFA challenge", "error", respErr)
+		h.log.Error("Suspicious refresh MFA challenge response failed")
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return true
@@ -2873,7 +2839,7 @@ func (h *Handler) preMFASessionLock(c *gin.Context, token models.RefreshToken, c
 	// Only older sessions need a method supported by the upgrade challenge.
 	var mfaEnabledAt sql.NullTime
 	if err := h.db.QueryRowContext(ctx, `SELECT mfa_enabled_at FROM users WHERE id = $1`, token.UserID).Scan(&mfaEnabledAt); err != nil {
-		return mfaEnabledAt, h.failPreMFASessionLock(c, "Failed to read MFA enablement time for pre-MFA session", err, token.UserID)
+		return mfaEnabledAt, h.failPreMFASessionLock(c)
 	}
 	if !mfaEnabledAt.Valid || !token.CreatedAt.Before(mfaEnabledAt.Time) {
 		return mfaEnabledAt, false
@@ -2881,42 +2847,38 @@ func (h *Handler) preMFASessionLock(c *gin.Context, token models.RefreshToken, c
 
 	loginMethods, err := h.nonPrimaryLoginMethods(ctx, token.UserID)
 	if err != nil {
-		return mfaEnabledAt, h.failPreMFASessionLock(c, "Failed to read MFA login methods for pre-MFA session", err, token.UserID)
+		return mfaEnabledAt, h.failPreMFASessionLock(c)
 	}
 	if len(loginMethods) == 0 {
 		return mfaEnabledAt, false
 	}
 	if !challenge {
-		h.log.Info("Grace recovery refused: session predates MFA",
-			"request_id", c.GetString(middleware.RequestIDContextKey),
-			"user_id", token.UserID,
-			"failure_class", "pre_mfa_session")
+		h.log.Info("Refresh grace recovery refused for pre-MFA session")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidRefreshToken})
 		return mfaEnabledAt, true
 	}
 	bypassKey := MFAUpgradeBypassKey(token.UserID, token.ID)
 	bypass, err := h.redis.GetDel(ctx, bypassKey).Result()
 	if err != nil && !errors.Is(err, redis.Nil) {
-		return mfaEnabledAt, h.failPreMFASessionLock(c, "Failed to consume pre-MFA session bypass", err, token.UserID)
+		return mfaEnabledAt, h.failPreMFASessionLock(c)
 	}
 	if bypass == MFAUpgradeBypassValue(mfaEnabledAt.Time) {
-		h.log.Info("Pre-MFA session bypass consumed", "user_id", token.UserID)
+		h.log.Info("Pre-MFA session bypass consumed")
 		return mfaEnabledAt, false
 	}
 
 	challengeToken, jti, mfaErr := h.mfaChecker.GenerateUpgradeChallenge(ctx, token.UserID, token.ID)
 	if mfaErr != nil {
-		return mfaEnabledAt, h.failPreMFASessionLock(c, "Failed to generate pre-MFA session challenge", mfaErr, token.UserID)
+		return mfaEnabledAt, h.failPreMFASessionLock(c)
 	}
 
-	h.log.Info("Pre-MFA session requires MFA verification",
-		"user_id", token.UserID, "session_created", token.CreatedAt, "mfa_enabled_at", mfaEnabledAt.Time)
+	h.log.Info("Pre-MFA session requires MFA verification")
 
 	resp, respErr := h.buildMFAChallengeResponse(ctx, "mfa_upgrade_required",
 		"This session was created before MFA was enabled. Please verify your identity.",
 		challengeToken, token.UserID, jti)
 	if respErr != nil {
-		return mfaEnabledAt, h.failPreMFASessionLock(c, "Failed to build pre-MFA session challenge", respErr, token.UserID)
+		return mfaEnabledAt, h.failPreMFASessionLock(c)
 	}
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonChallengeRequired, AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh})
 	c.JSON(http.StatusForbidden, resp)
@@ -2944,16 +2906,15 @@ func MFAChallengeRememberMeKey(jti string) string {
 
 // discardLoginChallenge removes the state GenerateLoginChallenge stored for a
 // challenge that will not be sent. It is best-effort: the key expires with the
-// challenge, so a failed delete only leaves it until then. The key embeds the
-// JTI, so only user_id is logged.
-func (h *Handler) discardLoginChallenge(ctx context.Context, userID, jti string) {
+// challenge, so a failed delete only leaves it until then. Its warning contains
+// no request, account, or challenge data.
+func (h *Handler) discardLoginChallenge(ctx context.Context, jti string) {
 	if err := h.redis.Del(ctx, MFAChallengeRememberMeKey(jti)).Err(); err != nil {
-		h.log.Warn("Failed to discard an unsent MFA login challenge", "user_id", userID)
+		h.log.Warn("Unsent MFA login challenge cleanup failed")
 	}
 }
 
-func (h *Handler) failPreMFASessionLock(c *gin.Context, message string, err error, userID string) bool {
-	h.log.Error(message, "error", err, "user_id", userID)
+func (h *Handler) failPreMFASessionLock(c *gin.Context) bool {
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh})
 	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 	return true
@@ -2978,7 +2939,7 @@ func (h *Handler) buildMFAChallengeResponse(ctx context.Context, errorCode, mess
 	// loginMethods is load-bearing for the response — an empty list is the hard-stuck bug.
 	loginMethods, err := h.nonPrimaryLoginMethods(ctx, userID)
 	if err != nil {
-		h.log.Error("Failed to read MFA login methods", "error", err, "user_id", userID)
+		h.log.Error("MFA login-method lookup failed")
 		return nil, fmt.Errorf("read MFA login methods: %w", err)
 	}
 	if len(loginMethods) == 0 {
@@ -2987,7 +2948,7 @@ func (h *Handler) buildMFAChallengeResponse(ctx context.Context, errorCode, mess
 	// allMethods only feeds the recovery-only hint, so it degrades to an empty hint.
 	allMethods, err := h.mfaChecker.GetEnabledMethods(ctx, userID)
 	if err != nil {
-		h.log.Error("Failed to read enabled MFA methods", "error", err, "user_id", userID)
+		h.log.Error("MFA enabled-method lookup failed")
 	}
 
 	offered, webauthnOptions, err := h.webAuthnLoginOffer(ctx, userID, jti, loginMethods)
@@ -3054,7 +3015,7 @@ func (h *Handler) rejudgeAfterMFAEnabled(c *gin.Context, tx *sql.Tx, token model
 func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, requestMachineID string, mfaSeen sql.NullTime) {
 	newRefreshToken, err := GenerateRefreshToken()
 	if err != nil {
-		h.log.Error(errMsgFailedRefreshToken, "error", err)
+		h.log.Error("Refresh token generation failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
 	}
@@ -3072,9 +3033,6 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 	if propagatedMachineID == "" {
 		propagatedMachineID = token.MachineID
 	}
-	h.log.Info("Refresh: rotating token",
-		"request_id", c.GetString(middleware.RequestIDContextKey),
-		"user_id", token.UserID, "remember_me", token.RememberMe)
 
 	// #2201 (Codex #2397 review): serialize this rotation against a concurrent
 	// destructive credential reset. One transaction: lock the user row
@@ -3088,7 +3046,7 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 	tier := h.entCache.GetTier(ctx, token.UserID)
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		h.log.Error("Failed to begin refresh rotation tx", "error", err)
+		h.log.Error("Refresh rotation transaction start failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
 	}
@@ -3105,7 +3063,7 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 	if err := tx.QueryRowContext(ctx,
 		`SELECT email_verified, credential_epoch, disabled, mfa_enabled_at FROM users WHERE id = $1`, token.UserID,
 	).Scan(&refreshEmailVerified, &refreshCredEpoch, &disabled, &mfaEnabledAt); err != nil {
-		h.log.Error("Failed to lock user for refresh rotation", "error", err, "user_id", token.UserID)
+		h.log.Error("Refresh rotation user lock failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
 	}
@@ -3158,7 +3116,7 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 			c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgRefreshFailed})
 			return
 		}
-		h.log.Error("Failed to revoke old refresh token", "error", err)
+		h.log.Error("Refresh token revocation failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
 	}
@@ -3170,7 +3128,7 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 		c.ClientIP(), truncateUserAgent(c.GetHeader(headerUserAgent)),
 		newExpiry, token.RememberMe, nilIfEmpty(propagatedMachineID), token.ID,
 	); err != nil {
-		h.log.Error("Failed to store new refresh token", "error", err)
+		h.log.Error("Refresh token storage failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
 	}
@@ -3209,7 +3167,7 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 	tier := h.entCache.GetTier(ctx, userID)
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		h.log.Error("Failed to begin grace recovery tx", "error", err)
+		h.log.Error("Refresh grace recovery transaction start failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
 	}
@@ -3228,7 +3186,7 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 	if err := tx.QueryRowContext(ctx,
 		`SELECT email_verified, credential_epoch, disabled, mfa_enabled_at FROM users WHERE id = $1`, userID,
 	).Scan(&graceEmailVerified, &graceCredEpoch, &disabled, &mfaEnabledAt); err != nil {
-		h.log.Error("Failed to lock user for grace recovery", "error", err, "user_id", userID)
+		h.log.Error("Refresh grace recovery user lock failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
 	}
@@ -3271,14 +3229,13 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		// No live successor in this lineage — nothing to recover; stale replay.
-		h.log.Warn("Grace period replay but no live successor in lineage",
-			"user_id", userID)
+		h.log.Warn("Refresh grace recovery has no live successor")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidRefreshToken})
 		return
 	}
 	if err != nil {
 		// A real query/DB error must be observable, not collapsed into a 401.
-		h.log.Error("Grace recovery successor lookup failed", "error", err, "user_id", userID)
+		h.log.Error("Refresh grace recovery successor lookup failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
 	}
@@ -3323,7 +3280,7 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 		return
 	}
 	if revokeErr != nil {
-		h.log.Error("Failed to revoke successor during grace recovery", "error", revokeErr)
+		h.log.Error("Refresh grace recovery successor revocation failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
 	}
@@ -3331,7 +3288,7 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 	// Mint the fresh successor', chaining lineage to the token it replaces (D1).
 	newRefreshToken, err := GenerateRefreshToken()
 	if err != nil {
-		h.log.Error("Failed to generate refresh token during grace recovery", "error", err)
+		h.log.Error("Refresh grace recovery token generation failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
 	}
@@ -3360,7 +3317,7 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 		c.ClientIP(), truncateUserAgent(c.GetHeader(headerUserAgent)),
 		newExpiry, successor.RememberMe, nilIfEmpty(graceMachineID), successor.ID,
 	); err != nil {
-		h.log.Error("Failed to store new refresh token during grace recovery", "error", err)
+		h.log.Error("Refresh grace recovery token storage failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
 	}
@@ -3371,9 +3328,6 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 	}
 
 	SetRefreshCookie(c, newRefreshToken, cookieMaxAge)
-
-	h.log.Info("Session recovered via grace period refresh",
-		"user_id", userID)
 
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventSession, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonRefreshRotated, AuthMethod: securityevent.AuthSession, RouteTemplate: securityevent.RouteAuthRefresh})
 	c.JSON(http.StatusOK, gin.H{
@@ -3423,29 +3377,29 @@ func (h *Handler) triggerTheftKeyRevocations(userID string) {
 		userID,
 	)
 	if err != nil {
-		h.log.Error("Failed to query channels for theft key revocation", "error", err, "user_id", userID)
+		h.log.Error("Token theft key-revocation channel lookup failed")
 		return
 	}
 	defer func() {
 		if closeErr := rows.Close(); closeErr != nil {
-			h.log.Error("Failed to close channels for theft key revocation", "error", closeErr, "user_id", userID)
+			h.log.Error("Token theft key-revocation channel cursor close failed")
 		}
 	}()
 	channelIDs := make([]string, 0)
 	for rows.Next() {
 		var channelID string
 		if err := rows.Scan(&channelID); err != nil {
-			h.log.Error("Failed to scan channel for theft key revocation", "error", err)
+			h.log.Error("Token theft key-revocation channel scan failed")
 			return
 		}
 		channelIDs = append(channelIDs, channelID)
 	}
 	if err := rows.Err(); err != nil {
-		h.log.Error("Failed to list channels for theft key revocation", "error", err, "user_id", userID)
+		h.log.Error("Token theft key-revocation channel iteration failed")
 		return
 	}
 	if err := rows.Close(); err != nil {
-		h.log.Error("Failed to close channels for theft key revocation", "error", err, "user_id", userID)
+		h.log.Error("Token theft key-revocation channel cursor close failed")
 		return
 	}
 
@@ -3459,13 +3413,12 @@ func (h *Handler) triggerTheftKeyRevocations(userID string) {
 		}
 	}
 
-	h.log.Info("Key revocations triggered for theft detection", "user_id", userID)
 }
 
 func (h *Handler) recordTheftKeyRevocation(userID, channelID string) (*keyrotation.Rotation, error) {
 	tx, err := h.db.BeginTx(context.Background(), nil)
 	if err != nil {
-		h.log.Error("Failed to begin theft key revocation", "error", err, "channel_id", channelID)
+		h.log.Error("Token theft key-revocation transaction start failed")
 		return nil, err
 	}
 	rotation, err := keyrotation.RecordKeyRevocationTx(
@@ -3477,9 +3430,9 @@ func (h *Handler) recordTheftKeyRevocation(userID, channelID string) (*keyrotati
 	}
 	if err != nil {
 		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			h.log.Error("Failed to rollback theft key revocation", "error", rbErr, "channel_id", channelID)
+			h.log.Error("Token theft key-revocation rollback failed")
 		}
-		h.log.Error("Failed to record key revocation for theft", "error", err, "channel_id", channelID)
+		h.log.Error("Token theft key-revocation record failed")
 		return nil, err
 	}
 	return rotation, nil

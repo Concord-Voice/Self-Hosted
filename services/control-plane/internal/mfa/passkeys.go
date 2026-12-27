@@ -20,6 +20,14 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+func (h *Handler) passkeyDependencyFailed(c *gin.Context) {
+	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable})
+}
+
+func (h *Handler) passkeyDenied(c *gin.Context) {
+	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonChallengeInvalid, AuthMethod: securityevent.AuthWebAuthn})
+}
+
 const (
 	redisKeyPasskeyLoginSession = "passkey_login:%s" // #nosec G101 -- Redis key prefix, not a credential
 	redisKeyPasskeyTokenUsed    = "passkey_login_token_used:%s"
@@ -42,7 +50,7 @@ func (h *Handler) PasskeyLoginBegin(c *gin.Context) {
 		webauthn.WithUserVerification(protocol.VerificationRequired),
 	)
 	if err != nil {
-		h.log.Error("Passkey BeginDiscoverableLogin failed", "error", err)
+		h.passkeyDependencyFailed(c)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartPasskey})
 		return
 	}
@@ -50,14 +58,14 @@ func (h *Handler) PasskeyLoginBegin(c *gin.Context) {
 	challengeID := uuid.NewString()
 	sessionJSON, err := json.Marshal(session)
 	if err != nil {
-		h.log.Error("Failed to encode passkey login session", "error", err)
+		h.passkeyDependencyFailed(c)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartPasskey})
 		return
 	}
 
 	ctx := c.Request.Context()
 	if err := h.redis.Set(ctx, fmt.Sprintf(redisKeyPasskeyLoginSession, challengeID), sessionJSON, passkeyLoginSessionTTL).Err(); err != nil {
-		h.log.Error("Failed to store passkey login session", "error", err)
+		h.passkeyDependencyFailed(c)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgFailedStartPasskey})
 		return
 	}
@@ -114,17 +122,17 @@ func (h *Handler) PasskeyLoginFinish(c *gin.Context) {
 		req.Credential,
 	)
 	if err != nil || resolved.webUser == nil {
-		h.log.Warn("Passkey assertion failed", "error", err)
+		h.passkeyDenied(c)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgPasskeyVerifyFailed})
 		return
 	}
 	if !parsed.Response.AuthenticatorData.Flags.HasUserVerified() {
-		h.log.Warn("Passkey assertion lacked user verification", "user_id", resolved.userID)
+		h.passkeyDenied(c)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "User verification is required for passkey sign-in"})
 		return
 	}
 	if credential.Authenticator.CloneWarning {
-		h.log.Warn("Passkey clone warning", "user_id", resolved.userID)
+		h.passkeyDenied(c)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgPasskeyVerifyFailed})
 		return
 	}
@@ -140,12 +148,11 @@ func (h *Handler) loadPasskeyLoginSession(ctx context.Context, c *gin.Context, c
 		return session, false
 	}
 	if err != nil {
-		h.log.Error("Failed to consume passkey login session", "error", err)
+		h.passkeyDependencyFailed(c)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Authentication temporarily unavailable"})
 		return session, false
 	}
 	if err := json.Unmarshal(sessionJSON, &session); err != nil {
-		h.log.Error("Failed to decode passkey login session", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInvalidSessionData})
 		return session, false
 	}
@@ -198,12 +205,12 @@ func (h *Handler) buildPasskeyDiscoverableHandler(ctx context.Context, resolved 
 func (h *Handler) completePasskeyAssertion(ctx context.Context, c *gin.Context, resolved *passkeyResolvedUser, credential *webauthn.Credential, parsed *protocol.ParsedCredentialAssertionData) {
 	advanced, err := h.advanceWebAuthnSignCount(ctx, resolved.userID, resolved.webUser, credential)
 	if err != nil {
-		h.log.Error("Failed to update passkey sign count", "error", err, "user_id", resolved.userID)
+		h.passkeyDependencyFailed(c)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgPasskeyVerifyFailed})
 		return
 	}
 	if !advanced {
-		h.log.Warn("Passkey counter did not advance", "user_id", resolved.userID)
+		h.passkeyDenied(c)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgPasskeyVerifyFailed})
 		return
 	}
@@ -216,7 +223,7 @@ func (h *Handler) completePasskeyAssertion(ctx context.Context, c *gin.Context, 
 
 	passkeyToken, err := h.mintPasskeyLoginToken(resolved.userID, resolved.epoch)
 	if err != nil {
-		h.log.Error("Failed to mint passkey login token", "error", err, "user_id", resolved.userID)
+		h.passkeyDependencyFailed(c)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to complete passkey sign-in"})
 		return
 	}

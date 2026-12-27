@@ -2,33 +2,36 @@ package middleware_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestLoggerLogsRoutePatternNotBearerCode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	var buf bytes.Buffer
 	router := gin.New()
-	router.Use(middleware.RequestID(), middleware.Logger(logger.NewWithWriter(&buf)))
+	router.Use(middleware.RequestID(), middleware.Logger(logger.NewJSON(&buf)))
 	router.GET("/invites/:code/preview", func(c *gin.Context) { c.Status(http.StatusOK) })
 
 	req := httptest.NewRequest(http.MethodGet, "/invites/BEARERCODE123/preview", nil)
 	req.Header.Set(middleware.RequestIDHeader, "req-abc")
 	router.ServeHTTP(httptest.NewRecorder(), req)
 
-	out := buf.String()
-	assert.Contains(t, out, "path=/invites/:code/preview")
-	assert.NotContains(t, out, "BEARERCODE123", "the concrete path carries the bearer code (CWE-532)")
-	assert.Contains(t, out, "method=GET")
-	assert.Contains(t, out, "status=200")
-	assert.Contains(t, out, "request_id=req-abc")
+	records := requestLogRecords(t, &buf)
+	require.Len(t, records, 1)
+	assertRequestLogRecord(t, records[0], "/invites/:code/preview", "2xx")
+	assert.NotContains(t, buf.String(), "BEARERCODE123", "the concrete path carries the bearer code (CWE-532)")
+	assert.NotContains(t, buf.String(), "req-abc", "request IDs must stay on the wire, not in routine output")
 }
 
 // An unmatched request is not a refused one: CORS answers every preflight 204
@@ -40,7 +43,7 @@ func TestLoggerNeverLogsAnUnmatchedPath(t *testing.T) {
 	router := gin.New()
 	router.Use(
 		middleware.RequestID(),
-		middleware.Logger(logger.NewWithWriter(&buf)),
+		middleware.Logger(logger.NewJSON(&buf)),
 		middleware.CORS([]string{"https://app.example"}),
 	)
 	router.GET("/invites/:code/preview", func(c *gin.Context) { c.Status(http.StatusOK) })
@@ -51,11 +54,38 @@ func TestLoggerNeverLogsAnUnmatchedPath(t *testing.T) {
 	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodHead, "/invites/HEADCODE/icon", nil))
 	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/nope/MISSCODE", nil))
 
-	out := buf.String()
-	assert.Contains(t, out, "method=OPTIONS path=<unmatched> status=204")
-	assert.Contains(t, out, "method=HEAD path=<unmatched> status=404")
-	assert.Contains(t, out, "method=GET path=<unmatched> status=404")
+	records := requestLogRecords(t, &buf)
+	require.Len(t, records, 3)
+	assertRequestLogRecord(t, records[0], "<unmatched>", "2xx")
+	assertRequestLogRecord(t, records[1], "<unmatched>", "4xx")
+	assertRequestLogRecord(t, records[2], "<unmatched>", "4xx")
 	for _, code := range []string{"PREFLIGHTCODE", "HEADCODE", "MISSCODE"} {
-		assert.NotContains(t, out, code)
+		assert.NotContains(t, buf.String(), code)
 	}
+}
+
+func requestLogRecords(t *testing.T, out *bytes.Buffer) []map[string]string {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	records := make([]map[string]string, 0, len(lines))
+	for _, line := range lines {
+		var record map[string]string
+		require.NoError(t, json.Unmarshal([]byte(line), &record))
+		records = append(records, record)
+	}
+	return records
+}
+
+func assertRequestLogRecord(t *testing.T, record map[string]string, path, statusClass string) {
+	t.Helper()
+	require.Len(t, record, 6, "routine request records must have an exhaustive schema")
+	assert.Equal(t, "INFO", record["level"])
+	assert.Equal(t, "HTTP Request", record["msg"])
+	assert.Equal(t, path, record["path"])
+	assert.Equal(t, statusClass, record["status_class"])
+	assert.Contains(t, []string{"lt_100ms", "100ms_to_1s", "1s_to_5s", "ge_5s"}, record["latency_bucket"])
+	timestamp, err := time.Parse(time.RFC3339, record["time"])
+	require.NoError(t, err)
+	assert.Equal(t, 0, timestamp.Second())
+	assert.Equal(t, 0, timestamp.Nanosecond())
 }

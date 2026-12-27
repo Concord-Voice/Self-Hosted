@@ -163,7 +163,16 @@ An agent-local WebAuthn approval and a configured alert destination guard write 
 
 The wrapper reports status and health in human-readable or JSON format. Status identifies the containers. Health checks the services and the selected network configuration. Test an external message and call to check client access through your ingress. A local health check alone cannot prove that TURN works from another network. [Machine output](runbooks/selfhost-machine-output.md) · [Release acceptance checks](runbooks/selfhost-public-acceptance.md)
 
-The control and media planes write security events to separate host directories. Host permissions restrict the writers. Host log rotation limits file size and count. The wrapper checks this boundary before it starts the stack. [Host logging controls](../infrastructure/deploy/selfhost-security-event-logging.sh)
+The control and media planes write security events to separate host directories. Host permissions restrict the writers. Host log rotation limits file size and count. The wrapper checks that the log root exists before starting the stack. Operators must verify the files and their permissions.
+
+Phone MFA uses two additional files in the control-plane directory. The
+[host logging controls](../infrastructure/deploy/selfhost-security-event-logging.sh)
+pre-create single-link files at `0620 root:10001` in a `2710 root:10001`
+directory. The service can append without directory listing or read access.
+Each file has independent daily rotation even when idle, a 19 MiB rotation
+threshold, five root-only archives and a six-day archive age setting.
+The writer rejects any append that would exceed 20 MiB. Phone support adds no
+startup dependency when disabled.
 
 See [Data retention and minimal logging](policies/data-retention.md) for the retention policy, current cleanup behavior and gaps operators need to verify.
 
@@ -174,6 +183,70 @@ Restore checks the release, storage mode, checksums and configuration before it 
 An archive update needs a verified prior and target release pair. The archive procedure and the signed Git tag update have different prerequisites. Read the [archive update guide](runbooks/selfhost-archive-update.md) for the checks on each asset set.
 
 ## Privacy and trust
+
+### Routine control-plane output
+
+The control plane registers the request logger before metrics and Gin recovery.
+Cache handling, request ID, security observation, headers, origin checks and CORS
+keep their existing relative order. Metrics observe the recovered status before
+the logger emits the completion record.
+
+The request-completion record contains the UTC completion minute, fixed
+`HTTP Request` label, registered route template or `<unmatched>`, status class
+and coarse latency bucket. It supports route-level failure and latency
+investigation. It includes no request IDs, client or account identifiers,
+addresses, methods, exact statuses, exact durations, headers, parameters or
+error text.
+The [source contract](superpowers/specs/2026-12-26-865-minimize-control-plane-logs-design.md#output-contract)
+also caps HTTP-server diagnostics at one fixed warning per process per minute.
+The diagnostic carries no server error text.
+
+Security events stay in their restricted channel. Separate operational
+warnings can identify a failure class without identifying a user. A refresh
+within the 30-second grace window with no recorded comparison signal returns
+401 and emits only the fixed `failure_class=no_known_signal` diagnostic in
+the ordinary logger envelope. This adds no request-completion field and
+does not raise a replay alert. A mismatch or replay outside the window
+still produces the restricted replay event.
+
+Login
+limits, lockouts and origin or admin refusals use their purpose-specific state.
+Origin troubleshooting uses `ADMIN_WEBAUTHN_RP_ORIGINS` for admin routes.
+`ALLOWED_ORIGINS` configures CORS for user-facing routes. The separate
+`WebClientOrigins` policy gate limits a configured web-client origin to its
+allowed route groups before CORS runs. The routine record carries no origin hint. Email-provider migration is separate work under [#617](https://github.com/Concord-Voice/Self-Hosted/issues/617).
+Phone-MFA activation follows its own approved rollout. SMTP remains independent
+of the phone provider. Email sign-in development uses a local SMTP test mailbox.
+An unavailable delivery path fails closed. The isolated code fixture is limited
+to the explicit `test` environment.
+
+Self-Hosted refuses Apple SSO before it invokes the broker. When Hosted enables
+Apple SSO, each successful mint produces one `sso audit` record with
+`event=apple_client_secret_minted` (#972). A failed guard rollback produces a
+separate fixed warning. Both use a coarse UTC minute and exclude state digests,
+IP digests and raw errors. Before rollout, verify that consumers of the old
+fields have equivalent evidence.
+
+Phone diagnostics on ordinary output carry fixed failure classes only.
+A terminal cleanup failure after the local sender stops records the original
+UTC time, `phone_dispatch_permit_finish`, one-use `dispatch_id` and original
+permit `revision` in `phone-dispatch.jsonl`. A definitive provider refusal
+records its original UTC time, `phone_provider_rejected`, closed `route` and
+`reason`, and matching `provider_code` in `phone-refusal.jsonl`. The refusal
+cannot establish sender termination. Any evidence failure reports only
+`phone_dispatch_evidence_unavailable`. Follow the [phone recovery procedure](runbooks/phone-mfa.md#restricted-dispatch-evidence).
+Operators must verify access and purge every copy within seven days of the
+original event or the shorter applicable limit. File rotation alone cannot
+enforce a per-record deadline.
+
+Source and deployment verification are separate evidence. Send synthetic
+success, refusal and failure traffic. Inspect every enabled application,
+container, journal, collector, alert and export sink. A failed or identifying
+sink needs containment or repair. A binary rollback can restore older fields.
+Restrict forwarding and access, record the exposure window and verify again.
+Actual sink access and expiry remain operator-verified. The
+[retention policy](policies/data-retention.md#audit-and-logs) sets the 45-day
+maximum target and requires separate disposal evidence.
 
 A stored backup contains encrypted messages, encrypted attachments and wrapped private keys. The server still sees membership, network addresses, event times and voice participation. A server administrator can read profile images and other server-readable data. Protect the database, object store, logs and backups accordingly.
 

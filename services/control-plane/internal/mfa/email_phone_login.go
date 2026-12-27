@@ -55,6 +55,9 @@ func (h *Handler) deliveryRevision(ctx context.Context, q stepup.RowQuerier, cla
 		return "", auth.ErrMFAProofInvalid
 	}
 	if paired {
+		if !h.signInEmailAvailable() {
+			return "", auth.ErrMFAProofUnavailable
+		}
 		if !hasEmail || emailRestricted || phoneRestricted || factor == "" || h.phone == nil {
 			return "", auth.ErrMFAProofInvalid
 		}
@@ -86,25 +89,25 @@ func (h *Handler) validateDelivery(ctx context.Context, q stepup.RowQuerier, cla
 
 func (h *Handler) allowDelivery(c *gin.Context, claims *ChallengeClaims, paired, phone bool) bool {
 	if err := h.validateDelivery(c.Request.Context(), h.db, claims, paired, phone); err != nil {
-		h.refuseDelivery(c, claims, err)
+		h.refuseDelivery(c, err)
 		return false
 	}
 	return true
 }
 
-func (h *Handler) refuseDelivery(c *gin.Context, claims *ChallengeClaims, err error) {
+func (h *Handler) refuseDelivery(c *gin.Context, err error) {
 	if errors.Is(err, auth.ErrMFAProofInvalid) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidMFAChallenge})
 		return
 	}
-	h.verifyDependencyFailed(c, claims.UserID, err)
+	h.verifyDependencyFailed(c, err)
 }
 
 func (h *Handler) verifyPairedEmail(ctx context.Context, c *gin.Context, req verifyRequest, state verifyChallengeState) {
 	claims := state.claims
 	factor, err := h.deliveryRevision(ctx, h.db, claims, true)
 	if err != nil {
-		h.refuseDelivery(c, claims, err)
+		h.refuseDelivery(c, err)
 		return
 	}
 	verified, responded := h.verifyEmailCode(ctx, c, req.Code, claims)
@@ -112,7 +115,7 @@ func (h *Handler) verifyPairedEmail(ctx context.Context, c *gin.Context, req ver
 		return
 	}
 	if !verified {
-		h.refuseWrongCode(ctx, c, req.Method, claims.UserID, state.lockoutKey, state.attempt)
+		h.refuseWrongCode(ctx, c, req.Method, state.lockoutKey, state.attempt)
 		return
 	}
 	var ttl time.Duration
@@ -120,18 +123,18 @@ func (h *Handler) verifyPairedEmail(ctx context.Context, c *gin.Context, req ver
 		ttl = time.Until(claims.ExpiresAt.Time)
 	}
 	if ttl <= 0 {
-		h.refuseDelivery(c, claims, auth.ErrMFAProofInvalid)
+		h.refuseDelivery(c, auth.ErrMFAProofInvalid)
 		return
 	}
 	// Never clear attempts, claim terminal use or mint a session at step one.
 	// Another offered factor can still consume this same continuation.
 	recorded, err := h.redis.SetNX(ctx, emailProofKey(claims), factor, ttl).Result()
 	if err != nil {
-		h.verifyDependencyFailed(c, claims.UserID, err)
+		h.verifyDependencyFailed(c, err)
 		return
 	}
 	if !recorded {
-		h.refuseDelivery(c, claims, auth.ErrMFAProofInvalid)
+		h.refuseDelivery(c, auth.ErrMFAProofInvalid)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"mfa_required": true, "next_method": "sms"})
@@ -148,7 +151,7 @@ func (h *Handler) rememberLoginMethod(ctx context.Context, claims *ChallengeClai
 	}
 	// This advisory preference can never grant authority or fail a completed login.
 	if _, err := h.db.ExecContext(ctx, `UPDATE users SET last_login_mfa_method=$2 WHERE id=$1 AND last_login_mfa_method IS DISTINCT FROM $2`, claims.UserID, method); err != nil {
-		h.log.Warn("Failed to save MFA sign-in preference", "error", err)
+		h.emitSecurityEvent(ctx, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable})
 	}
 }
 
@@ -173,6 +176,9 @@ func (h *Handler) validateStandaloneEmailTx(ctx context.Context, tx *sql.Tx, cla
 	}
 	if enabled == 0 {
 		return auth.ErrMFAProofInvalid
+	}
+	if !h.signInEmailAvailable() {
+		return auth.ErrMFAProofUnavailable
 	}
 	return nil
 }
