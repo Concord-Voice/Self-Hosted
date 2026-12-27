@@ -39,7 +39,15 @@ const (
 
 const publicKeyFile = "nkey.pub"
 
-var services = []string{ServiceControlPlane, ServiceMediaPlane, ServiceOpsAgent}
+// certificateRenewalMarkerFile makes a failed certificate replacement fail
+// closed. The NKey identities are intentionally long lived, while the TLS
+// certificate material is deliberately short lived for development fixtures.
+const certificateRenewalMarkerFile = ".certificate-renewal-in-progress"
+
+var (
+	services       = []string{ServiceControlPlane, ServiceMediaPlane, ServiceOpsAgent}
+	certificateNow = time.Now
+)
 
 // ServiceRoles returns the service identities represented in every fixture.
 func ServiceRoles() []string {
@@ -79,6 +87,20 @@ func Generate(directory string) (Fixture, error) {
 		return Fixture{}, err
 	}
 	if complete {
+		refreshed, err := refreshExpiredCertificates(fixture, certificateNow())
+		if err != nil {
+			return Fixture{}, err
+		}
+		if !refreshed {
+			return fixture, nil
+		}
+		fixture, complete, err = inspect(directory)
+		if err != nil {
+			return Fixture{}, err
+		}
+		if !complete {
+			return Fixture{}, errors.New("NATS fixture is incomplete after certificate renewal")
+		}
 		return fixture, nil
 	}
 	if fixtureHasFiles(directory) {
@@ -133,6 +155,11 @@ func inspect(directory string) (Fixture, bool, error) {
 		return Fixture{}, false, fmt.Errorf("open NATS fixture: %w", err)
 	}
 	defer func() { _ = files.Close() }()
+	if _, err := files.Stat(certificateRenewalMarkerFile); err == nil {
+		return fixture, false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Fixture{}, false, fmt.Errorf("stat NATS fixture renewal marker: %w", err)
+	}
 	for _, service := range services {
 		credential := fixture.Services[service]
 		publicKey, err := files.ReadFile(filepath.Join(service, publicKeyFile))
@@ -240,20 +267,9 @@ func generateLeaf(certPath, keyPath string, issuer *x509.Certificate, issuerKey 
 	if err != nil {
 		return fmt.Errorf("generate NATS leaf key: %w", err)
 	}
-	template, err := certificateTemplate(commonName, false)
+	der, err := issueLeafCertificate(issuer, issuerKey, privateKey, commonName, server)
 	if err != nil {
 		return err
-	}
-	if server {
-		template.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
-		template.DNSNames = []string{"nats", "concordvoice-nats", "localhost"}
-		template.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
-	} else {
-		template.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, issuer, privateKey.Public(), issuerKey)
-	if err != nil {
-		return fmt.Errorf("create NATS leaf certificate: %w", err)
 	}
 	if err := writeCertificate(certPath, der); err != nil {
 		return err
@@ -265,6 +281,25 @@ func generateLeaf(certPath, keyPath string, issuer *x509.Certificate, issuerKey 
 	return writePrivate(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateKeyDER}))
 }
 
+func issueLeafCertificate(issuer *x509.Certificate, issuerKey, privateKey ed25519.PrivateKey, commonName string, server bool) ([]byte, error) {
+	template, err := certificateTemplate(commonName, false)
+	if err != nil {
+		return nil, err
+	}
+	if server {
+		template.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		template.DNSNames = []string{"nats", "concordvoice-nats", "localhost"}
+		template.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
+	} else {
+		template.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, issuer, privateKey.Public(), issuerKey)
+	if err != nil {
+		return nil, fmt.Errorf("create NATS leaf certificate: %w", err)
+	}
+	return der, nil
+}
+
 func certificateTemplate(commonName string, isCA bool) (*x509.Certificate, error) {
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
@@ -273,12 +308,177 @@ func certificateTemplate(commonName string, isCA bool) (*x509.Certificate, error
 	return &x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: commonName},
-		NotBefore:             time.Now().Add(-time.Minute),
-		NotAfter:              time.Now().Add(24 * time.Hour),
+		NotBefore:             certificateNow().Add(-time.Minute),
+		NotAfter:              certificateNow().Add(24 * time.Hour),
 		BasicConstraintsValid: true,
 		IsCA:                  isCA,
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
 	}, nil
+}
+
+type certificateUpdate struct {
+	path string
+	data []byte
+}
+
+// refreshExpiredCertificates renews only the TLS certificates. It retains the
+// NKey seeds, public keys, keyring and TLS private keys so development clients
+// do not receive an unexpected identity change when their 24-hour fixture
+// certificate expires.
+func refreshExpiredCertificates(fixture Fixture, now time.Time) (bool, error) {
+	paths := certificatePaths(fixture)
+	expired := false
+	for _, path := range paths {
+		certificate, err := readCertificate(fixture.Directory, path)
+		if err != nil {
+			return false, err
+		}
+		if !now.Before(certificate.NotAfter) {
+			expired = true
+		}
+	}
+	if !expired {
+		return false, nil
+	}
+
+	caCertificate, caKey, err := generateCA()
+	if err != nil {
+		return false, err
+	}
+	updates := []certificateUpdate{{path: fixture.CAFile, data: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caCertificate.Raw})}}
+	serverKey, err := readEd25519PrivateKey(fixture.Directory, fixture.ServerKeyFile)
+	if err != nil {
+		return false, err
+	}
+	serverCertificate, err := issueLeafCertificate(caCertificate, caKey, serverKey, "nats", true)
+	if err != nil {
+		return false, err
+	}
+	updates = append(updates, certificateUpdate{path: fixture.ServerCertFile, data: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverCertificate})})
+	for _, service := range services {
+		credential := fixture.Services[service]
+		privateKey, err := readEd25519PrivateKey(fixture.Directory, credential.KeyFile)
+		if err != nil {
+			return false, err
+		}
+		certificate, err := issueLeafCertificate(caCertificate, caKey, privateKey, service, false)
+		if err != nil {
+			return false, err
+		}
+		updates = append(updates, certificateUpdate{path: credential.CertFile, data: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate})})
+	}
+	if err := replaceCertificates(fixture.Directory, updates); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func certificatePaths(fixture Fixture) []string {
+	paths := make([]string, 0, 2+len(services))
+	paths = append(paths, fixture.CAFile, fixture.ServerCertFile)
+	for _, service := range services {
+		paths = append(paths, fixture.Services[service].CertFile)
+	}
+	return paths
+}
+
+func readFixturePEM(directory, path, kind string) ([]byte, error) {
+	files, err := os.OpenRoot(directory)
+	if err != nil {
+		return nil, fmt.Errorf("open NATS fixture: %w", err)
+	}
+	defer func() { _ = files.Close() }()
+	name, err := filepath.Rel(directory, path)
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := files.ReadFile(name)
+	if err != nil {
+		return nil, fmt.Errorf("read NATS fixture PEM: %w", err)
+	}
+	block, rest := pem.Decode(encoded)
+	if block == nil || block.Type != kind || len(bytesTrimSpace(rest)) != 0 {
+		return nil, errors.New("unexpected PEM content")
+	}
+	return block.Bytes, nil
+}
+
+func readCertificate(directory, path string) (*x509.Certificate, error) {
+	encoded, err := readFixturePEM(directory, path, "CERTIFICATE")
+	if err != nil {
+		return nil, fmt.Errorf("parse NATS certificate %q: %w", path, err)
+	}
+	certificate, err := x509.ParseCertificate(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("parse NATS certificate %q: %w", path, err)
+	}
+	return certificate, nil
+}
+
+func readEd25519PrivateKey(directory, path string) (ed25519.PrivateKey, error) {
+	encoded, err := readFixturePEM(directory, path, "PRIVATE KEY")
+	if err != nil {
+		return nil, fmt.Errorf("parse NATS private key %q: %w", path, err)
+	}
+	key, err := x509.ParsePKCS8PrivateKey(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("parse NATS private key %q: %w", path, err)
+	}
+	privateKey, ok := key.(ed25519.PrivateKey)
+	if !ok {
+		return nil, fmt.Errorf("NATS private key %q is not Ed25519", path)
+	}
+	return privateKey, nil
+}
+
+// Stage the whole chain inside the fixture. The staging directory doubles
+// as an exclusive marker. After a partial rename, leave the marker in place
+// so neither Load nor Generate can present a mixed certificate chain.
+func replaceCertificates(directory string, updates []certificateUpdate) error {
+	files, err := os.OpenRoot(directory)
+	if err != nil {
+		return fmt.Errorf("open NATS fixture: %w", err)
+	}
+	defer func() { _ = files.Close() }()
+	const marker = certificateRenewalMarkerFile
+	if err := files.Mkdir(marker, 0o700); err != nil {
+		return fmt.Errorf("mark NATS certificate renewal: %w", err)
+	}
+	staged := make([]string, len(updates))
+	for i, update := range updates {
+		staged[i] = filepath.Join(marker, strconv.Itoa(i))
+		if err := stageCertificate(files, staged[i], update.data); err != nil {
+			for _, name := range staged[:i+1] {
+				_ = files.Remove(name)
+			}
+			_ = files.Remove(marker)
+			return fmt.Errorf("stage NATS certificate: %w", err)
+		}
+	}
+	for i, update := range updates {
+		target, err := filepath.Rel(directory, update.path)
+		if err != nil {
+			return fmt.Errorf("resolve NATS certificate: %w", err)
+		}
+		if err := files.Rename(staged[i], target); err != nil {
+			return fmt.Errorf("replace NATS certificate: %w", err)
+		}
+	}
+	if err := files.Remove(marker); err != nil {
+		return fmt.Errorf("complete NATS certificate renewal: %w", err)
+	}
+	return nil
+}
+
+func stageCertificate(files *os.Root, name string, data []byte) error {
+	file, err := files.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err = file.Write(data); err == nil {
+		err = file.Chmod(0o644)
+	}
+	return errors.Join(err, file.Close())
 }
 
 func writeCertificate(filename string, der []byte) error {

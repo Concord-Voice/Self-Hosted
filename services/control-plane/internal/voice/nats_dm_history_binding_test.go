@@ -3,6 +3,7 @@ package voice_test
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"testing"
 	"time"
 
@@ -153,4 +154,77 @@ func dmCallEventCount(t *testing.T, ts *testhelpers.TestServer, callID string) i
 	var count int
 	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM dm_messages WHERE id = $1`, callID).Scan(&count))
 	return count
+}
+
+// A former group member remains part of the historical call only after
+// committed server presence. The terminal roster alone cannot establish it.
+func TestRoomEmptyGroupDeparture(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		replacement  bool
+	}{
+		{"committed join permits current cleanup", "join", false},
+		{"committed heartbeat survives replacement", "heartbeat", true},
+		{"unconfirmed departure leaves current call intact", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ts := testhelpers.SetupTestServer(t)
+			sub := newTestSubscriber(ts)
+			caller := ts.CreateTestUser(t, "roster_caller")
+			peer := ts.CreateTestUser(t, "roster_peer")
+			former := ts.CreateTestUser(t, "roster_former")
+			conversation := ts.CreateGroupDMConversation(t, caller.ID, peer.ID, former.ID)
+			convID, callID := uuid.MustParse(conversation), uuid.New()
+			call := callID.String()
+			authorizeDMCallHistory(t, ts, conversation, caller.ID, call, call)
+			now := time.Now().UTC().Add(-time.Second)
+			event := map[string]any{
+				"channelId": conversation, "callId": call, "ringId": call,
+				"callerUserId": caller.ID, "timestamp": now.Format(time.RFC3339Nano),
+			}
+			switch tc.source {
+			case "join":
+				event["userId"], event["username"] = former.ID, former.Username
+				sub.HandleJoinedAt(mustJSON(t, event), now)
+			case "heartbeat":
+				event["userIds"] = []string{former.ID}
+				sub.HandleHeartbeatAt(mustJSON(t, event), now)
+			}
+			require.Equal(t, tc.source != "", dmVoiceParticipantExists(t, ts.DB, conversation, former.ID))
+			w := ts.DoRequest(http.MethodDelete, "/api/v1/dm/conversations/"+conversation+"/members/"+former.ID, nil, testhelpers.AuthHeaders(former.AccessToken))
+			require.Equal(t, http.StatusOK, w.Code)
+			liveID := callID
+			if tc.replacement {
+				require.NoError(t, dm.DeleteDMVoiceCallLease(ctx, ts.Redis, convID, callID))
+				liveID = uuid.New()
+				authorizeDMCallHistory(t, ts, conversation, caller.ID, liveID.String(), liveID.String())
+			}
+			insertDMVoiceParticipant(t, ts.DB, conversation, peer.ID)
+			terminal := dmRoomEmptySummary(t, conversation, call, caller.ID, []string{caller.ID, former.ID})
+			sub.HandleRoomEmptyAt(terminal, time.Now().UTC())
+			sub.HandleRoomEmptyAt(terminal, time.Now().UTC())
+			lease, found, err := dm.LookupDMVoiceCallLease(ctx, ts.Redis, convID)
+			require.NoError(t, err)
+			keepLive := tc.replacement || tc.source == ""
+			require.Equal(t, keepLive, found)
+			if keepLive {
+				require.Equal(t, liveID, lease.CallID)
+			}
+			require.Equal(t, keepLive, dmVoiceParticipantExists(t, ts.DB, conversation, peer.ID))
+			if tc.source == "" {
+				require.Zero(t, dmCallEventCount(t, ts, call))
+				return
+			}
+			require.Equal(t, 1, dmCallEventCount(t, ts, call))
+			var named bool
+			require.NoError(t, ts.DB.QueryRow(
+				"SELECT (call_event_payload->'participant_user_ids') ? $2 FROM dm_messages WHERE id = $1", callID, former.ID,
+			).Scan(&named))
+			require.True(t, named)
+			if tc.replacement {
+				require.Zero(t, dmCallEventCount(t, ts, liveID.String()))
+			}
+		})
+	}
 }

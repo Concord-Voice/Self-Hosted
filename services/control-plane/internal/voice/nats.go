@@ -6477,50 +6477,44 @@ func (s *NATSSubscriber) refreshOnlyJoined(
 	if err := lockVoiceParticipantUsersTx(ctx, tx, []uuid.UUID{senderID}, dmblock.LockShare); err != nil {
 		return err
 	}
-	result, err := tx.ExecContext(ctx, `
-		UPDATE voice_participants
+	// The lifecycle lock serializes joins for this user. Check the pair before
+	// updating it so a fresh join cannot authorize its own replay.
+	var replay bool
+	err = tx.QueryRowContext(ctx, `
+		WITH prior AS MATERIALIZED (
+			SELECT media_boot_id, admission_id, admission_socket_id
+			FROM voice_participants
+			WHERE channel_id = $1 AND user_id = $2
+			FOR UPDATE
+		)
+		UPDATE voice_participants AS vp
 		SET media_boot_id = $4::uuid, lifecycle_event_at = CASE
-				WHEN disconnected_at IS NOT NULL
-				THEN GREATEST($3, lifecycle_event_at + INTERVAL '1 microsecond')
+				WHEN vp.disconnected_at IS NOT NULL
+				THEN GREATEST($3, vp.lifecycle_event_at + INTERVAL '1 microsecond')
 				ELSE $3
 			END,
-		    disconnected_at = NULL,
-		    disconnect_expires_at = NULL
-		WHERE channel_id = $1 AND user_id = $2
-		  AND lifecycle_event_at <= $3
-          AND (media_boot_id IS NULL OR media_boot_id = $4::uuid)
-		  AND (disconnected_at IS NULL OR disconnect_expires_at > clock_timestamp())
-	`, channelID, senderID, eventAt, origin)
-	if err != nil {
-		return fmt.Errorf("refresh existing voice participant: %w", err)
-	}
-	updated, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("read refresh-only update result: %w", err)
-	}
-	applied := updated == 1
-	if updated == 0 {
+			disconnected_at = NULL, disconnect_expires_at = NULL,
+			admission_id = $5::uuid, admission_socket_id = $6
+		FROM prior
+		WHERE vp.channel_id = $1 AND vp.user_id = $2
+		  AND vp.lifecycle_event_at <= $3
+		  AND (vp.media_boot_id IS NULL OR vp.media_boot_id = $4::uuid)
+		  AND (vp.disconnected_at IS NULL OR vp.disconnect_expires_at > clock_timestamp())
+		RETURNING COALESCE(prior.media_boot_id = $4::uuid
+			  AND prior.admission_id = $5::uuid AND prior.admission_socket_id = $6, FALSE)
+	`, channelID, senderID, eventAt, origin, admission.admissionID, admission.socketID).Scan(&replay)
+	applied := err == nil
+	if errors.Is(err, sql.ErrNoRows) {
 		applied, err = s.insertRefreshOnlyJoined(ctx, tx, channelID, senderID, eventAt, admission)
 		if err != nil {
 			return err
 		}
+	} else if err != nil {
+		return fmt.Errorf("refresh existing voice participant: %w", err)
 	}
 	if applied {
-		removed, err := tx.ExecContext(ctx, `
-			DELETE FROM voice_pending_admissions
-			WHERE channel_id = $1 AND user_id = $2
-			  AND admission_id = $3 AND socket_id = $4
-			  AND expires_at > clock_timestamp()
-		`, channelID, senderID, admission.admissionID, admission.socketID)
-		if err != nil {
-			return fmt.Errorf("consume refresh-only pending admission: %w", err)
-		}
-		matched, err := removed.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("read refresh-only pending admission result: %w", err)
-		}
-		if matched != 1 {
-			return fmt.Errorf("%w: refresh-only consume affected %d rows", errVoicePendingAdmissionMismatch, matched)
+		if _, err := consumeServerVoiceAdmission(ctx, tx, channelID, senderID, admission, replay); err != nil {
+			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -6579,8 +6573,8 @@ func (s *NATSSubscriber) insertRefreshOnlyJoined(
 			SELECT id, server_id FROM channels WHERE id = $1
 		)
 		INSERT INTO voice_participants
-			(channel_id, user_id, joined_at, lifecycle_event_at, media_boot_id)
-		SELECT target.id, $2, $3, $3, $5::uuid FROM target
+			(channel_id, user_id, joined_at, lifecycle_event_at, media_boot_id, admission_id, admission_socket_id)
+		SELECT target.id, $2, $3, $3, $5::uuid, $6::uuid, $7 FROM target
 		JOIN server_members AS member
 		  ON member.server_id = target.server_id AND member.user_id = $2
 		WHERE NOT EXISTS (
@@ -6589,7 +6583,7 @@ func (s *NATSSubscriber) insertRefreshOnlyJoined(
 		)
 		  AND (SELECT COUNT(*) FROM voice_participants WHERE channel_id = $1) < $4
 		ON CONFLICT (channel_id, user_id) DO NOTHING
-	`, channelID, senderID, eventAt, maxServerVoiceParticipantIDs, origin)
+	`, channelID, senderID, eventAt, maxServerVoiceParticipantIDs, origin, admission.admissionID, admission.socketID)
 	if err != nil {
 		return false, fmt.Errorf("insert refresh-only voice participant: %w", err)
 	}
@@ -6778,6 +6772,7 @@ func (mutation *privateVoiceJoinMutation) apply(ctx context.Context) (bool, erro
 		mutation.committedEventAt = result.lifecycleEventAt
 	}
 	if mutation.durablyApplied {
+		mutation.subscriber.rememberDMCallParticipants(ctx, mutation.conversationID, mutation.callID, []uuid.UUID{mutation.senderID})
 		// Preserve the pre-existing group-DM hard-moderation convergence after
 		// the participant row has been committed.
 		mutation.subscriber.reEnforceDM(
@@ -6816,6 +6811,14 @@ func (mutation *privateVoiceJoinMutation) apply(ctx context.Context) (bool, erro
 	}
 	mutation.applied = applied
 	return applied, err
+}
+
+// Losing history evidence must not undo an already committed live join.
+// An unproven departed participant will still fail the terminal roster check.
+func (s *NATSSubscriber) rememberDMCallParticipants(ctx context.Context, conversationID, callID uuid.UUID, users []uuid.UUID) {
+	if err := dm.RecordCallParticipants(ctx, s.redis, conversationID, callID, users); err != nil {
+		s.log.Warn("Could not record DM call participation", "failure_class", "dependency")
+	}
 }
 
 func (s *NATSSubscriber) handlePrivateVoiceJoined(
@@ -7497,7 +7500,15 @@ func (mutation *serverVoiceLeaveMutation) deleteRow(
 			"server voice participant delete affected %d rows", rowsAffected,
 		)
 	}
-	return rowsAffected == 1, nil
+	if rowsAffected == 0 {
+		return false, nil
+	}
+	if err := recordServerVoiceTerminalTombstoneTx(
+		ctx, tx, mutation.channelID, mutation.subscriber.replicaID,
+	); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (mutation *serverVoiceLeaveMutation) apply(ctx context.Context) (bool, error) {
@@ -7598,8 +7609,7 @@ func (s *NATSSubscriber) persistDMRoomEmptySummary(
 		s.log.Error("Rejected malformed DM room-empty call summary", "failure_class", "invalid_event")
 		return true, false
 	}
-	eligibility, err := dm.CheckCallHistoryEligibility(ctx, s.redis, conversationID,
-		summary.CallID, summary.CallerUserID, summary.RingID)
+	eligibility, err := summary.VerifyHistory(ctx, s.redis, conversationID)
 	if err != nil {
 		s.log.Error("Could not verify DM call history", "failure_class", "dependency")
 		return true, false
@@ -8430,6 +8440,11 @@ func (s *NATSSubscriber) refreshDMHeartbeat(
 	if !refreshed {
 		return false
 	}
+	committed := make([]uuid.UUID, 0, len(refreshResult.appliedParticipants))
+	for id := range refreshResult.appliedParticipants {
+		committed = append(committed, id)
+	}
+	s.rememberDMCallParticipants(activityCtx, conversationID, callID, committed)
 	removedParticipants := s.applyDMHeartbeatDurableEffects(
 		activityCtx, conversationID, callID, eventAt, preparation, refreshResult,
 	)

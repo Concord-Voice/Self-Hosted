@@ -72,3 +72,43 @@ func TestTerminalReservationDoesNotEstablishCallHistory(t *testing.T) {
 		require.Equal(t, HistoryUnavailable, got)
 	}
 }
+
+func TestCallParticipationFollowsExactAuthorizedLease(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	ctx := context.Background()
+	lease := VoiceCallLease{ConversationID: uuid.New(), CallID: uuid.New(), CallerUserID: uuid.New()}
+	peer, unknown := uuid.New(), uuid.New()
+	summary := CompletedCallSummary{CallID: lease.CallID, CallerUserID: lease.CallerUserID, ParticipantUserIDs: []uuid.UUID{peer, unknown}}
+	verify := func(want CallHistoryEligibility, hasPeer bool) {
+		t.Helper()
+		state, err := summary.VerifyHistory(ctx, client, lease.ConversationID)
+		require.NoError(t, err)
+		require.Equal(t, want, state)
+		require.Equal(t, hasPeer, summary.proof.users[peer])
+		require.False(t, summary.proof.users[unknown])
+	}
+	require.NoError(t, RefreshDMVoiceCallLease(ctx, client, lease, DMVoiceCallReservationTTL, true))
+	require.NoError(t, MarkDMVoiceCallMediaAuthorized(ctx, client, lease.ConversationID, lease.CallID))
+	require.NoError(t, RecordCallParticipants(ctx, client, lease.ConversationID, lease.CallID, []uuid.UUID{unknown}))
+	require.NoError(t, RefreshDMVoiceCallLease(ctx, client, lease, DMVoiceCallLeaseTTL, false))
+	verify(HistoryCurrent, false)
+	require.NoError(t, RecordCallParticipants(ctx, client, lease.ConversationID, lease.CallID, []uuid.UUID{peer, lease.CallerUserID}))
+	verify(HistoryCurrent, true)
+	require.True(t, summary.proof.users[lease.CallerUserID])
+	require.NoError(t, DeleteDMVoiceCallLease(ctx, client, lease.ConversationID, lease.CallID))
+	replacement := lease
+	replacement.CallID = uuid.New()
+	require.NoError(t, RefreshDMVoiceCallLease(ctx, client, replacement, DMVoiceCallLeaseTTL, true))
+	require.NoError(t, MarkDMVoiceCallMediaAuthorized(ctx, client, replacement.ConversationID, replacement.CallID))
+	require.NoError(t, RecordCallParticipants(ctx, client, lease.ConversationID, lease.CallID, []uuid.UUID{peer, unknown}))
+	summary.CallID = replacement.CallID
+	verify(HistoryCurrent, false)
+	summary.CallID = lease.CallID
+	server.FastForward(89 * time.Second)
+	verify(HistoryPrevious, true)
+	require.NoError(t, DeleteDMVoiceCallLease(ctx, client, lease.ConversationID, lease.CallID))
+	server.FastForward(time.Second)
+	verify(HistoryUnavailable, false)
+}

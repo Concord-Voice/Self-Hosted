@@ -132,6 +132,14 @@ type CompletedCallSummary struct {
 	ParticipantUserIDs []uuid.UUID
 	StartedAt          time.Time
 	EndedAt            time.Time
+	proof              callParticipation
+}
+
+// Only the lease verifier creates this proof. The message ID of a terminal
+// summary is its call ID. Never carry participation across calls or rooms.
+type callParticipation struct {
+	conversationID, callID uuid.UUID
+	users                  map[uuid.UUID]bool
 }
 
 // Call-event history is best effort after the voice transition. Keep a
@@ -329,26 +337,37 @@ func loadLiveDMCallParticipants(
 }
 
 // ErrCallParticipantMismatch reports a completed-call summary whose caller or
-// listed participants are not all participants of the conversation.
+// listed participants lack both current membership and exact-call proof.
 // Nothing is written.
 var ErrCallParticipantMismatch = errors.New("dm: completed call names a non-participant")
 
 // CheckCompletedCallParticipants checks a terminal roster without waiting for
 // heartbeat row locks. The history write repeats the check under its own locks.
 func CheckCompletedCallParticipants(ctx context.Context, db *sql.DB, convID uuid.UUID, summary CompletedCallSummary) error {
-	return requireCallParticipants(ctx, db, convID, summary.CallerUserID, summary.ParticipantUserIDs)
+	return requireCallParticipants(ctx, db, convID, summary.CallID, summary.CallerUserID, summary.ParticipantUserIDs, &summary)
 }
 
 func requireCallParticipants(
 	ctx context.Context,
 	q dmRowQuerier,
-	convID, callerID uuid.UUID,
+	convID, callID, callerID uuid.UUID,
 	participants []uuid.UUID,
+	summary *CompletedCallSummary,
 ) error {
 	named := make(map[uuid.UUID]struct{}, len(participants)+1)
 	named[callerID] = struct{}{}
 	for _, participantID := range participants {
 		named[participantID] = struct{}{}
+	}
+	// A departed member must have committed presence in this exact call.
+	// Everyone else, including the caller, still needs a membership row.
+	if summary != nil && summary.proof.conversationID == convID && summary.proof.callID == callID {
+		for id := range summary.proof.users {
+			delete(named, id)
+		}
+	}
+	if len(named) == 0 {
+		return nil
 	}
 	ids := make([]string, 0, len(named))
 	for participantID := range named {
@@ -372,7 +391,7 @@ func insertCompletedCallEvent(
 	db *sql.DB,
 	convID, messageID uuid.UUID,
 	payload CallEventPayload,
-	replaceExisting bool,
+	terminal *CompletedCallSummary,
 ) (*CallEventRow, error) {
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
@@ -385,7 +404,7 @@ func insertCompletedCallEvent(
 		if err != nil {
 			return err
 		}
-		if err := requireCallParticipants(ctx, tx, convID, payload.CallerUserID, payload.ParticipantUserIDs); err != nil {
+		if err := requireCallParticipants(ctx, tx, convID, messageID, payload.CallerUserID, payload.ParticipantUserIDs, terminal); err != nil {
 			return err
 		}
 		// Call-event metadata has no ciphertext epoch; 1 is only its schema placeholder.
@@ -399,7 +418,7 @@ func insertCompletedCallEvent(
 			ON CONFLICT (id) DO NOTHING
 			RETURNING created_at
 		`
-		if replaceExisting {
+		if terminal != nil {
 			// An exact heartbeat fallback can arrive before the media plane's richer
 			// room-empty snapshot. The authoritative snapshot upgrades that same call
 			// row; a later fallback uses DO NOTHING and cannot downgrade it.
@@ -477,7 +496,7 @@ func InsertCompletedCallEvent(
 		Status:             status,
 		DurationSeconds:    durationSeconds,
 	}
-	return insertCompletedCallEvent(ctx, db, convID, summary.CallID, payload, true)
+	return insertCompletedCallEvent(ctx, db, convID, summary.CallID, payload, &summary)
 }
 
 // InsertCompletedCallEventForDMHeartbeat persists an exact, idempotent
@@ -519,7 +538,7 @@ func InsertCompletedCallEventForDMHeartbeat(
 		Status:             status,
 		DurationSeconds:    int(endedAt.Sub(startedAt).Seconds()),
 	}
-	return insertCompletedCallEvent(ctx, db, convID, callID, payload, false)
+	return insertCompletedCallEvent(ctx, db, convID, callID, payload, nil)
 }
 
 // InsertCompletedCallEventForDMRoom is a best-effort fallback for a legacy media
@@ -569,7 +588,7 @@ func InsertCompletedCallEventForDMRoom(ctx context.Context, db *sql.DB, convID u
 	if messageID == uuid.Nil {
 		messageID = uuid.New()
 	}
-	return insertCompletedCallEvent(ctx, db, convID, messageID, payload, false)
+	return insertCompletedCallEvent(ctx, db, convID, messageID, payload, nil)
 }
 
 // callEventCanceled constructs a CallEventPayload for the caller-canceled

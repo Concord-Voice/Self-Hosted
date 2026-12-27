@@ -170,3 +170,51 @@ func TestRefreshOnlyHeartbeatWaitsForPermissionCommit(t *testing.T) {
 	checkTime(memberID, first)
 	checkTime(nonmemberID, start)
 }
+
+func TestRefreshOnlyJoinedAdmissionReplay(t *testing.T) {
+	subscriber, db, _, channelID, userID := refreshOnlyTestSubscriber(t)
+	ctx := withLifecycleOrigin(t.Context(), uuid.New())
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	reserve := func(socket string) *voiceJoinedAdmission {
+		t.Helper()
+		admission := &voiceJoinedAdmission{admissionID: uuid.New(), socketID: socket}
+		_, err := db.Exec(`
+            INSERT INTO voice_pending_admissions (channel_id,user_id,admission_id,socket_id,expires_at)
+            VALUES ($1,$2,$3,$4,clock_timestamp()+INTERVAL '1 minute')
+        `, channelID, userID, admission.admissionID, socket)
+		require.NoError(t, err)
+		return admission
+	}
+	join := func(admission *voiceJoinedAdmission) error {
+		return subscriber.refreshOnlyJoined(ctx, channelID, userID, at, admission)
+	}
+	first := reserve("initial")
+	require.NoError(t, subscriber.roomPlacement.MintJoinIntent(ctx, channelID.String(), userID.String()))
+	require.NoError(t, join(first))
+	require.NoError(t, join(first), "duplicate delivery after the insert consumed its reservation")
+	_, err := db.Exec(`
+        UPDATE voice_participants SET disconnected_at = clock_timestamp(),
+            disconnect_expires_at = clock_timestamp() + INTERVAL '1 minute'
+        WHERE channel_id=$1 AND user_id=$2
+    `, channelID, userID)
+	require.NoError(t, err)
+	at = at.Add(time.Second)
+	second := reserve("replacement")
+	require.NoError(t, join(second))
+	require.NoError(t, join(second), "duplicate delivery after a soft reconnect")
+	require.ErrorIs(t, join(first), errVoicePendingAdmissionMismatch)
+	require.ErrorIs(t, join(&voiceJoinedAdmission{admissionID: second.admissionID, socketID: first.socketID}), errVoicePendingAdmissionMismatch)
+	require.ErrorIs(t, join(&voiceJoinedAdmission{admissionID: first.admissionID, socketID: second.socketID}), errVoicePendingAdmissionMismatch)
+	var stored uuid.UUID
+	var socket string
+	var connected, consumed bool
+	require.NoError(t, db.QueryRow(`
+        SELECT admission_id, admission_socket_id, disconnected_at IS NULL,
+            NOT EXISTS (SELECT 1 FROM voice_pending_admissions WHERE channel_id=$1 AND user_id=$2)
+        FROM voice_participants WHERE channel_id=$1 AND user_id=$2
+    `, channelID, userID).Scan(&stored, &socket, &connected, &consumed))
+	require.Equal(t, second.admissionID, stored)
+	require.Equal(t, second.socketID, socket)
+	require.True(t, connected)
+	require.True(t, consumed)
+}

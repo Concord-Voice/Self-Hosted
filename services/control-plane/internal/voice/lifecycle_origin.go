@@ -133,13 +133,16 @@ func roomEmptyTombstoneReplica(ctx context.Context) (uuid.UUID, bool) {
 	return replica, ok && replica != uuid.Nil
 }
 
-// recordRoomEmptyTombstoneTx upserts the channel's tombstone after a
-// room_empty delete in tx, so it commits with that delete. Consecutive
-// removals by the same replica and boot within the window add to one count;
-// any other writer starts a new count.
-func recordRoomEmptyTombstoneTx(ctx context.Context, tx *sql.Tx, channelID uuid.UUID) error {
-	replica, marked := roomEmptyTombstoneReplica(ctx)
-	if !marked {
+// recordServerVoiceTerminalTombstoneTx upserts the peer-reconciliation
+// evidence for a confirmed server-voice removal. It commits in the same
+// transaction as the delete, and the origin is recorded so an old boot cannot
+// reconcile a later room_empty from a newer boot.
+func recordServerVoiceTerminalTombstoneTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	channelID, replica uuid.UUID,
+) error {
+	if replica == uuid.Nil {
 		return nil
 	}
 	boot, known := lifecycleOrigin(ctx)
@@ -164,13 +167,24 @@ func recordRoomEmptyTombstoneTx(ctx context.Context, tx *sql.Tx, channelID uuid.
 			recorded_at = EXCLUDED.recorded_at
 	`, channelID, boot, replica, roomEmptyTombstoneWindow.Milliseconds())
 	if err != nil {
-		return fmt.Errorf("record room_empty tombstone: %w", err)
+		return fmt.Errorf("record server voice terminal: %w", err)
 	}
 	return nil
 }
 
+// recordRoomEmptyTombstoneTx records only a row-removing room_empty. An
+// ordinary explicit leave calls recordServerVoiceTerminalTombstoneTx directly
+// after its delete reports one affected row.
+func recordRoomEmptyTombstoneTx(ctx context.Context, tx *sql.Tx, channelID uuid.UUID) error {
+	replica, marked := roomEmptyTombstoneReplica(ctx)
+	if !marked {
+		return nil
+	}
+	return recordServerVoiceTerminalTombstoneTx(ctx, tx, channelID, replica)
+}
+
 // peerTombstoneRecent reports whether another control-plane replica recorded a
-// room_empty removal on channelID within roomEmptyTombstoneWindow of
+// matching boot's removal on channelID within roomEmptyTombstoneWindow of
 // receivedAt. A zero receivedAt measures the window against the database clock.
 func (s *NATSSubscriber) peerTombstoneRecent(
 	ctx context.Context,
@@ -183,17 +197,22 @@ func (s *NATSSubscriber) peerTombstoneRecent(
 	if s.peerTombstoneReadContext != nil {
 		ctx = s.peerTombstoneReadContext(ctx)
 	}
+	boot, known := lifecycleOrigin(ctx)
+	if !known {
+		return false, nil
+	}
 	reference := sql.NullTime{Time: receivedAt, Valid: !receivedAt.IsZero()}
 	var recent bool
 	if err := s.db.QueryRowContext(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM server_voice_room_terminals
 			WHERE channel_id = $1
-			  AND recorded_by <> $2
-			  AND recorded_at >= COALESCE($3::timestamptz, clock_timestamp())
-			                     - ($4::bigint * INTERVAL '1 millisecond')
+			  AND media_boot_id = $2
+			  AND recorded_by <> $3
+			  AND recorded_at >= COALESCE($4::timestamptz, clock_timestamp())
+			                     - ($5::bigint * INTERVAL '1 millisecond')
 		)
-	`, channelID, s.replicaID, reference, roomEmptyTombstoneWindow.Milliseconds()).Scan(&recent); err != nil {
+	`, channelID, boot, s.replicaID, reference, roomEmptyTombstoneWindow.Milliseconds()).Scan(&recent); err != nil {
 		return false, fmt.Errorf("read room_empty tombstone: %w", err)
 	}
 	return recent, nil

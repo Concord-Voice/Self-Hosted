@@ -146,7 +146,12 @@ redis.call('SET', KEYS[3], ARGV[1], 'PX', ARGV[3])
 if current == ARGV[1] then
   local identity = redis.call('HGET', KEYS[1], 'history_identity')
   if identity and redis.call('HGET', KEYS[1], 'promoted') == '1' then
-    redis.call('SET', KEYS[4], identity, 'NX', 'PX', ARGV[2])
+    -- Move the exact lease, including its committed participants, once.
+    -- A duplicate cleanup must not renew the previous call's lifetime.
+    if redis.call('RENAMENX', KEYS[1], KEYS[4]) == 1 then
+      redis.call('PEXPIRE', KEYS[4], ARGV[2])
+      return 1
+    end
   end
   redis.call('DEL', KEYS[1])
 end
@@ -510,19 +515,61 @@ func LookupDMVoiceCallLease(
 	}, true, nil
 }
 
-// Read live and previous-call evidence in one Redis operation so a concurrent
-// cleanup cannot leave a gap. Only the server-side authorization step captures
-// the caller and ring. A lifecycle refresh cannot set or replace that identity.
+// RecordCallParticipants runs only after the server has committed the
+// participants' presence. A reservation, raw roster or delayed callback
+// cannot create a lease, extend it or add members to its successor.
+var recordCallParticipantsScript = redis.NewScript(`
+if redis.call('HGET', KEYS[1], 'call_id') ~= ARGV[1]
+   or redis.call('HGET', KEYS[1], 'promoted') ~= '1'
+   or not redis.call('HGET', KEYS[1], 'history_identity') then
+  return 0
+end
+for i = 2, #ARGV do
+  redis.call('HSET', KEYS[1], 'participant:' .. ARGV[i], '1')
+end
+return 1
+`)
+
+// RecordCallParticipants remembers the users whose join or heartbeat
+// the control plane committed for this exact call.
+func RecordCallParticipants(ctx context.Context, client *redis.Client, conversationID, callID uuid.UUID, users []uuid.UUID) error {
+	if len(users) == 0 {
+		return nil
+	}
+	if client == nil || conversationID == uuid.Nil || callID == uuid.Nil {
+		return errors.New("missing DM call participation context")
+	}
+	args := make([]any, 1, len(users)+1)
+	args[0] = callID.String()
+	for _, id := range users {
+		if id == uuid.Nil {
+			return errors.New("missing DM call participant")
+		}
+		args = append(args, id.String())
+	}
+	return recordCallParticipantsScript.Run(ctx, client, []string{dmVoiceCallLeaseKey(conversationID)}, args...).Err()
+}
+
+// Select identity and proof together so that cleanup or a replacement
+// between reads cannot mix participants from different calls.
 var dmHistoryEligibilityScript = redis.NewScript(`
-if redis.call('HGET', KEYS[1], 'call_id') == ARGV[1]
-   and redis.call('HGET', KEYS[1], 'promoted') == '1'
-   and redis.call('HGET', KEYS[1], 'history_identity') == ARGV[2] then
-  return 1
+local function matches(key)
+  return redis.call('HGET', key, 'call_id') == ARGV[1]
+     and redis.call('HGET', key, 'promoted') == '1'
+     and redis.call('HGET', key, 'history_identity') == ARGV[2]
 end
-if redis.call('GET', KEYS[2]) == ARGV[2] then
-  return 2
+local key, state = KEYS[1], 1
+if not matches(key) then
+  key, state = KEYS[2], 2
+  if not matches(key) then return {0} end
 end
-return 0
+local result = {state}
+for i = 3, #ARGV do
+  if redis.call('HGET', key, 'participant:' .. ARGV[i]) == '1' then
+    table.insert(result, i - 2)
+  end
+end
+return result
 `)
 
 // CallHistoryEligibility is scoped to writing one summary. Only an exact
@@ -541,23 +588,44 @@ const (
 func CheckCallHistoryEligibility(ctx context.Context, client *redis.Client,
 	conversationID, callID, callerID, ringID uuid.UUID,
 ) (CallHistoryEligibility, error) {
+	summary := CompletedCallSummary{CallID: callID, CallerUserID: callerID, RingID: ringID}
+	return summary.VerifyHistory(ctx, client, conversationID)
+}
+
+// VerifyHistory binds the server's participant evidence to this summary.
+// The terminal payload itself can never populate the proof.
+func (s *CompletedCallSummary) VerifyHistory(ctx context.Context, client *redis.Client, conversationID uuid.UUID) (CallHistoryEligibility, error) {
+	s.proof = callParticipation{}
 	if client == nil {
 		return HistoryUnavailable, errors.New("DM voice call lease store unavailable")
 	}
-	if conversationID == uuid.Nil || callID == uuid.Nil || callerID == uuid.Nil {
+	if conversationID == uuid.Nil || s.CallID == uuid.Nil || s.CallerUserID == uuid.Nil {
 		return HistoryUnavailable, nil
 	}
-	identity := callerID.String() + ":"
-	if ringID != uuid.Nil {
-		identity += ringID.String()
+	identity := s.CallerUserID.String() + ":"
+	if s.RingID != uuid.Nil {
+		identity += s.RingID.String()
 	}
-	eligibility, err := dmHistoryEligibilityScript.Run(ctx, client,
-		[]string{dmVoiceCallLeaseKey(conversationID), dmVoiceCallHistoryKey(conversationID, callID)},
-		callID.String(), identity).Int()
+	users := append([]uuid.UUID{s.CallerUserID}, s.ParticipantUserIDs...)
+	args := []any{s.CallID.String(), identity}
+	for _, id := range users {
+		args = append(args, id.String())
+	}
+	result, err := dmHistoryEligibilityScript.Run(ctx, client,
+		[]string{dmVoiceCallLeaseKey(conversationID), dmVoiceCallHistoryKey(conversationID, s.CallID)},
+		args...).Int64Slice()
 	if err != nil {
 		return HistoryUnavailable, fmt.Errorf("check DM call history eligibility: %w", err)
 	}
-	return CallHistoryEligibility(eligibility), nil
+	if len(result) == 0 || result[0] == 0 {
+		return HistoryUnavailable, nil
+	}
+	proof := callParticipation{conversationID: conversationID, callID: s.CallID, users: make(map[uuid.UUID]bool, len(result)-1)}
+	for _, i := range result[1:] {
+		proof.users[users[i-1]] = true
+	}
+	s.proof = proof
+	return CallHistoryEligibility(result[0]), nil
 }
 
 // BeginDMVoiceCallCleanup atomically tombstones the terminal call, deletes only

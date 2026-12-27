@@ -2,6 +2,7 @@ package natsconformance
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 	"time"
 
@@ -142,4 +143,45 @@ func TestShippedBrokerPermitsCurrentServiceFlows(t *testing.T) {
 			t.Fatalf("receive entitlement at peer control plane: %v", err)
 		}
 	})
+}
+
+func TestShippedBrokerEnforcesServicePermissions(t *testing.T) {
+	url, fixture := natstest.StartBroker(t)
+	for _, tc := range []struct {
+		role, publish, subscribe string
+	}{
+		{natstest.ServiceControlPlane, "voice.joined", "_INBOX.mp.test"},
+		{natstest.ServiceMediaPlane, "voice.commands.v1", "_INBOX.cp.test"},
+		{natstest.ServiceOpsAgent, "ops.metrics.media.v1", "ops.metrics.host.v1"},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			conn := natstest.SDK(t, url, fixture, tc.role)
+			failures := make(chan error, 2)
+			conn.SetErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+				failures <- err
+			})
+			// The server reports permission errors asynchronously. Wait for
+			// each operation separately so one refusal cannot satisfy both.
+			requireRefusal := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatalf("send operation: %v", err)
+				}
+				if err := conn.FlushTimeout(conformanceTimeout); err != nil {
+					t.Fatalf("flush operation: %v", err)
+				}
+				select {
+				case err := <-failures:
+					if !errors.Is(err, nats.ErrPermissionViolation) {
+						t.Fatalf("expected a permission violation, got %v", err)
+					}
+				case <-time.After(conformanceTimeout):
+					t.Fatal("broker did not report the expected permission violation")
+				}
+			}
+			requireRefusal(conn.Publish(tc.publish, []byte("test")))
+			_, err := conn.SubscribeSync(tc.subscribe)
+			requireRefusal(err)
+		})
+	}
 }
