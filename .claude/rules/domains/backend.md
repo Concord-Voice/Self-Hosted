@@ -120,8 +120,10 @@ within the handler deadline, then verifies the call and conversation again.
 Previous-call proof lasts at most 90 seconds. A departed member needs
 server-recorded participation in that exact call. Replay a local roster
 clear with the ended call ID only when no pending call, live lease or
-participants remain. Test both concurrent and sequential delivery and
-verify that a replacement call survives.
+participants remain. Verify the roster before local delivery, independently
+of whether history already exists, succeeds on retry or hits the storage
+quota. Test both concurrent and sequential delivery and verify that a
+replacement call survives.
 
 `voice_participants.lifecycle_event_at` is producer ordering evidence. The
 PostgreSQL-assigned `lifecycle_observed_at` is lease evidence for reconciliation.

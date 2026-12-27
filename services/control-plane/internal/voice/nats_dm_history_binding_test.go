@@ -90,7 +90,12 @@ func TestHandleRoomEmpty_DMHistoryRequiresTerminalCallEvidence(t *testing.T) {
 	})
 
 	t.Run("requires every listed participant to belong to the conversation", func(t *testing.T) {
-		ts, sub, conversationID, caller, _, priorCallID, _ := setupTerminalDMCallWithReplacement(t)
+		ts, sub, conversationID, caller, _, priorCallID, successor := setupTerminalDMCallWithReplacement(t)
+		// Remove the successor so only the membership check prevents replay.
+		require.NoError(t, dm.DeleteDMVoiceCallLease(context.Background(), ts.Redis, uuid.MustParse(conversationID), uuid.MustParse(successor)))
+		sub.SetPrivateVoiceDurabilityHooksForTest(nil, nil, func(_, _ uuid.UUID, action string) {
+			assert.NotEqual(t, "room_empty", action)
+		})
 
 		sub.HandleRoomEmptyAt(dmRoomEmptySummary(t, conversationID, priorCallID, caller.ID, []string{caller.ID, uuid.New().String()}), time.Now().UTC())
 
@@ -99,31 +104,50 @@ func TestHandleRoomEmpty_DMHistoryRequiresTerminalCallEvidence(t *testing.T) {
 }
 
 func TestRoomEmptyReplaysLocalRosterAfterPeerCleanup(t *testing.T) {
-	ts := testhelpers.SetupTestServer(t)
-	winner := newTestSubscriber(ts)
-	replicaHub, replicaURL := newVoiceReplicaHub(t, ts)
-	peer := newTestSubscriberWithHub(ts, replicaHub)
-	caller := ts.CreateTestUser(t, "ended_roster_caller")
-	member := ts.CreateTestUser(t, "ended_roster_peer")
-	conversation := ts.CreateDMConversation(t, caller.ID, member.ID)
-	call := uuid.NewString()
-	authorizeDMCallHistory(t, ts, conversation, caller.ID, call, call)
-	insertDMVoiceParticipant(t, ts.DB, conversation, member.ID)
-	summary := dmRoomEmptySummary(t, conversation, call, caller.ID, []string{caller.ID, member.ID})
-	winner.HandleRoomEmptyAt(summary, time.Now().UTC())
-	require.Zero(t, countDMVoiceParticipants(t, ts.DB, conversation))
-	require.Equal(t, 1, dmCallEventCount(t, ts, call))
+	for _, tc := range []struct {
+		name                 string
+		winnerRows, peerRows int
+	}{
+		{"duplicate history", 1, 1},
+		{"quota exhausted on both replicas", 0, 0},
+		{"quota restored before peer delivery", 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := testhelpers.SetupTestServer(t)
+			winner := newTestSubscriber(ts)
+			replicaHub, replicaURL := newVoiceReplicaHub(t, ts)
+			peer := newTestSubscriberWithHub(ts, replicaHub)
+			caller := ts.CreateTestUser(t, "ended_roster_caller")
+			member := ts.CreateTestUser(t, "ended_roster_peer")
+			conversation := ts.CreateDMConversation(t, caller.ID, member.ID)
+			call := uuid.NewString()
+			authorizeDMCallHistory(t, ts, conversation, caller.ID, call, call)
+			insertDMVoiceParticipant(t, ts.DB, conversation, member.ID)
+			summary := dmRoomEmptySummary(t, conversation, call, caller.ID, []string{caller.ID, member.ID})
+			if tc.winnerRows == 0 {
+				_, err := testhelpers.AdminDB(t).Exec(`UPDATE message_id_reservation_quota SET max_issued = issued`)
+				require.NoError(t, err)
+			}
+			winner.HandleRoomEmptyAt(summary, time.Now().UTC())
+			require.Zero(t, countDMVoiceParticipants(t, ts.DB, conversation))
+			require.Equal(t, tc.winnerRows, dmCallEventCount(t, ts, call))
+			if tc.peerRows > tc.winnerRows {
+				_, err := testhelpers.AdminDB(t).Exec(`UPDATE message_id_reservation_quota SET max_issued = issued + 1`)
+				require.NoError(t, err)
+			}
 
-	// Connect to the other hub after cleanup so the winner cannot supply
-	// the frame. The peer must deliver it even for a duplicate history row.
-	conn := connectVoiceWireClientAtURL(t, ts, replicaHub, replicaURL, member)
-	synchronizeVoiceWireClient(t, conn)
-	peer.HandleRoomEmptyAt(summary, time.Now().UTC())
-	frame := waitForVoiceWireType(t, conn, "dm_voice_state_update")
-	require.Equal(t, "room_empty", frame.Data["action"])
-	require.Equal(t, conversation, frame.Data["conversation_id"])
-	require.Equal(t, call, frame.Data["call_id"])
-	require.Equal(t, 1, dmCallEventCount(t, ts, call))
+			// Only the peer can supply this frame, regardless of which
+			// replica, if any, was able to write the history row.
+			conn := connectVoiceWireClientAtURL(t, ts, replicaHub, replicaURL, member)
+			synchronizeVoiceWireClient(t, conn)
+			peer.HandleRoomEmptyAt(summary, time.Now().UTC())
+			require.Equal(t, tc.peerRows, dmCallEventCount(t, ts, call))
+			frame := waitForVoiceWireType(t, conn, "dm_voice_state_update")
+			require.Equal(t, "room_empty", frame.Data["action"])
+			require.Equal(t, conversation, frame.Data["conversation_id"])
+			require.Equal(t, call, frame.Data["call_id"])
+		})
+	}
 }
 
 // Hold the first replica immediately after its history lookup. The other

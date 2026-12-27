@@ -7622,6 +7622,15 @@ func (s *NATSSubscriber) persistDMRoomEmptySummary(
 	if eligibility == dm.HistoryUnavailable {
 		return true, false
 	}
+	// Local roster delivery cannot depend on a best-effort history write.
+	// Validate the peer's roster independently, even when storage is full.
+	if eligibility == dm.HistoryPrevious {
+		if err := dm.CheckCompletedCallParticipants(ctx, s.db, conversationID, summary); err != nil {
+			s.log.Warn("Could not confirm peer call membership", "failure_class", "participant_check")
+			return true, false
+		}
+		s.replayEndedDMCall(ctx, event, conversationID, summary.CallID)
+	}
 	row, err := dm.InsertCompletedCallEvent(ctx, s.db, conversationID, summary)
 	if errors.Is(err, dm.ErrCallParticipantMismatch) {
 		s.log.Warn("Ignored DM call history for non-member", "action", "participant_mismatch")
@@ -7631,9 +7640,6 @@ func (s *NATSSubscriber) persistDMRoomEmptySummary(
 		s.logDMCallEventFailure(err)
 	}
 	s.publishDMCallEvent(ctx, conversationID, row)
-	if eligibility == dm.HistoryPrevious && err == nil && row == nil {
-		s.replayEndedDMCall(ctx, event, conversationID, summary.CallID)
-	}
 	return true, eligibility == dm.HistoryCurrent
 }
 
