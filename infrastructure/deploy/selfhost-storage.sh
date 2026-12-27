@@ -468,7 +468,7 @@ except OSError:
 _selfhost_storage_media_failure() {
   local result="$1" state reason='start failed' phase
   case "$result" in
-    124|137) reason='startup deadline reached (210s)' ;;
+    124|137) reason='startup deadline reached (300s)' ;;
   esac
   state="$(timeout --kill-after=1s 5s docker ps --all \
     --filter "label=com.docker.compose.project=$SELFHOST_STORAGE_PROJECT_NAME" \
@@ -520,7 +520,7 @@ selfhost_storage_compose() {
         _selfhost_storage_refuse 'selfhost-storage: install GNU coreutils timeout before starting media-plane'
         exit 1
       fi
-      deadline=(timeout --kill-after=10s 210s)
+      deadline=(timeout --kill-after=10s 300s)
     fi
     exec {stdout_fd}>&1
     diagnostic="$(

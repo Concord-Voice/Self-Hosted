@@ -102,11 +102,16 @@ The acceptance run used bundled storage. If you choose your own S3-compatible st
 ### Check media startup
 
 When you run `concord-selfhost up` or restore a backup, the wrapper uses GNU Coreutils
-`timeout` to limit the media-plane Compose start to 210 seconds. It allows
+`timeout` to limit the media-plane Compose start to 300 seconds. It allows
 10 seconds for termination and up to 6 seconds for a status query.
 This limit applies to that start step. It excludes image builds, the rest
 of the restore and separate readiness checks. Docker can continue work after
 the client exits. Check the container state before you retry.
+
+On one Ubuntu 24.04 arm64 guest with four virtual CPUs and 8 GiB of RAM,
+Docker published the 2,000 UDP ports twice during one start. The container
+reached healthy status after 230 seconds with the userland proxy off.
+This observation does not establish minimum host resources or call capacity.
 
 - **Created** means Docker has yet to start the process. Check available
   memory, process limits, Docker logs and [port reservations](#reserve-the-media-and-turn-ports).

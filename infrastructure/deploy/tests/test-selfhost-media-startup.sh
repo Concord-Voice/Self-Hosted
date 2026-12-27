@@ -76,8 +76,8 @@ grep -Fq 'media-plane' "$FIX/stderr" || fail 'media-plane was not identified'
 grep -Fq 'Created' "$FIX/stderr" || fail 'container phase was not reported'
 grep -Fq '40000-40031' "$FIX/stderr" || fail 'effective UDP range was not reported'
 grep -Fq 'private-media-stall-sentinel' "$FIX/stderr" && fail 'private Compose output leaked'
-grep -Fq -- '--kill-after=10s 210s docker compose' "$STATE/timeout-argv" \
-  || fail 'media start did not use the 210 second wall-clock guard'
+grep -Fq -- '--kill-after=10s 300s docker compose' "$STATE/timeout-argv" \
+  || fail 'media start did not use the 300 second wall-clock guard'
 
 grep -Fq 'Check Docker' "$FIX/stderr" || fail 'missing corrective guidance'
 grep -Fq -- '--kill-after=1s 5s docker ps' "$STATE/timeout-argv" || fail 'unbounded status query'
