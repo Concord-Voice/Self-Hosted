@@ -1239,6 +1239,15 @@ jobs:
       # CI needs stubs to traverse the YAML even though `up` is never run.
       FEEDBACK_PAT: CI_STUB_NOT_A_SECRET_feedback_pat   # pragma: allowlist secret
       FEEDBACK_REPO: ci-stub/feedback-repo
+      # Compose expands required NATS values even for build-only jobs.
+      NATS_CERTS_DIR: /ci-placeholder/nats
+      NATS_CONTROL_PLANE_NKEY_PUBLIC: ci-placeholder-control-plane-public
+      NATS_MEDIA_PLANE_NKEY_PUBLIC: ci-placeholder-media-plane-public
+      NATS_OPS_AGENT_NKEY_PUBLIC: ci-placeholder-ops-agent-public
+      NATS_CONTROL_PLANE_NKEY_SEED: ci-placeholder-control-plane-seed
+      NATS_MEDIA_PLANE_NKEY_SEED: ci-placeholder-media-plane-seed
+      NATS_OPS_AGENT_NKEY_SEED: ci-placeholder-ops-agent-seed
+      BUS_MAC_KEYRING: ci-placeholder-keyring
       # Synthetic build-only values; production keeps the required Compose inputs.
       WS_EVENT_BUDGET_ENABLED: "true"
       WS_EVENT_BUDGET_SCALE_PERCENT: "100"
