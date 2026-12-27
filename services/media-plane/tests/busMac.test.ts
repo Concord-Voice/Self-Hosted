@@ -192,6 +192,19 @@ describe('busMac shared vectors', () => {
     expect(ring.open(row.family, row.subject, envelope, row.now_ms)).toBe(row.body);
   });
 
+  it('keeps nested JSON inside a string body and rejects container-valued fields', () => {
+    const { keyring, family, subject, now_ms: now } = vectors.sign[0];
+    const ring = parseKeyring(keyring);
+    const body = JSON.stringify({ events: ['a,b', '}', '"'] });
+    const envelope = ring.sign(family, subject, body, now);
+    const fields = JSON.parse(envelope) as Record<string, unknown>;
+    expect(ring.open(family, subject, JSON.stringify(fields, null, 2), now)).toBe(body);
+    for (const value of [{ events: [] }, [body]]) {
+      const raw = JSON.stringify({ ...fields, body: value });
+      expect(codeOf(() => ring.open(family, subject, raw, now))).toBe('bad_envelope');
+    }
+  });
+
   it.each(vectors.open)('open/$group/$name', (row) => {
     const ring = parseKeyring(row.keyring);
     let body = '';

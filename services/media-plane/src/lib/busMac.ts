@@ -20,12 +20,10 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import {
   BUS_MAC_PURPOSES,
-  FAMILY_LIFECYCLE,
-  FAMILY_TELEMETRY,
   type BusMacPurposeKind,
 } from './busMacRegistry.js';
 
-export { FAMILY_LIFECYCLE, FAMILY_TELEMETRY };
+export { FAMILY_LIFECYCLE, FAMILY_TELEMETRY } from './busMacRegistry.js';
 
 export const MIN_KEY_BYTES = 32;
 export const MAX_PAST_SKEW_MS = 60_000;
@@ -35,7 +33,7 @@ const MAC_VERSION = 'concord-bus-mac/v1';
 const MAC_BYTES = 32;
 const KID_PATTERN = /^[a-z0-9]{1,16}$/;
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]*$/;
-const INTEGER_LITERAL = /^(0|[1-9][0-9]*)$/;
+const INTEGER_LITERAL = /^(0|[1-9]\d*)$/;
 const ENVELOPE_MEMBERS: ReadonlySet<string> = new Set(['v', 'kid', 'ts', 'mac', 'body']);
 
 export type BusMacErrorCode =
@@ -306,7 +304,7 @@ function decodeEnvelope(text: string): Envelope {
 }
 
 function jsonString(raw: string | undefined): string | undefined {
-  if (raw === undefined || !raw.startsWith('"')) return undefined;
+  if (!raw?.startsWith('"')) return undefined;
   const value: unknown = JSON.parse(raw);
   return typeof value === 'string' ? Buffer.from(value, 'utf8').toString('utf8') : undefined;
 }
@@ -329,30 +327,37 @@ function endOfString(text: string, from: number): number {
   return -1;
 }
 
-/** Index just past the value starting at `from`, or -1. */
-function endOfValue(text: string, from: number): number {
-  let depth = 0;
+// Every envelope field is a scalar, including the JSON body encoded as a
+// string. JSON.parse has already validated the syntax. Keep the original
+// token so version and timestamp checks can reject alternate number spellings.
+function endOfScalar(text: string, from: number): number {
+  if (text[from] === '"') return endOfString(text, from);
+  if (text[from] === '{' || text[from] === '[') return -1;
   let i = from;
-  while (i < text.length) {
-    const c = text[i];
-    if (c === '"') {
-      i = endOfString(text, i);
-      if (i < 0) return -1;
-      if (depth === 0) return i;
-      continue;
-    }
-    if (c === '{' || c === '[') {
-      depth++;
-    } else if (c === '}' || c === ']') {
-      if (depth === 0) return i;
-      depth--;
-      if (depth === 0) return i + 1;
-    } else if (depth === 0 && (c === ',' || isJsonWhitespace(c))) {
-      return i;
-    }
+  while (i < text.length && text[i] !== ',' && text[i] !== '}' && !isJsonWhitespace(text[i])) {
     i++;
   }
-  return depth === 0 ? i : -1;
+  return i;
+}
+
+interface ParsedTopLevelMember {
+  name: string;
+  value: string;
+  next: number;
+}
+
+function parseTopLevelMember(text: string, from: number): ParsedTopLevelMember | undefined {
+  if (text[from] !== '"') return undefined;
+  const nameEnd = endOfString(text, from);
+  if (nameEnd < 0) return undefined;
+  const name: unknown = JSON.parse(text.slice(from, nameEnd));
+  if (typeof name !== 'string') return undefined;
+  const colon = skipWhitespace(text, nameEnd);
+  if (text[colon] !== ':') return undefined;
+  const valueStart = skipWhitespace(text, colon + 1);
+  const valueEnd = endOfScalar(text, valueStart);
+  if (valueEnd < 0) return undefined;
+  return { name, value: text.slice(valueStart, valueEnd), next: skipWhitespace(text, valueEnd) };
 }
 
 /**
@@ -366,18 +371,10 @@ function topLevelMembers(text: string): Array<[string, string]> | undefined {
   i = skipWhitespace(text, i + 1);
   if (text[i] === '}') return skipWhitespace(text, i + 1) === text.length ? members : undefined;
   for (;;) {
-    if (text[i] !== '"') return undefined;
-    const nameEnd = endOfString(text, i);
-    if (nameEnd < 0) return undefined;
-    const name: unknown = JSON.parse(text.slice(i, nameEnd));
-    if (typeof name !== 'string') return undefined;
-    i = skipWhitespace(text, nameEnd);
-    if (text[i] !== ':') return undefined;
-    const valueStart = skipWhitespace(text, i + 1);
-    const valueEnd = endOfValue(text, valueStart);
-    if (valueEnd < 0) return undefined;
-    members.push([name, text.slice(valueStart, valueEnd)]);
-    i = skipWhitespace(text, valueEnd);
+    const member = parseTopLevelMember(text, i);
+    if (member === undefined) return undefined;
+    members.push([member.name, member.value]);
+    i = member.next;
     if (text[i] === ',') {
       i = skipWhitespace(text, i + 1);
       continue;

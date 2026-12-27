@@ -37,6 +37,8 @@ const (
 	ServiceOpsAgent     = "ops-agent"
 )
 
+const publicKeyFile = "nkey.pub"
+
 var services = []string{ServiceControlPlane, ServiceMediaPlane, ServiceOpsAgent}
 
 // ServiceRoles returns the service identities represented in every fixture.
@@ -133,7 +135,7 @@ func inspect(directory string) (Fixture, bool, error) {
 	defer func() { _ = files.Close() }()
 	for _, service := range services {
 		credential := fixture.Services[service]
-		publicKey, err := files.ReadFile(filepath.Join(service, "nkey.pub"))
+		publicKey, err := files.ReadFile(filepath.Join(service, publicKeyFile))
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return fixture, false, nil
@@ -195,7 +197,7 @@ func generate(directory string) (Fixture, error) {
 			return Fixture{}, fmt.Errorf("read NATS user public key: %w", err)
 		}
 		credential.PublicKey = publicKey
-		if err := writePublic(filepath.Join(filepath.Dir(credential.SeedFile), "nkey.pub"), []byte(publicKey+"\n")); err != nil {
+		if err := writePublic(filepath.Join(filepath.Dir(credential.SeedFile), publicKeyFile), []byte(publicKey+"\n")); err != nil {
 			return Fixture{}, err
 		}
 		fixture.Services[service] = credential
@@ -327,7 +329,7 @@ func fixturePaths(fixture Fixture) []string {
 	paths = append(paths, fixture.CAFile, fixture.KeyringFile, fixture.ServerCertFile, fixture.ServerKeyFile, filepath.Join(fixture.Directory, "nats.env"))
 	for _, service := range services {
 		credential := fixture.Services[service]
-		paths = append(paths, credential.CertFile, credential.KeyFile, credential.SeedFile, filepath.Join(filepath.Dir(credential.SeedFile), "nkey.pub"))
+		paths = append(paths, credential.CertFile, credential.KeyFile, credential.SeedFile, filepath.Join(filepath.Dir(credential.SeedFile), publicKeyFile))
 	}
 	return paths
 }
@@ -540,7 +542,7 @@ func repositoryRoot() (string, error) {
 func stageBroker(ctx context.Context, root, dir string) error {
 	ctx, cancel := context.WithTimeout(ctx, 115*time.Second)
 	defer cancel()
-	resolver := exec.CommandContext(ctx, "bash", "scripts/test-tools/nats-server.sh", "--stage-fixture")
+	resolver := exec.CommandContext(ctx, "/bin/bash", "scripts/test-tools/nats-server.sh", "--stage-fixture")
 	resolver.Dir = root
 	resolver.Env = append(resolver.Environ(), "NATS_TEST_STAGE_DIR="+dir)
 	resolver.Cancel = func() error { return resolver.Process.Signal(syscall.SIGTERM) }

@@ -7,8 +7,10 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +31,8 @@ func TestValidateCredentialsRejectsUnsafeURLAndUnknownIdentity(t *testing.T) {
 	credentials := testCredentials(t)
 
 	require.Error(t, ValidateCredentials("nats://nats:4222", IdentityControlPlane, credentials))
-	require.Error(t, ValidateCredentials("tls://user:password@nats:4222", IdentityControlPlane, credentials))
+	withUserInfo := url.URL{Scheme: "tls", Host: "nats:4222", User: url.UserPassword("user", t.Name())}
+	require.Error(t, ValidateCredentials(withUserInfo.String(), IdentityControlPlane, credentials))
 	require.Error(t, ValidateCredentials("tls://nats:4222", Identity("other"), credentials))
 }
 
@@ -38,6 +41,31 @@ func TestValidateCredentialsAcceptsTLSUserNKeyCredentials(t *testing.T) {
 
 	require.NoError(t, ValidateCredentials("tls://nats:4222", IdentityControlPlane, credentials))
 	require.NoError(t, ValidateCredentials("tls://nats:4222", IdentityOpsAgent, credentials))
+}
+
+func TestValidateEnvironmentChecksFilesBeforeDial(t *testing.T) {
+	const endpoint = "tls://127.0.0.1:1"
+	c := testCredentials(t)
+	t.Setenv(natsNKeySeedEnv, c.NKeySeed)
+	t.Setenv(natsTLSCAFileEnv, c.TLSCAFile)
+	t.Setenv(natsTLSCertFileEnv, c.TLSCertFile)
+	t.Setenv(natsTLSKeyFileEnv, c.TLSKeyFile)
+	require.NoError(t, ValidateEnvironment(endpoint, IdentityMediaPlane))
+
+	for _, tc := range []struct{ key, value, message string }{
+		{natsNKeySeedEnv, " ", "incomplete"},
+		{natsNKeySeedEnv, "invalid", "parse NATS NKey seed"},
+		{natsTLSCAFileEnv, filepath.Join(t.TempDir(), "missing"), "read NATS TLS CA"},
+		{natsTLSCAFileEnv, c.TLSKeyFile, "parse NATS TLS CA"},
+		{natsTLSKeyFileEnv, c.TLSCertFile, "load NATS TLS client certificate"},
+	} {
+		t.Run(tc.message, func(t *testing.T) {
+			t.Setenv(tc.key, tc.value)
+			err := ValidateEnvironment(endpoint, IdentityMediaPlane)
+			require.ErrorContains(t, err, tc.message)
+			require.False(t, strings.Contains(err.Error(), c.NKeySeed), "must not log the service seed")
+		})
+	}
 }
 
 func testCredentials(t *testing.T) Credentials {

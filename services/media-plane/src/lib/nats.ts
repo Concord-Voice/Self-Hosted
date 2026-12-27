@@ -61,6 +61,19 @@ const voiceCommandOwnerStream = `KV_${voiceCommandOwnerBucket}`;
 const voiceCommandOwnerKey = 'authoritative';
 const voiceCommandGenerationMetadata = 'concord.voice-enforcement.generation';
 
+function familyForSubject(subject: string): string | undefined {
+  if (subject === 'voice.tier_violation') return FAMILY_TELEMETRY;
+  if (
+    subject === 'voice.joined' ||
+    subject === 'voice.left' ||
+    subject === 'voice.room_empty' ||
+    subject === 'voice.heartbeat'
+  ) {
+    return FAMILY_LIFECYCLE;
+  }
+  return undefined;
+}
+
 function commandUnavailable(): Error {
   return new Error('Voice command transport unavailable');
 }
@@ -688,7 +701,10 @@ export class NatsService {
   private busMacKeyring: BusMacKeyring | undefined;
 
   private lifecycleKeyring(): BusMacKeyring {
-    return (this.busMacKeyring ??= parseKeyring(config.busMacKeyring ?? ''));
+    if (this.busMacKeyring === undefined) {
+      this.busMacKeyring = parseKeyring(config.busMacKeyring ?? '');
+    }
+    return this.busMacKeyring;
   }
   private emitSecurityEvent: EmitSecurityEvent | undefined;
   private securityDegraded = false;
@@ -929,15 +945,7 @@ export class NatsService {
     }
 
     try {
-      const family =
-        subject === 'voice.tier_violation'
-          ? FAMILY_TELEMETRY
-          : subject === 'voice.joined' ||
-              subject === 'voice.left' ||
-              subject === 'voice.room_empty' ||
-              subject === 'voice.heartbeat'
-            ? FAMILY_LIFECYCLE
-            : undefined;
+      const family = familyForSubject(subject);
       const encoded = family
         ? jsonCodec.encode(
             this.lifecycleKeyring().sign(family, subject, JSON.stringify(data), Date.now())

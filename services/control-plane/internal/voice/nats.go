@@ -1001,25 +1001,9 @@ func lockVoiceParticipantUsersTx(
 	if tx == nil || len(userIDs) == 0 {
 		return errors.New("invalid voice participant user locks")
 	}
-	ordered := append([]uuid.UUID(nil), userIDs...)
-	sort.Slice(ordered, func(left, right int) bool {
-		return ordered[left].String() < ordered[right].String()
-	})
-	unique := ordered[:0]
-	for _, userID := range ordered {
-		if userID == uuid.Nil {
-			return errors.New("invalid voice participant user lock")
-		}
-		if len(unique) == 0 || unique[len(unique)-1] != userID {
-			unique = append(unique, userID)
-		}
-	}
-	if len(unique) > maxServerVoiceParticipantIDs {
-		return errors.New("voice participant user lock limit exceeded")
-	}
-	rawUserIDs := make([]string, 0, len(unique))
-	for _, userID := range unique {
-		rawUserIDs = append(rawUserIDs, userID.String())
+	unique, rawUserIDs, err := voiceParticipantUserLockIDs(userIDs)
+	if err != nil {
+		return err
 	}
 	var query string
 	switch mode {
@@ -1060,6 +1044,30 @@ func lockVoiceParticipantUsersTx(
 		return &voiceParticipantUsersMissingError{missing: missing}
 	}
 	return nil
+}
+
+func voiceParticipantUserLockIDs(userIDs []uuid.UUID) ([]uuid.UUID, []string, error) {
+	ordered := append([]uuid.UUID(nil), userIDs...)
+	sort.Slice(ordered, func(left, right int) bool {
+		return ordered[left].String() < ordered[right].String()
+	})
+	unique := ordered[:0]
+	for _, userID := range ordered {
+		if userID == uuid.Nil {
+			return nil, nil, errors.New("invalid voice participant user lock")
+		}
+		if len(unique) == 0 || unique[len(unique)-1] != userID {
+			unique = append(unique, userID)
+		}
+	}
+	if len(unique) > maxServerVoiceParticipantIDs {
+		return nil, nil, errors.New("voice participant user lock limit exceeded")
+	}
+	rawUserIDs := make([]string, 0, len(unique))
+	for _, userID := range unique {
+		rawUserIDs = append(rawUserIDs, userID.String())
+	}
+	return unique, rawUserIDs, nil
 }
 
 func tryLockServerVoiceLifecycleTx(
@@ -4021,23 +4029,12 @@ func (s *NATSSubscriber) mutateServerVoiceParticipant(
 	if !hasOrigin {
 		return mutationResult, false, voiceLifecycleRejected, nil
 	}
-	request := voiceLifecycleClaimRequest{
-		category: presence.CategoryServerVoice, senderID: senderID,
-		token: channelID, eventAt: eventAt, active: true,
+	request, found, err := s.serverVoiceParticipantClaimRequest(ctx, serverID, channelID, senderID, eventAt, config.admission)
+	if err != nil {
+		return mutationResult, false, voiceLifecycleRejected, err
 	}
-	if config.admission == nil {
-		request.heartbeatServerID = serverID
-		if request.heartbeatServerID == uuid.Nil {
-			// Direct upserts have no room metadata. Resolve the lock scope
-			// before starting the transaction, then check it under the lock.
-			err := s.db.QueryRowContext(ctx, `SELECT server_id FROM channels WHERE id = $1`, channelID).Scan(&request.heartbeatServerID)
-			if errors.Is(err, sql.ErrNoRows) {
-				return mutationResult, false, voiceLifecycleRejected, nil
-			}
-			if err != nil {
-				return mutationResult, false, voiceLifecycleRejected, fmt.Errorf("read heartbeat server: %w", err)
-			}
-		}
+	if !found {
+		return mutationResult, false, voiceLifecycleRejected, nil
 	}
 	applied, claimStatus, err := s.withVoiceLifecycleClaimStatusInParticipantSet(
 		ctx, request,
@@ -4075,6 +4072,35 @@ func (s *NATSSubscriber) mutateServerVoiceParticipant(
 		},
 	)
 	return mutationResult, applied, claimStatus, err
+}
+
+func (s *NATSSubscriber) serverVoiceParticipantClaimRequest(
+	ctx context.Context,
+	serverID, channelID, senderID uuid.UUID,
+	eventAt time.Time,
+	admission *voiceJoinedAdmission,
+) (voiceLifecycleClaimRequest, bool, error) {
+	request := voiceLifecycleClaimRequest{
+		category: presence.CategoryServerVoice, senderID: senderID,
+		token: channelID, eventAt: eventAt, active: true,
+	}
+	if admission != nil {
+		return request, true, nil
+	}
+	request.heartbeatServerID = serverID
+	if request.heartbeatServerID != uuid.Nil {
+		return request, true, nil
+	}
+	// Direct upserts have no room metadata. Resolve the lock scope before
+	// starting the transaction, then check it under the lock.
+	err := s.db.QueryRowContext(ctx, `SELECT server_id FROM channels WHERE id = $1`, channelID).Scan(&request.heartbeatServerID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return request, false, nil
+	}
+	if err != nil {
+		return request, false, fmt.Errorf("read heartbeat server: %w", err)
+	}
+	return request, true, nil
 }
 
 // lockHeartbeatVisibilityTx orders service-originated claims against role,
@@ -4201,37 +4227,9 @@ func moveServerVoiceParticipant(
 	eventAt time.Time,
 	admission *voiceJoinedAdmission,
 ) (serverVoiceMutationResult, error) {
-	origin, hasOrigin := lifecycleOrigin(ctx)
-	if !hasOrigin {
-		return serverVoiceMutationResult{}, nil
-	}
-	claimAuthorized := admission != nil || serverVoiceClaimAuthorized(ctx)
-	var (
-		lockedChannelID uuid.UUID
-		lockedServerID  uuid.NullUUID
-	)
-	if err := tx.QueryRowContext(ctx, `SELECT id, server_id FROM channels WHERE id = $1 FOR UPDATE`, channelID).Scan(&lockedChannelID, &lockedServerID); err != nil {
-		return serverVoiceMutationResult{}, fmt.Errorf("lock server voice channel for capacity: %w", err)
-	}
-	if admission == nil {
-		member, err := lockServerVoiceMembershipTx(ctx, tx, lockedServerID, senderID)
-		if err != nil || !member {
-			return serverVoiceMutationResult{}, err
-		}
-	}
-	var (
-		participantCount int
-		alreadyPresent   bool
-	)
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*), COALESCE(BOOL_OR(user_id = $2), FALSE)
-		FROM voice_participants
-		WHERE channel_id = $1`, channelID, senderID,
-	).Scan(&participantCount, &alreadyPresent); err != nil {
-		return serverVoiceMutationResult{}, fmt.Errorf("count locked server voice participants: %w", err)
-	}
-	if participantCount >= maxServerVoiceParticipantIDs && !alreadyPresent {
-		return serverVoiceMutationResult{}, errServerVoiceParticipantLimit
+	origin, claimAuthorized, err := prepareServerVoiceParticipantMoveTx(ctx, tx, channelID, senderID, admission)
+	if err != nil || origin == uuid.Nil {
+		return serverVoiceMutationResult{}, err
 	}
 	var (
 		upsertedCount         int
@@ -4245,7 +4243,7 @@ func moveServerVoiceParticipant(
 	if admission != nil {
 		admissionParam, socketParam = admission.admissionID, admission.socketID
 	}
-	err := tx.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		WITH prior_target AS MATERIALIZED (
 			SELECT admission_id, admission_socket_id, media_boot_id,
 			       (disconnected_at IS NOT NULL AND disconnect_expires_at > clock_timestamp()) AS was_soft_disconnected
@@ -4365,6 +4363,42 @@ func moveServerVoiceParticipant(
 		result.removedRoomIDs = append(result.removedRoomIDs, roomID)
 	}
 	return result, nil
+}
+
+func prepareServerVoiceParticipantMoveTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	channelID, senderID uuid.UUID,
+	admission *voiceJoinedAdmission,
+) (uuid.UUID, bool, error) {
+	origin, hasOrigin := lifecycleOrigin(ctx)
+	if !hasOrigin {
+		return uuid.Nil, false, nil
+	}
+	var lockedServerID uuid.NullUUID
+	var lockedChannelID uuid.UUID
+	if err := tx.QueryRowContext(ctx, `SELECT id, server_id FROM channels WHERE id = $1 FOR UPDATE`, channelID).Scan(&lockedChannelID, &lockedServerID); err != nil {
+		return uuid.Nil, false, fmt.Errorf("lock server voice channel for capacity: %w", err)
+	}
+	if admission == nil {
+		member, err := lockServerVoiceMembershipTx(ctx, tx, lockedServerID, senderID)
+		if err != nil || !member {
+			return uuid.Nil, false, err
+		}
+	}
+	var participantCount int
+	var alreadyPresent bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(BOOL_OR(user_id = $2), FALSE)
+		FROM voice_participants
+		WHERE channel_id = $1`, channelID, senderID,
+	).Scan(&participantCount, &alreadyPresent); err != nil {
+		return uuid.Nil, false, fmt.Errorf("count locked server voice participants: %w", err)
+	}
+	if participantCount >= maxServerVoiceParticipantIDs && !alreadyPresent {
+		return uuid.Nil, false, errServerVoiceParticipantLimit
+	}
+	return origin, admission != nil || serverVoiceClaimAuthorized(ctx), nil
 }
 
 // consumeServerVoiceAdmission removes the join's exact reservation. Finding
@@ -6996,23 +7030,8 @@ func (s *NATSSubscriber) handleServerVoiceJoined(
 	room *roomContext,
 	eventAt time.Time,
 ) bool {
-	senderID, err := uuid.Parse(event.UserID)
-	if err != nil || senderID == uuid.Nil {
-		s.log.Error("Rejected voice.joined with invalid sender")
-		return false
-	}
-	channelID, err := uuid.Parse(event.ChannelID)
-	if err != nil || channelID == uuid.Nil {
-		s.log.Error("Rejected voice.joined with invalid room")
-		return false
-	}
-	admission, err := parseVoiceJoinedAdmission(event)
-	if err != nil {
-		s.log.Error("Rejected voice.joined with invalid admission")
-		return false
-	}
+	senderID, channelID, admission := s.parseServerVoiceJoined(event)
 	if admission == nil {
-		s.log.Warn("Rejected voice.joined without admission", "failure_class", "admission")
 		return false
 	}
 	s.convergeServerVoiceParticipant(ctx, room, channelID, senderID)
@@ -7092,6 +7111,29 @@ func (s *NATSSubscriber) handleServerVoiceJoined(
 	})
 	s.finalizeOtherScopeSoftDisconnects(ctx, senderID, channelID, uuid.Nil, broadcastAt)
 	return true
+}
+
+func (s *NATSSubscriber) parseServerVoiceJoined(event voiceJoinedEvent) (uuid.UUID, uuid.UUID, *voiceJoinedAdmission) {
+	senderID, err := uuid.Parse(event.UserID)
+	if err != nil || senderID == uuid.Nil {
+		s.log.Error("Rejected voice.joined with invalid sender")
+		return uuid.Nil, uuid.Nil, nil
+	}
+	channelID, err := uuid.Parse(event.ChannelID)
+	if err != nil || channelID == uuid.Nil {
+		s.log.Error("Rejected voice.joined with invalid room")
+		return uuid.Nil, uuid.Nil, nil
+	}
+	admission, err := parseVoiceJoinedAdmission(event)
+	if err != nil {
+		s.log.Error("Rejected voice.joined with invalid admission")
+		return uuid.Nil, uuid.Nil, nil
+	}
+	if admission == nil {
+		s.log.Warn("Rejected voice.joined without admission", "failure_class", "admission")
+		return uuid.Nil, uuid.Nil, nil
+	}
+	return senderID, channelID, admission
 }
 
 func (s *NATSSubscriber) handleLeft(data []byte, receivedAt time.Time) {
