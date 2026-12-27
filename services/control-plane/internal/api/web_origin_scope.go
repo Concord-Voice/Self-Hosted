@@ -54,6 +54,10 @@ var webRouteGroups = map[string]bool{
 	"/api/v1/billing/stripe":                        false, // payment webhook
 	"/api/v1/dm/conversations/:id/voice/authorize":  false, // media plane
 	"/api/v1/media/feedback-screenshots":            false, // GitHub's image proxy
+
+	// Explicitly pin the receipt route even though its parent is web-allowed:
+	// the status-only capability is intentionally callable after logout.
+	"/api/v1/privacy/erase-account/v2/status": true,
 }
 
 // webOriginScope holds a browser page on a web client origin to webRouteGroups.

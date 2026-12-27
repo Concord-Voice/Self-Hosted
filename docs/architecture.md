@@ -109,6 +109,8 @@ Migrations 000229 and 000230 add per-database runtime roles: a login role with r
 
 The [SQL migrations](../services/control-plane/migrations) also define roles, channel overrides, attachment records, retention rules and indexes. The `link_preview_policies` table stores each account’s encrypted link preview policy separately from general preferences. Media records identify the storage backend for each object. Backups need both the database records and the referenced objects.
 
+Migrations 273–275 add the disabled account-erasure-history schema. `internal/erasurehistory` holds the version 2 decision, receipt, revision, reader-grant, and durable-work records. The capability remains disabled until a separately approved deployment wires the verification, mail, worker, and recovery adapters. [Account-erasure history runbook](runbooks/account-erasure-history.md) documents the activation and rollback boundary.
+
 ## Message delivery and key rotation
 
 1. A sender encrypts the message on the device with the current channel key. The client sends the ciphertext and its key version together.

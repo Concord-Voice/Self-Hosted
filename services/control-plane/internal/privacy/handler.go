@@ -33,6 +33,7 @@ type Handler struct {
 	redis              *redis.Client
 	log                *logger.Logger
 	erasureEmailSender ErasureEmailSender
+	erasureHistory     erasureHistoryService
 }
 
 // ErasureEmailSender sends the one-use account-erasure confirmation link.

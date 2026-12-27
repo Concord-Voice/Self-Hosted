@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000272)
+## Existing Migrations (000001–000275)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
@@ -388,6 +388,9 @@ Migrations 000243–000244 add custom vanity invite links (`server_vanity_invite
 | 000270 | idx_dm_conversations_one_personal_per_user | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` partial unique index `idx_dm_conversations_one_personal_per_user` on `dm_conversations (created_by) WHERE is_personal = TRUE`. Down drops the index concurrently. If an up stops part way, drop the INVALID index before forcing the version and retrying. |
 | 000271 | guard_collection_storage_shapes | With a 3-second lock timeout, adds `NOT VALID` owned collection-shape checks and marks them with `000271` metadata. Down removes only owned, unvalidated checks and refuses to adopt another constraint with the same name. |
 | 000272 | validate_collection_storage_shapes | Validates each compatible check from 000271 independently and marks it as validated. Historical incompatible rows remain untouched, and an absent check remains absent. Down demotes only checks validated by 000272 to their 000271 `NOT VALID` form. |
+| 000273 | add_dm_creator_departure_state | Permits a coordinated DM creator departure without assigning a successor, adds `creator_departed` and `history_read_only`, and creates durable version 2 erasure operation, job, context, and outbox tables. The creator consistency check is added `NOT VALID`. Migration 000274 validates it. Guarded down refuses while operation evidence or departed/read-only conversations exist. |
+| 000274 | erasure_history_fences | Validates the creator-departure check, creates the inactive tracking sentinel and revision records, and installs legacy-queue exclusion, subject-deletion, writer-revision, and pending-context fences. Guarded down refuses while operations, tracking, revisions, or departed/read-only conversations exist. |
+| 000275 | erasure_history_readers | Adds historical item records and grants, the reader and departed-author predicates, and disconnect triggers that remove historical eligibility after membership or key loss. Guarded down refuses while protected erasure state remains. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 
