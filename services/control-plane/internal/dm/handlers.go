@@ -3403,6 +3403,12 @@ func (h *Handler) authorizeVoiceJoinTx(
 	convID, userID string,
 	convUUID, userUUID, requestedRingID uuid.UUID,
 ) (voiceJoinState, uuid.UUID, bool) {
+	// Canonical lock order: acquire LockDMCallLifecycle before opening the DB
+	// transaction or taking users/dm_conversations row locks. LIFO defer order
+	// ensures tx.Rollback and Redis compensation run before unlockLifecycle.
+	unlockLifecycle := LockDMCallLifecycle(convUUID)
+	defer unlockLifecycle()
+
 	admission, started := h.beginDMVoiceMembershipAuthorityTx(c, convID, userID)
 	if !started {
 		return voiceJoinState{}, uuid.Nil, false
@@ -3439,15 +3445,6 @@ func (h *Handler) authorizeVoiceJoinTx(
 		return voiceJoinState{}, uuid.Nil, false
 	}
 
-	// A callee's join accepts an existing ring before a direct reservation can
-	// be considered. The lifecycle lock serializes that transition with ring
-	// cancellation and media-plane authorization.
-	unlockLifecycle := LockDMCallLifecycle(convUUID)
-	defer unlockLifecycle()
-	if err := admission.recheck(c.Request.Context()); err != nil {
-		h.respondDMVoiceAdmissionError(c, err)
-		return voiceJoinState{}, uuid.Nil, false
-	}
 	var acceptedRing *PendingCall
 	var resolved bool
 	callID, leaseOwned, acceptedRing, resolved = h.resolveVoiceJoinCallID(
@@ -6013,6 +6010,11 @@ func (h *Handler) AbortDMVoiceMediaAuthorization(c *gin.Context) {
 	if _, authorized := h.loadDMVoiceAuthorizeIdentity(c, convID, userID); !authorized {
 		return
 	}
+	// Canonical lock order: acquire LockDMCallLifecycle before opening the DB
+	// transaction or taking users/dm_conversations row locks. LIFO defer order
+	// ensures tx.Rollback finishes before unlockLifecycle releases the mutex.
+	unlockLifecycle := LockDMCallLifecycle(convUUID)
+	defer unlockLifecycle()
 	tx, err := h.beginDMTopologyEffectWithCredential(
 		c.Request.Context(), convID, userID, middleware.TokenCredentialEpoch(c),
 		[]uuid.UUID{userUUID}, dmblock.LockShare,
@@ -6027,8 +6029,6 @@ func (h *Handler) AbortDMVoiceMediaAuthorization(c *gin.Context) {
 		}
 	}()
 
-	unlockLifecycle := LockDMCallLifecycle(convUUID)
-	defer unlockLifecycle()
 	lease, found, err := LookupDMVoiceCallLease(c.Request.Context(), h.redis, convUUID)
 	if err != nil {
 		h.log.Error("Failed to read DM voice media authorization", "error", err,
