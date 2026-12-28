@@ -242,9 +242,10 @@ top_block() {
   echo "BLOCKED: the checkout around $dir reports a top folder outside its own path." >&2; exit 2
 }
 REPO_ROOT="$PROJ_DIR"; ANCHOR="$PROJ_DIR"
-if [[ -n "$HOOK_CWD" ]] && ! { [[ -n "$PROJ_DIR" ]] && git_dir "$PROJ_DIR" --git-common-dir >/dev/null; }; then
+if [[ -n "$HOOK_CWD" ]] \
+   && { [[ -z "$PROJ_DIR" ]] || ! git_dir "$PROJ_DIR" --git-common-dir >/dev/null; }; then
   a_dir=$(pwd -P)
-  while a_top=$(checkout_top "$a_dir"); [[ $? -ne 2 ]] || top_block "$a_dir"; [[ -n "$a_top" ]]; do
+  while { a_top=$(checkout_top "$a_dir") || top_block "$a_dir"; } && [[ -n "$a_top" ]]; do
     ANCHOR="$a_top"; REPO_ROOT="$a_top"
     [[ "$a_top" == / ]] && break
     a_dir=$(dirname "$a_top")
@@ -253,7 +254,7 @@ fi
 if [[ -n "$HOOK_CWD" && -n "$ANCHOR" ]] && PROJ_COMMON=$(git_dir "$ANCHOR" --git-common-dir) \
    && PROJ_GITDIR=$(git_dir "$ANCHOR" --absolute-git-dir); then
   wt_dir=$(pwd -P)
-  while wt_top=$(checkout_top "$wt_dir"); [[ $? -ne 2 ]] || top_block "$wt_dir"; [[ -n "$wt_top" ]]; do
+  while { wt_top=$(checkout_top "$wt_dir") || top_block "$wt_dir"; } && [[ -n "$wt_top" ]]; do
     if [[ "$(git_dir "$wt_top" --git-common-dir)" == "$PROJ_COMMON" ]]; then
       [[ "$(git_dir "$wt_top" --absolute-git-dir)" == "$PROJ_GITDIR" ]] || REPO_ROOT="$wt_top"
       break
@@ -290,7 +291,7 @@ if [[ -n "$HOOK_CWD" && -z "${PROTECT_SENSITIVE_ONE:-}" ]]; then
     MULTI_ROOTS="$m_proj"$'\n'; m_commons="$m_g"$'\n'
   fi
   m_dir="$m_cwd"
-  while m_top=$(checkout_top "$m_dir"); [[ $? -ne 2 ]] || top_block "$m_dir"; [[ -n "$m_top" ]]; do
+  while { m_top=$(checkout_top "$m_dir") || top_block "$m_dir"; } && [[ -n "$m_top" ]]; do
     MULTI_ROOTS+="$m_top"$'\n'; m_commons+="$(git_dir "$m_top" --git-common-dir)"$'\n'
     [[ -n "$m_proj" && ( "$m_top" == "$m_proj" || "$m_top" == "${m_proj%/}"/* ) ]] && m_inside=1
     [[ "$m_top" == / ]] && break
@@ -361,7 +362,7 @@ REPO_REAL=""
 ENCLOSING=""
 if [[ -n "$REPO_REAL" && "$REPO_REAL" != / ]]; then
   e_dir=$(dirname "$REPO_REAL")
-  while e_top=$(checkout_top "$e_dir"); [[ $? -ne 2 ]] || top_block "$e_dir"; [[ -n "$e_top" ]]; do
+  while { e_top=$(checkout_top "$e_dir") || top_block "$e_dir"; } && [[ -n "$e_top" ]]; do
     ENCLOSING+="$e_top"$'\n'
     [[ "$e_top" == / ]] && break
     e_dir=$(dirname "$e_top")
