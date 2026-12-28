@@ -145,7 +145,13 @@ jobs:
             printf 'MINIO_ROOT_USER=%s\n' "$MINIO_ROOT_USER"
             printf 'MINIO_ROOT_PASSWORD=%s\n' "$MINIO_ROOT_PASSWORD"
             printf 'PUBLIC_IP=%s\n' "$PUBLIC_IP"
+            printf 'NATS_CERTS_DIR=%s\n' "$RUNNER_TEMP/nats"
           } > .env
+          # The broker requires NKeys and mutual TLS. The installer's own helper
+          # writes them to .env and gives each key file the uid of the container
+          # that reads it, so it needs root. Nothing is printed.
+          chmod 600 .env
+          sudo bash infrastructure/deploy/selfhost-nats-credentials.sh ensure "$PWD/.env"
 
       - name: Bring up ephemeral API stack (CONCORD_ENV=test)
         # Naming control-plane starts only it + its depends_on chain
@@ -198,6 +204,7 @@ jobs:
           REG_BODY=$(jq -n \
             --arg u "$SCAN_USER" --arg e "$EMAIL" --arg p "$PASSWORD" --arg k "$B64_STUB" --arg s "$KDF_SALT" \
             '{username:$u, email:$e, password:$p, age_confirmation:true,
+              terms_accepted:true, privacy_accepted:true,
               public_key:$k, wrapped_private_key:$k, key_derivation_salt:$s}')
           REG=$(curl -fsS -X POST http://localhost:8080/api/v1/auth/register \
             -H 'Content-Type: application/json' -d "$REG_BODY")
