@@ -273,16 +273,17 @@ if grep -Eiq "$CONFIG_ERROR_PATTERN" "$TEST_ROOT/coturn.log"; then
 fi
 
 TURN_TEST_SECRET=test-secret
-TURN_TEST_USERNAME="$(( $(date +%s) + 300 )):fixture"
-TURN_TEST_CREDENTIAL="$(printf '%s' "$TURN_TEST_USERNAME" | openssl dgst -binary -sha1 -hmac "$TURN_TEST_SECRET" | base64 | tr -d '\n')" || \
-  fail "TURN REST fixture credential generation failed"
+TURN_TEST_EXPIRY="$(( $(date +%s) + 300 ))"
 run_turn_probe() {
   local label="$1" port="$2" log="$TEST_ROOT/$1-turn.log"
+  local username="${TURN_TEST_EXPIRY}:fixture-${label}" credential
+  credential="$(printf '%s' "$username" | openssl dgst -binary -sha1 -hmac "$TURN_TEST_SECRET" | base64 | tr -d '\n')" || \
+    fail "TURN REST fixture credential generation failed"
   shift 2
   timeout 25s docker run --rm --network "container:$CONTAINER" --entrypoint turnutils_uclient \
-    "$COTURN_TEST_IMAGE" -u "$TURN_TEST_USERNAME" -w "$TURN_TEST_CREDENTIAL" \
+    "$COTURN_TEST_IMAGE" -u "$username" -w "$credential" \
     -p "$port" -n 5 -y "$@" 127.0.0.1 >"$log" 2>&1 || \
-    fail "bounded authenticated $label TURN allocation and relay probe failed"
+    { tail -n 40 "$log" >&2; fail "bounded authenticated $label TURN allocation and relay probe failed"; }
   grep -Eq 'tot_send_msgs=[1-9][0-9]*, tot_recv_msgs=[1-9][0-9]*' "$log" && \
     grep -Eq 'Total lost packets 0 \([^)]*%\)' "$log" || \
     { tail -n 40 "$log" >&2; fail "authenticated $label TURN probe did not report successful relay round trips"; }
