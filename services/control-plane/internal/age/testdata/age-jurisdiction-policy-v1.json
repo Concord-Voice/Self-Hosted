@@ -1,0 +1,44 @@
+{
+  "policy_version": "2026-12-28.1",
+  "obligation_schema_version": "v1",
+  "jurisdictions": [
+    {
+      "code": "AU",
+      "label": "Australia",
+      "level": 2,
+      "effective_date": "2025-12-10"
+    },
+    {
+      "code": "SG",
+      "label": "Singapore",
+      "level": 2,
+      "effective_date": "2026-03-31"
+    },
+    {
+      "code": "US-LA",
+      "label": "Louisiana, United States",
+      "level": 1,
+      "effective_date": "2026-07-01"
+    },
+    {
+      "code": "US-TX",
+      "label": "Texas, United States",
+      "level": 1,
+      "effective_date": "2026-01-01"
+    },
+    {
+      "code": "US-UT",
+      "label": "Utah, United States",
+      "level": 1,
+      "effective_date": "2026-05-06"
+    }
+  ],
+  "vpn_policy": {
+    "requires_negative_certification": true,
+    "forces_level_2": false,
+    "confidence_cap": "medium"
+  },
+  "level_2_policy": {
+    "action": "block"
+  }
+}

@@ -117,6 +117,18 @@ var (
 		NoFactors:          "Deleting more messages right now requires verification, but this account has no password and no MFA method. Set a password or enable MFA, or wait and try again.",
 		CredentialRequired: "Current password required to keep deleting messages",
 	}
+	// dmMessageEditOwnRuleCopy is a DM message edit's past the soft-lock.
+	// Neither string names require_auth_before_purge (H3).
+	dmMessageEditOwnRuleCopy = Copy{
+		NoFactors:          "Editing more messages right now requires verification, but this account has no password and no MFA method. Set a password or enable MFA, or wait and try again.",
+		CredentialRequired: "Current password required to keep editing messages",
+	}
+	// messageEditOwnRuleCopy is a channel message edit's past the soft-lock.
+	// It names no setting and no server state (H3).
+	messageEditOwnRuleCopy = Copy{
+		NoFactors:          "Editing messages this quickly needs verification, but this account has no password and no MFA method. Set a password or enable MFA to continue.",
+		CredentialRequired: "Current password required to keep editing messages",
+	}
 	// softLockOwnRuleCopy is every channel and server soft-locked route's: the
 	// channel delete and both self-purges. It names no setting and no server
 	// state (H3).
@@ -135,6 +147,10 @@ func OwnRuleCopy(p Purpose) Copy {
 		return clearOwnRuleCopy
 	case PurposeDMMessageDelete:
 		return dmMessageDeleteOwnRuleCopy
+	case PurposeDMMessageEdit:
+		return dmMessageEditOwnRuleCopy
+	case PurposeMessageEdit:
+		return messageEditOwnRuleCopy
 	case PurposeMessageDelete, PurposeChannelPurge, PurposeServerPurge:
 		return softLockOwnRuleCopy
 	default:

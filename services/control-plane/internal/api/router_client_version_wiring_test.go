@@ -61,6 +61,7 @@ func TestRouterClientVersionWiring(t *testing.T) {
 
 	for _, route := range []string{
 		"v1.GET(\"/client/config\"",
+		"v1.GET(\"/age/policy\"",
 		"v1.POST(\"/attestation/verify\"",
 		"v1.POST(\"/attestation/challenge\"",
 	} {
