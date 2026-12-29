@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -15,6 +14,12 @@ const (
 	headerReferrerPolicy = "Referrer-Policy"
 	noStoreValue         = "no-store"
 	noReferrerValue      = "no-referrer"
+
+	jsonKeyErrorCode = "error_code"
+
+	errCodeInternalError  = "internal_error"
+	errCodeInvalidRequest = "invalid_request"
+	errCodeUnauthorized   = "unauthorized"
 )
 
 // Handler serves the service owner/admin HTTP endpoints (/api/v1/service/invites*).
@@ -43,7 +48,7 @@ func RejectQuerySecretMiddleware() gin.HandlerFunc {
 		q := c.Request.URL.Query()
 		if q.Has("service_invite_code") || q.Has("invite_code") {
 			setNoCacheHeaders(c)
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error_code": "invite_in_query_forbidden"})
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{jsonKeyErrorCode: "invite_in_query_forbidden"})
 			return
 		}
 		c.Next()
@@ -56,26 +61,26 @@ func RequireServiceInviteIssuer(svc *Service, selfHosted bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		setNoCacheHeaders(c)
 		if !selfHosted || svc == nil {
-			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error_code": "service_invites_unavailable"})
+			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{jsonKeyErrorCode: "service_invites_unavailable"})
 			return
 		}
 		rawUserID, ok := c.Get("user_id")
 		if !ok {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error_code": "unauthorized"})
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{jsonKeyErrorCode: errCodeUnauthorized})
 			return
 		}
 		userID, err := uuid.Parse(strFromAny(rawUserID))
 		if err != nil {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error_code": "unauthorized"})
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{jsonKeyErrorCode: errCodeUnauthorized})
 			return
 		}
 		allowed, role, err := svc.HasInviteAuthority(c.Request.Context(), userID)
 		if err != nil {
-			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error_code": "internal_error"})
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{jsonKeyErrorCode: errCodeInternalError})
 			return
 		}
 		if !allowed {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error_code": "service_invite_authority_required"})
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{jsonKeyErrorCode: "service_invite_authority_required"})
 			return
 		}
 		c.Set("service_role", string(role))
@@ -94,18 +99,19 @@ func (h *Handler) Issue(c *gin.Context) {
 	var body issueHTTPRequest
 	if c.Request.ContentLength > 0 {
 		if err := c.ShouldBindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+			c.JSON(http.StatusBadRequest, gin.H{jsonKeyErrorCode: errCodeInvalidRequest})
 			return
 		}
 	}
 	userID, err := uuid.Parse(c.GetString("user_id"))
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "unauthorized"})
+		c.JSON(http.StatusUnauthorized, gin.H{jsonKeyErrorCode: errCodeUnauthorized})
 		return
 	}
-	ttl := DefaultTTL
-	if body.TTLSeconds > 0 {
-		ttl = time.Duration(body.TTLSeconds) * time.Second
+	ttl, err := ParseTTLSeconds(body.TTLSeconds)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyErrorCode: errCodeInvalidRequest})
+		return
 	}
 	issued, err := h.svc.Issue(c.Request.Context(), IssueRequest{
 		Kind: KindMember,
@@ -137,7 +143,7 @@ func (h *Handler) List(c *gin.Context) {
 	}
 	items, err := h.svc.List(c.Request.Context(), limit)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "internal_error"})
+		c.JSON(http.StatusInternalServerError, gin.H{jsonKeyErrorCode: errCodeInternalError})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"invites": items})
@@ -148,12 +154,12 @@ func (h *Handler) Revoke(c *gin.Context) {
 	setNoCacheHeaders(c)
 	inviteID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_invite_id"})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyErrorCode: "invalid_invite_id"})
 		return
 	}
 	userID, err := uuid.Parse(c.GetString("user_id"))
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "unauthorized"})
+		c.JSON(http.StatusUnauthorized, gin.H{jsonKeyErrorCode: errCodeUnauthorized})
 		return
 	}
 	summary, err := h.svc.Revoke(c.Request.Context(), inviteID, Actor{
@@ -170,18 +176,18 @@ func (h *Handler) Revoke(c *gin.Context) {
 func writeServiceInviteError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, ErrNotFound):
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "service_invite_not_found"})
+		c.JSON(http.StatusNotFound, gin.H{jsonKeyErrorCode: "service_invite_not_found"})
 	case errors.Is(err, ErrAlreadyTerminal):
-		c.JSON(http.StatusConflict, gin.H{"error_code": "service_invite_terminal"})
+		c.JSON(http.StatusConflict, gin.H{jsonKeyErrorCode: "service_invite_terminal"})
 	case errors.Is(err, ErrTooManyActiveInvites):
-		c.JSON(http.StatusConflict, gin.H{"error_code": "active_invite_limit_reached"})
+		c.JSON(http.StatusConflict, gin.H{jsonKeyErrorCode: "active_invite_limit_reached"})
 	case errors.Is(err, ErrForbidden):
-		c.JSON(http.StatusForbidden, gin.H{"error_code": "forbidden"})
+		c.JSON(http.StatusForbidden, gin.H{jsonKeyErrorCode: "forbidden"})
 	case errors.Is(err, ErrOwnerExists):
-		c.JSON(http.StatusConflict, gin.H{"error_code": "service_owner_exists"})
+		c.JSON(http.StatusConflict, gin.H{jsonKeyErrorCode: "service_owner_exists"})
 	case errors.Is(err, ErrInvalidRequest):
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+		c.JSON(http.StatusBadRequest, gin.H{jsonKeyErrorCode: errCodeInvalidRequest})
 	default:
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "internal_error"})
+		c.JSON(http.StatusInternalServerError, gin.H{jsonKeyErrorCode: errCodeInternalError})
 	}
 }

@@ -1921,6 +1921,7 @@ func NewRouter(
 			ssoRoutes.Use(requireSSODeployment(cfg))
 			{
 				ssoRoutes.GET("/:provider",
+					serviceinvites.RejectQuerySecretMiddleware(),
 					middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
 					oauthHandler.Initiate,
 				)
@@ -3869,10 +3870,6 @@ func NewRouter(
 		v1.GET("/ws", wsHandler.HandleWebSocket)
 	}
 
-	// Platform-admin auth surface (#1688) — mounted at the top-level `/admin`
-	// group, fully isolated from the user `/api/v1` JWT path (separate WebAuthn
-	// RP, opaque Redis sessions, append-only audit, AdminAuthRequired middleware).
-	// Host/path gating of this surface is #1692/#1693.
 	serviceInvitesHandler := serviceinvites.NewHandler(serviceInvitesSvc)
 	serviceInviteGroup := v1.Group("/service/invites")
 	serviceInviteGroup.Use(
@@ -3888,6 +3885,10 @@ func NewRouter(
 		serviceInviteGroup.DELETE("/:id", middleware.RateLimitByUserFailClosed(redis, 30, time.Minute), serviceInvitesHandler.Revoke)
 	}
 
+	// Platform-admin auth surface (#1688) — mounted at the top-level `/admin`
+	// group, fully isolated from the user `/api/v1` JWT path (separate WebAuthn
+	// RP, opaque Redis sessions, append-only audit, AdminAuthRequired middleware).
+	// Host/path gating of this surface is #1692/#1693.
 	if adminHandler := wireAdminRoutesWithSecurityEvents(router, db, redis, metricsReader, cfg, log, securityEvents); adminHandler != nil {
 		adminHandler.SetServiceInvites(serviceInvitesSvc)
 	}

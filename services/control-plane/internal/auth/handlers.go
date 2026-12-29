@@ -900,9 +900,10 @@ func (h *Handler) Register(c *gin.Context) {
 			h.log.Error("register: attempt carry failed", "error", err)
 			if _, delErr := h.pending.Delete(c.Request.Context(), pendingID); delErr != nil {
 				h.log.Error("Failed to roll back pending after attempt carry error", "error", delErr)
+			} else {
+				releasePendingInvite(pendingID)
+				refundIssuance()
 			}
-			releasePendingInvite(pendingID)
-			refundIssuance()
 			writeRegistrationAttemptsUnavailable(c)
 			return
 		}

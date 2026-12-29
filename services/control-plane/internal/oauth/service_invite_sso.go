@@ -16,11 +16,27 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
 	ssoIntentSignIn = "sign_in"
 	ssoIntentCreate = "create"
+
+	ssoKeyErrorCode = "error_code"
+
+	errCodeInternalError         = "internal_error"
+	errCodeInvalidRequest        = "invalid_request"
+	errCodeInvalidState          = "invalid_state"
+	errCodeInvalidClientBinding  = "invalid_client_binding"
+	errCodeServiceInviteInvalid  = "service_invite_invalid"
+	errCodeServiceInviteRequired = "service_invite_required"
+	errCodeUnknownProvider       = "unknown_provider"
+	errCodeRequestTooLarge       = "request_too_large"
+)
+
+var compareAndDeleteStateScript = redis.NewScript(
+	`if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end`,
 )
 
 // SetServiceInvites attaches the service-admission invite service (Self-Hosted#115).
@@ -34,6 +50,7 @@ type ServiceInviteAuthAdapter interface {
 	ResolveTier(ctx context.Context, userID string) string
 	IssueAccessAndRefreshTx(ctx context.Context, tx *sql.Tx, userID, tier string) (accessToken, refreshToken, sessionID string, err error)
 	IssueAccessAndRefreshWithHook(ctx context.Context, userID string, txHook func(ctx context.Context, tx *sql.Tx) error) (accessToken, refreshToken, sessionID string, err error)
+	IssueAccessAndRefreshWithoutMFAWithHook(ctx context.Context, userID string, mfaSeen sql.NullTime, txHook func(ctx context.Context, tx *sql.Tx) error) (accessToken, refreshToken, sessionID string, err error)
 }
 
 type initiateBodyRequest struct {
@@ -60,41 +77,17 @@ func (h *Handler) InitiateWithBody(c *gin.Context) {
 	providerName := c.Param("provider")
 	provider, err := h.deps.Registry.Get(providerName)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
+		c.JSON(http.StatusNotFound, gin.H{ssoKeyErrorCode: errCodeUnknownProvider})
 		return
 	}
 
-	var req initiateBodyRequest
-	if err := bindSSORequest(c, &req); err != nil {
-		if errors.Is(err, errSSORequestTooLarge) {
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error_code": "request_too_large"})
-			return
-		}
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
-		return
-	}
-
-	intent := strings.TrimSpace(req.Intent)
-	if intent == "" {
-		intent = ssoIntentSignIn
-	}
-	if intent != ssoIntentSignIn && intent != ssoIntentCreate {
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_intent"})
-		return
-	}
-	bindingDigest, ok := clientBindingDigest(c)
+	req, intent, bindingDigest, bridgePort, ok := h.parseInitiateBodyRequest(c, providerName)
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_client_binding"})
-		return
-	}
-	if err := validateLoopbackRedirect(req.RedirectURI); err != nil || req.CodeChallenge == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
 		return
 	}
 
 	state := randomString(entropyBytes)
 	nonce := randomString(entropyBytes)
-
 	rec := ssoStateRecord{
 		Provider:            providerName,
 		State:               state,
@@ -107,84 +100,159 @@ func (h *Handler) InitiateWithBody(c *gin.Context) {
 
 	ctx := c.Request.Context()
 	if h.deps.ServiceInvites != nil && intent == ssoIntentCreate {
-		resID := uuid.New()
-		ownerDigest := serviceinvites.OwnerDigest("sso-ceremony-v1", state, hex.EncodeToString(bindingDigest[:]))
-		if _, err := h.deps.ServiceInvites.Reserve(ctx, serviceinvites.ReserveInput{
-			Code:            req.ServiceInviteCode,
-			ReservationID:   resID,
-			ReservationKind: serviceinvites.ReservationSSOCeremony,
-			OwnerDigest:     ownerDigest,
-			ExpiresAt:       time.Now().UTC().Add(stateTTL),
-		}); err != nil {
-			code := "service_invite_invalid"
-			if errors.Is(err, serviceinvites.ErrInviteRequired) {
-				code = "service_invite_required"
-			}
-			c.JSON(http.StatusForbidden, gin.H{"error_code": code})
+		if !h.reserveSSOInvite(c, ctx, req.ServiceInviteCode, state, bindingDigest, &rec) {
 			return
 		}
-		rec.ReservationID = resID.String()
-		rec.ReservationOwnerDigest = ownerDigest
 	}
 
-	raw, err := json.Marshal(rec)
-	if err != nil {
-		h.releaseStateReservation(ctx, &rec)
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "internal_error"})
+	authURL, ok := h.persistSSOStateAndBuildURL(c, ctx, providerName, provider, bridgePort, req, &rec)
+	if !ok {
 		return
-	}
-	if err := h.deps.Redis.Set(ctx, stateKeyPrefix+state, raw, stateTTL).Err(); err != nil {
-		h.releaseStateReservation(ctx, &rec)
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "internal_error"})
-		return
-	}
-
-	var authURL string
-	if providerName == "apple" {
-		authURL = provider.AuthorizationURL(state, nonce, req.CodeChallenge)
-	} else {
-		authURL = buildAuthURLWithRedirect(provider, state, nonce, req.CodeChallenge, req.RedirectURI)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"auth_url": authURL,
 		"state":    state,
+		"nonce":    nonce,
 		"intent":   intent,
 	})
 }
 
-// Cancel handles POST /api/v1/auth/sso/:provider/cancel, consuming the pending
-// SSO state and releasing any reserved service invite back to active.
+func (h *Handler) parseInitiateBodyRequest(c *gin.Context, providerName string) (initiateBodyRequest, string, [32]byte, string, bool) {
+	var req initiateBodyRequest
+	var zero [32]byte
+	if err := bindSSORequest(c, &req); err != nil {
+		if errors.Is(err, errSSORequestTooLarge) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{ssoKeyErrorCode: errCodeRequestTooLarge})
+			return req, "", zero, "", false
+		}
+		c.JSON(http.StatusBadRequest, gin.H{ssoKeyErrorCode: errCodeInvalidRequest})
+		return req, "", zero, "", false
+	}
+
+	intent := strings.TrimSpace(req.Intent)
+	if intent == "" {
+		intent = ssoIntentSignIn
+	}
+	if intent != ssoIntentSignIn && intent != ssoIntentCreate {
+		c.JSON(http.StatusBadRequest, gin.H{ssoKeyErrorCode: "invalid_intent"})
+		return req, "", zero, "", false
+	}
+	if err := validateLoopbackRedirect(req.RedirectURI); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{ssoKeyErrorCode: errCodeInvalidRequest})
+		return req, "", zero, "", false
+	}
+	if !codeChallengePattern.MatchString(req.CodeChallenge) {
+		c.JSON(http.StatusBadRequest, gin.H{ssoKeyErrorCode: "code_challenge_required"})
+		return req, "", zero, "", false
+	}
+	bridgePort, ok := h.initiateBridgePort(c, providerName, req.RedirectURI)
+	if !ok {
+		return req, "", zero, "", false
+	}
+	bindingDigest, ok := clientBindingDigest(c)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{ssoKeyErrorCode: errCodeInvalidClientBinding})
+		return req, "", zero, "", false
+	}
+	return req, intent, bindingDigest, bridgePort, true
+}
+
+func (h *Handler) reserveSSOInvite(c *gin.Context, ctx context.Context, code, state string, bindingDigest [32]byte, rec *ssoStateRecord) bool {
+	resID := uuid.New()
+	ownerDigest := serviceinvites.OwnerDigest("sso-ceremony-v1", state, hex.EncodeToString(bindingDigest[:]))
+	if _, err := h.deps.ServiceInvites.Reserve(ctx, serviceinvites.ReserveInput{
+		Code:            code,
+		ReservationID:   resID,
+		ReservationKind: serviceinvites.ReservationSSOCeremony,
+		OwnerDigest:     ownerDigest,
+		ExpiresAt:       time.Now().UTC().Add(stateTTL),
+	}); err != nil {
+		errCode := errCodeServiceInviteInvalid
+		if errors.Is(err, serviceinvites.ErrInviteRequired) {
+			errCode = errCodeServiceInviteRequired
+		}
+		c.JSON(http.StatusForbidden, gin.H{ssoKeyErrorCode: errCode})
+		return false
+	}
+	rec.ReservationID = resID.String()
+	rec.ReservationOwnerDigest = ownerDigest
+	return true
+}
+
+func (h *Handler) persistSSOStateAndBuildURL(
+	c *gin.Context,
+	ctx context.Context,
+	providerName string,
+	provider Provider,
+	bridgePort string,
+	req initiateBodyRequest,
+	rec *ssoStateRecord,
+) (string, bool) {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		h.releaseStateReservation(ctx, rec)
+		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
+		return "", false
+	}
+	if err := h.deps.Redis.Set(ctx, stateKeyPrefix+rec.State, raw, stateTTL).Err(); err != nil {
+		h.releaseStateReservation(ctx, rec)
+		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
+		return "", false
+	}
+	if providerName == "apple" {
+		if !h.publishAppleBridgeMapping(c, rec.State, bridgePort) {
+			h.releaseStateReservation(ctx, rec)
+			return "", false
+		}
+		return provider.AuthorizationURL(rec.State, rec.Nonce, req.CodeChallenge), true
+	}
+	return buildAuthURLWithRedirect(provider, rec.State, rec.Nonce, req.CodeChallenge, req.RedirectURI), true
+}
+
+// Cancel handles POST /api/v1/auth/sso/:provider/cancel, verifying the caller's
+// client binding before atomically deleting the pending SSO state and releasing
+// any reserved service invite back to active.
 func (h *Handler) Cancel(c *gin.Context) {
 	setSSONoStoreHeaders(c)
 	var req cancelSSORequest
 	if err := bindSSORequest(c, &req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+		c.JSON(http.StatusBadRequest, gin.H{ssoKeyErrorCode: errCodeInvalidRequest})
 		return
 	}
 	if req.State == "" || len(req.State) > maxStateLength {
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+		c.JSON(http.StatusBadRequest, gin.H{ssoKeyErrorCode: errCodeInvalidRequest})
 		return
 	}
 	bindingDigest, ok := clientBindingDigest(c)
 	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_client_binding"})
+		c.JSON(http.StatusUnauthorized, gin.H{ssoKeyErrorCode: errCodeInvalidClientBinding})
 		return
 	}
+
 	ctx := c.Request.Context()
-	raw, err := h.deps.Redis.GetDel(ctx, stateKeyPrefix+req.State).Bytes()
+	stateKey := stateKeyPrefix + req.State
+	raw, err := h.deps.Redis.Get(ctx, stateKey).Bytes()
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "invalid_state"})
+		c.JSON(http.StatusNotFound, gin.H{ssoKeyErrorCode: errCodeInvalidState})
 		return
 	}
 	var rec ssoStateRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "invalid_state"})
+		c.JSON(http.StatusNotFound, gin.H{ssoKeyErrorCode: errCodeInvalidState})
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(req.State), []byte(rec.State)) != 1 ||
+	providerParam := c.Param("provider")
+	if (providerParam != "" && rec.Provider != providerParam) ||
+		subtle.ConstantTimeCompare([]byte(req.State), []byte(rec.State)) != 1 ||
 		len(rec.ClientBindingDigest) != len(bindingDigest) ||
 		subtle.ConstantTimeCompare(bindingDigest[:], rec.ClientBindingDigest) != 1 {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
+		c.JSON(http.StatusUnauthorized, gin.H{ssoKeyErrorCode: errCodeInvalidState})
+		return
+	}
+
+	deleted, err := compareAndDeleteStateScript.Run(ctx, h.deps.Redis, []string{stateKey}, raw).Int64()
+	if err != nil || deleted == 0 {
+		c.JSON(http.StatusNotFound, gin.H{ssoKeyErrorCode: errCodeInvalidState})
 		return
 	}
 	h.releaseStateReservation(ctx, &rec)
@@ -197,9 +265,23 @@ func (h *Handler) releaseStateReservation(ctx context.Context, rec *ssoStateReco
 	}
 	resID, err := uuid.Parse(rec.ReservationID)
 	if err != nil {
+		if h.deps.Log != nil {
+			h.deps.Log.Warn("invalid service invite reservation id on SSO state release")
+		}
 		return
 	}
-	_ = h.deps.ServiceInvites.ReleaseReservation(context.WithoutCancel(ctx), resID, rec.ReservationOwnerDigest)
+	if err := h.deps.ServiceInvites.ReleaseReservation(context.WithoutCancel(ctx), resID, rec.ReservationOwnerDigest); err != nil && h.deps.Log != nil {
+		h.deps.Log.Warn("failed to release service invite reservation on SSO state cleanup")
+	}
+}
+
+func (h *Handler) releaseOwnerDigest(ctx context.Context, ownerDigest []byte) {
+	if h.deps.ServiceInvites == nil || len(ownerDigest) == 0 {
+		return
+	}
+	if err := h.deps.ServiceInvites.ReleaseByOwnerDigest(context.WithoutCancel(ctx), ownerDigest); err != nil && h.deps.Log != nil {
+		h.deps.Log.Warn("failed to release service invite reservation by owner digest")
+	}
 }
 
 func (h *Handler) dispatchProviderSessionWithInvite(c *gin.Context, info *UserInfo, rec *ssoStateRecord) {
@@ -215,7 +297,7 @@ func (h *Handler) dispatchProviderSessionWithInvite(c *gin.Context, info *UserIn
 		// Never auto-link by email on self-hosted; unknown SSO identity requires create intent + reservation.
 		if rec.Intent != ssoIntentCreate || len(rec.ReservationOwnerDigest) == 0 {
 			h.releaseStateReservation(ctx, rec)
-			c.JSON(http.StatusForbidden, gin.H{"error_code": "service_invite_required"})
+			c.JSON(http.StatusForbidden, gin.H{ssoKeyErrorCode: errCodeServiceInviteRequired})
 			return
 		}
 		h.respondNewUserWithInvite(c, info, rec)
@@ -227,40 +309,76 @@ func (h *Handler) respondExistingSSOWithInvite(c *gin.Context, info *UserInfo, r
 	txAdapter, ok := h.deps.AuthHandler.(ServiceInviteAuthAdapter)
 	if !ok {
 		h.releaseStateReservation(ctx, rec)
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "internal_error"})
+		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
 		return
 	}
 	var userID string
+	var trustSSO bool
+	var mfaSeen sql.NullTime
 	err := h.deps.DB.QueryRowContext(ctx,
-		`SELECT u.id::text
+		`SELECT u.id::text, u.trust_sso_security, u.mfa_enabled_at
 		   FROM users u
 		   JOIN user_sso_identities s ON s.user_id = u.id
 		  WHERE s.provider = $1 AND s.provider_user_id = $2`,
 		info.Provider, info.ProviderUserID,
-	).Scan(&userID)
+	).Scan(&userID, &trustSSO, &mfaSeen)
 	if err != nil {
 		h.releaseStateReservation(ctx, rec)
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "user_lookup_failed"})
+		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: "user_lookup_failed"})
 		return
 	}
+	_, _ = h.deps.DB.ExecContext(ctx,
+		`UPDATE user_sso_identities SET last_used_at = NOW() WHERE provider = $1 AND provider_user_id = $2`,
+		info.Provider, info.ProviderUserID)
+
 	uid, err := uuid.Parse(userID)
 	if err != nil {
 		h.releaseStateReservation(ctx, rec)
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "internal_error"})
+		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
 		return
 	}
-	access, refresh, sessionID, err := txAdapter.IssueAccessAndRefreshWithHook(ctx, userID, func(txCtx context.Context, tx *sql.Tx) error {
+	consumeHook := func(txCtx context.Context, tx *sql.Tx) error {
 		_, consumeErr := h.deps.ServiceInvites.ConsumeReservationTx(txCtx, tx, serviceinvites.ConsumeInput{
 			OwnerDigest: rec.ReservationOwnerDigest,
 			UserID:      uid,
 			Via:         serviceinvites.ConsumedSSOExistingFallback,
 		})
 		return consumeErr
-	})
+	}
+
+	var access, refresh, sessionID string
+	if !trustSSO {
+		challenge, methods, recoveryOnly, webauthnOptions, phoneOffer, mfaEnabled, mfaErr := h.deps.AuthHandler.IssueMFAChallenge(ctx, userID)
+		if mfaErr != nil {
+			h.releaseStateReservation(ctx, rec)
+			c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: "mfa_challenge_failed"})
+			return
+		}
+		if mfaEnabled {
+			h.releaseStateReservation(ctx, rec)
+			resp := gin.H{
+				"mfa_challenge_token":       challenge,
+				"methods":                   methods,
+				"existing_account_fallback": true,
+			}
+			if len(recoveryOnly) > 0 {
+				resp["recovery_only_methods"] = recoveryOnly
+			}
+			addMFAChallengeOptions(resp, webauthnOptions, phoneOffer)
+			if method := h.deps.AuthHandler.ChallengeDefaultMethod(ctx, userID, methods); method != "" {
+				resp["default_method"] = method
+			}
+			c.JSON(http.StatusOK, resp)
+			return
+		}
+		access, refresh, sessionID, err = txAdapter.IssueAccessAndRefreshWithoutMFAWithHook(ctx, userID, mfaSeen, consumeHook)
+	} else {
+		access, refresh, sessionID, err = txAdapter.IssueAccessAndRefreshWithHook(ctx, userID, consumeHook)
+	}
 	if err != nil {
 		h.releaseStateReservation(ctx, rec)
 		if errors.Is(err, serviceinvites.ErrInvalidInvite) || errors.Is(err, serviceinvites.ErrOwnerExists) {
-			c.JSON(http.StatusForbidden, gin.H{"error_code": "service_invite_invalid"})
+			c.JSON(http.StatusForbidden, gin.H{ssoKeyErrorCode: errCodeServiceInviteInvalid})
 			return
 		}
 		handleSSOIssueError(c, err)
@@ -284,19 +402,19 @@ func (h *Handler) respondNewUserWithInvite(c *gin.Context, info *UserInfo, rec *
 	tx, err := h.deps.DB.BeginTx(ctx, nil)
 	if err != nil {
 		h.releaseStateReservation(ctx, rec)
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "db_unavailable"})
+		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: "db_unavailable"})
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
 	rebound, err := h.deps.ServiceInvites.RebindReservationTx(ctx, tx, rec.ReservationOwnerDigest, tokenOwner, time.Now().UTC().Add(ssoTokenTTL))
 	if err != nil || !rebound {
 		h.releaseStateReservation(ctx, rec)
-		c.JSON(http.StatusForbidden, gin.H{"error_code": "service_invite_invalid"})
+		c.JSON(http.StatusForbidden, gin.H{ssoKeyErrorCode: errCodeServiceInviteInvalid})
 		return
 	}
 	if err := tx.Commit(); err != nil {
 		h.releaseStateReservation(ctx, rec)
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "internal_error"})
+		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
 		return
 	}
 
@@ -310,13 +428,13 @@ func (h *Handler) respondNewUserWithInvite(c *gin.Context, info *UserInfo, rec *
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		_ = h.deps.ServiceInvites.ReleaseByOwnerDigest(context.WithoutCancel(ctx), tokenOwner)
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "internal_error"})
+		h.releaseOwnerDigest(ctx, tokenOwner)
+		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
 		return
 	}
 	if err := h.deps.Redis.Set(ctx, ssoTokenKeyPrefix+ssoToken, raw, ssoTokenTTL).Err(); err != nil {
-		_ = h.deps.ServiceInvites.ReleaseByOwnerDigest(context.WithoutCancel(ctx), tokenOwner)
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "internal_error"})
+		h.releaseOwnerDigest(ctx, tokenOwner)
+		c.JSON(http.StatusInternalServerError, gin.H{ssoKeyErrorCode: errCodeInternalError})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{

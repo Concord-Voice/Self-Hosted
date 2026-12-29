@@ -1038,6 +1038,18 @@ func (h *Handler) CompleteRegistration(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "sso_token_invalid"})
 		return
 	}
+	if h.deps.ServiceInvites != nil && len(info.ReservationOwnerDigest) == 0 {
+		c.JSON(http.StatusForbidden, gin.H{"error_code": errCodeServiceInviteInvalid})
+		return
+	}
+	committed := false
+	if h.deps.ServiceInvites != nil && len(info.ReservationOwnerDigest) > 0 {
+		defer func() {
+			if !committed {
+				h.releaseOwnerDigest(ctx, info.ReservationOwnerDigest)
+			}
+		}()
+	}
 
 	// Argon2id hash via the existing internal/auth path. Hashing happens
 	// outside the DB transaction (CPU-bound; we want it before BeginTx so
@@ -1103,6 +1115,7 @@ func (h *Handler) CompleteRegistration(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "commit_failed"})
 		return
 	}
+	committed = true
 
 	if !useInviteTx {
 		access, refresh, sessionID, err = h.deps.AuthHandler.IssueAccessAndRefresh(ctx, userID)

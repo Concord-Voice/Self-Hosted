@@ -10,7 +10,7 @@ SaaS deployments (`INSTANCE_TYPE=saas`) do not enforce service admission invites
 - **High-entropy secrets:** Codes use the versioned envelope `cvsi1.<kind_tag>.<public_service_id>.<secret>`, where `<kind_tag>` is `m` (`member`) or `o` (`owner_bootstrap`), `<public_service_id>` is the canonical lowercase UUID from `server_identity.public_service_id` (`000281`), and `<secret>` is 24 bytes (192 bits) from `crypto/rand` encoded with unpadded `base64.RawURLEncoding`.
 - **Digest-only storage:** Only `SHA-256("concord-service-invite-v1\x00" || public_service_id || "\x00" || invite_kind || "\x00" || raw_secret_bytes)` is stored. Digests are checked with `subtle.ConstantTimeCompare`.
 - **No secret leakage:** Invite codes are printed only once at issuance (CLI `stdout` or `201 Created` response body). They are never logged, stored in audit JSONB, or accepted in URL query parameters (`RejectQuerySecretMiddleware` rejects query secrets with `400 invite_in_query_forbidden`). Responses set `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
-- **Display handle:** `code_hint` is an independent random 8-character alphanumeric string, never derived from the secret or digest.
+- **Display handle:** `code_hint` is an independent random 8-character handle drawn from the 32-character unambiguous alphabet `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`, never derived from the secret or digest.
 - **Append/transition-only ledger:** Runtime database roles have `DELETE`, `TRUNCATE`, `TRIGGER`, and `REFERENCES` revoked on `service_invites`. A `BEFORE UPDATE` trigger (`ENABLE ALWAYS`) blocks transitions out of `consumed`/`revoked` and mutations to immutable binding/provenance columns.
 
 ## Host-Shell Operator CLI
@@ -58,7 +58,7 @@ Requires an active `__Host-cv_admin_sid` session (`AdminAuthRequired`). Active o
 - **Local password registration (`POST /api/v1/auth/register`):** Accepts `service_invite_code` in the JSON body. Validates envelope and `public_service_id` before Argon2id hashing and uniqueness checks. Atomically reserves the invite inside `InsertOrTakeover` (`reservation_kind = 'local_pending'`, inline reclaim of expired reservations, bounded by `MaxInviteReservations = 5`).
 - **Confirmation (`POST /api/v1/auth/register/confirm`):** Consumes the reservation, inserts any `owner_bootstrap` role, creates the user, and mints `login_families` + `refresh_tokens` inside **one PostgreSQL transaction** (`PromoteWithTx`). Any failure rolls back account, role, session, and invite consumption together.
 - **Abandonment & sweep:** `DELETE /api/v1/auth/register/:pending_id` releases the reservation back to `active`. `StartPendingCleanupWorker` sweeps expired reservations every 2 minutes.
-- **SSO ceremony (`POST /api/v1/auth/sso/:provider/initiate` & `/cancel`):** Accepts `intent` (`sign_in` or `create`) and optional `service_invite_code` strictly in the JSON body. `intent=create` reserves the invite (`reservation_kind = 'sso_ceremony'`) before issuing the auth URL and releases on cancel, assertion failure, or expiry. Existing-account fallback in `create` intent checks `users.disabled` first and consumes the invite atomically with session minting (`consumed_via = 'sso_existing_fallback'`). New-account completion consumes and mints in one transaction (`consumed_via = 'sso_new_account'`).
+- **SSO ceremony (`POST /api/v1/auth/sso/:provider/initiate` & `/cancel`):** Accepts `intent` (`sign_in` or `create`) and optional `service_invite_code` strictly in the JSON body. `intent=create` reserves the invite (`reservation_kind = 'sso_ceremony'`) before issuing the auth URL and releases on cancel (after verifying caller `X-Concord-SSO-Client-Binding`), assertion failure, or expiry. Existing-account fallback in `create` intent checks `users.disabled` and enforces MFA when `trust_sso_security=false` and MFA is enrolled (releasing the reservation and returning an MFA challenge with `existing_account_fallback: true` without minting tokens). `owner_bootstrap` invites are refused on existing-account fallback (`sso_existing_fallback`). New-account completion consumes and mints in one transaction (`consumed_via = 'sso_new_account'`).
 - **Ordinary sign-in:** `POST /api/v1/auth/login`, `/auth/refresh`, MFA, passkeys, and SSO `intent=sign_in` for existing admitted accounts require **no** service invite.
 
 ## Discovery Metadata
@@ -72,6 +72,9 @@ Requires an active `__Host-cv_admin_sid` session (`AdminAuthRequired`). Active o
 | `service_invite_invalid` | `403` | Uniform refusal for malformed, wrong-service, wrong-kind, expired, revoked, consumed, or reservation-exhausted code |
 | `invite_in_query_forbidden` | `400` | Invite secret passed in URL query string |
 | `service_invite_authority_required` | `403` | Caller lacks a `service_roles` owner/admin entry |
-| `service_owner_exists` | `409` | Attempted `owner_bootstrap` issuance or consumption when an owner already exists |
+| `service_invites_unavailable` | `404` | Service admission invites are disabled on SaaS deployments |
+| `service_invite_not_found` | `404` | Invite ID not found for this service |
+| `invalid_invite_id` | `400` | Invite `:id` path parameter is not a valid UUID |
+| `service_owner_exists` | `409` | Returned by CLI/issuance when an owner already exists (HTTP consumption collapses to uniform `403 service_invite_invalid`) |
 | `service_invite_terminal` | `409` | Attempted to revoke an already consumed or revoked invite |
 | `active_invite_limit_reached` | `409` | Service already holds 500 live unconsumed invites |

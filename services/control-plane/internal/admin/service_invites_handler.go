@@ -22,6 +22,12 @@ const (
 
 	adminServiceInviteRateLimit  = 30
 	adminServiceInviteRateWindow = time.Minute
+
+	adminJSONKeyErrorCode = "error_code"
+
+	adminErrCodeInternalError  = "internal_error"
+	adminErrCodeInvalidRequest = "invalid_request"
+	adminErrCodeUnauthorized   = "unauthorized"
 )
 
 // SetServiceInvites attaches the service-admission invite service (Self-Hosted#115).
@@ -38,7 +44,7 @@ func (h *Handler) requireServiceInvitesReady(c *gin.Context) (*serviceinvites.Se
 	c.Header(cacheControlHeader, cacheControlNoStore)
 	c.Header("Referrer-Policy", "no-referrer")
 	if h.serviceInvites == nil || h.cfg == nil || !config.IsSelfHostedInstance(h.cfg.InstanceType) {
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "service_invites_unavailable"})
+		c.JSON(http.StatusNotFound, gin.H{adminJSONKeyErrorCode: "service_invites_unavailable"})
 		return nil, false
 	}
 	return h.serviceInvites, true
@@ -65,18 +71,19 @@ func (h *Handler) IssueServiceInvite(c *gin.Context) {
 	var req adminIssueServiceInviteRequest
 	if c.Request.ContentLength > 0 {
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+			c.JSON(http.StatusBadRequest, gin.H{adminJSONKeyErrorCode: adminErrCodeInvalidRequest})
 			return
 		}
 	}
 	adminUUID, adminIDStr, actor := adminActorID(c)
 	if adminUUID == nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "unauthorized"})
+		c.JSON(http.StatusUnauthorized, gin.H{adminJSONKeyErrorCode: adminErrCodeUnauthorized})
 		return
 	}
-	ttl := serviceinvites.DefaultTTL
-	if req.TTLSeconds > 0 {
-		ttl = time.Duration(req.TTLSeconds) * time.Second
+	ttl, err := serviceinvites.ParseTTLSeconds(req.TTLSeconds)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{adminJSONKeyErrorCode: adminErrCodeInvalidRequest})
+		return
 	}
 	issued, err := svc.Issue(c.Request.Context(), serviceinvites.IssueRequest{
 		Kind: serviceinvites.KindMember,
@@ -91,7 +98,7 @@ func (h *Handler) IssueServiceInvite(c *gin.Context) {
 		h.writeAdminServiceInviteError(c, err)
 		return
 	}
-	_ = h.audit.Write(c.Request.Context(), AuditEvent{
+	h.writeAudit(c.Request.Context(), AuditEvent{
 		AdminID:   adminIDStr,
 		Actor:     actor,
 		EventType: EventServiceInvite,
@@ -123,7 +130,7 @@ func (h *Handler) ListServiceInvites(c *gin.Context) {
 	}
 	items, err := svc.List(c.Request.Context(), limit)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "internal_error"})
+		c.JSON(http.StatusInternalServerError, gin.H{adminJSONKeyErrorCode: adminErrCodeInternalError})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"invites": items})
@@ -137,12 +144,12 @@ func (h *Handler) RevokeServiceInvite(c *gin.Context) {
 	}
 	inviteID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_invite_id"})
+		c.JSON(http.StatusBadRequest, gin.H{adminJSONKeyErrorCode: "invalid_invite_id"})
 		return
 	}
 	adminUUID, adminIDStr, actor := adminActorID(c)
 	if adminUUID == nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "unauthorized"})
+		c.JSON(http.StatusUnauthorized, gin.H{adminJSONKeyErrorCode: adminErrCodeUnauthorized})
 		return
 	}
 	summary, err := svc.Revoke(c.Request.Context(), inviteID, serviceinvites.Actor{
@@ -153,7 +160,7 @@ func (h *Handler) RevokeServiceInvite(c *gin.Context) {
 		h.writeAdminServiceInviteError(c, err)
 		return
 	}
-	_ = h.audit.Write(c.Request.Context(), AuditEvent{
+	h.writeAudit(c.Request.Context(), AuditEvent{
 		AdminID:   adminIDStr,
 		Actor:     actor,
 		EventType: EventServiceInvite,
@@ -170,15 +177,15 @@ func (h *Handler) RevokeServiceInvite(c *gin.Context) {
 func (h *Handler) writeAdminServiceInviteError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, serviceinvites.ErrNotFound):
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "service_invite_not_found"})
+		c.JSON(http.StatusNotFound, gin.H{adminJSONKeyErrorCode: "service_invite_not_found"})
 	case errors.Is(err, serviceinvites.ErrAlreadyTerminal):
-		c.JSON(http.StatusConflict, gin.H{"error_code": "service_invite_terminal"})
+		c.JSON(http.StatusConflict, gin.H{adminJSONKeyErrorCode: "service_invite_terminal"})
 	case errors.Is(err, serviceinvites.ErrTooManyActiveInvites):
-		c.JSON(http.StatusConflict, gin.H{"error_code": "active_invite_limit_reached"})
+		c.JSON(http.StatusConflict, gin.H{adminJSONKeyErrorCode: "active_invite_limit_reached"})
 	case errors.Is(err, serviceinvites.ErrInvalidRequest):
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+		c.JSON(http.StatusBadRequest, gin.H{adminJSONKeyErrorCode: adminErrCodeInvalidRequest})
 	default:
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "internal_error"})
+		c.JSON(http.StatusInternalServerError, gin.H{adminJSONKeyErrorCode: adminErrCodeInternalError})
 	}
 }
 

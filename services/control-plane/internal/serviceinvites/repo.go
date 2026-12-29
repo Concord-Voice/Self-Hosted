@@ -423,6 +423,9 @@ func (r *Repo) ConsumeReservationTx(ctx context.Context, tx *sql.Tx, serviceID u
 	if revokedAt.Valid || !expiresAt.After(now) || !resExpiresAt.After(now) {
 		return "", ErrInvalidInvite
 	}
+	if kind == KindOwnerBootstrap && in.Via == ConsumedSSOExistingFallback {
+		return "", ErrInvalidInvite
+	}
 
 	if kind == KindOwnerBootstrap {
 		if _, err := tx.ExecContext(ctx,

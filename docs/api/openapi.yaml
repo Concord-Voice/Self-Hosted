@@ -96,6 +96,8 @@ tags:
   description: Server membership management
 - name: Invites
   description: Server invite codes and joining
+- name: Service
+  description: Self-hosted service admission invites and service-level administration
 - name: E2EE
   description: End-to-end encryption key management
 - name: Voice
@@ -5894,6 +5896,9 @@ paths:
                         type: boolean
                       passkeysSupported:
                         type: boolean
+                      serviceInviteRequired:
+                        type: boolean
+                        description: True on self-hosted deployments where new account creation requires a one-time service admission invite.
                       termsUrl:
                         type: string
                         format: uri
@@ -6209,6 +6214,10 @@ paths:
                     properties:
                       mode:
                         type: string
+                        enum: [open, invite_only]
+                        description: >-
+                          Service admission policy. Always `invite_only` on self-hosted
+                          deployments (Self-Hosted#115) and `open` on SaaS.
                       emailVerificationRequired:
                         type: boolean
                       mfaRequiredAtSignup:

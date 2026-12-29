@@ -24,11 +24,6 @@ func NewService(db *sql.DB, serviceID uuid.UUID) *Service {
 	}
 }
 
-// ServiceID returns the bound public service ID.
-func (s *Service) ServiceID() uuid.UUID {
-	return s.serviceID
-}
-
 // ValidateEnvelope validates a submitted invite code format and service binding without DB I/O.
 func (s *Service) ValidateEnvelope(raw string) (*ParsedCode, error) {
 	return ParseCode(raw, s.serviceID)

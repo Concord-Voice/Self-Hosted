@@ -112,10 +112,42 @@ func (h *Handler) ResolveTier(ctx context.Context, userID string) string {
 }
 
 // IssueAccessAndRefreshWithHook mints an SSO session while running txHook
-// inside the same transaction after lockMintUserTx confirms the user is active
-// and not disabled (Self-Hosted#115 existing-account SSO fallback consumption).
+// inside the same transaction after lockMintUserTx confirms the user is active,
+// not disabled, and has trust_sso_security enabled (Self-Hosted#115
+// existing-account SSO fallback consumption).
 func (h *Handler) IssueAccessAndRefreshWithHook(ctx context.Context, userID string, txHook func(ctx context.Context, tx *sql.Tx) error) (accessToken, refreshToken, sessionID string, err error) {
-	return h.issueAccessAndRefresh(ctx, userID, nil, nil, nil, txHook)
+	validator := func(txCtx context.Context, tx *sql.Tx) error {
+		var trustSSO bool
+		if err := tx.QueryRowContext(txCtx, `SELECT trust_sso_security FROM users WHERE id = $1`, userID).Scan(&trustSSO); err != nil {
+			return ErrMFAProofUnavailable
+		}
+		if !trustSSO {
+			return ErrMFARequired
+		}
+		if txHook != nil {
+			return txHook(txCtx, tx)
+		}
+		return nil
+	}
+	return h.issueAccessAndRefresh(ctx, userID, nil, nil, nil, validator)
+}
+
+// IssueAccessAndRefreshWithoutMFAWithHook mints an SSO session that owed no MFA
+// when users.mfa_enabled_at read mfaSeen, then runs txHook inside the same
+// locked transaction (Self-Hosted#115 existing-account SSO fallback when
+// trust_sso_security is false and no MFA factor is enrolled).
+func (h *Handler) IssueAccessAndRefreshWithoutMFAWithHook(ctx context.Context, userID string, mfaSeen sql.NullTime, txHook func(ctx context.Context, tx *sql.Tx) error) (accessToken, refreshToken, sessionID string, err error) {
+	noMFA := h.noMFAEnabledSince(userID, mfaSeen)
+	validator := func(txCtx context.Context, tx *sql.Tx) error {
+		if err := noMFA(txCtx, tx); err != nil {
+			return err
+		}
+		if txHook != nil {
+			return txHook(txCtx, tx)
+		}
+		return nil
+	}
+	return h.issueAccessAndRefresh(ctx, userID, nil, nil, nil, validator)
 }
 
 // IssueAccessAndRefreshTx mints an SSO session inside an existing transaction

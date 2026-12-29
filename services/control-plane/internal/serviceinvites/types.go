@@ -84,6 +84,21 @@ const (
 	MaxListLimit     = 200
 )
 
+// ParseTTLSeconds validates a caller-supplied TTL in seconds before converting
+// to time.Duration, preventing negative silent fallbacks and int64 overflow.
+// A zero value selects DefaultTTL.
+func ParseTTLSeconds(seconds int64) (time.Duration, error) {
+	if seconds == 0 {
+		return DefaultTTL, nil
+	}
+	minSeconds := int64(MinTTL / time.Second)
+	maxSeconds := int64(MaxTTL / time.Second)
+	if seconds < minSeconds || seconds > maxSeconds {
+		return 0, ErrInvalidRequest
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
 // Sentinel errors collapsed to uniform HTTP status codes where exposed pre-auth.
 var (
 	ErrInvalidInvite        = errors.New("service invite is invalid or unavailable")
