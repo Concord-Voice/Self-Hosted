@@ -2,6 +2,7 @@ package auth_test
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"testing"
 	"time"
@@ -10,9 +11,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
 func setupSelfHostedInviteServer(t *testing.T) (*testhelpers.TestServer, *serviceinvites.Service) {
@@ -109,4 +112,57 @@ func TestRegister_SelfHostedAbandonReleasesInvite(t *testing.T) {
 	payload2["service_invite_code"] = issued.Code
 	w = ts.DoRequest(http.MethodPost, pathRegister, payload2, nil)
 	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+}
+
+func TestOAuthAdapter_ServiceInviteSessionHooks(t *testing.T) {
+	ts := setupTS(t)
+	ctx := context.Background()
+	user := ts.CreateTestUser(t, "oauth_hook_user")
+
+	h := auth.NewHandler(ts.DB, ts.Redis, logger.New("test"), testhelpers.TestJWTSecret, noopDisconnector{})
+
+	// ResolveTier returns a non-empty tier name.
+	assert.NotEmpty(t, h.ResolveTier(ctx, user.ID))
+
+	// With default trust_sso_security=FALSE, IssueAccessAndRefreshWithHook refuses with ErrMFARequired.
+	_, err := ts.DB.ExecContext(ctx, `UPDATE users SET trust_sso_security = FALSE WHERE id = $1`, user.ID)
+	require.NoError(t, err)
+	_, _, _, err = h.IssueAccessAndRefreshWithHook(ctx, user.ID, nil)
+	require.ErrorIs(t, err, auth.ErrMFARequired)
+
+	// IssueAccessAndRefreshWithoutMFAWithHook runs the tx hook and mints tokens.
+	var noMFAHookRan bool
+	access, refresh, sid, err := h.IssueAccessAndRefreshWithoutMFAWithHook(ctx, user.ID, sql.NullTime{}, func(_ context.Context, _ *sql.Tx) error {
+		noMFAHookRan = true
+		return nil
+	})
+	require.NoError(t, err)
+	assert.True(t, noMFAHookRan)
+	assert.NotEmpty(t, access)
+	assert.NotEmpty(t, refresh)
+	assert.NotEmpty(t, sid)
+
+	// With trust_sso_security=TRUE, IssueAccessAndRefreshWithHook runs the tx hook and mints tokens.
+	_, err = ts.DB.ExecContext(ctx, `UPDATE users SET trust_sso_security = TRUE WHERE id = $1`, user.ID)
+	require.NoError(t, err)
+	var hookRan bool
+	access, refresh, sid, err = h.IssueAccessAndRefreshWithHook(ctx, user.ID, func(_ context.Context, _ *sql.Tx) error {
+		hookRan = true
+		return nil
+	})
+	require.NoError(t, err)
+	assert.True(t, hookRan)
+	assert.NotEmpty(t, access)
+	assert.NotEmpty(t, refresh)
+	assert.NotEmpty(t, sid)
+
+	// IssueAccessAndRefreshTx mints tokens inside caller's transaction.
+	tx, err := ts.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	access, refresh, sid, err = h.IssueAccessAndRefreshTx(ctx, tx, user.ID, "free")
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	assert.NotEmpty(t, access)
+	assert.NotEmpty(t, refresh)
+	assert.NotEmpty(t, sid)
 }

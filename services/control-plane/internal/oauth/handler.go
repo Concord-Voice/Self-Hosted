@@ -1024,7 +1024,12 @@ func (h *Handler) CompleteRegistration(c *gin.Context) {
 		return
 	}
 
-	userID, access, refresh, sessionID, useInviteTx, ok := h.createAndFinalizeSSOUser(ctx, c, info, &req, hash, wrapped, salt, pubKey)
+	userID, access, refresh, sessionID, useInviteTx, ok := h.createAndFinalizeSSOUser(ctx, c, info, &req, ssoUserMaterial{
+		hash:    hash,
+		wrapped: wrapped,
+		salt:    salt,
+		pubKey:  pubKey,
+	})
 	if !ok {
 		return
 	}
@@ -1084,13 +1089,19 @@ func (h *Handler) validateCompleteRegistrationInput(c *gin.Context) (completeReg
 	return req, wrapped, salt, true
 }
 
+type ssoUserMaterial struct {
+	hash    string
+	wrapped []byte
+	salt    []byte
+	pubKey  []byte
+}
+
 func (h *Handler) createAndFinalizeSSOUser(
 	ctx context.Context,
 	c *gin.Context,
 	info *ssoTokenPayload,
 	req *completeRegistrationRequest,
-	hash string,
-	wrapped, salt, pubKey []byte,
+	material ssoUserMaterial,
 ) (userID, access, refresh, sessionID string, useInviteTx, ok bool) {
 	var tier string
 	useInviteTx = h.deps.ServiceInvites != nil && len(info.ReservationOwnerDigest) > 0
@@ -1109,11 +1120,11 @@ func (h *Handler) createAndFinalizeSSOUser(
 
 	userID, errCode, err := h.createSSOUser(ctx, tx, &createSSOUserParams{
 		Info:     info,
-		Hash:     hash,
+		Hash:     material.hash,
 		Username: h.deps.AuthHandler.NormalizeUsername(req.Username),
-		Wrapped:  wrapped,
-		Salt:     salt,
-		PubKey:   pubKey,
+		Wrapped:  material.wrapped,
+		Salt:     material.salt,
+		PubKey:   material.pubKey,
 	})
 	if err != nil {
 		c.JSON(httpStatusForCreateUserError(errCode), gin.H{"error_code": errCode})
