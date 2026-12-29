@@ -51,7 +51,7 @@ func TestEditInTransactionRequiresManageOwnStrictly(t *testing.T) {
 	t.Run("edit transaction refuses ManageAll without ManageOwn", func(t *testing.T) {
 		c, w := authorityFenceContext()
 		dbtest.AttachRememberedActor(c, author.String())
-		_, ok := h.updateMessageCiphertext(c, messageID, channelID, author.String(), UpdateMessageRequest{Content: "edited", KeyVersion: 1})
+		_, ok := h.updateMessageCiphertext(c, messageID, channelID, author.String(), UpdateMessageRequest{Content: "edited", KeyVersion: 1}, editSoftLock{})
 		assert.False(t, ok)
 		assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 		var content string

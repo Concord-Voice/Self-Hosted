@@ -146,8 +146,8 @@ func TestMintPasswordToken_PurposeOutsideTheAllowlistIs400BeforeVerification(t *
 	assert.Zero(t, m.verifier.calls, "no purpose outside the allowlist may reach the password verifier")
 	assert.Zero(t, tokenRows(t, m.db, m.userID))
 
-	require.ElementsMatch(t, []Purpose{PurposeDMClear, PurposeDMMessageDelete, PurposeMessageDelete,
-		PurposeChannelPurge, PurposeServerPurge}, OwnRulePurposes(), "the allowlist is exactly the five own-rule routes")
+	require.ElementsMatch(t, []Purpose{PurposeDMClear, PurposeDMMessageDelete, PurposeDMMessageEdit, PurposeMessageDelete,
+		PurposeMessageEdit, PurposeChannelPurge, PurposeServerPurge}, OwnRulePurposes(), "the allowlist is exactly the seven own-rule routes")
 }
 
 // An account with inline MFA confirms these routes with MFA, so the mint

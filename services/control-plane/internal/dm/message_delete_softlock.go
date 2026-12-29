@@ -39,8 +39,8 @@ const (
 // setting (H3).
 var dmMessageDeleteStepUpCopy = stepup.OwnRuleCopy(stepup.PurposeDMMessageDelete)
 
-// dmMessageDeleteTarget is the one DM message a delete request acts on, with
-// the actor and the session epoch its transaction fences on.
+// dmMessageDeleteTarget is the one DM message a delete or edit request acts
+// on, with the actor and the session epoch its transaction fences on.
 type dmMessageDeleteTarget struct {
 	convID, messageID, userID string
 	actorUUID                 uuid.UUID
@@ -148,7 +148,7 @@ func (h *Handler) confirmDMMessageDelete(
 		// on the retry: a TOTP step, a backup code and a step-up token (WebAuthn
 		// or password) are all spent on this transaction, so the first
 		// attempt's rollback restored them (#3509).
-		confirmation, err = h.confirmDMDeleteTx(ctx, tx, t, in, grace)
+		confirmation, err = h.confirmDMOwnRuleTx(ctx, tx, t, stepup.PurposeDMMessageDelete, in, grace)
 		return err
 	})
 	if err != nil {
@@ -175,9 +175,10 @@ type dmDeleteConfirmation struct {
 	strength stepup.GraceStrength
 }
 
-// confirmDMDeleteTx is the delete transaction's fence past the soft-lock. It
-// returns Verified or GraceCovered, or an error; never Unconfirmed with a nil
-// error, because the own rule always applies to a member who reached it.
+// confirmDMOwnRuleTx is the DM delete/edit transaction's fence past the
+// soft-lock. It returns Verified or GraceCovered, or an error; never
+// Unconfirmed with a nil error, because the own rule always applies to a
+// member who reached it.
 //
 // LockSubjectTx replaces the ordinary path's credepoch.GuardTx: the same users
 // FOR SHARE lock and epoch fence, plus the P1 factor set read after it. It
@@ -188,8 +189,8 @@ type dmDeleteConfirmation struct {
 // lock-order edge, and the factor set it reads cannot change while that lock
 // is held. The grace is judged against that locked subject, so a password
 // grace stops covering the moment the account has an inline factor.
-func (h *Handler) confirmDMDeleteTx(
-	ctx context.Context, tx *sql.Tx, t dmMessageDeleteTarget, in stepup.Input, grace stepup.GraceRead,
+func (h *Handler) confirmDMOwnRuleTx(
+	ctx context.Context, tx *sql.Tx, t dmMessageDeleteTarget, purpose stepup.Purpose, in stepup.Input, grace stepup.GraceRead,
 ) (dmDeleteConfirmation, error) {
 	subject, stepErr := stepup.LockSubjectTx(ctx, tx, t.userID, stepup.LockForShare, t.tokenEpoch)
 	if stepErr != nil {
@@ -199,15 +200,85 @@ func (h *Handler) confirmDMDeleteTx(
 	if err := credepoch.GuardFamilyTx(ctx, tx, t.userID, t.tokenEpoch); err != nil {
 		return dmDeleteConfirmation{}, err
 	}
-	if grace.Covers(stepup.PurposeDMMessageDelete, stepup.GraceOwnRule, subject) {
+	if grace.Covers(purpose, stepup.GraceOwnRule, subject) {
 		return dmDeleteConfirmation{outcome: mfaenforce.GraceCovered}, nil
 	}
 	if verifyErr := stepup.VerifyOwnRuleTx(ctx, tx, h.mfaVerifier, t.userID,
-		stepup.OwnRuleRoute{Purpose: stepup.PurposeDMMessageDelete, Copy: dmMessageDeleteStepUpCopy},
+		stepup.OwnRuleRoute{Purpose: purpose, Copy: stepup.OwnRuleCopy(purpose)},
 		in, subject); verifyErr != nil {
 		return dmDeleteConfirmation{}, verifyErr
 	}
 	return dmDeleteConfirmation{outcome: mfaenforce.Verified, strength: stepup.OwnRuleGraceStrength(subject)}, nil
+}
+
+// updateDMMessageUnderSoftLock applies the delete-rate soft-lock to an
+// author-checked DM edit of a message past the edit grace window.
+func (h *Handler) updateDMMessageUnderSoftLock(
+	c *gin.Context, t dmMessageDeleteTarget, req updateDMMessageRequest, in stepup.Input, inPopulation bool,
+) (updateDMMessageResult, bool) {
+	if !inPopulation {
+		return h.updateDMMessageCiphertext(c, t.convID, t.messageID, req, nil)
+	}
+	ctx := c.Request.Context()
+	verdict, hitErr := stepup.NewDeleteSoftLock(h.redis).Hit(ctx, t.actorUUID, stepup.DMDeleteScope())
+	if hitErr != nil {
+		h.log.Error("Delete soft-lock unavailable", "failure_class", failureClassSoftLockUnavailable, "error", hitErr.Cause)
+		c.Header("Retry-After", retryAfterSeconds(stepup.DeleteSoftLockWindow))
+		hitErr.Write(c)
+		return updateDMMessageResult{}, false
+	}
+	if !verdict.Over {
+		return h.updateDMMessageCiphertext(c, t.convID, t.messageID, req, nil)
+	}
+	budget := stepup.NewBudget(h.redis, stepup.MFASettingsBudgetPrefix)
+	charged, admitted := h.chargeDMDeleteBudget(c, budget, t.userID, in)
+	if !admitted {
+		return updateDMMessageResult{}, false
+	}
+	grace := stepup.NewGraceStore(h.redis).Read(ctx,
+		stepup.GraceActorFromContext(c, t.actorUUID), stepup.DeleteGraceScope(stepup.DMDeleteScope()))
+
+	var confirmation dmDeleteConfirmation
+	out := h.updateDMMessageCiphertextWithFence(c, t.convID, t.messageID, req, func(ctx context.Context, tx *sql.Tx) (err error) {
+		confirmation, err = h.confirmDMOwnRuleTx(ctx, tx, t, stepup.PurposeDMMessageEdit, in, grace)
+		return err
+	})
+	if out.fenceErr != nil {
+		if refundErr := stepup.RefundIfBusy(ctx, out.fenceErr, charged); refundErr != nil {
+			h.log.Warn("Could not refund a busy delete soft-lock step-up attempt",
+				"failure_class", failureClassSoftLockRefund, "error", refundErr)
+		}
+		h.writeDMMessageEditError(c, out.fenceErr, verdict.RetryAfter)
+		return updateDMMessageResult{}, false
+	}
+	if !out.updated {
+		return updateDMMessageResult{}, false
+	}
+	h.settleDMDeleteConfirmation(ctx, budget, t, grace, confirmation)
+	return out.result, true
+}
+
+// writeDMMessageEditError answers a failed soft-lock confirmation on a DM edit
+// after the transaction has rolled back.
+func (h *Handler) writeDMMessageEditError(c *gin.Context, err error, retryAfter time.Duration) {
+	var stepErr *stepup.Error
+	isStepErr := errors.As(err, &stepErr)
+	switch {
+	case mfaenforce.IsLockConflict(err):
+		cause := err
+		if isStepErr && stepErr.Cause != nil {
+			cause = stepErr.Cause
+		}
+		h.log.Warn(errMsgFailedUpdateMessage, "failure_class", failureClassDeleteLockConflict, "error", cause)
+		mfaenforce.WriteBusy(c)
+	case isStepErr:
+		h.writeDMMessageDeleteStepUpError(c, stepErr, retryAfter)
+	case errors.Is(err, credepoch.ErrEpochMismatch) || errors.Is(err, credepoch.ErrBlocked):
+		h.respondGuardTxError(c, err, errMsgFailedUpdateMessage)
+	default:
+		h.log.Error(errMsgFailedUpdateMessage, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
+	}
 }
 
 // chargeDMDeleteBudget charges the step-up budget when the body carries either

@@ -4047,6 +4047,12 @@ type updateDMMessageRequest struct {
 	// case), flat for everyone; matches messages/hub.go. Boy-scout fix (#1298).
 	Content    string `json:"content" binding:"required,max=65536"`
 	KeyVersion int    `json:"key_version" binding:"required,min=1"`
+	stepup.Fields
+}
+
+type dmMessageUpdatePreflight struct {
+	ownRule   bool
+	pastGrace bool
 }
 
 type updateDMMessageResult struct {
@@ -4059,26 +4065,35 @@ type updateDMMessageResult struct {
 }
 
 // authorizeDMMessageUpdate verifies that the message exists in the requested
-// conversation and belongs to the caller. On failure it writes the response.
-func (h *Handler) authorizeDMMessageUpdate(c *gin.Context, convID, messageID, userID string) bool {
-	var authorID string
+// conversation, is a user message, and belongs to the caller, while reading
+// the own-rule setting and whether the message is past the edit grace window.
+// None of those soft-lock inputs are consulted before the 404/403 checks (I7).
+func (h *Handler) authorizeDMMessageUpdate(c *gin.Context, convID, messageID, userID string) (dmMessageUpdatePreflight, bool) {
+	var authorID, messageType string
+	var preflight dmMessageUpdatePreflight
+	graceSecs := int(stepup.EditSoftLockGraceWindow / time.Second)
 	//nolint:gosec // G202: the filter is a compile-time constant; all values are parameterized.
-	if err := h.db.QueryRow(`SELECT m.user_id FROM dm_messages m WHERE m.id = $1 AND m.conversation_id = $2`+
-		hiddenRangeFilter(3), messageID, convID, userID).Scan(&authorID); err == sql.ErrNoRows {
+	if err := h.db.QueryRow(`SELECT m.user_id, m.type,
+		       COALESCE((SELECT require_auth_before_purge FROM privacy_settings WHERE user_id = $3), TRUE),
+		       m.created_at <= NOW() - make_interval(secs => $4)
+		FROM dm_messages m WHERE m.id = $1 AND m.conversation_id = $2`+
+		hiddenRangeFilter(3), messageID, convID, userID, graceSecs).Scan(
+		&authorID, &messageType, &preflight.ownRule, &preflight.pastGrace,
+	); err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgMessageNotFound})
-		return false
+		return dmMessageUpdatePreflight{}, false
 	} else if err != nil {
 		h.log.Error("Failed to check DM message author", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
-		return false
+		return dmMessageUpdatePreflight{}, false
 	}
 
-	if authorID != userID {
+	if authorID != userID || messageType != "user" {
 		c.JSON(http.StatusForbidden, gin.H{"error": "You can only edit your own messages"})
-		return false
+		return dmMessageUpdatePreflight{}, false
 	}
 
-	return true
+	return preflight, true
 }
 
 func (h *Handler) prepareDMMessageCiphertextUpdate(c *gin.Context, tx *sql.Tx, convID string, actor uuid.UUID) error {
@@ -4114,26 +4129,30 @@ func (h *Handler) respondDMMessageCiphertextPrepareError(c *gin.Context, err err
 	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
 }
 
-func (h *Handler) prepareDMMessageCiphertextAttempt(c *gin.Context, tx *sql.Tx, convID, userID string, actor uuid.UUID) (retry, prepared bool) {
+func (h *Handler) prepareDMMessageCiphertextAttempt(c *gin.Context, tx *sql.Tx, convID, userID string, actor uuid.UUID, fence dmDeleteFence) (retry, prepared bool, fenceErr error) {
 	if err := h.prepareDMMessageCiphertextUpdate(c, tx, convID, actor); err != nil {
 		if errors.Is(err, dmblock.ErrMembershipChanged) {
 			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
 				h.log.Error(errMsgFailedRollbackTransaction, "error", rbErr)
 				c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
-				return false, false
+				return false, false, nil
 			}
-			return true, false
+			return true, false, nil
 		}
 		h.respondDMMessageCiphertextPrepareError(c, err)
-		return false, false
+		return false, false, nil
 	}
 	// Guard only after the complete users-first topology fence. This prevents
 	// stale credentials from writing ciphertext after a destructive reset.
-	if err := credepoch.GuardFamilyTx(c.Request.Context(), tx, userID, middleware.TokenCredentialEpoch(c)); err != nil {
+	if fence != nil {
+		if err := fence(c.Request.Context(), tx); err != nil {
+			return false, false, err
+		}
+	} else if err := credepoch.GuardFamilyTx(c.Request.Context(), tx, userID, middleware.TokenCredentialEpoch(c)); err != nil {
 		h.respondGuardTxError(c, err, errMsgFailedUpdateMessage)
-		return false, false
+		return false, false, nil
 	}
-	return false, h.recheckDMMessageCiphertextParticipant(c, tx, convID, userID)
+	return false, h.recheckDMMessageCiphertextParticipant(c, tx, convID, userID), nil
 }
 
 func (h *Handler) lockDMMessageForCiphertextUpdate(c *gin.Context, tx *sql.Tx, convID, messageID, userID string) bool {
@@ -4188,60 +4207,74 @@ func (h *Handler) writeDMMessageCiphertext(c *gin.Context, tx *sql.Tx, convID, m
 	return result, true
 }
 
+type dmUpdateWithFenceResult struct {
+	result   updateDMMessageResult
+	updated  bool
+	fenceErr error
+}
+
 // updateDMMessageCiphertext retries only an uncommitted participant-snapshot
 // drift. No ciphertext write runs before the retry boundary.
-func (h *Handler) updateDMMessageCiphertext(c *gin.Context, convID, messageID string, req updateDMMessageRequest) (updateDMMessageResult, bool) {
+func (h *Handler) updateDMMessageCiphertext(c *gin.Context, convID, messageID string, req updateDMMessageRequest, fence dmDeleteFence) (updateDMMessageResult, bool) {
+	out := h.updateDMMessageCiphertextWithFence(c, convID, messageID, req, fence)
+	return out.result, out.updated
+}
+
+func (h *Handler) updateDMMessageCiphertextWithFence(c *gin.Context, convID, messageID string, req updateDMMessageRequest, fence dmDeleteFence) dmUpdateWithFenceResult {
 	userID := c.GetString("user_id")
-	actor, err := uuid.Parse(userID)
-	if err != nil {
+	actor, parseErr := uuid.Parse(userID)
+	if parseErr != nil {
 		c.JSON(http.StatusForbidden, gin.H{"error": "dm_unavailable"})
-		return updateDMMessageResult{}, false
+		return dmUpdateWithFenceResult{}
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		result, retry, updated := h.updateDMMessageCiphertextAttempt(c, convID, messageID, userID, actor, req)
+		result, retry, updated, fenceErr := h.updateDMMessageCiphertextAttempt(c, convID, messageID, userID, actor, req, fence)
 		if !retry {
-			return result, updated
+			return dmUpdateWithFenceResult{result: result, updated: updated, fenceErr: fenceErr}
 		}
 		if attempt == 1 {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
-			return updateDMMessageResult{}, false
+			return dmUpdateWithFenceResult{}
 		}
 	}
-	return updateDMMessageResult{}, false
+	return dmUpdateWithFenceResult{}
 }
 
-func (h *Handler) updateDMMessageCiphertextAttempt(c *gin.Context, convID, messageID, userID string, actor uuid.UUID, req updateDMMessageRequest) (updateDMMessageResult, bool, bool) {
+func (h *Handler) updateDMMessageCiphertextAttempt(c *gin.Context, convID, messageID, userID string, actor uuid.UUID, req updateDMMessageRequest, fence dmDeleteFence) (updateDMMessageResult, bool, bool, error) {
 	tx, err := h.db.BeginTx(c.Request.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		h.log.Error("Failed to begin DM message update", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
-		return updateDMMessageResult{}, false, false
+		return updateDMMessageResult{}, false, false, nil
 	}
 	defer func() {
 		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
 			h.log.Error(errMsgFailedRollbackTransaction, "error", rbErr)
 		}
 	}()
-	retry, prepared := h.prepareDMMessageCiphertextAttempt(c, tx, convID, userID, actor)
+	retry, prepared, fenceErr := h.prepareDMMessageCiphertextAttempt(c, tx, convID, userID, actor, fence)
+	if fenceErr != nil {
+		return updateDMMessageResult{}, false, false, fenceErr
+	}
 	if retry || !prepared {
-		return updateDMMessageResult{}, retry, false
+		return updateDMMessageResult{}, retry, false, nil
 	}
 	if !h.enforceDMMessageEpoch(c, tx, convID, req.KeyVersion) {
-		return updateDMMessageResult{}, false, false
+		return updateDMMessageResult{}, false, false, nil
 	}
 	if !h.lockDMMessageForCiphertextUpdate(c, tx, convID, messageID, userID) {
-		return updateDMMessageResult{}, false, false
+		return updateDMMessageResult{}, false, false, nil
 	}
 	result, updated := h.writeDMMessageCiphertext(c, tx, convID, messageID, userID, req)
 	if !updated {
-		return updateDMMessageResult{}, false, false
+		return updateDMMessageResult{}, false, false, nil
 	}
 	if err := tx.Commit(); err != nil {
 		h.log.Error("Failed to commit DM message update", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
-		return updateDMMessageResult{}, false, false
+		return updateDMMessageResult{}, false, false, nil
 	}
-	return result, false, true
+	return result, false, true, nil
 }
 
 // resolveDMMessageRequest runs the shared Update/DeleteMessage prologue:
@@ -4283,7 +4316,13 @@ func (h *Handler) UpdateMessage(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return
 	}
-	if !h.authorizeDMMessageUpdate(c, convID, messageID, userID) {
+	in, stepErr := req.Input()
+	if stepErr != nil {
+		stepErr.Write(c)
+		return
+	}
+	preflight, authorized := h.authorizeDMMessageUpdate(c, convID, messageID, userID)
+	if !authorized {
 		return
 	}
 
@@ -4294,7 +4333,13 @@ func (h *Handler) UpdateMessage(c *gin.Context) {
 		return
 	}
 
-	result, updated := h.updateDMMessageCiphertext(c, convID, messageID, req)
+	result, updated := h.updateDMMessageUnderSoftLock(c, dmMessageDeleteTarget{
+		convID:     convID,
+		messageID:  messageID,
+		userID:     userID,
+		actorUUID:  actorUUID,
+		tokenEpoch: middleware.TokenCredentialEpoch(c),
+	}, req, in, preflight.ownRule && preflight.pastGrace)
 	if !updated {
 		return
 	}
