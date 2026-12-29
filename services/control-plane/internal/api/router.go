@@ -1585,6 +1585,10 @@ func NewRouter(
 		memberManagementReady,
 		log,
 	)
+	// #3454: the same predicate the boot guard above enforced, so the
+	// capability can never advertise a gate the guard would not have admitted.
+	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
+		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "")
 	updatesHandler := updates.NewHandler(cfg, log)
 	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
@@ -4292,9 +4296,6 @@ func buildDiscoveryHandlers(
 	capabilitiesHandler := servercapabilities.NewHandler(cfg)
 	capabilitiesHandler.SetCollectionPagesV1(collectionPagesV1)
 	capabilitiesHandler.SetChunkedAttachmentUpload(chunkedAttachmentUpload)
-	// #3454: the same predicate the boot guard above enforced, so the
-	// capability can never advertise a gate the guard would not have admitted.
-	capabilitiesHandler.SetMFAEnforcedDangerousActions(mfaEnforcedDangerous)
 	if memberManagementReady {
 		capabilitiesHandler.SetMemberManagement(1)
 	}
