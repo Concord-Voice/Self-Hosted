@@ -204,7 +204,7 @@ func TestSelectBatch_NullAndEmptyKeptSetStillSelect(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var ids []string
 			rows, err := f.db.Query(deleteQueries["messages"].selectBatch,
-				f.channelID, nil, nil, 10, pq.Array([]string(nil)), false, kept)
+				f.channelID, nil, nil, 10, pq.Array([]string(nil)), false, kept, nil, nil)
 			require.NoError(t, err)
 			for rows.Next() {
 				var id string

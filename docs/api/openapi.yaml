@@ -6990,7 +6990,7 @@ paths:
                 - $ref: '#/components/schemas/Error'
                 - $ref: '#/components/schemas/UnissuedKeyEpochError'
         '403':
-          description: Not a participant, not the message author, a server-authored row (type other than `user`) that is never editable, or soft-lock step-up refusal (`delete_rate_limited: true`) for an edit past the grace window
+          description: "Not a participant, not the message author, a server-authored row (type other than `user`) that is never editable, or soft-lock step-up refusal (`delete_rate_limited: true`) for an edit past the grace window"
           content:
             application/json:
               schema:
@@ -12704,7 +12704,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Not the message author, missing PermManageOwnMessages, a server-authored row (type other than `user`) that is never editable, or soft-lock step-up refusal (`delete_rate_limited: true`) for an edit past the grace window
+          description: "Not the message author, missing PermManageOwnMessages, a server-authored row (type other than `user`) that is never editable, or soft-lock step-up refusal (`delete_rate_limited: true`) for an edit past the grace window"
           content:
             application/json:
               schema:
