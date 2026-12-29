@@ -5,7 +5,7 @@
 
 ## PR 1 — `Concord-Voice/Self-Hosted`
 
-1. Migration `000278_server_identity_public_service_id.{up,down}.sql` + `internal/database/server_identity.go` (`PublicServiceID`).
+1. Migration `000281_server_identity_public_service_id.{up,down}.sql` + `internal/database/server_identity.go` (`PublicServiceID`).
 2. Optional config env vars (`SERVICE_DISPLAY_NAME`, `CLIENT_MIN_IPC_CONTRACT`, `CLIENT_MIN_SPA_VERSION`) in `pkg/config/config.go` + compose/`.env.example`.
 3. `internal/servicedescriptor/handlers.go` (`GET /api/v1/service/descriptor`), router wiring (`router.go`, `cmd/server/main.go`), `web_origin_scope.go`.
 4. Unit + router tests, OpenAPI + docs updates, and all repo guard checks.

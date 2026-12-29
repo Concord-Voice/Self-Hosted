@@ -2048,6 +2048,7 @@ func NewRouter(
 		v1.POST("/attestation/verify",
 			middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
 			middleware.RequireSessionHeaderMatchesToken(),
+			middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
 			func(c *gin.Context) { attestationHandler.Verify(c, cfg.AttestationTokenTTL) },
 		)
 		// iOS App Attest challenge (ADR-0010 D17). Like verify, it sits outside
@@ -2056,7 +2057,7 @@ func NewRouter(
 		v1.POST("/attestation/challenge",
 			middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
 			middleware.RequireSessionHeaderMatchesToken(),
-			middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+			middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
 			attestationHandler.Challenge,
 		)
 		// Internal CI publish endpoints (Y1 split — #677 R3 reconciliation).
@@ -2080,8 +2081,14 @@ func NewRouter(
 		// NOTE: revoke endpoint is intentionally deferred until an admin-auth
 		// middleware exists; the handler is built and tested but not wired
 		// (operators can revoke via direct DB + Redis until then).
-		v1.POST("/internal/attestation/publish/spa", attestationHandler.PublishSPA)
-		v1.POST("/internal/attestation/publish/binary", attestationHandler.PublishBinary)
+		v1.POST("/internal/attestation/publish/spa",
+			middleware.RateLimitByIPFailClosed(redis, 20, 1*time.Minute),
+			attestationHandler.PublishSPA,
+		)
+		v1.POST("/internal/attestation/publish/binary",
+			middleware.RateLimitByIPFailClosed(redis, 20, 1*time.Minute),
+			attestationHandler.PublishBinary,
+		)
 		// This internal release is HMAC-authenticated by the media plane and
 		// intentionally sits outside user auth: credential revocation can happen
 		// before the exact socket performs its terminal release.

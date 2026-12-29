@@ -1,4 +1,4 @@
--- 000278_server_identity_public_service_id.down.sql
+-- 000281_server_identity_public_service_id.down.sql
 -- Drops server_identity.public_service_id only when no server identity row
 -- holds a value. Dropping a populated public_service_id would mint a new UUID
 -- on a later up migration and break clients that pinned the previous identity.

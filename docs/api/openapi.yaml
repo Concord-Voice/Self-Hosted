@@ -425,15 +425,23 @@ paths:
 
         on desktop platforms, SPA hash on all non-ios platforms) against the release registry and
 
-        issues a short-lived attestation token bound to (session, machine). The token TTL
+        issues a short-lived attestation token stored under the server-verified session ID (one
 
-        is server-configured (default 2h). iOS replaces the registry signals with Apple App
+        active record per session) with the client machine ID hash bound inside the record. The token
+
+        TTL is server-configured (default 2h). Request body is capped at 64 KiB; `version` and
+
+        `spa_version` are capped at 64 bytes, hashes at 128 bytes, and non-web `machine_id` must be
+
+        a canonical UUID matching `X-Machine-Id`. iOS replaces the registry signals with Apple App
 
         Attest: the app redeems a challenge from `/attestation/challenge` with an attestation
 
-        (first time per key) or an assertion (ADR-0010 D17). Fails closed (503) when Redis or
+        (first time per key) or an assertion (ADR-0010 D17). Rate limit: 30 requests per minute
 
-        the key store is unavailable, or when iOS is not configured on this server.
+        (per user, fail-closed). Fails closed (503) when Redis or the key store is unavailable, or
+
+        when iOS is not configured on this server.
 
         '
       operationId: verifyClientAttestation
@@ -445,7 +453,7 @@ paths:
         required: true
         schema:
           type: string
-        description: Session ID the issued attestation token is bound to
+        description: Session ID matching the access token `sid` claim that the issued attestation token is bound to
       requestBody:
         required: true
         content:
@@ -460,7 +468,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AttestationVerifyResponse'
         '400':
-          description: Missing X-Session-ID header, malformed body, or invalid platform
+          description: Missing X-Session-ID header, malformed body, invalid platform, or field format/length violation
           content:
             application/json:
               schema:
@@ -472,13 +480,25 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Attestation rejected (unknown release, invalid signals, or revoked version)
+          description: Attestation rejected (session mismatch, unknown release, invalid signals, or revoked version)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AttestationError'
+        '413':
+          description: Request body exceeds 64 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Per-user rate limit exceeded (30 requests per minute)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: Attestation registry (Redis) unavailable — fails closed
+          description: Attestation registry or rate limiter (Redis) unavailable — fails closed
           content:
             application/json:
               schema:
@@ -9758,14 +9778,16 @@ paths:
                 single_use:
                   type: boolean
                   default: true
-                  description: 'When true (default), each code is a one-off (max_redemptions=1).
-                    Set false for multi-use promotional codes.'
+                  description: 'When true (default), each code is a one-off: an omitted
+                    `max_redemptions` is normalized to 1, and any supplied `max_redemptions`
+                    other than 1 is rejected with 400. Set false for multi-use promotional codes.'
                 max_redemptions:
                   type: integer
                   minimum: 1
                   nullable: true
-                  description: 'Per-code redemption cap. Null = unlimited (promotional);
-                    an unlimited, non-single-use code MUST carry `expires_at`.'
+                  description: 'Per-code redemption cap. Must be 1 (or omitted) when `single_use`
+                    is true. Null = unlimited (only when `single_use` is false; MUST carry `expires_at`).
+                    Values less than 1 are rejected with 400.'
                 expires_at:
                   type: string
                   format: date-time
@@ -10259,11 +10281,13 @@ paths:
 
         desktop binary. Authenticated by a GitHub Actions OIDC ID token in the Authorization
 
-        Bearer header (verified in-handler — NOT a user JWT); only tokens minted by
+        Bearer header (capped at 16 KiB, verified in-handler — NOT a user JWT); only tokens minted by
 
-        build-desktop.yml are accepted. Re-publishing the same version+platform with the
+        build-desktop.yml are accepted. Request body is capped at 16 KiB. Re-publishing the same
 
-        same hash is an idempotent upsert (201).
+        version+platform with the same hash is an idempotent upsert (201).
+
+        Rate limit: 20 requests per minute (per IP, fail-closed).
 
         '
       operationId: publishBinaryAttestation
@@ -10291,14 +10315,14 @@ paths:
                 - version
                 - platform
         '400':
-          description: Malformed body, invalid platform, or cert_hash not matching sha256:<64 lowercase
+          description: Malformed body, invalid version, invalid platform, or cert_hash not matching sha256:<64 lowercase
             hex>
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '401':
-          description: Missing bearer token or OIDC verification failed
+          description: Missing or oversized bearer token, or OIDC verification failed
           content:
             application/json:
               schema:
@@ -10310,8 +10334,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body exceeds 16 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Per-IP rate limit exceeded (20 requests per minute)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: OIDC verifier unavailable — publish endpoint disabled
+          description: OIDC verifier or rate limiter (Redis) unavailable — publish endpoint disabled
           content:
             application/json:
               schema:
@@ -10325,11 +10361,13 @@ paths:
 
         bundle. Authenticated by a GitHub Actions OIDC ID token in the Authorization Bearer
 
-        header (verified in-handler against workflow ref, audience, and subject — NOT a user
+        header (capped at 16 KiB, verified in-handler against workflow ref, audience, and subject — NOT a user
 
-        JWT); only tokens minted by main-cd.yml are accepted. Re-publishing the same
+        JWT); only tokens minted by main-cd.yml are accepted. Request body is capped at 16 KiB.
 
-        spa_version with the same hash is an idempotent upsert (201).
+        Re-publishing the same spa_version with the same hash is an idempotent upsert (201).
+
+        Rate limit: 20 requests per minute (per IP, fail-closed).
 
         '
       operationId: publishSpaAttestation
@@ -10354,13 +10392,13 @@ paths:
                 required:
                 - spa_version
         '400':
-          description: Malformed body or html_hash not matching sha256:<64 lowercase hex>
+          description: Malformed body, invalid spa_version, or html_hash not matching sha256:<64 lowercase hex>
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '401':
-          description: Missing bearer token or OIDC verification failed
+          description: Missing or oversized bearer token, or OIDC verification failed
           content:
             application/json:
               schema:
@@ -10371,8 +10409,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body exceeds 16 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Per-IP rate limit exceeded (20 requests per minute)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: OIDC verifier unavailable — publish endpoint disabled
+          description: OIDC verifier or rate limiter (Redis) unavailable — publish endpoint disabled
           content:
             application/json:
               schema:
@@ -17055,12 +17105,13 @@ paths:
                     example: owner
         '400':
           description: >-
-            Validation error. Includes an inline `icon_url` or `banner_url` that is over the size
-            limit, is not a base64 `data:image/` URL declaring PNG, JPEG, GIF or WebP, or whose
-            bytes are not one of those formats. Animation is detected from the decoded bytes, not
-            the declared MIME type, and an image the server cannot classify is refused. An inline
-            image whose dimensions cannot be read, or that is over 10,000 px per side or 50
-            megapixels, is refused too.
+            Validation error. Server names are trimmed and must be 3–100 valid UTF-8 characters
+            with no Unicode control characters or line/paragraph separators. Includes an inline
+            `icon_url` or `banner_url` that is over the size limit, is not a base64 `data:image/`
+            URL declaring PNG, JPEG, GIF or WebP, or whose bytes are not one of those formats.
+            Animation is detected from the decoded bytes, not the declared MIME type, and an image
+            the server cannot classify is refused. An inline image whose dimensions cannot be read,
+            or that is over 10,000 px per side or 50 megapixels, is refused too.
           content:
             application/json:
               schema:
@@ -17390,8 +17441,10 @@ paths:
                 - $ref: '#/components/schemas/Error'
         '400':
           description: >-
-            Invalid server ID, an unreadable or invalid request body (including an `mfa_code` over
-            256 characters), an invalid `icon_url` or `banner_url`, an inline `data:image/` icon
+            Invalid server ID, an unreadable or invalid request body (including a server name that
+            contains Unicode control characters or line/paragraph separators, is not valid UTF-8,
+            or is outside 3–100 characters after trimming, or an `mfa_code` over 256 characters),
+            an invalid `icon_url` or `banner_url`, an inline `data:image/` icon
             or banner that is over the size limit, is not a base64 URL declaring PNG, JPEG, GIF or
             WebP, or whose bytes are not one of those formats (#3856), or an invalid `server_tag`
             (`code`: `invalid_server_tag`, `invalid_server_tag_text`, `server_tag_reserved`,

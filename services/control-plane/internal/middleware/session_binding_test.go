@@ -30,5 +30,6 @@ func TestRTFix_SessionHeaderMustMatchSid(t *testing.T) {
 	}
 	require.Equal(t, http.StatusForbidden, run("s-attacker", "s-victim"), "foreign slot refused")
 	require.Equal(t, http.StatusOK, run("s-1", "s-1"))
-	require.Equal(t, http.StatusOK, run("", "s-legacy"), "legacy token without sid passes")
+	require.Equal(t, http.StatusForbidden, run("", "s-legacy"), "token without sid is refused")
+	require.Equal(t, http.StatusForbidden, run("", ""), "empty sid and empty header refused")
 }
