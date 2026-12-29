@@ -21,7 +21,7 @@ export type AgeClaimConfidence = 'low' | 'medium' | 'high';
 
 const UUID_LOWER_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
-const CLIENT_VERSION_RE = /^[0-9A-Za-z.+\-]{1,32}$/;
+const CLIENT_VERSION_RE = /^[0-9A-Za-z.+-]{1,32}$/;
 const UTC_TS_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/;
 
 function isValidCalendarUTCTimestamp(raw: string): boolean {
@@ -42,6 +42,55 @@ function isValidCalendarUTCTimestamp(raw: string): boolean {
     date.getUTCMinutes() === minute &&
     date.getUTCSeconds() === second
   );
+}
+
+function validateAssuranceClaimFields(
+  c: {
+    assuranceProvider: '' | AgeAssuranceProvider;
+    assuredDate: string;
+    assuranceSubHash: string;
+    attestationDate: string;
+  },
+  ctx: z.RefinementCtx
+): void {
+  if (c.assuranceProvider !== 'apple' && c.assuranceProvider !== 'google') {
+    ctx.addIssue({ code: 'custom', message: 'invalid assuranceProvider' });
+  }
+  if (!isValidCalendarUTCTimestamp(c.assuredDate)) {
+    ctx.addIssue({ code: 'custom', message: 'invalid assuredDate' });
+  }
+  if (!HEX64_RE.test(c.assuranceSubHash)) {
+    ctx.addIssue({ code: 'custom', message: 'invalid assuranceSubHash' });
+  }
+  if (c.attestationDate !== '') {
+    ctx.addIssue({ code: 'custom', message: 'attestationDate must be empty for assurance' });
+  }
+}
+
+function validateAttestationClaimFields(
+  c: {
+    assuranceProvider: '' | AgeAssuranceProvider;
+    assuredDate: string;
+    assuranceSubHash: string;
+    attestationDate: string;
+  },
+  ctx: z.RefinementCtx
+): void {
+  if (!isValidCalendarUTCTimestamp(c.attestationDate)) {
+    ctx.addIssue({ code: 'custom', message: 'invalid attestationDate' });
+  }
+  if (c.assuranceProvider !== '' || c.assuredDate !== '' || c.assuranceSubHash !== '') {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'assurance fields must be empty for attestation',
+    });
+  }
+}
+
+function compareAscii(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
 }
 
 const ObligationSourceSchema = z.enum(ALLOWED_OBLIGATION_SOURCES);
@@ -80,28 +129,9 @@ export const AgeClaimV2Schema = z
       });
     }
     if (c.claimKind === 'assurance') {
-      if (c.assuranceProvider !== 'apple' && c.assuranceProvider !== 'google') {
-        ctx.addIssue({ code: 'custom', message: 'invalid assuranceProvider' });
-      }
-      if (!isValidCalendarUTCTimestamp(c.assuredDate)) {
-        ctx.addIssue({ code: 'custom', message: 'invalid assuredDate' });
-      }
-      if (!HEX64_RE.test(c.assuranceSubHash)) {
-        ctx.addIssue({ code: 'custom', message: 'invalid assuranceSubHash' });
-      }
-      if (c.attestationDate !== '') {
-        ctx.addIssue({ code: 'custom', message: 'attestationDate must be empty for assurance' });
-      }
+      validateAssuranceClaimFields(c, ctx);
     } else {
-      if (!isValidCalendarUTCTimestamp(c.attestationDate)) {
-        ctx.addIssue({ code: 'custom', message: 'invalid attestationDate' });
-      }
-      if (c.assuranceProvider !== '' || c.assuredDate !== '' || c.assuranceSubHash !== '') {
-        ctx.addIssue({
-          code: 'custom',
-          message: 'assurance fields must be empty for attestation',
-        });
-      }
+      validateAttestationClaimFields(c, ctx);
     }
   });
 
@@ -135,9 +165,7 @@ export function validateAgeClaimV2(claim: AgeClaimV2): AgeClaimV2 {
  */
 export function buildAgeClaimCanonicalV2(claim: AgeClaimV2): string {
   const validated = validateAgeClaimV2(claim);
-  const sortedSources = [...validated.obligationSources].sort((a, b) =>
-    a < b ? -1 : a > b ? 1 : 0
-  );
+  const sortedSources = [...validated.obligationSources].sort(compareAscii);
   return [
     'age-claim/v2',
     `canonical_version=${validated.canonicalVersion}`,
