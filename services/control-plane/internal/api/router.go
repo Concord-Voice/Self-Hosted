@@ -18,6 +18,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/clientconfig"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/directory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
@@ -51,6 +52,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servercapabilities"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servicedescriptor"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/sessions"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
@@ -395,6 +397,10 @@ type RouterDependencies struct {
 	PresenceHistory      *presencehistory.Service
 	SecurityEvents       securityevent.Emitter
 	EntitlementWatermark *EntitlementWatermark
+	// ServiceID is the immutable public pre-auth service identifier advertised
+	// by GET /api/v1/service/descriptor (Self-Hosted#112). Zero falls back to
+	// database.EnsureServerIdentity when db is non-nil.
+	ServiceID uuid.UUID
 	// MediaDiskWatermark permits a deterministic filesystem reading in router
 	// integration tests. Production leaves it nil and constructs the real gate.
 	MediaDiskWatermark *media.DiskWatermark
@@ -1524,6 +1530,12 @@ func NewRouter(
 	// capability can never advertise a gate the guard would not have admitted.
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
 		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "")
+	serviceDescriptorHandler := buildServiceDescriptorHandler(
+		cfg, db, dependencies.ServiceID,
+		mediaHandler != nil && redis != nil,
+		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "",
+		log,
+	)
 	updatesHandler := updates.NewHandler(cfg, log)
 	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
@@ -1889,6 +1901,11 @@ func NewRouter(
 		v1.GET("/server/capabilities",
 			middleware.RateLimitByIP(redis, 30, 1*time.Minute),
 			serverCapabilitiesHandler.GetCapabilities,
+		)
+
+		v1.GET("/service/descriptor",
+			middleware.RateLimitByIP(redis, 30, 1*time.Minute),
+			serviceDescriptorHandler.GetDescriptor,
 		)
 
 		// Cancel relay (public: the owner may be signed out). Every body gets
@@ -4116,4 +4133,28 @@ func pilotTicketHandlers(
 		pilotUpdatesHandler.IssueTicket,
 	)
 	return handlers
+}
+
+func buildServiceDescriptorHandler(
+	cfg *config.Config,
+	db *sql.DB,
+	serviceID uuid.UUID,
+	chunkedAttachmentUpload bool,
+	mfaEnforcedDangerousActions bool,
+	log *logger.Logger,
+) *servicedescriptor.Handler {
+	if serviceID == uuid.Nil && db != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		id, err := database.EnsureServerIdentity(ctx, db, "")
+		if err != nil {
+			log.Warn("service descriptor identity unavailable; endpoint will return 503", "error", err)
+		} else {
+			serviceID = id.PublicServiceID
+		}
+	}
+	h := servicedescriptor.NewHandler(cfg, serviceID)
+	h.SetChunkedAttachmentUpload(chunkedAttachmentUpload)
+	h.SetMFAEnforcedDangerousActions(mfaEnforcedDangerousActions)
+	return h
 }

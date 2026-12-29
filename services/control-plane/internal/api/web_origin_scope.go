@@ -44,6 +44,7 @@ var webRouteGroups = map[string]bool{
 	"/api/v1/privacy":             true,
 	"/api/v1/redeem":              true,
 	"/api/v1/server/capabilities": true,
+	"/api/v1/service/descriptor":  true,
 	"/api/v1/servers":             true,
 	"/api/v1/sessions":            true,
 	"/api/v1/subscriptions":       true,

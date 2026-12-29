@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/clientversion"
 	"github.com/golang-jwt/jwt/v5"
@@ -317,6 +318,9 @@ type Config struct {
 	// or the WebSocket client_platform param; empty = no enforcement.
 	ClientMinVersionIOS      string
 	ClientMinVersionAndroid  string
+	ServiceDisplayName       string // Optional display name advertised by /api/v1/service/descriptor (default "Concord Voice")
+	ClientMinIPCContract     int    // Optional minimum desktop IPC contract for /api/v1/service/descriptor (0 = unenforced; distinct from SPA_IPC_CONTRACT)
+	ClientMinSPAVersion      string // Optional minimum SPA X.Y.Z version for /api/v1/service/descriptor (empty = unenforced)
 	SpaURL                   string // Remote SPA URL for Tier 3 hot updates (e.g. "https://app.concordvoice.chat/v1/"); empty = use bundled
 	SpaIpcContract           int    // Minimum IPC contract version required by the remote SPA; 0 = no remote SPA
 	SpaVersion               string // Internal deployment audit identity, never publisher authorization
@@ -627,6 +631,9 @@ func Load() (*Config, error) {
 		ClientMinVersion:          strings.TrimSpace(getEnv("CLIENT_MIN_VERSION", "")),
 		ClientMinVersionIOS:       strings.TrimSpace(getEnv("CLIENT_MIN_VERSION_IOS", "")),
 		ClientMinVersionAndroid:   strings.TrimSpace(getEnv("CLIENT_MIN_VERSION_ANDROID", "")),
+		ServiceDisplayName:        strings.TrimSpace(getEnv("SERVICE_DISPLAY_NAME", "")),
+		ClientMinIPCContract:      parseOptionalIPCContract(getEnv("CLIENT_MIN_IPC_CONTRACT", "")),
+		ClientMinSPAVersion:       strings.TrimSpace(getEnv("CLIENT_MIN_SPA_VERSION", "")),
 		SpaURL:                    getEnv("SPA_URL", ""),
 		SpaIpcContract:            getEnvInt("SPA_IPC_CONTRACT", 0),
 		SpaVersion:                getEnv("SPA_VERSION", ""),
@@ -1153,18 +1160,74 @@ func (c *Config) validateRedisCredentialMode() error {
 }
 
 // validateClientMinVersions checks each configured client version floor, in
-// the order desktop, iOS, Android.
+// the order desktop, iOS, Android, SPA, plus optional service descriptor fields.
 func (c *Config) validateClientMinVersions() error {
 	for _, floor := range []struct{ name, value string }{
 		{"CLIENT_MIN_VERSION", c.ClientMinVersion},
 		{"CLIENT_MIN_VERSION_IOS", c.ClientMinVersionIOS},
 		{"CLIENT_MIN_VERSION_ANDROID", c.ClientMinVersionAndroid},
+		{"CLIENT_MIN_SPA_VERSION", c.ClientMinSPAVersion},
 	} {
 		if floor.value == "" {
 			continue
 		}
 		if _, err := clientversion.Parse(floor.value); err != nil {
 			return fmt.Errorf("%s must be a stable X.Y.Z version: %w", floor.name, err)
+		}
+	}
+	if err := validateServiceDisplayName(c.ServiceDisplayName); err != nil {
+		return err
+	}
+	if c.ClientMinIPCContract < 0 || c.ClientMinIPCContract > maxClientMinIPCContract {
+		return fmt.Errorf("CLIENT_MIN_IPC_CONTRACT must be an integer between 0 and %d", maxClientMinIPCContract)
+	}
+	return nil
+}
+
+const (
+	maxServiceDisplayNameRunes = 64
+	maxClientMinIPCContract    = 1_000_000
+)
+
+func parseOptionalIPCContract(raw string) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	v, err := parseStrictIPCContract(trimmed)
+	if err != nil {
+		return -1
+	}
+	return v
+}
+
+func parseStrictIPCContract(raw string) (int, error) {
+	if raw == "" {
+		return 0, fmt.Errorf("CLIENT_MIN_IPC_CONTRACT must be an unsigned integer between 0 and %d", maxClientMinIPCContract)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, fmt.Errorf("CLIENT_MIN_IPC_CONTRACT must be an unsigned decimal integer between 0 and %d", maxClientMinIPCContract)
+		}
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 || v > maxClientMinIPCContract {
+		return 0, fmt.Errorf("CLIENT_MIN_IPC_CONTRACT must be an integer between 0 and %d", maxClientMinIPCContract)
+	}
+	return v, nil
+}
+
+func validateServiceDisplayName(name string) error {
+	if name == "" {
+		return nil
+	}
+	if utf8.RuneCountInString(name) > maxServiceDisplayNameRunes {
+		return fmt.Errorf("SERVICE_DISPLAY_NAME must be at most %d characters", maxServiceDisplayNameRunes)
+	}
+	for _, r := range name {
+		if r <= 0x1f || r == 0x7f || (r >= 0x80 && r <= 0x9f) ||
+			(r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+			return fmt.Errorf("SERVICE_DISPLAY_NAME must not contain control or bidi override characters")
 		}
 	}
 	return nil

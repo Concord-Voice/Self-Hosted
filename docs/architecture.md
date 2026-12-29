@@ -62,7 +62,7 @@ The [deploy controller](../infrastructure/deploy/concord-ctl.sh) selects `contro
 
 ## User authentication
 
-The client can read `GET /api/v1/client/config` and `GET /api/v1/server/capabilities` before sign-in. These endpoints describe the instance and its advertised features. The self-hosted deployment accepts password authentication. It refuses Google and Apple sign-in. [Public routes](../services/control-plane/internal/api/router.go) · [Deployment policy](../services/control-plane/internal/api/oauth_wiring.go)
+The client can read `GET /api/v1/client/config`, `GET /api/v1/server/capabilities`, and `GET /api/v1/service/descriptor` before sign-in. These endpoints describe the instance, its stable public service identity (`server_identity.public_service_id`), compatibility floors, and advertised features without granting update or SPA execution authority. The self-hosted deployment accepts password authentication. It refuses Google and Apple sign-in. [Public routes](../services/control-plane/internal/api/router.go) · [Deployment policy](../services/control-plane/internal/api/oauth_wiring.go)
 
 An authenticated owner can enroll optional phone MFA only after recording consent for the current disclosure version. A verified phone on an account with hardened recovery requires email and phone proofs from the same recovery ceremony. A partial proof does not authorize recovery. [Phone MFA runbook](runbooks/phone-mfa.md) · [Authentication API](api/openapi.yaml)
 
