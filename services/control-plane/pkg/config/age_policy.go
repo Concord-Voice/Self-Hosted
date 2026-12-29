@@ -77,7 +77,7 @@ func isNumericLabel(label string) bool {
 	if strings.HasPrefix(label, "0x") && len(label) > 2 {
 		for i := 2; i < len(label); i++ {
 			c := label[i]
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 				return false
 			}
 		}

@@ -34,6 +34,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Added
 
+- **Age & Jurisdiction Policy:** Added the public, IP-blind `GET /api/v1/age/policy` endpoint (with optional fail-closed `AGE_LEVEL2_VERIFIER_URL` validation) and the shared `@concord-voice/protocol` client-side jurisdiction obligation resolver with zero server-side location detection or storage. (#60)
 - **Account erasure** now reports that the choice to keep eligible message history or delete authored messages is disabled. Existing erasure behavior stays the same.
 - **Collection reads:** Clients can opt into cursor pagination. You can request reaction counts and whether you reacted to each emoji, then fetch the people who reacted on demand. [#892](https://github.com/Concord-Voice/Self-Hosted/pull/892)
 - **Member management** adds account dates and permission-controlled timestamps for visible presence, server messages and accepted voice joins. Operators can opt into preview-based inactivity pruning on a single serving instance after continuous observation.
