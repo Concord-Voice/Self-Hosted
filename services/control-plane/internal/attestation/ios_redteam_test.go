@@ -29,12 +29,12 @@ func TestRT_AssertionKeyBoundToAttestingUser(t *testing.T) {
 	e := newIOSEnv(t, false)
 	e.attest(t) // user-1 attests the device key on s-1/m-1
 
-	ch := e.challenge(t, "user-2", "s-bot", "m-bot")
+	ch := e.challenge(t, "user-2", iosSessionOther, iosMachineOther)
 	asrt := e.f.Assertion(t, cdhOf(ch), appattesttest.AppID, 1, e.f.CredKey)
-	code, body := e.verify(t, iosBody("m-bot", e.f.KeyID, ch, nil, asrt), "user-2", "s-bot", "m-bot")
+	code, body := e.verify(t, iosBody(iosMachineOther, e.f.KeyID, ch, nil, asrt), "user-2", iosSessionOther, iosMachineOther)
 	require.Equal(t, http.StatusForbidden, code)
 	require.Contains(t, body, string(attestation.ErrKeyUnknown))
-	_, err := e.rdb.Get(context.Background(), "attestation:s-bot:m-bot").Result()
+	_, err := e.rdb.Get(context.Background(), attestation.TokenKey(iosSessionOther)).Result()
 	require.Error(t, err, "no token may be minted for the other account")
 }
 
@@ -42,7 +42,7 @@ func TestRT_AssertionKeyBoundToAttestingUser(t *testing.T) {
 // certificate is parsed.
 func TestRT_OversizedX5CRefused(t *testing.T) {
 	e := newIOSEnv(t, false)
-	ch := e.challenge(t, "user-1", "s-1", "m-1")
+	ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
 	good := e.f.Attestation(t, cdhOf(ch), nil)
 	var obj struct {
 		Fmt      string         `cbor:"fmt"`
@@ -60,29 +60,29 @@ func TestRT_OversizedX5CRefused(t *testing.T) {
 	obj.AttStmt["x5c"] = [][]byte{leaf, inter, inter, inter, inter}
 	big, err := cbor.Marshal(obj)
 	require.NoError(t, err)
-	code, _ := e.verify(t, iosBody("m-1", e.f.KeyID, ch, big, nil), "user-1", "s-1", "m-1")
+	code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, big, nil), "user-1", iosSession1, iosMachine1)
 	require.Equal(t, http.StatusForbidden, code)
 }
 
 // RT-F3: the verify body is capped before JSON decoding.
 func TestRT_VerifyBodyCapped(t *testing.T) {
 	e := newIOSEnv(t, false)
-	ch := e.challenge(t, "user-1", "s-1", "m-1")
-	body := iosBody("m-1", e.f.KeyID, ch, bytes.Repeat([]byte{0}, attestation.MaxVerifyBodyBytes), nil)
-	code, _ := e.verify(t, body, "user-1", "s-1", "m-1")
-	require.Equal(t, http.StatusBadRequest, code)
+	ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
+	body := iosBody(iosMachine1, e.f.KeyID, ch, bytes.Repeat([]byte{0}, attestation.MaxVerifyBodyBytes), nil)
+	code, _ := e.verify(t, body, "user-1", iosSession1, iosMachine1)
+	require.Equal(t, http.StatusRequestEntityTooLarge, code)
 }
 
 func TestRTCleared_VersionShapes(t *testing.T) {
 	e := newIOSEnv(t, false)
 	for _, v := range []string{"1.0.0(5)\n", " 1.0.0(5)", "1.0.0(5) ", "1.0.0（5）", "1.0.0(5)\x00", strings.Repeat("1", 33), "1.0.0(5)/../x", "1.0.0%285%29"} {
-		ch := e.challenge(t, "user-1", "s-1", "m-1")
+		ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
 		att := e.f.Attestation(t, attestation.IOSClientDataHash(ch, v), nil)
 		var p attestation.VerifyPayload
-		require.NoError(t, json.Unmarshal([]byte(iosBody("m-1", e.f.KeyID, ch, att, nil)), &p))
+		require.NoError(t, json.Unmarshal([]byte(iosBody(iosMachine1, e.f.KeyID, ch, att, nil)), &p))
 		p.Version = v
 		b, _ := json.Marshal(p)
-		code, _ := e.verify(t, string(b), "user-1", "s-1", "m-1")
+		code, _ := e.verify(t, string(b), "user-1", iosSession1, iosMachine1)
 		require.Equal(t, http.StatusForbidden, code, "version %q", v)
 	}
 }
@@ -92,30 +92,30 @@ func TestRTCleared_RevokedVersionCaseVariantNeedsNewProof(t *testing.T) {
 	// with that proof fails the clientDataHash.
 	e := newIOSEnv(t, false)
 	require.NoError(t, e.rdb.SAdd(context.Background(), attestation.RevokedIOSVersionsKey, "ios-1.0.0(5)").Err())
-	ch := e.challenge(t, "user-1", "s-1", "m-1")
+	ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
 	att := e.f.Attestation(t, cdhOf(ch), nil) // signed for "1.0.0(5)"
 	var p attestation.VerifyPayload
-	require.NoError(t, json.Unmarshal([]byte(iosBody("m-1", e.f.KeyID, ch, att, nil)), &p))
+	require.NoError(t, json.Unmarshal([]byte(iosBody(iosMachine1, e.f.KeyID, ch, att, nil)), &p))
 	p.Version = "1.0.0(05)"
 	b, _ := json.Marshal(p)
-	code, errCode := e.verify(t, string(b), "user-1", "s-1", "m-1")
+	code, errCode := e.verify(t, string(b), "user-1", iosSession1, iosMachine1)
 	require.Equal(t, http.StatusForbidden, code)
 	require.Equal(t, attestation.ErrInvalid, errCode)
 }
 
 func TestRTCleared_ChallengeReplayAfterSuccess(t *testing.T) {
 	e := newIOSEnv(t, false)
-	ch := e.challenge(t, "user-1", "s-1", "m-1")
-	body := iosBody("m-1", e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil)
-	code, _ := e.verify(t, body, "user-1", "s-1", "m-1")
+	ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
+	body := iosBody(iosMachine1, e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil)
+	code, _ := e.verify(t, body, "user-1", iosSession1, iosMachine1)
 	require.Equal(t, http.StatusOK, code)
-	code, _ = e.verify(t, body, "user-1", "s-1", "m-1")
+	code, _ = e.verify(t, body, "user-1", iosSession1, iosMachine1)
 	require.Equal(t, http.StatusForbidden, code)
 }
 
 func TestRTCleared_ChallengeExpiry(t *testing.T) {
 	e := newIOSEnv(t, false)
-	ch := e.challenge(t, "user-1", "s-1", "m-1")
+	ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
 	ttl := e.rdb.TTL(context.Background(), "attestation:challenge:"+hexSHA(ch)).Val()
 	require.True(t, ttl > 0 && ttl <= attestation.ChallengeTTL, "ttl=%s", ttl)
 }
@@ -123,12 +123,12 @@ func TestRTCleared_ChallengeExpiry(t *testing.T) {
 func TestRTCleared_AssertionCounterRollbackAndEqual(t *testing.T) {
 	e := newIOSEnv(t, false)
 	e.attest(t)
-	ch := e.challenge(t, "user-1", "s-2", "m-1")
-	code, _ := e.verify(t, iosBody("m-1", e.f.KeyID, ch, nil, e.f.Assertion(t, cdhOf(ch), appattesttest.AppID, 10, e.f.CredKey)), "user-1", "s-2", "m-1")
+	ch := e.challenge(t, "user-1", iosSession2, iosMachine1)
+	code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, nil, e.f.Assertion(t, cdhOf(ch), appattesttest.AppID, 10, e.f.CredKey)), "user-1", iosSession2, iosMachine1)
 	require.Equal(t, http.StatusOK, code)
 	for _, ctr := range []uint32{9, 10, 0} {
-		ch := e.challenge(t, "user-1", "s-2", "m-1")
-		code, _ := e.verify(t, iosBody("m-1", e.f.KeyID, ch, nil, e.f.Assertion(t, cdhOf(ch), appattesttest.AppID, ctr, e.f.CredKey)), "user-1", "s-2", "m-1")
+		ch := e.challenge(t, "user-1", iosSession2, iosMachine1)
+		code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, nil, e.f.Assertion(t, cdhOf(ch), appattesttest.AppID, ctr, e.f.CredKey)), "user-1", iosSession2, iosMachine1)
 		require.Equal(t, http.StatusForbidden, code, "counter %d", ctr)
 	}
 }
@@ -145,8 +145,8 @@ func TestRTCleared_AttestationRequiresZeroCounterAndRightApp(t *testing.T) {
 		"other key":        func(o *appattesttest.Options) { o.CredKey = appattesttest.MustKey(t, o.CredKey.Curve) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			ch := e.challenge(t, "user-1", "s-1", "m-1")
-			code, _ := e.verify(t, iosBody("m-1", e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), mod), nil), "user-1", "s-1", "m-1")
+			ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
+			code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), mod), nil), "user-1", iosSession1, iosMachine1)
 			require.Equal(t, http.StatusForbidden, code)
 		})
 	}
@@ -156,8 +156,8 @@ func TestRTCleared_ForeignRootChain(t *testing.T) {
 	// A self-made chain (attacker root) is refused by a verifier pinned to another root.
 	e := newIOSEnv(t, false)
 	evil := appattesttest.New(t)
-	ch := e.challenge(t, "user-1", "s-1", "m-1")
-	code, _ := e.verify(t, iosBody("m-1", evil.KeyID, ch, evil.Attestation(t, cdhOf(ch), nil), nil), "user-1", "s-1", "m-1")
+	ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
+	code, _ := e.verify(t, iosBody(iosMachine1, evil.KeyID, ch, evil.Attestation(t, cdhOf(ch), nil), nil), "user-1", iosSession1, iosMachine1)
 	require.Equal(t, http.StatusForbidden, code)
 }
 
@@ -165,28 +165,28 @@ func TestRTCleared_KeyIDCrossAttestByOtherUser(t *testing.T) {
 	// user-2 cannot re-attest (overwrite) user-1's key row.
 	e := newIOSEnv(t, false)
 	e.attest(t)
-	ch := e.challenge(t, "user-2", "s-9", "m-9")
-	code, _ := e.verify(t, iosBody("m-9", e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-2", "s-9", "m-9")
+	ch := e.challenge(t, "user-2", iosSessionOther, iosMachineOther)
+	code, _ := e.verify(t, iosBody(iosMachineOther, e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-2", iosSessionOther, iosMachineOther)
 	require.Equal(t, http.StatusForbidden, code)
 }
 
 func TestRTCleared_RedisDownMidVerifyFailsClosed(t *testing.T) {
 	e := newIOSEnv(t, false)
-	ch := e.challenge(t, "user-1", "s-1", "m-1")
-	body := iosBody("m-1", e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil)
+	ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
+	body := iosBody(iosMachine1, e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil)
 	require.NoError(t, e.rdb.Close())
-	code, _ := e.verify(t, body, "user-1", "s-1", "m-1")
+	code, _ := e.verify(t, body, "user-1", iosSession1, iosMachine1)
 	require.Equal(t, http.StatusServiceUnavailable, code)
 }
 
 func TestRTCleared_MalformedCBOR(t *testing.T) {
 	e := newIOSEnv(t, false)
 	for _, blob := range [][]byte{{0xff}, {0x9f, 0x9f, 0x9f}, bytes.Repeat([]byte{0x81}, 100000), {0xbf}} {
-		ch := e.challenge(t, "user-1", "s-1", "m-1")
-		code, _ := e.verify(t, iosBody("m-1", e.f.KeyID, ch, blob, nil), "user-1", "s-1", "m-1")
+		ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
+		code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, blob, nil), "user-1", iosSession1, iosMachine1)
 		require.Contains(t, []int{http.StatusBadRequest, http.StatusForbidden}, code)
-		ch = e.challenge(t, "user-1", "s-1", "m-1")
-		code, _ = e.verify(t, iosBody("m-1", e.f.KeyID, ch, nil, blob), "user-1", "s-1", "m-1")
+		ch = e.challenge(t, "user-1", iosSession1, iosMachine1)
+		code, _ = e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, nil, blob), "user-1", iosSession1, iosMachine1)
 		require.Contains(t, []int{http.StatusBadRequest, http.StatusForbidden}, code)
 	}
 	_ = base64.StdEncoding

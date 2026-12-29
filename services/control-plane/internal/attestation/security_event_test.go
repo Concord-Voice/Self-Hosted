@@ -190,7 +190,7 @@ func TestHandlerSecurityEventMappingsAreExact(t *testing.T) {
 		requestContext, response := issueTokenRequestContext(t)
 		handler.issueToken(context.Background(), requestContext, "session-issued", testIssuedPayload(), time.Minute)
 		require.Equal(t, 200, response.Code)
-		require.True(t, server.Exists("attestation:session-issued:web"), "the durable token record must exist before its mirror")
+		require.True(t, server.Exists(TokenKey("session-issued")), "the durable token record must exist before its mirror")
 		require.Equal(t, []securityevent.Event{{EventType: securityevent.EventSecurityControl, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonAttestationIssued}}, recorder.events)
 	})
 
@@ -236,6 +236,7 @@ func TestVerifyRedisRevocationFailureIsDependencyNotAttestationRejection(t *test
 	requestContext.Request.Header.Set("Content-Type", "application/json")
 	requestContext.Request.Header.Set("X-Session-ID", "fixture-session")
 	requestContext.Set("user_id", "fixture-user")
+	requestContext.Set("session_id", "fixture-session")
 
 	handler.Verify(requestContext, time.Minute)
 

@@ -4,7 +4,7 @@ SET LOCAL lock_timeout = '5s';
 
 ALTER TABLE redemption_codes
     ADD CONSTRAINT chk_redemption_codes_single_use_max_redemptions
-        CHECK (NOT single_use OR max_redemptions = 1) NOT VALID,
+        CHECK (NOT single_use OR (max_redemptions IS NOT NULL AND max_redemptions = 1)) NOT VALID,
     ADD CONSTRAINT chk_redemption_codes_max_redemptions_positive
         CHECK (max_redemptions IS NULL OR max_redemptions >= 1) NOT VALID;
 

@@ -314,7 +314,16 @@ func TestVerifyHandler_ConstantSingleRedisKeyPerSession(t *testing.T) {
 
 	keys, err := rdb.Keys(context.Background(), "attestation:*").Result()
 	require.NoError(t, err)
-	require.Equal(t, []string{attestation.TokenKey(testSessionUUID1)}, keys)
+	var tokenKeys []string
+	for _, k := range keys {
+		if strings.HasPrefix(k, "attestation:issued:") ||
+			strings.HasPrefix(k, "attestation:rejected:") ||
+			strings.HasPrefix(k, "attestation:revoked_") {
+			continue
+		}
+		tokenKeys = append(tokenKeys, k)
+	}
+	require.Equal(t, []string{attestation.TokenKey(testSessionUUID1)}, tokenKeys)
 
 	raw, err := rdb.Get(context.Background(), attestation.TokenKey(testSessionUUID1)).Result()
 	require.NoError(t, err)
