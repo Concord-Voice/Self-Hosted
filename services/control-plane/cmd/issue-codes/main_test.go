@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/google/uuid"
@@ -156,13 +157,48 @@ func TestRunIssue_CSVCreateError(t *testing.T) {
 	fi := &fakeIssuer{codes: sampleCodes(1)}
 	var out, errOut bytes.Buffer
 
-	// A path whose parent directory does not exist → os.Create fails.
+	// A path whose parent directory does not exist → os.OpenFile fails.
 	badPath := filepath.Join(t.TempDir(), "no-such-dir", "codes.csv")
 	err := runIssue(context.Background(), issueOptions{
 		GrantKind: "feature:custom_themes", Count: 1, MaxRedeems: "1", CSVPath: badPath,
 	}, fi, &out, &errOut)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to write codes")
+}
+
+func TestRunIssue_CSVMode0600RegardlessOfUmask(t *testing.T) {
+	oldUmask := syscall.Umask(0o000)
+	defer syscall.Umask(oldUmask)
+
+	csvPath := filepath.Join(t.TempDir(), "secret-codes.csv")
+	fi := &fakeIssuer{codes: sampleCodes(1)}
+	var out, errOut bytes.Buffer
+
+	err := runIssue(context.Background(), issueOptions{
+		GrantKind: "feature:custom_themes", Count: 1, SingleUse: true, MaxRedeems: "1", CSVPath: csvPath,
+	}, fi, &out, &errOut)
+	require.NoError(t, err)
+
+	info, statErr := os.Stat(csvPath)
+	require.NoError(t, statErr)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "CSV export must be owner-only (0600)")
+}
+
+func TestRunIssue_CSVRefusesOverwrite(t *testing.T) {
+	csvPath := filepath.Join(t.TempDir(), "existing.csv")
+	require.NoError(t, os.WriteFile(csvPath, []byte("keep-me\n"), 0o600))
+
+	fi := &fakeIssuer{codes: sampleCodes(1)}
+	var out, errOut bytes.Buffer
+	err := runIssue(context.Background(), issueOptions{
+		GrantKind: "feature:custom_themes", Count: 1, SingleUse: true, MaxRedeems: "1", CSVPath: csvPath,
+	}, fi, &out, &errOut)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to write codes")
+
+	data, readErr := os.ReadFile(csvPath) //nolint:gosec // test-controlled temp path
+	require.NoError(t, readErr)
+	assert.Equal(t, "keep-me\n", string(data), "existing file must not be overwritten")
 }
 
 // TestBuildSpec covers the option→spec conversion branches: months params,

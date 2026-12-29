@@ -71,6 +71,17 @@ For network layout and settings, see the [architecture](../architecture.md) and 
 
 Start with the tested host and software in [Fresh installation](#fresh-installation). The packaged preflight checks operating system, Docker and Compose versions, CPU, memory, disk, log rotation and available ports.
 
+### Environment and secret requirements
+
+Both the control plane and media plane default `ENVIRONMENT` to `production` when unset. Secret guards run in **every** environment except explicit `development` or `test` (including `staging`, `prod`, `production`, and empty values):
+
+- `JWT_SECRET` and `TURN_SECRET`: at least 32 bytes; example/placeholder values are refused.
+- `DATABASE_URL` password (unless using `passfile=`), `REDIS_URL` password (in `legacy` mode), and `STORAGE_SECRET_KEY`: at least 16 bytes; example/placeholder values are refused.
+- `MFA_ENCRYPTION_KEY`: 64 hexadecimal characters (32 decoded bytes) and not all zeros.
+- `REDEMPTION_ADMIN_TOKEN` and `DIRECTORY_ADMIN_TOKEN`: at least 32 characters when set.
+
+Generate unique values with `openssl rand -hex 32`. See `.env.example` for the full list of variables.
+
 ## Firewall and Docker publish boundary
 
 Review the port list printed by the packaged installer against the host firewall, provider firewall and NAT for each address family you expose. Keep the database, Redis and NATS without published host ports. The API and media signaling listeners on ports 8080 and 3000 should listen on loopback.

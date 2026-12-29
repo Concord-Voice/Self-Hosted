@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
@@ -548,6 +550,26 @@ func lockAndCountRecentCreates(ctx context.Context, tx *sql.Tx, userID string) (
 	return count, int(wait), nil
 }
 
+// ValidateServerName trims and validates a server name, rejecting invalid
+// UTF-8, Unicode control characters, line/paragraph separators, and names
+// outside 3..100 runes.
+func ValidateServerName(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", errors.New("server name must be valid UTF-8")
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return "", errors.New("server name must not contain control characters")
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	n := utf8.RuneCountInString(trimmed)
+	if n < 3 || n > 100 {
+		return "", errors.New("server name must be between 3 and 100 characters")
+	}
+	return trimmed, nil
+}
+
 // CreateServer creates a new server
 func (h *Handler) CreateServer(c *gin.Context) {
 	userID := c.GetString("user_id")
@@ -557,6 +579,12 @@ func (h *Handler) CreateServer(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
 		return
 	}
+	validName, err := ValidateServerName(req.Name)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	req.Name = validName
 
 	serverID := uuid.New().String()
 	groundspeed := entitlements.ForServer(entitlements.TierGroundspeed)
@@ -797,6 +825,12 @@ func (h *Handler) UpdateServer(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
 		return
 	}
+	validName, err := ValidateServerName(req.Name)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	req.Name = validName
 
 	// Check permission to manage server. This pooled check answers a member
 	// without the bit before any row lock is taken; the gate transaction
