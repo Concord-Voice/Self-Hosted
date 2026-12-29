@@ -16,6 +16,9 @@ type ServerIdentity struct {
 	CredentialRealm uuid.UUID
 	// SyntheticKey makes the settings of unknown email addresses.
 	SyntheticKey []byte
+	// PublicServiceID is the public pre-auth service identifier, distinct from
+	// CredentialRealm and SyntheticKey.
+	PublicServiceID uuid.UUID
 }
 
 // EnsureServerIdentity returns the server's identity and creates it on the
@@ -49,9 +52,10 @@ func EnsureServerIdentity(ctx context.Context, db *sql.DB, authorityRealm string
 	if _, err = rand.Read(key); err != nil {
 		return ServerIdentity{}, fmt.Errorf("make the synthetic key: %w", err)
 	}
+	publicServiceID := uuid.New()
 	// Two servers can start at once. The first insert wins and both read it.
-	if _, err = db.ExecContext(ctx, `INSERT INTO server_identity (credential_realm, synthetic_key)
-		VALUES ($1, $2) ON CONFLICT DO NOTHING`, realm, key); err != nil {
+	if _, err = db.ExecContext(ctx, `INSERT INTO server_identity (credential_realm, synthetic_key, public_service_id)
+		VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, realm, key, publicServiceID); err != nil {
 		return ServerIdentity{}, fmt.Errorf("store the server identity: %w", err)
 	}
 	return readServerIdentity(ctx, db)
@@ -59,8 +63,8 @@ func EnsureServerIdentity(ctx context.Context, db *sql.DB, authorityRealm string
 
 func readServerIdentity(ctx context.Context, db *sql.DB) (ServerIdentity, error) {
 	var id ServerIdentity
-	if err := db.QueryRowContext(ctx, `SELECT credential_realm, synthetic_key FROM server_identity`).
-		Scan(&id.CredentialRealm, &id.SyntheticKey); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT credential_realm, synthetic_key, public_service_id FROM server_identity`).
+		Scan(&id.CredentialRealm, &id.SyntheticKey, &id.PublicServiceID); err != nil {
 		return ServerIdentity{}, fmt.Errorf("read the server identity: %w", err)
 	}
 	return id, nil

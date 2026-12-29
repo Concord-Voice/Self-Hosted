@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -58,11 +57,7 @@ func ValidateAttestation(c *gin.Context, rdb *redis.Client, log *logger.Logger) 
 		return false
 	}
 
-	// Machine ID empty implies a web client; key under the :web suffix
-	// per ADR-0010 D8. Desktop clients always carry X-Machine-Id (validated
-	// upstream by ValidateCustomHeaders middleware).
-	machineID := c.GetHeader("X-Machine-Id")
-	key := tokenKey(sessionID, machineID)
+	key := attestation.TokenKey(sessionID)
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), redisOpTimeout)
 	defer cancel()
@@ -84,16 +79,17 @@ func ValidateAttestation(c *gin.Context, rdb *redis.Client, log *logger.Logger) 
 	return true
 }
 
-// readAttestationHeaders extracts the attestation token + session ID headers.
-// Writes the appropriate 403 reject + returns ok=false on missing values.
+// readAttestationHeaders extracts the attestation token and verifies the
+// X-Session-ID header matches the authenticated access token's session id.
+// Writes the appropriate 403 reject + returns ok=false on missing or mismatched values.
 func readAttestationHeaders(c *gin.Context, log *logger.Logger, rdb *redis.Client) (string, string, bool) {
 	token := c.GetHeader("X-Attestation-Token")
 	if token == "" {
 		rejectAtt(c, log, rdb, attestation.ErrMissing)
 		return "", "", false
 	}
-	sessionID := c.GetHeader("X-Session-ID")
-	if sessionID == "" {
+	sessionID := TokenSessionID(c)
+	if sessionID == "" || subtle.ConstantTimeCompare([]byte(sessionID), []byte(c.GetHeader("X-Session-ID"))) != 1 {
 		rejectAtt(c, log, rdb, attestation.ErrInvalid)
 		return "", "", false
 	}
@@ -154,9 +150,26 @@ func loadAndAuthenticateToken(
 	// and we reject via rejectAttForVersion (mirroring the revoked path) so
 	// the attestation.rejected log retains the release attribution operators
 	// need for CV-CAN-013 investigations.
-	if rec.UserID == "" || rec.UserID != attestation.HashUserID(c.GetString("user_id")) {
+	if rec.UserID == "" || subtle.ConstantTimeCompare([]byte(rec.UserID), []byte(attestation.HashUserID(c.GetString("user_id")))) != 1 {
 		rejectAttForVersion(c, log, rdb, attestation.ErrInvalid, rec.Version)
 		return attestation.TokenRecord{}, false
+	}
+	if !rec.Platform.Valid() {
+		rejectAttForVersion(c, log, rdb, attestation.ErrInvalid, rec.Version)
+		return attestation.TokenRecord{}, false
+	}
+	if rec.Platform == attestation.PlatformWeb {
+		if c.GetHeader("X-Machine-Id") != "" || rec.MachineIDHash != "" {
+			rejectAttForVersion(c, log, rdb, attestation.ErrInvalid, rec.Version)
+			return attestation.TokenRecord{}, false
+		}
+	} else {
+		canonMID, ok := attestation.CanonicalMachineID(c.GetHeader("X-Machine-Id"))
+		if rec.MachineIDHash == "" || !ok ||
+			subtle.ConstantTimeCompare([]byte(rec.MachineIDHash), []byte(attestation.HashMachineID(canonMID))) != 1 {
+			rejectAttForVersion(c, log, rdb, attestation.ErrInvalid, rec.Version)
+			return attestation.TokenRecord{}, false
+		}
 	}
 	return rec, true
 }
@@ -194,16 +207,6 @@ func ensureNotRevoked(
 		return false
 	}
 	return true
-}
-
-// tokenKey mirrors attestation.tokenKey but at the middleware layer (the
-// attestation package's helper is keyed off VerifyPayload; here we work off
-// the raw headers).
-func tokenKey(sessionID, machineID string) string {
-	if machineID == "" {
-		return fmt.Sprintf("attestation:%s:web", sessionID)
-	}
-	return fmt.Sprintf("attestation:%s:%s", sessionID, machineID)
 }
 
 // rejectAtt emits the structured rejection log + 403 with the appropriate

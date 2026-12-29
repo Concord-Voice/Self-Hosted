@@ -47,6 +47,7 @@ func TestGetCapabilities_SaaS(t *testing.T) {
 	assert.Equal(t, "0.2.0-Beta", resp.Server.Version)
 	assert.Equal(t, "saas", resp.Server.InstanceType)
 	assert.True(t, resp.Auth.EmailVerificationRequired)
+	assert.False(t, resp.Auth.ServiceInviteRequired)
 	assert.Equal(t, []string{"totp", "webauthn"}, resp.Auth.MFAMethods)
 	assert.Equal(t, []string{"google", "apple"}, resp.Auth.OAuthProviders)
 	assert.True(t, resp.Features.VoiceTiersSupported)
@@ -68,6 +69,7 @@ func TestGetCapabilities_SelfHosted(t *testing.T) {
 	assert.Equal(t, "dev", resp.Server.Version) // zero-value guard
 	assert.True(t, resp.Auth.EmailVerificationRequired,
 		"email verification is structurally required regardless of SMTP")
+	assert.True(t, resp.Auth.ServiceInviteRequired)
 	assert.Equal(t, []string{"totp"}, resp.Auth.MFAMethods)
 	assert.Equal(t, []string{}, resp.Auth.OAuthProviders)
 	assert.False(t, resp.Features.VoiceTiersSupported)

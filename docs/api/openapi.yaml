@@ -96,6 +96,8 @@ tags:
   description: Server membership management
 - name: Invites
   description: Server invite codes and joining
+- name: Service
+  description: Self-hosted service admission invites and service-level administration
 - name: E2EE
   description: End-to-end encryption key management
 - name: Voice
@@ -276,8 +278,11 @@ paths:
               properties:
                 canonical_version:
                   type: integer
-                  description: Must equal 1 (the only supported canonical form); authenticated inside the signed bytes.
-                  example: 1
+                  enum:
+                  - 1
+                  - 2
+                  description: Canonical signing-form version (1 for legacy attestation-tier claims, 2 for signed provenance and Model A precedence); authenticated inside the signed bytes.
+                  example: 2
                 valid_age:
                   type: boolean
                   description: True if the user is 16+. False atomically and terminally disables the account.
@@ -289,6 +294,42 @@ paths:
                   description: Jurisdiction obligation level, 0..2. No jurisdiction name is stored.
                   minimum: 0
                   maximum: 2
+                obligation_sources:
+                  type: array
+                  description: Required for canonical_version=2; sorted unique allowlisted tags from epic #44.
+                  items:
+                    type: string
+                confidence:
+                  type: string
+                  enum:
+                  - low
+                  - medium
+                  - high
+                  description: Required for canonical_version=2.
+                conflict_flag:
+                  type: boolean
+                  description: Required for canonical_version=2.
+                claim_kind:
+                  type: string
+                  enum:
+                  - attestation
+                  - assurance
+                  description: Required for canonical_version=2.
+                assurance_provider:
+                  type: string
+                  enum:
+                  - ''
+                  - apple
+                  - google
+                assured_date:
+                  type: string
+                  description: Strict UTC YYYY-MM-DDTHH:MM:SSZ for assurance claims; empty for attestation.
+                assurance_sub_hash:
+                  type: string
+                  description: 64 lowercase hex chars for assurance claims; empty for attestation.
+                attestation_date:
+                  type: string
+                  description: Strict UTC YYYY-MM-DDTHH:MM:SSZ for attestation claims; empty for assurance.
                 nonce:
                   type: string
                   description: Single-use nonce, exactly 64 lowercase-hex chars (32 bytes).
@@ -303,17 +344,25 @@ paths:
                 client_version:
                   type: string
                   description: Client version string, 1..32 chars from [0-9A-Za-z.+-].
-                  example: 0.2.0
+                  example: 0.7.0
                 signature:
                   type: string
-                  description: Base64 RSA-PSS (salt length = 32) signature over the v1 canonical form.
+                  description: Base64 RSA-PSS (salt length = 32) signature over the v1 or v2 canonical form.
       responses:
         '200':
-          description: Claim accepted (and, on valid_age=false, account disabled)
+          description: Reconciled claim accepted (and, on valid_age=false, account disabled)
           content:
             application/json:
               schema:
                 type: object
+                required:
+                - valid_age
+                - nsfw_auth
+                - jurisdiction_obligation
+                - last_change
+                - claim_source
+                - conflict_flag
+                - changed
                 properties:
                   valid_age:
                     type: boolean
@@ -321,9 +370,27 @@ paths:
                     type: boolean
                   jurisdiction_obligation:
                     type: integer
+                    enum:
+                    - 0
+                    - 1
+                    - 2
                   last_change:
                     type: string
                     format: date-time
+                  claim_source:
+                    type: string
+                    enum:
+                    - attestation
+                    - assurance
+                  assurance_provider:
+                    type: string
+                    enum:
+                    - apple
+                    - google
+                  conflict_flag:
+                    type: boolean
+                  changed:
+                    type: boolean
         '400':
           description: 'Malformed body or field-shape violation (error_code: malformed)'
           content:
@@ -349,7 +416,187 @@ paths:
               schema:
                 $ref: '#/components/schemas/SSOError'
         '422':
-          description: 'no_signing_key / stale_key_version / invalid_signature / stale_timestamp'
+          description: 'no_signing_key / stale_key_version / invalid_signature / stale_timestamp / provider_not_linked / invalid_assurance_subject'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: 'Redis/DB unavailable on a fail-closed check (error_code: unavailable)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+  /age/resync:
+    post:
+      tags:
+      - Age Verification
+      summary: Manually resync SSO age assurance from the authoritative provider
+      operationId: resyncAgeClaim
+      description: 'Rate-limited manual resync (#61). Accepts only a canonical_version=2
+        claim with claim_kind="assurance" signed by the user''s current device key and
+        bound to the authoritative first SSO provider (user_sso_identities + constant-time
+        subject hash check) with assured_date >= existing.assured_date and <= now+30s.
+        Allows promoting nsfw_auth false -> true on an active (non-disabled) account;
+        never re-enables a disabled account. Idempotent when flags and assured_date
+        are unchanged.
+
+        Rate limit: 3 requests per 24 hours per user (fail-closed Redis bucket).
+
+        '
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - canonical_version
+              - valid_age
+              - nsfw_auth
+              - jurisdiction_obligation
+              - obligation_sources
+              - confidence
+              - conflict_flag
+              - claim_kind
+              - assurance_provider
+              - assured_date
+              - assurance_sub_hash
+              - nonce
+              - timestamp
+              - key_version
+              - client_version
+              - signature
+              properties:
+                canonical_version:
+                  type: integer
+                  enum:
+                  - 2
+                valid_age:
+                  type: boolean
+                nsfw_auth:
+                  type: boolean
+                jurisdiction_obligation:
+                  type: integer
+                  enum:
+                  - 0
+                  - 1
+                  - 2
+                obligation_sources:
+                  type: array
+                  items:
+                    type: string
+                confidence:
+                  type: string
+                  enum:
+                  - low
+                  - medium
+                  - high
+                conflict_flag:
+                  type: boolean
+                claim_kind:
+                  type: string
+                  enum:
+                  - assurance
+                assurance_provider:
+                  type: string
+                  enum:
+                  - apple
+                  - google
+                assured_date:
+                  type: string
+                  format: date-time
+                assurance_sub_hash:
+                  type: string
+                  pattern: '^[0-9a-f]{64}$'
+                attestation_date:
+                  type: string
+                  enum:
+                  - ''
+                nonce:
+                  type: string
+                  pattern: '^[0-9a-f]{64}$'
+                timestamp:
+                  type: integer
+                key_version:
+                  type: integer
+                client_version:
+                  type: string
+                signature:
+                  type: string
+      responses:
+        '200':
+          description: Reconciled age-verification outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - valid_age
+                - nsfw_auth
+                - jurisdiction_obligation
+                - last_change
+                - claim_source
+                - conflict_flag
+                - changed
+                properties:
+                  valid_age:
+                    type: boolean
+                  nsfw_auth:
+                    type: boolean
+                  jurisdiction_obligation:
+                    type: integer
+                    enum:
+                    - 0
+                    - 1
+                    - 2
+                  last_change:
+                    type: string
+                    format: date-time
+                  claim_source:
+                    type: string
+                    enum:
+                    - attestation
+                    - assurance
+                  assurance_provider:
+                    type: string
+                    enum:
+                    - apple
+                    - google
+                  conflict_flag:
+                    type: boolean
+                  changed:
+                    type: boolean
+        '400':
+          description: 'Malformed request, v1 claim, or non-assurance claim_kind (error_code: malformed)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '401':
+          description: 'Missing/invalid bearer token or revoked family (error_code: unauthenticated)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '403':
+          description: 'Account already disabled (error_code: account_disabled)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '409':
+          description: 'replayed_nonce / provider_mismatch'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '422':
+          description: 'no_signing_key / stale_key_version / invalid_signature / stale_timestamp / provider_not_linked / invalid_assurance_subject / stale_assurance_date'
           content:
             application/json:
               schema:
@@ -402,6 +649,24 @@ paths:
                   nsfw_auth:
                     type: boolean
                     description: True if the caller is 18+ (NSFW-eligible). Always false when verified is false.
+                  claim_source:
+                    type: string
+                    enum:
+                    - attestation
+                    - assurance
+                  assurance_provider:
+                    type: string
+                    enum:
+                    - apple
+                    - google
+                  assured_date:
+                    type: string
+                    format: date-time
+                  last_change:
+                    type: string
+                    format: date-time
+                  conflict_flag:
+                    type: boolean
         '401':
           description: 'Missing/invalid bearer token (error_code: unauthenticated)'
           content:
@@ -425,15 +690,23 @@ paths:
 
         on desktop platforms, SPA hash on all non-ios platforms) against the release registry and
 
-        issues a short-lived attestation token bound to (session, machine). The token TTL
+        issues a short-lived attestation token stored under the server-verified session ID (one
 
-        is server-configured (default 2h). iOS replaces the registry signals with Apple App
+        active record per session) with the client machine ID hash bound inside the record. The token
+
+        TTL is server-configured (default 2h). Request body is capped at 64 KiB; `version` and
+
+        `spa_version` are capped at 64 bytes, hashes at 128 bytes, and non-web `machine_id` must be
+
+        a canonical UUID matching `X-Machine-Id`. iOS replaces the registry signals with Apple App
 
         Attest: the app redeems a challenge from `/attestation/challenge` with an attestation
 
-        (first time per key) or an assertion (ADR-0010 D17). Fails closed (503) when Redis or
+        (first time per key) or an assertion (ADR-0010 D17). Rate limit: 30 requests per minute
 
-        the key store is unavailable, or when iOS is not configured on this server.
+        (per user, fail-closed). Fails closed (503) when Redis or the key store is unavailable, or
+
+        when iOS is not configured on this server.
 
         '
       operationId: verifyClientAttestation
@@ -445,7 +718,7 @@ paths:
         required: true
         schema:
           type: string
-        description: Session ID the issued attestation token is bound to
+        description: Session ID matching the access token `sid` claim that the issued attestation token is bound to
       requestBody:
         required: true
         content:
@@ -460,7 +733,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AttestationVerifyResponse'
         '400':
-          description: Missing X-Session-ID header, malformed body, or invalid platform
+          description: Missing X-Session-ID header, malformed body, invalid platform, or field format/length violation
           content:
             application/json:
               schema:
@@ -472,13 +745,25 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Attestation rejected (unknown release, invalid signals, or revoked version)
+          description: Attestation rejected (session mismatch, unknown release, invalid signals, or revoked version)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AttestationError'
+        '413':
+          description: Request body exceeds 64 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Per-user rate limit exceeded (30 requests per minute)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: Attestation registry (Redis) unavailable — fails closed
+          description: Attestation registry or rate limiter (Redis) unavailable — fails closed
           content:
             application/json:
               schema:
@@ -2112,6 +2397,176 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '404':
           description: Pending registration not found (no body)
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/sso/{provider}/initiate:
+    post:
+      tags:
+      - Auth
+      summary: Initiate an SSO flow with a JSON body
+      description: 'Accepts `intent` (`sign_in` or `create`), `redirect_uri`, `code_challenge`, and optional
+        `service_invite_code` strictly in the JSON body (never URL query parameters). On self-hosted
+        deployments with `intent=create`, atomically reserves the service admission invite before returning
+        the authorization URL (Self-Hosted#115). Responses set `Cache-Control: no-store` and
+        `Referrer-Policy: no-referrer`.'
+      parameters:
+      - name: provider
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [redirect_uri, code_challenge]
+              properties:
+                intent:
+                  type: string
+                  enum: [sign_in, create]
+                redirect_uri:
+                  type: string
+                code_challenge:
+                  type: string
+                service_invite_code:
+                  type: string
+      responses:
+        '200':
+          description: Authorization URL and opaque SSO state created
+        '400':
+          description: Invalid request, client binding, or invite secret passed in query string
+        '403':
+          description: Service admission invite missing or invalid
+        '404':
+          description: Unknown provider
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/sso/{provider}/cancel:
+    post:
+      tags:
+      - Auth
+      summary: Cancel a pending SSO initiation and release any reserved invite
+      description: 'Consumes the pending `sso_state:<state>` entry after verifying `X-Concord-SSO-Client-Binding`
+        in constant time and releases any reserved service admission invite back to `active` (Self-Hosted#115).'
+      parameters:
+      - name: provider
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state]
+              properties:
+                state:
+                  type: string
+      responses:
+        '204':
+          description: State deleted and reservation released
+        '400':
+          description: Invalid request
+        '401':
+          description: Client binding mismatch
+        '404':
+          description: State not found or expired
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /service/invites:
+    post:
+      tags:
+      - Service
+      summary: Issue a member service admission invite
+      description: 'Requires `service_roles` owner/admin authority on a self-hosted deployment (never
+        community RBAC). Returns the plaintext `cvsi1` code once; only its SHA-256 digest is stored.
+        `owner_bootstrap` invites remain CLI-only (Self-Hosted#115).'
+      security:
+      - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ttl_seconds:
+                  type: integer
+                note:
+                  type: string
+      responses:
+        '201':
+          description: Service admission invite created
+        '400':
+          description: Invalid request or TTL out of bounds
+        '401':
+          description: Unauthorized
+        '403':
+          description: Missing service invite authority
+        '404':
+          description: Unavailable on SaaS deployments
+        '409':
+          description: Active invite limit reached
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    get:
+      tags:
+      - Service
+      summary: List service admission invite summaries
+      description: 'Returns non-secret invite summaries (never plaintext codes or digests) for authorized
+        service owners/admins on self-hosted deployments (Self-Hosted#115).'
+      security:
+      - bearerAuth: []
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: List of service invite summaries
+        '401':
+          description: Unauthorized
+        '403':
+          description: Missing service invite authority
+        '404':
+          description: Unavailable on SaaS deployments
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /service/invites/{id}:
+    delete:
+      tags:
+      - Service
+      summary: Revoke a service admission invite
+      description: 'Transitions an active or reserved invite to `revoked` for authorized service owners/admins
+        on self-hosted deployments (Self-Hosted#115).'
+      security:
+      - bearerAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Invite revoked
+        '400':
+          description: Invalid invite UUID
+        '401':
+          description: Unauthorized
+        '403':
+          description: Missing service invite authority
+        '404':
+          description: Invite not found or unavailable on SaaS
+        '409':
+          description: Invite already consumed or revoked
         '429':
           $ref: '#/components/responses/RateLimited'
   /auth/sso/{provider}:
@@ -5704,6 +6159,9 @@ paths:
                         type: boolean
                       passkeysSupported:
                         type: boolean
+                      serviceInviteRequired:
+                        type: boolean
+                        description: True on self-hosted deployments where new account creation requires a one-time service admission invite.
                       termsUrl:
                         type: string
                         format: uri
@@ -5954,6 +6412,177 @@ paths:
                           example: 1073741824
         '429':
           $ref: '#/components/responses/RateLimited'
+  /service/descriptor:
+    get:
+      tags:
+      - Platform
+      summary: Discover service identity and compatibility descriptor
+      description: >-
+        Public pre-auth endpoint (Self-Hosted#112) advertising the service's
+        immutable public identity, optional compatibility floors, registration
+        policy preview, and feature summary. Cache-Control: no-store, no-cache,
+        must-revalidate, max-age=0. Pragma: no-cache. Rate limit: 30 requests
+        per minute (IP-based).
+      operationId: getServiceDescriptor
+      security: []
+      responses:
+        '200':
+          description: Service identity and compatibility descriptor
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - schemaVersion
+                - protocolVersion
+                - service
+                - compatibility
+                - registration
+                - auth
+                - capabilities
+                - media
+                properties:
+                  schemaVersion:
+                    type: integer
+                    enum: [1]
+                  protocolVersion:
+                    type: integer
+                    enum: [1]
+                  service:
+                    type: object
+                    required: [id, displayName, version, instanceType]
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      displayName:
+                        type: string
+                        maxLength: 64
+                      version:
+                        type: string
+                      instanceType:
+                        type: string
+                        enum: [saas, self-hosted]
+                  compatibility:
+                    type: object
+                    required: [protocolVersion, supportedProtocolVersions]
+                    properties:
+                      protocolVersion:
+                        type: integer
+                      supportedProtocolVersions:
+                        type: array
+                        items:
+                          type: integer
+                      minDesktopVersion:
+                        type: string
+                      minIpcContract:
+                        type: integer
+                      minSpaVersion:
+                        type: string
+                  registration:
+                    type: object
+                    required: [mode, emailVerificationRequired, mfaRequiredAtSignup]
+                    properties:
+                      mode:
+                        type: string
+                        enum: [open, invite_only]
+                        description: >-
+                          Service admission policy. Always `invite_only` on self-hosted
+                          deployments (Self-Hosted#115) and `open` on SaaS.
+                      emailVerificationRequired:
+                        type: boolean
+                      mfaRequiredAtSignup:
+                        type: boolean
+                      termsUrl:
+                        type: string
+                      privacyPolicyUrl:
+                        type: string
+                  auth:
+                    type: object
+                    required: [mfaMethods, passkeysSupported, oauthProviders]
+                    properties:
+                      mfaMethods:
+                        type: array
+                        items:
+                          type: string
+                      passkeysSupported:
+                        type: boolean
+                      oauthProviders:
+                        type: array
+                        items:
+                          type: string
+                      phoneMfa:
+                        type: object
+                  capabilities:
+                    type: object
+                    required:
+                    - media
+                    - gifsEnabled
+                    - e2eeEnforcedEverywhere
+                    - voiceTiersSupported
+                    - entitlementMode
+                    - chunkedAttachmentUpload
+                    - mfaEnforcedDangerousActions
+                    - purgeKeepsPinned
+                    - expirationPinnedPolicySupported
+                    - serverTagsSupported
+                    - vanityInvitesSupported
+                    - airspaceSupported
+                    - linkPreviewPolicySync
+                    properties:
+                      media:
+                        type: boolean
+                      gifsEnabled:
+                        type: boolean
+                      e2eeEnforcedEverywhere:
+                        type: boolean
+                      voiceTiersSupported:
+                        type: boolean
+                      entitlementMode:
+                        type: string
+                      chunkedAttachmentUpload:
+                        type: boolean
+                      attachmentEnvelopeVersions:
+                        type: array
+                        items:
+                          type: integer
+                      mfaEnforcedDangerousActions:
+                        type: boolean
+                      purgeKeepsPinned:
+                        type: boolean
+                      expirationPinnedPolicySupported:
+                        type: boolean
+                      serverTagsSupported:
+                        type: boolean
+                      vanityInvitesSupported:
+                        type: boolean
+                      airspaceSupported:
+                        type: boolean
+                      linkPreviewPolicySync:
+                        type: boolean
+                      activityHistorySupported:
+                        type: boolean
+                  media:
+                    type: object
+                    required: [turn]
+                    properties:
+                      signalingUrl:
+                        type: string
+                      turn:
+                        type: object
+                        properties:
+                          host:
+                            type: string
+                          realm:
+                            type: string
+                  customizedSettings:
+                    type: array
+                    items:
+                      type: object
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Service identity unavailable
   /dm/conversations:
     get:
       tags:
@@ -6261,6 +6890,21 @@ paths:
           type: string
           format: uuid
         description: Conversation UUID
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mfa_code:
+                  type: string
+                  maxLength: 256
+                  description: Optional TOTP, backup code, or inline WebAuthn token for `dm.group_delete`
+                step_up_token:
+                  type: string
+                  maxLength: 256
+                  description: Optional single-use password step-up token minted for `dm.group_delete`
       responses:
         '200':
           description: Group deleted
@@ -6269,17 +6913,21 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
         '400':
-          description: Invalid conversation ID, or conversation is not a group
+          description: "Invalid conversation ID, conversation is not a group, or invalid step-up fields (for example `current_password` or a field over 256 characters)"
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Not a participant, or not a group admin
+          description: "Not a participant, not a group admin, or step-up verification required/failed when `require_auth_before_purge` is enabled"
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/DeleteRateOrBudgetLimited'
+        '503':
+          $ref: '#/components/responses/DeleteSoftLockUnavailable'
   /dm/conversations/{id}/expiration:
     patch:
       tags:
@@ -6306,7 +6954,33 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ExpirationRequest'
+              oneOf:
+              - type: object
+                additionalProperties: false
+                required: [mode, window_seconds, retroactive]
+                properties:
+                  mode:
+                    type: string
+                    enum: [set]
+                  window_seconds:
+                    type: integer
+                    enum: [3600, 86400, 604800, 2592000]
+                    description: Expiration window in seconds (1 hour, 1 day, 7 days, or 30 days).
+                  retroactive:
+                    type: string
+                    enum: [apply, new_only]
+                  include_pinned:
+                    type: boolean
+                  mfa_code:
+                    type: string
+                    maxLength: 256
+                    description: Optional TOTP, backup code, or inline WebAuthn token for `dm.expiration`
+                  step_up_token:
+                    type: string
+                    maxLength: 256
+                    description: Optional single-use password step-up token minted for `dm.expiration`
+              - $ref: '#/components/schemas/ClearExpirationRequest'
+              - $ref: '#/components/schemas/ResumeExpirationRequest'
       responses:
         '200':
           description: Current DM expiration policy
@@ -6315,7 +6989,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ExpirationPolicy'
         '400':
-          description: Invalid operation shape or unsupported expiration window
+          description: "Invalid operation shape, unsupported expiration window, or invalid step-up fields (for example `current_password` or a field over 256 characters)"
           content:
             application/json:
               schema:
@@ -6327,11 +7001,15 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Visible participant lacks the required group-admin role
+          description: "Visible participant lacks the required group-admin role, or step-up verification required/failed for a destructive transition when `require_auth_before_purge` is enabled"
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/DeleteRateOrBudgetLimited'
+        '503':
+          $ref: '#/components/responses/DeleteSoftLockUnavailable'
         '404':
           description: Conversation or caller participant/authorization context not found
           content:
@@ -9799,14 +10477,16 @@ paths:
                 single_use:
                   type: boolean
                   default: true
-                  description: 'When true (default), each code is a one-off (max_redemptions=1).
-                    Set false for multi-use promotional codes.'
+                  description: 'When true (default), each code is a one-off: an omitted
+                    `max_redemptions` is normalized to 1, and any supplied `max_redemptions`
+                    other than 1 is rejected with 400. Set false for multi-use promotional codes.'
                 max_redemptions:
                   type: integer
                   minimum: 1
                   nullable: true
-                  description: 'Per-code redemption cap. Null = unlimited (promotional);
-                    an unlimited, non-single-use code MUST carry `expires_at`.'
+                  description: 'Per-code redemption cap. Must be 1 (or omitted) when `single_use`
+                    is true. Null = unlimited (only when `single_use` is false; MUST carry `expires_at`).
+                    Values less than 1 are rejected with 400.'
                 expires_at:
                   type: string
                   format: date-time
@@ -10300,11 +10980,13 @@ paths:
 
         desktop binary. Authenticated by a GitHub Actions OIDC ID token in the Authorization
 
-        Bearer header (verified in-handler — NOT a user JWT); only tokens minted by
+        Bearer header (capped at 16 KiB, verified in-handler — NOT a user JWT); only tokens minted by
 
-        build-desktop.yml are accepted. Re-publishing the same version+platform with the
+        build-desktop.yml are accepted. Request body is capped at 16 KiB. Re-publishing the same
 
-        same hash is an idempotent upsert (201).
+        version+platform with the same hash is an idempotent upsert (201).
+
+        Rate limit: 20 requests per minute (per IP, fail-closed).
 
         '
       operationId: publishBinaryAttestation
@@ -10332,14 +11014,14 @@ paths:
                 - version
                 - platform
         '400':
-          description: Malformed body, invalid platform, or cert_hash not matching sha256:<64 lowercase
+          description: Malformed body, invalid version, invalid platform, or cert_hash not matching sha256:<64 lowercase
             hex>
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '401':
-          description: Missing bearer token or OIDC verification failed
+          description: Missing or oversized bearer token, or OIDC verification failed
           content:
             application/json:
               schema:
@@ -10351,8 +11033,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body exceeds 16 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Per-IP rate limit exceeded (20 requests per minute)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: OIDC verifier unavailable — publish endpoint disabled
+          description: OIDC verifier or rate limiter (Redis) unavailable — publish endpoint disabled
           content:
             application/json:
               schema:
@@ -10366,11 +11060,13 @@ paths:
 
         bundle. Authenticated by a GitHub Actions OIDC ID token in the Authorization Bearer
 
-        header (verified in-handler against workflow ref, audience, and subject — NOT a user
+        header (capped at 16 KiB, verified in-handler against workflow ref, audience, and subject — NOT a user
 
-        JWT); only tokens minted by main-cd.yml are accepted. Re-publishing the same
+        JWT); only tokens minted by main-cd.yml are accepted. Request body is capped at 16 KiB.
 
-        spa_version with the same hash is an idempotent upsert (201).
+        Re-publishing the same spa_version with the same hash is an idempotent upsert (201).
+
+        Rate limit: 20 requests per minute (per IP, fail-closed).
 
         '
       operationId: publishSpaAttestation
@@ -10395,13 +11091,13 @@ paths:
                 required:
                 - spa_version
         '400':
-          description: Malformed body or html_hash not matching sha256:<64 lowercase hex>
+          description: Malformed body, invalid spa_version, or html_hash not matching sha256:<64 lowercase hex>
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '401':
-          description: Missing bearer token or OIDC verification failed
+          description: Missing or oversized bearer token, or OIDC verification failed
           content:
             application/json:
               schema:
@@ -10412,8 +11108,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body exceeds 16 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Per-IP rate limit exceeded (20 requests per minute)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: OIDC verifier unavailable — publish endpoint disabled
+          description: OIDC verifier or rate limiter (Redis) unavailable — publish endpoint disabled
           content:
             application/json:
               schema:
@@ -16293,6 +17001,8 @@ paths:
                   - ownership.transfer_confirm
                   - dm.purge
                   - dm.clear
+                  - dm.expiration
+                  - dm.group_delete
                   - dm.message_delete
                   - dm.message_edit
                   - messages.delete
@@ -17096,12 +17806,13 @@ paths:
                     example: owner
         '400':
           description: >-
-            Validation error. Includes an inline `icon_url` or `banner_url` that is over the size
-            limit, is not a base64 `data:image/` URL declaring PNG, JPEG, GIF or WebP, or whose
-            bytes are not one of those formats. Animation is detected from the decoded bytes, not
-            the declared MIME type, and an image the server cannot classify is refused. An inline
-            image whose dimensions cannot be read, or that is over 10,000 px per side or 50
-            megapixels, is refused too.
+            Validation error. Server names are trimmed and must be 3–100 valid UTF-8 characters
+            with no Unicode control characters or line/paragraph separators. Includes an inline
+            `icon_url` or `banner_url` that is over the size limit, is not a base64 `data:image/`
+            URL declaring PNG, JPEG, GIF or WebP, or whose bytes are not one of those formats.
+            Animation is detected from the decoded bytes, not the declared MIME type, and an image
+            the server cannot classify is refused. An inline image whose dimensions cannot be read,
+            or that is over 10,000 px per side or 50 megapixels, is refused too.
           content:
             application/json:
               schema:
@@ -17431,8 +18142,10 @@ paths:
                 - $ref: '#/components/schemas/Error'
         '400':
           description: >-
-            Invalid server ID, an unreadable or invalid request body (including an `mfa_code` over
-            256 characters), an invalid `icon_url` or `banner_url`, an inline `data:image/` icon
+            Invalid server ID, an unreadable or invalid request body (including a server name that
+            contains Unicode control characters or line/paragraph separators, is not valid UTF-8,
+            or is outside 3–100 characters after trimming, or an `mfa_code` over 256 characters),
+            an invalid `icon_url` or `banner_url`, an inline `data:image/` icon
             or banner that is over the size limit, is not a base64 URL declaring PNG, JPEG, GIF or
             WebP, or whose bytes are not one of those formats (#3856), or an invalid `server_tag`
             (`code`: `invalid_server_tag`, `invalid_server_tag_text`, `server_tag_reserved`,
@@ -31821,6 +32534,8 @@ components:
             before the password is looked at.
           enum:
           - dm.clear
+          - dm.expiration
+          - dm.group_delete
           - dm.message_delete
           - dm.message_edit
           - messages.delete

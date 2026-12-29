@@ -122,6 +122,7 @@ func AuthRequired(jwtSecret string, redisClient *redis.Client, db *sql.DB, fence
 		// Writers' credepoch.GuardFamilyTx revalidates this claim under locks.
 		c.Request = c.Request.WithContext(loginfamily.WithAccessIdentity(c.Request.Context(), identity))
 		c.Set("user_id", userID)
+		c.Set("session_id", identity.SID.String())
 		c.Set(JWTClaimsContextKey, claims)
 		c.Set("email_verified", emailVerified)
 		c.Next()
@@ -196,6 +197,9 @@ func TokenCredentialEpoch(c *gin.Context) string {
 // X-Session-ID header — so a socket registered under it can be evicted by
 // DisconnectSession on session revocation.
 func TokenSessionID(c *gin.Context) string {
+	if sid := c.GetString("session_id"); sid != "" {
+		return sid
+	}
 	if claims, ok := c.Get(JWTClaimsContextKey); ok {
 		if m, ok := claims.(jwt.MapClaims); ok {
 			if s, ok := m["sid"].(string); ok {

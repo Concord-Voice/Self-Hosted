@@ -51,6 +51,7 @@ var webScopeRows = map[string]bool{
 	"/api/v1/redeem":                          true,
 	"/api/v1/reports":                         true,
 	"/api/v1/server/capabilities":             true,
+	"/api/v1/service/descriptor":              true,
 	"/api/v1/servers":                         true,
 	"/api/v1/sessions":                        true,
 	"/api/v1/subscriptions":                   true,
@@ -65,6 +66,7 @@ var webScopeRows = map[string]bool{
 	"/api/v1/attestation":                false, // native client attestation
 	"/api/v1/authority":                  false, // cancel relay; no web page holds a root key
 	"/api/v1/internal":                   false, // service and CI routes
+	"/api/v1/service/invites":            false, // self-hosted service owner/admin CLI/desktop API
 	"/api/v1/updates":                    false, // desktop updater
 	"/api/v1/voice/enforcement-sessions": false, // media plane
 	// Routes that no page calls, inside a group that the web client may call.

@@ -23,6 +23,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
@@ -51,6 +52,9 @@ type HandlerDeps struct {
 	// the new account may later enroll its key with the account authority.
 	// True only while the authority client is configured.
 	AuthorityConfigured bool
+	// ServiceInvites enforces one-time admission invites on self-hosted SSO
+	// creation ceremonies (Self-Hosted#115). Nil on SaaS deployments.
+	ServiceInvites *serviceinvites.Service
 }
 
 // AuthAdapter is the subset of internal/auth.Handler methods this package needs.
@@ -193,8 +197,11 @@ type ssoStateRecord struct {
 	Nonce               string    `json:"nonce"`
 	ClientBindingDigest []byte    `json:"client_binding_digest"`
 	CodeVerifier        string    `json:"code_verifier"`
-	RedirectURI         string    `json:"redirect_uri"`
-	CreatedAt           time.Time `json:"created_at"`
+	RedirectURI            string    `json:"redirect_uri"`
+	CreatedAt              time.Time `json:"created_at"`
+	Intent                 string    `json:"intent,omitempty"`
+	ReservationID          string    `json:"reservation_id,omitempty"`
+	ReservationOwnerDigest []byte    `json:"reservation_owner_digest,omitempty"`
 }
 
 const clientBindingHeader = "X-Concord-SSO-Client-Binding"
@@ -227,8 +234,9 @@ type ssoTokenPayload struct {
 	ProviderUserID string `json:"provider_user_id"`
 	ProviderEmail  string `json:"provider_email"`
 	IsRelayEmail   bool   `json:"is_relay_email"`
-	TargetUserID   string `json:"target_user_id"`
-	Branch         string `json:"branch"`
+	TargetUserID           string `json:"target_user_id"`
+	Branch                 string `json:"branch"`
+	ReservationOwnerDigest []byte `json:"reservation_owner_digest,omitempty"`
 }
 
 // consumeSSOToken performs the atomic GET+DEL single-use Redis consume,
@@ -973,49 +981,8 @@ type completeRegistrationRequest struct {
 // Errors are stable error_code strings; underlying SQL/Redis detail does not
 // leak to the response body.
 func (h *Handler) CompleteRegistration(c *gin.Context) {
-	var req completeRegistrationRequest
-	if err := bindSSORequest(c, &req); err != nil {
-		if errors.Is(err, errSSORequestTooLarge) {
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error_code": "request_too_large"})
-			return
-		}
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
-		return
-	}
-
-	if !req.TermsAccepted || !req.PrivacyAccepted {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error_code": "terms_required",
-			"detail":     "You must accept the Terms of Service and Privacy Policy to create an account.",
-		})
-		return
-	}
-
-	// Validate username + password BEFORE consuming the sso_token. A validation
-	// failure on a recoverable input (typo'd username, weak password) must not
-	// burn the single-use sso_token — the user can fix the input and retry.
-	// The 'detail' field surfaces the specific rule violated (e.g., "username
-	// contains reserved word") so the renderer can render an actionable error.
-	if err := h.deps.AuthHandler.ValidateUsername(req.Username); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error_code": "invalid_username",
-			"detail":     err.Error(),
-		})
-		return
-	}
-	if err := h.deps.AuthHandler.ValidatePasswordStrength(req.Password); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error_code": "invalid_password",
-			"detail":     err.Error(),
-		})
-		return
-	}
-	// Reject oversized or malformed opaque material before consuming the
-	// one-use SSO token or spending Argon2 work. Public-key RSA parsing stays
-	// behind the token gate.
-	wrapped, salt, err := auth.DecodeRegistrationPrivateMaterial(req.WrappedPrivateKey, req.KeyDerivationSalt)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_key_material"})
+	req, wrapped, salt, ok := h.validateCompleteRegistrationInput(c)
+	if !ok {
 		return
 	}
 
@@ -1029,6 +996,18 @@ func (h *Handler) CompleteRegistration(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "sso_token_invalid"})
 		return
+	}
+	if h.deps.ServiceInvites != nil && len(info.ReservationOwnerDigest) == 0 {
+		c.JSON(http.StatusForbidden, gin.H{"error_code": errCodeServiceInviteInvalid})
+		return
+	}
+	committed := false
+	if h.deps.ServiceInvites != nil && len(info.ReservationOwnerDigest) > 0 {
+		defer func() {
+			if !committed {
+				h.releaseOwnerDigest(ctx, info.ReservationOwnerDigest)
+			}
+		}()
 	}
 
 	// Argon2id hash via the existing internal/auth path. Hashing happens
@@ -1045,39 +1024,22 @@ func (h *Handler) CompleteRegistration(c *gin.Context) {
 		return
 	}
 
-	// Atomic multi-table insert. defer Rollback is a no-op after Commit
-	// succeeds; otherwise it unwinds any partial state.
-	tx, err := h.deps.DB.BeginTx(ctx, nil)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "db_unavailable"})
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	userID, errCode, err := h.createSSOUser(ctx, tx, &createSSOUserParams{
-		Info: info,
-		Hash: hash,
-		// Store the normalized (lowercase) username so the SSO path matches the
-		// password path (#1931). ValidateUsername above ran on the user-facing
-		// value; identity is case-insensitive everywhere (LOWER() lookups).
-		Username: h.deps.AuthHandler.NormalizeUsername(req.Username),
-		Wrapped:  wrapped,
-		Salt:     salt,
-		PubKey:   pubKey,
+	userID, access, refresh, sessionID, useInviteTx, ok := h.createAndFinalizeSSOUser(ctx, c, info, &req, ssoUserMaterial{
+		hash:    hash,
+		wrapped: wrapped,
+		salt:    salt,
+		pubKey:  pubKey,
 	})
-	if err != nil {
-		c.JSON(httpStatusForCreateUserError(errCode), gin.H{"error_code": errCode})
+	if !ok {
 		return
 	}
+	committed = true
 
-	if err := tx.Commit(); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "commit_failed"})
-		return
-	}
-
-	access, refresh, sessionID, err := h.deps.AuthHandler.IssueAccessAndRefresh(ctx, userID)
-	if handleSSOIssueError(c, err) {
-		return
+	if !useInviteTx {
+		access, refresh, sessionID, err = h.deps.AuthHandler.IssueAccessAndRefresh(ctx, userID)
+		if handleSSOIssueError(c, err) {
+			return
+		}
 	}
 	// 30-day rolling refresh-token cookie matches the project-wide auth
 	// invariant in [internal]: HttpOnly + Secure + SameSite=Lax + 30d max-age.
@@ -1092,6 +1054,100 @@ func (h *Handler) CompleteRegistration(c *gin.Context) {
 		"remember_me":        true,
 		"mfa_setup_required": h.deps.RequireMFAAtSignup,
 	})
+}
+
+func (h *Handler) validateCompleteRegistrationInput(c *gin.Context) (completeRegistrationRequest, []byte, []byte, bool) {
+	var req completeRegistrationRequest
+	if err := bindSSORequest(c, &req); err != nil {
+		if errors.Is(err, errSSORequestTooLarge) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error_code": "request_too_large"})
+			return req, nil, nil, false
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+		return req, nil, nil, false
+	}
+	if !req.TermsAccepted || !req.PrivacyAccepted {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error_code": "terms_required",
+			"detail":     "You must accept the Terms of Service and Privacy Policy to create an account.",
+		})
+		return req, nil, nil, false
+	}
+	if err := h.deps.AuthHandler.ValidateUsername(req.Username); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_username", "detail": err.Error()})
+		return req, nil, nil, false
+	}
+	if err := h.deps.AuthHandler.ValidatePasswordStrength(req.Password); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_password", "detail": err.Error()})
+		return req, nil, nil, false
+	}
+	wrapped, salt, err := auth.DecodeRegistrationPrivateMaterial(req.WrappedPrivateKey, req.KeyDerivationSalt)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_key_material"})
+		return req, nil, nil, false
+	}
+	return req, wrapped, salt, true
+}
+
+type ssoUserMaterial struct {
+	hash    string
+	wrapped []byte
+	salt    []byte
+	pubKey  []byte
+}
+
+func (h *Handler) createAndFinalizeSSOUser(
+	ctx context.Context,
+	c *gin.Context,
+	info *ssoTokenPayload,
+	req *completeRegistrationRequest,
+	material ssoUserMaterial,
+) (userID, access, refresh, sessionID string, useInviteTx, ok bool) {
+	var tier string
+	useInviteTx = h.deps.ServiceInvites != nil && len(info.ReservationOwnerDigest) > 0
+	if useInviteTx {
+		if txAdapter, adapterOK := h.deps.AuthHandler.(ServiceInviteAuthAdapter); adapterOK {
+			tier = txAdapter.ResolveTier(ctx, "")
+		}
+	}
+
+	tx, err := h.deps.DB.BeginTx(ctx, nil)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "db_unavailable"})
+		return "", "", "", "", false, false
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	userID, errCode, err := h.createSSOUser(ctx, tx, &createSSOUserParams{
+		Info:     info,
+		Hash:     material.hash,
+		Username: h.deps.AuthHandler.NormalizeUsername(req.Username),
+		Wrapped:  material.wrapped,
+		Salt:     material.salt,
+		PubKey:   material.pubKey,
+	})
+	if err != nil {
+		c.JSON(httpStatusForCreateUserError(errCode), gin.H{"error_code": errCode})
+		return "", "", "", "", false, false
+	}
+
+	if useInviteTx {
+		access, refresh, sessionID, err = h.finalizeSSOInviteRegistrationTx(ctx, tx, info.ReservationOwnerDigest, userID, tier)
+		if err != nil {
+			if errors.Is(err, serviceinvites.ErrInvalidInvite) || errors.Is(err, serviceinvites.ErrOwnerExists) {
+				c.JSON(http.StatusForbidden, gin.H{"error_code": errCodeServiceInviteInvalid})
+				return "", "", "", "", false, false
+			}
+			handleSSOIssueError(c, err)
+			return "", "", "", "", false, false
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "commit_failed"})
+		return "", "", "", "", false, false
+	}
+	return userID, access, refresh, sessionID, useInviteTx, true
 }
 
 // httpStatusForCreateUserError maps the stable errCode strings returned by

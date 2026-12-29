@@ -223,6 +223,7 @@ func (e *Engine) claimCode(ctx context.Context, tx *sql.Tx, codeHash string) (cl
 		   AND valid_from <= NOW()
 		   AND (expires_at IS NULL OR expires_at > NOW())
 		   AND (max_redemptions IS NULL OR redemption_count < max_redemptions)
+		   AND (NOT single_use OR redemption_count = 0)
 		RETURNING id, grant_kind, grant_params`,
 		codeHash).Scan(&claim.codeID, &claim.grantKind, &claim.grantBytes)
 	if errors.Is(err, sql.ErrNoRows) {

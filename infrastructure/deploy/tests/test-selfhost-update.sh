@@ -31,6 +31,28 @@ echo three >"$WORK/up/f"; g -C "$WORK/up" commit -qam three; g -C "$WORK/up" tag
 echo four >"$WORK/up/f"; g -C "$WORK/up" commit -qam four; sign v1.3.0 other
 # v2.0.0 replays v1.1.0's validly signed tag object under a newer name.
 g -C "$WORK/up" update-ref refs/tags/v2.0.0 "$(g -C "$WORK/up" rev-parse v1.1.0)"
+# v1.4.0 carries a synthetic OpenPGP signature block.
+echo five >"$WORK/up/f"; g -C "$WORK/up" commit -qam five
+commit_v140="$(g -C "$WORK/up" rev-parse HEAD)"
+tag_v140="$(printf 'object %s\ntype commit\ntag v1.4.0\ntagger t <t@example.invalid> 1700000000 +0000\n\nv1.4.0\n-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n' "$commit_v140" | g -C "$WORK/up" hash-object -t tag -w --stdin)"
+g -C "$WORK/up" update-ref refs/tags/v1.4.0 "$tag_v140"
+# v1.5.0 puts a fake SSH signature header inside the message body before a PGP signature.
+echo six >"$WORK/up/f"; g -C "$WORK/up" commit -qam six
+commit_v150="$(g -C "$WORK/up" rev-parse HEAD)"
+tag_v150="$(printf 'object %s\ntype commit\ntag v1.5.0\ntagger t <t@example.invalid> 1700000000 +0000\n\nv1.5.0\n-----BEGIN SSH SIGNATURE-----\nfake\n-----END SSH SIGNATURE-----\n-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n' "$commit_v150" | g -C "$WORK/up" hash-object -t tag -w --stdin)"
+g -C "$WORK/up" update-ref refs/tags/v1.5.0 "$tag_v150"
+has_gpg_tag=0
+if command -v gpg >/dev/null 2>&1; then
+  export GNUPGHOME="$WORK/gnupg"
+  mkdir -m 700 "$GNUPGHOME"
+  if gpg --batch --passphrase '' --quick-gen-key 'Release Test <gpg@example.invalid>' ed25519 sign 1d >/dev/null 2>&1; then
+    echo seven >"$WORK/up/f"; g -C "$WORK/up" commit -qam seven
+    gpg_fpr="$(gpg --with-colons --list-secret-keys | awk -F: '/^fpr:/{print $10; exit}')"
+    if [[ -n "$gpg_fpr" ]] && g -C "$WORK/up" -c gpg.format=openpgp -c "user.signingkey=$gpg_fpr" tag -s -m v1.6.0 v1.6.0 >/dev/null 2>&1; then
+      has_gpg_tag=1
+    fi
+  fi
+fi
 
 fixture() {
   ROOT="$WORK/root-$RANDOM$RANDOM"
@@ -74,6 +96,11 @@ refuse "while no signing key is configured" "$WORK/empty-signers" --to v1.1.0 --
 refuse "an unsigned tag" "$WORK/signers" --to v1.2.0 --confirm
 refuse "a tag signed by a non-release key" "$WORK/signers" --to v1.3.0 --confirm
 refuse "an older signed tag served under a newer name" "$WORK/signers" --to v2.0.0 --confirm
+refuse "an OpenPGP-signed tag" "$WORK/signers" --to v1.4.0 --confirm
+refuse "a PGP tag spoofing an SSH signature header in its message" "$WORK/signers" --to v1.5.0 --confirm
+if (( has_gpg_tag )); then
+  refuse "a real GPG-signed tag even when its key is in GNUPGHOME" "$WORK/signers" --to v1.6.0 --confirm
+fi
 refuse "a tag that does not exist" "$WORK/signers" --to v9.0.0 --confirm
 echo dirty >"$ROOT/f"
 refuse "a modified checkout" "$WORK/signers" --to v1.1.0 --confirm

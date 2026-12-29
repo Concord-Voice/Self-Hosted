@@ -40,7 +40,19 @@ import (
 //
 // The test asserts the gate's behavior at each enable state matches the
 // production middleware semantics from internal/middleware/attestation_test.go.
+const (
+	wiringSessionID        = "00000000-0000-4000-8000-000000000401"
+	wiringMachineID        = "11111111-1111-4111-8111-111111111401"
+	wiringSessionRevokedID = "00000000-0000-4000-8000-000000000402"
+	wiringMachineRevokedID = "11111111-1111-4111-8111-111111111402"
+)
+
 func setupAuthRequiredGroup(t *testing.T, enabled bool, rdb *redis.Client) *gin.Engine {
+	t.Helper()
+	return setupAuthRequiredGroupWithSession(t, enabled, rdb, wiringSessionID)
+}
+
+func setupAuthRequiredGroupWithSession(t *testing.T, enabled bool, rdb *redis.Client, sessionID string) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
@@ -51,6 +63,7 @@ func setupAuthRequiredGroup(t *testing.T, enabled bool, rdb *redis.Client) *gin.
 	// evaluates (per the middleware's documented contract).
 	fakeAuth := func(c *gin.Context) {
 		c.Set("user_id", "test-user-id")
+		c.Set("session_id", sessionID)
 		c.Next()
 	}
 
@@ -103,8 +116,8 @@ func TestRouterAttestationWiring_EnabledMissingToken_403Missing(t *testing.T) {
 
 	r := setupAuthRequiredGroup(t, true, rdb)
 	w := doAuthRequiredGet(t, r, map[string]string{
-		"X-Session-ID": "s-wiring",
-		"X-Machine-Id": "m-wiring",
+		"X-Session-ID": wiringSessionID,
+		"X-Machine-Id": wiringMachineID,
 	})
 
 	require.Equal(t, http.StatusForbidden, w.Code)
@@ -124,21 +137,23 @@ func TestRouterAttestationWiring_EnabledValidToken_200OK(t *testing.T) {
 	// Seed a token record in Redis matching the request headers.
 	ctx := context.Background()
 	rec := attestation.TokenRecord{
-		Token:      "good-wiring-token",
-		Version:    "0.2.7",
-		SpaVersion: "20260529",
-		IssuedAt:   time.Now(),
-		UserID:     attestation.HashUserID("test-user-id"),
+		Token:         "good-wiring-token",
+		Version:       "0.2.7",
+		SpaVersion:    "20260529",
+		Platform:      attestation.PlatformMacOS,
+		MachineIDHash: attestation.HashMachineID(wiringMachineID),
+		IssuedAt:      time.Now(),
+		UserID:        attestation.HashUserID("test-user-id"),
 	}
 	bs, err := json.Marshal(rec)
 	require.NoError(t, err)
-	require.NoError(t, rdb.Set(ctx, "attestation:s-wiring:m-wiring", bs, 2*time.Hour).Err())
+	require.NoError(t, rdb.Set(ctx, attestation.TokenKey(wiringSessionID), bs, 2*time.Hour).Err())
 
 	r := setupAuthRequiredGroup(t, true, rdb)
 	w := doAuthRequiredGet(t, r, map[string]string{
 		"X-Attestation-Token": "good-wiring-token",
-		"X-Session-ID":        "s-wiring",
-		"X-Machine-Id":        "m-wiring",
+		"X-Session-ID":        wiringSessionID,
+		"X-Machine-Id":        wiringMachineID,
 	})
 
 	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
@@ -156,21 +171,23 @@ func TestRouterAttestationWiring_EnabledRevokedToken_403Revoked(t *testing.T) {
 	ctx := context.Background()
 	//nolint:gosec // G101 false positive: test fixture token string, not a credential
 	rec := attestation.TokenRecord{
-		Token:    "rv-wiring-token",
-		Version:  "0.2.5",
-		IssuedAt: time.Now(),
-		UserID:   attestation.HashUserID("test-user-id"),
+		Token:         "rv-wiring-token",
+		Version:       "0.2.5",
+		Platform:      attestation.PlatformMacOS,
+		MachineIDHash: attestation.HashMachineID(wiringMachineRevokedID),
+		IssuedAt:      time.Now(),
+		UserID:        attestation.HashUserID("test-user-id"),
 	}
 	bs, err := json.Marshal(rec)
 	require.NoError(t, err)
-	require.NoError(t, rdb.Set(ctx, "attestation:s-wiring-rv:m-1", bs, 2*time.Hour).Err())
+	require.NoError(t, rdb.Set(ctx, attestation.TokenKey(wiringSessionRevokedID), bs, 2*time.Hour).Err())
 	require.NoError(t, rdb.SAdd(ctx, attestation.RevokedVersionsKey, "0.2.5").Err())
 
-	r := setupAuthRequiredGroup(t, true, rdb)
+	r := setupAuthRequiredGroupWithSession(t, true, rdb, wiringSessionRevokedID)
 	w := doAuthRequiredGet(t, r, map[string]string{ //nolint:gosec // G101: test fixture, not a credential
 		"X-Attestation-Token": "rv-wiring-token",
-		"X-Session-ID":        "s-wiring-rv",
-		"X-Machine-Id":        "m-1",
+		"X-Session-ID":        wiringSessionRevokedID,
+		"X-Machine-Id":        wiringMachineRevokedID,
 	})
 
 	require.Equal(t, http.StatusForbidden, w.Code)

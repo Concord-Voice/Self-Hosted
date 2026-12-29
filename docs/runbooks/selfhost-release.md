@@ -403,6 +403,11 @@ rehearse and record the exact prior and target pair for the update gate.
 
 ## Checking a bundle by hand
 
+`selfhost-update.sh` accepts only SSH-format release tag signatures
+(`-----BEGIN SSH SIGNATURE-----`) verified against
+`infrastructure/deploy/release-signers`, and refuses OpenPGP or X.509 tag
+signatures before invoking `git verify-tag`.
+
 ```bash
 git archive --format=tar <sha> | tar -x -C /tmp/tree
 python3 scripts/release/selfhost-bundle.py verify --public-tree /tmp/tree \

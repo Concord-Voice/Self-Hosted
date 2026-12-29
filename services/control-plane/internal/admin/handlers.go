@@ -23,6 +23,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
@@ -84,7 +85,8 @@ type Handler struct {
 	redis    *redis.Client
 	cfg      *config.Config
 	log      *logger.Logger
-	server   *ServerArea
+	server         *ServerArea
+	serviceInvites *serviceinvites.Service
 
 	// dummyPasswordHash is a throwaway Argon2id hash verified against when the
 	// requested username does not exist, so the password step takes the same time

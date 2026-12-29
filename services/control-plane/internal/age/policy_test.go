@@ -124,6 +124,7 @@ func TestAgeRoutes_LoggerEmitsZeroClientIP(t *testing.T) {
 	r.GET("/api/v1/age/policy", h.GetPolicy)
 	r.GET("/api/v1/age/status", h.GetStatus)
 	r.PUT("/api/v1/age/claim", h.SubmitClaim)
+	r.POST("/api/v1/age/resync", h.ResyncClaim)
 
 	for _, tc := range []struct {
 		method string
@@ -132,6 +133,7 @@ func TestAgeRoutes_LoggerEmitsZeroClientIP(t *testing.T) {
 		{http.MethodGet, "/api/v1/age/policy"},
 		{http.MethodGet, "/api/v1/age/status"},
 		{http.MethodPut, "/api/v1/age/claim"},
+		{http.MethodPost, "/api/v1/age/resync"},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		req.RemoteAddr = "198.51.100.7:12345"
