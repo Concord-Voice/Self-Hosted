@@ -204,4 +204,79 @@ func TestSSOInviteIntegration_InitiateCancelAndFullLifecycle(t *testing.T) {
 	r.ServeHTTP(w, req)
 	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
 	assert.Contains(t, w.Body.String(), "access_token")
+
+	// 6. Existing SSO user fallback with intent=create consumes a member invite.
+	existingUserID := uuid.New()
+	existingEmail := "ssoexist-" + existingUserID.String()[:8] + "@example.test"
+	existingSub := "sub-exist-" + existingUserID.String()[:8]
+	_, err = h.deps.DB.ExecContext(ctx,
+		`INSERT INTO users (id, email, username, password_hash, email_verified, trust_sso_security)
+		 VALUES ($1, $2, $3, 'test-hash', TRUE, TRUE)`,
+		existingUserID, existingEmail, "se_"+existingUserID.String()[:8],
+	)
+	require.NoError(t, err)
+	_, err = h.deps.DB.ExecContext(ctx,
+		`INSERT INTO user_sso_identities (user_id, provider, provider_user_id, provider_email)
+		 VALUES ($1, 'google', $2, $3)`,
+		existingUserID, existingSub, existingEmail,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = h.deps.DB.Exec(`DELETE FROM user_sso_identities WHERE user_id = $1`, existingUserID)
+		_, _ = h.deps.DB.Exec(`DELETE FROM users WHERE id = $1`, existingUserID)
+	})
+
+	memberInvite, err := svc.Issue(ctx, serviceinvites.IssueRequest{
+		Kind:  serviceinvites.KindMember,
+		TTL:   time.Hour,
+		Actor: serviceinvites.Actor{Via: serviceinvites.ViaCLI},
+	})
+	require.NoError(t, err)
+	ownerDigest := serviceinvites.OwnerDigest("sso-ceremony-v1", "exist-state")
+	resID := uuid.New()
+	_, err = svc.Reserve(ctx, serviceinvites.ReserveInput{
+		Code:            memberInvite.Code,
+		ReservationID:   resID,
+		ReservationKind: serviceinvites.ReservationSSOCeremony,
+		OwnerDigest:     ownerDigest,
+		ExpiresAt:       time.Now().UTC().Add(10 * time.Minute),
+	})
+	require.NoError(t, err)
+
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/sso/google/session", nil)
+	h.dispatchProviderSessionWithInvite(c, &UserInfo{
+		Provider:       "google",
+		ProviderUserID: existingSub,
+		Email:          existingEmail,
+		EmailVerified:  true,
+	}, &ssoStateRecord{
+		Intent:                 ssoIntentCreate,
+		ReservationID:          resID.String(),
+		ReservationOwnerDigest: ownerDigest,
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "existing_account_fallback")
+
+	// 7. Existing SSO user with intent=sign_in bypasses invite reservation.
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/sso/google/session", nil)
+	h.dispatchProviderSessionWithInvite(c, &UserInfo{
+		Provider:       "google",
+		ProviderUserID: existingSub,
+		Email:          existingEmail,
+		EmailVerified:  true,
+	}, &ssoStateRecord{Intent: ssoIntentSignIn})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "access_token")
+
+	// 8. releaseStateReservation handles malformed UUID cleanly, and releaseOwnerDigest handles empty digest.
+	h.releaseStateReservation(ctx, &ssoStateRecord{
+		ReservationID:          "not-a-uuid",
+		ReservationOwnerDigest: []byte("owner"),
+	})
+	h.releaseOwnerDigest(ctx, nil)
+	h.releaseOwnerDigest(ctx, serviceinvites.OwnerDigest("sso-token-v1", "missing"))
 }
