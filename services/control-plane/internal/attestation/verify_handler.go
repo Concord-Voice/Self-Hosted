@@ -2,8 +2,9 @@ package attestation
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"net/http"
 	"time"
 
@@ -57,39 +58,117 @@ func (h *Handler) Verify(c *gin.Context, ttl time.Duration) {
 // Returns the session ID + parsed payload on success.
 // On any failure writes the appropriate 4xx response and returns ok=false.
 func (h *Handler) parseVerifyRequest(c *gin.Context) (string, VerifyPayload, bool) {
-	userID := c.GetString("user_id")
-	if userID == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "auth required"})
-		return "", VerifyPayload{}, false
-	}
-	sessionID := c.GetHeader("X-Session-ID")
-	if sessionID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "X-Session-ID required"})
+	sessionID, ok := validateVerifySession(c)
+	if !ok {
 		return "", VerifyPayload{}, false
 	}
 
-	// RT-F3: an App Attest object is a few KB; cap the body before decoding.
+	// Cap the request body before decoding.
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, MaxVerifyBodyBytes)
 	var p VerifyPayload
 	if err := c.ShouldBindJSON(&p); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return "", VerifyPayload{}, false
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return "", VerifyPayload{}, false
 	}
+
+	if msg, ok := validateVerifyPayloadFields(p); !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return "", VerifyPayload{}, false
+	}
+	if msg, ok := normalizeVerifyMachineID(c, &p); !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return "", VerifyPayload{}, false
+	}
+	return sessionID, p, true
+}
+
+func validateVerifySession(c *gin.Context) (string, bool) {
+	userID := c.GetString("user_id")
+	sessionID := c.GetString("session_id")
+	if userID == "" || sessionID == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "auth required"})
+		return "", false
+	}
+	hdrSID := c.GetHeader("X-Session-ID")
+	if hdrSID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "X-Session-ID required"})
+		return "", false
+	}
+	if subtle.ConstantTimeCompare([]byte(sessionID), []byte(hdrSID)) != 1 {
+		c.JSON(http.StatusForbidden, gin.H{"error": "X-Session-ID does not match the access token"})
+		return "", false
+	}
+	return sessionID, true
+}
+
+func validateVerifyPayloadFields(p VerifyPayload) (string, bool) {
 	// Re-parse via ParsePlatform: gin's JSON unbinder happily casts any string
 	// to Platform (the type's underlying kind is `string`), so trust-boundary
 	// validation must happen here. ParsePlatform combines the cast + Valid()
 	// check into one audited step — see types.go ParsePlatform docs.
 	if _, err := ParsePlatform(string(p.Platform)); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid platform"})
-		return "", VerifyPayload{}, false
+		return "invalid platform", false
+	}
+	if len(p.Version) > MaxVersionBytes {
+		return "invalid version", false
+	}
+	if p.Platform == PlatformIOS {
+		if len(p.SpaVersion) > MaxSpaVersionBytes || len(p.SpaHash) > MaxHashBytes || len(p.CertHash) > MaxHashBytes {
+			return "invalid attestation field length", false
+		}
+		return "", true
+	}
+	return validateNonIOSVerifyFields(p)
+}
+
+func validateNonIOSVerifyFields(p VerifyPayload) (string, bool) {
+	if !verifyVersionPattern.MatchString(p.Version) {
+		return "invalid version", false
 	}
 	// Signal 3 inputs are required everywhere but ios, which proves itself
 	// with App Attest instead (D17).
-	if p.Platform != PlatformIOS && (p.SpaVersion == "" || p.SpaHash == "") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "spa_version and spa_hash are required"})
-		return "", VerifyPayload{}, false
+	if p.SpaVersion == "" || p.SpaHash == "" {
+		return "spa_version and spa_hash are required", false
 	}
-	return sessionID, p, true
+	if !verifySpaVersionPattern.MatchString(p.SpaVersion) {
+		return "invalid spa_version", false
+	}
+	if len(p.SpaHash) > MaxHashBytes {
+		return "invalid spa_hash", false
+	}
+	if len(p.CertHash) > MaxHashBytes {
+		return "invalid cert_hash", false
+	}
+	return "", true
+}
+
+func normalizeVerifyMachineID(c *gin.Context, p *VerifyPayload) (string, bool) {
+	if p.Platform == PlatformWeb {
+		if p.MachineID != "" || c.GetHeader("X-Machine-Id") != "" {
+			return "machine_id is not allowed for web platform", false
+		}
+		return "", true
+	}
+	if p.MachineID == "" {
+		return "", true
+	}
+	canonBody, ok := CanonicalMachineID(p.MachineID)
+	if !ok {
+		return "invalid machine_id", false
+	}
+	if hdrMID := c.GetHeader("X-Machine-Id"); hdrMID != "" {
+		canonHdr, ok := CanonicalMachineID(hdrMID)
+		if !ok || subtle.ConstantTimeCompare([]byte(canonBody), []byte(canonHdr)) != 1 {
+			return "X-Machine-Id does not match machine_id", false
+		}
+	}
+	p.MachineID = canonBody
+	return "", true
 }
 
 // checkVerifySignals applies the three attestation signals against the cache:
@@ -144,10 +223,12 @@ func (h *Handler) checkVerifySignals(ctx context.Context, c *gin.Context, p Veri
 func (h *Handler) issueToken(ctx context.Context, c *gin.Context, sessionID string, p VerifyPayload, ttl time.Duration) {
 	token := uuid.NewString()
 	record := TokenRecord{
-		Token:      token,
-		Version:    p.Version,
-		SpaVersion: p.SpaVersion,
-		IssuedAt:   time.Now(),
+		Token:         token,
+		Version:       p.Version,
+		SpaVersion:    p.SpaVersion,
+		Platform:      p.Platform,
+		MachineIDHash: HashMachineID(p.MachineID),
+		IssuedAt:      time.Now(),
 		// CV-CAN-013: bind the token to the authenticated minting user. Stored
 		// as a SHA-256 digest (HashUserID), never the raw user_id, so the
 		// Redis record holds no direct user identifier.
@@ -167,7 +248,7 @@ func (h *Handler) issueToken(ctx context.Context, c *gin.Context, sessionID stri
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "attestation requires Redis"})
 		return
 	}
-	key := tokenKey(sessionID, p)
+	key := TokenKey(sessionID)
 	if err := h.rdb.Set(ctx, key, bs, ttl).Err(); err != nil {
 		// Fail-closed per D2.
 		h.emit(ctx, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable})
@@ -182,15 +263,6 @@ func (h *Handler) issueToken(ctx context.Context, c *gin.Context, sessionID stri
 		TTLSeconds:       int(ttl.Seconds()),
 		ExpiresAt:        time.Now().Add(ttl),
 	})
-}
-
-// tokenKey returns the Redis key for the token binding. Desktop platforms key
-// by (session, machine_id); web (no hardware fingerprint) keys by session only.
-func tokenKey(sessionID string, p VerifyPayload) string {
-	if p.Platform == PlatformWeb {
-		return fmt.Sprintf("attestation:%s:web", sessionID)
-	}
-	return fmt.Sprintf("attestation:%s:%s", sessionID, p.MachineID)
 }
 
 // reject emits a structured rejection log + 403 with the appropriate error code.

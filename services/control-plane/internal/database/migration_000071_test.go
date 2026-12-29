@@ -21,20 +21,20 @@ func TestMigration000071_RedemptionCodes(t *testing.T) {
 
 	t.Run("code_hash UNIQUE rejects a duplicate hash", func(t *testing.T) {
 		_, err := ts.DB.ExecContext(ctx,
-			`INSERT INTO redemption_codes (code_hash, grant_kind)
-			 VALUES ('hash-dup-069', 'premium:subscription')`)
+			`INSERT INTO redemption_codes (code_hash, grant_kind, max_redemptions)
+			 VALUES ('hash-dup-069', 'premium:subscription', 1)`)
 		require.NoError(t, err)
 		_, err = ts.DB.ExecContext(ctx,
-			`INSERT INTO redemption_codes (code_hash, grant_kind)
-			 VALUES ('hash-dup-069', 'premium:subscription')`)
+			`INSERT INTO redemption_codes (code_hash, grant_kind, max_redemptions)
+			 VALUES ('hash-dup-069', 'premium:subscription', 1)`)
 		require.Error(t, err, "duplicate code_hash must fail the UNIQUE constraint")
 	})
 
 	t.Run("created_by ON DELETE SET NULL preserves the code row", func(t *testing.T) {
 		issuer := ts.CreateTestUser(t, "code_issuer_069")
 		_, err := ts.DB.ExecContext(ctx,
-			`INSERT INTO redemption_codes (code_hash, grant_kind, created_by)
-			 VALUES ('hash-issuer-069', 'premium:subscription', $1)`, issuer.ID)
+			`INSERT INTO redemption_codes (code_hash, grant_kind, created_by, max_redemptions)
+			 VALUES ('hash-issuer-069', 'premium:subscription', $1, 1)`, issuer.ID)
 		require.NoError(t, err)
 
 		_, err = ts.DB.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, issuer.ID)

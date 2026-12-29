@@ -545,12 +545,11 @@ func inlineCode(s string) string {
 	// hardens against newline-injection from a hostile client.
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
-	fence := fenceOf(s, 1)
-	pad := ""
-	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") {
-		pad = " "
+	if strings.TrimSpace(s) == "" {
+		return "`(none)`"
 	}
-	return fence + pad + s + pad + fence
+	fence := fenceOf(s, 1)
+	return fence + " " + s + " " + fence
 }
 
 // buildIssue assembles the GitHub issue title/body/labels from the
@@ -592,8 +591,8 @@ func buildIssue(req *submitRequest, reporterToken, mediaBaseURL string) (title, 
 		}
 		if req.Diagnostics != nil {
 			b.WriteString("\n## Client details\n\n")
-			fmt.Fprintf(&b, "**App Version:** %s\n", inlineCode(req.Diagnostics.AppVersion))
-			fmt.Fprintf(&b, "**Platform:** %s\n", inlineCode(req.Diagnostics.Platform))
+			fmt.Fprintf(&b, "- **App Version:** %s\n", inlineCode(req.Diagnostics.AppVersion))
+			fmt.Fprintf(&b, "- **Platform:** %s\n", inlineCode(req.Diagnostics.Platform))
 		}
 		b.WriteString("\n## Description\n\n")
 		fencedBlock(&b, req.Description)
@@ -605,7 +604,7 @@ func buildIssue(req *submitRequest, reporterToken, mediaBaseURL string) (title, 
 		title = "[Feature Request] " + neutralizeAutolinks(req.Title)
 		labels = []string{"type: feature"}
 		fmt.Fprintf(&b, "**Requested by:** report `%s`\n", reporterToken)
-		if req.Category != "" {
+		if strings.TrimSpace(req.Category) != "" {
 			fmt.Fprintf(&b, "**Category:** %s\n", inlineCode(req.Category))
 		}
 		b.WriteString("\n## Description\n\n")
