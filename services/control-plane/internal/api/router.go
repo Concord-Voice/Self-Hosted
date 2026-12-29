@@ -19,6 +19,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/clientconfig"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/directory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
@@ -53,6 +54,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servercapabilities"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servicedescriptor"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/sessions"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
@@ -417,6 +419,10 @@ type RouterDependencies struct {
 	PresenceHistory      *presencehistory.Service
 	SecurityEvents       securityevent.Emitter
 	EntitlementWatermark *EntitlementWatermark
+	// ServiceID is the immutable public pre-auth service identifier advertised
+	// by GET /api/v1/service/descriptor (Self-Hosted#112). Zero falls back to
+	// database.EnsureServerIdentity when db is non-nil.
+	ServiceID uuid.UUID
 	// MediaDiskWatermark permits a deterministic filesystem reading in router
 	// integration tests. Production leaves it nil and constructs the real gate.
 	MediaDiskWatermark *media.DiskWatermark
@@ -1570,23 +1576,21 @@ func NewRouter(
 	stepUpPasswordHandler := stepup.NewPasswordTokenHandler(db, authHandler, redis, log)
 	stepUpPasswordHandler.SetSecurityEvents(securityEvents)
 	clientConfigHandler := clientconfig.NewHandler(cfg, liveSpa, log)
-	serverCapabilitiesHandler := servercapabilities.NewHandler(cfg)
 	pageCodec := collection.NewCodec(cfg.JWTSecret)
-	serverCapabilitiesHandler.SetCollectionPagesV1(pageCodec != nil)
-	// Mirrors the registration condition of the chunked upload session routes
-	// EXACTLY: they are registered only when mediaHandler is non-nil, and every
-	// one of them answers 503 when the session Redis is nil. Advertising the
-	// capability on any weaker condition tells the client to take a path that
-	// cannot complete -- and the client believes it, because a capability is
-	// the only evidence it has.
-	serverCapabilitiesHandler.SetChunkedAttachmentUpload(mediaHandler != nil && redis != nil)
+	serverCapabilitiesHandler, serviceDescriptorHandler := buildDiscoveryHandlers(
+		cfg, db, redis, dependencies.ServiceID,
+		discoveryHandlerFlags{
+			collectionPagesV1:     pageCodec != nil,
+			mediaAvailable:        mediaHandler != nil,
+			mfaEnforcedDangerous:  dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "",
+			memberManagementReady: memberManagementReady,
+		},
+		log,
+	)
 	// #3454: the same predicate the boot guard above enforced, so the
 	// capability can never advertise a gate the guard would not have admitted.
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
 		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "")
-	if memberManagementReady {
-		serverCapabilitiesHandler.SetMemberManagement(1)
-	}
 	updatesHandler := updates.NewHandler(cfg, log)
 	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
@@ -1953,6 +1957,11 @@ func NewRouter(
 		v1.GET("/server/capabilities",
 			middleware.RateLimitByIP(redis, 30, 1*time.Minute),
 			serverCapabilitiesHandler.GetCapabilities,
+		)
+
+		v1.GET("/service/descriptor",
+			middleware.RateLimitByIP(redis, 30, 1*time.Minute),
+			serviceDescriptorHandler.GetDescriptor,
 		)
 
 		// Static, IP-blind jurisdiction obligation policy (#60). Public pre-auth
@@ -4275,4 +4284,65 @@ func pilotTicketHandlers(
 		pilotUpdatesHandler.IssueTicket,
 	)
 	return handlers
+}
+
+type discoveryHandlerFlags struct {
+	collectionPagesV1     bool
+	mediaAvailable        bool
+	mfaEnforcedDangerous  bool
+	memberManagementReady bool
+}
+
+func buildDiscoveryHandlers(
+	cfg *config.Config,
+	db *sql.DB,
+	redisClient *redis.Client,
+	serviceID uuid.UUID,
+	flags discoveryHandlerFlags,
+	log *logger.Logger,
+) (*servercapabilities.Handler, *servicedescriptor.Handler) {
+	// Mirrors the registration condition of the chunked upload session routes
+	// EXACTLY: they are registered only when mediaHandler is non-nil, and every
+	// one of them answers 503 when the session Redis is nil. Advertising the
+	// capability on any weaker condition tells the client to take a path that
+	// cannot complete -- and the client believes it, because a capability is
+	// the only evidence it has.
+	chunkedAttachmentUpload := flags.mediaAvailable && redisClient != nil
+
+	capabilitiesHandler := servercapabilities.NewHandler(cfg)
+	capabilitiesHandler.SetCollectionPagesV1(flags.collectionPagesV1)
+	capabilitiesHandler.SetChunkedAttachmentUpload(chunkedAttachmentUpload)
+	if flags.memberManagementReady {
+		capabilitiesHandler.SetMemberManagement(1)
+	}
+
+	descriptorHandler := buildServiceDescriptorHandler(
+		cfg, db, serviceID,
+		chunkedAttachmentUpload, flags.mfaEnforcedDangerous,
+		log,
+	)
+	return capabilitiesHandler, descriptorHandler
+}
+
+func buildServiceDescriptorHandler(
+	cfg *config.Config,
+	db *sql.DB,
+	serviceID uuid.UUID,
+	chunkedAttachmentUpload, mfaEnforcedDangerousActions bool,
+	log *logger.Logger,
+) *servicedescriptor.Handler {
+	if serviceID == uuid.Nil && db != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		id, err := database.EnsureServerIdentity(ctx, db, "")
+		if err != nil {
+			log.Warn("service descriptor identity unavailable; endpoint will return 503", "error", err)
+		} else {
+			serviceID = id.PublicServiceID
+		}
+	}
+	h := servicedescriptor.NewHandler(cfg, serviceID)
+	h.SetChunkedAttachmentUpload(chunkedAttachmentUpload)
+	h.SetMFAEnforcedDangerousActions(mfaEnforcedDangerousActions)
+	return h
 }
