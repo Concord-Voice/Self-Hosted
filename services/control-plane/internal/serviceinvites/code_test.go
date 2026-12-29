@@ -104,3 +104,44 @@ func TestOwnerBootstrapRefusedOutsideCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestCode_RemainingEdgeBranches(t *testing.T) {
+	serviceID := uuid.New()
+	if _, _, err := GenerateCode(uuid.Nil, KindMember); err == nil {
+		t.Fatal("expected error for nil serviceID")
+	}
+	if _, _, err := GenerateCode(serviceID, InviteKind("bogus")); err == nil {
+		t.Fatal("expected error for unknown kind")
+	}
+	if _, err := ParseCode(strings.Repeat("a", 512), serviceID); err != ErrInvalidInvite {
+		t.Fatalf("expected ErrInvalidInvite for oversized code, got %v", err)
+	}
+	validSecret := base64.RawURLEncoding.EncodeToString(make([]byte, SecretBytes))
+	for _, bad := range []string{
+		"badprefix.m." + serviceID.String() + "." + validSecret,
+		CodePrefix + ".m.not-a-uuid." + validSecret,
+		CodePrefix + ".m." + serviceID.String() + "." + strings.Repeat("!", 32),
+		CodePrefix + ".m." + serviceID.String() + ".short",
+		CodePrefix + ".o." + serviceID.String() + ".a.b",
+	} {
+		if _, err := ParseCode(bad, serviceID); err != ErrInvalidInvite {
+			t.Fatalf("expected ErrInvalidInvite for %q, got %v", bad, err)
+		}
+	}
+	if _, err := ParseCode("cvsi1.o."+serviceID.String()+"."+validSecret, serviceID); err != nil {
+		t.Fatalf("expected valid owner_bootstrap code, got %v", err)
+	}
+	if VerifyDigest([]byte{1, 2}, []byte{1, 2, 3}) {
+		t.Fatal("expected VerifyDigest false on mismatched length")
+	}
+	svc := NewService(nil, serviceID)
+	if _, err := svc.ValidateEnvelope(""); err != ErrInviteRequired {
+		t.Fatalf("expected ErrInviteRequired from ValidateEnvelope, got %v", err)
+	}
+	if _, err := svc.Reserve(t.Context(), ReserveInput{Code: ""}); err != ErrInviteRequired {
+		t.Fatalf("expected ErrInviteRequired from Reserve, got %v", err)
+	}
+	if _, err := svc.ReserveTx(t.Context(), nil, ReserveInput{Code: ""}); err != ErrInviteRequired {
+		t.Fatalf("expected ErrInviteRequired from ReserveTx, got %v", err)
+	}
+}
