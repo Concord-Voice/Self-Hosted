@@ -6229,6 +6229,173 @@ paths:
                           example: 1073741824
         '429':
           $ref: '#/components/responses/RateLimited'
+  /service/descriptor:
+    get:
+      tags:
+      - Platform
+      summary: Discover service identity and compatibility descriptor
+      description: >-
+        Public pre-auth endpoint (Self-Hosted#112) advertising the service's
+        immutable public identity, optional compatibility floors, registration
+        policy preview, and feature summary. Cache-Control: no-store, no-cache,
+        must-revalidate, max-age=0. Pragma: no-cache. Rate limit: 30 requests
+        per minute (IP-based).
+      operationId: getServiceDescriptor
+      security: []
+      responses:
+        '200':
+          description: Service identity and compatibility descriptor
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - schemaVersion
+                - protocolVersion
+                - service
+                - compatibility
+                - registration
+                - auth
+                - capabilities
+                - media
+                properties:
+                  schemaVersion:
+                    type: integer
+                    enum: [1]
+                  protocolVersion:
+                    type: integer
+                    enum: [1]
+                  service:
+                    type: object
+                    required: [id, displayName, version, instanceType]
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      displayName:
+                        type: string
+                        maxLength: 64
+                      version:
+                        type: string
+                      instanceType:
+                        type: string
+                        enum: [saas, self-hosted]
+                  compatibility:
+                    type: object
+                    required: [protocolVersion, supportedProtocolVersions]
+                    properties:
+                      protocolVersion:
+                        type: integer
+                      supportedProtocolVersions:
+                        type: array
+                        items:
+                          type: integer
+                      minDesktopVersion:
+                        type: string
+                      minIpcContract:
+                        type: integer
+                      minSpaVersion:
+                        type: string
+                  registration:
+                    type: object
+                    required: [mode, emailVerificationRequired, mfaRequiredAtSignup]
+                    properties:
+                      mode:
+                        type: string
+                      emailVerificationRequired:
+                        type: boolean
+                      mfaRequiredAtSignup:
+                        type: boolean
+                      termsUrl:
+                        type: string
+                      privacyPolicyUrl:
+                        type: string
+                  auth:
+                    type: object
+                    required: [mfaMethods, passkeysSupported, oauthProviders]
+                    properties:
+                      mfaMethods:
+                        type: array
+                        items:
+                          type: string
+                      passkeysSupported:
+                        type: boolean
+                      oauthProviders:
+                        type: array
+                        items:
+                          type: string
+                      phoneMfa:
+                        type: object
+                  capabilities:
+                    type: object
+                    required:
+                    - media
+                    - gifsEnabled
+                    - e2eeEnforcedEverywhere
+                    - voiceTiersSupported
+                    - entitlementMode
+                    - chunkedAttachmentUpload
+                    - mfaEnforcedDangerousActions
+                    - purgeKeepsPinned
+                    - expirationPinnedPolicySupported
+                    - serverTagsSupported
+                    - vanityInvitesSupported
+                    - airspaceSupported
+                    - linkPreviewPolicySync
+                    properties:
+                      media:
+                        type: boolean
+                      gifsEnabled:
+                        type: boolean
+                      e2eeEnforcedEverywhere:
+                        type: boolean
+                      voiceTiersSupported:
+                        type: boolean
+                      entitlementMode:
+                        type: string
+                      chunkedAttachmentUpload:
+                        type: boolean
+                      attachmentEnvelopeVersions:
+                        type: array
+                        items:
+                          type: integer
+                      mfaEnforcedDangerousActions:
+                        type: boolean
+                      purgeKeepsPinned:
+                        type: boolean
+                      expirationPinnedPolicySupported:
+                        type: boolean
+                      serverTagsSupported:
+                        type: boolean
+                      vanityInvitesSupported:
+                        type: boolean
+                      airspaceSupported:
+                        type: boolean
+                      linkPreviewPolicySync:
+                        type: boolean
+                      activityHistorySupported:
+                        type: boolean
+                  media:
+                    type: object
+                    required: [turn]
+                    properties:
+                      signalingUrl:
+                        type: string
+                      turn:
+                        type: object
+                        properties:
+                          host:
+                            type: string
+                          realm:
+                            type: string
+                  customizedSettings:
+                    type: array
+                    items:
+                      type: object
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Service identity unavailable
   /dm/conversations:
     get:
       tags:

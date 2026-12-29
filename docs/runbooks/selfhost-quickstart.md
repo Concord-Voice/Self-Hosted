@@ -312,3 +312,13 @@ supplies no restart or deployment authorization.
 ## TLS
 
 Run the certificate provisioning command printed by the installer before testing and starting nginx. Keep self-signed certificates on a trusted local network. Before public use, verify certificate issuance, renewal and Desktop system-CA trust separately.
+
+## Service identity and client compatibility descriptor
+
+Control-plane exposes the public pre-auth endpoint `GET /api/v1/service/descriptor` (rate-limited at 30 req/min/IP, `Cache-Control: no-store`). Existing `/api/v1/client/config` and `/api/v1/server/capabilities` remain available for older clients.
+
+Optional environment variables (soft-defaulted; invalid non-empty values fail startup):
+
+- `SERVICE_DISPLAY_NAME`: operator-chosen display name (1–64 chars, no control or bidi characters; default `"Concord Voice"`). Shown alongside the canonical origin; never grants trust.
+- `CLIENT_MIN_IPC_CONTRACT`: optional minimum Desktop IPC contract (`0..1000000`, default `0` = unenforced). Distinct from SaaS's `SPA_IPC_CONTRACT`.
+- `CLIENT_MIN_SPA_VERSION`: optional minimum stable `X.Y.Z` SPA version (default empty = unenforced).

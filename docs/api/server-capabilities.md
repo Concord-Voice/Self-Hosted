@@ -203,6 +203,10 @@ GET /api/v1/server/capabilities
 | `CONTROL_PLANE_REPLICA_COUNT` | unset | Must be explicitly set to `1`, together with the enabled cluster gate, before Activity History support is advertised. Independently of that gate (#2178), any explicitly set value other than `1` now fails control-plane startup unconditionally — `validateControlPlaneReplicaCount()` rejects it regardless of environment or feature flags, because the WebSocket hub holds per-connection session state in process memory. Horizontal scaling is tracked in [#2757](internal development reference omitted). |
 | `UPLOAD_MAX_SIZE` | unset | Self-hosted only. The largest file each user can send, a whole number of bytes from `1048576` (1 MiB) to `4294967296` (4 GiB). It replaces the plan limits in channels and direct messages, and is listed in `customizedSettings` unless it equals the 1 GiB default. The control plane refuses to start on any other value. |
 
+## Relationship to `GET /api/v1/service/descriptor`
+
+Newer multi-service clients probe `GET /api/v1/service/descriptor` (`schemaVersion: 1`, `protocolVersion: 1`) first to obtain the instance's immutable public service ID (`server_identity.public_service_id`), optional display name (`SERVICE_DISPLAY_NAME`), registration policy preview, and optional compatibility floors (`CLIENT_MIN_VERSION`, `CLIENT_MIN_IPC_CONTRACT`, `CLIENT_MIN_SPA_VERSION`). `/api/v1/server/capabilities` remains unchanged and backward-compatible for older clients and legacy fallback discovery; its `server.name` stays constant `"Concord Voice"`. `CLIENT_MIN_IPC_CONTRACT` is independent of SaaS's `SPA_IPC_CONTRACT`.
+
 These values are non-secret and flow through the deployment configuration.
 Other fields derive from existing server config (SMTP, SSO, WebAuthn presence).
 Activity History operator disclosure has its own settings-level availability
