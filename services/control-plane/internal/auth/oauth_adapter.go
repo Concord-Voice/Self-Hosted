@@ -106,6 +106,91 @@ func (h *Handler) IssueAccessAndRefreshBound(ctx context.Context, userID, expect
 	return h.issueAccessAndRefresh(ctx, userID, &expectedEpoch, &identity, nil, nil)
 }
 
+// ResolveTier resolves the user's entitlement tier outside a DB transaction.
+func (h *Handler) ResolveTier(ctx context.Context, userID string) string {
+	return h.entCache.GetTier(ctx, userID)
+}
+
+// IssueAccessAndRefreshWithHook mints an SSO session while running txHook
+// inside the same transaction after lockMintUserTx confirms the user is active,
+// not disabled, and has trust_sso_security enabled (Self-Hosted#115
+// existing-account SSO fallback consumption).
+func (h *Handler) IssueAccessAndRefreshWithHook(ctx context.Context, userID string, txHook func(ctx context.Context, tx *sql.Tx) error) (accessToken, refreshToken, sessionID string, err error) {
+	validator := func(txCtx context.Context, tx *sql.Tx) error {
+		var trustSSO bool
+		if err := tx.QueryRowContext(txCtx, `SELECT trust_sso_security FROM users WHERE id = $1`, userID).Scan(&trustSSO); err != nil {
+			return ErrMFAProofUnavailable
+		}
+		if !trustSSO {
+			return ErrMFARequired
+		}
+		if txHook != nil {
+			return txHook(txCtx, tx)
+		}
+		return nil
+	}
+	return h.issueAccessAndRefresh(ctx, userID, nil, nil, nil, validator)
+}
+
+// IssueAccessAndRefreshWithoutMFAWithHook mints an SSO session that owed no MFA
+// when users.mfa_enabled_at read mfaSeen, then runs txHook inside the same
+// locked transaction (Self-Hosted#115 existing-account SSO fallback when
+// trust_sso_security is false and no MFA factor is enrolled).
+func (h *Handler) IssueAccessAndRefreshWithoutMFAWithHook(ctx context.Context, userID string, mfaSeen sql.NullTime, txHook func(ctx context.Context, tx *sql.Tx) error) (accessToken, refreshToken, sessionID string, err error) {
+	noMFA := h.noMFAEnabledSince(userID, mfaSeen)
+	validator := func(txCtx context.Context, tx *sql.Tx) error {
+		if err := noMFA(txCtx, tx); err != nil {
+			return err
+		}
+		if txHook != nil {
+			return txHook(txCtx, tx)
+		}
+		return nil
+	}
+	return h.issueAccessAndRefresh(ctx, userID, nil, nil, nil, validator)
+}
+
+// IssueAccessAndRefreshTx mints an SSO session inside an existing transaction
+// so new-account creation, invite consumption, and session creation commit or
+// roll back together (Self-Hosted#115).
+func (h *Handler) IssueAccessAndRefreshTx(ctx context.Context, tx *sql.Tx, userID, tier string) (accessToken, refreshToken, sessionID string, err error) {
+	userAuthority, err := lockMintUserTx(ctx, tx, userID)
+	if err != nil {
+		return "", "", "", err
+	}
+	userState, err := h.lockSSOMintUser(ctx, tx, userID, nil, false, nil, false)
+	if err != nil {
+		return "", "", "", err
+	}
+	family, err := loginfamily.CreateFamilyTx(ctx, tx, userAuthority, userState.credentialEpoch.String)
+	if err != nil {
+		return "", "", "", err
+	}
+	tokenID := uuid.New().String()
+	prepared, err := prepareFamilyAccessTx(ctx, tx, family, tokenID, userState.emailVerified, tier, true)
+	if err != nil {
+		return "", "", "", err
+	}
+	accessToken, err = prepared.Sign(h.jwtSecret)
+	if err != nil {
+		return "", "", "", fmt.Errorf("access: %w", err)
+	}
+	refreshToken, err = GenerateRefreshToken()
+	if err != nil {
+		return "", "", "", fmt.Errorf("refresh: %w", err)
+	}
+	tokenHash := HashRefreshToken(refreshToken)
+	expiresAt := time.Now().Add(30 * 24 * time.Hour)
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, remember_me)
+		 VALUES ($1, $2, $3, $4, $5)`,
+		tokenID, userID, tokenHash, expiresAt, true,
+	); err != nil {
+		return "", "", "", fmt.Errorf("store refresh token: %w", err)
+	}
+	return accessToken, refreshToken, tokenID, nil
+}
+
 func (h *Handler) issueAccessAndRefresh(ctx context.Context, userID string, expectedEpoch *string, identity *SSOIdentityLink, proof *ssoLinkProof, validator LoginProofValidator) (accessToken, refreshToken, sessionID string, err error) {
 	// Resolve the tier BEFORE opening the transaction. GetTier is a Redis GET
 	// that reads through to the subscriptions table on a miss, so calling it

@@ -176,6 +176,11 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 		mfaMethods = append(mfaMethods, "webauthn")
 	}
 
+	registrationMode := "open"
+	if selfHosted {
+		registrationMode = "invite_only"
+	}
+
 	resp := Response{
 		SchemaVersion:   SchemaVersion,
 		ProtocolVersion: ProtocolVersion,
@@ -193,7 +198,7 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 			MinSPAVersion:             h.cfg.ClientMinSPAVersion,
 		},
 		Registration: RegistrationInfo{
-			Mode:                      "open",
+			Mode:                      registrationMode,
 			EmailVerificationRequired: true,
 			MFARequiredAtSignup:       h.cfg.RequireMFAAtSignup,
 			TermsURL:                  h.cfg.TermsURL,

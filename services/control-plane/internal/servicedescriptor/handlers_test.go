@@ -69,7 +69,7 @@ func TestGetDescriptor_SelfHosted(t *testing.T) {
 	assert.Equal(t, 43, resp.Compatibility.MinIPCContract)
 	assert.Equal(t, "0.5.0", resp.Compatibility.MinSPAVersion)
 
-	assert.Equal(t, "open", resp.Registration.Mode)
+	assert.Equal(t, "invite_only", resp.Registration.Mode)
 	assert.True(t, resp.Registration.EmailVerificationRequired)
 	assert.Empty(t, resp.Auth.OAuthProviders) // self-hosted suppresses Google/Apple
 	assert.True(t, resp.Auth.PasskeysSupported)

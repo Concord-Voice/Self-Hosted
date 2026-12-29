@@ -97,6 +97,7 @@ type ServerInfo struct {
 // AuthInfo advertises auth options so the client renders the right login form.
 type AuthInfo struct {
 	EmailVerificationRequired bool          `json:"emailVerificationRequired"`
+	ServiceInviteRequired     bool          `json:"serviceInviteRequired"`
 	MFAEnabled                bool          `json:"mfaEnabled"`
 	MFAMethods                []string      `json:"mfaMethods"`
 	MFARequiredAtSignup       bool          `json:"mfaRequiredAtSignup"`
@@ -262,6 +263,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			// pending users are not promoted until ConfirmRegistration). So this
 			// is a constant true, not a function of SMTP being configured.
 			EmailVerificationRequired: true,
+			ServiceInviteRequired:     selfHosted,
 			MFAEnabled:                true,
 			MFAMethods:                mfaMethods,
 			MFARequiredAtSignup:       h.cfg.RequireMFAAtSignup,
