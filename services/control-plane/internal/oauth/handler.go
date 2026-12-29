@@ -23,6 +23,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
@@ -51,6 +52,9 @@ type HandlerDeps struct {
 	// the new account may later enroll its key with the account authority.
 	// True only while the authority client is configured.
 	AuthorityConfigured bool
+	// ServiceInvites enforces one-time admission invites on self-hosted SSO
+	// creation ceremonies (Self-Hosted#115). Nil on SaaS deployments.
+	ServiceInvites *serviceinvites.Service
 }
 
 // AuthAdapter is the subset of internal/auth.Handler methods this package needs.
@@ -193,8 +197,11 @@ type ssoStateRecord struct {
 	Nonce               string    `json:"nonce"`
 	ClientBindingDigest []byte    `json:"client_binding_digest"`
 	CodeVerifier        string    `json:"code_verifier"`
-	RedirectURI         string    `json:"redirect_uri"`
-	CreatedAt           time.Time `json:"created_at"`
+	RedirectURI            string    `json:"redirect_uri"`
+	CreatedAt              time.Time `json:"created_at"`
+	Intent                 string    `json:"intent,omitempty"`
+	ReservationID          string    `json:"reservation_id,omitempty"`
+	ReservationOwnerDigest []byte    `json:"reservation_owner_digest,omitempty"`
 }
 
 const clientBindingHeader = "X-Concord-SSO-Client-Binding"
@@ -227,8 +234,9 @@ type ssoTokenPayload struct {
 	ProviderUserID string `json:"provider_user_id"`
 	ProviderEmail  string `json:"provider_email"`
 	IsRelayEmail   bool   `json:"is_relay_email"`
-	TargetUserID   string `json:"target_user_id"`
-	Branch         string `json:"branch"`
+	TargetUserID           string `json:"target_user_id"`
+	Branch                 string `json:"branch"`
+	ReservationOwnerDigest []byte `json:"reservation_owner_digest,omitempty"`
 }
 
 // consumeSSOToken performs the atomic GET+DEL single-use Redis consume,
@@ -1047,6 +1055,14 @@ func (h *Handler) CompleteRegistration(c *gin.Context) {
 
 	// Atomic multi-table insert. defer Rollback is a no-op after Commit
 	// succeeds; otherwise it unwinds any partial state.
+	var tier string
+	useInviteTx := h.deps.ServiceInvites != nil && len(info.ReservationOwnerDigest) > 0
+	if useInviteTx {
+		if txAdapter, ok := h.deps.AuthHandler.(ServiceInviteAuthAdapter); ok {
+			tier = txAdapter.ResolveTier(ctx, "")
+		}
+	}
+
 	tx, err := h.deps.DB.BeginTx(ctx, nil)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "db_unavailable"})
@@ -1070,14 +1086,29 @@ func (h *Handler) CompleteRegistration(c *gin.Context) {
 		return
 	}
 
+	var access, refresh, sessionID string
+	if useInviteTx {
+		access, refresh, sessionID, err = h.finalizeSSOInviteRegistrationTx(ctx, tx, info.ReservationOwnerDigest, userID, tier)
+		if err != nil {
+			if errors.Is(err, serviceinvites.ErrInvalidInvite) || errors.Is(err, serviceinvites.ErrOwnerExists) {
+				c.JSON(http.StatusForbidden, gin.H{"error_code": "service_invite_invalid"})
+				return
+			}
+			handleSSOIssueError(c, err)
+			return
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "commit_failed"})
 		return
 	}
 
-	access, refresh, sessionID, err := h.deps.AuthHandler.IssueAccessAndRefresh(ctx, userID)
-	if handleSSOIssueError(c, err) {
-		return
+	if !useInviteTx {
+		access, refresh, sessionID, err = h.deps.AuthHandler.IssueAccessAndRefresh(ctx, userID)
+		if handleSSOIssueError(c, err) {
+			return
+		}
 	}
 	// 30-day rolling refresh-token cookie matches the project-wide auth
 	// invariant in [internal]: HttpOnly + Secure + SameSite=Lax + 30d max-age.

@@ -124,6 +124,12 @@ func (h *Handler) ProviderSession(c *gin.Context) {
 		return
 	}
 	if !ok {
+		h.releaseStateReservation(ctx, &rec)
+		return
+	}
+
+	if h.deps.ServiceInvites != nil {
+		h.dispatchProviderSessionWithInvite(c, info, &rec)
 		return
 	}
 

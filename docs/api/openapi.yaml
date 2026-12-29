@@ -2134,6 +2134,176 @@ paths:
           description: Pending registration not found (no body)
         '429':
           $ref: '#/components/responses/RateLimited'
+  /auth/sso/{provider}/initiate:
+    post:
+      tags:
+      - Auth
+      summary: Initiate an SSO flow with a JSON body
+      description: 'Accepts `intent` (`sign_in` or `create`), `redirect_uri`, `code_challenge`, and optional
+        `service_invite_code` strictly in the JSON body (never URL query parameters). On self-hosted
+        deployments with `intent=create`, atomically reserves the service admission invite before returning
+        the authorization URL (Self-Hosted#115). Responses set `Cache-Control: no-store` and
+        `Referrer-Policy: no-referrer`.'
+      parameters:
+      - name: provider
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [redirect_uri, code_challenge]
+              properties:
+                intent:
+                  type: string
+                  enum: [sign_in, create]
+                redirect_uri:
+                  type: string
+                code_challenge:
+                  type: string
+                service_invite_code:
+                  type: string
+      responses:
+        '200':
+          description: Authorization URL and opaque SSO state created
+        '400':
+          description: Invalid request, client binding, or invite secret passed in query string
+        '403':
+          description: Service admission invite missing or invalid
+        '404':
+          description: Unknown provider
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/sso/{provider}/cancel:
+    post:
+      tags:
+      - Auth
+      summary: Cancel a pending SSO initiation and release any reserved invite
+      description: 'Consumes the pending `sso_state:<state>` entry after verifying `X-Concord-SSO-Client-Binding`
+        in constant time and releases any reserved service admission invite back to `active` (Self-Hosted#115).'
+      parameters:
+      - name: provider
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state]
+              properties:
+                state:
+                  type: string
+      responses:
+        '204':
+          description: State deleted and reservation released
+        '400':
+          description: Invalid request
+        '401':
+          description: Client binding mismatch
+        '404':
+          description: State not found or expired
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /service/invites:
+    post:
+      tags:
+      - Service
+      summary: Issue a member service admission invite
+      description: 'Requires `service_roles` owner/admin authority on a self-hosted deployment (never
+        community RBAC). Returns the plaintext `cvsi1` code once; only its SHA-256 digest is stored.
+        `owner_bootstrap` invites remain CLI-only (Self-Hosted#115).'
+      security:
+      - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ttl_seconds:
+                  type: integer
+                note:
+                  type: string
+      responses:
+        '201':
+          description: Service admission invite created
+        '400':
+          description: Invalid request or TTL out of bounds
+        '401':
+          description: Unauthorized
+        '403':
+          description: Missing service invite authority
+        '404':
+          description: Unavailable on SaaS deployments
+        '409':
+          description: Active invite limit reached
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    get:
+      tags:
+      - Service
+      summary: List service admission invite summaries
+      description: 'Returns non-secret invite summaries (never plaintext codes or digests) for authorized
+        service owners/admins on self-hosted deployments (Self-Hosted#115).'
+      security:
+      - bearerAuth: []
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: List of service invite summaries
+        '401':
+          description: Unauthorized
+        '403':
+          description: Missing service invite authority
+        '404':
+          description: Unavailable on SaaS deployments
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /service/invites/{id}:
+    delete:
+      tags:
+      - Service
+      summary: Revoke a service admission invite
+      description: 'Transitions an active or reserved invite to `revoked` for authorized service owners/admins
+        on self-hosted deployments (Self-Hosted#115).'
+      security:
+      - bearerAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Invite revoked
+        '400':
+          description: Invalid invite UUID
+        '401':
+          description: Unauthorized
+        '403':
+          description: Missing service invite authority
+        '404':
+          description: Invite not found or unavailable on SaaS
+        '409':
+          description: Invite already consumed or revoked
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /auth/sso/{provider}:
     get:
       tags:

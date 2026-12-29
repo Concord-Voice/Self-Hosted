@@ -38,6 +38,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -311,6 +312,7 @@ type Handler struct {
 	// The zero value keeps the code, so a hand-built Handler cannot strand old clients.
 	recoveryLegacyCodeOff     bool
 	pending                   *PendingRepo
+	serviceInvites            *serviceinvites.Service
 	entCache                  *entitlements.Cache
 	credFence                 *credepoch.Fence
 	keyBroadcaster            keyrotation.Broadcaster
@@ -343,6 +345,15 @@ type tokenTheftRetryTask struct {
 // Call once during router setup, before requests start.
 func (h *Handler) SetManagedRedisRecovery(runtime *managedredis.Runtime, endpoint string, tlsConfig *tls.Config) {
 	h.recoveryWatchClient = database.NewRecoveryWatchClientFactory(runtime, endpoint, tlsConfig)
+}
+
+// SetServiceInvites attaches the service-admission invite service for
+// self-hosted deployments (Self-Hosted#115). Call once during router setup.
+func (h *Handler) SetServiceInvites(svc *serviceinvites.Service) {
+	h.serviceInvites = svc
+	if h.pending != nil {
+		h.pending.SetServiceInvites(svc)
+	}
 }
 
 // SetAuthorityConfigured makes sign-up write the registration marker, so an
@@ -593,6 +604,7 @@ type RegisterRequest struct {
 	WrappedPrivateKey string `json:"wrapped_private_key" binding:"required"` // base64 encoded
 	KeyDerivationSalt string `json:"key_derivation_salt" binding:"required"` // base64 encoded
 	KeyDerivationAlg  string `json:"key_derivation_alg"`                     // "pbkdf2" or "argon2id"; defaults to "argon2id"
+	ServiceInviteCode string `json:"service_invite_code"`                    // required on self-hosted instances (#115)
 }
 
 const (
@@ -711,6 +723,19 @@ func (h *Handler) generateTokenPair(c *gin.Context, userID string, emailVerified
 		return "", "", "", loginfamily.NewError(loginfamily.ReasonSQLUnavailable, err)
 	}
 	defer h.rollbackLoginMint(tx)
+	accessToken, refreshToken, tokenID, err = h.mintTokenPairTx(ctx, tx, c, userID, emailVerified, tier)
+	if err != nil {
+		return "", "", "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return "", "", "", loginfamily.NewError(loginfamily.ReasonCommitUnknown, err)
+	}
+	return accessToken, refreshToken, tokenID, nil
+}
+
+// mintTokenPairTx creates the login family, signs the access token, and inserts
+// the refresh token row inside an existing transaction.
+func (h *Handler) mintTokenPairTx(ctx context.Context, tx *sql.Tx, c *gin.Context, userID string, emailVerified bool, tier string) (accessToken, refreshToken, tokenID string, err error) {
 	userAuthority, err := lockMintUserTx(ctx, tx, userID)
 	if err != nil {
 		return "", "", "", err
@@ -752,9 +777,6 @@ func (h *Handler) generateTokenPair(c *gin.Context, userID string, emailVerified
 	if err != nil {
 		return "", "", "", fmt.Errorf("store: %w", err)
 	}
-	if err = tx.Commit(); err != nil {
-		return "", "", "", loginfamily.NewError(loginfamily.ReasonCommitUnknown, err)
-	}
 	return accessToken, refreshToken, tokenID, nil
 }
 
@@ -775,6 +797,20 @@ func (h *Handler) Register(c *gin.Context) {
 	if err := h.validateRegistration(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+
+	if h.serviceInvites != nil {
+		if _, err := h.serviceInvites.ValidateEnvelope(req.ServiceInviteCode); err != nil {
+			middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig())
+			code := "service_invite_invalid"
+			if errors.Is(err, serviceinvites.ErrInviteRequired) {
+				code = "service_invite_required"
+			}
+			c.Header("Cache-Control", "no-store")
+			c.Header("Referrer-Policy", "no-referrer")
+			c.JSON(http.StatusForbidden, gin.H{"error": "A valid service invite code is required", "error_code": code})
+			return
+		}
 	}
 
 	publicKey, wrappedKey, salt, err := decodeE2EEKeys(req.PublicKey, req.WrappedPrivateKey, req.KeyDerivationSalt)
@@ -814,13 +850,32 @@ func (h *Handler) Register(c *gin.Context) {
 			PublicKey:         publicKey,
 			TermsAccepted:     req.TermsAccepted,
 			PrivacyAccepted:   req.PrivacyAccepted,
+			ServiceInviteCode: req.ServiceInviteCode,
 		},
 		req.Password,
 	)
 	if err != nil {
 		refundIssuance()
+		if errors.Is(err, serviceinvites.ErrInvalidInvite) || errors.Is(err, serviceinvites.ErrInviteRequired) {
+			middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig())
+			c.Header("Cache-Control", "no-store")
+			c.Header("Referrer-Policy", "no-referrer")
+			c.JSON(http.StatusForbidden, gin.H{"error": "A valid service invite code is required", "error_code": "service_invite_invalid"})
+			return
+		}
 		h.respondPendingError(c, err)
 		return
+	}
+
+	// Release any reserved service invite when rolling back a pending registration.
+	releasePendingInvite := func(pid string) {
+		if h.serviceInvites == nil || pid == "" {
+			return
+		}
+		owner := serviceinvites.OwnerDigest("local-pending-v1", pid)
+		if relErr := h.serviceInvites.ReleaseByOwnerDigest(context.WithoutCancel(c.Request.Context()), owner); relErr != nil {
+			h.log.Error("Failed to release service invite reservation", "error", relErr)
+		}
 	}
 
 	// Every Redis key for this registration is built from the parsed UUID, so
@@ -830,6 +885,7 @@ func (h *Handler) Register(c *gin.Context) {
 		if _, delErr := h.pending.Delete(c.Request.Context(), pendingID); delErr != nil {
 			h.log.Error("Failed to roll back malformed pending registration", "error", delErr)
 		} else {
+			releasePendingInvite(pendingID)
 			refundIssuance()
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateAccount})
@@ -845,6 +901,7 @@ func (h *Handler) Register(c *gin.Context) {
 			if _, delErr := h.pending.Delete(c.Request.Context(), pendingID); delErr != nil {
 				h.log.Error("Failed to roll back pending after attempt carry error", "error", delErr)
 			}
+			releasePendingInvite(pendingID)
 			refundIssuance()
 			writeRegistrationAttemptsUnavailable(c)
 			return
@@ -860,6 +917,7 @@ func (h *Handler) Register(c *gin.Context) {
 		} else {
 			// The row, and with it any code it holds, is gone, so nothing
 			// issued survives the failed send.
+			releasePendingInvite(pendingID)
 			refundIssuance()
 		}
 		h.log.Error("Failed to send verification code", "failure_class", "registration_initial_email_delivery")
@@ -1064,10 +1122,42 @@ func (h *Handler) ConfirmRegistration(c *gin.Context) {
 		return
 	}
 
-	userID, err := h.pending.Promote(ctx, pendingID.String(), proof.email, func() error {
+	var (
+		access    string
+		refresh   string
+		sessionID string
+		afterTx   func(tx *sql.Tx, newUserID string) error
+	)
+	if h.serviceInvites != nil {
+		// Resolve entitlement tier before opening the transaction (avoids pool deadlock).
+		tier := h.entCache.GetTier(ctx, "")
+		ownerDigest := serviceinvites.OwnerDigest("local-pending-v1", pendingID.String())
+		afterTx = func(tx *sql.Tx, newUserID string) error {
+			uid, parseErr := uuid.Parse(newUserID)
+			if parseErr != nil {
+				return parseErr
+			}
+			if _, consumeErr := h.serviceInvites.ConsumeReservationTx(ctx, tx, serviceinvites.ConsumeInput{
+				OwnerDigest: ownerDigest,
+				UserID:      uid,
+				Via:         serviceinvites.ConsumedLocalRegister,
+			}); consumeErr != nil {
+				return consumeErr
+			}
+			var mintErr error
+			access, refresh, sessionID, mintErr = h.mintTokenPairTx(ctx, tx, c, newUserID, true, tier)
+			return mintErr
+		}
+	}
+
+	userID, err := h.pending.PromoteWithTx(ctx, pendingID.String(), proof.email, func() error {
 		return h.verifyRegistrationCodeCurrent(ctx, pendingID, proof.raw)
-	})
+	}, afterTx)
 	if err != nil {
+		if errors.Is(err, serviceinvites.ErrInvalidInvite) || errors.Is(err, serviceinvites.ErrOwnerExists) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "A valid service invite code is required", "error_code": "service_invite_invalid"})
+			return
+		}
 		if errors.Is(err, ErrPendingExpired) {
 			c.JSON(http.StatusGone, gin.H{"code": "pending_expired"})
 			return
@@ -1081,9 +1171,13 @@ func (h *Handler) ConfirmRegistration(c *gin.Context) {
 		return
 	}
 
-	access, refresh, sessionID, err := h.issueSessionTokens(c, userID)
-	if err != nil {
-		return
+	if h.serviceInvites != nil {
+		SetRefreshCookie(c, refresh, 30*24*60*60)
+	} else {
+		access, refresh, sessionID, err = h.issueSessionTokens(c, userID)
+		if err != nil {
+			return
+		}
 	}
 
 	h.clearVerificationCode(ctx, pendingID)
@@ -1694,6 +1788,12 @@ func (h *Handler) AbandonRegistration(c *gin.Context) {
 		h.log.Error("abandon: delete failed", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalError})
 		return
+	}
+	if h.serviceInvites != nil {
+		owner := serviceinvites.OwnerDigest("local-pending-v1", pendingID.String())
+		if relErr := h.serviceInvites.ReleaseByOwnerDigest(ctx, owner); relErr != nil {
+			h.log.Error("abandon: release service invite failed", "error", relErr)
+		}
 	}
 	h.clearVerificationCode(ctx, pendingID)
 
