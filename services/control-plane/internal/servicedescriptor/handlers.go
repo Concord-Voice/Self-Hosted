@@ -161,11 +161,6 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 	instanceType := config.NormalizeInstanceType(h.cfg.InstanceType)
 	selfHosted := config.IsSelfHostedInstance(instanceType)
 
-	displayName := defaultServiceDisplayName
-	if selfHosted && strings.TrimSpace(h.cfg.ServiceDisplayName) != "" {
-		displayName = strings.TrimSpace(h.cfg.ServiceDisplayName)
-	}
-
 	serverVersion := h.cfg.ServerVersion
 	if serverVersion == "" {
 		serverVersion = defaultServerVersion
@@ -181,22 +176,12 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 		mfaMethods = append(mfaMethods, "webauthn")
 	}
 
-	oauthProviders := []string{}
-	if !selfHosted {
-		if h.cfg.GoogleSSO.Enabled {
-			oauthProviders = append(oauthProviders, "google")
-		}
-		if h.cfg.AppleSSO.Enabled {
-			oauthProviders = append(oauthProviders, "apple")
-		}
-	}
-
 	resp := Response{
 		SchemaVersion:   SchemaVersion,
 		ProtocolVersion: ProtocolVersion,
 		Service: ServiceInfo{
 			ID:           h.serviceID.String(),
-			DisplayName:  displayName,
+			DisplayName:  resolveDisplayName(h.cfg, selfHosted),
 			Version:      serverVersion,
 			InstanceType: instanceType,
 		},
@@ -217,7 +202,8 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 		Auth: AuthInfo{
 			MFAMethods:        mfaMethods,
 			PasskeysSupported: h.cfg.WebAuthnRPID != "",
-			OAuthProviders:    oauthProviders,
+			OAuthProviders:    resolveOAuthProviders(h.cfg, selfHosted),
+			PhoneMFA:          buildPhoneMFAInfo(h.cfg),
 		},
 		Capabilities: CapabilitiesInfo{
 			Media:                           strings.TrimSpace(h.cfg.MediaPlaneURL) != "",
@@ -226,6 +212,7 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 			VoiceTiersSupported:             !selfHosted,
 			EntitlementMode:                 entitlementMode,
 			ChunkedAttachmentUpload:         h.chunkedAttachmentUpload,
+			AttachmentEnvelopeVersions:      resolveAttachmentEnvelopeVersions(h.chunkedAttachmentUpload, h.cfg.ClientMinVersion),
 			MFAEnforcedDangerousActions:     h.mfaEnforcedDangerousActions,
 			PurgeKeepsPinned:                true,
 			ExpirationPinnedPolicySupported: true,
@@ -245,37 +232,64 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 		CustomizedSettings: customizedSettings(h.cfg),
 	}
 
-	if h.cfg.PhoneMFA.Available() {
-		routes := h.cfg.PhoneMFA.PublicRoutes()
-		outRoutes := make([]string, len(routes))
-		for i, r := range routes {
-			outRoutes[i] = string(r)
-		}
-		resp.Auth.PhoneMFA = &PhoneMFAInfo{
-			Enabled:                 true,
-			Routes:                  outRoutes,
-			ConsentVersion:          h.cfg.PhoneMFA.ConsentVersion,
-			ConsentRetentionDays:    h.cfg.PhoneMFA.ConsentRetentionDays,
-			TermsURL:                h.cfg.PhoneMFA.TermsURL,
-			PrivacyURL:              h.cfg.PhoneMFA.PrivacyURL,
-			MobilePolicyURL:         h.cfg.PhoneMFA.MobilePolicyURL,
-			RecoverySupported:       true,
-			EnrollmentPolicyVersion: 1,
-		}
-	}
-
-	if h.chunkedAttachmentUpload {
-		resp.Capabilities.AttachmentEnvelopeVersions = []int{2}
-		configured, configuredErr := clientversion.Parse(h.cfg.ClientMinVersion)
-		if configuredErr == nil && clientversion.Compare(configured,
-			clientversion.Version{Major: 0, Minor: 2, Patch: 44}) >= 0 {
-			resp.Capabilities.AttachmentEnvelopeVersions = []int{2, 3}
-		}
-	}
-
 	c.Header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
 	c.Header("Pragma", "no-cache")
 	c.JSON(http.StatusOK, resp)
+}
+
+func resolveDisplayName(cfg *config.Config, selfHosted bool) string {
+	if selfHosted && strings.TrimSpace(cfg.ServiceDisplayName) != "" {
+		return strings.TrimSpace(cfg.ServiceDisplayName)
+	}
+	return defaultServiceDisplayName
+}
+
+func resolveOAuthProviders(cfg *config.Config, selfHosted bool) []string {
+	providers := []string{}
+	if selfHosted {
+		return providers
+	}
+	if cfg.GoogleSSO.Enabled {
+		providers = append(providers, "google")
+	}
+	if cfg.AppleSSO.Enabled {
+		providers = append(providers, "apple")
+	}
+	return providers
+}
+
+func buildPhoneMFAInfo(cfg *config.Config) *PhoneMFAInfo {
+	if !cfg.PhoneMFA.Available() {
+		return nil
+	}
+	routes := cfg.PhoneMFA.PublicRoutes()
+	outRoutes := make([]string, len(routes))
+	for i, r := range routes {
+		outRoutes[i] = string(r)
+	}
+	return &PhoneMFAInfo{
+		Enabled:                 true,
+		Routes:                  outRoutes,
+		ConsentVersion:          cfg.PhoneMFA.ConsentVersion,
+		ConsentRetentionDays:    cfg.PhoneMFA.ConsentRetentionDays,
+		TermsURL:                cfg.PhoneMFA.TermsURL,
+		PrivacyURL:              cfg.PhoneMFA.PrivacyURL,
+		MobilePolicyURL:         cfg.PhoneMFA.MobilePolicyURL,
+		RecoverySupported:       true,
+		EnrollmentPolicyVersion: 1,
+	}
+}
+
+func resolveAttachmentEnvelopeVersions(chunkedAttachmentUpload bool, clientMinVersion string) []int {
+	if !chunkedAttachmentUpload {
+		return nil
+	}
+	configured, err := clientversion.Parse(clientMinVersion)
+	if err == nil && clientversion.Compare(configured,
+		clientversion.Version{Major: 0, Minor: 2, Patch: 44}) >= 0 {
+		return []int{2, 3}
+	}
+	return []int{2}
 }
 
 func activityHistorySupported(cfg *config.Config) *bool {

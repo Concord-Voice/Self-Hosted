@@ -1576,29 +1576,15 @@ func NewRouter(
 	stepUpPasswordHandler := stepup.NewPasswordTokenHandler(db, authHandler, redis, log)
 	stepUpPasswordHandler.SetSecurityEvents(securityEvents)
 	clientConfigHandler := clientconfig.NewHandler(cfg, liveSpa, log)
-	serverCapabilitiesHandler := servercapabilities.NewHandler(cfg)
 	pageCodec := collection.NewCodec(cfg.JWTSecret)
-	serverCapabilitiesHandler.SetCollectionPagesV1(pageCodec != nil)
-	// Mirrors the registration condition of the chunked upload session routes
-	// EXACTLY: they are registered only when mediaHandler is non-nil, and every
-	// one of them answers 503 when the session Redis is nil. Advertising the
-	// capability on any weaker condition tells the client to take a path that
-	// cannot complete -- and the client believes it, because a capability is
-	// the only evidence it has.
-	serverCapabilitiesHandler.SetChunkedAttachmentUpload(mediaHandler != nil && redis != nil)
-	// #3454: the same predicate the boot guard above enforced, so the
-	// capability can never advertise a gate the guard would not have admitted.
-	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
-		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "")
-	serviceDescriptorHandler := buildServiceDescriptorHandler(
-		cfg, db, dependencies.ServiceID,
-		mediaHandler != nil && redis != nil,
+	serverCapabilitiesHandler, serviceDescriptorHandler := buildDiscoveryHandlers(
+		cfg, db, redis, dependencies.ServiceID,
+		pageCodec != nil,
+		mediaHandler != nil,
 		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "",
+		memberManagementReady,
 		log,
 	)
-	if memberManagementReady {
-		serverCapabilitiesHandler.SetMemberManagement(1)
-	}
 	updatesHandler := updates.NewHandler(cfg, log)
 	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
@@ -4279,12 +4265,45 @@ func pilotTicketHandlers(
 	return handlers
 }
 
+func buildDiscoveryHandlers(
+	cfg *config.Config,
+	db *sql.DB,
+	redisClient *redis.Client,
+	serviceID uuid.UUID,
+	collectionPagesV1, mediaAvailable, mfaEnforcedDangerous, memberManagementReady bool,
+	log *logger.Logger,
+) (*servercapabilities.Handler, *servicedescriptor.Handler) {
+	// Mirrors the registration condition of the chunked upload session routes
+	// EXACTLY: they are registered only when mediaHandler is non-nil, and every
+	// one of them answers 503 when the session Redis is nil. Advertising the
+	// capability on any weaker condition tells the client to take a path that
+	// cannot complete -- and the client believes it, because a capability is
+	// the only evidence it has.
+	chunkedAttachmentUpload := mediaAvailable && redisClient != nil
+
+	capabilitiesHandler := servercapabilities.NewHandler(cfg)
+	capabilitiesHandler.SetCollectionPagesV1(collectionPagesV1)
+	capabilitiesHandler.SetChunkedAttachmentUpload(chunkedAttachmentUpload)
+	// #3454: the same predicate the boot guard above enforced, so the
+	// capability can never advertise a gate the guard would not have admitted.
+	capabilitiesHandler.SetMFAEnforcedDangerousActions(mfaEnforcedDangerous)
+	if memberManagementReady {
+		capabilitiesHandler.SetMemberManagement(1)
+	}
+
+	descriptorHandler := buildServiceDescriptorHandler(
+		cfg, db, serviceID,
+		chunkedAttachmentUpload, mfaEnforcedDangerous,
+		log,
+	)
+	return capabilitiesHandler, descriptorHandler
+}
+
 func buildServiceDescriptorHandler(
 	cfg *config.Config,
 	db *sql.DB,
 	serviceID uuid.UUID,
-	chunkedAttachmentUpload bool,
-	mfaEnforcedDangerousActions bool,
+	chunkedAttachmentUpload, mfaEnforcedDangerousActions bool,
 	log *logger.Logger,
 ) *servicedescriptor.Handler {
 	if serviceID == uuid.Nil && db != nil {
