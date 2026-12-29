@@ -80,6 +80,11 @@ func TestAgeReenableValidation(t *testing.T) {
 	assert.False(t, admin.ValidateAgeReenableTicketRef("has space"))
 	assert.False(t, admin.ValidateAgeReenableTicketRef(strings.Repeat("a", 65)))
 	assert.False(t, admin.ValidateAgeReenableTicketRef("user@example.com"))
+
+	userA := uuid.New()
+	userB := uuid.New()
+	assert.Equal(t, "reenable_age_account:"+userA.String(), admin.AgeReenableStepUpActionForTest(userA))
+	assert.NotEqual(t, admin.AgeReenableStepUpActionForTest(userA), admin.AgeReenableStepUpActionForTest(userB))
 }
 
 func TestReenableAgeAccount_HappyPathAndAudit(t *testing.T) {

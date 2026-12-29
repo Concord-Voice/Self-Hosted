@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
@@ -89,6 +90,11 @@ func RunAdminCtlWithWriterForTest(ctx context.Context, db *sql.DB, rdb *redis.Cl
 // UseServerAgentForTest points the handler's Server area at a test socket.
 func UseServerAgentForTest(h *Handler, sock string) {
 	h.server.agent = unixClient(sock)
+}
+
+// AgeReenableStepUpActionForTest exposes the per-user step-up action binding (#62).
+func AgeReenableStepUpActionForTest(targetID uuid.UUID) string {
+	return ageReenableStepUpAction(targetID)
 }
 
 // RunAdminCtlWithStderrForTest is RunAdminCtlForTest with the operator-facing

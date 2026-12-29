@@ -58,6 +58,7 @@ var (
 	ErrAgeReenableNotAgeDisabled = errors.New("age re-enable: account is not age-disabled")
 	// ErrAgeReenableRedisUnavailable is returned when Redis cannot be checked for a stale denylist key.
 	ErrAgeReenableRedisUnavailable = errors.New("age re-enable: redis unavailable")
+	errCheckStaleDenylist          = errors.New("age re-enable: check stale denylist")
 )
 
 var (
@@ -168,10 +169,82 @@ func checkUserDisabledKeyExists(ctx context.Context, rdb *redis.Client, userID u
 	return n > 0, nil
 }
 
-func clearUserDisabledKey(ctx context.Context, rdb *redis.Client, userID uuid.UUID) error {
+func clearUserDisabledKeyAndVerify(
+	ctx context.Context,
+	audit *AuditLog,
+	rdb *redis.Client,
+	log *logger.Logger,
+	userID uuid.UUID,
+) bool {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ageReenableRedisDelTimeout)
 	defer cancel()
-	return rdb.Del(cleanupCtx, middleware.UserDisabledKey(userID.String())).Err()
+	key := middleware.UserDisabledKey(userID.String())
+	if delErr := rdb.Del(cleanupCtx, key).Err(); delErr != nil {
+		if log != nil {
+			log.Warn("admin age re-enable denylist cleanup failed", "user_id", userID.String(), "error", delErr)
+		}
+		return false
+	}
+	var stillDisabled bool
+	queryErr := audit.db.QueryRowContext(cleanupCtx, `SELECT disabled FROM users WHERE id = $1`, userID).Scan(&stillDisabled)
+	if queryErr != nil {
+		if log != nil {
+			log.Warn("admin age re-enable post-del verification failed", "user_id", userID.String(), "error", queryErr)
+		}
+		return true
+	}
+	if stillDisabled {
+		if setErr := rdb.Set(cleanupCtx, key, "1", 0).Err(); setErr != nil && log != nil {
+			log.Warn("admin age re-enable denylist restore failed", "user_id", userID.String(), "error", setErr)
+		}
+		return false
+	}
+	return true
+}
+
+func loadAndGuardUserForReenableTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	userID uuid.UUID,
+) (bool, sql.NullString, error) {
+	barrier, err := loginfamily.AcquireWriterBarrierTx(ctx, tx)
+	if err != nil {
+		return false, sql.NullString{}, err
+	}
+	if _, err = loginfamily.LockUsersTx(ctx, tx, barrier, []uuid.UUID{userID}, loginfamily.UserNoKeyUpdate); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, sql.NullString{}, &ageReenableRefusal{
+				err: ErrAgeReenableUserNotFound, auditResult: AuditDenied, auditReason: denialReasonUserNotFound,
+			}
+		}
+		return false, sql.NullString{}, err
+	}
+	var disabled bool
+	var disabledReason sql.NullString
+	if err = tx.QueryRowContext(ctx,
+		`SELECT disabled, disabled_reason FROM users WHERE id = $1`,
+		userID,
+	).Scan(&disabled, &disabledReason); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, sql.NullString{}, &ageReenableRefusal{
+				err: ErrAgeReenableUserNotFound, auditResult: AuditDenied, auditReason: denialReasonUserNotFound,
+			}
+		}
+		return false, sql.NullString{}, err
+	}
+	var hasErasureJob bool
+	if err = tx.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM account_erasure_jobs WHERE user_id = $1)`,
+		userID,
+	).Scan(&hasErasureJob); err != nil {
+		return false, sql.NullString{}, err
+	}
+	if hasErasureJob {
+		return false, sql.NullString{}, &ageReenableRefusal{
+			err: ErrAgeReenableNotAgeDisabled, auditResult: AuditDenied, auditReason: denialReasonErasureQueued,
+		}
+	}
+	return disabled, disabledReason, nil
 }
 
 type ageReenableRefusal struct {
@@ -186,75 +259,21 @@ func (e *ageReenableRefusal) Unwrap() error { return e.err }
 func applyAgeReenableTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	rdb *redis.Client,
 	req AgeReenableRequest,
 	ev *AuditEvent,
-) (bool, bool, error) {
-	barrier, err := loginfamily.AcquireWriterBarrierTx(ctx, tx)
+) (bool, error) {
+	disabled, disabledReason, err := loadAndGuardUserForReenableTx(ctx, tx, req.UserID)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
-	if _, err = loginfamily.LockUsersTx(ctx, tx, barrier, []uuid.UUID{req.UserID}, loginfamily.UserNoKeyUpdate); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, false, &ageReenableRefusal{
-				err: ErrAgeReenableUserNotFound, auditResult: AuditDenied, auditReason: denialReasonUserNotFound,
-			}
-		}
-		return false, false, err
-	}
-
-	var disabled bool
-	var disabledReason sql.NullString
-	if err = tx.QueryRowContext(ctx,
-		`SELECT disabled, disabled_reason FROM users WHERE id = $1`,
-		req.UserID,
-	).Scan(&disabled, &disabledReason); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, false, &ageReenableRefusal{
-				err: ErrAgeReenableUserNotFound, auditResult: AuditDenied, auditReason: denialReasonUserNotFound,
-			}
-		}
-		return false, false, err
-	}
-
-	var hasErasureJob bool
-	if err = tx.QueryRowContext(ctx,
-		`SELECT EXISTS (SELECT 1 FROM account_erasure_jobs WHERE user_id = $1)`,
-		req.UserID,
-	).Scan(&hasErasureJob); err != nil {
-		return false, false, err
-	}
-	if hasErasureJob {
-		return false, false, &ageReenableRefusal{
-			err: ErrAgeReenableNotAgeDisabled, auditResult: AuditDenied, auditReason: denialReasonErasureQueued,
-		}
-	}
-
-	detail := baseAgeReenableDetail(req)
 	if !disabled {
-		exists, redisErr := checkUserDisabledKeyExists(ctx, rdb, req.UserID)
-		if redisErr != nil {
-			return false, false, &ageReenableRefusal{
-				err: ErrAgeReenableRedisUnavailable, auditResult: AuditFailure, auditReason: denialReasonDenylistCheck,
-			}
-		}
-		if !exists {
-			return false, false, &ageReenableRefusal{
-				err: ErrAgeReenableNotAgeDisabled, auditResult: AuditDenied, auditReason: denialReasonNotDisabled,
-			}
-		}
-		detail[detailAction] = actionStaleDenylistCleared
-		detail[detailPreviousRecordCleared] = false
-		ev.Detail = detail
-		return true, false, nil
+		return false, errCheckStaleDenylist
 	}
-
 	if !disabledReason.Valid || disabledReason.String != disabledReasonAgeVerification {
-		return false, false, &ageReenableRefusal{
+		return false, &ageReenableRefusal{
 			err: ErrAgeReenableNotAgeDisabled, auditResult: AuditDenied, auditReason: denialReasonNotAgeDisabled,
 		}
 	}
-
 	res, err := tx.ExecContext(ctx, `
 		UPDATE users
 		SET disabled = FALSE, disabled_reason = NULL, disabled_at = NULL
@@ -264,43 +283,108 @@ func applyAgeReenableTx(
 		req.UserID, disabledReasonAgeVerification,
 	)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 	if affected != 1 {
-		return false, false, &ageReenableRefusal{
+		return false, &ageReenableRefusal{
 			err: ErrAgeReenableNotAgeDisabled, auditResult: AuditDenied, auditReason: denialReasonNotAgeDisabled,
 		}
 	}
-
 	delRes, err := tx.ExecContext(ctx,
 		`DELETE FROM age_verification_records WHERE user_id = $1`,
 		req.UserID,
 	)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 	delRows, err := delRes.RowsAffected()
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 	previousCleared := delRows > 0
+	detail := baseAgeReenableDetail(req)
 	detail[detailPreviousRecordCleared] = previousCleared
 	ev.Detail = detail
-	return false, previousCleared, nil
+	return previousCleared, nil
+}
+
+func confirmEnabledNoErasureTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	req AgeReenableRequest,
+	ev *AuditEvent,
+) error {
+	disabled, _, err := loadAndGuardUserForReenableTx(ctx, tx, req.UserID)
+	if err != nil {
+		return err
+	}
+	if disabled {
+		return &ageReenableRefusal{
+			err: ErrAgeReenableNotAgeDisabled, auditResult: AuditDenied, auditReason: denialReasonNotAgeDisabled,
+		}
+	}
+	detail := baseAgeReenableDetail(req)
+	detail[detailAction] = actionStaleDenylistCleared
+	detail[detailPreviousRecordCleared] = false
+	ev.Detail = detail
+	return nil
+}
+
+func handleStaleDenylistPath(
+	ctx context.Context,
+	audit *AuditLog,
+	rdb *redis.Client,
+	log *logger.Logger,
+	req AgeReenableRequest,
+) (AgeReenableResult, error) {
+	exists, redisErr := checkUserDisabledKeyExists(ctx, rdb, req.UserID)
+	if redisErr != nil {
+		auditAgeReenableRefusal(ctx, audit, log, req, AuditFailure, denialReasonDenylistCheck)
+		return AgeReenableResult{}, ErrAgeReenableRedisUnavailable
+	}
+	if !exists {
+		auditAgeReenableRefusal(ctx, audit, log, req, AuditDenied, denialReasonNotDisabled)
+		return AgeReenableResult{}, ErrAgeReenableNotAgeDisabled
+	}
+	err := audit.WriteWith(ctx, AuditEvent{
+		AdminID:   req.AdminID,
+		Actor:     req.Actor,
+		EventType: EventAgeAccountReenabled,
+		Result:    AuditSuccess,
+		SourceRef: req.SourceRef,
+		Detail:    baseAgeReenableDetail(req),
+	}, func(tx *sql.Tx, ev *AuditEvent) error {
+		return confirmEnabledNoErasureTx(ctx, tx, req, ev)
+	})
+	if err != nil {
+		var refusal *ageReenableRefusal
+		if errors.As(err, &refusal) {
+			auditAgeReenableRefusal(ctx, audit, log, req, refusal.auditResult, refusal.auditReason)
+			return AgeReenableResult{}, refusal.err
+		}
+		return AgeReenableResult{}, err
+	}
+	return AgeReenableResult{
+		UserID:          req.UserID,
+		Reenabled:       true,
+		AlreadyEnabled:  true,
+		DenylistCleared: clearUserDisabledKeyAndVerify(ctx, audit, rdb, log, req.UserID),
+	}, nil
 }
 
 // ReenableAgeAccount atomically clears users.disabled* (strictly when
 // disabled_reason='age_verification' and no account_erasure_jobs row exists),
 // deletes age_verification_records so the user returns to unverified, commits an
 // append-only admin_audit_log entry via AuditLog.WriteWith, and synchronously
-// removes user_disabled:<id> from Redis post-commit.
+// removes user_disabled:<id> from Redis post-commit (re-verifying disabled=FALSE
+// afterward to avoid clearing a concurrent re-disable).
 //
 // If Redis DEL fails post-commit, DenylistCleared is false; retrying the call
-// triggers the self-healing stale-denylist path.
+// triggers the self-healing stale-denylist path outside the DB lock.
 func ReenableAgeAccount(
 	ctx context.Context,
 	audit *AuditLog,
@@ -314,7 +398,6 @@ func ReenableAgeAccount(
 		return AgeReenableResult{}, err
 	}
 
-	var alreadyEnabled bool
 	var previousRecordCleared bool
 	err := audit.WriteWith(ctx, AuditEvent{
 		AdminID:   req.AdminID,
@@ -325,9 +408,12 @@ func ReenableAgeAccount(
 		Detail:    baseAgeReenableDetail(req),
 	}, func(tx *sql.Tx, ev *AuditEvent) error {
 		var txErr error
-		alreadyEnabled, previousRecordCleared, txErr = applyAgeReenableTx(ctx, tx, rdb, req, ev)
+		previousRecordCleared, txErr = applyAgeReenableTx(ctx, tx, req, ev)
 		return txErr
 	})
+	if errors.Is(err, errCheckStaleDenylist) {
+		return handleStaleDenylistPath(ctx, audit, rdb, log, req)
+	}
 	if err != nil {
 		var refusal *ageReenableRefusal
 		if errors.As(err, &refusal) {
@@ -337,19 +423,10 @@ func ReenableAgeAccount(
 		return AgeReenableResult{}, err
 	}
 
-	out := AgeReenableResult{
+	return AgeReenableResult{
 		UserID:                req.UserID,
 		Reenabled:             true,
-		AlreadyEnabled:        alreadyEnabled,
 		PreviousRecordCleared: previousRecordCleared,
-	}
-	if delErr := clearUserDisabledKey(ctx, rdb, req.UserID); delErr != nil {
-		if log != nil {
-			log.Warn("admin age re-enable denylist cleanup failed", "user_id", req.UserID.String(), "error", delErr)
-		}
-		out.DenylistCleared = false
-		return out, nil
-	}
-	out.DenylistCleared = true
-	return out, nil
+		DenylistCleared:       clearUserDisabledKeyAndVerify(ctx, audit, rdb, log, req.UserID),
+	}, nil
 }

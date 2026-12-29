@@ -46,15 +46,19 @@ func (h *Handler) auditAgeReenableStepUp(ctx context.Context, adminID, targetUse
 	}
 }
 
+func ageReenableStepUpAction(targetID uuid.UUID) string {
+	return actionReenableAgeAccount + ":" + targetID.String()
+}
+
 // AgeReenableStepUpBegin issues a short-lived WebAuthn step-up handle bound to
-// (admin, session, reenable_age_account).
+// (admin, session, reenable_age_account:<target_user_id>).
 func (h *Handler) AgeReenableStepUpBegin(c *gin.Context) {
 	targetID, ok := parseTargetUserUUID(c)
 	if !ok {
 		return
 	}
 	adminID := c.GetString(adminIDContextKey)
-	h.beginAdminStepUp(c, actionReenableAgeAccount, func(ctx context.Context, result, reason string) {
+	h.beginAdminStepUp(c, ageReenableStepUpAction(targetID), func(ctx context.Context, result, reason string) {
 		h.auditAgeReenableStepUp(ctx, adminID, targetID.String(), result, reason)
 	})
 }
@@ -68,7 +72,7 @@ func (h *Handler) requireAgeReenableStepUp(c *gin.Context, targetID uuid.UUID, p
 		return false
 	}
 	adminSession := c.GetString(adminSessionContextKey)
-	refusal := h.redeemAdminStepUp(ctx, adminID, adminSession, actionReenableAgeAccount, proof.Handle, proof.Assertion)
+	refusal := h.redeemAdminStepUp(ctx, adminID, adminSession, ageReenableStepUpAction(targetID), proof.Handle, proof.Assertion)
 	if refusal == nil {
 		return true
 	}
@@ -92,7 +96,7 @@ func (h *Handler) ReenableAgeAccount(c *gin.Context) {
 	}
 	var req ageReenableHTTPRequest
 	if err := decodeStrict(c, &req, maxAgeReenableBody); err != nil {
-		h.log.Warn("admin age re-enable body refused", "admin_id", c.GetString(adminIDContextKey), "user_id", targetID.String(), "error", err)
+		h.log.Warn("admin age re-enable body refused", "admin_id", c.GetString(adminIDContextKey), "user_id", targetID.String(), "reason", "decode_failed")
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request"})
 		return
 	}
