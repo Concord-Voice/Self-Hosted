@@ -89,10 +89,16 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000277)
+## Existing Migrations (000001–000278)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
+
+### Self-hosted service identity
+
+| # | Name | Tables/Changes |
+| --- | --- | --- |
+| 000278 | server_identity_public_service_id | Adds immutable `server_identity.public_service_id` UUID for pre-auth `GET /api/v1/service/descriptor` identity negotiation (#112). Down migration refuses while any `server_identity` row exists unless `concord.allow_destructive_service_identity_rollback = 'on'`. |
 
 ### Voice lifecycle
 
