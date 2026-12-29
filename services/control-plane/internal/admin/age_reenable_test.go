@@ -142,8 +142,12 @@ func TestReenableAgeAccount_HappyPathAndAudit(t *testing.T) {
 		ORDER BY ts DESC LIMIT 1`, userID.String()).Scan(&eventType, &result, &detail))
 	assert.Equal(t, admin.EventAgeAccountReenabled, eventType)
 	assert.Equal(t, admin.AuditSuccess, result)
-	assert.Contains(t, string(detail), `"reason":"aged_in"`)
-	assert.Contains(t, string(detail), `"ticket_ref":"SUP-42"`)
+	var detailMap map[string]any
+	require.NoError(t, json.Unmarshal(detail, &detailMap))
+	assert.Equal(t, "aged_in", detailMap["reason"])
+	assert.Equal(t, "SUP-42", detailMap["ticket_ref"])
+	assert.Equal(t, userID.String(), detailMap["target_user_id"])
+	assert.Equal(t, true, detailMap["previous_record_cleared"])
 	assert.NotContains(t, string(detail), "@example.test")
 
 	require.NotEmpty(t, events.events)

@@ -5,6 +5,12 @@ package age
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
@@ -17,6 +23,37 @@ import (
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
+
+func signV2Body(t *testing.T, key *rsa.PrivateKey, c Claim) string {
+	t.Helper()
+	msg, err := c.CanonicalBytes()
+	require.NoError(t, err)
+	h := sha256.Sum256(msg)
+	sig, err := rsa.SignPSS(rand.Reader, key, crypto.SHA256, h[:], &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
+	require.NoError(t, err)
+	body := map[string]any{
+		"canonical_version":       c.CanonicalVersion,
+		"valid_age":               c.ValidAge,
+		"nsfw_auth":               c.NSFWAuth,
+		"jurisdiction_obligation": c.JurisdictionObligation,
+		"obligation_sources":      c.ObligationSources,
+		"confidence":              c.Confidence,
+		"conflict_flag":           c.ConflictFlag,
+		"claim_kind":              c.ClaimKind,
+		"assurance_provider":      c.AssuranceProvider,
+		"assured_date":            c.AssuredDate,
+		"assurance_sub_hash":      c.AssuranceSubHash,
+		"attestation_date":        c.AttestationDate,
+		"nonce":                   c.Nonce,
+		"timestamp":               c.Timestamp,
+		"key_version":             c.KeyVersion,
+		"client_version":          c.ClientVersion,
+		"signature":               base64.StdEncoding.EncodeToString(sig),
+	}
+	b, err := json.Marshal(body)
+	require.NoError(t, err)
+	return string(b)
+}
 
 // TestAgeReenable_RoundTripClearsPrecedence proves that re-enabling an
 // age-disabled user via admin.ReenableAgeAccount returns GET /api/v1/age/status
@@ -53,7 +90,7 @@ func TestAgeReenable_RoundTripClearsPrecedence(t *testing.T) {
 	underage.Confidence = ConfidenceHigh
 	underage.ObligationSources = []string{"sso"}
 
-	w := env.submit(t, env.signBody(t, underage, nil))
+	w := env.submit(t, signV2Body(t, env.key, underage))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.True(t, env.userDisabled(t))
 
