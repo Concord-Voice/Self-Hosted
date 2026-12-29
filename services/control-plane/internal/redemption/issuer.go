@@ -111,23 +111,29 @@ func (i *Issuer) normalizeAndValidateSpec(spec IssueSpec) (IssueSpec, error) {
 			return IssueSpec{}, errIssuePlanUnknown
 		}
 	}
+	return normalizeAndValidateLimits(spec)
+}
+
+func normalizeAndValidateLimits(spec IssueSpec) (IssueSpec, error) {
 	if spec.SingleUse {
 		if spec.MaxRedeems == nil {
 			one := 1
 			spec.MaxRedeems = &one
-		} else if *spec.MaxRedeems != 1 {
+			return spec, nil
+		}
+		if *spec.MaxRedeems != 1 {
 			return IssueSpec{}, errIssueSingleUseMaxRedeems
 		}
-	} else {
-		if spec.MaxRedeems != nil && *spec.MaxRedeems < 1 {
-			return IssueSpec{}, errIssueMaxRedeemsInvalid
-		}
-		// Unlimited promo (MaxRedeems nil AND not single-use) MUST carry a hard
-		// expiry (spec §5) — an unlimited, never-expiring code is an unbounded
-		// liability.
-		if spec.MaxRedeems == nil && spec.ExpiresAt == nil {
-			return IssueSpec{}, errIssuePromoNoExpiry
-		}
+		return spec, nil
+	}
+	if spec.MaxRedeems != nil && *spec.MaxRedeems < 1 {
+		return IssueSpec{}, errIssueMaxRedeemsInvalid
+	}
+	// Unlimited promo (MaxRedeems nil AND not single-use) MUST carry a hard
+	// expiry (spec §5) — an unlimited, never-expiring code is an unbounded
+	// liability.
+	if spec.MaxRedeems == nil && spec.ExpiresAt == nil {
+		return IssueSpec{}, errIssuePromoNoExpiry
 	}
 	return spec, nil
 }

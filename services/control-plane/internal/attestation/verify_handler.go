@@ -58,19 +58,8 @@ func (h *Handler) Verify(c *gin.Context, ttl time.Duration) {
 // Returns the session ID + parsed payload on success.
 // On any failure writes the appropriate 4xx response and returns ok=false.
 func (h *Handler) parseVerifyRequest(c *gin.Context) (string, VerifyPayload, bool) {
-	userID := c.GetString("user_id")
-	sessionID := c.GetString("session_id")
-	if userID == "" || sessionID == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "auth required"})
-		return "", VerifyPayload{}, false
-	}
-	hdrSID := c.GetHeader("X-Session-ID")
-	if hdrSID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "X-Session-ID required"})
-		return "", VerifyPayload{}, false
-	}
-	if subtle.ConstantTimeCompare([]byte(sessionID), []byte(hdrSID)) != 1 {
-		c.JSON(http.StatusForbidden, gin.H{"error": "X-Session-ID does not match the access token"})
+	sessionID, ok := validateVerifySession(c)
+	if !ok {
 		return "", VerifyPayload{}, false
 	}
 
@@ -86,68 +75,100 @@ func (h *Handler) parseVerifyRequest(c *gin.Context) (string, VerifyPayload, boo
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return "", VerifyPayload{}, false
 	}
+
+	if msg, ok := validateVerifyPayloadFields(p); !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return "", VerifyPayload{}, false
+	}
+	if msg, ok := normalizeVerifyMachineID(c, &p); !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return "", VerifyPayload{}, false
+	}
+	return sessionID, p, true
+}
+
+func validateVerifySession(c *gin.Context) (string, bool) {
+	userID := c.GetString("user_id")
+	sessionID := c.GetString("session_id")
+	if userID == "" || sessionID == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "auth required"})
+		return "", false
+	}
+	hdrSID := c.GetHeader("X-Session-ID")
+	if hdrSID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "X-Session-ID required"})
+		return "", false
+	}
+	if subtle.ConstantTimeCompare([]byte(sessionID), []byte(hdrSID)) != 1 {
+		c.JSON(http.StatusForbidden, gin.H{"error": "X-Session-ID does not match the access token"})
+		return "", false
+	}
+	return sessionID, true
+}
+
+func validateVerifyPayloadFields(p VerifyPayload) (string, bool) {
 	// Re-parse via ParsePlatform: gin's JSON unbinder happily casts any string
 	// to Platform (the type's underlying kind is `string`), so trust-boundary
 	// validation must happen here. ParsePlatform combines the cast + Valid()
 	// check into one audited step — see types.go ParsePlatform docs.
 	if _, err := ParsePlatform(string(p.Platform)); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid platform"})
-		return "", VerifyPayload{}, false
+		return "invalid platform", false
 	}
 	if len(p.Version) > MaxVersionBytes {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid version"})
-		return "", VerifyPayload{}, false
+		return "invalid version", false
 	}
 	if p.Platform == PlatformIOS {
 		if len(p.SpaVersion) > MaxSpaVersionBytes || len(p.SpaHash) > MaxHashBytes || len(p.CertHash) > MaxHashBytes {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid attestation field length"})
-			return "", VerifyPayload{}, false
+			return "invalid attestation field length", false
 		}
-	} else {
-		if !verifyVersionPattern.MatchString(p.Version) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid version"})
-			return "", VerifyPayload{}, false
-		}
-		// Signal 3 inputs are required everywhere but ios, which proves itself
-		// with App Attest instead (D17).
-		if p.SpaVersion == "" || p.SpaHash == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "spa_version and spa_hash are required"})
-			return "", VerifyPayload{}, false
-		}
-		if !verifySpaVersionPattern.MatchString(p.SpaVersion) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid spa_version"})
-			return "", VerifyPayload{}, false
-		}
-		if len(p.SpaHash) > MaxHashBytes {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid spa_hash"})
-			return "", VerifyPayload{}, false
-		}
-		if len(p.CertHash) > MaxHashBytes {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid cert_hash"})
-			return "", VerifyPayload{}, false
-		}
+		return "", true
 	}
+	return validateNonIOSVerifyFields(p)
+}
+
+func validateNonIOSVerifyFields(p VerifyPayload) (string, bool) {
+	if !verifyVersionPattern.MatchString(p.Version) {
+		return "invalid version", false
+	}
+	// Signal 3 inputs are required everywhere but ios, which proves itself
+	// with App Attest instead (D17).
+	if p.SpaVersion == "" || p.SpaHash == "" {
+		return "spa_version and spa_hash are required", false
+	}
+	if !verifySpaVersionPattern.MatchString(p.SpaVersion) {
+		return "invalid spa_version", false
+	}
+	if len(p.SpaHash) > MaxHashBytes {
+		return "invalid spa_hash", false
+	}
+	if len(p.CertHash) > MaxHashBytes {
+		return "invalid cert_hash", false
+	}
+	return "", true
+}
+
+func normalizeVerifyMachineID(c *gin.Context, p *VerifyPayload) (string, bool) {
 	if p.Platform == PlatformWeb {
 		if p.MachineID != "" || c.GetHeader("X-Machine-Id") != "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "machine_id is not allowed for web platform"})
-			return "", VerifyPayload{}, false
+			return "machine_id is not allowed for web platform", false
 		}
-	} else if p.MachineID != "" {
-		canonBody, ok := CanonicalMachineID(p.MachineID)
-		if !ok {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid machine_id"})
-			return "", VerifyPayload{}, false
-		}
-		if hdrMID := c.GetHeader("X-Machine-Id"); hdrMID != "" {
-			canonHdr, ok := CanonicalMachineID(hdrMID)
-			if !ok || subtle.ConstantTimeCompare([]byte(canonBody), []byte(canonHdr)) != 1 {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "X-Machine-Id does not match machine_id"})
-				return "", VerifyPayload{}, false
-			}
-		}
-		p.MachineID = canonBody
+		return "", true
 	}
-	return sessionID, p, true
+	if p.MachineID == "" {
+		return "", true
+	}
+	canonBody, ok := CanonicalMachineID(p.MachineID)
+	if !ok {
+		return "invalid machine_id", false
+	}
+	if hdrMID := c.GetHeader("X-Machine-Id"); hdrMID != "" {
+		canonHdr, ok := CanonicalMachineID(hdrMID)
+		if !ok || subtle.ConstantTimeCompare([]byte(canonBody), []byte(canonHdr)) != 1 {
+			return "X-Machine-Id does not match machine_id", false
+		}
+	}
+	p.MachineID = canonBody
+	return "", true
 }
 
 // checkVerifySignals applies the three attestation signals against the cache:
