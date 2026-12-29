@@ -2,8 +2,9 @@ package attestation
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"net/http"
 	"time"
 
@@ -58,20 +59,30 @@ func (h *Handler) Verify(c *gin.Context, ttl time.Duration) {
 // On any failure writes the appropriate 4xx response and returns ok=false.
 func (h *Handler) parseVerifyRequest(c *gin.Context) (string, VerifyPayload, bool) {
 	userID := c.GetString("user_id")
-	if userID == "" {
+	sessionID := c.GetString("session_id")
+	if userID == "" || sessionID == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "auth required"})
 		return "", VerifyPayload{}, false
 	}
-	sessionID := c.GetHeader("X-Session-ID")
-	if sessionID == "" {
+	hdrSID := c.GetHeader("X-Session-ID")
+	if hdrSID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "X-Session-ID required"})
 		return "", VerifyPayload{}, false
 	}
+	if subtle.ConstantTimeCompare([]byte(sessionID), []byte(hdrSID)) != 1 {
+		c.JSON(http.StatusForbidden, gin.H{"error": "X-Session-ID does not match the access token"})
+		return "", VerifyPayload{}, false
+	}
 
-	// RT-F3: an App Attest object is a few KB; cap the body before decoding.
+	// Cap the request body before decoding.
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, MaxVerifyBodyBytes)
 	var p VerifyPayload
 	if err := c.ShouldBindJSON(&p); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return "", VerifyPayload{}, false
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return "", VerifyPayload{}, false
 	}
@@ -83,11 +94,58 @@ func (h *Handler) parseVerifyRequest(c *gin.Context) (string, VerifyPayload, boo
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid platform"})
 		return "", VerifyPayload{}, false
 	}
-	// Signal 3 inputs are required everywhere but ios, which proves itself
-	// with App Attest instead (D17).
-	if p.Platform != PlatformIOS && (p.SpaVersion == "" || p.SpaHash == "") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "spa_version and spa_hash are required"})
+	if len(p.Version) > MaxVersionBytes {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid version"})
 		return "", VerifyPayload{}, false
+	}
+	if p.Platform == PlatformIOS {
+		if len(p.SpaVersion) > MaxSpaVersionBytes || len(p.SpaHash) > MaxHashBytes || len(p.CertHash) > MaxHashBytes {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid attestation field length"})
+			return "", VerifyPayload{}, false
+		}
+	} else {
+		if !verifyVersionPattern.MatchString(p.Version) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid version"})
+			return "", VerifyPayload{}, false
+		}
+		// Signal 3 inputs are required everywhere but ios, which proves itself
+		// with App Attest instead (D17).
+		if p.SpaVersion == "" || p.SpaHash == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "spa_version and spa_hash are required"})
+			return "", VerifyPayload{}, false
+		}
+		if !verifySpaVersionPattern.MatchString(p.SpaVersion) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid spa_version"})
+			return "", VerifyPayload{}, false
+		}
+		if len(p.SpaHash) > MaxHashBytes {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid spa_hash"})
+			return "", VerifyPayload{}, false
+		}
+		if len(p.CertHash) > MaxHashBytes {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid cert_hash"})
+			return "", VerifyPayload{}, false
+		}
+	}
+	if p.Platform == PlatformWeb {
+		if p.MachineID != "" || c.GetHeader("X-Machine-Id") != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "machine_id is not allowed for web platform"})
+			return "", VerifyPayload{}, false
+		}
+	} else if p.MachineID != "" {
+		canonBody, ok := CanonicalMachineID(p.MachineID)
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid machine_id"})
+			return "", VerifyPayload{}, false
+		}
+		if hdrMID := c.GetHeader("X-Machine-Id"); hdrMID != "" {
+			canonHdr, ok := CanonicalMachineID(hdrMID)
+			if !ok || subtle.ConstantTimeCompare([]byte(canonBody), []byte(canonHdr)) != 1 {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "X-Machine-Id does not match machine_id"})
+				return "", VerifyPayload{}, false
+			}
+		}
+		p.MachineID = canonBody
 	}
 	return sessionID, p, true
 }
@@ -144,10 +202,12 @@ func (h *Handler) checkVerifySignals(ctx context.Context, c *gin.Context, p Veri
 func (h *Handler) issueToken(ctx context.Context, c *gin.Context, sessionID string, p VerifyPayload, ttl time.Duration) {
 	token := uuid.NewString()
 	record := TokenRecord{
-		Token:      token,
-		Version:    p.Version,
-		SpaVersion: p.SpaVersion,
-		IssuedAt:   time.Now(),
+		Token:         token,
+		Version:       p.Version,
+		SpaVersion:    p.SpaVersion,
+		Platform:      p.Platform,
+		MachineIDHash: HashMachineID(p.MachineID),
+		IssuedAt:      time.Now(),
 		// CV-CAN-013: bind the token to the authenticated minting user. Stored
 		// as a SHA-256 digest (HashUserID), never the raw user_id, so the
 		// Redis record holds no direct user identifier.
@@ -167,7 +227,7 @@ func (h *Handler) issueToken(ctx context.Context, c *gin.Context, sessionID stri
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "attestation requires Redis"})
 		return
 	}
-	key := tokenKey(sessionID, p)
+	key := TokenKey(sessionID)
 	if err := h.rdb.Set(ctx, key, bs, ttl).Err(); err != nil {
 		// Fail-closed per D2.
 		h.emit(ctx, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable})
@@ -182,15 +242,6 @@ func (h *Handler) issueToken(ctx context.Context, c *gin.Context, sessionID stri
 		TTLSeconds:       int(ttl.Seconds()),
 		ExpiresAt:        time.Now().Add(ttl),
 	})
-}
-
-// tokenKey returns the Redis key for the token binding. Desktop platforms key
-// by (session, machine_id); web (no hardware fingerprint) keys by session only.
-func tokenKey(sessionID string, p VerifyPayload) string {
-	if p.Platform == PlatformWeb {
-		return fmt.Sprintf("attestation:%s:web", sessionID)
-	}
-	return fmt.Sprintf("attestation:%s:%s", sessionID, p.MachineID)
 }
 
 // reject emits a structured rejection log + 403 with the appropriate error code.

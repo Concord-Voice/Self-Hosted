@@ -32,13 +32,16 @@ type fakeOIDC struct {
 	acceptToken string
 	subject     string
 	err         error
+	calls       int
 }
 
 func (f *fakeOIDC) VerifySPA(_ context.Context, raw string) (string, error) {
+	f.calls++
 	return f.verify(raw)
 }
 
 func (f *fakeOIDC) VerifyBinary(_ context.Context, raw string) (string, error) {
+	f.calls++
 	return f.verify(raw)
 }
 
@@ -458,5 +461,104 @@ func TestPublishBinaryHandler_NoReleaseBinaryPlatform_400(t *testing.T) {
 		c, w := toGinPublishRequest(t, publishBinaryPath, publishBinaryBody("0.2.7", platform, testHashBinaryFoo), "Bearer valid")
 		h.PublishBinary(c)
 		require.Equal(t, http.StatusBadRequest, w.Code, platform)
+	}
+}
+
+func TestPublishHandlers_BearerOverMaxBytes_401BeforeVerifier(t *testing.T) {
+	oversizedBearer := "Bearer " + strings.Repeat("a", attestation.MaxOIDCBearerBytes+1)
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+		call func(*attestation.Handler, *gin.Context)
+	}{
+		{
+			name: "spa",
+			path: publishSPAPath,
+			body: publishSPABody("a1b2c3d", testHashHTML),
+			call: (*attestation.Handler).PublishSPA,
+		},
+		{
+			name: "binary",
+			path: publishBinaryPath,
+			body: publishBinaryBody("0.2.7", "macos", testHashBinaryFoo),
+			call: (*attestation.Handler).PublishBinary,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oidc := &fakeOIDC{acceptToken: "valid", subject: "ci"}
+			h := attestation.NewHandler(nil, nil, oidc, nil, nil, logger.New("development"))
+			c, w := toGinPublishRequest(t, tc.path, tc.body, oversizedBearer)
+			tc.call(h, c)
+			require.Equal(t, http.StatusUnauthorized, w.Code)
+			require.Equal(t, 0, oidc.calls, "oversized bearer must fail before invoking OIDC verifier")
+		})
+	}
+}
+
+func TestPublishHandlers_BodyOverMaxBytes_413(t *testing.T) {
+	oversizedField := strings.Repeat("a", attestation.MaxPublishBodyBytes+10)
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+		call func(*attestation.Handler, *gin.Context)
+	}{
+		{
+			name: "spa",
+			path: publishSPAPath,
+			body: `{"spa_version":"a1b2c3d","html_hash":"` + oversizedField + `"}`,
+			call: (*attestation.Handler).PublishSPA,
+		},
+		{
+			name: "binary",
+			path: publishBinaryPath,
+			body: `{"version":"0.2.7","platform":"macos","cert_hash":"` + oversizedField + `"}`,
+			call: (*attestation.Handler).PublishBinary,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oidc := &fakeOIDC{acceptToken: "valid", subject: "ci"}
+			h := attestation.NewHandler(nil, nil, oidc, nil, nil, logger.New("development"))
+			c, w := toGinPublishRequest(t, tc.path, tc.body, "Bearer valid")
+			tc.call(h, c)
+			require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+		})
+	}
+}
+
+func TestPublishSPAHandler_InvalidSpaVersion_400(t *testing.T) {
+	for _, badSpa := range []string{
+		strings.Repeat("a", attestation.MaxSpaVersionBytes+1),
+		"a1b2c3d+1",
+		"bad spa",
+		"1.0 <script>",
+	} {
+		t.Run(badSpa, func(t *testing.T) {
+			oidc := &fakeOIDC{acceptToken: "valid", subject: "ci"}
+			h := attestation.NewHandler(nil, nil, oidc, nil, nil, logger.New("development"))
+			c, w := toGinPublishRequest(t, publishSPAPath, publishSPABody(badSpa, testHashHTML), "Bearer valid")
+			h.PublishSPA(c)
+			require.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+		})
+	}
+}
+
+func TestPublishBinaryHandler_InvalidVersion_400(t *testing.T) {
+	for _, badVersion := range []string{
+		strings.Repeat("1", attestation.MaxVersionBytes+1),
+		"0.2.7 <script>",
+		"bad version",
+		"0.2.7/extra",
+	} {
+		t.Run(badVersion, func(t *testing.T) {
+			oidc := &fakeOIDC{acceptToken: "valid", subject: "ci"}
+			h := attestation.NewHandler(nil, nil, oidc, nil, nil, logger.New("development"))
+			c, w := toGinPublishRequest(t, publishBinaryPath, publishBinaryBody(badVersion, "macos", testHashBinaryFoo), "Bearer valid")
+			h.PublishBinary(c)
+			require.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+		})
 	}
 }

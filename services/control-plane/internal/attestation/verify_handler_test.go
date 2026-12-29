@@ -18,7 +18,13 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
-const testTokenTTL = 2 * time.Hour
+const (
+	testTokenTTL     = 2 * time.Hour
+	testSessionUUID1 = "00000000-0000-4000-8000-000000000001"
+	testSessionUUID2 = "00000000-0000-4000-8000-000000000002"
+	testMachineUUID1 = "11111111-1111-4111-8111-111111111111"
+	testMachineUUID2 = "11111111-1111-4111-8111-111111111112"
+)
 
 func newVerifyHandler(t *testing.T) (*attestation.Handler, *attestation.Repository, *attestation.Cache, func()) {
 	t.Helper()
@@ -58,6 +64,7 @@ func toGinVerifyRequest(t *testing.T, body string, userID, sessionID, machineID 
 	req.Header.Set("Content-Type", "application/json")
 	if sessionID != "" {
 		req.Header.Set("X-Session-ID", sessionID)
+		c.Set("session_id", sessionID)
 	}
 	if machineID != "" {
 		req.Header.Set("X-Machine-Id", machineID)
@@ -85,8 +92,8 @@ func TestVerifyHandler_Desktop_HappyPath(t *testing.T) {
 	seedRegistry(t, repo, "0.2.7", "sha256:bin", "a1b2c3d", "sha256:html")
 	require.NoError(t, cache.Hydrate(context.Background()))
 
-	body := verifyBody("0.2.7", "macos", "sha256:bin", "m-abc", "a1b2c3d", "sha256:html")
-	c, w := toGinVerifyRequest(t, body, "user-1", "s-123", "m-abc")
+	body := verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:html")
+	c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, testMachineUUID1)
 	h.Verify(c, testTokenTTL)
 
 	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
@@ -104,8 +111,8 @@ func TestVerifyHandler_Linux_TwoSignal_HappyPath(t *testing.T) {
 	require.NoError(t, cache.Hydrate(context.Background()))
 
 	// Linux: cert_hash absent; we still send machine_id + spa_hash.
-	body := verifyBody("0.2.7", "linux", "", "m-lin", "a1b2c3d", "sha256:html")
-	c, w := toGinVerifyRequest(t, body, "user-1", "s-456", "m-lin")
+	body := verifyBody("0.2.7", "linux", "", testMachineUUID1, "a1b2c3d", "sha256:html")
+	c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, testMachineUUID1)
 	h.Verify(c, testTokenTTL)
 
 	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
@@ -119,7 +126,7 @@ func TestVerifyHandler_Web_SignalThreeOnly_HappyPath(t *testing.T) {
 	require.NoError(t, cache.Hydrate(context.Background()))
 
 	body := verifyBody("0.2.7", "web", "", "", "a1b2c3d", "sha256:html")
-	c, w := toGinVerifyRequest(t, body, "user-1", "s-web", "")
+	c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, "")
 	h.Verify(c, testTokenTTL)
 
 	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
@@ -133,8 +140,8 @@ func TestVerifyHandler_WrongSpaHash_Reject(t *testing.T) {
 	require.NoError(t, cache.Hydrate(context.Background()))
 
 	// Client supplies a SPA hash that does not match the registered html_hash → mismatch.
-	body := verifyBody("0.2.7", "macos", "sha256:bin", "m-abc", "a1b2c3d", "sha256:wronghtml")
-	c, w := toGinVerifyRequest(t, body, "user-1", "s-mix", "m-abc")
+	body := verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:wronghtml")
+	c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, testMachineUUID1)
 	h.Verify(c, testTokenTTL)
 
 	require.Equal(t, http.StatusForbidden, w.Code)
@@ -150,8 +157,8 @@ func TestVerifyHandler_RejectUnknownVersion_403(t *testing.T) {
 
 	require.NoError(t, cache.Hydrate(context.Background()))
 
-	body := verifyBody("9.9.9", "macos", "sha256:x", "m-abc", "a1b2c3d", "sha256:html")
-	c, w := toGinVerifyRequest(t, body, "user-1", "s-unk", "m-abc")
+	body := verifyBody("9.9.9", "macos", "sha256:x", testMachineUUID1, "a1b2c3d", "sha256:html")
+	c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, testMachineUUID1)
 	h.Verify(c, testTokenTTL)
 
 	require.Equal(t, http.StatusForbidden, w.Code)
@@ -167,8 +174,8 @@ func TestVerifyHandler_RejectBadCertHash_403(t *testing.T) {
 	seedRegistry(t, repo, "0.2.7", "sha256:bin", "a1b2c3d", "sha256:html")
 	require.NoError(t, cache.Hydrate(context.Background()))
 
-	body := verifyBody("0.2.7", "macos", "sha256:wrong", "m-abc", "a1b2c3d", "sha256:html")
-	c, w := toGinVerifyRequest(t, body, "user-1", "s-bad", "m-abc")
+	body := verifyBody("0.2.7", "macos", "sha256:wrong", testMachineUUID1, "a1b2c3d", "sha256:html")
+	c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, testMachineUUID1)
 	h.Verify(c, testTokenTTL)
 
 	require.Equal(t, http.StatusForbidden, w.Code)
@@ -182,7 +189,7 @@ func TestVerifyHandler_RejectMissingMachineID_Desktop_403(t *testing.T) {
 	require.NoError(t, cache.Hydrate(context.Background()))
 
 	body := verifyBody("0.2.7", "macos", "sha256:bin", "", "a1b2c3d", "sha256:html")
-	c, w := toGinVerifyRequest(t, body, "user-1", "s-nomac", "")
+	c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, "")
 	h.Verify(c, testTokenTTL)
 
 	require.Equal(t, http.StatusForbidden, w.Code)
@@ -191,18 +198,49 @@ func TestVerifyHandler_RejectMissingMachineID_Desktop_403(t *testing.T) {
 	require.Equal(t, attestation.ErrInvalid, resp.Code)
 }
 
-func TestVerifyHandler_RejectMissingSession_400(t *testing.T) {
+func TestVerifyHandler_RejectMissingSessionHeader_400(t *testing.T) {
 	h, repo, cache, cleanup := newVerifyHandler(t)
 	defer cleanup()
 
 	seedRegistry(t, repo, "0.2.7", "sha256:bin", "a1b2c3d", "sha256:html")
 	require.NoError(t, cache.Hydrate(context.Background()))
 
-	body := verifyBody("0.2.7", "macos", "sha256:bin", "m-abc", "a1b2c3d", "sha256:html")
-	c, w := toGinVerifyRequest(t, body, "user-1", "", "m-abc")
+	body := verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:html")
+	c, w := toGinVerifyRequest(t, body, "user-1", "", testMachineUUID1)
+	c.Set("session_id", testSessionUUID1)
 	h.Verify(c, testTokenTTL)
 
 	require.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+func TestVerifyHandler_RejectMissingSessionContext_401(t *testing.T) {
+	h, repo, cache, cleanup := newVerifyHandler(t)
+	defer cleanup()
+
+	seedRegistry(t, repo, "0.2.7", "sha256:bin", "a1b2c3d", "sha256:html")
+	require.NoError(t, cache.Hydrate(context.Background()))
+
+	body := verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:html")
+	c, w := toGinVerifyRequest(t, body, "user-1", "", testMachineUUID1)
+	c.Request.Header.Set("X-Session-ID", testSessionUUID1)
+	h.Verify(c, testTokenTTL)
+
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+}
+
+func TestVerifyHandler_RejectSessionMismatch_403(t *testing.T) {
+	h, repo, cache, cleanup := newVerifyHandler(t)
+	defer cleanup()
+
+	seedRegistry(t, repo, "0.2.7", "sha256:bin", "a1b2c3d", "sha256:html")
+	require.NoError(t, cache.Hydrate(context.Background()))
+
+	body := verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:html")
+	c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, testMachineUUID1)
+	c.Request.Header.Set("X-Session-ID", testSessionUUID2)
+	h.Verify(c, testTokenTTL)
+
+	require.Equal(t, http.StatusForbidden, w.Code)
 }
 
 func TestVerifyHandler_RejectMissingUser_401(t *testing.T) {
@@ -212,8 +250,8 @@ func TestVerifyHandler_RejectMissingUser_401(t *testing.T) {
 	seedRegistry(t, repo, "0.2.7", "sha256:bin", "a1b2c3d", "sha256:html")
 	require.NoError(t, cache.Hydrate(context.Background()))
 
-	body := verifyBody("0.2.7", "macos", "sha256:bin", "m-abc", "a1b2c3d", "sha256:html")
-	c, w := toGinVerifyRequest(t, body, "", "s-x", "m-abc")
+	body := verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:html")
+	c, w := toGinVerifyRequest(t, body, "", testSessionUUID1, testMachineUUID1)
 	h.Verify(c, testTokenTTL)
 
 	require.Equal(t, http.StatusUnauthorized, w.Code)
@@ -232,18 +270,20 @@ func TestVerifyHandler_StoresTokenInRedis(t *testing.T) {
 	seedRegistry(t, repo, "0.2.7", "sha256:bin", "a1b2c3d", "sha256:html")
 	require.NoError(t, cache.Hydrate(context.Background()))
 
-	body := verifyBody("0.2.7", "macos", "sha256:bin", "m-store", "a1b2c3d", "sha256:html")
-	c, w := toGinVerifyRequest(t, body, "user-1", "s-store", "m-store")
+	body := verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:html")
+	c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, testMachineUUID1)
 	h.Verify(c, testTokenTTL)
 	require.Equal(t, http.StatusOK, w.Code)
 
-	// Redis key exists with expected shape.
-	raw, err := rdb.Get(context.Background(), "attestation:s-store:m-store").Result()
+	// Redis key exists with canonical key shape attestation:<sid>.
+	raw, err := rdb.Get(context.Background(), attestation.TokenKey(testSessionUUID1)).Result()
 	require.NoError(t, err)
 	var rec attestation.TokenRecord
 	require.NoError(t, json.Unmarshal([]byte(raw), &rec))
 	require.Equal(t, "0.2.7", rec.Version)
 	require.Equal(t, "a1b2c3d", rec.SpaVersion)
+	require.Equal(t, attestation.PlatformMacOS, rec.Platform)
+	require.Equal(t, attestation.HashMachineID(testMachineUUID1), rec.MachineIDHash)
 	require.NotEmpty(t, rec.Token)
 	// CV-CAN-013: the token is bound to the minting user, stored as a SHA-256
 	// digest (never the raw user_id), so the Redis record carries no direct
@@ -252,13 +292,141 @@ func TestVerifyHandler_StoresTokenInRedis(t *testing.T) {
 	require.NotEqual(t, "user-1", rec.UserID)
 }
 
+func TestVerifyHandler_ConstantSingleRedisKeyPerSession(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	defer dbCleanup()
+	rdb, redisCleanup := testhelpers.SetupTestRedis(t)
+	defer redisCleanup()
+
+	repo := attestation.NewRepository(db)
+	cache := attestation.NewCache(repo, nil, rdb, logger.New("development"))
+	h := attestation.NewHandler(repo, cache, &fakeOIDC{}, nil, rdb, logger.New("development"))
+
+	seedRegistry(t, repo, "0.2.7", "sha256:bin", "a1b2c3d", "sha256:html")
+	require.NoError(t, cache.Hydrate(context.Background()))
+
+	for _, machineID := range []string{testMachineUUID1, testMachineUUID2, testMachineUUID1} {
+		body := verifyBody("0.2.7", "macos", "sha256:bin", machineID, "a1b2c3d", "sha256:html")
+		c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, machineID)
+		h.Verify(c, testTokenTTL)
+		require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	}
+
+	keys, err := rdb.Keys(context.Background(), "attestation:*").Result()
+	require.NoError(t, err)
+	require.Equal(t, []string{attestation.TokenKey(testSessionUUID1)}, keys)
+
+	raw, err := rdb.Get(context.Background(), attestation.TokenKey(testSessionUUID1)).Result()
+	require.NoError(t, err)
+	var rec attestation.TokenRecord
+	require.NoError(t, json.Unmarshal([]byte(raw), &rec))
+	require.Equal(t, attestation.PlatformMacOS, rec.Platform)
+	require.Equal(t, attestation.HashMachineID(testMachineUUID1), rec.MachineIDHash)
+}
+
+func TestVerifyHandler_InputValidationBounds_400And413(t *testing.T) {
+	h, repo, cache, cleanup := newVerifyHandler(t)
+	defer cleanup()
+
+	seedRegistry(t, repo, "0.2.7", "sha256:bin", "a1b2c3d", "sha256:html")
+	require.NoError(t, cache.Hydrate(context.Background()))
+
+	cases := []struct {
+		name      string
+		body      string
+		machineID string
+		wantCode  int
+	}{
+		{
+			name:      "oversized version",
+			body:      verifyBody(strings.Repeat("1", attestation.MaxVersionBytes+1), "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:html"),
+			machineID: testMachineUUID1,
+			wantCode:  http.StatusBadRequest,
+		},
+		{
+			name:      "malformed version",
+			body:      verifyBody("0.2.7 <script>", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:html"),
+			machineID: testMachineUUID1,
+			wantCode:  http.StatusBadRequest,
+		},
+		{
+			name:      "oversized spa_version",
+			body:      verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, strings.Repeat("a", attestation.MaxSpaVersionBytes+1), "sha256:html"),
+			machineID: testMachineUUID1,
+			wantCode:  http.StatusBadRequest,
+		},
+		{
+			name:      "malformed spa_version",
+			body:      verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d+bad", "sha256:html"),
+			machineID: testMachineUUID1,
+			wantCode:  http.StatusBadRequest,
+		},
+		{
+			name:      "oversized cert_hash",
+			body:      verifyBody("0.2.7", "macos", "sha256:"+strings.Repeat("a", attestation.MaxHashBytes), testMachineUUID1, "a1b2c3d", "sha256:html"),
+			machineID: testMachineUUID1,
+			wantCode:  http.StatusBadRequest,
+		},
+		{
+			name:      "oversized spa_hash",
+			body:      verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:"+strings.Repeat("a", attestation.MaxHashBytes)),
+			machineID: testMachineUUID1,
+			wantCode:  http.StatusBadRequest,
+		},
+		{
+			name:      "malformed machine_id",
+			body:      verifyBody("0.2.7", "macos", "sha256:bin", "m-not-uuid", "a1b2c3d", "sha256:html"),
+			machineID: "",
+			wantCode:  http.StatusBadRequest,
+		},
+		{
+			name:      "nil machine_id uuid",
+			body:      verifyBody("0.2.7", "macos", "sha256:bin", "00000000-0000-0000-0000-000000000000", "a1b2c3d", "sha256:html"),
+			machineID: "",
+			wantCode:  http.StatusBadRequest,
+		},
+		{
+			name:      "mismatched X-Machine-Id header",
+			body:      verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:html"),
+			machineID: testMachineUUID2,
+			wantCode:  http.StatusBadRequest,
+		},
+		{
+			name:      "web rejects machine_id in body",
+			body:      verifyBody("0.2.7", "web", "", testMachineUUID1, "a1b2c3d", "sha256:html"),
+			machineID: "",
+			wantCode:  http.StatusBadRequest,
+		},
+		{
+			name:      "web rejects X-Machine-Id header",
+			body:      verifyBody("0.2.7", "web", "", "", "a1b2c3d", "sha256:html"),
+			machineID: testMachineUUID1,
+			wantCode:  http.StatusBadRequest,
+		},
+		{
+			name:      "oversized body returns 413",
+			body:      `{"version":"0.2.7","platform":"web","spa_version":"a1b2c3d","spa_hash":"` + strings.Repeat("a", attestation.MaxVerifyBodyBytes+10) + `"}`,
+			machineID: "",
+			wantCode:  http.StatusRequestEntityTooLarge,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w := toGinVerifyRequest(t, tc.body, "user-1", testSessionUUID1, tc.machineID)
+			h.Verify(c, testTokenTTL)
+			require.Equal(t, tc.wantCode, w.Code, "body: %s", w.Body.String())
+		})
+	}
+}
+
 // TestVerifyHandler_MalformedJSON_400 covers the c.ShouldBindJSON error
 // branch in parseVerifyRequest.
 func TestVerifyHandler_MalformedJSON_400(t *testing.T) {
 	h, _, _, cleanup := newVerifyHandler(t)
 	defer cleanup()
 
-	c, w := toGinVerifyRequest(t, "not-json", "user-1", "s-x", "m-abc")
+	c, w := toGinVerifyRequest(t, "not-json", "user-1", testSessionUUID1, testMachineUUID1)
 	h.Verify(c, testTokenTTL)
 	require.Equal(t, http.StatusBadRequest, w.Code)
 }
@@ -270,8 +438,8 @@ func TestVerifyHandler_InvalidPlatform_400(t *testing.T) {
 	h, _, _, cleanup := newVerifyHandler(t)
 	defer cleanup()
 
-	body := verifyBody("0.2.7", "haiku-os", "sha256:bin", "m-abc", "a1b2c3d", "sha256:html")
-	c, w := toGinVerifyRequest(t, body, "user-1", "s-bad-plat", "m-abc")
+	body := verifyBody("0.2.7", "haiku-os", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:html")
+	c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, testMachineUUID1)
 	h.Verify(c, testTokenTTL)
 	require.Equal(t, http.StatusBadRequest, w.Code)
 }
@@ -295,8 +463,8 @@ func TestVerifyHandler_RevokedVersion_403(t *testing.T) {
 	// Mark the version as revoked in the SET so IsRevoked returns true.
 	require.NoError(t, rdb.SAdd(context.Background(), "attestation:revoked_versions", "0.2.7").Err())
 
-	body := verifyBody("0.2.7", "macos", "sha256:bin", "m-abc", "a1b2c3d", "sha256:html")
-	c, w := toGinVerifyRequest(t, body, "user-1", "s-revoke", "m-abc")
+	body := verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:html")
+	c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, testMachineUUID1)
 	h.Verify(c, testTokenTTL)
 
 	require.Equal(t, http.StatusForbidden, w.Code)
@@ -318,8 +486,8 @@ func TestVerifyHandler_NilRedis_503(t *testing.T) {
 	require.NoError(t, cache.Hydrate(context.Background()))
 	h := attestation.NewHandler(repo, cache, &fakeOIDC{}, nil, nil, logger.New("development"))
 
-	body := verifyBody("0.2.7", "macos", "sha256:bin", "m-abc", "a1b2c3d", "sha256:html")
-	c, w := toGinVerifyRequest(t, body, "user-1", "s-nilredis", "m-abc")
+	body := verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:html")
+	c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, testMachineUUID1)
 	h.Verify(c, testTokenTTL)
 
 	require.Equal(t, http.StatusServiceUnavailable, w.Code,
@@ -353,8 +521,8 @@ func TestVerifyHandler_RedisDown_503(t *testing.T) {
 
 	h := attestation.NewHandler(repo, cache, &fakeOIDC{}, nil, brokenRedis, logger.New("development"))
 
-	body := verifyBody("0.2.7", "macos", "sha256:bin", "m-abc", "a1b2c3d", "sha256:html")
-	c, w := toGinVerifyRequest(t, body, "user-1", "s-redisdown", "m-abc")
+	body := verifyBody("0.2.7", "macos", "sha256:bin", testMachineUUID1, "a1b2c3d", "sha256:html")
+	c, w := toGinVerifyRequest(t, body, "user-1", testSessionUUID1, testMachineUUID1)
 	h.Verify(c, testTokenTTL)
 
 	require.Equal(t, http.StatusServiceUnavailable, w.Code,

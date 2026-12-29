@@ -62,11 +62,22 @@ func CleanupTokensForSession(ctx context.Context, rdb *redis.Client, log *logger
 		return 0
 	}
 
-	pattern := fmt.Sprintf("attestation:%s:*", sessionID)
-	iter := rdb.Scan(ctx, 0, pattern, scanBatch).Iterator()
 	shortID := redactSessionID(sessionID)
 
 	var deleted int
+	if n, err := rdb.Del(ctx, TokenKey(sessionID)).Result(); err != nil {
+		if log != nil {
+			log.With("event", "attestation.cleanup_del_failed",
+				"session_id_short", shortID, "error", err.Error()).
+				Warn("attestation token cleanup: failed to delete key")
+		}
+	} else {
+		deleted += int(n)
+	}
+
+	// Scan pre-cutover keys written under attestation:<sessionID>:*.
+	pattern := fmt.Sprintf("attestation:%s:*", sessionID)
+	iter := rdb.Scan(ctx, 0, pattern, scanBatch).Iterator()
 	for key := range iter.Vals(ctx) {
 		if err := rdb.Del(ctx, key).Err(); err != nil {
 			if log != nil {

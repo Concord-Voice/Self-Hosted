@@ -71,13 +71,23 @@ func challengeBinding(sessionID, machineID, userID string) string {
 // X-Session-ID and X-Machine-Id headers the token will be bound to.
 func (h *Handler) Challenge(c *gin.Context) {
 	userID := c.GetString("user_id")
-	if userID == "" {
+	sessionID := c.GetString("session_id")
+	if userID == "" || sessionID == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "auth required"})
 		return
 	}
-	sessionID, machineID := c.GetHeader("X-Session-ID"), c.GetHeader("X-Machine-Id")
-	if sessionID == "" || machineID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "X-Session-ID and X-Machine-Id required"})
+	hdrSID := c.GetHeader("X-Session-ID")
+	if hdrSID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "X-Session-ID required"})
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(sessionID), []byte(hdrSID)) != 1 {
+		c.JSON(http.StatusForbidden, gin.H{"error": "X-Session-ID does not match the access token"})
+		return
+	}
+	canonMachineID, ok := CanonicalMachineID(c.GetHeader("X-Machine-Id"))
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "valid X-Machine-Id required"})
 		return
 	}
 	if h.appAttest == nil || h.rdb == nil {
@@ -90,7 +100,7 @@ func (h *Handler) Challenge(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	if err := h.rdb.Set(ctx, challengeKey(challenge), challengeBinding(sessionID, machineID, userID), ChallengeTTL).Err(); err != nil {
+	if err := h.rdb.Set(ctx, challengeKey(challenge), challengeBinding(sessionID, canonMachineID, userID), ChallengeTTL).Err(); err != nil {
 		h.emit(ctx, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable})
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errRegistryUnavailable})
 		return

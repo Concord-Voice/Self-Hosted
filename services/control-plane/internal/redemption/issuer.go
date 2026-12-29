@@ -44,13 +44,15 @@ type IssuedCode struct {
 }
 
 var (
-	errIssueCountInvalid   = errors.New("redemption: issue count must be ≥1")
-	errIssueCountTooLarge  = fmt.Errorf("redemption: issue count exceeds the maximum batch size of %d", MaxBatchSize)
-	errIssueGrantUnknown   = errors.New("redemption: grant_kind not supported by this binary")
-	errIssuePromoNoExpiry  = errors.New("redemption: unlimited promotional codes require an expires_at")
-	errIssuePrefixTooLong  = errors.New("redemption: code_prefix exceeds 16 chars")
-	errIssueBatchIDTooLong = errors.New("redemption: batch_id exceeds 64 chars")
-	errIssuePlanUnknown    = errors.New("redemption: premium plan must be supersonic or wing")
+	errIssueCountInvalid        = errors.New("redemption: issue count must be ≥1")
+	errIssueCountTooLarge       = fmt.Errorf("redemption: issue count exceeds the maximum batch size of %d", MaxBatchSize)
+	errIssueGrantUnknown        = errors.New("redemption: grant_kind not supported by this binary")
+	errIssuePromoNoExpiry       = errors.New("redemption: unlimited promotional codes require an expires_at")
+	errIssuePrefixTooLong       = errors.New("redemption: code_prefix exceeds 16 chars")
+	errIssueBatchIDTooLong      = errors.New("redemption: batch_id exceeds 64 chars")
+	errIssuePlanUnknown         = errors.New("redemption: premium plan must be supersonic or wing")
+	errIssueSingleUseMaxRedeems = errors.New("redemption: single-use codes must have max_redemptions equal to 1")
+	errIssueMaxRedeemsInvalid   = errors.New("redemption: max_redemptions must be at least 1")
 )
 
 // MaxBatchSize is the hard upper bound on the number of codes a single issue
@@ -84,38 +86,56 @@ func NewIssuer(db *sql.DB, catalog *Catalog, audit GenerationRecorder) *Issuer {
 	return &Issuer{db: db, catalog: catalog, audit: audit}
 }
 
-// validateSpec enforces the spec invariants BEFORE any DB write. Rejecting an
+// normalizeAndValidateSpec enforces the spec invariants BEFORE any DB write
+// and normalizes single-use specs to carry MaxRedeems=1. Rejecting an
 // unsupported grant_kind here is the fail-fast that prevents a dead code (one
 // that would always fail at redeem with "unknown grant_kind").
-func (i *Issuer) validateSpec(spec IssueSpec) error {
+func (i *Issuer) normalizeAndValidateSpec(spec IssueSpec) (IssueSpec, error) {
 	if spec.Count < 1 {
-		return errIssueCountInvalid
+		return IssueSpec{}, errIssueCountInvalid
 	}
 	if spec.Count > MaxBatchSize {
-		return errIssueCountTooLarge
+		return IssueSpec{}, errIssueCountTooLarge
 	}
 	if !i.catalog.Supports(spec.GrantKind) {
-		return errIssueGrantUnknown
+		return IssueSpec{}, errIssueGrantUnknown
 	}
 	if len(spec.Prefix) > 16 {
-		return errIssuePrefixTooLong
+		return IssueSpec{}, errIssuePrefixTooLong
 	}
 	if len(spec.BatchID) > 64 {
-		return errIssueBatchIDTooLong
+		return IssueSpec{}, errIssueBatchIDTooLong
 	}
 	if spec.GrantKind == GrantPremiumSubscription {
 		if _, ok := codePlanFromParams(spec.GrantParams); !ok {
-			return errIssuePlanUnknown
+			return IssueSpec{}, errIssuePlanUnknown
 		}
 	}
-	// Unlimited promo (MaxRedeems nil AND not single-use) MUST carry a hard
-	// expiry (spec §5) — an unlimited, never-expiring code is an unbounded
-	// liability.
-	unlimited := spec.MaxRedeems == nil
-	if unlimited && !spec.SingleUse && spec.ExpiresAt == nil {
-		return errIssuePromoNoExpiry
+	if spec.SingleUse {
+		if spec.MaxRedeems == nil {
+			one := 1
+			spec.MaxRedeems = &one
+		} else if *spec.MaxRedeems != 1 {
+			return IssueSpec{}, errIssueSingleUseMaxRedeems
+		}
+	} else {
+		if spec.MaxRedeems != nil && *spec.MaxRedeems < 1 {
+			return IssueSpec{}, errIssueMaxRedeemsInvalid
+		}
+		// Unlimited promo (MaxRedeems nil AND not single-use) MUST carry a hard
+		// expiry (spec §5) — an unlimited, never-expiring code is an unbounded
+		// liability.
+		if spec.MaxRedeems == nil && spec.ExpiresAt == nil {
+			return IssueSpec{}, errIssuePromoNoExpiry
+		}
 	}
-	return nil
+	return spec, nil
+}
+
+// validateSpec enforces the spec invariants BEFORE any DB write.
+func (i *Issuer) validateSpec(spec IssueSpec) error {
+	_, err := i.normalizeAndValidateSpec(spec)
+	return err
 }
 
 // Issue mints spec.Count codes atomically and returns their plaintexts (once).
@@ -126,7 +146,8 @@ func (i *Issuer) validateSpec(spec IssueSpec) error {
 // plaintext is held in memory just long enough to return it to the issuer. SQL
 // is fully parameterized.
 func (i *Issuer) Issue(ctx context.Context, spec IssueSpec) ([]IssuedCode, error) {
-	if err := i.validateSpec(spec); err != nil {
+	spec, err := i.normalizeAndValidateSpec(spec)
+	if err != nil {
 		return nil, err
 	}
 

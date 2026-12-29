@@ -89,10 +89,18 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000277)
+## Existing Migrations (000001–000280)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
+
+### Redemption codes and server names
+
+| # | Name | Tables/Changes |
+| --- | --- | --- |
+| 000278 | sanitize_redemption_and_server_names | Backfills `redemption_codes` (`max_redemptions = 1` for single-use codes with null or greater-than-one limits, and revokes nonpositive limits) and normalizes `servers.name` values (control-char replacement, trim, 100-char cap, fallback for names shorter than 3 chars), refreshing `server_directory_listings.search_document` for modified servers. Irreversible no-op down migration. |
+| 000279 | add_redemption_and_server_name_checks | Adds `NOT VALID` check constraints `chk_redemption_codes_single_use_max_redemptions`, `chk_redemption_codes_max_redemptions_positive`, and `chk_servers_name_valid`. Down drops the constraints. |
+| 000280 | validate_redemption_and_server_name_checks | Validates the three constraints from 000279 in a separate transaction (`SHARE UPDATE EXCLUSIVE`). Down is a no-op (`000279` down drops the constraints). |
 
 ### Voice lifecycle
 
