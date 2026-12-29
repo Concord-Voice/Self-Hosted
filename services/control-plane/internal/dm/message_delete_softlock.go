@@ -24,6 +24,8 @@ import (
 // exactly as the channel route spells them (internal/messages), so a line says
 // nothing about which route, and so which scope, produced it (C7).
 const (
+	headerRetryAfter = "Retry-After"
+
 	failureClassSoftLockUnavailable = "delete_softlock_unavailable"
 	failureClassSoftLockBudget      = "delete_softlock_budget_unavailable"
 	failureClassSoftLockConfirm     = "delete_softlock_confirm_failed"
@@ -82,7 +84,7 @@ func (h *Handler) deleteDMMessageUnderSoftLock(
 		// C7: only a population member reaches this line, so it carries the
 		// Redis error and nothing that names the member or the scope.
 		h.log.Error("Delete soft-lock unavailable", "failure_class", failureClassSoftLockUnavailable, "error", hitErr.Cause)
-		c.Header("Retry-After", retryAfterSeconds(stepup.DeleteSoftLockWindow))
+		c.Header(headerRetryAfter, retryAfterSeconds(stepup.DeleteSoftLockWindow))
 		hitErr.Write(c)
 		return dmDeletedMessage{}, false
 	}
@@ -223,7 +225,7 @@ func (h *Handler) updateDMMessageUnderSoftLock(
 	verdict, hitErr := stepup.NewDeleteSoftLock(h.redis).Hit(ctx, t.actorUUID, stepup.DMDeleteScope())
 	if hitErr != nil {
 		h.log.Error("Delete soft-lock unavailable", "failure_class", failureClassSoftLockUnavailable, "error", hitErr.Cause)
-		c.Header("Retry-After", retryAfterSeconds(stepup.DeleteSoftLockWindow))
+		c.Header(headerRetryAfter, retryAfterSeconds(stepup.DeleteSoftLockWindow))
 		hitErr.Write(c)
 		return updateDMMessageResult{}, false
 	}
@@ -430,7 +432,7 @@ func (h *Handler) writeDMMessageDeleteStepUpError(c *gin.Context, e *stepup.Erro
 	body := make(gin.H, len(e.Body)+1)
 	maps.Copy(body, e.Body)
 	body["delete_rate_limited"] = true
-	c.Header("Retry-After", retryAfterSeconds(retryAfter))
+	c.Header(headerRetryAfter, retryAfterSeconds(retryAfter))
 	c.JSON(e.Status, body)
 }
 

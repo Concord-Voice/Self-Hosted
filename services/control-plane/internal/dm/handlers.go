@@ -4064,6 +4064,19 @@ type updateDMMessageResult struct {
 	CreatedAt  string  `json:"created_at"`
 }
 
+const dmMessageUpdatePreflightQuery = `SELECT m.user_id, m.type,
+       COALESCE((SELECT require_auth_before_purge FROM privacy_settings WHERE user_id = $3), TRUE),
+       m.created_at <= NOW() - make_interval(secs => $4)
+FROM dm_messages m
+WHERE m.id = $1 AND m.conversation_id = $2
+  AND NOT EXISTS (
+    SELECT 1 FROM dm_message_hidden_ranges hr
+    WHERE hr.user_id = $3 AND hr.conversation_id = m.conversation_id
+      AND m.created_at >= hr.hidden_from AND m.created_at < hr.hidden_to
+      AND m.pinned_at IS NULL
+      AND (hr.includes_own OR m.user_id IS DISTINCT FROM $3)
+  )`
+
 // authorizeDMMessageUpdate verifies that the message exists in the requested
 // conversation, is a user message, and belongs to the caller, while reading
 // the own-rule setting and whether the message is past the edit grace window.
@@ -4072,12 +4085,7 @@ func (h *Handler) authorizeDMMessageUpdate(c *gin.Context, convID, messageID, us
 	var authorID, messageType string
 	var preflight dmMessageUpdatePreflight
 	graceSecs := int(stepup.EditSoftLockGraceWindow / time.Second)
-	//nolint:gosec // G202: the filter is a compile-time constant; all values are parameterized.
-	if err := h.db.QueryRow(`SELECT m.user_id, m.type,
-		       COALESCE((SELECT require_auth_before_purge FROM privacy_settings WHERE user_id = $3), TRUE),
-		       m.created_at <= NOW() - make_interval(secs => $4)
-		FROM dm_messages m WHERE m.id = $1 AND m.conversation_id = $2`+
-		hiddenRangeFilter(3), messageID, convID, userID, graceSecs).Scan(
+	if err := h.db.QueryRow(dmMessageUpdatePreflightQuery, messageID, convID, userID, graceSecs).Scan(
 		&authorID, &messageType, &preflight.ownRule, &preflight.pastGrace,
 	); err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgMessageNotFound})
