@@ -1579,10 +1579,12 @@ func NewRouter(
 	pageCodec := collection.NewCodec(cfg.JWTSecret)
 	serverCapabilitiesHandler, serviceDescriptorHandler := buildDiscoveryHandlers(
 		cfg, db, redis, dependencies.ServiceID,
-		pageCodec != nil,
-		mediaHandler != nil,
-		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "",
-		memberManagementReady,
+		discoveryHandlerFlags{
+			collectionPagesV1:     pageCodec != nil,
+			mediaAvailable:        mediaHandler != nil,
+			mfaEnforcedDangerous:  dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "",
+			memberManagementReady: memberManagementReady,
+		},
 		log,
 	)
 	// #3454: the same predicate the boot guard above enforced, so the
@@ -4284,12 +4286,19 @@ func pilotTicketHandlers(
 	return handlers
 }
 
+type discoveryHandlerFlags struct {
+	collectionPagesV1     bool
+	mediaAvailable        bool
+	mfaEnforcedDangerous  bool
+	memberManagementReady bool
+}
+
 func buildDiscoveryHandlers(
 	cfg *config.Config,
 	db *sql.DB,
 	redisClient *redis.Client,
 	serviceID uuid.UUID,
-	collectionPagesV1, mediaAvailable, mfaEnforcedDangerous, memberManagementReady bool,
+	flags discoveryHandlerFlags,
 	log *logger.Logger,
 ) (*servercapabilities.Handler, *servicedescriptor.Handler) {
 	// Mirrors the registration condition of the chunked upload session routes
@@ -4298,18 +4307,18 @@ func buildDiscoveryHandlers(
 	// capability on any weaker condition tells the client to take a path that
 	// cannot complete -- and the client believes it, because a capability is
 	// the only evidence it has.
-	chunkedAttachmentUpload := mediaAvailable && redisClient != nil
+	chunkedAttachmentUpload := flags.mediaAvailable && redisClient != nil
 
 	capabilitiesHandler := servercapabilities.NewHandler(cfg)
-	capabilitiesHandler.SetCollectionPagesV1(collectionPagesV1)
+	capabilitiesHandler.SetCollectionPagesV1(flags.collectionPagesV1)
 	capabilitiesHandler.SetChunkedAttachmentUpload(chunkedAttachmentUpload)
-	if memberManagementReady {
+	if flags.memberManagementReady {
 		capabilitiesHandler.SetMemberManagement(1)
 	}
 
 	descriptorHandler := buildServiceDescriptorHandler(
 		cfg, db, serviceID,
-		chunkedAttachmentUpload, mfaEnforcedDangerous,
+		chunkedAttachmentUpload, flags.mfaEnforcedDangerous,
 		log,
 	)
 	return capabilitiesHandler, descriptorHandler
