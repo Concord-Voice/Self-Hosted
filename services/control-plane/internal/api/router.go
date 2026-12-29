@@ -2335,12 +2335,18 @@ func NewRouter(
 				append(stepUpPasswordRouteGuards(redis), stepUpPasswordHandler.MintPasswordToken)...,
 			)
 
-			// Age-verification claim ingest (#1623). Identity-blind: stores only
-			// booleans + a jurisdiction integer, verifies the client RSA-PSS
-			// signature, and terminally disables the account on valid_age=false.
+			// Age-verification claim ingest (#1623, #61). Accepts v1 (backward-compat,
+			// attestation-tier) and v2 (signed provenance + Model A precedence).
 			protected.PUT("/age/claim",
 				middleware.RateLimitByUser(redis, 5, 1*time.Minute),
 				ageHandler.SubmitClaim,
+			)
+
+			// Rate-limited manual age-assurance resync (#61). Fail-closed Redis
+			// bucket (3/24h per user) so a Redis outage never removes the cap.
+			protected.POST("/age/resync",
+				middleware.RateLimitByUserFailClosed(redis, 3, 24*time.Hour),
+				ageHandler.ResyncClaim,
 			)
 
 			// Age-verification status read (#1763). Read-back companion to the

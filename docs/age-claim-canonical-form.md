@@ -84,3 +84,38 @@ factor. Downstream children (C/D) must not market it as one.
 only the signed-core fields + the base64 `signature`. `user_id` is **never** in the body,
 and child A **does not accept** the forward-compat metadata columns. See spec §4.3 for
 the full request shape and the `error_code` taxonomy.
+
+## Age-Claim Canonical Signing Form v2 (`#61`)
+
+`age-claim/v2` binds `claim_kind`, jurisdiction metadata, and provider provenance inside
+the signed bytes so the server can enforce Model A precedence without trusting unsigned
+outer JSON fields. Existing `age-claim/v1` payloads remain accepted on
+`PUT /api/v1/age/claim` and are classified strictly as `attestation`-tier.
+
+Committed cross-language fixture:
+[`services/control-plane/internal/age/testdata/age-claim-canonical-v2.json`](../services/control-plane/internal/age/testdata/age-claim-canonical-v2.json).
+
+```
+age-claim/v2
+canonical_version=2
+user_id=<uuid lowercase RFC4122>
+valid_age=<true|false>
+nsfw_auth=<true|false>
+jurisdiction_obligation=<int 0..2>
+obligation_sources=<ASCII-sorted unique CSV of allowlisted tags, or empty>
+confidence=<low|medium|high>
+conflict_flag=<true|false>
+claim_kind=<attestation|assurance>
+assurance_provider=<"" for attestation; "apple"|"google" for assurance>
+assured_date=<"" for attestation; YYYY-MM-DDTHH:MM:SSZ for assurance>
+assurance_sub_hash=<"" for attestation; 64 lowercase hex chars for assurance>
+attestation_date=<"" for assurance; YYYY-MM-DDTHH:MM:SSZ for attestation>
+nonce=<64 lowercase hex chars>
+timestamp=<positive unix seconds>
+key_version=<positive int>
+client_version=<1..32 chars [0-9A-Za-z.+\-]>
+```
+
+- **Subject binding:** `assurance_sub_hash = SHA-256("concord-age-assurance-sub/v1:" + provider + ":" + provider_user_id)` (lowercase hex), verified in constant time against `user_sso_identities`.
+- **Mutual exclusion:** `assurance` claims must set `assurance_provider`, `assured_date`, and `assurance_sub_hash` and leave `attestation_date` empty; `attestation` claims must set `attestation_date` and leave the three `assurance_*` fields empty.
+- **Manual resync (`POST /api/v1/age/resync`):** Requires `canonical_version=2` and `claim_kind="assurance"` from the authoritative first SSO provider, with `assured_date >= existing.assured_date` and `<= now + 30s`, rate-limited fail-closed at `3 / 24h` per user.
