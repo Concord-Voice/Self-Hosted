@@ -89,10 +89,16 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000281)
+## Existing Migrations (000001–000282)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
+
+### DM expiration backfill scope
+
+| # | Name | Tables/Changes |
+| --- | --- | --- |
+| 000282 | add_dm_expiration_backfill_author | Adds nullable `dm_conversations.expiration_backfill_author_id` so 1:1 DM retroactive expiration backfills remain scoped to the acting participant across resumed batches; guarded down refuses while any author-scoped marker is non-NULL. |
 
 ### Self-hosted service identity
 

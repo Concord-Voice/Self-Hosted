@@ -6440,6 +6440,21 @@ paths:
           type: string
           format: uuid
         description: Conversation UUID
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mfa_code:
+                  type: string
+                  maxLength: 256
+                  description: Optional TOTP, backup code, or inline WebAuthn token for `dm.group_delete`
+                step_up_token:
+                  type: string
+                  maxLength: 256
+                  description: Optional single-use password step-up token minted for `dm.group_delete`
       responses:
         '200':
           description: Group deleted
@@ -6448,17 +6463,21 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
         '400':
-          description: Invalid conversation ID, or conversation is not a group
+          description: "Invalid conversation ID, conversation is not a group, or invalid step-up fields (for example `current_password` or a field over 256 characters)"
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Not a participant, or not a group admin
+          description: "Not a participant, not a group admin, or step-up verification required/failed when `require_auth_before_purge` is enabled"
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/DeleteRateOrBudgetLimited'
+        '503':
+          $ref: '#/components/responses/DeleteSoftLockUnavailable'
   /dm/conversations/{id}/expiration:
     patch:
       tags:
@@ -6485,7 +6504,33 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ExpirationRequest'
+              oneOf:
+              - type: object
+                additionalProperties: false
+                required: [mode, window_seconds, retroactive]
+                properties:
+                  mode:
+                    type: string
+                    enum: [set]
+                  window_seconds:
+                    type: integer
+                    enum: [3600, 86400, 604800, 2592000]
+                    description: Expiration window in seconds (1 hour, 1 day, 7 days, or 30 days).
+                  retroactive:
+                    type: string
+                    enum: [apply, new_only]
+                  include_pinned:
+                    type: boolean
+                  mfa_code:
+                    type: string
+                    maxLength: 256
+                    description: Optional TOTP, backup code, or inline WebAuthn token for `dm.expiration`
+                  step_up_token:
+                    type: string
+                    maxLength: 256
+                    description: Optional single-use password step-up token minted for `dm.expiration`
+              - $ref: '#/components/schemas/ClearExpirationRequest'
+              - $ref: '#/components/schemas/ResumeExpirationRequest'
       responses:
         '200':
           description: Current DM expiration policy
@@ -6494,7 +6539,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ExpirationPolicy'
         '400':
-          description: Invalid operation shape or unsupported expiration window
+          description: "Invalid operation shape, unsupported expiration window, or invalid step-up fields (for example `current_password` or a field over 256 characters)"
           content:
             application/json:
               schema:
@@ -6506,11 +6551,15 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Visible participant lacks the required group-admin role
+          description: "Visible participant lacks the required group-admin role, or step-up verification required/failed for a destructive transition when `require_auth_before_purge` is enabled"
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/DeleteRateOrBudgetLimited'
+        '503':
+          $ref: '#/components/responses/DeleteSoftLockUnavailable'
         '404':
           description: Conversation or caller participant/authorization context not found
           content:
@@ -16302,6 +16351,8 @@ paths:
                   - ownership.transfer_confirm
                   - dm.purge
                   - dm.clear
+                  - dm.expiration
+                  - dm.group_delete
                   - dm.message_delete
                   - dm.message_edit
                   - messages.delete
@@ -31833,6 +31884,8 @@ components:
             before the password is looked at.
           enum:
           - dm.clear
+          - dm.expiration
+          - dm.group_delete
           - dm.message_delete
           - dm.message_edit
           - messages.delete

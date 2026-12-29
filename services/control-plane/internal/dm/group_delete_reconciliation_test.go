@@ -599,6 +599,9 @@ func TestDeleteGroupDataReapsConversationAttachmentAfterCommit(t *testing.T) {
 	recorder.ctx.Params = gin.Params{{Key: "id", Value: convID}}
 	var userID string
 	require.NoError(t, db.QueryRow(`SELECT created_by FROM dm_conversations WHERE id = $1`, convID).Scan(&userID))
+	_, err := db.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, userID)
+	require.NoError(t, err)
 	recorder.ctx.Set("user_id", userID)
 	withActor(t, handler.db, recorder.ctx, userID)
 	handler.DeleteGroup(recorder.ctx)
