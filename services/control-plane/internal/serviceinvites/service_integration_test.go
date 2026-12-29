@@ -3,7 +3,6 @@ package serviceinvites
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
@@ -36,13 +36,9 @@ func setupInviteTestDB(t *testing.T) (*sql.DB, *Service, uuid.UUID) {
 	db, cleanup := testdb.SetupTestDB(t)
 	t.Cleanup(cleanup)
 
-	var serviceID uuid.UUID
-	err := db.QueryRow(`SELECT public_service_id FROM server_identity LIMIT 1`).Scan(&serviceID)
-	if errors.Is(err, sql.ErrNoRows) {
-		serviceID = uuid.New()
-		_, err = db.Exec(`INSERT INTO server_identity (public_service_id) VALUES ($1)`, serviceID)
-	}
+	id, err := database.EnsureServerIdentity(context.Background(), db, "")
 	require.NoError(t, err)
+	serviceID := id.PublicServiceID
 
 	svc := NewService(db, serviceID)
 	return db, svc, serviceID

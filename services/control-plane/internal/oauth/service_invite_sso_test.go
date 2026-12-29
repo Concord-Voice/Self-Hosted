@@ -301,7 +301,7 @@ func TestCompleteRegistration_FailClosedWithoutReservationDigest(t *testing.T) {
 	r := gin.New()
 	r.POST("/sso/:provider/complete-registration", h.CompleteRegistration)
 
-	ssoToken := "tok-no-reservation"
+	ssoToken := "tok-no-reservation" // #nosec G101 -- synthetic test token, not a credential
 	payload, _ := json.Marshal(ssoTokenPayload{
 		Provider:       "google",
 		ProviderUserID: "sub-1",

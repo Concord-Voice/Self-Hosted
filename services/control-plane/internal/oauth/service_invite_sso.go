@@ -100,12 +100,12 @@ func (h *Handler) InitiateWithBody(c *gin.Context) {
 
 	ctx := c.Request.Context()
 	if h.deps.ServiceInvites != nil && intent == ssoIntentCreate {
-		if !h.reserveSSOInvite(c, ctx, req.ServiceInviteCode, state, bindingDigest, &rec) {
+		if !h.reserveSSOInvite(ctx, c, req.ServiceInviteCode, state, bindingDigest, &rec) {
 			return
 		}
 	}
 
-	authURL, ok := h.persistSSOStateAndBuildURL(c, ctx, providerName, provider, bridgePort, req, &rec)
+	authURL, ok := h.persistSSOStateAndBuildURL(ctx, c, providerName, provider, bridgePort, req, &rec)
 	if !ok {
 		return
 	}
@@ -157,7 +157,7 @@ func (h *Handler) parseInitiateBodyRequest(c *gin.Context, providerName string) 
 	return req, intent, bindingDigest, bridgePort, true
 }
 
-func (h *Handler) reserveSSOInvite(c *gin.Context, ctx context.Context, code, state string, bindingDigest [32]byte, rec *ssoStateRecord) bool {
+func (h *Handler) reserveSSOInvite(ctx context.Context, c *gin.Context, code, state string, bindingDigest [32]byte, rec *ssoStateRecord) bool {
 	resID := uuid.New()
 	ownerDigest := serviceinvites.OwnerDigest("sso-ceremony-v1", state, hex.EncodeToString(bindingDigest[:]))
 	if _, err := h.deps.ServiceInvites.Reserve(ctx, serviceinvites.ReserveInput{
@@ -180,8 +180,8 @@ func (h *Handler) reserveSSOInvite(c *gin.Context, ctx context.Context, code, st
 }
 
 func (h *Handler) persistSSOStateAndBuildURL(
-	c *gin.Context,
 	ctx context.Context,
+	c *gin.Context,
 	providerName string,
 	provider Provider,
 	bridgePort string,

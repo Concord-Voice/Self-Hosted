@@ -1313,7 +1313,10 @@ func NewRouter(
 	authHandler.SetCredentialFence(credFence)
 	authHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)
 	authHandler.SetAuthorityConfigured(dependencies.AuthorityConfigured)
-	serviceInvitesSvc := wireServiceInvites(db, cfg, dependencies.ServiceID, log)
+	serviceInvitesSvc, err := wireServiceInvites(db, cfg, dependencies.ServiceID)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
 	authHandler.SetServiceInvites(serviceInvitesSvc)
 	mfaHandler.SetCredFence(credFence)
 	mfaHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)

@@ -18,6 +18,7 @@ import (
 // InviteKind discriminates member admission invites from operator-only owner bootstrap invites.
 type InviteKind string
 
+// InviteKind values.
 const (
 	KindMember         InviteKind = "member"
 	KindOwnerBootstrap InviteKind = "owner_bootstrap"
@@ -26,6 +27,7 @@ const (
 // InviteStatus reflects the persisted state machine status.
 type InviteStatus string
 
+// InviteStatus values.
 const (
 	StatusActive   InviteStatus = "active"
 	StatusReserved InviteStatus = "reserved"
@@ -36,6 +38,7 @@ const (
 // ReservationKind discriminates local pending registrations from SSO ceremonies.
 type ReservationKind string
 
+// ReservationKind values.
 const (
 	ReservationLocalPending ReservationKind = "local_pending"
 	ReservationSSOCeremony  ReservationKind = "sso_ceremony"
@@ -44,6 +47,7 @@ const (
 // ConsumptionChannel records how an invite was permanently consumed.
 type ConsumptionChannel string
 
+// ConsumptionChannel values.
 const (
 	ConsumedLocalRegister       ConsumptionChannel = "local_register"
 	ConsumedSSONewAccount       ConsumptionChannel = "sso_new_account"
@@ -53,6 +57,7 @@ const (
 // Role represents a service-scoped authority role in `service_roles` (disjoint from community RBAC).
 type Role string
 
+// Role values.
 const (
 	RoleOwner Role = "owner"
 	RoleAdmin Role = "admin"
@@ -61,6 +66,7 @@ const (
 // IssuedVia records which authority path issued or revoked an invite.
 type IssuedVia string
 
+// IssuedVia values.
 const (
 	ViaCLI         IssuedVia = "cli"
 	ViaAdminUser   IssuedVia = "admin_user"
@@ -68,9 +74,11 @@ const (
 )
 
 const (
-	// MinTTL and MaxTTL bound invite lifetimes.
-	MinTTL     = 5 * time.Minute
-	MaxTTL     = 30 * 24 * time.Hour
+	// MinTTL is the minimum allowed invite lifetime.
+	MinTTL = 5 * time.Minute
+	// MaxTTL is the maximum allowed invite lifetime.
+	MaxTTL = 30 * 24 * time.Hour
+	// DefaultTTL is used when a caller omits TTL.
 	DefaultTTL = 24 * time.Hour
 
 	// MaxActiveInvites caps live unconsumed invites per service.
@@ -79,9 +87,10 @@ const (
 	MaxInviteReservations = 5
 	// MaxNoteLength bounds optional operator notes.
 	MaxNoteLength = 160
-	// DefaultListLimit and MaxListLimit bound list query sizes.
+	// DefaultListLimit is used when a caller omits limit.
 	DefaultListLimit = 100
-	MaxListLimit     = 200
+	// MaxListLimit caps list query sizes.
+	MaxListLimit = 200
 )
 
 // ParseTTLSeconds validates a caller-supplied TTL in seconds before converting
