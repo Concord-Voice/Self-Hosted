@@ -4,10 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
+
+// CanonicalUserLockoutKey returns the canonical Redis lockout bucket key for a
+// resolved user UUID, ensuring username login, email login, and authenticated
+// step-up share a single lockout window.
+func CanonicalUserLockoutKey(userID string) string {
+	return "uid:" + strings.ToLower(strings.TrimSpace(userID))
+}
 
 // This file is the one implementation of the per-email login lockout. The
 // *Handler methods in handlers.go wrap it for /auth/login and CompleteLink.

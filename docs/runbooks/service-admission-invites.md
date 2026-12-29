@@ -64,6 +64,7 @@ Requires an active `__Host-cv_admin_sid` session (`AdminAuthRequired`). Active o
 ## Discovery Metadata
 - `GET /api/v1/service/descriptor` reports `registration.mode: "invite_only"` on self-hosted (`"open"` on SaaS).
 - `GET /api/v1/server/capabilities` reports `auth.serviceInviteRequired: true` on self-hosted (`false` on SaaS).
+- See [self-hosted-registration-and-recovery.md](self-hosted-registration-and-recovery.md) for `EMAIL_POLICY`, `AGE_POLICY`, zero-SMTP registration, and local recovery.
 
 ## Error Codes
 | Code | HTTP | Meaning |

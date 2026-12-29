@@ -70,7 +70,11 @@ func TestGetDescriptor_SelfHosted(t *testing.T) {
 	assert.Equal(t, "0.5.0", resp.Compatibility.MinSPAVersion)
 
 	assert.Equal(t, "invite_only", resp.Registration.Mode)
-	assert.True(t, resp.Registration.EmailVerificationRequired)
+	assert.False(t, resp.Registration.EmailVerificationRequired)
+	assert.True(t, resp.Registration.ServiceInviteRequired)
+	assert.Equal(t, config.EmailPolicyOptional, resp.Registration.EmailPolicy)
+	assert.Equal(t, config.AgePolicyDisabled, resp.Registration.AgePolicy)
+	assert.Equal(t, []string{"email", "recovery_key", "trusted_device", "admin_token"}, resp.Registration.LocalRecoveryModes)
 	assert.Empty(t, resp.Auth.OAuthProviders) // self-hosted suppresses Google/Apple
 	assert.True(t, resp.Auth.PasskeysSupported)
 	assert.Equal(t, []string{"totp", "webauthn"}, resp.Auth.MFAMethods)

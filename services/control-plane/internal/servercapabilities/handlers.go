@@ -98,6 +98,9 @@ type ServerInfo struct {
 type AuthInfo struct {
 	EmailVerificationRequired bool          `json:"emailVerificationRequired"`
 	ServiceInviteRequired     bool          `json:"serviceInviteRequired"`
+	EmailPolicy               string        `json:"emailPolicy"`
+	AgePolicy                 string        `json:"agePolicy"`
+	LocalRecoveryModes        []string      `json:"localRecoveryModes"`
 	MFAEnabled                bool          `json:"mfaEnabled"`
 	MFAMethods                []string      `json:"mfaMethods"`
 	MFARequiredAtSignup       bool          `json:"mfaRequiredAtSignup"`
@@ -219,6 +222,25 @@ func customizedSettings(cfg *config.Config) []CustomizedSetting {
 	return out
 }
 
+func resolveLocalRecoveryModes(selfHosted bool, emailPolicy string) []string {
+	switch emailPolicy {
+	case config.EmailPolicyDisabled:
+		modes := []string{"recovery_key", "trusted_device"}
+		if selfHosted {
+			modes = append(modes, "admin_token")
+		}
+		return modes
+	case config.EmailPolicyOptional:
+		modes := []string{"email", "recovery_key", "trusted_device"}
+		if selfHosted {
+			modes = append(modes, "admin_token")
+		}
+		return modes
+	default:
+		return []string{"email", "recovery_key", "trusted_device"}
+	}
+}
+
 // GetCapabilities returns the capability descriptor. Public — no auth.
 func (h *Handler) GetCapabilities(c *gin.Context) {
 	instanceType := config.NormalizeInstanceType(h.cfg.InstanceType)
@@ -248,6 +270,8 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 	if serverVersion == "" {
 		serverVersion = defaultServerVersion
 	}
+	emailPolicy := config.EffectiveEmailPolicy(instanceType, h.cfg.EmailPolicy)
+	agePolicy := config.EffectiveAgePolicy(instanceType, h.cfg.AgePolicy)
 
 	resp := Response{
 		Server: ServerInfo{
@@ -256,14 +280,11 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			InstanceType: instanceType,
 		},
 		Auth: AuthInfo{
-			// Email verification is structurally required for password
-			// registration on every deployment — SMTP only changes the delivery
-			// channel (real email vs the dev stdout/Redis code path), not whether
-			// verification is enforced (see the internal/auth registration flow:
-			// pending users are not promoted until ConfirmRegistration). So this
-			// is a constant true, not a function of SMTP being configured.
-			EmailVerificationRequired: true,
+			EmailVerificationRequired: emailPolicy == config.EmailPolicyRequired,
 			ServiceInviteRequired:     selfHosted,
+			EmailPolicy:               emailPolicy,
+			AgePolicy:                 agePolicy,
+			LocalRecoveryModes:        resolveLocalRecoveryModes(selfHosted, emailPolicy),
 			MFAEnabled:                true,
 			MFAMethods:                mfaMethods,
 			MFARequiredAtSignup:       h.cfg.RequireMFAAtSignup,

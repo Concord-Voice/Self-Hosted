@@ -218,7 +218,7 @@ func TestReserveUserPasswordAttempt(t *testing.T) {
 
 		require.Nil(t, e)
 		require.NotNil(t, a)
-		require.True(t, mr.Exists("login_attempts:"+userID+"@stepup-subject.test"))
+		require.True(t, mr.Exists("login_attempts:"+CanonicalLockoutKey(userID)))
 	})
 	t.Run("empty password reads nothing", func(t *testing.T) {
 		a, e := ReserveUserPasswordAttempt(ctx, nil, nil, uuid.New().String(), "")

@@ -70,11 +70,15 @@ type CompatibilityInfo struct {
 
 // RegistrationInfo previews pre-auth registration policy metadata.
 type RegistrationInfo struct {
-	Mode                      string `json:"mode"`
-	EmailVerificationRequired bool   `json:"emailVerificationRequired"`
-	MFARequiredAtSignup       bool   `json:"mfaRequiredAtSignup"`
-	TermsURL                  string `json:"termsUrl,omitempty"`
-	PrivacyPolicyURL          string `json:"privacyPolicyUrl,omitempty"`
+	Mode                      string   `json:"mode"`
+	EmailVerificationRequired bool     `json:"emailVerificationRequired"`
+	ServiceInviteRequired     bool     `json:"serviceInviteRequired"`
+	EmailPolicy               string   `json:"emailPolicy"`
+	AgePolicy                 string   `json:"agePolicy"`
+	LocalRecoveryModes        []string `json:"localRecoveryModes"`
+	MFARequiredAtSignup       bool     `json:"mfaRequiredAtSignup"`
+	TermsURL                  string   `json:"termsUrl,omitempty"`
+	PrivacyPolicyURL          string   `json:"privacyPolicyUrl,omitempty"`
 }
 
 // PhoneMFAInfo exposes only delivery choices and legal disclosure material.
@@ -180,6 +184,8 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 	if selfHosted {
 		registrationMode = "invite_only"
 	}
+	emailPolicy := config.EffectiveEmailPolicy(instanceType, h.cfg.EmailPolicy)
+	agePolicy := config.EffectiveAgePolicy(instanceType, h.cfg.AgePolicy)
 
 	resp := Response{
 		SchemaVersion:   SchemaVersion,
@@ -199,7 +205,11 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 		},
 		Registration: RegistrationInfo{
 			Mode:                      registrationMode,
-			EmailVerificationRequired: true,
+			EmailVerificationRequired: emailPolicy == config.EmailPolicyRequired,
+			ServiceInviteRequired:     selfHosted,
+			EmailPolicy:               emailPolicy,
+			AgePolicy:                 agePolicy,
+			LocalRecoveryModes:        resolveLocalRecoveryModes(selfHosted, emailPolicy),
 			MFARequiredAtSignup:       h.cfg.RequireMFAAtSignup,
 			TermsURL:                  h.cfg.TermsURL,
 			PrivacyPolicyURL:          h.cfg.PrivacyPolicyURL,
@@ -240,6 +250,25 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 	c.Header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
 	c.Header("Pragma", "no-cache")
 	c.JSON(http.StatusOK, resp)
+}
+
+func resolveLocalRecoveryModes(selfHosted bool, emailPolicy string) []string {
+	switch emailPolicy {
+	case config.EmailPolicyDisabled:
+		modes := []string{"recovery_key", "trusted_device"}
+		if selfHosted {
+			modes = append(modes, "admin_token")
+		}
+		return modes
+	case config.EmailPolicyOptional:
+		modes := []string{"email", "recovery_key", "trusted_device"}
+		if selfHosted {
+			modes = append(modes, "admin_token")
+		}
+		return modes
+	default:
+		return []string{"email", "recovery_key", "trusted_device"}
+	}
 }
 
 func resolveDisplayName(cfg *config.Config, selfHosted bool) string {

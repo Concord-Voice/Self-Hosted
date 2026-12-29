@@ -47,7 +47,7 @@ const (
 const verbUnlock = "unlock"
 
 // adminCtlUsage is the one verb list shown for a missing or unknown verb.
-const adminCtlUsage = "bootstrap|reset-enrollment|unlock|lookup-id|export-agent-authorizer|service-invite|service-role"
+const adminCtlUsage = "bootstrap|reset-enrollment|unlock|lookup-id|export-agent-authorizer|service-invite|service-role|issue-user-recovery"
 
 const agentAuthorizerProjectionPath = "/etc/concord-voice/agent-authorizers/authorizers.json"
 
@@ -55,7 +55,9 @@ const agentAuthorizerProjectionPath = "/etc/concord-voice/agent-authorizers/auth
 // Tests construct this against the isolated PG/Redis stack and an in-memory
 // stdin/stdout, so the verbs run with no real TTY and no global state.
 type adminCtlDeps struct {
-	repo   *AdminRepo
+	db           *sql.DB
+	instanceType string
+	repo         *AdminRepo
 	audit  *AuditLog
 	enroll *EnrollmentStore
 	// lockout is the sign-in lockout the unlock verb clears.
@@ -146,6 +148,8 @@ func RunAdminCtl(args []string) int {
 		return writer, writer, nil
 	}
 	deps := adminCtlDeps{
+		db:            db,
+		instanceType:  cfg.InstanceType,
 		repo:          NewAdminRepo(db),
 		audit:         NewAuditLog(db),
 		enroll:        NewEnrollmentStore(rdb),
@@ -252,6 +256,12 @@ func runAdminCtl(ctx context.Context, deps adminCtlDeps, args []string) int {
 	case verbServiceRole:
 		if err := runServiceRoleCLI(ctx, deps, rest); err != nil {
 			outf(deps.stderr, "admin service-role failed: %v\n", err)
+			return 1
+		}
+		return 0
+	case verbIssueUserRecovery:
+		if err := runIssueUserRecoveryCLI(ctx, deps, rest); err != nil {
+			outf(deps.stderr, "admin issue-user-recovery failed: %v\n", err)
 			return 1
 		}
 		return 0

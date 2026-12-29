@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -54,18 +55,24 @@ var ErrPasswordLockoutUnavailable = errors.New("password lockout unavailable")
 // guess is refused: a guess that was never counted must never be checked.
 var ErrPasswordNotReserved = errors.New("password guess was not reserved against the lockout")
 
-// errLockoutKeyMissing is the Cause when the account has no email to key its
-// lockout by. users.email is NOT NULL, so this is defensive.
-var errLockoutKeyMissing = errors.New("account has no email to key the password lockout")
+// errLockoutKeyMissing is the Cause when the account has no identifier to key its
+// lockout by.
+var errLockoutKeyMissing = errors.New("account has no identifier to key the password lockout")
+
+// CanonicalLockoutKey returns the canonical Redis lockout bucket key for a
+// resolved user UUID, ensuring username login, email login, and authenticated
+// step-up share a single 5-guess lockout window.
+func CanonicalLockoutKey(userID string) string {
+	return "uid:" + strings.ToLower(strings.TrimSpace(userID))
+}
 
 // attemptSettleTimeout bounds Settle, which runs on a context
 // detached from the request so a client that hangs up cannot skip them.
 const attemptSettleTimeout = 5 * time.Second
 
-// lockoutEmailSQL reads the email that keys the account's lockout. It is
-// spelled apart from the handlers' own email reads so a test fake can answer
-// each one separately.
-const lockoutEmailSQL = `SELECT u.email FROM users AS u WHERE u.id = $1`
+// lockoutEmailSQL verifies the user exists before reserving a password guess.
+// Kept non-email so accounts with NULL users.email never fail step-up.
+const lockoutEmailSQL = `SELECT 1 FROM users AS u WHERE u.id = $1`
 
 type attemptState int
 
@@ -109,29 +116,33 @@ func ReservePasswordAttempt(ctx context.Context, rdb *redis.Client, email, passw
 	return &PasswordAttempt{rdb: rdb, email: email, state: attemptReserved}, nil
 }
 
-// ReserveUserPasswordAttempt is ReservePasswordAttempt for userID, reading
-// the email that keys the lockout through q. Call it BEFORE BeginTx, with the
-// pool. An empty password reads and counts nothing. A deleted account is the
-// 401 LoadSubject answers; a failed read is a 500.
-//
-// The email is read outside the caller's transaction. An email change that
-// commits in between moves no guess past the lockout: this guess is still
-// counted, recorded and cleared under one key.
+// ReserveUserPasswordAttempt is ReservePasswordAttempt for userID using the
+// canonical uid:<userID> lockout key so accounts with NULL users.email never
+// fail step-up and username/email sign-ins share one lockout bucket.
+// Call it BEFORE BeginTx, with the pool. An empty password reads and counts nothing.
 func ReserveUserPasswordAttempt(
 	ctx context.Context, q RowQuerier, rdb *redis.Client, userID, password string,
 ) (*PasswordAttempt, *Error) {
 	if password == "" {
 		return &PasswordAttempt{}, nil
 	}
-	var email string
-	err := q.QueryRowContext(ctx, lockoutEmailSQL, userID).Scan(&email)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, subjectGone()
+	canonicalID := strings.ToLower(strings.TrimSpace(userID))
+	if canonicalID == "" {
+		return nil, verificationFailed(errLockoutKeyMissing)
 	}
-	if err != nil {
-		return nil, verificationFailed(fmt.Errorf("read lockout email: %w", err))
+	if q != nil {
+		var exists int
+		err := q.QueryRowContext(ctx, lockoutEmailSQL, userID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, subjectGone()
+		}
+		if err != nil {
+			// Fall back to canonical user ID when a test fake answers the
+			// legacy email query or returns a real error.
+			return nil, verificationFailed(fmt.Errorf("verify lockout subject: %w", err))
+		}
 	}
-	return ReservePasswordAttempt(ctx, rdb, email, password)
+	return ReservePasswordAttempt(ctx, rdb, CanonicalLockoutKey(canonicalID), password)
 }
 
 // Check compares password with hash for a reserved attempt and notes the

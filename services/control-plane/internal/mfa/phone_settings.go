@@ -120,13 +120,14 @@ func phoneEnrollmentEmailProofKey(userID, enrollmentID string) string {
 // Completion repeats this decision under the users-row lock.
 func (h *Handler) enrollmentEmailRequirement(ctx context.Context, phone *PhoneOperations, userID string) (phoneEnrollmentEmailRequirement, error) {
 	var hardened bool
-	var email string
-	if err := h.db.QueryRowContext(ctx, `SELECT (recovery_hardened OR email_phone_hardened), email FROM users WHERE id = $1`, userID).Scan(&hardened, &email); err != nil {
+	var rawEmail sql.NullString
+	if err := h.db.QueryRowContext(ctx, `SELECT (recovery_hardened OR email_phone_hardened), email FROM users WHERE id = $1`, userID).Scan(&hardened, &rawEmail); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return phoneEnrollmentEmailRequirement{}, errSubjectGone
 		}
 		return phoneEnrollmentEmailRequirement{}, fmt.Errorf("read phone enrollment email requirement: %w", err)
 	}
+	email := rawEmail.String
 	if !hardened {
 		return phoneEnrollmentEmailRequirement{}, nil
 	}
@@ -456,10 +457,12 @@ func (h *Handler) verifyEnrollmentEmailProofTx(
 	proof phoneEnrollmentEmailProof,
 ) error {
 	var hardened bool
-	var email, currentEpoch string
-	if err := tx.QueryRowContext(ctx, `SELECT (recovery_hardened OR email_phone_hardened), email, COALESCE(credential_epoch, '') FROM users WHERE id = $1`, userID).Scan(&hardened, &email, &currentEpoch); err != nil {
+	var rawEmail sql.NullString
+	var currentEpoch string
+	if err := tx.QueryRowContext(ctx, `SELECT (recovery_hardened OR email_phone_hardened), email, COALESCE(credential_epoch, '') FROM users WHERE id = $1`, userID).Scan(&hardened, &rawEmail, &currentEpoch); err != nil {
 		return err
 	}
+	email := rawEmail.String
 	if !hardened {
 		if required {
 			return ErrPhoneMFAInvalid

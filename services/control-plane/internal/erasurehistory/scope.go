@@ -89,13 +89,15 @@ func (s *Service) actor(ctx context.Context, a lf.AccessIdentity) (identity, err
 }
 
 func (s *Service) bind(ctx context.Context, tx *sql.Tx, a lf.AccessIdentity, x *identity) error {
-	err := tx.QueryRowContext(ctx, `SELECT email,email_verified FROM users WHERE id=$1 AND NOT disabled`, a.UserID).Scan(&x.recipient, &x.verified)
+	var recipient sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT email,email_verified FROM users WHERE id=$1 AND NOT disabled`, a.UserID).Scan(&recipient, &x.verified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrUnauthorized
 	}
 	if err != nil {
 		return ErrUnavailable
 	}
+	x.recipient = recipient.String
 	c := s.Contract
 	x.binding = s.mac("identity", c.Realm, c.Operator, c.PolicyURL, c.CapabilityVersion, c.DisclosureVersion, a.UserID, x.family, a.CredentialEpoch, x.recipient, x.verified)
 	return nil
