@@ -222,25 +222,6 @@ func customizedSettings(cfg *config.Config) []CustomizedSetting {
 	return out
 }
 
-func resolveLocalRecoveryModes(selfHosted bool, emailPolicy string) []string {
-	switch emailPolicy {
-	case config.EmailPolicyDisabled:
-		modes := []string{"recovery_key", "trusted_device"}
-		if selfHosted {
-			modes = append(modes, "admin_token")
-		}
-		return modes
-	case config.EmailPolicyOptional:
-		modes := []string{"email", "recovery_key", "trusted_device"}
-		if selfHosted {
-			modes = append(modes, "admin_token")
-		}
-		return modes
-	default:
-		return []string{"email", "recovery_key", "trusted_device"}
-	}
-}
-
 // GetCapabilities returns the capability descriptor. Public — no auth.
 func (h *Handler) GetCapabilities(c *gin.Context) {
 	instanceType := config.NormalizeInstanceType(h.cfg.InstanceType)
@@ -284,7 +265,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			ServiceInviteRequired:     selfHosted,
 			EmailPolicy:               emailPolicy,
 			AgePolicy:                 agePolicy,
-			LocalRecoveryModes:        resolveLocalRecoveryModes(selfHosted, emailPolicy),
+			LocalRecoveryModes:        config.LocalRecoveryModes(selfHosted, emailPolicy),
 			MFAEnabled:                true,
 			MFAMethods:                mfaMethods,
 			MFARequiredAtSignup:       h.cfg.RequireMFAAtSignup,

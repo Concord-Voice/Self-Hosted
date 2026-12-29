@@ -21,12 +21,12 @@ SaaS deployments (`INSTANCE_TYPE=saas`) fail closed if `EMAIL_POLICY` is not `re
   - `POST /api/v1/auth/recovery/begin` returns `403 email_recovery_disabled`.
 - `EMAIL_POLICY=optional`:
   - Blank email registers directly in a single PostgreSQL transaction (inserts user with `email = NULL`, keys, consumes service invite atomically, mints session with `has_email: false`, zero SMTP).
-  - Non-blank email requires SMTP verification via `pending_registrations` (returns `503 email_delivery_unavailable` if SMTP is not configured).
+  - Non-blank email requires SMTP verification via `pending_registrations` (`SMTP_HOST` remains required by production config validation when `EMAIL_POLICY=optional`; `503 email_delivery_unavailable` is returned if `emailSvc` is unwired).
   - Access JWTs carry `has_email: false|true`; verified routes allow `!has_email || email_verified`.
 - `EMAIL_POLICY=required`:
   - Preserves the full email-verified registration, login, and recovery contract.
 - `AGE_POLICY=disabled` vs `enabled`:
-  - `disabled`: registration does not require `age_confirmation`; optional `age_acknowledged: true` records `users.age_acknowledged_at`. `GET /api/v1/age/policy` remains static, IP/header-blind, zero-DB/Redis and includes `"age_policy": "disabled"`. Claim/resync routes return non-disabling `409 age_policy_disabled`.
+  - `disabled`: registration does not require `age_confirmation`; on the direct no-email path, optional `age_acknowledged: true` records `users.age_acknowledged_at`. `GET /api/v1/age/policy` remains static, IP/header-blind, zero-DB/Redis and includes `"age_policy": "disabled"`. Claim/resync routes return non-disabling `409 age_policy_disabled`.
   - `enabled`: preserves full age verification gating and `age_verified = true` behavior.
 
 ## Discovery Contracts

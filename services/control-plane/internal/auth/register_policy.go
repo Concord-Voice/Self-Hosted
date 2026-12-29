@@ -2,9 +2,7 @@ package auth
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -42,7 +40,7 @@ func (h *Handler) SetRegistrationPolicy(emailPolicy, agePolicy string) {
 var dummyLoginPasswordHash = func() string {
 	h, err := HashPassword("concord-dummy-timing-equalization-only")
 	if err != nil {
-		return ""
+		panic("auth: failed to compute dummy login password hash: " + err.Error())
 	}
 	return h
 }()
@@ -55,27 +53,30 @@ func (h *Handler) effectiveAgePolicy() string {
 	return config.EffectiveAgePolicy(h.instanceType, h.agePolicy)
 }
 
-func (h *Handler) validateRegistrationPolicy(req *RegisterRequest) (email string, code string, err error) {
-	emailPolicy := h.effectiveEmailPolicy()
-	agePolicy := h.effectiveAgePolicy()
-	email = strings.ToLower(strings.TrimSpace(req.Email))
-
+func validateRegistrationEmailPolicy(email, emailPolicy string) (code string, err error) {
 	switch emailPolicy {
 	case config.EmailPolicyDisabled:
 		if email != "" {
-			return "", errCodeEmailNotAccepted, fmt.Errorf("email addresses are not accepted on this instance")
+			return errCodeEmailNotAccepted, fmt.Errorf("email addresses are not accepted on this instance")
 		}
 	case config.EmailPolicyOptional:
 		if email != "" && !isValidRegistrationEmail(email) {
-			return "", "invalid_email", fmt.Errorf("valid email is required")
+			return "invalid_email", fmt.Errorf("valid email is required")
 		}
 	default:
 		if email == "" || !isValidRegistrationEmail(email) {
-			return "", "invalid_email", fmt.Errorf("valid email is required")
+			return "invalid_email", fmt.Errorf("valid email is required")
 		}
 	}
+	return "", nil
+}
 
-	if agePolicy == config.AgePolicyEnabled && !req.AgeConfirmation {
+func (h *Handler) validateRegistrationPolicy(req *RegisterRequest) (email, code string, err error) {
+	email = strings.ToLower(strings.TrimSpace(req.Email))
+	if code, err = validateRegistrationEmailPolicy(email, h.effectiveEmailPolicy()); err != nil {
+		return "", code, err
+	}
+	if h.effectiveAgePolicy() == config.AgePolicyEnabled && !req.AgeConfirmation {
 		return "", "age_confirmation_required", fmt.Errorf("You must be at least 16 years old to create an account") //nolint:staticcheck // ST1005: user-facing message rendered directly in UI
 	}
 	if !config.IsSelfHostedInstance(h.instanceType) && (!req.TermsAccepted || !req.PrivacyAccepted) {
@@ -101,8 +102,12 @@ func isValidRegistrationEmail(addr string) bool {
 // unknownLoginLockoutKey hashes an unresolved login identifier so Redis keys
 // never store raw usernames or email addresses for unknown accounts.
 func unknownLoginLockoutKey(identifier string) string {
-	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(identifier))))
-	return "unknown:" + hex.EncodeToString(sum[:])
+	sum := sha256Hex(strings.ToLower(strings.TrimSpace(identifier)))
+	return "unknown:" + sum
+}
+
+func sha256Hex(s string) string {
+	return HashRefreshToken(s)
 }
 
 func (h *Handler) resolveLoginIdentifier(req *LoginRequest) (identifier string, isEmail bool, errCode string, err error) {
@@ -119,21 +124,18 @@ func (h *Handler) resolveLoginIdentifier(req *LoginRequest) (identifier string, 
 		return "", false, "invalid_request", errors.New("identifier or email is required")
 	}
 
-	emailPolicy := h.effectiveEmailPolicy()
-	if emailPolicy == config.EmailPolicyDisabled {
+	if h.effectiveEmailPolicy() == config.EmailPolicyDisabled {
 		if strings.Contains(chosen, "@") {
 			return "", false, errCodeEmailLoginDisabled, errors.New("email sign-in is disabled on this instance; use your username")
 		}
 		return strings.ToLower(chosen), false, "", nil
 	}
 
-	if !config.IsSelfHostedInstance(h.instanceType) && rawIdent == "" && !isValidRegistrationEmail(strings.ToLower(rawEmail)) {
+	lower := strings.ToLower(chosen)
+	if !config.IsSelfHostedInstance(h.instanceType) && !isValidRegistrationEmail(lower) {
 		return "", false, "invalid_request", errors.New("valid email is required")
 	}
-	if strings.Contains(chosen, "@") {
-		return strings.ToLower(chosen), true, "", nil
-	}
-	return strings.ToLower(chosen), false, "", nil
+	return lower, strings.Contains(lower, "@"), "", nil
 }
 
 func (h *Handler) lookupUserForLoginByIdentifier(identifier string, isEmail bool) (models.User, string, sql.NullTime, error) {
@@ -161,6 +163,65 @@ func (h *Handler) lookupUserForLoginByIdentifier(identifier string, isEmail bool
 	return user, credEpoch.String, mfaEnabledAt, err
 }
 
+type directAccountInsert struct {
+	userID       string
+	username     string
+	passwordHash string
+	req          *RegisterRequest
+	publicKey    []byte
+	wrappedKey   []byte
+	salt         []byte
+	now          time.Time
+}
+
+func (h *Handler) insertDirectAccountTx(ctx context.Context, tx *sql.Tx, in directAccountInsert) error {
+	var setupCompletedAt interface{} = in.now
+	if h.requireMFAAtSignup {
+		setupCompletedAt = nil
+	}
+	var termsAt, privacyAt, ageAckAt interface{}
+	if in.req.TermsAccepted {
+		termsAt = in.now
+	}
+	if in.req.PrivacyAccepted {
+		privacyAt = in.now
+	}
+	ageVerified := h.effectiveAgePolicy() == config.AgePolicyEnabled && in.req.AgeConfirmation
+	if h.effectiveAgePolicy() == config.AgePolicyDisabled && in.req.AgeAcknowledged {
+		ageAckAt = in.now
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO users (id, email, username, password_hash, email_verified, age_verified, age_acknowledged_at, setup_completed_at, terms_accepted_at, privacy_accepted_at)
+		 VALUES ($1, NULL, $2, $3, FALSE, $4, $5, $6, $7, $8)`,
+		in.userID, in.username, in.passwordHash, ageVerified, ageAckAt, setupCompletedAt, termsAt, privacyAt,
+	); err != nil {
+		return err
+	}
+	kdAlg := in.req.KeyDerivationAlg
+	if kdAlg == "" {
+		kdAlg = "argon2id"
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO user_keys (user_id, wrapped_private_key, key_derivation_salt, key_derivation_alg, key_version)
+		 VALUES ($1, $2, $3, $4, 1)`,
+		in.userID, in.wrappedKey, in.salt, kdAlg,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO public_keys (user_id, public_key, key_version)
+		 VALUES ($1, $2, 1)`,
+		in.userID, in.publicKey,
+	); err != nil {
+		return err
+	}
+	if h.pending != nil && h.pending.authorityConfigured {
+		return keystatus.MarkRegisteredTx(ctx, tx, in.userID)
+	}
+	return nil
+}
+
 func (h *Handler) registerDirectNoEmail(
 	c *gin.Context,
 	req *RegisterRequest,
@@ -168,6 +229,10 @@ func (h *Handler) registerDirectNoEmail(
 	publicKey, wrappedKey, salt []byte,
 ) {
 	ctx := c.Request.Context()
+	newUserID := uuid.New().String()
+	// Resolve tier BEFORE opening the DB transaction (#2450 pool-deadlock invariant).
+	tier := h.entCache.GetTier(ctx, newUserID)
+
 	passwordHash, err := HashPassword(req.Password)
 	if err != nil {
 		h.log.Error("Failed to hash password", "error", err)
@@ -183,81 +248,41 @@ func (h *Handler) registerDirectNoEmail(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	newUserID := uuid.New().String()
-	now := time.Now().UTC()
-	var setupCompletedAt interface{} = now
-	if h.requireMFAAtSignup {
-		setupCompletedAt = nil
-	}
-	var termsAt, privacyAt interface{}
-	if req.TermsAccepted {
-		termsAt = now
-	}
-	if req.PrivacyAccepted {
-		privacyAt = now
-	}
-	var ageAckAt interface{}
-	ageVerified := h.effectiveAgePolicy() == config.AgePolicyEnabled && req.AgeConfirmation
-	if h.effectiveAgePolicy() == config.AgePolicyDisabled && req.AgeAcknowledged {
-		ageAckAt = now
+	// Validate and reserve the service invite before inserting users so a bad
+	// or already-consumed invite returns 403 rather than a 409 username oracle.
+	ownerDigest, err := h.reserveDirectServiceInviteTx(ctx, tx, req.ServiceInviteCode, newUserID)
+	if err != nil {
+		h.writeDirectInviteError(c, err)
+		return
 	}
 
-	if _, err = tx.ExecContext(ctx,
-		`INSERT INTO users (id, email, username, password_hash, email_verified, age_verified, age_acknowledged_at, setup_completed_at, terms_accepted_at, privacy_accepted_at)
-		 VALUES ($1, NULL, $2, $3, FALSE, $4, $5, $6, $7, $8)`,
-		newUserID, normalizedUsername, passwordHash, ageVerified, ageAckAt, setupCompletedAt, termsAt, privacyAt,
-	); err != nil {
+	now := time.Now().UTC()
+	if err := h.insertDirectAccountTx(ctx, tx, directAccountInsert{
+		userID:       newUserID,
+		username:     normalizedUsername,
+		passwordHash: passwordHash,
+		req:          req,
+		publicKey:    publicKey,
+		wrappedKey:   wrappedKey,
+		salt:         salt,
+		now:          now,
+	}); err != nil {
 		var pqErr *pq.Error
 		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
 			c.JSON(http.StatusConflict, gin.H{"error": "Username already taken"})
 			return
 		}
-		h.log.Error("Failed to insert no-email user", "error", err)
+		h.log.Error("Failed to insert no-email account", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateAccount})
 		return
 	}
 
-	kdAlg := req.KeyDerivationAlg
-	if kdAlg == "" {
-		kdAlg = "argon2id"
-	}
-	if _, err = tx.ExecContext(ctx,
-		`INSERT INTO user_keys (user_id, wrapped_private_key, key_derivation_salt, key_derivation_alg, key_version)
-		 VALUES ($1, $2, $3, $4, 1)`,
-		newUserID, wrappedKey, salt, kdAlg,
-	); err != nil {
-		h.log.Error("Failed to insert user keys", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateAccount})
-		return
-	}
-	if _, err = tx.ExecContext(ctx,
-		`INSERT INTO public_keys (user_id, public_key, key_version)
-		 VALUES ($1, $2, 1)`,
-		newUserID, publicKey,
-	); err != nil {
-		h.log.Error("Failed to insert public key", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateAccount})
-		return
-	}
-	if h.pending != nil && h.pending.authorityConfigured {
-		if err = keystatus.MarkRegisteredTx(ctx, tx, newUserID); err != nil {
-			h.log.Error("Failed to mark key registration", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateAccount})
-			return
-		}
-	}
-
-	if err := h.consumeDirectServiceInviteTx(ctx, tx, req.ServiceInviteCode, newUserID); err != nil {
-		if errors.Is(err, serviceinvites.ErrInvalidInvite) || errors.Is(err, serviceinvites.ErrInviteRequired) {
-			c.JSON(http.StatusForbidden, gin.H{"error": errMsgServiceInviteRequired, "code": "service_invite_required"})
-			return
-		}
-		h.log.Error("Failed to consume service invite for direct registration", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateAccount})
+	if err := h.consumeReservedDirectInviteTx(ctx, tx, ownerDigest, newUserID); err != nil {
+		h.writeDirectInviteError(c, err)
 		return
 	}
 
-	tokens, expiresAt, err := h.mintDirectSessionTx(ctx, tx, c, newUserID)
+	tokens, expiresAt, err := h.mintDirectSessionTx(ctx, tx, c, newUserID, tier)
 	if err != nil {
 		h.log.Error("Failed to mint session for direct registration", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateAccount})
@@ -289,9 +314,18 @@ func (h *Handler) registerDirectNoEmail(
 	})
 }
 
-func (h *Handler) consumeDirectServiceInviteTx(ctx context.Context, tx *sql.Tx, rawCode, userID string) error {
+func (h *Handler) writeDirectInviteError(c *gin.Context, err error) {
+	if errors.Is(err, serviceinvites.ErrInvalidInvite) || errors.Is(err, serviceinvites.ErrInviteRequired) {
+		c.JSON(http.StatusForbidden, gin.H{"error": errMsgServiceInviteRequired, "code": "service_invite_required"})
+		return
+	}
+	h.log.Error("Failed to consume service invite for direct registration", "error", err)
+	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCreateAccount})
+}
+
+func (h *Handler) reserveDirectServiceInviteTx(ctx context.Context, tx *sql.Tx, rawCode, userID string) ([]byte, error) {
 	if h.serviceInvites == nil {
-		return nil
+		return nil, nil
 	}
 	resID := uuid.New()
 	ownerDigest := serviceinvites.OwnerDigest(serviceInviteLocalPendingDomain, "direct:"+userID)
@@ -302,23 +336,28 @@ func (h *Handler) consumeDirectServiceInviteTx(ctx context.Context, tx *sql.Tx, 
 		OwnerDigest:     ownerDigest,
 		ExpiresAt:       time.Now().Add(5 * time.Minute),
 	}); err != nil {
-		return err
+		return nil, err
+	}
+	return ownerDigest, nil
+}
+
+func (h *Handler) consumeReservedDirectInviteTx(ctx context.Context, tx *sql.Tx, ownerDigest []byte, userID string) error {
+	if h.serviceInvites == nil || len(ownerDigest) == 0 {
+		return nil
 	}
 	uid, err := uuid.Parse(userID)
 	if err != nil {
 		return err
 	}
-	if _, err := h.serviceInvites.ConsumeReservationTx(ctx, tx, serviceinvites.ConsumeInput{
+	_, err = h.serviceInvites.ConsumeReservationTx(ctx, tx, serviceinvites.ConsumeInput{
 		OwnerDigest: ownerDigest,
 		UserID:      uid,
 		Via:         serviceinvites.ConsumedLocalRegister,
-	}); err != nil {
-		return err
-	}
-	return nil
+	})
+	return err
 }
 
-func (h *Handler) mintDirectSessionTx(ctx context.Context, tx *sql.Tx, c *gin.Context, userID string) (confirmSessionTokens, time.Time, error) {
+func (h *Handler) mintDirectSessionTx(ctx context.Context, tx *sql.Tx, c *gin.Context, userID, tier string) (confirmSessionTokens, time.Time, error) {
 	userAuthority, err := lockMintUserTx(ctx, tx, userID)
 	if err != nil {
 		return confirmSessionTokens{}, time.Time{}, err
@@ -328,8 +367,13 @@ func (h *Handler) mintDirectSessionTx(ctx context.Context, tx *sql.Tx, c *gin.Co
 	if err != nil {
 		return confirmSessionTokens{}, time.Time{}, err
 	}
-	tier := h.entCache.GetTier(ctx, userID)
-	prepared, err := prepareFamilyAccessTxWithEmail(ctx, tx, family, tokenID, false, true, tier, true)
+	prepared, err := prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
+		sid:           tokenID,
+		emailVerified: false,
+		noEmail:       true,
+		tier:          tier,
+		primaryAuth:   true,
+	})
 	if err != nil {
 		return confirmSessionTokens{}, time.Time{}, err
 	}

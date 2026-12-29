@@ -98,6 +98,9 @@ func TestResolveLoginIdentifier(t *testing.T) {
 	_, _, code, err = hSaaS.resolveLoginIdentifier(&LoginRequest{Email: "not-an-email"})
 	require.Error(t, err)
 	assert.Equal(t, "invalid_request", code)
+	_, _, code, err = hSaaS.resolveLoginIdentifier(&LoginRequest{Identifier: "not-an-email"})
+	require.Error(t, err)
+	assert.Equal(t, "invalid_request", code)
 }
 
 func TestRecoveryBegin_DisabledEmailPolicyReturns403(t *testing.T) {
@@ -124,6 +127,13 @@ func TestRecoveryVerifyLocal_DisabledOnSaaS(t *testing.T) {
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/auth/recovery/verify-local", bytes.NewBufferString(`{"username":"alice","recovery_token":"abc"}`)))
 	require.Equal(t, http.StatusForbidden, w.Code)
+
+	hSH := &Handler{instanceType: config.InstanceTypeSelfHosted, log: logger.New("test")}
+	rSH := gin.New()
+	rSH.POST("/api/v1/auth/recovery/verify-local", hSH.RecoveryVerifyLocal)
+	wSH := httptest.NewRecorder()
+	rSH.ServeHTTP(wSH, httptest.NewRequest(http.MethodPost, "/api/v1/auth/recovery/verify-local", bytes.NewBufferString(`{"username":"alice","recovery_token":"abc"}`)))
+	require.Equal(t, http.StatusServiceUnavailable, wSH.Code)
 }
 
 func TestUnknownLoginLockoutKey_HashesIdentifier(t *testing.T) {

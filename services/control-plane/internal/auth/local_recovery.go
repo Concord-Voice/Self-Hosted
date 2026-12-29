@@ -81,12 +81,27 @@ func IssueLocalRecoveryToken(
 	now := time.Now().UTC()
 	expiresAt := now.Add(ttl)
 
-	if _, err := db.ExecContext(ctx,
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return IssuedLocalRecoveryToken{}, fmt.Errorf("begin local recovery issuance tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE local_recovery_tokens SET consumed_at = NOW() WHERE user_id = $1 AND consumed_at IS NULL`,
+		userID,
+	); err != nil {
+		return IssuedLocalRecoveryToken{}, fmt.Errorf("revoke prior local recovery tokens: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO local_recovery_tokens (user_id, token_hash, credential_epoch, issued_by, created_at, expires_at)
 		 VALUES ($1, $2, $3, $4, $5, $6)`,
 		userID, digest[:], credEpoch.String, strings.TrimSpace(issuedBy), now, expiresAt,
 	); err != nil {
 		return IssuedLocalRecoveryToken{}, fmt.Errorf("store local recovery token: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return IssuedLocalRecoveryToken{}, fmt.Errorf("commit local recovery token: %w", err)
 	}
 	return IssuedLocalRecoveryToken{
 		UserID:    userID,
@@ -145,6 +160,11 @@ func (h *Handler) RecoveryVerifyLocal(c *gin.Context) {
 		return
 	}
 
+	if h.mfaChecker == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errRecoveryVerificationFailed, "code": "mfa_unavailable"})
+		return
+	}
+
 	ctx := c.Request.Context()
 	userID, _, err := ConsumeLocalRecoveryToken(ctx, h.db, req.Username, req.RecoveryToken)
 	if err != nil {
@@ -157,15 +177,13 @@ func (h *Handler) RecoveryVerifyLocal(c *gin.Context) {
 		return
 	}
 
-	if h.mfaChecker != nil {
-		methods, ok := h.recoveryMethods(ctx, c, userID)
-		if !ok {
-			return
-		}
-		if len(methods) > 0 {
-			h.issueRecoveryChallenge(ctx, c, userID, methods, "")
-			return
-		}
+	methods, ok := h.recoveryMethods(ctx, c, userID)
+	if !ok {
+		return
+	}
+	if len(methods) > 0 {
+		h.issueRecoveryChallenge(ctx, c, userID, methods, "")
+		return
 	}
 
 	h.CompleteRecovery(c, userID, "local_admin_token")

@@ -50,7 +50,7 @@ func runIssueUserRecoveryCLI(ctx context.Context, deps adminCtlDeps, args []stri
 	}
 
 	if deps.audit != nil {
-		_ = deps.audit.Write(ctx, AuditEvent{
+		if err := deps.audit.Write(ctx, AuditEvent{
 			Actor:     "cli",
 			EventType: eventUserRecoveryCLI,
 			Result:    AuditSuccess,
@@ -60,7 +60,10 @@ func runIssueUserRecoveryCLI(ctx context.Context, deps adminCtlDeps, args []stri
 				"username":   issued.Username,
 				"expires_at": issued.ExpiresAt.UTC().Format(time.RFC3339),
 			},
-		})
+		}); err != nil {
+			outf(deps.stderr, "admin issue-user-recovery: audit write failed: %v\n", err)
+			return fmt.Errorf("record audit event: %w", err)
+		}
 	}
 
 	outf(deps.stdout, "recovery_token=%s\nusername=%s\nexpires_at=%s\n",

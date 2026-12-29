@@ -92,3 +92,24 @@ func EffectiveAgePolicy(instanceType, policy string) string {
 		return AgePolicyDisabled
 	}
 }
+
+// LocalRecoveryModes returns the advertised recovery modes for the deployment's
+// instance type and effective email policy.
+func LocalRecoveryModes(selfHosted bool, emailPolicy string) []string {
+	switch emailPolicy {
+	case EmailPolicyDisabled:
+		modes := []string{"recovery_key", "trusted_device"}
+		if selfHosted {
+			modes = append(modes, "admin_token")
+		}
+		return modes
+	case EmailPolicyOptional:
+		modes := []string{"email", "recovery_key", "trusted_device"}
+		if selfHosted {
+			modes = append(modes, "admin_token")
+		}
+		return modes
+	default:
+		return []string{"email", "recovery_key", "trusted_device"}
+	}
+}

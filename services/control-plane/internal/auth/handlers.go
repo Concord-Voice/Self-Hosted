@@ -2394,7 +2394,13 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 		writeLoginFamilyError(c, err, errMsgInvalidCredentials, errMsgLoginFailed)
 		return false
 	}
-	prepared, err := prepareFamilyAccessTxWithEmail(ctx, tx, family, tokenID, user.EmailVerified, !rawEmail.Valid || rawEmail.String == "", tier, true)
+	prepared, err := prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
+		sid:           tokenID,
+		emailVerified: user.EmailVerified,
+		noEmail:       !rawEmail.Valid || rawEmail.String == "",
+		tier:          tier,
+		primaryAuth:   true,
+	})
 	if err != nil {
 		writeLoginFamilyError(c, err, errMsgInvalidCredentials, errMsgLoginFailed)
 		return false
@@ -3226,7 +3232,13 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 		writeLoginFamilyError(c, err, errMsgInvalidRefreshToken, errMsgRefreshFailed)
 		return
 	}
-	prepared, err := prepareFamilyAccessTxWithEmail(ctx, tx, family, newTokenID, refreshEmailVerified, !refreshEmail.Valid || refreshEmail.String == "", tier, false)
+	prepared, err := prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
+		sid:           newTokenID,
+		emailVerified: refreshEmailVerified,
+		noEmail:       !refreshEmail.Valid || refreshEmail.String == "",
+		tier:          tier,
+		primaryAuth:   false,
+	})
 	if err != nil {
 		writeLoginFamilyError(c, err, errMsgInvalidRefreshToken, errMsgRefreshFailed)
 		return
@@ -3442,7 +3454,13 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 	}
 	newTokenHash := HashRefreshToken(newRefreshToken)
 	newTokenID := uuid.New().String()
-	prepared, err := prepareFamilyAccessTxWithEmail(ctx, tx, family, newTokenID, graceEmailVerified, !graceEmail.Valid || graceEmail.String == "", tier, false)
+	prepared, err := prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
+		sid:           newTokenID,
+		emailVerified: graceEmailVerified,
+		noEmail:       !graceEmail.Valid || graceEmail.String == "",
+		tier:          tier,
+		primaryAuth:   false,
+	})
 	if err != nil {
 		writeLoginFamilyError(c, err, errMsgInvalidRefreshToken, errMsgRefreshFailed)
 		return

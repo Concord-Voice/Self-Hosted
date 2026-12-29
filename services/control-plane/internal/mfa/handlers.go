@@ -3252,6 +3252,10 @@ func (h *Handler) resolveEmailMFATarget(ctx context.Context, c *gin.Context, cla
 			userEmail = backupEmail
 		}
 	}
+	if userEmail == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "No email address is configured for this account", "code": "email_not_configured"})
+		return "", false
+	}
 	return userEmail, true
 }
 
@@ -3587,11 +3591,10 @@ func (h *Handler) WebAuthnVerifyInlineFinish(c *gin.Context) {
 // ── WebAuthn Helpers ─────────────────────────────────────────────────────────
 
 func (h *Handler) buildWebAuthnUser(ctx context.Context, userID string) (*WebAuthnUser, error) {
-	var rawEmail sql.NullString
 	var username, displayName string
 	err := h.db.QueryRowContext(ctx,
-		`SELECT email, username, COALESCE(display_name, username) FROM users WHERE id = $1`, userID,
-	).Scan(&rawEmail, &username, &displayName)
+		`SELECT username, COALESCE(display_name, username) FROM users WHERE id = $1`, userID,
+	).Scan(&username, &displayName)
 	if err != nil {
 		return nil, fmt.Errorf("fetch user: %w", err)
 	}

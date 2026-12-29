@@ -209,7 +209,7 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 			ServiceInviteRequired:     selfHosted,
 			EmailPolicy:               emailPolicy,
 			AgePolicy:                 agePolicy,
-			LocalRecoveryModes:        resolveLocalRecoveryModes(selfHosted, emailPolicy),
+			LocalRecoveryModes:        config.LocalRecoveryModes(selfHosted, emailPolicy),
 			MFARequiredAtSignup:       h.cfg.RequireMFAAtSignup,
 			TermsURL:                  h.cfg.TermsURL,
 			PrivacyPolicyURL:          h.cfg.PrivacyPolicyURL,
@@ -250,25 +250,6 @@ func (h *Handler) GetDescriptor(c *gin.Context) {
 	c.Header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
 	c.Header("Pragma", "no-cache")
 	c.JSON(http.StatusOK, resp)
-}
-
-func resolveLocalRecoveryModes(selfHosted bool, emailPolicy string) []string {
-	switch emailPolicy {
-	case config.EmailPolicyDisabled:
-		modes := []string{"recovery_key", "trusted_device"}
-		if selfHosted {
-			modes = append(modes, "admin_token")
-		}
-		return modes
-	case config.EmailPolicyOptional:
-		modes := []string{"email", "recovery_key", "trusted_device"}
-		if selfHosted {
-			modes = append(modes, "admin_token")
-		}
-		return modes
-	default:
-		return []string{"email", "recovery_key", "trusted_device"}
-	}
 }
 
 func resolveDisplayName(cfg *config.Config, selfHosted bool) string {

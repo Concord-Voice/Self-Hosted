@@ -137,8 +137,7 @@ func ReserveUserPasswordAttempt(
 			return nil, subjectGone()
 		}
 		if err != nil {
-			// Fall back to canonical user ID when a test fake answers the
-			// legacy email query or returns a real error.
+			// Fail closed on any subject lookup error rather than guessing a bucket.
 			return nil, verificationFailed(fmt.Errorf("verify lockout subject: %w", err))
 		}
 	}
