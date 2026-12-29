@@ -12,7 +12,7 @@ import (
 // routes shared would let a token minted for one be spent on the other.
 func TestPurposes_ClosedSet(t *testing.T) {
 	all := Purposes()
-	require.Len(t, all, 61, "one purpose per consumer route; update the table and this count together")
+	require.Len(t, all, 63, "one purpose per consumer route; update the table and this count together")
 
 	seen := map[Purpose]bool{}
 	for _, p := range all {
@@ -23,7 +23,7 @@ func TestPurposes_ClosedSet(t *testing.T) {
 	for _, p := range []Purpose{
 		PurposeBackupEmailSet, PurposeEmailSmsDisable, PurposePhoneEnrollment, PurposePhoneDisable, PurposeServerMFAEnforcementOff,
 		PurposeDMPurge, PurposeSessionRevoke, PurposeOwnershipTransfer, PurposePasswordChange, PurposeE2EEKeyReset,
-		PurposeMessageDelete, PurposeDMMessageDelete, PurposeChannelPurge, PurposeServerPurge,
+		PurposeMessageDelete, PurposeMessageEdit, PurposeDMMessageDelete, PurposeDMMessageEdit, PurposeChannelPurge, PurposeServerPurge,
 		PurposeAccountErase, PurposeWebAuthnDelete, PurposeSSOUnlink, PurposeSSOTrustEnable, PurposeOwnershipTransferConfirm,
 	} {
 		require.True(t, seen[p], "%q must be in the closed set", p)
@@ -36,7 +36,9 @@ func TestPurposes_ClosedSet(t *testing.T) {
 	// The delete and self-purge purposes are mirrored in the desktop's StepUpPurpose union
 	// (#3455), so their wire spelling is pinned here as well as there.
 	require.Equal(t, Purpose("messages.delete"), PurposeMessageDelete)
+	require.Equal(t, Purpose("messages.edit"), PurposeMessageEdit)
 	require.Equal(t, Purpose("dm.message_delete"), PurposeDMMessageDelete)
+	require.Equal(t, Purpose("dm.message_edit"), PurposeDMMessageEdit)
 	require.Equal(t, Purpose("messages.channel_purge"), PurposeChannelPurge)
 	require.Equal(t, Purpose("messages.server_purge"), PurposeServerPurge)
 	require.Equal(t, Purpose("mfa_settings.phone_enrollment"), PurposePhoneEnrollment)
@@ -88,7 +90,7 @@ func TestPurposes_ClosedSet(t *testing.T) {
 // routes are asserted by name as well as by count.
 func TestGraceEligiblePurposes_ClosedSet(t *testing.T) {
 	want := []Purpose{
-		PurposeMessageDelete, PurposeDMMessageDelete, PurposeChannelPurge, PurposeServerPurge,
+		PurposeMessageDelete, PurposeMessageEdit, PurposeDMMessageDelete, PurposeDMMessageEdit, PurposeChannelPurge, PurposeServerPurge,
 		PurposeChannelDelete, PurposeServerUpdate, PurposeServerIconUpload, PurposeServerBannerUpload,
 		PurposeMemberBan, PurposeMemberKickPurge, PurposeRoleDelete, PurposeChannelExpirationShorten,
 		PurposeServerVanityInviteSet, PurposeServerVanityInviteDelete,

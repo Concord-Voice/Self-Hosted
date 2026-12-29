@@ -869,7 +869,7 @@ func TestUpdateDMMessageCiphertextRetriesLegacyMembershipDriftWithoutDuplicateWr
 		result, ok := h.updateDMMessageCiphertext(c, convID, messageID.String(), updateDMMessageRequest{
 			Content:    "after",
 			KeyVersion: 1,
-		})
+		}, nil)
 		resultCh <- struct {
 			result updateDMMessageResult
 			ok     bool

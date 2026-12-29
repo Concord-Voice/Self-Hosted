@@ -619,10 +619,13 @@ func TestPurgeChannel_LargeChannelBatched(t *testing.T) {
 	}
 	ts := testhelpers.SetupTestServer(t)
 	owner := ts.CreateTestUser(t, "lg_owner")
+	_, err := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, owner.ID)
+	require.NoError(t, err)
 	serverID := ts.CreateTestServer(t, owner.ID, "lg-server")
 	channelID := ts.CreateTestChannel(t, serverID, "big")
 
-	_, err := ts.DB.Exec(`
+	_, err = ts.DB.Exec(`
 		INSERT INTO messages (id, channel_id, user_id, content, key_version, created_at)
 		SELECT gen_random_uuid(), $1, $2, 'bulk-' || g, 1, NOW() - (g || ' seconds')::interval
 		FROM generate_series(1, 12000) g`, channelID, owner.ID)

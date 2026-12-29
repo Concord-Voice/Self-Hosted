@@ -230,7 +230,9 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 		{stepup.PurposeDMClear, "stepup.VerifyMFAFactorTx (dm.verifyClearStepUp)", factorTx},
 		{stepup.PurposeServerMFAEnforcementOff, "mfaenforce.ConfirmTx (servers toggle OFF)", confirm},
 		{stepup.PurposeMessageDelete, "mfaenforce.ConfirmTx (messages channel delete soft-lock, via admitDeleteTx's confirmServerRuleTx)", confirm},
+		{stepup.PurposeMessageEdit, "mfaenforce.ConfirmTx (messages channel edit soft-lock, via admitDeleteTx's confirmServerRuleTx)", confirm},
 		{stepup.PurposeDMMessageDelete, "stepup.VerifyMFAFactorTx (dm message delete, via the Clear seam)", factorTx},
+		{stepup.PurposeDMMessageEdit, "stepup.VerifyMFAFactorTx (dm message edit, via the Clear seam)", factorTx},
 		{stepup.PurposeChannelPurge, "mfaenforce.ConfirmTx (messages channel purge: self-purge soft-lock and the D1 gate, via admitDeleteTx's confirmServerRuleTx)", confirm},
 		{stepup.PurposeServerPurge, "mfaenforce.ConfirmTx (messages server purge: self-purge soft-lock and the D1 gate, via admitDeleteTx's confirmServerRuleTx)", confirm},
 		// #3454's dangerous-action gates: every one reaches the verifier
@@ -282,7 +284,7 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 // route passing another route's purpose: that is pinned at the handler, as in
 // internal/users/key_reset_inline_purpose_test.go.
 func TestInlinePurpose_TablesCoverTheClosedSet(t *testing.T) {
-	require.Len(t, stepup.Purposes(), 17+44)
+	require.Len(t, stepup.Purposes(), 17+46)
 }
 
 // TestInlinePurpose_ProductionVerifierCallerCensus makes a new verifier caller
@@ -321,14 +323,14 @@ func TestInlinePurpose_ProductionVerifierCallerCensus(t *testing.T) {
 		"invites/vanity.go:putVanityInviteTx:Require":                                 {owners: []string{"PutVanityInvite"}},
 		"invites/vanity.go:deleteVanityInviteTx:Require":                              {owners: []string{"DeleteVanityInvite"}},
 		"directory/manage.go:runManageGateTx:Require":                                 {owners: []string{"UpsertServerDirectory", "DeleteServerDirectory", "RotateDirectoryInvite"}},
-		"dm/message_delete_softlock.go:confirmDMDeleteTx:VerifyOwnRuleTx":             {owners: []string{"confirmDMMessageDelete"}},
+		"dm/message_delete_softlock.go:confirmDMOwnRuleTx:VerifyOwnRuleTx":             {owners: []string{"confirmDMMessageDelete", "updateDMMessageUnderSoftLock"}},
 		"dm/purge.go:verifyPurgeStepUpWithMFA:VerifyMFAFactor":                        {owners: []string{"verifyPurgeStepUpWithMFA"}},
 		"dm/visibility.go:verifyClearStepUp:VerifyOwnRuleTx":                          {owners: []string{"ClearConversation"}},
 		"emojis/mutations.go:createEmojiTx:Require":                                   {owners: []string{"CreateEmoji"}},
 		"emojis/mutations.go:updateEmojiTx:Require":                                   {owners: []string{"UpdateEmoji"}},
 		"emojis/mutations.go:deleteEmojiTx:Require":                                   {owners: []string{"DeleteEmoji"}},
-		"messages/softlock.go:confirmServerRuleTx:ConfirmTx":                          {owners: []string{"DeleteMessage", "PurgeChannel", "PurgeServer"}},
-		"messages/softlock.go:verifyOwnRuleTx:VerifyOwnRuleTx":                        {owners: []string{"DeleteMessage", "PurgeChannel", "PurgeServer"}},
+		"messages/softlock.go:confirmServerRuleTx:ConfirmTx":                          {owners: []string{"DeleteMessage", "UpdateMessage", "PurgeChannel", "PurgeServer"}},
+		"messages/softlock.go:verifyOwnRuleTx:VerifyOwnRuleTx":                        {owners: []string{"DeleteMessage", "UpdateMessage", "PurgeChannel", "PurgeServer"}},
 		"mfa/factor_removal_stepup.go:requireFactorRemovalStepUpTx:VerifyMFAFactorTx": {owners: []string{"TOTPDisable", "WebAuthnDeleteCredential"}},
 		"mfa/settings_stepup.go:requirePasswordAndMFA:VerifyMFAFactor":                {owners: []string{"requirePasswordAndMFA"}},
 		"mfa/settings_stepup.go:verifyMFASettingsStepUpTx:VerifyMFAFactorTx":          {owners: []string{"EmailSmsDisable", "SetBackupEmail", "StoreRecoveryKey", "DeleteRecoveryKey"}},

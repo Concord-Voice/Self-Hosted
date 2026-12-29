@@ -124,17 +124,10 @@ func TestSelfPurge_ChannelPurpose(t *testing.T) {
 	assert.Equal(t, []stepup.Purpose{stepup.PurposeChannelPurge}, s.verifier.calls())
 }
 
-// TestSelfPurge_OtherAuthorsNeverCount: a moderator's purge of another
-// author, or of all authors, is never counted — even on an enforcing server,
-// even when the all-authors purge sweeps up the moderator's own messages.
-//
-// On an enforcing server both purges are D1 dangerous actions (#3454 A-3), so
-// each carries mfa_code. That confirmation writes the dangerous-action budget
-// and grace keys, which are not the soft-lock's; the assertion is therefore
-// that no soft-lock counter key exists, not that Redis is empty.
-//
-// Mutant killed: counting every spec regardless of its resolved author (keys
-// appear, and 20 messages trip the refusal).
+// TestSelfPurge_OtherAuthorsNeverCount: a moderator's explicit purge of
+// another author is never counted — even on an enforcing server. An all-author
+// purge DOES sweep up the actor's own messages, so it counts only those own
+// rows against the soft-lock while still enforcing D1 on enforcing servers.
 func TestSelfPurge_OtherAuthorsNeverCount(t *testing.T) {
 	s := newSoftLockHarness(t)
 	w := s.world(t, true)
@@ -147,15 +140,98 @@ func TestSelfPurge_OtherAuthorsNeverCount(t *testing.T) {
 	require.Equal(t, http.StatusOK, other.Code, other.Body.String())
 	assert.Zero(t, s.countBy(t, w.author.ID))
 
+	for _, k := range s.mr.Keys() {
+		assert.False(t, strings.HasPrefix(k, "stepup:delete_softlock:"), "soft-lock counter key %q", k)
+	}
+
 	s.seed(t, w.channelID, w.author, 20)
 	s.seed(t, w.channelID, w.owner, 20)
 	all := s.purgeChannel(t, w.owner.ID, w.channelID, map[string]any{"range": "all", "mfa_code": softLockValidCode})
 	require.Equal(t, http.StatusOK, all.Code, all.Body.String())
 	assert.Zero(t, s.countBy(t, w.owner.ID))
+	assert.Equal(t, []stepup.Purpose{stepup.PurposeServerPurge, stepup.PurposeChannelPurge}, s.verifier.calls())
+}
 
-	for _, k := range s.mr.Keys() {
-		assert.False(t, strings.HasPrefix(k, "stepup:delete_softlock:"), "soft-lock counter key %q", k)
-	}
+// TestAllAuthorPurge_OwnRuleSoftLock verifies that omitting target_user_id on a
+// non-enforcing server counts the actor's own messages, refuses over-threshold
+// purges with delete_rate_limited, allows opt-out via require_auth_before_purge,
+// and resets on valid confirmation.
+func TestAllAuthorPurge_OwnRuleSoftLock(t *testing.T) {
+	t.Run("under threshold counts own rows and deletes all", func(t *testing.T) {
+		s := newSoftLockHarness(t)
+		w := s.world(t, false)
+		s.seed(t, w.channelID, w.author, 4)
+		s.seed(t, w.channelID, w.owner, 3)
+
+		res := s.purgeChannel(t, w.owner.ID, w.channelID, map[string]any{"range": "all"})
+		require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+		assert.Zero(t, s.countBy(t, w.author.ID))
+		assert.Zero(t, s.countBy(t, w.owner.ID))
+		assert.Equal(t, "3", s.counter(burstKey(w.owner.ID, w.serverID)))
+		assert.Equal(t, "3", s.counter(dayKey(w.owner.ID)))
+	})
+
+	t.Run("over threshold refuses with delete_rate_limited until confirmed", func(t *testing.T) {
+		s := newSoftLockHarness(t)
+		w := s.world(t, false)
+		s.seed(t, w.channelID, w.author, 2)
+		s.seed(t, w.channelID, w.owner, 16)
+
+		refused := s.purgeChannel(t, w.owner.ID, w.channelID, map[string]any{"range": "all"})
+		require.Equal(t, http.StatusForbidden, refused.Code, refused.Body.String())
+		body := decode(t, refused)
+		assert.Equal(t, true, body["delete_rate_limited"])
+		assert.Equal(t, true, body["password_required"])
+		assert.NotEmpty(t, refused.Header().Get("Retry-After"))
+		assert.Equal(t, 16, s.countBy(t, w.owner.ID))
+		assert.Equal(t, 2, s.countBy(t, w.author.ID))
+
+		tok := s.mintToken(t, w.owner.ID, stepup.PurposeChannelPurge)
+		ok := s.purgeChannel(t, w.owner.ID, w.channelID, map[string]any{"range": "all", "step_up_token": tok})
+		require.Equal(t, http.StatusOK, ok.Code, ok.Body.String())
+		assert.Zero(t, s.countBy(t, w.owner.ID))
+		assert.Zero(t, s.countBy(t, w.author.ID))
+	})
+
+	t.Run("opt-out skips counting on non-enforcing server", func(t *testing.T) {
+		s := newSoftLockHarness(t)
+		w := s.world(t, false)
+		s.setOwnRule(t, w.owner.ID, false)
+		s.seed(t, w.channelID, w.author, 2)
+		s.seed(t, w.channelID, w.owner, 16)
+
+		res := s.purgeChannel(t, w.owner.ID, w.channelID, map[string]any{"range": "all"})
+		require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+		assert.Zero(t, s.countBy(t, w.owner.ID))
+		assert.Empty(t, s.mr.Keys())
+	})
+
+	t.Run("zero own messages deletes others with zero redis calls", func(t *testing.T) {
+		s := newSoftLockHarness(t)
+		w := s.world(t, false)
+		s.seed(t, w.channelID, w.author, 3)
+
+		res := s.purgeChannel(t, w.owner.ID, w.channelID, map[string]any{"range": "all"})
+		require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+		assert.Zero(t, s.countBy(t, w.author.ID))
+		assert.Empty(t, s.mr.Keys())
+	})
+
+	t.Run("mixed server purge trips soft-lock across all-author and self-only channels", func(t *testing.T) {
+		s := newSoftLockHarness(t)
+		w := s.world(t, false)
+		s.mixedWorld(t, w, 9)
+		s.seed(t, w.channelID, w.moderator, 7)
+
+		refused := s.purgeServer(t, w.moderator.ID, w.serverID, map[string]any{"range": "all"})
+		require.Equal(t, http.StatusForbidden, refused.Code, refused.Body.String())
+		body := decode(t, refused)
+		assert.Equal(t, true, body["delete_rate_limited"])
+		assert.Equal(t, true, body["password_required"])
+		assert.NotEmpty(t, refused.Header().Get("Retry-After"))
+		assert.Equal(t, 16, s.countBy(t, w.moderator.ID))
+		assert.Equal(t, 3, s.countBy(t, w.author.ID))
+	})
 }
 
 // TestSelfPurge_ModerationPathNeverCounts: the ban/kick purge

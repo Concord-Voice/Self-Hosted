@@ -466,6 +466,11 @@ type Config struct {
 	// API key then no longer resets every user's Recent tab.
 	KlipyCustomerIDKey string
 
+	// AgeLevel2VerifierURL optionally configures an external Level-2 age
+	// verifier HTTPS URL returned by the static, IP-blind GET /api/v1/age/policy
+	// endpoint. Empty (the default) selects fail-closed Level-2 blocking.
+	AgeLevel2VerifierURL string
+
 	// Client attestation (#677)
 	RequireClientAttestation bool          // Gate authenticated routes on signed-client attestation
 	AttestationTokenTTL      time.Duration // Lifetime of issued attestation tokens; range 30m-24h
@@ -726,7 +731,8 @@ func Load() (*Config, error) {
 		PurgeRateLimit:     getEnvInt("PURGE_RATE_LIMIT", 5),
 		PurgeRateWindowSec: getEnvInt("PURGE_RATE_WINDOW_SEC", 3600),
 		KlipyAPIKey:        getEnv("KLIPY_API_KEY", ""),
-		KlipyCustomerIDKey: getEnv("KLIPY_CUSTOMER_ID_KEY", ""),
+		KlipyCustomerIDKey:   getEnv("KLIPY_CUSTOMER_ID_KEY", ""),
+		AgeLevel2VerifierURL: strings.TrimSpace(getEnv("AGE_LEVEL2_VERIFIER_URL", "")),
 		GitHubFeedback: GitHubFeedbackConfig{
 			// TrimSpace both fields: a trailing newline on the PAT (the common
 			// copy-paste / secret-store artifact) corrupts the
@@ -1120,6 +1126,9 @@ func (c *Config) validate() error {
 		return err
 	}
 	if err := c.validatePhoneMFADestinationKeyIndependence(); err != nil {
+		return err
+	}
+	if _, err := ValidateAgeLevel2VerifierURL(c.AgeLevel2VerifierURL); err != nil {
 		return err
 	}
 	// #1283 env-integrity invariant. CONCORD_ENV=test enables two test-only
