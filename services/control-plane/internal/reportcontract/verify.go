@@ -9,6 +9,8 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 )
 
 // Signature and key-lookup sentinel errors. ErrInvalidSignature collapses
@@ -59,21 +61,25 @@ func VerifySignature(pub *rsa.PublicKey, env Envelope, sigB64 string) error {
 }
 
 // LoadCurrentKey loads the user's latest public key (ORDER BY key_version DESC
-// LIMIT 1) and checks that its version matches wantVersion.
+// LIMIT 1), checks that its version matches wantVersion, and enforces the
+// 4096-bit minimum RSA modulus length. Delegates the DB lookup to age.LoadCurrentKey
+// and maps sentinel errors to this package's contract.
 func LoadCurrentKey(ctx context.Context, db *sql.DB, userID string, wantVersion int) (*rsa.PublicKey, error) {
-	var spki []byte
-	var storedVer int
-	err := db.QueryRowContext(ctx,
-		`SELECT public_key, key_version FROM public_keys WHERE user_id = $1 ORDER BY key_version DESC LIMIT 1`,
-		userID).Scan(&spki, &storedVer)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNoSigningKey
-	}
+	pub, err := age.LoadCurrentKey(ctx, db, userID, wantVersion)
 	if err != nil {
-		return nil, err
+		switch {
+		case errors.Is(err, age.ErrNoSigningKey):
+			return nil, ErrNoSigningKey
+		case errors.Is(err, age.ErrStaleKeyVersion):
+			return nil, ErrStaleKeyVersion
+		case errors.Is(err, age.ErrInvalidSignature):
+			return nil, ErrInvalidSignature
+		default:
+			return nil, err
+		}
 	}
-	if storedVer != wantVersion {
-		return nil, ErrStaleKeyVersion
+	if pub == nil || pub.N == nil || pub.N.BitLen() < minRSABits {
+		return nil, ErrInvalidSignature
 	}
-	return ParsePublicKey(spki)
+	return pub, nil
 }
