@@ -81,6 +81,6 @@ func invokeDMMessageCiphertextUpdate(t *testing.T, db *sql.DB, convID, messageID
 	c.Set(middleware.JWTClaimsContextKey, jwt.MapClaims{"cred_epoch": ""})
 	withActor(t, db, c, userID)
 
-	_, updated := h.updateDMMessageCiphertext(c, convID, messageID, updateDMMessageRequest{Content: content, KeyVersion: 1})
+	_, updated := h.updateDMMessageCiphertext(c, convID, messageID, updateDMMessageRequest{Content: content, KeyVersion: 1}, nil)
 	return updated, recorder
 }

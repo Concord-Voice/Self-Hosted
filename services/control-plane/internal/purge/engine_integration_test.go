@@ -263,6 +263,62 @@ func TestEngineRun_OnlyIDsLimitsEveryBatch(t *testing.T) {
 	assert.True(t, keptExists, "the dm_messages batch honours the fence too")
 }
 
+// TestEngineRun_SelfFenceLimitsOnlySelfAuthor verifies that SelfFenceAuthor
+// limits only rows authored by that user while leaving other authors' rows
+// deletable in an all-author purge, including when IncludePinned is false.
+func TestEngineRun_SelfFenceLimitsOnlySelfAuthor(t *testing.T) {
+	f := seedEngineFixture(t)
+	var otherUserID string
+	require.NoError(t, f.db.QueryRow(
+		`INSERT INTO users (username, email, password_hash) VALUES ($1, $2, 'hash') RETURNING id`,
+		"selffence-other-"+uuid.NewString()[:8], uuid.NewString()+"@example.com",
+	).Scan(&otherUserID))
+	t.Cleanup(func() {
+		_, _ = f.db.Exec(`DELETE FROM users WHERE id = $1`, otherUserID)
+	})
+
+	insertMsg := func(author, content string) string {
+		var id string
+		require.NoError(t, f.db.QueryRow(`
+			INSERT INTO messages (channel_id, user_id, content, key_version)
+			VALUES ($1, $2, $3, 1) RETURNING id`, f.channelID, author, content).Scan(&id))
+		return id
+	}
+	ownKept := insertMsg(f.authorID, "own-kept")
+	ownAllowed := insertMsg(f.authorID, "own-allowed")
+	otherMsg := insertMsg(otherUserID, "other")
+	otherPinned := insertMsg(otherUserID, "other-pinned")
+	_, err := f.db.Exec(`UPDATE messages SET pinned_at = NOW(), pinned_by = $2 WHERE id = $1`, otherPinned, otherUserID)
+	require.NoError(t, err)
+
+	e := f.newEngine(2)
+	plan := f.channelPlan()
+	plan.IncludePinned = false
+	plan.Deletes[0].Author = nil
+	plan.Deletes[0].SelfFenceAuthor = &f.authorID
+	plan.Deletes[0].SelfFenceIDs = []string{}
+
+	res, err := e.Run(context.Background(), plan)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.DeletedCount, "other author's unpinned row deletes; empty self fence keeps own rows and pin stays")
+	var exists bool
+	for id, want := range map[string]bool{ownKept: true, ownAllowed: true, otherMsg: false, otherPinned: true} {
+		require.NoError(t, f.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM messages WHERE id = $1)`, id).Scan(&exists))
+		assert.Equal(t, want, exists, "message %s", id)
+	}
+
+	plan.Deletes[0].SelfFenceIDs = []string{ownAllowed}
+	res, err = e.Run(context.Background(), plan)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.DeletedCount, "only fenced self row is deleted")
+	require.NoError(t, f.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM messages WHERE id = $1)`, ownKept).Scan(&exists))
+	assert.True(t, exists)
+	require.NoError(t, f.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM messages WHERE id = $1)`, ownAllowed).Scan(&exists))
+	assert.False(t, exists)
+	require.NoError(t, f.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM messages WHERE id = $1)`, otherPinned).Scan(&exists))
+	assert.True(t, exists)
+}
+
 func TestEngineRunExpiryBatch_RechecksScopeAndCutoffAndAuditsExpiry(t *testing.T) {
 	f := seedEngineFixture(t)
 	cutoff := time.Date(2026, 9, 7, 12, 0, 0, 123456000, time.UTC).Truncate(time.Microsecond)

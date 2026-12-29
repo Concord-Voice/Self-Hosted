@@ -295,7 +295,7 @@ func TestPreflightMessageDeleteFailClosedPaths(t *testing.T) {
 		require.NoError(t, err)
 		c, w := authorityFenceContext()
 		dbtest.AttachRememberedActor(c, actor.String())
-		_, ok := h.updateMessageCiphertext(c, messageID, channelID, actor.String(), UpdateMessageRequest{Content: "ciphertext", KeyVersion: 1})
+		_, ok := h.updateMessageCiphertext(c, messageID, channelID, actor.String(), UpdateMessageRequest{Content: "ciphertext", KeyVersion: 1}, editSoftLock{})
 		assert.False(t, ok)
 		assert.Equal(t, http.StatusForbidden, w.Code)
 	})
