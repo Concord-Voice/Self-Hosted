@@ -274,6 +274,9 @@ fi
 
 TURN_TEST_SECRET=test-secret
 TURN_TEST_EXPIRY="$(( $(date +%s) + 300 ))"
+TURN_TEST_USERNAME="${TURN_TEST_EXPIRY}:fixture"
+TURN_TEST_CREDENTIAL="$(printf '%s' "$TURN_TEST_USERNAME" | openssl dgst -binary -sha1 -hmac "$TURN_TEST_SECRET" | base64 | tr -d '\n')" || \
+  fail "TURN REST fixture credential generation failed"
 run_turn_probe() {
   local label="$1" port="$2" log="$TEST_ROOT/$1-turn.log"
   local username="${TURN_TEST_EXPIRY}:fixture-${label}" credential
