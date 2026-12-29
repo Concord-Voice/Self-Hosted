@@ -143,8 +143,7 @@ func auditAgeReenableRefusal(
 	audit *AuditLog,
 	log *logger.Logger,
 	req AgeReenableRequest,
-	result string,
-	reason string,
+	result, reason string,
 ) {
 	detail := baseAgeReenableDetail(req)
 	detail[detailDenialReason] = reason

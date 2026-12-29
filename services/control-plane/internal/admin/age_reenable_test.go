@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -85,6 +87,56 @@ func TestAgeReenableValidation(t *testing.T) {
 	userB := uuid.New()
 	assert.Equal(t, "reenable_age_account:"+userA.String(), admin.AgeReenableStepUpActionForTest(userA))
 	assert.NotEqual(t, admin.AgeReenableStepUpActionForTest(userA), admin.AgeReenableStepUpActionForTest(userB))
+
+	// Input validation error branches.
+	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", DialTimeout: time.Millisecond, MaxRetries: -1})
+	t.Cleanup(func() { _ = rdb.Close() })
+	audit := admin.NewAuditLog(nil)
+	_, err := admin.ReenableAgeAccount(context.Background(), nil, rdb, nil, admin.AgeReenableRequest{UserID: userA, Reason: admin.AgeReenableReasonMisflagged})
+	assert.ErrorIs(t, err, admin.ErrAgeReenableInvalidInput)
+	_, err = admin.ReenableAgeAccount(context.Background(), audit, nil, nil, admin.AgeReenableRequest{UserID: userA, Reason: admin.AgeReenableReasonMisflagged})
+	assert.ErrorIs(t, err, admin.ErrAgeReenableInvalidInput)
+	_, err = admin.ReenableAgeAccount(context.Background(), audit, rdb, nil, admin.AgeReenableRequest{UserID: uuid.Nil, Reason: admin.AgeReenableReasonMisflagged})
+	assert.ErrorIs(t, err, admin.ErrAgeReenableInvalidInput)
+	_, err = admin.ReenableAgeAccount(context.Background(), audit, rdb, nil, admin.AgeReenableRequest{UserID: userA, Reason: "invalid"})
+	assert.ErrorIs(t, err, admin.ErrAgeReenableInvalidInput)
+	_, err = admin.ReenableAgeAccount(context.Background(), audit, rdb, nil, admin.AgeReenableRequest{UserID: userA, Reason: admin.AgeReenableReasonMisflagged, TicketRef: "bad ref"})
+	assert.ErrorIs(t, err, admin.ErrAgeReenableInvalidInput)
+}
+
+type afterDelHook struct {
+	prefix string
+	fn     func()
+}
+
+func (afterDelHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h afterDelHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if err == nil && strings.EqualFold(cmd.Name(), "del") {
+			if args := cmd.Args(); len(args) > 1 {
+				if key, ok := args[1].(string); ok && strings.HasPrefix(key, h.prefix) && h.fn != nil {
+					h.fn()
+				}
+			}
+		}
+		return err
+	}
+}
+func (afterDelHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func ageReenableEngine(t *testing.T, db *sql.DB, rdb *redis.Client, actingAdminID string) *gin.Engine {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	h, err := admin.NewHandler(db, rdb, logger.NewWithWriter(&bytes.Buffer{}), authHandlerCfg())
+	require.NoError(t, err)
+	r := gin.New()
+	r.Use(asAdminSession(actingAdminID))
+	r.POST("/admin/api/v1/users/:user_id/age-reenable/stepup", h.AgeReenableStepUpBegin)
+	r.POST("/admin/api/v1/users/:user_id/age-reenable", h.ReenableAgeAccount)
+	return r
 }
 
 func TestReenableAgeAccount_HappyPathAndAudit(t *testing.T) {
@@ -317,5 +369,199 @@ func TestAdminHTTP_AgeReenableRoutes(t *testing.T) {
 		var body map[string]string
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 		assert.Equal(t, "stepup_required", body["error"])
+	})
+}
+
+func TestReenableAgeAccount_StaleDenylistRedisCheckFailure(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	t.Cleanup(dbCleanup)
+	rdb, rCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(rCleanup)
+
+	ctx := context.Background()
+	userID := insertAgeReenableTestUser(t, db, false, sql.NullString{})
+	failingRedis := hookedRedis(t, rdb, failRedisHook{cmd: "exists", prefix: "user_disabled:"})
+
+	_, err := admin.ReenableAgeAccount(ctx, admin.NewAuditLog(db), failingRedis, logger.NewWithWriter(&bytes.Buffer{}), admin.AgeReenableRequest{
+		UserID: userID, Reason: admin.AgeReenableReasonMisflagged, Actor: "ops", SourceRef: "adminctl",
+	})
+	assert.ErrorIs(t, err, admin.ErrAgeReenableRedisUnavailable)
+}
+
+func TestReenableAgeAccount_PostDelConcurrentRedisableRestoresKey(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	t.Cleanup(dbCleanup)
+	rdb, rCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(rCleanup)
+
+	ctx := context.Background()
+	userID := insertAgeReenableTestUser(t, db, true, sql.NullString{String: "age_verification", Valid: true})
+	insertUnderageRecord(t, db, userID)
+	require.NoError(t, rdb.Set(ctx, middleware.UserDisabledKey(userID.String()), "1", 0).Err())
+	t.Cleanup(func() { _ = rdb.Del(context.Background(), middleware.UserDisabledKey(userID.String())) })
+
+	hooked := hookedRedis(t, rdb, afterDelHook{
+		prefix: "user_disabled:" + userID.String(),
+		fn: func() {
+			_, _ = db.ExecContext(context.Background(),
+				`UPDATE users SET disabled = TRUE, disabled_reason = 'age_verification', disabled_at = NOW() WHERE id = $1`,
+				userID)
+		},
+	})
+
+	res, err := admin.ReenableAgeAccount(ctx, admin.NewAuditLog(db), hooked, logger.NewWithWriter(&bytes.Buffer{}), admin.AgeReenableRequest{
+		UserID: userID, Reason: admin.AgeReenableReasonClientBug, Actor: "ops", SourceRef: "adminctl",
+	})
+	require.NoError(t, err)
+	assert.True(t, res.Reenabled)
+	assert.False(t, res.DenylistCleared)
+	assert.Equal(t, int64(1), rdb.Exists(ctx, middleware.UserDisabledKey(userID.String())).Val(), "denylist must be restored fail-closed after concurrent re-disable")
+}
+
+func TestAdminCtl_ReenableAgeAccount_ErrorsAndRetry(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	t.Cleanup(dbCleanup)
+	rdb, rCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(rCleanup)
+
+	ctx := context.Background()
+	for name, args := range map[string][]string{
+		"missing user-id":     {"reenable-age-account", "--reason", "misflagged"},
+		"invalid user-id":     {"reenable-age-account", "--user-id", "bad", "--reason", "misflagged"},
+		"invalid reason":      {"reenable-age-account", "--user-id", uuid.New().String(), "--reason", "bad"},
+		"positional argument": {"reenable-age-account", "--user-id", uuid.New().String(), "--reason", "misflagged", "extra"},
+		"unknown flag":        {"reenable-age-account", "--nope"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			code := admin.RunAdminCtlForTest(ctx, db, rdb, strings.NewReader(""), &out, "https://admin.example.test", args)
+			assert.Equal(t, 1, code)
+		})
+	}
+
+	userID := insertAgeReenableTestUser(t, db, true, sql.NullString{String: "age_verification", Valid: true})
+	insertUnderageRecord(t, db, userID)
+	require.NoError(t, rdb.Set(ctx, middleware.UserDisabledKey(userID.String()), "1", 0).Err())
+	t.Cleanup(func() { _ = rdb.Del(context.Background(), middleware.UserDisabledKey(userID.String())) })
+
+	failingRedis := hookedRedis(t, rdb, failRedisHook{cmd: "del", prefix: "user_disabled:"})
+	var failOut bytes.Buffer
+	code := admin.RunAdminCtlForTest(ctx, db, failingRedis, strings.NewReader(""), &failOut, "https://admin.example.test", []string{
+		"reenable-age-account", "--user-id", userID.String(), "--reason", "aged_in",
+	})
+	assert.Equal(t, 1, code)
+
+	var retryOut bytes.Buffer
+	code = admin.RunAdminCtlForTest(ctx, db, rdb, strings.NewReader(""), &retryOut, "https://admin.example.test", []string{
+		"reenable-age-account", "--user-id", userID.String(), "--reason", "aged_in",
+	})
+	assert.Equal(t, 0, code)
+	assert.Contains(t, retryOut.String(), "Cleared stale denylist entry")
+}
+
+func TestAdminHTTP_AgeReenable_StepUpLifecycleAndMappings(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	t.Cleanup(dbCleanup)
+	rdb, rCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(rCleanup)
+
+	ctx := context.Background()
+	actingID, _, va := enrolledAdmin(t, db, rdb)
+	engine := ageReenableEngine(t, db, rdb, actingID)
+
+	t.Run("stepup begin invalid uuid returns 400", func(t *testing.T) {
+		rec := postJSON(engine, "/admin/api/v1/users/not-a-uuid/age-reenable/stepup", map[string]any{})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+	})
+
+	t.Run("malformed json body returns 400", func(t *testing.T) {
+		uid := uuid.New()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/v1/users/"+uid.String()+"/age-reenable", strings.NewReader(`{`))
+		req.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+	})
+
+	userA := insertAgeReenableTestUser(t, db, true, sql.NullString{String: "age_verification", Valid: true})
+	insertUnderageRecord(t, db, userA)
+	require.NoError(t, rdb.Set(ctx, middleware.UserDisabledKey(userA.String()), "1", 0).Err())
+	t.Cleanup(func() { _ = rdb.Del(context.Background(), middleware.UserDisabledKey(userA.String())) })
+
+	t.Run("cross-user step-up replay rejected", func(t *testing.T) {
+		userB := insertAgeReenableTestUser(t, db, true, sql.NullString{String: "age_verification", Valid: true})
+		handle, ch := stepUpBegin(t, engine, "/admin/api/v1/users/"+userA.String()+"/age-reenable/stepup", map[string]any{})
+		assertion := signStepUp(t, va, ch, flagUP|flagUV)
+		rec := postJSON(engine, "/admin/api/v1/users/"+userB.String()+"/age-reenable", map[string]any{
+			"reason": "misflagged",
+			"stepup": map[string]any{"handle": handle, "assertion": assertion},
+		})
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Contains(t, rec.Body.String(), "stepup_failed")
+	})
+
+	t.Run("valid step-up re-enables account", func(t *testing.T) {
+		handle, ch := stepUpBegin(t, engine, "/admin/api/v1/users/"+userA.String()+"/age-reenable/stepup", map[string]any{})
+		assertion := signStepUp(t, va, ch, flagUP|flagUV)
+		rec := postJSON(engine, "/admin/api/v1/users/"+userA.String()+"/age-reenable", map[string]any{
+			"reason":     "appeal_approved",
+			"ticket_ref": "SUP-100",
+			"stepup":     map[string]any{"handle": handle, "assertion": assertion},
+		})
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp admin.AgeReenableResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.True(t, resp.Reenabled)
+		assert.True(t, resp.PreviousRecordCleared)
+		assert.True(t, resp.DenylistCleared)
+	})
+
+	t.Run("missing user maps to 404", func(t *testing.T) {
+		missing := uuid.New()
+		t.Cleanup(func() {
+			_, _ = db.ExecContext(context.Background(), `DELETE FROM admin_audit_log WHERE detail->>'target_user_id' = $1`, missing.String())
+		})
+		handle, ch := stepUpBegin(t, engine, "/admin/api/v1/users/"+missing.String()+"/age-reenable/stepup", map[string]any{})
+		assertion := signStepUp(t, va, ch, flagUP|flagUV)
+		rec := postJSON(engine, "/admin/api/v1/users/"+missing.String()+"/age-reenable", map[string]any{
+			"reason": "misflagged",
+			"stepup": map[string]any{"handle": handle, "assertion": assertion},
+		})
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+	})
+
+	t.Run("non-age-disabled user maps to 409", func(t *testing.T) {
+		erased := insertAgeReenableTestUser(t, db, true, sql.NullString{String: "account_erasure", Valid: true})
+		handle, ch := stepUpBegin(t, engine, "/admin/api/v1/users/"+erased.String()+"/age-reenable/stepup", map[string]any{})
+		assertion := signStepUp(t, va, ch, flagUP|flagUV)
+		rec := postJSON(engine, "/admin/api/v1/users/"+erased.String()+"/age-reenable", map[string]any{
+			"reason": "misflagged",
+			"stepup": map[string]any{"handle": handle, "assertion": assertion},
+		})
+		assert.Equal(t, http.StatusConflict, rec.Code)
+	})
+
+	t.Run("step-up redis outage maps to 503", func(t *testing.T) {
+		uid := insertAgeReenableTestUser(t, db, true, sql.NullString{String: "age_verification", Valid: true})
+		handle, ch := stepUpBegin(t, engine, "/admin/api/v1/users/"+uid.String()+"/age-reenable/stepup", map[string]any{})
+		assertion := signStepUp(t, va, ch, flagUP|flagUV)
+		failEngine := ageReenableEngine(t, db, hookedRedis(t, rdb, failRedisHook{cmd: "getdel", prefix: "admin_create_stepup:"}), actingID)
+		rec := postJSON(failEngine, "/admin/api/v1/users/"+uid.String()+"/age-reenable", map[string]any{
+			"reason": "misflagged",
+			"stepup": map[string]any{"handle": handle, "assertion": assertion},
+		})
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	})
+
+	t.Run("stale-denylist redis outage maps to 503", func(t *testing.T) {
+		uid := insertAgeReenableTestUser(t, db, false, sql.NullString{})
+		handle, ch := stepUpBegin(t, engine, "/admin/api/v1/users/"+uid.String()+"/age-reenable/stepup", map[string]any{})
+		assertion := signStepUp(t, va, ch, flagUP|flagUV)
+		failEngine := ageReenableEngine(t, db, hookedRedis(t, rdb, failRedisHook{cmd: "exists", prefix: "user_disabled:"}), actingID)
+		rec := postJSON(failEngine, "/admin/api/v1/users/"+uid.String()+"/age-reenable", map[string]any{
+			"reason": "misflagged",
+			"stepup": map[string]any{"handle": handle, "assertion": assertion},
+		})
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	})
 }
