@@ -283,8 +283,8 @@ func TestRunServiceInviteAndRoleCLI_Integration(t *testing.T) {
 	require.NoError(t, runServiceRoleCLI(ctx, deps, []string{"revoke", "--user", userID.String()}))
 
 	// Exercise adminctl dispatch for both new verbs.
-	code := RunAdminCtlForTest(ctx, db, nil, nil, &stdout, "https://admin.example.org", []string{"service-invite", "list"})
+	code := runAdminCtl(ctx, deps, []string{"service-invite", "list"})
 	require.Equal(t, 0, code)
-	code = RunAdminCtlForTest(ctx, db, nil, nil, &stdout, "https://admin.example.org", []string{"service-role", "revoke", "--user", userID.String()})
+	code = runAdminCtl(ctx, deps, []string{"service-role", "revoke", "--user", userID.String()})
 	require.Equal(t, 0, code)
 }

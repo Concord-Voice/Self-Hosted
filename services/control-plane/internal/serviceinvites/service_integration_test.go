@@ -287,7 +287,7 @@ func TestService_RebindSweepConsumeAndOwnerBootstrap(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
 
-	_, err = db.Exec(`UPDATE service_invites SET reservation_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1`, expInvite.Summary.ID)
+	_, err = db.Exec(`UPDATE service_invites SET reserved_at = NOW() - INTERVAL '2 minutes', reservation_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1`, expInvite.Summary.ID)
 	require.NoError(t, err)
 	swept, err := svc.SweepExpiredReservations(ctx)
 	require.NoError(t, err)
