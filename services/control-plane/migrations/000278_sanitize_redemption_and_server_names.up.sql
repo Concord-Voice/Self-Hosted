@@ -26,10 +26,10 @@ WITH updated_servers AS (
                      E'[\u0001-\u001f\u007f-\u009f\u2028\u2029]+',
                      ' ',
                      'g'
-                 )), 100)) AS candidate
+                 ), E' \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000'), 100), E' \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000') AS candidate
             FROM servers
            WHERE name ~ E'[\u0001-\u001f\u007f-\u009f\u2028\u2029]'
-              OR name <> btrim(name)
+              OR name <> btrim(name, E' \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000')
               OR char_length(name) NOT BETWEEN 3 AND 100
       ) AS c
      WHERE s.id = c.id
@@ -38,12 +38,27 @@ WITH updated_servers AS (
 UPDATE server_directory_listings AS sdl
    SET search_document = to_tsvector(
            'simple',
-           concat_ws(
+           regexp_replace(
+               lower(
+                   regexp_replace(
+                       normalize(
+                           concat_ws(
+                               ' ',
+                               u.name,
+                               sdl.description,
+                               array_to_string(sdl.tags, ' '),
+                               array_to_string(sdl.keywords, ' ')
+                           ),
+                           NFKD
+                       ),
+                       E'[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]+',
+                       '',
+                       'g'
+                   )
+               ),
+               E'[[:punct:][:space:]]+',
                ' ',
-               u.name,
-               sdl.description,
-               array_to_string(sdl.tags, ' '),
-               array_to_string(sdl.keywords, ' ')
+               'g'
            )
        ),
        updated_at = NOW()

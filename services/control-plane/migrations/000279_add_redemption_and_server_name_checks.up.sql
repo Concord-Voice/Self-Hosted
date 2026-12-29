@@ -12,6 +12,6 @@ ALTER TABLE servers
     ADD CONSTRAINT chk_servers_name_valid
         CHECK (
             name !~ E'[\u0001-\u001f\u007f-\u009f\u2028\u2029]'
-            AND name = btrim(name)
+            AND name = btrim(name, E' \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000')
             AND char_length(name) BETWEEN 3 AND 100
         ) NOT VALID;

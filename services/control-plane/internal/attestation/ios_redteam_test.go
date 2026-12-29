@@ -181,13 +181,17 @@ func TestRTCleared_RedisDownMidVerifyFailsClosed(t *testing.T) {
 
 func TestRTCleared_MalformedCBOR(t *testing.T) {
 	e := newIOSEnv(t, false)
-	for _, blob := range [][]byte{{0xff}, {0x9f, 0x9f, 0x9f}, bytes.Repeat([]byte{0x81}, 100000), {0xbf}} {
+	for _, blob := range [][]byte{{0xff}, {0x9f, 0x9f, 0x9f}, bytes.Repeat([]byte{0x81}, 4096), bytes.Repeat([]byte{0x81}, 100000), {0xbf}} {
+		expected := []int{http.StatusBadRequest, http.StatusForbidden}
+		if len(blob) > attestation.MaxVerifyBodyBytes {
+			expected = []int{http.StatusRequestEntityTooLarge}
+		}
 		ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
 		code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, blob, nil), "user-1", iosSession1, iosMachine1)
-		require.Contains(t, []int{http.StatusBadRequest, http.StatusForbidden}, code)
+		require.Contains(t, expected, code)
 		ch = e.challenge(t, "user-1", iosSession1, iosMachine1)
 		code, _ = e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, nil, blob), "user-1", iosSession1, iosMachine1)
-		require.Contains(t, []int{http.StatusBadRequest, http.StatusForbidden}, code)
+		require.Contains(t, expected, code)
 	}
 	_ = base64.StdEncoding
 }

@@ -68,25 +68,28 @@ func TestMigration000278_000280_CleanupConstraintsAndRoundTrip(t *testing.T) {
 	srvControl := uuid.New()
 	srvAllControl := uuid.New()
 	srvPadded := uuid.New()
+	srvUnicode := uuid.New()
 
 	_, err = db.Exec(`
 		INSERT INTO servers (id, name, owner_id)
 		VALUES
-			($1, E'Bad\r\nName', $4),
-			($2, E'\r\n\t', $4),
-			($3, '  padded  ', $4)
-	`, srvControl, srvAllControl, srvPadded, ownerID)
+			($1, E'Bad\r\nName', $5),
+			($2, E'\r\n\t', $5),
+			($3, '  padded  ', $5),
+			($4, E'\u00a0Caf\u00e9\r\nRoom\u00a0', $5)
+	`, srvControl, srvAllControl, srvPadded, srvUnicode, ownerID)
 	require.NoError(t, err)
 
 	_, err = db.Exec(`
 		INSERT INTO server_directory_listings (
 			server_id, is_listed, description, primary_language, tags, keywords,
 			is_adults_only, is_nsfw, auto_nsfw, search_document, listed_at, updated_at
-		) VALUES (
-			$1, TRUE, 'dir desc', 'en', '{}', '{}',
-			FALSE, FALSE, FALSE, to_tsvector('simple', 'stale_old_token'), NOW(), NOW()
-		)
-	`, srvControl)
+		) VALUES
+			($1, TRUE, 'dir desc', 'en', '{}', '{}',
+			 FALSE, FALSE, FALSE, to_tsvector('simple', 'stale_old_token'), NOW(), NOW()),
+			($2, TRUE, 'dir desc', 'en', '{}', '{}',
+			 FALSE, FALSE, FALSE, to_tsvector('simple', 'stale_unicode_token'), NOW(), NOW())
+	`, srvControl, srvUnicode)
 	require.NoError(t, err)
 
 	// Apply 000278 -> 000279 -> 000280.
@@ -141,6 +144,7 @@ func TestMigration000278_000280_CleanupConstraintsAndRoundTrip(t *testing.T) {
 	assert.NotContains(t, cleanedControlName, "\n")
 	assertCleanServerName(srvAllControl)
 	assert.Equal(t, "padded", assertCleanServerName(srvPadded))
+	assert.Equal(t, "Café Room", assertCleanServerName(srvUnicode))
 
 	var matchesNew, matchesStale bool
 	require.NoError(t, db.QueryRow(`
@@ -152,21 +156,35 @@ func TestMigration000278_000280_CleanupConstraintsAndRoundTrip(t *testing.T) {
 	assert.True(t, matchesNew, "search_document must reflect cleaned server name")
 	assert.False(t, matchesStale, "stale search_document must be replaced")
 
+	var matchesFolded, matchesUnicodeStale bool
+	require.NoError(t, db.QueryRow(`
+		SELECT search_document @@ to_tsquery('simple', 'cafe:* & room:*'),
+		       search_document @@ plainto_tsquery('simple', 'stale_unicode_token')
+		FROM server_directory_listings
+		WHERE server_id = $1
+	`, srvUnicode).Scan(&matchesFolded, &matchesUnicodeStale))
+	assert.True(t, matchesFolded, "search_document must NFKD-fold diacritics for directory queries")
+	assert.False(t, matchesUnicodeStale, "stale unicode search_document must be replaced")
+
 	// Verify CHECK constraints fail with SQLSTATE 23514 on direct violating inserts.
 	tx, err := db.Begin()
 	require.NoError(t, err)
 	defer migrationRollback(t, tx)
 
-	assertCheck23514 := func(spName, query string, args ...any) {
+	assertPQError := func(spName, code, query string, args ...any) {
 		t.Helper()
 		_, spErr := tx.Exec("SAVEPOINT " + spName)
 		require.NoError(t, spErr)
 		_, execErr := tx.Exec(query, args...)
-		migrationRequirePQError(t, execErr, "23514", "")
+		migrationRequirePQError(t, execErr, code, "")
 		_, spErr = tx.Exec("ROLLBACK TO SAVEPOINT " + spName)
 		require.NoError(t, spErr)
 		_, spErr = tx.Exec("RELEASE SAVEPOINT " + spName)
 		require.NoError(t, spErr)
+	}
+	assertCheck23514 := func(spName, query string, args ...any) {
+		t.Helper()
+		assertPQError(spName, "23514", query, args...)
 	}
 
 	assertCheck23514("rc_single_null", `
@@ -190,15 +208,18 @@ func TestMigration000278_000280_CleanupConstraintsAndRoundTrip(t *testing.T) {
 	assertCheck23514("srv_lf", `INSERT INTO servers (id, name, owner_id) VALUES ($1, E'Bad\nName', $2)`, uuid.New(), ownerID)
 	assertCheck23514("srv_tab", `INSERT INTO servers (id, name, owner_id) VALUES ($1, E'Bad\tName', $2)`, uuid.New(), ownerID)
 	assertCheck23514("srv_pad", `INSERT INTO servers (id, name, owner_id) VALUES ($1, '  padded  ', $2)`, uuid.New(), ownerID)
+	assertCheck23514("srv_nbsp", `INSERT INTO servers (id, name, owner_id) VALUES ($1, $2, $3)`, uuid.New(), "\u00a0padded\u00a0", ownerID)
+	assertCheck23514("srv_lsep", `INSERT INTO servers (id, name, owner_id) VALUES ($1, $2, $3)`, uuid.New(), "Bad\u2028Name", ownerID)
+	assertCheck23514("srv_psep", `INSERT INTO servers (id, name, owner_id) VALUES ($1, $2, $3)`, uuid.New(), "Bad\u2029Name", ownerID)
 	assertCheck23514("srv_short", `INSERT INTO servers (id, name, owner_id) VALUES ($1, 'ab', $2)`, uuid.New(), ownerID)
-	assertCheck23514("srv_long", `INSERT INTO servers (id, name, owner_id) VALUES ($1, $2, $3)`, uuid.New(), strings.Repeat("a", 101), ownerID)
+	assertPQError("srv_long", "22001", `INSERT INTO servers (id, name, owner_id) VALUES ($1, $2, $3)`, uuid.New(), strings.Repeat("a", 101), ownerID)
 
 	require.NoError(t, tx.Rollback())
 
 	// Clean up seeded rows and verify down migrations 000280 -> 000279 -> 000278 cleanly.
-	_, err = db.Exec(`DELETE FROM server_directory_listings WHERE server_id = $1`, srvControl)
+	_, err = db.Exec(`DELETE FROM server_directory_listings WHERE server_id IN ($1, $2)`, srvControl, srvUnicode)
 	require.NoError(t, err)
-	_, err = db.Exec(`DELETE FROM servers WHERE id IN ($1, $2, $3)`, srvControl, srvAllControl, srvPadded)
+	_, err = db.Exec(`DELETE FROM servers WHERE id IN ($1, $2, $3, $4)`, srvControl, srvAllControl, srvPadded, srvUnicode)
 	require.NoError(t, err)
 	_, err = db.Exec(`DELETE FROM redemption_codes WHERE id IN ($1, $2, $3)`, codeNullCap, codeSingleFive, codeZeroCap)
 	require.NoError(t, err)
