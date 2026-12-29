@@ -37,7 +37,8 @@ type VoiceNSFWEnforcer interface {
 	RecheckUserNSFW(userID string)
 }
 
-// Handler serves PUT /api/v1/age/claim (#1623, child A).
+// Handler serves PUT /api/v1/age/claim (#1623, child A), GET /api/v1/age/status
+// (#1763), and the static, IP-blind GET /api/v1/age/policy (#60).
 type Handler struct {
 	db                *sql.DB
 	redis             *redis.Client
@@ -45,11 +46,26 @@ type Handler struct {
 	log               *logger.Logger
 	now               func() time.Time
 	voiceNSFWEnforcer VoiceNSFWEnforcer
+	policyJSON        []byte
 }
 
-// NewHandler builds the age-claim handler. now defaults to time.Now (overridable in tests).
+// NewHandler builds the age-claim handler with the default fail-closed
+// jurisdiction policy. now defaults to time.Now (overridable in tests).
 func NewHandler(db *sql.DB, rdb *redis.Client, hub SessionDisconnector, log *logger.Logger) *Handler {
-	return &Handler{db: db, redis: rdb, hub: hub, log: log, now: time.Now}
+	return NewHandlerWithPolicy(db, rdb, hub, "", log)
+}
+
+// NewHandlerWithPolicy builds the age-claim handler and pre-marshals the
+// static, IP-blind jurisdiction obligation policy once at startup.
+func NewHandlerWithPolicy(db *sql.DB, rdb *redis.Client, hub SessionDisconnector, level2VerifierURL string, log *logger.Logger) *Handler {
+	return &Handler{
+		db:         db,
+		redis:      rdb,
+		hub:        hub,
+		log:        log,
+		now:        time.Now,
+		policyJSON: marshalPolicyJSON(level2VerifierURL),
+	}
 }
 
 // SetVoiceNSFWEnforcer wires the enforcer used to evict ineligible live voice
