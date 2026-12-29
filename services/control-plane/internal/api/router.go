@@ -1632,7 +1632,7 @@ func NewRouter(
 
 	// Age-verification claim handler (#1623). hub satisfies age.SessionDisconnector
 	// for the terminal-disable live-session kick on valid_age=false.
-	ageHandler := buildAgeHandler(db, redis, hub, log)
+	ageHandler := buildAgeHandler(db, redis, hub, cfg.AgeLevel2VerifierURL, log)
 	ageHandler.SetVoiceNSFWEnforcer(voicePermEnforcer)
 
 	// Entitlement capability set handler (#1297). Owns its own read-through Cache
@@ -1953,6 +1953,14 @@ func NewRouter(
 		v1.GET("/server/capabilities",
 			middleware.RateLimitByIP(redis, 30, 1*time.Minute),
 			serverCapabilitiesHandler.GetCapabilities,
+		)
+
+		// Static, IP-blind jurisdiction obligation policy (#60). Public pre-auth
+		// rulebook fetched by clients before signup; returns identical bytes to
+		// every caller with zero location inference, headers, or DB/Redis reads.
+		v1.GET("/age/policy",
+			middleware.RateLimitByIP(redis, 30, 1*time.Minute),
+			ageHandler.GetPolicy,
 		)
 
 		// The receipt is a narrow, status-only capability. It deliberately sits

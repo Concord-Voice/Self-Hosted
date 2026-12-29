@@ -345,6 +345,7 @@ services:
       PURGE_RATE_WINDOW_SEC: ${PURGE_RATE_WINDOW_SEC:-3600}
       KLIPY_API_KEY: ${KLIPY_API_KEY:-}
       KLIPY_CUSTOMER_ID_KEY: ${KLIPY_CUSTOMER_ID_KEY:-}
+      AGE_LEVEL2_VERIFIER_URL: "${AGE_LEVEL2_VERIFIER_URL:-}"
       # Stripe billing (#2033): dormant unless configured, so soft :- defaults
       # and never :?. The public self-host overlay merges into this map, so a
       # self-hosted control plane can receive these too; it ignores the keys

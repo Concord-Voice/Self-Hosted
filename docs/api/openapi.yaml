@@ -121,6 +121,118 @@ tags:
 - name: Notifications
 - name: Platform
 paths:
+  /age/policy:
+    get:
+      tags:
+      - Age Verification
+      summary: Read the static, IP-blind jurisdiction obligation policy
+      operationId: getAgePolicy
+      description: 'Public pre-auth static rulebook fetched by clients before signup
+        (#60). Completely IP-blind, header-blind, and user-blind: returns identical
+        pre-marshaled bytes to every caller with zero location detection, zero
+        telemetry, and zero DB/Redis reads. Clients evaluate their jurisdiction
+        obligation locally and discard raw location signals before submitting
+        a signed age claim.
+
+        Rate limit: 30 requests per minute (IP bucket, DoS throttling only).
+
+        '
+      security: []
+      responses:
+        '200':
+          description: Static jurisdiction obligation policy
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              description: public, max-age=3600
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - policy_version
+                - obligation_schema_version
+                - jurisdictions
+                - vpn_policy
+                - level_2_policy
+                properties:
+                  policy_version:
+                    type: string
+                    example: 2026-12-28.1
+                  obligation_schema_version:
+                    type: string
+                    enum:
+                    - v1
+                  jurisdictions:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                      - code
+                      - label
+                      - level
+                      - effective_date
+                      properties:
+                        code:
+                          type: string
+                          example: US-TX
+                        label:
+                          type: string
+                          example: Texas, United States
+                        level:
+                          type: integer
+                          enum:
+                          - 0
+                          - 1
+                          - 2
+                        effective_date:
+                          type: string
+                          format: date
+                          example: '2026-01-01'
+                  vpn_policy:
+                    type: object
+                    required:
+                    - requires_negative_certification
+                    - forces_level_2
+                    - confidence_cap
+                    properties:
+                      requires_negative_certification:
+                        type: boolean
+                      forces_level_2:
+                        type: boolean
+                        enum:
+                        - false
+                      confidence_cap:
+                        type: string
+                        enum:
+                        - high
+                        - medium
+                        - low
+                  level_2_policy:
+                    oneOf:
+                    - type: object
+                      required:
+                      - action
+                      properties:
+                        action:
+                          type: string
+                          enum:
+                          - block
+                    - type: object
+                      required:
+                      - action
+                      - verifier_url
+                      properties:
+                        action:
+                          type: string
+                          enum:
+                          - redirect
+                        verifier_url:
+                          type: string
+                          format: uri
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /age/claim:
     put:
       tags:
