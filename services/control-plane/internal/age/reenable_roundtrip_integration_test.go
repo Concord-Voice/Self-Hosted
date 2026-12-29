@@ -94,10 +94,10 @@ func TestAgeReenable_RoundTripClearsPrecedence(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.True(t, env.userDisabled(t))
 
-	// Both claim submission and status must be blocked while disabled.
-	blockedStatus := env.getStatus(t)
-	assert.Equal(t, http.StatusForbidden, blockedStatus.Code)
-	assert.Equal(t, "account_disabled", env.errorCode(t, blockedStatus))
+	// Claim submission must be blocked by the handler's fail-closed denylist check while disabled.
+	blockedClaim := env.submit(t, env.signBody(t, env.freshClaim(), nil))
+	assert.Equal(t, http.StatusForbidden, blockedClaim.Code)
+	assert.Equal(t, "account_disabled", env.errorCode(t, blockedClaim))
 
 	res, err := admin.ReenableAgeAccount(
 		context.Background(),
