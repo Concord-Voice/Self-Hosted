@@ -34,6 +34,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Added
 
+- **Age Verification Precedence & Resync:** Added `age-claim/v2` canonical signing (with constant-time SSO subject-hash binding against `user_sso_identities`), Model A precedence enforcement on `PUT /api/v1/age/claim` (SSO assurance overwrites self-attestation; first SSO provider remains authoritative; more-restrictive wins on ingest; `v1` claims remain supported as attestation-tier), fail-closed rate-limited manual resync at `POST /api/v1/age/resync` (`3 / 24h` per user), enriched non-PII `GET /api/v1/age/status` metadata, and the shared `@concord-voice/protocol` v2 canonical helper. (#61)
 - **Age & Jurisdiction Policy:** Added the public, IP-blind `GET /api/v1/age/policy` endpoint (with optional fail-closed `AGE_LEVEL2_VERIFIER_URL` validation) and the shared `@concord-voice/protocol` client-side jurisdiction obligation resolver with zero server-side location detection or storage. (#60)
 - **Account erasure** now reports that the choice to keep eligible message history or delete authored messages is disabled. Existing erasure behavior stays the same.
 - **Collection reads:** Clients can opt into cursor pagination. You can request reaction counts and whether you reacted to each emoji, then fetch the people who reacted on demand. [#892](https://github.com/Concord-Voice/Self-Hosted/pull/892)

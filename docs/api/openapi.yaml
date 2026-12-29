@@ -276,8 +276,11 @@ paths:
               properties:
                 canonical_version:
                   type: integer
-                  description: Must equal 1 (the only supported canonical form); authenticated inside the signed bytes.
-                  example: 1
+                  enum:
+                  - 1
+                  - 2
+                  description: Canonical signing-form version (1 for legacy attestation-tier claims, 2 for signed provenance and Model A precedence); authenticated inside the signed bytes.
+                  example: 2
                 valid_age:
                   type: boolean
                   description: True if the user is 16+. False atomically and terminally disables the account.
@@ -289,6 +292,42 @@ paths:
                   description: Jurisdiction obligation level, 0..2. No jurisdiction name is stored.
                   minimum: 0
                   maximum: 2
+                obligation_sources:
+                  type: array
+                  description: Required for canonical_version=2; sorted unique allowlisted tags from epic #44.
+                  items:
+                    type: string
+                confidence:
+                  type: string
+                  enum:
+                  - low
+                  - medium
+                  - high
+                  description: Required for canonical_version=2.
+                conflict_flag:
+                  type: boolean
+                  description: Required for canonical_version=2.
+                claim_kind:
+                  type: string
+                  enum:
+                  - attestation
+                  - assurance
+                  description: Required for canonical_version=2.
+                assurance_provider:
+                  type: string
+                  enum:
+                  - ''
+                  - apple
+                  - google
+                assured_date:
+                  type: string
+                  description: Strict UTC YYYY-MM-DDTHH:MM:SSZ for assurance claims; empty for attestation.
+                assurance_sub_hash:
+                  type: string
+                  description: 64 lowercase hex chars for assurance claims; empty for attestation.
+                attestation_date:
+                  type: string
+                  description: Strict UTC YYYY-MM-DDTHH:MM:SSZ for attestation claims; empty for assurance.
                 nonce:
                   type: string
                   description: Single-use nonce, exactly 64 lowercase-hex chars (32 bytes).
@@ -303,17 +342,25 @@ paths:
                 client_version:
                   type: string
                   description: Client version string, 1..32 chars from [0-9A-Za-z.+-].
-                  example: 0.2.0
+                  example: 0.7.0
                 signature:
                   type: string
-                  description: Base64 RSA-PSS (salt length = 32) signature over the v1 canonical form.
+                  description: Base64 RSA-PSS (salt length = 32) signature over the v1 or v2 canonical form.
       responses:
         '200':
-          description: Claim accepted (and, on valid_age=false, account disabled)
+          description: Reconciled claim accepted (and, on valid_age=false, account disabled)
           content:
             application/json:
               schema:
                 type: object
+                required:
+                - valid_age
+                - nsfw_auth
+                - jurisdiction_obligation
+                - last_change
+                - claim_source
+                - conflict_flag
+                - changed
                 properties:
                   valid_age:
                     type: boolean
@@ -321,9 +368,27 @@ paths:
                     type: boolean
                   jurisdiction_obligation:
                     type: integer
+                    enum:
+                    - 0
+                    - 1
+                    - 2
                   last_change:
                     type: string
                     format: date-time
+                  claim_source:
+                    type: string
+                    enum:
+                    - attestation
+                    - assurance
+                  assurance_provider:
+                    type: string
+                    enum:
+                    - apple
+                    - google
+                  conflict_flag:
+                    type: boolean
+                  changed:
+                    type: boolean
         '400':
           description: 'Malformed body or field-shape violation (error_code: malformed)'
           content:
@@ -349,7 +414,187 @@ paths:
               schema:
                 $ref: '#/components/schemas/SSOError'
         '422':
-          description: 'no_signing_key / stale_key_version / invalid_signature / stale_timestamp'
+          description: 'no_signing_key / stale_key_version / invalid_signature / stale_timestamp / provider_not_linked / invalid_assurance_subject'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: 'Redis/DB unavailable on a fail-closed check (error_code: unavailable)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+  /age/resync:
+    post:
+      tags:
+      - Age Verification
+      summary: Manually resync SSO age assurance from the authoritative provider
+      operationId: resyncAgeClaim
+      description: 'Rate-limited manual resync (#61). Accepts only a canonical_version=2
+        claim with claim_kind="assurance" signed by the user''s current device key and
+        bound to the authoritative first SSO provider (user_sso_identities + constant-time
+        subject hash check) with assured_date >= existing.assured_date and <= now+30s.
+        Allows promoting nsfw_auth false -> true on an active (non-disabled) account;
+        never re-enables a disabled account. Idempotent when flags and assured_date
+        are unchanged.
+
+        Rate limit: 3 requests per 24 hours per user (fail-closed Redis bucket).
+
+        '
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - canonical_version
+              - valid_age
+              - nsfw_auth
+              - jurisdiction_obligation
+              - obligation_sources
+              - confidence
+              - conflict_flag
+              - claim_kind
+              - assurance_provider
+              - assured_date
+              - assurance_sub_hash
+              - nonce
+              - timestamp
+              - key_version
+              - client_version
+              - signature
+              properties:
+                canonical_version:
+                  type: integer
+                  enum:
+                  - 2
+                valid_age:
+                  type: boolean
+                nsfw_auth:
+                  type: boolean
+                jurisdiction_obligation:
+                  type: integer
+                  enum:
+                  - 0
+                  - 1
+                  - 2
+                obligation_sources:
+                  type: array
+                  items:
+                    type: string
+                confidence:
+                  type: string
+                  enum:
+                  - low
+                  - medium
+                  - high
+                conflict_flag:
+                  type: boolean
+                claim_kind:
+                  type: string
+                  enum:
+                  - assurance
+                assurance_provider:
+                  type: string
+                  enum:
+                  - apple
+                  - google
+                assured_date:
+                  type: string
+                  format: date-time
+                assurance_sub_hash:
+                  type: string
+                  pattern: '^[0-9a-f]{64}$'
+                attestation_date:
+                  type: string
+                  enum:
+                  - ''
+                nonce:
+                  type: string
+                  pattern: '^[0-9a-f]{64}$'
+                timestamp:
+                  type: integer
+                key_version:
+                  type: integer
+                client_version:
+                  type: string
+                signature:
+                  type: string
+      responses:
+        '200':
+          description: Reconciled age-verification outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - valid_age
+                - nsfw_auth
+                - jurisdiction_obligation
+                - last_change
+                - claim_source
+                - conflict_flag
+                - changed
+                properties:
+                  valid_age:
+                    type: boolean
+                  nsfw_auth:
+                    type: boolean
+                  jurisdiction_obligation:
+                    type: integer
+                    enum:
+                    - 0
+                    - 1
+                    - 2
+                  last_change:
+                    type: string
+                    format: date-time
+                  claim_source:
+                    type: string
+                    enum:
+                    - attestation
+                    - assurance
+                  assurance_provider:
+                    type: string
+                    enum:
+                    - apple
+                    - google
+                  conflict_flag:
+                    type: boolean
+                  changed:
+                    type: boolean
+        '400':
+          description: 'Malformed request, v1 claim, or non-assurance claim_kind (error_code: malformed)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '401':
+          description: 'Missing/invalid bearer token or revoked family (error_code: unauthenticated)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '403':
+          description: 'Account already disabled (error_code: account_disabled)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '409':
+          description: 'replayed_nonce / provider_mismatch'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '422':
+          description: 'no_signing_key / stale_key_version / invalid_signature / stale_timestamp / provider_not_linked / invalid_assurance_subject / stale_assurance_date'
           content:
             application/json:
               schema:
@@ -402,6 +647,24 @@ paths:
                   nsfw_auth:
                     type: boolean
                     description: True if the caller is 18+ (NSFW-eligible). Always false when verified is false.
+                  claim_source:
+                    type: string
+                    enum:
+                    - attestation
+                    - assurance
+                  assurance_provider:
+                    type: string
+                    enum:
+                    - apple
+                    - google
+                  assured_date:
+                    type: string
+                    format: date-time
+                  last_change:
+                    type: string
+                    format: date-time
+                  conflict_flag:
+                    type: boolean
         '401':
           description: 'Missing/invalid bearer token (error_code: unauthenticated)'
           content:
