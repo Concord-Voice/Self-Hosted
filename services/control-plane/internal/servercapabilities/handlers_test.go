@@ -625,3 +625,59 @@ func TestGetCapabilities_AccountErasureHistoryRemainsExplicitlyDisabled(t *testi
 	assert.Contains(t, w.Body.String(), `"accountErasureHistory":{"version":2,"enabled":false}`,
 		"the disabled capability must be explicit; omission could be mistaken for an old server")
 }
+
+func TestGetCapabilities_ContentReportingSupported_DefaultsFalse(t *testing.T) {
+	for _, instance := range []string{"saas", "self-hosted"} {
+		t.Run(instance, func(t *testing.T) {
+			w, c := newTestContext()
+			servercapabilities.NewHandler(&config.Config{InstanceType: instance}).GetCapabilities(c)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			features, ok := body["features"].(map[string]any)
+			require.True(t, ok, "features object missing")
+
+			got, present := features["contentReportingSupported"]
+			require.True(t, present, "contentReportingSupported key must be explicitly present (non-omitempty)")
+			assert.Equal(t, false, got)
+			assert.Contains(t, w.Body.String(), `"contentReportingSupported":false`)
+		})
+	}
+}
+
+func TestGetCapabilities_ContentReportingSupported_ClampedFalseOnSelfHosted(t *testing.T) {
+	for _, raw := range []string{"self-hosted", "Self-Hosted", "SELF-HOSTED", " self-hosted ", "\tself-hosted\n"} {
+		t.Run("self-hosted/"+raw, func(t *testing.T) {
+			h := servercapabilities.NewHandler(&config.Config{InstanceType: raw})
+			h.SetContentReportingSupported(true)
+
+			w, c := newTestContext()
+			h.GetCapabilities(c)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			features, ok := body["features"].(map[string]any)
+			require.True(t, ok, "features object missing")
+			got, present := features["contentReportingSupported"]
+			require.True(t, present)
+			assert.Equal(t, false, got)
+			assert.Contains(t, w.Body.String(), `"contentReportingSupported":false`)
+		})
+	}
+
+	t.Run("saas/enabled", func(t *testing.T) {
+		h := servercapabilities.NewHandler(&config.Config{InstanceType: "saas"})
+		h.SetContentReportingSupported(true)
+
+		w, c := newTestContext()
+		h.GetCapabilities(c)
+
+		require.Equal(t, http.StatusOK, w.Code)
+		var resp servercapabilities.Response
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.True(t, resp.Features.ContentReportingSupported)
+		assert.Contains(t, w.Body.String(), `"contentReportingSupported":true`)
+	})
+}

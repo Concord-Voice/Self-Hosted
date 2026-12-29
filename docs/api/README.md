@@ -10,6 +10,14 @@ cover every control-plane surface.
 - [admin-metrics.openapi.yaml](./admin-metrics.openapi.yaml) — supported admin metrics `/admin/api/v1` GET operations
 - [member-management.md](./member-management.md) — member-management supplement, activity privacy, and pruning receipt contract
 
+## Content Reporting Contract (`#933`)
+
+`openapi.yaml` documents `POST /api/v1/reports` and `POST /api/v1/reports/screenshots`
+alongside the shared canonical signing package `services/control-plane/internal/reportcontract/`.
+Standalone self-hosted deployments always advertise `features.contentReportingSupported: false`
+and mount a fail-closed disabled handler that returns HTTP `503 {"error":"reporting_disabled"}`
+with `Cache-Control: no-store` before reading request bodies or touching storage.
+
 The specs intentionally exclude other control-plane surfaces, including admin
 authentication, enrollment and the self-hosted Server routes
 (`/admin/api/v1/server/*`, described in `docs/architecture.md`). Explicit method-denial registrations on the four
@@ -153,6 +161,7 @@ the counts below can count the same operation twice.
 | Attestation | 4 | `/attestation/verify`, `/internal/attestation/publish/{binary,spa}` | Bearer |
 | Redemption | 2 | `/redeem`, `/admin/redemption/codes` | Bearer; the admin path additionally requires an admin token |
 | Feedback | 1 | `/feedback` | Bearer |
+| Reports | 2 | `/reports`, `/reports/screenshots` | Bearer (self-hosted always returns `503 reporting_disabled`) |
 | Platform | 25 | `/client/config`, `/server/capabilities`, `/authority/relay`, `/entitlements`, `/subscriptions/me`, `/updates/{filename}` | Mixed — `client/config`, `server/capabilities`, `authority/relay` and the update downloads need no bearer token, the billing webhook is signed, the rest Bearer |
 | WebSocket | 1 | `/ws` | Ticket or Bearer |
 | Admin Metrics | 4 | `/admin/api/v1/*` — see [admin-metrics.openapi.yaml](./admin-metrics.openapi.yaml) | Admin token |
