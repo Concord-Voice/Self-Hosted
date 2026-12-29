@@ -139,7 +139,7 @@ func TestReenableAgeAccount_HappyPathAndAudit(t *testing.T) {
 		SELECT event_type, result, detail
 		FROM admin_audit_log
 		WHERE detail->>'target_user_id' = $1
-		ORDER BY created_at DESC LIMIT 1`, userID.String()).Scan(&eventType, &result, &detail))
+		ORDER BY ts DESC LIMIT 1`, userID.String()).Scan(&eventType, &result, &detail))
 	assert.Equal(t, admin.EventAgeAccountReenabled, eventType)
 	assert.Equal(t, admin.AuditSuccess, result)
 	assert.Contains(t, string(detail), `"reason":"aged_in"`)

@@ -37,7 +37,7 @@ func TestAgeReenable_RoundTripClearsPrecedence(t *testing.T) {
 	const provider = "apple"
 	const providerUserID = "apple-sub-reenable-it"
 	_, err = env.db.ExecContext(context.Background(), `
-		INSERT INTO user_sso_identities (user_id, provider, provider_user_id, email)
+		INSERT INTO user_sso_identities (user_id, provider, provider_user_id, provider_email)
 		VALUES ($1, $2, $3, $4)`,
 		env.userID, provider, providerUserID, "reenable@test.local")
 	require.NoError(t, err)

@@ -22,6 +22,7 @@ import (
 // identity-blind guarantee (ADR-0025).
 type AgeReenableReason string
 
+// Closed operator reason codes for age-verification account re-enablement.
 const (
 	AgeReenableReasonMisflagged     AgeReenableReason = "misflagged"
 	AgeReenableReasonAgedIn         AgeReenableReason = "aged_in"
