@@ -28,6 +28,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/hostagent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/managedredis"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
@@ -49,7 +50,7 @@ const verbUnlock = "unlock"
 const verbReenableAgeAccount = "reenable-age-account"
 
 // adminCtlUsage is the one verb list shown for a missing or unknown verb.
-const adminCtlUsage = "bootstrap|reset-enrollment|unlock|lookup-id|export-agent-authorizer|reenable-age-account"
+const adminCtlUsage = "bootstrap|reset-enrollment|unlock|lookup-id|export-agent-authorizer|service-invite|service-role|reenable-age-account"
 
 const agentAuthorizerProjectionPath = "/etc/concord-voice/agent-authorizers/authorizers.json"
 
@@ -75,6 +76,7 @@ type adminCtlDeps struct {
 	// Empty outside the Host Agent compose overlay; a reset then uses the legacy path.
 	authorizerProjectionPath string
 	listAuthorizers          func(string) ([]hostagent.AuthorizerListing, error)
+	serviceInvites           *serviceinvites.Service
 }
 
 type discardSecurityEvents struct{}
@@ -161,6 +163,10 @@ func RunAdminCtl(args []string) int {
 		stdout:        os.Stdout,
 		stderr:        os.Stderr,
 	}
+	var publicServiceID uuid.UUID
+	if idErr := db.QueryRowContext(context.Background(), `SELECT public_service_id FROM server_identity LIMIT 1`).Scan(&publicServiceID); idErr == nil && publicServiceID != uuid.Nil {
+		deps.serviceInvites = serviceinvites.NewService(db, publicServiceID)
+	}
 	if hostAgentProjectionEnabled(filepath.Dir(agentAuthorizerProjectionPath)) {
 		deps.authorizerProjectionPath = agentAuthorizerProjectionPath
 	}
@@ -246,6 +252,18 @@ func runAdminCtl(ctx context.Context, deps adminCtlDeps, args []string) int {
 	case verbReenableAgeAccount:
 		if err := runReenableAgeAccount(ctx, deps, rest); err != nil {
 			outf(deps.stderr, "admin reenable-age-account failed: %v\n", err)
+			return 1
+		}
+		return 0
+	case verbServiceInvite:
+		if err := runServiceInviteCLI(ctx, deps, rest); err != nil {
+			outf(deps.stderr, "admin service-invite failed: %v\n", err)
+			return 1
+		}
+		return 0
+	case verbServiceRole:
+		if err := runServiceRoleCLI(ctx, deps, rest); err != nil {
+			outf(deps.stderr, "admin service-role failed: %v\n", err)
 			return 1
 		}
 		return 0

@@ -142,6 +142,22 @@ func RegisterRoutes(rg *gin.RouterGroup, h *Handler, metrics *opsmetrics.AdminHa
 				serverRoutes.GET("/backups", h.server.ServerBackups)
 			}
 
+			// Service admission invite management (Self-Hosted#115).
+			// Strictly gated by AdminAuthRequired; never issues owner_bootstrap.
+			serviceInviteRoutes := gated.Group("/service-invites")
+			serviceInviteRoutes.Use(middleware.RateLimitByIPFailClosedWithHandlers(
+				rdb,
+				adminServiceInviteRateLimit,
+				adminServiceInviteRateWindow,
+				adminRateLimited,
+				adminRateLimitUnavailable,
+			))
+			{
+				serviceInviteRoutes.POST("", h.IssueServiceInvite)
+				serviceInviteRoutes.GET("", h.ListServiceInvites)
+				serviceInviteRoutes.DELETE("/:id", h.RevokeServiceInvite)
+			}
+
 			metricsRoutes := gated.Group("")
 			metricsRoutes.Use(middleware.RateLimitByIPFailClosedWithHandlers(
 				rdb,

@@ -55,6 +55,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servercapabilities"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servicedescriptor"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/sessions"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
@@ -1312,6 +1313,11 @@ func NewRouter(
 	authHandler.SetCredentialFence(credFence)
 	authHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)
 	authHandler.SetAuthorityConfigured(dependencies.AuthorityConfigured)
+	serviceInvitesSvc, err := wireServiceInvites(db, cfg, dependencies.ServiceID)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
+	authHandler.SetServiceInvites(serviceInvitesSvc)
 	mfaHandler.SetCredFence(credFence)
 	mfaHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)
 	authHandler.SetKeyRevocationBroadcaster(websocket.KeyRevocationBroadcaster(hub))
@@ -1625,6 +1631,7 @@ func NewRouter(
 			erasure: accountService,
 		})
 	oauthHandler := buildOAuthHandler(db, redis, cfg, authHandler, dependencies.AuthorityConfigured, log)
+	oauthHandler.SetServiceInvites(serviceInvitesSvc)
 
 	// Client attestation (#677, ADR-0010). When REQUIRE_CLIENT_ATTESTATION=false
 	// (self-hosted default), we still wire the surface so the verify endpoint
@@ -1755,6 +1762,7 @@ func NewRouter(
 			// e2e suite's ~18 single-IP registrations don't trip the cap. See
 			// #1274 and authFlowTestRateLimit().
 			authRoutes.POST("/register",
+				serviceinvites.RejectQuerySecretMiddleware(),
 				middleware.RateLimitByIPFailClosed(redis, authFlowTestRateLimit(5), 15*time.Minute),
 				authHandler.Register,
 			)
@@ -1916,8 +1924,18 @@ func NewRouter(
 			ssoRoutes.Use(requireSSODeployment(cfg))
 			{
 				ssoRoutes.GET("/:provider",
+					serviceinvites.RejectQuerySecretMiddleware(),
 					middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
 					oauthHandler.Initiate,
+				)
+				ssoRoutes.POST("/:provider/initiate",
+					serviceinvites.RejectQuerySecretMiddleware(),
+					middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
+					oauthHandler.InitiateWithBody,
+				)
+				ssoRoutes.POST("/:provider/cancel",
+					middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
+					oauthHandler.Cancel,
 				)
 				ssoRoutes.POST("/:provider/complete-registration",
 					middleware.RateLimitByIPFailClosed(redis, 5, 15*time.Minute),
@@ -3861,11 +3879,28 @@ func NewRouter(
 		v1.GET("/ws", wsHandler.HandleWebSocket)
 	}
 
+	serviceInvitesHandler := serviceinvites.NewHandler(serviceInvitesSvc)
+	serviceInviteGroup := v1.Group("/service/invites")
+	serviceInviteGroup.Use(
+		serviceinvites.RejectQuerySecretMiddleware(),
+		middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
+		middleware.RequireVerifiedEmail(),
+		middleware.RequireSetupCompleted(db),
+		serviceinvites.RequireServiceInviteIssuer(serviceInvitesSvc, config.IsSelfHostedInstance(cfg.InstanceType)),
+	)
+	{
+		serviceInviteGroup.POST("", middleware.RateLimitByUserFailClosed(redis, 20, time.Hour), serviceInvitesHandler.Issue)
+		serviceInviteGroup.GET("", middleware.RateLimitByUserFailClosed(redis, 30, time.Minute), serviceInvitesHandler.List)
+		serviceInviteGroup.DELETE("/:id", middleware.RateLimitByUserFailClosed(redis, 30, time.Minute), serviceInvitesHandler.Revoke)
+	}
+
 	// Platform-admin auth surface (#1688) — mounted at the top-level `/admin`
 	// group, fully isolated from the user `/api/v1` JWT path (separate WebAuthn
 	// RP, opaque Redis sessions, append-only audit, AdminAuthRequired middleware).
 	// Host/path gating of this surface is #1692/#1693.
-	wireAdminRoutesWithSecurityEvents(router, db, redis, metricsReader, cfg, log, securityEvents)
+	if adminHandler := wireAdminRoutesWithSecurityEvents(router, db, redis, metricsReader, cfg, log, securityEvents); adminHandler != nil {
+		adminHandler.SetServiceInvites(serviceInvitesSvc)
+	}
 
 	opsRuntime := wireOpsMetricsRuntimeWithSecurityEvents(db, natsClient, hub, opsCounters, cfg.OpsMetrics, log, securityEvents)
 	// Start only after every dependency, observer, and route has been injected.
