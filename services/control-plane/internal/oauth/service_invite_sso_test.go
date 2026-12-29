@@ -380,3 +380,157 @@ func TestRespondExistingSSOWithInvite_EnforcesMFA(t *testing.T) {
 		t.Fatalf("expected existing_account_fallback=true, got %v", resp)
 	}
 }
+
+type stubBridgePutter struct{ err error }
+
+func (s stubBridgePutter) Put(_ context.Context, _, _ string, _ int) error { return s.err }
+
+func TestInitiateWithBody_AppleAndErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_, rdb := newTestMiniredis(t)
+	reg := NewRegistry()
+	reg.Register(stubSSOProvider{name: "google"})
+	reg.Register(stubSSOProvider{name: "apple"})
+	validChallenge := "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	rawBinding, _ := newTestBinding()
+
+	h := NewHandler(HandlerDeps{
+		Registry:    reg,
+		Redis:       rdb,
+		AuthHandler: &fakeInviteAuthAdapter{},
+		CFKV:        stubBridgePutter{},
+	})
+	r := gin.New()
+	r.POST("/sso/:provider/initiate", h.InitiateWithBody)
+
+	// Invalid redirect URI -> 400.
+	body, _ := json.Marshal(map[string]any{
+		"intent":         "sign_in",
+		"redirect_uri":   "https://evil.example/cb",
+		"code_challenge": validChallenge,
+	})
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/sso/google/initiate", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(clientBindingHeader, rawBinding)
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for bad redirect, got %d", w.Code)
+	}
+
+	// Missing client binding -> 400.
+	body, _ = json.Marshal(map[string]any{
+		"intent":         "sign_in",
+		"redirect_uri":   "http://127.0.0.1:43210/oauth/callback",
+		"code_challenge": validChallenge,
+	})
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/sso/google/initiate", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing binding, got %d", w.Code)
+	}
+
+	// Malformed JSON -> 400.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/sso/google/initiate", bytes.NewBufferString("{bad"))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for bad json, got %d", w.Code)
+	}
+
+	// Apple bridge success -> 200.
+	body, _ = json.Marshal(map[string]any{
+		"intent":         "sign_in",
+		"redirect_uri":   "http://127.0.0.1:43210/oauth/callback",
+		"code_challenge": validChallenge,
+	})
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/sso/apple/initiate", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(clientBindingHeader, rawBinding)
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for apple initiate, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Apple bridge failure -> 500.
+	h.deps.CFKV = stubBridgePutter{err: io.EOF}
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/sso/apple/initiate", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(clientBindingHeader, rawBinding)
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when bridge Put fails, got %d", w.Code)
+	}
+}
+
+func TestCancel_ErrorPathsAndDispatch(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_, rdb := newTestMiniredis(t)
+	h := NewHandler(HandlerDeps{Redis: rdb})
+	r := gin.New()
+	r.POST("/sso/:provider/cancel", h.Cancel)
+
+	rawBinding, _ := newTestBinding()
+
+	for _, tc := range []struct {
+		name    string
+		body    string
+		binding string
+		want    int
+	}{
+		{"bad json", "{bad", rawBinding, http.StatusBadRequest},
+		{"empty state", `{"state":""}`, rawBinding, http.StatusBadRequest},
+		{"missing binding", `{"state":"abc"}`, "", http.StatusUnauthorized},
+		{"unknown state", `{"state":"missing-state"}`, rawBinding, http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/sso/google/cancel", bytes.NewBufferString(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			if tc.binding != "" {
+				req.Header.Set(clientBindingHeader, tc.binding)
+			}
+			r.ServeHTTP(w, req)
+			if w.Code != tc.want {
+				t.Fatalf("got %d, want %d", w.Code, tc.want)
+			}
+		})
+	}
+
+	// dispatchProviderSessionWithInvite: unknown identity + sign_in intent -> 403 service_invite_required.
+	db := openStubDB(t, uuid.New().String(), true)
+	h.deps.DB = db
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/sso/google/session", nil)
+	h.respondExistingSSOWithInvite(c, &UserInfo{Provider: "google", ProviderUserID: "sub-x"}, &ssoStateRecord{
+		Intent:                 ssoIntentCreate,
+		ReservationOwnerDigest: []byte("owner"),
+	})
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when AuthHandler lacks ServiceInviteAuthAdapter, got %d", w.Code)
+	}
+
+	// No-MFA path and trustSSO path with fakeInviteAuthAdapter.
+	for _, trust := range []bool{false, true} {
+		stubDBOnce.Do(func() {})
+		stubTrust = trust
+		adapter := &fakeInviteAuthAdapter{mfaEnabled: false}
+		h.deps.AuthHandler = adapter
+		w = httptest.NewRecorder()
+		c, _ = gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/sso/google/session", nil)
+		h.respondExistingSSOWithInvite(c, &UserInfo{Provider: "google", ProviderUserID: "sub-y"}, &ssoStateRecord{
+			Intent:                 ssoIntentCreate,
+			ReservationOwnerDigest: []byte("owner"),
+		})
+		if w.Code != http.StatusOK || !adapter.minted {
+			t.Fatalf("trust=%v: expected 200 and minted, got %d minted=%v", trust, w.Code, adapter.minted)
+		}
+	}
+}

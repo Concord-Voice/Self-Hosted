@@ -1,12 +1,18 @@
 package serviceinvites
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -261,7 +267,125 @@ func TestService_RebindSweepConsumeAndOwnerBootstrap(t *testing.T) {
 	require.True(t, revoked)
 
 	// Sweep expired reservations returns expired reserved invite back to active.
+	expInvite, err := svc.Issue(ctx, IssueRequest{
+		Kind:  KindMember,
+		TTL:   time.Hour,
+		Note:  strings.Repeat("n", MaxNoteLength+20),
+		Actor: Actor{Via: ViaCLI},
+	})
+	require.NoError(t, err)
+	expOwner := OwnerDigest("local-pending-v1", uuid.New().String())
+	tx, err = db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	_, err = svc.ReserveTx(ctx, tx, ReserveInput{
+		Code:            expInvite.Code,
+		ReservationID:   uuid.New(),
+		ReservationKind: ReservationLocalPending,
+		OwnerDigest:     expOwner,
+		ExpiresAt:       time.Now().UTC().Add(10 * time.Minute),
+	})
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+
+	_, err = db.Exec(`UPDATE service_invites SET reservation_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1`, expInvite.Summary.ID)
+	require.NoError(t, err)
 	swept, err := svc.SweepExpiredReservations(ctx)
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, swept, int64(0))
+	assert.GreaterOrEqual(t, swept, int64(1))
+
+	// ReleaseByOwnerDigestTx + RevokeRole(false) + GrantRole ErrOwnerExists.
+	tx, err = db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	_, err = svc.ReserveTx(ctx, tx, ReserveInput{
+		Code:            expInvite.Code,
+		ReservationID:   uuid.New(),
+		ReservationKind: ReservationLocalPending,
+		OwnerDigest:     expOwner,
+		ExpiresAt:       time.Now().UTC().Add(10 * time.Minute),
+	})
+	require.NoError(t, err)
+	require.NoError(t, svc.ReleaseByOwnerDigestTx(ctx, tx, expOwner))
+	require.NoError(t, tx.Commit())
+
+	revoked, err = svc.RevokeRole(ctx, uuid.New())
+	require.NoError(t, err)
+	assert.False(t, revoked)
+
+	err = svc.GrantRole(ctx, GrantRoleRequest{
+		UserID:     adminUser,
+		Role:       RoleOwner,
+		GrantedVia: "cli",
+	})
+	require.ErrorIs(t, err, ErrOwnerExists)
+}
+
+func TestServiceHandler_IntegrationLifecycle(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, svc, _ := setupInviteTestDB(t)
+	ctx := context.Background()
+
+	plainUser := insertTestUser(t, db, "plain")
+	ownerUser := insertTestUser(t, db, "httpowner")
+	require.NoError(t, svc.GrantRole(ctx, GrantRoleRequest{
+		UserID:     ownerUser,
+		Role:       RoleAdmin,
+		GrantedVia: "cli",
+	}))
+
+	h := NewHandler(svc)
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		if uid := c.GetHeader("X-Test-User"); uid != "" {
+			c.Set("user_id", uid)
+		}
+		c.Next()
+	})
+	g := r.Group("/api/v1/service/invites")
+	g.Use(RequireServiceInviteIssuer(svc, true))
+	g.POST("", h.Issue)
+	g.GET("", h.List)
+	g.DELETE("/:id", h.Revoke)
+
+	// Non-service-role user gets 403.
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/service/invites", nil)
+	req.Header.Set("X-Test-User", plainUser.String())
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusForbidden, w.Code)
+
+	// Admin user issues invite -> 201.
+	body, _ := json.Marshal(map[string]any{"ttl_seconds": 3600, "note": "via http"})
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/service/invites", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Test-User", ownerUser.String())
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+
+	var issuedResp struct {
+		Invite InviteSummary `json:"invite"`
+		Code   string        `json:"code"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &issuedResp))
+	require.NotEmpty(t, issuedResp.Code)
+
+	// List -> 200.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/service/invites?limit=10", nil)
+	req.Header.Set("X-Test-User", ownerUser.String())
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// Revoke -> 200, second revoke -> 409.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/service/invites/"+issuedResp.Invite.ID.String(), nil)
+	req.Header.Set("X-Test-User", ownerUser.String())
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/service/invites/"+issuedResp.Invite.ID.String(), nil)
+	req.Header.Set("X-Test-User", ownerUser.String())
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusConflict, w.Code)
 }

@@ -77,35 +77,8 @@ func (h *Handler) ProviderSession(c *gin.Context) {
 
 	ctx := c.Request.Context()
 
-	stateKey := stateKeyPrefix + req.State
-	// Atomic GET+DEL consume so two concurrent requests cannot both observe the
-	// state before it is deleted (CV-CAN-015). GetDel is a single round-trip; a
-	// missing key (already consumed or expired) returns an error → invalid_state.
-	raw, err := h.deps.Redis.GetDel(ctx, stateKey).Bytes()
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
-		return
-	}
-
-	var rec ssoStateRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(req.State), []byte(rec.State)) != 1 {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
-		return
-	}
-	bindingDigest, bindingOK := clientBindingDigest(c)
-	var recordedDigest [32]byte
-	copy(recordedDigest[:], rec.ClientBindingDigest)
-	if !bindingOK || len(rec.ClientBindingDigest) != len(recordedDigest) || subtle.ConstantTimeCompare(bindingDigest[:], recordedDigest[:]) != 1 {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
-		return
-	}
-	// Provider names are not secret material — plain equality is correct.
-	if rec.Provider != providerName {
-		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
+	rec, ok := h.consumeAndVerifySSOState(ctx, c, providerName, req.State)
+	if !ok {
 		return
 	}
 
@@ -113,7 +86,6 @@ func (h *Handler) ProviderSession(c *gin.Context) {
 	// This avoids adding Exchange (or a new interface method) for what is
 	// purely server-side re-verification of a client-minted token.
 	var info *UserInfo
-	var ok bool
 	switch p := provider.(type) {
 	case *AppleProvider:
 		info, ok = h.appleSessionUserInfo(ctx, c, p, &req, rec.Nonce)
@@ -124,12 +96,12 @@ func (h *Handler) ProviderSession(c *gin.Context) {
 		return
 	}
 	if !ok {
-		h.releaseStateReservation(ctx, &rec)
+		h.releaseStateReservation(ctx, rec)
 		return
 	}
 
 	if h.deps.ServiceInvites != nil {
-		h.dispatchProviderSessionWithInvite(c, info, &rec)
+		h.dispatchProviderSessionWithInvite(c, info, rec)
 		return
 	}
 
@@ -141,6 +113,35 @@ func (h *Handler) ProviderSession(c *gin.Context) {
 	default: // branchNewUser
 		h.respondNewUser(c, info)
 	}
+}
+
+func (h *Handler) consumeAndVerifySSOState(ctx context.Context, c *gin.Context, providerName, state string) (*ssoStateRecord, bool) {
+	raw, err := h.deps.Redis.GetDel(ctx, stateKeyPrefix+state).Bytes()
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
+		return nil, false
+	}
+	var rec ssoStateRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
+		return nil, false
+	}
+	if subtle.ConstantTimeCompare([]byte(state), []byte(rec.State)) != 1 {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
+		return nil, false
+	}
+	bindingDigest, bindingOK := clientBindingDigest(c)
+	var recordedDigest [32]byte
+	copy(recordedDigest[:], rec.ClientBindingDigest)
+	if !bindingOK || len(rec.ClientBindingDigest) != len(recordedDigest) || subtle.ConstantTimeCompare(bindingDigest[:], recordedDigest[:]) != 1 {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
+		return nil, false
+	}
+	if rec.Provider != providerName {
+		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
+		return nil, false
+	}
+	return &rec, true
 }
 
 // appleSessionUserInfo verifies the Apple id_token and builds UserInfo, writing

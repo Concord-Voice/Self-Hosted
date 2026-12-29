@@ -449,8 +449,7 @@ func (h *Handler) finalizeSSOInviteRegistrationTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	ownerDigest []byte,
-	userID string,
-	tier string,
+	userID, tier string,
 ) (access, refresh, sessionID string, err error) {
 	uid, err := uuid.Parse(userID)
 	if err != nil {

@@ -97,12 +97,6 @@ func scanSummary(row interface{ Scan(dest ...any) error }) (InviteSummary, error
 	return s, nil
 }
 
-const summaryColumns = `
-	id, code_hint, invite_kind, note, status, expires_at, issued_via,
-	consumed_at, consumed_by_user_id, consumed_via,
-	revoked_at, revoked_via, reservation_kind, created_at
-`
-
 // InsertInvite persists a newly generated invite inside tx.
 func (r *Repo) InsertInvite(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID, digest []byte, hint string, req IssueRequest, expiresAt time.Time) (InviteSummary, error) {
 	var activeCount int
@@ -132,7 +126,9 @@ func (r *Repo) InsertInvite(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID
 			public_service_id, invite_kind, code_digest, code_hint, note,
 			status, expires_at, issued_by_user_id, issued_by_admin_id, issued_via
 		) VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9)
-		RETURNING `+summaryColumns,
+		RETURNING id, code_hint, invite_kind, note, status, expires_at, issued_via,
+		          consumed_at, consumed_by_user_id, consumed_via,
+		          revoked_at, revoked_via, reservation_kind, created_at`,
 		serviceID, req.Kind, digest, hint, nullableNote(req.Note),
 		expiresAt, nullableUUID(req.Actor.UserID), nullableUUID(req.Actor.AdminID), req.Actor.Via,
 	)
@@ -152,7 +148,13 @@ func (r *Repo) List(ctx context.Context, serviceID uuid.UUID, limit int) ([]Invi
 		limit = DefaultListLimit
 	}
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT `+summaryColumns+` FROM service_invites WHERE public_service_id = $1 ORDER BY created_at DESC LIMIT $2`,
+		`SELECT id, code_hint, invite_kind, note, status, expires_at, issued_via,
+		        consumed_at, consumed_by_user_id, consumed_via,
+		        revoked_at, revoked_via, reservation_kind, created_at
+		   FROM service_invites
+		  WHERE public_service_id = $1
+		  ORDER BY created_at DESC
+		  LIMIT $2`,
 		serviceID, limit,
 	)
 	if err != nil {
@@ -202,7 +204,9 @@ func (r *Repo) RevokeTx(ctx context.Context, tx *sql.Tx, serviceID, inviteID uui
 		        revoked_via = $5,
 		        updated_at = NOW()
 		  WHERE id = $1 AND public_service_id = $2
-		  RETURNING `+summaryColumns,
+		  RETURNING id, code_hint, invite_kind, note, status, expires_at, issued_via,
+		            consumed_at, consumed_by_user_id, consumed_via,
+		            revoked_at, revoked_via, reservation_kind, created_at`,
 		inviteID, serviceID, nullableUUID(actor.UserID), nullableUUID(actor.AdminID), actor.Via,
 	)
 	return scanSummary(row)
