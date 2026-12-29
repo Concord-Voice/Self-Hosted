@@ -22,7 +22,6 @@ import (
 	concordws "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
@@ -56,6 +55,29 @@ func newTestSubscriberWithHubAndNATS(
 	nats *natsclient.Client,
 ) *voice.NATSSubscriber {
 	return newTestSubscriberWithDelivery(ts, hub, nats, hub)
+}
+
+// admitServerJoin adds the exact media admission tuple and reserves it. Server
+// tests call this explicitly; missing-admission tests deliberately do not.
+func admitServerJoin(t *testing.T, ts *testhelpers.TestServer, event map[string]interface{}) {
+	t.Helper()
+	channelID, channelOK := event["channelId"].(string)
+	userID, userOK := event["userId"].(string)
+	if !channelOK || !userOK {
+		t.Fatal("server join fixture requires channelId and userId")
+	}
+	admissionID := uuid.New()
+	socketID := "test-socket-" + admissionID.String()[:8]
+	_, err := ts.DB.Exec(`
+		INSERT INTO voice_pending_admissions (channel_id, user_id, admission_id, socket_id, expires_at)
+		VALUES ($1, $2, $3, $4, clock_timestamp() + INTERVAL '1 minute')
+        ON CONFLICT (channel_id, user_id) DO UPDATE
+        SET admission_id = EXCLUDED.admission_id, socket_id = EXCLUDED.socket_id,
+            expires_at = EXCLUDED.expires_at
+	`, channelID, userID, admissionID, socketID)
+	require.NoError(t, err)
+	event["admissionId"] = admissionID.String()
+	event["socketId"] = socketID
 }
 
 // newTestSubscriberWithDelivery lets a test interpose on the Rich Presence
@@ -274,6 +296,7 @@ func TestHandleJoined_ServerChannel(t *testing.T) {
 		"timestamp":   "2026-03-30T00:00:00Z",
 	}
 
+	admitServerJoin(t, ts, event)
 	sub.HandleJoined(mustJSON(t, event))
 
 	if !voiceParticipantExists(t, ts.DB, channelID, user.ID) {
@@ -320,6 +343,7 @@ func TestHandleJoined_DuplicateJoin(t *testing.T) {
 		"timestamp":   "2026-03-30T00:00:00Z",
 	}
 
+	admitServerJoin(t, ts, event)
 	// Join twice — should not error, ON CONFLICT updates joined_at
 	sub.HandleJoined(mustJSON(t, event))
 	sub.HandleJoined(mustJSON(t, event))
@@ -551,6 +575,7 @@ func TestHandleRoomEmpty_DMSummarySurvivesLeavesAndIsIdempotent(t *testing.T) {
 	convID := ts.CreateDMConversation(t, caller.ID, callee.ID)
 	callID := uuid.New().String()
 
+	authorizeDMCallHistory(t, ts, convID, caller.ID, callID, uuid.Nil.String())
 	for _, participant := range []testhelpers.TestUser{caller, callee} {
 		sub.HandleJoined(mustJSON(t, map[string]interface{}{
 			"channelId": convID,
@@ -602,6 +627,7 @@ func TestHandleRoomEmpty_RingWithOnlyOneParticipantIsFailed(t *testing.T) {
 	convID := ts.CreateDMConversation(t, caller.ID, callee.ID)
 	callID := uuid.New().String()
 
+	authorizeDMCallHistory(t, ts, convID, caller.ID, callID, callID)
 	sub.HandleRoomEmpty(mustJSON(t, map[string]interface{}{
 		"channelId":          convID,
 		"callId":             callID,
@@ -651,6 +677,7 @@ func TestHandleRoomEmpty_DMConversationPreservesRingCaller(t *testing.T) {
 	require.True(t, ok)
 	require.NotEmpty(t, callID)
 
+	require.NoError(t, dm.MarkDMVoiceCallMediaAuthorized(context.Background(), ts.Redis, uuid.MustParse(convID), uuid.MustParse(callID)))
 	_, err := ts.DB.Exec(`
 		INSERT INTO dm_voice_participants (conversation_id, user_id, joined_at)
 		VALUES ($1, $2, $4), ($1, $3, $5)
@@ -698,6 +725,7 @@ func TestHandleRoomEmpty_DMParticipantDeleteRetriesTransientFailure(t *testing.T
 		dm.DMVoiceCallLeaseTTL,
 		true,
 	))
+	require.NoError(t, dm.MarkDMVoiceCallMediaAuthorized(context.Background(), ts.Redis, uuid.MustParse(convID), callID))
 	insertDMVoiceParticipant(t, ts.DB, convID, caller.ID)
 
 	_, err := testhelpers.AdminDB(t).Exec(`
@@ -820,13 +848,13 @@ func TestHandleHeartbeat_RemovesStaleParticipant(t *testing.T) {
 }
 
 func TestHandleHeartbeat_PrivateCallRetriesDisconnectForReportedNonMember(t *testing.T) {
-	publisher := natstest.Connect(t, natsTestURL())
+	publisher := connectControlPlaneNATS(t)
 	t.Cleanup(func() {
 		if err := publisher.Close(); err != nil {
 			t.Logf("close NATS publisher: %v", err)
 		}
 	})
-	observer := natstest.Connect(t, natsTestURL())
+	observer := connectMediaPlaneNATS(t)
 	t.Cleanup(func() {
 		if err := observer.Close(); err != nil {
 			t.Logf("close NATS observer: %v", err)
@@ -968,6 +996,7 @@ func TestHandleHeartbeat_DMEmptyTerminatesCallLease(t *testing.T) {
 		RingID:         ringID,
 		CallerUserID:   uuid.MustParse(caller.ID),
 	}, dm.DMVoiceCallLeaseTTL, true))
+	require.NoError(t, dm.MarkDMVoiceCallMediaAuthorized(context.Background(), ts.Redis, convUUID, callID))
 	insertDMVoiceParticipant(t, ts.DB, convID, caller.ID)
 	insertDMVoiceParticipant(t, ts.DB, convID, callee.ID)
 
@@ -1290,6 +1319,8 @@ func TestHandleVoiceLifecycle_DMStaleTerminalPreservesReplacementLiveState(t *te
 	convUUID := uuid.MustParse(convID)
 	activeCallID := uuid.New()
 	oldCallID := uuid.New()
+	authorizeDMCallHistory(t, ts, convID, oldCaller.ID, oldCallID.String(), uuid.Nil.String())
+	require.NoError(t, dm.DeleteDMVoiceCallLease(context.Background(), ts.Redis, convUUID, oldCallID))
 	require.NoError(t, dm.RefreshDMVoiceCallLease(context.Background(), ts.Redis, dm.VoiceCallLease{
 		ConversationID: convUUID,
 		CallID:         activeCallID,
@@ -1480,7 +1511,7 @@ func TestReEnforceServer(t *testing.T) {
 			"channelId": channelID, "userId": user.ID, "username": "reenforce_joined_owner",
 			"displayName": "ReEnforce Owner", "timestamp": "2026-04-05T00:00:00Z",
 		}
-		sub.HandleJoined(mustJSON(t, event))
+		handleAdmittedServerJoin(t, ts, sub, event)
 		assert.True(t, voiceParticipantExists(t, ts.DB, channelID, user.ID))
 	})
 

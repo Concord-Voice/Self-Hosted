@@ -65,10 +65,9 @@ func newBrokerRig(t *testing.T, withRateLimit bool) *brokerRig {
 
 	var logBuf bytes.Buffer
 	h := oauth.NewHandler(oauth.HandlerDeps{
-		Registry:   registry,
-		Redis:      rdb,
-		Log:        logger.NewWithWriter(&logBuf),
-		AuditIPKey: []byte("test-audit-key"),
+		Registry: registry,
+		Redis:    rdb,
+		Log:      logger.NewWithWriter(&logBuf),
 	})
 
 	r := gin.New()
@@ -142,10 +141,12 @@ func TestSignClientSecret_HappyPath(t *testing.T) {
 	exp := int64(claims["exp"].(float64))
 	assert.Equal(t, int64(60), exp-iat)
 
-	// Audit: exactly one event; digests only — never the raw state, IP, or JWT.
+	// Emit one fixed mint event without state, IP, digests or the JWT.
 	logs := rig.LogBuf.String()
 	assert.Equal(t, 1, strings.Count(logs, "apple_client_secret_minted"))
-	assert.Contains(t, logs, "state_digest")
+	assert.Contains(t, logs, "msg=\"sso audit\" event=apple_client_secret_minted")
+	assert.NotContains(t, logs, "state_digest")
+	assert.NotContains(t, logs, "ip_digest")
 	assert.NotContains(t, logs, state)
 	assert.NotContains(t, logs, "203.0.113.7")
 	assert.NotContains(t, logs, resp.ClientSecret)
@@ -301,9 +302,8 @@ func TestSignClientSecret_SignerErrorDoesNotBurnState(t *testing.T) {
 	registry.Register(provider)
 
 	h := oauth.NewHandler(oauth.HandlerDeps{
-		Registry:   registry,
-		Redis:      rdb,
-		AuditIPKey: []byte("test-audit-key"),
+		Registry: registry,
+		Redis:    rdb,
 	})
 	r := gin.New()
 	r.POST(fmt.Sprintf(brokerPath, ":provider"), h.SignAppleClientSecret)

@@ -246,7 +246,9 @@ func TestReplaceCategoryOverridesForChannelsTx_ReplacesChildRows(t *testing.T) {
 	_, ts := setupResolver(t)
 	owner := ts.CreateTestUser(t, "category-owner"+uuid.NewString()[:8])
 	target := ts.CreateTestUser(t, "category-target"+uuid.NewString()[:8])
+	outside := ts.CreateTestUser(t, "category-outside"+uuid.NewString()[:8])
 	serverID := ts.CreateTestServer(t, owner.ID, "category-replace")
+	ts.AddMemberToServer(t, serverID, target.ID, "member")
 	categoryID := uuid.NewString()
 	channelID := ts.CreateTestChannel(t, serverID, "category-channel")
 	roleID := uuid.NewString()
@@ -254,12 +256,14 @@ func TestReplaceCategoryOverridesForChannelsTx_ReplacesChildRows(t *testing.T) {
 	require.NoError(t, err)
 	_, err = ts.DB.Exec(`INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny) VALUES ($1, $2, 'user', $3, $4, 0)`, uuid.NewString(), categoryID, target.ID, int64(rbac.PermViewTextChannels))
 	require.NoError(t, err)
+	_, err = ts.DB.Exec(`INSERT INTO category_permission_overrides (id, category_id, target_type, target_id, allow, deny) VALUES ($1, $2, 'user', $3, $4, 0)`, uuid.NewString(), categoryID, outside.ID, int64(rbac.PermViewTextChannels))
+	require.NoError(t, err)
 	_, err = ts.DB.Exec(`INSERT INTO channel_permission_overrides (id, channel_id, target_type, target_id, allow, deny) VALUES ($1, $2, 'role', $3, 0, $4)`, uuid.NewString(), channelID, roleID, int64(rbac.PermSendMessages))
 	require.NoError(t, err)
 
 	tx, err := ts.DB.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
-	require.NoError(t, rbac.ReplaceCategoryOverridesForChannelsTx(context.Background(), tx, categoryID, []string{channelID}))
+	require.NoError(t, rbac.ReplaceCategoryOverridesForChannelsTx(context.Background(), tx, categoryID, []string{channelID}, rbac.PermAdministrator))
 	require.NoError(t, tx.Commit())
 
 	var targetType, targetID string
@@ -269,6 +273,10 @@ func TestReplaceCategoryOverridesForChannelsTx_ReplacesChildRows(t *testing.T) {
 	assert.Equal(t, target.ID, targetID)
 	assert.Equal(t, int64(rbac.PermViewTextChannels), allow)
 	assert.Zero(t, deny)
+
+	var outsideCopies int
+	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM channel_permission_overrides WHERE channel_id = $1 AND target_type = 'user' AND target_id = $2`, channelID, outside.ID).Scan(&outsideCopies))
+	assert.Zero(t, outsideCopies, "a category user target outside the parent server is never copied")
 }
 
 func TestHasPermissionAdministratorBypass(t *testing.T) {
@@ -958,13 +966,12 @@ func TestResolver_InvalidateChannel_DelegatesToCache(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), existsBefore, "channel-scoped permission should be cached after GetEffectivePermissions")
 
-	// Invalidate via the public passthrough.
-	require.NoError(t, resolver.InvalidateChannel(ctx, serverID, channelID))
+	// Invalidate via the public generation publisher.
+	require.NoError(t, resolver.PublishPermissionInputChange(ctx, rbac.ServerPermissionChange(serverID)))
 
-	// The channel-scoped key for this (server, *, channel) must be cleared.
-	existsAfter, err := ts.Redis.Exists(ctx, cacheKey).Result()
-	require.NoError(t, err)
-	assert.Equal(t, int64(0), existsAfter, "InvalidateChannel should clear the channel-scoped cache entry")
+	// The channel-scoped cache entry must miss via the bumped server generation.
+	_, ok, _ := rbac.NewPermissionCache(ts.Redis).Get(ctx, serverID, member.ID, channelID)
+	assert.False(t, ok, "PublishPermissionInputChange should invalidate the channel-scoped cache entry")
 }
 
 // Every channel-scoped entry point takes serverID and channelID separately and

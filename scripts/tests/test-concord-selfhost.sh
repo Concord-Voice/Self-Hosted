@@ -33,6 +33,18 @@ DB_ROLES_ENV_LINES="$(printf '%s=owner-password-in-secret-file\n%s=%s' POSTGRES_
 copy_db_roles_helper() { # $1 = fixture root
   cp "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$ROOT/infrastructure/deploy/selfhost-scram-verifier.py" \
     "$1/infrastructure/deploy/"
+  # This wrapper suite checks ordering and refusal. The real certificate
+  # lifecycle runs separately in test-selfhost-nats-credentials.sh.
+  cat > "$1/infrastructure/deploy/selfhost-nats-credentials.sh" <<'NATS_HELPER'
+#!/usr/bin/env bash
+case "$1" in
+  verify) [[ -f "$2" && "${STUB_NATS_INVALID:-0}" == 0 ]] ;;
+  check) exit "${STUB_NATS_HEALTH:-0}" ;;
+  *) exit 1 ;;
+esac
+NATS_HELPER
+  chmod 755 "$1/infrastructure/deploy/selfhost-nats-credentials.sh"
+
 }
 
 fails=0
@@ -193,6 +205,16 @@ if grep -q 'mode=selfhost override=docker-compose.production.yml profiles=servic
   pass "up delegates to guarded ctl with strict self-host production contract"
 else
   fail "up bypassed or misconfigured guarded ctl: $(cat "$STUB/ctl.log")"
+fi
+
+: >"$STUB/ctl.log"
+up_err=$( PATH="$STUB:$PATH" SELFHOST_CTL_LOG="$STUB/ctl.log" STUB_NATS_INVALID=1 \
+  CONCORD_CTL_OVERRIDE="$STUB/concord-ctl" bash "$TARGET" up 2>&1 >/dev/null )
+rc=$?
+if [[ $rc -ne 0 && ! -s "$STUB/ctl.log" && "$up_err" == *'selfhost-nats-credentials.sh ensure '* ]]; then
+  pass "up requires provisioned broker identities before rebuild"
+else
+  fail "up did not refuse missing credentials before rebuild"
 fi
 
 # ── Test 1b (#3561): 'up' refuses a missing security-event log root ────
@@ -1192,9 +1214,25 @@ export SELFHOST_DOCKER_DAEMON_JSON="$STUB/daemon.json"
 BEHAVIOR_TARGET="$BEHAVIOR_ROOT/infrastructure/deploy/concord-selfhost"
 BEHAVIOR_CTL="$BEHAVIOR_ROOT/infrastructure/deploy/concord-ctl.sh"
 
+# These are matched writer strings for stubbed Compose, never broker credentials.
+nats_writer_fixture() {
+  local key value
+  for key in NATS_CERTS_DIR BUS_MAC_KEYRING \
+    NATS_{CONTROL_PLANE,MEDIA_PLANE,OPS_AGENT}_NKEY_{SEED,PUBLIC} \
+    NATS_{SERVER,CONTROL_PLANE,MEDIA_PLANE,OPS_AGENT}_TLS_REVISION; do
+    value="fixture-$key"
+    if [[ "$1" == shell ]]; then
+      printf '%s=%s\n' "$key" "${value@Q}"
+    else
+      printf '%s=%s\n' "$key" "$value"
+    fi
+  done
+}
+
 write_selfhost_contract() {
   local gate="$1" replicas="${2:-1}"
   {
+    nats_writer_fixture compose
     printf 'INSTANCE_TYPE=self-hosted\n'
     printf 'ACTIVITY_HISTORY_CLUSTER_ENABLED=%s\n' "$gate"
     printf 'CONTROL_PLANE_REPLICA_COUNT=%s\n' "$replicas"
@@ -1955,6 +1993,23 @@ else
   fail "health failed a clean live set (rc=$selfhost_rc): $selfhost_output"
 fi
 
+export STUB_NATS_HEALTH=2
+run_selfhost health --json
+if [[ $selfhost_rc -eq 0 && "$selfhost_output" == *'selfhost-nats-credentials.sh ensure '* \
+    && "$selfhost_output" == *'"nats_certificate_expiring"'* && "$selfhost_output" == *'"name":"nats_credentials","ok":true'* ]]; then
+  pass 'expiring NATS leaves print the renewal command and remain healthy'
+else
+  fail 'NATS renewal was not reported as a healthy warning'
+fi
+export STUB_NATS_HEALTH=1
+run_selfhost health --json
+if [[ $selfhost_rc -ne 0 && "$selfhost_output" == *'"name":"nats_credentials","ok":false'* ]]; then
+  pass 'invalid NATS credentials fail health'
+else
+  fail 'NATS credential failure was not reported'
+fi
+unset STUB_NATS_HEALTH
+
 reset_selfhost_behavior false 1 '' ''
 export STUB_PROXY_MISMATCH=1
 run_selfhost health --json
@@ -2105,11 +2160,38 @@ else
   fail "media-plane scoped rebuild exited 0 / printed Done. / skipped the live check (rc=$selfhost_rc): $selfhost_output"
 fi
 
+# A stale second writer must stop managed startup before service mutation.
+write_selfhost_contract false
+reset_selfhost_behavior false 1 '' ''
+{
+  nats_writer_fixture shell | sed 's/fixture-NATS_MEDIA_PLANE_TLS_REVISION/stale/'
+  printf 'ACTIVITY_HISTORY_CLUSTER_ENABLED=false\n'
+  printf 'CONTROL_PLANE_REPLICA_COUNT=1\n'
+  printf 'ACTIVITY_HISTORY_OPERATOR_NAME=\n'
+  printf 'ACTIVITY_HISTORY_PRIVACY_POLICY_URL=\n'
+} >"$BEHAVIOR_ROOT/infrastructure/deploy/deploy.env.local"
+STUB_INSPECT_JSON="$(live_inspect "$NONCOMPLIANT_PG")"
+export STUB_INSPECT_JSON
+export STUB_RENDER_EXTRA=',"nats":{}'
+selfhost_output="$(ACTIVITY_HISTORY_CONTRACT_MODE=managed \
+  COMPOSE_OVERRIDE=docker-compose.production.yml COMPOSE_PROFILES=services \
+  bash "$BEHAVIOR_CTL" rebuild 2>&1)"
+selfhost_rc=$?
+rm -f "$BEHAVIOR_ROOT/infrastructure/deploy/deploy.env.local"
+if [[ $selfhost_rc -ne 0 && "$selfhost_output" == *'canonical writers disagree on NATS_MEDIA_PLANE_TLS_REVISION'* ]] \
+    && ! grep -q ' up ' "$SELFHOST_DOCKER_LOG" \
+    && [[ "$selfhost_output" != *'fixture-NATS_'* ]]; then
+  pass 'managed-mode rebuild refuses divergent broker credentials before service mutation'
+else
+  fail 'managed-mode rebuild missed the NATS writer mismatch'
+fi
+
 # Managed mode checks NATS bindings, but never runs the self-host live-port check:
 # no whole-document inspect and no project-label listing.
 write_selfhost_contract false
 reset_selfhost_behavior false 1 '' ''
 {
+  nats_writer_fixture shell
   printf 'ACTIVITY_HISTORY_CLUSTER_ENABLED=false\n'
   printf 'CONTROL_PLANE_REPLICA_COUNT=1\n'
   printf 'ACTIVITY_HISTORY_OPERATOR_NAME=\n'
@@ -2136,6 +2218,7 @@ fi
 write_selfhost_contract false
 reset_selfhost_behavior false 1 'cp-false\n' 'cp-false\n'
 {
+  nats_writer_fixture shell
   printf 'ACTIVITY_HISTORY_CLUSTER_ENABLED=false\n'
   printf 'CONTROL_PLANE_REPLICA_COUNT=1\n'
   printf 'ACTIVITY_HISTORY_OPERATOR_NAME=\n'
@@ -2429,6 +2512,7 @@ fi
 write_selfhost_contract false
 reset_selfhost_behavior false 1 '' ''
 {
+  nats_writer_fixture shell
   printf 'ACTIVITY_HISTORY_CLUSTER_ENABLED=false\n'
   printf 'CONTROL_PLANE_REPLICA_COUNT=1\n'
   printf 'ACTIVITY_HISTORY_OPERATOR_NAME=\n'

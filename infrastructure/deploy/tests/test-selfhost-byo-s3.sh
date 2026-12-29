@@ -77,7 +77,8 @@ try:
 except ImportError:
     prerequisite("PyYAML is required for packaging checks")
 
-# Reviewed managed/base bytes include the shared-listener opt-out, authenticated
+# Reviewed managed/base bytes include the NATS mTLS/NKey service identities and
+# file-backed certificate mounts, the shared-listener opt-out, authenticated
 # Redis healthcheck and managed runtime, TURN relay bind and public-address mapping,
 # NATS port closure, the dedicated feedback screenshot R2 destination,
 # control-plane GID 10002 secret-file group_add, Redis noeviction for
@@ -89,11 +90,12 @@ except ImportError:
 # optional control-plane phone MFA environment mappings (#616), the
 # UPLOAD_MAX_SIZE mapping without a default (#797), and the signup MFA gate and
 # legal/mobile policy URL environment mappings (#110).
+# The base includes broker credentials. Both files pass through the collection limit flag.
 # Keep explicit digests so source
 # changes require baseline review. Snapshot all inputs to detect test-side mutations.
 SOURCE_HASHES = {
-    "docker-compose.yml": "".join(('11cd31f0', 'b547ba9e', '623aea78', '4f35caed', 'c83315dc', '90a58b10', 'f9d2a68a', 'a52a4c36')),
-    "docker-compose.production.yml": "".join(('deac421e', '74107857', '846c5227', '019fd475', '84a8e12f', 'b1dcb1dd', 'b465ba75', 'e9805709')),
+    "docker-compose.yml": "".join(('22f2b474', '24725e77', '74f8bc9e', 'b05d8e84', '0a651474', '6b30c5b7', 'a2a32ce6', '549ebe48')),
+    "docker-compose.production.yml": "".join(('d0fd8c91', '6d2ecda3', 'b92bf8b2', '6bffb792', 'b6dabecd', 'd3f41402', '1f6c00e0', '7ff2550c')),
 }
 SOURCE_FILES = tuple(SOURCE_HASHES) + ("docker-compose.selfhost.yml",)
 if not check("all shared Compose source inputs are available",
@@ -141,6 +143,14 @@ SYNTHETIC = {
     "CONTROL_PLANE_REPLICA_COUNT": "1",
     "ACTIVITY_HISTORY_OPERATOR_NAME": "",
     "ACTIVITY_HISTORY_PRIVACY_POLICY_URL": "",
+    "NATS_CERTS_DIR": "/synthetic/nats-certs",
+    "NATS_CONTROL_PLANE_NKEY_PUBLIC": "synthetic-control-plane-public-nkey",
+    "NATS_CONTROL_PLANE_NKEY_SEED": "synthetic-control-plane-nkey-seed",
+    "NATS_MEDIA_PLANE_NKEY_PUBLIC": "synthetic-media-plane-public-nkey",
+    "NATS_MEDIA_PLANE_NKEY_SEED": "synthetic-media-plane-nkey-seed",
+    "NATS_OPS_AGENT_NKEY_PUBLIC": "synthetic-ops-agent-public-nkey",
+    "NATS_OPS_AGENT_NKEY_SEED": "synthetic-ops-agent-nkey-seed",
+    "BUS_MAC_KEYRING": "synthetic:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 }
 
 

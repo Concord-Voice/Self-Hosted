@@ -22,7 +22,7 @@ func TestCompleteTemporaryGrantRevocationDetachesConfirmedPostCommitContext(t *t
 	require.Greater(t, end, 0)
 	completion := string(source[start : start+end])
 	require.Contains(t, completion, "detachedTempGrantContext(ctx)")
-	require.Contains(t, completion, "m.resolver.InvalidateChannel(safeCtx")
+	require.Contains(t, completion, "m.resolver.PublishPermissionInputChange(safeCtx")
 	require.Contains(t, completion, "m.rotator.BroadcastContext(safeCtx")
 	require.Contains(t, completion, "m.notifyChannelAccessRevoked(safeCtx")
 

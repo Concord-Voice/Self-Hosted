@@ -1446,12 +1446,6 @@ paths:
           type: string
           format: uuid
         description: Social recovery request UUID
-      - name: recovery_token
-        in: query
-        required: false
-        schema:
-          type: string
-        description: Recovery token (alternative to the Authorization Bearer header)
       responses:
         '429':
           $ref: '#/components/responses/RateLimited'
@@ -2772,6 +2766,12 @@ paths:
         right of the caller. `capabilities.effective_permissions` is always `true` as well: this
         server version serves `GET /categories/{id}/overrides/effective`.
 
+        Add `page=v1` to negotiate the bounded collection form. It accepts
+        `limit` (1–100) and an opaque `cursor`; the response adds `next_cursor`
+        (a string or null). Cursors are bound to the caller, category and route.
+        The legacy request has no `page` parameter and retains its complete
+        response shape. A negotiated response is capped at 256 KiB.
+
         '
       operationId: listCategoryOverrides
       security:
@@ -2784,6 +2784,9 @@ paths:
           type: string
           format: uuid
         description: Category (channel group) UUID
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Permission overrides for the category
@@ -2816,6 +2819,8 @@ paths:
                         example: '61698210312'
                   capabilities:
                     $ref: '#/components/schemas/OverrideListCapabilities'
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
         '400':
           description: Invalid category ID
           content:
@@ -3795,6 +3800,13 @@ paths:
           minimum: 1
           maximum: 100
           default: 50
+      - name: reaction_summary
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [v1]
+        description: Optional bounded reaction summary. Omit for legacy inline reactors; `v1` emits identity summaries without `users` and may add `reactions_next_cursor` per message.
       - name: before
         in: query
         description: 'Message UUID for cursor pagination. Messages are ordered newest first by created_at, then by id, and a page holds the messages that follow this one in that order, so a message sharing its created_at is not skipped.'
@@ -3815,6 +3827,12 @@ paths:
                       $ref: '#/components/schemas/MessageWithUser'
                   count:
                     type: integer
+        '403':
+          description: Not a member of the channel's server, or missing view permission or read-history permission on the channel
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /channels/{id}/messages/bulk:
     get:
       tags:
@@ -3823,11 +3841,11 @@ paths:
       description: 'Message history with a larger page size (up to 200) for client search.
 
         Cursor pagination, newest-first, optionally bounded below by `since`.
+        Requires both the channel''s view permission and Read Message History.
         The response carries no reaction, reply or attachment enrichment:
         search reads only id, author, time and ciphertext, so `reactions`,
         `replied_to` and `attachments` are omitted. Use `GET
-        /channels/{id}/messages` when the enrichment is needed. Requires Read
-        Message History.
+        /channels/{id}/messages` when the enrichment is needed.
 
         Rate limit: 20 requests per minute.
 
@@ -3873,7 +3891,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Not a member of the channel's server or insufficient permissions
+          description: Not a member of the channel's server, or missing view permission or read-history permission on the channel
           content:
             application/json:
               schema:
@@ -3903,12 +3921,21 @@ paths:
         so is `capabilities.effective_permissions`: this server version serves
         `GET /channels/{id}/overrides/effective`.
 
+        Add `page=v1` to negotiate the bounded collection form. It accepts
+        `limit` (1–100) and an opaque `cursor`; the response adds `next_cursor`
+        (a string or null). Cursors are bound to the caller, channel and route.
+        The legacy request has no `page` parameter and retains its complete
+        response shape. A negotiated response is capped at 256 KiB.
+
         '
       operationId: listChannelOverrides
       security:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ChannelId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Permission overrides for the channel
@@ -3928,6 +3955,8 @@ paths:
                     example: '1296104456'
                   capabilities:
                     $ref: '#/components/schemas/OverrideListCapabilities'
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -4308,8 +4337,10 @@ paths:
             own overrides; when their merged allow carries an "any rank" flag (bits 33-35, live or
             inactive) and the caller is neither the owner nor an Administrator, the enable is refused
             with `any_rank_requires_administrator: true` and the channel stays unsynced.
-            The rows copied in from the category are not checked. Disabling sync keeps the copied rows,
-            flags included, as the channel's own. When they carry an "any rank" flag, live or inactive,
+            The rows copied in from the category are checked against the caller's effective server
+            permissions: if any copied ALLOW bit exceeds what the caller holds, the enable is refused
+            with 403 `{"error": "Cannot grant permissions you do not have"}`. Disabling sync keeps the
+            copied rows, flags included, as the channel's own. When they carry an "any rank" flag, live or inactive,
             and the caller is neither the owner nor an Administrator, the disable is refused with
             `any_rank_requires_administrator: true` and the channel stays synced. Disabling sync on a
             channel that is already unsynced is not checked.
@@ -4399,6 +4430,13 @@ paths:
           type: string
           format: uuid
         description: Channel UUID or DM conversation UUID
+      - name: reaction_summary
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [v1]
+        description: Optional bounded reaction summary; `v1` omits inline `users` and may add a per-message continuation.
       responses:
         '200':
           description: Pinned messages
@@ -4428,7 +4466,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Not a member of the channel's server or insufficient permissions
+          description: Not a member of the channel's server, or missing view permission or read-history permission on the channel
           content:
             application/json:
               schema:
@@ -5636,6 +5674,9 @@ paths:
                     - vanityInvitesSupported
                     - airspaceSupported
                     properties:
+                      collectionPagesV1:
+                        type: boolean
+                        description: Enables opt-in page=v1 reads and reaction_summary=v1. Treat an absent or false value as legacy. Write enforcement is independent.
                       voiceTiersSupported:
                         type: boolean
                       e2eeEnforcedEverywhere:
@@ -5706,6 +5747,31 @@ paths:
                           Whether the Airspace public server directory (GET /api/v1/directory/servers)
                           is reachable on this build. Always true and never omitted; clients treat a
                           missing key as an older server and hide Airspace.
+                      accountErasureHistory:
+                        type: object
+                        description: >-
+                          Optional descriptor for the versioned account-erasure-history
+                          contract. It is a deployment hint, never an eligibility decision.
+                          This release only advertises version 2 with enabled set to false.
+                          A future enabled descriptor must include both actions (keep_eligible
+                          and purge_authored), operator, disclosure_version and a supported
+                          reader_contract_version before a client may offer this flow.
+                          Intake stays closed. Clients must treat an absent, disabled, unknown, or incomplete
+                          descriptor as unavailable, offer verified help, and never fall back to
+                          the legacy endpoint to select an outcome.
+                        required:
+                        - version
+                        - enabled
+                        properties:
+                          version:
+                            type: integer
+                            enum: [2]
+                          enabled:
+                            type: boolean
+                            enum: [false]
+                            description: >-
+                              False until the deployment has separately qualified reader,
+                              worker, recovery, disclosure, and operator prerequisites.
                       activityHistorySupported:
                         type: boolean
                         description: >-
@@ -5716,6 +5782,14 @@ paths:
                           supported and missing/false as confirmed unsupported.
                           Fetch, non-2xx, or schema failures are errors and must
                           preserve the last confirmed support state.
+                      memberManagement:
+                        type: integer
+                        enum: [1]
+                        description: >-
+                          Optional member-management contract version. A present value of 1 enables
+                          private roster metadata and preview-first pruning. Missing or unknown
+                          values are unsupported. Request, status, or schema failures are errors and
+                          must preserve the last confirmed capability state.
                       linkPreviewPolicySync:
                         type: boolean
                         description: >-
@@ -5936,12 +6010,26 @@ paths:
 
         last message preview and unread count.
 
+        Add `page=v1` to negotiate a cursor page (`limit` 1–100). Conversations
+        are ordered by latest visible message time, or conversation creation time
+        when there is no visible message, then conversation UUID, all descending.
+        The sealed cursor is bound to the caller and route. The negotiated response
+        includes `next_cursor`; a preview that cannot fit the 256 KiB response cap
+        is omitted and its item has `last_message_deferred: true`. Fetch the
+        existing authorized message history for the intact ciphertext; clients must
+        not infer a partial ciphertext preview. Without `page=v1`, the legacy
+        complete `{conversations: [...]}` response remains unchanged.
+
         Rate limit: 30 requests per minute (user-based).
 
         '
       operationId: listDMConversations
       security:
       - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Conversations list
@@ -5954,6 +6042,8 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/DMConversation'
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
     post:
       tags:
       - DM
@@ -6081,7 +6171,7 @@ paths:
       - BearerAuth: []
       responses:
         '200':
-          description: Existing personal conversation
+          description: Existing personal conversation (including when a concurrent request created it first)
           content:
             application/json:
               schema:
@@ -6090,7 +6180,7 @@ paths:
                   conversation:
                     $ref: '#/components/schemas/DMConversation'
         '201':
-          description: New personal conversation created
+          description: New personal conversation created (at most one per user)
           content:
             application/json:
               schema:
@@ -6933,6 +7023,13 @@ paths:
         schema:
           type: string
           format: uuid
+      - name: reaction_summary
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [v1]
+        description: Optional bounded reaction summary. Omit for legacy inline reactors; `v1` emits identity summaries without `users` and may add `reactions_next_cursor` per message.
       - name: before
         in: query
         required: false
@@ -9883,7 +9980,19 @@ paths:
                     type: string
                     format: date-time
         '400':
-          description: Invalid request (cannot befriend self, already friends, etc.)
+          description: Invalid request (cannot befriend self, missing user_id/username, etc.)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Request rejected (blocked pair or privacy policy)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Already friends or a request is already pending for the user pair (including concurrent mirrored requests)
           content:
             application/json:
               schema:
@@ -9929,6 +10038,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+        '404':
+          description: Pending friend request not found for the authenticated addressee (including if it was withdrawn, already answered, or blocked concurrently)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /friends/requests:
     get:
       tags:
@@ -10922,10 +11037,15 @@ paths:
                 type: string
                 enum: [attachment-v4]
             X-File-Uploader-ID:
-              description: Candidate uploader UUID from media metadata; never authenticated AAD by itself.
+              description: Candidate uploader UUID. Omitted for a departed legacy uploader. Never authenticated AAD by itself.
               schema:
                 type: string
                 format: uuid
+            X-File-Uploader-Display:
+              description: Neutral attribution for a departed uploader. Never use it for verification.
+              schema:
+                type: string
+                enum: ["Deleted account"]
             X-File-Scope:
               description: Candidate scope kind from the tier-2 media row.
               schema:
@@ -13027,6 +13147,13 @@ paths:
           type: string
           format: uuid
         description: Message UUID
+      - name: reaction_summary
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [v1]
+        description: '`v1` returns the bounded identity-only reaction summary; omit for the legacy summary.'
       requestBody:
         required: true
         content:
@@ -13054,7 +13181,15 @@ paths:
                     - added
                     - removed
                   reaction:
-                    $ref: '#/components/schemas/ReactionSummary'
+                    oneOf:
+                    - $ref: '#/components/schemas/ReactionSummary'
+                    - $ref: '#/components/schemas/ReactionSummaryV1'
+        '409':
+          description: Adding a different emoji would exceed the enabled 20-symbol limit. Reacting with an existing emoji or removing a reaction remains available.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionLimitError'
         '400':
           description: Invalid message ID, request body, or emoji
           content:
@@ -13098,7 +13233,19 @@ paths:
       - Messages
       summary: Get message reactions
       description: 'All reactions for a server-channel or DM message, grouped by emoji. Server-channel
-        messages require Read Message History; DM messages require the caller to be a current participant.
+        messages require both the channel''s view permission and Read Message History; DM messages require the caller to be a current participant.
+
+        A negotiated summary (`page=v1` without `view`) contains at most 20 deterministic emoji
+        identities and only `emoji`, exact `count`, `me`, and custom-emoji metadata:
+        it never embeds reactor names or IDs. The unchanged legacy summary may still
+        include its existing inline `users`. To inspect reactors for one identity, negotiate
+        `page=v1&view=users&emoji=...`; that reactor view accepts `limit` 1–100
+        and defaults to 50. The emoji-identity summary accepts `limit` 1–20 and
+        defaults to 20. Both use an opaque, scope-bound `cursor`. The people page returns
+        `users` plus `next_cursor`. A stored emoji token may
+        contain up to 64 Unicode code points; the 20 limit is the number of distinct
+        identities emitted in a summary. The legacy request has no `page` or `view`
+        parameters and preserves its existing response shape.
 
         Rate limit: 30 requests per minute.
 
@@ -13114,22 +13261,69 @@ paths:
           type: string
           format: uuid
         description: Message UUID
+      - $ref: '#/components/parameters/CollectionPage'
+      - name: view
+        in: query
+        schema:
+          type: string
+          enum: [users]
+        description: Required with `page=v1` when listing reactors for `emoji`.
+      - name: emoji
+        in: query
+        schema:
+          type: string
+          maxLength: 64
+        description: Exact stored reaction identity (up to 64 Unicode code points) for `view=users`; required only for that view.
+      - $ref: '#/components/parameters/ReactionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
-          description: Reactions grouped by emoji
+          description: Reactions grouped by emoji or negotiated reactors
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  reactions:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/ReactionSummary'
+                oneOf:
+                - type: object
+                  required: [reactions]
+                  not:
+                    required: [next_cursor]
+                  properties:
+                    reactions:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/ReactionSummary'
+                - type: object
+                  required: [reactions, next_cursor]
+                  properties:
+                    reactions:
+                      type: array
+                      maxItems: 20
+                      items:
+                        $ref: '#/components/schemas/ReactionSummaryV1'
+                    next_cursor:
+                      $ref: '#/components/schemas/CollectionNextCursor'
+                - type: object
+                  required: [users, next_cursor]
+                  properties:
+                    users:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/ReactionUser'
+                    next_cursor:
+                      $ref: '#/components/schemas/CollectionNextCursor'
+              examples:
+                negotiatedSummary:
+                  value:
+                    reactions: [{emoji: "👍", count: 3, me: true}]
+                    next_cursor: null
+                reactors:
+                  value:
+                    users: [{user_id: "00000000-0000-0000-0000-000000000000", username: "sam"}]
+                    next_cursor: null
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Not a member of the channel's server or insufficient permissions
+          description: Not a member of the channel's server, or missing view permission or read-history permission on the channel
           content:
             application/json:
               schema:
@@ -16427,6 +16621,247 @@ paths:
               schema:
                 type: object
                 description: Rate-limit or step-up budget refusal; Retry-After may be set.
+  /privacy/erase-account/v2/preview:
+    get:
+      tags:
+      - Privacy
+      summary: Preview explicit account-erasure history choices
+      operationId: previewAccountErasureHistory
+      description: >-
+        Proposed v2 contract. Read-only and authenticated. This route is not
+        enabled in the current release; clients must require an explicit, complete
+        accountErasureHistory capability before calling it.
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Short-lived, privacy-safe impact preview
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryPreview'
+        '400':
+          $ref: '#/components/responses/ErasureHistoryInvalid'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/prepare:
+    post:
+      tags:
+      - Privacy
+      summary: Prepare an explicit account-erasure decision
+      operationId: prepareAccountErasureHistory
+      description: >-
+        Proposed v2 contract. Preparation validates a preview and creates no
+        destructive authority. The route remains disabled in this release.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ErasureHistoryPrepareRequest'
+            examples:
+              keep:
+                summary: Keep eligible history with no private retirements
+                value:
+                  preview_id: "from-preview"
+                  revision: "from-preview"
+                  capability_version: "2"
+                  disclosure_version: "from-preview"
+                  history_action: keep_eligible
+                  operation_nonce: "84c641ac-0662-4af9-9f52-49b014d77206"
+                  context_decisions: []
+              purge:
+                summary: Purge authored history with separate approval for a personal DM
+                value:
+                  preview_id: "from-preview"
+                  revision: "from-preview"
+                  capability_version: "2"
+                  disclosure_version: "from-preview"
+                  history_action: purge_authored
+                  operation_nonce: "f2d57e1c-7940-4f3b-9547-19e28be8d9b2"
+                  context_decisions:
+                  - context_id: "dfea1819-0e3a-4cd7-ac61-8cdd077a1c34"
+                    revision: "from-context-effect"
+                    approve_retirement: true
+      responses:
+        '200':
+          description: Review the exact choice and retain the first response receipt
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryReview'
+        '400':
+          $ref: '#/components/responses/ErasureHistoryInvalid'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/review:
+    get:
+      tags:
+      - Privacy
+      summary: Review a prepared account-erasure decision
+      operationId: reviewAccountErasureHistory
+      description: >-
+        Proposed v2 contract. Returns only the authenticated owner's immutable
+        recap and readiness; it has no confirmation side effect and is disabled now.
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Bound operation review
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryReview'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/cancel:
+    post:
+      tags:
+      - Privacy
+      summary: Cancel an unadmitted account-erasure decision
+      operationId: cancelAccountErasureHistory
+      description: >-
+        Proposed disabled v2 contract. Cancels only the matching authenticated
+        owner's unadmitted operation. A winning admission cannot be cancelled.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operation_id]
+              properties:
+                operation_id:
+                  type: string
+                  format: uuid
+            example: {operation_id: "00000000-0000-0000-0000-000000000001"}
+      responses:
+        '204':
+          description: Pending decision and continuation invalidated
+        '400':
+          $ref: '#/components/responses/ErasureHistoryInvalid'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/confirm:
+    post:
+      tags:
+      - Privacy
+      summary: Confirm an explicit account-erasure decision
+      operationId: confirmAccountErasureHistory
+      description: >-
+        Proposed disabled v2 contract. Requires a ready review, matching decision,
+        fresh password proof, and required MFA or email continuation proof.
+        An interrupted response or HTTP 503 can follow a committed change.
+        For example, email delivery can fail after the service records
+        email_confirmation_required. Check status with the original receipt
+        before any retry. Never switch actions or retry against the legacy route.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ErasureHistoryConfirmRequest'
+            example:
+              operation_id: "00000000-0000-0000-0000-000000000001"
+              operation_nonce: "fc5f2823-f504-42e0-b967-ba5761804105"
+              history_action: keep_eligible
+              review_revision: "review-v1"
+              context_decisions: []
+              password: "current-password"
+      responses:
+        '204':
+          description: Account and active content effects completed
+        '202':
+          description: Email continuation required or erasure has committed and is in progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryResult'
+        '400':
+          $ref: '#/components/responses/ErasureHistoryInvalid'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/status:
+    post:
+      tags:
+      - Privacy
+      summary: Read minimal account-erasure status with a receipt
+      operationId: statusAccountErasureHistory
+      description: >-
+        Proposed disabled v2 contract. This route has no bearer authentication:
+        the receipt is its sole authority and grants only minimal status after logout.
+        Invalid, missing, cancelled and expired receipts all return HTTP 401.
+        An unknown outcome after a transport error requires a status check.
+        The receipt grants no authority to cancel or confirm.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ErasureHistoryStatusRequest'
+            example:
+              operation_id: "00000000-0000-0000-0000-000000000001"
+              status_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      responses:
+        '200':
+          description: Minimal status with no identity, content, hold, or login data
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryResult'
+        '401':
+          description: Non-enumerating refusal (`status_receipt_invalid`)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error_code]
+                properties:
+                  error_code:
+                    type: string
+                    enum: [status_receipt_invalid]
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
   /servers:
     get:
       tags:
@@ -17318,6 +17753,9 @@ paths:
                     type: boolean
                   can_setup_subscription:
                     type: boolean
+                    description: >-
+                      False while a live subscription blocks checkout. A bundle boost assigned
+                      by a member other than the owner or the caller does not block it.
                   subscription:
                     type: object
                     nullable: true
@@ -17372,7 +17810,9 @@ paths:
         the server owner or a member with `manage_subscription` when
         `allow_role_subscription_management` is enabled (always-fresh dangerous-action MFA
         required when enforced). Rejects with `409 active_subscription_exists` if a live
-        subscription already exists. Mach 1 receives Founders-50 and a 30-day trial on the
+        subscription already exists. A bundle boost assigned by another member does not count,
+        unless that member owns the server: the boost ends, with no cooldown, once the paid
+        subscription is active. Mach 1 receives Founders-50 and a 30-day trial on the
         server's first Stripe subscription; Mach 2 and Mach 3 use standard pricing only.
         Rate limited to 5 requests per 10 minutes per user.
       operationId: createServerCheckoutSession
@@ -18871,7 +19311,12 @@ paths:
       summary: Get server audit log
       description: 'Get paginated audit log entries for a server, newest first.
 
-        Requires the View Audit Log permission.
+        Requires the View Audit Log permission. `page=v1` opts into a sealed cursor
+        page (`limit` 1–100) bound to the caller, server and route. Its response adds
+        `next_cursor` and is capped at 256 KiB; a large metadata value is omitted as
+        `metadata_deferred: true`, while an overlong `metadata.reason` is shortened to
+        512 characters and marked `reason_truncated: true`. Existing `limit`/`offset`
+        requests without `page=v1` keep the legacy response.
 
         Rate limit: 30 requests per minute.
 
@@ -18881,6 +19326,8 @@ paths:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionCursor'
       - name: limit
         in: query
         required: false
@@ -18914,6 +19361,8 @@ paths:
                     type: integer
                   offset:
                     type: integer
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -18929,6 +19378,12 @@ paths:
       summary: List banned members
       description: 'List all banned users for a server. Requires the Ban Members permission.
 
+        `page=v1` opts into a cursor page with `limit` 1–100 and a sealed cursor
+        bound to the caller, server and route. The negotiated object is `{bans,
+        next_cursor}` and is capped at 256 KiB. A reason longer than 512 characters
+        is shortened and marked `reason_truncated: true`. No active-ban quota is
+        imposed. Without `page=v1`, the legacy bare array remains.
+
         Rate limit: 10 requests per minute.
 
         '
@@ -18937,15 +19392,20 @@ paths:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Ban list
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/BannedMember'
+                oneOf:
+                - type: array
+                  items:
+                    $ref: '#/components/schemas/BannedMember'
+                - $ref: '#/components/schemas/BannedMemberPage'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -19070,8 +19530,14 @@ paths:
                 $ref: '#/components/schemas/SuccessMessage'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Session credential epoch revoked or mismatched during the in-transaction re-check
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Insufficient permissions
+          description: Insufficient permissions (including revocation observed under the transaction lock)
           content:
             application/json:
               schema:
@@ -19087,7 +19553,10 @@ paths:
       tags:
       - ChannelGroups
       summary: List channel groups
-      description: 'Get all channel groups for a server, ordered by position.
+      description: 'Get all channel groups for a server, ordered by position. `page=v1` negotiates
+        the bounded cursor response (`limit` 1–100); only that response includes `next_cursor`
+        and `order_revision`, the opaque current ordering revision required for an atomic reorder.
+        Without `page=v1`, the legacy `{channel_groups: [...]}` response remains unchanged.
 
         Rate limit: 30 requests per minute (user-based).
 
@@ -19096,18 +19565,37 @@ paths:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Channel groups list
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  groups:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/ChannelGroup'
+                oneOf:
+                - type: object
+                  required: [channel_groups]
+                  not:
+                    required: [next_cursor]
+                  properties:
+                    channel_groups:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/ChannelGroup'
+                - type: object
+                  required: [channel_groups, next_cursor, order_revision]
+                  properties:
+                    channel_groups:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/ChannelGroup'
+                    next_cursor:
+                      $ref: '#/components/schemas/CollectionNextCursor'
+                    order_revision:
+                      type: string
+                      description: Opaque revision for a subsequent group reorder.
         '400':
           $ref: '#/components/responses/BadRequest'
     post:
@@ -19134,7 +19622,7 @@ paths:
               properties:
                 name:
                   type: string
-                  minLength: 3
+                  minLength: 1
                   maxLength: 100
       responses:
         '201':
@@ -19142,7 +19630,17 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ChannelGroup'
+                type: object
+                required: [channel_group]
+                properties:
+                  channel_group:
+                    $ref: '#/components/schemas/ChannelGroup'
+        '409':
+          description: A new channel group would exceed the enabled 500-group limit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionLimitError'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -19162,7 +19660,10 @@ paths:
       tags:
       - ChannelGroups
       summary: Update a channel group
-      description: 'Rename a channel group. Requires owner or admin role.
+      description: 'Rename a channel group, or atomically move it when `destination_rank` and
+        `order_revision` are supplied. A reorder request requires both fields and must not
+        send legacy `position`; `order_revision` prevents a stale client from moving against
+        a changed order. Requires owner or admin role.
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -19183,20 +19684,53 @@ paths:
           application/json:
             schema:
               type: object
-              required:
-              - name
               properties:
                 name:
                   type: string
-                  minLength: 3
-                  maxLength: 100
+                position:
+                  type: integer
+                  minimum: 0
+                  maximum: 499
+                  description: Legacy absolute position. When enforcement is active it must also be a current rank.
+                destination_rank:
+                  type: integer
+                  minimum: 0
+                  maximum: 499
+                  description: Zero-based destination in the current ordered list.
+                order_revision:
+                  type: string
+                  minLength: 1
+                  description: Revision from the group list or first channel page.
+              oneOf:
+              - required: [destination_rank, order_revision]
+                not:
+                  required: [position]
+              - not:
+                  anyOf:
+                  - required: [destination_rank]
+                  - required: [order_revision]
       responses:
         '200':
-          description: Channel group updated
+          description: Updated channel group. An atomic move also returns the resulting order revision.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ChannelGroup'
+                type: object
+                required: [channel_group]
+                properties:
+                  channel_group:
+                    $ref: '#/components/schemas/ChannelGroup'
+                  order_revision:
+                    type: string
+                    description: Present only for destination_rank moves.
+        '409':
+          description: The order changed or the group list needs reduction before it can be moved. Refresh the order before retrying.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/CollectionLimitError'
+                - $ref: '#/components/schemas/Error'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -19250,11 +19784,20 @@ paths:
       tags:
       - Channels
       summary: List channels in a server
-      description: 'Rate limit: 30 requests per minute.'
+      description: >-
+        Legacy requests include channels and groups. With page=v1, the initial response
+        includes the first channel_groups page, channel_groups_next_cursor for the group
+        route and channel_groups_order_revision. Follow next_cursor to page only channels.
+        Subsequent channel pages omit all group fields. Channel page boundaries and look-ahead
+        are determined only from channels the caller may view. Hidden channels do not create
+        an empty page or an additional continuation. Rate limit is 30 requests per minute.
       security:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Channel list
@@ -19262,11 +19805,22 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [channels]
                 properties:
                   channels:
                     type: array
                     items:
                       $ref: '#/components/schemas/Channel'
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
+                  channel_groups:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ChannelGroup'
+                  channel_groups_next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
+                  channel_groups_order_revision:
+                    type: string
         '400':
           $ref: '#/components/responses/BadRequest'
   /servers/{id}/channels/reorder:
@@ -19390,8 +19944,14 @@ paths:
                     $ref: '#/components/schemas/ServerInvite'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Session credential epoch revoked or mismatched during the in-transaction re-check
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Insufficient permissions
+          description: Insufficient permissions (including revocation observed under the transaction lock)
           content:
             application/json:
               schema:
@@ -19833,6 +20393,193 @@ paths:
                       $ref: '#/components/schemas/MemberWithUser'
         '400':
           $ref: '#/components/responses/BadRequest'
+  /servers/{id}/member-management:
+    get:
+      tags:
+      - Members
+      summary: Read private member-management metadata
+      description: >-
+        Returns member lifecycle metadata for authorized server managers. The response is private
+        and must not be stored. Activity metadata remains available when pruning is unavailable.
+        Rate limit: 30 requests per minute.
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Private member-management metadata
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberManagementResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /servers/{id}/member-prune/preview:
+    post:
+      tags:
+      - Members
+      summary: Preview an inactive-member prune
+      description: >-
+        Creates a session-bound five-minute preview for one activity basis and period. Only the
+        listed candidates may be confirmed and each confirmation accepts at most 25 users.
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberPrunePreviewRequest'
+      responses:
+        '200':
+          description: Prune preview
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPrunePreview'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Preview service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Activity coverage changed or does not cover the selected period
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Member removal rate limit reached
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /servers/{id}/member-prune/confirm:
+    post:
+      tags:
+      - Members
+      summary: Confirm a previewed member prune
+      description: >-
+        Confirms up to 25 unique candidates from a live preview bound to the current session.
+        Read the receipt or its status endpoint until no result remains unconfirmed.
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberPruneConfirmRequest'
+      responses:
+        '200':
+          description: Prune receipt
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPruneReceipt'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Preview unavailable or expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Preview changed or activity coverage changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Member removal rate limit reached
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /servers/{id}/member-prune/{preview_id}:
+    get:
+      tags:
+      - Members
+      summary: Read a member-prune receipt
+      description: Returns a receipt for the caller and session that created the preview.
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      - name: preview_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Prune receipt
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPruneReceipt'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Preview unavailable or expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /servers/{id}/member-public-keys:
     get:
       tags:
@@ -20021,11 +20768,9 @@ paths:
 
         their own highest position, and only roles whose permissions are a subset of their own.
 
-        The role''s channel overrides count too: on every channel where one of the role''s overrides
-
-        allows bits, the actor must hold those bits on that channel, or the request gets the same
-
-        403 `{"error": "Cannot grant permissions you do not have"}`. An Administrator is exempt from
+        The role''s channel and category overrides count too: on every channel or category where one
+        of the role''s overrides allows bits, the actor must hold those bits, or the request gets
+        the same 403 `{"error": "Cannot grant permissions you do not have"}`. An Administrator is exempt from
 
         both subset checks only while their MFA-masked permissions still carry Administrator.
 
@@ -20072,7 +20817,7 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: Insufficient permissions, role position at/above the actor's own, or permission
-            escalation at server level or on any channel the role's overrides allow bits on
+            escalation at server level or on any channel or category override the role allows bits on
           content:
             application/json:
               schema:
@@ -20090,7 +20835,9 @@ paths:
       summary: Unassign a role from a member
       description: 'Remove a role assignment from a member. Requires the Manage Role Assignments permission;
 
-        default roles cannot be unassigned, hierarchy checks apply for non-owners.
+        default roles cannot be unassigned, hierarchy checks apply for non-owners, and removing a role
+        that lifts channel or category DENY overrides whose bits the caller lacks returns 403.
+        On MFA-enforcing servers, dangerous-action step-up/enrollment checks apply as on role deletion.
 
         Rate limit: 5 requests per minute.
 
@@ -20122,7 +20869,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Insufficient permissions, default role, or hierarchy violation
+          description: Insufficient permissions, default role, hierarchy violation, lifted channel/category DENY escalation, or MFA step-up/enrollment requirement
           content:
             application/json:
               schema:
@@ -20879,7 +21626,8 @@ paths:
       description: >-
         Delete a role (cascades member assignments). Requires the Manage Roles permission;
 
-        managed and default roles cannot be deleted, hierarchy checks apply for non-owners.
+        managed and default roles cannot be deleted, hierarchy checks apply for non-owners, and
+        deleting a role that lifts channel or category DENY overrides whose bits the caller lacks returns 403.
 
         Rate limit: 5 requests per minute.
 
@@ -25125,6 +25873,42 @@ components:
         type: string
         format: uuid
       description: Channel UUID
+    CollectionPage:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [v1]
+      description: Explicitly opts into the bounded collection protocol; omit it for the legacy response.
+    CollectionLimit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+      description: Negotiated collection page size.
+    ReactionLimit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+      description: With `page=v1&view=users`, use 1–100 and omit for the default 50. With `page=v1` and no `view`, use 1–20 and omit for the default 20. The legacy request does not use this parameter.
+    CollectionCursor:
+      name: cursor
+      in: query
+      required: false
+      schema:
+        type: string
+        maxLength: 472
+        pattern: '^[A-Za-z0-9_-]+$'
+      description: Opaque sealed continuation from the prior negotiated response; it is route- and scope-bound.
     KlipyPage:
       name: page
       in: query
@@ -25301,6 +26085,30 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/AttestationError'
+    ErasureHistoryInvalid:
+      description: Invalid, absent, duplicate, stale-shape, or unauthorized decision input
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErasureHistoryError'
+    ErasureHistoryUnauthorized:
+      description: Authentication, matching ownership, or fresh proof was refused
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErasureHistoryError'
+    ErasureHistoryConflict:
+      description: Review, ownership, disclosure, capability, or decision state is stale or conflicts
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErasureHistoryError'
+    ErasureHistoryUnavailable:
+      description: The deployment cannot safely serve the v2 contract
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErasureHistoryError'
     RateLimited:
       description: Too many requests — rate limit exceeded
       headers:
@@ -26868,6 +27676,210 @@ components:
         error_code:
           type: string
           enum: [recovery_circle_paused]
+    ErasureHistoryAction:
+      type: string
+      enum:
+      - keep_eligible
+      - purge_authored
+    ErasureHistoryPreview:
+      type: object
+      additionalProperties: false
+      required: [preview_id, revision, operator, policy_url, capability_version, disclosure_version, expires_at, allowed_actions, blockers, context_effects, fixed_losses]
+      properties:
+        operator:
+          type: string
+        policy_url:
+          type: string
+          format: uri
+        preview_id:
+          type: string
+        revision:
+          type: string
+        capability_version:
+          type: string
+        disclosure_version:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        allowed_actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/ErasureHistoryAction'
+        blockers:
+          type: array
+          items:
+            type: string
+        fixed_losses:
+          type: array
+          items:
+            type: string
+        context_effects:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [context_id, kind, revision, effect]
+            properties:
+              context_id:
+                type: string
+                format: uuid
+              kind:
+                type: string
+              revision:
+                type: string
+              effect:
+                type: string
+    ErasureHistoryPrepareRequest:
+      type: object
+      additionalProperties: false
+      required: [preview_id, revision, capability_version, disclosure_version, history_action, operation_nonce, context_decisions]
+      properties:
+        preview_id:
+          type: string
+        revision:
+          type: string
+        capability_version:
+          type: string
+        disclosure_version:
+          type: string
+        history_action:
+          $ref: '#/components/schemas/ErasureHistoryAction'
+        operation_nonce:
+          type: string
+          format: uuid
+          description: Use a fresh canonical lowercase UUIDv4 and keep it unchanged across retries.
+        context_decisions:
+          type: array
+          description: Include each approved retirement once in ascending context ID order. Send [] when none apply.
+          maxItems: 128
+          items:
+            type: object
+            additionalProperties: false
+            required: [context_id, revision, approve_retirement]
+            properties:
+              context_id:
+                type: string
+                format: uuid
+              revision:
+                type: string
+              approve_retirement:
+                type: boolean
+                enum: [true]
+    ErasureHistoryReview:
+      type: object
+      additionalProperties: false
+      required: [operation_id, operation_nonce, review_revision, history_action, context_decisions, state, expires_at, operator, policy_url, disclosure_version, capability_version, fixed_losses]
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        operation_nonce:
+          type: string
+          format: uuid
+          description: Use a fresh canonical lowercase UUIDv4 and keep it unchanged across retries.
+        review_revision:
+          type: string
+        history_action:
+          $ref: '#/components/schemas/ErasureHistoryAction'
+        context_decisions:
+          type: array
+          description: Include each approved retirement once in ascending context ID order. Send [] when none apply.
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/ErasureHistoryPrepareRequest/properties/context_decisions/items'
+        state:
+          type: string
+          enum: [ready, email_confirmation_required]
+        status_secret:
+          type: string
+          minLength: 43
+          maxLength: 43
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          readOnly: true
+          description: Returned once at initial preparation. Never returned by review or status.
+        expires_at:
+          type: string
+          format: date-time
+        operator:
+          type: string
+        policy_url:
+          type: string
+          format: uri
+        disclosure_version:
+          type: string
+        capability_version:
+          type: string
+        fixed_losses:
+          type: array
+          items:
+            type: string
+    ErasureHistoryConfirmRequest:
+      type: object
+      additionalProperties: false
+      required: [operation_id, operation_nonce, history_action, review_revision, context_decisions, password]
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        operation_nonce:
+          type: string
+          format: uuid
+          description: Use a fresh canonical lowercase UUIDv4 and keep it unchanged across retries.
+        history_action:
+          $ref: '#/components/schemas/ErasureHistoryAction'
+        review_revision:
+          type: string
+        context_decisions:
+          type: array
+          description: Include each approved retirement once in ascending context ID order. Send [] when none apply.
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/ErasureHistoryPrepareRequest/properties/context_decisions/items'
+        password:
+          type: string
+          format: password
+        mfa_code:
+          type: string
+        email_token:
+          type: string
+    ErasureHistoryStatusRequest:
+      type: object
+      additionalProperties: false
+      required: [operation_id, status_secret]
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        status_secret:
+          type: string
+          minLength: 43
+          maxLength: 43
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          writeOnly: true
+    ErasureHistoryResult:
+      type: object
+      additionalProperties: false
+      required: [state, history_action, active_done, delivery_done, storage_done]
+      properties:
+        state:
+          type: string
+          enum: [ready, email_confirmation_required, erasure_in_progress, completed, restricted]
+        history_action:
+          $ref: '#/components/schemas/ErasureHistoryAction'
+        active_done:
+          type: boolean
+        delivery_done:
+          type: boolean
+        storage_done:
+          type: boolean
+    ErasureHistoryError:
+      type: object
+      required: [error_code]
+      properties:
+        error_code:
+          type: string
+          enum: [invalid_request, authentication_required, erasure_conflict, erasure_rate_limited, erasure_unavailable, status_receipt_invalid]
     Error:
       type: object
       properties:
@@ -29227,6 +30239,32 @@ components:
       - $ref: '#/components/schemas/Message'
       - type: object
         properties:
+          author_deleted:
+            type: boolean
+            description: >-
+              A retained message from a departed account. Show Deleted account
+              without a profile link, avatar, badge or identity lookup. A scoped
+              legacy message omits user_id. This flag never changes verification.
+          replied_to:
+            type: object
+            description: A reply preview is omitted if its target is no longer visible.
+            properties:
+              id:
+                type: string
+                format: uuid
+              author_deleted:
+                type: boolean
+                description: Use the same neutral attribution as the parent message.
+              user_id:
+                type: string
+                format: uuid
+              content:
+                type: string
+              key_version:
+                type: integer
+              e2ee_format:
+                type: string
+                enum: [message-v1]
           username:
             type: string
           display_name:
@@ -29256,6 +30294,12 @@ components:
           type: string
         file_size:
           type: integer
+        uploader_deleted:
+          type: boolean
+          description: >-
+            Show Deleted account without a profile. Legacy attachments from
+            departed uploaders omit uploader_id. Verify the enclosing message
+            and attachment according to the original format.
         uploader_id:
           type: string
           format: uuid
@@ -29335,6 +30379,178 @@ components:
           format: date-time
           nullable: true
           description: UTC timestamp until this member may send messages, react, or join voice channels
+    MemberManagementResponse:
+      type: object
+      required: [server_time, can_view_activity, prune_bases, coverage, members]
+      properties:
+        server_time:
+          type: string
+          format: date-time
+        can_view_activity:
+          type: boolean
+        prune_bases:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPruneBasis'
+        coverage:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/MemberActivityCoverage'
+        members:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberManagementMember'
+    MemberActivityCoverage:
+      type: object
+      required: [observed_since, fresh_until, periods]
+      properties:
+        observed_since:
+          type: string
+          format: date-time
+        fresh_until:
+          type: string
+          format: date-time
+        periods:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPrunePeriod'
+    MemberManagementMember:
+      type: object
+      required: [user_id, joined_at, account_created_at]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        joined_at:
+          type: string
+          format: date-time
+        account_created_at:
+          type: string
+          format: date-time
+        last_visible_online_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_server_activity_at:
+          type: string
+          format: date-time
+          nullable: true
+    MemberPruneBasis:
+      type: string
+      enum: [visible_online, server_activity]
+    MemberPrunePeriod:
+      type: string
+      enum: [7d, 15d, 30d, 60d, 90d, 6mo, 1y]
+    MemberPrunePreviewRequest:
+      type: object
+      additionalProperties: false
+      required: [basis, period]
+      properties:
+        basis:
+          $ref: '#/components/schemas/MemberPruneBasis'
+        period:
+          $ref: '#/components/schemas/MemberPrunePeriod'
+    MemberPrunePreview:
+      type: object
+      required: [basis, period, preview_id, cutoff, expires_at, eligible_total, excluded, candidates]
+      properties:
+        basis:
+          $ref: '#/components/schemas/MemberPruneBasis'
+        period:
+          $ref: '#/components/schemas/MemberPrunePeriod'
+        preview_id:
+          type: string
+          format: uuid
+        cutoff:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        eligible_total:
+          type: integer
+          minimum: 0
+        excluded:
+          type: object
+          required: [protected, unknown, recent]
+          properties:
+            protected:
+              type: integer
+              minimum: 0
+            unknown:
+              type: integer
+              minimum: 0
+            recent:
+              type: integer
+              minimum: 0
+        candidates:
+          type: array
+          maxItems: 25
+          items:
+            $ref: '#/components/schemas/MemberPruneCandidate'
+    MemberPruneCandidate:
+      type: object
+      required: [user_id, username, joined_at, observed_at]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        username:
+          type: string
+        display_name:
+          type: string
+          nullable: true
+        joined_at:
+          type: string
+          format: date-time
+        observed_at:
+          type: string
+          format: date-time
+    MemberPruneConfirmRequest:
+      type: object
+      additionalProperties: false
+      required: [preview_id, user_ids]
+      properties:
+        preview_id:
+          type: string
+          format: uuid
+        user_ids:
+          type: array
+          minItems: 1
+          maxItems: 25
+          uniqueItems: true
+          items:
+            type: string
+            format: uuid
+    MemberPruneReceipt:
+      type: object
+      required: [preview_id, status, results, counts]
+      properties:
+        preview_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [preview, processing, completed]
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPruneResult'
+        counts:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+    MemberPruneResult:
+      type: object
+      required: [user_id, outcome]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        outcome:
+          type: string
+          enum: [removed, delivery_pending, skipped, failed, unconfirmed]
     MemberPublicKey:
       type: object
       properties:
@@ -29903,6 +31119,12 @@ components:
         created_by:
           type: string
           format: uuid
+        creator_departed:
+          type: boolean
+          description: The original creator left. Omit created_by and preserve existing roles.
+        history_read_only:
+          type: boolean
+          description: One peer retains eligible history. Sending, joining and calls are unavailable.
         participants:
           type: array
           items:
@@ -29941,6 +31163,9 @@ components:
               format: date-time
               nullable: true
               description: Server-stamped expiry time; eligible rows are removed by the bounded five-minute expiry worker after startup preflight.
+            author_deleted:
+              type: boolean
+              description: Use neutral attribution and omit the departed legacy author ID.
             user_id:
               type: string
               format: uuid
@@ -30014,6 +31239,9 @@ components:
                 `attachment_type` nowhere. Clients classify by exact-match
                 allowlist and must never render this string, nor use it to gate
                 rendering, download, or any authorization decision.
+        last_message_deferred:
+          type: boolean
+          description: Present only in a negotiated collection page when the intact last-message preview exceeds the response budget.
         unread_count:
           type: integer
         created_at:
@@ -30052,6 +31280,12 @@ components:
         user_id:
           type: string
           format: uuid
+        author_deleted:
+          type: boolean
+          description: >-
+            A retained message from a departed account. Show Deleted account
+            without a profile link, avatar, badge or identity lookup. A scoped
+            legacy message omits user_id. This flag never changes verification.
         content:
           type: string
         e2ee_format:
@@ -30073,6 +31307,16 @@ components:
           type: string
           format: date-time
           nullable: true
+        reactions:
+          type: array
+          description: Legacy inline summaries, or bounded identity summaries when `reaction_summary=v1`.
+          items:
+            oneOf:
+            - $ref: '#/components/schemas/ReactionSummary'
+            - $ref: '#/components/schemas/ReactionSummaryV1'
+        reactions_next_cursor:
+          $ref: '#/components/schemas/CollectionNextCursor'
+          description: Present only for a `reaction_summary=v1` message whose reaction identities overflow the first 20.
         created_at:
           type: string
           format: date-time
@@ -30099,9 +31343,14 @@ components:
             $ref: '#/components/schemas/AttachmentSummary'
         reactions:
           type: array
-          description: Present only when the message has reactions
+          description: Legacy inline summaries, or bounded identity summaries when `reaction_summary=v1`.
           items:
-            $ref: '#/components/schemas/ReactionSummary'
+            oneOf:
+            - $ref: '#/components/schemas/ReactionSummary'
+            - $ref: '#/components/schemas/ReactionSummaryV1'
+        reactions_next_cursor:
+          $ref: '#/components/schemas/CollectionNextCursor'
+          description: Present only for a `reaction_summary=v1` message whose reaction identities overflow the first 20.
         call_event_payload:
           type: object
           nullable: true
@@ -30936,6 +32185,55 @@ components:
         password:
           type: string
           description: Existing account password (shares the /auth/login lockout counter)
+    CollectionLimitError:
+      type: object
+      required: [error, code, collection, limit]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          enum: [collection_limit]
+        collection:
+          type: string
+        limit:
+          type: integer
+    CollectionNextCursor:
+      type: string
+      nullable: true
+      maxLength: 472
+      pattern: '^[A-Za-z0-9_-]+$'
+      description: Opaque continuation cursor, or null after the final negotiated page.
+    BannedMemberPage:
+      type: object
+      required: [bans, next_cursor]
+      properties:
+        bans:
+          type: array
+          items:
+            $ref: '#/components/schemas/BannedMember'
+        next_cursor:
+          $ref: '#/components/schemas/CollectionNextCursor'
+      example:
+        bans: []
+        next_cursor: null
+    ReactionSummaryV1:
+      type: object
+      required: [emoji, count, me]
+      not:
+        required: [users]
+      properties:
+        emoji:
+          type: string
+        count:
+          type: integer
+          minimum: 1
+          description: Exact authorized reactor count for this emoji.
+        me:
+          type: boolean
+        custom_emoji:
+          $ref: '#/components/schemas/CustomEmojiSummary'
+      description: Negotiated reaction identity. It deliberately has no `users` field.
     ReactionUser:
       type: object
       properties:

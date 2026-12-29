@@ -305,7 +305,8 @@ done
 server_ip="192.0.2.$((base + 2))"
 peer_ip="192.0.2.$((base + 3))"
 MANAGED_COMPOSE="$TEST_ROOT/managed-compose.json"
-env PUBLIC_IP="$peer_ip" TURN_SECRET=test-secret TURN_REALM=concordvoice.chat \
+source "$SCRIPT_DIR/nats-fixture.sh"
+env "${nats_render_env[@]}" PUBLIC_IP="$peer_ip" TURN_SECRET=test-secret TURN_REALM=concordvoice.chat \
   POSTGRES_PASSWORD=test REDIS_PASSWORD=test JWT_SECRET=test MINIO_ROOT_USER=test \
   MINIO_ROOT_PASSWORD=test DOMAIN=example.com FEEDBACK_PAT=test FEEDBACK_REPO=fixture/example \
   TRUSTED_PROXY_CIDRS=127.0.0.1/32 MFA_ENCRYPTION_KEY=test \

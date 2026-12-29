@@ -8,6 +8,7 @@ cover every control-plane surface.
 
 - [openapi.yaml](./openapi.yaml) — supported public `/api/v1` operations
 - [admin-metrics.openapi.yaml](./admin-metrics.openapi.yaml) — supported admin metrics `/admin/api/v1` GET operations
+- [member-management.md](./member-management.md) — member-management supplement, activity privacy, and pruning receipt contract
 
 The specs intentionally exclude other control-plane surfaces, including admin
 authentication, enrollment and the self-hosted Server routes
@@ -132,7 +133,7 @@ the counts below can count the same operation twice.
 | Sessions | 4 | `/sessions`, `/sessions/{id}`, `/sessions/{revoke-all,revocation-mode}` | Bearer |
 | Servers | 26 | `/servers`, `/servers/{id}`, `/servers/unread-status`, `/servers/{id}/{roles,roles/{role_id},roles/reorder,permissions,audit-log,entitlements,mute-states,transfer-ownership}`, `/ownership/reverse/{token}` | Bearer |
 | Directory | 7 | `/directory/servers`, `/servers/{id}/directory`, `/servers/{id}/directory/rotate-invite`, `/admin/directory/servers/*` | Mixed — public directory search, Bearer (`Manage Server` + MFA) for listing management, Admin token for moderation |
-| Members | 11 | `/servers/{id}/members`, `/servers/{id}/members/{userId}`, `/servers/{id}/bans`, `/servers/{id}/member-public-keys` | Bearer |
+| Members | 15 | `/servers/{id}/members`, `/servers/{id}/members/{userId}`, `/servers/{id}/bans`, `/servers/{id}/member-public-keys`, `/servers/{id}/member-management`, `/servers/{id}/member-prune/{preview,confirm,:preview_id}` | Bearer. The last four routes require the member-management capability and their documented authority. |
 | Invites | 10 | `/servers/{id}/invites`, `/servers/{id}/vanity-invite`, `/invites/join`, `/invites/{code}`, `/invites/{code}/{icon,preview}` | Mixed — preview/icon public, the rest Bearer |
 | Channels | 15 | `/channels`, `/channels/{id}`, `/channels/{id}/{read,overrides}`, `/channels/{id}/overrides/effective` | Bearer. Channel overrides, and their effective-permissions read: Manage Channels at server scope, or Manage Channel Permissions (bit 30) on the channel under the delegation rules (#452). PATCH and DELETE `/channels/{id}`: Manage Channels on the channel; a category move also needs it at server scope |
 | ChannelGroups | 9 | `/servers/{id}/channel-groups`, `/categories/{id}/overrides`, `/categories/{id}/overrides/{override_id}`, `/categories/{id}/overrides/effective` | Bearer. Category overrides, and their effective-permissions read, stay server-scope Manage Channels |
@@ -250,3 +251,5 @@ imports OpenAPI directly, so import [openapi.yaml](./openapi.yaml) (or
 
 - [Architecture](../architecture.md) — System diagrams, database ERD, message flows
 - [Development Guide](../development.md) — Local setup, running tests
+- [Member management API](./member-management.md) — activity fields, pruning, and receipt handling
+- [Member activity and pruning rollout](../runbooks/member-activity-pruning.md) — operator rollout and rollback checks

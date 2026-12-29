@@ -30,12 +30,20 @@ flowchart LR
 | [Media plane](../services/media-plane/src) | Socket.IO handles signaling. A mediasoup router forwards packets from a producer to authorized consumers. The room manager owns transports, producers and consumers. |
 | [PostgreSQL](../services/control-plane/migrations) | Stores accounts, refresh sessions, membership, messages, wrapped keys and media records. Migrations define the schema. |
 | [Redis](../docker-compose.yml) | Holds short-lived state such as WebSocket tickets, presence, login limits and admin sessions. Both application services connect to Redis. |
-| [NATS](../infrastructure/docker/nats) | Carries events between services. JetStream persists durable voice commands. The broker has its own data volume. |
+| [NATS](../infrastructure/docker/nats) | Carries events between services. JetStream persists durable voice commands. The control plane, media plane and ops agent have separate NKey identities and subject permissions. Each uses mutual TLS with an internal CA. The broker has its own data volume. |
 | [Object storage](../services/control-plane/internal/media) | Holds attachment ciphertext and server-readable profile images. The control plane checks access and proxies object delivery. |
 | [coturn](../infrastructure/docker/coturn) | Supplies STUN and TURN. TURN relays media when the client's network prevents a direct connection to the media plane. |
 | [Admin Console](../client/admin) | Supplies a separate operator interface. The control plane serves its assets under `/admin/` when the operator enables the console. |
 
 Desktop and Mobile have their own client repositories. This repository owns the [shared wire schemas](../packages/protocol) and the [shared client encryption package](../packages/e2ee-client). For client behavior, see the [Desktop](https://github.com/Concord-Voice/Desktop/blob/main/docs/architecture.md) and [Mobile](https://github.com/Concord-Voice/Mobile/blob/main/docs/architecture.md) guides.
+
+## Collection pagination
+
+The control plane uses [the collection package](../services/control-plane/internal/collection) for opt-in `page=v1` reads. Each cursor binds the route, caller, parent and filters. Instances with the same deployment secret can resume a traversal. After secret rotation, clients must restart on the first page.
+
+The server applies channel visibility before it selects the page and its look-ahead row. It measures the complete response, including metadata and cursors, against a 256 KiB limit. Clients that omit negotiation keep the legacy response.
+
+Write limits are independent of paging. Leave `COLLECTION_LIMITS_ENABLED` at its default of `false` until the [collection preflight](runbooks/collection-pagination-preflight.sql) and client compatibility checks pass.
 
 ## Network and deployment
 
@@ -50,7 +58,7 @@ The self-host wrapper selects the `services` profile. It loads [base](../docker-
 | STUN and TURN | TCP and UDP 3478, TLS over TCP 5349 | coturn accepts client requests. |
 | TURN relay | UDP 49152–49252 | coturn relays packets between the client and the media plane. |
 
-PostgreSQL, Redis, NATS and bundled MinIO stay on Docker networks. The self-host overlay removes the base model's database, cache and broker host ports. The wrapper checks the effective port bindings before startup. Docker port publication, the host firewall and upstream NAT all affect reachability. [Port posture check](../infrastructure/deploy/selfhost-port-posture.py)
+PostgreSQL, Redis, NATS and bundled MinIO stay on Docker networks. The self-host overlay removes the database and cache host ports. Only the development overlay publishes the broker, on loopback. The wrapper checks the effective port bindings before startup. Docker port publication, the host firewall and upstream NAT all affect reachability. [Port posture check](../infrastructure/deploy/selfhost-port-posture.py)
 
 The installer takes a public IPv4 address for TURN. The host needs DNS names for the selected domain and services. Certificate provisioning supports ACME, a certificate from the operator or a local certificate. Client trust in a local certificate requires separate verification. The lifecycle check verifies the certificate that coturn actually serves. [TLS and certificate delivery](runbooks/self-hosted-tls.md)
 
@@ -101,6 +109,8 @@ Migrations 000229 and 000230 add per-database runtime roles: a login role with r
 
 The [SQL migrations](../services/control-plane/migrations) also define roles, channel overrides, attachment records, retention rules and indexes. The `link_preview_policies` table stores each account’s encrypted link preview policy separately from general preferences. Media records identify the storage backend for each object. Backups need both the database records and the referenced objects.
 
+Migrations 273–275 add the disabled account-erasure-history schema. `internal/erasurehistory` holds the version 2 decision, receipt, revision, reader-grant, and durable-work records. The capability remains disabled until a separately approved deployment wires the verification, mail, worker, and recovery adapters. [Account-erasure history runbook](runbooks/account-erasure-history.md) documents the activation and rollback boundary.
+
 ## Message delivery and key rotation
 
 1. A sender encrypts the message on the device with the current channel key. The client sends the ciphertext and its key version together.
@@ -129,6 +139,12 @@ The installer records `SELFHOST_STORAGE_MODE` during fresh configuration. Bundle
 5. mediasoup forwards encrypted frames between the participants. TURN can relay the packets when a direct path fails.
 
 Frame encryption protects content across the media plane. DTLS-SRTP protects transport on each WebRTC connection. The media plane can use routing information and select video layers without decrypting the content. NATS carries participant and enforcement events separately from the media packets. [Room management](../services/media-plane/src/lib/roomManager.ts) · [Media layer design](adr/0022-simulcast-under-e2ee.md)
+
+The control plane verifies lifecycle events and tier violations with a dedicated bus keyring before decoding the payload. It accepts timestamps up to 60 seconds old or 5 seconds ahead at receipt. Server joins require an exact pending admission. To recover a missing participant, the heartbeat transaction takes the shared server visibility lock before the participant locks. It checks membership and Connect permission after any pending permission change commits. A 90-second observed lease protects a row owned by another media boot.
+
+PostgreSQL keeps one [room cleanup record](../services/control-plane/migrations/000276_add_voice_media_boot_binding.up.sql) per affected channel. It stores the media boot, control-plane replica, removal count and timestamp without participant identifiers. A committed leave or room cleanup records the removal. Other replicas can use it for two minutes to reconcile an empty room on the same media boot. The row remains until a later cleanup replaces it or the channel is deleted.
+
+For a promoted DM or group call, Redis retains the [previous call’s admission evidence](../services/control-plane/internal/dm/voicelease.go) for up to 90 seconds after cleanup. Duplicate cleanup cannot extend the window. A terminal summary can use this evidence to complete that call’s history. The control plane checks the caller and every listed participant against current membership. It accepts a former member only if it committed that person’s join or heartbeat for this conversation and call. A delayed summary cannot change a replacement call’s lease, roster or status. The ordinary message freshness limits still apply.
 
 When a voice transport drops unexpectedly, the media plane tears down the participant's mediasoup transports, producers and consumers immediately and notifies the control plane over NATS. The control plane keeps the participant's PostgreSQL row in a 60-second soft-disconnected grace window, preserving any temporary SBAC channel grant and deferring channel-key rotation until the slot expires, is dismissed via `POST /api/v1/voice/soft-presence/dismiss`, or is terminated by a moderator or a join elsewhere. Rejoining the same channel within the grace window reclaims the slot, while a 2-second reaper removes expired rows and emits terminal `left` events. Clients connecting to `/api/v1/ws?voice_roster_v2=1` receive an RBAC-filtered `voice_roster_snapshot` (visible server voice channels, authorized DM calls and any caller-owned `self_soft_disconnect`) followed by RBAC-filtered `server_voice_counts` and buffered live deltas. [Voice lifecycle](../services/control-plane/internal/voice/nats.go) · [Voice bootstrap](../services/control-plane/internal/websocket/voice_bootstrap.go)
 
@@ -163,7 +179,18 @@ An agent-local WebAuthn approval and a configured alert destination guard write 
 
 The wrapper reports status and health in human-readable or JSON format. Status identifies the containers. Health checks the services and the selected network configuration. Test an external message and call to check client access through your ingress. A local health check alone cannot prove that TURN works from another network. [Machine output](runbooks/selfhost-machine-output.md) · [Release acceptance checks](runbooks/selfhost-public-acceptance.md)
 
-The control and media planes write security events to separate host directories. Host permissions restrict the writers. Host log rotation limits retention. The wrapper checks this boundary before it starts the stack. [Host logging controls](../infrastructure/deploy/selfhost-security-event-logging.sh)
+The control and media planes write security events to separate host directories. Host permissions restrict the writers. Host log rotation limits file size and count. The wrapper checks that the log root exists before starting the stack. Operators must verify the files and their permissions.
+
+Phone MFA uses two additional files in the control-plane directory. The
+[host logging controls](../infrastructure/deploy/selfhost-security-event-logging.sh)
+pre-create single-link files at `0620 root:10001` in a `2710 root:10001`
+directory. The service can append without directory listing or read access.
+Each file has independent daily rotation even when idle, a 19 MiB rotation
+threshold, five root-only archives and a six-day archive age setting.
+The writer rejects any append that would exceed 20 MiB. Phone support adds no
+startup dependency when disabled.
+
+See [Data retention and minimal logging](policies/data-retention.md) for the retention policy, current cleanup behavior and gaps operators need to verify.
 
 A backup holds the database dump, root `.env`, manifest and bundled MinIO data. The archive contains the installation secrets. Store it encrypted off the host. With external object storage, protect the bucket separately.
 
@@ -172,6 +199,75 @@ Restore checks the release, storage mode, checksums and configuration before it 
 An archive update needs a verified prior and target release pair. The archive procedure and the signed Git tag update have different prerequisites. Read the [archive update guide](runbooks/selfhost-archive-update.md) for the checks on each asset set.
 
 ## Privacy and trust
+
+### Routine control-plane output
+
+The control plane registers the request logger before metrics and Gin recovery.
+Cache handling, request ID, security observation, headers, origin checks and CORS
+keep their existing relative order. Metrics observe the recovered status before
+the logger emits the completion record.
+
+The request-completion record contains the UTC completion minute, fixed
+`INFO` level and `HTTP Request` label, registered route template or
+`<unmatched>`, status class and coarse latency bucket. It supports route-level
+failure and latency investigation. It includes no request IDs, client or
+account identifiers, addresses, methods, exact statuses, exact durations,
+headers, parameters or error text.
+The [source contract](superpowers/specs/2026-12-26-865-minimize-control-plane-logs-design.md#output-contract)
+also caps HTTP-server diagnostics at one fixed warning per process per minute.
+The diagnostic carries no server error text.
+
+Security events stay in their restricted channel. Separate operational
+warnings can identify a failure class without identifying a user. A refresh
+within the 30-second grace window with no recorded comparison signal returns
+401 and emits only the fixed `failure_class=no_known_signal` diagnostic in
+the ordinary logger envelope. This adds no request-completion field and
+does not raise a replay alert. A mismatch or replay outside the window
+still produces the restricted replay event.
+
+The restricted correlation reference links events within one request.
+Operators cannot use it to reconstruct a client's activity across requests.
+Before rollout, verify that required alerts and ban controls still work
+without the removed fields. Block rollout if a required consumer loses
+coverage or changes an allow, deny or expiry decision.
+
+Login limits, lockouts and origin or admin refusals use their purpose-specific state.
+Origin troubleshooting uses `ADMIN_WEBAUTHN_RP_ORIGINS` for admin routes.
+`ALLOWED_ORIGINS` configures CORS for user-facing routes. The separate
+`WebClientOrigins` policy gate limits a configured web-client origin to its
+allowed route groups before CORS runs. The routine record carries no origin hint. Email-provider migration is separate work under [#617](https://github.com/Concord-Voice/Self-Hosted/issues/617).
+Phone-MFA activation follows its own approved rollout. SMTP remains independent
+of the phone provider. Email sign-in development uses a local SMTP test mailbox.
+An unavailable delivery path fails closed. The isolated code fixture is limited
+to the explicit `test` environment.
+
+Self-Hosted refuses Apple SSO before it invokes the broker. When Hosted enables
+Apple SSO, each successful mint produces one `sso audit` record with
+`event=apple_client_secret_minted` (#972). A failed guard rollback produces a
+separate fixed warning. Both use a coarse UTC minute and exclude state digests,
+IP digests and raw errors. Before rollout, verify that consumers of the old
+fields have equivalent evidence.
+
+Phone diagnostics on ordinary output carry fixed failure classes only.
+A terminal cleanup failure after the local sender stops records the original
+UTC time, `phone_dispatch_permit_finish`, one-use `dispatch_id` and original
+permit `revision` in `phone-dispatch.jsonl`. A definitive provider refusal
+records its original UTC time, `phone_provider_rejected`, closed `route` and
+`reason`, and matching `provider_code` in `phone-refusal.jsonl`. The refusal
+cannot establish sender termination. Any evidence failure reports only
+`phone_dispatch_evidence_unavailable`. Follow the [phone recovery procedure](runbooks/phone-mfa.md#restricted-dispatch-evidence).
+Operators must verify access and purge every copy within seven days of the
+original event or the shorter applicable limit. File rotation alone cannot
+enforce a per-record deadline.
+
+Source and deployment verification are separate evidence. Send synthetic
+success, refusal and failure traffic. Inspect every enabled application,
+container, journal, collector, alert and export sink. A failed or identifying
+sink needs containment or repair. A binary rollback can restore older fields.
+Restrict forwarding and access, record the exposure window and verify again.
+Actual sink access and expiry remain operator-verified. The
+[retention policy](policies/data-retention.md#audit-and-logs) sets the 45-day
+maximum target and requires separate disposal evidence.
 
 A stored backup contains encrypted messages, encrypted attachments and wrapped private keys. The server still sees membership, network addresses, event times and voice participation. A server administrator can read profile images and other server-readable data. Protect the database, object store, logs and backups accordingly.
 
@@ -184,3 +280,20 @@ For a walkthrough from the operator's perspective, see [How it works](https://gi
 Airspace (`GET /api/v1/directory/servers`, `GET/PUT/DELETE /api/v1/servers/:id/directory`) is a strictly non-curated, opt-in public server directory. Listings are sorted deterministically (`newest`, `name_asc`, `members_desc`) with keyset cursor pagination and zero editorial, recommended, or boost-weighted ranking. Search uses PostgreSQL 16 built-in `to_tsvector('simple', ...)` over NFKD-folded server name, description, allowlisted topic tags, and keywords (`internal/directory/validate.go`), requiring no external database extensions.
 
 Opting a server in mints a permanent, system-owned directory invite (`server_invites.created_by = NULL`, `is_directory_invite = TRUE`) that survives account deletion of the listing administrator and is immediately revoked upon unlisting or administrative delisting (`POST /api/v1/admin/directory/servers/:id/delist`). When one-third or more top-level channels are marked NSFW, `channels.Handler` updates `server_directory_listings.auto_nsfw` in the same transaction (`effective_nsfw = is_nsfw OR auto_nsfw`). Both directory search and directory-invite preview/join enforce `age.CanAccessNSFW` fail-closed, and server tag display/filtering (`server_tag`, `has_tag`) is evaluated against live Mach 2+ entitlements rather than indexed into full-text search so tier downgrades suppress tags immediately.
+
+## Channel Visibility and WebSocket Fan-Out
+
+Channel visibility and content-read rules live in one leaf package, `services/control-plane/internal/rbac/channelperm`, shared across `rbac`, `websocket`, `keyrotation`, `users`, `messages`, `media`, and `channels`. Unknown channel types fail closed for owners and administrators as well.
+
+- **Single-channel events (`channel_created`, `channel_updated`, `key_revocation`)** use `Hub.BroadcastChannelEventToViewers` on the `(serverID, channelID)` lane, resolving current server subscribers who hold VIEW at delivery time. `key_revocation` exempts `removed_user_id` only while that user remains a current server subscriber.
+- **Delete events (`channel_deleted`)** use `Hub.BroadcastChannelEventToSnapshot` on the same `(serverID, channelID)` lane with viewer IDs captured inside the deleting transaction (`channelperm.AllViewers`), keeping update → delete ordering intact. Security-driven deletes (`keyrotation` and account erasure) capture the snapshot inside `SAVEPOINT channel_viewer_snapshot` so a snapshot error never blocks the delete; user channel deletion fails on a snapshot error.
+- **List events (`channels_reordered`)** use `Hub.BroadcastChannelListToViewers` on the `(serverID, uuid.Nil)` lane, projecting entries per recipient in order and omitting recipients whose projected list is empty.
+- **Typing gates:** channel `typing` re-verifies sender membership, active timeout, VIEW, and SEND (uncached) off the `Run` goroutine and resolves recipients with one fresh `VIEW + ReadMessageHistory` query; denials are non-definitive so VIEW-only subscribers remain subscribed for live messages. `dm_typing` re-verifies current participation and DM block/reconciliation state via `dmblock.CanSendNow` in a bounded 8-slot pool off `Run`.
+- **Mid-session VIEW grant note:** no push event currently announces a mid-session VIEW grant; a member who gains VIEW sees the channel on the next channel fetch.
+
+## RBAC Role Conferral, Generation Fencing, and Voice Capture
+
+- **Role conferral at server, channel, and category scope:** Assigning a role checks that the actor holds every bit granted by the role itself, its channel-override ALLOW masks, and its category-override ALLOW masks (at server scope). Unassigning or deleting a role checks that the actor holds every lifted channel-override and category-override DENY bit (for non-owners). Enabling channel permission sync or moving/reordering a channel into a synced category checks that the actor holds every copied category ALLOW bit. Unassigning a role also enforces dangerous-action MFA parity for unenrolled owners on enforcing servers when removing a role changes effective authority.
+- **Permission-cache generation fencing:** Cached effective permissions are tagged with per-user (`permgen:u:`) and per-server (`permgen:s:`) generations. Step-up MFA graces use separate MFA-only generations (`permgen:mu:`, `permgen:ms:`) so ordinary role or override changes do not needlessly invalidate step-up graces. Every permission-input writer (RBAC role/override mutations, invites join, kick/ban, ownership transfer, server create/delete, voice temp grants) calls `Resolver.PublishPermissionInputChange`, which runs on a detached `context.WithoutCancel` context with timeout, retries once, and falls back to unlinking the generation key(s). If Redis fails completely during a bump, the instance engages a bounded in-process local cache bypass (4,096 scopes, `TTL + 30s`, escalating to global bypass on overflow) and logs `failure_class=permission_generation_bump_failed`. `TestPermissionInputWriters_Registry` statically enforces that every DML statement on permission-input tables is registered with a bump publisher or an explicit exemption.
+- **Shared advisory lock for server-scoped writes:** `rbac.WithServerAuthorizedWriteTx` acquires `LockServerVisibilityCaptureShared`, validates `credepoch.GuardFamilyTx`, and re-checks the required server permission inside the committing transaction (`CreateInvite`). Multiple shared callers do not block each other, while exclusive-lock revokers serialize cleanly with them. `UnbanMember` re-checks `PermBan` inside its existing exclusive `runModerationTx` transaction. Note: the shared advisory lock does **not** serialize against the MFA enforcement toggle, which locks `servers FOR NO KEY UPDATE` and is ordered by read-after-commit only.
+- **Chunked voice presence capture:** Active voice-presence capture partitions occupied voice channels into chunks of 64 (up to 8 chunks / 512 occupied voice channels) and executes one batched SQL visibility query per chunk (`channelperm.FilterUsersByChannels`). Channel authority locking permits up to 500 channels (`rbac.MaxChannelAuthorityChannels`).

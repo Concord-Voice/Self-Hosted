@@ -104,6 +104,9 @@ const (
 	FailureAudienceRead      FailureClass = "audience_read"
 	FailureAuthorizationRead FailureClass = "authorization_read"
 	FailureMinimization      FailureClass = "minimization"
+	// FailureUserMissing reports a transaction that identified a nonexistent
+	// user. It is a determined no-op.
+	FailureUserMissing FailureClass = "user_missing"
 )
 
 // PolicyError classifies a policy failure without exposing its cause publicly.

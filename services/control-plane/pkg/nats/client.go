@@ -21,8 +21,27 @@ type Client struct {
 
 // Connect establishes a connection to the NATS server.
 func Connect(url string) (*Client, error) {
-	nc, err := nats.Connect(url,
-		nats.Name("concordvoice-control-plane"),
+	credentials, err := CredentialsFromEnvironment()
+	if err != nil {
+		return nil, err
+	}
+	return ConnectWithIdentity(url, IdentityControlPlane, credentials)
+}
+
+// ConnectWithIdentity establishes an authenticated service connection. Every
+// production connection uses an explicit identity because reply inboxes and
+// subject permissions are part of the service boundary.
+func ConnectWithIdentity(url string, identity Identity, credentials Credentials) (*Client, error) {
+	credentialOptions, err := credentials.Options(url, identity)
+	if err != nil {
+		return nil, err
+	}
+	clientName := "concordvoice-control-plane"
+	if identity == IdentityOpsAgent {
+		clientName = "concordvoice-ops-agent"
+	}
+	nc, err := nats.Connect(url, append(credentialOptions,
+		nats.Name(clientName),
 		// #2854 finding A. MaxReconnects and ReconnectWait govern reconnection
 		// only AFTER an initial successful dial, so without this a bus that is
 		// down at boot returned an error, left natsClient nil, and NOTHING ever
@@ -42,12 +61,10 @@ func Connect(url string) (*Client, error) {
 		nats.MaxReconnects(-1),
 		nats.ReconnectWait(nats.DefaultReconnectWait),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
-			// %q: nats.go builds a protocol parse error from the raw bytes it
-			// read, so the text is the server's to choose (CWE-117).
-			log.Printf("NATS disconnected: %q", errText(err))
+			log.Print(disconnectedLogLine(err))
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
-			log.Printf("NATS reconnected to %q", connectedServer(nc.ConnectedUrl()))
+			log.Print(reconnectedLogLine(nc.ConnectedUrl()))
 		}),
 		// Without this the client library sheds SILENTLY (#2854 B1). Each async
 		// subscription defaults to DefaultSubPendingMsgsLimit (500k) and
@@ -63,12 +80,22 @@ func Connect(url string) (*Client, error) {
 		nats.ErrorHandler(func(_ *nats.Conn, sub *nats.Subscription, err error) {
 			log.Print(asyncErrorLogLine(sub, err))
 		}),
-	)
+	)...)
 	if err != nil {
 		return nil, fmt.Errorf("nats connect: %w", err)
 	}
 
 	return &Client{conn: nc}, nil
+}
+
+func disconnectedLogLine(err error) string {
+	// %q: nats.go builds a protocol parse error from the raw bytes it read, so
+	// the text is the server's to choose (CWE-117).
+	return fmt.Sprintf("NATS disconnected: %q", errText(err))
+}
+
+func reconnectedLogLine(rawURL string) string {
+	return fmt.Sprintf("NATS reconnected to %q", connectedServer(rawURL))
 }
 
 // connectedServer returns the host and port of a NATS server URL, for a log

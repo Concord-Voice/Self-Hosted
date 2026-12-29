@@ -521,7 +521,7 @@ func TestReplaceCategoryOverridesForChannelsTx_RefusesUncollectedAdministratorRo
 			t.Errorf("rollback: %v", rbErr)
 		}
 	}()
-	err = rbac.ReplaceCategoryOverridesForChannelsTx(context.Background(), tx, catID, []string{channelID})
+	err = rbac.ReplaceCategoryOverridesForChannelsTx(context.Background(), tx, catID, []string{channelID}, rbac.PermAdministrator)
 	require.ErrorIs(t, err, rbac.ErrUnauditedAdministratorOverrideDelete)
 	allow, deny := overrideBits(t, tx, rowID)
 	assert.Equal(t, [2]int64{admin, 0}, [2]int64{allow, deny}, "no DML ran before the refusal")

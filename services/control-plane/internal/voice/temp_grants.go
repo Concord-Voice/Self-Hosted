@@ -181,6 +181,10 @@ func (m *tempGrantManager) grantTemporaryChannelAccessWithCredential(
 	// predicate makes a permanent row a committed no-op and never overwrites it.
 	// A refresh also clears inactive_any_rank, so a temporary row holds exactly
 	// tempGrantAllow, 0 and 0 (D-P19, I7).
+	if err := rbac.EnsureChannelOverrideCapacityTx(ctx, tx, channelID, "user", userID); err != nil {
+		return false, fmt.Errorf("temp grant channel override capacity: %w", err)
+	}
+
 	var grantXmin string
 	err = tx.QueryRowContext(ctx,
 		`INSERT INTO channel_permission_overrides
@@ -352,7 +356,7 @@ func (m *tempGrantManager) revalidateAmbiguousTemporaryGrantSuccessor(
 func (m *tempGrantManager) revalidateGrantedTemporaryAuthority(ctx context.Context, serverID, channelID string) {
 	safeCtx, cancel := detachedTempGrantCompensationContext(ctx)
 	defer cancel()
-	if err := m.resolver.InvalidateChannel(safeCtx, serverID, channelID); err != nil {
+	if err := m.resolver.PublishPermissionInputChange(safeCtx, rbac.ServerPermissionChange(serverID)); err != nil {
 		m.log.Error("temp grant cache invalidate", "error", err, "channel_id", channelID, "server_id", serverID)
 	}
 	if m.hub == nil {
@@ -369,7 +373,7 @@ func (m *tempGrantManager) revalidateGrantedTemporaryAuthority(ctx context.Conte
 // target when ambiguous-grant compensation cannot establish a durable outcome.
 func (m *tempGrantManager) revalidateTemporaryGrantAuthority(ctx context.Context, serverID, channelID, userID string, plan rbac.PresenceRecheckPlan) {
 	m.presenceAbandon(plan, "ambiguous_commit")
-	if err := m.resolver.InvalidateChannel(ctx, serverID, channelID); err != nil {
+	if err := m.resolver.PublishPermissionInputChange(ctx, rbac.UserPermissionChange(serverID, userID)); err != nil {
 		m.log.Error("temp grant ambiguous cache invalidate", "error", err, "channel_id", channelID, "server_id", serverID)
 	}
 	m.publishForceDisconnect(channelID, userID)
@@ -550,7 +554,7 @@ func (m *tempGrantManager) completeAmbiguousTemporaryGrantRevocation(
 	m.presenceAbandon(plan, "ambiguous_commit")
 	safeCtx, cancel := detachedTempGrantCompensationContext(ctx)
 	defer cancel()
-	if err := m.resolver.InvalidateChannel(safeCtx, serverID, channelID); err != nil {
+	if err := m.resolver.PublishPermissionInputChange(safeCtx, rbac.UserPermissionChange(serverID, userID)); err != nil {
 		m.log.Error("temp revoke ambiguous cache invalidate", "error", err, "channel_id", channelID, "server_id", serverID)
 	}
 	if m.hub != nil {
@@ -615,7 +619,7 @@ func (m *tempGrantManager) completeTemporaryGrantRevocation(
 	safeCtx, cancel := detachedTempGrantContext(ctx)
 	defer cancel()
 
-	if err := m.resolver.InvalidateChannel(safeCtx, serverID, channelID); err != nil {
+	if err := m.resolver.PublishPermissionInputChange(safeCtx, rbac.UserPermissionChange(serverID, userID)); err != nil {
 		m.log.Error("temp revoke: cache invalidate", "error", err, "channel_id", channelID, "server_id", serverID)
 	}
 	revokedChannelIDs := temporaryGrantRevokedChannelIDs(channelID, rotations)

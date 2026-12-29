@@ -42,13 +42,10 @@ type HandlerDeps struct {
 	// URLs carry the Worker callback, which cannot relay without the KV
 	// mapping. Google never uses the bridge.
 	CFKV StatePortPutter
-	// Log receives structured SSO audit events (apple_client_secret_minted).
-	// Nil-safe: audit emission is skipped when unset (test rigs); production
+	// Log receives structured SSO audit and fixed guard-diagnostic records.
+	// Nil-safe: emissions are skipped when unset (test rigs); production
 	// wiring (buildOAuthHandler) always sets it.
-	Log *logger.Logger
-	// AuditIPKey keys the HMAC that pseudonymizes client IPs in audit events.
-	// HKDF-derived from JWTSecret at wiring time — see buildOAuthHandler.
-	AuditIPKey         []byte
+	Log                *logger.Logger
 	RequireMFAAtSignup bool
 	// AuthorityConfigured makes SSO sign-up write the registration marker, so
 	// the new account may later enroll its key with the account authority.
@@ -540,9 +537,7 @@ func (h *Handler) publishAppleBridgeMapping(c *gin.Context, state, bridgePort st
 		// cleanup exists for (same discipline as purge/engine.go).
 		cleanupCtx := context.WithoutCancel(c.Request.Context())
 		if delErr := h.deps.Redis.Del(cleanupCtx, stateKeyPrefix+state).Err(); delErr != nil && h.deps.Log != nil {
-			h.deps.Log.Warn("sso initiate: sso_state cleanup after bridge write failure failed; record expires at TTL",
-				"error", delErr.Error(),
-			)
+			h.deps.Log.Warn("SSO initiation cleanup failed")
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "bridge_unavailable"})
 		return false

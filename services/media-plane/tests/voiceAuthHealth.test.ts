@@ -17,7 +17,7 @@ const wall = 1793000000000;
 const timestamp = String(wall / 1000);
 const healthPath = '/api/v1/internal/voice/enforcement/health';
 vi.mock('../src/config/index.js', () => ({ config: {
-  jwtSecret: 'voice-auth-health-test-only-key', controlPlaneUrl: 'https://cp.test.invalid', natsUrl: 'nats://test.invalid:4222',
+  jwtSecret: 'voice-auth-health-test-only-key', controlPlaneUrl: 'https://cp.test.invalid', natsUrl: 'tls://test.invalid:4222', natsNkeySeed: 'SUFAKESEED', natsTlsCaFile: '/test/ca', natsTlsCertFile: '/test/cert', natsTlsKeyFile: '/test/key', busMacKeyring: 'a:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
 } }));
 
 function asResponse(wire: protocol.HTTPResponse) {

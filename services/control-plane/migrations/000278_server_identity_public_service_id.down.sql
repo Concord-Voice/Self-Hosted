@@ -1,4 +1,4 @@
--- 000267_server_identity_public_service_id.down.sql
+-- 000278_server_identity_public_service_id.down.sql
 -- Drops server_identity.public_service_id only when no server identity row
 -- holds a value. Dropping a populated public_service_id would mint a new UUID
 -- on a later up migration and break clients that pinned the previous identity.
@@ -6,9 +6,9 @@
 -- Stop the control plane first: the down takes ACCESS EXCLUSIVE on server_identity.
 --
 -- Recovery after a refused down: golang-migrate stamps the target version
--- (266) dirty before it runs this file, and the file rolls back whole, so the
--- schema is still at 267. Confirm that server_identity.public_service_id exists,
--- then force 267, never 266.
+-- (277) dirty before it runs this file, and the file rolls back whole, so the
+-- schema is still at 278. Confirm that server_identity.public_service_id exists,
+-- then force 278, never 277.
 SET LOCAL lock_timeout = '3s';
 
 DO $$

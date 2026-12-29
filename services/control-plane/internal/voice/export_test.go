@@ -235,6 +235,11 @@ func (s *NATSSubscriber) UpsertServerVoiceParticipantForTest(
 	channelID, senderID uuid.UUID,
 	eventAt time.Time,
 ) (TestServerVoiceMutationResult, error) {
+	// This adapter models a verified heartbeat. The lower-level mutation
+	// adapter intentionally preserves a missing origin for refusal tests.
+	if _, known := lifecycleOrigin(ctx); !known {
+		ctx = WithLifecycleOriginForTest(ctx, TestMediaBootID, time.Now())
+	}
 	result, err := s.upsertServerVoiceParticipant(ctx, channelID, senderID, eventAt, nil)
 	return TestServerVoiceMutationResult{
 		Applied:                result.applied,
@@ -349,33 +354,69 @@ func (s *TempGrantSweeper) RevokeOrphanedTempGrantForTest(
 }
 
 // HandleJoined exposes handleJoined for testing.
-func (s *NATSSubscriber) HandleJoined(data []byte) { s.handleJoined(data, time.Now()) }
+// TestMediaBootID is added to legacy lifecycle fixtures that predate the
+// required nodeBootId field. Tests that exercise boot binding provide their
+// own value, which this helper preserves.
+var TestMediaBootID = uuid.MustParse("6f0c2a4e-1d3b-4c5a-9e7f-8a9b0c1d2e3f")
+
+func withTestMediaBoot(data []byte) []byte {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || fields == nil {
+		return data
+	}
+	if _, named := fields["nodeBootId"]; named {
+		return data
+	}
+	fields["nodeBootId"] = json.RawMessage(`"` + TestMediaBootID.String() + `"`)
+	stamped, err := json.Marshal(fields)
+	if err != nil {
+		return data
+	}
+	return stamped
+}
+
+func WithLifecycleOriginForTest(ctx context.Context, boot uuid.UUID, receivedAt time.Time) context.Context {
+	return withLifecycleReceivedAt(withLifecycleOrigin(ctx, boot), receivedAt)
+}
+
+func (s *NATSSubscriber) MutateServerVoiceParticipantForTest(ctx context.Context, channelID, senderID uuid.UUID, eventAt time.Time) (bool, error) {
+	_, applied, _, err := s.mutateServerVoiceParticipant(ctx, uuid.Nil, channelID, senderID, eventAt, serverHeartbeatParticipantMutationConfig{})
+	return applied, err
+}
+
+func (s *NATSSubscriber) ClearClaimResolverForTest() { s.resolver = nil }
+
+func (s *NATSSubscriber) HandleJoined(data []byte) {
+	s.handleJoined(withTestMediaBoot(data), time.Now())
+}
 
 // HandleJoinedAt exposes handleJoined with an explicit NATS receipt time.
 func (s *NATSSubscriber) HandleJoinedAt(data []byte, receivedAt time.Time) {
-	s.handleJoined(data, receivedAt)
+	s.handleJoined(withTestMediaBoot(data), receivedAt)
 }
 
 // HandleLeft exposes handleLeft for testing.
-func (s *NATSSubscriber) HandleLeft(data []byte) { s.handleLeft(data, time.Now()) }
+func (s *NATSSubscriber) HandleLeft(data []byte) { s.handleLeft(withTestMediaBoot(data), time.Now()) }
 
 // HandleLeftAt exposes handleLeft with an explicit NATS receipt time.
 func (s *NATSSubscriber) HandleLeftAt(data []byte, receivedAt time.Time) {
-	s.handleLeft(data, receivedAt)
+	s.handleLeft(withTestMediaBoot(data), receivedAt)
 }
 
 // HandleVoiceLifecycleEventForTest exercises the same placement dispatcher
 // used for NATS lifecycle delivery.
 func (s *NATSSubscriber) HandleVoiceLifecycleEventForTest(subject string, data []byte, receivedAt time.Time) {
-	s.handleVoiceLifecycleEvent(subject, data, receivedAt)
+	s.handleVoiceLifecycleEvent(subject, withTestMediaBoot(data), receivedAt)
 }
 
 // HandleRoomEmpty exposes handleRoomEmpty for testing.
-func (s *NATSSubscriber) HandleRoomEmpty(data []byte) { s.handleRoomEmpty(data, time.Now()) }
+func (s *NATSSubscriber) HandleRoomEmpty(data []byte) {
+	s.handleRoomEmpty(withTestMediaBoot(data), time.Now())
+}
 
 // HandleRoomEmptyAt exposes handleRoomEmpty with an explicit NATS receipt time.
 func (s *NATSSubscriber) HandleRoomEmptyAt(data []byte, receivedAt time.Time) {
-	s.handleRoomEmpty(data, receivedAt)
+	s.handleRoomEmpty(withTestMediaBoot(data), receivedAt)
 }
 
 // HandleDMRoomEmptyReplicaForTest exercises one remote replica's terminal path
@@ -400,11 +441,13 @@ func (s *NATSSubscriber) HandleDMRoomEmptyReplicaForTest(
 }
 
 // HandleHeartbeat exposes handleHeartbeat for testing.
-func (s *NATSSubscriber) HandleHeartbeat(data []byte) { s.handleHeartbeat(data, time.Now()) }
+func (s *NATSSubscriber) HandleHeartbeat(data []byte) {
+	s.handleHeartbeat(withTestMediaBoot(data), time.Now())
+}
 
 // HandleHeartbeatAt exposes handleHeartbeat with an explicit NATS receipt time.
 func (s *NATSSubscriber) HandleHeartbeatAt(data []byte, receivedAt time.Time) {
-	s.handleHeartbeat(data, receivedAt)
+	s.handleHeartbeat(withTestMediaBoot(data), receivedAt)
 }
 
 // SetDisconnectAllRichPresenceClientsHookForTest prevents the conservative
@@ -592,4 +635,17 @@ func (h *Handler) AuditVoiceMoveForTest(ctx context.Context, serverID, actorID, 
 	if err := h.auditVoiceMoveInNewTx(ctx, voiceMoveAudit{serverID: serverID, actorID: actorID, targetID: targetID, fromChannelID: fromChannelID, toChannelID: toChannelID, crossed: true, anyRankUsed: true}); err != nil {
 		h.log.Error("move: audit log", "error", err, "server_id", serverID, "target_id", targetID)
 	}
+}
+
+// ReplicaIDForTest returns the process ID this subscriber records in
+// server_voice_room_terminals.
+func (s *NATSSubscriber) ReplicaIDForTest() uuid.UUID { return s.replicaID }
+
+// RoomEmptyTombstoneWindowForTest is how long a peer tombstone counts.
+const RoomEmptyTombstoneWindowForTest = roomEmptyTombstoneWindow
+
+// SetPeerTombstoneReadContextForTest wraps the context the room_empty no-op
+// arm reads the peer tombstone with, so a test can make that one read fail.
+func (s *NATSSubscriber) SetPeerTombstoneReadContextForTest(wrap func(context.Context) context.Context) {
+	s.peerTombstoneReadContext = wrap
 }

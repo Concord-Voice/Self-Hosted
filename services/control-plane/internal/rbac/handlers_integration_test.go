@@ -620,7 +620,7 @@ func TestRoleWrites_RefuseUndefinedPermissionBits(t *testing.T) {
 	ts, owner, _, serverID := setupOwnerAndMember(t)
 	roleID := createRoleViaAPI(t, ts, serverID, owner.AccessToken, "UndefinedBits", 0)
 
-	for _, bit := range []uint{31, 32, 38, 61} {
+	for _, bit := range []uint{31, 32, 39, 61} {
 		perms := fmt.Sprintf("%d", int64(rbac.PermKick)|int64(1)<<bit)
 
 		w := ts.DoRequest("POST", rolesPath(serverID), map[string]interface{}{
@@ -3351,6 +3351,15 @@ func TestRBACFlow_CreateAssignVerifyPermissions(t *testing.T) {
 	// 5. Owner unassigns the role
 	w = ts.DoRequest("DELETE", unassignRolePath(serverID, member.ID, modRoleID), nil, testhelpers.AuthHeaders(owner.AccessToken))
 	require.Equal(t, http.StatusOK, w.Code)
+
+	var persistedRoleRows int
+	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM member_roles WHERE server_id = $1 AND user_id = $2 AND role_id = $3`, serverID, member.ID, modRoleID).Scan(&persistedRoleRows))
+	assert.Zero(t, persistedRoleRows, "unassign must remove the durable member_roles binding")
+
+	// A fresh roster read catches a cosmetic client-only removal.
+	w = ts.DoRequest("GET", "/api/v1/servers/"+serverID+"/members", nil, testhelpers.AuthHeaders(owner.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.NotContains(t, w.Body.String(), modRoleID, "fresh roster must omit the removed role")
 
 	// 6. Verify member is back to base permissions
 	w = ts.DoRequest("GET", serverPermissionsPath(serverID), nil, testhelpers.AuthHeaders(member.AccessToken))

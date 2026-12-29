@@ -2,12 +2,15 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -73,18 +76,27 @@ func TestHealthEndpoint(t *testing.T) {
 
 func TestConfigureOpsMetricsAndRecoveryCountsRecoveredPanics(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	router := gin.New()
-	counters := configureOpsMetricsAndRecovery(router, true)
-	router.GET("/panic", func(*gin.Context) { panic("forced panic") })
-
-	response := httptest.NewRecorder()
-	require.NotPanics(t, func() {
-		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/panic", nil))
-	})
-
-	require.Equal(t, http.StatusInternalServerError, response.Code)
-	snapshot := counters.Snapshot()
-	require.Equal(t, 1.0, snapshot[opsmetrics.MetricHTTPRequestsTotal])
-	require.Equal(t, 1.0, snapshot[opsmetrics.MetricHTTPServerErrorsTotal])
-	require.Equal(t, uint64(1), counters.RouteSnapshot()["/panic"])
+	for _, enabled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "without metrics", true: "with metrics"}[enabled], func(t *testing.T) {
+			var logs bytes.Buffer
+			router := gin.New()
+			router.Use(middleware.Logger(logger.NewJSON(&logs)))
+			counters := configureOpsMetricsAndRecovery(router, enabled)
+			router.GET("/panic", func(*gin.Context) { panic("forced panic") })
+			response := httptest.NewRecorder()
+			require.NotPanics(t, func() { router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/panic", nil)) })
+			require.Equal(t, http.StatusInternalServerError, response.Code)
+			var record map[string]string
+			require.NoError(t, json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &record))
+			assert.Equal(t, map[string]string{"time": record["time"], "level": "INFO", "msg": "HTTP Request", "path": "/panic", "status_class": "5xx", "latency_bucket": record["latency_bucket"]}, record)
+			if !enabled {
+				assert.Nil(t, counters)
+				return
+			}
+			snapshot := counters.Snapshot()
+			assert.Equal(t, 1.0, snapshot[opsmetrics.MetricHTTPRequestsTotal])
+			assert.Equal(t, 1.0, snapshot[opsmetrics.MetricHTTPServerErrorsTotal])
+			assert.Equal(t, uint64(1), counters.RouteSnapshot()["/panic"])
+		})
+	}
 }

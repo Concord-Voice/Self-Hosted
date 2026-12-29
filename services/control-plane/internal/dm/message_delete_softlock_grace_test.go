@@ -218,7 +218,7 @@ func TestDMDeleteSoftLockGrace_VoidedOrUnreadablePrompts(t *testing.T) {
 		after func(hs *softLockHarness, spy *dmGraceRedisSpy, t *testing.T)
 	}{
 		{name: "user generation bumped", after: func(hs *softLockHarness, _ *dmGraceRedisSpy, t *testing.T) {
-			require.NoError(t, hs.mr.Set(permgen.UserKey(hs.actor), "gen-user-2"))
+			require.NoError(t, hs.mr.Set(permgen.MFAUserKey(hs.actor), "gen-user-2"))
 		}},
 		{name: "credential epoch differs", after: func(hs *softLockHarness, _ *dmGraceRedisSpy, t *testing.T) {
 			rewrite(hs, t, "cred_epoch", "epoch-other")

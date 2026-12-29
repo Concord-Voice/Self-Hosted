@@ -126,14 +126,12 @@ func TestRoleMutation_AmbiguousCommitInvalidatesPermissionCache(t *testing.T) {
 			ts, owner, member, serverID := setupOwnerAndMember(t)
 			requestCtx, cancelRequest := context.WithCancel(ctx)
 			t.Cleanup(cancelRequest)
-			cacheKey := "perm:" + serverID + ":" + member.ID
 			testhelpers.PublishPermissionCache(t, ts.Redis, serverID, member.ID, "", rbac.PermManageRoles)
 
 			tc.invoke(t, ts, ts.ActorContext(requestCtx, t, owner.ID), newAcknowledgementLostRoleHandler(t, ts, cancelRequest), owner.ID, member.ID, serverID)
 
-			exists, err := ts.Redis.Exists(ctx, cacheKey).Result()
-			require.NoError(t, err)
-			assert.Zero(t, exists, "ambiguous commit must invalidate the stale permission grant")
+			_, ok, _ := rbac.NewPermissionCache(ts.Redis).Get(ctx, serverID, member.ID, "")
+			assert.False(t, ok, "ambiguous commit must invalidate the stale permission grant")
 		})
 	}
 }

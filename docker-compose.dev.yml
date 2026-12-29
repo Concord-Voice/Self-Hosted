@@ -23,8 +23,9 @@ services:
       start_period: 5s
 
   nats:
-    # -DV: debug + verbose logging for local NATS troubleshooting.
-    command: "-js -c /etc/nats/nats-server.conf -m 8222 -DV"
+    # Only host-side development clients need access to the broker.
+    ports:
+      - "127.0.0.1:4222:4222"
     healthcheck:
       interval: 3s
       timeout: 3s

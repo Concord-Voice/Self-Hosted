@@ -89,9 +89,23 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000266)
+## Existing Migrations (000001–000277)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
+
+
+### Voice lifecycle
+
+| # | Name | Tables/Changes |
+| --- | --- | --- |
+| 000276 | add_voice_media_boot_binding | Adds `voice_participants.media_boot_id` and `server_voice_room_terminals`. Rollback refuses while boot bindings or terminal records remain. |
+| 000277 | validate_voice_media_boot_binding | Validates the nonzero media boot ID constraint after the previous migration releases its exclusive lock. |
+
+### Member management
+
+| # | Name | Tables/Changes |
+| --- | --- | --- |
+| 000267 | server_member_management | Adds membership-bound activity aggregates, coverage markers, and bounded prune preview and receipt tables. Its down migration refuses while any managed data remains. See [member activity and pruning rollout](../../../docs/runbooks/member-activity-pruning.md). |
 
 ### Phase 1A — Authentication & E2EE
 | # | Name | Tables/Changes |
@@ -376,6 +390,14 @@ Migrations 000243–000244 add custom vanity invite links (`server_vanity_invite
 | 000264 | verified_backup_emails | Creates `user_backup_emails` (with account-guard maturity/provenance columns and `user_backup_emails_material_guard()` trigger) and `user_email_reservations`. |
 | 000265 | signup_mfa_and_email_target | Adds `setup_completed_at` (backfilling pre-existing users), `email_mfa_enabled`, `email_mfa_target_id`, `terms_accepted_at`, `privacy_accepted_at`, and `NOT VALID` `users_email_mfa_target_fkey` (validated in `000266`) to `users`, plus `terms_accepted` and `privacy_accepted` to `pending_registrations`. |
 | 000266 | validate_passkey_and_email_mfa_constraints | Validates `user_mfa_webauthn_backup_flags_check` (000263) and `users_email_mfa_target_fkey` (000265) in a separate transaction. |
+| 000268 | dedupe_friendships_and_personal_threads | Deduplicates duplicate `is_personal = TRUE` DM conversations (keeps oldest by `created_at ASC, id ASC`, clears `is_personal` on extras without deleting conversations or messages) and mirrored `friendships` pairs (`blocked` > `accepted` > `pending`, tie-break `created_at ASC, id ASC`, deleting only losing rows without firing INSERT/UPDATE triggers on surviving blocked rows). Irreversible no-op down migration. |
+| 000269 | idx_friendships_canonical_pair | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` unique index `idx_friendships_canonical_pair` on `friendships (LEAST(requester_id, addressee_id), GREATEST(requester_id, addressee_id))`. Down drops the index concurrently. If an up stops part way, drop the INVALID index before forcing the version and retrying. |
+| 000270 | idx_dm_conversations_one_personal_per_user | One-statement `CREATE UNIQUE INDEX CONCURRENTLY` partial unique index `idx_dm_conversations_one_personal_per_user` on `dm_conversations (created_by) WHERE is_personal = TRUE`. Down drops the index concurrently. If an up stops part way, drop the INVALID index before forcing the version and retrying. |
+| 000271 | guard_collection_storage_shapes | With a 3-second lock timeout, adds `NOT VALID` owned collection-shape checks and marks them with `000271` metadata. Down removes only owned, unvalidated checks and refuses to adopt another constraint with the same name. |
+| 000272 | validate_collection_storage_shapes | Validates each compatible check from 000271 independently and marks it as validated. Historical incompatible rows remain untouched, and an absent check remains absent. Down demotes only checks validated by 000272 to their 000271 `NOT VALID` form. |
+| 000273 | add_dm_creator_departure_state | Permits a coordinated DM creator departure without assigning a successor, adds `creator_departed` and `history_read_only`, and creates durable version 2 erasure operation, job, context, and outbox tables. The creator consistency check is added `NOT VALID`. Migration 000274 validates it. Guarded down refuses while operation evidence or departed/read-only conversations exist. |
+| 000274 | erasure_history_fences | Validates the creator-departure check, creates the inactive tracking sentinel and revision records, and installs legacy-queue exclusion, subject-deletion, writer-revision, and pending-context fences. Guarded down refuses while operations, tracking, revisions, or departed/read-only conversations exist. |
+| 000275 | erasure_history_readers | Adds historical item records and grants, the reader and departed-author predicates, and disconnect triggers that remove historical eligibility after membership or key loss. Guarded down refuses while protected erasure state remains. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 

@@ -25,7 +25,7 @@ func HiddenRangeFilterForViewerExpr(alias, viewerExpr string) string {
   WHERE hr.user_id = %[2]s AND hr.conversation_id = %[1]s.conversation_id
     AND %[1]s.created_at >= hr.hidden_from AND %[1]s.created_at < hr.hidden_to
     AND %[1]s.pinned_at IS NULL
-    AND (hr.includes_own OR %[1]s.user_id <> %[2]s))`, alias, viewerExpr)
+    AND (hr.includes_own OR %[1]s.user_id IS DISTINCT FROM %[2]s))`, alias, viewerExpr)
 }
 
 // Respawn clears hidden_at for every participant who hid the conversation

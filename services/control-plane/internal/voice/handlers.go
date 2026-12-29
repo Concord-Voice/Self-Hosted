@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/joinpause"
@@ -2890,6 +2891,10 @@ func (h *Handler) prepareModeratedMove(c *gin.Context, serverID, actorID, target
 		}
 		if errors.Is(grantErr, errTemporaryGrantSourceChanged) {
 			c.JSON(http.StatusConflict, gin.H{"error": errMsgTargetNotInVoice})
+			return moveGrantResult{}, false
+		}
+		if errors.Is(grantErr, rbac.ErrOverrideTargetLimit) {
+			collection.LimitError(c, "channel_overrides", rbac.OverrideTargetLimit)
 			return moveGrantResult{}, false
 		}
 		if isVoiceModAuthorityError(grantErr) {

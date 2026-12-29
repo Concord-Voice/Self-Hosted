@@ -79,7 +79,7 @@ func TestCORSAllowedOriginSetsHeaders(t *testing.T) {
 			middleware.RateLimitResetHeader+", "+middleware.RateLimitLimitHeader+", "+
 			middleware.RetryAfterHeader+", "+middleware.FileMimeTypeHeader+", "+
 			middleware.FileKeyVersionHeader+", "+middleware.FileE2EEFormatHeader+", "+
-			middleware.FileUploaderIDHeader+", "+middleware.FileScopeHeader+", "+middleware.FileScopeIDHeader+", ETag",
+			middleware.FileUploaderIDHeader+", "+middleware.FileUploaderDisplayHeader+", "+middleware.FileScopeHeader+", "+middleware.FileScopeIDHeader+", ETag",
 		w.Header().Get("Access-Control-Expose-Headers"),
 	)
 

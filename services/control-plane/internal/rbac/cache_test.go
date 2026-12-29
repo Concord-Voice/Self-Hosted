@@ -81,7 +81,7 @@ func TestCacheInvalidateUser(t *testing.T) {
 	testhelpers.PublishPermissionCache(t, ts.Redis, "server1", "user1", "channel2", rbac.PermKick)
 
 	// Invalidate user
-	err := cache.Invalidate(ctx, "server1", "user1")
+	err := cache.BumpUser(ctx, "user1")
 	require.NoError(t, err)
 
 	// All keys should be gone
@@ -102,7 +102,7 @@ func TestCacheInvalidateDoesNotAffectOtherUsers(t *testing.T) {
 	testhelpers.PublishPermissionCache(t, ts.Redis, "server1", "user1", "", rbac.PermViewTextChannels)
 	testhelpers.PublishPermissionCache(t, ts.Redis, "server1", "user2", "", rbac.PermSendMessages)
 
-	err := cache.Invalidate(ctx, "server1", "user1")
+	err := cache.BumpUser(ctx, "user1")
 	require.NoError(t, err)
 
 	_, ok, _ := cache.Get(ctx, "server1", "user1", "")
@@ -124,7 +124,7 @@ func TestCacheInvalidateServer(t *testing.T) {
 	// Also set for a different server (should not be affected)
 	testhelpers.PublishPermissionCache(t, ts.Redis, "server2", "user1", "", rbac.PermBan)
 
-	err := cache.InvalidateServer(ctx, "server1")
+	err := cache.BumpServer(ctx, "server1")
 	require.NoError(t, err)
 
 	_, ok, _ := cache.Get(ctx, "server1", "user1", "")
@@ -149,8 +149,9 @@ func TestCacheInvalidateChannel(t *testing.T) {
 	testhelpers.PublishPermissionCache(t, ts.Redis, "server1", "user2", "channel1", rbac.PermSendMessages)
 	testhelpers.PublishPermissionCache(t, ts.Redis, "server1", "user1", "channel2", rbac.PermKick)
 	testhelpers.PublishPermissionCache(t, ts.Redis, "server1", "user1", "", rbac.PermBan)
+	testhelpers.PublishPermissionCache(t, ts.Redis, "server2", "user1", "channel1", rbac.PermViewTextChannels)
 
-	err := cache.InvalidateChannel(ctx, "server1", "channel1")
+	err := cache.BumpServer(ctx, "server1")
 	require.NoError(t, err)
 
 	_, ok, _ := cache.Get(ctx, "server1", "user1", "channel1")
@@ -159,12 +160,15 @@ func TestCacheInvalidateChannel(t *testing.T) {
 	_, ok, _ = cache.Get(ctx, "server1", "user2", "channel1")
 	assert.False(t, ok, "channel1 user2 should be invalidated")
 
-	// Other channels and server-level should be untouched
+	// Server generation bump invalidates all entries in server1 while leaving server2 untouched.
 	_, ok, _ = cache.Get(ctx, "server1", "user1", "channel2")
-	assert.True(t, ok, "channel2 should not be affected")
+	assert.False(t, ok, "channel2 in server1 should be invalidated by BumpServer")
 
 	_, ok, _ = cache.Get(ctx, "server1", "user1", "")
-	assert.True(t, ok, "server-level should not be affected")
+	assert.False(t, ok, "server-level entry in server1 should be invalidated by BumpServer")
+
+	_, ok, _ = cache.Get(ctx, "server2", "user1", "channel1")
+	assert.True(t, ok, "server2 should not be affected by server1 BumpServer")
 }
 
 func TestCacheTTLBehavior(t *testing.T) {
@@ -187,7 +191,7 @@ func TestCacheInvalidateEmptyServer(t *testing.T) {
 	ctx := context.Background()
 
 	// Invalidating a server with no cached entries should not error
-	err := cache.InvalidateServer(ctx, "nonexistent-server")
+	err := cache.BumpServer(ctx, "nonexistent-server")
 	assert.NoError(t, err)
 }
 
@@ -196,7 +200,7 @@ func TestCacheInvalidateEmptyUser(t *testing.T) {
 	ctx := context.Background()
 
 	// Invalidating a user with no cached entries should not error
-	err := cache.Invalidate(ctx, "server1", "nonexistent-user")
+	err := cache.BumpUser(ctx, "nonexistent-user")
 	assert.NoError(t, err)
 }
 

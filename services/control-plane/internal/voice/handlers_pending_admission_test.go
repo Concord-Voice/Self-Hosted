@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -25,6 +24,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/mediaproof"
+	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -34,21 +34,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func admissionNATSTestURL() string {
-	if url := os.Getenv("NATS_URL"); url != "" {
-		return url
-	}
-	return "nats://localhost:4222"
+func admissionNATSClients(t *testing.T) (*natsclient.Client, *rawnats.Conn) {
+	t.Helper()
+	url, fixture := natstest.StartBroker(t)
+	natstest.SetControlPlaneEnv(t, fixture)
+	t.Setenv("NATS_URL", url)
+	return natstest.ConnectRole(t, url, fixture, natstest.ServiceControlPlane),
+		natstest.SDK(t, url, fixture, natstest.ServiceMediaPlane)
 }
 
 func TestActivatedAdmissionReleasesInitialFenceBeforePrepareAndRetainsReservation(t *testing.T) {
-	// First, so the helper separates a refused URL, which fails, from an outage.
-	control := natstest.Connect(t, admissionNATSTestURL())
-	bus, err := rawnats.Connect(admissionNATSTestURL())
-	if err != nil {
-		natstest.Unavailable(t, "the raw connection failed")
-	}
-	t.Cleanup(func() { bus.Close() })
+	control, bus := admissionNATSClients(t)
 	db, _ := dbtest.SetupTestDB(t)
 	redisClient := redistest.Client(t)
 	owner, member := dbtest.CreateUser(t, db), dbtest.CreateUser(t, db)
@@ -141,20 +137,14 @@ func exerciseActivatedAdmissionMutation(
 	mutate func(*sql.DB, uuid.UUID, uuid.UUID, uuid.UUID, string, string) error,
 ) (int, string) {
 	t.Helper()
-	// First, so the helper separates a refused URL, which fails, from an outage.
-	control := natstest.Connect(t, admissionNATSTestURL())
-	bus, err := rawnats.Connect(admissionNATSTestURL())
-	if err != nil {
-		natstest.Unavailable(t, "the raw connection failed")
-	}
-	t.Cleanup(func() { bus.Close() })
+	control, bus := admissionNATSClients(t)
 	db, _ := dbtest.SetupTestDB(t)
 	redisClient := redistest.Client(t)
 	owner, member := dbtest.CreateUser(t, db), dbtest.CreateUser(t, db)
 	serverID, channelID, roleID := uuid.New(), uuid.New(), uuid.New()
 	require.NoError(t, insertPendingAdmissionJoinFixture(db, owner, member, serverID, channelID, roleID))
 	admissionID, socketID := uuid.NewString(), "mutation-socket"
-	_, err = db.Exec(`INSERT INTO voice_pending_admissions (channel_id,user_id,admission_id,socket_id,expires_at) VALUES ($1,$2,$3,$4,clock_timestamp()+INTERVAL '30 seconds')`, channelID, member, admissionID, socketID)
+	_, err := db.Exec(`INSERT INTO voice_pending_admissions (channel_id,user_id,admission_id,socket_id,expires_at) VALUES ($1,$2,$3,$4,clock_timestamp()+INTERVAL '30 seconds')`, channelID, member, admissionID, socketID)
 	require.NoError(t, err)
 	prepared := make(chan *rawnats.Msg, 1)
 	sub, err := bus.Subscribe(voiceAdmissionActivationSubject, func(msg *rawnats.Msg) { prepared <- msg })

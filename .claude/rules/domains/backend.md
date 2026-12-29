@@ -19,6 +19,13 @@ paths:
 - Preserve APIs, WebSocket events and payload fields consumed by current Stable, the previous released minor line or the active next-minor/major Pilot line. Pilot-only server behavior requires an explicit capability or feature flag enabled only for a negotiated supporting client; add a flag with its first feature, not a new framework. The repo admin/release owner closes Pilot when its base ships Stable. See the release compatibility policy.
 - Keep `clientversion.Parse`, `Version` and `Compare` stable-only; configured `CLIENT_MIN_VERSION` and capability floors remain strict stable versions. Parse supplied client declarations with `ParseClient`, accepting only stable or validated `X.Y.0-pilot.N` and comparing Pilot's stable base for admission. Do not use this normalization for update selection or entitlement. Preserve full Pilot declarations on the wire and verify HTTP plus both WebSocket authentication paths when changing floors.
 
+## Negotiated collection endpoints
+
+- **Keep legacy list responses unless the caller explicitly sends `page=v1`.** A negotiated list accepts one `limit` (1–100; emoji identity pages 1–20) and one sealed `cursor`; reject duplicate, malformed, oversized, wrong-scope, or unnegotiated cursor/view/filter parameters with `400 {"error":"Invalid collection page","code":"invalid_page"}`. Bind each cursor to its route, authenticated viewer, real parent and every effective filter. Never accept a client-selected deployment or enforcement switch.
+- **Authorize first; bound the result second.** Retain the handler's established identity, authority, visibility and lifecycle checks, then query in deterministic keyset order with one extra row. `collection.Page.Render` owns the 256 KiB body cap and `next_cursor`; callers must pass typed sort keys and return a 500 if a query scan or render fails. Do not turn a response-size split into a partial authorization result.
+- **New count quotas are deployment-gated.** `collection.Enforce` gates only new count limits; when it is false, legacy write behavior remains complete. Authorized capacity refusals are `409` with `code: collection_limit`, `collection`, and `limit`; do not identify another user's membership or usage. There is no active-ban quota and no per-person group-membership quota.
+- **Reactions have two explicit representations.** Legacy summaries retain their existing `users`; negotiated `page=v1` summaries contain at most 20 identities with exact `emoji`, `count`, `me`, and custom metadata, never inline reactor names. Reactors are an on-demand, separately cursor-bound `view=users&emoji=...` traversal.
+
 ## Error Handling
 - Every error MUST be checked. `errcheck` (configured in `services/control-plane/.golangci.yml`, the repo's only golangci-lint config) flags **unassigned** error returns — but with default settings it honors explicit `_` blank-discards, so `_ = h.db.Exec(...)` and `_, _ = h.db.Exec(...)` patterns pass `errcheck` while still violating this rule. Such silent discards are caught by review (`@silent-failure-hunter` agent + human reviewers), not by the linter.
 - Wrap errors with context: `fmt.Errorf("operation: %w", err)`
@@ -99,8 +106,24 @@ before 000195) keeps the fail-closed eject. A replay whose clamped stamp is
 later than the row's still advances `lifecycle_event_at` and so renews the
 lease, exactly as a heartbeat does; that is accepted. The rule
 depends on every `voice_participants` deleter holding the per-user lifecycle
-lock. It does not cover the refresh-only path (`refreshOnlyJoined`), which
-still consumes and still ejects a duplicate.
+lock. On the refresh-only path (`refreshOnlyJoined`), store the admission
+and socket on both insert and update. A duplicate requires the previous
+row to match the media boot, admission and socket. A new join must still
+consume its own reservation in the same transaction.
+
+Each control-plane replica delivers terminal roster updates to its own
+clients. A shared row deletion by one replica cannot clear the other hubs.
+For server rooms, reconcile a final explicit leave only for the same media
+boot. For DM summaries, only the replica claiming the exact current lease
+may clean up shared state. A peer waits for that call's guard to clear
+within the handler deadline, then verifies the call and conversation again.
+Previous-call proof lasts at most 90 seconds. A departed member needs
+server-recorded participation in that exact call. Replay a local roster
+clear with the ended call ID only when no pending call, live lease or
+participants remain. Verify the roster before local delivery, independently
+of whether history already exists, succeeds on retry or hits the storage
+quota. Test both concurrent and sequential delivery and verify that a
+replacement call survives.
 
 `voice_participants.lifecycle_event_at` is producer ordering evidence. The
 PostgreSQL-assigned `lifecycle_observed_at` is lease evidence for reconciliation.
@@ -383,6 +406,13 @@ before changing transaction order.
 The founders pricing terms say the price lock ends when an account is banned, or suspended or terminated for a breach of the terms. No such writer exists yet: age verification's disable is the only account disable, and billing does not read it. The account-key authority's operator `suspend` is a key state, not a platform ban; if it ever becomes the ban mechanism, this rule applies to it. The first change that bans, suspends or terminates an account for a breach must also cancel every Stripe subscription the user pays for, in the same change and with tests. Use a leased outbox like `billing_erasure_outbox` (migration 000182), so no Stripe call runs inside the user transaction.
 
 ## Auth & Security
+
+**Preserve sign-in diagnostics when removing logs.** Keep a failed dependency
+lookup distinguishable from an ordinary denial. For a login or passkey lookup
+fault, emit one restricted `dependency_unavailable` event with fixed fields.
+Keep missing accounts on the denial path. Verify both responses and event
+counts in tests. Keep raw errors and request data out of logs, even when the
+restricted writer is unavailable.
 
 **Password-login fallback integrity.** `users.PatchSecurity` and
 `users.DeleteSSOIdentity` serialize fallback decisions on the same users row.
@@ -1400,3 +1430,19 @@ The transitive Go module graph in `services/control-plane` is refreshed by a wee
 **Supply-chain IOC cadence:** `refresh-ioc-list.yml` runs DAILY (09:00 UTC) — threat-intel freshness is an active-defense posture decoupled from the weekly-deps window. The workflow is data-deterministic, opens no PR for unchanged CSV data, and requests auto-merge only after the IOC refresh guard verifies provenance, diff size, sorting/dedupe, and lockfile-clean additions. Guard failures ping `@Concord-Voice/security` and remain human-reviewed.
 
 Why the flush exists: without it, indirect Go modules in `services/control-plane` accumulate available updates between direct-dependency bumps.
+
+
+## Channel visibility: one predicate, filtered fan-out
+
+- `internal/rbac/channelperm` is the single source of truth for channel permission bits, the channel-type-to-view-bit mapping (`text`, `bulletin` → `ViewTextChannels`; `voice` → `ViewVoiceChannels`), `ExpandedChannelDenySQL`, and the SQL viewer queries (`FilterUsers`, `AllViewers`, `VisibleChannels`). It is a leaf package importing only stdlib and `github.com/lib/pq`.
+- Unknown channel types fail closed everywhere, including for server owners and administrators. Keep `c.type IN ('text', 'bulletin', 'voice') AND p.type IN ('text', 'bulletin', 'voice')` outside owner/admin/override disjunctions.
+- Always test permission bits individually (or require equality `(effective & mask) = mask` in SQL). Never pass an OR-ed mask to `Permission.Has`.
+- Never send channel-scoped events (`channel_created`, `channel_updated`, `channel_deleted`, `channels_reordered`, `key_revocation`, `key_needed`) through unfiltered `BroadcastToServer`, `BroadcastToServerContext`, or `BroadcastToServerAndPrune`. `internal/websocket/server_broadcast_allowlist_test.go` enforces this statically.
+
+## RBAC conferral, generation fencing, and shared write locks
+
+- **Conferral at every scope:** Role assignment must check server, channel, and category ALLOW overrides; role unassignment and deletion must check lifted channel and category DENY overrides; syncing, moving, or reordering a channel into a synced category must check copied category ALLOW overrides against the actor's effective permissions. Keep pre-checks in parity with in-transaction guards so denied requests never call `PrepareCapture`.
+- **Permission-input writers:** Call `Resolver.PublishPermissionInputChange` after every committed (or ambiguously committed) write to `roles`, `member_roles`, `server_members` (membership rows), `channel_permission_overrides`, `category_permission_overrides`, or `servers.owner_id`. `TestPermissionInputWriters_Registry` enforces registration of both function-level and package-level SQL statements. Do not add direct `PermissionCache.Invalidate*` or unguarded `Bump*` calls.
+- **MFA grace isolation:** Step-up grace generations use `permgen:mu:` / `permgen:ms:`, separate from permission-cache generations `permgen:u:` / `permgen:s:`.
+- **Shared advisory lock:** Use `rbac.WithServerAuthorizedWriteTx` (and never call `LockServerVisibilityCaptureShared` elsewhere — enforced within `internal/rbac` by `TestSharedLockCallers_Allowlist`) for concurrent server-scoped writes that need in-tx credential-epoch and permission re-checks. It does **not** serialize against the MFA enforcement toggle (`servers FOR NO KEY UPDATE`).
+- **Voice capture chunking:** `voicepresence` captures occupied voice channels in 64-channel chunks (up to 8 chunks / 512 channels) using `channelperm.FilterUsersByChannels`. `rbac.MaxChannelAuthorityChannels` is 500.

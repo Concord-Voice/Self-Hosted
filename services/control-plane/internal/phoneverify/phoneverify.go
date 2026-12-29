@@ -93,6 +93,16 @@ type Rejection struct {
 	Code   int
 }
 
+// Known reports whether the provider code and classification are an exact
+// pair from the Start allowlist, including for alternate Provider implementations.
+func (r *Rejection) Known() bool {
+	if r == nil {
+		return false
+	}
+	reason, ok := startRejections[r.Code]
+	return ok && reason == r.Reason
+}
+
 func (*Rejection) Error() string { return ErrRejected.Error() }
 
 // Unwrap keeps errors.Is(err, ErrRejected) true.

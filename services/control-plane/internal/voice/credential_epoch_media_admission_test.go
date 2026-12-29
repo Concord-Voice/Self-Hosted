@@ -10,7 +10,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -99,7 +98,7 @@ func TestVoiceNATSEffectRejectsModeratorDemotedAfterPreflight(t *testing.T) {
 	_, err := ts.DB.Exec(`INSERT INTO voice_participants (channel_id, user_id) VALUES ($1, $2)`, channelID, target.ID)
 	require.NoError(t, err)
 	seedOutboxVoiceSession(t, ts, channelID, target.ID)
-	observer := natstest.Connect(t, natsTestURL())
+	observer := connectMediaPlaneNATS(t)
 	delivered := make(chan struct{}, 1)
 	_, err = observer.Subscribe("voice.user_mute", func([]byte) { delivered <- struct{}{} })
 	require.NoError(t, err)

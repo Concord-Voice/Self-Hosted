@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
@@ -28,9 +29,9 @@ func TestGraceRecovery_BenignRotationRaceRecovers(t *testing.T) {
 	// Replay the source within the 30s grace window, same client → recovers.
 	w = doRefreshWithMachineID(ts, refreshToken, "", "")
 	require.Equal(t, http.StatusOK, w.Code, "in-grace replay should recover the session")
-	graceLog := findLogLine(logs.String(), "Refresh token replay within grace period, recovering session")
-	require.NotEmpty(t, graceLog)
-	assert.NotContains(t, graceLog, "192.0.2.1")
+	logOutput := logs.String()
+	assertNoRoutineAuthLogFields(t, logOutput, userID, refreshToken, "192.0.2.1")
+	assert.False(t, strings.Contains(logOutput, "Refresh token replay within grace period, recovering session"))
 
 	// Exactly one live token remains (the fresh re-mint).
 	var live int

@@ -9,8 +9,9 @@ package auth_test
 //
 // If this test breaks, EITHER:
 //   (a) Real fix needed: a new log call was added that emits a forbidden
-//       field. Remove the field; add `request_id` if correlation is needed
-//       (use middleware.RequestIDContextKey).
+//       field. Remove the field; retain the existing closed security event if
+//       a security decision needs correlation. Do not add request-derived
+//       correlation to routine output.
 //   (b) Test calibration: the AST detection patterns need to expand to
 //       cover a new variant. Update forbiddenFieldName/forbiddenValueShape
 //       below and document the new variant in the spec at

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,7 +17,6 @@ import (
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -27,13 +25,6 @@ import (
 )
 
 var errVoiceEffectCommitAcknowledgementLost = errors.New("injected voice effect commit acknowledgement lost")
-
-func commitEffectNATSURL() string {
-	if url := os.Getenv("NATS_URL"); url != "" {
-		return url
-	}
-	return "nats://localhost:4222"
-}
 
 func newCommitFailureVoiceEffectHandler(
 	t *testing.T, db *sql.DB, redisClient *redis.Client, effects *atomic.Int32,
@@ -195,13 +186,12 @@ func TestServerMove_AmbiguousTemporaryGrantCommitSuppressesSignal(t *testing.T) 
 
 	var effects atomic.Int32
 	h := newCommitFailureVoiceEffectHandler(t, db, redisClient, &effects)
-	publisher := natstest.Connect(t, commitEffectNATSURL())
+	publisher, observer := authenticatedVoiceNATSClients(t)
 	t.Cleanup(func() {
 		if closeErr := publisher.Close(); closeErr != nil {
 			t.Errorf("close NATS publisher: %v", closeErr)
 		}
 	})
-	observer := natstest.Connect(t, commitEffectNATSURL())
 	t.Cleanup(func() {
 		if closeErr := observer.Close(); closeErr != nil {
 			t.Errorf("close NATS observer: %v", closeErr)

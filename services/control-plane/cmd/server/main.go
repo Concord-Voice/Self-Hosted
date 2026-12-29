@@ -51,6 +51,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/updates"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/busmac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
@@ -123,6 +124,12 @@ func dispatchControlPlaneSubcommandWithRunners(
 	}
 }
 
+// configureGinMode keeps Gin's framework diagnostics out of every launched
+// control plane. Application logging remains environment-specific in pkg/logger.
+func configureGinMode() {
+	gin.SetMode(gin.ReleaseMode)
+}
+
 func main() {
 	// Maintenance subcommands are dispatched before ordinary configuration or
 	// serving dependencies are initialized.
@@ -140,6 +147,13 @@ func runControlPlane() (runErr error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
+	}
+	cfg.BusMAC, err = busmac.ParseKeyring(os.Getenv("BUS_MAC_KEYRING"))
+	if err != nil {
+		return fmt.Errorf("configure BUS_MAC_KEYRING: %w", err)
+	}
+	if err := natsclient.ValidateEnvironment(cfg.NATSUrl, natsclient.IdentityControlPlane); err != nil {
+		return fmt.Errorf("configure NATS identity: %w", err)
 	}
 	// Parsed before the database opens, so an invalid value stops startup
 	// without a connection.
@@ -306,10 +320,7 @@ func runControlPlane() (runErr error) {
 	)
 	purgeEngine := purge.NewEngine(db, log, purgeReaper, cfg.PurgeMaxBatch)
 
-	// Set Gin mode
-	if cfg.Environment == "production" {
-		gin.SetMode(gin.ReleaseMode)
-	}
+	configureGinMode()
 
 	// Initialize hot-reloadable SPA config (reads mounted spa.env when SPA_CONFIG_FILE is set)
 	liveSpa := config.NewLiveSpaConfig(cfg, cfg.SpaConfigFile, 30*time.Second)
@@ -590,6 +601,7 @@ func runControlPlane() (runErr error) {
 		WriteTimeout:   15 * time.Second,
 		IdleTimeout:    60 * time.Second,
 		MaxHeaderBytes: 1 << 20, // 1 MB
+		ErrorLog:       newHTTPServerDiagnosticLogger(log),
 	}
 
 	var adminMetricsReaderRuntime *adminOpsMetricsReaderRuntime

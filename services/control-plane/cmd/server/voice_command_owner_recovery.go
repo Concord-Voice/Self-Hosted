@@ -190,6 +190,16 @@ func recoverVoiceCommandOwner(ctx context.Context, db *sql.DB, url string, optio
 			returnErr = errors.Join(returnErr, errors.New("close voice command recovery broker failed"))
 		}
 	}()
+	return verifyAndRecoverVoiceOwner(ctx, client, receipt, options)
+}
+
+type voiceOwnerRecoveryClient interface {
+	Verify(context.Context, voicecommand.TransportReceipt) error
+	RecoverVoiceCommandOwner(context.Context, uint64, uuid.UUID, ...voicecommand.TransportReceipt) error
+}
+
+// Verification and the owner CAS must use the same committed SQL receipt.
+func verifyAndRecoverVoiceOwner(ctx context.Context, client voiceOwnerRecoveryClient, receipt voicecommand.TransportReceipt, options voiceCommandOwnerRecoveryOptions) error {
 	if err := client.Verify(ctx, receipt); err != nil {
 		return err
 	}

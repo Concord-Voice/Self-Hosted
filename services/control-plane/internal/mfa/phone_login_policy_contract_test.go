@@ -3,15 +3,19 @@ package mfa
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -158,6 +162,77 @@ func TestPhoneLoginPolicyContractVisibilityAndFactorReads(t *testing.T) {
 		nonPrimary, err := nilPhoneHandler.GetNonPrimaryLoginMethods(ctx, userID)
 		require.NoError(t, err)
 		assert.Empty(t, nonPrimary)
+	})
+}
+
+// Development cannot use an unconfigured SMTP service as an email-sign-in
+// delivery channel. These are direct policy reads: no request may acquire a
+// send claim or trigger an email delivery merely to decide method eligibility.
+func TestLoginMethodsRequireSMTPForEmailSignInOutsideTest(t *testing.T) {
+	db, handler, operations, userID := newPhoneLoginPolicyFixture(t)
+	ctx := t.Context()
+	handler.environment = "development"
+
+	t.Run("standalone email unavailable does not downgrade to password only", func(t *testing.T) {
+		_, err := db.Exec(`UPDATE users SET mfa_methods = ARRAY['email']::text[], email_phone_hardened = FALSE WHERE id = $1`, userID)
+		require.NoError(t, err)
+
+		methods, err := handler.GetLoginMethods(ctx, userID)
+
+		require.ErrorIs(t, err, auth.ErrMFAProofUnavailable)
+		assert.Nil(t, methods)
+	})
+
+	t.Run("standalone keeps independent eligible method", func(t *testing.T) {
+		_, err := db.Exec(`UPDATE users SET mfa_methods = ARRAY['email','totp']::text[], email_phone_hardened = FALSE WHERE id = $1`, userID)
+		require.NoError(t, err)
+
+		methods, err := handler.GetLoginMethods(ctx, userID)
+
+		require.NoError(t, err)
+		assert.Equal(t, []string{"totp"}, methods)
+	})
+
+	seedPolicyPhoneFactor(t, db, operations, userID, true)
+	mini := miniredis.RunT(t)
+	redisClient := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { require.NoError(t, redisClient.Close()) })
+	handler.redis = redisClient
+	require.NoError(t, redisClient.Set(ctx, fmt.Sprintf(redisKeyEmailSmsEnabledEmail, userID), "1", 0).Err())
+
+	t.Run("paired unavailable does not downgrade to password only", func(t *testing.T) {
+		_, err := db.Exec(`UPDATE users SET mfa_methods = ARRAY['email']::text[], email_phone_hardened = TRUE WHERE id = $1`, userID)
+		require.NoError(t, err)
+
+		methods, err := handler.GetPrimaryLoginMethods(ctx, userID)
+
+		require.ErrorIs(t, err, auth.ErrMFAProofUnavailable)
+		assert.Nil(t, methods)
+	})
+
+	t.Run("paired keeps independent eligible method", func(t *testing.T) {
+		_, err := db.Exec(`UPDATE users SET mfa_methods = ARRAY['email','totp']::text[], email_phone_hardened = TRUE WHERE id = $1`, userID)
+		require.NoError(t, err)
+
+		methods, err := handler.GetPrimaryLoginMethods(ctx, userID)
+
+		require.NoError(t, err)
+		assert.Equal(t, []string{"totp"}, methods)
+	})
+
+	t.Run("configured SMTP admits paired method without delivery", func(t *testing.T) {
+		handler.SetEmailService(email.NewService(&config.Config{
+			Environment: "development", SMTPHost: "127.0.0.1", SMTPPort: 1, SMTPFrom: "noreply@example.test",
+		}, logger.New("test")))
+		_, err := db.Exec(`UPDATE users SET mfa_methods = ARRAY['email']::text[], email_phone_hardened = TRUE WHERE id = $1`, userID)
+		require.NoError(t, err)
+
+		methods, err := handler.GetPrimaryLoginMethods(ctx, userID)
+
+		require.NoError(t, err)
+		assert.Equal(t, []string{"email_phone"}, methods)
+		assert.Equal(t, []string{fmt.Sprintf(redisKeyEmailSmsEnabledEmail, userID)}, mini.DB(0).Keys(),
+			"eligibility must neither acquire a send claim nor store a code")
 	})
 }
 

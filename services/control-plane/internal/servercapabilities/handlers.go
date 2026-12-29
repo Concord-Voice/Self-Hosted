@@ -24,13 +24,19 @@ const (
 
 // Handler serves GET /api/v1/server/capabilities.
 type Handler struct {
-	cfg *config.Config
+	cfg               *config.Config
+	collectionPagesV1 bool
 	// Set by the router to mirror the exact condition under which the chunked
 	// upload session routes are registered. See SetChunkedAttachmentUpload.
 	chunkedAttachmentUpload bool
 	// Set by the router from the dangerous-action boot guard's own predicate.
 	// See SetMFAEnforcedDangerousActions.
 	mfaEnforcedDangerousActions bool
+	// memberManagement is the version of the member-management reader routes
+	// proven usable by the router. Zero omits the feature for an older or
+	// partially migrated deployment; pruning availability travels per basis in
+	// the management response.
+	memberManagement int
 }
 
 // NewHandler creates a capabilities handler. No logger: the handler is a pure
@@ -38,6 +44,9 @@ type Handler struct {
 func NewHandler(cfg *config.Config) *Handler {
 	return &Handler{cfg: cfg}
 }
+
+// SetCollectionPagesV1 enables discovery only when this router can read and issue cursors.
+func (h *Handler) SetCollectionPagesV1(available bool) { h.collectionPagesV1 = available }
 
 // SetChunkedAttachmentUpload records whether the chunked upload session routes
 // are actually reachable on this deployment. It is a setter rather than a
@@ -69,6 +78,13 @@ func (h *Handler) SetChunkedAttachmentUpload(v bool) {
 // believe the toggle protects anything, so it says nothing it has not proved.
 func (h *Handler) SetMFAEnforcedDangerousActions(v bool) {
 	h.mfaEnforcedDangerousActions = v
+}
+
+// SetMemberManagement records the version of the member-management surface
+// that this process can serve. Zero deliberately omits the capability; pruning
+// remains independently gated by the management response's prune_bases.
+func (h *Handler) SetMemberManagement(version int) {
+	h.memberManagement = version
 }
 
 // ServerInfo identifies the server and its deployment type.
@@ -109,11 +125,15 @@ type PhoneMFAInfo struct {
 
 // FeaturesInfo advertises the feature surface the client clamps to.
 type FeaturesInfo struct {
+	CollectionPagesV1        bool   `json:"collectionPagesV1"`
 	VoiceTiersSupported      bool   `json:"voiceTiersSupported"`
 	E2EEEnforcedEverywhere   bool   `json:"e2eeEnforcedEverywhere"`
 	MaxMembersPerServer      int    `json:"maxMembersPerServer"`
 	EntitlementMode          string `json:"entitlementMode"`
 	ActivityHistorySupported *bool  `json:"activityHistorySupported,omitempty"`
+	// MemberManagement is the version of the server member-management API.
+	// Omission is reserved for older deployments that cannot serve its routes.
+	MemberManagement int `json:"memberManagement,omitempty"`
 	// Whether the chunked attachment upload session (#2157 PR 2) is reachable.
 	// NOT omitempty: an explicit false is the useful answer for a deployment
 	// without object storage, and a client that fails closed on a missing field
@@ -150,6 +170,19 @@ type FeaturesInfo struct {
 	// is reachable on this build. Always true; NOT omitempty, so a client reads
 	// its absence as an older server without the directory and hides Airspace.
 	AirspaceSupported bool `json:"airspaceSupported"`
+	// AccountErasureHistory deliberately remains disabled until the complete
+	// reader, worker, recovery, and operator contract has been deployed and
+	// independently qualified. It is an explicit false rather than omission so
+	// a client never mistakes a partially upgraded server for a safe endpoint.
+	AccountErasureHistory AccountErasureHistoryInfo `json:"accountErasureHistory"`
+}
+
+// AccountErasureHistoryInfo is the public, deployment-wide V2 erasure hint.
+// It never contains per-account eligibility; only the authenticated preview
+// can decide whether a particular account may enter the workflow.
+type AccountErasureHistoryInfo struct {
+	Version int  `json:"version"`
+	Enabled bool `json:"enabled"`
 }
 
 // Response is the payload for GET /api/v1/server/capabilities. The schema is
@@ -240,11 +273,13 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			SAMLEnabled:               false,
 		},
 		Features: FeaturesInfo{
+			CollectionPagesV1:               h.collectionPagesV1,
 			VoiceTiersSupported:             instanceType == config.InstanceTypeSaaS,
 			E2EEEnforcedEverywhere:          true,
 			MaxMembersPerServer:             maxMembersPerServer,
 			EntitlementMode:                 entitlementMode,
 			ActivityHistorySupported:        activityHistorySupported(h.cfg),
+			MemberManagement:                h.memberManagement,
 			ChunkedAttachmentUpload:         h.chunkedAttachmentUpload,
 			PurgeKeepsPinned:                true,
 			ExpirationPinnedPolicySupported: true,
@@ -253,6 +288,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			LinkPreviewPolicySync:           true,
 			VanityInvitesSupported:          true,
 			AirspaceSupported:               true,
+			AccountErasureHistory:           AccountErasureHistoryInfo{Version: 2, Enabled: false},
 		},
 		PolicyVersion:      policyVersion,
 		CustomizedSettings: customizedSettings(h.cfg),

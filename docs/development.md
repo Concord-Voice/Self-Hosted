@@ -45,100 +45,39 @@ git clone <repository-url>
 cd concord
 ```
 
-### 2. Start Infrastructure Services
+### 2. Start the development stack
 
-Start PostgreSQL, Redis, and NATS using Docker Compose:
-
-> **Pass both `-f` flags every time.** `docker-compose.dev.yml` carries the
-> `name: concordvoice-dev` project key. Omit it and Compose falls back to the
-> directory name, splitting the stack across two projects — `./scripts/concord-dev.sh`
-> then sees only half of it, and its `down` orphans the rest.
+From the repository root run the development wrapper. It starts the dependencies and the native control and media processes.
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis nats
-```
-
-Check their status:
-
-```bash
+./scripts/concord-dev.sh up --skip-client
 ./scripts/concord-dev.sh status
 ```
 
-You should see `concordvoice-postgres`, `concordvoice-redis`, and `concordvoice-nats` running.
+The wrapper generates a private CA, a server certificate, three client identities and a bus keyring under the ignored `.dev/nats/` directory. Repeating the command reuses the fixture. Keep it local and out of installation archives. The development overlay publishes only the client listener on `127.0.0.1:4222`. Monitoring stays inside the broker container.
 
-### 3. Set Up Control Plane (Go)
+### 3. Control plane
 
-```bash
-cd services/control-plane
+The wrapper sets the control-plane identity and connects to `tls://127.0.0.1:4222`. The service listens on `http://localhost:8080`. Check the running service with `curl http://localhost:8080/health`.
 
-# Install Go dependencies
-go mod download
+For Go integration tests, select the generated fixture with `NATS_TEST_FIXTURE_DIR` and use the control-plane environment below. Tests that start their own broker use the same policy with isolated ports and storage.
 
-# Create .env file. ENVIRONMENT is required: unset means production, whose
-# checks refuse the development defaults below.
-cat > .env << EOF
-ENVIRONMENT=development
-DATABASE_URL=postgres://concord:concord_dev_password@localhost:5432/concord?sslmode=disable
-REDIS_URL=redis://:concord_dev_redis@localhost:6379
-JWT_SECRET=dev_jwt_secret_change_in_production
-PORT=8080
-EOF
+### 4. Media plane
 
-# Run the service
-go run cmd/server/main.go
-```
+The wrapper starts the media plane with its own NKey and certificate. Check it with `curl http://localhost:3000/health`. If installing dependencies manually, run `MEDIASOUP_SKIP_WORKER_PREBUILT_DOWNLOAD=true npm install` in `services/media-plane`. Set `ANNOUNCED_IP` to a reachable address when testing with clients on another host. Match the local development range of UDP ports 40000 through 40099 to avoid the coturn relay range.
 
-The control plane starts on `http://localhost:8080`.
-
-Test it:
-```bash
-curl http://localhost:8080/health
-# Should return: {"service":"control-plane","status":"healthy"}
-```
-
-### 4. Set Up Media Plane (Node.js)
-
-In a new terminal:
+For a standalone service or test shell, first prepare the fixture with the wrapper. From the repository root select the role for that process. Use `media-plane` in a separate shell for the media service. Avoid shell tracing and do not print the environment.
 
 ```bash
-cd services/media-plane
-
-# Install dependencies (compiles the mediasoup worker from source)
-MEDIASOUP_SKIP_WORKER_PREBUILT_DOWNLOAD=true npm install
-
-# Create .env file (optional)
-cat > .env << EOF
-PORT=3000
-# The address mediasoup ADVERTISES in ICE candidates; the RTC sockets always
-# bind 0.0.0.0 regardless. 127.0.0.1 is correct ONLY where every peer reaches
-# the media plane over loopback -- i.e. the clients run on this same machine.
-# Anywhere else it makes media fail silently. Set it to the address your
-# clients actually reach this host on.
-#
-# Left unset, the media plane warns at startup and lists the routable IPv4
-# addresses it can see. It stays quiet when there are none to list (a
-# loopback-only container, an IPv6-only host, or link-local addresses only),
-# so no warning is not the same as a correct setting.
-ANNOUNCED_IP=
-# The code default is 40000-49999 and its width is deliberate (it is the
-# envelope the production firewall opens and ADR-0042 allocates inside). This
-# block runs the media plane directly on the host, where that full range
-# overlaps coturn's published 49152-49252/udp -- not fatal, coturn binds first
-# and mediasoup retries, but it wastes binds. Match dev compose instead.
-RTC_MIN_PORT=40000
-RTC_MAX_PORT=40099
-EOF
-
-# Run the service
-npm run dev
-```
-
-The media plane starts on `http://localhost:3000`.
-
-Test it:
-```bash
-curl http://localhost:3000/health
-# Should return: {"service":"media-plane","status":"healthy"}
+role=control-plane
+export NATS_TEST_FIXTURE_DIR="$PWD/.dev/nats"
+export NATS_URL=tls://127.0.0.1:4222
+export NATS_TLS_CA_FILE="$NATS_TEST_FIXTURE_DIR/ca/ca.crt"
+export NATS_TLS_CERT_FILE="$NATS_TEST_FIXTURE_DIR/$role/cert.pem"
+export NATS_TLS_KEY_FILE="$NATS_TEST_FIXTURE_DIR/$role/key.pem"
+NATS_NKEY_SEED="$(cat "$NATS_TEST_FIXTURE_DIR/$role/nkey.seed")"
+BUS_MAC_KEYRING="$(cat "$NATS_TEST_FIXTURE_DIR/bus_mac_keyring")"
+export NATS_NKEY_SEED BUS_MAC_KEYRING
 ```
 
 ### 5. Set Up Desktop Client
@@ -599,6 +538,68 @@ docker exec -it concordvoice-redis redis-cli FLUSHALL
 ./scripts/concord-dev.sh logs docker redis
 ```
 
+### Control-plane logging and email sign-in
+
+The #865 logging contract supports route-level failure and latency investigation.
+Its routine completion record has only a UTC minute, the fixed `INFO` level
+and `HTTP Request` label, a route template or `<unmatched>`, a status class
+and a latency bucket. Login, origin refusal and rate-limit investigation
+uses the authorized security-event and purpose-specific control paths.
+The routine record includes no address, user, request ID, exact status or
+raw server error.
+
+For a local email-sign-in exercise, configure a local SMTP test mailbox through
+`SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD` and `SMTP_FROM`, then
+verify delivery there. Do not use ordinary development output as a code-delivery
+channel. The isolated code fixture is only for `ENVIRONMENT=test`. Unavailable
+SMTP in a sign-in path must fail closed. Email-provider migration belongs to
+[#617](https://github.com/Concord-Voice/Self-Hosted/issues/617). Phone-MFA activation
+follows its own approved rollout.
+
+For a browser-origin refusal, inspect `ADMIN_WEBAUTHN_RP_ORIGINS` for admin
+routes. Inspect `ALLOWED_ORIGINS` for the user-facing CORS allowlist. Inspect
+the separate `WebClientOrigins` route-subset policy gate for a configured web
+client origin. Confirm the relevant setting and response status without copying
+request or user data into notes.
+
+Self-Hosted refuses Apple SSO before it invokes the broker. Shared source in a
+Hosted deployment with Apple SSO enabled retains the #972 once-per-success `sso
+audit` record with fixed `event=apple_client_secret_minted`, fixed rollback
+warning and a coarse UTC minute. It excludes state and IP digests and raw errors.
+This separate operational signal adds no request-completion field and makes no
+dedicated-writer claim. Check consumer parity, sink access and expiry before
+rollout.
+
+Phone diagnostics on ordinary output add only a fixed failure class to
+the logger envelope. Test both restricted files independently of stdout.
+`phone-refusal.jsonl` carries `time`, `failure_class=phone_provider_rejected`,
+closed `route` and `reason`, and matching numeric `provider_code`.
+`phone-dispatch.jsonl` carries `time`, `failure_class=phone_dispatch_permit_finish`,
+one-use `dispatch_id` and original permit `revision`. Capture the original
+UTC time for each record. Check that only failed terminal cleanup leaves
+sender proof, and that an unavailable sink emits the fixed
+`phone_dispatch_evidence_unavailable` class without a fallback copy.
+Use synthetic inputs. Never test a live recipient.
+
+Provision both streams through the existing `selfhost-security-event-logging.sh`
+control with the control-plane directory at `2710 root:10001` and active files
+at `0620 root:10001`. The dedicated one-minute timer drives daily `ifempty`
+rotation with `maxsize 19M`, five archives, and `maxage 6`. Archives are
+`0600 root:root`. The writer refuses an append above 20 MiB. Disabled phone
+MFA adds no startup dependency.
+Before rollout, validate every consumer sees the same protected stream rules,
+then exercise refusal and terminal cleanup paths without raw output or log
+forwarding. Keep dispatch closed during rollback. Isolate older
+replicas and their output before reverting. Follow the [runbook](runbooks/phone-mfa.md#restricted-dispatch-evidence). Verify source behavior
+separately from installed permissions, rotation, readers, copies, and disposal.
+
+Source and deployment verification are separate evidence. Before treating a sink as safe, generate synthetic
+success, refusal and failure traffic and inspect the control-plane writer,
+container runtime, journal, forwarder, alert and export destinations. If a sink
+still carries removed fields or fails delivery, contain or repair it before
+rollout. A binary rollback may restore old fields, so restrict forwarding and
+access first, record the exposure window and recheck the destinations afterward.
+
 ### Port Conflicts
 
 If ports are in use:
@@ -631,10 +632,14 @@ directory belong to the intended service.
 | `DATABASE_URL` | (see above) | PostgreSQL connection |
 | `REDIS_URL` | `redis://:concord_dev_redis@localhost:6379` | Redis connection. Compose starts Redis with `--requirepass "$REDIS_PASSWORD"`, so the URL must carry that password (repo-root `.env`); an uncredentialed URL fails every Redis call with `NOAUTH` |
 | `JWT_SECRET` | (dev secret) | JWT signing key |
+| `COLLECTION_LIMITS_ENABLED` | `false` | Enables server-side write limits for selected collections. Paged reads use explicit `page=v1` negotiation and work independently of this flag. Before enabling it, run the [collection preflight](runbooks/collection-pagination-preflight.sql) and verify that supported clients handle cursors and legacy fallback. |
 | `INSTANCE_TYPE` | `saas` | Deployment/entitlement mode (`saas` or `self-hosted`) |
 | `RECOVERY_LEGACY_CODE` | `true` | `false` stops issuing and accepting the deprecated 6-digit email recovery code; recovery emails then always carry a recovery key. Clients that cannot accept a key cannot recover by email while it is `false`. Turning it off needs no wait: the next key request replaces any live code. It takes any boolean spelling (`false`, `0`, `FALSE`, …); a value that is not a boolean stops the control plane at startup. |
 | `SERVER_VERSION` | `dev` | Advertised server version for capability discovery |
-| `NATS_URL` | `nats://localhost:4222` | NATS connection |
+| `NATS_URL` | required | The development wrapper sets `tls://127.0.0.1:4222`. Compose uses `tls://nats:4222`. |
+| `NATS_NKEY_SEED` | required | Service-specific user seed value |
+| `NATS_TLS_CA_FILE`, `NATS_TLS_CERT_FILE`, `NATS_TLS_KEY_FILE` | required | Internal CA and service leaf certificate and private key paths |
+| `BUS_MAC_KEYRING` | required | Dedicated lifecycle and tier-report authentication keys for the control and media planes |
 | `ACTIVITY_HISTORY_CLUSTER_ENABLED` | `false` | Global Activity History rollout gate. Keep false for ordinary development unless you test the guarded single-replica path |
 | `CONTROL_PLANE_REPLICA_COUNT` | unset (Compose: `1`) | Explicit control-plane replica contract. Since #2178 it is enforced **unconditionally at startup**, not only under the Activity History gate: any explicitly set value other than `1` fails `Load()` with a fatal error, on every environment. The WebSocket hub holds per-connection session state and channel interest maps in process memory, so a second replica silently drops cross-replica fanout. Horizontal scaling is tracked in #2757. Leaving it unset is fine — the guard only fires on an explicit value |
 | `ACTIVITY_HISTORY_OPERATOR_NAME` | empty | Self-host disclosure operator. Required before new Activity History opt-in becomes available (SaaS uses `Concord Voice LLC`) |
@@ -710,8 +715,8 @@ Staging and production deployments use these ports, with an nginx reverse proxy 
 | 5349 | TURN over TLS | Base coturn TLS listener |
 | 5433 | PostgreSQL replica | Read replica / hot standby failover |
 | 6380 | Redis Sentinel | Coordinates automatic primary failover |
-| 6222 | NATS cluster routing | Inter-node communication for multi-instance |
-| 8222 | NATS monitoring | HTTP monitoring/metrics endpoint |
+| 4222 | NATS client | TLS on development loopback only |
+| 8222 | NATS monitoring | Broker-container loopback only |
 
 ## Troubleshooting
 

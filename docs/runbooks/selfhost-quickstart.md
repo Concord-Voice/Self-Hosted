@@ -46,6 +46,8 @@ sudo ./infrastructure/deploy/selfhost-db-roles.sh init-secrets
 
 `up` refuses to start anything until the files exist, and prints the same command. Keep `/etc/concord-db/secrets` in your host backup. If it is lost while the database volume is kept, the command writes a new owner password that the existing database does not accept, and the migration step fails to log in.
 
+The authenticated broker requires Python 3, `flock` and OpenSSL with Ed25519 and P-256 support. Run the installer’s broker command as root to provision the internal CA and the three service identities. Run it again when `up` requests renewal. [Internal NATS credentials](self-hosted-tls.md#internal-nats-credentials) describes the key files and recovery procedure.
+
 ```sh
 ./infrastructure/deploy/concord-selfhost up
 ./infrastructure/deploy/concord-selfhost health
@@ -99,6 +101,44 @@ The acceptance run used bundled storage. If you choose your own S3-compatible st
 
 ## If a start fails partway
 
+### Check media startup
+
+When you run `concord-selfhost up` or restore a backup, the wrapper uses GNU Coreutils
+`timeout` to limit the media-plane Compose start to 300 seconds. It allows
+10 seconds for termination and up to 6 seconds for a status query.
+This limit applies to that start step. It excludes image builds, the rest
+of the restore and separate readiness checks. Docker can continue work after
+the client exits. Check the container state before you retry.
+
+On one Ubuntu 24.04 arm64 guest with four virtual CPUs and 8 GiB of RAM,
+Docker published the 2,000 UDP ports twice during one start. The container
+reached healthy status after 230 seconds with the userland proxy off.
+With the proxy enabled on a guest of the same size, the full range used
+about 4,000 Docker proxy processes. The guest ran out of memory. Linux
+stopped several processes, including PostgreSQL, MinIO and Docker Compose.
+These tests do not establish minimum host resources or call capacity.
+
+If several services restart during startup, check the kernel log for
+out-of-memory events with `sudo journalctl -k -b`. Check available memory
+and the health of PostgreSQL and MinIO before you retry the operation.
+A longer timeout cannot resolve a memory shortage.
+
+- **Created** means Docker has yet to start the process. Check available
+  memory, process limits, Docker logs and [port reservations](#reserve-the-media-and-turn-ports).
+  With the userland proxy enabled, publishing many ports can start many processes.
+- **Running** means the process started. Check media-plane logs and readiness.
+- **Exited** or **Restarting** means you should check application startup errors.
+- **Unavailable** means the wrapper could not confirm the state or UDP bindings.
+  Check the Docker service and access to its socket.
+
+The reported UDP range comes from the resolved Compose configuration. It does not
+prove that Docker finished binding the ports. Keep UDP 40000-41999 for media
+and UDP 49152-49252 for TURN. A test call with fewer ports does not establish
+capacity or a safe minimum for your host. Keep signaling on loopback and
+backing services private.
+
+### Recover from a partial start
+
 If `up` fails before the media plane finishes starting, the media plane can be left stopped or restarting. Then `stop` and a second `up` refuse with "media-plane lacks its exact retired association" or "media-plane has no retirement route". This guard protects voice enforcement, so do not work around it. Remove the containers, fix the cause (often the [port reservation](#reserve-the-media-and-turn-ports)), then start again:
 
 ```bash
@@ -109,6 +149,22 @@ If `up` fails before the media plane finishes starting, the media plane can be l
 `down` keeps your volumes, so no data is lost.
 
 ## Updating
+
+### Broker authentication
+
+When updating from a release that predates broker authentication, keep the pre-update backup and NATS volume copy. Use the **new release’s** printed root command to provision the credentials, then rerun `up`. The wrapper verifies the set before building. For rollback, use the previous release with its corresponding pre-update backup and volume copy. Rehearse the exact release pair on a disposable host.
+
+### Collection pagination and write limits
+
+New installations and upgrades default to `COLLECTION_LIMITS_ENABLED=false`. The installer writes this setting to the installation’s root configuration file. Both Compose configurations pass it to the control plane. A missing value also defaults to false. The server can advertise `features.collectionPagesV1` and serve paged reads while the write limits are off.
+
+Before migrations 000271 and 000272, run the [read-only storage checks](collection-pagination-preflight.sql) against the target database. Retain only the counts. The migrations preserve existing data and can skip an incompatible check. Verify both constraints after the upgrade. Resolve any skipped check with a reviewed, data-preserving migration before enabling limits.
+
+Leave the flag off until the operator has reviewed existing collection sizes, confirmed the workload and rollback budgets, and verified that all supported clients can page collections and move channel groups atomically. Enabling the flag on every control-plane instance limits growth to 20 distinct reactions per message, 100 permission targets per channel or category, and 500 channel groups per server. Active bans and the number of group conversations a person belongs to remain uncapped. The flag leaves group participant limits unchanged.
+
+To suspend enforcement, restore `false` in the installation’s root configuration file and recreate all control-plane instances with that configuration. This keeps paging and stored rows intact. Storage checks remain in effect.
+
+### Existing upgrade instructions
 
 The migration-bearing update from v0.3.0 and its paired backup and restore are unverified. Keep the existing deployment in place while you rehearse the exact version pair on a disposable host. See [self-host archive update and recovery](selfhost-archive-update.md) for the rehearsal procedure. The `concord-selfhost update --to` command applies to Git checkouts.
 

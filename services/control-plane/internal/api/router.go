@@ -17,6 +17,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/clientconfig"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/directory"
@@ -36,6 +37,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/klipy"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/managedredis"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/memberactivity"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/members"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/messages"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
@@ -85,6 +87,10 @@ const (
 	pathIDMembers            = "/:id/members"
 	pathIDMembersUserID      = "/:id/members/:user_id"
 	pathIDMembersTimeout     = "/:id/members/:user_id/timeout"
+	pathIDMemberManagement   = "/:id/member-management"
+	pathIDMemberPrunePreview = "/:id/member-prune/preview"
+	pathIDMemberPruneConfirm = "/:id/member-prune/confirm"
+	pathIDMemberPruneStatus  = "/:id/member-prune/:preview_id"
 	pathIDRead               = "/:id/read"
 	pathIDKeys               = "/:id/keys"
 	pathIDOverrides          = "/:id/overrides"
@@ -183,6 +189,22 @@ func (a *permissionCheckerAdapter) FilterVisibleUserIDsForChannelFresh(
 	candidateUserIDs []string,
 ) ([]string, error) {
 	return a.resolver.FilterVisibleUserIDsForChannelFresh(ctx, serverID, channelID, candidateUserIDs)
+}
+
+func (a *permissionCheckerAdapter) FilterReadableUserIDsForChannelFresh(
+	ctx context.Context,
+	serverID, channelID string,
+	candidateUserIDs []string,
+) ([]string, error) {
+	return a.resolver.FilterReadableUserIDsForChannelFresh(ctx, serverID, channelID, candidateUserIDs)
+}
+
+func (a *permissionCheckerAdapter) VisibleChannelIDsForUsersFresh(
+	ctx context.Context,
+	serverID string,
+	userIDs, channelIDs []string,
+) (map[string][]string, error) {
+	return a.resolver.VisibleChannelIDsForUsersFresh(ctx, serverID, userIDs, channelIDs)
 }
 
 func (a *permissionCheckerAdapter) FilterVisibleChannelIDsForUser(
@@ -333,7 +355,7 @@ func configureOpsMetricsAndRecovery(router *gin.Engine, enabled bool) *opsmetric
 	}
 	// Metrics must wrap Recovery so recovered panics are observed after the
 	// response status has been changed to 500.
-	router.Use(gin.Recovery())
+	router.Use(gin.RecoveryWithWriter(nil))
 	return counters
 }
 
@@ -1041,6 +1063,37 @@ func initPhoneOperations(ctx context.Context, db *sql.DB, limits *redis.Client, 
 	return mfa.NewPhoneOperationsWithPolicy(db, keyring, cfg, provider, generation, limits, policy)
 }
 
+// startMemberActivity begins a fresh observation interval on every start.
+// The ordinary roster remains available while a deployment is being migrated.
+// Reader readiness is independent of the optional single-writer pruning lease.
+func startMemberActivity(ctx context.Context, db *sql.DB, hub *websocket.Hub, log *logger.Logger) (bool, func()) {
+	service := memberactivity.NewService(db)
+	stop := func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := service.Stop(stopCtx); err != nil {
+			log.Warn("Member activity service did not stop cleanly", "failure_class", "member_activity_stop")
+		}
+	}
+	if err := service.Start(ctx); err != nil {
+		log.Warn("Member activity service unavailable", "failure_class", "member_activity_start")
+		return false, stop
+	}
+	if err := service.EnableBasis(ctx, memberactivity.BasisVisibleOnline); err != nil {
+		log.Warn("Member activity visible basis unavailable", "failure_class", "member_activity_visible_basis")
+		stop()
+		return false, stop
+	}
+	hub.SetMemberActivityService(service)
+	if err := service.EnableBasis(ctx, memberactivity.BasisServerActivity); err != nil {
+		log.Warn("Member activity server basis unavailable", "failure_class", "member_activity_server_basis")
+	}
+	if err := service.EnablePruning(ctx, memberactivity.ConfigFromEnv()); err != nil {
+		log.Warn("Member pruning unavailable", "failure_class", "member_activity_lease")
+	}
+	return true, stop
+}
+
 // NewRouter creates a new API router and returns its background runtime dependencies.
 func NewRouter(
 	lifecycleCtx context.Context,
@@ -1061,15 +1114,17 @@ func NewRouter(
 	configureTrustedProxies(router, cfg, log)
 
 	// Middleware
+	// The completion logger wraps metrics and silent panic recovery so a panic
+	// still produces the one final 5xx record after its status is settled.
+	router.Use(middleware.Logger(log))
 	opsCounters := configureOpsMetricsAndRecovery(router, cfg.OpsMetrics.Enabled)
 	router.Use(privateDMIconCacheControl)
 	router.Use(middleware.RequestID())
 	router.Use(nightwatchSecurityObserver(securityEvents))
-	router.Use(middleware.Logger(log))
 	router.Use(middleware.SecurityHeaders(cfg.Environment, cfg.HSTSHeaderValue))
-	router.Use(middleware.AdminSameOrigin(cfg.AdminWebAuthnRPOrigins, log.Logger)) // before CORS, which answers preflights
+	router.Use(middleware.AdminSameOrigin(cfg.AdminWebAuthnRPOrigins)) // before CORS, which answers preflights
 	// Also before CORS, so a refusal carries no CORS header.
-	router.Use(webOriginScope(cfg.WebClientOrigins, log.Logger))
+	router.Use(webOriginScope(cfg.WebClientOrigins))
 	router.Use(middleware.CORS(cfg.AllowedOrigins))
 	router.Use(middleware.ValidateCustomHeaders())
 
@@ -1091,6 +1146,8 @@ func NewRouter(
 	if err := bindPresenceHistoryRuntime(hub, presenceHistoryService); err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
+
+	memberManagementReady, stopMemberActivity := startMemberActivity(lifecycleCtx, db, hub, log)
 
 	// Fence the phone generation after admission validation and before opening
 	// NATS connections or starting the readiness prober.
@@ -1473,6 +1530,7 @@ func NewRouter(
 		Hub:         hub,
 		Redis:       redis,
 		Cache:       permCache,
+		Resolver:    rbacResolver,
 		Audit:       auditWriter,
 		EmailSvc:    emailSvc,
 		MFAVerifier: mfaHandler,
@@ -1519,6 +1577,8 @@ func NewRouter(
 	stepUpPasswordHandler.SetSecurityEvents(securityEvents)
 	clientConfigHandler := clientconfig.NewHandler(cfg, liveSpa, log)
 	serverCapabilitiesHandler := servercapabilities.NewHandler(cfg)
+	pageCodec := collection.NewCodec(cfg.JWTSecret)
+	serverCapabilitiesHandler.SetCollectionPagesV1(pageCodec != nil)
 	// Mirrors the registration condition of the chunked upload session routes
 	// EXACTLY: they are registered only when mediaHandler is non-nil, and every
 	// one of them answers 503 when the session Redis is nil. Advertising the
@@ -1536,6 +1596,9 @@ func NewRouter(
 		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "",
 		log,
 	)
+	if memberManagementReady {
+		serverCapabilitiesHandler.SetMemberManagement(1)
+	}
 	updatesHandler := updates.NewHandler(cfg, log)
 	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
@@ -1646,6 +1709,7 @@ func NewRouter(
 
 	// Start NATS voice event subscriber
 	voiceSub := voice.NewNATSSubscriber(db, log, hub, natsClient, redis, rbacResolver, activityService)
+	voiceSub.SetBusMAC(cfg.BusMAC)
 	voiceSub.SetErasureClearKey(erasureclear.DeriveKey(cfg.MFAEncryptionKey))
 	voiceSub.SetLifecyclePlacementEnabled(roomPlacementEnabled)
 	voiceSub.SetOpsCounters(opsCounters)
@@ -1908,6 +1972,15 @@ func NewRouter(
 			serviceDescriptorHandler.GetDescriptor,
 		)
 
+		// The receipt is a narrow, status-only capability. It deliberately sits
+		// outside AuthRequired: account disablement and logout must not strand a
+		// caller who has the preparation receipt. Its handler never returns the
+		// authenticated review or issues a login grant.
+		v1.POST("/privacy/erase-account/v2/status",
+			middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
+			privacyHandler.ErasureHistoryStatus,
+		)
+
 		// Cancel relay (public: the owner may be signed out). Every body gets
 		// the same answer, so no handler or middleware here may look at it.
 		v1.POST("/authority/relay",
@@ -2103,6 +2176,35 @@ func NewRouter(
 					middleware.RateLimitByUser(redis, 3, 24*time.Hour),
 					privacyHandler.EraseAccount,
 				)
+				// V2 deliberately remains in the pending-email tier. A pending-email
+				// person can prepare and review their erasure decision, while the
+				// handler preserves the separate continuation required before
+				// admission. Routes stay reachable while their service is nil so an
+				// upgraded client receives an explicit 503 instead of falling back to
+				// the legacy endpoint.
+				erasureHistoryRoutes := privacyRoutes.Group("/erase-account/v2")
+				{
+					erasureHistoryRoutes.GET("/preview",
+						middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+						privacyHandler.ErasureHistoryPreview,
+					)
+					erasureHistoryRoutes.POST("/prepare",
+						middleware.RateLimitByUserFailClosed(redis, 3, 24*time.Hour),
+						privacyHandler.ErasureHistoryPrepare,
+					)
+					erasureHistoryRoutes.GET("/review",
+						middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+						privacyHandler.ErasureHistoryReview,
+					)
+					erasureHistoryRoutes.POST("/cancel",
+						middleware.RateLimitByUserFailClosed(redis, 10, 1*time.Minute),
+						privacyHandler.ErasureHistoryCancel,
+					)
+					erasureHistoryRoutes.POST("/confirm",
+						middleware.RateLimitByUserFailClosed(redis, 3, 24*time.Hour),
+						privacyHandler.ErasureHistoryConfirm,
+					)
+				}
 			}
 		}
 
@@ -2113,6 +2215,14 @@ func NewRouter(
 		if cfg.RequireMFAAtSignup {
 			protected.Use(middleware.RequireSetupCompleted(db))
 		}
+		protected.Use(func(c *gin.Context) {
+			ctx := collection.WithCodec(c.Request.Context(), pageCodec)
+			if cfg.CollectionLimitsEnabled {
+				ctx = collection.WithEnforcement(ctx)
+			}
+			c.Request = c.Request.WithContext(ctx)
+			c.Next()
+		})
 		{
 			// The media plane records an exact A1 candidate before its A2
 			// promotion. The handler itself requires the service-hop proof;
@@ -2834,6 +2944,33 @@ func NewRouter(
 				serverRoutes.GET(pathIDMembers,
 					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
 					membersHandler.ListMembers,
+				)
+				// The member-management supplement leaves the base roster's
+				// compatibility contract intact. Each handler resolves current
+				// server-scoped authority itself so a request cannot be authorized
+				// against stale middleware state.
+				serverRoutes.GET(pathIDMemberManagement,
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					rbac.RequireMembership(rbacResolver),
+					membersHandler.MemberManagement,
+				)
+				// Preview and confirmation have distinct route-scoped per-user
+				// counters. The confirmation handler additionally charges each
+				// selected target against the moderation budget before work begins.
+				serverRoutes.POST(pathIDMemberPrunePreview,
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					rbac.RequireMembership(rbacResolver),
+					membersHandler.PreviewMemberPrune,
+				)
+				serverRoutes.POST(pathIDMemberPruneConfirm,
+					middleware.RateLimitByUser(redis, 5, 1*time.Minute),
+					rbac.RequireMembership(rbacResolver),
+					membersHandler.ConfirmMemberPrune,
+				)
+				serverRoutes.GET(pathIDMemberPruneStatus,
+					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					rbac.RequireMembership(rbacResolver),
+					membersHandler.MemberPruneStatus,
 				)
 
 				// List member public keys for E2EE channel wrapping (30 requests per minute)
@@ -3747,6 +3884,7 @@ func NewRouter(
 		readinessProber.Stop()
 		stopAdministratorOverrideCleanup()
 		rbac.AwaitAdministratorOverrideCleanupStop(waitAdministratorOverrideCleanup, rbac.AdministratorOverrideCleanupStopWait, log)
+		stopMemberActivity()
 		presenceCloser()
 		authHandler.CloseRecoveryJobs()
 	}
@@ -3988,6 +4126,8 @@ var nightwatchFallbackEvents = map[securityevent.RouteTemplate]securityevent.Eve
 	securityevent.RouteServerRoleDelete:          {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerRoleDelete},
 	securityevent.RouteServerMemberRoleCreate:    {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberRoleCreate},
 	securityevent.RouteServerMemberRoleDelete:    {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberRoleDelete},
+	securityevent.RouteServerMemberPrunePreview:  {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberPrunePreview},
+	securityevent.RouteServerMemberPruneConfirm:  {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMemberPruneConfirm},
 	securityevent.RouteServerTransferOwnership:   {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerTransferOwnership},
 	securityevent.RouteServerTransferOwnershipOK: {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerTransferOwnershipOK},
 	securityevent.RouteServerMFAEnforcement:      {EventType: securityevent.EventPrivilegedAction, Outcome: securityevent.OutcomeDenied, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonPrivilegedRouteDenied, RouteTemplate: securityevent.RouteServerMFAEnforcement},
@@ -4005,6 +4145,10 @@ var nightwatchRoutes = map[string]securityevent.RouteTemplate{
 	"POST /api/v1/servers/:id/roles": securityevent.RouteServerRoleCreate, "PATCH /api/v1/servers/:id/roles/:role_id": securityevent.RouteServerRolePatch,
 	"DELETE /api/v1/servers/:id/roles/:role_id": securityevent.RouteServerRoleDelete, "POST /api/v1/servers/:id/members/:user_id/roles": securityevent.RouteServerMemberRoleCreate,
 	"DELETE /api/v1/servers/:id/members/:user_id/roles/:role_id": securityevent.RouteServerMemberRoleDelete, "POST /api/v1/servers/:id/transfer-ownership": securityevent.RouteServerTransferOwnership,
+	"GET /api/v1/servers/:id/member-management":           securityevent.RouteServerMemberManagementGet,
+	"GET /api/v1/servers/:id/member-prune/:preview_id":    securityevent.RouteServerMemberPruneStatus,
+	"POST /api/v1/servers/:id/member-prune/preview":       securityevent.RouteServerMemberPrunePreview,
+	"POST /api/v1/servers/:id/member-prune/confirm":       securityevent.RouteServerMemberPruneConfirm,
 	"POST /api/v1/servers/:id/transfer-ownership/confirm": securityevent.RouteServerTransferOwnershipOK,
 	"PUT /api/v1/servers/:id/mfa-enforcement":             securityevent.RouteServerMFAEnforcement,
 	"POST /api/v1/auth/step-up/password":                  securityevent.RouteStepUpPassword,

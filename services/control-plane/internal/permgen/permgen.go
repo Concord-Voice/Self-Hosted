@@ -1,9 +1,12 @@
-// Package permgen spells the permission-cache generation keys (#3453), so the
-// cache that writes them (internal/rbac) and the step-up grace store that
-// reads them (internal/stepup, #3454) cannot disagree about a key. rbac
+// Package permgen spells the permission-cache and step-up grace generation
+// keys, so the cache that writes them (internal/rbac) and the step-up grace
+// store that reads them (internal/stepup) cannot disagree about a key. rbac
 // imports stepup, so stepup cannot import rbac; this leaf is the one place
-// both can reach. See rbac.PermissionCache for what a generation means and
-// who bumps it.
+// both can reach.
+//
+// Permission cache entries use UserKey/ServerKey (permgen:u/permgen:s), while
+// step-up graces use MFAUserKey/MFAServerKey (permgen:mu/permgen:ms) so
+// routine role, membership, and override bumps do not expire MFA graces.
 //
 // It imports only the standard library, and nothing may make it import more:
 // it sits below both of its consumers. It also owns how a generation is made
@@ -19,8 +22,10 @@ import (
 )
 
 const (
-	userPrefix   = "permgen:u:"
-	serverPrefix = "permgen:s:"
+	userPrefix      = "permgen:u:"
+	serverPrefix    = "permgen:s:"
+	mfaUserPrefix   = "permgen:mu:"
+	mfaServerPrefix = "permgen:ms:"
 
 	// TTL bounds how long an idle subject's generation lives. Every writer
 	// that seeds or renews a generation uses it: the permission cache, and the
@@ -48,6 +53,12 @@ func UserKey(userID string) string { return userPrefix + CanonicalID(userID) }
 
 // ServerKey is the server generation key, permgen:s:{serverID}.
 func ServerKey(serverID string) string { return serverPrefix + CanonicalID(serverID) }
+
+// MFAUserKey is the MFA-only user generation key for step-up graces, permgen:mu:{userID}.
+func MFAUserKey(userID string) string { return mfaUserPrefix + CanonicalID(userID) }
+
+// MFAServerKey is the MFA-only server generation key for step-up graces, permgen:ms:{serverID}.
+func MFAServerKey(serverID string) string { return mfaServerPrefix + CanonicalID(serverID) }
 
 // CanonicalID is the form an id takes inside every permission-cache key. A
 // uuid, in any spelling PostgreSQL resolves to the same row (either case,

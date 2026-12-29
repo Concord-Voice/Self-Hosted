@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -178,7 +179,7 @@ func TestChannelDeliveryMixedBatchFailureDoesNotRestoreDependency(t *testing.T) 
 
 	msg := IncomingMessage{ClientID: uuid.New()}
 	chCtx := &channelContext{serverUUID: uuid.New()}
-	require.True(t, hub.authorizeChannelPermissions(msg, uuid.New(), chCtx, uuid.New(), []int64{permViewTextChannels}, "denied", true))
+	require.True(t, hub.authorizeChannelPermissions(msg, uuid.New(), chCtx, uuid.New(), []int64{channelperm.ViewTextChannels}, "denied", true))
 	requireSecurityEventDrain(t, hub)
 	require.Equal(t, []securityevent.Event{
 		{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable},
@@ -393,7 +394,7 @@ func TestChannelPermissionSecurityEventUncachedFailureSurvivesCachedDeliveryReco
 
 	msg := IncomingMessage{ClientID: uuid.New()}
 	chCtx := &channelContext{serverUUID: uuid.New()}
-	require.False(t, hub.authorizeChannelPermissions(msg, uuid.New(), chCtx, uuid.New(), []int64{permViewTextChannels}, "denied", true))
+	require.False(t, hub.authorizeChannelPermissions(msg, uuid.New(), chCtx, uuid.New(), []int64{channelperm.ViewTextChannels}, "denied", true))
 	requireSecurityEventDrain(t, hub)
 	require.Equal(t, []securityevent.Event{{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable}}, recorder.events)
 
@@ -403,7 +404,7 @@ func TestChannelPermissionSecurityEventUncachedFailureSurvivesCachedDeliveryReco
 	require.Equal(t, []securityevent.Event{{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable}}, recorder.events)
 
 	checker.uncachedFailure = false
-	require.True(t, hub.authorizeChannelPermissions(msg, uuid.New(), chCtx, uuid.New(), []int64{permViewTextChannels}, "denied", true))
+	require.True(t, hub.authorizeChannelPermissions(msg, uuid.New(), chCtx, uuid.New(), []int64{channelperm.ViewTextChannels}, "denied", true))
 	requireSecurityEventDrain(t, hub)
 	require.Equal(t, []securityevent.Event{
 		{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable},

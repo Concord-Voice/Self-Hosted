@@ -15,21 +15,24 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac/channelperm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/lib/pq"
 )
 
 // Rotation is a committed channel-key outcome ready for broadcast.
 type Rotation struct {
-	ChannelID         string
-	ServerID          string
-	DeletedChannelIDs []string
-	RevokedEpoch      int
-	SuccessorEpoch    int
-	Reason            string
-	RemovedUserID     string
+	ChannelID             string
+	ServerID              string
+	DeletedChannelIDs     []string
+	DeletedChannelViewers map[string][]string
+	RevokedEpoch          int
+	SuccessorEpoch        int
+	Reason                string
+	RemovedUserID         string
 }
 
 // Broadcaster emits a committed channel-key outcome after its transaction has
@@ -199,14 +202,15 @@ func recordInitialKeyRevocationTx(ctx context.Context, tx *sql.Tx, canDistribute
 		}
 	}
 	if !creatorCanDistribute {
-		deletedChannelIDs, err := deleteIncompleteChannelTx(ctx, tx, rotation.ChannelID)
+		deletedChannelIDs, deletedViewers, err := deleteIncompleteChannelTx(ctx, tx, rotation.ServerID, rotation.ChannelID)
 		if err != nil {
 			return nil, err
 		}
 		return &Rotation{
-			ChannelID:         rotation.ChannelID,
-			ServerID:          rotation.ServerID,
-			DeletedChannelIDs: deletedChannelIDs,
+			ChannelID:             rotation.ChannelID,
+			ServerID:              rotation.ServerID,
+			DeletedChannelIDs:     deletedChannelIDs,
+			DeletedChannelViewers: deletedViewers,
 		}, nil
 	}
 
@@ -246,37 +250,38 @@ func initialDistributorCanRotateTx(ctx context.Context, tx *sql.Tx, canDistribut
 	return creatorCanDistribute, nil
 }
 
-func deleteIncompleteChannelTx(ctx context.Context, tx *sql.Tx, channelID string) ([]string, error) {
+func deleteIncompleteChannelTx(ctx context.Context, tx *sql.Tx, serverID, channelID string) ([]string, map[string][]string, error) {
 	rows, err := tx.QueryContext(ctx,
 		`SELECT id FROM channels WHERE id = $1 OR linked_voice_channel_id = $1`, channelID,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("list incomplete channels to delete: %w", err)
+		return nil, nil, fmt.Errorf("list incomplete channels to delete: %w", err)
 	}
 	deletedChannelIDs := make([]string, 0, 2)
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("scan incomplete channel to delete: %w", errors.Join(err, rows.Close()))
+			return nil, nil, fmt.Errorf("scan incomplete channel to delete: %w", errors.Join(err, rows.Close()))
 		}
 		deletedChannelIDs = append(deletedChannelIDs, id)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list incomplete channels to delete: %w", errors.Join(err, rows.Close()))
+		return nil, nil, fmt.Errorf("list incomplete channels to delete: %w", errors.Join(err, rows.Close()))
 	}
 	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("close incomplete channels to delete: %w", err)
+		return nil, nil, fmt.Errorf("close incomplete channels to delete: %w", err)
 	}
-	var serverID string
-	err = tx.QueryRowContext(ctx, `DELETE FROM channels WHERE id = $1 RETURNING server_id`, channelID).Scan(&serverID)
+	viewers := snapshotChannelViewersBestEffort(ctx, tx, serverID, deletedChannelIDs)
+	var deletedServerID string
+	err = tx.QueryRowContext(ctx, `DELETE FROM channels WHERE id = $1 RETURNING server_id`, channelID).Scan(&deletedServerID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("fail closed incomplete channel: %w", err)
+		return nil, nil, fmt.Errorf("fail closed incomplete channel: %w", err)
 	}
 	if err == nil {
 		if _, lockErr := tx.ExecContext(ctx,
-			`SELECT pg_advisory_xact_lock(hashtext('directory_nsfw_ratio:' || $1))`, serverID,
+			`SELECT pg_advisory_xact_lock(hashtext('directory_nsfw_ratio:' || $1))`, deletedServerID,
 		); lockErr != nil {
-			return nil, fmt.Errorf("lock directory nsfw ratio: %w", lockErr)
+			return nil, nil, fmt.Errorf("lock directory nsfw ratio: %w", lockErr)
 		}
 		if _, syncErr := tx.ExecContext(ctx, `
 			UPDATE server_directory_listings sdl
@@ -287,11 +292,40 @@ func deleteIncompleteChannelTx(ctx context.Context, tx *sql.Tx, channelID string
 			), FALSE),
 			updated_at = NOW()
 			WHERE sdl.server_id = $1
-		`, serverID); syncErr != nil {
-			return nil, fmt.Errorf("sync directory auto_nsfw: %w", syncErr)
+		`, deletedServerID); syncErr != nil {
+			return nil, nil, fmt.Errorf("sync directory auto_nsfw: %w", syncErr)
 		}
 	}
-	return deletedChannelIDs, nil
+	return deletedChannelIDs, viewers, nil
+}
+
+func snapshotChannelViewersBestEffort(ctx context.Context, tx *sql.Tx, serverID string, channelIDs []string) map[string][]string {
+	if serverID == "" || len(channelIDs) == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT channel_viewer_snapshot`); err != nil {
+		log.Printf("keyrotation: create viewer snapshot savepoint failed: %v", err)
+		return nil
+	}
+	viewers := make(map[string][]string, len(channelIDs))
+	for _, cid := range channelIDs {
+		ids, err := channelperm.AllViewers(ctx, tx, serverID, cid)
+		if err != nil {
+			if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT channel_viewer_snapshot`); rbErr != nil {
+				log.Printf("keyrotation: rollback viewer snapshot savepoint failed: %v", rbErr)
+			}
+			if _, relErr := tx.ExecContext(ctx, `RELEASE SAVEPOINT channel_viewer_snapshot`); relErr != nil {
+				log.Printf("keyrotation: release viewer snapshot savepoint failed: %v", relErr)
+			}
+			log.Printf("keyrotation: channel viewer snapshot failed for %s: %v", cid, err)
+			return nil
+		}
+		viewers[cid] = ids
+	}
+	if _, relErr := tx.ExecContext(ctx, `RELEASE SAVEPOINT channel_viewer_snapshot`); relErr != nil {
+		log.Printf("keyrotation: release viewer snapshot savepoint failed: %v", relErr)
+	}
+	return viewers
 }
 
 // CompleteInitialKeyDistributionTx deletes the completed marker. Mandatory
