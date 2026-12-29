@@ -25,11 +25,20 @@ func TestValidateServiceDescriptorEnv(t *testing.T) {
 		assert.Equal(t, 43, c.ClientMinIPCContract)
 	})
 
+	t.Run("accepts 32 astral emojis (64 UTF-16 code units)", func(t *testing.T) {
+		c := &Config{ServiceDisplayName: strings.Repeat("😀", 32)}
+		require.NoError(t, c.validateClientMinVersions())
+	})
+
 	t.Run("rejects malformed display names", func(t *testing.T) {
 		cases := []string{
 			strings.Repeat("a", 65),
+			strings.Repeat("😀", 33),
 			"bad\nname",
 			"bad\x00name",
+			"bad\u061cname",
+			"bad\u200ename",
+			"bad\u200fname",
 			"bad\u202ename",
 			"bad\u2066name",
 			"bad\x7fname",

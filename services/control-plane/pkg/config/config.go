@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/clientversion"
@@ -1221,11 +1222,12 @@ func validateServiceDisplayName(name string) error {
 	if name == "" {
 		return nil
 	}
-	if utf8.RuneCountInString(name) > maxServiceDisplayNameRunes {
+	if utf8.RuneCountInString(name) > maxServiceDisplayNameRunes || len(utf16.Encode([]rune(name))) > maxServiceDisplayNameRunes {
 		return fmt.Errorf("SERVICE_DISPLAY_NAME must be at most %d characters", maxServiceDisplayNameRunes)
 	}
 	for _, r := range name {
 		if r <= 0x1f || r == 0x7f || (r >= 0x80 && r <= 0x9f) ||
+			r == 0x061c || r == 0x200e || r == 0x200f ||
 			(r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
 			return fmt.Errorf("SERVICE_DISPLAY_NAME must not contain control or bidi override characters")
 		}
