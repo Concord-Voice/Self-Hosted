@@ -4,6 +4,7 @@ package config
 import (
 	"crypto/rsa"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -28,7 +29,15 @@ import (
 const devJWTSecret = "dev_jwt_secret_change_in_production"                              // #nosec G101 -- Not a real secret, just the default placeholder
 const devMFAEncKey = "0000000000000000000000000000000000000000000000000000000000000000" // #nosec G101 -- 32-byte zero key, dev only
 const devMinIOSecretKey = "concord_dev_minio"                                           // #nosec G101 -- dev default, guarded by validate()
+const devTURNSecret = "concord_dev_turn_secret"                                         // #nosec G101 -- dev default, guarded by validate()
 const httpsPrefix = "https://"
+
+const (
+	minJWTSecretBytes  = 32
+	minTURNSecretBytes = 32
+	minCredentialBytes = 16
+	mfaKeyBytes        = 32
+)
 
 // Instance type values advertised by GET /server/capabilities and consumed by
 // entitlement resolution. Unknown values normalize to SaaS so misconfiguration
@@ -1137,7 +1146,109 @@ func (c *Config) validate() error {
 	if os.Getenv("CONCORD_ENV") == "test" && c.Environment != "development" && c.Environment != "test" {
 		return fmt.Errorf("CONCORD_ENV=test is forbidden unless ENVIRONMENT is development or test (got %q); it would relax auth rate limits and leak verification codes", c.Environment)
 	}
+	if err := c.validateSecrets(); err != nil {
+		return err
+	}
 	return c.validateProduction()
+}
+
+func isDevOrTestEnv(env string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(env))
+	return normalized == "development" || normalized == "test"
+}
+
+func isWeakSecret(val string, minLen int, placeholders ...string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || len(trimmed) < minLen {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if lower == "changeme" || lower == "change_me" {
+		return true
+	}
+	for _, p := range placeholders {
+		if lower == strings.ToLower(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateMFAEncryptionKey(key string) error {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" || trimmed == devMFAEncKey {
+		return fmt.Errorf("FATAL: MFA_ENCRYPTION_KEY must be set to a secure value outside development/test. The default dev key is not allowed. Generate with: openssl rand -hex 32")
+	}
+	decoded, err := hex.DecodeString(trimmed)
+	if err != nil || len(decoded) != mfaKeyBytes {
+		return fmt.Errorf("FATAL: MFA_ENCRYPTION_KEY must be a valid %d-hex-character key outside development/test. Generate with: openssl rand -hex 32", mfaKeyBytes*2)
+	}
+	for _, b := range decoded {
+		if b != 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("FATAL: MFA_ENCRYPTION_KEY must not be all zeros outside development/test. Generate with: openssl rand -hex 32")
+}
+
+func validateURLSecret(rawURL, envName string, allowPassfile bool, placeholders ...string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("FATAL: %s must be a valid URL outside development/test", envName)
+	}
+	if allowPassfile && strings.TrimSpace(u.Query().Get("passfile")) != "" {
+		return nil
+	}
+	var pw string
+	var hasPW bool
+	if u.User != nil {
+		pw, hasPW = u.User.Password()
+	}
+	if !hasPW || isWeakSecret(pw, minCredentialBytes, placeholders...) {
+		return fmt.Errorf("FATAL: %s must include a non-default password of at least %d bytes outside development/test", envName, minCredentialBytes)
+	}
+	return nil
+}
+
+// validateSecrets enforces secret hygiene in every environment except explicit
+// development or test (including unset, empty, staging, prod, and production).
+func (c *Config) validateSecrets() error {
+	if isDevOrTestEnv(c.Environment) {
+		return nil
+	}
+	if isWeakSecret(c.JWTSecret, minJWTSecretBytes, devJWTSecret) {
+		return fmt.Errorf("FATAL: JWT_SECRET must be set to a secure value of at least %d bytes outside development/test", minJWTSecretBytes)
+	}
+	if c.DatabaseURL == defaultDevDatabaseURL() {
+		return fmt.Errorf("FATAL: DATABASE_URL must be set to a secure value outside development/test; the default dev connection string is not allowed")
+	}
+	if err := validateURLSecret(c.DatabaseURL, "DATABASE_URL", true, devDBVal); err != nil {
+		return err
+	}
+	if c.RedisCredentialMode != "managed" {
+		if c.RedisURL == defaultDevRedisURL() {
+			return fmt.Errorf("FATAL: REDIS_URL must be set to a secure value outside development/test; the default dev connection string is not allowed")
+		}
+		if err := validateURLSecret(c.RedisURL, "REDIS_URL", false, devRedisVal); err != nil {
+			return err
+		}
+	}
+	if err := validateMFAEncryptionKey(c.MFAEncryptionKey); err != nil {
+		return err
+	}
+	if c.TURNSecret != "" && isWeakSecret(c.TURNSecret, minTURNSecretBytes, devTURNSecret) {
+		return fmt.Errorf("FATAL: TURN_SECRET must be set to a secure value of at least %d bytes outside development/test", minTURNSecretBytes)
+	}
+	if c.StorageSecretKey != "" && isWeakSecret(c.StorageSecretKey, minCredentialBytes, devMinIOSecretKey, "minioadmin") {
+		return fmt.Errorf("FATAL: STORAGE_SECRET_KEY (or MINIO_SECRET_KEY alias) must be set to a secure value of at least %d bytes outside development/test", minCredentialBytes)
+	}
+	if c.RedemptionAdminToken != "" && isWeakSecret(c.RedemptionAdminToken, minJWTSecretBytes) {
+		return fmt.Errorf("FATAL: REDEMPTION_ADMIN_TOKEN must be a non-placeholder value of at least %d chars when set outside development/test", minJWTSecretBytes)
+	}
+	if c.DirectoryAdminToken != "" && isWeakSecret(c.DirectoryAdminToken, minJWTSecretBytes) {
+		return fmt.Errorf("FATAL: DIRECTORY_ADMIN_TOKEN must be a non-placeholder value of at least %d chars when set outside development/test", minJWTSecretBytes)
+	}
+	return nil
 }
 
 // validateTURNSecretFile checks the managed TURN key source, when one is set.
@@ -1568,12 +1679,6 @@ func (c *Config) validateProduction() error {
 		bad bool   // true when the config value is dangerous for production
 		msg string // error message explaining the problem
 	}{
-		{c.JWTSecret == devJWTSecret,
-			"JWT_SECRET must be set to a secure value in production. The default dev secret is not allowed."},
-		{c.DatabaseURL == defaultDevDatabaseURL(),
-			"DATABASE_URL must be set to a secure value in production. The default dev connection string is not allowed."},
-		{c.RedisCredentialMode != "managed" && c.RedisURL == defaultDevRedisURL(),
-			"REDIS_URL must be set to a secure value in production. The default dev connection string is not allowed."},
 		// #3931 — exactly one TURN credential source. Legacy deployments carry
 		// TURN_SECRET; the managed runtime carries TURN_SECRET_FILE (compose
 		// blanks TURN_SECRET there). Neither would silently degrade voice to
@@ -1582,10 +1687,6 @@ func (c *Config) validateProduction() error {
 		// rejected earlier, regardless of environment.
 		{(c.TURNSecret == "") == (c.TURNSecretFile == ""),
 			"exactly one of TURN_SECRET or TURN_SECRET_FILE must be set in production. Neither leaves voice with no TURN credential source; both leaves the active key ambiguous."},
-		{c.MFAEncryptionKey == devMFAEncKey,
-			"MFA_ENCRYPTION_KEY must be set to a secure value in production. The default dev key is not allowed. Generate with: openssl rand -hex 32"},
-		{c.StorageSecretKey == devMinIOSecretKey, // #nosec G101 -- dev default comparison
-			"STORAGE_SECRET_KEY (or MINIO_SECRET_KEY alias) must be set to a secure value in production. The default dev credential is not allowed."},
 		{c.SMTPHost == "",
 			"SMTP_HOST must be set in production. Email verification cannot fall back to dev mode (logging codes to stdout) in production."},
 		{c.StorageAccessKey == "",
