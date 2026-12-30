@@ -39,6 +39,9 @@ func DefaultParams() *Argon2Params {
 	}
 }
 
+// deriveArgon2ID is replaced only by the tests that count the work of a request.
+var deriveArgon2ID = argon2.IDKey
+
 // HashPassword generates an Argon2id hash of the password
 func HashPassword(password string) (string, error) {
 	return HashPasswordWithParams(password, DefaultParams())
@@ -53,7 +56,7 @@ func HashPasswordWithParams(password string, p *Argon2Params) (string, error) {
 	}
 
 	// Generate hash
-	hash := argon2.IDKey(
+	hash := deriveArgon2ID(
 		[]byte(password),
 		salt,
 		p.Iterations,
@@ -88,7 +91,7 @@ func VerifyPassword(password, encodedHash string) (bool, error) {
 	}
 
 	// Generate hash from password
-	otherHash := argon2.IDKey(
+	otherHash := deriveArgon2ID(
 		[]byte(password),
 		salt,
 		p.Iterations,

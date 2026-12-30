@@ -50,7 +50,7 @@ export type SecurityReasonCode =
   | 'writer_recovered'
   | 'writer_size_refused';
 export type SecurityAuthMethod =
-  'password' | 'webauthn' | 'totp' | 'backup_code' | 'sso' | 'recovery' | 'session';
+  'password' | 'webauthn' | 'totp' | 'backup_code' | 'sso' | 'recovery' | 'session' | 'legacy_proof';
 export type SecurityRouteTemplate =
   | 'socket.join'
   | 'socket.produce'
@@ -155,6 +155,7 @@ const authMethods = new Set<SecurityAuthMethod>([
   'sso',
   'recovery',
   'session',
+  'legacy_proof',
 ]);
 const routes = new Set<SecurityRouteTemplate>([
   'socket.join',

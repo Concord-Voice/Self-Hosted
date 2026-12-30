@@ -964,7 +964,13 @@ func sfLoginWebAuthnVerify(t *testing.T, h *Handler, clean *redis.Client, auth *
 	t.Helper()
 	token, jti, err := GenerateChallengeToken(userID, PurposeSuspiciousRefresh, JWTSecret("test"), "")
 	require.NoError(t, err)
-	_, err = h.BeginWebAuthnLogin(context.Background(), userID, jti)
+	w := sfVerifyWebAuthnChallenge(t, h, clean, auth, userID, token, jti)
+	return w.Code, iuBody(t, w)
+}
+
+func sfVerifyWebAuthnChallenge(t *testing.T, h *Handler, clean *redis.Client, auth *sfAuthenticator, userID, token, jti string) *httptest.ResponseRecorder {
+	t.Helper()
+	_, err := h.BeginWebAuthnLogin(context.Background(), userID, jti)
 	require.NoError(t, err)
 	raw, err := clean.Get(context.Background(), "mfa_webauthn_session:"+jti).Bytes()
 	require.NoError(t, err)
@@ -973,7 +979,22 @@ func sfLoginWebAuthnVerify(t *testing.T, h *Handler, clean *redis.Client, auth *
 	body := fmt.Sprintf(`{"mfa_challenge_token":%q,"method":"webauthn","assertion":%s}`, token, auth.assertion(t, session.Challenge))
 	c, w := iuGinContext(http.MethodPost, "/api/v1/auth/mfa/verify", body, "", "")
 	h.Verify(c)
-	return w.Code, iuBody(t, w)
+	return w
+}
+
+// A security key answers a legacy-proof challenge at the same completion as
+// the other methods, which gives a ticket for that primary method.
+func TestWebAuthnCompletesALegacyProofLogin(t *testing.T) {
+	db := iuNewTestDB(t)
+	h, clean, auth, userID := sfInlineFixture(t, db)
+	completer := &recordingLoginCompleter{}
+	h.SetLoginCompleter(completer)
+	token, jti, err := h.GenerateLoginChallenge(context.Background(), userID, false, "", securityevent.AuthLegacyProof)
+	require.NoError(t, err)
+	w := sfVerifyWebAuthnChallenge(t, h, clean, auth, userID, token, jti)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, 1, completer.calls)
+	require.Equal(t, securityevent.AuthLegacyProof, completer.method)
 }
 
 // Positive control: the software authenticator completes a login verification
