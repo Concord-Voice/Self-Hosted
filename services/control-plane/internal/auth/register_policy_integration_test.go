@@ -22,7 +22,9 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -96,8 +98,12 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	})
 	require.NoError(t, err)
 
+	mini := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
 	mfaStub := &policyRecoveryMFAStub{}
-	h := NewHandlerForInstance(db, nil, logger.New("test"), "0123456789abcdef0123456789abcdef", nil, config.InstanceTypeSelfHosted)
+	h := NewHandlerForInstance(db, rdb, logger.New("test"), "0123456789abcdef0123456789abcdef", nil, config.InstanceTypeSelfHosted)
 	h.SetRegistrationPolicy(config.EmailPolicyDisabled, config.AgePolicyDisabled)
 	h.SetServiceInvites(inviteSvc)
 	h.SetMFAChecker(mfaStub)
@@ -239,6 +245,22 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	unknownReq.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(wUnknown, unknownReq)
 	require.Equal(t, http.StatusUnauthorized, wUnknown.Code)
+
+	// Valid username login succeeds with access token (exercises non-email lookup).
+	mfaStub.methods = nil
+	validLoginBody, mErr := json.Marshal(map[string]string{
+		"identifier": winnerName,
+		"password":   testDirectPassword,
+	})
+	require.NoError(t, mErr)
+	wLogin := httptest.NewRecorder()
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(validLoginBody))
+	loginReq.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wLogin, loginReq)
+	require.Equal(t, http.StatusOK, wLogin.Code, "body=%s", wLogin.Body.String())
+	var loginResp map[string]any
+	require.NoError(t, json.Unmarshal(wLogin.Body.Bytes(), &loginResp))
+	assert.NotEmpty(t, loginResp["access_token"])
 
 	// Duplicate username on direct no-email registration returns 409 Conflict.
 	dupInvite, err := inviteSvc.Issue(context.Background(), serviceinvites.IssueRequest{
