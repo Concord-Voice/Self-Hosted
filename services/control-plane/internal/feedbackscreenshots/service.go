@@ -66,9 +66,9 @@ var (
 	// ErrInvalid means the screenshot identity or lifecycle does not permit the operation.
 	ErrInvalid = errors.New("invalid feedback screenshot")
 
-	// errRemovalDeferred means that the pass ran out of time before it tried
+	// errUntried means that the pass ran out of time before it tried
 	// this object. It is not a failure.
-	errRemovalDeferred = errors.New("feedback screenshot removal deferred")
+	errUntried = errors.New("feedback screenshot not tried in this pass")
 )
 
 // ObjectPutter retains only published screenshots in the object store.
@@ -471,37 +471,13 @@ func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
 	removeCtx, cancelRemovals := context.WithTimeout(ctx, removalsTimeout)
 	defer cancelRemovals()
 	for _, id := range ids {
-		if err := s.removeObject(ctx, removeCtx, id); errors.Is(err, errRemovalDeferred) {
+		reclaimed, err := s.sweepOne(ctx, checkCtx, removeCtx, id, &checkCopy)
+		if errors.Is(err, errUntried) {
 			untried = append(untried, id)
-			continue
 		} else if err != nil {
-			failures = append(failures, redacted{err, id})
-			continue
-		}
-		needsCopy, err := s.needsCopy(ctx, id)
-		if err != nil {
 			failures = append(failures, err)
-			continue
 		}
-		if needsCopy {
-			if checkCopy == nil {
-				if s.Copied != nil {
-					untried = append(untried, id)
-				}
-				continue
-			}
-			copied, err := checkCopy(checkCtx, id)
-			if err != nil {
-				checkCopy = nil // One failed check ends the checks for this pass.
-				failures = append(failures, err)
-			}
-			if !copied {
-				continue
-			}
-		}
-		if err = s.reclaimOne(ctx, id, needsCopy); err != nil {
-			failures = append(failures, err)
-		} else {
+		if reclaimed {
 			deletedCount++
 		}
 	}
@@ -518,6 +494,37 @@ func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
 		}
 	}
 	return deletedCount, errors.Join(failures...)
+}
+
+// sweepOne reclaims one claimed image, or returns errUntried if the pass has no
+// time left for it. A failed copy check clears *checkCopy, which ends the checks
+// for this pass.
+func (s *Service) sweepOne(ctx, checkCtx, removeCtx context.Context, id uuid.UUID, checkCopy *CopyChecker) (bool, error) {
+	if err := s.removeObject(ctx, removeCtx, id); err != nil {
+		return false, redacted{err, id}
+	}
+	needsCopy, err := s.needsCopy(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	var checkErr error
+	if needsCopy {
+		if *checkCopy == nil {
+			if s.Copied != nil {
+				return false, errUntried
+			}
+			return false, nil
+		}
+		var copied bool
+		if copied, checkErr = (*checkCopy)(checkCtx, id); checkErr != nil {
+			*checkCopy = nil
+		}
+		if !copied {
+			return false, checkErr
+		}
+	}
+	err = s.reclaimOne(ctx, id, needsCopy)
+	return err == nil, errors.Join(checkErr, err)
 }
 
 // removeObject deletes the stored object of a claimed image whose access has
@@ -550,7 +557,7 @@ func (s *Service) removeObject(ctx, removals context.Context, id uuid.UUID) erro
 		return fmt.Errorf("remove expired screenshot object: %w", ErrInvalid)
 	}
 	if removals.Err() != nil {
-		return errRemovalDeferred
+		return errUntried
 	}
 	removeCtx, cancel := context.WithTimeout(removals, removeTimeout)
 	defer cancel()

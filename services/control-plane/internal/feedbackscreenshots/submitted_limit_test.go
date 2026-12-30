@@ -331,7 +331,7 @@ func TestAHungStoreDoesNotFailTheRowsThatThePassNeverTried(t *testing.T) {
 	}
 	count, err := svc.Sweep(ctx)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.NotErrorIs(t, err, errRemovalDeferred)
+	require.NotErrorIs(t, err, errUntried)
 	require.Equal(t, 1, count, "an image without an object needs no store")
 	require.Equal(t, "deleted", stateForTest(t, db, staged))
 	require.Less(t, tried, images)
