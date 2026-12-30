@@ -739,13 +739,13 @@ exit "$MOCK_SCAN_EXIT"
                             'chmod +x "$HOME/.local/bin/semgrep"\n')
             fake.chmod(0o755)
 
-            def run(protected, merge_base, pr_base, version="1.0.0"):
+            def run(protected, merge_base, pr_base, version="1.0.0", upcoming="1.1.0"):
                 capture.unlink(missing_ok=True)
                 temp = work / "runner"
                 temp.mkdir(exist_ok=True)
                 env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "HOME": str(work / "home"),
                        "RUNNER_TEMP": str(temp), "GITHUB_PATH": str(work / "github-path"), "CAPTURE": str(capture),
-                       "SEMGREP_VERSION": version, "EXTERNAL_VERDICT": protected,
+                       "SEMGREP_VERSION": version, "SEMGREP_NEXT_VERSION": upcoming, "EXTERNAL_VERDICT": protected,
                        "MERGE_BASE_SHA": merge_base, "PR_BASE_SHA": pr_base}
                 return subprocess.run(["bash", "-e", "-c", step["run"]], cwd=repo, env=env, text=True,
                                       capture_output=True)
@@ -818,6 +818,16 @@ exit "$MOCK_SCAN_EXIT"
                 self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
                 self.assertIn("this protected workflow expects semgrep==", result.stdout)
                 self.assertFalse(capture.exists(), "the protected run checks the pin of the copy it installs")
+            with self.subTest(case="protected base pins the next accepted version"):
+                bumped_lock = base_lock.replace("semgrep==1.0.0", "semgrep==1.1.0")
+                bumped = commit(bumped_lock, "bumped base")
+                commit(pr_lock, "pr after the bump")
+                result = run("true", bumped, "")
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertEqual(bumped_lock, capture.read_text())
+                result = run("true", bumped, "", upcoming="1.2.0")
+                self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertFalse(capture.exists(), "only the two listed versions are accepted")
             with self.subTest(case="event base lock is not a regular file"):
                 target.unlink()
                 target.mkdir()
