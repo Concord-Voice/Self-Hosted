@@ -9,9 +9,17 @@ import (
 	"github.com/google/uuid"
 )
 
-// workableItemSQL selects the items i that are not done and that no hold
-// covers, directly or through an attached file. Any operation's hold counts.
-const workableItemSQL = ` NOT EXISTS (SELECT FROM erasure_history_content_progress p WHERE p.operation_id=i.operation_id AND p.kind=i.kind AND p.item_id=i.item_id)
+// Both queries below select workable items: items i that are not done and that
+// no hold covers, directly or through an attached file. Any operation's hold
+// counts. The marked predicate is written twice so that each query stays one
+// literal; TestWorkableItemPredicateIsShared keeps the copies identical.
+const claimContentSQL = `WITH candidate AS (
+ SELECT j.operation_id FROM erasure_history_jobs j JOIN erasure_history_operations o USING(operation_id)
+ WHERE j.generation=$1 AND o.state IN ('erasure_in_progress','restricted')
+   AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())
+   AND EXISTS (SELECT FROM erasure_history_outbox h WHERE h.operation_id=j.operation_id AND h.event='content_handoff' AND h.event_key=o.action)
+   AND (o.state<>'restricted'
+     OR EXISTS (SELECT FROM erasure_history_items i WHERE i.operation_id=j.operation_id AND /* workable item */ NOT EXISTS (SELECT FROM erasure_history_content_progress p WHERE p.operation_id=i.operation_id AND p.kind=i.kind AND p.item_id=i.item_id)
  AND NOT EXISTS (SELECT FROM erasure_history_holds h WHERE h.kind=i.kind AND h.item_id=i.item_id AND h.released_at IS NULL)
  AND NOT EXISTS (
    SELECT FROM erasure_history_holds h
@@ -20,7 +28,31 @@ const workableItemSQL = ` NOT EXISTS (SELECT FROM erasure_history_content_progre
      AND COALESCE(g.file_id,h.item_id) IN (
        SELECT i.item_id WHERE i.kind='file'
        UNION ALL SELECT a.file_id FROM message_attachments a WHERE i.kind='channel' AND a.message_id=i.item_id
-       UNION ALL SELECT a.file_id FROM dm_message_attachments a WHERE i.kind='dm' AND a.message_id=i.item_id)) `
+       UNION ALL SELECT a.file_id FROM dm_message_attachments a WHERE i.kind='dm' AND a.message_id=i.item_id)) /* workable item */ )
+     OR NOT EXISTS (SELECT FROM erasure_history_items i WHERE i.operation_id=j.operation_id AND NOT EXISTS (
+         SELECT FROM erasure_history_content_progress p WHERE p.operation_id=i.operation_id AND p.kind=i.kind AND p.item_id=i.item_id))
+       AND NOT EXISTS (SELECT FROM erasure_history_holds h WHERE h.kind='account' AND h.item_id=o.subject_id AND h.released_at IS NULL))
+   AND EXISTS (SELECT FROM erasure_history_mutations m WHERE m.operation_id=j.operation_id AND m.kind='admission')
+   AND NOT EXISTS (SELECT FROM erasure_history_outbox c WHERE c.operation_id=j.operation_id AND c.event='content_complete' AND c.event_key=o.action)
+ ORDER BY j.lease_until NULLS FIRST,o.admitted_at,j.operation_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
+ UPDATE erasure_history_jobs j SET lease_owner=$2,lease_token=lease_token+1,attempts=attempts+1,
+ lease_until=clock_timestamp()+interval '30 seconds' FROM candidate c WHERE j.operation_id=c.operation_id
+ RETURNING j.operation_id,j.lease_token`
+
+const nextContentItemSQL = `SELECT i.kind,i.item_id,i.context_id,i.authored,
+ EXISTS (SELECT FROM erasure_history_contexts c WHERE c.operation_id=i.operation_id AND c.kind='dm'
+         AND i.kind='dm' AND c.context_id=i.context_id AND c.effect='retire')
+ FROM erasure_history_items i
+ WHERE i.operation_id=$1 AND /* workable item */ NOT EXISTS (SELECT FROM erasure_history_content_progress p WHERE p.operation_id=i.operation_id AND p.kind=i.kind AND p.item_id=i.item_id)
+ AND NOT EXISTS (SELECT FROM erasure_history_holds h WHERE h.kind=i.kind AND h.item_id=i.item_id AND h.released_at IS NULL)
+ AND NOT EXISTS (
+   SELECT FROM erasure_history_holds h
+   LEFT JOIN erasure_media_generation_registry g ON h.kind='derivative' AND h.item_id=g.generation_id
+   WHERE h.released_at IS NULL AND h.kind IN ('file','derivative')
+     AND COALESCE(g.file_id,h.item_id) IN (
+       SELECT i.item_id WHERE i.kind='file'
+       UNION ALL SELECT a.file_id FROM message_attachments a WHERE i.kind='channel' AND a.message_id=i.item_id
+       UNION ALL SELECT a.file_id FROM dm_message_attachments a WHERE i.kind='dm' AND a.message_id=i.item_id)) /* workable item */ ORDER BY (i.kind='file'),i.kind,i.item_id LIMIT 1 FOR UPDATE OF i`
 
 // ClaimContent reuses the fenced operation job only after the context worker
 // commits its handoff and admission has independent recovery coverage.
@@ -32,22 +64,7 @@ func (s *Service) ClaimContent(ctx context.Context, owner uuid.UUID) (Lease, err
 		return Lease{}, ErrUnavailable
 	}
 	l := Lease{Owner: owner}
-	err := s.DB.QueryRowContext(ctx, `WITH candidate AS (
- SELECT j.operation_id FROM erasure_history_jobs j JOIN erasure_history_operations o USING(operation_id)
- WHERE j.generation=$1 AND o.state IN ('erasure_in_progress','restricted')
-   AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())
-   AND EXISTS (SELECT FROM erasure_history_outbox h WHERE h.operation_id=j.operation_id AND h.event='content_handoff' AND h.event_key=o.action)
-   AND (o.state<>'restricted'
-     OR EXISTS (SELECT FROM erasure_history_items i WHERE i.operation_id=j.operation_id AND`+workableItemSQL+`)
-     OR NOT EXISTS (SELECT FROM erasure_history_items i WHERE i.operation_id=j.operation_id AND NOT EXISTS (
-         SELECT FROM erasure_history_content_progress p WHERE p.operation_id=i.operation_id AND p.kind=i.kind AND p.item_id=i.item_id))
-       AND NOT EXISTS (SELECT FROM erasure_history_holds h WHERE h.kind='account' AND h.item_id=o.subject_id AND h.released_at IS NULL))
-   AND EXISTS (SELECT FROM erasure_history_mutations m WHERE m.operation_id=j.operation_id AND m.kind='admission')
-   AND NOT EXISTS (SELECT FROM erasure_history_outbox c WHERE c.operation_id=j.operation_id AND c.event='content_complete' AND c.event_key=o.action)
- ORDER BY j.lease_until NULLS FIRST,o.admitted_at,j.operation_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
- UPDATE erasure_history_jobs j SET lease_owner=$2,lease_token=lease_token+1,attempts=attempts+1,
- lease_until=clock_timestamp()+interval '30 seconds' FROM candidate c WHERE j.operation_id=c.operation_id
- RETURNING j.operation_id,j.lease_token`, workerGeneration, owner).Scan(&l.OperationID, &l.Token)
+	err := s.DB.QueryRowContext(ctx, claimContentSQL, workerGeneration, owner).Scan(&l.OperationID, &l.Token)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Lease{}, ErrConflict
 	}
@@ -178,11 +195,7 @@ func advanceContent(ctx context.Context, tx *sql.Tx, l Lease, eventID uuid.UUID)
 
 func nextContentWork(ctx context.Context, tx *sql.Tx, operationID, subject uuid.UUID) (*contentWork, bool, error) {
 	var w contentWork
-	err := tx.QueryRowContext(ctx, `SELECT i.kind,i.item_id,i.context_id,i.authored,
- EXISTS (SELECT FROM erasure_history_contexts c WHERE c.operation_id=i.operation_id AND c.kind='dm'
-         AND i.kind='dm' AND c.context_id=i.context_id AND c.effect='retire')
- FROM erasure_history_items i
- WHERE i.operation_id=$1 AND`+workableItemSQL+`ORDER BY (i.kind='file'),i.kind,i.item_id LIMIT 1 FOR UPDATE OF i`, operationID).Scan(&w.kind, &w.itemID, &w.contextID, &w.authored, &w.retiring)
+	err := tx.QueryRowContext(ctx, nextContentItemSQL, operationID).Scan(&w.kind, &w.itemID, &w.contextID, &w.authored, &w.retiring)
 	if err == nil {
 		return &w, false, nil
 	}
