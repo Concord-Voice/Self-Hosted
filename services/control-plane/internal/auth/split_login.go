@@ -53,8 +53,9 @@ func loginNonceKey(nonce []byte) string {
 	return "login_nonce:" + sha256Hex(string(nonce))
 }
 
-// normalizeLoginName is the form of an email address or username that the
-// account lookup uses, as resolveLoginIdentifier returns it.
+// normalizeLoginName is the form of an email address or username that names are
+// compared in, as resolveLoginIdentifier returns it. The made-up values and the
+// nonce owner use only this form.
 func normalizeLoginName(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
 }
@@ -142,16 +143,17 @@ func (h *Handler) CredentialSettings(c *gin.Context) {
 		return
 	}
 	// The same condition as the sign-in lookup, so every spelling that finds an
-	// account gets one answer, as it does when the values are made up. A pending
+	// account gets its answer, as it does when the values are made up. A pending
 	// sign-up counts only while no account has the address, and also after it
 	// expired: until it is deleted, a repeated sign-up needs its proof.
+	match, args := loginNameMatch(typedLoginIdentifier(&req), isEmail)
 	var hash, descriptor string
 	if err := h.db.QueryRowContext(ctx, `
 		SELECT COALESCE(u.password_hash, ''),
 		       COALESCE(CASE WHEN u.id IS NULL THEN p.credential_descriptor ELSE u.credential_descriptor END, '')
 		FROM (SELECT 1) q
-		LEFT JOIN users u ON `+loginNameMatch(isEmail)+`
-		LEFT JOIN pending_registrations p ON p.email = LOWER($1)`, typedLoginIdentifier(&req),
+		LEFT JOIN users u ON `+match+`
+		LEFT JOIN pending_registrations p ON p.email = $1`, args...,
 	).Scan(&hash, &descriptor); err != nil {
 		fail("lookup")
 		return
@@ -219,7 +221,7 @@ func (h *Handler) loginWithProofs(c *gin.Context, req *LoginRequest, identifier 
 		serverError("server_identity")
 		return
 	}
-	login, err := h.lookupUserForLogin(typedLoginIdentifier(req), isEmail)
+	login, err := h.lookupUserForLogin(ctx, typedLoginIdentifier(req), isEmail)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		serverError("lookup")
 		return

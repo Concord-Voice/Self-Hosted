@@ -197,6 +197,7 @@ func TestCredentialUpgradeRefusals(t *testing.T) {
 		{name: "another wrapped key", change: set("wrapped_private_key", zeros), code: 401, answer: "upgrade_refused"},
 		{name: "another blob", change: set("preferences", map[string]any{"expected_version": "1", "encrypted_data": zeros}), code: 401, answer: "upgrade_refused"},
 		{name: "a password as auth", change: set("auth", rawNewPassword), code: 400, answer: "invalid_credential"},
+		{name: "a version above every stored one", change: set("preferences", map[string]any{"expected_version": "2147483648", "encrypted_data": zeros}), code: 400, answer: "invalid_credential"},
 		{name: "a version that is not canonical", change: set("preferences", map[string]any{"expected_version": "00", "encrypted_data": ""}), code: 400, answer: "invalid_credential"},
 		{name: "expired", before: exec(`UPDATE credential_upgrade_tickets SET expires_at = NOW() - INTERVAL '1 second' WHERE user_id = $1`), code: 401, answer: "upgrade_refused"},
 		{name: "a reset in between", before: exec(`UPDATE users SET credential_epoch = gen_random_uuid()::text WHERE id = $1`), code: 401, answer: "upgrade_refused"},

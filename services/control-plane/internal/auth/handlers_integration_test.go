@@ -1593,7 +1593,7 @@ func normalizeEmail(e string) string {
 func TestLogin_MixedCaseStoredEmail(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "mixedcase")
-	const stored = "Mixed.Case@Example.test"
+	const stored = "Mixed.Kase@Example.test"
 	_, err := ts.DB.Exec(`UPDATE users SET email = $1 WHERE id = $2`, stored, user.ID)
 	require.NoError(t, err)
 	login := func(field, address, password string) int {
@@ -1606,7 +1606,7 @@ func TestLogin_MixedCaseStoredEmail(t *testing.T) {
 	assert.Equal(t, http.StatusOK, login("email", strings.ToLower(stored), user.Password))
 	credential := ts.NewSplitCredential(t, 1)
 	ts.SplitAccount(t, user.ID, credential)
-	for _, spelling := range []string{stored, strings.ToLower(stored), strings.ToUpper(stored)} {
+	for _, spelling := range []string{stored, strings.ToLower(stored), strings.ToUpper(stored), strings.Replace(stored, "K", "\u212a", 1)} {
 		assert.Equal(t, credential.String(), ts.SignInSettings(t, spelling).Descriptor, spelling)
 		assert.Equal(t, http.StatusOK, ts.ProofLogin(t, spelling, "wrong", credential.Auth).Code, spelling)
 	}

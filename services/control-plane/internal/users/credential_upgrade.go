@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -41,7 +42,14 @@ type credentialUpgradeBlob struct {
 
 func (b credentialUpgradeBlob) rotation() (*changePasswordDomainRotation, error) {
 	version, err := splitcredential.ParseVersion(b.ExpectedVersion)
-	return &changePasswordDomainRotation{ExpectedVersion: int(version), EncryptedData: b.EncryptedData}, err
+	// The version columns are INTEGER, so no stored one is higher.
+	if err == nil && version > math.MaxInt32 {
+		err = splitcredential.ErrInvalid
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &changePasswordDomainRotation{ExpectedVersion: int(version), EncryptedData: b.EncryptedData}, nil
 }
 
 type credentialUpgradeRequest struct {

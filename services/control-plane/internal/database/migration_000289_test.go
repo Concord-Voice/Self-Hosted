@@ -38,6 +38,8 @@ func TestMigration000289(t *testing.T) {
 				_, err = tx.Exec(m261Split, user)
 			case tc.refused:
 				_, err = tx.Exec(m261Pending, "d1")
+			default:
+				_, err = tx.Exec(m261Pending, nil) // a legacy sign-up does not block
 			}
 			require.NoError(t, err)
 

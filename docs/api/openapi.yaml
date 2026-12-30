@@ -900,6 +900,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          description: The rate-limit backend is unavailable. Try again after `Retry-After`.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /auth/credential-upgrade:
     post:
       tags:
@@ -2416,7 +2426,7 @@ paths:
                           type: string
                           format: date-time
         '400':
-          description: Validation error. A refused policy field has a `code` of `invalid_email`, `email_not_accepted` (an address was sent to an instance with `emailPolicy` `disabled`), `age_confirmation_required`, `legal_acceptance_required`, `invalid_username` or `weak_password`.
+          description: Validation error. A refused policy field has a `code` of `invalid_email`, `email_not_accepted` (an address was sent to an instance with `emailPolicy` `disabled`), `age_confirmation_required`, `legal_acceptance_required`, `invalid_username`, `invalid_credential` (an authentication value, descriptor, algorithm or salt that does not fit together) or `weak_password`.
           content:
             application/json:
               schema:

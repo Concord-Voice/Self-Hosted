@@ -134,7 +134,7 @@ func NewKeys(serverSecret string, syntheticKey []byte) (Keys, error) {
 }
 
 // SyntheticDescriptor is the stable made-up descriptor for a sign-in name that
-// has no split credential. name is in the form that the account lookup uses: a
+// has no split credential. name is trimmed and in lower case: a
 // raw one would give two spellings of one name the same answer only when an
 // account exists.
 func (k Keys) SyntheticDescriptor(realm, name string) Descriptor {

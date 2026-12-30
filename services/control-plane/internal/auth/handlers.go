@@ -1971,21 +1971,27 @@ func (l *loginCandidate) lockoutKey(identifier string) string {
 	return CanonicalUserLockoutKey(l.user.ID)
 }
 
-// loginNameMatch is the SQL condition that finds the users row u by the name in
-// $1, as it was typed. SSO registration stores the provider's address as given,
+// loginNameMatch is the SQL condition that finds the users row u by a name, and
+// its arguments: $1 is the normalized name. SSO registration stores the provider's address as given,
 // so an address is matched in any case: with a narrower match, two spellings
 // would get different credential settings and show that the account exists. Of
 // accounts whose addresses differ only by case, the typed spelling wins, then
 // the lower-case one.
 //
-// ponytail: this reads the whole users table; add an index on LOWER(email) if
-// that ever shows beside the Argon2id computation of a sign-in.
-func loginNameMatch(isEmail bool) string {
+// The name is folded here and not in SQL. The made-up settings use this form, and
+// under some database locales LOWER folds other letters than Go does.
+//
+// ponytail: an address reads the whole users table, also for the credential
+// settings, which need no sign-in and cost no Argon2id computation. Both routes
+// allow 10 requests per address in 15 minutes. Add a non-unique index on
+// LOWER(email) when the table grows.
+func loginNameMatch(typed string, isEmail bool) (condition string, args []any) {
+	name := normalizeLoginName(typed)
 	if isEmail {
-		return `u.id = (SELECT m.id FROM users m WHERE LOWER(m.email) = LOWER($1)
-			ORDER BY m.email = $1 DESC, m.email = LOWER($1) DESC, m.id LIMIT 1)`
+		return `u.id = (SELECT m.id FROM users m WHERE LOWER(m.email) = $1
+			ORDER BY m.email = $2 DESC, m.email = $1 DESC, m.id LIMIT 1)`, []any{name, typed}
 	}
-	return `LOWER(u.username) = LOWER($1)`
+	return `LOWER(u.username) = $1`, []any{name}
 }
 
 // lookupUserForLogin reads the login candidate plus the credential epoch the
@@ -1994,17 +2000,18 @@ func loginNameMatch(isEmail bool) string {
 // a revocation tag must not sit one careless edit away from the wire (#2418).
 // mfa_enabled_at is returned beside it, read before the login decides whether
 // MFA is owed, so the mint can tell that MFA was turned on in between.
-func (h *Handler) lookupUserForLogin(identifier string, isEmail bool) (loginCandidate, error) {
+func (h *Handler) lookupUserForLogin(ctx context.Context, typed string, isEmail bool) (loginCandidate, error) {
 	var login loginCandidate
 	user := &login.user
 	var rawEmail sql.NullString
 	var credEpoch sql.NullString
-	err := h.db.QueryRow(
+	match, args := loginNameMatch(typed, isEmail)
+	err := h.db.QueryRowContext(ctx,
 		`SELECT id, email, username, password_hash, display_name, bio, avatar_url, COALESCE(links, '[]'::jsonb),
 		        email_verified, age_verified, created_at, updated_at, password_login_disabled, disabled, credential_epoch,
 		        mfa_enabled_at, credential_protocol = '`+splitcredential.Protocol+`'
-		 FROM users u WHERE `+loginNameMatch(isEmail),
-		identifier,
+		 FROM users u WHERE `+match,
+		args...,
 	).Scan(
 		&user.ID, &rawEmail, &user.Username, &user.PasswordHash,
 		&user.DisplayName, &user.Bio, &user.AvatarURL, &user.Links,
@@ -2262,7 +2269,7 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
-	login, err := h.lookupUserForLogin(typedLoginIdentifier(&req), isEmail)
+	login, err := h.lookupUserForLogin(ctx, typedLoginIdentifier(&req), isEmail)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})

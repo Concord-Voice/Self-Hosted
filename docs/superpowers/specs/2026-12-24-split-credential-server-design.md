@@ -71,7 +71,7 @@ The two ticket keys stay outside the database. They come from `JWT_SECRET` throu
 
 The upgrade handler lives in `internal/users`, beside the password change whose functions it uses.
 
-**Settings.** The name is an email address or a username, under the same rules as the sign-in (`resolveLoginIdentifier`), which trims and lowercases it. The lookup and the synthetic values both use that form. If the synthetic values came from the raw text, `foo@x` and `FOO@x` would get two answers only when no account has the address.
+**Settings.** The name is an email address or a username, under the same rules as the sign-in (`resolveLoginIdentifier`), which trims and lowercases it. The synthetic values use that form. The lookup compares with it too, in any case, and among accounts whose addresses differ only by case it takes the spelling that was typed, then the lower-case one. If the synthetic values came from the raw text, `foo@x` and `FOO@x` would get two answers only when no account has the address.
 
 | Name belongs to | Descriptor | Legacy salt |
 |---|---|---|
@@ -92,7 +92,7 @@ Every request computes both synthetic values, and always returns the fixed Argon
 6. A legacy hash at another Argon2id setting gets that answer too, and the server logs it. The owner can sign in with an older app, or use recovery. Hosted has none.
 7. An account whose password sign-in is disabled gets its 403 only after a valid proof.
 
-The `password` form already does the dummy computation for an unknown name. It now also takes the reserve, check and record steps of a known one, so a burst of guesses gets the same answers. The rest of that form does not change.
+The `password` form already does the dummy computation for an unknown name. That form does not change.
 
 **From a legacy proof to a ticket.** The sign-in method becomes `legacy_proof`, a new `AuthMethod`, and travels through the MFA challenge as every other method does. Every session mint refuses an unknown method today; two functions must now admit this one. So:
 
