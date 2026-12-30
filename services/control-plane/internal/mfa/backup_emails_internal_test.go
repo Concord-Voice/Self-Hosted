@@ -2,6 +2,7 @@ package mfa
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -78,7 +79,7 @@ func TestBackupEmailsInternalClosedDBAndHelperErrors(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, status)
 	status, _ = validateMatureBackupTargetTx(context.Background(), tx, userID, uuid.NewString())
 	assert.Equal(t, http.StatusInternalServerError, status)
-	status, _ = applyPrimaryEmailChangeTx(context.Background(), tx, userID, "a@b.test", "", "", nil)
+	_, status, _ = applyPrimaryEmailChangeTx(context.Background(), tx, userID, "a@b.test", "", "", nil)
 	assert.Equal(t, http.StatusInternalServerError, status)
 
 	mr := miniredis.RunT(t)
@@ -87,7 +88,7 @@ func TestBackupEmailsInternalClosedDBAndHelperErrors(t *testing.T) {
 
 	// Close a separate handle to trigger BeginTx/QueryContext errors.
 	require.NoError(t, db.Close())
-	h := &Handler{db: db, redis: rdb, log: logger.New("error")}
+	h := &Handler{db: db, redis: rdb, log: logger.New("error"), credFence: credepoch.New(db, rdb, logger.New("error"))}
 	r := newBackupEmailInternalRouter(h, userID, "")
 
 	assert.Equal(t, http.StatusInternalServerError, doInternalReq(r, http.MethodGet, "/backup-emails", "").Code)
@@ -147,7 +148,7 @@ func TestBackupEmailsInternalRedisAndValidationEdges(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	defer func() { _ = rdb.Close() }()
 
-	h := &Handler{db: db, redis: rdb, log: logger.New("error")}
+	h := &Handler{db: db, redis: rdb, log: logger.New("error"), credFence: credepoch.New(db, rdb, logger.New("error"))}
 	r := newBackupEmailInternalRouter(h, userID, "")
 
 	// VerifyBackupEmail: malformed stored string and wrong userID prefix -> 400.
@@ -185,7 +186,7 @@ func TestBackupEmailsInternalRedisAndValidationEdges(t *testing.T) {
 	require.NoError(t, rdb.Set(ctx, lockKey, userID+":third@y.test:"+hashCodeSHA256("123456"), time.Minute).Err())
 	assert.Equal(t, http.StatusConflict, doInternalReq(r, http.MethodPost, "/backup-emails/"+bid+"/verify", `{"code":"123456"}`).Code)
 
-	// ChangePrimaryEmailConfirm with nil credFence: happy path + address taken race.
+	// ChangePrimaryEmailConfirm: happy path + address taken race.
 	cidTaken := uuid.NewString()
 	require.NoError(t, rdb.Set(ctx, redisKeyPrimaryEmailChangePfx+cidTaken, userID+":"+otherEmail+":"+hashCodeSHA256("123456"), time.Minute).Err())
 	assert.Equal(t, http.StatusConflict, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cidTaken+`","code":"123456"}`).Code)
@@ -314,7 +315,7 @@ func TestEmailMFATargetResolutionAndStatus(t *testing.T) {
 
 type stubTokenPairIssuer struct{ err error }
 
-func (s stubTokenPairIssuer) IssueTokenPair(*gin.Context, string, string) (string, string, string, error) {
+func (s stubTokenPairIssuer) IssueTokenPairWithoutNewMFA(*gin.Context, string, string, sql.NullTime) (string, string, string, error) {
 	return "access", "refresh", "session", s.err
 }
 
@@ -326,7 +327,6 @@ func TestAppendEmailChangeContinuationIsAllOrNothing(t *testing.T) {
 		want   gin.H
 	}{
 		"no issuer":   {nil, &credepoch.Op{}, gin.H{}},
-		"no fence":    {stubTokenPairIssuer{}, nil, gin.H{}},
 		"mint failed": {stubTokenPairIssuer{err: auth.ErrContinuationEpochAdvanced}, &credepoch.Op{}, gin.H{}},
 		"minted":      {stubTokenPairIssuer{}, &credepoch.Op{}, gin.H{"access_token": "access", "refresh_token": "refresh", "session_id": "session"}},
 	} {
@@ -334,7 +334,7 @@ func TestAppendEmailChangeContinuationIsAllOrNothing(t *testing.T) {
 			h := &Handler{log: logger.New("error")}
 			h.SetTokenPairIssuer(tc.issuer)
 			resp := gin.H{}
-			h.appendEmailChangeContinuation(c, resp, "user", tc.op)
+			h.appendEmailChangeContinuation(c, resp, "user", tc.op, sql.NullTime{})
 			assert.Equal(t, tc.want, resp)
 		})
 	}

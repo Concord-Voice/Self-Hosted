@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -97,4 +98,39 @@ func TestIssueTokenPair_MintsWhenEpochMatches(t *testing.T) {
 	require.NoError(t, rig.db.QueryRow(
 		`SELECT id FROM refresh_tokens WHERE user_id = $1 AND token_hash = $2`, rig.user, HashRefreshToken(refresh)).Scan(&storedID))
 	assert.Equal(t, sessionID, storedID, "the minted refresh row must carry the returned session id")
+}
+
+// The continuation mint judges the account again: a disabled account, or MFA
+// turned on after the caller judged it, gets no session.
+func TestContinuationMintJudgesTheAccountAgain(t *testing.T) {
+	stamp := sql.NullTime{Time: time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond), Valid: true}
+	for _, tc := range []struct {
+		name, setup string
+		seen        sql.NullTime
+		want        error
+	}{
+		{"disabled", `UPDATE users SET disabled = TRUE, disabled_reason = 'age_verification', disabled_at = $2 WHERE id = $1`, sql.NullTime{}, ErrAccountDisabled},
+		{"MFA turned on", `UPDATE users SET mfa_enabled_at = $2 WHERE id = $1`, sql.NullTime{}, ErrMFARequired},
+		{"MFA already judged", `UPDATE users SET mfa_enabled_at = $2 WHERE id = $1`, stamp, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newFamilyTestRig(t)
+			_, err := rig.db.Exec(tc.setup, rig.user, stamp.Time)
+			require.NoError(t, err)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+
+			_, refresh, _, err := rig.h.IssueTokenPairWithoutNewMFA(c, rig.user, "", tc.seen)
+			require.ErrorIs(t, err, tc.want)
+			var rows int
+			require.NoError(t, rig.db.QueryRow(`SELECT count(*) FROM refresh_tokens WHERE user_id = $1`, rig.user).Scan(&rows))
+			if tc.want == nil {
+				assert.NotEmpty(t, refresh)
+				assert.Equal(t, 1, rows)
+				return
+			}
+			assert.Empty(t, refresh)
+			assert.Zero(t, rows)
+		})
+	}
 }

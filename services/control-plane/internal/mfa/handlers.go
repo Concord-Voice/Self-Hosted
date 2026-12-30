@@ -22,6 +22,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/devicerecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
@@ -179,7 +180,7 @@ type PermissionChangeNotifier interface {
 // TokenPairIssuer mints the continuation token pair after a primary email
 // change rotates credential_epoch. Implemented by *auth.Handler.
 type TokenPairIssuer interface {
-	IssueTokenPair(c *gin.Context, userID, expectedEpoch string) (accessToken, refreshToken, sessionID string, err error)
+	IssueTokenPairWithoutNewMFA(c *gin.Context, userID, expectedEpoch string, mfaSeen sql.NullTime) (accessToken, refreshToken, sessionID string, err error)
 }
 
 // Handler implements MFA API endpoints and the Verifier interface.
@@ -200,6 +201,7 @@ type Handler struct {
 	permNotifier      PermissionChangeNotifier
 	credFence         *credepoch.Fence
 	tokenPairs        TokenPairIssuer
+	familyCloser      loginfamily.FamilyCloser
 }
 
 // Ensure Handler implements Verifier at compile time.
@@ -299,6 +301,12 @@ func (h *Handler) HasPermissionChangeNotifier() bool {
 // a primary email change.
 func (h *Handler) SetTokenPairIssuer(issuer TokenPairIssuer) {
 	h.tokenPairs = issuer
+}
+
+// SetFamilyCloser injects the hub that closes the sockets of sessions a primary
+// email change ended.
+func (h *Handler) SetFamilyCloser(closer loginfamily.FamilyCloser) {
+	h.familyCloser = closer
 }
 
 // invalidatePermissionState bumps userID's permission generation after a

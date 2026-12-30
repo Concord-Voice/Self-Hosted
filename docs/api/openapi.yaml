@@ -14739,6 +14739,12 @@ paths:
       tags:
       - Users
       summary: Confirm primary email change and rotate credential epoch
+      description: >-
+        Ends every session of the account, as a password change does: their refresh tokens are
+        revoked and their WebSocket connections are closed. The response carries a new token pair
+        for the caller. The pair is absent when the server could not issue it, for example because
+        the account was disabled or multi-factor authentication was turned on in the meantime. The
+        client then signs in again.
       security:
       - BearerAuth: []
       responses:
