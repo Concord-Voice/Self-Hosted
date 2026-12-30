@@ -304,7 +304,7 @@ func TestVerifyPassword_GoodPassword_Succeeds(t *testing.T) {
 
 	// Pre-seed a failure counter so we can verify the success path clears it.
 	require.NoError(t, rig.Redis.Set(
-		context.Background(), "login_attempts:verify@example.test", "3", 0,
+		context.Background(), "login_attempts:"+auth.CanonicalUserLockoutKey(userID), "3", 0,
 	).Err())
 
 	_, err := rig.Handler.VerifyPassword(context.Background(), userID, password)
@@ -312,10 +312,10 @@ func TestVerifyPassword_GoodPassword_Succeeds(t *testing.T) {
 
 	// Counter should be cleared (Get returns redis.Nil when key is absent).
 	_, redisErr := rig.Redis.Get(
-		context.Background(), "login_attempts:verify@example.test",
+		context.Background(), "login_attempts:"+auth.CanonicalUserLockoutKey(userID),
 	).Result()
 	assert.True(t, errors.Is(redisErr, redis.Nil),
-		"successful verify must clear the per-email login_attempts counter")
+		"successful verify must clear the canonical uid login_attempts counter")
 }
 
 // TestVerifyPassword_WrongPassword_IncrementsCounter verifies the bad-password
@@ -336,7 +336,7 @@ func TestVerifyPassword_WrongPassword_IncrementsCounter(t *testing.T) {
 
 	// Counter should be 1 after one failure.
 	v, err := rig.Redis.Get(
-		context.Background(), "login_attempts:wrong@example.test",
+		context.Background(), "login_attempts:"+auth.CanonicalUserLockoutKey(userID),
 	).Result()
 	require.NoError(t, err)
 	assert.Equal(t, "1", v)
@@ -354,7 +354,7 @@ func TestVerifyPassword_PreflightLockout_ReturnsSentinel(t *testing.T) {
 
 	// Simulate the /login lockout having tripped — set the lockout key.
 	require.NoError(t, rig.Redis.Set(
-		context.Background(), "login_lockout:locked@example.test", "1", 0,
+		context.Background(), "login_lockout:"+auth.CanonicalUserLockoutKey(userID), "1", 0,
 	).Err())
 
 	// Even with the CORRECT password, lockout pre-flight wins.

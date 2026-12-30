@@ -1879,15 +1879,15 @@ paths:
         '400':
           description: Invalid request body
         '401':
-          description: Invalid, expired, consumed, or epoch-stale local recovery token (`code: invalid_local_recovery_token`)
+          description: "Invalid, expired, consumed, or epoch-stale local recovery token (code: invalid_local_recovery_token)"
         '403':
-          description: Local recovery tokens are disabled on SaaS deployments (`code: local_recovery_disabled`)
+          description: "Local recovery tokens are disabled on SaaS deployments (code: local_recovery_disabled)"
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
           description: Failed to consume local recovery token
         '503':
-          description: Rate limiter or MFA checker unavailable (`code: mfa_unavailable`)
+          description: "Rate limiter or MFA checker unavailable (code: mfa_unavailable)"
   /auth/recovery/verify-code:
     post:
       tags:

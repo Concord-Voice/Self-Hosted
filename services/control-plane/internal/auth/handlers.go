@@ -2184,6 +2184,17 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
+	if h.db == nil {
+		if h.checkLoginLockout(ctx, unknownLoginLockoutKey(identifier)) {
+			h.emitHTTPEvent(c, accountLockedEvent())
+			c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+			return
+		}
+		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
+		return
+	}
+
 	user, loginEpoch, mfaSeen, err := h.lookupUserForLoginByIdentifier(identifier, isEmail)
 	if err == sql.ErrNoRows {
 		unknownKey := unknownLoginLockoutKey(identifier)

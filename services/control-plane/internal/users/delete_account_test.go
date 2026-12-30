@@ -60,7 +60,7 @@ func TestPrepareAccountErasure_ExhaustedMFABudgetDoesNotReservePassword(t *testi
 		require.Equal(t, http.StatusTooManyRequests, stepErr.Status)
 	}
 
-	require.False(t, ts.Redis.Exists(ctx, "login_attempts:"+user.Email).Val() > 0,
+	require.False(t, ts.Redis.Exists(ctx, "login_attempts:uid:"+user.ID).Val() > 0,
 		"an MFA-budget denial must not reserve an unchecked password guess")
 	login := ts.DoRequest(http.MethodPost, "/api/v1/auth/login", map[string]string{
 		"email": user.Email, "password": user.Password,

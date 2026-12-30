@@ -126,7 +126,7 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	var wg sync.WaitGroup
 	codes := make([]int, 2)
 	bodies := make([]string, 2)
-	names := []string{"noemail_race_a", "noemail_race_b"}
+	names := []string{"alice101", "bob102"}
 	for i := 0; i < 2; i++ {
 		wg.Add(1)
 		go func(idx int) {
@@ -162,7 +162,8 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	assert.False(t, hasEmailKey)
 	assert.Equal(t, false, userMap["has_email"])
 	winnerName := names[winnerIdx]
-	winnerID := userMap["id"].(string)
+	winnerID, ok := userMap["id"].(string)
+	require.True(t, ok)
 
 	// Verify DB row stores NULL email and age_acknowledged_at.
 	var dbEmail sql.NullString

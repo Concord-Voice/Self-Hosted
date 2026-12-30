@@ -303,7 +303,7 @@ func TestTOTPDisableWithoutTOTPDoesNotChargeMFABudget(t *testing.T) {
 		// so its deferred attempt settlement is an unrelated password-lockout
 		// behavior. Clear only that fixture counter between requests to prove
 		// each reaches the no-factor branch; never touch the MFA budget key.
-		require.NoError(t, rdb.Del(context.Background(), "login_attempts:"+email).Err())
+		require.NoError(t, rdb.Del(context.Background(), "login_attempts:uid:"+userID).Err())
 	}
 	exists, err := rdb.Exists(context.Background(), mfaSettingsStepUpKey(userID)).Result()
 	require.NoError(t, err)
