@@ -2,10 +2,9 @@ package feedbackscreenshots
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,8 +34,11 @@ func repositoryCopies(host, repo string) CopyChecker {
 	return func(ctx context.Context, id uuid.UUID) (bool, error) {
 		for _, extension := range []string{"png", "jpg"} {
 			found, err := headCopy(ctx, client, fmt.Sprintf("%s/%s/%s/%s.%s", host, repo, copyBranch, id, extension))
-			if found || err != nil {
-				return found, err
+			if err != nil {
+				return false, redacted{err, id}
+			}
+			if found {
+				return true, nil
 			}
 		}
 		return false, nil
@@ -46,11 +48,11 @@ func repositoryCopies(host, repo string) CopyChecker {
 func headCopy(ctx context.Context, client *http.Client, address string) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, address, nil)
 	if err != nil {
-		return false, fmt.Errorf("build screenshot copy check: %w", withoutAddress(err))
+		return false, fmt.Errorf("build screenshot copy check: %w", err)
 	}
 	resp, err := client.Do(req) // #nosec G704 -- the host is a constant, the repository is operator configuration and the name is a parsed UUID.
 	if err != nil {
-		return false, fmt.Errorf("check screenshot copy: %w", withoutAddress(err))
+		return false, fmt.Errorf("check screenshot copy: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	switch resp.StatusCode {
@@ -63,12 +65,13 @@ func headCopy(ctx context.Context, client *http.Client, address string) (bool, e
 	}
 }
 
-// withoutAddress drops the request address from err. The address holds the UUID
-// that opens the original, so it stays out of the log.
-func withoutAddress(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return urlErr.Err
-	}
-	return err
+// redacted keeps a screenshot's UUID out of an error's text, because the UUID
+// opens the original and the text reaches the log.
+type redacted struct {
+	error
+	id uuid.UUID
 }
+
+func (r redacted) Error() string { return strings.ReplaceAll(r.error.Error(), r.id.String(), "<id>") }
+
+func (r redacted) Unwrap() error { return r.error }
