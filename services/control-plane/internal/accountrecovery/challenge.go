@@ -174,26 +174,12 @@ func CreateChallengeTx(ctx context.Context, tx *sql.Tx, in CreateChallengeInput)
 	if norm := strings.ToLower(strings.TrimSpace(in.TargetEmailNorm)); norm != "" {
 		targetEmail = norm
 	}
-	var primaryMethod any
-	if pm := strings.TrimSpace(in.PrimaryMethod); pm != "" {
-		primaryMethod = pm
-	}
 	var codeHash any
 	if len(in.CodeHash) == 32 {
 		codeHash = in.CodeHash
 	}
-	var deliveryChannel any
-	if dc := strings.TrimSpace(in.DeliveryChannel); dc != "" {
-		deliveryChannel = dc
-	}
-	var deliveryTargetID any
-	if dt := strings.TrimSpace(in.DeliveryTargetID); dt != "" {
-		deliveryTargetID = dt
-	}
 
-	var ch Challenge
-	var action string
-	err := tx.QueryRowContext(ctx, `
+	row := tx.QueryRowContext(ctx, `
 		INSERT INTO account_change_challenges (
 			user_id, action_kind, credential_epoch, login_family_id,
 			target_email_norm, primary_method, allowed_secondary_methods,
@@ -215,21 +201,81 @@ func CreateChallengeTx(ctx context.Context, tx *sql.Tx, in CreateChallengeInput)
 		          send_count, failed_attempts, primary_verified_at, consumed_at,
 		          expires_at, created_at, updated_at`,
 		in.UserID, string(in.ActionKind), in.CredentialEpoch, in.LoginFamilyID,
-		targetEmail, primaryMethod, pq.Array(allowed),
-		codeHash, deliveryChannel, deliveryTargetID,
+		targetEmail, nullableTrimmed(in.PrimaryMethod), pq.Array(allowed),
+		codeHash, nullableTrimmed(in.DeliveryChannel), nullableTrimmed(in.DeliveryTargetID),
 		in.SendCount, in.PrimaryVerified, ttl.Milliseconds(),
-	).Scan(
-		&ch.ID, &ch.UserID, &action, &ch.CredentialEpoch, &ch.LoginFamilyID,
+	)
+	ch, err := scanChallengeRow(row, false)
+	if err != nil {
+		return nil, fmt.Errorf("accountrecovery: create challenge: %w", err)
+	}
+	return ch, nil
+}
+
+func nullableTrimmed(s string) any {
+	if trimmed := strings.TrimSpace(s); trimmed != "" {
+		return trimmed
+	}
+	return nil
+}
+
+func scanChallengeRow(row *sql.Row, includeExpired bool) (*Challenge, error) {
+	var ch Challenge
+	var actionStr string
+	dest := []any{
+		&ch.ID, &ch.UserID, &actionStr, &ch.CredentialEpoch, &ch.LoginFamilyID,
 		&ch.TargetEmailNorm, &ch.PrimaryMethod, pq.Array(&ch.AllowedSecondaryMethods),
 		&ch.CodeHash, &ch.DeliveryChannel, &ch.DeliveryTargetID,
 		&ch.SendCount, &ch.FailedAttempts, &ch.PrimaryVerifiedAt, &ch.ConsumedAt,
 		&ch.ExpiresAt, &ch.CreatedAt, &ch.UpdatedAt,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("accountrecovery: create challenge: %w", err)
 	}
-	ch.ActionKind = ActionKind(action)
+	if includeExpired {
+		dest = append(dest, &ch.Expired)
+	}
+	if err := row.Scan(dest...); err != nil {
+		return nil, err
+	}
+	ch.ActionKind = ActionKind(actionStr)
 	return &ch, nil
+}
+
+func loadChallengeForUpdateQueryTx(ctx context.Context, tx *sql.Tx, id, userID string, action ActionKind) (*Challenge, error) {
+	var row *sql.Row
+	if action != "" {
+		row = tx.QueryRowContext(ctx, `
+			SELECT id, user_id, action_kind, credential_epoch, login_family_id,
+			       target_email_norm, primary_method, COALESCE(allowed_secondary_methods, '{}'),
+			       code_hash, delivery_channel, delivery_target_id,
+			       send_count, failed_attempts, primary_verified_at, consumed_at,
+			       expires_at, created_at, updated_at,
+			       (expires_at <= clock_timestamp()) AS expired
+			FROM account_change_challenges
+			WHERE id = $1 AND user_id = $2 AND action_kind = $3
+			FOR UPDATE`,
+			id, userID, string(action),
+		)
+	} else {
+		row = tx.QueryRowContext(ctx, `
+			SELECT id, user_id, action_kind, credential_epoch, login_family_id,
+			       target_email_norm, primary_method, COALESCE(allowed_secondary_methods, '{}'),
+			       code_hash, delivery_channel, delivery_target_id,
+			       send_count, failed_attempts, primary_verified_at, consumed_at,
+			       expires_at, created_at, updated_at,
+			       (expires_at <= clock_timestamp()) AS expired
+			FROM account_change_challenges
+			WHERE id = $1 AND user_id = $2
+			FOR UPDATE`,
+			id, userID,
+		)
+	}
+	ch, err := scanChallengeRow(row, true)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrChallengeNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("accountrecovery: load challenge for update: %w", err)
+	}
+	return ch, nil
 }
 
 // LoadChallengeForUpdateTx locks and returns an account_change_challenges row
@@ -238,36 +284,7 @@ func LoadChallengeForUpdateTx(ctx context.Context, tx *sql.Tx, id, userID string
 	if tx == nil || strings.TrimSpace(id) == "" || strings.TrimSpace(userID) == "" || !ValidActionKind(action) {
 		return nil, ErrInvalidInput
 	}
-
-	var ch Challenge
-	var actionStr string
-	err := tx.QueryRowContext(ctx, `
-		SELECT id, user_id, action_kind, credential_epoch, login_family_id,
-		       target_email_norm, primary_method, COALESCE(allowed_secondary_methods, '{}'),
-		       code_hash, delivery_channel, delivery_target_id,
-		       send_count, failed_attempts, primary_verified_at, consumed_at,
-		       expires_at, created_at, updated_at,
-		       (expires_at <= clock_timestamp()) AS expired
-		FROM account_change_challenges
-		WHERE id = $1 AND user_id = $2 AND action_kind = $3
-		FOR UPDATE`,
-		id, userID, string(action),
-	).Scan(
-		&ch.ID, &ch.UserID, &actionStr, &ch.CredentialEpoch, &ch.LoginFamilyID,
-		&ch.TargetEmailNorm, &ch.PrimaryMethod, pq.Array(&ch.AllowedSecondaryMethods),
-		&ch.CodeHash, &ch.DeliveryChannel, &ch.DeliveryTargetID,
-		&ch.SendCount, &ch.FailedAttempts, &ch.PrimaryVerifiedAt, &ch.ConsumedAt,
-		&ch.ExpiresAt, &ch.CreatedAt, &ch.UpdatedAt,
-		&ch.Expired,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrChallengeNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("accountrecovery: load challenge for update: %w", err)
-	}
-	ch.ActionKind = ActionKind(actionStr)
-	return &ch, nil
+	return loadChallengeForUpdateQueryTx(ctx, tx, id, userID, action)
 }
 
 // LoadChallengeAnyActionForUpdateTx locks and returns an
@@ -277,46 +294,10 @@ func LoadChallengeAnyActionForUpdateTx(ctx context.Context, tx *sql.Tx, id, user
 	if tx == nil || strings.TrimSpace(id) == "" || strings.TrimSpace(userID) == "" {
 		return nil, ErrInvalidInput
 	}
-
-	var ch Challenge
-	var actionStr string
-	err := tx.QueryRowContext(ctx, `
-		SELECT id, user_id, action_kind, credential_epoch, login_family_id,
-		       target_email_norm, primary_method, COALESCE(allowed_secondary_methods, '{}'),
-		       code_hash, delivery_channel, delivery_target_id,
-		       send_count, failed_attempts, primary_verified_at, consumed_at,
-		       expires_at, created_at, updated_at,
-		       (expires_at <= clock_timestamp()) AS expired
-		FROM account_change_challenges
-		WHERE id = $1 AND user_id = $2
-		FOR UPDATE`,
-		id, userID,
-	).Scan(
-		&ch.ID, &ch.UserID, &actionStr, &ch.CredentialEpoch, &ch.LoginFamilyID,
-		&ch.TargetEmailNorm, &ch.PrimaryMethod, pq.Array(&ch.AllowedSecondaryMethods),
-		&ch.CodeHash, &ch.DeliveryChannel, &ch.DeliveryTargetID,
-		&ch.SendCount, &ch.FailedAttempts, &ch.PrimaryVerifiedAt, &ch.ConsumedAt,
-		&ch.ExpiresAt, &ch.CreatedAt, &ch.UpdatedAt,
-		&ch.Expired,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrChallengeNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("accountrecovery: load challenge for update: %w", err)
-	}
-	ch.ActionKind = ActionKind(actionStr)
-	return &ch, nil
+	return loadChallengeForUpdateQueryTx(ctx, tx, id, userID, "")
 }
 
-// RecordChallengePhoneSendTx records a phone secondary-MFA dispatch on a
-// challenge without requiring a code_hash, enforcing send_count < 3 and a
-// 30-second resend cooldown.
-func RecordChallengePhoneSendTx(ctx context.Context, tx *sql.Tx, id, userID, deliveryTargetID string) error {
-	if tx == nil || strings.TrimSpace(id) == "" || strings.TrimSpace(userID) == "" {
-		return ErrInvalidInput
-	}
-
+func lockChallengeForSendTx(ctx context.Context, tx *sql.Tx, id, userID string) error {
 	var (
 		sendCount      int
 		consumedAt     sql.NullTime
@@ -337,7 +318,7 @@ func RecordChallengePhoneSendTx(ctx context.Context, tx *sql.Tx, id, userID, del
 		return ErrChallengeNotFound
 	}
 	if err != nil {
-		return fmt.Errorf("accountrecovery: lock challenge for phone send: %w", err)
+		return fmt.Errorf("accountrecovery: lock challenge for send: %w", err)
 	}
 	if consumedAt.Valid {
 		return ErrChallengeConsumed
@@ -351,20 +332,28 @@ func RecordChallengePhoneSendTx(ctx context.Context, tx *sql.Tx, id, userID, del
 	if cooldownActive {
 		return ErrChallengeSendCooldown
 	}
+	return nil
+}
 
-	var target any
-	if t := strings.TrimSpace(deliveryTargetID); t != "" {
-		target = t
+// RecordChallengePhoneSendTx records a phone secondary-MFA dispatch on a
+// challenge without requiring a code_hash, enforcing send_count < 3 and a
+// 30-second resend cooldown.
+func RecordChallengePhoneSendTx(ctx context.Context, tx *sql.Tx, id, userID, deliveryTargetID string) error {
+	if tx == nil || strings.TrimSpace(id) == "" || strings.TrimSpace(userID) == "" {
+		return ErrInvalidInput
+	}
+	if err := lockChallengeForSendTx(ctx, tx, id, userID); err != nil {
+		return err
 	}
 
-	_, err = tx.ExecContext(ctx, `
+	_, err := tx.ExecContext(ctx, `
 		UPDATE account_change_challenges
 		SET delivery_channel = 'phone',
 		    delivery_target_id = $1,
 		    send_count = send_count + 1,
 		    updated_at = clock_timestamp()
 		WHERE id = $2 AND user_id = $3`,
-		target, id, userID,
+		nullableTrimmed(deliveryTargetID), id, userID,
 	)
 	if err != nil {
 		return fmt.Errorf("accountrecovery: record challenge phone send: %w", err)
@@ -407,52 +396,11 @@ func RecordChallengeCodeTx(ctx context.Context, tx *sql.Tx, id, userID string, c
 	if tx == nil || strings.TrimSpace(id) == "" || strings.TrimSpace(userID) == "" || len(codeHash) != 32 {
 		return ErrInvalidInput
 	}
-
-	var (
-		sendCount      int
-		consumedAt     sql.NullTime
-		expired        bool
-		cooldownActive bool
-	)
-	err := tx.QueryRowContext(ctx, `
-		SELECT send_count,
-		       consumed_at,
-		       (expires_at <= clock_timestamp()) AS expired,
-		       (send_count > 0 AND updated_at > clock_timestamp() - interval '30 seconds') AS cooldown_active
-		FROM account_change_challenges
-		WHERE id = $1 AND user_id = $2
-		FOR UPDATE`,
-		id, userID,
-	).Scan(&sendCount, &consumedAt, &expired, &cooldownActive)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrChallengeNotFound
-	}
-	if err != nil {
-		return fmt.Errorf("accountrecovery: lock challenge for send: %w", err)
-	}
-	if consumedAt.Valid {
-		return ErrChallengeConsumed
-	}
-	if expired {
-		return ErrChallengeExpired
-	}
-	if sendCount >= MaxChallengeSends {
-		return ErrChallengeSendLimit
-	}
-	if cooldownActive {
-		return ErrChallengeSendCooldown
+	if err := lockChallengeForSendTx(ctx, tx, id, userID); err != nil {
+		return err
 	}
 
-	var channel any
-	if c := strings.TrimSpace(deliveryChannel); c != "" {
-		channel = c
-	}
-	var target any
-	if t := strings.TrimSpace(deliveryTargetID); t != "" {
-		target = t
-	}
-
-	_, err = tx.ExecContext(ctx, `
+	_, err := tx.ExecContext(ctx, `
 		UPDATE account_change_challenges
 		SET code_hash = $1,
 		    delivery_channel = $2,
@@ -460,7 +408,7 @@ func RecordChallengeCodeTx(ctx context.Context, tx *sql.Tx, id, userID string, c
 		    send_count = send_count + 1,
 		    updated_at = clock_timestamp()
 		WHERE id = $4 AND user_id = $5`,
-		codeHash, channel, target, id, userID,
+		codeHash, nullableTrimmed(deliveryChannel), nullableTrimmed(deliveryTargetID), id, userID,
 	)
 	if err != nil {
 		return fmt.Errorf("accountrecovery: record challenge code: %w", err)

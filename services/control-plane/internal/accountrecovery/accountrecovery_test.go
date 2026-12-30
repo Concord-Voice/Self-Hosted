@@ -172,6 +172,12 @@ func TestInputValidationWithoutDB(t *testing.T) {
 	if _, err := LoadChallengeForUpdateTx(ctx, nil, "c1", "u1", ActionEmailChangeSecondary); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput, got %v", err)
 	}
+	if _, err := LoadChallengeAnyActionForUpdateTx(ctx, nil, "c1", "u1"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput, got %v", err)
+	}
+	if err := RecordChallengePhoneSendTx(ctx, nil, "c1", "u1", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput, got %v", err)
+	}
 	if err := RecordChallengeCodeTx(ctx, nil, "c1", "u1", make([]byte, 32), "primary_email", ""); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput, got %v", err)
 	}
@@ -225,9 +231,32 @@ func TestServiceAndNotifyRecoveryWindowOpened(t *testing.T) {
 	log := logger.NewWithWriter(&buf)
 	fm := &fakeMailer{}
 
+	// Nil receiver getters must not panic.
+	var nilSvc *Service
+	if nilSvc.PortalURL() != "" || nilSvc.DB() != nil || nilSvc.Events() != nil || nilSvc.Logger() != nil {
+		t.Fatal("expected nil Service getters to return zero values")
+	}
+	nilSvc.NotifyRecoveryWindowOpened(context.Background(), NoticeInput{Recipients: []string{"a@example.com"}})
+
 	svc := NewService(nil, nil, fm, " https://concordvoice.chat/recovery ", nil, log)
 	if got := svc.PortalURL(); got != "https://concordvoice.chat/recovery" {
 		t.Fatalf("PortalURL() = %q", got)
+	}
+	if svc.DB() != nil || svc.Events() != nil || svc.Logger() != log {
+		t.Fatal("unexpected Service getter values")
+	}
+
+	// Nil mailer and empty recipients are silent no-ops.
+	NewService(nil, nil, nil, "", nil, log).NotifyRecoveryWindowOpened(context.Background(), NoticeInput{
+		Recipients: []string{"alice@example.com"},
+		ChangeKind: "email",
+	})
+	svc.NotifyRecoveryWindowOpened(context.Background(), NoticeInput{
+		Recipients: []string{"", "   "},
+		ChangeKind: "email",
+	})
+	if len(fm.calls) != 0 {
+		t.Fatalf("expected 0 sends for empty recipients, got %d", len(fm.calls))
 	}
 
 	// Canceled caller context must not prevent delivery (detached context).
@@ -242,8 +271,17 @@ func TestServiceAndNotifyRecoveryWindowOpened(t *testing.T) {
 	if len(fm.calls) != 2 {
 		t.Fatalf("expected 2 deduplicated sends, got %d", len(fm.calls))
 	}
-	if fm.calls[0].to != "alice@example.com" || fm.calls[1].to != "backup@example.com" {
-		t.Fatalf("unexpected recipients: %+v", fm.calls)
+	if fm.calls[0].to != "alice@example.com" || fm.calls[0].changeKind != "email" || fm.calls[1].to != "backup@example.com" {
+		t.Fatalf("unexpected recipients/changeKind: %+v", fm.calls)
+	}
+
+	// Custom changeKind passes through trimmed.
+	svc.NotifyRecoveryWindowOpened(context.Background(), NoticeInput{
+		Recipients: []string{"alice@example.com"},
+		ChangeKind: " custom ",
+	})
+	if fm.calls[2].changeKind != "custom" {
+		t.Fatalf("expected trimmed custom changeKind, got %q", fm.calls[2].changeKind)
 	}
 
 	// Send failure must log fixed failure_class only, never recipient PII.

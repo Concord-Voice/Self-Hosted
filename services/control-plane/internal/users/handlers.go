@@ -2386,34 +2386,8 @@ func (h *Handler) executePasswordChange(ctx context.Context, change passwordChan
 	outcome.mfaVerified = mfaVerified
 
 	if h.accountRecovery != nil && change.risky {
-		var epoch string
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(credential_epoch, '') FROM users WHERE id = $1`, change.userID).Scan(&epoch); err != nil {
-			return outcome, fmt.Errorf("read credential epoch: %w", err)
-		}
-		var consumed []string
-		if mfaVerified {
-			if primaryMethod != "" {
-				consumed = append(consumed, primaryMethod)
-			} else if h.secondaryMFA == nil {
-				var methods []string
-				if err := tx.QueryRowContext(ctx, `SELECT mfa_methods FROM users WHERE id = $1`, change.userID).Scan(pq.Array(&methods)); err == nil && len(methods) > 0 {
-					consumed = append(consumed, methods[0])
-				}
-			}
-		}
-		status, body, cause := h.handleRiskyDeviceSecondaryMFATx(
-			ctx, tx, change.userID, epoch, change.familyID,
-			accountrecovery.ActionPasswordChangeSecondary, consumed,
-			change.secondaryChallengeID, change.secondaryMFA, change.phoneVerified,
-		)
-		if status != 0 {
-			if body["code"] == errCodeSecondaryMFARequired {
-				if commitErr := tx.Commit(); commitErr != nil {
-					return outcome, fmt.Errorf("commit secondary MFA challenge: %w", commitErr)
-				}
-				h.enrichSecondaryMFAPhoneOffer(ctx, change.userID.String(), body)
-			}
-			return outcome, &stepUpReauthenticationError{status: status, body: body, cause: cause}
+		if err := h.checkRiskyDeviceForPasswordChangeTx(ctx, tx, change, mfaVerified, primaryMethod); err != nil {
+			return outcome, err
 		}
 	}
 
@@ -2534,38 +2508,8 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 	}
 
 	var req ChangePasswordRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Current password, new password, and re-wrapped keys are required"})
-		return
-	}
-	if status, msg := validateChangePasswordRequest(&req); status != 0 {
-		c.JSON(status, gin.H{"error": msg})
-		return
-	}
-	if err := validateChangePasswordPresenceOverride(req.PresenceOverride); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid presence_override"})
-		return
-	}
-	if err := validateChangePasswordSyncDomains(req.SyncDomains); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid sync_domains"})
-		return
-	}
-
-	wrappedKeyBytes, err := base64.StdEncoding.DecodeString(req.WrappedPrivateKey)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid wrapped_private_key format"})
-		return
-	}
-	saltBytes, err := base64.StdEncoding.DecodeString(req.KeyDerivationSalt)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid key_derivation_salt format"})
-		return
-	}
-
-	uid := userID.(string)
-	parsedUID, parseErr := uuid.Parse(uid)
-	if parseErr != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgUnauthorized})
+	parsedUID, wrappedKeyBytes, saltBytes, ok := h.parseAndValidateChangePasswordRequest(c, &req)
+	if !ok {
 		return
 	}
 
@@ -2585,39 +2529,19 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 		c.JSON(status, gin.H{"error": msg})
 		return
 	}
-	secCode := ""
-	if req.SecondaryMFA != nil {
-		secCode = req.SecondaryMFA.Code
-	}
+	_, secCode := forgotPasswordMFACodes(req)
 	charge, ok := h.chargeAnyMFACode(c, parsedUID.String(), req.MFACode, secCode)
 	mfaCharged := charge.Made()
 	if !ok {
 		return
 	}
 
-	var secPhoneVerified bool
-	if h.accountRecovery != nil && h.secondaryMFA != nil && req.SecondaryMFA != nil && normalizeFactorMethod(req.SecondaryMFA.Method) == "phone" {
-		var currentEpoch string
-		_ = h.db.QueryRowContext(c.Request.Context(), `SELECT COALESCE(credential_epoch, '') FROM users WHERE id = $1`, parsedUID).Scan(&currentEpoch)
-		v, pErr := h.secondaryMFA.CheckPhoneSecondaryMFA(c.Request.Context(), parsedUID.String(), req.SecondaryChallengeID, currentEpoch, req.SecondaryMFA.Code)
-		if pErr != nil {
-			h.log.Error("Phone secondary verification failed", "error", pErr)
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgMFAVerificationFailed})
-			return
-		}
-		secPhoneVerified = v
+	secPhoneVerified, ok := h.verifyPreTxSecondaryPhone(c, parsedUID, req)
+	if !ok {
+		return
 	}
 
-	var risk accountrecovery.DeviceRiskResult
-	if h.accountRecovery != nil {
-		riskResult, riskErr := h.assessPasswordChangeRisk(c, parsedUID)
-		if riskErr != nil {
-			h.log.Warn("Device risk check failed closed", "error_class", "risk_db_error")
-			risk = accountrecovery.DeviceRiskResult{Risky: true, Reason: accountrecovery.RiskReasonDBError}
-		} else {
-			risk = riskResult
-		}
-	}
+	risk := h.resolveDeviceRisk(c, parsedUID)
 
 	kdAlg := req.KeyDerivationAlg
 	if kdAlg == "" {

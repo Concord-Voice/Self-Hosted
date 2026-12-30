@@ -3,6 +3,7 @@ package mfa
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/pquerna/otp/totp"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -167,4 +169,142 @@ func TestPrimaryEmailHardened_SendSecondaryMFAValidation(t *testing.T) {
 		h.SendAccountChangeSecondaryMFA(c)
 		assert.Equal(t, http.StatusBadRequest, w.Code)
 	})
+}
+
+func TestPrimaryEmailHardened_WriteChallengeSendErr(t *testing.T) {
+	h := newMinimalMFAHandler(nil)
+
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"send limit", accountrecovery.ErrChallengeSendLimit, http.StatusTooManyRequests},
+		{"send cooldown", accountrecovery.ErrChallengeSendCooldown, http.StatusTooManyRequests},
+		{"consumed", accountrecovery.ErrChallengeConsumed, http.StatusForbidden},
+		{"expired", accountrecovery.ErrChallengeExpired, http.StatusForbidden},
+		{"unknown", errors.New("boom"), http.StatusInternalServerError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w := newTestGinCtx(http.MethodPost, "/", "", uuid.NewString())
+			h.writeChallengeSendErr(c, tc.err)
+			assert.Equal(t, tc.want, w.Code)
+		})
+	}
+}
+
+func TestPrimaryEmailHardened_RequestLoginFamilyIDFallbacks(t *testing.T) {
+	h := newMinimalMFAHandler(nil)
+	assert.Equal(t, uuid.Nil.String(), h.requestLoginFamilyID(nil))
+
+	fid := uuid.NewString()
+	c, _ := newTestGinCtx(http.MethodPost, "/", "", uuid.NewString())
+	c.Set("login_family_id", fid)
+	assert.Equal(t, fid, h.requestLoginFamilyID(c))
+
+	sid := uuid.NewString()
+	c2, _ := newTestGinCtx(http.MethodPost, "/", "", uuid.NewString())
+	c2.Set("session_id", sid)
+	assert.Equal(t, sid, h.requestLoginFamilyID(c2))
+
+	c3, _ := newTestGinCtx(http.MethodPost, "/", "", "")
+	assert.Equal(t, uuid.Nil.String(), h.requestLoginFamilyID(c3))
+}
+
+func TestPrimaryEmailHardened_VerifyCodeWithMethodAndSecondaryOptionsDB(t *testing.T) {
+	db := iuNewTestDB(t)
+	kr := iuKeyring(t)
+	rdb := iuNewTestRedis(t)
+	h := sfWebAuthnHandler(t, db, rdb, kr)
+	ctx := context.Background()
+
+	userID := iuCreateUser(t, db, iuPassword)
+	secret := iuEnrollTOTP(t, db, kr, userID)
+
+	// Insert one mature, one immature, and one contested backup email.
+	matureEmail := "m-" + uuid.NewString()[:8] + "@example.test"
+	_, err := db.Exec(`
+		INSERT INTO user_backup_emails (user_id, email, normalized_email, mailbox_key, verified_at, matures_at)
+		VALUES ($1, $2, $2, $2, NOW() - INTERVAL '48 hours', NOW() - INTERVAL '1 hour')
+	`, userID, matureEmail)
+	require.NoError(t, err)
+
+	immatureEmail := "i-" + uuid.NewString()[:8] + "@example.test"
+	_, err = db.Exec(`
+		INSERT INTO user_backup_emails (user_id, email, normalized_email, mailbox_key, verified_at)
+		VALUES ($1, $2, $2, $2, NOW())
+	`, userID, immatureEmail)
+	require.NoError(t, err)
+
+	contestedEmail := "c-" + uuid.NewString()[:8] + "@example.test"
+	_, err = db.Exec(`
+		INSERT INTO user_backup_emails (user_id, email, normalized_email, mailbox_key, verified_at, matures_at, maturity_contested_at)
+		VALUES ($1, $2, $2, $2, NOW() - INTERVAL '48 hours', NOW() - INTERVAL '1 hour', NOW())
+	`, userID, contestedEmail)
+	require.NoError(t, err)
+
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	enrolled, offers, err := h.loadSecondaryMFAOptionsTx(ctx, tx, userID)
+	require.NoError(t, err)
+	assert.True(t, enrolled.TOTPConfirmed)
+	assert.True(t, enrolled.BackupEmail)
+	require.Len(t, offers, 1, "only mature uncontested verified backup emails are offered")
+
+	// VerifyCodeWithMethodTx accepts a valid TOTP code and labels it "totp".
+	code, err := totp.GenerateCode(secret, time.Now())
+	require.NoError(t, err)
+	verified, method, err := h.VerifyCodeWithMethodTx(ctx, tx, userID, stepup.PurposePrimaryEmailChange, code)
+	require.NoError(t, err)
+	assert.True(t, verified)
+	assert.Equal(t, "totp", method)
+
+	// Invalid code returns false with empty method.
+	verified, method, err = h.VerifyCodeWithMethodTx(ctx, tx, userID, stepup.PurposePrimaryEmailChange, "000000")
+	require.NoError(t, err)
+	assert.False(t, verified)
+	assert.Empty(t, method)
+
+	// Verify secondary MFA input validation & TOTP challenge consumption.
+	status, _ := h.verifyEmailChangeSecondaryMFATx(ctx, tx, secondaryMFACheckInput{
+		userID:      userID,
+		challengeID: "not-a-uuid",
+		input:       &secondaryMFAInput{Method: "totp", Code: "123456"},
+	})
+	assert.Equal(t, http.StatusBadRequest, status)
+
+	familyID := uuid.NewString()
+	ch, err := accountrecovery.CreateChallengeTx(ctx, tx, accountrecovery.CreateChallengeInput{
+		UserID:                  userID,
+		ActionKind:              accountrecovery.ActionEmailChangeSecondary,
+		CredentialEpoch:         "",
+		LoginFamilyID:           familyID,
+		TargetEmailNorm:         "target@example.test",
+		PrimaryMethod:           "webauthn",
+		AllowedSecondaryMethods: []string{"totp"},
+		PrimaryVerified:         true,
+		TTL:                     secondaryChallengeTTL,
+	})
+	require.NoError(t, err)
+
+	status, _ = h.verifyEmailChangeSecondaryMFATx(ctx, tx, secondaryMFACheckInput{
+		userID:      userID,
+		credEpoch:   "",
+		familyID:    familyID,
+		challengeID: ch.ID,
+		input:       &secondaryMFAInput{Method: "unknown", Code: "123456"},
+	})
+	assert.Equal(t, http.StatusForbidden, status)
+
+	status, _ = h.verifyEmailChangeSecondaryMFATx(ctx, tx, secondaryMFACheckInput{
+		userID:      userID,
+		credEpoch:   "",
+		familyID:    familyID,
+		challengeID: ch.ID,
+		input:       &secondaryMFAInput{Method: "totp", Code: "000000"},
+	})
+	assert.Equal(t, http.StatusForbidden, status)
 }

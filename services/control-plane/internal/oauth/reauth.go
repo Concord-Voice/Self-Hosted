@@ -2,9 +2,8 @@ package oauth
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -70,10 +69,6 @@ func extractReauthCaller(c *gin.Context) (reauthCaller, bool) {
 	}, true
 }
 
-func isValidReauthProvider(name string) bool {
-	return name == "google" || name == "apple"
-}
-
 func isValidReauthPurpose(purpose string) bool {
 	return purpose == accountrecovery.SSOReauthPurposeEmailChange ||
 		purpose == accountrecovery.SSOReauthPurposePasswordChange
@@ -104,6 +99,64 @@ func isFreshIssuedAt(iat *time.Time, now time.Time) bool {
 	return now.Sub(*iat) <= maxReauthTokenAge
 }
 
+func (h *Handler) parseReauthBeginRequest(c *gin.Context, providerName string) (reauthBeginRequest, string, [sha256.Size]byte, bool) {
+	var req reauthBeginRequest
+	if !bindBoundedSSORequest(c, &req) {
+		return reauthBeginRequest{}, "", [sha256.Size]byte{}, false
+	}
+	if !isValidReauthPurpose(req.Purpose) {
+		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_purpose"})
+		return reauthBeginRequest{}, "", [sha256.Size]byte{}, false
+	}
+	if err := validateLoopbackRedirect(req.RedirectURI); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error_code": "invalid_redirect_uri",
+			"detail":     err.Error(),
+		})
+		return reauthBeginRequest{}, "", [sha256.Size]byte{}, false
+	}
+	if !codeChallengePattern.MatchString(req.CodeChallenge) {
+		c.JSON(http.StatusBadRequest, gin.H{"error_code": "code_challenge_required"})
+		return reauthBeginRequest{}, "", [sha256.Size]byte{}, false
+	}
+	bridgePort, ok := h.initiateBridgePort(c, providerName, req.RedirectURI)
+	if !ok {
+		return reauthBeginRequest{}, "", [sha256.Size]byte{}, false
+	}
+	bindingDigest, ok := clientBindingDigest(c)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+		return reauthBeginRequest{}, "", [sha256.Size]byte{}, false
+	}
+	return req, bridgePort, bindingDigest, true
+}
+
+func (h *Handler) ensureProviderLinked(c *gin.Context, userID, providerName string) bool {
+	var linked bool
+	if err := h.deps.DB.QueryRowContext(c.Request.Context(),
+		`SELECT EXISTS (SELECT 1 FROM user_sso_identities WHERE user_id = $1 AND provider = $2)`,
+		userID, providerName,
+	).Scan(&linked); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "db_unavailable"})
+		return false
+	}
+	if !linked {
+		c.JSON(http.StatusNotFound, gin.H{
+			"error": "Provider is not linked to this account",
+			"code":  "sso_provider_not_linked",
+		})
+		return false
+	}
+	return true
+}
+
+func reauthAuthorizationURL(provider Provider, providerName, state, nonce, challenge, redirectURI string) string {
+	if providerName == "apple" {
+		return provider.AuthorizationURL(state, nonce, challenge)
+	}
+	return buildGoogleReauthURL(provider, state, nonce, challenge, redirectURI)
+}
+
 // ReauthBegin handles POST /api/v1/auth/sso/:provider/reauth/begin.
 // It initiates a fresh, client-bound SSO re-authentication ceremony for an
 // already-authenticated user whose account has the provider linked.
@@ -113,77 +166,22 @@ func (h *Handler) ReauthBegin(c *gin.Context) {
 		return
 	}
 
-	providerName := c.Param("provider")
-	if !isValidReauthProvider(providerName) {
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
-		return
-	}
-	provider, err := h.deps.Registry.Get(providerName)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
-		return
-	}
-
-	var req reauthBeginRequest
-	if err := bindSSORequest(c, &req); err != nil {
-		if errors.Is(err, errSSORequestTooLarge) {
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error_code": "request_too_large"})
-			return
-		}
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
-		return
-	}
-	if !isValidReauthPurpose(req.Purpose) {
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_purpose"})
-		return
-	}
-	if err := validateLoopbackRedirect(req.RedirectURI); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error_code": "invalid_redirect_uri",
-			"detail":     err.Error(),
-		})
-		return
-	}
-	if !codeChallengePattern.MatchString(req.CodeChallenge) {
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "code_challenge_required"})
-		return
-	}
-
-	bridgePort, ok := h.initiateBridgePort(c, providerName, req.RedirectURI)
+	providerName, provider, ok := h.resolveClientDrivenProvider(c)
 	if !ok {
 		return
 	}
-	bindingDigest, ok := clientBindingDigest(c)
-	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
-		return
-	}
 
-	var linked bool
-	if err := h.deps.DB.QueryRowContext(c.Request.Context(),
-		`SELECT EXISTS (SELECT 1 FROM user_sso_identities WHERE user_id = $1 AND provider = $2)`,
-		caller.userID, providerName,
-	).Scan(&linked); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "db_unavailable"})
+	req, bridgePort, bindingDigest, ok := h.parseReauthBeginRequest(c, providerName)
+	if !ok {
 		return
 	}
-	if !linked {
-		c.JSON(http.StatusNotFound, gin.H{
-			"error": "Provider is not linked to this account",
-			"code":  "sso_provider_not_linked",
-		})
+	if !h.ensureProviderLinked(c, caller.userID, providerName) {
 		return
 	}
 
 	state := randomString(entropyBytes)
 	nonce := randomString(entropyBytes)
-
-	var authURL string
-	if providerName == "apple" {
-		authURL = provider.AuthorizationURL(state, nonce, req.CodeChallenge)
-	} else {
-		authURL = buildGoogleReauthURL(provider, state, nonce, req.CodeChallenge, req.RedirectURI)
-	}
+	authURL := reauthAuthorizationURL(provider, providerName, state, nonce, req.CodeChallenge, req.RedirectURI)
 
 	rec := ssoStateRecord{
 		Provider:            providerName,
@@ -199,24 +197,36 @@ func (h *Handler) ReauthBegin(c *gin.Context) {
 		ReauthEpoch:         caller.epoch,
 		ReauthFamilyID:      caller.familyID,
 	}
-	payload, err := json.Marshal(rec)
-	if err != nil {
-		panic(fmt.Errorf("oauth: marshal reauth state record: %w", err))
-	}
-	if err := h.deps.Redis.Set(c.Request.Context(), stateKeyPrefix+state, payload, stateTTL).Err(); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "redis_unavailable"})
-		return
-	}
+	h.persistAndRespondAuthStart(c, rec, bridgePort, authURL)
+}
 
-	if providerName == "apple" && !h.publishAppleBridgeMapping(c, state, bridgePort) {
-		return
-	}
+func matchesReauthState(rec *ssoStateRecord, caller reauthCaller) bool {
+	return rec.Intent == ssoIntentReauth &&
+		isValidReauthPurpose(rec.ReauthPurpose) &&
+		subtle.ConstantTimeCompare([]byte(rec.ReauthUserID), []byte(caller.userID)) == 1 &&
+		subtle.ConstantTimeCompare([]byte(rec.ReauthFamilyID), []byte(caller.familyID)) == 1 &&
+		subtle.ConstantTimeCompare([]byte(rec.ReauthEpoch), []byte(caller.epoch)) == 1
+}
 
-	c.JSON(http.StatusOK, gin.H{
-		"auth_url": authURL,
-		"state":    state,
-		"nonce":    nonce,
-	})
+func (h *Handler) ensureReauthIdentityOwned(ctx context.Context, c *gin.Context, userID, providerName, providerUserID string) bool {
+	// Strict ownership check: NEVER auto-link by email (preserves Apple
+	// privaterelay non-auto-link rules as well).
+	var matches bool
+	if err := h.deps.DB.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM user_sso_identities WHERE user_id = $1 AND provider = $2 AND provider_user_id = $3)`,
+		userID, providerName, providerUserID,
+	).Scan(&matches); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "db_unavailable"})
+		return false
+	}
+	if !matches {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "SSO identity does not match linked account",
+			"code":  "sso_identity_mismatch",
+		})
+		return false
+	}
+	return true
 }
 
 // ReauthComplete handles POST /api/v1/auth/sso/:provider/reauth/complete.
@@ -229,41 +239,22 @@ func (h *Handler) ReauthComplete(c *gin.Context) {
 		return
 	}
 
-	providerName := c.Param("provider")
-	if !isValidReauthProvider(providerName) {
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
-		return
-	}
-	provider, err := h.deps.Registry.Get(providerName)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error_code": "unknown_provider"})
+	providerName, provider, ok := h.resolveClientDrivenProvider(c)
+	if !ok {
 		return
 	}
 
 	var req reauthCompleteRequest
-	if err := bindSSORequest(c, &req); err != nil {
-		if errors.Is(err, errSSORequestTooLarge) {
-			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error_code": "request_too_large"})
-			return
-		}
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
-		return
-	}
-	if len(req.State) > maxStateLength {
-		c.JSON(http.StatusBadRequest, gin.H{"error_code": "invalid_request"})
+	if !bindBoundedSSORequest(c, &req) {
 		return
 	}
 
 	ctx := c.Request.Context()
-	rec, ok := h.consumeAndVerifySSOState(ctx, c, providerName, req.State)
+	rec, ok := h.consumeSessionState(c, providerName, req.State)
 	if !ok {
 		return
 	}
-	if rec.Intent != ssoIntentReauth ||
-		!isValidReauthPurpose(rec.ReauthPurpose) ||
-		subtle.ConstantTimeCompare([]byte(rec.ReauthUserID), []byte(caller.userID)) != 1 ||
-		subtle.ConstantTimeCompare([]byte(rec.ReauthFamilyID), []byte(caller.familyID)) != 1 ||
-		subtle.ConstantTimeCompare([]byte(rec.ReauthEpoch), []byte(caller.epoch)) != 1 {
+	if !matchesReauthState(rec, caller) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error_code": "invalid_state"})
 		return
 	}
@@ -272,22 +263,7 @@ func (h *Handler) ReauthComplete(c *gin.Context) {
 	if !ok {
 		return
 	}
-
-	// Strict ownership check: NEVER auto-link by email (preserves Apple
-	// privaterelay non-auto-link rules as well).
-	var matches bool
-	if err := h.deps.DB.QueryRowContext(ctx,
-		`SELECT EXISTS (SELECT 1 FROM user_sso_identities WHERE user_id = $1 AND provider = $2 AND provider_user_id = $3)`,
-		caller.userID, providerName, providerUserID,
-	).Scan(&matches); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error_code": "db_unavailable"})
-		return
-	}
-	if !matches {
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": "SSO identity does not match linked account",
-			"code":  "sso_identity_mismatch",
-		})
+	if !h.ensureReauthIdentityOwned(ctx, c, caller.userID, providerName, providerUserID) {
 		return
 	}
 

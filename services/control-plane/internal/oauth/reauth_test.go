@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -45,6 +46,8 @@ type reauthStubState struct {
 	insertedProofHash [][]byte
 	lastExecQueries   []string
 	lastQuery         string
+	queryErr          error
+	execErr           error
 }
 
 var (
@@ -109,6 +112,9 @@ func (reauthStubConn) QueryContext(_ context.Context, query string, args []drive
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.lastQuery = query
+	if st.queryErr != nil {
+		return nil, st.queryErr
+	}
 
 	if strings.Contains(query, "user_sso_identities") && len(args) == 2 {
 		uid, _ := args[0].Value.(string)
@@ -134,6 +140,9 @@ func (reauthStubConn) ExecContext(_ context.Context, query string, args []driver
 	st := currentReauthStub()
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if st.execErr != nil {
+		return nil, st.execErr
+	}
 	st.lastExecQueries = append(st.lastExecQueries, query)
 	if strings.Contains(query, "INSERT INTO sso_reauth_proofs") && len(args) >= 1 {
 		if b, ok := args[0].Value.([]byte); ok {
@@ -694,4 +703,426 @@ func TestProviderSession_RejectsReauthState(t *testing.T) {
 	h.ProviderSession(c)
 
 	require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+}
+
+func TestIsFreshIssuedAt_Boundaries(t *testing.T) {
+	now := time.Now().UTC()
+	assert.False(t, isFreshIssuedAt(nil, now))
+
+	futureSkew := now.Add(maxReauthClockSkew + time.Second)
+	assert.False(t, isFreshIssuedAt(&futureSkew, now))
+
+	withinSkew := now.Add(maxReauthClockSkew - time.Second)
+	assert.True(t, isFreshIssuedAt(&withinSkew, now))
+
+	tooOld := now.Add(-maxReauthTokenAge - time.Second)
+	assert.False(t, isFreshIssuedAt(&tooOld, now))
+
+	atLimit := now.Add(-maxReauthTokenAge + time.Second)
+	assert.True(t, isFreshIssuedAt(&atLimit, now))
+}
+
+func TestReauthBegin_UnauthenticatedAndInvalidGrant(t *testing.T) {
+	h, _, _, _, _, setCaller := newReauthTestEnv(t)
+
+	// Missing user_id completely.
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Params = gin.Params{{Key: "provider", Value: "google"}}
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/auth/sso/google/reauth/begin", strings.NewReader(`{}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	h.ReauthBegin(c)
+	require.Equal(t, http.StatusUnauthorized, rec.Code)
+
+	// Mismatched verified grant (uuid.Nil family ID).
+	uid := uuid.NewString()
+	epoch := strings.Repeat("a", 32)
+	rec2 := doReauthBegin(t, h, setCaller, "google", uid, uuid.Nil, epoch, testClientBindingHeader(t), map[string]any{
+		"purpose":        accountrecovery.SSOReauthPurposeEmailChange,
+		"redirect_uri":   "http://127.0.0.1:43210/oauth/callback",
+		"code_challenge": testPKCEChallenge(t),
+	})
+	require.Equal(t, http.StatusUnauthorized, rec2.Code)
+}
+
+func TestReauthBegin_UnsupportedAndDisabledProvider(t *testing.T) {
+	h, _, _, _, _, setCaller := newReauthTestEnv(t)
+	uid := uuid.NewString()
+	familyID := uuid.New()
+	epoch := strings.Repeat("a", 32)
+	binding := testClientBindingHeader(t)
+	body := map[string]any{
+		"purpose":        accountrecovery.SSOReauthPurposeEmailChange,
+		"redirect_uri":   "http://127.0.0.1:43210/oauth/callback",
+		"code_challenge": testPKCEChallenge(t),
+	}
+
+	rec := doReauthBegin(t, h, setCaller, "github", uid, familyID, epoch, binding, body)
+	require.Equal(t, http.StatusNotFound, rec.Code)
+
+	// Unregistered provider (empty registry).
+	hEmpty := NewHandler(HandlerDeps{
+		Registry: NewRegistry(),
+		Redis:    h.deps.Redis,
+		DB:       h.deps.DB,
+		CFKV:     h.deps.CFKV,
+	})
+	rec2 := doReauthBegin(t, hEmpty, setCaller, "google", uid, familyID, epoch, binding, body)
+	require.Equal(t, http.StatusNotFound, rec2.Code)
+}
+
+func TestReauthBegin_ValidationErrors(t *testing.T) {
+	h, _, stub, _, _, setCaller := newReauthTestEnv(t)
+	uid := uuid.NewString()
+	familyID := uuid.New()
+	epoch := strings.Repeat("a", 32)
+	stub.linkedProviders[uid+"|google"] = true
+	binding := testClientBindingHeader(t)
+
+	// Malformed JSON body.
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Params = gin.Params{{Key: "provider", Value: "google"}}
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/auth/sso/google/reauth/begin", strings.NewReader(`{bad`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set(clientBindingHeader, binding)
+	setCaller(c, uid, familyID, epoch)
+	h.ReauthBegin(c)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Oversized JSON body (413).
+	oversized := `{"purpose":"` + strings.Repeat("x", maxSSORequestBytes+10) + `"}`
+	recLarge := httptest.NewRecorder()
+	cLarge, _ := gin.CreateTestContext(recLarge)
+	cLarge.Params = gin.Params{{Key: "provider", Value: "google"}}
+	cLarge.Request = httptest.NewRequest(http.MethodPost, "/api/v1/auth/sso/google/reauth/begin", strings.NewReader(oversized))
+	cLarge.Request.Header.Set("Content-Type", "application/json")
+	cLarge.Request.Header.Set(clientBindingHeader, binding)
+	setCaller(cLarge, uid, familyID, epoch)
+	h.ReauthBegin(cLarge)
+	require.Equal(t, http.StatusRequestEntityTooLarge, recLarge.Code)
+
+	// Invalid purpose.
+	recPurpose := doReauthBegin(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+		"purpose":        "delete_everything",
+		"redirect_uri":   "http://127.0.0.1:43210/oauth/callback",
+		"code_challenge": testPKCEChallenge(t),
+	})
+	require.Equal(t, http.StatusBadRequest, recPurpose.Code)
+	assert.Contains(t, recPurpose.Body.String(), "invalid_purpose")
+
+	// Invalid redirect URI (non-loopback).
+	recRedir := doReauthBegin(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+		"purpose":        accountrecovery.SSOReauthPurposeEmailChange,
+		"redirect_uri":   "https://evil.example.test/callback",
+		"code_challenge": testPKCEChallenge(t),
+	})
+	require.Equal(t, http.StatusBadRequest, recRedir.Code)
+	assert.Contains(t, recRedir.Body.String(), "invalid_redirect_uri")
+
+	// Invalid code_challenge format.
+	recChall := doReauthBegin(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+		"purpose":        accountrecovery.SSOReauthPurposeEmailChange,
+		"redirect_uri":   "http://127.0.0.1:43210/oauth/callback",
+		"code_challenge": "short",
+	})
+	require.Equal(t, http.StatusBadRequest, recChall.Code)
+	assert.Contains(t, recChall.Body.String(), "code_challenge_required")
+
+	// DB unavailable on linked-provider check.
+	stub.queryErr = errors.New("db down")
+	recDB := doReauthBegin(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+		"purpose":        accountrecovery.SSOReauthPurposeEmailChange,
+		"redirect_uri":   "http://127.0.0.1:43210/oauth/callback",
+		"code_challenge": testPKCEChallenge(t),
+	})
+	stub.queryErr = nil
+	require.Equal(t, http.StatusInternalServerError, recDB.Code)
+	assert.Contains(t, recDB.Body.String(), "db_unavailable")
+}
+
+func TestReauthBegin_AppleWithoutCFKVFailsClosed(t *testing.T) {
+	h, _, stub, _, _, setCaller := newReauthTestEnv(t)
+	hNoKV := NewHandler(HandlerDeps{
+		Registry: h.deps.Registry,
+		Redis:    h.deps.Redis,
+		DB:       h.deps.DB,
+		CFKV:     nil,
+	})
+	uid := uuid.NewString()
+	familyID := uuid.New()
+	epoch := strings.Repeat("a", 32)
+	stub.linkedProviders[uid+"|apple"] = true
+
+	rec := doReauthBegin(t, hNoKV, setCaller, "apple", uid, familyID, epoch, testClientBindingHeader(t), map[string]any{
+		"purpose":        accountrecovery.SSOReauthPurposeEmailChange,
+		"redirect_uri":   "http://127.0.0.1:43210/oauth/callback",
+		"code_challenge": testPKCEChallenge(t),
+	})
+	assert.GreaterOrEqual(t, rec.Code, 500)
+}
+
+func TestReauthComplete_ErrorPathsAndExpiredState(t *testing.T) {
+	h, mr, stub, priv, _, setCaller := newReauthTestEnv(t)
+	uid := uuid.NewString()
+	familyID := uuid.New()
+	epoch := strings.Repeat("9", 32)
+	stub.linkedProviders[uid+"|google"] = true
+	stub.ownedIdentities[uid+"|google|google-sub-123"] = true
+	binding := testClientBindingHeader(t)
+
+	// Unauthenticated caller.
+	recUnauth := httptest.NewRecorder()
+	cUnauth, _ := gin.CreateTestContext(recUnauth)
+	cUnauth.Params = gin.Params{{Key: "provider", Value: "google"}}
+	cUnauth.Request = httptest.NewRequest(http.MethodPost, "/api/v1/auth/sso/google/reauth/complete", strings.NewReader(`{}`))
+	cUnauth.Request.Header.Set("Content-Type", "application/json")
+	h.ReauthComplete(cUnauth)
+	require.Equal(t, http.StatusUnauthorized, recUnauth.Code)
+
+	// Unsupported provider.
+	recProv := doReauthComplete(t, h, setCaller, "github", uid, familyID, epoch, binding, map[string]any{
+		"id_token": "tok",
+		"state":    "st",
+	})
+	require.Equal(t, http.StatusNotFound, recProv.Code)
+
+	// Malformed JSON body.
+	recBad := httptest.NewRecorder()
+	cBad, _ := gin.CreateTestContext(recBad)
+	cBad.Params = gin.Params{{Key: "provider", Value: "google"}}
+	cBad.Request = httptest.NewRequest(http.MethodPost, "/api/v1/auth/sso/google/reauth/complete", strings.NewReader(`{bad`))
+	cBad.Request.Header.Set("Content-Type", "application/json")
+	cBad.Request.Header.Set(clientBindingHeader, binding)
+	setCaller(cBad, uid, familyID, epoch)
+	h.ReauthComplete(cBad)
+	require.Equal(t, http.StatusBadRequest, recBad.Code)
+
+	// Oversized state length.
+	recLongState := doReauthComplete(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+		"id_token": "tok",
+		"state":    strings.Repeat("s", maxStateLength+1),
+	})
+	require.Equal(t, http.StatusBadRequest, recLongState.Code)
+
+	// Expired state (removed from Redis before completion).
+	beginRec := doReauthBegin(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+		"purpose":        accountrecovery.SSOReauthPurposeEmailChange,
+		"redirect_uri":   "http://127.0.0.1:43210/oauth/callback",
+		"code_challenge": testPKCEChallenge(t),
+	})
+	require.Equal(t, http.StatusOK, beginRec.Code)
+	var beginResp struct {
+		State string `json:"state"`
+		Nonce string `json:"nonce"`
+	}
+	require.NoError(t, json.Unmarshal(beginRec.Body.Bytes(), &beginResp))
+	mr.Del(stateKeyPrefix + beginResp.State)
+
+	recExp := doReauthComplete(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+		"id_token": "tok",
+		"state":    beginResp.State,
+	})
+	require.Equal(t, http.StatusUnauthorized, recExp.Code)
+
+	// Sign-in state (empty Intent) must be rejected by ReauthComplete.
+	beginSignin := doReauthBegin(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+		"purpose":        accountrecovery.SSOReauthPurposeEmailChange,
+		"redirect_uri":   "http://127.0.0.1:43210/oauth/callback",
+		"code_challenge": testPKCEChallenge(t),
+	})
+	require.Equal(t, http.StatusOK, beginSignin.Code)
+	var signResp struct {
+		State string `json:"state"`
+		Nonce string `json:"nonce"`
+	}
+	require.NoError(t, json.Unmarshal(beginSignin.Body.Bytes(), &signResp))
+	rawState, err := mr.Get(stateKeyPrefix + signResp.State)
+	require.NoError(t, err)
+	var sr ssoStateRecord
+	require.NoError(t, json.Unmarshal([]byte(rawState), &sr))
+	sr.Intent = ""
+	modState, err := json.Marshal(sr)
+	require.NoError(t, err)
+	require.NoError(t, mr.Set(stateKeyPrefix+signResp.State, string(modState)))
+
+	recWrongIntent := doReauthComplete(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+		"id_token": "tok",
+		"state":    signResp.State,
+	})
+	require.Equal(t, http.StatusUnauthorized, recWrongIntent.Code)
+
+	// Helper to start a valid Google reauth state.
+	startGoogle := func() (string, string) {
+		r := doReauthBegin(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+			"purpose":        accountrecovery.SSOReauthPurposeEmailChange,
+			"redirect_uri":   "http://127.0.0.1:43210/oauth/callback",
+			"code_challenge": testPKCEChallenge(t),
+		})
+		require.Equal(t, http.StatusOK, r.Code)
+		var out struct {
+			State string `json:"state"`
+			Nonce string `json:"nonce"`
+		}
+		require.NoError(t, json.Unmarshal(r.Body.Bytes(), &out))
+		return out.State, out.Nonce
+	}
+
+	now := time.Now()
+
+	// Google invalid id_token.
+	st1, _ := startGoogle()
+	recBadTok := doReauthComplete(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+		"id_token": "not-a-jwt",
+		"state":    st1,
+	})
+	require.Equal(t, http.StatusUnauthorized, recBadTok.Code)
+	assert.Contains(t, recBadTok.Body.String(), "invalid_id_token")
+
+	// Google unverified email.
+	st2, n2 := startGoogle()
+	unverifiedGoogle := signGoogleToken(t, priv, "reauth-kid", jwt.MapClaims{
+		"iss":            "https://accounts.google.com",
+		"aud":            "test-client.apps.googleusercontent.com",
+		"sub":            "google-sub-123",
+		"email":          "owner@example.test",
+		"email_verified": false,
+		"nonce":          n2,
+		"iat":            now.Unix(),
+		"exp":            now.Add(time.Hour).Unix(),
+	})
+	recUnver := doReauthComplete(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+		"id_token": unverifiedGoogle,
+		"state":    st2,
+	})
+	require.Equal(t, http.StatusForbidden, recUnver.Code)
+	assert.Contains(t, recUnver.Body.String(), "oauth_email_unverified")
+
+	// DB error on strict ownership check.
+	st3, n3 := startGoogle()
+	validGoogle := signGoogleToken(t, priv, "reauth-kid", jwt.MapClaims{
+		"iss":            "https://accounts.google.com",
+		"aud":            "test-client.apps.googleusercontent.com",
+		"sub":            "google-sub-123",
+		"email":          "owner@example.test",
+		"email_verified": true,
+		"nonce":          n3,
+		"iat":            now.Unix(),
+		"exp":            now.Add(time.Hour).Unix(),
+	})
+	stub.queryErr = errors.New("db down")
+	recOwnErr := doReauthComplete(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+		"id_token": validGoogle,
+		"state":    st3,
+	})
+	stub.queryErr = nil
+	require.Equal(t, http.StatusInternalServerError, recOwnErr.Code)
+	assert.Contains(t, recOwnErr.Body.String(), "db_unavailable")
+
+	// DB error on proof minting.
+	st4, n4 := startGoogle()
+	validGoogle2 := signGoogleToken(t, priv, "reauth-kid", jwt.MapClaims{
+		"iss":            "https://accounts.google.com",
+		"aud":            "test-client.apps.googleusercontent.com",
+		"sub":            "google-sub-123",
+		"email":          "owner@example.test",
+		"email_verified": true,
+		"nonce":          n4,
+		"iat":            now.Unix(),
+		"exp":            now.Add(time.Hour).Unix(),
+	})
+	stub.execErr = errors.New("insert failed")
+	recMintErr := doReauthComplete(t, h, setCaller, "google", uid, familyID, epoch, binding, map[string]any{
+		"id_token": validGoogle2,
+		"state":    st4,
+	})
+	stub.execErr = nil
+	require.Equal(t, http.StatusInternalServerError, recMintErr.Code)
+	assert.Contains(t, recMintErr.Body.String(), "reauth_proof_failed")
+}
+
+func TestReauthComplete_AppleTokenValidationErrors(t *testing.T) {
+	h, _, stub, priv, _, setCaller := newReauthTestEnv(t)
+	uid := uuid.NewString()
+	familyID := uuid.New()
+	epoch := strings.Repeat("8", 32)
+	stub.linkedProviders[uid+"|apple"] = true
+	stub.ownedIdentities[uid+"|apple|apple-sub-owner"] = true
+	binding := testClientBindingHeader(t)
+
+	startApple := func() (string, string) {
+		r := doReauthBegin(t, h, setCaller, "apple", uid, familyID, epoch, binding, map[string]any{
+			"purpose":        accountrecovery.SSOReauthPurposePasswordChange,
+			"redirect_uri":   "http://127.0.0.1:43210/oauth/callback",
+			"code_challenge": testPKCEChallenge(t),
+		})
+		require.Equal(t, http.StatusOK, r.Code, r.Body.String())
+		var out struct {
+			State string `json:"state"`
+			Nonce string `json:"nonce"`
+		}
+		require.NoError(t, json.Unmarshal(r.Body.Bytes(), &out))
+		return out.State, out.Nonce
+	}
+
+	now := time.Now()
+
+	// Invalid Apple id_token.
+	st1, _ := startApple()
+	recBad := doReauthComplete(t, h, setCaller, "apple", uid, familyID, epoch, binding, map[string]any{
+		"id_token": "not-a-jwt",
+		"state":    st1,
+	})
+	require.Equal(t, http.StatusUnauthorized, recBad.Code)
+	assert.Contains(t, recBad.Body.String(), "invalid_id_token")
+
+	// Unverified Apple email.
+	st2, n2 := startApple()
+	unverApple := signGoogleToken(t, priv, "reauth-kid", jwt.MapClaims{
+		"iss":             "https://appleid.apple.com",
+		"aud":             "chat.concordvoice.signin",
+		"sub":             "apple-sub-owner",
+		"email":           "relay-user@privaterelay.appleid.com",
+		"email_verified":  "false",
+		"nonce":           n2,
+		"nonce_supported": true,
+		"iat":             now.Add(-10 * time.Second).Unix(),
+		"exp":             now.Add(time.Hour).Unix(),
+	})
+	recUnver := doReauthComplete(t, h, setCaller, "apple", uid, familyID, epoch, binding, map[string]any{
+		"id_token": unverApple,
+		"state":    st2,
+	})
+	require.Equal(t, http.StatusForbidden, recUnver.Code)
+	assert.Contains(t, recUnver.Body.String(), "oauth_email_unverified")
+
+	// Stale Apple iat.
+	st3, n3 := startApple()
+	staleApple := signGoogleToken(t, priv, "reauth-kid", jwt.MapClaims{
+		"iss":             "https://appleid.apple.com",
+		"aud":             "chat.concordvoice.signin",
+		"sub":             "apple-sub-owner",
+		"email":           "relay-user@privaterelay.appleid.com",
+		"email_verified":  "true",
+		"nonce":           n3,
+		"nonce_supported": true,
+		"iat":             now.Add(-6 * time.Minute).Unix(),
+		"exp":             now.Add(time.Hour).Unix(),
+	})
+	recStale := doReauthComplete(t, h, setCaller, "apple", uid, familyID, epoch, binding, map[string]any{
+		"id_token": staleApple,
+		"state":    st3,
+	})
+	require.Equal(t, http.StatusUnauthorized, recStale.Code)
+	assert.Contains(t, recStale.Body.String(), "reauth_not_fresh")
+}
+
+func TestVerifyReauthIDToken_UnknownProvider(t *testing.T) {
+	h, _, _, _, _, _ := newReauthTestEnv(t)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	sub, ok := h.verifyReauthIDToken(context.Background(), c, nil, "tok", "nonce")
+	assert.False(t, ok)
+	assert.Empty(t, sub)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
