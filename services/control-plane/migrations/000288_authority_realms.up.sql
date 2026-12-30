@@ -1,8 +1,8 @@
 -- 000288_authority_realms.up.sql
--- Every account authority realm that this server has used (design:
+-- The account authority realms that must not be used again (design:
 -- docs/superpowers/specs/2026-12-24-split-credential-server-design.md,
--- section 2). The first authority setup takes the server's credential realm.
--- A later one must not: it has other root keys, and apps would read the old
+-- section 2). The first authority setup takes the server's credential realm,
+-- unless that id existed before this migration. A later one must not: it has other root keys, and apps would read the old
 -- realm with new keys as an attack. This table tells the two apart, so a row
 -- is never changed or removed.
 SET LOCAL lock_timeout = '3s';
@@ -11,13 +11,12 @@ CREATE TABLE authority_realms (
     realm_id UUID PRIMARY KEY
 );
 
--- Realms that an account is, or was, bound to, and the server id if it exists
--- already: this database cannot tell whether an authority has used that one.
--- An upgrade from before 000261 has none yet. The control plane adds the
--- configured authority's realm on its next start.
+-- The server id, if it exists already, counts as used: this database cannot
+-- tell whether an authority has used it. An upgrade from before 000261 has none
+-- yet; the control plane adds the configured authority's realm on its next
+-- start, before it stores the server id. Other realms were random, so no setup
+-- can take them again.
 INSERT INTO authority_realms (realm_id)
-SELECT realm_id FROM account_key_bindings WHERE realm_id IS NOT NULL
-UNION
 SELECT credential_realm FROM server_identity;
 
 -- Default grants of 000229 give the runtime role set all four rights; only
