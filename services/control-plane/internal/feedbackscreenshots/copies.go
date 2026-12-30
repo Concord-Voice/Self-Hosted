@@ -46,16 +46,11 @@ func repositoryCopies(host, repo string) CopyChecker {
 func headCopy(ctx context.Context, client *http.Client, address string) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, address, nil)
 	if err != nil {
-		return false, fmt.Errorf("build screenshot copy check: %w", err)
+		return false, fmt.Errorf("build screenshot copy check: %w", withoutAddress(err))
 	}
 	resp, err := client.Do(req) // #nosec G704 -- the host is a constant, the repository is operator configuration and the name is a parsed UUID.
 	if err != nil {
-		// The address holds the UUID that opens the original, so it stays out of the log.
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err
-		}
-		return false, fmt.Errorf("check screenshot copy: %w", err)
+		return false, fmt.Errorf("check screenshot copy: %w", withoutAddress(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	switch resp.StatusCode {
@@ -66,4 +61,14 @@ func headCopy(ctx context.Context, client *http.Client, address string) (bool, e
 	default:
 		return false, fmt.Errorf("check screenshot copy: status %d", resp.StatusCode)
 	}
+}
+
+// withoutAddress drops the request address from err. The address holds the UUID
+// that opens the original, so it stays out of the log.
+func withoutAddress(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
 }

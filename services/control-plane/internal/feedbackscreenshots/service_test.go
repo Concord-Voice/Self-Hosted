@@ -533,7 +533,13 @@ func TestSweepKeepsScreenshotsWhenTheCopyCheckFails(t *testing.T) {
 	svc.Retention = HostedRetention
 	calls := 0
 	outage := errors.New("copy host unavailable")
-	svc.Copied = func(context.Context, uuid.UUID) (bool, error) { calls++; return false, outage }
+	svc.Copied = func(checkCtx context.Context, _ uuid.UUID) (bool, error) {
+		calls++
+		deadline, ok := checkCtx.Deadline()
+		require.True(t, ok, "slow checks must not use up the pass")
+		require.LessOrEqual(t, time.Until(deadline), copyChecksTimeout)
+		return false, outage
+	}
 
 	count, err := svc.Sweep(ctx)
 	require.ErrorIs(t, err, outage)
