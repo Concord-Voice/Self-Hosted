@@ -14,7 +14,7 @@ import (
 
 // The real TOTP writers under migration 000189's material trigger (#3680 PR1).
 //
-// TOTPSetup answers 409 for a CONFIRMED row ("Disable it first to re-enroll"),
+// TOTPSetup answers 409 for a CONFIRMED row (errMsgTOTPAlreadyEnabled),
 // so a re-setup can reach an enabled row only between verify-setup and
 // confirm-setup. The re-setup test therefore stops after verify-setup
 // (version 2) and re-runs setup (version 3).
