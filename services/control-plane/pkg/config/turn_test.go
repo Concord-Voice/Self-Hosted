@@ -322,7 +322,7 @@ func TestICEServersFullConfigAllTURNShareSameCredentials(t *testing.T) {
 	assert.Equal(t, servers[1].Credential, servers[3].Credential)
 }
 
-func TestBucketedTURNExpiryAndQuotaConfig(t *testing.T) {
+func TestBucketedTURNExpiry(t *testing.T) {
 	base := time.Date(2026, 12, 29, 10, 15, 0, 0, time.UTC)
 	later := base.Add(30 * time.Minute)
 	e1 := bucketedTURNExpiry(base, defaultTURNCredentialTTL)
@@ -342,14 +342,14 @@ func coturnConfInt(t *testing.T, option string) int {
 	confPath := filepath.Join("..", "..", "..", "..", "infrastructure", "docker", "coturn", "turnserver.conf")
 	raw, err := os.ReadFile(confPath) //nolint:gosec // repo-relative test fixture path
 	require.NoError(t, err)
-	m := regexp.MustCompile(`(?m)^`+regexp.QuoteMeta(option)+`=(\d+)$`).FindAllSubmatch(raw, -1)
+	m := regexp.MustCompile(`(?m)^[ \t]*`+regexp.QuoteMeta(option)+`[ \t=]+(\d+)[ \t]*$`).FindAllSubmatch(raw, -1)
 	require.Len(t, m, 1, "%s must be set exactly once", option)
 	n, err := strconv.Atoi(string(m[0][1]))
 	require.NoError(t, err)
 	return n
 }
 
-// A client allocates one relay per WebRTC transport, TURN URL and network
+// A desktop client allocates one relay per WebRTC transport, TURN URL and network
 // interface, and keeps all of them for the whole call. coturn counts them per
 // user ID, across every device.
 func TestTURNQuotasCoverClientAllocations(t *testing.T) {
@@ -368,9 +368,10 @@ func TestTURNQuotasCoverClientAllocations(t *testing.T) {
 	require.Positive(t, turnURLs)
 
 	userQuota, totalQuota := coturnConfInt(t, "user-quota"), coturnConfInt(t, "total-quota")
-	assert.GreaterOrEqual(t, userQuota, transports*turnURLs*devices*interfaces,
+	perDevice := transports * turnURLs * interfaces
+	assert.GreaterOrEqual(t, userQuota, perDevice*devices,
 		"user-quota must cover transports x TURN URLs x devices x interfaces")
-	assert.Less(t, userQuota*2, totalQuota, "one user must not hold half of the relay pool")
+	assert.LessOrEqual(t, userQuota*2+perDevice, totalQuota, "two users at their limit must leave room for one more device")
 
 	relayPorts := coturnConfInt(t, "max-port") - coturnConfInt(t, "min-port") + 1
 	assert.LessOrEqual(t, totalQuota, relayPorts, "every allocation needs its own relay port")

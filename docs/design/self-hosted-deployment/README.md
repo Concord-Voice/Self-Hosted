@@ -69,7 +69,7 @@ design history, and they are not current operator guidance.
 Five components the children must agree on. Implementation detail lives in each
 child's own spec. This page is the contract between them.
 
-- **TURN quotas and credential lifetimes:** `infrastructure/docker/coturn/turnserver.conf` sets `user-quota=36` alongside `total-quota=100`. coturn counts allocations per user ID across all devices. A desktop client in a call holds 9 on each network interface (3 transports × 3 TURN URLs), so 36 covers two devices with two interfaces each. The total cannot exceed the 101 relay ports, and at 9 allocations per device it is reached at 11 devices. The control plane issues 6-hour TURN REST credentials quantized to 1-hour expiry buckets.
+- **TURN quotas and credential lifetimes:** `infrastructure/docker/coturn/turnserver.conf` sets `user-quota=36` alongside `total-quota=100`. coturn counts allocations per user ID across all devices. A desktop client in a call holds 9 on each network interface (3 transports × 3 TURN URLs), so 36 covers two devices with two interfaces each. The total cannot exceed the 101 relay ports. It fits 11 devices with one interface each, or 5 with two, and three users at their limit can fill it. The control plane issues 6-hour TURN REST credentials quantized to 1-hour expiry buckets.
 
 ### 3.1 Single `INSTANCE_TYPE` seam (#662)
 

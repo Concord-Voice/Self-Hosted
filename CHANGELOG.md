@@ -74,7 +74,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
-- **Voice:** Raised the coturn per-user limit from 8 to 36 relay allocations. One desktop client uses 9 on each network interface, so the limit of 8 refused relays to a user's second device. Restart coturn after you update, because it reads this file only when it starts.
+- **Voice:** Raised the coturn per-user limit from 8 to 36 relay allocations. One desktop client uses 9 on each network interface, so the limit of 8 was too low for one device and left none for a second device. coturn reads this file only when it starts. The archive update procedure restarts it. After any other update, run `docker restart concordvoice-coturn`, which drops active relayed calls.
 - **Host Agent** can start its audit log on Ubuntu systems where the syslog group can write to `/var/log`. Existing trusted audit records and the backup interval survive upgrades.
 - **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
 - **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.
