@@ -280,7 +280,9 @@ func TestEmailMFATargetResolutionAndStatus(t *testing.T) {
 
 	cidWrong := uuid.NewString()
 	require.NoError(t, rdb.Set(ctx, redisKeyPrimaryEmailChangePfx+cidWrong, userID+":wrong@example.test:"+hashCodeSHA256("123456"), time.Minute).Err())
-	assert.Equal(t, http.StatusBadRequest, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cidWrong+`","code":"000000"}`).Code)
+	wrongW := doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cidWrong+`","code":"000000"}`)
+	assert.Equal(t, http.StatusBadRequest, wrongW.Code)
+	assert.Contains(t, wrongW.Body.String(), "Incorrect verification code")
 
 	// 4. resolveEmailMFATarget when pgEmailEnabled == false and Redis key absent -> 400.
 	_, err = db.Exec(`UPDATE users SET email_mfa_enabled = FALSE WHERE id = $1`, userID)

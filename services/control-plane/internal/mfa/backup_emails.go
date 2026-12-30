@@ -284,6 +284,10 @@ func (h *Handler) VerifyBackupEmail(c *gin.Context) {
 		return
 	}
 	if _, err := stepup.LockSubjectTx(ctx, tx, userID, stepup.LockForShare, middleware.TokenCredentialEpoch(c)); err != nil {
+		if err.Status >= http.StatusInternalServerError {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyBackupEmail})
+			return
+		}
 		c.JSON(http.StatusUnauthorized, gin.H{"error": stepup.ErrMsgAuthenticationRequired})
 		return
 	}
