@@ -1675,7 +1675,7 @@ func TestRegisterDefaultsKeyDerivationAlg(t *testing.T) {
 	ts := setupTS(t)
 
 	pub, priv, salt := testhelpers.E2EETestKeys()
-	w := ts.DoRequest("POST", pathAuthRegister, map[string]interface{}{
+	req := map[string]interface{}{
 		"email":               "defaultalg@test.concord.chat",
 		"username":            "defaultalg",
 		"password":            testhelpers.TestAuthPlaintext,
@@ -1685,8 +1685,14 @@ func TestRegisterDefaultsKeyDerivationAlg(t *testing.T) {
 		"public_key":          pub,
 		"wrapped_private_key": priv,
 		"key_derivation_salt": salt,
-		// key_derivation_alg intentionally omitted — should default to "argon2id"
-	}, nil)
+		"key_derivation_alg":  "pbkdf2",
+	}
+	w := ts.DoRequest("POST", pathAuthRegister, req, nil)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Contains(t, w.Body.String(), `"invalid_credential"`)
+
+	delete(req, "key_derivation_alg") // should default to "argon2id"
+	w = ts.DoRequest("POST", pathAuthRegister, req, nil)
 	require.Equal(t, http.StatusCreated, w.Code)
 
 	var regBody map[string]interface{}

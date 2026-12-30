@@ -14,6 +14,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
@@ -89,6 +90,9 @@ func (h *Handler) validateRegistrationPolicy(req *RegisterRequest) (email, code 
 	}
 	if err := ValidatePasswordStrength(req.Password); err != nil {
 		return "", "weak_password", err
+	}
+	if req.KeyDerivationAlg != "" && req.KeyDerivationAlg != splitcredential.LegacyAlg {
+		return "", "", splitcredential.ErrInvalid
 	}
 	return email, "", nil
 }

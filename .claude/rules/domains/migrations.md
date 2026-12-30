@@ -1240,9 +1240,13 @@ control plane's record of an account's E2EE key enrollment with the account auth
 ## Split credential storage (migration 000261)
 
 000261 adds the storage for the split login credential of ADR-0051 (design:
-`docs/superpowers/specs/2026-12-24-split-credential-server-design.md` § 2). No route reads
-or writes the account columns yet.
+`docs/superpowers/specs/2026-12-24-split-credential-server-design.md` § 2).
 
+- **The one writer.** Only `splitcredential.WriteTx` changes the password hash of an existing
+  account. Password change, key replacement and both recovery resets call it under the users
+  row lock, before they write `public_keys`. A legacy account keeps its legacy write; a split
+  account needs a descriptor for the next generation and for the account key the client read.
+  Nothing moves a legacy account to the split credential yet.
 - **The `users` columns.** `credential_protocol` (`legacy` or `split-auth-wrap-v1`),
   `credential_descriptor` and `credential_generation`. A legacy account has no descriptor
   and generation 0; a split account has a descriptor and a generation from 1. The defaults
