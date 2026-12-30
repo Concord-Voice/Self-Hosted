@@ -76,15 +76,15 @@ var adminWebAuthnUserHandle = []byte("admin-user-handle")
 //
 //nolint:revive // Admin* package; Handler is the conventional name (no stutter — admin.Handler).
 type Handler struct {
-	repo     *AdminRepo
-	audit    *AuditLog
-	sessions *SessionStore
-	lockout  *Lockout
-	enroll   *EnrollmentStore
-	webauthn *mfa.WebAuthnService
-	redis    *redis.Client
-	cfg      *config.Config
-	log      *logger.Logger
+	repo           *AdminRepo
+	audit          *AuditLog
+	sessions       *SessionStore
+	lockout        *Lockout
+	enroll         *EnrollmentStore
+	webauthn       *mfa.WebAuthnService
+	redis          *redis.Client
+	cfg            *config.Config
+	log            *logger.Logger
 	server         *ServerArea
 	serviceInvites *serviceinvites.Service
 

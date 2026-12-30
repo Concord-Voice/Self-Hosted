@@ -1095,6 +1095,8 @@ print_summary() {
      Guide: docs/runbooks/selfhost-quickstart.md
   3. Install the rendered nginx vhost:
        sudo cp $nginx_q /etc/nginx/conf.d/ && sudo nginx -t && sudo systemctl reload nginx
+     Then remove nginx's stock default site, which logs addresses and full request lines:
+       sudo rm -f /etc/nginx/sites-enabled/default && sudo nginx -t && sudo systemctl reload nginx
   4. Prepare the security-event log boundary (root, once per host; safe to re-run):
        sudo $boundary_q security-event-logging
      'up' refuses until it exists: the control-plane cannot start without its log stream.

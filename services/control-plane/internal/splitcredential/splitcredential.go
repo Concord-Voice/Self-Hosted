@@ -1,6 +1,7 @@
 // Package splitcredential holds the server's half of the split-auth-wrap-v1
 // credential protocol (ADR-0051): the descriptor, the legacy login proof and
-// the credential upgrade. It has no database or HTTP code.
+// the credential upgrade, and the one writer of a password hash that exists
+// already.
 package splitcredential
 
 import (
@@ -16,6 +17,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -55,14 +57,21 @@ func (d Descriptor) String() string {
 		base64.StdEncoding.EncodeToString(d.Salt[:]), memoryKiB, iterations, parallelism)
 }
 
-// ParseDescriptor accepts only the canonical encoding of a descriptor for realm
-// at exactly the given generation.
-func ParseDescriptor(raw, realm string, generation int64) (Descriptor, error) {
-	if len(raw) > maxDescriptorBytes || generation < 1 || generation > MaxGeneration {
+// ParseDescriptor accepts only the canonical encoding of a descriptor for realm.
+// The caller checks the generation.
+func ParseDescriptor(raw, realm string) (Descriptor, error) {
+	if len(raw) > maxDescriptorBytes {
 		return Descriptor{}, ErrInvalid
 	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber() // a float64 would round a generation
 	var fields []any
-	if json.Unmarshal([]byte(raw), &fields) != nil || len(fields) != 8 {
+	if dec.Decode(&fields) != nil || len(fields) != 8 {
+		return Descriptor{}, ErrInvalid
+	}
+	number, _ := fields[3].(json.Number)
+	generation, err := ParseVersion(number.String())
+	if err != nil || generation == 0 {
 		return Descriptor{}, ErrInvalid
 	}
 	d := Descriptor{Realm: realm, Generation: generation}
@@ -118,7 +127,10 @@ func NewKeys(serverSecret string, syntheticKey []byte) (Keys, error) {
 	}
 	upgrade, err1 := hkdf.Key(sha256.New, []byte(serverSecret), nil, "concord/credential-upgrade-secret/v1", 32)
 	replay, err2 := hkdf.Key(sha256.New, []byte(serverSecret), nil, "concord/credential-upgrade-replay/v1", 32)
-	return Keys{synthetic: syntheticKey, upgrade: upgrade, replay: replay}, errors.Join(err1, err2)
+	if err := errors.Join(err1, err2); err != nil {
+		return Keys{}, err
+	}
+	return Keys{synthetic: syntheticKey, upgrade: upgrade, replay: replay}, nil
 }
 
 // SyntheticDescriptor is the stable made-up descriptor for an email address
@@ -141,8 +153,12 @@ func (k Keys) SyntheticLegacySalt(identifier string) []byte {
 // TicketDigest is the only form of an upgrade ticket that the server stores.
 func TicketDigest(ticket []byte) [32]byte { return sha256.Sum256(ticket) }
 
-// Challenge encrypts the ticket's upgrade secret to the account's public key.
+// Challenge encrypts the ticket's upgrade secret to the account's public key,
+// which must be RSA-4096.
 func (k Keys) Challenge(pub *rsa.PublicKey, ticketDigest [32]byte) ([]byte, error) {
+	if pub == nil || pub.N == nil || pub.N.BitLen() != 4096 {
+		return nil, ErrInvalid
+	}
 	return rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, challengePlaintext(ticketDigest, k.upgradeSecret(ticketDigest)), nil)
 }
 
@@ -222,7 +238,12 @@ func ParseVersion(s string) (int64, error) {
 	return n, nil
 }
 
+// mac panics without a key: only Keys that NewKeys did not make have none, and
+// anyone could make the values of an empty key.
 func mac(key []byte, label string, parts ...[]byte) []byte {
+	if len(key) == 0 {
+		panic("splitcredential: no key")
+	}
 	h := hmac.New(sha256.New, key)
 	h.Write([]byte(label + "\x00"))
 	for _, p := range parts {

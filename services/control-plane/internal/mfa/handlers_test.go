@@ -1158,7 +1158,7 @@ func TestRegenerateBackupCodesWithMFA(t *testing.T) {
 	assert.Len(t, codes, 8)
 }
 
-// --- TOTP Disable (sole real factor refused by min-1 invariant) ---
+// --- TOTP Disable (sole real factor is refused) ---
 
 func TestTOTPDisableWithMFA(t *testing.T) {
 	ts := setupTS(t)
@@ -1177,14 +1177,13 @@ func TestTOTPDisableWithMFA(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, w.Code)
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
-	assert.Equal(t, true, body["min_mfa_required"])
+	assert.Equal(t, true, body["inline_factor_required"])
 
 	// Verify MFA remains enabled
 	w = ts.DoRequest("GET", urlMFAStatus, nil, testhelpers.AuthHeaders(user.AccessToken))
 	var status map[string]interface{}
 	testhelpers.ParseJSON(t, w, &status)
 	assert.Equal(t, true, status["mfa_enabled"])
-	assert.Equal(t, true, status["min_mfa_required"])
 }
 
 // --- Email/SMS Setup (with MFA active) ---
@@ -3391,7 +3390,7 @@ func TestTOTPDisableFullStatusCheck(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, w.Code)
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
-	assert.Equal(t, true, body["min_mfa_required"])
+	assert.Equal(t, true, body["inline_factor_required"])
 
 	// Verify full status reflects factor retained
 	w = ts.DoRequest("GET", urlMFAStatus, nil, auth)

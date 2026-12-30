@@ -23,13 +23,13 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/directory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/emojis"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasureclear"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/feedback"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/feedbackscreenshots"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reportcontract"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/friends"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/graphpresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/health"
@@ -52,12 +52,13 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/purge"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reportcontract"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servercapabilities"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servicedescriptor"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/sessions"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/subscriptions"
@@ -771,10 +772,11 @@ func requireStepUpBudgetWired(log *logger.Logger, u *users.Handler) {
 // permission invalidator (#3453) or no permission-change notifier (#3456).
 //
 // The handler treats a nil invalidator as a no-op, so an unwired one fails
-// OPEN, and silently: a member who removes their last inline factor keeps
-// their cached dangerous permissions on every enforcing server until the cache
-// TTL expires. An unwired notifier is silent too: the desktop never learns to
-// re-read, so it shows controls the mask has removed until the user navigates.
+// OPEN, and silently: a member who lost their last inline factor (D1 refuses
+// that today) would keep their cached dangerous permissions on every enforcing
+// server until the cache TTL expires, and one who enrolls would stay masked. An
+// unwired notifier is silent too: the desktop never learns to re-read, so it
+// shows controls the mask has removed until the user navigates.
 // Boot is where either should surface. It interrogates the HANDLER, never the
 // resolver or hub value, for the reason requirePresenceRecheckWired gives:
 // rbac.NewResolver never returns nil, so checking that value could not see a
@@ -1345,7 +1347,6 @@ func NewRouter(
 	}
 	authHandler.SetServiceInvites(serviceInvitesSvc)
 	mfaHandler.SetCredFence(credFence)
-	mfaHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)
 	authHandler.SetKeyRevocationBroadcaster(websocket.KeyRevocationBroadcaster(hub))
 	authHandler.SetInitialDistributorChecker(rbacResolver.CanDistributeChannelKeyTx)
 	// Wire cross-references (breaks circular init dependency)
@@ -1601,6 +1602,7 @@ func NewRouter(
 	wsHandler := websocket.NewHandler(hub, db, redis, cfg.JWTSecret, cfg.AllowedOrigins,
 		credFence, middleware.SecurityHeaderSet(cfg.Environment, cfg.HSTSHeaderValue))
 	wsHandler.SetAttestation(cfg.RequireClientAttestation, log)
+	wsHandler.SetEmailPolicy(emailPolicy)
 	wsHandler.SetClientMinimums(middleware.ClientMinimumsFromConfig(cfg))
 	wsTicketHandler := auth.NewWSTicketHandler(redis, cfg.JWTSecret)
 	// The one endpoint an own-rule route's password reaches (#3509). It
@@ -1628,7 +1630,7 @@ func NewRouter(
 	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
 		db, redis, log, usersHandler, hub,
-		erasureStepUpWiring{mfaVerifier: mfaHandler, emailSender: emailSvc},
+		erasureStepUpWiring{mfaVerifier: mfaHandler, emailSender: emailSvc, emailDisabled: emailPolicy == config.EmailPolicyDisabled},
 		erasureClearWiring{capture: graphPresenceCapture, nats: natsClient, secret: cfg.MFAEncryptionKey})
 
 	// The erasure drain (#2448). Wired here rather than beside the DM rail for
@@ -2611,7 +2613,7 @@ func NewRouter(
 				mfaRoutes.POST("/phone/setup", middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentStart)
 				mfaRoutes.POST("/phone/retry", middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentRetry)
 				mfaRoutes.POST("/phone/verify", middleware.RateLimitByUserFailClosed(redis, 5, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentVerify)
-				mfaRoutes.POST("/phone/disable", middleware.RateLimitByUserFailClosed(redis, 3, time.Minute), mfaHandler.PhoneDisable)
+				mfaRoutes.POST("/phone/disable", middleware.RateLimitByUserFailClosed(redis, 3, time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneDisable)
 
 				// Keep the existing email enrollment and combined removal contract.
 				mfaRoutes.POST("/email-sms/setup",
@@ -2624,6 +2626,7 @@ func NewRouter(
 				)
 				mfaRoutes.POST("/email-sms/disable",
 					middleware.RateLimitByUser(redis, 3, 1*time.Minute),
+					mfa.PhoneRequestSource,
 					mfaHandler.EmailSmsDisable,
 				)
 				mfaRoutes.GET("/email-sms/status",
@@ -2796,9 +2799,11 @@ func NewRouter(
 					emojisHandler.ListMyEmojis,
 				)
 
-				// Get user's public key (for E2EE key wrapping)
+				// Get user's public key (for E2EE key wrapping). Re-keying a DM
+				// reads one key per participant, so the limit is three full
+				// groups: a member change must not exhaust it for the next one.
 				userRoutes.GET("/:user_id/public-key",
-					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					middleware.RateLimitByUser(redis, 3*dmlimits.MaxGroupParticipants, 1*time.Minute),
 					usersHandler.GetPublicKey,
 				)
 
@@ -2826,14 +2831,12 @@ func NewRouter(
 				// Servers the caller and this user are BOTH in, for the invite
 				// picker's already-a-member greying (#2372).
 				//
-				// 30/min rather than the 10/min above because one picker open
-				// fans out over the conversation's recipients, and a group DM
-				// holds up to 10 participants — so a single open can legitimately
-				// cost 9 requests, which 10/min would exhaust immediately. The
-				// client caches per user for 5 minutes and dedupes in flight, so
-				// repeat opens cost nothing.
+				// One picker open reads this for every other person in the
+				// conversation, so the limit is three full groups, as for
+				// public keys. The client caches per user for 5 minutes and
+				// dedupes in flight, so repeat opens cost nothing.
 				userRoutes.GET("/:user_id/mutual-servers",
-					middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+					middleware.RateLimitByUser(redis, 3*dmlimits.MaxGroupParticipants, 1*time.Minute),
 					serversHandler.GetMutualServers,
 				)
 
@@ -3828,7 +3831,7 @@ func NewRouter(
 				// Manual seal & rotate DM encryption key — atomic: the successor
 				// wraps for every participant and the revocation commit together
 				// (channels.RotateDMKey, which shares the unified distribution
-				// transaction). 10 per 24h per conversation, enforced in the
+				// transaction). 25 per 24h per conversation, enforced in the
 				// handler; 5 requests/min per user, enforced here.
 				dmRoutes.POST("/:id/rotate-key",
 					wrappedKeyVersionsFloor,

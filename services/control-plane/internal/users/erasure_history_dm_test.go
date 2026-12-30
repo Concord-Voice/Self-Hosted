@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"testing"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurehistory"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
@@ -187,16 +188,15 @@ func TestTransitionHistoryDM_CreatorlessGroupRejectsUnmintedSuccessorEpoch(t *te
 	assert.Equal(t, 1, countHistoryRows(t, db, `SELECT count(*) FROM dm_key_revocations WHERE conversation_id=$1`, id))
 }
 
-// TestTransitionHistoryDM_TenParticipantCreatorGroupPreservesEverySurvivor
-// exercises the checked-out 10-participant boundary (not the pending #838
-// expansion). Erasure removes only the creator: it must not promote a member,
+// TestTransitionHistoryDM_FullCreatorGroupPreservesEverySurvivor
+// exercises a group at the participant limit. Erasure removes only the creator: it must not promote a member,
 // eject surviving callers, or discard their current key grants.
-func TestTransitionHistoryDM_TenParticipantCreatorGroupPreservesEverySurvivor(t *testing.T) {
+func TestTransitionHistoryDM_FullCreatorGroupPreservesEverySurvivor(t *testing.T) {
 	db, cleanup := dbtest.SetupTestDB(t)
 	t.Cleanup(cleanup)
 	creator := dbtest.CreateUser(t, db)
-	members := make([]uuid.UUID, 9)
-	all := make([]uuid.UUID, 0, 10)
+	members := make([]uuid.UUID, dmlimits.MaxGroupParticipants-1)
+	all := make([]uuid.UUID, 0, dmlimits.MaxGroupParticipants)
 	all = append(all, creator)
 	for i := range members {
 		members[i] = dbtest.CreateUser(t, db)
@@ -229,8 +229,8 @@ func TestTransitionHistoryDM_TenParticipantCreatorGroupPreservesEverySurvivor(t 
 		require.NoError(t, db.QueryRow(`SELECT role FROM dm_participants WHERE conversation_id=$1 AND user_id=$2`, conversationID, member).Scan(&role))
 		assert.Equal(t, "member", role, "erasure must not promote a surviving group member")
 	}
-	assert.Equal(t, 9, countHistoryRows(t, db, `SELECT count(*) FROM dm_participants WHERE conversation_id=$1`, conversationID))
-	assert.Equal(t, 9, countHistoryRows(t, db, `SELECT count(*) FROM dm_voice_participants WHERE conversation_id=$1`, conversationID))
-	assert.Equal(t, 9, countHistoryRows(t, db, `SELECT count(*) FROM dm_channel_keys WHERE conversation_id=$1`, conversationID))
+	assert.Equal(t, len(members), countHistoryRows(t, db, `SELECT count(*) FROM dm_participants WHERE conversation_id=$1`, conversationID))
+	assert.Equal(t, len(members), countHistoryRows(t, db, `SELECT count(*) FROM dm_voice_participants WHERE conversation_id=$1`, conversationID))
+	assert.Equal(t, len(members), countHistoryRows(t, db, `SELECT count(*) FROM dm_channel_keys WHERE conversation_id=$1`, conversationID))
 	assert.Equal(t, 1, countHistoryRows(t, db, `SELECT count(*) FROM dm_key_revocations WHERE conversation_id=$1 AND revoked_epoch=1 AND successor_epoch=2 AND reason='account_erased' AND revoked_by IS NULL`, conversationID))
 }

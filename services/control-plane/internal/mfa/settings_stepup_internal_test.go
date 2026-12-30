@@ -41,6 +41,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -786,6 +787,7 @@ func TestHandlers_PoolSafety_GreenButProspective(t *testing.T) {
 	iuAddWebAuthnCredential(t, db, factorUser)
 	factorCredentialID := iuWebAuthnCredentialID(t, db, factorUser)
 	webAuthnProof := mintWebAuthnDeleteProof(t, h, factorUser)
+	insertWebAuthnCredential(t, db, factorUser) // the factor both deletes leave behind
 
 	// iuMountHandler bypasses AuthRequired exactly like case 3's
 	// iuGinContext (same "user_id" + middleware.JWTClaimsContextKey shape),
@@ -854,10 +856,6 @@ func TestHandlers_PoolSafety_GreenButProspective(t *testing.T) {
 			handler: h.WebAuthnDeleteCredential,
 		},
 	}
-
-	// Keep a spare real factor on factorUser so WebAuthnDeleteCredential clears
-	// the min-1 invariant after TOTPDisable removes factorUser's TOTP row.
-	insertWebAuthnCredential(t, db, factorUser)
 
 	for _, s := range steps {
 		s := s
@@ -1139,8 +1137,8 @@ func TestFlagSync_RedisExistsFault_TOTPDisableLeavesNoStaleFactor(t *testing.T) 
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	enabled, methods, enabledAtSet := iuFlags(t, db, userID)
-	assert.True(t, enabled, "the remaining WebAuthn credential keeps MFA enabled")
-	assert.Equal(t, []string{"webauthn"}, methods, "the deleted TOTP factor must not stay listed")
+	assert.True(t, enabled, "the security key keeps MFA on")
+	assert.Equal(t, []string{"webauthn"}, methods, "login must not offer a factor the account no longer holds")
 	assert.True(t, enabledAtSet)
 }
 
@@ -1206,16 +1204,14 @@ func TestEmailSmsDisable_RedisDeleteFailureRollsBackTheRow(t *testing.T) {
 	assert.Empty(t, recorder.events, "nothing was disabled, so factor_disabled must not be emitted")
 }
 
-// ── Case 8: D1 — the last inline factor while email/SMS is on (409) ───────
+// ── Case 8: D1 — the account's last inline factor cannot be removed (409) ──
 
-func iuWantInlineFactorRequired(t *testing.T, w *httptest.ResponseRecorder, wantEmailOrPhone bool) {
+func iuWantInlineFactorRequired(t *testing.T, w *httptest.ResponseRecorder) {
 	t.Helper()
 	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 	assert.Equal(t, map[string]interface{}{
-		"error":                  errMsgInlineFactorRequired,
-		"min_mfa_required":       true,
+		"error":                  "Your account needs at least one authenticator app or security key. Add another one before you remove this one.",
 		"inline_factor_required": true,
-		"email_or_phone_enabled": wantEmailOrPhone,
 	}, iuBody(t, w))
 }
 
@@ -1232,7 +1228,7 @@ func iuCountRows(t *testing.T, db *sql.DB, table, userID string) int {
 	return n
 }
 
-func TestD1_LastInlineFactorWhileEmailOrSmsIsOn(t *testing.T) {
+func TestD1_LastInlineFactorCannotBeRemoved(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := iuNewTestDB(t)
 	kr := iuKeyring(t)
@@ -1265,7 +1261,7 @@ func TestD1_LastInlineFactorWhileEmailOrSmsIsOn(t *testing.T) {
 
 		w := disableTOTP(t, iuHandler(db, rdb, kr), userID, secret)
 
-		iuWantInlineFactorRequired(t, w, true)
+		iuWantInlineFactorRequired(t, w)
 		assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_totp", userID), "the refused delete must roll back")
 		_, methods, _ := iuFlags(t, db, userID)
 		assert.Equal(t, []string{"totp", "email"}, methods)
@@ -1280,18 +1276,18 @@ func TestD1_LastInlineFactorWhileEmailOrSmsIsOn(t *testing.T) {
 
 		w := deleteKey(t, iuHandler(db, rdb, kr), userID)
 
-		iuWantInlineFactorRequired(t, w, true)
+		iuWantInlineFactorRequired(t, w)
 		assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_webauthn", userID))
 	})
 
-	t.Run("unreadable email/SMS state falls back to the row's listing: 409", func(t *testing.T) {
+	t.Run("an unreadable email/SMS state does not change the refusal: 409", func(t *testing.T) {
 		userID := iuCreateUser(t, db, iuPassword)
 		secret := iuEnrollTOTP(t, db, kr, userID)
 		iuSetFlags(t, db, userID, []string{"totp", "email"})
 
 		w := disableTOTP(t, iuHandler(db, iuExistsFaultRedis(t), kr), userID, secret)
 
-		iuWantInlineFactorRequired(t, w, true)
+		iuWantInlineFactorRequired(t, w)
 		assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_totp", userID))
 	})
 
@@ -1311,18 +1307,103 @@ func TestD1_LastInlineFactorWhileEmailOrSmsIsOn(t *testing.T) {
 		assert.Equal(t, []string{"webauthn", "email"}, methods)
 	})
 
-	t.Run("email and SMS off: removing the last real factor is refused with 409 min_mfa_required", func(t *testing.T) {
+	// Email and SMS are off, so nothing but this rule stops an account that had
+	// to enroll at signup from dropping back to no factor at all.
+	t.Run("TOTPDisable of the only factor is 409, nothing removed", func(t *testing.T) {
+		userID := iuCreateUser(t, db, iuPassword)
+		secret := iuEnrollTOTP(t, db, kr, userID)
+		iuSetFlags(t, db, userID, []string{"totp"})
+
+		w := disableTOTP(t, iuHandler(db, iuNewTestRedis(t), kr), userID, secret)
+
+		iuWantInlineFactorRequired(t, w)
+		assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_totp", userID))
+		enabled, methods, _ := iuFlags(t, db, userID)
+		assert.True(t, enabled)
+		assert.Equal(t, []string{"totp"}, methods)
+	})
+
+	t.Run("a refused removal does not spend its proof", func(t *testing.T) {
+		userID := iuCreateUser(t, db, iuPassword)
+		iuAddWebAuthnCredential(t, db, userID)
+		iuSetFlags(t, db, userID, []string{"webauthn"})
+		h := iuHandler(db, iuNewTestRedis(t), kr)
+		credentialID := iuWebAuthnCredentialID(t, db, userID)
+		proof := mintWebAuthnDeleteProof(t, h, userID)
+
+		code, body := runWebAuthnDelete(t, h, userID, credentialID, proof)
+		require.Equal(t, http.StatusConflict, code, body)
+
+		iuEnrollTOTP(t, db, kr, userID)
+		code, body = runWebAuthnDelete(t, h, userID, credentialID, proof)
+		require.Equal(t, http.StatusOK, code, body)
+	})
+
+	// Both requests queue on the users row lock before either reads the remaining
+	// factors, so the second to get it must see what the first committed.
+	t.Run("two concurrent removals leave one factor", func(t *testing.T) {
+		userID := iuCreateUser(t, db, iuPassword)
+		secret := iuEnrollTOTP(t, db, kr, userID)
+		iuAddWebAuthnCredential(t, db, userID)
+		iuSetFlags(t, db, userID, []string{"totp", "webauthn"})
+		h := iuHandler(db, iuNewTestRedis(t), kr)
+		credentialID := iuWebAuthnCredentialID(t, db, userID)
+		proof := mintWebAuthnDeleteProof(t, h, userID)
+		totpContext, totpResponse := iuGinContext(http.MethodPost, "/api/v1/mfa/totp/disable",
+			fmt.Sprintf(`{"password":%q,"code":%q}`, iuPassword, iuTOTPCode(t, secret)), userID, "")
+		keyContext, keyResponse := iuGinContext(http.MethodDelete, "/api/v1/mfa/webauthn/credentials/"+credentialID,
+			fmt.Sprintf(`{"password":%q,"mfa_code":%q}`, iuPassword, proof), userID, "")
+		keyContext.Params = gin.Params{{Key: "id", Value: credentialID}}
+
+		holder, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer func() { _ = holder.Rollback() }()
+		_, err = holder.ExecContext(ctx, `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, userID)
+		require.NoError(t, err)
+
+		var wg sync.WaitGroup
+		wg.Go(func() { h.TOTPDisable(totpContext) })
+		wg.Go(func() { h.WebAuthnDeleteCredential(keyContext) })
+		bothQueued := assert.Eventually(t, func() bool {
+			var waiting int
+			err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity
+				WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting)
+			return err == nil && waiting == 2
+		}, 10*time.Second, 10*time.Millisecond, "both removals must queue on the users row lock")
+		require.NoError(t, holder.Rollback())
+		wg.Wait()
+		require.True(t, bothQueued)
+
+		assert.ElementsMatch(t, []int{http.StatusOK, http.StatusConflict}, []int{totpResponse.Code, keyResponse.Code},
+			"totp: %s key: %s", totpResponse.Body, keyResponse.Body)
+		assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_totp", userID)+iuCountRows(t, db, "user_mfa_webauthn", userID))
+	})
+
+	t.Run("WebAuthn delete of the only factor is 409, key kept", func(t *testing.T) {
 		userID := iuCreateUser(t, db, iuPassword)
 		iuAddWebAuthnCredential(t, db, userID)
 		iuSetFlags(t, db, userID, []string{"webauthn"})
 
 		w := deleteKey(t, iuHandler(db, iuNewTestRedis(t), kr), userID)
 
-		iuWantInlineFactorRequired(t, w, false)
+		iuWantInlineFactorRequired(t, w)
 		assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_webauthn", userID))
 		enabled, methods, _ := iuFlags(t, db, userID)
 		assert.True(t, enabled)
 		assert.Equal(t, []string{"webauthn"}, methods)
+	})
+
+	t.Run("an unconfirmed setup on an account with no factor can be cleared", func(t *testing.T) {
+		userID := iuCreateUser(t, db, iuPassword)
+		secret := iuEnrollTOTP(t, db, kr, userID)
+		_, err := db.Exec(`UPDATE user_mfa_totp SET confirmed = FALSE WHERE user_id = $1`, userID)
+		require.NoError(t, err)
+		iuSetFlags(t, db, userID, []string{})
+
+		w := disableTOTP(t, iuHandler(db, iuNewTestRedis(t), kr), userID, secret)
+
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assert.Zero(t, iuCountRows(t, db, "user_mfa_totp", userID))
 	})
 }
 

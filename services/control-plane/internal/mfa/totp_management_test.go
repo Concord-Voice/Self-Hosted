@@ -488,12 +488,12 @@ func TestMinOneRealMFAInvariant_Integration(t *testing.T) {
 	secret := iuEnrollTOTP(t, db, kr, userID)
 	iuSetFlags(t, db, userID, []string{"totp"})
 
-	// Sole confirmed TOTP refused with 409 min_mfa_required: true
+	// Sole confirmed TOTP refused with 409 inline_factor_required
 	c, w := iuGinContext(http.MethodPost, "/api/v1/mfa/totp/disable",
 		fmt.Sprintf(`{"password":%q,"code":%q}`, iuPassword, iuTOTPCode(t, secret)), userID, "")
 	h.TOTPDisable(c)
 	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
-	assert.Equal(t, true, iuBody(t, w)["min_mfa_required"])
+	assert.Equal(t, true, iuBody(t, w)["inline_factor_required"])
 
 	// With usable WebAuthn enrolled, removing TOTP succeeds and strips stale recovery_only_methods entry
 	iuAddWebAuthnCredential(t, db, userID)

@@ -23,9 +23,9 @@ import (
 const maxClaimBodyBytes = 16 << 10 // 16 KiB hard cap on claim/resync JSON payloads
 
 var (
-	errAlreadyDisabled        = errors.New("account already disabled")
-	errProviderNotLinked      = errors.New("assurance provider not linked")
-	errInvalidAssuranceSubj   = errors.New("assurance subject hash mismatch")
+	errAlreadyDisabled      = errors.New("account already disabled")
+	errProviderNotLinked    = errors.New("assurance provider not linked")
+	errInvalidAssuranceSubj = errors.New("assurance subject hash mismatch")
 )
 
 // SessionDisconnector forcefully disconnects a user's live WebSocket sessions.

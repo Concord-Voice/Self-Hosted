@@ -25,19 +25,29 @@ type ServerIdentity struct {
 // first start. authorityRealm is the configured account authority's realm, or
 // empty without one: a new identity then gets a random realm. It refuses that
 // random realm when an account is already bound to an authority, because the
-// missing setting is then a mistake and the choice could not be undone.
+// missing setting is then a mistake and the choice could not be undone. A
+// configured realm is also recorded in authority_realms, so that a later
+// authority setup does not take it again.
 func EnsureServerIdentity(ctx context.Context, db *sql.DB, authorityRealm string) (ServerIdentity, error) {
+	realm := uuid.New()
+	if authorityRealm != "" {
+		var err error
+		if realm, err = uuid.Parse(authorityRealm); err != nil {
+			return ServerIdentity{}, fmt.Errorf("parse the authority realm: %w", err)
+		}
+		// Before the identity row exists: an authority setup that can read that row
+		// must also see that this realm is taken.
+		if _, err = db.ExecContext(ctx, `INSERT INTO authority_realms (realm_id) VALUES ($1)
+			ON CONFLICT DO NOTHING`, realm); err != nil {
+			return ServerIdentity{}, fmt.Errorf("record the authority realm: %w", err)
+		}
+	}
 	id, err := readServerIdentity(ctx, db)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return id, err
 	}
 
-	realm := uuid.New()
-	if authorityRealm != "" {
-		if realm, err = uuid.Parse(authorityRealm); err != nil {
-			return ServerIdentity{}, fmt.Errorf("parse the authority realm: %w", err)
-		}
-	} else {
+	if authorityRealm == "" {
 		var bound uuid.UUID
 		err = db.QueryRowContext(ctx, `SELECT realm_id FROM account_key_bindings
 			WHERE status IN ('pending', 'active', 'blocked') LIMIT 1`).Scan(&bound)

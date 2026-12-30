@@ -1,4 +1,4 @@
--- Validate the authenticator_name CHECK constraint added NOT VALID in 000287.
+-- Validate the authenticator_name CHECK constraint added NOT VALID in 000289.
 -- Runs in a separate transaction (SHARE UPDATE EXCLUSIVE).
 
 SET LOCAL lock_timeout = '5s';
