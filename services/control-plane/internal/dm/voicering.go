@@ -335,8 +335,13 @@ func (p *PendingCall) tryTerminate() bool {
 func (p *PendingCall) rollbackTerminate() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.isCurrentLocked() {
-		p.terminalOwned = false
+	if !p.isCurrentLocked() {
+		return
+	}
+	p.terminalOwned = false
+	// The timeout fires once and gives up while another transition owns the ring.
+	if p.TimeoutTimer != nil && p.isExpired(time.Now()) {
+		p.TimeoutTimer.Reset(0)
 	}
 }
 

@@ -156,3 +156,20 @@ func TestLiveCallEvent_DirectCallHasNoLiveRow(t *testing.T) {
 	assert.True(t, present)
 	assert.Nil(t, event)
 }
+
+// A refused ring never gets a row, so it must not leave a marker that keeps the
+// snapshot unknown.
+func TestLiveCallEvent_RefusedRingLeavesTheAnswerKnown(t *testing.T) {
+	ts := setupTS(t)
+	caller := ts.CreateTestUser(t, "live_refused_caller")
+	convID := ts.CreateGroupDMConversation(t, caller.ID,
+		ts.CreateTestUser(t, "live_refused_a").ID, ts.CreateTestUser(t, "live_refused_b").ID)
+
+	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathVoiceRing, nil,
+		testhelpers.AuthHeaders(caller.AccessToken))
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+
+	event, present := getCallEvent(t, ts, caller, convID)
+	assert.True(t, present)
+	assert.Nil(t, event)
+}

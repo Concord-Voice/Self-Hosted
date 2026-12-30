@@ -5437,12 +5437,6 @@ func (h *Handler) RingDMCall(c *gin.Context) {
 		return
 	}
 	defer rollbackDMVoiceMembershipTx(tx, h.log)
-	if err := MarkDMPendingVoiceCall(c.Request.Context(), h.redis, convUUID, reservationID); err != nil {
-		h.log.Error("Failed to mark pending DM voice call", "error", err,
-			"conversation_id", sanitizeLogValue(convIDStr))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAuthorize})
-		return
-	}
 	// T1 commits the durable topology effect before either a map claim or a
 	// user-visible invitation. A reset that wins after T1 therefore leaves no
 	// ephemeral ring to retract.
@@ -5472,6 +5466,15 @@ func (h *Handler) RingDMCall(c *gin.Context) {
 	}
 	if len(recipients.calleeIDs) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": noDMVoiceCalleesError(recipients.isGroup)})
+		return
+	}
+	// Mark only a ring that is about to exist: a marker without a ring or a row keeps
+	// the live call snapshot unknown until it expires. This transaction's conversation
+	// lock keeps retirement out until the marker is visible.
+	if err := MarkDMPendingVoiceCall(c.Request.Context(), h.redis, convUUID, reservationID); err != nil {
+		h.log.Error("Failed to mark pending DM voice call", "error", err,
+			"conversation_id", sanitizeLogValue(convIDStr))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedAuthorize})
 		return
 	}
 

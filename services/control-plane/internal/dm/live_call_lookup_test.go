@@ -42,6 +42,28 @@ func TestLiveDMCallEvent_EndingRingIsNotLive(t *testing.T) {
 	assert.True(t, known, "an end that did not commit leaves the ring live")
 }
 
+// The timeout gives up while a cancel owns the ring. If that cancel then fails
+// after the deadline, the ring must still time out.
+func TestRollbackTerminate_RunsAMissedTimeoutAgain(t *testing.T) {
+	t.Cleanup(ResetPendingDMCallsForTest)
+	convID := uuid.New()
+	ring := newPendingCall(convID, uuid.New(), []uuid.UUID{uuid.New()}, 0)
+	pendingDMCalls.Store(convID, ring)
+	attempts := make(chan bool, 2)
+	require.True(t, ring.tryTerminate())
+	ring.StartTimer(0, func() { attempts <- ring.tryTerminate() })
+	require.False(t, <-attempts, "the cancel owns the ring")
+
+	ring.RingStartedAt = time.Now().Add(-2 * DefaultRingTimeoutSeconds * time.Second)
+	ring.rollbackTerminate()
+	select {
+	case claimed := <-attempts:
+		assert.True(t, claimed)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ring has no timeout left")
+	}
+}
+
 func TestLiveDMCallEvent_UnknownWhenRedisIsUnavailable(t *testing.T) {
 	db, _ := dbtest.SetupTestDB(t)
 	h, _ := newDMHandlerWithRail(t, db, "")
