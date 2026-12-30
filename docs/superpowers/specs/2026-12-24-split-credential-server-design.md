@@ -64,43 +64,43 @@ The two ticket keys stay outside the database. They come from `JWT_SECRET` throu
 
 | Route | Auth | Purpose |
 |---|---|---|
-| `POST /auth/credential-settings` | none, login rate limit | `{email}` to descriptor, legacy salt and values, nonce |
-| `POST /auth/login` | none | also accepts `{email, auth, legacy_proof, nonce}` in place of `password` |
+| `POST /auth/credential-settings` | none, login rate limit | `{email}` or `{identifier}` to descriptor, legacy salt and values, nonce |
+| `POST /auth/login` | none | also accepts `{email or identifier, auth, legacy_proof, nonce}` in place of `password` |
 | `POST /auth/credential-upgrade` | ticket | the submission and its proof |
 | `POST /users/me/credential-upgrade/ticket` | session, legacy proof, MFA | a ticket for a signed-in legacy account |
 
 The upgrade handler lives in `internal/users`, beside the password change whose functions it uses.
 
-**Settings.** The lookup uses the same statement and the same exact email bytes as the sign-in. The synthetic values come from those same bytes. If they came from the normalized email, `foo@x` and `FOO@x` would differ only for a real account.
+**Settings.** The name is an email address or a username, under the same rules as the sign-in (`resolveLoginIdentifier`), which trims and lowercases it. The synthetic values use that form. The lookup compares with it too, in any case, and among accounts whose addresses differ only by case it takes the spelling that was typed, then the lower-case one. If the synthetic values came from the raw text, `foo@x` and `FOO@x` would get two answers only when no account has the address.
 
-| Email belongs to | Descriptor | Legacy salt |
+| Name belongs to | Descriptor | Legacy salt |
 |---|---|---|
 | a split account | stored | synthetic |
 | a legacy account with a hash | synthetic | real |
 | a pending registration with a descriptor | that descriptor | synthetic |
 | anything else, also an empty or unreadable hash and a salt that is not 16 bytes | synthetic | synthetic |
 
-Every request computes both synthetic values, and always returns the fixed Argon2id values. The pending lookup also uses the exact bytes: apps send the trimmed, lowercased address at sign-up and in the settings request before it. The nonce goes to Redis for five minutes: the key is SHA-256 of the nonce, the value SHA-256 of the normalized email. A Redis failure refuses the request.
+Every request computes both synthetic values, and always returns the fixed Argon2id values. A pending sign-up is found by its email address only. The nonce goes to Redis for five minutes: the key is SHA-256 of the nonce, the value SHA-256 of the normalized name. A Redis failure refuses the request.
 
 **Sign-in with the new fields.**
 
 1. The request carries exactly one of `password` or the three new fields.
-2. `GETDEL` consumes the nonce before the lockout and account checks. Another email in the value is an invalid proof.
-3. The attempt is counted.
+2. `GETDEL` consumes the nonce before the lockout and account checks. Another name in the value is an invalid proof.
+3. The attempt is counted in the account's own bucket, whichever name was used, or in that of the name when no account has it.
 4. The server spends one Argon2id computation at the default setting: `VerifyPassword(auth, hash)` for a split account, a fixed dummy hash for everything else. The legacy proof is one HMAC on top.
 5. A wrong value, a malformed value, an unknown account, an unreadable hash and a bad nonce take this same path and get the same answer.
 6. A legacy hash at another Argon2id setting gets that answer too, and the server logs it. The owner can sign in with an older app, or use recovery. Hosted has none.
 7. An account whose password sign-in is disabled gets its 403 only after a valid proof.
 
-The `password` form also gets the dummy computation for an unknown email. Today it returns at once, and the time shows whether the account exists. The rest of that form does not change.
+The `password` form already does the dummy computation for an unknown name. That form does not change.
 
 **From a legacy proof to a ticket.** The sign-in method becomes `legacy_proof`, a new `AuthMethod`, and travels through the MFA challenge as every other method does. Every session mint refuses an unknown method today; two functions must now admit this one. So:
 
-- `completeLogin` branches to the ticket after the locked checks (disabled, epoch, MFA) and the key read, and before `displaceLoginRefreshRowsTx`. It compares `mfa_enabled_at` there, sets no cookie, and emits no sign-in event.
+- `completeLogin` branches to the ticket after the locked checks (disabled, epoch, MFA) and the key read, and before `displaceLoginRefreshRowsTx`. It compares `mfa_enabled_at` there, sets no cookie, and emits no sign-in event, because no session starts. It logs the account id.
 - Directly before `CreateFamilyTx`, an allowlist of the existing methods refuses everything else.
 - `legacy_proof` joins the event enum in `internal/securityevent` and its copy in the media plane.
 
-**The signed-in route.** It uses the stored email of the session's account and checks, in this order: nonce, `reserveLoginAttempt`, legacy proof (`recordCheckedFailure` after a wrong one, `clearLoginAttempts` after a right one), then under the `users` lock the session's family and epoch, and MFA with its own step-up purpose. It returns no key material before all of them pass. A split account gets `not-legacy`.
+**The signed-in route.** It uses the stored email address of the session's account, or the stored username when the account has no address or the server takes none, and checks, in this order: nonce, `reserveLoginAttempt`, legacy proof (`recordCheckedFailure` after a wrong one, `clearLoginAttempts` after a right one), then under the `users` lock the session's family and epoch, and MFA with its own step-up purpose. It returns no key material before all of them pass. A split account gets `not-legacy`.
 
 **Upgrade.** Parse, look up the ticket by digest, verify the proof in constant time, answer a consumed ticket, `credepoch.Begin`, then one transaction that checks everything again:
 
@@ -129,6 +129,7 @@ func WriteTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID, c Change) error
 | Recovery reset with and without the key | stored + 1 | the recovery verification answer |
 | Upgrade | 1 | fixed |
 
+- The recovery verification answer also carries the account's `public_key`. The client checks that the recovered private key matches it before it wraps that key again.
 - Only the upgrade and the two recovery resets move an account from legacy to split. A password change or key replacement with a descriptor refuses a legacy account with `credential_upgrade_required`, under the `users` lock: such a request would need the raw password and would skip the private-key proof.
 - A request with a descriptor carries `auth`, not a password. The server checks the exact form, and skips the strength and "must differ" rules, which move to the apps.
 - A request without a descriptor is a legacy request. Only a legacy account may send it.

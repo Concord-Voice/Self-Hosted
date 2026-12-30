@@ -141,6 +141,7 @@ func TestCompleteVerifyPurposePreservesSignedPrimaryAuthMethod(t *testing.T) {
 		wantHTTP int
 	}{
 		{name: "sso", method: securityevent.AuthSSO, want: securityevent.AuthSSO, wantOK: true, wantHTTP: http.StatusOK},
+		{name: "legacy proof", method: securityevent.AuthLegacyProof, want: securityevent.AuthLegacyProof, wantOK: true, wantHTTP: http.StatusOK},
 		{name: "legacy empty", method: "", want: securityevent.AuthPassword, wantOK: true, wantHTTP: http.StatusOK},
 		{name: "unknown", method: securityevent.AuthMethod("forged-sso"), wantOK: false, wantHTTP: http.StatusUnauthorized},
 	} {
