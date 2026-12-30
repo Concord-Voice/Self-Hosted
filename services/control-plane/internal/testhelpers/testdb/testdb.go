@@ -442,7 +442,8 @@ func truncateAllTablesOnce(db *sql.DB) error {
 		server_billing_cancel_outbox,
 		user_presence_settings,
 		server_identity,
-		credential_upgrade_tickets
+		credential_upgrade_tickets,
+		authority_realms
 	CASCADE`)
 	if err != nil {
 		return err
