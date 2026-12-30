@@ -145,11 +145,17 @@ func TestTOTPRotate_PhoneRecovery_EndToEnd(t *testing.T) {
 	require.True(t, ok)
 	assert.NotEmpty(t, beginBody["otpauth_url"])
 
-	// 6. Replay of consumed phone challenge fails closed
-	replay := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/begin", map[string]any{
-		"password": testPassword, "method": "phone", "challenge_id": challengeID, "mfa_code": "123456",
-	}, testhelpers.AuthHeaders(user.AccessToken))
-	require.Equal(t, http.StatusForbidden, replay.Code, replay.Body.String())
+	// 6. Verify single-use consumption directly in DB and Redis (a 4th HTTP call
+	// to /rotate/begin would trip the route's 3/min rate limiter).
+	var opState string
+	require.NoError(t, ts.DB.QueryRow(
+		`SELECT state FROM phone_mfa_operations WHERE user_id = $1 AND purpose = 'mfa_upgrade' ORDER BY created_at DESC LIMIT 1`,
+		user.ID,
+	).Scan(&opState))
+	assert.Equal(t, "consumed", opState)
+	exists, err := ts.Redis.Exists(t.Context(), "mfa_totp_rotate_phone_challenge:"+user.ID).Result()
+	require.NoError(t, err)
+	assert.Zero(t, exists, "phone rotation challenge key must be deleted after consumption")
 
 	// 7. Complete rotation with new secret's TOTP code
 	newCode, err := totp.GenerateCodeCustom(newSecret, time.Now(), totp.ValidateOpts{
