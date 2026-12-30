@@ -64,6 +64,54 @@ type Hook struct {
 	rowColumn   int
 	rowValue    driver.Value
 	rowHits     int
+	// failAt, when positive, counts down to the statement ArmNth faults.
+	failAt int
+}
+
+// ArmNth fails the nth statement (counted from one) sent after this call,
+// whatever its text, before it reaches the server. Zero disarms. It is
+// independent of the other arms.
+func (h *Hook) ArmNth(n int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.failAt = n
+}
+
+// takeNth reports whether the statement being sent is the one ArmNth chose.
+func (h *Hook) takeNth() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.failAt == 0 {
+		return false
+	}
+	h.failAt--
+	return h.failAt == 0
+}
+
+// SweepFaults runs an operation once per statement it sends, failing a later
+// statement each time, until a run sends too few statements to be faulted. Each
+// faulted run must report an error and leave state as it was; the last run must
+// succeed. run must be repeatable after a failure. The result is the number of
+// faulted runs, so a caller can prove the sweep reached the statements it means.
+func SweepFaults(t *testing.T, hook *Hook, state func() string, run func() error) int {
+	t.Helper()
+	before := state()
+	for n := 1; n <= 200; n++ {
+		hook.ArmNth(n)
+		err := run()
+		hook.mu.Lock()
+		fired := hook.failAt == 0
+		hook.failAt = 0
+		hook.mu.Unlock()
+		if !fired {
+			require.NoError(t, err)
+			return n - 1
+		}
+		require.Error(t, err, "statement %d failed and the operation reported success", n)
+		require.Equal(t, before, state(), "statement %d failed and left a durable change", n)
+	}
+	t.Fatal("stmthook: the operation never ran to completion")
+	return 0
 }
 
 // AdmissionReport distinguishes an unobserved boundary, a running callback,
@@ -191,6 +239,9 @@ func (h *Hook) ArmArg(sequence []string, arg string, between func() error, fault
 }
 
 func (h *Hook) beforeQuery(ctx context.Context, query string, args []driver.NamedValue) error {
+	if h.takeNth() {
+		return ErrInjected
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.armed || h.seen == len(h.sequence) || !strings.Contains(query, h.sequence[h.seen]) {

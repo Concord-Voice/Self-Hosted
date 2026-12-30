@@ -73,7 +73,7 @@ func newReclaimFixture(t *testing.T, registered, channelLink, dmLink bool) recla
 		}))
 		require.NoError(t, tx.Commit())
 	}
-	j := erasureproof.Journal(t, db)
+	j := erasureproof.FencedJournal(t, db)
 	admission, err := j.Reserve(t.Context(), operation, "admission", "purge_authored", 0)
 	require.NoError(t, err)
 	tx, err := db.BeginTx(t.Context(), nil)
