@@ -62,7 +62,8 @@ before allocation; it does not change existing rows or reads.
 | `features.chunkedAttachmentUpload` | boolean | Whether the chunked upload session routes are reachable on this deployment (#2157). Always emitted — deliberately not `omitempty`, because an explicit `false` is the useful answer when object storage or the session Redis is absent. Mirrors the route-registration condition exactly (`internal/api/router.go:816`). A server that predates the field omits it; the client's zero value is `false`, so it fails closed to the single-shot path. |
 | `features.serverTagsSupported` | boolean | Whether this deployment supports server tags (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false` and hides server-tag controls. |
 | `features.vanityInvitesSupported` | boolean | Whether this deployment supports custom invite links (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false`. |
-| `features.airspaceSupported` | boolean | Whether this deployment has the public server directory (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false`. |
+| `features.airspaceSupported` | boolean | Whether this deployment has the public server directory (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false` and hides Airspace. |
+| `features.contentReportingSupported` | boolean | Whether policy violation content reporting (`POST /api/v1/reports`, `POST /api/v1/reports/screenshots`) is enabled on this deployment (#933). Always emitted (not `omitempty`) and always `false` on standalone self-hosted instances. Clients MUST treat missing or `false` values as disabled and hide reporting entry points. |
 | `customizedSettings` | object[], optional | Self-hosted only: the settings that the operator changed from their defaults and that people notice, each with `setting`, `value` and `default`. Omitted when there are none. The first is `attachmentMaxBytes`, the largest file each user can send, in bytes. Clients should tell people about the settings they know and ignore the others. |
 | `policyVersion` | string | Bumped when the server policy set changes. Current value: `"2026-10-01"`, including the self-hosted SSO policy. |
 
@@ -114,7 +115,7 @@ client reads absence as `false` and keeps the single-shot upload path) and
 `features.serverTagsSupported` (any older server omits it; a client reads
 absence as `false` and hides server-tag controls), and
 `features.linkPreviewPolicySync` (absence/`false` confirms that cross-device
-policy sync is unavailable), and `features.memberManagement` (absence or an
+policy sync is unavailable), `features.contentReportingSupported` (absence/`false` confirms that content reporting is unavailable and must remain hidden), and `features.memberManagement` (absence or an
 unknown version leaves the management extension unavailable), rather than calling
 the response malformed. Clients MUST validate
 at the boundary (zod per `[internal]rules/frontend.md`) and degrade gracefully rather
@@ -161,7 +162,8 @@ GET /api/v1/server/capabilities
     "activityHistorySupported": true,
     "linkPreviewPolicySync": true,
     "chunkedAttachmentUpload": true,
-    "serverTagsSupported": true
+    "serverTagsSupported": true,
+    "contentReportingSupported": false
   },
   "policyVersion": "2026-10-01"
 }
@@ -187,7 +189,8 @@ GET /api/v1/server/capabilities
     "entitlementMode": "self-hosted-unlocked",
     "linkPreviewPolicySync": true,
     "chunkedAttachmentUpload": false,
-    "serverTagsSupported": true
+    "serverTagsSupported": true,
+    "contentReportingSupported": false
   },
   "policyVersion": "2026-10-01"
 }
