@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/channels"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
@@ -258,8 +259,8 @@ func TestDistributeChannelKeys_KeylessRecipientIsStale(t *testing.T) {
 	assert.Zero(t, rowCount(t, route.ts, `SELECT COUNT(*) FROM channel_keys WHERE user_id = $1`, member))
 }
 
-// A refused map is answered before the DM rotation budget is reserved: eleven
-// refusals in a row (more than the ten-per-day budget) leave it untouched, a
+// A refused map is answered before the DM rotation budget is reserved: more
+// refusals in a row than the daily budget leave it untouched, a
 // refusal against a spent budget still gets its own 400 rather than the 429,
 // and a valid unfenced rotation still goes through.
 func TestWrapRoutes_RefusedMapSpendsNoRotationBudget(t *testing.T) {
@@ -273,7 +274,7 @@ func TestWrapRoutes_RefusedMapSpendsNoRotationBudget(t *testing.T) {
 			budgetKey := fmt.Sprintf(fmtRateLimitDMRotateKey, convID)
 			body := route.body(route.wraps(), nil)
 			body["key_version"] = 2
-			for i := 0; i < 11; i++ {
+			for i := 0; i <= dmlimits.MaxGroupParticipants; i++ {
 				w := route.post(t, body, nil)
 				require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 			}
@@ -282,11 +283,11 @@ func TestWrapRoutes_RefusedMapSpendsNoRotationBudget(t *testing.T) {
 			// With the budget spent, a refused map still answers its own 400
 			// rather than the budget's 429: the map is judged before any
 			// reservation is attempted.
-			require.NoError(t, route.ts.Redis.Set(context.Background(), budgetKey, 10, 24*time.Hour).Err())
+			require.NoError(t, route.ts.Redis.Set(context.Background(), budgetKey, dmlimits.MaxGroupParticipants, 24*time.Hour).Err())
 			w := route.post(t, body, nil)
 			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 			assert.JSONEq(t, fmt.Sprintf(wrappedKeyVersionsInvalid, "missing"), w.Body.String())
-			assert.Equal(t, 10, dmBudgetCount(t, route.ts, budgetKey))
+			assert.Equal(t, dmlimits.MaxGroupParticipants, dmBudgetCount(t, route.ts, budgetKey))
 			require.NoError(t, route.ts.Redis.Del(context.Background(), budgetKey).Err())
 
 			if !strings.HasPrefix(route.path, pathDMConversationsPrefix) {

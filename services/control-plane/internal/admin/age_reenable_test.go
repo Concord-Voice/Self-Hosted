@@ -418,6 +418,42 @@ func TestReenableAgeAccount_PostDelConcurrentRedisableRestoresKey(t *testing.T) 
 	assert.Equal(t, int64(1), rdb.Exists(ctx, middleware.UserDisabledKey(userID.String())).Val(), "denylist must be restored fail-closed after concurrent re-disable")
 }
 
+// When the account state cannot be read after the delete, the key goes back: a
+// concurrent disable may have written it just before.
+func TestReenableAgeAccount_PostDelReadFailureRestoresKey(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	t.Cleanup(dbCleanup)
+	rdb, rCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(rCleanup)
+
+	ctx := context.Background()
+	userID := insertAgeReenableTestUser(t, db, true, sql.NullString{String: "age_verification", Valid: true})
+	insertUnderageRecord(t, db, userID)
+	key := middleware.UserDisabledKey(userID.String())
+	require.NoError(t, rdb.Set(ctx, key, "1", 0).Err())
+	t.Cleanup(func() { _ = rdb.Del(context.Background(), key) })
+
+	// The lock makes the read wait until its deadline, so the restore must not
+	// reuse that deadline.
+	var blocker *sql.Tx
+	hooked := hookedRedis(t, rdb, afterDelHook{prefix: key, fn: func() {
+		var err error
+		blocker, err = db.Begin()
+		require.NoError(t, err)
+		_, err = blocker.Exec(`LOCK TABLE users IN ACCESS EXCLUSIVE MODE`)
+		require.NoError(t, err)
+	}})
+	t.Cleanup(func() { _ = blocker.Rollback() })
+
+	res, err := admin.ReenableAgeAccount(ctx, admin.NewAuditLog(db), hooked, logger.NewWithWriter(&bytes.Buffer{}), admin.AgeReenableRequest{
+		UserID: userID, Reason: admin.AgeReenableReasonClientBug, Actor: "ops", SourceRef: "adminctl",
+	})
+	require.NoError(t, err)
+	assert.True(t, res.Reenabled)
+	assert.False(t, res.DenylistCleared)
+	assert.Equal(t, int64(1), rdb.Exists(ctx, key).Val())
+}
+
 func TestAdminCtl_ReenableAgeAccount_ErrorsAndRetry(t *testing.T) {
 	db, dbCleanup := testhelpers.SetupTestDB(t)
 	t.Cleanup(dbCleanup)

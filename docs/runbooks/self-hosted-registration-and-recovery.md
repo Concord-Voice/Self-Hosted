@@ -19,10 +19,11 @@ SaaS deployments (`INSTANCE_TYPE=saas`) fail closed if `EMAIL_POLICY` is not `re
   - `SMTP_HOST` is not required in production config validation.
   - `POST /api/v1/auth/login` accepts username-only (`@` returns `400 email_login_disabled`).
   - `POST /api/v1/auth/recovery/begin` returns `403 email_recovery_disabled`.
+  - Account erasure needs no email confirmation, because none could arrive. The password and MFA proof still apply.
 - `EMAIL_POLICY=optional`:
   - Blank email registers directly in a single PostgreSQL transaction (inserts user with `email = NULL`, keys, consumes service invite atomically, mints session with `has_email: false`, zero SMTP).
   - Non-blank email requires SMTP verification via `pending_registrations` (`SMTP_HOST` remains required by production config validation when `EMAIL_POLICY=optional`; `503 email_delivery_unavailable` is returned if `emailSvc` is unwired).
-  - Access JWTs carry `has_email: false|true`; verified routes allow `!has_email || email_verified`.
+  - Access JWTs carry `has_email: false|true`; verified routes and WebSocket admission allow `!has_email || email_verified`. Account erasure asks for an email confirmation only when the account has an unverified address.
 - `EMAIL_POLICY=required`:
   - Preserves the full email-verified registration, login, and recovery contract.
 - `AGE_POLICY=disabled` vs `enabled`:
@@ -36,7 +37,7 @@ SaaS deployments (`INSTANCE_TYPE=saas`) fail closed if `EMAIL_POLICY` is not `re
 
 ## Canonical Lockouts
 Resolved accounts share a single Redis lockout bucket keyed by `uid:<canonical-user-uuid>` across:
-- `POST /api/v1/auth/login` (by username or email)
+- `POST /api/v1/auth/login` (by username or email; an email address is matched as typed first, then in lower case)
 - Authenticated step-up password checks (`internal/stepup`, `internal/sessions`, `internal/ownership`, `internal/mfa`)
 - SSO account-link password verification (`internal/auth/oauth_adapter.go`)
 
