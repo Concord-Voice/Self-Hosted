@@ -119,3 +119,7 @@ client_version=<1..32 chars [0-9A-Za-z.+\-]>
 - **Subject binding:** `assurance_sub_hash = SHA-256("concord-age-assurance-sub/v1:" + provider + ":" + provider_user_id)` (lowercase hex), verified in constant time against `user_sso_identities`.
 - **Mutual exclusion:** `assurance` claims must set `assurance_provider`, `assured_date`, and `assurance_sub_hash` and leave `attestation_date` empty; `attestation` claims must set `attestation_date` and leave the three `assurance_*` fields empty.
 - **Manual resync (`POST /api/v1/age/resync`):** Requires `canonical_version=2` and `claim_kind="assurance"` from the authoritative first SSO provider, with `assured_date >= existing.assured_date` and `<= now + 30s`, rate-limited fail-closed at `3 / 24h` per user.
+
+## Account Re-Enablement (`#62`)
+
+An account disabled with `disabled_reason = 'age_verification'` may be re-enabled by an authorized operator via the Admin HTTP API (`POST /admin/api/v1/users/:user_id/age-reenable` with WebAuthn step-up) or Host-CLI (`control-plane admin reenable-age-account`). Re-enablement atomically clears `users.disabled*`, deletes the existing `age_verification_records` row (returning the account to `unverified` so Model A precedence does not block fresh claims), writes a zero-PII `age_account_reenabled` row to `admin_audit_log`, and removes `user_disabled:<id>` from Redis post-commit. See [`docs/runbooks/age-account-reenablement.md`](runbooks/age-account-reenablement.md).
