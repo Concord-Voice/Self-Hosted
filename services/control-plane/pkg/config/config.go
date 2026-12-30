@@ -31,7 +31,7 @@ import (
 const devJWTSecret = "dev_jwt_secret_change_in_production"                              // #nosec G101 -- Not a real secret, just the default placeholder
 const devMFAEncKey = "0000000000000000000000000000000000000000000000000000000000000000" // #nosec G101 -- 32-byte zero key, dev only
 const devMinIOSecretKey = "concord_dev_minio"                                           // #nosec G101 -- dev default, guarded by validate()
-const devTURNSecret = "concord_dev_turn_secret"                                         // #nosec G101 -- dev default, guarded by validate()
+const devTURNSecret = "concord_dev_turn_secret"                                         // #nosec G101 -- dev default, guarded by validate() // pragma: allowlist secret
 const httpsPrefix = "https://"
 
 const (

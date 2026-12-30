@@ -173,7 +173,7 @@ func TestInitiateWithBody_ValidationAndSignIn(t *testing.T) {
 	r.POST("/sso/:provider/initiate", h.InitiateWithBody)
 
 	rawBinding, _ := newTestBinding()
-	validChallenge := "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	validChallenge := "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" // pragma: allowlist secret
 
 	// Unknown provider -> 404
 	w := httptest.NewRecorder()
@@ -391,7 +391,7 @@ func TestInitiateWithBody_AppleAndErrors(t *testing.T) {
 	reg := NewRegistry()
 	reg.Register(stubSSOProvider{name: "google"})
 	reg.Register(stubSSOProvider{name: "apple"})
-	validChallenge := "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	validChallenge := "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" // pragma: allowlist secret
 	rawBinding, _ := newTestBinding()
 
 	h := NewHandler(HandlerDeps{
