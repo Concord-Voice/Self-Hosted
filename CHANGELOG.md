@@ -78,6 +78,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
+- **Accounts:** a wrong code when you confirm a new primary email or verify a backup email is now refused with status 400 instead of 401. The apps took the 401 for an ended session, sent the code a second time, and could sign you out after two wrong codes in a row.
 - **Voice:** The list of people in a voice channel and their call activity update correctly again while a call is running.
 - **Accounts:** Confirming a new primary email no longer signs you out of the app you used. The server now returns new session tokens with the confirmation, as it does for a password change; you still sign in again in your other apps. If you turn on multi-factor authentication after you start an email change, start the change again. Apps must store the new tokens to benefit.
 - **Voice:** Raised the coturn per-user limit from 8 to 36 relay allocations. One desktop client uses 9 on each network interface, so the limit of 8 was too low for one device and left none for a second device. coturn reads this file only when it starts. The archive update procedure restarts it. After any other update, run `docker restart concordvoice-coturn`, which drops active relayed calls.

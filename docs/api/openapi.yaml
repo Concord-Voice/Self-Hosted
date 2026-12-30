@@ -14754,6 +14754,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PrimaryEmailChangeResponse'
+        '400':
+          description: The code is wrong or expired, or the request is malformed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
           description: >-
             The email address is in use, or multi-factor authentication was turned on after
@@ -14799,6 +14805,12 @@ paths:
       responses:
         '200':
           description: Backup email verified
+        '400':
+          description: The code is wrong or expired, or the request is malformed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /mfa/backup-emails/{id}:
     delete:
       tags:
