@@ -263,7 +263,9 @@ updates:
   # --no-deps because it overrides some of semgrep's own exact pins (see its
   # header). One grouped PR keeps the set together. The semgrep scan installs
   # the base commit's copy, and semgrep-lock-compatibility installs and tests
-  # the PR's copy. A semgrep bump also needs SEMGREP_VERSION in semgrep.yml;
+  # the PR's copy. Before a semgrep bump merges, the pinned protected scan must
+  # accept its version (docs/ci/protected-scan-revision.md, "Semgrep version
+  # bump"). A semgrep bump also needs SEMGREP_VERSION in semgrep.yml;
   # scripts/sonar/tests/test_ci_pip_sbom.py (advisory workflow-lint) fails
   # until it matches.
   - package-ecosystem: "pip"
