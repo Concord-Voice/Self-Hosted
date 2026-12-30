@@ -29,7 +29,6 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmvisibility"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/feedbackscreenshots"
 	invitecodes "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/invites"
@@ -114,8 +113,9 @@ const profileTier1SlotKeyQuery = `
 		WHERE storage_key = media_files.storage_key
 	  )`
 
-//nolint:gosec // G202: HiddenRangeFilterForViewerExpr has hardcoded alias and placeholder; values remain parameterized.
-var dmAttachmentDownloadAccessQuery = `
+// Keep this query literal. TestDMAttachmentAccessQueryMatchesHiddenRangeFilter
+// checks its hidden-range predicate against the shared dmvisibility fragment.
+const dmAttachmentDownloadAccessQuery = `
 	SELECT EXISTS (
 		SELECT 1
 		FROM dm_participants dp
@@ -127,7 +127,12 @@ var dmAttachmentDownloadAccessQuery = `
 				INNER JOIN dm_messages dm ON dm.id = dma.message_id
 				WHERE dma.file_id = $1 AND dm.conversation_id = $3
 				  AND erasure_history_can_read('dm', dm.id, $2)
-				` + dmvisibility.HiddenRangeFilterForViewerExpr("dm", "$2") + `
+				  AND NOT EXISTS (
+				    SELECT 1 FROM dm_message_hidden_ranges hr
+				    WHERE hr.user_id = $2 AND hr.conversation_id = dm.conversation_id
+				      AND dm.created_at >= hr.hidden_from AND dm.created_at < hr.hidden_to
+				      AND dm.pinned_at IS NULL
+				      AND (hr.includes_own OR dm.user_id IS DISTINCT FROM $2))
 			) OR (
 				$2 = $4
 				AND NOT EXISTS (SELECT 1 FROM dm_message_attachments WHERE file_id = $1)
@@ -677,13 +682,7 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	// check. The DB's tier-2 XOR constraint supplies exactly one scope, but the
 	// reader must authenticate agreement with its enclosing message before using
 	// any of these values as AAD.
-	if uploaderID.Valid && (!uploaderDeparted || e2eeFormat != nil) {
-		c.Header(middleware.FileUploaderIDHeader, uploaderID.String)
-	}
-	if uploaderDeparted {
-		// Legacy rows require no verification identity after departure.
-		c.Header(middleware.FileUploaderDisplayHeader, "Deleted account")
-	}
+	writeUploaderHeaders(c, uploaderID, uploaderDeparted, e2eeFormat != nil)
 	if channelID != nil {
 		c.Header(middleware.FileScopeHeader, "channel")
 		c.Header(middleware.FileScopeIDHeader, *channelID)
@@ -704,6 +703,18 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 
 	if _, err := io.Copy(c.Writer, obj); err != nil {
 		h.log.Warn("Failed to stream attachment to client", "error", err)
+	}
+}
+
+// writeUploaderHeaders names the uploader only when the file still has one and
+// the client may need the identity. A departed uploader gets a fixed label.
+func writeUploaderHeaders(c *gin.Context, uploaderID sql.NullString, uploaderDeparted, identityBound bool) {
+	if uploaderID.Valid && (!uploaderDeparted || identityBound) {
+		c.Header(middleware.FileUploaderIDHeader, uploaderID.String)
+	}
+	if uploaderDeparted {
+		// Legacy rows require no verification identity after departure.
+		c.Header(middleware.FileUploaderDisplayHeader, "Deleted account")
 	}
 }
 

@@ -109,7 +109,11 @@ type replayInput struct {
 func (i replayInput) Event() erasurejournal.Event { return i.event }
 func (i replayInput) Binding() Binding            { return i.binding }
 func (i replayInput) Cutoff() int64               { return i.binding.Cutoff }
-func (i replayInput) replayInput()                {}
+
+// replayInput is empty on purpose: it only seals the ReplayInput interface.
+func (i replayInput) replayInput() {
+	// Nothing to do. The method exists for its unexported name.
+}
 
 // Consumer applies one verified event and proves its resulting restrictions
 // before the target may be opened. Consumers must be idempotent by Event().ID
@@ -140,94 +144,125 @@ func (v Verifier) VerifyAndRelease(ctx context.Context, binding Binding) error {
 	if err := v.Gate.Quarantine(ctx, binding); err != nil {
 		return fmt.Errorf("persist recovery quarantine: %w", err)
 	}
-	if !binding.valid() || v.Journal == nil || v.Positions == nil || len(v.Consumers) == 0 {
+	if !binding.valid() || v.Journal == nil || v.Positions == nil || len(v.Consumers) == 0 ||
+		slices.Contains(v.Consumers, nil) {
 		return ErrCoverage
 	}
 
-	position, found, err := v.Positions.Load(ctx, binding)
+	position, err := v.loadPosition(ctx, binding)
 	if err != nil {
-		return fmt.Errorf("load recovery position: %w", err)
-	}
-	if !found {
-		position = Position{}
-	}
-	if !position.validFor(binding.Cutoff) {
-		return ErrCoverage
-	}
-
-	// Re-establish the entire sealed prefix in this prototype. A checkpoint
-	// cannot attest to the integrity of the stream it was created from.
-	events, err := v.Journal.Verify(ctx, 0)
-	if err != nil {
-		return fmt.Errorf("verify independent journal: %w", err)
-	}
-	if err = validateEvents(events, binding); err != nil {
 		return err
 	}
-
-	// Check support across the entire prefix even if a previous consumer
-	// already advanced the checkpoint. A restart can load an older binary.
-	if slices.ContainsFunc(events, func(e erasurejournal.Event) bool { return e.Kind == "disposal" && !e.Aborted }) {
-		for _, consumer := range v.Consumers {
-			if _, ok := consumer.(DisposalConsumer); !ok {
-				return ErrCoverage
-			}
-		}
+	events, err := v.sealedEvents(ctx, binding)
+	if err != nil {
+		return err
+	}
+	if !v.supportsDisposals(events) {
+		return ErrCoverage
 	}
 	if position.Revision > 0 && events[position.Revision-1].ID != position.EventID {
 		return ErrCoverage
 	}
-	for _, event := range events[position.Revision:] {
-		if !event.Aborted {
-			input := replayInput{event: event, binding: binding}
-			for _, consumer := range v.Consumers {
-				if consumer == nil {
-					return ErrCoverage
-				}
-				if event.Kind == "disposal" {
-					disposalConsumer, ok := consumer.(DisposalConsumer)
-					if !ok {
-						return ErrCoverage
-					}
-					if err = disposalConsumer.ApplyDisposal(ctx, input); err != nil {
-						return fmt.Errorf("apply recovery disposal %d: %w", event.Revision, err)
-					}
-					continue
-				}
-				if err = consumer.Apply(ctx, input); err != nil {
-					return fmt.Errorf("apply recovery event %d: %w", event.Revision, err)
-				}
-			}
-		}
-		position = Position{Revision: event.Revision, EventID: event.ID}
-		if err = v.Positions.Advance(ctx, binding, position); err != nil {
-			return fmt.Errorf("advance recovery position: %w", err)
-		}
+	if position, err = v.replay(ctx, binding, position, events); err != nil {
+		return err
 	}
 
 	for _, consumer := range v.Consumers {
-		if consumer == nil {
-			return ErrCoverage
-		}
 		if err = consumer.Verify(ctx, binding); err != nil {
 			return fmt.Errorf("verify recovered restrictions: %w", err)
 		}
 	}
 	proof := RecoveryProof{Binding: binding, Position: position}
 	if err = v.Gate.Transfer(ctx, proof, func(ctx context.Context) error {
-		finalEvents, checkErr := v.Journal.Verify(ctx, 0)
-		if checkErr != nil {
-			return fmt.Errorf("re-establish sealed journal: %w", checkErr)
-		}
-		if checkErr = validateEvents(finalEvents, binding); checkErr != nil {
-			return checkErr
-		}
-		if !slices.Equal(events, finalEvents) {
-			return ErrCoverage
-		}
-		return nil
+		return v.confirmUnchanged(ctx, binding, events)
 	}); err != nil {
 		return fmt.Errorf("transfer verified recovery target: %w", err)
+	}
+	return nil
+}
+
+func (v Verifier) loadPosition(ctx context.Context, binding Binding) (Position, error) {
+	position, found, err := v.Positions.Load(ctx, binding)
+	if err != nil {
+		return Position{}, fmt.Errorf("load recovery position: %w", err)
+	}
+	if !found {
+		return Position{}, nil
+	}
+	if !position.validFor(binding.Cutoff) {
+		return Position{}, ErrCoverage
+	}
+	return position, nil
+}
+
+// sealedEvents re-establishes the entire sealed prefix in this prototype. A
+// checkpoint cannot attest to the integrity of the stream it was created from.
+func (v Verifier) sealedEvents(ctx context.Context, binding Binding) ([]erasurejournal.Event, error) {
+	events, err := v.Journal.Verify(ctx, 0)
+	if err != nil {
+		return nil, fmt.Errorf("verify independent journal: %w", err)
+	}
+	if err = validateEvents(events, binding); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
+// supportsDisposals checks the entire prefix even if a previous consumer
+// already advanced the checkpoint. A restart can load an older binary.
+func (v Verifier) supportsDisposals(events []erasurejournal.Event) bool {
+	if !slices.ContainsFunc(events, func(e erasurejournal.Event) bool { return e.Kind == "disposal" && !e.Aborted }) {
+		return true
+	}
+	return !slices.ContainsFunc(v.Consumers, func(c Consumer) bool {
+		_, ok := c.(DisposalConsumer)
+		return !ok
+	})
+}
+
+// replay applies every event after position and checkpoints each one.
+func (v Verifier) replay(ctx context.Context, binding Binding, position Position, events []erasurejournal.Event) (Position, error) {
+	for _, event := range events[position.Revision:] {
+		if !event.Aborted {
+			if err := v.applyEvent(ctx, replayInput{event: event, binding: binding}); err != nil {
+				return position, err
+			}
+		}
+		position = Position{Revision: event.Revision, EventID: event.ID}
+		if err := v.Positions.Advance(ctx, binding, position); err != nil {
+			return position, fmt.Errorf("advance recovery position: %w", err)
+		}
+	}
+	return position, nil
+}
+
+func (v Verifier) applyEvent(ctx context.Context, input replayInput) error {
+	for _, consumer := range v.Consumers {
+		if input.event.Kind != "disposal" {
+			if err := consumer.Apply(ctx, input); err != nil {
+				return fmt.Errorf("apply recovery event %d: %w", input.event.Revision, err)
+			}
+			continue
+		}
+		disposalConsumer, ok := consumer.(DisposalConsumer)
+		if !ok {
+			return ErrCoverage
+		}
+		if err := disposalConsumer.ApplyDisposal(ctx, input); err != nil {
+			return fmt.Errorf("apply recovery disposal %d: %w", input.event.Revision, err)
+		}
+	}
+	return nil
+}
+
+// confirmUnchanged proves that the sealed stream is still the replayed one.
+func (v Verifier) confirmUnchanged(ctx context.Context, binding Binding, events []erasurejournal.Event) error {
+	finalEvents, err := v.sealedEvents(ctx, binding)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(events, finalEvents) {
+		return ErrCoverage
 	}
 	return nil
 }
@@ -245,26 +280,16 @@ func validateEvents(events []erasurejournal.Event, binding Binding) error {
 	disposals := make(map[uuid.UUID]erasurejournal.Event)
 	want := int64(1)
 	for _, event := range events {
-		if event.Deployment != binding.Deployment || event.Generation != binding.StreamGeneration ||
-			event.Revision != want || event.Revision > binding.Cutoff || event.ID == uuid.Nil ||
-			event.OperationID == uuid.Nil {
+		if !boundTo(event, binding) || event.Revision != want {
 			return ErrCoverage
 		}
 		if !supportedKind(event.Kind) {
 			return ErrUnsupportedEvent
 		}
-		if event.Kind == "disposal" {
-			if !validateDisposal(event, disposals) {
-				return ErrCoverage
-			}
-		} else if event.ObligationID != uuid.Nil || event.LeaseToken != 0 || event.Transition != "" {
+		if !validateDisposalFields(event, disposals) {
 			return ErrCoverage
 		}
-		prior := last[event.OperationID]
-		if seen[event.ID] || event.Previous != prior.Revision ||
-			(event.Kind == "admission") != (prior.Revision == 0) ||
-			(event.Action != "keep_eligible" && event.Action != "purge_authored") ||
-			(prior.Revision != 0 && prior.Action != event.Action) {
+		if seen[event.ID] || !follows(event, last[event.OperationID]) {
 			return ErrCoverage
 		}
 		seen[event.ID] = true
@@ -277,6 +302,30 @@ func validateEvents(events []erasurejournal.Event, binding Binding) error {
 		return ErrCoverage
 	}
 	return nil
+}
+
+func boundTo(event erasurejournal.Event, binding Binding) bool {
+	return event.Deployment == binding.Deployment && event.Generation == binding.StreamGeneration &&
+		event.Revision <= binding.Cutoff && event.ID != uuid.Nil && event.OperationID != uuid.Nil
+}
+
+// follows checks an event against the last committed event of its operation.
+// Only an admission starts an operation, and its action never changes.
+func follows(event, prior erasurejournal.Event) bool {
+	if event.Action != "keep_eligible" && event.Action != "purge_authored" {
+		return false
+	}
+	return event.Previous == prior.Revision &&
+		(event.Kind == "admission") == (prior.Revision == 0) &&
+		(prior.Revision == 0 || prior.Action == event.Action)
+}
+
+// validateDisposalFields allows the disposal fields on disposal events only.
+func validateDisposalFields(event erasurejournal.Event, disposals map[uuid.UUID]erasurejournal.Event) bool {
+	if event.Kind == "disposal" {
+		return validateDisposal(event, disposals)
+	}
+	return event.ObligationID == uuid.Nil && event.LeaseToken == 0 && event.Transition == ""
 }
 
 func validateDisposal(event erasurejournal.Event, disposals map[uuid.UUID]erasurejournal.Event) bool {
