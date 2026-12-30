@@ -25,7 +25,7 @@ func TestValidateAgeLevel2VerifierURL(t *testing.T) {
 		{name: "internal whitespace rejected", input: "https://verify.example.com/age check", wantErr: true},
 		{name: "control char rejected", input: "https://verify.example.com/\nage", wantErr: true},
 		{name: "non-ascii rejected", input: "https://vérify.example.com/age", wantErr: true},
-		{name: "userinfo rejected", input: "https://user:pass@verify.example.com/age", wantErr: true}, //nolint:gosec // G101: synthetic URL testing userinfo rejection // pragma: allowlist secret; trufflehog:ignore -- synthetic URL, not a credential
+		{name: "userinfo rejected", input: "https://user:pass@verify.example.com/age", wantErr: true}, //nolint:gosec // pragma: allowlist secret; trufflehog:ignore -- G101: synthetic URL testing userinfo rejection
 		{name: "fragment rejected", input: "https://verify.example.com/age#step1", wantErr: true},
 		{name: "localhost rejected", input: "https://localhost/age", wantErr: true},
 		{name: "dot localhost rejected", input: "https://foo.localhost/age", wantErr: true},

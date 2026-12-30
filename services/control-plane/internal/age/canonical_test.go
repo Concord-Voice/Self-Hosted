@@ -99,7 +99,7 @@ func TestCanonicalBytes_RejectsBadCanonicalVersion(t *testing.T) {
 func TestComputeAssuranceSubHash_MatchesDesktop50Vector(t *testing.T) {
 	// Pinned domain-separated hash contract shared with Desktop#50 subjectHash.ts:
 	// SHA-256("concord-age-assurance-sub/v1:apple:sub-123").
-	const want = "2b9df44d6247cd5b958fdf52089a68bc824e6bc03acce3f8b2adb69cdba58b1a" // pragma: allowlist secret -- fake test value
+	const want = "2b9df44d6247cd5b958fdf52089a68bc824e6bc03acce3f8b2adb69cdba58b1a" // pragma: allowlist secret
 	got := ComputeAssuranceSubHash("apple", "sub-123")
 	assert.Equal(t, want, got)
 	assert.NotEqual(t, got, ComputeAssuranceSubHash("google", "sub-123"))

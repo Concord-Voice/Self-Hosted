@@ -237,7 +237,7 @@ func TestLoad(t *testing.T) {
 		t.Setenv("PORT", "9090")
 		t.Setenv("ENVIRONMENT", "staging")
 		t.Setenv("JWT_SECRET", "staging-jwt-secret-value-at-least-32-bytes")
-		t.Setenv("DATABASE_URL", "postgres://concord:staging-db-password-16ch@db:5432/concord?sslmode=disable") // pragma: allowlist secret; trufflehog:ignore -- synthetic URL, not a credential
+		t.Setenv("DATABASE_URL", "postgres://concord:staging-db-password-16ch@db:5432/concord?sslmode=disable") // pragma: allowlist secret; trufflehog:ignore -- synthetic URL fixture
 		t.Setenv("REDIS_URL", "redis://:staging-redis-pass-16ch@redis:6379")
 		t.Setenv("MFA_ENCRYPTION_KEY", "1111111111111111111111111111111111111111111111111111111111111111")
 		t.Setenv("STORAGE_SECRET_KEY", "staging-storage-secret-16ch")

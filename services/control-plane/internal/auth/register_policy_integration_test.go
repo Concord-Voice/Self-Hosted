@@ -29,7 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testDirectPassword = "Str0ng!Passphrase#2026" // #nosec G101 -- synthetic test fixture // pragma: allowlist secret -- fake test value
+const testDirectPassword = "Str0ng!Passphrase#2026" // pragma: allowlist secret; #nosec G101 -- synthetic test fixture
 
 type policyRecoveryMFAStub struct {
 	MFAChecker
@@ -182,7 +182,7 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	// Verify JWT carries has_email: false.
 	accessToken, ok := resp["access_token"].(string)
 	require.True(t, ok)
-	claims, err := ValidateAccessToken(accessToken, "0123456789abcdef0123456789abcdef") // gitleaks:allow -- fixed test value, not a credential
+	claims, err := ValidateAccessToken(accessToken, "0123456789abcdef0123456789abcdef") // gitleaks:allow -- synthetic test value
 	require.NoError(t, err)
 	require.NotNil(t, claims.HasEmail)
 	assert.False(t, *claims.HasEmail)
@@ -212,7 +212,7 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	// Credential-epoch rotation invalidates an unconsumed token.
 	tok2, err := IssueLocalRecoveryToken(context.Background(), db, strings.ToUpper(winnerName), "cli", 15*time.Minute)
 	require.NoError(t, err)
-	_, err = db.Exec(`UPDATE users SET credential_epoch = '0123456789abcdef0123456789abcdef' WHERE id = $1`, winnerID) // gitleaks:allow -- fixed test value, not a credential
+	_, err = db.Exec(`UPDATE users SET credential_epoch = '0123456789abcdef0123456789abcdef' WHERE id = $1`, winnerID) // gitleaks:allow -- synthetic test value
 	require.NoError(t, err)
 	wStale := doVerify(tok2.Token)
 	require.Equal(t, http.StatusUnauthorized, wStale.Code)

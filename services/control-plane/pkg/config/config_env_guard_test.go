@@ -177,23 +177,23 @@ func TestValidateSecrets_EnforcedOutsideDevAndTest(t *testing.T) {
 				mutate  func(*Config)
 				wantErr string
 			}{
-				{"default jwt", func(c *Config) { c.JWTSecret = devJWTSecret }, "JWT_SECRET"},     // pragma: allowlist secret -- fake test value
-				{"short jwt", func(c *Config) { c.JWTSecret = "short-jwt-secret" }, "JWT_SECRET"}, // pragma: allowlist secret -- fake test value
+				{"default jwt", func(c *Config) { c.JWTSecret = devJWTSecret }, "JWT_SECRET"},     // pragma: allowlist secret
+				{"short jwt", func(c *Config) { c.JWTSecret = "short-jwt-secret" }, "JWT_SECRET"}, // pragma: allowlist secret
 				{"default db url", func(c *Config) { c.DatabaseURL = defaultDevDatabaseURL() }, "DATABASE_URL"},
-				{"short db password", func(c *Config) { c.DatabaseURL = "postgres://concord:short@db:5432/concord" }, "DATABASE_URL"}, // pragma: allowlist secret; trufflehog:ignore -- synthetic URL, not a credential
+				{"short db password", func(c *Config) { c.DatabaseURL = "postgres://concord:short@db:5432/concord" }, "DATABASE_URL"}, // pragma: allowlist secret; trufflehog:ignore -- synthetic URL fixture
 				{"default redis url", func(c *Config) { c.RedisURL = defaultDevRedisURL() }, "REDIS_URL"},
 				{"short redis password", func(c *Config) { c.RedisURL = "redis://:short@redis:6379" }, "REDIS_URL"},
 				{"zero mfa key", func(c *Config) { c.MFAEncryptionKey = devMFAEncKey }, "MFA_ENCRYPTION_KEY"},
 				{"non-hex mfa key", func(c *Config) { c.MFAEncryptionKey = "not-hex" }, "MFA_ENCRYPTION_KEY"},
-				{"example turn secret", func(c *Config) { c.TURNSecret = devTURNSecret }, "TURN_SECRET"},                     // pragma: allowlist secret -- fake test value
-				{"short turn secret", func(c *Config) { c.TURNSecret = "too-short-turn-secret" }, "TURN_SECRET"},             // pragma: allowlist secret -- fake test value
-				{"example storage secret", func(c *Config) { c.StorageSecretKey = devMinIOSecretKey }, "STORAGE_SECRET_KEY"}, // pragma: allowlist secret -- fake test value
-				{"minioadmin storage secret", func(c *Config) { c.StorageSecretKey = "minioadmin" }, "STORAGE_SECRET_KEY"},   // pragma: allowlist secret -- fake test value
-				{"short storage secret", func(c *Config) { c.StorageSecretKey = "short-minio" }, "STORAGE_SECRET_KEY"},       // pragma: allowlist secret -- fake test value
+				{"example turn secret", func(c *Config) { c.TURNSecret = devTURNSecret }, "TURN_SECRET"},                     // pragma: allowlist secret
+				{"short turn secret", func(c *Config) { c.TURNSecret = "too-short-turn-secret" }, "TURN_SECRET"},             // pragma: allowlist secret
+				{"example storage secret", func(c *Config) { c.StorageSecretKey = devMinIOSecretKey }, "STORAGE_SECRET_KEY"}, // pragma: allowlist secret
+				{"minioadmin storage secret", func(c *Config) { c.StorageSecretKey = "minioadmin" }, "STORAGE_SECRET_KEY"},   // pragma: allowlist secret
+				{"short storage secret", func(c *Config) { c.StorageSecretKey = "short-minio" }, "STORAGE_SECRET_KEY"},       // pragma: allowlist secret
 				{"short redemption admin token", func(c *Config) { c.RedemptionAdminToken = "too-short" }, "REDEMPTION_ADMIN_TOKEN"},
 				{"whitespace redemption admin token", func(c *Config) { c.RedemptionAdminToken = "                                " }, "REDEMPTION_ADMIN_TOKEN"},
 				{"short directory admin token", func(c *Config) { c.DirectoryAdminToken = "too-short" }, "DIRECTORY_ADMIN_TOKEN"},
-				{"whitespace-padded jwt", func(c *Config) { c.JWTSecret = "short                         " }, "JWT_SECRET"}, // pragma: allowlist secret -- fake test value
+				{"whitespace-padded jwt", func(c *Config) { c.JWTSecret = "short                         " }, "JWT_SECRET"}, // pragma: allowlist secret
 				{"whitespace passfile db url", func(c *Config) { c.DatabaseURL = "postgres://concord@db:5432/concord?passfile=%20" }, "DATABASE_URL"},
 			}
 			for _, tc := range cases {
