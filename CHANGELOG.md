@@ -30,7 +30,9 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-A new account can enroll its E2EE key with the account authority, and the server then refuses to change an enrolled key except through account reset; nothing changes unless the account authority client is configured. This release also simplifies how the media plane gets its voice and video worker and fixes server icons, banners and server ids.
+## [0.7.0] - 2026-12-30
+
+Sign-in can now work without the app ever sending the password: an account moves over at its next sign-in with Concord Desktop 0.7.0 or the matching phone app, and older apps can no longer sign in to it after that. New accounts on a self-hosted server now need a one-time invite, and this release also adds custom server emojis and group DMs of up to 25 people. Before you upgrade, take a backup, because restoring it in a fresh database is the only way back to 0.6.0, and read the breaking changes below: the message broker needs one root command before the server starts again.
 
 ### Added
 
@@ -68,7 +70,6 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Phone verification:** All addresses in one IPv6 /64 network now share one limit for sending and checking codes.
 - **Feedback:** The hosted service now deletes a bug report's screenshot 72 hours after upload, once the feedback repository holds its own copy. The report then shows the copy, which is public and permanent, so it also outlives the account. A screenshot that never got a copy is deleted after 180 days. This includes screenshots it already holds. Self-hosted servers keep theirs.
 - **Recovery:** Setting up a new Recovery Circle, or changing a saved one, is now paused, as Recovery Circle recovery already was. A saved one is kept and still shown, and the API can still delete it. API: `PUT /api/v1/mfa/recovery-circle` answers `503` `recovery_circle_paused` and stores nothing.
-- **Self-host:** The media plane image always compiles the mediasoup worker from the locked package. It no longer tries to download a prebuilt worker first.
 - **Self-host:** The first account authority setup now uses the server's own id as its realm, and a later setup gets a new one. Setup needs the control plane of this release to have started once; until then it stops before it asks for the passphrase.
 
 ### Removed
@@ -111,7 +112,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 ### Security
 
 - **Accounts:** Confirming a new primary email signs out every other session and closes its live connection, as a password change does.
-- **MFA:** **BREAKING** An account can no longer remove its last authenticator app or security key: `POST /api/v1/mfa/totp/disable` and `DELETE /api/v1/mfa/webauthn/credentials/{id}` answer `409` with `inline_factor_required`. This applies on every server, so an account that has one can no longer turn MFA fully off. Before, a user could enroll one factor to pass `REQUIRE_MFA_AT_SIGNUP=true` and then remove it. To replace your only factor, add the new one first. An authenticator app cannot yet be replaced with another one directly, so add a security key before you remove it. The same steps work with backup codes if the app is lost.
+- **MFA:** **BREAKING** An account can no longer remove its last authenticator app or security key: `POST /api/v1/mfa/totp/disable` and `DELETE /api/v1/mfa/webauthn/credentials/{id}` answer `409` with `inline_factor_required`. This applies on every server, so an account that has one can no longer turn MFA fully off. The rule keeps `REQUIRE_MFA_AT_SIGNUP=true` in force after sign-up. To replace your only factor, add the new one first. An authenticator app cannot yet be replaced with another one directly, so add a security key before you remove it. The same steps work with backup codes if the app is lost.
 - **Self-Hosted:** The nginx access logs now hold only the minute, a route class, the status and a latency bucket. The Admin Console virtual host no longer logs addresses, account names, referrers and user agents, and no longer writes request details to the host's nginx error log. Tools that parse the old log format need an update. (#866)
 - **Accounts:** A sign-in guess for an unknown username or email now counts before its password is checked, the same as for a real account, so a burst of guesses cannot pass the limit or tell the two apart.
 - **Admin:** When age re-enablement cannot confirm the account's state after it clears the block, it puts the block back.

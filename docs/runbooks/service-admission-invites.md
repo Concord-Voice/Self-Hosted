@@ -15,25 +15,25 @@ SaaS deployments (`INSTANCE_TYPE=saas`) do not enforce service admission invites
 
 ## Host-Shell Operator CLI
 
-Host shell access is the root of trust (identical to `admin bootstrap`). Run inside the control-plane container:
+Host shell access is the root of trust (identical to `admin bootstrap`). Run on the host. The binary in the container is `./main`:
 
 ```bash
 # 1. Bootstrap the first service owner (CLI-only; at most one live bootstrap invite)
-control-plane admin service-invite issue --kind owner_bootstrap --ttl 24h --note "initial owner"
+docker exec concordvoice-control-plane ./main admin service-invite issue --kind owner_bootstrap --ttl 24h --note "initial owner"
 
 # 2. Issue a member admission invite (default TTL 24h; allowed range 5m..720h)
-control-plane admin service-invite issue --kind member --ttl 48h --note "friend"
+docker exec concordvoice-control-plane ./main admin service-invite issue --kind member --ttl 48h --note "friend"
 
 # 3. List invites (safe summary fields only; never codes or digests)
-control-plane admin service-invite list --limit 100
+docker exec concordvoice-control-plane ./main admin service-invite list --limit 100
 
 # 4. Revoke an active or reserved invite
-control-plane admin service-invite revoke --id <invite-uuid>
+docker exec concordvoice-control-plane ./main admin service-invite revoke --id <invite-uuid>
 
 # 5. Grant or revoke service_roles directly (e.g. upgrading an existing account)
-control-plane admin service-role grant --user <user-uuid> --role owner
-control-plane admin service-role grant --user <user-uuid> --role admin
-control-plane admin service-role revoke --user <user-uuid>
+docker exec concordvoice-control-plane ./main admin service-role grant --user <user-uuid> --role owner
+docker exec concordvoice-control-plane ./main admin service-role grant --user <user-uuid> --role admin
+docker exec concordvoice-control-plane ./main admin service-role revoke --user <user-uuid>
 ```
 
 > `owner_bootstrap` invites can **only** be issued via the host-shell CLI (`CHECK (invite_kind <> 'owner_bootstrap' OR issued_via = 'cli')`). Consuming an `owner_bootstrap` invite atomically grants `role = 'owner'` in `service_roles` (enforced by a single-owner partial unique index).
