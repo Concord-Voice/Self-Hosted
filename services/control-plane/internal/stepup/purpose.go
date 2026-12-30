@@ -50,6 +50,7 @@ const (
 	// one helper (verifyStepUpWithLockedUser) and still take one purpose each.
 	PurposePasswordChange    Purpose = "account.password_change"
 	PurposeE2EEKeyReset      Purpose = "account.e2ee_key_reset"
+	PurposeCredentialUpgrade Purpose = "account.credential_upgrade"
 	PurposePurgeFenceDisable Purpose = "privacy.purge_fence_disable"
 	PurposeAccountErase      Purpose = "privacy.account_erase"
 	PurposeSSOUnlink         Purpose = "account.sso_unlink"
@@ -144,6 +145,7 @@ var allPurposes = [...]Purpose{
 	PurposeRecoveryCircleDelete,
 	PurposePasswordChange,
 	PurposeE2EEKeyReset,
+	PurposeCredentialUpgrade,
 	PurposePurgeFenceDisable,
 	PurposeAccountErase,
 	PurposeSSOUnlink,

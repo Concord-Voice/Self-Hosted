@@ -210,6 +210,9 @@ const (
 	AuthSSO        AuthMethod = "sso"
 	AuthRecovery   AuthMethod = "recovery"
 	AuthSession    AuthMethod = "session"
+	// AuthLegacyProof is a right password without a session: it leads only to
+	// the credential upgrade (ADR-0051).
+	AuthLegacyProof AuthMethod = "legacy_proof"
 )
 
 // RouteTemplate identifies a closed route pattern.
@@ -218,6 +221,7 @@ type RouteTemplate string
 // RouteTemplate values are the security-event.v1 route vocabulary.
 const (
 	RouteAuthLogin                 RouteTemplate = "POST /api/v1/auth/login"
+	RouteAuthCredentialSettings    RouteTemplate = "POST /api/v1/auth/credential-settings" // #nosec G101 -- public route template, not a credential.
 	RouteAuthRefresh               RouteTemplate = "POST /api/v1/auth/refresh"
 	RouteAuthLogout                RouteTemplate = "POST /api/v1/auth/logout"
 	RouteAuthMFAVerify             RouteTemplate = "POST /api/v1/auth/mfa/verify"
@@ -802,8 +806,8 @@ func isCorrelationRune(c rune) bool {
 var eventTypes = set(EventAuthentication, EventMFA, EventSession, EventCredentialEpoch, EventPrivilegedAction, EventAudit, EventMediaAdmission, EventMediaAuthorization, EventMediaIntegrity, EventSecurityControl, EventDependency, EventPipelineHealth)
 var outcomes = set(OutcomeSuccess, OutcomeFailure, OutcomeDenied, OutcomeDegraded, OutcomeRestored)
 var severities = set(SeverityInformational, SeverityLow, SeverityMedium, SeverityHigh, SeverityCritical)
-var authMethods = set(AuthPassword, AuthWebAuthn, AuthTOTP, AuthBackupCode, AuthSSO, AuthRecovery, AuthSession)
-var routes = set(RouteAuthLogin, RouteAuthRefresh, RouteAuthLogout, RouteAuthMFAVerify, RouteRecoveryVerifyCode, RouteRecoveryResetPassword, RouteRecoveryResetAccount, RouteSessionDelete, RouteSessionsRevokeAll, RouteSessionsRevocationMode, RouteServerMemberPatch, RouteServerMemberDelete, RouteServerBanCreate, RouteServerBanDelete, RouteServerRoleCreate, RouteServerRolePatch, RouteServerRoleDelete, RouteServerMemberRoleCreate, RouteServerMemberRoleDelete, RouteServerMemberManagementGet, RouteServerMemberPrunePreview, RouteServerMemberPruneConfirm, RouteServerMemberPruneStatus, RouteServerTransferOwnership, RouteServerTransferOwnershipOK, RouteServerMFAEnforcement, RouteStepUpPassword, RouteSocketJoin, RouteSocketProduce, RouteSocketConsume, RouteSocketPermissionsUpdate, RouteSocketForceDisconnect)
+var authMethods = set(AuthPassword, AuthWebAuthn, AuthTOTP, AuthBackupCode, AuthSSO, AuthRecovery, AuthSession, AuthLegacyProof)
+var routes = set(RouteAuthLogin, RouteAuthCredentialSettings, RouteAuthRefresh, RouteAuthLogout, RouteAuthMFAVerify, RouteRecoveryVerifyCode, RouteRecoveryResetPassword, RouteRecoveryResetAccount, RouteSessionDelete, RouteSessionsRevokeAll, RouteSessionsRevocationMode, RouteServerMemberPatch, RouteServerMemberDelete, RouteServerBanCreate, RouteServerBanDelete, RouteServerRoleCreate, RouteServerRolePatch, RouteServerRoleDelete, RouteServerMemberRoleCreate, RouteServerMemberRoleDelete, RouteServerMemberManagementGet, RouteServerMemberPrunePreview, RouteServerMemberPruneConfirm, RouteServerMemberPruneStatus, RouteServerTransferOwnership, RouteServerTransferOwnershipOK, RouteServerMFAEnforcement, RouteStepUpPassword, RouteSocketJoin, RouteSocketProduce, RouteSocketConsume, RouteSocketPermissionsUpdate, RouteSocketForceDisconnect)
 var reasons = set(ReasonAuthenticationSucceeded, ReasonInvalidCredentials, ReasonAccountLocked, ReasonAccountDisabled, ReasonIdentityClaimMalformed, ReasonIdentityClaimNonCanonical, ReasonChallengeRequired, ReasonChallengeVerified, ReasonChallengeInvalid, ReasonChallengeExpired, ReasonChallengeLocked, ReasonFactorEnabled, ReasonFactorDisabled, ReasonFactorRotated, ReasonFactorSecretRevealed, ReasonRecoveryVerified, ReasonRecoveryReset, ReasonRefreshRotated, ReasonRefreshReplay, ReasonTokenTheftSuspected, ReasonSessionRevoked, ReasonSessionsRevoked, ReasonRevocationModeChanged, ReasonCredentialEpochMismatch, ReasonCredentialEpochOperationInProgress, ReasonCredentialEpochBackendUnavailable, ReasonRateLimitExceeded, ReasonRateLimitBackendUnavailable, ReasonSourceBanned, ReasonSourceBanCreated, ReasonCloudflareAccessDenied, ReasonAttestationRejected, ReasonAttestationIssued, ReasonAttestationCacheDegraded, ReasonAuditCommitted, ReasonAuditWriteFailed, ReasonPrivilegedRouteDenied, ReasonServerMFAEnforcementEnabled, ReasonServerMFAEnforcementDisabled, ReasonOriginRejected, ReasonAdmissionRejected, ReasonAdmissionGateInactive, ReasonSocketRateLimited, ReasonSocketHandlerFailed, ReasonRoomClaimConflict, ReasonAuthorizationDenied, ReasonAuthorizationRevoked, ReasonAuthorityRequestRejected, ReasonAuthorityRequestConflict, ReasonAuthorityDelegationRefused, ReasonAuthorityTrustHalted, ReasonAuthorityTrustUnreadable, ReasonAuthorityHeadRefused, ReasonAuthorityEnrollReceiptRefused, ReasonAuthorityKeyBindingBlocked, ReasonAuthorityKeyBindingSuperseded, ReasonAuthorityHeadRollback, ReasonIdentityAuthorityMismatch, ReasonIdentityAuthorityMissing, ReasonCryptoVersionInvalid, ReasonPermissionDenied, ReasonRevocationEnforced, ReasonStructuralLimitExceeded, ReasonMediaSchemaRejected, ReasonDependencyUnavailable, ReasonDependencyRecovered, ReasonSignedTelemetryRejected, ReasonDiskWatermark, ReasonWriterValidationDrop, ReasonWriterBudgetDrop, ReasonWriterWriteFailed, ReasonWriterRecovered, ReasonWriterSizeRefused)
 var writerOwnedReasonSet = set(ReasonWriterValidationDrop, ReasonWriterBudgetDrop, ReasonWriterWriteFailed, ReasonWriterRecovered, ReasonWriterSizeRefused)
 

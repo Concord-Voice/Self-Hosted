@@ -844,6 +844,147 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /auth/credential-settings:
+    post:
+      tags:
+      - Auth
+      summary: Read the settings for a sign-in without the password
+      description: |-
+        Return the credential descriptor and the legacy password settings of a sign-in name,
+        and a nonce for one sign-in within 5 minutes. A name without an account gets
+        stable made-up values of the same shape. Two limits remain (ADR-0051): a credential
+        generation above 1 shows that an account exists, and the email address and username of
+        one account get the same values. When both `identifier` and `email` are sent,
+        `identifier` counts unless it is blank. The name must be sent to /auth/login in the same spelling. The same
+        rules as at /auth/login decide which names are accepted.
+
+        Rate limit: 10 requests per 15 minutes (IP-based).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              anyOf:
+              - required:
+                - email
+              - required:
+                - identifier
+              properties:
+                email:
+                  type: string
+                  format: email
+                identifier:
+                  type: string
+                  maxLength: 255
+                  description: The email address, or on a self-hosted server also the username. An alternative to `email`.
+      responses:
+        '200':
+          description: Settings and a single-use nonce. Never cached.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CredentialSettings'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Cross-site Fetch Metadata or an Origin outside the configured allowlist (`cross_site_request` / `invalid_origin`).
+        '415':
+          description: Missing, malformed or non-JSON Content-Type (`unsupported_media_type`).
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: The settings could not be read or the nonce could not be stored
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: The rate-limit backend is unavailable. Try again after `Retry-After`.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /auth/credential-upgrade:
+    post:
+      tags:
+      - Auth
+      summary: Upgrade a legacy account to the split credential
+      description: |-
+        Replace the password verifier, the wrapped private key and the five password-encrypted
+        documents of a legacy account in one transaction. The ticket and the proof of the
+        account's private key authorize the request, so it takes no session. The upgrade ends
+        every session of the account and issues none; the client signs in again with `auth`.
+
+        Repeating the same submission after success answers 200 again. A ticket is valid
+        for 5 minutes, and a change of the credential or the account key, or turning MFA on or off, voids it.
+
+        Rate limit: 10 requests per 15 minutes (IP-based).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CredentialUpgradeRequest'
+      responses:
+        '200':
+          description: The account is upgraded, now or by an earlier identical submission
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                    - completed
+        '400':
+          description: A malformed or oversized value (`code` is `invalid_credential`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: The ticket is unknown, expired or void, or the proof is wrong (`code` is `upgrade_refused`). The answer does not say which.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Cross-site Fetch Metadata or an Origin outside the configured allowlist (`cross_site_request` / `invalid_origin`).
+        '415':
+          description: Missing, malformed or non-JSON Content-Type (`unsupported_media_type`).
+        '409':
+          description: A conflict. Nothing is changed.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/CredentialUpgradeConflict'
+                - $ref: '#/components/schemas/SyncDomainVersionConflict'
+                - $ref: '#/components/schemas/PresenceOverrideConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: The upgrade failed or its commit result was ambiguous. Repeat the same submission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: The credential fence is unavailable. Nothing is changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /auth/login:
     post:
       tags:
@@ -860,6 +1001,13 @@ paths:
         verification, account lockout, disabled-account checks, MFA and session
         credential-epoch checks still apply. SaaS retains SSO-only account policy.
 
+        A client that never sends the password sends `auth`, `legacy_proof` and `nonce`
+        in its place, built from /auth/credential-settings. The server checks `auth` for a
+        split-auth-wrap-v1 account and `legacy_proof` for a legacy one, and every refusal
+        looks the same. A legacy proof never signs in: after MFA it gives the
+        `credential_upgrade` for /auth/credential-upgrade, and the client then signs in
+        with `auth`.
+
         Rate limit: 10 requests per 15 minutes (IP-based).
 
         Account locks after 5 failed attempts (escalating: 15m, 30m, 60m).
@@ -874,7 +1022,7 @@ paths:
               $ref: '#/components/schemas/LoginRequest'
       responses:
         '200':
-          description: Signed in, or an MFA challenge to answer at /auth/mfa/verify when the account has a login-eligible MFA factor
+          description: Signed in, or an MFA challenge to answer at /auth/mfa/verify when the account has a login-eligible MFA factor, or the credential upgrade after a legacy proof
           content:
             application/json:
               schema:
@@ -906,6 +1054,7 @@ paths:
                       e2ee_keys:
                         $ref: '#/components/schemas/E2EEKeys'
                   - $ref: '#/components/schemas/MfaChallenge'
+                  - $ref: '#/components/schemas/CredentialUpgradeOffer'
           headers:
             Set-Cookie:
               description: HttpOnly refresh token cookie
@@ -923,7 +1072,7 @@ paths:
                 type: string
                 format: uuid
         '400':
-          description: Malformed body, no identifier, `identifier` and `email` that differ (`invalid_request`), or an email address on an instance with `emailPolicy` `disabled` (`email_login_disabled`).
+          description: Malformed body, neither the password nor all three of `auth`, `legacy_proof` and `nonce`, both forms together, no identifier, `identifier` and `email` that differ (`invalid_request`), or an email address on an instance with `emailPolicy` `disabled` (`email_login_disabled`).
           content:
             application/json:
               schema:
@@ -936,10 +1085,22 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: Cross-site Fetch Metadata or an Origin outside the configured allowlist (`cross_site_request` / `invalid_origin`), an account that signs in only with a provider (`error_code` `account_uses_sso`, with `providers`), or, after a correct password, a disabled account (`error_code` `account_disabled`).
+        '409':
+          description: The legacy proof is right, but the account's encryption key cannot be used, so no upgrade ticket was issued (`code` is `account_key_unusable`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '415':
           description: Missing, malformed or non-JSON Content-Type (`unsupported_media_type`).
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          description: A dependency failed. Retry the sign-in.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
           description: Two-factor verification is required but no method can answer it right now — a security key is the only login method and its ceremony could not begin. Retry. A challenge offers `webauthn` only together with `webauthn_options`. Also returned when the account's MFA state could not be read again before the session was issued.
           content:
@@ -1199,7 +1360,8 @@ paths:
               $ref: '#/components/schemas/MFAVerifyRequest'
       responses:
         '200':
-          description: 'MFA verified. An ordinary login challenge returns the full login response;
+          description: 'MFA verified. An ordinary login challenge returns the full login response, or the
+            `credential_upgrade` and no session when the sign-in used a legacy proof;
             an SSO-link challenge returns access and refresh credentials only after the identity and
             session commit. Both successful session branches set the refresh cookie.
 
@@ -1252,6 +1414,7 @@ paths:
                       $ref: '#/components/schemas/User'
                     e2ee_keys:
                       $ref: '#/components/schemas/E2EEKeys'
+                - $ref: '#/components/schemas/CredentialUpgradeOffer'
                 - type: object
                   description: SSO account-link completion after verified MFA
                   required: [access_token, refresh_token, session_id, remember_me]
@@ -1330,6 +1493,9 @@ paths:
                       type: string
                     credential:
                       $ref: '#/components/schemas/CredentialState'
+                    public_key:
+                      type: string
+                      description: The account's current public key (base64-encoded SPKI). Absent when the account has none.
                     has_recovery_key:
                       type: boolean
                     recovery_wrapped_private_key:
@@ -1388,6 +1554,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: Invalid MFA code, cross-site Fetch Metadata, or Origin outside the configured allowlist.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The legacy proof is right, but the account's encryption key cannot be used, so no upgrade ticket was issued (`code` is `account_key_unusable`)
           content:
             application/json:
               schema:
@@ -2026,6 +2198,9 @@ paths:
                     type: string
                   credential:
                     $ref: '#/components/schemas/CredentialState'
+                  public_key:
+                    type: string
+                    description: The account's current public key (base64-encoded SPKI). Absent when the account has none.
                   has_recovery_key:
                     type: boolean
                   recovery_wrapped_private_key:
@@ -2251,7 +2426,7 @@ paths:
                           type: string
                           format: date-time
         '400':
-          description: Validation error. A refused policy field has a `code` of `invalid_email`, `email_not_accepted` (an address was sent to an instance with `emailPolicy` `disabled`), `age_confirmation_required`, `legal_acceptance_required`, `invalid_username` or `weak_password`.
+          description: Validation error. A refused policy field has a `code` of `invalid_email`, `email_not_accepted` (an address was sent to an instance with `emailPolicy` `disabled`), `age_confirmation_required`, `legal_acceptance_required`, `invalid_username`, `invalid_credential` (an authentication value, descriptor, algorithm or salt that does not fit together) or `weak_password`.
           content:
             application/json:
               schema:
@@ -2908,7 +3083,15 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SSOError'
+                allOf:
+                - $ref: '#/components/schemas/SSOError'
+                - type: object
+                  properties:
+                    credential_upgrade_required:
+                      type: boolean
+                      enum:
+                      - true
+                      description: Present when an auth text was sent for a legacy account. Sign in, upgrade the account and start the link again.
         '403':
           description: Effective password login disabled (`account_uses_sso`), account disabled, MFA enrolled during final no-proof mint (`mfa_required`), cross-site request, invalid Origin, or self-host SSO disabled.
           content:
@@ -2996,8 +3179,8 @@ paths:
                 type: string
                 format: uuid
         '400':
-          description: Invalid body, username, password, or key material (`invalid_request` / `invalid_username`
-            / `invalid_password` / `invalid_key_material`)
+          description: Invalid body, username, password, credential, or key material (`invalid_request` / `invalid_username`
+            / `invalid_password` / `invalid_credential` / `invalid_key_material`)
           content:
             application/json:
               schema:
@@ -17679,6 +17862,7 @@ paths:
                   - mfa_settings.recovery_circle_delete
                   - account.password_change
                   - account.e2ee_key_reset
+                  - account.credential_upgrade
                   - privacy.purge_fence_disable
                   - privacy.account_erase
                   - account.sso_unlink
@@ -24853,6 +25037,85 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UserEmojiListResponse'
+  /users/me/credential-upgrade/ticket:
+    post:
+      tags:
+      - Users
+      summary: Get a credential upgrade ticket for the signed-in account
+      description: |-
+        Give a signed-in legacy account the same `credential_upgrade` as a sign-in by legacy
+        proof. The nonce comes from /auth/credential-settings for the account's email address, or
+        for its username when the account has no address or the server accepts none.
+        A wrong proof counts toward the same lockout as /auth/login.
+
+        Guarded like `POST /auth/step-up/password`.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - legacy_proof
+              - nonce
+              properties:
+                legacy_proof:
+                  type: string
+                  description: Base64-encoded 32-byte legacy proof
+                nonce:
+                  type: string
+                mfa_code:
+                  type: string
+                  description: Required when MFA is enabled. A TOTP code, a backup code, or a WebAuthn inline token minted with purpose `account.credential_upgrade`; a token minted for any other purpose is refused as an invalid code.
+      responses:
+        '200':
+          description: The upgrade ticket and the data to upgrade. Never cached.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CredentialUpgradeOffer'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Missing, invalid or stale bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The legacy proof is wrong (`code` is `invalid_current_password`), or MFA is required or its code is wrong
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The account is already upgraded (`code` is `not_legacy`), its encryption key cannot be used (`account_key_unusable`), or MFA changed during the request (no `code`; retry)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '423':
+          description: The account is locked after repeated wrong passwords
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateOrStepUpBudgetLimited'
+        '500':
+          description: The ticket could not be issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: A dependency of the step-up is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /users/me/keys:
     get:
       tags:
@@ -30542,7 +30805,7 @@ components:
         password:
           type: string
           minLength: 12
-          description: Must include uppercase, lowercase, digit, and special character
+          description: Must include uppercase, lowercase, digit, and special character. Beside a credential_descriptor, the auth text for it.
         age_confirmation:
           type: boolean
           description: Must be true when the instance's `agePolicy` is `enabled` (user confirms they are 16+)
@@ -30573,15 +30836,29 @@ components:
           type: string
           enum:
           - argon2id
+          - split-auth-wrap-v1
           default: argon2id
+          description: argon2id, or split-auth-wrap-v1 beside a credential_descriptor
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        pending_auth:
+          type: string
+          description: The auth text for the descriptor of the pending registration that this one repeats. Sent beside a credential_descriptor when /auth/credential-settings returned one.
     LoginRequest:
       type: object
-      description: Send `identifier`, `email`, or both with the same value.
-      required:
-      - password
+      description: Either the password, or auth, legacy_proof and nonce together, beside `identifier`, `email`, or both with the same value.
       anyOf:
-      - required: [identifier]
-      - required: [email]
+      - required:
+        - email
+      - required:
+        - identifier
+      oneOf:
+      - required:
+        - password
+      - required:
+        - auth
+        - legacy_proof
+        - nonce
       properties:
         identifier:
           type: string
@@ -30594,6 +30871,15 @@ components:
         passkey_token:
           type: string
           description: Single-use token from /auth/passkey/finish acting as possession factor
+        auth:
+          type: string
+          description: The auth text for the descriptor of /auth/credential-settings
+        legacy_proof:
+          type: string
+          description: Base64-encoded 32-byte legacy proof. A client that knows the account is split sends 32 random bytes instead.
+        nonce:
+          type: string
+          description: The nonce of /auth/credential-settings. Valid once.
         remember_me:
           type: boolean
           description: 'Default: true. When false, session uses browser-session cookie.'
@@ -30937,6 +31223,190 @@ components:
       type: string
       maxLength: 256
       description: The split-auth-wrap-v1 descriptor (ADR-0051) in its canonical encoding. It holds the server id, the subject, the generation and the salt. The salt must equal key_derivation_salt.
+    CredentialSettings:
+      type: object
+      required:
+      - credential_descriptor
+      - legacy_salt
+      - legacy_kdf
+      - nonce
+      properties:
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        legacy_salt:
+          type: string
+          description: Base64-encoded 16-byte salt of the legacy password verifier
+        legacy_kdf:
+          type: object
+          description: The one legacy setting. A client refuses any other values.
+          required:
+          - alg
+          - memory_kib
+          - iterations
+          - parallelism
+          properties:
+            alg:
+              type: string
+              enum:
+              - argon2id
+            memory_kib:
+              type: integer
+              enum:
+              - 65536
+            iterations:
+              type: integer
+              enum:
+              - 3
+            parallelism:
+              type: integer
+              enum:
+              - 4
+        nonce:
+          type: string
+          description: Base64-encoded 32 random bytes
+    CredentialUpgradeStoredBlob:
+      type: object
+      required:
+      - version
+      - encrypted_data
+      properties:
+        version:
+          type: string
+          description: Decimal version. 0 when nothing is stored.
+        encrypted_data:
+          type: string
+    CredentialUpgradeBlob:
+      type: object
+      required:
+      - expected_version
+      - encrypted_data
+      properties:
+        expected_version:
+          type: string
+          description: The version read in the offer, as a decimal string
+        encrypted_data:
+          type: string
+          description: The document encrypted with the new keys. Empty keeps the stored state.
+    CredentialUpgradeOffer:
+      type: object
+      description: What a client needs to upgrade a legacy account (ADR-0051). It holds no session.
+      required:
+      - credential_upgrade
+      properties:
+        credential_upgrade:
+          type: object
+          required:
+          - ticket
+          - challenge
+          - account_id
+          - public_key
+          - wrapped_private_key
+          - key_derivation_salt
+          - key_derivation_alg
+          - credential_realm
+          - next_generation
+          - preferences
+          - saved_gifs
+          - friend_organization
+          - link_preview_policy
+          - presence_overrides
+          properties:
+            ticket:
+              type: string
+              description: Base64-encoded single-use ticket
+            challenge:
+              type: string
+              description: Base64-encoded challenge encrypted to the account's public key
+            account_id:
+              type: string
+              format: uuid
+            public_key:
+              type: string
+            wrapped_private_key:
+              type: string
+            key_derivation_salt:
+              type: string
+            key_derivation_alg:
+              type: string
+              enum:
+              - pbkdf2
+              - argon2id
+            credential_realm:
+              type: string
+              description: The server id
+            next_generation:
+              type: integer
+              format: int64
+            preferences:
+              $ref: '#/components/schemas/CredentialUpgradeStoredBlob'
+            saved_gifs:
+              $ref: '#/components/schemas/CredentialUpgradeStoredBlob'
+            friend_organization:
+              $ref: '#/components/schemas/CredentialUpgradeStoredBlob'
+            link_preview_policy:
+              $ref: '#/components/schemas/CredentialUpgradeStoredBlob'
+            presence_overrides:
+              $ref: '#/components/schemas/CredentialUpgradeStoredBlob'
+    CredentialUpgradeRequest:
+      type: object
+      required:
+      - ticket
+      - account_id
+      - credential_descriptor
+      - auth
+      - wrapped_private_key
+      - preferences
+      - saved_gifs
+      - friend_organization
+      - link_preview_policy
+      - presence_overrides
+      - upgrade_proof
+      properties:
+        ticket:
+          type: string
+        account_id:
+          type: string
+          format: uuid
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        auth:
+          type: string
+          description: The auth text for the descriptor
+        wrapped_private_key:
+          type: string
+          description: Base64-encoded private key wrapped with the split wrapping key
+        preferences:
+          $ref: '#/components/schemas/CredentialUpgradeBlob'
+        saved_gifs:
+          $ref: '#/components/schemas/CredentialUpgradeBlob'
+        friend_organization:
+          $ref: '#/components/schemas/CredentialUpgradeBlob'
+        link_preview_policy:
+          $ref: '#/components/schemas/CredentialUpgradeBlob'
+        presence_overrides:
+          $ref: '#/components/schemas/CredentialUpgradeBlob'
+        upgrade_proof:
+          type: string
+          description: Base64-encoded proof made with the decrypted challenge over the whole submission
+    CredentialUpgradeConflict:
+      type: object
+      required:
+      - code
+      - error
+      properties:
+        code:
+          type: string
+          enum:
+          - upgrade_conflict
+          - not_legacy
+          - key_enrollment_pending
+          - credential_changed
+          description: >-
+            `upgrade_conflict`: the ticket already completed another submission. `not_legacy`: the account is
+            already upgraded. `key_enrollment_pending`: an E2EE key enrollment is in progress; try again later.
+            `credential_changed`: the credential or the account key changed; start again.
+        error:
+          type: string
     CredentialState:
       type: object
       description: What a client needs to build the account's next credential
@@ -30944,6 +31414,7 @@ components:
       - protocol
       - next_generation
       - account_key_generation
+      - realm
       properties:
         protocol:
           type: string
@@ -30953,6 +31424,9 @@ components:
         descriptor:
           type: string
           description: The current descriptor. Absent for a legacy account.
+        realm:
+          type: string
+          description: The server id that a new descriptor must name
         next_generation:
           type: integer
           format: int64
@@ -33908,6 +34382,7 @@ components:
           type: string
           minLength: 12
           maxLength: 128
+          description: The passphrase, or the auth text beside a credential_descriptor
         wrapped_private_key:
           type: string
           format: byte
@@ -33924,6 +34399,15 @@ components:
           type: boolean
         privacy_accepted:
           type: boolean
+        key_derivation_alg:
+          type: string
+          enum:
+          - argon2id
+          - split-auth-wrap-v1
+          default: argon2id
+          description: argon2id, or split-auth-wrap-v1 beside a credential_descriptor
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
     SSOCompleteLinkRequest:
       type: object
       required:
@@ -33935,7 +34419,7 @@ components:
           description: Single-use token from the account-link callback branch
         password:
           type: string
-          description: Existing account password (shares the /auth/login lockout counter)
+          description: Existing account password, or the auth text of a split-auth-wrap-v1 account (shares the /auth/login lockout counter)
     CollectionLimitError:
       type: object
       required: [error, code, collection, limit]

@@ -221,6 +221,7 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 	}{
 		{stepup.PurposePasswordChange, "VerifyCodeTx (users.ChangePassword via verifyStepUpWithLockedUser)", poolTx},
 		{stepup.PurposeE2EEKeyReset, "VerifyCodeTx (users.ReplaceMyKeys via verifyStepUpWithLockedUser)", poolTx},
+		{stepup.PurposeCredentialUpgrade, "VerifyCodeTx (users.CredentialUpgradeTicket via verifyMFAWithLockedUser)", poolTx},
 		{stepup.PurposePurgeFenceDisable, "stepup.VerifyMFAFactorTx (users.gatePurgeFenceDisable)", factorTx},
 		{stepup.PurposeSessionRevoke, "VerifyCode (sessions.authenticateForRevoke)", pool},
 		{stepup.PurposeSessionsRevokeAll, "VerifyCode (sessions.authenticateForRevoke)", pool},
@@ -288,7 +289,7 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 // route passing another route's purpose: that is pinned at the handler, as in
 // internal/users/key_reset_inline_purpose_test.go.
 func TestInlinePurpose_TablesCoverTheClosedSet(t *testing.T) {
-	require.Len(t, stepup.Purposes(), 18+48)
+	require.Len(t, stepup.Purposes(), 18+49)
 }
 
 // TestInlinePurpose_ProductionVerifierCallerCensus makes a new verifier caller

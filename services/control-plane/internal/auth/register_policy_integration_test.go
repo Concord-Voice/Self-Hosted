@@ -21,6 +21,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -341,4 +342,61 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	dupReq.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(wDup, dupReq)
 	require.Equal(t, http.StatusConflict, wDup.Code, "body=%s", wDup.Body.String())
+}
+
+// An account without an email address starts with a split credential, and signs
+// in with its username.
+func TestDirectNoEmailRegistration_SplitCredential(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, cleanup := testdb.SetupTestDB(t)
+	t.Cleanup(cleanup)
+	_, err := database.EnsureServerIdentity(context.Background(), db, "")
+	require.NoError(t, err)
+	rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	h := NewHandlerForInstance(db, rdb, logger.New("test"), "0123456789abcdef0123456789abcdef", nil, config.InstanceTypeSelfHosted)
+	h.SetRegistrationPolicy(config.EmailPolicyDisabled, config.AgePolicyDisabled)
+	r := gin.New()
+	r.POST("/register", h.Register)
+	r.POST("/settings", h.CredentialSettings)
+	r.POST("/login", h.Login)
+	post := func(path string, body map[string]any) *httptest.ResponseRecorder {
+		b, err := json.Marshal(body)
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b)))
+		return w
+	}
+
+	d := splitcredential.Descriptor{Generation: 1}
+	require.NoError(t, db.QueryRow(`SELECT credential_realm FROM server_identity`).Scan(&d.Realm))
+	copy(d.Subject[:], bytes.Repeat([]byte{1}, 32))
+	copy(d.Salt[:], bytes.Repeat([]byte{2}, 16))
+	authText := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32))
+	pub, wrapped, _ := testRegisterKeyMaterial(t)
+	w := post("/register", map[string]any{
+		"username": "carol103", "password": authText, "age_acknowledged": true,
+		"public_key": pub, "wrapped_private_key": wrapped,
+		"key_derivation_salt": base64.StdEncoding.EncodeToString(d.Salt[:]), "key_derivation_alg": splitcredential.Protocol,
+		"credential_descriptor": d.String(),
+	})
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+
+	w = post("/settings", map[string]any{"email": "carol@example.invalid"})
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Contains(t, w.Body.String(), errCodeEmailLoginDisabled)
+	w = post("/settings", map[string]any{"identifier": "carol103"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var settings struct {
+		Descriptor string `json:"credential_descriptor"`
+		Nonce      string `json:"nonce"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &settings))
+	require.Equal(t, d.String(), settings.Descriptor)
+	w = post("/login", map[string]any{
+		"identifier": "carol103", "auth": authText, "nonce": settings.Nonce,
+		"legacy_proof": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{4}, 32)),
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "access_token")
 }

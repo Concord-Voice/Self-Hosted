@@ -1373,6 +1373,7 @@ func NewRouter(
 	usersHandler.SetInstanceType(cfg.InstanceType)
 	usersHandler.SetRedis(redis)
 	usersHandler.SetPasswordVerifier(authHandler)
+	usersHandler.SetCredentialServer(authHandler)
 	usersHandler.SetTier1ErasureWake(dependencies.Tier1ErasureWake)
 	usersHandler.SetAuthorityEnroller(dependencies.AuthorityEnroller)
 	requireStepUpBudgetWired(log, usersHandler)
@@ -1833,6 +1834,17 @@ func NewRouter(
 			authRoutes.POST("/login",
 				middleware.RateLimitByIPFailClosed(redis, authFlowTestRateLimit(10), 15*time.Minute),
 				authHandler.Login,
+			)
+
+			// The settings an app needs before a sign-in without the password.
+			authRoutes.POST("/credential-settings",
+				middleware.RateLimitByIPFailClosed(redis, authFlowTestRateLimit(10), 15*time.Minute),
+				authHandler.CredentialSettings,
+			)
+			// The ticket and its proof authorize the upgrade.
+			authRoutes.POST("/credential-upgrade",
+				middleware.RateLimitByIPFailClosed(redis, authFlowTestRateLimit(10), 15*time.Minute),
+				usersHandler.CredentialUpgrade,
 			)
 
 			// Refresh: 30 attempts per minute (normal usage, but prevent abuse)
@@ -2771,6 +2783,13 @@ func NewRouter(
 				// fail-open per-route limiter.
 				userRoutes.POST("/me/keys/reveal",
 					append(stepUpPasswordRouteGuards(redis), usersHandler.RevealMyKeys)...,
+				)
+
+				// A ticket for the credential upgrade of a signed-in account.
+				// The legacy proof is a password guess, so it takes the
+				// step-up mint guards.
+				userRoutes.POST("/me/credential-upgrade/ticket",
+					append(stepUpPasswordRouteGuards(redis), usersHandler.CredentialUpgradeTicket)...,
 				)
 
 				// Replace E2EE keys (for key recovery)
