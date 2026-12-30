@@ -439,6 +439,17 @@ var ErrContinuationEpochAdvanced = errors.New("continuation epoch advanced")
 // ErrContinuationEpochAdvanced; the access token and refresh row are minted under
 // the locked epoch so the pair cannot outlive the rotation it belongs to.
 func (h *Handler) IssueTokenPair(c *gin.Context, userID, expectedEpoch string) (accessToken, refreshToken, sessionID string, err error) {
+	return h.issueTokenPair(c, userID, expectedEpoch, nil)
+}
+
+// IssueTokenPairWithoutNewMFA is IssueTokenPair for a flow that judged MFA when
+// users.mfa_enabled_at read mfaSeen. It returns ErrMFARequired if MFA was turned
+// on after that, because the session would be newer than the stamp.
+func (h *Handler) IssueTokenPairWithoutNewMFA(c *gin.Context, userID, expectedEpoch string, mfaSeen sql.NullTime) (accessToken, refreshToken, sessionID string, err error) {
+	return h.issueTokenPair(c, userID, expectedEpoch, h.noMFAEnabledSince(userID, mfaSeen))
+}
+
+func (h *Handler) issueTokenPair(c *gin.Context, userID, expectedEpoch string, proof LoginProofValidator) (accessToken, refreshToken, sessionID string, err error) {
 	ctx := c.Request.Context()
 	tier := h.entCache.GetTier(ctx, userID)
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -451,15 +462,23 @@ func (h *Handler) IssueTokenPair(c *gin.Context, userID, expectedEpoch string) (
 		return "", "", "", err
 	}
 
-	var emailVerified bool
+	var emailVerified, disabled bool
 	var email, epoch sql.NullString
 	if err = tx.QueryRowContext(ctx,
-		`SELECT email_verified, email, credential_epoch FROM users WHERE id = $1`, userID,
-	).Scan(&emailVerified, &email, &epoch); err != nil {
+		`SELECT email_verified, email, credential_epoch, disabled FROM users WHERE id = $1`, userID,
+	).Scan(&emailVerified, &email, &epoch, &disabled); err != nil {
 		return "", "", "", fmt.Errorf("lookup: %w", err)
+	}
+	if disabled {
+		return "", "", "", ErrAccountDisabled
 	}
 	if credepoch.MatchEpoch(epoch, expectedEpoch) != nil {
 		return "", "", "", ErrContinuationEpochAdvanced
+	}
+	if proof != nil {
+		if err = proof(ctx, tx); err != nil {
+			return "", "", "", err
+		}
 	}
 
 	sessionID = uuid.New().String()
