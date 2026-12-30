@@ -104,6 +104,14 @@ func TestHistoryRefusesOutstandingAccountObligations(t *testing.T) {
 	require.Equal(t, []string{"account-obligation"}, preview.Blockers)
 }
 
+func TestNoEmailAccountNeedsNoMailer(t *testing.T) {
+	f := newOperationFixture(t)
+	_, err := f.db.Exec(`UPDATE users SET email=NULL, email_verified=false WHERE id=$1`, f.actor.UserID)
+	require.NoError(t, err)
+	f.service.Mailer = nil
+	prepare(t, f)
+}
+
 func TestHistoryReadinessMustSurviveReview(t *testing.T) {
 	f := newOperationFixture(t)
 	_, err := f.db.Exec(`UPDATE users SET email_verified=false WHERE id=$1`, f.actor.UserID)

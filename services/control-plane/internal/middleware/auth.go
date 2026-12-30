@@ -126,7 +126,7 @@ func AuthRequired(jwtSecret string, redisClient *redis.Client, db *sql.DB, fence
 		c.Set("session_id", identity.SID.String())
 		c.Set(JWTClaimsContextKey, claims)
 		c.Set("email_verified", emailVerified)
-		c.Set("has_email", hasEmailFromClaims(claims))
+		c.Set("has_email", HasEmailFromClaims(claims))
 		c.Next()
 	}
 }
@@ -528,7 +528,8 @@ func emailVerifiedFromClaims(claims jwt.MapClaims) bool {
 	return true
 }
 
-func hasEmailFromClaims(claims jwt.MapClaims) bool {
+// HasEmailFromClaims reports the has_email claim.
+func HasEmailFromClaims(claims jwt.MapClaims) bool {
 	if he, ok := claims["has_email"].(bool); ok {
 		return he
 	}
@@ -542,26 +543,31 @@ func RequireVerifiedEmail() gin.HandlerFunc {
 	return RequireVerifiedEmailForPolicy(config.EmailPolicyRequired)
 }
 
+// EmailRequirementMet is the one rule for whether an account may act under the
+// deployment's email policy. HTTP and WebSocket admission both use it.
+func EmailRequirementMet(emailPolicy string, hasEmail, verified bool) bool {
+	switch emailPolicy {
+	case config.EmailPolicyDisabled:
+		return true
+	case config.EmailPolicyOptional:
+		return verified || !hasEmail
+	default:
+		return verified
+	}
+}
+
 // RequireVerifiedEmailForPolicy enforces email verification according to the
 // deployment's email policy ("required", "optional", or "disabled").
 // Must be applied AFTER AuthRequired.
 func RequireVerifiedEmailForPolicy(emailPolicy string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if emailPolicy == config.EmailPolicyDisabled {
-			c.Next()
-			return
-		}
-		if emailPolicy == config.EmailPolicyOptional {
-			if he, exists := c.Get("has_email"); exists {
-				if hasEmail, ok := he.(bool); ok && !hasEmail {
-					c.Next()
-					return
-				}
+		hasEmail := true
+		if he, ok := c.Get("has_email"); ok {
+			if v, isBool := he.(bool); isBool {
+				hasEmail = v
 			}
 		}
-		verified, exists := c.Get("email_verified")
-		v, ok := verified.(bool)
-		if !exists || !ok || !v {
+		if !EmailRequirementMet(emailPolicy, hasEmail, c.GetBool("email_verified")) {
 			c.JSON(http.StatusForbidden, gin.H{
 				"error": "Email verification required",
 				"code":  "EMAIL_NOT_VERIFIED",
