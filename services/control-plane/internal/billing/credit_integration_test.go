@@ -20,7 +20,7 @@ const creditCustomer = "cus_credit"
 func queueCredit(t *testing.T, db *sql.DB) (userID, codeID, redemptionID uuid.UUID) {
 	t.Helper()
 	userID = dbtest.CreateUser(t, db)
-	require.NoError(t, db.QueryRow(`INSERT INTO redemption_codes (code_hash, grant_kind) VALUES ($1, 'premium:subscription') RETURNING id`,
+	require.NoError(t, db.QueryRow(`INSERT INTO redemption_codes (code_hash, grant_kind, max_redemptions) VALUES ($1, 'premium:subscription', 1) RETURNING id`,
 		uuid.NewString()).Scan(&codeID))
 	require.NoError(t, db.QueryRow(`INSERT INTO code_redemptions (code_id, user_id) VALUES ($1, $2) RETURNING id`,
 		codeID, userID).Scan(&redemptionID))

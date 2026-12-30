@@ -39,6 +39,21 @@ _update_signed_keys() {
   [[ -f "$UPDATE_SIGNERS_FILE" ]] && grep -qvE '^[[:space:]]*(#|$)' "$UPDATE_SIGNERS_FILE"
 }
 
+# _update_tag_is_ssh_signed REF — succeeds only when git parses an SSH signature
+# block on the tag object (refusing OpenPGP/X.509 signatures before verify-tag).
+_update_tag_is_ssh_signed() {
+  local sig first last
+  sig="$(git -C "$PROJECT_ROOT" for-each-ref --format='%(contents:signature)' "$1" 2>/dev/null)" || return 1
+  [[ -n "$sig" ]] || return 1
+  first="$(printf '%s\n' "$sig" | head -n 1)"
+  last="$(printf '%s\n' "$sig" | awk 'NF { line = $0 } END { print line }')"
+  [[ "$first" == '-----BEGIN SSH SIGNATURE-----' && "$last" == '-----END SSH SIGNATURE-----' ]] || return 1
+  if printf '%s\n' "$sig" | grep -qE '^-----BEGIN (PGP SIGNATURE|SIGNED MESSAGE)-----$'; then
+    return 1
+  fi
+  return 0
+}
+
 # _update_tag_header REF — "<type> <tag>" from the signed tag object's header.
 _update_tag_header() {
   git -C "$PROJECT_ROOT" cat-file tag "$1" 2>/dev/null \
@@ -57,7 +72,13 @@ _update_run() {
   echo "Fetching $tag..."
   git -C "$PROJECT_ROOT" fetch --no-tags origin "+refs/tags/$tag:$UPDATE_CANDIDATE_REF" \
     || { _update_fail 'cannot fetch the tag'; return 1; }
-  git -C "$PROJECT_ROOT" -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$UPDATE_SIGNERS_FILE" \
+  _update_tag_is_ssh_signed "$UPDATE_CANDIDATE_REF" \
+    || { _update_fail 'tag signature must use SSH format'; return 1; }
+  git -C "$PROJECT_ROOT" \
+    -c gpg.format=ssh \
+    -c gpg.openpgp.program=/bin/false \
+    -c gpg.x509.program=/bin/false \
+    -c "gpg.ssh.allowedSignersFile=$UPDATE_SIGNERS_FILE" \
     verify-tag "$UPDATE_CANDIDATE_REF" >/dev/null 2>&1 \
     || { _update_fail 'tag signature is missing or not from a release key'; return 1; }
   # verify-tag checks the signature only. The signed header must name this tag

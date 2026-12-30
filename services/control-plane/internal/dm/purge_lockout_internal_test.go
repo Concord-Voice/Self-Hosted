@@ -60,9 +60,9 @@ func purgeLockoutContext() (*gin.Context, *httptest.ResponseRecorder) {
 
 func TestVerifyPurgeStepUp_LockedEmitsTheLockoutEvent(t *testing.T) {
 	h, db, mr := purgeLockoutRig(t)
-	userID, email := purgeLockoutUser(t, db)
-	require.NoError(t, mr.Set("login_lockout:"+email, "1"))
-	mr.SetTTL("login_lockout:"+email, time.Hour)
+	userID, _ := purgeLockoutUser(t, db)
+	require.NoError(t, mr.Set("login_lockout:uid:"+userID, "1"))
+	mr.SetTTL("login_lockout:uid:"+userID, time.Hour)
 	c, w := purgeLockoutContext()
 
 	require.False(t, h.verifyPurgeStepUp(context.Background(), c, userID, purgeLockoutPlaintext, ""))
@@ -88,14 +88,14 @@ func TestVerifyPurgeStepUp_RedisFaultIs500(t *testing.T) {
 
 func TestVerifyPurgeStepUp_RecordsAWrongGuessAndClearsOnSuccess(t *testing.T) {
 	h, db, mr := purgeLockoutRig(t)
-	userID, email := purgeLockoutUser(t, db)
+	userID, _ := purgeLockoutUser(t, db)
 
 	c, w := purgeLockoutContext()
 	require.False(t, h.verifyPurgeStepUp(context.Background(), c, userID, "wrong-guess", ""))
 	require.Equal(t, http.StatusForbidden, w.Code)
-	require.True(t, mr.Exists("login_attempts:"+email))
+	require.True(t, mr.Exists("login_attempts:uid:"+userID))
 
 	c, _ = purgeLockoutContext()
 	require.True(t, h.verifyPurgeStepUp(context.Background(), c, userID, purgeLockoutPlaintext, ""))
-	require.False(t, mr.Exists("login_attempts:"+email), "a verified step-up resets the count")
+	require.False(t, mr.Exists("login_attempts:uid:"+userID), "a verified step-up resets the count")
 }

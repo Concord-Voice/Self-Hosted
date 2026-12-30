@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
@@ -55,6 +56,7 @@ func RunAdminCtlForTest(
 		audit:         NewAuditLog(db),
 		enroll:        NewEnrollmentStore(rdb),
 		lockout:       NewLockout(rdb, nil),
+		redis:         rdb,
 		enrollBaseURL: enrollBaseURL,
 		rpID:          u.Hostname(),
 		rpOrigins:     []string{enrollBaseURL},
@@ -74,6 +76,7 @@ func RunAdminCtlWithWriterForTest(ctx context.Context, db *sql.DB, rdb *redis.Cl
 		audit:         NewAuditLog(db),
 		enroll:        NewEnrollmentStore(rdb),
 		lockout:       NewLockout(rdb, nil),
+		redis:         rdb,
 		enrollBaseURL: baseURL,
 		rpID:          u.Hostname(),
 		rpOrigins:     []string{baseURL},
@@ -89,6 +92,11 @@ func UseServerAgentForTest(h *Handler, sock string) {
 	h.server.agent = unixClient(sock)
 }
 
+// AgeReenableStepUpActionForTest exposes the per-user step-up action binding (#62).
+func AgeReenableStepUpActionForTest(targetID uuid.UUID) string {
+	return ageReenableStepUpAction(targetID)
+}
+
 // RunAdminCtlWithStderrForTest is RunAdminCtlForTest with the operator-facing
 // stderr captured instead of discarded.
 func RunAdminCtlWithStderrForTest(ctx context.Context, db *sql.DB, rdb *redis.Client, stdout, stderr io.Writer, baseURL string, args []string) int {
@@ -98,6 +106,7 @@ func RunAdminCtlWithStderrForTest(ctx context.Context, db *sql.DB, rdb *redis.Cl
 		audit:         NewAuditLog(db),
 		enroll:        NewEnrollmentStore(rdb),
 		lockout:       NewLockout(rdb, nil),
+		redis:         rdb,
 		enrollBaseURL: baseURL,
 		rpID:          u.Hostname(),
 		rpOrigins:     []string{baseURL},

@@ -37,6 +37,10 @@ type Handler struct {
 	// partially migrated deployment; pruning availability travels per basis in
 	// the management response.
 	memberManagement int
+	// contentReportingSupported records whether this deployment exposes an active
+	// content-reporting handler (#933). Zero value is false, and GetCapabilities
+	// additionally clamps it to false on self-hosted instances.
+	contentReportingSupported bool
 }
 
 // NewHandler creates a capabilities handler. No logger: the handler is a pure
@@ -87,6 +91,13 @@ func (h *Handler) SetMemberManagement(version int) {
 	h.memberManagement = version
 }
 
+// SetContentReportingSupported records whether this deployment has an active
+// content-reporting handler (#933). Self-hosted deployments are always clamped
+// to false inside GetCapabilities regardless of this setter.
+func (h *Handler) SetContentReportingSupported(v bool) {
+	h.contentReportingSupported = v
+}
+
 // ServerInfo identifies the server and its deployment type.
 type ServerInfo struct {
 	Name         string `json:"name"`
@@ -97,6 +108,10 @@ type ServerInfo struct {
 // AuthInfo advertises auth options so the client renders the right login form.
 type AuthInfo struct {
 	EmailVerificationRequired bool          `json:"emailVerificationRequired"`
+	ServiceInviteRequired     bool          `json:"serviceInviteRequired"`
+	EmailPolicy               string        `json:"emailPolicy"`
+	AgePolicy                 string        `json:"agePolicy"`
+	LocalRecoveryModes        []string      `json:"localRecoveryModes"`
 	MFAEnabled                bool          `json:"mfaEnabled"`
 	MFAMethods                []string      `json:"mfaMethods"`
 	MFARequiredAtSignup       bool          `json:"mfaRequiredAtSignup"`
@@ -170,6 +185,10 @@ type FeaturesInfo struct {
 	// is reachable on this build. Always true; NOT omitempty, so a client reads
 	// its absence as an older server without the directory and hides Airspace.
 	AirspaceSupported bool `json:"airspaceSupported"`
+	// Whether policy violation content reporting (/api/v1/reports) is enabled
+	// on this deployment (#933). NOT omitempty: an explicit false tells clients
+	// to hide reporting controls and fail closed. Always false on self-hosted.
+	ContentReportingSupported bool `json:"contentReportingSupported"`
 	// AccountErasureHistory deliberately remains disabled until the complete
 	// reader, worker, recovery, and operator contract has been deployed and
 	// independently qualified. It is an explicit false rather than omission so
@@ -247,6 +266,8 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 	if serverVersion == "" {
 		serverVersion = defaultServerVersion
 	}
+	emailPolicy := config.EffectiveEmailPolicy(instanceType, h.cfg.EmailPolicy)
+	agePolicy := config.EffectiveAgePolicy(instanceType, h.cfg.AgePolicy)
 
 	resp := Response{
 		Server: ServerInfo{
@@ -255,13 +276,11 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			InstanceType: instanceType,
 		},
 		Auth: AuthInfo{
-			// Email verification is structurally required for password
-			// registration on every deployment — SMTP only changes the delivery
-			// channel (real email vs the dev stdout/Redis code path), not whether
-			// verification is enforced (see the internal/auth registration flow:
-			// pending users are not promoted until ConfirmRegistration). So this
-			// is a constant true, not a function of SMTP being configured.
-			EmailVerificationRequired: true,
+			EmailVerificationRequired: emailPolicy == config.EmailPolicyRequired,
+			ServiceInviteRequired:     selfHosted,
+			EmailPolicy:               emailPolicy,
+			AgePolicy:                 agePolicy,
+			LocalRecoveryModes:        config.LocalRecoveryModes(selfHosted, emailPolicy),
 			MFAEnabled:                true,
 			MFAMethods:                mfaMethods,
 			MFARequiredAtSignup:       h.cfg.RequireMFAAtSignup,
@@ -288,6 +307,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			LinkPreviewPolicySync:           true,
 			VanityInvitesSupported:          true,
 			AirspaceSupported:               true,
+			ContentReportingSupported:       !selfHosted && h.contentReportingSupported,
 			AccountErasureHistory:           AccountErasureHistoryInfo{Version: 2, Enabled: false},
 		},
 		PolicyVersion:      policyVersion,

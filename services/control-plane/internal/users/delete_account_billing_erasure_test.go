@@ -444,7 +444,7 @@ func TestDeleteAccountBillingErasure_CrossOwnedBoostSlots_NoDeadlock(t *testing.
 			srv1, srv2 = srv2, srv1
 		}
 		// User A owns srv2 (higher UUID) and boosts srv1; User B owns srv1 (lower UUID) and boosts srv2.
-		_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'S1', $2), ($3, 'S2', $4)`,
+		_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'srv-1', $2), ($3, 'srv-2', $4)`,
 			srv1, userB, srv2, userA)
 		require.NoError(t, err)
 		_, err = db.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'owner'), ($1, $3, 'member'), ($4, $3, 'owner'), ($4, $2, 'member')`,
@@ -510,7 +510,7 @@ func TestDeleteAccountBillingErasure_ConcurrentServerDeleteLockOrder_NoDeadlock(
 		member := testdb.CreateUser(t, db)
 
 		srvID := uuid.New()
-		_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'S1', $2)`, srvID, owner)
+		_, err := db.Exec(`INSERT INTO servers (id, name, owner_id) VALUES ($1, 'srv-1', $2)`, srvID, owner)
 		require.NoError(t, err)
 		_, err = db.Exec(`INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'owner'), ($1, $3, 'member')`,
 			srvID, owner, member)

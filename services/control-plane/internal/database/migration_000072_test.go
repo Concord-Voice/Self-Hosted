@@ -24,8 +24,8 @@ func TestMigration000072_CodeRedemptions(t *testing.T) {
 		u := ts.CreateTestUser(t, "redeemer_070")
 		var codeID string
 		require.NoError(t, ts.DB.QueryRowContext(ctx,
-			`INSERT INTO redemption_codes (code_hash, grant_kind)
-			 VALUES ('hash-070-dup', 'premium:subscription') RETURNING id`).Scan(&codeID))
+			`INSERT INTO redemption_codes (code_hash, grant_kind, max_redemptions)
+			 VALUES ('hash-070-dup', 'premium:subscription', 1) RETURNING id`).Scan(&codeID))
 
 		_, err := ts.DB.ExecContext(ctx,
 			`INSERT INTO code_redemptions (code_id, user_id) VALUES ($1, $2)`, codeID, u.ID)
@@ -39,8 +39,8 @@ func TestMigration000072_CodeRedemptions(t *testing.T) {
 		u := ts.CreateTestUser(t, "redeemer_070_cascade")
 		var codeID string
 		require.NoError(t, ts.DB.QueryRowContext(ctx,
-			`INSERT INTO redemption_codes (code_hash, grant_kind)
-			 VALUES ('hash-070-cascade', 'premium:subscription') RETURNING id`).Scan(&codeID))
+			`INSERT INTO redemption_codes (code_hash, grant_kind, max_redemptions)
+			 VALUES ('hash-070-cascade', 'premium:subscription', 1) RETURNING id`).Scan(&codeID))
 		_, err := ts.DB.ExecContext(ctx,
 			`INSERT INTO code_redemptions (code_id, user_id) VALUES ($1, $2)`, codeID, u.ID)
 		require.NoError(t, err)

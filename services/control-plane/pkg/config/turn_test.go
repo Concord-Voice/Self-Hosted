@@ -319,3 +319,23 @@ func TestICEServersFullConfigAllTURNShareSameCredentials(t *testing.T) {
 	assert.Equal(t, servers[1].Username, servers[3].Username)
 	assert.Equal(t, servers[1].Credential, servers[3].Credential)
 }
+
+func TestBucketedTURNExpiryAndQuotaConfig(t *testing.T) {
+	base := time.Date(2026, 12, 29, 10, 15, 0, 0, time.UTC)
+	later := base.Add(30 * time.Minute)
+	e1 := bucketedTURNExpiry(base, defaultTURNCredentialTTL)
+	e2 := bucketedTURNExpiry(later, defaultTURNCredentialTTL)
+	assert.Equal(t, e1, e2, "calls within the same hour bucket must share one username expiry")
+	assert.GreaterOrEqual(t, e1-base.Unix(), int64(defaultTURNCredentialTTL/time.Second))
+	assert.LessOrEqual(t, e1-base.Unix(), int64((defaultTURNCredentialTTL+turnCredentialExpiryBucket)/time.Second))
+	assert.Equal(t, int64(0), e1%int64(turnCredentialExpiryBucket/time.Second))
+
+	short := bucketedTURNExpiry(base, 15*time.Minute)
+	assert.Equal(t, base.Add(15*time.Minute).Unix(), short)
+
+	confPath := filepath.Join("..", "..", "..", "..", "infrastructure", "docker", "coturn", "turnserver.conf")
+	raw, err := os.ReadFile(confPath) //nolint:gosec // repo-relative test fixture path
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), "user-quota=8")
+	assert.Contains(t, string(raw), "total-quota=100")
+}

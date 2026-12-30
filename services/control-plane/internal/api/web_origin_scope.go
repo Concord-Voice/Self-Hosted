@@ -42,7 +42,9 @@ var webRouteGroups = map[string]bool{
 	"/api/v1/ownership":           true,
 	"/api/v1/privacy":             true,
 	"/api/v1/redeem":              true,
+	"/api/v1/reports":             true,
 	"/api/v1/server/capabilities": true,
+	"/api/v1/service/descriptor":  true,
 	"/api/v1/servers":             true,
 	"/api/v1/sessions":            true,
 	"/api/v1/subscriptions":       true,
@@ -76,8 +78,12 @@ var webRouteGroups = map[string]bool{
 func webOriginScope(webOrigins []string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Method == http.MethodOptions ||
-			!slices.Contains(webOrigins, c.GetHeader("Origin")) ||
-			webRouteAllowed(c.FullPath()) {
+			!slices.Contains(webOrigins, c.GetHeader("Origin")) {
+			c.Next()
+			return
+		}
+		c.Set(middleware.WebClientOriginKey, true)
+		if webRouteAllowed(c.FullPath()) {
 			c.Next()
 			return
 		}

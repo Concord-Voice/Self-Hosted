@@ -34,12 +34,15 @@ async function loadConfig(envOverrides: Record<string, string> = {}) {
 
 describe('config', () => {
   beforeEach(() => {
-    // Ensure we're in dev mode by default
-    delete process.env.ENVIRONMENT;
+    // Keep tests explicitly in test mode so config's fail-closed default
+    // (production when ENVIRONMENT is unset) is exercised only where intended.
+    process.env.ENVIRONMENT = 'test';
     delete process.env.INSTANCE_TYPE;
     delete process.env.SITE_ID;
     delete process.env.PORT;
     delete process.env['JWT_' + 'SECRET'];
+    delete process.env.REDIS_URL;
+    delete process.env.REDIS_CREDENTIAL_MODE;
     delete process.env.ANNOUNCED_IP;
     delete process.env.ALLOWED_ORIGINS;
     delete process.env.TRUSTED_PROXIES;
@@ -169,9 +172,9 @@ describe('config', () => {
   // ── Config Defaults ─────────────────────────────────────────────────
 
   describe('defaults', () => {
-    it('uses development defaults when no env vars set', async () => {
+    it('uses test defaults when ENVIRONMENT is pinned to test', async () => {
       const { config } = await loadConfig();
-      expect(config.environment).toBe('development');
+      expect(config.environment).toBe('test');
       expect(config.port).toBe(3000);
       expect(config.rtc.minPort).toBe(40000);
       expect(config.rtc.maxPort).toBe(49999);
@@ -707,8 +710,11 @@ describe('config', () => {
   });
 
   describe('production guard', () => {
+    const strongJwt = 'secure-test-jwt-value-at-least-32-bytes'; // pragma: allowlist secret -- synthetic test value
+    const strongRedisUrl = 'redis://:secure-redis-pass-16ch@redis:6379'; // pragma: allowlist secret -- synthetic test value
+
     it('calls process.exit(1) in production with default JWT secret', async () => {
-      await loadConfig({ ENVIRONMENT: 'production', SITE_ID: 'us-west' });
+      await loadConfig({ ENVIRONMENT: 'production', SITE_ID: 'us-west', REDIS_URL: strongRedisUrl });
       expect(process.exit).toHaveBeenCalledWith(1);
     });
 
@@ -716,8 +722,85 @@ describe('config', () => {
       await loadConfig({
         ENVIRONMENT: 'production',
         SITE_ID: 'us-west',
-        ['JWT_' + 'SECRET']: 'my-secure-value',
+        ['JWT_' + 'SECRET']: strongJwt,
+        REDIS_URL: strongRedisUrl,
         TRUSTED_PROXIES: '10.0.0.9',
+      });
+      expect(process.exit).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, '', 'staging', 'prod', 'production'])(
+      'rejects weak/default secrets when ENVIRONMENT=%j',
+      async (envVal) => {
+        const envBase: Record<string, string> = {
+          SITE_ID: 'us-west',
+          TRUSTED_PROXIES: '10.0.0.9',
+        };
+        const saved = process.env.ENVIRONMENT;
+        if (envVal === undefined) {
+          delete process.env.ENVIRONMENT;
+        } else {
+          envBase.ENVIRONMENT = envVal;
+        }
+        try {
+          await loadConfig({ ...envBase, REDIS_URL: strongRedisUrl });
+          expect(process.exit).toHaveBeenCalledWith(1);
+
+          vi.clearAllMocks();
+          await loadConfig({ ...envBase, ['JWT_' + 'SECRET']: 'short-jwt', REDIS_URL: strongRedisUrl });
+          expect(process.exit).toHaveBeenCalledWith(1);
+
+          vi.clearAllMocks();
+          await loadConfig({
+            ...envBase,
+            ['JWT_' + 'SECRET']: strongJwt,
+            REDIS_URL: 'redis://:concord_dev_redis@redis:6379',
+          });
+          expect(process.exit).toHaveBeenCalledWith(1);
+
+          vi.clearAllMocks();
+          await loadConfig({
+            ...envBase,
+            ['JWT_' + 'SECRET']: strongJwt,
+            REDIS_URL: 'redis://redis:6379',
+          });
+          expect(process.exit).toHaveBeenCalledWith(1);
+
+          vi.clearAllMocks();
+          await loadConfig({
+            ...envBase,
+            ['JWT_' + 'SECRET']: strongJwt,
+            REDIS_URL: 'redis://:short@redis:6379',
+          });
+          expect(process.exit).toHaveBeenCalledWith(1);
+        } finally {
+          process.env.ENVIRONMENT = saved;
+        }
+      }
+    );
+
+    it('defaults ENVIRONMENT to production when unset', async () => {
+      const saved = process.env.ENVIRONMENT;
+      delete process.env.ENVIRONMENT;
+      try {
+        const { config } = await loadConfig({
+          SITE_ID: 'us-west',
+          ['JWT_' + 'SECRET']: strongJwt,
+          REDIS_URL: strongRedisUrl,
+          TRUSTED_PROXIES: '10.0.0.9',
+        });
+        expect(config.environment).toBe('production');
+        expect(process.exit).not.toHaveBeenCalled();
+      } finally {
+        process.env.ENVIRONMENT = saved;
+      }
+    });
+
+    it('skips legacy REDIS_URL password check in managed mode', async () => {
+      await loadConfig({
+        ENVIRONMENT: 'staging',
+        ['JWT_' + 'SECRET']: strongJwt,
+        REDIS_CREDENTIAL_MODE: 'managed',
       });
       expect(process.exit).not.toHaveBeenCalled();
     });
@@ -742,7 +825,8 @@ describe('config', () => {
         await loadConfig({
           ENVIRONMENT: 'production',
           SITE_ID: 'us-west',
-          JWT_SECRET: 'secure-test-jwt',
+          JWT_SECRET: strongJwt,
+          REDIS_URL: strongRedisUrl,
           TRUSTED_PROXIES: value,
         });
         expect(process.exit).toHaveBeenCalledWith(1);
@@ -767,7 +851,8 @@ describe('config', () => {
         await loadConfig({
           ENVIRONMENT: 'production',
           SITE_ID: 'us-west',
-          JWT_SECRET: 'secure-test-jwt',
+          JWT_SECRET: strongJwt,
+          REDIS_URL: strongRedisUrl,
           TRUSTED_PROXIES: value,
         });
         expect(process.exit).not.toHaveBeenCalled();
@@ -775,7 +860,10 @@ describe('config', () => {
     );
 
     it('retains development CIDR ranges and malformed-entry warnings', async () => {
-      const { config } = await loadConfig({ TRUSTED_PROXIES: '172.16.0.0/12,not-an-ip' });
+      const { config } = await loadConfig({
+        ENVIRONMENT: 'development',
+        TRUSTED_PROXIES: '172.16.0.0/12,not-an-ip',
+      });
       expect(config.trustedProxies).toEqual(['172.16.0.0/12', 'not-an-ip']);
       expect(process.exit).not.toHaveBeenCalled();
     });
@@ -792,7 +880,8 @@ describe('config', () => {
     const managedProduction = {
       ENVIRONMENT: 'production',
       INSTANCE_TYPE: 'saas',
-      JWT_SECRET: 'secure-test-jwt', // pragma: allowlist secret -- synthetic test value
+      JWT_SECRET: 'secure-test-jwt-value-at-least-32-bytes', // pragma: allowlist secret -- synthetic test value
+      REDIS_URL: 'redis://:secure-redis-pass-16ch@redis:6379', // pragma: allowlist secret -- synthetic test value
       TRUSTED_PROXIES: '10.0.0.9',
     };
     const cases = [
@@ -808,7 +897,8 @@ describe('config', () => {
         env: {
           ENVIRONMENT: 'production',
           INSTANCE_TYPE: ' Self-Hosted ',
-          JWT_SECRET: 'secure-test-jwt', // pragma: allowlist secret -- same synthetic test value
+          JWT_SECRET: 'secure-test-jwt-value-at-least-32-bytes', // pragma: allowlist secret -- same synthetic test value
+          REDIS_URL: 'redis://:secure-redis-pass-16ch@redis:6379', // pragma: allowlist secret -- same synthetic test value
           TRUSTED_PROXIES: '10.0.0.9',
         },
         allowed: true,
@@ -819,7 +909,8 @@ describe('config', () => {
           ENVIRONMENT: 'production',
           INSTANCE_TYPE: ' Self-Hosted ',
           SITE_ID: 'US-WEST',
-          JWT_SECRET: 'secure-test-jwt', // pragma: allowlist secret -- same synthetic test value
+          JWT_SECRET: 'secure-test-jwt-value-at-least-32-bytes', // pragma: allowlist secret -- same synthetic test value
+          REDIS_URL: 'redis://:secure-redis-pass-16ch@redis:6379', // pragma: allowlist secret -- same synthetic test value
         },
         allowed: false,
       },
@@ -828,7 +919,8 @@ describe('config', () => {
         env: {
           ENVIRONMENT: 'production',
           INSTANCE_TYPE: 'enterprise',
-          JWT_SECRET: 'secure-test-jwt', // pragma: allowlist secret -- same synthetic test value
+          JWT_SECRET: 'secure-test-jwt-value-at-least-32-bytes', // pragma: allowlist secret -- same synthetic test value
+          REDIS_URL: 'redis://:secure-redis-pass-16ch@redis:6379', // pragma: allowlist secret -- same synthetic test value
         },
         allowed: false,
       },

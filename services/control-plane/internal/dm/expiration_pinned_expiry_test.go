@@ -32,6 +32,9 @@ import (
 func TestDMExpiration_TogglingPinnedOnExpiresDuePinsUngated(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	alice := ts.CreateTestUser(t, "pin_exp_alice")
+	_, err := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, alice.ID)
+	require.NoError(t, err)
 	bob := ts.CreateTestUser(t, "pin_exp_bob")
 	convID := ts.CreateDMConversation(t, alice.ID, bob.ID)
 	testhelpers.EnrollInlineTOTP(t, ts.DB, alice.ID)
@@ -119,6 +122,9 @@ func (dmNoopPurgeNotifier) EmitDMPurged(context.Context, string, time.Time)     
 func TestDMExpiration_PinDeletionRunsInsideTheResponseBudget(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	alice := ts.CreateTestUser(t, "pin_budget_alice")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, alice.ID)
+	require.NoError(t, optErr)
 	bob := ts.CreateTestUser(t, "pin_budget_bob")
 	convID := ts.CreateDMConversation(t, alice.ID, bob.ID)
 
@@ -207,6 +213,9 @@ func (r *dmHeldRunner) RunExpiryBatch(ctx context.Context, plan purge.ExpiryPlan
 func TestDMExpiration_PolicyIsAnnouncedWhileTheDueDeletionIsStillHeld(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	alice := ts.CreateTestUser(t, "pin_held_alice")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, alice.ID)
+	require.NoError(t, optErr)
 	bob := ts.CreateTestUser(t, "pin_held_bob")
 	convID := ts.CreateDMConversation(t, alice.ID, bob.ID)
 

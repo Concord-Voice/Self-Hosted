@@ -66,7 +66,7 @@ func TestBuildPolicy_InvalidURLFailsClosedToBlock(t *testing.T) {
 		"http://verify.example.com/age",
 		"https://localhost/age",
 		"https://127.0.0.1/age",
-		"https://user:pass@verify.example.com/age",
+		"https://user:pass@verify.example.com/age", // pragma: allowlist secret; trufflehog:ignore -- synthetic URL fixture
 		"https://verify.example.com/age#frag",
 	} {
 		p := BuildPolicy(bad)
@@ -124,6 +124,7 @@ func TestAgeRoutes_LoggerEmitsZeroClientIP(t *testing.T) {
 	r.GET("/api/v1/age/policy", h.GetPolicy)
 	r.GET("/api/v1/age/status", h.GetStatus)
 	r.PUT("/api/v1/age/claim", h.SubmitClaim)
+	r.POST("/api/v1/age/resync", h.ResyncClaim)
 
 	for _, tc := range []struct {
 		method string
@@ -132,6 +133,7 @@ func TestAgeRoutes_LoggerEmitsZeroClientIP(t *testing.T) {
 		{http.MethodGet, "/api/v1/age/policy"},
 		{http.MethodGet, "/api/v1/age/status"},
 		{http.MethodPut, "/api/v1/age/claim"},
+		{http.MethodPost, "/api/v1/age/resync"},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		req.RemoteAddr = "198.51.100.7:12345"

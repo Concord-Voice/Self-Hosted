@@ -66,9 +66,13 @@ const (
 
 	// internal/dm. PurposeDMMessageDelete confirms a DM message delete past the
 	// delete-rate soft-lock (#3455); PurposeDMMessageEdit confirms a DM message
-	// edit once the message is past the edit grace window.
+	// edit once the message is past the edit grace window; PurposeDMExpiration
+	// confirms destructive DM expiration policy transitions; PurposeDMGroupDelete
+	// confirms permanent group DM deletion.
 	PurposeDMPurge         Purpose = "dm.purge"
 	PurposeDMClear         Purpose = "dm.clear"
+	PurposeDMExpiration    Purpose = "dm.expiration"
+	PurposeDMGroupDelete   Purpose = "dm.group_delete"
 	PurposeDMMessageDelete Purpose = "dm.message_delete"
 	PurposeDMMessageEdit   Purpose = "dm.message_edit"
 
@@ -150,6 +154,8 @@ var allPurposes = [...]Purpose{
 	PurposeOwnershipTransferConfirm,
 	PurposeDMPurge,
 	PurposeDMClear,
+	PurposeDMExpiration,
+	PurposeDMGroupDelete,
 	PurposeDMMessageDelete,
 	PurposeDMMessageEdit,
 	PurposeMessageDelete,
@@ -193,6 +199,8 @@ var allPurposes = [...]Purpose{
 // client/desktop/src/renderer/components/Auth/stepUpPurpose.ts mirrors it.
 var ownRulePurposes = [...]Purpose{
 	PurposeDMClear,
+	PurposeDMExpiration,
+	PurposeDMGroupDelete,
 	PurposeDMMessageDelete,
 	PurposeDMMessageEdit,
 	PurposeMessageDelete,
