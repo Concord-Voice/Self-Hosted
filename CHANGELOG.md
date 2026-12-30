@@ -32,7 +32,7 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [0.7.1] - 2026-12-30
 
-This is the first published release with the [0.7.0 changes](https://github.com/Concord-Voice/Self-Hosted/blob/v0.7.1/CHANGELOG.md#070---2026-12-30), because the installation test of 0.7.0 found the problem fixed here. Sign-in can now work without the app ever sending the password: an account moves over at its next sign-in with Concord Desktop 0.7.0 or the matching phone app, and older apps can no longer sign in to it after that. Before you upgrade from 0.6.0, follow the [upgrade steps](https://github.com/Concord-Voice/Self-Hosted/blob/v0.7.1/docs/runbooks/selfhost-quickstart.md): keep a backup and a copy of the NATS volume (the only way back), run the one root command for the message broker, and note that new accounts now need a one-time invite.
+This is the first published release with the [0.7.0 changes](https://github.com/Concord-Voice/Self-Hosted/blob/v0.7.1/CHANGELOG.md#070---2026-12-30), because the installation test of 0.7.0 found the problem fixed here. Sign-in can now work without the app ever sending the password: an account moves over at its next sign-in with Concord Desktop 0.7.0 or the matching phone app, and older apps can no longer sign in to it after that. Before you upgrade from 0.6.0, follow the upgrade steps in the self-host quickstart: keep a backup and a copy of the NATS volume (the only way back), run the one root command for the message broker, and note that new accounts now need a one-time invite.
 
 ### Fixed
 
