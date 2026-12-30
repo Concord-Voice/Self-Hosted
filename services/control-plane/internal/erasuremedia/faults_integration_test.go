@@ -132,7 +132,7 @@ func TestStageAndClaimSurviveAFaultAtEveryStatement(t *testing.T) {
 			return erasuremedia.StageLastLink(t.Context(), tx, f.operationID, f.event.ID, f.fileID)
 		})
 	})
-	assert.Equal(t, 10, swept)
+	assert.Equal(t, 9, swept)
 	restage := func(op uuid.UUID) error {
 		return inTx(t, f.db, false, func(tx *sql.Tx) error {
 			return erasuremedia.StageLastLink(t.Context(), tx, op, f.event.ID, f.fileID)
@@ -157,7 +157,7 @@ func TestWorkerRefusesMissingDependencies(t *testing.T) {
 	var none *erasuremedia.Worker
 	_, err := none.Claim(t.Context(), uuid.New(), 1)
 	require.Error(t, err)
-	_, err = none.RecheckLease(t.Context(), erasuremedia.Lease{})
+	err = none.RecheckLease(t.Context(), erasuremedia.Lease{})
 	require.Error(t, err)
 	_, err = none.Backlog(t.Context())
 	require.Error(t, err)
@@ -171,7 +171,7 @@ func TestWorkerRefusesMissingDependencies(t *testing.T) {
 	leases, err := worker.Claim(t.Context(), uuid.New(), 1)
 	require.NoError(t, err)
 	require.Len(t, leases, 1)
-	_, err = worker.RecheckLease(t.Context(), leases[0])
+	err = worker.RecheckLease(t.Context(), leases[0])
 	require.ErrorIs(t, err, erasuremedia.ErrConflictingReclaim, "a lease with no journaled intent authorizes nothing")
 	unknown := leases[0]
 	unknown.OperationID = uuid.New()
@@ -260,11 +260,9 @@ func TestProcessLeaseLostCommitReplySendsNothing(t *testing.T) {
 	require.Error(t, worker.ProcessLease(t.Context(), leases[0], store))
 	require.Zero(t, store.deleted)
 	hook.ArmCommit(false, errors.New("connection lost"))
-	_, err = worker.RecheckLease(t.Context(), leases[0])
+	err = worker.RecheckLease(t.Context(), leases[0])
 	require.Error(t, err)
-	safe, err := worker.RecheckLease(t.Context(), leases[0])
-	require.NoError(t, err)
-	require.True(t, safe)
+	require.NoError(t, worker.RecheckLease(t.Context(), leases[0]))
 }
 
 // Every registered generation is reclaimed by its own kind of request, and a

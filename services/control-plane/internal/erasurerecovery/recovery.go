@@ -15,7 +15,7 @@ import (
 var (
 	// ErrCoverage means the restore cannot be shown to cover the requested
 	// deployment, stream generation, or sealed cutoff.
-	ErrCoverage = errors.New("erasure recovery coverage is incomplete")
+	ErrCoverage = erasurejournal.ErrCoverage
 	// ErrQuarantined means verification did not complete. Callers must leave
 	// the target closed and must not trigger an external effect.
 	ErrQuarantined = errors.New("erasure recovery remains quarantined")
@@ -92,28 +92,21 @@ type StartupGate interface {
 }
 
 // ReplayInput exposes only the verified stream entry and its sealed boundary.
-// The unexported method prevents callers outside this package from inventing
-// an input that a qualified consumer might mistake for verified recovery data.
-type ReplayInput interface {
-	Event() erasurejournal.Event
-	Binding() Binding
-	Cutoff() int64
-	replayInput()
-}
-
-type replayInput struct {
+// Its fields are private so that callers outside this package cannot build an
+// input that a consumer might mistake for verified recovery data.
+type ReplayInput struct {
 	event   erasurejournal.Event
 	binding Binding
 }
 
-func (i replayInput) Event() erasurejournal.Event { return i.event }
-func (i replayInput) Binding() Binding            { return i.binding }
-func (i replayInput) Cutoff() int64               { return i.binding.Cutoff }
+// Event returns the verified stream entry.
+func (i ReplayInput) Event() erasurejournal.Event { return i.event }
 
-// replayInput is empty on purpose: it only seals the ReplayInput interface.
-func (i replayInput) replayInput() {
-	// Nothing to do. The method exists for its unexported name.
-}
+// Binding returns the restore rehearsal that the entry was verified for.
+func (i ReplayInput) Binding() Binding { return i.binding }
+
+// Cutoff returns the last sealed position.
+func (i ReplayInput) Cutoff() int64 { return i.binding.Cutoff }
 
 // Consumer applies one verified event and proves its resulting restrictions
 // before the target may be opened. Consumers must be idempotent by Event().ID
@@ -224,7 +217,7 @@ func (v Verifier) supportsDisposals(events []erasurejournal.Event) bool {
 func (v Verifier) replay(ctx context.Context, binding Binding, position Position, events []erasurejournal.Event) (Position, error) {
 	for _, event := range events[position.Revision:] {
 		if !event.Aborted {
-			if err := v.applyEvent(ctx, replayInput{event: event, binding: binding}); err != nil {
+			if err := v.applyEvent(ctx, ReplayInput{event: event, binding: binding}); err != nil {
 				return position, err
 			}
 		}
@@ -236,7 +229,7 @@ func (v Verifier) replay(ctx context.Context, binding Binding, position Position
 	return position, nil
 }
 
-func (v Verifier) applyEvent(ctx context.Context, input replayInput) error {
+func (v Verifier) applyEvent(ctx context.Context, input ReplayInput) error {
 	for _, consumer := range v.Consumers {
 		if input.event.Kind != "disposal" {
 			if err := consumer.Apply(ctx, input); err != nil {
@@ -283,10 +276,10 @@ func validateEvents(events []erasurejournal.Event, binding Binding) error {
 		if !boundTo(event, binding) || event.Revision != want {
 			return ErrCoverage
 		}
-		if !supportedKind(event.Kind) {
+		if !event.SupportedKind() {
 			return ErrUnsupportedEvent
 		}
-		if !validateDisposalFields(event, disposals) {
+		if !event.WellFormed() || (event.Kind == "disposal" && !validateDisposal(event, disposals)) {
 			return ErrCoverage
 		}
 		if seen[event.ID] || !follows(event, last[event.OperationID]) {
@@ -306,37 +299,17 @@ func validateEvents(events []erasurejournal.Event, binding Binding) error {
 
 func boundTo(event erasurejournal.Event, binding Binding) bool {
 	return event.Deployment == binding.Deployment && event.Generation == binding.StreamGeneration &&
-		event.Revision <= binding.Cutoff && event.ID != uuid.Nil && event.OperationID != uuid.Nil
+		event.Revision <= binding.Cutoff && event.ID != uuid.Nil
 }
 
 // follows checks an event against the last committed event of its operation.
-// Only an admission starts an operation, and its action never changes.
+// An operation's action never changes.
 func follows(event, prior erasurejournal.Event) bool {
-	if event.Action != "keep_eligible" && event.Action != "purge_authored" {
-		return false
-	}
-	return event.Previous == prior.Revision &&
-		(event.Kind == "admission") == (prior.Revision == 0) &&
-		(prior.Revision == 0 || prior.Action == event.Action)
+	return event.Previous == prior.Revision && (prior.Revision == 0 || prior.Action == event.Action)
 }
 
-// validateDisposalFields allows the disposal fields on disposal events only.
-func validateDisposalFields(event erasurejournal.Event, disposals map[uuid.UUID]erasurejournal.Event) bool {
-	if event.Kind == "disposal" {
-		return validateDisposal(event, disposals)
-	}
-	return event.ObligationID == uuid.Nil && event.LeaseToken == 0 && event.Transition == ""
-}
-
+// validateDisposal checks a well-formed disposal against earlier attempts.
 func validateDisposal(event erasurejournal.Event, disposals map[uuid.UUID]erasurejournal.Event) bool {
-	if event.ObligationID == uuid.Nil || event.LeaseToken <= 0 {
-		return false
-	}
-	switch event.Transition {
-	case "deleting", "retry", "absent":
-	default:
-		return false
-	}
 	// A fenced abort consumes only the stream position. It cannot change
 	// the last committed attempt or authorize a provider operation.
 	if event.Aborted {
@@ -355,13 +328,4 @@ func validateDisposal(event erasurejournal.Event, disposals map[uuid.UUID]erasur
 	}
 	disposals[event.ObligationID] = event
 	return true
-}
-
-func supportedKind(kind string) bool {
-	switch kind {
-	case "admission", "context", "content", "finalize", "disposal", "restriction", "hold", "expiry", "reference":
-		return true
-	default:
-		return false
-	}
 }

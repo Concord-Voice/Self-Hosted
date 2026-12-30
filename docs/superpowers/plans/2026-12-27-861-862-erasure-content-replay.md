@@ -1,6 +1,6 @@
 # Implementation plan for account erasure, content and recovery
 
-**Phase 4 · 27 December 2026 · Local validation complete, awaiting review**
+**Phase 4 · 27 December 2026 · Local validation complete, in review**
 [Joint design](../specs/2026-12-27-861-862-erasure-content-replay-design.md) · [#861](https://github.com/Concord-Voice/Self-Hosted/issues/861) · [#862](https://github.com/Concord-Voice/Self-Hosted/issues/862) · [Parent #858](https://github.com/Concord-Voice/Self-Hosted/issues/858)
 
 This plan authorizes staged implementation only. It does not authorize a service,
@@ -200,4 +200,4 @@ The review covers the disabled Self-Hosted implementation of [#861](https://gith
 
 Keep the Phase 3 matrix open. An independent commit witness must survive loss of the primary. A sealed restore still needs complete writer coverage and real recovery consumers. Provider generation, multipart, derivative and residual private-media disposal need independent evidence. Client compatibility, unsupported formats, large-file workloads, hold operations and retention decisions remain open. The local fixtures do not establish production recovery or authorize erasure intake.
 
-Phase 4 was approved for a joint draft PR. Integration with #889 reserves 276–277 for voice and moved the five erasure migrations to 278–282. A later integration with main at `0c59af186` moved them to 290–294, because main took 278–286 and other open work claims 287–289. The local timings above were recorded before renumbering. Keep admission disabled.
+Phase 4 was approved for a joint draft PR. Integration with #889 reserves 276–277 for voice and moved the five erasure migrations to 278–282. A later integration with main at `0c59af186` moved them to 290–294, because main took 278–287 and other open work claims 288–289. The local timings above were recorded before renumbering. Keep admission disabled.

@@ -338,3 +338,54 @@ func TestStageLastLink_ConcurrentLink(t *testing.T) {
 		})
 	}
 }
+
+// Deleting the parent removes the file row, not the duty to remove the object.
+// It also must not trap a hold: the custodian can still release one.
+func TestReclaimOutlivesTheFileRow(t *testing.T) {
+	f := newReclaimFixture(t, true, false, false)
+	f.stageAndCommit(t)
+	kept := uuid.New()
+	_, err := f.db.Exec(`INSERT INTO media_files(id,uploader_id,file_type,media_tier,key_version,channel_id,mime_type,file_size,storage_key,storage_backend)
+ SELECT $1,$3,file_type,media_tier,key_version,channel_id,mime_type,file_size,'attachments/kept',storage_backend FROM media_files WHERE id=$2`, kept, f.fileID, testdb.CreateUser(t, f.db))
+	require.NoError(t, err)
+	hold := func(kind string, target uuid.UUID) error {
+		_, err := f.db.Exec(`INSERT INTO erasure_history_holds(operation_id,kind,item_id,basis,custodian,review_at)
+ VALUES($1,$2,$3,'legal','custodian',now()+interval '1 day')`, f.operationID, kind, target)
+		return err
+	}
+	require.NoError(t, hold("file", kept))
+	require.NoError(t, hold("channel", f.channelMsg))
+	require.ErrorContains(t, hold("file", f.fileID), "after media reclaim staging")
+
+	_, err = f.db.Exec(`DELETE FROM channels WHERE id=(SELECT channel_id FROM messages WHERE id=$1)`, f.channelMsg)
+	require.NoError(t, err)
+	for _, kind := range []string{"channel", "dm", "file", "derivative", "account"} {
+		require.ErrorContains(t, hold(kind, uuid.New()), "hold target is unavailable", kind)
+	}
+	_, err = f.db.Exec(`UPDATE erasure_history_holds SET released_at=now()`)
+	require.NoError(t, err)
+
+	worker := erasuremedia.NewWorker(f.db, f.journal)
+	leases, err := worker.Claim(t.Context(), uuid.New(), 1)
+	require.NoError(t, err)
+	require.Len(t, leases, 1)
+	store := &fixtureStore{absent: true}
+	require.NoError(t, worker.ProcessLease(t.Context(), leases[0], store))
+	require.Len(t, store.requests, 1)
+	b, err := worker.Backlog(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, erasuremedia.Backlog{}, b)
+}
+
+func TestStagedGenerationCannotMoveOrChangeKind(t *testing.T) {
+	f := newReclaimFixture(t, true, false, false)
+	f.stageAndCommit(t)
+	other := uuid.New()
+	_, err := f.db.Exec(`INSERT INTO media_files(id,uploader_id,file_type,media_tier,key_version,channel_id,mime_type,file_size,storage_key)
+ SELECT $1,$3,file_type,media_tier,key_version,channel_id,mime_type,file_size,'attachments/other' FROM media_files WHERE id=$2`, other, f.fileID, testdb.CreateUser(t, f.db))
+	require.NoError(t, err)
+	_, err = f.db.Exec(`UPDATE erasure_media_generation_registry SET file_id=$1`, other)
+	require.ErrorContains(t, err, "unavailable for registration")
+	_, err = f.db.Exec(`UPDATE erasure_media_generation_registry SET artifact_kind='derivative',derivative_type='thumbnail'`)
+	require.ErrorContains(t, err, "unavailable for registration")
+}

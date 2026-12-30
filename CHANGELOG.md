@@ -58,7 +58,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Changed
 
-- **Backup and recovery:** Backup, restore, database role rebuild and server start now refuse a database that holds staged account-erasure records or a recovery marker, and an interrupted restore can be retried only with the same archive. The erasure choice itself stays disabled, so a server without staged records is not affected.
+- **Backup and recovery:** Backup, restore, control-plane rebuild and server start now refuse a database that holds staged account-erasure records or a recovery marker, and an interrupted restore can be retried only with the same archive. The erasure choice itself stays disabled, so a server without staged records is not affected. [#911](https://github.com/Concord-Voice/Self-Hosted/pull/911)
 - **Media startup** now limits the Self-Hosted Compose start and reports container state and configured UDP ports when available. (#906)
 - **Collection write limits:** Limits are off by default. Operators can enable them separately with `COLLECTION_LIMITS_ENABLED`. [#892](https://github.com/Concord-Voice/Self-Hosted/pull/892)
 

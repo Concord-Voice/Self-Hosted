@@ -313,3 +313,77 @@ func TestContentWorkerRefusesUnreadyOperations(t *testing.T) {
 	require.ErrorIs(t, f.service.FinalizeActive(f.ctx, review.OperationID, noBarrier, func(context.Context, *sql.Tx, uuid.UUID) error { return refused }), refused)
 	require.Equal(t, 1, rowCount(t, f.db, `SELECT count(*) FROM erasure_history_operations WHERE NOT active_done AND subject_id IS NOT NULL`))
 }
+
+// A reader who leaves while the limits are copied must not keep a viewer row:
+// that row alone would let them read the history again after rejoining.
+func TestDepartureDuringPreserveLimitsLeavesNoViewer(t *testing.T) {
+	f := newChannelAudienceFixture(t)
+	proveStorage(t, f)
+	review := prepareForAction(t, f.operationFixture, KeepEligible)
+	confirmReady(t, f.operationFixture, review)
+	reachContentStage(t, f.operationFixture)
+	lease, err := f.service.ClaimContent(f.ctx, uuid.New())
+	require.NoError(t, err)
+	for done := false; !done; {
+		done, err = f.service.AdvanceContent(f.ctx, lease)
+		require.NoError(t, err)
+	}
+	require.NoError(t, f.service.FinalizeActive(f.ctx, review.OperationID, noBarrier, removeSubject))
+	require.True(t, canReadChannelItem(t, f, "channel", f.message, f.owner))
+
+	// A share lock on the operation stops the copy just after its table locks.
+	probe := testdb.AdminDB(t)
+	barrier, err := f.db.BeginTx(f.ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = barrier.Rollback() }()
+	var xid int64
+	require.NoError(t, barrier.QueryRow(`SELECT txid_current() FROM erasure_history_operations WHERE operation_id=$1 FOR SHARE`, review.OperationID).Scan(&xid))
+	copied, left := make(chan error, 1), make(chan error, 1)
+	go func() { copied <- f.service.PreserveLimits(f.ctx, review.OperationID) }()
+	testdb.WaitForRowLockWaiter(t, probe, xid)
+	go func() {
+		_, err := f.db.Exec(`DELETE FROM server_members WHERE user_id=$1`, f.owner)
+		left <- err
+	}()
+	testdb.WaitForRelationLockWaiter(t, probe, "erasure_history_reader_grants", "RowExclusiveLock")
+	require.NoError(t, barrier.Commit())
+	require.NoError(t, <-copied)
+	require.NoError(t, <-left)
+	require.NotZero(t, rowCount(t, f.db, `SELECT count(*) FROM erasure_history_item_audience_limits`))
+	require.Zero(t, rowCount(t, f.db, `SELECT count(*) FROM erasure_history_item_audience_viewers WHERE viewer_id=$1`, f.owner))
+}
+
+// A hold recorded under another operation can commit after this one chose its
+// work. The content must survive it.
+func TestLateHoldFromAnotherOperationStopsContent(t *testing.T) {
+	f := newChannelAudienceFixture(t)
+	proveStorage(t, f)
+	review := prepareForAction(t, f.operationFixture, PurgeAuthored)
+	confirmReady(t, f.operationFixture, review)
+	reachContentStage(t, f.operationFixture)
+	lease, err := f.service.ClaimContent(f.ctx, uuid.New())
+	require.NoError(t, err)
+	other := uuid.New()
+	_, err = f.db.Exec(`INSERT INTO erasure_history_operations(operation_id,subject_id,family_id,binding,nonce,action,review_revision,scope_revision,capability_version,disclosure_version,manifest,receipt_digest,state,created_at,expires_at,receipt_expires_at)
+ SELECT $1,$2,gen_random_uuid(),binding,gen_random_uuid(),action,review_revision,scope_revision,capability_version,disclosure_version,'{}'::jsonb,sha256('other'),'ready',created_at,now()+interval '1 hour',receipt_expires_at
+ FROM erasure_history_operations WHERE operation_id=$3`, other, f.owner, review.OperationID)
+	require.NoError(t, err)
+
+	holdTx, err := f.db.BeginTx(f.ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = holdTx.Rollback() }()
+	_, err = holdTx.Exec(`INSERT INTO erasure_history_holds(operation_id,kind,item_id,basis,custodian,review_at)
+ VALUES($1,'channel',$2,'test','fixture',now()+interval '1 day')`, other, f.message)
+	require.NoError(t, err)
+	var xid int64
+	require.NoError(t, holdTx.QueryRow(`SELECT txid_current()`).Scan(&xid))
+	advanced := make(chan error, 1)
+	go func() {
+		_, err := f.service.AdvanceContent(f.ctx, lease)
+		advanced <- err
+	}()
+	testdb.WaitForRowLockWaiter(t, testdb.AdminDB(t), xid)
+	require.NoError(t, holdTx.Commit())
+	require.ErrorIs(t, <-advanced, erasuremedia.ErrHeld)
+	require.Equal(t, 1, rowCount(t, f.db, `SELECT count(*) FROM messages WHERE id=$1 AND user_id=$2`, f.message, f.actor.UserID))
+}

@@ -17,8 +17,11 @@ ALTER TABLE media_files ALTER COLUMN uploader_id DROP NOT NULL,
     ADD CONSTRAINT media_files_detached_uploader_ck CHECK ((uploader_id IS NULL) = uploader_deleted) NOT VALID;
 
 -- Only a reviewed, admitted item may lose attribution. There is no
--- transition out of the detached state.
-CREATE FUNCTION erasure_history_guard_detached_message_author() RETURNS trigger LANGUAGE plpgsql AS $$
+-- transition out of the detached state. The guards here and in 000294 keep the
+-- default firing mode on purpose: a replica-role data load copies rows that
+-- these rules already accepted, and a detached row could not be inserted again.
+CREATE FUNCTION erasure_history_guard_detached_message_author() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
     IF NEW.user_id IS NOT NULL THEN
         IF TG_OP='UPDATE' AND NEW.user_id IS DISTINCT FROM OLD.user_id THEN
@@ -43,7 +46,8 @@ CREATE TRIGGER erasure_history_guard_detached_message_author BEFORE INSERT OR UP
 CREATE TRIGGER erasure_history_guard_detached_dm_author BEFORE INSERT OR UPDATE OF user_id,author_deleted
     ON dm_messages FOR EACH ROW EXECUTE FUNCTION erasure_history_guard_detached_message_author('dm');
 
-CREATE FUNCTION erasure_history_guard_detached_uploader() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION erasure_history_guard_detached_uploader() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
     IF NEW.uploader_id IS NOT NULL THEN
         IF TG_OP='UPDATE' AND OLD.uploader_id IS NULL THEN
@@ -67,7 +71,8 @@ CREATE TRIGGER erasure_history_guard_detached_uploader BEFORE INSERT OR UPDATE O
     ON media_files FOR EACH ROW EXECUTE FUNCTION erasure_history_guard_detached_uploader();
 
 CREATE OR REPLACE FUNCTION erasure_history_departed(TEXT, UUID) RETURNS BOOLEAN
-LANGUAGE sql STABLE STRICT AS $$
+LANGUAGE sql STABLE STRICT
+SET search_path = pg_catalog, public, pg_temp AS $$
     SELECT EXISTS (
         SELECT 1 FROM erasure_history_items i JOIN erasure_history_operations o USING (operation_id)
         WHERE i.kind = $1 AND i.item_id = $2 AND i.authored AND o.admitted_at IS NOT NULL

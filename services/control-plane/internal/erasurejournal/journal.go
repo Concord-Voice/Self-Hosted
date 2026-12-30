@@ -85,20 +85,40 @@ func (j *Journal) ReserveDisposal(ctx context.Context, operation uuid.UUID, acti
 		ObligationID: obligation, LeaseToken: token, Transition: transition})
 }
 
-func (e Event) validIntent() bool {
-	if e.OperationID == uuid.Nil || (e.Action != "keep_eligible" && e.Action != "purge_authored") ||
-		e.Previous < 0 || (e.Kind == "admission") != (e.Previous == 0) || e.Aborted {
-		return false
-	}
+// SupportedKind reports whether the stream format defines the event's kind.
+// Holds, expiry and reference changes are part of the reviewed recording
+// contract. Their writers are not staged yet.
+func (e Event) SupportedKind() bool {
 	switch e.Kind {
-	case "disposal":
-		return e.ObligationID != uuid.Nil && e.LeaseToken > 0 &&
-			(e.Transition == "deleting" || e.Transition == "retry" || e.Transition == "absent")
-	case "admission", "context", "content", "finalize", "restriction", "hold", "expiry", "reference":
-		return e.ObligationID == uuid.Nil && e.LeaseToken == 0 && e.Transition == ""
+	case "admission", "context", "content", "finalize", "disposal", "restriction", "hold", "expiry", "reference":
+		return true
 	default:
 		return false
 	}
+}
+
+// WellFormed checks one event alone, without its stream position or outcome.
+func (e Event) WellFormed() bool {
+	if e.OperationID == uuid.Nil || (e.Action != "keep_eligible" && e.Action != "purge_authored") ||
+		e.Previous < 0 || (e.Kind == "admission") != (e.Previous == 0) || !e.SupportedKind() {
+		return false
+	}
+	if e.Kind != "disposal" {
+		return e.ObligationID == uuid.Nil && e.LeaseToken == 0 && e.Transition == ""
+	}
+	return e.ObligationID != uuid.Nil && e.LeaseToken > 0 &&
+		(e.Transition == "deleting" || e.Transition == "retry" || e.Transition == "absent")
+}
+
+func (e Event) validIntent() bool { return e.WellFormed() && !e.Aborted }
+
+// SyncDir makes a completed file publication in dir survive a crash.
+func SyncDir(dir string) error {
+	f, err := os.OpenInRoot(dir, ".")
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
 }
 
 func (j *Journal) reserve(ctx context.Context, e Event) (Event, error) {
@@ -129,12 +149,7 @@ func (j *Journal) reserve(ctx context.Context, e Event) (Event, error) {
 	if closeErr := f.Close(); err != nil || closeErr != nil {
 		return Event{}, ErrCoverage
 	}
-	dir, err := os.Open(j.Directory)
-	if err != nil {
-		return Event{}, ErrCoverage
-	}
-	err = dir.Sync()
-	if closeErr := dir.Close(); err != nil || closeErr != nil {
+	if SyncDir(j.Directory) != nil {
 		return Event{}, ErrCoverage
 	}
 	return e, nil

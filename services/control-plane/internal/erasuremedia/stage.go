@@ -87,11 +87,12 @@ func RegisterGeneration(ctx context.Context, tx *sql.Tx, registration Generation
 	return nil
 }
 
-// StageLastLink checks both attachment link families and all globally-active
-// file/derivative holds under the file row fence. A surviving peer link is a successful retention result: the caller may still
-// remove its authored message. An active hold returns ErrHeld so the content
-// worker records the restriction rather than losing the outstanding action. Missing registration, unknown placement, or a mutable original is
-// an error and must roll back the caller's detach transaction.
+// StageLastLink checks both attachment link families and all active file and
+// derivative holds under the file row fence. A surviving link is a successful
+// retention result: the caller may still remove its authored message. An active
+// hold returns ErrHeld. The caller rolls back, and its next pass skips the held
+// item and records the restriction. A missing registration, unknown placement
+// or mutable original is an error that must also roll back the detach.
 func StageLastLink(ctx context.Context, tx *sql.Tx, operationID, eventID, fileID uuid.UUID) error {
 	if tx == nil {
 		return errors.New("stage erasure media last link: transaction is required")
@@ -130,34 +131,28 @@ func StageLastLink(ctx context.Context, tx *sql.Tx, operationID, eventID, fileID
 	if err != nil || linked {
 		return err
 	}
-	generations, err := lockGenerations(ctx, tx, fileID, backend.String, storageKey)
-	if err != nil {
+	if err := lockGenerations(ctx, tx, fileID, backend.String, storageKey); err != nil {
 		return err
 	}
 	if err := refuseHeld(ctx, tx, fileID); err != nil {
 		return err
 	}
-	return installReclaim(ctx, tx, operationID, eventID, fileID, generations)
+	return installReclaim(ctx, tx, operationID, eventID, fileID)
 }
 
 // attachmentLinked reports whether either conversation family still links the file.
 func attachmentLinked(ctx context.Context, tx *sql.Tx, fileID uuid.UUID) (bool, error) {
-	var channelLinked, dmLinked bool
+	var linked bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
         SELECT 1 FROM message_attachments WHERE file_id = $1
-    )`, fileID).Scan(&channelLinked); err != nil {
-		return false, fmt.Errorf("check channel attachment references: %w", err)
+        UNION ALL SELECT 1 FROM dm_message_attachments WHERE file_id = $1
+    )`, fileID).Scan(&linked); err != nil {
+		return false, fmt.Errorf("check erasure media references: %w", err)
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
-        SELECT 1 FROM dm_message_attachments WHERE file_id = $1
-    )`, fileID).Scan(&dmLinked); err != nil {
-		return false, fmt.Errorf("check dm attachment references: %w", err)
-	}
-	return channelLinked || dmLinked, nil
+	return linked, nil
 }
 
 type registeredGeneration struct {
-	id        uuid.UUID
 	kind      string
 	backend   string
 	namespace string
@@ -185,44 +180,42 @@ func (g registeredGeneration) proved() bool {
 
 // lockGenerations locks the file's whole inventory and refuses it unless every
 // row is proved and one of them is the original that media_files names.
-func lockGenerations(ctx context.Context, tx *sql.Tx, fileID uuid.UUID, backend, storageKey string) ([]uuid.UUID, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT generation_id, artifact_kind, storage_backend,
+func lockGenerations(ctx context.Context, tx *sql.Tx, fileID uuid.UUID, backend, storageKey string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT artifact_kind, storage_backend,
         storage_namespace, storage_key, immutable_generation, upload_id, finalized_at
         FROM erasure_media_generation_registry
         WHERE file_id = $1
         ORDER BY generation_id
         FOR UPDATE`, fileID)
 	if err != nil {
-		return nil, fmt.Errorf("lock erasure media generation inventory: %w", err)
+		return fmt.Errorf("lock erasure media generation inventory: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
-	generations := make([]uuid.UUID, 0, 1)
 	originalProved := false
 	for rows.Next() {
 		var g registeredGeneration
-		if err := rows.Scan(&g.id, &g.kind, &g.backend, &g.namespace, &g.key, &g.immutable,
+		if err := rows.Scan(&g.kind, &g.backend, &g.namespace, &g.key, &g.immutable,
 			&g.uploadID, &g.finalized); err != nil {
-			return nil, fmt.Errorf("scan erasure media generation inventory: %w", err)
+			return fmt.Errorf("scan erasure media generation inventory: %w", err)
 		}
 		if !g.proved() {
-			return nil, fmt.Errorf("stage erasure media last link: %w", ErrUnprovedInventory)
+			return fmt.Errorf("stage erasure media last link: %w", ErrUnprovedInventory)
 		}
 		if g.kind == "original" && g.backend == backend && g.key == storageKey {
 			originalProved = true
 		}
-		generations = append(generations, g.id)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read erasure media generation inventory: %w", err)
+		return fmt.Errorf("read erasure media generation inventory: %w", err)
 	}
 	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("close erasure media generation inventory: %w", err)
+		return fmt.Errorf("close erasure media generation inventory: %w", err)
 	}
 	if !originalProved {
-		return nil, fmt.Errorf("stage erasure media last link: %w", ErrUnprovedInventory)
+		return fmt.Errorf("stage erasure media last link: %w", ErrUnprovedInventory)
 	}
-	return generations, nil
+	return nil
 }
 
 // refuseHeld returns ErrHeld while a hold covers the file or a derivative.
@@ -245,7 +238,7 @@ func refuseHeld(ctx context.Context, tx *sql.Tx, fileID uuid.UUID) error {
 }
 
 // installReclaim fences the file and queues one obligation per generation.
-func installReclaim(ctx context.Context, tx *sql.Tx, operationID, eventID, fileID uuid.UUID, generations []uuid.UUID) error {
+func installReclaim(ctx context.Context, tx *sql.Tx, operationID, eventID, fileID uuid.UUID) error {
 	if _, err := tx.ExecContext(ctx, `INSERT INTO erasure_media_reclaim_states(file_id, operation_id,event_id)
         VALUES ($1, $2,$3)`, fileID, operationID, eventID); err != nil {
 		return fmt.Errorf("install erasure media reclaim fence: %w", err)
@@ -255,12 +248,9 @@ func installReclaim(ctx context.Context, tx *sql.Tx, operationID, eventID, fileI
         WHERE file_id = $1`, fileID); err != nil {
 		return fmt.Errorf("revoke erasure media completion authority: %w", err)
 	}
-	for _, generationID := range generations {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO erasure_media_reclaim_obligations(
-            operation_id, generation_id, state, next_attempt_at
-        ) VALUES ($1, $2, 'pending', clock_timestamp())`, operationID, generationID); err != nil {
-			return fmt.Errorf("enqueue exact erasure media generation: %w", err)
-		}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO erasure_media_reclaim_obligations(operation_id, generation_id)
+        SELECT $1, generation_id FROM erasure_media_generation_registry WHERE file_id = $2`, operationID, fileID); err != nil {
+		return fmt.Errorf("enqueue exact erasure media generations: %w", err)
 	}
 	return nil
 }

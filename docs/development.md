@@ -660,7 +660,8 @@ opt-in unavailable. It does not prevent existing history reads or deletion.
 
 Installing the staged account erasure schema leaves the history choice disabled.
 Legacy backup, restore and startup remain available when there is no scoped
-erasure state. Scoped records or a recovery marker block normal startup. See
+erasure state. Scoped records block normal startup, and a recovery marker blocks wrapper
+startup. See
 the [backup and restore runbook](runbooks/selfhost-backup-restore.md#staged-862-recovery-boundary)
 for the checks and the conditions for retrying an interrupted legacy restore.
 

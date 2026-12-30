@@ -7,7 +7,8 @@ BEGIN
     END IF;
 END $$;
 CREATE OR REPLACE FUNCTION erasure_history_can_read(TEXT,UUID,UUID) RETURNS BOOLEAN
-LANGUAGE sql STABLE STRICT AS $$
+LANGUAGE sql STABLE STRICT
+SET search_path = pg_catalog, public, pg_temp AS $$
     SELECT erasure_history_reader_eligible($1,$2,$3)
 $$;
 DROP TABLE IF EXISTS erasure_history_content_progress;

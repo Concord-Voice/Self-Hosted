@@ -9,7 +9,7 @@ import (
 
 // PreserveLimits installs the item-only representation before the evidence
 // custodian may retire an operation. It never authorizes evidence destruction.
-// The maintenance transaction briefly fences overlapping grant changes. Rejoin
+// The maintenance transaction briefly fences overlapping grant changes. Departure
 // and key loss subsequently narrow both representations via migration 291.
 func (s *Service) PreserveLimits(ctx context.Context, op uuid.UUID) error {
 	return s.coveredMutation(ctx, op, "restriction", func(tx *sql.Tx) error {
@@ -27,8 +27,8 @@ func (s *Service) PreserveLimits(ctx context.Context, op uuid.UUID) error {
 		// Seed readers only for newly created limits. A prior limit can never
 		// regain a viewer, even from a newer operation on the same attachment.
 		if _, err := tx.ExecContext(ctx, `WITH added AS (
- INSERT INTO erasure_history_item_audience_limits(kind,item_id,context_id,server_id,epoch,compacted_at)
- SELECT kind,item_id,context_id,server_id,epoch,now() FROM erasure_history_items WHERE operation_id=$1
+ INSERT INTO erasure_history_item_audience_limits(kind,item_id,context_id,server_id,epoch)
+ SELECT kind,item_id,context_id,server_id,epoch FROM erasure_history_items WHERE operation_id=$1
  ON CONFLICT(kind,item_id) DO NOTHING RETURNING audience_id,kind,item_id)
  INSERT INTO erasure_history_item_audience_viewers(audience_id,viewer_id)
  SELECT a.audience_id,g.viewer_id FROM added a JOIN erasure_history_reader_grants g USING(kind,item_id)

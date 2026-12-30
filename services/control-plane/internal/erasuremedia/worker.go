@@ -16,7 +16,7 @@ const (
 	retryDelay           = time.Minute
 )
 
-var errReferenceOrHold = errors.New("erasure media generation regained a reference or hold")
+var errReferenced = errors.New("erasure media generation regained a reference")
 
 // Generation identifies an immutable provider object or multipart upload.
 type Generation struct {
@@ -132,51 +132,32 @@ func (w *Worker) Claim(ctx context.Context, owner uuid.UUID, limit int) (leases 
 
 // RecheckLease holds the object fence only for database checks. It never
 // performs a provider or independent-journal call while locks are held.
-func (w *Worker) RecheckLease(ctx context.Context, lease Lease) (safe bool, returnErr error) {
+func (w *Worker) RecheckLease(ctx context.Context, lease Lease) error {
 	if w == nil || w.db == nil {
-		return false, errors.New("recheck erasure media lease: database is unavailable")
+		return errors.New("recheck erasure media lease: database is unavailable")
 	}
 	tx, err := w.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("begin erasure media recheck: %w", err)
+		return fmt.Errorf("begin erasure media recheck: %w", err)
 	}
-	defer func() {
-		if returnErr == nil {
-			return
-		}
-		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-			returnErr = errors.Join(returnErr, fmt.Errorf("rollback erasure media recheck: %w", rollbackErr))
-		}
-	}()
-	if err := w.lockExactLease(ctx, tx, lease, "deleting"); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			if commitErr := tx.Commit(); commitErr != nil {
-				return false, fmt.Errorf("commit stale erasure media recheck: %w", commitErr)
-			}
-			return false, ErrConflictingReclaim
-		}
-		return false, fmt.Errorf("lock exact erasure media lease: %w", err)
+	defer func() { _ = tx.Rollback() }()
+	if err := lockExactLease(ctx, tx, lease, "deleting"); err != nil {
+		return err
 	}
-	var linked, held bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
-        SELECT 1 FROM message_attachments WHERE file_id=$1
-        UNION ALL SELECT 1 FROM dm_message_attachments WHERE file_id=$1
-    )`, lease.Generation.FileID).Scan(&linked); err != nil {
-		return false, fmt.Errorf("recheck erasure media references: %w", err)
+	linked, err := attachmentLinked(ctx, tx, lease.Generation.FileID)
+	if err != nil {
+		return err
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
-        SELECT 1 FROM erasure_history_holds h WHERE h.released_at IS NULL
-        AND ((h.kind='file' AND h.item_id=$1) OR (h.kind='derivative' AND h.item_id=$2))
-    )`, lease.Generation.FileID, lease.Generation.GenerationID).Scan(&held); err != nil {
-		return false, fmt.Errorf("recheck erasure media holds: %w", err)
+	if linked {
+		return errReferenced
+	}
+	if err := refuseHeld(ctx, tx, lease.Generation.FileID); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("commit erasure media recheck: %w", err)
+		return fmt.Errorf("commit erasure media recheck: %w", err)
 	}
-	if linked || held {
-		return false, errReferenceOrHold
-	}
-	return true, nil
+	return nil
 }
 
 // ProcessLease journals a single disposal attempt and its observed result.
@@ -193,15 +174,12 @@ func (w *Worker) ProcessLease(ctx context.Context, lease Lease, store Generation
 	if err := w.journalTransition(ctx, lease, staging, "deleting", ""); err != nil {
 		return err
 	}
-	safe, err := w.RecheckLease(ctx, lease)
-	if err != nil {
-		if errors.Is(err, errReferenceOrHold) {
-			return w.transitionRetry(ctx, lease, staging, "reference_or_hold")
-		}
-		return err
+	err = w.RecheckLease(ctx, lease)
+	if errors.Is(err, errReferenced) || errors.Is(err, ErrHeld) {
+		return w.transitionRetry(ctx, lease, staging, "reference_or_hold")
 	}
-	if !safe {
-		return ErrConflictingReclaim
+	if err != nil {
+		return err
 	}
 	if lease.Generation.ArtifactKind == "multipart_part" {
 		err = store.AbortMultipart(ctx, lease.Generation)
@@ -247,11 +225,8 @@ func (w *Worker) journalTransition(ctx context.Context, lease Lease, staging era
 		return fmt.Errorf("begin erasure media %s transition: %w", transition, err)
 	}
 	defer w.journal.Rollback(ctx, tx, event)
-	if err := w.lockExactLease(ctx, tx, lease, expectedState); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrConflictingReclaim
-		}
-		return fmt.Errorf("lock erasure media %s transition: %w", transition, err)
+	if err := lockExactLease(ctx, tx, lease, expectedState); err != nil {
+		return err
 	}
 	switch transition {
 	case "deleting":
@@ -315,9 +290,9 @@ func (w *Worker) latestRevision(ctx context.Context, operation uuid.UUID, stagin
 	return revision, nil
 }
 
-func (w *Worker) lockExactLease(ctx context.Context, tx *sql.Tx, lease Lease, state string) error {
-	var fileID uuid.UUID
-	err := tx.QueryRowContext(ctx, `SELECT g.file_id
+// matchLeaseSQL finds an obligation only while this exact lease still owns the
+// exact registered generation in the expected state.
+const matchLeaseSQL = `SELECT o.obligation_id
         FROM erasure_media_reclaim_obligations o
         JOIN erasure_media_generation_registry g ON g.generation_id=o.generation_id
         JOIN erasure_media_reclaim_states r ON r.file_id=g.file_id AND r.operation_id=o.operation_id
@@ -325,16 +300,38 @@ func (w *Worker) lockExactLease(ctx context.Context, tx *sql.Tx, lease Lease, st
           AND o.lease_until>clock_timestamp() AND o.operation_id=$4 AND g.generation_id=$5
           AND g.file_id=$6 AND g.artifact_kind=$7 AND g.storage_backend=$8 AND g.storage_namespace=$9
           AND g.storage_key=$10 AND g.immutable_generation=$11 AND g.upload_id IS NOT DISTINCT FROM $12::text
-          AND g.completion_revoked_at IS NOT NULL
-        FOR UPDATE OF o,g,r`, lease.ObligationID, lease.Owner, lease.Token, lease.OperationID,
-		lease.Generation.GenerationID, lease.Generation.FileID, lease.Generation.ArtifactKind,
-		lease.Generation.StorageBackend, lease.Generation.StorageNamespace, lease.Generation.StorageKey,
-		lease.Generation.ImmutableGeneration, lease.Generation.UploadID, state).Scan(&fileID)
-	if err != nil {
-		return err
+          AND g.completion_revoked_at IS NOT NULL`
+
+const lockLeaseSQL = matchLeaseSQL + ` FOR UPDATE OF o,g,r`
+
+func (l Lease) matchArgs(state string) []any {
+	g := l.Generation
+	return []any{l.ObligationID, l.Owner, l.Token, l.OperationID, g.GenerationID, g.FileID, g.ArtifactKind,
+		g.StorageBackend, g.StorageNamespace, g.StorageKey, g.ImmutableGeneration, g.UploadID, state}
+}
+
+// lockExactLease locks the file before its reclaim rows, in the order that
+// StageLastLink uses. The file row can be gone already: deleting its parent
+// does not end the obligation to remove the object.
+func lockExactLease(ctx context.Context, tx *sql.Tx, lease Lease, state string) error {
+	var id uuid.UUID
+	err := tx.QueryRowContext(ctx, `SELECT id FROM media_files WHERE id=$1 FOR UPDATE`, lease.Generation.FileID).Scan(&id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("lock erasure media file: %w", err)
 	}
-	var locked uuid.UUID
-	return tx.QueryRowContext(ctx, `SELECT id FROM media_files WHERE id=$1 FOR UPDATE`, fileID).Scan(&locked)
+	return leaseResult(tx.QueryRowContext(ctx, lockLeaseSQL, lease.matchArgs(state)...))
+}
+
+func leaseResult(row *sql.Row) error {
+	var id uuid.UUID
+	err := row.Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrConflictingReclaim
+	}
+	if err != nil {
+		return fmt.Errorf("check exact erasure media lease: %w", err)
+	}
+	return nil
 }
 
 func (w *Worker) verifyStaging(ctx context.Context, lease Lease) (erasurejournal.Event, error) {
@@ -384,25 +381,5 @@ func (w *Worker) Backlog(ctx context.Context) (Backlog, error) {
 // stale/replaced leases from reserving a journal event; the locked transition
 // check remains authoritative after the independent reservation.
 func (w *Worker) leaseCurrent(ctx context.Context, lease Lease, state string) error {
-	var current bool
-	err := w.db.QueryRowContext(ctx, `SELECT EXISTS(
-        SELECT 1 FROM erasure_media_reclaim_obligations o
-        JOIN erasure_media_generation_registry g ON g.generation_id=o.generation_id
-        JOIN erasure_media_reclaim_states r ON r.file_id=g.file_id AND r.operation_id=o.operation_id
-        WHERE o.obligation_id=$1 AND o.lease_owner=$2 AND o.lease_token=$3 AND o.state=$13
-          AND o.lease_until>clock_timestamp() AND o.operation_id=$4 AND g.generation_id=$5
-          AND g.file_id=$6 AND g.artifact_kind=$7 AND g.storage_backend=$8 AND g.storage_namespace=$9
-          AND g.storage_key=$10 AND g.immutable_generation=$11 AND g.upload_id IS NOT DISTINCT FROM $12::text
-          AND g.completion_revoked_at IS NOT NULL
-    )`, lease.ObligationID, lease.Owner, lease.Token, lease.OperationID,
-		lease.Generation.GenerationID, lease.Generation.FileID, lease.Generation.ArtifactKind,
-		lease.Generation.StorageBackend, lease.Generation.StorageNamespace, lease.Generation.StorageKey,
-		lease.Generation.ImmutableGeneration, lease.Generation.UploadID, state).Scan(&current)
-	if err != nil {
-		return fmt.Errorf("check erasure media lease before journaling: %w", err)
-	}
-	if !current {
-		return ErrConflictingReclaim
-	}
-	return nil
+	return leaseResult(w.db.QueryRowContext(ctx, matchLeaseSQL, lease.matchArgs(state)...))
 }

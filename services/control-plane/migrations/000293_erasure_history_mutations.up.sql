@@ -14,4 +14,4 @@ COMMENT ON TABLE erasure_history_mutations IS 'Ordered, payload-free local mutat
 COMMENT ON COLUMN erasure_history_mutations.event_id IS 'Stable idempotency identity supplied by the covered writer.';
 COMMENT ON COLUMN erasure_history_mutations.deployment_id IS 'Deployment identity required to match the independent journal witness.';
 COMMENT ON COLUMN erasure_history_mutations.generation IS 'Writer generation required to reject stale replay records.';
-COMMENT ON COLUMN erasure_history_mutations.revision IS 'Monotonic resource revision observed by the covered writer.';
+COMMENT ON COLUMN erasure_history_mutations.revision IS 'Journal stream position within the deployment and writer generation.';

@@ -84,11 +84,8 @@ func (l Lifecycle) Register(ctx context.Context, item Copy) (Copy, error) {
 	if l.Copies == nil || !item.valid() || item.Retired {
 		return Copy{}, ErrCoverage
 	}
-	existing, found, err := l.Copies.Get(ctx, item.ID)
-	if err != nil || (found && (!existing.valid() || existing.ID != item.ID)) {
-		return Copy{}, ErrCoverage
-	}
-	if found {
+	_, found, err := l.Copies.Get(ctx, item.ID)
+	if err != nil || found {
 		return Copy{}, ErrCoverage
 	}
 	if item.ParentID != uuid.Nil {

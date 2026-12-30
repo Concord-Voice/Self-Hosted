@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurejournal"
 )
 
 // FilePositions is a single-writer checkpoint adapter for a quarantined
@@ -91,12 +93,7 @@ func (f *FilePositions) Advance(ctx context.Context, b Binding, p Position) erro
 		}
 	}
 	// Repeat the directory sync even after an ambiguous prior acknowledgement.
-	dir, err := os.Open(f.Directory)
-	if err != nil {
-		return ErrCoverage
-	}
-	err = dir.Sync()
-	if closeErr := dir.Close(); err != nil || closeErr != nil {
+	if erasurejournal.SyncDir(f.Directory) != nil {
 		return ErrCoverage
 	}
 	return nil

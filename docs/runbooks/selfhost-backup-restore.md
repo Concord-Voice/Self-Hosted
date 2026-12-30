@@ -111,17 +111,18 @@ Run restore in an exclusive maintenance window. Wait for it to finish before run
 - Its release differs from this install. The release is the git commit in a git checkout, or the content of `VERSION` in an install without git.
 - Its storage mode differs from this install.
 - Its `env` differs from the current `.env` outside `JWT_SECRET`, or either copy has anything other than one `JWT_SECRET=` entry. A backup taken before the database-roles update is the one exception; see [Migrations 000229-000230](#migrations-000229-000230-database-roles).
+- A recovery marker is present that does not match this archive. See the [staged recovery boundary](#staged-862-recovery-boundary).
 
 When every check passes, the command:
 
-1. Stops the stack.
+1. Writes the pending recovery marker, then stops the stack.
 2. Replaces `JWT_SECRET` with a new random value while preserving every other `.env` byte.
 3. Starts Redis and Postgres alone.
-4. Runs `pg_restore --clean --if-exists --single-transaction`.
+4. Runs `pg_restore --clean --if-exists --single-transaction`. It checks for scoped account-erasure state before and after this step and stops if there is any.
 5. Revokes every restored active refresh token with a timestamp one hour in the past, so the 30-second grace-recovery path cannot revive it.
 6. Deletes old opaque admin sessions, enrollment and login challenges, step-up grants, WebSocket tickets, recovery-code markers, email verification tokens, and SSO continuation tokens from Redis, plus the cached credential epochs, then verifies none remain. Other Redis state is preserved.
 7. In bundled mode, unpacks the archived MinIO copy into the volume, then replaces the old objects with it.
-8. Removes the selected Compose project's containers and networks while preserving its named volumes.
+8. Removes the selected Compose project's containers and networks while preserving its named volumes, then clears the matching pending marker.
 9. Runs `concord-selfhost up`, then `concord-selfhost health`, as the owner of `infrastructure/deploy` (not as root).
 
 The new signing secret invalidates every pre-restore signed access, challenge, and recovery token; restored refresh tokens are revoked and old opaque Redis authorization state is cleared too. Sign in again after a successful restore. This prevents a recovery token consumed after the backup was made from becoming valid when the restored system has no Redis replay marker, and prevents an old refresh token or admin session from regaining access. Both application planes start together with the same new secret.
@@ -158,9 +159,12 @@ A restore on an existing host also needs the broker state that matches the datab
 ### When restore fails partway
 
 - **If stopping the stack or installing the signing secret fails**, the prior data remains in place. Correct the failure and repeat the restore with the same archive. Normal startup stays blocked.
-- **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The stack stays stopped. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore; do not run `concord-selfhost up` first.
+- **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The stack stays stopped. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore with the same archive; do not run `concord-selfhost up` first.
 - **The MinIO step fails:** the archive is unpacked beside the live objects and swapped in only after it unpacks fully, so a bad stream leaves the old objects in place. The database has already been restored by then. Fix the failure and re-run the same restore before starting the stack.
 - **Compose teardown fails:** restore exits without starting the application. Backing services may still be running. Fix the teardown failure and re-run the same restore before starting the stack.
+- **The scoped account-erasure check fails:** the stack stays stopped and the marker becomes a quarantine that no retry clears. Keep the artifacts and involve the operator.
+
+After any of these failures, `up`, `backup` and a restore from a different archive stop with `erasure recovery quarantine is present; do not start or restore this deployment without independently sealed recovery evidence`. If the restore was an ordinary one that was interrupted, you can still retry it with the same archive.
 
 ## Updating to a release tag
 

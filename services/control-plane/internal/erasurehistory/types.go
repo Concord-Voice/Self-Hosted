@@ -160,7 +160,7 @@ type Contract struct {
 // Service coordinates the scoped erasure workflow using the supplied deployment adapters.
 type Service struct {
 	// Journal is absent in the disabled deployment. A legacy staged
-	// operation without an admission reservation cannot enter content work.
+	// operation without an admission reservation cannot advance context or content work.
 	Journal   *erasurejournal.Journal
 	DB        *sql.DB
 	Contract  Contract

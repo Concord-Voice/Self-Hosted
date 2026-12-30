@@ -44,7 +44,11 @@ choice from a legacy request or a missing decision.
   journals the attempt, rechecks the exact generation, and records either
   a retry or verified absence against the same obligation and lease token.
   A new attempt needs a higher token. The backlog reports counts, the oldest
-  outstanding time and failure classes. No production upload path provisions that inventory.
+  outstanding time and failure classes. No production upload path provisions
+  that inventory. Deleting a server, channel, conversation or account still
+  removes the file row. The registered generation and its obligation stay.
+- A hold must name a target that still exists. Placement waits for work already
+  running on that target and fails if the target is gone. A release always works.
 
 Keep the feature disabled until cross-version readers, provider receipts,
 complete writer coverage and an independently witnessed restore are proved.
@@ -140,7 +144,7 @@ of the uploader. A detached file cannot confer a new history right.
 | Existing dependency | Required treatment |
 | --- | --- |
 | `servers.owner_id` and `dm_conversations.created_by` cascade with the user | Retain the legacy foreign keys until cutover. Only a coordinated DM departure can clear the live creator and set `creator_departed`. |
-| `messages.user_id`, `dm_messages.user_id` and `media_files.uploader_id` cascade | Block user deletion during outstanding scoped work. #861 must reconcile both attachment link tables and detach or dispose of authored records before final account deletion. |
+| `messages.user_id`, `dm_messages.user_id` and `media_files.uploader_id` cascade | Block user deletion during outstanding scoped work. The staged #861 worker reconciles both attachment link tables and detaches or removes authored records before final account deletion. Proof against real upload inventory and storage providers remains open. |
 | Membership, wrapped keys, DM read states, hides and reactions cascade. Pin actor and purge actor/target references can become null. | Capture eligibility before revocation. Preserve independent contributions, enforce pin and reply visibility, and remove residual attribution before delivery. |
 | `account_erasure_jobs` cascades | Only legacy workers may lease it. Generation 2 uses independent operations, jobs, context progress and durable events. |
 | Search, exports, notification events, cached pages and offline devices | Gate release on end-consumer evidence. Suppress inaccessible snippets, badges, mentions, profile actions and cached references. Server SQL alone cannot prove client behavior. |
@@ -209,10 +213,11 @@ Database voice rows alone cannot prove that a media connection has closed.
    disabled in this change. A 30-second lease uses an owner and increasing
    token. Each transition commits its effect, checkpoint and event together.
    Retry delivery by operation, event and event key. Handoff is not completion.
-4. #861 must consume the operation, action, manifest, item cutoff, grants and
-   private losses. Prove both link families, later removals, scoped holds,
-   billing and provider retries, Activity History cleanup and object disposal.
-   #862 must preserve independent ordered replay coverage. Quarantine restored
+4. The staged #861 workers consume the operation, action, manifest, item cutoff,
+   grants and private losses in isolated tests. Before activation, prove both
+   link families, later removals, scoped holds, billing and provider retries,
+   Activity History cleanup and object disposal on a real deployment. The staged
+   #862 verifier needs independent ordered replay coverage. Quarantine restored
    data until restrictions, revocations, later removals and expiry have been
    reapplied before traffic or other effects. A missing segment blocks reopening.
 5. Require operator approval of the disclosure, support and evidence lifetimes,
@@ -221,10 +226,24 @@ Database voice rows alone cannot prove that a media connection has closed.
 
 Before any scoped state exists, quiesce new readers and writers and return
 to compatible binaries before reversing 294 through 290 in descending order.
-Migrations 276–277 belong to voice. Leave them in place when rolling back
-this change. An older target also requires the voice rollback checks.
-If tracking, operations, departed creators or read-only conversations exist,
-keep compatible readers, jobs, schema and replay protection. Close intake,
+Migrations 276–289 belong to other work. Leave them in place when rolling back
+this change. An older target also requires the rollback checks of each of
+those migrations. See the [migrations README](../../services/control-plane/migrations/README.md).
+Stop the control plane before reversing 290. That step reads all of `messages`,
+`dm_messages` and `media_files` while it blocks every other read, so its
+duration grows with those tables. The three-second limit covers only the wait
+for the lock.
+
+Each down migration refuses while its state exists: media generations, reclaim
+states or obligations (294), mutation receipts (293), holds or progress (292),
+item audience limits or viewers (291), and detached authors or uploaders (290).
+A refusal changes nothing but leaves the previous version marked dirty. Confirm
+that the objects of the refused migration still exist, then force the version
+back to that migration's own number, for example 294 after a refused 294 down.
+See [backup and restore](selfhost-backup-restore.md) for the general procedure.
+
+If any of that state, tracking, operations, departed creators or read-only
+conversations exist, keep compatible readers, jobs, schema and replay protection. Close intake,
 preserve obligations and repair forward. Never remove guards or evidence to
 force a downgrade.
 

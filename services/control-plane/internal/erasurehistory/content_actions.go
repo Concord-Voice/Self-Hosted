@@ -42,6 +42,15 @@ func applyMessageContent(ctx context.Context, tx *sql.Tx, op, eventID, subject u
 	if !w.authored {
 		return nil
 	}
+	// A hold can commit after the work was chosen, but not after this row lock.
+	var held bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM erasure_history_holds
+ WHERE kind=$1 AND item_id=$2 AND released_at IS NULL)`, w.kind, w.itemID).Scan(&held); err != nil {
+		return ErrUnavailable
+	}
+	if held {
+		return erasuremedia.ErrHeld
+	}
 	if action == KeepEligible {
 		if !detachable {
 			return ErrConflict

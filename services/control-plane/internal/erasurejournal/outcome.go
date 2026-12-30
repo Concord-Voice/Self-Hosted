@@ -72,10 +72,5 @@ func (j *Journal) recordOutcome(e Event) error {
 	if err != nil || !bytes.Equal(data, got) {
 		return ErrCoverage
 	}
-	dir, err := os.Open(j.Directory)
-	if err != nil {
-		return ErrCoverage
-	}
-	defer func() { _ = dir.Close() }()
-	return dir.Sync()
+	return SyncDir(j.Directory)
 }
