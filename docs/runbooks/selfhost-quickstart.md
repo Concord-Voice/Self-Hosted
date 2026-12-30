@@ -4,7 +4,9 @@
 
 ## Verify the release
 
-Sign in to GitHub CLI and run these commands from an empty directory. Continue after all attestations and checksums pass.
+The copy of this guide inside an archive names the release before it. For the version, commit and checksum of a newer release, use this guide on the `main` branch or that release's page.
+
+These commands need a signed-in GitHub CLI. If you don't want a GitHub login on the server, run them on another computer, copy the three verified files to the server, and run `sha256sum -c SHA256SUMS` there again. Start from an empty directory. Continue after all attestations and checksums pass.
 
 ```sh
 (
@@ -38,6 +40,8 @@ cd concord-selfhost-0.7.2
 
 After preflight passes, run `./infrastructure/deploy/install-selfhost.sh` for the interactive setup. The protected run used `./infrastructure/deploy/install-selfhost.sh --env-file /path/to/answers.env` with a mode-0600 answer file, local TLS and bundled storage. Use your own values for the hostname, network and configuration. The installer prints certificate, nginx and security-event logging setup. Complete those steps before startup and keep the self-signed TLS mode on a trusted local network.
 
+The installer asks for a mail server (SMTP) and does not continue without one. To run without email, set `EMAIL_POLICY=disabled` in the root `.env` before the first `up`. Keep the `SMTP_HOST` and `SMTP_FROM` values there, because Compose refuses empty ones. The server sends no email in that mode. See [registration and email policies](self-hosted-registration-and-recovery.md).
+
 The control plane connects to the database as a runtime role that cannot change the schema. A one-shot container runs the migrations as the database owner before each control-plane start. The owner password is not in `.env`: it is kept in two 0400 files under `/etc/concord-db/secrets`, owned by the postgres and control-plane container users. The installer runs as your user and cannot create those files, so it prints one root command for them. Run it once before the first `up`. It is safe to run again: a second run keeps the existing files and changes nothing.
 
 ```sh
@@ -52,6 +56,14 @@ The authenticated broker requires Python 3, `flock` and OpenSSL with Ed25519 and
 ./infrastructure/deploy/concord-selfhost up
 ./infrastructure/deploy/concord-selfhost health
 ```
+
+From v0.7.1, nobody can register without a one-time invite. Create the first owner's invite on the server, then use the code to register your own account:
+
+```sh
+docker exec concordvoice-control-plane ./main admin service-invite issue --kind owner_bootstrap --ttl 24h --note "initial owner"
+```
+
+The code is shown once. To invite other people, see [service admission invites](service-admission-invites.md).
 
 ## Acceptance scope
 
@@ -391,7 +403,7 @@ supplies no restart or deployment authorization.
 
 ## TLS
 
-Run the certificate provisioning command printed by the installer before testing and starting nginx. Keep self-signed certificates on a trusted local network. Before public use, verify certificate issuance, renewal and Desktop system-CA trust separately.
+Run the certificate provisioning command printed by the installer before you install the Concord Voice virtual host. For Let's Encrypt, nginx's default site must already answer on port 80: run `sudo systemctl enable --now nginx` first. Check the email address in the printed command and replace it if nobody reads that mailbox. Then check that [automatic renewal](self-hosted-tls.md#letsencrypt-acme-for-domain-holders) is on. Keep self-signed certificates on a trusted local network. Before public use, verify certificate issuance, renewal and Desktop system-CA trust separately.
 
 ## Service identity and client compatibility descriptor
 
