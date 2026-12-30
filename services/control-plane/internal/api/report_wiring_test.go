@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/media"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reportcontract"
@@ -89,13 +91,17 @@ func TestBuildReportHandler(t *testing.T) {
 	})
 }
 
-func newReportWiringRouter(t *testing.T, instance string, reportHandler reportcontract.Handler) *gin.Engine {
+func newReportWiringFixture(t *testing.T, instance string, reportHandler reportcontract.Handler) *feedbackScreenshotRouterFixture {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
 	db, _ := testdb.SetupTestDB(t)
+	_, err := db.Exec(`INSERT INTO users (id,email,username,password_hash,age_verified,email_verified)
+		VALUES ($1,'report-router@test.local','report_router','test-only-hash',TRUE,TRUE)`, feedbackScreenshotUserID)
+	require.NoError(t, err)
+	store := &feedbackScreenshotStore{objects: map[string][]byte{}}
 	natsURL, busKeys := natstest.DisconnectedBus(t)
 	cfg := &config.Config{
 		BusMAC:                      busKeys,
@@ -122,7 +128,7 @@ func newReportWiringRouter(t *testing.T, instance string, reportHandler reportco
 			DisableAdministratorOverrideCleanup: true,
 			SecurityEvents:                      &eventRecorder{},
 			ReportHandler:                       reportHandler,
-			Store:                               &feedbackScreenshotStore{objects: map[string][]byte{}},
+			Store:                               store,
 			MediaDiskWatermark:                  media.NewDiskWatermark(true, logger.NewWithWriter(io.Discard)),
 			PresenceHistory: presencehistory.NewService(db,
 				presencehistory.BuildDisclosure(presencehistory.DisclosureOptions{InstanceType: instance}), true),
@@ -142,7 +148,8 @@ func newReportWiringRouter(t *testing.T, instance string, reportHandler reportco
 		}
 		require.NoError(t, opsRuntime.Stop(context.Background()))
 	})
-	return router
+	require.NoError(t, rdb.Set(t.Context(), credepoch.Key(feedbackScreenshotUserID), "none", time.Minute).Err())
+	return &feedbackScreenshotRouterFixture{router: router, db: db, rdb: rdb, store: store, secret: cfg.JWTSecret}
 }
 
 func assertCapabilitiesContentReporting(t *testing.T, router http.Handler, want bool) {
@@ -163,6 +170,17 @@ func assertCapabilitiesContentReporting(t *testing.T, router http.Handler, want 
 	assert.Equal(t, want, got)
 }
 
+func assertReportDisabledForAuthenticated(t *testing.T, f *feedbackScreenshotRouterFixture, tok string) {
+	t.Helper()
+	for _, path := range []string{"/api/v1/reports", "/api/v1/reports/screenshots"} {
+		resp, body := f.request(http.MethodPost, path, `{"probe":true}`, "application/json", tok)
+		assert.Equal(t, http.StatusServiceUnavailable, resp.Code, "path=%s body=%s", path, resp.Body.String())
+		assert.JSONEq(t, `{"error":"reporting_disabled"}`, resp.Body.String(), "path=%s", path)
+		assert.Equal(t, "no-store", resp.Header().Get("Cache-Control"), "path=%s", path)
+		assert.Zero(t, body.reads, "disabled report handler must refuse before reading request body for %s", path)
+	}
+}
+
 func TestReportWiring_SelfHostedRouter(t *testing.T) {
 	t.Run("newAdminRoutesRouter defaults to disabled capabilities and 401 unauthenticated", func(t *testing.T) {
 		router := newAdminRoutesRouter(t, &eventRecorder{})
@@ -175,31 +193,51 @@ func TestReportWiring_SelfHostedRouter(t *testing.T) {
 		}
 	})
 
-	t.Run("self-hosted with injected enabled ReportHandler still reports false and 401 unauthenticated", func(t *testing.T) {
+	t.Run("self-hosted with injected enabled ReportHandler still reports false and refuses authenticated requests with 503", func(t *testing.T) {
 		fake := &fakeReportHandler{enabled: true}
-		router := newReportWiringRouter(t, config.InstanceTypeSelfHosted, fake)
-		assertCapabilitiesContentReporting(t, router, false)
+		f := newReportWiringFixture(t, config.InstanceTypeSelfHosted, fake)
+		assertCapabilitiesContentReporting(t, f.router, false)
 
 		for _, path := range []string{"/api/v1/reports", "/api/v1/reports/screenshots"} {
-			w := httptest.NewRecorder()
-			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
-			assert.Equal(t, http.StatusUnauthorized, w.Code, "path=%s body=%s", path, w.Body.String())
+			resp, _ := f.request(http.MethodPost, path, `{}`, "application/json", "")
+			assert.Equal(t, http.StatusUnauthorized, resp.Code, "path=%s body=%s", path, resp.Body.String())
 		}
+
+		tok := f.token(t, true)
+		assertReportDisabledForAuthenticated(t, f, tok)
 		assert.Zero(t, fake.submitCalls)
 		assert.Zero(t, fake.screenshotCalls)
 	})
 }
 
 func TestReportWiring_SaaSRouterWithInjectedHandler(t *testing.T) {
-	fake := &fakeReportHandler{enabled: true}
-	router := newReportWiringRouter(t, config.InstanceTypeSaaS, fake)
-	assertCapabilitiesContentReporting(t, router, true)
+	t.Run("saas with nil ReportHandler defaults to disabled (503) for authenticated requests", func(t *testing.T) {
+		f := newReportWiringFixture(t, config.InstanceTypeSaaS, nil)
+		assertCapabilitiesContentReporting(t, f.router, false)
+		assertReportDisabledForAuthenticated(t, f, f.token(t, true))
+	})
 
-	for _, path := range []string{"/api/v1/reports", "/api/v1/reports/screenshots"} {
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
-		assert.Equal(t, http.StatusUnauthorized, w.Code, "path=%s body=%s", path, w.Body.String())
-	}
-	assert.Zero(t, fake.submitCalls)
-	assert.Zero(t, fake.screenshotCalls)
+	t.Run("saas with injected enabled ReportHandler routes authenticated requests to injected handler", func(t *testing.T) {
+		fake := &fakeReportHandler{enabled: true}
+		f := newReportWiringFixture(t, config.InstanceTypeSaaS, fake)
+		assertCapabilitiesContentReporting(t, f.router, true)
+
+		for _, path := range []string{"/api/v1/reports", "/api/v1/reports/screenshots"} {
+			resp, _ := f.request(http.MethodPost, path, `{}`, "application/json", "")
+			assert.Equal(t, http.StatusUnauthorized, resp.Code, "path=%s body=%s", path, resp.Body.String())
+		}
+		assert.Zero(t, fake.submitCalls)
+		assert.Zero(t, fake.screenshotCalls)
+
+		tok := f.token(t, true)
+		submitResp, _ := f.request(http.MethodPost, "/api/v1/reports", `{"probe":true}`, "application/json", tok)
+		assert.Equal(t, http.StatusAccepted, submitResp.Code, submitResp.Body.String())
+		assert.Equal(t, 1, fake.submitCalls)
+		assert.Equal(t, 0, fake.screenshotCalls)
+
+		shotResp, _ := f.request(http.MethodPost, "/api/v1/reports/screenshots", `{"probe":true}`, "application/json", tok)
+		assert.Equal(t, http.StatusAccepted, shotResp.Code, shotResp.Body.String())
+		assert.Equal(t, 1, fake.submitCalls)
+		assert.Equal(t, 1, fake.screenshotCalls)
+	})
 }
