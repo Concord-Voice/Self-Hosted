@@ -523,4 +523,27 @@ describe('createAdmissionGate', () => {
     gate(req({ 'x-real-ip': '203.0.113.7' }), vi.fn());
     expect(warn).not.toHaveBeenCalled();
   });
+
+  it('counts and rate-limits an untrusted RFC1918 peer by its peer address despite rotating forwarding headers', () => {
+    const clock = makeClock();
+    const gate = createAdmissionGate({
+      now: clock.now,
+      trustedProxies: ['10.0.0.9'],
+    });
+    const cb = vi.fn();
+    for (let i = 0; i < HANDSHAKE_BURST; i += 1) {
+      const spoofed = `203.0.113.${(i % 250) + 1}`;
+      gate(
+        req({ 'x-real-ip': spoofed, 'x-forwarded-for': spoofed }, '10.0.0.10'),
+        cb
+      );
+    }
+    expect(cb.mock.calls.every(([, ok]) => ok === true)).toBe(true);
+    gate(
+      req({ 'x-real-ip': '198.51.100.77', 'x-forwarded-for': '198.51.100.77' }, '10.0.0.10'),
+      cb
+    );
+    expect(cb).toHaveBeenLastCalledWith(null, false);
+    expect(gate.trackedCount()).toBe(1);
+  });
 });

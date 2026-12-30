@@ -123,6 +123,10 @@ func (p *PhoneOperations) dispatchReserved(ctx context.Context, d phoneDispatch,
 	case !started:
 		err = p.releaseSend(recordCtx, d, nil)
 	case errors.As(sendErr, &rejection):
+		// Preserve the refusal time without charging file I/O against the
+		// reconciliation or permit cleanup budget. A refusal is never proof
+		// that local cleanup has completed.
+		defer p.recordProviderRefusal(time.Now(), d.route, rejection)
 		err = p.releaseSend(recordCtx, d, rejection)
 	default:
 		op, err = p.recordSend(recordCtx, d, channel, result, sendErr)
@@ -163,8 +167,7 @@ func (p *PhoneOperations) finishPermit(ctx context.Context, d phoneDispatch) err
 			break
 		}
 	}
-	slog.Default().Error("Phone dispatch permit not finished; it holds the gate until resolved",
-		"failure_class", "phone_dispatch_permit_finish", "dispatch_id", d.nonce, "revision", d.revision, "error", err)
+	p.recordUnfinishedPermit(d.nonce, d.revision)
 	return err
 }
 
@@ -509,14 +512,9 @@ func (p *PhoneOperations) recordSend(ctx context.Context, d phoneDispatch, chann
 // deadline. A canceled first attempt releases the signed challenge for a fresh
 // request. A refused retry stays counted and starts the normal cooldown.
 func (p *PhoneOperations) releaseSend(ctx context.Context, d phoneDispatch, rejection *phoneverify.Rejection) error {
-	if rejection != nil {
-		// Operators need the provider code; the number and account stay out.
-		slog.Default().Warn("Phone provider refused a send",
-			"failure_class", "phone_provider_rejected", "reason", rejection.Reason, "provider_code", rejection.Code, "route", d.route)
-	}
-	unrecorded := func(err error) error {
+	unrecorded := func(error) error {
 		slog.Default().Error("Phone dispatch cancellation not committed",
-			"failure_class", "phone_dispatch_cancel_commit", "dispatch_id", d.nonce, "revision", d.revision, "error", err)
+			"failure_class", "phone_dispatch_cancel_commit")
 		return ErrPhoneMFAUncertain
 	}
 	tx, err := p.beginTx(ctx)
@@ -566,9 +564,7 @@ func (p *PhoneOperations) releaseSend(ctx context.Context, d phoneDispatch, reje
 		// someone else, so its consent record must not outlive the attempt.
 		if _, err = tx.ExecContext(ctx, `DELETE FROM phone_mfa_consent_events
 			WHERE consent_id=$1 AND action='grant' AND factor_id IS NULL`, phoneConsentID(d.id, d.route)); err != nil {
-			slog.Default().Error("Phone consent record not deleted after a refused send",
-				"failure_class", "phone_dispatch_cancel_consent", "dispatch_id", d.nonce, "revision", d.revision, "error", err)
-			return ErrPhoneMFAUncertain
+			return unrecorded(err)
 		}
 	}
 	if err = tx.Commit(); err != nil {
@@ -594,6 +590,6 @@ func phoneGateError(err error, failureClass string) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrPhoneMFAUnavailable
 	}
-	slog.Default().Error("Phone dispatch gate read failed", "failure_class", failureClass, "error", err)
+	slog.Default().Error("Phone dispatch gate read failed", "failure_class", failureClass)
 	return fmt.Errorf("%w: %w", ErrPhoneMFAUnavailable, err)
 }

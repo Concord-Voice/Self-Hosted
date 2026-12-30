@@ -2,9 +2,7 @@
 package api
 
 import (
-	"crypto/sha256"
 	"database/sql"
-	"io"
 	"net/http"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
@@ -14,7 +12,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
-	"golang.org/x/crypto/hkdf"
 )
 
 // requireSSODeployment rejects hosted-only SSO before any route handler runs.
@@ -106,27 +103,14 @@ func buildOAuthHandler(
 		log.Info("Cloudflare KV bridge disabled (CLOUDFLARE_KV_BRIDGE_ENABLED=false)")
 	}
 
-	// auditIPKey pseudonymizes client IPs in SSO audit events. Derived (never
-	// reused raw) from JWTSecret via HKDF with a distinct info string so the
-	// audit purpose is cryptographically separated from token signing — and no
-	// new env var / deployment surface is introduced (#972 spec, F5).
-	auditIPKey := make([]byte, 32)
-	if _, err := io.ReadFull(
-		hkdf.New(sha256.New, []byte(cfg.JWTSecret), nil, []byte("concord/audit-ip-pseudonym/v1")),
-		auditIPKey,
-	); err != nil {
-		log.Fatal("Failed to derive SSO audit IP key", "error", err)
-	}
-
 	return oauth.NewHandler(oauth.HandlerDeps{
-		Registry:    registry,
-		Redis:       redisClient,
-		DB:          db,
-		AuthHandler: authHandler,
-		CFKV:        kvBridge,
-		Log:         log,
-		AuditIPKey:  auditIPKey,
-
+		Registry:            registry,
+		Redis:               redisClient,
+		DB:                  db,
+		AuthHandler:         authHandler,
+		CFKV:                kvBridge,
+		Log:                 log,
+		RequireMFAAtSignup:  cfg.RequireMFAAtSignup,
 		AuthorityConfigured: authorityConfigured,
 	})
 }

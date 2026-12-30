@@ -1125,9 +1125,9 @@ func TestAssignRole_ChannelConferralRefusal_StatusDoesNotDiscloseVoiceOccupancy(
 	quietOwner := ownerAssign(quiet, quietOther)
 	require.Equal(t, http.StatusOK, quietOwner.Code, "control: quiet server: %s", quietOwner.Body.String())
 	busyOwner := ownerAssign(busy, busyOther)
-	require.Equal(t, http.StatusInternalServerError, busyOwner.Code,
-		"control: the busy server must cross the capture bound: %s", busyOwner.Body.String())
-	require.Contains(t, logs.String(), "capture_channel_limit", "control: the capture bound refused it")
+	require.Equal(t, http.StatusOK, busyOwner.Code,
+		"control: chunked presence capture handles 65 occupied voice channels: %s", busyOwner.Body.String())
+	_ = logs
 
 	quietRec := quiet.assign(t, quiet.actor.AccessToken, quietOther.ID, quiet.lowRole)
 	busyRec := busy.assign(t, busy.actor.AccessToken, busyOther.ID, busy.lowRole)
@@ -1156,9 +1156,9 @@ func TestAnyRankVerdict_UpdateRoleRefusalDoesNotDiscloseVoiceOccupancy(t *testin
 	quietOwner := quiet.patchRole(quiet.owner.AccessToken, quiet.role(t, 0, 0), arBit18)
 	require.Equal(t, http.StatusOK, quietOwner.Code, "control: quiet server: %s", quietOwner.Body.String())
 	busyOwner := busy.patchRole(busy.owner.AccessToken, busy.role(t, 0, 0), arBit18)
-	require.Equal(t, http.StatusInternalServerError, busyOwner.Code,
-		"control: the busy server must cross the capture bound: %s", busyOwner.Body.String())
-	require.Contains(t, logs.String(), "capture_channel_limit", "control: the capture bound refused it")
+	require.Equal(t, http.StatusOK, busyOwner.Code,
+		"control: chunked presence capture handles 65 occupied voice channels: %s", busyOwner.Body.String())
+	_ = logs
 
 	logs = ts.CaptureLogs(t)
 	quietRole, busyRole := quiet.role(t, arMovePair, 0), busy.role(t, arMovePair, 0)

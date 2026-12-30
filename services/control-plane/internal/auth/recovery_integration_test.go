@@ -99,7 +99,10 @@ func setupRecoverySMTPFailureTS(t *testing.T) (*testhelpers.TestServer, <-chan s
 	port, err := strconv.Atoi(portText)
 	require.NoError(t, err)
 
+	natsURL, busKeys := testhelpers.RouterBus(t)
 	cfg := &config.Config{
+		NATSUrl:          natsURL,
+		BusMAC:           busKeys,
 		WSEventBudget:    config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		Environment:      "test",
 		Port:             "0",
@@ -732,6 +735,8 @@ func TestLogoutWithCookie(t *testing.T) {
 		"username":            "logoutcookie",
 		"password":            "TestPassword123!", //nolint:gosec // test credential
 		"age_confirmation":    true,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
 		"public_key":          pub,
 		"wrapped_private_key": wrappedKey,
 		"key_derivation_salt": salt,

@@ -244,6 +244,22 @@ func TestAdminPreAuthRoutes_FailClosedWhenLimiterBackendDown(t *testing.T) {
 			engine.ServeHTTP(rec, req)
 			assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 			assert.Equal(t, "1", rec.Header().Get("Retry-After"))
+			if strings.HasPrefix(path, "/admin/api/v1/enroll/") {
+				assert.Equal(t, "private, no-store", rec.Header().Get("Cache-Control"))
+			}
 		})
 	}
+}
+
+func TestAdminRoutes_EnrollPageRejectsQueryAndSetsNoStore(t *testing.T) {
+	engine := registerAdminRouteOnlyEngine(t)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/admin/enroll?username=op&token=secret-token", nil)
+	engine.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "private, no-store", rec.Header().Get("Cache-Control"))
+	assert.Equal(t, "no-referrer", rec.Header().Get("Referrer-Policy"))
+	assert.NotContains(t, rec.Body.String(), "secret-token")
 }

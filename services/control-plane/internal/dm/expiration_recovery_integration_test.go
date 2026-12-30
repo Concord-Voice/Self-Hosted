@@ -18,6 +18,9 @@ func TestDMExpirationREST_RecoveryAfterBackfillFailure(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	alice := ts.CreateTestUser(t, "expiration_recovery_alice")
 	bob := ts.CreateTestUser(t, "expiration_recovery_bob")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, alice.ID)
+	require.NoError(t, optErr)
 	conversationID := ts.CreateDMConversation(t, alice.ID, bob.ID)
 	var messageID string
 	var createdAt time.Time
@@ -103,6 +106,9 @@ func TestDMExpirationREST_CommitFailureResponseContract(t *testing.T) {
 			ts := testhelpers.SetupTestServer(t)
 			alice := ts.CreateTestUser(t, "expiration_commit_alice")
 			bob := ts.CreateTestUser(t, "expiration_commit_bob")
+			_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+				ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, alice.ID)
+			require.NoError(t, optErr)
 			conversationID := ts.CreateDMConversation(t, alice.ID, bob.ID)
 			installDMExpirationCommitFailure(t, ts.DB, conversationID)
 			before := dmExpirationState(t, ts.DB, conversationID)

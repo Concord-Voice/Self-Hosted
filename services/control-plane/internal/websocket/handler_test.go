@@ -9,8 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -205,7 +210,7 @@ func TestExtractBearerTokenFromQueryParam(t *testing.T) {
 	r, _ := http.NewRequest("GET", "/ws?token=query-jwt-token", nil)
 	c := newGinContext(r)
 
-	assert.Equal(t, "query-jwt-token", extractBearerToken(c))
+	assert.Equal(t, "", extractBearerToken(c))
 }
 
 func TestExtractBearerTokenHeaderTakesPrecedence(t *testing.T) {
@@ -295,11 +300,15 @@ func TestParseUserIDFromClaimsNonStringUserID(t *testing.T) {
 
 const (
 	testJWTSecret  = "test-jwt-secret-for-handler" //nolint:gosec
-	wsTokenPath    = "/ws?token="
+	wsPath         = "/ws"
 	wsTicketPath   = "/ws?ticket="
 	wsTicketKeyPfx = "ws_ticket:"
 	notAValidUUID  = "not-a-uuid"
 )
+
+func bearerHeaders(token string) http.Header {
+	return http.Header{"Authorization": []string{"Bearer " + token}}
+}
 
 func generateTestJWT(t *testing.T, userID string, secret string) string {
 	t.Helper()
@@ -344,19 +353,65 @@ func TestAuthenticateWebSocketJWTViaHeader(t *testing.T) {
 }
 
 func TestAuthenticateWebSocketJWTViaQueryParam(t *testing.T) {
-	db, _ := dbtest.SetupTestDB(t)
-	userID := dbtest.CreateUser(t, db)
-	access := admissionCanonicalAccess(t, db, userID)
-	h := NewHandler(nil, db, setupHubTestRedis(t), testJWTSecret, nil, nil, nil)
-	token := access.token
+	h := NewHandler(nil, nil, nil, testJWTSecret, nil, nil, nil)
+	token := generateTestJWT(t, uuid.New().String(), testJWTSecret)
 
-	r, _ := http.NewRequest("GET", wsTokenPath+token, nil)
+	r, _ := http.NewRequest("GET", "/ws?token="+token, nil)
 	c := newGinContext(r)
 
-	gotID, sessionID, err := h.authenticateWebSocket(c)
+	_, _, err := h.authenticateWebSocket(c)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no authentication provided")
+
+	w := httptest.NewRecorder()
+	hc, _ := gin.CreateTestContext(w)
+	hc.Request, _ = http.NewRequest("GET", "/ws?token="+token, nil)
+	h.HandleWebSocket(hc)
+
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.JSONEq(t, `{"error":"Unauthorized"}`, w.Body.String())
+}
+
+func TestExtractBearerTokenAndHarnessExcludeQueryToken(t *testing.T) {
+	src, err := os.ReadFile("handler.go")
 	require.NoError(t, err)
-	assert.Equal(t, userID, gotID)
-	assert.Equal(t, access.sid.String(), sessionID)
+
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "handler.go", src, 0)
+	require.NoError(t, err)
+
+	found := false
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "extractBearerToken" {
+			continue
+		}
+		found = true
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.CallExpr:
+				if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
+					assert.NotEqual(t, "Query", sel.Sel.Name, "extractBearerToken must not call Query")
+					assert.NotEqual(t, "GetQuery", sel.Sel.Name, "extractBearerToken must not call GetQuery")
+				}
+			case *ast.BasicLit:
+				if node.Kind == token.STRING {
+					assert.NotEqual(t, `"token"`, node.Value, "extractBearerToken must not reference query parameter token")
+				}
+			}
+			return true
+		})
+	}
+	require.True(t, found, "extractBearerToken declaration not found in handler.go")
+
+	harness, err := os.ReadFile("TEST_WEBSOCKET.html")
+	require.NoError(t, err)
+	html := string(harness)
+	assert.NotContains(t, html, "?token=")
+	assert.NotContains(t, html, "&token=")
+	assert.Contains(t, html, "/auth/ws-ticket")
+	assert.Contains(t, html, "searchParams.set('ticket'")
+	assert.False(t, strings.Contains(html, "innerHTML"), "TEST_WEBSOCKET.html must not assign innerHTML")
 }
 
 func TestAuthenticateWebSocketRejectsPendingTokenTheft(t *testing.T) {
@@ -368,7 +423,8 @@ func TestAuthenticateWebSocketRejectsPendingTokenTheft(t *testing.T) {
 	pendingTicket := admissionMintTicket(t, db, redisClient, access)
 	h := NewHandler(nil, db, redisClient, testJWTSecret, nil, nil, nil)
 
-	jwtRequest, _ := http.NewRequest("GET", wsTokenPath+access.token, nil)
+	jwtRequest, _ := http.NewRequest("GET", wsPath, nil)
+	jwtRequest.Header.Set("Authorization", "Bearer "+access.token)
 	gotID, sid, err := h.authenticateWebSocket(newGinContext(jwtRequest))
 	require.NoError(t, err, "ordinary JWT admission must remain available")
 	require.Equal(t, userID, gotID)
@@ -395,7 +451,8 @@ func TestAuthenticateWebSocketRejectsPendingTokenTheft(t *testing.T) {
 func TestAuthenticateWebSocketInvalidJWT(t *testing.T) {
 	h := NewHandler(nil, nil, nil, testJWTSecret, nil, nil, nil)
 
-	r, _ := http.NewRequest("GET", wsTokenPath+"not-a-valid-jwt", nil)
+	r, _ := http.NewRequest("GET", wsPath, nil)
+	r.Header.Set("Authorization", "Bearer not-a-valid-jwt")
 	c := newGinContext(r)
 
 	_, _, err := h.authenticateWebSocket(c)
@@ -407,7 +464,8 @@ func TestAuthenticateWebSocketWrongSecret(t *testing.T) {
 	h := NewHandler(nil, nil, nil, testJWTSecret, nil, nil, nil)
 	token := generateTestJWT(t, userID.String(), "wrong-secret")
 
-	r, _ := http.NewRequest("GET", wsTokenPath+token, nil)
+	r, _ := http.NewRequest("GET", wsPath, nil)
+	r.Header.Set("Authorization", "Bearer "+token)
 	c := newGinContext(r)
 
 	_, _, err := h.authenticateWebSocket(c)
@@ -428,7 +486,8 @@ func TestAuthenticateWebSocketExpiredJWT(t *testing.T) {
 	signed, err := token.SignedString([]byte(testJWTSecret))
 	require.NoError(t, err)
 
-	r, _ := http.NewRequest("GET", wsTokenPath+signed, nil)
+	r, _ := http.NewRequest("GET", wsPath, nil)
+	r.Header.Set("Authorization", "Bearer "+signed)
 	c := newGinContext(r)
 
 	_, _, err = h.authenticateWebSocket(c)
@@ -449,7 +508,8 @@ func TestAuthenticateWebSocketJWTMissingUserIDClaim(t *testing.T) {
 	signed, err := token.SignedString([]byte(testJWTSecret))
 	require.NoError(t, err)
 
-	r, _ := http.NewRequest("GET", wsTokenPath+signed, nil)
+	r, _ := http.NewRequest("GET", wsPath, nil)
+	r.Header.Set("Authorization", "Bearer "+signed)
 	c := newGinContext(r)
 
 	_, _, err = h.authenticateWebSocket(c)
@@ -471,7 +531,8 @@ func TestAuthenticateWebSocketJWTInvalidUserIDFormat(t *testing.T) {
 	signed, err := token.SignedString([]byte(testJWTSecret))
 	require.NoError(t, err)
 
-	r, _ := http.NewRequest("GET", wsTokenPath+signed, nil)
+	r, _ := http.NewRequest("GET", wsPath, nil)
+	r.Header.Set("Authorization", "Bearer "+signed)
 	c := newGinContext(r)
 
 	_, _, err = h.authenticateWebSocket(c)
@@ -495,7 +556,8 @@ func TestAuthenticateWebSocketJWTNonHMACSigningMethod(t *testing.T) {
 	signed, err := token.SignedString(rsaKey)
 	require.NoError(t, err)
 
-	r, _ := http.NewRequest("GET", wsTokenPath+signed, nil)
+	r, _ := http.NewRequest("GET", wsPath, nil)
+	r.Header.Set("Authorization", "Bearer "+signed)
 	c := newGinContext(r)
 
 	_, _, err = h.authenticateWebSocket(c)
@@ -649,7 +711,8 @@ func TestAuthenticateWebSocketBlacklistedJWT(t *testing.T) {
 	err = redisClient.Set(ctx, fmt.Sprintf("blacklist:%s", jti), "1", 5*time.Minute).Err()
 	require.NoError(t, err)
 
-	r, _ := http.NewRequest("GET", wsTokenPath+signed, nil)
+	r, _ := http.NewRequest("GET", wsPath, nil)
+	r.Header.Set("Authorization", "Bearer "+signed)
 	c := newGinContext(r)
 
 	_, _, err = h.authenticateWebSocket(c)
@@ -684,20 +747,20 @@ func TestHandlerSetClientMinimums(t *testing.T) {
 }
 
 func TestHandleWebSocketClientVersionFloorTicket(t *testing.T) {
-	testHandleWebSocketClientVersionFloor(t, "ticket", func(t *testing.T, db *sql.DB, redisClient *redis.Client, access admissionAccess) string {
+	testHandleWebSocketClientVersionFloor(t, "ticket", func(t *testing.T, db *sql.DB, redisClient *redis.Client, access admissionAccess) (string, http.Header) {
 		t.Helper()
-		return wsTicketPath + admissionMintTicket(t, db, redisClient, access)
+		return wsTicketPath + admissionMintTicket(t, db, redisClient, access), nil
 	})
 }
 
 func TestHandleWebSocketClientVersionFloorJWT(t *testing.T) {
-	testHandleWebSocketClientVersionFloor(t, "direct JWT", func(t *testing.T, _ *sql.DB, _ *redis.Client, access admissionAccess) string {
+	testHandleWebSocketClientVersionFloor(t, "direct JWT", func(t *testing.T, _ *sql.DB, _ *redis.Client, access admissionAccess) (string, http.Header) {
 		t.Helper()
-		return wsTokenPath + access.token
+		return wsPath, bearerHeaders(access.token)
 	})
 }
 
-func testHandleWebSocketClientVersionFloor(t *testing.T, authPathName string, authPath func(*testing.T, *sql.DB, *redis.Client, admissionAccess) string) {
+func testHandleWebSocketClientVersionFloor(t *testing.T, authPathName string, authPath func(*testing.T, *sql.DB, *redis.Client, admissionAccess) (string, http.Header)) {
 	t.Helper()
 	db := setupHubTestDB(t)
 	redisClient := setupHubTestRedis(t)
@@ -739,12 +802,17 @@ func testHandleWebSocketClientVersionFloor(t *testing.T, authPathName string, au
 	for _, test := range tests {
 		t.Run(authPathName+"/"+test.name, func(t *testing.T) {
 			handler.SetClientMinimums(middleware.ClientMinimums{Desktop: test.minimum, IOS: test.ios, Android: test.android})
-			wsURL := "ws" + server.URL[4:] + authPath(t, db, redisClient, access) + "&client_version=" + test.clientVersion
+			path, headers := authPath(t, db, redisClient, access)
+			sep := "?"
+			if strings.Contains(path, "?") {
+				sep = "&"
+			}
+			wsURL := "ws" + server.URL[4:] + path + sep + "client_version=" + test.clientVersion
 			if test.platform != "" {
 				wsURL += "&client_platform=" + test.platform
 			}
 
-			conn, response, err := gorillaWS.DefaultDialer.Dial(wsURL, nil)
+			conn, response, err := gorillaWS.DefaultDialer.Dial(wsURL, headers)
 			if test.wantStatus == http.StatusSwitchingProtocols {
 				require.NoError(t, err)
 				assert.Equal(t, http.StatusSwitchingProtocols, response.StatusCode)
@@ -847,8 +915,8 @@ func TestHandleWebSocketDBLookupFallback(t *testing.T) {
 	require.Zero(t, profile.failures.Load())
 	srv := setupWSTestServer(t, h, hub)
 
-	wsURL := "ws" + srv.URL[4:] + wsTokenPath + access.token
-	conn, resp, err := gorillaWS.DefaultDialer.Dial(wsURL, nil)
+	wsURL := "ws" + srv.URL[4:] + wsPath
+	conn, resp, err := gorillaWS.DefaultDialer.Dial(wsURL, bearerHeaders(access.token))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
 	assert.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
@@ -879,11 +947,12 @@ func TestHandleWebSocketCapturesActivityCapabilityBeforeRegistration(t *testing.
 	userID := dbtest.CreateUser(t, db)
 	token := admissionCanonicalAccess(t, db, userID).token
 	server := setupWSTestServer(t, handler, hub)
-	baseURL := "ws" + server.URL[4:] + wsTokenPath + token
-	legacy, _, err := gorillaWS.DefaultDialer.Dial(baseURL, nil)
+	baseURL := "ws" + server.URL[4:] + wsPath
+	headers := bearerHeaders(token)
+	legacy, _, err := gorillaWS.DefaultDialer.Dial(baseURL, headers)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = legacy.Close() })
-	capable, _, err := gorillaWS.DefaultDialer.Dial(baseURL+"&activity_rich_presence=1", nil)
+	capable, _, err := gorillaWS.DefaultDialer.Dial(baseURL+"?activity_rich_presence=1", headers)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = capable.Close() })
 
@@ -928,8 +997,8 @@ func TestHandleWebSocketSecurityHeadersOn101(t *testing.T) {
 
 	srv := setupWSTestServer(t, h, hub)
 
-	wsURL := "ws" + srv.URL[4:] + wsTokenPath + token
-	conn, resp, err := gorillaWS.DefaultDialer.Dial(wsURL, nil)
+	wsURL := "ws" + srv.URL[4:] + wsPath
+	conn, resp, err := gorillaWS.DefaultDialer.Dial(wsURL, bearerHeaders(token))
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
 	assert.Equal(t, "max-age=63072000; includeSubDomains; preload", resp.Header.Get("Strict-Transport-Security"))
@@ -962,8 +1031,8 @@ func TestHandleWebSocketDBLookupSuccess(t *testing.T) {
 
 	srv := setupWSTestServer(t, h, hub)
 
-	wsURL := "ws" + srv.URL[4:] + wsTokenPath + token
-	conn, resp, err := gorillaWS.DefaultDialer.Dial(wsURL, nil)
+	wsURL := "ws" + srv.URL[4:] + wsPath
+	conn, resp, err := gorillaWS.DefaultDialer.Dial(wsURL, bearerHeaders(token))
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })

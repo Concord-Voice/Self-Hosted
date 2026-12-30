@@ -15,7 +15,6 @@ import (
 )
 
 const (
-	defaultNATSURL  = "nats://localhost:4222"
 	hostProcRoot    = "/host/proc"
 	hostDiskPath    = "/host/rootfs-probe"
 	dockerSocketURL = "unix:///var/run/docker.sock"
@@ -37,10 +36,12 @@ func run() int {
 	}
 
 	natsURL := strings.TrimSpace(os.Getenv("NATS_URL"))
-	if natsURL == "" {
-		natsURL = defaultNATSURL
+	credentials, err := concordnats.CredentialsFromEnvironment()
+	if err != nil {
+		log.Print("ops-agent startup failed: reason=nats_credentials")
+		return 1
 	}
-	natsClient, err := concordnats.Connect(natsURL)
+	natsClient, err := concordnats.ConnectWithIdentity(natsURL, concordnats.IdentityOpsAgent, credentials)
 	if err != nil {
 		log.Print("ops-agent startup failed: reason=nats_connect")
 		return 1

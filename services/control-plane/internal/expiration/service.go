@@ -227,7 +227,15 @@ func (s *Service) StartChannelTransition(ctx context.Context, tx *sql.Tx, channe
 
 // StartConversationTransition is StartChannelTransition for a DM conversation.
 func (s *Service) StartConversationTransition(ctx context.Context, tx *sql.Tx, conversationID string, request Request) (Transition, error) {
-	return s.start(ctx, tx, conversationScope, conversationID, request)
+	return s.StartConversationTransitionScoped(ctx, tx, conversationID, request, nil)
+}
+
+// StartConversationTransitionScoped starts a DM conversation expiration policy
+// transition. When applyAuthorID is non-nil (1:1 DMs), retroactive applies and
+// pin-expiry transitions affect only rows authored by that user, and the author
+// ID is stored on dm_conversations for resumed batches.
+func (s *Service) StartConversationTransitionScoped(ctx context.Context, tx *sql.Tx, conversationID string, request Request, applyAuthorID *string) (Transition, error) {
+	return s.startScoped(ctx, tx, conversationScope, conversationID, request, applyAuthorID)
 }
 
 // ResumeChannel finishes the exact pending channel operation, committing no
@@ -249,6 +257,7 @@ func (s *Service) ResumeConversation(ctx context.Context, conversationID string,
 // #3459 state machine; pinned.go states its invariants and what breaks them.
 type scope struct {
 	name             string
+	hasAuthorScope   bool
 	lockSQL          string
 	readSQL          string
 	updatePolicySQL  string
@@ -262,6 +271,7 @@ type scope struct {
 	holdPinnedSQL     string
 	releaseHeldSQL    string
 	dropHeldSQL       string
+	dropOtherHeldSQL  string
 	duePinnedSQL      string
 }
 
@@ -296,12 +306,12 @@ const policyUpdateAssignments = `expiration_window_seconds = $2,
 var channelScope = scope{
 	name: "channel",
 	lockSQL: `
-SELECT ` + policyColumns + `
+SELECT ` + policyColumns + `, NULL::uuid
 FROM channels
 WHERE id = $1
 FOR NO KEY UPDATE`,
 	readSQL: `
-SELECT ` + policyColumns + `
+SELECT ` + policyColumns + `, NULL::uuid
 FROM channels
 WHERE id = $1`,
 	updatePolicySQL: `
@@ -310,7 +320,7 @@ UPDATE channels AS c
 SET ` + policyUpdateAssignments + `
 FROM accepted
 WHERE c.id = $1
-RETURNING ` + policyReturning,
+RETURNING ` + policyReturning + `, NULL::uuid`,
 	applyBatchSQL: `
 WITH batch AS (
   SELECT ctid FROM messages
@@ -373,28 +383,31 @@ LIMIT $3`,
 }
 
 var conversationScope = scope{
-	name: "conversation",
+	name:           "conversation",
+	hasAuthorScope: true,
 	lockSQL: `
-SELECT ` + policyColumns + `
+SELECT ` + policyColumns + `, expiration_backfill_author_id
 FROM dm_conversations
 WHERE id = $1
 FOR NO KEY UPDATE`,
 	readSQL: `
-SELECT ` + policyColumns + `
+SELECT ` + policyColumns + `, expiration_backfill_author_id
 FROM dm_conversations
 WHERE id = $1`,
 	updatePolicySQL: `
 WITH accepted AS (SELECT clock_timestamp() AS cutoff)
 UPDATE dm_conversations AS c
-SET ` + policyUpdateAssignments + `
+SET ` + policyUpdateAssignments + `,
+    expiration_backfill_author_id = CASE WHEN $3::text = 'apply' THEN $6::uuid ELSE NULL END
 FROM accepted
 WHERE c.id = $1
-RETURNING ` + policyReturning,
+RETURNING ` + policyReturning + `, c.expiration_backfill_author_id`,
 	applyBatchSQL: `
 WITH batch AS (
   SELECT ctid FROM dm_messages
   WHERE conversation_id = $1
     AND ` + applyEligible + `
+    AND ($5::uuid IS NULL OR user_id = $5::uuid)
   LIMIT 5000
 )
 UPDATE dm_messages m
@@ -405,6 +418,7 @@ SELECT EXISTS (
   SELECT 1 FROM dm_messages
   WHERE conversation_id = $1
     AND ` + applyEligible + `
+    AND ($5::uuid IS NULL OR user_id = $5::uuid)
 )`,
 	clearBatchSQL: `
 WITH batch AS (
@@ -422,7 +436,7 @@ SELECT EXISTS (
 )`,
 	clearMarkerSQL: `
 UPDATE dm_conversations
-SET expiration_backfill_mode = NULL, expiration_backfill_cutoff = NULL
+SET expiration_backfill_mode = NULL, expiration_backfill_cutoff = NULL, expiration_backfill_author_id = NULL
 WHERE id = $1
   AND expiration_revision = $2
   AND expiration_backfill_mode = $3
@@ -431,7 +445,8 @@ WHERE id = $1
 UPDATE dm_messages
 SET ` + applyAssignments + `
 WHERE conversation_id = $1 AND pinned_at IS NOT NULL
-  AND ` + applyEligible,
+  AND ` + applyEligible + `
+  AND ($5::uuid IS NULL OR user_id = $5::uuid)`,
 	holdPinnedSQL: `
 UPDATE dm_messages
 SET held_expires_at = expires_at, expires_at = NULL
@@ -439,25 +454,37 @@ WHERE conversation_id = $1 AND pinned_at IS NOT NULL AND expires_at > $2`,
 	releaseHeldSQL: `
 UPDATE dm_messages
 SET expires_at = held_expires_at, held_expires_at = NULL
-WHERE conversation_id = $1 AND pinned_at IS NOT NULL AND held_expires_at IS NOT NULL`,
+WHERE conversation_id = $1 AND pinned_at IS NOT NULL AND held_expires_at IS NOT NULL
+  AND ($2::uuid IS NULL OR user_id = $2::uuid)`,
 	dropHeldSQL: `
 UPDATE dm_messages
 SET held_expires_at = NULL
 WHERE conversation_id = $1 AND pinned_at IS NOT NULL AND held_expires_at IS NOT NULL`,
+	dropOtherHeldSQL: `
+UPDATE dm_messages
+SET held_expires_at = NULL
+WHERE conversation_id = $1 AND pinned_at IS NOT NULL AND held_expires_at IS NOT NULL
+  AND user_id IS DISTINCT FROM $2::uuid`,
 	duePinnedSQL: `
 SELECT id FROM dm_messages
 WHERE conversation_id = $1 AND pinned_at IS NOT NULL AND expires_at < $2
+  AND ($4::uuid IS NULL OR user_id = $4::uuid)
 ORDER BY expires_at, id
 LIMIT $3`,
 }
 
 type policyState struct {
-	policy Policy
-	mode   sql.NullString
-	cutoff sql.NullTime
+	policy         Policy
+	mode           sql.NullString
+	cutoff         sql.NullTime
+	backfillAuthor sql.NullString
 }
 
 func (s *Service) start(ctx context.Context, tx *sql.Tx, scope scope, id string, request Request) (Transition, error) {
+	return s.startScoped(ctx, tx, scope, id, request, nil)
+}
+
+func (s *Service) startScoped(ctx context.Context, tx *sql.Tx, scope scope, id string, request Request, applyAuthorID *string) (Transition, error) {
 	if tx == nil {
 		return Transition{}, ErrServiceUnready
 	}
@@ -485,6 +512,9 @@ func (s *Service) start(ctx context.Context, tx *sql.Tx, scope scope, id string,
 	change := policyChange{}
 	change.window, change.mode = policyUpdate(request)
 	change.include, change.includeSet = includeUpdate(request)
+	if scope.hasAuthorScope && applyAuthorID != nil {
+		change.applyAuthor = *applyAuthorID
+	}
 	updated, err := updatePolicy(ctx, tx, scope, id, change)
 	if err != nil {
 		return Transition{Previous: current.policy, Current: current.policy}, err
@@ -493,7 +523,7 @@ func (s *Service) start(ctx context.Context, tx *sql.Tx, scope scope, id string,
 	// Same transaction, after the update, still under lockPolicy's parent lock:
 	// a caller that reaches COMMIT has the policy and its pinned rows in step,
 	// or neither (I-HELD).
-	due, err := reconcilePinnedRows(ctx, tx, scope, id, request, transition)
+	due, err := reconcilePinnedRows(ctx, tx, scope, id, request, transition, applyAuthorID)
 	if err != nil {
 		return Transition{Previous: current.policy, Current: current.policy}, err
 	}
@@ -646,6 +676,9 @@ func hasEligibleBackfillRow(ctx context.Context, tx *sql.Tx, scope scope, id str
 		// marker stands: every other set and clear returns ErrBackfillPending.
 		query = scope.applyEligibleSQL
 		args = []any{id, current.cutoff.Time, *current.policy.WindowSeconds, current.policy.KeepsPins()}
+		if scope.hasAuthorScope {
+			args = append(args, nullableAuthorArg(current.backfillAuthor))
+		}
 	case "clear":
 		query = scope.clearEligibleSQL
 		args = []any{id, current.cutoff.Time}
@@ -666,7 +699,11 @@ func executeBackfillBatch(ctx context.Context, tx *sql.Tx, scope scope, id strin
 		if current.policy.WindowSeconds == nil {
 			return nil, ErrBackfillNotFound
 		}
-		result, err := tx.ExecContext(ctx, scope.applyBatchSQL, id, current.cutoff.Time, *current.policy.WindowSeconds, current.policy.KeepsPins())
+		args := []any{id, current.cutoff.Time, *current.policy.WindowSeconds, current.policy.KeepsPins()}
+		if scope.hasAuthorScope {
+			args = append(args, nullableAuthorArg(current.backfillAuthor))
+		}
+		result, err := tx.ExecContext(ctx, scope.applyBatchSQL, args...)
 		if err != nil {
 			return nil, fmt.Errorf("apply %s expiration backfill batch: %w", scope.name, err)
 		}
@@ -697,10 +734,22 @@ func lockPolicy(ctx context.Context, tx *sql.Tx, scope scope, id string) (policy
 type policyChange struct {
 	window, mode, include any
 	includeSet            bool
+	applyAuthor           any
+}
+
+func nullableAuthorArg(author sql.NullString) any {
+	if author.Valid {
+		return author.String
+	}
+	return nil
 }
 
 func updatePolicy(ctx context.Context, tx *sql.Tx, scope scope, id string, change policyChange) (policyState, error) {
-	state, err := scanPolicy(tx.QueryRowContext(ctx, scope.updatePolicySQL, id, change.window, change.mode, change.include, change.includeSet))
+	args := []any{id, change.window, change.mode, change.include, change.includeSet}
+	if scope.hasAuthorScope {
+		args = append(args, change.applyAuthor)
+	}
+	state, err := scanPolicy(tx.QueryRowContext(ctx, scope.updatePolicySQL, args...))
 	if errors.Is(err, sql.ErrNoRows) {
 		return policyState{}, ErrScopeNotFound
 	}
@@ -725,7 +774,7 @@ func scanPolicy(row *sql.Row) (policyState, error) {
 	var window sql.NullInt64
 	var updatedAt sql.NullTime
 	var state policyState
-	if err := row.Scan(&window, &updatedAt, &state.policy.Revision, &state.mode, &state.cutoff, &state.policy.IncludePinned); err != nil {
+	if err := row.Scan(&window, &updatedAt, &state.policy.Revision, &state.mode, &state.cutoff, &state.policy.IncludePinned, &state.backfillAuthor); err != nil {
 		return policyState{}, err
 	}
 	if window.Valid {

@@ -116,7 +116,7 @@
             <strong>How to get a JWT token:</strong><br>
             1. POST to <code>http://localhost:8080/api/v1/auth/login</code><br>
             2. Copy the <code>access_token</code> from the response<br>
-            3. Paste it above and click Connect
+            3. Paste it above and click Connect (exchanged for a single-use ticket via <code>POST /api/v1/auth/ws-ticket</code>)
         </div>
     </div>
 
@@ -195,26 +195,84 @@
             msg.className = `message ${type}`;
 
             const timestamp = new Date().toLocaleTimeString();
-            msg.innerHTML = `<span class="timestamp">[${timestamp}]</span> ${text}`;
+            const timestampSpan = document.createElement('span');
+            timestampSpan.className = 'timestamp';
+            timestampSpan.textContent = `[${timestamp}]`;
+            msg.appendChild(timestampSpan);
+            msg.appendChild(document.createTextNode(` ${text}`));
 
             messages.appendChild(msg);
             messages.scrollTop = messages.scrollHeight;
         }
 
-        function connect() {
-            const url = document.getElementById('wsUrl').value;
+        async function connect() {
+            const url = document.getElementById('wsUrl').value.trim();
             const token = document.getElementById('jwtToken').value.trim();
+            const connectBtn = document.getElementById('connectBtn');
 
             if (!token) {
                 addMessage('Error: JWT token required', 'error');
                 return;
             }
 
-            const wsUrlWithToken = `${url}?token=${encodeURIComponent(token)}`;
+            let wsUrl;
+            try {
+                wsUrl = new URL(url);
+            } catch (err) {
+                addMessage(`Error: Invalid WebSocket URL (${err.message})`, 'error');
+                return;
+            }
+            if (wsUrl.protocol !== 'ws:' && wsUrl.protocol !== 'wss:') {
+                addMessage('Error: WebSocket URL must use ws: or wss:', 'error');
+                return;
+            }
 
-            addMessage(`Connecting to ${url}...`, 'system');
+            const ticketUrl = new URL(wsUrl.toString());
+            ticketUrl.protocol = wsUrl.protocol === 'wss:' ? 'https:' : 'http:';
+            if (/\/ws\/?$/.test(ticketUrl.pathname)) {
+                ticketUrl.pathname = ticketUrl.pathname.replace(/\/ws\/?$/, '/auth/ws-ticket');
+            } else {
+                ticketUrl.pathname = '/api/v1/auth/ws-ticket';
+            }
+            ticketUrl.search = '';
+            ticketUrl.hash = '';
+            ticketUrl.username = '';
+            ticketUrl.password = '';
 
-            ws = new WebSocket(wsUrlWithToken);
+            connectBtn.disabled = true;
+            addMessage('Requesting single-use WebSocket ticket...', 'system');
+
+            let ticket;
+            try {
+                const response = await fetch(ticketUrl.toString(), {
+                    method: 'POST',
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                    },
+                });
+                if (!response.ok) {
+                    addMessage(`Error: Ticket request failed (HTTP ${response.status})`, 'error');
+                    connectBtn.disabled = false;
+                    return;
+                }
+                const data = await response.json();
+                ticket = typeof data?.ticket === 'string' ? data.ticket.trim() : '';
+                if (!ticket) {
+                    addMessage('Error: Ticket response missing ticket', 'error');
+                    connectBtn.disabled = false;
+                    return;
+                }
+            } catch (err) {
+                addMessage(`Error: Ticket request failed (${err.message})`, 'error');
+                connectBtn.disabled = false;
+                return;
+            }
+
+            wsUrl.searchParams.delete('token');
+            wsUrl.searchParams.set('ticket', ticket);
+            addMessage(`Connecting to ${wsUrl.origin}${wsUrl.pathname}...`, 'system');
+
+            ws = new WebSocket(wsUrl.toString());
 
             ws.onopen = () => {
                 addMessage('WebSocket connection opened', 'system');
@@ -357,7 +415,7 @@
         }
 
         function clearMessages() {
-            document.getElementById('messages').innerHTML = '';
+            document.getElementById('messages').replaceChildren();
         }
 
         // Initialize

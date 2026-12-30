@@ -405,7 +405,7 @@ func TestVisibleChannelIDs_AgreesWithViewerFilter(t *testing.T) {
 			actor := tc.setup(t, f)
 			// The direct-DB override writes above do not invalidate the
 			// permission cache the way the production override handlers do.
-			require.NoError(t, cache.InvalidateServer(ctx, f.serverID))
+			require.NoError(t, cache.BumpServer(ctx, f.serverID))
 
 			visibleIDs, err := resolver.GetVisibleChannelIDs(ctx, f.serverID, actor)
 			require.NoError(t, err)

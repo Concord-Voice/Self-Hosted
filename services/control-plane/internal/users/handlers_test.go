@@ -437,6 +437,8 @@ func registerAndVerify(t *testing.T, ts *testhelpers.TestServer, email, username
 		keyUsername:          username,
 		"password":           testPassword,
 		"age_confirmation":   true,
+		"terms_accepted":     true,
+		"privacy_accepted":   true,
 		"public_key":         pub,
 		keyWrappedPrivateKey: priv,
 		keyKeyDerivationSalt: salt,

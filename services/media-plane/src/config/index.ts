@@ -271,6 +271,61 @@ const mediaCodecs: RouterRtpCodecCapability[] = [
 // Main configuration
 // ---------------------------------------------------------------------------
 const DEV_JWT_SECRET = 'dev_jwt_secret_change_in_production';
+const DEV_REDIS_PASSWORD = 'concord_dev_redis';
+const MIN_JWT_SECRET_BYTES = 32;
+const MIN_REDIS_PASSWORD_BYTES = 16;
+
+function isDevOrTestEnvironment(env: string): boolean {
+  const normalized = env.trim().toLowerCase();
+  return normalized === 'development' || normalized === 'test';
+}
+
+function isPlaceholderSecret(lowerTrimmed: string, defaults: readonly string[]): boolean {
+  return (
+    lowerTrimmed === 'changeme' ||
+    lowerTrimmed === 'change_me' ||
+    defaults.some((d) => lowerTrimmed === d.toLowerCase())
+  );
+}
+
+function validateJwtSecret(secret: string): string | null {
+  const trimmed = secret.trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === DEV_JWT_SECRET.toLowerCase()) {
+    return 'JWT_SECRET must be set to a secure value outside development/test. The default dev secret is not allowed.';
+  }
+  if (isPlaceholderSecret(lower, [])) {
+    return 'JWT_SECRET must not be a placeholder value outside development/test.';
+  }
+  if (Buffer.byteLength(trimmed, 'utf8') < MIN_JWT_SECRET_BYTES) {
+    return `JWT_SECRET must be at least ${MIN_JWT_SECRET_BYTES} bytes outside development/test.`;
+  }
+  return null;
+}
+
+function validateRedisSecret(redisUrl: string, mode: string): string | null {
+  if (mode === 'managed') return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(redisUrl);
+  } catch {
+    return 'REDIS_URL must be a valid URL outside development/test.';
+  }
+  let password: string;
+  try {
+    password = decodeURIComponent(parsed.password);
+  } catch {
+    return 'REDIS_URL password must be validly percent-encoded outside development/test.';
+  }
+  const trimmed = password.trim();
+  if (!trimmed || isPlaceholderSecret(trimmed.toLowerCase(), [DEV_REDIS_PASSWORD])) {
+    return 'REDIS_URL must include a non-default password outside development/test.';
+  }
+  if (Buffer.byteLength(trimmed, 'utf8') < MIN_REDIS_PASSWORD_BYTES) {
+    return `REDIS_URL password must be at least ${MIN_REDIS_PASSWORD_BYTES} bytes outside development/test.`;
+  }
+  return null;
+}
 
 /**
  * Parse a positive-integer env var with a safe fallback. Returns `fallback`
@@ -501,7 +556,7 @@ if (sharedWebRtcServerEnabled && !validAnnouncedAddress(process.env.ANNOUNCED_IP
 }
 
 export const config = {
-  environment: process.env.ENVIRONMENT || 'development',
+  environment: (process.env.ENVIRONMENT || 'production').trim(),
   // Regional identity for the planned P6 director/registry consumer.
   siteId: process.env.SITE_ID || '',
   port: httpPort,
@@ -557,7 +612,12 @@ export const config = {
   redisInfisicalClientId: process.env.REDIS_INFISICAL_CLIENT_ID || '',
 
   // NATS — inter-service messaging (control plane ↔ media plane)
-  natsUrl: process.env.NATS_URL || 'nats://localhost:4222',
+  natsUrl: process.env.NATS_URL ?? '',
+  natsNkeySeed: process.env.NATS_NKEY_SEED || '',
+  natsTlsCaFile: process.env.NATS_TLS_CA_FILE || '',
+  natsTlsCertFile: process.env.NATS_TLS_CERT_FILE || '',
+  natsTlsKeyFile: process.env.NATS_TLS_KEY_FILE || '',
+  busMacKeyring: process.env.BUS_MAC_KEYRING || '',
 
   // Aggregate-only operations snapshots (#1689). Dormant unless explicitly
   // enabled; publisher construction lives in index.ts.
@@ -684,12 +744,19 @@ if (
   console.error('FATAL: SITE_ID is required for managed production.');
   process.exit(1);
 }
-if (config.environment === 'production' && config.jwtSecret === DEV_JWT_SECRET) {
-  console.error(
-    'FATAL: JWT_SECRET must be set to a secure value in production. ' +
-      'The default dev secret is not allowed.'
-  );
-  process.exit(1);
+// Secret strength guard — enforced in every environment except explicit
+// development or test (including unset/empty ENVIRONMENT, staging, prod).
+if (!isDevOrTestEnvironment(config.environment)) {
+  const jwtErr = validateJwtSecret(config.jwtSecret);
+  if (jwtErr) {
+    console.error(`FATAL: ${jwtErr}`);
+    process.exit(1);
+  }
+  const redisErr = validateRedisSecret(config.redisUrl, config.redisCredentialMode);
+  if (redisErr) {
+    console.error(`FATAL: ${redisErr}`);
+    process.exit(1);
+  }
 }
 
 if (config.environment === 'production') {

@@ -37,7 +37,7 @@ func migration000186Redemption(t *testing.T, q migration000186Querier, db *sql.D
 	t.Helper()
 	user := testhelpers.CreateUser(t, db)
 	var codeID, redemptionID uuid.UUID
-	require.NoError(t, q.QueryRow(`INSERT INTO redemption_codes (code_hash, grant_kind) VALUES ($1, 'premium:subscription') RETURNING id`,
+	require.NoError(t, q.QueryRow(`INSERT INTO redemption_codes (code_hash, grant_kind, max_redemptions) VALUES ($1, 'premium:subscription', 1) RETURNING id`,
 		uuid.NewString()).Scan(&codeID))
 	require.NoError(t, q.QueryRow(`INSERT INTO code_redemptions (code_id, user_id) VALUES ($1, $2) RETURNING id`,
 		codeID, user).Scan(&redemptionID))

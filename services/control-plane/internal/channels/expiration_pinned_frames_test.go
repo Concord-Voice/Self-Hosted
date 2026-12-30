@@ -28,7 +28,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -122,7 +121,8 @@ func dialChannelFrameObserver(t *testing.T, ts *testhelpers.TestServer, user tes
 	wsServer := httptest.NewServer(ts.Router)
 	t.Cleanup(wsServer.Close)
 	conn, _, err := gorillaWS.DefaultDialer.Dial(
-		"ws"+strings.TrimPrefix(wsServer.URL, "http")+"/api/v1/ws?token="+url.QueryEscape(user.AccessToken), nil)
+		"ws"+strings.TrimPrefix(wsServer.URL, "http")+"/api/v1/ws",
+		http.Header{"Authorization": []string{"Bearer " + user.AccessToken}})
 	require.NoError(t, err)
 	tap := &frameTap{}
 	t.Cleanup(func() {

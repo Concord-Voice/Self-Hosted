@@ -3,6 +3,7 @@ package media
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -45,6 +46,7 @@ func (r *partialReader) Close() error { return nil }
 type mockObject struct {
 	data        []byte
 	contentType string
+	etag        string
 }
 
 func newMockStore() *mockStore {
@@ -59,31 +61,47 @@ func (m *mockStore) PutObject(_ context.Context, key string, reader io.Reader, _
 	if err != nil {
 		return err
 	}
+	sum := sha256.Sum256(data)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.objects[key] = &mockObject{data: data, contentType: contentType}
+	m.objects[key] = &mockObject{
+		data:        data,
+		contentType: contentType,
+		etag:        fmt.Sprintf("%x", sum[:16]),
+	}
 	return nil
 }
 
-func (m *mockStore) GetObject(_ context.Context, key string) (io.ReadCloser, string, error) {
+func (m *mockStore) GetObject(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	r, meta, err := m.GetObjectWithMeta(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	return r, meta.ContentType, nil
+}
+
+func (m *mockStore) GetObjectWithMeta(_ context.Context, key string) (io.ReadCloser, storage.ObjectMeta, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.getCalls++
 	if m.getPartial != nil {
-		return &partialReader{data: m.getPartial}, "image/png", nil
+		return &partialReader{data: m.getPartial}, storage.ObjectMeta{ContentType: "image/png"}, nil
 	}
 	if m.getErr != nil {
 		// Deliberately NOT wrapped in storage.ErrObjectNotFound: this models a
 		// live backend fault (an R2/S3 incident), which is the branch that made
 		// the friend-avatar route a validity classifier.
-		return nil, "", m.getErr
+		return nil, storage.ObjectMeta{}, m.getErr
 	}
 	obj, ok := m.objects[key]
 	if !ok {
 		// Wrapped to mirror the real client, proving errors.Is sees through wrapping.
-		return nil, "", fmt.Errorf("mock get %q: %w", key, storage.ErrObjectNotFound)
+		return nil, storage.ObjectMeta{}, fmt.Errorf("mock get %q: %w", key, storage.ErrObjectNotFound)
 	}
-	return io.NopCloser(bytes.NewReader(obj.data)), obj.contentType, nil
+	return io.NopCloser(bytes.NewReader(obj.data)), storage.ObjectMeta{
+		ContentType: obj.contentType,
+		ETag:        obj.etag,
+	}, nil
 }
 
 func (m *mockStore) PresignedGetURL(_ context.Context, key string, _ time.Duration) (string, error) {

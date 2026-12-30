@@ -58,7 +58,7 @@ func (o *orderedPermissionHooks) record(ctx context.Context, kind, userID string
 	})
 }
 
-func (o *orderedPermissionHooks) BumpUserPermissionGeneration(ctx context.Context, userID string) error {
+func (o *orderedPermissionHooks) PublishUserMFAChange(ctx context.Context, userID string) error {
 	o.record(ctx, "bump", userID)
 	return o.bumpErr
 }

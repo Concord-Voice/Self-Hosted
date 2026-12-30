@@ -4,10 +4,12 @@ set -euo pipefail
 BOUNDARY_ONLY=false
 SOURCE_ROOT=""
 PUBLICATION_ONLY=false
+ROTATION_CONTRACT_ONLY=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --nightwatch-boundary-only) BOUNDARY_ONLY=true; shift ;;
     --publication-boundary-only) PUBLICATION_ONLY=true; shift ;;
+    --rotation-contract-only) ROTATION_CONTRACT_ONLY=true; shift ;;
     --source-root)
       [[ $# -ge 2 && -n "$2" ]] || { printf 'Test source root requires a path\n' >&2; exit 2; }
       SOURCE_ROOT=$2; shift 2 ;;
@@ -24,6 +26,26 @@ fi
 # override is added to either production entrypoint.
 HELPER="$SOURCE_ROOT/infrastructure/deploy/selfhost-security-event-logging.sh"
 PROVISION_SOURCE="$SOURCE_ROOT/infrastructure/deploy/provision-production.sh"
+if [[ "$ROTATION_CONTRACT_ONLY" == true ]]; then
+  python3 - "$HELPER" <<'PY'
+from pathlib import Path
+import re, sys
+
+text = Path(sys.argv[1]).read_text()
+pattern = re.compile(
+    r'^/var/lib/concord-host-agent/events\.jsonl \${root}/host-agent/events\.jsonl \{\n(.*?)^\}',
+    re.M | re.S,
+)
+blocks = pattern.findall(text)
+assert len(blocks) == 1, 'one combined host-agent rotation stanza is required'
+block = blocks[0]
+for required in ('size 19M', 'rotate 5', 'su root root', 'create 0600 root root'):
+    assert required in block, required
+assert not re.search(r'^\$\{root\}/host-agent/events\.jsonl \{', text, re.M), 'legacy path must share the combined stanza'
+print('PASS: durable and trusted legacy host-agent rotation contract')
+PY
+  exit $?
+fi
 TMP="$(mktemp -d)"
 trap '/bin/rm -rf "$TMP"' EXIT
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
@@ -137,7 +159,7 @@ elif name == 'logrotate':
     assert '-d' in args or '--debug' in args
     text = owned(args[-1]).read_text()
     assert text.count('{') == text.count('}')
-    assert text.count('create 0620 root concord-security-writers') == 2
+    assert text.count('create 0620 root concord-security-writers') == 4
 elif name == 'systemd-analyze':
     assert args[0] == 'verify'
     for value in args[1:]:
@@ -629,7 +651,10 @@ invoke "$COPY" security-event-logging
 [[ "$output" != *stream-private-sentinel* ]] || fail "bootstrap output emitted sensitive stream content"
 [[ $(grep -c '^groupadd ' "$FIXTURE_CALLS") == 1 ]] || fail "repeat bootstrap recreated group"
 grep -qF 'create 0620 root concord-security-writers' "$TMP/direct.rotate" || fail "rotation creates wrong stream identity"
-grep -A9 -F 'host-agent/events.jsonl {' "$TMP/direct.rotate" | grep -qF 'create 0600 root root' && grep -A9 -F 'host-agent/events.jsonl {' "$TMP/direct.rotate" | grep -qF 'size 19M' || fail "host-agent audit stream is not rotated below the agent cap"
+agent_stanza="/var/lib/concord-host-agent/events.jsonl $FIXTURE_ROOT/logs/host-agent/events.jsonl {"
+agent_rotation=$(grep -A9 -Fx "$agent_stanza" "$TMP/direct.rotate") || fail "missing host-agent rotation paths"
+grep -qF 'create 0600 root root' <<<"$agent_rotation" || fail "host-agent rotation identity differs"
+grep -qF 'size 19M' <<<"$agent_rotation" || fail "host-agent audit streams are not rotated below the agent cap"
 grep -qF 'OnCalendar=*-*-* *:*:00' "$TMP/direct.timer" || fail "rotation cadence differs"
 grep -qF 'Persistent=true' "$TMP/direct.timer" || fail "timer is not persistent"
 grep -qxF 'systemctl daemon-reload' "$FIXTURE_CALLS" || fail "missing daemon-reload"

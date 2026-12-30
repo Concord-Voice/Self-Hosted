@@ -8,6 +8,7 @@ cover every control-plane surface.
 
 - [openapi.yaml](./openapi.yaml) — supported public `/api/v1` operations
 - [admin-metrics.openapi.yaml](./admin-metrics.openapi.yaml) — supported admin metrics `/admin/api/v1` GET operations
+- [member-management.md](./member-management.md) — member-management supplement, activity privacy, and pruning receipt contract
 
 The specs intentionally exclude other control-plane surfaces, including admin
 authentication, enrollment and the self-hosted Server routes
@@ -15,6 +16,14 @@ authentication, enrollment and the self-hosted Server routes
 admin metrics paths are enforcement behavior, not supported operations.
 
 > **Drift gate (#822):** `scripts/api/check-openapi-coverage.sh` runs in the pr-ci `verify-openapi-coverage` job. It independently checks the public router against `openapi.yaml`, and the supported admin metrics GET routes against `admin-metrics.openapi.yaml`, in both drift directions. Unlisted public delegated registrars fail extraction rather than silently dropping routes. Inventory tooling is `scripts/api/extract-routes.py` (`--list` / `--missing` / `--stale` / `--check`). The `--list` flag prints the union of supported operations from both surfaces.
+
+## Content Reporting Contract (`#933`)
+
+`openapi.yaml` documents `POST /api/v1/reports` and `POST /api/v1/reports/screenshots`
+alongside the shared canonical signing package `services/control-plane/internal/reportcontract/`.
+Standalone self-hosted deployments always advertise `features.contentReportingSupported: false`
+and mount a fail-closed disabled handler that returns HTTP `503 {"error":"reporting_disabled"}`
+with `Cache-Control: no-store` before reading request bodies or touching storage.
 
 ## Viewing the Spec
 
@@ -126,13 +135,13 @@ the counts below can count the same operation twice.
 
 | Tag | Ops | Representative paths | Auth |
 | --- | ---: | --- | --- |
-| Auth | 27 | `/auth/{register,login,refresh,logout,ws-ticket}`, `/auth/register/*`, `/auth/recovery/*`, `/auth/sso/{provider}/*`, `/auth/mfa/{verify,email/send}` | Mixed — public (rate-limited), refresh cookie or `X-Refresh-Token`, MFA challenge token, Bearer for `ws-ticket` |
-| MFA | 40 | `/mfa/{status,totp/*,webauthn/*,backup-codes/*,trusted-devices/*,recovery-*,backup-email,email-sms/*}` | Bearer |
-| Users | 25 | `/users/me`, `/users/me/{keys,password,preferences,link-preview-policy,security,saved-gifs,sso-identities,friend-organization}`, `/users/me/keys/enrollment`, `/users/me/keys/enrollment/challenge`, `/users/search`, `/users/{user_id}/{profile,public-key,friend-request-eligibility}` | Bearer |
+| Auth | 31 | `/auth/{register,login,refresh,logout,ws-ticket}`, `/auth/register/*`, `/auth/recovery/*`, `/auth/sso/{provider}/*`, `/auth/mfa/{verify,email/send}`, `/auth/passkey/{begin,finish}`, `/auth/backup-email/remove/*` | Mixed — public (rate-limited), refresh cookie or `X-Refresh-Token`, MFA challenge token, Bearer for `ws-ticket` |
+| MFA | 45 | `/mfa/{status,totp/*,webauthn/*,backup-codes/*,trusted-devices/*,recovery-*,backup-email,backup-emails*,email-target,email-sms/*}` | Bearer |
+| Users | 27 | `/users/me`, `/users/me/{keys,password,preferences,link-preview-policy,security,saved-gifs,sso-identities,friend-organization,email/*}`, `/users/me/keys/enrollment`, `/users/me/keys/enrollment/challenge`, `/users/search`, `/users/{user_id}/{profile,public-key,friend-request-eligibility}` | Bearer |
 | Sessions | 4 | `/sessions`, `/sessions/{id}`, `/sessions/{revoke-all,revocation-mode}` | Bearer |
 | Servers | 26 | `/servers`, `/servers/{id}`, `/servers/unread-status`, `/servers/{id}/{roles,roles/{role_id},roles/reorder,permissions,audit-log,entitlements,mute-states,transfer-ownership}`, `/ownership/reverse/{token}` | Bearer |
 | Directory | 7 | `/directory/servers`, `/servers/{id}/directory`, `/servers/{id}/directory/rotate-invite`, `/admin/directory/servers/*` | Mixed — public directory search, Bearer (`Manage Server` + MFA) for listing management, Admin token for moderation |
-| Members | 12 | `/servers/{id}/members`, `/servers/{id}/members/{userId}`, `/servers/{id}/bans`, `/servers/{id}/member-public-keys` | Bearer |
+| Members | 15 | `/servers/{id}/members`, `/servers/{id}/members/{userId}`, `/servers/{id}/bans`, `/servers/{id}/member-public-keys`, `/servers/{id}/member-management`, `/servers/{id}/member-prune/{preview,confirm,:preview_id}` | Bearer. The last four routes require the member-management capability and their documented authority. |
 | Invites | 10 | `/servers/{id}/invites`, `/servers/{id}/vanity-invite`, `/invites/join`, `/invites/{code}`, `/invites/{code}/{icon,preview}` | Mixed — preview/icon public, the rest Bearer |
 | Channels | 15 | `/channels`, `/channels/{id}`, `/channels/{id}/{read,overrides}`, `/channels/{id}/overrides/effective` | Bearer. Channel overrides, and their effective-permissions read: Manage Channels at server scope, or Manage Channel Permissions (bit 30) on the channel under the delegation rules (#452). PATCH and DELETE `/channels/{id}`: Manage Channels on the channel; a category move also needs it at server scope |
 | ChannelGroups | 9 | `/servers/{id}/channel-groups`, `/categories/{id}/overrides`, `/categories/{id}/overrides/{override_id}`, `/categories/{id}/overrides/effective` | Bearer. Category overrides, and their effective-permissions read, stay server-scope Manage Channels |
@@ -152,7 +161,8 @@ the counts below can count the same operation twice.
 | Attestation | 4 | `/attestation/verify`, `/internal/attestation/publish/{binary,spa}` | Bearer |
 | Redemption | 2 | `/redeem`, `/admin/redemption/codes` | Bearer; the admin path additionally requires an admin token |
 | Feedback | 1 | `/feedback` | Bearer |
-| Platform | 25 | `/client/config`, `/server/capabilities`, `/authority/relay`, `/entitlements`, `/subscriptions/me`, `/updates/{filename}` | Mixed — `client/config`, `server/capabilities`, `authority/relay` and the update downloads need no bearer token, the billing webhook is signed, the rest Bearer |
+| Reports | 2 | `/reports`, `/reports/screenshots` | Bearer (self-hosted always returns `503 reporting_disabled`) |
+| Platform | 26 | `/client/config`, `/server/capabilities`, `/service/descriptor`, `/authority/relay`, `/entitlements`, `/subscriptions/me`, `/updates/{filename}` | Mixed — `client/config`, `server/capabilities`, `service/descriptor`, `authority/relay` and the update downloads need no bearer token, the billing webhook is signed, the rest Bearer |
 | WebSocket | 1 | `/ws` | Ticket or Bearer |
 | Admin Metrics | 4 | `/admin/api/v1/*` — see [admin-metrics.openapi.yaml](./admin-metrics.openapi.yaml) | Admin token |
 
@@ -250,3 +260,5 @@ imports OpenAPI directly, so import [openapi.yaml](./openapi.yaml) (or
 
 - [Architecture](../architecture.md) — System diagrams, database ERD, message flows
 - [Development Guide](../development.md) — Local setup, running tests
+- [Member management API](./member-management.md) — activity fields, pruning, and receipt handling
+- [Member activity and pruning rollout](../runbooks/member-activity-pruning.md) — operator rollout and rollback checks

@@ -66,7 +66,7 @@ func TestExecBanTxOnAnUnwiredReplicaIsNotAStaleProbe(t *testing.T) {
 	// UNWIRED: no SetGraphPresenceCapture. h.graphPresence stays nil.
 	log := logger.New("test")
 	resolver := rbac.NewResolver(db, nil, log)
-	h := &Handler{db: db, log: log, resolver: resolver}
+	h := &Handler{db: db, log: log, resolver: resolver, audit: rbac.NewAuditWriter(db, log)}
 	h.SetAuthorityHandler(rbac.NewHandler(db, log, nil, nil, resolver, nil, nil))
 	require.False(t, h.HasGraphPresenceCapture(), "precondition: the capture must be unwired")
 
@@ -95,7 +95,7 @@ func TestExecBanTxOnAnUnwiredReplicaAllowsPreemptiveBan(t *testing.T) {
 	serverID := banTestServer(t, db, owner)
 	log := logger.New("test")
 	resolver := rbac.NewResolver(db, nil, log)
-	h := &Handler{db: db, log: log, resolver: resolver}
+	h := &Handler{db: db, log: log, resolver: resolver, audit: rbac.NewAuditWriter(db, log)}
 	h.SetAuthorityHandler(rbac.NewHandler(db, log, nil, nil, resolver, nil, nil))
 
 	// The family guard (#2272) needs the actor's signed identity below the router.

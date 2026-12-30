@@ -175,9 +175,12 @@ func TestWebSocketClosesAtAccessTokenDeadline(t *testing.T) {
 			userID := presenceTestUser(t, db)
 			expires := time.Now().UTC().Add(3 * time.Second).Truncate(time.Second)
 			access := expiryCanonicalAccess(t, db, userID, expires)
-			query := "?token=" + access.token
+			query := ""
+			var headers http.Header
 			if rail == "ticket" {
 				query = "?ticket=" + admissionMintTicket(t, db, rc, access)
+			} else {
+				headers = bearerHeaders(access.token)
 			}
 			registered := make(chan *Client, 1)
 			unregistered := make(chan *Client, 1)
@@ -208,7 +211,7 @@ func TestWebSocketClosesAtAccessTokenDeadline(t *testing.T) {
 				hub.closeOnce.Do(func() { close(hub.done) })
 				<-joined
 			})
-			peer, _, err := ws.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws"+query, nil)
+			peer, _, err := ws.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws"+query, headers)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = peer.Close() })
 			var client *Client
@@ -347,7 +350,8 @@ func TestWebSocketJWTRequiresSignedDeadline(t *testing.T) {
 	claims := jwt.MapClaims{"iss": middleware.AccessTokenIssuer, "user_id": uuid.NewString()}
 	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(testJWTSecret))
 	require.NoError(t, err)
-	request := httptest.NewRequest(http.MethodGet, "/ws?token="+token, nil)
+	request := httptest.NewRequest(http.MethodGet, wsPath, nil)
+	request.Header.Set("Authorization", "Bearer "+token)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = request
 

@@ -126,6 +126,7 @@ var dmAttachmentDownloadAccessQuery = `
 				FROM dm_message_attachments dma
 				INNER JOIN dm_messages dm ON dm.id = dma.message_id
 				WHERE dma.file_id = $1 AND dm.conversation_id = $3
+				  AND erasure_history_can_read('dm', dm.id, $2)
 				` + dmvisibility.HiddenRangeFilterForViewerExpr("dm", "$2") + `
 			) OR (
 				$2 = $4
@@ -319,6 +320,21 @@ type Handler struct {
 	// telemetry. Wired via SetViolationRecorder (violations.go); nil records
 	// nothing and changes no response.
 	violations entitlements.Recorder
+	// dmNotifier emits fail-closed dm_conversation_updated events after a group
+	// DM icon upload commits. Wired via SetDMConversationNotifier; nil emits
+	// nothing (used by unit tests without a WebSocket hub).
+	dmNotifier DMConversationNotifier
+}
+
+// DMConversationNotifier notifies current DM participants after a committed
+// group DM metadata update (such as icon upload).
+type DMConversationNotifier interface {
+	BroadcastDMConversationUpdated(ctx context.Context, conversationID uuid.UUID, name, iconURL *string)
+}
+
+// SetDMConversationNotifier wires the post-commit group DM update broadcaster.
+func (h *Handler) SetDMConversationNotifier(notifier DMConversationNotifier) {
+	h.dmNotifier = notifier
 }
 
 // SetOpsCounter enables aggregate successful-upload counting.
@@ -565,6 +581,7 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 
 	// Fetch file metadata and verify access
 	var storageKey, mimeType, uploaderID string
+	var uploaderDeparted bool
 	var e2eeFormat *string
 	var fileSize int64
 	var channelID, conversationID *string
@@ -576,11 +593,19 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	// closed — it is the value every pre-cutover object carries forever.
 	var storageBackend *string
 
-	query := `SELECT storage_key, mime_type, file_size, channel_id, conversation_id, key_version, storage_backend, uploader_id, e2ee_format
+	query := `SELECT storage_key, mime_type, file_size, channel_id, conversation_id, key_version, storage_backend, COALESCE(uploader_id::text,''), e2ee_format,
+	                 erasure_history_departed('file', media_files.id)
 	          FROM media_files
-	          WHERE id = $1 AND deleted_at IS NULL AND media_tier = 2`
-	err := h.db.QueryRow(query, fileID).
-		Scan(&storageKey, &mimeType, &fileSize, &channelID, &conversationID, &keyVersion, &storageBackend, &uploaderID, &e2eeFormat)
+	          WHERE id = $1 AND deleted_at IS NULL AND media_tier = 2
+	            AND erasure_history_can_read('file', media_files.id, $2::uuid)
+	            AND (conversation_id IS NOT NULL OR NOT erasure_history_departed('file', media_files.id)
+	              OR EXISTS (
+	                SELECT FROM message_attachments a JOIN messages m ON m.id=a.message_id
+	                WHERE a.file_id=media_files.id AND m.channel_id=media_files.channel_id
+	                  AND (m.expires_at IS NULL OR m.expires_at>statement_timestamp())
+	                  AND erasure_history_can_read('channel',m.id,$2::uuid)))`
+	err := h.db.QueryRowContext(c.Request.Context(), query, fileID, userID).
+		Scan(&storageKey, &mimeType, &fileSize, &channelID, &conversationID, &keyVersion, &storageBackend, &uploaderID, &e2eeFormat, &uploaderDeparted)
 	if err == sql.ErrNoRows {
 		writeAttachmentNotFound(c)
 		return
@@ -640,7 +665,13 @@ func (h *Handler) DownloadAttachment(c *gin.Context) {
 	// check. The DB's tier-2 XOR constraint supplies exactly one scope, but the
 	// reader must authenticate agreement with its enclosing message before using
 	// any of these values as AAD.
-	c.Header(middleware.FileUploaderIDHeader, uploaderID)
+	if !uploaderDeparted || e2eeFormat != nil {
+		c.Header(middleware.FileUploaderIDHeader, uploaderID)
+	}
+	if uploaderDeparted {
+		// Legacy rows require no verification identity after departure.
+		c.Header(middleware.FileUploaderDisplayHeader, "Deleted account")
+	}
 	if channelID != nil {
 		c.Header(middleware.FileScopeHeader, "channel")
 		c.Header(middleware.FileScopeIDHeader, *channelID)
@@ -769,7 +800,7 @@ func (h *Handler) channelPermsAllow(ctx context.Context, serverID, userID, chann
 	if h.resolver == nil {
 		return true, nil
 	}
-	viewPerm, ok := channelViewPermission(channelType)
+	viewPerm, ok := rbac.ViewPermissionForChannelType(channelType)
 	if !ok {
 		return false, nil
 	}
@@ -1124,7 +1155,7 @@ func (h *Handler) ProxyDMIcon(c *gin.Context) {
 		return
 	}
 
-	image, err := h.loadDMIcon(ctx, viewerID, conversationID)
+	image, err := h.loadDMIcon(ctx, viewerID, conversationID, c.Request.Header.Values("If-None-Match"))
 	if err != nil {
 		switch {
 		case errors.Is(err, errDMIconNotFound):
@@ -1134,6 +1165,14 @@ func (h *Handler) ProxyDMIcon(c *gin.Context) {
 		default:
 			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalServer})
 		}
+		return
+	}
+	if image.etag != "" {
+		c.Header("ETag", image.etag)
+	}
+	if image.notModified {
+		c.Status(http.StatusNotModified)
+		c.Writer.WriteHeaderNow()
 		return
 	}
 	c.Data(http.StatusOK, image.contentType, image.body)
@@ -1601,7 +1640,8 @@ func (h *Handler) storeDMIcon(c *gin.Context, store ObjectStore, userID, convers
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRecordMediaMetadata})
 		return
 	}
-	if err := updateDMIconURL(h, c, tx, conversationID); err != nil {
+	name, iconURL, err := updateDMIconURL(h, c, tx, conversationID)
+	if err != nil {
 		return
 	}
 	if err := tx.Commit(); err != nil {
@@ -1610,7 +1650,22 @@ func (h *Handler) storeDMIcon(c *gin.Context, store ObjectStore, userID, convers
 		return
 	}
 
+	h.notifyDMConversationUpdated(c.Request.Context(), conversationID, name, iconURL)
+
 	h.respondTier1Upload(c, purposeDMIcon, userID, storageKey, fileID, originalSize, processed)
+}
+
+func (h *Handler) notifyDMConversationUpdated(ctx context.Context, conversationID string, name, iconURL *string) {
+	if h.dmNotifier == nil {
+		return
+	}
+	convUUID, parseErr := uuid.Parse(conversationID)
+	if parseErr != nil {
+		return
+	}
+	broadcastCtx, cancelBroadcast := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancelBroadcast()
+	h.dmNotifier.BroadcastDMConversationUpdated(broadcastCtx, convUUID, name, iconURL)
 }
 
 func (h *Handler) respondTier1Upload(c *gin.Context, purpose, userID, storageKey, fileID string, originalSize int64, processed *ProcessedImage) {
@@ -2224,17 +2279,26 @@ func insertTier1Row(ctx context.Context, q RowQuerier, userID, storageKey, backe
 	return fileID, nil
 }
 
-func updateDMIconURL(h *Handler, c *gin.Context, tx *sql.Tx, conversationID string) error {
+func updateDMIconURL(h *Handler, c *gin.Context, tx *sql.Tx, conversationID string) (*string, *string, error) {
 	proxyURL := fmt.Sprintf("/api/v1/media/dm-icons/%s", conversationID)
-	if _, dbErr := tx.ExecContext(c.Request.Context(),
-		`UPDATE dm_conversations SET icon_url = $1, updated_at = NOW() WHERE id = $2`,
+	var name, iconURL sql.NullString
+	if dbErr := tx.QueryRowContext(c.Request.Context(),
+		`UPDATE dm_conversations SET icon_url = $1, updated_at = NOW() WHERE id = $2 RETURNING name, icon_url`,
 		proxyURL, conversationID,
-	); dbErr != nil {
+	).Scan(&name, &iconURL); dbErr != nil {
 		h.log.Error("Failed to update DM icon URL", "error", dbErr, "conversation_id", conversationID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update group icon"})
-		return dbErr
+		return nil, nil, dbErr
 	}
-	return nil
+	return nullStringPtr(name), nullStringPtr(iconURL), nil
+}
+
+func nullStringPtr(ns sql.NullString) *string {
+	if !ns.Valid {
+		return nil
+	}
+	v := ns.String
+	return &v
 }
 
 // --- Extracted helpers for UploadAttachment ---
@@ -2455,17 +2519,13 @@ func (h *Handler) proxyTier1MediaWithCache(c *gin.Context, key, cachePolicy stri
 	if !ok {
 		return
 	}
-	obj, contentType, err := store.GetObject(c.Request.Context(), key)
+	obj, meta, err := getObjectWithOptionalMeta(c.Request.Context(), store, key)
 	if err != nil {
 		if errors.Is(err, storage.ErrObjectNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": errMsgNotFound})
 			return
 		}
-		if profileMedia {
-			h.log.Error("Failed to fetch profile media from storage")
-		} else {
-			h.log.Error("Failed to fetch media from storage", "error", err, "key", key)
-		}
+		h.logTier1MediaError(profileMedia, key, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgInternalServer})
 		return
 	}
@@ -2478,16 +2538,37 @@ func (h *Handler) proxyTier1MediaWithCache(c *gin.Context, key, cachePolicy stri
 	} else {
 		c.Header(headerCacheControl, cachePolicy)
 	}
-	c.Header(headerContentType, contentType)
+	etag := opaqueTier1ETag(key, meta.ETag)
+	if etag != "" {
+		c.Header("ETag", etag)
+	}
+	if ifNoneMatchMatches(c.Request.Header.Values("If-None-Match"), etag) {
+		c.Status(http.StatusNotModified)
+		c.Writer.WriteHeaderNow()
+		return
+	}
+	c.Header(headerContentType, meta.ContentType)
 	c.Status(http.StatusOK)
 
 	if _, err := io.Copy(c.Writer, obj); err != nil {
-		if profileMedia {
-			h.log.Warn("Failed to stream profile media to client")
-		} else {
-			h.log.Warn("Failed to stream media to client", "error", err, "key", key)
-		}
+		h.logTier1MediaStreamWarn(profileMedia, key, err)
 	}
+}
+
+func (h *Handler) logTier1MediaError(profileMedia bool, key string, err error) {
+	if profileMedia {
+		h.log.Error("Failed to fetch profile media from storage")
+		return
+	}
+	h.log.Error("Failed to fetch media from storage", "error", err, "key", key)
+}
+
+func (h *Handler) logTier1MediaStreamWarn(profileMedia bool, key string, err error) {
+	if profileMedia {
+		h.log.Warn("Failed to stream profile media to client")
+		return
+	}
+	h.log.Warn("Failed to stream media to client", "error", err, "key", key)
 }
 
 func (h *Handler) proxyProfileTier1Media(c *gin.Context, userID, profileSlot string) {
@@ -2595,22 +2676,6 @@ func (h *Handler) userHasChannelAccess(c *gin.Context, userID, channelID string)
 		return false
 	}
 	return true
-}
-
-// channelViewPermission maps a channel type to the RBAC "view" permission bit
-// that gates its visibility, mirroring the websocket channel auth path
-// (channelContext.viewPermission): text/bulletin use PermViewTextChannels,
-// voice uses PermViewVoiceChannels. Returns ok=false for types with no view
-// gate, which callers treat as not viewable.
-func channelViewPermission(channelType string) (rbac.Permission, bool) {
-	switch channelType {
-	case "text", "bulletin":
-		return rbac.PermViewTextChannels, true
-	case "voice":
-		return rbac.PermViewVoiceChannels, true
-	default:
-		return 0, false
-	}
 }
 
 // checkSendPermission requires the SEND_MESSAGES RBAC permission for a channel

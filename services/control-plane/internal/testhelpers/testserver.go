@@ -29,11 +29,14 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/busmac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -95,6 +98,10 @@ type TestServer struct {
 	// readers of `go test -v` still see log lines. Tests that need to assert
 	// on log contents should use CaptureLogs.
 	logBuf *SyncBuffer
+
+	// PeerAddr, when non-empty, is the RemoteAddr (host:port) DoRequest gives
+	// every request. It defaults to empty, which keeps httptest's TestPeerIP.
+	PeerAddr string
 }
 
 // SetupTestServer creates a test server backed by a real database and Redis.
@@ -164,6 +171,19 @@ func SetupTestServerWithPhoneVerificationProviderAndSMTP(t *testing.T, provider 
 	return setupTestServerWithSMTP(t, nil, provider, host, port, roots, authorityDeps{})
 }
 
+// RouterBus supplies the test broker address and its matching signing keyring.
+// A local test without a broker still constructs a fully configured router.
+func RouterBus(t *testing.T) (string, *busmac.Keyring) {
+	t.Helper()
+	natsURL := os.Getenv("NATS_URL")
+	if natsURL == "" || natsURL == "tls://127.0.0.1:1" {
+		natsURL = natstest.Disconnected(t)
+	}
+	busKeys, keyErr := busmac.ParseKeyring(os.Getenv("BUS_MAC_KEYRING"))
+	require.NoError(t, keyErr)
+	return natsURL, busKeys
+}
+
 func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phoneverify.Provider, smtpHost string, smtpPort int, roots *x509.CertPool, authority authorityDeps) *TestServer {
 	t.Helper()
 
@@ -174,7 +194,9 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 	db, dbCleanup := SetupTestDB(t)
 	redisClient, redisCleanup := SetupTestRedis(t)
 
+	natsURL, busKeys := RouterBus(t)
 	cfg := &config.Config{
+		BusMAC:                           busKeys,
 		WSEventBudget:                    config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		Environment:                      "test",
 		Port:                             "0",
@@ -188,7 +210,7 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 		ActivityHistoryClusterEnabled:    true,
 		ControlPlaneReplicaCount:         1,
 		ControlPlaneReplicaCountExplicit: true,
-		NATSUrl:                          os.Getenv("NATS_URL"),
+		NATSUrl:                          natsURL,
 		// Empty by default, so the client-version gate is OFF for every suite
 		// that does not opt in — which is all of them but the one that exists to
 		// exercise it. That default is exactly why the 2026-09-02 outage was
@@ -366,8 +388,8 @@ func (ts *TestServer) createTestUserWithVerification(t *testing.T, username stri
 	normalizedUsername := auth.NormalizeUsername(username)
 
 	_, err := ts.DB.Exec(
-		`INSERT INTO users (id, email, username, password_hash, age_verified, email_verified)
-		 VALUES ($1, $2, $3, $4, true, $5)`,
+		`INSERT INTO users (id, email, username, password_hash, age_verified, email_verified, setup_completed_at)
+		 VALUES ($1, $2, $3, $4, true, $5, NOW())`,
 		userID, email, normalizedUsername, TestAuthHash, emailVerified,
 	)
 	if err != nil {
@@ -614,9 +636,22 @@ func (ts *TestServer) DoRequest(method, path string, body interface{}, headers h
 		req.Header.Set(headerContentType, "application/json")
 	}
 
+	if ts.PeerAddr != "" {
+		req.RemoteAddr = ts.PeerAddr
+	}
+
 	w := httptest.NewRecorder()
 	ts.Router.ServeHTTP(w, req)
 	return w
+}
+
+// UseExactTrustedProxy makes every DoRequest arrive from peerIP and replaces
+// the router's trusted-proxy allowlist with the single address proxyCIDR, the
+// shape production pins (an exact proxy peer, not a broad private range).
+func (ts *TestServer) UseExactTrustedProxy(t *testing.T, peerIP, proxyCIDR string) {
+	t.Helper()
+	require.NoError(t, ts.Router.SetTrustedProxies([]string{proxyCIDR}))
+	ts.PeerAddr = peerIP + ":4321"
 }
 
 // ParseJSON parses the response body into the given target.

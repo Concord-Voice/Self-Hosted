@@ -65,12 +65,12 @@ func seedSoftDisconnectedRestrictedMember(
 	t.Helper()
 	sub := newTestSubscriber(ts)
 	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": publicVC,
 		"userId":    target.ID,
 		"username":  target.Username,
 		"timestamp": base.Format(time.RFC3339Nano),
-	}))
+	})
 	require.True(t, voiceParticipantExists(t, ts.DB, publicVC, target.ID), "target must be active in publicVC before move")
 	moveResp := ts.DoRequest(http.MethodPost, voiceEnforcePath(serverID, target.ID, pathMove),
 		map[string]interface{}{"target_channel_id": restrictedVC},
@@ -79,12 +79,12 @@ func seedSoftDisconnectedRestrictedMember(
 	require.True(t, moveTempOverrideExists(t, ts, restrictedVC, target.ID))
 
 	joinedAt := base.Add(time.Second)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": restrictedVC,
 		"userId":    target.ID,
 		"username":  target.Username,
 		"timestamp": joinedAt.Format(time.RFC3339Nano),
-	}))
+	})
 	_, err := ts.DB.Exec(`
 		UPDATE channel_permission_overrides
 		SET granted_at = clock_timestamp() - INTERVAL '2 minutes'
@@ -154,12 +154,12 @@ func TestDismissSoftPresenceServerVCRevokesTempSBACAndIsIdempotent(t *testing.T)
 
 	// Active (disconnected_at IS NULL) user calling /dismiss must never be removed.
 	sub := newTestSubscriber(ts)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": publicVC,
 		"userId":    other.ID,
 		"username":  other.Username,
 		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
-	}))
+	})
 	activeResp := ts.DoRequest(http.MethodPost, pathSoftPresenceDismiss, map[string]interface{}{},
 		testhelpers.AuthHeaders(other.AccessToken))
 	require.Equal(t, http.StatusOK, activeResp.Code)
@@ -285,12 +285,12 @@ func TestSoftPresenceReaperExpiresServerAndDMParticipants(t *testing.T) {
 
 	// Second user is soft-disconnected in publicVC but NOT yet expired.
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	sub.HandleJoined(mustJSON(t, map[string]interface{}{
+	handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 		"channelId": publicVC,
 		"userId":    unexpiredTarget.ID,
 		"username":  unexpiredTarget.Username,
 		"timestamp": now.Add(-4 * time.Second).Format(time.RFC3339Nano),
-	}))
+	})
 	sub.HandleLeft(mustJSON(t, map[string]interface{}{
 		"channelId":      publicVC,
 		"userId":         unexpiredTarget.ID,
@@ -494,12 +494,12 @@ func TestGetVoiceParticipantsIncludesSoftDisconnectedMetadataAndExcludesExpired(
 	now := time.Now().UTC().Truncate(time.Microsecond)
 
 	for i, u := range []testhelpers.TestUser{activeUser, softUser, expiredUser} {
-		sub.HandleJoined(mustJSON(t, map[string]interface{}{
+		handleAdmittedServerJoin(t, ts, sub, map[string]interface{}{
 			"channelId": vc,
 			"userId":    u.ID,
 			"username":  u.Username,
 			"timestamp": now.Add(time.Duration(i-10) * time.Second).Format(time.RFC3339Nano),
-		}))
+		})
 	}
 	sub.HandleLeft(mustJSON(t, map[string]interface{}{
 		"channelId":      vc,

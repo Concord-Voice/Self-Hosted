@@ -51,13 +51,14 @@ const (
 
 // PhoneOperations owns account-bound reservations and their Verify requests.
 type PhoneOperations struct {
-	db           *sql.DB
-	keyring      *Keyring
-	phone        config.PhoneMFAConfig
-	policy       PhonePolicy
-	provider     phoneverify.Provider
-	generationID string
-	limits       *redis.Client
+	db            *sql.DB
+	keyring       *Keyring
+	phone         config.PhoneMFAConfig
+	policy        PhonePolicy
+	provider      phoneverify.Provider
+	generationID  string
+	limits        *redis.Client
+	writeEvidence func(name string, line []byte) error
 }
 
 // PhoneStartRequest carries a candidate contact from authenticated settings.
@@ -132,7 +133,10 @@ func NewPhoneOperationsWithPolicy(
 	if db == nil || keyring == nil || (phone.Available() && (provider == nil || generationID == "" || limits == nil)) {
 		return nil, ErrPhoneMFAUnavailable
 	}
-	return &PhoneOperations{db: db, keyring: keyring, phone: phone, policy: policy, provider: provider, generationID: generationID, limits: limits}, nil
+	return &PhoneOperations{
+		db: db, keyring: keyring, phone: phone, policy: policy, provider: provider,
+		generationID: generationID, limits: limits, writeEvidence: appendPhoneEvidence,
+	}, nil
 }
 
 // PhoneAvailable reports whether this process can attempt phone verification.

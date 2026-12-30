@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -410,7 +409,8 @@ func (tap *lcFenceTap) alive(t *testing.T) {
 func dialChatObserver(t *testing.T, ts *testhelpers.TestServer, srv *httptest.Server, user testhelpers.TestUser, serverID, chatID string) *lcFenceTap {
 	t.Helper()
 	conn, _, err := gorillaWS.DefaultDialer.Dial(
-		"ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token="+url.QueryEscape(user.AccessToken), nil)
+		"ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws",
+		http.Header{"Authorization": []string{"Bearer " + user.AccessToken}})
 	require.NoError(t, err)
 	tap := &lcFenceTap{}
 	t.Cleanup(func() {

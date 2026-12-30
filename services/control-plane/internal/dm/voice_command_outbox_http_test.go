@@ -16,7 +16,7 @@ const (
 	dmOutboxSessionGeneration  = "26230000-0000-4000-8000-000000000011"
 	dmOutboxNodeBootID         = "26230000-0000-4000-8000-000000000012"
 	dmOutboxSocketID           = "dm-outbox-test-socket"
-	dmOutboxUnavailableNATSURL = "nats://127.0.0.1:1"
+	dmOutboxUnavailableNATSURL = "tls://127.0.0.1:1"
 )
 
 func seedDMOutboxSession(t *testing.T, ts *testhelpers.TestServer, convID, userID string) {

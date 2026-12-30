@@ -56,7 +56,7 @@ func TestOwnershipConfirm_ExhaustedMFABudgetDoesNotReservePassword(t *testing.T)
 		require.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
 	}
 
-	require.False(t, ts.Redis.Exists(context.Background(), "login_attempts:"+owner.Email).Val() > 0,
+	require.False(t, ts.Redis.Exists(context.Background(), "login_attempts:uid:"+owner.ID).Val() > 0,
 		"an MFA-budget denial must not reserve an unchecked password guess")
 	login := ts.DoRequest(http.MethodPost, "/api/v1/auth/login", map[string]string{
 		"email": owner.Email, "password": owner.Password,
@@ -139,7 +139,7 @@ func TestOwnershipConfirmStepUpRefusesLockedAccount(t *testing.T) {
 	ts := setupTS(t)
 	owner := ts.CreateTestUser(t, "confirm-locked-owner")
 	serverID := startOwnershipTransfer(t, ts, owner, "confirm-locked")
-	require.NoError(t, ts.Redis.Set(context.Background(), "login_lockout:"+owner.Email, "1", 0).Err())
+	require.NoError(t, ts.Redis.Set(context.Background(), "login_lockout:uid:"+owner.ID, "1", 0).Err())
 
 	w := ts.DoRequest(http.MethodPost, pathServersPrefix+serverID+pathTransferOwnershipConfirm, map[string]interface{}{
 		keyPassword: owner.Password,

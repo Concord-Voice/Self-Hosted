@@ -152,6 +152,7 @@ func buildSoftLockHarness(t *testing.T, ts *testhelpers.TestServer, db *sql.DB, 
 		c.Next()
 	})
 	router.DELETE("/messages/:id", h.DeleteMessage)
+	router.PATCH("/messages/:id", h.UpdateMessage)
 	router.DELETE("/channels/:id/messages", h.PurgeChannel)
 	router.DELETE("/servers/:id/messages", h.PurgeServer)
 
@@ -193,6 +194,11 @@ func (s *softLockHarness) do(t *testing.T, r request) *httptest.ResponseRecorder
 func (s *softLockHarness) deleteMessage(t *testing.T, userID, messageID string, body any) *httptest.ResponseRecorder {
 	t.Helper()
 	return s.do(t, request{method: http.MethodDelete, path: "/messages/" + messageID, userID: userID, body: body})
+}
+
+func (s *softLockHarness) updateMessage(t *testing.T, userID, messageID string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	return s.do(t, request{method: http.MethodPatch, path: "/messages/" + messageID, userID: userID, body: body})
 }
 
 // mintToken mints a password step-up token for userID and purpose, as the

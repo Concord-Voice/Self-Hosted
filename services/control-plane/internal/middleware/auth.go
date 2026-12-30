@@ -19,6 +19,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 )
 
 const (
@@ -122,8 +123,10 @@ func AuthRequired(jwtSecret string, redisClient *redis.Client, db *sql.DB, fence
 		// Writers' credepoch.GuardFamilyTx revalidates this claim under locks.
 		c.Request = c.Request.WithContext(loginfamily.WithAccessIdentity(c.Request.Context(), identity))
 		c.Set("user_id", userID)
+		c.Set("session_id", identity.SID.String())
 		c.Set(JWTClaimsContextKey, claims)
 		c.Set("email_verified", emailVerified)
+		c.Set("has_email", hasEmailFromClaims(claims))
 		c.Next()
 	}
 }
@@ -196,6 +199,9 @@ func TokenCredentialEpoch(c *gin.Context) string {
 // X-Session-ID header — so a socket registered under it can be evicted by
 // DisconnectSession on session revocation.
 func TokenSessionID(c *gin.Context) string {
+	if sid := c.GetString("session_id"); sid != "" {
+		return sid
+	}
 	if claims, ok := c.Get(JWTClaimsContextKey); ok {
 		if m, ok := claims.(jwt.MapClaims); ok {
 			if s, ok := m["sid"].(string); ok {
@@ -522,10 +528,37 @@ func emailVerifiedFromClaims(claims jwt.MapClaims) bool {
 	return true
 }
 
+func hasEmailFromClaims(claims jwt.MapClaims) bool {
+	if he, ok := claims["has_email"].(bool); ok {
+		return he
+	}
+	// Legacy tokens without has_email are treated as having an email (fail-closed).
+	return true
+}
+
 // RequireVerifiedEmail returns a middleware that blocks requests from users
 // whose email has not been verified. Must be applied AFTER AuthRequired.
 func RequireVerifiedEmail() gin.HandlerFunc {
+	return RequireVerifiedEmailForPolicy(config.EmailPolicyRequired)
+}
+
+// RequireVerifiedEmailForPolicy enforces email verification according to the
+// deployment's email policy ("required", "optional", or "disabled").
+// Must be applied AFTER AuthRequired.
+func RequireVerifiedEmailForPolicy(emailPolicy string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if emailPolicy == config.EmailPolicyDisabled {
+			c.Next()
+			return
+		}
+		if emailPolicy == config.EmailPolicyOptional {
+			if he, exists := c.Get("has_email"); exists {
+				if hasEmail, ok := he.(bool); ok && !hasEmail {
+					c.Next()
+					return
+				}
+			}
+		}
 		verified, exists := c.Get("email_verified")
 		v, ok := verified.(bool)
 		if !exists || !ok || !v {

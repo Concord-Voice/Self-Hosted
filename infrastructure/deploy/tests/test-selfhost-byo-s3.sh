@@ -77,7 +77,8 @@ try:
 except ImportError:
     prerequisite("PyYAML is required for packaging checks")
 
-# Reviewed managed/base bytes include the shared-listener opt-out, authenticated
+# Reviewed managed/base bytes include the NATS mTLS/NKey service identities and
+# file-backed certificate mounts, the shared-listener opt-out, authenticated
 # Redis healthcheck and managed runtime, TURN relay bind and public-address mapping,
 # NATS port closure, the dedicated feedback screenshot R2 destination,
 # control-plane GID 10002 secret-file group_add, Redis noeviction for
@@ -86,13 +87,16 @@ except ImportError:
 # the dormant iOS App Attest env mapping (ADR-0010 D17), and the production
 # media-plane restatement of CONTROL_PLANE_URL/JWT_SECRET/PORT for the colours,
 # the control-plane 8080 loopback-only publication (#275), the ten
-# optional control-plane phone MFA environment mappings (#616), and the
-# UPLOAD_MAX_SIZE mapping without a default (#797).
+# optional control-plane phone MFA environment mappings (#616), the
+# UPLOAD_MAX_SIZE mapping without a default (#797), the signup MFA gate and
+# legal/mobile policy URL environment mappings (#110), and the service
+# descriptor / client compatibility floor environment mappings (#112).
+# The base includes broker credentials. Both files pass through the collection limit flag.
 # Keep explicit digests so source
 # changes require baseline review. Snapshot all inputs to detect test-side mutations.
 SOURCE_HASHES = {
-    "docker-compose.yml": "".join(('f3bebb8e', '930ed701', 'f25ff582', 'd0382ba9', '2d768f96', 'e83cb18b', 'f6cff3fe', 'b94d7ee8')),
-    "docker-compose.production.yml": "".join(('328d11b9', '42ad21b4', '0f6e5f7a', 'eca20c67', '111093d6', 'a7c0f362', 'e8d385c1', '4f50392f')),
+    "docker-compose.yml": "".join(('e6e60e89', 'e726e1ee', '2221e29a', 'c1bfe9d4', 'd4a48dbf', '75d29db8', 'de87b5b4', '31ba6616')),
+    "docker-compose.production.yml": "".join(('1e0088e6', '32cbb58c', '4389d376', 'df325782', '48a023ec', '21897205', 'e381832b', 'e0ca3613')),
 }
 SOURCE_FILES = tuple(SOURCE_HASHES) + ("docker-compose.selfhost.yml",)
 if not check("all shared Compose source inputs are available",
@@ -140,6 +144,14 @@ SYNTHETIC = {
     "CONTROL_PLANE_REPLICA_COUNT": "1",
     "ACTIVITY_HISTORY_OPERATOR_NAME": "",
     "ACTIVITY_HISTORY_PRIVACY_POLICY_URL": "",
+    "NATS_CERTS_DIR": "/synthetic/nats-certs",
+    "NATS_CONTROL_PLANE_NKEY_PUBLIC": "synthetic-control-plane-public-nkey",
+    "NATS_CONTROL_PLANE_NKEY_SEED": "synthetic-control-plane-nkey-seed",
+    "NATS_MEDIA_PLANE_NKEY_PUBLIC": "synthetic-media-plane-public-nkey",
+    "NATS_MEDIA_PLANE_NKEY_SEED": "synthetic-media-plane-nkey-seed",
+    "NATS_OPS_AGENT_NKEY_PUBLIC": "synthetic-ops-agent-public-nkey",
+    "NATS_OPS_AGENT_NKEY_SEED": "synthetic-ops-agent-nkey-seed",
+    "BUS_MAC_KEYRING": "synthetic:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 }
 
 

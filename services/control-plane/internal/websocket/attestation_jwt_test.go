@@ -39,17 +39,20 @@ func TestJWTWebSocketAttestationOnlyOnFallback(t *testing.T) {
 		c.Request.Header = headers
 		return c, out
 	}
-	jwtPath := wsTokenPath + access.token
-	missing, missingOut := request(jwtPath, http.Header{"X-Session-Id": []string{access.sid.String()}})
+	missing, missingOut := request(wsPath, http.Header{
+		"Authorization": []string{"Bearer " + access.token},
+		"X-Session-Id":  []string{access.sid.String()},
+	})
 	h.HandleWebSocket(missing)
 	require.Equal(t, http.StatusForbidden, missingOut.Code)
 	require.Contains(t, missingOut.Body.String(), string(attestation.ErrMissing))
 
-	record := attestation.TokenRecord{Token: "proof", Version: "desktop-v1", UserID: attestation.HashUserID(userID.String()), IssuedAt: time.Now()}
+	record := attestation.TokenRecord{Token: "proof", Version: "desktop-v1", Platform: attestation.PlatformWeb, UserID: attestation.HashUserID(userID.String()), IssuedAt: time.Now()}
 	raw, err := json.Marshal(record)
 	require.NoError(t, err)
-	require.NoError(t, rdb.Set(context.Background(), "attestation:"+access.sid.String()+":web", raw, time.Minute).Err())
-	bad, badOut := request(jwtPath, http.Header{
+	require.NoError(t, rdb.Set(context.Background(), attestation.TokenKey(access.sid.String()), raw, time.Minute).Err())
+	bad, badOut := request(wsPath, http.Header{
+		"Authorization":       []string{"Bearer " + access.token},
 		"X-Attestation-Token": []string{"wrong"},
 		"X-Session-Id":        []string{access.sid.String()},
 	})
@@ -57,7 +60,8 @@ func TestJWTWebSocketAttestationOnlyOnFallback(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, badOut.Code)
 	require.Contains(t, badOut.Body.String(), string(attestation.ErrInvalid))
 
-	good, goodOut := request(jwtPath, http.Header{
+	good, goodOut := request(wsPath, http.Header{
+		"Authorization":       []string{"Bearer " + access.token},
 		"X-Attestation-Token": []string{"proof"},
 		"X-Session-Id":        []string{access.sid.String()},
 	})
@@ -86,15 +90,16 @@ func TestJWTWebSocketAttestationRejectsDifferentSessionOfSameUser(t *testing.T) 
 	userID := dbtest.CreateUser(t, db)
 	access := admissionCanonicalAccess(t, db, userID)
 	other := admissionCanonicalAccess(t, db, userID)
-	record := attestation.TokenRecord{Token: "proof", Version: "desktop-v1", UserID: attestation.HashUserID(userID.String()), IssuedAt: time.Now()}
+	record := attestation.TokenRecord{Token: "proof", Version: "desktop-v1", Platform: attestation.PlatformWeb, UserID: attestation.HashUserID(userID.String()), IssuedAt: time.Now()}
 	raw, err := json.Marshal(record)
 	require.NoError(t, err)
-	require.NoError(t, rdb.Set(context.Background(), "attestation:"+other.sid.String()+":web", raw, time.Minute).Err())
+	require.NoError(t, rdb.Set(context.Background(), attestation.TokenKey(other.sid.String()), raw, time.Minute).Err())
 	h := NewHandler(nil, db, rdb, testJWTSecret, nil, nil, nil)
 	h.SetAttestation(true, logger.NewWithWriter(io.Discard))
 	out := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(out)
-	c.Request = httptest.NewRequest(http.MethodGet, wsTokenPath+access.token, nil)
+	c.Request = httptest.NewRequest(http.MethodGet, wsPath, nil)
+	c.Request.Header.Set("Authorization", "Bearer "+access.token)
 	c.Request.Header.Set("X-Session-ID", other.sid.String())
 	c.Request.Header.Set("X-Attestation-Token", "proof")
 	h.HandleWebSocket(c)
@@ -108,10 +113,10 @@ func TestWSTicketRejectsAttestationFromDifferentSession(t *testing.T) {
 	userID := dbtest.CreateUser(t, db)
 	access := admissionCanonicalAccess(t, db, userID)
 	other := admissionCanonicalAccess(t, db, userID)
-	record := attestation.TokenRecord{Token: "proof", Version: "desktop-v1", UserID: attestation.HashUserID(userID.String()), IssuedAt: time.Now()}
+	record := attestation.TokenRecord{Token: "proof", Version: "desktop-v1", Platform: attestation.PlatformWeb, UserID: attestation.HashUserID(userID.String()), IssuedAt: time.Now()}
 	raw, err := json.Marshal(record)
 	require.NoError(t, err)
-	require.NoError(t, rdb.Set(context.Background(), "attestation:"+other.sid.String()+":web", raw, time.Minute).Err())
+	require.NoError(t, rdb.Set(context.Background(), attestation.TokenKey(other.sid.String()), raw, time.Minute).Err())
 	router := gin.New()
 	router.POST("/ticket", middleware.AuthRequired(testJWTSecret, rdb, db, nil),
 		middleware.RequireSessionHeaderMatchesToken(),
@@ -139,7 +144,8 @@ func TestJWTWebSocketAttestationRedisFailureIs503(t *testing.T) {
 	h.SetAttestation(true, logger.NewWithWriter(io.Discard))
 	out := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(out)
-	c.Request = httptest.NewRequest(http.MethodGet, wsTokenPath+access.token, nil)
+	c.Request = httptest.NewRequest(http.MethodGet, wsPath, nil)
+	c.Request.Header.Set("Authorization", "Bearer "+access.token)
 	c.Request.Header.Set("X-Session-ID", access.sid.String())
 	c.Request.Header.Set("X-Attestation-Token", "proof")
 	h.HandleWebSocket(c)
@@ -154,17 +160,18 @@ func TestJWTWebSocketAttestationValidProofUpgrades(t *testing.T) {
 	go hub.Run()
 	userID := dbtest.CreateUser(t, db)
 	access := admissionCanonicalAccess(t, db, userID)
-	record := attestation.TokenRecord{Token: "proof", Version: "desktop-v1", UserID: attestation.HashUserID(userID.String()), IssuedAt: time.Now()}
+	record := attestation.TokenRecord{Token: "proof", Version: "desktop-v1", Platform: attestation.PlatformWeb, UserID: attestation.HashUserID(userID.String()), IssuedAt: time.Now()}
 	raw, err := json.Marshal(record)
 	require.NoError(t, err)
-	require.NoError(t, rdb.Set(context.Background(), "attestation:"+access.sid.String()+":web", raw, time.Minute).Err())
+	require.NoError(t, rdb.Set(context.Background(), attestation.TokenKey(access.sid.String()), raw, time.Minute).Err())
 	h := NewHandler(hub, db, rdb, testJWTSecret, []string{"*"}, nil, nil)
 	h.SetAttestation(true, logger.NewWithWriter(io.Discard))
 	server := setupWSTestServer(t, h, hub)
 	headers := http.Header{}
+	headers.Set("Authorization", "Bearer "+access.token)
 	headers.Set("X-Attestation-Token", "proof")
 	headers.Set("X-Session-ID", access.sid.String())
-	conn, response, err := gorillaWS.DefaultDialer.Dial("ws"+server.URL[4:]+wsTokenPath+access.token, headers)
+	conn, response, err := gorillaWS.DefaultDialer.Dial("ws"+server.URL[4:]+wsPath, headers)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusSwitchingProtocols, response.StatusCode)
 	require.Eventually(t, func() bool {

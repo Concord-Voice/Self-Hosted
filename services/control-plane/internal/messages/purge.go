@@ -952,17 +952,13 @@ func purgeEnrollmentDenial(ctx context.Context, q stepup.RowQuerier, serverID, c
 // purgeViewAllowed is purge's visibility boundary: you cannot purge what you
 // cannot see.
 func purgeViewAllowed(perms rbac.Permission, channelType string) bool {
-	switch channelType {
-	case "":
+	if channelType == "" {
 		// A channel-less server has no text/voice scope to privilege. Requiring
 		// either view bit keeps the same visibility boundary without inventing a
 		// text-only scope that rejects a voice-only moderator.
 		return perms.Has(rbac.PermViewTextChannels) || perms.Has(rbac.PermViewVoiceChannels)
-	case "voice":
-		return perms.Has(rbac.PermViewVoiceChannels)
-	default:
-		return perms.Has(rbac.PermViewTextChannels)
 	}
+	return rbac.CanViewChannel(perms, channelType)
 }
 
 func purgeAuthorForPermissions(perms rbac.Permission, userID, channelType string, target *string) (*string, bool) {
@@ -1158,7 +1154,7 @@ func (h *Handler) refuseSelfPurge(c *gin.Context, o selfPurgeOutcome) bool {
 	}
 	// The admission transaction has rolled back by the time Run returns.
 	h.refundBusyStepUp(c.Request.Context(), a.err, a)
-	if len(a.d1) > 0 {
+	if len(a.d1) > 0 && (a.enforcing || isPurgeAuthorityRefusal(a.err)) {
 		h.respondD1AdmissionError(c, a.err, a.forbidden, a.notFound)
 		return true
 	}
@@ -1166,19 +1162,32 @@ func (h *Handler) refuseSelfPurge(c *gin.Context, o selfPurgeOutcome) bool {
 	return true
 }
 
+// isPurgeAuthorityRefusal reports whether err is a batch authority refusal
+// that must keep its plain 403 body even on a non-enforcing server.
+func isPurgeAuthorityRefusal(err error) bool {
+	return errors.Is(err, errPurgeAuthorityChanged) ||
+		errors.Is(err, errPurgeMemberTimedOut) ||
+		errors.Is(err, errPurgeNSFWAccessRequired)
+}
+
 // respondD1AdmissionError answers the admission of a plan with a D1 spec
 // (#3454 A-3.4): its authority check's refusals as that check's batch refusal
-// with nothing deleted is answered (a timed-out member, the route's 403), then
-// the gate's plain seam body through mfaenforce.WriteError — no
-// delete_rate_limited and no Retry-After, because waiting lifts nothing — and
-// anything else as the route's 500. An actor whose authority the check
-// refused never sees mfa_required (I7).
+// with nothing deleted is answered (a timed-out member, NSFW access required,
+// the route's 403), then the gate's plain seam body through
+// mfaenforce.WriteError — no delete_rate_limited and no Retry-After, because
+// waiting lifts nothing — and anything else as the route's 500. An actor whose
+// authority the check refused never sees mfa_required (I7).
 func (h *Handler) respondD1AdmissionError(c *gin.Context, err error, forbidden, notFound string) {
 	switch {
 	case errors.Is(err, errPurgeAuthorityChanged):
 		c.JSON(http.StatusForbidden, gin.H{"error": forbidden})
 	case errors.Is(err, errPurgeMemberTimedOut):
 		writeMemberTimedOut(c)
+	case errors.Is(err, errPurgeNSFWAccessRequired):
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "NSFW access is required for this channel",
+			"code":  "nsfw_access_required",
+		})
 	case mfaenforce.IsGateError(err):
 		mfaenforce.WriteError(c, h.log, err, func(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": notFound})
@@ -1206,7 +1215,9 @@ func (h *Handler) settleSelfPurge(ctx context.Context, o selfPurgeOutcome, runEr
 
 // fence limits the actor's own delete specs to the counted victims, so a
 // message sent after the count is not deleted uncounted (review of #3509).
-// Specs for other authors are never counted, so they are left as they are.
+// All-author specs (Author == nil) fence only rows authored by userID so other
+// authors' rows (and anonymized NULL user_id rows) are unaffected. Explicit
+// other-author specs are never counted and left as they are.
 func (o selfPurgeOutcome) fence(deletes []purge.DeleteSpec, userID string) []purge.DeleteSpec {
 	if o.victims == nil {
 		return deletes
@@ -1216,6 +1227,10 @@ func (o selfPurgeOutcome) fence(deletes []purge.DeleteSpec, userID string) []pur
 	for i := range fenced {
 		if isSelfSpec(fenced[i], userID) {
 			fenced[i].OnlyIDs = o.victims
+		} else if fenced[i].Author == nil {
+			actor := userID
+			fenced[i].SelfFenceAuthor = &actor
+			fenced[i].SelfFenceIDs = o.victims
 		}
 	}
 	return fenced
@@ -1224,6 +1239,12 @@ func (o selfPurgeOutcome) fence(deletes []purge.DeleteSpec, userID string) []pur
 // isSelfSpec reports whether a delete spec's resolved author is the actor.
 func isSelfSpec(ds purge.DeleteSpec, userID string) bool {
 	return ds.Author != nil && *ds.Author == userID
+}
+
+// includesSelfSpec reports whether a delete spec can delete rows authored by
+// the actor: either an explicit self spec or an all-author spec (Author == nil).
+func includesSelfSpec(ds purge.DeleteSpec, userID string) bool {
+	return ds.Author == nil || *ds.Author == userID
 }
 
 // gateSelfPurge is the delete-rate soft-lock for a channel or server purge
@@ -1256,7 +1277,7 @@ func isSelfSpec(ds purge.DeleteSpec, userID string) bool {
 func (h *Handler) gateSelfPurge(ctx context.Context, c *gin.Context, p selfPurge) (selfPurgeOutcome, bool) {
 	own := make([]string, 0, len(p.deletes))
 	for _, ds := range p.deletes {
-		if isSelfSpec(ds, p.userID) {
+		if includesSelfSpec(ds, p.userID) {
 			own = append(own, ds.ScopeID)
 		}
 	}

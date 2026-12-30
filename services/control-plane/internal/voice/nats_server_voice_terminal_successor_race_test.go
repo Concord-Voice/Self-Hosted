@@ -15,6 +15,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/erasuretest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voice"
 	concordws "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
@@ -83,6 +84,18 @@ func (c *blockingServerVoiceTerminalPermissionChecker) HasChannelPermissionsUnca
 	return true, nil
 }
 
+// A failed assertion must release the delivery worker before hub shutdown.
+func newBlockingTerminalChecker(t *testing.T) (*blockingServerVoiceTerminalPermissionChecker, func()) {
+	t.Helper()
+	checker := &blockingServerVoiceTerminalPermissionChecker{
+		checked: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(checker.release) })
+	t.Cleanup(release)
+	return checker, release
+}
+
 func TestServerVoiceTerminalOutbox_OrdinaryLeaveInvalidatesAdmission(t *testing.T) {
 	ts := testhelpers.SetupTestServer(t)
 	suffix := uuid.NewString()[:8]
@@ -96,10 +109,7 @@ func TestServerVoiceTerminalOutbox_OrdinaryLeaveInvalidatesAdmission(t *testing.
 	insertServerVoiceTerminalOutbox(t, ts.DB, uuid.MustParse(channelID), uuid.MustParse(user.ID), uuid.MustParse(serverID), op)
 
 	hub, baseURL := newVoiceReplicaHub(t, ts)
-	checker := &blockingServerVoiceTerminalPermissionChecker{
-		checked: make(chan struct{}),
-		release: make(chan struct{}),
-	}
+	checker, releaseCheck := newBlockingTerminalChecker(t)
 	hub.SetChannelPermissionChecker(checker)
 	conn := connectVoiceWireClientAtURL(t, ts, hub, baseURL, viewer)
 	require.NoError(t, conn.WriteJSON(map[string]interface{}{
@@ -119,13 +129,14 @@ func TestServerVoiceTerminalOutbox_OrdinaryLeaveInvalidatesAdmission(t *testing.
 	}
 
 	insertVoiceParticipant(t, ts.DB, channelID, user.ID)
+	receivedAt := time.Now().UTC()
 	applied, err := sub.DeleteServerVoiceParticipantForTest(
-		context.Background(), uuid.MustParse(serverID), uuid.MustParse(channelID),
-		uuid.MustParse(user.ID), time.Now().UTC(),
+		voice.WithLifecycleOriginForTest(context.Background(), voice.TestMediaBootID, receivedAt),
+		uuid.MustParse(serverID), uuid.MustParse(channelID), uuid.MustParse(user.ID), receivedAt,
 	)
 	require.NoError(t, err)
 	require.True(t, applied)
-	close(checker.release)
+	releaseCheck()
 
 	envelope := waitForVoiceWireType(t, conn, "voice_state_update")
 	require.Equal(t, "left", envelope.Data["action"])
@@ -158,10 +169,7 @@ func TestServerVoiceTerminalOutbox_SuccessorJoinDuringAdmissionSuppressesLeave(t
 	insertServerVoiceTerminalOutbox(t, ts.DB, uuid.MustParse(channelID), uuid.MustParse(user.ID), uuid.MustParse(serverID), op)
 
 	hub, baseURL := newVoiceReplicaHub(t, ts)
-	checker := &blockingServerVoiceTerminalPermissionChecker{
-		checked: make(chan struct{}),
-		release: make(chan struct{}),
-	}
+	checker, releaseCheck := newBlockingTerminalChecker(t)
 	hub.SetChannelPermissionChecker(checker)
 	conn := connectVoiceWireClientAtURL(t, ts, hub, baseURL, viewer)
 	require.NoError(t, conn.WriteJSON(map[string]interface{}{
@@ -188,7 +196,7 @@ func TestServerVoiceTerminalOutbox_SuccessorJoinDuringAdmissionSuppressesLeave(t
 		"userIds":   []string{user.ID},
 		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
 	}))
-	close(checker.release)
+	releaseCheck()
 
 	require.Eventually(t, func() bool {
 		var count int
@@ -218,10 +226,7 @@ func TestServerVoiceTerminalOutbox_PostMutationSuccessorCannotAdmitLeave(t *test
 	insertServerVoiceTerminalOutbox(t, ts.DB, uuid.MustParse(channelID), uuid.MustParse(user.ID), uuid.MustParse(serverID), op)
 
 	hub, baseURL := newVoiceReplicaHub(t, ts)
-	checker := &blockingServerVoiceTerminalPermissionChecker{
-		checked: make(chan struct{}),
-		release: make(chan struct{}),
-	}
+	checker, releaseCheck := newBlockingTerminalChecker(t)
 	hub.SetChannelPermissionChecker(checker)
 	conn := connectVoiceWireClientAtURL(t, ts, hub, baseURL, viewer)
 	require.NoError(t, conn.WriteJSON(map[string]interface{}{
@@ -262,7 +267,7 @@ func TestServerVoiceTerminalOutbox_PostMutationSuccessorCannotAdmitLeave(t *test
 		t.Fatal("successor heartbeat did not reach postmutation Rich Presence")
 	}
 
-	close(checker.release)
+	releaseCheck()
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(300*time.Millisecond)))
 	for {
 		var envelope voiceWireEnvelope
@@ -305,10 +310,7 @@ func TestServerVoiceTerminalOutbox_RemoteErasureClearInvalidatesAdmission(t *tes
 	insertServerVoiceTerminalOutbox(t, ts.DB, uuid.MustParse(channelID), uuid.MustParse(erasedUser.ID), uuid.MustParse(serverID), op)
 
 	hubA, baseURL := newVoiceReplicaHub(t, ts)
-	checker := &blockingServerVoiceTerminalPermissionChecker{
-		checked: make(chan struct{}),
-		release: make(chan struct{}),
-	}
+	checker, releaseCheck := newBlockingTerminalChecker(t)
 	hubA.SetChannelPermissionChecker(checker)
 	conn := connectVoiceWireClientAtURL(t, ts, hubA, baseURL, viewer)
 	require.NoError(t, conn.WriteJSON(map[string]interface{}{
@@ -340,7 +342,7 @@ func TestServerVoiceTerminalOutbox_RemoteErasureClearInvalidatesAdmission(t *tes
 	})
 	require.NoError(t, err)
 	subA.HandlePresenceErasureClearedForTest(clearEvent)
-	close(checker.release)
+	releaseCheck()
 
 	require.Eventually(t, func() bool {
 		var count int

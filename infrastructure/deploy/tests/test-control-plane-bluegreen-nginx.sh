@@ -216,6 +216,7 @@ build_conf() {
     log_format timed_ws '[$time_local] "$request_method $uri $server_protocol" $status';
     limit_req_zone $source_addr_bucket zone=ws_handshake:1m rate=20r/s;
     limit_req_zone $source_addr_bucket zone=api:1m rate=1000000r/s;
+    limit_req_zone $source_addr_bucket zone=api_preflight:1m rate=1000000r/s;
 NGINX
     printf '%s\n' "$UPGRADE_MAP" "$CONNECTION_MAP" "$upstream"
     printf '    server {\n        listen 127.0.0.1:%s;\n' "$LISTEN_PORT"

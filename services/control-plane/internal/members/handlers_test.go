@@ -39,65 +39,6 @@ func TestListMembersNotMember(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, w.Code)
 }
 
-// --- Add Member ---
-
-func TestAddMemberAsOwner(t *testing.T) {
-	ts := setupTS(t)
-	owner := ts.CreateTestUser(t, "addowner")
-	newMember := ts.CreateTestUser(t, "addmember")
-	serverID := ts.CreateTestServer(t, owner.ID, "Add Member Server")
-
-	w := ts.DoRequest("POST", "/api/v1/servers/"+serverID+"/members", map[string]interface{}{
-		"user_id": newMember.ID,
-	}, testhelpers.AuthHeaders(owner.AccessToken))
-
-	assert.Equal(t, http.StatusCreated, w.Code)
-}
-
-func TestAddMemberAsAdmin(t *testing.T) {
-	ts := setupTS(t)
-	owner := ts.CreateTestUser(t, "addadminown")
-	admin := ts.CreateTestUser(t, "addadmin")
-	newMember := ts.CreateTestUser(t, "addadminmem")
-	serverID := ts.CreateTestServer(t, owner.ID, "Admin Add Server")
-	ts.AddMemberToServer(t, serverID, admin.ID, "admin")
-
-	w := ts.DoRequest("POST", "/api/v1/servers/"+serverID+"/members", map[string]interface{}{
-		"user_id": newMember.ID,
-	}, testhelpers.AuthHeaders(admin.AccessToken))
-
-	assert.Equal(t, http.StatusCreated, w.Code)
-}
-
-func TestAddMemberAsMemberForbidden(t *testing.T) {
-	ts := setupTS(t)
-	owner := ts.CreateTestUser(t, "addmemown")
-	member := ts.CreateTestUser(t, "addmem1")
-	newMember := ts.CreateTestUser(t, "addmem2")
-	serverID := ts.CreateTestServer(t, owner.ID, "Member Add Server")
-	ts.AddMemberToServer(t, serverID, member.ID, "member")
-
-	w := ts.DoRequest("POST", "/api/v1/servers/"+serverID+"/members", map[string]interface{}{
-		"user_id": newMember.ID,
-	}, testhelpers.AuthHeaders(member.AccessToken))
-
-	assert.Equal(t, http.StatusForbidden, w.Code)
-}
-
-func TestAddMemberAlreadyMember(t *testing.T) {
-	ts := setupTS(t)
-	owner := ts.CreateTestUser(t, "dupmemown")
-	member := ts.CreateTestUser(t, "dupmem")
-	serverID := ts.CreateTestServer(t, owner.ID, "Dup Member Server")
-	ts.AddMemberToServer(t, serverID, member.ID, "member")
-
-	w := ts.DoRequest("POST", "/api/v1/servers/"+serverID+"/members", map[string]interface{}{
-		"user_id": member.ID,
-	}, testhelpers.AuthHeaders(owner.AccessToken))
-
-	assert.Equal(t, http.StatusConflict, w.Code)
-}
-
 // --- Update Member Role ---
 
 func TestUpdateMemberChangeRole(t *testing.T) {

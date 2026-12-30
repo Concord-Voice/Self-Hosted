@@ -3,6 +3,7 @@ package mfa_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -50,13 +51,35 @@ func TestPhoneRefusedFirstSendFreesTheNumber(t *testing.T) {
 	provider := &refusingPhoneDelivery{refusal: landline}
 	provider.sid = "VE0123456789abcdef0123456789abcdef"
 	ts, engine, request, ctx := newDispatchContractFixture(t, provider)
+	var evidenceName string
+	var evidenceLine []byte
+	mfa.SetPhoneEvidenceWriterForTest(engine, func(name string, line []byte) error {
+		evidenceName, evidenceLine = name, append([]byte(nil), line...)
+		return nil
+	})
 	_, err := engine.StartEnrollment(ctx, request)
 	var rejection *phoneverify.Rejection
 	require.ErrorAs(t, err, &rejection)
 	assert.Equal(t, phoneverify.ReasonNumberUnsupported, rejection.Reason)
-	assert.Contains(t, logs.String(), "provider_code=60205")
+	assert.Contains(t, logs.String(), "failure_class=phone_provider_rejected")
+	assert.NotContains(t, logs.String(), "reason=")
+	assert.NotContains(t, logs.String(), "provider_code=")
+	assert.NotContains(t, logs.String(), "route=")
 	assert.NotContains(t, logs.String(), request.Phone)
 	assert.NotContains(t, logs.String(), request.UserID)
+	assert.Equal(t, "phone-refusal.jsonl", evidenceName)
+	var proof map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(evidenceLine, &proof))
+	assert.Len(t, proof, 5, "restricted diagnostic has an allowlisted schema only")
+	assert.Contains(t, proof, "time")
+	assert.NotContains(t, string(evidenceLine), provider.sid)
+	assert.NotContains(t, logs.String(), "60205")
+	assert.JSONEq(t, `"phone_provider_rejected"`, string(proof["failure_class"]))
+	assert.JSONEq(t, `"phone_number_unsupported"`, string(proof["reason"]))
+	assert.JSONEq(t, `60205`, string(proof["provider_code"]))
+	assert.JSONEq(t, `"text"`, string(proof["route"]))
+	assert.NotContains(t, string(evidenceLine), request.Phone)
+	assert.NotContains(t, string(evidenceLine), request.UserID)
 
 	gate, err := phonedispatch.Status(t.Context(), ts.DB)
 	require.NoError(t, err)
@@ -262,8 +285,14 @@ func TestPhoneRefusalThatCannotBeRecordedKeepsTheFence(t *testing.T) {
 			require.NoError(t, ts.DB.QueryRow(`SELECT safe_reuse_after > clock_timestamp()+interval '1 hour'
 				FROM phone_mfa_destination_claims`).Scan(&fenced))
 			assert.True(t, fenced)
-			assert.Contains(t, logs.String(), "provider_code=60205", "the refusal is logged even when it cannot be recorded")
+			assert.Contains(t, logs.String(), "failure_class=phone_provider_rejected", "the refusal is logged even when it cannot be recorded")
+			assert.NotContains(t, logs.String(), "reason=")
+			assert.NotContains(t, logs.String(), "provider_code=")
+			assert.NotContains(t, logs.String(), "route=")
 			assert.Equal(t, name != "revoked during the send", strings.Contains(logs.String(), "phone_dispatch_cancel_commit"))
+			assert.NotContains(t, logs.String(), request.Phone)
+			assert.NotContains(t, logs.String(), request.UserID)
+			assert.NotContains(t, logs.String(), "error=", "cancellation diagnostics must stay within the closed failure class")
 		})
 	}
 }

@@ -94,7 +94,7 @@ func TestErasureChannelDeletedBroadcaster(t *testing.T) {
 	t.Run("a malformed server id is logged and dropped", func(t *testing.T) {
 		log, out := erasureLogger(true)
 
-		erasureChannelDeletedBroadcaster(runningHub(t, nil), log)("not-a-uuid", uuid.NewString())
+		erasureChannelDeletedBroadcaster(runningHub(t, nil), log)("not-a-uuid", uuid.NewString(), nil)
 
 		assert.Contains(t, out.String(), "invalid deleted channel server")
 	})
@@ -102,14 +102,30 @@ func TestErasureChannelDeletedBroadcaster(t *testing.T) {
 	t.Run("a malformed server id with no logger does not panic", func(t *testing.T) {
 		broadcast := erasureChannelDeletedBroadcaster(runningHub(t, nil), nil)
 
-		assert.NotPanics(t, func() { broadcast("not-a-uuid", uuid.NewString()) })
+		assert.NotPanics(t, func() { broadcast("not-a-uuid", uuid.NewString(), nil) })
 	})
 
-	t.Run("a valid server id is queued for the server's subscribers", func(t *testing.T) {
+	t.Run("a malformed channel id is logged and dropped", func(t *testing.T) {
+		log, out := erasureLogger(true)
+
+		erasureChannelDeletedBroadcaster(runningHub(t, nil), log)(uuid.NewString(), "not-a-uuid", nil)
+
+		assert.Contains(t, out.String(), "invalid deleted channel id")
+	})
+
+	t.Run("empty or invalid viewer ids are dropped without delivery", func(t *testing.T) {
+		log, out := erasureLogger(true)
+
+		erasureChannelDeletedBroadcaster(runningHub(t, nil), log)(uuid.NewString(), uuid.NewString(), []string{"bad", uuid.Nil.String()})
+
+		assert.Empty(t, out.String())
+	})
+
+	t.Run("a valid server id is queued for snapshot viewers", func(t *testing.T) {
 		log, out := erasureLogger(true)
 		broadcast := erasureChannelDeletedBroadcaster(runningHub(t, nil), log)
 
-		assert.NotPanics(t, func() { broadcast(uuid.NewString(), uuid.NewString()) })
+		assert.NotPanics(t, func() { broadcast(uuid.NewString(), uuid.NewString(), []string{uuid.NewString()}) })
 		assert.Empty(t, out.String(), "a well-formed event logs nothing")
 	})
 }

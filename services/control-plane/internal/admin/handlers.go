@@ -23,6 +23,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/mfa"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
@@ -75,16 +76,17 @@ var adminWebAuthnUserHandle = []byte("admin-user-handle")
 //
 //nolint:revive // Admin* package; Handler is the conventional name (no stutter — admin.Handler).
 type Handler struct {
-	repo     *AdminRepo
-	audit    *AuditLog
-	sessions *SessionStore
-	lockout  *Lockout
-	enroll   *EnrollmentStore
-	webauthn *mfa.WebAuthnService
-	redis    *redis.Client
-	cfg      *config.Config
-	log      *logger.Logger
-	server   *ServerArea
+	repo           *AdminRepo
+	audit          *AuditLog
+	sessions       *SessionStore
+	lockout        *Lockout
+	enroll         *EnrollmentStore
+	webauthn       *mfa.WebAuthnService
+	redis          *redis.Client
+	cfg            *config.Config
+	log            *logger.Logger
+	server         *ServerArea
+	serviceInvites *serviceinvites.Service
 
 	// dummyPasswordHash is a throwaway Argon2id hash verified against when the
 	// requested username does not exist, so the password step takes the same time
@@ -186,6 +188,15 @@ const maxCredentialBodyBytes = 8 << 10
 // attacker from distinguishing "no such admin" from "wrong password".
 var genericAuthError = gin.H{"error": "authentication failed"}
 
+// Sign-in failures can contain the submitted identifier or authenticator data.
+// Report a dependency fault separately from the authoritative audit outcome.
+func (h *Handler) loginDependencyFailed(ctx context.Context) {
+	h.audit.securityEventEmitter().Emit(ctx, securityevent.Event{
+		EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+		Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable,
+	})
+}
+
 // PasswordLogin handles step 1 of admin login: verify the password (constant
 // time, enumeration-safe), and on success begin a WebAuthn assertion ceremony
 // whose SessionData is stashed under an opaque handle. The guess is counted, and
@@ -221,7 +232,9 @@ func (h *Handler) PasswordLogin(c *gin.Context) {
 		verifyHash = admin.PasswordHash
 	}
 	ok, verifyErr := auth.VerifyPassword(req.Password, verifyHash)
-	h.logVerifyFault(verifyErr, EventLoginFailure)
+	if verifyErr != nil {
+		h.loginDependencyFailed(ctx)
+	}
 
 	// Treat unknown user, disabled admin, verify error, or mismatch identically.
 	if lookupErr != nil || admin == nil || verifyErr != nil || !ok || admin.Status != StatusActive {
@@ -234,7 +247,7 @@ func (h *Handler) PasswordLogin(c *gin.Context) {
 	// registered credentials.
 	user, err := h.webAuthnUserForAdmin(ctx, admin.ID)
 	if err != nil {
-		h.log.Error("admin webauthn user build failed", "error", err)
+		h.loginDependencyFailed(ctx)
 		// A configured admin with no/unreadable credentials cannot 2FA; fail closed
 		// without leaking the cause.
 		h.failPassword(ctx, req.Username, ip, EventLoginFailure)
@@ -243,7 +256,7 @@ func (h *Handler) PasswordLogin(c *gin.Context) {
 	}
 	assertion, session, err := h.webauthn.BeginLogin(user, webauthn.WithUserVerification(protocol.VerificationRequired))
 	if err != nil {
-		h.log.Error("admin begin login failed", "error", err)
+		h.loginDependencyFailed(ctx)
 		h.failPassword(ctx, req.Username, ip, EventLoginFailure)
 		c.JSON(http.StatusUnauthorized, genericAuthError)
 		return
@@ -256,7 +269,7 @@ func (h *Handler) PasswordLogin(c *gin.Context) {
 		Session:  *session,
 	})
 	if err != nil {
-		h.log.Error("admin store login challenge failed", "error", err)
+		h.loginDependencyFailed(ctx)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": msgInternalError})
 		return
 	}
@@ -301,7 +314,7 @@ func (h *Handler) WebAuthnLogin(c *gin.Context) {
 	// not a guessing surface: only a counted password step issues one.
 	locked, lerr := h.lockout.IsLocked(ctx, challenge.Username, ip)
 	if lerr != nil {
-		h.log.Error(logLockoutCheckFailed, "event", EventLoginFailure)
+		h.loginDependencyFailed(ctx)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": msgInternalError})
 		return
 	}
@@ -313,7 +326,7 @@ func (h *Handler) WebAuthnLogin(c *gin.Context) {
 
 	user, err := h.webAuthnUserForAdmin(ctx, challenge.AdminID)
 	if err != nil {
-		h.log.Error("admin webauthn user build failed", "error", err)
+		h.loginDependencyFailed(ctx)
 		h.auditFailure(ctx, challenge.Username, EventLoginFailure)
 		c.JSON(http.StatusUnauthorized, genericAuthError)
 		return
@@ -321,13 +334,16 @@ func (h *Handler) WebAuthnLogin(c *gin.Context) {
 
 	cred, err := h.webauthn.FinishLoginWithBytes(user, challenge.Session, []byte(req.Assertion))
 	if err != nil {
-		h.log.Warn("admin webauthn assertion rejected", "error", err)
 		h.auditFailure(ctx, challenge.Username, EventLoginFailure)
 		c.JSON(http.StatusUnauthorized, genericAuthError)
 		return
 	}
 	if cred.Authenticator.CloneWarning {
-		h.log.Warn("admin webauthn clone warning")
+		h.audit.securityEventEmitter().Emit(ctx, securityevent.Event{
+			EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeDenied,
+			Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonChallengeInvalid,
+			AuthMethod: securityevent.AuthWebAuthn,
+		})
 		h.auditFailure(ctx, challenge.Username, EventLoginFailure)
 		c.JSON(http.StatusUnauthorized, genericAuthError)
 		return
@@ -344,12 +360,11 @@ func (h *Handler) WebAuthnLogin(c *gin.Context) {
 	sid, err := h.repo.FinalizeWebAuthnLogin(ctx, h.sessions, challenge.AdminID, cred.ID, int64(cred.Authenticator.SignCount))
 	if err != nil {
 		if errors.Is(err, ErrAdminAuthenticationStateChanged) {
-			h.log.Warn("admin login state changed during ceremony", "event", EventLoginFailure)
 			h.auditFailure(ctx, challenge.Username, EventLoginFailure)
 			c.JSON(http.StatusUnauthorized, genericAuthError)
 			return
 		}
-		h.log.Error("admin login finalization failed", "error", err)
+		h.loginDependencyFailed(ctx)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": msgInternalError})
 		return
 	}
@@ -359,7 +374,7 @@ func (h *Handler) WebAuthnLogin(c *gin.Context) {
 		// Non-fatal: the login succeeded. A stale counter ages out on its own (the
 		// lock within lockoutMaxWindow, the attempts within lockoutAttemptsWindow of
 		// the last guess); `admin unlock` clears it sooner.
-		h.log.Warn("admin lockout reset failed", "event", EventLoginSuccess)
+		h.loginDependencyFailed(ctx)
 	}
 
 	adminID := challenge.AdminID
@@ -373,16 +388,11 @@ func (h *Handler) WebAuthnLogin(c *gin.Context) {
 	// shown again at the next sign-in.
 	// A request without signin_notice gets no notice, so none is counted for
 	// this session (RecordSignIn deliver=false) and the window stays put.
-	rec, err := h.audit.RecordSignIn(ctx, adminID, challenge.Username, sid, req.SignInNotice)
-	if req.SignInNotice && !rec.Shown {
-		stage := "notice_read"
-		if isAuditStoreError(rec.NoticeErr) {
-			stage = "audit_write"
-		}
-		h.log.Error("admin sign-in notice unavailable", "stage", stage, "error", rec.NoticeErr)
-	}
-	if err != nil {
-		h.log.Warn("admin audit write failed", "error", err)
+	// The audit writer reports its own storage faults, including a failed retry.
+	// A notice read fault is distinct even when the sign-in row was saved.
+	rec, _ := h.audit.RecordSignIn(ctx, adminID, challenge.Username, sid, req.SignInNotice)
+	if errors.Is(rec.NoticeErr, errNoticeRead) {
+		h.loginDependencyFailed(ctx)
 	}
 	resp := gin.H{"status": "authenticated"}
 	if rec.Shown && req.SignInNotice {
@@ -467,13 +477,17 @@ func (h *Handler) Logout(c *gin.Context) {
 
 // reserveGuess counts a password guess on both lockout axes before its password
 // is checked. It writes the response and returns true when the guess must not go
-// on: a lockout store fault is a logged 500 (fail closed, before any password
+// on: a lockout store fault is a reported 500 (fail closed, before any password
 // verify), a locked account or IP is the uniform 429 plus a locked_out audit row.
 func (h *Handler) reserveGuess(c *gin.Context, username, ip, event string) bool {
 	ctx := c.Request.Context()
 	allowed, err := h.lockout.Reserve(ctx, username, ip)
 	if err != nil {
-		h.log.Error(logLockoutCheckFailed, "event", event)
+		if event == EventLoginFailure {
+			h.loginDependencyFailed(ctx)
+		} else {
+			h.log.Error(logLockoutCheckFailed, "event", event)
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": msgInternalError})
 		return true
 	}
@@ -487,18 +501,22 @@ func (h *Handler) reserveGuess(c *gin.Context, username, ip, event string) bool 
 
 // failPassword finishes a reserved guess that failed: it locks any axis that
 // reached the threshold (the guess was already counted by reserveGuess) and
-// writes the failure audit row. A lockout write fault is logged, never surfaced
+// writes the failure audit row. A lockout write fault is reported, never surfaced
 // to the client, who always gets the uniform generic error: the guess is
 // counted, so the next reserve locks the axis even if this write was lost.
 func (h *Handler) failPassword(ctx context.Context, username, ip, event string) {
 	if err := h.lockout.RecordCheckedFailure(ctx, username, ip); err != nil {
-		h.log.Warn("admin lockout record failed", "event", event)
+		if event == EventLoginFailure {
+			h.loginDependencyFailed(ctx)
+		} else {
+			h.log.Warn("admin lockout record failed", "event", event)
+		}
 	}
 	h.auditFailure(ctx, username, event)
 }
 
-// lookupFailed answers a database fault in the admin lookup with a logged 500 and
-// reports true. An unknown username (ErrAdminNotFound) is not a fault: the caller
+// lookupFailed reports a database fault and returns true after writing a 500.
+// For an unknown username (ErrAdminNotFound), the caller
 // carries on and answers it with the uniform 401. Treating a fault as "unknown
 // user" would turn a Postgres outage into a 401 for every admin, each one counted
 // as a wrong guess and given a failure audit row, with nothing logged. The fault
@@ -507,29 +525,28 @@ func (h *Handler) lookupFailed(c *gin.Context, err error, event string) bool {
 	if err == nil || errors.Is(err, ErrAdminNotFound) {
 		return false
 	}
-	h.log.Error("admin lookup failed", "event", event)
+	if event == EventLoginFailure {
+		h.loginDependencyFailed(c.Request.Context())
+	} else {
+		h.log.Error("admin lookup failed", "event", event)
+	}
 	c.JSON(http.StatusInternalServerError, gin.H{"error": msgInternalError})
 	return true
 }
 
-// logVerifyFault records a password-verification fault (a stored hash that does
-// not decode) without changing the client's uniform 401. The error itself is not
-// logged: an Argon2 decode failure can echo the malformed hash.
-func (h *Handler) logVerifyFault(verifyErr error, event string) {
-	if verifyErr != nil {
-		h.log.Error("admin password verification failed", "event", event)
-	}
-}
-
 // challengeFailure keeps invalid bearer handles indistinguishable while making
 // storage/decode faults observable. Error text may contain stored data or Redis
-// command arguments, so log only a fixed failure classification and event.
+// command arguments. Keep those details out of all output.
 func (h *Handler) challengeFailure(c *gin.Context, err error, event string) {
 	if errors.Is(err, errInvalidAdminChallenge) {
 		c.JSON(http.StatusUnauthorized, genericAuthError)
 		return
 	}
-	h.log.Error("admin challenge load failed", "event", event)
+	if event == EventLoginFailure {
+		h.loginDependencyFailed(c.Request.Context())
+	} else {
+		h.log.Error("admin challenge load failed", "event", event)
+	}
 	c.JSON(http.StatusInternalServerError, gin.H{"error": msgInternalError})
 }
 
@@ -626,7 +643,8 @@ func (h *Handler) auditDenied(ctx context.Context, actor, event, reason string) 
 }
 
 func (h *Handler) writeAudit(ctx context.Context, ev AuditEvent) {
-	if err := h.audit.Write(ctx, ev); err != nil {
+	// Failed sign-in audit writes already have a restricted EventAudit outcome.
+	if err := h.audit.Write(ctx, ev); err != nil && ev.EventType != EventLoginFailure {
 		h.log.Warn("admin audit write failed", "error", err)
 	}
 }
@@ -669,6 +687,50 @@ type enrollChallenge struct {
 	Session webauthn.SessionData `json:"session"`
 }
 
+func rejectEnrollQuery(c *gin.Context) bool {
+	if c.Request.URL.RawQuery != "" || c.Request.URL.ForceQuery {
+		c.JSON(http.StatusUnauthorized, genericAuthError)
+		return true
+	}
+	return false
+}
+
+func bindEnrollBeginRequest(c *gin.Context) (enrollBeginRequest, bool) {
+	if rejectEnrollQuery(c) {
+		return enrollBeginRequest{}, false
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxCredentialBodyBytes)
+	var req enrollBeginRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msgInvalidRequestBody})
+		return enrollBeginRequest{}, false
+	}
+	return req, true
+}
+
+func (h *Handler) verifyPendingEnrollAdmin(c *gin.Context, username, password, ip string) (*AdminUser, bool) {
+	adminUser, lookupErr := h.repo.GetByUsername(c.Request.Context(), username)
+	if h.lookupFailed(c, lookupErr, EventEnrollComplete) {
+		return nil, false
+	}
+	verifyHash := h.dummyPasswordHash
+	if lookupErr == nil && adminUser != nil {
+		verifyHash = adminUser.PasswordHash
+	}
+	ok, verifyErr := auth.VerifyPassword(password, verifyHash)
+	if verifyErr != nil {
+		// The decode error can contain the stored hash.
+		h.log.Error("admin password verification failed", "event", EventEnrollComplete)
+	}
+	// A non-pending admin is refused AFTER the constant-time verify, never by an
+	// early return, so an active admin and an unknown user look the same.
+	if lookupErr != nil || adminUser == nil || verifyErr != nil || !ok || adminUser.Status != StatusPending {
+		h.failEnroll(c, username, ip)
+		return nil, false
+	}
+	return adminUser, true
+}
+
 // EnrollBegin verifies password + single-use token, then begins a hardware-key
 // registration ceremony bound to the pending admin. The token is consumed here
 // (single-use); a failed finish requires a fresh token via reset-enrollment.
@@ -678,34 +740,20 @@ type enrollChallenge struct {
 // password guessed here costs the same budget as one guessed at login and a
 // burst cannot get more than the threshold's worth of guesses verified.
 func (h *Handler) EnrollBegin(c *gin.Context) {
-	ctx := c.Request.Context()
-	ip := c.ClientIP()
-
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxCredentialBodyBytes)
-	var req enrollBeginRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": msgInvalidRequestBody})
+	c.Header(cacheControlHeader, cacheControlNoStore)
+	req, ok := bindEnrollBeginRequest(c)
+	if !ok {
 		return
 	}
+	ctx := c.Request.Context()
+	ip := c.ClientIP()
 
 	if h.reserveGuess(c, req.Username, ip, EventEnrollComplete) {
 		return
 	}
 
-	adminUser, lookupErr := h.repo.GetByUsername(ctx, req.Username)
-	if h.lookupFailed(c, lookupErr, EventEnrollComplete) {
-		return
-	}
-	verifyHash := h.dummyPasswordHash
-	if lookupErr == nil && adminUser != nil {
-		verifyHash = adminUser.PasswordHash
-	}
-	ok, verifyErr := auth.VerifyPassword(req.Password, verifyHash)
-	h.logVerifyFault(verifyErr, EventEnrollComplete)
-	// A non-pending admin is refused AFTER the constant-time verify, never by an
-	// early return, so an active admin and an unknown user look the same.
-	if lookupErr != nil || adminUser == nil || verifyErr != nil || !ok || adminUser.Status != StatusPending {
-		h.failEnroll(c, req.Username, ip)
+	adminUser, ok := h.verifyPendingEnrollAdmin(c, req.Username, req.Password, ip)
+	if !ok {
 		return
 	}
 
@@ -758,6 +806,10 @@ type enrollFinishRequest struct {
 // allow-list enforced inside FinishAdminRegistration), persists the credential,
 // and flips the admin to active. Audits enroll_complete.
 func (h *Handler) EnrollFinish(c *gin.Context) {
+	c.Header(cacheControlHeader, cacheControlNoStore)
+	if rejectEnrollQuery(c) {
+		return
+	}
 	ctx := c.Request.Context()
 
 	var req enrollFinishRequest
@@ -1136,13 +1188,12 @@ func (h *Handler) refuseImportedCredential(c *gin.Context, adminID, username str
 	h.auditFailure(c.Request.Context(), username, EventLoginFailure)
 	switch {
 	case errors.Is(verifyErr, errImportedCredentialRejected):
-		h.log.Warn("admin imported credential assertion rejected")
 		c.JSON(http.StatusUnauthorized, genericAuthError)
 	case errors.Is(verifyErr, errHostAgentUnavailable):
-		h.log.Warn("admin imported credential verification unavailable")
+		h.loginDependencyFailed(c.Request.Context())
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": msgInternalError})
 	default:
-		h.log.Error("admin imported credential verification failed")
+		h.loginDependencyFailed(c.Request.Context())
 		c.JSON(http.StatusBadGateway, gin.H{"error": msgInternalError})
 	}
 	return true

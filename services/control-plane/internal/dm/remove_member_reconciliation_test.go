@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"testing"
 	"time"
@@ -303,11 +302,8 @@ func TestRemoveMemberDeliveryFailureStillQueuesEnforcementAndBroadcasts(t *testi
 	`, sessionGeneration, nodeBootID, convID, target, socketID)
 	require.NoError(t, err)
 
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = "nats://localhost:4222"
-	}
-	bus := natstest.Connect(t, natsURL)
+	natsURL, fixture := natstest.Integration(t)
+	bus := natstest.ConnectRole(t, natsURL, fixture, natstest.ServiceControlPlane)
 
 	wsRedis := redistest.Client(t)
 	hub := websocket.NewHub(db, wsRedis)
@@ -345,8 +341,10 @@ func TestRemoveMemberDeliveryFailureStillQueuesEnforcementAndBroadcasts(t *testi
 				AND f.terminal_at IS NULL
 		)`, sid, successor, claims.ExpiresAt.Time, claims.CredentialEpoch).Scan(&exactAuthority))
 	require.True(t, exactAuthority, "the actual signed token must match committed live family authority")
-	wsURL := "ws" + server.URL[len("http"):] + "/ws?token=" + wsToken
-	conn, response, err := gorillaWS.DefaultDialer.Dial(wsURL, nil)
+	wsURL := "ws" + server.URL[len("http"):] + "/ws"
+	conn, response, err := gorillaWS.DefaultDialer.Dial(wsURL, http.Header{
+		"Authorization": []string{"Bearer " + wsToken},
+	})
 	require.NoError(t, err)
 	require.Equal(t, http.StatusSwitchingProtocols, response.StatusCode)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })

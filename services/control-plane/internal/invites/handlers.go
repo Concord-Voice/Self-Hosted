@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/entitlements"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurefence"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/models"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencecapture"
@@ -140,17 +142,30 @@ type txQuerier interface {
 	Exec(stmt string, args ...interface{}) (sql.Result, error)
 }
 
+// inviteUsable reports whether an invite is not revoked, not expired at now,
+// and below its usage limit (if any).
+func inviteUsable(isRevoked bool, expiresAt *time.Time, maxUses *int, useCount int, now time.Time) bool {
+	if isRevoked {
+		return false
+	}
+	if expiresAt != nil && !expiresAt.After(now) {
+		return false
+	}
+	return maxUses == nil || *maxUses == 0 || useCount < *maxUses
+}
+
 func validateInvite(invite models.ServerInvite) (int, string) {
+	now := time.Now().UTC()
+	if inviteUsable(invite.IsRevoked, invite.ExpiresAt, invite.MaxUses, invite.UseCount, now) {
+		return 0, ""
+	}
 	if invite.IsRevoked {
 		return http.StatusGone, "This invite has been revoked"
 	}
-	if invite.ExpiresAt != nil && invite.ExpiresAt.Before(time.Now().UTC()) {
+	if invite.ExpiresAt != nil && !invite.ExpiresAt.After(now) {
 		return http.StatusGone, "This invite has expired"
 	}
-	if invite.MaxUses != nil && *invite.MaxUses > 0 && invite.UseCount >= *invite.MaxUses {
-		return http.StatusGone, "This invite has reached its maximum uses"
-	}
-	return 0, ""
+	return http.StatusGone, "This invite has reached its maximum uses"
 }
 
 type publicInvitePreview struct {
@@ -169,13 +184,7 @@ type publicInvitePreview struct {
 }
 
 func (p publicInvitePreview) valid(now time.Time) bool {
-	if p.isRevoked {
-		return false
-	}
-	if p.expiresAt != nil && !p.expiresAt.After(now) {
-		return false
-	}
-	return p.maxUses == nil || *p.maxUses == 0 || p.useCount < *p.maxUses
+	return inviteUsable(p.isRevoked, p.expiresAt, p.maxUses, p.useCount, now)
 }
 
 func checkBanAndMembership(tx txQuerier, serverID, userID string) (int, string, error) {
@@ -215,6 +224,8 @@ func checkBanAndMembership(tx txQuerier, serverID, userID string) (int, string, 
 // legitimately retry the join, and without ON CONFLICT that retry would 500 on a
 // duplicate key.
 func addMemberToServer(tx txQuerier, serverID, userID, inviteID string) error {
+	// Migration 000213's BEFORE INSERT trigger restores any retained server mute,
+	// server deafen, or unexpired timeout from departed_server_member_sanctions.
 	_, err := tx.Exec(`
 		INSERT INTO server_members (server_id, user_id, role, joined_at)
 		VALUES ($1, $2, 'member', NOW())
@@ -269,9 +280,17 @@ func (h *Handler) tryInsertInvite(c *gin.Context, serverID, userID string, maxUs
 			IsRevoked: false,
 		}
 
-		insertErr := h.tryInsertInviteAttemptTx(c.Request.Context(), &invite, maxUsesPtr, expiresAt)
+		insertErr := h.tryInsertInviteAttemptTx(c.Request.Context(), middleware.TokenCredentialEpoch(c), &invite, maxUsesPtr, expiresAt)
 
 		if insertErr != nil {
+			if errors.Is(insertErr, rbac.ErrAuthorizedWriteDenied) || errors.Is(insertErr, rbac.ErrNotMember) {
+				c.JSON(http.StatusForbidden, gin.H{"error": "You don't have permission to manage invites"})
+				return models.ServerInvite{}, false
+			}
+			if errors.Is(insertErr, credepoch.ErrEpochMismatch) || errors.Is(insertErr, credepoch.ErrBlocked) {
+				c.JSON(http.StatusUnauthorized, gin.H{"error": "Authentication required"})
+				return models.ServerInvite{}, false
+			}
 			if errors.Is(insertErr, sql.ErrNoRows) || isUniqueViolation(insertErr) {
 				continue
 			}
@@ -288,31 +307,30 @@ func (h *Handler) tryInsertInvite(c *gin.Context, serverID, userID string, maxUs
 }
 
 func (h *Handler) tryInsertInviteAttemptTx(
-	ctx context.Context, invite *models.ServerInvite, maxUsesPtr *int, expiresAt time.Time,
+	ctx context.Context, tokenEpoch string, invite *models.ServerInvite, maxUsesPtr *int, expiresAt time.Time,
 ) error {
-	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return err
+	req := rbac.AuthorizedWriteRequest{
+		ServerID:   invite.ServerID,
+		ActorID:    *invite.CreatedBy,
+		TokenEpoch: tokenEpoch,
+		Perm:       rbac.PermInvite,
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '3s'`); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('concord.vanity_invite.slug:' || LOWER($1::text), 0))`, invite.Code); err != nil {
-		return err
-	}
-	err = tx.QueryRowContext(ctx, `
-		INSERT INTO server_invites (id, server_id, code, created_by, max_uses, expires_at, created_at)
-		SELECT $1, $2, $3::text, $4, $5, $6, NOW()
-		WHERE NOT EXISTS (SELECT 1 FROM server_vanity_invites WHERE slug = LOWER($3::text))
-		  AND NOT EXISTS (SELECT 1 FROM server_vanity_invite_holdbacks WHERE slug = LOWER($3::text) AND held_until > NOW())
-		RETURNING created_at
-	`, invite.ID, invite.ServerID, invite.Code, invite.CreatedBy, maxUsesPtr, expiresAt).Scan(&invite.CreatedAt)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+	return rbac.WithServerAuthorizedWriteTx(ctx, h.db, h.resolver, req, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '3s'`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('concord.vanity_invite.slug:' || LOWER($1::text), 0))`, invite.Code); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `
+			INSERT INTO server_invites (id, server_id, code, created_by, max_uses, expires_at, created_at)
+			SELECT $1, $2, $3::text, $4, $5, $6, NOW()
+			WHERE NOT EXISTS (SELECT 1 FROM server_vanity_invites WHERE slug = LOWER($3::text))
+			  AND NOT EXISTS (SELECT 1 FROM server_vanity_invite_holdbacks WHERE slug = LOWER($3::text) AND held_until > NOW())
+			ON CONFLICT (code) DO NOTHING
+			RETURNING created_at
+		`, invite.ID, invite.ServerID, invite.Code, invite.CreatedBy, maxUsesPtr, expiresAt).Scan(&invite.CreatedAt)
+	})
 }
 
 func (h *Handler) broadcastMemberJoined(ctx context.Context, serverID, userID string) {
@@ -732,11 +750,19 @@ func (h *Handler) JoinServer(c *gin.Context) {
 	}
 
 	server, serverID := joined.server, joined.serverID
+	if h.resolver != nil {
+		if bumpErr := h.resolver.PublishPermissionInputChange(c.Request.Context(), rbac.UserPermissionChange(serverID, userID)); bumpErr != nil {
+			h.log.Error("invite join permission-cache generation bump failed", "failure_class", "permission_generation_bump_failed", "server_id", serverID, "user_id", userID, "error", bumpErr)
+		}
+	}
 	server.ServerTier = h.getServerTier(ctx, server.ID)
 	server.ServerTag = servertag.FilterForTier(server.ServerTier, joined.rawTag)
 
 	h.log.Info("User joined server", "user_id", userID, "server_id", serverID)
 	h.broadcastMemberJoined(ctx, serverID, userID)
+	if joined.timedOutUntil != nil && joined.timedOutUntil.After(time.Now().UTC()) {
+		h.broadcastRestoredTimeout(serverID, userID, joined.timedOutUntil)
+	}
 	h.createPendingKeyRequests(c.Request.Context(), serverID, userID)
 
 	// Post-commit and fail-OPEN, exactly as members.AddMember: a missed hydrate
@@ -757,9 +783,40 @@ func (h *Handler) JoinServer(c *gin.Context) {
 // joinResult is what joinServerTx resolved: the joined server as fetched inside
 // the transaction, and its ID.
 type joinResult struct {
-	server   models.Server
-	serverID string
-	rawTag   servertag.RawTag
+	server        models.Server
+	serverID      string
+	rawTag        servertag.RawTag
+	timedOutUntil *time.Time
+}
+
+func readMemberTimeoutTx(tx txQuerier, serverID, userID string) (*time.Time, error) {
+	var until sql.NullTime
+	if err := tx.QueryRow(`SELECT timed_out_until FROM server_members WHERE server_id = $1 AND user_id = $2`, serverID, userID).Scan(&until); err != nil {
+		return nil, err
+	}
+	if !until.Valid {
+		return nil, nil
+	}
+	t := until.Time
+	return &t, nil
+}
+
+func (h *Handler) broadcastRestoredTimeout(serverID, userID string, timedOutUntil *time.Time) {
+	if h.hub == nil || timedOutUntil == nil {
+		return
+	}
+	serverUUID, err := uuid.Parse(serverID)
+	if err != nil {
+		return
+	}
+	h.hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
+		Type: "member_timeout",
+		Data: map[string]interface{}{
+			"server_id":       serverID,
+			"user_id":         userID,
+			"timed_out_until": timedOutUntil.UTC().Format(time.RFC3339),
+		},
+	})
 }
 
 // joinServerTx is JoinServer's WithGatedTx body.
@@ -834,13 +891,19 @@ func (h *Handler) completeInviteJoinTx(
 		return joinResult{}, &joinRejection{status: http.StatusNotFound, msg: errMsgInvalidInviteCode}
 	}
 
+	timedOutUntil, timeoutErr := readMemberTimeoutTx(tx, invite.ServerID, userID)
+	if timeoutErr != nil {
+		presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
+		return joinResult{}, fmt.Errorf("read restored timeout: %w", timeoutErr)
+	}
+
 	server, rawTag, fetchErr := h.fetchServer(tx, invite.ServerID)
 	if fetchErr != nil {
 		presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
 		return joinResult{}, fmt.Errorf("fetch server: %w", fetchErr)
 	}
 
-	return joinResult{server: server, serverID: invite.ServerID, rawTag: rawTag},
+	return joinResult{server: server, serverID: invite.ServerID, rawTag: rawTag, timedOutUntil: timedOutUntil},
 		presencehook.Complete(ctx, h.graphPresence, tx, plan)
 }
 
@@ -1059,15 +1122,17 @@ func (h *Handler) GetInviteInfo(c *gin.Context) {
 		}
 	}
 
-	var serverTag *models.ServerTag
-	if info.valid {
-		serverTag = servertag.FilterForDisplay(c.Request.Context(), h.serverTiers, servertag.RawTag{
-			ServerID: info.serverID,
-			Text:     info.tagText,
-			Icon:     info.tagIcon,
-			Color:    info.tagColor,
-		})
+	if !info.valid {
+		c.JSON(http.StatusOK, gin.H{"valid": false})
+		return
 	}
+
+	serverTag := servertag.FilterForDisplay(c.Request.Context(), h.serverTiers, servertag.RawTag{
+		ServerID: info.serverID,
+		Text:     info.tagText,
+		Icon:     info.tagIcon,
+		Color:    info.tagColor,
+	})
 
 	body := gin.H{
 		"server_id":     info.serverID,

@@ -73,15 +73,28 @@ services:
     # /data/jetstream with a 5G max_file cap. The nats-data named volume below
     # persists JetStream streams across container restarts so we no longer see
     # the "Temporary storage directory used" warning on startup.
-    command: "-js -c /etc/nats/nats-server.conf -m 8222"
-    ports:
-      - "4222:4222"  # Client connections
-      - "8222:8222"  # HTTP monitoring
+    command: "-js -c /etc/nats/nats-server.conf"
+    labels:
+      concordvoice.nats.tls-revision: "${NATS_SERVER_TLS_REVISION:-}"
+    environment:
+      NATS_SERVER_TLS_CA: /etc/nats/tls/ca.crt
+      NATS_SERVER_TLS_CERT: /etc/nats/tls/cert.pem
+      NATS_SERVER_TLS_KEY: /etc/nats/tls/key.pem
+      NATS_CONTROL_PLANE_NKEY_PUBLIC: ${NATS_CONTROL_PLANE_NKEY_PUBLIC:?NATS_CONTROL_PLANE_NKEY_PUBLIC must be provisioned}
+      NATS_MEDIA_PLANE_NKEY_PUBLIC: ${NATS_MEDIA_PLANE_NKEY_PUBLIC:?NATS_MEDIA_PLANE_NKEY_PUBLIC must be provisioned}
+      NATS_OPS_AGENT_NKEY_PUBLIC: ${NATS_OPS_AGENT_NKEY_PUBLIC:?NATS_OPS_AGENT_NKEY_PUBLIC must be provisioned}
+    secrets:
+      - source: nats_ca
+        target: /etc/nats/tls/ca.crt
+      - source: nats_server_cert
+        target: /etc/nats/tls/cert.pem
+      - source: nats_server_key
+        target: /etc/nats/tls/key.pem
     volumes:
       - nats-data:/data
       - ./infrastructure/docker/nats/nats-cluster.conf:/etc/nats/nats-server.conf:ro
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8222/healthz"]
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8222/healthz"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -191,8 +204,8 @@ services:
       - tools
 
   # Isolated aggregate host/container metrics collector. The Docker socket is
-  # root-equivalent even with :ro; this service receives no application data or
-  # credentials and exposes no inbound port.
+  # root-equivalent even with :ro. This service receives only its own NATS
+  # identity, can publish host metrics, and exposes no inbound port.
   ops-agent:
     build:
       context: ./services/control-plane
@@ -203,8 +216,21 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    secrets:
+      - source: nats_ca
+        target: /run/concord/nats/ca.crt
+      - source: nats_ops_agent_cert
+        target: /run/concord/nats/cert.pem
+      - source: nats_ops_agent_key
+        target: /run/concord/nats/key.pem
+    labels:
+      concordvoice.nats.tls-revision: "${NATS_OPS_AGENT_TLS_REVISION:-}"
     environment:
-      NATS_URL: nats://nats:4222
+      NATS_URL: tls://nats:4222
+      NATS_TLS_CA_FILE: /run/concord/nats/ca.crt
+      NATS_TLS_CERT_FILE: /run/concord/nats/cert.pem
+      NATS_TLS_KEY_FILE: /run/concord/nats/key.pem
+      NATS_NKEY_SEED: ${NATS_OPS_AGENT_NKEY_SEED:?NATS_OPS_AGENT_NKEY_SEED must be provisioned}
       OPS_METRICS_ENABLED: ${OPS_METRICS_ENABLED:-false}
       OPS_METRICS_NODE_ID: ${OPS_METRICS_NODE_ID:-}
       OPS_METRICS_SHARED_SECRET: ${OPS_METRICS_SHARED_SECRET:-}
@@ -241,6 +267,15 @@ services:
     container_name: concordvoice-control-plane
     env_file:
       - spa.env
+    secrets:
+      - source: nats_ca
+        target: /run/concord/nats/ca.crt
+      - source: nats_control_plane_cert
+        target: /run/concord/nats/cert.pem
+      - source: nats_control_plane_key
+        target: /run/concord/nats/key.pem
+    labels:
+      concordvoice.nats.tls-revision: "${NATS_CONTROL_PLANE_TLS_REVISION:-}"
     environment:
       # Unset means production here as in the control plane's own config, so a
       # stack that forgets it meets the production guards. The production,
@@ -248,6 +283,9 @@ services:
       ENVIRONMENT: ${ENVIRONMENT:-production}
       INSTANCE_TYPE: ${INSTANCE_TYPE:-saas}
       SITE_ID: ${SITE_ID:-}
+      SERVICE_DISPLAY_NAME: "${SERVICE_DISPLAY_NAME:-}"
+      CLIENT_MIN_IPC_CONTRACT: "${CLIENT_MIN_IPC_CONTRACT:-0}"
+      CLIENT_MIN_SPA_VERSION: "${CLIENT_MIN_SPA_VERSION:-}"
       DATABASE_URL: postgres://concord:${POSTGRES_PASSWORD:?}@postgres:5432/concord?sslmode=disable
       REDIS_CREDENTIAL_MODE: ${REDIS_CREDENTIAL_MODE:-legacy}
       REDIS_ENDPOINT: ${REDIS_ENDPOINT:-redis:6379}
@@ -259,7 +297,12 @@ services:
       REDIS_INFISICAL_PATH: ${REDIS_CONTROL_PLANE_PATH:-}
       REDIS_INFISICAL_CLIENT_ID: ${REDIS_CONTROL_PLANE_CLIENT_ID:-}
       REDIS_URL: redis://:${REDIS_PASSWORD:-}@redis:6379
-      NATS_URL: nats://nats:4222
+      NATS_URL: tls://nats:4222
+      NATS_TLS_CA_FILE: /run/concord/nats/ca.crt
+      NATS_TLS_CERT_FILE: /run/concord/nats/cert.pem
+      NATS_TLS_KEY_FILE: /run/concord/nats/key.pem
+      NATS_NKEY_SEED: ${NATS_CONTROL_PLANE_NKEY_SEED:?NATS_CONTROL_PLANE_NKEY_SEED must be provisioned}
+      BUS_MAC_KEYRING: ${BUS_MAC_KEYRING:?BUS_MAC_KEYRING must be provisioned}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set - copy .env.example to .env}
       TURN_SERVER_HOST: ${TURN_SERVER_HOST:-localhost}
       # Room placement stays disabled until the reviewed first-activation gate.
@@ -267,6 +310,12 @@ services:
       TURN_SECRET: ${TURN_SECRET:-}
       TURN_REALM: ${TURN_REALM:-concordvoice.chat}
       MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
+      REQUIRE_MFA_AT_SIGNUP: "${REQUIRE_MFA_AT_SIGNUP:-false}"
+      EMAIL_POLICY: "${EMAIL_POLICY:-optional}"
+      AGE_POLICY: "${AGE_POLICY:-disabled}"
+      COLLECTION_LIMITS_ENABLED: "${COLLECTION_LIMITS_ENABLED:-false}"
+      TERMS_URL: "${TERMS_URL:-}"
+      PRIVACY_POLICY_URL: "${PRIVACY_POLICY_URL:-}"
       PHONE_MFA_ENABLED: "${PHONE_MFA_ENABLED:-false}"
       PHONE_MFA_ROUTES: "${PHONE_MFA_ROUTES:-}"
       TWILIO_VERIFY_SERVICE_SID: "${TWILIO_VERIFY_SERVICE_SID:-}"
@@ -392,12 +441,26 @@ services:
     # outage, plus the process's final 10s forced-exit timer in index.ts.
     # Keep Docker's SIGKILL deadline after both windows.
     stop_grace_period: 45s
+    secrets:
+      - source: nats_ca
+        target: /run/concord/nats/ca.crt
+      - source: nats_media_plane_cert
+        target: /run/concord/nats/cert.pem
+      - source: nats_media_plane_key
+        target: /run/concord/nats/key.pem
+    labels:
+      concordvoice.nats.tls-revision: "${NATS_MEDIA_PLANE_TLS_REVISION:-}"
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-production}
       INSTANCE_TYPE: ${INSTANCE_TYPE:-saas}
       SITE_ID: ${SITE_ID:-}
       CONTROL_PLANE_URL: http://control-plane:8080
-      NATS_URL: nats://nats:4222
+      NATS_URL: tls://nats:4222
+      NATS_TLS_CA_FILE: /run/concord/nats/ca.crt
+      NATS_TLS_CERT_FILE: /run/concord/nats/cert.pem
+      NATS_TLS_KEY_FILE: /run/concord/nats/key.pem
+      NATS_NKEY_SEED: ${NATS_MEDIA_PLANE_NKEY_SEED:?NATS_MEDIA_PLANE_NKEY_SEED must be provisioned}
+      BUS_MAC_KEYRING: ${BUS_MAC_KEYRING:?BUS_MAC_KEYRING must be provisioned}
       REDIS_CREDENTIAL_MODE: ${REDIS_CREDENTIAL_MODE:-legacy}
       REDIS_ENDPOINT: ${REDIS_ENDPOINT:-redis:6379}
       REDIS_TLS: ${REDIS_TLS:-false}
@@ -475,6 +538,28 @@ services:
     profiles:
       - services
       - media-single
+
+# File-backed secrets keep each service's read-only TLS files separate from
+# the application volume lists replaced by the production overlay.
+secrets:
+  nats_ca:
+    file: "${NATS_CERTS_DIR:?NATS_CERTS_DIR must be provisioned}/ca/ca.crt"
+  nats_server_cert:
+    file: "${NATS_CERTS_DIR:?NATS_CERTS_DIR must be provisioned}/server/cert.pem"
+  nats_server_key:
+    file: "${NATS_CERTS_DIR:?NATS_CERTS_DIR must be provisioned}/server/key.pem"
+  nats_control_plane_cert:
+    file: "${NATS_CERTS_DIR:?NATS_CERTS_DIR must be provisioned}/control-plane/cert.pem"
+  nats_control_plane_key:
+    file: "${NATS_CERTS_DIR:?NATS_CERTS_DIR must be provisioned}/control-plane/key.pem"
+  nats_media_plane_cert:
+    file: "${NATS_CERTS_DIR:?NATS_CERTS_DIR must be provisioned}/media-plane/cert.pem"
+  nats_media_plane_key:
+    file: "${NATS_CERTS_DIR:?NATS_CERTS_DIR must be provisioned}/media-plane/key.pem"
+  nats_ops_agent_cert:
+    file: "${NATS_CERTS_DIR:?NATS_CERTS_DIR must be provisioned}/ops-agent/cert.pem"
+  nats_ops_agent_key:
+    file: "${NATS_CERTS_DIR:?NATS_CERTS_DIR must be provisioned}/ops-agent/key.pem"
 
 volumes:
   postgres-data:

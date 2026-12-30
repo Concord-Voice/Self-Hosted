@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -83,11 +82,8 @@ func subscribeDMVoiceDisconnect(t *testing.T) chan map[string]interface{} {
 
 func subscribeDMVoiceEnforcement(t *testing.T, subject string) chan map[string]interface{} {
 	t.Helper()
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = "nats://localhost:4222"
-	}
-	observer := natstest.Connect(t, natsURL)
+	natsURL, fixture := natstest.Integration(t)
+	observer := natstest.ConnectRole(t, natsURL, fixture, natstest.ServiceMediaPlane)
 	messages := make(chan map[string]interface{}, 8)
 	subscription, err := observer.Subscribe(subject, func(data []byte) {
 		var payload map[string]interface{}
@@ -1201,6 +1197,27 @@ func TestUpdateConversation_RenameGroup(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 }
 
+func TestUpdateConversationBroadcastsDMConversationUpdated(t *testing.T) {
+	ts := setupTS(t)
+	admin := ts.CreateTestUser(t, "upconvbcastadmin")
+	member := ts.CreateTestUser(t, "upconvbcastmem")
+	convID := createTestGroup(t, ts, admin, member)
+	expectedIconURL := "/api/v1/media/dm-icons/" + convID
+	_, err := ts.DB.Exec(`UPDATE dm_conversations SET icon_url = $1 WHERE id = $2`, expectedIconURL, convID)
+	require.NoError(t, err)
+	observer := dialDMObserver(t, ts, member.ID, convID)
+
+	w := ts.DoRequest(http.MethodPatch, pathDMConversationsPrefix+convID, map[string]interface{}{
+		"name": "Renamed Squad",
+	}, testhelpers.AuthHeaders(admin.AccessToken))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	event := readUntilDMEvent(t, observer, "dm_conversation_updated")
+	assert.Equal(t, convID, event["conversation_id"])
+	assert.Equal(t, "Renamed Squad", event["name"])
+	assert.Equal(t, expectedIconURL, event["icon_url"])
+}
+
 func TestUpdateConversationRejectsStaleCredentialEpoch(t *testing.T) {
 	ts, boundary := testhelpers.SetupStaleBoundaryServer(t)
 	admin := ts.CreateTestUser(t, "rename_stale_epoch_admin")
@@ -1385,7 +1402,7 @@ func readDMHistoryAcrossRemoval(t *testing.T, ts *testhelpers.TestServer, convID
 		queryErr := ts.DB.QueryRow(`SELECT EXISTS (
 			SELECT 1 FROM pg_stat_activity
 			WHERE datname = current_database() AND wait_event_type = 'Lock'
-			  AND query LIKE '%INNER JOIN users u ON u.id = m.user_id%'
+			  AND query LIKE '%LEFT JOIN users u ON u.id = m.user_id%'
 		)`).Scan(&waiting)
 		return queryErr == nil && waiting
 	}, 5*time.Second, 10*time.Millisecond, "the history query should be waiting, past the participant pre-check")
@@ -3750,6 +3767,9 @@ func TestUpdateMemberRoleInvalidRole(t *testing.T) {
 func TestDeleteGroupSuccess(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "delgrp1")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	member := ts.CreateTestUser(t, "delgrp2")
 
 	convID := createTestGroup(t, ts, admin, member)
@@ -3794,6 +3814,9 @@ func TestDeleteGroupRejectsStaleCredentialEpoch(t *testing.T) {
 func TestDeleteGroupSerializesWithConcurrentKeyRevocation(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "delgrpconcurrent1")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	member := ts.CreateTestUser(t, "delgrpconcurrent2")
 	convID := createTestGroup(t, ts, admin, member)
 	ts.SeedDMKeyRevocation(t, convID, 1, 2)
@@ -3896,6 +3919,9 @@ func TestAddMemberSerializesBeforeConcurrentGroupDeletion(t *testing.T) {
 	admin := ts.CreateTestUser(t, "adddelconcurrent1")
 	member := ts.CreateTestUser(t, "adddelconcurrent2")
 	target := ts.CreateTestUser(t, "adddelconcurrent3")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	ts.CreateFriendship(t, admin.ID, target.ID, statusAccepted)
 	convID := createTestGroup(t, ts, admin, member)
 	ts.SeedDMKey(t, convID, admin.ID, 1)
@@ -3997,6 +4023,9 @@ func TestRemoveMemberSerializesBeforeConcurrentGroupDeletion(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "remdelconcurrent1")
 	member := ts.CreateTestUser(t, "remdelconcurrent2")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	convID := createTestGroup(t, ts, admin, member)
 	ts.SeedDMKey(t, convID, admin.ID, 1)
 
@@ -4289,6 +4318,9 @@ func TestUpdateMemberRoleNonExistentConversation(t *testing.T) {
 func TestDeleteGroupVerifiesAllDataDeleted(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "delvad1")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	member := ts.CreateTestUser(t, "delvad2")
 
 	convID := createTestGroup(t, ts, admin, member)
@@ -6357,6 +6389,8 @@ func dmLastMessageJSON(t *testing.T, ts *testhelpers.TestServer, token, convID, 
 	switch endpoint {
 	case "list":
 		path = pathDMConversations
+	case "paged":
+		path = pathDMConversations + "?page=v1&limit=1"
 	case "single":
 		path = pathDMConversationsPrefix + convID
 	default:
@@ -6520,7 +6554,7 @@ func TestDMLastMessage_HiddenMessageAttachmentNeverSurfaces(t *testing.T) {
 	// refactor surfacing it under a different key still fails.
 	//
 	// The hidden message must be authored by the peer, not the viewer:
-	// hiddenRangeFilter's anti-join carries `m.user_id <> $viewer` by design
+	// hiddenRangeFilter's anti-join carries `m.user_id IS DISTINCT FROM $viewer` by design
 	// (#1352 — a participant can only hard-delete their own messages, so the
 	// receiver-hide range exists for messages they CANNOT delete-for-both).
 	// A viewer "hiding" their own message would leave the filter's NOT EXISTS

@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
-	"os"
 	"strings"
 	"testing"
 
@@ -34,11 +33,8 @@ func upperSpelling(t *testing.T, id string) string {
 
 func newCanonicalSpellingVoiceHandler(t *testing.T, ts *testhelpers.TestServer, placement bool) *dm.Handler {
 	t.Helper()
-	url := "nats://localhost:4222"
-	if configured := os.Getenv("NATS_URL"); configured != "" {
-		url = configured
-	}
-	bus := natstest.Connect(t, url)
+	url, fixture := natstest.Integration(t)
+	bus := natstest.ConnectRole(t, url, fixture, natstest.ServiceControlPlane)
 	t.Cleanup(func() { _ = bus.Close() })
 	return dm.NewHandler(dm.HandlerDeps{
 		DB:                   ts.DB,
@@ -205,6 +201,9 @@ func TestAddMember_AlternateSpellingUserID_CanonicalPayload(t *testing.T) {
 func TestDeleteGroup_AlternateSpelling_CanonicalWSPayload(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "canondeladmin")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	member := ts.CreateTestUser(t, "canondelmember")
 	convID := createTestGroup(t, ts, admin, member)
 	conn := dialDMObserver(t, ts, member.ID, convID)

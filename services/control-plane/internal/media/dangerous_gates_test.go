@@ -216,7 +216,9 @@ func setupImgGateEnv(t *testing.T) *imgGateEnv {
 	t.Setenv("CONCORD_ENV", "test")
 	db, dbCleanup := testhelpers.SetupTestDB(t)
 	rdb, redisCleanup := testhelpers.SetupTestRedis(t)
+	natsURL, busKeys := testhelpers.RouterBus(t)
 	cfg := &config.Config{
+		BusMAC:                           busKeys,
 		WSEventBudget:                    config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		Environment:                      "test",
 		Port:                             "0",
@@ -230,7 +232,7 @@ func setupImgGateEnv(t *testing.T) *imgGateEnv {
 		ActivityHistoryClusterEnabled:    true,
 		ControlPlaneReplicaCount:         1,
 		ControlPlaneReplicaCountExplicit: true,
-		NATSUrl:                          os.Getenv("NATS_URL"),
+		NATSUrl:                          natsURL,
 	}
 	store := newImgGateStore()
 	history := presencehistory.NewService(db,

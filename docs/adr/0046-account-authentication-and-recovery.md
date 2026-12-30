@@ -25,6 +25,21 @@ control plane stores opaque ciphertext, and if every decryptable copy is gone,
 the owner must make a new policy choice. Keep the migration and a compatible
 server binary during rollback until the stored rows are safely preserved.
 
+**Implementation note (2026-12-25, sensitive-action step-up and session isolation):**
+destructive and security-sensitive account actions require fresh password proof
+plus the account's enrolled inline MFA factor, charged pre-transaction to the
+shared Redis step-up budget and verified under the `users` row lock: account
+erasure (which also requires explicit confirmation of the protected
+owned-server ID set and, for unverified email addresses, a bound one-use email
+confirmation link consumed on both completed and queued erasure jobs), WebAuthn
+credential deletion, SSO identity unlink, enabling `trust_sso_security`
+(disabling trust alone remains ungated), and ownership transfer confirmation.
+Logout requests that supply `X-Session-ID` with a bearer token require the
+bearer to belong to the same logical login family (`403 invalid_logout_target`
+otherwise). Free session-revocation allowance evaluation and updates run
+atomically under the user lock, and simple-mode revocation authorization windows
+are keyed per logical login family and versioned by `session_revoke_auth_gen`.
+
 **Recovery attempt policy (revised 2026-11-18, #344):** email recovery now
 sends a single-use recovery key with 256 random bits. Guessing one is
 infeasible, so the key path has no attempt limit and wrong keys never count
@@ -124,8 +139,10 @@ Redis holds only a domain-separated SHA-256 digest. A missing or mismatched
 binding consumes state and fails before provider token validation. Six public
 cookie-establishing auth POST routes require JSON, reject cross-site Fetch
 Metadata and enforce an exact configured Origin when one is supplied; native
-clients may omit Origin. Provider initiation also has a fail-closed per-provider
-600/minute cap alongside the existing per-IP cap. Registration bounds encoded
+clients may omit Origin. Provider initiation also enforces a fail-closed
+10/15-minute cap per provider and client IP bucket (IPv6 /64) alongside the
+route limiter; a provider-wide counter is deliberately avoided so anonymous
+callers cannot deny SSO initiation to others. Registration bounds encoded
 and decoded E2EE envelopes and salts. A valid JWKS fetch replaces the provider
 snapshot so withdrawn keys disappear; unknown-key refresh attempts are bounded
 to one per provider per minute, which can briefly delay a new provider key.

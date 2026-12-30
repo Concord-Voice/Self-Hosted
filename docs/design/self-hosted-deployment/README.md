@@ -69,6 +69,8 @@ design history, and they are not current operator guidance.
 Five components the children must agree on. Implementation detail lives in each
 child's own spec. This page is the contract between them.
 
+- **TURN quotas and credential lifetimes:** `infrastructure/docker/coturn/turnserver.conf` sets `user-quota=8` alongside `total-quota=100`, and the control plane issues 6-hour TURN REST credentials quantized to 1-hour expiry buckets so repeated joins by the same user share one quota-counted principal.
+
 ### 3.1 Single `INSTANCE_TYPE` seam (#662)
 
 Exactly **one** server-side notion of deployment mode (`self-hosted` vs `saas`):
@@ -240,6 +242,17 @@ Epic #1615
 - **Self-hosted clients are unsigned and non-attested by design.** The
   `REQUIRE_CLIENT_ATTESTATION` gate is SaaS-only. Never extend it onto
   self-hosted instances.
+
+---
+
+## 6.1 Implementation Update — Service Admission Invites (`Self-Hosted#115`)
+
+- **Dedicated ledger (`000283` + `000284`):** Added `service_roles` (`owner` / `admin`, disjoint from community RBAC) and `service_invites` (append/transition-only ledger with `DELETE` revoked from runtime roles and an `ENABLE ALWAYS` immutability trigger).
+- **Secrets & binding:** Versioned `cvsi1.<kind_tag>.<public_service_id>.<secret>` codes carry 192 bits of CSPRNG entropy (`crypto/rand`), stored solely as domain-separated SHA-256 digests (`subtle.ConstantTimeCompare`), bound to `server_identity.public_service_id` (`000281`), and rejected from URL query strings.
+- **Authority & bootstrap:** `owner_bootstrap` invites are strictly CLI-only (`control-plane admin service-invite issue --kind owner_bootstrap`) with a single-owner partial unique index. Member invites may be issued/listed/revoked via CLI, `/admin/api/v1/service-invites` (`AdminAuthRequired` + audit log), or `/api/v1/service/invites` (`service_roles` only, refused on SaaS).
+- **Atomic registration & SSO reservations:** Self-hosted `POST /api/v1/auth/register` reserves atomically inside `InsertOrTakeover`; `POST /api/v1/auth/register/confirm` consumes the invite, grants any `owner_bootstrap` role, creates the user, and mints `login_families` + `refresh_tokens` in one transaction (`PromoteWithTx`). Body-bearing `POST /api/v1/auth/sso/:provider/initiate` and `/cancel` add bounded SSO ceremony reservations with inline cleanup, disabled-user checks, and atomic existing-account fallback consumption.
+- **Discovery:** `GET /api/v1/service/descriptor` sets `registration.mode: "invite_only"` on self-hosted (`"open"` on SaaS); `GET /api/v1/server/capabilities` exposes additive `auth.serviceInviteRequired`.
+- **Operator runbook:** [`docs/runbooks/service-admission-invites.md`](../../runbooks/service-admission-invites.md).
 
 ---
 

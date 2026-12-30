@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -275,9 +276,10 @@ func TestAdminCtl_Bootstrap_ConfusableWritesNothing(t *testing.T) {
 	assert.Equal(t, 0, rows)
 }
 
-// The enrollment URL query-escapes the username and the token, so a legacy
-// name holding a space, & or non-ASCII text survives the round trip.
-func TestAdminCtl_ResetEnrollment_EscapesLegacyUsernameInURL(t *testing.T) {
+// The enrollment URL stays free of credentials while Username and Token print
+// separately, so a legacy name holding a space, &, = or non-ASCII text is
+// preserved verbatim without URL encoding.
+func TestAdminCtl_ResetEnrollment_PrintsCleanURLAndSeparateLegacyUsername(t *testing.T) {
 	db, dbCleanup := testhelpers.SetupTestDB(t)
 	t.Cleanup(dbCleanup)
 	rdb, rCleanup := testhelpers.SetupTestRedis(t)
@@ -290,16 +292,21 @@ func TestAdminCtl_ResetEnrollment_EscapesLegacyUsernameInURL(t *testing.T) {
 		testEnrollBaseURL, []string{"reset-enrollment", "--username", legacy})
 	require.Equal(t, 0, code, out.String())
 
-	m := regexp.MustCompile(`Enroll URL: (\S+)`).FindStringSubmatch(out.String())
+	m := regexp.MustCompile(`Enroll URL:\s+(\S+)`).FindStringSubmatch(out.String())
 	require.Len(t, m, 2, out.String())
+	assert.Equal(t, testEnrollBaseURL+"/admin/enroll", m[1])
 	u, err := url.Parse(m[1])
 	require.NoError(t, err)
-	q := u.Query()
-	assert.Len(t, q, 2, "no part of the username became its own parameter")
-	assert.Equal(t, legacy, q.Get("username"))
+	assert.Empty(t, u.RawQuery)
+	assert.Empty(t, u.Fragment)
+	assert.NotContains(t, m[1], "username")
+	assert.NotContains(t, m[1], "token")
+
+	assert.Equal(t, legacy, extractEnrollmentField(t, out.String(), "Username:"))
 	token := extractToken(t, out.String())
-	assert.Equal(t, token, q.Get("token"))
-	bound, _, err := admin.NewEnrollmentStore(rdb).ConsumeEnrollmentToken(t.Context(), q.Get("token"))
+	require.NotEmpty(t, token)
+	assert.NotContains(t, m[1], token)
+	bound, _, err := admin.NewEnrollmentStore(rdb).ConsumeEnrollmentToken(t.Context(), token)
 	require.NoError(t, err)
 	assert.Equal(t, adminID, bound)
 }
@@ -387,9 +394,10 @@ func TestNoticeTransactions_ReadCommittedUnderRepeatableReadDefault(t *testing.T
 	})
 }
 
-// The sign-in log names the stage that failed: the count, or the insert or
-// commit of the sign-in row.
-func TestWebAuthnLogin_NoticeFailureLogsItsStage(t *testing.T) {
+// A notice-read failure is a dependency degradation after its fallback audit
+// row succeeds. A write failure keeps its existing restricted audit failure;
+// neither path uses the general logger or changes the successful sign-in.
+func TestWebAuthnLogin_NoticeFailureEmitsRestrictedDiagnostic(t *testing.T) {
 	db, dbCleanup := testhelpers.SetupTestDB(t)
 	t.Cleanup(dbCleanup)
 	rdb, rCleanup := testhelpers.SetupTestRedis(t)
@@ -397,11 +405,17 @@ func TestWebAuthnLogin_NoticeFailureLogsItsStage(t *testing.T) {
 	_, username, va := enrolledAdmin(t, db, rdb)
 
 	for name, tc := range map[string]struct {
-		fault      dbFault
-		stage, not string
+		fault  dbFault
+		events []securityevent.Event
 	}{
-		"count fails":   {dbFault{statement: admin.AdminsAddedQueryMarkerForTest}, "notice_read", "audit_write"},
-		"row not saved": {dbFault{statement: "set_config('role'"}, "audit_write", "notice_read"},
+		"count fails": {dbFault{statement: admin.AdminsAddedQueryMarkerForTest}, []securityevent.Event{
+			{EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonAuthenticationSucceeded},
+			{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable},
+		}},
+		"row not saved": {dbFault{statement: "set_config('role'"}, []securityevent.Event{
+			{EventType: securityevent.EventAudit, Outcome: securityevent.OutcomeFailure, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonAuditWriteFailed},
+			{EventType: securityevent.EventAudit, Outcome: securityevent.OutcomeFailure, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonAuditWriteFailed},
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var logs bytes.Buffer
@@ -409,6 +423,8 @@ func TestWebAuthnLogin_NoticeFailureLogsItsStage(t *testing.T) {
 			t.Cleanup(func() { _ = fdb.Close() })
 			h, err := admin.NewHandler(fdb, rdb, logger.NewWithWriter(&logs), authHandlerCfg())
 			require.NoError(t, err)
+			events := &securityEventRecorder{}
+			h.SetSecurityEvents(events)
 			engine := gin.New()
 			engine.POST("/admin/api/v1/auth/password", h.PasswordLogin)
 			engine.POST("/admin/api/v1/auth/webauthn", h.WebAuthnLogin)
@@ -416,9 +432,8 @@ func TestWebAuthnLogin_NoticeFailureLogsItsStage(t *testing.T) {
 			code, body, _ := signInAdmin(t, engine, username, va)
 			require.Equal(t, http.StatusOK, code, string(body))
 			assert.NotContains(t, string(body), "admins_added")
-			assert.Contains(t, logs.String(), "admin sign-in notice unavailable")
-			assert.Contains(t, logs.String(), tc.stage)
-			assert.NotContains(t, logs.String(), tc.not)
+			assert.Empty(t, logs.String(), "admin login must not emit routine diagnostics")
+			assert.Equal(t, tc.events, events.events)
 		})
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,6 +25,7 @@ type duplicateJoinFixture struct {
 	ts          *testhelpers.TestServer
 	publisher   *natsclient.Client
 	disconnects chan map[string]interface{}
+	serverID    string
 	channelID   string
 	userID      string
 	admissionID uuid.UUID
@@ -33,7 +33,7 @@ type duplicateJoinFixture struct {
 
 func newDuplicateJoinFixture(t *testing.T) duplicateJoinFixture {
 	t.Helper()
-	publisher := natstest.Connect(t, natsTestURL())
+	publisher := connectControlPlaneNATS(t)
 	ts := testhelpers.SetupTestServer(t)
 	user := ts.CreateTestUser(t, "dup_join_replay_user")
 	serverID := ts.CreateTestServer(t, user.ID, "Dup Join Replay")
@@ -41,7 +41,7 @@ func newDuplicateJoinFixture(t *testing.T) duplicateJoinFixture {
 
 	// Keep only this test's user, so a late disconnect from another test on the
 	// shared subject cannot land in the window. Never block the NATS callback.
-	observer := natstest.Connect(t, natsTestURL())
+	observer := connectMediaPlaneNATS(t)
 	disconnects := make(chan map[string]interface{}, 4)
 	subscription, err := observer.Subscribe(natsSubjectEnforceDisconnectForTest, func(data []byte) {
 		var payload map[string]interface{}
@@ -58,7 +58,7 @@ func newDuplicateJoinFixture(t *testing.T) duplicateJoinFixture {
 	require.NoError(t, observer.Flush())
 	return duplicateJoinFixture{
 		ts: ts, publisher: publisher, disconnects: disconnects,
-		channelID: channelID, userID: user.ID, admissionID: uuid.New(),
+		serverID: serverID, channelID: channelID, userID: user.ID, admissionID: uuid.New(),
 	}
 }
 
@@ -204,6 +204,21 @@ func TestHandleJoined_StampCollisionStillConsumesValidAdmission(t *testing.T) {
 		f.channelID, f.userID,
 	).Scan(&pending))
 	assert.Zero(t, pending, "a stamp collision stranded a valid reservation")
+
+	activity := func() time.Time {
+		t.Helper()
+		var at time.Time
+		require.NoError(t, f.ts.DB.QueryRow(
+			`SELECT last_server_activity_at FROM server_member_activity WHERE server_id=$1 AND user_id=$2`,
+			f.serverID, f.userID,
+		).Scan(&at), "consuming a fresh admission counts even when a heartbeat created the participant")
+		return at
+	}
+	first := activity()
+	require.False(t, first.IsZero())
+	green := newTestSubscriberWithHubAndNATS(f.ts, f.ts.Hub, f.publisher)
+	green.HandleJoinedAt(f.joinedEvent(t, now), now.Add(2*time.Millisecond))
+	assert.Equal(t, first, activity(), "replaying a consumed admission must not advance activity")
 }
 
 // V3 in the #253 overlap analysis: a producer stamp ahead of receipt is clamped

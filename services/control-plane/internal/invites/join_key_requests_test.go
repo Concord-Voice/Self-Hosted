@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -120,7 +119,8 @@ func dialKeyFrameTap(t *testing.T, ts *testhelpers.TestServer, user testhelpers.
 	wsServer := httptest.NewServer(ts.Router)
 	t.Cleanup(wsServer.Close)
 	conn, resp, err := gorillaWS.DefaultDialer.Dial(
-		"ws"+strings.TrimPrefix(wsServer.URL, "http")+"/api/v1/ws?token="+url.QueryEscape(user.AccessToken), nil)
+		"ws"+strings.TrimPrefix(wsServer.URL, "http")+"/api/v1/ws",
+		http.Header{"Authorization": []string{"Bearer " + user.AccessToken}})
 	require.NoError(t, err)
 	if resp != nil && resp.Body != nil {
 		require.NoError(t, resp.Body.Close())

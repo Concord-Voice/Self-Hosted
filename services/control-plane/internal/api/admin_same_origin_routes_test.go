@@ -23,6 +23,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 )
 
 const (
@@ -52,11 +53,13 @@ func newAdminRoutesRouter(t *testing.T, events securityevent.Emitter, configure 
 	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
 	db, _ := testdb.SetupTestDB(t)
 	const instance = "self-hosted"
+	natsURL, busKeys := natstest.DisconnectedBus(t)
 	cfg := &config.Config{
+		BusMAC:        busKeys,
 		WSEventBudget: config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		Environment:   "test", InstanceType: instance,
 		JWTSecret:        "owned-admin-routes-signing-input", // #nosec G101 -- synthetic fixture signing input
-		NATSUrl:          "nats://127.0.0.1:1",               // Refused loopback port; no NATS daemon or DNS.
+		NATSUrl:          natsURL,                            // Refused loopback port; no NATS daemon or DNS.
 		AllowedOrigins:   adminRoutesUserOrigins(),
 		MFAEncryptionKey: strings.Repeat("0", 64), MFAEncryptionKeyVersion: 1,
 		WebAuthnRPID: "localhost", WebAuthnRPOrigins: []string{"http://localhost:3001"},

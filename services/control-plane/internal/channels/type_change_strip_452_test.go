@@ -98,7 +98,7 @@ func newSyncedChild(t *testing.T, childType string, rows func(ts *testhelpers.Te
 	}
 	tx, err := ts.DB.Begin()
 	require.NoError(t, err)
-	require.NoError(t, rbac.ReplaceCategoryOverridesForChannelsTx(context.Background(), tx, groupID, []string{channelID}))
+	require.NoError(t, rbac.ReplaceCategoryOverridesForChannelsTx(context.Background(), tx, groupID, []string{channelID}, rbac.PermAdministrator))
 	require.NoError(t, tx.Commit())
 	return ts, owner, serverID, groupID, channelID
 }
