@@ -272,7 +272,7 @@ char_wait_healthy_curl_argv() {
 
 # sha256 of the shipped vhost rendered with the default HSTS policy, recorded
 # from an unmodified-tree run.
-NGINX_RENDER_SHA256='e7df9628501bac82a25555c9e098f9b07a1d0cebeb89ce4d7931d49cfadabd76'  # pragma: allowlist secret -- sha256 of a rendered fixture, not a secret
+NGINX_RENDER_SHA256='988b01f58083376a4edc535f767cbf63b5ef2318846221c7eca4bf2b9e0005fd'  # pragma: allowlist secret -- sha256 of a rendered fixture, not a secret
 HSTS_DEFAULT_VALUE='max-age=63072000; includeSubDomains; preload'
 AOP_FRAGMENT="$ROOT/infrastructure/deploy/nginx/cloudflare-aop-client-ip.conf"
 AOP_CA=/etc/concord/nginx/cloudflare-aop-ca.pem
@@ -844,7 +844,7 @@ flip_argument_without_reentry_is_usage_error() {
   # Mutation: accept the three-argument form without the flip flag (for
   # example whenever the rail is on).
   if [[ "$rc" == 2 ]] && grep -qFx 'Usage: concord-ctl.sh nginx-reload' "$TMP/out"; then
-    pass "flip_argument_without_reentry_is_usage_error"
+    pass "flip_argument_without_reentry_is_usage_error"  # pragma: allowlist secret -- a test name
   else
     fail "flip_argument_without_reentry_is_usage_error rc=$rc: $(head -c 400 "$TMP/out" | tr '\n' ';')"
   fi

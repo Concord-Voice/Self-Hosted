@@ -97,26 +97,39 @@ require_count() {
   fi
 }
 
-# Two things, both about the log format that reaches a request. (1) Every
-# server block sets its own access_log: without one, the base config's default
-# format logs the raw request line, and that format is defined outside these
-# files, so the "$request" guard above cannot see it. (2) Every access_log
-# directive is either `off` or selects timed, timed_ws or admin_timed, the only
-# formats defined with $log_uri; a server-level logger on any other format
-# (combined, main) passes check (1) and writes bearer codes in clear.
-require_server_access_logs() {
-  local file="$1" missing bad
-  missing=$(awk '/^server [{]/{s=1; h=0; next} s && /^    access_log /{h=1} s && /^[}]/{if(!h) n++; s=0} END{print n+0}' "$file")
-  if (( missing != 0 )); then
-    echo "check-feature-wiring: $file has $missing server block(s) with no server-level access_log" >&2
-    echo "    consequence: those requests use the base config's default format, which logs bearer codes" >&2
-    fail=1
-  fi
-  bad=$(grep -nE '^[[:space:]]*access_log[[:space:]]' "$file" | grep -vE 'access_log[[:space:]]+(off;|[^[:space:]]+[[:space:]]+(admin_)?timed(_ws)?([[:space:]]|;))' || true)
+# What an nginx template may log (#866). (1) Every server block sets its own
+# access_log and error_log: without them the host's base config logs the raw
+# request line and the client address. (2) Every access_log is `off` or writes a
+# known file in timed or admin_timed, and every error_log discards: an error line
+# quotes the request and cannot be reduced. (3) A log format uses only the four
+# approved variables. (4) Those variables hold only fixed words and the minute.
+# test-nginx-log-privacy.sh checks what nginx really writes.
+require_minimal_logs() {
+  local file="$1" bad
+  bad=$(awk '
+    function refuse(why) { print FILENAME ":" NR ": " why $0 }
+    /^[[:space:]]*#/ { next }
+    /(^|[^_[:alnum:]])server[[:space:]]*([{]|$)/ && !/^server [{]$/ { refuse("") }
+    /^server [{]$/ { s = 1; a = e = 0 }
+    s && /^    access_log / { a = 1 }
+    s && /^    error_log / { e = 1 }
+    s && /^[}]/ { if (!a || !e) refuse("server block without its own access_log and error_log "); s = 0 }
+    /(^|[^_[:alnum:]])include([^_[:alnum:]]|$)/ { refuse("") }
+    /access_log/ && !/^ +access_log (off|\/var\/log\/nginx\/(access|scanner|media-access|turn-access)\.log (admin_)?timed( if=\$is_scanner)?);$/ { refuse("") }
+    /error_log/ && !/^ +error_log \/dev\/null;$/ { refuse("") }
+    /log_format/ && !/^log_format (admin_)?timed '"'"'\$log_minute route=\$log_route status=\$status latency=\$log_latency'"'"';$/ { refuse("") }
+    # The maps may write only fixed words, and nothing else may set these names.
+    /^map \$(uri \$log_route|request_time \$log_latency) [{]$/ { m = 1; next }
+    /^map \$time_iso8601 \$log_minute [{]$/ { m = 2; next }
+    m && /^[}]/ { m = 0 }
+    m == 1 && NF && !/^    [^[:space:]]+ +[a-z0-9_]+;$/ { refuse("") }
+    m == 2 && NF && $0 != "    \"~^(.{16}):\\d\\d(.+)$\" $1$2;" { refuse("") }
+    /\$log_/ && !/^log_format / { refuse("") }
+  ' "$file")
   if [[ -n "$bad" ]]; then
-    echo "check-feature-wiring: $file has an access_log that does not use a redacted format (timed, timed_ws or admin_timed):" >&2
+    echo "check-feature-wiring: nginx logging outside the approved fields and files:" >&2
     printf '    %s\n' "$bad" >&2
-    echo "    consequence: that log writes bearer codes in clear" >&2
+    echo "    consequence: addresses, record IDs or bearer codes reach a log" >&2
     fail=1
   fi
 }
@@ -138,51 +151,8 @@ else
   fail=1
 fi
 
-NGINX=infrastructure/deploy/nginx/concordvoice.conf
-http_ws_nginx_start=$(grep -nF '    location ~ ^/api/v1/ws/?$ {' "$NGINX" | cut -d: -f1)
-http_ws_nginx_end=$(awk '/^    location \/ \{/{ print NR; exit }' "$NGINX")
-if [[ -n "$http_ws_nginx_start" && -n "$http_ws_nginx_end" ]]; then
-  require_in_block "$NGINX" "$http_ws_nginx_start" "$http_ws_nginx_end" \
-    'access_log /var/log/nginx/scanner.log timed_ws if=$is_scanner;' \
-    "scanner HTTP-to-HTTPS WebSocket redirects can retain client_version query text"
-  require_in_block "$NGINX" "$http_ws_nginx_start" "$http_ws_nginx_end" \
-    'access_log /var/log/nginx/access.log timed_ws;' \
-    "normal HTTP-to-HTTPS WebSocket redirects can retain client_version query text"
-else
-  echo "check-feature-wiring: could not locate the HTTP WebSocket nginx block" >&2
-  fail=1
-fi
-
-ws_nginx_start=$(grep -n '^    location /api/v1/ws {' "$NGINX" | cut -d: -f1)
-ws_nginx_end=$(grep -n '^    # --- Attachment uploads' "$NGINX" | cut -d: -f1)
-if [[ -n "$ws_nginx_start" && -n "$ws_nginx_end" ]]; then
-  require_in_block "$NGINX" "$ws_nginx_start" "$ws_nginx_end" \
-    'access_log /var/log/nginx/scanner.log timed_ws if=$is_scanner;' \
-    "scanner WebSocket logs can retain client_version query text"
-  require_in_block "$NGINX" "$ws_nginx_start" "$ws_nginx_end" \
-    'access_log /var/log/nginx/access.log timed_ws;' \
-    "normal WebSocket logs can retain client_version query text"
-else
-  echo "check-feature-wiring: could not locate the WebSocket nginx block" >&2
-  fail=1
-fi
-require_count "$NGINX" 'log_format timed_ws' 1 \
-  "WebSocket requests must use a dedicated query-free log format"
-require_count "$NGINX" '"$request_method $log_uri $server_protocol"' 2 \
-  "both log formats must log the redacted, query-free URI (timed and timed_ws)"
-require_count "$NGINX" '"$request"' 0 \
-  "no log format may log the raw request line, which carries bearer codes and query text"
-require_server_access_logs "$NGINX"
-
-# The admin-console vhost is rendered into conf.d, which loads before
-# sites-enabled, so it cannot use `timed` from concordvoice.conf: it defines
-# admin_timed on the same $log_uri map variable.
-ADMIN_TMPL=infrastructure/deploy/nginx/admin-console.conf.template
-require_count "$ADMIN_TMPL" '"$request_method $log_uri $server_protocol"' 1 \
-  "the admin vhost log format must log the redacted, query-free URI"
-require_count "$ADMIN_TMPL" '"$request"' 0 \
-  "no admin log format may log the raw request line, which carries bearer codes and query text"
-require_server_access_logs "$ADMIN_TMPL"
+require_minimal_logs infrastructure/deploy/nginx/concordvoice.conf
+require_minimal_logs infrastructure/deploy/nginx/admin-console.conf.template
 
 if [[ $fail -ne 0 ]]; then
   echo "" >&2

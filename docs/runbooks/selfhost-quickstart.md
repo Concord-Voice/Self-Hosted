@@ -106,6 +106,33 @@ The last command must show both ranges. If the host already reserves other ports
 
 Before public use, check the intended DNS records and permitted and forbidden listeners from a separate network. Use the [manual public-host checklist](selfhost-public-acceptance.md#manual-public-host-lane) for the external checks.
 
+### Check the proxy logs
+
+The supplied nginx virtual hosts log four fields for each request, for example:
+
+```text
+2026-12-30T06:08+00:00 route=api status=200 latency=lt_100ms
+```
+
+They write no address, path, header or account, and they discard nginx error lines, because those quote the request. Use `status=502` and `status=504` to find a service that nginx cannot reach. To find the failing route, use the [control-plane logs](../architecture.md).
+
+After you install or update the virtual hosts and reload nginx, count all lines, the lines that do not have this shape, and the error lines that name a client:
+
+```bash
+sudo sh -c 'cd /var/log/nginx && zcat -f *access.log* scanner.log*' | awk '
+  !/^[0-9T:-]+(Z|[+-][0-9:]+) route=[a-z_]+ status=[0-9]+ latency=[a-z0-9_]+$/ { other++ }
+  END { print "all lines:", NR; print "not this shape:", other + 0 }'
+sudo sh -c 'cd /var/log/nginx && zcat -f error.log*' | grep -c 'client:' | sed 's/^/error lines with a client: /'
+```
+
+The count of all lines must be more than `0`. The other two must be `0` once files from before the change are gone. Lines from an older version still hold paths and, for the Admin Console, addresses and account names. Copies that you forward or back up do too.
+
+Delete the old files when you no longer need them, and within 45 days of the oldest entry. After you delete a file that nginx still writes to, run `sudo nginx -s reopen`. Otherwise nginx keeps the old data on disk and writes new lines to a file that you cannot see.
+
+If new lines keep appearing, another site on this nginx writes them. The distribution's default site is a common source: it logs addresses and full request lines for any host name that Concord Voice does not serve. Disable that site once the Concord Voice virtual host is installed, or set `access_log off;` and `error_log /dev/null;` in it.
+
+A line with `route=admin_api` or `route=admin_ui` and status `301` or `444` is a request to another host name. It is not an administrator action.
+
 ## Object storage (bundled or BYO S3)
 
 The acceptance run used bundled storage. If you choose your own S3-compatible storage, verify connectivity and your storage backup and recovery separately.
