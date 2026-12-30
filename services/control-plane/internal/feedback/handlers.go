@@ -48,6 +48,8 @@ const (
 	// as an attachment. buildIssue re-authors it into an absolute URL, so
 	// "this prefix + a UUID" is the injection trust boundary (isValidScreenshotPath).
 	feedbackScreenshotPathPrefix = "/api/v1/media/feedback-screenshots/"
+
+	errMsgScreenshotStorage = "screenshot storage unavailable"
 )
 
 // reportType is the discriminator the client sets. The handler dispatches
@@ -251,7 +253,7 @@ func (h *Handler) Submit(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid screenshot attachments"})
 			return
 		}
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "screenshot storage unavailable"})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgScreenshotStorage})
 		return
 	}
 
@@ -279,7 +281,7 @@ func (h *Handler) pinEmbeddedScreenshots(ctx, requestCtx context.Context, userID
 		return "", nil, nil
 	}
 	if h.screenshotPinner == nil {
-		return "", nil, errors.New("screenshot storage unavailable")
+		return "", nil, errors.New(errMsgScreenshotStorage)
 	}
 	receipt, err := h.screenshotPinner.Pin(ctx, userID, paths)
 	if err != nil {
@@ -316,7 +318,7 @@ func sanitizeRequest(req *submitRequest) {
 // someone else's give the same answer, so the route confirms no other image.
 func (h *Handler) WithdrawScreenshot(c *gin.Context) {
 	if h.screenshotPinner == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "screenshot storage unavailable"})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgScreenshotStorage})
 		return
 	}
 	err := h.screenshotPinner.Withdraw(c.Request.Context(), c.GetString("user_id"), c.Param("id"))
@@ -328,7 +330,7 @@ func (h *Handler) WithdrawScreenshot(c *gin.Context) {
 		if h.log != nil { // The disabled handler has none.
 			h.log.Error("feedback screenshot withdrawal failed", "error", err)
 		}
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "screenshot storage unavailable"})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgScreenshotStorage})
 		return
 	}
 	c.Status(http.StatusNoContent)

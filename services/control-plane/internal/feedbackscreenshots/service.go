@@ -380,9 +380,10 @@ func (s *Service) Read(ctx context.Context, key string) (data []byte, contentTyp
 	var owner sql.NullString
 	var active, putCompleted, ended bool
 	var mime sql.NullString
-	err = s.db.QueryRowContext(ctx, `SELECT state,user_id,expires_at>NOW(),put_completed,staged_data,content_type,
-            $2::float8>0 AND (fs.user_id IS NULL OR `+submittedAtSQL+`<=NOW()-make_interval(secs=>$2::float8))
-        FROM feedback_screenshot_uploads fs WHERE object_key=$1`, id, s.SubmittedLimit.Seconds()).
+	const readSQL = `SELECT state,user_id,expires_at>NOW(),put_completed,staged_data,content_type,
+            $2::float8>0 AND (fs.user_id IS NULL OR ` + submittedAtSQL + `<=NOW()-make_interval(secs=>$2::float8))
+        FROM feedback_screenshot_uploads fs WHERE object_key=$1`
+	err = s.db.QueryRowContext(ctx, readSQL, id, s.SubmittedLimit.Seconds()).
 		Scan(&state, &owner, &active, &putCompleted, &data, &mime, &ended)
 	if errors.Is(err, sql.ErrNoRows) {
 		served := s.SubmittedLimit <= 0 // Without a record, no deadline can be checked.
@@ -435,18 +436,19 @@ func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
 	}
 	defer tx.Rollback() //nolint:errcheck // The next defer reports rollback errors.
 	defer rollbackScreenshotTx(tx, "screenshot sweep claim", &retErr)
-	rows, err := tx.QueryContext(ctx, `WITH expired AS (
+	const claimSQL = `WITH expired AS (
         SELECT object_key FROM feedback_screenshot_uploads fs
         WHERE ((state='pending' AND (expires_at<=NOW() OR user_id IS NULL))
             OR (state='pinned' AND (user_id IS NULL OR ($2::float8>0 AND LEAST(fs.created_at,
                 (SELECT min(mf.created_at) FROM media_files mf WHERE mf.storage_key=$4||fs.object_key::text)
                 )<=NOW()-make_interval(secs=>CASE WHEN staged_data IS NULL THEN $2::float8 ELSE $5::float8 END))
-                OR ($6::float8>0 AND `+submittedAtSQL+`<=NOW()-make_interval(secs=>$6::float8)))))
+                OR ($6::float8>0 AND ` + submittedAtSQL + `<=NOW()-make_interval(secs=>$6::float8)))))
           AND (retry_at IS NULL OR retry_at<=NOW())
         ORDER BY (state='pinned' AND user_id IS NOT NULL),retry_at NULLS FIRST,expires_at,object_key FOR UPDATE SKIP LOCKED LIMIT $1
     ) UPDATE feedback_screenshot_uploads fs
       SET retry_at=NOW()+$3::interval,updated_at=NOW()
-      FROM expired WHERE fs.object_key=expired.object_key RETURNING fs.object_key`,
+      FROM expired WHERE fs.object_key=expired.object_key RETURNING fs.object_key`
+	rows, err := tx.QueryContext(ctx, claimSQL,
 		maxSweepBatch, s.Retention.Seconds(), failedRetry.String(), storagePrefix, uncopiedRetention.Seconds(), s.SubmittedLimit.Seconds())
 	if err != nil {
 		return 0, fmt.Errorf("claim expired screenshots: %w", err)
@@ -517,9 +519,10 @@ func (s *Service) removeObject(ctx, removals context.Context, id uuid.UUID) erro
 		return nil
 	}
 	var backend *string
-	err := s.db.QueryRowContext(ctx, `SELECT storage_backend FROM feedback_screenshot_uploads fs
+	const removableSQL = `SELECT storage_backend FROM feedback_screenshot_uploads fs
 		WHERE object_key=$1 AND state='pinned' AND (put_completed OR put_attempts>0)
-		  AND (user_id IS NULL OR `+submittedAtSQL+`<=NOW()-make_interval(secs=>$2::float8))`,
+		  AND (user_id IS NULL OR ` + submittedAtSQL + `<=NOW()-make_interval(secs=>$2::float8))`
+	err := s.db.QueryRowContext(ctx, removableSQL,
 		id, s.SubmittedLimit.Seconds()).Scan(&backend)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -613,12 +616,13 @@ func (s *Service) reclaimOne(ctx context.Context, id uuid.UUID, copied bool) (re
 	if retention > 0 && !copied {
 		retention = uncopiedRetention
 	}
-	if err = tx.QueryRowContext(ctx, `SELECT state,user_id,
+	const lockSQL = `SELECT state,user_id,
             ($2::float8>0 AND LEAST(fs.created_at,
                 (SELECT min(mf.created_at) FROM media_files mf WHERE mf.storage_key=$3||fs.object_key::text)
                 )<=NOW()-make_interval(secs=>$2::float8))
-            OR ($4::float8>0 AND `+submittedAtSQL+`<=NOW()-make_interval(secs=>$4::float8))
-		FROM feedback_screenshot_uploads fs WHERE object_key=$1 FOR UPDATE`, id, retention.Seconds(), storagePrefix, s.SubmittedLimit.Seconds()).Scan(&state, &owner, &pastRetention); err != nil {
+            OR ($4::float8>0 AND ` + submittedAtSQL + `<=NOW()-make_interval(secs=>$4::float8))
+		FROM feedback_screenshot_uploads fs WHERE object_key=$1 FOR UPDATE`
+	if err = tx.QueryRowContext(ctx, lockSQL, id, retention.Seconds(), storagePrefix, s.SubmittedLimit.Seconds()).Scan(&state, &owner, &pastRetention); err != nil {
 		return fmt.Errorf("lock expired screenshot cleanup: %w", err)
 	}
 	if state != "pending" && (state != "pinned" || (owner.Valid && !pastRetention)) {
@@ -964,15 +968,16 @@ func (s *Service) reportEndedAccess(ctx context.Context, log *logger.Logger) {
 	defer cancel()
 	var overdue, failed, legacy int
 	var oldest float64
-	err := s.db.QueryRowContext(statusCtx, `WITH pinned AS (
+	const statusSQL = `WITH pinned AS (
 			SELECT retry_at,retained_at,CASE WHEN user_id IS NULL THEN expires_at
-				ELSE `+submittedAtSQL+`+make_interval(secs=>$1::float8) END AS ended_at
+				ELSE ` + submittedAtSQL + `+make_interval(secs=>$1::float8) END AS ended_at
 			FROM feedback_screenshot_uploads fs WHERE state='pinned')
 		SELECT COUNT(*) FILTER (WHERE ended_at<=NOW()),
 			COUNT(*) FILTER (WHERE ended_at<=NOW() AND retry_at IS NOT NULL),
 			COUNT(*) FILTER (WHERE retained_at IS NULL),
 			COALESCE(EXTRACT(EPOCH FROM NOW()-MIN(ended_at) FILTER (WHERE ended_at<=NOW())),0)
-		FROM pinned`, s.SubmittedLimit.Seconds()).Scan(&overdue, &failed, &legacy, &oldest)
+		FROM pinned`
+	err := s.db.QueryRowContext(statusCtx, statusSQL, s.SubmittedLimit.Seconds()).Scan(&overdue, &failed, &legacy, &oldest)
 	if err != nil {
 		log.Error("feedback screenshot removal report failed", "error", err)
 		return
