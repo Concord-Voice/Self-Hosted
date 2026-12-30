@@ -126,6 +126,7 @@ func TestTOTPDisable_LockedAccountIs423WithTheLockoutEvent(t *testing.T) {
 	kr := iuKeyring(t)
 	userID := iuCreateUser(t, db, iuPassword)
 	secret := iuEnrollTOTP(t, db, kr, userID)
+	iuAddWebAuthnCredential(t, db, userID)
 	rdb, mr := iuLockoutRedis(t)
 	require.NoError(t, mr.Set(iuLockKey(userID), "1"))
 	h := iuHandler(db, rdb, kr)
@@ -148,6 +149,7 @@ func TestTOTPDisable_RecordsAfterTheTxAndClearsAfterCommit(t *testing.T) {
 	kr := iuKeyring(t)
 	userID := iuCreateUser(t, db, iuPassword)
 	secret := iuEnrollTOTP(t, db, kr, userID)
+	iuAddWebAuthnCredential(t, db, userID)
 	rdb, mr := iuLockoutRedis(t)
 	h := iuHandler(db, rdb, kr)
 

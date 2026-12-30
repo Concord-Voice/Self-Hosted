@@ -113,7 +113,7 @@ func TestIsP1Write(t *testing.T) {
 //  3. An owner that is not a hooked function is replaced by the owners of the
 //     places that use it, recursively: the callers of a helper function, or the
 //     users of a package-level const or var. This is what attributes the two
-//     disable DELETEs, which live in verifyAndDeleteTOTPTx and
+//     disable DELETEs, which live in deleteTOTPTx and
 //     deleteWebAuthnTx, to TOTPDisable and WebAuthnDeleteCredential,
 //     whose transactions they run on. It fails closed: an owner with no use in
 //     the package (an HTTP handler, say) stays in the set, and so does a helper
