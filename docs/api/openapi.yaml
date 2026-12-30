@@ -9791,7 +9791,9 @@ paths:
                     Publication outcomes remain recordable after account deletion.
                     Confirmed published images
                     remain retained. On SaaS, every submitted screenshot, including a
-                    permanently retained one, is deleted 72 hours after upload once the feedback repository holds a copy, and after 180 days without one. Unresolved publication pins become permanently retained
+                    permanently retained one, is deleted 72 hours after upload once the feedback repository holds a copy, and after 180 days without one. A self-hosted instance ends access to every submitted
+                    screenshot 45 days after its submission, or at once when its owner
+                    withdraws it. Unresolved publication pins become permanently retained
                     and eligible for offload at a separate retained_at deadline, 72 hours
                     from the first unresolved pending-to-pinned transition, without
                     claiming publication success. Later pins do not extend this deadline.
@@ -9857,6 +9859,51 @@ paths:
                     enum:
                     - feedback_disabled
                     - screenshot storage unavailable
+  /feedback/screenshots/{id}:
+    delete:
+      tags:
+      - Feedback
+      summary: Withdraw your own feedback screenshot
+      operationId: withdrawFeedbackScreenshot
+      description: 'Self-hosted only; the hosted service does not register this route.
+        Ends access to a pending or submitted screenshot at once. Its bytes and stored
+        object are deleted by the next cleanup pass, which retries a failed deletion.
+        Copies that an issue tracker or an image cache already made are not affected.
+        The route also works while feedback is disabled.
+
+
+        Rate limit: 12 requests per minute.
+
+        '
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Per-upload screenshot UUID, the last part of its media path
+      responses:
+        '204':
+          description: The screenshot is withdrawn
+        '401':
+          description: Missing or invalid Bearer token
+        '404':
+          description: The caller has no such screenshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Screenshot lifecycle storage is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /reports:
     post:
       tags:
@@ -12491,7 +12538,8 @@ paths:
         Pending images are read from PostgreSQL. Abandoned uploads expire after
         72 hours. Published or retained images remain readable from PostgreSQL
         until offload is confirmed. On SaaS, a submitted image returns 404 once
-        it is deleted, 72 hours after upload once the feedback repository holds a copy (180 days without one). Remote reads use the row''s storage_backend,
+        it is deleted, 72 hours after upload once the feedback repository holds a copy (180 days without one). On a
+        self-hosted instance it returns 404 from 45 days after its submission, or once its owner withdraws it. Remote reads use the row''s storage_backend,
         which selects the private bucket; unavailable backends return 503.
         Responses use Cache-Control: no-store, though external issue image caches
         may retain copies.
@@ -13387,7 +13435,9 @@ paths:
         after offload. On SaaS they are deleted 72 hours after upload once the feedback
         repository holds a copy, and after 180 days without one: the URL then
         answers 404, and the stored object is removed by the next daily sweep.
-        A self-hosted instance keeps them until the account is erased. The returned public URL remains the same throughout.
+        A self-hosted instance answers 404 from 45 days after the submission, or once the
+        owner withdraws the image, and then deletes the stored object. An image from before
+        submission times were recorded counts from its upload. The returned public URL remains the same throughout.
 
         Explicitly disabled feedback returns 503 feedback_disabled with Cache-Control: no-store before reading the upload body or processing images.
 

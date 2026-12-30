@@ -21,10 +21,17 @@ const (
 	// screenshot, counted from its upload, once the feedback repository holds a
 	// copy.
 	HostedRetention = 72 * time.Hour
+	// SelfHostedLimit is how long a self-hosted instance serves and keeps a
+	// submitted screenshot, counted from its submission.
+	SelfHostedLimit = 45 * 24 * time.Hour
 	// uncopiedRetention bounds a screenshot that never got a copy.
 	uncopiedRetention = 180 * 24 * time.Hour
 	// copyChecksTimeout leaves most of a pass to deletion and offload.
 	copyChecksTimeout = 10 * time.Second
+	// removeTimeout bounds one object deletion and removalsTimeout those of a
+	// pass, so an object store that hangs cannot use up the pass.
+	removeTimeout   = 5 * time.Second
+	removalsTimeout = 10 * time.Second
 )
 
 const (
@@ -44,6 +51,14 @@ const (
 	advisoryLockID  = int64(0x4653424c494645) // FSB(LIFE)
 	storagePrefix   = "feedback-screenshots/"
 	publicPrefix    = "/api/v1/media/feedback-screenshots/"
+
+	// submittedAtSQL is when the screenshot fs was submitted. Pinning sets
+	// retained_at to reservationTTL after the first unresolved submission, and
+	// later pins, retries and restarts leave it alone. Rows that migration
+	// 000177 backfilled have no submission time, so they count from the upload,
+	// which can only end access earlier.
+	submittedAtSQL = `COALESCE(fs.retained_at-INTERVAL '72 hours',LEAST(fs.created_at,
+		(SELECT min(mf.created_at) FROM media_files mf WHERE mf.storage_key='` + storagePrefix + `'||fs.object_key::text)))`
 )
 
 var (
@@ -73,6 +88,15 @@ type Service struct {
 	// Copied gates that deletion: a screenshot without a copy stays, up to
 	// uncopiedRetention. Nil means that nothing has a copy.
 	Copied CopyChecker
+	// SubmittedLimit ends access to a submitted screenshot this long after its
+	// submission, and makes Sweep remove its object and then its record. Zero
+	// means no such limit.
+	SubmittedLimit time.Duration
+	// Remove deletes an object from the backend recorded for it. Sweep needs it
+	// only with a SubmittedLimit.
+	Remove func(ctx context.Context, backend *string, key string) error
+
+	lastPass time.Time // The last sweep without a failure in this process.
 }
 
 // New creates a lifecycle service backed by PostgreSQL.
@@ -354,18 +378,20 @@ func (s *Service) Read(ctx context.Context, key string) (data []byte, contentTyp
 	}
 	var state string
 	var owner sql.NullString
-	var active, putCompleted bool
+	var active, putCompleted, ended bool
 	var mime sql.NullString
-	err = s.db.QueryRowContext(ctx, `SELECT state,user_id,expires_at>NOW(),put_completed,staged_data,content_type
-        FROM feedback_screenshot_uploads WHERE object_key=$1`, id).
-		Scan(&state, &owner, &active, &putCompleted, &data, &mime)
+	err = s.db.QueryRowContext(ctx, `SELECT state,user_id,expires_at>NOW(),put_completed,staged_data,content_type,
+            $2::float8>0 AND (fs.user_id IS NULL OR `+submittedAtSQL+`<=NOW()-make_interval(secs=>$2::float8))
+        FROM feedback_screenshot_uploads fs WHERE object_key=$1`, id, s.SubmittedLimit.Seconds()).
+		Scan(&state, &owner, &active, &putCompleted, &data, &mime, &ended)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, "", true, true, nil
+		served := s.SubmittedLimit <= 0 // Without a record, no deadline can be checked.
+		return nil, "", served, served, nil
 	}
 	if err != nil {
 		return nil, "", false, false, fmt.Errorf("read screenshot lifecycle: %w", err)
 	}
-	allowed = state == "pinned" || (state == "pending" && owner.Valid && active)
+	allowed = (state == "pinned" && !ended) || (state == "pending" && owner.Valid && active)
 	if !allowed {
 		return nil, "", false, false, nil
 	}
@@ -395,6 +421,11 @@ func (s *Service) Read(ctx context.Context, key string) (data []byte, contentTyp
 // Rows that need no copy are claimed first, then those waiting longest, so a
 // backlog without copies cannot hold up the rest.
 //
+// With a SubmittedLimit, submitted images past it are claimed without a copy
+// check. Their object, and that of a withdrawn image, is deleted before the
+// row: a row whose object could not be deleted stays, unreadable, as the record
+// of the unfinished work.
+//
 // Failed rows keep a retry lease so one bad deletion cannot block every later
 // abandoned upload.
 func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
@@ -409,13 +440,14 @@ func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
         WHERE ((state='pending' AND (expires_at<=NOW() OR user_id IS NULL))
             OR (state='pinned' AND (user_id IS NULL OR ($2::float8>0 AND LEAST(fs.created_at,
                 (SELECT min(mf.created_at) FROM media_files mf WHERE mf.storage_key=$4||fs.object_key::text)
-                )<=NOW()-make_interval(secs=>CASE WHEN staged_data IS NULL THEN $2::float8 ELSE $5::float8 END)))))
+                )<=NOW()-make_interval(secs=>CASE WHEN staged_data IS NULL THEN $2::float8 ELSE $5::float8 END))
+                OR ($6::float8>0 AND `+submittedAtSQL+`<=NOW()-make_interval(secs=>$6::float8)))))
           AND (retry_at IS NULL OR retry_at<=NOW())
         ORDER BY (state='pinned' AND user_id IS NOT NULL),retry_at NULLS FIRST,expires_at,object_key FOR UPDATE SKIP LOCKED LIMIT $1
     ) UPDATE feedback_screenshot_uploads fs
       SET retry_at=NOW()+$3::interval,updated_at=NOW()
       FROM expired WHERE fs.object_key=expired.object_key RETURNING fs.object_key`,
-		maxSweepBatch, s.Retention.Seconds(), failedRetry.String(), storagePrefix, uncopiedRetention.Seconds())
+		maxSweepBatch, s.Retention.Seconds(), failedRetry.String(), storagePrefix, uncopiedRetention.Seconds(), s.SubmittedLimit.Seconds())
 	if err != nil {
 		return 0, fmt.Errorf("claim expired screenshots: %w", err)
 	}
@@ -431,7 +463,13 @@ func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
 	var unchecked []uuid.UUID
 	checkCtx, cancel := context.WithTimeout(ctx, copyChecksTimeout)
 	defer cancel()
+	removeCtx, cancelRemovals := context.WithTimeout(ctx, removalsTimeout)
+	defer cancelRemovals()
 	for _, id := range ids {
+		if err := s.removeObject(ctx, removeCtx, id); err != nil {
+			failures = append(failures, redacted{err, id})
+			continue
+		}
 		needsCopy, err := s.needsCopy(ctx, id)
 		if err != nil {
 			failures = append(failures, err)
@@ -468,9 +506,85 @@ func (s *Service) Sweep(ctx context.Context) (deletedCount int, retErr error) {
 	return deletedCount, errors.Join(failures...)
 }
 
+// removeObject deletes the stored object of a claimed image whose access has
+// ended. It runs outside reclaimOne's transaction, so account erasure never
+// waits for the object store: an image past its limit or without an owner stays
+// that way, and the retry lease keeps Offload away. An upload with an uncertain
+// outcome counts as stored. removals bounds only the deletion, so a hung store
+// cannot fail an image that has no object. media.OrphanReaper stays the backstop.
+func (s *Service) removeObject(ctx, removals context.Context, id uuid.UUID) error {
+	if s.SubmittedLimit <= 0 {
+		return nil
+	}
+	var backend *string
+	err := s.db.QueryRowContext(ctx, `SELECT storage_backend FROM feedback_screenshot_uploads fs
+		WHERE object_key=$1 AND state='pinned' AND (put_completed OR put_attempts>0)
+		  AND (user_id IS NULL OR `+submittedAtSQL+`<=NOW()-make_interval(secs=>$2::float8))`,
+		id, s.SubmittedLimit.Seconds()).Scan(&backend)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read expired screenshot object: %w", err)
+	}
+	if s.Remove == nil {
+		return fmt.Errorf("remove expired screenshot object: %w", ErrInvalid)
+	}
+	removeCtx, cancel := context.WithTimeout(removals, removeTimeout)
+	defer cancel()
+	if err = s.Remove(removeCtx, backend, storageKey(id)); err != nil {
+		return fmt.Errorf("remove expired screenshot object: %w", err)
+	}
+	return nil
+}
+
+// Withdraw ends access to userID's screenshot at once and hands it to the next
+// Sweep, ahead of any retry lease. expires_at records the time of withdrawal.
+// The ledger row is locked before the metadata, in the order Sweep and Offload
+// use. ErrInvalid means that userID has no such screenshot.
+func (s *Service) Withdraw(ctx context.Context, userID, objectID string) (retErr error) {
+	uid, err := uuid.Parse(userID)
+	if err != nil {
+		return ErrInvalid
+	}
+	id, err := parsePublicPath(publicPrefix + objectID)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin screenshot withdrawal: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // The next defer reports rollback errors.
+	defer rollbackScreenshotTx(tx, "screenshot withdrawal", &retErr)
+	result, err := tx.ExecContext(ctx, `UPDATE feedback_screenshot_uploads
+		SET user_id=NULL,retry_at=NULL,expires_at=NOW(),updated_at=NOW()
+		WHERE object_key=$1 AND user_id=$2 AND state<>'deleted'`, id, uid)
+	if err != nil {
+		return fmt.Errorf("withdraw screenshot: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check screenshot withdrawal: %w", err)
+	}
+	if n != 1 {
+		return ErrInvalid
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM media_files WHERE storage_key=$1 AND media_tier=1`, storageKey(id)); err != nil {
+		return fmt.Errorf("delete withdrawn screenshot metadata: %w", err)
+	}
+	if err = tx.Commit(); err != nil {
+		return fmt.Errorf("commit screenshot withdrawal: %w", err)
+	}
+	return nil
+}
+
 // needsCopy reports whether a claimed row is a live user's submitted screenshot
 // that is still inside uncopiedRetention.
 func (s *Service) needsCopy(ctx context.Context, id uuid.UUID) (needsCopy bool, err error) {
+	if s.SubmittedLimit > 0 {
+		return false, nil
+	}
 	err = s.db.QueryRowContext(ctx, `SELECT state='pinned' AND user_id IS NOT NULL
             AND LEAST(fs.created_at,
                 (SELECT min(mf.created_at) FROM media_files mf WHERE mf.storage_key=$3||fs.object_key::text)
@@ -503,7 +617,8 @@ func (s *Service) reclaimOne(ctx context.Context, id uuid.UUID, copied bool) (re
             ($2::float8>0 AND LEAST(fs.created_at,
                 (SELECT min(mf.created_at) FROM media_files mf WHERE mf.storage_key=$3||fs.object_key::text)
                 )<=NOW()-make_interval(secs=>$2::float8))
-		FROM feedback_screenshot_uploads fs WHERE object_key=$1 FOR UPDATE`, id, retention.Seconds(), storagePrefix).Scan(&state, &owner, &pastRetention); err != nil {
+            OR ($4::float8>0 AND `+submittedAtSQL+`<=NOW()-make_interval(secs=>$4::float8))
+		FROM feedback_screenshot_uploads fs WHERE object_key=$1 FOR UPDATE`, id, retention.Seconds(), storagePrefix, s.SubmittedLimit.Seconds()).Scan(&state, &owner, &pastRetention); err != nil {
 		return fmt.Errorf("lock expired screenshot cleanup: %w", err)
 	}
 	if state != "pending" && (state != "pinned" || (owner.Valid && !pastRetention)) {
@@ -760,12 +875,16 @@ func (s *Service) Start(ctx context.Context, resolve ResolvePutter, checker Disk
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		var lastCappedReport time.Time
+		if log != nil { // The first pass removes the backlog that this counts.
+			s.reportEndedAccess(ctx, log)
+		}
 		for {
 			s.runPass(ctx, resolve, checker, log)
 			if log != nil && time.Since(lastCappedReport) >= time.Hour && ctx.Err() == nil {
 				lastCappedReport = time.Now()
 				s.reportCappedOffloads(ctx, log)
 				s.reportUncopied(ctx, log)
+				s.reportEndedAccess(ctx, log)
 			}
 			select {
 			case <-ctx.Done():
@@ -781,6 +900,9 @@ func (s *Service) runPass(ctx context.Context, resolve ResolvePutter, checker Di
 	passCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	count, sweepErr := s.Sweep(passCtx)
+	if sweepErr == nil {
+		s.lastPass = time.Now().UTC()
+	}
 	offloaded := 0
 	var offloadErr error
 	if resolve != nil && checker != nil && passCtx.Err() == nil {
@@ -829,4 +951,40 @@ func (s *Service) reportUncopied(ctx context.Context, log *logger.Logger) {
 	} else if uncopied > 0 {
 		log.Warn("feedback screenshots are kept because no copy in the feedback repository is confirmed", "uncopied_count", uncopied)
 	}
+}
+
+// reportEndedAccess counts submitted screenshots that are no longer readable
+// but not yet removed. removal_failed ones wait for a retry, and
+// legacy_dates counts live rows whose deadline comes from the upload time.
+func (s *Service) reportEndedAccess(ctx context.Context, log *logger.Logger) {
+	if s.SubmittedLimit <= 0 {
+		return
+	}
+	statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var overdue, failed, legacy int
+	var oldest float64
+	err := s.db.QueryRowContext(statusCtx, `WITH pinned AS (
+			SELECT retry_at,retained_at,CASE WHEN user_id IS NULL THEN expires_at
+				ELSE `+submittedAtSQL+`+make_interval(secs=>$1::float8) END AS ended_at
+			FROM feedback_screenshot_uploads fs WHERE state='pinned')
+		SELECT COUNT(*) FILTER (WHERE ended_at<=NOW()),
+			COUNT(*) FILTER (WHERE ended_at<=NOW() AND retry_at IS NOT NULL),
+			COUNT(*) FILTER (WHERE retained_at IS NULL),
+			COALESCE(EXTRACT(EPOCH FROM NOW()-MIN(ended_at) FILTER (WHERE ended_at<=NOW())),0)
+		FROM pinned`, s.SubmittedLimit.Seconds()).Scan(&overdue, &failed, &legacy, &oldest)
+	if err != nil {
+		log.Error("feedback screenshot removal report failed", "error", err)
+		return
+	}
+	lastPass := "none since start"
+	if !s.lastPass.IsZero() {
+		lastPass = s.lastPass.Format(time.RFC3339)
+	}
+	report := log.Info
+	if failed > 0 {
+		report = log.Warn
+	}
+	report("feedback screenshot removal status", "overdue_count", overdue, "removal_failed_count", failed,
+		"oldest_overdue_hours", int(oldest/3600), "legacy_dates_count", legacy, "last_successful_pass", lastPass)
 }

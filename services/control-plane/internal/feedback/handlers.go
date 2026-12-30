@@ -122,6 +122,8 @@ type ScreenshotPinner interface {
 	Pin(context.Context, string, []string) (string, error)
 	ConfirmPublished(context.Context, string, []string) error
 	ReleaseRejected(context.Context, string, []string) error
+	// Withdraw ends access to one screenshot owned by the user.
+	Withdraw(ctx context.Context, userID, objectID string) error
 }
 
 // Handler owns the POST /api/v1/feedback endpoint.
@@ -307,6 +309,29 @@ func sanitizeRequest(req *submitRequest) {
 		req.Diagnostics.GPU.Renderer = Sanitize(req.Diagnostics.GPU.Renderer)
 	}
 	req.Diagnostics.Logs = Sanitize(req.Diagnostics.Logs)
+}
+
+// WithdrawScreenshot ends access to one of the caller's own screenshots.
+// DELETE /api/v1/feedback/screenshots/:id, self-hosted only. A missing image and
+// someone else's give the same answer, so the route confirms no other image.
+func (h *Handler) WithdrawScreenshot(c *gin.Context) {
+	if h.screenshotPinner == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "screenshot storage unavailable"})
+		return
+	}
+	err := h.screenshotPinner.Withdraw(c.Request.Context(), c.GetString("user_id"), c.Param("id"))
+	if errors.Is(err, feedbackscreenshots.ErrInvalid) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "screenshot not found"})
+		return
+	}
+	if err != nil {
+		if h.log != nil { // The disabled handler has none.
+			h.log.Error("feedback screenshot withdrawal failed", "error", err)
+		}
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "screenshot storage unavailable"})
+		return
+	}
+	c.Status(http.StatusNoContent)
 }
 
 // A provider outcome must settle its pin even if the client disconnected or

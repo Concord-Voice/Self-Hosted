@@ -364,6 +364,10 @@ func newFeedbackScreenshotRouterFixtureWithGitHubToken(t *testing.T, instance, r
 		(uploader_id,file_type,media_tier,mime_type,file_size,storage_key)
 		VALUES ($1,'photo',1,'image/jpeg',25,$2)`, feedbackScreenshotUserID, feedbackScreenshotObjectKey)
 	require.NoError(t, err)
+	// Migration 000177 gave every such image a lifecycle row.
+	_, err = db.Exec(`INSERT INTO feedback_screenshot_uploads (object_key,user_id,size_bytes,state,put_completed,published,expires_at)
+		VALUES (substring($2 from 22)::uuid,$1,25,'pinned',TRUE,TRUE,NOW())`, feedbackScreenshotUserID, feedbackScreenshotObjectKey)
+	require.NoError(t, err)
 	store := &feedbackScreenshotStore{objects: map[string][]byte{feedbackScreenshotObjectKey: []byte("owned-previous-screenshot")}}
 	natsURL, busKeys := natstest.DisconnectedBus(t)
 	cfg := &config.Config{
@@ -602,6 +606,32 @@ func TestNewRouter_FeedbackScreenshotModeControls(t *testing.T) {
 			assert.Equal(t, "owned-previous-screenshot", proxy.Body.String())
 			_, gets, _ := f.store.counts()
 			assert.Equal(t, 1, gets)
+		})
+	}
+}
+
+func TestNewRouter_SubmittedScreenshotLimitAndWithdrawal(t *testing.T) {
+	const withdrawPath = "/api/v1/feedback/screenshots/22222222-2222-4222-8222-222222222222"
+	for _, cell := range []struct {
+		instance          string
+		aged, withdrawing int
+	}{
+		{"self-hosted", http.StatusNotFound, http.StatusNoContent},
+		{"saas", http.StatusOK, http.StatusNotFound},
+	} {
+		t.Run(cell.instance, func(t *testing.T) {
+			f := newFeedbackScreenshotRouterFixture(t, cell.instance, "owned/feedback")
+			live, _ := f.request(http.MethodGet, feedbackScreenshotPublicPath, "", "", "")
+			require.Equal(t, http.StatusOK, live.Code)
+			_, err := f.db.Exec(`UPDATE media_files SET created_at=NOW()-INTERVAL '45 days' WHERE storage_key=$1`, feedbackScreenshotObjectKey)
+			require.NoError(t, err)
+			aged, _ := f.request(http.MethodGet, feedbackScreenshotPublicPath, "", "", "")
+			assert.Equal(t, cell.aged, aged.Code)
+
+			anonymous, _ := f.request(http.MethodDelete, withdrawPath, "", "", "")
+			assert.NotEqual(t, http.StatusNoContent, anonymous.Code)
+			withdrawn, _ := f.request(http.MethodDelete, withdrawPath, "", "", f.token(t, true))
+			assert.Equal(t, cell.withdrawing, withdrawn.Code, withdrawn.Body.String())
 		})
 	}
 }

@@ -575,6 +575,16 @@ func runControlPlane() (runErr error) {
 		}
 		return store, nil
 	}
+	screenshots.Remove = func(ctx context.Context, backend *string, key string) error {
+		store, err := storageRegistry.ResolveRow(backend)
+		if err != nil {
+			return err
+		}
+		if store == nil {
+			return fmt.Errorf("feedback screenshot backend resolved to no client")
+		}
+		return store.DeleteObject(ctx, key)
+	}
 	waitFeedbackScreenshots = screenshots.Start(cleanupCtx, resolveScreenshotStore, screenshotWatermark, log)
 
 	// Tier-2 orphan reclamation (#2759 follow-on). A SIBLING of the sweeper

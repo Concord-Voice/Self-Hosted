@@ -128,6 +128,8 @@ The client encrypts a message attachment before upload. The control plane stores
 
 The server can decode profile images such as avatars and banners. It processes them before storage. The same bucket can therefore contain both ciphertext and server-readable images. [Upload and delivery](../services/control-plane/internal/media)
 
+Feedback screenshots are also server-readable. A pending one expires after 72 hours. On a self-hosted instance a submitted one stops being readable 45 days after its submission, or when its owner withdraws it. The [lifecycle worker](../services/control-plane/internal/feedbackscreenshots/service.go) then deletes the stored object and its record, in that order, so a failed deletion stays counted and is retried every hour.
+
 The installer records `SELFHOST_STORAGE_MODE` during fresh configuration. Bundled mode uses MinIO and a named volume. In `byo-s3` mode, the [storage overlay](../docker-compose.byo-s3.yml) selects the external S3-compatible provider for the instance. Changing an endpoint does not move existing objects. [Storage guide](https://github.com/Concord-Voice/Self-Hosted/wiki/Storage)
 
 ## Joining a voice channel
