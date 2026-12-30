@@ -79,6 +79,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 ### Fixed
 
 - **Encryption:** Replacing an account's encryption key now deletes its recovery key, which could only open the old one. Before, a later recovery with it brought back the old private key and lost the new one. Set up a new recovery key afterwards. A recovery key that was made before an earlier replacement is not repaired: set up a new one if you replaced your encryption key since you made it.
+- **Development:** The control plane starts again when Docker Compose runs it with the default SaaS instance type. The base Compose file and `.env.example` asked for the self-hosted email and age policies, which a SaaS instance refuses. On a development stack, remove `EMAIL_POLICY=optional` and `AGE_POLICY=disabled` from your root `.env`. Self-hosted servers keep their settings.
 - **Accounts:** On a self-hosted server with `EMAIL_POLICY=optional` or `disabled`, an account without an email address can open the live connection, keeps its access after a password or key change, and can erase itself. No email confirmation is asked for when none could arrive.
 - **Accounts:** Password sign-in works again for an account whose email address is stored with capital letters. When two addresses differ only by case, the one that is typed exactly wins.
 - **Accounts:** Registration again refuses an email address that has no real domain, such as an IP address or `localhost`.
@@ -105,6 +106,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Security
 
+- **MFA:** **BREAKING** An account can no longer remove its last authenticator app or security key: `POST /api/v1/mfa/totp/disable` and `DELETE /api/v1/mfa/webauthn/credentials/{id}` answer `409` with `inline_factor_required`. This applies on every server, so an account that has one can no longer turn MFA fully off. Before, a user could enroll one factor to pass `REQUIRE_MFA_AT_SIGNUP=true` and then remove it. To replace your only factor, add the new one first. An authenticator app cannot yet be replaced with another one directly, so add a security key before you remove it. The same steps work with backup codes if the app is lost.
 - **Self-Hosted:** The nginx access logs now hold only the minute, a route class, the status and a latency bucket. The Admin Console virtual host no longer logs addresses, account names, referrers and user agents, and no longer writes request details to the host's nginx error log. Tools that parse the old log format need an update. (#866)
 - **Accounts:** A sign-in guess for an unknown username or email now counts before its password is checked, the same as for a real account, so a burst of guesses cannot pass the limit or tell the two apart.
 - **Admin:** When age re-enablement cannot confirm the account's state after it clears the block, it puts the block back.

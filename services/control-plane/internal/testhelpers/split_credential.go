@@ -156,9 +156,7 @@ func (ts *TestServer) GiveAccountKey(t *testing.T, userID string) *rsa.PrivateKe
 	if err != nil {
 		t.Fatalf("testhelpers: account public key: %v", err)
 	}
-	if _, err := ts.DB.Exec(`UPDATE public_keys SET public_key = $1 WHERE user_id = $2`, spki, userID); err != nil {
-		t.Fatalf("testhelpers: store account public key: %v", err)
-	}
+	ts.setPublicKey(t, userID, spki)
 	return key
 }
 

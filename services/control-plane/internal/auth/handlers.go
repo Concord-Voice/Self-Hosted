@@ -3141,7 +3141,7 @@ func MFAUpgradeBypassKey(userID, refreshSessionID string) string {
 }
 
 // MFAUpgradeBypassValue ties a bypass to the enable it was earned against, so
-// turning MFA off and on again voids it.
+// a later enable voids it.
 func MFAUpgradeBypassValue(mfaEnabledAt time.Time) string {
 	return strconv.FormatInt(mfaEnabledAt.UnixMicro(), 10)
 }

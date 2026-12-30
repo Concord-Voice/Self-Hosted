@@ -384,6 +384,14 @@ func (ts *TestServer) insertE2EEKeys(t *testing.T, userID string) {
 	}
 }
 
+// setPublicKey replaces the fixture public key of a user.
+func (ts *TestServer) setPublicKey(t *testing.T, userID string, spki []byte) {
+	t.Helper()
+	if _, err := ts.DB.Exec(`UPDATE public_keys SET public_key = $1 WHERE user_id = $2`, spki, userID); err != nil {
+		t.Fatalf("testhelpers: store public key: %v", err)
+	}
+}
+
 // createTestUserWithVerification inserts a user and returns a TestUser.
 // Shared implementation for CreateTestUser and CreateTestUserUnverified.
 func (ts *TestServer) createTestUserWithVerification(t *testing.T, username string, emailVerified bool) TestUser {
