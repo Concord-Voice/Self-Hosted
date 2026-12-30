@@ -173,6 +173,12 @@ type PermissionChangeNotifier interface {
 	NotifyPermissionsChanged(ctx context.Context, userID string)
 }
 
+// TokenPairIssuer mints the continuation token pair after a primary email
+// change rotates credential_epoch. Implemented by *auth.Handler.
+type TokenPairIssuer interface {
+	IssueTokenPair(c *gin.Context, userID, expectedEpoch string) (accessToken, refreshToken, sessionID string, err error)
+}
+
 // Handler implements MFA API endpoints and the Verifier interface.
 type Handler struct {
 	phone              *PhoneOperations
@@ -191,6 +197,7 @@ type Handler struct {
 	permNotifier       PermissionChangeNotifier
 	credFence          *credepoch.Fence
 	requireMFAAtSignup bool
+	tokenPairs         TokenPairIssuer
 }
 
 // Ensure Handler implements Verifier at compile time.
@@ -290,6 +297,12 @@ func (h *Handler) SetPermissionChangeNotifier(n PermissionChangeNotifier) {
 // HasPermissionInvalidator gives.
 func (h *Handler) HasPermissionChangeNotifier() bool {
 	return h.permNotifier != nil
+}
+
+// SetTokenPairIssuer injects the issuer of the continuation pair returned after
+// a primary email change.
+func (h *Handler) SetTokenPairIssuer(issuer TokenPairIssuer) {
+	h.tokenPairs = issuer
 }
 
 // invalidatePermissionState bumps userID's permission generation after a

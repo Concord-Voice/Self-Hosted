@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
@@ -25,7 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testInternalPassword = "TestPassword123!"
+const testInternalPassword = "TestPassword123!" // pragma: allowlist secret
 
 func newBackupEmailInternalRouter(h *Handler, userID, credEpoch string) *gin.Engine {
 	gin.SetMode(gin.TestMode)
@@ -77,7 +78,7 @@ func TestBackupEmailsInternalClosedDBAndHelperErrors(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, status)
 	status, _ = validateMatureBackupTargetTx(context.Background(), tx, userID, uuid.NewString())
 	assert.Equal(t, http.StatusInternalServerError, status)
-	status, _ = applyPrimaryEmailChangeTx(context.Background(), tx, userID, "a@b.test", "", nil)
+	status, _ = applyPrimaryEmailChangeTx(context.Background(), tx, userID, "a@b.test", "", false, nil)
 	assert.Equal(t, http.StatusInternalServerError, status)
 
 	mr := miniredis.RunT(t)
@@ -309,4 +310,32 @@ func TestEmailMFATargetResolutionAndStatus(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, wDBErr.Code)
 
 	assert.Equal(t, http.StatusInternalServerError, doInternalReq(r, http.MethodGet, "/email-sms-status", "").Code)
+}
+
+type stubTokenPairIssuer struct{ err error }
+
+func (s stubTokenPairIssuer) IssueTokenPair(*gin.Context, string, string) (string, string, string, error) {
+	return "access", "refresh", "session", s.err
+}
+
+func TestAppendEmailChangeContinuationIsAllOrNothing(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	for name, tc := range map[string]struct {
+		issuer TokenPairIssuer
+		op     *credepoch.Op
+		want   gin.H
+	}{
+		"no issuer":   {nil, &credepoch.Op{}, gin.H{}},
+		"no fence":    {stubTokenPairIssuer{}, nil, gin.H{}},
+		"mint failed": {stubTokenPairIssuer{err: auth.ErrContinuationEpochAdvanced}, &credepoch.Op{}, gin.H{}},
+		"minted":      {stubTokenPairIssuer{}, &credepoch.Op{}, gin.H{"access_token": "access", "refresh_token": "refresh", "session_id": "session"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := &Handler{log: logger.New("error")}
+			h.SetTokenPairIssuer(tc.issuer)
+			resp := gin.H{}
+			h.appendEmailChangeContinuation(c, resp, "user", tc.op)
+			assert.Equal(t, tc.want, resp)
+		})
+	}
 }

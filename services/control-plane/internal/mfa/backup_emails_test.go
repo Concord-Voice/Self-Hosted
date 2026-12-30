@@ -15,6 +15,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountguard"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/google/uuid"
+	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -198,4 +199,93 @@ func TestBackupEmailsLifecycleAndPrimaryChange(t *testing.T) {
 	var resCount int
 	require.NoError(t, ts.DB.QueryRow(`SELECT COUNT(*) FROM user_email_reservations WHERE user_id = $1 AND reason = 'displaced_primary'`, user.ID).Scan(&resCount))
 	assert.Equal(t, 1, resCount)
+}
+
+// Confirming an email change rotates credential_epoch, which kills the caller's
+// own tokens. The response must carry a continuation pair that keeps the caller
+// signed in, as ChangePassword does.
+func TestChangePrimaryEmailConfirmReturnsContinuationPair(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "emailcontinue")
+	otherSession := refreshTokenOf(t, passwordLogin(ts, user))
+
+	changeID := uuid.NewString()
+	newPrimary := "continue-" + uuid.NewString()[:8] + "@example.test"
+	require.NoError(t, ts.Redis.Set(context.Background(), "primary_email_change:"+changeID,
+		fmt.Sprintf("%s:%s:%s", user.ID, newPrimary, sha256HexTest("246810")), 10*time.Minute).Err())
+
+	confirmW := doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken,
+		`{"change_id":"`+changeID+`","code":"246810"}`)
+	require.Equal(t, http.StatusOK, confirmW.Code, confirmW.Body.String())
+	var body struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		SessionID    string `json:"session_id"`
+	}
+	require.NoError(t, json.Unmarshal(confirmW.Body.Bytes(), &body))
+
+	oldW := doAuthedJSONReq(t, ts, http.MethodGet, "/api/v1/users/me", user.AccessToken, "")
+	assert.Equal(t, http.StatusUnauthorized, oldW.Code, "the pre-change access token must stay dead")
+
+	meW := doAuthedJSONReq(t, ts, http.MethodGet, "/api/v1/users/me", body.AccessToken, "")
+	require.Equal(t, http.StatusOK, meW.Code, meW.Body.String())
+	assert.Contains(t, meW.Body.String(), newPrimary)
+
+	assert.NotEmpty(t, body.SessionID)
+	assert.Equal(t, http.StatusOK, refreshWith(ts, body.RefreshToken).Code)
+	assert.Equal(t, http.StatusUnauthorized, refreshWith(ts, otherSession).Code, "every pre-change session must stay ended")
+}
+
+// Turning MFA on does not end older sessions. A change that began before MFA
+// was on, on a password alone, must not move the email or mint a session that
+// never owes the new factor. A change that proved MFA at begin completes.
+func TestChangePrimaryEmailConfirmRechecksMFA(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "emailmfarecheck")
+
+	begin := func(newEmail, proof string) string {
+		t.Helper()
+		w := doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/begin", user.AccessToken,
+			`{"new_email":"`+newEmail+`","password":"`+testhelpers.TestAuthPlaintext+`"`+proof+`}`)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var body struct {
+			ChangeID string `json:"change_id"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		// The emailed code is random. Swap its hash for a known one and keep
+		// everything else that begin stored.
+		key := "primary_email_change:" + body.ChangeID
+		stored, err := ts.Redis.Get(context.Background(), key).Result()
+		require.NoError(t, err)
+		parts := strings.SplitN(stored, ":", 4)
+		parts[2] = sha256HexTest("246810")
+		require.NoError(t, ts.Redis.Set(context.Background(), key, strings.Join(parts, ":"), 10*time.Minute).Err())
+		return body.ChangeID
+	}
+	confirm := func(changeID string) *httptest.ResponseRecorder {
+		return doAuthedJSONReq(t, ts, http.MethodPost, "/api/v1/users/me/email/confirm", user.AccessToken,
+			`{"change_id":"`+changeID+`","code":"246810"}`)
+	}
+	account := func() (email, epoch string) {
+		require.NoError(t, ts.DB.QueryRow(`SELECT email, COALESCE(credential_epoch, '') FROM users WHERE id = $1`, user.ID).Scan(&email, &epoch))
+		return email, epoch
+	}
+
+	suffix := uuid.NewString()[:8] + "@example.test"
+	early := begin("early-"+suffix, "")
+	secret, _ := enrollTOTP(t, ts, user)
+	emailBefore, epochBefore := account()
+
+	w := confirm(early)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.NotContains(t, w.Body.String(), "access_token")
+	emailAfter, epochAfter := account()
+	assert.Equal(t, emailBefore, emailAfter)
+	assert.Equal(t, epochBefore, epochAfter)
+
+	code, err := totp.GenerateCode(secret, time.Now())
+	require.NoError(t, err)
+	w = confirm(begin("proved-"+suffix, `,"mfa_code":"`+code+`"`))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "access_token")
 }

@@ -14429,6 +14429,15 @@ paths:
       responses:
         '200':
           description: Primary email updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrimaryEmailChangeResponse'
+        '409':
+          description: >-
+            The email address is in use, or multi-factor authentication was turned on after
+            this change began without it. In the second case nothing changed, and the client
+            starts again from `/users/me/email/begin`.
   /mfa/backup-emails:
     get:
       tags:
@@ -30099,6 +30108,33 @@ components:
           type: integer
           minimum: 0
           description: Currently applied exception version; zero requires that no row exists
+    PrimaryEmailChangeResponse:
+      type: object
+      required:
+      - message
+      - email
+      properties:
+        message:
+          type: string
+        email:
+          type: string
+          format: email
+        access_token:
+          type: string
+          description: >-
+            Continuation access token minted under the new credential epoch that this change
+            established. The change ends every earlier session of the user, including the
+            caller's. The server sends all three continuation fields or none. If they are
+            absent, the email change still committed, and the client MUST re-authenticate and
+            MUST NOT retry the request.
+        refresh_token:
+          type: string
+          description: Continuation refresh token. Present only with access_token and session_id.
+        session_id:
+          type: string
+          description: >-
+            Identifier of the continuation session. This is a new session, so it carries no
+            previous_session_id. Present only with access_token and refresh_token.
     ChangePasswordResponse:
       type: object
       required:

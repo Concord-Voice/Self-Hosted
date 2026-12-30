@@ -1355,6 +1355,7 @@ func NewRouter(
 	authHandler.SetDefaultMethodReader(stepup.DefaultMethodReader(db))
 	mfaHandler.SetLoginCompleter(authHandler)
 	mfaHandler.SetRecoveryCompleter(authHandler)
+	mfaHandler.SetTokenPairIssuer(authHandler)
 	// A committed factor change bumps the user's permission generation (#3453):
 	// the MFA mask reads P1, so a cached value would otherwise outlive it. It
 	// then tells the user's own clients to re-read (#3456).

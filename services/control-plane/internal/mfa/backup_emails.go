@@ -41,6 +41,10 @@ const (
 	errMsgFailedUpdateEmailTarget = "Failed to update email MFA target"
 	errMsgFailedStartEmailChange  = "Failed to start email change"
 	errMsgFailedUpdateEmail       = "Failed to update email"
+	errMsgRestartEmailChange      = "Multi-factor authentication was turned on after this change started. Start the email change again."
+
+	// primaryEmailChangeMFAProved ends a pending change whose begin proved MFA.
+	primaryEmailChangeMFAProved = ":mfa"
 )
 
 type backupEmailItem struct {
@@ -533,6 +537,9 @@ func (h *Handler) ChangePrimaryEmailBegin(c *gin.Context) {
 	}
 	changeID := uuid.NewString()
 	val := fmt.Sprintf("%s:%s:%s", userID, norm, hashCodeSHA256(code))
+	if subj.MFAEnabled {
+		val += primaryEmailChangeMFAProved
+	}
 	if err := h.redis.Set(ctx, redisKeyPrimaryEmailChangePfx+changeID, val, backupEmailVerifyTTL).Err(); err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgFailedStartEmailChange})
 		return
@@ -547,7 +554,8 @@ func (h *Handler) ChangePrimaryEmailBegin(c *gin.Context) {
 }
 
 // ChangePrimaryEmailConfirm completes a primary email change (#108): reserves
-// the displaced primary for 72h, updates users.email, and rotates credential_epoch.
+// the displaced primary for 72h, updates users.email, rotates credential_epoch,
+// and returns a continuation token pair for the caller.
 func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 	userID := c.GetString("user_id")
 	ctx := c.Request.Context()
@@ -570,7 +578,7 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 		return
 	}
 
-	newEmail, status, msg := h.consumePrimaryEmailChangeCode(ctx, userID, req.ChangeID, code)
+	newEmail, mfaProved, status, msg := h.consumePrimaryEmailChangeCode(ctx, userID, req.ChangeID, code)
 	if status != 0 {
 		c.JSON(status, gin.H{"error": msg})
 		return
@@ -600,7 +608,7 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 		}
 	}()
 
-	if status, msg := applyPrimaryEmailChangeTx(ctx, tx, userID, newEmail, middleware.TokenCredentialEpoch(c), fenceOp); status != 0 {
+	if status, msg := applyPrimaryEmailChangeTx(ctx, tx, userID, newEmail, middleware.TokenCredentialEpoch(c), mfaProved, fenceOp); status != 0 {
 		c.JSON(status, gin.H{"error": msg})
 		return
 	}
@@ -618,7 +626,28 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 	}
 
 	_ = h.redis.Del(ctx, redisKeyPrimaryEmailChangePfx+req.ChangeID).Err()
-	c.JSON(http.StatusOK, gin.H{"message": "Primary email updated", "email": newEmail})
+	resp := gin.H{"message": "Primary email updated", "email": newEmail}
+	h.appendEmailChangeContinuation(c, resp, userID, fenced)
+	c.JSON(http.StatusOK, resp)
+}
+
+// appendEmailChangeContinuation adds a token pair minted under the epoch this
+// change committed, because the rotation ended the caller's own session. It is
+// best-effort, like the password change: a mint failure, or a later credential
+// change that already advanced the epoch, leaves the fields out and the client
+// signs in again. The committed email change never fails here.
+func (h *Handler) appendEmailChangeContinuation(c *gin.Context, resp gin.H, userID string, fenced *credepoch.Op) {
+	if h.tokenPairs == nil || fenced == nil {
+		return
+	}
+	accessToken, refreshToken, sessionID, err := h.tokenPairs.IssueTokenPair(c, userID, fenced.NewEpochValue())
+	if err != nil {
+		h.log.Error("Continuation pair skipped; client re-login required", "error_class", "continuation_mint")
+		return
+	}
+	resp["access_token"] = accessToken
+	resp["refresh_token"] = refreshToken
+	resp["session_id"] = sessionID
 }
 
 func checkBackupEmailQuotaAndAvailabilityTx(ctx context.Context, tx *sql.Tx, userID, normalized, fallbackErr string) (int, string) {
@@ -659,21 +688,24 @@ func validateMatureBackupTargetTx(ctx context.Context, tx *sql.Tx, userID, targe
 	return 0, ""
 }
 
-func (h *Handler) consumePrimaryEmailChangeCode(ctx context.Context, userID, changeID, code string) (string, int, string) {
+// consumePrimaryEmailChangeCode checks the code of a pending change and returns
+// its new address, and whether the begin step proved MFA.
+func (h *Handler) consumePrimaryEmailChangeCode(ctx context.Context, userID, changeID, code string) (string, bool, int, string) {
 	key := redisKeyPrimaryEmailChangePfx + changeID
 	stored, err := h.redis.Get(ctx, key).Result()
 	if errors.Is(err, redis.Nil) {
-		return "", http.StatusBadRequest, "Email change request expired or not found"
+		return "", false, http.StatusBadRequest, "Email change request expired or not found"
 	}
 	if err != nil {
-		return "", http.StatusServiceUnavailable, errMsgVerificationUnavailable
+		return "", false, http.StatusServiceUnavailable, errMsgVerificationUnavailable
 	}
+	stored, mfaProved := strings.CutSuffix(stored, primaryEmailChangeMFAProved)
 	parts := strings.SplitN(stored, ":", 3)
 	if len(parts) != 3 || parts[0] != userID || subtle.ConstantTimeCompare([]byte(parts[2]), []byte(hashCodeSHA256(code))) != 1 {
 		h.recordWrongOTPAttempt(ctx, key)
-		return "", http.StatusUnauthorized, "Incorrect verification code"
+		return "", false, http.StatusUnauthorized, "Incorrect verification code"
 	}
-	return parts[1], 0, ""
+	return parts[1], mfaProved, 0, ""
 }
 
 func (h *Handler) beginEmailChangeFence(ctx context.Context, userID string) (*credepoch.Op, int, string) {
@@ -687,12 +719,21 @@ func (h *Handler) beginEmailChangeFence(ctx context.Context, userID string) (*cr
 	return op, 0, ""
 }
 
-func applyPrimaryEmailChangeTx(ctx context.Context, tx *sql.Tx, userID, newEmail, credEpoch string, fenceOp *credepoch.Op) (int, string) {
+// applyPrimaryEmailChangeTx moves the account to newEmail and rotates the
+// credential epoch. mfaProved says whether the begin step proved MFA. That
+// decision is judged again here, under the users row lock: a session that never
+// proved a factor must not move the email, or receive a session newer than
+// mfa_enabled_at, once the account has MFA.
+func applyPrimaryEmailChangeTx(ctx context.Context, tx *sql.Tx, userID, newEmail, credEpoch string, mfaProved bool, fenceOp *credepoch.Op) (int, string) {
 	if err := auth.AcquireEmailAddressLockTx(ctx, tx, newEmail); err != nil {
 		return http.StatusInternalServerError, errMsgFailedUpdateEmail
 	}
-	if _, err := stepup.LockSubjectTx(ctx, tx, userID, stepup.LockForNoKeyUpdate, credEpoch); err != nil {
+	subj, stepErr := stepup.LockSubjectTx(ctx, tx, userID, stepup.LockForNoKeyUpdate, credEpoch)
+	if stepErr != nil {
 		return http.StatusUnauthorized, stepup.ErrMsgAuthenticationRequired
+	}
+	if subj.MFAEnabled && !mfaProved {
+		return http.StatusConflict, errMsgRestartEmailChange
 	}
 	if err := auth.CheckAddressAvailableTx(ctx, tx, newEmail, "", ""); err != nil {
 		if errors.Is(err, auth.ErrEmailAddressTaken) {
