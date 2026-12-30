@@ -1588,6 +1588,36 @@ func normalizeEmail(e string) string {
 	return strings.ToLower(strings.TrimSpace(e))
 }
 
+// SSO registration stores the provider's address as given, so password sign-in
+// must match a mixed-case stored address in the spelling that was typed.
+func TestLogin_MixedCaseStoredEmail(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "mixedcase")
+	const stored = "Mixed.Case@Example.test"
+	_, err := ts.DB.Exec(`UPDATE users SET email = $1 WHERE id = $2`, stored, user.ID)
+	require.NoError(t, err)
+	login := func(field, address, password string) int {
+		return ts.DoRequest("POST", pathLogin, map[string]interface{}{field: address, "password": password}, nil).Code
+	}
+	assert.Equal(t, http.StatusOK, login("email", stored, user.Password))
+	assert.Equal(t, http.StatusOK, login("identifier", stored, user.Password))
+	assert.Equal(t, http.StatusUnauthorized, login("email", stored, user.Password+"x"))
+
+	// Another account whose address differs only by case must not take over.
+	twin := ts.CreateTestUser(t, "mixedcasetwin")
+	_, err = ts.DB.Exec(`UPDATE users SET email = $1, password_hash = 'unusable' WHERE id = $2`, strings.ToLower(stored), twin.ID)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, login("email", stored, user.Password))
+}
+
+// A lower-case stored address still accepts any typed spelling.
+func TestLogin_TypedUpperCaseEmailFallsBackToLowerCase(t *testing.T) {
+	ts := setupTS(t)
+	user := ts.CreateTestUser(t, "typedupper")
+	w := ts.DoRequest("POST", pathLogin, map[string]interface{}{"email": strings.ToUpper(user.Email), "password": user.Password}, nil)
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
 // --- SSO Short-Circuit Tests (Task 11 / issue #270) ---
 
 // TestLogin_PasswordDisabled_ReturnsAccountUsesSSO verifies that /login on an
@@ -1649,7 +1679,7 @@ func TestLogin_PasswordDisabled_DoesNotIncrementLockout(t *testing.T) {
 	rctx := context.Background()
 
 	// Hammer /login 5 times — past the 5-attempt lockout threshold for password
-	// failures. If the short-circuit accidentally called recordFailedLogin, we'd
+	// failures. If the short-circuit accidentally counted a failure, we'd
 	// see login_attempts:<email> populated.
 	for i := 0; i < 5; i++ {
 		w := ts.DoRequest("POST", pathLogin, map[string]interface{}{

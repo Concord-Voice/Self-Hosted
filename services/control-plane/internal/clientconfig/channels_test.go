@@ -77,7 +77,7 @@ func TestGetConfigChannelDiscovery(t *testing.T) {
 						}
 						assert.Equal(t, wantURL, response.SpaURL)
 						assert.Equal(t, wantIPC, response.SpaIpcContract)
-						wantKeys := []string{"minVersion", "featureFlags", "mediaPlaneUrl", "turn"}
+						wantKeys := []string{"minVersion", "minVersionIos", "minVersionAndroid", "featureFlags", "mediaPlaneUrl", "turn"}
 						if wantURL != "" {
 							wantKeys = append(wantKeys, "spaUrl", "spaIpcContract")
 						}
@@ -220,4 +220,18 @@ func TestGetConfigChannelInvalidStaticTuple(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestGetConfigReportsEveryMinimumVersion(t *testing.T) {
+	cfg := &config.Config{ClientMinVersion: "0.7.0", ClientMinVersionIOS: "0.1.3", ClientMinVersionAndroid: "0.1.4"}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/client/config", nil)
+	clientconfig.NewHandler(cfg, nil, nil).GetConfig(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	assert.Equal(t, "0.7.0", body["minVersion"])
+	assert.Equal(t, "0.1.3", body["minVersionIos"])
+	assert.Equal(t, "0.1.4", body["minVersionAndroid"])
 }

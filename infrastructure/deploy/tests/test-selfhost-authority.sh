@@ -122,12 +122,13 @@ fixture() {
 }
 docker_set() { printf '%s\n' "$1" >>"$WORK/state"; }
 
+REALM=0b9f6f0e-5a55-4c5e-9d0a-3f1f0d1c2b3a
 # run_init STDIN ARGS... — init (or VERB) in a new bash with the stubs. A new
 # process keeps set -e in force as concord-selfhost runs it: a subshell under
 # a caller's `if` would ignore it.
 run_init() {
   local input="$1"; shift
-  ROOT="$ROOT" DEPLOY="$DEPLOY" CALLS="$CALLS" TOOL_FAIL="${TOOL_FAIL:-}" SWAP_FAIL="${SWAP_FAIL:-}" FN="${FN:-verb_authority}" \
+  ROOT="$ROOT" REALM="$REALM" DEPLOY="$DEPLOY" CALLS="$CALLS" TOOL_FAIL="${TOOL_FAIL:-}" SWAP_FAIL="${SWAP_FAIL:-}" FN="${FN:-verb_authority}" \
   bash -euo pipefail -c '
     # shellcheck disable=SC2034 # read by the helper
     PROJECT_ROOT="$ROOT"
@@ -142,6 +143,9 @@ run_init() {
       if [[ -e "$ROOT/counted" ]]; then printf "%s\n" "${CP_ACCOUNTS_LATER:-${CP_ACCOUNTS:-0}}"
       else : >"$ROOT/counted"; printf "%s\n" "${CP_ACCOUNTS:-0}"; fi
     }
+    _authority_realm() { [[ "${REALM_SQL:-}" != fail ]] || return 1; printf "%s\n" "${REALM_SQL-$REALM}"; }
+    _authority_realm_ready() { [[ "${REALM_READY:-1}" == 1 ]]; }
+    _authority_note_realm() { printf "note-realm %s\n" "$1" >>"$CALLS"; [[ "${NOTE_FAIL:-}" != 1 ]]; }
     _authority_running() { printf "running?\n" >>"$CALLS"; [[ "${RUNNING:-1}" == 1 ]]; }
     [[ "${RECORD_FAIL:-}" != 1 ]] || _authority_record_not_after() { return 1; }
     # SWAP_FAIL=FILE: the first mv onto FILE fails.
@@ -214,6 +218,7 @@ else fail "the first delegation spec is wrong"
 fi
 
 realm="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['realm_id'])" "$AUTH/ceremony/anchors.json")"
+[[ "$realm" == "$REALM" ]] && pass "init uses the realm the control plane's database gives" || fail "realm $realm, not $REALM"
 order="$(grep -oE 'compose .*' "$CALLS" | sed 's/.*docker-compose.authority.yml //')"
 expected="build authority
 up -d --wait authority-postgres
@@ -244,8 +249,11 @@ expected="build authority
 stop authority
 --profile authority-owner run --rm authority-owner migrate --realm $realm
 up -d --no-deps --force-recreate authority"
-[[ "$(lifecycle_calls)" == "$expected" ]] && grep -qxF 'running?' "$CALLS" \
-  && pass "up builds, stops serve, migrates, then recreates the authority and checks it stays up" || fail "up calls: $(lifecycle_calls)"
+[[ "$(lifecycle_calls)" == "$expected" ]] && grep -qxF 'running?' "$CALLS" && grep -qxF "note-realm $realm" "$CALLS" \
+  && pass "up records the realm, builds, stops serve, migrates, then recreates the authority and checks it stays up" || fail "up calls: $(lifecycle_calls)"
+: >"$CALLS"
+if NOTE_FAIL=1 FN=_authority_lifecycle VERB=up run_init '' && grep -qF 'cannot record realm' "$ROOT/out" && [[ "$(lifecycle_calls)" == "$expected" ]]
+then pass "up warns and goes on when it cannot record the realm"; else fail "up, realm not recorded: $(cat "$ROOT/out")"; fi
 : >"$CALLS"
 if RUNNING=0 FN=_authority_lifecycle VERB=up run_init ''; then fail "up accepted an authority that did not stay up"
 else grep -qF 'did not stay up' "$ROOT/out" && pass "up fails when the authority does not stay up" || fail "up, not running: $(cat "$ROOT/out")"
@@ -565,6 +573,14 @@ fixture
 CP_ACCOUNTS=0 VERB=upgrade run_init "$PASS"$'\n'"$PASS" --export-dir "$EXPORT" \
   && ! grep -qF seal-legacy "$CALLS" && grep -qF 'It is not sealed.' "$ROOT/out" \
   && pass "upgrade never seals, even with no accounts" || fail "upgrade, no accounts: $(cat "$ROOT/out")"
+# No realm from the database (its error, or no server id yet): nothing is signed or started.
+for sql in fail ''; do
+  fixture
+  if REALM_SQL="$sql" run_init "$PASS"$'\n'"$PASS" --export-dir "$EXPORT"; then fail "init went on without a realm ('$sql')"
+  else grep -qF "cannot take a realm from the control plane's database" "$ROOT/out" && [[ ! -e "$AUTH/public/anchors" ]] \
+    && ! grep -q 'compose.* up ' "$CALLS" && pass "init stops without a realm ('$sql')" || fail "no realm ('$sql'): $(cat "$ROOT/out")"
+  fi
+done
 # A setup that stopped part way: up leaves it alone, stop and down still clear it.
 fixture; docker_set COMPOSE_FAIL=replication-gate
 if run_init "$PASS"$'\n'"$PASS" --export-dir "$EXPORT"; then fail "a failed replication-gate was accepted"
@@ -606,6 +622,7 @@ fixture; mkdir "$ROOT/real"; ln -s real "$ROOT/link"; AUTH="$ROOT/link/authority
 printf 'AUTHORITY_DIR=%s\n' "$AUTH" >"$ROOT/.env"; refuse "an AUTHORITY_DIR with a symlink in its path" "no symlink" "$good" --export-dir "$EXPORT"
 fixture; refuse "a missing export directory" "is not a directory" "$good" --export-dir "$ROOT/nowhere"
 fixture; : >"$EXPORT/recovery-a.p8"; refuse "an export directory holding a recovery key" "already holds" "$good" --export-dir "$EXPORT"
+fixture; REALM_READY=0 refuse "a database without the server id" "has no server id yet" "$good" --export-dir "$EXPORT"
 fixture; docker_set PG_IMAGE=0; refuse "no postgres image" "run concord-selfhost up first" "$good" --export-dir "$EXPORT"
 fixture; docker_set SUBNETS=172.30.0.0/16; refuse "an overlapping subnet" "overlaps a Docker network" "$good" --export-dir "$EXPORT"
 fixture 'AUTHORITY_SUBNET=172.30.53.1/29'; refuse "a subnet that is not a network address" "not a network address" "$good" --export-dir "$EXPORT"

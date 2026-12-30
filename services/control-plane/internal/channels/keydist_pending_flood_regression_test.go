@@ -15,7 +15,7 @@ import (
 // VULN-080 regression: stale wrapped_key_versions entries for targets that
 // already hold the key must not write pending key requests, on either branch.
 
-// A group DM is capped at 10 participants, so its branch uses fewer targets.
+// A group DM has a member cap (dmlimits), so its branch uses fewer targets.
 const (
 	floodTargets   = 50
 	floodDMTargets = 8

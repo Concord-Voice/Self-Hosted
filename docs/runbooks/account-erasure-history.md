@@ -133,9 +133,10 @@ timeout on downgrade without changing the schema. All three migrations
 refused downgrade with protected state. Recheck lock waits and timings
 under deployment load before qualification.
 
-The checked-out group limit is ten people. [PR #838](https://github.com/Concord-Voice/Self-Hosted/pull/838)
-proposes 25. If that change lands, recheck the private-call subject bound,
-the role and epoch transition and a full group call before qualification.
+The group limit is 25 people, the creator included. The private-call subject
+bound holds two full groups, and a test covers the role and epoch transition
+of a full group. Recheck a full group call with real media connections before
+qualification.
 Database voice rows alone cannot prove that a media connection has closed.
 
 ## Drain, rollback and recovery

@@ -97,28 +97,78 @@ require_count() {
   fi
 }
 
-# Two things, both about the log format that reaches a request. (1) Every
-# server block sets its own access_log: without one, the base config's default
-# format logs the raw request line, and that format is defined outside these
-# files, so the "$request" guard above cannot see it. (2) Every access_log
-# directive is either `off` or selects timed, timed_ws or admin_timed, the only
-# formats defined with $log_uri; a server-level logger on any other format
-# (combined, main) passes check (1) and writes bearer codes in clear.
-require_server_access_logs() {
-  local file="$1" missing bad
-  missing=$(awk '/^server [{]/{s=1; h=0; next} s && /^    access_log /{h=1} s && /^[}]/{if(!h) n++; s=0} END{print n+0}' "$file")
-  if (( missing != 0 )); then
-    echo "check-feature-wiring: $file has $missing server block(s) with no server-level access_log" >&2
-    echo "    consequence: those requests use the base config's default format, which logs bearer codes" >&2
-    fail=1
-  fi
-  bad=$(grep -nE '^[[:space:]]*access_log[[:space:]]' "$file" | grep -vE 'access_log[[:space:]]+(off;|[^[:space:]]+[[:space:]]+(admin_)?timed(_ws)?([[:space:]]|;))' || true)
-  if [[ -n "$bad" ]]; then
-    echo "check-feature-wiring: $file has an access_log that does not use a redacted format (timed, timed_ws or admin_timed):" >&2
-    printf '    %s\n' "$bad" >&2
-    echo "    consequence: that log writes bearer codes in clear" >&2
-    fail=1
-  fi
+# What an nginx template may log (#866), checked on the directives that nginx
+# reads, not on lines: quoting a name, a comment before a brace or a "#" line
+# inside a quoted string all hide a directive from a line match.
+# (1) Every server block itself sets access_log and error_log: without them the
+# host's base config logs the raw request line and the client address. (2) Every
+# access_log is `off` or writes a known file in timed or admin_timed, and every
+# error_log discards: an error line quotes the request and cannot be reduced.
+# (3) A log format uses only the four approved variables. (4) Those variables hold
+# only fixed words and the minute, and no other token may contain their names: a
+# regex group such as (?<log_route>...) sets the variable, and nginx overruns the
+# log buffer when one changes while a line is written.
+# test-nginx-log-privacy.sh checks what nginx really writes.
+require_minimal_logs() {
+  python3 - "$@" >&2 <<'PY' || fail=1
+import re
+import sys
+
+# nginx's token rules: a quote or a "#" is special only where a token starts.
+TOKEN = re.compile(r"""[ \t\r\n]+|\#[^\n]*|"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([;{}])"""
+                   r"""|((?!["'])(?:\\.|\$\{*|[^ \t\r\n;{\\])+)""", re.S)
+NAMES = re.compile(r"log_(minute|route|latency)")
+ACCESS = re.compile(r"off|/var/log/nginx/(access|scanner|media-access|turn-access)\.log (admin_)?timed( if=\$is_scanner)?")
+FORMATS = [[name, "$log_minute route=$log_route status=$status latency=$log_latency"] for name in ("timed", "admin_timed")]
+WORD_MAPS = (["map", "$uri", "$log_route"], ["map", "$request_time", "$log_latency"])
+MINUTE_MAP = ["map", "$time_iso8601", "$log_minute"]
+
+
+def refused(words, block):
+    name, args = words[0], words[1:]
+    if name == "include":
+        return True
+    if name == "access_log":
+        return not ACCESS.fullmatch(" ".join(args))
+    if name == "error_log":
+        return args != ["/dev/null"]
+    if name == "log_format":
+        return args not in FORMATS
+    if block in WORD_MAPS:
+        return len(args) != 1 or not re.fullmatch("[a-z0-9_]+", args[0]) or bool(NAMES.search(name))
+    if block == MINUTE_MAP:
+        return words != [r"~^(.{16}):\d\d(.+)$", "$1$2"]
+    return words not in (*WORD_MAPS, MINUTE_MAP) and any(NAMES.search(word) for word in words)
+
+
+bad = []
+for path in sys.argv[1:]:
+    text = open(path, encoding="utf-8", newline="").read()  # keep "\r": it does not end a comment
+    pos, words, blocks = 0, [], [([], set(), 0)]  # (words that opened it, directives in it, line)
+    while pos < len(text):
+        token, line = TOKEN.match(text, pos), text.count("\n", 0, pos) + 1
+        if not token or (token[3] == "}" and len(blocks) < 2):
+            bad.append(f"{path}:{line}: cannot be read as an nginx config")
+            break
+        pos = token.end()
+        if token[3] == "}":
+            opener, seen, opened = blocks.pop()
+            if opener[:1] == ["server"] and not {"access_log", "error_log"} <= seen:
+                bad.append(f"{path}:{opened}: server block without its own access_log and error_log")
+        elif token[3] and words:
+            if refused(words, blocks[-1][0]):
+                bad.append(f"{path}:{line}: {' '.join(words)}")
+            blocks[-1][1].add(words[0])
+            if token[3] == "{":
+                blocks.append((words, set(), line))
+            words = []
+        elif token[3] is None and token.lastindex:
+            words.append(token[token.lastindex])
+if bad:
+    print("check-feature-wiring: nginx logging outside the approved fields and files:")
+    print("".join(f"    {entry}\n" for entry in bad) + "    consequence: addresses, record IDs or bearer codes reach a log")
+sys.exit(bool(bad))
+PY
 }
 
 require_count docs/api/openapi.yaml \
@@ -138,51 +188,7 @@ else
   fail=1
 fi
 
-NGINX=infrastructure/deploy/nginx/concordvoice.conf
-http_ws_nginx_start=$(grep -nF '    location ~ ^/api/v1/ws/?$ {' "$NGINX" | cut -d: -f1)
-http_ws_nginx_end=$(awk '/^    location \/ \{/{ print NR; exit }' "$NGINX")
-if [[ -n "$http_ws_nginx_start" && -n "$http_ws_nginx_end" ]]; then
-  require_in_block "$NGINX" "$http_ws_nginx_start" "$http_ws_nginx_end" \
-    'access_log /var/log/nginx/scanner.log timed_ws if=$is_scanner;' \
-    "scanner HTTP-to-HTTPS WebSocket redirects can retain client_version query text"
-  require_in_block "$NGINX" "$http_ws_nginx_start" "$http_ws_nginx_end" \
-    'access_log /var/log/nginx/access.log timed_ws;' \
-    "normal HTTP-to-HTTPS WebSocket redirects can retain client_version query text"
-else
-  echo "check-feature-wiring: could not locate the HTTP WebSocket nginx block" >&2
-  fail=1
-fi
-
-ws_nginx_start=$(grep -n '^    location /api/v1/ws {' "$NGINX" | cut -d: -f1)
-ws_nginx_end=$(grep -n '^    # --- Attachment uploads' "$NGINX" | cut -d: -f1)
-if [[ -n "$ws_nginx_start" && -n "$ws_nginx_end" ]]; then
-  require_in_block "$NGINX" "$ws_nginx_start" "$ws_nginx_end" \
-    'access_log /var/log/nginx/scanner.log timed_ws if=$is_scanner;' \
-    "scanner WebSocket logs can retain client_version query text"
-  require_in_block "$NGINX" "$ws_nginx_start" "$ws_nginx_end" \
-    'access_log /var/log/nginx/access.log timed_ws;' \
-    "normal WebSocket logs can retain client_version query text"
-else
-  echo "check-feature-wiring: could not locate the WebSocket nginx block" >&2
-  fail=1
-fi
-require_count "$NGINX" 'log_format timed_ws' 1 \
-  "WebSocket requests must use a dedicated query-free log format"
-require_count "$NGINX" '"$request_method $log_uri $server_protocol"' 2 \
-  "both log formats must log the redacted, query-free URI (timed and timed_ws)"
-require_count "$NGINX" '"$request"' 0 \
-  "no log format may log the raw request line, which carries bearer codes and query text"
-require_server_access_logs "$NGINX"
-
-# The admin-console vhost is rendered into conf.d, which loads before
-# sites-enabled, so it cannot use `timed` from concordvoice.conf: it defines
-# admin_timed on the same $log_uri map variable.
-ADMIN_TMPL=infrastructure/deploy/nginx/admin-console.conf.template
-require_count "$ADMIN_TMPL" '"$request_method $log_uri $server_protocol"' 1 \
-  "the admin vhost log format must log the redacted, query-free URI"
-require_count "$ADMIN_TMPL" '"$request"' 0 \
-  "no admin log format may log the raw request line, which carries bearer codes and query text"
-require_server_access_logs "$ADMIN_TMPL"
+require_minimal_logs infrastructure/deploy/nginx/*
 
 if [[ $fail -ne 0 ]]; then
   echo "" >&2

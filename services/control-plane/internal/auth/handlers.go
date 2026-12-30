@@ -39,6 +39,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -451,10 +452,10 @@ func (h *Handler) IssueTokenPair(c *gin.Context, userID, expectedEpoch string) (
 	}
 
 	var emailVerified bool
-	var epoch sql.NullString
+	var email, epoch sql.NullString
 	if err = tx.QueryRowContext(ctx,
-		`SELECT email_verified, credential_epoch FROM users WHERE id = $1`, userID,
-	).Scan(&emailVerified, &epoch); err != nil {
+		`SELECT email_verified, email, credential_epoch FROM users WHERE id = $1`, userID,
+	).Scan(&emailVerified, &email, &epoch); err != nil {
 		return "", "", "", fmt.Errorf("lookup: %w", err)
 	}
 	if credepoch.MatchEpoch(epoch, expectedEpoch) != nil {
@@ -466,7 +467,13 @@ func (h *Handler) IssueTokenPair(c *gin.Context, userID, expectedEpoch string) (
 	if err != nil {
 		return "", "", "", err
 	}
-	prepared, err := prepareFamilyAccessTx(ctx, tx, family, sessionID, emailVerified, tier, true)
+	prepared, err := prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
+		sid:           sessionID,
+		emailVerified: emailVerified,
+		noEmail:       email.String == "",
+		tier:          tier,
+		primaryAuth:   true,
+	})
 	if err != nil {
 		return "", "", "", err
 	}
@@ -606,7 +613,7 @@ type RegisterRequest struct {
 	PublicKey         string `json:"public_key" binding:"required"`          // base64 encoded SPKI
 	WrappedPrivateKey string `json:"wrapped_private_key" binding:"required"` // base64 encoded
 	KeyDerivationSalt string `json:"key_derivation_salt" binding:"required"` // base64 encoded
-	KeyDerivationAlg  string `json:"key_derivation_alg"`                     // "pbkdf2" or "argon2id"; defaults to "argon2id"
+	KeyDerivationAlg  string `json:"key_derivation_alg"`                     // splitcredential.LegacyAlg, also when omitted
 	ServiceInviteCode string `json:"service_invite_code"`                    // required on self-hosted instances (#115)
 }
 
@@ -795,6 +802,9 @@ func (h *Handler) Register(c *gin.Context) {
 
 	normalizedEmail, errCode, err := h.validateRegistrationPolicy(&req)
 	if err != nil {
+		if WriteCredentialError(c, err) {
+			return
+		}
 		resp := gin.H{"error": err.Error()}
 		if errCode != "" {
 			resp["code"] = errCode
@@ -1843,7 +1853,6 @@ func (h *Handler) checkLoginLockout(ctx context.Context, email string) bool {
 //	          check may run, 0 if the account is locked. A guess over the
 //	          threshold locks the account at once.
 //	checked - a reserved guess failed; lock if the threshold is reached.
-//	fail    - count and lock-check a failure that was not reserved.
 //	clear   - a guess succeeded; reset the counters. Does nothing while the
 //	          account is locked, so a correct guess that was in flight while a
 //	          burst set the lock cannot lift that lock or its escalation.
@@ -1890,7 +1899,7 @@ return 0
 // reserveLoginAttempt is ReserveLoginAttempt on the handler's client. A Redis
 // failure returns an error, and the caller must refuse the guess (an uncounted
 // guess would reopen unlimited guessing) without reporting it as a lock. After
-// a reserved guess fails, call recordCheckedFailure, not recordFailedLogin.
+// a reserved guess fails, call recordCheckedFailure.
 func (h *Handler) reserveLoginAttempt(ctx context.Context, email string) (bool, error) {
 	ok, err := ReserveLoginAttempt(ctx, h.redis, email)
 	if err != nil {
@@ -1904,17 +1913,6 @@ func (h *Handler) reserveLoginAttempt(ctx context.Context, email string) (bool, 
 // observation if this best-effort counter update cannot complete.
 func (h *Handler) recordCheckedFailure(ctx context.Context, email string) error {
 	return RecordCheckedFailure(ctx, h.redis, email)
-}
-
-// recordFailedLogin counts a failure that was not reserved (for example an
-// unknown email) and locks the account if the threshold is reached. A Redis
-// failure is returned so the caller can answer it the same way as a failed
-// reserve; otherwise an outage would tell unknown emails from known ones.
-func (h *Handler) recordFailedLogin(ctx context.Context, email string) error {
-	if _, err := runLoginAttemptScript(ctx, h.redis, email, loginAttemptFail); err != nil {
-		return err
-	}
-	return nil
 }
 
 // clearLoginAttempts is ClearLoginAttempts on the handler's client. It leaves
@@ -2189,7 +2187,17 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
-	user, loginEpoch, mfaSeen, err := h.lookupUserForLoginByIdentifier(identifier, isEmail)
+	// SSO registration stores the provider's address as given, so the spelling
+	// that was typed is looked up first: it must win over another account whose
+	// address differs only by case. The lower-cased spelling is the fallback.
+	lookup := identifier
+	if isEmail {
+		lookup = typedLoginIdentifier(&req)
+	}
+	user, loginEpoch, mfaSeen, err := h.lookupUserForLoginByIdentifier(lookup, isEmail)
+	if errors.Is(err, sql.ErrNoRows) && lookup != identifier {
+		user, loginEpoch, mfaSeen, err = h.lookupUserForLogin(identifier)
+	}
 	if err == sql.ErrNoRows {
 		h.handleUnknownLoginIdentifier(ctx, c, identifier, req.Password)
 		return
@@ -2255,26 +2263,12 @@ func (h *Handler) handleMissingLoginDB(ctx context.Context, c *gin.Context, iden
 	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 }
 
+// handleUnknownLoginIdentifier answers an identifier that matches no account
+// through the same steps as a wrong password, so a burst of guesses is counted
+// and refused at the same point for known and unknown identifiers.
 func (h *Handler) handleUnknownLoginIdentifier(ctx context.Context, c *gin.Context, identifier, password string) {
-	unknownKey := unknownLoginLockoutKey(identifier)
-	if h.checkLoginLockout(ctx, unknownKey) {
-		h.emitHTTPEvent(c, accountLockedEvent())
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
-		return
-	}
-	if dummyLoginPasswordHash != "" {
-		_, _ = VerifyPassword(password, dummyLoginPasswordHash)
-	}
-	if h.recordFailedLogin(ctx, unknownKey) != nil {
-		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
-		return
-	}
-	if !middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig()) {
-		return
-	}
-	h.emitHTTPEvent(c, loginInvalidCredentialsEvent())
-	c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+	// Always false: nothing matches the dummy hash, and the call has answered.
+	h.verifyCredentials(ctx, c, unknownLoginLockoutKey(identifier), password, dummyLoginPasswordHash)
 }
 
 func (h *Handler) isPasskeyLoginVerified(ctx context.Context, token, userID, loginEpoch string) bool {
@@ -4468,6 +4462,13 @@ func (h *Handler) buildVerifyCodeResponse(ctx context.Context, tx *sql.Tx, recov
 		return nil, err
 	}
 
+	id, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, fmt.Errorf("parse recovery user: %w", err)
+	}
+	if resp["credential"], err = splitcredential.Read(ctx, tx, id); err != nil {
+		return nil, err
+	}
 	return resp, nil
 }
 
@@ -4924,10 +4925,10 @@ func (h *Handler) validateAndConsumeRecoveryToken(c *gin.Context, tokenStr strin
 
 // prepareRecoveryPassword validates password strength, hashes it, and decodes E2EE key fields.
 // On failure writes the HTTP response (and cleans up the Redis used-key) and returns a non-nil error.
-func (h *Handler) prepareRecoveryPassword(ctx context.Context, c *gin.Context, password, wrappedB64, saltB64, recoveryUsedKey string) (string, []byte, []byte, error) {
-	if err := ValidatePasswordStrength(password); err != nil {
+func (h *Handler) prepareRecoveryPassword(ctx context.Context, c *gin.Context, descriptor, password, wrappedB64, saltB64, recoveryUsedKey string) (string, []byte, []byte, error) {
+	if err := CheckNewPassword(descriptor, password); err != nil {
 		h.redis.Del(ctx, recoveryUsedKey)
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		WriteNewPasswordError(c, err)
 		return "", nil, nil, err
 	}
 	passwordHash, err := HashPassword(password)
@@ -5014,7 +5015,7 @@ func recoveryPresenceOverrideResetOps(userID string) []recoveryTxOp {
 // account reset, which replaces the key: a bound key binding then moves to
 // superseded before the ops list writes public_keys, so the fence trigger lets
 // that write through.
-func (h *Handler) recoveryWork(senderID uuid.UUID, fenceOp *credepoch.Op, ops []recoveryTxOp, claims *RecoveryClaims, supersede bool) recoveryWork {
+func (h *Handler) recoveryWork(senderID uuid.UUID, fenceOp *credepoch.Op, credential splitcredential.Change, ops []recoveryTxOp, claims *RecoveryClaims, supersede bool) recoveryWork {
 	return func(ctx context.Context, tx *sql.Tx) (recoveryPresenceResult, error) {
 		if h.mfaChecker == nil {
 			return recoveryPresenceResult{}, ErrRecoveryPolicyUnavailable
@@ -5039,6 +5040,9 @@ func (h *Handler) recoveryWork(senderID uuid.UUID, fenceOp *credepoch.Op, ops []
 		}
 		forcedClear, err := h.presenceHistory.BeginForcedSecurityClear(ctx, tx, senderID)
 		if err != nil {
+			return recoveryPresenceResult{}, err
+		}
+		if err := splitcredential.WriteTx(ctx, tx, senderID, credential); err != nil {
 			return recoveryPresenceResult{}, err
 		}
 		supersededRequestID, err := recoveryWritesTx(ctx, tx, senderID, ops, supersede)
@@ -5128,11 +5132,14 @@ func (h *Handler) execRecoveryTx(
 
 	result, err = work(ctx, tx)
 	if err != nil {
-		h.log.Error("Recovery transaction failed", "error_class", "statement")
 		h.redis.Del(ctx, recoveryUsedKey)
 		if fenceOp != nil {
 			fenceOp.Rollback(ctx) // definite: commit was never attempted
 		}
+		if WriteCredentialError(c, err) {
+			return result, err // the client's values, not a fault of the server
+		}
+		h.log.Error("Recovery transaction failed", "error_class", "statement")
 		if !writeRecoveryPolicyError(c, err) {
 			writeLoginFamilyError(c, err, errMsg, errMsg)
 		}
@@ -5197,21 +5204,6 @@ func classifyRecoveryFenceCompletion(ctx context.Context, fenceOp *credepoch.Op,
 		return
 	}
 	fenceOp.ReconcileCommittedEviction(ctx)
-}
-
-// executeRecoveryTransaction runs a recovery transaction that keeps the key,
-// so it supersedes no binding (the password reset).
-func (h *Handler) executeRecoveryTransaction(
-	c *gin.Context,
-	senderID uuid.UUID,
-	recoveryUsedKey, errMsg string,
-	fenceOp *credepoch.Op,
-	ops []recoveryTxOp,
-	claims *RecoveryClaims,
-) error {
-	_, err := h.runRecoveryTransaction(c, senderID, recoveryUsedKey, errMsg, fenceOp,
-		h.recoveryWork(senderID, fenceOp, ops, claims, false))
-	return err
 }
 
 // runRecoveryTransaction runs the recovery transaction whose body is work,
@@ -5355,6 +5347,7 @@ func (h *Handler) RecoveryResetPassword(c *gin.Context) {
 		RecoveryKeySalt           string `json:"recovery_key_salt"`
 		RecoveryWrappedPrefsKey   string `json:"recovery_wrapped_prefs_key"`
 		RecoveryPrefsKeySalt      string `json:"recovery_prefs_key_salt"`
+		CredentialFields
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
@@ -5371,7 +5364,7 @@ func (h *Handler) RecoveryResetPassword(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	passwordHash, wrappedKey, kdSalt, err := h.prepareRecoveryPassword(ctx, c, req.NewPassword, req.WrappedPrivateKey, req.KeyDerivationSalt, recoveryUsedKey)
+	passwordHash, wrappedKey, kdSalt, err := h.prepareRecoveryPassword(ctx, c, req.CredentialDescriptor, req.NewPassword, req.WrappedPrivateKey, req.KeyDerivationSalt, recoveryUsedKey)
 	if err != nil {
 		return
 	}
@@ -5414,10 +5407,8 @@ func (h *Handler) RecoveryResetPassword(c *gin.Context) {
 		return
 	}
 
-	ops := make([]recoveryTxOp, 0, 5)
+	ops := make([]recoveryTxOp, 0, 4)
 	ops = append(ops,
-		recoveryTxOp{`UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2`,
-			[]interface{}{passwordHash, claims.UserID}, "Failed to update password"},
 		recoveryTxOp{`UPDATE user_keys SET wrapped_private_key = $1, key_derivation_salt = $2, key_derivation_alg = $3,
 		         key_version = key_version + 1, updated_at = NOW() WHERE user_id = $4`,
 			[]interface{}{wrappedKey, kdSalt, req.KeyDerivationAlg, claims.UserID}, "Failed to update user keys"},
@@ -5431,8 +5422,10 @@ func (h *Handler) RecoveryResetPassword(c *gin.Context) {
 		`UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`,
 		[]interface{}{claims.UserID}, "Failed to revoke refresh tokens"})
 
-	if err := h.executeRecoveryTransaction(
-		c, senderID, recoveryUsedKey, errFailedResetPwd, fenceOp, ops, claims,
+	// The reset keeps the key, so it supersedes no binding.
+	if _, err := h.runRecoveryTransaction(
+		c, senderID, recoveryUsedKey, errFailedResetPwd, fenceOp,
+		h.recoveryWork(senderID, fenceOp, req.Change(passwordHash, req.KeyDerivationAlg, kdSalt), ops, claims, false),
 	); err != nil {
 		return
 	}
@@ -5452,6 +5445,7 @@ func (h *Handler) RecoveryResetAccount(c *gin.Context) {
 		KeyDerivationAlg    string `json:"key_derivation_alg" binding:"required"`
 		PublicKey           string `json:"public_key" binding:"required"`
 		AcknowledgeDataLoss bool   `json:"acknowledge_data_loss"`
+		CredentialFields
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
@@ -5473,7 +5467,7 @@ func (h *Handler) RecoveryResetAccount(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	passwordHash, wrappedKey, kdSalt, err := h.prepareRecoveryPassword(ctx, c, req.NewPassword, req.WrappedPrivateKey, req.KeyDerivationSalt, recoveryUsedKey)
+	passwordHash, wrappedKey, kdSalt, err := h.prepareRecoveryPassword(ctx, c, req.CredentialDescriptor, req.NewPassword, req.WrappedPrivateKey, req.KeyDerivationSalt, recoveryUsedKey)
 	if err != nil {
 		return
 	}
@@ -5498,10 +5492,8 @@ func (h *Handler) RecoveryResetAccount(c *gin.Context) {
 		return
 	}
 
-	ops := make([]recoveryTxOp, 0, 9)
+	ops := make([]recoveryTxOp, 0, 8)
 	ops = append(ops,
-		recoveryTxOp{`UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2`,
-			[]interface{}{passwordHash, claims.UserID}, "Failed to update password"},
 		recoveryTxOp{`UPDATE user_keys SET wrapped_private_key = $1, key_derivation_salt = $2, key_derivation_alg = $3,
 		         key_version = key_version + 1, updated_at = NOW() WHERE user_id = $4`,
 			[]interface{}{wrappedKey, kdSalt, req.KeyDerivationAlg, claims.UserID}, "Failed to update user keys"},
@@ -5525,7 +5517,7 @@ func (h *Handler) RecoveryResetAccount(c *gin.Context) {
 	// The account reset replaces the key, so it supersedes a bound binding.
 	result, err := h.runRecoveryTransaction(
 		c, senderID, recoveryUsedKey, errFailedResetAccount, fenceOp,
-		h.recoveryWork(senderID, fenceOp, ops, claims, true),
+		h.recoveryWork(senderID, fenceOp, req.Change(passwordHash, req.KeyDerivationAlg, kdSalt), ops, claims, true),
 	)
 	if err != nil {
 		// A rollback or an ambiguous commit: the supersede may not have
