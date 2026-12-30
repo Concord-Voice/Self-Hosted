@@ -6243,6 +6243,7 @@ paths:
                     - serverTagsSupported
                     - vanityInvitesSupported
                     - airspaceSupported
+                    - contentReportingSupported
                     properties:
                       collectionPagesV1:
                         type: boolean
@@ -6317,6 +6318,13 @@ paths:
                           Whether the Airspace public server directory (GET /api/v1/directory/servers)
                           is reachable on this build. Always true and never omitted; clients treat a
                           missing key as an older server and hide Airspace.
+                      contentReportingSupported:
+                        type: boolean
+                        description: >-
+                          Whether policy violation content reporting (/api/v1/reports) is enabled
+                          on this deployment (#933). Always present, never omitted, and always false
+                          on standalone self-hosted deployments. Clients MUST treat missing or false
+                          values as disabled and hide reporting entry points.
                       accountErasureHistory:
                         type: object
                         description: >-
@@ -9691,6 +9699,206 @@ paths:
                     enum:
                     - feedback_disabled
                     - screenshot storage unavailable
+  /reports:
+    post:
+      tags:
+      - Reports
+      summary: Submit a signed policy violation report
+      description: 'Submit a client-signed `report/v1` policy violation report with
+        initiation-time decrypted message evidence and optional screenshot digests
+        (#933).
+
+
+        Standalone self-hosted deployments always disable content reporting,
+        advertise `features.contentReportingSupported: false`, and return HTTP
+        503 `{error: reporting_disabled}` with `Cache-Control: no-store` before
+        reading request bodies or touching storage.
+
+
+        Signatures use RSA-PSS (SHA-256, 4096-bit minimum modulus, salt length 32)
+        over the ASCII canonical `report/v1` payload. Per-message SHA-256 digests
+        (`msg-digest/v1`) detect post-hashing byte changes and bind to message
+        metadata; they do not establish authorship or rule out changes made before
+        hashing under shared E2EE keys.
+
+
+        Rate limit: 10 requests per hour per user (fail-closed).
+
+        '
+      operationId: submitContentReport
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - canonical_version
+              - context_type
+              - context_id
+              - category
+              - nonce
+              - timestamp
+              - key_version
+              - client_version
+              - signature
+              properties:
+                canonical_version:
+                  type: integer
+                  enum: [1]
+                context_type:
+                  type: string
+                  enum:
+                  - channel
+                  - dm
+                  - user
+                  - server
+                context_id:
+                  type: string
+                  format: uuid
+                target_user_id:
+                  type: string
+                  format: uuid
+                category:
+                  type: string
+                  enum:
+                  - nsfw_labeling_failure
+                  - csam
+                  - child_exploitation_grooming
+                  - non_consensual_intimate_imagery
+                  - human_trafficking
+                  - terrorism_violent_extremism
+                  - credible_threat_violence
+                  - illegal_services_markets
+                  - harassment
+                  - hate_speech
+                  - doxxing
+                  - impersonation
+                  - spam_automation
+                nonce:
+                  type: string
+                  pattern: '^[0-9a-f]{64}$'
+                timestamp:
+                  type: integer
+                  format: int64
+                key_version:
+                  type: integer
+                  minimum: 1
+                client_version:
+                  type: string
+                  minLength: 1
+                  maxLength: 32
+                  pattern: '^[0-9A-Za-z.+\-]{1,32}$'
+                message_digests:
+                  type: array
+                  maxItems: 50
+                  items:
+                    type: object
+                    required: [id, sha256]
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      sha256:
+                        type: string
+                        pattern: '^[0-9a-f]{64}$'
+                screenshot_digests:
+                  type: array
+                  maxItems: 4
+                  items:
+                    type: object
+                    required: [id, sha256]
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      sha256:
+                        type: string
+                        pattern: '^[0-9a-f]{64}$'
+                signature:
+                  type: string
+                  description: Base64-encoded RSA-PSS (SHA-256, salt length 32) signature over canonical report/v1 bytes.
+      responses:
+        '201':
+          description: Report accepted for review
+        '400':
+          description: Malformed report payload or signature verification failure
+        '401':
+          description: Missing or invalid Bearer token
+        '403':
+          description: Reporter is not permitted to submit reports or lacks context access
+        '413':
+          description: Request body exceeds limit
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Content reporting is disabled (including all standalone self-hosted deployments) or temporarily unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: string
+                    enum:
+                    - reporting_disabled
+  /reports/screenshots:
+    post:
+      tags:
+      - Reports
+      summary: Upload a screenshot attachment for a content report
+      description: 'Upload a screenshot to be bound into a signed `report/v1` payload
+        by object ID and SHA-256 digest (#933). Standalone self-hosted deployments
+        always return HTTP 503 `{error: reporting_disabled}` with
+        `Cache-Control: no-store` before reading request bodies or touching storage.
+
+
+        Rate limit: 20 requests per hour per user (fail-closed).
+
+        '
+      operationId: uploadReportScreenshot
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+              - file
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '201':
+          description: Screenshot accepted; returns object ID and SHA-256 digest
+        '400':
+          description: Invalid image payload
+        '401':
+          description: Missing or invalid Bearer token
+        '413':
+          description: Upload exceeds limit
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Content reporting is disabled (including all standalone self-hosted deployments) or temporarily unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: string
+                    enum:
+                    - reporting_disabled
   /redeem:
     post:
       tags:
