@@ -22,6 +22,7 @@ The hosted service keeps its own rule, from [#836](https://github.com/Concord-Vo
 - If the issue provider definitively rejects a report, nothing was submitted. A later report within the 72-hour upload window then starts the clock.
 - Account erasure keeps its own deletion queue. An object that it fails to delete is found by the daily orphan sweep and is not in this report.
 - Object versions, backups, caches and issue attachments are separate copies. Later children of #72 cover them.
+- A store can finish an upload after the server gave up on it. If the image was removed in between, its bytes land without a record. Nobody can read them, and the daily orphan sweep deletes them once they are over 24 hours old.
 - An object store accepts the deletion of an object that it does not hold. After a move to another store without the objects, the record closes and the old copy stays in the old store.
 - No client has a withdrawal control yet.
 - After an update, cleanup deletes every image that is already past the limit, up to 100 in each one-minute pass, starting with the first. This cannot be undone.

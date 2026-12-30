@@ -531,7 +531,11 @@ func (s *Service) removeObject(ctx, removals context.Context, id uuid.UUID) erro
 		return nil
 	}
 	var backend *string
-	const removableSQL = `SELECT storage_backend FROM feedback_screenshot_uploads fs
+	// A row from before migration 000184 has no backend, so use the one that
+	// reads use, or the deletion could report success in another store.
+	const removableSQL = `SELECT COALESCE(fs.storage_backend,(SELECT mf.storage_backend FROM media_files mf
+			WHERE mf.storage_key='feedback-screenshots/'||fs.object_key::text LIMIT 1))
+		FROM feedback_screenshot_uploads fs
 		WHERE object_key=$1 AND state='pinned' AND (put_completed OR put_attempts>0)
 		  AND (user_id IS NULL OR COALESCE(fs.retained_at-INTERVAL '72 hours',LEAST(fs.created_at,(SELECT min(mf.created_at) FROM media_files mf WHERE mf.storage_key='feedback-screenshots/'||fs.object_key::text)))<=NOW()-make_interval(secs=>$2::float8))`
 	err := s.db.QueryRowContext(ctx, removableSQL,

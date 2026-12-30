@@ -123,16 +123,25 @@ func TestSweepRemovesObjectsPastTheSubmittedLimit(t *testing.T) {
 	uncertain := submitForTest(t, svc, userID)
 	_, err := db.Exec(`UPDATE feedback_screenshot_uploads SET put_attempts=1,storage_backend='vendor' WHERE object_key=$1`, uncertain)
 	require.NoError(t, err)
-	for _, id := range []string{staged, offloaded, uncertain} {
+	unrecorded := submitForTest(t, svc, userID) // Only the media record names the store that reads use.
+	markOffloadedForTest(t, db, unrecorded)
+	_, err = db.Exec(`UPDATE media_files SET storage_backend='vendor' WHERE storage_key=$1`, storageKeyForTest(unrecorded))
+	require.NoError(t, err)
+	expired := []string{staged, offloaded, uncertain, unrecorded}
+	for _, id := range expired {
 		ageForTest(t, db, id, SelfHostedLimit)
 	}
 
 	count, err := svc.Sweep(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, 3, count)
-	require.ElementsMatch(t, []string{"legacy:" + storageKeyForTest(offloaded), "vendor:" + storageKeyForTest(uncertain)}, removed)
+	require.Equal(t, len(expired), count)
+	require.ElementsMatch(t, []string{
+		"legacy:" + storageKeyForTest(offloaded),
+		"vendor:" + storageKeyForTest(uncertain),
+		"vendor:" + storageKeyForTest(unrecorded),
+	}, removed)
 	require.Equal(t, "pinned", stateForTest(t, db, recent))
-	for _, id := range []string{staged, offloaded, uncertain} {
+	for _, id := range expired {
 		require.Equal(t, "deleted", stateForTest(t, db, id))
 	}
 	var bytesLeft int
