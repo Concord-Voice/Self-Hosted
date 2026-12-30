@@ -186,7 +186,7 @@ func TestPrimaryEmailHardened_RiskyDeviceSecondaryMFABackupEmailFlow(t *testing.
 	assert.Equal(t, "secondary_mfa_required", chalResp.Code)
 	require.NotEmpty(t, chalResp.SecondaryChallengeID)
 	assert.Contains(t, chalResp.SecondaryMethods, "backup_email")
-	assert.Equal(t, "account.primary_email_change_secondary", chalResp.WebAuthnPurpose)
+	assert.Equal(t, "account.email_change_secondary", chalResp.WebAuthnPurpose)
 	require.Len(t, chalResp.BackupEmails, 1, "only mature verified backup emails may be offered")
 	assert.Equal(t, matureID, chalResp.BackupEmails[0].ID)
 
