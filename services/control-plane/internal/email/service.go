@@ -35,6 +35,7 @@ const (
 	headerFrom         = "From: "
 	mimeVersion        = "MIME-Version: 1.0\r\n"
 	contentTypeHTML    = "Content-Type: text/html; charset=UTF-8\r\n"
+	forbiddenAddrChars = "\r\n\x00"
 )
 
 // ErrDeliveryNotConfigured is returned for a send when SMTP is unset outside
@@ -104,10 +105,10 @@ func (s *Service) sendTemplatedEmail(to, subject string, tmpl *template.Template
 		return fmt.Errorf("render email template: %w", err)
 	}
 
-	if strings.ContainsAny(s.from, "\r\n\x00") {
+	if strings.ContainsAny(s.from, forbiddenAddrChars) {
 		return fmt.Errorf(errInvalidFromAddr, errors.New("control character in address"))
 	}
-	if strings.ContainsAny(to, "\r\n\x00") {
+	if strings.ContainsAny(to, forbiddenAddrChars) {
 		return fmt.Errorf(errInvalidToAddr, errors.New("control character in address"))
 	}
 
@@ -154,10 +155,10 @@ func (s *Service) SendSecurityNotice(to, subject, message string) error {
 		s.log.Info("DEV MODE — security notice email", "to", to, "subject", subject)
 		return nil
 	}
-	if strings.ContainsAny(s.from, "\r\n\x00") {
+	if strings.ContainsAny(s.from, forbiddenAddrChars) {
 		return fmt.Errorf(errInvalidFromAddr, errors.New("control character in address"))
 	}
-	if strings.ContainsAny(to, "\r\n\x00") {
+	if strings.ContainsAny(to, forbiddenAddrChars) {
 		return fmt.Errorf(errInvalidToAddr, errors.New("control character in address"))
 	}
 	fromAddr, err := mail.ParseAddress(s.from)

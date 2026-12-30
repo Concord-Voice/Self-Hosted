@@ -602,3 +602,34 @@ func TestSendSecurityNoticeRejectsControlCharsInRecipient(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "control character")
 }
+
+func TestSendSecurityNoticeProd(t *testing.T) {
+	addr, capture := startMockSMTP(t, mockSMTPOpts{advertiseSTARTTLS: true})
+	svc := newProdService(addr)
+	require.NoError(t, svc.SendSecurityNotice(testUserEmail, "Security <alert>", "Authenticator changed & verified."))
+	msg := capture.last()
+	assert.Contains(t, msg, "Security &lt;alert&gt;")
+	assert.Contains(t, msg, "Authenticator changed &amp; verified.")
+	assert.Contains(t, msg, "To: <"+testUserEmail+">")
+}
+
+func TestSendSecurityNoticeAddressValidationErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		from    string
+		to      string
+		wantErr string
+	}{
+		{name: "control char in from", from: "bad\r\n@example.com", to: testUserEmail, wantErr: "control character"},
+		{name: "invalid from address", from: "not-an-address", to: testUserEmail, wantErr: "invalid from address"},
+		{name: "invalid to address", from: testFrom, to: "not-an-address", wantErr: "invalid to address"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewService(&config.Config{SMTPHost: "smtp.example.test", SMTPFrom: tc.from, Environment: "production"}, logger.New("test"))
+			err := svc.SendSecurityNotice(tc.to, "Security alert", "Body")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}

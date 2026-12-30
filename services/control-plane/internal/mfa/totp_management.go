@@ -45,6 +45,8 @@ const (
 	errMsgTOTPRotateStateChanged   = "Your authenticator settings changed during rotation. Start rotation again."
 	errMsgTOTPRotateKeyAdded       = "A passkey or security key was added during rotation. Start rotation again using that key."
 	errMsgTOTPRotateNeedWebAuthn   = "Verify with a passkey or security key to rotate your authenticator app."
+	errMsgInvalidEmailCode         = "Invalid or expired email verification code"
+	errMsgInvalidPhoneCode         = "Invalid or expired phone verification code"
 	errMsgInvalidAuthenticatorName = "authenticator name must be between 1 and 64 characters and contain no control characters"
 )
 
@@ -353,7 +355,7 @@ func (h *Handler) TOTPReveal(c *gin.Context) {
 	h.clearTxStepUpAfterCommit(c, userID)
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeVerified, AuthMethod: securityevent.AuthTOTP})
 
-	alertCtx, cancel := context.WithTimeout(context.Background(), postCommitTimeout)
+	alertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
 	defer cancel()
 	h.sendTOTPSecurityAlert(alertCtx, userID,
 		"Your Concord authenticator key was viewed",
@@ -449,62 +451,68 @@ func (h *Handler) TOTPRotateSendCode(c *gin.Context) {
 	challengeID := uuid.NewString()
 
 	if method == "email" {
-		emailEnabled, err := h.isEmailMFAEnabledForUser(ctx, userID)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
-			return
-		}
-		if !emailEnabled {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Email verification is not enabled on this account"})
-			return
-		}
-		if h.emailSvc == nil || h.redis == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Email verification is temporarily unavailable"})
-			return
-		}
-		targetEmail, targetErr := h.resolveEmailMFATargetForUser(ctx, userID)
-		if targetErr != nil || targetEmail == "" {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
-			return
-		}
-		code, err := generateNumericCode(6)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
-			return
-		}
-		payload, err := json.Marshal(totpRotateEmailCode{
-			ChallengeID: challengeID,
-			CodeHash:    sha256Hex(code),
-			SessionID:   sessionID,
-			CredEpoch:   credEpoch,
-		})
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
-			return
-		}
-		if err := h.redis.Set(ctx, fmt.Sprintf(redisKeyTOTPRotateEmailCode, userID), payload, totpRotateEmailCodeTTL).Err(); err != nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgFailedRotateTOTP})
-			return
-		}
-		if err := h.emailSvc.SendVerificationCode(targetEmail, code); err != nil {
-			_ = h.redis.Del(ctx, fmt.Sprintf(redisKeyTOTPRotateEmailCode, userID)).Err()
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Failed to send verification email"})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"challenge_id": challengeID,
-			"method":       "email",
-			"expires_in":   int(totpRotateEmailCodeTTL.Seconds()),
-		})
+		h.sendTOTPRotateEmailCode(ctx, c, userID, challengeID, sessionID, credEpoch)
 		return
 	}
+	h.sendTOTPRotatePhoneCode(ctx, c, userID, challengeID, sessionID, credEpoch, req.Route)
+}
 
-	// Phone recovery path (sole-TOTP).
+func (h *Handler) sendTOTPRotateEmailCode(ctx context.Context, c *gin.Context, userID, challengeID, sessionID, credEpoch string) {
+	emailEnabled, err := h.isEmailMFAEnabledForUser(ctx, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
+		return
+	}
+	if !emailEnabled {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Email verification is not enabled on this account"})
+		return
+	}
+	if h.emailSvc == nil || h.redis == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Email verification is temporarily unavailable"})
+		return
+	}
+	targetEmail, targetErr := h.resolveEmailMFATargetForUser(ctx, userID)
+	if targetErr != nil || targetEmail == "" {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
+		return
+	}
+	code, err := generateNumericCode(6)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
+		return
+	}
+	payload, err := json.Marshal(totpRotateEmailCode{
+		ChallengeID: challengeID,
+		CodeHash:    sha256Hex(code),
+		SessionID:   sessionID,
+		CredEpoch:   credEpoch,
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
+		return
+	}
+	if err := h.redis.Set(ctx, fmt.Sprintf(redisKeyTOTPRotateEmailCode, userID), payload, totpRotateEmailCodeTTL).Err(); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgFailedRotateTOTP})
+		return
+	}
+	if err := h.emailSvc.SendVerificationCode(targetEmail, code); err != nil {
+		_ = h.redis.Del(ctx, fmt.Sprintf(redisKeyTOTPRotateEmailCode, userID)).Err()
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Failed to send verification email"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"challenge_id": challengeID,
+		"method":       "email",
+		"expires_in":   int(totpRotateEmailCodeTTL.Seconds()),
+	})
+}
+
+func (h *Handler) sendTOTPRotatePhoneCode(ctx context.Context, c *gin.Context, userID, challengeID, sessionID, credEpoch, rawRoute string) {
 	if h.phone == nil || !h.phone.PhoneAvailable() || h.redis == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Phone verification is not available"})
 		return
 	}
-	route := config.PhoneMFARoute(strings.ToLower(strings.TrimSpace(req.Route)))
+	route := config.PhoneMFARoute(strings.ToLower(strings.TrimSpace(rawRoute)))
 	if route == "" {
 		route = config.PhoneMFARouteText
 	}
@@ -628,73 +636,13 @@ func (h *Handler) TOTPRotateBegin(c *gin.Context) {
 	sessionID := middleware.TokenSessionID(c)
 	credEpoch := middleware.TokenCredentialEpoch(c)
 
-	// Redis pre-reads BEFORE BeginTx (strict lock discipline).
-	emailEnabled, err := h.isEmailMFAEnabledForUser(ctx, userID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
+	preflight, ok := h.loadTOTPRotatePreflight(ctx, c, userID, method)
+	if !ok {
 		return
 	}
-	phoneEnabled := false
-	if h.phone != nil {
-		phoneEnabled, err = h.phone.HasEnabledRecoveryPhone(ctx, userID)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
-			return
-		}
-	}
-	var emailChalRaw []byte
-	var phoneChalRaw []byte
-	if method == "email" && h.redis != nil {
-		emailChalRaw, _ = h.redis.Get(ctx, fmt.Sprintf(redisKeyTOTPRotateEmailCode, userID)).Bytes()
-	}
-	if method == "phone" && h.redis != nil {
-		phoneChalRaw, _ = h.redis.Get(ctx, fmt.Sprintf(redisKeyTOTPRotatePhoneChal, userID)).Bytes()
-	}
-
-	// For phone recovery, verify the password in a short pre-check BEFORE
-	// calling ApproveTOTPRotate so wrong passwords never trigger provider I/O
-	// or wedge an in-flight phone challenge, and no SQL lock spans provider I/O.
-	var phoneProof PhoneProof
-	phoneProofOK := false
-	if method == "phone" && req.Password != "" && mfaCode != "" && req.ChallengeID != "" && len(phoneChalRaw) > 0 && h.phone != nil {
-		var pc totpRotatePhoneChallenge
-		if json.Unmarshal(phoneChalRaw, &pc) == nil &&
-			subtle.ConstantTimeCompare([]byte(pc.ChallengeID), []byte(req.ChallengeID)) == 1 &&
-			subtle.ConstantTimeCompare([]byte(pc.SessionID), []byte(sessionID)) == 1 &&
-			subtle.ConstantTimeCompare([]byte(pc.CredEpoch), []byte(credEpoch)) == 1 {
-			preAttempt, preOK := h.reserveStepUpPassword(c, userID, req.Password)
-			if !preOK {
-				return
-			}
-			preTx, preErr := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-			if preErr != nil {
-				h.settleStepUpPassword(preAttempt)
-				c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
-				return
-			}
-			preSubj, preSubjErr := stepup.LockSubjectTx(ctx, preTx, userID, lockForShare, credEpoch)
-			if preSubjErr != nil {
-				h.endMFASettingsTx(preTx, preAttempt)
-				h.refuseMFASettingsStepUp(c, preSubjErr, subjectStage(preSubjErr))
-				return
-			}
-			if pwErr := stepup.VerifyPasswordFactor(preAttempt, preSubj, req.Password, totpRotateWording); pwErr != nil {
-				h.endMFASettingsTx(preTx, preAttempt)
-				h.refuseMFASettingsStepUp(c, pwErr, stagePasswordInvalid)
-				return
-			}
-			h.endMFASettingsTx(preTx, preAttempt)
-			if approved, chkErr := h.phone.ApproveTOTPRotate(ctx, PhoneTOTPRotateCheck{
-				UserID:          userID,
-				SessionID:       sessionID,
-				ChallengeJTI:    req.ChallengeID,
-				CredentialEpoch: credEpoch,
-				Code:            mfaCode,
-			}); chkErr == nil {
-				phoneProof = approved
-				phoneProofOK = true
-			}
-		}
+	phoneProof, phoneProofOK, ok := h.verifyPhoneRotatePrecheck(ctx, c, userID, sessionID, credEpoch, method, req.Password, mfaCode, req.ChallengeID, preflight.phoneChalRaw)
+	if !ok {
+		return
 	}
 
 	creds := mfaStepUpCredentials{Password: req.Password, MFACode: mfaCode}
@@ -729,91 +677,9 @@ func (h *Handler) TOTPRotateBegin(c *gin.Context) {
 		return
 	}
 
-	verifiedWithWebAuthn := false
-	consumeEmailChallenge := false
-	if waCount > 0 {
-		if mfaCode == "" {
-			c.JSON(http.StatusForbidden, gin.H{
-				"error":        errMsgTOTPRotateNeedWebAuthn,
-				"mfa_required": true,
-				"methods":      []string{"webauthn"},
-			})
-			return
-		}
-		spent, spendErr := h.consumeWebAuthnInlineToken(ctx, tx, userID, stepup.PurposeTOTPRotate, mfaCode)
-		if spendErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
-			return
-		}
-		if !spent {
-			c.JSON(http.StatusForbidden, gin.H{
-				"error":        stepup.ErrMsgInvalidMFACode,
-				"mfa_required": true,
-				"methods":      []string{"webauthn"},
-			})
-			return
-		}
-		verifiedWithWebAuthn = true
-	} else {
-		// Sole-TOTP branch: exact current TOTP (never backup codes), or enabled
-		// Email/Phone recovery code.
-		availMethods := []string{"totp"}
-		if emailEnabled {
-			availMethods = append(availMethods, "email")
-		}
-		if phoneEnabled {
-			availMethods = append(availMethods, "phone")
-		}
-		if mfaCode == "" {
-			c.JSON(http.StatusForbidden, gin.H{
-				"error":        "Verify your identity to rotate your authenticator app.",
-				"mfa_required": true,
-				"methods":      availMethods,
-			})
-			return
-		}
-		switch method {
-		case "", "totp":
-			_, _, _, matched, tErr := h.verifyExactTOTPTx(ctx, tx, userID, mfaCode)
-			if tErr != nil && !errors.Is(tErr, sql.ErrNoRows) {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
-				return
-			}
-			if !matched {
-				c.JSON(http.StatusForbidden, gin.H{"error": "Invalid TOTP code"})
-				return
-			}
-		case "email":
-			if !emailEnabled || len(emailChalRaw) == 0 || req.ChallengeID == "" {
-				c.JSON(http.StatusForbidden, gin.H{"error": "Invalid or expired email verification code"})
-				return
-			}
-			var ec totpRotateEmailCode
-			if err := json.Unmarshal(emailChalRaw, &ec); err != nil {
-				c.JSON(http.StatusForbidden, gin.H{"error": "Invalid or expired email verification code"})
-				return
-			}
-			if subtle.ConstantTimeCompare([]byte(ec.ChallengeID), []byte(req.ChallengeID)) != 1 ||
-				subtle.ConstantTimeCompare([]byte(ec.SessionID), []byte(sessionID)) != 1 ||
-				subtle.ConstantTimeCompare([]byte(ec.CredEpoch), []byte(credEpoch)) != 1 ||
-				subtle.ConstantTimeCompare([]byte(ec.CodeHash), []byte(sha256Hex(mfaCode))) != 1 {
-				c.JSON(http.StatusForbidden, gin.H{"error": "Invalid or expired email verification code"})
-				return
-			}
-			consumeEmailChallenge = true
-		case "phone":
-			if !phoneEnabled || !phoneProofOK {
-				c.JSON(http.StatusForbidden, gin.H{"error": "Invalid or expired phone verification code"})
-				return
-			}
-			if cErr := h.phone.ConsumeTOTPRotateTx(ctx, tx, phoneProof, sessionID); cErr != nil {
-				c.JSON(http.StatusForbidden, gin.H{"error": "Invalid or expired phone verification code"})
-				return
-			}
-		default:
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Unsupported verification method"})
-			return
-		}
+	verifiedWithWebAuthn, consumeEmailChallenge, ok := h.verifyTOTPRotateFactorTx(ctx, c, tx, userID, sessionID, credEpoch, waCount, method, mfaCode, req.ChallengeID, preflight, phoneProof, phoneProofOK)
+	if !ok {
+		return
 	}
 
 	var userEmail string
@@ -833,6 +699,191 @@ func (h *Handler) TOTPRotateBegin(c *gin.Context) {
 		_ = releaseTOTPRotateScript.Run(ctx, h.redis, []string{fmt.Sprintf(redisKeyTOTPRotatePhoneChal, userID)}, "challenge_id", req.ChallengeID).Err()
 	}
 
+	h.storeAndRespondTOTPRotateBegin(ctx, c, userID, userEmail, currentName, requestedName, currentNonce, sessionID, credEpoch, verifiedWithWebAuthn)
+}
+
+type totpRotatePreflight struct {
+	emailEnabled bool
+	phoneEnabled bool
+	emailChalRaw []byte
+	phoneChalRaw []byte
+}
+
+func (h *Handler) loadTOTPRotatePreflight(ctx context.Context, c *gin.Context, userID, method string) (totpRotatePreflight, bool) {
+	var pf totpRotatePreflight
+	var err error
+	pf.emailEnabled, err = h.isEmailMFAEnabledForUser(ctx, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
+		return pf, false
+	}
+	if h.phone != nil {
+		pf.phoneEnabled, err = h.phone.HasEnabledRecoveryPhone(ctx, userID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
+			return pf, false
+		}
+	}
+	if method == "email" && h.redis != nil {
+		pf.emailChalRaw, _ = h.redis.Get(ctx, fmt.Sprintf(redisKeyTOTPRotateEmailCode, userID)).Bytes()
+	}
+	if method == "phone" && h.redis != nil {
+		pf.phoneChalRaw, _ = h.redis.Get(ctx, fmt.Sprintf(redisKeyTOTPRotatePhoneChal, userID)).Bytes()
+	}
+	return pf, true
+}
+
+// verifyPhoneRotatePrecheck verifies the password in a short pre-check BEFORE
+// calling ApproveTOTPRotate so wrong passwords never trigger provider I/O or
+// wedge an in-flight phone challenge, and no SQL lock spans provider I/O.
+func (h *Handler) verifyPhoneRotatePrecheck(ctx context.Context, c *gin.Context, userID, sessionID, credEpoch, method, password, mfaCode, challengeID string, phoneChalRaw []byte) (PhoneProof, bool, bool) {
+	if method != "phone" || password == "" || mfaCode == "" || challengeID == "" || len(phoneChalRaw) == 0 || h.phone == nil {
+		return PhoneProof{}, false, true
+	}
+	var pc totpRotatePhoneChallenge
+	if json.Unmarshal(phoneChalRaw, &pc) != nil ||
+		subtle.ConstantTimeCompare([]byte(pc.ChallengeID), []byte(challengeID)) != 1 ||
+		subtle.ConstantTimeCompare([]byte(pc.SessionID), []byte(sessionID)) != 1 ||
+		subtle.ConstantTimeCompare([]byte(pc.CredEpoch), []byte(credEpoch)) != 1 {
+		return PhoneProof{}, false, true
+	}
+	if !h.checkPhoneRotatePasswordTx(ctx, c, userID, credEpoch, password) {
+		return PhoneProof{}, false, false
+	}
+	approved, chkErr := h.phone.ApproveTOTPRotate(ctx, PhoneTOTPRotateCheck{
+		UserID:          userID,
+		SessionID:       sessionID,
+		ChallengeJTI:    challengeID,
+		CredentialEpoch: credEpoch,
+		Code:            mfaCode,
+	})
+	if chkErr != nil {
+		return PhoneProof{}, false, true
+	}
+	return approved, true, true
+}
+
+func (h *Handler) checkPhoneRotatePasswordTx(ctx context.Context, c *gin.Context, userID, credEpoch, password string) bool {
+	preAttempt, preOK := h.reserveStepUpPassword(c, userID, password)
+	if !preOK {
+		return false
+	}
+	preTx, preErr := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if preErr != nil {
+		h.settleStepUpPassword(preAttempt)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
+		return false
+	}
+	defer h.settleStepUpPassword(preAttempt)
+	defer func() { _ = preTx.Rollback() }()
+	preSubj, preSubjErr := stepup.LockSubjectTx(ctx, preTx, userID, lockForShare, credEpoch)
+	if preSubjErr != nil {
+		h.refuseMFASettingsStepUp(c, preSubjErr, subjectStage(preSubjErr))
+		return false
+	}
+	if pwErr := stepup.VerifyPasswordFactor(preAttempt, preSubj, password, totpRotateWording); pwErr != nil {
+		h.refuseMFASettingsStepUp(c, pwErr, stagePasswordInvalid)
+		return false
+	}
+	return true
+}
+
+func (h *Handler) verifyTOTPRotateFactorTx(ctx context.Context, c *gin.Context, tx *sql.Tx, userID, sessionID, credEpoch string, waCount int, method, mfaCode, challengeID string, pf totpRotatePreflight, phoneProof PhoneProof, phoneProofOK bool) (bool, bool, bool) {
+	if waCount > 0 {
+		if mfaCode == "" {
+			c.JSON(http.StatusForbidden, gin.H{
+				"error":        errMsgTOTPRotateNeedWebAuthn,
+				"mfa_required": true,
+				"methods":      []string{"webauthn"},
+			})
+			return false, false, false
+		}
+		spent, spendErr := h.consumeWebAuthnInlineToken(ctx, tx, userID, stepup.PurposeTOTPRotate, mfaCode)
+		if spendErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
+			return false, false, false
+		}
+		if !spent {
+			c.JSON(http.StatusForbidden, gin.H{
+				"error":        stepup.ErrMsgInvalidMFACode,
+				"mfa_required": true,
+				"methods":      []string{"webauthn"},
+			})
+			return false, false, false
+		}
+		return true, false, true
+	}
+	// Sole-TOTP branch: exact current TOTP (never backup codes), or enabled
+	// Email/Phone recovery code.
+	availMethods := []string{"totp"}
+	if pf.emailEnabled {
+		availMethods = append(availMethods, "email")
+	}
+	if pf.phoneEnabled {
+		availMethods = append(availMethods, "phone")
+	}
+	if mfaCode == "" {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error":        "Verify your identity to rotate your authenticator app.",
+			"mfa_required": true,
+			"methods":      availMethods,
+		})
+		return false, false, false
+	}
+	consumeEmail, ok := h.verifySoleTOTPRotateMethodTx(ctx, c, tx, userID, sessionID, credEpoch, method, mfaCode, challengeID, pf, phoneProof, phoneProofOK)
+	return false, consumeEmail, ok
+}
+
+func (h *Handler) verifySoleTOTPRotateMethodTx(ctx context.Context, c *gin.Context, tx *sql.Tx, userID, sessionID, credEpoch, method, mfaCode, challengeID string, pf totpRotatePreflight, phoneProof PhoneProof, phoneProofOK bool) (bool, bool) {
+	switch method {
+	case "", "totp":
+		_, _, _, matched, tErr := h.verifyExactTOTPTx(ctx, tx, userID, mfaCode)
+		if tErr != nil && !errors.Is(tErr, sql.ErrNoRows) {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
+			return false, false
+		}
+		if !matched {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Invalid TOTP code"})
+			return false, false
+		}
+		return false, true
+	case "email":
+		if !verifyTOTPRotateEmailChallenge(pf.emailEnabled, pf.emailChalRaw, challengeID, sessionID, credEpoch, mfaCode) {
+			c.JSON(http.StatusForbidden, gin.H{"error": errMsgInvalidEmailCode})
+			return false, false
+		}
+		return true, true
+	case "phone":
+		if !pf.phoneEnabled || !phoneProofOK {
+			c.JSON(http.StatusForbidden, gin.H{"error": errMsgInvalidPhoneCode})
+			return false, false
+		}
+		if cErr := h.phone.ConsumeTOTPRotateTx(ctx, tx, phoneProof, sessionID); cErr != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": errMsgInvalidPhoneCode})
+			return false, false
+		}
+		return false, true
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Unsupported verification method"})
+		return false, false
+	}
+}
+
+func verifyTOTPRotateEmailChallenge(emailEnabled bool, emailChalRaw []byte, challengeID, sessionID, credEpoch, mfaCode string) bool {
+	if !emailEnabled || len(emailChalRaw) == 0 || challengeID == "" {
+		return false
+	}
+	var ec totpRotateEmailCode
+	if json.Unmarshal(emailChalRaw, &ec) != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(ec.ChallengeID), []byte(challengeID)) == 1 &&
+		subtle.ConstantTimeCompare([]byte(ec.SessionID), []byte(sessionID)) == 1 &&
+		subtle.ConstantTimeCompare([]byte(ec.CredEpoch), []byte(credEpoch)) == 1 &&
+		subtle.ConstantTimeCompare([]byte(ec.CodeHash), []byte(sha256Hex(mfaCode))) == 1
+}
+
+func (h *Handler) storeAndRespondTOTPRotateBegin(ctx context.Context, c *gin.Context, userID, userEmail, currentName, requestedName string, currentNonce []byte, sessionID, credEpoch string, verifiedWithWebAuthn bool) {
 	key, err := GenerateSecret(userEmail)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
@@ -906,35 +957,9 @@ func (h *Handler) TOTPRotateFinish(c *gin.Context) {
 		return
 	}
 
-	rawPending, err := h.redis.Get(ctx, fmt.Sprintf(redisKeyTOTPRotate, userID)).Bytes()
-	if errors.Is(err, redis.Nil) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTOTPRotateExpired})
+	pending, nextName, ok := h.loadTOTPRotatePending(ctx, c, userID, req.RotationID, req.AuthenticatorName)
+	if !ok {
 		return
-	}
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
-		return
-	}
-	var pending totpRotatePending
-	if err := json.Unmarshal(rawPending, &pending); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(pending.RotationID), []byte(req.RotationID)) != 1 ||
-		subtle.ConstantTimeCompare([]byte(pending.SessionID), []byte(middleware.TokenSessionID(c))) != 1 ||
-		subtle.ConstantTimeCompare([]byte(pending.CredEpoch), []byte(middleware.TokenCredentialEpoch(c))) != 1 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTOTPRotateExpired})
-		return
-	}
-
-	nextName := pending.AuthenticatorName
-	if strings.TrimSpace(req.AuthenticatorName) != "" {
-		var nameErr error
-		nextName, nameErr = normalizeAuthenticatorName(req.AuthenticatorName, false)
-		if nameErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": nameErr.Error()})
-			return
-		}
 	}
 
 	secretPlain, err := h.keyring.Open(pending.SecretEnc, pending.SecretNonce, pending.KeyVersion)
@@ -1023,7 +1048,7 @@ func (h *Handler) TOTPRotateFinish(c *gin.Context) {
 	_ = h.redis.Del(ctx, attemptsKey).Err()
 	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorEnabled, AuthMethod: securityevent.AuthTOTP})
 
-	alertCtx, cancel := context.WithTimeout(context.Background(), postCommitTimeout)
+	alertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
 	defer cancel()
 	h.sendTOTPSecurityAlert(alertCtx, userID,
 		"Your Concord authenticator app was rotated",
@@ -1035,4 +1060,37 @@ func (h *Handler) TOTPRotateFinish(c *gin.Context) {
 		"authenticator_name":     nextName,
 		"backup_codes_preserved": true,
 	})
+}
+
+func (h *Handler) loadTOTPRotatePending(ctx context.Context, c *gin.Context, userID, rotationID, requestedName string) (totpRotatePending, string, bool) {
+	var pending totpRotatePending
+	rawPending, err := h.redis.Get(ctx, fmt.Sprintf(redisKeyTOTPRotate, userID)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTOTPRotateExpired})
+		return pending, "", false
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
+		return pending, "", false
+	}
+	if err := json.Unmarshal(rawPending, &pending); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
+		return pending, "", false
+	}
+	if subtle.ConstantTimeCompare([]byte(pending.RotationID), []byte(rotationID)) != 1 ||
+		subtle.ConstantTimeCompare([]byte(pending.SessionID), []byte(middleware.TokenSessionID(c))) != 1 ||
+		subtle.ConstantTimeCompare([]byte(pending.CredEpoch), []byte(middleware.TokenCredentialEpoch(c))) != 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgTOTPRotateExpired})
+		return pending, "", false
+	}
+	nextName := pending.AuthenticatorName
+	if strings.TrimSpace(requestedName) != "" {
+		var nameErr error
+		nextName, nameErr = normalizeAuthenticatorName(requestedName, false)
+		if nameErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": nameErr.Error()})
+			return pending, "", false
+		}
+	}
+	return pending, nextName, true
 }

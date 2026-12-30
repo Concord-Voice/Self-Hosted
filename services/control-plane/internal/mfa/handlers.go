@@ -1802,6 +1802,9 @@ type totpDisableRequest struct {
 
 // TOTPDisable disables TOTP MFA. Removing an enrolled factor requires password
 // and a valid MFA code; an absent factor is an idempotent no-op.
+const errMsgNoRegInProgress = "No registration in progress or session expired"
+
+// TOTPDisable disables TOTP MFA after verifying password + MFA code.
 //
 // The enrollment probe and any attempt-budget admission run before the
 // transaction. The transaction then takes the users row FOR NO KEY UPDATE:
@@ -1816,23 +1819,9 @@ func (h *Handler) TOTPDisable(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Password and MFA code are required"})
 		return
 	}
-	// Probe enrollment before beginning the locked transaction. A Redis charge
-	// while LockSubjectTx holds the users row would let a slow Redis consume a
-	// scarce SQL connection and block factor writers. A missing factor is an
-	// idempotent no-op that judges no code, so it is not charged; the locked
-	// recheck below is still authoritative.
-	var preflightTOTPExists bool
-	if err := h.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM user_mfa_totp WHERE user_id = $1)`, userID).Scan(&preflightTOTPExists); err != nil {
-		h.log.Error("Failed to read TOTP enrollment", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableMFA})
+	preflightTOTPExists, charged, ok := h.preflightTOTPDisable(ctx, c, userID, req.Code)
+	if !ok {
 		return
-	}
-	var charged stepup.Charged
-	if preflightTOTPExists {
-		var admitted bool
-		if charged, admitted = h.chargeMFASettingsCode(c, userID, req.Code); !admitted {
-			return
-		}
 	}
 
 	es := h.readEmailSmsForSync(ctx, userID)
@@ -1856,31 +1845,9 @@ func (h *Handler) TOTPDisable(c *gin.Context) {
 		return
 	}
 
-	// Check if TOTP is actually enrolled before proceeding. A read error is a
-	// 500, never "not enrolled" (which answered 200 on a fault).
-	var totpExists bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM user_mfa_totp WHERE user_id = $1)`, userID).Scan(&totpExists); err != nil {
-		h.log.Error("Failed to read TOTP enrollment", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableMFA})
+	totpExists, ok := h.applyTOTPDisableTx(c, tx, userID, subj, stepUpCharge{attempt, charged}, req, preflightTOTPExists, es)
+	if !ok {
 		return
-	}
-	// Row gone but mfa_methods may still list 'totp': the sync below cleans
-	// the denormalized flags either way, and removes no factor.
-	if totpExists {
-		// A factor appearing after the preflight has not been charged. Refuse it
-		// for a retry instead of offering a free verifier guess; charging here
-		// would reintroduce a Redis round trip while the users row is locked.
-		if !preflightTOTPExists {
-			c.JSON(http.StatusConflict, gin.H{"error": "TOTP enrollment changed; retry"})
-			return
-		}
-		if e := h.requireFactorRemovalStepUpTx(ctx, tx, userID, subj, stepUpCharge{attempt, charged}, mfaStepUpCredentials{Password: req.Password, MFACode: req.Code}, stepup.PurposeTOTPDisable); e != nil {
-			h.refuseMFASettingsStepUp(c, e, factorRemovalStage(e, req.Password, req.Code))
-			return
-		}
-		if !h.deleteTOTPTx(c, tx, userID, es) {
-			return
-		}
 	}
 	if err := h.syncMFAFlagsTx(ctx, tx, userID, es); err != nil {
 		h.log.Error("Failed to sync MFA flags after TOTP disable", "error", err)
@@ -1906,6 +1873,54 @@ func (h *Handler) TOTPDisable(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "TOTP MFA has been disabled"})
+}
+
+func (h *Handler) preflightTOTPDisable(ctx context.Context, c *gin.Context, userID, code string) (bool, stepup.Charged, bool) {
+	// Probe enrollment before beginning the locked transaction. A Redis charge
+	// while LockSubjectTx holds the users row would let a slow Redis consume a
+	// scarce SQL connection and block factor writers. A missing factor is an
+	// idempotent no-op that judges no code, so it is not charged; the locked
+	// recheck below is still authoritative.
+	var preflightTOTPExists bool
+	if err := h.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM user_mfa_totp WHERE user_id = $1)`, userID).Scan(&preflightTOTPExists); err != nil {
+		h.log.Error("Failed to read TOTP enrollment", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableMFA})
+		return false, stepup.Charged{}, false
+	}
+	if !preflightTOTPExists {
+		return false, stepup.Charged{}, true
+	}
+	charged, admitted := h.chargeMFASettingsCode(c, userID, code)
+	return true, charged, admitted
+}
+
+func (h *Handler) applyTOTPDisableTx(c *gin.Context, tx *sql.Tx, userID string, subj stepup.Subject, charge stepUpCharge, req totpDisableRequest, preflightTOTPExists bool, es emailSmsState) (bool, bool) {
+	ctx := c.Request.Context()
+	// Check if TOTP is actually enrolled before proceeding. A read error is a
+	// 500, never "not enrolled" (which answered 200 on a fault).
+	var totpExists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM user_mfa_totp WHERE user_id = $1)`, userID).Scan(&totpExists); err != nil {
+		h.log.Error("Failed to read TOTP enrollment", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedDisableMFA})
+		return false, false
+	}
+	// Row gone but mfa_methods may still list 'totp': the sync below cleans
+	// the denormalized flags either way, and removes no factor.
+	if !totpExists {
+		return false, true
+	}
+	// A factor appearing after the preflight has not been charged. Refuse it
+	// for a retry instead of offering a free verifier guess; charging here
+	// would reintroduce a Redis round trip while the users row is locked.
+	if !preflightTOTPExists {
+		c.JSON(http.StatusConflict, gin.H{"error": "TOTP enrollment changed; retry"})
+		return false, false
+	}
+	if e := h.requireFactorRemovalStepUpTx(ctx, tx, userID, subj, charge, mfaStepUpCredentials{Password: req.Password, MFACode: req.Code}, stepup.PurposeTOTPDisable); e != nil {
+		h.refuseMFASettingsStepUp(c, e, factorRemovalStage(e, req.Password, req.Code))
+		return false, false
+	}
+	return true, h.deleteTOTPTx(c, tx, userID, es)
 }
 
 // deleteTOTPTx deletes TOTP on the caller's locked transaction. On refusal or
@@ -2111,7 +2126,7 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 	// platform biometric, password manager, or roaming hardware key may be used.
 	var regOpts []webauthn.RegistrationOption
 	switch {
-	case req.AllowPasskeyLogin != nil && *req.AllowPasskeyLogin:
+	case (req.AllowPasskeyLogin != nil && *req.AllowPasskeyLogin) || (req.AllowPasskeyLogin == nil && credType == "passkey"):
 		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
 			RequireResidentKey: protocol.ResidentKeyRequired(),
 			ResidentKey:        protocol.ResidentKeyRequirementRequired,
@@ -2121,12 +2136,6 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
 			ResidentKey:      protocol.ResidentKeyRequirementDiscouraged,
 			UserVerification: protocol.VerificationPreferred,
-		}))
-	case credType == "passkey":
-		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			RequireResidentKey: protocol.ResidentKeyRequired(),
-			ResidentKey:        protocol.ResidentKeyRequirementRequired,
-			UserVerification:   protocol.VerificationRequired,
 		}))
 	case credType == "platform":
 		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
@@ -2215,7 +2224,7 @@ func (h *Handler) WebAuthnRegisterFallback(c *gin.Context) {
 
 	metaJSON, err := h.redis.GetDel(ctx, fmt.Sprintf(redisKeyWebAuthnReg, userID)).Bytes()
 	if errors.Is(err, redis.Nil) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "No registration in progress or session expired"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
 		return
 	}
 	if err != nil {
@@ -2241,12 +2250,12 @@ func (h *Handler) WebAuthnRegisterFallback(c *gin.Context) {
 	}
 	expiresAt, parseErr := time.Parse(time.RFC3339Nano, meta.ExpiresAt)
 	if parseErr != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "No registration in progress or session expired"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
 		return
 	}
 	remainingTTL := time.Until(expiresAt)
 	if remainingTTL <= 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "No registration in progress or session expired"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
 		return
 	}
 
@@ -2289,7 +2298,7 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 	// leave it replayable until its TTL runs out.
 	metaJSON, err := h.redis.GetDel(ctx, fmt.Sprintf(redisKeyWebAuthnReg, userID)).Bytes()
 	if errors.Is(err, redis.Nil) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "No registration in progress or session expired"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgNoRegInProgress})
 		return
 	}
 	if err != nil {
@@ -2336,32 +2345,7 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 		return
 	}
 
-	// Server-authoritative classification: a passkey requires live UV=1.
-	// If the caller requested a passkey and the authenticator returned UP=1, UV=0,
-	// downgrade directly to a Security Key instead of storing a broken passkey.
-	wantPasskey := meta.CredentialType == "passkey" && !meta.FallbackUsed
-	isPasskey := false
-	effectiveCredType := meta.CredentialType
-	effectiveKind := "security_key"
-	downgraded := meta.FallbackUsed
-	downgradeReason := ""
-	if meta.FallbackUsed {
-		downgradeReason = "fallback"
-	}
-	switch {
-	case wantPasskey && flags.HasUserVerified():
-		isPasskey = true
-		effectiveCredType = "passkey"
-		effectiveKind = "passkey"
-		downgraded = false
-		downgradeReason = ""
-	case wantPasskey && !flags.HasUserVerified():
-		isPasskey = false
-		effectiveCredType = "hardware"
-		effectiveKind = "security_key"
-		downgraded = true
-		downgradeReason = "uv_unavailable"
-	}
+	effectiveCredType, effectiveKind, isPasskey, downgraded, downgradeReason := classifyWebAuthnRegistration(meta, flags)
 
 	// The credential and the flags commit together (B1): a key that is stored
 	// but not listed is never challenged at login.
@@ -2396,19 +2380,40 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 		msg = "Passkey registered successfully"
 	}
 	resp := gin.H{
-		"message":                  msg,
-		"credential_name":          meta.CredentialName,
-		"credential_type":          effectiveCredType,
-		"is_passkey":               isPasskey,
-		"effective_kind":           effectiveKind,
-		"downgraded_from_passkey":  downgraded,
-		"backup_eligible":          credential.Flags.BackupEligible,
-		"backup_state":             credential.Flags.BackupState,
+		"message":                 msg,
+		"credential_name":         meta.CredentialName,
+		"credential_type":         effectiveCredType,
+		"is_passkey":              isPasskey,
+		"effective_kind":          effectiveKind,
+		"downgraded_from_passkey": downgraded,
+		"backup_eligible":         credential.Flags.BackupEligible,
+		"backup_state":            credential.Flags.BackupState,
 	}
 	if downgradeReason != "" {
 		resp["downgrade_reason"] = downgradeReason
 	}
 	c.JSON(http.StatusOK, resp)
+}
+
+// classifyWebAuthnRegistration applies server-authoritative passkey classification:
+// a passkey requires live UV=1. If the caller requested a passkey and the
+// authenticator returned UP=1, UV=0, downgrade directly to a Security Key.
+func classifyWebAuthnRegistration(meta webAuthnRegMeta, flags protocol.AuthenticatorFlags) (effectiveCredType, effectiveKind string, isPasskey, downgraded bool, downgradeReason string) {
+	wantPasskey := meta.CredentialType == "passkey" && !meta.FallbackUsed
+	effectiveCredType = meta.CredentialType
+	effectiveKind = "security_key"
+	downgraded = meta.FallbackUsed
+	if meta.FallbackUsed {
+		downgradeReason = "fallback"
+	}
+	switch {
+	case wantPasskey && flags.HasUserVerified():
+		return "passkey", "passkey", true, false, ""
+	case wantPasskey && !flags.HasUserVerified():
+		return "hardware", "security_key", false, true, "uv_unavailable"
+	default:
+		return effectiveCredType, effectiveKind, false, downgraded, downgradeReason
+	}
 }
 
 // WebAuthnListCredentials returns the user's registered WebAuthn credentials.
