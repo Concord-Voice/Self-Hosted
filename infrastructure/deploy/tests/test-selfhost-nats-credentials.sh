@@ -251,6 +251,12 @@ else
   fail 'operator verifies credentials below new parent directories'
 fi
 
+if [[ "$(stat -c '%a:%u' "$fixture/new" "$fixture/new/certs" | sort -u)" == '755:0' ]]; then
+  pass 'new parent directories are root-owned and not writable by others'
+else
+  fail 'new parent directories are root-owned and not writable by others'
+fi
+
 if (( failures )); then
   exit 1
 fi
