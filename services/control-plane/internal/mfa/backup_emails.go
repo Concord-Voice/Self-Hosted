@@ -1495,8 +1495,29 @@ func applyPrimaryEmailChangeHardenedTx(ctx context.Context, tx *sql.Tx, userID, 
 	if err := auth.AcquireEmailAddressLockTx(ctx, tx, newEmail); err != nil {
 		return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
 	}
-	if err := loginfamily.EnsureWriterBarrierTx(ctx, tx); err != nil {
-		return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
+	var userAuth loginfamily.UserAuthority
+	if fenceOp != nil {
+		uid, parseErr := uuid.Parse(userID)
+		if parseErr != nil {
+			return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
+		}
+		barrier, barErr := loginfamily.AcquireWriterBarrierTx(ctx, tx)
+		if barErr != nil {
+			return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
+		}
+		lockedUsers, lockErr := loginfamily.LockUsersTx(ctx, tx, barrier, []uuid.UUID{uid}, loginfamily.UserNoKeyUpdate)
+		if lockErr != nil {
+			var lfErr *loginfamily.Error
+			if errors.As(lockErr, &lfErr) && lfErr.Reason() == loginfamily.ReasonAccessIdentity {
+				return out, http.StatusUnauthorized, stepup.ErrMsgSessionNoLongerValid
+			}
+			return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
+		}
+		var authErr error
+		userAuth, authErr = lockedUsers.ForUser(uid)
+		if authErr != nil {
+			return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
+		}
 	}
 	if _, err := stepup.LockSubjectTx(ctx, tx, userID, stepup.LockForNoKeyUpdate, credEpoch); err != nil {
 		return out, http.StatusUnauthorized, stepup.ErrMsgAuthenticationRequired
@@ -1520,8 +1541,8 @@ func applyPrimaryEmailChangeHardenedTx(ctx context.Context, tx *sql.Tx, userID, 
 		return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
 	}
 
-	var oldEmail string
-	if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&oldEmail); err != nil {
+	var oldEmail, previousEpoch string
+	if err := tx.QueryRowContext(ctx, `SELECT email, COALESCE(credential_epoch, '') FROM users WHERE id = $1`, userID).Scan(&oldEmail, &previousEpoch); err != nil {
 		return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
 	}
 
@@ -1548,23 +1569,7 @@ func applyPrimaryEmailChangeHardenedTx(ctx context.Context, tx *sql.Tx, userID, 
 	}
 
 	if fenceOp != nil {
-		uid, parseErr := uuid.Parse(userID)
-		if parseErr != nil {
-			return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
-		}
-		barrier, barErr := loginfamily.AcquireWriterBarrierTx(ctx, tx)
-		if barErr != nil {
-			return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
-		}
-		lockedUsers, lockErr := loginfamily.LockUsersTx(ctx, tx, barrier, []uuid.UUID{uid}, loginfamily.UserNoKeyUpdate)
-		if lockErr != nil {
-			return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
-		}
-		userAuth, authErr := lockedUsers.ForUser(uid)
-		if authErr != nil {
-			return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
-		}
-		targets, tgtErr := loginfamily.CaptureEpochTargetsTx(ctx, tx, userAuth, credEpoch)
+		targets, tgtErr := loginfamily.CaptureEpochTargetsTx(ctx, tx, userAuth, previousEpoch)
 		if tgtErr != nil {
 			return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
 		}

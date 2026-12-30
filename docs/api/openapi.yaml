@@ -17173,6 +17173,10 @@ paths:
                   - mfa_settings.recovery_circle_upsert
                   - mfa_settings.recovery_circle_delete
                   - account.password_change
+                  - account.password_change_secondary
+                  - account.password_forgot_supplemental
+                  - account.email_change
+                  - account.email_change_secondary
                   - account.e2ee_key_reset
                   - privacy.purge_fence_disable
                   - privacy.account_erase

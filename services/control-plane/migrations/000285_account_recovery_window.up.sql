@@ -250,9 +250,11 @@ ALTER TABLE phone_mfa_operations
             )
         ) NOT VALID;
 
+-- squawk-ignore ban-drop-constraint
 ALTER TABLE phone_mfa_operations
     DROP CONSTRAINT phone_mfa_operations_purpose_check;
 
+-- squawk-ignore renaming-object
 ALTER TABLE phone_mfa_operations
     RENAME CONSTRAINT phone_mfa_operations_purpose_check_v2
         TO phone_mfa_operations_purpose_check;

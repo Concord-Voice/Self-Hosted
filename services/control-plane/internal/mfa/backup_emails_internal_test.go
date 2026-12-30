@@ -104,9 +104,14 @@ func TestBackupEmailsInternalClosedDBAndHelperErrors(t *testing.T) {
 	cid := uuid.NewString()
 	require.NoError(t, rdb.Set(context.Background(), redisKeyPrimaryEmailChangePfx+cid,
 		fmt.Sprintf("%s:new@b.test:%s", userID, hashCodeSHA256("123456")), time.Minute).Err())
-	assert.Equal(t, http.StatusServiceUnavailable, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cid+`","code":"123456"}`).Code)
+	// Live miniredis allows credepoch.Begin, so closed DB hits BeginTx -> 500.
+	assert.Equal(t, http.StatusInternalServerError, doInternalReq(r, http.MethodPost, "/email/confirm", `{"change_id":"`+cid+`","code":"123456"}`).Code)
 
-	// Closed DB with non-nil credFence hits beginEmailChangeFence -> 503.
+	// Nil credFence fails closed in beginEmailChangeFence -> 503.
+	hNilFence := &Handler{db: db, redis: rdb, log: logger.New("error")}
+	rNilFence := newBackupEmailInternalRouter(hNilFence, userID, "")
+	assert.Equal(t, http.StatusServiceUnavailable, doInternalReq(rNilFence, http.MethodPost, "/email/confirm", `{"change_id":"`+cid+`","code":"123456"}`).Code)
+
 	hNilRedis := &Handler{log: logger.New("error")}
 	hNilRedis.recordWrongOTPAttempt(context.Background(), "k")
 }
