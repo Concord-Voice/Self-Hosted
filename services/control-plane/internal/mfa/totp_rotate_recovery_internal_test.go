@@ -229,6 +229,79 @@ func TestTOTPRotate_DatabaseFaultsFailClosed(t *testing.T) {
 	}
 }
 
+// Rename and reveal answer each refusal with its own status, and a failed
+// statement with 500. Neither ever changes the name or shows the secret.
+func TestTOTPRenameAndReveal_RefusalsAndFaults(t *testing.T) {
+	const rename, reveal = "rename", "reveal"
+	goodReveal := func(code string) string { return fmt.Sprintf(`{"password":%q,"code":%q}`, iuPassword, code) }
+	for _, tc := range []struct {
+		name, route, match string // match: the statement to fail, "" for none
+		body, epoch        string // body "" sends a valid request
+		noApp              bool
+		want               int
+		wantErr            string
+	}{
+		{name: "rename: malformed body", route: rename, body: `{`, want: http.StatusBadRequest, wantErr: errMsgInvalidRequest},
+		{name: "rename: blank name", route: rename, body: `{"authenticator_name":" "}`, want: http.StatusBadRequest},
+		{name: "rename: stale login", route: rename, epoch: "stale", want: http.StatusUnauthorized, wantErr: stepup.ErrMsgSessionNoLongerValid},
+		{name: "rename: no app", route: rename, noApp: true, want: http.StatusNotFound, wantErr: errMsgTOTPNotEnabled},
+		{name: "rename: session read fails", route: rename, match: "credential_epoch", want: http.StatusInternalServerError, wantErr: errMsgFailedUpdateSettings},
+		{name: "rename: write fails", route: rename, match: "SET authenticator_name = $1, updated_at", want: http.StatusInternalServerError, wantErr: errMsgFailedUpdateSettings},
+		{name: "reveal: malformed body", route: reveal, body: `{`, want: http.StatusBadRequest, wantErr: errMsgInvalidRequest},
+		{name: "reveal: no code", route: reveal, body: goodReveal(""), want: http.StatusForbidden},
+		{name: "reveal: wrong code", route: reveal, body: goodReveal("abcdef"), want: http.StatusForbidden, wantErr: "Invalid TOTP code"},
+		{name: "reveal: no app", route: reveal, noApp: true, want: http.StatusBadRequest, wantErr: errMsgTOTPNotEnabled},
+		{name: "reveal: account read fails", route: reveal, match: "SELECT email, username FROM users", want: http.StatusInternalServerError, wantErr: errMsgFailedRevealTOTP},
+		{name: "reveal: secret read fails", route: reveal, match: "FOR UPDATE", want: http.StatusInternalServerError, wantErr: errMsgFailedRevealTOTP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := iuNewTestDB(t)
+			used := db
+			var fired func()
+			if tc.match != "" {
+				_ = db.Close()
+				faulty, hits := sfOpenFaultDB(t, tc.match, false)
+				healthy, err := sql.Open("postgres", dbtest.DatabaseURL())
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = healthy.Close() })
+				db, used, fired = healthy, faulty, func() { sfRequireFired(t, hits) }
+			}
+			kr := iuKeyring(t)
+			h := iuHandler(used, iuNewTestRedis(t), kr)
+			userID := iuCreateUser(t, db, iuPassword)
+			code, secret := "123456", ""
+			if !tc.noApp {
+				secret = iuEnrollTOTP(t, db, kr, userID)
+				code = iuTOTPCode(t, secret)
+			}
+			body, handler := tc.body, h.TOTPRename
+			if tc.route == reveal {
+				handler = h.TOTPReveal
+			}
+			if body == "" && tc.route == reveal {
+				body = goodReveal(code)
+			} else if body == "" {
+				body = `{"authenticator_name":"Renamed"}`
+			}
+
+			w := rrCall(handler, body, userID, tc.epoch)
+			if fired != nil {
+				fired()
+			}
+			require.Equal(t, tc.want, w.Code, w.Body.String())
+			if tc.wantErr != "" {
+				require.Equal(t, tc.wantErr, iuBody(t, w)["error"])
+			}
+			if secret != "" {
+				require.NotContains(t, w.Body.String(), secret)
+			}
+			var renamed int
+			require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM user_mfa_totp WHERE user_id = $1 AND authenticator_name = 'Renamed'`, userID).Scan(&renamed))
+			require.Zero(t, renamed)
+		})
+	}
+}
+
 // A Redis fault is a fault, never "wrong code": a user told their right code
 // is wrong would ask for another one that fails the same way.
 func TestTOTPRotate_RedisFaultsFailClosed(t *testing.T) {
