@@ -247,8 +247,8 @@ func (r *Rail) CompleteAlreadyGated(ctx context.Context, _ *sql.Tx, keys []PlanK
 	// 5-second reconciler. Correct but slower, and it contradicted the
 	// acceptance criterion; detaching here makes the whole completion match it.
 	// WithoutCancel strips the DEADLINE as well as cancellation. Restore one
-	// claimTimeout for the whole batch: a per-key deadline makes a 16-key batch
-	// hold its sender gates for sixteen claim budgets.
+	// claimTimeout for the whole batch: a per-key deadline makes a batch
+	// hold its sender gates for one claim budget per key.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claimTimeout)
 	defer cancel()
 
