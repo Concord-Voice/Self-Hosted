@@ -184,6 +184,26 @@ else
   bad "the base render failed: $(head -c 400 "$WORK/err")"
 fi
 
+# The control plane refuses a self-host policy on its default SaaS instance type
+# and exits, so the base file and .env.example must not choose one (#935).
+policies() { # RENDER
+  python3 -I -c 'import json, sys
+env = json.load(open(sys.argv[1]))["services"]["control-plane"]["environment"]
+print(env["INSTANCE_TYPE"], env["EMAIL_POLICY"], env["AGE_POLICY"], sep="|")' "$1"
+}
+[[ "$(policies "$WORK/base.json")" == "saas||" ]] \
+  && ok "the base file leaves the account policies to the control plane" \
+  || bad "the base file sets an account policy: $(policies "$WORK/base.json")"
+[[ "$(policies "$WORK/selfhost.json")" == "self-hosted|optional|disabled" ]] \
+  && ok "the self-host overlay keeps its account policies" \
+  || bad "the self-host account policies changed: $(policies "$WORK/selfhost.json")"
+grep -qE '^(EMAIL|AGE)_POLICY=' "$ROOT/.env.example"
+case $? in
+  0) bad ".env.example sets an account policy" ;;
+  1) ok ".env.example leaves the account policies unset" ;;
+  *) bad ".env.example could not be read" ;;
+esac
+
 # Mutants: each breaks one rule and the checker must refuse it.
 if command -v jq >/dev/null 2>&1; then
   mutant() { # NAME JQ
