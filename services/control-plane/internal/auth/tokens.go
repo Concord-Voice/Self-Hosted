@@ -26,6 +26,7 @@ var (
 type Claims struct {
 	UserID        string `json:"user_id"`
 	EmailVerified *bool  `json:"email_verified,omitempty"` // nil in pre-migration tokens → treated as true
+	HasEmail      *bool  `json:"has_email,omitempty"`      // nil in legacy tokens → treated as true (fail-closed)
 	Tier          string `json:"tier,omitempty"`           // "free" | "premium"; omitempty → absent in pre-entitlement tokens, read as free
 	// CredentialEpoch is the users.credential_epoch value the token was minted
 	// under (#2201). Absent (omitempty) while the user has never rotated; after
@@ -62,7 +63,10 @@ type AccessTokenInput struct {
 	SID             uuid.UUID
 	CredentialEpoch string
 	EmailVerified   bool
-	Tier            string
+	// NoEmail marks an account with users.email IS NULL (self-hosted
+	// EMAIL_POLICY=optional|disabled). Zero value defaults to has_email=true.
+	NoEmail bool
+	Tier    string
 	// PrimaryAuth stamps auth_time = iat. False for refresh-rotation mints.
 	PrimaryAuth bool
 }
@@ -100,6 +104,7 @@ func (p PreparedAccessToken) Sign(jwtSecret string) (string, error) {
 		return "", ErrInvalidToken
 	}
 	verified := p.input.EmailVerified
+	hasEmail := !p.input.NoEmail
 	var authTime *jwt.NumericDate
 	if p.input.PrimaryAuth {
 		authTime = &jwt.NumericDate{Time: p.issuedAt}
@@ -107,7 +112,7 @@ func (p PreparedAccessToken) Sign(jwtSecret string) (string, error) {
 	claims := Claims{
 		AuthTime: authTime,
 		UserID:   p.input.UserID.String(), SessionID: p.input.SID.String(),
-		CredentialEpoch: p.input.CredentialEpoch, EmailVerified: &verified, Tier: p.input.Tier,
+		CredentialEpoch: p.input.CredentialEpoch, EmailVerified: &verified, HasEmail: &hasEmail, Tier: p.input.Tier,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID: p.jti.String(), Issuer: middleware.AccessTokenIssuer,
 			IssuedAt: &jwt.NumericDate{Time: p.issuedAt}, NotBefore: &jwt.NumericDate{Time: p.issuedAt},

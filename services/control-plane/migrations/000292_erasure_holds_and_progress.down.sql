@@ -3,7 +3,7 @@ LOCK TABLE erasure_history_content_progress, erasure_history_holds IN ACCESS EXC
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM erasure_history_holds) OR EXISTS (SELECT 1 FROM erasure_history_content_progress) THEN
-        RAISE EXCEPTION 'cannot roll back 000280 while erasure holds or progress exist';
+        RAISE EXCEPTION 'cannot roll back 000292 while erasure holds or progress exist';
     END IF;
 END $$;
 CREATE OR REPLACE FUNCTION erasure_history_can_read(TEXT,UUID,UUID) RETURNS BOOLEAN

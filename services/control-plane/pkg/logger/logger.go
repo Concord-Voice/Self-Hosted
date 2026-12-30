@@ -2,14 +2,32 @@
 package logger
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"os"
+	"time"
 )
 
 // Logger wraps slog.Logger with convenience methods
 type Logger struct {
 	*slog.Logger
+	handler slog.Handler
+}
+
+const (
+	httpRequestMessage            = "HTTP Request"
+	httpServerDiagnosticMessage   = "HTTP server diagnostic"
+	ssoBrokerGuardRollbackMessage = "sso broker: one-shot guard rollback failed; state burned until TTL"
+	ssoAuditMessage               = "sso audit"
+	ssoMintedEvent                = "apple_client_secret_minted"
+)
+
+func newLogger(handler slog.Handler) *Logger {
+	return &Logger{
+		Logger:  slog.New(handler),
+		handler: handler,
+	}
 }
 
 // New creates a new logger based on environment
@@ -28,9 +46,7 @@ func New(environment string) *Logger {
 		})
 	}
 
-	return &Logger{
-		Logger: slog.New(handler),
-	}
+	return newLogger(handler)
 }
 
 // NewWithWriter constructs a Logger whose output is routed to the given
@@ -41,13 +57,57 @@ func NewWithWriter(w io.Writer) *Logger {
 	handler := slog.NewTextHandler(w, &slog.HandlerOptions{
 		Level: slog.LevelDebug,
 	})
-	return &Logger{Logger: slog.New(handler)}
+	return newLogger(handler)
 }
 
 // NewJSON is New("production")'s handler writing to w instead of os.Stdout:
 // the account authority's journald lines, testable (#3587 PR-B2, B2-D28).
 func NewJSON(w io.Writer) *Logger {
-	return &Logger{Logger: slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo}))}
+	return newLogger(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo}))
+}
+
+// LogHTTPRequest emits the sole routine HTTP completion record. It always uses
+// the constructor's clean handler so attributes attached to the application
+// logger, request context, or a derived logger cannot enter this stream.
+func (l *Logger) LogHTTPRequest(at time.Time, path, statusClass, latencyBucket string) {
+	l.logFixedRecord(at, slog.LevelInfo, httpRequestMessage,
+		slog.String("path", path),
+		slog.String("status_class", statusClass),
+		slog.String("latency_bucket", latencyBucket),
+	)
+}
+
+// LogHTTPServerDiagnostic emits the fixed diagnostic used only by net/http's
+// server error writer. Callers apply rate limiting before invoking it.
+func (l *Logger) LogHTTPServerDiagnostic(at time.Time) {
+	l.logFixedRecord(at, slog.LevelWarn, httpServerDiagnosticMessage)
+}
+
+// LogSSOBrokerGuardRollback records the fixed one-shot guard rollback failure.
+func (l *Logger) LogSSOBrokerGuardRollback(at time.Time) {
+	l.logFixedRecord(at, slog.LevelWarn, ssoBrokerGuardRollbackMessage)
+}
+
+// LogSSOBrokerMinted records the fixed one-shot Apple client-secret mint event.
+func (l *Logger) LogSSOBrokerMinted(at time.Time) {
+	l.logFixedRecord(at, slog.LevelInfo, ssoAuditMessage, slog.String("event", ssoMintedEvent))
+}
+
+func (l *Logger) logFixedRecord(at time.Time, level slog.Level, message string, attrs ...slog.Attr) {
+	if l == nil || l.handler == nil {
+		return
+	}
+	ctx := context.Background()
+	if !l.handler.Enabled(ctx, level) {
+		return
+	}
+	record := slog.NewRecord(at.UTC().Truncate(time.Minute), level, message, 0)
+	record.AddAttrs(attrs...)
+	if err := l.handler.Handle(ctx, record); err != nil {
+		// Output failures are intentionally terminal for this record: do not
+		// retry, alter the completed response, or recursively log the error.
+		return
+	}
 }
 
 // Fatal logs a fatal error and exits

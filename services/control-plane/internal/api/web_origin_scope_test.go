@@ -1,8 +1,6 @@
 package api
 
 import (
-	"bytes"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -51,7 +49,9 @@ var webScopeRows = map[string]bool{
 	"/api/v1/privacy":                         true,
 	"/api/v1/privacy/erase-account/v2/status": true,
 	"/api/v1/redeem":                          true,
+	"/api/v1/reports":                         true,
 	"/api/v1/server/capabilities":             true,
+	"/api/v1/service/descriptor":              true,
 	"/api/v1/servers":                         true,
 	"/api/v1/sessions":                        true,
 	"/api/v1/subscriptions":                   true,
@@ -66,6 +66,7 @@ var webScopeRows = map[string]bool{
 	"/api/v1/attestation":                false, // native client attestation
 	"/api/v1/authority":                  false, // cancel relay; no web page holds a root key
 	"/api/v1/internal":                   false, // service and CI routes
+	"/api/v1/service/invites":            false, // self-hosted service owner/admin CLI/desktop API
 	"/api/v1/updates":                    false, // desktop updater
 	"/api/v1/voice/enforcement-sessions": false, // media plane
 	// Routes that no page calls, inside a group that the web client may call.
@@ -160,10 +161,9 @@ func TestWebOriginScope(t *testing.T) {
 		reached      = http.StatusTeapot
 		refused      = http.StatusForbidden
 	)
-	newEngine := func(webOrigins, allowed []string) (*gin.Engine, *bytes.Buffer) {
-		logs := &bytes.Buffer{}
+	newEngine := func(webOrigins, allowed []string) *gin.Engine {
 		engine := gin.New()
-		engine.Use(webOriginScope(webOrigins, slog.New(slog.NewTextHandler(logs, nil))))
+		engine.Use(webOriginScope(webOrigins))
 		engine.Use(middleware.CORS(allowed))
 		handler := func(c *gin.Context) { c.Status(reached) }
 		engine.GET("/health", handler)
@@ -171,7 +171,7 @@ func TestWebOriginScope(t *testing.T) {
 		engine.GET("/api/v1/updates/*filename", handler)
 		engine.GET("/api/v1/dm/conversations/:id/messages", handler)
 		engine.POST(authorize, handler)
-		return engine, logs
+		return engine
 	}
 	lookalikes := []string{
 		"https://APP.example.org", "https://app.example.org/", "https://app.example.org.evil.example",
@@ -204,16 +204,13 @@ func TestWebOriginScope(t *testing.T) {
 		{"service route with an encoded slash", http.MethodPost, conversation + "%2Fvoice%2Fauthorize", refused, authorize},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			engine, logs := newEngine([]string{webScopeOrigin}, []string{webScopeOrigin})
+			engine := newEngine([]string{webScopeOrigin}, []string{webScopeOrigin})
 			w := serve(engine, tc.method, tc.target, webScopeOrigin)
 			require.Equal(t, tc.want, w.Code)
 			if tc.want == reached {
-				assert.Empty(t, logs.String())
 				return
 			}
 			assert.JSONEq(t, `{"error":"web_route_not_allowed"}`, w.Body.String())
-			assert.Contains(t, logs.String(), "level=WARN")
-			assert.Contains(t, logs.String(), " route="+tc.logged+"\n", "log the route template, never the concrete path")
 
 			// The same request gets gin's normal answer from every other origin.
 			for _, origin := range append(lookalikes, webScopeNativeOrigin) {
@@ -224,7 +221,7 @@ func TestWebOriginScope(t *testing.T) {
 	}
 
 	t.Run("judges the Origin value that CORS reflects", func(t *testing.T) {
-		engine, _ := newEngine([]string{webScopeOrigin}, []string{webScopeOrigin, webScopeNativeOrigin})
+		engine := newEngine([]string{webScopeOrigin}, []string{webScopeOrigin, webScopeNativeOrigin})
 		first := serve(engine, http.MethodGet, "/healthz", webScopeOrigin, webScopeNativeOrigin)
 		assert.Equal(t, refused, first.Code)
 		second := serve(engine, http.MethodGet, "/healthz", webScopeNativeOrigin, webScopeOrigin)
@@ -233,20 +230,18 @@ func TestWebOriginScope(t *testing.T) {
 	})
 
 	t.Run("CORS answers preflights", func(t *testing.T) {
-		engine, logs := newEngine([]string{webScopeOrigin}, []string{webScopeOrigin})
+		engine := newEngine([]string{webScopeOrigin}, []string{webScopeOrigin})
 		for _, target := range []string{conversation + "/messages", "/api/v1/updates/latest.yml"} {
 			w := serve(engine, http.MethodOptions, target, webScopeOrigin)
 			assert.Equal(t, http.StatusNoContent, w.Code, target)
 			assert.Equal(t, webScopeOrigin, w.Header().Get("Access-Control-Allow-Origin"), target)
 		}
-		assert.Empty(t, logs.String())
 	})
 
 	t.Run("no web origin configured changes nothing", func(t *testing.T) {
-		engine, logs := newEngine(nil, []string{webScopeOrigin})
+		engine := newEngine(nil, []string{webScopeOrigin})
 		for _, origins := range [][]string{{webScopeOrigin}, {""}, {"null"}, nil} {
 			assert.Equal(t, reached, serve(engine, http.MethodGet, "/healthz", origins...).Code, "%q", origins)
 		}
-		assert.Empty(t, logs.String())
 	})
 }

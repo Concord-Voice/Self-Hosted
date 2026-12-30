@@ -158,7 +158,7 @@ an identity, rewrite ciphertext or issue old keys to compensate.
 ## Limits of the local verification
 
 On 27 December 2026, an isolated PostgreSQL 16 rehearsal applied the five
-erasure migrations (then 276–280, now 278–282),
+erasure migrations (then 276–280, now 290–294),
 reversed all five and applied them again. It retained 10,000 conversations
 and 50,000 DM messages after each pass. The 15 successful invocations on
 the reviewed schema took 26–47 ms each including client startup.
@@ -195,7 +195,7 @@ Database voice rows alone cannot prove that a media connection has closed.
 
 ## Drain, rollback and recovery
 
-1. Apply migrations through 282 before starting a binary that queries the new
+1. Apply migrations through 294 before starting a binary that queries the new
    columns and functions. Verify the capability stays disabled and the
    tracking table is empty. Rehearse the upgrade and downgrade with synthetic
    populated data and measure lock waits under anticipated load.
@@ -220,7 +220,7 @@ Database voice rows alone cannot prove that a media connection has closed.
    provider release is implied by this work.
 
 Before any scoped state exists, quiesce new readers and writers and return
-to compatible binaries before reversing 282 through 278 in descending order.
+to compatible binaries before reversing 294 through 290 in descending order.
 Migrations 276–277 belong to voice. Leave them in place when rolling back
 this change. An older target also requires the voice rollback checks.
 If tracking, operations, departed creators or read-only conversations exist,

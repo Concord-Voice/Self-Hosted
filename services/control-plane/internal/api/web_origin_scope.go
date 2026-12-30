@@ -1,7 +1,6 @@
 package api
 
 import (
-	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -43,7 +42,9 @@ var webRouteGroups = map[string]bool{
 	"/api/v1/ownership":           true,
 	"/api/v1/privacy":             true,
 	"/api/v1/redeem":              true,
+	"/api/v1/reports":             true,
 	"/api/v1/server/capabilities": true,
+	"/api/v1/service/descriptor":  true,
 	"/api/v1/servers":             true,
 	"/api/v1/sessions":            true,
 	"/api/v1/subscriptions":       true,
@@ -74,7 +75,7 @@ var webRouteGroups = map[string]bool{
 // the web client's Origin passes: a same-origin GET, a no-cors GET from any page,
 // or a request with "Origin: null". So a refused route still needs its own checks,
 // and a GET there must have no side effect that a plain request can cause.
-func webOriginScope(webOrigins []string, log *slog.Logger) gin.HandlerFunc {
+func webOriginScope(webOrigins []string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Method == http.MethodOptions ||
 			!slices.Contains(webOrigins, c.GetHeader("Origin")) ||
@@ -88,7 +89,6 @@ func webOriginScope(webOrigins []string, log *slog.Logger) gin.HandlerFunc {
 			Severity:  securityevent.SeverityMedium,
 			Reason:    securityevent.ReasonOriginRejected,
 		})
-		log.Warn("web client request refused: the route is outside the web client's list", "route", c.FullPath())
 		c.Header(headerCacheControl, "private, no-store")
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "web_route_not_allowed"})
 	}

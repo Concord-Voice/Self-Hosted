@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/email"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -447,6 +448,27 @@ func TestSendEmailMFACodeCodeStoreFailureReleasesClaimAndAllowsRetry(t *testing.
 	require.True(t, f.completer.called)
 }
 
+func TestSendEmailMFACodeRollbackFailureEmitsBoundedDependencyEvent(t *testing.T) {
+	f := newEmailClaimFixture(t)
+	storeFail := &failSetOnceHook{prefix: "mfa_email_login:"}
+	rollbackFail := &failEvalHook{prefix: "mfa_email_sent:"}
+	recorder := &securityEventRecorder{}
+	f.h.SetSecurityEvents(recorder)
+	f.redis.AddHook(storeFail)
+	f.redis.AddHook(rollbackFail)
+
+	response := f.send()
+
+	require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+	require.Equal(t, int32(1), storeFail.hits.Load(), "the code-store fault must reach its rollback")
+	require.Equal(t, int32(1), rollbackFail.hits.Load(), "the rollback fault must fire")
+	require.Equal(t, []securityevent.Event{{
+		EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+		Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable,
+	}}, recorder.events)
+	requireSerializedEventPrivacy(t, recorder.events)
+}
+
 func TestSendEmailMFACodeDeliveryFailureReleasesClaimAndCodeAndAllowsRetry(t *testing.T) {
 	f := newEmailClaimFixture(t)
 	f.smtp.failNext.Store(true)
@@ -473,7 +495,7 @@ func TestSendEmailMFACodeDeliveryFailureReleasesClaimAndCodeAndAllowsRetry(t *te
 	require.True(t, f.completer.called)
 }
 
-func TestReleaseEmailSendLogsOnlyUserIDOnRedisFailure(t *testing.T) {
+func TestReleaseEmailSendRollbackFailureHasNoRoutineLog(t *testing.T) {
 	var buf bytes.Buffer
 	_, redisClient := newEnrollmentRedis(t)
 	hook := &failEvalHook{prefix: "mfa_email_sent:"}
@@ -482,25 +504,19 @@ func TestReleaseEmailSendLogsOnlyUserIDOnRedisFailure(t *testing.T) {
 	h := NewHandler(nil, redisClient, logger.NewWithWriter(&buf), nil, "test", nil, "test")
 
 	const (
-		userID = "user-release-log-fixture"
-		jti    = "jti-sensitive-marker-111"
-		code   = "948271"
+		jti  = "jti-sensitive-marker-111"
+		code = "948271"
 	)
 	claimID := uuid.NewString()
 	sentKey := "mfa_email_sent:" + jti
 	codeKey := "mfa_email_login:" + jti
 	require.NoError(t, redisClient.Set(context.Background(), codeKey, code, emailCodeTTL).Err())
 
-	h.releaseEmailSend(context.Background(), userID, claimID, sentKey, codeKey)
+	err := h.releaseEmailSend(context.Background(), claimID, sentKey, codeKey)
 
 	require.Equal(t, int32(1), hook.hits.Load(), "releaseEmailSendScript fault must fire")
-	logged := buf.String()
-	require.Contains(t, logged, "Failed to release the MFA email send limit")
-	require.Contains(t, logged, userID)
-	require.NotContains(t, logged, claimID)
-	require.NotContains(t, logged, code)
-	require.NotContains(t, logged, "code")
-	require.NotContains(t, logged, jti)
+	require.Error(t, err, "the rollback failure must remain observable to the restricted-event caller")
+	require.Empty(t, buf.String(), "rollback failure must not fall back to routine output")
 }
 
 func TestSendEmailMFACodeStaleRollbackProtectsNewerOwnerAndCode(t *testing.T) {

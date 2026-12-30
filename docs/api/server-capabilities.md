@@ -62,7 +62,8 @@ before allocation; it does not change existing rows or reads.
 | `features.chunkedAttachmentUpload` | boolean | Whether the chunked upload session routes are reachable on this deployment (#2157). Always emitted — deliberately not `omitempty`, because an explicit `false` is the useful answer when object storage or the session Redis is absent. Mirrors the route-registration condition exactly (`internal/api/router.go:816`). A server that predates the field omits it; the client's zero value is `false`, so it fails closed to the single-shot path. |
 | `features.serverTagsSupported` | boolean | Whether this deployment supports server tags (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false` and hides server-tag controls. |
 | `features.vanityInvitesSupported` | boolean | Whether this deployment supports custom invite links (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false`. |
-| `features.airspaceSupported` | boolean | Whether this deployment has the public server directory (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false`. |
+| `features.airspaceSupported` | boolean | Whether this deployment has the public server directory (always `true` on current builds; not `omitempty`). A client talking to an older server reads an omitted field as `false` and hides Airspace. |
+| `features.contentReportingSupported` | boolean | Whether policy violation content reporting (`POST /api/v1/reports`, `POST /api/v1/reports/screenshots`) is enabled on this deployment (#933). Always emitted (not `omitempty`) and always `false` on standalone self-hosted instances. Clients MUST treat missing or `false` values as disabled and hide reporting entry points. |
 | `customizedSettings` | object[], optional | Self-hosted only: the settings that the operator changed from their defaults and that people notice, each with `setting`, `value` and `default`. Omitted when there are none. The first is `attachmentMaxBytes`, the largest file each user can send, in bytes. Clients should tell people about the settings they know and ignore the others. |
 | `policyVersion` | string | Bumped when the server policy set changes. Current value: `"2026-10-01"`, including the self-hosted SSO policy. |
 
@@ -114,7 +115,7 @@ client reads absence as `false` and keeps the single-shot upload path) and
 `features.serverTagsSupported` (any older server omits it; a client reads
 absence as `false` and hides server-tag controls), and
 `features.linkPreviewPolicySync` (absence/`false` confirms that cross-device
-policy sync is unavailable), and `features.memberManagement` (absence or an
+policy sync is unavailable), `features.contentReportingSupported` (absence/`false` confirms that content reporting is unavailable and must remain hidden), and `features.memberManagement` (absence or an
 unknown version leaves the management extension unavailable), rather than calling
 the response malformed. Clients MUST validate
 at the boundary (zod per `[internal]rules/frontend.md`) and degrade gracefully rather
@@ -161,7 +162,8 @@ GET /api/v1/server/capabilities
     "activityHistorySupported": true,
     "linkPreviewPolicySync": true,
     "chunkedAttachmentUpload": true,
-    "serverTagsSupported": true
+    "serverTagsSupported": true,
+    "contentReportingSupported": false
   },
   "policyVersion": "2026-10-01"
 }
@@ -187,7 +189,8 @@ GET /api/v1/server/capabilities
     "entitlementMode": "self-hosted-unlocked",
     "linkPreviewPolicySync": true,
     "chunkedAttachmentUpload": false,
-    "serverTagsSupported": true
+    "serverTagsSupported": true,
+    "contentReportingSupported": false
   },
   "policyVersion": "2026-10-01"
 }
@@ -202,6 +205,10 @@ GET /api/v1/server/capabilities
 | `ACTIVITY_HISTORY_CLUSTER_ENABLED` | `false` | Activity History rollout gate. Support is advertised only when this is `true`. |
 | `CONTROL_PLANE_REPLICA_COUNT` | unset | Must be explicitly set to `1`, together with the enabled cluster gate, before Activity History support is advertised. Independently of that gate (#2178), any explicitly set value other than `1` now fails control-plane startup unconditionally — `validateControlPlaneReplicaCount()` rejects it regardless of environment or feature flags, because the WebSocket hub holds per-connection session state in process memory. Horizontal scaling is tracked in [#2757](internal development reference omitted). |
 | `UPLOAD_MAX_SIZE` | unset | Self-hosted only. The largest file each user can send, a whole number of bytes from `1048576` (1 MiB) to `4294967296` (4 GiB). It replaces the plan limits in channels and direct messages, and is listed in `customizedSettings` unless it equals the 1 GiB default. The control plane refuses to start on any other value. |
+
+## Relationship to `GET /api/v1/service/descriptor`
+
+Newer multi-service clients probe `GET /api/v1/service/descriptor` (`schemaVersion: 1`, `protocolVersion: 1`) first to obtain the instance's immutable public service ID (`server_identity.public_service_id`), optional display name (`SERVICE_DISPLAY_NAME`), registration policy preview, and optional compatibility floors (`CLIENT_MIN_VERSION`, `CLIENT_MIN_IPC_CONTRACT`, `CLIENT_MIN_SPA_VERSION`). `/api/v1/server/capabilities` remains unchanged and backward-compatible for older clients and legacy fallback discovery; its `server.name` stays constant `"Concord Voice"`. `CLIENT_MIN_IPC_CONTRACT` is independent of SaaS's `SPA_IPC_CONTRACT`.
 
 These values are non-secret and flow through the deployment configuration.
 Other fields derive from existing server config (SMTP, SSO, WebAuthn presence).

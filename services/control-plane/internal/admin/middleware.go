@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"log/slog"
 	"net/http"
+
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 
 	"github.com/gin-gonic/gin"
 )
@@ -66,7 +68,12 @@ func AdminAuthRequired(sessions *SessionStore, authority SessionGenerationResolv
 		if err != nil && !errors.Is(err, ErrAdminNotFound) {
 			// A database fault still fails closed, but it must not look like an
 			// ordinary sign-out.
-			slog.Error("admin session authority check failed", "error", err)
+			middleware.MarkNightwatchObservation(c, middleware.NightwatchObservation{
+				EventType: securityevent.EventDependency,
+				Outcome:   securityevent.OutcomeFailure,
+				Severity:  securityevent.SeverityMedium,
+				Reason:    securityevent.ReasonDependencyUnavailable,
+			})
 		}
 		if err != nil || generation != sess.SessionGeneration {
 			c.AbortWithStatus(http.StatusUnauthorized)

@@ -22,6 +22,8 @@ func TestEnsureServerIdentity(t *testing.T) {
 		first, err := database.EnsureServerIdentity(ctx, db, "")
 		require.NoError(t, err)
 		require.NotEqual(t, uuid.Nil, first.CredentialRealm)
+		require.NotEqual(t, uuid.Nil, first.PublicServiceID)
+		require.NotEqual(t, first.CredentialRealm, first.PublicServiceID)
 		require.Len(t, first.SyntheticKey, 32)
 		again, err := database.EnsureServerIdentity(ctx, db, uuid.NewString())
 		require.NoError(t, err)
@@ -35,6 +37,8 @@ func TestEnsureServerIdentity(t *testing.T) {
 		id, err := database.EnsureServerIdentity(ctx, db, realm.String())
 		require.NoError(t, err)
 		require.Equal(t, realm, id.CredentialRealm)
+		require.NotEqual(t, uuid.Nil, id.PublicServiceID)
+		require.NotEqual(t, id.CredentialRealm, id.PublicServiceID)
 	})
 
 	t.Run("a malformed realm", func(t *testing.T) {
@@ -59,6 +63,8 @@ func TestEnsureServerIdentity(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+		require.NotEqual(t, uuid.Nil, ids[0].PublicServiceID)
+		require.NotEqual(t, ids[0].CredentialRealm, ids[0].PublicServiceID)
 		for _, id := range ids {
 			require.Equal(t, ids[0], id)
 		}

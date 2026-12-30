@@ -42,6 +42,8 @@ func TestWebAuthnCloneWarningRejectsInlineProof(t *testing.T) {
 func TestWebAuthnCloneWarningRejectsLoginProof(t *testing.T) {
 	db := iuNewTestDB(t)
 	h, clean, auth, userID := sfInlineFixture(t, db)
+	rec := &securityEventRecorder{}
+	h.SetSecurityEvents(rec)
 	_, err := db.Exec(`UPDATE user_mfa_webauthn SET sign_count = 2 WHERE user_id = $1`, userID)
 	require.NoError(t, err)
 
@@ -51,6 +53,12 @@ func TestWebAuthnCloneWarningRejectsLoginProof(t *testing.T) {
 	var count int
 	require.NoError(t, db.QueryRow(`SELECT sign_count FROM user_mfa_webauthn WHERE user_id = $1`, userID).Scan(&count))
 	require.Equal(t, 2, count, "a cloned assertion must not lower the stored counter")
+	require.Equal(t, []securityevent.Event{{
+		EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeDenied,
+		Severity: securityevent.SeverityMedium, ReasonCode: securityevent.ReasonChallengeInvalid,
+		AuthMethod: securityevent.AuthWebAuthn, RouteTemplate: securityevent.RouteAuthMFAVerify,
+	}}, rec.events, "removing the routine clone warning must retain the restricted verdict")
+	requireSerializedEventPrivacy(t, rec.events)
 }
 
 func TestWebAuthnZeroCounterStillVerifies(t *testing.T) {

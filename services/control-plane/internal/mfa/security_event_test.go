@@ -1031,6 +1031,8 @@ func (c mfaEventConn) QueryContext(_ context.Context, query string, args []drive
 	case strings.Contains(query, "SELECT EXISTS"):
 		return &mfaEventRows{values: []driver.Value{c.state.totpExists}}, nil
 	// verifyUserPassword's lockout-keyed read.
+	case strings.Contains(query, "SELECT email, username FROM users"):
+		return &mfaEventRows{values: []driver.Value{mfaEventEmail, "user-fixture"}}, nil
 	case strings.Contains(query, "SELECT email, password_hash"):
 		return &mfaEventRows{values: []driver.Value{mfaEventEmail, c.state.passwordHash}}, nil
 	case strings.Contains(query, "password_hash"):
@@ -1041,7 +1043,7 @@ func (c mfaEventConn) QueryContext(_ context.Context, query string, args []drive
 	case strings.Contains(query, "backup_codes_hash"):
 		return &mfaEventRows{values: []driver.Value{[]byte(arrayOrEmpty(c.state.backupHashes)), []byte(arrayOrEmpty(c.state.backupUsed))}}, nil
 	case strings.Contains(query, "COALESCE(display_name"):
-		return &mfaEventRows{values: []driver.Value{"email-fixture@example.test", "user-fixture", "User Fixture"}}, nil
+		return &mfaEventRows{values: []driver.Value{"user-fixture", "User Fixture"}}, nil
 	case strings.Contains(query, "SELECT enabled, confirmed, EXISTS"):
 		return &mfaEventRows{values: []driver.Value{true, false, false}}, nil
 	case query == "SELECT mfa_enabled_at FROM users WHERE id = $1":

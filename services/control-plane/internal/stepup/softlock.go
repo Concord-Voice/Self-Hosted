@@ -28,6 +28,12 @@ const (
 	DeleteSoftLockWindow    = 30 * time.Second
 )
 
+// EditSoftLockGraceWindow is how old a message must be before an edit counts
+// against the delete-rate soft-lock. It matches GraceTTL and is constant, never
+// configuration, so quick typo fixes on fresh messages are not counted while
+// mass-overwriting older message history trips the soft-lock.
+const EditSoftLockGraceWindow = GraceTTL
+
 // DeleteSoftLockDayThreshold and DeleteSoftLockDayWindow are the sustained
 // tier (design spec "Developer decisions" § D-2, X25): more than 100
 // authorized delete attempts by one user, across ALL scopes, inside a rolling

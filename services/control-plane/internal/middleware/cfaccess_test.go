@@ -21,7 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -585,7 +587,7 @@ func TestAccessVerifierRefreshesAheadOfExpiry(t *testing.T) {
 	}
 }
 
-func TestRequireCloudflareAccessLogsPIISafeReason(t *testing.T) {
+func TestRequireCloudflareAccessUsesRestrictedVerdictWithoutRoutineLog(t *testing.T) {
 	key := newRSAKey(t)
 	jwks := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(jwksJSON(t, "k1", key))
@@ -599,7 +601,15 @@ func TestRequireCloudflareAccessLogsPIISafeReason(t *testing.T) {
 		"email": "admin@example.test",
 	})
 	var logs bytes.Buffer
+	var verdict NightwatchVerdict
+	observed := false
 	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Next()
+		if value, ok := NightwatchVerdictFromContext(c); ok {
+			verdict, observed = value, true
+		}
+	})
 	router.Use(RequireCloudflareAccess(newAccessVerifier(jwks.URL, "test-aud"), slog.New(slog.NewTextHandler(&logs, nil))))
 	router.GET("/admin/x", func(c *gin.Context) { c.Status(http.StatusOK) })
 
@@ -609,10 +619,14 @@ func TestRequireCloudflareAccessLogsPIISafeReason(t *testing.T) {
 	router.ServeHTTP(rec, req)
 
 	require.Equal(t, http.StatusForbidden, rec.Code)
-	out := logs.String()
-	require.Contains(t, out, "cloudflare_access_denied")
-	require.NotContains(t, out, token)
-	require.NotContains(t, out, "admin@example.test")
+	require.True(t, observed, "the security verdict must remain available to the restricted writer")
+	assert.Equal(t, securityevent.EventAuthentication, verdict.EventType)
+	assert.Equal(t, securityevent.OutcomeDenied, verdict.Outcome)
+	assert.Equal(t, securityevent.SeverityMedium, verdict.Severity)
+	assert.Equal(t, securityevent.ReasonCloudflareAccessDenied, verdict.Reason)
+	assert.Empty(t, logs.String(), "routine output must not duplicate the restricted verdict")
+	assert.NotContains(t, logs.String(), token)
+	assert.NotContains(t, logs.String(), "admin@example.test")
 }
 
 func TestCloudflareAccessFailureNormalizesUnknownVerifierErrors(t *testing.T) {

@@ -271,12 +271,18 @@ func (f *dmIconRouterFixture) actor(t *testing.T, name string, verified bool) dm
 	require.NoError(t, f.db.QueryRow(`SELECT access_expires_at FROM login_family_sids WHERE sid=$1 AND user_id=$2 AND family_id=$3`, sid, id, grant.FamilyID).Scan(&expiry))
 	require.True(t, expiry.Equal(claims.ExpiresAt.Time), "SQL membership must bind the exact signed NumericDate")
 	session := claims.SessionID
+	platform := attestation.PlatformMacOS
+	machineIDHash := attestation.HashMachineID(machine)
+	if machine == "" {
+		platform = attestation.PlatformWeb
+	}
 	record, err := json.Marshal(attestation.TokenRecord{
 		Token: recordedToken, Version: "0.2.44", SpaVersion: "20261013",
+		Platform: platform, MachineIDHash: machineIDHash,
 		IssuedAt: time.Now(), UserID: attestation.HashUserID(user.ID),
 	})
 	require.NoError(t, err)
-	require.NoError(t, f.rdb.Set(t.Context(), "attestation:"+session+":"+machine, record, 2*time.Hour).Err())
+	require.NoError(t, f.rdb.Set(t.Context(), attestation.TokenKey(session), record, 2*time.Hour).Err())
 	headers := testhelpers.AuthHeaders(user.AccessToken)
 	headers.Set(middleware.ClientVersionHeader, "0.2.44")
 	headers.Set("X-Attestation-Token", recordedToken)

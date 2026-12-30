@@ -538,6 +538,68 @@ docker exec -it concordvoice-redis redis-cli FLUSHALL
 ./scripts/concord-dev.sh logs docker redis
 ```
 
+### Control-plane logging and email sign-in
+
+The #865 logging contract supports route-level failure and latency investigation.
+Its routine completion record has only a UTC minute, the fixed `INFO` level
+and `HTTP Request` label, a route template or `<unmatched>`, a status class
+and a latency bucket. Login, origin refusal and rate-limit investigation
+uses the authorized security-event and purpose-specific control paths.
+The routine record includes no address, user, request ID, exact status or
+raw server error.
+
+For a local email-sign-in exercise, configure a local SMTP test mailbox through
+`SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD` and `SMTP_FROM`, then
+verify delivery there. Do not use ordinary development output as a code-delivery
+channel. The isolated code fixture is only for `ENVIRONMENT=test`. Unavailable
+SMTP in a sign-in path must fail closed. Email-provider migration belongs to
+[#617](https://github.com/Concord-Voice/Self-Hosted/issues/617). Phone-MFA activation
+follows its own approved rollout.
+
+For a browser-origin refusal, inspect `ADMIN_WEBAUTHN_RP_ORIGINS` for admin
+routes. Inspect `ALLOWED_ORIGINS` for the user-facing CORS allowlist. Inspect
+the separate `WebClientOrigins` route-subset policy gate for a configured web
+client origin. Confirm the relevant setting and response status without copying
+request or user data into notes.
+
+Self-Hosted refuses Apple SSO before it invokes the broker. Shared source in a
+Hosted deployment with Apple SSO enabled retains the #972 once-per-success `sso
+audit` record with fixed `event=apple_client_secret_minted`, fixed rollback
+warning and a coarse UTC minute. It excludes state and IP digests and raw errors.
+This separate operational signal adds no request-completion field and makes no
+dedicated-writer claim. Check consumer parity, sink access and expiry before
+rollout.
+
+Phone diagnostics on ordinary output add only a fixed failure class to
+the logger envelope. Test both restricted files independently of stdout.
+`phone-refusal.jsonl` carries `time`, `failure_class=phone_provider_rejected`,
+closed `route` and `reason`, and matching numeric `provider_code`.
+`phone-dispatch.jsonl` carries `time`, `failure_class=phone_dispatch_permit_finish`,
+one-use `dispatch_id` and original permit `revision`. Capture the original
+UTC time for each record. Check that only failed terminal cleanup leaves
+sender proof, and that an unavailable sink emits the fixed
+`phone_dispatch_evidence_unavailable` class without a fallback copy.
+Use synthetic inputs. Never test a live recipient.
+
+Provision both streams through the existing `selfhost-security-event-logging.sh`
+control with the control-plane directory at `2710 root:10001` and active files
+at `0620 root:10001`. The dedicated one-minute timer drives daily `ifempty`
+rotation with `maxsize 19M`, five archives, and `maxage 6`. Archives are
+`0600 root:root`. The writer refuses an append above 20 MiB. Disabled phone
+MFA adds no startup dependency.
+Before rollout, validate every consumer sees the same protected stream rules,
+then exercise refusal and terminal cleanup paths without raw output or log
+forwarding. Keep dispatch closed during rollback. Isolate older
+replicas and their output before reverting. Follow the [runbook](runbooks/phone-mfa.md#restricted-dispatch-evidence). Verify source behavior
+separately from installed permissions, rotation, readers, copies, and disposal.
+
+Source and deployment verification are separate evidence. Before treating a sink as safe, generate synthetic
+success, refusal and failure traffic and inspect the control-plane writer,
+container runtime, journal, forwarder, alert and export destinations. If a sink
+still carries removed fields or fails delivery, contain or repair it before
+rollout. A binary rollback may restore old fields, so restrict forwarding and
+access first, record the exposure window and recheck the destinations afterward.
+
 ### Port Conflicts
 
 If ports are in use:

@@ -283,9 +283,10 @@ user starts a fresh ceremony or uses another eligible factor.
 A documented refusal is different: Twilio rejects the request and sends nothing.
 A refused first send frees the number at once. A refused retry keeps the earlier
 code and its reservation. The service counts the attempt and returns a `code`
-that the app can explain. It logs one warning
-with `failure_class=phone_provider_rejected`, the reason, the route and
-`provider_code`. The log never holds the number or the account.
+that the app can explain. The ordinary warning carries only the fixed
+`phone_provider_rejected` failure class. Authorized operators can check
+the [restricted refusal record](#restricted-dispatch-evidence) for the
+reason, route and provider code. A refusal cannot prove the sender stopped.
 
 | Response `code` | Meaning | Provider codes | What to check |
 |---|---|---|---|
@@ -318,6 +319,65 @@ factor through the ordinary MFA step-up route when the provider is disabled.
 After an operator disable, use the last status response's
 `withdrawal_available` value as the owner-facing availability signal; do not
 advertise a new phone enrollment or delivery route.
+
+## Restricted dispatch evidence
+
+Before enabling phone traffic, run the existing
+[security-event provisioning step](../../infrastructure/deploy/selfhost-security-event-logging.sh)
+on each sending host. Verify both files in
+`/var/log/concord-security/control-plane/` on every replica with synthetic
+fixtures. Never send to a real recipient for these checks.
+
+| File | Exact fields | Use |
+| --- | --- | --- |
+| `phone-dispatch.jsonl` | UTC `time`, `failure_class=phone_dispatch_permit_finish`, one-use `dispatch_id`, original permit `revision` | Confirm a specific local invocation ended and permit cleanup failed after retries. Delivery can still be unknown. |
+| `phone-refusal.jsonl` | UTC `time`, `failure_class=phone_provider_rejected`, closed `route` and `reason`, matching numeric `provider_code` | Diagnose a documented rejection. This invocation sent nothing. |
+
+The directory must be `2710 root:10001`. Check that each active file is a
+single-link regular file at `0620 root:10001` and archives are `0600 root:root`.
+Limit read access to authorized root operators. Verify group membership,
+ACLs, bind mounts and collector exclusions. Keep these files out of ordinary
+logs, forwarding, support exports and general backups. Check that existing
+alerts still receive the fixed failure classes.
+
+Each JSON line occupies 512 bytes, including spaces before the final newline.
+The writer checks the file size under an exclusive lock before each append.
+A short write fails even when the writer can remove its partial record.
+If the file ends between record boundaries, every writer refuses further
+appends, including after a restart. Keep dispatch closed and rotate the
+damaged file under the same access and expiry rules. Verify the replacement
+before resuming. Never pad a fragment or count it as terminal evidence.
+A size check alone cannot prove that a record is valid.
+
+The minute timer checks for daily rotation even when idle or at a 19 MiB
+size threshold. Check for five archives at most and `maxage 6`. The writer
+reopens on each event and refuses an append above 20 MiB. If validation,
+locking or persistence fails, `phone_dispatch_evidence_unavailable` is the
+only additional warning. No fallback record is written. Keep dispatch closed
+during recovery, repair the destination and verify it before resuming.
+
+**Operators enforce expiry.** Logrotate works on files. It cannot enforce a
+deadline for individual records or catch up all missed rotations automatically.
+Before rollout, assign an operator and verify a cleanup schedule for each
+host and copy. Apply this procedure at least daily, before the earliest
+deadline, and before using evidence after downtime, restart or restore.
+
+1. Inspect each record's original UTC `time` in the active files, archives
+   and any retained copies. Reject missing, malformed or future times.
+   File modification time, restore time and retry time cannot establish age.
+2. Use the earlier of seven days from that event and any stricter limit.
+   Schedule disposal before the oldest record reaches its deadline.
+   For mixed ages, retire the whole affected file early if individual
+   records cannot be removed safely. Never re-date surviving records.
+3. If cleanup failed, keep dispatch closed, isolate the affected files
+   and reconcile outstanding permits independently. Remove invalid and
+   overdue records from every copy before returning the files to use.
+   Recheck writer permissions, rotation and the oldest remaining event.
+   Record only the verification time, result and aggregate counts.
+
+Keep the gate closed and isolate older replicas and their logs before any
+rollback that could restore identifying stdout. A disabled phone feature
+requires no new application startup setting.
 
 ## Disable and rollback
 
@@ -369,23 +429,32 @@ Closure commits before waiting for previously admitted senders. Require a
 successful command with `admission_open=false` and `pending=0` at the closed
 revision. A timeout leaves confirmation pending. Check status again.
 
-A sender's permit is normally removed within ten seconds of its admission.
-The server retries a failed removal briefly, then logs
-`failure_class=phone_dispatch_permit_finish` with the dispatch ID and revision
-and leaves the permit in place, which keeps the gate fail-closed. To recover a
-stuck permit:
+A sender's permit is normally removed within ten seconds of admission.
+After the final failed cleanup attempt the server reports
+`phone_dispatch_permit_finish` without identifiers on ordinary output.
+Treat the permit as outstanding until the database confirms removal.
+To recover safely, follow these steps.
 
-1. Keep dispatch closed. Confirm from that log line, or from the provider's
-   records for the dispatch ID, that the sender is gone: its replica stopped or
-   its request finished.
-2. Run `control-plane phone-mfa resolve --revision <closed-revision>`. It only
-   removes permits older than one minute, and only while the gate is closed at
-   that revision, so a sender still inside its ten-second window is never
-   removed. Keep its output: each `permit resolved dispatch_id=… revision=…
-   created_at=…` line is the record of a permit removed by hand. If it ends
-   with `permits still outstanding: N`, those permits are younger than one
-   minute: wait and run it again.
-3. Run `status` and require `pending=0` before `reopen`.
+1. Keep dispatch closed. Check the current closed revision and pending
+   count. With authorized read-only database access, inspect only
+   `SELECT dispatch_id, revision FROM phone_mfa_dispatch_permits` in the
+   deployment's schema. Keep the result in the restricted operator session.
+2. Account for **every** outstanding sender across all replicas. Match each
+   UUID and **original permit revision** to a complete, unexpired terminal
+   record. The local UUID never reaches the provider and cannot be looked up
+   as a Verify SID. If proof is missing, expired, incomplete or ambiguous,
+   require independent evidence that the specific sender has stopped, such
+   as verified termination of all replicas that could own it. Provider
+   delivery status alone is insufficient. If uncertain, stop here. Never
+   replay a send.
+3. Recheck closure and pending permits. Run
+   `control-plane phone-mfa resolve --revision <closed-revision>` only
+   after the preceding checks. Supply the current **closed gate revision**.
+   The resolver checks closure and age and removes all permits older than
+   one minute. It does not check the evidence. Protect its per-permit output
+   under the same access and original-event deadline. If permits remain,
+   repeat the checks before resolving again.
+4. Require `pending=0` from `status` before reopening.
 
 Never resolve a permit on age alone while its replica may still be running.
 A provider timeout may leave delivery unknown after the sender has finished.

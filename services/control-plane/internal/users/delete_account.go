@@ -378,10 +378,15 @@ func (s *AccountService) EmailErasureConfirmationBinding(
 		return EmailErasureConfirmation{}, errErasureActorMismatch()
 	}
 	var result EmailErasureConfirmation
+	var recipient sql.NullString
 	var verified bool
-	if err := s.db.QueryRowContext(ctx, `SELECT email, email_verified FROM users WHERE id = $1`, request.Actor.UserID).Scan(&result.Recipient, &verified); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT email, email_verified FROM users WHERE id = $1`, request.Actor.UserID).Scan(&recipient, &verified); err != nil {
 		return EmailErasureConfirmation{}, fmt.Errorf("read erasure email-confirmation binding: %w", err)
 	}
+	if !recipient.Valid || recipient.String == "" {
+		return EmailErasureConfirmation{}, ErrErasureEmailAlreadyVerified
+	}
+	result.Recipient = recipient.String
 	if verified {
 		return EmailErasureConfirmation{}, ErrErasureEmailAlreadyVerified
 	}
@@ -431,10 +436,15 @@ func (s *AccountService) PrepareEmailErasureConfirmation(
 	if !equalUUIDSets(request.ConfirmedOwnedServerIDs, protected) {
 		return EmailErasureConfirmation{}, &ErrErasureOwnedServerSetDrifted{RequiredOwnedServerIDs: stringifyUUIDs(protected)}
 	}
+	var recipient sql.NullString
 	var verified bool
-	if err := tx.QueryRowContext(ctx, `SELECT email, email_verified FROM users WHERE id = $1`, actorID).Scan(&prepared.Recipient, &verified); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT email, email_verified FROM users WHERE id = $1`, actorID).Scan(&recipient, &verified); err != nil {
 		return EmailErasureConfirmation{}, fmt.Errorf("prepare erasure email confirmation: read locked email: %w", err)
 	}
+	if !recipient.Valid || recipient.String == "" {
+		return EmailErasureConfirmation{}, ErrErasureEmailAlreadyVerified
+	}
+	prepared.Recipient = recipient.String
 	if verified {
 		return EmailErasureConfirmation{}, ErrErasureEmailAlreadyVerified
 	}

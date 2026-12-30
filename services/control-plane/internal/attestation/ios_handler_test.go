@@ -88,11 +88,20 @@ func (e *iosEnv) verify(t *testing.T, body, userID, sessionID, machineID string)
 	return w.Code, resp.Code
 }
 
+const (
+	iosSession1     = "00000000-0000-4000-8000-000000000201"
+	iosSession2     = "00000000-0000-4000-8000-000000000202"
+	iosSession3     = "00000000-0000-4000-8000-000000000203"
+	iosSessionOther = "00000000-0000-4000-8000-000000000299"
+	iosMachine1     = "22222222-2222-4222-8222-222222222201"
+	iosMachineOther = "22222222-2222-4222-8222-222222222299"
+)
+
 // attest registers the fixture key through the handler.
 func (e *iosEnv) attest(t *testing.T) {
 	t.Helper()
-	ch := e.challenge(t, "user-1", "s-1", "m-1")
-	code, _ := e.verify(t, iosBody("m-1", e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-1", "s-1", "m-1")
+	ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
+	code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-1", iosSession1, iosMachine1)
 	require.Equal(t, http.StatusOK, code)
 }
 
@@ -100,11 +109,13 @@ func TestIOSVerify_AttestThenAssert(t *testing.T) {
 	e := newIOSEnv(t, false)
 	e.attest(t)
 
-	raw, err := e.rdb.Get(context.Background(), "attestation:s-1:m-1").Result()
+	raw, err := e.rdb.Get(context.Background(), attestation.TokenKey(iosSession1)).Result()
 	require.NoError(t, err)
 	var rec attestation.TokenRecord
 	require.NoError(t, json.Unmarshal([]byte(raw), &rec))
 	require.Equal(t, "ios-1.0.0(5)", rec.Version)
+	require.Equal(t, attestation.PlatformIOS, rec.Platform)
+	require.Equal(t, attestation.HashMachineID(iosMachine1), rec.MachineIDHash)
 	require.Empty(t, rec.SpaVersion)
 
 	key, err := e.repo.GetAppAttestKey(context.Background(), e.f.KeyID)
@@ -112,9 +123,9 @@ func TestIOSVerify_AttestThenAssert(t *testing.T) {
 	require.Equal(t, "production", key.Environment)
 	require.Zero(t, key.SignCount)
 
-	ch := e.challenge(t, "user-1", "s-2", "m-1")
+	ch := e.challenge(t, "user-1", iosSession2, iosMachine1)
 	asrt := e.f.Assertion(t, cdhOf(ch), appattesttest.AppID, 1, e.f.CredKey)
-	code, _ := e.verify(t, iosBody("m-1", e.f.KeyID, ch, nil, asrt), "user-1", "s-2", "m-1")
+	code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, nil, asrt), "user-1", iosSession2, iosMachine1)
 	require.Equal(t, http.StatusOK, code)
 
 	key, err = e.repo.GetAppAttestKey(context.Background(), e.f.KeyID)
@@ -122,31 +133,31 @@ func TestIOSVerify_AttestThenAssert(t *testing.T) {
 	require.Equal(t, uint32(1), key.SignCount)
 
 	// The same counter again is a replay, even with a fresh challenge.
-	ch = e.challenge(t, "user-1", "s-3", "m-1")
+	ch = e.challenge(t, "user-1", iosSession3, iosMachine1)
 	asrt = e.f.Assertion(t, cdhOf(ch), appattesttest.AppID, 1, e.f.CredKey)
-	code, errCode := e.verify(t, iosBody("m-1", e.f.KeyID, ch, nil, asrt), "user-1", "s-3", "m-1")
+	code, errCode := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, nil, asrt), "user-1", iosSession3, iosMachine1)
 	require.Equal(t, http.StatusForbidden, code)
 	require.Equal(t, attestation.ErrInvalid, errCode)
 }
 
 func TestIOSVerify_ChallengeIsSingleUseAndBound(t *testing.T) {
 	e := newIOSEnv(t, false)
-	ch := e.challenge(t, "user-1", "s-1", "m-1")
-	body := iosBody("m-1", e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil)
+	ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
+	body := iosBody(iosMachine1, e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil)
 
 	// Redeemed by another user: rejected, and the challenge is spent.
-	code, errCode := e.verify(t, body, "user-2", "s-1", "m-1")
+	code, errCode := e.verify(t, body, "user-2", iosSession1, iosMachine1)
 	require.Equal(t, http.StatusForbidden, code)
 	require.Equal(t, attestation.ErrInvalid, errCode)
-	code, _ = e.verify(t, body, "user-1", "s-1", "m-1")
+	code, _ = e.verify(t, body, "user-1", iosSession1, iosMachine1)
 	require.Equal(t, http.StatusForbidden, code)
 
 	for name, redeem := range map[string][3]string{
-		"other session": {"user-1", "s-x", "m-1"},
-		"other machine": {"user-1", "s-1", "m-x"},
+		"other session": {"user-1", iosSessionOther, iosMachine1},
+		"other machine": {"user-1", iosSession1, iosMachineOther},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ch := e.challenge(t, "user-1", "s-1", "m-1")
+			ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
 			body := iosBody(redeem[2], e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil)
 			code, _ := e.verify(t, body, redeem[0], redeem[1], redeem[2])
 			require.Equal(t, http.StatusForbidden, code)
@@ -158,79 +169,79 @@ func TestIOSVerify_Rejections(t *testing.T) {
 	e := newIOSEnv(t, false)
 
 	t.Run("unknown key", func(t *testing.T) {
-		ch := e.challenge(t, "user-1", "s-1", "m-1")
+		ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
 		asrt := e.f.Assertion(t, cdhOf(ch), appattesttest.AppID, 1, e.f.CredKey)
-		code, errCode := e.verify(t, iosBody("m-1", e.f.KeyID, ch, nil, asrt), "user-1", "s-1", "m-1")
+		code, errCode := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, nil, asrt), "user-1", iosSession1, iosMachine1)
 		require.Equal(t, http.StatusForbidden, code)
 		require.Equal(t, attestation.ErrKeyUnknown, errCode)
 	})
 
 	t.Run("development key refused", func(t *testing.T) {
-		ch := e.challenge(t, "user-1", "s-1", "m-1")
+		ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
 		att := e.f.Attestation(t, cdhOf(ch), func(o *appattesttest.Options) { o.AAGUID = appattesttest.AAGUIDDevelopment })
-		code, _ := e.verify(t, iosBody("m-1", e.f.KeyID, ch, att, nil), "user-1", "s-1", "m-1")
+		code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, att, nil), "user-1", iosSession1, iosMachine1)
 		require.Equal(t, http.StatusForbidden, code)
 	})
 
 	t.Run("unknown challenge", func(t *testing.T) {
 		ch := make([]byte, 32)
-		code, _ := e.verify(t, iosBody("m-1", e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-1", "s-1", "m-1")
+		code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-1", iosSession1, iosMachine1)
 		require.Equal(t, http.StatusForbidden, code)
 	})
 
 	t.Run("both proofs", func(t *testing.T) {
-		ch := e.challenge(t, "user-1", "s-1", "m-1")
+		ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
 		att := e.f.Attestation(t, cdhOf(ch), nil)
-		code, _ := e.verify(t, iosBody("m-1", e.f.KeyID, ch, att, att), "user-1", "s-1", "m-1")
+		code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, att, att), "user-1", iosSession1, iosMachine1)
 		require.Equal(t, http.StatusForbidden, code)
 	})
 
 	t.Run("short key id", func(t *testing.T) {
-		ch := e.challenge(t, "user-1", "s-1", "m-1")
-		code, _ := e.verify(t, iosBody("m-1", e.f.KeyID[:8], ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-1", "s-1", "m-1")
+		ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
+		code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID[:8], ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-1", iosSession1, iosMachine1)
 		require.Equal(t, http.StatusForbidden, code)
 	})
 
 	t.Run("bad version", func(t *testing.T) {
-		ch := e.challenge(t, "user-1", "s-1", "m-1")
+		ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
 		var p attestation.VerifyPayload
-		require.NoError(t, json.Unmarshal([]byte(iosBody("m-1", e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil)), &p))
+		require.NoError(t, json.Unmarshal([]byte(iosBody(iosMachine1, e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil)), &p))
 		p.Version = "1.0 <script>"
 		b, _ := json.Marshal(p)
-		code, _ := e.verify(t, string(b), "user-1", "s-1", "m-1")
+		code, _ := e.verify(t, string(b), "user-1", iosSession1, iosMachine1)
 		require.Equal(t, http.StatusForbidden, code)
 	})
 
 	t.Run("attested twice", func(t *testing.T) {
 		e.attest(t)
-		ch := e.challenge(t, "user-1", "s-2", "m-1")
-		code, _ := e.verify(t, iosBody("m-1", e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-1", "s-2", "m-1")
+		ch := e.challenge(t, "user-1", iosSession2, iosMachine1)
+		code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-1", iosSession2, iosMachine1)
 		require.Equal(t, http.StatusForbidden, code)
 	})
 }
 
 func TestIOSVerify_DevelopmentKeyNeedsFlag(t *testing.T) {
 	e := newIOSEnv(t, true)
-	ch := e.challenge(t, "user-1", "s-1", "m-1")
+	ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
 	att := e.f.Attestation(t, cdhOf(ch), func(o *appattesttest.Options) { o.AAGUID = appattesttest.AAGUIDDevelopment })
-	code, _ := e.verify(t, iosBody("m-1", e.f.KeyID, ch, att, nil), "user-1", "s-1", "m-1")
+	code, _ := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, att, nil), "user-1", iosSession1, iosMachine1)
 	require.Equal(t, http.StatusOK, code)
 
 	// Once the server stops allowing development keys, the stored key stops working.
 	v, err := appattest.NewWithRoots(e.f.Roots, []string{appattesttest.AppID}, false, func() time.Time { return appattesttest.Now })
 	require.NoError(t, err)
 	e.h.SetAppAttest(v)
-	ch = e.challenge(t, "user-1", "s-2", "m-1")
+	ch = e.challenge(t, "user-1", iosSession2, iosMachine1)
 	asrt := e.f.Assertion(t, cdhOf(ch), appattesttest.AppID, 1, e.f.CredKey)
-	code, _ = e.verify(t, iosBody("m-1", e.f.KeyID, ch, nil, asrt), "user-1", "s-2", "m-1")
+	code, _ = e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, nil, asrt), "user-1", iosSession2, iosMachine1)
 	require.Equal(t, http.StatusForbidden, code)
 }
 
 func TestIOSVerify_RevokedVersion(t *testing.T) {
 	e := newIOSEnv(t, false)
 	require.NoError(t, e.rdb.SAdd(context.Background(), "attestation:revoked_versions", "ios-1.0.0(5)").Err())
-	ch := e.challenge(t, "user-1", "s-1", "m-1")
-	code, errCode := e.verify(t, iosBody("m-1", e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-1", "s-1", "m-1")
+	ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
+	code, errCode := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-1", iosSession1, iosMachine1)
 	require.Equal(t, http.StatusForbidden, code)
 	require.Equal(t, attestation.ErrRevoked, errCode)
 }
@@ -239,8 +250,8 @@ func TestIOSVerify_RevokedVersion(t *testing.T) {
 func TestIOSVerify_PersistentRevocation(t *testing.T) {
 	e := newIOSEnv(t, false)
 	require.NoError(t, e.rdb.SAdd(context.Background(), attestation.RevokedIOSVersionsKey, "ios-1.0.0(5)").Err())
-	ch := e.challenge(t, "user-1", "s-1", "m-1")
-	code, errCode := e.verify(t, iosBody("m-1", e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-1", "s-1", "m-1")
+	ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
+	code, errCode := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, e.f.Attestation(t, cdhOf(ch), nil), nil), "user-1", iosSession1, iosMachine1)
 	require.Equal(t, http.StatusForbidden, code)
 	require.Equal(t, attestation.ErrRevoked, errCode)
 }
@@ -250,9 +261,9 @@ func TestIOSVerify_PersistentRevocation(t *testing.T) {
 func TestIOSVerify_VersionIsBoundToProof(t *testing.T) {
 	e := newIOSEnv(t, false)
 	require.NoError(t, e.rdb.SAdd(context.Background(), "attestation:revoked_versions", "ios-0.9.0(1)").Err())
-	ch := e.challenge(t, "user-1", "s-1", "m-1")
+	ch := e.challenge(t, "user-1", iosSession1, iosMachine1)
 	att := e.f.Attestation(t, attestation.IOSClientDataHash(ch, "0.9.0(1)"), nil)
-	code, errCode := e.verify(t, iosBody("m-1", e.f.KeyID, ch, att, nil), "user-1", "s-1", "m-1")
+	code, errCode := e.verify(t, iosBody(iosMachine1, e.f.KeyID, ch, att, nil), "user-1", iosSession1, iosMachine1)
 	require.Equal(t, http.StatusForbidden, code)
 	require.Equal(t, attestation.ErrInvalid, errCode)
 }
@@ -260,23 +271,45 @@ func TestIOSVerify_VersionIsBoundToProof(t *testing.T) {
 func TestIOSVerify_NotConfigured(t *testing.T) {
 	h, _, _, cleanup := newVerifyHandler(t)
 	defer cleanup()
-	body := iosBody("m-1", make([]byte, 32), make([]byte, 32), []byte("x"), nil)
-	c, w := toGinVerifyRequest(t, body, "user-1", "s-1", "m-1")
+	body := iosBody(iosMachine1, make([]byte, 32), make([]byte, 32), []byte("x"), nil)
+	c, w := toGinVerifyRequest(t, body, "user-1", iosSession1, iosMachine1)
 	h.Verify(c, testTokenTTL)
 	require.Equal(t, http.StatusForbidden, w.Code)
 
-	c, w = toGinVerifyRequest(t, "", "user-1", "s-1", "m-1")
+	c, w = toGinVerifyRequest(t, "", "user-1", iosSession1, iosMachine1)
 	h.Challenge(c)
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
 }
 
 func TestChallenge_RequestErrors(t *testing.T) {
 	e := newIOSEnv(t, false)
-	c, w := toGinVerifyRequest(t, "", "", "s-1", "m-1")
+	c, w := toGinVerifyRequest(t, "", "", iosSession1, iosMachine1)
 	e.h.Challenge(c)
 	require.Equal(t, http.StatusUnauthorized, w.Code)
 
-	c, w = toGinVerifyRequest(t, "", "user-1", "s-1", "")
+	// Missing session_id in context fails closed even when header is present.
+	c, w = toGinVerifyRequest(t, "", "user-1", "", iosMachine1)
+	c.Request.Header.Set("X-Session-ID", iosSession1)
+	e.h.Challenge(c)
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+
+	// Missing X-Session-ID header returns 400.
+	c, w = toGinVerifyRequest(t, "", "user-1", "", iosMachine1)
+	c.Set("session_id", iosSession1)
+	e.h.Challenge(c)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+
+	// Mismatched X-Session-ID header returns 403.
+	c, w = toGinVerifyRequest(t, "", "user-1", iosSession1, iosMachine1)
+	c.Request.Header.Set("X-Session-ID", iosSessionOther)
+	e.h.Challenge(c)
+	require.Equal(t, http.StatusForbidden, w.Code)
+
+	c, w = toGinVerifyRequest(t, "", "user-1", iosSession1, "")
+	e.h.Challenge(c)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+
+	c, w = toGinVerifyRequest(t, "", "user-1", iosSession1, "not-a-uuid")
 	e.h.Challenge(c)
 	require.Equal(t, http.StatusBadRequest, w.Code)
 }
@@ -289,13 +322,13 @@ func TestChallenge_RedisDown(t *testing.T) {
 	v, err := appattest.NewWithRoots(e.f.Roots, []string{appattesttest.AppID}, false, func() time.Time { return appattesttest.Now })
 	require.NoError(t, err)
 	h.SetAppAttest(v)
-	c, w := toGinVerifyRequest(t, "", "user-1", "s-1", "m-1")
+	c, w := toGinVerifyRequest(t, "", "user-1", iosSession1, iosMachine1)
 	h.Challenge(c)
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
 
 	// Redeeming a challenge needs Redis too, so verify answers 503 rather than a rejection.
-	body := iosBody("m-1", e.f.KeyID, make([]byte, 32), []byte("x"), nil)
-	c, w = toGinVerifyRequest(t, body, "user-1", "s-1", "m-1")
+	body := iosBody(iosMachine1, e.f.KeyID, make([]byte, 32), []byte("x"), nil)
+	c, w = toGinVerifyRequest(t, body, "user-1", iosSession1, iosMachine1)
 	h.Verify(c, testTokenTTL)
 	require.Equal(t, http.StatusServiceUnavailable, w.Code, "body: %s", w.Body.String())
 }

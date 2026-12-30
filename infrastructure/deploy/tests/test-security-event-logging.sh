@@ -159,7 +159,7 @@ elif name == 'logrotate':
     assert '-d' in args or '--debug' in args
     text = owned(args[-1]).read_text()
     assert text.count('{') == text.count('}')
-    assert text.count('create 0620 root concord-security-writers') == 2
+    assert text.count('create 0620 root concord-security-writers') == 4
 elif name == 'systemd-analyze':
     assert args[0] == 'verify'
     for value in args[1:]:

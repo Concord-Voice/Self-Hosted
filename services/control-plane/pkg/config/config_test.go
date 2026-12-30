@@ -236,6 +236,12 @@ func TestLoad(t *testing.T) {
 	t.Run("env overrides", func(t *testing.T) {
 		t.Setenv("PORT", "9090")
 		t.Setenv("ENVIRONMENT", "staging")
+		t.Setenv("JWT_SECRET", "staging-jwt-secret-value-at-least-32-bytes")
+		t.Setenv("DATABASE_URL", "postgres://concord:staging-db-password-16ch@db:5432/concord?sslmode=disable") // pragma: allowlist secret; trufflehog:ignore -- synthetic URL, not a credential
+		t.Setenv("REDIS_URL", "redis://:staging-redis-pass-16ch@redis:6379")
+		t.Setenv("MFA_ENCRYPTION_KEY", "1111111111111111111111111111111111111111111111111111111111111111")
+		t.Setenv("STORAGE_SECRET_KEY", "staging-storage-secret-16ch")
+		t.Setenv("SITE_ID", "us-west")
 
 		cfg, err := Load()
 		require.NoError(t, err)
@@ -439,18 +445,18 @@ func TestComputeTrustedProxyCIDRs(t *testing.T) {
 
 // validProductionConfig returns a Config with all production guards satisfied.
 func validProductionConfig() *Config { // #nosec G101 -- test fixture with fake credentials
-	testVal := "real_pw"                                                          //nolint:gosec // test fixture, not a real credential
+	testVal := "real_strong_pw_123456"                                            //nolint:gosec // test fixture, not a real credential
 	dbURL := "postgres://concord:" + testVal + "@db:5432/concord?sslmode=disable" //nolint:gosec // test fixture
 	redisURL := "redis://:" + testVal + "@redis:6379"                             //nolint:gosec // test fixture
 	return &Config{                                                               //nolint:gosec // G101: test fixture with fake values, not real credentials
 		Environment:        "production",
 		SiteID:             "us-east",
-		JWTSecret:          "real-production-jwt-secret", //nolint:gosec // G101 false positive: test fixture, not a real secret
+		JWTSecret:          "real-production-jwt-secret-value-at-least-32-bytes", //nolint:gosec // G101 false positive: test fixture, not a real secret
 		DatabaseURL:        dbURL,
 		RedisURL:           redisURL,
 		MFAEncryptionKey:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		RequireMFAAtSignup: true,
-		StorageSecretKey:   "real-minio-secret",
+		StorageSecretKey:   "real-minio-secret-value-1234",
 		StorageAccessKey:   "real-minio-access",
 		StorageEndpoint:    "minio:9000",
 		StorageBucket:      "concord-media",
@@ -461,7 +467,7 @@ func validProductionConfig() *Config { // #nosec G101 -- test fixture with fake 
 		SMTPHost:          "smtp.example.com",
 		TrustedProxyCIDRs: []string{"172.19.0.1/32"},
 		// #3931 — production requires exactly one TURN credential source.
-		TURNSecret: "real-production-turn-secret", //nolint:gosec // G101: test fixture, not a real secret
+		TURNSecret: "real-production-turn-secret-value-at-least-32-bytes", //nolint:gosec // G101: test fixture, not a real secret
 		// Satisfy the #725 MEDIA_PLANE_URL production guards: must be set,
 		// must not be the dev default, must not be the root zone.
 		MediaPlaneURL: "https://media.concordvoice.chat",

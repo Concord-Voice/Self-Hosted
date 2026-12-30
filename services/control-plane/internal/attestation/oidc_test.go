@@ -8,8 +8,11 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -770,4 +773,177 @@ func TestOIDCVerifier_NameFormPrefixRejectsImmutableToken(t *testing.T) {
 	raw := signOIDCPinToken(t, jwt.SigningMethodRS256, keys.rsaPriv, keys.rsaKid, claims)
 	_, err = v.VerifySPA(ctx, raw)
 	require.ErrorIs(t, err, ErrOIDCInvalidSubject)
+}
+
+// ── JWKS refresh cooldown tests ─────────────────────────────────────
+
+func TestOIDCVerifier_JWKSCooldown_BlocksForgedKidFloodAndAllowsRotationAfterCooldown(t *testing.T) {
+	rsaKey1, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	rsaKey2, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	var (
+		mu          sync.RWMutex
+		activeKey   = rsaKey1
+		activeKid   = "kid-1"
+		jwksFetches atomic.Int64
+	)
+
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                                srv.URL,
+			"jwks_uri":                              srv.URL + "/jwks",
+			"id_token_signing_alg_values_supported": []string{"RS256"},
+		})
+	})
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
+		jwksFetches.Add(1)
+		mu.RLock()
+		k := activeKey
+		kid := activeKid
+		mu.RUnlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{{
+				"kty": "RSA", "alg": "RS256", "use": "sig", "kid": kid,
+				"n": base64.RawURLEncoding.EncodeToString(k.N.Bytes()),
+				"e": base64.RawURLEncoding.EncodeToString([]byte{0x01, 0x00, 0x01}),
+			}},
+		})
+	})
+
+	var clockMu sync.Mutex
+	now := time.Now()
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	const cooldown = 1 * time.Minute
+	ctx, cancel := contextWithTimeout(10)
+	defer cancel()
+
+	v, err := newOIDCVerifierWithCooldown(ctx, oidcAlgPinConfig(srv.URL), cooldown, nowFn)
+	require.NoError(t, err)
+
+	// Initial valid token triggers the first JWKS fetch and succeeds.
+	raw1 := signOIDCPinToken(t, jwt.SigningMethodRS256, rsaKey1, "kid-1", oidcAlgPinClaims(srv.URL))
+	sub, err := v.VerifySPA(ctx, raw1)
+	require.NoError(t, err)
+	require.Equal(t, canonicalSubject, sub)
+	require.Equal(t, int64(1), jwksFetches.Load())
+
+	// 25 forged JWTs with distinct random kids within cooldown trigger 0 additional JWKS fetches.
+	for i := 0; i < 25; i++ {
+		forged := signOIDCPinToken(t, jwt.SigningMethodRS256, rsaKey2, fmt.Sprintf("forged-kid-%d", i), oidcAlgPinClaims(srv.URL))
+		_, err := v.VerifySPA(ctx, forged)
+		require.Error(t, err)
+	}
+	require.Equal(t, int64(1), jwksFetches.Load(), "forged kids within cooldown must not trigger JWKS fetches")
+
+	// Advance clock past cooldown and rotate RSA key: valid JWT signed with new key succeeds with 1 fetch.
+	mu.Lock()
+	activeKey = rsaKey2
+	activeKid = "kid-2"
+	mu.Unlock()
+	advanceClock(cooldown + time.Second)
+
+	raw2 := signOIDCPinToken(t, jwt.SigningMethodRS256, rsaKey2, "kid-2", oidcAlgPinClaims(srv.URL))
+	sub, err = v.VerifySPA(ctx, raw2)
+	require.NoError(t, err)
+	require.Equal(t, canonicalSubject, sub)
+	require.Equal(t, int64(2), jwksFetches.Load(), "rotated key after cooldown must perform exactly 1 fetch")
+}
+
+func TestOIDCVerifier_JWKSCooldown_FailedFetchRespectsCooldown(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	var (
+		failJWKS    atomic.Bool
+		jwksFetches atomic.Int64
+	)
+	failJWKS.Store(true)
+
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                                srv.URL,
+			"jwks_uri":                              srv.URL + "/jwks",
+			"id_token_signing_alg_values_supported": []string{"RS256"},
+		})
+	})
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
+		jwksFetches.Add(1)
+		if failJWKS.Load() {
+			http.Error(w, "upstream failure", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{{
+				"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "kid-ok",
+				"n": base64.RawURLEncoding.EncodeToString(rsaKey.N.Bytes()),
+				"e": base64.RawURLEncoding.EncodeToString([]byte{0x01, 0x00, 0x01}),
+			}},
+		})
+	})
+
+	var clockMu sync.Mutex
+	now := time.Now()
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	const cooldown = 1 * time.Minute
+	ctx, cancel := contextWithTimeout(10)
+	defer cancel()
+
+	v, err := newOIDCVerifierWithCooldown(ctx, oidcAlgPinConfig(srv.URL), cooldown, nowFn)
+	require.NoError(t, err)
+
+	raw := signOIDCPinToken(t, jwt.SigningMethodRS256, rsaKey, "kid-ok", oidcAlgPinClaims(srv.URL))
+
+	// First attempt fails on 500 from JWKS.
+	_, err = v.VerifySPA(ctx, raw)
+	require.Error(t, err)
+	require.Equal(t, int64(1), jwksFetches.Load())
+
+	// Subsequent attempts within cooldown do not hit /jwks even if server recovers.
+	failJWKS.Store(false)
+	for i := 0; i < 5; i++ {
+		_, err = v.VerifySPA(ctx, raw)
+		require.Error(t, err)
+	}
+	require.Equal(t, int64(1), jwksFetches.Load(), "failed JWKS fetch must enforce cooldown")
+
+	// After cooldown expires, fetch runs once and verifies.
+	advanceClock(cooldown + time.Second)
+	sub, err := v.VerifySPA(ctx, raw)
+	require.NoError(t, err)
+	require.Equal(t, canonicalSubject, sub)
+	require.Equal(t, int64(2), jwksFetches.Load())
 }

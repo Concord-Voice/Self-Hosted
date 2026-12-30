@@ -1,8 +1,6 @@
 package middleware_test
 
 import (
-	"bytes"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -75,7 +73,7 @@ func TestAdminSameOrigin(t *testing.T) {
 	guard := middleware.AdminSameOrigin([]string{
 		adminGuardOrigin, "https://Slash.Example.TEST/", "https://port.example.test:443",
 		"https://path.example.test/admin/", "http://localhost:80", "*", "null", "",
-	}, slog.New(slog.DiscardHandler))
+	})
 
 	const api = "/admin/api/v1/health"
 	headers := func(pairs ...string) http.Header {
@@ -183,25 +181,20 @@ func TestAdminSameOrigin_NoConfiguredOriginRefusesEveryOrigin(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, origin := range []string{adminGuardOrigin, adminGuardForeign, "null", ""} {
 		assertAdminGuardRefused(t, serveAdminGuard(http.MethodPost, "/admin/api/v1/health",
-			http.Header{"Origin": {origin}, "Sec-Fetch-Site": {"same-origin"}}, middleware.AdminSameOrigin(nil, slog.New(slog.DiscardHandler))))
+			http.Header{"Origin": {origin}, "Sec-Fetch-Site": {"same-origin"}}, middleware.AdminSameOrigin(nil)))
 	}
 }
 
-// A console whose own origin is missing from the list cannot sign in, so the
-// log has to name the setting. The origin itself is request input: keep it out.
-func TestAdminSameOrigin_RefusalLogNamesTheSetting(t *testing.T) {
+func TestAdminSameOrigin_RefusalKeepsOnlyRestrictedVerdict(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	var logs bytes.Buffer
-	guard := middleware.AdminSameOrigin([]string{"admin.example.test"}, slog.New(slog.NewJSONHandler(&logs, nil)))
+	guard := middleware.AdminSameOrigin([]string{"admin.example.test"})
 	const target = "/admin/api/v1/auth/password"
 
-	serveAdminGuard(http.MethodPost, target, nil, guard)
-	assert.Empty(t, logs.String(), "an allowed request must log nothing")
+	allowed := serveAdminGuard(http.MethodPost, target, nil, guard)
+	assert.True(t, allowed.handlerRan)
+	assert.False(t, allowed.marked)
 
-	assertAdminGuardRefused(t, serveAdminGuard(http.MethodPost, target,
-		http.Header{"Origin": {adminGuardOrigin}, "Sec-Fetch-Site": {"same-origin"}}, guard))
-	assert.Equal(t, 1, strings.Count(logs.String(), "\n"), "one line per refusal")
-	assert.Contains(t, logs.String(), `"level":"WARN"`)
-	assert.Contains(t, logs.String(), "ADMIN_WEBAUTHN_RP_ORIGINS")
-	assert.NotContains(t, logs.String(), adminGuardOrigin)
+	refused := serveAdminGuard(http.MethodPost, target,
+		http.Header{"Origin": {adminGuardOrigin}, "Sec-Fetch-Site": {"same-origin"}}, guard)
+	assertAdminGuardRefused(t, refused)
 }
