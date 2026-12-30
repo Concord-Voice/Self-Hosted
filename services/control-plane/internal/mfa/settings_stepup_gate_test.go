@@ -936,6 +936,11 @@ func TestStepUpSettings_PoolRoutesSpeakTheSeam(t *testing.T) {
 				assert.Equal(t, map[string]interface{}{"error": "Invalid password"}, resp)
 				assert.Equal(t, 1, readStepUpBudgetCounter(t, ts, user.ID), "a credentialed attempt must be charged")
 			})
+			if rt.name == "TOTPSetup" {
+				// It answers "already enabled" to an enrolled TOTP before the
+				// step-up (TestTOTPSetupRequiresMFAWhenActive).
+				return
+			}
 			t.Run("TOTP enrolled, password only: mfa_required with the P1 methods", func(t *testing.T) {
 				ts := setupTS(t)
 				user := ts.CreateTestUser(t, nextStepUpUsername())
