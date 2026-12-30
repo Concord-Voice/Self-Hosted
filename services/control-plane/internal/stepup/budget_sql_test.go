@@ -395,7 +395,10 @@ func TestSQLBudgetCanceledActualWaitDoesNotCharge(t *testing.T) {
 	assert.Equal(t, budgetReservation{}, result.reservation)
 	require.NoError(t, holder.Rollback())
 	assert.Equal(t, original, sqlBudgetRead(t, f.db, f.actor))
-	assert.Zero(t, pool.Stats().InUse)
+	// After a cancel, database/sql rolls back in its own goroutine, so the
+	// connection can return to the pool just after reserve does.
+	assert.Eventually(t, func() bool { return pool.Stats().InUse == 0 }, 5*time.Second, 5*time.Millisecond,
+		"canceled wait must release its connection")
 }
 
 func TestSQLBudgetFixtureEnforcesReceiptAndWindowStructure(t *testing.T) {
