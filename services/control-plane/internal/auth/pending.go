@@ -699,11 +699,7 @@ func (r *PendingRepo) PromoteWithTx(
 	}
 
 	// Step 4: insert into public_keys
-	if _, err = tx.ExecContext(ctx,
-		`INSERT INTO public_keys (user_id, public_key, key_version)
-		 VALUES ($1, $2, 1)`,
-		newUserID, p.PublicKey,
-	); err != nil {
+	if err = insertRegistrationPublicKeyTx(ctx, tx, newUserID, p.PublicKey); err != nil {
 		return "", err
 	}
 
@@ -733,6 +729,18 @@ func (r *PendingRepo) PromoteWithTx(
 	}
 
 	return newUserID, nil
+}
+
+// insertRegistrationPublicKeyTx writes the initial public_keys row for both
+// pending-registration promotion and direct no-email registration so the
+// account-authority writer inventory stays anchored to pending.go.
+func insertRegistrationPublicKeyTx(ctx context.Context, tx *sql.Tx, userID string, publicKey []byte) error {
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO public_keys (user_id, public_key, key_version)
+		 VALUES ($1, $2, 1)`,
+		userID, publicKey,
+	)
+	return err
 }
 
 // Delete removes a pending registration by ID. Returns true if a row was deleted.

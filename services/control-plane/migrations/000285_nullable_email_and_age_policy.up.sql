@@ -10,8 +10,9 @@ SET LOCAL lock_timeout = '3s';
 -- Self-Hosted#116 intentionally allows NULL users.email for no-email accounts;
 -- all control-plane readers were updated to handle NULL in the same PR.
 -- squawk-ignore ban-drop-not-null
+ALTER TABLE users ALTER COLUMN email DROP NOT NULL;
+
 ALTER TABLE users
-    ALTER COLUMN email DROP NOT NULL,
     ADD COLUMN age_acknowledged_at TIMESTAMPTZ,
     ADD CONSTRAINT chk_users_email_non_empty
         CHECK (email IS NULL OR length(btrim(email)) > 0) NOT VALID;

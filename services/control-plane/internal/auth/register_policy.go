@@ -209,11 +209,7 @@ func (h *Handler) insertDirectAccountTx(ctx context.Context, tx *sql.Tx, in dire
 	); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO public_keys (user_id, public_key, key_version)
-		 VALUES ($1, $2, 1)`,
-		in.userID, in.publicKey,
-	); err != nil {
+	if err := insertRegistrationPublicKeyTx(ctx, tx, in.userID, in.publicKey); err != nil {
 		return err
 	}
 	if h.pending != nil && h.pending.authorityConfigured {
