@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmlimits"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 )
 
@@ -205,7 +206,8 @@ func TestReconcileDue_FailedConversationRetainsMarkerAndSchedulesRetry(t *testin
 	a := dbtest.CreateUser(t, db)
 	b := dbtest.CreateUser(t, db)
 	members := []uuid.UUID{a, b}
-	for i := 0; i < 15; i++ {
+	// One more participant than the lock bound.
+	for i := 0; i < dmlimits.MaxGroupParticipants-1; i++ {
 		members = append(members, dbtest.CreateUser(t, db))
 	}
 	_, err := db.Exec(`INSERT INTO friendships (requester_id, addressee_id, status) VALUES ($1, $2, 'accepted')`, a, b)
