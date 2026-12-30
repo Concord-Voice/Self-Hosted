@@ -41,21 +41,15 @@ func CleanupExpiredPhoneMFA(ctx context.Context, db *sql.DB, limit int) (PhoneMF
 		limit = PhoneMFACleanupBatch
 	}
 
+	// Consent records run first, because they hold numbers with a stated deadline
+	// and the stages share one time budget. Every stage runs even if another fails.
 	var result PhoneMFACleanupResult
-	var err error
-	if result.Operations, result.CandidateReceipts, err = cleanupExpiredPhoneOperations(ctx, db, limit); err != nil {
-		return result, err
-	}
-	if result.RecoveryProofs, err = cleanupExpiredPhoneRecoveryProofs(ctx, db, limit); err != nil {
-		return result, err
-	}
-	if result.ConsentReceipts, err = cleanupExpiredPhoneConsentReceipts(ctx, db, limit); err != nil {
-		return result, err
-	}
-	if result.DestinationFences, err = cleanupExpiredPhoneDestinationFences(ctx, db, limit); err != nil {
-		return result, err
-	}
-	return result, nil
+	var operationsErr, proofsErr, consentsErr, fencesErr error
+	result.ConsentReceipts, consentsErr = cleanupExpiredPhoneConsentReceipts(ctx, db, limit)
+	result.Operations, result.CandidateReceipts, operationsErr = cleanupExpiredPhoneOperations(ctx, db, limit)
+	result.RecoveryProofs, proofsErr = cleanupExpiredPhoneRecoveryProofs(ctx, db, limit)
+	result.DestinationFences, fencesErr = cleanupExpiredPhoneDestinationFences(ctx, db, limit)
+	return result, errors.Join(operationsErr, proofsErr, consentsErr, fencesErr)
 }
 
 func cleanupExpiredPhoneOperations(ctx context.Context, db *sql.DB, limit int) (operations, candidateReceipts int64, err error) {
@@ -72,6 +66,7 @@ func cleanupExpiredPhoneOperations(ctx context.Context, db *sql.DB, limit int) (
 	rows, err := tx.QueryContext(ctx, `
 		SELECT operation_id::text, purpose
 		FROM phone_mfa_operations o
+		JOIN users u ON u.id = o.user_id
 		WHERE expires_at <= clock_timestamp()
 		  -- Retain the evidence for cancellation or a confirmed login
 		  -- approval only until its claim ends. This never extends authorization.
@@ -85,7 +80,10 @@ func cleanupExpiredPhoneOperations(ctx context.Context, db *sql.DB, limit int) (
 		        AND d.safe_reuse_after>clock_timestamp()))
 		ORDER BY expires_at, operation_id
 		LIMIT $1
-		FOR UPDATE SKIP LOCKED`, limit, phoneServiceNamespace)
+		-- Skip an account that is being erased: its cascade takes these rows in
+		-- the other order, and it deletes them anyway.
+		FOR KEY SHARE OF u SKIP LOCKED
+		FOR UPDATE OF o SKIP LOCKED`, limit, phoneServiceNamespace)
 	if err != nil {
 		return 0, 0, fmt.Errorf("select expired phone operations: %w", err)
 	}
@@ -113,7 +111,7 @@ func cleanupExpiredPhoneOperations(ctx context.Context, db *sql.DB, limit int) (
 	for _, operation := range expired {
 		if operation.purpose == PhonePurposeEnrollment {
 			// A pending enrollment receipt is keyed to its operation and route.
-			// It retains the pseudonymous receipt and its original retention policy,
+			// It keeps the consent record, sealed number included, and its retention policy,
 			// but an expired ceremony must no longer retain the account linkage.
 			result, updateErr := tx.ExecContext(ctx, `UPDATE phone_mfa_consent_events
 				SET user_id = NULL, factor_id = NULL
@@ -172,7 +170,19 @@ func cleanupExpiredPhoneRecoveryProofs(ctx context.Context, db *sql.DB, limit in
 	return n, nil
 }
 
-func cleanupExpiredPhoneConsentReceipts(ctx context.Context, db *sql.DB, limit int) (int64, error) {
+// cleanupExpiredPhoneConsentReceipts repeats full batches until none is left or
+// the pass runs out of time: these rows hold numbers with a stated deadline.
+func cleanupExpiredPhoneConsentReceipts(ctx context.Context, db *sql.DB, limit int) (total int64, err error) {
+	for {
+		n, err := deleteExpiredPhoneConsentReceipts(ctx, db, limit)
+		total += n
+		if err != nil || n < int64(limit) {
+			return total, err
+		}
+	}
+}
+
+func deleteExpiredPhoneConsentReceipts(ctx context.Context, db *sql.DB, limit int) (int64, error) {
 	res, err := db.ExecContext(ctx, `
 		WITH expired AS (
 			SELECT event.consent_id
