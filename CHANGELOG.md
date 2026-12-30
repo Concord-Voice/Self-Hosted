@@ -30,7 +30,9 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
-A new account can enroll its E2EE key with the account authority, and the server then refuses to change an enrolled key except through account reset; nothing changes unless the account authority client is configured. This release also simplifies how the media plane gets its voice and video worker and fixes server icons, banners and server ids.
+## [0.7.0] - 2026-12-30
+
+Sign-in can now work without the app ever sending the password: an account moves over at its next sign-in with Concord Desktop 0.7.0 or the matching phone app, and older apps can no longer sign in to it after that. New accounts on a self-hosted server now need a one-time invite, and this release also adds custom server emojis and group DMs of up to 25 people. Before you upgrade, take a backup, because the update cannot be rolled back once an account uses the new sign-in. Then read the breaking changes below: the message broker needs one root command before the server starts again.
 
 ### Added
 

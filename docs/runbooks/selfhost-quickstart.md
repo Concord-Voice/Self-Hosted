@@ -220,6 +220,16 @@ The update from v0.5.0 to v0.6.0, and the rollback to v0.5.0 with its backup, [p
 - `UPLOAD_MAX_SIZE` is now enforced as written, as the largest file each user can send: whole bytes, from `1048576` (1 MiB) to `4294967296` (4 GiB). The control plane refuses to start on any other value. Leave it unset for the 1 GiB default. Update `docker-compose.yml` together with the images, because the old file always passes `26214400`, which would now limit files to 25 MiB.
 - Concord Desktop older than 0.4.4 can no longer send channel or conversation encryption keys. Ask people who use it to update.
 
+For v0.7.0, do or check these things first:
+
+- Take a backup and copy the NATS volume. After an account uses the new sign-in, migration 000289 cannot be rolled back; the only way back is to restore that backup on v0.6.0, which loses everything newer.
+- Provision the broker once as root, with the command that `up` prints (see [Broker authentication](#broker-authentication)).
+- Ask everyone to update to Concord Desktop 0.7.0 and the matching phone app. An account moves to the new sign-in the first time it signs in with one of them. It is then signed out on every device, and older apps can no longer sign in to it.
+- Replace secrets that are short or still hold a value from `.env.example`. The control plane and the media plane refuse to start with them.
+- New accounts need a one-time invite. See [service admission invites](service-admission-invites.md).
+- If you use phone verification, set up the [restricted record files](phone-mfa.md#restricted-dispatch-evidence) and add the new consent fields to your privacy notice.
+- If accounts are bound to an account authority, keep the four `ACCOUNT_AUTHORITY_*` variables set. The first start stops without them.
+
 ### Trusted proxy gateway provenance
 
 For a verified release carrying this source contract, the installer owns the
