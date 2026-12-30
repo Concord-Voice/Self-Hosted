@@ -193,10 +193,10 @@ type ssoStateRecord struct {
 	// against a server-held copy instead of trusting key-lookup semantics.
 	// Records written before this field existed decode as "" and fail the
 	// broker's comparison closed.
-	State               string    `json:"state"`
-	Nonce               string    `json:"nonce"`
-	ClientBindingDigest []byte    `json:"client_binding_digest"`
-	CodeVerifier        string    `json:"code_verifier"`
+	State                  string    `json:"state"`
+	Nonce                  string    `json:"nonce"`
+	ClientBindingDigest    []byte    `json:"client_binding_digest"`
+	CodeVerifier           string    `json:"code_verifier"`
 	RedirectURI            string    `json:"redirect_uri"`
 	CreatedAt              time.Time `json:"created_at"`
 	Intent                 string    `json:"intent,omitempty"`
@@ -230,10 +230,10 @@ func clientBindingDigest(c *gin.Context) ([32]byte, bool) {
 // security boundary that prevents a stolen link-flow token from being pivoted
 // into a new-user registration in the targeted user's name (and vice versa).
 type ssoTokenPayload struct {
-	Provider       string `json:"provider"`
-	ProviderUserID string `json:"provider_user_id"`
-	ProviderEmail  string `json:"provider_email"`
-	IsRelayEmail   bool   `json:"is_relay_email"`
+	Provider               string `json:"provider"`
+	ProviderUserID         string `json:"provider_user_id"`
+	ProviderEmail          string `json:"provider_email"`
+	IsRelayEmail           bool   `json:"is_relay_email"`
 	TargetUserID           string `json:"target_user_id"`
 	Branch                 string `json:"branch"`
 	ReservationOwnerDigest []byte `json:"reservation_owner_digest,omitempty"`

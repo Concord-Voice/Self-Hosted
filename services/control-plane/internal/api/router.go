@@ -29,7 +29,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasureclear"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/feedback"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/feedbackscreenshots"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reportcontract"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/friends"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/graphpresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/health"
@@ -52,12 +51,13 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/purge"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reportcontract"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servercapabilities"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servicedescriptor"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/sessions"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/subscriptions"
@@ -2587,7 +2587,7 @@ func NewRouter(
 				mfaRoutes.POST("/phone/setup", middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentStart)
 				mfaRoutes.POST("/phone/retry", middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentRetry)
 				mfaRoutes.POST("/phone/verify", middleware.RateLimitByUserFailClosed(redis, 5, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentVerify)
-				mfaRoutes.POST("/phone/disable", middleware.RateLimitByUserFailClosed(redis, 3, time.Minute), mfaHandler.PhoneDisable)
+				mfaRoutes.POST("/phone/disable", middleware.RateLimitByUserFailClosed(redis, 3, time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneDisable)
 
 				// Keep the existing email enrollment and combined removal contract.
 				mfaRoutes.POST("/email-sms/setup",
@@ -2600,6 +2600,7 @@ func NewRouter(
 				)
 				mfaRoutes.POST("/email-sms/disable",
 					middleware.RateLimitByUser(redis, 3, 1*time.Minute),
+					mfa.PhoneRequestSource,
 					mfaHandler.EmailSmsDisable,
 				)
 				mfaRoutes.GET("/email-sms/status",

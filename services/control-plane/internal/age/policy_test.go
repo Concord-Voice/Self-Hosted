@@ -66,7 +66,7 @@ func TestBuildPolicy_InvalidURLFailsClosedToBlock(t *testing.T) {
 		"http://verify.example.com/age",
 		"https://localhost/age",
 		"https://127.0.0.1/age",
-		"https://user:pass@verify.example.com/age",
+		"https://user:pass@verify.example.com/age", // pragma: allowlist secret; trufflehog:ignore -- synthetic URL fixture
 		"https://verify.example.com/age#frag",
 	} {
 		p := BuildPolicy(bad)
