@@ -15,8 +15,8 @@ DROP FUNCTION erasure_history_guard_detached_message_author();
 CREATE OR REPLACE FUNCTION erasure_history_departed(TEXT, UUID) RETURNS BOOLEAN
 LANGUAGE sql STABLE STRICT AS $$
     SELECT EXISTS (
-        SELECT 1 FROM erasure_history_items i JOIN erasure_history_operations o USING (operation_id)
-        WHERE i.kind = $1 AND i.item_id = $2 AND i.authored AND o.admitted_at IS NOT NULL
+        SELECT FROM erasure_history_items i JOIN erasure_history_operations o USING(operation_id)
+        WHERE i.kind=$1 AND i.item_id=$2 AND i.authored AND o.admitted_at IS NOT NULL
     )
 $$;
 ALTER TABLE messages
@@ -31,6 +31,10 @@ COMMENT ON COLUMN messages.user_id IS NULL;
 COMMENT ON COLUMN dm_messages.user_id IS NULL;
 DROP TRIGGER erasure_history_guard_detached_uploader ON media_files;
 DROP FUNCTION erasure_history_guard_detached_uploader();
+DROP TRIGGER erasure_history_change_update ON media_files;
+DROP TRIGGER erasure_history_change ON media_files;
+CREATE TRIGGER erasure_history_change AFTER INSERT OR UPDATE OR DELETE ON media_files
+    FOR EACH ROW EXECUTE FUNCTION erasure_history_change('uploader_id','channel_id','conversation_id');
 ALTER TABLE media_files
     ALTER COLUMN uploader_id SET NOT NULL,
     DROP CONSTRAINT media_files_detached_uploader_ck,

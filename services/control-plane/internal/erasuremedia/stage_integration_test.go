@@ -377,6 +377,43 @@ func TestReclaimOutlivesTheFileRow(t *testing.T) {
 	require.Equal(t, erasuremedia.Backlog{}, b)
 }
 
+// A channel or conversation can go before the content worker reaches its file.
+// The registered object must still get its obligation, once and only when free.
+func TestStageAfterTheFileRowIsGone(t *testing.T) {
+	remove := func(t *testing.T, f reclaimFixture) {
+		_, err := f.db.Exec(`DELETE FROM channels WHERE id=(SELECT channel_id FROM messages WHERE id=$1)`, f.channelMsg)
+		require.NoError(t, err)
+	}
+	obligations := func(t *testing.T, f reclaimFixture) (n int) {
+		require.NoError(t, f.db.QueryRow(`SELECT count(*) FROM erasure_media_reclaim_obligations WHERE operation_id=$1 AND state='pending'`, f.operationID).Scan(&n))
+		return n
+	}
+	t.Run("registered", func(t *testing.T) {
+		f := newReclaimFixture(t, true, false, false)
+		remove(t, f)
+		require.NoError(t, inTx(t, f.db, true, func(tx *sql.Tx) error {
+			if err := f.stage(t, tx); err != nil {
+				return err
+			}
+			return erasuremedia.StageLastLink(t.Context(), tx, f.operationID, f.event.ID, f.fileID)
+		}))
+		require.Equal(t, 1, obligations(t, f))
+	})
+	t.Run("held", func(t *testing.T) {
+		f := newReclaimFixture(t, true, false, false)
+		_, err := f.db.Exec(`INSERT INTO erasure_history_holds(operation_id,kind,item_id,basis,custodian,review_at) VALUES($1,'file',$2,'legal','custodian',now()+interval '1 day')`, f.operationID, f.fileID)
+		require.NoError(t, err)
+		remove(t, f)
+		require.ErrorIs(t, inTx(t, f.db, true, func(tx *sql.Tx) error { return f.stage(t, tx) }), erasuremedia.ErrHeld)
+		require.Zero(t, obligations(t, f))
+	})
+	t.Run("never registered", func(t *testing.T) {
+		f := newReclaimFixture(t, false, false, false)
+		remove(t, f)
+		require.ErrorIs(t, inTx(t, f.db, true, func(tx *sql.Tx) error { return f.stage(t, tx) }), erasuremedia.ErrFileNotFound)
+	})
+}
+
 func TestStagedGenerationCannotMoveOrChangeKind(t *testing.T) {
 	f := newReclaimFixture(t, true, false, false)
 	f.stageAndCommit(t)

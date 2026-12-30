@@ -88,6 +88,15 @@ func (h *Hook) takeNth() bool {
 	return h.failAt == 0
 }
 
+// NthPending disarms ArmNth and reports whether its statement was never sent.
+func (h *Hook) NthPending() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	pending := h.failAt != 0
+	h.failAt = 0
+	return pending
+}
+
 // SweepFaults runs an operation once per statement it sends, failing a later
 // statement each time, until a run sends too few statements to be faulted. Each
 // faulted run must report an error and leave state as it was; the last run must
@@ -99,11 +108,7 @@ func SweepFaults(t *testing.T, hook *Hook, state func() string, run func() error
 	for n := 1; n <= 200; n++ {
 		hook.ArmNth(n)
 		err := run()
-		hook.mu.Lock()
-		fired := hook.failAt == 0
-		hook.failAt = 0
-		hook.mu.Unlock()
-		if !fired {
+		if hook.NthPending() {
 			require.NoError(t, err)
 			return n - 1
 		}

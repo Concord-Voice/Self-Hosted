@@ -8,25 +8,29 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/google/uuid"
 )
 
-// AbortFencer is an optional independent resolution path. The witness must
-// serialize with every writer of this slot and prevent any later commit.
-// The notification itself is never sufficient evidence for an abort.
-type AbortFencer interface {
-	FenceAbort(context.Context, Event) error
-}
+// fenceTimeout bounds an abort request that outlives its cancelled caller.
+const fenceTimeout = 5 * time.Second
 
-// Rollback releases local locks before requesting a fence. A failed Commit
-// leaves the transaction closed, so even a lost reply cannot request an abort.
-// If the independent fence fails the unresolved tip continues to block work.
-func (j *Journal) Rollback(ctx context.Context, tx *sql.Tx, e Event) {
-	if tx.Rollback() != nil || e.ID == uuid.Nil || j == nil {
+// Rollback releases local locks, then asks the witness to fence the reserved
+// slot. commitSent reports that Commit was called: its reply can be lost, so
+// that slot stays open until the witness has its outcome. Before that call no
+// writer can commit it, whatever ended the transaction. tx is nil if it never
+// began. If the fence fails, the unresolved tip continues to block work.
+func (j *Journal) Rollback(ctx context.Context, tx *sql.Tx, e Event, commitSent bool) {
+	if tx != nil {
+		_ = tx.Rollback()
+	}
+	if commitSent || e.ID == uuid.Nil || j == nil || j.Witness == nil {
 		return
 	}
-	if f, ok := j.Witness.(AbortFencer); ok && f.FenceAbort(ctx, e) == nil {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fenceTimeout)
+	defer cancel()
+	if j.Witness.FenceAbort(ctx, e) == nil {
 		_, _ = j.resolved(ctx, e.Revision)
 	}
 }

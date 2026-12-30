@@ -78,6 +78,11 @@ func ResolveContexts(ctx context.Context, tx *sql.Tx, subject uuid.UUID) (Snapsh
 		return Snapshot{}, err
 	}
 
+	obligated, err := AccountObligations(ctx, tx, subject)
+	if err != nil {
+		return Snapshot{}, err
+	}
+
 	contexts := make([]Context, 0, len(servers)+len(channels)+len(dms))
 	contexts = append(contexts, servers...)
 	contexts = append(contexts, channels...)
@@ -98,10 +103,30 @@ func ResolveContexts(ctx context.Context, tx *sql.Tx, subject uuid.UUID) (Snapsh
 
 	blockers := append(serverBlockers, channelBlockers...)
 	blockers = append(blockers, dmBlockers...)
+	if obligated {
+		blockers = append(blockers, blocker("account-obligation"))
+	}
 	blockers = uniqueSorted(blockers)
 	snapshot := Snapshot{Contexts: contexts, Blockers: blockers}
 	snapshot.Revision = snapshotFingerprint(snapshot)
 	return snapshot, nil
+}
+
+// AccountObligations reports provider or billing state that erasure cannot hand
+// over yet: open seats, boost slots, an enrolled account key and stored feedback
+// screenshots. Such an account is refused before admission, because it could
+// lose its content and then never finish. Final removal checks again.
+func AccountObligations(ctx context.Context, tx *sql.Tx, subject uuid.UUID) (bool, error) {
+	var found bool
+	err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT FROM subscription_seats WHERE (payer_user_id=$1 OR holder_user_id=$1) AND state IN ('pending','active','leaving'))
+ OR EXISTS(SELECT FROM bundle_boost_slots WHERE owner_user_id=$1)
+ OR EXISTS(SELECT FROM account_key_bindings WHERE user_id=$1 AND status<>'unenrolled')
+ OR EXISTS(SELECT FROM feedback_screenshot_uploads WHERE user_id=$1 AND put_completed)`, subject).Scan(&found)
+	if err != nil {
+		return false, ErrUnavailable
+	}
+	return found, nil
 }
 
 func resolveServerContexts(ctx context.Context, tx *sql.Tx, subject uuid.UUID) ([]Context, map[uuid.UUID][]uuid.UUID, []string, error) {

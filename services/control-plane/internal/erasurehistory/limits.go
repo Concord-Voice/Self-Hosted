@@ -13,10 +13,8 @@ import (
 // and key loss subsequently narrow both representations via migration 290.
 func (s *Service) PreserveLimits(ctx context.Context, op uuid.UUID) error {
 	return s.coveredMutation(ctx, op, "restriction", func(tx *sql.Tx) error {
-		// Fence source triggers before taking the snapshot. Ordinary reads continue.
-		if _, err := tx.ExecContext(ctx, `LOCK TABLE erasure_history_reader_grants, erasure_history_item_audience_viewers
- IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-			return ErrUnavailable
+		if err := fenceReaders(ctx, tx, op); err != nil {
+			return err
 		}
 		var ready bool
 		if err := tx.QueryRowContext(ctx, `SELECT active_done AND state='completed' AND subject_id IS NULL
@@ -59,4 +57,20 @@ func (s *Service) PreserveLimits(ctx context.Context, op uuid.UUID) error {
 		}
 		return nil
 	})
+}
+
+// fenceReaders stops changes to the readers while their limits are recorded.
+func fenceReaders(ctx context.Context, tx *sql.Tx, op uuid.UUID) error {
+	// Lock the readers first: a legacy deletion locks its user row before it
+	// waits for the grants below. Admitted grants can only shrink.
+	if _, err := tx.ExecContext(ctx, `SELECT FROM users WHERE id IN (
+ SELECT viewer_id FROM erasure_history_reader_grants WHERE operation_id=$1) ORDER BY id FOR KEY SHARE`, op); err != nil {
+		return ErrUnavailable
+	}
+	// Fence source triggers before taking the snapshot. Ordinary reads continue.
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE erasure_history_reader_grants, erasure_history_item_audience_viewers
+ IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return ErrUnavailable
+	}
+	return nil
 }

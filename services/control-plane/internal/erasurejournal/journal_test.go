@@ -34,6 +34,19 @@ func (w *independentHistory) Outcome(_ context.Context, e Event) (Event, error) 
 	return result, nil
 }
 
+// FenceAbort records the abort: this history has a single writer.
+func (w *independentHistory) FenceAbort(ctx context.Context, e Event) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, ok := w.log[e.Revision]; ok || w.tip != e.Revision {
+		return ErrCoverage
+	}
+	e.Aborted = true
+	w.log[e.Revision] = e
+	return nil
+}
+
 func fixture(t *testing.T) (*Journal, *independentHistory) {
 	t.Helper()
 	w := &independentHistory{log: make(map[int64]Event)}
@@ -153,6 +166,25 @@ func TestDisposalIntentRequiresExactEvidence(t *testing.T) {
 	}
 	w.log[2] = e
 	require.NoError(t, j.Committed(ctx, e))
+}
+
+// A slot whose writer never called Commit must not block later work, whatever
+// ended the attempt. Once Commit was called, only the witness may settle it.
+func TestRollbackFencesEverySlotThatNeverReachedCommit(t *testing.T) {
+	for _, commitSent := range []bool{false, true} {
+		j, _ := fixture(t)
+		event, err := j.Reserve(t.Context(), uuid.New(), "admission", "keep_eligible", 0)
+		require.NoError(t, err)
+		cancelled, cancel := context.WithCancel(t.Context())
+		cancel()
+		j.Rollback(cancelled, nil, event, commitSent)
+		_, err = j.Reserve(t.Context(), uuid.New(), "admission", "keep_eligible", 0)
+		if commitSent {
+			require.ErrorIs(t, err, ErrCoverage)
+			continue
+		}
+		require.NoError(t, err)
+	}
 }
 
 func TestWitnessDecisionSurvivesRestartButCannotReplaceWitness(t *testing.T) {

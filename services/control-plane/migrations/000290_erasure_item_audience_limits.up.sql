@@ -103,3 +103,12 @@ LANGUAGE sql STABLE STRICT
 SET search_path = pg_catalog, public, pg_temp AS $$
     SELECT erasure_history_reader_eligible($1,$2,$3)
 $$;
+
+-- 000229 grants the runtime role all four rights by default. A limit outlives its operation.
+DO $$
+DECLARE
+    rt text := 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
+BEGIN
+    EXECUTE format('REVOKE DELETE ON TABLE erasure_history_item_audience_limits FROM %I', rt);
+    EXECUTE format('REVOKE UPDATE ON TABLE erasure_history_item_audience_viewers FROM %I', rt);
+END $$;

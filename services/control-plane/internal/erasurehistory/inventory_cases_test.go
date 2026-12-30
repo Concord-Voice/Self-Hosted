@@ -83,6 +83,27 @@ func TestHistoryInventoryRefusesPartialResults(t *testing.T) {
 	})
 }
 
+// An account that final removal would refuse must be refused before admission.
+func TestHistoryRefusesOutstandingAccountObligations(t *testing.T) {
+	f := newOperationFixture(t)
+	// A key row that was never enrolled is no obligation.
+	_, err := f.db.Exec(`INSERT INTO account_key_bindings(user_id,status) VALUES($1,'unenrolled')`, f.actor.UserID)
+	require.NoError(t, err)
+	r := prepare(t, f)
+	_, err = f.db.Exec(`INSERT INTO feedback_screenshot_uploads(object_key,user_id,size_bytes,state,put_completed,published,expires_at)
+ VALUES(gen_random_uuid(),$1,1,'pinned',TRUE,TRUE,now())`, f.actor.UserID)
+	require.NoError(t, err)
+	_, err = f.service.Confirm(f.ctx, f.actor, ConfirmRequest{
+		OperationID: r.OperationID, OperationNonce: r.OperationNonce, Action: r.Action,
+		ReviewRevision: r.ReviewRevision, ContextDecisions: []Decision{}, Password: "proof",
+	})
+	require.ErrorIs(t, err, ErrConflict)
+	preview, err := f.service.Preview(f.ctx, f.actor)
+	require.NoError(t, err)
+	require.Empty(t, preview.AllowedActions)
+	require.Equal(t, []string{"account-obligation"}, preview.Blockers)
+}
+
 func TestHistoryReadinessMustSurviveReview(t *testing.T) {
 	f := newOperationFixture(t)
 	_, err := f.db.Exec(`UPDATE users SET email_verified=false WHERE id=$1`, f.actor.UserID)

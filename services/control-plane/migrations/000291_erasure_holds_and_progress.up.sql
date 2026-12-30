@@ -27,3 +27,13 @@ SET search_path = pg_catalog, public, pg_temp AS $$
        AND NOT EXISTS (SELECT FROM erasure_history_holds
                        WHERE kind=$1 AND item_id=$2 AND released_at IS NULL)
 $$;
+
+-- 000229 grants the runtime role all four rights by default. Holds are released,
+-- never deleted, and progress is final.
+DO $$
+DECLARE
+    rt text := 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
+BEGIN
+    EXECUTE format('REVOKE DELETE ON TABLE erasure_history_holds FROM %I', rt);
+    EXECUTE format('REVOKE UPDATE, DELETE ON TABLE erasure_history_content_progress FROM %I', rt);
+END $$;

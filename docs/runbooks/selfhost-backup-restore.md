@@ -66,6 +66,7 @@ The wrapper checks PostgreSQL before capture, before replacing the database,
 after import and before control-plane startup. It checks for admissions even
 on releases that predate the journal. Scoped mutations, admitted operations,
 retained audience limits or media reclaim records stop the legacy path.
+A backup or a start that finds them also writes the permanent quarantine.
 An unknown schema or a failed query stops the check. The guarded controller
 uses its normal network, database and migration sequence. It checks the
 marker before migration and the live tables before starting the control
@@ -160,10 +161,11 @@ A restore on an existing host also needs step 7 if you removed the authority's d
 ### When restore fails partway
 
 - **If stopping the stack or installing the signing secret fails**, the prior data remains in place. Correct the failure and repeat the restore with the same archive. Normal startup stays blocked.
-- **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The stack stays stopped. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore with the same archive; do not run `concord-selfhost up` first.
+- **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The applications stay stopped. Redis and Postgres may be running. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore with the same archive; do not run `concord-selfhost up` first.
 - **The MinIO step fails:** the archive is unpacked beside the live objects and swapped in only after it unpacks fully, so a bad stream leaves the old objects in place. The database has already been restored by then. Fix the failure and re-run the same restore before starting the stack.
 - **Compose teardown fails:** restore exits without starting the application. Backing services may still be running. Fix the teardown failure and re-run the same restore before starting the stack.
-- **The scoped account-erasure check fails:** the stack stays stopped and the marker becomes a quarantine that no retry clears. Keep the artifacts and involve the operator.
+- **The account-erasure check finds scoped state:** the applications stay stopped and the marker becomes a quarantine that no retry clears. Keep the artifacts and involve the operator.
+- **The account-erasure check cannot read the database or does not recognize the schema:** the pending marker stays. Fix the cause and re-run restore with the same archive. If it still refuses, keep the artifacts and involve the operator.
 
 After any of these failures, `up`, `backup` and a restore from a different archive stop with `erasure recovery quarantine is present; do not start or restore this deployment without independently sealed recovery evidence`. If the restore was an ordinary one that was interrupted, you can still retry it with the same archive.
 

@@ -220,11 +220,12 @@ func (w *Worker) journalTransition(ctx context.Context, lease Lease, staging era
 	if err != nil {
 		return fmt.Errorf("reserve erasure media %s intent: %w", transition, err)
 	}
-	tx, err := w.db.BeginTx(ctx, nil)
-	if err != nil {
+	var tx *sql.Tx
+	commitSent := false
+	defer func() { w.journal.Rollback(ctx, tx, event, commitSent) }()
+	if tx, err = w.db.BeginTx(ctx, nil); err != nil {
 		return fmt.Errorf("begin erasure media %s transition: %w", transition, err)
 	}
-	defer w.journal.Rollback(ctx, tx, event)
 	if err := lockExactLease(ctx, tx, lease, expectedState); err != nil {
 		return err
 	}
@@ -270,6 +271,7 @@ func (w *Worker) journalTransition(ctx context.Context, lease Lease, staging era
 	if err := event.Record(ctx, tx); err != nil {
 		return fmt.Errorf("record erasure media %s transition: %w", transition, err)
 	}
+	commitSent = true
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit erasure media %s transition: %w", transition, err)
 	}
@@ -308,11 +310,14 @@ func (l Lease) matchArgs(state string) []any {
 		g.StorageBackend, g.StorageNamespace, g.StorageKey, g.ImmutableGeneration, g.UploadID, state}
 }
 
-// lockExactLease locks the file before its reclaim rows, in the order that
-// StageLastLink uses. The file row can be gone already: deleting its parent
+// lockExactLease locks the operation, then the file, then its reclaim rows, in
+// the order that the content worker and StageLastLink use. The file row can be gone already: deleting its parent
 // does not end the obligation to remove the object. The lease is checked in a
 // later statement, so it is read as it stands once the locks are held.
 func lockExactLease(ctx context.Context, tx *sql.Tx, lease Lease, state string) error {
+	if _, err := tx.ExecContext(ctx, `SELECT FROM erasure_history_operations WHERE operation_id=$1 FOR KEY SHARE`, lease.OperationID); err != nil {
+		return fmt.Errorf("lock erasure media operation: %w", err)
+	}
 	var id uuid.UUID
 	err := tx.QueryRowContext(ctx, `SELECT id FROM media_files WHERE id=$1 FOR UPDATE`, lease.Generation.FileID).Scan(&id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {

@@ -42,11 +42,12 @@ func (s *Service) coveredEvent(ctx context.Context, op uuid.UUID, kind string, a
 	if err != nil {
 		return ErrUnavailable
 	}
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
+	var tx *sql.Tx
+	commitSent := false
+	defer func() { j.Rollback(ctx, tx, reservation, commitSent) }()
+	if tx, err = s.DB.BeginTx(ctx, nil); err != nil {
 		return ErrUnavailable
 	}
-	defer j.Rollback(ctx, tx, reservation)
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout='3s'`); err != nil {
 		return ErrUnavailable
 	}
@@ -58,6 +59,7 @@ func (s *Service) coveredEvent(ctx context.Context, op uuid.UUID, kind string, a
 	}
 	// A lost reply cannot establish an abort. Keep the external slot open
 	// until the witness supplies the matching authoritative outcome.
+	commitSent = true
 	if err = tx.Commit(); err != nil {
 		return ErrUnavailable
 	}

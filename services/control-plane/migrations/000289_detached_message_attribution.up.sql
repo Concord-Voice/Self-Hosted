@@ -70,6 +70,16 @@ END $$;
 CREATE TRIGGER erasure_history_guard_detached_uploader BEFORE INSERT OR UPDATE OF uploader_id,uploader_deleted
     ON media_files FOR EACH ROW EXECUTE FUNCTION erasure_history_guard_detached_uploader();
 
+-- The storage sweep must record a confirmed object deletion after the uploader
+-- lost access, or the account could never be removed. Its two bookkeeping
+-- columns are no history input; every other change still counts.
+DROP TRIGGER erasure_history_change ON media_files;
+CREATE TRIGGER erasure_history_change AFTER INSERT OR DELETE ON media_files
+    FOR EACH ROW EXECUTE FUNCTION erasure_history_change('uploader_id','channel_id','conversation_id');
+CREATE TRIGGER erasure_history_change_update AFTER UPDATE ON media_files FOR EACH ROW
+    WHEN (to_jsonb(OLD) - '{blob_reaped_at,reap_attempts}'::text[] IS DISTINCT FROM to_jsonb(NEW) - '{blob_reaped_at,reap_attempts}'::text[])
+    EXECUTE FUNCTION erasure_history_change('uploader_id','channel_id','conversation_id');
+
 CREATE OR REPLACE FUNCTION erasure_history_departed(TEXT, UUID) RETURNS BOOLEAN
 LANGUAGE sql STABLE STRICT
 SET search_path = pg_catalog, public, pg_temp AS $$

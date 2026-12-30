@@ -96,9 +96,22 @@ func applyFileContent(ctx context.Context, tx *sql.Tx, op, eventID, subject uuid
 	if !w.authored {
 		return ErrConflict
 	}
+	// Deleting its channel or conversation can remove the file row first. Then
+	// only the registered generations are left to reclaim.
+	var file uuid.UUID
+	err := tx.QueryRowContext(ctx, `SELECT id FROM media_files WHERE id=$1 FOR UPDATE`, w.itemID).Scan(&file)
+	if errors.Is(err, sql.ErrNoRows) {
+		if err = erasuremedia.StageLastLink(ctx, tx, op, eventID, w.itemID); errors.Is(err, erasuremedia.ErrFileNotFound) {
+			return nil
+		}
+		return err
+	}
+	if err != nil {
+		return ErrUnavailable
+	}
 	// Surviving attachments must stay in their original context and retain
 	// the exact ciphertext. Formats authenticated against an identity stay blocked.
-	if err := changeOne(ctx, tx, `UPDATE media_files SET uploader_id=NULL,uploader_deleted=TRUE
+	if err = changeOne(ctx, tx, `UPDATE media_files SET uploader_id=NULL,uploader_deleted=TRUE
  WHERE id=$1 AND uploader_id=$2 AND media_tier=2 AND COALESCE(channel_id,conversation_id)=$3
  AND e2ee_format IS NULL AND key_version IS NOT NULL`, w.itemID, subject, w.contextID); err != nil {
 		return err
@@ -106,8 +119,9 @@ func applyFileContent(ctx context.Context, tx *sql.Tx, op, eventID, subject uuid
 	return erasuremedia.StageLastLink(ctx, tx, op, eventID, w.itemID)
 }
 
-// Retire only the expressly reviewed personal DM. A new participant,
-// unprocessed post or media record must never disappear via the context FK.
+// Retire only the expressly reviewed personal DM. A new participant or an
+// unprocessed post must never disappear via the context FK. A file row may go
+// once its object is staged here or its earlier deletion was confirmed.
 func applyPrivateRetirement(ctx context.Context, tx *sql.Tx, op, subject uuid.UUID, w contentWork) error {
 	var locked uuid.UUID
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM dm_conversations
@@ -120,5 +134,7 @@ func applyPrivateRetirement(ctx context.Context, tx *sql.Tx, op, subject uuid.UU
  AND EXISTS(SELECT FROM dm_participants WHERE conversation_id=$1 AND user_id=$2)
  AND NOT EXISTS(SELECT FROM dm_participants WHERE conversation_id=$1 AND user_id<>$2)
  AND NOT EXISTS(SELECT FROM dm_messages WHERE conversation_id=$1)
- AND NOT EXISTS(SELECT FROM media_files WHERE conversation_id=$1)`, w.contextID, subject, op)
+ AND NOT EXISTS(SELECT FROM media_files f WHERE f.conversation_id=$1
+  AND (f.deleted_at IS NULL OR f.blob_reaped_at IS NULL)
+  AND NOT EXISTS(SELECT FROM erasure_media_reclaim_states r WHERE r.file_id=f.id AND r.operation_id=$3))`, w.contextID, subject, op)
 }

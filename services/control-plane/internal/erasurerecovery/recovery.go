@@ -105,9 +105,6 @@ func (i ReplayInput) Event() erasurejournal.Event { return i.event }
 // Binding returns the restore rehearsal that the entry was verified for.
 func (i ReplayInput) Binding() Binding { return i.binding }
 
-// Cutoff returns the last sealed position.
-func (i ReplayInput) Cutoff() int64 { return i.binding.Cutoff }
-
 // Consumer applies one verified event and proves its resulting restrictions
 // before the target may be opened. Consumers must be idempotent by Event().ID
 // because a crash can occur after Apply and before PositionStore.Advance.

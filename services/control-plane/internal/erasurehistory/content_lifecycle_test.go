@@ -177,9 +177,50 @@ func TestCoveredEventLostCommitReplyBlocksUntilWitnessed(t *testing.T) {
 	}
 }
 
+// A step that never reached COMMIT cannot commit later. Neither a cancelled
+// caller nor a transaction that never began may leave its slot blocking.
+func TestCoveredEventWithoutCommitDoesNotBlock(t *testing.T) {
+	f := newOperationFixture(t)
+	review := prepare(t, f)
+	confirmReady(t, f, review)
+	ctx, cancel := context.WithCancel(f.ctx)
+	err := f.service.coveredMutation(ctx, review.OperationID, "context", func(*sql.Tx) error { cancel(); return ctx.Err() })
+	require.Error(t, err)
+	work := func(*sql.Tx) error { return nil }
+	require.NoError(t, f.service.coveredMutation(f.ctx, review.OperationID, "context", work))
+
+	event, err := f.service.Journal.Reserve(f.ctx, review.OperationID, "context", string(KeepEligible), latestRevision(t, f.db))
+	require.NoError(t, err)
+	f.service.Journal.Rollback(f.ctx, nil, event, false)
+	require.NoError(t, f.service.coveredMutation(f.ctx, review.OperationID, "context", work))
+}
+
+func latestRevision(t *testing.T, db *sql.DB) int64 {
+	t.Helper()
+	return int64(rowCount(t, db, `SELECT max(revision) FROM erasure_history_mutations`))
+}
+
 func TestPrivateRetirementRemovesOnlyTheReviewedDM(t *testing.T) {
 	f := newOperationFixture(t)
-	preview, decision := selfDMPreview(t, f)
+	_, decision := selfDMPreview(t, f)
+	// One attached file in use, and one that the owner deleted earlier.
+	post, file, deleted := uuid.New(), uuid.New(), uuid.New()
+	_, err := f.db.Exec(`INSERT INTO dm_messages(id,conversation_id,user_id,content,key_version) VALUES($1,$2,$3,'own note',1)`, post, decision.ContextID, f.actor.UserID)
+	require.NoError(t, err)
+	for _, id := range []uuid.UUID{file, deleted} {
+		_, err = f.db.Exec(`INSERT INTO media_files(id,uploader_id,file_type,media_tier,mime_type,file_size,storage_key,key_version,conversation_id)
+ VALUES($1,$2,'file',2,'application/octet-stream',1,$3,1,$4)`, id, f.actor.UserID, id.String(), decision.ContextID)
+		require.NoError(t, err)
+	}
+	_, err = f.db.Exec(`INSERT INTO dm_message_attachments(message_id,file_id) VALUES($1,$2)`, post, file)
+	require.NoError(t, err)
+	_, err = f.db.Exec(`UPDATE media_files SET deleted_at=now(),blob_reaped_at=now() WHERE id=$1`, deleted)
+	require.NoError(t, err)
+	proveStorage(t, channelAudienceFixture{operationFixture: f, file: file})
+	preview, err := f.service.Preview(f.ctx, f.actor)
+	require.NoError(t, err)
+	require.Len(t, preview.ContextEffects, 1)
+	decision.Revision = preview.ContextEffects[0].Revision
 	review, err := f.service.Prepare(f.ctx, f.actor, PrepareRequest{
 		PreviewID: preview.PreviewID, Revision: preview.Revision,
 		CapabilityVersion: preview.CapabilityVersion, DisclosureVersion: preview.DisclosureVersion,
@@ -191,6 +232,13 @@ func TestPrivateRetirementRemovesOnlyTheReviewedDM(t *testing.T) {
 	reachContentStage(t, f)
 	lease, err := f.service.ClaimContent(f.ctx, uuid.New())
 	require.NoError(t, err)
+
+	for range 2 {
+		done, err := f.service.AdvanceContent(f.ctx, lease)
+		require.NoError(t, err)
+		require.False(t, done)
+	}
+	require.Equal(t, 1, rowCount(t, f.db, `SELECT count(*) FROM erasure_media_reclaim_states WHERE file_id=$1`, file))
 
 	// A post that was never reviewed must stop the retirement, not vanish with it.
 	peer := testdb.CreateUser(t, f.db)
@@ -356,24 +404,51 @@ func TestDepartureDuringPreserveLimitsLeavesNoViewer(t *testing.T) {
 // A hold recorded under another operation can commit after this one chose its
 // work. The content must survive it.
 func TestLateHoldFromAnotherOperationStopsContent(t *testing.T) {
-	f := newChannelAudienceFixture(t)
+	t.Run("message", func(t *testing.T) {
+		f := newChannelAudienceFixture(t)
+		lateHold(t, f, PurgeAuthored, "channel", f.message)
+		require.Equal(t, 1, rowCount(t, f.db, `SELECT count(*) FROM messages WHERE id=$1 AND user_id=$2`, f.message, f.actor.UserID))
+	})
+	// The kept message still links the file, so nothing is reclaimed. The held
+	// file must keep its uploader all the same.
+	t.Run("linked file", func(t *testing.T) {
+		f := newChannelAudienceFixture(t)
+		lateHold(t, f, KeepEligible, "file", f.file)
+		require.Equal(t, 1, rowCount(t, f.db, `SELECT count(*) FROM media_files WHERE id=$1 AND uploader_id=$2`, f.file, f.actor.UserID))
+	})
+}
+
+// otherOperation adds an unrelated operation that can own a hold.
+func otherOperation(t *testing.T, f channelAudienceFixture, review Review) uuid.UUID {
+	t.Helper()
+	other := uuid.New()
+	_, err := f.db.Exec(`INSERT INTO erasure_history_operations(operation_id,subject_id,family_id,binding,nonce,action,review_revision,scope_revision,capability_version,disclosure_version,manifest,receipt_digest,state,created_at,expires_at,receipt_expires_at)
+ SELECT $1,$2,gen_random_uuid(),binding,gen_random_uuid(),action,review_revision,scope_revision,capability_version,disclosure_version,'{}'::jsonb,sha256('other'),'ready',created_at,now()+interval '1 hour',receipt_expires_at
+ FROM erasure_history_operations WHERE operation_id=$3`, other, f.owner, review.OperationID)
+	require.NoError(t, err)
+	return other
+}
+
+// lateHold places a hold while the content step for the same item waits on it.
+func lateHold(t *testing.T, f channelAudienceFixture, action Action, kind string, item uuid.UUID) {
+	t.Helper()
 	proveStorage(t, f)
-	review := prepareForAction(t, f.operationFixture, PurgeAuthored)
+	review := prepareForAction(t, f.operationFixture, action)
 	confirmReady(t, f.operationFixture, review)
 	reachContentStage(t, f.operationFixture)
 	lease, err := f.service.ClaimContent(f.ctx, uuid.New())
 	require.NoError(t, err)
-	other := uuid.New()
-	_, err = f.db.Exec(`INSERT INTO erasure_history_operations(operation_id,subject_id,family_id,binding,nonce,action,review_revision,scope_revision,capability_version,disclosure_version,manifest,receipt_digest,state,created_at,expires_at,receipt_expires_at)
- SELECT $1,$2,gen_random_uuid(),binding,gen_random_uuid(),action,review_revision,scope_revision,capability_version,disclosure_version,'{}'::jsonb,sha256('other'),'ready',created_at,now()+interval '1 hour',receipt_expires_at
- FROM erasure_history_operations WHERE operation_id=$3`, other, f.owner, review.OperationID)
-	require.NoError(t, err)
+	if kind == "file" {
+		_, err = f.service.AdvanceContent(f.ctx, lease)
+		require.NoError(t, err)
+	}
+	other := otherOperation(t, f, review)
 
 	holdTx, err := f.db.BeginTx(f.ctx, nil)
 	require.NoError(t, err)
 	defer func() { _ = holdTx.Rollback() }()
 	_, err = holdTx.Exec(`INSERT INTO erasure_history_holds(operation_id,kind,item_id,basis,custodian,review_at)
- VALUES($1,'channel',$2,'test','fixture',now()+interval '1 day')`, other, f.message)
+ VALUES($1,$2,$3,'test','fixture',now()+interval '1 day')`, other, kind, item)
 	require.NoError(t, err)
 	var xid int64
 	require.NoError(t, holdTx.QueryRow(`SELECT txid_current()`).Scan(&xid))
@@ -385,5 +460,64 @@ func TestLateHoldFromAnotherOperationStopsContent(t *testing.T) {
 	testdb.WaitForRowLockWaiter(t, testdb.AdminDB(t), xid)
 	require.NoError(t, holdTx.Commit())
 	require.ErrorIs(t, <-advanced, erasuremedia.ErrHeld)
-	require.Equal(t, 1, rowCount(t, f.db, `SELECT count(*) FROM messages WHERE id=$1 AND user_id=$2`, f.message, f.actor.UserID))
+}
+
+// Holds of several operations can cover one item. A restricted job is offered
+// again only when some item is free, and then even if its own hold remains.
+func TestRestrictedContentFollowsEveryHoldOnItsItems(t *testing.T) {
+	f := newChannelAudienceFixture(t)
+	proveStorage(t, f)
+	review := prepareForAction(t, f.operationFixture, KeepEligible)
+	confirmReady(t, f.operationFixture, review)
+	reachContentStage(t, f.operationFixture)
+	other := otherOperation(t, f, review)
+	hold := func(op uuid.UUID, kind string, item uuid.UUID) {
+		_, err := f.db.Exec(`INSERT INTO erasure_history_holds(operation_id,kind,item_id,basis,custodian,review_at)
+ VALUES($1,$2,$3,'test','fixture',now()+interval '1 day')`, op, kind, item)
+		require.NoError(t, err)
+	}
+	release := func(op uuid.UUID, kind string) {
+		_, err := f.db.Exec(`UPDATE erasure_history_holds SET released_at=now() WHERE operation_id=$1 AND kind=$2`, op, kind)
+		require.NoError(t, err)
+	}
+	hold(review.OperationID, "file", f.file)
+	hold(other, "file", f.file)
+	hold(other, "channel", f.message)
+	lease, err := f.service.ClaimContent(f.ctx, uuid.New())
+	require.NoError(t, err)
+	done, err := f.service.AdvanceContent(f.ctx, lease)
+	require.NoError(t, err)
+	require.False(t, done)
+
+	release(review.OperationID, "file")
+	_, err = f.service.ClaimContent(f.ctx, uuid.New())
+	require.ErrorIs(t, err, ErrConflict, "the other operation still holds everything")
+	hold(review.OperationID, "channel", f.message)
+	release(other, "file")
+	lease, err = f.service.ClaimContent(f.ctx, uuid.New())
+	require.NoError(t, err, "the file is free, whatever still covers the message")
+	_, err = f.service.AdvanceContent(f.ctx, lease)
+	require.NoError(t, err)
+	require.Equal(t, 1, rowCount(t, f.db, `SELECT count(*) FROM erasure_history_content_progress WHERE kind='file' AND item_id=$1`, f.file))
+}
+
+// Nothing may restore a right that the runtime role does not need on evidence.
+func TestRuntimeRoleCannotRewriteErasureEvidence(t *testing.T) {
+	f := newOperationFixture(t)
+	for table, denied := range map[string][]string{
+		"erasure_history_mutations":             {"UPDATE", "DELETE"},
+		"erasure_history_content_progress":      {"UPDATE", "DELETE"},
+		"erasure_history_holds":                 {"DELETE"},
+		"erasure_history_item_audience_limits":  {"DELETE"},
+		"erasure_history_item_audience_viewers": {"UPDATE"},
+		"erasure_media_generation_registry":     {"DELETE"},
+		"erasure_media_reclaim_states":          {"DELETE"},
+		"erasure_media_reclaim_obligations":     {"DELETE"},
+	} {
+		for _, right := range append(denied, "TRUNCATE") {
+			require.Zero(t, rowCount(t, f.db, `SELECT count(*) FROM pg_roles WHERE rolname IN (
+ SELECT p||left(encode(sha256(convert_to(current_database(),'UTF8')),'hex'),32) FROM unnest(ARRAY['concord_rt_','concord_app_']) p)
+ AND has_table_privilege(oid,$1,$2)`, table, right), "%s on %s", right, table)
+		}
+	}
 }

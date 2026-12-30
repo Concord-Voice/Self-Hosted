@@ -4502,6 +4502,8 @@ func (h *Hub) validateReplyToID(msg IncomingMessage, channelID string) (*string,
 }
 
 // fetchRepliedToSummary queries the replied-to message for broadcast enrichment.
+// One payload goes to every reader, so a departed author's message gets no
+// summary. The message list decides per reader what may be shown.
 func (h *Hub) fetchRepliedToSummary(replyToID string) map[string]interface{} {
 	var id, userID, username, content string
 	var displayName *string
@@ -4509,7 +4511,8 @@ func (h *Hub) fetchRepliedToSummary(replyToID string) map[string]interface{} {
 	var format *string
 	err := h.db.QueryRow(`
 		SELECT m.id, m.user_id, u.username, u.display_name, m.content, m.key_version, m.e2ee_format
-		FROM messages m INNER JOIN users u ON m.user_id = u.id WHERE m.id = $1
+		FROM messages m INNER JOIN users u ON m.user_id = u.id
+		WHERE m.id = $1 AND NOT erasure_history_departed('channel', m.id)
 	`, replyToID).Scan(&id, &userID, &username, &displayName, &content, &keyVer, &format)
 	if err != nil {
 		return nil

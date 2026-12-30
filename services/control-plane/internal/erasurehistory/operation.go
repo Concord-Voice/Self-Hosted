@@ -168,6 +168,13 @@ func (s *Service) recheck(ctx context.Context, tx *sql.Tx, x identity, o operati
 	if gen != o.manifest.Generation || !maps.Equal(v, o.manifest.Revisions) {
 		return ErrConflict
 	}
+	obligated, err := AccountObligations(ctx, tx, x.user)
+	if err != nil {
+		return err
+	}
+	if obligated {
+		return ErrConflict
+	}
 	// The readiness proof must be constant-time in history size. Consumers
 	// validate formats and stage the inventory before admission.
 	return s.Qualify(ctx, tx, x.user, o.manifest.Snapshot)

@@ -68,6 +68,11 @@ func (f *fixture) Outcome(ctx context.Context, e erasurejournal.Event) (erasurej
 	return e, nil
 }
 
+// FenceAbort refuses: this witness cannot rule out a later commit.
+func (f *fixture) FenceAbort(context.Context, erasurejournal.Event) error {
+	return erasurejournal.ErrCoverage
+}
+
 // FencedJournal models a single writer whose synchronous transaction has
 // ended before another attempt can start. Only these fixtures exercise the
 // explicit abort-fence path. Journal alone leaves every unknown tip pending.

@@ -227,12 +227,12 @@ func TestProcessLeaseSurvivesAFaultAtEveryStatement(t *testing.T) {
 				require.Len(t, leases, 1)
 				hook.ArmNth(n)
 				err = worker.ProcessLease(t.Context(), leases[0], &tc.store)
-				hook.ArmNth(0)
+				pending := hook.NthPending()
 				if err == nil {
 					assert.Greater(t, n, 15, "the sweep missed statements")
 					break
 				}
-				require.ErrorIs(t, errors.Join(err, stmthook.ErrInjected), stmthook.ErrInjected)
+				require.False(t, pending, "statement %d was never sent, so this error is the worker's own: %v", n, err)
 				require.NotEqual(t, tc.final, obligation(), "statement %d failed but its outcome was recorded", n)
 			}
 			require.Equal(t, tc.final, obligation())

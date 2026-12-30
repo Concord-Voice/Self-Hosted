@@ -80,6 +80,8 @@ CREATE TRIGGER erasure_media_reclaim_deny_dm_link AFTER INSERT OR UPDATE OF file
 CREATE FUNCTION erasure_media_reclaim_guard_generation() RETURNS trigger LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
+    -- A writer that updates a row must lock its media_files row first, as
+    -- StageLastLink does. An UPDATE has already locked the registry row here.
     PERFORM 1 FROM media_files WHERE id = NEW.file_id FOR KEY SHARE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'attachment file is unavailable' USING ERRCODE = '23514';
@@ -139,3 +141,12 @@ BEGIN
     RETURN NEW;
 END $$;
 CREATE TRIGGER erasure_media_reclaim_hold_fence_write BEFORE INSERT OR UPDATE OF kind, item_id, released_at ON erasure_history_holds FOR EACH ROW EXECUTE FUNCTION erasure_media_reclaim_hold_fence();
+
+-- 000229 grants the runtime role all four rights by default. No runtime path
+-- deletes disposal evidence.
+DO $$
+DECLARE
+    rt text := 'concord_rt_' || left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 32);
+BEGIN
+    EXECUTE format('REVOKE DELETE ON TABLE erasure_media_generation_registry, erasure_media_reclaim_states, erasure_media_reclaim_obligations FROM %I', rt);
+END $$;

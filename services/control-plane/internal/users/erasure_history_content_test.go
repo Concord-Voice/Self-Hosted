@@ -23,6 +23,9 @@ func TestHistoryContentThroughAccountRemoval(t *testing.T) {
 			_, err = db.Exec(`INSERT INTO messages(id,channel_id,user_id,content,key_version,reply_to_id)
  VALUES($1,$2,$3,'independent quotation',1,$4)`, quote, channel, peer, post)
 			require.NoError(t, err)
+			_, err = db.Exec(`INSERT INTO media_files(uploader_id,file_type,media_tier,key_version,channel_id,mime_type,file_size,storage_key,deleted_at)
+ VALUES($1,'file',2,1,$2,'application/octet-stream',1,'deleted-attachment',now())`, subject, channel)
+			require.NoError(t, err)
 			room := historyDMFixture(t, db, subject, subject, peer)
 			msg, reply := uuid.New(), uuid.New()
 			_, err = db.Exec(`INSERT INTO dm_messages(id,conversation_id,user_id,content,key_version,pinned_at,pinned_by,held_expires_at)
@@ -67,6 +70,10 @@ func TestHistoryContentThroughAccountRemoval(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.True(t, done)
+			// A deleted attachment blocks only until its object is gone.
+			require.ErrorIs(t, account.FinalizeHistory(ctx, history, review.OperationID), eh.ErrConflict)
+			_, err = db.Exec(`UPDATE media_files SET blob_reaped_at=now() WHERE uploader_id=$1`, subject)
+			require.NoError(t, err)
 			require.NoError(t, account.FinalizeHistory(ctx, history, review.OperationID))
 			require.NoError(t, history.PreserveLimits(ctx, review.OperationID))
 			require.NoError(t, history.PreserveLimits(ctx, review.OperationID))

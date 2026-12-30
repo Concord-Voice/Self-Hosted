@@ -90,9 +90,12 @@ func RegisterGeneration(ctx context.Context, tx *sql.Tx, registration Generation
 // StageLastLink checks both attachment link families and all active file and
 // derivative holds under the file row fence. A surviving link is a successful
 // retention result: the caller may still remove its authored message. An active
-// hold returns ErrHeld. The caller rolls back, and its next pass skips the held
-// item and records the restriction. A missing registration, unknown placement
-// or mutable original is an error that must also roll back the detach.
+// hold returns ErrHeld, also when a link survives: the caller would still detach
+// the file. It rolls back, and its next pass skips the held item and records the
+// restriction. A missing registration, unknown placement or mutable original is
+// an error that must also roll back the detach. If the file row went with its
+// channel or conversation, its registered generations are still staged, and
+// ErrFileNotFound means that nothing was registered.
 func StageLastLink(ctx context.Context, tx *sql.Tx, operationID, eventID, fileID uuid.UUID) error {
 	if tx == nil {
 		return errors.New("stage erasure media last link: transaction is required")
@@ -103,19 +106,18 @@ func StageLastLink(ctx context.Context, tx *sql.Tx, operationID, eventID, fileID
 
 	var backend sql.NullString
 	var storageKey string
-	if err := tx.QueryRowContext(ctx, `SELECT storage_backend, storage_key
-        FROM media_files WHERE id = $1 FOR UPDATE`, fileID).Scan(&backend, &storageKey); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrFileNotFound
-		}
+	err := tx.QueryRowContext(ctx, `SELECT storage_backend, storage_key
+        FROM media_files WHERE id = $1 FOR UPDATE`, fileID).Scan(&backend, &storageKey)
+	gone := errors.Is(err, sql.ErrNoRows)
+	if err != nil && !gone {
 		return fmt.Errorf("lock erasure media file: %w", err)
 	}
-	if !backend.Valid || backend.String == "" || storageKey == "" {
+	if !gone && (backend.String == "" || storageKey == "") {
 		return fmt.Errorf("stage erasure media last link: %w", ErrUnprovedInventory)
 	}
 
 	var stagedBy uuid.UUID
-	err := tx.QueryRowContext(ctx, `SELECT operation_id FROM erasure_media_reclaim_states
+	err = tx.QueryRowContext(ctx, `SELECT operation_id FROM erasure_media_reclaim_states
         WHERE file_id = $1 FOR UPDATE`, fileID).Scan(&stagedBy)
 	switch {
 	case err == nil:
@@ -127,14 +129,14 @@ func StageLastLink(ctx context.Context, tx *sql.Tx, operationID, eventID, fileID
 		return fmt.Errorf("lock erasure media reclaim state: %w", err)
 	}
 
+	if err := refuseHeld(ctx, tx, fileID); err != nil {
+		return err
+	}
 	linked, err := attachmentLinked(ctx, tx, fileID)
 	if err != nil || linked {
 		return err
 	}
-	if err := lockGenerations(ctx, tx, fileID, backend.String, storageKey); err != nil {
-		return err
-	}
-	if err := refuseHeld(ctx, tx, fileID); err != nil {
+	if err := lockGenerations(ctx, tx, fileID, backend.String, storageKey, gone); err != nil {
 		return err
 	}
 	return installReclaim(ctx, tx, operationID, eventID, fileID)
@@ -178,9 +180,15 @@ func (g registeredGeneration) proved() bool {
 	}
 }
 
+// isOriginal matches the file's own object. Without its row any original counts.
+func (g registeredGeneration) isOriginal(backend, storageKey string, gone bool) bool {
+	return g.kind == "original" && (gone || g.backend == backend && g.key == storageKey)
+}
+
 // lockGenerations locks the file's whole inventory and refuses it unless every
-// row is proved and one of them is the original that media_files names.
-func lockGenerations(ctx context.Context, tx *sql.Tx, fileID uuid.UUID, backend, storageKey string) error {
+// row is proved and one of them is the original that media_files names. If that
+// row is gone, any proved original will do.
+func lockGenerations(ctx context.Context, tx *sql.Tx, fileID uuid.UUID, backend, storageKey string, gone bool) error {
 	rows, err := tx.QueryContext(ctx, `SELECT artifact_kind, storage_backend,
         storage_namespace, storage_key, immutable_generation, upload_id, finalized_at
         FROM erasure_media_generation_registry
@@ -192,25 +200,27 @@ func lockGenerations(ctx context.Context, tx *sql.Tx, fileID uuid.UUID, backend,
 	}
 	defer func() { _ = rows.Close() }()
 
-	originalProved := false
+	found, originalProved := false, false
 	for rows.Next() {
 		var g registeredGeneration
 		if err := rows.Scan(&g.kind, &g.backend, &g.namespace, &g.key, &g.immutable,
 			&g.uploadID, &g.finalized); err != nil {
 			return fmt.Errorf("scan erasure media generation inventory: %w", err)
 		}
+		found = true
 		if !g.proved() {
 			return fmt.Errorf("stage erasure media last link: %w", ErrUnprovedInventory)
 		}
-		if g.kind == "original" && g.backend == backend && g.key == storageKey {
-			originalProved = true
-		}
+		originalProved = originalProved || g.isOriginal(backend, storageKey, gone)
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("read erasure media generation inventory: %w", err)
 	}
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("close erasure media generation inventory: %w", err)
+	}
+	if gone && !found {
+		return ErrFileNotFound
 	}
 	if !originalProved {
 		return fmt.Errorf("stage erasure media last link: %w", ErrUnprovedInventory)

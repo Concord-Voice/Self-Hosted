@@ -43,6 +43,9 @@ type Witness interface {
 	Tip(ctx context.Context, deployment, generation uuid.UUID) (int64, error)
 	Register(context.Context, Event) error
 	Outcome(context.Context, Event) (Event, error)
+	// FenceAbort serializes with every writer of this slot and prevents any
+	// later commit. The request alone is never sufficient evidence for an abort.
+	FenceAbort(context.Context, Event) error
 }
 
 // Journal uses a private, pre-provisioned directory per stream generation.

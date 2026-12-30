@@ -3,7 +3,6 @@ package erasurerecovery
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasurejournal"
@@ -42,13 +41,12 @@ func (s *fixturePositions) Advance(_ context.Context, _ Binding, position Positi
 }
 
 type fixtureGate struct {
-	quarantines             int
-	transfers               int
-	released                bool
-	proof                   RecoveryProof
-	writerFenced            bool
-	finalCheckedWhileFenced bool
-	beforeTransfer          func()
+	quarantines    int
+	transfers      int
+	released       bool
+	proof          RecoveryProof
+	writerFenced   bool
+	beforeTransfer func()
 }
 
 func (g *fixtureGate) Quarantine(_ context.Context, _ Binding) error {
@@ -64,7 +62,6 @@ func (g *fixtureGate) Transfer(ctx context.Context, proof RecoveryProof, finalCh
 	}
 	g.writerFenced = true
 	defer func() { g.writerFenced = false }()
-	g.finalCheckedWhileFenced = g.writerFenced
 	if err := finalCheck(ctx); err != nil {
 		return err
 	}
@@ -92,7 +89,7 @@ type syntheticReader struct {
 
 func (c *syntheticReader) Apply(_ context.Context, input ReplayInput) error {
 	event := input.Event()
-	if event.Revision > input.Cutoff() || input.Binding().StreamGeneration != event.Generation {
+	if event.Revision > input.Binding().Cutoff || input.Binding().StreamGeneration != event.Generation {
 		return errors.New("unbound replay input")
 	}
 	if c.applied[event.ID] {
@@ -183,7 +180,9 @@ func TestVerifyAndReleaseReplaysRestrictedConsumerStateWithoutRevival(t *testing
 	}
 }
 
-func TestVerifyAndReleaseRejectsRollbackProofAndCoverageGap(t *testing.T) {
+// The gate, not the verifier, compares restore sets. Its refusal must leave the
+// target closed, and so must a gap in the stream.
+func TestVerifyAndReleaseStaysClosedAfterGateRefusalOrCoverageGap(t *testing.T) {
 	binding := recoveryBinding()
 	events, actions := recoveryEvents(binding)
 	positions := &fixturePositions{}
@@ -197,7 +196,7 @@ func TestVerifyAndReleaseRejectsRollbackProofAndCoverageGap(t *testing.T) {
 	rollback := binding
 	rollback.RestoreSet, rollback.WriterGeneration = uuid.New(), uuid.New()
 	if err := verifier.VerifyAndRelease(context.Background(), rollback); err == nil {
-		t.Fatal("rollback target reused a proof for another restore set")
+		t.Fatal("the verifier ignored the gate's refusal of another restore set")
 	}
 	if gate.released {
 		t.Fatal("rollback mismatch opened the target")
@@ -249,7 +248,7 @@ func TestVerifyAndReleaseRejectsChangedStreamBeforeWriterTransfer(t *testing.T) 
 			if !errors.Is(err, ErrCoverage) {
 				t.Fatalf("changed journal error = %v, want coverage refusal", err)
 			}
-			if gate.released || gate.transfers != 1 || !gate.finalCheckedWhileFenced || gate.writerFenced {
+			if gate.released || gate.transfers != 1 || gate.writerFenced {
 				t.Fatalf("changed journal opened or escaped its transfer fence: %+v", gate)
 			}
 		})
@@ -348,11 +347,6 @@ func TestVerifyAndReleaseRejectsUnsupportedEvent(t *testing.T) {
 	}
 }
 
-func ExampleReplayInput() {
-	fmt.Println("replay input is constructed only by the verifier")
-	// Output: replay input is constructed only by the verifier
-}
-
 func TestVerifyAndReleaseQuarantinesBeforeRejectingInvalidBinding(t *testing.T) {
 	gate := &fixtureGate{}
 	verifier := Verifier{Gate: gate}
@@ -429,7 +423,7 @@ func TestVerifiedDisposalReplaysOnlyCommittedTransitions(t *testing.T) {
 	}, obligation: events[1].ObligationID}
 	gate := &fixtureGate{}
 	v := Verifier{Journal: &fixtureJournal{events: events}, Positions: &fixturePositions{}, Gate: gate, Consumers: []Consumer{reader}}
-	if err := v.VerifyAndRelease(t.Context(), binding); err != nil || !gate.released || !gate.finalCheckedWhileFenced {
+	if err := v.VerifyAndRelease(t.Context(), binding); err != nil || !gate.released {
 		t.Fatalf("release after reconciled disposal failed: %v", err)
 	}
 }

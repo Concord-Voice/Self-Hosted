@@ -87,11 +87,12 @@ func (s *Service) Confirm(ctx context.Context, a lf.AccessIdentity, p ConfirmReq
 			return Result{}, ErrUnavailable
 		}
 	}
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
+	var tx *sql.Tx
+	commitSent := false
+	defer func() { s.Journal.Rollback(ctx, tx, reservation, commitSent) }()
+	if tx, err = s.DB.BeginTx(ctx, nil); err != nil {
 		return Result{}, ErrUnavailable
 	}
-	defer s.Journal.Rollback(ctx, tx, reservation)
 	if _, err = tx.ExecContext(ctx, `SET LOCAL lock_timeout='3s'`); err != nil {
 		return Result{}, ErrUnavailable
 	}
@@ -120,6 +121,7 @@ func (s *Service) Confirm(ctx context.Context, a lf.AccessIdentity, p ConfirmReq
     WHERE operation_id=$1 AND state='ready' AND expires_at>clock_timestamp()`, o.OperationID, digest); err != nil {
 			return Result{}, err
 		}
+		commitSent = true
 		if err = tx.Commit(); err != nil {
 			return Result{}, ErrUnavailable
 		}
@@ -152,6 +154,7 @@ func (s *Service) Confirm(ctx context.Context, a lf.AccessIdentity, p ConfirmReq
    SELECT $1,kind,'admission' FROM unnest(ARRAY['replay','access_revoked','activity_cleanup','provider_cleanup']) AS kind`, o.OperationID); err != nil {
 		return Result{}, ErrUnavailable
 	}
+	commitSent = true
 	if err = tx.Commit(); err != nil {
 		return Result{}, ErrUnavailable
 	}

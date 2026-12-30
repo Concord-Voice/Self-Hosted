@@ -29,13 +29,17 @@ choice from a legacy request or a missing decision.
   A private conversation requires its own reviewed retirement decision.
 - The content worker processes one item per transaction. An unresolved hold
   excludes that item from normal reads. Other eligible items continue. A
-  restricted job waits for release. Finalization requires all content receipts,
-  the original generation and no outstanding account blockers. The receipt
+  restricted job resumes when an item is free of every hold, including the holds
+  of other operations. Finalization requires all content receipts, the original
+  generation and no outstanding account blockers. An attachment that was deleted
+  earlier blocks it until the storage sweep confirms the deletion. The receipt
   distinguishes active completion from delivery and physical disposal.
 - The journal records an explicit action and prior operation position. A
   reservation alone authorizes no work. The journal persists an outcome
   only after the witness confirms the same event. An explicit writer fence
-  is required to resolve an abort. Neither a rollback notification nor a
+  is required to resolve an abort. A worker requests that fence whenever it
+  stops before it sends the commit. After a sent commit, only the witness can
+  settle the position. Neither a rollback notification nor a
   local outcome file proves the result. A missing outcome, stream gap or
   conflicting identity blocks replay. The file checkpoint adapter assumes
   one fenced writer with a private directory outside the restore set.
@@ -46,9 +50,13 @@ choice from a legacy request or a missing decision.
   A new attempt needs a higher token. The backlog reports counts, the oldest
   outstanding time and failure classes. No production upload path provisions
   that inventory. Deleting a server, channel, conversation or account still
-  removes the file row. The registered generation and its obligation stay.
+  removes the file row. The registered generation and its obligation stay. If
+  the row goes first, the content worker still stages the registered object.
+  Before any upload path registers generations, define when a registry row for
+  an absent object is removed. Nothing removes one today.
 - A hold must name a target that still exists. Placement waits for work already
-  running on that target and fails if the target is gone. A release always works.
+  running on that target. It fails if the target is gone, or if the file or
+  derivative is already staged for reclaim. A release always works.
 
 Keep the feature disabled until cross-version readers, provider receipts,
 complete writer coverage and an independently witnessed restore are proved.
@@ -120,6 +128,7 @@ return `503`. Check `/status` before preparing or confirming again.
 | Ordinary and voice-linked channels | Include the server, both sides of a link, membership and key epochs. Incomplete initial distribution blocks admission. | Remove server membership and fence sibling channels together. Record cache invalidation and replay work. |
 | Direct and group conversations | Check creator, participants and current epoch. Hidden or cleared history still has participants. | Remove the departing participant's grants, pending requests and voice participation. Clear a departing creator without promoting anyone. One remaining peer has read-only history. |
 | Personal DM | Require affirmative retirement approval for that specific proven personal context. | Record a separate retirement obligation for the content worker. |
+| Open seat, server boost slot, enrolled account key or stored feedback screenshot | End or remove it, then obtain a new preview. Confirmation repeats the check. | None. The preview reports `account-obligation` and offers no action. |
 | Empty, last-member shared or ambiguous former-creator context | Require verified help. | Never promote, delete or add members to make admission possible. |
 
 Preparation stages a repeatable-read candidate outside the final user lock.
@@ -240,7 +249,10 @@ item audience limits or viewers (290), and detached authors or uploaders (289).
 A refusal changes nothing but leaves the previous version marked dirty. Confirm
 that the objects of the refused migration still exist, then force the version
 back to that migration's own number, for example 293 after a refused 293 down.
-See [backup and restore](selfhost-backup-restore.md) for the general procedure.
+A failed upgrade leaves its own number dirty with nothing applied. Confirm that
+its objects are absent, force the number before it, then migrate again.
+These steps need `cmd/migrate` from a source tree. A self-host install has no
+supported in-place downgrade. See [the 000211 steps](selfhost-backup-restore.md#migration-000211-voice-any-rank-permissions).
 
 If any of that state, tracking, operations, departed creators or read-only
 conversations exist, keep compatible readers, jobs, schema and replay protection. Close intake,

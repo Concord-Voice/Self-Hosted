@@ -29,13 +29,14 @@ func lockHistoryAccount(ctx context.Context, tx *sql.Tx, id uuid.UUID) error {
 	err = tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT FROM presence_active_pending_plans WHERE user_id=$1)
  OR EXISTS(SELECT FROM voice_participants WHERE user_id=$1)
- OR EXISTS(SELECT FROM dm_voice_participants WHERE user_id=$1)
- OR EXISTS(SELECT FROM subscription_seats WHERE payer_user_id=$1 OR holder_user_id=$1)
- OR EXISTS(SELECT FROM bundle_boost_slots WHERE owner_user_id=$1)
- OR EXISTS(SELECT FROM account_key_bindings WHERE user_id=$1)
- OR EXISTS(SELECT FROM feedback_screenshot_uploads WHERE user_id=$1 AND put_completed)`, id).Scan(&pending)
+ OR EXISTS(SELECT FROM dm_voice_participants WHERE user_id=$1)`, id).Scan(&pending)
 	if err != nil {
 		return eh.ErrUnavailable
+	}
+	if !pending {
+		if pending, err = eh.AccountObligations(ctx, tx, id); err != nil {
+			return err
+		}
 	}
 	if pending {
 		return eh.ErrConflict
@@ -54,11 +55,13 @@ func removeHistoryAccount(ctx context.Context, tx *sql.Tx, id uuid.UUID) error {
 		return err
 	}
 	// Every surviving shared object must already have independent attribution.
-	// Only a profile object covered by the account profile reclaimer may remain.
+	// Only a profile object covered by the account profile reclaimer may remain,
+	// or an attachment row whose object the storage sweep confirmed deleted.
 	var residual bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM media_files f WHERE f.uploader_id=$1 AND (
- f.media_tier<>1 OR f.deleted_at IS NULL OR
- NOT EXISTS(SELECT FROM tier1_erasure_delete_obligations ob WHERE ob.storage_key=f.storage_key)
+ f.deleted_at IS NULL OR
+ (f.media_tier<>1 AND f.blob_reaped_at IS NULL) OR
+ (f.media_tier=1 AND NOT EXISTS(SELECT FROM tier1_erasure_delete_obligations ob WHERE ob.storage_key=f.storage_key))
  OR EXISTS(SELECT FROM message_attachments a WHERE a.file_id=f.id)
  OR EXISTS(SELECT FROM dm_message_attachments a WHERE a.file_id=f.id)))`, id).Scan(&residual); err != nil {
 		return eh.ErrUnavailable
