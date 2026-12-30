@@ -365,3 +365,27 @@ func TestSelectFragment(t *testing.T) {
 	require.NoError(t, db.QueryRow(query, userID).Scan(&status))
 	assert.Equal(t, string(keystatus.Active), status)
 }
+
+func TestRefuseIfPendingTx(t *testing.T) {
+	runtime, owner := ksSetup(t)
+	check := func(userID uuid.UUID) error {
+		tx, err := runtime.BeginTx(t.Context(), nil)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+		return keystatus.RefuseIfPendingTx(t.Context(), tx, userID.String())
+	}
+	require.NoError(t, check(testdb.CreateUser(t, owner)), "no binding")
+	for _, status := range ksStatuses {
+		userID := testdb.CreateUser(t, owner)
+		ksInsertBinding(t, owner, userID, status)
+		if status == keystatus.Pending {
+			require.ErrorIs(t, check(userID), keystatus.ErrPending)
+		} else {
+			require.NoError(t, check(userID), status)
+		}
+	}
+	tx, err := runtime.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	require.NoError(t, tx.Rollback())
+	require.ErrorIs(t, keystatus.RefuseIfPendingTx(t.Context(), tx, uuid.NewString()), sql.ErrTxDone)
+}

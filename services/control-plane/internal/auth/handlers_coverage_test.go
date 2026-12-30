@@ -3,6 +3,7 @@ package auth_test
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -1116,9 +1117,11 @@ func TestRecoveryVerifyCodeMaxAttempts(t *testing.T) {
 func TestRecoveryVerifyCodeWithRecoveryKey(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "verifyreckey")
+	accountKey, err := x509.MarshalPKIXPublicKey(&ts.GiveAccountKey(t, user.ID).PublicKey)
+	require.NoError(t, err)
 
 	// Insert recovery key data for the user
-	_, err := ts.DB.Exec(
+	_, err = ts.DB.Exec(
 		`INSERT INTO user_recovery_keys (user_id, recovery_wrapped_private_key, recovery_key_salt, recovery_wrapped_prefs_key, recovery_prefs_key_salt)
 		 VALUES ($1, $2, $3, $4, $5)`,
 		user.ID, []byte("wrapped-key"), []byte("salt"), []byte("prefs-key"), []byte("prefs-salt"),
@@ -1146,6 +1149,7 @@ func TestRecoveryVerifyCodeWithRecoveryKey(t *testing.T) {
 	var body map[string]interface{}
 	testhelpers.ParseJSON(t, w, &body)
 	assert.Equal(t, true, body["has_recovery_key"])
+	assert.Equal(t, base64.StdEncoding.EncodeToString(accountKey), body["public_key"])
 	assert.NotEmpty(t, body["recovery_wrapped_private_key"])
 	assert.NotEmpty(t, body["recovery_key_salt"])
 	assert.NotEmpty(t, body["recovery_wrapped_prefs_key"])

@@ -772,10 +772,11 @@ func requireStepUpBudgetWired(log *logger.Logger, u *users.Handler) {
 // permission invalidator (#3453) or no permission-change notifier (#3456).
 //
 // The handler treats a nil invalidator as a no-op, so an unwired one fails
-// OPEN, and silently: a member who removes their last inline factor keeps
-// their cached dangerous permissions on every enforcing server until the cache
-// TTL expires. An unwired notifier is silent too: the desktop never learns to
-// re-read, so it shows controls the mask has removed until the user navigates.
+// OPEN, and silently: a member who lost their last inline factor (D1 refuses
+// that today) would keep their cached dangerous permissions on every enforcing
+// server until the cache TTL expires, and one who enrolls would stay masked. An
+// unwired notifier is silent too: the desktop never learns to re-read, so it
+// shows controls the mask has removed until the user navigates.
 // Boot is where either should surface. It interrogates the HANDLER, never the
 // resolver or hub value, for the reason requirePresenceRecheckWired gives:
 // rbac.NewResolver never returns nil, so checking that value could not see a
@@ -1346,7 +1347,6 @@ func NewRouter(
 	}
 	authHandler.SetServiceInvites(serviceInvitesSvc)
 	mfaHandler.SetCredFence(credFence)
-	mfaHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)
 	authHandler.SetKeyRevocationBroadcaster(websocket.KeyRevocationBroadcaster(hub))
 	authHandler.SetInitialDistributorChecker(rbacResolver.CanDistributeChannelKeyTx)
 	// Wire cross-references (breaks circular init dependency)
@@ -1356,6 +1356,10 @@ func NewRouter(
 	authHandler.SetDefaultMethodReader(stepup.DefaultMethodReader(db))
 	mfaHandler.SetLoginCompleter(authHandler)
 	mfaHandler.SetRecoveryCompleter(authHandler)
+	mfaHandler.SetTokenPairIssuer(authHandler)
+	if hub != nil {
+		mfaHandler.SetFamilyCloser(hub)
+	}
 	// A committed factor change bumps the user's permission generation (#3453):
 	// the MFA mask reads P1, so a cached value would otherwise outlive it. It
 	// then tells the user's own clients to re-read (#3456).
@@ -1372,6 +1376,7 @@ func NewRouter(
 	usersHandler.SetInstanceType(cfg.InstanceType)
 	usersHandler.SetRedis(redis)
 	usersHandler.SetPasswordVerifier(authHandler)
+	usersHandler.SetCredentialServer(authHandler)
 	usersHandler.SetTier1ErasureWake(dependencies.Tier1ErasureWake)
 	usersHandler.SetAuthorityEnroller(dependencies.AuthorityEnroller)
 	requireStepUpBudgetWired(log, usersHandler)
@@ -1832,6 +1837,17 @@ func NewRouter(
 			authRoutes.POST("/login",
 				middleware.RateLimitByIPFailClosed(redis, authFlowTestRateLimit(10), 15*time.Minute),
 				authHandler.Login,
+			)
+
+			// The settings an app needs before a sign-in without the password.
+			authRoutes.POST("/credential-settings",
+				middleware.RateLimitByIPFailClosed(redis, authFlowTestRateLimit(10), 15*time.Minute),
+				authHandler.CredentialSettings,
+			)
+			// The ticket and its proof authorize the upgrade.
+			authRoutes.POST("/credential-upgrade",
+				middleware.RateLimitByIPFailClosed(redis, authFlowTestRateLimit(10), 15*time.Minute),
+				usersHandler.CredentialUpgrade,
 			)
 
 			// Refresh: 30 attempts per minute (normal usage, but prevent abuse)
@@ -2744,6 +2760,13 @@ func NewRouter(
 				// fail-open per-route limiter.
 				userRoutes.POST("/me/keys/reveal",
 					append(stepUpPasswordRouteGuards(redis), usersHandler.RevealMyKeys)...,
+				)
+
+				// A ticket for the credential upgrade of a signed-in account.
+				// The legacy proof is a password guess, so it takes the
+				// step-up mint guards.
+				userRoutes.POST("/me/credential-upgrade/ticket",
+					append(stepUpPasswordRouteGuards(redis), usersHandler.CredentialUpgradeTicket)...,
 				)
 
 				// Replace E2EE keys (for key recovery)

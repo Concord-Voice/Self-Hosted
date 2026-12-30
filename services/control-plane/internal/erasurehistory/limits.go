@@ -10,7 +10,7 @@ import (
 // PreserveLimits installs the item-only representation before the evidence
 // custodian may retire an operation. It never authorizes evidence destruction.
 // The maintenance transaction briefly fences overlapping grant changes. Departure
-// and key loss subsequently narrow both representations via migration 290.
+// and key loss subsequently narrow both representations via migration 291.
 func (s *Service) PreserveLimits(ctx context.Context, op uuid.UUID) error {
 	return s.coveredMutation(ctx, op, "restriction", func(tx *sql.Tx) error {
 		if err := fenceReaders(ctx, tx, op); err != nil {

@@ -128,6 +128,10 @@ type Handler struct {
 	graphPresence     presencecapture.GraphPresenceCapture
 	voiceNSFWEnforcer VoiceNSFWEnforcer
 
+	// credentials backs the credential upgrade routes with the server's
+	// credential keys and the sign-in lockout. Nil refuses (500).
+	credentials *auth.Handler
+
 	// authorityEnroller backs the key enrollment routes. Nil answers 404.
 	authorityEnroller AuthorityEnroller
 }
@@ -162,6 +166,11 @@ func NewHandler(db *sql.DB, log *logger.Logger, hub *websocket.Hub, mfaVerifier 
 // SetInstanceType injects deployment policy before the handler serves requests.
 func (h *Handler) SetInstanceType(instanceType string) {
 	h.instanceType = config.NormalizeInstanceType(instanceType)
+}
+
+// SetCredentialServer wires what the credential upgrade routes share with sign-in.
+func (h *Handler) SetCredentialServer(a *auth.Handler) {
+	h.credentials = a
 }
 
 // SetPasswordVerifier wires the lockout-sharing verifier the password routes use.
@@ -534,14 +543,27 @@ func (h *Handler) RevealMyKeys(c *gin.Context) {
 	// The shared verifier applies the email-keyed lockout /login uses, so a
 	// stolen session cannot keep guessing here while /login is locked.
 	_, err = h.passwords.VerifyPassword(c.Request.Context(), uid, req.CurrentPassword)
-	switch {
-	case err == nil:
+	if err == nil {
 		h.writeMyKeys(c, userID)
+		return
+	}
+	if !h.refuseWrongSecret(c, err, securityevent.AuthPassword) {
+		// err is deliberately not logged: a hash decode failure can embed the
+		// hash (observability.md principle 1).
+		h.log.Error("Key reveal password verification failed", "failure_class", failureClassRevealVerify)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyPassword})
+	}
+}
+
+// refuseWrongSecret answers a signed-in request whose password or legacy proof
+// is wrong or locked, and reports whether it did.
+func (h *Handler) refuseWrongSecret(c *gin.Context, err error, method securityevent.AuthMethod) bool {
+	switch {
 	case errors.Is(err, auth.ErrAccountLocked):
 		middleware.MarkNightwatchVerdict(c, middleware.NightwatchVerdict{
 			EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied,
 			Severity: securityevent.SeverityHigh, Reason: securityevent.ReasonAccountLocked,
-			AuthMethod: securityevent.AuthPassword,
+			AuthMethod: method,
 		})
 		c.JSON(http.StatusLocked, gin.H{"error": stepup.ErrMsgStepUpLocked, "code": errCodeAccountLocked})
 	case errors.Is(err, auth.ErrInvalidCredentials):
@@ -549,18 +571,16 @@ func (h *Handler) RevealMyKeys(c *gin.Context) {
 		middleware.MarkNightwatchVerdict(c, middleware.NightwatchVerdict{
 			EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeDenied,
 			Severity: securityevent.SeverityMedium, Reason: securityevent.ReasonInvalidCredentials,
-			AuthMethod: securityevent.AuthPassword,
+			AuthMethod: method,
 		})
 		if !middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig()) {
-			return
+			return true
 		}
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgCurrentPasswordIncorrect, "code": errCodeInvalidCurrentPassword})
 	default:
-		// err is deliberately not logged: a hash decode failure can embed the
-		// hash (observability.md principle 1).
-		h.log.Error("Key reveal password verification failed", "failure_class", failureClassRevealVerify)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedVerifyPassword})
+		return false
 	}
+	return true
 }
 
 const errMsgFailedFetchKeys = "Failed to fetch encryption keys"
@@ -1962,8 +1982,11 @@ func (h *Handler) verifyCurrentPassword(userID interface{}, currentPassword, fai
 // the one route verifyStepUpWithLockedUser is guarding. Clients branch on the
 // `error` field, never on this text.
 func mfaRequiredMessage(purpose stepup.Purpose) string {
-	if purpose == stepup.PurposeE2EEKeyReset {
+	switch purpose {
+	case stepup.PurposeE2EEKeyReset:
 		return "MFA verification required to replace encryption keys"
+	case stepup.PurposeCredentialUpgrade:
+		return "MFA verification required to upgrade your account"
 	}
 	return "MFA verification required to change password"
 }
@@ -2464,6 +2487,12 @@ func (h *Handler) respondChangePasswordError(c *gin.Context, err error) {
 		c.JSON(reauthErr.status, reauthErr.body)
 		return
 	}
+	h.respondCredentialWriteError(c, err, errMsgFailedChangePassword)
+}
+
+// respondCredentialWriteError answers the failures that the password change and
+// the credential upgrade share.
+func (h *Handler) respondCredentialWriteError(c *gin.Context, err error, failMsg string) {
 	if auth.WriteCredentialError(c, err) {
 		return
 	}
@@ -2492,11 +2521,11 @@ func (h *Handler) respondChangePasswordError(c *gin.Context, err error) {
 		return
 	}
 	if errors.Is(err, loginfamily.ErrUnavailable) {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": errMsgFailedChangePassword})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": failMsg})
 		return
 	}
-	h.log.Error(errMsgFailedChangePassword, "error", err)
-	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedChangePassword})
+	h.log.Error(failMsg, "error", err)
+	c.JSON(http.StatusInternalServerError, gin.H{"error": failMsg})
 }
 
 // ChangePassword changes the current user's password and re-wraps E2EE keys
