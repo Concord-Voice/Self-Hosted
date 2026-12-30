@@ -99,7 +99,7 @@ func TestCanonicalBytes_RejectsBadCanonicalVersion(t *testing.T) {
 func TestComputeAssuranceSubHash_MatchesDesktop50Vector(t *testing.T) {
 	// Pinned domain-separated hash contract shared with Desktop#50 subjectHash.ts:
 	// SHA-256("concord-age-assurance-sub/v1:apple:sub-123").
-	const want = "2b9df44d6247cd5b958fdf52089a68bc824e6bc03acce3f8b2adb69cdba58b1a"
+	const want = "2b9df44d6247cd5b958fdf52089a68bc824e6bc03acce3f8b2adb69cdba58b1a" // pragma: allowlist secret
 	got := ComputeAssuranceSubHash("apple", "sub-123")
 	assert.Equal(t, want, got)
 	assert.NotEqual(t, got, ComputeAssuranceSubHash("google", "sub-123"))
@@ -151,16 +151,16 @@ func TestValidate_RejectsBadFields(t *testing.T) {
 
 func TestValidateV2_RejectsBadFields(t *testing.T) {
 	cases := map[string]func(*Claim){
-		"unknown source":            func(c *Claim) { c.ObligationSources = []string{"gps"} },
-		"duplicate source":          func(c *Claim) { c.ObligationSources = []string{"sso", "sso"} },
-		"too many sources":          func(c *Claim) { c.ObligationSources = []string{"a", "b", "c", "d", "e", "f", "g", "h"} },
-		"bad confidence":            func(c *Claim) { c.Confidence = "extreme" },
-		"bad claim_kind":            func(c *Claim) { c.ClaimKind = "magic" },
-		"bad provider":              func(c *Claim) { c.AssuranceProvider = "meta" },
-		"bad assured_date format":   func(c *Claim) { c.AssuredDate = "2026-12-28T12:00:00+00:00" },
-		"impossible calendar date":  func(c *Claim) { c.AssuredDate = "2026-02-30T00:00:00Z" },
-		"bad sub_hash":              func(c *Claim) { c.AssuranceSubHash = "not-hex" },
-		"attestation_date leaked":   func(c *Claim) { c.AttestationDate = "2026-12-28T12:00:00Z" },
+		"unknown source":           func(c *Claim) { c.ObligationSources = []string{"gps"} },
+		"duplicate source":         func(c *Claim) { c.ObligationSources = []string{"sso", "sso"} },
+		"too many sources":         func(c *Claim) { c.ObligationSources = []string{"a", "b", "c", "d", "e", "f", "g", "h"} },
+		"bad confidence":           func(c *Claim) { c.Confidence = "extreme" },
+		"bad claim_kind":           func(c *Claim) { c.ClaimKind = "magic" },
+		"bad provider":             func(c *Claim) { c.AssuranceProvider = "meta" },
+		"bad assured_date format":  func(c *Claim) { c.AssuredDate = "2026-12-28T12:00:00+00:00" },
+		"impossible calendar date": func(c *Claim) { c.AssuredDate = "2026-02-30T00:00:00Z" },
+		"bad sub_hash":             func(c *Claim) { c.AssuranceSubHash = "not-hex" },
+		"attestation_date leaked":  func(c *Claim) { c.AttestationDate = "2026-12-28T12:00:00Z" },
 	}
 	for name, mut := range cases {
 		t.Run(name, func(t *testing.T) {
