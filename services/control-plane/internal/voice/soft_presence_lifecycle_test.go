@@ -708,21 +708,18 @@ func TestDMVoiceSoftPresenceActivePeerVsLastPeerTermination(t *testing.T) {
 	assert.Equal(t, http.StatusOK, ringResp.Code, "re-ringing DM after room_empty must not hit 409 Conflict")
 }
 
-// clearRecordingHub records the clear plans it passes on to the real hub. The hub
-// may close a viewer's socket without the clear frame when another write is in
-// flight, so the plan is where a test can assert who is told, without a race.
+// clearRecordingHub records the clear plans it passes on to the real hub, so a
+// test can assert who is told without a connected viewer.
 type clearRecordingHub struct {
 	*concordws.Hub
 	clears []presence.DeliveryPlan
 }
 
-func (h *clearRecordingHub) DeliverRichPresenceClearsThenDisconnect(
-	ctx context.Context,
-	plans []presence.DeliveryPlan,
-	recipients map[uuid.UUID]bool,
-) error {
-	h.clears = append(h.clears, plans...)
-	return h.Hub.DeliverRichPresenceClearsThenDisconnect(ctx, plans, recipients)
+func (h *clearRecordingHub) DeliverRichPresence(ctx context.Context, plan presence.DeliveryPlan) error {
+	if len(plan.UpdateRecipients) == 0 {
+		h.clears = append(h.clears, plan)
+	}
+	return h.Hub.DeliverRichPresence(ctx, plan)
 }
 
 func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.T) {
@@ -760,11 +757,8 @@ func TestDMVoiceSoftPresenceClearsRichPresenceAndRefreshesGroupPeers(t *testing.
 		true,
 	))
 
-	// No participant is connected before Peer A drops. Clearing Peer A closes every
-	// viewer's socket, and a participant whose last socket closes goes offline,
-	// which hides that participant's own Rich Presence in the background. That
-	// would race the assertions on Peer B below. The clear is asserted on its
-	// delivery plan instead.
+	// No participant is connected before Peer A drops, so the clear is asserted on
+	// its delivery plan.
 	base := time.Now().UTC().Truncate(time.Microsecond).Add(-10 * time.Second)
 	for idx, u := range []testhelpers.TestUser{peerA, peerB, peerC} {
 		sub.HandleJoined(mustJSON(t, map[string]interface{}{
@@ -1385,8 +1379,7 @@ func TestTwoReplicaHubsConvergeSoftDisconnectBroadcasts(t *testing.T) {
 
 	// Also verify 2-replica server heartbeat reclaim replay preserves reclaimed=true
 	// and lifecycleEventAt so the losing replica emits joined(reclaimed=true) to its local Hub.
-	// Reconnect fresh server WS observers because ClearServerVoice in step 1 closes
-	// Rich Presence viewers via DeliverRichPresenceClearsThenDisconnect.
+	// Fresh observers start from a settled roster.
 	srvWinnerConn := connectSoftPresenceWSClient(t, ts, owner, true)
 	srvLoserConn := connectSoftPresenceReplicaWSClient(t, ts, replicaURL, owner)
 	require.NoError(t, srvWinnerConn.WriteJSON(map[string]interface{}{

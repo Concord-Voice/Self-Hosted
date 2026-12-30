@@ -54,7 +54,8 @@ func TestActivityService_ClearAuthorizesOldStateBeforeMutation(t *testing.T) {
 	assert.Empty(t, delivery.plans[0].UpdateRecipients)
 }
 
-func TestActivityService_ClearUsesWriterOrderedReconnect(t *testing.T) {
+// Someone leaving a call must not close the sockets of the people who stay in it.
+func TestActivityService_ClearKeepsViewersConnected(t *testing.T) {
 	service, _, _, delivery, _ := newActivityServiceFixture(CategoryServerVoice)
 	ordered := &activityServiceClearThenDisconnectStub{activityServiceDeliveryStub: delivery}
 	service.delivery = ordered
@@ -63,29 +64,25 @@ func TestActivityService_ClearUsesWriterOrderedReconnect(t *testing.T) {
 		context.Background(), activityServiceSender, serverActivityScope(),
 		func(context.Context) (bool, error) { return true, nil },
 	))
-	require.Len(t, ordered.clearThenDisconnectPlans, 1)
-	assert.Equal(t, map[uuid.UUID]bool{activityServiceViewer: true}, ordered.clearThenDisconnectPlans[0].ClearRecipients)
-	assert.Empty(t, delivery.plans)
+	require.Len(t, delivery.plans, 1)
+	assert.Equal(t, map[uuid.UUID]bool{activityServiceViewer: true}, delivery.plans[0].ClearRecipients)
+	assert.Empty(t, ordered.clearThenDisconnectPlans)
+	assert.Empty(t, delivery.disconnects)
+	assert.Zero(t, delivery.disconnectAllCalls)
 }
 
-func TestActivityService_ClearOrderedReconnectFailureDisconnectsAudience(t *testing.T) {
+func TestActivityService_ClearDeliveryFailureDisconnectsAudience(t *testing.T) {
 	service, _, _, delivery, _ := newActivityServiceFixture(CategoryServerVoice)
-	orderedErr := errors.New("forced ordered reconnect failure")
-	ordered := &activityServiceClearThenDisconnectStub{
-		activityServiceDeliveryStub: delivery,
-		clearThenDisconnectErr:      orderedErr,
-	}
-	service.delivery = ordered
-	disconnectErr := errors.New("forced ordered reconnect fallback failure")
-	delivery.disconnectErr = disconnectErr
+	delivery.deliverErr = errors.New("forced clear delivery failure")
+	delivery.disconnectErr = errors.New("forced disconnect failure")
 
 	err := service.ClearServerVoice(
 		context.Background(), activityServiceSender, serverActivityScope(),
 		func(context.Context) (bool, error) { return true, nil },
 	)
 
-	assert.ErrorIs(t, err, orderedErr)
-	assert.ErrorIs(t, err, disconnectErr)
+	assert.ErrorIs(t, err, delivery.deliverErr)
+	assert.ErrorIs(t, err, delivery.disconnectErr)
 	assert.Equal(t, []map[uuid.UUID]bool{{activityServiceViewer: true}}, delivery.disconnects)
 }
 
