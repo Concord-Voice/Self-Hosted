@@ -92,6 +92,11 @@ type CallEventRow struct {
 
 // Message builds the dm_call_event frame for a conversation's participants.
 func (r *CallEventRow) Message(convID uuid.UUID) websocket.OutgoingMessage {
+	expiresAt := r.ExpiresAt
+	if expiresAt != nil {
+		utc := expiresAt.UTC()
+		expiresAt = &utc
+	}
 	return websocket.OutgoingMessage{
 		Type: dmCallEventType,
 		Data: map[string]any{
@@ -99,7 +104,7 @@ func (r *CallEventRow) Message(convID uuid.UUID) websocket.OutgoingMessage {
 			"message_id":         r.MessageID.String(),
 			"created_at":         r.CreatedAt.UTC(),
 			"call_event_payload": r.Payload,
-			"expires_at":         r.ExpiresAt,
+			"expires_at":         expiresAt,
 		},
 	}
 }

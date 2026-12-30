@@ -7081,14 +7081,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
-          description: A bounded backfill may leave a durable marker, or any Start commit error may return a candidate ExpirationPolicy that was not persisted, including new_only and leave_pending. Re-fetch the chat policy; resume only when the fetched policy has backfill_pending true at the matching revision. If the step-up check could not run, the body is the one that DeleteSoftLockUnavailable describes, and the policy is unchanged.
+          description: A bounded backfill may leave a durable marker, or any Start commit error may return a candidate ExpirationPolicy that was not persisted, including new_only and leave_pending. Re-fetch the chat policy; resume only when the fetched policy has backfill_pending true at the matching revision. The step-up check adds two more 503s. Either its attempt budget is unreachable (`step_up_budget_unavailable` is true), or a backup code could not be checked yet (`verification_busy` is true, with `Retry-After` 1). The policy is unchanged for both.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying a busy check (1). Absent on the other bodies.
+              schema:
+                type: integer
+                example: 1
           content:
             application/json:
               schema:
                 anyOf:
                 - $ref: '#/components/schemas/ExpirationPolicy'
                 - $ref: '#/components/schemas/StepUpBudgetUnavailableError'
-                - $ref: '#/components/schemas/LockConflictError'
                 - $ref: '#/components/schemas/VerificationBusyError'
                 - $ref: '#/components/schemas/Error'
   /dm/conversations/{id}/keys:

@@ -3777,7 +3777,7 @@ func (h *Handler) liveDMCallEvent(
 		return nil, h.markedDMRingEnded(ctx, convUUID)
 	}
 	if lease.RingID == uuid.Nil {
-		return nil, true
+		return nil, h.markedDMRingEnded(ctx, convUUID)
 	}
 	if !lease.Promoted || len(participants) == 0 {
 		return nil, false

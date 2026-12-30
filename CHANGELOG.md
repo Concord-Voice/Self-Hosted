@@ -73,7 +73,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
-- **Direct messages:** A finished call's live event now carries its expiration time, so an app can remove the call line together with other expired messages. The server also no longer reports a call as ringing while it is ending, or as over while another server process may still be ringing it during an update.
+- **Direct messages:** The event for a finished call now includes the time its history line expires, so an app can remove that line together with other expired messages. An app that opens a conversation is no longer told that a call is still ringing while it is ending, or that no call is ringing while another server process may still be ringing it during an update.
 - **Host Agent** can start its audit log on Ubuntu systems where the syslog group can write to `/var/log`. Existing trusted audit records and the backup interval survive upgrades.
 - **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
 - **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.

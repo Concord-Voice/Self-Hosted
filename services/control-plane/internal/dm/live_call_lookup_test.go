@@ -2,6 +2,7 @@ package dm
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -32,6 +33,11 @@ func TestLiveDMCallEvent_EndingRingIsNotLive(t *testing.T) {
 	assert.Nil(t, event)
 
 	ring.rollbackTerminate()
+	ring.mu.Lock()
+	_, known = h.liveDMCallEvent(context.Background(), convID.String(), nil)
+	ring.mu.Unlock()
+	assert.False(t, known, "a transition in progress must not block the read")
+
 	_, known = h.liveDMCallEvent(context.Background(), convID.String(), nil)
 	assert.True(t, known, "an end that did not commit leaves the ring live")
 }
@@ -65,6 +71,13 @@ func TestLiveDMCallEvent_RingPendingInAnotherProcess(t *testing.T) {
 	assert.False(t, known, "the marker means a ring may be pending elsewhere")
 	assert.Nil(t, event)
 
+	require.NoError(t, RefreshDMVoiceCallLease(ctx, h.redis, VoiceCallLease{
+		ConversationID: convUUID, CallID: uuid.New(), CallerUserID: callerID,
+	}, time.Minute, true))
+	_, known = h.liveDMCallEvent(ctx, convID, nil)
+	assert.False(t, known, "a direct join here does not end a ring that is pending elsewhere")
+	require.NoError(t, h.redis.Del(ctx, dmVoiceCallLeaseKey(convUUID)).Err())
+
 	now := time.Now().UTC()
 	require.NoError(t, h.insertCallEvent(ctx, convUUID, CallEventPayload{
 		RingID: ringID, CallerUserID: callerID, ParticipantUserIDs: []uuid.UUID{callerID},
@@ -79,8 +92,10 @@ func TestLiveDMCallEvent_RingPendingInAnotherProcess(t *testing.T) {
 	assert.False(t, known, "an unreadable marker is not proof")
 
 	require.NoError(t, MarkDMPendingVoiceCall(ctx, h.redis, convUUID, ringID))
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	_, known = h.liveDMCallEvent(canceled, convID, nil)
-	assert.False(t, known)
+	closedDB, err := sql.Open("postgres", "")
+	require.NoError(t, err)
+	require.NoError(t, closedDB.Close())
+	h.db = closedDB
+	_, known = h.liveDMCallEvent(ctx, convID, nil)
+	assert.False(t, known, "a failed row lookup is not proof")
 }

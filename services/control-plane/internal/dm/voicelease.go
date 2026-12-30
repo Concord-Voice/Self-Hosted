@@ -25,7 +25,8 @@ const (
 	// DMVoiceCallLeaseTTL allows three missed 30-second media-room heartbeats to
 	// bound stale state without expiring a live call during a brief reconnect.
 	DMVoiceCallLeaseTTL = 90 * time.Second
-	// DMPendingVoiceCallTTL is a bounded shared retirement fence. A process
+	// DMPendingVoiceCallTTL bounds the shared retirement fence, and how long a
+	// marker without a stored row keeps call_event unknown. A process
 	// paused for two minutes can lose this marker; RingStartedAt then prevents
 	// ordinary stale publication, but closing the remaining scheduling window
 	// would require a durable ring protocol.
@@ -430,9 +431,11 @@ func boolToRedisFlag(value bool) string {
 	return "0"
 }
 
-// MarkDMPendingVoiceCall fences retirement while a ring is being published.
-// The marker is intentionally allowed to expire: an abandoned marker only
-// defers retirement, while a live ring must not lose its parent conversation.
+// MarkDMPendingVoiceCall fences retirement while a ring is being published, and
+// tells other processes that a ring may be pending (see markedDMRingEnded). The
+// marker is intentionally allowed to expire: until then an abandoned marker
+// defers retirement and keeps call_event out of the participants response, while
+// a live ring must not lose its parent conversation.
 func MarkDMPendingVoiceCall(
 	ctx context.Context,
 	client *redis.Client,
