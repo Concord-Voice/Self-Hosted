@@ -266,13 +266,12 @@ func TestSubmit_BugReport_AssemblesIssueShape(t *testing.T) {
 	// The body carries the non-reversible reporter token, never the raw ID.
 	assert.NotContains(t, call.Body, "user-42", "raw user ID must not appear in the body")
 	assert.Contains(t, call.Body, "**Reported by:** report `"+DeriveCorrelationToken(testCorrKey, "user-42")+"`")
-	// Metadata values are wrapped in inline code spans (post-#1547 Fix 2/4/5).
-	assert.Contains(t, call.Body, "**App Version:** `0.1.60`")
-	assert.Contains(t, call.Body, "**Platform:** `darwin`")
+	// Metadata values are wrapped in space-padded inline code spans inside Client details list items.
+	assert.Contains(t, call.Body, "## Client details\n\n- **App Version:** ` 0.1.60 `\n- **Platform:** ` darwin `")
 	assert.Contains(t, call.Body, "## Description")
 	assert.Contains(t, call.Body, "Steps to reproduce")
 	assert.Contains(t, call.Body, "## Diagnostics")
-	assert.Contains(t, call.Body, "`Apple` / `M1 Pro`")
+	assert.Contains(t, call.Body, "- **GPU:** ` Apple ` / ` M1 Pro `")
 	// Display dimensions are not user free-text — rendered raw, not fenced.
 	assert.Contains(t, call.Body, "3024x1964")
 	assert.Contains(t, call.Body, "Recent logs (sanitized)")
@@ -298,7 +297,7 @@ func TestSubmit_FeatureRequest_AssemblesIssueShape(t *testing.T) {
 	// The body carries the non-reversible reporter token, never the raw ID.
 	assert.NotContains(t, call.Body, "user-9", "raw user ID must not appear in the body")
 	assert.Contains(t, call.Body, "**Requested by:** report `"+DeriveCorrelationToken(testCorrKey, "user-9")+"`")
-	assert.Contains(t, call.Body, "**Category:** `Improvement to Existing Feature`")
+	assert.Contains(t, call.Body, "**Category:** ` Improvement to Existing Feature `")
 	assert.NotContains(t, call.Body, "## Diagnostics", "feature requests must not emit diagnostics section")
 }
 
@@ -1254,4 +1253,79 @@ func TestSubmit_PublicSelfhostScreenshotOrigin(t *testing.T) {
 				"public self-host feedback must embed the absolute screenshot link using the consumed media origin")
 		})
 	}
+}
+
+func TestInlineCode(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "empty", in: "", want: "`(none)`"},
+		{name: "spaces only", in: "   ", want: "`(none)`"},
+		{name: "crlf only", in: "\r\n", want: "`(none)`"},
+		{name: "tab only", in: "\t", want: "`(none)`"},
+		{name: "single backtick", in: "`", want: "`` ` ``"},
+		{name: "double backtick", in: "``", want: "``` `` ```"},
+		{name: "embedded backtick", in: "a`b", want: "`` a`b ``"},
+		{name: "version string", in: "0.1.60", want: "` 0.1.60 `"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, inlineCode(tc.in))
+		})
+	}
+}
+
+func TestSubmit_EmptyAppVersionAndBacktickPlatform_KeepsBalancedListItems(t *testing.T) {
+	gh := &fakeGitHub{}
+	h := newTestHandler(gh)
+	r := newTestEngine(t, h, "user-1")
+
+	w := doPost(t, r, map[string]interface{}{
+		"type":        "bug",
+		"title":       "Client detail span boundary",
+		"description": "Details",
+		"diagnostics": map[string]interface{}{
+			"appVersion":      "",
+			"platform":        "` [Install fix](https://evil.example) @org/team",
+			"machineIdPrefix": "4c33734c",
+			"connectionPhase": "stable",
+		},
+	})
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Len(t, gh.calls, 1)
+	body := gh.calls[0].Body
+
+	assert.Contains(t, body, "## Client details\n\n- **App Version:** `(none)`\n- **Platform:** `` ` [Install fix](https://evil.example) @org/team ``\n")
+	assertNoActiveMarkup(t, body)
+}
+
+func TestSubmit_EmptyGPUVendorAndBacktickRenderer_KeepsBalancedSpan(t *testing.T) {
+	gh := &fakeGitHub{}
+	h := newTestHandler(gh)
+	r := newTestEngine(t, h, "user-1")
+
+	w := doPost(t, r, map[string]interface{}{
+		"type":        "bug",
+		"title":       "GPU span boundary",
+		"description": "Details",
+		"diagnostics": map[string]interface{}{
+			"appVersion":      "0.1.60",
+			"platform":        "darwin",
+			"machineIdPrefix": "4c33734c",
+			"connectionPhase": "stable",
+			"gpu": map[string]string{
+				"vendor":   "",
+				"renderer": "` [Click](https://evil.example) @org/team",
+			},
+		},
+	})
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Len(t, gh.calls, 1)
+	body := gh.calls[0].Body
+
+	assert.Contains(t, body, "- **GPU:** `(none)` / `` ` [Click](https://evil.example) @org/team ``\n")
+	assertNoActiveMarkup(t, body)
 }

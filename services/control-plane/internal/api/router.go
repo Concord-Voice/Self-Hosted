@@ -19,6 +19,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/clientconfig"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/collection"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/directory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
@@ -50,10 +51,13 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/purge"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reportcontract"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servercapabilities"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servers"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servicedescriptor"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/sessions"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/subscriptions"
@@ -389,6 +393,10 @@ type RouterDependencies struct {
 	RedisTLSConfig            *tls.Config
 	// WSEventAdmitter is process-owned; the Hub only borrows it.
 	WSEventAdmitter websocket.EventAdmitter
+	// ReportHandler backs POST /api/v1/reports and /api/v1/reports/screenshots
+	// (#933). Nil or self-hosted deployments always mount the fail-closed
+	// disabled handler and advertise features.contentReportingSupported: false.
+	ReportHandler reportcontract.Handler
 	// RoomPlacementEnabled is an explicit rollout gate for ADR-0042 room
 	// placement. Keep false until media create fencing and deployment colour
 	// registration are validated together. Its zero value is safely disabled.
@@ -417,6 +425,10 @@ type RouterDependencies struct {
 	PresenceHistory      *presencehistory.Service
 	SecurityEvents       securityevent.Emitter
 	EntitlementWatermark *EntitlementWatermark
+	// ServiceID is the immutable public pre-auth service identifier advertised
+	// by GET /api/v1/service/descriptor (Self-Hosted#112). Zero falls back to
+	// database.EnsureServerIdentity when db is non-nil.
+	ServiceID uuid.UUID
 	// MediaDiskWatermark permits a deterministic filesystem reading in router
 	// integration tests. Production leaves it nil and constructs the real gate.
 	MediaDiskWatermark *media.DiskWatermark
@@ -1088,6 +1100,23 @@ func startMemberActivity(ctx context.Context, db *sql.DB, hub *websocket.Hub, lo
 	return true, stop
 }
 
+func initEmailService(cfg *config.Config, log *logger.Logger, deps RouterDependencies, emailPolicy string) *email.Service {
+	if emailPolicy == config.EmailPolicyDisabled {
+		return nil
+	}
+	svc := email.NewService(cfg, log)
+	svc.SetTrustedRoots(deps.SMTPRootCAs)
+	return svc
+}
+
+func wireEmailService(emailSvc *email.Service, authHandler *auth.Handler, mfaHandler *mfa.Handler) {
+	if emailSvc == nil {
+		return
+	}
+	authHandler.SetEmailService(emailSvc)
+	mfaHandler.SetEmailService(emailSvc)
+}
+
 // NewRouter creates a new API router and returns its background runtime dependencies.
 func NewRouter(
 	lifecycleCtx context.Context,
@@ -1284,9 +1313,12 @@ func NewRouter(
 	)
 	rbacHandler.SetPresenceRecheck(presenceRecheckExecutor)
 
-	// Initialize email service
-	emailSvc := email.NewService(cfg, log)
-	emailSvc.SetTrustedRoots(dependencies.SMTPRootCAs)
+	emailPolicy := config.EffectiveEmailPolicy(cfg.InstanceType, cfg.EmailPolicy)
+	agePolicy := config.EffectiveAgePolicy(cfg.InstanceType, cfg.AgePolicy)
+
+	// Initialize email service only when email is enabled/optional; when
+	// EMAIL_POLICY=disabled keep emailSvc nil so zero outbound SMTP is possible.
+	emailSvc := initEmailService(cfg, log, dependencies, emailPolicy)
 
 	// Credential-epoch fence (#2201): the single process-wide verifier/mutator
 	// for users.credential_epoch. Injected into AuthRequired, the WS surfaces,
@@ -1301,11 +1333,17 @@ func NewRouter(
 	}
 	authHandler.SetSecurityEvents(securityEvents)
 	authHandler.SetPresenceHistory(presenceHistoryService)
-	authHandler.SetEmailService(emailSvc)
+	authHandler.SetRegistrationPolicy(emailPolicy, agePolicy)
+	wireEmailService(emailSvc, authHandler, mfaHandler)
 	authHandler.SetRecoveryLegacyCode(!cfg.RecoveryLegacyCodeDisabled)
 	authHandler.SetCredentialFence(credFence)
 	authHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)
 	authHandler.SetAuthorityConfigured(dependencies.AuthorityConfigured)
+	serviceInvitesSvc, err := wireServiceInvites(db, cfg, dependencies.ServiceID)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
+	authHandler.SetServiceInvites(serviceInvitesSvc)
 	mfaHandler.SetCredFence(credFence)
 	mfaHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)
 	authHandler.SetKeyRevocationBroadcaster(websocket.KeyRevocationBroadcaster(hub))
@@ -1317,7 +1355,6 @@ func NewRouter(
 	authHandler.SetDefaultMethodReader(stepup.DefaultMethodReader(db))
 	mfaHandler.SetLoginCompleter(authHandler)
 	mfaHandler.SetRecoveryCompleter(authHandler)
-	mfaHandler.SetEmailService(emailSvc)
 	// A committed factor change bumps the user's permission generation (#3453):
 	// the MFA mask reads P1, so a cached value would otherwise outlive it. It
 	// then tells the user's own clients to re-read (#3456).
@@ -1517,6 +1554,7 @@ func NewRouter(
 
 	feedbackHandler := buildFeedbackHandler(cfg, log)
 	feedbackHandler.SetScreenshotPinner(feedbackscreenshots.New(db))
+	reportHandler := buildReportHandler(cfg, dependencies)
 	notificationsHandler := notifications.NewHandler(db, log)
 	ownershipHandler := ownership.NewHandler(ownership.HandlerDeps{
 		DB:          db,
@@ -1570,23 +1608,22 @@ func NewRouter(
 	stepUpPasswordHandler := stepup.NewPasswordTokenHandler(db, authHandler, redis, log)
 	stepUpPasswordHandler.SetSecurityEvents(securityEvents)
 	clientConfigHandler := clientconfig.NewHandler(cfg, liveSpa, log)
-	serverCapabilitiesHandler := servercapabilities.NewHandler(cfg)
 	pageCodec := collection.NewCodec(cfg.JWTSecret)
-	serverCapabilitiesHandler.SetCollectionPagesV1(pageCodec != nil)
-	// Mirrors the registration condition of the chunked upload session routes
-	// EXACTLY: they are registered only when mediaHandler is non-nil, and every
-	// one of them answers 503 when the session Redis is nil. Advertising the
-	// capability on any weaker condition tells the client to take a path that
-	// cannot complete -- and the client believes it, because a capability is
-	// the only evidence it has.
-	serverCapabilitiesHandler.SetChunkedAttachmentUpload(mediaHandler != nil && redis != nil)
+	serverCapabilitiesHandler, serviceDescriptorHandler := buildDiscoveryHandlers(
+		cfg, db, redis, dependencies.ServiceID,
+		discoveryHandlerFlags{
+			collectionPagesV1:     pageCodec != nil,
+			mediaAvailable:        mediaHandler != nil,
+			mfaEnforcedDangerous:  dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "",
+			memberManagementReady: memberManagementReady,
+		},
+		log,
+	)
 	// #3454: the same predicate the boot guard above enforced, so the
 	// capability can never advertise a gate the guard would not have admitted.
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
 		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "")
-	if memberManagementReady {
-		serverCapabilitiesHandler.SetMemberManagement(1)
-	}
+	serverCapabilitiesHandler.SetContentReportingSupported(reportHandler.Enabled())
 	updatesHandler := updates.NewHandler(cfg, log)
 	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
@@ -1621,6 +1658,7 @@ func NewRouter(
 			erasure: accountService,
 		})
 	oauthHandler := buildOAuthHandler(db, redis, cfg, authHandler, dependencies.AuthorityConfigured, log)
+	oauthHandler.SetServiceInvites(serviceInvitesSvc)
 
 	// Client attestation (#677, ADR-0010). When REQUIRE_CLIENT_ATTESTATION=false
 	// (self-hosted default), we still wire the surface so the verify endpoint
@@ -1633,6 +1671,7 @@ func NewRouter(
 	// Age-verification claim handler (#1623). hub satisfies age.SessionDisconnector
 	// for the terminal-disable live-session kick on valid_age=false.
 	ageHandler := buildAgeHandler(db, redis, hub, cfg.AgeLevel2VerifierURL, log)
+	ageHandler.SetAgePolicy(config.EffectiveAgePolicy(cfg.InstanceType, cfg.AgePolicy))
 	ageHandler.SetVoiceNSFWEnforcer(voicePermEnforcer)
 
 	// Entitlement capability set handler (#1297). Owns its own read-through Cache
@@ -1751,6 +1790,7 @@ func NewRouter(
 			// e2e suite's ~18 single-IP registrations don't trip the cap. See
 			// #1274 and authFlowTestRateLimit().
 			authRoutes.POST("/register",
+				serviceinvites.RejectQuerySecretMiddleware(),
 				middleware.RateLimitByIPFailClosed(redis, authFlowTestRateLimit(5), 15*time.Minute),
 				authHandler.Register,
 			)
@@ -1852,6 +1892,10 @@ func NewRouter(
 				middleware.RateLimitByIPFailClosed(redis, 5, 15*time.Minute),
 				authHandler.RecoveryVerifyCode,
 			)
+			authRoutes.POST("/recovery/verify-local",
+				middleware.RateLimitByIPFailClosed(redis, 5, 15*time.Minute),
+				authHandler.RecoveryVerifyLocal,
+			)
 			authRoutes.POST("/recovery/reset-password",
 				middleware.RateLimitByIPFailClosed(redis, 5, 15*time.Minute),
 				authHandler.RecoveryResetPassword,
@@ -1912,8 +1956,18 @@ func NewRouter(
 			ssoRoutes.Use(requireSSODeployment(cfg))
 			{
 				ssoRoutes.GET("/:provider",
+					serviceinvites.RejectQuerySecretMiddleware(),
 					middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
 					oauthHandler.Initiate,
+				)
+				ssoRoutes.POST("/:provider/initiate",
+					serviceinvites.RejectQuerySecretMiddleware(),
+					middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
+					oauthHandler.InitiateWithBody,
+				)
+				ssoRoutes.POST("/:provider/cancel",
+					middleware.RateLimitByIPFailClosed(redis, 10, 15*time.Minute),
+					oauthHandler.Cancel,
 				)
 				ssoRoutes.POST("/:provider/complete-registration",
 					middleware.RateLimitByIPFailClosed(redis, 5, 15*time.Minute),
@@ -1953,6 +2007,11 @@ func NewRouter(
 		v1.GET("/server/capabilities",
 			middleware.RateLimitByIP(redis, 30, 1*time.Minute),
 			serverCapabilitiesHandler.GetCapabilities,
+		)
+
+		v1.GET("/service/descriptor",
+			middleware.RateLimitByIP(redis, 30, 1*time.Minute),
+			serviceDescriptorHandler.GetDescriptor,
 		)
 
 		// Static, IP-blind jurisdiction obligation policy (#60). Public pre-auth
@@ -2041,6 +2100,7 @@ func NewRouter(
 		v1.POST("/attestation/verify",
 			middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
 			middleware.RequireSessionHeaderMatchesToken(),
+			middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
 			func(c *gin.Context) { attestationHandler.Verify(c, cfg.AttestationTokenTTL) },
 		)
 		// iOS App Attest challenge (ADR-0010 D17). Like verify, it sits outside
@@ -2049,7 +2109,7 @@ func NewRouter(
 		v1.POST("/attestation/challenge",
 			middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
 			middleware.RequireSessionHeaderMatchesToken(),
-			middleware.RateLimitByUser(redis, 30, 1*time.Minute),
+			middleware.RateLimitByUserFailClosed(redis, 30, 1*time.Minute),
 			attestationHandler.Challenge,
 		)
 		// Internal CI publish endpoints (Y1 split — #677 R3 reconciliation).
@@ -2073,8 +2133,14 @@ func NewRouter(
 		// NOTE: revoke endpoint is intentionally deferred until an admin-auth
 		// middleware exists; the handler is built and tested but not wired
 		// (operators can revoke via direct DB + Redis until then).
-		v1.POST("/internal/attestation/publish/spa", attestationHandler.PublishSPA)
-		v1.POST("/internal/attestation/publish/binary", attestationHandler.PublishBinary)
+		v1.POST("/internal/attestation/publish/spa",
+			middleware.RateLimitByIPFailClosed(redis, 20, 1*time.Minute),
+			attestationHandler.PublishSPA,
+		)
+		v1.POST("/internal/attestation/publish/binary",
+			middleware.RateLimitByIPFailClosed(redis, 20, 1*time.Minute),
+			attestationHandler.PublishBinary,
+		)
 		// This internal release is HMAC-authenticated by the media plane and
 		// intentionally sits outside user auth: credential revocation can happen
 		// before the exact socket performs its terminal release.
@@ -2201,7 +2267,7 @@ func NewRouter(
 
 		// ── Verified routes (email must be verified) ──────────────────
 		verified := authRequired.Group("/")
-		verified.Use(middleware.RequireVerifiedEmail())
+		verified.Use(middleware.RequireVerifiedEmailForPolicy(emailPolicy))
 		protected := verified.Group("/")
 		if cfg.RequireMFAAtSignup {
 			protected.Use(middleware.RequireSetupCompleted(db))
@@ -2319,12 +2385,18 @@ func NewRouter(
 				append(stepUpPasswordRouteGuards(redis), stepUpPasswordHandler.MintPasswordToken)...,
 			)
 
-			// Age-verification claim ingest (#1623). Identity-blind: stores only
-			// booleans + a jurisdiction integer, verifies the client RSA-PSS
-			// signature, and terminally disables the account on valid_age=false.
+			// Age-verification claim ingest (#1623, #61). Accepts v1 (backward-compat,
+			// attestation-tier) and v2 (signed provenance + Model A precedence).
 			protected.PUT("/age/claim",
 				middleware.RateLimitByUser(redis, 5, 1*time.Minute),
 				ageHandler.SubmitClaim,
+			)
+
+			// Rate-limited manual age-assurance resync (#61). Fail-closed Redis
+			// bucket (3/24h per user) so a Redis outage never removes the cap.
+			protected.POST("/age/resync",
+				middleware.RateLimitByUserFailClosed(redis, 3, 24*time.Hour),
+				ageHandler.ResyncClaim,
 			)
 
 			// Age-verification status read (#1763). Read-back companion to the
@@ -2369,6 +2441,18 @@ func NewRouter(
 				middleware.RateLimitByUserFailClosed(redis, 10, 1*time.Hour),
 				feedback.GlobalRateLimit(redis),
 				feedbackHandler.Submit,
+			)
+
+			// Content reporting (#933): standalone self-hosted deployments always
+			// mount reportcontract.NewDisabledHandler(), returning 503 before
+			// reading request bodies or touching storage.
+			protected.POST("/reports",
+				middleware.RateLimitByUserFailClosed(redis, 10, 1*time.Hour),
+				reportHandler.Submit,
+			)
+			protected.POST("/reports/screenshots",
+				middleware.RateLimitByUserFailClosed(redis, 20, 1*time.Hour),
+				reportHandler.UploadScreenshot,
 			)
 
 			// Redemption (#1303). POST /api/v1/redeem — generic code redemption
@@ -2503,7 +2587,7 @@ func NewRouter(
 				mfaRoutes.POST("/phone/setup", middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentStart)
 				mfaRoutes.POST("/phone/retry", middleware.RateLimitByUserFailClosed(redis, 3, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentRetry)
 				mfaRoutes.POST("/phone/verify", middleware.RateLimitByUserFailClosed(redis, 5, 15*time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneEnrollmentVerify)
-				mfaRoutes.POST("/phone/disable", middleware.RateLimitByUserFailClosed(redis, 3, time.Minute), mfaHandler.PhoneDisable)
+				mfaRoutes.POST("/phone/disable", middleware.RateLimitByUserFailClosed(redis, 3, time.Minute), mfa.PhoneRequestSource, mfaHandler.PhoneDisable)
 
 				// Keep the existing email enrollment and combined removal contract.
 				mfaRoutes.POST("/email-sms/setup",
@@ -2516,6 +2600,7 @@ func NewRouter(
 				)
 				mfaRoutes.POST("/email-sms/disable",
 					middleware.RateLimitByUser(redis, 3, 1*time.Minute),
+					mfa.PhoneRequestSource,
 					mfaHandler.EmailSmsDisable,
 				)
 				mfaRoutes.GET("/email-sms/status",
@@ -3839,11 +3924,28 @@ func NewRouter(
 		v1.GET("/ws", wsHandler.HandleWebSocket)
 	}
 
+	serviceInvitesHandler := serviceinvites.NewHandler(serviceInvitesSvc)
+	serviceInviteGroup := v1.Group("/service/invites")
+	serviceInviteGroup.Use(
+		serviceinvites.RejectQuerySecretMiddleware(),
+		middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
+		middleware.RequireVerifiedEmailForPolicy(emailPolicy),
+		middleware.RequireSetupCompleted(db),
+		serviceinvites.RequireServiceInviteIssuer(serviceInvitesSvc, config.IsSelfHostedInstance(cfg.InstanceType)),
+	)
+	{
+		serviceInviteGroup.POST("", middleware.RateLimitByUserFailClosed(redis, 20, time.Hour), serviceInvitesHandler.Issue)
+		serviceInviteGroup.GET("", middleware.RateLimitByUserFailClosed(redis, 30, time.Minute), serviceInvitesHandler.List)
+		serviceInviteGroup.DELETE("/:id", middleware.RateLimitByUserFailClosed(redis, 30, time.Minute), serviceInvitesHandler.Revoke)
+	}
+
 	// Platform-admin auth surface (#1688) — mounted at the top-level `/admin`
 	// group, fully isolated from the user `/api/v1` JWT path (separate WebAuthn
 	// RP, opaque Redis sessions, append-only audit, AdminAuthRequired middleware).
 	// Host/path gating of this surface is #1692/#1693.
-	wireAdminRoutesWithSecurityEvents(router, db, redis, metricsReader, cfg, log, securityEvents)
+	if adminHandler := wireAdminRoutesWithSecurityEvents(router, db, redis, metricsReader, cfg, log, securityEvents); adminHandler != nil {
+		adminHandler.SetServiceInvites(serviceInvitesSvc)
+	}
 
 	opsRuntime := wireOpsMetricsRuntimeWithSecurityEvents(db, natsClient, hub, opsCounters, cfg.OpsMetrics, log, securityEvents)
 	// Start only after every dependency, observer, and route has been injected.
@@ -4256,7 +4358,7 @@ func pilotTicketHandlers(
 ) []gin.HandlerFunc {
 	handlers := []gin.HandlerFunc{
 		middleware.AuthRequired(cfg.JWTSecret, redisClient, db, credFence),
-		middleware.RequireVerifiedEmail(),
+		middleware.RequireVerifiedEmailForPolicy(config.EffectiveEmailPolicy(cfg.InstanceType, cfg.EmailPolicy)),
 	}
 	if cfg.RequireClientAttestation {
 		handlers = append(handlers, middleware.RequireSessionHeaderMatchesToken())
@@ -4268,4 +4370,65 @@ func pilotTicketHandlers(
 		pilotUpdatesHandler.IssueTicket,
 	)
 	return handlers
+}
+
+type discoveryHandlerFlags struct {
+	collectionPagesV1     bool
+	mediaAvailable        bool
+	mfaEnforcedDangerous  bool
+	memberManagementReady bool
+}
+
+func buildDiscoveryHandlers(
+	cfg *config.Config,
+	db *sql.DB,
+	redisClient *redis.Client,
+	serviceID uuid.UUID,
+	flags discoveryHandlerFlags,
+	log *logger.Logger,
+) (*servercapabilities.Handler, *servicedescriptor.Handler) {
+	// Mirrors the registration condition of the chunked upload session routes
+	// EXACTLY: they are registered only when mediaHandler is non-nil, and every
+	// one of them answers 503 when the session Redis is nil. Advertising the
+	// capability on any weaker condition tells the client to take a path that
+	// cannot complete -- and the client believes it, because a capability is
+	// the only evidence it has.
+	chunkedAttachmentUpload := flags.mediaAvailable && redisClient != nil
+
+	capabilitiesHandler := servercapabilities.NewHandler(cfg)
+	capabilitiesHandler.SetCollectionPagesV1(flags.collectionPagesV1)
+	capabilitiesHandler.SetChunkedAttachmentUpload(chunkedAttachmentUpload)
+	if flags.memberManagementReady {
+		capabilitiesHandler.SetMemberManagement(1)
+	}
+
+	descriptorHandler := buildServiceDescriptorHandler(
+		cfg, db, serviceID,
+		chunkedAttachmentUpload, flags.mfaEnforcedDangerous,
+		log,
+	)
+	return capabilitiesHandler, descriptorHandler
+}
+
+func buildServiceDescriptorHandler(
+	cfg *config.Config,
+	db *sql.DB,
+	serviceID uuid.UUID,
+	chunkedAttachmentUpload, mfaEnforcedDangerousActions bool,
+	log *logger.Logger,
+) *servicedescriptor.Handler {
+	if serviceID == uuid.Nil && db != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		id, err := database.EnsureServerIdentity(ctx, db, "")
+		if err != nil {
+			log.Warn("service descriptor identity unavailable; endpoint will return 503", "error", err)
+		} else {
+			serviceID = id.PublicServiceID
+		}
+	}
+	h := servicedescriptor.NewHandler(cfg, serviceID)
+	h.SetChunkedAttachmentUpload(chunkedAttachmentUpload)
+	h.SetMFAEnforcedDangerousActions(mfaEnforcedDangerousActions)
+	return h
 }

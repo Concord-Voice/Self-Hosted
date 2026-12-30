@@ -289,6 +289,7 @@ func TestTask4AssemblySecurityEventInjection(t *testing.T) {
 		requestContext.Request.Header.Set("Content-Type", "application/json")
 		requestContext.Request.Header.Set("X-Session-ID", "nightwatch-session")
 		requestContext.Set("user_id", "nightwatch-user")
+		requestContext.Set("session_id", "nightwatch-session")
 		handler.Verify(requestContext, time.Minute)
 		require.Equal(t, http.StatusForbidden, response.Code)
 		require.Equal(t, []securityevent.Event{{

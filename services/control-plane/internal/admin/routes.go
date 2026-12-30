@@ -28,8 +28,10 @@ const (
 	// budget is the tightest (VULN-139). It is counted per acting admin and
 	// client IP, so another admin behind the same address cannot spend it.
 	// The step-up begin route has its own bucket of the same size.
-	adminCreateRateLimit  = 5
-	adminCreateRateWindow = time.Hour
+	adminCreateRateLimit      = 5
+	adminCreateRateWindow     = time.Hour
+	adminAgeReenableRateLimit = 10
+	adminAgeReenableWindow    = time.Hour
 )
 
 var adminMetricsDeniedMethods = []string{
@@ -90,6 +92,12 @@ func RegisterRoutes(rg *gin.RouterGroup, h *Handler, metrics *opsmetrics.AdminHa
 				adminRoutes.POST("", h.CreateAdmin)
 				adminRoutes.POST("/stepup", h.CreateAdminStepUpBegin)
 			}
+			ageReenableRoutes := gated.Group("/users/:user_id/age-reenable")
+			ageReenableRoutes.Use(rateLimitAdminCreate(rdb, adminAgeReenableRateLimit, adminAgeReenableWindow))
+			{
+				ageReenableRoutes.POST("/stepup", h.AgeReenableStepUpBegin)
+				ageReenableRoutes.POST("", h.ReenableAgeAccount)
+			}
 			// The signed-in admin's own keys: list them, or add a backup
 			// after a fresh step-up with an existing key.
 			credentialRoutes := gated.Group("/credentials")
@@ -132,6 +140,22 @@ func RegisterRoutes(rg *gin.RouterGroup, h *Handler, metrics *opsmetrics.AdminHa
 				serverRoutes.GET("/jobs", h.server.ServerJobs)
 				serverRoutes.GET("/jobs/:id", h.server.ServerJob)
 				serverRoutes.GET("/backups", h.server.ServerBackups)
+			}
+
+			// Service admission invite management (Self-Hosted#115).
+			// Strictly gated by AdminAuthRequired; never issues owner_bootstrap.
+			serviceInviteRoutes := gated.Group("/service-invites")
+			serviceInviteRoutes.Use(middleware.RateLimitByIPFailClosedWithHandlers(
+				rdb,
+				adminServiceInviteRateLimit,
+				adminServiceInviteRateWindow,
+				adminRateLimited,
+				adminRateLimitUnavailable,
+			))
+			{
+				serviceInviteRoutes.POST("", h.IssueServiceInvite)
+				serviceInviteRoutes.GET("", h.ListServiceInvites)
+				serviceInviteRoutes.DELETE("/:id", h.RevokeServiceInvite)
 			}
 
 			metricsRoutes := gated.Group("")

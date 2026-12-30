@@ -28,6 +28,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/hostagent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/managedredis"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/google/uuid"
@@ -45,8 +46,11 @@ const (
 // verbUnlock is the lockout recovery subcommand name.
 const verbUnlock = "unlock"
 
+// verbReenableAgeAccount is the age-verification account re-enablement subcommand name (#62).
+const verbReenableAgeAccount = "reenable-age-account"
+
 // adminCtlUsage is the one verb list shown for a missing or unknown verb.
-const adminCtlUsage = "bootstrap|reset-enrollment|unlock|lookup-id|export-agent-authorizer"
+const adminCtlUsage = "bootstrap|reset-enrollment|unlock|lookup-id|export-agent-authorizer|service-invite|service-role|reenable-age-account|issue-user-recovery"
 
 const agentAuthorizerProjectionPath = "/etc/concord-voice/agent-authorizers/authorizers.json"
 
@@ -54,11 +58,15 @@ const agentAuthorizerProjectionPath = "/etc/concord-voice/agent-authorizers/auth
 // Tests construct this against the isolated PG/Redis stack and an in-memory
 // stdin/stdout, so the verbs run with no real TTY and no global state.
 type adminCtlDeps struct {
-	repo   *AdminRepo
-	audit  *AuditLog
-	enroll *EnrollmentStore
+	db           *sql.DB
+	instanceType string
+	repo         *AdminRepo
+	audit        *AuditLog
+	enroll       *EnrollmentStore
 	// lockout is the sign-in lockout the unlock verb clears.
 	lockout *Lockout
+	// redis backs user_disabled:<id> denylist cleanup on reenable-age-account.
+	redis *redis.Client
 	// enrollBaseURL is the console origin the printed enrollment URL points at
 	// (e.g. https://admin.example.org). Derived from the admin RP origins.
 	enrollBaseURL string
@@ -70,6 +78,7 @@ type adminCtlDeps struct {
 	// Empty outside the Host Agent compose overlay; a reset then uses the legacy path.
 	authorizerProjectionPath string
 	listAuthorizers          func(string) ([]hostagent.AuthorizerListing, error)
+	serviceInvites           *serviceinvites.Service
 }
 
 type discardSecurityEvents struct{}
@@ -144,16 +153,23 @@ func RunAdminCtl(args []string) int {
 		return writer, writer, nil
 	}
 	deps := adminCtlDeps{
+		db:            db,
+		instanceType:  cfg.InstanceType,
 		repo:          NewAdminRepo(db),
 		audit:         NewAuditLog(db),
 		enroll:        NewEnrollmentStore(rdb),
 		lockout:       NewLockout(rdb, nil),
+		redis:         rdb,
 		enrollBaseURL: enrollBaseURL(cfg),
 		rpID:          cfg.AdminWebAuthnRPID,
 		rpOrigins:     cfg.AdminWebAuthnRPOrigins,
 		stdin:         os.Stdin,
 		stdout:        os.Stdout,
 		stderr:        os.Stderr,
+	}
+	var publicServiceID uuid.UUID
+	if idErr := db.QueryRowContext(context.Background(), `SELECT public_service_id FROM server_identity LIMIT 1`).Scan(&publicServiceID); idErr == nil && publicServiceID != uuid.Nil {
+		deps.serviceInvites = serviceinvites.NewService(db, publicServiceID)
 	}
 	if hostAgentProjectionEnabled(filepath.Dir(agentAuthorizerProjectionPath)) {
 		deps.authorizerProjectionPath = agentAuthorizerProjectionPath
@@ -234,6 +250,30 @@ func runAdminCtl(ctx context.Context, deps adminCtlDeps, args []string) int {
 	case "export-agent-authorizer":
 		if err := runExportAgentAuthorizer(ctx, deps, rest); err != nil {
 			outf(deps.stderr, "admin export-agent-authorizer failed: %v\n", err)
+			return 1
+		}
+		return 0
+	case verbReenableAgeAccount:
+		if err := runReenableAgeAccount(ctx, deps, rest); err != nil {
+			outf(deps.stderr, "admin reenable-age-account failed: %v\n", err)
+			return 1
+		}
+		return 0
+	case verbServiceInvite:
+		if err := runServiceInviteCLI(ctx, deps, rest); err != nil {
+			outf(deps.stderr, "admin service-invite failed: %v\n", err)
+			return 1
+		}
+		return 0
+	case verbServiceRole:
+		if err := runServiceRoleCLI(ctx, deps, rest); err != nil {
+			outf(deps.stderr, "admin service-role failed: %v\n", err)
+			return 1
+		}
+		return 0
+	case verbIssueUserRecovery:
+		if err := runIssueUserRecoveryCLI(ctx, deps, rest); err != nil {
+			outf(deps.stderr, "admin issue-user-recovery failed: %v\n", err)
 			return 1
 		}
 		return 0
@@ -573,4 +613,47 @@ func printEnrollment(stdout io.Writer, username, baseURL, token string) {
 	outf(stdout, "  Token:      %s\n", token)
 	outf(stdout, "Enter the username, enrollment token, and password on the enrollment page.\n")
 	outf(stdout, "Register a BACKUP hardware key immediately to avoid lockout.\n")
+}
+
+func runReenableAgeAccount(ctx context.Context, deps adminCtlDeps, args []string) error {
+	fs := flag.NewFlagSet(verbReenableAgeAccount, flag.ContinueOnError)
+	fs.SetOutput(deps.stderr)
+	userIDStr := fs.String("user-id", "", "target user UUID (required)")
+	reasonStr := fs.String("reason", "", "reason code: misflagged|aged_in|client_bug|appeal_approved (required)")
+	ticketRef := fs.String("ticket-ref", "", "optional opaque ticket reference ([A-Za-z0-9._-]{1,64})")
+	actor := fs.String("actor", ageReenableSourceAdminCtl, "operator handle for audit log")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("no positional arguments are allowed")
+	}
+	userID, err := uuid.Parse(strings.TrimSpace(*userIDStr))
+	if err != nil || userID == uuid.Nil {
+		return errors.New("--user-id must be a valid non-nil UUID")
+	}
+	reason := AgeReenableReason(strings.TrimSpace(*reasonStr))
+	if !IsValidAgeReenableReason(reason) {
+		return errors.New("--reason must be one of misflagged|aged_in|client_bug|appeal_approved")
+	}
+	res, err := ReenableAgeAccount(ctx, deps.audit, deps.redis, nil, AgeReenableRequest{
+		UserID:    userID,
+		Reason:    reason,
+		TicketRef: *ticketRef,
+		Actor:     *actor,
+		SourceRef: ageReenableSourceAdminCtl,
+	})
+	if err != nil {
+		return err
+	}
+	if !res.DenylistCleared {
+		return fmt.Errorf("user %s re-enabled in DB, but Redis denylist cleanup failed; re-run to clear stale user_disabled key", userID.String())
+	}
+	if res.AlreadyEnabled {
+		outf(deps.stdout, "Cleared stale denylist entry for %s.\n", userID.String())
+		return nil
+	}
+	outf(deps.stdout, "Re-enabled %s (previous_record_cleared=%t, denylist_cleared=%t).\n",
+		userID.String(), res.PreviousRecordCleared, res.DenylistCleared)
+	return nil
 }

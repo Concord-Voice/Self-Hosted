@@ -76,6 +76,9 @@ func TestLegacyBlockedGroup_OnlyAuthorizedResolutionClearsTopology(t *testing.T)
 		owner := ts.CreateTestUser(t, "legacydeleteowner")
 		member := ts.CreateTestUser(t, "legacydeletemember")
 		blocked := ts.CreateTestUser(t, "legacydeleteblocked")
+		_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+			ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, owner.ID)
+		require.NoError(t, optErr)
 		convID := seedLegacyBlockedPair(t, ts, owner, member, blocked)
 
 		res := ts.DoRequest(http.MethodDelete, pathDMConversationsPrefix+convID, nil,

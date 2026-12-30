@@ -1,0 +1,62 @@
+{
+  "_comment": "Cross-language parity vectors for age-claim/v2 (#61). Generated with an ephemeral RSA-4096 test keypair; private key discarded.",
+  "canonical_version": 2,
+  "salt_length": 32,
+  "vectors": [
+    {
+      "name": "assurance-apple",
+      "claim": {
+        "canonical_version": 2,
+        "user_id": "11111111-1111-4111-8111-111111111111",
+        "valid_age": true,
+        "nsfw_auth": true,
+        "jurisdiction_obligation": 1,
+        "obligation_sources": [
+          "user_declared",
+          "client"
+        ],
+        "confidence": "medium",
+        "conflict_flag": false,
+        "claim_kind": "assurance",
+        "assurance_provider": "apple",
+        "assured_date": "2026-12-28T12:00:00Z",
+        "assurance_sub_hash": "65ee760957626de22437fa7cc81ce6d39afd5f78f093e4e07482ff18d193e9bc",
+        "attestation_date": "",
+        "nonce": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        "timestamp": 1750000000,
+        "key_version": 1,
+        "client_version": "0.7.0"
+      },
+      "canonical_utf8": "age-claim/v2\ncanonical_version=2\nuser_id=11111111-1111-4111-8111-111111111111\nvalid_age=true\nnsfw_auth=true\njurisdiction_obligation=1\nobligation_sources=client,user_declared\nconfidence=medium\nconflict_flag=false\nclaim_kind=assurance\nassurance_provider=apple\nassured_date=2026-12-28T12:00:00Z\nassurance_sub_hash=65ee760957626de22437fa7cc81ce6d39afd5f78f093e4e07482ff18d193e9bc\nattestation_date=\nnonce=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\ntimestamp=1750000000\nkey_version=1\nclient_version=0.7.0",
+      "signature_b64": "trPgLh4J9BT36MVcHji9cUq6pevskLh4dqyWdqgKS6r+84G3gXss6hpQPBmz2pbWbL2F9FxsrJHHjSECJOxUjKKLJwp9frev3HGtav8UFKkC75qU5XhAW1XyjoQMyX+F8BrbUnxSwXhpDr985UPsST30L2AYZRMKgRG0BacFilyd5O4wjqbp8+vO+E+o/1HbBF64IDSZfDS7cuKj09kLPFQTs68OiLgMRHnufTi6hWj7WfyyqrTszL6n35mOOdeoT4b/4GZaigci+CfjveVcLna8n6j/9SuYc8DpmBoU8atJBAZNlKxDrDIPkNFXdRL6fmzr8YIxapzeHl2c4aWFhjdKrGfNyKuKosC4eIHRuIjINLSNAlbcQrzg07iSL8lv2bqMrDLi2WhNKjol/4IXcc2DOTNtLTsDjAltYEJ6fYyBGMR0im/lleuBwwM32Mc0eKCupUyjMU0/vTJjv9Ee0E3kEMeyyl3BtZNgFDMs+T1QBXM9AasmgKlGz9Y/Axb55TUBj0IuK9WkmZsNcGiDOrCebL4MMPCg0b5lLaDCkJPqZs3fNLmWE8X0MqSrNlCNHQmm15kFoEo/TOAHViQHTaaXbIEQgNtc9xfeAPx1Al+PAn1xF4BT9Nfgjddlav/dinEUSpoZA+TaHMXqOzQccDyzAiiSTC67w4gLt99QZVQ=",
+      "public_key_spki_b64": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA71m0tS2f6W3H2pwKnc52Z4B9bI32alHsaIv2+GmhC5xmRjmNZDDseMxB20kkCI9xCgR5RUkiLeBu26uAQBONnGFfKqZpJqxY3SdxNSRsaHBZV/t0v/V23nPkzm4sprDfBczuLovd/cx6Su9ErxA0Utn53DOs9aH85SjoPcShFqeDC104f0IKf/bsXSPSU87bk5g7GDA4Xp9d/b1blwZvim6ZqE/oE74qYnpBUew+NpTFkNfAsKO8BQ/FN1NhXUPPef/2J88/xKnYmM9SvTLlti7KO2xfCkDLbu01UwazCOBLb7vHhutqczy80GYWKJms9/5wIEe6vTBmkgKuzATUdCF4By6/DMNHZnavsMo0G9E4fPFeoJgH4E+6BYiWeNdfjQHVTTOKaceU+KCVZA89ygCcjFrLLOEHCPZ6IOEYuq7WF/FiW6XURQHbXR0PkGW9R59nUfjrfd/FM0/HZq9DgncqbreRLFVLUYca0S6A7rTLHU7woJIOVxRN5qKYJ8iipPVL6OLZ9eumA78Z8v4qvoMYFEJ3QJSHCmpAPKvBpZZE0/jY3BoIU9yUdW6TIwynvaKdaBQrCDhtW1jH3dZxPx+/VL88LWMetY6Q6I5clAPqT6pNcItQtPr4j6KkQHl0zJjIuI+Ha7cyJqo1p87CjQxb3AYPCPp3hjrTD8xO0pkCAwEAAQ=="
+    },
+    {
+      "name": "attestation-self",
+      "claim": {
+        "canonical_version": 2,
+        "user_id": "11111111-1111-4111-8111-111111111111",
+        "valid_age": true,
+        "nsfw_auth": false,
+        "jurisdiction_obligation": 0,
+        "obligation_sources": [
+          "user_declared"
+        ],
+        "confidence": "low",
+        "conflict_flag": false,
+        "claim_kind": "attestation",
+        "assurance_provider": "",
+        "assured_date": "",
+        "assurance_sub_hash": "",
+        "attestation_date": "2026-12-28T12:00:00Z",
+        "nonce": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        "timestamp": 1750000000,
+        "key_version": 1,
+        "client_version": "0.7.0"
+      },
+      "canonical_utf8": "age-claim/v2\ncanonical_version=2\nuser_id=11111111-1111-4111-8111-111111111111\nvalid_age=true\nnsfw_auth=false\njurisdiction_obligation=0\nobligation_sources=user_declared\nconfidence=low\nconflict_flag=false\nclaim_kind=attestation\nassurance_provider=\nassured_date=\nassurance_sub_hash=\nattestation_date=2026-12-28T12:00:00Z\nnonce=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\ntimestamp=1750000000\nkey_version=1\nclient_version=0.7.0",
+      "signature_b64": "tOYPogsX7NTEB6qqvoLqhUdFW2Ti/kY4NcUuiJzVdbUnYueDsg0sjwIM167G54I6I74dvmBnFXGNlH8DtI1c23w1p896u//1irmDHPFZuZ2Mu0B87mYmf/Z5kb5LqAQ4HHflsadcVIWrkrKs9frf6sCCCkmKq7eKW97Vtbt0EaBRSBubLqxcV9Ji8gABy6GqwaryQ/KwTvcg4BfPLo2pS1LsuXE3oe2ijBfh0jUouUKruUKW+cNP44vpfVb85+OVcVEGh5GCQ5OcB3Fdbk5qMn+iKMCdOqU0nluvXPHkEljZNkedgrBLwSOwoNlk+IFNZbgFIO9ilolQGcklkrJNMX+WY3kIx8y37QTttNFbx3Tvbxlg3LrAZ+PD7II6sqNXQ5U6cFbyX9VFk4D1MgCqNsf/arclcwW1BGrylQBH4GlL0Y3uAIBdle0Jh5jymFnvLhdzznEF4os1D2hhK2DoritfD72lde8ybzXjexkLlECNwCrcp0HGyvecPWVHyWgDRHo2555Scr6FrasF9VVXvAPAeDaOk0hwjuSGmkXsynqp5mK6iOWR8kQ3XeidFJG3oSwhqiC2LeuPKYzx/wgCekjPikVq1M3wDt224rlXEF1dgc3OKDCAp864ZB3VI8pyF9+zpHyB5PgERCdJnQfkx97mfqkLwkEP01b22OQ4Ip0=",
+      "public_key_spki_b64": "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA71m0tS2f6W3H2pwKnc52Z4B9bI32alHsaIv2+GmhC5xmRjmNZDDseMxB20kkCI9xCgR5RUkiLeBu26uAQBONnGFfKqZpJqxY3SdxNSRsaHBZV/t0v/V23nPkzm4sprDfBczuLovd/cx6Su9ErxA0Utn53DOs9aH85SjoPcShFqeDC104f0IKf/bsXSPSU87bk5g7GDA4Xp9d/b1blwZvim6ZqE/oE74qYnpBUew+NpTFkNfAsKO8BQ/FN1NhXUPPef/2J88/xKnYmM9SvTLlti7KO2xfCkDLbu01UwazCOBLb7vHhutqczy80GYWKJms9/5wIEe6vTBmkgKuzATUdCF4By6/DMNHZnavsMo0G9E4fPFeoJgH4E+6BYiWeNdfjQHVTTOKaceU+KCVZA89ygCcjFrLLOEHCPZ6IOEYuq7WF/FiW6XURQHbXR0PkGW9R59nUfjrfd/FM0/HZq9DgncqbreRLFVLUYca0S6A7rTLHU7woJIOVxRN5qKYJ8iipPVL6OLZ9eumA78Z8v4qvoMYFEJ3QJSHCmpAPKvBpZZE0/jY3BoIU9yUdW6TIwynvaKdaBQrCDhtW1jH3dZxPx+/VL88LWMetY6Q6I5clAPqT6pNcItQtPr4j6KkQHl0zJjIuI+Ha7cyJqo1p87CjQxb3AYPCPp3hjrTD8xO0pkCAwEAAQ=="
+    }
+  ]
+}

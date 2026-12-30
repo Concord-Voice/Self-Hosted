@@ -343,7 +343,7 @@ bundle (services/media-plane):
 | statuses | 2.0.2 | MIT | https://github.com/jshttp/statuses |
 | string_decoder | 1.3.0 | MIT | https://github.com/nodejs/string_decoder |
 | supports-color | 11.0.0 | MIT | https://github.com/chalk/supports-color |
-| tar | 8.1.9 | BlueOak-1.0.0 | https://github.com/isaacs/node-tar |
+| tar | 8.2.2 | BlueOak-1.0.0 | https://github.com/isaacs/node-tar |
 | text-hex | 1.0.0 | MIT | https://github.com/3rd-Eden/text-hex |
 | toidentifier | 1.0.1 | MIT | https://github.com/component/toidentifier |
 | triple-beam | 1.4.1 | MIT | https://github.com/winstonjs/triple-beam |

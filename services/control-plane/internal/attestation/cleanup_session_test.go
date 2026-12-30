@@ -21,30 +21,41 @@ func TestCleanupTokensForSession_DeletesAllMatching(t *testing.T) {
 	ctx := context.Background()
 	log := logger.New("development")
 
-	require.NoError(t, rdb.Set(ctx, "attestation:s-1:m-mac", `{"token":"a"}`, time.Hour).Err())
-	require.NoError(t, rdb.Set(ctx, "attestation:s-1:m-windows", `{"token":"b"}`, time.Hour).Err())
-	// A key for a DIFFERENT session — must NOT be touched.
-	require.NoError(t, rdb.Set(ctx, "attestation:s-2:m-mac", `{"token":"c"}`, time.Hour).Err())
+	const (
+		sid1 = "00000000-0000-4000-8000-000000000301"
+		sid2 = "00000000-0000-4000-8000-000000000302"
+	)
+	require.NoError(t, rdb.Set(ctx, attestation.TokenKey(sid1), `{"token":"cur"}`, time.Hour).Err())
+	require.NoError(t, rdb.Set(ctx, "attestation:"+sid1+":m-mac", `{"token":"a"}`, time.Hour).Err())
+	require.NoError(t, rdb.Set(ctx, "attestation:"+sid1+":m-windows", `{"token":"b"}`, time.Hour).Err())
+	// Keys for a DIFFERENT session — must NOT be touched.
+	require.NoError(t, rdb.Set(ctx, attestation.TokenKey(sid2), `{"token":"other"}`, time.Hour).Err())
+	require.NoError(t, rdb.Set(ctx, "attestation:"+sid2+":m-mac", `{"token":"c"}`, time.Hour).Err())
 
-	deleted := attestation.CleanupTokensForSession(ctx, rdb, log, "s-1")
-	require.Equal(t, 2, deleted)
+	deleted := attestation.CleanupTokensForSession(ctx, rdb, log, sid1)
+	require.Equal(t, 3, deleted)
 
-	require.False(t, exists(t, rdb, "attestation:s-1:m-mac"))
-	require.False(t, exists(t, rdb, "attestation:s-1:m-windows"))
-	require.True(t, exists(t, rdb, "attestation:s-2:m-mac"))
+	require.False(t, exists(t, rdb, attestation.TokenKey(sid1)))
+	require.False(t, exists(t, rdb, "attestation:"+sid1+":m-mac"))
+	require.False(t, exists(t, rdb, "attestation:"+sid1+":m-windows"))
+	require.True(t, exists(t, rdb, attestation.TokenKey(sid2)))
+	require.True(t, exists(t, rdb, "attestation:"+sid2+":m-mac"))
 }
 
-func TestCleanupTokensForSession_WebClient_DeletesSessionWebKey(t *testing.T) {
+func TestCleanupTokensForSession_WebClient_DeletesCanonicalAndLegacyKeys(t *testing.T) {
 	rdb, cleanup := testhelpers.SetupTestRedis(t)
 	defer cleanup()
 	ctx := context.Background()
 	log := logger.New("development")
 
-	require.NoError(t, rdb.Set(ctx, "attestation:s-web:web", `{"token":"a"}`, time.Hour).Err())
+	const sidWeb = "00000000-0000-4000-8000-000000000303"
+	require.NoError(t, rdb.Set(ctx, attestation.TokenKey(sidWeb), `{"token":"cur"}`, time.Hour).Err())
+	require.NoError(t, rdb.Set(ctx, "attestation:"+sidWeb+":web", `{"token":"legacy"}`, time.Hour).Err())
 
-	deleted := attestation.CleanupTokensForSession(ctx, rdb, log, "s-web")
-	require.Equal(t, 1, deleted)
-	require.False(t, exists(t, rdb, "attestation:s-web:web"))
+	deleted := attestation.CleanupTokensForSession(ctx, rdb, log, sidWeb)
+	require.Equal(t, 2, deleted)
+	require.False(t, exists(t, rdb, attestation.TokenKey(sidWeb)))
+	require.False(t, exists(t, rdb, "attestation:"+sidWeb+":web"))
 }
 
 func TestCleanupTokensForSession_NoMatch_ReturnsZero(t *testing.T) {

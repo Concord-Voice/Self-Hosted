@@ -26,21 +26,21 @@ import (
 )
 
 const (
-	maxVerifiedBackupEmails        = 2
-	backupEmailVerifyTTL           = 10 * time.Minute
-	redisKeyBackupEmailVerifyCode  = "backup_email_verify:%s"
-	redisKeyBackupEmailSelfRemove  = "backup_email_self_remove:%s"
-	redisKeyPrimaryEmailChangePfx  = "primary_email_change:"
-	errMsgFailedLoadBackupEmails   = "Failed to load backup emails"
-	errMsgFailedAddBackupEmail     = "Failed to add backup email"
-	errMsgEmailAlreadyInUse        = "Email address is already in use"
-	errMsgCodeMustBe6Digits        = "Verification code must be 6 digits"
-	errMsgVerificationUnavailable  = "Verification service unavailable"
-	errMsgFailedVerifyBackupEmail  = "Failed to verify backup email"
-	errMsgFailedRemoveBackupEmail  = "Failed to remove backup email"
-	errMsgFailedUpdateEmailTarget  = "Failed to update email MFA target"
-	errMsgFailedStartEmailChange   = "Failed to start email change"
-	errMsgFailedUpdateEmail        = "Failed to update email"
+	maxVerifiedBackupEmails       = 2
+	backupEmailVerifyTTL          = 10 * time.Minute
+	redisKeyBackupEmailVerifyCode = "backup_email_verify:%s"
+	redisKeyBackupEmailSelfRemove = "backup_email_self_remove:%s"
+	redisKeyPrimaryEmailChangePfx = "primary_email_change:"
+	errMsgFailedLoadBackupEmails  = "Failed to load backup emails"
+	errMsgFailedAddBackupEmail    = "Failed to add backup email"
+	errMsgEmailAlreadyInUse       = "Email address is already in use"
+	errMsgCodeMustBe6Digits       = "Verification code must be 6 digits"
+	errMsgVerificationUnavailable = "Verification service unavailable"
+	errMsgFailedVerifyBackupEmail = "Failed to verify backup email"
+	errMsgFailedRemoveBackupEmail = "Failed to remove backup email"
+	errMsgFailedUpdateEmailTarget = "Failed to update email MFA target"
+	errMsgFailedStartEmailChange  = "Failed to start email change"
+	errMsgFailedUpdateEmail       = "Failed to update email"
 )
 
 type backupEmailItem struct {
@@ -701,15 +701,17 @@ func applyPrimaryEmailChangeTx(ctx context.Context, tx *sql.Tx, userID, newEmail
 		return http.StatusInternalServerError, errMsgFailedUpdateEmail
 	}
 
-	var oldEmail string
+	var oldEmail sql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&oldEmail); err != nil {
 		return http.StatusInternalServerError, errMsgFailedUpdateEmail
 	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO user_email_reservations (user_id, normalized_email, reason, reserved_until)
-		VALUES ($1, $2, 'displaced_primary', NOW() + interval '72 hours')
-	`, userID, auth.NormalizeEmail(oldEmail)); err != nil {
-		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+	if oldEmail.Valid && oldEmail.String != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO user_email_reservations (user_id, normalized_email, reason, reserved_until)
+			VALUES ($1, $2, 'displaced_primary', NOW() + interval '72 hours')
+		`, userID, auth.NormalizeEmail(oldEmail.String)); err != nil {
+			return http.StatusInternalServerError, errMsgFailedUpdateEmail
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE users SET email = $1, email_verified = TRUE WHERE id = $2`, newEmail, userID); err != nil {
 		return http.StatusInternalServerError, errMsgFailedUpdateEmail

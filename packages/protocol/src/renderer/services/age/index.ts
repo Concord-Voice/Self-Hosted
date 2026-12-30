@@ -26,3 +26,17 @@ export {
   type ObligationSource,
   type ResolvedJurisdictionObligation,
 } from './jurisdictionObligation';
+
+export {
+  AGE_ASSURANCE_SUB_HASH_DOMAIN,
+  AGE_CLAIM_CANONICAL_V2_VERSION,
+  ALLOWED_OBLIGATION_SOURCES,
+  AgeClaimV2Schema,
+  buildAgeClaimCanonicalV2,
+  validateAgeClaimV2,
+  type AgeAssuranceProvider,
+  type AgeClaimConfidence,
+  type AgeClaimKind,
+  type AgeClaimObligationSource,
+  type AgeClaimV2,
+} from './ageClaimCanonicalV2';

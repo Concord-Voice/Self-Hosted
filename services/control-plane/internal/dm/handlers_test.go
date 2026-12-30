@@ -3767,6 +3767,9 @@ func TestUpdateMemberRoleInvalidRole(t *testing.T) {
 func TestDeleteGroupSuccess(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "delgrp1")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	member := ts.CreateTestUser(t, "delgrp2")
 
 	convID := createTestGroup(t, ts, admin, member)
@@ -3811,6 +3814,9 @@ func TestDeleteGroupRejectsStaleCredentialEpoch(t *testing.T) {
 func TestDeleteGroupSerializesWithConcurrentKeyRevocation(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "delgrpconcurrent1")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	member := ts.CreateTestUser(t, "delgrpconcurrent2")
 	convID := createTestGroup(t, ts, admin, member)
 	ts.SeedDMKeyRevocation(t, convID, 1, 2)
@@ -3913,6 +3919,9 @@ func TestAddMemberSerializesBeforeConcurrentGroupDeletion(t *testing.T) {
 	admin := ts.CreateTestUser(t, "adddelconcurrent1")
 	member := ts.CreateTestUser(t, "adddelconcurrent2")
 	target := ts.CreateTestUser(t, "adddelconcurrent3")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	ts.CreateFriendship(t, admin.ID, target.ID, statusAccepted)
 	convID := createTestGroup(t, ts, admin, member)
 	ts.SeedDMKey(t, convID, admin.ID, 1)
@@ -4014,6 +4023,9 @@ func TestRemoveMemberSerializesBeforeConcurrentGroupDeletion(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "remdelconcurrent1")
 	member := ts.CreateTestUser(t, "remdelconcurrent2")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	convID := createTestGroup(t, ts, admin, member)
 	ts.SeedDMKey(t, convID, admin.ID, 1)
 
@@ -4306,6 +4318,9 @@ func TestUpdateMemberRoleNonExistentConversation(t *testing.T) {
 func TestDeleteGroupVerifiesAllDataDeleted(t *testing.T) {
 	ts := setupTS(t)
 	admin := ts.CreateTestUser(t, "delvad1")
+	_, optErr := ts.DB.Exec(`INSERT INTO privacy_settings (user_id, require_auth_before_purge) VALUES ($1, FALSE)
+		ON CONFLICT (user_id) DO UPDATE SET require_auth_before_purge = FALSE`, admin.ID)
+	require.NoError(t, optErr)
 	member := ts.CreateTestUser(t, "delvad2")
 
 	convID := createTestGroup(t, ts, admin, member)

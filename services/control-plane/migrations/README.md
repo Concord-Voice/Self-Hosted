@@ -89,10 +89,35 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000277)
+## Existing Migrations (000001–000287)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
+
+### DM expiration backfill scope
+
+| # | Name | Tables/Changes |
+| --- | --- | --- |
+| 000287 | phone_consent_evidence | Adds the consent evidence to `phone_mfa_consent_events`, all nullable: the sealed number (`phone_ciphertext`, `phone_nonce`, `encryption_key_version`, set together and only on a `grant`), `ip_address`, `client_application`, `client_version` and `grant_consent_id` (only on a `withdraw`; not a foreign key). The CHECKs are NOT VALID on purpose and need no later validation, because the columns are new. No backfill. Apply before the binary. Down takes ACCESS EXCLUSIVE and refuses with `restrict_violation` while any row holds evidence; after a refused down, confirm `phone_ciphertext` exists, then force **287**; after a failed up it does not exist, so force **286** and migrate again. |
+| 000286 | validate_nullable_email_and_recovery_fks | Validates `chk_users_email_non_empty` and `fk_local_recovery_tokens_user` created in `000285` in a separate transaction (`SHARE UPDATE EXCLUSIVE`). Down migration is a no-op. |
+| 000285 | nullable_email_and_age_policy | Drops `NOT NULL` on `users.email`, adds `chk_users_email_non_empty` (`NOT VALID`) and `users.age_acknowledged_at`, and creates `local_recovery_tokens` (with `000229`/`000230` runtime-role hardening revoking `DELETE`) for Self-Hosted#116. Guarded down migration refuses rollback if any `users.email IS NULL`; force-recovery clean version is `285`. |
+| 000284 | validate_service_admission_invite_fks | Validates all `NOT VALID` foreign-key constraints on `service_roles` and `service_invites` created in `000283` in a separate transaction (`SHARE UPDATE EXCLUSIVE`). Down migration is a no-op. |
+| 000283 | service_admission_invites | Adds dedicated `service_roles` and `service_invites` ledger (with inline 1:1 reservation state, terminal immutability trigger, `owner_bootstrap` CLI-only CHECK, single-owner/single-live-bootstrap partial unique indexes, and `000229`/`000230` runtime-role hardening revoking `DELETE`) for Self-Hosted#115. Guarded down migration locks both tables `ACCESS EXCLUSIVE` before verifying emptiness; force-recovery clean version is `283` (never `282`). |
+| 000282 | add_dm_expiration_backfill_author | Adds nullable `dm_conversations.expiration_backfill_author_id` so 1:1 DM retroactive expiration backfills remain scoped to the acting participant across resumed batches; guarded down refuses while any author-scoped marker is non-NULL. |
+
+### Self-hosted service identity
+
+| # | Name | Tables/Changes |
+| --- | --- | --- |
+| 000281 | server_identity_public_service_id | Adds immutable `server_identity.public_service_id` UUID for pre-auth `GET /api/v1/service/descriptor` identity negotiation (#112). Down migration refuses while any `server_identity` row exists unless `concord.allow_destructive_service_identity_rollback = 'on'`. |
+
+### Redemption codes and server names
+
+| # | Name | Tables/Changes |
+| --- | --- | --- |
+| 000278 | sanitize_redemption_and_server_names | Backfills `redemption_codes` (`max_redemptions = 1` for single-use codes with null or greater-than-one limits, and revokes nonpositive limits) and normalizes `servers.name` values (control-char replacement, trim, 100-char cap, fallback for names shorter than 3 chars), refreshing `server_directory_listings.search_document` for modified servers. Irreversible no-op down migration. |
+| 000279 | add_redemption_and_server_name_checks | Adds `NOT VALID` check constraints `chk_redemption_codes_single_use_max_redemptions`, `chk_redemption_codes_max_redemptions_positive`, and `chk_servers_name_valid`. Down drops the constraints. |
+| 000280 | validate_redemption_and_server_name_checks | Validates the three constraints from 000279 in a separate transaction (`SHARE UPDATE EXCLUSIVE`). Down is a no-op (`000279` down drops the constraints). |
 
 ### Voice lifecycle
 

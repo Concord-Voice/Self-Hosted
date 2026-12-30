@@ -64,7 +64,7 @@ func TestSetMute_Server_HappyPath(t *testing.T) {
 func TestSetMute_Channel_HappyPath(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "muteuser2")
-	serverID := ts.CreateTestServer(t, user.ID, "S")
+	serverID := ts.CreateTestServer(t, user.ID, "srv-1")
 	channelID := ts.CreateTestChannel(t, serverID, "general")
 
 	w := ts.DoRequest("PUT", pathMute, muteBody("channel", channelID, true, ""), testhelpers.AuthHeaders(user.AccessToken))
@@ -102,7 +102,7 @@ func TestSetMute_DM_HappyPath(t *testing.T) {
 func TestSetMute_WithMutedUntil(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "muteuser4")
-	serverID := ts.CreateTestServer(t, user.ID, "S")
+	serverID := ts.CreateTestServer(t, user.ID, "srv-1")
 
 	until := time.Now().Add(1 * time.Hour).UTC().Format(time.RFC3339)
 	w := ts.DoRequest("PUT", pathMute, muteBody("server", serverID, true, until), testhelpers.AuthHeaders(user.AccessToken))
@@ -122,7 +122,7 @@ func TestSetMute_WithMutedUntil(t *testing.T) {
 func TestSetMute_UpsertOverwritesPriorRow(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "muteuser5")
-	serverID := ts.CreateTestServer(t, user.ID, "S")
+	serverID := ts.CreateTestServer(t, user.ID, "srv-1")
 
 	// First mute with expiry
 	until := time.Now().Add(1 * time.Hour).UTC().Format(time.RFC3339)
@@ -150,7 +150,7 @@ func TestSetMute_UpsertOverwritesPriorRow(t *testing.T) {
 func TestSetMute_MutedUntilIgnoredWhenUnmuting(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "muteuser6")
-	serverID := ts.CreateTestServer(t, user.ID, "S")
+	serverID := ts.CreateTestServer(t, user.ID, "srv-1")
 
 	// Sending muted=false WITH muted_until is nonsense; the handler should
 	// store NULL because the timer is meaningless on an unmuted row.
@@ -190,7 +190,7 @@ func TestSetMute_InvalidTargetID(t *testing.T) {
 func TestSetMute_InvalidMutedUntilFormat(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "muteuser9")
-	serverID := ts.CreateTestServer(t, user.ID, "S")
+	serverID := ts.CreateTestServer(t, user.ID, "srv-1")
 
 	w := ts.DoRequest("PUT", pathMute,
 		muteBody("server", serverID, true, "next tuesday"),
@@ -223,7 +223,7 @@ func TestListPreferences_EmptyByDefault(t *testing.T) {
 func TestListPreferences_ReturnsAllForCaller(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "listuser2")
-	serverID := ts.CreateTestServer(t, user.ID, "S")
+	serverID := ts.CreateTestServer(t, user.ID, "srv-1")
 	channelID := ts.CreateTestChannel(t, serverID, "general")
 	dmID := uuid.NewString()
 
@@ -306,8 +306,8 @@ func TestGetServerMuteStates_ServerAndChannelPrefs(t *testing.T) {
 func TestGetServerMuteStates_ChannelsFromOtherServersExcluded(t *testing.T) {
 	ts := setupTS(t)
 	user := ts.CreateTestUser(t, "stateuser2")
-	serverA := ts.CreateTestServer(t, user.ID, "A")
-	serverB := ts.CreateTestServer(t, user.ID, "B")
+	serverA := ts.CreateTestServer(t, user.ID, "Alpha")
+	serverB := ts.CreateTestServer(t, user.ID, "Bravo")
 	channelB := ts.CreateTestChannel(t, serverB, "general")
 
 	// Mute a channel that belongs to serverB. Asking for serverA's mute-states

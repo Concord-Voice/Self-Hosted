@@ -152,12 +152,17 @@ const (
 // The due collect runs only when the context kept pins before and does not
 // now, and only AFTER the move, so it sees stamps the move restored as well as
 // stamps a pin left on a row already due (D-C).
-func reconcilePinnedRows(ctx context.Context, tx *sql.Tx, scope scope, id string, request Request, transition Transition) ([]string, error) {
+func reconcilePinnedRows(ctx context.Context, tx *sql.Tx, scope scope, id string, request Request, transition Transition, applyAuthorID *string) ([]string, error) {
 	if transition.Current.UpdatedAt == nil {
 		return nil, fmt.Errorf("reconcile %s pinned expiry: accepted cutoff missing", scope.name)
 	}
 	cutoff := *transition.Current.UpdatedAt
 	keep := transition.Current.KeepsPins()
+
+	var authorArg any
+	if applyAuthorID != nil {
+		authorArg = *applyAuthorID
+	}
 
 	var query string
 	var args []any
@@ -169,27 +174,65 @@ func reconcilePinnedRows(ctx context.Context, tx *sql.Tx, scope scope, id string
 			return nil, fmt.Errorf("reconcile %s pinned expiry: apply without a window", scope.name)
 		}
 		query, args = scope.reconcileApplySQL, []any{id, cutoff, *transition.Current.WindowSeconds, keep}
+		if scope.hasAuthorScope {
+			args = append(args, authorArg)
+		}
 	case keep:
 		query, args = scope.holdPinnedSQL, []any{id, cutoff}
 	default:
 		query, args = scope.releaseHeldSQL, []any{id}
+		if scope.hasAuthorScope {
+			args = append(args, authorArg)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return nil, fmt.Errorf("reconcile %s pinned expiry: %w", scope.name, err)
+	}
+	// When scoping a 1:1 DM mutation to the actor's own rows, preserve I-HELD
+	// (no held stamp under !K) without expiring the peer's pins, and preserve
+	// I-KEEP (no future stamp under K) on any peer pins.
+	if err := reconcileScopedPeerPins(ctx, tx, scope, id, request, transition, applyAuthorID); err != nil {
+		return nil, err
 	}
 
 	if !transition.Previous.KeepsPins() || keep {
 		return nil, nil
 	}
-	return collectDuePinned(ctx, tx, scope, id, transition)
+	return collectDuePinned(ctx, tx, scope, id, transition, applyAuthorID)
+}
+
+func reconcileScopedPeerPins(ctx context.Context, tx *sql.Tx, scope scope, id string, request Request, transition Transition, applyAuthorID *string) error {
+	if !scope.hasAuthorScope || applyAuthorID == nil {
+		return nil
+	}
+	if !transition.Current.KeepsPins() {
+		if _, err := tx.ExecContext(ctx, scope.dropOtherHeldSQL, id, *applyAuthorID); err != nil {
+			return fmt.Errorf("reconcile %s peer pinned expiry: %w", scope.name, err)
+		}
+		return nil
+	}
+	if request.Retroactive == "apply" {
+		if _, err := tx.ExecContext(ctx, scope.holdPinnedSQL, id, *transition.Current.UpdatedAt); err != nil {
+			return fmt.Errorf("hold %s pinned expiry: %w", scope.name, err)
+		}
+	}
+	return nil
 }
 
 // collectDuePinned reads the pinned rows already past the accepted cutoff. It
 // is bounded by the pin cap through the pinned index and, for a context with
 // legacy pins beyond the cap, by one expiry batch; anything it cannot carry is
 // deleted by the next sweep, which needs no help to find a stamped row.
-func collectDuePinned(ctx context.Context, tx *sql.Tx, scope scope, id string, transition Transition) (due []string, returnErr error) {
-	rows, err := tx.QueryContext(ctx, scope.duePinnedSQL, id, *transition.Current.UpdatedAt, purge.MaxExpiryCandidateIDs)
+func collectDuePinned(ctx context.Context, tx *sql.Tx, scope scope, id string, transition Transition, applyAuthorID *string) (due []string, returnErr error) {
+	args := []any{id, *transition.Current.UpdatedAt, purge.MaxExpiryCandidateIDs}
+	if scope.hasAuthorScope {
+		var authorArg any
+		if applyAuthorID != nil {
+			authorArg = *applyAuthorID
+		}
+		args = append(args, authorArg)
+	}
+	rows, err := tx.QueryContext(ctx, scope.duePinnedSQL, args...)
 	if err != nil {
 		return nil, fmt.Errorf("collect due %s pinned messages: %w", scope.name, err)
 	}
