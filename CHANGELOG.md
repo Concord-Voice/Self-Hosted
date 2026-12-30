@@ -78,6 +78,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 ### Fixed
 
 - **Encryption:** Replacing an account's encryption key now deletes its recovery key, which could only open the old one. Before, a later recovery with it brought back the old private key and lost the new one. Set up a new recovery key afterwards. A recovery key that was made before an earlier replacement is not repaired: set up a new one if you replaced your encryption key since you made it.
+- **Development:** The control plane starts again when Docker Compose runs it with the default SaaS instance type. The base Compose file and `.env.example` asked for the self-hosted email and age policies, which a SaaS instance refuses. If your root `.env` came from an earlier `.env.example`, remove its `EMAIL_POLICY` and `AGE_POLICY` lines.
 - **Accounts:** On a self-hosted server with `EMAIL_POLICY=optional` or `disabled`, an account without an email address can open the live connection, keeps its access after a password or key change, and can erase itself. No email confirmation is asked for when none could arrive.
 - **Accounts:** Password sign-in works again for an account whose email address is stored with capital letters, when it is typed the same way, and never picks another account whose address differs only by case.
 - **Accounts:** Registration again refuses an email address that has no real domain, such as an IP address or `localhost`.
