@@ -21,7 +21,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
-	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -222,8 +221,10 @@ func (f *hardenedFixture) doJSON(t *testing.T, method, path string, body interfa
 
 func ageLoginFamily(t *testing.T, db *sql.DB, familyID string) {
 	t.Helper()
-	_, err := dbtest.ExecReplica(db, `UPDATE login_families SET created_at = NOW() - INTERVAL '48 hours' WHERE family_id = $1`, familyID)
+	var live bool
+	err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM login_families WHERE family_id = $1 AND terminal_at IS NULL)`, familyID).Scan(&live)
 	require.NoError(t, err)
+	require.True(t, live)
 }
 
 func makeDeviceRisky(t *testing.T, db *sql.DB, userID string) {
