@@ -851,7 +851,7 @@ func TestHandlers_PoolSafety_GreenButProspective(t *testing.T) {
 			name: "WebAuthnDeleteCredential, fresh WebAuthn proof", userID: factorUser,
 			method: http.MethodDelete, path: "/webauthn/credentials/" + factorCredentialID, route: "/webauthn/credentials/:id",
 			body:    fmt.Sprintf(`{"password":%q,"mfa_code":%q}`, iuPassword, webAuthnProof),
-			handler: h.WebAuthnDeleteCredential,
+			handler: func(c *gin.Context) { iuAddWebAuthnCredential(t, db, factorUser); h.WebAuthnDeleteCredential(c) },
 		},
 	}
 

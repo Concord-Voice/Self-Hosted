@@ -121,7 +121,7 @@ func TestTOTPReveal_Integration(t *testing.T) {
 	assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 	body := iuBody(t, w)
 	assert.Equal(t, secret, body["secret"])
-	assert.NotEmpty(t, body["qr_code_url"])
+	assert.NotEmpty(t, body["otpauth_url"])
 
 	// Wrong password fails closed
 	c, w = iuGinContext(http.MethodPost, "/api/v1/mfa/totp/reveal",
@@ -185,10 +185,13 @@ func TestTOTPRotate_BranchB_SoleTOTP_FinishAndMidRotationWebAuthn(t *testing.T) 
 	newSecret, ok := beginBody["secret"].(string)
 	require.True(t, ok)
 	require.NotEmpty(t, newSecret)
+	rotationID, ok := beginBody["rotation_id"].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, rotationID)
 
 	// Finish swaps secret + name atomically and preserves backup codes
 	c, w = iuGinContext(http.MethodPost, "/api/v1/mfa/totp/rotate/finish",
-		fmt.Sprintf(`{"code":%q,"authenticator_name":"Rotated App"}`, iuTOTPCode(t, newSecret)), userID, "")
+		fmt.Sprintf(`{"rotation_id":%q,"code":%q,"authenticator_name":"Rotated App"}`, rotationID, iuTOTPCode(t, newSecret)), userID, "")
 	h.TOTPRotateFinish(c)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
@@ -206,10 +209,12 @@ func TestTOTPRotate_BranchB_SoleTOTP_FinishAndMidRotationWebAuthn(t *testing.T) 
 	midBody := iuBody(t, w)
 	midSecret, ok := midBody["secret"].(string)
 	require.True(t, ok)
+	midRotationID, ok := midBody["rotation_id"].(string)
+	require.True(t, ok)
 	iuAddWebAuthnCredential(t, db, userID)
 
 	c, w = iuGinContext(http.MethodPost, "/api/v1/mfa/totp/rotate/finish",
-		fmt.Sprintf(`{"code":%q}`, iuTOTPCode(t, midSecret)), userID, "")
+		fmt.Sprintf(`{"rotation_id":%q,"code":%q}`, midRotationID, iuTOTPCode(t, midSecret)), userID, "")
 	h.TOTPRotateFinish(c)
 	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 }

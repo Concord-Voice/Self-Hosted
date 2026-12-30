@@ -747,7 +747,7 @@ func (h *Handler) TOTPRotateBegin(c *gin.Context) {
 		}
 		if !spent {
 			c.JSON(http.StatusForbidden, gin.H{
-				"error":        errMsgTOTPRotateNeedWebAuthn,
+				"error":        stepup.ErrMsgInvalidMFACode,
 				"mfa_required": true,
 				"methods":      []string{"webauthn"},
 			})

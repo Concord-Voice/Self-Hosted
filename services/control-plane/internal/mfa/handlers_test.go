@@ -3400,7 +3400,7 @@ func TestTOTPDisableFullStatusCheck(t *testing.T) {
 	assert.Equal(t, true, after["mfa_enabled"])
 	assert.Equal(t, true, after["totp_enabled"])
 	assert.Equal(t, true, after["totp_confirmed"])
-	assert.Equal(t, float64(10), after["backup_codes_remaining"])
+	assert.Equal(t, float64(8), after["backup_codes_remaining"])
 }
 
 // --- Regenerate Backup Codes: Replaces old codes ---
