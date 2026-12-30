@@ -76,6 +76,7 @@ var agInventory = map[string]map[string]agColumn{
 		"username":                   {Class: agNonMaterial, Change: `'agx' || replace(gen_random_uuid()::text, '-', '')`},
 		"email_verified":             {Class: agNonMaterial, Change: `TRUE`}, // spec §6.5: settings and mirrors, not material
 		"age_verified":               {Class: agNonMaterial, Change: `TRUE`},
+		"age_acknowledged_at":        {Class: agNonMaterial, Change: agEarlierT},
 		"created_at":                 {Class: agNonMaterial, Change: agEarlierT},
 		"updated_at":                 {Class: agNonMaterial, Change: agEarlierT},
 		"display_name":               {Class: agNonMaterial, Change: `'dn'`},

@@ -116,7 +116,7 @@ func TestLoginLockoutEmitsClosedSecurityControlEvent(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: mini.Addr()})
 	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
 	const email = "locked@example.test"
-	require.NoError(t, rdb.Set(context.Background(), fmt.Sprintf(redisKeyLoginLockout, email), "1", time.Minute).Err())
+	require.NoError(t, rdb.Set(context.Background(), fmt.Sprintf(redisKeyLoginLockout, unknownLoginLockoutKey(email)), "1", time.Minute).Err())
 	var routineOutput bytes.Buffer
 	handler := NewHandler(nil, rdb, logger.NewWithWriter(&routineOutput), "test", nil)
 	recorder := &securityEventRecorder{}

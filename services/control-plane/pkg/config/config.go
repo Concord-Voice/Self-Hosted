@@ -383,6 +383,8 @@ type Config struct {
 	WebAuthnRPID             string   // Relying Party ID (domain, e.g. "concordvoice.chat")
 	WebAuthnRPOrigins        []string // Allowed origins for WebAuthn (e.g. "https://concordvoice.chat")
 	RequireMFAAtSignup       bool     // REQUIRE_MFA_AT_SIGNUP: true by default on saas, false by default on self-hosted
+	EmailPolicy              string   // EMAIL_POLICY: required|optional|disabled (required on saas; optional default on self-hosted)
+	AgePolicy                string   // AGE_POLICY: enabled|disabled (enabled on saas; disabled default on self-hosted)
 	TermsURL                 string   // TERMS_URL: public HTTPS Terms of Service URL
 	PrivacyPolicyURL         string   // PRIVACY_POLICY_URL: public HTTPS Privacy Policy URL
 	PhoneMFA                 PhoneMFAConfig
@@ -611,6 +613,14 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	emailPolicy, err := loadEmailPolicy(os.LookupEnv, instanceType)
+	if err != nil {
+		return nil, err
+	}
+	agePolicy, err := loadAgePolicy(os.LookupEnv, instanceType)
+	if err != nil {
+		return nil, err
+	}
 	termsURL, privacyPolicyURL, err := loadLegalPolicyURLs(os.LookupEnv, instanceType)
 	if err != nil {
 		return nil, err
@@ -676,6 +686,8 @@ func Load() (*Config, error) {
 		WebAuthnRPID:              getEnv("WEBAUTHN_RP_ID", "localhost"),
 		WebAuthnRPOrigins:         parseOrigins(getEnv("WEBAUTHN_RP_ORIGINS", "http://localhost:3001")),
 		RequireMFAAtSignup:        requireMFAAtSignup,
+		EmailPolicy:               emailPolicy,
+		AgePolicy:                 agePolicy,
 		TermsURL:                  termsURL,
 		PrivacyPolicyURL:          privacyPolicyURL,
 		PhoneMFA:                  phoneMFA,
@@ -1752,7 +1764,7 @@ func (c *Config) validateProduction() error {
 		// rejected earlier, regardless of environment.
 		{(c.TURNSecret == "") == (c.TURNSecretFile == ""),
 			"exactly one of TURN_SECRET or TURN_SECRET_FILE must be set in production. Neither leaves voice with no TURN credential source; both leaves the active key ambiguous."},
-		{c.SMTPHost == "",
+		{c.smtpHostMissingInProduction(),
 			"SMTP_HOST must be set in production. Email verification cannot fall back to dev mode (logging codes to stdout) in production."},
 		{c.StorageAccessKey == "",
 			"STORAGE_ACCESS_KEY (or MINIO_ACCESS_KEY alias) must be set in production."},
@@ -1879,10 +1891,40 @@ func (c *Config) validateProduction() error {
 		}
 	}
 
+	if err := c.validateRegistrationPolicyProduction(); err != nil {
+		return err
+	}
+
 	if err := c.validateAttestation(); err != nil {
 		return err
 	}
 
+	return nil
+}
+
+func (c *Config) smtpHostMissingInProduction() bool {
+	return c.SMTPHost == "" && (!IsSelfHostedInstance(c.InstanceType) || c.EmailPolicy != EmailPolicyDisabled)
+}
+
+func (c *Config) validateRegistrationPolicyProduction() error {
+	guards := []struct {
+		bad bool
+		msg string
+	}{
+		{c.EmailPolicy != "" && c.EmailPolicy != EmailPolicyRequired && c.EmailPolicy != EmailPolicyOptional && c.EmailPolicy != EmailPolicyDisabled,
+			"EMAIL_POLICY must be one of required, optional, or disabled."},
+		{!IsSelfHostedInstance(c.InstanceType) && c.EmailPolicy != "" && c.EmailPolicy != EmailPolicyRequired,
+			"EMAIL_POLICY must be required on SaaS deployments."},
+		{c.AgePolicy != "" && c.AgePolicy != AgePolicyEnabled && c.AgePolicy != AgePolicyDisabled,
+			"AGE_POLICY must be enabled or disabled."},
+		{!IsSelfHostedInstance(c.InstanceType) && c.AgePolicy != "" && c.AgePolicy != AgePolicyEnabled,
+			"AGE_POLICY must be enabled on SaaS deployments."},
+	}
+	for _, g := range guards {
+		if g.bad {
+			return fmt.Errorf("FATAL: %s", g.msg)
+		}
+	}
 	return nil
 }
 

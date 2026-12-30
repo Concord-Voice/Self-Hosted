@@ -1659,10 +1659,10 @@ func TestLogin_PasswordDisabled_DoesNotIncrementLockout(t *testing.T) {
 		require.Equal(t, http.StatusForbidden, w.Code)
 	}
 
-	// Precise invariant: per-email lockout counters MUST NOT exist.
-	attemptsKey := "login_attempts:" + user.Email
-	lockoutKey := "login_lockout:" + user.Email
-	lockoutCountKey := "login_lockout_count:" + user.Email
+	// Precise invariant: canonical user lockout counters MUST NOT exist.
+	attemptsKey := "login_attempts:uid:" + user.ID
+	lockoutKey := "login_lockout:uid:" + user.ID
+	lockoutCountKey := "login_lockout_count:uid:" + user.ID
 	exists, err := ts.Redis.Exists(rctx, attemptsKey, lockoutKey, lockoutCountKey).Result()
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), exists, "SSO short-circuit must not engage per-email lockout counter")
@@ -1718,9 +1718,9 @@ func TestLogin_PasswordDisabled_NoIdentities_Returns500(t *testing.T) {
 	assert.NotContains(t, resp, "providers",
 		"500 sso_account_misconfigured response must not include a providers field — that's the 403 path's contract")
 
-	// Per-email lockout counter MUST NOT be engaged for the integrity-error path.
+	// Canonical user lockout counter MUST NOT be engaged for the integrity-error path.
 	rctx := context.Background()
-	attemptsKey := "login_attempts:" + user.Email
+	attemptsKey := "login_attempts:uid:" + user.ID
 	exists, err := ts.Redis.Exists(rctx, attemptsKey).Result()
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), exists,

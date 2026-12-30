@@ -1587,7 +1587,7 @@ func TestTOTPSetupFailsWhenItCannotCheckExistingEnrollment(t *testing.T) {
 func TestTOTPSetupFailsWhenItCannotReadTheAccountEmail(t *testing.T) {
 	h, _ := scriptedHandler(t, &mfaEventDB{passwordHash: correctPasswordHash(t)}, "test",
 		scriptedAnswer{match: "SELECT confirmed FROM user_mfa_totp", noRows: true},
-		scriptedAnswer{match: "SELECT email FROM users", err: errReadFailed})
+		scriptedAnswer{match: "SELECT email, username FROM users", err: errReadFailed})
 	c, response := enrollRequest("/api/v1/auth/mfa/totp/setup", `{"password":"correct"}`, "session-a")
 
 	h.TOTPSetup(c)
@@ -1599,7 +1599,7 @@ func TestTOTPSetupFailsWhenItCannotReadTheAccountEmail(t *testing.T) {
 func TestTOTPSetupFailsWhenItCannotStoreTheSecret(t *testing.T) {
 	h, _ := scriptedHandler(t, &mfaEventDB{passwordHash: correctPasswordHash(t), failFirstExec: true}, "test",
 		scriptedAnswer{match: "SELECT confirmed FROM user_mfa_totp", noRows: true},
-		scriptedAnswer{match: "SELECT email FROM users", values: []driver.Value{"fixture@example.test"}})
+		scriptedAnswer{match: "SELECT email, username FROM users", values: []driver.Value{"fixture@example.test", "user-fixture"}})
 	h.keyring = testKeyring(t)
 	c, response := enrollRequest("/api/v1/auth/mfa/totp/setup", `{"password":"correct"}`, "session-a")
 
