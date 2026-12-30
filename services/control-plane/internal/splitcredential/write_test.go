@@ -1,6 +1,7 @@
 package splitcredential_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -17,28 +18,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 )
 
 const rawNewPassword = "Another-Passw0rd!" // pragma: allowlist secret
-
-func readState(t *testing.T, ts *testhelpers.TestServer, userID string) splitcredential.State {
-	t.Helper()
-	s, err := splitcredential.Read(t.Context(), ts.DB, uuid.MustParse(userID))
-	require.NoError(t, err)
-	return s
-}
-
-func passwordMatches(t *testing.T, ts *testhelpers.TestServer, userID, password string) bool {
-	t.Helper()
-	var hash string
-	require.NoError(t, ts.DB.QueryRow(`SELECT password_hash FROM users WHERE id = $1`, userID).Scan(&hash))
-	ok, err := auth.VerifyPassword(password, hash)
-	require.NoError(t, err)
-	return ok
-}
 
 // verifyRecovery passes the email-code step and returns its answer.
 func verifyRecovery(t *testing.T, ts *testhelpers.TestServer, user testhelpers.TestUser) (token string, state splitcredential.State) {
@@ -56,15 +40,6 @@ func verifyRecovery(t *testing.T, ts *testhelpers.TestServer, user testhelpers.T
 	}
 	testhelpers.ParseJSON(t, w, &answer)
 	return answer.Token, answer.Credential
-}
-
-func clearRateLimits(t *testing.T, ts *testhelpers.TestServer) {
-	t.Helper()
-	keys, err := ts.Redis.Keys(t.Context(), "ratelimit:*").Result()
-	require.NoError(t, err)
-	if len(keys) > 0 {
-		require.NoError(t, ts.Redis.Del(t.Context(), keys...).Err())
-	}
 }
 
 // The four requests that write an existing account's credential share one set
@@ -137,7 +112,7 @@ func TestCredentialWriters(t *testing.T) {
 		}
 		t.Run(writer.name+" of a legacy account", func(t *testing.T) {
 			user := ts.CreateTestUser(t, fmt.Sprintf("legacywriter%d", i))
-			clearRateLimits(t, ts)
+			ts.ClearRateLimits(t)
 			addRecoveryKey(t, user.ID)
 			other := maps.Clone(legacy)
 			other["key_derivation_alg"] = "pbkdf2"
@@ -152,7 +127,7 @@ func TestCredentialWriters(t *testing.T) {
 		})
 		t.Run(writer.name, func(t *testing.T) {
 			user := ts.CreateTestUser(t, fmt.Sprintf("writer%d", i))
-			clearRateLimits(t, ts)
+			ts.ClearRateLimits(t)
 			first, next := ts.NewSplitCredential(t, 1), ts.NewSplitCredential(t, 2)
 
 			// Recovery may move a legacy account: TestRecoveryMovesALegacyAccount.
@@ -160,12 +135,12 @@ func TestCredentialWriters(t *testing.T) {
 				code, body := writer.send(t, user, user.Password, splitFields(first, 1))
 				require.Equal(t, http.StatusConflict, code, body)
 				require.Contains(t, body, `"credential_upgrade_required"`)
-				require.True(t, passwordMatches(t, ts, user.ID, user.Password))
+				require.True(t, ts.PasswordMatches(t, user.ID, user.Password))
 			}
 
 			ts.SplitAccount(t, user.ID, first)
 			addRecoveryKey(t, user.ID)
-			before := readState(t, ts, user.ID)
+			before := ts.CredentialState(t, user.ID)
 			require.Equal(t, first.String(), before.Descriptor)
 
 			with := func(key string, value any) map[string]any {
@@ -191,21 +166,21 @@ func TestCredentialWriters(t *testing.T) {
 				"a password in the clear":  {with("new_password", rawNewPassword), http.StatusBadRequest, `"invalid_credential"`},
 				"a non-canonical encoding": {with("credential_descriptor", " "+next.String()), http.StatusBadRequest, `"invalid_credential"`},
 			} {
-				clearRateLimits(t, ts)
+				ts.ClearRateLimits(t)
 				code, body := writer.send(t, user, first.Auth, refused.fields)
 				require.Equal(t, refused.status, code, "%s: %s", name, body)
 				require.Contains(t, body, refused.answer, name)
-				require.Equal(t, before, readState(t, ts, user.ID), name)
-				require.True(t, passwordMatches(t, ts, user.ID, first.Auth), name)
+				require.Equal(t, before, ts.CredentialState(t, user.ID), name)
+				require.True(t, ts.PasswordMatches(t, user.ID, first.Auth), name)
 			}
 
-			clearRateLimits(t, ts)
+			ts.ClearRateLimits(t)
 			code, body := writer.send(t, user, first.Auth, splitFields(next, 1))
 			require.Equal(t, http.StatusOK, code, body)
-			after := readState(t, ts, user.ID)
+			after := ts.CredentialState(t, user.ID)
 			require.Equal(t, next.String(), after.Descriptor)
 			require.EqualValues(t, 3, after.NextGeneration)
-			require.True(t, passwordMatches(t, ts, user.ID, next.Auth))
+			require.True(t, ts.PasswordMatches(t, user.ID, next.Auth))
 			require.Equal(t, writer.replacesKey, recoveryKeys(t, user.ID) == 0, "a recovery key must not outlive the key it wraps")
 			require.Equal(t, writer.replacesKey, after.AccountKeyGeneration != before.AccountKeyGeneration) // pragma: allowlist secret
 			var alg string
@@ -247,7 +222,7 @@ func TestRefusedBeforeTheSecondFactor(t *testing.T) {
 		require.NotEqual(t, http.StatusOK, code, body)
 		require.NotContains(t, body, `"credential_changed"`)
 	}
-	require.Equal(t, first.String(), readState(t, ts, user.ID).Descriptor)
+	require.Equal(t, first.String(), ts.CredentialState(t, user.ID).Descriptor)
 }
 
 // Both answers that hand out a wrapped key say which credential to build next.
@@ -295,7 +270,7 @@ func TestWriteTxLegacyAccount(t *testing.T) {
 	require.ErrorIs(t, write(splitcredential.Change{PasswordHash: "h", KeyDerivationAlg: "pbkdf2"}), splitcredential.ErrInvalid)
 
 	require.NoError(t, write(splitcredential.Change{KeyDerivationAlg: splitcredential.LegacyAlg}))
-	require.True(t, passwordMatches(t, ts, user.ID, user.Password), "an empty hash keeps the password")
+	require.True(t, ts.PasswordMatches(t, user.ID, user.Password), "an empty hash keeps the password")
 
 	split := splitcredential.Change{
 		Descriptor: c.String(), AccountKeyGeneration: 1, PasswordHash: "h",
@@ -304,7 +279,7 @@ func TestWriteTxLegacyAccount(t *testing.T) {
 	require.ErrorIs(t, write(split), splitcredential.ErrUpgradeRequired)
 	split.FromLegacy = true
 	require.NoError(t, write(split))
-	require.Equal(t, c.String(), readState(t, ts, user.ID).Descriptor)
+	require.Equal(t, c.String(), ts.CredentialState(t, user.ID).Descriptor)
 
 	_, err := ts.DB.Exec(`DELETE FROM public_keys WHERE user_id = $1`, user.ID)
 	require.NoError(t, err)
@@ -339,6 +314,34 @@ func TestConcurrentPasswordChanges(t *testing.T) {
 	winner := slices.Index(codes, http.StatusOK)
 	require.NotEqual(t, -1, winner, codes)
 	require.NotEqual(t, http.StatusOK, codes[1-winner])
-	require.Equal(t, next[winner].String(), readState(t, ts, user.ID).Descriptor)
-	require.True(t, passwordMatches(t, ts, user.ID, next[winner].Auth))
+	require.Equal(t, next[winner].String(), ts.CredentialState(t, user.ID).Descriptor)
+	require.True(t, ts.PasswordMatches(t, user.ID, next[winner].Auth))
+}
+
+func TestNewCredential(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	require.Equal(t, splitcredential.Initial{Protocol: "legacy"}, splitcredential.New(""))
+	c := ts.NewSplitCredential(t, 1)
+	require.Equal(t, splitcredential.Initial{Protocol: splitcredential.Protocol, Generation: 1}, splitcredential.New(c.String()))
+
+	later, salt := ts.NewSplitCredential(t, 2), c.Salt[:]
+	for name, tc := range map[string]struct {
+		descriptor, alg string
+		salt            []byte
+		want            error
+	}{
+		"legacy":              {"", splitcredential.LegacyAlg, nil, nil},
+		"legacy, no alg":      {"", "", nil, nil},
+		"split":               {c.String(), splitcredential.Protocol, salt, nil},
+		"legacy, split alg":   {"", splitcredential.Protocol, nil, splitcredential.ErrInvalid},
+		"split, legacy alg":   {c.String(), splitcredential.LegacyAlg, salt, splitcredential.ErrInvalid},
+		"split, another salt": {c.String(), splitcredential.Protocol, make([]byte, 16), splitcredential.ErrInvalid},
+		"split, generation 2": {later.String(), splitcredential.Protocol, later.Salt[:], splitcredential.ErrInvalid},
+		"not a descriptor":    {"[]", splitcredential.Protocol, salt, splitcredential.ErrInvalid},
+	} {
+		require.ErrorIs(t, splitcredential.CheckNew(t.Context(), ts.DB, tc.descriptor, tc.alg, tc.salt), tc.want, name)
+	}
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, splitcredential.CheckNew(gone, ts.DB, c.String(), splitcredential.Protocol, salt), context.Canceled)
 }

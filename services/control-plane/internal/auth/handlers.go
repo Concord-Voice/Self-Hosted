@@ -1971,12 +1971,19 @@ func (l *loginCandidate) lockoutKey(identifier string) string {
 	return CanonicalUserLockoutKey(l.user.ID)
 }
 
-// loginNameMatch is the SQL condition that finds the users row u by a name, and
-// its arguments: $1 is the normalized name. SSO registration stores the provider's address as given,
-// so an address is matched in any case: with a narrower match, two spellings
-// would get different credential settings and show that the account exists. Of
-// accounts whose addresses differ only by case, the typed spelling wins, then
-// the lower-case one.
+// lookupUserForLogin reads the login candidate plus the credential epoch the
+// password is about to be verified under. The epoch is returned SEPARATELY rather
+// than on models.User: that struct has a PublicUser() client-facing serializer, and
+// a revocation tag must not sit one careless edit away from the wire (#2418).
+// mfa_enabled_at is returned beside it, read before the login decides whether
+// MFA is owed, so the mint can tell that MFA was turned on in between.
+//
+// $1 is the normalized name. SSO registration stores the provider's address as
+// given, so an address is matched in any case: with a narrower match, two
+// spellings would get different credential settings and show that the account
+// exists. Of accounts whose addresses differ only by case, the typed spelling
+// wins, then the lower-case one. CredentialSettings finds the account with the
+// same subquery: change both together.
 //
 // The name is folded here and not in SQL. The made-up settings use this form, and
 // under some database locales LOWER folds other letters than Go does.
@@ -1985,33 +1992,20 @@ func (l *loginCandidate) lockoutKey(identifier string) string {
 // settings, which need no sign-in and cost no Argon2id computation. Both routes
 // allow 10 requests per address in 15 minutes. Add a non-unique index on
 // LOWER(email) when the table grows.
-func loginNameMatch(typed string, isEmail bool) (condition string, args []any) {
-	name := normalizeLoginName(typed)
-	if isEmail {
-		return `u.id = (SELECT m.id FROM users m WHERE LOWER(m.email) = $1
-			ORDER BY m.email = $2 DESC, m.email = $1 DESC, m.id LIMIT 1)`, []any{name, typed}
-	}
-	return `LOWER(u.username) = $1`, []any{name}
-}
-
-// lookupUserForLogin reads the login candidate plus the credential epoch the
-// password is about to be verified under. The epoch is returned SEPARATELY rather
-// than on models.User: that struct has a PublicUser() client-facing serializer, and
-// a revocation tag must not sit one careless edit away from the wire (#2418).
-// mfa_enabled_at is returned beside it, read before the login decides whether
-// MFA is owed, so the mint can tell that MFA was turned on in between.
 func (h *Handler) lookupUserForLogin(ctx context.Context, typed string, isEmail bool) (loginCandidate, error) {
 	var login loginCandidate
 	user := &login.user
 	var rawEmail sql.NullString
 	var credEpoch sql.NullString
-	match, args := loginNameMatch(typed, isEmail)
 	err := h.db.QueryRowContext(ctx,
 		`SELECT id, email, username, password_hash, display_name, bio, avatar_url, COALESCE(links, '[]'::jsonb),
 		        email_verified, age_verified, created_at, updated_at, password_login_disabled, disabled, credential_epoch,
-		        mfa_enabled_at, credential_protocol = '`+splitcredential.Protocol+`'
-		 FROM users u WHERE `+match,
-		args...,
+		        mfa_enabled_at, credential_protocol = $4
+		 FROM users u
+		 WHERE u.id = (SELECT m.id FROM users m
+			WHERE ($3 AND LOWER(m.email) = $1) OR (NOT $3 AND LOWER(m.username) = $1)
+			ORDER BY m.email = $2 DESC, m.email = $1 DESC, m.id LIMIT 1)`,
+		normalizeLoginName(typed), typed, isEmail, splitcredential.Protocol,
 	).Scan(
 		&user.ID, &rawEmail, &user.Username, &user.PasswordHash,
 		&user.DisplayName, &user.Bio, &user.AvatarURL, &user.Links,

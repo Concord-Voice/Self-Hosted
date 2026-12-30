@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/argon2"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
@@ -205,4 +207,80 @@ func UpgradeBody(t *testing.T, key *rsa.PrivateKey, o splitcredential.Offer, c S
 	body["upgrade_proof"] = base64.StdEncoding.EncodeToString(
 		splitMAC(plain[len(prefix):], "concord-upgrade-proof-v1", ticketDigest[:], h.Sum(nil)))
 	return body
+}
+
+// Upgrader is a legacy account that holds its private key.
+type Upgrader struct {
+	TestUser
+	ts  *TestServer
+	Key *rsa.PrivateKey
+}
+
+// The two routes of the credential upgrade.
+const (
+	PathUpgrade       = "/api/v1/auth/credential-upgrade"
+	PathUpgradeTicket = "/api/v1/users/me/credential-upgrade/ticket"
+)
+
+// NewUpgrader makes a legacy account that can upgrade.
+func NewUpgrader(t *testing.T, ts *TestServer, name string) Upgrader {
+	t.Helper()
+	user := ts.CreateTestUser(t, name)
+	return Upgrader{TestUser: user, ts: ts, Key: ts.GiveAccountKey(t, user.ID)}
+}
+
+// Offer signs in by proof and returns the upgrade offer.
+func (u Upgrader) Offer(t *testing.T) splitcredential.Offer {
+	t.Helper()
+	w := u.ts.ProofLogin(t, u.Email, u.Password, "")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	return ReadUpgradeOffer(t, w.Body.Bytes())
+}
+
+// ReadUpgradeOffer returns the offer in a sign-in answer.
+func ReadUpgradeOffer(t *testing.T, body []byte) splitcredential.Offer {
+	t.Helper()
+	var answer struct {
+		Offer *splitcredential.Offer `json:"credential_upgrade"`
+	}
+	require.NoError(t, json.Unmarshal(body, &answer))
+	require.NotNil(t, answer.Offer, string(body))
+	return *answer.Offer
+}
+
+// SubmitUpgrade sends an upgrade and returns its status and its code or status text.
+func (ts *TestServer) SubmitUpgrade(t *testing.T, body map[string]any) (int, string) {
+	t.Helper()
+	w := ts.DoRequest(http.MethodPost, PathUpgrade, body, nil)
+	var answer struct{ Status, Code string }
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &answer), w.Body.String())
+	return w.Code, answer.Status + answer.Code
+}
+
+// CredentialState reads the stored credential of an account.
+func (ts *TestServer) CredentialState(t *testing.T, userID string) splitcredential.State {
+	t.Helper()
+	s, err := splitcredential.Read(t.Context(), ts.DB, uuid.MustParse(userID))
+	require.NoError(t, err)
+	return s
+}
+
+// PasswordMatches reports whether the stored hash is that of password.
+func (ts *TestServer) PasswordMatches(t *testing.T, userID, password string) bool {
+	t.Helper()
+	var hash string
+	require.NoError(t, ts.DB.QueryRow(`SELECT password_hash FROM users WHERE id = $1`, userID).Scan(&hash))
+	ok, err := auth.VerifyPassword(password, hash)
+	require.NoError(t, err)
+	return ok
+}
+
+// ClearRateLimits gives the next requests a fresh allowance.
+func (ts *TestServer) ClearRateLimits(t *testing.T) {
+	t.Helper()
+	keys, err := ts.Redis.Keys(t.Context(), "ratelimit:*").Result()
+	require.NoError(t, err)
+	if len(keys) > 0 {
+		require.NoError(t, ts.Redis.Del(t.Context(), keys...).Err())
+	}
 }

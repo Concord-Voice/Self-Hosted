@@ -7,14 +7,16 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
+const pendingCleanupLog = "pending cleanup: "
+
 func sweepPendingAndInvites(ctx context.Context, repo *PendingRepo, log *logger.Logger, phase string) {
 	if n, err := repo.DeleteExpired(ctx); err != nil {
-		log.Warn("pending cleanup: "+phase+" sweep failed", "error", err)
+		log.Warn(pendingCleanupLog+phase+" sweep failed", "error", err)
 	} else if n > 0 {
-		log.Info("pending cleanup: "+phase+" sweep", "deleted", n)
+		log.Info(pendingCleanupLog+phase+" sweep", "deleted", n)
 	}
 	if err := repo.DeleteExpiredTickets(ctx); err != nil {
-		log.Warn("pending cleanup: "+phase+" upgrade ticket sweep failed", "error", err)
+		log.Warn(pendingCleanupLog+phase+" upgrade ticket sweep failed", "error", err)
 	}
 	if repo.serviceInvites != nil {
 		if n, err := repo.serviceInvites.SweepExpiredReservations(ctx); err != nil {

@@ -599,3 +599,83 @@ func TestOldUpgradeTicketsAreDeleted(t *testing.T) {
 	require.Equal(t, 1, count(t, ts, `SELECT COUNT(*) FROM credential_upgrade_tickets WHERE user_id = $1`, user.ID))
 	require.Equal(t, 1, count(t, ts, `SELECT COUNT(*) FROM credential_upgrade_tickets WHERE ticket_digest = sha256('recent'::bytea)`))
 }
+
+// The other answers of this route are tested in internal/users.
+func TestSignedInUpgradeTicketProof(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	u := testhelpers.NewUpgrader(t, ts, "signedinproof")
+	ask := func(password, nonce string) *httptest.ResponseRecorder {
+		s := ts.SignInSettings(t, u.Email)
+		if nonce == "" {
+			nonce = base64.StdEncoding.EncodeToString(s.Nonce)
+		}
+		return ts.DoRequest(http.MethodPost, testhelpers.PathUpgradeTicket,
+			map[string]any{"legacy_proof": s.LegacyProof(t, u.Email, password), "nonce": nonce}, testhelpers.AuthHeaders(u.AccessToken))
+	}
+	w := ask("wrong", "")
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	w = ask(u.Password, "not a nonce")
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	w = ask(u.Password, "")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	testhelpers.ReadUpgradeOffer(t, w.Body.Bytes())
+
+	ts.SplitAccount(t, u.ID, ts.NewSplitCredential(t, 1))
+	w = ask(u.Password, "")
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+}
+
+// A failure of the server is a 500, never a refusal and never a session.
+func TestProofSignInWithoutATable(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	u := testhelpers.NewUpgrader(t, ts, "notable")
+	settings := func() int {
+		return ts.DoRequest(http.MethodPost, pathSettings, map[string]any{"identifier": u.Email}, nil).Code
+	}
+	for _, table := range []string{"server_identity", "pending_registrations", "credential_upgrade_tickets"} {
+		t.Run(table, func(t *testing.T) {
+			clearLoginLimits(t, ts)
+			s := ts.SignInSettings(t, u.Email)
+			proof := s.LegacyProof(t, u.Email, u.Password)
+			ticket := map[string]any{"legacy_proof": proof, "nonce": base64.StdEncoding.EncodeToString(ts.SignInSettings(t, u.Email).Nonce)}
+			defer testhelpers.HideTable(t, ts.DB, table)()
+			if table == "credential_upgrade_tickets" {
+				require.Equal(t, http.StatusOK, settings())
+			} else {
+				require.Equal(t, http.StatusInternalServerError, settings())
+			}
+			if table == "pending_registrations" {
+				return // The sign-in does not read it.
+			}
+			authText := strings.Repeat("A", 43)
+			w := ts.DoRequest(http.MethodPost, "/api/v1/auth/login", testhelpers.ProofLoginBody(u.Email, authText, proof, s.Nonce), nil)
+			require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+			require.Empty(t, w.Result().Cookies())
+			if table == "server_identity" {
+				w = ts.DoRequest(http.MethodPost, testhelpers.PathUpgradeTicket, ticket, testhelpers.AuthHeaders(u.AccessToken))
+				require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestProofSignInRefusesUnusableInput(t *testing.T) {
+	ts := testhelpers.SetupTestServer(t)
+	w := ts.DoRequest(http.MethodPost, pathSettings, []string{"not an object"}, nil)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+
+	u := ts.CreateTestUser(t, "unusable")
+	signIn := func(name string, s testhelpers.SignInSettings) *httptest.ResponseRecorder {
+		proof := s.LegacyProof(t, name, u.Password)
+		return ts.DoRequest(http.MethodPost, "/api/v1/auth/login", testhelpers.ProofLoginBody(name, strings.Repeat("A", 43), proof, s.Nonce), nil)
+	}
+	w = signIn(strings.Repeat("a", 250)+"@example.com", ts.SignInSettings(t, u.Email))
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+
+	// An account without a public key cannot upgrade, so its proof gives nothing.
+	_, err := ts.DB.Exec(`DELETE FROM public_keys WHERE user_id = $1`, u.ID)
+	require.NoError(t, err)
+	w = signIn(u.Email, ts.SignInSettings(t, u.Email))
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	require.NotContains(t, w.Body.String(), "credential_upgrade\"")
+}

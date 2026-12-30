@@ -146,14 +146,17 @@ func (h *Handler) CredentialSettings(c *gin.Context) {
 	// account gets its answer, as it does when the values are made up. A pending
 	// sign-up counts only while no account has the address, and also after it
 	// expired: until it is deleted, a repeated sign-up needs its proof.
-	match, args := loginNameMatch(typedLoginIdentifier(&req), isEmail)
+	typed := typedLoginIdentifier(&req)
 	var hash, descriptor string
 	if err := h.db.QueryRowContext(ctx, `
 		SELECT COALESCE(u.password_hash, ''),
 		       COALESCE(CASE WHEN u.id IS NULL THEN p.credential_descriptor ELSE u.credential_descriptor END, '')
 		FROM (SELECT 1) q
-		LEFT JOIN users u ON `+match+`
-		LEFT JOIN pending_registrations p ON p.email = $1`, args...,
+		LEFT JOIN users u ON u.id = (SELECT m.id FROM users m
+			WHERE ($3 AND LOWER(m.email) = $1) OR (NOT $3 AND LOWER(m.username) = $1)
+			ORDER BY m.email = $2 DESC, m.email = $1 DESC, m.id LIMIT 1)
+		LEFT JOIN pending_registrations p ON p.email = $1`,
+		normalizeLoginName(typed), typed, isEmail,
 	).Scan(&hash, &descriptor); err != nil {
 		fail("lookup")
 		return
@@ -233,25 +236,16 @@ func (h *Handler) loginWithProofs(c *gin.Context, req *LoginRequest, identifier 
 	}
 
 	method := securityevent.AuthPassword
-	valid := false
+	var valid bool
 	if login.split {
-		ok, verr := VerifyPassword(req.Auth, login.user.PasswordHash)
-		if verr != nil {
-			h.log.Error("Failed to verify a split credential", "user_id", login.user.ID, "error", ErrPasswordHashCheck)
-			spendPasswordCheck(req.Auth)
-		}
-		valid = ok && splitcredential.ValidAuth(req.Auth)
+		valid = h.verifySplitAuth(login, req.Auth)
 	} else {
 		method = securityevent.AuthLegacyProof
 		spendPasswordCheck(req.Auth)
 		// Without a verifier this is false. It then skips two hashes, which is
 		// nothing beside the Argon2id computation above.
 		valid = verifyLegacyLoginProof(keys, realm, name, req.LegacyProof, login.user.PasswordHash, nonce)
-		if found && login.user.PasswordHash != "" {
-			if _, verifier := legacyLoginVerifier(login.user.PasswordHash); verifier == nil {
-				h.log.Warn("Sign-in refused: the stored password hash uses another Argon2id setting", "user_id", login.user.ID)
-			}
-		}
+		h.warnOtherArgon2Setting(login)
 	}
 	if !found || nonce == nil || !valid {
 		h.refuseCheckedLogin(ctx, c, lockoutKey)
@@ -265,6 +259,26 @@ func (h *Handler) loginWithProofs(c *gin.Context, req *LoginRequest, identifier 
 		return
 	}
 	h.finishLogin(ctx, c, req, login, method)
+}
+
+// verifySplitAuth checks the auth text of a split account, at the cost of one
+// Argon2id computation also when the stored hash cannot be read.
+func (h *Handler) verifySplitAuth(login loginCandidate, authText string) bool {
+	ok, err := VerifyPassword(authText, login.user.PasswordHash)
+	if err != nil {
+		h.log.Error("Failed to verify a split credential", "user_id", login.user.ID, "error", ErrPasswordHashCheck)
+		spendPasswordCheck(authText)
+	}
+	return ok && splitcredential.ValidAuth(authText)
+}
+
+func (h *Handler) warnOtherArgon2Setting(login loginCandidate) {
+	if login.user.PasswordHash == "" {
+		return
+	}
+	if _, verifier := legacyLoginVerifier(login.user.PasswordHash); verifier == nil {
+		h.log.Warn("Sign-in refused: the stored password hash uses another Argon2id setting", "user_id", login.user.ID)
+	}
 }
 
 // IssueUpgradeTicketTx is splitcredential.IssueTicketTx with the server secret.
@@ -327,8 +341,8 @@ func (h *Handler) VerifyAccountLegacyProof(ctx context.Context, userID, proof, n
 	var split bool
 	if err := h.db.QueryRowContext(ctx,
 		`SELECT COALESCE(CASE WHEN $2 THEN NULL ELSE email END, username), password_hash,
-		        credential_protocol = '`+splitcredential.Protocol+`' FROM users WHERE id = $1`,
-		userID, h.effectiveEmailPolicy() == config.EmailPolicyDisabled,
+		        credential_protocol = $3 FROM users WHERE id = $1`,
+		userID, h.effectiveEmailPolicy() == config.EmailPolicyDisabled, splitcredential.Protocol,
 	).Scan(&name, &hash, &split); err != nil {
 		return fmt.Errorf("lookup user: %w", err)
 	}
