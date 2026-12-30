@@ -78,6 +78,9 @@ A new account can enroll its E2EE key with the account authority, and the server
 ### Fixed
 
 - **Encryption:** Replacing an account's encryption key now deletes its recovery key, which could only open the old one. Before, a later recovery with it brought back the old private key and lost the new one. Set up a new recovery key afterwards. A recovery key that was made before an earlier replacement is not repaired: set up a new one if you replaced your encryption key since you made it.
+- **Accounts:** On a self-hosted server with `EMAIL_POLICY=optional` or `disabled`, an account without an email address can open the live connection, keeps its access after a password or key change, and can erase itself. No email confirmation is asked for when none could arrive.
+- **Accounts:** Password sign-in works again for an account whose email address is stored with capital letters, when it is typed the same way, and never picks another account whose address differs only by case.
+- **Accounts:** Registration again refuses an email address that has no real domain, such as an IP address or `localhost`.
 - **Direct messages:** The event for a finished call now includes the time its history line expires, so an app can remove that line together with other expired messages. An app that opens a conversation is no longer told that a call is still ringing while it is ending, or that no call is ringing while another server process may still be ringing it during an update.
 - **Host Agent** can start its audit log on Ubuntu systems where the syslog group can write to `/var/log`. Existing trusted audit records and the backup interval survive upgrades.
 - **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
@@ -101,6 +104,8 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Security
 
+- **Accounts:** A sign-in guess for an unknown username or email now counts before its password is checked, the same as for a real account, so a burst of guesses cannot pass the limit or tell the two apart.
+- **Admin:** When age re-enablement cannot confirm the account's state after it clears the block, it puts the block back.
 - **Dependencies:** Updated `tar` to 8.2.2 in the media plane and the CI license checker, and `minimatch` to 11.0.25 in the development tooling, to close published advisories.
 - **DM Expiration & Group Deletion:** Added migration `000282` (`expiration_backfill_author_id` on `dm_conversations`) to scope 1:1 DM retroactive expiration applies, pin-expiry transitions, and resumed backfills to the acting participant's own messages (leaving peer messages untouched and preserving `held_expires_at` invariants). Added `dm.expiration` and `dm.group_delete` own-rule step-up verification honoring `require_auth_before_purge` on destructive DM expiration transitions and permanent group DM deletion.
 - **Config, TURN, Redemption CLI & Self-Host Update:** Enforced value-based secret checks (rejecting `.env.example`/default placeholders and short secrets) in both control-plane and media-plane for every environment except explicit `development` or `test`, and switched media-plane's unset `ENVIRONMENT` default to `production`; opened `issue-codes --csv` output with `O_CREAT|O_EXCL` mode `0600`; pinned `selfhost-update.sh` to SSH-format release tag signatures (refusing OpenPGP/X.509 signatures before `verify-tag`); and added coturn `user-quota=8` with 6-hour hour-bucketed TURN REST credentials.
