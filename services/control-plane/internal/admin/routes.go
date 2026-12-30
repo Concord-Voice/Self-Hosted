@@ -28,8 +28,10 @@ const (
 	// budget is the tightest (VULN-139). It is counted per acting admin and
 	// client IP, so another admin behind the same address cannot spend it.
 	// The step-up begin route has its own bucket of the same size.
-	adminCreateRateLimit  = 5
-	adminCreateRateWindow = time.Hour
+	adminCreateRateLimit      = 5
+	adminCreateRateWindow     = time.Hour
+	adminAgeReenableRateLimit = 10
+	adminAgeReenableWindow    = time.Hour
 )
 
 var adminMetricsDeniedMethods = []string{
@@ -89,6 +91,12 @@ func RegisterRoutes(rg *gin.RouterGroup, h *Handler, metrics *opsmetrics.AdminHa
 			{
 				adminRoutes.POST("", h.CreateAdmin)
 				adminRoutes.POST("/stepup", h.CreateAdminStepUpBegin)
+			}
+			ageReenableRoutes := gated.Group("/users/:user_id/age-reenable")
+			ageReenableRoutes.Use(rateLimitAdminCreate(rdb, adminAgeReenableRateLimit, adminAgeReenableWindow))
+			{
+				ageReenableRoutes.POST("/stepup", h.AgeReenableStepUpBegin)
+				ageReenableRoutes.POST("", h.ReenableAgeAccount)
 			}
 			// The signed-in admin's own keys: list them, or add a backup
 			// after a fresh step-up with an existing key.
