@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -533,7 +534,13 @@ func TestSweepKeepsScreenshotsWhenTheCopyCheckFails(t *testing.T) {
 	svc.Retention = HostedRetention
 	calls := 0
 	outage := errors.New("copy host unavailable")
-	svc.Copied = func(context.Context, uuid.UUID) (bool, error) { calls++; return false, outage }
+	svc.Copied = func(checkCtx context.Context, _ uuid.UUID) (bool, error) {
+		calls++
+		deadline, ok := checkCtx.Deadline()
+		require.True(t, ok, "slow checks must not use up the pass")
+		require.LessOrEqual(t, time.Until(deadline), copyChecksTimeout)
+		return false, outage
+	}
 
 	count, err := svc.Sweep(ctx)
 	require.ErrorIs(t, err, outage)
@@ -1197,8 +1204,11 @@ func TestWorkerLogsOffloadFailureAndKeepsPublishedBytes(t *testing.T) {
 	receipt := pinForTest(t, svc, userID, []string{path})
 	require.NoError(t, svc.ConfirmPublished(context.Background(), receipt, []string{path}))
 	var logs bytes.Buffer
-	svc.runPass(context.Background(), resolveFakePutter(&fakePutter{err: errors.New("object store unavailable")}), &allowChecker{}, logger.NewWithWriter(&logs))
+	putErr := fmt.Errorf("failed to put object %q: unavailable", storageKeyForTest(id))
+	svc.runPass(context.Background(), resolveFakePutter(&fakePutter{err: putErr}), &allowChecker{}, logger.NewWithWriter(&logs))
 	require.Contains(t, logs.String(), "feedback screenshot offload failed")
+	require.Contains(t, logs.String(), "unavailable")
+	require.NotContains(t, logs.String(), id, "the UUID opens the original")
 	got, _, remote, allowed, err := svc.Read(context.Background(), storageKeyForTest(id))
 	require.NoError(t, err)
 	require.True(t, allowed)
