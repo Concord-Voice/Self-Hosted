@@ -211,7 +211,7 @@ Every mutating transaction uses `sql.LevelReadCommitted` and acquires locks in t
 
 ### Config (`RECOVERY_PORTAL_URL`)
 Optional non-secret env var (validated HTTPS outside dev/test, zero query/fragment/userinfo):
-- Default: `"https://concordvoice.com/recovery"` when `INSTANCE_TYPE == "saas"`, `""` when `INSTANCE_TYPE == "self-hosted"`.
+- Default: `"https://concordvoice.chat/recovery"` when `INSTANCE_TYPE == "saas"`, `""` when `INSTANCE_TYPE == "self-hosted"`.
 - Wired in `pkg/config/config.go`, `services/control-plane/.env.example`, `docker-compose.production.yml`, and self-host compose if env vars are enumerated there.
 
 ### Tokenless Email Template
