@@ -147,6 +147,7 @@ jobs:
               - 'infrastructure/deploy/selfhost-nats-keys.py'
               - 'infrastructure/deploy/tests/test-selfhost-nats-credentials.sh'
               - 'docker-compose*.yml'
+              - 'infrastructure/deploy/selfhost-authority.sh'
             media-plane:
               - '.github/ci/docker-engine-packages.lock'
               - 'scripts/ci/install-docker-engine.sh'

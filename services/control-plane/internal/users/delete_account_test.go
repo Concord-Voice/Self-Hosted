@@ -410,6 +410,11 @@ func TestEmailVerified_ReadsTheAccountFlag(t *testing.T) {
 	got, err = service.EmailVerified(ctx, unverified.ID)
 	require.NoError(t, err)
 	assert.False(t, got)
+	_, err = ts.DB.Exec(`UPDATE users SET email = NULL WHERE id = $1`, unverified.ID)
+	require.NoError(t, err)
+	got, err = service.EmailVerified(ctx, unverified.ID)
+	require.NoError(t, err)
+	assert.True(t, got, "an account with no address has nothing to confirm")
 	_, err = service.EmailVerified(ctx, uuid.NewString())
 	require.Error(t, err, "an unknown account is an error, not an unverified address")
 }
