@@ -144,8 +144,8 @@ func insertWebAuthnCredential(t *testing.T, db *sql.DB, userID string) string {
 	return id
 }
 
-// enableEmailFactor turns email codes on, which makes removing the last inline
-// factor a D1 refusal: the delete runs, then the transaction rolls back.
+// enableEmailFactor turns email codes on. D1 refuses to remove the last inline
+// factor with or without it.
 func enableEmailFactor(t *testing.T, h *Handler, userID string) {
 	t.Helper()
 	require.NoError(t, h.redis.Set(context.Background(), fmt.Sprintf(redisKeyEmailSmsEnabledEmail, userID), "1", 0).Err())

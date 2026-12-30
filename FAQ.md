@@ -365,7 +365,7 @@ See [.github/SECURITY.md](./.github/SECURITY.md) for full policy.
 - Recovery circles (temporarily paused: you cannot set one up, change one or recover with one)
 - Trusted devices
 
-MFA is available now. Enable it in your account security settings.
+MFA is available now. Enable it in your account security settings. Once you add an authenticator app or a security key, your account always keeps at least one. To change authenticator apps, add a security key, remove the old app, then set up the new one.
 
 ---
 

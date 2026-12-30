@@ -41,6 +41,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1320,6 +1321,52 @@ func TestD1_LastInlineFactorCannotBeRemoved(t *testing.T) {
 		enabled, methods, _ := iuFlags(t, db, userID)
 		assert.True(t, enabled)
 		assert.Equal(t, []string{"totp"}, methods)
+	})
+
+	t.Run("a refused removal does not spend its proof", func(t *testing.T) {
+		userID := iuCreateUser(t, db, iuPassword)
+		iuAddWebAuthnCredential(t, db, userID)
+		iuSetFlags(t, db, userID, []string{"webauthn"})
+		h := iuHandler(db, iuNewTestRedis(t), kr)
+		credentialID := iuWebAuthnCredentialID(t, db, userID)
+		proof := mintWebAuthnDeleteProof(t, h, userID)
+
+		code, body := runWebAuthnDelete(t, h, userID, credentialID, proof)
+		require.Equal(t, http.StatusConflict, code, body)
+
+		iuEnrollTOTP(t, db, kr, userID)
+		code, body = runWebAuthnDelete(t, h, userID, credentialID, proof)
+		require.Equal(t, http.StatusOK, code, body)
+	})
+
+	// The users row lock makes the two take turns, so the second one sees that
+	// no other factor is left.
+	t.Run("two concurrent removals leave one factor", func(t *testing.T) {
+		for range 5 {
+			userID := iuCreateUser(t, db, iuPassword)
+			secret := iuEnrollTOTP(t, db, kr, userID)
+			iuAddWebAuthnCredential(t, db, userID)
+			iuSetFlags(t, db, userID, []string{"totp", "webauthn"})
+			h := iuHandler(db, iuNewTestRedis(t), kr)
+			credentialID := iuWebAuthnCredentialID(t, db, userID)
+			proof := mintWebAuthnDeleteProof(t, h, userID)
+			totpContext, totpResponse := iuGinContext(http.MethodPost, "/api/v1/mfa/totp/disable",
+				fmt.Sprintf(`{"password":%q,"code":%q}`, iuPassword, iuTOTPCode(t, secret)), userID, "")
+			keyContext, keyResponse := iuGinContext(http.MethodDelete, "/api/v1/mfa/webauthn/credentials/"+credentialID,
+				fmt.Sprintf(`{"password":%q,"mfa_code":%q}`, iuPassword, proof), userID, "")
+			keyContext.Params = gin.Params{{Key: "id", Value: credentialID}}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Go(func() { <-start; h.TOTPDisable(totpContext) })
+			wg.Go(func() { <-start; h.WebAuthnDeleteCredential(keyContext) })
+			close(start)
+			wg.Wait()
+
+			assert.ElementsMatch(t, []int{http.StatusOK, http.StatusConflict}, []int{totpResponse.Code, keyResponse.Code},
+				"totp: %s key: %s", totpResponse.Body, keyResponse.Body)
+			assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_totp", userID)+iuCountRows(t, db, "user_mfa_webauthn", userID))
+		}
 	})
 
 	t.Run("WebAuthn delete of the only factor is 409, key kept", func(t *testing.T) {

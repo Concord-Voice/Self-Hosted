@@ -16342,8 +16342,8 @@ paths:
           description: >-
             Refused — this is the account's only authenticator app or security
             key, and an account that has one always keeps one. Add another
-            factor first. Clearing a setup that was never confirmed is allowed
-            when the account has no other factor. Also returned when
+            factor first. This rule never refuses to clear a setup that was not
+            confirmed. Also returned when
             TOTP enrollment appears during the request; retry before verifying. Also
             returned, without `inline_factor_required`, when paired email and
             phone sign-in is on and every remaining authenticator app and
@@ -16435,7 +16435,7 @@ paths:
         '503':
           $ref: '#/components/responses/StepUpBudgetUnavailable'
         '409':
-          description: TOTP is already enabled (disable it first to re-enroll), or another MFA method was added while this request ran (start setup again)
+          description: TOTP is already enabled (disable it first to re-enroll, which needs a security key on the account), or another MFA method was added while this request ran (start setup again)
           content:
             application/json:
               schema:

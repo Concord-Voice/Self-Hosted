@@ -122,6 +122,10 @@ const (
 	// inline factor always keeps one.
 	errMsgInlineFactorRequired = "Your account needs at least one authenticator app or security key. Add another one before you remove this one."
 
+	// errMsgTOTPAlreadyEnabled names the order that works: D1 refuses to disable
+	// TOTP while it is the only inline factor.
+	errMsgTOTPAlreadyEnabled = "TOTP is already enabled. To set it up again, make sure you have a security key, then disable TOTP first."
+
 	// errMsgPairedFactorRequired refuses a change that would leave a paired
 	// account unable to sign in whenever phone delivery is unavailable.
 	errMsgPairedFactorRequired = "While email and phone are paired, keep an authenticator app or security key available for sign-in"
@@ -1024,7 +1028,7 @@ func (h *Handler) failMFAFactorWrite(c *gin.Context, logMsg, body string, err er
 		return
 	}
 	if errors.Is(err, errTOTPAlreadyConfirmed) {
-		c.JSON(http.StatusConflict, gin.H{"error": "TOTP is already enabled. Disable it first to re-enroll."})
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgTOTPAlreadyEnabled})
 		return
 	}
 	if errors.Is(err, errActivationInProgress) {
@@ -1066,9 +1070,9 @@ func refuseUnprovedSetupTx(ctx context.Context, tx *sql.Tx, userID string, mfaPr
 }
 
 // refuseLastInlineFactorTx enforces D1 after a factor delete, on the same
-// transaction: if the account had an inline factor (hadFactor, read under the
-// users-row lock before the delete) and none remains, it writes the 409 and
-// returns true (the caller returns; the deferred rollback undoes the delete).
+// transaction: if the account had an inline factor (hadFactor: for TOTP, read
+// under the users-row lock before the delete; always true for a deleted
+// security key) and none remains, it writes the 409 and returns true (the caller returns; the deferred rollback undoes the delete).
 // Otherwise one enrolled factor would satisfy REQUIRE_MFA_AT_SIGNUP and could
 // then be removed. A delete that takes no usable factor away, such as an
 // unconfirmed authenticator setup, passes. A read failure is a 500 with
@@ -1352,7 +1356,7 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start TOTP setup"})
 		return
 	case existingConfirmed:
-		c.JSON(http.StatusConflict, gin.H{"error": "TOTP is already enabled. Disable it first to re-enroll."})
+		c.JSON(http.StatusConflict, gin.H{"error": errMsgTOTPAlreadyEnabled})
 		return
 	}
 
@@ -4207,7 +4211,7 @@ func (h *Handler) EmailSmsVerify(c *gin.Context) {
 //
 // It grants no enrollment upgrade: email and SMS only join an inline factor, so
 // this is never the account's first activation. That rule (D1), which
-// setup checked, is checked again under the users lock: the last inline factor can be removed while the code is pending.
+// setup checked, is checked again under the users lock as a backstop.
 func (h *Handler) activateEmailSmsMethods(ctx context.Context, userID, tokenEpoch string, codes map[string]string) error {
 	owner := uuid.NewString()
 	// One activation at a time. Two overlapping ones each read the other's value
