@@ -703,6 +703,7 @@ exit "$MOCK_SCAN_EXIT"
         step = next(step for step in workflow["jobs"]["semgrep"]["steps"] if step.get("name") == "Install Semgrep")
         self.assertEqual("${{ inputs.selected-merge-base-sha }}", step.get("env", {}).get("MERGE_BASE_SHA"))
         self.assertEqual("${{ github.event.pull_request.base.sha }}", step.get("env", {}).get("PR_BASE_SHA"))
+        self.assertRegex(workflow["jobs"]["semgrep"]["env"].get("SEMGREP_NEXT_VERSION", ""), r"^\d+\.\d+\.\d+$")
         pin ="semgrep==1.0.0 \\\n    --hash=sha256:" + "a" * 64 + "\n"
         base_lock = "# base\n" + pin + "cffi==2.1.1 ; platform_python_implementation != 'PyPy' \\\n    --hash=sha256:" + "b" * 64 + "\n"
         pr_lock = "# pr\n" + pin + "evil==6.6.6 \\\n    --hash=sha256:" + "c" * 64 + "\n"
