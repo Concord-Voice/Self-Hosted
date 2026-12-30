@@ -108,30 +108,37 @@ Before public use, check the intended DNS records and permitted and forbidden li
 
 ### Check the proxy logs
 
-The supplied nginx virtual hosts log four fields for each request, for example:
+The supplied nginx virtual hosts log these four fields, for example:
 
 ```text
 2026-12-30T06:08+00:00 route=api status=200 latency=lt_100ms
 ```
 
-They write no address, path, header or account, and they discard nginx error lines, because those quote the request. Use `status=502` and `status=504` to find a service that nginx cannot reach. To find the failing route, use the [control-plane logs](../architecture.md).
+They write no address, path, header or account, and they discard nginx error lines, because those quote the request. Health checks and blocked scanner paths are not logged. A request from a known scanner can be in both `scanner.log` and `access.log`. A WebSocket is logged when it closes.
 
-After you install or update the virtual hosts and reload nginx, count all lines, the lines that do not have this shape, and the error lines that name a client:
+`status=502` or `status=504` means that nginx could not reach a service in time, or that the control plane reported a failed dependency. `route=signaling` is the media plane. If a request reached the control plane, its [request log](../architecture.md#routine-control-plane-output) shows the route. If that log has no matching line, check that the service is running.
+
+If you use the Admin Console virtual host, update both files together. Each file uses log variables that the other version does not have, so `nginx -t` fails when only one is new. `concord-ctl.sh nginx-reload` replaces both and restores the old files if the test fails. If you copy files by hand and the test fails, put the old file back: nginx cannot restart with a file that fails the test.
+
+After you update the virtual hosts and reload nginx, count all lines, the lines that do not have this shape, and the error lines that name a client:
 
 ```bash
 sudo sh -c 'cd /var/log/nginx && zcat -f *access.log* scanner.log*' | awk '
-  !/^[0-9T:-]+(Z|[+-][0-9:]+) route=[a-z_]+ status=[0-9]+ latency=[a-z0-9_]+$/ { other++ }
+  !/^[0-9T:-]+(Z|[+-][0-9:]+) route=(auth|websocket|signaling|upload|updates|api|admin_api|admin_ui|acme|unmatched) status=[0-9]+ latency=(lt_100ms|100ms_to_1s|1s_to_5s|ge_5s)$/ { other++ }
   END { print "all lines:", NR; print "not this shape:", other + 0 }'
 sudo sh -c 'cd /var/log/nginx && zcat -f error.log*' | grep -c 'client:' | sed 's/^/error lines with a client: /'
 ```
 
 The count of all lines must be more than `0`. The other two must be `0` once files from before the change are gone. Lines from an older version still hold paths and, for the Admin Console, addresses and account names. Copies that you forward or back up do too.
 
-Delete the old files when you no longer need them, and within 45 days of the oldest entry. After you delete a file that nginx still writes to, run `sudo nginx -s reopen`. Otherwise nginx keeps the old data on disk and writes new lines to a file that you cannot see.
+Delete the old files when you no longer need them, and within 45 days of the oldest entry. After you delete a file that nginx still writes to, run `sudo systemctl reload nginx`. Otherwise nginx keeps the old data on disk and writes new lines to a file that you cannot see.
 
-If new lines keep appearing, another site on this nginx writes them. The distribution's default site is a common source: it logs addresses and full request lines for any host name that Concord Voice does not serve. Disable that site once the Concord Voice virtual host is installed, or set `access_log off;` and `error_log /dev/null;` in it.
+New lines in the old format have two possible causes:
 
-A line with `route=admin_api` or `route=admin_ui` and status `301` or `444` is a request to another host name. It is not an administrator action.
+- **An nginx worker from before the reload.** It keeps its open WebSocket connections and writes the old format when they close. Wait and check again, or restart nginx, which disconnects those users.
+- **Another site on this nginx.** The distribution's default site is a common source: it logs addresses and full request lines for any host name that Concord Voice does not serve, and for requests that nginx rejects before it reads the host name. Remove `/etc/nginx/sites-enabled/default` once the Concord Voice virtual host is installed, or set `access_log off;` and `error_log /dev/null;` in it.
+
+A line with `route=admin_api` or `route=admin_ui` and status `301` or `444` is a redirect or a refused host name. It is not an administrator action.
 
 ## Object storage (bundled or BYO S3)
 

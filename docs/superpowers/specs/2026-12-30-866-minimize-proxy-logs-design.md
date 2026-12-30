@@ -18,7 +18,7 @@ All virtual hosts write one line shape: `<minute> route=<class> status=<code> la
 
 - Three maps in `concordvoice.conf` derive the class, the minute and the bucket. The bucket names match [#865](2026-12-26-865-minimize-control-plane-logs-design.md#output-contract). The class list is closed, and any other path is `unmatched`.
 - The exact status stays, as the [policy](../../policies/data-retention.md#audit-and-logs) allows. 429, 444, 499, 502 and 504 mean different things at the edge, and no other log separates them.
-- The admin virtual host uses the same variables under its own format name, because it is parsed first. It needs no narrower field set: `admin_api` with a status is the privilege outcome. The class comes from the path alone, so `admin_api` or `admin_ui` with 301 or 444 is a request to another host name, not an administrator action.
+- The admin virtual host uses the same variables under its own format name, because it is parsed first. It needs no narrower field set: `admin_api` with a status is the privilege outcome. The class comes from the path alone, so `admin_api` or `admin_ui` with 301 or 444 is a redirect or a refused host name, not an administrator action.
 - Every virtual host discards its error log. nginx cannot remove the address or request line from an error entry.
 - `timed_ws`, `$log_uri` and the WebSocket logging overrides are removed. They redacted text that is no longer written.
 - Files, forwarded headers, rate limits, redirects and access decisions do not change.
@@ -29,7 +29,7 @@ All virtual hosts write one line shape: `<minute> route=<class> status=<code> la
 
 - Other sites on the same nginx, including the distribution default, keep their own format. The [quickstart](../../runbooks/selfhost-quickstart.md#check-the-proxy-logs) gives the check and the remedy.
 - The change does not rewrite old lines. File age belongs to [#869](https://github.com/Concord-Voice/Self-Hosted/issues/869).
-- No retained log attributes traffic to an address after this change. Security events hold reasons and counts only, and requests that nginx refuses do not reach them. The rate limiters still act on addresses. Attribution during an incident needs the network provider or a firewall in front of nginx.
+- No nginx, request or security-event log attributes traffic to an address after this change. The database still holds the sign-in address of each session. Security events hold reasons and counts only, and requests that nginx refuses do not reach them. The rate limiters still act on addresses. For traffic without a session, attribution during an incident needs the network provider or a firewall in front of nginx.
 - No longer-retention exception is requested.
 
 ## Acceptance criteria

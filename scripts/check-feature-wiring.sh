@@ -97,41 +97,78 @@ require_count() {
   fi
 }
 
-# What an nginx template may log (#866). (1) Every server block sets its own
-# access_log and error_log: without them the host's base config logs the raw
-# request line and the client address. (2) Every access_log is `off` or writes a
-# known file in timed or admin_timed, and every error_log discards: an error line
-# quotes the request and cannot be reduced. (3) A log format uses only the four
-# approved variables. (4) Those variables hold only fixed words and the minute.
+# What an nginx template may log (#866), checked on the directives that nginx
+# reads, not on lines: quoting a name, a comment before a brace or a "#" line
+# inside a quoted string all hide a directive from a line match.
+# (1) Every server block itself sets access_log and error_log: without them the
+# host's base config logs the raw request line and the client address. (2) Every
+# access_log is `off` or writes a known file in timed or admin_timed, and every
+# error_log discards: an error line quotes the request and cannot be reduced.
+# (3) A log format uses only the four approved variables. (4) Those variables hold
+# only fixed words and the minute, and no other token may contain their names: a
+# regex group such as (?<log_route>...) sets the variable, and nginx overruns the
+# log buffer when one changes while a line is written.
 # test-nginx-log-privacy.sh checks what nginx really writes.
 require_minimal_logs() {
-  local file="$1" bad
-  bad=$(awk '
-    function refuse(why) { print FILENAME ":" NR ": " why $0 }
-    /^[[:space:]]*#/ { next }
-    /(^|[^_[:alnum:]])server[[:space:]]*([{]|$)/ && !/^server [{]$/ { refuse("") }
-    /^server [{]$/ { s = 1; a = e = 0 }
-    s && /^    access_log / { a = 1 }
-    s && /^    error_log / { e = 1 }
-    s && /^[}]/ { if (!a || !e) refuse("server block without its own access_log and error_log "); s = 0 }
-    /(^|[^_[:alnum:]])include([^_[:alnum:]]|$)/ { refuse("") }
-    /access_log/ && !/^ +access_log (off|\/var\/log\/nginx\/(access|scanner|media-access|turn-access)\.log (admin_)?timed( if=\$is_scanner)?);$/ { refuse("") }
-    /error_log/ && !/^ +error_log \/dev\/null;$/ { refuse("") }
-    /log_format/ && !/^log_format (admin_)?timed '"'"'\$log_minute route=\$log_route status=\$status latency=\$log_latency'"'"';$/ { refuse("") }
-    # The maps may write only fixed words, and nothing else may set these names.
-    /^map \$(uri \$log_route|request_time \$log_latency) [{]$/ { m = 1; next }
-    /^map \$time_iso8601 \$log_minute [{]$/ { m = 2; next }
-    m && /^[}]/ { m = 0 }
-    m == 1 && NF && !/^    [^[:space:]]+ +[a-z0-9_]+;$/ { refuse("") }
-    m == 2 && NF && $0 != "    \"~^(.{16}):\\d\\d(.+)$\" $1$2;" { refuse("") }
-    /\$log_/ && !/^log_format / { refuse("") }
-  ' "$file")
-  if [[ -n "$bad" ]]; then
-    echo "check-feature-wiring: nginx logging outside the approved fields and files:" >&2
-    printf '    %s\n' "$bad" >&2
-    echo "    consequence: addresses, record IDs or bearer codes reach a log" >&2
-    fail=1
-  fi
+  python3 - "$@" >&2 <<'PY' || fail=1
+import re
+import sys
+
+# nginx's token rules: a quote or a "#" is special only where a token starts.
+TOKEN = re.compile(r"""[ \t\r\n]+|\#[^\n]*|"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([;{}])"""
+                   r"""|((?!["'])(?:\\.|\$\{*|[^ \t\r\n;{\\])+)""", re.S)
+NAMES = re.compile(r"log_(minute|route|latency)")
+ACCESS = re.compile(r"off|/var/log/nginx/(access|scanner|media-access|turn-access)\.log (admin_)?timed( if=\$is_scanner)?")
+FORMATS = [[name, "$log_minute route=$log_route status=$status latency=$log_latency"] for name in ("timed", "admin_timed")]
+WORD_MAPS = (["map", "$uri", "$log_route"], ["map", "$request_time", "$log_latency"])
+MINUTE_MAP = ["map", "$time_iso8601", "$log_minute"]
+
+
+def refused(words, block):
+    name, args = words[0], words[1:]
+    if name == "include":
+        return True
+    if name == "access_log":
+        return not ACCESS.fullmatch(" ".join(args))
+    if name == "error_log":
+        return args != ["/dev/null"]
+    if name == "log_format":
+        return args not in FORMATS
+    if block in WORD_MAPS:
+        return len(args) != 1 or not re.fullmatch("[a-z0-9_]+", args[0]) or bool(NAMES.search(name))
+    if block == MINUTE_MAP:
+        return words != [r"~^(.{16}):\d\d(.+)$", "$1$2"]
+    return words not in (*WORD_MAPS, MINUTE_MAP) and any(NAMES.search(word) for word in words)
+
+
+bad = []
+for path in sys.argv[1:]:
+    text = open(path, encoding="utf-8", newline="").read()  # keep "\r": it does not end a comment
+    pos, words, blocks = 0, [], [([], set(), 0)]  # (words that opened it, directives in it, line)
+    while pos < len(text):
+        token, line = TOKEN.match(text, pos), text.count("\n", 0, pos) + 1
+        if not token or (token[3] == "}" and len(blocks) < 2):
+            bad.append(f"{path}:{line}: cannot be read as an nginx config")
+            break
+        pos = token.end()
+        if token[3] == "}":
+            opener, seen, opened = blocks.pop()
+            if opener[:1] == ["server"] and not {"access_log", "error_log"} <= seen:
+                bad.append(f"{path}:{opened}: server block without its own access_log and error_log")
+        elif token[3] and words:
+            if refused(words, blocks[-1][0]):
+                bad.append(f"{path}:{line}: {' '.join(words)}")
+            blocks[-1][1].add(words[0])
+            if token[3] == "{":
+                blocks.append((words, set(), line))
+            words = []
+        elif token[3] is None and token.lastindex:
+            words.append(token[token.lastindex])
+if bad:
+    print("check-feature-wiring: nginx logging outside the approved fields and files:")
+    print("".join(f"    {entry}\n" for entry in bad) + "    consequence: addresses, record IDs or bearer codes reach a log")
+sys.exit(bool(bad))
+PY
 }
 
 require_count docs/api/openapi.yaml \
@@ -151,8 +188,7 @@ else
   fail=1
 fi
 
-require_minimal_logs infrastructure/deploy/nginx/concordvoice.conf
-require_minimal_logs infrastructure/deploy/nginx/admin-console.conf.template
+require_minimal_logs infrastructure/deploy/nginx/*
 
 if [[ $fail -ne 0 ]]; then
   echo "" >&2

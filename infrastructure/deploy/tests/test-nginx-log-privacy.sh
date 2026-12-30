@@ -16,6 +16,13 @@ if [[ -z "$NGINX_BIN" ]]; then
   echo "SKIP: nginx binary not available locally (CI runs this test)"
   exit 0
 fi
+# The test needs nginx -e (1.19.5) and a second loopback address (not on stock macOS).
+if [[ "$("$NGINX_BIN" -h 2>&1)" != *"-e filename"* ]] ||
+  ! python3 -c 'import socket; socket.socket().bind(("127.0.0.77", 0))' 2>/dev/null; then
+  [[ "${CI:-}" != true ]] || { echo "FAIL: nginx -e or 127.0.0.77 is not available in CI" >&2; exit 1; }
+  echo "SKIP: nginx -e or 127.0.0.77 is not available locally (CI runs this test)"
+  exit 0
+fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/concord-nginx-logs.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
@@ -32,6 +39,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SRC, WORK, NGINX = sys.argv[1:4]
@@ -63,10 +71,22 @@ def check(ok, message):
         failures.append(message)
 
 
-def free_port():
-    with socket.socket() as s:
+def free_ports(count):
+    held = [socket.socket() for _ in range(count)]  # open together, so all differ
+    for s in held:
         s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    ports = [s.getsockname()[1] for s in held]
+    for s in held:
+        s.close()
+    return ports
+
+
+def wait_for(ready):
+    for _ in range(100):
+        if ready():
+            return True
+        time.sleep(0.05)
+    return False
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -85,8 +105,8 @@ class Upstream(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-HTTP, HTTPS, DEAD = free_port(), free_port(), free_port()
 upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+HTTP, HTTPS, DEAD = free_ports(3)
 threading.Thread(target=upstream.serve_forever, daemon=True).start()
 
 
@@ -190,7 +210,7 @@ def run(admin):
             expect(get(f"/admin{q}", host=ADMIN), 308, "access.log", "admin_ui")
             expect(get(f"/canary{q}", host=ADMIN), 404, "access.log", "unmatched")
         # Handled by the default TLS vhost before any Host is known.
-        get(f"/canary{q}", host="unknown-canary.example")
+        expect(get(f"/canary{q}", host="unknown-canary.example"), 444, "access.log", "unmatched")
         send(b"canary", sni="raw")
         send(b"\x16\x03\x01\x00\x06canary", sni="raw")  # a corrupt TLS record
         old = ssl.create_default_context()
@@ -207,8 +227,11 @@ def run(admin):
 
         before = read_logs(logs)
         proc.send_signal(signal.SIGHUP)
-        time.sleep(0.5)
-        get("/api/v1/after-canary")
+        # The old worker says this once the new one accepts connections.
+        check(wait_for(lambda: "gracefully shutting down" in read_logs(logs)["base-error.log"]), f"{label}: nginx reloads")
+        expect(get("/api/v1/updates/after-canary"), 200, "access.log", "updates")
+        check(wait_for(lambda: len(read_logs(logs)["access.log"]) > len(before["access.log"])),
+              f"{label}: logging continues after a reload")
         after = read_logs(logs)
         check(all(after[n].startswith(before[n]) for n in before), f"{label}: a reload leaves old lines as written")
 
@@ -217,13 +240,13 @@ def run(admin):
             leaks = [c for c in CANARIES if c in text]
             check(not leaks, f"{label}: {name} holds no request detail {leaks or ''}")
         after.pop("base-error.log")
-        seen = set()
+        seen = Counter()
         for name, text in after.items():
             lines = text.splitlines()
             bad = [line for line in lines if not LINE.fullmatch(line)]
             check(bool(lines) and not bad, f"{label}: {name} holds only the four fields {bad[:1] or ''}")
-            seen |= {(name, *LINE.fullmatch(line).groups()[:2]) for line in lines if line not in bad}
-        missing = [w for w in want if w not in seen]
+            seen.update((name, *LINE.fullmatch(line).groups()[:2]) for line in lines if line not in bad)
+        missing = Counter(want) - seen
         check(not missing, f"{label}: every request is counted under its class {missing or ''}")
         check("route=auth status=200 latency=100ms_to_1s" in after["access.log"], f"{label}: a slow request is bucketed")
     finally:
