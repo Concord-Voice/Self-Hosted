@@ -130,10 +130,12 @@ func (p *PhoneOperations) BeginRecoveryPhoneProof(ctx context.Context, userID, r
 		return fmt.Errorf("%w: lock recovery user: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
 
-	var email, currentEpoch, factorID, factorRevision string
-	if err := tx.QueryRowContext(ctx, `SELECT email, COALESCE(credential_epoch, '') FROM users WHERE id = $1`, userID).Scan(&email, &currentEpoch); err != nil {
+	var rawEmail sql.NullString
+	var currentEpoch, factorID, factorRevision string
+	if err := tx.QueryRowContext(ctx, `SELECT email, COALESCE(credential_epoch, '') FROM users WHERE id = $1`, userID).Scan(&rawEmail, &currentEpoch); err != nil {
 		return fmt.Errorf("%w: read recovery email: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
+	email := rawEmail.String
 	if err := tx.QueryRowContext(ctx, `SELECT factor_id::text, factor_revision::text
 		FROM user_mfa_phone_factors WHERE user_id = $1 AND enabled FOR UPDATE`, userID).Scan(&factorID, &factorRevision); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -489,11 +491,14 @@ func (p *PhoneOperations) validateRecoveryProofTx(ctx context.Context, tx *sql.T
 }
 
 func (p *PhoneOperations) validateRecoveryCurrentStateTx(ctx context.Context, tx *sql.Tx, userID string, proof PhoneRecoveryProof, storedEmailFingerprint string) error {
-	var email string
-	if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&email); err != nil {
+	var rawEmail sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&rawEmail); err != nil {
 		return fmt.Errorf("%w: read current recovery email: %w", auth.ErrRecoveryPolicyUnavailable, err)
 	}
-	currentEmailFingerprint, err := p.RecoveryEmailFingerprint(email)
+	if !rawEmail.Valid || rawEmail.String == "" {
+		return auth.ErrRecoveryProofInvalid
+	}
+	currentEmailFingerprint, err := p.RecoveryEmailFingerprint(rawEmail.String)
 	if err != nil {
 		return err
 	}

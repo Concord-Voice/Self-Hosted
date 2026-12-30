@@ -67,9 +67,12 @@ func TestGetCapabilities_SelfHosted(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, "self-hosted", resp.Server.InstanceType)
 	assert.Equal(t, "dev", resp.Server.Version) // zero-value guard
-	assert.True(t, resp.Auth.EmailVerificationRequired,
-		"email verification is structurally required regardless of SMTP")
+	assert.False(t, resp.Auth.EmailVerificationRequired,
+		"self-hosted defaults to EMAIL_POLICY=optional")
 	assert.True(t, resp.Auth.ServiceInviteRequired)
+	assert.Equal(t, config.EmailPolicyOptional, resp.Auth.EmailPolicy)
+	assert.Equal(t, config.AgePolicyDisabled, resp.Auth.AgePolicy)
+	assert.Equal(t, []string{"email", "recovery_key", "trusted_device", "admin_token"}, resp.Auth.LocalRecoveryModes)
 	assert.Equal(t, []string{"totp"}, resp.Auth.MFAMethods)
 	assert.Equal(t, []string{}, resp.Auth.OAuthProviders)
 	assert.False(t, resp.Features.VoiceTiersSupported)

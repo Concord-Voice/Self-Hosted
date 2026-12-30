@@ -1,7 +1,7 @@
 -- Add user-editable authenticator name and last-used timestamp to user_mfa_totp.
 -- Both are metadata-only operations in PostgreSQL 16 (constant DEFAULT, nullable
 -- TIMESTAMPTZ). The CHECK constraint is added NOT VALID here and validated in
--- 000286 so the lock window remains minimal.
+-- 000288 so the lock window remains minimal.
 
 SET LOCAL lock_timeout = '3s';
 

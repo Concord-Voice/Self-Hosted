@@ -137,12 +137,12 @@ func (h *Handler) sendTOTPSecurityAlert(ctx context.Context, userID, subject, bo
 	if h.emailSvc == nil {
 		return
 	}
-	var emailAddr string
-	if err := h.db.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&emailAddr); err != nil || emailAddr == "" {
+	var emailAddr sql.NullString
+	if err := h.db.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&emailAddr); err != nil || !emailAddr.Valid || emailAddr.String == "" {
 		h.log.Warn("Could not look up email for TOTP security alert", "user_id", userID, "error", err)
 		return
 	}
-	if err := h.emailSvc.SendSecurityNotice(emailAddr, subject, bodyText); err != nil {
+	if err := h.emailSvc.SendSecurityNotice(emailAddr.String, subject, bodyText); err != nil {
 		h.log.Warn("Could not send TOTP security alert email", "user_id", userID, "error", err)
 	}
 }
@@ -318,11 +318,16 @@ func (h *Handler) TOTPReveal(c *gin.Context) {
 		return
 	}
 
-	var userEmail string
-	if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&userEmail); err != nil {
+	var rawEmail sql.NullString
+	var username string
+	if err := tx.QueryRowContext(ctx, `SELECT email, username FROM users WHERE id = $1`, userID).Scan(&rawEmail, &username); err != nil {
 		h.log.Error("Failed to read user email for TOTP reveal", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRevealTOTP})
 		return
+	}
+	userEmail := rawEmail.String
+	if !rawEmail.Valid || userEmail == "" {
+		userEmail = username
 	}
 
 	secretPlain, _, authName, matched, err := h.verifyExactTOTPTx(ctx, tx, userID, code)
@@ -573,11 +578,10 @@ func (h *Handler) isEmailMFAEnabledForUser(ctx context.Context, userID string) (
 }
 
 func (h *Handler) resolveEmailMFATargetForUser(ctx context.Context, userID string) (string, error) {
-	var targetID sql.NullString
-	var userEmail string
+	var targetID, rawUserEmail sql.NullString
 	if err := h.db.QueryRowContext(ctx,
 		`SELECT email_mfa_target_id::text, email FROM users WHERE id = $1`, userID,
-	).Scan(&targetID, &userEmail); err != nil {
+	).Scan(&targetID, &rawUserEmail); err != nil {
 		return "", err
 	}
 	if targetID.Valid && targetID.String != "" {
@@ -593,7 +597,7 @@ func (h *Handler) resolveEmailMFATargetForUser(ctx context.Context, userID strin
 			return backupEmail, nil
 		}
 	}
-	return userEmail, nil
+	return rawUserEmail.String, nil
 }
 
 // TOTPRotateBegin starts an atomic TOTP rotation without modifying the active
@@ -682,10 +686,15 @@ func (h *Handler) TOTPRotateBegin(c *gin.Context) {
 		return
 	}
 
-	var userEmail string
-	if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&userEmail); err != nil {
+	var rawEmail sql.NullString
+	var username string
+	if err := tx.QueryRowContext(ctx, `SELECT email, username FROM users WHERE id = $1`, userID).Scan(&rawEmail, &username); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})
 		return
+	}
+	userEmail := rawEmail.String
+	if !rawEmail.Valid || userEmail == "" {
+		userEmail = username
 	}
 	if err := tx.Commit(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedRotateTOTP})

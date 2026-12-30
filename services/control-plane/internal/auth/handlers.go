@@ -319,6 +319,8 @@ type Handler struct {
 	initialDistributorChecker keyrotation.InitialDistributorChecker
 	securityEvents            securityevent.Emitter
 	requireMFAAtSignup        bool
+	emailPolicy               string
+	agePolicy                 string
 	theftRetryMu              sync.Mutex
 	theftRetries              map[string][]*tokenTheftRetryTask
 	recoveryQueue             chan recoveryJob
@@ -594,10 +596,11 @@ func (h *Handler) ChallengeDefaultMethod(ctx context.Context, userID string, off
 
 // RegisterRequest represents registration payload
 type RegisterRequest struct {
-	Email             string `json:"email" binding:"required,email"`
+	Email             string `json:"email"`
 	Username          string `json:"username" binding:"required,min=3,max=50"`
 	Password          string `json:"password" binding:"required"` // #nosec G117 -- False positive: request field, not stored secret
-	AgeConfirmation   bool   `json:"age_confirmation" binding:"required"`
+	AgeConfirmation   bool   `json:"age_confirmation"`
+	AgeAcknowledged   bool   `json:"age_acknowledged"`
 	TermsAccepted     bool   `json:"terms_accepted"`
 	PrivacyAccepted   bool   `json:"privacy_accepted"`
 	PublicKey         string `json:"public_key" binding:"required"`          // base64 encoded SPKI
@@ -635,26 +638,11 @@ func bindRegisterRequest(c *gin.Context, req *RegisterRequest) error {
 
 // LoginRequest represents login payload
 type LoginRequest struct {
-	Email        string `json:"email" binding:"required,email"`
+	Identifier   string `json:"identifier"`
+	Email        string `json:"email"`
 	Password     string `json:"password" binding:"required"` // #nosec G117 -- False positive: request field, not stored secret
 	RememberMe   *bool  `json:"remember_me"`                 // nil defaults to true for backward compat
 	PasskeyToken string `json:"passkey_token"`               // #nosec G101 -- short-lived single-use passkey assertion proof
-}
-
-func (h *Handler) validateRegistration(req *RegisterRequest) error {
-	if !req.AgeConfirmation {
-		return fmt.Errorf("You must be at least 16 years old to create an account") //nolint:staticcheck // ST1005: user-facing message rendered directly in UI
-	}
-	if !req.TermsAccepted || !req.PrivacyAccepted {
-		return fmt.Errorf("You must accept the Terms of Service and Privacy Policy to create an account") //nolint:staticcheck // ST1005: user-facing message rendered directly in UI
-	}
-	if err := ValidateUsername(req.Username); err != nil {
-		return err
-	}
-	if err := ValidatePasswordStrength(req.Password); err != nil {
-		return err
-	}
-	return nil
 }
 
 func decodeE2EEKeys(publicKeyB64, wrappedKeyB64, saltB64 string) (publicKey, wrappedKey, salt []byte, err error) {
@@ -805,8 +793,13 @@ func (h *Handler) Register(c *gin.Context) {
 		return
 	}
 
-	if err := h.validateRegistration(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	normalizedEmail, errCode, err := h.validateRegistrationPolicy(&req)
+	if err != nil {
+		resp := gin.H{"error": err.Error()}
+		if errCode != "" {
+			resp["code"] = errCode
+		}
+		c.JSON(http.StatusBadRequest, resp)
 		return
 	}
 
@@ -820,8 +813,18 @@ func (h *Handler) Register(c *gin.Context) {
 		return
 	}
 
-	normalizedEmail := strings.ToLower(strings.TrimSpace(req.Email))
 	normalizedUsername := NormalizeUsername(req.Username)
+	if normalizedEmail == "" {
+		h.registerDirectNoEmail(c, &req, normalizedUsername, publicKey, wrappedKey, salt)
+		return
+	}
+	if h.effectiveEmailPolicy() == config.EmailPolicyOptional && h.emailSvc == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"code":  "email_delivery_unavailable",
+			"error": "Email verification delivery is not configured on this instance; omit email to register locally",
+		})
+		return
+	}
 	if err := checkUsersUniqueness(c.Request.Context(), h.db, normalizedEmail, normalizedUsername); err != nil {
 		h.respondPendingError(c, err)
 		return
@@ -1206,9 +1209,11 @@ func (h *Handler) writeConfirmLookupError(c *gin.Context, err error) {
 // loadPromotedUser fetches the email and username for a newly promoted user.
 // Extracted to keep ConfirmRegistration within complexity budget.
 func (h *Handler) loadPromotedUser(ctx context.Context, userID string) (email, username string, err error) {
+	var rawEmail sql.NullString
 	err = h.db.QueryRowContext(ctx,
 		`SELECT email, username FROM users WHERE id = $1`,
-		userID).Scan(&email, &username)
+		userID).Scan(&rawEmail, &username)
+	email = rawEmail.String
 	return
 }
 
@@ -1927,6 +1932,7 @@ func (h *Handler) clearLoginAttempts(ctx context.Context, email string) error {
 // MFA is owed, so the mint can tell that MFA was turned on in between.
 func (h *Handler) lookupUserForLogin(email string) (models.User, string, sql.NullTime, error) {
 	var user models.User
+	var rawEmail sql.NullString
 	var credEpoch sql.NullString
 	var mfaEnabledAt sql.NullTime
 	err := h.db.QueryRow(
@@ -1936,12 +1942,13 @@ func (h *Handler) lookupUserForLogin(email string) (models.User, string, sql.Nul
 		 FROM users WHERE email = $1`,
 		email,
 	).Scan(
-		&user.ID, &user.Email, &user.Username, &user.PasswordHash,
+		&user.ID, &rawEmail, &user.Username, &user.PasswordHash,
 		&user.DisplayName, &user.Bio, &user.AvatarURL, &user.Links,
 		&user.EmailVerified, &user.AgeVerified,
 		&user.CreatedAt, &user.UpdatedAt, &user.PasswordLoginDisabled, &user.Disabled, &credEpoch,
 		&mfaEnabledAt,
 	)
+	user.Email = rawEmail.String
 	return user, credEpoch.String, mfaEnabledAt, err
 }
 
@@ -2167,29 +2174,36 @@ func (h *Handler) Login(c *gin.Context) {
 
 	ctx := c.Request.Context()
 
-	if h.checkLoginLockout(ctx, req.Email) {
-		h.emitHTTPEvent(c, accountLockedEvent())
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+	identifier, isEmail, errCode, err := h.resolveLoginIdentifier(&req)
+	if err != nil {
+		resp := gin.H{"error": err.Error()}
+		if errCode != "" {
+			resp["code"] = errCode
+		}
+		c.JSON(http.StatusBadRequest, resp)
 		return
 	}
 
-	user, loginEpoch, mfaSeen, err := h.lookupUserForLogin(req.Email)
+	if h.db == nil {
+		h.handleMissingLoginDB(ctx, c, identifier)
+		return
+	}
+
+	user, loginEpoch, mfaSeen, err := h.lookupUserForLoginByIdentifier(identifier, isEmail)
 	if err == sql.ErrNoRows {
-		if h.recordFailedLogin(ctx, req.Email) != nil {
-			h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
-			return
-		}
-		if !middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig()) {
-			return
-		}
-		h.emitHTTPEvent(c, loginInvalidCredentialsEvent())
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+		h.handleUnknownLoginIdentifier(ctx, c, identifier, req.Password)
 		return
 	}
 	if err != nil {
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
+		return
+	}
+
+	lockoutKey := CanonicalUserLockoutKey(user.ID)
+	if h.checkLoginLockout(ctx, lockoutKey) {
+		h.emitHTTPEvent(c, accountLockedEvent())
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
 		return
 	}
 
@@ -2201,7 +2215,7 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
-	if !h.verifyCredentials(ctx, c, req.Email, req.Password, user.PasswordHash) {
+	if !h.verifyCredentials(ctx, c, lockoutKey, req.Password, user.PasswordHash) {
 		return
 	}
 
@@ -2215,19 +2229,12 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
-	if err := h.clearLoginAttempts(ctx, req.Email); err != nil {
+	if err := h.clearLoginAttempts(ctx, lockoutKey); err != nil {
 		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
 	}
 	rememberMe := resolveRememberMe(&req)
 
-	passkeyVerified := false
-	if req.PasskeyToken != "" {
-		if pv, ok := h.mfaChecker.(passkeyLoginTokenVerifier); ok {
-			if err := pv.VerifyPasskeyLoginToken(ctx, req.PasskeyToken, user.ID, loginEpoch); err == nil {
-				passkeyVerified = true
-			}
-		}
-	}
+	passkeyVerified := h.isPasskeyLoginVerified(ctx, req.PasskeyToken, user.ID, loginEpoch)
 
 	if !passkeyVerified && h.mfaChecker != nil && h.handleMFAChallenge(ctx, c, user.ID, rememberMe, loginEpoch, securityevent.AuthPassword) {
 		return
@@ -2236,6 +2243,49 @@ func (h *Handler) Login(c *gin.Context) {
 	// No MFA was owed when that was read. Refuse the mint if MFA was turned on
 	// since; the next attempt is challenged.
 	h.CompleteLoginWithProof(c, user.ID, rememberMe, loginEpoch, securityevent.AuthPassword, h.noMFAEnabledSince(user.ID, mfaSeen))
+}
+
+func (h *Handler) handleMissingLoginDB(ctx context.Context, c *gin.Context, identifier string) {
+	if h.checkLoginLockout(ctx, unknownLoginLockoutKey(identifier)) {
+		h.emitHTTPEvent(c, accountLockedEvent())
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+		return
+	}
+	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
+	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
+}
+
+func (h *Handler) handleUnknownLoginIdentifier(ctx context.Context, c *gin.Context, identifier, password string) {
+	unknownKey := unknownLoginLockoutKey(identifier)
+	if h.checkLoginLockout(ctx, unknownKey) {
+		h.emitHTTPEvent(c, accountLockedEvent())
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+		return
+	}
+	if dummyLoginPasswordHash != "" {
+		_, _ = VerifyPassword(password, dummyLoginPasswordHash)
+	}
+	if h.recordFailedLogin(ctx, unknownKey) != nil {
+		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
+		return
+	}
+	if !middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig()) {
+		return
+	}
+	h.emitHTTPEvent(c, loginInvalidCredentialsEvent())
+	c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+}
+
+func (h *Handler) isPasskeyLoginVerified(ctx context.Context, token, userID, loginEpoch string) bool {
+	if token == "" {
+		return false
+	}
+	pv, ok := h.mfaChecker.(passkeyLoginTokenVerifier)
+	if !ok {
+		return false
+	}
+	return pv.VerifyPasskeyLoginToken(ctx, token, userID, loginEpoch) == nil
 }
 
 // CompleteLogin issues tokens and creates a session for the given user.
@@ -2294,13 +2344,14 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 	// snapshot keeps the terminal gate, the JWT claim, and the returned user
 	// mutually consistent.
 	var user models.User
+	var rawEmail sql.NullString
 	var credEpoch sql.NullString
 	if err := tx.QueryRowContext(ctx,
 		`SELECT id, email, username, password_hash, display_name, bio, avatar_url, COALESCE(links, '[]'::jsonb),
 		        email_verified, age_verified, setup_completed_at IS NULL, created_at, updated_at, password_login_disabled, disabled, credential_epoch
 		 FROM users WHERE id = $1`, userID,
 	).Scan(
-		&user.ID, &user.Email, &user.Username, &user.PasswordHash,
+		&user.ID, &rawEmail, &user.Username, &user.PasswordHash,
 		&user.DisplayName, &user.Bio, &user.AvatarURL, &user.Links,
 		&user.EmailVerified, &user.AgeVerified, &user.MFASetupRequired,
 		&user.CreatedAt, &user.UpdatedAt, &user.PasswordLoginDisabled, &user.Disabled, &credEpoch,
@@ -2308,6 +2359,7 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 		return false
 	}
+	user.Email = rawEmail.String
 	if user.Disabled {
 		h.emitHTTPEvent(c, accountDisabledEvent())
 		c.JSON(http.StatusForbidden, gin.H{"error_code": "account_disabled"})
@@ -2365,7 +2417,13 @@ func (h *Handler) completeLogin(c *gin.Context, userID string, rememberMe bool, 
 		writeLoginFamilyError(c, err, errMsgInvalidCredentials, errMsgLoginFailed)
 		return false
 	}
-	prepared, err := prepareFamilyAccessTx(ctx, tx, family, tokenID, user.EmailVerified, tier, true)
+	prepared, err := prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
+		sid:           tokenID,
+		emailVerified: user.EmailVerified,
+		noEmail:       !rawEmail.Valid || rawEmail.String == "",
+		tier:          tier,
+		primaryAuth:   true,
+	})
 	if err != nil {
 		writeLoginFamilyError(c, err, errMsgInvalidCredentials, errMsgLoginFailed)
 		return false
@@ -3169,11 +3227,12 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 	}
 
 	var refreshEmailVerified, disabled bool
+	var refreshEmail sql.NullString
 	var refreshCredEpoch sql.NullString
 	var mfaEnabledAt sql.NullTime
 	if err := tx.QueryRowContext(ctx,
-		`SELECT email_verified, credential_epoch, disabled, mfa_enabled_at FROM users WHERE id = $1`, token.UserID,
-	).Scan(&refreshEmailVerified, &refreshCredEpoch, &disabled, &mfaEnabledAt); err != nil {
+		`SELECT email_verified, email, credential_epoch, disabled, mfa_enabled_at FROM users WHERE id = $1`, token.UserID,
+	).Scan(&refreshEmailVerified, &refreshEmail, &refreshCredEpoch, &disabled, &mfaEnabledAt); err != nil {
 		h.log.Error("Refresh rotation user lock failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
@@ -3196,7 +3255,13 @@ func (h *Handler) rotateAndRespond(c *gin.Context, token models.RefreshToken, re
 		writeLoginFamilyError(c, err, errMsgInvalidRefreshToken, errMsgRefreshFailed)
 		return
 	}
-	prepared, err := prepareFamilyAccessTx(ctx, tx, family, newTokenID, refreshEmailVerified, tier, false)
+	prepared, err := prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
+		sid:           newTokenID,
+		emailVerified: refreshEmailVerified,
+		noEmail:       !refreshEmail.Valid || refreshEmail.String == "",
+		tier:          tier,
+		primaryAuth:   false,
+	})
 	if err != nil {
 		writeLoginFamilyError(c, err, errMsgInvalidRefreshToken, errMsgRefreshFailed)
 		return
@@ -3292,11 +3357,12 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 	// Lock the user row (the same lock a destructive reset holds) and read epoch +
 	// disabled under it, so grace recovery composes with the #2201 epoch fence.
 	var graceEmailVerified, disabled bool
+	var graceEmail sql.NullString
 	var graceCredEpoch sql.NullString
 	var mfaEnabledAt sql.NullTime
 	if err := tx.QueryRowContext(ctx,
-		`SELECT email_verified, credential_epoch, disabled, mfa_enabled_at FROM users WHERE id = $1`, userID,
-	).Scan(&graceEmailVerified, &graceCredEpoch, &disabled, &mfaEnabledAt); err != nil {
+		`SELECT email_verified, email, credential_epoch, disabled, mfa_enabled_at FROM users WHERE id = $1`, userID,
+	).Scan(&graceEmailVerified, &graceEmail, &graceCredEpoch, &disabled, &mfaEnabledAt); err != nil {
 		h.log.Error("Refresh grace recovery user lock failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgRefreshFailed})
 		return
@@ -3411,7 +3477,13 @@ func (h *Handler) handleGracePeriodRefresh(c *gin.Context, userID, revokedTokenI
 	}
 	newTokenHash := HashRefreshToken(newRefreshToken)
 	newTokenID := uuid.New().String()
-	prepared, err := prepareFamilyAccessTx(ctx, tx, family, newTokenID, graceEmailVerified, tier, false)
+	prepared, err := prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
+		sid:           newTokenID,
+		emailVerified: graceEmailVerified,
+		noEmail:       !graceEmail.Valid || graceEmail.String == "",
+		tier:          tier,
+		primaryAuth:   false,
+	})
 	if err != nil {
 		writeLoginFamilyError(c, err, errMsgInvalidRefreshToken, errMsgRefreshFailed)
 		return
@@ -3929,6 +4001,13 @@ const errValidEmailRequired = "Valid email is required"
 
 // RecoveryBegin accepts account recovery without waiting for account resolution or delivery.
 func (h *Handler) RecoveryBegin(c *gin.Context) {
+	if h.effectiveEmailPolicy() == config.EmailPolicyDisabled {
+		c.JSON(http.StatusForbidden, gin.H{
+			"code":  errCodeEmailRecoveryBlocked,
+			"error": "Email account recovery is disabled on this instance; use a recovery key, trusted device, or an operator-issued local recovery token",
+		})
+		return
+	}
 	var req struct {
 		Email  string `json:"email" binding:"required"`
 		Format string `json:"format"`
@@ -4499,15 +4578,15 @@ func (h *Handler) verifyRecoveryEmailToken(ctx context.Context, c *gin.Context, 
 // for a gone or moved account it discards the key and refuses it like any
 // other unusable key.
 func (h *Handler) recoveryKeyAccountAddr(ctx context.Context, c *gin.Context, token, userID, sentTo string) (string, bool) {
-	var addr string
-	err := h.db.QueryRowContext(ctx, `SELECT LOWER(email) FROM users WHERE id = $1`, userID).Scan(&addr)
+	var rawAddr sql.NullString
+	err := h.db.QueryRowContext(ctx, `SELECT LOWER(email) FROM users WHERE id = $1`, userID).Scan(&rawAddr)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		h.log.Error("Failed to read account for recovery key", "failure_class", "recovery_key_account_lookup")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errRecoveryVerificationFailed})
 		return "", false
 	}
-	if err == nil && addr == sentTo {
-		return addr, true
+	if err == nil && rawAddr.Valid && rawAddr.String == sentTo {
+		return rawAddr.String, true
 	}
 	if _, err := h.consumeRecoveryEmailToken(ctx, token); err != nil && !errors.Is(err, redis.Nil) {
 		h.log.Warn("Failed to discard stale recovery key", "failure_class", recoveryKeyReadFailureClass(err))
@@ -4747,10 +4826,13 @@ func (h *Handler) completeRecovery(c *gin.Context, userID, verifiedFactor string
 	// Recovery begins only from the primary address, which keys that budget.
 	var budgetEmail string
 	if verifiedFactor != "email" {
+		var rawBudgetEmail sql.NullString
 		if err := tx.QueryRowContext(c.Request.Context(),
-			`SELECT LOWER(email) FROM users WHERE id = $1`, userID).Scan(&budgetEmail); err != nil {
+			`SELECT LOWER(email) FROM users WHERE id = $1`, userID).Scan(&rawBudgetEmail); err != nil {
 			h.log.Warn("Failed to read recovery address for budget clear", "error", err, "user_id", userID)
 			budgetEmail = ""
+		} else if rawBudgetEmail.Valid {
+			budgetEmail = rawBudgetEmail.String
 		}
 	}
 

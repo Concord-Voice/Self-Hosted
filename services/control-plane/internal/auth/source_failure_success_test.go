@@ -54,7 +54,7 @@ func TestSuccessfulLoginKeepsTheSharedSourceFailureCount(t *testing.T) {
 	user := ts.CreateTestUser(t, "srckeeplogin")
 	ctx := context.Background()
 	seeded := seedSourceFailures(t, ts)
-	accountKey := "login_attempts:" + user.Email
+	accountKey := "login_attempts:uid:" + user.ID
 	require.NoError(t, ts.Redis.Set(ctx, accountKey, "2", time.Hour).Err())
 
 	w := ts.DoRequest(http.MethodPost, "/api/v1/auth/login", map[string]string{

@@ -42,9 +42,9 @@ func iuDownRedis(t *testing.T) *redis.Client {
 	return rdb
 }
 
-func iuLockoutKey(userID string) string { return "login_attempts:" + userID + "@iu-stepup.test" }
+func iuLockoutKey(userID string) string { return "login_attempts:uid:" + userID }
 
-func iuLockKey(userID string) string { return "login_lockout:" + userID + "@iu-stepup.test" }
+func iuLockKey(userID string) string { return "login_lockout:uid:" + userID }
 
 // iuFailLockoutModeHook fails only the lockout script calls in one mode
 // ("checked" or "clear"), so the reserve and the budget still succeed and the

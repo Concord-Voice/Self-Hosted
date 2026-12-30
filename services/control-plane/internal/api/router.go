@@ -1100,6 +1100,23 @@ func startMemberActivity(ctx context.Context, db *sql.DB, hub *websocket.Hub, lo
 	return true, stop
 }
 
+func initEmailService(cfg *config.Config, log *logger.Logger, deps RouterDependencies, emailPolicy string) *email.Service {
+	if emailPolicy == config.EmailPolicyDisabled {
+		return nil
+	}
+	svc := email.NewService(cfg, log)
+	svc.SetTrustedRoots(deps.SMTPRootCAs)
+	return svc
+}
+
+func wireEmailService(emailSvc *email.Service, authHandler *auth.Handler, mfaHandler *mfa.Handler) {
+	if emailSvc == nil {
+		return
+	}
+	authHandler.SetEmailService(emailSvc)
+	mfaHandler.SetEmailService(emailSvc)
+}
+
 // NewRouter creates a new API router and returns its background runtime dependencies.
 func NewRouter(
 	lifecycleCtx context.Context,
@@ -1296,9 +1313,12 @@ func NewRouter(
 	)
 	rbacHandler.SetPresenceRecheck(presenceRecheckExecutor)
 
-	// Initialize email service
-	emailSvc := email.NewService(cfg, log)
-	emailSvc.SetTrustedRoots(dependencies.SMTPRootCAs)
+	emailPolicy := config.EffectiveEmailPolicy(cfg.InstanceType, cfg.EmailPolicy)
+	agePolicy := config.EffectiveAgePolicy(cfg.InstanceType, cfg.AgePolicy)
+
+	// Initialize email service only when email is enabled/optional; when
+	// EMAIL_POLICY=disabled keep emailSvc nil so zero outbound SMTP is possible.
+	emailSvc := initEmailService(cfg, log, dependencies, emailPolicy)
 
 	// Credential-epoch fence (#2201): the single process-wide verifier/mutator
 	// for users.credential_epoch. Injected into AuthRequired, the WS surfaces,
@@ -1313,7 +1333,8 @@ func NewRouter(
 	}
 	authHandler.SetSecurityEvents(securityEvents)
 	authHandler.SetPresenceHistory(presenceHistoryService)
-	authHandler.SetEmailService(emailSvc)
+	authHandler.SetRegistrationPolicy(emailPolicy, agePolicy)
+	wireEmailService(emailSvc, authHandler, mfaHandler)
 	authHandler.SetRecoveryLegacyCode(!cfg.RecoveryLegacyCodeDisabled)
 	authHandler.SetCredentialFence(credFence)
 	authHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)
@@ -1334,7 +1355,6 @@ func NewRouter(
 	authHandler.SetDefaultMethodReader(stepup.DefaultMethodReader(db))
 	mfaHandler.SetLoginCompleter(authHandler)
 	mfaHandler.SetRecoveryCompleter(authHandler)
-	mfaHandler.SetEmailService(emailSvc)
 	// A committed factor change bumps the user's permission generation (#3453):
 	// the MFA mask reads P1, so a cached value would otherwise outlive it. It
 	// then tells the user's own clients to re-read (#3456).
@@ -1651,6 +1671,7 @@ func NewRouter(
 	// Age-verification claim handler (#1623). hub satisfies age.SessionDisconnector
 	// for the terminal-disable live-session kick on valid_age=false.
 	ageHandler := buildAgeHandler(db, redis, hub, cfg.AgeLevel2VerifierURL, log)
+	ageHandler.SetAgePolicy(config.EffectiveAgePolicy(cfg.InstanceType, cfg.AgePolicy))
 	ageHandler.SetVoiceNSFWEnforcer(voicePermEnforcer)
 
 	// Entitlement capability set handler (#1297). Owns its own read-through Cache
@@ -1870,6 +1891,10 @@ func NewRouter(
 			authRoutes.POST("/recovery/verify-code",
 				middleware.RateLimitByIPFailClosed(redis, 5, 15*time.Minute),
 				authHandler.RecoveryVerifyCode,
+			)
+			authRoutes.POST("/recovery/verify-local",
+				middleware.RateLimitByIPFailClosed(redis, 5, 15*time.Minute),
+				authHandler.RecoveryVerifyLocal,
 			)
 			authRoutes.POST("/recovery/reset-password",
 				middleware.RateLimitByIPFailClosed(redis, 5, 15*time.Minute),
@@ -2242,7 +2267,7 @@ func NewRouter(
 
 		// ── Verified routes (email must be verified) ──────────────────
 		verified := authRequired.Group("/")
-		verified.Use(middleware.RequireVerifiedEmail())
+		verified.Use(middleware.RequireVerifiedEmailForPolicy(emailPolicy))
 		protected := verified.Group("/")
 		if cfg.RequireMFAAtSignup {
 			protected.Use(middleware.RequireSetupCompleted(db))
@@ -3927,7 +3952,7 @@ func NewRouter(
 	serviceInviteGroup.Use(
 		serviceinvites.RejectQuerySecretMiddleware(),
 		middleware.AuthRequired(cfg.JWTSecret, redis, db, credFence),
-		middleware.RequireVerifiedEmail(),
+		middleware.RequireVerifiedEmailForPolicy(emailPolicy),
 		middleware.RequireSetupCompleted(db),
 		serviceinvites.RequireServiceInviteIssuer(serviceInvitesSvc, config.IsSelfHostedInstance(cfg.InstanceType)),
 	)
@@ -4356,7 +4381,7 @@ func pilotTicketHandlers(
 ) []gin.HandlerFunc {
 	handlers := []gin.HandlerFunc{
 		middleware.AuthRequired(cfg.JWTSecret, redisClient, db, credFence),
-		middleware.RequireVerifiedEmail(),
+		middleware.RequireVerifiedEmailForPolicy(config.EffectiveEmailPolicy(cfg.InstanceType, cfg.EmailPolicy)),
 	}
 	if cfg.RequireClientAttestation {
 		handlers = append(handlers, middleware.RequireSessionHeaderMatchesToken())

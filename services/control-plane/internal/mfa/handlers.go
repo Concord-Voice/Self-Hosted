@@ -758,11 +758,11 @@ func (h *Handler) BeginWebAuthnLogin(ctx context.Context, userID, jti string) (i
 // lockout. It returns auth.ErrAccountLocked while the account is locked; any
 // other error is a lookup, Redis or hash fault and carries no credential.
 func (h *Handler) verifyUserPassword(ctx context.Context, userID, password string) (bool, error) {
-	var email, passwordHash string
-	if err := h.db.QueryRowContext(ctx, `SELECT email, password_hash FROM users WHERE id = $1`, userID).Scan(&email, &passwordHash); err != nil {
+	var passwordHash string
+	if err := h.db.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = $1`, userID).Scan(&passwordHash); err != nil {
 		return false, fmt.Errorf("fetch password hash: %w", err)
 	}
-	return auth.VerifyPasswordWithLockout(ctx, h.redis, email, password, passwordHash)
+	return auth.VerifyPasswordWithLockout(ctx, h.redis, auth.CanonicalUserLockoutKey(userID), password, passwordHash)
 }
 
 func containsStr(ss []string, target string) bool {
@@ -1439,16 +1439,21 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 		return
 	}
 
-	// Get user email for the TOTP issuer label
-	var email string
-	if err := h.db.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&email); err != nil {
+	// Get user email (or username when EMAIL_POLICY=optional|disabled) for the TOTP issuer label.
+	var email sql.NullString
+	var username string
+	if err := h.db.QueryRowContext(ctx, `SELECT email, username FROM users WHERE id = $1`, userID).Scan(&email, &username); err != nil {
 		h.log.Error("Failed to read the account email for TOTP setup", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch user"})
 		return
 	}
+	accountLabel := email.String
+	if !email.Valid || accountLabel == "" {
+		accountLabel = username
+	}
 
 	// Generate TOTP secret
-	key, err := GenerateSecret(email)
+	key, err := GenerateSecret(accountLabel)
 	if err != nil {
 		h.log.Error("Failed to generate TOTP secret", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate MFA secret"})
@@ -3445,15 +3450,15 @@ func (h *Handler) resolveEmailMFATarget(ctx context.Context, c *gin.Context, cla
 	// Verify user has email MFA enabled (Postgres primary source; Redis fallback
 	// for legacy rows/tests that predate 000265).
 	var pgEmailEnabled bool
-	var targetID sql.NullString
-	var userEmail string
+	var targetID, rawUserEmail sql.NullString
 	if err := h.db.QueryRowContext(ctx,
 		`SELECT email_mfa_enabled, email_mfa_target_id::text, email FROM users WHERE id = $1`, claims.UserID,
-	).Scan(&pgEmailEnabled, &targetID, &userEmail); err != nil {
+	).Scan(&pgEmailEnabled, &targetID, &rawUserEmail); err != nil {
 		h.observeEmailSignInDependency(c, securityevent.SeverityHigh)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendCode})
 		return "", false
 	}
+	userEmail := rawUserEmail.String
 	if !pgEmailEnabled {
 		enabled, err := h.redis.Exists(ctx, fmt.Sprintf(redisKeyEmailSmsEnabledEmail, claims.UserID)).Result()
 		if err != nil {
@@ -3484,6 +3489,10 @@ func (h *Handler) resolveEmailMFATarget(ctx context.Context, c *gin.Context, cla
 		`, targetID.String, claims.UserID).Scan(&backupEmail); err == nil && backupEmail != "" {
 			userEmail = backupEmail
 		}
+	}
+	if userEmail == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "No email address is configured for this account", "code": "email_not_configured"})
+		return "", false
 	}
 	return userEmail, true
 }
@@ -3820,10 +3829,10 @@ func (h *Handler) WebAuthnVerifyInlineFinish(c *gin.Context) {
 // ── WebAuthn Helpers ─────────────────────────────────────────────────────────
 
 func (h *Handler) buildWebAuthnUser(ctx context.Context, userID string) (*WebAuthnUser, error) {
-	var email, username, displayName string
+	var username, displayName string
 	err := h.db.QueryRowContext(ctx,
-		`SELECT email, username, COALESCE(display_name, username) FROM users WHERE id = $1`, userID,
-	).Scan(&email, &username, &displayName)
+		`SELECT username, COALESCE(display_name, username) FROM users WHERE id = $1`, userID,
+	).Scan(&username, &displayName)
 	if err != nil {
 		return nil, fmt.Errorf("fetch user: %w", err)
 	}
@@ -4296,10 +4305,15 @@ func (h *Handler) EmailSmsSetup(c *gin.Context) {
 		}
 	}
 
-	var userEmail string
-	if err := h.db.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&userEmail); err != nil {
+	var rawUserEmail sql.NullString
+	if err := h.db.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&rawUserEmail); err != nil {
 		h.log.Error("Failed to read the account email for email/SMS setup", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to look up account email"})
+		return
+	}
+	userEmail := rawUserEmail.String
+	if userEmail == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "No email address is configured for this account", "code": "email_not_configured"})
 		return
 	}
 
@@ -4807,9 +4821,8 @@ func (h *Handler) EmailSmsStatus(c *gin.Context) {
 		return
 	}
 
-	var targetID sql.NullString
-	var primaryEmail string
-	if err := h.db.QueryRowContext(ctx, `SELECT email_mfa_target_id::text, email FROM users WHERE id = $1`, userID).Scan(&targetID, &primaryEmail); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var targetID, rawPrimaryEmail sql.NullString
+	if err := h.db.QueryRowContext(ctx, `SELECT email_mfa_target_id::text, email FROM users WHERE id = $1`, userID).Scan(&targetID, &rawPrimaryEmail); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		h.log.Error("Failed to read email MFA target", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load email MFA status"})
 		return

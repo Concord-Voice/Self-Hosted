@@ -1848,6 +1848,46 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '503':
           $ref: '#/components/responses/RecoveryCirclePaused'
+  /auth/recovery/verify-local:
+    post:
+      tags:
+      - Auth
+      summary: Verify an operator-issued local recovery token (self-hosted only)
+      description: >
+        Redeems a single-use, credential-epoch-bound recovery token issued via
+        `control-plane admin issue-user-recovery --username <name>` on self-hosted
+        deployments. Enforces MFA when enrolled and enters the standard
+        `recovery_v3` completion flow.
+      operationId: verifyLocalRecoveryToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - username
+              - recovery_token
+              properties:
+                username:
+                  type: string
+                recovery_token:
+                  type: string
+      responses:
+        '200':
+          description: Recovery token verified (or MFA challenge required)
+        '400':
+          description: Invalid request body
+        '401':
+          description: "Invalid, expired, consumed, or epoch-stale local recovery token (code: invalid_local_recovery_token)"
+        '403':
+          description: "Local recovery tokens are disabled on SaaS deployments (code: local_recovery_disabled)"
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Failed to consume local recovery token
+        '503':
+          description: "Rate limiter or MFA checker unavailable (code: mfa_unavailable)"
   /auth/recovery/verify-code:
     post:
       tags:

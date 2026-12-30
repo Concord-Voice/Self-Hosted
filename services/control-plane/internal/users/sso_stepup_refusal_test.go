@@ -96,7 +96,7 @@ func TestSSOStepUp_LockedAccountIs423(t *testing.T) {
 			ts := setupTS(t)
 			user := ts.CreateTestUser(t, []string{"ssolock_a", "ssolock_b"}[i])
 			ssoProofLinkGoogle(t, ts.DB, user)
-			require.NoError(t, ts.Redis.Set(context.Background(), "login_lockout:"+user.Email, "1", time.Minute).Err())
+			require.NoError(t, ts.Redis.Set(context.Background(), "login_lockout:uid:"+user.ID, "1", time.Minute).Err())
 
 			w := route.call(t, ssoRefusalHandler(t, ts, nil), user, user.Password, "")
 

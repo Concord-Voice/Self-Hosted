@@ -468,11 +468,11 @@ func (h *Handler) IssueMFAChallenge(ctx context.Context, userID string) (
 // Returns ErrAccountLocked when the lockout threshold is reached, which
 // CompleteLink translates to HTTP 423 Locked.
 func (h *Handler) VerifyPassword(ctx context.Context, userID, password string) (string, error) {
-	var email, passwordHash string
+	var passwordHash string
 	var credentialEpoch sql.NullString
 	if err := h.db.QueryRowContext(ctx,
-		`SELECT email, password_hash, credential_epoch FROM users WHERE id = $1`, userID,
-	).Scan(&email, &passwordHash, &credentialEpoch); err != nil {
+		`SELECT password_hash, credential_epoch FROM users WHERE id = $1`, userID,
+	).Scan(&passwordHash, &credentialEpoch); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", ErrInvalidCredentials
 		}
@@ -483,7 +483,7 @@ func (h *Handler) VerifyPassword(ctx context.Context, userID, password string) (
 	// one atomic step with the lockout check. A locked account short-circuits
 	// here, and a burst of concurrent guesses cannot all pass before any
 	// failure is recorded.
-	allowed, err := h.reserveLoginAttempt(ctx, email)
+	allowed, err := h.reserveLoginAttempt(ctx, CanonicalUserLockoutKey(userID))
 	if err != nil {
 		return "", fmt.Errorf("reserve login attempt: %w", err)
 	}
@@ -499,7 +499,7 @@ func (h *Handler) VerifyPassword(ctx context.Context, userID, password string) (
 		// The guess was counted above; lock if it reached the threshold. The
 		// threshold-reaching request still gets invalid credentials and the
 		// FOLLOWING request sees ErrAccountLocked, matching /auth/login.
-		if err := h.recordCheckedFailure(ctx, email); err != nil {
+		if err := h.recordCheckedFailure(ctx, CanonicalUserLockoutKey(userID)); err != nil {
 			h.emitSecurityEvent(ctx, securityevent.Event{
 				EventType:  securityevent.EventDependency,
 				Outcome:    securityevent.OutcomeDegraded,
@@ -511,7 +511,7 @@ func (h *Handler) VerifyPassword(ctx context.Context, userID, password string) (
 	}
 
 	// Successful verify clears the counter — same posture as /auth/login.
-	if err := h.clearLoginAttempts(ctx, email); err != nil {
+	if err := h.clearLoginAttempts(ctx, CanonicalUserLockoutKey(userID)); err != nil {
 		h.emitSecurityEvent(ctx, securityevent.Event{
 			EventType:  securityevent.EventDependency,
 			Outcome:    securityevent.OutcomeDegraded,
