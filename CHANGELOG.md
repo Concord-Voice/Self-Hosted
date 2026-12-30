@@ -110,6 +110,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Security
 
+- **Accounts:** Confirming a new primary email signs out every other session and closes its live connection, as a password change does.
 - **MFA:** **BREAKING** An account can no longer remove its last authenticator app or security key: `POST /api/v1/mfa/totp/disable` and `DELETE /api/v1/mfa/webauthn/credentials/{id}` answer `409` with `inline_factor_required`. This applies on every server, so an account that has one can no longer turn MFA fully off. Before, a user could enroll one factor to pass `REQUIRE_MFA_AT_SIGNUP=true` and then remove it. To replace your only factor, add the new one first. An authenticator app can be replaced directly through `POST /api/v1/mfa/totp/rotate/{begin,finish}`, also with a backup code if the app is lost.
 - **Self-Hosted:** The nginx access logs now hold only the minute, a route class, the status and a latency bucket. The Admin Console virtual host no longer logs addresses, account names, referrers and user agents, and no longer writes request details to the host's nginx error log. Tools that parse the old log format need an update. (#866)
 - **Accounts:** A sign-in guess for an unknown username or email now counts before its password is checked, the same as for a real account, so a burst of guesses cannot pass the limit or tell the two apart.

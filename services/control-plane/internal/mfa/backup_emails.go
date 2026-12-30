@@ -17,6 +17,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountguard"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
@@ -41,6 +42,7 @@ const (
 	errMsgFailedUpdateEmailTarget = "Failed to update email MFA target"
 	errMsgFailedStartEmailChange  = "Failed to start email change"
 	errMsgFailedUpdateEmail       = "Failed to update email"
+	errMsgEmailChangeUnavailable  = "Email change temporarily unavailable"
 	errMsgRestartEmailChange      = "Multi-factor authentication was turned on after this change started. Start the email change again."
 
 	// primaryEmailChangeMFAProved starts the last field of a pending change whose
@@ -600,42 +602,46 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 
 	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		if fenceOp != nil {
-			fenceOp.Rollback(ctx)
-		}
+		fenceOp.Rollback(ctx)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateEmail})
 		return
 	}
-	committed := false
+	commitTried := false
 	defer func() {
-		if !committed {
+		if !commitTried {
 			_ = tx.Rollback()
-			if fenceOp != nil {
-				fenceOp.Rollback(ctx)
-			}
+			fenceOp.Rollback(ctx)
 		}
 	}()
 
-	if status, msg := applyPrimaryEmailChangeTx(ctx, tx, userID, newEmail, middleware.TokenCredentialEpoch(c), mfaProof, fenceOp); status != 0 {
+	owners, status, msg := applyPrimaryEmailChangeTx(ctx, tx, userID, newEmail, middleware.TokenCredentialEpoch(c), mfaProof, fenceOp)
+	if status != 0 {
 		c.JSON(status, gin.H{"error": msg})
 		return
 	}
 
-	// Once Commit is called, do not roll back fenceOp on an ambiguous error.
-	fenced := fenceOp
-	fenceOp = nil
-	if err := tx.Commit(); err != nil {
+	// Read under the row lock apply took: the mint refuses if MFA turns on later.
+	var mfaSeen sql.NullTime
+	if err := tx.QueryRowContext(ctx, `SELECT mfa_enabled_at FROM users WHERE id = $1`, userID).Scan(&mfaSeen); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateEmail})
 		return
 	}
-	committed = true
-	if fenced != nil {
-		fenced.Commit(ctx)
+
+	// A failed Commit is ambiguous: the change may be durable. So the fence is not
+	// rolled back, and the sessions that did end are still closed.
+	commitTried = true
+	if err := tx.Commit(); err != nil {
+		fenceOp.ReconcileCommittedEviction(ctx)
+		h.closeEmailChangeFamilies(ctx, owners)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateEmail})
+		return
 	}
+	fenceOp.Commit(ctx)
+	h.closeEmailChangeFamilies(ctx, owners)
 
 	_ = h.redis.Del(ctx, redisKeyPrimaryEmailChangePfx+req.ChangeID).Err()
 	resp := gin.H{"message": "Primary email updated", "email": newEmail}
-	h.appendEmailChangeContinuation(c, resp, userID, fenced)
+	h.appendEmailChangeContinuation(c, resp, userID, fenceOp, mfaSeen)
 	c.JSON(http.StatusOK, resp)
 }
 
@@ -644,11 +650,11 @@ func (h *Handler) ChangePrimaryEmailConfirm(c *gin.Context) {
 // best-effort, like the password change: a mint failure, or a later credential
 // change that already advanced the epoch, leaves the fields out and the client
 // signs in again. The committed email change never fails here.
-func (h *Handler) appendEmailChangeContinuation(c *gin.Context, resp gin.H, userID string, fenced *credepoch.Op) {
-	if h.tokenPairs == nil || fenced == nil {
+func (h *Handler) appendEmailChangeContinuation(c *gin.Context, resp gin.H, userID string, fenced *credepoch.Op, mfaSeen sql.NullTime) {
+	if h.tokenPairs == nil {
 		return
 	}
-	accessToken, refreshToken, sessionID, err := h.tokenPairs.IssueTokenPair(c, userID, fenced.NewEpochValue())
+	accessToken, refreshToken, sessionID, err := h.tokenPairs.IssueTokenPairWithoutNewMFA(c, userID, fenced.NewEpochValue(), mfaSeen)
 	if err != nil {
 		h.log.Error("Continuation pair skipped; client re-login required", "error_class", "continuation_mint")
 		return
@@ -735,11 +741,11 @@ func mfaEnableStampTx(ctx context.Context, tx *sql.Tx, userID string) (string, e
 
 func (h *Handler) beginEmailChangeFence(ctx context.Context, userID string) (*credepoch.Op, int, string) {
 	if h.credFence == nil {
-		return nil, 0, ""
+		return nil, http.StatusServiceUnavailable, errMsgEmailChangeUnavailable
 	}
 	op, err := h.credFence.Begin(ctx, userID)
 	if err != nil {
-		return nil, http.StatusServiceUnavailable, "Email change temporarily unavailable"
+		return nil, http.StatusServiceUnavailable, errMsgEmailChangeUnavailable
 	}
 	return op, 0, ""
 }
@@ -749,51 +755,127 @@ func (h *Handler) beginEmailChangeFence(ctx context.Context, userID string) (*cr
 // judged again here, under the users row lock: a session that never proved a
 // factor of the enable now in force must not move the email, or receive a
 // session newer than mfa_enabled_at.
-func applyPrimaryEmailChangeTx(ctx context.Context, tx *sql.Tx, userID, newEmail, credEpoch, mfaProof string, fenceOp *credepoch.Op) (int, string) {
+func applyPrimaryEmailChangeTx(ctx context.Context, tx *sql.Tx, userID, newEmail, credEpoch, mfaProof string, fenceOp *credepoch.Op) ([]loginfamily.DeliveryOwner, int, string) {
 	if err := auth.AcquireEmailAddressLockTx(ctx, tx, newEmail); err != nil {
-		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+		return nil, http.StatusInternalServerError, errMsgFailedUpdateEmail
+	}
+	authority, err := lockEmailChangeUserTx(ctx, tx, userID)
+	if err != nil {
+		return emailChangeLockFailure(err)
 	}
 	subj, stepErr := stepup.LockSubjectTx(ctx, tx, userID, stepup.LockForNoKeyUpdate, credEpoch)
 	if stepErr != nil {
-		return http.StatusUnauthorized, stepup.ErrMsgAuthenticationRequired
+		if stepErr.Status >= http.StatusInternalServerError {
+			return nil, http.StatusInternalServerError, errMsgFailedUpdateEmail
+		}
+		return nil, http.StatusUnauthorized, stepup.ErrMsgAuthenticationRequired
 	}
 	if subj.MFAEnabled {
 		stamp, err := mfaEnableStampTx(ctx, tx, userID)
 		if err != nil {
-			return http.StatusInternalServerError, errMsgFailedUpdateEmail
+			return nil, http.StatusInternalServerError, errMsgFailedUpdateEmail
 		}
 		if mfaProof != stamp {
-			return http.StatusConflict, errMsgRestartEmailChange
+			return nil, http.StatusConflict, errMsgRestartEmailChange
 		}
 	}
 	if err := auth.CheckAddressAvailableTx(ctx, tx, newEmail, "", ""); err != nil {
 		if errors.Is(err, auth.ErrEmailAddressTaken) {
-			return http.StatusConflict, errMsgEmailAlreadyInUse
+			return nil, http.StatusConflict, errMsgEmailAlreadyInUse
 		}
-		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+		return nil, http.StatusInternalServerError, errMsgFailedUpdateEmail
 	}
 
+	if err := moveEmailTx(ctx, tx, userID, newEmail); err != nil {
+		return nil, http.StatusInternalServerError, errMsgFailedUpdateEmail
+	}
+	owners, err := rotateEmailChangeFamiliesTx(ctx, tx, userID, authority, fenceOp)
+	if err != nil {
+		return nil, http.StatusInternalServerError, errMsgFailedUpdateEmail
+	}
+	return owners, 0, ""
+}
+
+// lockEmailChangeUserTx takes the family authority prefix, as ChangePassword
+// does: the writer barrier, then the users row.
+func lockEmailChangeUserTx(ctx context.Context, tx *sql.Tx, userID string) (loginfamily.UserAuthority, error) {
+	id, err := uuid.Parse(userID)
+	if err != nil {
+		return loginfamily.UserAuthority{}, fmt.Errorf("%w: %w", loginfamily.ErrDenied, err)
+	}
+	barrier, err := loginfamily.AcquireWriterBarrierTx(ctx, tx)
+	if err != nil {
+		return loginfamily.UserAuthority{}, err
+	}
+	users, err := loginfamily.LockUsersTx(ctx, tx, barrier, []uuid.UUID{id}, loginfamily.UserNoKeyUpdate)
+	if err != nil {
+		return loginfamily.UserAuthority{}, err
+	}
+	return users.ForUser(id)
+}
+
+// emailChangeLockFailure keeps a storage failure apart from a refused caller: a
+// 401 would tell a valid client that its session ended.
+func emailChangeLockFailure(err error) ([]loginfamily.DeliveryOwner, int, string) {
+	if errors.Is(err, loginfamily.ErrDenied) {
+		return nil, http.StatusUnauthorized, stepup.ErrMsgAuthenticationRequired
+	}
+	return nil, http.StatusServiceUnavailable, errMsgEmailChangeUnavailable
+}
+
+// moveEmailTx reserves the displaced address and stores the new one.
+func moveEmailTx(ctx context.Context, tx *sql.Tx, userID, newEmail string) error {
 	var oldEmail sql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, userID).Scan(&oldEmail); err != nil {
-		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+		return fmt.Errorf("read the displaced email: %w", err)
 	}
 	if oldEmail.Valid && oldEmail.String != "" {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO user_email_reservations (user_id, normalized_email, reason, reserved_until)
 			VALUES ($1, $2, 'displaced_primary', NOW() + interval '72 hours')
 		`, userID, auth.NormalizeEmail(oldEmail.String)); err != nil {
-			return http.StatusInternalServerError, errMsgFailedUpdateEmail
+			return fmt.Errorf("reserve the displaced email: %w", err)
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE users SET email = $1, email_verified = TRUE WHERE id = $2`, newEmail, userID); err != nil {
-		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+		return fmt.Errorf("store the new email: %w", err)
 	}
-	if fenceOp != nil {
-		if _, err := fenceOp.RotateTx(ctx, tx); err != nil {
-			return http.StatusInternalServerError, errMsgFailedUpdateEmail
-		}
-	} else if _, err := tx.ExecContext(ctx, `UPDATE users SET credential_epoch = gen_random_uuid()::text WHERE id = $1`, userID); err != nil {
-		return http.StatusInternalServerError, errMsgFailedUpdateEmail
+	return nil
+}
+
+// closeEmailChangeFamilies closes the sockets of the sessions a committed change
+// ended. A failure never fails the change: the reconciler retries it.
+func (h *Handler) closeEmailChangeFamilies(ctx context.Context, owners []loginfamily.DeliveryOwner) {
+	if h.familyCloser == nil || len(owners) == 0 {
+		return
 	}
-	return 0, ""
+	if err := loginfamily.CloseCommittedFamilies(ctx, h.db, h.familyCloser, owners); err != nil {
+		h.log.Warn("Email change socket close deferred to reconciliation")
+	}
+}
+
+// rotateEmailChangeFamiliesTx rotates the epoch and ends every session: the
+// refresh rows are revoked here, the sockets close after commit.
+func rotateEmailChangeFamiliesTx(ctx context.Context, tx *sql.Tx, userID string, user loginfamily.UserAuthority, op *credepoch.Op) ([]loginfamily.DeliveryOwner, error) {
+	var previous string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(credential_epoch, '') FROM users WHERE id = $1`, userID).Scan(&previous); err != nil {
+		return nil, fmt.Errorf("read the superseded epoch: %w", err)
+	}
+	targets, err := loginfamily.CaptureEpochTargetsTx(ctx, tx, user, previous)
+	if err != nil {
+		return nil, err
+	}
+	owner, err := op.RotateTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	revoked, err := loginfamily.RevokeFamiliesForEpochTx(ctx, tx, targets, owner)
+	if err != nil {
+		return nil, err
+	}
+	// Also the rows that no family of the old epoch holds, as ChangePassword does.
+	if _, err := tx.ExecContext(ctx, `UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`, userID); err != nil {
+		return nil, fmt.Errorf("revoke refresh tokens: %w", err)
+	}
+	return revoked.Owners, nil
 }
