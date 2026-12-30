@@ -1,8 +1,8 @@
 // Package credepoch owns the per-user credential-epoch fence (#2201): a durable
 // users.credential_epoch column cached in Redis, verified identically by HTTP
 // middleware, WS-ticket redemption, and WS-JWT upgrade, rotated by the four
-// destructive credential flows, and recheckable inside sensitive-write
-// transactions. No other package may hand-roll these key formats or semantics.
+// destructive credential flows and by a primary email change, and recheckable
+// inside sensitive-write transactions. No other package may hand-roll these key formats or semantics.
 //
 // Cache states for cred_epoch:<userID>:
 //
