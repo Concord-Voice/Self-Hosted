@@ -167,6 +167,13 @@ func (h *Handler) IssueAccessAndRefreshTx(ctx context.Context, tx *sql.Tx, userI
 	if err != nil {
 		return "", "", "", err
 	}
+	return h.mintSSOSessionTx(ctx, tx, family, userID, tier, userState)
+}
+
+// mintSSOSessionTx signs the access token and stores the refresh token of a new
+// SSO session. The caller has locked the user and created the family in tx.
+func (h *Handler) mintSSOSessionTx(ctx context.Context, tx *sql.Tx, family loginfamily.LiveFamily, userID, tier string, userState ssoMintUserState) (accessToken, refreshToken, sessionID string, err error) {
+	// tokenID first so the access token carries it as the sid claim (#2201).
 	tokenID := uuid.New().String()
 	prepared, err := prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
 		sid: tokenID, emailVerified: userState.emailVerified, noEmail: userState.noEmail, tier: tier, primaryAuth: true,
@@ -182,8 +189,15 @@ func (h *Handler) IssueAccessAndRefreshTx(ctx context.Context, tx *sql.Tx, userI
 	if err != nil {
 		return "", "", "", fmt.Errorf("refresh: %w", err)
 	}
+
 	tokenHash := HashRefreshToken(refreshToken)
 	expiresAt := time.Now().Add(30 * 24 * time.Hour)
+
+	// device_name / ip_address / user_agent / machine_id deliberately omitted —
+	// the adapter signature is ctx-only, so there is no *gin.Context here to
+	// read them from. They are stored NULL and are NEVER stamped onto this row
+	// later; see the package comment above for why the previous claim that
+	// /auth/refresh would stamp them was false in both halves (#3290).
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, remember_me)
 		 VALUES ($1, $2, $3, $4, $5)`,
@@ -191,6 +205,7 @@ func (h *Handler) IssueAccessAndRefreshTx(ctx context.Context, tx *sql.Tx, userI
 	); err != nil {
 		return "", "", "", fmt.Errorf("store refresh token: %w", err)
 	}
+
 	return accessToken, refreshToken, tokenID, nil
 }
 
@@ -240,37 +255,9 @@ func (h *Handler) issueAccessAndRefresh(ctx context.Context, userID string, expe
 		}
 	}
 
-	// tokenID first so the access token carries it as the sid claim (#2201).
-	tokenID := uuid.New().String()
-	prepared, err := prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
-		sid: tokenID, emailVerified: userState.emailVerified, noEmail: userState.noEmail, tier: tier, primaryAuth: true,
-	})
+	accessToken, refreshToken, sessionID, err = h.mintSSOSessionTx(ctx, tx, family, userID, tier, userState)
 	if err != nil {
 		return "", "", "", err
-	}
-	accessToken, err = prepared.Sign(h.jwtSecret)
-	if err != nil {
-		return "", "", "", fmt.Errorf("access: %w", err)
-	}
-	refreshToken, err = GenerateRefreshToken()
-	if err != nil {
-		return "", "", "", fmt.Errorf("refresh: %w", err)
-	}
-
-	tokenHash := HashRefreshToken(refreshToken)
-	expiresAt := time.Now().Add(30 * 24 * time.Hour)
-
-	// device_name / ip_address / user_agent / machine_id deliberately omitted —
-	// the adapter signature is ctx-only, so there is no *gin.Context here to
-	// read them from. They are stored NULL and are NEVER stamped onto this row
-	// later; see the package comment above for why the previous claim that
-	// /auth/refresh would stamp them was false in both halves (#3290).
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, remember_me)
-		 VALUES ($1, $2, $3, $4, $5)`,
-		tokenID, userID, tokenHash, expiresAt, true,
-	); err != nil {
-		return "", "", "", fmt.Errorf("store refresh token: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -278,7 +265,7 @@ func (h *Handler) issueAccessAndRefresh(ctx context.Context, userID string, expe
 	}
 	h.emitSecurityEvent(ctx, securityevent.Event{EventType: securityevent.EventAuthentication, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonAuthenticationSucceeded, AuthMethod: securityevent.AuthSSO})
 
-	return accessToken, refreshToken, tokenID, nil
+	return accessToken, refreshToken, sessionID, nil
 }
 
 // lockSSOMintUser reads SSO state after lockMintUserTx has acquired authority.
