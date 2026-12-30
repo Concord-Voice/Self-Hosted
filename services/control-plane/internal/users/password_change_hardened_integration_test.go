@@ -462,7 +462,7 @@ func TestPasswordChangeHardenedIntegrationForgotSendCode(t *testing.T) {
 
 	// SSO-only user without primary email returns 400.
 	userNoEmail := securityUser(t, f.ts, "forgotsendnoemail")
-	_, err := f.ts.DB.Exec(`UPDATE users SET email = '' WHERE id = $1`, userNoEmail.ID)
+	_, err := f.ts.DB.Exec(`UPDATE users SET email = NULL WHERE id = $1`, userNoEmail.ID)
 	require.NoError(t, err)
 	wNoEmail := f.doJSON(t, http.MethodPost, urlUsersMePasswordForgotSendCode, nil, userNoEmail)
 	assert.Equal(t, http.StatusBadRequest, wNoEmail.Code, wNoEmail.Body.String())
