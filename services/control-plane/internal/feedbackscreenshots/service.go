@@ -693,7 +693,7 @@ func (s *Service) putWhileOwned(ctx context.Context, id uuid.UUID, owner string,
 	putErr := putter.PutObject(putCtx, storageKey(id), bytes.NewReader(data), int64(len(data)), mime)
 	putCancel()
 	if putErr != nil {
-		return false, true, fmt.Errorf("offload screenshot: %w", putErr)
+		return false, true, fmt.Errorf("offload screenshot: %w", redacted{putErr, id})
 	}
 	limit.Reset(putTimeout + 5*time.Second)
 	result, err := tx.ExecContext(confirmCtx, `UPDATE feedback_screenshot_uploads
