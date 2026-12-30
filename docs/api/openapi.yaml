@@ -33989,8 +33989,16 @@ components:
       properties:
         minVersion:
           type: string
-          description: Minimum desktop client version allowed to connect (`CLIENT_MIN_VERSION`). The iOS and Android floors are not reported here.
+          description: Minimum desktop client version allowed to connect (`CLIENT_MIN_VERSION`).
           example: 0.1.50
+        minVersionIos:
+          type: string
+          description: Minimum iOS app version (`CLIENT_MIN_VERSION_IOS`); empty means no minimum. The app reads it before it sends a password.
+          example: 0.1.3
+        minVersionAndroid:
+          type: string
+          description: Minimum Android app version (`CLIENT_MIN_VERSION_ANDROID`); empty means no minimum. The app reads it before it sends a password.
+          example: 0.1.3
         featureFlags:
           type: object
           properties:
@@ -34018,6 +34026,8 @@ components:
           description: Minimum IPC contract version required by the selected remote SPA; absent/zero means no remote SPA. Read together with spaUrl from the same response.
       required:
       - minVersion
+      - minVersionIos
+      - minVersionAndroid
       - featureFlags
       - mediaPlaneUrl
       - turn

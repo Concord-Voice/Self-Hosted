@@ -55,6 +55,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Servers:** Added custom server emojis (PNG, JPEG, WebP, and animated GIF across all tiers, up to 100/250/350/500 on Groundspeed/Mach 1/Mach 2/Mach 3 and uncapped on self-hosted) with downgrade disable-excess enforcement, step-up MFA on emoji mutations, and `custom:<uuid>` message reactions across channels and DMs.
 - **Media:** Added opaque `ETag` and `If-None-Match` (`304 Not Modified`) conditional revalidation on avatars, banners, server icons, server banners, and group DM icons while keeping existing `Cache-Control`, erasure, and membership-check guarantees, and added the fail-closed `dm_conversation_updated` WebSocket event when a group DM's name or icon changes.
 - **Self-host:** Added public pre-auth `GET /api/v1/service/descriptor` with persistent `public_service_id` (`migrations 000281`) and optional `SERVICE_DISPLAY_NAME`, `CLIENT_MIN_IPC_CONTRACT`, and `CLIENT_MIN_SPA_VERSION` configuration for safe client identity pinning and compatibility negotiation ([#112](https://github.com/Concord-Voice/Self-Hosted/issues/112)).
+- **Apps:** `GET /api/v1/client/config` also reports the minimum iOS and Android app versions (`minVersionIos`, `minVersionAndroid`), so the apps can ask for an update before they send a password.
 
 ### Changed
 

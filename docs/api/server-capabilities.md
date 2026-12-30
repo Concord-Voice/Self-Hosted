@@ -31,7 +31,9 @@ with HTTP 403 `CLIENT_VERSION_TOO_OLD`. Mobile clients also send
 `CLIENT_MIN_VERSION_ANDROID`; with no platform the desktop floor
 `CLIENT_MIN_VERSION` applies. Any other platform value is refused with HTTP 400
 `Unsupported client platform`, even when no floor is set. Public config, authentication, update, and
-recovery routes remain available. `/attestation/verify` remains AuthRequired-only
+recovery routes remain available. `GET /api/v1/client/config`
+reports all three as `minVersion`, `minVersionIos` and `minVersionAndroid`, so that an app
+can check its own minimum before it sends a password. `/attestation/verify` remains AuthRequired-only
 and is explicitly outside the floor so attestation bootstrap remains possible.
 
 The floor protects attachment readability: stored v1/v2 objects remain readable
