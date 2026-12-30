@@ -2,6 +2,7 @@ package mfa_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"testing"
@@ -21,6 +22,7 @@ type toggleablePhoneProvider struct {
 	starts int
 	checks int
 	status phoneverify.Status
+	err    error
 }
 
 func (p *toggleablePhoneProvider) Start(_ context.Context, req phoneverify.StartRequest) (phoneverify.Verification, error) {
@@ -34,6 +36,9 @@ func (p *toggleablePhoneProvider) Check(_ context.Context, _ phoneverify.CheckRe
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.checks++
+	if p.err != nil {
+		return phoneverify.CheckResult{}, p.err
+	}
 	st := p.status
 	if st == "" {
 		st = phoneverify.StatusPending
@@ -65,8 +70,10 @@ func TestPhoneOperationsTOTPRotate_InvalidArgGuards(t *testing.T) {
 	require.ErrorIs(t, err, mfa.ErrPhoneMFAInvalid)
 }
 
-func TestTOTPRotate_PhoneRecovery_EndToEnd(t *testing.T) {
-	provider := &toggleablePhoneProvider{status: phoneverify.StatusApproved}
+// sentPhoneRotation signs a user up with an authenticator app and a verified
+// phone, sends a rotation code to that phone and returns its challenge.
+func sentPhoneRotation(t *testing.T, provider *toggleablePhoneProvider) (*testhelpers.TestServer, testhelpers.TestUser, string) {
+	t.Helper()
 	host, port, roots, mailCode := captureVerificationEmail(t, false)
 	ts := testhelpers.SetupTestServerWithPhoneVerificationProviderAndSMTP(t, provider, host, port, roots)
 	user := ts.CreateTestUser(t, "totprotatephone")
@@ -93,7 +100,7 @@ func TestTOTPRotate_PhoneRecovery_EndToEnd(t *testing.T) {
 	}, testhelpers.AuthHeaders(user.AccessToken))
 	require.Equal(t, http.StatusOK, verifyPhone.Code, verifyPhone.Body.String())
 
-	// 1. Send phone rotation code
+	// Send the phone rotation code
 	send := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", map[string]any{
 		"method": "phone", "route": "text",
 	}, testhelpers.AuthHeaders(user.AccessToken))
@@ -105,6 +112,13 @@ func TestTOTPRotate_PhoneRecovery_EndToEnd(t *testing.T) {
 	require.NotEmpty(t, challengeID)
 	assert.NotEmpty(t, sendBody["operation_id"])
 	assert.NotEmpty(t, sendBody["masked_phone"])
+	return ts, user, challengeID
+}
+
+func TestTOTPRotate_PhoneRecovery_EndToEnd(t *testing.T) {
+	// 1. Send phone rotation code
+	provider := &toggleablePhoneProvider{status: phoneverify.StatusApproved}
+	ts, user, challengeID := sentPhoneRotation(t, provider)
 
 	// 2. Immediate repeat send is refused while active/cooling down
 	repeat := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", map[string]any{
@@ -166,4 +180,21 @@ func TestTOTPRotate_PhoneRecovery_EndToEnd(t *testing.T) {
 		"rotation_id": rotationID, "code": newCode, "authenticator_name": "Phone Recovery App",
 	}, testhelpers.AuthHeaders(user.AccessToken))
 	require.Equal(t, http.StatusOK, finish.Code, finish.Body.String())
+}
+
+// A provider outage is an outage, never "wrong code", and rotates nothing.
+func TestTOTPRotate_PhoneProviderOutageIsUnavailable(t *testing.T) {
+	provider := &toggleablePhoneProvider{status: phoneverify.StatusApproved}
+	ts, user, challengeID := sentPhoneRotation(t, provider)
+	provider.mu.Lock()
+	provider.err = errors.New("provider outage")
+	provider.mu.Unlock()
+
+	begin := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/begin", map[string]any{
+		"password": testPassword, "method": "phone", "challenge_id": challengeID, "mfa_code": "123456",
+	}, testhelpers.AuthHeaders(user.AccessToken))
+	require.Equal(t, http.StatusServiceUnavailable, begin.Code, begin.Body.String())
+	exists, err := ts.Redis.Exists(t.Context(), "mfa_totp_rotate:"+user.ID).Result()
+	require.NoError(t, err)
+	assert.Zero(t, exists)
 }

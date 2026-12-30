@@ -340,7 +340,7 @@ func TestTOTPRotateSendCodeAndBegin_EmailRecovery_Integration(t *testing.T) {
 	emailKey := fmt.Sprintf(redisKeyTOTPRotateEmailCode, userID)
 	rawChal, err := rdb.Get(ctx, emailKey).Bytes()
 	require.NoError(t, err)
-	var ec totpRotateEmailCode
+	var ec totpRotateChallenge
 	require.NoError(t, json.Unmarshal(rawChal, &ec))
 	ec.CodeHash = sha256Hex("654321")
 	updatedChal, err := json.Marshal(ec)

@@ -16528,7 +16528,7 @@ paths:
       tags:
       - MFA
       summary: Begin atomic TOTP rotation
-      description: 'Stages a new sealed TOTP secret in Redis (10m TTL) without altering the active authenticator. If any usable WebAuthn key exists, strictly requires password plus a WebAuthn inline token for purpose `mfa_settings.totp_rotate`. When TOTP is the sole real MFA method, accepts password plus exact current TOTP (never backup codes) or an enabled Email/Phone recovery code. Rate limit: 3 requests per minute (user-based). Response sets Cache-Control: no-store.'
+      description: 'Stages a new sealed TOTP secret in Redis (10m TTL) without altering the active authenticator. If any usable WebAuthn key exists, strictly requires password plus a WebAuthn inline token for purpose `mfa_settings.totp_rotate`. When TOTP is the sole real MFA method, accepts password plus one of: the exact current TOTP, an enabled Email/Phone recovery code, or a backup code with `method: backup_code` (for a lost authenticator; the code is spent). A backup code sent under any other method is refused. Rate limit: 3 requests per minute (user-based). Response sets Cache-Control: no-store.'
       operationId: mfaTotpRotateBegin
       security:
       - BearerAuth: []
@@ -16552,6 +16552,7 @@ paths:
                   - totp
                   - email
                   - phone
+                  - backup_code
                 challenge_id:
                   type: string
                 authenticator_name:
@@ -16831,7 +16832,7 @@ paths:
         '503':
           $ref: '#/components/responses/StepUpBudgetUnavailable'
         '409':
-          description: TOTP is already enabled (disable it first to re-enroll, which needs a security key on the account), or another MFA method was added while this request ran (start setup again)
+          description: TOTP is already enabled (use `/mfa/totp/rotate/begin` to replace the current authenticator; no credential is checked or spent), or another MFA method was added while this request ran (start setup again)
           content:
             application/json:
               schema:

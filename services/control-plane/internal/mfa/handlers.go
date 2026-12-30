@@ -122,9 +122,9 @@ const (
 	// inline factor always keeps one.
 	errMsgInlineFactorRequired = "Your account needs at least one authenticator app or security key. Add another one before you remove this one."
 
-	// errMsgTOTPAlreadyEnabled names the order that works: D1 refuses to disable
-	// TOTP while it is the only inline factor.
-	errMsgTOTPAlreadyEnabled = "TOTP is already enabled. To set it up again, make sure you have a security key, then disable TOTP first."
+	// errMsgTOTPAlreadyEnabled points at rotation: D1 refuses to disable TOTP
+	// while it is the only inline factor.
+	errMsgTOTPAlreadyEnabled = "TOTP is already enabled. To switch to a new authenticator app, replace the current one instead of setting it up again."
 
 	// errMsgPairedFactorRequired refuses a change that would leave a paired
 	// account unable to sign in whenever phone delivery is unavailable.
@@ -1363,14 +1363,10 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 		return
 	}
 
-	subj, ok := h.requirePasswordAndMFA(c, userID, req.mfaStepUpCredentials, totpSetupStepUp)
-	if !ok {
-		return
-	}
-
 	// Check if already has confirmed TOTP. The upsert below resets enabled and
 	// confirmed to FALSE, so an unreadable guard must stop here: proceeding
-	// would silently disable a working factor.
+	// would silently disable a working factor. It runs before the step-up so a
+	// refused setup spends no backup code.
 	var existingConfirmed bool
 	checkErr := h.db.QueryRowContext(ctx, `SELECT confirmed FROM user_mfa_totp WHERE user_id = $1`, userID).Scan(&existingConfirmed)
 	switch {
@@ -1382,6 +1378,11 @@ func (h *Handler) TOTPSetup(c *gin.Context) {
 		return
 	case existingConfirmed:
 		c.JSON(http.StatusConflict, gin.H{"error": errMsgTOTPAlreadyEnabled})
+		return
+	}
+
+	subj, ok := h.requirePasswordAndMFA(c, userID, req.mfaStepUpCredentials, totpSetupStepUp)
+	if !ok {
 		return
 	}
 
@@ -1751,11 +1752,10 @@ type totpDisableRequest struct {
 	Code     string `json:"code"`
 }
 
-// TOTPDisable disables TOTP MFA. Removing an enrolled factor requires password
-// and a valid MFA code; an absent factor is an idempotent no-op.
 const errMsgNoRegInProgress = "No registration in progress or session expired"
 
-// TOTPDisable disables TOTP MFA after verifying password + MFA code.
+// TOTPDisable disables TOTP MFA. Removing an enrolled factor requires password
+// and a valid MFA code; an absent factor is an idempotent no-op.
 //
 // The enrollment probe and any attempt-budget admission run before the
 // transaction. The transaction then takes the users row FOR NO KEY UPDATE:
@@ -2027,20 +2027,7 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 	}
 
 	// Enforce credential limit: 10 total WebAuthn credentials per user
-	credType := req.CredentialType
-	requestedPasskey := false
-	if req.AllowPasskeyLogin != nil {
-		if *req.AllowPasskeyLogin {
-			credType = "passkey"
-			requestedPasskey = true
-		} else {
-			credType = "hardware"
-		}
-	} else if credType != "platform" && credType != "passkey" {
-		credType = "hardware"
-	} else if credType == "passkey" {
-		requestedPasskey = true
-	}
+	credType, requestedPasskey := webAuthnRegistrationType(req.CredentialType, req.AllowPasskeyLogin)
 	var totalCount int
 	err := h.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM user_mfa_webauthn WHERE user_id = $1
@@ -2063,37 +2050,8 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 		return
 	}
 
-	// Set authenticator selection based on intent (allow_passkey_login) or legacy credential_type.
-	// When allow_passkey_login is explicitly supplied, omit AuthenticatorAttachment so any
-	// platform biometric, password manager, or roaming hardware key may be used.
-	var regOpts []webauthn.RegistrationOption
-	switch {
-	case (req.AllowPasskeyLogin != nil && *req.AllowPasskeyLogin) || (req.AllowPasskeyLogin == nil && credType == "passkey"):
-		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			RequireResidentKey: protocol.ResidentKeyRequired(),
-			ResidentKey:        protocol.ResidentKeyRequirementRequired,
-			UserVerification:   protocol.VerificationRequired,
-		}))
-	case req.AllowPasskeyLogin != nil && !*req.AllowPasskeyLogin:
-		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			ResidentKey:      protocol.ResidentKeyRequirementDiscouraged,
-			UserVerification: protocol.VerificationPreferred,
-		}))
-	case credType == "platform":
-		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			AuthenticatorAttachment: protocol.Platform,
-			RequireResidentKey:      protocol.ResidentKeyRequired(),
-			ResidentKey:             protocol.ResidentKeyRequirementRequired,
-			UserVerification:        protocol.VerificationRequired,
-		}))
-	default:
-		regOpts = append(regOpts, webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			AuthenticatorAttachment: protocol.CrossPlatform,
-			UserVerification:        protocol.VerificationPreferred,
-		}))
-	}
-
-	creation, session, err := h.webauthn.BeginRegistration(user, regOpts...)
+	creation, session, err := h.webauthn.BeginRegistration(user,
+		webauthn.WithAuthenticatorSelection(webAuthnRegistrationSelection(credType, req.AllowPasskeyLogin != nil)))
 	if err != nil {
 		h.log.Error("WebAuthn BeginRegistration failed", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedStartReg})
@@ -2129,6 +2087,49 @@ func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
 
 	h.clearStepUpAfterSuccess(c, userID)
 	c.JSON(http.StatusOK, creation)
+}
+
+// webAuthnRegistrationType resolves the stored credential type and whether a
+// passkey was asked for. allow_passkey_login wins over the legacy
+// credential_type, whose unknown values mean a hardware key.
+func webAuthnRegistrationType(legacyType string, allowPasskey *bool) (credType string, passkey bool) {
+	switch {
+	case allowPasskey != nil && *allowPasskey, allowPasskey == nil && legacyType == "passkey":
+		return "passkey", true
+	case allowPasskey == nil && legacyType == "platform":
+		return "platform", false
+	}
+	return "hardware", false
+}
+
+// webAuthnRegistrationSelection picks the authenticator criteria. anyDevice is
+// set when the caller sent allow_passkey_login: the attachment is then left
+// out, so a platform biometric, password manager or roaming key may be used.
+func webAuthnRegistrationSelection(credType string, anyDevice bool) protocol.AuthenticatorSelection {
+	switch {
+	case credType == "passkey":
+		return protocol.AuthenticatorSelection{
+			RequireResidentKey: protocol.ResidentKeyRequired(),
+			ResidentKey:        protocol.ResidentKeyRequirementRequired,
+			UserVerification:   protocol.VerificationRequired,
+		}
+	case anyDevice:
+		return protocol.AuthenticatorSelection{
+			ResidentKey:      protocol.ResidentKeyRequirementDiscouraged,
+			UserVerification: protocol.VerificationPreferred,
+		}
+	case credType == "platform":
+		return protocol.AuthenticatorSelection{
+			AuthenticatorAttachment: protocol.Platform,
+			RequireResidentKey:      protocol.ResidentKeyRequired(),
+			ResidentKey:             protocol.ResidentKeyRequirementRequired,
+			UserVerification:        protocol.VerificationRequired,
+		}
+	}
+	return protocol.AuthenticatorSelection{
+		AuthenticatorAttachment: protocol.CrossPlatform,
+		UserVerification:        protocol.VerificationPreferred,
+	}
 }
 
 // storeWebAuthnCredentialTx stores a verified key, up to ten per account. The
@@ -2927,8 +2928,8 @@ func (h *Handler) delSignInBestEffort(ctx context.Context, c *gin.Context, keys 
 	}
 }
 
-// storeRegistrationSession stores the registration ceremony's session data
-// together with the requested credential metadata (keyed by user ID, 5-min TTL).
+// webAuthnRegMeta is the stored registration ceremony: its session data with
+// the requested credential metadata, keyed by user ID.
 type webAuthnRegMeta struct {
 	Session          string `json:"session"`
 	CredentialName   string `json:"credential_name"`
