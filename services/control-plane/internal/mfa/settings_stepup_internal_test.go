@@ -851,9 +851,13 @@ func TestHandlers_PoolSafety_GreenButProspective(t *testing.T) {
 			name: "WebAuthnDeleteCredential, fresh WebAuthn proof", userID: factorUser,
 			method: http.MethodDelete, path: "/webauthn/credentials/" + factorCredentialID, route: "/webauthn/credentials/:id",
 			body:    fmt.Sprintf(`{"password":%q,"mfa_code":%q}`, iuPassword, webAuthnProof),
-			handler: func(c *gin.Context) { iuAddWebAuthnCredential(t, db, factorUser); h.WebAuthnDeleteCredential(c) },
+			handler: h.WebAuthnDeleteCredential,
 		},
 	}
+
+	// Keep a spare real factor on factorUser so WebAuthnDeleteCredential clears
+	// the min-1 invariant after TOTPDisable removes factorUser's TOTP row.
+	insertWebAuthnCredential(t, db, factorUser)
 
 	for _, s := range steps {
 		s := s

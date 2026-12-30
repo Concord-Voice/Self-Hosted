@@ -201,9 +201,10 @@ func TestTOTPRotate_BranchB_SoleTOTP_FinishAndMidRotationWebAuthn(t *testing.T) 
 	assert.Equal(t, "Rotated App", name)
 	assert.Equal(t, "hash1,hash2", hashes)
 
-	// Adding WebAuthn mid-rotation causes Finish to fail with 409
+	// Adding WebAuthn mid-rotation causes Finish to fail with 409 (use next TOTP
+	// step so the preceding Finish verification does not trigger replay protection).
 	c, w = iuGinContext(http.MethodPost, "/api/v1/mfa/totp/rotate/begin",
-		fmt.Sprintf(`{"password":%q,"method":"totp","code":%q}`, iuPassword, iuTOTPCode(t, newSecret)), userID, "")
+		fmt.Sprintf(`{"password":%q,"method":"totp","code":%q}`, iuPassword, iuTOTPNextCode(t, newSecret)), userID, "")
 	h.TOTPRotateBegin(c)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	midBody := iuBody(t, w)
