@@ -33,6 +33,7 @@ belongs in it, and write it if the section has none. Do not edit the
 ### Fixed
 
 - **Voice:** When someone leaves a voice channel or call, the people who stay keep their connection. Before, the server closed and reopened the connection of everyone who could see that person's activity badge.
+- **Self-Hosted:** On a new host, the root command that provisions the message broker created its parent directories for root only, so `concord-selfhost up` could not verify the files and refused to start. The command now creates directories that the operator can pass through.
 
 ## [0.7.0] - 2026-12-30
 
