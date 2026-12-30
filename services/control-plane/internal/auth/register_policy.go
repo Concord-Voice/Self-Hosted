@@ -2,11 +2,11 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/mail"
 	"strings"
 	"time"
 
@@ -16,6 +16,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
 )
@@ -36,9 +37,10 @@ func (h *Handler) SetRegistrationPolicy(emailPolicy, agePolicy string) {
 }
 
 // dummyLoginPasswordHash is a precomputed valid Argon2id hash used to equalize
-// response timing when a login identifier does not match any account.
+// response timing when a login identifier does not match any account. Its
+// password is random, so no guess can match it.
 var dummyLoginPasswordHash = func() string {
-	h, err := HashPassword("concord-dummy-timing-equalization-only")
+	h, err := HashPassword(rand.Text())
 	if err != nil {
 		panic("auth: failed to compute dummy login password hash: " + err.Error())
 	}
@@ -91,12 +93,14 @@ func (h *Handler) validateRegistrationPolicy(req *RegisterRequest) (email, code 
 	return email, "", nil
 }
 
+// registrationEmail keeps the rule the request binding applied before the
+// address became optional: a routable domain, no address literal.
+type registrationEmail struct {
+	Addr string `binding:"required,email"`
+}
+
 func isValidRegistrationEmail(addr string) bool {
-	if addr == "" || len(addr) > 254 {
-		return false
-	}
-	parsed, err := mail.ParseAddress(addr)
-	return err == nil && strings.EqualFold(parsed.Address, addr) && strings.Contains(addr, "@")
+	return len(addr) <= 254 && binding.Validator.ValidateStruct(&registrationEmail{Addr: addr}) == nil
 }
 
 // unknownLoginLockoutKey hashes an unresolved login identifier so Redis keys
@@ -110,16 +114,21 @@ func sha256Hex(s string) string {
 	return HashRefreshToken(s)
 }
 
+// typedLoginIdentifier is the submitted identifier in the spelling that was typed.
+func typedLoginIdentifier(req *LoginRequest) string {
+	if ident := strings.TrimSpace(req.Identifier); ident != "" {
+		return ident
+	}
+	return strings.TrimSpace(req.Email)
+}
+
 func (h *Handler) resolveLoginIdentifier(req *LoginRequest) (identifier string, isEmail bool, errCode string, err error) {
 	rawIdent := strings.TrimSpace(req.Identifier)
 	rawEmail := strings.TrimSpace(req.Email)
 	if rawIdent != "" && rawEmail != "" && !strings.EqualFold(rawIdent, rawEmail) {
 		return "", false, "invalid_request", errors.New("identifier and email must match when both are provided")
 	}
-	chosen := rawIdent
-	if chosen == "" {
-		chosen = rawEmail
-	}
+	chosen := typedLoginIdentifier(req)
 	if chosen == "" {
 		return "", false, "invalid_request", errors.New("identifier or email is required")
 	}

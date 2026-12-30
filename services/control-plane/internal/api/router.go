@@ -1601,6 +1601,7 @@ func NewRouter(
 	wsHandler := websocket.NewHandler(hub, db, redis, cfg.JWTSecret, cfg.AllowedOrigins,
 		credFence, middleware.SecurityHeaderSet(cfg.Environment, cfg.HSTSHeaderValue))
 	wsHandler.SetAttestation(cfg.RequireClientAttestation, log)
+	wsHandler.SetEmailPolicy(emailPolicy)
 	wsHandler.SetClientMinimums(middleware.ClientMinimumsFromConfig(cfg))
 	wsTicketHandler := auth.NewWSTicketHandler(redis, cfg.JWTSecret)
 	// The one endpoint an own-rule route's password reaches (#3509). It
@@ -1628,7 +1629,7 @@ func NewRouter(
 	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
 		db, redis, log, usersHandler, hub,
-		erasureStepUpWiring{mfaVerifier: mfaHandler, emailSender: emailSvc},
+		erasureStepUpWiring{mfaVerifier: mfaHandler, emailSender: emailSvc, emailDisabled: emailPolicy == config.EmailPolicyDisabled},
 		erasureClearWiring{capture: graphPresenceCapture, nats: natsClient, secret: cfg.MFAEncryptionKey})
 
 	// The erasure drain (#2448). Wired here rather than beside the DM rail for

@@ -166,6 +166,10 @@ paths:
                     type: string
                     enum:
                     - v1
+                  age_policy:
+                    type: string
+                    enum: [enabled, disabled]
+                    description: Whether this instance checks ages at all. `disabled` is possible only on self-hosted instances.
                   jurisdictions:
                     type: array
                     items:
@@ -410,7 +414,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/SSOError'
         '409':
-          description: 'Nonce already used (error_code: replayed_nonce)'
+          description: 'Nonce already used (error_code: replayed_nonce), or this instance does not check ages (error_code: age_policy_disabled)'
           content:
             application/json:
               schema:
@@ -590,7 +594,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/SSOError'
         '409':
-          description: 'replayed_nonce / provider_mismatch'
+          description: 'replayed_nonce / provider_mismatch / age_policy_disabled'
           content:
             application/json:
               schema:
@@ -845,8 +849,11 @@ paths:
       tags:
       - Auth
       summary: Log in
-      description: 'Authenticate with email and password. Returns access token, user profile, and E2EE
-        keys.
+      description: 'Authenticate with a password and either `identifier` or `email`. Returns access token,
+        user profile, and E2EE keys. The two fields must match when both are sent. SaaS accepts an email
+        address only. A self-hosted instance also accepts a username, and accepts nothing else when its
+        `emailPolicy` is `disabled`. An email address is matched in the spelling that was typed first,
+        then in lower case.
 
         Self-hosted instances accept password sign-in regardless of a stored
         password_login_disabled preference because SSO is unavailable. Password
@@ -915,22 +922,22 @@ paths:
               schema:
                 type: string
                 format: uuid
+        '400':
+          description: Malformed body, no identifier, `identifier` and `email` that differ (`invalid_request`), or an email address on an instance with `emailPolicy` `disabled` (`email_login_disabled`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
         '401':
-          description: Invalid credentials. MFA turned on while the sign-in was in progress gets the same answer; sign in again to get the challenge.
+          description: Invalid credentials, or the account is locked after too many failed attempts. The two answers are the same. MFA turned on while the sign-in was in progress gets the same answer; sign in again to get the challenge.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Cross-site Fetch Metadata or an Origin outside the configured allowlist (`cross_site_request` / `invalid_origin`).
+          description: Cross-site Fetch Metadata or an Origin outside the configured allowlist (`cross_site_request` / `invalid_origin`), an account that signs in only with a provider (`error_code` `account_uses_sso`, with `providers`), or, after a correct password, a disabled account (`error_code` `account_disabled`).
         '415':
           description: Missing, malformed or non-JSON Content-Type (`unsupported_media_type`).
-        '423':
-          description: Account locked due to too many failed attempts
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
         '429':
           $ref: '#/components/responses/RateLimited'
         '503':
@@ -1468,6 +1475,12 @@ paths:
                       recovery email is already live. It depends only on the request and RECOVERY_LEGACY_CODE.
         '400':
           $ref: '#/components/responses/BadRequest'
+        '403':
+          description: This instance sends no email (`email_recovery_disabled`). Use local recovery instead.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
         '429':
           $ref: '#/components/responses/RateLimited'
   /auth/recovery/device-request:
@@ -2129,11 +2142,15 @@ paths:
     post:
       tags:
       - Auth
-      summary: Register a new user (creates a pending registration)
+      summary: Register a new user
       description: 'Start registration with E2EE key material. Creates a PENDING registration
         (#621, migration 000058) — the account is only promoted to a full user after the emailed
         verification code is submitted to /auth/register/confirm, which is the endpoint that
         returns tokens.
+
+        A self-hosted instance whose `emailPolicy` is `optional` or `disabled` accepts a registration
+        without `email`. That account is created at once, with no address and a signed-in session, and
+        no email is sent. A self-hosted instance also requires `service_invite_code`.
 
         Rate limit: 5 requests per 15 minutes (IP-based).
 
@@ -2152,27 +2169,82 @@ paths:
               $ref: '#/components/schemas/RegisterRequest'
       responses:
         '201':
-          description: Pending registration created; verification code emailed
+          description: Pending registration created and verification code emailed, or, without an email address, account created and signed in.
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  pending_id:
-                    type: string
-                    format: uuid
-                  email:
-                    type: string
-                    format: email
-                  expires_at:
-                    type: string
-                    format: date-time
-                    description: Pending-registration expiry (15-minute TTL)
-                  code_expires_at:
-                    type: string
-                    format: date-time
+                oneOf:
+                - type: object
+                  description: Pending registration. Confirm the emailed code.
+                  required: [pending_id]
+                  properties:
+                    pending_id:
+                      type: string
+                      format: uuid
+                    email:
+                      type: string
+                      format: email
+                    expires_at:
+                      type: string
+                      format: date-time
+                      description: Pending-registration expiry (15-minute TTL)
+                    code_expires_at:
+                      type: string
+                      format: date-time
+                - type: object
+                  description: Account created without an email address (self-hosted only). The response also sets the refresh cookie.
+                  required: [pending_verification, access_token, refresh_token, session_id, expires_at, expires_in, mfa_setup_required, user]
+                  properties:
+                    pending_verification:
+                      type: boolean
+                      enum: [false]
+                    access_token:
+                      type: string
+                    refresh_token:
+                      type: string
+                    session_id:
+                      type: string
+                      format: uuid
+                    expires_at:
+                      type: string
+                      format: date-time
+                      description: Access-token expiry
+                    expires_in:
+                      type: integer
+                      example: 900
+                    mfa_setup_required:
+                      type: boolean
+                    user:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        username:
+                          type: string
+                        email_verified:
+                          type: boolean
+                          enum: [false]
+                        has_email:
+                          type: boolean
+                          enum: [false]
+                        mfa_setup_required:
+                          type: boolean
+                        created_at:
+                          type: string
+                          format: date-time
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: Validation error. A refused policy field has a `code` of `invalid_email`, `email_not_accepted` (an address was sent to an instance with `emailPolicy` `disabled`), `age_confirmation_required`, `legal_acceptance_required`, `invalid_username` or `weak_password`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
+        '403':
+          description: Missing, invalid or used service invite on a self-hosted instance. `error_code` is `service_invite_required` or `service_invite_invalid`; a used invite on a registration without an address has `code` `service_invite_required` instead.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
         '409':
           description: Email or username already exists
           content:
@@ -2187,6 +2259,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '503':
+          description: The verification email could not be sent. `code` is `email_delivery_unavailable` when this instance has no email delivery at all; where `emailPolicy` is `optional`, omit `email` to register locally.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyError'
   /auth/register/change-email:
     post:
       tags:
@@ -3229,7 +3307,7 @@ paths:
         itself.
 
 
-        The password is verified through the same email-keyed lockout as
+        The password is verified through the same per-account lockout as
         `POST /auth/login` (five failures lock both, and a lock set by either
         refuses both), and a wrong password also counts toward the per-IP
         authentication-failure ban. The route carries login's ban check and
@@ -6189,6 +6267,19 @@ paths:
                     properties:
                       emailVerificationRequired:
                         type: boolean
+                      emailPolicy:
+                        type: string
+                        enum: [required, optional, disabled]
+                        description: Whether an account needs an email address. Always `required` on SaaS.
+                      agePolicy:
+                        type: string
+                        enum: [enabled, disabled]
+                        description: Whether the instance checks ages. Always `enabled` on SaaS.
+                      localRecoveryModes:
+                        type: array
+                        items:
+                          type: string
+                          enum: [email, recovery_key, trusted_device, admin_token]
                       mfaEnabled:
                         type: boolean
                       mfaMethods:
@@ -6531,6 +6622,21 @@ paths:
                           deployments (Self-Hosted#115) and `open` on SaaS.
                       emailVerificationRequired:
                         type: boolean
+                      serviceInviteRequired:
+                        type: boolean
+                      emailPolicy:
+                        type: string
+                        enum: [required, optional, disabled]
+                        description: Whether an account needs an email address. Always `required` on SaaS.
+                      agePolicy:
+                        type: string
+                        enum: [enabled, disabled]
+                        description: Whether the instance checks ages. Always `enabled` on SaaS.
+                      localRecoveryModes:
+                        type: array
+                        items:
+                          type: string
+                          enum: [email, recovery_key, trusted_device, admin_token]
                       mfaRequiredAtSignup:
                         type: boolean
                       termsUrl:
@@ -17404,7 +17510,8 @@ paths:
         acknowledgement of the exact protected owned-server IDs. Before email
         verification, a successful first request emails a one-use confirmation
         link valid for 15 minutes and returns 202; retry with its request ID
-        and token to erase.
+        and token to erase. An account without an email address, and any
+        account on an instance that sends no email, needs no confirmation.
         The confirmation is bound to the login family, credential epoch, and
         owned-server set. In the same transaction the account leaves every
         server it belongs to but does not own, and each such server's channel
@@ -28818,6 +28925,19 @@ components:
           type: string
       required:
       - error
+    PolicyError:
+      type: object
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          description: Machine-readable reason, when the refusal has one.
+        error_code:
+          type: string
+          description: Machine-readable reason on routes that use this older name.
+      required:
+      - error
     BillingInvoiceDue:
       type: object
       description: Checkout refused because an invoice is open (`error` is `invoice_due`).
@@ -29845,12 +29965,8 @@ components:
     RegisterRequest:
       type: object
       required:
-      - email
       - username
       - password
-      - age_confirmation
-      - terms_accepted
-      - privacy_accepted
       - public_key
       - wrapped_private_key
       - key_derivation_salt
@@ -29858,6 +29974,7 @@ components:
         email:
           type: string
           format: email
+          description: Required when the instance's `emailPolicy` is `required`, optional when it is `optional`, and refused when it is `disabled`.
         username:
           type: string
           minLength: 3
@@ -29868,13 +29985,23 @@ components:
           description: Must include uppercase, lowercase, digit, and special character
         age_confirmation:
           type: boolean
-          description: Must be true (user confirms they are 16+)
+          description: Must be true when the instance's `agePolicy` is `enabled` (user confirms they are 16+)
+        age_acknowledged:
+          type: boolean
+          description: Recorded for an account without an email address when `agePolicy` is `disabled`. Optional.
+        service_invite_code:
+          type: string
+          description: One-time service admission invite. Required on self-hosted instances.
+        key_derivation_alg:
+          type: string
+          enum: [argon2id, pbkdf2]
+          default: argon2id
         terms_accepted:
           type: boolean
-          description: Must be true (user accepts Terms of Service)
+          description: Must be true on SaaS (user accepts Terms of Service)
         privacy_accepted:
           type: boolean
-          description: Must be true (user accepts Privacy Policy)
+          description: Must be true on SaaS (user accepts Privacy Policy)
         public_key:
           type: string
           description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537; at most 1 KiB decoded
@@ -29888,13 +30015,19 @@ components:
           description: Base64-encoded key-derivation salt; at most 64 bytes decoded
     LoginRequest:
       type: object
+      description: Send `identifier`, `email`, or both with the same value.
       required:
-      - email
       - password
+      anyOf:
+      - required: [identifier]
+      - required: [email]
       properties:
+        identifier:
+          type: string
+          description: Email address, or a username on a self-hosted instance.
         email:
           type: string
-          format: email
+          description: Older name for `identifier`.
         password:
           type: string
         passkey_token:

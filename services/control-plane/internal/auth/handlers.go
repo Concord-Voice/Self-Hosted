@@ -451,10 +451,10 @@ func (h *Handler) IssueTokenPair(c *gin.Context, userID, expectedEpoch string) (
 	}
 
 	var emailVerified bool
-	var epoch sql.NullString
+	var email, epoch sql.NullString
 	if err = tx.QueryRowContext(ctx,
-		`SELECT email_verified, credential_epoch FROM users WHERE id = $1`, userID,
-	).Scan(&emailVerified, &epoch); err != nil {
+		`SELECT email_verified, email, credential_epoch FROM users WHERE id = $1`, userID,
+	).Scan(&emailVerified, &email, &epoch); err != nil {
 		return "", "", "", fmt.Errorf("lookup: %w", err)
 	}
 	if credepoch.MatchEpoch(epoch, expectedEpoch) != nil {
@@ -466,7 +466,13 @@ func (h *Handler) IssueTokenPair(c *gin.Context, userID, expectedEpoch string) (
 	if err != nil {
 		return "", "", "", err
 	}
-	prepared, err := prepareFamilyAccessTx(ctx, tx, family, sessionID, emailVerified, tier, true)
+	prepared, err := prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
+		sid:           sessionID,
+		emailVerified: emailVerified,
+		noEmail:       email.String == "",
+		tier:          tier,
+		primaryAuth:   true,
+	})
 	if err != nil {
 		return "", "", "", err
 	}
@@ -1843,7 +1849,6 @@ func (h *Handler) checkLoginLockout(ctx context.Context, email string) bool {
 //	          check may run, 0 if the account is locked. A guess over the
 //	          threshold locks the account at once.
 //	checked - a reserved guess failed; lock if the threshold is reached.
-//	fail    - count and lock-check a failure that was not reserved.
 //	clear   - a guess succeeded; reset the counters. Does nothing while the
 //	          account is locked, so a correct guess that was in flight while a
 //	          burst set the lock cannot lift that lock or its escalation.
@@ -1890,7 +1895,7 @@ return 0
 // reserveLoginAttempt is ReserveLoginAttempt on the handler's client. A Redis
 // failure returns an error, and the caller must refuse the guess (an uncounted
 // guess would reopen unlimited guessing) without reporting it as a lock. After
-// a reserved guess fails, call recordCheckedFailure, not recordFailedLogin.
+// a reserved guess fails, call recordCheckedFailure.
 func (h *Handler) reserveLoginAttempt(ctx context.Context, email string) (bool, error) {
 	ok, err := ReserveLoginAttempt(ctx, h.redis, email)
 	if err != nil {
@@ -1904,17 +1909,6 @@ func (h *Handler) reserveLoginAttempt(ctx context.Context, email string) (bool, 
 // observation if this best-effort counter update cannot complete.
 func (h *Handler) recordCheckedFailure(ctx context.Context, email string) error {
 	return RecordCheckedFailure(ctx, h.redis, email)
-}
-
-// recordFailedLogin counts a failure that was not reserved (for example an
-// unknown email) and locks the account if the threshold is reached. A Redis
-// failure is returned so the caller can answer it the same way as a failed
-// reserve; otherwise an outage would tell unknown emails from known ones.
-func (h *Handler) recordFailedLogin(ctx context.Context, email string) error {
-	if _, err := runLoginAttemptScript(ctx, h.redis, email, loginAttemptFail); err != nil {
-		return err
-	}
-	return nil
 }
 
 // clearLoginAttempts is ClearLoginAttempts on the handler's client. It leaves
@@ -2189,7 +2183,17 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
-	user, loginEpoch, mfaSeen, err := h.lookupUserForLoginByIdentifier(identifier, isEmail)
+	// SSO registration stores the provider's address as given, so the spelling
+	// that was typed is looked up first: it must win over another account whose
+	// address differs only by case. The lower-cased spelling is the fallback.
+	lookup := identifier
+	if isEmail {
+		lookup = typedLoginIdentifier(&req)
+	}
+	user, loginEpoch, mfaSeen, err := h.lookupUserForLoginByIdentifier(lookup, isEmail)
+	if errors.Is(err, sql.ErrNoRows) && lookup != identifier {
+		user, loginEpoch, mfaSeen, err = h.lookupUserForLogin(identifier)
+	}
 	if err == sql.ErrNoRows {
 		h.handleUnknownLoginIdentifier(ctx, c, identifier, req.Password)
 		return
@@ -2255,26 +2259,12 @@ func (h *Handler) handleMissingLoginDB(ctx context.Context, c *gin.Context, iden
 	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
 }
 
+// handleUnknownLoginIdentifier answers an identifier that matches no account
+// through the same steps as a wrong password, so a burst of guesses is counted
+// and refused at the same point for known and unknown identifiers.
 func (h *Handler) handleUnknownLoginIdentifier(ctx context.Context, c *gin.Context, identifier, password string) {
-	unknownKey := unknownLoginLockoutKey(identifier)
-	if h.checkLoginLockout(ctx, unknownKey) {
-		h.emitHTTPEvent(c, accountLockedEvent())
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
-		return
-	}
-	if dummyLoginPasswordHash != "" {
-		_, _ = VerifyPassword(password, dummyLoginPasswordHash)
-	}
-	if h.recordFailedLogin(ctx, unknownKey) != nil {
-		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
-		return
-	}
-	if !middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig()) {
-		return
-	}
-	h.emitHTTPEvent(c, loginInvalidCredentialsEvent())
-	c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+	// Always false: nothing matches the dummy hash, and the call has answered.
+	h.verifyCredentials(ctx, c, unknownLoginLockoutKey(identifier), password, dummyLoginPasswordHash)
 }
 
 func (h *Handler) isPasskeyLoginVerified(ctx context.Context, token, userID, loginEpoch string) bool {
