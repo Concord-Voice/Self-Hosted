@@ -49,6 +49,7 @@ var webScopeRows = map[string]bool{
 	"/api/v1/privacy":                         true,
 	"/api/v1/privacy/erase-account/v2/status": true,
 	"/api/v1/redeem":                          true,
+	"/api/v1/reports":                         true,
 	"/api/v1/server/capabilities":             true,
 	"/api/v1/service/descriptor":              true,
 	"/api/v1/servers":                         true,

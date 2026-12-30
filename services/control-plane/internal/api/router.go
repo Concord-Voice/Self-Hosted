@@ -29,6 +29,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/erasureclear"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/feedback"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/feedbackscreenshots"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reportcontract"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/friends"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/graphpresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/health"
@@ -392,6 +393,10 @@ type RouterDependencies struct {
 	RedisTLSConfig            *tls.Config
 	// WSEventAdmitter is process-owned; the Hub only borrows it.
 	WSEventAdmitter websocket.EventAdmitter
+	// ReportHandler backs POST /api/v1/reports and /api/v1/reports/screenshots
+	// (#933). Nil or self-hosted deployments always mount the fail-closed
+	// disabled handler and advertise features.contentReportingSupported: false.
+	ReportHandler reportcontract.Handler
 	// RoomPlacementEnabled is an explicit rollout gate for ADR-0042 room
 	// placement. Keep false until media create fencing and deployment colour
 	// registration are validated together. Its zero value is safely disabled.
@@ -1541,6 +1546,7 @@ func NewRouter(
 
 	feedbackHandler := buildFeedbackHandler(cfg, log)
 	feedbackHandler.SetScreenshotPinner(feedbackscreenshots.New(db))
+	reportHandler := buildReportHandler(cfg, dependencies)
 	notificationsHandler := notifications.NewHandler(db, log)
 	ownershipHandler := ownership.NewHandler(ownership.HandlerDeps{
 		DB:          db,
@@ -1609,6 +1615,7 @@ func NewRouter(
 	// capability can never advertise a gate the guard would not have admitted.
 	serverCapabilitiesHandler.SetMFAEnforcedDangerousActions(
 		dangerousActionGateGap(channelsHandler, membersHandler, rbacHandler, mediaHandler, invitesHandler, emojisHandler) == "")
+	serverCapabilitiesHandler.SetContentReportingSupported(reportHandler.Enabled())
 	updatesHandler := updates.NewHandler(cfg, log)
 	pilotUpdatesHandler := updates.NewPilotHandler(cfg, db, redis, credFence, entCache, dependencies.PilotStore, log)
 	privacyHandler, accountService := buildPrivacyHandler(
@@ -2426,6 +2433,18 @@ func NewRouter(
 				middleware.RateLimitByUserFailClosed(redis, 10, 1*time.Hour),
 				feedback.GlobalRateLimit(redis),
 				feedbackHandler.Submit,
+			)
+
+			// Content reporting (#933): standalone self-hosted deployments always
+			// mount reportcontract.NewDisabledHandler(), returning 503 before
+			// reading request bodies or touching storage.
+			protected.POST("/reports",
+				middleware.RateLimitByUserFailClosed(redis, 10, 1*time.Hour),
+				reportHandler.Submit,
+			)
+			protected.POST("/reports/screenshots",
+				middleware.RateLimitByUserFailClosed(redis, 20, 1*time.Hour),
+				reportHandler.UploadScreenshot,
 			)
 
 			// Redemption (#1303). POST /api/v1/redeem — generic code redemption

@@ -37,6 +37,10 @@ type Handler struct {
 	// partially migrated deployment; pruning availability travels per basis in
 	// the management response.
 	memberManagement int
+	// contentReportingSupported records whether this deployment exposes an active
+	// content-reporting handler (#933). Zero value is false, and GetCapabilities
+	// additionally clamps it to false on self-hosted instances.
+	contentReportingSupported bool
 }
 
 // NewHandler creates a capabilities handler. No logger: the handler is a pure
@@ -85,6 +89,13 @@ func (h *Handler) SetMFAEnforcedDangerousActions(v bool) {
 // remains independently gated by the management response's prune_bases.
 func (h *Handler) SetMemberManagement(version int) {
 	h.memberManagement = version
+}
+
+// SetContentReportingSupported records whether this deployment has an active
+// content-reporting handler (#933). Self-hosted deployments are always clamped
+// to false inside GetCapabilities regardless of this setter.
+func (h *Handler) SetContentReportingSupported(v bool) {
+	h.contentReportingSupported = v
 }
 
 // ServerInfo identifies the server and its deployment type.
@@ -174,6 +185,10 @@ type FeaturesInfo struct {
 	// is reachable on this build. Always true; NOT omitempty, so a client reads
 	// its absence as an older server without the directory and hides Airspace.
 	AirspaceSupported bool `json:"airspaceSupported"`
+	// Whether policy violation content reporting (/api/v1/reports) is enabled
+	// on this deployment (#933). NOT omitempty: an explicit false tells clients
+	// to hide reporting controls and fail closed. Always false on self-hosted.
+	ContentReportingSupported bool `json:"contentReportingSupported"`
 	// AccountErasureHistory deliberately remains disabled until the complete
 	// reader, worker, recovery, and operator contract has been deployed and
 	// independently qualified. It is an explicit false rather than omission so
@@ -292,6 +307,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 			LinkPreviewPolicySync:           true,
 			VanityInvitesSupported:          true,
 			AirspaceSupported:               true,
+			ContentReportingSupported:       !selfHosted && h.contentReportingSupported,
 			AccountErasureHistory:           AccountErasureHistoryInfo{Version: 2, Enabled: false},
 		},
 		PolicyVersion:      policyVersion,

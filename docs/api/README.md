@@ -17,6 +17,14 @@ admin metrics paths are enforcement behavior, not supported operations.
 
 > **Drift gate (#822):** `scripts/api/check-openapi-coverage.sh` runs in the pr-ci `verify-openapi-coverage` job. It independently checks the public router against `openapi.yaml`, and the supported admin metrics GET routes against `admin-metrics.openapi.yaml`, in both drift directions. Unlisted public delegated registrars fail extraction rather than silently dropping routes. Inventory tooling is `scripts/api/extract-routes.py` (`--list` / `--missing` / `--stale` / `--check`). The `--list` flag prints the union of supported operations from both surfaces.
 
+## Content Reporting Contract (`#933`)
+
+`openapi.yaml` documents `POST /api/v1/reports` and `POST /api/v1/reports/screenshots`
+alongside the shared canonical signing package `services/control-plane/internal/reportcontract/`.
+Standalone self-hosted deployments always advertise `features.contentReportingSupported: false`
+and mount a fail-closed disabled handler that returns HTTP `503 {"error":"reporting_disabled"}`
+with `Cache-Control: no-store` before reading request bodies or touching storage.
+
 ## Viewing the Spec
 
 **Swagger Editor** (browser):
@@ -153,6 +161,7 @@ the counts below can count the same operation twice.
 | Attestation | 4 | `/attestation/verify`, `/internal/attestation/publish/{binary,spa}` | Bearer |
 | Redemption | 2 | `/redeem`, `/admin/redemption/codes` | Bearer; the admin path additionally requires an admin token |
 | Feedback | 1 | `/feedback` | Bearer |
+| Reports | 2 | `/reports`, `/reports/screenshots` | Bearer (self-hosted always returns `503 reporting_disabled`) |
 | Platform | 26 | `/client/config`, `/server/capabilities`, `/service/descriptor`, `/authority/relay`, `/entitlements`, `/subscriptions/me`, `/updates/{filename}` | Mixed — `client/config`, `server/capabilities`, `service/descriptor`, `authority/relay` and the update downloads need no bearer token, the billing webhook is signed, the rest Bearer |
 | WebSocket | 1 | `/ws` | Ticket or Bearer |
 | Admin Metrics | 4 | `/admin/api/v1/*` — see [admin-metrics.openapi.yaml](./admin-metrics.openapi.yaml) | Admin token |
