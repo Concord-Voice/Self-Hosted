@@ -40,7 +40,7 @@ type ICEServer struct {
 // username encodes the expiry timestamp and user ID; the credential is an
 // HMAC-SHA1 of the username using the shared secret.
 // Credentials are valid for the specified TTL (default 6h, quantized to 1h
-// expiry buckets so repeated joins reuse the same quota-counted principal).
+// expiry buckets so repeated joins reuse the same username).
 func (c *Config) GenerateTURNCredentials(userID string, ttl time.Duration) TURNCredentials {
 	return generateTURNCredentials(c.TURNSecret, userID, ttl)
 }
@@ -61,8 +61,9 @@ func generateTURNCredentials(secret, userID string, ttl time.Duration) TURNCrede
 
 // bucketedTURNExpiry quantizes expiries of at least one hour up to the next
 // hour boundary so repeated joins by the same user share one TURN REST
-// username (enabling coturn user-quota enforcement) while keeping at least ttl
-// of remaining lifetime.
+// username while keeping at least ttl of remaining lifetime. The coturn
+// user-quota does not depend on this: coturn drops the expiry and counts
+// allocations per user ID.
 func bucketedTURNExpiry(now time.Time, ttl time.Duration) int64 {
 	raw := now.Add(ttl).Unix()
 	if ttl < turnCredentialExpiryBucket {
