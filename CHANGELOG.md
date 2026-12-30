@@ -78,6 +78,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 - **Host Agent** can start its audit log on Ubuntu systems where the syslog group can write to `/var/log`. Existing trusted audit records and the backup interval survive upgrades.
 - **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
 - **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.
+- **Feedback:** When saving a bug report screenshot to storage fails, the log no longer shows the screenshot's id, which opens the picture.
 - **Storage:** The hosted service's disk space check for files written to MinIO can now read MinIO's own volume instead of the main disk (`STORAGE_DISK_PATH`).
 - **Encryption:** A pending key request in a group DM is now deleted when its requester leaves or is removed, and the pending list no longer offers a request from someone who is not in the DM.
 - **Encryption:** When the last participant who holds a DM's newest key leaves, a remaining participant can now set up the next key. Before, the DM could not get a new key.
