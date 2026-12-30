@@ -163,10 +163,10 @@ func TestTOTPRename_Integration(t *testing.T) {
 	h.TOTPRename(c)
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 
-	// User without confirmed TOTP rejected with 400
+	// User without confirmed TOTP rejected with 404
 	c, w = iuGinContext(http.MethodPatch, "/api/v1/mfa/totp", `{"authenticator_name":"My App"}`, noTOTPUser, "")
 	h.TOTPRename(c)
-	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 
 	// Invalid names rejected with 400
 	for _, bad := range []string{"   ", strings.Repeat("a", 65), "Bad\nName"} {
@@ -324,7 +324,7 @@ func TestTOTPRotateSendCodeAndBegin_EmailRecovery_Integration(t *testing.T) {
 	require.NotEmpty(t, challengeID)
 	assert.Equal(t, "email", sendBody["method"])
 
-	// Begin validation errors (sole-TOTP + email enabled)
+	// Begin validation errors (sole-TOTP + email enabled) that do not spend MFA budget
 	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/begin",
 		fmt.Sprintf(`{"password":%q}`, iuPassword), userID, "sess-1", "")
 	h.TOTPRotateBegin(c)
@@ -335,27 +335,6 @@ func TestTOTPRotateSendCodeAndBegin_EmailRecovery_Integration(t *testing.T) {
 		fmt.Sprintf(`{"password":%q,"authenticator_name":"bad\nname"}`, iuPassword), userID, "sess-1", "")
 	h.TOTPRotateBegin(c)
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-
-	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/begin",
-		`{"password":"","method":"totp","code":"123456"}`, userID, "sess-1", "")
-	h.TOTPRotateBegin(c)
-	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
-
-	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/begin",
-		fmt.Sprintf(`{"password":%q,"method":"sms","code":"123456"}`, iuPassword), userID, "sess-1", "")
-	h.TOTPRotateBegin(c)
-	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-
-	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/begin",
-		fmt.Sprintf(`{"password":%q,"method":"totp","code":"000000"}`, iuPassword), userID, "sess-1", "")
-	h.TOTPRotateBegin(c)
-	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
-
-	// Email wrong challenge_id and wrong code fail closed
-	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/begin",
-		fmt.Sprintf(`{"password":%q,"method":"email","challenge_id":"wrong","mfa_code":"123456"}`, iuPassword), userID, "sess-1", "")
-	h.TOTPRotateBegin(c)
-	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 
 	// Overwrite stored CodeHash with known test code so we can test happy path without SMTP
 	emailKey := fmt.Sprintf(redisKeyTOTPRotateEmailCode, userID)
@@ -377,9 +356,29 @@ func TestTOTPRotateSendCodeAndBegin_EmailRecovery_Integration(t *testing.T) {
 	require.True(t, ok)
 	require.NotEmpty(t, rotationID)
 
-	// Replaying the consumed email challenge fails closed
+	// Replaying the consumed email challenge and invalid-method/code requests fail closed
 	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/begin",
 		fmt.Sprintf(`{"password":%q,"method":"email","challenge_id":%q,"mfa_code":"654321"}`, iuPassword, challengeID), userID, "sess-1", "")
+	h.TOTPRotateBegin(c)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+
+	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/begin",
+		`{"password":"","method":"totp","code":"123456"}`, userID, "sess-1", "")
+	h.TOTPRotateBegin(c)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+
+	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/begin",
+		fmt.Sprintf(`{"password":%q,"method":"sms","code":"123456"}`, iuPassword), userID, "sess-1", "")
+	h.TOTPRotateBegin(c)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+
+	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/begin",
+		fmt.Sprintf(`{"password":%q,"method":"totp","code":"000000"}`, iuPassword), userID, "sess-1", "")
+	h.TOTPRotateBegin(c)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+
+	c, w = iuGinContextWithSession(http.MethodPost, "/api/v1/mfa/totp/rotate/begin",
+		fmt.Sprintf(`{"password":%q,"method":"email","challenge_id":"wrong","mfa_code":"123456"}`, iuPassword), userID, "sess-1", "")
 	h.TOTPRotateBegin(c)
 	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 
@@ -606,9 +605,9 @@ func TestWebAuthnRegisterBegin_IntentVariants(t *testing.T) {
 		{name: "legacy platform", body: `{"password":%q,"mfa_code":%q,"credential_type":"platform"}`},
 		{name: "legacy hardware", body: `{"password":%q,"mfa_code":%q,"credential_type":"hardware"}`},
 	}
-	for i, tc := range cases {
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			code := iuTOTPCodeAt(t, secret, time.Now().Add(time.Duration(i*30)*time.Second))
+			code := iuTOTPCode(t, secret)
 			// Reset replay watermark so each variant uses a clean step
 			_, err := db.Exec(`UPDATE user_mfa_totp SET last_used_step = NULL WHERE user_id = $1`, userID)
 			require.NoError(t, err)

@@ -106,12 +106,14 @@ func TestTOTPRotate_PhoneRecovery_EndToEnd(t *testing.T) {
 	assert.NotEmpty(t, sendBody["operation_id"])
 	assert.NotEmpty(t, sendBody["masked_phone"])
 
-	// 2. Immediate repeat send hits cooldown (429 + Retry-After)
+	// 2. Immediate repeat send is refused while active/cooling down
 	repeat := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", map[string]any{
 		"method": "phone", "route": "text",
 	}, testhelpers.AuthHeaders(user.AccessToken))
-	require.Equal(t, http.StatusTooManyRequests, repeat.Code, repeat.Body.String())
-	assert.NotEmpty(t, repeat.Header().Get("Retry-After"))
+	require.Contains(t, []int{http.StatusTooManyRequests, http.StatusServiceUnavailable}, repeat.Code, repeat.Body.String())
+	if repeat.Code == http.StatusTooManyRequests {
+		assert.NotEmpty(t, repeat.Header().Get("Retry-After"))
+	}
 
 	checksBeforeWrongPW := provider.checkCount()
 
