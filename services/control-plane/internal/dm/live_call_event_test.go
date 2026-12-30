@@ -94,19 +94,26 @@ func TestLiveCallEvent_CancelPublishesStoredRow(t *testing.T) {
 	caller := ts.CreateTestUser(t, "live_cancel_caller")
 	callee := ts.CreateTestUser(t, "live_cancel_callee")
 	convID := ts.CreateDMConversation(t, caller.ID, callee.ID)
+	_, err := ts.DB.Exec(`UPDATE dm_conversations SET expiration_window_seconds = 3600 WHERE id = $1`, convID)
+	require.NoError(t, err)
 	calleeConn := connectVisibilityWS(t, ts, callee.AccessToken, convID, true)
 
 	ringID := ringForTest(t, ts, caller, convID)
-	readVisibilityFrame(t, calleeConn, "dm_call_event")
+	live := readVisibilityFrame(t, calleeConn, "dm_call_event")
+	assert.Contains(t, live.Data, "expires_at")
+	assert.Nil(t, live.Data["expires_at"], "a live state is not stored, so it cannot expire")
 	w := ts.DoRequest(http.MethodPost, pathDMConversationsPrefix+convID+pathVoiceCancel, nil, testhelpers.AuthHeaders(caller.AccessToken))
 	require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
 
-	payload := requireCallFrame(t, readVisibilityFrame(t, calleeConn, "dm_call_event"), convID, ringID, caller.ID, "canceled")
+	frame := readVisibilityFrame(t, calleeConn, "dm_call_event")
+	payload := requireCallFrame(t, frame, convID, ringID, caller.ID, "canceled")
 	assert.NotEmpty(t, payload["ended_at"])
 
 	var storedID string
-	require.NoError(t, ts.DB.QueryRow(`SELECT id FROM dm_messages WHERE conversation_id = $1`, convID).Scan(&storedID))
+	var expiresAt time.Time
+	require.NoError(t, ts.DB.QueryRow(`SELECT id, expires_at FROM dm_messages WHERE conversation_id = $1`, convID).Scan(&storedID, &expiresAt))
 	assert.Equal(t, ringID, storedID)
+	assert.Equal(t, expiresAt.UTC().Format(time.RFC3339Nano), frame.Data["expires_at"], "a client compares this with dm_purged's expires_before")
 
 	event, present := getCallEvent(t, ts, callee, convID)
 	assert.True(t, present)

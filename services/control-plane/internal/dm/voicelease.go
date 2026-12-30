@@ -458,23 +458,35 @@ func HasDMPendingVoiceCall(
 	client *redis.Client,
 	conversationID uuid.UUID,
 ) (bool, error) {
+	ringID, err := lookupDMPendingVoiceCall(ctx, client, conversationID)
+	return ringID != uuid.Nil, err
+}
+
+// lookupDMPendingVoiceCall returns the marked ring, or uuid.Nil if there is no
+// marker. The marker outlives its ring until DMPendingVoiceCallTTL.
+func lookupDMPendingVoiceCall(
+	ctx context.Context,
+	client *redis.Client,
+	conversationID uuid.UUID,
+) (uuid.UUID, error) {
 	if client == nil {
-		return false, errors.New("DM voice call lease store unavailable")
+		return uuid.Nil, errors.New("DM voice call lease store unavailable")
 	}
 	if conversationID == uuid.Nil {
-		return false, errors.New("invalid DM pending voice call identity")
+		return uuid.Nil, errors.New("invalid DM pending voice call identity")
 	}
 	rawRingID, err := client.Get(ctx, dmVoicePendingCallKey(conversationID)).Result()
 	if errors.Is(err, redis.Nil) {
-		return false, nil
+		return uuid.Nil, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("lookup DM pending voice call: %w", err)
+		return uuid.Nil, fmt.Errorf("lookup DM pending voice call: %w", err)
 	}
-	if ringID, err := uuid.Parse(rawRingID); err != nil || ringID == uuid.Nil {
-		return false, errors.New("invalid stored DM pending voice call ID")
+	ringID, err := uuid.Parse(rawRingID)
+	if err != nil || ringID == uuid.Nil {
+		return uuid.Nil, errors.New("invalid stored DM pending voice call ID")
 	}
-	return true, nil
+	return ringID, nil
 }
 
 // LookupDMVoiceCallLease returns the current unexpired shared call identity.

@@ -219,6 +219,14 @@ func (p *PendingCall) isCurrentLocked() bool {
 	return loaded && stored == p
 }
 
+// isEnding reports whether an accept, decline, cancel or timeout has claimed this
+// ring. The map keeps the ring until that transition's side effects are done.
+func (p *PendingCall) isEnding() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.terminalOwned
+}
+
 func (p *PendingCall) isExpired(now time.Time) bool {
 	return !now.Before(p.RingStartedAt.Add(time.Duration(DefaultRingTimeoutSeconds) * time.Second))
 }

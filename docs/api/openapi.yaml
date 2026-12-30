@@ -7048,8 +7048,6 @@ paths:
                 $ref: '#/components/schemas/Error'
         '429':
           $ref: '#/components/responses/DeleteRateOrBudgetLimited'
-        '503':
-          $ref: '#/components/responses/DeleteSoftLockUnavailable'
         '404':
           description: Conversation or caller participant/authorization context not found
           content:
@@ -7082,14 +7080,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '429':
-          $ref: '#/components/responses/RateLimited'
         '503':
-          description: A bounded backfill may leave a durable marker, or any Start commit error may return a candidate ExpirationPolicy that was not persisted, including new_only and leave_pending. Re-fetch the chat policy; resume only when the fetched policy has backfill_pending true at the matching revision.
+          description: A bounded backfill may leave a durable marker, or any Start commit error may return a candidate ExpirationPolicy that was not persisted, including new_only and leave_pending. Re-fetch the chat policy; resume only when the fetched policy has backfill_pending true at the matching revision. If the step-up check could not run, the body is the one that DeleteSoftLockUnavailable describes, and the policy is unchanged.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ExpirationPolicy'
+                anyOf:
+                - $ref: '#/components/schemas/ExpirationPolicy'
+                - $ref: '#/components/schemas/StepUpBudgetUnavailableError'
+                - $ref: '#/components/schemas/LockConflictError'
+                - $ref: '#/components/schemas/VerificationBusyError'
+                - $ref: '#/components/schemas/Error'
   /dm/conversations/{id}/keys:
     get:
       tags:
@@ -8592,7 +8593,8 @@ paths:
                     description: >-
                       The conversation's rung call while it is live. `null` confirms that
                       no rung call is live. The field is absent when the server cannot say,
-                      and the client then keeps what it has.
+                      for example while a ring is ending or may be pending in another server
+                      process, and the client then keeps what it has.
                     type: object
                     nullable: true
                     required: [message_id, created_at, call_event_payload]
@@ -14117,18 +14119,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '403':
-          description: Insufficient permissions, timed out, emoji unavailable due to tier downgrade, or external emoji forbidden
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '404':
-          description: Message or custom emoji not found
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
         '401':
           description: Missing, invalid, or stale bearer token
           content:
@@ -14136,13 +14126,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Not a member of the channel's server or insufficient permissions
+          description: Not a member of the channel's server, insufficient permissions, timed out, emoji unavailable due to tier downgrade, or external emoji forbidden
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: Message not found, or DM message not visible to the caller
+          description: Message or custom emoji not found, or DM message not visible to the caller
           content:
             application/json:
               schema:
@@ -17723,7 +17713,7 @@ paths:
               history_action: keep_eligible
               review_revision: "review-v1"
               context_decisions: []
-              password: "current-password"
+              password: "current-password"  # pragma: allowlist secret
       responses:
         '204':
           description: Account and active content effects completed
@@ -17764,7 +17754,7 @@ paths:
               $ref: '#/components/schemas/ErasureHistoryStatusRequest'
             example:
               operation_id: "00000000-0000-0000-0000-000000000001"
-              status_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              status_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"  # pragma: allowlist secret
       responses:
         '200':
           description: Minimal status with no identity, content, hold, or login data
@@ -26496,7 +26486,7 @@ paths:
 
         | `dm_voice_state_update` | `conversation_id`, `action`, `user_id`, `username`, `display_name`, `call_id`, optional v2 fields (`avatar_url`, mute/video/screen flags, `joined_at`, `connection_state`, `disconnected_at`, `disconnect_expires_at`, `reclaimed`, `event_ts_us`) | DM voice call state delta; `action: "soft_disconnected"` is delivered only to `?voice_roster_v2=1` connections |
 
-        | `dm_call_event` | `conversation_id`, `message_id`, `created_at`, `call_event_payload` | One DM call''s timeline entry. `message_id` is the call ID and stays the same for the whole call. `call_event_payload.status` is `started` or `answered` while a rung call is live; all participants receive these states, and they are never stored. A terminal status (`completed`, `missed`, `declined`, `canceled`, `failed`) is sent only after that row is stored, and only to participants who can see it. Clients that do not know this event ignore it |
+        | `dm_call_event` | `conversation_id`, `message_id`, `created_at`, `call_event_payload`, `expires_at` (`null` for a live state or without message expiration) | One DM call''s timeline entry. `message_id` is the call ID and stays the same for the whole call. `call_event_payload.status` is `started` or `answered` while a rung call is live; all participants receive these states, and they are never stored. A terminal status (`completed`, `missed`, `declined`, `canceled`, `failed`) is sent only after that row is stored, and only to participants who can see it. Clients that do not know this event ignore it |
 
         | `unread_notify` | `channel_id`, `server_id` | Unread notification |
 
@@ -32277,16 +32267,6 @@ components:
           description: Present only when the message has file attachments
           items:
             $ref: '#/components/schemas/AttachmentSummary'
-        reactions:
-          type: array
-          description: Legacy inline summaries, or bounded identity summaries when `reaction_summary=v1`.
-          items:
-            oneOf:
-            - $ref: '#/components/schemas/ReactionSummary'
-            - $ref: '#/components/schemas/ReactionSummaryV1'
-        reactions_next_cursor:
-          $ref: '#/components/schemas/CollectionNextCursor'
-          description: Present only for a `reaction_summary=v1` message whose reaction identities overflow the first 20.
         call_event_payload:
           type: object
           nullable: true
