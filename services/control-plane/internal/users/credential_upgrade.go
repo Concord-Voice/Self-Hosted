@@ -42,12 +42,12 @@ type credentialUpgradeBlob struct {
 
 func (b credentialUpgradeBlob) rotation() (*changePasswordDomainRotation, error) {
 	version, err := splitcredential.ParseVersion(b.ExpectedVersion)
-	// The version columns are INTEGER, so no stored one is higher.
-	if err == nil && version > math.MaxInt32 {
-		err = splitcredential.ErrInvalid
-	}
 	if err != nil {
 		return nil, err
+	}
+	// The version columns are INTEGER, so no stored one is higher.
+	if version > math.MaxInt32 {
+		return nil, splitcredential.ErrInvalid
 	}
 	return &changePasswordDomainRotation{ExpectedVersion: int(version), EncryptedData: b.EncryptedData}, nil
 }
