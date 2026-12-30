@@ -78,6 +78,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
+- **Voice:** The list of people in a voice channel and their call activity update correctly again while a call is running.
 - **Accounts:** Confirming a new primary email no longer signs you out of the app you used. The server now returns new session tokens with the confirmation, as it does for a password change; you still sign in again in your other apps. If you turn on multi-factor authentication after you start an email change, start the change again. Apps must store the new tokens to benefit.
 - **Voice:** Raised the coturn per-user limit from 8 to 36 relay allocations. One desktop client uses 9 on each network interface, so the limit of 8 was too low for one device and left none for a second device. coturn reads this file only when it starts. The archive update procedure restarts it. After any other update, run `docker restart concordvoice-coturn`, which drops active relayed calls.
 - **Encryption:** Replacing an account's encryption key now deletes its recovery key, which could only open the old one. Before, a later recovery with it brought back the old private key and lost the new one. Set up a new recovery key afterwards. A recovery key that was made before an earlier replacement is not repaired: set up a new one if you replaced your encryption key since you made it.
