@@ -16340,11 +16340,10 @@ paths:
                 $ref: '#/components/schemas/Error'
         '409':
           description: >-
-            Refused — this account has email or SMS MFA enabled and this is the
-            only remaining inline-verifiable factor (TOTP or WebAuthn). Email and
-            SMS have no inline verifier, so disabling this factor first would
-            leave the account's step-up unable to check anything. Turn off
-            email/SMS first, or leave this factor in place. Also returned when
+            Refused — this is the account's only authenticator app or security
+            key, and an account that has one always keeps one. Add another
+            factor first. Clearing a setup that was never confirmed is allowed
+            when the account has no other factor. Also returned when
             TOTP enrollment appears during the request; retry before verifying. Also
             returned, without `inline_factor_required`, when paired email and
             phone sign-in is on and every remaining authenticator app and
@@ -16354,7 +16353,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/StepUpError'
               example:
-                error: Turn off email and text-message codes before removing your last authenticator app or security key.
+                error: Your account needs at least one authenticator app or security key. Add another one before you remove this one.
                 inline_factor_required: true
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
@@ -16803,10 +16802,9 @@ paths:
                 $ref: '#/components/schemas/Error'
         '409':
           description: >-
-            Refused — deleting this credential would leave zero WebAuthn
-            credentials while email or SMS MFA is enabled, and email/SMS have
-            no inline verifier for step-up. Turn off email/SMS first, or keep
-            this credential. Also
+            Refused — this is the account's only authenticator app or security
+            key, and an account that has one always keeps one. Add another
+            factor first. Also
             returned, without `inline_factor_required`, when paired email and
             phone sign-in is on and every remaining authenticator app and
             security key is reserved for recovery.
@@ -16815,7 +16813,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/StepUpError'
               example:
-                error: Turn off email and text-message codes before removing your last authenticator app or security key.
+                error: Your account needs at least one authenticator app or security key. Add another one before you remove this one.
                 inline_factor_required: true
         '423':
           description: The account is locked after repeated wrong passwords (`error_code` `account_locked`). A wrong password here counts toward the same lockout as `/auth/login`, and while it holds even the correct password is refused.
@@ -32823,10 +32821,9 @@ components:
           type: boolean
           description: >-
             Present and true only on the 409 returned by disabling TOTP or
-            deleting a WebAuthn credential when it would leave email/SMS as
-            the account's only second factor. Email and SMS have no inline
-            verifier, so this refusal keeps at least one factor the server can
-            check without a round trip through email or a text message.
+            deleting a WebAuthn credential when it would leave the account
+            with no authenticator app and no security key. Email and SMS do
+            not count, because they have no inline verifier.
       required:
       - error
     PrivacySettingsUpdateRequest:

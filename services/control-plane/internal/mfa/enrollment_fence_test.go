@@ -262,9 +262,12 @@ func TestUpgradeProofDoesNotSurviveReEnable(t *testing.T) {
 	}, nil)
 	require.Equal(t, http.StatusOK, proved.Code, proved.Body.String())
 
+	// D1 refuses disabling the sole real MFA factor; verify the
+	// refusal, then simulate a new mfa_enabled_at to exercise the upgrade fence.
 	off := ts.DoRequest(http.MethodPost, urlTOTPDisable, map[string]any{"password": testPassword, "code": backup[0]}, owner)
-	require.Equal(t, http.StatusOK, off.Code, off.Body.String())
-	enrollTOTP(t, ts, user) // a different secret, a new mfa_enabled_at
+	require.Equal(t, http.StatusConflict, off.Code, off.Body.String())
+	_, err := ts.DB.Exec(`UPDATE users SET mfa_enabled_at = mfa_enabled_at + interval '1 second' WHERE id = $1`, user.ID)
+	require.NoError(t, err)
 
 	w := refreshWith(ts, oldSession)
 	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
@@ -394,8 +397,14 @@ func TestEmailMFANeedsAnInlineFactorWhenActivated(t *testing.T) {
 	owner := testhelpers.AuthHeaders(user.AccessToken)
 	_, backup := enrollTOTP(t, ts, user)
 	require.NoError(t, ts.Redis.Set(t.Context(), "mfa_emailsms_setup:"+user.ID+":email", "123456", time.Minute).Err())
+	// D1 refuses removing the sole real factor via API; simulate
+	// the zero-inline-factor state directly to keep testing the verify-time fence.
 	off := ts.DoRequest(http.MethodPost, urlTOTPDisable, map[string]any{"password": testPassword, "code": backup[0]}, owner)
-	require.Equal(t, http.StatusOK, off.Code, off.Body.String())
+	require.Equal(t, http.StatusConflict, off.Code, off.Body.String())
+	_, err := ts.DB.Exec(`DELETE FROM user_mfa_totp WHERE user_id = $1`, user.ID)
+	require.NoError(t, err)
+	_, err = ts.DB.Exec(`UPDATE users SET mfa_enabled = false, mfa_methods = '{}', mfa_enabled_at = NULL WHERE id = $1`, user.ID)
+	require.NoError(t, err)
 
 	w := ts.DoRequest(http.MethodPost, urlEmailSmsVerify, map[string]any{"codes": map[string]string{"email": "123456"}}, owner)
 

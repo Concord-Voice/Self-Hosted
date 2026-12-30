@@ -623,7 +623,7 @@ func TestWebAuthnDeleteEmitsFactorDisabledOnlyAfterDelete(t *testing.T) {
 	failureResponse, failureRecorder := run(t, &mfaEventDB{failFirstExec: true})
 	require.Equal(t, http.StatusInternalServerError, failureResponse.Code)
 	require.Empty(t, failureRecorder.events, "a failed WebAuthn delete must not emit factor_disabled")
-	successResponse, successRecorder := run(t, &mfaEventDB{})
+	successResponse, successRecorder := run(t, &mfaEventDB{keyRemains: true})
 	require.Equal(t, http.StatusOK, successResponse.Code)
 	require.Equal(t, []securityevent.Event{{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess, Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonFactorDisabled, AuthMethod: securityevent.AuthWebAuthn}}, successRecorder.events)
 }
@@ -881,6 +881,9 @@ type mfaEventDB struct {
 	backupUsed   string
 	// failPairedRead fails the paired sign-in read after a factor removal.
 	failPairedRead bool
+	// keyRemains leaves the account a second security key once a statement has
+	// run, so a delete is not refused for removing the last factor.
+	keyRemains bool
 	// deleteMatchesNothing makes every DELETE report zero rows.
 	deleteMatchesNothing bool
 	// statements logs every statement as "<conn> <sql>", plus "<conn> BEGIN"
@@ -1027,7 +1030,7 @@ func (c mfaEventConn) QueryContext(_ context.Context, query string, args []drive
 		if c.state.failInline {
 			return nil, errors.New("raw-error-fixture: forced inline factor read failure")
 		}
-		return &mfaEventRows{values: []driver.Value{c.state.totpEnabled && c.state.totpConfirmed, false}}, nil
+		return &mfaEventRows{values: []driver.Value{c.state.totpEnabled && c.state.totpConfirmed, c.state.keyRemains && c.state.execCalls > 0}}, nil
 	case strings.Contains(query, "SELECT EXISTS"):
 		return &mfaEventRows{values: []driver.Value{c.state.totpExists}}, nil
 	// verifyUserPassword's lockout-keyed read.
