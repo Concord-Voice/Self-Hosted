@@ -5206,22 +5206,6 @@ func classifyRecoveryFenceCompletion(ctx context.Context, fenceOp *credepoch.Op,
 	fenceOp.ReconcileCommittedEviction(ctx)
 }
 
-// executeRecoveryTransaction runs a recovery transaction that keeps the key,
-// so it supersedes no binding (the password reset).
-func (h *Handler) executeRecoveryTransaction(
-	c *gin.Context,
-	senderID uuid.UUID,
-	recoveryUsedKey, errMsg string,
-	fenceOp *credepoch.Op,
-	credential splitcredential.Change,
-	ops []recoveryTxOp,
-	claims *RecoveryClaims,
-) error {
-	_, err := h.runRecoveryTransaction(c, senderID, recoveryUsedKey, errMsg, fenceOp,
-		h.recoveryWork(senderID, fenceOp, credential, ops, claims, false))
-	return err
-}
-
 // runRecoveryTransaction runs the recovery transaction whose body is work,
 // built by recoveryWork. A nil error is a definite commit, and only then is
 // the returned result meaningful.
@@ -5438,9 +5422,10 @@ func (h *Handler) RecoveryResetPassword(c *gin.Context) {
 		`UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`,
 		[]interface{}{claims.UserID}, "Failed to revoke refresh tokens"})
 
-	if err := h.executeRecoveryTransaction(
+	// The reset keeps the key, so it supersedes no binding.
+	if _, err := h.runRecoveryTransaction(
 		c, senderID, recoveryUsedKey, errFailedResetPwd, fenceOp,
-		req.Change(passwordHash, req.KeyDerivationAlg, kdSalt), ops, claims,
+		h.recoveryWork(senderID, fenceOp, req.Change(passwordHash, req.KeyDerivationAlg, kdSalt), ops, claims, false),
 	); err != nil {
 		return
 	}

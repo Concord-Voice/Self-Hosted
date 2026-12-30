@@ -850,11 +850,12 @@ func TestRecoveryForcedClearStatementFailureReleasesTokenAndRollsBack(t *testing
 	c, _ := gin.CreateTestContext(response)
 	c.Request = httptest.NewRequest(http.MethodPost, "/recovery", nil)
 
-	err = handler.executeRecoveryTransaction(c, senderID, usedKey, errFailedResetPwd, fenceOp, splitcredential.Change{KeyDerivationAlg: splitcredential.LegacyAlg}, []recoveryTxOp{{
+	work := handler.recoveryWork(senderID, fenceOp, splitcredential.Change{KeyDerivationAlg: splitcredential.LegacyAlg}, []recoveryTxOp{{
 		query: `UPDATE recovery_table_that_does_not_exist SET value = $1`,
 		args:  []interface{}{1},
 		desc:  "forced statement failure",
-	}}, &RecoveryClaims{UserID: senderID.String()})
+	}}, &RecoveryClaims{UserID: senderID.String()}, false)
+	_, err = handler.runRecoveryTransaction(c, senderID, usedKey, errFailedResetPwd, fenceOp, work)
 
 	require.Error(t, err)
 	assert.Equal(t, http.StatusInternalServerError, response.Code)

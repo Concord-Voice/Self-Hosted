@@ -563,12 +563,14 @@ func (h *Handler) RevealMyKeys(c *gin.Context) {
 	}
 }
 
+const errMsgFailedFetchKeys = "Failed to fetch encryption keys"
+
 func (h *Handler) writeMyKeys(c *gin.Context, userID interface{}) {
 	// One snapshot: the credential state must belong to the key beside it.
 	tx, err := h.db.BeginTx(c.Request.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		h.log.Error("Failed to begin the E2EE key read", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch encryption keys"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchKeys})
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
@@ -586,7 +588,7 @@ func (h *Handler) writeMyKeys(c *gin.Context, userID interface{}) {
 			return
 		}
 		h.log.Error("Failed to fetch E2EE keys", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch encryption keys"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchKeys})
 		return
 	}
 	id, err := uuid.Parse(keys.UserID)
@@ -596,7 +598,7 @@ func (h *Handler) writeMyKeys(c *gin.Context, userID interface{}) {
 	}
 	if err != nil {
 		h.log.Error("Failed to read the credential state", "error_class", "credential_state")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch encryption keys"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchKeys})
 		return
 	}
 
