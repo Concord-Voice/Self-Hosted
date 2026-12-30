@@ -4,7 +4,7 @@ DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM erasure_history_item_audience_limits)
         OR EXISTS (SELECT 1 FROM erasure_history_item_audience_viewers) THEN
-        RAISE EXCEPTION 'cannot roll back 000291 while item audience restrictions are protected';
+        RAISE EXCEPTION 'cannot roll back 000290 while item audience restrictions are protected';
     END IF;
 END $$;
 
