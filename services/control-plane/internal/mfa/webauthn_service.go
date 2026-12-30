@@ -72,6 +72,21 @@ func (s *WebAuthnService) FinishRegistration(user *WebAuthnUser, sessionData web
 	return s.wan.FinishRegistration(user, sessionData, request)
 }
 
+// FinishRegistrationParsed completes the WebAuthn credential creation ceremony
+// and returns the parsed attestation alongside the created credential so
+// callers can verify live AuthenticatorData flags (UP / UV) authoritatively.
+func (s *WebAuthnService) FinishRegistrationParsed(user *WebAuthnUser, sessionData webauthn.SessionData, request *http.Request) (*webauthn.Credential, *protocol.ParsedCredentialCreationData, error) {
+	parsed, err := protocol.ParseCredentialCreationResponse(request)
+	if err != nil {
+		return nil, nil, err
+	}
+	cred, err := s.wan.CreateCredential(user, sessionData, parsed)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cred, parsed, nil
+}
+
 // BeginLogin starts the WebAuthn authentication ceremony.
 // Returns the assertion options (to send to the client) and session data (to store server-side).
 func (s *WebAuthnService) BeginLogin(user *WebAuthnUser, opts ...webauthn.LoginOption) (*protocol.CredentialAssertion, *webauthn.SessionData, error) {

@@ -1158,7 +1158,7 @@ func TestRegenerateBackupCodesWithMFA(t *testing.T) {
 	assert.Len(t, codes, 8)
 }
 
-// --- TOTP Disable (with MFA) ---
+// --- TOTP Disable (sole real factor refused by min-1 invariant) ---
 
 func TestTOTPDisableWithMFA(t *testing.T) {
 	ts := setupTS(t)
@@ -1174,13 +1174,17 @@ func TestTOTPDisableWithMFA(t *testing.T) {
 		"code":     code,
 	}, testhelpers.AuthHeaders(user.AccessToken))
 
-	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, http.StatusConflict, w.Code)
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	assert.Equal(t, true, body["min_mfa_required"])
 
-	// Verify MFA is now disabled
+	// Verify MFA remains enabled
 	w = ts.DoRequest("GET", urlMFAStatus, nil, testhelpers.AuthHeaders(user.AccessToken))
 	var status map[string]interface{}
 	testhelpers.ParseJSON(t, w, &status)
-	assert.Equal(t, false, status["mfa_enabled"])
+	assert.Equal(t, true, status["mfa_enabled"])
+	assert.Equal(t, true, status["min_mfa_required"])
 }
 
 // --- Email/SMS Setup (with MFA active) ---
@@ -3362,7 +3366,7 @@ func generateChallengeTokenForTest(userID, purpose string, refreshSessionIDs ...
 	return signed, jti, nil
 }
 
-// --- TOTP Disable: After MFA fully disabled, status shows no MFA ---
+// --- TOTP Disable: Sole real factor is refused, status stays enabled ---
 
 func TestTOTPDisableFullStatusCheck(t *testing.T) {
 	ts := setupTS(t)
@@ -3376,7 +3380,7 @@ func TestTOTPDisableFullStatusCheck(t *testing.T) {
 	testhelpers.ParseJSON(t, w, &before)
 	assert.Equal(t, true, before["mfa_enabled"])
 
-	// Disable
+	// Attempt to disable sole real factor -> 409 Conflict
 	code, _ := totp.GenerateCodeCustom(secret, time.Now(), totp.ValidateOpts{
 		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
 	})
@@ -3384,16 +3388,19 @@ func TestTOTPDisableFullStatusCheck(t *testing.T) {
 		"password": testPassword,
 		"code":     code,
 	}, auth)
-	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, http.StatusConflict, w.Code)
+	var body map[string]interface{}
+	testhelpers.ParseJSON(t, w, &body)
+	assert.Equal(t, true, body["min_mfa_required"])
 
-	// Verify full status reflects disabled state
+	// Verify full status reflects factor retained
 	w = ts.DoRequest("GET", urlMFAStatus, nil, auth)
 	var after map[string]interface{}
 	testhelpers.ParseJSON(t, w, &after)
-	assert.Equal(t, false, after["mfa_enabled"])
-	assert.Equal(t, false, after["totp_enabled"])
-	assert.Equal(t, false, after["totp_confirmed"])
-	assert.Equal(t, float64(0), after["backup_codes_remaining"])
+	assert.Equal(t, true, after["mfa_enabled"])
+	assert.Equal(t, true, after["totp_enabled"])
+	assert.Equal(t, true, after["totp_confirmed"])
+	assert.Equal(t, float64(10), after["backup_codes_remaining"])
 }
 
 // --- Regenerate Backup Codes: Replaces old codes ---

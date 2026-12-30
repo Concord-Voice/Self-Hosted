@@ -47,6 +47,10 @@ const (
 	PhonePurposeLogin PhoneOperationPurpose = "login"
 	// PhonePurposeRecovery is available only after a verified recovery email.
 	PhonePurposeRecovery PhoneOperationPurpose = "recovery_challenge"
+	// PhonePurposeTOTPRotate binds a sole-TOTP rotation recovery code to the
+	// caller's authenticated session, reusing the pre-provisioned 'mfa_upgrade'
+	// slot in phone_mfa_operations_purpose_check so no CHECK migration is needed.
+	PhonePurposeTOTPRotate PhoneOperationPurpose = "mfa_upgrade"
 )
 
 // PhoneOperations owns account-bound reservations and their Verify requests.
@@ -73,6 +77,17 @@ type PhoneChallengeStart struct {
 	UserID, ChallengeJTI, CredentialEpoch string
 	Purpose                               PhoneOperationPurpose
 	Route                                 config.PhoneMFARoute
+}
+
+// PhoneTOTPRotateStart identifies an authenticated sole-TOTP rotation phone send.
+type PhoneTOTPRotateStart struct {
+	UserID, SessionID, ChallengeJTI, CredentialEpoch string
+	Route                                            config.PhoneMFARoute
+}
+
+// PhoneTOTPRotateCheck verifies a sole-TOTP rotation phone code in its session.
+type PhoneTOTPRotateCheck struct {
+	UserID, SessionID, ChallengeJTI, CredentialEpoch, Code string
 }
 
 // PhoneOperation is the owner-visible result of a dispatch.

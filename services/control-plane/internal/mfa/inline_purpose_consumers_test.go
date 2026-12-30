@@ -85,6 +85,8 @@ func TestInlinePurpose_EveryMFASettingsConsumer(t *testing.T) {
 		handler  func(*gin.Context)
 	}{
 		{purpose: stepup.PurposeTOTPSetup, method: http.MethodPost, body: `{"password":%[1]q,"mfa_code":%[2]q}`, handler: h.TOTPSetup},
+		{purpose: stepup.PurposeTOTPRotate, method: http.MethodPost, body: `{"password":%[1]q,"mfa_code":%[2]q,"method":"webauthn"}`, handler: h.TOTPRotateBegin,
+			prepare: func(t *testing.T, userID string) { iuEnrollTOTP(t, db, kr, userID) }},
 		{purpose: stepup.PurposeTOTPDisable, method: http.MethodPost, body: `{"password":%[1]q,"code":%[2]q}`, handler: h.TOTPDisable,
 			prepare: func(t *testing.T, userID string) { iuEnrollTOTP(t, db, kr, userID) }},
 		{purpose: stepup.PurposeWebAuthnDelete, method: http.MethodDelete, body: `{"password":%[1]q,"mfa_code":%[2]q}`, handler: h.WebAuthnDeleteCredential,
@@ -112,7 +114,7 @@ func TestInlinePurpose_EveryMFASettingsConsumer(t *testing.T) {
 		{purpose: stepup.PurposeRecoveryCircleUpsert, method: http.MethodPut, body: `{"password":%[1]q,"mfa_code":%[2]q,"threshold_k":2,"total_shares_n":3,"shares":[]}`, handler: h.UpsertRecoveryCircle},
 		{purpose: stepup.PurposeRecoveryCircleDelete, method: http.MethodDelete, body: `{"password":%[1]q,"mfa_code":%[2]q}`, handler: h.DeleteRecoveryCircle},
 	}
-	require.Len(t, routes, 17, "every MFA-settings consumer, including factor removal")
+	require.Len(t, routes, 18, "every MFA-settings consumer, including factor removal and TOTP rotation")
 
 	for _, r := range routes {
 		t.Run(string(r.purpose), func(t *testing.T) {
@@ -286,7 +288,7 @@ func TestInlinePurpose_EveryOtherConsumerPurpose(t *testing.T) {
 // route passing another route's purpose: that is pinned at the handler, as in
 // internal/users/key_reset_inline_purpose_test.go.
 func TestInlinePurpose_TablesCoverTheClosedSet(t *testing.T) {
-	require.Len(t, stepup.Purposes(), 17+48)
+	require.Len(t, stepup.Purposes(), 18+48)
 }
 
 // TestInlinePurpose_ProductionVerifierCallerCensus makes a new verifier caller

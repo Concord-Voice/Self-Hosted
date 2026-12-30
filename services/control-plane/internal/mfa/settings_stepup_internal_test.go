@@ -1125,7 +1125,8 @@ func TestFlagSync_RedisExistsFault_TOTPDisableLeavesNoStaleFactor(t *testing.T) 
 	kr := iuKeyring(t)
 	userID := iuCreateUser(t, db, iuPassword)
 	secret := iuEnrollTOTP(t, db, kr, userID)
-	iuSetFlags(t, db, userID, []string{"totp"})
+	iuAddWebAuthnCredential(t, db, userID)
+	iuSetFlags(t, db, userID, []string{"totp", "webauthn"})
 
 	h := iuHandler(db, iuExistsFaultRedis(t), kr)
 	c, w := iuGinContext(http.MethodPost, "/api/v1/mfa/totp/disable",
@@ -1134,9 +1135,9 @@ func TestFlagSync_RedisExistsFault_TOTPDisableLeavesNoStaleFactor(t *testing.T) 
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	enabled, methods, enabledAtSet := iuFlags(t, db, userID)
-	assert.False(t, enabled, "login must not demand a factor the account no longer holds")
-	assert.Empty(t, methods)
-	assert.False(t, enabledAtSet)
+	assert.True(t, enabled, "the remaining WebAuthn credential keeps MFA enabled")
+	assert.Equal(t, []string{"webauthn"}, methods, "the deleted TOTP factor must not stay listed")
+	assert.True(t, enabledAtSet)
 }
 
 func TestFlagSync_RedisExistsFault_WebAuthnDeleteLeavesNoStaleFactor(t *testing.T) {
@@ -1203,12 +1204,14 @@ func TestEmailSmsDisable_RedisDeleteFailureRollsBackTheRow(t *testing.T) {
 
 // ── Case 8: D1 — the last inline factor while email/SMS is on (409) ───────
 
-func iuWantInlineFactorRequired(t *testing.T, w *httptest.ResponseRecorder) {
+func iuWantInlineFactorRequired(t *testing.T, w *httptest.ResponseRecorder, wantEmailOrPhone bool) {
 	t.Helper()
 	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
 	assert.Equal(t, map[string]interface{}{
-		"error":                  "Turn off email and text-message codes before removing your last authenticator app or security key.",
+		"error":                  errMsgInlineFactorRequired,
+		"min_mfa_required":       true,
 		"inline_factor_required": true,
+		"email_or_phone_enabled": wantEmailOrPhone,
 	}, iuBody(t, w))
 }
 
@@ -1258,7 +1261,7 @@ func TestD1_LastInlineFactorWhileEmailOrSmsIsOn(t *testing.T) {
 
 		w := disableTOTP(t, iuHandler(db, rdb, kr), userID, secret)
 
-		iuWantInlineFactorRequired(t, w)
+		iuWantInlineFactorRequired(t, w, true)
 		assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_totp", userID), "the refused delete must roll back")
 		_, methods, _ := iuFlags(t, db, userID)
 		assert.Equal(t, []string{"totp", "email"}, methods)
@@ -1273,7 +1276,7 @@ func TestD1_LastInlineFactorWhileEmailOrSmsIsOn(t *testing.T) {
 
 		w := deleteKey(t, iuHandler(db, rdb, kr), userID)
 
-		iuWantInlineFactorRequired(t, w)
+		iuWantInlineFactorRequired(t, w, true)
 		assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_webauthn", userID))
 	})
 
@@ -1284,7 +1287,7 @@ func TestD1_LastInlineFactorWhileEmailOrSmsIsOn(t *testing.T) {
 
 		w := disableTOTP(t, iuHandler(db, iuExistsFaultRedis(t), kr), userID, secret)
 
-		iuWantInlineFactorRequired(t, w)
+		iuWantInlineFactorRequired(t, w, true)
 		assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_totp", userID))
 	})
 
@@ -1304,18 +1307,18 @@ func TestD1_LastInlineFactorWhileEmailOrSmsIsOn(t *testing.T) {
 		assert.Equal(t, []string{"webauthn", "email"}, methods)
 	})
 
-	t.Run("email and SMS off: removing the last factor is allowed", func(t *testing.T) {
+	t.Run("email and SMS off: removing the last real factor is refused with 409 min_mfa_required", func(t *testing.T) {
 		userID := iuCreateUser(t, db, iuPassword)
 		iuAddWebAuthnCredential(t, db, userID)
 		iuSetFlags(t, db, userID, []string{"webauthn"})
 
 		w := deleteKey(t, iuHandler(db, iuNewTestRedis(t), kr), userID)
 
-		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-		assert.Zero(t, iuCountRows(t, db, "user_mfa_webauthn", userID))
+		iuWantInlineFactorRequired(t, w, false)
+		assert.Equal(t, 1, iuCountRows(t, db, "user_mfa_webauthn", userID))
 		enabled, methods, _ := iuFlags(t, db, userID)
-		assert.False(t, enabled)
-		assert.Empty(t, methods)
+		assert.True(t, enabled)
+		assert.Equal(t, []string{"webauthn"}, methods)
 	})
 }
 

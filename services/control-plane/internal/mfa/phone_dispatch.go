@@ -69,6 +69,24 @@ func (p *PhoneOperations) StartChallenge(ctx context.Context, r PhoneChallengeSt
 	return p.send(ctx, phoneSendRequest{userID: r.UserID, jti: r.ChallengeJTI, epoch: r.CredentialEpoch, purpose: r.Purpose, route: r.Route})
 }
 
+// StartTOTPRotate sends a verification code to the user's enrolled, consented
+// phone factor for sole-TOTP rotation recovery, bound to their live session.
+// Accepts recovery-only phone factors because rotating a sole TOTP app is a
+// recovery effort.
+func (p *PhoneOperations) StartTOTPRotate(ctx context.Context, r PhoneTOTPRotateStart) (PhoneOperation, error) {
+	if r.UserID == "" || r.SessionID == "" || r.ChallengeJTI == "" {
+		return PhoneOperation{}, ErrPhoneMFAInvalid
+	}
+	return p.send(ctx, phoneSendRequest{
+		userID:    r.UserID,
+		sessionID: r.SessionID,
+		jti:       r.ChallengeJTI,
+		epoch:     r.CredentialEpoch,
+		purpose:   PhonePurposeTOTPRotate,
+		route:     r.Route,
+	})
+}
+
 // phoneConsentID links a temporary grant to its exact enrollment and route.
 // It is an identifier only and never grants proof of possession.
 func phoneConsentID(operationID string, route config.PhoneMFARoute) string {
@@ -233,7 +251,8 @@ func phoneLookupErr(err error) error {
 // Settings requests carry the signed access identity from auth middleware.
 // Reserve provider work only while that exact login family is still live.
 func lockPhoneOwner(ctx context.Context, tx *sql.Tx, userID string, purpose PhoneOperationPurpose, sessionID string) (string, error) {
-	if purpose == PhonePurposeEnrollment {
+	sessionBound := purpose == PhonePurposeEnrollment || purpose == PhonePurposeTOTPRotate
+	if sessionBound {
 		identity, ok := loginfamily.AccessIdentityFromContext(ctx)
 		if !ok || identity.SID.String() != sessionID || identity.UserID.String() != userID {
 			return "", ErrPhoneMFAInvalid
@@ -247,7 +266,7 @@ func lockPhoneOwner(ctx context.Context, tx *sql.Tx, userID string, purpose Phon
 		WHERE id=$1 AND NOT disabled FOR NO KEY UPDATE`, userID).Scan(&epoch); err != nil {
 		return "", phoneLookupErr(err)
 	}
-	if purpose == PhonePurposeEnrollment {
+	if sessionBound {
 		if err := credepoch.GuardFamilyTx(ctx, tx, userID, epoch); err != nil {
 			if errors.Is(err, credepoch.ErrEpochMismatch) {
 				return "", ErrPhoneMFAInvalid
@@ -275,6 +294,7 @@ func (p *PhoneOperations) challengeContactTx(ctx context.Context, tx *sql.Tx, r 
 			AND c.user_id=f.user_id AND c.action='grant' AND c.route=$3 AND c.consent_version=$2
 			AND c.retained_until IS NULL)
 		AND (($4='login' AND NOT ('sms'=ANY(COALESCE(u.recovery_only_methods,'{}'))))
+			OR ($4='mfa_upgrade')
 			OR ($4='recovery_challenge' AND EXISTS (SELECT 1 FROM mfa_recovery_phone_proofs e
 				WHERE e.user_id=f.user_id AND e.recovery_jti=$5 AND e.factor_id=f.factor_id
 				AND e.factor_revision=f.factor_revision AND e.email_proved_at IS NOT NULL

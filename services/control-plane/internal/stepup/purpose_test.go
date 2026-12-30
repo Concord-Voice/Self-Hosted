@@ -12,7 +12,7 @@ import (
 // routes shared would let a token minted for one be spent on the other.
 func TestPurposes_ClosedSet(t *testing.T) {
 	all := Purposes()
-	require.Len(t, all, 65, "one purpose per consumer route; update the table and this count together")
+	require.Len(t, all, 66, "one purpose per consumer route; update the table and this count together")
 
 	seen := map[Purpose]bool{}
 	for _, p := range all {
@@ -22,6 +22,7 @@ func TestPurposes_ClosedSet(t *testing.T) {
 	}
 	for _, p := range []Purpose{
 		PurposeBackupEmailSet, PurposeEmailSmsDisable, PurposePhoneEnrollment, PurposePhoneDisable, PurposeServerMFAEnforcementOff,
+		PurposeTOTPRotate,
 		PurposeDMPurge, PurposeSessionRevoke, PurposeOwnershipTransfer, PurposePasswordChange, PurposeE2EEKeyReset,
 		PurposeMessageDelete, PurposeMessageEdit, PurposeDMMessageDelete, PurposeDMMessageEdit, PurposeChannelPurge, PurposeServerPurge,
 		PurposeAccountErase, PurposeWebAuthnDelete, PurposeSSOUnlink, PurposeSSOTrustEnable, PurposeOwnershipTransferConfirm,
@@ -43,6 +44,7 @@ func TestPurposes_ClosedSet(t *testing.T) {
 	require.Equal(t, Purpose("dm.message_edit"), PurposeDMMessageEdit)
 	require.Equal(t, Purpose("messages.channel_purge"), PurposeChannelPurge)
 	require.Equal(t, Purpose("messages.server_purge"), PurposeServerPurge)
+	require.Equal(t, Purpose("mfa_settings.totp_rotate"), PurposeTOTPRotate)
 	require.Equal(t, Purpose("mfa_settings.phone_enrollment"), PurposePhoneEnrollment)
 	require.Equal(t, Purpose("mfa_settings.phone_disable"), PurposePhoneDisable)
 

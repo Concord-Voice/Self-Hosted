@@ -273,6 +273,7 @@ func TestInvalidatePermissionState_TOTPDisable(t *testing.T) {
 		spy.reset()
 		userID := iuCreateUser(t, db, iuPassword)
 		iuEnrollTOTP(t, db, kr, userID)
+		insertWebAuthnCredential(t, db, userID)
 
 		code, body := runTOTPDisable(t, h, userID)
 		require.Equal(t, http.StatusOK, code, i5BodyFmt, body)
@@ -320,11 +321,12 @@ func runWebAuthnDelete(t *testing.T, h *Handler, userID, credentialID string, pr
 // after the DELETE (the D1 arm bumps).
 func TestInvalidatePermissionState_WebAuthnDeleteCredential(t *testing.T) {
 	db := iuNewTestDB(t)
-	h, spy, observer, _ := newInvalidationFixture(t, db, logger.New("test"))
+	h, spy, observer, kr := newInvalidationFixture(t, db, logger.New("test"))
 
 	t.Run("a committed delete bumps once, after the commit", func(t *testing.T) {
 		spy.reset()
 		userID := iuCreateUser(t, db, iuPassword)
+		iuEnrollTOTP(t, db, kr, userID)
 		credentialID := insertWebAuthnCredential(t, db, userID)
 
 		code, body := runWebAuthnDelete(t, h, userID, credentialID)

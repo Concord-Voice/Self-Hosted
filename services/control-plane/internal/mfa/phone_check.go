@@ -64,6 +64,49 @@ func (p *PhoneOperations) CheckChallenge(ctx context.Context, r PhoneChallengeCh
 	})
 }
 
+// ApproveTOTPRotate verifies a sole-TOTP rotation phone code in the caller's
+// live session, leaving the operation in state 'approved'. The caller consumes
+// the proof atomically inside its locked password-verified transaction via
+// ConsumeTOTPRotateTx so a wrong password never burns a valid phone approval.
+func (p *PhoneOperations) ApproveTOTPRotate(ctx context.Context, r PhoneTOTPRotateCheck) (PhoneProof, error) {
+	if r.UserID == "" || r.SessionID == "" || r.ChallengeJTI == "" {
+		return PhoneProof{}, ErrPhoneMFAInvalid
+	}
+	return p.check(ctx, phoneCheckRequest{
+		userID:          r.UserID,
+		purpose:         PhonePurposeTOTPRotate,
+		challengeJTI:    r.ChallengeJTI,
+		credentialEpoch: r.CredentialEpoch,
+		sessionID:       r.SessionID,
+		code:            r.Code,
+	})
+}
+
+// ConsumeTOTPRotateTx atomically transitions an approved sole-TOTP rotation
+// phone operation to 'consumed' inside the caller's transaction.
+func (p *PhoneOperations) ConsumeTOTPRotateTx(ctx context.Context, tx *sql.Tx, proof PhoneProof, sessionID string) error {
+	if tx == nil || proof.OperationID == "" || proof.UserID == "" || sessionID == "" || proof.ChallengeJTI == "" {
+		return ErrPhoneMFAInvalid
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE phone_mfa_operations
+		SET state='consumed', consumed_at=clock_timestamp(), updated_at=clock_timestamp()
+		WHERE operation_id=$1 AND user_id=$2 AND purpose=$3 AND state='approved'
+			AND provider_generation=$4 AND credential_epoch=$5 AND auth_session_id=$6 AND challenge_jti=$7`,
+		proof.OperationID, proof.UserID, PhonePurposeTOTPRotate, p.generationID,
+		proof.CredentialEpoch, sessionID, proof.ChallengeJTI)
+	if err != nil {
+		return fmt.Errorf("consume phone rotation proof: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count consumed phone rotation proof: %w", err)
+	}
+	if n != 1 {
+		return ErrPhoneMFAInvalid
+	}
+	return nil
+}
+
 // A missing pending operation is the only point where a saved approval may
 // be considered. A login, rejected code or uncertain provider call cannot resume.
 func (p *PhoneOperations) noPendingCheckTx(ctx context.Context, tx *sql.Tx, request phoneCheckRequest) (PhoneProof, error) {

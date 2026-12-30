@@ -28,6 +28,7 @@ type Purpose string
 const (
 	// MFA-settings routes (internal/mfa settings_stepup.go, plus TOTPDisable).
 	PurposeTOTPSetup              Purpose = "mfa_settings.totp_setup"
+	PurposeTOTPRotate             Purpose = "mfa_settings.totp_rotate"
 	PurposeTOTPDisable            Purpose = "mfa_settings.totp_disable"
 	PurposeWebAuthnRegister       Purpose = "mfa_settings.webauthn_register"
 	PurposeWebAuthnDelete         Purpose = "mfa_settings.webauthn_delete"
@@ -124,6 +125,7 @@ const (
 // pins the list.
 var allPurposes = [...]Purpose{
 	PurposeTOTPSetup,
+	PurposeTOTPRotate,
 	PurposeTOTPDisable,
 	PurposeWebAuthnRegister,
 	PurposeWebAuthnDelete,

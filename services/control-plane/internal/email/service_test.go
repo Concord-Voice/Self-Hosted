@@ -585,3 +585,20 @@ func TestSendRecoveryKeyProd(t *testing.T) {
 	assert.Contains(t, msg, "Zm9vYmFyYmF6cXV4")
 	assert.Contains(t, msg, "Your Concord account recovery key")
 }
+
+func TestSendSecurityNoticeWithoutDeliveryFails(t *testing.T) {
+	svc := NewService(&config.Config{SMTPHost: "", Environment: "production"}, logger.New("test"))
+	require.ErrorIs(t, svc.SendSecurityNotice(testUserEmail, "Security alert", "Your authenticator changed."), ErrDeliveryNotConfigured)
+}
+
+func TestSendSecurityNoticeDevMode(t *testing.T) {
+	svc := newDevService()
+	require.NoError(t, svc.SendSecurityNotice(testUserEmail, "Security\r\nalert", "Your authenticator changed."))
+}
+
+func TestSendSecurityNoticeRejectsControlCharsInRecipient(t *testing.T) {
+	svc := NewService(&config.Config{SMTPHost: "smtp.example.test", SMTPFrom: testFrom, Environment: "production"}, logger.New("test"))
+	err := svc.SendSecurityNotice("bad\r\n@example.com", "Security alert", "Body")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "control character")
+}
