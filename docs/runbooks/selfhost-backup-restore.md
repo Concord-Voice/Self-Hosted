@@ -76,11 +76,12 @@ It cannot see a marker outside its filesystem.
 Restore writes `.concord-erasure-recovery-quarantine` in the project root
 before stopping the stack. It blocks normal startup and backup. If a legacy
 restore is interrupted, keep traffic and workers stopped. Correct the failure
-and rerun restore with the **same archive**. The wrapper verifies the parts
-and compares the manifest digest with the pending marker. It repeats the
-database checks and authorization cleanup. Only a matching pending marker
-can be removed after successful teardown. Scoped history replaces it with
-a quarantine that no retry can clear. If the wrapper still refuses, preserve
+and rerun restore with the same archive or with another verified backup of
+this release. The wrapper verifies every part, writes the digest of that
+archive's manifest into the pending marker, and repeats the database checks and
+authorization cleanup. Only the marker of the running restore can be removed
+after successful teardown. Scoped history replaces it with
+a quarantine that no retry and no other archive can clear. If the wrapper still refuses, preserve
 the artifacts and involve the operator. Never remove a marker by hand.
 An absent marker cannot prove that an older snapshot is complete.
 
@@ -112,7 +113,7 @@ Run restore in an exclusive maintenance window. Wait for it to finish before run
 - Its release differs from this install. The release is the git commit in a git checkout, or the content of `VERSION` in an install without git.
 - Its storage mode differs from this install.
 - Its `env` differs from the current `.env` outside `JWT_SECRET`, or either copy has anything other than one `JWT_SECRET=` entry. A backup taken before the database-roles update is the one exception; see [Migrations 000229-000230](#migrations-000229-000230-database-roles).
-- A recovery marker is present that does not match this archive. See the [staged recovery boundary](#staged-862-recovery-boundary).
+- A permanent recovery quarantine is present. A pending marker from an interrupted restore does not block another verified archive. See the [staged recovery boundary](#staged-862-recovery-boundary).
 
 When every check passes, the command:
 
@@ -160,14 +161,14 @@ A restore on an existing host also needs step 7 if you removed the authority's d
 
 ### When restore fails partway
 
-- **If stopping the stack or installing the signing secret fails**, the prior data remains in place. Correct the failure and repeat the restore with the same archive. Normal startup stays blocked.
-- **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The applications stay stopped. Redis and Postgres may be running. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore with the same archive; do not run `concord-selfhost up` first.
+- **If stopping the stack or installing the signing secret fails**, the prior data remains in place, and restore clears the marker it wrote. Correct the failure and repeat the restore, or run `concord-selfhost up` to keep the current data. If an earlier restore was already interrupted, its marker stays and normal startup stays blocked.
+- **Redis or Postgres startup, `pg_restore`, refresh-token revocation, or Redis cleanup fails:** The applications stay stopped. Redis and Postgres may be running. Even if `pg_restore --single-transaction` left the database unchanged, authorization invalidation is incomplete. Fix the failure and re-run restore with the same archive or another verified backup of this release; do not run `concord-selfhost up` first.
 - **The MinIO step fails:** the archive is unpacked beside the live objects and swapped in only after it unpacks fully, so a bad stream leaves the old objects in place. The database has already been restored by then. Fix the failure and re-run the same restore before starting the stack.
 - **Compose teardown fails:** restore exits without starting the application. Backing services may still be running. Fix the teardown failure and re-run the same restore before starting the stack.
 - **The account-erasure check finds scoped state:** the applications stay stopped and the marker becomes a quarantine that no retry clears. Keep the artifacts and involve the operator.
-- **The account-erasure check cannot read the database or does not recognize the schema:** the pending marker stays. Fix the cause and re-run restore with the same archive. If it still refuses, keep the artifacts and involve the operator.
+- **The account-erasure check cannot read the database or does not recognize the schema:** the pending marker stays. Fix the cause and re-run restore. If it still refuses, keep the artifacts and involve the operator.
 
-After any of these failures, `up`, `backup` and a restore from a different archive stop with `erasure recovery quarantine is present; do not start or restore this deployment without independently sealed recovery evidence`. If the restore was an ordinary one that was interrupted, you can still retry it with the same archive.
+While a restore is pending, `up` and `backup` stop with `an interrupted restore is pending; run restore again with the same archive or another verified backup of this release`. If one archive cannot be restored, use another one. After a permanent quarantine, `up`, `backup` and every restore stop with `erasure recovery quarantine is present; do not start or restore this deployment without independently sealed recovery evidence`.
 
 ## Updating to a release tag
 

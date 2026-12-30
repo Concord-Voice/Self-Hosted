@@ -33,8 +33,17 @@ _erasure_recovery_quarantine_present() {
   [[ -e "$path" || -L "$path" ]]
 }
 
-# Only the same verified manifest may retry an interrupted legacy restore.
-# A scoped observation replaces any pending marker with a hard quarantine.
+# A pending marker names the manifest of the restore that wrote it. Any fully
+# verified archive may take it over, because that restore repeats both database
+# checks. A scoped observation replaces it with a hard quarantine, which no
+# archive can take over.
+_erasure_recovery_is_pending() {
+  local path="$1" record
+  [[ -f "$path" && ! -L "$path" ]] || return 1
+  record="$(head -c 128 -- "$path" | tr '\0' '?')" || return 1
+  [[ "$record" =~ ^pending-restore\ [[:xdigit:]]{64}$ ]]
+}
+
 _erasure_recovery_pending_matches() {
   local path="$1" digest="$2"
   [[ -f "$path" && ! -L "$path" && "$digest" =~ ^[[:xdigit:]]{64}$ ]] &&
@@ -42,23 +51,24 @@ _erasure_recovery_pending_matches() {
 }
 
 _erasure_recovery_quarantine() {
-  local path stage digest="$1" record='Erasure recovery requires independently sealed verification before startup.'
+  local path stage digest="$1" replace=false record='Erasure recovery requires independently sealed verification before startup.'
   path="$(_erasure_recovery_quarantine_path)" || return 1
   if [[ -n "$digest" ]]; then
     [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]] || return 1
     if _erasure_recovery_quarantine_present; then
-      _erasure_recovery_pending_matches "$path" "$digest" || _erasure_recovery_refuse_quarantine
-      return $?
+      _erasure_recovery_is_pending "$path" || { _erasure_recovery_refuse_quarantine; return 1; }
+      replace=true
     fi
     record="pending-restore $digest"
   fi
+  [[ -n "$digest" ]] || replace=true
   stage="$(umask 077; mktemp "$PROJECT_ROOT/.concord-erasure-recovery-quarantine.XXXXXX")" || {
     _backup_fail 'cannot persist the erasure recovery quarantine'
     return 1
   }
   if ! printf '%s\n' "$record" >"$stage" ||
-      { [[ -n "$digest" ]] && ! ln -T -- "$stage" "$path"; } ||
-      { [[ -z "$digest" ]] && ! mv -fT -- "$stage" "$path"; }; then
+      { [[ "$replace" == false ]] && ! ln -T -- "$stage" "$path"; } ||
+      { [[ "$replace" == true ]] && ! mv -fT -- "$stage" "$path"; }; then
     rm -f -- "$stage"
     _backup_fail 'cannot persist the erasure recovery quarantine'
     return 1
@@ -81,6 +91,10 @@ _erasure_recovery_clear_quarantine() {
 
 _erasure_recovery_refuse_quarantine() {
   _erasure_recovery_quarantine_present || return 0
+  if _erasure_recovery_is_pending "$(_erasure_recovery_quarantine_path)"; then
+    _backup_fail 'an interrupted restore is pending; run restore again with the same archive or another verified backup of this release'
+    return 1
+  fi
   _backup_fail 'erasure recovery quarantine is present; do not start or restore this deployment without independently sealed recovery evidence'
   return 1
 }
@@ -560,7 +574,7 @@ _restore_purge_redis_authority() {
 }
 
 _restore_body() {
-  local archive="$1" stage="$2" release="$3" i staged_env='' digest
+  local archive="$1" stage="$2" release="$3" i staged_env='' digest inherited=false
   # One read of the archive: only a top-level directory and the known parts as
   # regular files are accepted, and each is written by name, never by path.
   python3 - "$archive" "$stage" <<'PY' || { _backup_fail 'archive is not a Concord backup'; return 1; }
@@ -598,13 +612,14 @@ PY
   # Persist quarantine before the first restore-side state transition. It is
   # removed only after direct checks prove both the replaced and restored
   # databases are legacy; it is never a success receipt.
+  _erasure_recovery_quarantine_present && inherited=true
   _erasure_recovery_quarantine "$digest" || { rm -f -- "$staged_env"; return 1; }
 
   echo 'Stopping the stack...'
-  compose stop || { rm -f -- "$staged_env"; _backup_fail 'stop failed; nothing was restored. Retry restore with the same archive'; return 1; }
+  compose stop || { rm -f -- "$staged_env"; _restore_unchanged "$digest" "$inherited" 'stop failed; nothing was restored'; return 1; }
   echo 'Rotating the signing secret...'
   mv -f -- "$staged_env" "$PROJECT_ROOT/.env" \
-    || { rm -f -- "$staged_env"; _restore_stopped 'cannot install the new signing secret'; return 1; }
+    || { rm -f -- "$staged_env"; _restore_unchanged "$digest" "$inherited" 'cannot install the new signing secret'; return 1; }
   staged_env=''
   _restore_start_redis || return 1
   echo 'Restoring the database...'
@@ -654,23 +669,28 @@ PY
   echo 'Restore complete. Every user must sign in again. Password, MFA, key, invite and ownership-transfer changes made after this backup were rolled back; re-apply them (see the restore runbook).'
 }
 
-# _restore_stopped MSG — a pre-restore failure left the prior authorization
-# state intact. The pending marker still blocks normal startup.
-_restore_stopped() {
-  _backup_fail "$1"
-  printf 'selfhost-backup: the stack is stopped. Retry restore with the same archive\n' >&2
+# _restore_unchanged DIGEST INHERITED MSG — this run failed before it changed
+# any state. Clear only the marker it created; an inherited marker still
+# describes an earlier interrupted restore and keeps normal startup blocked.
+_restore_unchanged() {
+  _backup_fail "$3"
+  if [[ "$2" == false ]] && _erasure_recovery_clear_quarantine "$1"; then
+    printf 'selfhost-backup: this restore changed no data. Services may be stopped; retry restore, or run concord-selfhost up to keep the current data\n' >&2
+  else
+    printf 'selfhost-backup: an interrupted restore is still pending; DO NOT run concord-selfhost up; re-run restore with the same archive or another verified backup of this release\n' >&2
+  fi
 }
 
 # _restore_auth_incomplete MSG — JWT rotation or database restore has started,
 # but its matching opaque authorization cleanup did not complete.
 _restore_auth_incomplete() {
   _backup_fail "$1"
-  printf 'selfhost-backup: authorization invalidation is incomplete; DO NOT run concord-selfhost up; fix the failure and re-run restore with the same archive\n' >&2
+  printf 'selfhost-backup: authorization invalidation is incomplete; DO NOT run concord-selfhost up; fix the failure and re-run restore with the same archive or another verified backup of this release\n' >&2
 }
 
 # _restore_incomplete MSG — persistent state has changed but the restore did
 # not reach its completed state.
 _restore_incomplete() {
   _backup_fail "$1"
-  printf 'selfhost-backup: the stack is stopped; the restore is incomplete; DO NOT run concord-selfhost up; fix the failure and re-run restore with the same archive\n' >&2
+  printf 'selfhost-backup: the stack is stopped; the restore is incomplete; DO NOT run concord-selfhost up; fix the failure and re-run restore with the same archive or another verified backup of this release\n' >&2
 }

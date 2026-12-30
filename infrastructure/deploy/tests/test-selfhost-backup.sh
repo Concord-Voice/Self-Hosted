@@ -17,7 +17,7 @@ fail() { echo "FAIL: $1"; fails=$((fails + 1)); }
 fixture() {
   ROOT="$WORK/root-$RANDOM$RANDOM"
   mkdir -p "$ROOT/infrastructure/deploy"
-  printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
+  printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"  # pragma: allowlist secret -- a made-up fixture value
   printf 'v9.9.9\n' >"$ROOT/VERSION"
   : >"$WORK/calls"
   STUB_MODE="$1"
@@ -370,15 +370,36 @@ else
   fail "teardown failure rc=$rc out=$cleanup_output err=$(cat "$WORK/down-failure.err") calls=$(cat "$WORK/calls")"
 fi
 
-# The marker blocks ordinary startup and mismatched restore attempts. Only a
-# fresh verification of the original manifest allows a retry.
-if run_fn _erasure_recovery_refuse_quarantine >/dev/null 2>&1 ||
-    run_fn _erasure_recovery_quarantine "$(printf '%064d' 0)" >/dev/null 2>&1; then
-  fail "interrupted legacy restore allowed normal startup or another manifest"
+# A pending marker blocks ordinary startup, but another verified archive can
+# take over, so one bad archive never locks the server.
+marker="$ROOT/.concord-erasure-recovery-quarantine"
+err="$(run_fn _erasure_recovery_refuse_quarantine 2>&1)"; rc=$?
+if [[ $rc -ne 0 && "$err" == *'interrupted restore is pending'* ]]; then
+  pass "interrupted legacy restore blocks normal startup"
 else
-  pass "interrupted legacy restore blocks normal startup and another manifest"
+  fail "interrupted legacy restore allowed startup rc=$rc err=$err"
 fi
-
+printf 'pending-restore %064d\n' 0 >"$marker"
+: >"$WORK/calls"
+run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
+if [[ $rc -eq 0 && ! -e "$marker" ]] && grep -qx 'main up' "$WORK/calls"; then
+  pass "another verified archive takes over an interrupted restore"
+else
+  fail "another archive could not take over rc=$rc calls=$(cat "$WORK/calls")"
+fi
+for bad in 'pending-restore 00' "pending-restore $(printf '%064d' 0) extra" 'Erasure recovery requires independently sealed verification before startup.'; do
+  printf '%s\n' "$bad" >"$marker"
+  if run_fn _erasure_recovery_quarantine "$(printf '%064d' 1)" >/dev/null 2>&1 \
+      || [[ "$(cat "$marker")" != "$bad" ]]; then
+    fail "an archive replaced a marker that is not a pending restore: $bad"
+  else
+    pass "an archive cannot replace a marker that is not a pending restore"
+  fi
+done
+rm -f -- "$marker"
+# The same archive also retries its own interrupted restore.
+STUB_DOWN_RC=1 run_fn verb_restore "$archive" --confirm >/dev/null 2>&1 || true
+restored_jwt="$(awk -F= '$1 == "JWT_SECRET" { print $2 }' "$ROOT/.env")"
 
 : >"$WORK/calls"
 retry_output="$(run_fn verb_restore "$archive" --confirm 2>&1)"; rc=$?
@@ -533,9 +554,21 @@ else
   fail "stop failure rc=$rc err=$err calls=$(cat "$WORK/calls")"
 fi
 
+if [[ ! -e "$marker" ]] && run_fn _erasure_recovery_refuse_quarantine >/dev/null 2>&1; then
+  pass "a stop failure clears the marker it created, so the old data can start"
+else
+  fail "a stop failure left the server locked"
+fi
+printf 'pending-restore %064d\n' 0 >"$marker"
+err="$(STUB_COMPOSE_RC=1 run_fn verb_restore "$archive" --confirm 2>&1 >/dev/null)"; rc=$?
+if [[ $rc -ne 0 && "$err" == *'still pending'* ]] && ! run_fn _erasure_recovery_refuse_quarantine >/dev/null 2>&1; then
+  pass "a stop failure keeps an inherited pending marker"
+else
+  fail "a stop failure released an earlier interrupted restore rc=$rc err=$err"
+fi
 run_fn verb_restore "$archive" --confirm >/dev/null 2>&1; rc=$?
-if [[ $rc == 0 && ! -e "$ROOT/.concord-erasure-recovery-quarantine" ]]; then
-  pass "stop failure can retry the same verified restore without marker removal"
+if [[ $rc == 0 && ! -e "$marker" ]]; then
+  pass "restore succeeds after a stop failure"
 else
   fail "stop failure retry rc=$rc"
 fi
@@ -577,7 +610,7 @@ refuse_case "a different release" "$archive"
 printf 'v9.9.9\n' >"$ROOT/VERSION"
 printf 'POSTGRES_PASSWORD=other\n' >"$ROOT/.env"
 refuse_case "a different .env" "$archive"
-printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
+printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"  # pragma: allowlist secret -- a made-up fixture value
 cp -r "$WORK/x1" "$WORK/x-jwt-missing"; printf 'POSTGRES_PASSWORD=x\n' >"$WORK/x-jwt-missing/env"
 refresh_env_checksum "$WORK/x-jwt-missing"; repack "$WORK/x-jwt-missing" "$WORK/jwt-missing.tar.gz"
 refuse_case "an archive missing JWT_SECRET" "$WORK/jwt-missing.tar.gz"
@@ -590,7 +623,7 @@ printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\nexport JWT_SECRET=ar
 refuse_case "an install with a second, exported JWT_SECRET" "$archive"
 printf 'POSTGRES_PASSWORD=x\n  JWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
 refuse_case "an install with only an indented JWT_SECRET" "$archive"
-printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"
+printf 'POSTGRES_PASSWORD=x\nJWT_SECRET=archive-jwt-secret\n' >"$ROOT/.env"  # pragma: allowlist secret -- a made-up fixture value
 STUB_MODE=byo-s3 refuse_case "a storage-mode mismatch" "$archive"
 printf 'not a tarball' >"$WORK/junk.tar.gz"
 refuse_case "a non-archive" "$WORK/junk.tar.gz"
