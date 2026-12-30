@@ -1321,12 +1321,15 @@ paths:
                   description: Recovery completion (purpose = recovery_challenge)
                   required:
                   - recovery_token
+                  - credential
                   - has_recovery_key
                   - has_trusted_devices
                   - has_recovery_circle
                   properties:
                     recovery_token:
                       type: string
+                    credential:
+                      $ref: '#/components/schemas/CredentialState'
                     has_recovery_key:
                       type: boolean
                     recovery_wrapped_private_key:
@@ -1664,6 +1667,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: Credential conflict; nothing is changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CredentialConflict'
         '500':
           description: Account reset transaction failed or its commit result was ambiguous
           content:
@@ -1719,6 +1728,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: Credential conflict; nothing is changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CredentialConflict'
         '500':
           description: Password reset transaction failed or its commit result was ambiguous
           content:
@@ -1974,7 +1989,7 @@ paths:
                             type: string
                             enum: [webauthn]
                   - required: [webauthn_options]
-                - required: [recovery_token, has_recovery_key, has_trusted_devices, has_recovery_circle]
+                - required: [recovery_token, credential, has_recovery_key, has_trusted_devices, has_recovery_circle]
                 properties:
                   mfa_required:
                     type: boolean
@@ -2009,6 +2024,8 @@ paths:
                     $ref: '#/components/schemas/PhoneMFAChallengeOffer'
                   recovery_token:
                     type: string
+                  credential:
+                    $ref: '#/components/schemas/CredentialState'
                   has_recovery_key:
                     type: boolean
                   recovery_wrapped_private_key:
@@ -24391,7 +24408,12 @@ paths:
             application/json:
               schema:
                 type: object
+                required:
+                - credential
+                - e2ee_keys
                 properties:
+                  credential:
+                    $ref: '#/components/schemas/CredentialState'
                   e2ee_keys:
                     $ref: '#/components/schemas/E2EEKeys'
         '403':
@@ -24413,7 +24435,7 @@ paths:
       summary: Replace E2EE keys
       description: 'Destructively replace the wrapped private key, derivation salt, and public key after
         current-password step-up (plus MFA when enabled) and explicit data-loss acknowledgement. The atomic
-        reset deletes wrapped channel/DM keys, forces Custom Status Off, and deletes the encrypted exception
+        reset deletes wrapped channel/DM keys and the recovery key, forces Custom Status Off, and deletes the encrypted exception
         preference plus materialized exclusions. After commit (or an ambiguous commit result), connected
         clients receive a privacy clear and every WebSocket of the superseded login families is closed
         before the response is written (the asynchronous epoch evictor remains the backstop).
@@ -24483,7 +24505,7 @@ paths:
             The key is enrolled with the account authority (`code` is `authority_key_bound`). The
             account's key binding is `pending`, `active` or `blocked`, so the key cannot be replaced
             yet. Nothing is changed, and no MFA attempt is spent when the refusal is certain before
-            the MFA check.
+            the MFA check. The other codes are the ones of `CredentialConflict`; nothing is changed either.
           content:
             application/json:
               schema:
@@ -24498,6 +24520,9 @@ paths:
                     type: string
                     enum:
                     - authority_key_bound
+                    - credential_changed
+                    - credential_upgrade_required
+                    - client_update_required
         '423':
           description: The account is locked after repeated wrong passwords. A wrong `current_password` here counts toward the same lockout as `/auth/login`.
           content:
@@ -24773,7 +24798,12 @@ paths:
             application/json:
               schema:
                 type: object
+                required:
+                - credential
+                - e2ee_keys
                 properties:
+                  credential:
+                    $ref: '#/components/schemas/CredentialState'
                   e2ee_keys:
                     $ref: '#/components/schemas/E2EEKeys'
         '400':
@@ -24873,15 +24903,16 @@ paths:
                 $ref: '#/components/schemas/Error'
         '409':
           description: Version conflict on a password-derived domain (presence
-            exception or a sync domain); the whole password/key transaction is
+            exception or a sync domain) or a credential conflict; the whole password/key transaction is
             rolled back and nothing changed
           content:
             application/json:
               schema:
-                oneOf:
+                anyOf:
                 - $ref: '#/components/schemas/PresenceOverrideConflict'
                 - $ref: '#/components/schemas/SyncDomainVersionConflict'
                 - $ref: '#/components/schemas/LinkPreviewPolicyClientUpdateRequired'
+                - $ref: '#/components/schemas/CredentialConflict'
         '429':
           $ref: '#/components/responses/RateOrStepUpBudgetLimited'
         '503':
@@ -30055,10 +30086,6 @@ components:
         service_invite_code:
           type: string
           description: One-time service admission invite. Required on self-hosted instances.
-        key_derivation_alg:
-          type: string
-          enum: [argon2id, pbkdf2]
-          default: argon2id
         terms_accepted:
           type: boolean
           description: Must be true on SaaS (user accepts Terms of Service)
@@ -30076,6 +30103,11 @@ components:
           type: string
           maxLength: 88
           description: Base64-encoded key-derivation salt; at most 64 bytes decoded
+        key_derivation_alg:
+          type: string
+          enum:
+          - argon2id
+          default: argon2id
     LoginRequest:
       type: object
       description: Send `identifier`, `email`, or both with the same value.
@@ -30158,6 +30190,7 @@ components:
         new_password:
           type: string
           minLength: 12
+          description: The new password, or the auth text beside a credential_descriptor
         wrapped_private_key:
           type: string
           description: Re-wrapped with the selected password-derived key
@@ -30167,9 +30200,16 @@ components:
         key_derivation_alg:
           type: string
           enum:
-          - pbkdf2
           - argon2id
+          - split-auth-wrap-v1
           default: argon2id
+          description: argon2id, or split-auth-wrap-v1 beside a credential_descriptor
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        account_key_generation:
+          type: integer
+          format: int64
+          description: The value read in `credential.account_key_generation`. Required beside a credential_descriptor.
         mfa_code:
           type: string
           description: Required when MFA is enabled. A TOTP code, a backup code, or a WebAuthn inline token minted with purpose `account.password_change`; a token minted for any other purpose is refused as an invalid code.
@@ -30294,11 +30334,11 @@ components:
         encrypted_data:
           type: string
           maxLength: 65536
-          description: Base64-encoded exception document encrypted with the new preferences key
+          description: Base64-encoded exception document encrypted with the new preferences key. Empty keeps a stored document that the client cannot decrypt.
         expected_version:
           type: integer
           minimum: 0
-          description: Currently applied exception version; zero requires that no row exists
+          description: Currently applied exception version. Zero requires that no row exists, and encrypted_data is then not stored.
     ChangePasswordResponse:
       type: object
       required:
@@ -30400,6 +30440,52 @@ components:
         error:
           type: string
           description: Instructs the client to update before changing the password
+    CredentialDescriptor:
+      type: string
+      maxLength: 256
+      description: The split-auth-wrap-v1 descriptor (ADR-0051) in its canonical encoding. It holds the server id, the subject, the generation and the salt. The salt must equal key_derivation_salt.
+    CredentialState:
+      type: object
+      description: What a client needs to build the account's next credential
+      required:
+      - protocol
+      - next_generation
+      - account_key_generation
+      properties:
+        protocol:
+          type: string
+          enum:
+          - legacy
+          - split-auth-wrap-v1
+        descriptor:
+          type: string
+          description: The current descriptor. Absent for a legacy account.
+        next_generation:
+          type: integer
+          format: int64
+        account_key_generation:
+          type: integer
+          format: int64
+          description: 0 when the account does not have exactly one public key. No descriptor can then be written.
+    CredentialConflict:
+      type: object
+      required:
+      - code
+      - error
+      properties:
+        code:
+          type: string
+          enum:
+          - credential_changed
+          - credential_upgrade_required
+          - client_update_required
+          description: >-
+            `credential_changed`: the credential or the account key changed after the client read them; read them
+            again. `credential_upgrade_required`: a legacy account sent a descriptor before its upgrade.
+            `client_update_required`: a split account got a request without a descriptor. A malformed value or
+            descriptor gets a 400 with the code `invalid_credential` instead.
+        error:
+          type: string
     ReplaceKeysRequest:
       type: object
       required:
@@ -30420,9 +30506,19 @@ components:
         key_derivation_alg:
           type: string
           enum:
-          - pbkdf2
           - argon2id
+          - split-auth-wrap-v1
           default: argon2id
+          description: argon2id, or split-auth-wrap-v1 beside a credential_descriptor
+        new_password:
+          type: string
+          description: The new sign-in value (auth text). Sent exactly beside a credential_descriptor.
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        account_key_generation:
+          type: integer
+          format: int64
+          description: The value read in `credential.account_key_generation`. Required beside a credential_descriptor.
         public_key:
           type: string
           format: byte
@@ -31093,9 +31189,16 @@ components:
           description: Base64-encoded AES-GCM encrypted RSA private key
         key_derivation_salt:
           type: string
-          description: Base64-encoded PBKDF2 salt
+          description: Base64-encoded key-derivation salt
         key_version:
           type: integer
+        key_derivation_alg:
+          type: string
+          enum:
+          - pbkdf2
+          - argon2id
+          - split-auth-wrap-v1
+          description: Only an old account still has pbkdf2, and no request may send it.
     AudioQualityTier:
       type: string
       enum:
@@ -33195,6 +33298,7 @@ components:
         new_password:
           type: string
           minLength: 12
+          description: The new password, or the auth text beside a credential_descriptor
         wrapped_private_key:
           type: string
           format: byte
@@ -33203,7 +33307,16 @@ components:
           format: byte
         key_derivation_alg:
           type: string
-          example: argon2id
+          enum:
+          - argon2id
+          - split-auth-wrap-v1
+          description: argon2id, or split-auth-wrap-v1 beside a credential_descriptor
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        account_key_generation:
+          type: integer
+          format: int64
+          description: The value read in `credential.account_key_generation`. Required beside a credential_descriptor.
         recovery_wrapped_private_key:
           type: string
           format: byte
@@ -33234,6 +33347,7 @@ components:
         new_password:
           type: string
           minLength: 12
+          description: The new password, or the auth text beside a credential_descriptor
         wrapped_private_key:
           type: string
           format: byte
@@ -33242,7 +33356,16 @@ components:
           format: byte
         key_derivation_alg:
           type: string
-          example: argon2id
+          enum:
+          - argon2id
+          - split-auth-wrap-v1
+          description: argon2id, or split-auth-wrap-v1 beside a credential_descriptor
+        credential_descriptor:
+          $ref: '#/components/schemas/CredentialDescriptor'
+        account_key_generation:
+          type: integer
+          format: int64
+          description: The value read in `credential.account_key_generation`. Required beside a credential_descriptor.
         public_key:
           type: string
           format: byte
@@ -34062,8 +34185,16 @@ components:
       properties:
         minVersion:
           type: string
-          description: Minimum desktop client version allowed to connect (`CLIENT_MIN_VERSION`). The iOS and Android floors are not reported here.
+          description: Minimum desktop client version allowed to connect (`CLIENT_MIN_VERSION`).
           example: 0.1.50
+        minVersionIos:
+          type: string
+          description: Minimum iOS app version (`CLIENT_MIN_VERSION_IOS`); empty means no minimum. The app reads it before it sends a password.
+          example: 0.1.3
+        minVersionAndroid:
+          type: string
+          description: Minimum Android app version (`CLIENT_MIN_VERSION_ANDROID`); empty means no minimum. The app reads it before it sends a password.
+          example: 0.1.3
         featureFlags:
           type: object
           properties:
@@ -34091,6 +34222,8 @@ components:
           description: Minimum IPC contract version required by the selected remote SPA; absent/zero means no remote SPA. Read together with spaUrl from the same response.
       required:
       - minVersion
+      - minVersionIos
+      - minVersionAndroid
       - featureFlags
       - mediaPlaneUrl
       - turn

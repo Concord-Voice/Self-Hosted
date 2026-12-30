@@ -60,7 +60,7 @@ func TestDescriptorMatchesTheCorpus(t *testing.T) {
 	for _, v := range vectors(t, "descriptor") {
 		t.Run(v.Name, func(t *testing.T) {
 			raw := string(decode(t, text(t, v.Input, "descriptor_b64")))
-			d, err := ParseDescriptor(raw, text(t, v.Input, "authenticated_realm"), 1)
+			d, err := ParseDescriptor(raw, text(t, v.Input, "authenticated_realm"))
 			if v.Expect.Verdict != "accept" {
 				require.ErrorIs(t, err, ErrInvalid)
 				return
@@ -76,29 +76,29 @@ func TestDescriptorMatchesTheCorpus(t *testing.T) {
 func TestParseDescriptorRefusesOtherForms(t *testing.T) {
 	const realm = "11111111-1111-4111-8111-111111111111"
 	good := Descriptor{Realm: realm, Generation: 2, Salt: [16]byte{1}}.String()
-	_, err := ParseDescriptor(good, realm, 2)
+	_, err := ParseDescriptor(good, realm)
 	require.NoError(t, err)
 	longest := Descriptor{Realm: realm, Generation: MaxGeneration}.String()
-	_, err = ParseDescriptor(longest, realm, MaxGeneration)
+	d, err := ParseDescriptor(longest, realm)
 	require.NoError(t, err)
+	require.Equal(t, int64(MaxGeneration), d.Generation)
 
-	for name, tc := range map[string]struct {
-		raw, realm string
-		generation int64
-	}{
-		"empty":                  {"", realm, 2},
-		"not an array":           {`{"a":1}`, realm, 2},
-		"other generation":       {good, realm, 3},
-		"generation past bound":  {strings.Replace(good, ",2,", ",9007199254740992,", 1), realm, MaxGeneration + 1},
-		"generation as a float":  {strings.Replace(good, ",2,", ",2.0,", 1), realm, 2},
-		"realm not a UUID":       {strings.Replace(good, realm, "x", 1), "x", 2},
-		"realm in upper case":    {strings.Replace(good, realm, "AAAAAAAA-1111-4111-8111-111111111111", 1), "AAAAAAAA-1111-4111-8111-111111111111", 2},
-		"escaped character":      {strings.Replace(good, "split", `\u0073plit`, 1), realm, 2},
-		"number for the subject": {`["split-auth-wrap-v1","` + realm + `",1,2,"UFFSU1RVVldYWVpbXF1eXw==",65536,3,4]`, realm, 2},
-		"too long":               {good + strings.Repeat(" ", 256), realm, 2},
+	for name, tc := range map[string]struct{ raw, realm string }{
+		"empty":                  {"", realm},
+		"not an array":           {`{"a":1}`, realm},
+		"generation zero":        {strings.Replace(good, ",2,", ",0,", 1), realm},
+		"generation past bound":  {strings.Replace(good, ",2,", ",9007199254740992,", 1), realm},
+		"generation as a float":  {strings.Replace(good, ",2,", ",2.0,", 1), realm},
+		"realm not a UUID":       {strings.Replace(good, realm, "x", 1), "x"},
+		"realm in upper case":    {strings.Replace(good, realm, "AAAAAAAA-1111-4111-8111-111111111111", 1), "AAAAAAAA-1111-4111-8111-111111111111"},
+		"escaped character":      {strings.Replace(good, "split", `\u0073plit`, 1), realm},
+		"trailing newline":       {good + "\n", realm},
+		"other parallelism":      {strings.Replace(good, ",3,4]", ",3,2]", 1), realm},
+		"number for the subject": {`["split-auth-wrap-v1","` + realm + `",1,2,"UFFSU1RVVldYWVpbXF1eXw==",65536,3,4]`, realm},
+		"too long":               {good + strings.Repeat(" ", 256), realm},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := ParseDescriptor(tc.raw, tc.realm, tc.generation)
+			_, err := ParseDescriptor(tc.raw, tc.realm)
 			require.ErrorIs(t, err, ErrInvalid)
 		})
 	}
@@ -257,7 +257,7 @@ func TestSyntheticValuesAreStableAndSeparate(t *testing.T) {
 	require.NoError(t, err)
 	d := k.SyntheticDescriptor(realm, "a@example.invalid")
 	require.Equal(t, d, k.SyntheticDescriptor(realm, "a@example.invalid"))
-	_, err = ParseDescriptor(d.String(), realm, 1)
+	_, err = ParseDescriptor(d.String(), realm)
 	require.NoError(t, err)
 
 	// Two spellings of one address must differ, as they do for a real account.
