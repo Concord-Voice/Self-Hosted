@@ -2,6 +2,7 @@ package database_test
 
 import (
 	"context"
+	"database/sql"
 	"sync"
 	"testing"
 
@@ -9,9 +10,18 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func usedRealms(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	var realms []string
+	require.NoError(t, db.QueryRow(`SELECT COALESCE(array_agg(realm_id::text ORDER BY realm_id), '{}')
+		FROM authority_realms`).Scan(pq.Array(&realms)))
+	return realms
+}
 
 func TestEnsureServerIdentity(t *testing.T) {
 	ctx := context.Background()
@@ -25,9 +35,13 @@ func TestEnsureServerIdentity(t *testing.T) {
 		require.NotEqual(t, uuid.Nil, first.PublicServiceID)
 		require.NotEqual(t, first.CredentialRealm, first.PublicServiceID)
 		require.Len(t, first.SyntheticKey, 32)
-		again, err := database.EnsureServerIdentity(ctx, db, uuid.NewString())
-		require.NoError(t, err)
-		require.Equal(t, first, again)
+		later := uuid.New()
+		for range 2 {
+			again, err := database.EnsureServerIdentity(ctx, db, later.String())
+			require.NoError(t, err)
+			require.Equal(t, first, again)
+		}
+		require.Equal(t, []string{later.String()}, usedRealms(t, db), "only the authority's realm counts as used")
 	})
 
 	t.Run("the configured authority's realm", func(t *testing.T) {
@@ -39,6 +53,7 @@ func TestEnsureServerIdentity(t *testing.T) {
 		require.Equal(t, realm, id.CredentialRealm)
 		require.NotEqual(t, uuid.Nil, id.PublicServiceID)
 		require.NotEqual(t, id.CredentialRealm, id.PublicServiceID)
+		require.Equal(t, []string{realm.String()}, usedRealms(t, db))
 	})
 
 	t.Run("a malformed realm", func(t *testing.T) {

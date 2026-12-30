@@ -656,6 +656,15 @@ func TestEraseAccount_EmailConfirmationDeliveryFailures(t *testing.T) {
 		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 		assert.JSONEq(t, `{"error":"email confirmation unavailable"}`, w.Body.String())
 	})
+	t.Run("email disabled on this server", func(t *testing.T) {
+		stub := &stubAccountDeleter{emailUnverified: true, emailPrepared: prepared}
+		h := privacy.NewHandler(stub, redistest.Client(t), logger.New("test"))
+		h.SetEmailDisabled(true)
+		c, w := newTestContext(t, "", "email-disabled-user")
+		h.EraseAccount(c)
+		assert.Equal(t, http.StatusNoContent, c.Writer.Status(), w.Body.String())
+		assert.True(t, stub.called, "no confirmation can arrive, so the password and MFA proof is enough")
+	})
 	t.Run("send fails", func(t *testing.T) {
 		stub := &stubAccountDeleter{emailUnverified: true, emailPrepared: prepared}
 		h := privacy.NewHandler(stub, redistest.Client(t), logger.New("test"))
