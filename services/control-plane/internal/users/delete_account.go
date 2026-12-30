@@ -357,11 +357,12 @@ func (s *AccountService) refundBusyErasure(ctx context.Context, err error, charg
 	}
 }
 
-// EmailVerified is an advisory branch selector. The authoritative unverified
-// preparation re-reads the value inside its proof transaction.
+// EmailVerified reports whether erasure needs no email confirmation: the address
+// is verified, or the account has none. It is an advisory branch selector. The
+// authoritative unverified preparation re-reads the value inside its proof transaction.
 func (s *AccountService) EmailVerified(ctx context.Context, userID string) (bool, error) {
 	var verified bool
-	if err := s.db.QueryRowContext(ctx, `SELECT email_verified FROM users WHERE id = $1`, userID).Scan(&verified); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT email_verified OR email IS NULL FROM users WHERE id = $1`, userID).Scan(&verified); err != nil {
 		return false, fmt.Errorf("read erasure email verification: %w", err)
 	}
 	return verified, nil

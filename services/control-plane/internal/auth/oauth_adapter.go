@@ -52,6 +52,7 @@ type SSOIdentityLink struct {
 }
 
 type ssoMintUserState struct {
+	noEmail         bool
 	emailVerified   bool
 	credentialEpoch sql.NullString
 }
@@ -167,7 +168,9 @@ func (h *Handler) IssueAccessAndRefreshTx(ctx context.Context, tx *sql.Tx, userI
 		return "", "", "", err
 	}
 	tokenID := uuid.New().String()
-	prepared, err := prepareFamilyAccessTx(ctx, tx, family, tokenID, userState.emailVerified, tier, true)
+	prepared, err := prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
+		sid: tokenID, emailVerified: userState.emailVerified, noEmail: userState.noEmail, tier: tier, primaryAuth: true,
+	})
 	if err != nil {
 		return "", "", "", err
 	}
@@ -239,7 +242,9 @@ func (h *Handler) issueAccessAndRefresh(ctx context.Context, userID string, expe
 
 	// tokenID first so the access token carries it as the sid claim (#2201).
 	tokenID := uuid.New().String()
-	prepared, err := prepareFamilyAccessTx(ctx, tx, family, tokenID, userState.emailVerified, tier, true)
+	prepared, err := prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
+		sid: tokenID, emailVerified: userState.emailVerified, noEmail: userState.noEmail, tier: tier, primaryAuth: true,
+	})
 	if err != nil {
 		return "", "", "", err
 	}
@@ -283,8 +288,8 @@ func (h *Handler) lockSSOMintUser(ctx context.Context, tx *sql.Tx, userID string
 	var disabled, passwordDisabled bool
 	var methods, recoveryOnly []string
 	if err := tx.QueryRowContext(ctx,
-		`SELECT email_verified, disabled, credential_epoch, password_login_disabled, mfa_methods, recovery_only_methods FROM users WHERE id = $1`, userID,
-	).Scan(&state.emailVerified, &disabled, &state.credentialEpoch, &passwordDisabled, pq.Array(&methods), pq.Array(&recoveryOnly)); err != nil {
+		`SELECT email_verified, COALESCE(email, '') = '', disabled, credential_epoch, password_login_disabled, mfa_methods, recovery_only_methods FROM users WHERE id = $1`, userID,
+	).Scan(&state.emailVerified, &state.noEmail, &disabled, &state.credentialEpoch, &passwordDisabled, pq.Array(&methods), pq.Array(&recoveryOnly)); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ssoMintUserState{}, fmt.Errorf("user %s not found", userID)
 		}
