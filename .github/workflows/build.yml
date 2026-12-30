@@ -837,7 +837,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: services/control-plane/go.mod
-          cache-dependency-path: services/control-plane/go.sum
+          # Keeps other jobs' build output out of the cache saved below.
+          cache: false
 
       - name: Install golangci-lint (rev from .pre-commit-config.yaml)
         run: |
@@ -882,6 +883,7 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/.cache/golangci-lint
+            ~/go/pkg/mod
           key: golangci-lint-${{ runner.os }}-${{ hashFiles('services/control-plane/go.sum') }}-${{ github.sha }}
 
   # ─── Media Plane (Node/TypeScript) ───────────────────────────────────

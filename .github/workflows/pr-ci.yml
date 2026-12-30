@@ -277,16 +277,21 @@ jobs:
   # golangci-lint-action: it is how pre-commit's `language: golang` hook builds
   # the same rev, it adds no third-party action, and the module proxy + sumdb
   # make a version pin supply-chain-equivalent to a SHA pin (govulncheck.yml).
-  # Whole module, never --new-from-*: `golangci-lint run ./...` is 0 issues on
-  # main, so any finding is one this PR introduced or a rev bump surfaced.
+  # Whole module (split over two shards), never --new-from-*: main has 0
+  # issues, so any finding is one this PR introduced or a rev bump surfaced.
   golangci-lint:
-    name: golangci-lint
+    name: golangci-lint (shard ${{ matrix.shard }})
     needs: [ioc, detect-changes]
     if: ${{ !inputs.enforcement-only && needs.detect-changes.outputs.go-lint == 'true' }}
     # The job limit leaves room for tool installation on top of the 15m lint
     # timeout below.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      # Let both shards report, so findings in one do not hide the other's.
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
     permissions:
       contents: read
     steps:
@@ -297,7 +302,9 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: services/control-plane/go.mod
-          cache-dependency-path: services/control-plane/go.sum
+          # The restore below brings the modules and build cache. setup-go's
+          # shared entry is whatever job saved it first, up to 2.3 GB.
+          cache: false
 
       # The cache main's nightly saves for this job (build.yml,
       # golangci-lint-cache), from the same runner type. Restore only.
@@ -309,6 +316,7 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/.cache/golangci-lint
+            ~/go/pkg/mod
           key: golangci-lint-${{ runner.os }}-${{ hashFiles('services/control-plane/go.sum') }}
           restore-keys: |
             golangci-lint-${{ runner.os }}-${{ hashFiles('services/control-plane/go.sum') }}-
@@ -329,7 +337,7 @@ jobs:
           echo "golangci-lint ${VERSION}"
           go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${VERSION}"
 
-      - name: Lint (whole module)
+      - name: Lint (half of the packages)
         working-directory: services/control-plane
         # Loading packages, not linting, is most of this job: golangci-lint
         # reads type data from `go list -export -test`, which compiles about
@@ -341,7 +349,14 @@ jobs:
         # build cache key, so a mismatch makes the restored cache useless.
         env:
           GOFLAGS: "'-gcflags=all=-N -l -dwarf=false'"
-        run: golangci-lint run --timeout=15m ./...
+          SHARD: ${{ matrix.shard }}
+        # Every second package of `go list ./...`, so each package, new ones
+        # included, is linted by exactly one shard. go list writes to a file
+        # so that its failure stops the step.
+        run: |
+          go list -f '{{.Dir}}' ./... > "$RUNNER_TEMP/packages"
+          mapfile -t dirs < <(awk -v shard="$SHARD" 'NR % 2 == shard' "$RUNNER_TEMP/packages")
+          golangci-lint run --timeout=15m "${dirs[@]}"
 
   # Trivy CVE scan of the built service images (container-image-scan.yml).
   # `needs: ioc` is load-bearing for the same reason as native-audiocap: the
