@@ -40,30 +40,30 @@ func TestKeyRevocationMessages(t *testing.T) {
 
 func TestKeyRevocationBroadcasterQueuesOnlyValidRotations(t *testing.T) {
 	hub := newMinimalHub()
-	serverID := uuid.New()
-	client := newTestClient(hub, uuid.New())
-	hub.clients[client.ID] = client
-	hub.serverSubscriptions[serverID] = map[uuid.UUID]bool{client.ID: true}
+	serverID, channelID, removedID := uuid.New(), uuid.New(), uuid.New()
 
 	KeyRevocationBroadcaster(hub)(keyrotation.Rotation{
-		ServerID: serverID.String(), ChannelID: "channel", RevokedEpoch: 1,
-		SuccessorEpoch: 2, Reason: "test",
+		ServerID: serverID.String(), ChannelID: channelID.String(), RevokedEpoch: 1,
+		SuccessorEpoch: 2, Reason: "test", RemovedUserID: removedID.String(),
 	})
 	select {
-	case queued := <-hub.serverBroadcast:
+	case queued := <-hub.serverVoiceBroadcast:
 		assert.Equal(t, serverID, queued.ServerID)
+		assert.Equal(t, channelID, queued.ChannelID)
 		assert.Equal(t, "key_revocation", queued.Data.Type)
+		assert.True(t, queued.serverSubscribersOnly)
+		assert.Contains(t, queued.exemptUserIDs, removedID)
 	default:
-		t.Fatal("expected valid rotation to be queued")
+		t.Fatal("expected valid rotation to be queued on serverVoiceBroadcast")
 	}
 
 	KeyRevocationBroadcaster(hub)(keyrotation.Rotation{ServerID: "not-a-uuid"})
-	assert.Empty(t, hub.serverBroadcast)
+	assert.Empty(t, hub.serverVoiceBroadcast)
 	KeyRevocationBroadcaster(nil)(keyrotation.Rotation{ServerID: serverID.String()})
 }
 
 func TestKeyRevocationContextBroadcaster(t *testing.T) {
-	serverID := uuid.New()
+	serverID, channelID, viewerID := uuid.New(), uuid.New(), uuid.New()
 	hub := newMinimalHub()
 
 	assert.ErrorIs(t, KeyRevocationContextBroadcaster(nil)(context.Background(), keyrotation.Rotation{}), errKeyRevocationBroadcastUnavailable)
@@ -73,16 +73,27 @@ func TestKeyRevocationContextBroadcaster(t *testing.T) {
 	assert.Contains(t, parseErr.Error(), "parse key revocation server id")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	assert.ErrorIs(t, KeyRevocationContextBroadcaster(hub)(ctx, keyrotation.Rotation{ServerID: serverID.String()}), errKeyRevocationBroadcastUnavailable)
+	assert.ErrorIs(t, KeyRevocationContextBroadcaster(hub)(ctx, keyrotation.Rotation{
+		ServerID: serverID.String(), ChannelID: channelID.String(),
+	}), errKeyRevocationBroadcastUnavailable)
 
-	client := newTestClient(hub, uuid.New())
-	hub.clients[client.ID] = client
-	hub.serverSubscriptions[serverID] = map[uuid.UUID]bool{client.ID: true}
 	require.NoError(t, KeyRevocationContextBroadcaster(hub)(context.Background(), keyrotation.Rotation{
-		ServerID: serverID.String(), ChannelID: "channel", RevokedEpoch: 3,
+		ServerID: serverID.String(), ChannelID: channelID.String(), RevokedEpoch: 3,
 		SuccessorEpoch: 4, Reason: "test",
 	}))
-	queued := <-hub.serverBroadcast
-	hub.handleServerBroadcast(queued)
-	assert.Len(t, client.Send, 1)
+	queued := <-hub.serverVoiceBroadcast
+	assert.Equal(t, "key_revocation", queued.Data.Type)
+	assert.True(t, queued.RequireChannelViewAuth)
+	assert.True(t, queued.serverSubscribersOnly)
+
+	// Deleted channel uses snapshot mode.
+	require.NoError(t, KeyRevocationContextBroadcaster(hub)(context.Background(), keyrotation.Rotation{
+		ServerID:              serverID.String(),
+		DeletedChannelIDs:     []string{channelID.String()},
+		DeletedChannelViewers: map[string][]string{channelID.String(): {viewerID.String()}},
+	}))
+	deleted := <-hub.serverVoiceBroadcast
+	assert.Equal(t, "channel_deleted", deleted.Data.Type)
+	assert.True(t, deleted.snapshotMode)
+	assert.Contains(t, deleted.snapshotViewerIDs, viewerID)
 }

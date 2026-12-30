@@ -225,11 +225,7 @@ describe("App", () => {
   });
 
   it("selects enrollment only for the fixed enrollment path", async () => {
-    history.replaceState(
-      null,
-      "",
-      "/admin/enroll?username=operator&token=secret",
-    );
+    history.replaceState(null, "", "/admin/enroll");
 
     render(<App />);
 
@@ -239,11 +235,7 @@ describe("App", () => {
   });
 
   it("requires a fresh session probe after enrollment instead of trusting local state", async () => {
-    history.replaceState(
-      null,
-      "",
-      "/admin/enroll?username=operator&token=enroll-secret",
-    );
+    history.replaceState(null, "", "/admin/enroll");
     vi.spyOn(navigator.credentials, "create").mockResolvedValue(
       attestationCredential(),
     );
@@ -261,6 +253,11 @@ describe("App", () => {
     const navigate = vi.fn();
 
     render(<App navigate={navigate} />);
+    await userEvent.type(screen.getByLabelText("Username"), "operator");
+    await userEvent.type(
+      screen.getByLabelText("Enrollment token"),
+      "enroll-secret",
+    );
     await userEvent.type(screen.getByLabelText("Password"), "correct horse");
     await userEvent.type(
       screen.getByLabelText("Credential name"),

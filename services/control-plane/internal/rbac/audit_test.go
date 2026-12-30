@@ -93,7 +93,8 @@ func TestAuditMirrorRegisteredActionsHaveExactEvents(t *testing.T) {
 		"channel_override_created", "channel_override_updated", "channel_override_deleted", "channel_override_administrator_revoked",
 		"category_override_created", "category_override_updated", "category_override_deleted", "channel_sync_updated",
 		"channel_updated", "channel_deleted", "channel_expiration_updated",
-		"member_timed_out", "member_timeout_removed", "member_banned", "member_updated", "member_removed", "member_unbanned",
+		"member_timed_out", "member_timeout_removed", "member_banned", "member_updated", "member_removed", "member_left", "member_unbanned",
+		"member_server_muted", "member_server_unmuted", "member_server_deafened", "member_server_undeafened",
 		"ownership_transfer_initiated", "ownership_transfer_cancelled", "ownership_transfer_reversed", "ownership_transferred", "voice_member_moved",
 		"voice_moderation_any_rank",
 	}
@@ -305,4 +306,23 @@ func TestAuditLogIsolatedPerServer(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, entries2, 1)
 	assert.Equal(t, "action_b", entries2[0].Action)
+}
+
+func TestAuditMetadataForStorageKeepsPermissionDecimalStrings(t *testing.T) {
+	audit, ts := setupAudit(t)
+	ctx := context.Background()
+	owner := ts.CreateTestUser(t, "auditpermstr")
+	serverID := ts.CreateTestServer(t, owner.ID, "Audit Perm String")
+
+	const highBit = rbac.Permission(1<<55 | 3)
+	require.NoError(t, audit.Log(ctx, serverID, &owner.ID, "role_created", "role", nil, map[string]interface{}{
+		"permissions": highBit,
+		"note":        "ok\x00clean",
+	}))
+
+	entries, err := audit.GetAuditLog(ctx, serverID, 10, 0)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "36028797018963971", entries[0].Metadata["permissions"])
+	assert.Equal(t, "okclean", entries[0].Metadata["note"])
 }

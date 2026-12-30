@@ -16,6 +16,7 @@ import (
 	"github.com/lib/pq"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/age"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 )
 
@@ -443,7 +444,7 @@ func (h *Handler) setPendingServerViews(ctx context.Context, views map[string]bo
 		return
 	}
 	for _, target := range serverTargets {
-		views[target.channelID] = perms[target.channelID].Has(target.viewPerm) && (!target.isNSFW || nsfwAllowed)
+		views[target.channelID] = rbac.CanViewChannel(perms[target.channelID], target.channelType) && (!target.isNSFW || nsfwAllowed)
 	}
 }
 
@@ -468,7 +469,7 @@ func (h *Handler) readPendingChannelTargets(ctx context.Context, userID string, 
 		if err := rows.Scan(&target.channelID, &target.serverID, &channelType, &target.isNSFW); err != nil {
 			return nil, fmt.Errorf("scan pending key request channel: %w", err)
 		}
-		target.viewPerm = viewPermForType(channelType)
+		target.channelType = channelType
 		targets[target.serverID] = append(targets[target.serverID], target)
 	}
 	if err := rows.Err(); err != nil {

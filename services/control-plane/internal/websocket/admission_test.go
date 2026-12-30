@@ -168,7 +168,8 @@ func TestHandleWebSocketAdmissionPerUser(t *testing.T) {
 				if attempt%2 == 0 {
 					token = admissionUppercaseJWT(t, access)
 				}
-				path := wsTokenPath + token
+				path := wsPath
+				headers := bearerHeaders(token)
 				if authPath == "ticket" {
 					ticket := admissionMintTicket(t, db, rc, access)
 					if attempt%2 == 0 {
@@ -188,8 +189,9 @@ func TestHandleWebSocketAdmissionPerUser(t *testing.T) {
 						require.NoError(t, rc.SetArgs(context.Background(), wsTicketKeyPfx+ticket, strings.Join(parts, ":"), redis.SetArgs{KeepTTL: true}).Err())
 					}
 					path = wsTicketPath + ticket
+					headers = nil
 				}
-				conn, response, err := gorillaWS.DefaultDialer.Dial("ws"+server.URL[4:]+path, nil)
+				conn, response, err := gorillaWS.DefaultDialer.Dial("ws"+server.URL[4:]+path, headers)
 				if conn != nil {
 					t.Cleanup(func() { _ = conn.Close() })
 				}
@@ -400,7 +402,8 @@ func TestHandleWebSocketAdmissionBeforeLookupAndUpgrade(t *testing.T) {
 			handler := NewHandler(hub, observedDB, rc, testJWTSecret, nil, nil, nil)
 			response := httptest.NewRecorder()
 			ctx, _ := gin.CreateTestContext(response)
-			ctx.Request = httptest.NewRequest(http.MethodGet, wsTokenPath+access.token, nil)
+			ctx.Request = httptest.NewRequest(http.MethodGet, wsPath, nil)
+			ctx.Request.Header = bearerHeaders(access.token)
 			handler.HandleWebSocket(ctx)
 			require.Equal(t, http.StatusTooManyRequests, response.Code)
 			require.JSONEq(t, `{"error":"WebSocket connection limit reached"}`, response.Body.String())
@@ -412,7 +415,8 @@ func TestHandleWebSocketAdmissionBeforeLookupAndUpgrade(t *testing.T) {
 			}
 			control := httptest.NewRecorder()
 			controlCtx, _ := gin.CreateTestContext(control)
-			controlCtx.Request = httptest.NewRequest(http.MethodGet, wsTokenPath+access.token, nil)
+			controlCtx.Request = httptest.NewRequest(http.MethodGet, wsPath, nil)
+			controlCtx.Request.Header = bearerHeaders(access.token)
 			handler.HandleWebSocket(controlCtx)
 			require.Equal(t, http.StatusBadRequest, control.Code, "uncapped valid authority must reach the malformed upgrader")
 			require.EqualValues(t, 1, profile.reads.Load(), "the profile hook must observe the uncapped control")
@@ -431,7 +435,8 @@ func TestHandleWebSocketAdmissionUpgradeFailureReleases(t *testing.T) {
 	for range maxConnectionsPerUser + 1 {
 		response := httptest.NewRecorder()
 		ctx, _ := gin.CreateTestContext(response)
-		ctx.Request = httptest.NewRequest(http.MethodGet, wsTokenPath+access.token, nil)
+		ctx.Request = httptest.NewRequest(http.MethodGet, wsPath, nil)
+		ctx.Request.Header = bearerHeaders(access.token)
 		handler.HandleWebSocket(ctx)
 		require.Equal(t, http.StatusBadRequest, response.Code, "malformed upgrades must not fill the quota")
 		require.Zero(t, hub.admittedConnections)
@@ -465,14 +470,15 @@ func TestHandleWebSocketAdmissionPendingShutdown(t *testing.T) {
 	})
 	userID := presenceTestUser(t, db)
 	access := admissionCanonicalAccess(t, db, userID)
-	url := "ws" + server.URL[4:] + wsTokenPath + access.token
+	url := "ws" + server.URL[4:] + wsPath
+	headers := bearerHeaders(access.token)
 	// No Run goroutine: every successful upgrade is still awaiting registration.
 	for range maxConnectionsPerUser {
-		conn, _, err := gorillaWS.DefaultDialer.Dial(url, nil)
+		conn, _, err := gorillaWS.DefaultDialer.Dial(url, headers)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = conn.Close() })
 	}
-	conn, response, err := gorillaWS.DefaultDialer.Dial(url, nil)
+	conn, response, err := gorillaWS.DefaultDialer.Dial(url, headers)
 	if conn != nil {
 		t.Cleanup(func() { _ = conn.Close() })
 	}
@@ -490,7 +496,7 @@ func TestHandleWebSocketAdmissionPendingShutdown(t *testing.T) {
 		defer hub.admissionMu.Unlock()
 		return hub.admittedConnectionsByUser[userID] == maxConnectionsPerUser-1
 	}, 5*time.Second, time.Millisecond, "request cancellation must free a pending slot without hub shutdown")
-	conn, _, err = gorillaWS.DefaultDialer.Dial(url, nil)
+	conn, _, err = gorillaWS.DefaultDialer.Dial(url, headers)
 	require.NoError(t, err, "a canceled request must make room for a replacement")
 	t.Cleanup(func() { _ = conn.Close() })
 	require.NoError(t, conn.Close(), "simulate a peer disappearing after upgrade")
@@ -500,7 +506,7 @@ func TestHandleWebSocketAdmissionPendingShutdown(t *testing.T) {
 		return hub.admittedConnections == 0
 	}, pendingRegistrationTimeout+5*time.Second, 10*time.Millisecond,
 		"server timeout must release pending registrations after a hijacked peer disconnects")
-	conn, _, err = gorillaWS.DefaultDialer.Dial(url, nil)
+	conn, _, err = gorillaWS.DefaultDialer.Dial(url, headers)
 	require.NoError(t, err, "expired pending registrations must make room for a replacement")
 	t.Cleanup(func() { _ = conn.Close() })
 	stop()

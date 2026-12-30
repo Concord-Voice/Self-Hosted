@@ -33,6 +33,8 @@ const (
 	// FileUploaderIDHeader carries a candidate uploader UUID from media_files.
 	// It never authenticates a decrypt context on its own.
 	FileUploaderIDHeader = "X-File-Uploader-ID"
+	// FileUploaderDisplayHeader describes how to display a departed uploader.
+	FileUploaderDisplayHeader = "X-File-Uploader-Display"
 	// FileScopeHeader carries a candidate channel or DM scope kind from media_files.
 	FileScopeHeader = "X-File-Scope"
 	// FileScopeIDHeader carries that candidate channel or DM scope UUID.
@@ -84,15 +86,17 @@ func isOriginAllowed(origin string, allowedOrigins []string) bool {
 func setCORSHeaders(c *gin.Context, origin string) {
 	c.Writer.Header().Set("Access-Control-Allow-Origin", origin)
 	c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
-	c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-Refresh-Token, X-Session-ID, X-Machine-Id, X-Device-Name, X-Request-ID, X-Attestation-Token, "+ClientVersionHeader+", "+ClientPlatformHeader+", X-Concord-SSO-Client-Binding")
+	c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-Refresh-Token, X-Session-ID, X-Machine-Id, X-Device-Name, X-Request-ID, X-Attestation-Token, If-None-Match, "+ClientVersionHeader+", "+ClientPlatformHeader+", X-Concord-SSO-Client-Binding")
 	// All attachment headers are exposed: a cross-origin renderer (the remote
 	// SPA mode) cannot READ a response header that is not on this list, and each
 	// carries metadata that only exists here because the body is ciphertext.
+	// ETag is exposed so cross-origin clients can send If-None-Match on Tier-1
+	// identity media revalidation requests.
 	c.Writer.Header().Set("Access-Control-Expose-Headers",
 		SessionIssuedHeader+", "+SessionIDHeader+", "+RateLimitResetHeader+", "+
 			RateLimitLimitHeader+", "+RetryAfterHeader+", "+FileMimeTypeHeader+", "+
-			FileKeyVersionHeader+", "+FileE2EEFormatHeader+", "+FileUploaderIDHeader+", "+
-			FileScopeHeader+", "+FileScopeIDHeader)
+			FileKeyVersionHeader+", "+FileE2EEFormatHeader+", "+FileUploaderIDHeader+", "+FileUploaderDisplayHeader+", "+
+			FileScopeHeader+", "+FileScopeIDHeader+", ETag")
 	c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 	c.Writer.Header().Set("Access-Control-Max-Age", "86400")
 }

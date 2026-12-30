@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -243,6 +244,41 @@ func TestVerifyFailsClosedWhenItCannotReadTheReuseOrLockoutGuard(t *testing.T) {
 
 			require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
 			require.False(t, completer.called, "an unreadable guard must never let a login through")
+		})
+	}
+
+}
+
+func TestGetLoginMethodsRecoveryOnlyFallbackRespectsEmailAvailability(t *testing.T) {
+	for _, primary := range []bool{false, true} {
+		name := "non-primary"
+		if primary {
+			name = "primary"
+		}
+		t.Run(name+" recovery-only fallback respects email delivery", func(t *testing.T) {
+			read := func(methods, restricted string, configured bool) ([]string, error) {
+				t.Helper()
+				h := NewHandler(fakeMFADB(t, &mfaEventDB{mfaMethods: methods, recoveryOnly: restricted}), nil, logger.New("test"), nil, "test", nil, "development")
+				if configured {
+					h.SetEmailService(email.NewService(&config.Config{Environment: "development", SMTPHost: "127.0.0.1", SMTPPort: 1, SMTPFrom: "noreply@example.test"}, logger.New("test")))
+				}
+				if primary {
+					return h.GetPrimaryLoginMethods(context.Background(), enrollUser)
+				}
+				return h.GetLoginMethods(context.Background(), enrollUser)
+			}
+
+			methods, err := read("{email}", "{email}", false)
+			require.ErrorIs(t, err, auth.ErrMFAProofUnavailable)
+			require.Nil(t, methods)
+
+			methods, err = read("{email,totp}", "{email,totp}", false)
+			require.NoError(t, err)
+			require.Equal(t, []string{"totp"}, methods)
+
+			methods, err = read("{email}", "{email}", true)
+			require.NoError(t, err)
+			require.Equal(t, []string{"email"}, methods)
 		})
 	}
 }
@@ -626,7 +662,7 @@ type emailSend struct {
 
 func newEmailSend(t *testing.T, environment string, extra ...scriptedAnswer) *emailSend {
 	t.Helper()
-	answers := append(extra, scriptedAnswer{match: "SELECT email FROM users", values: []driver.Value{"email-fixture@example.test"}})
+	answers := append(extra, scriptedAnswer{match: "SELECT email_mfa_enabled, email_mfa_target_id::text, email FROM users", values: []driver.Value{false, nil, "email-fixture@example.test"}})
 	h, redisClient := scriptedHandler(t, &mfaEventDB{}, environment, answers...)
 	token, jti := loginChallenge(t, h)
 	require.NoError(t, redisClient.Set(context.Background(), fmt.Sprintf(redisKeyEmailSmsEnabledEmail, enrollUser), "1", 0).Err())
@@ -678,17 +714,41 @@ func TestSendEmailMFACodeSendsNothingWhenTheSendLimitIsUnreachable(t *testing.T)
 	require.False(t, e.exists(t, "mfa_email_login:"+e.jti), "no code may be issued past an unreachable limit")
 }
 
-// Without email delivery the development fallback logs the code. Anything but
-// an explicit development or test environment must refuse instead, including
-// an unrecognised one.
-func TestSendEmailMFACodeRefusesOutsideDevelopmentWithoutEmailDelivery(t *testing.T) {
-	for _, environment := range []string{"production", "staging", ""} {
-		t.Run(fmt.Sprintf("%q", environment), func(t *testing.T) {
-			e := newEmailSend(t, environment)
+// Email login may use its isolated no-delivery fixture only in the explicit
+// test environment. A nil service and an unconfigured service are both unable
+// to deliver; neither may claim a send slot or store a code elsewhere.
+func TestSendEmailMFACodeRequiresSMTPOutsideTestFixture(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		environment string
+		service     bool
+		want        int
+	}{
+		{name: "test nil service", environment: "test", want: http.StatusOK},
+		{name: "test unconfigured service", environment: "test", service: true, want: http.StatusOK},
+		{name: "development nil service", environment: "development", want: http.StatusInternalServerError},
+		{name: "development unconfigured service", environment: "development", service: true, want: http.StatusInternalServerError},
+		{name: "staging nil service", environment: "staging", want: http.StatusInternalServerError},
+		{name: "staging unconfigured service", environment: "staging", service: true, want: http.StatusInternalServerError},
+		{name: "production nil service", environment: "production", want: http.StatusInternalServerError},
+		{name: "production unconfigured service", environment: "production", service: true, want: http.StatusInternalServerError},
+		{name: "unknown nil service", environment: "", want: http.StatusInternalServerError},
+		{name: "unknown unconfigured service", environment: "", service: true, want: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEmailSend(t, tc.environment)
+			if tc.service {
+				e.h.SetEmailService(loggingEmailService(tc.environment))
+			}
 
 			response := e.send()
 
-			require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+			require.Equal(t, tc.want, response.Code, response.Body.String())
+			if tc.want == http.StatusOK {
+				require.True(t, e.exists(t, "mfa_email_login:"+e.jti))
+				require.True(t, e.exists(t, "mfa_email_sent:"+e.jti))
+				return
+			}
 			require.Contains(t, response.Body.String(), errMsgEmailNotConfigured)
 			require.False(t, e.exists(t, "mfa_email_login:"+e.jti))
 			require.False(t, e.exists(t, "mfa_email_sent:"+e.jti))
@@ -782,37 +842,6 @@ func TestSendEmailSmsSetupEmailDiscardsOnlyItsOwnCode(t *testing.T) {
 
 			require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
 			require.Equal(t, tc.kept, mini.Exists(key))
-		})
-	}
-}
-
-// The email service logs codes whenever SMTP is unset, whatever the
-// environment. A service that exists is therefore not one that delivers, and
-// outside development a code must not go to it (security review, #3460).
-func TestSendEmailMFACodeRefusesAnEmailServiceThatOnlyLogs(t *testing.T) {
-	for _, tc := range []struct {
-		environment string
-		refused     bool
-	}{
-		{environment: "staging", refused: true},
-		{environment: "production", refused: true},
-		{environment: "", refused: true},
-		{environment: "development", refused: false},
-	} {
-		t.Run(fmt.Sprintf("%q", tc.environment), func(t *testing.T) {
-			e := newEmailSend(t, tc.environment)
-			e.h.SetEmailService(loggingEmailService(tc.environment))
-
-			response := e.send()
-
-			if !tc.refused {
-				require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-				return
-			}
-			require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
-			require.Contains(t, response.Body.String(), errMsgEmailNotConfigured)
-			require.False(t, e.exists(t, "mfa_email_login:"+e.jti), "no code may exist that only a log holds")
-			require.False(t, e.exists(t, "mfa_email_sent:"+e.jti))
 		})
 	}
 }
@@ -1475,7 +1504,7 @@ func TestWebAuthnVerifyInlineBeginFailsWhenItCannotBuildTheUser(t *testing.T) {
 func TestWebAuthnVerifyInlineBeginFailsWhenItCannotStoreTheSession(t *testing.T) {
 	h, redisClient := scriptedHandler(t, &mfaEventDB{}, "test",
 		scriptedAnswer{match: "SELECT credential_id, public_key", values: []driver.Value{
-			[]byte("cred-id"), []byte("pub-key"), []byte("aaguid"), int64(0), []byte("{usb}"),
+			[]byte("cred-id"), []byte("pub-key"), []byte("aaguid"), int64(0), []byte("{usb}"), false, false,
 		}})
 	h.webauthn, _ = NewWebAuthnService("webauthn.io", "test", []string{"https://webauthn.io"})
 	redisClient.AddHook(failKeyHook{name: "set", prefix: "mfa_inline_purpose_session:"})
@@ -1529,7 +1558,7 @@ func TestWebAuthnVerifyInlineFinishRefusesAMalformedAssertion(t *testing.T) {
 func TestBeginWebAuthnLoginFailsWhenItCannotStoreTheSession(t *testing.T) {
 	h, redisClient := scriptedHandler(t, &mfaEventDB{}, "test",
 		scriptedAnswer{match: "SELECT credential_id, public_key", values: []driver.Value{
-			[]byte("cred-id"), []byte("pub-key"), []byte("aaguid"), int64(0), []byte("{usb}"),
+			[]byte("cred-id"), []byte("pub-key"), []byte("aaguid"), int64(0), []byte("{usb}"), false, false,
 		}})
 	h.webauthn, _ = NewWebAuthnService("webauthn.io", "test", []string{"https://webauthn.io"})
 	redisClient.AddHook(failKeyHook{name: "set", prefix: "mfa_webauthn_session:"})
@@ -1558,7 +1587,7 @@ func TestTOTPSetupFailsWhenItCannotCheckExistingEnrollment(t *testing.T) {
 func TestTOTPSetupFailsWhenItCannotReadTheAccountEmail(t *testing.T) {
 	h, _ := scriptedHandler(t, &mfaEventDB{passwordHash: correctPasswordHash(t)}, "test",
 		scriptedAnswer{match: "SELECT confirmed FROM user_mfa_totp", noRows: true},
-		scriptedAnswer{match: "SELECT email FROM users", err: errReadFailed})
+		scriptedAnswer{match: "SELECT email, username FROM users", err: errReadFailed})
 	c, response := enrollRequest("/api/v1/auth/mfa/totp/setup", `{"password":"correct"}`, "session-a")
 
 	h.TOTPSetup(c)
@@ -1570,7 +1599,7 @@ func TestTOTPSetupFailsWhenItCannotReadTheAccountEmail(t *testing.T) {
 func TestTOTPSetupFailsWhenItCannotStoreTheSecret(t *testing.T) {
 	h, _ := scriptedHandler(t, &mfaEventDB{passwordHash: correctPasswordHash(t), failFirstExec: true}, "test",
 		scriptedAnswer{match: "SELECT confirmed FROM user_mfa_totp", noRows: true},
-		scriptedAnswer{match: "SELECT email FROM users", values: []driver.Value{"fixture@example.test"}})
+		scriptedAnswer{match: "SELECT email, username FROM users", values: []driver.Value{"fixture@example.test", "user-fixture"}})
 	h.keyring = testKeyring(t)
 	c, response := enrollRequest("/api/v1/auth/mfa/totp/setup", `{"password":"correct"}`, "session-a")
 
@@ -1672,16 +1701,30 @@ func TestTOTPVerifySetupSucceedsDespiteBestEffortRedisFailures(t *testing.T) {
 // that cannot be written must fail the request rather than silently omit the
 // limit.
 func TestTOTPVerifySetupFailsWhenTheFailedAttemptCannotBeCounted(t *testing.T) {
-	h, redisClient := scriptedHandler(t, &mfaEventDB{}, "test",
-		scriptedAnswer{match: "key_version, enabled FROM user_mfa_totp", values: []driver.Value{[]byte("x"), []byte("y"), int64(1), false}})
-	h.keyring = testKeyring(t)
-	redisClient.AddHook(failKeyHook{name: "incr", prefix: "mfa_setup_attempts:"})
-	c, response := enrollRequest("/api/v1/auth/mfa/totp/verify-setup", `{"code":"000000"}`, "session-a")
+	fx := newRealTOTPFixture(t)
+	for _, which := range []string{"right", "wrong"} {
+		t.Run(which, func(t *testing.T) {
+			state := &mfaEventDB{}
+			h, redisClient := scriptedHandlerFull(t, state, "test", fx.keyring,
+				[]scriptedAnswer{{match: "key_version, enabled FROM user_mfa_totp", values: []driver.Value{fx.secretEnc, fx.secretNonce, int64(fx.keyVersion), false}}},
+				nil)
+			hook, hits := sfFault("evalsha|eval", "mfa_setup_attempts:")
+			redisClient.AddHook(hook)
+			code := fx.code
+			if which == "wrong" {
+				code = fx.wrongCode(t)
+			}
+			c, response := enrollRequest("/api/v1/auth/mfa/totp/verify-setup", fmt.Sprintf(`{"code":%q}`, code), "session-a")
 
-	h.TOTPVerifySetup(c)
+			h.TOTPVerifySetup(c)
 
-	require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
-	require.NotContains(t, response.Body.String(), "Invalid code", "a request that never learned whether the count was written must not judge the code")
+			sfRequireFired(t, hits)
+			require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+			require.Contains(t, response.Body.String(), errMsgMFAVerificationUnavailable)
+			require.NotContains(t, response.Body.String(), "Invalid code", "a request that never learned whether the count was written must not judge the code")
+			require.Zero(t, state.execCalls, "an uncounted attempt must never activate TOTP")
+		})
+	}
 }
 
 // ── TOTPConfirmSetup ─────────────────────────────────────────────────────────
@@ -1793,17 +1836,23 @@ func TestReadEmailSmsEnabledFailsWhenTheSMSFlagCannotBeRead(t *testing.T) {
 
 // The attempt-count reset after a verified challenge is best-effort: a Redis
 // failure resetting it must not stop a login that already succeeded.
-func TestCompleteVerifiedChallengeLogsWhenTheAttemptCountCannotBeReset(t *testing.T) {
-	var buf bytes.Buffer
+func TestCompleteVerifiedChallengeEmitsDependencyEventWhenTheAttemptCountCannotBeReset(t *testing.T) {
 	f := newVerifyFixture(t)
-	f.h.log = logger.NewWithWriter(&buf)
+	recorder := &securityEventRecorder{}
+	f.h.SetSecurityEvents(recorder)
 	f.redis.AddHook(failKeyHook{name: "del", prefix: "mfa_verify_attempts:"})
 
 	response := f.verify(f.right)
 
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.True(t, f.completer.called, "the login must still complete despite the best-effort failure")
-	require.Contains(t, buf.String(), "Failed to clear MFA verification attempt counter")
+	require.Equal(t, []securityevent.Event{
+		{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+			Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthMFAVerify},
+		{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess,
+			Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonChallengeVerified, AuthMethod: securityevent.AuthTOTP, RouteTemplate: securityevent.RouteAuthMFAVerify},
+	}, recorder.events)
+	requireSerializedEventPrivacy(t, recorder.events)
 }
 
 func TestReadRememberMeFailsOnAGenericReadError(t *testing.T) {
@@ -1832,9 +1881,9 @@ func TestVerifyWebAuthnChallengeFailsOnUndecodableSession(t *testing.T) {
 // The keys are read before the ceremony is spent, so a database failure leaves
 // the ceremony for a retry (security review, PR #3460).
 func TestVerifyWebAuthnChallengeFailsWhenItCannotBuildTheUser(t *testing.T) {
-	var logs bytes.Buffer
 	h, redisClient := scriptedHandler(t, &mfaEventDB{}, "test", scriptedAnswer{match: "COALESCE(display_name", err: errReadFailed})
-	h.log = logger.NewWithWriter(&logs)
+	recorder := &securityEventRecorder{}
+	h.SetSecurityEvents(recorder)
 	token, jti := loginChallenge(t, h)
 	ceremony := "mfa_webauthn_session:" + jti
 	require.NoError(t, redisClient.Set(context.Background(), ceremony, "{}", time.Minute).Err())
@@ -1844,17 +1893,22 @@ func TestVerifyWebAuthnChallengeFailsWhenItCannotBuildTheUser(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
 	require.Contains(t, response.Body.String(), errMsgMFAVerificationUnavailable)
 	// Any earlier outage answers the same 500 without touching the ceremony.
-	require.Contains(t, logs.String(), "fetch user", "the failure must be the key read")
+	require.Equal(t, []securityevent.Event{{
+		EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+		Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable,
+		RouteTemplate: securityevent.RouteAuthMFAVerify,
+	}}, recorder.events)
+	requireSerializedEventPrivacy(t, recorder.events)
 	require.Equal(t, int64(1), redisClient.Exists(context.Background(), ceremony).Val(), "a failed database read must not spend the ceremony")
 }
 
 // Clearing a spent email code is best-effort: a Redis failure clearing it must
 // not undo a verification that already succeeded.
-func TestVerifyEmailCodeLogsWhenItCannotClearTheSpentCode(t *testing.T) {
-	var buf bytes.Buffer
+func TestVerifyEmailCodeEmitsDependencyEventWhenItCannotClearTheSpentCode(t *testing.T) {
 	h, redisClient := scriptedHandler(t, &mfaEventDB{}, "test")
 	h.SetLoginCompleter(&recordingLoginCompleter{})
-	h.log = logger.NewWithWriter(&buf)
+	recorder := &securityEventRecorder{}
+	h.SetSecurityEvents(recorder)
 	token, jti := loginChallenge(t, h)
 	require.NoError(t, redisClient.Set(context.Background(), "mfa_email_login:"+jti, "123456", time.Minute).Err())
 	redisClient.AddHook(failKeyHook{name: "del", prefix: "mfa_email_login:"})
@@ -1862,64 +1916,473 @@ func TestVerifyEmailCodeLogsWhenItCannotClearTheSpentCode(t *testing.T) {
 	response := verifyWith(h, `{"mfa_challenge_token":"`+token+`","method":"email","code":"123456"}`)
 
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-	require.Contains(t, buf.String(), "Failed to clear MFA email code")
+	require.Equal(t, []securityevent.Event{
+		{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+			Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthMFAVerify},
+		{EventType: securityevent.EventMFA, Outcome: securityevent.OutcomeSuccess,
+			Severity: securityevent.SeverityInformational, ReasonCode: securityevent.ReasonChallengeVerified, RouteTemplate: securityevent.RouteAuthMFAVerify},
+	}, recorder.events)
+	requireSerializedEventPrivacy(t, recorder.events)
 }
 
-// ── recordCodeFailure ────────────────────────────────────────────────────────
+// ── TOTPVerifySetup rate limit & concurrency ────────────────────────────────
 
-func TestRecordCodeFailureFailsWhenTheCountCannotBeWritten(t *testing.T) {
-	_, redisClient := newEnrollmentRedis(t)
-	redisClient.AddHook(failKeyHook{name: "incr", prefix: "mfa_x_attempts:"})
-	h := NewHandler(nil, redisClient, logger.New("test"), nil, "test", nil, "test")
-
-	err := h.recordCodeFailure(context.Background(), enrollUser, "mfa_x_attempts:"+enrollUser, "mfa_x_lockout:"+enrollUser)
-
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "count failed attempt")
+func newSetupVerifyHandler(t *testing.T, fx realTOTPFixture, state *mfaEventDB, redisClient *redis.Client, enabled bool) *Handler {
+	t.Helper()
+	if state == nil {
+		state = &mfaEventDB{}
+	}
+	db := sql.OpenDB(scriptedConnector{conn: scriptedConn{
+		mfaEventConn: mfaEventConn{state: state, id: 1},
+		answers:      []scriptedAnswer{{match: "key_version, enabled FROM user_mfa_totp", values: []driver.Value{fx.secretEnc, fx.secretNonce, int64(fx.keyVersion), enabled}}},
+	}})
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	return NewHandler(db, redisClient, logger.New("test"), fx.keyring, "test", nil, "test")
 }
 
-// A count with no window would never expire, so it fails closed too.
-func TestRecordCodeFailureFailsWhenTheExpiryCannotBeWritten(t *testing.T) {
-	_, redisClient := newEnrollmentRedis(t)
-	redisClient.AddHook(failKeyHook{name: "expire", prefix: "mfa_x_attempts:"})
-	h := NewHandler(nil, redisClient, logger.New("test"), nil, "test", nil, "test")
+func TestTOTPVerifySetupAttemptWindowIsFixedFromTheFirstAttempt(t *testing.T) {
+	fx := newRealTOTPFixture(t)
+	wrong := fx.wrongCode(t)
+	mini, redisClient := newEnrollmentRedis(t)
+	h := newSetupVerifyHandler(t, fx, nil, redisClient, false)
+	key := "mfa_setup_attempts:" + enrollUser
 
-	err := h.recordCodeFailure(context.Background(), enrollUser, "mfa_x_attempts:"+enrollUser, "mfa_x_lockout:"+enrollUser)
+	c, resp := enrollRequest("/api/v1/auth/mfa/totp/verify-setup", fmt.Sprintf(`{"code":%q}`, wrong), "session-a")
+	h.TOTPVerifySetup(c)
+	require.Equal(t, http.StatusForbidden, resp.Code, resp.Body.String())
+	first := mini.TTL(key)
+	require.Positive(t, first, "the first attempt starts the window")
 
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "set attempt window")
+	mini.FastForward(2 * time.Minute)
+	require.NoError(t, redisClient.Set(context.Background(), key, failedAttemptLimit, redis.KeepTTL).Err())
+	c2, refused := enrollRequest("/api/v1/auth/mfa/totp/verify-setup", fmt.Sprintf(`{"code":%q}`, wrong), "session-a")
+	h.TOTPVerifySetup(c2)
+	require.Equal(t, http.StatusTooManyRequests, refused.Code, refused.Body.String())
+
+	require.Equal(t, first-2*time.Minute, mini.TTL(key), "a refused attempt must not extend the window")
 }
 
-// A lockout write that fails at the limit must keep the count, so the next
-// wrong code tries the lockout again, and must report the failure so the
-// caller does not believe the limit engaged.
-func TestRecordCodeFailureFailsWhenTheLockoutCannotBeWrittenAtTheLimit(t *testing.T) {
-	_, redisClient := newEnrollmentRedis(t)
-	require.NoError(t, redisClient.Set(context.Background(), "mfa_x_attempts:"+enrollUser, failedAttemptLimit-1, time.Minute).Err())
-	redisClient.AddHook(failKeyHook{name: "set", prefix: "mfa_x_lockout:"})
-	h := NewHandler(nil, redisClient, logger.New("test"), nil, "test", nil, "test")
+func TestTOTPVerifySetupGivesACountWithoutAnExpiryOne(t *testing.T) {
+	fx := newRealTOTPFixture(t)
+	wrong := fx.wrongCode(t)
+	mini, redisClient := newEnrollmentRedis(t)
+	h := newSetupVerifyHandler(t, fx, nil, redisClient, false)
+	key := "mfa_setup_attempts:" + enrollUser
+	require.NoError(t, redisClient.Set(context.Background(), key, failedAttemptLimit, 0).Err())
 
-	err := h.recordCodeFailure(context.Background(), enrollUser, "mfa_x_attempts:"+enrollUser, "mfa_x_lockout:"+enrollUser)
+	c, resp := enrollRequest("/api/v1/auth/mfa/totp/verify-setup", fmt.Sprintf(`{"code":%q}`, wrong), "session-a")
+	h.TOTPVerifySetup(c)
 
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "arm lockout")
-	n, err := redisClient.Exists(context.Background(), "mfa_x_attempts:"+enrollUser).Result()
+	require.Equal(t, http.StatusTooManyRequests, resp.Code, resp.Body.String())
+	require.Equal(t, verifyAttemptWindow, mini.TTL(key))
+}
+
+func TestTOTPVerifySetupJudgesAtMostTheLimitOfConcurrentGuesses(t *testing.T) {
+	fx := newRealTOTPFixture(t)
+	wrong := fx.wrongCode(t)
+	state := &mfaEventDB{}
+	h, redisClient := scriptedHandlerFull(t, state, "test", fx.keyring,
+		[]scriptedAnswer{{match: "key_version, enabled FROM user_mfa_totp", values: []driver.Value{fx.secretEnc, fx.secretNonce, int64(fx.keyVersion), false}}},
+		nil)
+
+	const guesses = 4 * failedAttemptLimit
+	// Force all goroutines past the mfa_setup_lockout EXISTS precheck together
+	// so they contend on reserveSetupAttempt rather than exiting early at Exists.
+	existsBarrier := newCmdBarrierHook("exists", "mfa_setup_lockout:", int32(guesses), 5*time.Second)
+	var chargeHits atomic.Int32
+	chargeCounter := newEvalKeyCounterHook("mfa_setup_attempts:", &chargeHits)
+	redisClient.AddHook(existsBarrier)
+	redisClient.AddHook(chargeCounter)
+
+	codes := make([]int, guesses)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range guesses {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			c, resp := enrollRequest("/api/v1/auth/mfa/totp/verify-setup", fmt.Sprintf(`{"code":%q}`, wrong), "session-a")
+			h.TOTPVerifySetup(c)
+			codes[idx] = resp.Code
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	statuses := map[int]int{}
+	for _, code := range codes {
+		statuses[code]++
+	}
+	require.Equal(t, map[int]int{
+		http.StatusForbidden:       failedAttemptLimit,
+		http.StatusTooManyRequests: guesses - failedAttemptLimit,
+	}, statuses)
+	require.Equal(t, int32(guesses), existsBarrier.arrived.Load(), "all concurrent requests must pass Exists together")
+	require.GreaterOrEqual(t, chargeHits.Load(), int32(guesses), "every concurrent request must contend on reserveSetupAttempt")
+	require.Zero(t, state.execCalls)
+}
+
+func TestTOTPVerifySetupRefusesPastTheLimitWhenTheLockoutWriteFails(t *testing.T) {
+	fx := newRealTOTPFixture(t)
+	wrong := fx.wrongCode(t)
+	state := &mfaEventDB{}
+	h, redisClient := scriptedHandlerFull(t, state, "test", fx.keyring,
+		[]scriptedAnswer{{match: "key_version, enabled FROM user_mfa_totp", values: []driver.Value{fx.secretEnc, fx.secretNonce, int64(fx.keyVersion), false}}},
+		nil)
+	attemptsKey := "mfa_setup_attempts:" + enrollUser
+	require.NoError(t, redisClient.Set(context.Background(), attemptsKey, failedAttemptLimit-1, time.Minute).Err())
+	redisClient.AddHook(failKeyHook{name: "set", prefix: "mfa_setup_lockout:"})
+
+	c1, last := enrollRequest("/api/v1/auth/mfa/totp/verify-setup", fmt.Sprintf(`{"code":%q}`, wrong), "session-a")
+	h.TOTPVerifySetup(c1)
+	require.Equal(t, http.StatusInternalServerError, last.Code, last.Body.String())
+	require.Contains(t, last.Body.String(), errMsgMFAVerificationUnavailable)
+
+	attempts, err := redisClient.Get(context.Background(), attemptsKey).Int()
 	require.NoError(t, err)
-	require.Equal(t, int64(1), n, "the count must survive a failed lockout write")
+	require.Equal(t, failedAttemptLimit, attempts)
+
+	c2, next := enrollRequest("/api/v1/auth/mfa/totp/verify-setup", fmt.Sprintf(`{"code":%q}`, fx.code), "session-a")
+	h.TOTPVerifySetup(c2)
+	require.Equal(t, http.StatusTooManyRequests, next.Code, next.Body.String())
+	require.Contains(t, next.Body.String(), errMsgTooManyAttempts)
+
+	state.mu.Lock()
+	statements := append([]string(nil), state.statements...)
+	state.mu.Unlock()
+	for _, stmt := range statements {
+		require.NotContains(t, stmt, "UPDATE user_mfa_totp", "TOTP must remain unverified past the attempt limit")
+	}
+	require.Zero(t, state.execCalls)
 }
 
-// Resetting the count after a successful lockout is best-effort.
-func TestRecordCodeFailureLogsWhenTheCountResetCannotBeWrittenAtTheLimit(t *testing.T) {
-	var buf bytes.Buffer
-	_, redisClient := newEnrollmentRedis(t)
-	require.NoError(t, redisClient.Set(context.Background(), "mfa_x_attempts:"+enrollUser, failedAttemptLimit-1, time.Minute).Err())
-	redisClient.AddHook(failKeyHook{name: "del", prefix: "mfa_x_attempts:"})
-	h := NewHandler(nil, redisClient, logger.NewWithWriter(&buf), nil, "test", nil, "test")
+func TestTOTPVerifySetupDoesNotConsumeAttemptBeforeCodeCheck(t *testing.T) {
+	fx := newRealTOTPFixture(t)
+	for _, tc := range []struct {
+		name       string
+		answer     scriptedAnswer
+		wantStatus int
+	}{
+		{
+			name:       "no setup in progress",
+			answer:     scriptedAnswer{match: "key_version, enabled FROM user_mfa_totp", noRows: true},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "already verified",
+			answer:     scriptedAnswer{match: "key_version, enabled FROM user_mfa_totp", values: []driver.Value{fx.secretEnc, fx.secretNonce, int64(fx.keyVersion), true}},
+			wantStatus: http.StatusConflict,
+		},
+		{
+			name:       "DB read error",
+			answer:     scriptedAnswer{match: "key_version, enabled FROM user_mfa_totp", err: errReadFailed},
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			name:       "corrupt secret decrypt error",
+			answer:     scriptedAnswer{match: "key_version, enabled FROM user_mfa_totp", values: []driver.Value{[]byte("not-a-real-ciphertext-000000000"), []byte("bad-nonce-12"), int64(1), false}},
+			wantStatus: http.StatusInternalServerError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, redisClient := scriptedHandlerFull(t, &mfaEventDB{}, "test", fx.keyring, []scriptedAnswer{tc.answer}, nil)
+			c, resp := enrollRequest("/api/v1/auth/mfa/totp/verify-setup", `{"code":"123456"}`, "session-a")
+			h.TOTPVerifySetup(c)
+			require.Equal(t, tc.wantStatus, resp.Code, resp.Body.String())
+			exists, err := redisClient.Exists(context.Background(), "mfa_setup_attempts:"+enrollUser).Result()
+			require.NoError(t, err)
+			require.Zero(t, exists, "an attempt must not be counted before reaching code validation")
+		})
+	}
+}
 
-	err := h.recordCodeFailure(context.Background(), enrollUser, "mfa_x_attempts:"+enrollUser, "mfa_x_lockout:"+enrollUser)
+// ── Concurrent single-use challenge verification ────────────────────────────
 
-	require.NoError(t, err, "the lockout was written; a failed count reset must not fail the request")
-	require.Contains(t, buf.String(), "Failed to reset MFA attempt counter after lockout")
+type concurrentLoginCompleter struct {
+	calls atomic.Int32
+}
+
+func (c *concurrentLoginCompleter) CompleteLogin(ctx *gin.Context, _ string, _ bool, _ string, _ securityevent.AuthMethod) bool {
+	c.calls.Add(1)
+	ctx.Status(http.StatusOK)
+	return true
+}
+
+func (c *concurrentLoginCompleter) CompleteSSOLink(ctx *gin.Context, _, _, _, _ string) bool {
+	ctx.Status(http.StatusOK)
+	return true
+}
+
+// setNXBarrierHook holds SET/SETNX calls on keys starting with prefix until n
+// goroutines arrive (or timeout elapses), synchronizing concurrent claim races.
+type setNXBarrierHook struct {
+	prefix  string
+	n       int32
+	timeout time.Duration
+	arrived atomic.Int32
+	once    sync.Once
+	ready   chan struct{}
+}
+
+func newSetNXBarrierHook(prefix string, n int32, timeout time.Duration) *setNXBarrierHook {
+	return &setNXBarrierHook{
+		prefix:  prefix,
+		n:       n,
+		timeout: timeout,
+		ready:   make(chan struct{}),
+	}
+}
+
+func (*setNXBarrierHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (*setNXBarrierHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *setNXBarrierHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if args := cmd.Args(); (cmd.Name() == "set" || cmd.Name() == "setnx") && len(args) > 1 {
+			if key, ok := args[1].(string); ok && strings.HasPrefix(key, h.prefix) {
+				if h.arrived.Add(1) >= h.n {
+					h.once.Do(func() { close(h.ready) })
+				}
+				timer := time.NewTimer(h.timeout)
+				defer timer.Stop()
+				select {
+				case <-h.ready:
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-timer.C:
+					err := fmt.Errorf("barrier timeout waiting for %d goroutines on %s", h.n, key)
+					cmd.SetErr(err)
+					return err
+				}
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// emailReadBeforeDeleteHook waits until n goroutines have read the email code
+// key before allowing any DEL on it, so concurrent email submissions reach the
+// SetNX barrier on mfa_challenge_used: instead of racing into 400.
+type emailReadBeforeDeleteHook struct {
+	prefix  string
+	n       int32
+	timeout time.Duration
+	reads   atomic.Int32
+	once    sync.Once
+	allRead chan struct{}
+}
+
+func newEmailReadBeforeDeleteHook(prefix string, n int32, timeout time.Duration) *emailReadBeforeDeleteHook {
+	return &emailReadBeforeDeleteHook{
+		prefix:  prefix,
+		n:       n,
+		timeout: timeout,
+		allRead: make(chan struct{}),
+	}
+}
+
+func (*emailReadBeforeDeleteHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (*emailReadBeforeDeleteHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *emailReadBeforeDeleteHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		args := cmd.Args()
+		if len(args) <= 1 {
+			return next(ctx, cmd)
+		}
+		key, ok := args[1].(string)
+		if !ok || !strings.HasPrefix(key, h.prefix) {
+			return next(ctx, cmd)
+		}
+		switch cmd.Name() {
+		case "get":
+			err := next(ctx, cmd)
+			if h.reads.Add(1) >= h.n {
+				h.once.Do(func() { close(h.allRead) })
+			}
+			return err
+		case "del":
+			timer := time.NewTimer(h.timeout)
+			defer timer.Stop()
+			select {
+			case <-h.allRead:
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+				err := fmt.Errorf("barrier timeout waiting for %d reads before del on %s", h.n, key)
+				cmd.SetErr(err)
+				return err
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func TestVerifyConcurrentEmailLoginClaimsChallengeOnce(t *testing.T) {
+	const n = failedAttemptLimit
+	h, redisClient := scriptedHandler(t, &mfaEventDB{}, "test")
+	completer := &concurrentLoginCompleter{}
+	h.SetLoginCompleter(completer)
+	token, jti := loginChallenge(t, h)
+	require.NoError(t, redisClient.Set(context.Background(), "mfa_email_login:"+jti, "123456", emailCodeTTL).Err())
+	redisClient.AddHook(newEmailReadBeforeDeleteHook("mfa_email_login:", n, 5*time.Second))
+	redisClient.AddHook(newSetNXBarrierHook("mfa_challenge_used:", n, 5*time.Second))
+
+	codes := make([]int, n)
+	bodies := make([]string, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			resp := verifyWith(h, `{"mfa_challenge_token":"`+token+`","method":"email","code":"123456"}`)
+			codes[idx] = resp.Code
+			bodies[idx] = resp.Body.String()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	require.Equal(t, int32(1), completer.calls.Load())
+	statuses := map[int]int{}
+	for i, code := range codes {
+		statuses[code]++
+		if code == http.StatusUnauthorized {
+			require.Contains(t, bodies[i], errMsgMFAChallengeAlreadyUsed)
+		}
+	}
+	require.Equal(t, map[int]int{http.StatusOK: 1, http.StatusUnauthorized: n - 1}, statuses)
+
+	usedKey := "mfa_challenge_used:" + jti
+	exists, err := redisClient.Exists(context.Background(), usedKey).Result()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), exists)
+	ttl, err := redisClient.TTL(context.Background(), usedKey).Result()
+	require.NoError(t, err)
+	require.Positive(t, ttl)
+}
+
+func TestVerifyConcurrentScriptedTOTPLoginClaimsChallengeOnce(t *testing.T) {
+	const n = failedAttemptLimit
+	fx := newRealTOTPFixture(t)
+	h, redisClient := scriptedHandlerFull(t, fx.state(), "test", fx.keyring, nil,
+		[]scriptedExecAnswer{{match: "UPDATE user_mfa_totp", rowsAffected: 1}})
+	completer := &concurrentLoginCompleter{}
+	h.SetLoginCompleter(completer)
+	token, jti := loginChallenge(t, h)
+	redisClient.AddHook(newSetNXBarrierHook("mfa_challenge_used:", n, 5*time.Second))
+
+	codes := make([]int, n)
+	bodies := make([]string, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			resp := verifyWith(h, `{"mfa_challenge_token":"`+token+`","method":"totp","code":"`+fx.code+`"}`)
+			codes[idx] = resp.Code
+			bodies[idx] = resp.Body.String()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	require.Equal(t, int32(1), completer.calls.Load())
+	statuses := map[int]int{}
+	for i, code := range codes {
+		statuses[code]++
+		if code == http.StatusUnauthorized {
+			require.Contains(t, bodies[i], errMsgMFAChallengeAlreadyUsed)
+		}
+	}
+	require.Equal(t, map[int]int{http.StatusOK: 1, http.StatusUnauthorized: n - 1}, statuses)
+
+	exists, err := redisClient.Exists(context.Background(), "mfa_challenge_used:"+jti).Result()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), exists)
+}
+
+func TestVerifyConcurrentMFAUpgradeEmailClaimsChallengeOnce(t *testing.T) {
+	const n = failedAttemptLimit
+	h, redisClient := scriptedHandler(t, &mfaEventDB{}, "test")
+	const sessionID = "session-upgrade-race"
+	token, jti, err := h.GenerateUpgradeChallenge(context.Background(), enrollUser, sessionID)
+	require.NoError(t, err)
+	require.NoError(t, redisClient.Set(context.Background(), "mfa_email_login:"+jti, "123456", emailCodeTTL).Err())
+	redisClient.AddHook(newEmailReadBeforeDeleteHook("mfa_email_login:", n, 5*time.Second))
+	redisClient.AddHook(newSetNXBarrierHook("mfa_challenge_used:", n, 5*time.Second))
+
+	codes := make([]int, n)
+	bodies := make([]string, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			resp := verifyWith(h, `{"mfa_challenge_token":"`+token+`","method":"email","code":"123456"}`)
+			codes[idx] = resp.Code
+			bodies[idx] = resp.Body.String()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	statuses := map[int]int{}
+	for i, code := range codes {
+		statuses[code]++
+		if code == http.StatusUnauthorized {
+			require.Contains(t, bodies[i], errMsgMFAChallengeAlreadyUsed)
+		}
+	}
+	require.Equal(t, map[int]int{http.StatusOK: 1, http.StatusUnauthorized: n - 1}, statuses)
+
+	bypassExists, err := redisClient.Exists(context.Background(), auth.MFAUpgradeBypassKey(enrollUser, sessionID)).Result()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), bypassExists)
+}
+
+func TestVerifyConcurrentEmailBurstOverAttemptLimit(t *testing.T) {
+	const n = 8
+	h, redisClient := scriptedHandler(t, &mfaEventDB{}, "test")
+	completer := &concurrentLoginCompleter{}
+	h.SetLoginCompleter(completer)
+	token, jti := loginChallenge(t, h)
+	require.NoError(t, redisClient.Set(context.Background(), "mfa_email_login:"+jti, "123456", emailCodeTTL).Err())
+
+	codes := make([]int, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			codes[idx] = verifyWith(h, `{"mfa_challenge_token":"`+token+`","method":"email","code":"123456"}`).Code
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	require.Equal(t, int32(1), completer.calls.Load())
+	okCount := 0
+	for _, code := range codes {
+		if code == http.StatusOK {
+			okCount++
+			continue
+		}
+		require.Contains(t, []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusTooManyRequests}, code,
+			"unexpected status %d in burst (must be 200, 400, 401, or 429)", code)
+	}
+	require.Equal(t, 1, okCount)
 }
 
 // ── completeVerifyPurpose ────────────────────────────────────────────────────
@@ -1939,11 +2402,12 @@ func TestCompleteVerifyPurposeFailsWithNoLoginCompleterWired(t *testing.T) {
 // Clearing the remember-me key after login completes is best-effort: the
 // challenge is already claimed, so a Redis failure here must not undo a
 // completed login.
-func TestCompleteVerifyPurposeLogsWhenTheRememberKeyCannotBeCleared(t *testing.T) {
-	var buf bytes.Buffer
+func TestCompleteVerifyPurposeEmitsDependencyEventWhenTheRememberKeyCannotBeCleared(t *testing.T) {
 	_, redisClient := newEnrollmentRedis(t)
 	redisClient.AddHook(failKeyHook{name: "del", prefix: "mfa_challenge:"})
-	h := NewHandler(nil, redisClient, logger.NewWithWriter(&buf), nil, "test", nil, "test")
+	h := NewHandler(nil, redisClient, logger.New("test"), nil, "test", nil, "test")
+	recorder := &securityEventRecorder{}
+	h.SetSecurityEvents(recorder)
 	completer := &recordingLoginCompleter{}
 	h.SetLoginCompleter(completer)
 	claims := &ChallengeClaims{UserID: enrollUser, RegisteredClaims: jwt.RegisteredClaims{ID: "jti-fixture"}}
@@ -1954,5 +2418,103 @@ func TestCompleteVerifyPurposeLogsWhenTheRememberKeyCannotBeCleared(t *testing.T
 	require.True(t, ok)
 	require.True(t, completer.called)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-	require.Contains(t, buf.String(), "Failed to clear MFA challenge remember-me state")
+	require.Equal(t, []securityevent.Event{{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+		Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthMFAVerify}}, recorder.events)
+	requireSerializedEventPrivacy(t, recorder.events)
+}
+
+type cmdBarrierHook struct {
+	cmdName string
+	prefix  string
+	n       int32
+	timeout time.Duration
+	arrived atomic.Int32
+	once    sync.Once
+	ready   chan struct{}
+}
+
+func newCmdBarrierHook(cmdName, prefix string, n int32, timeout time.Duration) *cmdBarrierHook {
+	return &cmdBarrierHook{
+		cmdName: cmdName,
+		prefix:  prefix,
+		n:       n,
+		timeout: timeout,
+		ready:   make(chan struct{}),
+	}
+}
+
+func (*cmdBarrierHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (*cmdBarrierHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *cmdBarrierHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if args := cmd.Args(); cmd.Name() == h.cmdName && len(args) > 1 {
+			if key, ok := args[1].(string); ok && strings.HasPrefix(key, h.prefix) {
+				if h.arrived.Add(1) >= h.n {
+					h.once.Do(func() { close(h.ready) })
+				}
+				timer := time.NewTimer(h.timeout)
+				defer timer.Stop()
+				select {
+				case <-h.ready:
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-timer.C:
+					err := fmt.Errorf("barrier timeout waiting for %d goroutines on %s %s", h.n, h.cmdName, key)
+					cmd.SetErr(err)
+					return err
+				}
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+type evalKeyCounterHook struct {
+	prefix string
+	hits   *atomic.Int32
+}
+
+func newEvalKeyCounterHook(prefix string, hits *atomic.Int32) *evalKeyCounterHook {
+	return &evalKeyCounterHook{prefix: prefix, hits: hits}
+}
+
+func (*evalKeyCounterHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (*evalKeyCounterHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *evalKeyCounterHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if args := cmd.Args(); (cmd.Name() == "evalsha" || cmd.Name() == "eval") && len(args) > 3 {
+			if key, ok := args[3].(string); ok && strings.HasPrefix(key, h.prefix) {
+				h.hits.Add(1)
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func TestMFANilRedisFailsClosed(t *testing.T) {
+	h := NewHandler(nil, nil, logger.New("test"), nil, "test", nil, "test")
+
+	t.Run("TOTPVerifySetup", func(t *testing.T) {
+		c, resp := enrollRequest("/api/v1/auth/mfa/totp/verify-setup", `{"code":"123456"}`, "session-a")
+		h.TOTPVerifySetup(c)
+		require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+		require.Contains(t, resp.Body.String(), errMsgMFAVerificationUnavailable)
+	})
+
+	t.Run("Verify_challengeRefused", func(t *testing.T) {
+		token, _, err := GenerateChallengeToken(enrollUser, PurposeSuspiciousRefresh, JWTSecret("test"), "")
+		require.NoError(t, err)
+		resp := verifyWith(h, `{"mfa_challenge_token":"`+token+`","method":"totp","code":"123456"}`)
+		require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+		require.Contains(t, resp.Body.String(), errMsgMFAVerificationUnavailable)
+	})
+
+	t.Run("reserveCodeAttempt", func(t *testing.T) {
+		_, _, _, err := h.reserveCodeAttempt(context.Background(), "mfa_setup_attempts:"+enrollUser, "mfa_setup_lockout:"+enrollUser)
+		require.ErrorContains(t, err, "no Redis client")
+	})
 }

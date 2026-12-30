@@ -25,6 +25,18 @@ ACTIVITY_HISTORY_CLUSTER_ENABLED=false
 CONTROL_PLANE_REPLICA_COUNT=1
 ACTIVITY_HISTORY_OPERATOR_NAME=fixture-operator
 ACTIVITY_HISTORY_PRIVACY_POLICY_URL=https://example.invalid/privacy
+NATS_CERTS_DIR=/fixture/nats
+BUS_MAC_KEYRING=fixture-keyring
+NATS_CONTROL_PLANE_NKEY_PUBLIC=fixture-cp-public
+NATS_CONTROL_PLANE_NKEY_SEED=fixture-cp-seed
+NATS_MEDIA_PLANE_NKEY_PUBLIC=fixture-media-public
+NATS_MEDIA_PLANE_NKEY_SEED=fixture-media-seed
+NATS_OPS_AGENT_NKEY_PUBLIC=fixture-ops-public
+NATS_OPS_AGENT_NKEY_SEED=fixture-ops-seed
+NATS_SERVER_TLS_REVISION=server-1
+NATS_CONTROL_PLANE_TLS_REVISION=cp-1
+NATS_MEDIA_PLANE_TLS_REVISION=media-1
+NATS_OPS_AGENT_TLS_REVISION=ops-1
 ENVFILE
 cp "$PROJECT/.env" "$PROJECT/infrastructure/deploy/deploy.env.local"
 : >"$TMP/calls"
@@ -86,6 +98,9 @@ RAIL_ENV="$RAIL_PROJECT/infrastructure/deploy/deploy.env.local"
 RAIL_MARKER="$RAIL_PROJECT/infrastructure/deploy/.control-plane-cutover.local"
 PLAIN_ENV="$PROJECT/infrastructure/deploy/deploy.env.local"
 PLAIN_MARKER="$PROJECT/infrastructure/deploy/.control-plane-cutover.local"
+# Mirror the shell-quoted NATS entries in the managed deploy writer.
+sed -E "s/^(NATS_[A-Z_]+|BUS_MAC_KEYRING)=(.*)$/\\1='\\2'/" "$PLAIN_ENV" >"$TMP/quoted"
+mv "$TMP/quoted" "$PLAIN_ENV"
 cp -R "$PROJECT" "$RAIL_PROJECT"
 printf '%s\n' "CONTROL_PLANE_DEPLOY_PROFILE='control-plane-bluegreen'" >>"$RAIL_ENV"
 # No-flock twin in the rail project: rewrite 6 points the rail's flock probe

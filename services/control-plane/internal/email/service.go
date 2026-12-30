@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
@@ -78,14 +79,36 @@ func (s *Service) SetTrustedRoots(roots *x509.CertPool) {
 	}
 }
 
+func canonicalizeCRLF(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.ReplaceAll(s, "\n", "\r\n")
+}
+
+func stripControlChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 // sendTemplatedEmail renders a template with data, builds the message, and sends it.
 func (s *Service) sendTemplatedEmail(to, subject string, tmpl *template.Template, data interface{}) error {
 	// Sanitize subject to prevent SMTP header injection
-	subject = strings.NewReplacer("\r", "", "\n", "").Replace(subject)
+	subject = stripControlChars(subject)
 
 	var body strings.Builder
 	if err := tmpl.Execute(&body, data); err != nil {
 		return fmt.Errorf("render email template: %w", err)
+	}
+
+	if strings.ContainsAny(s.from, "\r\n\x00") {
+		return fmt.Errorf(errInvalidFromAddr, errors.New("control character in address"))
+	}
+	if strings.ContainsAny(to, "\r\n\x00") {
+		return fmt.Errorf(errInvalidToAddr, errors.New("control character in address"))
 	}
 
 	fromAddr, err := mail.ParseAddress(s.from)
@@ -103,7 +126,7 @@ func (s *Service) sendTemplatedEmail(to, subject string, tmpl *template.Template
 		mimeVersion +
 		contentTypeHTML +
 		"\r\n" +
-		body.String()
+		canonicalizeCRLF(body.String())
 
 	return s.sendMail(fromAddr.Address, toAddr.Address, msg)
 }
@@ -287,12 +310,13 @@ func (s *Service) SendOwnershipTransferNotification(to, serverName, newOwnerUser
 		return nil
 	}
 
-	// Sanitize server name to prevent SMTP header injection
-	safeServerName := strings.NewReplacer("\r", "", "\n", "").Replace(serverName)
+	// Sanitize server name and new owner username to strip control characters
+	safeServerName := stripControlChars(serverName)
+	safeNewOwner := stripControlChars(newOwnerUsername)
 
 	return s.sendTemplatedEmail(to, "Ownership transfer initiated for "+safeServerName, ownershipTransferTmpl, map[string]string{
-		"ServerName":       serverName,
-		"NewOwnerUsername": newOwnerUsername,
+		"ServerName":       safeServerName,
+		"NewOwnerUsername": safeNewOwner,
 		"ReversalToken":    reversalToken,
 	})
 }

@@ -17,10 +17,8 @@ import (
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
-	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -169,7 +167,7 @@ func TestJoinServerCannotRecreateMembershipAfterConcurrentBan(t *testing.T) {
 		t.Fatal("JoinServer did not reach capture after its ban read")
 	}
 
-	banHandler := &Handler{db: db, log: log, resolver: resolver}
+	banHandler := &Handler{db: db, log: log, resolver: resolver, audit: rbac.NewAuditWriter(db, log)}
 	banHandler.SetAuthorityHandler(rbac.NewHandler(db, log, nil, hub, resolver, nil, nil))
 	banDone := make(chan error, 1)
 	banCtx := dbtest.ActorContext(context.Background(), t, db, owner.String())
@@ -258,66 +256,4 @@ func TestJoinServerLocksTargetBeforeInviteDuringServerDelete(t *testing.T) {
 		t.Fatal("JoinServer did not finish after the server-delete user lock released")
 	}
 	require.Equal(t, http.StatusConflict, joinResponse.Code, joinResponse.Body.String())
-}
-
-func TestAddMemberCannotRecreateMembershipAfterConcurrentBan(t *testing.T) {
-	db, cleanup := dbtest.SetupTestDB(t)
-	defer cleanup()
-
-	owner := banTestUser(t, db)
-	target := banTestUser(t, db)
-	serverID := banTestServer(t, db, owner)
-	_, err := db.Exec(`
-		INSERT INTO server_members (server_id, user_id, role, joined_at)
-		VALUES ($1, $2, 'member', NOW())
-	`, serverID, owner)
-	require.NoError(t, err)
-	log := logger.New("test")
-	mr := miniredis.RunT(t)
-	redisClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { require.NoError(t, redisClient.Close()) })
-	resolver := rbac.NewResolver(db, rbac.NewPermissionCache(redisClient), log)
-	capture := &banJoinRaceCapture{db: db, entered: make(chan struct{}), release: make(chan struct{})}
-	defer capture.unblock()
-	addHandler := &Handler{db: db, log: log, resolver: resolver}
-	addHandler.SetGraphPresenceCapture(capture)
-
-	addResponse := httptest.NewRecorder()
-	addContext, _ := gin.CreateTestContext(addResponse)
-	addContext.Request = httptest.NewRequest(http.MethodPost, "/servers/"+serverID.String()+"/members", strings.NewReader(`{"user_id":"`+target.String()+`"}`))
-	addContext.Request.Header.Set("Content-Type", "application/json")
-	addContext.Params = gin.Params{{Key: "id", Value: serverID.String()}}
-	addContext.Set("user_id", owner.String())
-	addDone := make(chan struct{})
-	go func() {
-		addHandler.AddMember(addContext)
-		close(addDone)
-	}()
-
-	select {
-	case <-capture.entered:
-	case <-addDone:
-		t.Fatalf("AddMember returned before capture: %d %s", addResponse.Code, addResponse.Body.String())
-	case <-time.After(5 * time.Second):
-		t.Fatal("AddMember did not reach capture after its ban read")
-	}
-
-	banHandler := &Handler{db: db, log: log, resolver: resolver}
-	banHandler.SetAuthorityHandler(rbac.NewHandler(db, log, nil, nil, resolver, nil, nil))
-	banDone := make(chan error, 1)
-	banCtx := dbtest.ActorContext(context.Background(), t, db, owner.String())
-	go func() {
-		banDone <- banHandler.execBanTx(banCtx, serverID.String(), target.String(), owner.String(), nil, true)
-	}()
-	waitForBanUserLock(t, db)
-
-	capture.unblock()
-	select {
-	case <-addDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("AddMember did not finish after capture resumed")
-	}
-	require.Equal(t, http.StatusCreated, addResponse.Code, addResponse.Body.String())
-	require.NoError(t, waitForBanCompletion(t, banDone))
-	assertBannedWithoutMembership(t, db, serverID.String(), target.String())
 }

@@ -17,7 +17,8 @@ func TestEnsureServerIdentityUsesTheAuthorityRealm(t *testing.T) {
 	start := func(authority *authorityclient.Config) string {
 		t.Helper()
 		var out bytes.Buffer
-		require.NoError(t, ensureServerIdentity(db, authority, slog.New(slog.NewTextHandler(&out, nil))))
+		_, err := ensureServerIdentity(db, authority, slog.New(slog.NewTextHandler(&out, nil)))
+		require.NoError(t, err)
 		return out.String()
 	}
 	stored := func() (realm string) {

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer as httpServer, type IncomingMessage } from 'node:http';
 import { createServer as tcpServer, type Socket as NetworkSocket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,7 @@ import {
   natsServerAcquisitionTimeoutMs,
   resolveNatsServerBinary,
 } from './helpers/natsServerBinary.js';
+import { prepareNatsCredentials } from './helpers/natsTestCredentials.js';
 import {
   AckPolicy,
   DeliverPolicy,
@@ -21,11 +22,16 @@ import {
   RetentionPolicy,
   StorageType,
   connect,
+  nkeyAuthenticator,
+  nkeys,
   nanos,
   type NatsConnection,
 } from 'nats';
 
 const serviceRoot = fileURLToPath(new URL('..', import.meta.url));
+const repositoryRoot = join(serviceRoot, '..', '..');
+const natsConfig = join(repositoryRoot, 'infrastructure', 'docker', 'nats', 'nats-cluster.conf');
+let credentialDirectory: string;
 const codec = JSONCodec();
 const fixtureSigner = randomBytes(32).toString('hex');
 const generation = '11111111-1111-4111-8111-111111111111';
@@ -61,6 +67,29 @@ const ownerConfig = {
   allow_direct: true,
 };
 
+type NatsRoleCredentials = { seed: string; certFile: string; keyFile: string; publicKey: string };
+
+async function credentials(directory: string, role: string): Promise<NatsRoleCredentials> {
+  const roleDirectory = join(directory, role);
+  return {
+    seed: (await readFile(join(roleDirectory, 'nkey.seed'), 'utf8')).trim(),
+    certFile: join(roleDirectory, 'cert.pem'),
+    keyFile: join(roleDirectory, 'key.pem'),
+    publicKey: (await readFile(join(roleDirectory, 'nkey.pub'), 'utf8')).trim(),
+  };
+}
+
+function authOptions(url: string, caFile: string, role: NatsRoleCredentials, inboxPrefix: string) {
+  return {
+    servers: url,
+    reconnect: false,
+    timeout: 100,
+    authenticator: nkeyAuthenticator(new TextEncoder().encode(role.seed)),
+    tls: { caFile, certFile: role.certFile, keyFile: role.keyFile },
+    inboxPrefix,
+  };
+}
+
 async function unusedPort() {
   const listener = tcpServer();
   await new Promise<void>((resolve, reject) => {
@@ -78,44 +107,67 @@ async function unusedPort() {
 async function isolatedBroker(deniedSubject?: string) {
   const port = await unusedPort();
   const directory = await mkdtemp(join(tmpdir(), 'concord-startup-broker-'));
-  const password = randomBytes(32).toString('hex');
-  const configPath = join(directory, 'server.conf');
+  const [controlPlane, media, ops] = await Promise.all([
+    credentials(credentialDirectory, 'control-plane'),
+    credentials(credentialDirectory, 'media-plane'),
+    credentials(credentialDirectory, 'ops-agent'),
+  ]);
+  const caFile = join(credentialDirectory, 'ca', 'ca.crt');
+  const keyring = (await readFile(join(credentialDirectory, 'bus_mac_keyring'), 'utf8')).trim();
+  const operatorKey = nkeys.createUser();
+  const operator: NatsRoleCredentials = {
+    seed: new TextDecoder().decode(operatorKey.getSeed()),
+    certFile: controlPlane.certFile,
+    keyFile: controlPlane.keyFile,
+    publicKey: operatorKey.getPublicKey(),
+  };
+  const configPath = join(directory, 'nats.conf');
   async function writeConfig(subject?: string) {
-    await writeFile(
-      configPath,
-      JSON.stringify({
-        no_auth_user: 'fixture-application',
-        authorization: {
-          users: [
-            { user: 'fixture-provisioner', password },
-            {
-              user: 'fixture-application',
-              password,
-              permissions: {
-                publish: '>',
-                subscribe: { allow: ['>'], deny: subject ? [subject] : [] },
-              },
-            },
-          ],
-        },
-      })
-    );
+    let config = (await readFile(natsConfig, 'utf8'))
+      .replace('store_dir: "/data/jetstream"', 'store_dir: "' + directory + '"')
+      // Use NATS's default stderr writer. Linux cannot reopen a Node pipe by path.
+      .replace('log_file: "/dev/stdout"', '')
+      .replace('http: "127.0.0.1:8222"', 'http: "127.0.0.1:-1"');
+    const operatorUser =
+      '    { nkey: "' + operator.publicKey + '", permissions: { publish: ">", subscribe: ">" } }';
+    config = config.replace('\n  ]\n}\n\njetstream', '\n' + operatorUser + '\n  ]\n}\n\njetstream');
+    if (subject) {
+      const mediaStart = config.indexOf('nkey: $NATS_MEDIA_PLANE_NKEY_PUBLIC');
+      const mediaEnd = config.indexOf('nkey: $NATS_OPS_AGENT_NKEY_PUBLIC', mediaStart);
+      if (mediaStart < 0 || mediaEnd < 0)
+        throw new Error('media ACL missing from shipped broker configuration');
+      const mediaACL = config.slice(mediaStart, mediaEnd);
+      const denied = mediaACL.replace(
+        'subscribe: [',
+        'subscribe: { deny: ["' + subject + '"], allow: ['
+      );
+      if (denied === mediaACL) throw new Error('media subscription ACL shape changed');
+      const closed = denied.replace(
+        '\n        ]\n      }\n    }\n    {\n      ',
+        '\n        ] }\n      }\n    }\n    {\n      '
+      );
+      if (closed === denied) throw new Error('media subscription ACL termination shape changed');
+      config = config.slice(0, mediaStart) + closed + config.slice(mediaEnd);
+    }
+    await writeFile(configPath, config);
   }
   await writeConfig(deniedSubject);
-  const arguments_ = [
-    '-js',
-    '-sd',
-    directory,
-    '-a',
-    '127.0.0.1',
-    '-p',
-    String(port),
-    '-c',
-    configPath,
-  ];
-  const child = spawn(brokerBinary, arguments_, {
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
+  const child = spawn(
+    brokerBinary,
+    ['-a', '127.0.0.1', '-p', String(port), '-m', '-1', '-js', '-c', configPath],
+    {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env: {
+        ...process.env,
+        NATS_SERVER_TLS_CA: caFile,
+        NATS_SERVER_TLS_CERT: join(credentialDirectory, 'server', 'cert.pem'),
+        NATS_SERVER_TLS_KEY: join(credentialDirectory, 'server', 'key.pem'),
+        NATS_CONTROL_PLANE_NKEY_PUBLIC: controlPlane.publicKey,
+        NATS_MEDIA_PLANE_NKEY_PUBLIC: media.publicKey,
+        NATS_OPS_AGENT_NKEY_PUBLIC: ops.publicKey,
+      },
+    }
+  );
   let output = '';
   child.stderr.on('data', (data: Buffer) => {
     output = (output + data.toString()).slice(-16_384);
@@ -124,28 +176,26 @@ async function isolatedBroker(deniedSubject?: string) {
     child.once('error', reject);
     child.once('exit', () => resolve());
   });
+  const url = 'tls://127.0.0.1:' + String(port);
   let connection: NatsConnection | undefined;
   try {
     await vi.waitFor(
       async () => {
-        connection = await connect({
-          servers: `nats://127.0.0.1:${port}`,
-          reconnect: false,
-          timeout: 100,
-          user: 'fixture-provisioner',
-          pass: password,
-        });
+        connection = await connect(authOptions(url, caFile, operator, '_INBOX.operator'));
       },
       { timeout: 5000, interval: 20 }
     );
     return {
       connection: connection!,
-      url: `nats://127.0.0.1:${port}`,
+      url,
+      media,
+      caFile,
+      keyring,
       deniedSubscriptionObserved() {
         return (
           deniedSubject !== undefined &&
           output.includes('Subscription Violation') &&
-          output.includes(`Subject "${deniedSubject}"`)
+          output.includes('Subject "' + deniedSubject + '"')
         );
       },
       async setDeniedSubject(subject?: string) {
@@ -330,12 +380,21 @@ const bootReadiness = new Map<string, () => Promise<{ status: number; body: unkn
 
 async function healthChallenge(connection: NatsConnection, boot: string) {
   const key = Buffer.from(fixtureSigner);
-  const command = protocol.newHealthCommand(boot, randomBytes(32).toString('hex'), 'active', true,
-    String(Math.floor(Date.now() / 1000)));
-  const response = await connection.request(`voice.enforce.session.${boot}`,
-    protocol.signCommand(command, key), { timeout: 2000 });
-  const ack = protocol.verifyAck(response.data, command, key,
-    BigInt(Math.floor(Date.now() / 1000))).health();
+  const command = protocol.newHealthCommand(
+    boot,
+    randomBytes(32).toString('hex'),
+    'active',
+    true,
+    String(Math.floor(Date.now() / 1000))
+  );
+  const response = await connection.request(
+    `voice.enforce.session.${boot}`,
+    protocol.signCommand(command, key),
+    { timeout: 2000 }
+  );
+  const ack = protocol
+    .verifyAck(response.data, command, key, BigInt(Math.floor(Date.now() / 1000)))
+    .health();
   expect(ack?.transportOK).toBe(true);
   return ack!.admissionGranted;
 }
@@ -348,17 +407,23 @@ async function signedHealth(connection: NatsConnection, boot: string) {
   await healthChallenge(connection, boot);
   // Placement adds fields to /readyz; the caller asserts those separately.
   // The readiness witness is the actual process response after signature receipt.
-  await vi.waitFor(async () =>
-    expect(await bootReadiness.get(boot)!()).toMatchObject(readiness(boot, true)),
-  { timeout: 15000, interval: 20 });
+  await vi.waitFor(
+    async () => expect(await bootReadiness.get(boot)!()).toMatchObject(readiness(boot, true)),
+    { timeout: 15000, interval: 20 }
+  );
 }
 
 function readiness(boot: string, ready: boolean, transport = true) {
-  return { status: ready ? 200 : 503, body: {
-    ready, voiceEnforcementProtocol: 4, nodeBootId: boot,
-    voiceEnforcementTransportOK: transport,
-    voiceEnforcementAdmissionGranted: ready,
-  } };
+  return {
+    status: ready ? 200 : 503,
+    body: {
+      ready,
+      voiceEnforcementProtocol: 4,
+      nodeBootId: boot,
+      voiceEnforcementTransportOK: transport,
+      voiceEnforcementAdmissionGranted: ready,
+    },
+  };
 }
 
 async function requestBody(request: IncomingMessage) {
@@ -396,9 +461,17 @@ async function controlPlane(connection: NatsConnection) {
         const key = Buffer.from(fixtureSigner);
         const now = String(Math.floor(Date.now() / 1000));
         const headers = Object.entries(request.headers).flatMap(([name, value]) =>
-          Array.isArray(value) ? value.map(value => ({ name, value })) : value === undefined ? [] : [{ name, value }]);
+          Array.isArray(value)
+            ? value.map((value) => ({ name, value }))
+            : value === undefined
+              ? []
+              : [{ name, value }]
+        );
         const decoded = protocol.decodeHttpRequest(endpoint, {
-          method: request.method ?? '', path, headers, body: Buffer.from(body),
+          method: request.method ?? '',
+          path,
+          headers,
+          body: Buffer.from(body),
         });
         protocol.verifyHttpRequest(decoded, key, BigInt(now));
         let payload: protocol.ResponsePayload = null;
@@ -406,34 +479,69 @@ async function controlPlane(connection: NatsConnection) {
         const registration = decoded.connectionRegister();
         const room = decoded.roomRegister();
         if (bootstrap) {
-          bootHealth.set(bootstrap.nodeBootId, () => { healthEnabled = true; });
-          if (!healthEnabled) { response.writeHead(503).end('{}'); return; }
+          bootHealth.set(bootstrap.nodeBootId, () => {
+            healthEnabled = true;
+          });
+          if (!healthEnabled) {
+            response.writeHead(503).end('{}');
+            return;
+          }
           const granted = await healthChallenge(connection, bootstrap.nodeBootId);
-          payload = { version: 1, voiceEnforcementProtocol: 4, nodeBootId: bootstrap.nodeBootId,
-            activation: 'active', transportOK: true, admissionGranted: granted };
+          payload = {
+            version: 1,
+            voiceEnforcementProtocol: 4,
+            nodeBootId: bootstrap.nodeBootId,
+            activation: 'active',
+            transportOK: true,
+            admissionGranted: granted,
+          };
         } else if (registration) {
           const token = String(request.headers.authorization).replace(/^Bearer /, '');
-          const claims = jwt.verify(token, fixtureSigner, { issuer: 'concordvoice-control-plane', algorithms: ['HS256'] });
-          if (typeof claims === 'string' || claims.user_id !== userId) throw new Error('Invalid fixture bearer');
-          const binding: protocol.Binding = { userId, familyId: generation, target: {
-            connectionGeneration: registration.connectionGeneration, nodeBootId: registration.nodeBootId,
-            socketId: registration.socketId, credentialEpoch: registration.credentialEpoch } };
+          const claims = jwt.verify(token, fixtureSigner, {
+            issuer: 'concordvoice-control-plane',
+            algorithms: ['HS256'],
+          });
+          if (typeof claims === 'string' || claims.user_id !== userId)
+            throw new Error('Invalid fixture bearer');
+          const binding: protocol.Binding = {
+            userId,
+            familyId: generation,
+            target: {
+              connectionGeneration: registration.connectionGeneration,
+              nodeBootId: registration.nodeBootId,
+              socketId: registration.socketId,
+              credentialEpoch: registration.credentialEpoch,
+            },
+          };
           connections.set(registration.connectionGeneration, binding);
           payload = { version: 1, voiceEnforcementProtocol: 4, ...binding };
         } else if (room) {
           const binding = connections.get(room.connectionGeneration);
           if (!binding) throw new Error('Missing registered connection');
           registrations.set(room.sessionGeneration, room);
-          payload = { schema: 'concord.auth-room-binding', version: 1, voiceEnforcementProtocol: 4,
-            binding, room: { sessionGeneration: room.sessionGeneration, roomId: room.roomId, roomKind: room.roomKind } };
+          payload = {
+            schema: 'concord.auth-room-binding',
+            version: 1,
+            voiceEnforcementProtocol: 4,
+            binding,
+            room: {
+              sessionGeneration: room.sessionGeneration,
+              roomId: room.roomId,
+              roomKind: room.roomKind,
+            },
+          };
         } else if (endpoint === 'room_release' || endpoint === 'connection_release') {
           releaseAttempts++;
           if (endpoint === 'room_release') roomReleaseAttempts++;
-          if (!releaseEnabled) { response.writeHead(503).end('{}'); return; }
+          if (!releaseEnabled) {
+            response.writeHead(503).end('{}');
+            return;
+          }
           const released = decoded.roomRelease();
           if (released) registrations.delete(released.room.sessionGeneration);
           const releasedConnection = decoded.connectionRelease();
-          if (releasedConnection) connections.delete(releasedConnection.target.connectionGeneration);
+          if (releasedConnection)
+            connections.delete(releasedConnection.target.connectionGeneration);
         }
         const signed = protocol.signHttpResponse(decoded, payload, now, key);
         for (const header of signed.headers) response.setHeader(header.name, header.value);
@@ -497,7 +605,9 @@ async function controlPlane(connection: NatsConnection) {
     registrations,
     connections,
     boundaryErrors,
-    get roomReleaseAttempts() { return roomReleaseAttempts; },
+    get roomReleaseAttempts() {
+      return roomReleaseAttempts;
+    },
     get authorizations() {
       return authorizations;
     },
@@ -552,7 +662,8 @@ async function application(
   natsUrl: string,
   redisUrl: string,
   controlPlaneUrl: string,
-  placement = false
+  placement = false,
+  nats?: { media: NatsRoleCredentials; caFile: string; keyring: string }
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'concord-startup-app-'));
   const port = await unusedPort();
@@ -574,6 +685,11 @@ async function application(
         NUM_WORKERS: '1',
         LOG_LEVEL: 'debug',
         NATS_URL: natsUrl,
+        NATS_NKEY_SEED: nats?.media.seed ?? '',
+        NATS_TLS_CA_FILE: nats?.caFile ?? '',
+        NATS_TLS_CERT_FILE: nats?.media.certFile ?? '',
+        NATS_TLS_KEY_FILE: nats?.media.keyFile ?? '',
+        BUS_MAC_KEYRING: nats?.keyring ?? '',
         REDIS_URL: redisUrl,
         CONTROL_PLANE_URL: controlPlaneUrl,
         ANNOUNCED_IP: '127.0.0.1',
@@ -630,7 +746,9 @@ async function application(
         { timeout: 10_000, interval: 20 }
       );
       const ready = async () => {
-        const response = await fetch(`http://127.0.0.1:${port}/readyz`, { signal: AbortSignal.timeout(1000) });
+        const response = await fetch(`http://127.0.0.1:${port}/readyz`, {
+          signal: AbortSignal.timeout(1000),
+        });
         return { status: response.status, body: await response.json() };
       };
       const state = await ready();
@@ -739,7 +857,7 @@ async function runtime(deniedSubject?: string, placement = false) {
     cp,
     resources,
     async start() {
-      app = await application(broker.url, redis.url, cp.url, placement);
+      app = await application(broker.url, redis.url, cp.url, placement, broker);
       return app;
     },
     async close() {
@@ -755,13 +873,25 @@ describe('actual index voice-command runtime boundaries', () => {
   beforeAll(async () => {
     brokerBinary = await resolveNatsServerBinary();
   }, natsServerAcquisitionTimeoutMs);
+  beforeAll(async () => {
+    const fixture = await prepareNatsCredentials();
+    credentialDirectory = fixture.directory;
+    return fixture.cleanup;
+  }, natsServerAcquisitionTimeoutMs);
 
   it('fails first broker connection before binding HTTP', async () => {
-    const redis = await redisFixture();
+    const f = await runtime();
     const deadPort = await unusedPort();
-    const app = await application(`nats://127.0.0.1:${deadPort}`, redis.url, 'http://127.0.0.1:1');
+    const app = await application(
+      `tls://127.0.0.1:${deadPort}`,
+      f.redis.url,
+      f.cp.url,
+      false,
+      f.broker
+    );
     try {
       await vi.waitFor(() => expect(app.result?.code, app.output).toBe(1), { timeout: 10_000 });
+      expect(app.output).toContain('Failed to connect to NATS');
       expect(app.output).toContain('Fatal error during startup');
       expect(app.output).not.toContain('Media Plane server started');
       await expect(
@@ -769,14 +899,20 @@ describe('actual index voice-command runtime boundaries', () => {
       ).rejects.toThrow();
     } finally {
       await app.close();
-      await redis.close();
+      await f.close();
     }
   }, 15_000);
 
   it('becomes ready on a fresh process restart after the initial broker connection failed', async () => {
     const f = await runtime();
     const deadPort = await unusedPort();
-    const failed = await application(`nats://127.0.0.1:${deadPort}`, f.redis.url, f.cp.url);
+    const failed = await application(
+      `tls://127.0.0.1:${deadPort}`,
+      f.redis.url,
+      f.cp.url,
+      false,
+      f.broker
+    );
     try {
       await vi.waitFor(() => expect(failed.result?.code, failed.output).toBe(1), {
         timeout: 10_000,
@@ -1048,7 +1184,9 @@ describe('actual index voice-command runtime boundaries', () => {
         async () => expect(await app.ready()).toEqual(readiness(held.nodeBootId, false)),
         { timeout: 3500, interval: 20 }
       );
-      const afterLoss = await fetch(`${app.url}/socket.io/?EIO=4&transport=polling`, { signal: AbortSignal.timeout(2000) });
+      const afterLoss = await fetch(`${app.url}/socket.io/?EIO=4&transport=polling`, {
+        signal: AbortSignal.timeout(2000),
+      });
       expect(afterLoss.status).toBe(403);
       expect(await peer.waitForServerDisconnect(5000)).toBeDefined();
       expect(await peer.transportStatus()).toBe(400);
@@ -1076,7 +1214,7 @@ describe('actual index voice-command runtime boundaries', () => {
       app.child.kill('SIGSTOP');
       await new Promise<void>((resolve) => setTimeout(resolve, 5100));
       expect(await alive(workers[0])).toBe(true);
-      replacement = await application(f.broker.url, f.redis.url, f.cp.url);
+      replacement = await application(f.broker.url, f.redis.url, f.cp.url, false, f.broker);
       await vi.waitFor(() => expect(replacement!.result?.code).toBe(1), { timeout: 10_000 });
       expect(replacement.output).not.toContain('Media Plane server started');
       expect(await f.resources.owner()).toEqual(before);
@@ -1172,7 +1310,14 @@ describe('actual index voice-command runtime boundaries', () => {
       expect(health.totalParticipants).toBe(1);
       f.cp.setRelease(false);
       app.child.kill('SIGTERM');
-      await vi.waitFor(() => expect(f.cp.releaseAttempts, `${f.cp.boundaryErrors.join("; ")}\n${app.output}`).toBeGreaterThan(0), { timeout: 5000 });
+      await vi.waitFor(
+        () =>
+          expect(
+            f.cp.releaseAttempts,
+            `${f.cp.boundaryErrors.join('; ')}\n${app.output}`
+          ).toBeGreaterThan(0),
+        { timeout: 5000 }
+      );
       expect(await f.resources.owner()).toEqual(before);
       expect(await app.ready()).toEqual(readiness(before.nodeBootId, false));
       await vi.waitFor(() => expect(app.result?.code, app.output).toBe(1), {

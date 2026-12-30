@@ -35,6 +35,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/middleware"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/opsmetrics"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/storage"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/redistest"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
@@ -541,6 +542,14 @@ type blockingGetStore struct {
 	mu          sync.Mutex
 	gets        int
 	releaseOnce sync.Once
+}
+
+func (s *blockingGetStore) GetObjectWithMeta(ctx context.Context, key string) (io.ReadCloser, storage.ObjectMeta, error) {
+	r, ct, err := s.GetObject(ctx, key)
+	if err != nil {
+		return nil, storage.ObjectMeta{}, err
+	}
+	return r, storage.ObjectMeta{ContentType: ct}, nil
 }
 
 func (s *blockingGetStore) GetObject(ctx context.Context, key string) (io.ReadCloser, string, error) {
@@ -1607,6 +1616,14 @@ type slowStore struct {
 type slowReader struct {
 	io.ReadCloser
 	delay time.Duration
+}
+
+func (s slowStore) GetObjectWithMeta(ctx context.Context, key string) (io.ReadCloser, storage.ObjectMeta, error) {
+	r, ct, err := s.GetObject(ctx, key)
+	if err != nil {
+		return nil, storage.ObjectMeta{}, err
+	}
+	return r, storage.ObjectMeta{ContentType: ct}, nil
 }
 
 func (s slowStore) GetObject(ctx context.Context, key string) (io.ReadCloser, string, error) {
@@ -4281,4 +4298,123 @@ func TestProxyFeedbackScreenshotRejectsNonCanonicalID(t *testing.T) {
 	w := ts.doNoAuth(ts.handler.ProxyFeedbackScreenshot, "GET", feedbackScreenshotsPathPrefix+braced, gin.Params{{Key: "id", Value: braced}})
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+type spyDMConversationNotifier struct {
+	calls []struct {
+		conversationID uuid.UUID
+		name           *string
+		iconURL        *string
+	}
+}
+
+func (s *spyDMConversationNotifier) BroadcastDMConversationUpdated(_ context.Context, conversationID uuid.UUID, name, iconURL *string) {
+	s.calls = append(s.calls, struct {
+		conversationID uuid.UUID
+		name           *string
+		iconURL        *string
+	}{conversationID: conversationID, name: name, iconURL: iconURL})
+}
+
+func TestProxyProfileMediaETagAndErasureRegression(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		purpose  string
+		upload   func(*Handler, *gin.Context)
+		proxy    func(*Handler, *gin.Context)
+		upPath   string
+		getPath  string
+		fileName string
+	}{
+		{
+			name:     "avatar",
+			purpose:  purposeAvatar,
+			upload:   (*Handler).UploadAvatar,
+			proxy:    (*Handler).ProxyAvatar,
+			upPath:   pathUploadAvatar,
+			getPath:  "/api/v1/media/avatars/",
+			fileName: "avatar.png",
+		},
+		{
+			name:     "banner",
+			purpose:  purposeBanner,
+			upload:   (*Handler).UploadBanner,
+			proxy:    (*Handler).ProxyBanner,
+			upPath:   "/api/v1/media/upload/banner",
+			getPath:  "/api/v1/media/banners/",
+			fileName: "banner.png",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := setupMediaTest(t)
+			userID := ts.createTestUser(t, "profetag-"+tc.name)
+			body, ct := multipartBody(t, "file", tc.fileName, makePNG(t, 200, 200), nil)
+			upW := ts.doMultipart(func(c *gin.Context) { tc.upload(ts.handler, c) }, http.MethodPost, tc.upPath, userID, body, ct)
+			require.Equal(t, http.StatusCreated, upW.Code)
+
+			req := func(ifNoneMatch string) *httptest.ResponseRecorder {
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodGet, tc.getPath+userID, nil)
+				if ifNoneMatch != "" {
+					c.Request.Header.Set("If-None-Match", ifNoneMatch)
+				}
+				c.Params = gin.Params{{Key: "user_id", Value: userID}}
+				tc.proxy(ts.handler, c)
+				return w
+			}
+
+			w1 := req("")
+			require.Equal(t, http.StatusOK, w1.Code)
+			assert.Equal(t, cacheControlNoStore, w1.Header().Get(headerCacheControl))
+			etag := w1.Header().Get("ETag")
+			require.NotEmpty(t, etag)
+
+			w2 := req(etag)
+			require.Equal(t, http.StatusNotModified, w2.Code)
+			assert.Equal(t, cacheControlNoStore, w2.Header().Get(headerCacheControl))
+			assert.Equal(t, etag, w2.Header().Get("ETag"))
+			assert.Empty(t, w2.Body.Bytes())
+
+			// Durable erasure tombstone must return 404 even with a previously valid ETag or *.
+			key := ts.liveProfileStorageKey(t, userID, tc.purpose)
+			_, err := ts.db.Exec(`INSERT INTO tier1_erasure_delete_obligations (storage_key) VALUES ($1)`, key)
+			require.NoError(t, err)
+			for _, headerVal := range []string{etag, "*"} {
+				wErased := req(headerVal)
+				require.Equal(t, http.StatusNotFound, wErased.Code)
+				assert.Equal(t, cacheControlNoStore, wErased.Header().Get(headerCacheControl))
+				assert.Empty(t, wErased.Header().Get("ETag"))
+			}
+		})
+	}
+}
+
+func TestUploadDMIconBroadcastsConversationUpdated(t *testing.T) {
+	ts := setupMediaTest(t)
+	notifier := &spyDMConversationNotifier{}
+	ts.handler.SetDMConversationNotifier(notifier)
+	admin := ts.createTestUser(t, "dmiconbcastadmin")
+	member := ts.createTestUser(t, "dmiconbcastmem")
+	convID := ts.createTestGroupDM(t, admin, member)
+	_, err := ts.db.Exec(`UPDATE dm_conversations SET name = $1 WHERE id = $2`, "Night Crew", convID)
+	require.NoError(t, err)
+
+	imgData := makePNG(t, 100, 100)
+	// Non-admin upload fails with 403 and must not broadcast.
+	deniedBody, deniedCT := multipartBody(t, "file", fileIconPng, imgData, map[string]string{keyConversationID: convID})
+	wDenied := ts.doMultipart(ts.handler.UploadDMIcon, http.MethodPost, pathUploadDMIcon, member, deniedBody, deniedCT)
+	require.Equal(t, http.StatusForbidden, wDenied.Code)
+	assert.Empty(t, notifier.calls)
+
+	// Admin upload commits and emits dm_conversation_updated with canonical name & icon_url.
+	okBody, okCT := multipartBody(t, "file", fileIconPng, imgData, map[string]string{keyConversationID: convID})
+	wOK := ts.doMultipart(ts.handler.UploadDMIcon, http.MethodPost, pathUploadDMIcon, admin, okBody, okCT)
+	require.Equal(t, http.StatusCreated, wOK.Code)
+	require.Len(t, notifier.calls, 1)
+	assert.Equal(t, convID, notifier.calls[0].conversationID.String())
+	require.NotNil(t, notifier.calls[0].name)
+	assert.Equal(t, "Night Crew", *notifier.calls[0].name)
+	require.NotNil(t, notifier.calls[0].iconURL)
+	assert.Equal(t, fmt.Sprintf("/api/v1/media/dm-icons/%s", convID), *notifier.calls[0].iconURL)
 }

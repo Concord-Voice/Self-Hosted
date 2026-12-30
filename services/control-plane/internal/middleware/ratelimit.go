@@ -233,6 +233,13 @@ func rateLimit(redis *redis.Client, config RateLimitConfig) gin.HandlerFunc {
 const rateLimitBackendTimeout = 2 * time.Second
 
 func incrementRateLimitCounter(c *gin.Context, redis *redis.Client, config RateLimitConfig, key string) (int64, bool) {
+	if redis == nil {
+		if abortOnRateLimitBackendError(c, config) {
+			return 0, false
+		}
+		c.Next()
+		return 0, false
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), rateLimitBackendTimeout)
 	defer cancel()
 	count, err := redis.Incr(ctx, key).Result()

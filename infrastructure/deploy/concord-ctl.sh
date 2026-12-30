@@ -116,6 +116,9 @@ if [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == selfhost ]]; then
   # Caller environment wins over Compose .env interpolation. Remove every
   # self-host-owned value (and any ad-hoc image override) before rendering or
   # running containers; Compose then loads the installer-owned root .env.
+  unset NATS_CERTS_DIR BUS_MAC_KEYRING NATS_CONTROL_PLANE_NKEY_PUBLIC NATS_CONTROL_PLANE_NKEY_SEED \
+    NATS_MEDIA_PLANE_NKEY_PUBLIC NATS_MEDIA_PLANE_NKEY_SEED NATS_OPS_AGENT_NKEY_PUBLIC NATS_OPS_AGENT_NKEY_SEED \
+    NATS_SERVER_TLS_REVISION NATS_CONTROL_PLANE_TLS_REVISION NATS_MEDIA_PLANE_TLS_REVISION NATS_OPS_AGENT_TLS_REVISION
   unset INSTANCE_TYPE ACTIVITY_HISTORY_CLUSTER_ENABLED \
     CONTROL_PLANE_REPLICA_COUNT ACTIVITY_HISTORY_OPERATOR_NAME \
     ACTIVITY_HISTORY_PRIVACY_POLICY_URL ATTACHMENT_WRITE_BACKEND CONTROL_PLANE_IMAGE \
@@ -127,6 +130,43 @@ fi
 DEPLOY_REPO="${DEPLOY_REPO:-https://github.com/Concord-Voice/Self-Hosted.git}"
 COMPOSE_OVERRIDE="${COMPOSE_OVERRIDE:-docker-compose.staging.yml}"
 REDIS_CREDENTIAL_MODE="${REDIS_CREDENTIAL_MODE:-legacy}"
+# Managed deployments have two canonical writers. Require one raw Compose
+# entry and one shell-quoted entry, both matching the loaded configuration.
+nats_managed_writer_consistency_guard() {
+  local root_file="${CONFIG_ROOT}/.env" deploy_file="${CONFIG_DEPLOY_DIR}/deploy.env.local"
+  local key line root_value deploy_value root_count deploy_count
+  local keys=(NATS_CERTS_DIR BUS_MAC_KEYRING
+    NATS_CONTROL_PLANE_NKEY_SEED NATS_CONTROL_PLANE_NKEY_PUBLIC
+    NATS_MEDIA_PLANE_NKEY_SEED NATS_MEDIA_PLANE_NKEY_PUBLIC
+    NATS_OPS_AGENT_NKEY_SEED NATS_OPS_AGENT_NKEY_PUBLIC
+    NATS_SERVER_TLS_REVISION NATS_CONTROL_PLANE_TLS_REVISION
+    NATS_MEDIA_PLANE_TLS_REVISION NATS_OPS_AGENT_TLS_REVISION)
+  [[ -f "$root_file" && ! -L "$root_file" && -f "$deploy_file" && ! -L "$deploy_file" ]] || {
+    echo 'nats: canonical writer pair is missing' >&2
+    return 1
+  }
+  for key in "${keys[@]}"; do
+    root_count=0 deploy_count=0 root_value='' deploy_value=''
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$line" == "$key="* ]]; then
+        root_count=$((root_count + 1))
+        root_value="${line#*=}"
+      fi
+    done < "$root_file"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$line" == "$key="* ]]; then
+        deploy_count=$((deploy_count + 1))
+        deploy_value="${line#*=}"
+      fi
+    done < "$deploy_file"
+    if [[ "$root_count" != 1 || "$deploy_count" != 1 || -z "$root_value" \
+       || "$root_value" != "${!key:-}" || "$deploy_value" != "${!key@Q}" ]]; then
+      echo "nats: canonical writers disagree on $key" >&2
+      return 1
+    fi
+  done
+}
+
 redis_managed_writer_consistency_guard() {
   local root_file="${CONFIG_ROOT}/.env" deploy_file="${CONFIG_DEPLOY_DIR}/deploy.env.local"
   local key line root_value deploy_value root_count deploy_count
@@ -6771,6 +6811,7 @@ case "${1:-help}" in
     if [[ "${1:-}" != docker-clean && "$ACTIVITY_HISTORY_CONTRACT_MODE" == managed \
        && "$COMPOSE_OVERRIDE" == docker-compose.production.yml ]]; then
       redis_managed_writer_consistency_guard || exit 1
+      nats_managed_writer_consistency_guard || exit 1
       # Re-read the canonical pair under the lock (#3931), exactly as Redis does.
       turn_managed_writer_consistency_guard || exit 1
     fi
@@ -7974,7 +8015,7 @@ else:
         rm -f "$tmp"
         return 1
       fi
-      if (( owner_markers != 1 || scoped_replacements != 3 || provenance_markers != 1 || provenance_bad )); then
+      if (( owner_markers != 1 || scoped_replacements != 4 || provenance_markers != 1 || provenance_bad )); then
         rm -f "$tmp"
         return 1
       fi
@@ -8590,6 +8631,7 @@ else:
     if [[ "$ACTIVITY_HISTORY_CONTRACT_MODE" == managed \
        && "$COMPOSE_OVERRIDE" == docker-compose.production.yml ]]; then
       redis_managed_writer_consistency_guard || exit 1
+      nats_managed_writer_consistency_guard || exit 1
       # The prompt above is unbounded: a TURN mode written meanwhile must not
       # reach the wipe with the model computed before it (#3931).
       turn_managed_writer_consistency_guard || exit 1

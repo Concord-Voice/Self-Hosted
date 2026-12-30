@@ -2,6 +2,7 @@ package admin_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -86,4 +87,51 @@ func TestEnrollmentToken_MintRequiresAdminID(t *testing.T) {
 
 	_, err := store.MintEnrollmentToken(ctx, "", 1)
 	require.Error(t, err)
+}
+
+func TestEnrollmentToken_ConcurrentConsumeAllowsExactlyOne(t *testing.T) {
+	rdb, cleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(cleanup)
+	ctx := context.Background()
+	store := admin.NewEnrollmentStore(rdb)
+
+	adminID := uniqueAdminUsername("admin-id")
+	token, err := store.MintEnrollmentToken(ctx, adminID, 3)
+	require.NoError(t, err)
+
+	const workers = 20
+	type result struct {
+		adminID string
+		gen     int64
+		err     error
+	}
+	results := make([]result, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			gotID, gotGen, consumeErr := store.ConsumeEnrollmentToken(ctx, token)
+			results[idx] = result{adminID: gotID, gen: gotGen, err: consumeErr}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	successes := 0
+	invalids := 0
+	for _, res := range results {
+		if res.err == nil {
+			successes++
+			assert.Equal(t, adminID, res.adminID)
+			assert.Equal(t, int64(3), res.gen)
+		} else {
+			assert.ErrorIs(t, res.err, admin.ErrEnrollTokenInvalid)
+			invalids++
+		}
+	}
+	assert.Equal(t, 1, successes)
+	assert.Equal(t, workers-1, invalids)
 }

@@ -25,6 +25,7 @@ func gatedVoiceSubscriber() *NATSSubscriber {
 	return &NATSSubscriber{
 		log:             logger.New("test"),
 		voiceRoomBudget: newVoiceRoomBudget(),
+		voiceJoinBudget: newVoiceJoinBudget(),
 	}
 }
 
@@ -36,7 +37,7 @@ func roomPayload(channelID string) []byte {
 func TestPayloadWithoutChannelIDNeverReachesEnqueue(t *testing.T) {
 	s := gatedVoiceSubscriber()
 	admitted := 0
-	gated := s.gateVoiceLifecycle(func(string, []byte) { admitted++ })
+	gated := signedLifecycleGate(t, s, func(string, []byte) { admitted++ })
 
 	gated("voice.joined", []byte(`{"userId":"`+uuid.New().String()+`"}`))
 	gated("voice.joined", []byte(`{"channelId":""}`))
@@ -59,7 +60,7 @@ func TestPayloadWithoutChannelIDNeverReachesEnqueue(t *testing.T) {
 func TestNonUUIDChannelIDIsRejected(t *testing.T) {
 	s := gatedVoiceSubscriber()
 	admitted := 0
-	gated := s.gateVoiceLifecycle(func(string, []byte) { admitted++ })
+	gated := signedLifecycleGate(t, s, func(string, []byte) { admitted++ })
 
 	gated("voice.joined", roomPayload("not-a-uuid"))
 	gated("voice.joined", roomPayload(strings.Repeat("A", 100_000)))
@@ -73,7 +74,7 @@ func TestNonUUIDChannelIDIsRejected(t *testing.T) {
 func TestHonestPayloadWithChannelIDIsAdmitted(t *testing.T) {
 	s := gatedVoiceSubscriber()
 	admitted := 0
-	gated := s.gateVoiceLifecycle(func(string, []byte) { admitted++ })
+	gated := signedLifecycleGate(t, s, func(string, []byte) { admitted++ })
 
 	gated("voice.joined", roomPayload(uuid.New().String()))
 
@@ -96,7 +97,7 @@ func TestHonestPayloadWithChannelIDIsAdmitted(t *testing.T) {
 func TestAFloodOfNewRoomKeysDoesNotDenyAnHonestNewRoom(t *testing.T) {
 	s := gatedVoiceSubscriber()
 	admitted := map[string]int{}
-	gated := s.gateVoiceLifecycle(func(_ string, d []byte) { admitted[string(d)]++ })
+	gated := signedLifecycleGate(t, s, func(_ string, d []byte) { admitted[string(d)]++ })
 
 	for range 4096 {
 		gated("voice.joined", roomPayload(uuid.New().String()))
@@ -116,7 +117,7 @@ func TestAFloodOfNewRoomKeysDoesNotDenyAnHonestNewRoom(t *testing.T) {
 func TestAnHonestColdStartIsAdmittedInFull(t *testing.T) {
 	s := gatedVoiceSubscriber()
 	admitted := 0
-	gated := s.gateVoiceLifecycle(func(string, []byte) { admitted++ })
+	gated := signedLifecycleGate(t, s, func(string, []byte) { admitted++ })
 
 	rooms := make([]string, 1000)
 	for i := range rooms {
@@ -141,7 +142,7 @@ func TestAnHonestColdStartIsAdmittedInFull(t *testing.T) {
 func TestOneNoisyRoomDoesNotShedAnother(t *testing.T) {
 	s := gatedVoiceSubscriber()
 	seen := map[string]int{}
-	gated := s.gateVoiceLifecycle(func(_ string, data []byte) { seen[string(data)]++ })
+	gated := signedLifecycleGate(t, s, func(_ string, data []byte) { seen[string(data)]++ })
 
 	noisy := roomPayload(uuid.New().String())
 	quiet := roomPayload(uuid.New().String())
@@ -167,7 +168,7 @@ func TestGateShedsAreReportedAggregatedNotPerMessage(t *testing.T) {
 	reports := 0
 	s.ingressShedObservedHook = func(c string) { classes[c]++ }
 	s.ingressShedLoggedHook = func() { reports++ }
-	gated := s.gateVoiceLifecycle(func(string, []byte) {})
+	gated := signedLifecycleGate(t, s, func(string, []byte) {})
 
 	for range 10_000 {
 		gated("voice.joined", []byte(`{}`)) // G1 rejects every one
@@ -182,10 +183,10 @@ func TestGateShedsAreReportedAggregatedNotPerMessage(t *testing.T) {
 	require.LessOrEqual(t, reports, 2, "10000 sheds must not buy 10000 log writes")
 }
 
-func TestUnwiredVoiceGateAdmitsEverything(t *testing.T) {
+func TestSignedVoiceGateWithNoBudgets(t *testing.T) {
 	s := &NATSSubscriber{log: logger.New("test")}
 	admitted := 0
-	gated := s.gateVoiceLifecycle(func(string, []byte) { admitted++ })
+	gated := signedLifecycleGate(t, s, func(string, []byte) { admitted++ })
 
 	for range 10 {
 		gated("voice.joined", roomPayload(uuid.New().String()))
@@ -208,7 +209,7 @@ func TestUnwiredVoiceGateAdmitsEverything(t *testing.T) {
 func TestUUIDAliasesCollapseToOneBudgetKey(t *testing.T) {
 	s := gatedVoiceSubscriber()
 	admitted := 0
-	gated := s.gateVoiceLifecycle(func(string, []byte) { admitted++ })
+	gated := signedLifecycleGate(t, s, func(string, []byte) { admitted++ })
 
 	canonical := uuid.New().String()
 	aliases := []string{
@@ -378,7 +379,7 @@ func TestReportShedWritesAnAggregatedLogLine(t *testing.T) {
 func TestProducerChurnCannotStarveGenuineLifecycleEvents(t *testing.T) {
 	s := gatedVoiceSubscriber()
 	admitted := map[string]int{}
-	gated := s.gateVoiceLifecycle(func(subj string, _ []byte) { admitted[subj]++ })
+	gated := signedLifecycleGate(t, s, func(subj string, _ []byte) { admitted[subj]++ })
 
 	room := roomPayload(uuid.New().String())
 
@@ -401,7 +402,7 @@ func TestProducerChurnCannotStarveGenuineLifecycleEvents(t *testing.T) {
 		"churn must not shed a single genuine voice.left -- the PoC measured "+
 			"486 offered and zero admitted")
 	require.Equal(t, 20, admitted["voice.joined"],
-		"a shed joined is unrecoverable: one INSERT site, removal-only reconciliation")
+		"producer churn must not consume the independent join budget")
 	require.Equal(t, 20, admitted["voice.room_empty"],
 		"a shed room_empty is terminal: the room is already destroyed")
 }
@@ -412,22 +413,16 @@ func TestProducerChurnCannotStarveGenuineLifecycleEvents(t *testing.T) {
 // volume, not forged state-transition volume. If someone reattaches metering to
 // these subjects "for symmetry", this goes red and the removal note above
 // explains why the symmetry is wrong.
-func TestOneShotTransitionsAreNeverMetered(t *testing.T) {
+func TestTerminalTransitionsAreNeverMetered(t *testing.T) {
 	s := gatedVoiceSubscriber()
 	admitted := 0
-	gated := s.gateVoiceLifecycle(func(string, []byte) { admitted++ })
+	gated := signedLifecycleGate(t, s, func(string, []byte) { admitted++ })
 
 	room := roomPayload(uuid.New().String())
 	const burstsWorth = voiceRoomBudgetBurst * 4
 
-	// EVERY one-shot subject, not only voice.joined. Metering any one of them is
-	// the same permanent divergence, and a version of this test that saturated
-	// only voice.joined stayed green while voice.left or voice.room_empty could
-	// be metered freely -- the churn test above offers 20 of each, well under the
-	// burst, so it did not cover the gap either (CodeRabbit, PR #2871).
-	for _, subject := range []string{
-		natsSubjectVoiceJoined, natsSubjectVoiceLeft, natsSubjectVoiceRoomEmpty,
-	} {
+	// Neither terminal transition can be reconstructed from the next join.
+	for _, subject := range []string{natsSubjectVoiceLeft, natsSubjectVoiceRoomEmpty} {
 		admitted = 0
 		for range burstsWorth {
 			gated(subject, room)
@@ -491,7 +486,7 @@ func TestOversizedPayloadsAreRefusedBeforeParsing(t *testing.T) {
 	admitted := 0
 	classes := map[string]int{}
 	s.ingressShedObservedHook = func(c string) { classes[c]++ }
-	gated := s.gateVoiceLifecycle(func(string, []byte) { admitted++ })
+	gated := signedLifecycleGate(t, s, func(string, []byte) { admitted++ })
 
 	room := uuid.New().String()
 	// MALFORMED and oversized -- unterminated string, no closing brace. This is

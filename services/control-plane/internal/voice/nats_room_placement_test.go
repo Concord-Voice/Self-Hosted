@@ -4,19 +4,29 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"os"
 	"testing"
 	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/roomplacement"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
+
+func authenticatedVoiceNATSClients(t *testing.T) (*natsclient.Client, *natsclient.Client) {
+	t.Helper()
+	url, fixture := natstest.StartBroker(t)
+	natstest.SetControlPlaneEnv(t, fixture)
+	t.Setenv("NATS_URL", url)
+	return natstest.ConnectRole(t, url, fixture, natstest.ServiceControlPlane),
+		natstest.ConnectRole(t, url, fixture, natstest.ServiceMediaPlane)
+}
 
 func TestGuardLifecycleEventRequiresD8FieldsAndHonorsNonAuthoritativeHeartbeat(t *testing.T) {
 	server := miniredis.RunT(t)
@@ -98,7 +108,7 @@ func TestRefreshOnlyTerminalEventsNeverEnterFullHandlers(t *testing.T) {
 				"channelId": roomID,
 				"userId":    "550e8400-e29b-41d4-a716-446655440011",
 				"colour":    "blue", "instance_id": "blue-42",
-				"timestamp": now.Format(time.RFC3339Nano),
+				"nodeBootId": TestMediaBootID.String(), "timestamp": now.Format(time.RFC3339Nano),
 			})
 			require.NoError(t, err)
 
@@ -128,7 +138,9 @@ func refreshOnlyTestSubscriber(t *testing.T) (*NATSSubscriber, *sql.DB, *minired
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
-	subscriber := NewNATSSubscriber(db, logger.New("test"), nil, nil, client, nil, nil)
+	log := logger.New("test")
+	resolver := rbac.NewResolver(db, rbac.NewPermissionCache(client), log)
+	subscriber := NewNATSSubscriber(db, log, nil, nil, client, resolver, nil)
 	subscriber.SetLifecyclePlacementEnabled(true)
 	require.NoError(t, server.Set("voice:room_owner:"+channelID.String(), "blue"))
 	return subscriber, db, server, channelID, userID
@@ -152,7 +164,7 @@ func TestRefreshOnlyJoinCannotRemoveAnotherChannel(t *testing.T) {
 		"channelId": target.String(), "userId": userID.String(),
 		"colour": "blue", "instance_id": "blue-42",
 		"admissionId": admissionID.String(), "socketId": "socket-test",
-		"timestamp": now.Format(time.RFC3339Nano),
+		"nodeBootId": TestMediaBootID.String(), "timestamp": now.Format(time.RFC3339Nano),
 	})
 	require.NoError(t, err)
 	subscriber.handleVoiceLifecycleEvent(natsSubjectVoiceJoined, frame, now)
@@ -177,7 +189,7 @@ func TestRefreshOnlyJoinConsumesExactIntentAndAdmission(t *testing.T) {
 		"channelId": target.String(), "userId": userID.String(),
 		"colour": "blue", "instance_id": "blue-42",
 		"admissionId": admissionID.String(), "socketId": "socket-test",
-		"timestamp": now.Format(time.RFC3339Nano),
+		"nodeBootId": TestMediaBootID.String(), "timestamp": now.Format(time.RFC3339Nano),
 	})
 	require.NoError(t, err)
 	subscriber.handleVoiceLifecycleEvent(natsSubjectVoiceJoined, frame, now)
@@ -218,7 +230,7 @@ func TestRefreshOnlyJoinSpendsIntentAfterDatabaseRollback(t *testing.T) {
 	require.NoError(t, err)
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	admission := &voiceJoinedAdmission{admissionID: admissionID, socketID: "socket-test"}
-	err = subscriber.refreshOnlyJoined(t.Context(), target, userID, now, admission)
+	err = subscriber.refreshOnlyJoined(withLifecycleOrigin(t.Context(), TestMediaBootID), target, userID, now, admission)
 	require.ErrorContains(t, err, "injected_refresh_only_failure")
 	intentKey := "voice:join_intent:" + target.String() + ":" + userID.String()
 	require.False(t, server.Exists(intentKey), "failed insert still spends the one-use intent")
@@ -227,12 +239,7 @@ func TestRefreshOnlyJoinSpendsIntentAfterDatabaseRollback(t *testing.T) {
 	require.Zero(t, participantCount)
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM voice_pending_admissions WHERE channel_id = $1 AND user_id = $2`, target, userID).Scan(&pendingCount))
 	require.Equal(t, 1, pendingCount)
-	url := os.Getenv("NATS_URL")
-	if url == "" {
-		url = "nats://localhost:4222"
-	}
-	publisher := natstest.Connect(t, url)
-	observer := natstest.Connect(t, url)
+	publisher, observer := authenticatedVoiceNATSClients(t)
 	disconnects := make(chan map[string]string, 1)
 	subscription, err := observer.Subscribe(natsSubjectEnforceDisconnect, func(data []byte) {
 		var payload map[string]string
@@ -249,7 +256,7 @@ func TestRefreshOnlyJoinSpendsIntentAfterDatabaseRollback(t *testing.T) {
 		"channelId": target.String(), "userId": userID.String(),
 		"colour": "blue", "instance_id": "blue-42",
 		"admissionId": admissionID.String(), "socketId": "socket-test",
-		"timestamp": now.Format(time.RFC3339Nano),
+		"nodeBootId": TestMediaBootID.String(), "timestamp": now.Format(time.RFC3339Nano),
 	})
 	require.NoError(t, err)
 	subscriber.handleVoiceLifecycleEvent(natsSubjectVoiceJoined, frame, now)
@@ -267,7 +274,7 @@ func TestRefreshOnlyJoinSpendsIntentAfterDatabaseRollback(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, subscriber.roomPlacement.MintJoinIntent(t.Context(), target.String(), userID.String()),
 		"a fresh client authorization may mint a new intent")
-	err = subscriber.refreshOnlyJoined(t.Context(), target, userID, now, admission)
+	err = subscriber.refreshOnlyJoined(withLifecycleOrigin(t.Context(), TestMediaBootID), target, userID, now, admission)
 	require.NoError(t, err)
 	require.False(t, server.Exists(intentKey))
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM voice_participants WHERE channel_id = $1 AND user_id = $2`, target, userID).Scan(&participantCount))
@@ -299,7 +306,7 @@ func TestRefreshOnlyJoinExistingRowConsumesExactAdmission(t *testing.T) {
 				"channelId": target.String(), "userId": userID.String(),
 				"colour": "blue", "instance_id": "blue-42",
 				"admissionId": eventAdmissionID.String(), "socketId": "socket-test",
-				"timestamp": now.Format(time.RFC3339Nano),
+				"nodeBootId": TestMediaBootID.String(), "timestamp": now.Format(time.RFC3339Nano),
 			})
 			require.NoError(t, err)
 			subscriber.handleVoiceLifecycleEvent(natsSubjectVoiceJoined, frame, now)
@@ -319,12 +326,7 @@ func TestRefreshOnlyJoinExistingRowConsumesExactAdmission(t *testing.T) {
 }
 
 func TestRefreshOnlyJoinRejectsMismatchedAdmissionAtExactSocket(t *testing.T) {
-	url := os.Getenv("NATS_URL")
-	if url == "" {
-		url = "nats://localhost:4222"
-	}
-	publisher := natstest.Connect(t, url)
-	observer := natstest.Connect(t, url)
+	publisher, observer := authenticatedVoiceNATSClients(t)
 	disconnects := make(chan map[string]string, 1)
 	subscription, err := observer.Subscribe(natsSubjectEnforceDisconnect, func(data []byte) {
 		var payload map[string]string
@@ -349,7 +351,7 @@ func TestRefreshOnlyJoinRejectsMismatchedAdmissionAtExactSocket(t *testing.T) {
 		"channelId": target.String(), "userId": userID.String(),
 		"colour": "blue", "instance_id": "blue-42",
 		"admissionId": staleAdmission.String(), "socketId": "stale-socket",
-		"timestamp": now.Format(time.RFC3339Nano),
+		"nodeBootId": TestMediaBootID.String(), "timestamp": now.Format(time.RFC3339Nano),
 	})
 	require.NoError(t, err)
 	subscriber.handleVoiceLifecycleEvent(natsSubjectVoiceJoined, frame, now)
@@ -386,7 +388,7 @@ func TestRefreshOnlyHeartbeatUpdatesOnlyExistingRowsInItsChannel(t *testing.T) {
 	frame, err := json.Marshal(map[string]any{
 		"channelId": target.String(), "userIds": []string{userID.String(), otherUser.String()},
 		"colour": "blue", "instance_id": "blue-42",
-		"participants_authoritative": true, "timestamp": now.Format(time.RFC3339Nano),
+		"participants_authoritative": true, "nodeBootId": TestMediaBootID.String(), "timestamp": now.Format(time.RFC3339Nano),
 	})
 	require.NoError(t, err)
 	subscriber.handleVoiceLifecycleEvent(natsSubjectVoiceHeartbeat, frame, now)
@@ -411,7 +413,7 @@ func TestRefreshOnlyHeartbeatWaitsForParticipantLifecycleLock(t *testing.T) {
 	require.NoError(t, LockServerVoiceLifecycleTx(t.Context(), lockTx, userID))
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	err = subscriber.refreshOnlyHeartbeat(ctx, target, []uuid.UUID{userID}, time.Now().UTC())
+	err = subscriber.refreshOnlyHeartbeat(withLifecycleOrigin(ctx, TestMediaBootID), target, []uuid.UUID{userID}, time.Now().UTC())
 	require.Error(t, err)
 	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 	var watermark time.Time
@@ -457,7 +459,7 @@ func TestRefreshOnlyDMDoesNotMutateParticipantRows(t *testing.T) {
 	frame, err := json.Marshal(map[string]any{
 		"channelId": conversationID.String(), "userIds": []string{userID.String()},
 		"colour": "blue", "instance_id": "blue-42",
-		"participants_authoritative": true, "timestamp": now.Format(time.RFC3339Nano),
+		"participants_authoritative": true, "nodeBootId": TestMediaBootID.String(), "timestamp": now.Format(time.RFC3339Nano),
 	})
 	require.NoError(t, err)
 	subscriber.handleVoiceLifecycleEvent(natsSubjectVoiceHeartbeat, frame, now)

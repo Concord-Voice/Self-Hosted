@@ -110,7 +110,7 @@ func TestInitiatePerCallerLimitDoesNotBlockOtherClients(t *testing.T) {
 	require.Empty(t, keys, "invalid binding must not spend an initiation budget")
 
 	firstCallerKey := "ratelimit:sso:initiate:google:192.0.2.10"
-	require.NoError(t, rdb.Set(ctx, firstCallerKey, "600", time.Minute).Err())
+	require.NoError(t, rdb.Set(ctx, firstCallerKey, "10", 15*time.Minute).Err())
 	blocked := request("google", "192.0.2.10:1234", "198.51.100.20", testSSOClientBinding)
 	require.Equal(t, http.StatusTooManyRequests, blocked.Code, blocked.Body.String())
 	require.Contains(t, blocked.Body.String(), "rate_limited")
@@ -120,13 +120,44 @@ func TestInitiatePerCallerLimitDoesNotBlockOtherClients(t *testing.T) {
 	require.Empty(t, putter.calls)
 
 	// A stale provider-wide key must not let one caller deny service to another.
-	require.NoError(t, rdb.Set(ctx, "ratelimit:sso:initiate:google", "600", time.Minute).Err())
+	require.NoError(t, rdb.Set(ctx, "ratelimit:sso:initiate:google", "10", 15*time.Minute).Err())
 	allowed := request("google", "198.51.100.20:1234", "", testSSOClientBinding)
 	require.Equal(t, http.StatusOK, allowed.Code, allowed.Body.String())
 	count, err := rdb.Get(ctx, "ratelimit:sso:initiate:google:198.51.100.20").Int64()
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count)
 	otherProvider := request("apple", "192.0.2.10:1234", "", testSSOClientBinding)
+	require.Equal(t, http.StatusOK, otherProvider.Code, otherProvider.Body.String())
+	require.Len(t, putter.calls, 1)
+}
+
+func TestInitiatePerCallerLimitAggregatesIPv6Prefix(t *testing.T) {
+	r, rdb, putter := newDualProviderInitiateRig(t)
+	ctx := context.Background()
+	challenge := strings.Repeat("a", 43)
+	request := func(provider, remoteAddr string) *httptest.ResponseRecorder {
+		target := "/api/v1/auth/sso/" + provider + "?redirect_uri=" + url.QueryEscape(initiateRedirect) + "&code_challenge=" + challenge
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.RemoteAddr = remoteAddr
+		req.Header.Set("X-Concord-SSO-Client-Binding", testSSOClientBinding)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	// middleware.IPBucket masks native IPv6 addresses to their /64 network address.
+	require.NoError(t, rdb.Set(ctx, "ratelimit:sso:initiate:google:2001:db8:abcd:1234::", "10", 15*time.Minute).Err())
+	blocked := request("google", "[2001:db8:abcd:1234::2]:1234")
+	require.Equal(t, http.StatusTooManyRequests, blocked.Code, blocked.Body.String())
+	require.Contains(t, blocked.Body.String(), "rate_limited")
+	states, err := rdb.Keys(ctx, "sso_state:*").Result()
+	require.NoError(t, err)
+	require.Empty(t, states)
+	require.Empty(t, putter.calls)
+
+	otherPrefix := request("google", "[2001:db8:abcd:5678::1]:1234")
+	require.Equal(t, http.StatusOK, otherPrefix.Code, otherPrefix.Body.String())
+	otherProvider := request("apple", "[2001:db8:abcd:1234::2]:1234")
 	require.Equal(t, http.StatusOK, otherProvider.Code, otherProvider.Body.String())
 	require.Len(t, putter.calls, 1)
 }

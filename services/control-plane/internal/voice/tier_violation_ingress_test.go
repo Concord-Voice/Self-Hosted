@@ -59,22 +59,23 @@ type tierViolationDoor struct {
 // Subscribe registers on the tier-violation queue group -- while gated is the
 // voice.* wildcard handler, which must NOT route the subject to the door
 // (TestTierViolationWildcardCopyIsDroppedSilently).
-func newTierViolationDoor() *tierViolationDoor {
+func newTierViolationDoor(t *testing.T) *tierViolationDoor {
 	d := &tierViolationDoor{sink: &recordingTierViolationSink{}, classes: map[string]int{}}
 	d.s = &NATSSubscriber{
 		log:                     logger.New("test"),
 		voiceRoomBudget:         newVoiceRoomBudget(),
+		voiceJoinBudget:         newVoiceJoinBudget(),
 		tierViolationUserBudget: newTierViolationUserBudget(),
 		tierViolationBudget:     newTierViolationBudget(),
 		tierViolations:          d.sink,
 	}
 	d.s.ingressShedObservedHook = func(c string) { d.classes[c]++ }
-	d.gated = d.s.gateVoiceLifecycle(func(string, []byte) { d.enqueued++ })
+	d.gated = signedLifecycleGate(t, d.s, func(string, []byte) { d.enqueued++ })
 	return d
 }
 
-func (d *tierViolationDoor) send(payload string) {
-	d.s.admitTierViolation([]byte(payload))
+func (d *tierViolationDoor) send(t *testing.T, payload string) {
+	d.s.admitTierViolation(signedTierReport(t, d.s, []byte(payload)))
 }
 
 func tierViolationPayload(userID, reason string) string {
@@ -82,11 +83,11 @@ func tierViolationPayload(userID, reason string) string {
 }
 
 func TestTierViolationDoorRecordsAValidReport(t *testing.T) {
-	d := newTierViolationDoor()
+	d := newTierViolationDoor(t)
 	user := uuid.New()
 
-	d.send(tierViolationPayload(user.String(), "audio_ptime_below_tier"))
-	d.send(tierViolationPayload(user.String(), "audio_bitrate_over_tier"))
+	d.send(t, tierViolationPayload(user.String(), "audio_ptime_below_tier"))
+	d.send(t, tierViolationPayload(user.String(), "audio_bitrate_over_tier"))
 
 	require.Equal(t, []recordedTierViolation{
 		{userID: user, reason: entitlements.ViolationAudioPtimeBelowTier},
@@ -120,8 +121,8 @@ func TestTierViolationDoorRejectsWithoutRecording(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			d := newTierViolationDoor()
-			d.send(tc.payload)
+			d := newTierViolationDoor(t)
+			d.send(t, tc.payload)
 			assert.Zero(t, d.sink.count(), "a rejected report records nothing")
 			assert.Equal(t, map[string]int{tc.class: 1}, d.classes)
 			assert.Zero(t, d.enqueued)
@@ -130,16 +131,16 @@ func TestTierViolationDoorRejectsWithoutRecording(t *testing.T) {
 }
 
 func TestTierViolationDoorMetersPerUser(t *testing.T) {
-	d := newTierViolationDoor()
+	d := newTierViolationDoor(t)
 	user := uuid.New().String()
 	for i := 0; i < tierViolationUserBudgetBurst+3; i++ {
-		d.send(tierViolationPayload(user, "audio_bitrate_over_tier"))
+		d.send(t, tierViolationPayload(user, "audio_bitrate_over_tier"))
 	}
 	assert.Equal(t, tierViolationUserBudgetBurst, d.sink.count())
 	assert.Equal(t, map[string]int{"ingress_budget": 3}, d.classes)
 
 	// Another user is unaffected by the first one's exhaustion.
-	d.send(tierViolationPayload(uuid.New().String(), "audio_bitrate_over_tier"))
+	d.send(t, tierViolationPayload(uuid.New().String(), "audio_bitrate_over_tier"))
 	assert.Equal(t, tierViolationUserBudgetBurst+1, d.sink.count())
 }
 
@@ -147,16 +148,16 @@ func TestTierViolationDoorMetersPerUser(t *testing.T) {
 // budget is what bounds them. The per-user budget runs FIRST, so one user's
 // flood spends at most its own burst of the global tokens.
 func TestTierViolationDoorMetersGloballyAfterPerUser(t *testing.T) {
-	d := newTierViolationDoor()
+	d := newTierViolationDoor(t)
 	noisy := uuid.New().String()
 	for i := 0; i < 50; i++ {
-		d.send(tierViolationPayload(noisy, "audio_bitrate_over_tier"))
+		d.send(t, tierViolationPayload(noisy, "audio_bitrate_over_tier"))
 	}
 	require.Equal(t, tierViolationUserBudgetBurst, d.sink.count())
 
 	remaining := tierViolationBudgetBurst - tierViolationUserBudgetBurst
 	for i := 0; i < remaining+5; i++ {
-		d.send(tierViolationPayload(uuid.New().String(), "audio_ptime_below_tier"))
+		d.send(t, tierViolationPayload(uuid.New().String(), "audio_ptime_below_tier"))
 	}
 	assert.Equal(t, tierViolationBudgetBurst, d.sink.count(),
 		"distinct ids are capped by the global burst")
@@ -166,7 +167,7 @@ func TestTierViolationDoorMetersGloballyAfterPerUser(t *testing.T) {
 // Routing tier_violation first must not change what happens to everything
 // else on voice.*.
 func TestTierViolationRoutingLeavesOtherSubjectsUnchanged(t *testing.T) {
-	d := newTierViolationDoor()
+	d := newTierViolationDoor(t)
 	d.gated("voice.producer_added", roomPayload(uuid.New().String()))
 	d.gated(natsSubjectVoiceJoined, roomPayload(uuid.New().String()))
 	assert.Equal(t, map[string]int{"unhandled_subject": 1}, d.classes)
@@ -175,10 +176,10 @@ func TestTierViolationRoutingLeavesOtherSubjectsUnchanged(t *testing.T) {
 }
 
 func TestTierViolationDoorWithoutASinkIsANoOp(t *testing.T) {
-	d := newTierViolationDoor()
+	d := newTierViolationDoor(t)
 	d.s.tierViolations = nil
 	assert.NotPanics(t, func() {
-		d.send(tierViolationPayload(uuid.New().String(), "audio_ptime_below_tier"))
+		d.send(t, tierViolationPayload(uuid.New().String(), "audio_ptime_below_tier"))
 	})
 	assert.Empty(t, d.classes)
 }
@@ -187,23 +188,24 @@ func TestSetTierViolationRecorderWiresTheSink(t *testing.T) {
 	s := NewNATSSubscriber(nil, logger.New("test"), nil, nil, nil, nil, nil)
 	sink := &recordingTierViolationSink{}
 	s.SetTierViolationRecorder(sink)
-	s.admitTierViolation([]byte(tierViolationPayload(uuid.New().String(), "audio_ptime_below_tier")))
+	s.SetBusMAC(ingressTestKeyring(t))
+	s.admitTierViolation(signedTierReport(t, s, []byte(tierViolationPayload(uuid.New().String(), "audio_ptime_below_tier"))))
 	assert.Equal(t, 1, sink.count())
 }
 
 // The report line is aggregated and carries only the class and a count.
 func TestTierViolationShedReportIsAggregated(t *testing.T) {
 	var sink bytes.Buffer
-	d := newTierViolationDoor()
+	d := newTierViolationDoor(t)
 	d.s.log = logger.NewWithWriter(&sink)
 	user := uuid.New().String()
 
-	d.send(`{"userId":"` + user + `"`) // arms the interval silently
+	d.send(t, `{"userId":"`+user+`"`) // arms the interval silently
 	require.Empty(t, sink.String())
 	d.s.tierViolationShedState.mu.Lock()
 	d.s.tierViolationShedState.loggedAt = d.s.tierViolationShedState.loggedAt.Add(-2 * ingressShedLogInterval)
 	d.s.tierViolationShedState.mu.Unlock()
-	d.send(tierViolationPayload(user, "nope"))
+	d.send(t, tierViolationPayload(user, "nope"))
 
 	out := sink.String()
 	assert.Contains(t, out, tierViolationShedMessage)
@@ -219,7 +221,7 @@ func TestTierViolationShedReportIsAggregated(t *testing.T) {
 // into the fleet-shared window. Dropped means silently -- it is not refused, so
 // no shed class is recorded either.
 func TestTierViolationWildcardCopyIsDroppedSilently(t *testing.T) {
-	d := newTierViolationDoor()
+	d := newTierViolationDoor(t)
 
 	d.gated(natsSubjectVoiceTierViolation,
 		[]byte(tierViolationPayload(uuid.New().String(), "audio_ptime_below_tier")))
@@ -275,12 +277,12 @@ func TestTierViolationDoorDrivesTheRealRecorderToItsThreshold(t *testing.T) {
 	recorder := entitlements.NewViolationRecorder(
 		rdb, logger.New("test"), promptTier(entitlements.TierPremium), pusher, emitter)
 
-	d := newTierViolationDoor()
+	d := newTierViolationDoor(t)
 	d.s.SetTierViolationRecorder(recorder)
 	user := uuid.New()
 
 	for i := 0; i < entitlements.ViolationThreshold; i++ {
-		d.send(tierViolationPayload(user.String(), "audio_bitrate_over_tier"))
+		d.send(t, tierViolationPayload(user.String(), "audio_bitrate_over_tier"))
 	}
 	recorder.Wait()
 

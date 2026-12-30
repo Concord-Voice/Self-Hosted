@@ -24,6 +24,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/rbac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/requestid"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/reservationquota"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serveractivity"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/servertag"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/websocket"
@@ -88,14 +89,14 @@ func isValidCiphertext(content string) bool {
 
 // Handler handles message-related requests
 type Handler struct {
-	db          *sql.DB
-	log         *logger.Logger
-	hub         *websocket.Hub
-	resolver    *rbac.Resolver
-	purgeEngine *purge.Engine // bulk message purge (#1352)
-	ops         OpsCounter
-	redis       *redis.Client                   // delete-rate soft-lock counter + its MFA confirmation's attempt budget (#3455)
-	mfaVerifier stepup.MFATxCodeVerifier        // step-up auth for the delete-rate soft-lock's MFA confirmation (#3455)
+	db           *sql.DB
+	log          *logger.Logger
+	hub          *websocket.Hub
+	resolver     *rbac.Resolver
+	purgeEngine  *purge.Engine // bulk message purge (#1352)
+	ops          OpsCounter
+	redis        *redis.Client                   // delete-rate soft-lock counter + its MFA confirmation's attempt budget (#3455)
+	mfaVerifier  stepup.MFATxCodeVerifier        // step-up auth for the delete-rate soft-lock's MFA confirmation (#3455)
 	serverTiers  entitlements.ServerTierResolver // server-axis tier resolver for sender server tags (#2477)
 	instanceType string                          // deployment instance type (e.g. "selfhost", "hosted")
 
@@ -190,9 +191,12 @@ type SendMessageRequest struct {
 
 // UpdateMessageRequest represents a request to update a message.
 // Max content length is 65536 bytes (64 KiB) — matches SendMessageRequest.
+// The embedded stepup.Fields confirm an edit of a message past the edit grace
+// window when the delete-rate soft-lock has tripped.
 type UpdateMessageRequest struct {
 	Content    string `json:"content" binding:"required,min=1,max=65536"`
 	KeyVersion int    `json:"key_version" binding:"required,min=1"`
+	stepup.Fields
 }
 
 // isFKViolation returns true if the error is a PostgreSQL foreign key violation (23503).
@@ -223,7 +227,8 @@ func (h *Handler) enforceChannelNSFWAccess(c *gin.Context, q age.QueryRower, use
 	return true
 }
 
-// checkChannelAccess validates channel ID, checks membership, and verifies PermReadMessageHistory.
+// checkChannelAccess validates channel ID, checks membership, and verifies both
+// the channel type's view bit and PermReadMessageHistory on one resolved value.
 // Returns (serverID, ok). On failure, writes the JSON error to c.
 func (h *Handler) checkChannelAccess(c *gin.Context, channelID, userID string) (string, bool) {
 	if _, err := uuid.Parse(channelID); err != nil {
@@ -231,13 +236,13 @@ func (h *Handler) checkChannelAccess(c *gin.Context, channelID, userID string) (
 		return "", false
 	}
 
-	var serverID string
+	var serverID, channelType string
 	var isNSFW bool
 	err := h.db.QueryRow(`
-		SELECT c.server_id, c.is_nsfw FROM channels c
+		SELECT c.server_id, c.type, c.is_nsfw FROM channels c
 		INNER JOIN server_members sm ON c.server_id = sm.server_id
 		WHERE c.id = $1 AND sm.user_id = $2
-	`, channelID, userID).Scan(&serverID, &isNSFW)
+	`, channelID, userID).Scan(&serverID, &channelType, &isNSFW)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgNotMember})
 		return "", false
@@ -248,13 +253,17 @@ func (h *Handler) checkChannelAccess(c *gin.Context, channelID, userID string) (
 		return "", false
 	}
 
-	hasPerm, permErr := h.resolver.HasPermission(c.Request.Context(), serverID, userID, channelID, rbac.PermReadMessageHistory)
+	perms, permErr := h.resolver.GetEffectivePermissions(c.Request.Context(), serverID, userID, channelID)
 	if permErr != nil {
+		if errors.Is(permErr, rbac.ErrNotMember) {
+			c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
+			return "", false
+		}
 		h.log.Error(errMsgFailedCheckPerms, "error", permErr)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchMessages})
 		return "", false
 	}
-	if !hasPerm {
+	if !rbac.CanReadChannelContent(perms, channelType) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return "", false
 	}
@@ -340,7 +349,7 @@ func (h *Handler) GetMessagesBulk(c *gin.Context) {
 		return
 	}
 
-	messages, err := h.queryMessages(c.Request.Context(), channelID, before, since, limit, false)
+	messages, err := h.queryMessages(c.Request.Context(), channelID, userID, before, since, limit, false)
 	if err != nil {
 		h.log.Error("Failed to query messages (bulk)", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchMessages})
@@ -359,17 +368,17 @@ func (h *Handler) enrichMessages(messages []models.MessageWithUser, userID strin
 		return
 	}
 	h.attachReactions(messages, userID)
-	h.attachRepliedTo(messages)
-	h.attachAttachments(messages)
+	h.attachRepliedTo(messages, userID)
+	h.attachAttachments(messages, userID)
 }
 
 // attachAttachments batch-loads and attaches file attachment summaries to messages.
-func (h *Handler) attachAttachments(messages []models.MessageWithUser) {
+func (h *Handler) attachAttachments(messages []models.MessageWithUser, userID string) {
 	messageIDs := make([]string, len(messages))
 	for i, m := range messages {
 		messageIDs[i] = m.ID
 	}
-	attachmentMap, err := loadAttachmentsForMessages(h.db, messageIDs)
+	attachmentMap, err := loadAttachmentsForMessages(h.db, messageIDs, userID)
 	if err != nil {
 		h.log.Error("Failed to load attachments", "error", err)
 		return
@@ -400,8 +409,8 @@ func (h *Handler) attachReactions(messages []models.MessageWithUser, userID stri
 }
 
 // attachRepliedTo batch-loads and attaches replied-to summaries to messages.
-func (h *Handler) attachRepliedTo(messages []models.MessageWithUser) {
-	replyMap, err := loadRepliedToForMessages(h.db, messages)
+func (h *Handler) attachRepliedTo(messages []models.MessageWithUser, userID string) {
+	replyMap, err := loadRepliedToForMessages(h.db, messages, userID)
 	if err != nil {
 		h.log.Error("Failed to load replied-to summaries", "error", err)
 		return
@@ -424,20 +433,32 @@ func (h *Handler) GetMessages(c *gin.Context) {
 	if _, ok := h.checkChannelAccess(c, channelID, userID); !ok {
 		return
 	}
+	reactionSummary, ok := ParseReactionSummary(c)
+	if !ok {
+		return
+	}
 
 	limit, before, ok := parsePagination(c)
 	if !ok {
 		return
 	}
 
-	messages, err := h.queryMessages(c.Request.Context(), channelID, before, time.Time{}, limit, true)
+	messages, err := h.queryMessages(c.Request.Context(), channelID, userID, before, time.Time{}, limit, true)
 	if err != nil {
 		h.log.Error("Failed to query messages", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedFetchMessages})
 		return
 	}
 
-	h.enrichMessages(messages, userID)
+	if reactionSummary {
+		if err := h.enrichNegotiatedMessages(c.Request.Context(), messages, userID); err != nil {
+			h.log.Error("load reaction summaries", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFetchReactions})
+			return
+		}
+	} else {
+		h.enrichMessages(messages, userID)
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"messages": messages,
@@ -447,8 +468,8 @@ func (h *Handler) GetMessages(c *gin.Context) {
 
 // queryMessages fetches messages for a channel, newest first, with optional
 // cursor-based pagination and an optional lower time bound. Placeholders are
-// fixed literals ($1 channel, $2 limit, then the optional cursor and the
-// optional since bound in that order) — every value is parameterized (no
+// fixed literals ($1 channel, $2 limit, $3 viewer, then the optional cursor
+// and optional since bound in that order) — every value is parameterized (no
 // interpolation). A zero since means no bound; the bound is inclusive.
 //
 // Both the order and the cursor are the pair (created_at, id), descending. id is
@@ -461,28 +482,32 @@ func (h *Handler) GetMessages(c *gin.Context) {
 // `created_at <=` bound from the leading column of that comparison, so the
 // (channel_id, created_at) index range scan is kept without repeating the bound
 // by hand.
-func (h *Handler) queryMessages(ctx context.Context, channelID, before string, since time.Time, limit int, includeServerTags bool) ([]models.MessageWithUser, error) {
+func (h *Handler) queryMessages(ctx context.Context, channelID, userID, before string, since time.Time, limit int, includeServerTags bool) ([]models.MessageWithUser, error) {
 	query := `
-		SELECT m.id, m.channel_id, m.user_id, m.content, m.key_version, m.e2ee_format,
-		       m.embeds_suppressed, m.reply_to_id, m.pinned_at, m.pinned_by, m.edited_at, m.expires_at, m.created_at, m.updated_at,
+		SELECT m.id, m.channel_id, COALESCE(m.user_id::text,''), m.content, m.key_version, m.e2ee_format,
+		       m.embeds_suppressed, CASE WHEN erasure_history_can_read('channel', m.reply_to_id, $3::uuid)
+                THEN m.reply_to_id END, m.pinned_at, m.pinned_by, m.edited_at, m.expires_at, m.created_at, m.updated_at,
 		       m.type, m.expiration_event_payload,
 		       u.username, u.display_name, u.avatar_url,
+		       erasure_history_departed('channel', m.id),
 		       sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
 		FROM messages m
-		INNER JOIN users u ON m.user_id = u.id
+		LEFT JOIN users u ON m.user_id = u.id AND NOT erasure_history_departed('channel', m.id)
 		LEFT JOIN server_members sm_badge
 		    ON sm_badge.server_id = u.badge_server_id AND sm_badge.user_id = u.id
 		LEFT JOIN servers s_badge
 		    ON s_badge.id = sm_badge.server_id
-		WHERE m.channel_id = $1`
-	args := []interface{}{channelID, limit}
+		WHERE m.channel_id = $1
+		  AND erasure_history_can_read('channel', m.id, $3::uuid)
+		  AND (u.id IS NOT NULL OR erasure_history_departed('channel', m.id))`
+	args := []interface{}{channelID, limit, userID}
 
 	if before != "" {
 		// Scoped to $1 so a cursor naming another channel's message reads as
 		// unknown rather than leaking its existence and timestamp: an unknown
 		// cursor yields a NULL row, the comparison is NULL, and the page is empty.
 		query += `
-		  AND (m.created_at, m.id) < (SELECT c.created_at, c.id FROM messages c WHERE c.id = $3 AND c.channel_id = $1)`
+		  AND (m.created_at, m.id) < (SELECT c.created_at, c.id FROM messages c WHERE c.id = $4 AND c.channel_id = $1 AND erasure_history_can_read('channel', c.id, $3::uuid))`
 		args = append(args, before)
 	}
 	if !since.IsZero() {
@@ -490,10 +515,10 @@ func (h *Handler) queryMessages(ctx context.Context, channelID, before string, s
 		// (channel_id, created_at) index range scan.
 		if before != "" {
 			query += `
-		  AND m.created_at >= $4`
+		  AND m.created_at >= $5`
 		} else {
 			query += `
-		  AND m.created_at >= $3`
+		  AND m.created_at >= $4`
 		}
 		args = append(args, since)
 	}
@@ -514,6 +539,8 @@ func (h *Handler) queryMessages(ctx context.Context, channelID, before string, s
 		// Scan through []byte so a NULL payload from ordinary messages remains
 		// nil rather than failing conversion to json.RawMessage.
 		var expirationEventRaw []byte
+		var username, displayName, avatarURL sql.NullString
+		var departed bool
 		var badgeServerID, tagText, tagIcon, tagColor sql.NullString
 		scanErr := rows.Scan(
 			&msg.ID,
@@ -532,9 +559,10 @@ func (h *Handler) queryMessages(ctx context.Context, channelID, before string, s
 			&msg.UpdatedAt,
 			&msg.Type,
 			&expirationEventRaw,
-			&msg.Username,
-			&msg.DisplayName,
-			&msg.AvatarURL,
+			&username,
+			&displayName,
+			&avatarURL,
+			&departed,
 			&badgeServerID,
 			&tagText,
 			&tagIcon,
@@ -548,6 +576,7 @@ func (h *Handler) queryMessages(ctx context.Context, channelID, before string, s
 		if len(expirationEventRaw) > 0 {
 			msg.ExpirationEventPayload = json.RawMessage(expirationEventRaw)
 		}
+		applyMessageAuthorProjection(&msg, username, displayName, avatarURL, departed)
 		messages = append(messages, msg)
 		if includeServerTags {
 			rawTags = append(rawTags, servertag.RawTag{
@@ -568,6 +597,28 @@ func (h *Handler) queryMessages(ctx context.Context, channelID, before string, s
 		}
 	}
 	return messages, nil
+}
+
+// Only a verified identity-bound format can need an authentication input.
+// Legacy presentation must not expose the departing account ID.
+func applyMessageAuthorProjection(msg *models.MessageWithUser, username, displayName, avatarURL sql.NullString, departed bool) {
+	if departed {
+		msg.AuthorDeleted = true
+		if msg.E2EEFormat == nil {
+			msg.UserID = ""
+		}
+		msg.Username = "Deleted account"
+		msg.DisplayName = nil
+		msg.AvatarURL = nil
+		return
+	}
+	msg.Username = username.String
+	if displayName.Valid {
+		msg.DisplayName = &displayName.String
+	}
+	if avatarURL.Valid {
+		msg.AvatarURL = &avatarURL.String
+	}
 }
 
 // validateReplyToID checks that a reply_to_id is a valid UUID referencing a message
@@ -598,23 +649,6 @@ func (h *Handler) validateReplyToID(c *gin.Context, replyToID *string, channelID
 		return nil, false
 	}
 	return replyToID, true
-}
-
-// channelViewPermission maps a channel type to the view bit that gates it,
-// mirroring the WebSocket send path (channelContext.viewPermission in
-// internal/websocket/hub.go) so REST and WebSocket send refuse the same members.
-// An unknown type returns ok=false, which callers treat as not viewable.
-// ponytail: this mapping now lives in hub.go, channels, media and here; the shared
-// home is internal/rbac, and consolidating the four is its own change.
-func channelViewPermission(channelType string) (rbac.Permission, bool) {
-	switch channelType {
-	case "text", "bulletin":
-		return rbac.PermViewTextChannels, true
-	case "voice":
-		return rbac.PermViewVoiceChannels, true
-	default:
-		return 0, false
-	}
 }
 
 // checkSendAccess validates membership, the channel's view bit, PermSendMessages, and fetches
@@ -654,8 +688,7 @@ func (h *Handler) checkSendAccess(c *gin.Context, channelID, userID string) (str
 	}
 	// Send alone is not enough: a channel is made private by denying its view bit while
 	// Send stays granted by the base role, so both are required, as on the WebSocket path.
-	viewPerm, viewable := channelViewPermission(channelType)
-	if !viewable || !effectivePerms.Has(viewPerm) || !effectivePerms.Has(rbac.PermSendMessages) {
+	if !rbac.CanViewChannel(effectivePerms, channelType) || !effectivePerms.Has(rbac.PermSendMessages) {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPerms})
 		return "", time.Time{}, false, false
 	}
@@ -841,8 +874,7 @@ func (h *Handler) authorizeMessageChannelTx(
 	if authorization.manageAllCoversOwn && authorization.required == rbac.PermManageOwnMessages {
 		hasRequired = hasRequired || perms.Has(rbac.PermManageAllMessages)
 	}
-	viewPerm, viewable := channelViewPermission(channelType)
-	if !viewable || !perms.Has(viewPerm) || !hasRequired {
+	if !rbac.CanViewChannel(perms, channelType) || !hasRequired {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermsLower})
 		return false
 	}
@@ -1015,6 +1047,11 @@ func (h *Handler) persistMessage(c *gin.Context, serverID string, membershipInca
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendMessage})
 		return
 	}
+	if err := serveractivity.RecordTx(ctx, tx, serverID, message.UserID, membershipIncarnation); err != nil {
+		h.log.Error("Failed to record server member activity")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendMessage})
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		h.log.Error("Failed to commit message tx", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedSendMessage})
@@ -1062,49 +1099,80 @@ func (h *Handler) loadSenderServerTag(ctx context.Context, userID string) *model
 	})
 }
 
+// messageUpdatePreflight is UpdateMessage's unlocked row read: the message's
+// placement plus the soft-lock's population inputs and whether the message is
+// old enough to count against the delete-rate soft-lock.
+type messageUpdatePreflight struct {
+	channelID    string
+	serverID     string
+	enforcing    bool
+	actorOwnRule bool
+	pastGrace    bool
+}
+
+// editSoftLock carries UpdateMessage's soft-lock gate and hit verdict into
+// updateMessageCiphertext.
+type editSoftLock struct {
+	gate    softLockGate
+	verdict stepup.SoftLockVerdict
+}
+
+// updateTargetQuery joins servers for the enforcement flag and reads the
+// actor's own-rule setting and whether the message is past the edit grace
+// window. None of those inputs are consulted before the permission checks (I7).
+const updateTargetQuery = `
+	SELECT m.user_id, m.type, m.channel_id, c.server_id, c.is_nsfw,
+	       s.enforce_mfa_dangerous_actions,
+	       COALESCE((SELECT ps.require_auth_before_purge FROM privacy_settings ps WHERE ps.user_id = $2), TRUE),
+	       m.created_at <= NOW() - make_interval(secs => $3)
+	FROM messages m
+	INNER JOIN channels c ON c.id = m.channel_id
+	INNER JOIN servers s ON s.id = c.server_id
+	WHERE m.id = $1`
+
 // authorizeMessageUpdate resolves the message's channel and verifies that the
 // caller may edit their own message. On failure it writes the HTTP response.
-func (h *Handler) authorizeMessageUpdate(c *gin.Context, messageID, userID string) (string, bool) {
-	var authorID, channelID, serverID string
+func (h *Handler) authorizeMessageUpdate(c *gin.Context, messageID, userID string) (messageUpdatePreflight, bool) {
+	var authorID, messageType string
 	var isNSFW bool
-	authorQuery := `
-		SELECT m.user_id, m.channel_id, c.server_id, c.is_nsfw
-		FROM messages m
-		INNER JOIN channels c ON c.id = m.channel_id
-		WHERE m.id = $1`
+	var preflight messageUpdatePreflight
+	graceSecs := int(stepup.EditSoftLockGraceWindow / time.Second)
 
-	err := h.db.QueryRow(authorQuery, messageID).Scan(&authorID, &channelID, &serverID, &isNSFW)
+	err := h.db.QueryRow(updateTargetQuery, messageID, userID, graceSecs).Scan(
+		&authorID, &messageType, &preflight.channelID, &preflight.serverID, &isNSFW,
+		&preflight.enforcing, &preflight.actorOwnRule, &preflight.pastGrace,
+	)
 	if err == sql.ErrNoRows {
 		c.JSON(http.StatusNotFound, gin.H{"error": errMsgMessageNotFound})
-		return "", false
+		return messageUpdatePreflight{}, false
 	} else if err != nil {
 		h.log.Error("Failed to check message author", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
-		return "", false
+		return messageUpdatePreflight{}, false
 	}
 
-	if authorID != userID {
+	if authorID != userID || messageType != "user" {
 		c.JSON(http.StatusForbidden, gin.H{"error": "You can only edit your own messages"})
-		return "", false
+		return messageUpdatePreflight{}, false
 	}
 
 	hasManageOwn, permErr := h.resolver.HasPermission(
-		c.Request.Context(), serverID, userID, channelID, rbac.PermManageOwnMessages,
+		c.Request.Context(), preflight.serverID, userID, preflight.channelID, rbac.PermManageOwnMessages,
 	)
 	if permErr != nil {
 		h.log.Error("Failed to check PermManageOwnMessages", "error", permErr)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedCheckPerms})
-		return "", false
+		return messageUpdatePreflight{}, false
 	}
 	if !hasManageOwn {
 		c.JSON(http.StatusForbidden, gin.H{"error": errMsgInsufficientPermsLower})
-		return "", false
+		return messageUpdatePreflight{}, false
 	}
 	if !h.enforceChannelNSFWAccess(c, h.db, userID, isNSFW, errMsgFailedUpdateMessage) {
-		return "", false
+		return messageUpdatePreflight{}, false
 	}
 
-	return channelID, true
+	return preflight, true
 }
 
 // lockOwnMessageForEditTx locks the message FOR SHARE in channelID and checks
@@ -1134,16 +1202,19 @@ func (h *Handler) lockOwnMessageForEditTx(c *gin.Context, tx *sql.Tx, messageID,
 	return true
 }
 
-// updateMessageCiphertext serializes the epoch check and ciphertext update.
-// On failure it writes the HTTP response and returns false.
+// updateMessageCiphertext serializes the soft-lock confirmation (when over
+// threshold), epoch check, and ciphertext update. On failure it writes the
+// HTTP response and returns false.
 func (h *Handler) updateMessageCiphertext(
 	c *gin.Context,
 	messageID, _, userID string,
 	req UpdateMessageRequest,
+	sl editSoftLock,
 ) (models.Message, bool) {
+	ctx := c.Request.Context()
 	// Serialize the ledger check and edit against every revocation insert.
 	// READ COMMITTED gives the check below a fresh snapshot after a lock wait.
-	tx, err := h.db.BeginTx(c.Request.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		h.log.Error("Failed to begin message update", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
@@ -1154,6 +1225,20 @@ func (h *Handler) updateMessageCiphertext(
 			h.log.Error("Failed to rollback message update", "error", rbErr)
 		}
 	}()
+
+	var confirmation softLockResult
+	if sl.verdict.Over {
+		// First, before lockChannelMessageMutationTx so lock order matches
+		// DeleteMessage: users -> servers -> channels -> server_members -> messages.
+		if confirmation, err = h.confirmSoftLockTx(ctx, tx, sl.gate); err != nil {
+			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+				h.log.Error("Failed to rollback message update", "error", rbErr)
+			}
+			h.refundBusyStepUp(ctx, err, &deleteAdmission{gate: sl.gate, mode: confirmOverThreshold})
+			h.respondSoftLockError(c, err, sl.verdict.RetryAfter, errMsgMessageNotFound, errMsgFailedUpdateMessage)
+			return models.Message{}, false
+		}
+	}
 
 	// The shared fence takes the users row (credential guard) before the channel
 	// parent, matching membership removal and preventing the user↔channel
@@ -1217,6 +1302,9 @@ func (h *Handler) updateMessageCiphertext(
 		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgFailedUpdateMessage})
 		return models.Message{}, false
 	}
+	if sl.verdict.Over {
+		h.settleSoftLock(ctx, sl.gate, confirmation, true)
+	}
 
 	return message, true
 }
@@ -1225,6 +1313,7 @@ func (h *Handler) updateMessageCiphertext(
 func (h *Handler) UpdateMessage(c *gin.Context) {
 	userID := c.GetString("user_id")
 	messageID := c.Param("id")
+	ctx := c.Request.Context()
 
 	// Validate message ID
 	if _, err := uuid.Parse(messageID); err != nil {
@@ -1237,8 +1326,13 @@ func (h *Handler) UpdateMessage(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsgInvalidRequestBody})
 		return
 	}
+	input, stepErr := req.Input()
+	if stepErr != nil {
+		stepErr.Write(c)
+		return
+	}
 
-	channelID, authorized := h.authorizeMessageUpdate(c, messageID, userID)
+	preflight, authorized := h.authorizeMessageUpdate(c, messageID, userID)
 	if !authorized {
 		return
 	}
@@ -1247,7 +1341,26 @@ func (h *Handler) UpdateMessage(c *gin.Context) {
 		return
 	}
 
-	message, updated := h.updateMessageCiphertext(c, messageID, channelID, userID, req)
+	var sl editSoftLock
+	if preflight.pastGrace {
+		sl.gate = softLockGate{
+			userID:    userID,
+			serverID:  preflight.serverID,
+			enforcing: preflight.enforcing,
+			ownRule:   preflight.actorOwnRule,
+			purpose:   stepup.PurposeMessageEdit,
+			input:     input,
+			epoch:     middleware.TokenCredentialEpoch(c),
+		}
+		var ok bool
+		sl.verdict, ok = h.chargeMessageDelete(ctx, c, &sl.gate)
+		if !ok {
+			return
+		}
+		h.runBeforeSoftLockConfirmHook()
+	}
+
+	message, updated := h.updateMessageCiphertext(c, messageID, preflight.channelID, userID, req, sl)
 	if !updated {
 		return
 	}

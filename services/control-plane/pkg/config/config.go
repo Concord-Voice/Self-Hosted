@@ -4,6 +4,7 @@ package config
 import (
 	"crypto/rsa"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -18,7 +19,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/busmac"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/clientversion"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/joho/godotenv"
@@ -27,7 +31,15 @@ import (
 const devJWTSecret = "dev_jwt_secret_change_in_production"                              // #nosec G101 -- Not a real secret, just the default placeholder
 const devMFAEncKey = "0000000000000000000000000000000000000000000000000000000000000000" // #nosec G101 -- 32-byte zero key, dev only
 const devMinIOSecretKey = "concord_dev_minio"                                           // #nosec G101 -- dev default, guarded by validate()
+const devTURNSecret = "concord_dev_turn_secret"                                         // #nosec G101 -- dev default, guarded by validate()
 const httpsPrefix = "https://"
+
+const (
+	minJWTSecretBytes  = 32
+	minTURNSecretBytes = 32
+	minCredentialBytes = 16
+	mfaKeyBytes        = 32
+)
 
 // Instance type values advertised by GET /server/capabilities and consumed by
 // entitlement resolution. Unknown values normalize to SaaS so misconfiguration
@@ -259,7 +271,10 @@ func (c CloudflareR2Config) String() string {
 
 // Config holds all configuration for the application
 type Config struct {
+	BusMAC      *busmac.Keyring
 	Environment string
+	// Enable only after preflight, workload and client checks.
+	CollectionLimitsEnabled bool
 	// SiteID is the regional identity consumed by the planned P6 director/registry.
 	SiteID string
 	// HSTSHeaderValue is the Strict-Transport-Security policy the security
@@ -317,6 +332,9 @@ type Config struct {
 	// or the WebSocket client_platform param; empty = no enforcement.
 	ClientMinVersionIOS      string
 	ClientMinVersionAndroid  string
+	ServiceDisplayName       string // Optional display name advertised by /api/v1/service/descriptor (default "Concord Voice")
+	ClientMinIPCContract     int    // Optional minimum desktop IPC contract for /api/v1/service/descriptor (0 = unenforced; distinct from SPA_IPC_CONTRACT)
+	ClientMinSPAVersion      string // Optional minimum SPA X.Y.Z version for /api/v1/service/descriptor (empty = unenforced)
 	SpaURL                   string // Remote SPA URL for Tier 3 hot updates (e.g. "https://app.concordvoice.chat/v1/"); empty = use bundled
 	SpaIpcContract           int    // Minimum IPC contract version required by the remote SPA; 0 = no remote SPA
 	SpaVersion               string // Internal deployment audit identity, never publisher authorization
@@ -364,6 +382,11 @@ type Config struct {
 	MFAEncryptionKeysRetired string   // Retired decrypt-only keys during a rotation window: "1:<hex64>,2:<hex64>" (normally empty)
 	WebAuthnRPID             string   // Relying Party ID (domain, e.g. "concordvoice.chat")
 	WebAuthnRPOrigins        []string // Allowed origins for WebAuthn (e.g. "https://concordvoice.chat")
+	RequireMFAAtSignup       bool     // REQUIRE_MFA_AT_SIGNUP: true by default on saas, false by default on self-hosted
+	EmailPolicy              string   // EMAIL_POLICY: required|optional|disabled (required on saas; optional default on self-hosted)
+	AgePolicy                string   // AGE_POLICY: enabled|disabled (enabled on saas; disabled default on self-hosted)
+	TermsURL                 string   // TERMS_URL: public HTTPS Terms of Service URL
+	PrivacyPolicyURL         string   // PRIVACY_POLICY_URL: public HTTPS Privacy Policy URL
 	PhoneMFA                 PhoneMFAConfig
 
 	// Admin console (#1688). AdminConsoleEnabled gates the entire platform-admin
@@ -453,6 +476,11 @@ type Config struct {
 	// unkeyed on a reachable path. Set it to decouple the two — rotating the
 	// API key then no longer resets every user's Recent tab.
 	KlipyCustomerIDKey string
+
+	// AgeLevel2VerifierURL optionally configures an external Level-2 age
+	// verifier HTTPS URL returned by the static, IP-blind GET /api/v1/age/policy
+	// endpoint. Empty (the default) selects fail-closed Level-2 blocking.
+	AgeLevel2VerifierURL string
 
 	// Client attestation (#677)
 	RequireClientAttestation bool          // Gate authenticated routes on signed-client attestation
@@ -580,9 +608,27 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	instanceType := getEnv("INSTANCE_TYPE", "saas")
+	requireMFAAtSignup, err := loadRequireMFAAtSignup(os.LookupEnv, instanceType)
+	if err != nil {
+		return nil, err
+	}
+	emailPolicy, err := loadEmailPolicy(os.LookupEnv, instanceType)
+	if err != nil {
+		return nil, err
+	}
+	agePolicy, err := loadAgePolicy(os.LookupEnv, instanceType)
+	if err != nil {
+		return nil, err
+	}
+	termsURL, privacyPolicyURL, err := loadLegalPolicyURLs(os.LookupEnv, instanceType)
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
-		WSEventBudget: wsEventBudget,
+		CollectionLimitsEnabled: getEnv("COLLECTION_LIMITS_ENABLED", "false") == "true",
+		WSEventBudget:           wsEventBudget,
 		// Fail closed: an unset ENVIRONMENT means production, so a deploy path
 		// that forgets it meets the production guards below instead of silently
 		// running with development behaviour (codes logged or returned, SMS
@@ -604,7 +650,7 @@ func Load() (*Config, error) {
 		RedisInfisicalPath:        getEnv("REDIS_INFISICAL_PATH", ""),
 		RedisInfisicalClientID:    getEnv("REDIS_INFISICAL_CLIENT_ID", ""),
 		JWTSecret:                 getEnv("JWT_SECRET", devJWTSecret),
-		NATSUrl:                   getEnv("NATS_URL", "nats://localhost:4222"),
+		NATSUrl:                   os.Getenv("NATS_URL"),
 		OpsMetrics:                opsMetrics,
 		MediaPlaneURL:             getEnv("MEDIA_PLANE_URL", "http://localhost:3000"),
 		TURNServerHost:            getEnv("TURN_SERVER_HOST", ""),
@@ -615,6 +661,9 @@ func Load() (*Config, error) {
 		ClientMinVersion:          strings.TrimSpace(getEnv("CLIENT_MIN_VERSION", "")),
 		ClientMinVersionIOS:       strings.TrimSpace(getEnv("CLIENT_MIN_VERSION_IOS", "")),
 		ClientMinVersionAndroid:   strings.TrimSpace(getEnv("CLIENT_MIN_VERSION_ANDROID", "")),
+		ServiceDisplayName:        strings.TrimSpace(getEnv("SERVICE_DISPLAY_NAME", "")),
+		ClientMinIPCContract:      parseOptionalIPCContract(getEnv("CLIENT_MIN_IPC_CONTRACT", "")),
+		ClientMinSPAVersion:       strings.TrimSpace(getEnv("CLIENT_MIN_SPA_VERSION", "")),
 		SpaURL:                    getEnv("SPA_URL", ""),
 		SpaIpcContract:            getEnvInt("SPA_IPC_CONTRACT", 0),
 		SpaVersion:                getEnv("SPA_VERSION", ""),
@@ -623,7 +672,7 @@ func Load() (*Config, error) {
 		SpaPrereleaseVersion:      getEnv("SPA_PRERELEASE_VERSION", ""),
 		SpaConfigFile:             getEnv("SPA_CONFIG_FILE", ""),
 		PublicMediaBaseURL:        strings.TrimRight(getEnv("PUBLIC_MEDIA_BASE_URL", ""), "/"),
-		InstanceType:              getEnv("INSTANCE_TYPE", "saas"),
+		InstanceType:              instanceType,
 		ServerVersion:             getEnv("SERVER_VERSION", "dev"),
 		ReleasesDir:               getEnv("RELEASES_DIR", ""),
 		SMTPHost:                  getEnv("SMTP_HOST", ""),
@@ -636,6 +685,11 @@ func Load() (*Config, error) {
 		MFAEncryptionKeysRetired:  getEnv("MFA_ENCRYPTION_KEYS_RETIRED", ""),
 		WebAuthnRPID:              getEnv("WEBAUTHN_RP_ID", "localhost"),
 		WebAuthnRPOrigins:         parseOrigins(getEnv("WEBAUTHN_RP_ORIGINS", "http://localhost:3001")),
+		RequireMFAAtSignup:        requireMFAAtSignup,
+		EmailPolicy:               emailPolicy,
+		AgePolicy:                 agePolicy,
+		TermsURL:                  termsURL,
+		PrivacyPolicyURL:          privacyPolicyURL,
 		PhoneMFA:                  phoneMFA,
 		// Admin console (#1688) — dormant by default; the dev RP defaults point at
 		// https-localhost (the console requires Secure for the __Host- session
@@ -698,7 +752,8 @@ func Load() (*Config, error) {
 		PurgeRateLimit:     getEnvInt("PURGE_RATE_LIMIT", 5),
 		PurgeRateWindowSec: getEnvInt("PURGE_RATE_WINDOW_SEC", 3600),
 		KlipyAPIKey:        getEnv("KLIPY_API_KEY", ""),
-		KlipyCustomerIDKey: getEnv("KLIPY_CUSTOMER_ID_KEY", ""),
+		KlipyCustomerIDKey:   getEnv("KLIPY_CUSTOMER_ID_KEY", ""),
+		AgeLevel2VerifierURL: strings.TrimSpace(getEnv("AGE_LEVEL2_VERIFIER_URL", "")),
 		GitHubFeedback: GitHubFeedbackConfig{
 			// TrimSpace both fields: a trailing newline on the PAT (the common
 			// copy-paste / secret-store artifact) corrupts the
@@ -1094,6 +1149,9 @@ func (c *Config) validate() error {
 	if err := c.validatePhoneMFADestinationKeyIndependence(); err != nil {
 		return err
 	}
+	if _, err := ValidateAgeLevel2VerifierURL(c.AgeLevel2VerifierURL); err != nil {
+		return err
+	}
 	// #1283 env-integrity invariant. CONCORD_ENV=test enables two test-only
 	// backdoors: auth.isTestEnv() writes the plaintext `test_only:`
 	// verification code, and isE2ETestEnv() (#1277) relaxes the per-IP auth
@@ -1108,7 +1166,109 @@ func (c *Config) validate() error {
 	if os.Getenv("CONCORD_ENV") == "test" && c.Environment != "development" && c.Environment != "test" {
 		return fmt.Errorf("CONCORD_ENV=test is forbidden unless ENVIRONMENT is development or test (got %q); it would relax auth rate limits and leak verification codes", c.Environment)
 	}
+	if err := c.validateSecrets(); err != nil {
+		return err
+	}
 	return c.validateProduction()
+}
+
+func isDevOrTestEnv(env string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(env))
+	return normalized == "development" || normalized == "test"
+}
+
+func isWeakSecret(val string, minLen int, placeholders ...string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || len(trimmed) < minLen {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if lower == "changeme" || lower == "change_me" {
+		return true
+	}
+	for _, p := range placeholders {
+		if lower == strings.ToLower(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateMFAEncryptionKey(key string) error {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" || trimmed == devMFAEncKey {
+		return fmt.Errorf("FATAL: MFA_ENCRYPTION_KEY must be set to a secure value outside development/test. The default dev key is not allowed. Generate with: openssl rand -hex 32")
+	}
+	decoded, err := hex.DecodeString(trimmed)
+	if err != nil || len(decoded) != mfaKeyBytes {
+		return fmt.Errorf("FATAL: MFA_ENCRYPTION_KEY must be a valid %d-hex-character key outside development/test. Generate with: openssl rand -hex 32", mfaKeyBytes*2)
+	}
+	for _, b := range decoded {
+		if b != 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("FATAL: MFA_ENCRYPTION_KEY must not be all zeros outside development/test. Generate with: openssl rand -hex 32")
+}
+
+func validateURLSecret(rawURL, envName string, allowPassfile bool, placeholders ...string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("FATAL: %s must be a valid URL outside development/test", envName)
+	}
+	if allowPassfile && strings.TrimSpace(u.Query().Get("passfile")) != "" {
+		return nil
+	}
+	var pw string
+	var hasPW bool
+	if u.User != nil {
+		pw, hasPW = u.User.Password()
+	}
+	if !hasPW || isWeakSecret(pw, minCredentialBytes, placeholders...) {
+		return fmt.Errorf("FATAL: %s must include a non-default password of at least %d bytes outside development/test", envName, minCredentialBytes)
+	}
+	return nil
+}
+
+// validateSecrets enforces secret hygiene in every environment except explicit
+// development or test (including unset, empty, staging, prod, and production).
+func (c *Config) validateSecrets() error {
+	if isDevOrTestEnv(c.Environment) {
+		return nil
+	}
+	if isWeakSecret(c.JWTSecret, minJWTSecretBytes, devJWTSecret) {
+		return fmt.Errorf("FATAL: JWT_SECRET must be set to a secure value of at least %d bytes outside development/test", minJWTSecretBytes)
+	}
+	if c.DatabaseURL == defaultDevDatabaseURL() {
+		return fmt.Errorf("FATAL: DATABASE_URL must be set to a secure value outside development/test; the default dev connection string is not allowed")
+	}
+	if err := validateURLSecret(c.DatabaseURL, "DATABASE_URL", true, devDBVal); err != nil {
+		return err
+	}
+	if c.RedisCredentialMode != "managed" {
+		if c.RedisURL == defaultDevRedisURL() {
+			return fmt.Errorf("FATAL: REDIS_URL must be set to a secure value outside development/test; the default dev connection string is not allowed")
+		}
+		if err := validateURLSecret(c.RedisURL, "REDIS_URL", false, devRedisVal); err != nil {
+			return err
+		}
+	}
+	if err := validateMFAEncryptionKey(c.MFAEncryptionKey); err != nil {
+		return err
+	}
+	if c.TURNSecret != "" && isWeakSecret(c.TURNSecret, minTURNSecretBytes, devTURNSecret) {
+		return fmt.Errorf("FATAL: TURN_SECRET must be set to a secure value of at least %d bytes outside development/test", minTURNSecretBytes)
+	}
+	if c.StorageSecretKey != "" && isWeakSecret(c.StorageSecretKey, minCredentialBytes, devMinIOSecretKey, "minioadmin") {
+		return fmt.Errorf("FATAL: STORAGE_SECRET_KEY (or MINIO_SECRET_KEY alias) must be set to a secure value of at least %d bytes outside development/test", minCredentialBytes)
+	}
+	if c.RedemptionAdminToken != "" && isWeakSecret(c.RedemptionAdminToken, minJWTSecretBytes) {
+		return fmt.Errorf("FATAL: REDEMPTION_ADMIN_TOKEN must be a non-placeholder value of at least %d chars when set outside development/test", minJWTSecretBytes)
+	}
+	if c.DirectoryAdminToken != "" && isWeakSecret(c.DirectoryAdminToken, minJWTSecretBytes) {
+		return fmt.Errorf("FATAL: DIRECTORY_ADMIN_TOKEN must be a non-placeholder value of at least %d chars when set outside development/test", minJWTSecretBytes)
+	}
+	return nil
 }
 
 // validateTURNSecretFile checks the managed TURN key source, when one is set.
@@ -1138,18 +1298,75 @@ func (c *Config) validateRedisCredentialMode() error {
 }
 
 // validateClientMinVersions checks each configured client version floor, in
-// the order desktop, iOS, Android.
+// the order desktop, iOS, Android, SPA, plus optional service descriptor fields.
 func (c *Config) validateClientMinVersions() error {
 	for _, floor := range []struct{ name, value string }{
 		{"CLIENT_MIN_VERSION", c.ClientMinVersion},
 		{"CLIENT_MIN_VERSION_IOS", c.ClientMinVersionIOS},
 		{"CLIENT_MIN_VERSION_ANDROID", c.ClientMinVersionAndroid},
+		{"CLIENT_MIN_SPA_VERSION", c.ClientMinSPAVersion},
 	} {
 		if floor.value == "" {
 			continue
 		}
 		if _, err := clientversion.Parse(floor.value); err != nil {
 			return fmt.Errorf("%s must be a stable X.Y.Z version: %w", floor.name, err)
+		}
+	}
+	if err := validateServiceDisplayName(c.ServiceDisplayName); err != nil {
+		return err
+	}
+	if c.ClientMinIPCContract < 0 || c.ClientMinIPCContract > maxClientMinIPCContract {
+		return fmt.Errorf("CLIENT_MIN_IPC_CONTRACT must be an integer between 0 and %d", maxClientMinIPCContract)
+	}
+	return nil
+}
+
+const (
+	maxServiceDisplayNameRunes = 64
+	maxClientMinIPCContract    = 1_000_000
+)
+
+func parseOptionalIPCContract(raw string) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	v, err := parseStrictIPCContract(trimmed)
+	if err != nil {
+		return -1
+	}
+	return v
+}
+
+func parseStrictIPCContract(raw string) (int, error) {
+	if raw == "" {
+		return 0, fmt.Errorf("CLIENT_MIN_IPC_CONTRACT must be an unsigned integer between 0 and %d", maxClientMinIPCContract)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, fmt.Errorf("CLIENT_MIN_IPC_CONTRACT must be an unsigned decimal integer between 0 and %d", maxClientMinIPCContract)
+		}
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 || v > maxClientMinIPCContract {
+		return 0, fmt.Errorf("CLIENT_MIN_IPC_CONTRACT must be an integer between 0 and %d", maxClientMinIPCContract)
+	}
+	return v, nil
+}
+
+func validateServiceDisplayName(name string) error {
+	if name == "" {
+		return nil
+	}
+	if utf8.RuneCountInString(name) > maxServiceDisplayNameRunes || len(utf16.Encode([]rune(name))) > maxServiceDisplayNameRunes {
+		return fmt.Errorf("SERVICE_DISPLAY_NAME must be at most %d characters", maxServiceDisplayNameRunes)
+	}
+	for _, r := range name {
+		if r <= 0x1f || r == 0x7f || (r >= 0x80 && r <= 0x9f) ||
+			r == 0x061c || r == 0x200e || r == 0x200f ||
+			(r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+			return fmt.Errorf("SERVICE_DISPLAY_NAME must not contain control or bidi override characters")
 		}
 	}
 	return nil
@@ -1539,12 +1756,6 @@ func (c *Config) validateProduction() error {
 		bad bool   // true when the config value is dangerous for production
 		msg string // error message explaining the problem
 	}{
-		{c.JWTSecret == devJWTSecret,
-			"JWT_SECRET must be set to a secure value in production. The default dev secret is not allowed."},
-		{c.DatabaseURL == defaultDevDatabaseURL(),
-			"DATABASE_URL must be set to a secure value in production. The default dev connection string is not allowed."},
-		{c.RedisCredentialMode != "managed" && c.RedisURL == defaultDevRedisURL(),
-			"REDIS_URL must be set to a secure value in production. The default dev connection string is not allowed."},
 		// #3931 — exactly one TURN credential source. Legacy deployments carry
 		// TURN_SECRET; the managed runtime carries TURN_SECRET_FILE (compose
 		// blanks TURN_SECRET there). Neither would silently degrade voice to
@@ -1553,11 +1764,7 @@ func (c *Config) validateProduction() error {
 		// rejected earlier, regardless of environment.
 		{(c.TURNSecret == "") == (c.TURNSecretFile == ""),
 			"exactly one of TURN_SECRET or TURN_SECRET_FILE must be set in production. Neither leaves voice with no TURN credential source; both leaves the active key ambiguous."},
-		{c.MFAEncryptionKey == devMFAEncKey,
-			"MFA_ENCRYPTION_KEY must be set to a secure value in production. The default dev key is not allowed. Generate with: openssl rand -hex 32"},
-		{c.StorageSecretKey == devMinIOSecretKey, // #nosec G101 -- dev default comparison
-			"STORAGE_SECRET_KEY (or MINIO_SECRET_KEY alias) must be set to a secure value in production. The default dev credential is not allowed."},
-		{c.SMTPHost == "",
+		{c.smtpHostMissingInProduction(),
 			"SMTP_HOST must be set in production. Email verification cannot fall back to dev mode (logging codes to stdout) in production."},
 		{c.StorageAccessKey == "",
 			"STORAGE_ACCESS_KEY (or MINIO_ACCESS_KEY alias) must be set in production."},
@@ -1628,30 +1835,13 @@ func (c *Config) validateProduction() error {
 		// for self-hosted / dev. In production we require BOTH a credential
 		// AND the repo slug; either alone is a misconfiguration that
 		// silently degrades to the log-only stub.
-		{c.GitHubFeedback.Token == "" && c.GitHubFeedback.AppKey == nil,
+		{c.feedbackCredentialMissing(),
 			"FEEDBACK_PAT or the FEEDBACK_APP_* variables must be set in production. Without them the feedback handler falls back to a log-only stub and no GitHub issues are filed. Use a GitHub App, or a fine-scoped PAT, with `issues:write` on the feedback repo only."},
 		{c.GitHubFeedback.Repo == "",
 			"FEEDBACK_REPO must be set in production. Format: 'owner/repo' (e.g. 'Concord-Voice/Feedback')."},
-		// Shape-validate the slug — a malformed FEEDBACK_REPO (missing slash,
-		// empty segment, embedded whitespace, extra path component) builds a
-		// bad GitHub issues URL and yields per-request 502s rather than a
-		// fatal-exit at startup. Mirrors the rigor of the MEDIA_PLANE_URL
-		// guard above (parse-then-validate, not just an empty check).
-		// (#158 review, PR #1547.) The empty case is caught by the row above,
-		// so this only fires for non-empty-but-malformed values.
-		{c.GitHubFeedback.Repo != "" && !feedbackRepoHasValidShape(c.GitHubFeedback.Repo),
+		{c.feedbackRepoMalformed(),
 			"FEEDBACK_REPO must be a valid 'owner/repo' slug (exactly one '/', both segments non-empty, no whitespace). Example: 'Concord-Voice/Feedback'."},
-		// #1688 — admin WebAuthn relying party. Guarded ONLY when the admin console
-		// is enabled (ADMIN_CONSOLE_ENABLED=true): #1688 ships the surface dormant,
-		// so an un-enabled console requires no admin config (avoids breaking prod
-		// deploys with a not-yet-needed var). When enabled, the console is a browser
-		// RP; an empty OR still-default-"localhost" RP ID, or an empty origin set,
-		// silently mis-scopes every admin ceremony — so both are required and the
-		// dev default must be overridden. ADMIN_WEBAUTHN_ALLOWED_AAGUIDS is ALSO
-		// required when enabled: checkAAGUID is fail-closed (an empty list rejects
-		// every authenticator), so an enabled console with no AAGUIDs would silently
-		// brick enrollment — guard it loudly at startup instead (Gitar #1703).
-		{c.AdminConsoleEnabled && (c.AdminWebAuthnRPID == "" || c.AdminWebAuthnRPID == "localhost"),
+		{c.adminWebAuthnRPIDInvalid(),
 			"ADMIN_WEBAUTHN_RP_ID must be set to a real admin host in production when ADMIN_CONSOLE_ENABLED=true (not the 'localhost' dev default). The admin console's WebAuthn relying party must not share the user-facing WEBAUTHN_RP_ID."},
 		// #2306 — Apple SSO authorization uses the fixed Worker-bridge
 		// callback (the registered Apple Services ID Return URL). Without
@@ -1670,6 +1860,8 @@ func (c *Config) validateProduction() error {
 			"CF_ACCESS_AUD must be set when ADMIN_CONSOLE_ENABLED=true — it is the Cloudflare Access audience tag the origin verifies; an empty AUD would accept any Access token (CWE-287)."},
 		{c.AdminConsoleEnabled && !strings.HasPrefix(c.CFAccessTeamDomain, httpsPrefix),
 			"CF_ACCESS_TEAM_DOMAIN must be the https Cloudflare Access team domain (JWKS + issuer source) when ADMIN_CONSOLE_ENABLED=true."},
+		{!IsSelfHostedInstance(c.InstanceType) && !c.RequireMFAAtSignup,
+			"REQUIRE_MFA_AT_SIGNUP must be true in production on SaaS deployments."},
 		// #1303 — redemption admin token. An UNSET token is allowed in
 		// production (it simply disables the HTTP code-generation endpoint;
 		// codes can still be issued via the CLI). But a SET-yet-weak token is a
@@ -1699,11 +1891,53 @@ func (c *Config) validateProduction() error {
 		}
 	}
 
+	if err := c.validateRegistrationPolicyProduction(); err != nil {
+		return err
+	}
+
 	if err := c.validateAttestation(); err != nil {
 		return err
 	}
 
 	return nil
+}
+
+func (c *Config) smtpHostMissingInProduction() bool {
+	return c.SMTPHost == "" && (!IsSelfHostedInstance(c.InstanceType) || c.EmailPolicy != EmailPolicyDisabled)
+}
+
+func (c *Config) validateRegistrationPolicyProduction() error {
+	guards := []struct {
+		bad bool
+		msg string
+	}{
+		{c.EmailPolicy != "" && c.EmailPolicy != EmailPolicyRequired && c.EmailPolicy != EmailPolicyOptional && c.EmailPolicy != EmailPolicyDisabled,
+			"EMAIL_POLICY must be one of required, optional, or disabled."},
+		{!IsSelfHostedInstance(c.InstanceType) && c.EmailPolicy != "" && c.EmailPolicy != EmailPolicyRequired,
+			"EMAIL_POLICY must be required on SaaS deployments."},
+		{c.AgePolicy != "" && c.AgePolicy != AgePolicyEnabled && c.AgePolicy != AgePolicyDisabled,
+			"AGE_POLICY must be enabled or disabled."},
+		{!IsSelfHostedInstance(c.InstanceType) && c.AgePolicy != "" && c.AgePolicy != AgePolicyEnabled,
+			"AGE_POLICY must be enabled on SaaS deployments."},
+	}
+	for _, g := range guards {
+		if g.bad {
+			return fmt.Errorf("FATAL: %s", g.msg)
+		}
+	}
+	return nil
+}
+
+func (c *Config) feedbackCredentialMissing() bool {
+	return c.GitHubFeedback.Token == "" && c.GitHubFeedback.AppKey == nil
+}
+
+func (c *Config) feedbackRepoMalformed() bool {
+	return c.GitHubFeedback.Repo != "" && !feedbackRepoHasValidShape(c.GitHubFeedback.Repo)
+}
+
+func (c *Config) adminWebAuthnRPIDInvalid() bool {
+	return c.AdminConsoleEnabled && (c.AdminWebAuthnRPID == "" || c.AdminWebAuthnRPID == "localhost")
 }
 
 // validateAttestation checks attestation-specific production guards.

@@ -60,9 +60,7 @@ func TestInitiateTransfer_FiveWrongPasswordsLockTheAccount(t *testing.T) {
 // email the lockout is keyed by.
 func lockAccount(t *testing.T, ts *testhelpers.TestServer, userID string) {
 	t.Helper()
-	var email string
-	require.NoError(t, ts.DB.QueryRow(`SELECT email FROM users WHERE id = $1`, userID).Scan(&email))
-	require.NoError(t, ts.Redis.Set(context.Background(), "login_lockout:"+email, "1", time.Hour).Err())
+	require.NoError(t, ts.Redis.Set(context.Background(), "login_lockout:uid:"+userID, "1", time.Hour).Err())
 }
 
 // Mutant killed: the reverse route verifying without the lockout (a locked

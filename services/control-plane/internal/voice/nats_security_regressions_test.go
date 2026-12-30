@@ -14,7 +14,6 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dm"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
-	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -46,7 +45,7 @@ func waitForServerVoiceCapacityLockWaiters(t *testing.T, db *sql.DB) {
 			FROM pg_stat_activity
 			WHERE datname = current_database()
 			  AND wait_event_type = 'Lock'
-			  AND query LIKE '%SELECT id FROM channels WHERE id = $1 FOR UPDATE%'`).Scan(&waiting)
+			  AND query LIKE '%SELECT id, server_id FROM channels WHERE id = $1 FOR UPDATE%'`).Scan(&waiting)
 		return err == nil && waiting >= 2
 	}, 3*time.Second, 10*time.Millisecond,
 		"both capacity checks must be parked on the channel row lock before release")
@@ -259,8 +258,8 @@ func TestUpsertPrivateVoiceParticipantRejectsBlockedOrPendingGroupMember(t *test
 }
 
 func TestHandleJoined_BlockedGroupMemberEjectsOnlyJoiningPeer(t *testing.T) {
-	publisher := natstest.Connect(t, natsTestURL())
-	observer := natstest.Connect(t, natsTestURL())
+	publisher := connectControlPlaneNATS(t)
+	observer := connectMediaPlaneNATS(t)
 	disconnects := make(chan map[string]interface{}, 2)
 	subscription, err := observer.Subscribe(natsSubjectEnforceDisconnectForTest, func(data []byte) {
 		var payload map[string]interface{}
@@ -305,8 +304,8 @@ func TestHandleJoined_BlockedGroupMemberEjectsOnlyJoiningPeer(t *testing.T) {
 }
 
 func TestHandleJoined_PreCommitLeaseFailureEjectsJoiningPeer(t *testing.T) {
-	publisher := natstest.Connect(t, natsTestURL())
-	observer := natstest.Connect(t, natsTestURL())
+	publisher := connectControlPlaneNATS(t)
+	observer := connectMediaPlaneNATS(t)
 	disconnects := make(chan map[string]interface{}, 1)
 	subscription, err := observer.Subscribe(natsSubjectEnforceDisconnectForTest, func(data []byte) {
 		var payload map[string]interface{}
@@ -354,8 +353,8 @@ func TestHandleJoined_PreCommitLeaseFailureEjectsJoiningPeer(t *testing.T) {
 }
 
 func TestHandleJoined_RejectsMismatchedOrExpiredPendingAdmission(t *testing.T) {
-	publisher := natstest.Connect(t, natsTestURL())
-	observer := natstest.Connect(t, natsTestURL())
+	publisher := connectControlPlaneNATS(t)
+	observer := connectMediaPlaneNATS(t)
 	disconnects := make(chan map[string]interface{}, 2)
 	subscription, err := observer.Subscribe(natsSubjectEnforceDisconnectForTest, func(data []byte) {
 		var payload map[string]interface{}
@@ -438,6 +437,8 @@ func TestUpsertServerVoiceParticipant_ConcurrentJoinsAtCapacityCannotOverflow(t 
 	first := ts.CreateTestUser(t, "server_cap_first")
 	second := ts.CreateTestUser(t, "server_cap_second")
 	serverID := ts.CreateTestServer(t, owner.ID, "Server Capacity")
+	ts.AddMemberToServer(t, serverID, first.ID, "member")
+	ts.AddMemberToServer(t, serverID, second.ID, "member")
 	channelID := ts.CreateVoiceChannel(t, serverID, "server-capacity-channel")
 	prefix := "servercap_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
 	_, err := ts.DB.Exec(`

@@ -464,7 +464,7 @@ func extractBearerToken(c *gin.Context) string {
 			return authHeader[7:]
 		}
 	}
-	return c.Query("token")
+	return ""
 }
 
 func (h *Handler) authenticateViaJWT(c *gin.Context, tokenString string) (uuid.UUID, string, error) {
@@ -474,6 +474,7 @@ func (h *Handler) authenticateViaJWT(c *gin.Context, tokenString string) (uuid.U
 	}
 	if h.requireAttestation {
 		c.Set("user_id", verified.UserID.String())
+		c.Set("session_id", verified.SessionID)
 		c.Set(middleware.JWTClaimsContextKey, jwt.MapClaims{"sid": verified.SessionID})
 		if subtle.ConstantTimeCompare([]byte(verified.SessionID), []byte(c.GetHeader("X-Session-ID"))) != 1 {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "X-Session-ID does not match the access token"})

@@ -104,8 +104,7 @@ func TestMigration000236_IsNoOpAfterEdited000231(t *testing.T) {
 	assert.Equal(t, mig236Kept|mig236Bit36, mig236Permissions(t, tx, role))
 }
 
-// The strip keeps exactly rbac.DefinedPermissions: a role holding every bit
-// 0-62 comes out holding DefinedPermissions and nothing else.
+// The strip keeps exactly the permissions defined when migration 000236 shipped.
 func TestMigration000236_StripMaskIsDefinedPermissions(t *testing.T) {
 	db, cleanup := setupOwnerDB(t)
 	defer cleanup()
@@ -114,10 +113,10 @@ func TestMigration000236_StripMaskIsDefinedPermissions(t *testing.T) {
 	defer migrationRollback(t, tx)
 
 	all := mig236InsertRole(t, tx, "all", int64(^uint64(0)>>1))
-	// Historical migration 000236 predates bit 37 (PermInitiateAfterburnerBoost).
+	// Bits 37 and 38 were assigned after this historical migration.
 	_, err = tx.Exec(migrationReadFile(t, mig236Up))
 	require.NoError(t, err)
-	assert.Equal(t, int64(rbac.DefinedPermissions&^rbac.PermInitiateAfterburnerBoost), mig236Permissions(t, tx, all))
+	assert.Equal(t, int64(rbac.DefinedPermissions&^(rbac.PermInitiateAfterburnerBoost|rbac.PermViewMemberActivity)), mig236Permissions(t, tx, all))
 }
 
 // A code row that already carries a Stripe id fails the migration closed.

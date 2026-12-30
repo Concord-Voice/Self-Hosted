@@ -174,7 +174,7 @@ func TestCompletedCallEvent_NoOpDoesNotRespawn(t *testing.T) {
 		StartedAt: hiddenAt, EndedAt: hiddenAt.Add(time.Second), Status: CallEventCompleted,
 	}
 	callID := uuid.New()
-	row, err := insertCompletedCallEvent(context.Background(), db, convUUID, callID, payload, false)
+	row, err := insertCompletedCallEvent(context.Background(), db, convUUID, callID, payload, nil)
 	require.NoError(t, err)
 	assert.Len(t, row.Respawned, 2, "the first insert reveals both hidden participants")
 	var version int
@@ -182,7 +182,7 @@ func TestCompletedCallEvent_NoOpDoesNotRespawn(t *testing.T) {
 	assert.Equal(t, 1, version)
 	_, err = db.Exec(`UPDATE dm_participants SET hidden_at = $1 WHERE conversation_id = $2`, hiddenAt, convID)
 	require.NoError(t, err)
-	row, err = insertCompletedCallEvent(context.Background(), db, convUUID, callID, payload, false)
+	row, err = insertCompletedCallEvent(context.Background(), db, convUUID, callID, payload, nil)
 	require.NoError(t, err)
 	assert.Nil(t, row, "a DO NOTHING conflict must not report a row to publish")
 
@@ -206,7 +206,7 @@ func TestCompletedCallEvent_EndedAtBeforeHideKeepsParticipantsHidden(t *testing.
 		RingID: uuid.New(), CallerUserID: callerUUID, ParticipantUserIDs: []uuid.UUID{callerUUID},
 		StartedAt: endedAt.Add(-time.Minute), EndedAt: endedAt, Status: CallEventCompleted,
 	}
-	row, err := insertCompletedCallEvent(context.Background(), db, convUUID, uuid.New(), first, false)
+	row, err := insertCompletedCallEvent(context.Background(), db, convUUID, uuid.New(), first, nil)
 	require.NoError(t, err)
 	assert.Empty(t, row.Respawned)
 	var remaining int
@@ -215,7 +215,7 @@ func TestCompletedCallEvent_EndedAtBeforeHideKeepsParticipantsHidden(t *testing.
 
 	later := first
 	later.EndedAt = now.Add(time.Second)
-	row, err = insertCompletedCallEvent(context.Background(), db, convUUID, uuid.New(), later, false)
+	row, err = insertCompletedCallEvent(context.Background(), db, convUUID, uuid.New(), later, nil)
 	require.NoError(t, err)
 	assert.Len(t, row.Respawned, 2)
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM dm_participants WHERE conversation_id = $1 AND hidden_at IS NOT NULL`, convID).Scan(&remaining))

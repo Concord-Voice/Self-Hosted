@@ -4,6 +4,7 @@ package api
 import (
 	"context"
 	"database/sql"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -101,20 +102,58 @@ func erasureDMKeyRevocationBroadcaster(hub *websocket.Hub, log *logger.Logger) u
 	}
 }
 
+const erasureChannelDeletedTimeout = 3 * time.Second
+
 // erasureChannelDeletedBroadcaster sends channel_deleted for an incomplete
-// channel an erasure deleted, to its server's subscribers.
+// channel an erasure deleted, only to members who could view the channel when
+// it was deleted.
 func erasureChannelDeletedBroadcaster(hub *websocket.Hub, log *logger.Logger) users.ChannelDeletedBroadcaster {
-	return func(serverID, channelID string) {
-		serverUUID, err := uuid.Parse(serverID)
-		if err != nil {
-			if log != nil {
-				log.Error("erase-account: invalid deleted channel server", "error", err)
-			}
+	return func(serverID, channelID string, viewerIDs []string) {
+		serverUUID, channelUUID, viewers, ok := parseErasureChannelDeletedTarget(serverID, channelID, viewerIDs, log)
+		if !ok {
 			return
 		}
-		hub.BroadcastToServer(serverUUID, websocket.OutgoingMessage{
+		ctx, cancel := context.WithTimeout(context.Background(), erasureChannelDeletedTimeout)
+		defer cancel()
+		if !hub.BroadcastChannelEventToSnapshot(ctx, serverUUID, channelUUID, viewers, websocket.OutgoingMessage{
 			Type: "channel_deleted",
 			Data: map[string]interface{}{"channel_id": channelID, "server_id": serverID},
-		})
+		}) && log != nil {
+			log.Error("erase-account: channel_deleted delivery failed", "failure_class", "channel_deleted_delivery")
+		}
 	}
+}
+
+func parseErasureChannelDeletedTarget(serverID, channelID string, viewerIDs []string, log *logger.Logger) (uuid.UUID, uuid.UUID, []uuid.UUID, bool) {
+	serverUUID, err := uuid.Parse(serverID)
+	if err != nil {
+		logInvalidErasureChannelField(log, "erase-account: invalid deleted channel server", err)
+		return uuid.Nil, uuid.Nil, nil, false
+	}
+	channelUUID, err := uuid.Parse(channelID)
+	if err != nil {
+		logInvalidErasureChannelField(log, "erase-account: invalid deleted channel id", err)
+		return uuid.Nil, uuid.Nil, nil, false
+	}
+	viewers := parseNonNilUUIDs(viewerIDs)
+	if len(viewers) == 0 {
+		return uuid.Nil, uuid.Nil, nil, false
+	}
+	return serverUUID, channelUUID, viewers, true
+}
+
+func logInvalidErasureChannelField(log *logger.Logger, msg string, err error) {
+	if log != nil {
+		log.Error(msg, "error", err)
+	}
+}
+
+func parseNonNilUUIDs(rawIDs []string) []uuid.UUID {
+	parsed := make([]uuid.UUID, 0, len(rawIDs))
+	for _, raw := range rawIDs {
+		if id, err := uuid.Parse(raw); err == nil && id != uuid.Nil {
+			parsed = append(parsed, id)
+		}
+	}
+	return parsed
 }

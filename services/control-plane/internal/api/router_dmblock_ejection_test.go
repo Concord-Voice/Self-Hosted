@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -370,90 +369,18 @@ func TestPublishDMBlockVoiceEjectionRejectsEmptySharedSecret(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestRedTeamUnauthenticatedNATSResponderCannotSpoofMediaTeardownACK(t *testing.T) {
-	url := os.Getenv("NATS_URL")
-	if url == "" {
-		url = rawnats.DefaultURL
+// The broker now requires both a trusted client certificate and a service
+// identity before a connection can participate in voice ejection requests.
+// The requester tests above independently cover application acknowledgement.
+func TestVoiceEjectionBrokerRequiresServiceIdentity(t *testing.T) {
+	address, fixture := natstest.StartBroker(t)
+	authorized := natstest.SDK(t, address, fixture, natstest.ServiceMediaPlane)
+	require.NoError(t, authorized.FlushTimeout(2*time.Second))
+	leaf := fixture.Services[natstest.ServiceMediaPlane]
+	conn, err := rawnats.Connect(address, rawnats.RootCAs(fixture.CAFile),
+		rawnats.ClientCert(leaf.CertFile, leaf.KeyFile), rawnats.NoReconnect())
+	if conn != nil {
+		conn.Close()
 	}
-	// First, so the helper separates a refused URL, which fails, from an outage.
-	requester := natstest.Connect(t, url)
-	attacker, err := rawnats.Connect(url)
-	if err != nil {
-		natstest.Unavailable(t, "the raw connection failed")
-	}
-	t.Cleanup(attacker.Close)
-
-	// The subscriber echoes every field of the request, which it reads in
-	// plaintext. It answers the control request with the genuine proof and the
-	// forged one with the request's own proof replayed, so the two replies
-	// differ only in the proof. It answers nothing else: other packages'
-	// ejection traffic can share this subject on the CI bus, and the
-	// bookkeeping never blocks, so that traffic cannot stall it.
-	userID := uuid.New()
-	controlChannel, forgedChannel := uuid.NewString(), uuid.NewString()
-	forgedSeen := make(chan struct{}, 1)
-	sub, err := attacker.Subscribe(dmBlockVoiceEjectionACKSubject, func(msg *rawnats.Msg) {
-		var request map[string]interface{}
-		if json.Unmarshal(msg.Data, &request) != nil {
-			return
-		}
-		proof := request["proof"]
-		switch request["channelId"] {
-		case controlChannel:
-			proof = genuineDMBlockVoiceEjectionACKProof(request)
-		case forgedChannel:
-			select {
-			case forgedSeen <- struct{}{}:
-			default:
-			}
-		default:
-			return
-		}
-		reply, marshalErr := json.Marshal(map[string]interface{}{
-			"version": request["version"], "channelId": request["channelId"], "userId": request["userId"],
-			"action": request["action"], "timestamp": request["timestamp"], "nonce": request["nonce"],
-			"ok": true, "proof": proof,
-		})
-		if marshalErr == nil {
-			_ = msg.Respond(reply)
-		}
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sub.Unsubscribe() })
-	require.NoError(t, attacker.Flush())
-
-	require.NoError(t, publishDMBlockVoiceEjection(
-		context.Background(), requester, dmBlockVoiceEjectionTestSecret, controlChannel, userID,
-	), "control: the subscriber's echoed reply with the genuine proof was not accepted over this bus, so the forged case proves nothing")
-	err = publishDMBlockVoiceEjection(
-		context.Background(), requester, dmBlockVoiceEjectionTestSecret, forgedChannel, userID,
-	)
-	select {
-	case <-forgedSeen:
-	case <-time.After(dmBlockVoiceEjectionRequestTimeout):
-		t.Fatal("attacker did not receive the teardown request")
-	}
-	// A timeout or any other failure does not match: the forged reply must
-	// reach the verifier and be refused there.
-	require.ErrorContains(t, err, "DM block voice ejection acknowledgement rejected",
-		"an anonymous NATS subscriber forged a media teardown ACK, or its reply never reached the proof check")
-}
-
-// genuineDMBlockVoiceEjectionACKProof runs on the NATS callback goroutine, where
-// require must not be called; a missing field yields a proof that fails.
-func genuineDMBlockVoiceEjectionACKProof(request map[string]interface{}) string {
-	field := func(name string) string {
-		value, _ := request[name].(string)
-		return value
-	}
-	return mediaproof.Sign(
-		mediaproof.DeriveKey(dmBlockVoiceEjectionTestSecret, dmBlockVoiceEjectionACKProof),
-		dmBlockVoiceEjectionProofVersion,
-		field("timestamp"),
-		field("channelId"),
-		field("userId"),
-		field("action"),
-		field("nonce"),
-		"true",
-	)
+	require.ErrorIs(t, err, rawnats.ErrAuthorization)
 }

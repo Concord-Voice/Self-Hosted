@@ -159,11 +159,36 @@ func TestUIAssetRejectsBadPathsWithFixed404(t *testing.T) {
 	}
 }
 
+func TestUIEnrollIndexRejectsQueryStrings(t *testing.T) {
+	engine := adminUITestEngine(admin.NewUI(adminUITestFS()))
+
+	for _, target := range []string{
+		"/admin/enroll?username=operator&token=secret-enroll-token",
+		"/admin/enroll?",
+	} {
+		t.Run(target, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			engine.ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			assert.Contains(t, rec.Header().Get("Content-Type"), "text/plain")
+			assert.Equal(t, "private, no-store", rec.Header().Get("Cache-Control"))
+			assert.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
+			assert.Equal(t, "no-referrer", rec.Header().Get("Referrer-Policy"))
+			assert.Equal(t, adminPortalCSP, rec.Header().Get("Content-Security-Policy"))
+			assert.Equal(t, "bad request\n", rec.Body.String())
+			assert.NotContains(t, rec.Body.String(), "operator")
+			assert.NotContains(t, rec.Body.String(), "secret-enroll-token")
+		})
+	}
+}
+
 func adminUITestEngine(ui *admin.UI) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
 	engine.GET("/admin/", ui.Index)
-	engine.GET("/admin/enroll", ui.Index)
+	engine.GET("/admin/enroll", ui.EnrollIndex)
 	engine.GET("/admin/assets/*filepath", ui.Asset)
 	return engine
 }

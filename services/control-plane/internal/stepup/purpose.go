@@ -65,15 +65,23 @@ const (
 	PurposeOwnershipTransferConfirm Purpose = "ownership.transfer_confirm"
 
 	// internal/dm. PurposeDMMessageDelete confirms a DM message delete past the
-	// delete-rate soft-lock (#3455).
+	// delete-rate soft-lock (#3455); PurposeDMMessageEdit confirms a DM message
+	// edit once the message is past the edit grace window; PurposeDMExpiration
+	// confirms destructive DM expiration policy transitions; PurposeDMGroupDelete
+	// confirms permanent group DM deletion.
 	PurposeDMPurge         Purpose = "dm.purge"
 	PurposeDMClear         Purpose = "dm.clear"
+	PurposeDMExpiration    Purpose = "dm.expiration"
+	PurposeDMGroupDelete   Purpose = "dm.group_delete"
 	PurposeDMMessageDelete Purpose = "dm.message_delete"
+	PurposeDMMessageEdit   Purpose = "dm.message_edit"
 
-	// internal/messages: a channel message delete, and a channel or server
-	// self-purge, past the delete-rate soft-lock (#3455). The two purge routes
-	// take one purpose each, never a shared "messages.purge".
+	// internal/messages: a channel message delete, a channel message edit past
+	// the edit grace window, and a channel or server self-purge, past the
+	// delete-rate soft-lock (#3455). The two purge routes take one purpose
+	// each, never a shared "messages.purge".
 	PurposeMessageDelete Purpose = "messages.delete"
+	PurposeMessageEdit   Purpose = "messages.edit"
 	PurposeChannelPurge  Purpose = "messages.channel_purge"
 	PurposeServerPurge   Purpose = "messages.server_purge"
 
@@ -146,8 +154,12 @@ var allPurposes = [...]Purpose{
 	PurposeOwnershipTransferConfirm,
 	PurposeDMPurge,
 	PurposeDMClear,
+	PurposeDMExpiration,
+	PurposeDMGroupDelete,
 	PurposeDMMessageDelete,
+	PurposeDMMessageEdit,
 	PurposeMessageDelete,
+	PurposeMessageEdit,
 	PurposeChannelPurge,
 	PurposeServerPurge,
 	PurposeServerMFAEnforcementOff,
@@ -187,8 +199,12 @@ var allPurposes = [...]Purpose{
 // client/desktop/src/renderer/components/Auth/stepUpPurpose.ts mirrors it.
 var ownRulePurposes = [...]Purpose{
 	PurposeDMClear,
+	PurposeDMExpiration,
+	PurposeDMGroupDelete,
 	PurposeDMMessageDelete,
+	PurposeDMMessageEdit,
 	PurposeMessageDelete,
+	PurposeMessageEdit,
 	PurposeChannelPurge,
 	PurposeServerPurge,
 }
@@ -208,7 +224,9 @@ var ownRulePurposes = [...]Purpose{
 // TestGraceEligiblePurposes_ClosedSet pins the list.
 var graceEligiblePurposes = [...]Purpose{
 	PurposeMessageDelete,
+	PurposeMessageEdit,
 	PurposeDMMessageDelete,
+	PurposeDMMessageEdit,
 	PurposeChannelPurge,
 	PurposeServerPurge,
 	PurposeChannelDelete,

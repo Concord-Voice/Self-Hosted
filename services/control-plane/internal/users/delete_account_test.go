@@ -60,7 +60,7 @@ func TestPrepareAccountErasure_ExhaustedMFABudgetDoesNotReservePassword(t *testi
 		require.Equal(t, http.StatusTooManyRequests, stepErr.Status)
 	}
 
-	require.False(t, ts.Redis.Exists(ctx, "login_attempts:"+user.Email).Val() > 0,
+	require.False(t, ts.Redis.Exists(ctx, "login_attempts:uid:"+user.ID).Val() > 0,
 		"an MFA-budget denial must not reserve an unchecked password guess")
 	login := ts.DoRequest(http.MethodPost, "/api/v1/auth/login", map[string]string{
 		"email": user.Email, "password": user.Password,
@@ -181,7 +181,7 @@ func TestDeleteAccount_BroadcastsIncompleteChannelDeletion(t *testing.T) {
 	var broadcasts [][2]string
 	svc := users.NewAccountService(ts.DB, logger.New("test"))
 	wireChannelKeyFencer(ts, svc)
-	svc.SetChannelDeletedBroadcaster(func(serverID, channelID string) {
+	svc.SetChannelDeletedBroadcaster(func(serverID, channelID string, _ []string) {
 		broadcasts = append(broadcasts, [2]string{serverID, channelID})
 	})
 	require.NoError(t, svc.DeleteAccountForTest(testhelpers.ActorContextForDB(context.Background(), t, ts.DB, creator.ID), creator.ID))
@@ -212,7 +212,7 @@ func TestDeleteAccount_BroadcastsCascadedIncompleteLinkedChannelDeletion(t *test
 	var broadcasts [][2]string
 	svc := users.NewAccountService(ts.DB, logger.New("test"))
 	wireChannelKeyFencer(ts, svc)
-	svc.SetChannelDeletedBroadcaster(func(serverID, channelID string) {
+	svc.SetChannelDeletedBroadcaster(func(serverID, channelID string, _ []string) {
 		broadcasts = append(broadcasts, [2]string{serverID, channelID})
 	})
 	require.NoError(t, svc.DeleteAccountForTest(testhelpers.ActorContextForDB(context.Background(), t, ts.DB, creator.ID), creator.ID))

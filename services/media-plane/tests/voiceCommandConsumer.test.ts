@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
@@ -9,6 +9,7 @@ import {
   natsServerAcquisitionTimeoutMs,
   resolveNatsServerBinary,
 } from './helpers/natsServerBinary.js';
+import { prepareNatsCredentials } from './helpers/natsTestCredentials.js';
 import {
   AckPolicy,
   DeliverPolicy,
@@ -16,6 +17,8 @@ import {
   RetentionPolicy,
   StorageType,
   nanos,
+  nkeyAuthenticator,
+  nkeys,
   JSONCodec,
   createInbox,
   type NatsConnection,
@@ -29,7 +32,15 @@ import {
 import type { VoiceCommandDispatcher } from '../src/lib/voiceCommandDispatcher.js';
 import { createRecoveryCallerFixture } from './helpers/voiceEnforcementRecoveryCallers.js';
 
-const mocked = vi.hoisted(() => ({ connect: vi.fn(), url: 'nats://127.0.0.1:4222' }));
+const mocked = vi.hoisted(() => ({
+  connect: vi.fn(),
+  url: 'tls://127.0.0.1:4222',
+  nkeySeed: 'SUFAKESEED',
+  tlsCaFile: '/test/ca.crt',
+  tlsCertFile: '/test/cert.pem',
+  tlsKeyFile: '/test/key.pem',
+  busMacKeyring: 'a:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+}));
 vi.mock('nats', async (actual) => ({
   ...(await actual<typeof import('nats')>()),
   connect: (...args: unknown[]) => mocked.connect(...args),
@@ -39,6 +50,21 @@ vi.mock('@/config/index.js', () => ({
     get natsUrl() {
       return mocked.url;
     },
+    get natsNkeySeed() {
+      return mocked.nkeySeed;
+    },
+    get natsTlsCaFile() {
+      return mocked.tlsCaFile;
+    },
+    get natsTlsCertFile() {
+      return mocked.tlsCertFile;
+    },
+    get natsTlsKeyFile() {
+      return mocked.tlsKeyFile;
+    },
+    get busMacKeyring() {
+      return mocked.busMacKeyring;
+    },
   },
 }));
 const generation = '11111111-1111-4111-8111-111111111111';
@@ -46,6 +72,9 @@ const nodeBootId = '55555555-5555-4555-8555-555555555555';
 const stream = 'VOICE_COMMANDS_V1';
 const durable = 'voice-enforcement-v1';
 const codec = JSONCodec();
+let credentialDirectory: string;
+const repositoryRoot = join(process.cwd(), '..', '..');
+const natsConfig = join(repositoryRoot, 'infrastructure', 'docker', 'nats', 'nats-cluster.conf');
 const description = `concord.voice-enforcement generation=${generation}`;
 const bucket = 'VOICE_COMMAND_OWNER_V1';
 const ownerBackingStream = `KV_${bucket}`;
@@ -54,6 +83,43 @@ const resourceBirth = {
   ownerStoreCreatedAt: '2026-10-13T18:07:41.987654321Z',
 };
 const releaseProof = { ...resourceBirth, initializingRevision: '1' };
+
+type NatsRoleCredentials = { seed: string; certFile: string; keyFile: string; publicKey: string };
+
+async function credentials(directory: string, role: string): Promise<NatsRoleCredentials> {
+  const roleDirectory = join(directory, role);
+  return {
+    seed: (await readFile(join(roleDirectory, 'nkey.seed'), 'utf8')).trim(),
+    certFile: join(roleDirectory, 'cert.pem'),
+    keyFile: join(roleDirectory, 'key.pem'),
+    publicKey: (await readFile(join(roleDirectory, 'nkey.pub'), 'utf8')).trim(),
+  };
+}
+
+function authOptions(url: string, caFile: string, role: NatsRoleCredentials, inboxPrefix?: string) {
+  return {
+    servers: url,
+    reconnect: false,
+    timeout: 100,
+    authenticator: nkeyAuthenticator(new TextEncoder().encode(role.seed)),
+    tls: { caFile, certFile: role.certFile, keyFile: role.keyFile },
+    ...(inboxPrefix ? { inboxPrefix } : {}),
+  };
+}
+
+function useBroker(credentials: {
+  url: string;
+  caFile: string;
+  media: NatsRoleCredentials;
+  keyring: string;
+}) {
+  mocked.url = credentials.url;
+  mocked.nkeySeed = credentials.media.seed;
+  mocked.tlsCaFile = credentials.caFile;
+  mocked.tlsCertFile = credentials.media.certFile;
+  mocked.tlsKeyFile = credentials.media.keyFile;
+  mocked.busMacKeyring = credentials.keyring;
+}
 const ownerStreamConfig = {
   name: ownerBackingStream,
   subjects: [`$KV.${bucket}.>`],
@@ -280,7 +346,10 @@ function fixture() {
     status: vi.fn(() => ({
       async *[Symbol.asyncIterator]() {
         for (;;) {
-          const status = await Promise.race([statusSignal.promise, statusQueue.promise.then(() => undefined)]);
+          const status = await Promise.race([
+            statusSignal.promise,
+            statusQueue.promise.then(() => undefined),
+          ]);
           if (!status) return;
           statusSignal = deferred<{ type: string; data: string }>();
           yield status;
@@ -596,8 +665,13 @@ describe('voice command ownership renewal lifecycle regressions for #2624', () =
 });
 
 describe('voice command quarantine recovery episodes', () => {
-  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(0); });
-  afterEach(() => { vi.clearAllTimers(); });
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+  });
+  afterEach(() => {
+    vi.clearAllTimers();
+  });
 
   it('does not attach another observer to the retained attempt for each actual transport notification', async () => {
     const f = await ownershipLifecycleFixture();
@@ -606,7 +680,8 @@ describe('voice command quarantine recovery episodes', () => {
     await f.start();
     const catches = vi.spyOn(Promise.prototype, 'catch');
     try {
-      f.status('disconnect'); await vi.advanceTimersByTimeAsync(0);
+      f.status('disconnect');
+      await vi.advanceTimersByTimeAsync(0);
       expect(f.quarantine).toHaveBeenCalledTimes(1);
       expect(catches.mock.contexts.length).toBeGreaterThan(0);
       // The first observer belongs to the task installed before quarantine is
@@ -614,13 +689,20 @@ describe('voice command quarantine recovery episodes', () => {
       const retained = catches.mock.contexts[0];
       catches.mockClear();
       for (const notification of ['reconnecting', 'disconnect', 'reconnecting']) {
-        f.status(notification); await vi.advanceTimersByTimeAsync(0);
+        f.status(notification);
+        await vi.advanceTimersByTimeAsync(0);
       }
       expect(f.quarantine).toHaveBeenCalledTimes(1);
       expect(f.service.voiceCommandReady()).toBe(false);
-      expect(catches.mock.contexts.filter(task => task === retained),
-        'a hung episode must not gain one retained rejection reaction per status notification').toHaveLength(0);
-    } finally { catches.mockRestore(); native.resolve(); await f.close(); }
+      expect(
+        catches.mock.contexts.filter((task) => task === retained),
+        'a hung episode must not gain one retained rejection reaction per status notification'
+      ).toHaveLength(0);
+    } finally {
+      catches.mockRestore();
+      native.resolve();
+      await f.close();
+    }
   });
 
   it('actual NATS episodes invalidate the actual index fence once across retry and again after completed recovery', async () => {
@@ -630,8 +712,11 @@ describe('voice command quarantine recovery episodes', () => {
     const quarantine = vi.fn(callers.quarantine);
     f.next.mockResolvedValueOnce(message({ ...command(), version: 99 }));
     try {
-      await f.service.startVoiceCommandConsumer({ owner: callers.owner,
-        dispatcher: f.dispatcher as unknown as VoiceCommandDispatcher, quarantine });
+      await f.service.startVoiceCommandConsumer({
+        owner: callers.owner,
+        dispatcher: f.dispatcher as unknown as VoiceCommandDispatcher,
+        quarantine,
+      });
       await vi.advanceTimersByTimeAsync(0);
       expect(callers.proofs).toHaveLength(1);
       expect(invalidations).toHaveBeenCalledTimes(1);
@@ -647,7 +732,8 @@ describe('voice command quarantine recovery episodes', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(quarantine.mock.calls[1]).toEqual(['recovery_teardown', episode]);
       expect(invalidations).toHaveBeenCalledTimes(2);
-      await callers.finish(); await recovery;
+      await callers.finish();
+      await recovery;
       expect(f.service.voiceCommandReady()).toBe(true);
       expect(callers.fence.ready()).toBe(true);
       f.idle.resolve(message({ ...command('2'), version: 99 }));
@@ -660,7 +746,11 @@ describe('voice command quarantine recovery episodes', () => {
       await callers.finish();
       expect(callers.fence.ready()).toBe(true);
       expect(f.service.voiceCommandReady()).toBe(false); // teardown grants no consumer authority
-    } finally { await callers.finish(); callers.availability.stop(); await f.close(); }
+    } finally {
+      await callers.finish();
+      callers.availability.stop();
+      await f.close();
+    }
   });
 
   it('retains failed schema teardown through invalidation and retries once under the same episode', async () => {
@@ -668,10 +758,12 @@ describe('voice command quarantine recovery episodes', () => {
     const malformed = message({ ...command(), version: 99 });
     const native = deferred<void>();
     f.next.mockResolvedValueOnce(malformed);
-    f.quarantine.mockRejectedValueOnce(new Error('native unavailable'))
+    f.quarantine
+      .mockRejectedValueOnce(new Error('native unavailable'))
       .mockImplementationOnce(() => native.promise);
     try {
-      await f.start(); await vi.advanceTimersByTimeAsync(0);
+      await f.start();
+      await vi.advanceTimersByTimeAsync(0);
       expect(f.quarantine).toHaveBeenCalledTimes(1);
       expect(f.quarantine.mock.calls[0][0]).toBe('schema_rejected');
       const episode = f.quarantine.mock.calls[0][1];
@@ -690,7 +782,8 @@ describe('voice command quarantine recovery episodes', () => {
         await vi.advanceTimersByTimeAsync(0);
         expect(f.quarantine).toHaveBeenCalledTimes(1);
       }
-      f.status('reconnect'); await vi.advanceTimersByTimeAsync(0);
+      f.status('reconnect');
+      await vi.advanceTimersByTimeAsync(0);
       const recovery = f.service.recoverVoiceCommandConsumerAfterTeardown();
       await vi.advanceTimersByTimeAsync(0);
       expect(f.quarantine).toHaveBeenCalledTimes(2);
@@ -700,7 +793,8 @@ describe('voice command quarantine recovery episodes', () => {
         expect(f.service.recoverVoiceCommandConsumerAfterTeardown()).toBe(recovery);
       }
       expect(f.quarantine).toHaveBeenCalledTimes(2);
-      native.resolve(); await recovery;
+      native.resolve();
+      await recovery;
       expect(f.service.voiceCommandReady()).toBe(true);
       expect(f.actualOwner.valid()).toBe(true);
       expect(f.record().phase).toBe('held');
@@ -713,7 +807,10 @@ describe('voice command quarantine recovery episodes', () => {
       expect(f.quarantine.mock.calls[2][0]).toBe('schema_rejected');
       expect(f.quarantine.mock.calls[2][1]).not.toBe(episode);
       expect(f.service.voiceCommandReady()).toBe(false);
-    } finally { native.resolve(); await f.close(); }
+    } finally {
+      native.resolve();
+      await f.close();
+    }
   });
 
   it('does not invalidate the owner for a successful schema quarantine before consumer recovery', async () => {
@@ -721,7 +818,8 @@ describe('voice command quarantine recovery episodes', () => {
     const malformed = message({ ...command(), version: 99 });
     f.next.mockResolvedValueOnce(malformed);
     try {
-      await f.start(); await vi.advanceTimersByTimeAsync(0);
+      await f.start();
+      await vi.advanceTimersByTimeAsync(0);
       expect(f.invalidated).not.toHaveBeenCalled();
       expect(f.actualOwner.valid()).toBe(true);
       expect(f.service.voiceCommandReady()).toBe(false);
@@ -731,14 +829,17 @@ describe('voice command quarantine recovery episodes', () => {
       await f.service.recoverVoiceCommandConsumerAfterTeardown();
       expect(f.service.voiceCommandReady()).toBe(true);
       expect(f.quarantine).toHaveBeenCalledTimes(1);
-    } finally { await f.close(); }
+    } finally {
+      await f.close();
+    }
   });
 
   it('rejects stale recovery after a newer actual owner invalidation and retains the episode for retry', async () => {
     const f = await ownershipLifecycleFixture();
     f.next.mockResolvedValueOnce(message({ ...command(), version: 99 }));
     try {
-      await f.start(); await vi.advanceTimersByTimeAsync(0);
+      await f.start();
+      await vi.advanceTimersByTimeAsync(0);
       const episode = f.quarantine.mock.calls[0][1];
       const info = deferred<Awaited<ReturnType<typeof f.consumerInfo>>>();
       const originalInfo = await f.consumerInfo();
@@ -748,9 +849,12 @@ describe('voice command quarantine recovery episodes', () => {
       await vi.advanceTimersByTimeAsync(0);
       // Invalidate through the actual status consumer while recovery is
       // awaiting a healthy broker response, then restore only transport.
-      f.status('disconnect'); await vi.advanceTimersByTimeAsync(0);
-      f.status('reconnect'); await vi.advanceTimersByTimeAsync(0);
-      info.resolve(originalInfo); await rejected;
+      f.status('disconnect');
+      await vi.advanceTimersByTimeAsync(0);
+      f.status('reconnect');
+      await vi.advanceTimersByTimeAsync(0);
+      info.resolve(originalInfo);
+      await rejected;
       expect(f.service.voiceCommandReady()).toBe(false);
       expect(f.actualOwner.valid()).toBe(false);
       expect(f.quarantine).toHaveBeenCalledTimes(1);
@@ -758,7 +862,9 @@ describe('voice command quarantine recovery episodes', () => {
       expect(f.service.voiceCommandReady()).toBe(true);
       expect(f.quarantine.mock.calls[0][1]).toBe(episode);
       expect(f.quarantine).toHaveBeenCalledTimes(1);
-    } finally { await f.close(); }
+    } finally {
+      await f.close();
+    }
   });
 });
 
@@ -1215,31 +1321,75 @@ async function broker(binary: string) {
     listener.close((error) => (error ? reject(error) : resolve()))
   );
   const directory = await mkdtemp(join(tmpdir(), 'concord-voice-consumer-'));
+  const [controlPlane, media, ops] = await Promise.all([
+    credentials(credentialDirectory, 'control-plane'),
+    credentials(credentialDirectory, 'media-plane'),
+    credentials(credentialDirectory, 'ops-agent'),
+  ]);
+  const caFile = join(credentialDirectory, 'ca', 'ca.crt');
+  const keyring = (await readFile(join(credentialDirectory, 'bus_mac_keyring'), 'utf8')).trim();
+  const operatorKey = nkeys.createUser();
+  const operator = {
+    seed: new TextDecoder().decode(operatorKey.getSeed()),
+    certFile: controlPlane.certFile,
+    keyFile: controlPlane.keyFile,
+    publicKey: operatorKey.getPublicKey(),
+  };
+  const configPath = join(directory, 'nats.conf');
+  const logPath = join(directory, 'nats.log');
+  const serverConfig = (await readFile(natsConfig, 'utf8'))
+    .replace('store_dir: "/data/jetstream"', 'store_dir: "' + directory + '"')
+    .replace('log_file: "/dev/stdout"', 'log_file: "' + logPath + '"')
+    .replace('http: "127.0.0.1:8222"', 'http: "127.0.0.1:-1"')
+    .replace(
+      ['', '  ]', '}', '', 'jetstream'].join(String.fromCharCode(10)),
+      String.fromCharCode(10) +
+        '    { nkey: "' +
+        operator.publicKey +
+        '", permissions: { publish: ">", subscribe: ">" } }' +
+        ['', '  ]', '}', '', 'jetstream'].join(String.fromCharCode(10))
+    );
+  await writeFile(configPath, serverConfig);
   const child: ChildProcess = spawn(
     binary,
-    ['-js', '-sd', directory, '-a', '127.0.0.1', '-p', String(port)],
-    { stdio: 'ignore' }
+    ['-a', '127.0.0.1', '-p', String(port), '-m', '-1', '-js', '-c', configPath],
+    {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env: {
+        ...process.env,
+        NATS_SERVER_TLS_CA: caFile,
+        NATS_SERVER_TLS_CERT: join(credentialDirectory, 'server', 'cert.pem'),
+        NATS_SERVER_TLS_KEY: join(credentialDirectory, 'server', 'key.pem'),
+        NATS_CONTROL_PLANE_NKEY_PUBLIC: controlPlane.publicKey,
+        NATS_MEDIA_PLANE_NKEY_PUBLIC: media.publicKey,
+        NATS_OPS_AGENT_NKEY_PUBLIC: ops.publicKey,
+      },
+    }
   );
+  let brokerOutput = '';
+  child.stderr?.on('data', (data: Buffer) => {
+    brokerOutput = (brokerOutput + data.toString()).slice(-16_384);
+  });
   const exit = new Promise<void>((resolve, reject) => {
     child.once('error', reject);
     child.once('exit', () => resolve());
   });
   const actual = await vi.importActual<typeof import('nats')>('nats');
+  const url = 'tls://127.0.0.1:' + String(port);
   let connection: NatsConnection | undefined;
   try {
     await vi.waitFor(
       async () => {
-        connection = await actual.connect({
-          servers: `nats://127.0.0.1:${port}`,
-          reconnect: false,
-          timeout: 100,
-        });
+        connection = await actual.connect(authOptions(url, caFile, operator, '_INBOX.operator'));
       },
       { timeout: 5000, interval: 20 }
     );
     return {
       connection: connection!,
-      url: `nats://127.0.0.1:${port}`,
+      url,
+      caFile,
+      media,
+      keyring,
       connect: actual.connect,
       async close() {
         await connection?.close();
@@ -1251,8 +1401,9 @@ async function broker(binary: string) {
   } catch (error) {
     child.kill('SIGINT');
     await exit;
+    const brokerLog = await readFile(logPath, 'utf8').catch(() => 'broker log unavailable');
     await rm(directory, { recursive: true, force: true });
-    throw error;
+    throw new Error('secure broker startup failed: ' + brokerLog + brokerOutput, { cause: error });
   }
 }
 
@@ -1380,13 +1531,18 @@ describe('voice command consumer with real JetStream', () => {
   beforeAll(async () => {
     binary = await resolveNatsServerBinary();
   }, natsServerAcquisitionTimeoutMs);
+  beforeAll(async () => {
+    const fixture = await prepareNatsCredentials();
+    credentialDirectory = fixture.directory;
+    return fixture.cleanup;
+  }, natsServerAcquisitionTimeoutMs);
 
   it('redelivers an unacked command serially and preserves the stable durable after service restart', async () => {
     const b = await broker(binary);
     const service = new NatsService();
     const restarted = new NatsService();
     try {
-      mocked.url = b.url;
+      useBroker(b);
       mocked.connect.mockImplementation(b.connect);
       const { manager, js, kv } = await provision(b.connection);
       await service.connect();
@@ -1454,7 +1610,7 @@ describe('voice command consumer with real JetStream', () => {
     const predecessor = new NatsService();
     const replacement = new NatsService();
     try {
-      mocked.url = b.url;
+      useBroker(b);
       mocked.connect.mockImplementation(b.connect);
       const { kv } = await provision(b.connection);
       await predecessor.connect();
@@ -1494,7 +1650,7 @@ describe('voice command consumer with real JetStream', () => {
     const predecessor = new NatsService();
     const replacement = new NatsService();
     try {
-      mocked.url = b.url;
+      useBroker(b);
       mocked.connect.mockImplementation(b.connect);
       const original = await provision(b.connection);
       await predecessor.connect();

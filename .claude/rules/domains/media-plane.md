@@ -93,6 +93,14 @@ cutover/rollback procedure.
 Existing Redis auth fences still apply; a separate auth budget and stronger
 Redis-outage availability are not implemented by this contract.
 
+## NATS service identity and messages
+
+Connect over TLS with the media plane's own client certificate and NKey.
+Use the shared `NatsService` to sign lifecycle and telemetry messages with
+the configured Bus-MAC keyring. Lifecycle messages also carry the media
+process boot ID. Keep that ID stable for the process lifetime and generate
+a new one on restart so the control plane can distinguish room owners.
+
 ## Voice lifecycle publisher clock
 
 All `voice.joined`, `voice.left`, `voice.room_empty`, and `voice.heartbeat`

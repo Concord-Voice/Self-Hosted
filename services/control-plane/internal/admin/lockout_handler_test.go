@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/admin"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 )
 
@@ -433,20 +434,22 @@ func (failingConnector) Connect(context.Context) (driver.Conn, error) {
 func (failingConnector) Driver() driver.Driver { return nil }
 
 // A database fault in the admin lookup is the server's, not an unknown username:
-// it is a logged 500, not a 401 counted as one more wrong password.
-func TestLookupFault_IsLoggedFiveHundred_NotUnknownUser(t *testing.T) { // regression for #221
+// the password login emits only its restricted dependency diagnostic and a 500,
+// not a 401 counted as one more wrong password. Enrollment retains its own log.
+func TestLookupFault_IsReportedFiveHundred_NotUnknownUser(t *testing.T) { // regression for #221
 	server := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
 	for _, h := range []struct {
 		name  string
 		path  string
+		login bool
 		build func(username string) any
 	}{
-		{"PasswordLogin", "/admin/api/v1/auth/password", func(u string) any {
+		{"PasswordLogin", "/admin/api/v1/auth/password", true, func(u string) any {
 			return map[string]string{"username": u, "password": adminTestPassword}
 		}},
-		{"EnrollBegin", "/admin/api/v1/enroll/begin", func(u string) any {
+		{"EnrollBegin", "/admin/api/v1/enroll/begin", false, func(u string) any {
 			return map[string]string{"username": u, "password": adminTestPassword, "token": badEnrollTok}
 		}},
 	} {
@@ -457,6 +460,8 @@ func TestLookupFault_IsLoggedFiveHundred_NotUnknownUser(t *testing.T) { // regre
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			handler, err := admin.NewHandler(db, rdb, logger.NewWithWriter(&logs), authHandlerCfg())
 			require.NoError(t, err)
+			events := &securityEventRecorder{}
+			handler.SetSecurityEvents(events)
 			engine := gin.New()
 			engine.POST("/admin/api/v1/auth/password", handler.PasswordLogin)
 			engine.POST("/admin/api/v1/enroll/begin", handler.EnrollBegin)
@@ -465,10 +470,18 @@ func TestLookupFault_IsLoggedFiveHundred_NotUnknownUser(t *testing.T) { // regre
 			rec := postJSON(engine, h.path, h.build(username))
 
 			assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
-			assert.Contains(t, logs.String(), "admin lookup failed")
+			if h.login {
+				assert.Empty(t, logs.String(), "admin login faults must not use the general logger")
+				assert.Equal(t, []securityevent.Event{{
+					EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+					Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable,
+				}}, events.events)
+			} else {
+				assert.Contains(t, logs.String(), "admin lookup failed")
+				assert.Contains(t, logs.String(), "level=ERROR")
+			}
 			assert.NotContains(t, logs.String(), username)
 			assert.NotContains(t, logs.String(), "username=")
-			assert.Contains(t, logs.String(), "level=ERROR")
 		})
 	}
 }
@@ -612,23 +625,40 @@ func TestFailedGuesses_KeepTheirAuditRows(t *testing.T) { // regression for #221
 	assert.Equal(t, 1, auditRows(t, db, username, admin.EventEnrollComplete, admin.AuditDenied))
 }
 
-// A lockout-store outage refuses requests before database access and logs only
-// the failure class/event, never the submitted identifier or source address.
+// A lockout-store outage refuses requests before database access. Password
+// login reports the dependency through the restricted writer; enrollment keeps
+// its established general diagnostic. Neither writer exposes request data.
 func TestCredentialRoutes_LockoutFaultDoesNotLogIdentifiers(t *testing.T) {
-	for _, path := range []string{"/admin/api/v1/auth/password", "/admin/api/v1/enroll/begin"} {
-		t.Run(path, func(t *testing.T) {
+	for _, route := range []struct {
+		path  string
+		login bool
+	}{
+		{"/admin/api/v1/auth/password", true},
+		{"/admin/api/v1/enroll/begin", false},
+	} {
+		t.Run(route.path, func(t *testing.T) {
 			var logs bytes.Buffer
 			handler, err := admin.NewHandler(nil, nil, logger.NewWithWriter(&logs), authHandlerCfg())
 			require.NoError(t, err)
+			events := &securityEventRecorder{}
+			handler.SetSecurityEvents(events)
 			engine := gin.New()
 			engine.POST("/admin/api/v1/auth/password", handler.PasswordLogin)
 			engine.POST("/admin/api/v1/enroll/begin", handler.EnrollBegin)
 			username, ip := "private-operator@example.invalid", "192.0.2.123"
-			rec := postFromRec(engine, path, ip, map[string]string{"username": username, "password": "rejected-input", "token": badEnrollTok})
+			rec := postFromRec(engine, route.path, ip, map[string]string{"username": username, "password": "rejected-input", "token": badEnrollTok})
 			assert.Equal(t, http.StatusInternalServerError, rec.Code)
-			assert.Contains(t, logs.String(), "admin lockout check failed")
-			assert.Contains(t, logs.String(), "level=ERROR")
-			assert.Contains(t, logs.String(), "event=")
+			if route.login {
+				assert.Empty(t, logs.String(), "admin login faults must not use the general logger")
+				assert.Equal(t, []securityevent.Event{{
+					EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+					Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable,
+				}}, events.events)
+			} else {
+				assert.Contains(t, logs.String(), "admin lockout check failed")
+				assert.Contains(t, logs.String(), "level=ERROR")
+				assert.Contains(t, logs.String(), "event=")
+			}
 			for _, private := range []string{username, ip, "rejected-input", "username="} {
 				assert.NotContains(t, logs.String(), private)
 			}
@@ -636,12 +666,16 @@ func TestCredentialRoutes_LockoutFaultDoesNotLogIdentifiers(t *testing.T) {
 	}
 }
 
-// Both completion handlers distinguish invalid handles from operational faults,
-// without disclosing bearer handles or Redis error contents in logs or responses.
-func TestChallengeConsumption_FaultsAreLoggedWithoutPrivateData(t *testing.T) {
-	for _, route := range []struct{ path, prefix, responseField string }{
-		{"/admin/api/v1/auth/webauthn", "admin_login_challenge:", "assertion"},
-		{"/admin/api/v1/enroll/finish", "admin_enroll_challenge:", "attestation"},
+// Both completion handlers distinguish invalid handles from operational faults.
+// Login writes a restricted dependency event for the latter and no general line;
+// enrollment retains its established diagnostic. Neither exposes bearer handles.
+func TestChallengeConsumption_FaultsAreReportedWithoutPrivateData(t *testing.T) {
+	for _, route := range []struct {
+		path, prefix, responseField string
+		login                       bool
+	}{
+		{"/admin/api/v1/auth/webauthn", "admin_login_challenge:", "assertion", true},
+		{"/admin/api/v1/enroll/finish", "admin_enroll_challenge:", "attestation", false},
 	} {
 		for _, fault := range []string{"missing", "empty", "store", "decode"} {
 			t.Run(route.path+"/"+fault, func(t *testing.T) {
@@ -651,6 +685,8 @@ func TestChallengeConsumption_FaultsAreLoggedWithoutPrivateData(t *testing.T) {
 				var logs bytes.Buffer
 				handler, err := admin.NewHandler(nil, rdb, logger.NewWithWriter(&logs), authHandlerCfg())
 				require.NoError(t, err)
+				events := &securityEventRecorder{}
+				handler.SetSecurityEvents(events)
 				engine := gin.New()
 				engine.POST("/admin/api/v1/auth/webauthn", handler.WebAuthnLogin)
 				engine.POST("/admin/api/v1/enroll/finish", handler.EnrollFinish)
@@ -673,11 +709,20 @@ func TestChallengeConsumption_FaultsAreLoggedWithoutPrivateData(t *testing.T) {
 				})
 				assert.Equal(t, want, rec.Code, rec.Body.String())
 				if want == http.StatusInternalServerError {
-					assert.Contains(t, logs.String(), "admin challenge load failed")
-					assert.Contains(t, logs.String(), "level=ERROR")
-					assert.Contains(t, logs.String(), "event=")
+					if route.login {
+						assert.Empty(t, logs.String(), "admin login faults must not use the general logger")
+						assert.Equal(t, []securityevent.Event{{
+							EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded,
+							Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable,
+						}}, events.events)
+					} else {
+						assert.Contains(t, logs.String(), "admin challenge load failed")
+						assert.Contains(t, logs.String(), "level=ERROR")
+						assert.Contains(t, logs.String(), "event=")
+					}
 				} else {
 					assert.Empty(t, logs.String(), "invalid handles are ordinary authentication rejections")
+					assert.Empty(t, events.events)
 				}
 				for _, output := range []string{logs.String(), rec.Body.String()} {
 					assert.NotContains(t, output, "private-bearer-handle")

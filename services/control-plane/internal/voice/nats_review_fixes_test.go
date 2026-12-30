@@ -53,6 +53,7 @@ func TestPrivateHeartbeatTerminalFencePreventsPostTerminalResurrection(t *testin
 	callID := uuid.New()
 	joinedAt := time.Date(2026, 7, 16, 2, 0, 0, 0, time.UTC)
 	heartbeatAt := joinedAt.Add(time.Second)
+	authorizeDMCallHistory(t, ts, conversationID.String(), caller.ID, callID.String(), callID.String())
 
 	terminalReplica.HandleJoined(mustJSON(t, map[string]interface{}{
 		"channelId": conversationID.String(), "callId": callID.String(),
@@ -93,7 +94,10 @@ func TestPrivateHeartbeatTerminalFencePreventsPostTerminalResurrection(t *testin
 	terminalDone := make(chan struct{})
 	terminalPayload := mustJSON(t, map[string]interface{}{
 		"channelId": conversationID.String(), "callId": callID.String(),
-		"timestamp": heartbeatAt.Add(time.Microsecond).Format(time.RFC3339Nano),
+		"ringId": callID.String(), "callerUserId": caller.ID,
+		"participantUserIds": []string{caller.ID, peer.ID},
+		"startedAt":          joinedAt.Format(time.RFC3339Nano),
+		"timestamp":          heartbeatAt.Add(time.Microsecond).Format(time.RFC3339Nano),
 	})
 	go func() {
 		defer close(terminalDone)
@@ -677,6 +681,7 @@ func TestPrivateTerminalHealsFailedCrossScopeJoinWithoutRebindingSuccessor(t *te
 					ctx, ts.Redis, lease, dm.DMVoiceCallLeaseTTL, true,
 				))
 			}
+			authorizeDMCallHistory(t, ts, oldConversationID.String(), mover.ID, oldCallID.String(), oldCallID.String())
 			_, err := ts.DB.Exec(`
 				INSERT INTO dm_voice_participants
 					(conversation_id, user_id, joined_at, lifecycle_event_at)
@@ -781,6 +786,7 @@ func TestPrivateTerminalHealsFailedCrossScopeJoinWithoutRebindingSuccessor(t *te
 			case "room_empty":
 				sub.HandleRoomEmpty(mustJSON(t, map[string]interface{}{
 					"channelId": oldConversationID.String(), "callId": oldCallID.String(),
+					"ringId":             oldCallID.String(),
 					"callerUserId":       mover.ID,
 					"participantUserIds": []string{mover.ID, oldPeer.ID},
 					"startedAt":          oldAt.Format(time.RFC3339Nano),

@@ -173,8 +173,11 @@ func TestPoolHasVoiceModPerms_ChannelBit62StrippedOnThePool(t *testing.T) {
 		// the legacy delegate: the pool rank read reads it first on both routes.
 		rawRoleReadNth int
 		// fullSetPoolReads is how many role reads the pool issues for the
-		// full-set role when the raw channel read runs (measured: 2 for Move,
-		// 3 for Revoke, one fewer when it does not).
+		// full-set role when the raw channel read runs (2 for both Move and
+		// Revoke: revoking a target's user-only temp grant bumps only the
+		// target's user generation, leaving the delegate's cached masked read
+		// warm so only VoiceRank and RawChannelPermissions hit PG; one fewer
+		// if the raw channel read is skipped).
 		fullSetPoolReads int
 		setup            func(t *testing.T, f delegateFixture, ch string) moderationCall
 	}{
@@ -184,7 +187,7 @@ func TestPoolHasVoiceModPerms_ChannelBit62StrippedOnThePool(t *testing.T) {
 			joinVoice(t, f.ts, from, f.target.ID)
 			return moderationCall{"move", http.MethodPost, "/move", map[string]string{"target_channel_id": ch}}
 		}},
-		{"revoke", 2, 3, func(t *testing.T, f delegateFixture, ch string) moderationCall {
+		{"revoke", 2, 2, func(t *testing.T, f delegateFixture, ch string) moderationCall {
 			f.allowMove(t, f.voiceChannel(t, "pool-other"))
 			seedTempGrant(t, f.ts, f.serverID, ch, f.target.ID)
 			return moderationCall{"revoke", http.MethodDelete, "/temp-access", map[string]string{"channel_id": ch}}

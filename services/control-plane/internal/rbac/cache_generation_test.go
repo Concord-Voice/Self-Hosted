@@ -194,21 +194,20 @@ func TestPermissionCache_InvalidationLeavesGenerationsAlone(t *testing.T) {
 	testhelpers.PublishPermissionCache(t, ts.Redis, "s-inv1", "u-keep", "", rbac.PermKick)
 	generations := []string{userGenKey("u-inv"), userGenKey("u-keep"), serverGenKey("s-inv1"), serverGenKey("s-inv2")}
 
-	require.NoError(t, cache.InvalidateUser(ctx, "u-inv"))
+	require.NoError(t, cache.BumpUser(ctx, "u-inv"))
 	for _, k := range [][3]string{{"s-inv1", "u-inv", ""}, {"s-inv1", "u-inv", "c-inv"}, {"s-inv2", "u-inv", ""}} {
 		_, ok, _ := cache.Get(ctx, k[0], k[1], k[2])
-		assert.False(t, ok, "%v must be gone after InvalidateUser", k)
+		assert.False(t, ok, "%v must be gone after BumpUser", k)
 	}
 	_, ok, _ := cache.Get(ctx, "s-inv1", "u-keep", "")
-	assert.True(t, ok, "another user's entry survives InvalidateUser")
+	assert.True(t, ok, "another user's entry survives BumpUser")
 
-	require.NoError(t, cache.Invalidate(ctx, "s-inv1", "u-keep"))
-	require.NoError(t, cache.InvalidateChannel(ctx, "s-inv1", "c-inv"))
-	require.NoError(t, cache.InvalidateServer(ctx, "s-inv1"))
-	require.NoError(t, cache.InvalidateServer(ctx, "s-inv2"))
+	require.NoError(t, cache.BumpUser(ctx, "u-keep"))
+	require.NoError(t, cache.BumpServer(ctx, "s-inv1"))
+	require.NoError(t, cache.BumpServer(ctx, "s-inv2"))
 	n, err := ts.Redis.Exists(ctx, generations...).Result()
 	require.NoError(t, err)
-	assert.Equal(t, int64(len(generations)), n, "no invalidation may delete a generation key")
+	assert.Equal(t, int64(len(generations)), n, "no bump may delete a generation key")
 }
 
 // enforcingModerator builds an enforcing server with an ENROLLED moderator.
@@ -238,7 +237,7 @@ func removeFactorOnce(t *testing.T, ts *testhelpers.TestServer, r *rbac.Resolver
 		fired = true
 		_, err := ts.DB.Exec(`DELETE FROM user_mfa_webauthn WHERE user_id = $1`, userID)
 		require.NoError(t, err)
-		require.NoError(t, r.BumpUserPermissionGeneration(context.Background(), userID))
+		require.NoError(t, r.PublishUserMFAChange(context.Background(), userID))
 	})
 	return &fired
 }
@@ -309,7 +308,29 @@ var errInjected = errors.New("injected redis failure")
 func (h *failingRedis) DialHook(next redis.DialHook) redis.DialHook { return next }
 
 func (h *failingRedis) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return next
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		hasPermGenSet := false
+		for _, cmd := range cmds {
+			args := cmd.Args()
+			if cmd.Name() == "set" && len(args) > 1 && strings.HasPrefix(fmt.Sprint(args[1]), "permgen:") {
+				hasPermGenSet = true
+				break
+			}
+		}
+		if hasPermGenSet {
+			h.mu.Lock()
+			h.setAttempts++
+			fail := h.setAttempts <= h.failSets
+			h.mu.Unlock()
+			if fail {
+				for _, cmd := range cmds {
+					cmd.SetErr(errInjected)
+				}
+				return errInjected
+			}
+		}
+		return next(ctx, cmds)
+	}
 }
 
 func (h *failingRedis) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
@@ -365,7 +386,7 @@ func TestResolver_BumpRetriesThenFallsBack(t *testing.T) {
 		before, err := ts.Redis.Get(ctx, userGenKey("u-fb")).Result()
 		require.NoError(t, err)
 		hook := &failingRedis{failSets: 1}
-		require.NoError(t, hookedResolver(t, ts, hook).BumpUserPermissionGeneration(ctx, "u-fb"))
+		require.NoError(t, hookedResolver(t, ts, hook).PublishUserMFAChange(ctx, "u-fb"))
 		assert.Equal(t, 2, hook.setAttempts, "one failure, one retry")
 		assert.Zero(t, hook.scans, "a successful retry needs no fallback")
 		after, err := ts.Redis.Get(ctx, userGenKey("u-fb")).Result()
@@ -377,7 +398,7 @@ func TestResolver_BumpRetriesThenFallsBack(t *testing.T) {
 		ts := testhelpers.SetupTestServer(t)
 		plant(t, ts)
 		hook := &failingRedis{failSets: 2}
-		require.NoError(t, hookedResolver(t, ts, hook).BumpUserPermissionGeneration(ctx, "u-fb"))
+		require.NoError(t, hookedResolver(t, ts, hook).PublishUserMFAChange(ctx, "u-fb"))
 		assert.Equal(t, 2, hook.setAttempts)
 		assert.Positive(t, hook.scans)
 		assert.Zero(t, stored(t, ts, userGenKey("u-fb")), "the fallback must delete the generation graces are stamped with")
@@ -391,7 +412,7 @@ func TestResolver_BumpRetriesThenFallsBack(t *testing.T) {
 		ts := testhelpers.SetupTestServer(t)
 		plant(t, ts)
 		hook := &failingRedis{failSets: 2, failScans: true}
-		err := hookedResolver(t, ts, hook).BumpUserPermissionGeneration(ctx, "u-fb")
+		err := hookedResolver(t, ts, hook).PublishUserMFAChange(ctx, "u-fb")
 		require.ErrorIs(t, err, errInjected)
 		assert.Equal(t, 2, hook.setAttempts)
 	})
@@ -400,7 +421,7 @@ func TestResolver_BumpRetriesThenFallsBack(t *testing.T) {
 		ts := testhelpers.SetupTestServer(t)
 		plant(t, ts)
 		hook := &failingRedis{failSets: 2}
-		require.NoError(t, hookedResolver(t, ts, hook).BumpServerPermissionGeneration(ctx, "s-fb1"))
+		require.NoError(t, hookedResolver(t, ts, hook).PublishServerMFAChange(ctx, "s-fb1"))
 		assert.Equal(t, 2, hook.setAttempts)
 		assert.Zero(t, stored(t, ts, serverGenKey("s-fb1")), "the fallback must delete the generation graces are stamped with")
 		assert.Zero(t, stored(t, ts, "perm:s-fb1:u-fb", "perm:s-fb1:u-bystander"))
@@ -412,7 +433,7 @@ func TestResolver_BumpRetriesThenFallsBack(t *testing.T) {
 		ts := testhelpers.SetupTestServer(t)
 		plant(t, ts)
 		hook := &failingRedis{failSets: 2, failScans: true}
-		err := hookedResolver(t, ts, hook).BumpServerPermissionGeneration(ctx, "s-fb1")
+		err := hookedResolver(t, ts, hook).PublishServerMFAChange(ctx, "s-fb1")
 		require.ErrorIs(t, err, errInjected)
 	})
 
@@ -422,7 +443,7 @@ func TestResolver_BumpRetriesThenFallsBack(t *testing.T) {
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
 		hook := &failingRedis{}
-		require.NoError(t, hookedResolver(t, ts, hook).BumpUserPermissionGeneration(cancelled, "u-fb"))
+		require.NoError(t, hookedResolver(t, ts, hook).PublishUserMFAChange(cancelled, "u-fb"))
 		_, ok, _ := rbac.NewPermissionCache(ts.Redis).Get(ctx, "s-fb1", "u-fb", "")
 		assert.False(t, ok, "a post-commit bump must not be abandoned by the request's cancellation")
 	})
@@ -431,8 +452,8 @@ func TestResolver_BumpRetriesThenFallsBack(t *testing.T) {
 // A resolver built without a cache has nothing that can be stale.
 func TestResolver_BumpWithoutCacheIsANoOp(t *testing.T) {
 	r := rbac.NewResolver(nil, nil, nil)
-	assert.NoError(t, r.BumpUserPermissionGeneration(context.Background(), "u"))
-	assert.NoError(t, r.BumpServerPermissionGeneration(context.Background(), "s"))
+	assert.NoError(t, r.PublishUserMFAChange(context.Background(), "u"))
+	assert.NoError(t, r.PublishServerMFAChange(context.Background(), "s"))
 }
 
 // A step-up grace taken before an MFA change must not survive a bump that fell
@@ -450,10 +471,10 @@ func TestResolver_BumpFallbackVoidsStepUpGraces(t *testing.T) {
 		bump func(r *rbac.Resolver, userID, serverID string) error
 	}{
 		{"user generation", func(r *rbac.Resolver, userID, _ string) error {
-			return r.BumpUserPermissionGeneration(ctx, userID)
+			return r.PublishUserMFAChange(ctx, userID)
 		}},
 		{"server generation", func(r *rbac.Resolver, _, serverID string) error {
-			return r.BumpServerPermissionGeneration(ctx, serverID)
+			return r.PublishServerMFAChange(ctx, serverID)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

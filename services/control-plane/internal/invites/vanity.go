@@ -988,13 +988,19 @@ func (h *Handler) joinVanityInviteTx(
 		return joinResult{}, &joinRejection{status: http.StatusNotFound, msg: errMsgInvalidInviteCode}
 	}
 
+	timedOutUntil, timeoutErr := readMemberTimeoutTx(tx, serverID, userID)
+	if timeoutErr != nil {
+		presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
+		return joinResult{}, fmt.Errorf("read restored timeout: %w", timeoutErr)
+	}
+
 	server, rawTag, fetchErr := h.fetchServer(tx, serverID)
 	if fetchErr != nil {
 		presencehook.Abandon(h.graphPresence, plan, presencecapture.CauseWriteFailed)
 		return joinResult{}, fmt.Errorf("fetch server: %w", fetchErr)
 	}
 
-	return joinResult{server: server, serverID: serverID, rawTag: rawTag},
+	return joinResult{server: server, serverID: serverID, rawTag: rawTag, timedOutUntil: timedOutUntil},
 		presencehook.Complete(ctx, h.graphPresence, tx, plan)
 }
 
@@ -1115,8 +1121,6 @@ func (h *Handler) lookupInviteInfoRandom(ctx context.Context, code string) (invi
 	if err != nil {
 		return inviteInfoResult{}, false, err
 	}
-	info.valid = !isRevoked &&
-		(expiresAt == nil || expiresAt.After(time.Now().UTC())) &&
-		(maxUses == nil || *maxUses == 0 || useCount < *maxUses)
+	info.valid = inviteUsable(isRevoked, expiresAt, maxUses, useCount, time.Now().UTC())
 	return info, true, nil
 }

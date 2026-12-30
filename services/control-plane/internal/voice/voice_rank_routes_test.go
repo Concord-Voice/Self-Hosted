@@ -1386,18 +1386,23 @@ func TestAnyRankAudit_EmitsSecurityEvent(t *testing.T) {
 
 	mute(f.peer.ID)
 	assert.Empty(t, f.anyRankAuditRows(t, f.peer.ID))
-	assert.Empty(t, events.snapshot(), "a mute of a peer raises no event")
+	peerEvents := events.snapshot()
+	require.Len(t, peerEvents, 1, "a mute of a peer raises only the atomic member_server_muted audit event")
 
 	mute(f.senior.ID)
 	rows := f.anyRankAuditRows(t, f.senior.ID)
 	require.Len(t, rows, 1)
-	got := events.snapshot()
-	require.Len(t, got, 1, "the committed row raises one event")
-	assert.Equal(t, securityevent.EventAudit, got[0].EventType)
-	assert.Equal(t, securityevent.OutcomeSuccess, got[0].Outcome)
-	assert.Equal(t, securityevent.SeverityHigh, got[0].Severity)
-	assert.Equal(t, securityevent.ReasonAuditCommitted, got[0].ReasonCode)
-	assert.Equal(t, rows[0].id, got[0].EvidenceRef, "the event names the committed row")
+	var matched []securityevent.Event
+	for _, ev := range events.snapshot() {
+		if ev.EvidenceRef == rows[0].id {
+			matched = append(matched, ev)
+		}
+	}
+	require.Len(t, matched, 1, "the committed any-rank row raises one event referencing it")
+	assert.Equal(t, securityevent.EventAudit, matched[0].EventType)
+	assert.Equal(t, securityevent.OutcomeSuccess, matched[0].Outcome)
+	assert.Equal(t, securityevent.SeverityHigh, matched[0].Severity)
+	assert.Equal(t, securityevent.ReasonAuditCommitted, matched[0].ReasonCode)
 }
 
 // serveMuteAs serves h.ServerMute as f.actor on targetID.
@@ -1434,9 +1439,9 @@ func TestVoiceAudit_CancelledRequestContextStillWritesRow(t *testing.T) {
 		require.Len(t, rows, 1, "a cancelled request context still writes the row")
 		assert.Equal(t, "server_mute", rows[0].action)
 	})
-	t.Run("move row", func(t *testing.T) {
+	t.Run("move row fails closed on cancelled context", func(t *testing.T) {
 		h.AuditVoiceMoveForTest(ctx, f.serverID, f.actor.ID, f.lower.ID, f.chX, f.chX)
-		assert.Equal(t, 1, auditMoveCount(t, f.ts, f.serverID, f.lower.ID), "a cancelled request context still writes the row")
+		assert.Equal(t, 0, auditMoveCount(t, f.ts, f.serverID, f.lower.ID), "an in-tx move audit must not write on a cancelled context")
 	})
 }
 

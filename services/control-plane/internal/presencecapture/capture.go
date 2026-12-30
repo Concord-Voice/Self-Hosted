@@ -55,6 +55,8 @@ const (
 	// family whose author forgot the registry entry. Never reorder the values
 	// above: the enum is positionally dense and persisted nowhere, but two
 	// concurrent slices appending families collide AND compile.
+	// FamilyMemberAdd is retained solely to preserve positional enum values;
+	// no production caller remains after direct server member add was removed.
 	FamilyMemberAdd
 	FamilyMemberJoin
 	FamilyMemberRemove

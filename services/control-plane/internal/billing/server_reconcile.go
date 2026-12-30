@@ -234,40 +234,101 @@ type serverSubUpsert struct {
 	periodEnd      time.Time
 }
 
-func (s *Service) upsertServerSubTx(ctx context.Context, tx *sql.Tx, u serverSubUpsert) (uuid.NullUUID, bool, error) {
+func isLiveServerSlotConflict(err error) bool {
+	var pqErr *pq.Error
+	return errors.As(err, &pqErr) && pqErr.Code == "23505" && pqErr.Constraint == "idx_server_subscriptions_live_server"
+}
+
+// displaceBundleBoostTx frees serverID's live slot when a bundle boost holds it
+// and returns the unassigned slot, or nil when no assigned slot was cleared. It
+// starts no cooldown, because the booster did not choose to move. The caller
+// syncs vanity-invite grace across the whole write, so this must not.
+// Locks the slot row before server_subscriptions, like every boost-slot path.
+func displaceBundleBoostTx(ctx context.Context, tx *sql.Tx, serverID uuid.UUID) (*boostSlotRow, error) {
+	var slotID uuid.UUID
+	err := tx.QueryRowContext(ctx, `
+		SELECT bundle_slot_id FROM server_subscriptions
+		WHERE server_id = $1 AND source = 'bundle_slot' AND status IN ('active', 'trialing', 'past_due')
+	`, serverID).Scan(&slotID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("billing: server reconcile: find bundle boost: %w", err)
+	}
+	displaced := &boostSlotRow{slotID: slotID}
+	err = tx.QueryRowContext(ctx, `
+		UPDATE bundle_boost_slots
+		SET assigned_server_id = NULL,
+		    requested_by_user_id = NULL,
+		    updated_at = NOW()
+		WHERE id = $1 AND assigned_server_id = $2
+		RETURNING owner_user_id, tier, cooldown_until
+	`, slotID, serverID).Scan(&displaced.ownerUserID, &displaced.tier, &displaced.cooldownUntil)
+	if errors.Is(err, sql.ErrNoRows) {
+		displaced = nil // moved or revoked while this waited for the slot
+	} else if err != nil {
+		return nil, fmt.Errorf("billing: server reconcile: unassign bundle boost: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE server_subscriptions
+		SET server_id = NULL, status = 'canceled', updated_at = NOW()
+		WHERE bundle_slot_id = $1 AND server_id = $2 AND source = 'bundle_slot' AND status <> 'canceled'
+	`, slotID, serverID); err != nil {
+		return nil, fmt.Errorf("billing: server reconcile: cancel bundle boost: %w", err)
+	}
+	return displaced, nil
+}
+
+func (s *Service) upsertServerSubTx(ctx context.Context, tx *sql.Tx, u serverSubUpsert) (uuid.NullUUID, bool, *boostSlotRow, error) {
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT sp_server_sub_upsert`); err != nil {
-		return u.targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: savepoint: %w", err))
+		return u.targetServerID, false, nil, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: savepoint: %w", err))
 	}
 	detached := false
-	_, err := tx.ExecContext(ctx, upsertServerSubSQL,
-		u.targetServerID, u.payerID, u.tier, u.status, u.cusID, u.sub.ID,
-		u.periodStart, u.periodEnd, u.sub.CancelAtPeriodEnd,
-	)
+	var displaced *boostSlotRow
+	upsert := func() error {
+		_, err := tx.ExecContext(ctx, upsertServerSubSQL,
+			u.targetServerID, u.payerID, u.tier, u.status, u.cusID, u.sub.ID,
+			u.periodStart, u.periodEnd, u.sub.CancelAtPeriodEnd,
+		)
+		return err
+	}
+	err := upsert()
+	if u.targetServerID.Valid && isLiveServerSlotConflict(err) {
+		// A paid subscription outranks a member's bundle boost: free the slot and
+		// retry once. Any other holder conflicts again and is handled below.
+		if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp_server_sub_upsert`); rbErr != nil {
+			return u.targetServerID, false, nil, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: rollback savepoint: %w", rbErr))
+		}
+		var dErr error
+		if displaced, dErr = displaceBundleBoostTx(ctx, tx, u.targetServerID.UUID); dErr != nil {
+			return u.targetServerID, false, nil, withStage(stageUpsert, dErr)
+		}
+		err = upsert()
+	}
 	if err != nil {
 		var pqErr *pq.Error
 		if !u.targetServerID.Valid || !errors.As(err, &pqErr) || pqErr.Code != "23505" {
-			return u.targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: upsert: %w", err))
+			return u.targetServerID, false, nil, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: upsert: %w", err))
 		}
 		// Another live subscription already owns this server's active slot:
 		// detach this duplicate row and enqueue cancellation so webhooks never loop.
 		if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp_server_sub_upsert`); rbErr != nil {
-			return u.targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: rollback savepoint: %w", rbErr))
+			return u.targetServerID, false, nil, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: rollback savepoint: %w", rbErr))
 		}
 		s.Log.Error("billing: duplicate live server subscription conflicted with active slot; detaching for cancel",
 			logKeySubID, u.sub.ID, "server_id", u.targetServerID.UUID.String())
 		u.targetServerID = uuid.NullUUID{}
 		detached = true
-		if _, retryErr := tx.ExecContext(ctx, upsertServerSubSQL,
-			u.targetServerID, u.payerID, u.tier, u.status, u.cusID, u.sub.ID,
-			u.periodStart, u.periodEnd, u.sub.CancelAtPeriodEnd,
-		); retryErr != nil {
-			return u.targetServerID, false, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: upsert detached: %w", retryErr))
+		displaced = nil // the rollback above restored the boost
+		if retryErr := upsert(); retryErr != nil {
+			return u.targetServerID, false, nil, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: upsert detached: %w", retryErr))
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT sp_server_sub_upsert`); err != nil {
-		return u.targetServerID, detached, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: release savepoint: %w", err))
+		return u.targetServerID, detached, nil, withStage(stageUpsert, fmt.Errorf("billing: server reconcile: release savepoint: %w", err))
 	}
-	return u.targetServerID, detached, nil
+	return u.targetServerID, detached, displaced, nil
 }
 
 func (s *Service) writeServerSubscription(ctx context.Context, conn *sql.Conn, sub *stripe.Subscription, eventID, eventType string) (reconcileOutcome, error) {
@@ -311,7 +372,7 @@ func (s *Service) writeServerSubscription(ctx context.Context, conn *sql.Conn, s
 		}
 	}
 
-	targetServerID, detached, err := s.upsertServerSubTx(ctx, tx, serverSubUpsert{
+	targetServerID, detached, displaced, err := s.upsertServerSubTx(ctx, tx, serverSubUpsert{
 		targetServerID: targetServerID,
 		payerID:        payerNullUUID,
 		tier:           tier,
@@ -324,6 +385,7 @@ func (s *Service) writeServerSubscription(ctx context.Context, conn *sql.Conn, s
 	if err != nil {
 		return reconcileOutcome{}, err
 	}
+	out.displacedBoost = displaced
 	if detached {
 		serverDeleted = true
 		out.serverID = uuid.Nil

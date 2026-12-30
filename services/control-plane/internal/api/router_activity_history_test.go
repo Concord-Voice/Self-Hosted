@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -238,9 +237,10 @@ func TestRouterUsesTestServerPresenceHistoryGateForWriterAndReconnectSnapshot(t 
 
 	httpServer := httptest.NewServer(ts.Router)
 	defer httpServer.Close()
-	socketURL := "ws" + strings.TrimPrefix(httpServer.URL, "http") +
-		"/api/v1/ws?token=" + url.QueryEscape(viewer.AccessToken)
-	connection, _, err := websocket.DefaultDialer.Dial(socketURL, nil)
+	socketURL := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/api/v1/ws"
+	connection, _, err := websocket.DefaultDialer.Dial(socketURL, http.Header{
+		"Authorization": []string{"Bearer " + viewer.AccessToken},
+	})
 	require.NoError(t, err)
 	defer func() { _ = connection.Close() }()
 

@@ -18,6 +18,18 @@ cp "$ROOT/infrastructure/deploy/selfhost-storage.sh" "$fixture/infrastructure/de
 cp "$ROOT/infrastructure/deploy/selfhost-authority.sh" "$fixture/infrastructure/deploy/selfhost-authority.sh"
 cp "$ROOT/infrastructure/deploy/selfhost-db-roles.sh" "$ROOT/infrastructure/deploy/selfhost-scram-verifier.py" \
   "$fixture/infrastructure/deploy/"
+# This wrapper fixture checks TLS call ordering. Broker identity provisioning is
+# exercised by test-selfhost-nats-credentials.sh, so model only its public
+# caller contract here; no fixture key material is needed.
+cat >"$fixture/infrastructure/deploy/selfhost-nats-credentials.sh" <<'NATS_STUB'
+#!/usr/bin/env bash
+case "${1:-}" in
+  verify) [[ -f "${2:-}" ]] ;;
+  check) exit 0 ;;
+  *) exit 1 ;;
+esac
+NATS_STUB
+chmod 755 "$fixture/infrastructure/deploy/selfhost-nats-credentials.sh"
 for file in docker-compose.yml docker-compose.production.yml docker-compose.selfhost.yml; do
   cp "$ROOT/$file" "$fixture/$file"
 done

@@ -40,12 +40,6 @@ const (
 	// dangerous-action gate (#3454 A-8), in txOwnerLock's place. Only the
 	// gate's statements read the isolation level beside the flag.
 	txGateLock = `enforce_mfa_dangerous_actions, current_setting('transaction_isolation')`
-	// updateRoleWrite and timeoutWrite are UpdateMember's and TimeoutMember's
-	// final writes, after every read above. Codex on #3508: a server deleted
-	// after the owner read and before these left RETURNING with no row, and its
-	// sql.ErrNoRows was reported as a fault.
-	updateRoleWrite = `SET role = $1`
-	timeoutWrite    = `UPDATE server_members SET timed_out_until = $1`
 	// usersLock is the moderation transactions' actor-and-target users lock,
 	// taken before the server lock. Codex on #3508: when the actor is the
 	// owner and their erasure commits first, the actor's row is gone, the lock
@@ -131,13 +125,13 @@ func moderationSites() []moderationSite {
 			faultBody: `{"error":"Failed to timeout member"}`,
 		},
 		{
-			name: "UpdateMember final write", sequence: []string{pooledOwnerRead, updateRoleWrite},
+			name: "UpdateMember final write", sequence: []string{pooledOwnerRead, "SELECT 1 FROM servers WHERE id = $1 FOR SHARE"},
 			method: http.MethodPatch, path: member, body: map[string]string{"role": "admin"},
 			denyStatus: http.StatusNotFound, denyBody: bodyUserNotMember,
 			faultBody: `{"error":"Failed to update member"}`,
 		},
 		{
-			name: "TimeoutMember final write", sequence: []string{pooledOwnerRead, timeoutWrite},
+			name: "TimeoutMember final write", sequence: []string{pooledOwnerRead, "SELECT 1 FROM servers WHERE id = $1 FOR SHARE"},
 			method: http.MethodPost, path: func(f moderationFixture) string { return member(f) + "/timeout" },
 			body:       map[string]int64{"duration_seconds": 600},
 			denyStatus: http.StatusNotFound, denyBody: bodyUserNotMember,

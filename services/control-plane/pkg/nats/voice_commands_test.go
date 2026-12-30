@@ -1,18 +1,14 @@
 package nats
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -23,11 +19,19 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/voicecommand"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest/fixture"
 )
 
 const testVoiceCommandStream = "VOICE_COMMANDS_V1"
 const testVoiceCommandBucket = "VOICE_COMMAND_OWNER_V1"
 const testVoiceCommandOwnerKey = "authoritative"
+
+type testVoiceCommandOperator struct {
+	connection *natssdk.Conn
+	js         natssdk.JetStreamContext
+}
+
+var testVoiceCommandOperators sync.Map
 
 type testCommandOwner struct {
 	Version          int               `json:"version"`
@@ -54,56 +58,48 @@ type testCommandProof struct {
 // A missing binary or broken broker is a failure; this suite never skips.
 func voiceCommandBroker(t *testing.T) (*Client, natssdk.JetStreamContext, context.Context) {
 	t.Helper()
-	acquisitionCtx, cancelAcquisition := context.WithTimeout(t.Context(), 115*time.Second)
-	resolver := exec.CommandContext(acquisitionCtx, "bash", "../../../../scripts/test-tools/nats-server.sh")
-	// Allow the owned resolver's cleanup traps to run before forced termination.
-	resolver.Cancel = func() error { return resolver.Process.Signal(syscall.SIGTERM) }
-	resolver.WaitDelay = 5 * time.Second
-	var resolverStderr bytes.Buffer
-	resolver.Stderr = &resolverStderr
-	resolved, err := resolver.Output()
-	cancelAcquisition()
-	require.NoError(t, err, "resolve real NATS test server: %s", strings.TrimSpace(resolverStderr.String()))
-	binary := strings.TrimSpace(string(resolved))
-	require.NotEmpty(t, binary, "NATS test server resolver must return an executable path")
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	address, brokerFixture, operatorConnection := fixture.StartBrokerWithOperator(t)
+	credentials := setVoiceCommandTestCredentials(t, brokerFixture)
+	options, err := credentials.Options(address, IdentityControlPlane)
 	require.NoError(t, err)
-	address, ok := listener.Addr().(*net.TCPAddr)
-	require.True(t, ok)
-	port := address.Port
-	require.NoError(t, listener.Close())
-	args := []string{"-js", "-sd", t.TempDir(), "-a", "127.0.0.1", "-p", strconv.Itoa(port)}
-	// #nosec G204 G702 -- The executable is trusted test-harness configuration, with no production or wire input; arguments are fixture-owned and no shell is invoked.
-	command := exec.Command(binary, args...)
-	command.Stdout, command.Stderr = io.Discard, io.Discard
-	require.NoError(t, command.Start(), "real JetStream tests require an executable nats-server on PATH or NATS_SERVER_BINARY")
-	finished := make(chan error, 1)
-	go func() { finished <- command.Wait() }()
-	t.Cleanup(func() {
-		if signalErr := command.Process.Signal(os.Interrupt); signalErr != nil && !errors.Is(signalErr, os.ErrProcessDone) {
-			t.Errorf("stop isolated NATS server: %v", signalErr)
-		}
-		select {
-		case waitErr := <-finished:
-			assert.NoError(t, waitErr)
-		case <-time.After(3 * time.Second):
-			assert.NoError(t, command.Process.Kill())
-			<-finished
-			t.Error("isolated NATS server did not stop within its cleanup deadline")
-		}
-	})
-	var connection *natssdk.Conn
-	require.Eventually(t, func() bool {
-		connection, err = natssdk.Connect("nats://127.0.0.1:"+strconv.Itoa(port),
-			natssdk.Timeout(100*time.Millisecond), natssdk.NoReconnect())
-		return err == nil
-	}, 5*time.Second, 20*time.Millisecond, "isolated JetStream broker must start")
+	connection, err := natssdk.Connect(address, append(options, natssdk.NoReconnect())...)
+	require.NoError(t, err)
 	t.Cleanup(connection.Close)
-	js, err := connection.JetStream(natssdk.MaxWait(time.Second))
+	operatorJS, err := operatorConnection.JetStream(natssdk.MaxWait(time.Second))
 	require.NoError(t, err)
+	client := &Client{conn: connection}
+	testVoiceCommandOperators.Store(client, testVoiceCommandOperator{connection: operatorConnection, js: operatorJS})
+	t.Cleanup(func() { testVoiceCommandOperators.Delete(client) })
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
-	return &Client{conn: connection}, js, ctx
+	return client, operatorJS, ctx
+}
+
+func voiceCommandOperator(t *testing.T, client *Client) testVoiceCommandOperator {
+	t.Helper()
+	operator, ok := testVoiceCommandOperators.Load(client)
+	require.True(t, ok, "voice command test operator is unavailable")
+	return operator.(testVoiceCommandOperator)
+}
+
+func setVoiceCommandTestCredentials(t *testing.T, brokerFixture fixture.Fixture) Credentials {
+	t.Helper()
+	service := brokerFixture.Services[fixture.ServiceControlPlane]
+	seed, err := os.ReadFile(service.SeedFile)
+	require.NoError(t, err)
+	credentials := Credentials{NKeySeed: strings.TrimSpace(string(seed)), TLSCAFile: brokerFixture.CAFile, TLSCertFile: service.CertFile, TLSKeyFile: service.KeyFile}
+	t.Setenv("NATS_NKEY_SEED", credentials.NKeySeed)
+	t.Setenv("NATS_TLS_CA_FILE", credentials.TLSCAFile)
+	t.Setenv("NATS_TLS_CERT_FILE", credentials.TLSCertFile)
+	t.Setenv("NATS_TLS_KEY_FILE", credentials.TLSKeyFile)
+	return credentials
+}
+
+func configureVoiceCommandTestCredentials(t *testing.T) {
+	t.Helper()
+	brokerFixture, err := fixture.Generate(t.TempDir())
+	require.NoError(t, err)
+	_ = setVoiceCommandTestCredentials(t, brokerFixture)
 }
 
 func readCommandOwner(t *testing.T, js natssdk.JetStreamContext) (testCommandOwner, uint64) {
@@ -257,7 +253,7 @@ func TestVoiceCommandAsyncPersistenceInitializationRealJetStream(t *testing.T) {
 			require.NoError(t, json.Unmarshal(encoded, &modernConfig))
 			require.Equal(t, jetstream.DefaultPersistMode, modernConfig.PersistMode)
 			modernConfig.PersistMode = jetstream.AsyncPersistMode
-			manager, err := jetstream.New(client.conn)
+			manager, err := jetstream.New(voiceCommandOperator(t, client).connection)
 			require.NoError(t, err)
 			_, err = manager.CreateStream(ctx, modernConfig)
 			require.NoError(t, err, "persistence mode is selected at ordinary stream creation")
@@ -324,7 +320,7 @@ func TestVoiceCommandModernDefaultsRealJetStream(t *testing.T) {
 								_, _ = holdCommandOwner(t, js, boot.String())
 							}
 							owner, revision := readCommandOwner(t, js)
-							manager, err := jetstream.New(client.conn)
+							manager, err := jetstream.New(voiceCommandOperator(t, client).connection)
 							require.NoError(t, err)
 							stream, err := manager.Stream(ctx, resource)
 							require.NoError(t, err)
@@ -421,7 +417,7 @@ func TestValidateVoiceCommandStreamFeaturesRealJetStream(t *testing.T) {
 					var modernConfig jetstream.StreamConfig
 					require.NoError(t, json.Unmarshal(encoded, &modernConfig))
 					test.apply(&modernConfig)
-					manager, err := jetstream.New(client.conn)
+					manager, err := jetstream.New(voiceCommandOperator(t, client).connection)
 					require.NoError(t, err)
 					_, err = manager.CreateStream(ctx, modernConfig)
 					require.NoError(t, err, "broker must support the ordinary feature configuration")
@@ -455,7 +451,7 @@ func TestValidateVoiceCommandStreamFeaturesResourceBirthRealJetStream(t *testing
 			client, js, ctx := voiceCommandBroker(t)
 			_, err := client.Initialize(ctx, uuid.New())
 			require.NoError(t, err)
-			manager, err := jetstream.New(client.conn)
+			manager, err := jetstream.New(voiceCommandOperator(t, client).connection)
 			require.NoError(t, err)
 			original, err := js.StreamInfo(resource)
 			require.NoError(t, err)
@@ -979,10 +975,11 @@ func TestNewVoiceCommandClientRealJetStreamLifetimeAndImmediateClose(t *testing.
 	var releaseOnce sync.Once
 	finishCallback := func() { releaseOnce.Do(func() { close(release) }) }
 	defer finishCallback()
-	_, err = client.conn.Subscribe("fixture.command-client-close", func(*natssdk.Msg) { close(entered); <-release })
+	const closeSubject = "voice.user_mute"
+	_, err = client.conn.Subscribe(closeSubject, func(*natssdk.Msg) { close(entered); <-release })
 	require.NoError(t, err)
 	require.NoError(t, client.conn.FlushTimeout(time.Second))
-	require.NoError(t, client.conn.Publish("fixture.command-client-close", []byte("fixture")))
+	require.NoError(t, client.conn.Publish(closeSubject, []byte("fixture")))
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
@@ -1012,6 +1009,7 @@ func TestNewVoiceCommandClientRejectsCanceledAndInvalidConstruction(t *testing.T
 		assert.Nil(t, client)
 	})
 	t.Run("malformed URL", func(t *testing.T) {
+		configureVoiceCommandTestCredentials(t)
 		client, err := NewVoiceCommandClient(context.Background(), "://invalid")
 		require.Error(t, err)
 		assert.Nil(t, client)
@@ -1031,6 +1029,7 @@ func TestNewVoiceCommandClientHungInfoHandshakeClosesSocket(t *testing.T) {
 			name = "caller cancellation"
 		}
 		t.Run(name, func(t *testing.T) {
+			configureVoiceCommandTestCredentials(t)
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, listener.Close()) })
@@ -1051,7 +1050,7 @@ func TestNewVoiceCommandClientHungInfoHandshakeClosesSocket(t *testing.T) {
 			}
 			constructed := make(chan construction, 1)
 			go func() {
-				client, connectErr := NewVoiceCommandClient(ctx, "nats://"+listener.Addr().String())
+				client, connectErr := NewVoiceCommandClient(ctx, "tls://"+listener.Addr().String())
 				constructed <- construction{client: client, err: connectErr}
 			}()
 			var peer net.Conn

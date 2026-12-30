@@ -47,6 +47,7 @@ func TestGetCapabilities_SaaS(t *testing.T) {
 	assert.Equal(t, "0.2.0-Beta", resp.Server.Version)
 	assert.Equal(t, "saas", resp.Server.InstanceType)
 	assert.True(t, resp.Auth.EmailVerificationRequired)
+	assert.False(t, resp.Auth.ServiceInviteRequired)
 	assert.Equal(t, []string{"totp", "webauthn"}, resp.Auth.MFAMethods)
 	assert.Equal(t, []string{"google", "apple"}, resp.Auth.OAuthProviders)
 	assert.True(t, resp.Features.VoiceTiersSupported)
@@ -66,8 +67,12 @@ func TestGetCapabilities_SelfHosted(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, "self-hosted", resp.Server.InstanceType)
 	assert.Equal(t, "dev", resp.Server.Version) // zero-value guard
-	assert.True(t, resp.Auth.EmailVerificationRequired,
-		"email verification is structurally required regardless of SMTP")
+	assert.False(t, resp.Auth.EmailVerificationRequired,
+		"self-hosted defaults to EMAIL_POLICY=optional")
+	assert.True(t, resp.Auth.ServiceInviteRequired)
+	assert.Equal(t, config.EmailPolicyOptional, resp.Auth.EmailPolicy)
+	assert.Equal(t, config.AgePolicyDisabled, resp.Auth.AgePolicy)
+	assert.Equal(t, []string{"email", "recovery_key", "trusted_device", "admin_token"}, resp.Auth.LocalRecoveryModes)
 	assert.Equal(t, []string{"totp"}, resp.Auth.MFAMethods)
 	assert.Equal(t, []string{}, resp.Auth.OAuthProviders)
 	assert.False(t, resp.Features.VoiceTiersSupported)
@@ -269,6 +274,33 @@ func TestGetCapabilities_ChunkedAttachmentUpload_DefaultsFalse(t *testing.T) {
 	got, present := features["chunkedAttachmentUpload"]
 	require.True(t, present, "capability key absent; the client reads it by this exact name")
 	assert.Equal(t, false, got)
+}
+
+func TestGetCapabilities_AdvertisesCollectionPagesV1(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		wired bool
+	}{
+		{name: "unconfigured", wired: false},
+		{name: "configured", wired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := servercapabilities.NewHandler(&config.Config{InstanceType: "self-hosted"})
+			h.SetCollectionPagesV1(tc.wired)
+			w, c := newTestContext()
+			h.GetCapabilities(c)
+
+			var body struct {
+				Features map[string]json.RawMessage `json:"features"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			raw, present := body.Features["collectionPagesV1"]
+			require.True(t, present, "clients use this exact feature key to opt into bounded readers")
+			var enabled bool
+			require.NoError(t, json.Unmarshal(raw, &enabled))
+			assert.Equal(t, tc.wired, enabled)
+		})
+	}
 }
 
 func TestGetCapabilities_ChunkedAttachmentUpload_ReflectsWiring(t *testing.T) {
@@ -584,4 +616,73 @@ func TestGetCapabilities_AdvertisesLinkPreviewPolicySync(t *testing.T) {
 	var response servercapabilities.Response
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
 	assert.True(t, response.Features.LinkPreviewPolicySync)
+}
+
+func TestGetCapabilities_AccountErasureHistoryRemainsExplicitlyDisabled(t *testing.T) {
+	w, c := newTestContext()
+	servercapabilities.NewHandler(&config.Config{InstanceType: "self-hosted"}).GetCapabilities(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var response servercapabilities.Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Equal(t, 2, response.Features.AccountErasureHistory.Version)
+	assert.False(t, response.Features.AccountErasureHistory.Enabled)
+	assert.Contains(t, w.Body.String(), `"accountErasureHistory":{"version":2,"enabled":false}`,
+		"the disabled capability must be explicit; omission could be mistaken for an old server")
+}
+
+func TestGetCapabilities_ContentReportingSupported_DefaultsFalse(t *testing.T) {
+	for _, instance := range []string{"saas", "self-hosted"} {
+		t.Run(instance, func(t *testing.T) {
+			w, c := newTestContext()
+			servercapabilities.NewHandler(&config.Config{InstanceType: instance}).GetCapabilities(c)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			features, ok := body["features"].(map[string]any)
+			require.True(t, ok, "features object missing")
+
+			got, present := features["contentReportingSupported"]
+			require.True(t, present, "contentReportingSupported key must be explicitly present (non-omitempty)")
+			assert.Equal(t, false, got)
+			assert.Contains(t, w.Body.String(), `"contentReportingSupported":false`)
+		})
+	}
+}
+
+func TestGetCapabilities_ContentReportingSupported_ClampedFalseOnSelfHosted(t *testing.T) {
+	for _, raw := range []string{"self-hosted", "Self-Hosted", "SELF-HOSTED", " self-hosted ", "\tself-hosted\n"} {
+		t.Run("self-hosted/"+raw, func(t *testing.T) {
+			h := servercapabilities.NewHandler(&config.Config{InstanceType: raw})
+			h.SetContentReportingSupported(true)
+
+			w, c := newTestContext()
+			h.GetCapabilities(c)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			features, ok := body["features"].(map[string]any)
+			require.True(t, ok, "features object missing")
+			got, present := features["contentReportingSupported"]
+			require.True(t, present)
+			assert.Equal(t, false, got)
+			assert.Contains(t, w.Body.String(), `"contentReportingSupported":false`)
+		})
+	}
+
+	t.Run("saas/enabled", func(t *testing.T) {
+		h := servercapabilities.NewHandler(&config.Config{InstanceType: "saas"})
+		h.SetContentReportingSupported(true)
+
+		w, c := newTestContext()
+		h.GetCapabilities(c)
+
+		require.Equal(t, http.StatusOK, w.Code)
+		var resp servercapabilities.Response
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.True(t, resp.Features.ContentReportingSupported)
+		assert.Contains(t, w.Body.String(), `"contentReportingSupported":true`)
+	})
 }

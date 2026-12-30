@@ -110,12 +110,35 @@ var (
 		NoFactors:          "Clear history requires verification, but this account has no password and no MFA method. Set a password, enable MFA, or turn off \"Require authentication before purging\" in Privacy & Security.",
 		CredentialRequired: "Current password required to clear history",
 	}
+	// dmExpirationOwnRuleCopy is DM expiration's copy for destructive policy
+	// transitions (retroactive apply or switching pinned messages to expire).
+	dmExpirationOwnRuleCopy = Copy{
+		NoFactors:          "Changing message expiration to delete existing messages requires verification, but this account has no password and no MFA method. Set a password, enable MFA, or turn off \"Require authentication before purging\" in Privacy & Security.",
+		CredentialRequired: "Current password required to apply message expiration to existing messages",
+	}
+	// dmGroupDeleteOwnRuleCopy is group DM deletion's copy.
+	dmGroupDeleteOwnRuleCopy = Copy{
+		NoFactors:          "Deleting a group requires verification, but this account has no password and no MFA method. Set a password, enable MFA, or turn off \"Require authentication before purging\" in Privacy & Security.",
+		CredentialRequired: "Current password required to delete this group",
+	}
 	// dmMessageDeleteOwnRuleCopy is a DM message delete's past the soft-lock.
 	// Neither string names require_auth_before_purge (H3): the refusal is
 	// about the delete rate, and turning the setting off is not its remedy.
 	dmMessageDeleteOwnRuleCopy = Copy{
 		NoFactors:          "Deleting more messages right now requires verification, but this account has no password and no MFA method. Set a password or enable MFA, or wait and try again.",
 		CredentialRequired: "Current password required to keep deleting messages",
+	}
+	// dmMessageEditOwnRuleCopy is a DM message edit's past the soft-lock.
+	// Neither string names require_auth_before_purge (H3).
+	dmMessageEditOwnRuleCopy = Copy{
+		NoFactors:          "Editing more messages right now requires verification, but this account has no password and no MFA method. Set a password or enable MFA, or wait and try again.",
+		CredentialRequired: "Current password required to keep editing messages",
+	}
+	// messageEditOwnRuleCopy is a channel message edit's past the soft-lock.
+	// It names no setting and no server state (H3).
+	messageEditOwnRuleCopy = Copy{
+		NoFactors:          "Editing messages this quickly needs verification, but this account has no password and no MFA method. Set a password or enable MFA to continue.",
+		CredentialRequired: "Current password required to keep editing messages",
 	}
 	// softLockOwnRuleCopy is every channel and server soft-locked route's: the
 	// channel delete and both self-purges. It names no setting and no server
@@ -133,8 +156,16 @@ func OwnRuleCopy(p Purpose) Copy {
 	switch p {
 	case PurposeDMClear:
 		return clearOwnRuleCopy
+	case PurposeDMExpiration:
+		return dmExpirationOwnRuleCopy
+	case PurposeDMGroupDelete:
+		return dmGroupDeleteOwnRuleCopy
 	case PurposeDMMessageDelete:
 		return dmMessageDeleteOwnRuleCopy
+	case PurposeDMMessageEdit:
+		return dmMessageEditOwnRuleCopy
+	case PurposeMessageEdit:
+		return messageEditOwnRuleCopy
 	case PurposeMessageDelete, PurposeChannelPurge, PurposeServerPurge:
 		return softLockOwnRuleCopy
 	default:

@@ -154,8 +154,13 @@ acquire_cached_binary() {
 }
 
 main() {
-  local temp_base candidate
-  [[ "$#" -eq 0 ]] || fail "resolver accepts no arguments"
+  local temp_base candidate fixture_dir=""
+  if [[ "$#" -ne 0 ]]; then
+    [[ "$#" -eq 1 && "$1" == --stage-fixture ]] || fail "expected --stage-fixture or no arguments"
+    fixture_dir="${NATS_TEST_STAGE_DIR:-}"
+    [[ "$fixture_dir" == /* && -d "$fixture_dir" && ! -L "$fixture_dir" ]] ||
+      fail "NATS_TEST_STAGE_DIR must be an absolute test directory"
+  fi
   command -v timeout >/dev/null || fail "timeout is required for bounded broker acquisition"
   temp_base="${TMPDIR:-/tmp}"
   [[ "$temp_base" != *$'\n'* && "$temp_base" != *$'\r'* ]] || fail "temporary directory path contains a newline"
@@ -168,9 +173,17 @@ main() {
   else
     acquire_cached_binary "$temp_base"
   fi
+  if [[ -n "$fixture_dir" ]]; then
+    # The Go harness owns this temporary directory. Never reuse a bin directory.
+    # Check the exact copy that will run, even for a renamed native override.
+    mkdir -m 700 -- "$fixture_dir/bin" || fail "private broker directory unavailable"
+    cp -- "$resolved_path" "$fixture_dir/bin/nats-server" || fail "broker staging failed"
+    chmod 500 "$fixture_dir/bin/nats-server"
+    verify_version "$fixture_dir/bin/nats-server"
+  fi
   cleanup_resources || fail "owned acquisition cleanup failed"
   trap - EXIT
-  printf '%s\n' "$resolved_path"
+  if [[ -z "$fixture_dir" ]]; then printf '%s\n' "$resolved_path"; fi
 }
 
 main "$@"

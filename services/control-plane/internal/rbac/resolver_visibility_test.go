@@ -635,8 +635,8 @@ func TestFilterVisibleUserIDsForChannelFreshUsesOneQueryForCandidateSet(t *testi
 	require.NoError(t, err)
 	require.Equal(t, []string{candidates[999]}, viewers)
 	require.Equal(t, 1, connection.queryCount)
-	require.Contains(t, connection.query, "unnest($3::uuid[])")
-	require.Len(t, connection.args, 6)
+	require.Contains(t, connection.query, "sm.user_id = ANY($4::uuid[])")
+	require.Len(t, connection.args, 7)
 
 	viewers, err = resolver.FilterVisibleUserIDsForChannelFresh(
 		context.Background(),

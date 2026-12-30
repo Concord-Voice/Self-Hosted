@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -17,7 +16,6 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
-	rawnats "github.com/nats-io/nats.go"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,6 +32,8 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
+	natsclient "github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/nats/natstest"
 )
 
 const (
@@ -125,11 +125,9 @@ func newDMIconRouterFixture(t *testing.T, configured bool) *dmIconRouterFixture 
 			assert.NoError(t, rdb.Close())
 		}
 	})
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = rawnats.DefaultURL
-	}
+	natsURL, busKeys := natstest.DisconnectedBus(t)
 	cfg := &config.Config{
+		BusMAC:        busKeys,
 		WSEventBudget: config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		Environment:   "test", Port: "0", JWTSecret: testhelpers.TestJWTSecret,
 		NATSUrl: natsURL, AllowedOrigins: []string{"*"},
@@ -173,7 +171,11 @@ func newDMIconRouterFixture(t *testing.T, configured bool) *dmIconRouterFixture 
 			assert.NoError(t, ops.Stop(shutdownCtx))
 		}
 		if nc != nil {
-			assert.NoError(t, nc.Close())
+			// The refused endpoint leaves the client reconnecting with nothing to drain.
+			if err := nc.Close(); !errors.Is(err, natsclient.ErrDrainSkippedReconnecting) &&
+				!errors.Is(err, natsclient.ErrDrainNothingToDo) {
+				assert.NoError(t, err)
+			}
 		}
 	})
 	require.NoError(t, err, "actual NewRouter setup must succeed")
@@ -269,12 +271,18 @@ func (f *dmIconRouterFixture) actor(t *testing.T, name string, verified bool) dm
 	require.NoError(t, f.db.QueryRow(`SELECT access_expires_at FROM login_family_sids WHERE sid=$1 AND user_id=$2 AND family_id=$3`, sid, id, grant.FamilyID).Scan(&expiry))
 	require.True(t, expiry.Equal(claims.ExpiresAt.Time), "SQL membership must bind the exact signed NumericDate")
 	session := claims.SessionID
+	platform := attestation.PlatformMacOS
+	machineIDHash := attestation.HashMachineID(machine)
+	if machine == "" {
+		platform = attestation.PlatformWeb
+	}
 	record, err := json.Marshal(attestation.TokenRecord{
 		Token: recordedToken, Version: "0.2.44", SpaVersion: "20261013",
+		Platform: platform, MachineIDHash: machineIDHash,
 		IssuedAt: time.Now(), UserID: attestation.HashUserID(user.ID),
 	})
 	require.NoError(t, err)
-	require.NoError(t, f.rdb.Set(t.Context(), "attestation:"+session+":"+machine, record, 2*time.Hour).Err())
+	require.NoError(t, f.rdb.Set(t.Context(), attestation.TokenKey(session), record, 2*time.Hour).Err())
 	headers := testhelpers.AuthHeaders(user.AccessToken)
 	headers.Set(middleware.ClientVersionHeader, "0.2.44")
 	headers.Set("X-Attestation-Token", recordedToken)

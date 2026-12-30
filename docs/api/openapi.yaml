@@ -96,6 +96,8 @@ tags:
   description: Server membership management
 - name: Invites
   description: Server invite codes and joining
+- name: Service
+  description: Self-hosted service admission invites and service-level administration
 - name: E2EE
   description: End-to-end encryption key management
 - name: Voice
@@ -121,6 +123,118 @@ tags:
 - name: Notifications
 - name: Platform
 paths:
+  /age/policy:
+    get:
+      tags:
+      - Age Verification
+      summary: Read the static, IP-blind jurisdiction obligation policy
+      operationId: getAgePolicy
+      description: 'Public pre-auth static rulebook fetched by clients before signup
+        (#60). Completely IP-blind, header-blind, and user-blind: returns identical
+        pre-marshaled bytes to every caller with zero location detection, zero
+        telemetry, and zero DB/Redis reads. Clients evaluate their jurisdiction
+        obligation locally and discard raw location signals before submitting
+        a signed age claim.
+
+        Rate limit: 30 requests per minute (IP bucket, DoS throttling only).
+
+        '
+      security: []
+      responses:
+        '200':
+          description: Static jurisdiction obligation policy
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              description: public, max-age=3600
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - policy_version
+                - obligation_schema_version
+                - jurisdictions
+                - vpn_policy
+                - level_2_policy
+                properties:
+                  policy_version:
+                    type: string
+                    example: 2026-12-28.1
+                  obligation_schema_version:
+                    type: string
+                    enum:
+                    - v1
+                  jurisdictions:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                      - code
+                      - label
+                      - level
+                      - effective_date
+                      properties:
+                        code:
+                          type: string
+                          example: US-TX
+                        label:
+                          type: string
+                          example: Texas, United States
+                        level:
+                          type: integer
+                          enum:
+                          - 0
+                          - 1
+                          - 2
+                        effective_date:
+                          type: string
+                          format: date
+                          example: '2026-01-01'
+                  vpn_policy:
+                    type: object
+                    required:
+                    - requires_negative_certification
+                    - forces_level_2
+                    - confidence_cap
+                    properties:
+                      requires_negative_certification:
+                        type: boolean
+                      forces_level_2:
+                        type: boolean
+                        enum:
+                        - false
+                      confidence_cap:
+                        type: string
+                        enum:
+                        - high
+                        - medium
+                        - low
+                  level_2_policy:
+                    oneOf:
+                    - type: object
+                      required:
+                      - action
+                      properties:
+                        action:
+                          type: string
+                          enum:
+                          - block
+                    - type: object
+                      required:
+                      - action
+                      - verifier_url
+                      properties:
+                        action:
+                          type: string
+                          enum:
+                          - redirect
+                        verifier_url:
+                          type: string
+                          format: uri
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /age/claim:
     put:
       tags:
@@ -164,8 +278,11 @@ paths:
               properties:
                 canonical_version:
                   type: integer
-                  description: Must equal 1 (the only supported canonical form); authenticated inside the signed bytes.
-                  example: 1
+                  enum:
+                  - 1
+                  - 2
+                  description: Canonical signing-form version (1 for legacy attestation-tier claims, 2 for signed provenance and Model A precedence); authenticated inside the signed bytes.
+                  example: 2
                 valid_age:
                   type: boolean
                   description: True if the user is 16+. False atomically and terminally disables the account.
@@ -177,6 +294,42 @@ paths:
                   description: Jurisdiction obligation level, 0..2. No jurisdiction name is stored.
                   minimum: 0
                   maximum: 2
+                obligation_sources:
+                  type: array
+                  description: Required for canonical_version=2; sorted unique allowlisted tags from epic #44.
+                  items:
+                    type: string
+                confidence:
+                  type: string
+                  enum:
+                  - low
+                  - medium
+                  - high
+                  description: Required for canonical_version=2.
+                conflict_flag:
+                  type: boolean
+                  description: Required for canonical_version=2.
+                claim_kind:
+                  type: string
+                  enum:
+                  - attestation
+                  - assurance
+                  description: Required for canonical_version=2.
+                assurance_provider:
+                  type: string
+                  enum:
+                  - ''
+                  - apple
+                  - google
+                assured_date:
+                  type: string
+                  description: Strict UTC YYYY-MM-DDTHH:MM:SSZ for assurance claims; empty for attestation.
+                assurance_sub_hash:
+                  type: string
+                  description: 64 lowercase hex chars for assurance claims; empty for attestation.
+                attestation_date:
+                  type: string
+                  description: Strict UTC YYYY-MM-DDTHH:MM:SSZ for attestation claims; empty for assurance.
                 nonce:
                   type: string
                   description: Single-use nonce, exactly 64 lowercase-hex chars (32 bytes).
@@ -191,17 +344,25 @@ paths:
                 client_version:
                   type: string
                   description: Client version string, 1..32 chars from [0-9A-Za-z.+-].
-                  example: 0.2.0
+                  example: 0.7.0
                 signature:
                   type: string
-                  description: Base64 RSA-PSS (salt length = 32) signature over the v1 canonical form.
+                  description: Base64 RSA-PSS (salt length = 32) signature over the v1 or v2 canonical form.
       responses:
         '200':
-          description: Claim accepted (and, on valid_age=false, account disabled)
+          description: Reconciled claim accepted (and, on valid_age=false, account disabled)
           content:
             application/json:
               schema:
                 type: object
+                required:
+                - valid_age
+                - nsfw_auth
+                - jurisdiction_obligation
+                - last_change
+                - claim_source
+                - conflict_flag
+                - changed
                 properties:
                   valid_age:
                     type: boolean
@@ -209,9 +370,27 @@ paths:
                     type: boolean
                   jurisdiction_obligation:
                     type: integer
+                    enum:
+                    - 0
+                    - 1
+                    - 2
                   last_change:
                     type: string
                     format: date-time
+                  claim_source:
+                    type: string
+                    enum:
+                    - attestation
+                    - assurance
+                  assurance_provider:
+                    type: string
+                    enum:
+                    - apple
+                    - google
+                  conflict_flag:
+                    type: boolean
+                  changed:
+                    type: boolean
         '400':
           description: 'Malformed body or field-shape violation (error_code: malformed)'
           content:
@@ -237,7 +416,187 @@ paths:
               schema:
                 $ref: '#/components/schemas/SSOError'
         '422':
-          description: 'no_signing_key / stale_key_version / invalid_signature / stale_timestamp'
+          description: 'no_signing_key / stale_key_version / invalid_signature / stale_timestamp / provider_not_linked / invalid_assurance_subject'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: 'Redis/DB unavailable on a fail-closed check (error_code: unavailable)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+  /age/resync:
+    post:
+      tags:
+      - Age Verification
+      summary: Manually resync SSO age assurance from the authoritative provider
+      operationId: resyncAgeClaim
+      description: 'Rate-limited manual resync (#61). Accepts only a canonical_version=2
+        claim with claim_kind="assurance" signed by the user''s current device key and
+        bound to the authoritative first SSO provider (user_sso_identities + constant-time
+        subject hash check) with assured_date >= existing.assured_date and <= now+30s.
+        Allows promoting nsfw_auth false -> true on an active (non-disabled) account;
+        never re-enables a disabled account. Idempotent when flags and assured_date
+        are unchanged.
+
+        Rate limit: 3 requests per 24 hours per user (fail-closed Redis bucket).
+
+        '
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - canonical_version
+              - valid_age
+              - nsfw_auth
+              - jurisdiction_obligation
+              - obligation_sources
+              - confidence
+              - conflict_flag
+              - claim_kind
+              - assurance_provider
+              - assured_date
+              - assurance_sub_hash
+              - nonce
+              - timestamp
+              - key_version
+              - client_version
+              - signature
+              properties:
+                canonical_version:
+                  type: integer
+                  enum:
+                  - 2
+                valid_age:
+                  type: boolean
+                nsfw_auth:
+                  type: boolean
+                jurisdiction_obligation:
+                  type: integer
+                  enum:
+                  - 0
+                  - 1
+                  - 2
+                obligation_sources:
+                  type: array
+                  items:
+                    type: string
+                confidence:
+                  type: string
+                  enum:
+                  - low
+                  - medium
+                  - high
+                conflict_flag:
+                  type: boolean
+                claim_kind:
+                  type: string
+                  enum:
+                  - assurance
+                assurance_provider:
+                  type: string
+                  enum:
+                  - apple
+                  - google
+                assured_date:
+                  type: string
+                  format: date-time
+                assurance_sub_hash:
+                  type: string
+                  pattern: '^[0-9a-f]{64}$'
+                attestation_date:
+                  type: string
+                  enum:
+                  - ''
+                nonce:
+                  type: string
+                  pattern: '^[0-9a-f]{64}$'
+                timestamp:
+                  type: integer
+                key_version:
+                  type: integer
+                client_version:
+                  type: string
+                signature:
+                  type: string
+      responses:
+        '200':
+          description: Reconciled age-verification outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - valid_age
+                - nsfw_auth
+                - jurisdiction_obligation
+                - last_change
+                - claim_source
+                - conflict_flag
+                - changed
+                properties:
+                  valid_age:
+                    type: boolean
+                  nsfw_auth:
+                    type: boolean
+                  jurisdiction_obligation:
+                    type: integer
+                    enum:
+                    - 0
+                    - 1
+                    - 2
+                  last_change:
+                    type: string
+                    format: date-time
+                  claim_source:
+                    type: string
+                    enum:
+                    - attestation
+                    - assurance
+                  assurance_provider:
+                    type: string
+                    enum:
+                    - apple
+                    - google
+                  conflict_flag:
+                    type: boolean
+                  changed:
+                    type: boolean
+        '400':
+          description: 'Malformed request, v1 claim, or non-assurance claim_kind (error_code: malformed)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '401':
+          description: 'Missing/invalid bearer token or revoked family (error_code: unauthenticated)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '403':
+          description: 'Account already disabled (error_code: account_disabled)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '409':
+          description: 'replayed_nonce / provider_mismatch'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SSOError'
+        '422':
+          description: 'no_signing_key / stale_key_version / invalid_signature / stale_timestamp / provider_not_linked / invalid_assurance_subject / stale_assurance_date'
           content:
             application/json:
               schema:
@@ -290,6 +649,24 @@ paths:
                   nsfw_auth:
                     type: boolean
                     description: True if the caller is 18+ (NSFW-eligible). Always false when verified is false.
+                  claim_source:
+                    type: string
+                    enum:
+                    - attestation
+                    - assurance
+                  assurance_provider:
+                    type: string
+                    enum:
+                    - apple
+                    - google
+                  assured_date:
+                    type: string
+                    format: date-time
+                  last_change:
+                    type: string
+                    format: date-time
+                  conflict_flag:
+                    type: boolean
         '401':
           description: 'Missing/invalid bearer token (error_code: unauthenticated)'
           content:
@@ -313,15 +690,23 @@ paths:
 
         on desktop platforms, SPA hash on all non-ios platforms) against the release registry and
 
-        issues a short-lived attestation token bound to (session, machine). The token TTL
+        issues a short-lived attestation token stored under the server-verified session ID (one
 
-        is server-configured (default 2h). iOS replaces the registry signals with Apple App
+        active record per session) with the client machine ID hash bound inside the record. The token
+
+        TTL is server-configured (default 2h). Request body is capped at 64 KiB; `version` and
+
+        `spa_version` are capped at 64 bytes, hashes at 128 bytes, and non-web `machine_id` must be
+
+        a canonical UUID matching `X-Machine-Id`. iOS replaces the registry signals with Apple App
 
         Attest: the app redeems a challenge from `/attestation/challenge` with an attestation
 
-        (first time per key) or an assertion (ADR-0010 D17). Fails closed (503) when Redis or
+        (first time per key) or an assertion (ADR-0010 D17). Rate limit: 30 requests per minute
 
-        the key store is unavailable, or when iOS is not configured on this server.
+        (per user, fail-closed). Fails closed (503) when Redis or the key store is unavailable, or
+
+        when iOS is not configured on this server.
 
         '
       operationId: verifyClientAttestation
@@ -333,7 +718,7 @@ paths:
         required: true
         schema:
           type: string
-        description: Session ID the issued attestation token is bound to
+        description: Session ID matching the access token `sid` claim that the issued attestation token is bound to
       requestBody:
         required: true
         content:
@@ -348,7 +733,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AttestationVerifyResponse'
         '400':
-          description: Missing X-Session-ID header, malformed body, or invalid platform
+          description: Missing X-Session-ID header, malformed body, invalid platform, or field format/length violation
           content:
             application/json:
               schema:
@@ -360,13 +745,25 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Attestation rejected (unknown release, invalid signals, or revoked version)
+          description: Attestation rejected (session mismatch, unknown release, invalid signals, or revoked version)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AttestationError'
+        '413':
+          description: Request body exceeds 64 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Per-user rate limit exceeded (30 requests per minute)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: Attestation registry (Redis) unavailable — fails closed
+          description: Attestation registry or rate limiter (Redis) unavailable — fails closed
           content:
             application/json:
               schema:
@@ -550,7 +947,7 @@ paths:
       description: 'Revoke the selected logical login family, including all its refresh and access tokens. Before HTTP 200 the server synchronously fences and closes the family''s control WebSockets; a failed close does not fail the committed logout and is retried by the durable owner, which also carries voice-disconnect obligations. HTTP 200 does not assert native media closure. Only a bearer in the selected family is locally blacklisted.
 
         Explicit X-Refresh-Token and X-Session-ID credentials take precedence over the
-        refresh-token cookie, in that order. With none of those, a valid bearer selects its own family. An invalid explicit target never falls through. X-Session-ID needs either a valid same-user bearer or an exact ambient refresh-cookie hash match for that SID.
+        refresh-token cookie, in that order. With none of those, a valid bearer selects its own family. An invalid explicit target never falls through. X-Session-ID needs either a valid bearer in that same logical login family or an exact ambient refresh-cookie hash match for that SID; a bearer from a different login family is refused with 403 (`invalid_logout_target`).
         Explicit refresh/bearer cleanup never expires an ambient cookie; cookie-authorized
         cleanup expires it only when the database row matched.
 
@@ -570,7 +967,7 @@ paths:
       - name: X-Session-ID
         in: header
         required: false
-        description: SID selecting its whole logical login family when X-Refresh-Token is absent. Requires a valid same-user bearer or an ambient refresh cookie matching this exact SID.
+        description: SID selecting its whole logical login family when X-Refresh-Token is absent. Requires a valid bearer in that same logical login family or an ambient refresh cookie matching this exact SID.
         schema:
           type: string
           format: uuid
@@ -587,6 +984,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '403':
+          description: The supplied bearer belongs to a different logical login family than `X-Session-ID` (`invalid_logout_target`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorCode'
         '500':
           description: Internal family-authority contract failure.
           content:
@@ -1440,17 +1843,51 @@ paths:
           type: string
           format: uuid
         description: Social recovery request UUID
-      - name: recovery_token
-        in: query
-        required: false
-        schema:
-          type: string
-        description: Recovery token (alternative to the Authorization Bearer header)
       responses:
         '429':
           $ref: '#/components/responses/RateLimited'
         '503':
           $ref: '#/components/responses/RecoveryCirclePaused'
+  /auth/recovery/verify-local:
+    post:
+      tags:
+      - Auth
+      summary: Verify an operator-issued local recovery token (self-hosted only)
+      description: >
+        Redeems a single-use, credential-epoch-bound recovery token issued via
+        `control-plane admin issue-user-recovery --username <name>` on self-hosted
+        deployments. Enforces MFA when enrolled and enters the standard
+        `recovery_v3` completion flow.
+      operationId: verifyLocalRecoveryToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - username
+              - recovery_token
+              properties:
+                username:
+                  type: string
+                recovery_token:
+                  type: string
+      responses:
+        '200':
+          description: Recovery token verified (or MFA challenge required)
+        '400':
+          description: Invalid request body
+        '401':
+          description: "Invalid, expired, consumed, or epoch-stale local recovery token (code: invalid_local_recovery_token)"
+        '403':
+          description: "Local recovery tokens are disabled on SaaS deployments (code: local_recovery_disabled)"
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: Failed to consume local recovery token
+        '503':
+          description: "Rate limiter or MFA checker unavailable (code: mfa_unavailable)"
   /auth/recovery/verify-code:
     post:
       tags:
@@ -2002,6 +2439,176 @@ paths:
           description: Pending registration not found (no body)
         '429':
           $ref: '#/components/responses/RateLimited'
+  /auth/sso/{provider}/initiate:
+    post:
+      tags:
+      - Auth
+      summary: Initiate an SSO flow with a JSON body
+      description: 'Accepts `intent` (`sign_in` or `create`), `redirect_uri`, `code_challenge`, and optional
+        `service_invite_code` strictly in the JSON body (never URL query parameters). On self-hosted
+        deployments with `intent=create`, atomically reserves the service admission invite before returning
+        the authorization URL (Self-Hosted#115). Responses set `Cache-Control: no-store` and
+        `Referrer-Policy: no-referrer`.'
+      parameters:
+      - name: provider
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [redirect_uri, code_challenge]
+              properties:
+                intent:
+                  type: string
+                  enum: [sign_in, create]
+                redirect_uri:
+                  type: string
+                code_challenge:
+                  type: string
+                service_invite_code:
+                  type: string
+      responses:
+        '200':
+          description: Authorization URL and opaque SSO state created
+        '400':
+          description: Invalid request, client binding, or invite secret passed in query string
+        '403':
+          description: Service admission invite missing or invalid
+        '404':
+          description: Unknown provider
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /auth/sso/{provider}/cancel:
+    post:
+      tags:
+      - Auth
+      summary: Cancel a pending SSO initiation and release any reserved invite
+      description: 'Consumes the pending `sso_state:<state>` entry after verifying `X-Concord-SSO-Client-Binding`
+        in constant time and releases any reserved service admission invite back to `active` (Self-Hosted#115).'
+      parameters:
+      - name: provider
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state]
+              properties:
+                state:
+                  type: string
+      responses:
+        '204':
+          description: State deleted and reservation released
+        '400':
+          description: Invalid request
+        '401':
+          description: Client binding mismatch
+        '404':
+          description: State not found or expired
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /service/invites:
+    post:
+      tags:
+      - Service
+      summary: Issue a member service admission invite
+      description: 'Requires `service_roles` owner/admin authority on a self-hosted deployment (never
+        community RBAC). Returns the plaintext `cvsi1` code once; only its SHA-256 digest is stored.
+        `owner_bootstrap` invites remain CLI-only (Self-Hosted#115).'
+      security:
+      - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ttl_seconds:
+                  type: integer
+                note:
+                  type: string
+      responses:
+        '201':
+          description: Service admission invite created
+        '400':
+          description: Invalid request or TTL out of bounds
+        '401':
+          description: Unauthorized
+        '403':
+          description: Missing service invite authority
+        '404':
+          description: Unavailable on SaaS deployments
+        '409':
+          description: Active invite limit reached
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    get:
+      tags:
+      - Service
+      summary: List service admission invite summaries
+      description: 'Returns non-secret invite summaries (never plaintext codes or digests) for authorized
+        service owners/admins on self-hosted deployments (Self-Hosted#115).'
+      security:
+      - bearerAuth: []
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: List of service invite summaries
+        '401':
+          description: Unauthorized
+        '403':
+          description: Missing service invite authority
+        '404':
+          description: Unavailable on SaaS deployments
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /service/invites/{id}:
+    delete:
+      tags:
+      - Service
+      summary: Revoke a service admission invite
+      description: 'Transitions an active or reserved invite to `revoked` for authorized service owners/admins
+        on self-hosted deployments (Self-Hosted#115).'
+      security:
+      - bearerAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Invite revoked
+        '400':
+          description: Invalid invite UUID
+        '401':
+          description: Unauthorized
+        '403':
+          description: Missing service invite authority
+        '404':
+          description: Invite not found or unavailable on SaaS
+        '409':
+          description: Invite already consumed or revoked
+        '429':
+          $ref: '#/components/responses/RateLimited'
   /auth/sso/{provider}:
     get:
       tags:
@@ -2013,7 +2620,7 @@ paths:
         Redis stores only its digest. In-flight attempts created before this requirement must restart.
 
         redirect_uri must be an RFC 8252 loopback (http://127.0.0.1/oauth/callback). Rate limit: 10 requests
-        per 15 minutes per IP and 600 accepted requests per minute per provider and trusted client IP.
+        per 15 minutes per IP and 10 accepted requests per 15 minutes per provider and client IP bucket (IPv6 /64).
 
         '
       operationId: ssoInitiate
@@ -2766,6 +3373,12 @@ paths:
         right of the caller. `capabilities.effective_permissions` is always `true` as well: this
         server version serves `GET /categories/{id}/overrides/effective`.
 
+        Add `page=v1` to negotiate the bounded collection form. It accepts
+        `limit` (1–100) and an opaque `cursor`; the response adds `next_cursor`
+        (a string or null). Cursors are bound to the caller, category and route.
+        The legacy request has no `page` parameter and retains its complete
+        response shape. A negotiated response is capped at 256 KiB.
+
         '
       operationId: listCategoryOverrides
       security:
@@ -2778,6 +3391,9 @@ paths:
           type: string
           format: uuid
         description: Category (channel group) UUID
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Permission overrides for the category
@@ -2810,6 +3426,8 @@ paths:
                         example: '61698210312'
                   capabilities:
                     $ref: '#/components/schemas/OverrideListCapabilities'
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
         '400':
           description: Invalid category ID
           content:
@@ -3789,6 +4407,13 @@ paths:
           minimum: 1
           maximum: 100
           default: 50
+      - name: reaction_summary
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [v1]
+        description: Optional bounded reaction summary. Omit for legacy inline reactors; `v1` emits identity summaries without `users` and may add `reactions_next_cursor` per message.
       - name: before
         in: query
         description: 'Message UUID for cursor pagination. Messages are ordered newest first by created_at, then by id, and a page holds the messages that follow this one in that order, so a message sharing its created_at is not skipped.'
@@ -3809,6 +4434,12 @@ paths:
                       $ref: '#/components/schemas/MessageWithUser'
                   count:
                     type: integer
+        '403':
+          description: Not a member of the channel's server, or missing view permission or read-history permission on the channel
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /channels/{id}/messages/bulk:
     get:
       tags:
@@ -3817,11 +4448,11 @@ paths:
       description: 'Message history with a larger page size (up to 200) for client search.
 
         Cursor pagination, newest-first, optionally bounded below by `since`.
+        Requires both the channel''s view permission and Read Message History.
         The response carries no reaction, reply or attachment enrichment:
         search reads only id, author, time and ciphertext, so `reactions`,
         `replied_to` and `attachments` are omitted. Use `GET
-        /channels/{id}/messages` when the enrichment is needed. Requires Read
-        Message History.
+        /channels/{id}/messages` when the enrichment is needed.
 
         Rate limit: 20 requests per minute.
 
@@ -3867,7 +4498,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Not a member of the channel's server or insufficient permissions
+          description: Not a member of the channel's server, or missing view permission or read-history permission on the channel
           content:
             application/json:
               schema:
@@ -3897,12 +4528,21 @@ paths:
         so is `capabilities.effective_permissions`: this server version serves
         `GET /channels/{id}/overrides/effective`.
 
+        Add `page=v1` to negotiate the bounded collection form. It accepts
+        `limit` (1–100) and an opaque `cursor`; the response adds `next_cursor`
+        (a string or null). Cursors are bound to the caller, channel and route.
+        The legacy request has no `page` parameter and retains its complete
+        response shape. A negotiated response is capped at 256 KiB.
+
         '
       operationId: listChannelOverrides
       security:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ChannelId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Permission overrides for the channel
@@ -3922,6 +4562,8 @@ paths:
                     example: '1296104456'
                   capabilities:
                     $ref: '#/components/schemas/OverrideListCapabilities'
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -4302,8 +4944,10 @@ paths:
             own overrides; when their merged allow carries an "any rank" flag (bits 33-35, live or
             inactive) and the caller is neither the owner nor an Administrator, the enable is refused
             with `any_rank_requires_administrator: true` and the channel stays unsynced.
-            The rows copied in from the category are not checked. Disabling sync keeps the copied rows,
-            flags included, as the channel's own. When they carry an "any rank" flag, live or inactive,
+            The rows copied in from the category are checked against the caller's effective server
+            permissions: if any copied ALLOW bit exceeds what the caller holds, the enable is refused
+            with 403 `{"error": "Cannot grant permissions you do not have"}`. Disabling sync keeps the
+            copied rows, flags included, as the channel's own. When they carry an "any rank" flag, live or inactive,
             and the caller is neither the owner nor an Administrator, the disable is refused with
             `any_rank_requires_administrator: true` and the channel stays synced. Disabling sync on a
             channel that is already unsynced is not checked.
@@ -4393,6 +5037,13 @@ paths:
           type: string
           format: uuid
         description: Channel UUID or DM conversation UUID
+      - name: reaction_summary
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [v1]
+        description: Optional bounded reaction summary; `v1` omits inline `users` and may add a per-message continuation.
       responses:
         '200':
           description: Pinned messages
@@ -4422,7 +5073,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Not a member of the channel's server or insufficient permissions
+          description: Not a member of the channel's server, or missing view permission or read-history permission on the channel
           content:
             application/json:
               schema:
@@ -5544,6 +6195,19 @@ paths:
                         type: array
                         items:
                           type: string
+                      mfaRequiredAtSignup:
+                        type: boolean
+                      passkeysSupported:
+                        type: boolean
+                      serviceInviteRequired:
+                        type: boolean
+                        description: True on self-hosted deployments where new account creation requires a one-time service admission invite.
+                      termsUrl:
+                        type: string
+                        format: uri
+                      privacyPolicyUrl:
+                        type: string
+                        format: uri
                       phoneMfa:
                         type: object
                         description: >-
@@ -5584,6 +6248,9 @@ paths:
                           privacyUrl:
                             type: string
                             format: uri
+                          mobilePolicyUrl:
+                            type: string
+                            format: uri
                           recoverySupported:
                             type: boolean
                           enrollmentPolicyVersion:
@@ -5616,7 +6283,11 @@ paths:
                     - serverTagsSupported
                     - vanityInvitesSupported
                     - airspaceSupported
+                    - contentReportingSupported
                     properties:
+                      collectionPagesV1:
+                        type: boolean
+                        description: Enables opt-in page=v1 reads and reaction_summary=v1. Treat an absent or false value as legacy. Write enforcement is independent.
                       voiceTiersSupported:
                         type: boolean
                       e2eeEnforcedEverywhere:
@@ -5687,6 +6358,38 @@ paths:
                           Whether the Airspace public server directory (GET /api/v1/directory/servers)
                           is reachable on this build. Always true and never omitted; clients treat a
                           missing key as an older server and hide Airspace.
+                      contentReportingSupported:
+                        type: boolean
+                        description: >-
+                          Whether policy violation content reporting (/api/v1/reports) is enabled
+                          on this deployment (#933). Always present, never omitted, and always false
+                          on standalone self-hosted deployments. Clients MUST treat missing or false
+                          values as disabled and hide reporting entry points.
+                      accountErasureHistory:
+                        type: object
+                        description: >-
+                          Optional descriptor for the versioned account-erasure-history
+                          contract. It is a deployment hint, never an eligibility decision.
+                          This release only advertises version 2 with enabled set to false.
+                          A future enabled descriptor must include both actions (keep_eligible
+                          and purge_authored), operator, disclosure_version and a supported
+                          reader_contract_version before a client may offer this flow.
+                          Intake stays closed. Clients must treat an absent, disabled, unknown, or incomplete
+                          descriptor as unavailable, offer verified help, and never fall back to
+                          the legacy endpoint to select an outcome.
+                        required:
+                        - version
+                        - enabled
+                        properties:
+                          version:
+                            type: integer
+                            enum: [2]
+                          enabled:
+                            type: boolean
+                            enum: [false]
+                            description: >-
+                              False until the deployment has separately qualified reader,
+                              worker, recovery, disclosure, and operator prerequisites.
                       activityHistorySupported:
                         type: boolean
                         description: >-
@@ -5697,6 +6400,14 @@ paths:
                           supported and missing/false as confirmed unsupported.
                           Fetch, non-2xx, or schema failures are errors and must
                           preserve the last confirmed support state.
+                      memberManagement:
+                        type: integer
+                        enum: [1]
+                        description: >-
+                          Optional member-management contract version. A present value of 1 enables
+                          private roster metadata and preview-first pruning. Missing or unknown
+                          values are unsupported. Request, status, or schema failures are errors and
+                          must preserve the last confirmed capability state.
                       linkPreviewPolicySync:
                         type: boolean
                         description: >-
@@ -5741,6 +6452,177 @@ paths:
                           example: 1073741824
         '429':
           $ref: '#/components/responses/RateLimited'
+  /service/descriptor:
+    get:
+      tags:
+      - Platform
+      summary: Discover service identity and compatibility descriptor
+      description: >-
+        Public pre-auth endpoint (Self-Hosted#112) advertising the service's
+        immutable public identity, optional compatibility floors, registration
+        policy preview, and feature summary. Cache-Control: no-store, no-cache,
+        must-revalidate, max-age=0. Pragma: no-cache. Rate limit: 30 requests
+        per minute (IP-based).
+      operationId: getServiceDescriptor
+      security: []
+      responses:
+        '200':
+          description: Service identity and compatibility descriptor
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - schemaVersion
+                - protocolVersion
+                - service
+                - compatibility
+                - registration
+                - auth
+                - capabilities
+                - media
+                properties:
+                  schemaVersion:
+                    type: integer
+                    enum: [1]
+                  protocolVersion:
+                    type: integer
+                    enum: [1]
+                  service:
+                    type: object
+                    required: [id, displayName, version, instanceType]
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      displayName:
+                        type: string
+                        maxLength: 64
+                      version:
+                        type: string
+                      instanceType:
+                        type: string
+                        enum: [saas, self-hosted]
+                  compatibility:
+                    type: object
+                    required: [protocolVersion, supportedProtocolVersions]
+                    properties:
+                      protocolVersion:
+                        type: integer
+                      supportedProtocolVersions:
+                        type: array
+                        items:
+                          type: integer
+                      minDesktopVersion:
+                        type: string
+                      minIpcContract:
+                        type: integer
+                      minSpaVersion:
+                        type: string
+                  registration:
+                    type: object
+                    required: [mode, emailVerificationRequired, mfaRequiredAtSignup]
+                    properties:
+                      mode:
+                        type: string
+                        enum: [open, invite_only]
+                        description: >-
+                          Service admission policy. Always `invite_only` on self-hosted
+                          deployments (Self-Hosted#115) and `open` on SaaS.
+                      emailVerificationRequired:
+                        type: boolean
+                      mfaRequiredAtSignup:
+                        type: boolean
+                      termsUrl:
+                        type: string
+                      privacyPolicyUrl:
+                        type: string
+                  auth:
+                    type: object
+                    required: [mfaMethods, passkeysSupported, oauthProviders]
+                    properties:
+                      mfaMethods:
+                        type: array
+                        items:
+                          type: string
+                      passkeysSupported:
+                        type: boolean
+                      oauthProviders:
+                        type: array
+                        items:
+                          type: string
+                      phoneMfa:
+                        type: object
+                  capabilities:
+                    type: object
+                    required:
+                    - media
+                    - gifsEnabled
+                    - e2eeEnforcedEverywhere
+                    - voiceTiersSupported
+                    - entitlementMode
+                    - chunkedAttachmentUpload
+                    - mfaEnforcedDangerousActions
+                    - purgeKeepsPinned
+                    - expirationPinnedPolicySupported
+                    - serverTagsSupported
+                    - vanityInvitesSupported
+                    - airspaceSupported
+                    - linkPreviewPolicySync
+                    properties:
+                      media:
+                        type: boolean
+                      gifsEnabled:
+                        type: boolean
+                      e2eeEnforcedEverywhere:
+                        type: boolean
+                      voiceTiersSupported:
+                        type: boolean
+                      entitlementMode:
+                        type: string
+                      chunkedAttachmentUpload:
+                        type: boolean
+                      attachmentEnvelopeVersions:
+                        type: array
+                        items:
+                          type: integer
+                      mfaEnforcedDangerousActions:
+                        type: boolean
+                      purgeKeepsPinned:
+                        type: boolean
+                      expirationPinnedPolicySupported:
+                        type: boolean
+                      serverTagsSupported:
+                        type: boolean
+                      vanityInvitesSupported:
+                        type: boolean
+                      airspaceSupported:
+                        type: boolean
+                      linkPreviewPolicySync:
+                        type: boolean
+                      activityHistorySupported:
+                        type: boolean
+                  media:
+                    type: object
+                    required: [turn]
+                    properties:
+                      signalingUrl:
+                        type: string
+                      turn:
+                        type: object
+                        properties:
+                          host:
+                            type: string
+                          realm:
+                            type: string
+                  customizedSettings:
+                    type: array
+                    items:
+                      type: object
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Service identity unavailable
   /dm/conversations:
     get:
       tags:
@@ -5750,12 +6632,26 @@ paths:
 
         last message preview and unread count.
 
+        Add `page=v1` to negotiate a cursor page (`limit` 1–100). Conversations
+        are ordered by latest visible message time, or conversation creation time
+        when there is no visible message, then conversation UUID, all descending.
+        The sealed cursor is bound to the caller and route. The negotiated response
+        includes `next_cursor`; a preview that cannot fit the 256 KiB response cap
+        is omitted and its item has `last_message_deferred: true`. Fetch the
+        existing authorized message history for the intact ciphertext; clients must
+        not infer a partial ciphertext preview. Without `page=v1`, the legacy
+        complete `{conversations: [...]}` response remains unchanged.
+
         Rate limit: 30 requests per minute (user-based).
 
         '
       operationId: listDMConversations
       security:
       - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Conversations list
@@ -5768,6 +6664,8 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/DMConversation'
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
     post:
       tags:
       - DM
@@ -5895,7 +6793,7 @@ paths:
       - BearerAuth: []
       responses:
         '200':
-          description: Existing personal conversation
+          description: Existing personal conversation (including when a concurrent request created it first)
           content:
             application/json:
               schema:
@@ -5904,7 +6802,7 @@ paths:
                   conversation:
                     $ref: '#/components/schemas/DMConversation'
         '201':
-          description: New personal conversation created
+          description: New personal conversation created (at most one per user)
           content:
             application/json:
               schema:
@@ -6032,6 +6930,21 @@ paths:
           type: string
           format: uuid
         description: Conversation UUID
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mfa_code:
+                  type: string
+                  maxLength: 256
+                  description: Optional TOTP, backup code, or inline WebAuthn token for `dm.group_delete`
+                step_up_token:
+                  type: string
+                  maxLength: 256
+                  description: Optional single-use password step-up token minted for `dm.group_delete`
       responses:
         '200':
           description: Group deleted
@@ -6040,17 +6953,21 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
         '400':
-          description: Invalid conversation ID, or conversation is not a group
+          description: "Invalid conversation ID, conversation is not a group, or invalid step-up fields (for example `current_password` or a field over 256 characters)"
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Not a participant, or not a group admin
+          description: "Not a participant, not a group admin, or step-up verification required/failed when `require_auth_before_purge` is enabled"
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/DeleteRateOrBudgetLimited'
+        '503':
+          $ref: '#/components/responses/DeleteSoftLockUnavailable'
   /dm/conversations/{id}/expiration:
     patch:
       tags:
@@ -6077,7 +6994,33 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ExpirationRequest'
+              oneOf:
+              - type: object
+                additionalProperties: false
+                required: [mode, window_seconds, retroactive]
+                properties:
+                  mode:
+                    type: string
+                    enum: [set]
+                  window_seconds:
+                    type: integer
+                    enum: [3600, 86400, 604800, 2592000]
+                    description: Expiration window in seconds (1 hour, 1 day, 7 days, or 30 days).
+                  retroactive:
+                    type: string
+                    enum: [apply, new_only]
+                  include_pinned:
+                    type: boolean
+                  mfa_code:
+                    type: string
+                    maxLength: 256
+                    description: Optional TOTP, backup code, or inline WebAuthn token for `dm.expiration`
+                  step_up_token:
+                    type: string
+                    maxLength: 256
+                    description: Optional single-use password step-up token minted for `dm.expiration`
+              - $ref: '#/components/schemas/ClearExpirationRequest'
+              - $ref: '#/components/schemas/ResumeExpirationRequest'
       responses:
         '200':
           description: Current DM expiration policy
@@ -6086,7 +7029,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ExpirationPolicy'
         '400':
-          description: Invalid operation shape or unsupported expiration window
+          description: "Invalid operation shape, unsupported expiration window, or invalid step-up fields (for example `current_password` or a field over 256 characters)"
           content:
             application/json:
               schema:
@@ -6098,11 +7041,15 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Visible participant lacks the required group-admin role
+          description: "Visible participant lacks the required group-admin role, or step-up verification required/failed for a destructive transition when `require_auth_before_purge` is enabled"
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/DeleteRateOrBudgetLimited'
+        '503':
+          $ref: '#/components/responses/DeleteSoftLockUnavailable'
         '404':
           description: Conversation or caller participant/authorization context not found
           content:
@@ -6747,6 +7694,13 @@ paths:
         schema:
           type: string
           format: uuid
+      - name: reaction_summary
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [v1]
+        description: Optional bounded reaction summary. Omit for legacy inline reactors; `v1` emits identity summaries without `users` and may add `reactions_next_cursor` per message.
       - name: before
         in: query
         required: false
@@ -6829,6 +7783,14 @@ paths:
                   type: integer
                   minimum: 1
                   description: Key epoch used to encrypt content; revoked epochs are rejected
+                mfa_code:
+                  type: string
+                  maxLength: 256
+                  description: Optional TOTP, backup code, or inline WebAuthn token for `dm.message_edit` when the edit soft-lock trips
+                step_up_token:
+                  type: string
+                  maxLength: 256
+                  description: Optional single-use password step-up token minted for `dm.message_edit` when the edit soft-lock trips
       responses:
         '200':
           description: Message updated
@@ -6856,7 +7818,7 @@ paths:
                         type: string
                         format: date-time
         '400':
-          description: Invalid conversation/message ID, request body, ciphertext, or key_version.
+          description: Invalid conversation/message ID, request body, ciphertext, key_version, or step-up fields (for example `current_password` or a field over 256 characters).
             A key_version above the conversation's newest issued epoch is refused with
             code epoch_unissued, and current_epoch names that epoch.
           content:
@@ -6866,11 +7828,13 @@ paths:
                 - $ref: '#/components/schemas/Error'
                 - $ref: '#/components/schemas/UnissuedKeyEpochError'
         '403':
-          description: Not a participant, not the message author, or a server-authored row (type other than `user`) that is never editable
+          description: "Not a participant, not the message author, a server-authored row (type other than `user`) that is never editable, or soft-lock step-up refusal (`delete_rate_limited: true`) for an edit past the grace window"
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                anyOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/DeleteRateLimitedError'
         '404':
           description: Message not found
           content:
@@ -6901,6 +7865,10 @@ paths:
                   conversation_id:
                     type: string
                     format: uuid
+        '429':
+          $ref: '#/components/responses/DeleteRateOrBudgetLimited'
+        '503':
+          $ref: '#/components/responses/DeleteSoftLockUnavailable'
     delete:
       tags:
       - DM
@@ -8771,6 +9739,206 @@ paths:
                     enum:
                     - feedback_disabled
                     - screenshot storage unavailable
+  /reports:
+    post:
+      tags:
+      - Reports
+      summary: Submit a signed policy violation report
+      description: 'Submit a client-signed `report/v1` policy violation report with
+        initiation-time decrypted message evidence and optional screenshot digests
+        (#933).
+
+
+        Standalone self-hosted deployments always disable content reporting,
+        advertise `features.contentReportingSupported: false`, and return HTTP
+        503 `{error: reporting_disabled}` with `Cache-Control: no-store` before
+        reading request bodies or touching storage.
+
+
+        Signatures use RSA-PSS (SHA-256, 4096-bit minimum modulus, salt length 32)
+        over the ASCII canonical `report/v1` payload. Per-message SHA-256 digests
+        (`msg-digest/v1`) detect post-hashing byte changes and bind to message
+        metadata; they do not establish authorship or rule out changes made before
+        hashing under shared E2EE keys.
+
+
+        Rate limit: 10 requests per hour per user (fail-closed).
+
+        '
+      operationId: submitContentReport
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - canonical_version
+              - context_type
+              - context_id
+              - category
+              - nonce
+              - timestamp
+              - key_version
+              - client_version
+              - signature
+              properties:
+                canonical_version:
+                  type: integer
+                  enum: [1]
+                context_type:
+                  type: string
+                  enum:
+                  - channel
+                  - dm
+                  - user
+                  - server
+                context_id:
+                  type: string
+                  format: uuid
+                target_user_id:
+                  type: string
+                  format: uuid
+                category:
+                  type: string
+                  enum:
+                  - nsfw_labeling_failure
+                  - csam
+                  - child_exploitation_grooming
+                  - non_consensual_intimate_imagery
+                  - human_trafficking
+                  - terrorism_violent_extremism
+                  - credible_threat_violence
+                  - illegal_services_markets
+                  - harassment
+                  - hate_speech
+                  - doxxing
+                  - impersonation
+                  - spam_automation
+                nonce:
+                  type: string
+                  pattern: '^[0-9a-f]{64}$'
+                timestamp:
+                  type: integer
+                  format: int64
+                key_version:
+                  type: integer
+                  minimum: 1
+                client_version:
+                  type: string
+                  minLength: 1
+                  maxLength: 32
+                  pattern: '^[0-9A-Za-z.+\-]{1,32}$'
+                message_digests:
+                  type: array
+                  maxItems: 50
+                  items:
+                    type: object
+                    required: [id, sha256]
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      sha256:
+                        type: string
+                        pattern: '^[0-9a-f]{64}$'
+                screenshot_digests:
+                  type: array
+                  maxItems: 4
+                  items:
+                    type: object
+                    required: [id, sha256]
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      sha256:
+                        type: string
+                        pattern: '^[0-9a-f]{64}$'
+                signature:
+                  type: string
+                  description: Base64-encoded RSA-PSS (SHA-256, salt length 32) signature over canonical report/v1 bytes.
+      responses:
+        '201':
+          description: Report accepted for review
+        '400':
+          description: Malformed report payload or signature verification failure
+        '401':
+          description: Missing or invalid Bearer token
+        '403':
+          description: Reporter is not permitted to submit reports or lacks context access
+        '413':
+          description: Request body exceeds limit
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Content reporting is disabled (including all standalone self-hosted deployments) or temporarily unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: string
+                    enum:
+                    - reporting_disabled
+  /reports/screenshots:
+    post:
+      tags:
+      - Reports
+      summary: Upload a screenshot attachment for a content report
+      description: 'Upload a screenshot to be bound into a signed `report/v1` payload
+        by object ID and SHA-256 digest (#933). Standalone self-hosted deployments
+        always return HTTP 503 `{error: reporting_disabled}` with
+        `Cache-Control: no-store` before reading request bodies or touching storage.
+
+
+        Rate limit: 20 requests per hour per user (fail-closed).
+
+        '
+      operationId: uploadReportScreenshot
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+              - file
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '201':
+          description: Screenshot accepted; returns object ID and SHA-256 digest
+        '400':
+          description: Invalid image payload
+        '401':
+          description: Missing or invalid Bearer token
+        '413':
+          description: Upload exceeds limit
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Content reporting is disabled (including all standalone self-hosted deployments) or temporarily unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: string
+                    enum:
+                    - reporting_disabled
   /redeem:
     post:
       tags:
@@ -9349,14 +10517,16 @@ paths:
                 single_use:
                   type: boolean
                   default: true
-                  description: 'When true (default), each code is a one-off (max_redemptions=1).
-                    Set false for multi-use promotional codes.'
+                  description: 'When true (default), each code is a one-off: an omitted
+                    `max_redemptions` is normalized to 1, and any supplied `max_redemptions`
+                    other than 1 is rejected with 400. Set false for multi-use promotional codes.'
                 max_redemptions:
                   type: integer
                   minimum: 1
                   nullable: true
-                  description: 'Per-code redemption cap. Null = unlimited (promotional);
-                    an unlimited, non-single-use code MUST carry `expires_at`.'
+                  description: 'Per-code redemption cap. Must be 1 (or omitted) when `single_use`
+                    is true. Null = unlimited (only when `single_use` is false; MUST carry `expires_at`).
+                    Values less than 1 are rejected with 400.'
                 expires_at:
                   type: string
                   format: date-time
@@ -9697,7 +10867,19 @@ paths:
                     type: string
                     format: date-time
         '400':
-          description: Invalid request (cannot befriend self, already friends, etc.)
+          description: Invalid request (cannot befriend self, missing user_id/username, etc.)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Request rejected (blocked pair or privacy policy)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Already friends or a request is already pending for the user pair (including concurrent mirrored requests)
           content:
             application/json:
               schema:
@@ -9743,6 +10925,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessMessage'
+        '404':
+          description: Pending friend request not found for the authenticated addressee (including if it was withdrawn, already answered, or blocked concurrently)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /friends/requests:
     get:
       tags:
@@ -9832,11 +11020,13 @@ paths:
 
         desktop binary. Authenticated by a GitHub Actions OIDC ID token in the Authorization
 
-        Bearer header (verified in-handler — NOT a user JWT); only tokens minted by
+        Bearer header (capped at 16 KiB, verified in-handler — NOT a user JWT); only tokens minted by
 
-        build-desktop.yml are accepted. Re-publishing the same version+platform with the
+        build-desktop.yml are accepted. Request body is capped at 16 KiB. Re-publishing the same
 
-        same hash is an idempotent upsert (201).
+        version+platform with the same hash is an idempotent upsert (201).
+
+        Rate limit: 20 requests per minute (per IP, fail-closed).
 
         '
       operationId: publishBinaryAttestation
@@ -9864,14 +11054,14 @@ paths:
                 - version
                 - platform
         '400':
-          description: Malformed body, invalid platform, or cert_hash not matching sha256:<64 lowercase
+          description: Malformed body, invalid version, invalid platform, or cert_hash not matching sha256:<64 lowercase
             hex>
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '401':
-          description: Missing bearer token or OIDC verification failed
+          description: Missing or oversized bearer token, or OIDC verification failed
           content:
             application/json:
               schema:
@@ -9883,8 +11073,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body exceeds 16 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Per-IP rate limit exceeded (20 requests per minute)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: OIDC verifier unavailable — publish endpoint disabled
+          description: OIDC verifier or rate limiter (Redis) unavailable — publish endpoint disabled
           content:
             application/json:
               schema:
@@ -9898,11 +11100,13 @@ paths:
 
         bundle. Authenticated by a GitHub Actions OIDC ID token in the Authorization Bearer
 
-        header (verified in-handler against workflow ref, audience, and subject — NOT a user
+        header (capped at 16 KiB, verified in-handler against workflow ref, audience, and subject — NOT a user
 
-        JWT); only tokens minted by main-cd.yml are accepted. Re-publishing the same
+        JWT); only tokens minted by main-cd.yml are accepted. Request body is capped at 16 KiB.
 
-        spa_version with the same hash is an idempotent upsert (201).
+        Re-publishing the same spa_version with the same hash is an idempotent upsert (201).
+
+        Rate limit: 20 requests per minute (per IP, fail-closed).
 
         '
       operationId: publishSpaAttestation
@@ -9927,13 +11131,13 @@ paths:
                 required:
                 - spa_version
         '400':
-          description: Malformed body or html_hash not matching sha256:<64 lowercase hex>
+          description: Malformed body, invalid spa_version, or html_hash not matching sha256:<64 lowercase hex>
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '401':
-          description: Missing bearer token or OIDC verification failed
+          description: Missing or oversized bearer token, or OIDC verification failed
           content:
             application/json:
               schema:
@@ -9944,8 +11148,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body exceeds 16 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Per-IP rate limit exceeded (20 requests per minute)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: OIDC verifier unavailable — publish endpoint disabled
+          description: OIDC verifier or rate limiter (Redis) unavailable — publish endpoint disabled
           content:
             application/json:
               schema:
@@ -10030,7 +11246,9 @@ paths:
           type: string
       responses:
         '200':
-          description: Invite info
+          description: >-
+            Invite info. For revoked, expired, or exhausted invites the endpoint returns
+            `200 {"valid": false}` without server metadata (after any directory NSFW gate).
           content:
             application/json:
               schema:
@@ -10734,10 +11952,15 @@ paths:
                 type: string
                 enum: [attachment-v4]
             X-File-Uploader-ID:
-              description: Candidate uploader UUID from media metadata; never authenticated AAD by itself.
+              description: Candidate uploader UUID. Omitted for a departed legacy uploader. Never authenticated AAD by itself.
               schema:
                 type: string
                 format: uuid
+            X-File-Uploader-Display:
+              description: Neutral attribution for a departed uploader. Never use it for verification.
+              schema:
+                type: string
+                enum: ["Deleted account"]
             X-File-Scope:
               description: Candidate scope kind from the tier-2 media row.
               schema:
@@ -10811,6 +12034,12 @@ paths:
           type: string
           format: uuid
         description: User UUID
+      - name: If-None-Match
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional opaque ETag from a prior response for conditional revalidation (returns 304 when matched after admission checks)
       responses:
         '200':
           description: Avatar image stream (content type from storage)
@@ -10819,11 +12048,26 @@ paths:
               description: no-store
               schema:
                 type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
           content:
             image/*:
               schema:
                 type: string
                 format: binary
+        '304':
+          description: Avatar unchanged (matches If-None-Match after admission checks)
+          headers:
+            Cache-Control:
+              description: no-store
+              schema:
+                type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
         '400':
           description: Invalid user ID (not a UUID)
           content:
@@ -10871,6 +12115,12 @@ paths:
           type: string
           format: uuid
         description: User UUID
+      - name: If-None-Match
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional opaque ETag from a prior response for conditional revalidation (returns 304 when matched after admission checks)
       responses:
         '200':
           description: Banner image stream (content type from storage)
@@ -10879,11 +12129,26 @@ paths:
               description: no-store
               schema:
                 type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
           content:
             image/*:
               schema:
                 type: string
                 format: binary
+        '304':
+          description: Banner unchanged (matches If-None-Match after admission checks)
+          headers:
+            Cache-Control:
+              description: no-store
+              schema:
+                type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
         '400':
           description: Invalid user ID (not a UUID)
           content:
@@ -10945,6 +12210,12 @@ paths:
           type: string
           format: uuid
         description: DM conversation UUID
+      - name: If-None-Match
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional opaque ETag from a prior response for conditional revalidation (returns 304 when matched after participant lock and transaction commit)
       responses:
         '200':
           description: 'Complete group DM icon bytes (content type from storage)'
@@ -10955,11 +12226,28 @@ paths:
                 type: string
                 enum:
                 - private, no-store
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
           content:
             image/*:
               schema:
                 type: string
                 format: binary
+        '304':
+          description: 'Group DM icon unchanged (matches If-None-Match after participant lock and transaction commit)'
+          headers:
+            Cache-Control:
+              description: Applies to every matched DM-icon GET response
+              schema:
+                type: string
+                enum:
+                - private, no-store
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
         '400':
           description: 'Invalid conversation ID or an existing global request-header rejection'
           headers:
@@ -11173,6 +12461,12 @@ paths:
           type: string
           format: uuid
         description: Server UUID
+      - name: If-None-Match
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional opaque ETag from a prior response for conditional revalidation (returns 304 when matched)
       responses:
         '200':
           description: Server banner image stream (content type from storage)
@@ -11181,11 +12475,26 @@ paths:
               description: public, max-age=3600, must-revalidate
               schema:
                 type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
           content:
             image/*:
               schema:
                 type: string
                 format: binary
+        '304':
+          description: Server banner unchanged (matches If-None-Match)
+          headers:
+            Cache-Control:
+              description: public, max-age=3600, must-revalidate
+              schema:
+                type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
         '400':
           description: Invalid server ID (not a UUID)
           content:
@@ -11293,6 +12602,12 @@ paths:
           type: string
           format: uuid
         description: Server UUID
+      - name: If-None-Match
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional opaque ETag from a prior response for conditional revalidation (returns 304 when matched)
       responses:
         '200':
           description: Server icon image stream (content type from storage)
@@ -11301,11 +12616,26 @@ paths:
               description: public, max-age=3600, must-revalidate
               schema:
                 type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
           content:
             image/*:
               schema:
                 type: string
                 format: binary
+        '304':
+          description: Server icon unchanged (matches If-None-Match)
+          headers:
+            Cache-Control:
+              description: public, max-age=3600, must-revalidate
+              schema:
+                type: string
+            ETag:
+              description: Opaque strong entity tag derived from the storage key and backend version
+              schema:
+                type: string
         '400':
           description: Invalid server ID (not a UUID)
           content:
@@ -12426,7 +13756,7 @@ paths:
                   message:
                     $ref: '#/components/schemas/Message'
         '400':
-          description: Invalid request body, ciphertext, or key_version.
+          description: Invalid request body, ciphertext, key_version, or step-up fields (for example `current_password` or a field over 256 characters).
             A key_version above the channel's newest issued epoch is refused with
             code epoch_unissued, and current_epoch names that epoch.
           content:
@@ -12442,11 +13772,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Not the message author, missing PermManageOwnMessages, or a server-authored row (type other than `user`) that is never editable
+          description: "Not the message author, missing PermManageOwnMessages, a server-authored row (type other than `user`) that is never editable, or soft-lock step-up refusal (`delete_rate_limited: true`) for an edit past the grace window"
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                anyOf:
+                - $ref: '#/components/schemas/Error'
+                - $ref: '#/components/schemas/DeleteRateLimitedError'
         '404':
           description: Message not found
           content:
@@ -12477,6 +13809,10 @@ paths:
                   channel_id:
                     type: string
                     format: uuid
+        '429':
+          $ref: '#/components/responses/DeleteRateOrBudgetLimited'
+        '503':
+          $ref: '#/components/responses/DeleteSoftLockUnavailable'
     delete:
       tags:
       - Messages
@@ -12732,6 +14068,13 @@ paths:
           type: string
           format: uuid
         description: Message UUID
+      - name: reaction_summary
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [v1]
+        description: '`v1` returns the bounded identity-only reaction summary; omit for the legacy summary.'
       requestBody:
         required: true
         content:
@@ -12759,7 +14102,15 @@ paths:
                     - added
                     - removed
                   reaction:
-                    $ref: '#/components/schemas/ReactionSummary'
+                    oneOf:
+                    - $ref: '#/components/schemas/ReactionSummary'
+                    - $ref: '#/components/schemas/ReactionSummaryV1'
+        '409':
+          description: Adding a different emoji would exceed the enabled 20-symbol limit. Reacting with an existing emoji or removing a reaction remains available.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionLimitError'
         '400':
           description: Invalid message ID, request body, or emoji
           content:
@@ -12803,7 +14154,19 @@ paths:
       - Messages
       summary: Get message reactions
       description: 'All reactions for a server-channel or DM message, grouped by emoji. Server-channel
-        messages require Read Message History; DM messages require the caller to be a current participant.
+        messages require both the channel''s view permission and Read Message History; DM messages require the caller to be a current participant.
+
+        A negotiated summary (`page=v1` without `view`) contains at most 20 deterministic emoji
+        identities and only `emoji`, exact `count`, `me`, and custom-emoji metadata:
+        it never embeds reactor names or IDs. The unchanged legacy summary may still
+        include its existing inline `users`. To inspect reactors for one identity, negotiate
+        `page=v1&view=users&emoji=...`; that reactor view accepts `limit` 1–100
+        and defaults to 50. The emoji-identity summary accepts `limit` 1–20 and
+        defaults to 20. Both use an opaque, scope-bound `cursor`. The people page returns
+        `users` plus `next_cursor`. A stored emoji token may
+        contain up to 64 Unicode code points; the 20 limit is the number of distinct
+        identities emitted in a summary. The legacy request has no `page` or `view`
+        parameters and preserves its existing response shape.
 
         Rate limit: 30 requests per minute.
 
@@ -12819,22 +14182,69 @@ paths:
           type: string
           format: uuid
         description: Message UUID
+      - $ref: '#/components/parameters/CollectionPage'
+      - name: view
+        in: query
+        schema:
+          type: string
+          enum: [users]
+        description: Required with `page=v1` when listing reactors for `emoji`.
+      - name: emoji
+        in: query
+        schema:
+          type: string
+          maxLength: 64
+        description: Exact stored reaction identity (up to 64 Unicode code points) for `view=users`; required only for that view.
+      - $ref: '#/components/parameters/ReactionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
-          description: Reactions grouped by emoji
+          description: Reactions grouped by emoji or negotiated reactors
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  reactions:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/ReactionSummary'
+                oneOf:
+                - type: object
+                  required: [reactions]
+                  not:
+                    required: [next_cursor]
+                  properties:
+                    reactions:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/ReactionSummary'
+                - type: object
+                  required: [reactions, next_cursor]
+                  properties:
+                    reactions:
+                      type: array
+                      maxItems: 20
+                      items:
+                        $ref: '#/components/schemas/ReactionSummaryV1'
+                    next_cursor:
+                      $ref: '#/components/schemas/CollectionNextCursor'
+                - type: object
+                  required: [users, next_cursor]
+                  properties:
+                    users:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/ReactionUser'
+                    next_cursor:
+                      $ref: '#/components/schemas/CollectionNextCursor'
+              examples:
+                negotiatedSummary:
+                  value:
+                    reactions: [{emoji: "👍", count: 3, me: true}]
+                    next_cursor: null
+                reactors:
+                  value:
+                    users: [{user_id: "00000000-0000-0000-0000-000000000000", username: "sam"}]
+                    next_cursor: null
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Not a member of the channel's server or insufficient permissions
+          description: Not a member of the channel's server, or missing view permission or read-history permission on the channel
           content:
             application/json:
               schema:
@@ -12972,6 +14382,125 @@ paths:
           $ref: '#/components/responses/StepUpAttemptsExhausted'
         '503':
           $ref: '#/components/responses/StepUpBudgetUnavailable'
+  /auth/passkey/begin:
+    post:
+      tags:
+      - Auth
+      summary: Begin discoverable passkey login
+      security: []
+      responses:
+        '200':
+          description: WebAuthn request options and challenge_id
+  /auth/passkey/finish:
+    post:
+      tags:
+      - Auth
+      summary: Finish discoverable passkey login and mint passkey_token
+      security: []
+      responses:
+        '200':
+          description: Single-use passkey_token and resolved user email/username
+  /auth/backup-email/remove/begin:
+    post:
+      tags:
+      - Auth
+      summary: Request sessionless removal of a verified backup email
+      security: []
+      responses:
+        '200':
+          description: Removal request accepted (generic response)
+  /auth/backup-email/remove/confirm:
+    post:
+      tags:
+      - Auth
+      summary: Confirm sessionless removal of a verified backup email
+      security: []
+      responses:
+        '200':
+          description: Backup email removed
+  /users/me/email/begin:
+    post:
+      tags:
+      - Users
+      summary: Begin primary email change (requires step-up)
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Verification code sent to new primary email
+  /users/me/email/confirm:
+    post:
+      tags:
+      - Users
+      summary: Confirm primary email change and rotate credential epoch
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Primary email updated
+  /mfa/backup-emails:
+    get:
+      tags:
+      - MFA
+      summary: List verified and pending backup emails
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: List of backup email records
+    post:
+      tags:
+      - MFA
+      summary: Add a backup email and send verification code
+      security:
+      - BearerAuth: []
+      responses:
+        '201':
+          description: Pending backup email created
+  /mfa/backup-emails/{id}/verify:
+    post:
+      tags:
+      - MFA
+      summary: Verify a backup email with its 6-digit code
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Backup email verified
+  /mfa/backup-emails/{id}:
+    delete:
+      tags:
+      - MFA
+      summary: Delete a backup email
+      security:
+      - BearerAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Backup email deleted
+  /mfa/email-target:
+    put:
+      tags:
+      - MFA
+      summary: Select primary or verified backup email as Email MFA target
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Email MFA target updated
   /mfa/backup-email:
     get:
       tags:
@@ -14925,7 +16454,9 @@ paths:
 
         Does NOT activate MFA yet — call /mfa/totp/confirm-setup afterwards.
 
-        5 failed attempts trigger a 15-minute lockout.
+        5 attempts are allowed per 5-minute fixed window; 5 failed attempts trigger a 15-minute lockout.
+
+        Redis and database dependency checks fail closed before evaluating any code. Once the verified state commits, post-commit attempt-counter cleanup and setup-session recording are best-effort and still return `200` with the issued backup codes; if setup-session recording fails, `/mfa/totp/confirm-setup` keeps the pre-MFA refresh challenge.
 
         Once the change commits, every connected client of the account receives
         a `permissions_changed` WebSocket event (`data` is `{}`). It is the same
@@ -14977,13 +16508,31 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: TOTP is already verified
+          description: TOTP is already verified, or setup was restarted with a newer secret after the code was checked
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '429':
-          description: Too many failed attempts — setup is locked for 15 minutes
+          description: Too many failed attempts — setup is locked for 15 minutes, the 5-minute attempt window is exhausted, or the 5/minute user rate limit was exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Dependency failure (fail-closed) — lockout check, attempt reservation, threshold lockout write, secret read/decryption, backup-code generation, or verified-state persistence failed. No code is evaluated when the lockout or attempt counter is unreachable; if a threshold lockout write fails, the attempt counter remains at the limit for its window.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Backup-code hashing is temporarily busy; no state was persisted and the attempt charge was refunded. Retry after Retry-After.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              schema:
+                type: integer
+                example: 1
           content:
             application/json:
               schema:
@@ -15182,7 +16731,8 @@ paths:
       tags:
       - MFA
       summary: Delete a WebAuthn credential
-      description: 'Removes a registered security key. Requires password confirmation.
+      description: 'Removes a registered security key. Requires fresh password confirmation
+        and a valid enrolled MFA proof when MFA is enabled.
 
         Returns the remaining credential IDs so the client can update the authenticator.
 
@@ -15216,6 +16766,9 @@ paths:
               properties:
                 password:
                   type: string
+                mfa_code:
+                  type: string
+                  description: Current enrolled MFA factor proof (TOTP, backup code, or inline WebAuthn token), required when MFA is enabled.
       responses:
         '200':
           description: Credential deleted
@@ -15238,12 +16791,14 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '403':
           description: >-
-            Wrong password. The body is the step-up seam's exact refusal,
-            `Invalid password`, which clients match to mark the password field.
+            Fresh step-up refused: wrong password (`Invalid password`), missing
+            or invalid MFA proof (`mfa_required` / `Invalid MFA code`), or
+            step-up required. The body follows the step-up seam's refusal shape
+            so clients know which factor to prompt for.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/StepUpError'
         '404':
           description: Credential not found
           content:
@@ -15272,6 +16827,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/StepUpAttemptsExhausted'
+        '503':
+          $ref: '#/components/responses/StepUpBudgetUnavailable'
         '500':
           description: The credential could not be deleted, or the account MFA flags could not be updated. The delete and the flags write are one transaction, so nothing changed; it is safe to retry.
           content:
@@ -15317,7 +16876,8 @@ paths:
                   enum:
                   - hardware
                   - platform
-                  description: 'Authenticator attachment (default: hardware)'
+                  - passkey
+                  description: 'Authenticator attachment or passkey role (default: hardware)'
       responses:
         '200':
           description: WebAuthn credential creation options (CredentialCreation)
@@ -15481,8 +17041,12 @@ paths:
                   - ownership.transfer_confirm
                   - dm.purge
                   - dm.clear
+                  - dm.expiration
+                  - dm.group_delete
                   - dm.message_delete
+                  - dm.message_edit
                   - messages.delete
+                  - messages.edit
                   - messages.channel_purge
                   - messages.server_purge
                   - servers.mfa_enforcement_disable
@@ -15982,6 +17546,247 @@ paths:
               schema:
                 type: object
                 description: Rate-limit or step-up budget refusal; Retry-After may be set.
+  /privacy/erase-account/v2/preview:
+    get:
+      tags:
+      - Privacy
+      summary: Preview explicit account-erasure history choices
+      operationId: previewAccountErasureHistory
+      description: >-
+        Proposed v2 contract. Read-only and authenticated. This route is not
+        enabled in the current release; clients must require an explicit, complete
+        accountErasureHistory capability before calling it.
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Short-lived, privacy-safe impact preview
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryPreview'
+        '400':
+          $ref: '#/components/responses/ErasureHistoryInvalid'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/prepare:
+    post:
+      tags:
+      - Privacy
+      summary: Prepare an explicit account-erasure decision
+      operationId: prepareAccountErasureHistory
+      description: >-
+        Proposed v2 contract. Preparation validates a preview and creates no
+        destructive authority. The route remains disabled in this release.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ErasureHistoryPrepareRequest'
+            examples:
+              keep:
+                summary: Keep eligible history with no private retirements
+                value:
+                  preview_id: "from-preview"
+                  revision: "from-preview"
+                  capability_version: "2"
+                  disclosure_version: "from-preview"
+                  history_action: keep_eligible
+                  operation_nonce: "84c641ac-0662-4af9-9f52-49b014d77206"
+                  context_decisions: []
+              purge:
+                summary: Purge authored history with separate approval for a personal DM
+                value:
+                  preview_id: "from-preview"
+                  revision: "from-preview"
+                  capability_version: "2"
+                  disclosure_version: "from-preview"
+                  history_action: purge_authored
+                  operation_nonce: "f2d57e1c-7940-4f3b-9547-19e28be8d9b2"
+                  context_decisions:
+                  - context_id: "dfea1819-0e3a-4cd7-ac61-8cdd077a1c34"
+                    revision: "from-context-effect"
+                    approve_retirement: true
+      responses:
+        '200':
+          description: Review the exact choice and retain the first response receipt
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryReview'
+        '400':
+          $ref: '#/components/responses/ErasureHistoryInvalid'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/review:
+    get:
+      tags:
+      - Privacy
+      summary: Review a prepared account-erasure decision
+      operationId: reviewAccountErasureHistory
+      description: >-
+        Proposed v2 contract. Returns only the authenticated owner's immutable
+        recap and readiness; it has no confirmation side effect and is disabled now.
+      security:
+      - BearerAuth: []
+      responses:
+        '200':
+          description: Bound operation review
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryReview'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/cancel:
+    post:
+      tags:
+      - Privacy
+      summary: Cancel an unadmitted account-erasure decision
+      operationId: cancelAccountErasureHistory
+      description: >-
+        Proposed disabled v2 contract. Cancels only the matching authenticated
+        owner's unadmitted operation. A winning admission cannot be cancelled.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operation_id]
+              properties:
+                operation_id:
+                  type: string
+                  format: uuid
+            example: {operation_id: "00000000-0000-0000-0000-000000000001"}
+      responses:
+        '204':
+          description: Pending decision and continuation invalidated
+        '400':
+          $ref: '#/components/responses/ErasureHistoryInvalid'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/confirm:
+    post:
+      tags:
+      - Privacy
+      summary: Confirm an explicit account-erasure decision
+      operationId: confirmAccountErasureHistory
+      description: >-
+        Proposed disabled v2 contract. Requires a ready review, matching decision,
+        fresh password proof, and required MFA or email continuation proof.
+        An interrupted response or HTTP 503 can follow a committed change.
+        For example, email delivery can fail after the service records
+        email_confirmation_required. Check status with the original receipt
+        before any retry. Never switch actions or retry against the legacy route.
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ErasureHistoryConfirmRequest'
+            example:
+              operation_id: "00000000-0000-0000-0000-000000000001"
+              operation_nonce: "fc5f2823-f504-42e0-b967-ba5761804105"
+              history_action: keep_eligible
+              review_revision: "review-v1"
+              context_decisions: []
+              password: "current-password"
+      responses:
+        '204':
+          description: Account and active content effects completed
+        '202':
+          description: Email continuation required or erasure has committed and is in progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryResult'
+        '400':
+          $ref: '#/components/responses/ErasureHistoryInvalid'
+        '401':
+          $ref: '#/components/responses/ErasureHistoryUnauthorized'
+        '409':
+          $ref: '#/components/responses/ErasureHistoryConflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
+  /privacy/erase-account/v2/status:
+    post:
+      tags:
+      - Privacy
+      summary: Read minimal account-erasure status with a receipt
+      operationId: statusAccountErasureHistory
+      description: >-
+        Proposed disabled v2 contract. This route has no bearer authentication:
+        the receipt is its sole authority and grants only minimal status after logout.
+        Invalid, missing, cancelled and expired receipts all return HTTP 401.
+        An unknown outcome after a transport error requires a status check.
+        The receipt grants no authority to cancel or confirm.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ErasureHistoryStatusRequest'
+            example:
+              operation_id: "00000000-0000-0000-0000-000000000001"
+              status_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      responses:
+        '200':
+          description: Minimal status with no identity, content, hold, or login data
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureHistoryResult'
+        '401':
+          description: Non-enumerating refusal (`status_receipt_invalid`)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error_code]
+                properties:
+                  error_code:
+                    type: string
+                    enum: [status_receipt_invalid]
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ErasureHistoryUnavailable'
   /servers:
     get:
       tags:
@@ -16041,12 +17846,13 @@ paths:
                     example: owner
         '400':
           description: >-
-            Validation error. Includes an inline `icon_url` or `banner_url` that is over the size
-            limit, is not a base64 `data:image/` URL declaring PNG, JPEG, GIF or WebP, or whose
-            bytes are not one of those formats. Animation is detected from the decoded bytes, not
-            the declared MIME type, and an image the server cannot classify is refused. An inline
-            image whose dimensions cannot be read, or that is over 10,000 px per side or 50
-            megapixels, is refused too.
+            Validation error. Server names are trimmed and must be 3–100 valid UTF-8 characters
+            with no Unicode control characters or line/paragraph separators. Includes an inline
+            `icon_url` or `banner_url` that is over the size limit, is not a base64 `data:image/`
+            URL declaring PNG, JPEG, GIF or WebP, or whose bytes are not one of those formats.
+            Animation is detected from the decoded bytes, not the declared MIME type, and an image
+            the server cannot classify is refused. An inline image whose dimensions cannot be read,
+            or that is over 10,000 px per side or 50 megapixels, is refused too.
           content:
             application/json:
               schema:
@@ -16376,8 +18182,10 @@ paths:
                 - $ref: '#/components/schemas/Error'
         '400':
           description: >-
-            Invalid server ID, an unreadable or invalid request body (including an `mfa_code` over
-            256 characters), an invalid `icon_url` or `banner_url`, an inline `data:image/` icon
+            Invalid server ID, an unreadable or invalid request body (including a server name that
+            contains Unicode control characters or line/paragraph separators, is not valid UTF-8,
+            or is outside 3–100 characters after trimming, or an `mfa_code` over 256 characters),
+            an invalid `icon_url` or `banner_url`, an inline `data:image/` icon
             or banner that is over the size limit, is not a base64 URL declaring PNG, JPEG, GIF or
             WebP, or whose bytes are not one of those formats (#3856), or an invalid `server_tag`
             (`code`: `invalid_server_tag`, `invalid_server_tag_text`, `server_tag_reserved`,
@@ -16873,6 +18681,9 @@ paths:
                     type: boolean
                   can_setup_subscription:
                     type: boolean
+                    description: >-
+                      False while a live subscription blocks checkout. A bundle boost assigned
+                      by a member other than the owner or the caller does not block it.
                   subscription:
                     type: object
                     nullable: true
@@ -16927,7 +18738,9 @@ paths:
         the server owner or a member with `manage_subscription` when
         `allow_role_subscription_management` is enabled (always-fresh dangerous-action MFA
         required when enforced). Rejects with `409 active_subscription_exists` if a live
-        subscription already exists. Mach 1 receives Founders-50 and a 30-day trial on the
+        subscription already exists. A bundle boost assigned by another member does not count,
+        unless that member owns the server: the boost ends, with no cooldown, once the paid
+        subscription is active. Mach 1 receives Founders-50 and a 30-day trial on the
         server's first Stripe subscription; Mach 2 and Mach 3 use standard pricing only.
         Rate limited to 5 requests per 10 minutes per user.
       operationId: createServerCheckoutSession
@@ -18426,7 +20239,12 @@ paths:
       summary: Get server audit log
       description: 'Get paginated audit log entries for a server, newest first.
 
-        Requires the View Audit Log permission.
+        Requires the View Audit Log permission. `page=v1` opts into a sealed cursor
+        page (`limit` 1–100) bound to the caller, server and route. Its response adds
+        `next_cursor` and is capped at 256 KiB; a large metadata value is omitted as
+        `metadata_deferred: true`, while an overlong `metadata.reason` is shortened to
+        512 characters and marked `reason_truncated: true`. Existing `limit`/`offset`
+        requests without `page=v1` keep the legacy response.
 
         Rate limit: 30 requests per minute.
 
@@ -18436,6 +20254,8 @@ paths:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionCursor'
       - name: limit
         in: query
         required: false
@@ -18469,6 +20289,8 @@ paths:
                     type: integer
                   offset:
                     type: integer
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -18484,6 +20306,12 @@ paths:
       summary: List banned members
       description: 'List all banned users for a server. Requires the Ban Members permission.
 
+        `page=v1` opts into a cursor page with `limit` 1–100 and a sealed cursor
+        bound to the caller, server and route. The negotiated object is `{bans,
+        next_cursor}` and is capped at 256 KiB. A reason longer than 512 characters
+        is shortened and marked `reason_truncated: true`. No active-ban quota is
+        imposed. Without `page=v1`, the legacy bare array remains.
+
         Rate limit: 10 requests per minute.
 
         '
@@ -18492,15 +20320,20 @@ paths:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Ban list
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/BannedMember'
+                oneOf:
+                - type: array
+                  items:
+                    $ref: '#/components/schemas/BannedMember'
+                - $ref: '#/components/schemas/BannedMemberPage'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -18625,8 +20458,14 @@ paths:
                 $ref: '#/components/schemas/SuccessMessage'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Session credential epoch revoked or mismatched during the in-transaction re-check
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Insufficient permissions
+          description: Insufficient permissions (including revocation observed under the transaction lock)
           content:
             application/json:
               schema:
@@ -18642,7 +20481,10 @@ paths:
       tags:
       - ChannelGroups
       summary: List channel groups
-      description: 'Get all channel groups for a server, ordered by position.
+      description: 'Get all channel groups for a server, ordered by position. `page=v1` negotiates
+        the bounded cursor response (`limit` 1–100); only that response includes `next_cursor`
+        and `order_revision`, the opaque current ordering revision required for an atomic reorder.
+        Without `page=v1`, the legacy `{channel_groups: [...]}` response remains unchanged.
 
         Rate limit: 30 requests per minute (user-based).
 
@@ -18651,18 +20493,37 @@ paths:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Channel groups list
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  groups:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/ChannelGroup'
+                oneOf:
+                - type: object
+                  required: [channel_groups]
+                  not:
+                    required: [next_cursor]
+                  properties:
+                    channel_groups:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/ChannelGroup'
+                - type: object
+                  required: [channel_groups, next_cursor, order_revision]
+                  properties:
+                    channel_groups:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/ChannelGroup'
+                    next_cursor:
+                      $ref: '#/components/schemas/CollectionNextCursor'
+                    order_revision:
+                      type: string
+                      description: Opaque revision for a subsequent group reorder.
         '400':
           $ref: '#/components/responses/BadRequest'
     post:
@@ -18689,7 +20550,7 @@ paths:
               properties:
                 name:
                   type: string
-                  minLength: 3
+                  minLength: 1
                   maxLength: 100
       responses:
         '201':
@@ -18697,7 +20558,17 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ChannelGroup'
+                type: object
+                required: [channel_group]
+                properties:
+                  channel_group:
+                    $ref: '#/components/schemas/ChannelGroup'
+        '409':
+          description: A new channel group would exceed the enabled 500-group limit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionLimitError'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -18717,7 +20588,10 @@ paths:
       tags:
       - ChannelGroups
       summary: Update a channel group
-      description: 'Rename a channel group. Requires owner or admin role.
+      description: 'Rename a channel group, or atomically move it when `destination_rank` and
+        `order_revision` are supplied. A reorder request requires both fields and must not
+        send legacy `position`; `order_revision` prevents a stale client from moving against
+        a changed order. Requires owner or admin role.
 
         Rate limit: 10 requests per minute (user-based).
 
@@ -18738,20 +20612,53 @@ paths:
           application/json:
             schema:
               type: object
-              required:
-              - name
               properties:
                 name:
                   type: string
-                  minLength: 3
-                  maxLength: 100
+                position:
+                  type: integer
+                  minimum: 0
+                  maximum: 499
+                  description: Legacy absolute position. When enforcement is active it must also be a current rank.
+                destination_rank:
+                  type: integer
+                  minimum: 0
+                  maximum: 499
+                  description: Zero-based destination in the current ordered list.
+                order_revision:
+                  type: string
+                  minLength: 1
+                  description: Revision from the group list or first channel page.
+              oneOf:
+              - required: [destination_rank, order_revision]
+                not:
+                  required: [position]
+              - not:
+                  anyOf:
+                  - required: [destination_rank]
+                  - required: [order_revision]
       responses:
         '200':
-          description: Channel group updated
+          description: Updated channel group. An atomic move also returns the resulting order revision.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ChannelGroup'
+                type: object
+                required: [channel_group]
+                properties:
+                  channel_group:
+                    $ref: '#/components/schemas/ChannelGroup'
+                  order_revision:
+                    type: string
+                    description: Present only for destination_rank moves.
+        '409':
+          description: The order changed or the group list needs reduction before it can be moved. Refresh the order before retrying.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/CollectionLimitError'
+                - $ref: '#/components/schemas/Error'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -18805,11 +20712,20 @@ paths:
       tags:
       - Channels
       summary: List channels in a server
-      description: 'Rate limit: 30 requests per minute.'
+      description: >-
+        Legacy requests include channels and groups. With page=v1, the initial response
+        includes the first channel_groups page, channel_groups_next_cursor for the group
+        route and channel_groups_order_revision. Follow next_cursor to page only channels.
+        Subsequent channel pages omit all group fields. Channel page boundaries and look-ahead
+        are determined only from channels the caller may view. Hidden channels do not create
+        an empty page or an additional continuation. Rate limit is 30 requests per minute.
       security:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      - $ref: '#/components/parameters/CollectionPage'
+      - $ref: '#/components/parameters/CollectionLimit'
+      - $ref: '#/components/parameters/CollectionCursor'
       responses:
         '200':
           description: Channel list
@@ -18817,11 +20733,22 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [channels]
                 properties:
                   channels:
                     type: array
                     items:
                       $ref: '#/components/schemas/Channel'
+                  next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
+                  channel_groups:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ChannelGroup'
+                  channel_groups_next_cursor:
+                    $ref: '#/components/schemas/CollectionNextCursor'
+                  channel_groups_order_revision:
+                    type: string
         '400':
           $ref: '#/components/responses/BadRequest'
   /servers/{id}/channels/reorder:
@@ -18945,8 +20872,14 @@ paths:
                     $ref: '#/components/schemas/ServerInvite'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Session credential epoch revoked or mismatched during the in-transaction re-check
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '403':
-          description: Insufficient permissions
+          description: Insufficient permissions (including revocation observed under the transaction lock)
           content:
             application/json:
               schema:
@@ -19388,15 +21321,47 @@ paths:
                       $ref: '#/components/schemas/MemberWithUser'
         '400':
           $ref: '#/components/responses/BadRequest'
+  /servers/{id}/member-management:
+    get:
+      tags:
+      - Members
+      summary: Read private member-management metadata
+      description: >-
+        Returns member lifecycle metadata for authorized server managers. The response is private
+        and must not be stored. Activity metadata remains available when pruning is unavailable.
+        Rate limit: 30 requests per minute.
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      responses:
+        '200':
+          description: Private member-management metadata
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberManagementResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /servers/{id}/member-prune/preview:
     post:
       tags:
       - Members
-      summary: Add a member to a server
-      description: 'Add a user to the server. Requires owner or admin role.
-
-        Rate limit: 10 requests per minute.
-
-        '
+      summary: Preview an inactive-member prune
+      description: >-
+        Creates a session-bound five-minute preview for one activity basis and period. Only the
+        listed candidates may be confirmed and each confirmation accepts at most 25 users.
       security:
       - BearerAuth: []
       parameters:
@@ -19406,31 +21371,143 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/AddMemberRequest'
+              $ref: '#/components/schemas/MemberPrunePreviewRequest'
       responses:
-        '201':
-          description: Member added
+        '200':
+          description: Prune preview
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: private, no-store
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  member:
-                    $ref: '#/components/schemas/ServerMember'
+                $ref: '#/components/schemas/MemberPrunePreview'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '403':
-          description: Insufficient permissions
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Preview service unavailable
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: User is already a member
+          description: Activity coverage changed or does not cover the selected period
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '429':
+          description: Member removal rate limit reached
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /servers/{id}/member-prune/confirm:
+    post:
+      tags:
+      - Members
+      summary: Confirm a previewed member prune
+      description: >-
+        Confirms up to 25 unique candidates from a live preview bound to the current session.
+        Read the receipt or its status endpoint until no result remains unconfirmed.
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberPruneConfirmRequest'
+      responses:
+        '200':
+          description: Prune receipt
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPruneReceipt'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Preview unavailable or expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Preview changed or activity coverage changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Member removal rate limit reached
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /servers/{id}/member-prune/{preview_id}:
+    get:
+      tags:
+      - Members
+      summary: Read a member-prune receipt
+      description: Returns a receipt for the caller and session that created the preview.
+      security:
+      - BearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/ServerId'
+      - name: preview_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Prune receipt
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPruneReceipt'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Preview unavailable or expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /servers/{id}/member-public-keys:
     get:
       tags:
@@ -19619,11 +21696,9 @@ paths:
 
         their own highest position, and only roles whose permissions are a subset of their own.
 
-        The role''s channel overrides count too: on every channel where one of the role''s overrides
-
-        allows bits, the actor must hold those bits on that channel, or the request gets the same
-
-        403 `{"error": "Cannot grant permissions you do not have"}`. An Administrator is exempt from
+        The role''s channel and category overrides count too: on every channel or category where one
+        of the role''s overrides allows bits, the actor must hold those bits, or the request gets
+        the same 403 `{"error": "Cannot grant permissions you do not have"}`. An Administrator is exempt from
 
         both subset checks only while their MFA-masked permissions still carry Administrator.
 
@@ -19670,7 +21745,7 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: Insufficient permissions, role position at/above the actor's own, or permission
-            escalation at server level or on any channel the role's overrides allow bits on
+            escalation at server level or on any channel or category override the role allows bits on
           content:
             application/json:
               schema:
@@ -19688,7 +21763,9 @@ paths:
       summary: Unassign a role from a member
       description: 'Remove a role assignment from a member. Requires the Manage Role Assignments permission;
 
-        default roles cannot be unassigned, hierarchy checks apply for non-owners.
+        default roles cannot be unassigned, hierarchy checks apply for non-owners, and removing a role
+        that lifts channel or category DENY overrides whose bits the caller lacks returns 403.
+        On MFA-enforcing servers, dangerous-action step-up/enrollment checks apply as on role deletion.
 
         Rate limit: 5 requests per minute.
 
@@ -19720,7 +21797,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Insufficient permissions, default role, or hierarchy violation
+          description: Insufficient permissions, default role, hierarchy violation, lifted channel/category DENY escalation, or MFA step-up/enrollment requirement
           content:
             application/json:
               schema:
@@ -20477,7 +22554,8 @@ paths:
       description: >-
         Delete a role (cascades member assignments). Requires the Manage Roles permission;
 
-        managed and default roles cannot be deleted, hierarchy checks apply for non-owners.
+        managed and default roles cannot be deleted, hierarchy checks apply for non-owners, and
+        deleting a role that lifts channel or category DENY overrides whose bits the caller lacks returns 403.
 
         Rate limit: 5 requests per minute.
 
@@ -20789,6 +22867,8 @@ paths:
       - Servers
       summary: Confirm a pending ownership transfer
       description: 'Complete a pending ownership transfer early. Owner only.
+        Requires fresh password proof and the current enrolled MFA factor when
+        MFA is enabled, verified inside the transfer coordinator transaction.
 
         Rate limit: 3 requests per minute.
 
@@ -20798,6 +22878,21 @@ paths:
       - BearerAuth: []
       parameters:
       - $ref: '#/components/parameters/ServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - password
+              properties:
+                password:
+                  type: string
+                  format: password
+                mfa_code:
+                  type: string
+                  description: Current enrolled MFA factor proof (TOTP, backup code, or inline WebAuthn token), required when MFA is enabled.
       responses:
         '200':
           description: Ownership transferred
@@ -20821,11 +22916,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: Only the server owner can confirm the transfer
+          description: Only the server owner can confirm the transfer, or fresh step-up proof was refused (wrong password, missing or invalid MFA code).
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/StepUpError'
         '404':
           description: Server not found or no pending transfer to confirm
           content:
@@ -20838,6 +22933,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '423':
+          description: The account is locked after repeated wrong passwords (`error_code` `account_locked`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/StepUpAttemptsExhausted'
+        '503':
+          $ref: '#/components/responses/StepUpBudgetUnavailable'
   /servers/{id}/unread:
     get:
       tags:
@@ -23732,11 +25837,13 @@ paths:
       - Users
       summary: Update SSO security flags
       operationId: patchSecuritySettings
-      description: 'Flip the SSO-related security flags. Any change requires passphrase
-
-        confirmation. Disabling password login is refused (`would_lock_out`)
-
-        when no SSO identity is linked.
+      description: 'Flip the SSO-related security flags. Turning `trust_sso_security`
+        off alone is an ungated strengthening and requires no passphrase.
+        Setting `trust_sso_security: true` requires fresh `current_passphrase`
+        confirmation and `mfa_code` when MFA is enabled, verified under the user
+        row lock. Any other change requires `current_passphrase`. Supplying
+        `step_up_token` is refused (`invalid_request`). Disabling password login
+        is refused (`would_lock_out`) when no SSO identity is linked.
 
         Self-hosted instances require password login and refuse true with
         password_login_required_self_hosted, even when an SSO identity is linked.
@@ -23757,8 +25864,6 @@ paths:
           application/json:
             schema:
               type: object
-              required:
-              - current_passphrase
               properties:
                 password_login_disabled:
                   type: boolean
@@ -23766,7 +25871,10 @@ paths:
                   type: boolean
                 current_passphrase:
                   type: string
-                  description: Current account passphrase (always required)
+                  description: Current account passphrase. Required for all changes except disabling `trust_sso_security` alone.
+                mfa_code:
+                  type: string
+                  description: Current enrolled MFA factor proof (TOTP, backup code, or inline WebAuthn token), required when `trust_sso_security` is set to `true` and MFA is enabled.
       responses:
         '200':
           description: Flags updated
@@ -23778,7 +25886,7 @@ paths:
                   ok:
                     type: boolean
         '400':
-          description: Malformed body (`invalid_request`), no fields supplied (`no_fields`), or disabling
+          description: Malformed body or forbidden `step_up_token` (`invalid_request`), no fields supplied (`no_fields`), or disabling
             password would lock the user out (`would_lock_out`)
           content:
             application/json:
@@ -23791,11 +25899,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorCode'
         '403':
-          description: Self-hosted instances require password login (`password_login_required_self_hosted`)
+          description: Self-hosted instances require password login (`password_login_required_self_hosted`), or fresh step-up proof was refused when enabling `trust_sso_security`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErrorCode'
+                oneOf:
+                - $ref: '#/components/schemas/ErrorCode'
+                - $ref: '#/components/schemas/StepUpError'
+        '409':
+          description: MFA enrollment changed between the pre-transaction probe and the locked verification; retry so the factor is charged.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '423':
           description: The account is locked after repeated wrong passwords (`account_locked`). Wrong passphrases here count toward the same lockout as `/auth/login`.
           content:
@@ -23809,7 +25925,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorCode'
         '429':
-          $ref: '#/components/responses/RateLimited'
+          $ref: '#/components/responses/StepUpAttemptsExhausted'
+        '503':
+          $ref: '#/components/responses/StepUpBudgetUnavailable'
   /users/me/sso-identities:
     get:
       tags:
@@ -23857,7 +25975,10 @@ paths:
       - Users
       summary: Unlink an SSO identity
       operationId: deleteSSOIdentity
-      description: 'Unlink a provider from the authenticated user. Refuses (`would_lock_out`)
+      description: 'Unlink a provider from the authenticated user. Requires fresh
+        password proof and the current enrolled MFA factor when MFA is enabled,
+        verified under the user row lock inside the delete transaction.
+        Supplying `step_up_token` is refused (`invalid_request`). Refuses (`would_lock_out`)
 
         if removing it would leave the account with no authentication method
 
@@ -23887,6 +26008,21 @@ paths:
         schema:
           type: string
         description: SSO provider name (e.g. google, apple)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - password
+              properties:
+                password:
+                  type: string
+                  format: password
+                mfa_code:
+                  type: string
+                  description: Current enrolled MFA factor proof (TOTP, backup code, or inline WebAuthn token), required when MFA is enabled.
       responses:
         '200':
           description: Identity unlinked
@@ -23898,17 +26034,41 @@ paths:
                   ok:
                     type: boolean
         '400':
-          description: Unlinking would lock the user out (`would_lock_out`)
+          description: Malformed body or forbidden `step_up_token` (`invalid_request`), or unlinking would lock the user out (`would_lock_out`)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorCode'
+        '401':
+          description: Missing, invalid, or stale bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Fresh step-up proof was refused (wrong password, missing or invalid MFA code).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StepUpError'
         '404':
           description: User not found (`user_not_found`) or provider not linked (`not_linked`)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorCode'
+        '409':
+          description: MFA enrollment changed between the pre-transaction probe and the locked verification; retry so the factor is charged.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '423':
+          description: The account is locked after repeated wrong passwords (`error_code` `account_locked`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           description: User/identity lookup failed (`lookup_failed`), or transaction begin, identity deletion, final password-policy update or commit failed (`delete_failed`)
           content:
@@ -23916,7 +26076,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorCode'
         '429':
-          $ref: '#/components/responses/RateLimited'
+          $ref: '#/components/responses/StepUpAttemptsExhausted'
+        '503':
+          $ref: '#/components/responses/StepUpBudgetUnavailable'
   /users/search:
     get:
       tags:
@@ -24212,8 +26374,6 @@ paths:
 
         - `?ticket=<ticket>` — Preferred. Get a ticket from `POST /auth/ws-ticket`.
 
-        - `?token=<jwt>` — JWT access token as query parameter.
-
         - `Authorization: Bearer <jwt>` — JWT in header (before upgrade).
 
         When `REQUIRE_CLIENT_ATTESTATION` is enabled, JWT fallback upgrades
@@ -24365,6 +26525,9 @@ paths:
 
         | `server_updated` | `server_id`, `name`, `icon_url`, `banner_url`, `allow_embedded_content`,
         `allow_role_subscription_management`, `allow_afterburner`, `server_tag` | Server modified |
+
+        | `dm_conversation_updated` | `conversation_id`, `name`, `icon_url` | Group DM name or icon
+        updated (sent fail-closed to current participants after commit) |
 
         | `afterburner_pool_updated` | `server_id`, `pool_id`, `state` | Sent to clients subscribed to
         the server when an Afterburner pool is created, activated, updated, or canceled (IDs and state only) |
@@ -24638,6 +26801,42 @@ components:
         type: string
         format: uuid
       description: Channel UUID
+    CollectionPage:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [v1]
+      description: Explicitly opts into the bounded collection protocol; omit it for the legacy response.
+    CollectionLimit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+      description: Negotiated collection page size.
+    ReactionLimit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+      description: With `page=v1&view=users`, use 1–100 and omit for the default 50. With `page=v1` and no `view`, use 1–20 and omit for the default 20. The legacy request does not use this parameter.
+    CollectionCursor:
+      name: cursor
+      in: query
+      required: false
+      schema:
+        type: string
+        maxLength: 472
+        pattern: '^[A-Za-z0-9_-]+$'
+      description: Opaque sealed continuation from the prior negotiated response; it is route- and scope-bound.
     KlipyPage:
       name: page
       in: query
@@ -24814,6 +27013,30 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/AttestationError'
+    ErasureHistoryInvalid:
+      description: Invalid, absent, duplicate, stale-shape, or unauthorized decision input
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErasureHistoryError'
+    ErasureHistoryUnauthorized:
+      description: Authentication, matching ownership, or fresh proof was refused
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErasureHistoryError'
+    ErasureHistoryConflict:
+      description: Review, ownership, disclosure, capability, or decision state is stale or conflicts
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErasureHistoryError'
+    ErasureHistoryUnavailable:
+      description: The deployment cannot safely serve the v2 contract
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErasureHistoryError'
     RateLimited:
       description: Too many requests — rate limit exceeded
       headers:
@@ -26381,6 +28604,210 @@ components:
         error_code:
           type: string
           enum: [recovery_circle_paused]
+    ErasureHistoryAction:
+      type: string
+      enum:
+      - keep_eligible
+      - purge_authored
+    ErasureHistoryPreview:
+      type: object
+      additionalProperties: false
+      required: [preview_id, revision, operator, policy_url, capability_version, disclosure_version, expires_at, allowed_actions, blockers, context_effects, fixed_losses]
+      properties:
+        operator:
+          type: string
+        policy_url:
+          type: string
+          format: uri
+        preview_id:
+          type: string
+        revision:
+          type: string
+        capability_version:
+          type: string
+        disclosure_version:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        allowed_actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/ErasureHistoryAction'
+        blockers:
+          type: array
+          items:
+            type: string
+        fixed_losses:
+          type: array
+          items:
+            type: string
+        context_effects:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [context_id, kind, revision, effect]
+            properties:
+              context_id:
+                type: string
+                format: uuid
+              kind:
+                type: string
+              revision:
+                type: string
+              effect:
+                type: string
+    ErasureHistoryPrepareRequest:
+      type: object
+      additionalProperties: false
+      required: [preview_id, revision, capability_version, disclosure_version, history_action, operation_nonce, context_decisions]
+      properties:
+        preview_id:
+          type: string
+        revision:
+          type: string
+        capability_version:
+          type: string
+        disclosure_version:
+          type: string
+        history_action:
+          $ref: '#/components/schemas/ErasureHistoryAction'
+        operation_nonce:
+          type: string
+          format: uuid
+          description: Use a fresh canonical lowercase UUIDv4 and keep it unchanged across retries.
+        context_decisions:
+          type: array
+          description: Include each approved retirement once in ascending context ID order. Send [] when none apply.
+          maxItems: 128
+          items:
+            type: object
+            additionalProperties: false
+            required: [context_id, revision, approve_retirement]
+            properties:
+              context_id:
+                type: string
+                format: uuid
+              revision:
+                type: string
+              approve_retirement:
+                type: boolean
+                enum: [true]
+    ErasureHistoryReview:
+      type: object
+      additionalProperties: false
+      required: [operation_id, operation_nonce, review_revision, history_action, context_decisions, state, expires_at, operator, policy_url, disclosure_version, capability_version, fixed_losses]
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        operation_nonce:
+          type: string
+          format: uuid
+          description: Use a fresh canonical lowercase UUIDv4 and keep it unchanged across retries.
+        review_revision:
+          type: string
+        history_action:
+          $ref: '#/components/schemas/ErasureHistoryAction'
+        context_decisions:
+          type: array
+          description: Include each approved retirement once in ascending context ID order. Send [] when none apply.
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/ErasureHistoryPrepareRequest/properties/context_decisions/items'
+        state:
+          type: string
+          enum: [ready, email_confirmation_required]
+        status_secret:
+          type: string
+          minLength: 43
+          maxLength: 43
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          readOnly: true
+          description: Returned once at initial preparation. Never returned by review or status.
+        expires_at:
+          type: string
+          format: date-time
+        operator:
+          type: string
+        policy_url:
+          type: string
+          format: uri
+        disclosure_version:
+          type: string
+        capability_version:
+          type: string
+        fixed_losses:
+          type: array
+          items:
+            type: string
+    ErasureHistoryConfirmRequest:
+      type: object
+      additionalProperties: false
+      required: [operation_id, operation_nonce, history_action, review_revision, context_decisions, password]
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        operation_nonce:
+          type: string
+          format: uuid
+          description: Use a fresh canonical lowercase UUIDv4 and keep it unchanged across retries.
+        history_action:
+          $ref: '#/components/schemas/ErasureHistoryAction'
+        review_revision:
+          type: string
+        context_decisions:
+          type: array
+          description: Include each approved retirement once in ascending context ID order. Send [] when none apply.
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/ErasureHistoryPrepareRequest/properties/context_decisions/items'
+        password:
+          type: string
+          format: password
+        mfa_code:
+          type: string
+        email_token:
+          type: string
+    ErasureHistoryStatusRequest:
+      type: object
+      additionalProperties: false
+      required: [operation_id, status_secret]
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        status_secret:
+          type: string
+          minLength: 43
+          maxLength: 43
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          writeOnly: true
+    ErasureHistoryResult:
+      type: object
+      additionalProperties: false
+      required: [state, history_action, active_done, delivery_done, storage_done]
+      properties:
+        state:
+          type: string
+          enum: [ready, email_confirmation_required, erasure_in_progress, completed, restricted]
+        history_action:
+          $ref: '#/components/schemas/ErasureHistoryAction'
+        active_done:
+          type: boolean
+        delivery_done:
+          type: boolean
+        storage_done:
+          type: boolean
+    ErasureHistoryError:
+      type: object
+      required: [error_code]
+      properties:
+        error_code:
+          type: string
+          enum: [invalid_request, authentication_required, erasure_conflict, erasure_rate_limited, erasure_unavailable, status_receipt_invalid]
     Error:
       type: object
       properties:
@@ -27419,6 +29846,8 @@ components:
       - username
       - password
       - age_confirmation
+      - terms_accepted
+      - privacy_accepted
       - public_key
       - wrapped_private_key
       - key_derivation_salt
@@ -27437,6 +29866,12 @@ components:
         age_confirmation:
           type: boolean
           description: Must be true (user confirms they are 16+)
+        terms_accepted:
+          type: boolean
+          description: Must be true (user accepts Terms of Service)
+        privacy_accepted:
+          type: boolean
+          description: Must be true (user accepts Privacy Policy)
         public_key:
           type: string
           description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537; at most 1 KiB decoded
@@ -27459,6 +29894,9 @@ components:
           format: email
         password:
           type: string
+        passkey_token:
+          type: string
+          description: Single-use token from /auth/passkey/finish acting as possession factor
         remember_me:
           type: boolean
           description: 'Default: true. When false, session uses browser-session cookie.'
@@ -28317,14 +30755,14 @@ components:
           type: integer
           minimum: 1
           description: Key epoch used to encrypt content; revoked epochs are rejected
-    AddMemberRequest:
-      type: object
-      required:
-      - user_id
-      properties:
-        user_id:
+        mfa_code:
           type: string
-          format: uuid
+          maxLength: 256
+          description: Optional TOTP, backup code, or inline WebAuthn token for `messages.edit` when the edit soft-lock trips
+        step_up_token:
+          type: string
+          maxLength: 256
+          description: Optional single-use password step-up token minted for `messages.edit` when the edit soft-lock trips
     UpdateMemberRequest:
       type: object
       required:
@@ -28349,7 +30787,8 @@ components:
         reason:
           type: string
           nullable: true
-          description: Optional audit-log reason for the timeout
+          maxLength: 512
+          description: Optional audit-log reason for the timeout (at most 512 characters; control characters including NUL are rejected with 400)
     MemberTimeoutResponse:
       type: object
       properties:
@@ -28438,6 +30877,8 @@ components:
         email_verified:
           type: boolean
         age_verified:
+          type: boolean
+        mfa_setup_required:
           type: boolean
         created_at:
           type: string
@@ -28734,6 +31175,32 @@ components:
       - $ref: '#/components/schemas/Message'
       - type: object
         properties:
+          author_deleted:
+            type: boolean
+            description: >-
+              A retained message from a departed account. Show Deleted account
+              without a profile link, avatar, badge or identity lookup. A scoped
+              legacy message omits user_id. This flag never changes verification.
+          replied_to:
+            type: object
+            description: A reply preview is omitted if its target is no longer visible.
+            properties:
+              id:
+                type: string
+                format: uuid
+              author_deleted:
+                type: boolean
+                description: Use the same neutral attribution as the parent message.
+              user_id:
+                type: string
+                format: uuid
+              content:
+                type: string
+              key_version:
+                type: integer
+              e2ee_format:
+                type: string
+                enum: [message-v1]
           username:
             type: string
           display_name:
@@ -28763,6 +31230,12 @@ components:
           type: string
         file_size:
           type: integer
+        uploader_deleted:
+          type: boolean
+          description: >-
+            Show Deleted account without a profile. Legacy attachments from
+            departed uploaders omit uploader_id. Verify the enclosing message
+            and attachment according to the original format.
         uploader_id:
           type: string
           format: uuid
@@ -28842,6 +31315,178 @@ components:
           format: date-time
           nullable: true
           description: UTC timestamp until this member may send messages, react, or join voice channels
+    MemberManagementResponse:
+      type: object
+      required: [server_time, can_view_activity, prune_bases, coverage, members]
+      properties:
+        server_time:
+          type: string
+          format: date-time
+        can_view_activity:
+          type: boolean
+        prune_bases:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPruneBasis'
+        coverage:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/MemberActivityCoverage'
+        members:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberManagementMember'
+    MemberActivityCoverage:
+      type: object
+      required: [observed_since, fresh_until, periods]
+      properties:
+        observed_since:
+          type: string
+          format: date-time
+        fresh_until:
+          type: string
+          format: date-time
+        periods:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPrunePeriod'
+    MemberManagementMember:
+      type: object
+      required: [user_id, joined_at, account_created_at]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        joined_at:
+          type: string
+          format: date-time
+        account_created_at:
+          type: string
+          format: date-time
+        last_visible_online_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_server_activity_at:
+          type: string
+          format: date-time
+          nullable: true
+    MemberPruneBasis:
+      type: string
+      enum: [visible_online, server_activity]
+    MemberPrunePeriod:
+      type: string
+      enum: [7d, 15d, 30d, 60d, 90d, 6mo, 1y]
+    MemberPrunePreviewRequest:
+      type: object
+      additionalProperties: false
+      required: [basis, period]
+      properties:
+        basis:
+          $ref: '#/components/schemas/MemberPruneBasis'
+        period:
+          $ref: '#/components/schemas/MemberPrunePeriod'
+    MemberPrunePreview:
+      type: object
+      required: [basis, period, preview_id, cutoff, expires_at, eligible_total, excluded, candidates]
+      properties:
+        basis:
+          $ref: '#/components/schemas/MemberPruneBasis'
+        period:
+          $ref: '#/components/schemas/MemberPrunePeriod'
+        preview_id:
+          type: string
+          format: uuid
+        cutoff:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        eligible_total:
+          type: integer
+          minimum: 0
+        excluded:
+          type: object
+          required: [protected, unknown, recent]
+          properties:
+            protected:
+              type: integer
+              minimum: 0
+            unknown:
+              type: integer
+              minimum: 0
+            recent:
+              type: integer
+              minimum: 0
+        candidates:
+          type: array
+          maxItems: 25
+          items:
+            $ref: '#/components/schemas/MemberPruneCandidate'
+    MemberPruneCandidate:
+      type: object
+      required: [user_id, username, joined_at, observed_at]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        username:
+          type: string
+        display_name:
+          type: string
+          nullable: true
+        joined_at:
+          type: string
+          format: date-time
+        observed_at:
+          type: string
+          format: date-time
+    MemberPruneConfirmRequest:
+      type: object
+      additionalProperties: false
+      required: [preview_id, user_ids]
+      properties:
+        preview_id:
+          type: string
+          format: uuid
+        user_ids:
+          type: array
+          minItems: 1
+          maxItems: 25
+          uniqueItems: true
+          items:
+            type: string
+            format: uuid
+    MemberPruneReceipt:
+      type: object
+      required: [preview_id, status, results, counts]
+      properties:
+        preview_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [preview, processing, completed]
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPruneResult'
+        counts:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+    MemberPruneResult:
+      type: object
+      required: [user_id, outcome]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        outcome:
+          type: string
+          enum: [removed, delivery_pending, skipped, failed, unconfirmed]
     MemberPublicKey:
       type: object
       properties:
@@ -29410,6 +32055,12 @@ components:
         created_by:
           type: string
           format: uuid
+        creator_departed:
+          type: boolean
+          description: The original creator left. Omit created_by and preserve existing roles.
+        history_read_only:
+          type: boolean
+          description: One peer retains eligible history. Sending, joining and calls are unavailable.
         participants:
           type: array
           items:
@@ -29448,6 +32099,9 @@ components:
               format: date-time
               nullable: true
               description: Server-stamped expiry time; eligible rows are removed by the bounded five-minute expiry worker after startup preflight.
+            author_deleted:
+              type: boolean
+              description: Use neutral attribution and omit the departed legacy author ID.
             user_id:
               type: string
               format: uuid
@@ -29521,6 +32175,9 @@ components:
                 `attachment_type` nowhere. Clients classify by exact-match
                 allowlist and must never render this string, nor use it to gate
                 rendering, download, or any authorization decision.
+        last_message_deferred:
+          type: boolean
+          description: Present only in a negotiated collection page when the intact last-message preview exceeds the response budget.
         unread_count:
           type: integer
         created_at:
@@ -29559,6 +32216,12 @@ components:
         user_id:
           type: string
           format: uuid
+        author_deleted:
+          type: boolean
+          description: >-
+            A retained message from a departed account. Show Deleted account
+            without a profile link, avatar, badge or identity lookup. A scoped
+            legacy message omits user_id. This flag never changes verification.
         content:
           type: string
         e2ee_format:
@@ -29580,6 +32243,16 @@ components:
           type: string
           format: date-time
           nullable: true
+        reactions:
+          type: array
+          description: Legacy inline summaries, or bounded identity summaries when `reaction_summary=v1`.
+          items:
+            oneOf:
+            - $ref: '#/components/schemas/ReactionSummary'
+            - $ref: '#/components/schemas/ReactionSummaryV1'
+        reactions_next_cursor:
+          $ref: '#/components/schemas/CollectionNextCursor'
+          description: Present only for a `reaction_summary=v1` message whose reaction identities overflow the first 20.
         created_at:
           type: string
           format: date-time
@@ -29606,9 +32279,14 @@ components:
             $ref: '#/components/schemas/AttachmentSummary'
         reactions:
           type: array
-          description: Present only when the message has reactions
+          description: Legacy inline summaries, or bounded identity summaries when `reaction_summary=v1`.
           items:
-            $ref: '#/components/schemas/ReactionSummary'
+            oneOf:
+            - $ref: '#/components/schemas/ReactionSummary'
+            - $ref: '#/components/schemas/ReactionSummaryV1'
+        reactions_next_cursor:
+          $ref: '#/components/schemas/CollectionNextCursor'
+          description: Present only for a `reaction_summary=v1` message whose reaction identities overflow the first 20.
         call_event_payload:
           type: object
           nullable: true
@@ -29896,8 +32574,12 @@ components:
             before the password is looked at.
           enum:
           - dm.clear
+          - dm.expiration
+          - dm.group_delete
           - dm.message_delete
+          - dm.message_edit
           - messages.delete
+          - messages.edit
           - messages.channel_purge
           - messages.server_purge
     PasswordStepUpTokenResponse:
@@ -30401,6 +33083,8 @@ components:
       - wrapped_private_key
       - key_derivation_salt
       - public_key
+      - terms_accepted
+      - privacy_accepted
       properties:
         sso_token:
           type: string
@@ -30425,6 +33109,10 @@ components:
           type: string
           format: byte
           description: Base64-encoded SPKI RSA-4096 public key in canonical DER, with an odd modulus and exponent 65537
+        terms_accepted:
+          type: boolean
+        privacy_accepted:
+          type: boolean
     SSOCompleteLinkRequest:
       type: object
       required:
@@ -30437,6 +33125,55 @@ components:
         password:
           type: string
           description: Existing account password (shares the /auth/login lockout counter)
+    CollectionLimitError:
+      type: object
+      required: [error, code, collection, limit]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          enum: [collection_limit]
+        collection:
+          type: string
+        limit:
+          type: integer
+    CollectionNextCursor:
+      type: string
+      nullable: true
+      maxLength: 472
+      pattern: '^[A-Za-z0-9_-]+$'
+      description: Opaque continuation cursor, or null after the final negotiated page.
+    BannedMemberPage:
+      type: object
+      required: [bans, next_cursor]
+      properties:
+        bans:
+          type: array
+          items:
+            $ref: '#/components/schemas/BannedMember'
+        next_cursor:
+          $ref: '#/components/schemas/CollectionNextCursor'
+      example:
+        bans: []
+        next_cursor: null
+    ReactionSummaryV1:
+      type: object
+      required: [emoji, count, me]
+      not:
+        required: [users]
+      properties:
+        emoji:
+          type: string
+        count:
+          type: integer
+          minimum: 1
+          description: Exact authorized reactor count for this emoji.
+        me:
+          type: boolean
+        custom_emoji:
+          $ref: '#/components/schemas/CustomEmojiSummary'
+      description: Negotiated reaction identity. It deliberately has no `users` field.
     ReactionUser:
       type: object
       properties:
@@ -31535,6 +34272,8 @@ components:
       properties:
         reason:
           type: string
+          maxLength: 512
+          description: Optional audit-log reason for the ban (at most 512 characters; control characters including NUL are rejected with 400)
         purge_messages:
           type: boolean
           default: false

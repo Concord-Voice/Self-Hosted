@@ -71,8 +71,12 @@ func dmCallLifecycleLock(convID uuid.UUID) *sync.Mutex {
 // LockDMCallLifecycle serializes ring, authorization, and NATS lifecycle
 // transitions for one conversation on this replica. A shared Redis lease fences
 // active calls across replicas only after that lease exists; pending rings are
-// intentionally local (see the package comment). The returned function must be
-// deferred by the caller.
+// intentionally local (see the package comment).
+//
+// Lock order: callers MUST acquire LockDMCallLifecycle(convID) before opening
+// any database transaction or acquiring users/dm_conversations row locks, and
+// before PendingCall.mu. Defer the returned unlock immediately so deferred
+// transaction rollbacks release row locks before releasing the lifecycle mutex.
 func LockDMCallLifecycle(convID uuid.UUID) func() {
 	lock := dmCallLifecycleLock(convID)
 	lock.Lock()

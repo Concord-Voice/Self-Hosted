@@ -106,9 +106,12 @@ func newDeleteRouterFixture(t *testing.T) *deleteRouterFixture {
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
 
+	natsURL, busKeys := testhelpers.RouterBus(t)
 	router, hub, natsClient, opsRuntime, permissionEnforcer, _, closePresence, _, _, _, err := api.NewRouter(
 		t.Context(), db, rdb,
 		&config.Config{
+			NATSUrl:                          natsURL,
+			BusMAC:                           busKeys,
 			WSEventBudget:                    config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 			Environment:                      "test",
 			Port:                             "0",

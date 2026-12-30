@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/api"
@@ -31,10 +30,12 @@ func TestNewRouter_SelfHostedSSODeploymentBoundary(t *testing.T) {
 	require.NoError(t, err)
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	require.NoError(t, err)
+	natsURL, busKeys := testhelpers.RouterBus(t)
 	cfg := &config.Config{
+		BusMAC:        busKeys,
 		WSEventBudget: config.WSEventBudgetConfig{Enabled: false, ScalePercent: 100},
 		InstanceType:  "self-hosted", Environment: "test", JWTSecret: testhelpers.TestJWTSecret,
-		AllowedOrigins: []string{"*"}, NATSUrl: os.Getenv("NATS_URL"),
+		AllowedOrigins: []string{"*"}, NATSUrl: natsURL,
 		MFAEncryptionKey:        "0000000000000000000000000000000000000000000000000000000000000000",
 		MFAEncryptionKeyVersion: 1, WebAuthnRPID: "localhost",
 		WebAuthnRPOrigins: []string{"http://localhost:3001"},

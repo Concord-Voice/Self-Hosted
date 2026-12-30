@@ -157,7 +157,7 @@ of 30 requests per minute per client address; more get 429 `rate_limited`.
 
 The Server page's Actions panel uses these routes. It has buttons for start,
 stop, restart and back up, a release-tag field for update and a backup picker
-for restore. It asks for the security key before the four step-up actions,
+for restore. It asks for the security key before all six write actions,
 follows the running job every 5 seconds, shows its output and lists recent
 jobs. While a job runs the buttons are disabled. The panel checks the jobs list
 every 30 seconds, so a job started in another tab or by another admin locks
@@ -171,10 +171,33 @@ than every 5 seconds.
 
 The agent also writes its own bounded, fsynced JSONL security record for every
 denied, admitted, started, succeeded, or failed write at
-`/var/log/concord-security/host-agent/events.jsonl`. It records only the
+`/var/lib/concord-host-agent/events.jsonl` on new installations. It records only the
 action, outcome, fixed reason code, and opaque administrator or job IDs. A
 failed agent audit write refuses a new write before a job starts. This stream
 uses `host-agent-audit.v1`; Nightwatch ingestion is not yet verified.
+
+#### Audit storage and upgrades
+
+The agent creates a private directory under `/var/lib` after it verifies the
+parent directories. The directory belongs to root and has mode `0700`. The
+stream has mode `0600`. The agent keeps the last backup admission time beside
+the stream so that a restart preserves the backup interval.
+
+Existing installations with a trusted stream or backup admission file in
+`/var/log/concord-security/host-agent` keep that location. Keep the records
+and admission file together. If both locations contain a stream or an
+admission file, the agent refuses writes. Preserve both sets of files and
+reconcile the audit history and the last backup time before restarting.
+Run the updated security event logging setup
+when upgrading so that logrotate covers both locations. It rotates the stream
+at 19 MiB, before the agent stops appending at 20 MiB.
+
+If the agent reports that audit storage is unavailable, inspect
+`sudo journalctl -u concord-agent` and check the owner and permissions of
+each directory in the selected path. Leave the system permissions on
+`/var/log` intact. Preserve any existing files for review before changing
+locations. The agent refuses writes without working audit storage. A
+successful health read alone does not confirm write access.
 
 ### Agent authorizer administration
 
@@ -601,7 +624,7 @@ Without an imported store, admin WebAuthn login and Host Agent writes fail close
 5. From the verified staged release, run
    `sudo "$stage/infrastructure/deploy/selfhost-security-event-logging.sh" security-event-logging`.
    Confirm that `/etc/logrotate.d/concord-security` has a stanza for
-   `host-agent/events.jsonl` and that `systemctl is-active concord-security-logrotate.timer`
+   both `/var/lib/concord-host-agent/events.jsonl` and the legacy stream, and that `systemctl is-active concord-security-logrotate.timer`
    reports `active`. If the provisioner refuses the installed logging
    configuration, resolve it before enabling host writes. Create and test the
    [out-of-band action alert](#out-of-band-action-alert).
@@ -640,11 +663,51 @@ To install from a checkout instead:
    the wrapper's absolute path in your checkout.
 6. Run `systemctl daemon-reload && systemctl enable --now concord-agent`.
 
-Check it from the host:
+### Check Host Agent health from the host
+
+Run this check in Bash with `sudo`, `setpriv` (util-linux), curl and Python 3.
+The agent checks the caller’s numeric UID. A direct request from root returns
+HTTP 403 even when root can open the socket.
+
+The example uses the defaults. If you changed the service settings, replace
+`uid`, `group` and `socket` with the values of `CONCORD_AGENT_CONTROL_PLANE_UID`,
+`CONCORD_AGENT_GROUP` and `CONCORD_AGENT_SOCKET`. The UID does not need a
+local account. Keep the socket permissions unchanged.
 
 ```bash
-sudo curl --unix-socket /run/concord-agent/agent.sock http://agent/v1/health
+(
+  uid=10006
+  group=concord-agent
+  socket=/run/concord-agent/agent.sock
+
+  reply=$(sudo setpriv --reuid="$uid" --regid="$group" --clear-groups \
+    curl -q -sS --noproxy '*' --max-time 65 --unix-socket "$socket" \
+      --write-out '\n%{http_code}' http://agent/v1/health) || exit 1
+  status=${reply##*$'\n'}
+  if [[ $status != 200 ]]; then
+    echo "Host Agent returned HTTP $status. For 403, check the peer UID." >&2
+    exit 1
+  fi
+  python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit("Invalid health JSON")
+if not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] != 1:
+    sys.exit("Expected health schema 1")
+if data.get("ok") is not True:
+    sys.exit("A health check failed or the result is missing")
+print("HTTP 200, schema 1, ok true")
+' <<< "${reply%$'\n'*}"
+)
 ```
+
+The check prints `HTTP 200, schema 1, ok true` and exits with status 0 on
+success. A transport error, an HTTP error or an unexpected health response
+returns a nonzero status. If curl cannot connect, check the service, socket
+path and group. A healthy response does not establish permission to run
+a backup or restore.
 
 The socket is `/run/concord-agent/agent.sock`, mode `0660`, owner
 `root:concord-agent`, in a `0750` directory. The directory is kept across restarts so
@@ -659,6 +722,7 @@ is logged to the journal as `action=… outcome=…`, without parameters.
 | `CONCORD_AGENT_CLI` | required; absolute path of `concord-selfhost` |
 | `CONCORD_AGENT_SOCKET` | `/run/concord-agent/agent.sock` |
 | `CONCORD_AGENT_GROUP` | `concord-agent` |
+| `CONCORD_AGENT_CONTROL_PLANE_UID` | `10006` |
 
 ## Limits
 

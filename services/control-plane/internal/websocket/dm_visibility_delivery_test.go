@@ -142,6 +142,42 @@ func runDMHub(t *testing.T, hub *Hub) {
 	t.Cleanup(hub.Shutdown)
 }
 
+func TestDMMessageDeliveryIntersectsHistoryGrants(t *testing.T) {
+	f := newDMVisibilityDeliveryFixture(t)
+	tx, err := f.db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	source := NewDMMessageVisibilitySource(f.messageID)
+	members := map[uuid.UUID]bool{f.actorID: true, f.peerID: true}
+	check := func(want map[uuid.UUID]bool) {
+		t.Helper()
+		got, err := visibleDMMessageDeliveryRecipients(t.Context(), tx, f.conversationID, source, members)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+	check(members)
+	op := uuid.New()
+	_, err = tx.Exec(`INSERT INTO erasure_history_tracking(id) VALUES(true) ON CONFLICT DO NOTHING`)
+	require.NoError(t, err)
+	_, err = tx.Exec(`INSERT INTO erasure_history_operations
+        (operation_id, subject_id, family_id, binding, nonce, action, review_revision,
+         scope_revision, capability_version, disclosure_version, manifest, receipt_digest,
+         state, expires_at, receipt_expires_at, admitted_at)
+        VALUES ($1,$2,$3,$4,$5,'keep_eligible','review','scope','2','test','{}'::jsonb,$4,
+            'erasure_in_progress',NOW()+interval '1 hour',NOW()+interval '30 days',NOW())`,
+		op, f.peerID, uuid.New(), make([]byte, 32), uuid.New())
+	require.NoError(t, err)
+	_, err = tx.Exec(`INSERT INTO erasure_history_items(operation_id,kind,item_id,context_id,authored)
+        VALUES($1,'dm',$2,$3,true)`, op, f.messageID, f.conversationID)
+	require.NoError(t, err)
+	check(map[uuid.UUID]bool{})
+	_, err = tx.Exec(`INSERT INTO erasure_history_reader_grants(operation_id,kind,item_id,viewer_id)
+        VALUES($1,'dm',$2,$3)`, op, f.messageID, f.actorID)
+	require.NoError(t, err)
+	check(map[uuid.UUID]bool{f.actorID: true})
+}
+
 func TestDMMessageDeliveryAudienceModes(t *testing.T) {
 	tests := []struct {
 		name  string

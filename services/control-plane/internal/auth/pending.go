@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/google/uuid"
 )
 
@@ -58,15 +59,39 @@ type PendingRegistration struct {
 
 // PendingRepo provides database operations for pending registrations.
 type PendingRepo struct {
-	db *sql.DB
+	db                 *sql.DB
+	requireMFAAtSignup bool
+	agePolicy          string
 	// authorityConfigured makes Promote write the registration marker, so the
 	// new account may later enroll its key with the account authority. It is
 	// set only while the authority client is configured.
 	authorityConfigured bool
+	// serviceInvites enforces one-time admission invites on self-hosted instances.
+	serviceInvites *serviceinvites.Service
+}
+
+// SetAgePolicy configures whether newly promoted accounts are marked age_verified.
+func (r *PendingRepo) SetAgePolicy(policy string) {
+	r.agePolicy = policy
+}
+
+func (r *PendingRepo) promotesAgeVerified() bool {
+	return r.agePolicy != "disabled"
+}
+
+// SetServiceInvites attaches the service-admission invite service (Self-Hosted#115).
+func (r *PendingRepo) SetServiceInvites(svc *serviceinvites.Service) {
+	r.serviceInvites = svc
 }
 
 // NewPendingRepo constructs a PendingRepo backed by the given database.
 func NewPendingRepo(db *sql.DB) *PendingRepo { return &PendingRepo{db: db} }
+
+// SetRequireMFAAtSignup configures whether newly promoted accounts start with
+// setup_completed_at = NULL (#110).
+func (r *PendingRepo) SetRequireMFAAtSignup(required bool) {
+	r.requireMFAAtSignup = required
+}
 
 // InsertParams holds the fields needed to create a new pending registration.
 type InsertParams struct {
@@ -77,6 +102,9 @@ type InsertParams struct {
 	KeyDerivationSalt []byte
 	KeyDerivationAlg  string
 	PublicKey         []byte
+	TermsAccepted     bool
+	PrivacyAccepted   bool
+	ServiceInviteCode string
 }
 
 // locateEmailTakeover checks if a pending row exists for the given email. If found,
@@ -214,6 +242,10 @@ func (r *PendingRepo) InsertOrTakeover(
 	lowerEmail := strings.ToLower(params.Email)
 	lowerUsername := strings.ToLower(params.Username)
 
+	if err := AcquireEmailAddressLockTx(ctx, tx, lowerEmail); err != nil {
+		return "", time.Time{}, "", err
+	}
+
 	// --- Phase 1: locate takeover candidate (read + lock, do NOT delete yet) ---
 	// We must perform all collision checks before any destructive operation so that
 	// a later collision rejection cannot leave the user's previous pending row deleted.
@@ -233,6 +265,12 @@ func (r *PendingRepo) InsertOrTakeover(
 
 	// --- Phase 2: cross-table uniqueness checks ---
 	if err = checkUsersUniqueness(ctx, tx, lowerEmail, lowerUsername); err != nil {
+		return "", time.Time{}, "", err
+	}
+	if err = CheckAddressAvailableTx(ctx, tx, lowerEmail, "", takeoverID); err != nil {
+		if errors.Is(err, ErrEmailAddressTaken) {
+			return "", time.Time{}, "", ErrEmailAlreadyRegister
+		}
 		return "", time.Time{}, "", err
 	}
 
@@ -263,11 +301,30 @@ func (r *PendingRepo) InsertOrTakeover(
 	}
 
 	newID := uuid.New().String()
+	expiresAtTarget := time.Now().Add(PendingRegistrationTTL)
+	if r.serviceInvites != nil {
+		// Release any prior reservation owned by the takeover target before reserving.
+		if takeoverID != "" {
+			oldOwner := serviceinvites.OwnerDigest("local-pending-v1", takeoverID)
+			if err = r.serviceInvites.ReleaseByOwnerDigestTx(ctx, tx, oldOwner); err != nil {
+				return "", time.Time{}, "", err
+			}
+		}
+		if _, err = r.serviceInvites.ReserveTx(ctx, tx, serviceinvites.ReserveInput{
+			Code:            params.ServiceInviteCode,
+			ReservationID:   uuid.New(),
+			ReservationKind: serviceinvites.ReservationLocalPending,
+			OwnerDigest:     serviceinvites.OwnerDigest("local-pending-v1", newID),
+			ExpiresAt:       expiresAtTarget,
+		}); err != nil {
+			return "", time.Time{}, "", err
+		}
+	}
 	if err = tx.QueryRowContext(ctx,
 		`INSERT INTO pending_registrations
 			(id, email, username, password_hash, wrapped_private_key, key_derivation_salt,
-			 key_derivation_alg, public_key, age_verified, resend_count, last_resend_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9, $10, $11)
+			 key_derivation_alg, public_key, age_verified, terms_accepted, privacy_accepted, resend_count, last_resend_at, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9, $10, $11, $12, $13)
 		RETURNING expires_at`,
 		newID,
 		params.Email,
@@ -277,9 +334,11 @@ func (r *PendingRepo) InsertOrTakeover(
 		params.KeyDerivationSalt,
 		kdAlg,
 		params.PublicKey,
+		params.TermsAccepted,
+		params.PrivacyAccepted,
 		resendCount,
 		lastResendAt,
-		time.Now().Add(PendingRegistrationTTL),
+		expiresAtTarget,
 	).Scan(&expiresAt); err != nil {
 		return "", time.Time{}, "", err
 	}
@@ -441,12 +500,15 @@ func (r *PendingRepo) updateEmail(ctx context.Context, id, newEmail string, publ
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	lowerEmail := strings.ToLower(strings.TrimSpace(newEmail))
+	if err = AcquireEmailAddressLockTx(ctx, tx, lowerEmail); err != nil {
+		return 0, time.Time{}, err
+	}
+
 	count, err := pendingResendCount(ctx, tx, id)
 	if err != nil {
 		return 0, time.Time{}, err
 	}
-
-	lowerEmail := strings.ToLower(strings.TrimSpace(newEmail))
 
 	// Uniqueness check: pending table (excluding self)
 	var pendingExists bool
@@ -470,6 +532,12 @@ func (r *PendingRepo) updateEmail(ctx context.Context, id, newEmail string, publ
 	}
 	if userExists {
 		return 0, time.Time{}, ErrEmailAlreadyRegister
+	}
+	if err = CheckAddressAvailableTx(ctx, tx, lowerEmail, "", id); err != nil {
+		if errors.Is(err, ErrEmailAddressTaken) {
+			return 0, time.Time{}, ErrEmailAlreadyRegister
+		}
+		return 0, time.Time{}, err
 	}
 	var reservedAt time.Time
 	if err = tx.QueryRowContext(ctx,
@@ -530,6 +598,18 @@ func pendingResendCount(ctx context.Context, tx *sql.Tx, id string) (int, error)
 // exempt record shape. Both arguments are required, so a caller cannot skip
 // either check by passing an empty email or a nil func.
 func (r *PendingRepo) Promote(ctx context.Context, id, expectedEmail string, verifyCodeCurrent func() error) (userID string, err error) {
+	return r.PromoteWithTx(ctx, id, expectedEmail, verifyCodeCurrent, nil)
+}
+
+// PromoteWithTx atomically promotes a pending registration and runs afterInsert
+// inside the same PostgreSQL transaction before commit (Self-Hosted#115:
+// consume service invite + mint session tokens atomically with account creation).
+func (r *PendingRepo) PromoteWithTx(
+	ctx context.Context,
+	id, expectedEmail string,
+	verifyCodeCurrent func() error,
+	afterInsert func(tx *sql.Tx, newUserID string) error,
+) (userID string, err error) {
 	if verifyCodeCurrent == nil {
 		return "", errPromoteNeedsCodeCheck
 	}
@@ -543,12 +623,17 @@ func (r *PendingRepo) Promote(ctx context.Context, id, expectedEmail string, ver
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := AcquireEmailAddressLockTx(ctx, tx, expectedEmail); err != nil {
+		return "", err
+	}
+
 	// Step 1: lock the pending row
 	p := &PendingRegistration{}
 	var lastResendAt sql.NullTime
+	var termsAccepted, privacyAccepted bool
 	if err = tx.QueryRowContext(ctx,
 		`SELECT id, email, username, password_hash, wrapped_private_key, key_derivation_salt,
-		        key_derivation_alg, public_key, age_verified,
+		        key_derivation_alg, public_key, age_verified, terms_accepted, privacy_accepted,
 		        resend_count, last_resend_at, expires_at, created_at
 		   FROM pending_registrations
 		  WHERE id = $1
@@ -557,7 +642,7 @@ func (r *PendingRepo) Promote(ctx context.Context, id, expectedEmail string, ver
 	).Scan(
 		&p.ID, &p.Email, &p.Username, &p.PasswordHash,
 		&p.WrappedPrivateKey, &p.KeyDerivationSalt, &p.KeyDerivationAlg, &p.PublicKey,
-		&p.AgeVerified,
+		&p.AgeVerified, &termsAccepted, &privacyAccepted,
 		&p.ResendCount, &lastResendAt, &p.ExpiresAt, &p.CreatedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -575,13 +660,27 @@ func (r *PendingRepo) Promote(ctx context.Context, id, expectedEmail string, ver
 	if err = verifyCodeCurrent(); err != nil {
 		return "", err
 	}
+	if err = CheckAddressAvailableTx(ctx, tx, p.Email, "", id); err != nil {
+		return "", err
+	}
 
 	// Step 2: insert into users
 	newUserID := uuid.New().String()
+	var setupCompletedAt any
+	if !r.requireMFAAtSignup {
+		setupCompletedAt = time.Now().UTC()
+	}
+	var termsAt, privacyAt any
+	if termsAccepted {
+		termsAt = time.Now().UTC()
+	}
+	if privacyAccepted {
+		privacyAt = time.Now().UTC()
+	}
 	if _, err = tx.ExecContext(ctx,
-		`INSERT INTO users (id, email, username, password_hash, email_verified, age_verified)
-		 VALUES ($1, $2, $3, $4, TRUE, TRUE)`,
-		newUserID, p.Email, p.Username, p.PasswordHash,
+		`INSERT INTO users (id, email, username, password_hash, email_verified, age_verified, setup_completed_at, terms_accepted_at, privacy_accepted_at)
+		 VALUES ($1, $2, $3, $4, TRUE, $5, $6, $7, $8)`,
+		newUserID, p.Email, p.Username, p.PasswordHash, r.promotesAgeVerified(), setupCompletedAt, termsAt, privacyAt,
 	); err != nil {
 		return "", err
 	}
@@ -600,11 +699,7 @@ func (r *PendingRepo) Promote(ctx context.Context, id, expectedEmail string, ver
 	}
 
 	// Step 4: insert into public_keys
-	if _, err = tx.ExecContext(ctx,
-		`INSERT INTO public_keys (user_id, public_key, key_version)
-		 VALUES ($1, $2, 1)`,
-		newUserID, p.PublicKey,
-	); err != nil {
+	if err = insertRegistrationPublicKeyTx(ctx, tx, newUserID, p.PublicKey); err != nil {
 		return "", err
 	}
 
@@ -623,11 +718,29 @@ func (r *PendingRepo) Promote(ctx context.Context, id, expectedEmail string, ver
 		return "", err
 	}
 
+	if afterInsert != nil {
+		if err = afterInsert(tx, newUserID); err != nil {
+			return "", err
+		}
+	}
+
 	if err = tx.Commit(); err != nil {
 		return "", err
 	}
 
 	return newUserID, nil
+}
+
+// insertRegistrationPublicKeyTx writes the initial public_keys row for both
+// pending-registration promotion and direct no-email registration so the
+// account-authority writer inventory stays anchored to pending.go.
+func insertRegistrationPublicKeyTx(ctx context.Context, tx *sql.Tx, userID string, publicKey []byte) error {
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO public_keys (user_id, public_key, key_version)
+		 VALUES ($1, $2, 1)`,
+		userID, publicKey,
+	)
+	return err
 }
 
 // Delete removes a pending registration by ID. Returns true if a row was deleted.

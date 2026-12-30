@@ -83,7 +83,7 @@ func setupMemberTagHarness(t *testing.T) *memberTagHarness {
 	mfaHandler := mfa.NewHandler(ts.DB, ts.Redis, log, ring, testhelpers.TestJWTSecret, nil, "test")
 
 	resolver := newStubServerTierResolver()
-	h := members.NewHandler(ts.DB, log, ts.Redis, ts.Hub, rbacResolver, nil)
+	h := members.NewHandler(ts.DB, log, ts.Redis, ts.Hub, rbacResolver, rbac.NewAuditWriter(ts.DB, log))
 	h.SetAuthorityHandler(rbacHandler)
 	h.SetMFAVerifier(mfaHandler)
 	h.SetServerTierResolver(resolver)

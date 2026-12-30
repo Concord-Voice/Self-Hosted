@@ -84,3 +84,18 @@ func TestAdminPasswordLogin_TrustedProxyForwardedClientIsKeyed(t *testing.T) {
 	assert.True(t, adminIPCounted(t, rdb, adminForwardedIP), "the trusted proxy's client must be the lockout key")
 	assert.False(t, adminIPCounted(t, rdb, adminTrustedProxyIP), "the proxy itself must not absorb every client's guesses")
 }
+
+// Production pins the trusted proxy to one exact peer, so a client inside
+// 10.0.0.0/8 that is not that peer is untrusted and its claimed address is
+// ignored. Mutant killed: an allowlist that trusts the whole private range.
+func TestAdminPasswordLogin_PrivateRangeClientSpoofedForwardingKeysClient(t *testing.T) {
+	const privateRangeClient = "10.20.30.40"
+	_, rdb, engine := setupEnrollLockout(t)
+	require.NoError(t, engine.SetTrustedProxies([]string{"172.19.0.1/32"})) // vacuity check: swap for 10.0.0.0/8, expect failure
+
+	code := postAdminLoginVia(engine, privateRangeClient, testhelpers.SpoofedClientIP, uniqueAdminUsername("peeripprivate"))
+	require.Equal(t, http.StatusUnauthorized, code)
+
+	assert.True(t, adminIPCounted(t, rdb, privateRangeClient), "the guess must be counted against the client's own address")
+	assert.False(t, adminIPCounted(t, rdb, testhelpers.SpoofedClientIP), "a spoofed forwarding header must not choose the lockout key")
+}

@@ -76,7 +76,12 @@ npm are not present at runtime.
 
 ## Current scope
 
-The portal supports enrollment, password-plus-WebAuthn login, logout, and the
+The portal supports enrollment (at the clean `/admin/enroll` URL, with username,
+one-time enrollment token, password, and credential name entered only in
+memory-only form fields and sent as JSON to `POST /admin/api/v1/enroll/begin`;
+the server rejects URL query strings on both `/admin/enroll` and
+`/admin/api/v1/enroll/{begin,finish}` and sets `Cache-Control: private, no-store`),
+password-plus-WebAuthn login, logout, and the
 read-only health and metrics workspaces, plus the self-hosted Server workspace
 (container status, health checks and recent logs), which needs the Concord Host
 Agent (see `docs/runbooks/selfhost-host-agent.md`). After sign-in it shows how many admins were

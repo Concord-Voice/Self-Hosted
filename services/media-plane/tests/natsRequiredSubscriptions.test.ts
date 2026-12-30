@@ -1,7 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import './mocks/logger.js';
 
-vi.mock('@/config/index.js', () => ({ config: { natsUrl: 'nats://localhost:4222' } }));
+vi.mock('@/config/index.js', () => ({
+  config: {
+    natsUrl: 'tls://localhost:4222',
+    natsNkeySeed: 'SUFAKESEED',
+    natsTlsCaFile: '/test/ca',
+    natsTlsCertFile: '/test/cert',
+    natsTlsKeyFile: '/test/key',
+    busMacKeyring: 'a:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+  },
+}));
 
 const { mockNc, mockConnect } = vi.hoisted(() => {
   const mockNc = {
@@ -17,6 +26,7 @@ const { mockNc, mockConnect } = vi.hoisted(() => {
 
 vi.mock('nats', () => ({
   connect: (...args: unknown[]) => mockConnect(...args),
+  nkeyAuthenticator: vi.fn(() => vi.fn()),
   JSONCodec: () => ({
     encode: (data: unknown) => JSON.stringify(data),
     decode: (data: string) => JSON.parse(data),

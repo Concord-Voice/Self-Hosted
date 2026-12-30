@@ -102,12 +102,15 @@ func (committedLoginCompleter) CompleteSSOLink(c *gin.Context, _, _, _, _ string
 }
 
 type recordingLoginCompleter struct {
+	mu     sync.Mutex
 	called bool
 	calls  int
 	method securityevent.AuthMethod
 }
 
 func (c *recordingLoginCompleter) CompleteLogin(_ *gin.Context, _ string, _ bool, _ string, method securityevent.AuthMethod) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.called = true
 	c.calls++
 	c.method = method
@@ -116,6 +119,12 @@ func (c *recordingLoginCompleter) CompleteLogin(_ *gin.Context, _ string, _ bool
 
 func (c *recordingLoginCompleter) CompleteSSOLink(_ *gin.Context, _, _, _, _ string) bool {
 	return false
+}
+
+func (c *recordingLoginCompleter) callCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
 }
 
 func TestCompleteVerifyPurposePreservesSignedPrimaryAuthMethod(t *testing.T) {
@@ -291,6 +300,7 @@ func TestCompleteVerifiedChallengeClaimsOnceBeforeLoginMint(t *testing.T) {
 
 	require.True(t, completer.called)
 	require.Equal(t, 1, completer.calls)
+	require.Equal(t, 1, completer.callCount())
 	used, err := redisClient.Get(context.Background(), "mfa_challenge_used:test-challenge-once").Result()
 	require.NoError(t, err)
 	require.Equal(t, "1", used)
@@ -923,8 +933,11 @@ func (s *mfaEventDB) recoveryOnlyArray() string {
 type mfaEventConnector struct{ state *mfaEventDB }
 
 func (c mfaEventConnector) Connect(context.Context) (driver.Conn, error) {
+	c.state.mu.Lock()
 	c.state.connsOpened++
-	return mfaEventConn{state: c.state, id: c.state.connsOpened}, nil
+	id := c.state.connsOpened
+	c.state.mu.Unlock()
+	return mfaEventConn{state: c.state, id: id}, nil
 }
 func (mfaEventConnector) Driver() driver.Driver { return mfaEventDriver{} }
 
@@ -966,8 +979,12 @@ func (c mfaEventConn) ExecContext(_ context.Context, query string, args []driver
 		return driver.RowsAffected(1), nil
 	}
 	c.state.record(c.id, query)
+	c.state.mu.Lock()
 	c.state.execCalls++
-	if (c.state.failFirstExec && c.state.execCalls == 1) || c.state.failExecAt == c.state.execCalls {
+	execNum := c.state.execCalls
+	failExec := (c.state.failFirstExec && execNum == 1) || c.state.failExecAt == execNum
+	c.state.mu.Unlock()
+	if failExec {
 		return nil, errors.New("activation write failed")
 	}
 	if c.state.deleteMatchesNothing && strings.HasPrefix(strings.TrimSpace(query), "DELETE") {
@@ -1014,6 +1031,8 @@ func (c mfaEventConn) QueryContext(_ context.Context, query string, args []drive
 	case strings.Contains(query, "SELECT EXISTS"):
 		return &mfaEventRows{values: []driver.Value{c.state.totpExists}}, nil
 	// verifyUserPassword's lockout-keyed read.
+	case strings.Contains(query, "SELECT email, username FROM users"):
+		return &mfaEventRows{values: []driver.Value{mfaEventEmail, "user-fixture"}}, nil
 	case strings.Contains(query, "SELECT email, password_hash"):
 		return &mfaEventRows{values: []driver.Value{mfaEventEmail, c.state.passwordHash}}, nil
 	case strings.Contains(query, "password_hash"):
@@ -1024,7 +1043,7 @@ func (c mfaEventConn) QueryContext(_ context.Context, query string, args []drive
 	case strings.Contains(query, "backup_codes_hash"):
 		return &mfaEventRows{values: []driver.Value{[]byte(arrayOrEmpty(c.state.backupHashes)), []byte(arrayOrEmpty(c.state.backupUsed))}}, nil
 	case strings.Contains(query, "COALESCE(display_name"):
-		return &mfaEventRows{values: []driver.Value{"email-fixture@example.test", "user-fixture", "User Fixture"}}, nil
+		return &mfaEventRows{values: []driver.Value{"user-fixture", "User Fixture"}}, nil
 	case strings.Contains(query, "SELECT enabled, confirmed, EXISTS"):
 		return &mfaEventRows{values: []driver.Value{true, false, false}}, nil
 	case query == "SELECT mfa_enabled_at FROM users WHERE id = $1":

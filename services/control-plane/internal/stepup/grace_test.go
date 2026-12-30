@@ -52,8 +52,8 @@ func newGraceFixture(t *testing.T) graceFixture {
 		server: uuid.New(),
 	}
 	f.scope = DangerousActionGraceScope(f.server, testBit)
-	require.NoError(t, mr.Set(permgen.UserKey(f.actor.UserID.String()), "ugen-1"))
-	require.NoError(t, mr.Set(permgen.ServerKey(f.server.String()), "sgen-1"))
+	require.NoError(t, mr.Set(permgen.MFAUserKey(f.actor.UserID.String()), "ugen-1"))
+	require.NoError(t, mr.Set(permgen.MFAServerKey(f.server.String()), "sgen-1"))
 	return f
 }
 
@@ -131,16 +131,16 @@ func TestGraceRead_EachStampMismatchVoids(t *testing.T) {
 	cases := map[string]func(t *testing.T, f *graceFixture){
 		"credential epoch rotated": func(_ *testing.T, f *graceFixture) { f.actor.Epoch = "epoch-2" },
 		"user generation bumped": func(t *testing.T, f *graceFixture) {
-			require.NoError(t, f.mr.Set(permgen.UserKey(f.actor.UserID.String()), "ugen-2"))
+			require.NoError(t, f.mr.Set(permgen.MFAUserKey(f.actor.UserID.String()), "ugen-2"))
 		},
 		"server generation bumped": func(t *testing.T, f *graceFixture) {
-			require.NoError(t, f.mr.Set(permgen.ServerKey(f.server.String()), "sgen-2"))
+			require.NoError(t, f.mr.Set(permgen.MFAServerKey(f.server.String()), "sgen-2"))
 		},
 		"user generation lost": func(_ *testing.T, f *graceFixture) {
-			f.mr.Del(permgen.UserKey(f.actor.UserID.String()))
+			f.mr.Del(permgen.MFAUserKey(f.actor.UserID.String()))
 		},
 		"server generation lost": func(_ *testing.T, f *graceFixture) {
-			f.mr.Del(permgen.ServerKey(f.server.String()))
+			f.mr.Del(permgen.MFAServerKey(f.server.String()))
 		},
 	}
 	for name, mutate := range cases {
@@ -212,7 +212,7 @@ func TestGraceRead_OtherSessionServerOrBitGetsNoGrace(t *testing.T) {
 
 	other = f
 	other.server = uuid.New()
-	require.NoError(t, f.mr.Set(permgen.ServerKey(other.server.String()), "sgen-1"))
+	require.NoError(t, f.mr.Set(permgen.MFAServerKey(other.server.String()), "sgen-1"))
 	other.scope = DangerousActionGraceScope(other.server, testBit)
 	require.False(t, other.read().Covers(PurposeChannelDelete, GraceServerRule, enrolled), "another server")
 
@@ -301,8 +301,8 @@ func TestGraceStore_MalformedValueIsNoGrace(t *testing.T) {
 // absent (the pre-T1e Grant).
 func TestGraceStore_GrantSeedsAnAbsentGeneration(t *testing.T) {
 	for name, key := range map[string]func(f graceFixture) string{
-		"user":   func(f graceFixture) string { return permgen.UserKey(f.actor.UserID.String()) },
-		"server": func(f graceFixture) string { return permgen.ServerKey(f.server.String()) },
+		"user":   func(f graceFixture) string { return permgen.MFAUserKey(f.actor.UserID.String()) },
+		"server": func(f graceFixture) string { return permgen.MFAServerKey(f.server.String()) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newGraceFixture(t)
@@ -330,8 +330,8 @@ func TestGraceStore_GrantSeedsAnAbsentGeneration(t *testing.T) {
 // SET NX did not create it.
 func TestGraceStore_BumpAfterTheReadVoidsTheGrant(t *testing.T) {
 	for name, key := range map[string]func(f graceFixture) string{
-		"user":   func(f graceFixture) string { return permgen.UserKey(f.actor.UserID.String()) },
-		"server": func(f graceFixture) string { return permgen.ServerKey(f.server.String()) },
+		"user":   func(f graceFixture) string { return permgen.MFAUserKey(f.actor.UserID.String()) },
+		"server": func(f graceFixture) string { return permgen.MFAServerKey(f.server.String()) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newGraceFixture(t)
@@ -353,7 +353,7 @@ func TestGraceStore_BumpAfterTheReadVoidsTheGrant(t *testing.T) {
 // instead of SET NX.
 func TestGraceStore_SeedNeverOverwritesAGeneration(t *testing.T) {
 	f := newGraceFixture(t)
-	userKey := permgen.UserKey(f.actor.UserID.String())
+	userKey := permgen.MFAUserKey(f.actor.UserID.String())
 	f.mr.Del(userKey)
 	read := f.read()
 	require.NoError(t, f.mr.Set(userKey, "ugen-cache"))
@@ -376,8 +376,8 @@ func TestGraceStore_SecondGrantAdoptsTheFirstsSeed(t *testing.T) {
 	ctx := context.Background()
 	setup := func(t *testing.T) (graceFixture, GraceRead, GraceRead, GraceScope) {
 		f := newGraceFixture(t)
-		f.mr.Del(permgen.UserKey(f.actor.UserID.String()))
-		f.mr.Del(permgen.ServerKey(f.server.String()))
+		f.mr.Del(permgen.MFAUserKey(f.actor.UserID.String()))
+		f.mr.Del(permgen.MFAServerKey(f.server.String()))
 		second := DangerousActionGraceScope(f.server, 1<<4)
 		return f, f.read(), f.store.Read(ctx, f.actor, second), second
 	}
@@ -393,7 +393,7 @@ func TestGraceStore_SecondGrantAdoptsTheFirstsSeed(t *testing.T) {
 		f, first, other, second := setup(t)
 		stamped, err := f.store.GrantRead(ctx, first, GraceStrengthMFA)
 		require.NoError(t, err)
-		require.NoError(t, f.mr.Set(permgen.UserKey(f.actor.UserID.String()), "bumped-between-grants"))
+		require.NoError(t, f.mr.Set(permgen.MFAUserKey(f.actor.UserID.String()), "bumped-between-grants"))
 		require.NoError(t, f.store.Grant(ctx, other.AdoptGenerations(stamped), GraceStrengthMFA))
 		require.False(t, f.store.Read(ctx, f.actor, second).Covers(PurposeChannelDelete, GraceServerRule, enrolled))
 	})
@@ -413,7 +413,7 @@ func TestGraceStore_SecondGrantAdoptsTheFirstsSeed(t *testing.T) {
 // next action prompts.
 func TestGraceStore_FailedSeedGrantsNothing(t *testing.T) {
 	f := newGraceFixture(t)
-	f.mr.Del(permgen.UserKey(f.actor.UserID.String()))
+	f.mr.Del(permgen.MFAUserKey(f.actor.UserID.String()))
 	read := f.read()
 	f.mr.SetError("seed refused")
 
@@ -429,7 +429,7 @@ func TestGraceStore_FailedSeedGrantsNothing(t *testing.T) {
 // hand edit). Mutation: drop gensComplete from Covers.
 func TestGraceRead_AbsentGenerationsNeverMatch(t *testing.T) {
 	f := newGraceFixture(t)
-	f.mr.Del(permgen.ServerKey(f.server.String()))
+	f.mr.Del(permgen.MFAServerKey(f.server.String()))
 	require.NoError(t, f.mr.Set(f.key(), `{"cred_epoch":"epoch-1","user_gen":"ugen-1","server_gen":"","strength":"mfa"}`))
 	require.False(t, f.read().Covers(PurposeChannelDelete, GraceServerRule, enrolled))
 }
@@ -439,12 +439,12 @@ func TestGraceRead_AbsentGenerationsNeverMatch(t *testing.T) {
 // when that one moves.
 func TestGraceStore_DMScopeNeedsNoServerGeneration(t *testing.T) {
 	f := newGraceFixture(t)
-	f.mr.Del(permgen.ServerKey(f.server.String()))
+	f.mr.Del(permgen.MFAServerKey(f.server.String()))
 	f.scope = DeleteGraceScope(DMDeleteScope())
 	f.grant(t, GraceStrengthPassword)
 	require.True(t, f.read().Covers(PurposeDMMessageDelete, GraceOwnRule, unenrolled))
 
-	require.NoError(t, f.mr.Set(permgen.UserKey(f.actor.UserID.String()), "ugen-2"))
+	require.NoError(t, f.mr.Set(permgen.MFAUserKey(f.actor.UserID.String()), "ugen-2"))
 	require.False(t, f.read().Covers(PurposeDMMessageDelete, GraceOwnRule, unenrolled))
 }
 

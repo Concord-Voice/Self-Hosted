@@ -8,7 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -312,4 +315,269 @@ func TestCreateAdmin_RejectsDuplicateUsername(t *testing.T) {
 	handle, challenge := stepUpBegin(t, engine, "/admin/api/v1/admins/stepup", nil)
 	rec := postJSON(engine, "/admin/api/v1/admins", createBody(existing.Username, handle, signStepUp(t, va, challenge, flagUP|flagUV)))
 	assert.Equal(t, http.StatusConflict, rec.Code)
+}
+
+func TestEnroll_RejectsQueryStringsWithoutSpendingStateOrLogging(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	t.Cleanup(dbCleanup)
+	rdb, rCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(rCleanup)
+
+	var logs bytes.Buffer
+	gin.SetMode(gin.TestMode)
+	h, err := admin.NewHandler(db, rdb, logger.NewWithWriter(&logs), authHandlerCfg())
+	require.NoError(t, err)
+	engine := gin.New()
+	engine.POST("/admin/api/v1/enroll/begin", h.EnrollBegin)
+	engine.POST("/admin/api/v1/enroll/finish", h.EnrollFinish)
+
+	_, username, token := pendingAdminWithToken(t, db, rdb)
+	beginQueryCases := []struct {
+		name   string
+		target string
+		body   any
+	}{
+		{
+			name:   "query only credentials",
+			target: "/admin/api/v1/enroll/begin?username=" + url.QueryEscape(username) + "&password=" + url.QueryEscape(adminTestPassword) + "&token=" + url.QueryEscape(token),
+			body:   map[string]string{},
+		},
+		{
+			name:   "valid body with query token",
+			target: "/admin/api/v1/enroll/begin?token=" + url.QueryEscape(token),
+			body: map[string]string{
+				"username": username,
+				"password": adminTestPassword,
+				"token":    token,
+			},
+		},
+		{
+			name:   "bare question mark",
+			target: "/admin/api/v1/enroll/begin?",
+			body: map[string]string{
+				"username": username,
+				"password": adminTestPassword,
+				"token":    token,
+			},
+		},
+	}
+
+	// Fire more than the lockout threshold of query-bearing attempts to prove
+	// lockout budget is untouched before clean body-only enrollment.
+	for range 2 {
+		for _, tc := range beginQueryCases {
+			rec := postJSON(engine, tc.target, tc.body)
+			require.Equal(t, http.StatusUnauthorized, rec.Code, tc.name)
+			assert.Equal(t, "private, no-store", rec.Header().Get("Cache-Control"), tc.name)
+			assert.JSONEq(t, `{"error":"authentication failed"}`, rec.Body.String(), tc.name)
+			assert.NotContains(t, rec.Body.String(), username, tc.name)
+			assert.NotContains(t, rec.Body.String(), adminTestPassword, tc.name)
+			assert.NotContains(t, rec.Body.String(), token, tc.name)
+		}
+	}
+
+	// Clean body-only begin still succeeds (neither lockout nor token was spent).
+	beginRec := postJSON(engine, "/admin/api/v1/enroll/begin", map[string]string{
+		"username": username,
+		"password": adminTestPassword,
+		"token":    token,
+	})
+	require.Equal(t, http.StatusOK, beginRec.Code, beginRec.Body.String())
+	assert.Equal(t, "private, no-store", beginRec.Header().Get("Cache-Control"))
+	var beginResp struct {
+		Handle    string                       `json:"handle"`
+		PublicKey *protocol.CredentialCreation `json:"publicKey"`
+	}
+	require.NoError(t, json.Unmarshal(beginRec.Body.Bytes(), &beginResp))
+
+	va := newVirtualAuthenticator(t, uuid.MustParse(testAllowedAAGID))
+	attBody := va.attestationResponse(t, testAdminRPID, beginResp.PublicKey.Response.Challenge.String(), testAdminOrigin, flagUP|flagUV)
+
+	for _, target := range []string{
+		"/admin/api/v1/enroll/finish?handle=" + url.QueryEscape(beginResp.Handle),
+		"/admin/api/v1/enroll/finish?",
+	} {
+		rec := postJSON(engine, target, map[string]any{ // #nosec G101 -- "credential_name" is a key-name label, not a secret
+			"handle":          beginResp.Handle,
+			"attestation":     json.RawMessage(attBody),
+			"credential_name": "yubikey-primary",
+		})
+		require.Equal(t, http.StatusUnauthorized, rec.Code, target)
+		assert.Equal(t, "private, no-store", rec.Header().Get("Cache-Control"), target)
+		assert.JSONEq(t, `{"error":"authentication failed"}`, rec.Body.String(), target)
+		assert.NotContains(t, rec.Body.String(), beginResp.Handle, target)
+	}
+
+	// Clean body-only finish still succeeds (handle was not consumed).
+	finishRec := postJSON(engine, "/admin/api/v1/enroll/finish", map[string]any{ // #nosec G101 -- "credential_name" is a key-name label, not a secret
+		"handle":          beginResp.Handle,
+		"attestation":     json.RawMessage(attBody),
+		"credential_name": "yubikey-primary",
+	})
+	require.Equal(t, http.StatusOK, finishRec.Code, finishRec.Body.String())
+	assert.Equal(t, "private, no-store", finishRec.Header().Get("Cache-Control"))
+
+	// Malformed JSON still carries private, no-store.
+	badJSONReq := httptest.NewRequest(http.MethodPost, "/admin/api/v1/enroll/begin", strings.NewReader(`{`))
+	badJSONReq.Header.Set("Content-Type", "application/json")
+	badJSONRec := httptest.NewRecorder()
+	engine.ServeHTTP(badJSONRec, badJSONReq)
+	assert.Equal(t, http.StatusBadRequest, badJSONRec.Code)
+	assert.Equal(t, "private, no-store", badJSONRec.Header().Get("Cache-Control"))
+
+	logOutput := logs.String()
+	assert.NotContains(t, logOutput, username)
+	assert.NotContains(t, logOutput, adminTestPassword)
+	assert.NotContains(t, logOutput, token)
+	assert.NotContains(t, logOutput, beginResp.Handle)
+	assert.NotContains(t, logOutput, "token=")
+	assert.NotContains(t, logOutput, "handle=")
+}
+
+func TestEnroll_MismatchedAdminReturnsUniform401AndBurnsToken(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	t.Cleanup(dbCleanup)
+	rdb, rCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(rCleanup)
+
+	_, usernameA, tokenA := pendingAdminWithToken(t, db, rdb)
+	_, usernameB, _ := pendingAdminWithToken(t, db, rdb)
+	engine, _ := adminEnrollEngine(t, db, rdb)
+
+	mismatchRec := postJSON(engine, "/admin/api/v1/enroll/begin", map[string]string{
+		"username": usernameB,
+		"password": adminTestPassword,
+		"token":    tokenA,
+	})
+	require.Equal(t, http.StatusUnauthorized, mismatchRec.Code)
+	assert.Equal(t, "private, no-store", mismatchRec.Header().Get("Cache-Control"))
+	assert.JSONEq(t, `{"error":"authentication failed"}`, mismatchRec.Body.String())
+	assert.NotContains(t, mismatchRec.Body.String(), tokenA)
+	assert.NotContains(t, mismatchRec.Body.String(), usernameA)
+	assert.NotContains(t, mismatchRec.Body.String(), usernameB)
+
+	// Fail-closed: the misrouted token was burned single-use by GETDEL.
+	ownerRetry := postJSON(engine, "/admin/api/v1/enroll/begin", map[string]string{
+		"username": usernameA,
+		"password": adminTestPassword,
+		"token":    tokenA,
+	})
+	require.Equal(t, http.StatusUnauthorized, ownerRetry.Code)
+	assert.Equal(t, "private, no-store", ownerRetry.Header().Get("Cache-Control"))
+	assert.JSONEq(t, `{"error":"authentication failed"}`, ownerRetry.Body.String())
+}
+
+func TestEnroll_ConcurrentBeginAndFinishAllowExactlyOneSuccess(t *testing.T) {
+	db, dbCleanup := testhelpers.SetupTestDB(t)
+	t.Cleanup(dbCleanup)
+	rdb, rCleanup := testhelpers.SetupTestRedis(t)
+	t.Cleanup(rCleanup)
+
+	_, username, token := pendingAdminWithToken(t, db, rdb)
+	engine, _ := adminEnrollEngine(t, db, rdb)
+
+	// N = 5 stays within the per-account/per-IP lockout threshold so all 5
+	// goroutines race directly on ConsumeEnrollmentToken (GETDEL).
+	const workers = 5
+	type beginOutcome struct {
+		code   int
+		cache  string
+		body   string
+		handle string
+		pubKey *protocol.CredentialCreation
+	}
+	beginOutcomes := make([]beginOutcome, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			rec := postJSON(engine, "/admin/api/v1/enroll/begin", map[string]string{
+				"username": username,
+				"password": adminTestPassword,
+				"token":    token,
+			})
+			outcome := beginOutcome{
+				code:  rec.Code,
+				cache: rec.Header().Get("Cache-Control"),
+				body:  rec.Body.String(),
+			}
+			if rec.Code == http.StatusOK {
+				var parsed struct {
+					Handle    string                       `json:"handle"`
+					PublicKey *protocol.CredentialCreation `json:"publicKey"`
+				}
+				if json.Unmarshal(rec.Body.Bytes(), &parsed) == nil {
+					outcome.handle = parsed.Handle
+					outcome.pubKey = parsed.PublicKey
+				}
+			}
+			beginOutcomes[idx] = outcome
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var winner beginOutcome
+	beginOK := 0
+	begin401 := 0
+	for _, out := range beginOutcomes {
+		assert.Equal(t, "private, no-store", out.cache)
+		switch out.code {
+		case http.StatusOK:
+			beginOK++
+			winner = out
+		case http.StatusUnauthorized:
+			begin401++
+			assert.JSONEq(t, `{"error":"authentication failed"}`, out.body)
+		default:
+			t.Fatalf("unexpected concurrent EnrollBegin status %d: %s", out.code, out.body)
+		}
+	}
+	require.Equal(t, 1, beginOK, "exactly one concurrent EnrollBegin must succeed")
+	require.Equal(t, workers-1, begin401)
+	require.NotEmpty(t, winner.handle)
+	require.NotNil(t, winner.pubKey)
+
+	// Concurrent EnrollFinish on the single handle: strictly one succeeds.
+	va := newVirtualAuthenticator(t, uuid.MustParse(testAllowedAAGID))
+	attBody := va.attestationResponse(t, testAdminRPID, winner.pubKey.Response.Challenge.String(), testAdminOrigin, flagUP|flagUV)
+
+	finishCodes := make([]int, workers)
+	finishCache := make([]string, workers)
+	finishStart := make(chan struct{})
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-finishStart
+			rec := postJSON(engine, "/admin/api/v1/enroll/finish", map[string]any{ // #nosec G101 -- "credential_name" is a key-name label, not a secret
+				"handle":          winner.handle,
+				"attestation":     json.RawMessage(attBody),
+				"credential_name": "yubikey-primary",
+			})
+			finishCodes[idx] = rec.Code
+			finishCache[idx] = rec.Header().Get("Cache-Control")
+		}(i)
+	}
+	close(finishStart)
+	wg.Wait()
+
+	finishOK := 0
+	finish401 := 0
+	for i, code := range finishCodes {
+		assert.Equal(t, "private, no-store", finishCache[i])
+		switch code {
+		case http.StatusOK:
+			finishOK++
+		case http.StatusUnauthorized:
+			finish401++
+		default:
+			t.Fatalf("unexpected concurrent EnrollFinish status %d", code)
+		}
+	}
+	assert.Equal(t, 1, finishOK, "exactly one concurrent EnrollFinish must succeed")
+	assert.Equal(t, workers-1, finish401)
 }

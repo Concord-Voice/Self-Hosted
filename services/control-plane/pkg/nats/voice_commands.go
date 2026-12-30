@@ -630,13 +630,21 @@ func NewVoiceCommandClient(ctx context.Context, url string) (*VoiceCommandClient
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	credentials, err := CredentialsFromEnvironment()
+	if err != nil {
+		return nil, err
+	}
+	credentialOptions, err := credentials.Options(url, IdentityControlPlane)
+	if err != nil {
+		return nil, err
+	}
 	dialer := &voiceCommandConnectDialer{}
 	closed := make(chan struct{})
 	stopCancellation := context.AfterFunc(ctx, func() {
 		dialer.closeConnections()
 		close(closed)
 	})
-	connection, err := natssdk.Connect(url,
+	connection, err := natssdk.Connect(url, append(credentialOptions,
 		natssdk.Name("concordvoice-voice-command-transport"),
 		natssdk.NoReconnect(), natssdk.Timeout(voiceCommandAPIBudget),
 		natssdk.SkipHostLookup(), natssdk.SetCustomDialer(voiceCommandDialFunc(func(network, address string) (net.Conn, error) {
@@ -647,7 +655,7 @@ func NewVoiceCommandClient(ctx context.Context, url string) (*VoiceCommandClient
 		natssdk.ErrorHandler(func(_ *natssdk.Conn, sub *natssdk.Subscription, err error) {
 			log.Print(asyncErrorLogLine(sub, err))
 		}),
-	)
+	)...)
 	if !stopCancellation() {
 		<-closed
 	}

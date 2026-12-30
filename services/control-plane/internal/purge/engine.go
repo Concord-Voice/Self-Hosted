@@ -60,6 +60,13 @@ type DeleteSpec struct {
 	// self-purge soft-lock sets it to the messages it counted, so one sent
 	// after the count is not deleted uncounted; empty deletes nothing.
 	OnlyIDs []string
+	// SelfFenceAuthor and SelfFenceIDs fence only rows authored by
+	// SelfFenceAuthor when Author is nil (an all-author purge): rows by other
+	// authors (including anonymized NULL user_id rows) are unaffected, while
+	// rows by SelfFenceAuthor must appear in SelfFenceIDs. An empty
+	// SelfFenceIDs permits zero rows by SelfFenceAuthor.
+	SelfFenceAuthor *string
+	SelfFenceIDs    []string
 	// BeforeDeleteTx is an optional single-delete authorization hook. It runs
 	// after the transaction opens and before the victim row is locked; bulk
 	// purge paths never invoke it.
@@ -199,6 +206,7 @@ WHERE channel_id = $1
   AND ($5::uuid[] IS NULL OR id = ANY($5::uuid[]))
   AND ($6::boolean OR (pinned_at IS NULL
        AND NOT (id = ANY(COALESCE($7::uuid[], '{}'::uuid[])))))
+  AND ($8::uuid IS NULL OR user_id IS DISTINCT FROM $8 OR id = ANY(COALESCE($9::uuid[], '{}'::uuid[])))
 ORDER BY created_at, id
 LIMIT $4
 FOR UPDATE`,
@@ -207,6 +215,7 @@ WHERE channel_id = $1
   AND ($2::timestamptz IS NULL OR created_at >= $2::timestamptz)
   AND ($3::uuid IS NULL OR user_id = $3)
   AND ($4::uuid[] IS NULL OR id = ANY($4::uuid[]))
+  AND ($5::uuid IS NULL OR user_id IS DISTINCT FROM $5 OR id = ANY(COALESCE($6::uuid[], '{}'::uuid[])))
   AND pinned_at IS NOT NULL`,
 		selectExpiry: `SELECT id, pinned_at IS NOT NULL FROM messages
 WHERE id = ANY($1::uuid[])
@@ -239,6 +248,7 @@ WHERE conversation_id = $1
   AND ($5::uuid[] IS NULL OR id = ANY($5::uuid[]))
   AND ($6::boolean OR (pinned_at IS NULL
        AND NOT (id = ANY(COALESCE($7::uuid[], '{}'::uuid[])))))
+  AND ($8::uuid IS NULL OR user_id IS DISTINCT FROM $8 OR id = ANY(COALESCE($9::uuid[], '{}'::uuid[])))
 ORDER BY created_at, id
 LIMIT $4
 FOR UPDATE`,
@@ -247,6 +257,7 @@ WHERE conversation_id = $1
   AND ($2::timestamptz IS NULL OR created_at >= $2::timestamptz)
   AND ($3::uuid IS NULL OR user_id = $3)
   AND ($4::uuid[] IS NULL OR id = ANY($4::uuid[]))
+  AND ($5::uuid IS NULL OR user_id IS DISTINCT FROM $5 OR id = ANY(COALESCE($6::uuid[], '{}'::uuid[])))
   AND pinned_at IS NOT NULL`,
 		selectExpiry: `SELECT id, pinned_at IS NOT NULL FROM dm_messages
 WHERE id = ANY($1::uuid[])
@@ -812,7 +823,7 @@ func (e *Engine) selectVictims(ctx context.Context, tx *sql.Tx, queries deleteQu
 		keptIDs = append(keptIDs, id)
 	}
 	rows, err := tx.QueryContext(ctx, queries.selectBatch, ds.ScopeID, p.RangeFrom, ds.Author, e.maxBatch,
-		pq.Array(ds.OnlyIDs), p.IncludePinned, pq.Array(keptIDs))
+		pq.Array(ds.OnlyIDs), p.IncludePinned, pq.Array(keptIDs), ds.SelfFenceAuthor, pq.Array(ds.SelfFenceIDs))
 	if err != nil {
 		return nil, fmt.Errorf("purge: select batch victims: %w", err)
 	}
@@ -837,7 +848,8 @@ func (e *Engine) selectVictims(ctx context.Context, tx *sql.Tx, queries deleteQu
 
 // capturePinned adds every currently pinned row in the spec's scope to kept.
 func (e *Engine) capturePinned(ctx context.Context, tx *sql.Tx, queries deleteQuerySet, p Plan, ds DeleteSpec, kept map[string]struct{}) error {
-	rows, err := tx.QueryContext(ctx, queries.selectPinned, ds.ScopeID, p.RangeFrom, ds.Author, pq.Array(ds.OnlyIDs))
+	rows, err := tx.QueryContext(ctx, queries.selectPinned, ds.ScopeID, p.RangeFrom, ds.Author, pq.Array(ds.OnlyIDs),
+		ds.SelfFenceAuthor, pq.Array(ds.SelfFenceIDs))
 	if err != nil {
 		return fmt.Errorf("purge: capture pinned messages: %w", err)
 	}

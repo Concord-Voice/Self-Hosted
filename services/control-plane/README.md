@@ -91,7 +91,7 @@ Run `ls internal/` for the current package set. The packages group as follows.
 - **Messaging** — `messages` (CRUD with E2EE enforcement), `dm`, `dmblock` (durable blocked-pair reconciliation), `dmvisibility` (DM hidden ranges), `expiration` (message expiry), `websocket` (hub: messaging, presence, DMs), `purge` (message-purge engine), `keyrotation` (channel session key rotation), `klipy` (GIF integration)
 - **Presence** — `presence` (audience authority), `activepresence`, `graphpresence`, `presencecapture`, `presencehistory` (Activity History), `presencehook`, `voicepresence`
 - **Media and storage** — `media` (file handling), `storage` (object storage abstraction), `voice` (NATS coordination with the media-plane), `voicecommand` (voice-enforcement wire contract), `roomplacement` (media room ownership fence)
-- **Accounts and commerce** — `users`, `privacy` (GDPR erasure), `notifications` (mute preferences), `subscriptions`, `entitlements`, `redemption` (redemption codes), `feedback`, `feedbackscreenshots` (feedback screenshot lifecycle)
+- **Accounts and commerce** — `users`, `privacy` (GDPR erasure), `notifications` (mute preferences), `subscriptions`, `entitlements`, `redemption` (redemption codes), `feedback`, `feedbackscreenshots` (feedback screenshot lifecycle), `reportcontract` (content-reporting `report/v1` and `msg-digest/v1` contract and self-hosted disabled handler)
 - **Operations** — `admin` (Admin/Operations console identity), `opsmetrics` (aggregate metric boundary), `updates` (client update management), `email`, `cfkv` (Cloudflare Workers KV client for SSO), `ingressbudget` (unauthenticated ingress admission control), `health` (readiness), `securityevent` (security-event stream), `migrationrunner` (boot-time migrations), `testhelpers`
 - **Account-key authority** — `authority` (the authority's `server`, `store`, `tlspin`, `policy` and `signer`, and its test fixtures), `authoritycontract` (the frozen protocol v1 codec), `authorityclient` (the control plane's client for the authority: its configuration, the poll that follows the authority's signer and trust file and decides when signing is open, `send` transport (the outbox's requests, the relay's cancels, and the reads of the authority's signer, of an account's head and history, and of the list of pending heads), `outbox`, `sign`, `enroll` (the key enrollment route's backend and its challenge, the receipt that verifies the authority's answer before it marks a key binding active, the sweep that verifies an inconclusive receipt again, and the sweep that clears a receipt that a delegation renewal overtook), `monitor` (the accounts whose head is pending or disputed, in memory, each head verified; `startup` runs a pass after each poll, and the relay asks for one live read at a time for an account), and `startup`, which `cmd/server` runs when `ACCOUNT_AUTHORITY_URLS` is set), `authorityrelay` (the open route that forwards an owner's cancel of a pending root key change; it reaches no database), `keystatus` (a standard-library-only leaf: the key binding status vocabulary, the registration marker, and the refuse and supersede checks the key writers call)
 
@@ -117,20 +117,16 @@ Run `ls internal/` for the current package set. The packages group as follows.
    # Edit .env with your configuration
    ```
 
-3. **Start infrastructure** (using Docker Compose from project root)
+3. **Start infrastructure and both services** from the project root
    ```bash
    cd ../..
-   # Both -f flags are required — docker-compose.dev.yml carries the
-   # `name: concordvoice-dev` compose project key.
-   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
+   ./scripts/concord-dev.sh up --skip-client
    ```
 
-4. **Run the service**
-   ```bash
-   go run cmd/server/main.go
-   ```
-
-The service will start on port 8080 by default.
+The wrapper provisions the local NATS identities and starts the control plane on port 8080.
+For a standalone process, follow the [development guide](../../docs/development.md)
+to export the control-plane NKey, TLS paths and bus keyring before running
+`go run ./cmd/server` from this directory.
 
 ### Environment Variables
 
@@ -140,7 +136,8 @@ PORT=8080
 DATABASE_URL=postgres://concord:concord_dev_password@localhost:5432/concord?sslmode=disable
 REDIS_URL=redis://:concord_dev_redis@localhost:6379
 JWT_SECRET=your-secret-key
-NATS_URL=nats://localhost:4222
+# Use the wrapper or the control-plane exports from the development guide.
+NATS_URL=tls://127.0.0.1:4222
 MEDIA_PLANE_URL=http://localhost:3000
 
 # TRUSTED_PROXY_CIDRS — Comma-separated IPv4/IPv6 proxy peers whose

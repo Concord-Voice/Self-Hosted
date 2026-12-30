@@ -391,6 +391,26 @@ func TestActivityService_ClearEndedPrivateCall(t *testing.T) {
 	}
 }
 
+func TestActivityService_ReplayEndedPrivateCallNeverDeletesStoredActivity(t *testing.T) {
+	for _, token := range []uuid.UUID{uuid.Nil, activityServiceCall, uuid.New()} {
+		service, _, store, delivery, _ := newActivityServiceFixture(CategoryPrivateCall)
+		service.absentRecipients = func(context.Context, uuid.UUID, PolicyInput) (map[uuid.UUID]bool, error) {
+			return map[uuid.UUID]bool{activityServiceViewer: true}, nil
+		}
+		store.getFound = token != uuid.Nil
+		store.getState = ActivityState{SourceToken: token, SourceVersion: 7}
+		require.NoError(t, service.ReplayEndedPrivateCall(context.Background(), activityServiceRoom,
+			activityServiceCall, []uuid.UUID{activityServiceSender}))
+		require.Empty(t, store.deletes)
+		require.Zero(t, delivery.disconnectAllCalls)
+		if token == uuid.Nil {
+			require.Len(t, delivery.endedClears, 1)
+		} else {
+			require.Empty(t, delivery.endedClears)
+		}
+	}
+}
+
 func TestActivityService_ClearEndedPrivateCallRefusesWithoutDependencies(t *testing.T) {
 	var service *ActivityService
 	require.Error(t, service.ClearEndedPrivateCall(context.Background(), uuid.New(), uuid.New(), nil))
