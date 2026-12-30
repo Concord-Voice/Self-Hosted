@@ -30,9 +30,11 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+People who stay in a voice channel or call no longer lose their server connection for a moment when someone else leaves.
+
 ### Fixed
 
-- **Voice:** When someone leaves a voice channel or call, the people who stay keep their connection. Before, the server closed and reopened the connection of everyone who could see that person's activity badge.
+- **Voice:** When someone leaves a voice channel or call, the people who stay keep their connection. Before, the server closed the connection of everyone who could see that person's activity badge, and their apps had to reconnect.
 
 ## [0.7.1] - 2026-12-30
 
