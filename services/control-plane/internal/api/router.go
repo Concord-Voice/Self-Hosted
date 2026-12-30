@@ -1100,6 +1100,23 @@ func startMemberActivity(ctx context.Context, db *sql.DB, hub *websocket.Hub, lo
 	return true, stop
 }
 
+func initEmailService(cfg *config.Config, log *logger.Logger, deps RouterDependencies, emailPolicy string) *email.Service {
+	if emailPolicy == config.EmailPolicyDisabled {
+		return nil
+	}
+	svc := email.NewService(cfg, log)
+	svc.SetTrustedRoots(deps.SMTPRootCAs)
+	return svc
+}
+
+func wireEmailService(emailSvc *email.Service, authHandler *auth.Handler, mfaHandler *mfa.Handler) {
+	if emailSvc == nil {
+		return
+	}
+	authHandler.SetEmailService(emailSvc)
+	mfaHandler.SetEmailService(emailSvc)
+}
+
 // NewRouter creates a new API router and returns its background runtime dependencies.
 func NewRouter(
 	lifecycleCtx context.Context,
@@ -1301,11 +1318,7 @@ func NewRouter(
 
 	// Initialize email service only when email is enabled/optional; when
 	// EMAIL_POLICY=disabled keep emailSvc nil so zero outbound SMTP is possible.
-	var emailSvc *email.Service
-	if emailPolicy != config.EmailPolicyDisabled {
-		emailSvc = email.NewService(cfg, log)
-		emailSvc.SetTrustedRoots(dependencies.SMTPRootCAs)
-	}
+	emailSvc := initEmailService(cfg, log, dependencies, emailPolicy)
 
 	// Credential-epoch fence (#2201): the single process-wide verifier/mutator
 	// for users.credential_epoch. Injected into AuthRequired, the WS surfaces,
@@ -1321,9 +1334,7 @@ func NewRouter(
 	authHandler.SetSecurityEvents(securityEvents)
 	authHandler.SetPresenceHistory(presenceHistoryService)
 	authHandler.SetRegistrationPolicy(emailPolicy, agePolicy)
-	if emailSvc != nil {
-		authHandler.SetEmailService(emailSvc)
-	}
+	wireEmailService(emailSvc, authHandler, mfaHandler)
 	authHandler.SetRecoveryLegacyCode(!cfg.RecoveryLegacyCodeDisabled)
 	authHandler.SetCredentialFence(credFence)
 	authHandler.SetRequireMFAAtSignup(cfg.RequireMFAAtSignup)
@@ -1344,9 +1355,6 @@ func NewRouter(
 	authHandler.SetDefaultMethodReader(stepup.DefaultMethodReader(db))
 	mfaHandler.SetLoginCompleter(authHandler)
 	mfaHandler.SetRecoveryCompleter(authHandler)
-	if emailSvc != nil {
-		mfaHandler.SetEmailService(emailSvc)
-	}
 	// A committed factor change bumps the user's permission generation (#3453):
 	// the MFA mask reads P1, so a cached value would otherwise outlive it. It
 	// then tells the user's own clients to re-read (#3456).

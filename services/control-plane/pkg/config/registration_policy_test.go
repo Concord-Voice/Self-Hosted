@@ -122,4 +122,26 @@ func TestValidateProductionEmailAndAgePolicies(t *testing.T) {
 	cfg.EmailPolicy = EmailPolicyDisabled
 	cfg.AgePolicy = AgePolicyDisabled
 	require.NoError(t, cfg.validate())
+
+	// Invalid policy values rejected in production.
+	cfg = validProductionConfig()
+	cfg.InstanceType = InstanceTypeSelfHosted
+	cfg.CloudflareR2 = CloudflareR2Config{}
+	cfg.FeedbackScreenshotR2 = CloudflareR2Config{}
+	cfg.RequireMFAAtSignup = false
+	cfg.EmailPolicy = "bogus"
+	require.ErrorContains(t, cfg.validate(), "EMAIL_POLICY must be one of required, optional, or disabled.")
+
+	cfg.EmailPolicy = EmailPolicyDisabled
+	cfg.AgePolicy = "bogus"
+	require.ErrorContains(t, cfg.validate(), "AGE_POLICY must be enabled or disabled.")
+}
+
+func TestLocalRecoveryModes(t *testing.T) {
+	assert.Equal(t, []string{"recovery_key", "trusted_device", "admin_token"}, LocalRecoveryModes(true, EmailPolicyDisabled))
+	assert.Equal(t, []string{"recovery_key", "trusted_device"}, LocalRecoveryModes(false, EmailPolicyDisabled))
+	assert.Equal(t, []string{"email", "recovery_key", "trusted_device", "admin_token"}, LocalRecoveryModes(true, EmailPolicyOptional))
+	assert.Equal(t, []string{"email", "recovery_key", "trusted_device"}, LocalRecoveryModes(false, EmailPolicyOptional))
+	assert.Equal(t, []string{"email", "recovery_key", "trusted_device"}, LocalRecoveryModes(true, EmailPolicyRequired))
+	assert.Equal(t, []string{"email", "recovery_key", "trusted_device"}, LocalRecoveryModes(false, EmailPolicyRequired))
 }

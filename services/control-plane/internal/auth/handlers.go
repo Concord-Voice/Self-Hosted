@@ -2185,37 +2185,13 @@ func (h *Handler) Login(c *gin.Context) {
 	}
 
 	if h.db == nil {
-		if h.checkLoginLockout(ctx, unknownLoginLockoutKey(identifier)) {
-			h.emitHTTPEvent(c, accountLockedEvent())
-			c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
-			return
-		}
-		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
-		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
+		h.handleMissingLoginDB(ctx, c, identifier)
 		return
 	}
 
 	user, loginEpoch, mfaSeen, err := h.lookupUserForLoginByIdentifier(identifier, isEmail)
 	if err == sql.ErrNoRows {
-		unknownKey := unknownLoginLockoutKey(identifier)
-		if h.checkLoginLockout(ctx, unknownKey) {
-			h.emitHTTPEvent(c, accountLockedEvent())
-			c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
-			return
-		}
-		if dummyLoginPasswordHash != "" {
-			_, _ = VerifyPassword(req.Password, dummyLoginPasswordHash)
-		}
-		if h.recordFailedLogin(ctx, unknownKey) != nil {
-			h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
-			c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
-			return
-		}
-		if !middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig()) {
-			return
-		}
-		h.emitHTTPEvent(c, loginInvalidCredentialsEvent())
-		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+		h.handleUnknownLoginIdentifier(ctx, c, identifier, req.Password)
 		return
 	}
 	if err != nil {
@@ -2258,14 +2234,7 @@ func (h *Handler) Login(c *gin.Context) {
 	}
 	rememberMe := resolveRememberMe(&req)
 
-	passkeyVerified := false
-	if req.PasskeyToken != "" {
-		if pv, ok := h.mfaChecker.(passkeyLoginTokenVerifier); ok {
-			if err := pv.VerifyPasskeyLoginToken(ctx, req.PasskeyToken, user.ID, loginEpoch); err == nil {
-				passkeyVerified = true
-			}
-		}
-	}
+	passkeyVerified := h.isPasskeyLoginVerified(ctx, req.PasskeyToken, user.ID, loginEpoch)
 
 	if !passkeyVerified && h.mfaChecker != nil && h.handleMFAChallenge(ctx, c, user.ID, rememberMe, loginEpoch, securityevent.AuthPassword) {
 		return
@@ -2274,6 +2243,49 @@ func (h *Handler) Login(c *gin.Context) {
 	// No MFA was owed when that was read. Refuse the mint if MFA was turned on
 	// since; the next attempt is challenged.
 	h.CompleteLoginWithProof(c, user.ID, rememberMe, loginEpoch, securityevent.AuthPassword, h.noMFAEnabledSince(user.ID, mfaSeen))
+}
+
+func (h *Handler) handleMissingLoginDB(ctx context.Context, c *gin.Context, identifier string) {
+	if h.checkLoginLockout(ctx, unknownLoginLockoutKey(identifier)) {
+		h.emitHTTPEvent(c, accountLockedEvent())
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+		return
+	}
+	h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
+	c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
+}
+
+func (h *Handler) handleUnknownLoginIdentifier(ctx context.Context, c *gin.Context, identifier, password string) {
+	unknownKey := unknownLoginLockoutKey(identifier)
+	if h.checkLoginLockout(ctx, unknownKey) {
+		h.emitHTTPEvent(c, accountLockedEvent())
+		c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+		return
+	}
+	if dummyLoginPasswordHash != "" {
+		_, _ = VerifyPassword(password, dummyLoginPasswordHash)
+	}
+	if h.recordFailedLogin(ctx, unknownKey) != nil {
+		h.emitHTTPEvent(c, securityevent.Event{EventType: securityevent.EventDependency, Outcome: securityevent.OutcomeDegraded, Severity: securityevent.SeverityHigh, ReasonCode: securityevent.ReasonDependencyUnavailable, RouteTemplate: securityevent.RouteAuthLogin})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errMsgLoginFailed})
+		return
+	}
+	if !middleware.RecordAuthFailure(c, h.redis, middleware.DefaultAuthBanConfig()) {
+		return
+	}
+	h.emitHTTPEvent(c, loginInvalidCredentialsEvent())
+	c.JSON(http.StatusUnauthorized, gin.H{"error": errMsgInvalidCredentials})
+}
+
+func (h *Handler) isPasskeyLoginVerified(ctx context.Context, token, userID, loginEpoch string) bool {
+	if token == "" {
+		return false
+	}
+	pv, ok := h.mfaChecker.(passkeyLoginTokenVerifier)
+	if !ok {
+		return false
+	}
+	return pv.VerifyPasskeyLoginToken(ctx, token, userID, loginEpoch) == nil
 }
 
 // CompleteLogin issues tokens and creates a session for the given user.

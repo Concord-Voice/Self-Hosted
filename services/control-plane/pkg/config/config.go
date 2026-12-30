@@ -1764,7 +1764,7 @@ func (c *Config) validateProduction() error {
 		// rejected earlier, regardless of environment.
 		{(c.TURNSecret == "") == (c.TURNSecretFile == ""),
 			"exactly one of TURN_SECRET or TURN_SECRET_FILE must be set in production. Neither leaves voice with no TURN credential source; both leaves the active key ambiguous."},
-		{c.SMTPHost == "" && (!IsSelfHostedInstance(c.InstanceType) || c.EmailPolicy != EmailPolicyDisabled),
+		{c.smtpHostMissingInProduction(),
 			"SMTP_HOST must be set in production. Email verification cannot fall back to dev mode (logging codes to stdout) in production."},
 		{c.StorageAccessKey == "",
 			"STORAGE_ACCESS_KEY (or MINIO_ACCESS_KEY alias) must be set in production."},
@@ -1862,14 +1862,6 @@ func (c *Config) validateProduction() error {
 			"CF_ACCESS_TEAM_DOMAIN must be the https Cloudflare Access team domain (JWKS + issuer source) when ADMIN_CONSOLE_ENABLED=true."},
 		{!IsSelfHostedInstance(c.InstanceType) && !c.RequireMFAAtSignup,
 			"REQUIRE_MFA_AT_SIGNUP must be true in production on SaaS deployments."},
-		{c.EmailPolicy != "" && c.EmailPolicy != EmailPolicyRequired && c.EmailPolicy != EmailPolicyOptional && c.EmailPolicy != EmailPolicyDisabled,
-			"EMAIL_POLICY must be one of required, optional, or disabled."},
-		{!IsSelfHostedInstance(c.InstanceType) && c.EmailPolicy != "" && c.EmailPolicy != EmailPolicyRequired,
-			"EMAIL_POLICY must be required on SaaS deployments."},
-		{c.AgePolicy != "" && c.AgePolicy != AgePolicyEnabled && c.AgePolicy != AgePolicyDisabled,
-			"AGE_POLICY must be enabled or disabled."},
-		{!IsSelfHostedInstance(c.InstanceType) && c.AgePolicy != "" && c.AgePolicy != AgePolicyEnabled,
-			"AGE_POLICY must be enabled on SaaS deployments."},
 		// #1303 — redemption admin token. An UNSET token is allowed in
 		// production (it simply disables the HTTP code-generation endpoint;
 		// codes can still be issued via the CLI). But a SET-yet-weak token is a
@@ -1899,10 +1891,40 @@ func (c *Config) validateProduction() error {
 		}
 	}
 
+	if err := c.validateRegistrationPolicyProduction(); err != nil {
+		return err
+	}
+
 	if err := c.validateAttestation(); err != nil {
 		return err
 	}
 
+	return nil
+}
+
+func (c *Config) smtpHostMissingInProduction() bool {
+	return c.SMTPHost == "" && (!IsSelfHostedInstance(c.InstanceType) || c.EmailPolicy != EmailPolicyDisabled)
+}
+
+func (c *Config) validateRegistrationPolicyProduction() error {
+	guards := []struct {
+		bad bool
+		msg string
+	}{
+		{c.EmailPolicy != "" && c.EmailPolicy != EmailPolicyRequired && c.EmailPolicy != EmailPolicyOptional && c.EmailPolicy != EmailPolicyDisabled,
+			"EMAIL_POLICY must be one of required, optional, or disabled."},
+		{!IsSelfHostedInstance(c.InstanceType) && c.EmailPolicy != "" && c.EmailPolicy != EmailPolicyRequired,
+			"EMAIL_POLICY must be required on SaaS deployments."},
+		{c.AgePolicy != "" && c.AgePolicy != AgePolicyEnabled && c.AgePolicy != AgePolicyDisabled,
+			"AGE_POLICY must be enabled or disabled."},
+		{!IsSelfHostedInstance(c.InstanceType) && c.AgePolicy != "" && c.AgePolicy != AgePolicyEnabled,
+			"AGE_POLICY must be enabled on SaaS deployments."},
+	}
+	for _, g := range guards {
+		if g.bad {
+			return fmt.Errorf("FATAL: %s", g.msg)
+		}
+	}
 	return nil
 }
 

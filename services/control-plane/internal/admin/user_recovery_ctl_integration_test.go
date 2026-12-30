@@ -28,14 +28,14 @@ func TestRunIssueUserRecoveryCLI_Integration(t *testing.T) {
 	require.NoError(t, err)
 
 	var stdout, stderr bytes.Buffer
-	err = runIssueUserRecoveryCLI(context.Background(), adminCtlDeps{
+	code := runAdminCtl(context.Background(), adminCtlDeps{
 		db:           db,
 		instanceType: config.InstanceTypeSelfHosted,
 		audit:        NewAuditLog(db),
 		stdout:       &stdout,
 		stderr:       &stderr,
-	}, []string{"--username", username, "--ttl", "10m"})
-	require.NoError(t, err)
+	}, []string{verbIssueUserRecovery, "--username", username, "--ttl", "10m"})
+	require.Equal(t, 0, code, "stderr=%s", stderr.String())
 
 	out := stdout.String()
 	var token string

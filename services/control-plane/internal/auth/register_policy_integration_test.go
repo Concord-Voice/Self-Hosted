@@ -104,6 +104,7 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 
 	r := gin.New()
 	r.POST("/api/v1/auth/register", h.Register)
+	r.POST("/api/v1/auth/login", h.Login)
 	r.POST("/api/v1/auth/recovery/verify-local", h.RecoveryVerifyLocal)
 
 	pubB64, wrappedB64, saltB64 := testRegisterKeyMaterial(t)
@@ -219,4 +220,49 @@ func TestDirectNoEmailRegistration_WithInviteRaceAndLocalRecovery(t *testing.T) 
 	require.Equal(t, http.StatusOK, wMFA.Code, "body=%s", wMFA.Body.String())
 	assert.False(t, mfaStub.issued)
 	assert.Contains(t, wMFA.Body.String(), `"mfa_required":true`)
+
+	// Unknown token returns 401 with invalid_local_recovery_token.
+	wBadTok := doVerify("not-a-real-token")
+	require.Equal(t, http.StatusUnauthorized, wBadTok.Code)
+	var badTokResp map[string]any
+	require.NoError(t, json.Unmarshal(wBadTok.Body.Bytes(), &badTokResp))
+	assert.Equal(t, "invalid_local_recovery_token", badTokResp["code"])
+
+	// Unknown username login runs dummy Argon2id equalization and returns 401.
+	unknownLoginBody, mErr := json.Marshal(map[string]string{
+		"identifier": "nonexistent_user_999",
+		"password":   testDirectPassword,
+	})
+	require.NoError(t, mErr)
+	wUnknown := httptest.NewRecorder()
+	unknownReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(unknownLoginBody))
+	unknownReq.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wUnknown, unknownReq)
+	require.Equal(t, http.StatusUnauthorized, wUnknown.Code)
+
+	// Duplicate username on direct no-email registration returns 409 Conflict.
+	dupInvite, err := inviteSvc.Issue(context.Background(), serviceinvites.IssueRequest{
+		Kind:  serviceinvites.KindMember,
+		TTL:   time.Hour,
+		Actor: serviceinvites.Actor{Via: serviceinvites.ViaCLI},
+	})
+	require.NoError(t, err)
+	dupBody, mErr := json.Marshal(map[string]any{
+		"username":            winnerName,
+		"password":            testDirectPassword,
+		"age_acknowledged":    true,
+		"terms_accepted":      true,
+		"privacy_accepted":    true,
+		"public_key":          pubB64,
+		"wrapped_private_key": wrappedB64,
+		"key_derivation_salt": saltB64,
+		"key_derivation_alg":  "argon2id",
+		"service_invite_code": dupInvite.Code,
+	})
+	require.NoError(t, mErr)
+	wDup := httptest.NewRecorder()
+	dupReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(dupBody))
+	dupReq.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wDup, dupReq)
+	require.Equal(t, http.StatusConflict, wDup.Code, "body=%s", wDup.Body.String())
 }

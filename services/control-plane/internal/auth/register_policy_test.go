@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/serviceinvites"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/config"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -37,6 +40,23 @@ func TestValidateRegistrationPolicy_Matrix(t *testing.T) {
 	_, code, err = hSaaS.validateRegistrationPolicy(baseReq("alice@example.com", false))
 	require.Error(t, err)
 	assert.Equal(t, "age_confirmation_required", code)
+	missingLegal := baseReq("alice@example.com", true)
+	missingLegal.TermsAccepted = false
+	_, code, err = hSaaS.validateRegistrationPolicy(missingLegal)
+	require.Error(t, err)
+	assert.Equal(t, "legal_acceptance_required", code)
+	badUser := baseReq("alice@example.com", true)
+	badUser.Username = "x"
+	_, code, err = hSaaS.validateRegistrationPolicy(badUser)
+	require.Error(t, err)
+	assert.Equal(t, "invalid_username", code)
+	weakPass := baseReq("alice@example.com", true)
+	weakPass.Password = "short"
+	_, code, err = hSaaS.validateRegistrationPolicy(weakPass)
+	require.Error(t, err)
+	assert.Equal(t, "weak_password", code)
+	assert.False(t, isValidRegistrationEmail(""))
+	assert.False(t, isValidRegistrationEmail(strings.Repeat("a", 250)+"@b.co"))
 
 	// Self-hosted optional + disabled
 	hSH := &Handler{instanceType: config.InstanceTypeSelfHosted}
@@ -82,13 +102,32 @@ func TestResolveLoginIdentifier(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, errCodeEmailLoginDisabled, code)
 
-	hOpt := &Handler{instanceType: config.InstanceTypeSelfHosted}
+	hOpt := &Handler{instanceType: config.InstanceTypeSelfHosted, pending: &PendingRepo{}}
 	hOpt.SetRegistrationPolicy(config.EmailPolicyOptional, config.AgePolicyDisabled)
 
 	ident, isEmail, _, err = hOpt.resolveLoginIdentifier(&LoginRequest{Identifier: "alice@example.com"})
 	require.NoError(t, err)
 	assert.Equal(t, "alice@example.com", ident)
 	assert.True(t, isEmail)
+
+	ident, isEmail, _, err = hOpt.resolveLoginIdentifier(&LoginRequest{Identifier: "Alice"})
+	require.NoError(t, err)
+	assert.Equal(t, "alice", ident)
+	assert.False(t, isEmail)
+
+	ident, isEmail, _, err = hOpt.resolveLoginIdentifier(&LoginRequest{Email: "Alice@Example.com"})
+	require.NoError(t, err)
+	assert.Equal(t, "alice@example.com", ident)
+	assert.True(t, isEmail)
+
+	ident, isEmail, _, err = hOpt.resolveLoginIdentifier(&LoginRequest{Identifier: "Alice@Example.com", Email: "alice@example.com"})
+	require.NoError(t, err)
+	assert.Equal(t, "alice@example.com", ident)
+	assert.True(t, isEmail)
+
+	_, _, code, err = hOpt.resolveLoginIdentifier(&LoginRequest{})
+	require.Error(t, err)
+	assert.Equal(t, "invalid_request", code)
 
 	_, _, code, err = hOpt.resolveLoginIdentifier(&LoginRequest{Identifier: "alice", Email: "bob@example.com"})
 	require.Error(t, err)
@@ -131,9 +170,49 @@ func TestRecoveryVerifyLocal_DisabledOnSaaS(t *testing.T) {
 	hSH := &Handler{instanceType: config.InstanceTypeSelfHosted, log: logger.New("test")}
 	rSH := gin.New()
 	rSH.POST("/api/v1/auth/recovery/verify-local", hSH.RecoveryVerifyLocal)
+	wBad := httptest.NewRecorder()
+	rSH.ServeHTTP(wBad, httptest.NewRequest(http.MethodPost, "/api/v1/auth/recovery/verify-local", bytes.NewBufferString(`{}`)))
+	require.Equal(t, http.StatusBadRequest, wBad.Code)
 	wSH := httptest.NewRecorder()
 	rSH.ServeHTTP(wSH, httptest.NewRequest(http.MethodPost, "/api/v1/auth/recovery/verify-local", bytes.NewBufferString(`{"username":"alice","recovery_token":"abc"}`)))
 	require.Equal(t, http.StatusServiceUnavailable, wSH.Code)
+}
+
+func TestWriteDirectInviteError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := &Handler{log: logger.New("test")}
+
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"invalid", serviceinvites.ErrInvalidInvite, http.StatusForbidden},
+		{"required", serviceinvites.ErrInviteRequired, http.StatusForbidden},
+		{"internal", assert.AnError, http.StatusInternalServerError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			h.writeDirectInviteError(c, tc.err)
+			assert.Equal(t, tc.want, w.Code)
+		})
+	}
+}
+
+func TestLocalRecoveryToken_ValidationGuards(t *testing.T) {
+	_, err := IssueLocalRecoveryToken(t.Context(), nil, "   ", "cli", 0)
+	require.ErrorIs(t, err, ErrLocalRecoveryUserNotFound)
+
+	_, err = IssueLocalRecoveryToken(t.Context(), nil, "alice", "cli", 2*time.Hour)
+	require.ErrorContains(t, err, "ttl must not exceed")
+
+	_, _, err = ConsumeLocalRecoveryToken(t.Context(), nil, "", "tok")
+	require.ErrorIs(t, err, ErrLocalRecoveryTokenInvalid)
+
+	_, _, err = ConsumeLocalRecoveryToken(t.Context(), nil, "alice", "  ")
+	require.ErrorIs(t, err, ErrLocalRecoveryTokenInvalid)
 }
 
 func TestUnknownLoginLockoutKey_HashesIdentifier(t *testing.T) {
