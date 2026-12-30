@@ -79,14 +79,15 @@ func TestRecordCheckedFailure_LocksOnlyAtThreshold(t *testing.T) {
 	assert.Equal(t, "1", lc)
 }
 
-func TestRecordFailedLogin_CountsAndEscalatesToTheLongestLock(t *testing.T) {
+func TestLoginAttempts_CountsAndEscalatesToTheLongestLock(t *testing.T) {
 	h, mini, _ := newLoginAttemptRig(t)
 	ctx := context.Background()
 
 	want := []time.Duration{15 * time.Minute, 30 * time.Minute, 60 * time.Minute, 60 * time.Minute}
 	for _, d := range want {
 		for i := 0; i < loginLockoutThreshold; i++ {
-			require.NoError(t, h.recordFailedLogin(ctx, attemptEmail))
+			require.True(t, mustReserve(t, h))
+			require.NoError(t, h.recordCheckedFailure(ctx, attemptEmail))
 		}
 		require.True(t, mini.Exists("login_lockout:"+attemptEmail))
 		assert.Equal(t, d, mini.TTL("login_lockout:"+attemptEmail))
@@ -103,7 +104,6 @@ func TestLoginAttemptScript_RedisErrorsFailClosedWithoutRoutineLog(t *testing.T)
 	assert.False(t, ok, "a Redis error must refuse the guess")
 	assert.Error(t, err, "a Redis error must not look like a lock")
 	assert.Error(t, h.recordCheckedFailure(ctx, attemptEmail), "a Redis error must remain observable")
-	assert.Error(t, h.recordFailedLogin(ctx, attemptEmail), "a Redis error must reach the caller")
 	assert.Error(t, h.clearLoginAttempts(ctx, attemptEmail), "a Redis error must remain observable")
 
 	out := logs.String()

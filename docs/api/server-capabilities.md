@@ -31,7 +31,9 @@ with HTTP 403 `CLIENT_VERSION_TOO_OLD`. Mobile clients also send
 `CLIENT_MIN_VERSION_ANDROID`; with no platform the desktop floor
 `CLIENT_MIN_VERSION` applies. Any other platform value is refused with HTTP 400
 `Unsupported client platform`, even when no floor is set. Public config, authentication, update, and
-recovery routes remain available. `/attestation/verify` remains AuthRequired-only
+recovery routes remain available. `GET /api/v1/client/config`
+reports all three as `minVersion`, `minVersionIos` and `minVersionAndroid`, so that an app
+can check its own minimum before it sends a password. `/attestation/verify` remains AuthRequired-only
 and is explicitly outside the floor so attestation bootstrap remains possible.
 
 The floor protects attachment readability: stored v1/v2 objects remain readable
@@ -55,6 +57,7 @@ before allocation; it does not change existing rows or reads.
 | `features.voiceTiersSupported` | boolean | `true` on SaaS; `false` on self-hosted (all features unlocked, tiers moot). |
 | `features.e2eeEnforcedEverywhere` | boolean | Always `true` (E2EE-everywhere, #201). |
 | `features.maxMembersPerServer` | integer | Advisory ceiling. |
+| `features.maxGroupDMMembers` | integer | Most participants one group DM may hold, the creator included (`25`; not `omitempty`). A server that predates the field omits it and holds 10, so a client reads its absence as `10`. The server enforces the limit on create and add. |
 | `features.entitlementMode` | string | `"saas"` or `"self-hosted-unlocked"` (derived from `instanceType`). On self-hosted, the control-plane entitlement resolver returns the maximal current entitlement set for every user. |
 | `features.activityHistorySupported` | boolean, optional | Emitted as `true` only when the cluster gate is enabled and the replica count was explicitly set to one. Otherwise omitted; the backend does not emit `false`. |
 | `features.memberManagement` | integer, optional | Version `1` advertises the additive member-management routes. Missing or a version the client does not understand leaves the extension unavailable. It does not promise pruning availability. The authenticated management read reports usable prune bases and their coverage. |
@@ -158,6 +161,7 @@ GET /api/v1/server/capabilities
     "voiceTiersSupported": true,
     "e2eeEnforcedEverywhere": true,
     "maxMembersPerServer": 500,
+    "maxGroupDMMembers": 25,
     "entitlementMode": "saas",
     "activityHistorySupported": true,
     "linkPreviewPolicySync": true,
@@ -186,6 +190,7 @@ GET /api/v1/server/capabilities
     "voiceTiersSupported": false,
     "e2eeEnforcedEverywhere": true,
     "maxMembersPerServer": 500,
+    "maxGroupDMMembers": 25,
     "entitlementMode": "self-hosted-unlocked",
     "linkPreviewPolicySync": true,
     "chunkedAttachmentUpload": false,

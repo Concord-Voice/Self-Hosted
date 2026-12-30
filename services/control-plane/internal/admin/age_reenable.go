@@ -191,10 +191,14 @@ func clearUserDisabledKeyAndVerify(
 		if log != nil {
 			log.Warn("admin age re-enable post-del verification failed", "user_id", userID.String(), "error", queryErr)
 		}
-		return true
 	}
-	if stillDisabled {
-		if setErr := rdb.Set(cleanupCtx, key, "1", 0).Err(); setErr != nil && log != nil {
+	// An unreadable state keeps the account blocked: a concurrent disable may
+	// have lost its key to the delete above.
+	if queryErr != nil || stillDisabled {
+		// A fresh deadline: the failed read may have used all of the first one.
+		restoreCtx, cancelRestore := context.WithTimeout(context.WithoutCancel(ctx), ageReenableRedisDelTimeout)
+		defer cancelRestore()
+		if setErr := rdb.Set(restoreCtx, key, "1", 0).Err(); setErr != nil && log != nil {
 			log.Warn("admin age re-enable denylist restore failed", "user_id", userID.String(), "error", setErr)
 		}
 		return false

@@ -216,7 +216,7 @@ func TestEraseConversationFenceFailuresRollBack(t *testing.T) {
 		_, err := prepared.runErasureEnumeration(context.Background(), erased, nil)
 		require.NoError(t, err)
 
-		faulty := newFencedAccountService(t, testdb.OpenFaulty(t, failOnStatement("created_by = $1 FROM dm_conversations")))
+		faulty := newFencedAccountService(t, testdb.OpenFaulty(t, failOnStatement("created_by = $1, FALSE) FROM dm_conversations")))
 		err = faulty.finishErasureJob(context.Background(), erased, "")
 
 		require.ErrorContains(t, err, "lock conversations")
