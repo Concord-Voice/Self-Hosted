@@ -30,6 +30,10 @@ belongs in it, and write it if the section has none. Do not edit the
 
 ## [Prerelease]
 
+### Fixed
+
+- **Self-Hosted:** On a new host, the root command that provisions the message broker created its parent directories for root only, so `concord-selfhost up` could not verify the files and refused to start. The command now creates directories that the operator can pass through.
+
 ## [0.7.0] - 2026-12-30
 
 Sign-in can now work without the app ever sending the password: an account moves over at its next sign-in with Concord Desktop 0.7.0 or the matching phone app, and older apps can no longer sign in to it after that. New accounts on a self-hosted server now need a one-time invite, and this release also adds custom server emojis and group DMs of up to 25 people. Before you upgrade, take a backup, because restoring it in a fresh database is the only way back to 0.6.0, and read the breaking changes below: the message broker needs one root command before the server starts again.
