@@ -3144,7 +3144,7 @@ func normalizePrimaryAuthMethod(method securityevent.AuthMethod) (securityevent.
 	switch method {
 	case "", securityevent.AuthPassword:
 		return securityevent.AuthPassword, nil
-	case securityevent.AuthSSO, securityevent.AuthSession:
+	case securityevent.AuthSSO, securityevent.AuthSession, securityevent.AuthLegacyProof:
 		return method, nil
 	default:
 		return "", errors.New("invalid primary authentication method")

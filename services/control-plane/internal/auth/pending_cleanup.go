@@ -13,6 +13,9 @@ func sweepPendingAndInvites(ctx context.Context, repo *PendingRepo, log *logger.
 	} else if n > 0 {
 		log.Info("pending cleanup: "+phase+" sweep", "deleted", n)
 	}
+	if err := repo.DeleteExpiredTickets(ctx); err != nil {
+		log.Warn("pending cleanup: "+phase+" upgrade ticket sweep failed", "error", err)
+	}
 	if repo.serviceInvites != nil {
 		if n, err := repo.serviceInvites.SweepExpiredReservations(ctx); err != nil {
 			log.Warn("service invite cleanup: "+phase+" sweep failed", "error", err)
@@ -23,8 +26,9 @@ func sweepPendingAndInvites(ctx context.Context, repo *PendingRepo, log *logger.
 }
 
 // StartPendingCleanupWorker runs a goroutine that periodically deletes
-// expired pending_registrations rows and releases expired service-invite
-// reservations (Self-Hosted#115). Stops cleanly when ctx is cancelled.
+// expired pending_registrations rows and old upgrade tickets, and releases
+// expired service-invite reservations (Self-Hosted#115). Stops cleanly when
+// ctx is cancelled.
 func StartPendingCleanupWorker(
 	ctx context.Context,
 	repo *PendingRepo,

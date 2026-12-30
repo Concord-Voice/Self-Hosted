@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -154,10 +155,13 @@ func TestCredentialWriters(t *testing.T) {
 			clearRateLimits(t, ts)
 			first, next := ts.NewSplitCredential(t, 1), ts.NewSplitCredential(t, 2)
 
-			code, body := writer.send(t, user, user.Password, splitFields(first, 1))
-			require.Equal(t, http.StatusConflict, code, body)
-			require.Contains(t, body, `"credential_upgrade_required"`)
-			require.True(t, passwordMatches(t, ts, user.ID, user.Password))
+			// Recovery may move a legacy account: TestRecoveryMovesALegacyAccount.
+			if !strings.HasSuffix(writer.name, "recovery") {
+				code, body := writer.send(t, user, user.Password, splitFields(first, 1))
+				require.Equal(t, http.StatusConflict, code, body)
+				require.Contains(t, body, `"credential_upgrade_required"`)
+				require.True(t, passwordMatches(t, ts, user.ID, user.Password))
+			}
 
 			ts.SplitAccount(t, user.ID, first)
 			addRecoveryKey(t, user.ID)
@@ -196,7 +200,7 @@ func TestCredentialWriters(t *testing.T) {
 			}
 
 			clearRateLimits(t, ts)
-			code, body = writer.send(t, user, first.Auth, splitFields(next, 1))
+			code, body := writer.send(t, user, first.Auth, splitFields(next, 1))
 			require.Equal(t, http.StatusOK, code, body)
 			after := readState(t, ts, user.ID)
 			require.Equal(t, next.String(), after.Descriptor)
@@ -259,14 +263,14 @@ func TestCredentialStateReachesTheClient(t *testing.T) {
 		testhelpers.ParseJSON(t, w, &answer)
 		return answer.Credential
 	}
-	legacy := splitcredential.State{Protocol: "legacy", NextGeneration: 1, AccountKeyGeneration: 1}
+	c := ts.NewSplitCredential(t, 1)
+	legacy := splitcredential.State{Protocol: "legacy", NextGeneration: 1, AccountKeyGeneration: 1, Realm: c.Realm}
 	require.Equal(t, legacy, keys(user.Password))
 	_, state := verifyRecovery(t, ts, user)
 	require.Equal(t, legacy, state)
 
-	c := ts.NewSplitCredential(t, 1)
 	ts.SplitAccount(t, user.ID, c)
-	split := splitcredential.State{Protocol: splitcredential.Protocol, Descriptor: c.String(), NextGeneration: 2, AccountKeyGeneration: 1}
+	split := splitcredential.State{Protocol: splitcredential.Protocol, Descriptor: c.String(), NextGeneration: 2, AccountKeyGeneration: 1, Realm: c.Realm}
 	require.Equal(t, split, keys(c.Auth))
 	_, state = verifyRecovery(t, ts, user)
 	require.Equal(t, split, state)

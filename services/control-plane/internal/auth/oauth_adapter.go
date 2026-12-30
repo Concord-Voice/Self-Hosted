@@ -13,6 +13,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/credepoch"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
 )
 
 // AuthAdapter wrappers on *Handler — production binding for the
@@ -458,34 +459,49 @@ func (h *Handler) IssueMFAChallenge(ctx context.Context, userID string) (
 // keyed by email, so we look up email-by-userID before consulting it.
 //
 // Returns ErrAccountLocked when the lockout threshold is reached, which
-// CompleteLink translates to HTTP 423 Locked.
+// CompleteLink translates to HTTP 423 Locked. A wrong value in the form of an
+// auth text for a legacy account also matches splitcredential.ErrUpgradeRequired.
 func (h *Handler) VerifyPassword(ctx context.Context, userID, password string) (string, error) {
 	var passwordHash string
 	var credentialEpoch sql.NullString
+	var split bool
 	if err := h.db.QueryRowContext(ctx,
-		`SELECT password_hash, credential_epoch FROM users WHERE id = $1`, userID,
-	).Scan(&passwordHash, &credentialEpoch); err != nil {
+		`SELECT password_hash, credential_epoch, credential_protocol = '`+splitcredential.Protocol+`' FROM users WHERE id = $1`, userID,
+	).Scan(&passwordHash, &credentialEpoch, &split); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", ErrInvalidCredentials
 		}
 		return "", fmt.Errorf("lookup user: %w", err)
 	}
 
+	err := h.guessUnderLockout(ctx, userID, func() (bool, error) { return VerifyPassword(password, passwordHash) })
+	if errors.Is(err, ErrInvalidCredentials) && !split && splitcredential.ValidAuth(password) {
+		err = errors.Join(err, splitcredential.ErrUpgradeRequired)
+	}
+	if err != nil {
+		return "", err
+	}
+	return credentialEpoch.String, nil
+}
+
+// guessUnderLockout runs one check of a signed-in account's secret under the
+// lockout that /auth/login uses.
+func (h *Handler) guessUnderLockout(ctx context.Context, userID string, check func() (bool, error)) error {
 	// Count the guess before the (relatively expensive) Argon2id check, in
 	// one atomic step with the lockout check. A locked account short-circuits
 	// here, and a burst of concurrent guesses cannot all pass before any
 	// failure is recorded.
 	allowed, err := h.reserveLoginAttempt(ctx, CanonicalUserLockoutKey(userID))
 	if err != nil {
-		return "", fmt.Errorf("reserve login attempt: %w", err)
+		return fmt.Errorf("reserve login attempt: %w", err)
 	}
 	if !allowed {
-		return "", ErrAccountLocked
+		return ErrAccountLocked
 	}
 
-	valid, err := VerifyPassword(password, passwordHash)
+	valid, err := check()
 	if err != nil {
-		return "", fmt.Errorf("verify password: %w", err)
+		return fmt.Errorf("verify password: %w", err)
 	}
 	if !valid {
 		// The guess was counted above; lock if it reached the threshold. The
@@ -499,7 +515,7 @@ func (h *Handler) VerifyPassword(ctx context.Context, userID, password string) (
 				ReasonCode: securityevent.ReasonDependencyUnavailable,
 			})
 		}
-		return "", ErrInvalidCredentials
+		return ErrInvalidCredentials
 	}
 
 	// Successful verify clears the counter — same posture as /auth/login.
@@ -511,7 +527,7 @@ func (h *Handler) VerifyPassword(ctx context.Context, userID, password string) (
 			ReasonCode: securityevent.ReasonDependencyUnavailable,
 		})
 	}
-	return credentialEpoch.String, nil
+	return nil
 }
 
 // HashPassword adapts the package-level HashPassword to the

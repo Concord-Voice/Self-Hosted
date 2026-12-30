@@ -21,6 +21,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/activepresence"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/api"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/auth"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/database"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/dmblock"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/loginfamily"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/phoneverify"
@@ -193,6 +194,10 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 
 	db, dbCleanup := SetupTestDB(t)
 	redisClient, redisCleanup := SetupTestRedis(t)
+	// cmd/server makes the identity at boot, before the router.
+	if _, err := database.EnsureServerIdentity(t.Context(), db, ""); err != nil {
+		t.Fatalf("testhelpers: server identity: %v", err)
+	}
 
 	natsURL, busKeys := RouterBus(t)
 	cfg := &config.Config{
@@ -203,6 +208,7 @@ func setupTestServerWithSMTP(t *testing.T, routerDB *sql.DB, phoneProvider phone
 		JWTSecret:                        TestJWTSecret,
 		AllowedOrigins:                   []string{"*"},
 		InstanceType:                     os.Getenv("INSTANCE_TYPE"),
+		EmailPolicy:                      os.Getenv("EMAIL_POLICY"),
 		MFAEncryptionKey:                 "0000000000000000000000000000000000000000000000000000000000000000",
 		MFAEncryptionKeyVersion:          1,
 		WebAuthnRPID:                     "localhost",

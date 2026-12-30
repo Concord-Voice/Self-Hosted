@@ -51,6 +51,7 @@ npx @redocly/cli lint docs/api/admin-metrics.openapi.yaml
 ## Public Authentication Flow
 
 1. **Register** or **Login** creates a logical login family and refresh session and returns `access_token` plus its `session_id`. A login response that mints a session sets `X-Concord-Session-Issued: true`. It exposes that exact row as `X-Concord-Session-ID`, so a client can clean up even when a successful response body is malformed.
+   An app that never sends the password reads `POST /auth/credential-settings` first and then logs in with `auth`, `legacy_proof` and `nonce` ([ADR-0051](../adr/0051-nonmedia-e2ee-context-and-credential-domains.md)). For a legacy account the login answers `credential_upgrade` and no session; the app sends `POST /auth/credential-upgrade` and logs in again.
 2. Pass `Authorization: Bearer <access_token>` on protected endpoints.
 3. **Refresh** with the HttpOnly `refresh_token` cookie, or `X-Refresh-Token` for non-browser clients. Rotation returns the successor `session_id` and the replaced `previous_session_id`, retaining the same family through normal and grace recovery. Clients must accept the result only for that exact lineage.
 4. **Logout** selects explicit `X-Refresh-Token`, then `X-Session-ID` authorized by its owning bearer or exact refresh cookie, then the cookie alone. With no selected target, a valid bearer may select its live family. Invalid explicit targets refuse without fallback. Logout terminalizes the whole selected family, including rotating predecessor/successor SIDs. Explicit credentials never clear an ambient cookie; cookie cleanup still requires the exact matched row. An unrelated bearer family survives selection of another family.
@@ -135,9 +136,9 @@ the counts below can count the same operation twice.
 
 | Tag | Ops | Representative paths | Auth |
 | --- | ---: | --- | --- |
-| Auth | 31 | `/auth/{register,login,refresh,logout,ws-ticket}`, `/auth/register/*`, `/auth/recovery/*`, `/auth/sso/{provider}/*`, `/auth/mfa/{verify,email/send}`, `/auth/passkey/{begin,finish}`, `/auth/backup-email/remove/*` | Mixed — public (rate-limited), refresh cookie or `X-Refresh-Token`, MFA challenge token, Bearer for `ws-ticket` |
+| Auth | 33 | `/auth/{register,login,refresh,logout,ws-ticket}`, `/auth/credential-{settings,upgrade}`, `/auth/register/*`, `/auth/recovery/*`, `/auth/sso/{provider}/*`, `/auth/mfa/{verify,email/send}`, `/auth/passkey/{begin,finish}`, `/auth/backup-email/remove/*` | Mixed — public (rate-limited), refresh cookie or `X-Refresh-Token`, MFA challenge token, Bearer for `ws-ticket` |
 | MFA | 45 | `/mfa/{status,totp/*,webauthn/*,backup-codes/*,trusted-devices/*,recovery-*,backup-email,backup-emails*,email-target,email-sms/*}` | Bearer |
-| Users | 27 | `/users/me`, `/users/me/{keys,password,preferences,link-preview-policy,security,saved-gifs,sso-identities,friend-organization,email/*}`, `/users/me/keys/enrollment`, `/users/me/keys/enrollment/challenge`, `/users/search`, `/users/{user_id}/{profile,public-key,friend-request-eligibility}` | Bearer |
+| Users | 28 | `/users/me`, `/users/me/{keys,password,preferences,link-preview-policy,security,saved-gifs,sso-identities,friend-organization,email/*}`, `/users/me/keys/enrollment`, `/users/me/keys/enrollment/challenge`, `/users/me/credential-upgrade/ticket`, `/users/search`, `/users/{user_id}/{profile,public-key,friend-request-eligibility}` | Bearer |
 | Sessions | 4 | `/sessions`, `/sessions/{id}`, `/sessions/{revoke-all,revocation-mode}` | Bearer |
 | Servers | 26 | `/servers`, `/servers/{id}`, `/servers/unread-status`, `/servers/{id}/{roles,roles/{role_id},roles/reorder,permissions,audit-log,entitlements,mute-states,transfer-ownership}`, `/ownership/reverse/{token}` | Bearer |
 | Directory | 7 | `/directory/servers`, `/servers/{id}/directory`, `/servers/{id}/directory/rotate-invite`, `/admin/directory/servers/*` | Mixed — public directory search, Bearer (`Manage Server` + MFA) for listing management, Admin token for moderation |
@@ -188,6 +189,8 @@ http://localhost:8080/admin/api/v1
 ```http
 POST /api/v1/auth/register
 POST /api/v1/auth/login
+POST /api/v1/auth/credential-settings
+POST /api/v1/auth/credential-upgrade
 POST /api/v1/auth/logout
 POST /api/v1/auth/refresh
 POST /api/v1/auth/ws-ticket        # Protected (Bearer + verified email)

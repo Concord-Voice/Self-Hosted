@@ -102,13 +102,13 @@ func ValidAuth(auth string) bool {
 }
 
 // VerifyLegacyProof checks a legacy account's login proof. verifier is the
-// 32-byte Argon2id output the server stores, and email the exact bytes that the
-// client sent.
-func VerifyLegacyProof(proof, verifier []byte, d Descriptor, email string, nonce []byte) bool {
-	if len(verifier) != 32 || len(nonce) != 32 || email == "" {
+// 32-byte Argon2id output the server stores, and name the exact sign-in
+// name that the client sent.
+func VerifyLegacyProof(proof, verifier []byte, d Descriptor, name string, nonce []byte) bool {
+	if len(verifier) != 32 || len(nonce) != 32 || name == "" {
 		return false
 	}
-	digest := sha256.Sum256([]byte(email))
+	digest := sha256.Sum256([]byte(name))
 	return hmac.Equal(proof, mac(verifier, "concord-legacy-login-v1", []byte(d.Realm), d.Subject[:], digest[:], nonce))
 }
 
@@ -133,14 +133,14 @@ func NewKeys(serverSecret string, syntheticKey []byte) (Keys, error) {
 	return Keys{synthetic: syntheticKey, upgrade: upgrade, replay: replay}, nil
 }
 
-// SyntheticDescriptor is the stable made-up descriptor for an email address
-// that has no split credential. email is the exact text the client sent, the
-// same text the account lookup uses: a normalized one would give two spellings
-// of one address the same answer only when no account exists.
-func (k Keys) SyntheticDescriptor(realm, email string) Descriptor {
+// SyntheticDescriptor is the stable made-up descriptor for a sign-in name that
+// has no split credential. name is in the form that the account lookup uses: a
+// raw one would give two spellings of one name the same answer only when an
+// account exists.
+func (k Keys) SyntheticDescriptor(realm, name string) Descriptor {
 	d := Descriptor{Realm: realm, Generation: 1}
-	copy(d.Subject[:], mac(k.synthetic, "subject", []byte(email)))
-	copy(d.Salt[:], mac(k.synthetic, "salt", []byte(email)))
+	copy(d.Subject[:], mac(k.synthetic, "subject", []byte(name)))
+	copy(d.Salt[:], mac(k.synthetic, "salt", []byte(name)))
 	return d
 }
 

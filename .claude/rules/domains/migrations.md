@@ -1246,11 +1246,12 @@ control plane's record of an account's E2EE key enrollment with the account auth
   account. Password change, key replacement and both recovery resets call it under the users
   row lock, before they write `public_keys`. A legacy account keeps its legacy write; a split
   account needs a descriptor for the next generation and for the account key the client read.
-  Nothing moves a legacy account to the split credential yet.
+  A legacy account moves to the split credential only through an upgrade ticket
+  (`users.CredentialUpgrade`) or a completed recovery (`Change.FromLegacy`).
 - **The `users` columns.** `credential_protocol` (`legacy` or `split-auth-wrap-v1`),
   `credential_descriptor` and `credential_generation`. A legacy account has no descriptor
   and generation 0; a split account has a descriptor and a generation from 1. The defaults
-  are constant and the two CHECKs are `NOT VALID`, so the up rewrites and
+  are constant and the two CHECKs are `NOT VALID` (validated by 000289), so the up rewrites and
   scans no `users` row. Its small scan of `pending_registrations` checks the new column there.
 - **Lock order.** `pending_registrations`, then `users`, in the up and the down. An email
   sign-up takes them in that order. An SSO sign-up takes `users` first and reads
@@ -1286,6 +1287,12 @@ control plane's record of an account's E2EE key enrollment with the account auth
   `migrate -command=force -force-version=260`, then migrate again. A refused or failed down
   leaves **260 dirty** with the schema still at 261: confirm that `server_identity` exists,
   then `migrate -command=force -force-version=261`, never 260.
+- **Activation, migration 000289.** The server creates split credentials from this version on.
+  It exists so that an older image, which has no such file, refuses to start on the schema.
+  Never fold it into another migration. Its down refuses while a split credential exists: after
+  the first account with one, new or upgraded, there is no rollback to a server before 000289.
+  A failed up leaves 289 dirty: fix the cause, force 288, then migrate again. A refused or
+  failed down leaves 288 dirty with the schema still at 289: force 289, never 288.
 
 ## Used authority realms (migration 000288)
 
