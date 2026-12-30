@@ -58,6 +58,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Changed
 
+- **Accounts:** registration, password change, key replacement and both recovery resets now refuse any `key_derivation_alg` other than `argon2id` (`400`). Every current app already sends it. In a password change, an empty `presence_override.encrypted_data` now keeps the stored document instead of answering `400`. Key reads and recovery verification also return a `credential` object, which later releases need.
 - **Media startup** now limits the Self-Hosted Compose start and reports container state and configured UDP ports when available. (#906)
 - **Collection write limits:** Limits are off by default. Operators can enable them separately with `COLLECTION_LIMITS_ENABLED`. [#892](https://github.com/Concord-Voice/Self-Hosted/pull/892)
 
@@ -75,6 +76,7 @@ A new account can enroll its E2EE key with the account authority, and the server
 
 ### Fixed
 
+- **Encryption:** Replacing an account's encryption key now deletes its recovery key, which could only open the old one. Before, a later recovery with it brought back the old private key and lost the new one. Set up a new recovery key afterwards. A recovery key that was made before an earlier replacement is not repaired: set up a new one if you replaced your encryption key since you made it.
 - **Host Agent** can start its audit log on Ubuntu systems where the syslog group can write to `/var/log`. Existing trusted audit records and the backup interval survive upgrades.
 - **Phone verification:** When the phone routes' provider refuses to send a code, the number is no longer reserved for 24 hours. The response now has a `code` that says whether to use another number, use another route, wait, or opt in again.
 - **Feedback:** The hosted service now refuses a bug report screenshot only when its main disk is 90% full, not 75%.

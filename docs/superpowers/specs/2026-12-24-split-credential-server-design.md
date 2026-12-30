@@ -119,7 +119,7 @@ Then it settles the fence and closes the families as the password change does.
 // WriteTx sets the hash, protocol, descriptor and generation on a locked users
 // row. It refuses unless the stored credential and account-key generations are
 // the ones the caller read.
-func WriteTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID, c Credential) error
+func WriteTx(ctx context.Context, tx *sql.Tx, userID uuid.UUID, c Change) error
 ```
 
 | Operation | Generation | Where the client gets it |

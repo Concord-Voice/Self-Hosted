@@ -17,6 +17,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/keystatus"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/presencehistory"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
+	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/splitcredential"
 	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -849,7 +850,7 @@ func TestRecoveryForcedClearStatementFailureReleasesTokenAndRollsBack(t *testing
 	c, _ := gin.CreateTestContext(response)
 	c.Request = httptest.NewRequest(http.MethodPost, "/recovery", nil)
 
-	err = handler.executeRecoveryTransaction(c, senderID, usedKey, errFailedResetPwd, fenceOp, []recoveryTxOp{{
+	err = handler.executeRecoveryTransaction(c, senderID, usedKey, errFailedResetPwd, fenceOp, splitcredential.Change{KeyDerivationAlg: splitcredential.LegacyAlg}, []recoveryTxOp{{
 		query: `UPDATE recovery_table_that_does_not_exist SET value = $1`,
 		args:  []interface{}{1},
 		desc:  "forced statement failure",

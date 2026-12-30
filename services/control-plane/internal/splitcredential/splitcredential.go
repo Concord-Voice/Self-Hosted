@@ -1,6 +1,7 @@
 // Package splitcredential holds the server's half of the split-auth-wrap-v1
 // credential protocol (ADR-0051): the descriptor, the legacy login proof and
-// the credential upgrade. It has no database or HTTP code.
+// the credential upgrade, and the one writer of a password hash that exists
+// already.
 package splitcredential
 
 import (
@@ -16,6 +17,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -55,14 +57,21 @@ func (d Descriptor) String() string {
 		base64.StdEncoding.EncodeToString(d.Salt[:]), memoryKiB, iterations, parallelism)
 }
 
-// ParseDescriptor accepts only the canonical encoding of a descriptor for realm
-// at exactly the given generation.
-func ParseDescriptor(raw, realm string, generation int64) (Descriptor, error) {
-	if len(raw) > maxDescriptorBytes || generation < 1 || generation > MaxGeneration {
+// ParseDescriptor accepts only the canonical encoding of a descriptor for realm.
+// The caller checks the generation.
+func ParseDescriptor(raw, realm string) (Descriptor, error) {
+	if len(raw) > maxDescriptorBytes {
 		return Descriptor{}, ErrInvalid
 	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber() // a float64 would round a generation
 	var fields []any
-	if json.Unmarshal([]byte(raw), &fields) != nil || len(fields) != 8 {
+	if dec.Decode(&fields) != nil || len(fields) != 8 {
+		return Descriptor{}, ErrInvalid
+	}
+	number, _ := fields[3].(json.Number)
+	generation, err := ParseVersion(number.String())
+	if err != nil || generation == 0 {
 		return Descriptor{}, ErrInvalid
 	}
 	d := Descriptor{Realm: realm, Generation: generation}
