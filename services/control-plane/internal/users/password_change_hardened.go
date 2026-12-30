@@ -379,7 +379,7 @@ func (h *Handler) SendForgotPasswordEmailCode(c *gin.Context) {
 
 	var primaryEmail, epoch string
 	err = tx.QueryRowContext(ctx,
-		`SELECT email, COALESCE(credential_epoch, '') FROM users WHERE id = $1`,
+		`SELECT COALESCE(email, ''), COALESCE(credential_epoch, '') FROM users WHERE id = $1`,
 		parsedUID,
 	).Scan(&primaryEmail, &epoch)
 	if err != nil {

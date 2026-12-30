@@ -930,6 +930,8 @@ write_env_file() (
     "SMTP_HOST=$smtp_host" "SMTP_PORT=$smtp_port" "SMTP_USERNAME=$smtp_user"
     "SMTP_PASSWORD=$smtp_pass" "SMTP_FROM=$smtp_from"
     REQUIRE_MFA_AT_SIGNUP=false
+    EMAIL_POLICY=optional
+    AGE_POLICY=disabled
     COLLECTION_LIMITS_ENABLED=false
     PHONE_MFA_ENABLED=false
     "FEEDBACK_REPO=$quoted_repo" "FEEDBACK_PAT=$quoted_pat"

@@ -101,7 +101,7 @@ func CaptureSnapshotTx(ctx context.Context, tx *sql.Tx, in CaptureInput) (*Snaps
 	}
 
 	err := tx.QueryRowContext(ctx, `
-		SELECT username, email, password_hash, COALESCE(mfa_methods, '{}')
+		SELECT username, COALESCE(email, ''), password_hash, COALESCE(mfa_methods, '{}')
 		FROM users
 		WHERE id = $1`, in.UserID,
 	).Scan(&snap.OldUsername, &snap.OldPrimaryEmail, &snap.OldPasswordHash, pq.Array(&snap.MFAMethods))

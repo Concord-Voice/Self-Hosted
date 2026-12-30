@@ -1664,10 +1664,12 @@ func applyPrimaryEmailChangeHardenedTx(ctx context.Context, tx *sql.Tx, userID, 
 		return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
 	}
 
-	var oldEmail, previousEpoch string
-	if err := tx.QueryRowContext(ctx, `SELECT email, COALESCE(credential_epoch, '') FROM users WHERE id = $1`, userID).Scan(&oldEmail, &previousEpoch); err != nil {
+	var rawOldEmail sql.NullString
+	var previousEpoch string
+	if err := tx.QueryRowContext(ctx, `SELECT email, COALESCE(credential_epoch, '') FROM users WHERE id = $1`, userID).Scan(&rawOldEmail, &previousEpoch); err != nil {
 		return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
 	}
+	oldEmail := rawOldEmail.String
 
 	// Capture pre-change snapshot and open 24h recovery window BEFORE updating users.email.
 	winRes, winErr := accountrecovery.OpenRecoveryWindowTx(ctx, tx, accountrecovery.OpenWindowInput{
@@ -1681,11 +1683,13 @@ func applyPrimaryEmailChangeHardenedTx(ctx context.Context, tx *sql.Tx, userID, 
 	}
 	out.noticeRecipients = winRes.NoticeRecipients
 
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO user_email_reservations (user_id, normalized_email, reason, reserved_until)
-		VALUES ($1, $2, 'displaced_primary', clock_timestamp() + interval '72 hours')
-	`, userID, auth.NormalizeEmail(oldEmail)); err != nil {
-		return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
+	if oldEmail != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO user_email_reservations (user_id, normalized_email, reason, reserved_until)
+			VALUES ($1, $2, 'displaced_primary', clock_timestamp() + interval '72 hours')
+		`, userID, auth.NormalizeEmail(oldEmail)); err != nil {
+			return out, http.StatusInternalServerError, errMsgFailedUpdateEmail
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE users SET email = $1, email_verified = TRUE WHERE id = $2`, newEmail, userID); err != nil {
 		return out, http.StatusInternalServerError, errMsgFailedUpdateEmail

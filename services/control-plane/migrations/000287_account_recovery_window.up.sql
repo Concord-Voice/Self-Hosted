@@ -1,4 +1,4 @@
--- 000285_account_recovery_window.up.sql
+-- 000287_account_recovery_window.up.sql
 -- Account recovery window state, credential snapshots, secondary-factor
 -- account-change challenges, single-use SSO reauth proofs, and widened
 -- phone MFA operation purpose CHECK for secondary MFA checks.
@@ -236,7 +236,7 @@ CREATE INDEX idx_sso_reauth_proofs_expires_at
     ON sso_reauth_proofs (expires_at);
 
 -- Widen phone_mfa_operations_purpose_check without scanning under ACCESS EXCLUSIVE;
--- 000286 validates the constraint in a separate transaction.
+-- 000288 validates the constraint in a separate transaction.
 ALTER TABLE phone_mfa_operations
     ADD CONSTRAINT phone_mfa_operations_purpose_check_v2
         CHECK (

@@ -33,14 +33,38 @@ func lockMintUserTx(ctx context.Context, tx *sql.Tx, userID string) (loginfamily
 // prepareFamilyAccessTx binds precisely the deadline that Sign will emit. It
 // neither commits nor publishes credentials; the transaction owner does both.
 // primaryAuth is true for sign-in mints and false for refresh rotation.
+type familyAccessOpts struct {
+	sid           string
+	emailVerified bool
+	noEmail       bool
+	tier          string
+	primaryAuth   bool
+}
+
 func prepareFamilyAccessTx(ctx context.Context, tx *sql.Tx, family loginfamily.LiveFamily, sid string, emailVerified bool, tier string, primaryAuth bool) (PreparedAccessToken, error) {
-	id, err := uuid.Parse(sid)
+	return prepareFamilyAccessTxWithOpts(ctx, tx, family, familyAccessOpts{
+		sid:           sid,
+		emailVerified: emailVerified,
+		tier:          tier,
+		primaryAuth:   primaryAuth,
+	})
+}
+
+func prepareFamilyAccessTxWithOpts(ctx context.Context, tx *sql.Tx, family loginfamily.LiveFamily, opts familyAccessOpts) (PreparedAccessToken, error) {
+	id, err := uuid.Parse(opts.sid)
 	if err != nil {
 		return PreparedAccessToken{}, loginfamily.NewError(loginfamily.ReasonArgumentInvalid, err)
 	}
 	binding := family.Binding()
-	prepared, err := PrepareAccessToken(AccessTokenInput{UserID: binding.UserID, SID: id,
-		CredentialEpoch: binding.CredentialEpoch, EmailVerified: emailVerified, Tier: tier, PrimaryAuth: primaryAuth}, time.Now())
+	prepared, err := PrepareAccessToken(AccessTokenInput{
+		UserID:          binding.UserID,
+		SID:             id,
+		CredentialEpoch: binding.CredentialEpoch,
+		EmailVerified:   opts.emailVerified,
+		NoEmail:         opts.noEmail,
+		Tier:            opts.tier,
+		PrimaryAuth:     opts.primaryAuth,
+	}, time.Now())
 	if err != nil {
 		return PreparedAccessToken{}, err
 	}

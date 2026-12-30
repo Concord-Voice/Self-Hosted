@@ -299,7 +299,7 @@ func (h *Handler) GetMe(c *gin.Context) {
 	var user models.User
 	var badgeMemberServerID, tagText, tagIcon, tagColor sql.NullString
 	err := h.db.QueryRowContext(c.Request.Context(),
-		`SELECT u.id, u.email, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
+		`SELECT u.id, COALESCE(u.email, ''), u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
 		        COALESCE(u.links, '[]'::jsonb),
 		        u.email_verified, u.age_verified, u.setup_completed_at IS NULL, u.created_at, u.updated_at,
 		        u.username_changed_at, u.badge_server_id,
@@ -376,7 +376,7 @@ func (h *Handler) GetPublicProfile(c *gin.Context) {
 	var user models.User
 	var badgeMemberServerID, tagText, tagIcon, tagColor sql.NullString
 	err = h.db.QueryRowContext(c.Request.Context(),
-		`SELECT u.id, u.email, u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
+		`SELECT u.id, COALESCE(u.email, ''), u.username, u.display_name, u.bio, u.avatar_url, u.header_image_url, u.color_scheme,
 		        COALESCE(u.links, '[]'::jsonb),
 		        u.email_verified, u.age_verified, (u.id = $2 AND u.setup_completed_at IS NULL), u.created_at, u.updated_at,
 		        sm_badge.server_id, s_badge.tag_text, s_badge.tag_icon, s_badge.tag_color
@@ -1380,7 +1380,7 @@ const (
 			badge_server_id = CASE WHEN $15 THEN $16::uuid ELSE badge_server_id END,
 			updated_at = NOW()
 		WHERE id = $17
-		RETURNING id, email, username, display_name, bio, avatar_url, header_image_url, color_scheme,
+		RETURNING id, COALESCE(email, ''), username, display_name, bio, avatar_url, header_image_url, color_scheme,
 		          COALESCE(links, '[]'::jsonb),
 		          email_verified, age_verified, created_at, updated_at,
 		          username_changed_at, badge_server_id`
@@ -1403,7 +1403,7 @@ const (
 			updated_at = NOW()
 		WHERE id = $17
 		  AND (((username_changed_at AT TIME ZONE 'UTC') + make_interval(months => $18::int)) AT TIME ZONE 'UTC') <= NOW()
-		RETURNING id, email, username, display_name, bio, avatar_url, header_image_url, color_scheme,
+		RETURNING id, COALESCE(email, ''), username, display_name, bio, avatar_url, header_image_url, color_scheme,
 		          COALESCE(links, '[]'::jsonb),
 		          email_verified, age_verified, created_at, updated_at,
 		          username_changed_at, badge_server_id`

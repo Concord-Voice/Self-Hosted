@@ -70,7 +70,6 @@ func (u *User) addOptionalProfileFields(result map[string]interface{}) {
 func (u *User) PublicUser(usernameChangeIntervalMonths int) map[string]interface{} {
 	result := map[string]interface{}{
 		"id":                 u.ID,
-		"email":              u.Email,
 		"username":           u.Username,
 		"email_verified":     u.EmailVerified,
 		"mfa_setup_required": u.MFASetupRequired,
@@ -78,6 +77,9 @@ func (u *User) PublicUser(usernameChangeIntervalMonths int) map[string]interface
 		"links":              json.RawMessage("[]"),
 		"badge_server_id":    u.BadgeServerID,
 		"server_tag":         u.ServerTag,
+	}
+	if u.Email != "" {
+		result["email"] = u.Email
 	}
 	u.addOptionalProfileFields(result)
 	if u.UsernameChangedAt != nil {

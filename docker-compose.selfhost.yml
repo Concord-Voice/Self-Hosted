@@ -71,6 +71,8 @@ services:
       REDIS_CREDENTIAL_MODE: legacy
       INSTANCE_TYPE: self-hosted
       SITE_ID: ${SITE_ID:-}
+      EMAIL_POLICY: "${EMAIL_POLICY:-optional}"
+      AGE_POLICY: "${AGE_POLICY:-disabled}"
     ports: !override
       - "127.0.0.1:8080:8080"
   media-plane:

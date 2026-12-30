@@ -61,12 +61,22 @@ type PendingRegistration struct {
 type PendingRepo struct {
 	db                 *sql.DB
 	requireMFAAtSignup bool
+	agePolicy          string
 	// authorityConfigured makes Promote write the registration marker, so the
 	// new account may later enroll its key with the account authority. It is
 	// set only while the authority client is configured.
 	authorityConfigured bool
 	// serviceInvites enforces one-time admission invites on self-hosted instances.
 	serviceInvites *serviceinvites.Service
+}
+
+// SetAgePolicy configures whether newly promoted accounts are marked age_verified.
+func (r *PendingRepo) SetAgePolicy(policy string) {
+	r.agePolicy = policy
+}
+
+func (r *PendingRepo) promotesAgeVerified() bool {
+	return r.agePolicy != "disabled"
 }
 
 // SetServiceInvites attaches the service-admission invite service (Self-Hosted#115).
@@ -669,8 +679,8 @@ func (r *PendingRepo) PromoteWithTx(
 	}
 	if _, err = tx.ExecContext(ctx,
 		`INSERT INTO users (id, email, username, password_hash, email_verified, age_verified, setup_completed_at, terms_accepted_at, privacy_accepted_at)
-		 VALUES ($1, $2, $3, $4, TRUE, TRUE, $5, $6, $7)`,
-		newUserID, p.Email, p.Username, p.PasswordHash, setupCompletedAt, termsAt, privacyAt,
+		 VALUES ($1, $2, $3, $4, TRUE, $5, $6, $7, $8)`,
+		newUserID, p.Email, p.Username, p.PasswordHash, r.promotesAgeVerified(), setupCompletedAt, termsAt, privacyAt,
 	); err != nil {
 		return "", err
 	}
@@ -689,11 +699,7 @@ func (r *PendingRepo) PromoteWithTx(
 	}
 
 	// Step 4: insert into public_keys
-	if _, err = tx.ExecContext(ctx,
-		`INSERT INTO public_keys (user_id, public_key, key_version)
-		 VALUES ($1, $2, 1)`,
-		newUserID, p.PublicKey,
-	); err != nil {
+	if err = insertRegistrationPublicKeyTx(ctx, tx, newUserID, p.PublicKey); err != nil {
 		return "", err
 	}
 
@@ -723,6 +729,18 @@ func (r *PendingRepo) PromoteWithTx(
 	}
 
 	return newUserID, nil
+}
+
+// insertRegistrationPublicKeyTx writes the initial public_keys row for both
+// pending-registration promotion and direct no-email registration so the
+// account-authority writer inventory stays anchored to pending.go.
+func insertRegistrationPublicKeyTx(ctx context.Context, tx *sql.Tx, userID string, publicKey []byte) error {
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO public_keys (user_id, public_key, key_version)
+		 VALUES ($1, $2, 1)`,
+		userID, publicKey,
+	)
+	return err
 }
 
 // Delete removes a pending registration by ID. Returns true if a row was deleted.

@@ -176,12 +176,14 @@ func (h *Handler) buildPasskeyDiscoverableHandler(ctx context.Context, resolved 
 		}
 		uID := parsedID.String()
 
-		var email, username, displayName, epoch string
+		var rawEmail sql.NullString
+		var username, displayName, epoch string
 		var disabled bool
 		err := h.db.QueryRowContext(ctx, `
 			SELECT email, username, COALESCE(display_name, username), COALESCE(credential_epoch::text, ''), disabled
 			FROM users WHERE id = $1
-		`, uID).Scan(&email, &username, &displayName, &epoch, &disabled)
+		`, uID).Scan(&rawEmail, &username, &displayName, &epoch, &disabled)
+		email := rawEmail.String
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, errPasskeyLookupUnavailable
 		}

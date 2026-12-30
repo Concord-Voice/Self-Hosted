@@ -1834,14 +1834,14 @@ func (h *Handler) resolveTransferExecutionError(
 // the correct password.
 // On failure, sends an error response to the gin context and returns an error.
 func (h *Handler) verifyPassword(c *gin.Context, userID, password string) error {
-	var email, passwordHash string
-	err := h.db.QueryRowContext(c.Request.Context(), `SELECT email, password_hash FROM users WHERE id = $1`, userID).Scan(&email, &passwordHash)
+	var passwordHash string
+	err := h.db.QueryRowContext(c.Request.Context(), `SELECT password_hash FROM users WHERE id = $1`, userID).Scan(&passwordHash)
 	if err != nil {
 		h.internalError(c, "Failed to fetch password hash", errMsgFailedVerifyPassword, err)
 		return err
 	}
 
-	match, err := auth.VerifyPasswordWithLockout(c.Request.Context(), h.redis, email, password, passwordHash)
+	match, err := auth.VerifyPasswordWithLockout(c.Request.Context(), h.redis, auth.CanonicalUserLockoutKey(userID), password, passwordHash)
 	if errors.Is(err, auth.ErrAccountLocked) {
 		stepup.MarkAccountLocked(c)
 		stepup.LockedError().Write(c)
@@ -1935,11 +1935,14 @@ func (h *Handler) clearOwnershipMFABudget(c *gin.Context, userID string) {
 // sendTransferEmail sends an ownership transfer notification to the current owner.
 // Failures are logged but do not block the transfer.
 func (h *Handler) sendTransferEmail(ctx context.Context, ownerID, serverID, targetUserID, reversalToken string) {
-	// Fetch owner's email
-	var ownerEmail string
+	// Fetch owner's email (nullable when EMAIL_POLICY=optional|disabled).
+	var ownerEmail sql.NullString
 	err := h.db.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1`, ownerID).Scan(&ownerEmail)
 	if err != nil {
 		h.log.Error("Failed to fetch owner email for transfer notification", "error", err)
+		return
+	}
+	if !ownerEmail.Valid || ownerEmail.String == "" || h.emailSvc == nil {
 		return
 	}
 
@@ -1959,7 +1962,7 @@ func (h *Handler) sendTransferEmail(ctx context.Context, ownerID, serverID, targ
 		return
 	}
 
-	if err := h.emailSvc.SendOwnershipTransferNotification(ownerEmail, serverName, targetUsername, reversalToken); err != nil {
+	if err := h.emailSvc.SendOwnershipTransferNotification(ownerEmail.String, serverName, targetUsername, reversalToken); err != nil {
 		h.log.Error("Failed to send ownership transfer email", "failure_class", "ownership_transfer_email_delivery")
 	}
 }

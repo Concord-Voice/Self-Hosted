@@ -62,7 +62,7 @@ func TestVerifyPassword_LockedEmitsTheLockoutEvent(t *testing.T) {
 	mini := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mini.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
-	require.NoError(t, rdb.Set(context.Background(), "login_lockout:"+uid.String()+"@test.local", "1", time.Hour).Err())
+	require.NoError(t, rdb.Set(context.Background(), "login_lockout:uid:"+uid.String(), "1", time.Hour).Err())
 	h := &Handler{db: db, log: logger.New("ownership-lockout"), redis: rdb}
 	c, w := lockoutTestContext()
 

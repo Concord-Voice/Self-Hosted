@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000286)
+## Existing Migrations (000001–000288)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
@@ -98,13 +98,15 @@ Migrations 000243–000244 add custom vanity invite links (`server_vanity_invite
 
 | # | Name | Tables/Changes |
 | --- | --- | --- |
-| 000286 | validate_phone_mfa_secondary_purpose | Validates the widened `phone_mfa_operations_purpose_check` constraint admitting `'secondary_mfa'` added by `000285` in a separate transaction (`SHARE UPDATE EXCLUSIVE`). Down migration is a no-op. |
-| 000285 | account_recovery_window | Adds `account_recovery_states`, `account_recovery_snapshots`, `account_change_challenges`, and `sso_reauth_proofs`, and widens `phone_mfa_operations_purpose_check` to admit `'secondary_mfa'` via `NOT VALID` + constraint swap (zero `users` alters). Fail-closed down migration refuses while any recovery window, snapshot, challenge, or SSO re-auth proof exists; force-recovery clean version is `285` (never `284`). |
+| 000288 | validate_phone_mfa_secondary_purpose | Validates the widened `phone_mfa_operations_purpose_check` constraint admitting `'secondary_mfa'` added by `000287` in a separate transaction (`SHARE UPDATE EXCLUSIVE`). Down migration is a no-op. |
+| 000287 | account_recovery_window | Adds `account_recovery_states`, `account_recovery_snapshots`, `account_change_challenges`, and `sso_reauth_proofs`, and widens `phone_mfa_operations_purpose_check` to admit `'secondary_mfa'` via `NOT VALID` + constraint swap (zero `users` alters). Fail-closed down migration refuses while any recovery window, snapshot, challenge, or SSO re-auth proof exists; force-recovery clean version is `287` (never `286`). |
 
 ### DM expiration backfill scope
 
 | # | Name | Tables/Changes |
 | --- | --- | --- |
+| 000286 | validate_nullable_email_and_recovery_fks | Validates `chk_users_email_non_empty` and `fk_local_recovery_tokens_user` created in `000285` in a separate transaction (`SHARE UPDATE EXCLUSIVE`). Down migration is a no-op. |
+| 000285 | nullable_email_and_age_policy | Drops `NOT NULL` on `users.email`, adds `chk_users_email_non_empty` (`NOT VALID`) and `users.age_acknowledged_at`, and creates `local_recovery_tokens` (with `000229`/`000230` runtime-role hardening revoking `DELETE`) for Self-Hosted#116. Guarded down migration refuses rollback if any `users.email IS NULL`; force-recovery clean version is `285`. |
 | 000284 | validate_service_admission_invite_fks | Validates all `NOT VALID` foreign-key constraints on `service_roles` and `service_invites` created in `000283` in a separate transaction (`SHARE UPDATE EXCLUSIVE`). Down migration is a no-op. |
 | 000283 | service_admission_invites | Adds dedicated `service_roles` and `service_invites` ledger (with inline 1:1 reservation state, terminal immutability trigger, `owner_bootstrap` CLI-only CHECK, single-owner/single-live-bootstrap partial unique indexes, and `000229`/`000230` runtime-role hardening revoking `DELETE`) for Self-Hosted#115. Guarded down migration locks both tables `ACCESS EXCLUSIVE` before verifying emptiness; force-recovery clean version is `283` (never `282`). |
 | 000282 | add_dm_expiration_backfill_author | Adds nullable `dm_conversations.expiration_backfill_author_id` so 1:1 DM retroactive expiration backfills remain scoped to the acting participant across resumed batches; guarded down refuses while any author-scoped marker is non-NULL. |
