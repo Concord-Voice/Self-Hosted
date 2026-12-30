@@ -685,8 +685,8 @@ func lockCounterparts() []lockCounterpart {
 					map[string]any{"password": testhelpers.TestAuthPlaintext, "code": code},
 					testhelpers.AuthHeaders(f.admin.AccessToken))
 			},
-			wantCode:        http.StatusOK,
-			putOutcomes:     []string{putOK, putEnrollment},
+			wantCode:        http.StatusConflict,
+			putOutcomes:     []string{putOK},
 			putQueuesBehind: true,
 		},
 	}
