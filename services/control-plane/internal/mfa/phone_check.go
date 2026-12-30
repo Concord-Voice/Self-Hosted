@@ -190,7 +190,10 @@ SELECT o.operation_id, COALESCE(o.factor_id::text, ''), o.factor_revision::text,
 	if err != nil {
 		return PhoneProof{}, fmt.Errorf("open phone verification destination: %w", err)
 	}
-	if err := p.charge(ctx, "check", request.userID, digest); err != nil {
+	// Bounded like a send: this runs under the account lock.
+	limitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if err := p.charge(limitCtx, "check", request.userID, digest); err != nil {
 		return PhoneProof{}, err
 	}
 	if err := tx.Commit(); err != nil {

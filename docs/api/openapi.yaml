@@ -16503,9 +16503,9 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: >-
-            The password or the current authenticator code is missing or wrong. When the
-            code is missing or is not a 6-digit authenticator code, the body sets
-            `totp_required`, `mfa_required` and `methods: ["totp"]`.
+            The password or the current authenticator code is missing or wrong. Only when the
+            code is missing does the body set `totp_required`, `mfa_required` and
+            `methods: ["totp"]`. A wrong code, or a backup code, returns `error` alone.
           content:
             application/json:
               schema:
@@ -16591,13 +16591,6 @@ paths:
         '401':
           description: >-
             The session is missing, invalid, revoked, or no longer matches the current credential.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '403':
-          description: >-
-            The phone factor changed, so the verification cannot continue.
           content:
             application/json:
               schema:
@@ -16711,7 +16704,8 @@ paths:
                 $ref: '#/components/schemas/StepUpError'
         '409':
           description: >-
-            The account's factors changed while the request ran. No code was spent.
+            The account's factors changed while the request ran, or its phone verification is
+            still being processed. No code was spent: an approved phone code works on the retry.
           content:
             application/json:
               schema:
@@ -16724,7 +16718,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '429':
-          $ref: '#/components/responses/RateOrStepUpBudgetLimited'
+          description: >-
+            The route limiter, the step-up attempt budget (`step_up_budget_exhausted: true`), or, for a
+            phoned code, the phone verification budget, whose body is `error` alone.
+            `Retry-After` gives the wait in seconds. Nothing was changed.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/RateLimitError'
+                - $ref: '#/components/schemas/StepUpBudgetExhaustedError'
+                - $ref: '#/components/schemas/Error'
         '500':
           $ref: '#/components/responses/StepUpVerificationFailed'
         '503':
@@ -16802,7 +16806,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: After the rotation began, the authenticator app was changed, a passkey or security key was added, or sign-in began to require the email and phone codes together for a rotation that one of them approved. Start again.
+          description: After the rotation began, the authenticator app was changed, a passkey or security key was added or removed, the email or phone method that approved it was turned off, or sign-in began to require the email and phone codes together for a rotation that one of them approved. Start again.
           content:
             application/json:
               schema:

@@ -2303,6 +2303,8 @@ func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// A ceremony with no login was begun by the version before this binding. It
+	// lives five minutes at most, and the transaction below checks the session.
 	if meta.LoginFamily != "" && !meta.boundTo(c) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Registration session does not match this sign-in"})
 		return

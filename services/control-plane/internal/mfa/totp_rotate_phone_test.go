@@ -261,13 +261,40 @@ func TestTOTPRotate_PhoneApprovalSurvivesARefusal(t *testing.T) {
 	require.Equal(t, http.StatusConflict, refused.Code, refused.Body.String())
 	exec(`DELETE FROM user_mfa_webauthn WHERE user_id = $1`)
 	checks := provider.checkCount()
+	challengeKey := "mfa_totp_rotate_phone_challenge:" + user.ID
+	challenge, err := ts.Redis.Get(t.Context(), challengeKey).Result()
+	require.NoError(t, err)
 
 	retried := begin()
 
 	require.Equal(t, http.StatusOK, retried.Code, retried.Body.String())
 	require.Equal(t, checks, provider.checkCount(), "the retry uses the saved approval")
+	// With its challenge back, only the spent approval can refuse the replay.
+	require.NoError(t, ts.Redis.Set(t.Context(), challengeKey, challenge, time.Minute).Err())
 	replayed := begin()
 	require.Equal(t, http.StatusForbidden, replayed.Code, "a used approval opens nothing: "+replayed.Body.String())
+}
+
+// A refused send leaves an old challenge behind. The send that then works gives
+// it the operation's expiry, so the code is not refused while it is still good.
+func TestTOTPRotate_PhoneChallengeLivesAsLongAsItsOperation(t *testing.T) {
+	ts, user, challengeID, _ := sentPhoneRotation(t, &toggleablePhoneProvider{status: phoneverify.StatusApproved})
+	key := "mfa_totp_rotate_phone_challenge:" + user.ID
+	require.NoError(t, ts.Redis.Expire(t.Context(), key, 20*time.Second).Err())
+	_, err := ts.DB.Exec(`UPDATE phone_mfa_operations SET next_send_at = now() - interval '1 second' WHERE user_id = $1 AND purpose = 'mfa_upgrade'`, user.ID)
+	require.NoError(t, err)
+
+	send := ts.DoRequest(http.MethodPost, "/api/v1/mfa/totp/rotate/send-code", map[string]any{
+		"method": "phone", "route": "text",
+	}, testhelpers.AuthHeaders(user.AccessToken))
+
+	require.Equal(t, http.StatusOK, send.Code, send.Body.String())
+	var body map[string]any
+	testhelpers.ParseJSON(t, send, &body)
+	require.Equal(t, challengeID, body["challenge_id"])
+	left, err := ts.Redis.TTL(t.Context(), key).Result()
+	require.NoError(t, err)
+	assert.InDelta(t, body["expires_in"], left.Seconds(), 5)
 }
 
 func TestTOTPRotate_ExpiredPhoneApprovalFreesTheNumber(t *testing.T) {

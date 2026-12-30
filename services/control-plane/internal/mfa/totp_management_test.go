@@ -217,6 +217,16 @@ func TestTOTPRotate_BranchA_WebAuthnOnly(t *testing.T) {
 	require.NotEmpty(t, newSecret)
 	require.NotEqual(t, secret, newSecret)
 	assert.Equal(t, "Vault App", body["authenticator_name"])
+
+	// The owner removes the key that approved it and registers another one.
+	_, err := db.Exec(`DELETE FROM user_mfa_webauthn WHERE user_id = $1`, userID)
+	require.NoError(t, err)
+	iuAddWebAuthnCredential(t, db, userID)
+	c, w = iuGinContext(http.MethodPost, "/api/v1/mfa/totp/rotate/finish",
+		fmt.Sprintf(`{"rotation_id":%q,"code":%q}`, body["rotation_id"], iuTOTPCode(t, newSecret)), userID, "")
+	h.TOTPRotateFinish(c)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	require.Equal(t, errMsgTOTPRotateStateChanged, iuBody(t, w)["error"])
 }
 
 func TestTOTPRotateSendCodeAndBegin_EmailRecovery_Integration(t *testing.T) {

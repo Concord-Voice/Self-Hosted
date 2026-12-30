@@ -188,7 +188,7 @@ func TestTOTPRotate_DatabaseFaultsFailClosed(t *testing.T) {
 		{"begin: account state", begin, "SELECT t.totp_secret_nonce, t.authenticator_name"},
 		{"begin: secret", begin, "authenticator_name\n\t\t   FROM user_mfa_totp"},
 		{"finish: account lock", finish, "SELECT COALESCE(credential_epoch, ''), email_phone_hardened FROM users WHERE id = $1 FOR NO KEY UPDATE"},
-		{"finish: security keys", finish, "SELECT COUNT(*) FROM user_mfa_webauthn WHERE user_id = $1 AND maturity_contested_at"},
+		{"finish: security keys", finish, "SELECT t.totp_secret_nonce, t.authenticator_name"},
 		{"finish: swap", finish, "SET totp_secret_enc    = $1"},
 		{"send: TOTP state", send, "SELECT t.totp_secret_nonce, t.authenticator_name"},
 		{"send: email flag", send, "SELECT email_mfa_enabled FROM users"},
@@ -476,6 +476,15 @@ func TestTOTPRotate_EmailCodeAloneRefusedInHardenedMode(t *testing.T) {
 	require.Equal(t, http.StatusConflict, w.Code, "Hardened Mode turned on after begin: %s", w.Body.String())
 	require.Equal(t, errMsgTOTPRotatePaired, iuBody(t, w)["error"])
 	setHardened(false)
+	setEmail := func(on bool) {
+		_, err := db.Exec(`UPDATE users SET email_mfa_enabled = $2 WHERE id = $1`, userID, on)
+		require.NoError(t, err)
+	}
+	setEmail(false)
+	w = rrFinish(h, userID, begun, iuTOTPCode(t, rrSecret(t, begun)))
+	require.Equal(t, http.StatusConflict, w.Code, "the approving method was turned off: %s", w.Body.String())
+	require.Equal(t, errMsgTOTPRotateProofRemoved, iuBody(t, w)["error"])
+	setEmail(true)
 	w = rrFinish(h, userID, begun, iuTOTPCode(t, rrSecret(t, begun)))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 }
