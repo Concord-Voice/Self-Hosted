@@ -11,6 +11,7 @@ import (
 
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/accountrecovery"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,13 +35,13 @@ func makeUserRisky(t *testing.T, ts *testhelpers.TestServer, userID string) {
 	// login_families row young (<24h) so AssessDeviceRisk returns Risky: true.
 	_, err := ts.DB.Exec(`UPDATE users SET created_at = NOW() - INTERVAL '48 hours' WHERE id = $1`, userID)
 	require.NoError(t, err)
-	_, err = ts.DB.Exec(`UPDATE login_families SET created_at = NOW() WHERE user_id = $1`, userID)
+	_, err = dbtest.ExecReplica(ts.DB, `UPDATE login_families SET created_at = NOW() WHERE user_id = $1`, userID)
 	require.NoError(t, err)
 }
 
 func makeLoginFamilyEstablished(t *testing.T, ts *testhelpers.TestServer, userID string) {
 	t.Helper()
-	_, err := ts.DB.Exec(`UPDATE login_families SET created_at = NOW() - INTERVAL '48 hours' WHERE user_id = $1`, userID)
+	_, err := dbtest.ExecReplica(ts.DB, `UPDATE login_families SET created_at = NOW() - INTERVAL '48 hours' WHERE user_id = $1`, userID)
 	require.NoError(t, err)
 }
 

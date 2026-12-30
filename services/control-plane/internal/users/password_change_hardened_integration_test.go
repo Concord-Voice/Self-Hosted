@@ -21,6 +21,7 @@ import (
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/securityevent"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/stepup"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers"
+	dbtest "github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/testhelpers/testdb"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/internal/users"
 	"github.com/Concord-Voice/Self-Hosted/services/control-plane/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -157,6 +158,7 @@ func newHardenedFixture(t *testing.T) *hardenedFixture {
 	acctRec := accountrecovery.NewService(ts.DB, ts.Redis, mailer, "https://recovery.example.test", events, log)
 
 	h := users.NewHandler(ts.DB, log, nil, nil, nil, testCredFence(t, ts.DB), stubTokenPairIssuer{})
+	h.SetRedis(ts.Redis)
 	h.SetPasswordVerifier(testhelpers.HashVerifier{DB: ts.DB})
 	h.SetAccountRecovery(acctRec)
 	h.SetSecondaryMFAChecker(secMFA)
@@ -220,7 +222,7 @@ func (f *hardenedFixture) doJSON(t *testing.T, method, path string, body interfa
 
 func ageLoginFamily(t *testing.T, db *sql.DB, familyID string) {
 	t.Helper()
-	_, err := db.Exec(`UPDATE login_families SET created_at = NOW() - INTERVAL '48 hours' WHERE family_id = $1`, familyID)
+	_, err := dbtest.ExecReplica(db, `UPDATE login_families SET created_at = NOW() - INTERVAL '48 hours' WHERE family_id = $1`, familyID)
 	require.NoError(t, err)
 }
 
@@ -236,7 +238,7 @@ func seedMaturedBackupEmail(t *testing.T, db *sql.DB, userID, addr string) strin
 	var id string
 	err := db.QueryRow(`
 		INSERT INTO user_backup_emails (user_id, email, normalized_email, mailbox_key, verified_at, matures_at, enrolled_at)
-		VALUES ($1, $2, lower($2), lower($2), NOW() - INTERVAL '96 hours', NOW() - INTERVAL '24 hours', NOW() - INTERVAL '96 hours')
+		VALUES ($1, $2::text, lower($2::text), lower($2::text), NOW() - INTERVAL '96 hours', NOW() - INTERVAL '24 hours', NOW() - INTERVAL '96 hours')
 		RETURNING id::text
 	`, userID, addr).Scan(&id)
 	require.NoError(t, err)
@@ -475,7 +477,8 @@ func TestPasswordChangeHardenedIntegrationMode2EmailCode(t *testing.T) {
 	require.Equal(t, http.StatusOK, wSend.Code, wSend.Body.String())
 	var sendResp map[string]interface{}
 	testhelpers.ParseJSON(t, wSend, &sendResp)
-	chID := sendResp["challenge_id"].(string)
+	chID, ok := sendResp["challenge_id"].(string)
+	require.True(t, ok)
 	code := f.mailer.lastCode()
 	require.Len(t, code, 6)
 
