@@ -303,7 +303,7 @@ jobs:
             --volume "$GITHUB_WORKSPACE:/github/workspace:ro" \
             --volume "$RUNNER_TEMP/osv-inventory:/results" \
             --workdir /github/workspace \
-            ghcr.io/google/osv-scanner-action@sha256:3fa25659351c9a5527b30d73b6f3c2ee0bcac106d6220948211d87379d08f243 \
+            ghcr.io/google/osv-scanner-action@sha256:eced84ac5c5c0556c38812adbeace2dce2d87ac0671b8732cd2b014465dd79f4 \
             scan --offline --experimental-disable-plugins vulnmatch/osvlocal --no-call-analysis=go --format=json --output=/results/inventory.json --all-packages -r ./
           scan_status=$?
           set -e
