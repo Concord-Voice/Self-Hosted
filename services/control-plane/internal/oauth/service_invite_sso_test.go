@@ -107,10 +107,10 @@ var (
 	stubTrust  bool
 )
 
-func (stubDriver) Open(_ string) (driver.Conn, error) { return stubConn{}, nil }
+func (stubDriver) Open(_ string) (driver.Conn, error)  { return stubConn{}, nil }
 func (stubConn) Prepare(_ string) (driver.Stmt, error) { return nil, io.EOF }
-func (stubConn) Close() error                         { return nil }
-func (stubConn) Begin() (driver.Tx, error)            { return nil, io.EOF }
+func (stubConn) Close() error                          { return nil }
+func (stubConn) Begin() (driver.Tx, error)             { return nil, io.EOF }
 func (stubConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
 	return &stubRows{
 		cols: []string{"id", "trust_sso_security", "mfa_enabled_at"},
@@ -173,7 +173,7 @@ func TestInitiateWithBody_ValidationAndSignIn(t *testing.T) {
 	r.POST("/sso/:provider/initiate", h.InitiateWithBody)
 
 	rawBinding, _ := newTestBinding()
-	validChallenge := "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	validChallenge := "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" // pragma: allowlist secret (RFC 7636 example)
 
 	// Unknown provider -> 404
 	w := httptest.NewRecorder()
@@ -391,7 +391,7 @@ func TestInitiateWithBody_AppleAndErrors(t *testing.T) {
 	reg := NewRegistry()
 	reg.Register(stubSSOProvider{name: "google"})
 	reg.Register(stubSSOProvider{name: "apple"})
-	validChallenge := "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	validChallenge := "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" // pragma: allowlist secret
 	rawBinding, _ := newTestBinding()
 
 	h := NewHandler(HandlerDeps{

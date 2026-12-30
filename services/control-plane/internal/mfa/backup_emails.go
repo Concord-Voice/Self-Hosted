@@ -26,21 +26,21 @@ import (
 )
 
 const (
-	maxVerifiedBackupEmails        = 2
-	backupEmailVerifyTTL           = 10 * time.Minute
-	redisKeyBackupEmailVerifyCode  = "backup_email_verify:%s"
-	redisKeyBackupEmailSelfRemove  = "backup_email_self_remove:%s"
-	redisKeyPrimaryEmailChangePfx  = "primary_email_change:"
-	errMsgFailedLoadBackupEmails   = "Failed to load backup emails"
-	errMsgFailedAddBackupEmail     = "Failed to add backup email"
-	errMsgEmailAlreadyInUse        = "Email address is already in use"
-	errMsgCodeMustBe6Digits        = "Verification code must be 6 digits"
-	errMsgVerificationUnavailable  = "Verification service unavailable"
-	errMsgFailedVerifyBackupEmail  = "Failed to verify backup email"
-	errMsgFailedRemoveBackupEmail  = "Failed to remove backup email"
-	errMsgFailedUpdateEmailTarget  = "Failed to update email MFA target"
-	errMsgFailedStartEmailChange   = "Failed to start email change"
-	errMsgFailedUpdateEmail        = "Failed to update email"
+	maxVerifiedBackupEmails       = 2
+	backupEmailVerifyTTL          = 10 * time.Minute
+	redisKeyBackupEmailVerifyCode = "backup_email_verify:%s"
+	redisKeyBackupEmailSelfRemove = "backup_email_self_remove:%s"
+	redisKeyPrimaryEmailChangePfx = "primary_email_change:"
+	errMsgFailedLoadBackupEmails  = "Failed to load backup emails"
+	errMsgFailedAddBackupEmail    = "Failed to add backup email"
+	errMsgEmailAlreadyInUse       = "Email address is already in use"
+	errMsgCodeMustBe6Digits       = "Verification code must be 6 digits"
+	errMsgVerificationUnavailable = "Verification service unavailable"
+	errMsgFailedVerifyBackupEmail = "Failed to verify backup email"
+	errMsgFailedRemoveBackupEmail = "Failed to remove backup email"
+	errMsgFailedUpdateEmailTarget = "Failed to update email MFA target"
+	errMsgFailedStartEmailChange  = "Failed to start email change"
+	errMsgFailedUpdateEmail       = "Failed to update email"
 )
 
 type backupEmailItem struct {

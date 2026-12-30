@@ -81,19 +81,19 @@ type Category string
 
 // Category values enumerating the supported policy-violation categories.
 const (
-	CategoryNSFWLabelingFailure         Category = "nsfw_labeling_failure"
-	CategoryCSAM                        Category = "csam"
-	CategoryChildExploitationGrooming   Category = "child_exploitation_grooming"
-	CategoryNonConsensualIntimate       Category = "non_consensual_intimate_imagery"
-	CategoryHumanTrafficking            Category = "human_trafficking"
-	CategoryTerrorismViolentExtremism   Category = "terrorism_violent_extremism"
-	CategoryCredibleThreatViolence      Category = "credible_threat_violence"
-	CategoryIllegalServicesMarkets      Category = "illegal_services_markets"
-	CategoryHarassment                  Category = "harassment"
-	CategoryHateSpeech                  Category = "hate_speech"
-	CategoryDoxxing                     Category = "doxxing"
-	CategoryImpersonation               Category = "impersonation"
-	CategorySpamAutomation              Category = "spam_automation"
+	CategoryNSFWLabelingFailure       Category = "nsfw_labeling_failure"
+	CategoryCSAM                      Category = "csam"
+	CategoryChildExploitationGrooming Category = "child_exploitation_grooming"
+	CategoryNonConsensualIntimate     Category = "non_consensual_intimate_imagery"
+	CategoryHumanTrafficking          Category = "human_trafficking"
+	CategoryTerrorismViolentExtremism Category = "terrorism_violent_extremism"
+	CategoryCredibleThreatViolence    Category = "credible_threat_violence"
+	CategoryIllegalServicesMarkets    Category = "illegal_services_markets"
+	CategoryHarassment                Category = "harassment"
+	CategoryHateSpeech                Category = "hate_speech"
+	CategoryDoxxing                   Category = "doxxing"
+	CategoryImpersonation             Category = "impersonation"
+	CategorySpamAutomation            Category = "spam_automation"
 )
 
 // Valid reports whether c is a member of the closed Category enum.

@@ -237,6 +237,7 @@ func TestLoad(t *testing.T) {
 		t.Setenv("PORT", "9090")
 		t.Setenv("ENVIRONMENT", "staging")
 		t.Setenv("JWT_SECRET", "staging-jwt-secret-value-at-least-32-bytes")
+		// pragma: allowlist nextline secret
 		t.Setenv("DATABASE_URL", "postgres://concord:staging-db-password-16ch@db:5432/concord?sslmode=disable")
 		t.Setenv("REDIS_URL", "redis://:staging-redis-pass-16ch@redis:6379")
 		t.Setenv("MFA_ENCRYPTION_KEY", "1111111111111111111111111111111111111111111111111111111111111111")
@@ -445,10 +446,10 @@ func TestComputeTrustedProxyCIDRs(t *testing.T) {
 
 // validProductionConfig returns a Config with all production guards satisfied.
 func validProductionConfig() *Config { // #nosec G101 -- test fixture with fake credentials
-	testVal := "real_strong_pw_123456"                                              //nolint:gosec // test fixture, not a real credential
-	dbURL := "postgres://concord:" + testVal + "@db:5432/concord?sslmode=disable"   //nolint:gosec // test fixture
-	redisURL := "redis://:" + testVal + "@redis:6379"                               //nolint:gosec // test fixture
-	return &Config{                                                                 //nolint:gosec // G101: test fixture with fake values, not real credentials
+	testVal := "real_strong_pw_123456"                                            //nolint:gosec // test fixture, not a real credential
+	dbURL := "postgres://concord:" + testVal + "@db:5432/concord?sslmode=disable" //nolint:gosec // test fixture
+	redisURL := "redis://:" + testVal + "@redis:6379"                             //nolint:gosec // test fixture
+	return &Config{                                                               //nolint:gosec // G101: test fixture with fake values, not real credentials
 		Environment:        "production",
 		SiteID:             "us-east",
 		JWTSecret:          "real-production-jwt-secret-value-at-least-32-bytes", //nolint:gosec // G101 false positive: test fixture, not a real secret
