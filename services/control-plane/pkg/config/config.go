@@ -748,10 +748,10 @@ func Load() (*Config, error) {
 			AccessKeyID:     getEnv("CLOUDFLARE_R2_PILOT_ID", ""),
 			SecretAccessKey: getEnv("CLOUDFLARE_R2_PILOT_ID_KEY", ""), // #nosec G101 -- env var name, not a secret
 		},
-		PurgeMaxBatch:      getEnvInt("PURGE_MAX_BATCH", 5000),
-		PurgeRateLimit:     getEnvInt("PURGE_RATE_LIMIT", 5),
-		PurgeRateWindowSec: getEnvInt("PURGE_RATE_WINDOW_SEC", 3600),
-		KlipyAPIKey:        getEnv("KLIPY_API_KEY", ""),
+		PurgeMaxBatch:        getEnvInt("PURGE_MAX_BATCH", 5000),
+		PurgeRateLimit:       getEnvInt("PURGE_RATE_LIMIT", 5),
+		PurgeRateWindowSec:   getEnvInt("PURGE_RATE_WINDOW_SEC", 3600),
+		KlipyAPIKey:          getEnv("KLIPY_API_KEY", ""),
 		KlipyCustomerIDKey:   getEnv("KLIPY_CUSTOMER_ID_KEY", ""),
 		AgeLevel2VerifierURL: strings.TrimSpace(getEnv("AGE_LEVEL2_VERIFIER_URL", "")),
 		GitHubFeedback: GitHubFeedbackConfig{

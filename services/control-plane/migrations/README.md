@@ -89,7 +89,7 @@ ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'active';
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 ```
 
-## Existing Migrations (000001–000286)
+## Existing Migrations (000001–000288)
 
 Migrations 000243–000244 add custom vanity invite links (`server_vanity_invites`, `server_vanity_invite_holdbacks`, the `BEFORE DELETE ON servers` holdback trigger `record_deleted_server_vanity_holdback`, and the concurrent `idx_server_invites_lower_code` index). The 000243 down migration refuses while any active/in-grace slug or unexpired holdback remains.
 
@@ -422,6 +422,7 @@ Migrations 000243–000244 add custom vanity invite links (`server_vanity_invite
 | 000273 | add_dm_creator_departure_state | Permits a coordinated DM creator departure without assigning a successor, adds `creator_departed` and `history_read_only`, and creates durable version 2 erasure operation, job, context, and outbox tables. The creator consistency check is added `NOT VALID`. Migration 000274 validates it. Guarded down refuses while operation evidence or departed/read-only conversations exist. |
 | 000274 | erasure_history_fences | Validates the creator-departure check, creates the inactive tracking sentinel and revision records, and installs legacy-queue exclusion, subject-deletion, writer-revision, and pending-context fences. Guarded down refuses while operations, tracking, revisions, or departed/read-only conversations exist. |
 | 000275 | erasure_history_readers | Adds historical item records and grants, the reader and departed-author predicates, and disconnect triggers that remove historical eligibility after membership or key loss. Guarded down refuses while protected erasure state remains. |
+| 000288 | authority_realms | Creates `authority_realms`, one row per account authority realm this server has used, seeded from `account_key_bindings.realm_id` and an existing `server_identity`. The first `authority init` or `authority upgrade` takes the server's `credential_realm` and records it here; a later one finds it here and takes a new realm. The control plane records a configured authority's realm at startup. The runtime role set can read and insert but not change rows, checked by effective privilege. Apply before the binary. Down drops the table, unguarded; after a failed down, confirm the table exists, then force **288**, never 287. |
 
 If 000199 finds a zero-generation administrator, keep that account inactive. Purge Redis admin sessions or wait for the 8-hour absolute session cap before assigning a positive generation and re-enrolling; setting zero directly to one while older sessions exist could restore a generation-one session.
 

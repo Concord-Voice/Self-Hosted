@@ -445,10 +445,10 @@ func TestComputeTrustedProxyCIDRs(t *testing.T) {
 
 // validProductionConfig returns a Config with all production guards satisfied.
 func validProductionConfig() *Config { // #nosec G101 -- test fixture with fake credentials
-	testVal := "real_strong_pw_123456"                                              //nolint:gosec // test fixture, not a real credential
-	dbURL := "postgres://concord:" + testVal + "@db:5432/concord?sslmode=disable"   //nolint:gosec // test fixture
-	redisURL := "redis://:" + testVal + "@redis:6379"                               //nolint:gosec // test fixture
-	return &Config{                                                                 //nolint:gosec // G101: test fixture with fake values, not real credentials
+	testVal := "real_strong_pw_123456"                                            //nolint:gosec // test fixture, not a real credential
+	dbURL := "postgres://concord:" + testVal + "@db:5432/concord?sslmode=disable" //nolint:gosec // test fixture
+	redisURL := "redis://:" + testVal + "@redis:6379"                             //nolint:gosec // test fixture
+	return &Config{                                                               //nolint:gosec // G101: test fixture with fake values, not real credentials
 		Environment:        "production",
 		SiteID:             "us-east",
 		JWTSecret:          "real-production-jwt-secret-value-at-least-32-bytes", //nolint:gosec // G101 false positive: test fixture, not a real secret

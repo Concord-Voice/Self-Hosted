@@ -107,10 +107,10 @@ var (
 	stubTrust  bool
 )
 
-func (stubDriver) Open(_ string) (driver.Conn, error) { return stubConn{}, nil }
+func (stubDriver) Open(_ string) (driver.Conn, error)  { return stubConn{}, nil }
 func (stubConn) Prepare(_ string) (driver.Stmt, error) { return nil, io.EOF }
-func (stubConn) Close() error                         { return nil }
-func (stubConn) Begin() (driver.Tx, error)            { return nil, io.EOF }
+func (stubConn) Close() error                          { return nil }
+func (stubConn) Begin() (driver.Tx, error)             { return nil, io.EOF }
 func (stubConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
 	return &stubRows{
 		cols: []string{"id", "trust_sso_security", "mfa_enabled_at"},
