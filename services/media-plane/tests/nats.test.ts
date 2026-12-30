@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import './mocks/logger.js';
 
@@ -47,8 +49,9 @@ import { voiceEnforcementNodeBootId } from '../src/lib/voiceEnforcementIdentity.
 
 function publishedEnvelope(): Record<string, unknown> {
   const wire = mockNc.publish.mock.calls.at(-1)?.[1];
-  const decoded = typeof wire === 'string' ? JSON.parse(wire) : wire;
-  return (typeof decoded === 'string' ? JSON.parse(decoded) : decoded) as Record<string, unknown>;
+  // Decode once, as the control plane does: a second JSON layer must fail here.
+  const text = typeof wire === 'string' ? wire : new TextDecoder().decode(wire as Uint8Array);
+  return JSON.parse(text) as Record<string, unknown>;
 }
 
 function publishedPayload(): Record<string, unknown> {
@@ -154,6 +157,45 @@ describe('NatsService', () => {
         )
       ).toBe(JSON.stringify({ channelId: 'ch-1', userId: 'u-1' }));
       expect(mockNc.publish).toHaveBeenCalledWith('voice.joined', expect.anything());
+    });
+
+    it('sends exactly the envelope bytes that the control plane accepts', async () => {
+      // The Go suite opens these same envelopes (busmac_test.go TestVectors).
+      const { sign } = JSON.parse(
+        readFileSync(
+          path.resolve(
+            import.meta.dirname,
+            '../../control-plane/pkg/busmac/testdata/vectors.json'
+          ),
+          'utf8'
+        )
+      ) as {
+        sign: {
+          name: string;
+          keyring: string;
+          family: string;
+          subject: string;
+          body: string;
+          now_ms: number;
+          envelope: string;
+        }[];
+      };
+      const row = sign.find(({ name }) => name === 'ascii');
+      if (!row) throw new Error('shared vector missing');
+      expect([row.family, row.subject]).toEqual([FAMILY_LIFECYCLE, 'voice.joined']);
+      const priorKeyring = config.busMacKeyring;
+      Object.assign(config, { busMacKeyring: row.keyring });
+      const now = vi.spyOn(Date, 'now').mockReturnValue(row.now_ms);
+      try {
+        await service.connect();
+        const body = JSON.parse(row.body) as Record<string, unknown>;
+        expect(service.publish(row.subject, body)).toBe(true);
+        const wire = mockNc.publish.mock.calls.at(-1)?.[1] as Uint8Array;
+        expect(Buffer.from(wire).toString('utf8')).toBe(row.envelope);
+      } finally {
+        now.mockRestore();
+        Object.assign(config, { busMacKeyring: priorKeyring });
+      }
     });
 
     it('drops message and logs warning when not connected', () => {
