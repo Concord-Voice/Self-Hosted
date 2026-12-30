@@ -122,7 +122,7 @@ func TestRecoveryForcedClearLogPrivacy(t *testing.T) {
 		"prepareRecoveryPassword":         true,
 		"recoveryWork":                    true,
 		"execRecoveryTx":                  true,
-		"executeRecoveryTransaction":      true,
+		"runRecoveryTransaction":          true,
 		"respondRecoveryReadinessFailure": true,
 		"respondRecoveryPresenceFailure":  true,
 		"parseRecoverySenderID":           true,
